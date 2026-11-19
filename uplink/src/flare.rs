@@ -332,6 +332,46 @@ mod tests {
     }
 
     #[test]
+    fn byte_exact_captures_parse() {
+        macro_rules! capture {
+            ($name:literal) => {
+                include_str!(concat!(
+                    "../tests/fixtures/captures/flare-20261119T035209Z/",
+                    $name
+                ))
+            };
+        }
+        for text in [capture!("ls.json"), capture!("ls-stopped.json")] {
+            let ls: Ls = serde_json::from_str(text).unwrap();
+            assert_eq!(ls.saved.len(), 3);
+            assert_eq!(ls.nodes.len(), 2);
+        }
+        let stopped: Ls = serde_json::from_str(capture!("ls-stopped.json")).unwrap();
+        assert!(stopped.saved.iter().all(|saved| saved.state == "stopped"));
+        // A stopped launch stays listed with its exit status.
+        let retained = &stopped.nodes[0].groups;
+        assert_eq!(retained.len(), 2);
+        assert!(
+            retained
+                .iter()
+                .all(|run| !run.running && run.exit == Some(0))
+        );
+        let status: Status = serde_json::from_str(capture!("status.json")).unwrap();
+        assert!(status.nodes.iter().all(|node| node.free_bytes.is_some()));
+        for text in [
+            capture!("metrics-watch.jsonl"),
+            capture!("metrics-watch-after-stop.jsonl"),
+            capture!("metrics-watch-start.jsonl"),
+            include_str!("../tests/fixtures/captures/compare-20261119T035745Z/flare-metrics.jsonl"),
+        ] {
+            for line in text.lines() {
+                let sample: Sample = serde_json::from_str(line).unwrap();
+                assert_eq!(sample.nodes.len(), 2);
+            }
+        }
+    }
+
+    #[test]
     fn the_last_error_line_is_reported() {
         assert_eq!(
             last_line(b"banner\n\nError: \"boom\"\n\n"),
