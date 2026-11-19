@@ -5,54 +5,35 @@ usage: [uplink/README.md](uplink/README.md). Updated 2026-11-18.
 
 ## State
 
-Uplink's read-only side is written, tested on the development machine against
-recorded `flare orbit` output (14 tests, replayed through
-`uplink/tests/fake-flare`), and ran on `spark-ky00` on 2026-11-18 with
-`glm53f` serving idle: health, cluster, groups, metrics and the stream all
-answered with plausible values. Not yet compared against
-`flare orbit dashboard` under load. Control (start, stop, switch, logs) and
-Aurora are not started.
+Uplink's read-only side is written and tested (17 tests), partly against
+byte-exact captures from the cluster. On `spark-ky00` it serves health,
+cluster, groups, metrics and the stream, and under a load of four requests
+its prefill and generation rates equalled rates recomputed from raw
+`flare orbit metrics` at all 44 reads. Control (start, stop, switch, logs)
+and Aurora are not started.
 
 ## Next
 
-On `spark-ky00`, with `glm53f` serving and Uplink running:
-
-- [ ] `UPLINK_API_KEY=... uplink/tests/compare-load.sh`: sends four chat
-      requests and compares Uplink's rates with rates recomputed from raw
-      `flare orbit metrics`. Commit its `uplink-compare-*` directory.
-- [ ] `uplink/tests/fixtures/capture.sh sparks glm53f mimo26f`: byte-exact
-      fixtures, the output and exit statuses of `run` and `stop`, and twenty
-      seconds of metrics after the stop (memory settling). It restarts
-      `glm53f`. Commit its `flare-capture-*` directory; the one from the
-      interrupted run of 2026-11-18 can be deleted.
+- [ ] Control in Uplink (section below). The captures settle what the
+      commands print and return; see docs/design.md.
+- [ ] On `spark-ky00`: what holds about a gibibyte more memory on rank 0 than
+      on earlier launches (`free -m`, `ps -eo rss,args --sort=-rss | head`).
+      ComfyUI listening on port 7676 is the first suspect.
 
 ## Open points
 
-- [ ] Settling time between stop and start. On 2026-11-18 `capture.sh`
-      started `glm53f` within a second of stopping it, and that launch
-      allocated 1,358,336 KV tokens per rank instead of the usual 1,524,992:
-      rank 0 planned a 9.84 GiB cache budget where it normally plans about
-      10.9 GiB, and both ranks take the smaller pool. The likely cause is
-      memory of the stopped process not yet returned on rank 0, not
-      confirmed; `capture.sh` now records metrics after the stop to measure
-      it. `switch` should wait until the nodes' free memory has stopped
-      rising (or a fixed delay) before starting.
-- [ ] Pinning the KV cache size. Flare has no option that takes KV bytes or
-      tokens. By default the pool is whatever is free at launch minus the
-      reserve, so it varies. Two serving options bound it, both saved in the
-      group definition: `--memory-limit SIZE` (for example `105G`) caps what
-      Flare occupies per GPU, so the pool is the same on every launch that
-      finds that much memory free; `--kv-cache-limit context` caps the pool
-      at one prepared context (1,048,576 tokens for the GLM core). Either is
-      a ceiling, not a floor. Decide whether the saved groups should carry
-      one, and with what value (read the `Plan cache` line of a launch).
+- [ ] KV cache size per group. It follows free memory at launch
+      (docs/design.md, "KV cache size"). Decide whether the saved groups
+      carry `--memory-limit SIZE` with a cap low enough to bind, for a pool
+      that is the same on every launch, and how much memory to leave for
+      everything else on the node.
 - [ ] How `switch` reports progress: a job to poll, or one server-sent event
       stream that ends when rank zero serves or the start fails. Leaning to
       the stream, with the job's last state also readable from
       `/api/groups`.
 - [ ] How long a start may take before Uplink calls it failed. A cold start
-      of a packed core spends minutes verifying; a directory-form core is up
-      in about fifteen seconds.
+      of a packed core spends minutes verifying, and a plain-path definition
+      copies the core first; the directory-form GLM core serves in 17 s.
 
 ## Uplink
 
@@ -80,7 +61,8 @@ Control:
 - [ ] `POST /api/switch`: stop the holder, start the target, wait until
       rank zero serves. One control operation at a time.
 - [ ] `GET /api/groups/{name}/logs`: server-sent events from a
-      `flare orbit attach` child.
+      `flare orbit attach` child, attached by launch identifier (attaching
+      by name interleaves every retained launch of that name).
 - [ ] No automatic restart anywhere; a failed start returns its log tail.
 - [ ] Audit log of starts, stops and switches with the key name that asked.
 
@@ -99,6 +81,19 @@ Smaller:
       "Stop the current model to run this one?", then switch.
 - [ ] Dockerfile and a compose example. The development machine has no
       Docker installed.
+
+## ComfyUI
+
+- [ ] Fold ComfyUI server handling into Chaldea. ComfyUI runs on the same
+      Sparks and shares their memory with the serving model, so it changes
+      how much KV cache a launch gets. Today it is managed by the `comfy`
+      bash script (`~/projects/scripts/comfy` on the development machine,
+      with `comfySetup_uv.sh` beside it): `start`, `stop`, `restart`,
+      `update`, `attach`, `status`; pid file and logs under the ComfyUI
+      checkout; readiness probed at `/system_stats`; port 7676. To design:
+      whether Uplink calls that script or takes over its job; status, start
+      and stop routes; its memory use in the cluster view; and what the
+      model start should say when ComfyUI is running.
 
 ## Later
 

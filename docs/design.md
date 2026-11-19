@@ -110,22 +110,46 @@ The implemented routes are described in [uplink/README.md](../uplink/README.md).
 
 Later: cores and cache disk use per node (`flare orbit cores --json`).
 
-### What the control commands print (observed 2026-11-18)
+### What the control commands do (captured 2026-11-19)
 
-- `flare orbit run --name NAME --detach` prints a banner and the placement,
-  then `group NAME-<UTC time>-<4 hex> started; once loaded, rank zero on NODE
-  serves URL`. The launch identifier is the word after `group`.
-- Run on a group that is already running, it ends with
-  `Error: "persistent group NAME is already running; stop it before starting
-  it again"`.
-- `flare orbit stop NAME` prints `stopping rank 0 on NODE; waiting for it to
-  drain`, `rank 0 on NODE exited`, `group <launch> stopped`. With nothing
-  running it prints `no group runs on cluster CLUSTER`.
-- Exit statuses were not recorded, and neither was a start while a different
-  group holds the GPUs. Uplink checks the state itself before it runs either
-  command and does not rely on these messages.
-- A warm start of the directory-form GLM core reaches `Start server` in about
-  fifteen seconds.
+From `uplink/tests/fixtures/captures/flare-20261119T035209Z/`. Every command
+writes its messages to standard error and nothing to standard output, and
+prints no banner when it is not on a terminal.
+
+| Command | Situation | Exit | Last line of standard error |
+|---|---|---|---|
+| `flare orbit run --name NAME --detach` | GPUs free | 0 | `group NAME-<UTC time>-<4 hex> started; once loaded, rank zero on NODE serves URL`, then a hint line |
+| same | NAME already runs | 1 | `Error: "persistent group NAME is already running; stop it before starting it again"` |
+| same | another group holds the GPUs | 1 | `Error: "rank 0 cannot run on NODE: gpu 0 NVIDIA GB10 is held by group <launch>"` |
+| `flare orbit stop NAME` | NAME runs | 0 | `group <launch> stopped` |
+| same | nothing runs | 0 | `no group runs on cluster CLUSTER` |
+
+- A refused start changes nothing: the listing afterwards is the same.
+- `stop` returns once the ranks have exited, and the nodes' memory is free
+  again in the first metrics sample after it.
+- A stopped launch stays in `ls` and in the metrics samples with
+  `running: false` and its exit status (0 after a stop) for five minutes.
+- A warm start of the directory-form GLM core serves 17 seconds after `run`
+  returns: rank zero's metrics document appears in that sample.
+- `flare orbit attach NAME` prints the retained log of every launch with
+  that name, interleaved. The log stream must attach by launch identifier.
+
+### KV cache size (measured 2026-11-19)
+
+The KV pool is sized at launch from the memory free at that moment and both
+ranks take the smaller rank's size. With the default 4 GiB reserve the
+budget on these nodes was the free memory minus about 106.8 GiB (the loaded
+model, the reserve and fixed allowances): 116.6 GiB free on rank 0 gave
+9.88 GiB and 1,366,272 tokens; about a gibibyte more free on earlier
+launches gave 10.9 GiB and 1,524,992 tokens. Waiting twenty seconds between
+stop and start changed nothing, so the pool depends on what else uses the
+node's memory, not on timing.
+
+`--memory-limit SIZE` replaces the reserve with a cap on what Flare occupies.
+A launch with `--memory-limit 117G` got 14.9 GiB and 2,172,416 tokens and
+left 6.8 GiB free on rank 0; that cap was not the binding limit, free memory
+was. A cap pins the pool only when it binds, which on these nodes means
+roughly SIZE minus 96 GiB being smaller than free memory minus 102 GiB.
 
 ## Aurora
 

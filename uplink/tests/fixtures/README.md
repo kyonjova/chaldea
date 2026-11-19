@@ -12,6 +12,13 @@ and `../fake-flare` replays them.
 | `cores.json` | `flare orbit cores --json` | As printed |
 | `metrics-watch.jsonl` | `flare orbit metrics --watch` | Fifteen consecutive lines spanning idle, a prefill burst and decoding. Rebuilt from the terminal capture: the fields that changed between lines carry the recorded values, and the fields that were constant are repeated |
 
+`captures/` holds directories written on the cluster by the two scripts,
+unchanged: `flare-20261119T035209Z` from `capture.sh` (listings, 30 s of
+metrics while a launch started with `--memory-limit 117G` served, a refused
+start of `mimo26f`, a stop, 20 s stopped, and a start followed until it
+served) and `compare-20261119T035745Z` from `../compare-load.sh` (four chat
+requests against the serving group). The tests read them.
+
 `capture.sh` records all of them again on the controller host, byte for byte.
 Given a running group it also records the output and exit status of a start
 and a stop, and given a second group, of a start while the GPUs are held.

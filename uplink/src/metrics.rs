@@ -767,6 +767,78 @@ pub(crate) mod tests {
         );
     }
 
+    /// The capture of 2026-11-19: a launch serving, its stop, twenty seconds stopped, and the
+    /// next launch from its start until it serves.
+    #[test]
+    fn a_recorded_stop_and_start_move_the_group_through_its_states() {
+        macro_rules! capture {
+            ($name:literal) => {
+                include_str!(concat!(
+                    "../tests/fixtures/captures/flare-20261119T035209Z/",
+                    $name
+                ))
+            };
+        }
+        let store = Store::new();
+        let ingest = |text: &str| {
+            for line in text.lines() {
+                store.ingest(&serde_json::from_str(line).unwrap());
+            }
+        };
+        let group = |store: &Store| store.live()["groups"]["glm53f"].clone();
+
+        ingest(capture!("metrics-watch.jsonl"));
+        let before = group(&store);
+        assert_eq!(before["launch"], "glm53f-20261119T034821Z-41b1");
+        assert_eq!(before["serving"], true);
+        assert_eq!(before["latest"]["kv_total_tokens"], 2_172_416);
+
+        ingest(capture!("metrics-watch-after-stop.jsonl"));
+        let stopped = group(&store);
+        assert_eq!(stopped["running"], false);
+        assert_eq!(stopped["serving"], false);
+        assert_eq!(stopped["ranks"], json!([]));
+        let live = store.live();
+        assert_eq!(live["nodes"]["spark-ky00"]["gpus"][0]["group"], Value::Null);
+        // The whole of the stopped model's memory is free again in the first sample.
+        assert!(live["nodes"]["spark-ky00"]["memory_free"].as_u64().unwrap() > 116 << 30);
+
+        // The first seconds of the next launch: ranks hold the GPUs, rank zero does not answer.
+        let start = capture!("metrics-watch-start.jsonl");
+        let loading: Vec<&str> = start.lines().take(10).collect();
+        ingest(&loading.join("\n"));
+        let loading = group(&store);
+        assert_eq!(loading["launch"], "glm53f-20261119T035303Z-f95d");
+        assert_eq!(loading["running"], true);
+        assert_eq!(loading["serving"], false);
+        assert!(!store.serving("glm53f", "glm53f-20261119T035303Z-f95d"));
+
+        ingest(start);
+        let serving = group(&store);
+        assert_eq!(serving["serving"], true);
+        assert_eq!(serving["latest"]["kv_total_tokens"], 1_366_272);
+        assert!(store.serving("glm53f", "glm53f-20261119T035303Z-f95d"));
+        assert!(!store.serving("glm53f", "glm53f-20261119T034821Z-41b1"));
+    }
+
+    /// The load comparison of 2026-11-19: four requests against the serving group.
+    #[test]
+    fn rates_of_a_recorded_load_match_the_counters() {
+        let text =
+            include_str!("../tests/fixtures/captures/compare-20261119T035745Z/flare-metrics.jsonl");
+        let store = Store::new();
+        for line in text.lines() {
+            store.ingest(&serde_json::from_str(line).unwrap());
+        }
+        let history = store.history(3600, Some("glm53f"));
+        let group = &history["groups"]["glm53f"];
+        assert_eq!(group["latest"]["completed"], 4);
+        let peak = group["peaks"]["prefill_tps"]["value"].as_f64().unwrap();
+        assert!((peak - 3578.6).abs() < 0.1, "{peak}");
+        let peak = group["peaks"]["generation_tps"]["value"].as_f64().unwrap();
+        assert!((peak - 78.4).abs() < 0.1, "{peak}");
+    }
+
     #[test]
     fn an_unreachable_node_keeps_its_last_readings() {
         let store = recorded();
