@@ -7,7 +7,7 @@ use serde::Deserialize;
 
 use crate::Failure;
 
-pub const DEFAULT_LISTEN: &str = "127.0.0.1:7676";
+pub const DEFAULT_LISTEN: &str = "127.0.0.1:7575";
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
 #[serde(default, deny_unknown_fields)]

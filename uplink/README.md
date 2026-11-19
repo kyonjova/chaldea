@@ -13,7 +13,7 @@ the log stream are not implemented yet; see [../TODO.md](../TODO.md).
 ```sh
 cargo build --release --manifest-path uplink/Cargo.toml
 uplink/target/release/chaldea key new aurora      # prints the key once
-uplink/target/release/chaldea uplink --listen 0.0.0.0:7676 --cluster sparks
+uplink/target/release/chaldea uplink --listen 0.0.0.0:7575 --cluster sparks
 ```
 
 | Command | What it does |
@@ -25,7 +25,7 @@ uplink/target/release/chaldea uplink --listen 0.0.0.0:7676 --cluster sparks
 | `chaldea key list`, `chaldea key revoke NAME` | Lists and removes keys; a running server follows the file |
 
 Uplink refuses to serve until a key exists. The default listen address is
-`127.0.0.1:7676`. Listening on another address is plain HTTP: keep it on a
+`127.0.0.1:7575`. Listening on another address is plain HTTP: keep it on a
 trusted network until TLS is added.
 
 ## Configuration
@@ -37,7 +37,7 @@ trusted network until TLS is added.
   ```toml
   flare = "/home/kyo/.local/bin/flare"   # default: flare on PATH
   cluster = "sparks"                      # default: Orbit's own default
-  listen = "0.0.0.0:7676"                 # default: 127.0.0.1:7676
+  listen = "0.0.0.0:7575"                 # default: 127.0.0.1:7575
   public_host = "10.0.20.11"              # host shown in model URLs
   ```
 

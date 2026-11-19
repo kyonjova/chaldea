@@ -55,7 +55,7 @@ Uplink is developed against recorded command output and built and run on
    is `flare agent`. `chaldea uplink --listen ADDR` runs in the foreground,
    `--detach` puts it in the background (log and pid file under
    `~/.local/state/chaldea/`) and `chaldea uplink stop` ends it. No systemd
-   unit for now. The default port is 7676, bound to loopback unless told
+   unit for now. The default port is 7575, bound to loopback unless told
    otherwise.
 5. **Authentication is an API key only.** `chaldea key new NAME` prints the
    secret once and stores its SHA-256 digest in `~/.config/chaldea/keys.toml`;

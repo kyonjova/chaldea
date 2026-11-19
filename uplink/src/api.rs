@@ -8,13 +8,13 @@ use std::convert::Infallible;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use axum::Router;
 use axum::extract::{Query, Request, State};
 use axum::http::{StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
-use axum::{Json, Router};
 use futures_util::Stream;
 use futures_util::StreamExt;
 use serde::Deserialize;
@@ -88,6 +88,18 @@ impl App {
     }
 }
 
+/// A JSON body ending in a newline, so that a shell prompt after `curl` starts on its own
+/// line.
+struct Json(Value);
+
+impl IntoResponse for Json {
+    fn into_response(self) -> Response {
+        let mut body = self.0.to_string();
+        body.push('\n');
+        ([(header::CONTENT_TYPE, "application/json")], body).into_response()
+    }
+}
+
 struct ApiError(StatusCode, String);
 
 impl IntoResponse for ApiError {
@@ -144,7 +156,7 @@ fn with_host(url: &str, host: &str) -> String {
     }
 }
 
-async fn health(State(app): State<Arc<App>>) -> Json<Value> {
+async fn health(State(app): State<Arc<App>>) -> Json {
     Json(json!({
         "status": "ok",
         "version": env!("CARGO_PKG_VERSION"),
@@ -155,7 +167,7 @@ async fn health(State(app): State<Arc<App>>) -> Json<Value> {
 
 /// Nodes with their memory, GPUs and the groups holding them, from the metrics stream; the
 /// free space of each node's core cache from `flare orbit status`.
-async fn cluster(State(app): State<Arc<App>>) -> Json<Value> {
+async fn cluster(State(app): State<Arc<App>>) -> Json {
     let live = app.store.live();
     let (status, warning) = match app.status().await {
         Ok(status) => (Some(status), None),
@@ -186,7 +198,7 @@ async fn cluster(State(app): State<Arc<App>>) -> Json<Value> {
 }
 
 /// Saved groups with their state, and the retained runs that are no longer running.
-async fn groups(State(app): State<Arc<App>>) -> Result<Json<Value>, ApiError> {
+async fn groups(State(app): State<Arc<App>>) -> Result<Json, ApiError> {
     let ls = app.ls().await?;
     let url = |url: &Option<String>| match (&app.config.public_host, url) {
         (Some(host), Some(url)) => Some(with_host(url, host)),
@@ -292,7 +304,7 @@ struct MetricsQuery {
     group: Option<String>,
 }
 
-async fn metrics(State(app): State<Arc<App>>, Query(query): Query<MetricsQuery>) -> Json<Value> {
+async fn metrics(State(app): State<Arc<App>>, Query(query): Query<MetricsQuery>) -> Json {
     let window = query
         .window
         .unwrap_or(DEFAULT_WINDOW)
@@ -368,7 +380,13 @@ mod tests {
             .await
             .unwrap();
         let status = response.status();
+        assert_eq!(
+            response.headers()["content-type"],
+            "application/json",
+            "{path}"
+        );
         let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        assert!(bytes.ends_with(b"}\n"), "{path}");
         (status, serde_json::from_slice(&bytes).unwrap())
     }
 
