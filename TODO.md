@@ -5,26 +5,36 @@ usage: [uplink/README.md](uplink/README.md). Updated 2026-11-18.
 
 ## State
 
-Uplink's read-only side is written and tested on the development machine
-against recorded `flare orbit` output (14 tests, replayed through
-`uplink/tests/fake-flare`). It is pushed to `main`; it has not run on
-`spark-0` yet. Control
-(start, stop, switch, logs) and Aurora are not started.
+Uplink's read-only side is written, tested on the development machine against
+recorded `flare orbit` output (14 tests, replayed through
+`uplink/tests/fake-flare`), and ran on `spark-0` on 2026-11-18 with
+`glm53f` serving idle: health, cluster, groups, metrics and the stream all
+answered with plausible values. Not yet compared against
+`flare orbit dashboard` under load. Control (start, stop, switch, logs) and
+Aurora are not started.
 
-## Next: first run on spark-0
+## Next
 
-- [ ] Build on `spark-0`, create a key, run `chaldea uplink --listen
-      0.0.0.0:7676 --cluster sparks`, and check `/api/health`,
-      `/api/cluster`, `/api/groups`, `/api/metrics` and the stream against
-      `flare orbit dashboard` while a group serves.
-- [ ] Run `uplink/tests/fixtures/capture.sh sparks glm53f mimo26f` while
-      `glm53f` serves and commit its directory: byte-exact fixtures, plus the
-      output and exit statuses of `run` and `stop` (including a start of
-      `mimo26f` while `glm53f` holds the GPUs) that Uplink's control code
-      needs.
+- [ ] Commit and push the `flare-capture-*` directory `capture.sh` wrote on
+      `spark-0` on 2026-11-18 (the run was interrupted with Ctrl-C, so
+      some files may be short or missing), or run it again: byte-exact
+      fixtures, plus the output and exit statuses of `run` and `stop`.
+- [ ] Under load, compare `prefill_tps` and `generation_tps` from
+      `/api/metrics` with `flare orbit dashboard`.
+- [ ] Find out why a start right after a stop gets a smaller KV pool (see
+      Open points) before writing `switch`.
 
 ## Open points
 
+- [ ] Settling time between stop and start. On 2026-11-18 `capture.sh`
+      started `glm53f` within a second of stopping it, and that launch
+      allocated 1,358,336 KV tokens per rank instead of the usual 1,524,992:
+      rank 0 planned a 9.84 GiB cache budget where it normally plans about
+      10.9 GiB, and both ranks take the smaller pool. The likely cause is
+      memory of the stopped process not yet returned on rank 0, not
+      confirmed. `switch` should wait until the nodes' free memory has
+      stopped rising (or a fixed delay) before starting; measure how long
+      that takes.
 - [ ] How `switch` reports progress: a job to poll, or one server-sent event
       stream that ends when rank zero serves or the start fails. Leaning to
       the stream, with the job's last state also readable from

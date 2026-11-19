@@ -57,7 +57,7 @@ struct Uplink {
     #[command(subcommand)]
     command: Option<UplinkCommand>,
 
-    /// Address and port to listen on [default: uplink.toml's listen, else 127.0.0.1:7676].
+    /// Address and port to listen on [default: uplink.toml's listen, else 127.0.0.1:7575].
     #[arg(long, value_name = "ADDR")]
     listen: Option<String>,
 
@@ -321,7 +321,7 @@ mod tests {
             "chaldea",
             "uplink",
             "--listen",
-            "0.0.0.0:7676",
+            "0.0.0.0:7575",
             "--cluster",
             "sparks",
             "--detach",
@@ -331,7 +331,7 @@ mod tests {
             panic!("expected uplink")
         };
         assert!(uplink.command.is_none() && uplink.detach);
-        assert_eq!(uplink.listen.as_deref(), Some("0.0.0.0:7676"));
+        assert_eq!(uplink.listen.as_deref(), Some("0.0.0.0:7575"));
         assert_eq!(uplink.cluster.as_deref(), Some("sparks"));
 
         let cli = Cli::try_parse_from(["chaldea", "uplink", "stop"]).unwrap();
