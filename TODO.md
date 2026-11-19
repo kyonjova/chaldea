@@ -15,14 +15,16 @@ Aurora are not started.
 
 ## Next
 
-- [ ] Commit and push the `flare-capture-*` directory `capture.sh` wrote on
-      `spark-ky00` on 2026-11-18 (the run was interrupted with Ctrl-C, so
-      some files may be short or missing), or run it again: byte-exact
-      fixtures, plus the output and exit statuses of `run` and `stop`.
-- [ ] Under load, compare `prefill_tps` and `generation_tps` from
-      `/api/metrics` with `flare orbit dashboard`.
-- [ ] Find out why a start right after a stop gets a smaller KV pool (see
-      Open points) before writing `switch`.
+On `spark-ky00`, with `glm53f` serving and Uplink running:
+
+- [ ] `UPLINK_API_KEY=... uplink/tests/compare-load.sh`: sends four chat
+      requests and compares Uplink's rates with rates recomputed from raw
+      `flare orbit metrics`. Commit its `uplink-compare-*` directory.
+- [ ] `uplink/tests/fixtures/capture.sh sparks glm53f mimo26f`: byte-exact
+      fixtures, the output and exit statuses of `run` and `stop`, and twenty
+      seconds of metrics after the stop (memory settling). It restarts
+      `glm53f`. Commit its `flare-capture-*` directory; the one from the
+      interrupted run of 2026-11-18 can be deleted.
 
 ## Open points
 
@@ -32,9 +34,18 @@ Aurora are not started.
       rank 0 planned a 9.84 GiB cache budget where it normally plans about
       10.9 GiB, and both ranks take the smaller pool. The likely cause is
       memory of the stopped process not yet returned on rank 0, not
-      confirmed. `switch` should wait until the nodes' free memory has
-      stopped rising (or a fixed delay) before starting; measure how long
-      that takes.
+      confirmed; `capture.sh` now records metrics after the stop to measure
+      it. `switch` should wait until the nodes' free memory has stopped
+      rising (or a fixed delay) before starting.
+- [ ] Pinning the KV cache size. Flare has no option that takes KV bytes or
+      tokens. By default the pool is whatever is free at launch minus the
+      reserve, so it varies. Two serving options bound it, both saved in the
+      group definition: `--memory-limit SIZE` (for example `105G`) caps what
+      Flare occupies per GPU, so the pool is the same on every launch that
+      finds that much memory free; `--kv-cache-limit context` caps the pool
+      at one prepared context (1,048,576 tokens for the GLM core). Either is
+      a ceiling, not a floor. Decide whether the saved groups should carry
+      one, and with what value (read the `Plan cache` line of a launch).
 - [ ] How `switch` reports progress: a job to poll, or one server-sent event
       stream that ends when rank zero serves or the start fails. Leaning to
       the stream, with the job's last state also readable from

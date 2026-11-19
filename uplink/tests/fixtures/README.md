@@ -15,3 +15,8 @@ and `../fake-flare` replays them.
 `capture.sh` records all of them again on the controller host, byte for byte.
 Given a running group it also records the output and exit status of a start
 and a stop, and given a second group, of a start while the GPUs are held.
+
+`../compare-load.sh` is a different check, for a running Uplink: it records
+`flare orbit metrics --watch` beside Uplink's event stream while it sends a
+few chat requests to the serving model, and `../compare_rates.py` reports
+whether Uplink's rates match rates recomputed from the raw counters.
