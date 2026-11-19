@@ -4,6 +4,7 @@
 #
 #   UPLINK_API_KEY=chu_... compare-load.sh [SECONDS]
 #
+# The key must be on the command line as above or exported (`export UPLINK_API_KEY=chu_...`).
 # It records `flare orbit metrics --watch` and Uplink's event stream side by side for SECONDS
 # (default 45), sends a few chat requests to the model five seconds in, and prints how the two
 # compare. Everything is kept in a new uplink-compare-<time> directory.
@@ -22,7 +23,12 @@ load=${LOAD:-4}
 max_tokens=${MAX_TOKENS:-300}
 here=$(cd "$(dirname "$0")" && pwd)
 say() { echo "compare: $*" >&2; }
-: "${UPLINK_API_KEY:?set UPLINK_API_KEY to a key from chaldea key new}"
+if [ -z "${UPLINK_API_KEY:-}" ]; then
+  say "UPLINK_API_KEY is not set in this script's environment."
+  say "A variable assigned on its own line stays in the shell; export it, or put it on the"
+  say "command line:  UPLINK_API_KEY=chu_... $0"
+  exit 1
+fi
 
 out=uplink-compare-$(date -u +%Y%m%dT%H%M%SZ)
 mkdir "$out" || exit 1
