@@ -1,0 +1,131 @@
+[rank 0 spark-ky00] [ PENDING  ] Verify core.  0.0s
+[rank 1 spark-ky01] [ PENDING  ] Verify cached rank core.  0.0s
+[rank 1 spark-ky01] [    OK    ] Verify cached rank core.  rank 1 cached  0.0s
+[rank 1 spark-ky01] [ PENDING  ] Verify core.  0.0s
+[rank 0 spark-ky00] [    OK    ] Verify core.  signatures  0.1s
+[rank 1 spark-ky01] [    OK    ] Verify core.  signatures  0.1s
+[rank 1 spark-ky01] [ PENDING  ] Verify stored data.  0.0s
+[rank 1 spark-ky01] [    OK    ] Verify stored data.  0.0 GiB  0.0s
+[rank 0 spark-ky00] [ PENDING  ] Verify stored data.  0.0s
+[rank 1 spark-ky01] [ PENDING  ] Prepare model.  0.0s
+[rank 1 spark-ky01] [    OK    ] Prepare model.  1 rank  0.0s
+[rank 1 spark-ky01] [ PENDING  ] Initialize GPU.  0.0s
+[rank 1 spark-ky01] [    OK    ] Initialize GPU.  GPU 0 · SM121  0.2s
+[rank 1 spark-ky01] [ PENDING  ] Allocate model memory.  0.0s
+[rank 1 spark-ky01] [    OK    ] Allocate model memory.  89.7 GiB GPU · 0.3 GiB host  2.9s
+[rank 1 spark-ky01] [ PENDING  ] Load weights.  0.0s
+[rank 1 spark-ky01] [    OK    ] Load weights.  84.0 GiB  8.9s
+[rank 1 spark-ky01] [ PENDING  ] Prepare kernels.  0.0s
+[rank 1 spark-ky01] [    OK    ] Prepare kernels.  3688 kernels  0.4s
+[rank 1 spark-ky01] [ PENDING  ] Prepare execution.  0.0s
+[rank 1 spark-ky01] [    OK    ] Prepare execution.  concurrency 16  1.0s
+[rank 1 spark-ky01] [ PENDING  ] Plan cache.  0.0s
+[rank 1 spark-ky01] [    OK    ] Plan cache.  per GPU: 93.94 GiB loaded · 14.97 GiB cache budget · limit 117GiB  0.0s
+[rank 1 spark-ky01] [ PENDING  ] Allocate cache.  0.0s
+[rank 0 spark-ky00] [    OK    ] Verify stored data.  0.0 GiB  0.0s
+[rank 0 spark-ky00] [ PENDING  ] Verify core.  0.0s
+[rank 1 spark-ky01] [    OK    ] Allocate cache.  14.9 GiB · 2172416 KV tokens · 168 shared snapshot slots · limited by memory  0.7s
+[rank 1 spark-ky01] [ PENDING  ] Connect RoCE transport.  0.0s
+[rank 1 spark-ky01] [    OK    ] Connect RoCE transport.  2 rails per peer: rank 0 direct rocep1s0f0,roceP2p1s0f0  0.1s
+[rank 1 spark-ky01] [ PENDING  ] Join host prefix stores.  0.0s
+[rank 1 spark-ky01] [    OK    ] Join host prefix stores.  none  0.0s
+[rank 1 spark-ky01] Serving rank 1 of 2 for rank zero at 10.0.100.10:29800
+[rank 1 spark-ky01] [flare] frame completion wait: WFET
+[rank 0 spark-ky00] [ PENDING  ] Wait for tensor-parallel hosts.  0.0s
+[rank 1 spark-ky01] [ PENDING  ] Verify cached rank core.  0.0s
+[rank 1 spark-ky01] [    OK    ] Verify cached rank core.  rank 1 cached  0.0s
+[rank 1 spark-ky01] exited with status 0
+[rank 0 spark-ky00] [    OK    ] Verify core.  signatures  0.1s
+[rank 0 spark-ky00] [    OK    ] Wait for tensor-parallel hosts.  1 peer ranks  0.1s
+[rank 0 spark-ky00] [ PENDING  ] Distribute rank cores over CX7.  0.0s
+[rank 0 spark-ky00] [    OK    ] Distribute rank cores over CX7.  all rank cores verified  0.1s
+[rank 1 spark-ky01] [ PENDING  ] Verify core.  0.0s
+[rank 0 spark-ky00] [ PENDING  ] Prepare model.  0.0s
+[rank 0 spark-ky00] [    OK    ] Prepare model.  1 rank  0.0s
+[rank 1 spark-ky01] [    OK    ] Verify core.  signatures  0.1s
+[rank 0 spark-ky00] [ PENDING  ] Verify stored data.  0.0s
+[rank 0 spark-ky00] [ PENDING  ] Initialize GPU.  0.0s
+[rank 0 spark-ky00] [    OK    ] Initialize GPU.  GPU 0 · SM121  0.2s
+[rank 1 spark-ky01] [ PENDING  ] Verify stored data.  0.0s
+[rank 1 spark-ky01] [    OK    ] Verify stored data.  0.0 GiB  0.0s
+[rank 1 spark-ky01] [ PENDING  ] Prepare model.  0.0s
+[rank 1 spark-ky01] [    OK    ] Prepare model.  1 rank  0.0s
+[rank 1 spark-ky01] [ PENDING  ] Initialize GPU.  0.0s
+[rank 1 spark-ky01] [    OK    ] Initialize GPU.  GPU 0 · SM121  0.3s
+[rank 1 spark-ky01] [ PENDING  ] Allocate model memory.  0.0s
+[rank 1 spark-ky01] [    OK    ] Allocate model memory.  89.7 GiB GPU · 0.3 GiB host  3.2s
+[rank 1 spark-ky01] [ PENDING  ] Load weights.  0.0s
+[rank 1 spark-ky01] [    OK    ] Load weights.  84.0 GiB  9.1s
+[rank 1 spark-ky01] [ PENDING  ] Prepare kernels.  0.0s
+[rank 1 spark-ky01] [    OK    ] Prepare kernels.  3688 kernels  0.4s
+[rank 1 spark-ky01] [ PENDING  ] Prepare execution.  0.0s
+[rank 1 spark-ky01] [    OK    ] Prepare execution.  concurrency 16  1.0s
+[rank 1 spark-ky01] [ PENDING  ] Plan cache.  0.0s
+[rank 1 spark-ky01] [    OK    ] Plan cache.  per GPU: 93.69 GiB loaded · 10.98 GiB cache budget · reserve 4GiB  0.0s
+[rank 1 spark-ky01] [ PENDING  ] Allocate cache.  0.0s
+[rank 1 spark-ky01] [    OK    ] Allocate cache.  9.9 GiB · 1366272 KV tokens · 106 shared snapshot slots · limited by memory  0.5s
+[rank 1 spark-ky01] [ PENDING  ] Connect RoCE transport.  0.0s
+[rank 1 spark-ky01] [    OK    ] Connect RoCE transport.  2 rails per peer: rank 0 direct rocep1s0f0,roceP2p1s0f0  0.1s
+[rank 1 spark-ky01] [ PENDING  ] Join host prefix stores.  0.0s
+[rank 0 spark-ky00] [    OK    ] Verify stored data.  0.0 GiB  0.0s
+[rank 0 spark-ky00] [ PENDING  ] Allocate model memory.  0.0s
+[rank 0 spark-ky00] [    OK    ] Allocate model memory.  89.7 GiB GPU · 0.3 GiB host  2.9s
+[rank 1 spark-ky01] [    OK    ] Join host prefix stores.  none  0.0s
+[rank 1 spark-ky01] Serving rank 1 of 2 for rank zero at 10.0.100.10:29800
+[rank 1 spark-ky01] [flare] frame completion wait: WFET
+[rank 0 spark-ky00] [ PENDING  ] Load weights.  0.0s
+[rank 0 spark-ky00] [    OK    ] Load weights.  84.0 GiB  9.0s
+[rank 0 spark-ky00] [ PENDING  ] Prepare kernels.  0.0s
+[rank 0 spark-ky00] [    OK    ] Prepare kernels.  3688 kernels  0.4s
+[rank 0 spark-ky00] [ PENDING  ] Prepare execution.  0.0s
+[rank 0 spark-ky00] [    OK    ] Prepare execution.  concurrency 16  1.0s
+[rank 0 spark-ky00] [ PENDING  ] Plan cache.  0.0s
+[rank 0 spark-ky00] [    OK    ] Plan cache.  per GPU: 93.91 GiB loaded · 14.94 GiB cache budget · limit 117GiB  0.0s
+[rank 0 spark-ky00] [ PENDING  ] Wait for tensor-parallel hosts.  0.0s
+[rank 0 spark-ky00] [ PENDING  ] Allocate cache.  0.0s
+[rank 0 spark-ky00] [    OK    ] Allocate cache.  14.9 GiB · 2172416 KV tokens · 168 shared snapshot slots · limited by memory  0.7s
+[rank 0 spark-ky00] [ PENDING  ] Read model configuration.  0.0s
+[rank 0 spark-ky00] [    OK    ] Read model configuration.  nvidia/GLM-5.3-Flash-FP4-Local  0.0s
+[rank 0 spark-ky00] [ PENDING  ] Load tokenizer.  0.0s
+[rank 0 spark-ky00] [ PENDING  ] Connect RoCE transport.  0.0s
+[rank 0 spark-ky00] [    OK    ] Connect RoCE transport.  2 rails per peer: rank 1 direct rocep1s0f0,roceP2p1s0f0  0.1s
+[rank 0 spark-ky00] [ PENDING  ] Join host prefix stores.  0.0s
+[rank 0 spark-ky00] [    OK    ] Join host prefix stores.  none  0.0s
+[rank 0 spark-ky00] [    OK    ] Load tokenizer.  154880 token vocabulary  0.4s
+[rank 0 spark-ky00] [    OK    ] Wait for tensor-parallel hosts.  1 peer ranks  0.0s
+[rank 0 spark-ky00] [ PENDING  ] Start server.  0.0s
+[rank 0 spark-ky00] [flare] frame completion wait: WFET
+[rank 0 spark-ky00] [    OK    ] Start server.  http://0.0.0.0:7777 · 1048576 tokens/request  0.6s
+[rank 0 spark-ky00] [ PENDING  ] Shut down server.  0.0s
+[rank 0 spark-ky00] [    OK    ] Shut down server.  1.7s
+[rank 0 spark-ky00] [ PENDING  ] Distribute rank cores over CX7.  0.0s
+[rank 0 spark-ky00] exited with status 0
+[rank 0 spark-ky00] [    OK    ] Distribute rank cores over CX7.  all rank cores verified  0.2s
+[rank 0 spark-ky00] [ PENDING  ] Prepare model.  0.0s
+[rank 0 spark-ky00] [    OK    ] Prepare model.  1 rank  0.0s
+[rank 0 spark-ky00] [ PENDING  ] Initialize GPU.  0.0s
+[rank 0 spark-ky00] [    OK    ] Initialize GPU.  GPU 0 · SM121  0.2s
+[rank 0 spark-ky00] [ PENDING  ] Allocate model memory.  0.0s
+[rank 0 spark-ky00] [    OK    ] Allocate model memory.  89.7 GiB GPU · 0.3 GiB host  2.9s
+[rank 0 spark-ky00] [ PENDING  ] Load weights.  0.0s
+[rank 0 spark-ky00] [    OK    ] Load weights.  84.0 GiB  9.2s
+[rank 0 spark-ky00] [ PENDING  ] Prepare kernels.  0.0s
+[rank 0 spark-ky00] [    OK    ] Prepare kernels.  3688 kernels  0.4s
+[rank 0 spark-ky00] [ PENDING  ] Prepare execution.  0.0s
+[rank 0 spark-ky00] [    OK    ] Prepare execution.  concurrency 16  0.9s
+[rank 0 spark-ky00] [ PENDING  ] Plan cache.  0.0s
+[rank 0 spark-ky00] [    OK    ] Plan cache.  per GPU: 93.68 GiB loaded · 9.88 GiB cache budget · reserve 4GiB  0.0s
+[rank 0 spark-ky00] [ PENDING  ] Allocate cache.  0.0s
+[rank 0 spark-ky00] [    OK    ] Allocate cache.  9.9 GiB · 1366272 KV tokens · 106 shared snapshot slots · limited by memory  0.5s
+[rank 0 spark-ky00] [ PENDING  ] Read model configuration.  0.0s
+[rank 0 spark-ky00] [    OK    ] Read model configuration.  nvidia/GLM-5.3-Flash-FP4-Local  0.0s
+[rank 0 spark-ky00] [ PENDING  ] Load tokenizer.  0.0s
+[rank 0 spark-ky00] [ PENDING  ] Connect RoCE transport.  0.0s
+[rank 0 spark-ky00] [    OK    ] Connect RoCE transport.  2 rails per peer: rank 1 direct rocep1s0f0,roceP2p1s0f0  0.1s
+[rank 0 spark-ky00] [ PENDING  ] Join host prefix stores.  0.0s
+[rank 0 spark-ky00] [    OK    ] Join host prefix stores.  none  0.0s
+[rank 0 spark-ky00] [    OK    ] Load tokenizer.  154880 token vocabulary  0.5s
+[rank 0 spark-ky00] [ PENDING  ] Start server.  0.0s
+[rank 0 spark-ky00] [flare] frame completion wait: WFET
+[rank 0 spark-ky00] [    OK    ] Start server.  http://0.0.0.0:7777 · 1048576 tokens/request  0.7s
+detached from cluster sparks; its group keeps running

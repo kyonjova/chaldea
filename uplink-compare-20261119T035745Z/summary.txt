@@ -1,0 +1,12 @@
+group glm53f: 44 raw reads over 43.1 s, 45 Uplink points
+  prompt tokens prefilled: 21068
+  tokens generated: 1200
+  requests completed: 4
+reads seen by both watchers: 44
+prefill_tps: peak 3578.6 recomputed, 3578.6 from Uplink
+  same value at 44 of 44 common reads; largest relative difference 0.0%
+generation_tps: peak 78.4 recomputed, 78.4 from Uplink
+  same value at 44 of 44 common reads; largest relative difference 0.0%
+Uplink peak for the launch, prefill_tps: 3578.6
+Uplink peak for the launch, generation_tps: 78.4
+RESULT: Uplink's rates agree with the recomputed rates
