@@ -1,0 +1,1 @@
+Error: "rank 0 cannot run on spark-0: gpu 0 NVIDIA GB10 is held by group glm53f-20261119T034821Z-41b1"
