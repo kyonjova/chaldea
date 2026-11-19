@@ -41,6 +41,10 @@ if [ -n "$group" ]; then
     > "$out/stop-when-stopped.stdout" 2> "$out/stop-when-stopped.stderr"
   echo $? > "$out/stop-when-stopped.exit"
   flare orbit ls --cluster "$cluster" --json > "$out/ls-stopped.json"
+  # How long the nodes take to get their memory back after a stop: a start that follows a
+  # stop at once has been seen to size a smaller KV cache.
+  say "20 s of metrics after the stop"
+  timeout 20 flare orbit metrics --cluster "$cluster" --watch > "$out/metrics-watch-after-stop.jsonl"
   say "starting $group"
   flare orbit run --name "$group" --cluster "$cluster" --detach \
     > "$out/run.stdout" 2> "$out/run.stderr"
