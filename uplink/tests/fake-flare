@@ -1,0 +1,19 @@
+#!/bin/sh
+# Stands in for `flare` in tests and on a machine without a cluster: replays the output
+# recorded under fixtures/. FAKE_FLARE_PERIOD is the delay between metrics lines in seconds
+# (default 1).
+fixtures=$(dirname "$0")/fixtures
+case "$*" in
+  "--version") echo "flare fake" ;;
+  "orbit ls "*|"orbit ls") cat "$fixtures/ls.json" ;;
+  "orbit status "*|"orbit status") cat "$fixtures/status.json" ;;
+  "orbit cores "*|"orbit cores") cat "$fixtures/cores.json" ;;
+  "orbit metrics "*"--watch"*)
+    while IFS= read -r line; do
+      printf '%s\n' "$line"
+      sleep "${FAKE_FLARE_PERIOD:-1}"
+    done < "$fixtures/metrics-watch.jsonl"
+    echo 'Error: "end of the recording"' >&2
+    exit 1 ;;
+  *) echo "Error: \"fake flare does not implement: $*\"" >&2; exit 2 ;;
+esac

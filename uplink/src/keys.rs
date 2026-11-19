@@ -1,0 +1,219 @@
+//! API keys: random secrets shown once, stored as SHA-256 digests.
+//!
+//! A key is `chu_` followed by 32 random bytes in hex. The secret has 256 bits of entropy, so
+//! an unsalted digest is enough: there is nothing to guess. Keys live in `keys.toml` in the
+//! configuration directory, apart from the hand-edited `uplink.toml`.
+
+use std::fs;
+use std::io::Write;
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::{Path, PathBuf};
+use std::time::SystemTime;
+
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+
+use crate::Failure;
+
+const PREFIX: &str = "chu_";
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Entry {
+    pub name: String,
+    pub sha256: String,
+    /// Unix seconds.
+    pub created: u64,
+}
+
+#[derive(Default, Serialize, Deserialize)]
+struct Stored {
+    #[serde(default)]
+    key: Vec<Entry>,
+}
+
+/// The key file and the entries last read from it.
+pub struct Keys {
+    path: PathBuf,
+    modified: Option<SystemTime>,
+    entries: Vec<Entry>,
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+pub fn digest(key: &str) -> String {
+    hex(&Sha256::digest(key.as_bytes()))
+}
+
+/// A fresh secret. It is never stored; only its digest is.
+pub fn generate() -> Result<String, Failure> {
+    let mut bytes = [0u8; 32];
+    getrandom::fill(&mut bytes).map_err(|error| format!("cannot read random bytes: {error}"))?;
+    Ok(format!("{PREFIX}{}", hex(&bytes)))
+}
+
+/// Compare without stopping at the first differing byte.
+fn same(left: &str, right: &str) -> bool {
+    left.len() == right.len()
+        && left
+            .bytes()
+            .zip(right.bytes())
+            .fold(0u8, |difference, (a, b)| difference | (a ^ b))
+            == 0
+}
+
+impl Keys {
+    pub fn open(directory: &Path) -> Result<Self, Failure> {
+        let mut keys = Self {
+            path: directory.join("keys.toml"),
+            modified: None,
+            entries: Vec::new(),
+        };
+        keys.reload()?;
+        Ok(keys)
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    pub fn entries(&self) -> &[Entry] {
+        &self.entries
+    }
+
+    fn reload(&mut self) -> Result<(), Failure> {
+        match fs::read_to_string(&self.path) {
+            Ok(text) => {
+                let stored: Stored = toml::from_str(&text)
+                    .map_err(|error| format!("{}: {error}", self.path.display()))?;
+                self.entries = stored.key;
+                self.modified = fs::metadata(&self.path).and_then(|m| m.modified()).ok();
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                self.entries.clear();
+                self.modified = None;
+            }
+            Err(error) => return Err(format!("{}: {error}", self.path.display()).into()),
+        }
+        Ok(())
+    }
+
+    /// Read the file again when it changed on disk, so `chaldea key new` and `revoke` take
+    /// effect in a running server. A file that fails to parse keeps the previous entries.
+    pub fn refresh(&mut self) {
+        let modified = fs::metadata(&self.path).and_then(|m| m.modified()).ok();
+        if modified != self.modified {
+            let previous = std::mem::take(&mut self.entries);
+            if self.reload().is_err() {
+                self.entries = previous;
+                self.modified = modified;
+            }
+        }
+    }
+
+    fn save(&mut self) -> Result<(), Failure> {
+        if let Some(parent) = self.path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let text = toml::to_string(&Stored {
+            key: self.entries.clone(),
+        })?;
+        let temporary = self.path.with_extension("toml.tmp");
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(&temporary)?;
+        file.write_all(text.as_bytes())?;
+        file.sync_all()?;
+        fs::rename(&temporary, &self.path)?;
+        self.modified = fs::metadata(&self.path).and_then(|m| m.modified()).ok();
+        Ok(())
+    }
+
+    /// Add a key under `name` and return its secret.
+    pub fn create(&mut self, name: &str) -> Result<String, Failure> {
+        if name.is_empty()
+            || !name
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c))
+        {
+            return Err("a key name uses letters, digits, '-', '_' and '.'".into());
+        }
+        if self.entries.iter().any(|entry| entry.name == name) {
+            return Err(format!("a key named {name} exists; revoke it first").into());
+        }
+        let secret = generate()?;
+        self.entries.push(Entry {
+            name: name.to_owned(),
+            sha256: digest(&secret),
+            created: SystemTime::now()
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .map_or(0, |d| d.as_secs()),
+        });
+        self.save()?;
+        Ok(secret)
+    }
+
+    pub fn revoke(&mut self, name: &str) -> Result<(), Failure> {
+        let before = self.entries.len();
+        self.entries.retain(|entry| entry.name != name);
+        if self.entries.len() == before {
+            return Err(format!("no key named {name}").into());
+        }
+        self.save()
+    }
+
+    /// The name of the key `presented` matches.
+    pub fn verify(&self, presented: &str) -> Option<&str> {
+        if !presented.starts_with(PREFIX) {
+            return None;
+        }
+        let digest = digest(presented);
+        let mut found = None;
+        for entry in &self.entries {
+            if same(&entry.sha256, &digest) {
+                found = Some(entry.name.as_str());
+            }
+        }
+        found
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn keys_are_stored_as_digests_and_verified_after_a_reload() {
+        let directory = std::env::temp_dir().join(format!("chaldea-keys-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&directory);
+        let mut keys = Keys::open(&directory).unwrap();
+        assert!(keys.entries().is_empty());
+        let secret = keys.create("aurora").unwrap();
+        assert!(secret.starts_with("chu_") && secret.len() == 4 + 64);
+        assert!(keys.create("aurora").is_err());
+        assert!(keys.create("bad name").is_err());
+
+        let text = fs::read_to_string(keys.path()).unwrap();
+        assert!(!text.contains(&secret));
+        use std::os::unix::fs::PermissionsExt;
+        let mode = fs::metadata(keys.path()).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+
+        let mut reopened = Keys::open(&directory).unwrap();
+        assert_eq!(reopened.verify(&secret), Some("aurora"));
+        assert_eq!(reopened.verify("chu_wrong"), None);
+        assert_eq!(reopened.verify(&secret[4..]), None);
+
+        keys.revoke("aurora").unwrap();
+        assert!(keys.revoke("aurora").is_err());
+        // The other handle sees the revocation once the file's timestamp differs.
+        reopened.modified = None;
+        reopened.refresh();
+        assert_eq!(reopened.verify(&secret), None);
+        let _ = fs::remove_dir_all(&directory);
+    }
+}
