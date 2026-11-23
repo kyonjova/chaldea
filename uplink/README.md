@@ -23,7 +23,12 @@ uplink/target/release/chaldea uplink --listen 0.0.0.0:7575 --cluster sparks
 | `chaldea uplink --detach ...` | Serves in the background; output goes to `~/.local/state/chaldea/uplink.log` |
 | `chaldea uplink stop` | Stops the running server |
 | `chaldea key new [NAME]` | Creates an API key and prints its secret once |
-| `chaldea key list`, `chaldea key revoke NAME` | Lists and removes keys; a running server follows the file |
+| `chaldea key reset [NAME]` | Replaces a key's secret and prints the new one once; the old one stops working |
+| `chaldea key list`, `chaldea key revoke NAME` | Lists and removes keys |
+
+A running server follows `keys.toml`, so `new`, `reset` and `revoke` take
+effect without a restart. A secret cannot be shown again; a lost one is
+replaced with `chaldea key reset`.
 
 Uplink refuses to serve until a key exists. The default listen address is
 `127.0.0.1:7575`. Listening on another address is plain HTTP: keep it on a
