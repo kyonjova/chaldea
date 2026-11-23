@@ -1,0 +1,3 @@
+# /etc/sudoers.d/chaldea-drop-caches (mode 0440). Lets the operator's user run exactly one
+# command as root without a password. Replace kyo with the user Uplink runs as.
+kyo ALL=(root) NOPASSWD: /usr/local/sbin/chaldea-drop-caches

@@ -5,20 +5,28 @@ usage: [uplink/README.md](uplink/README.md). Updated 2026-11-18.
 
 ## State
 
-Uplink's read-only side is written and tested (17 tests), partly against
-byte-exact captures from the cluster. On `spark-0` it serves health,
-cluster, groups, metrics and the stream, and under a load of four requests
-its prefill and generation rates equalled rates recomputed from raw
-`flare orbit metrics` at all 44 reads. Control (start, stop, switch, logs)
-and Aurora are not started.
+Uplink reads the cluster and controls it: health, cluster, groups, metrics,
+the event stream, start, stop, switch, the operation status and a launch's
+log stream. 25 tests pass on the development machine, the control ones
+against a fake cluster (`uplink/tests/fake-flare` with `FAKE_FLARE_STATE`)
+whose messages and exit statuses follow the captures. The read-only side has
+run on `spark-0`, and under load its rates equalled rates recomputed from
+raw `flare orbit metrics`. **The control routes have not run against the
+real cluster.** Aurora is not started.
 
 ## Next
 
-- [ ] Control in Uplink (section below). The captures settle what the
-      commands print and return; see docs/design.md.
-- [ ] On `spark-0`: what holds about a gibibyte more memory on rank 0 than
-      on earlier launches (`free -m`, `ps -eo rss,args --sort=-rss | head`).
-      ComfyUI listening on port 7676 is the first suspect.
+On `spark-0`, after a pull and rebuild:
+
+- [ ] First real control run: `POST /api/switch` between two groups, a
+      refused plain start, a stop, and `GET /api/groups/NAME/logs` during a
+      start. Send `GET /api/operation` after each.
+- [ ] Install `uplink/examples/purge` on both nodes and read the
+      `MemAvailable` figures it prints: they show whether dropping the file
+      cache gives a launch more KV cache. Then set `pre_start`.
+- [ ] What holds about a gibibyte more memory on rank 0 than on earlier
+      launches (`free -m`, `ps -eo rss,args --sort=-rss | head`). ComfyUI on
+      port 7676 is the first suspect.
 
 ## Open points
 
@@ -27,13 +35,12 @@ and Aurora are not started.
       carry `--memory-limit SIZE` with a cap low enough to bind, for a pool
       that is the same on every launch, and how much memory to leave for
       everything else on the node.
-- [ ] How `switch` reports progress: a job to poll, or one server-sent event
-      stream that ends when rank zero serves or the start fails. Leaning to
-      the stream, with the job's last state also readable from
-      `/api/groups`.
-- [ ] How long a start may take before Uplink calls it failed. A cold start
-      of a packed core spends minutes verifying, and a plain-path definition
-      copies the core first; the directory-form GLM core serves in 17 s.
+- [ ] The start timeout is `start_timeout_seconds`, 1800 by default, and
+      covers `flare orbit run` and loading each. Revisit once the slow cases
+      (packed cores, plain-path definitions that copy the core) have been
+      timed through Uplink.
+- [ ] Operation progress is polled from `GET /api/operation`. Add an event
+      stream for it if Aurora's polling turns out clumsy.
 
 ## Uplink
 
@@ -54,17 +61,22 @@ Done:
 - [x] `GET /api/health`, `/api/cluster`, `/api/groups`, `/api/metrics`,
       `/api/metrics/stream`.
 
-Control:
-- [ ] `POST /api/groups/{name}/start`: refuse with the holder's name when
-      another group holds the GPUs.
-- [ ] `POST /api/groups/{name}/stop`.
-- [ ] `POST /api/switch`: stop the holder, start the target, wait until
-      rank zero serves. One control operation at a time.
-- [ ] `GET /api/groups/{name}/logs`: server-sent events from a
-      `flare orbit attach` child, attached by launch identifier (attaching
-      by name interleaves every retained launch of that name).
-- [ ] No automatic restart anywhere; a failed start returns its log tail.
-- [ ] Audit log of starts, stops and switches with the key name that asked.
+Control, done:
+- [x] `POST /api/groups/{name}/start`, refused with the holders' names when
+      other groups hold the nodes.
+- [x] `POST /api/groups/{name}/stop` and `POST /api/switch`, refused while
+      the group to stop works on requests unless `force` is set.
+- [x] `GET /api/operation`; one operation at a time; no automatic restart;
+      a failed start carries the launch's output.
+- [x] `GET /api/groups/{name}/logs`, attached by launch identifier.
+- [x] `pre_start` command before every start, with an example that drops the
+      file cache on every node (`uplink/examples/purge`).
+- [x] Audit log of starts, stops and switches with the key name that asked.
+
+Control, to do:
+- [ ] When the metrics stream is down a start cannot see rank zero serve and
+      runs into its timeout; fall back to one-shot `flare orbit metrics`.
+- [ ] A way to cancel a running operation.
 
 Smaller:
 - [ ] Cores and cache disk use per node (`flare orbit cores --json`).
@@ -79,6 +91,10 @@ Smaller:
 - [ ] Overview, models and metrics views, including the peak rates.
 - [ ] Start button on a stopped model while another runs: confirmation
       "Stop the current model to run this one?", then switch.
+- [ ] When the model to stop is busy (`active` or `pending` above zero in
+      `/api/groups`, or a 409 with `busy`): a second, stronger confirmation
+      naming the number of requests that would be cut off, then the request
+      again with `force`. Show idle or active beside the running model.
 - [ ] Dockerfile and a compose example. The development machine has no
       Docker installed.
 
@@ -94,6 +110,9 @@ Smaller:
       whether Uplink calls that script or takes over its job; status, start
       and stop routes; its memory use in the cluster view; and what the
       model start should say when ComfyUI is running.
+- [ ] The same busy check as for groups: ComfyUI's `/queue` reports running
+      and pending jobs, so stopping it mid-generation can require `force`
+      and Aurora can ask first.
 
 ## Later
 
