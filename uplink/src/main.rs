@@ -6,6 +6,7 @@
 
 mod api;
 mod config;
+mod control;
 mod flare;
 mod keys;
 mod metrics;
@@ -250,6 +251,7 @@ async fn serve(directory: PathBuf, uplink: Uplink) -> Result<(), Failure> {
     let flare = flare::Flare {
         program: config.flare.clone(),
         cluster: config.cluster.clone(),
+        environment: Vec::new(),
     };
     let version = flare.version().await;
     if version.is_none() {
@@ -272,7 +274,14 @@ async fn serve(directory: PathBuf, uplink: Uplink) -> Result<(), Failure> {
 
     let store = Arc::new(metrics::Store::new());
     let watcher = tokio::spawn(metrics::supervise(flare.clone(), store.clone()));
-    let app = Arc::new(api::App::new(config, flare, store, keys, version));
+    let app = Arc::new(api::App::new(
+        config,
+        flare,
+        store,
+        keys,
+        version,
+        config::state_directory(),
+    ));
     eprintln!("uplink: serving http://{address}/api (Ctrl-C stops)");
     let server = axum::serve(listener, api::router(app)).with_graceful_shutdown(shutdown_signal());
     tokio::select! {

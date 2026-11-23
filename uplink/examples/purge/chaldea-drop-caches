@@ -1,0 +1,13 @@
+#!/bin/sh
+# Drop the Linux file cache on this node and report what it changed. Root only: installed as
+# /usr/local/sbin/chaldea-drop-caches, owned by root, and reached through the sudoers rule
+# beside this file. It takes no arguments, so that rule allows nothing else.
+#
+# Flare sizes its KV cache from MemAvailable, which already counts most of the file cache as
+# available; the MemAvailable figures below show what the drop is worth to a launch.
+field() { awk -v name="$1:" '$1 == name {print int($2 / 1024)}' /proc/meminfo; }
+available=$(field MemAvailable)
+free=$(field MemFree)
+sync
+echo 3 > /proc/sys/vm/drop_caches || exit 1
+echo "$(uname -n): MemAvailable $available -> $(field MemAvailable) MiB, MemFree $free -> $(field MemFree) MiB"

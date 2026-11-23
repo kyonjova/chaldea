@@ -1,0 +1,48 @@
+# Dropping the file cache before a start
+
+Uplink can run one command before every start (`pre_start` in `uplink.toml`),
+after the previous group has stopped and before `flare orbit run`. These files
+make that command drop the Linux file cache on every node of the group, so a
+launch finds as much memory available as possible when it sizes its KV cache.
+
+Uplink itself never runs as root. The privilege is one root-owned script with
+no arguments and a sudoers rule that allows only that script.
+
+## Install
+
+On every node (both Sparks):
+
+```sh
+sudo install -o root -g root -m 0755 chaldea-drop-caches /usr/local/sbin/chaldea-drop-caches
+sudo install -o root -g root -m 0440 chaldea-drop-caches.sudoers /etc/sudoers.d/chaldea-drop-caches
+sudo visudo -cf /etc/sudoers.d/chaldea-drop-caches     # must print "parsed OK"
+sudo -n /usr/local/sbin/chaldea-drop-caches            # prints the before and after figures
+```
+
+Edit the user name in the sudoers file first if it is not `kyo`.
+
+On the node that runs Uplink:
+
+```sh
+install -m 0755 chaldea-purge-all ~/.local/bin/chaldea-purge-all
+ssh -o BatchMode=yes spark-ky01 true                   # must succeed without a prompt
+CHALDEA_NODES="spark-ky00 spark-ky01" chaldea-purge-all
+```
+
+Then in `~/.config/chaldea/uplink.toml`:
+
+```toml
+pre_start = ["/home/kyo/.local/bin/chaldea-purge-all"]
+```
+
+and restart Uplink. The command's output appears in the log of every start
+and switch (`GET /api/operation`). If it fails, the start goes ahead and the
+log says so.
+
+## What to expect
+
+Flare sizes the KV cache from `MemAvailable`, and the kernel already counts
+most of the file cache as available. The drop therefore raises `MemAvailable`
+by much less than it raises `MemFree`; the script prints both so the effect on
+a launch can be read directly. Whether it is worth running is a measurement to
+make on the nodes, not a given.

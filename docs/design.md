@@ -3,7 +3,7 @@
 Chaldea is an operator console for a Flare (HyperFlare) cluster: see what the
 nodes and the running model are doing, and switch which saved model group is
 serving, without typing `flare orbit` commands. Uplink's read-only routes are
-implemented; control and Aurora are not. The task list is
+and control routes are implemented; Aurora is not. The task list is
 [TODO.md](../TODO.md).
 
 Decisions below were taken between 2026-11-06 and 2026-11-18. The earlier
@@ -67,11 +67,21 @@ Uplink is developed against recorded command output and built and run on
    client: the operator creates definitions with `flare orbit run
    --persistent` from the shell.
 7. **Starting never stops anything implicitly.** `start` refuses when another
-   group holds the GPUs and says which one. `switch` is the explicit
-   operation: stop the holder, start the target, wait until rank zero
-   serves. A failed start is reported with its log; **nothing is restarted
-   automatically**, neither the previous group after a failed switch nor a
-   group that crashes.
+   group holds the nodes and says which one. `switch` is the explicit
+   operation: stop the holders, start the target, wait until rank zero
+   serves. A failed start is reported with the launch's output; **nothing is
+   restarted automatically**, neither the previous group after a failed
+   switch nor a group that crashes.
+   - One operation at a time, carried by a background task; clients read its
+     progress from `GET /api/operation`.
+   - **Stopping a busy group needs `force`.** Uplink knows the running
+     launch's requests in progress and queued from its metrics. `stop` and
+     `switch` are refused with those counts while they are not zero, unless
+     the request carries `"force": true`. Aurora turns the refusal into its
+     "are you sure" question.
+   - **A configured command runs before every start** (`pre_start`), after
+     the previous group stopped. It is the operator's hook for preparing the
+     nodes, such as dropping the file cache; clients cannot set or change it.
 8. **Metrics history is one hour at one sample per second, in memory.** Lost
    on restart; no database. Beside it Uplink keeps the highest prefill and
    generation rates of the running launch since it first saw that launch.
@@ -103,10 +113,11 @@ The implemented routes are described in [uplink/README.md](../uplink/README.md).
 | `GET /api/groups` | Saved groups: state, served model name, URL, running launch; retained runs with exit status | done |
 | `GET /api/metrics` | Live view and up to an hour of history for groups and nodes | done |
 | `GET /api/metrics/stream` | Server-sent events, one sample per second | done |
-| `POST /api/groups/{name}/start` | Start a saved group; 409 naming the holder when the GPUs are held | to do |
-| `POST /api/groups/{name}/stop` | Stop a running group | to do |
-| `POST /api/switch` | `{to}`: stop the holder, start `to`, report progress | to do |
-| `GET /api/groups/{name}/logs` | Server-sent events from an `attach` child | to do |
+| `POST /api/groups/{name}/start` | Start a saved group; 409 naming the holder when the GPUs are held | done |
+| `POST /api/groups/{name}/stop` | Stop a running group | done |
+| `POST /api/switch` | `{to}`: stop the holder, start `to`, report progress | done |
+| `GET /api/groups/{name}/logs` | Server-sent events from an `attach` child, by launch identifier | done |
+| `GET /api/operation` | The operation in progress or the last one, with phase, result and log | done |
 
 Later: cores and cache disk use per node (`flare orbit cores --json`).
 

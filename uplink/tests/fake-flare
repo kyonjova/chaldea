@@ -1,19 +1,228 @@
-#!/bin/sh
-# Stands in for `flare` in tests and on a machine without a cluster: replays the output
-# recorded under fixtures/. FAKE_FLARE_PERIOD is the delay between metrics lines in seconds
-# (default 1).
-fixtures=$(dirname "$0")/fixtures
-case "$*" in
-  "--version") echo "flare fake" ;;
-  "orbit ls "*|"orbit ls") cat "$fixtures/ls.json" ;;
-  "orbit status "*|"orbit status") cat "$fixtures/status.json" ;;
-  "orbit cores "*|"orbit cores") cat "$fixtures/cores.json" ;;
-  "orbit metrics "*"--watch"*)
-    while IFS= read -r line; do
-      printf '%s\n' "$line"
-      sleep "${FAKE_FLARE_PERIOD:-1}"
-    done < "$fixtures/metrics-watch.jsonl"
-    echo 'Error: "end of the recording"' >&2
-    exit 1 ;;
-  *) echo "Error: \"fake flare does not implement: $*\"" >&2; exit 2 ;;
-esac
+#!/usr/bin/env python3
+"""Stands in for `flare` in tests and on a machine without a cluster.
+
+Without FAKE_FLARE_STATE it replays the output recorded under fixtures/: the listings as they
+are, and the metrics recording once, a line every FAKE_FLARE_PERIOD seconds (default 1).
+
+With FAKE_FLARE_STATE naming a directory it behaves like a small cluster: three saved groups
+on two nodes that share their GPUs, of which `flare orbit run` starts one and `flare orbit
+stop` stops it. A started group answers its metrics after FAKE_FLARE_LOAD seconds (default
+0.5). FAKE_FLARE_FAIL names a group whose launch exits with status 1 instead of serving, and
+FAKE_FLARE_ACTIVE is the number of requests a serving group reports as in progress.
+Messages and exit statuses follow the real commands.
+"""
+
+import json
+import os
+import sys
+import time
+from pathlib import Path
+
+FIXTURES = Path(__file__).resolve().parent / "fixtures"
+NODES = ["spark-ky00", "spark-ky01"]
+SAVED = {
+    "mimo26f": "MiMo-V2.6-Flash-RL",
+    "dsv4f": "DeepSeek-V4-Flash-Vision",
+    "glm53f": "GLM-5.3-Flash",
+}
+GPUS = {
+    "spark-ky00": "GPU-75889e02-0b4d-9fb1-ecd7-dc31620c8965",
+    "spark-ky01": "GPU-7d63b1d9-2fae-5860-562f-ac40978dc063",
+}
+PERIOD = float(os.environ.get("FAKE_FLARE_PERIOD", "1"))
+LOAD = float(os.environ.get("FAKE_FLARE_LOAD", "0.5"))
+
+
+def fail(message, status=1):
+    print(f'Error: "{message}"', file=sys.stderr)
+    sys.exit(status)
+
+
+def option(arguments, name):
+    return arguments[arguments.index(name) + 1] if name in arguments else None
+
+
+class State:
+    """The launches of the fake cluster, kept in one JSON file."""
+
+    def __init__(self, directory):
+        self.path = Path(directory) / "launches.json"
+        self.launches = json.loads(self.path.read_text()) if self.path.exists() else []
+
+    def save(self):
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        temporary = self.path.with_suffix(".tmp")
+        temporary.write_text(json.dumps(self.launches))
+        temporary.replace(self.path)
+
+    def settle(self):
+        """A launch of the group named by FAKE_FLARE_FAIL exits once it would have loaded."""
+        for launch in self.launches:
+            if launch["exit"] is None and launch["fails"] and time.time() - launch["started"] >= LOAD:
+                launch["exit"] = 1
+        return self
+
+    def running(self):
+        return [launch for launch in self.settle().launches if launch["exit"] is None]
+
+
+def ls_document(state):
+    running = {launch["name"] for launch in state.running()}
+    return {
+        "cluster": "sparks",
+        "saved": [
+            {"name": name, "core": f"spark-ky00:/cores/{name}/model.safetensors",
+             "state": "running" if name in running else "stopped", "model": model,
+             "url": "http://spark-ky00:7777", "nodes": NODES, "gpus": []}
+            for name, model in SAVED.items()
+        ],
+        "nodes": [
+            {"name": node, "reachable": True, "groups": [
+                {"id": launch["id"], "name": launch["name"], "rank": rank,
+                 "core": f"/cores/{launch['name']}/model.safetensors", "gpus": [GPUS[node]],
+                 "running": launch["exit"] is None, "exit": launch["exit"],
+                 "uptime_seconds": int(time.time() - launch["started"]),
+                 "model": SAVED.get(launch["name"])}
+                for launch in state.launches]}
+            for rank, node in enumerate(NODES)
+        ],
+    }
+
+
+def metrics_sample(state):
+    now = int(time.time() * 1000)
+    running = state.running()
+    holder = running[0]["id"] if running else None
+    nodes = []
+    for rank, node in enumerate(NODES):
+        groups = []
+        for launch in state.launches:
+            age = time.time() - launch["started"]
+            serving = launch["exit"] is None and rank == 0 and age >= LOAD
+            tokens = int(max(age - LOAD, 0) * 50)
+            groups.append({
+                "id": launch["id"], "name": launch["name"], "rank": rank, "gpus": [GPUS[node]],
+                "running": launch["exit"] is None, "exit": launch["exit"],
+                "uptime_seconds": int(age), "metrics_at": now if serving else None,
+                "metrics": {"prefill_tokens": tokens * 10, "generated_tokens": tokens,
+                            "active": int(os.environ.get("FAKE_FLARE_ACTIVE", "0")),
+                            "total_pages": 5957, "free_pages": 5957, "page_tokens": 256}
+                if serving else None,
+                "model": SAVED.get(launch["name"]),
+            })
+        nodes.append({
+            "name": node, "reachable": True, "at": now, "gpus_at": now,
+            "gpus": [{"index": 0, "uuid": GPUS[node], "name": "NVIDIA GB10", "revision": "gb10",
+                      "memory_total": 130661068800,
+                      "memory_free": 12000000000 if holder else 125000000000,
+                      "utilization": 0, "memory_utilization": 0, "temperature": 50,
+                      "clock_mhz": 2333, "group": holder}],
+            "groups": groups,
+        })
+    return {"cluster": "sparks", "at": now, "nodes": nodes}
+
+
+def run(state, arguments):
+    name = option(arguments, "--name")
+    if name not in SAVED:
+        fail(f"no saved group named {name}")
+    running = state.running()
+    if any(launch["name"] == name for launch in running):
+        fail(f"persistent group {name} is already running; stop it before starting it again")
+    if running:
+        fail(f"rank 0 cannot run on spark-ky00: gpu 0 NVIDIA GB10 is held by group {running[0]['id']}")
+    launch = f"{name}-20260101T000000Z-{len(state.launches) + 1:04x}"
+    state.launches.append({"id": launch, "name": name, "started": time.time(), "exit": None,
+                           "fails": os.environ.get("FAKE_FLARE_FAIL") == name})
+    state.save()
+    print(f"placement of {name} (gb10, 2 hosts):", file=sys.stderr)
+    print(f"group {launch}: 2 ranks, rendezvous 10.0.100.10:29800", file=sys.stderr)
+    print(f"group {launch} started; once loaded, rank zero on spark-ky00 serves "
+          "http://spark-ky00:7777", file=sys.stderr)
+    print(f"`flare orbit attach {name}` follows its output; `flare orbit stop {name}` stops it",
+          file=sys.stderr)
+
+
+def stop(state, arguments):
+    wanted = next((a for a in arguments if not a.startswith("--") and a != option(arguments, "--cluster")), None)
+    stopped = False
+    for launch in state.running():
+        if wanted in (None, launch["name"], launch["id"]):
+            print("stopping rank 0 on spark-ky00; waiting for it to drain "
+                  "(Ctrl-C stops every rank now)", file=sys.stderr)
+            print("rank 0 on spark-ky00 exited", file=sys.stderr)
+            print(f"group {launch['id']} stopped", file=sys.stderr)
+            launch["exit"] = 0
+            stopped = True
+    if stopped:
+        state.save()
+    else:
+        print("no group runs on cluster sparks", file=sys.stderr)
+
+
+def attach(state, arguments):
+    wanted = next((a for a in arguments if not a.startswith("--") and a != option(arguments, "--cluster")), None)
+    launches = [launch for launch in state.settle().launches if wanted in (None, launch["name"], launch["id"])]
+    if not launches:
+        fail(f"no group named {wanted} on cluster sparks")
+    for launch in launches:
+        print("[rank 0 spark-ky00] [ PENDING  ] Verify core.  0.0s")
+        print("[rank 0 spark-ky00] [    OK    ] Verify core.  signatures  0.1s")
+        if launch["fails"]:
+            print("[rank 0 spark-ky00] [  FAILED  ] Load weights.  0.1s")
+            print("[rank 0 spark-ky00] exited with status 1")
+        else:
+            print("[rank 0 spark-ky00] [    OK    ] Start server.  http://0.0.0.0:7777  0.7s")
+    sys.stdout.flush()
+    # A live launch keeps the stream open, as the real command does.
+    while any(launch["exit"] is None for launch in launches):
+        time.sleep(0.1)
+        launches = [l for l in State(state.path.parent).settle().launches if l["id"] in {x["id"] for x in launches}]
+
+
+def main():
+    arguments = sys.argv[1:]
+    if arguments == ["--version"]:
+        print("flare fake")
+        return
+    if not arguments or arguments[0] != "orbit" or len(arguments) < 2:
+        fail(f"fake flare does not implement: {' '.join(arguments)}", 2)
+    command, rest = arguments[1], arguments[2:]
+    directory = os.environ.get("FAKE_FLARE_STATE")
+    if directory is None:
+        if command in ("ls", "status", "cores"):
+            sys.stdout.write((FIXTURES / f"{command}.json").read_text())
+        elif command == "metrics" and "--watch" in rest:
+            for line in (FIXTURES / "metrics-watch.jsonl").read_text().splitlines():
+                print(line, flush=True)
+                time.sleep(PERIOD)
+            fail("end of the recording")
+        else:
+            fail(f"fake flare does not implement: {' '.join(arguments)}", 2)
+        return
+    state = State(directory)
+    if command == "ls":
+        print(json.dumps(ls_document(state)))
+    elif command == "status":
+        sys.stdout.write((FIXTURES / "status.json").read_text())
+    elif command == "metrics":
+        while True:
+            print(json.dumps(metrics_sample(State(directory))), flush=True)
+            if "--watch" not in rest:
+                break
+            time.sleep(PERIOD)
+    elif command == "run":
+        run(state, rest)
+    elif command == "stop":
+        stop(state, rest)
+    elif command == "attach":
+        attach(state, rest)
+    else:
+        fail(f"fake flare does not implement: {' '.join(arguments)}", 2)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except BrokenPipeError:
+        pass

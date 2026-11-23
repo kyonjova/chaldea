@@ -1,0 +1,14 @@
+#!/bin/sh
+# Uplink's pre_start command: drop the file cache on every node of the group about to start.
+# Uplink passes the nodes in CHALDEA_NODES; without it only this node is done. Other nodes are
+# reached over ssh, which must work without a password from the user Uplink runs as.
+helper=/usr/local/sbin/chaldea-drop-caches
+status=0
+for node in ${CHALDEA_NODES:-$(uname -n)}; do
+  if [ "$node" = "$(uname -n)" ]; then
+    sudo -n "$helper" || status=1
+  else
+    ssh -o BatchMode=yes -o ConnectTimeout=5 "$node" sudo -n "$helper" || status=1
+  fi
+done
+exit $status

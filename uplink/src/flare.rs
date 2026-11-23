@@ -31,6 +31,9 @@ impl std::error::Error for FlareError {}
 pub struct Flare {
     pub program: PathBuf,
     pub cluster: Option<String>,
+    /// Extra environment for every invocation. The tests point the fake `flare` at its state
+    /// with it; the server leaves it empty.
+    pub environment: Vec<(String, String)>,
 }
 
 // ---- `flare orbit ls --json` -------------------------------------------------------------------
@@ -171,6 +174,8 @@ pub struct SampleGroup {
     #[serde(default)]
     pub running: bool,
     #[serde(default)]
+    pub exit: Option<i32>,
+    #[serde(default)]
     pub uptime_seconds: u64,
     /// When the agent read `metrics`, Unix milliseconds; null on peer ranks and before rank
     /// zero's server answers.
@@ -220,8 +225,33 @@ impl Flare {
         if let Some(cluster) = &self.cluster {
             command.args(["--cluster", cluster]);
         }
+        command.envs(self.environment.iter().cloned());
         command.stdin(Stdio::null());
         command
+    }
+
+    fn piped(mut command: Command) -> Command {
+        command
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+        command
+    }
+
+    /// `flare orbit run --name NAME --detach`: start a saved group. It returns once the ranks
+    /// are launched, with `group LAUNCH started; ...` on standard error.
+    pub fn run(&self, name: &str) -> Command {
+        Self::piped(self.orbit(&["run", "--name", name, "--detach"]))
+    }
+
+    /// `flare orbit stop GROUP`, by name or launch identifier. It returns once the ranks exited.
+    pub fn stop(&self, group: &str) -> Command {
+        Self::piped(self.orbit(&["stop", group]))
+    }
+
+    /// `flare orbit attach LAUNCH`: the launch's retained output, then its live output.
+    pub fn attach(&self, launch: &str) -> Command {
+        Self::piped(self.orbit(&["attach", launch]))
     }
 
     /// Run `flare orbit ARGUMENTS` and parse its standard output as one JSON document.
@@ -272,6 +302,7 @@ impl Flare {
         let mut command = Command::new(&self.program);
         command
             .arg("--version")
+            .envs(self.environment.iter().cloned())
             .stdin(Stdio::null())
             .kill_on_drop(true);
         let output = tokio::time::timeout(Duration::from_secs(5), command.output())

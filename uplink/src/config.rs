@@ -20,6 +20,14 @@ pub struct Config {
     pub listen: String,
     /// Host shown in served model URLs in place of the node name Orbit reports.
     pub public_host: Option<String>,
+    /// A command, as its words, run before every start: after the previous group stopped and
+    /// before `flare orbit run`. It gets `CHALDEA_GROUP` and `CHALDEA_NODES` (the group's
+    /// nodes, separated by spaces) in its environment. Empty runs nothing.
+    pub pre_start: Vec<String>,
+    /// Seconds `pre_start` may take.
+    pub pre_start_timeout_seconds: u64,
+    /// Seconds a started group may take until rank zero serves.
+    pub start_timeout_seconds: u64,
 }
 
 impl Default for Config {
@@ -29,6 +37,9 @@ impl Default for Config {
             cluster: None,
             listen: DEFAULT_LISTEN.to_owned(),
             public_host: None,
+            pre_start: Vec::new(),
+            pre_start_timeout_seconds: 120,
+            start_timeout_seconds: 1800,
         }
     }
 }
@@ -73,7 +84,8 @@ mod tests {
         assert_eq!(Config::load(&directory).unwrap(), Config::default());
         fs::write(
             directory.join("uplink.toml"),
-            "flare = \"/opt/flare\"\ncluster = \"sparks\"\npublic_host = \"10.0.20.11\"\n",
+            "flare = \"/opt/flare\"\ncluster = \"sparks\"\npublic_host = \"10.0.20.11\"\n\
+             pre_start = [\"/usr/local/bin/purge-all\", \"--quiet\"]\n",
         )
         .unwrap();
         let config = Config::load(&directory).unwrap();
@@ -81,6 +93,8 @@ mod tests {
         assert_eq!(config.cluster.as_deref(), Some("sparks"));
         assert_eq!(config.listen, DEFAULT_LISTEN);
         assert_eq!(config.public_host.as_deref(), Some("10.0.20.11"));
+        assert_eq!(config.pre_start, ["/usr/local/bin/purge-all", "--quiet"]);
+        assert_eq!(config.start_timeout_seconds, 1800);
         fs::write(directory.join("uplink.toml"), "lisen = \"0.0.0.0:1\"\n").unwrap();
         assert!(Config::load(&directory).is_err());
         let _ = fs::remove_dir_all(&directory);

@@ -136,6 +136,19 @@ struct Inner {
     last_error: Option<String>,
     groups: BTreeMap<String, GroupHistory>,
     nodes: BTreeMap<String, NodeHistory>,
+    /// Every launch the latest sample lists, running or retained after its exit.
+    launches: BTreeMap<String, Launch>,
+}
+
+/// One launch as the latest sample shows it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Launch {
+    /// At least one of its ranks runs.
+    pub running: bool,
+    /// Rank zero's server answers its metrics endpoint.
+    pub serving: bool,
+    /// The exit status once no rank runs: the first that is not zero, else zero.
+    pub exit: Option<i32>,
 }
 
 /// Everything Uplink remembers from the metrics stream.
@@ -373,6 +386,31 @@ impl Inner {
             }
         }
 
+        let mut launches: BTreeMap<String, Launch> = BTreeMap::new();
+        for group in sample.nodes.iter().flat_map(|node| &node.groups) {
+            let launch = launches.entry(group.id.clone()).or_insert(Launch {
+                running: false,
+                serving: false,
+                exit: None,
+            });
+            launch.running |= group.running;
+            launch.serving |= group.running && group.rank == 0 && group.metrics.is_some();
+            if !group.running && launch.exit.is_none_or(|exit| exit == 0) {
+                launch.exit = Some(group.exit.unwrap_or(0));
+            }
+        }
+        for launch in launches.values_mut() {
+            if launch.running {
+                launch.exit = None;
+            }
+        }
+        // A node that did not answer leaves the previous picture of its launches in place.
+        if complete {
+            self.launches = launches;
+        } else {
+            self.launches.extend(launches);
+        }
+
         let names: BTreeMap<&str, &str> = sample
             .nodes
             .iter()
@@ -536,6 +574,31 @@ impl Store {
             .groups
             .get(name)
             .is_some_and(|group| group.launch == id && group.running && group.serving)
+    }
+
+    /// Requests the running launch of group `name` is working on and holding in its queue, as
+    /// rank zero last reported; None when the group does not serve.
+    pub fn activity(&self, name: &str) -> Option<(u64, u64)> {
+        let inner = self.inner.lock().unwrap();
+        let group = inner
+            .groups
+            .get(name)
+            .filter(|group| group.running && group.serving)?;
+        let latest = group.points.back()?;
+        Some((latest.active, latest.pending))
+    }
+
+    /// The launch `id` as the latest sample shows it; None when no sample lists it.
+    pub fn launch(&self, id: &str) -> Option<Launch> {
+        self.inner.lock().unwrap().launches.get(id).copied()
+    }
+
+    /// Whether the watch child delivered a sample recently.
+    pub fn alive(&self) -> bool {
+        let inner = self.inner.lock().unwrap();
+        inner
+            .received
+            .is_some_and(|received| received.elapsed() < STALE)
     }
 
     fn stopped(&self, reason: String) {
@@ -819,6 +882,26 @@ pub(crate) mod tests {
         assert_eq!(serving["latest"]["kv_total_tokens"], 1_366_272);
         assert!(store.serving("glm53f", "glm53f-20261119T035303Z-f95d"));
         assert!(!store.serving("glm53f", "glm53f-20261119T034821Z-41b1"));
+        // The stopped launch is still listed, with its exit status.
+        assert_eq!(
+            store.launch("glm53f-20261119T034821Z-41b1"),
+            Some(Launch {
+                running: false,
+                serving: false,
+                exit: Some(0)
+            })
+        );
+        assert_eq!(
+            store.launch("glm53f-20261119T035303Z-f95d"),
+            Some(Launch {
+                running: true,
+                serving: true,
+                exit: None
+            })
+        );
+        assert_eq!(store.launch("glm53f-unknown"), None);
+        assert_eq!(store.activity("glm53f"), Some((0, 0)));
+        assert_eq!(store.activity("mimo26f"), None);
     }
 
     /// The load comparison of 2026-11-19: four requests against the serving group.
