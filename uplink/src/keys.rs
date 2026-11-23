@@ -157,6 +157,25 @@ impl Keys {
         Ok(secret)
     }
 
+    /// Replace the secret of the key `name` and return the new one. The old secret stops
+    /// working; the key keeps its name.
+    pub fn reset(&mut self, name: &str) -> Result<String, Failure> {
+        let entry = self
+            .entries
+            .iter_mut()
+            .find(|entry| entry.name == name)
+            .ok_or_else(|| {
+                format!("no key named {name}; create it with `chaldea key new {name}`")
+            })?;
+        let secret = generate()?;
+        entry.sha256 = digest(&secret);
+        entry.created = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        self.save()?;
+        Ok(secret)
+    }
+
     pub fn revoke(&mut self, name: &str) -> Result<(), Failure> {
         let before = self.entries.len();
         self.entries.retain(|entry| entry.name != name);
@@ -207,6 +226,19 @@ mod tests {
         assert_eq!(reopened.verify(&secret), Some("aurora"));
         assert_eq!(reopened.verify("chu_wrong"), None);
         assert_eq!(reopened.verify(&secret[4..]), None);
+
+        // A reset keeps the name and replaces the secret.
+        let replaced = keys.reset("aurora").unwrap();
+        assert_ne!(replaced, secret);
+        assert_eq!(keys.entries().len(), 1);
+        assert_eq!(keys.verify(&replaced), Some("aurora"));
+        assert_eq!(keys.verify(&secret), None);
+        assert!(keys.reset("absent").is_err());
+        reopened.modified = None;
+        reopened.refresh();
+        assert_eq!(reopened.verify(&secret), None);
+        assert_eq!(reopened.verify(&replaced), Some("aurora"));
+        let secret = replaced;
 
         keys.revoke("aurora").unwrap();
         assert!(keys.revoke("aurora").is_err());

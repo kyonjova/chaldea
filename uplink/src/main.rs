@@ -89,6 +89,12 @@ enum KeyCommand {
         #[arg(default_value = "default")]
         name: String,
     },
+    /// Replace a key's secret and print the new one once; the old secret stops working.
+    Reset {
+        /// The key to reset.
+        #[arg(default_value = "default")]
+        name: String,
+    },
     /// List the keys' names and creation times.
     List,
     /// Remove a key; clients presenting it are refused from the next request.
@@ -118,6 +124,14 @@ fn key(directory: &Path, command: KeyCommand) -> Result<(), Failure> {
             eprintln!(
                 "created key {name} in {}; this is the only time its secret is shown:",
                 keys.path().display()
+            );
+            println!("{secret}");
+        }
+        KeyCommand::Reset { name } => {
+            let secret = keys.reset(&name)?;
+            eprintln!(
+                "reset key {name}: its previous secret no longer works. This is the only time \
+                 the new one is shown:"
             );
             println!("{secret}");
         }
@@ -360,5 +374,10 @@ mod tests {
             Command::Key { command: KeyCommand::New { ref name } } if name == "default"
         ));
         assert!(Cli::try_parse_from(["chaldea", "key", "revoke"]).is_err());
+        let cli = Cli::try_parse_from(["chaldea", "key", "reset", "aurora"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::Key { command: KeyCommand::Reset { ref name } } if name == "aurora"
+        ));
     }
 }

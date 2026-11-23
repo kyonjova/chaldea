@@ -1,7 +1,7 @@
 # Chaldea TODO
 
 Design and the reasons behind it: [docs/design.md](docs/design.md). Uplink
-usage: [uplink/README.md](uplink/README.md). Updated 2026-11-18.
+usage: [uplink/README.md](uplink/README.md). Updated 2026-11-22.
 
 ## State
 
@@ -16,7 +16,17 @@ real cluster.** Aurora is not started.
 
 ## Next
 
-On `spark-0`, after a pull and rebuild:
+Pinned for now: the first run of the control routes on the real cluster, and
+installing the cache purge. Both wait in "On spark-0, when resumed".
+
+- [ ] ComfyUI: settle the questions at the end of
+      [docs/comfyui.md](docs/comfyui.md), then build it in the order given
+      there.
+- [ ] Aurora: confirm the stack and start it (section below).
+
+## On spark-0, when resumed
+
+After a pull and rebuild:
 
 - [ ] First real control run: `POST /api/switch` between two groups, a
       refused plain start, a stop, and `GET /api/groups/NAME/logs` during a
@@ -46,7 +56,7 @@ On `spark-0`, after a pull and rebuild:
 
 Done:
 - [x] `chaldea` binary: `uplink` (foreground, `--detach`, `stop`) and `key`
-      (`new`, `list`, `revoke`).
+      (`new`, `reset`, `list`, `revoke`).
 - [x] `~/.config/chaldea/uplink.toml` (flare path, cluster, listen address,
       public host for URLs) and `keys.toml` (digests only, mode 0600).
 - [x] Bearer key on every route but health; revocation followed while
@@ -100,19 +110,19 @@ Smaller:
 
 ## ComfyUI
 
-- [ ] Fold ComfyUI server handling into Chaldea. ComfyUI runs on the same
-      Sparks and shares their memory with the serving model, so it changes
-      how much KV cache a launch gets. Today it is managed by the `comfy`
-      bash script (`~/projects/scripts/comfy` on the development machine,
-      with `comfySetup_uv.sh` beside it): `start`, `stop`, `restart`,
-      `update`, `attach`, `status`; pid file and logs under the ComfyUI
-      checkout; readiness probed at `/system_stats`; port 7676. To design:
-      whether Uplink calls that script or takes over its job; status, start
-      and stop routes; its memory use in the cluster view; and what the
-      model start should say when ComfyUI is running.
-- [ ] The same busy check as for groups: ComfyUI's `/queue` reports running
-      and pending jobs, so stopping it mid-generation can require `force`
-      and Aurora can ask first.
+Scoped in [docs/comfyui.md](docs/comfyui.md); nothing is built. ComfyUI runs
+on `spark-0` and shares its memory with the serving model. It is managed
+today by the `comfy` script (`~/projects/scripts/comfy` on the development
+machine, with `comfySetup_uv.sh` beside it).
+
+- [ ] Answer the six questions in the scope document.
+- [ ] `[comfy]` configuration, state poller, `GET /api/comfy`, ComfyUI in
+      the cluster view and event stream.
+- [ ] `POST /api/comfy/start` and `stop` (refused mid-generation unless
+      forced, from ComfyUI's `/queue`), and the log stream.
+- [ ] Combined operations: full start (Flare, then ComfyUI), full stop
+      (ComfyUI, then Flare), full restart.
+- [ ] Aurora: ComfyUI tile, idle or active, the three combined buttons.
 
 ## Later
 
