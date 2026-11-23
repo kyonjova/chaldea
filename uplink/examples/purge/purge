@@ -1,0 +1,34 @@
+#!/bin/bash
+# purge — flush the Linux file cache on this machine and show what that changed.
+#
+#   purge        flush (asks for the sudo password when needed)
+#   purge -n     only show the current figures
+#
+# Three figures from /proc/meminfo, before and after:
+#   MemAvailable  what the kernel says a new process can get, file cache included. Flare
+#                 sizes its KV cache from this one, so its change is what a launch gains.
+#   MemFree       memory used for nothing at all. The flush moves this the most.
+#   Cached        the file cache itself.
+set -u
+
+field() { awk -v name="$1:" '$1 == name {print $2}' /proc/meminfo; }   # kB
+gib() { awk -v kb="$1" 'BEGIN {printf "%7.2f", kb / 1048576}'; }
+names="MemAvailable MemFree Cached"
+
+declare -A before
+for name in $names; do before[$name]=$(field "$name"); done
+
+if [ "${1:-}" = "-n" ]; then
+    for name in $names; do
+        printf '%-13s %s GiB\n' "$name" "$(gib "${before[$name]}")"
+    done
+    exit 0
+fi
+
+sudo sh -c 'sync; echo 3 > /proc/sys/vm/drop_caches' || exit 1
+
+for name in $names; do
+    after=$(field "$name")
+    printf '%-13s %s -> %s GiB  (%+.2f)\n' "$name" "$(gib "${before[$name]}")" "$(gib "$after")" \
+        "$(awk -v a="$after" -v b="${before[$name]}" 'BEGIN {print (a - b) / 1048576}')"
+done
