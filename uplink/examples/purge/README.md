@@ -39,6 +39,16 @@ and restart Uplink. The command's output appears in the log of every start
 and switch (`GET /api/operation`). If it fails, the start goes ahead and the
 log says so.
 
+## By hand
+
+`purge` is the same flush for a terminal: it uses ordinary `sudo`, and prints
+`MemAvailable`, `MemFree` and `Cached` before and after with the change.
+`purge -n` only shows the current figures.
+
+```sh
+install -m 0755 purge ~/.local/bin/purge
+```
+
 ## What to expect
 
 Flare sizes the KV cache from `MemAvailable`, and the kernel already counts
