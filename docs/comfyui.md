@@ -4,7 +4,7 @@ A proposal, not yet agreed and not implemented. Written 2026-11-22.
 
 ## Why it belongs here
 
-ComfyUI runs on `spark-ky00` beside rank 0 of whichever Flare group serves.
+ComfyUI runs on `spark-0` beside rank 0 of whichever Flare group serves.
 A Spark's GPU shares the host's memory, so the two compete for it: Flare sizes
 its KV cache from the memory available when it launches, and ComfyUI takes
 memory later, when a workflow loads its models. Whoever starts and stops one
@@ -13,8 +13,8 @@ shell script.
 
 ## What exists
 
-`comfy` (`~/projects/scripts/comfy` on the development machine, installed on
-the Spark's `PATH`) manages one ComfyUI checkout:
+`comfy` (a small host management script installed on `PATH`, e.g. `~/.local/bin/comfy`)
+manages one ComfyUI checkout:
 
 | Command | Behaviour that matters to Uplink |
 |---|---|
@@ -43,9 +43,9 @@ process group, and stays usable by hand.
 ```toml
 [comfy]
 url = "http://127.0.0.1:7676"
-start = ["/home/kyo/.local/bin/comfy", "start"]
-stop = ["/home/kyo/.local/bin/comfy", "stop"]
-log = "/home/kyo/data/projects/ComfyUI/comfyui.log"
+start = ["/home/operator/.local/bin/comfy", "start"]
+stop = ["/home/operator/.local/bin/comfy", "stop"]
+log = "/srv/comfyui/comfyui.log"
 ```
 
 Without a `[comfy]` table Uplink knows nothing about ComfyUI and none of the
@@ -144,7 +144,7 @@ stopped.
 3. Full stop order: ComfyUI then Flare (proposed) or Flare then ComfyUI?
 4. Should a plain model start or switch warn when ComfyUI is running, since
    the new launch then gets less KV cache?
-5. Does ComfyUI ever run on `spark-ky01`, or only on `spark-ky00`?
+5. Does ComfyUI ever run on `spark-1`, or only on `spark-0`?
 6. Should ComfyUI's port and listen address stay as the script sets them, or
    should Aurora proxy its page?
 

@@ -1,62 +1,85 @@
 # Chaldea TODO
 
 Design and the reasons behind it: [docs/design.md](docs/design.md). Uplink
-usage: [uplink/README.md](uplink/README.md). Updated 2026-11-22.
+usage: [uplink/README.md](uplink/README.md). Updated 2026-12-03.
 
 ## State
 
-Uplink reads the cluster and controls it: health, cluster, groups, metrics,
-the event stream, start, stop, switch, the operation status and a launch's
-log stream. 25 tests pass on the development machine, the control ones
+Uplink reads the cluster and controls it: health, cluster, cores, groups,
+metrics (including direct rank-0 Flare `/v1/models` + Prometheus `/metrics`
+enrichment, local controller host/NVML readings, optional SSH peer-node
+telemetry, and native encrypted Orbit v7/v6 wire-protocol fallback for stock
+upstream HyperFlare), the event stream, start, stop, switch, operation
+status/cancellation, ComfyUI/full-stack control, `astrolabe` benchmarks, and a
+launch's log stream. `chaldea top` provides a Corona-inspired multi-node
+terminal cockpit over Uplink with interactive model switching, benchmarks,
+cancellation, and live log streaming.
+73 tests pass on the development machine, the control ones
 against a fake cluster (`uplink/tests/fake-flare` with `FAKE_FLARE_STATE`)
 whose messages and exit statuses follow the captures. The read-only side has
-run on `spark-ky00`, and under load its rates equalled rates recomputed from
+run on `spark-0`, and under load its rates equalled rates recomputed from
 raw `flare orbit metrics`. **The control routes have not run against the
 real cluster.** Aurora is not started.
 
 ## Next
 
 Pinned for now: the first run of the control routes on the real cluster, and
-installing the cache purge. Both wait in "On spark-ky00, when resumed".
+installing the cache purge. Both wait in "On spark-0, when resumed".
 
-- [ ] ComfyUI: settle the questions at the end of
-      [docs/comfyui.md](docs/comfyui.md), then build it in the order given
-      there.
+- [x] ComfyUI backend in Uplink (`[comfy]`, `/api/comfy/*`, `/api/full/*`);
+      verify against the real `comfy` script on `spark-0` when resumed.
 - [ ] Aurora: confirm the stack and start it (section below).
 
-## On spark-ky00, when resumed
+## End-to-End Test Checklist (on `spark-0` once Uplink is feature-complete)
 
-After a pull and rebuild:
+Run once after pulling and building the finished `chaldea` binary on `spark-0`:
 
-- [ ] First real control run: `POST /api/switch` between two groups, a
-      refused plain start, a stop, and `GET /api/groups/NAME/logs` during a
-      start. Send `GET /api/operation` after each.
-- [ ] Install `uplink/examples/purge` on both nodes and read the
-      `MemAvailable` figures it prints: they show whether dropping the file
-      cache gives a launch more KV cache. Then set `pre_start`.
-- [ ] What holds about a gibibyte more memory on rank 0 than on earlier
-      launches (`free -m`, `ps -eo rss,args --sort=-rss | head`). ComfyUI on
-      port 7676 is the first suspect.
+- [ ] **Core control & logs:** `POST /api/switch` between two groups, a refused
+      plain start (`409 holders`), a busy-refused stop (`409 busy`) + forced
+      stop, `POST /api/operation/cancel`, `GET /api/groups/NAME/logs` during a
+      load and after exit, and `GET /api/operation` + `audit.jsonl` after each.
+- [ ] **Cache purge & RAM check:** Install `uplink/examples/purge` on all
+      nodes, verify `MemAvailable` gains, wire `pre_start`, and verify rank-0
+      baseline memory (`free -m`, `ps -eo rss,args --sort=-rss | head`).
+- [ ] **Native Orbit wire protocol:** Test `orbit_backend = "wire"` and `"auto"`
+      against stock upstream HyperFlare (v7/v6 handshake, `ls`, `status`,
+      `cores`, persistent 1 Hz metrics stream).
+- [ ] **Telemetry & `chaldea top`:** Verify live Prometheus `/metrics` (MTP
+      depths, step ms, host cache), dynamic **Engram/PLE** + **KV-codec**
+      detection on Qwen3.8 / DeepSeek V4.1, local + SSH peer-node telemetry
+      (`spark-1`..`03` via `ControlMaster`), and host CPU/power/RDMA/NET/DISK.
+- [ ] **ComfyUI & Full Stack:** Verify `[comfy]` polling, `/api/comfy/logs`,
+      KV warning on plain Flare start, and `/api/full/{start,stop,restart}`
+      against the real `comfy` script.
+- [ ] **Alerts & Benchmarks:** Trigger a test `ntfy` alert and run an
+      `astrolabe` `smoke` run via `POST /api/benchmark` / `[b]` in `chaldea top`.
+- [ ] **TLS:** Generate cert via `chaldea tls init`, connect `chaldea top` with
+      `--ca-cert`, and verify remote LAN client -> `spark-0` HTTPS + SSE.
+- [ ] **Recipe catalog, FLARE core inspector, command builder & ping:** Inspect
+      main + fork recipes, verify local `/mnt/models` revision detection, run a
+      download & delete, inspect an HF FLARE core link (verify README run flags +
+      free-node suggestion), dry-run + launch via `POST /api/groups/launch` with
+      `--nodes` and `--persistent` + `DELETE /api/groups/{name}`, and run
+      `POST /api/groups/{name}/ping`, `GET /api/audit`, and `GET /api/config`.
+- [ ] **Spark OS/firmware updates:** Verify dry-run/update log streaming and
+      reconnect behavior across a Spark reboot.
 
 ## Open points
 
-- [ ] KV cache size per group. It follows free memory at launch
-      (docs/design.md, "KV cache size"). Decide whether the saved groups
-      carry `--memory-limit SIZE` with a cap low enough to bind, for a pool
-      that is the same on every launch, and how much memory to leave for
-      everything else on the node.
-- [ ] The start timeout is `start_timeout_seconds`, 1800 by default, and
-      covers `flare orbit run` and loading each. Revisit once the slow cases
-      (packed cores, plain-path definitions that copy the core) have been
-      timed through Uplink.
-- [ ] Operation progress is polled from `GET /api/operation`. Add an event
-      stream for it if Aurora's polling turns out clumsy.
+- [x] Operation, benchmark, and audit live SSE streams (`GET /api/operation/stream`,
+      `GET /api/benchmark/stream`, `GET /api/audit/stream?category=...`) plus
+      `GET /api/audit` category/event filtering.
+- [x] On-demand cluster cache purge (`POST /api/cluster/purge`), `POST /api/notify/test`
+      + extra `ntfy` triggers (download complete/failed, maintenance ready for
+      reboot, debounced GPU thermal throttling), ConnectX-7 RDMA link state/speed
+      in `host.rdma_links`, and official `flare models list/remove/gc` core cache
+      cleanup (`GET /api/cores/local`, `POST /api/cores/remove`, `POST /api/cores/gc`).
 
 ## Uplink
 
 Done:
-- [x] `chaldea` binary: `uplink` (foreground, `--detach`, `stop`) and `key`
-      (`new`, `reset`, `list`, `revoke`).
+- [x] `chaldea` binary: `uplink` (foreground, `--detach`, `stop`, `status`),
+      `top`, and `key` (`new`, `reset`, `list`, `revoke`).
 - [x] `~/.config/chaldea/uplink.toml` (flare path, cluster, listen address,
       public host for URLs) and `keys.toml` (digests only, mode 0600).
 - [x] Bearer key on every route but health; revocation followed while
@@ -76,21 +99,19 @@ Control, done:
       other groups hold the nodes.
 - [x] `POST /api/groups/{name}/stop` and `POST /api/switch`, refused while
       the group to stop works on requests unless `force` is set.
-- [x] `GET /api/operation`; one operation at a time; no automatic restart;
-      a failed start carries the launch's output.
+- [x] `GET /api/operation` and `POST /api/operation/cancel`; one operation at a
+      time; no automatic restart; a failed start carries the launch's output.
+- [x] Fallback to one-shot `flare orbit metrics` during a start when the
+      `--watch` metrics stream is down.
 - [x] `GET /api/groups/{name}/logs`, attached by launch identifier.
 - [x] `pre_start` command before every start, with an example that drops the
       file cache on every node (`uplink/examples/purge`).
-- [x] Audit log of starts, stops and switches with the key name that asked.
-
-Control, to do:
-- [ ] When the metrics stream is down a start cannot see rank zero serve and
-      runs into its timeout; fall back to one-shot `flare orbit metrics`.
-- [ ] A way to cancel a running operation.
-
-Smaller:
-- [ ] Cores and cache disk use per node (`flare orbit cores --json`).
-- [ ] Rotate or cap `~/.local/state/chaldea/uplink.log`.
+- [x] Audit log of starts, stops, switches and cancellations with the key name
+      that asked.
+- [x] Cores and cache disk use per node (`GET /api/cores` via
+      `flare orbit cores --json`).
+- [x] Rotate `~/.local/state/chaldea/uplink.log` at 10 MiB on `--detach`.
+- [x] Systemd user unit example (`uplink/examples/systemd/`).
 
 ## Aurora
 
@@ -107,29 +128,176 @@ Smaller:
       again with `force`. Show idle or active beside the running model.
 - [ ] Dockerfile and a compose example. The development machine has no
       Docker installed.
+- [ ] Benchmark panel handing off smoke/quick/c1/standard runs to Uplink's
+      `POST /api/benchmark` (`astrolabe`) with one-click Discord card copy and
+      crash badge from `last_crash`.
+- [x] Settings & companion-tool diagnostics in Uplink (`GET /api/tools`,
+      `?check_updates=1`): extensible tool registry (defaulting to `flare`,
+      `astrolabe`, `hf`, `corona`, expandable/contractible via `[[tools]]` in
+      `uplink.toml`) with cached GitHub/PyPI update checks (skipping custom
+      self-built `flare`).
+- [x] **DGX Spark fleet OS & firmware updates in Uplink (`POST /api/maintenance/*`):**
+      Runs `apt update`, `apt dist-upgrade`, `fwupdmgr refresh`, and `fwupdmgr update`
+      via allowlisted `uplink/examples/spark-update/chaldea-spark-update` on
+      peer Sparks (`3, 2, 1`) in parallel then controller (`0`), streams
+      per-node SSE logs (`GET /api/maintenance/stream`), and pauses in
+      `awaiting_reboot` for explicit operator confirmation (`POST /api/maintenance/reboot`
+      or `dismiss`) so logs can always be reviewed before rebooting.
+- [ ] **Aurora Maintenance UI:** Side-by-side 3-pane peer log viewer (`3, 2, 1`)
+      with a **synced scrollbar** that scrolls all 3 logs together by default
+      and switches to **individual pane scroll** when hovering over a specific
+      log, transitioning to node `0`'s log and a `"Reboot now?"` confirmation
+      prompt once all nodes finish upgrading (with auto-reconnect after reboot).
+- [ ] **Ignition Recipe & Model Catalog (2 phases):**
+      - **Phase 1 — Recipe / source checkpoint catalog (for Ignition) [Uplink done]:**
+        - [x] Static safe parser (`catalog.rs`, zero untrusted Python execution)
+              for `local-inference-lab/hyperflare-recipes` + user-configured
+              forks/branches or local checkouts (`[[catalog.recipes]]`), diffing
+              forks against `main` (`main` / `fork_new` / `fork_override` badges).
+        - [x] Local `models_dir` (default `/mnt/models`) inspection via
+              `.chaldea-source.json` sidecar + `config.json` SHA-256 matching
+              (`up_to_date` / `update_available` / `present_unverified` /
+              `not_downloaded`), disk free space, exact `hf download` commands,
+              allowlisted `POST /api/downloads` + SSE progress + cancel, and
+              safe `POST /api/models/delete`.
+        - [ ] Aurora Recipe Catalog UI (main vs fork icon/badges, update button,
+              download progress drawer, and confirm-delete modal).
+      - **Phase 2 — Published FLARE core catalog & HF link inspector [Uplink done]:**
+        - [x] `GET /api/catalog/cores/inspect?url=...` dynamically inspects any
+              Hugging Face FLARE link or `owner/repo[@rev]` and returns a
+              pre-download confirmation report: hardware branches (`gb10`,
+              `gb10-tp1/2/4`, `gb202`, `gb300`, `ga*`), file sizes + disk
+              free-space check, Engram presence, live cluster compatibility,
+              README-extracted recommended `gb10` run flags, suggested free
+              cluster nodes sized to `tp_size`, and `flare download` /
+              `hf download` commands.
+        - [x] Structured `flare orbit run` builder (`POST /api/groups/build-command`),
+              dry-run/launch (`POST /api/groups/launch` with dynamic `--nodes`
+              assignment and `--persistent` toggle so Flare itself owns
+              `orbit.toml`), and `DELETE /api/groups/{name}` (`flare orbit rm`).
+        - [x] Live model inference ping (`POST /api/groups/{name}/ping`),
+              activity timeline (`GET /api/audit`), and redacted config view
+              (`GET /api/config`).
+        - [x] `GET /api/catalog/cores` discovers `*-FLARE` repos across
+              configured HF orgs/repos (`local-inference-lab`, `JMNI-Labs`,
+              custom forks), and `POST /api/downloads` supports `mode: "flare"`
+              (`flare download`) alongside `mode: "hf"`.
+        - [ ] Aurora Core Catalog, Paste-Link Pre-Download Report, Command
+              Builder, Ping Probe, and Audit Timeline UI.
+- [x] **Chaldea onboarding, preflight diagnostics & clean uninstall (`chaldea init`, `chaldea doctor`, `chaldea uninstall`, `GET /api/doctor`):**
+      Interactive (or `--yes` non-interactive) first-run wizard that auto-detects
+      `flare`, `orbit.toml`, cluster nodes & topology, LAN IP, companion tools,
+      RDMA links, and `/mnt/models`, writes a validated `uplink.toml`, creates
+      the first API key, optionally runs `chaldea tls init` + installs the
+      systemd user unit, and prints ready-to-copy Aurora env vars; `chaldea doctor [--json]`
+      and `GET /api/doctor` verify config, key/TLS permissions, Orbit, SSH peers,
+      RDMA links, models storage, tools, and registered services; `chaldea uninstall`
+      cleanly stops Uplink and removes systemd unit/state (and config with
+      `--purge-config`), and `[retention]` governs multi-generation size + age
+      rotation across `audit.jsonl` (seamless cross-archive reads), timestamped
+      `benchmarks/bench-*.json` reports, and `--detach` `uplink.log`.
+
+### Corona integration
+
+[corona](https://github.com/original-el8/corona) is Apache-2.0 (Copyright 2026
+Jason Cook); see [THIRD_PARTY_LICENSES/APACHE-2.0.txt](THIRD_PARTY_LICENSES/APACHE-2.0.txt).
+
+- [x] **Richer Flare & host telemetry in Uplink (feeds Aurora and TUI):**
+      - Polls rank zero's `/v1/models` and Prometheus `/metrics` directly from
+        Uplink (`prom.rs`) for step latency (`ms`), per-depth MTP acceptance
+        (`d1..dN`), CUDA graph launches, prefix-cache hit rate, max concurrency /
+        context / prefill chunk size, DRAM/NVMe host-cache bandwidth,
+        dynamically detected **Engram / PLE** telemetry (`flare_engram_*`:
+        disk/RAM storage mode, resident scales, row-cache fill & live hit rate,
+        gather latency, direct-I/O NVMe bandwidth/IOPS/phase timings, advisory
+        prefetch & errors), and lossless **KV-cache codec** compression ratio
+        (`flare_kv_codec_*`).
+      - Samples local controller `/proc` + `/sys/class/hwmon` + `/sys/class/infiniband`
+        (`sys.rs`: CPU %, RAM, Grace/socket power, network RX/TX, ConnectX-7
+        RDMA/RoCE RX/TX, physical disk read/write) and runtime `dlopen` NVML
+        (`nvml.rs`: GPU power/limit, max clocks, throttle reasons, active compute
+        processes) on the Uplink host (`spark-0`), plus the same host/RDMA/
+        disk/NVML metrics on peer nodes over SSH (`ssh.rs`).
+- [x] **Terminal operator console (`chaldea top`):**
+      Multi-node Corona-style cockpit backed by Uplink's SSE/HTTP API with 9
+      themes, side-by-side node/GPU cards, Flare engine panel, `[m]` interactive
+      start/stop/switch modal with busy-force confirmation, and `[l]` live
+      launch log viewer.
+- [x] **Peer-node host/NVML (`spark-1`, `spark-2`, `spark-3`, ...):**
+      Optional multiplexed OpenSSH `ControlMaster` telemetry (`[ssh]` in
+      `uplink.toml`) auto-discovers every peer node from Orbit, resolves
+      `[ssh.nodes]` aliases -> node name -> `orbit.toml` fabric IP, and feeds
+      CPU %, RAM, Grace socket power, GPU power/clocks/throttling, and active
+      compute processes into the same per-node store.
+- [ ] **Visual design & themes in Aurora:** Port `corona`'s cockpit pill-deck
+      layout and 9 themes (`amber`, `midnight`, `obsidian`, `tokyo`,
+      `synthwave`, `jade`, `nord`, `catppuccin`, `cyberpunk`) to CSS variables /
+      Tailwind tokens with a theme switcher; match its node/GPU cards, KPI pills
+      + peaks, stacked active + prefix-cached KV bar, and per-depth MTP meters.
 
 ## ComfyUI
 
-Scoped in [docs/comfyui.md](docs/comfyui.md); nothing is built. ComfyUI runs
-on `spark-ky00` and shares its memory with the serving model. It is managed
-today by the `comfy` script (`~/projects/scripts/comfy` on the development
-machine, with `comfySetup_uv.sh` beside it).
+Scoped in [docs/comfyui.md](docs/comfyui.md). ComfyUI runs on a Spark node and
+shares its memory with the serving model. Uplink drives the configured `comfy`
+start/stop script.
 
-- [ ] Answer the six questions in the scope document.
-- [ ] `[comfy]` configuration, state poller, `GET /api/comfy`, ComfyUI in
-      the cluster view and event stream.
-- [ ] `POST /api/comfy/start` and `stop` (refused mid-generation unless
-      forced, from ComfyUI's `/queue`), and the log stream.
-- [ ] Combined operations: full start (Flare, then ComfyUI), full stop
-      (ComfyUI, then Flare), full restart.
+- [x] `[comfy]` configuration (including optional `default_group`), 2 s state
+      poller (`/system_stats`, `/queue`, `pid_file`), `GET /api/comfy`, ComfyUI
+      in the cluster view, event stream, and `chaldea top` header pill.
+- [x] `POST /api/comfy/start` and `stop` (refused mid-generation unless
+      forced), `GET /api/comfy/logs` SSE follower, and KV-cache warning on
+      plain Flare start/switch while ComfyUI is running.
+- [x] Combined operations: `POST /api/full/start` (Flare, then ComfyUI),
+      `POST /api/full/stop` (ComfyUI, then Flare), `POST /api/full/restart`.
 - [ ] Aurora: ComfyUI tile, idle or active, the three combined buttons.
 
 ## Later
 
-- [ ] TLS on Uplink, or a documented reverse proxy in front of it.
-- [ ] ntfy notification when a start fails or a serving group exits
-      unexpectedly.
-- [ ] Run Uplink as a service (systemd user unit), once the foreground
-      command has settled.
-- [ ] Host metrics Orbit does not carry: power, network, CPU, disk I/O.
+- [x] TLS on Uplink: native optional `[tls]` via `tokio-rustls` + `ring`,
+      `chaldea tls init --san ...` self-signed cert/key generator (`0600` key),
+      HTTPS + `--ca-cert` verification in `chaldea top` / `chaldea uplink status`,
+      and deployment examples under `uplink/examples/deploy/` (native LAN TLS
+      for remote Aurora hosts, Caddy, and Tailscale).
+- [x] `ntfy` notification (`[notify]` in `uplink.toml`) when a start fails or
+      a serving group exits unexpectedly (`last_crash` surfaced in
+      `/api/groups`).
+- [x] Optional `astrolabe` CLI runner (`[astrolabe]` in `uplink.toml`,
+      `GET/POST /api/benchmark`, `POST /api/benchmark/cancel`, and `[b]` in
+      `chaldea top`) capturing JSON reports and Discord summary cards.
+- [x] Run Uplink as a service (systemd user unit under `uplink/examples/systemd/`).
+- [x] Host metrics Orbit does not carry: power, network, ConnectX-7 RDMA/RoCE,
+      CPU, and physical disk I/O (both locally in `sys.rs` and on peer nodes in
+      `ssh.rs`), plus dynamic Engram/PLE (`flare_engram_*`) and lossless KV
+      codec (`flare_kv_codec_*`) telemetry in `prom.rs` and `chaldea top`.
+- [x] Native Orbit encrypted wire-protocol read backend (`orbit.rs`, v7 with v6
+      fallback, `orbit_backend = "auto" | "cli" | "wire"`) so Uplink works
+      against stock upstream HyperFlare without needing `--json` CLI patches.
 - [ ] Upstream pull request for the Orbit JSON output in HyperFlare.
+- [ ] *(Low priority)* Allowlisted Ignition job runner with live SSE logs to
+      compile/quantize FLARE cores directly from `/mnt/models` checkpoints +
+      recipes (closing the loop between Phase 1 recipes and Phase 2 cores).
+- [ ] **Multi-model, multi-ComfyUI, and multi-AI-service topologies (investigate & design):**
+      Support running multiple independent models and auxiliary AI services
+      across arbitrary subsets of Spark nodes (e.g., on 2 nodes: 1 model on
+      `spark-0` + 1 model on `spark-1` + 2 ComfyUI instances; on 4 nodes:
+      `TP2 + TP2` running the same or different models; or 4+ independent
+      single-node models alongside 4 ComfyUIs or other AI services):
+      - [x] **Concurrent Orbit groups & fabric topology awareness (`[topology]`):**
+        Physical `ring` / `chain` / `switched` placement solver (`GET /api/cluster/placements?tp=N`
+        and core-inspect report integration) auto-selecting direct / `--roce-chain`
+        (e.g. TP3 contiguous arcs on a 4-Spark ring) / `--roce-ring` (full ring),
+        rejecting diagonal non-adjacent pairs, auto-prefixing `<rank0>:` for shared
+        `/mnt/models` mounts, full multi-group peer rank-0 URL & `orbit.toml` IP
+        resolution in `prom.rs`, targetable `"group"` on `POST /api/benchmark`, and
+        `Tab`/`[`/`]` multi-group switching + overlap-aware `[m]` modal in `chaldea top`.
+      - [x] **Generalized multi-node service registry (`services.rs`, `[[service]]` + `services.json`):**
+        Supports `docker`, `systemd`, `command`, and `monitor` drivers across any
+        Spark node (local or SSH), `kind = "comfy"` (busy-queue aware) and
+        `kind = "http"` (`/health` + `/v1/models` model discovery), live
+        `GET/POST/DELETE /api/services*`, `POST /api/services/{id}/{start,stop}`,
+        `GET /api/services/{id}/logs` SSE, `chaldea service list|add|rm` CLI,
+        node-scoped KV-cache overlap warnings, backwards-compatible `[comfy]`
+        shorthand, and starter compose templates under `uplink/examples/services/`.
+      - **Replicated `TP2 + TP2` serving:** Investigate optional health/routing
+        integration when two independent TP2 launches serve the same model
+        across a 4-node Spark cluster.

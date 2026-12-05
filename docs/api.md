@@ -1,0 +1,321 @@
+# Chaldea Uplink HTTP & SSE API Reference
+
+All routes except `GET /api/health` require `Authorization: Bearer <API_KEY>`
+created with `chaldea key new`. Responses are newline-terminated JSON
+(`application/json`) or Server-Sent Events (`text/event-stream`). Timestamps are
+Unix milliseconds; memory and disk sizes are bytes. Errors return
+`{"error": "..."}` with an appropriate `4xx`/`5xx` status code.
+
+---
+
+## 1. Health, Config & Diagnostics
+
+| Route | Method | Description |
+|---|---|---|
+| `/api/health` | `GET` | **Unauthenticated.** Returns Uplink version, TLS state, `flare` version, active `orbit_backend` (`auto`/`cli`/`wire`), wire availability, and `metrics_stream` health. |
+| `/api/config` | `GET` | Active configuration with every secret redacted (`notify.token` → `has_token`, TLS private key omitted, API keys and Orbit controller key never returned). |
+| `/api/doctor?ssh=1` | `GET` | Runs Chaldea's preflight diagnostic checks (config, API key/TLS perms, `flare`, `orbit.toml`, ConnectX-7 RDMA links, models dir, tools, services; pass `ssh=1` to also probe peer SSH reachability). |
+| `/api/tools?check_updates=1` | `GET` | Companion tool inventory (`flare`, `astrolabe`, `hf`, `corona`, plus custom `[[tools]]` overrides). Passing `check_updates=1` runs 15-minute cached GitHub/PyPI update checks (skipping tools with `check = "none"`). |
+| `/api/notify/test` | `POST` | Sends a test `ntfy` notification using `[notify]`. Optional body `{"title":"...","message":"..."}`. Returns `404` when `[notify].ntfy_url` is unset. |
+
+---
+
+## 2. Cluster, Placements & Cache Purge
+
+| Route | Method | Description |
+|---|---|---|
+| `/api/cluster` | `GET` | Live per-node state: reachability, unified/discrete memory, GPU readings + NVML power/clocks/throttling/processes, core-cache `disk_free`, local + SSH `host` telemetry (CPU %, RAM, Grace socket power, net/disk/RDMA I/O, `rdma_links` state & Gb/s), plus `comfy` and `services` arrays when configured. |
+| `/api/cluster/placements?tp=N` | `GET` | Computes all physically valid free node placements for `tp` ranks under `[topology]` (`ring`, `chain`, or `switched`), returning `free_nodes`, `busy_nodes`, `used_ports`, and each valid option's `nodes`, `roce_flag` (`--roce-ring` / `--roce-chain` / `null`), `transport`, and `port_suggestion`. |
+| `/api/cluster/purge` | `POST` | Runs the configured `pre_start` cache-purge command on demand through the operation serializer (`202`, live SSE logs via `/api/operation/stream`, audited; `404` if `pre_start` is empty). |
+
+---
+
+## 3. Model Groups, Command Builder & Inference Ping
+
+| Route | Method | Description |
+|---|---|---|
+| `/api/groups` | `GET` | Saved groups (state, model, URL, core, nodes, active/pending requests, running launch & ranks), unsaved running launches, retained exited runs, unreachable nodes, active/last `operation`, and `last_crash`. |
+| `/api/groups/build-command` | `POST` | Validates a structured `OrbitRunSpec` and returns `{ args, command, persistent, dry_run, nodes, roce_flag, transport, warnings }`. Automatically selects `--roce-chain`/`--roce-ring`, rejects non-adjacent diagonals on `ring`/`chain` topologies, and prefixes `<rank0>:` for paths under `topology.shared_models_mount`. |
+| `/api/groups/launch` | `POST` | Executes a structured `OrbitRunSpec`. When `dry_run: true`, runs synchronously and returns `200` with placement output; otherwise launches asynchronously (`202` operation, respecting node-scoped `holders`). Setting `persistent: true` passes `--persistent` so **Flare itself** writes `orbit.toml`. |
+| `/api/groups/{name}/start` | `POST` | Starts a saved group (`202`). Returns `409` with `{"holders": [...]}` when another running group holds any of its nodes. |
+| `/api/groups/{name}/stop` | `POST` | Stops a running group (`202`). Refuses with `409` and `{"busy": {"group","active","pending"}}` while requests are active/queued unless `{"force": true}`. |
+| `/api/switch` | `POST` | Body `{"to": "GROUP", "force": false}`: stops overlapping holder groups, runs `pre_start`, then starts `GROUP` (`202`). |
+| `/api/groups/{name}` | `DELETE` | Removes a stopped saved group via `flare orbit rm NAME` (`200`). Refuses running groups (`409`). Never edits `orbit.toml` directly. |
+| `/api/groups/{name}/ping` | `POST` | Live end-to-end OpenAI probe (`GET /v1/models` + `POST /v1/chat/completions` with `max_tokens: 1`, `temperature: 0`). Optional body `{"prompt":"...","max_tokens":1,"timeout_seconds":15}`. Returns `{ ok, group, url, model, status, latency_ms, reply, error }`. |
+| `/api/groups/{name}/logs?launch=ID` | `GET` | **SSE (`line`, `end`).** Streams `flare orbit attach` output for the running launch (or a named retained launch). |
+
+### Operations (`202 Accepted` Lifecycle)
+
+Only one cluster control operation runs at a time (`409` with the active
+`operation` when busy).
+
+| Route | Method | Description |
+|---|---|---|
+| `/api/operation` | `GET` | Snapshot of the active or most recent operation (`id`, `kind`, `group`, `state`, `phase`, `launch`, `warning`, `error`, `log`). |
+| `/api/operation/stream` | `GET` | **SSE (`state`, `line`).** Emits initial state snapshot followed by live phase transitions and command log lines. |
+| `/api/operation/cancel` | `POST` | Requests cooperative cancellation of the running operation (`202`; `409` when idle). |
+
+---
+
+## 4. Telemetry & Metrics
+
+| Route | Method | Description |
+|---|---|---|
+| `/api/metrics?window=600&group=NAME` | `GET` | Live cluster snapshot plus columnar time-series history (up to `3600` seconds) for nodes and serving groups, including peak rates and enriched Prometheus `detail` (step ms, per-depth MTP, CUDA graphs, prefix cache, dynamic `engram` & `kv_codec`). |
+| `/api/metrics/stream` | `GET` | **SSE (`sample`).** Emits the live view immediately and on every 1 Hz sample. |
+
+---
+
+## 5. Cached FLARE Cores & Storage Cleanup
+
+| Route | Method | Description |
+|---|---|---|
+| `/api/cores` | `GET` | Per-node Orbit core cache inventory (`flare orbit cores --json` or wire protocol): cached cores, verified status, `cache_bytes`, and `disk_free`. |
+| `/api/cores/local?node=NAME` | `GET` | Lists prepared FLARE model versions via `flare models list --json --offline` (locally on controller, or on peer `NAME` over SSH). |
+| `/api/cores/remove` | `POST` | Body `{"spec":"MODEL@VERSION","clear_default":true,"nodes":[],"confirm":true}`: removes a cached prepared model via `flare models remove` (locally or across named peer `nodes` over SSH). |
+| `/api/cores/gc` | `POST` | Body `{"prune":false,"downloads":false,"nodes":[]}`: reclaims unused core storage via `flare models gc --json` locally or across named peer `nodes`. |
+
+---
+
+## 6. Auxiliary GPU Services & Legacy ComfyUI
+
+| Route | Method | Description |
+|---|---|---|
+| `/api/services?refresh=1` | `GET` | All configured (`[[service]]`, `[comfy]`) and dynamically registered (`services.json`) GPU services with live health, latency, busy queue counts, and loaded `models`. |
+| `/api/services/{id}` | `GET` | Single service live status, config, and `source` (`"config"` or `"dynamic"`). |
+| `/api/services` | `POST` | Dynamically registers a new service (`201 Created`) in `services.json`. Accepts `driver`: `"docker"`, `"systemd"`, or `"monitor"` (rejects `"command"` over HTTP with `400`). |
+| `/api/services/{id}` | `DELETE` | Deregisters a dynamic service (`200`). Refuses static `uplink.toml` entries (`409`). |
+| `/api/services/{id}/start`, `/stop` | `POST` | Starts or stops any managed service locally or over SSH on its `node` (`202` operation). Refuses busy `comfy` queues unless `{"force": true}`. |
+| `/api/services/{id}/logs` | `GET` | **SSE (`line`, `end`).** Streams `docker logs -f`, `journalctl -f`, local file tail, or remote SSH `tail -F`. |
+| `/api/comfy`, `/api/comfy/{start,stop,logs}` | `GET`/`POST` | Backwards-compatible shorthand routes when `[comfy]` is configured. |
+| `/api/full/{start,stop,restart}` | `POST` | Combined Flare + ComfyUI lifecycle operations (Flare starts first; ComfyUI stops first). |
+
+---
+
+## 7. Catalog, Pre-Download Reports & Downloads
+
+| Route | Method | Description |
+|---|---|---|
+| `/api/catalog/recipes?refresh=1` | `GET` | Statically parsed `hyperflare-recipes` from `main` + configured forks (`main` / `fork_new` / `fork_override` badges), local `models_dir` revision & `CONFIG_SHA256` verification, disk free space, and exact `hf download` commands. |
+| `/api/catalog/cores?refresh=1` | `GET` | Discovers published `*-FLARE` repositories across configured HF orgs/repos with hardware branch detection (`gb10`, `gb202`, `gb300`, `-tpN`) and live cluster compatibility matching. |
+| `/api/catalog/cores/inspect?url=...` | `GET` | Dynamically inspects any HF FLARE URL or `owner/repo[@rev]` and returns a pre-download confirmation `report`: hardware variants, sizes, disk-fit check, Engram files, README-extracted `gb10` run flags, topology-aware `valid_placements` + `suggested_nodes` + `suggested_roce_flag` + `suggested_port`, and `flare download` / `hf download` commands. |
+| `/api/downloads` | `GET` / `POST` | Lists current/recent download jobs (`GET`) or starts an allowlisted `hf download` (`mode: "hf"`) or `flare download` (`mode: "flare"`) job (`POST`, `202`) with disk-space precheck. |
+| `/api/downloads/cancel` | `POST` | Cancels the active download (`202`). |
+| `/api/downloads/stream` | `GET` | **SSE (`state`, `line`).** Live download progress and output. |
+| `/api/models/delete` | `POST` | Body `{"dir_name":"...","confirm":true}`: safely deletes a direct subdirectory inside `catalog.models_dir` (rejects path traversal, symlinks, and in-use models). |
+
+---
+
+## 8. Benchmarks (`astrolabe`)
+
+| Route | Method | Description |
+|---|---|---|
+| `/api/benchmark` | `GET` / `POST` | `GET` returns `astrolabe` availability, active/last run (JSON report + Discord card), and history. `POST` starts a run (`202`) with optional `{"group":"NAME","profile":"quick","suites":["smoke"],"thinking":"auto64"}` (`group` required when 2+ groups serve simultaneously). |
+| `/api/benchmark/stream` | `GET` | **SSE (`state`, `line`).** Live `astrolabe` output and completion state. |
+| `/api/benchmark/cancel` | `POST` | Cancels the running benchmark (`202`). |
+
+---
+
+## 9. Fleet Maintenance (`apt` + `fwupdmgr` + Gated Reboot)
+
+| Route | Method | Description |
+|---|---|---|
+| `/api/maintenance` | `GET` | Active or last Spark fleet update job (`upgrading_peers`, `upgrading_controller`, `awaiting_reboot`, `rebooting_*`, `succeeded`, `failed`). |
+| `/api/maintenance/update` | `POST` | Runs non-rebooting upgrades on peer nodes (`N..1`) in parallel then controller (`0`), pausing in `awaiting_reboot` for log review. Refuses while models serve unless `{"force": true}`. |
+| `/api/maintenance/reboot` | `POST` | Explicitly confirms reboot after log review (peers first, controller last). |
+| `/api/maintenance/dismiss`, `/cancel` | `POST` | Dismisses the reboot gate without rebooting, or cancels an active upgrade. |
+| `/api/maintenance/stream` | `GET` | **SSE (`state`, `line`).** Per-node live upgrade logs (`{ job_id, node, line }`). |
+
+---
+
+## 10. Activity & Audit Timeline
+
+| Route | Method | Description |
+|---|---|---|
+| `/api/audit?limit=100&category=...&event=...` | `GET` | Recent operator actions from `audit.jsonl`, newest first (up to 500). Filterable by `category` (`control`, `maintenance`, `downloads`, `benchmarks`, `cores`, `services`, `notify`) and `event` substring. |
+| `/api/audit/stream?category=...&event=...` | `GET` | **SSE (`entry`).** Streams operator actions in real time as they happen. |
+
+---
+
+## 11. Concrete Payload & SSE Examples
+
+### `GET /api/cluster/placements?tp=2`
+
+```json
+{
+  "topology": {
+    "kind": "ring",
+    "nodes": ["spark-0", "spark-1", "spark-2", "spark-3"],
+    "shared_models_mount": "/mnt/models"
+  },
+  "tp": 2,
+  "free_nodes": ["spark-2", "spark-3"],
+  "busy_nodes": ["spark-0", "spark-1"],
+  "used_ports": [7777],
+  "placements": [
+    {
+      "nodes": ["spark-2", "spark-3"],
+      "roce_flag": null,
+      "transport": "direct",
+      "port_suggestion": 7778
+    }
+  ]
+}
+```
+
+### `POST /api/groups/build-command` & `POST /api/groups/launch`
+
+Request:
+```json
+{
+  "core": "/mnt/models/qwen38/model.safetensors",
+  "nodes": ["spark-1", "spark-2", "spark-3"],
+  "name": "qwen38-tp3",
+  "persistent": true,
+  "port": 7778,
+  "embedding_table_storage": "disk",
+  "embedding_table_cache_size": "32G",
+  "embedding_table_resident_scales": true,
+  "lossless_kv_compression": "gpu"
+}
+```
+
+Response (`build-command`, `200 OK`):
+```json
+{
+  "args": [
+    "spark-1:/mnt/models/qwen38/model.safetensors",
+    "--nodes", "spark-1,spark-2,spark-3",
+    "--roce-chain",
+    "--name", "qwen38-tp3",
+    "--persistent",
+    "--detach",
+    "--port", "7778",
+    "--embedding-table-storage", "disk",
+    "--embedding-table-cache-size", "32G",
+    "--embedding-table-resident-scales",
+    "--lossless-kv-compression", "gpu"
+  ],
+  "command": "flare orbit run spark-1:/mnt/models/qwen38/model.safetensors --nodes spark-1,spark-2,spark-3 --roce-chain --name qwen38-tp3 --persistent --detach --port 7778 ...",
+  "persistent": true,
+  "dry_run": false,
+  "nodes": ["spark-1", "spark-2", "spark-3"],
+  "roce_flag": "--roce-chain",
+  "transport": "roce-chain",
+  "warnings": []
+}
+```
+
+### `POST /api/groups/{name}/ping`
+
+Response (`200 OK`):
+```json
+{
+  "ok": true,
+  "group": "glm53f",
+  "url": "http://192.0.2.10:7777",
+  "model": "GLM-5.3-Flash",
+  "status": 200,
+  "latency_ms": 38,
+  "reply": "OK",
+  "error": null
+}
+```
+
+### `POST /api/services` (Dynamic Registration)
+
+Request (`driver` may be `"docker"`, `"systemd"`, or `"monitor"`):
+```json
+{
+  "id": "nemotron-embed",
+  "name": "Nemotron 3.5 Embed (NVFP4)",
+  "kind": "http",
+  "category": "embeddings",
+  "driver": "docker",
+  "container": "nemotron-embed",
+  "node": "spark-2",
+  "url": "http://192.0.2.12:8010",
+  "warn_on_flare_overlap": true
+}
+```
+
+Response (`201 Created`):
+```json
+{
+  "service": {
+    "id": "nemotron-embed",
+    "name": "Nemotron 3.5 Embed (NVFP4)",
+    "kind": "http",
+    "category": "embeddings",
+    "driver": "docker",
+    "node": "spark-2",
+    "url": "http://192.0.2.12:8010",
+    "source": "dynamic",
+    "warn_on_flare_overlap": true,
+    "state": "ready",
+    "latency_ms": 4,
+    "http_status": 200,
+    "running": 0,
+    "pending": 0,
+    "busy": false,
+    "models": ["nvidia/Nemotron-3.5-Embed-8B-NVFP4"],
+    "checked_at": 1796429800000
+  },
+  "source": "dynamic"
+}
+```
+
+### `GET /api/catalog/cores/inspect?url=ORG/MODEL-FLARE`
+
+```json
+{
+  "cluster_platform": "gb10",
+  "cluster_gpus": 4,
+  "cores_dir": "/mnt/models",
+  "disk_free_bytes": 1400000000000,
+  "repo": { "repository": "ORG/MODEL-FLARE", "variants": [] },
+  "report": {
+    "requires_confirmation": true,
+    "recommended_revision": "gb10-tp2",
+    "fits_disk": true,
+    "free_nodes": ["spark-2", "spark-3"],
+    "suggested_nodes": ["spark-2", "spark-3"],
+    "suggested_roce_flag": null,
+    "suggested_port": 7778,
+    "valid_placements": [
+      { "nodes": ["spark-2", "spark-3"], "roce_flag": null, "transport": "direct", "port_suggestion": 7778 }
+    ],
+    "readme_revision": "gb10-tp2",
+    "recommended_flags": {
+      "embedding_table_storage": "disk",
+      "embedding_table_cache_size": "32G",
+      "embedding_table_resident_scales": true
+    }
+  }
+}
+```
+
+### Server-Sent Events (SSE) Formats
+
+- **`GET /api/metrics/stream`**: `event: sample` — JSON live snapshot (`cluster`, `at`, `groups`, `nodes`, optional `comfy` & `services`).
+- **`GET /api/operation/stream`** & **`GET /api/benchmark/stream`**:
+  ```text
+  event: state
+  data: {"id":4,"kind":"switch","group":"qwen38","state":"running","phase":"loading"}
+
+  event: line
+  data: {"id":4,"line":"[rank 0 spark-0] Loading weights..."}
+  ```
+- **`GET /api/maintenance/stream`**:
+  ```text
+  event: line
+  data: {"job_id":1,"node":"spark-2","line":"Reading package lists..."}
+
+  event: state
+  data: {"id":1,"state":"awaiting_reboot","any_needs_reboot":true,"any_failed":false}
+  ```
+- **`GET /api/audit/stream?category=control`**:
+  ```text
+  event: entry
+  data: {"at":1796429810000,"category":"control","event":"finished","kind":"switch","group":"qwen38","key":"aurora","state":"succeeded"}
+  ```

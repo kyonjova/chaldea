@@ -1,0 +1,110 @@
+# Auxiliary AI Services on DGX Spark (GB10)
+
+This guide documents **GPU-accelerated auxiliary AI services** designed to run
+on DGX Spark nodes alongside HyperFlare Orbit, why HyperFlare itself does not
+serve most of these modalities, and how Chaldea's multi-node `[[service]]`
+registry manages them.
+
+> **Scope note:** This guide only covers GPU-accelerated services that genuinely
+> benefit from an ARM64 + GB10 Blackwell GPU and 128 GiB unified memory. Keep
+> CPU-bound web UIs, API routers, search engines, and databases off the Sparks
+> so unified memory stays available for model weights and KV cache.
+
+---
+
+## 1. Why HyperFlare Doesn't Run These Modalities
+
+HyperFlare (`NVIDIA/hyperflare-inference`) is deliberately scoped as a small,
+high-throughput **autoregressive LLM runtime** (Rust/Helios + PyTorch/Ignition
+CUDA-graph compiler) for NVIDIA SM103/SM120/SM121 GPUs.
+
+- **Diffusion (`NVIDIA/hyperflare-inference#314`):** An open PR (*Add signed
+  tensor execution for diffusion*, +4,110 lines across 49 files, paired with
+  `hyperflare-recipes#26` for SDXL & PixArt-Alpha) adds a separate fixed
+  tensor-graph executor. It remains offline/non-concurrent and is held in design
+  review under `AGENTS.md`'s contract-scope rules (automated charter review
+  flagged it as outside project scope).
+- **Embeddings & Cross-Encoder Rerankers:** There are **no PRs or plans** in
+  HyperFlare or `hyperflare-recipes` for `/v1/embeddings` or `/v1/rerank`.
+  (References to "embeddings" in HyperFlare PRs are *Engram/PLE* lookup tables
+  inside Qwen/DeepSeek LLMs.)
+  - *Decoder-only* embedders/rerankers (e.g. Qwen3-Embedding) could be added in
+    a fork with medium effort (~1–2 weeks: hidden-state pooling readout without
+    an LM head).
+  - *Bidirectional encoder* models (BGE-M3, EmbeddingGemma, Nemotron-3.5
+    Embed/Rerank) require non-causal attention kernels, pooling/scoring heads,
+    and a KV-less execution path (~3–5 weeks), fighting Helios's autoregressive
+    KV-cache scheduler.
+- **What HyperFlare *does* include natively:** `POST /v1/decisions` and
+  `POST /v1/systemone`—single-pass calibrated token-probability scoring over
+  your already-loaded LLM (`predicate`/`noul`, `choice`, `score`), ideal for
+  routing, classification, safety checks, and LLM-based reranking with zero
+  extra VRAM.
+
+---
+
+## 2. Spark-Appropriate Auxiliary AI Services
+
+| Modality | Recommended Self-Hosted Servers (ARM64 + GB10) | Typical Footprint | Health / Control Endpoints |
+|---|---|---|---|
+| **Image, Video & Audio/Music Gen** | **ComfyUI** (Flux, SDXL, Wan, LTX-Video, ACE-Step, Stable Audio, 3D nodes) — unloads weights cleanly when idle | 8–40 GiB (active), <1 GiB idle | `/system_stats`, `/queue` (busy-aware stop refusal) |
+| **Text Embeddings & Reranking (Lightweight)** | **Hugging Face TEI** (`text-embeddings-inference`, Rust, `linux/arm64` CUDA) · **Infinity** · **`llama.cpp` `llama-server --embedding/--reranking`** (BGE-M3, Qwen3-Embedding, EmbeddingGemma, Nomic, Jina-Reranker) | 0.5–3 GiB | `/health`, `/v1/models`, `/v1/embeddings`, `/rerank` |
+| **Multimodal NVFP4 Embeddings & Reranking** | **vLLM pooling microservice (`--runner pooling`)** — currently the **only** officially supported engine for `nvidia/Nemotron-3.5-Embed-8B-NVFP4` and `nvidia/Nemotron-3.5-Rerank-8B-NVFP4` (see §3 below) | 6–10 GiB (capped via `--gpu-memory-utilization`) | `/health`, `/v1/models`, `/v1/embeddings`, `/v1/rerank`, `/score` |
+| **Speech-to-Text (STT) & Diarization** | **Speaches** (formerly `faster-whisper-server`, OpenAI `/v1/audio/transcriptions`) · **`whisper.cpp` server** · **WhisperX + pyannote** (word timestamps & speaker diarization) | 1–4 GiB | `/health`, `/v1/models` |
+| **Text-to-Speech (TTS)** | **Kokoro-FastAPI** (sub-100 ms streaming, OpenAI `/v1/audio/speech`) · **Speaches** (unified STT + Kokoro/Piper TTS in one container) · **Chatterbox / F5-TTS / Orpheus** (voice cloning & expressive speech) | 0.5–4 GiB | `/health`, `/v1/audio/voices` |
+| **OCR & Document Layout Parsing** | **Docling Serve** (GPU layout + table extraction + OCR) · **MinerU** · **PaddleOCR** | 2–6 GiB | `/health`, `/v1/models` |
+| **Real-Time Full-Duplex Voice** | **Moshi / Kyutai** or **Pipecat / LiveKit** GPU worker (Silero VAD + local STT + Flare LLM + Kokoro TTS) | 4–16 GiB | `/health` |
+| **Computer Vision / Segmentation / Grounding** | **SAM 2/3**, **GroundingDINO**, **Florence-2**, **Ultralytics YOLO** (image grounding, segmentation, or NVR/Frigate GPU inference) | 1–6 GiB | `/health` |
+| **3D Asset Generation** | **TRELLIS**, **Hunyuan3D-2**, **TripoSG** (standalone FastAPI server or via ComfyUI custom nodes) | 8–20 GiB | `/health` (or ComfyUI `/queue`) |
+
+> **Deployment tip for GB10 (ARM64):** Prefer official `linux/arm64` CUDA
+> containers or native Rust/C++ binaries (`TEI`, `llama-server`, `whisper.cpp`)
+> to avoid fragile aarch64 `torchaudio`/`torchcodec` wheel builds.
+
+---
+
+## 3. Running `nvidia/Nemotron-3.5-Embed-8B-NVFP4` & `Nemotron-3.5-Rerank-8B-NVFP4`
+
+Released November 30, 2026, both models combine a **Pixtral vision encoder**
+with a **bidirectional Ministral-3 8B language tower** (8.38B params; mean
+pooling + L2 norm for Embed, linear relevance head for Rerank), quantized to
+Blackwell **NVFP4 (`compressed-tensors`)** on both vision and LM linear layers.
+
+- **Why TEI / Infinity / `llama.cpp` cannot run them yet:** Neither HF TEI,
+  Infinity, nor `llama.cpp` currently implements `compressed-tensors` Blackwell
+  NVFP4 kernels combined with the Pixtral + bidirectional Ministral-3 multimodal
+  pooling architecture.
+- **Officially supported engine today — vLLM (pooling runner only):**
+  - NVIDIA's model cards explicitly specify **`vllm==0.34.0`** (or newer) with
+    **`transformers>=5.17.0`** (`5.19.0` tested) and `runner="pooling"`.
+  - vLLM auto-detects `compressed-tensors` NVFP4 (`--dtype bfloat16` only sets
+    unquantized ops; weights stay packed in NVFP4).
+  - Running vLLM strictly as a **capped pooling container** on one Spark (e.g.,
+    `--runner pooling --gpu-memory-utilization 0.15 --max-model-len 32768`)
+    keeps memory around ~6–10 GiB while unlocking full Blackwell FP4 throughput
+    for multimodal text + document-page image RAG (charts, tables, infographics).
+  - If you prefer plain PyTorch / Sentence-Transformers without vLLM, NVIDIA
+    also publishes the unquantized `nvidia/Nemotron-3.5-Embed-8B-BF16` and
+    `nvidia/Nemotron-3.5-Rerank-8B-BF16` checkpoints (~16–18 GiB each), as well
+    as 1B NVFP4/BF16 variants (`Nemotron-3.5-Rerank-1B-NVFP4`, etc.).
+
+---
+
+## 4. How Chaldea Integrates Auxiliary Services (`[[service]]`)
+
+Because every Spark node is reachable over the management LAN and SSH, Chaldea
+manages any combination of the services above through a single extensible
+`[[service]]` registry in `uplink.toml`:
+
+- **Two probe kinds cover everything:**
+  - `kind = "comfy"` — polls `/system_stats` and `/queue` (busy-job protection
+    before stopping).
+  - `kind = "http"` — polls a configurable `health_path` (`/health` or
+    `/v1/models`), reports `ready` / `starting` / `stopped` + latency + loaded
+    model IDs, and tags each service with a `category` (`media`, `embeddings`,
+    `rerank`, `stt`, `tts`, `ocr`, `vision`, `voice`, `other`).
+- **Node-aware placement & KV warnings:** Each service declares its `node`
+  (e.g. `spark-0` or `spark-3`). Start/stop/log-tail run locally on the
+  controller or over SSH on peer Sparks, while HTTP polling goes straight over
+  LAN. Launching a Flare model only warns about co-located services sharing the
+  exact same Spark(s).

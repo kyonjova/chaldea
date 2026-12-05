@@ -1,9 +1,14 @@
 # Uplink
 
-The Chaldea backend: an HTTP API over the `flare orbit` CLI. It runs on the
-Orbit controller host as the user who owns `~/.config/flare/`, and needs a
-`flare` that has `--json` on `flare orbit status`, `ls` and `cores` and the
-`flare orbit metrics` subcommand (fork branch `sparks-integration`).
+The Chaldea backend: an HTTP API over HyperFlare Orbit. It runs on the Orbit
+controller host as the user who owns `~/.config/flare/`. By default
+(`orbit_backend = "auto"`), it uses `flare orbit ... --json` and
+`flare orbit metrics --watch` when available (fork branch `sparks-integration`)
+and automatically falls back to speaking the native encrypted Orbit wire
+protocol (v7 with v6 fallback) directly to the agents in
+`~/.config/flare/orbit.toml` so stock upstream HyperFlare works out of the box
+(control commands `run --name --detach`, `stop`, and `attach` use stock
+`flare orbit`).
 
 It reads the cluster's state and metrics, starts, stops and switches saved
 groups, and streams a launch's log. Remaining work is in
@@ -13,26 +18,41 @@ groups, and streams a launch's log. Remaining work is in
 
 ```sh
 cargo build --release --manifest-path uplink/Cargo.toml
-uplink/target/release/chaldea key new aurora      # prints the key once
-uplink/target/release/chaldea uplink --listen 0.0.0.0:7575 --cluster sparks
+install -Dm755 uplink/target/release/chaldea ~/.local/bin/chaldea
+chaldea init                                       # writes uplink.toml, API key, optional TLS & systemd
+chaldea doctor                                     # verifies Flare, Orbit, SSH, RDMA, TLS, storage
+chaldea uplink --detach
 ```
 
 | Command | What it does |
 |---|---|
+| `chaldea init [--yes] [--tls] [--install-systemd] [--topology ring\|chain\|switched]` | Interactive (or `--yes`) first-run setup wizard; writes `uplink.toml`, API key, optional TLS certs & systemd unit, and prints Aurora env vars |
+| `chaldea doctor [--json]` | Checks config, API key/TLS permissions, `flare`, `orbit.toml`, peer SSH reachability, ConnectX-7 RDMA links, models storage, tools, and services |
+| `chaldea uninstall [--purge-config] [--yes]` | Stops Uplink, disables/removes the systemd user unit and runtime state (and optionally purges `<config-dir>`) |
 | `chaldea uplink [--listen ADDR] [--flare PATH] [--cluster NAME]` | Serves in the foreground until Ctrl-C |
 | `chaldea uplink --detach ...` | Serves in the background; output goes to `~/.local/state/chaldea/uplink.log` |
 | `chaldea uplink stop` | Stops the running server |
+| `chaldea uplink status` | Shows running PID and probes local `/api/health` (exit 3 when stopped) |
+| `chaldea top [--url URL] [--key KEY] [--ca-cert PATH] [--theme NAME]` | Opens the interactive multi-node terminal cockpit (`--demo` previews without a server, `--once` prints one frame; `Tab`/`[`/`]` switches concurrent models) |
+| `chaldea service list \| add \| rm` | Lists, registers (`docker`, `systemd`, `command`, `monitor`), or removes dynamic auxiliary GPU services |
 | `chaldea key new [NAME]` | Creates an API key and prints its secret once |
 | `chaldea key reset [NAME]` | Replaces a key's secret and prints the new one once; the old one stops working |
 | `chaldea key list`, `chaldea key revoke NAME` | Lists and removes keys |
+| `chaldea tls init [--san HOST_OR_IP]...` | Generates a local CA + signed server TLS cert & `0600` key in `<config-dir>/tls/` |
 
 A running server follows `keys.toml`, so `new`, `reset` and `revoke` take
 effect without a restart. A secret cannot be shown again; a lost one is
 replaced with `chaldea key reset`.
 
 Uplink refuses to serve until a key exists. The default listen address is
-`127.0.0.1:7575`. Listening on another address is plain HTTP: keep it on a
-trusted network until TLS is added.
+`127.0.0.1:7575`. When listening beyond loopback, configure `[tls]` (generate a
+self-signed cert with `chaldea tls init --san 192.0.2.11 --san spark-0`) or
+front loopback with Caddy / Tailscale — see [examples/deploy](examples/deploy/README.md).
+
+**Memory footprint:** `chaldea uplink` runs on a lean 2-worker Tokio pool and
+uses ~**8 MiB RSS** (~800 KiB private heap/stack, ~10 MiB steady-state with a
+full hour of 4-node metrics history), avoiding any meaningful impact on Spark
+unified memory / KV cache.
 
 ## Configuration
 
@@ -41,13 +61,108 @@ trusted network until TLS is added.
 - `uplink.toml`, optional, every field optional:
 
   ```toml
-  flare = "/home/kyo/.local/bin/flare"   # default: flare on PATH
+  flare = "/home/operator/.local/bin/flare"   # default: flare on PATH
   cluster = "sparks"                      # default: Orbit's own default
+  orbit_backend = "auto"                  # "auto" (CLI then native wire fallback), "cli", or "wire"
+  # orbit_config = "/home/operator/.config/flare/orbit.toml"
+  # orbit_key = "/home/operator/.config/flare/orbit/controller.key"
+  # orbit_protocol_version = 7            # omit to auto-negotiate [7, 6]
   listen = "0.0.0.0:7575"                 # default: 127.0.0.1:7575
-  public_host = "10.0.20.11"              # host shown in model URLs
-  pre_start = ["/home/kyo/.local/bin/chaldea-purge-all"]   # run before every start
+  public_host = "192.0.2.11"              # host shown in model URLs
+  flare_metrics_url = "http://127.0.0.1:7777" # optional override for direct /v1/models & /metrics scraping
+  pre_start = ["/home/operator/.local/bin/chaldea-purge-all"]   # run before every start
   pre_start_timeout_seconds = 120
   start_timeout_seconds = 1800            # how long a launch may take to serve
+
+  [topology]                              # physical CX-7 fabric topology for multi-node placement
+  kind = "ring"                           # "ring", "chain", or "switched"
+  nodes = ["spark-0", "spark-1", "spark-2", "spark-3"]
+  shared_models_mount = "/mnt/models"     # auto-prefixes <rank0>: to skip controller uploads
+
+  [ssh]                                   # optional peer-node ControlMaster telemetry
+  enabled = true
+  user = "operator"                            # optional default SSH username
+  interval_seconds = 2
+
+  [ssh.nodes]                             # optional node-name -> ~/.ssh/config alias map
+  spark-1 = "spark-1-fabric"
+  spark-2 = "spark-2-fabric"
+  spark-3 = "spark-3-fabric"
+
+  [notify]                                # optional ntfy alerts on failures / crashes
+  ntfy_url = "http://192.0.2.10:8080/chaldea"
+  # token = "tk_..."
+  on_start_failure = true
+  on_unexpected_exit = true
+
+  [astrolabe]                             # optional astrolabe smoke/benchmark runner
+  program = "/home/operator/.local/bin/astrolabe"
+  timeout_seconds = 1800
+
+  [comfy]                                 # optional ComfyUI management on the controller node
+  url = "http://127.0.0.1:7676"
+  # public_url = "http://192.0.2.11:7676"
+  start = ["/home/operator/.local/bin/comfy", "start"]
+  stop = ["/home/operator/.local/bin/comfy", "stop"]
+  log = "/srv/comfyui/comfyui.log"
+  pid_file = "/srv/comfyui/comfyui.pid"
+  default_group = "glm53f"
+
+  [tls]                                   # optional native HTTPS (see `chaldea tls init`)
+  cert = "/home/operator/.config/chaldea/tls/cert.pem"
+  key = "/home/operator/.config/chaldea/tls/key.pem"
+
+  [maintenance]                           # optional overrides for `POST /api/maintenance/*`
+  upgrade_cmd = ["sudo", "-n", "/usr/local/bin/chaldea-spark-update", "upgrade"]
+  reboot_cmd = ["sudo", "-n", "/usr/local/bin/chaldea-spark-update", "reboot"]
+  timeout_seconds = 1800
+
+  # [[tools]]                             # optional: expand, override, or hide (`enabled = false`) `GET /api/tools`
+  # name = "corona"
+  # enabled = false
+
+  [catalog]                               # Ignition recipe catalog & /mnt/models downloader
+  models_dir = "/mnt/models"
+  hf_program = "hf"
+  cache_ttl_seconds = 1800
+
+  [[catalog.recipes]]
+  name = "main"
+  repo = "local-inference-lab/hyperflare-recipes"
+  branch = "main"
+
+  # [[catalog.recipes]]                   # add any community or personal fork
+  # name = "jmni"
+  # repo = "JMNI-Labs/hyperflare-recipes"
+  # branch = "main"
+
+  [[catalog.cores]]                       # published FLARE core HF orgs / repos (`GET /api/catalog/cores`)
+  name = "local-inference-lab"
+  org = "local-inference-lab"
+
+  [[catalog.cores]]
+  name = "jmni-labs"
+  org = "JMNI-Labs"
+
+  # [[service]]                           # optional multi-node auxiliary GPU services (or `chaldea service add`)
+  # id = "nemotron-embed"
+  # name = "Nemotron 3.5 Embed (NVFP4)"
+  # kind = "http"                         # "http" or "comfy"
+  # category = "embeddings"
+  # driver = "docker"                     # "docker", "systemd", "command", or "monitor"
+  # container = "nemotron-embed"
+  # node = "spark-2"
+  # url = "http://192.0.2.12:8010"
+  # warn_on_flare_overlap = true
+
+  # [retention]                           # optional disk caps for audit, benchmarks, and --detach logs
+  # audit_max_bytes = 5242880             # 5 MiB per file (rotates to .1..N)
+  # audit_keep_files = 3
+  # audit_retention_days = 90             # 0 = size/count only
+  # benchmark_keep_files = 50
+  # benchmark_retention_days = 90
+  # log_max_bytes = 10485760              # 10 MiB (--detach only; systemd uses journald)
+  # log_keep_files = 3
   ```
 
 - `keys.toml`, written by `chaldea key`: key names and SHA-256 digests.
@@ -56,20 +171,62 @@ Command-line options override `uplink.toml`.
 
 ## API
 
-Every route but health needs `Authorization: Bearer KEY`. Errors are
-`{"error": "..."}`. Times are Unix milliseconds, sizes are bytes.
+Full request/response payloads and SSE event formats are documented in
+[../docs/api.md](../docs/api.md). Every route but health needs
+`Authorization: Bearer KEY`. Errors are `{"error": "..."}`. Times are Unix
+milliseconds, sizes are bytes.
 
 | Route | Returns |
 |---|---|
 | `GET /api/health` | Uplink's version, the `flare` version, and the state of the metrics stream |
-| `GET /api/cluster` | Per node: reachable, memory total and free, mean GPU utilization, hottest GPU, free disk of the core cache, and each GPU with the group holding it |
+| `GET /api/cluster` | Per node: reachable, memory total and free, mean GPU utilization, hottest GPU, free disk of the core cache, local + SSH host/NVML extras (including ConnectX-7 RDMA link state & speed), and each GPU with the group holding it |
+| `GET /api/cluster/placements?tp=N` | Computes all physically valid free node placements for `tp` ranks under `[topology]` (`ring`, `chain`, `switched`), returning the required RoCE flag (`--roce-ring` / `--roce-chain` / direct) and next free serving port |
+| `POST /api/cluster/purge` | Runs the configured `pre_start` cache purge command on demand across cluster nodes (202 operation, live SSE logs, audited) |
+| `GET /api/cores` | Per node: cached model cores, total cache bytes, and free disk space (`flare orbit cores --json`) |
+| `GET /api/cores/local?node=NAME` | Lists cached prepared FLARE models via `flare models list --json --offline` (controller or named peer over SSH) |
+| `POST /api/cores/remove` | Safely removes a cached FLARE model version via `flare models remove MODEL@VERSION [--clear-default]` (`confirm: true` required; supports controller or peer `nodes`) |
+| `POST /api/cores/gc` | Runs `flare models gc [--prune] [--downloads] --json` on the controller or named peer `nodes` to reclaim unused core cache storage |
 | `GET /api/groups` | Saved groups with state, served model name, URL, and the running launch with its ranks and whether rank zero serves; retained runs that exited; unreachable nodes |
 | `GET /api/metrics?window=SECONDS&group=NAME` | The live view plus columns of history (default 600 s, at most 3600 s) for groups and nodes |
 | `GET /api/metrics/stream` | Server-sent `sample` events, one per second, with the live view |
 | `POST /api/groups/NAME/start` | Starts a saved group. 409 with `holders` when other groups hold its nodes |
 | `POST /api/groups/NAME/stop` | Stops a running group. Body `{"force": true}` is needed while it works on requests |
+| `POST /api/groups/build-command` | Validates a structured `OrbitRunSpec` and returns the exact allowlisted `flare orbit run` command/args (supporting dynamic `--nodes`, `--name`, `--persistent`, Engram/MTP/KV-codec flags, and `--dry-run`) without editing `orbit.toml` |
+| `POST /api/groups/launch` | Runs a structured `flare orbit run` — returns `200` placement output when `dry_run: true`, or `202` async operation (respecting node-scoped `holders`, `--persistent` lets Flare itself save to `orbit.toml`) |
+| `DELETE /api/groups/NAME` | Removes a stopped saved group via `flare orbit rm NAME` (refuses running groups with `409`; never edits `orbit.toml` directly) |
+| `POST /api/groups/NAME/ping` | Live end-to-end OpenAI inference ping (`GET /v1/models` + `POST /v1/chat/completions` with `max_tokens: 1`) returning HTTP status, model ID, latency (`ms`), and reply snippet |
 | `POST /api/switch` | Body `{"to": "NAME"}`, optionally `"force": true`: stops the groups holding NAME's nodes, then starts it |
+| `GET /api/audit?limit=100&category=...&event=...` | Recent operator actions from `audit.jsonl`, newest first (up to 500 entries), filterable by `category` (`control`, `maintenance`, `downloads`, `benchmarks`, `cores`, `notify`) and `event` |
+| `GET /api/audit/stream?category=...` | Server-sent `entry` events streaming operator actions in real time |
+| `GET /api/config` | Active Uplink configuration with all secrets redacted (`notify.token` -> `has_token`, TLS private key omitted) |
+| `GET /api/doctor?ssh=1` | Preflight diagnostic report over HTTP (same checks as `chaldea doctor`) |
+| `POST /api/notify/test` | Sends a test `ntfy` alert using `[notify]` (`404` when unconfigured; audited under `notify`) |
 | `GET /api/operation` | The operation in progress or the last one, with its phase, result and log |
+| `GET /api/operation/stream` | Server-sent `state` and `line` events for live operation phases and command logs |
+| `POST /api/operation/cancel` | Cancels the operation currently in progress (409 when idle) |
+| `GET /api/benchmark` | Whether `astrolabe` is available, the active/last benchmark run (JSON report + Discord card), and recent history |
+| `GET /api/benchmark/stream` | Server-sent `state` and `line` events for live `astrolabe` benchmark logs and completion |
+| `POST /api/benchmark` | Body `{"group":"NAME","profile":"quick","suites":["smoke"],"thinking":"auto64"}` (all optional; `group` required only when 2+ groups serve concurrently): runs `astrolabe` against the target serving group |
+| `POST /api/benchmark/cancel` | Cancels the running benchmark |
+| `GET /api/tools?check_updates=1` | Companion tool diagnostics (`flare`, `astrolabe`, `hf`, `corona`, plus custom `[[tools]]`), with optional cached upstream update checks |
+| `GET /api/maintenance` | Current/last Spark OS & firmware update job (`upgrading_peers`, `upgrading_controller`, `awaiting_reboot`, `rebooting_*`, `succeeded`) |
+| `POST /api/maintenance/update` | Runs non-rebooting `apt` + `fwupdmgr` upgrades on peer Sparks (`3, 2, 1`) in parallel then controller (`0`), pausing in `awaiting_reboot` |
+| `POST /api/maintenance/reboot` | Explicitly confirms reboot after log review (peers first, controller last) |
+| `POST /api/maintenance/dismiss`, `cancel` | Dismisses the reboot prompt without rebooting, or cancels an active upgrade |
+| `GET /api/maintenance/stream` | Server-sent `state` and per-node `line` events for live multi-pane update logs |
+| `GET /api/catalog/recipes?refresh=1` | Statically parsed Ignition recipes from `main` + configured forks (`main`/`fork_new`/`fork_override` badges), local `/mnt/models` revision/`CONFIG_SHA256` status, disk free space, and formatted `hf download` commands |
+| `GET /api/catalog/cores?refresh=1` | Published `*-FLARE` core repos from configured HF orgs/repos (`local-inference-lab`, `JMNI-Labs`, etc.) with hardware branch detection (`gb10`, `gb202`, `gb300`, `-tpN`) and automatic cluster compatibility matching |
+| `GET /api/catalog/cores/inspect?url=...` | Dynamically inspects any pasted Hugging Face FLARE core URL or `owner/repo[@rev]` and returns a pre-download confirmation report: supported hardware branches, sizes, disk free-space check, Engram files, README-extracted recommended `gb10` run flags, suggested free cluster nodes (`tp_size`), and `flare download` / `hf download` commands |
+| `GET /api/downloads`, `POST /api/downloads`, `POST /api/downloads/cancel`, `GET /api/downloads/stream` | Allowlisted `hf download` (`mode: "hf"`) or `flare download` (`mode: "flare"`) runner with disk-space precheck, live SSE progress, `.chaldea-source.json` revision tracking, and cancellation |
+| `POST /api/models/delete` | Safely deletes a model directory inside `catalog.models_dir` (`{"dir_name":"...","confirm":true}`), rejecting traversal/symlinks/in-use models |
+| `GET /api/comfy` | ComfyUI state (`stopped`/`starting`/`ready`), version, memory, running/pending queue counts (404 when `[comfy]` is absent) |
+| `POST /api/comfy/start`, `POST /api/comfy/stop` | Start or stop ComfyUI via the configured `comfy` script (`{"force": true}` needed while jobs run/queue) |
+| `GET /api/comfy/logs` | Server-sent `line` events tailing `[comfy].log` |
+| `GET /api/services?refresh=1`, `GET /api/services/ID` | Multi-node auxiliary GPU service registry (`[[service]]` + `services.json`, legacy `[comfy]` included automatically) with live HTTP/ComfyUI status, latency, busy queue counts, and loaded model IDs |
+| `POST /api/services`, `DELETE /api/services/ID` | Dynamically register or deregister auxiliary services (`docker`, `systemd`, or `monitor` drivers over HTTP; `command` driver via `uplink.toml` or `chaldea service add`) |
+| `POST /api/services/ID/start`, `POST /api/services/ID/stop` | Start or stop any registered service locally or over SSH on its Spark `node` (busy-aware stop refusal on ComfyUI services unless `{"force": true}`) |
+| `GET /api/services/ID/logs` | Server-sent `line` events streaming `docker logs -f`, `journalctl -f`, or log file `tail -F` (locally or over SSH) |
+| `POST /api/full/start`, `POST /api/full/stop`, `POST /api/full/restart` | Combined Flare + ComfyUI lifecycle operations (Flare starts first; ComfyUI stops first; busy checks cover both) |
 | `GET /api/groups/NAME/logs?launch=ID` | Server-sent `line` events with one launch's output (the running launch by default), then `end` |
 
 ### Starting, stopping, switching
