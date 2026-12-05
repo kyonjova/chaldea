@@ -110,9 +110,24 @@ Only one cluster control operation runs at a time (`409` with the active
 
 | Route | Method | Description |
 |---|---|---|
-| `/api/benchmark` | `GET` / `POST` | `GET` returns `astrolabe` availability, active/last run (JSON report + Discord card), and history. `POST` starts a run (`202`) with optional `{"group":"NAME","profile":"quick","suites":["smoke"],"thinking":"auto64"}` (`group` required when 2+ groups serve simultaneously). |
-| `/api/benchmark/stream` | `GET` | **SSE (`state`, `line`).** Live `astrolabe` output and completion state. |
+| `/api/benchmark` | `GET` / `POST` | `GET` returns `astrolabe` availability, `catalog` (all profiles, suites, aliases, thinking & agg modes), active/last run (raw `report`, structured `parsed` digest + `headline`, and `discord_card`), and `history`. `POST` starts a run (`202`; `group` required when 2+ groups serve simultaneously). |
+| `/api/benchmark/stream` | `GET` | **SSE (`state`, `line`).** Live `astrolabe` output and completion state (including `parsed` metrics on finish). |
 | `/api/benchmark/cancel` | `POST` | Cancels the running benchmark (`202`). |
+
+**Supported `POST /api/benchmark` fields:**
+- `group`: target serving group (optional when only 1 group serves)
+- `profile`: `"quick"` (default), `"c1"`, `"standard"`, or `"full"`
+- `suites`: array of any combination of:
+  - Perf: `"all"`, `"smoke"`, `"prefill"`, `"decode"`, `"mixed"`
+  - Coding: `"tetris"` (one-shot HTML/Canvas/Web Audio Tetris benchmark)
+  - Reasoning/consistency evals: `"hotel"` (`hotel-lights`, `lights`), `"estonia"` (`estonia-v2`), `"estonia-long"`, `"lavd"` (`lavd-test`, `ledger-lavd`), `"needle-checksum"` (`needle`, `checksum`)
+  - Agentic tool calling: `"tool-eval"` (`tool-eval-bench`)
+- `thinking`: `"auto64"` (default), `"uncap"`, or `"no-think"`
+- `agg_mode`: `"overlap"` or `"sustained"`
+- Eval overrides: `eval_runs` (`1..=1000`), `eval_concurrency` (`1..=256`), `eval_max_tokens` (`0..=262144`, `0` = unbounded)
+- Tool-eval overrides: `tool_eval_parallel` (`1..=64`), `tool_eval_hardmode` (`bool`), `tool_eval_max_turns` (`1..=200`), `tool_eval_timeout` (`30..=3600`), `tool_eval_temperature` (`0.0..=2.0`)
+
+Each completed run populates `parsed` (`smoke`, `prefill`, `decode`, `mixed`, `tetris`, `evals[]`, `tool_eval`, and human-readable `headline[]`) alongside the raw Astrolabe JSON `report` and `discord_card`.
 
 ---
 

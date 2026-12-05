@@ -615,6 +615,48 @@ impl UiLoop {
                             suites: vec!["all".into()],
                         });
                     }
+                    Key::Char('5') => {
+                        let _ = tx.try_send(ActionReq::RunBenchmark {
+                            group: bench_group,
+                            profile: "standard".into(),
+                            suites: vec!["tetris".into()],
+                        });
+                    }
+                    Key::Char('6') => {
+                        let _ = tx.try_send(ActionReq::RunBenchmark {
+                            group: bench_group,
+                            profile: "standard".into(),
+                            suites: vec!["hotel".into()],
+                        });
+                    }
+                    Key::Char('7') => {
+                        let _ = tx.try_send(ActionReq::RunBenchmark {
+                            group: bench_group,
+                            profile: "standard".into(),
+                            suites: vec!["lavd".into()],
+                        });
+                    }
+                    Key::Char('8') => {
+                        let _ = tx.try_send(ActionReq::RunBenchmark {
+                            group: bench_group,
+                            profile: "standard".into(),
+                            suites: vec!["estonia".into()],
+                        });
+                    }
+                    Key::Char('9') => {
+                        let _ = tx.try_send(ActionReq::RunBenchmark {
+                            group: bench_group,
+                            profile: "standard".into(),
+                            suites: vec!["needle-checksum".into()],
+                        });
+                    }
+                    Key::Char('0') => {
+                        let _ = tx.try_send(ActionReq::RunBenchmark {
+                            group: bench_group,
+                            profile: "standard".into(),
+                            suites: vec!["tool-eval".into()],
+                        });
+                    }
                     Key::Char('x') | Key::Char('X') => {
                         let _ = tx.try_send(ActionReq::CancelBenchmark);
                     }
