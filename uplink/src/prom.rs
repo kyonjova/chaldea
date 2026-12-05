@@ -1,0 +1,988 @@
+//! Direct Flare `/v1/models` and Prometheus `/metrics` scraper for enriched inference telemetry.
+//!
+//! `flare orbit metrics` delivers the core serving counters, while scraping rank zero's HTTP
+//! server directly adds model limits (`max_model_len`, `max_concurrency`, `prefill_chunk_size`),
+//! live step latency (`ms`), per-depth speculative decoding (MTP) acceptance (`d1..dN`), CUDA
+//! graph counts, prefix-cache hit rate, and DRAM/NVMe host-cache occupancy and bandwidth.
+//!
+//! Derived from `corona` (https://github.com/original-el8/corona)
+//! Copyright 2026 Jason Cook
+//! Licensed under the Apache License, Version 2.0 (see `THIRD_PARTY_LICENSES/APACHE-2.0.txt`).
+//! Modified for `chaldea`: ported HTTP client to async Tokio, parsed `/v1/models` with
+//! `serde_json`, and integrated with Uplink's multi-group metrics store.
+
+use std::collections::{BTreeSet, HashMap};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpStream;
+
+use crate::flare::Flare;
+use crate::metrics::Store;
+
+const HTTP_TIMEOUT: Duration = Duration::from_millis(800);
+const POLL_INTERVAL: Duration = Duration::from_secs(1);
+const MODELS_TTL: Duration = Duration::from_secs(15);
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ModelMetadata {
+    pub id: String,
+    pub max_model_len: Option<u64>,
+    pub max_concurrency: Option<u64>,
+    pub prefill_chunk_size: Option<u64>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct MtpDepthStat {
+    pub depth: u32,
+    pub rate: f32,
+    pub live: bool,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+pub struct EngramDetail {
+    /// `"disk"` when backed by NVMe direct I/O + row cache, or `"ram"` when resident in host RAM.
+    pub storage: String,
+    /// Whether the embedding scale plane is pinned in host RAM (`--embedding-table-resident-scales`).
+    pub resident_scales: bool,
+    pub gathers_total: u64,
+    pub gathers_per_sec: f64,
+    /// Average wall time per gather before signaling readiness (ms); live interval when active.
+    pub avg_gather_ms: Option<f64>,
+    pub row_cache_resident_rows: u64,
+    pub row_cache_capacity_rows: u64,
+    pub row_cache_bytes: u64,
+    pub resident_scale_bytes: u64,
+    pub row_cache_hits_total: u64,
+    pub row_cache_misses_total: u64,
+    pub row_cache_evictions_total: u64,
+    pub row_cache_hit_rate: Option<f64>,
+    pub row_cache_live_hit_rate: Option<f64>,
+    pub evictions_per_sec: f64,
+    pub disk_reads_total: u64,
+    pub disk_bytes_total: u64,
+    pub disk_read_iops: f64,
+    pub disk_read_bps: f64,
+    pub disk_plan_ms: Option<f64>,
+    pub disk_submit_ms: Option<f64>,
+    pub disk_wait_ms: Option<f64>,
+    pub disk_complete_ms: Option<f64>,
+    pub prefetch_rows_loaded_total: u64,
+    pub prefetch_rows_per_sec: f64,
+    pub prefetch_errors_total: u64,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+pub struct KvCodecDetail {
+    /// `"cpu"` (Zstd `ZKV1`) or `"gpu"` (CUDA rANS `GKV1`).
+    pub placement: String,
+    pub original_bytes: u64,
+    pub stored_bytes: u64,
+    pub compression_ratio: Option<f64>,
+    pub failed_windows: u64,
+    pub verification_failures: u64,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+pub struct FlareDetail {
+    pub url: String,
+    pub model: ModelMetadata,
+    pub max_concurrency: Option<u64>,
+    pub cancelled: u64,
+    pub tps_1m: f64,
+    pub step_ms: Option<f64>,
+    pub cache_hit_rate: Option<f64>,
+    pub checkpoints: u64,
+    pub host_cache_mem_bytes: u64,
+    pub host_cache_disk_bytes: u64,
+    pub host_cache_in_bps: f64,
+    pub host_cache_out_bps: f64,
+    pub mtp_depths: Vec<MtpDepthStat>,
+    pub mtp_accept_rate: Option<f64>,
+    pub mean_toks_per_step: Option<f64>,
+    pub draft_rounds: u64,
+    pub graphs: Vec<(String, u64)>,
+    /// Populated automatically whenever the loaded model exposes `flare_engram_*` tables
+    /// (e.g., DeepSeek Engram or Qwen PLE).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub engram: Option<EngramDetail>,
+    /// Populated automatically when lossless KV-cache checkpoint compression is enabled.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kv_codec: Option<KvCodecDetail>,
+}
+
+pub type LabeledSeries = HashMap<String, Vec<(HashMap<String, String>, f64)>>;
+
+pub fn parse_http_url(raw: &str) -> Option<(String, u16)> {
+    let trimmed = raw.trim().trim_end_matches('/');
+    let stripped = trimmed
+        .strip_prefix("http://")
+        .or_else(|| trimmed.strip_prefix("https://"))
+        .unwrap_or(trimmed);
+    let authority = stripped.split('/').next().unwrap_or(stripped);
+    if authority.is_empty() {
+        return None;
+    }
+    if let Some(rest) = authority.strip_prefix('[') {
+        let (host, port_part) = rest.split_once(']')?;
+        let port = port_part.strip_prefix(':')?.parse::<u16>().ok()?;
+        let norm = if host == "::" { "127.0.0.1" } else { host };
+        return Some((norm.to_owned(), port));
+    }
+    if let Some((host, port_s)) = authority.rsplit_once(':') {
+        let port = port_s.parse::<u16>().ok()?;
+        let norm = if host == "0.0.0.0" || host == "*" {
+            "127.0.0.1"
+        } else {
+            host
+        };
+        return Some((norm.to_owned(), port));
+    }
+    Some((authority.to_owned(), 80))
+}
+
+fn decode_chunked(mut data: &[u8]) -> Option<Vec<u8>> {
+    let mut out = Vec::new();
+    loop {
+        let crlf = data.windows(2).position(|w| w == b"\r\n")?;
+        let size_str = std::str::from_utf8(&data[..crlf])
+            .ok()?
+            .split(';')
+            .next()?
+            .trim();
+        let size = usize::from_str_radix(size_str, 16).ok()?;
+        data = &data[crlf + 2..];
+        if size == 0 {
+            break;
+        }
+        if data.len() < size {
+            return None;
+        }
+        out.extend_from_slice(&data[..size]);
+        data = &data[size..];
+        if data.starts_with(b"\r\n") {
+            data = &data[2..];
+        }
+    }
+    Some(out)
+}
+
+async fn http_get(host: &str, port: u16, path: &str, timeout: Duration) -> Option<String> {
+    tokio::time::timeout(timeout, async {
+        let mut stream = TcpStream::connect((host, port)).await.ok()?;
+        let req = format!(
+            "GET {path} HTTP/1.1\r\nHost: {host}:{port}\r\nAccept: */*\r\nConnection: close\r\n\r\n"
+        );
+        stream.write_all(req.as_bytes()).await.ok()?;
+
+        let mut raw = Vec::with_capacity(16 * 1024);
+        stream.read_to_end(&mut raw).await.ok()?;
+        let split = raw.windows(4).position(|w| w == b"\r\n\r\n")?;
+        let header_str = std::str::from_utf8(&raw[..split]).ok()?;
+        let status_line = header_str.lines().next()?;
+        let code = status_line.split_whitespace().nth(1)?;
+        if code != "200" {
+            return None;
+        }
+        let body_bytes = &raw[split + 4..];
+        let is_chunked = header_str.lines().any(|l| {
+            let lower = l.to_ascii_lowercase();
+            lower.starts_with("transfer-encoding:") && lower.contains("chunked")
+        });
+        if is_chunked {
+            decode_chunked(body_bytes).and_then(|v| String::from_utf8(v).ok())
+        } else {
+            Some(String::from_utf8_lossy(body_bytes).into_owned())
+        }
+    })
+    .await
+    .ok()
+    .flatten()
+}
+
+pub fn parse_models_json(body: &str) -> ModelMetadata {
+    let Ok(val) = serde_json::from_str::<Value>(body) else {
+        return ModelMetadata::default();
+    };
+    let item = val
+        .get("data")
+        .and_then(Value::as_array)
+        .and_then(|arr| arr.first())
+        .unwrap_or(&val);
+    let flare = item.get("flare");
+    ModelMetadata {
+        id: item
+            .get("id")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned(),
+        max_model_len: item.get("max_model_len").and_then(Value::as_u64),
+        max_concurrency: flare
+            .and_then(|f| f.get("max_concurrency"))
+            .or_else(|| item.get("max_concurrency"))
+            .and_then(Value::as_u64),
+        prefill_chunk_size: flare
+            .and_then(|f| f.get("prefill_chunk_size"))
+            .or_else(|| item.get("prefill_chunk_size"))
+            .and_then(Value::as_u64),
+    }
+}
+
+/// Parse Prometheus 0.0.4 exposition text into scalar gauges and labeled series.
+pub fn parse_prometheus(text: &str) -> (HashMap<String, f64>, LabeledSeries) {
+    let mut scalars = HashMap::new();
+    let mut labeled: LabeledSeries = HashMap::new();
+
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+
+        let (name, labels, val_str) = if let Some(brace_start) = line.find('{') {
+            let Some(brace_end) = line[brace_start + 1..].find('}') else {
+                continue;
+            };
+            let brace_end = brace_start + 1 + brace_end;
+            let name = &line[..brace_start];
+            if name.ends_with("_bucket") {
+                continue;
+            }
+            let lbl_raw = &line[brace_start + 1..brace_end];
+            let val_part = line[brace_end + 1..].split_whitespace().next().unwrap_or("");
+            (name, Some(parse_prom_labels(lbl_raw)), val_part)
+        } else {
+            let mut it = line.split_whitespace();
+            let Some(name) = it.next() else { continue };
+            if name.ends_with("_bucket") {
+                continue;
+            }
+            let Some(val_part) = it.next() else { continue };
+            (name, None, val_part)
+        };
+
+        let Ok(val) = val_str.parse::<f64>() else {
+            continue;
+        };
+        if !val.is_finite() {
+            continue;
+        }
+
+        if let Some(lbls) = labels {
+            labeled
+                .entry(name.to_owned())
+                .or_default()
+                .push((lbls, val));
+        } else {
+            scalars.insert(name.to_owned(), val);
+        }
+    }
+
+    (scalars, labeled)
+}
+
+fn parse_prom_labels(raw: &str) -> HashMap<String, String> {
+    let mut map = HashMap::new();
+    let bytes = raw.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        while i < bytes.len() && (bytes[i] == b',' || bytes[i].is_ascii_whitespace()) {
+            i += 1;
+        }
+        let k_start = i;
+        while i < bytes.len() && bytes[i] != b'=' {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        let key = raw[k_start..i].trim();
+        i += 1;
+        if i >= bytes.len() || bytes[i] != b'"' {
+            break;
+        }
+        i += 1;
+        let v_start = i;
+        while i < bytes.len() && bytes[i] != b'"' {
+            if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                i += 2;
+            } else {
+                i += 1;
+            }
+        }
+        let val = &raw[v_start..i.min(bytes.len())];
+        if i < bytes.len() {
+            i += 1;
+        }
+        if !key.is_empty() {
+            map.insert(key.to_owned(), val.to_owned());
+        }
+    }
+    map
+}
+
+fn sum_labeled(labeled: &LabeledSeries, metric: &str, filter: &[(&str, &str)]) -> f64 {
+    let Some(series) = labeled.get(metric) else {
+        return 0.0;
+    };
+    let mut total = 0.0;
+    for (lbls, val) in series {
+        if filter
+            .iter()
+            .all(|&(k, v)| lbls.get(k).map(String::as_str) == Some(v))
+        {
+            total += *val;
+        }
+    }
+    total
+}
+
+/// Stateful per-launch Prometheus tracker computing live deltas (step ms, per-depth MTP, Engram).
+#[derive(Default)]
+pub struct Scraper {
+    launch: String,
+    url: String,
+    model: ModelMetadata,
+    last_models: Option<Instant>,
+    prev_at: Option<Instant>,
+    prev_scalars: HashMap<String, f64>,
+    prev_labeled: LabeledSeries,
+}
+
+fn extract_engram(
+    sc: &HashMap<String, f64>,
+    prev_sc: &HashMap<String, f64>,
+    dt_secs: Option<f64>,
+) -> Option<EngramDetail> {
+    let has_engram = sc.keys().any(|k| k.starts_with("flare_engram_"));
+    if !has_engram {
+        return None;
+    }
+    let cur = |k: &str| sc.get(k).copied().unwrap_or(0.0);
+    let delta = |k: &str| -> Option<f64> {
+        let prev = prev_sc.get(k).copied()?;
+        let diff = cur(k) - prev;
+        (diff >= 0.0).then_some(diff)
+    };
+    let rate = |k: &str| -> f64 {
+        match (delta(k), dt_secs.filter(|&d| d > 0.05)) {
+            (Some(d), Some(dt)) => d / dt,
+            _ => 0.0,
+        }
+    };
+
+    let gathers_total = cur("flare_engram_gathers_total") as u64;
+    let gather_ns = cur("flare_engram_gather_nanoseconds_total");
+    let hits = cur("flare_engram_row_cache_hits_total") as u64;
+    let misses = cur("flare_engram_row_cache_misses_total") as u64;
+    let evictions = cur("flare_engram_row_cache_evictions_total") as u64;
+    let resident_rows = cur("flare_engram_row_cache_resident_rows") as u64;
+    let capacity_rows = cur("flare_engram_row_cache_capacity_rows") as u64;
+    let cache_bytes = cur("flare_engram_row_cache_bytes") as u64;
+    let resident_scale_bytes = cur("flare_engram_resident_scale_bytes") as u64;
+    let disk_reads = cur("flare_engram_disk_reads_total") as u64;
+    let disk_bytes = cur("flare_engram_disk_bytes_total") as u64;
+    let prefetch_rows = cur("flare_engram_prefetch_rows_loaded_total") as u64;
+    let prefetch_errors = cur("flare_engram_prefetch_errors_total") as u64;
+
+    let is_disk = capacity_rows > 0 || cache_bytes > 0 || resident_scale_bytes > 0 || disk_reads > 0;
+    let storage = if is_disk { "disk" } else { "ram" }.to_owned();
+
+    let per_gather_ms = |ns_key: &str| -> Option<f64> {
+        if let (Some(d_ns), Some(d_g)) = (delta(ns_key), delta("flare_engram_gathers_total"))
+            && d_g > 0.0
+        {
+            return Some((d_ns / d_g) / 1e6);
+        }
+        let tot_ns = cur(ns_key);
+        let tot_g = cur("flare_engram_gathers_total");
+        (tot_g > 0.0 && tot_ns > 0.0).then_some((tot_ns / tot_g) / 1e6)
+    };
+
+    let avg_gather_ms = per_gather_ms("flare_engram_gather_nanoseconds_total").or_else(|| {
+        (gathers_total > 0 && gather_ns >= 0.0).then_some((gather_ns / gathers_total as f64) / 1e6)
+    });
+
+    let lookups = hits.saturating_add(misses);
+    let row_cache_hit_rate = (lookups > 0).then_some(hits as f64 / lookups as f64);
+    let row_cache_live_hit_rate = match (
+        delta("flare_engram_row_cache_hits_total"),
+        delta("flare_engram_row_cache_misses_total"),
+    ) {
+        (Some(dh), Some(dm)) if dh + dm > 0.0 => Some((dh / (dh + dm)).clamp(0.0, 1.0)),
+        _ => None,
+    };
+
+    Some(EngramDetail {
+        storage,
+        resident_scales: resident_scale_bytes > 0,
+        gathers_total,
+        gathers_per_sec: rate("flare_engram_gathers_total"),
+        avg_gather_ms,
+        row_cache_resident_rows: resident_rows,
+        row_cache_capacity_rows: capacity_rows,
+        row_cache_bytes: cache_bytes,
+        resident_scale_bytes,
+        row_cache_hits_total: hits,
+        row_cache_misses_total: misses,
+        row_cache_evictions_total: evictions,
+        row_cache_hit_rate,
+        row_cache_live_hit_rate,
+        evictions_per_sec: rate("flare_engram_row_cache_evictions_total"),
+        disk_reads_total: disk_reads,
+        disk_bytes_total: disk_bytes,
+        disk_read_iops: rate("flare_engram_disk_reads_total"),
+        disk_read_bps: rate("flare_engram_disk_bytes_total"),
+        disk_plan_ms: per_gather_ms("flare_engram_disk_plan_nanoseconds_total"),
+        disk_submit_ms: per_gather_ms("flare_engram_disk_submit_nanoseconds_total"),
+        disk_wait_ms: per_gather_ms("flare_engram_disk_wait_nanoseconds_total"),
+        disk_complete_ms: per_gather_ms("flare_engram_disk_complete_nanoseconds_total"),
+        prefetch_rows_loaded_total: prefetch_rows,
+        prefetch_rows_per_sec: rate("flare_engram_prefetch_rows_loaded_total"),
+        prefetch_errors_total: prefetch_errors,
+    })
+}
+
+fn extract_kv_codec(lb: &LabeledSeries) -> Option<KvCodecDetail> {
+    let active = lb.get("flare_kv_codec_active")?;
+    let placement = active
+        .iter()
+        .find(|(_, v)| *v > 0.0)
+        .and_then(|(lbls, _)| lbls.get("placement"))?
+        .clone();
+    let original_bytes = sum_labeled(
+        lb,
+        "flare_kv_codec_original_bytes_total",
+        &[("placement", &placement)],
+    ) as u64;
+    let stored_bytes = sum_labeled(
+        lb,
+        "flare_kv_codec_stored_bytes_total",
+        &[("placement", &placement)],
+    ) as u64;
+    let failed_windows = sum_labeled(
+        lb,
+        "flare_kv_codec_failed_windows_total",
+        &[("placement", &placement)],
+    ) as u64;
+    let verification_failures = sum_labeled(lb, "flare_kv_codec_verification_failures_total", &[]) as u64;
+    let compression_ratio = (stored_bytes > 0 && original_bytes > 0)
+        .then_some(original_bytes as f64 / stored_bytes as f64);
+    Some(KvCodecDetail {
+        placement,
+        original_bytes,
+        stored_bytes,
+        compression_ratio,
+        failed_windows,
+        verification_failures,
+    })
+}
+
+impl Scraper {
+    pub fn reset(&mut self, launch: &str, url: &str) {
+        self.launch = launch.to_owned();
+        self.url = url.to_owned();
+        self.model = ModelMetadata::default();
+        self.last_models = None;
+        self.prev_at = None;
+        self.prev_scalars.clear();
+        self.prev_labeled.clear();
+    }
+
+    pub fn compute_detail(
+        &mut self,
+        url: &str,
+        model: ModelMetadata,
+        prom_text: &str,
+    ) -> Option<FlareDetail> {
+        let now = Instant::now();
+        let dt_secs = self
+            .prev_at
+            .map(|at| now.saturating_duration_since(at).as_secs_f64());
+        let detail = self.compute_detail_with_dt(url, model, prom_text, dt_secs);
+        self.prev_at = Some(now);
+        detail
+    }
+
+    pub fn compute_detail_with_dt(
+        &mut self,
+        url: &str,
+        model: ModelMetadata,
+        prom_text: &str,
+        dt_secs: Option<f64>,
+    ) -> Option<FlareDetail> {
+        if !prom_text.contains("flare_") {
+            return None;
+        }
+        let (sc, lb) = parse_prometheus(prom_text);
+
+        let live_step_ms = if !self.prev_labeled.is_empty() {
+            let d_ns = sum_labeled(&lb, "flare_scheduler_execution_nanoseconds_total", &[])
+                - sum_labeled(
+                    &self.prev_labeled,
+                    "flare_scheduler_execution_nanoseconds_total",
+                    &[],
+                );
+            let d_ex = sum_labeled(&lb, "flare_scheduler_executions_total", &[])
+                - sum_labeled(&self.prev_labeled, "flare_scheduler_executions_total", &[]);
+            (d_ex > 0.0 && d_ns >= 0.0).then_some((d_ns / d_ex) / 1e6)
+        } else {
+            None
+        };
+        let step_ms = live_step_ms.or_else(|| {
+            let tot_ns = sum_labeled(&lb, "flare_scheduler_execution_nanoseconds_total", &[]);
+            let tot_ex = sum_labeled(&lb, "flare_scheduler_executions_total", &[]);
+            (tot_ex > 0.0).then_some((tot_ns / tot_ex) / 1e6)
+        });
+
+        let mut depth_nums = BTreeSet::new();
+        if let Some(series) = lb.get("flare_speculative_drafts_total") {
+            for (lbls, _) in series {
+                if let Some(d) = lbls.get("depth").and_then(|s| s.parse::<u32>().ok()) {
+                    depth_nums.insert(d);
+                }
+            }
+        }
+        let mut mtp_depths = Vec::new();
+        for d in depth_nums {
+            let ds = d.to_string();
+            let off_cur = sum_labeled(
+                &lb,
+                "flare_speculative_drafts_total",
+                &[("depth", &ds), ("outcome", "offered")],
+            );
+            let acc_cur = sum_labeled(
+                &lb,
+                "flare_speculative_drafts_total",
+                &[("depth", &ds), ("outcome", "accepted")],
+            );
+            let off_prev = sum_labeled(
+                &self.prev_labeled,
+                "flare_speculative_drafts_total",
+                &[("depth", &ds), ("outcome", "offered")],
+            );
+            let acc_prev = sum_labeled(
+                &self.prev_labeled,
+                "flare_speculative_drafts_total",
+                &[("depth", &ds), ("outcome", "accepted")],
+            );
+            let d_off = off_cur - off_prev;
+            let d_acc = acc_cur - acc_prev;
+            let (rate, live) = if !self.prev_labeled.is_empty() && d_off >= 3.0 && d_acc >= 0.0 {
+                ((d_acc / d_off).clamp(0.0, 1.0) as f32, true)
+            } else if off_cur > 0.0 {
+                ((acc_cur / off_cur).clamp(0.0, 1.0) as f32, false)
+            } else {
+                (0.0, false)
+            };
+            mtp_depths.push(MtpDepthStat {
+                depth: d,
+                rate,
+                live,
+            });
+        }
+
+        let acc_drafts = sc
+            .get("flare_accepted_draft_tokens_total")
+            .copied()
+            .unwrap_or(0.0);
+        let ver_drafts = sc
+            .get("flare_verification_draft_tokens_total")
+            .copied()
+            .unwrap_or(0.0);
+        let draft_rounds = sc
+            .get("flare_draft_request_rounds_total")
+            .copied()
+            .unwrap_or(0.0);
+
+        let lookups = sc.get("flare_cache_lookups_total").copied().unwrap_or(0.0);
+        let hits = sc.get("flare_cache_hits_total").copied().unwrap_or(0.0);
+
+        let mut graphs: Vec<(String, u64)> = lb
+            .get("flare_graph_launches_total")
+            .map(|series| {
+                series
+                    .iter()
+                    .filter_map(|(lbls, v)| {
+                        (*v > 0.0).then(|| lbls.get("kind").cloned().map(|k| (k, *v as u64)))?
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        graphs.sort_by_key(|a| std::cmp::Reverse(a.1));
+
+        let active_reqs = sc.get("flare_active_requests").copied().unwrap_or(0.0) as u64;
+        let free_slots = sc.get("flare_free_request_slots").copied().unwrap_or(0.0) as u64;
+        let max_concurrency = model.max_concurrency.or_else(|| {
+            let sum = active_reqs + free_slots;
+            (sum > 0).then_some(sum)
+        });
+
+        let engram = extract_engram(&sc, &self.prev_scalars, dt_secs);
+        let kv_codec = extract_kv_codec(&lb);
+
+        let detail = FlareDetail {
+            url: url.to_owned(),
+            model,
+            max_concurrency,
+            cancelled: sc
+                .get("flare_requests_cancelled_total")
+                .copied()
+                .unwrap_or(0.0) as u64,
+            tps_1m: sc
+                .get("flare_generated_tokens_last_minute")
+                .copied()
+                .unwrap_or(0.0)
+                / 60.0,
+            step_ms,
+            cache_hit_rate: (lookups > 0.0).then_some(hits / lookups),
+            checkpoints: sc.get("flare_cached_checkpoints").copied().unwrap_or(0.0) as u64,
+            host_cache_mem_bytes: sc
+                .get("flare_host_cache_memory_bytes")
+                .copied()
+                .unwrap_or(0.0) as u64,
+            host_cache_disk_bytes: sc
+                .get("flare_host_cache_disk_bytes")
+                .copied()
+                .unwrap_or(0.0) as u64,
+            host_cache_in_bps: sc
+                .get("flare_host_cache_inbound_bytes_per_second")
+                .copied()
+                .unwrap_or(0.0),
+            host_cache_out_bps: sc
+                .get("flare_host_cache_outbound_bytes_per_second")
+                .copied()
+                .unwrap_or(0.0),
+            mtp_depths,
+            mtp_accept_rate: (ver_drafts > 0.0).then_some(acc_drafts / ver_drafts),
+            mean_toks_per_step: (draft_rounds > 0.0).then_some(1.0 + acc_drafts / draft_rounds),
+            draft_rounds: draft_rounds as u64,
+            graphs,
+            engram,
+            kv_codec,
+        };
+
+        self.prev_scalars = sc;
+        self.prev_labeled = lb;
+        Some(detail)
+    }
+
+    /// Poll `url` (optionally mapping cluster node hostnames via `orbit.toml` addresses).
+    pub async fn poll_url_with_addrs(
+        &mut self,
+        url: &str,
+        orbit_addrs: &HashMap<String, String>,
+    ) -> Option<FlareDetail> {
+        let (raw_host, port) = parse_http_url(url)?;
+        let host = if raw_host != "127.0.0.1" && raw_host != "localhost" {
+            orbit_addrs.get(&raw_host).cloned().unwrap_or(raw_host)
+        } else {
+            raw_host
+        };
+        let now = Instant::now();
+        if self.model.id.is_empty()
+            || self
+                .last_models
+                .is_none_or(|t| now.duration_since(t) >= MODELS_TTL)
+        {
+            if let Some(body) = http_get(&host, port, "/v1/models", HTTP_TIMEOUT).await {
+                self.model = parse_models_json(&body);
+            }
+            self.last_models = Some(now);
+        }
+        let prom_text = http_get(&host, port, "/metrics", HTTP_TIMEOUT).await?;
+        self.compute_detail(url, self.model.clone(), &prom_text)
+    }
+
+    #[cfg(test)]
+    pub async fn poll_url(&mut self, url: &str) -> Option<FlareDetail> {
+        self.poll_url_with_addrs(url, &HashMap::new()).await
+    }
+}
+
+/// Background task that watches the store for serving groups, resolves each group's rank-zero
+/// URL (from `override_url`, ephemeral launch hints, `flare orbit ls --json`, or rank-0 node
+/// default port), maps peer hostnames via `orbit.toml`, and polls `/v1/models` + `/metrics`.
+pub async fn supervise(
+    flare: Flare,
+    store: Arc<Store>,
+    override_url: Option<String>,
+    orbit_config: Option<std::path::PathBuf>,
+) {
+    let mut scrapers: HashMap<String, Scraper> = HashMap::new();
+    let mut urls: HashMap<String, String> = HashMap::new();
+    let mut last_ls: Option<Instant> = None;
+
+    loop {
+        let serving = store.serving_launches();
+        if serving.is_empty() {
+            scrapers.clear();
+            tokio::time::sleep(POLL_INTERVAL).await;
+            continue;
+        }
+
+        // Pull any ephemeral launch URL hints recorded by `control::launch_custom`.
+        let hints = store.all_url_hints();
+        for (name, url) in hints {
+            urls.insert(name, url);
+        }
+
+        let need_url = override_url.is_none()
+            && serving.iter().any(|(name, _)| !urls.contains_key(name));
+        if need_url
+            && last_ls.is_none_or(|t| t.elapsed() >= Duration::from_secs(10))
+        {
+            last_ls = Some(Instant::now());
+            if let Ok(ls) = flare.ls().await {
+                for saved in ls.saved {
+                    if let Some(url) = saved.url {
+                        urls.insert(saved.name, url);
+                    }
+                }
+                // Fallback for externally-launched ephemeral groups: rank-0 node on default port 8000.
+                for node in &ls.nodes {
+                    for run in &node.groups {
+                        if run.running && run.rank == 0 && !urls.contains_key(&run.name) {
+                            urls.insert(run.name.clone(), format!("http://{}:8000", node.name));
+                        }
+                    }
+                }
+            }
+        }
+
+        let orbit_addrs = crate::ssh::load_orbit_addresses(orbit_config.as_deref());
+
+        for (name, launch) in serving {
+            let Some(url) = override_url
+                .as_deref()
+                .or_else(|| urls.get(&name).map(String::as_str))
+            else {
+                continue;
+            };
+            let scraper = scrapers.entry(name.clone()).or_default();
+            if scraper.launch != launch || scraper.url != url {
+                scraper.reset(&launch, url);
+            }
+            if let Some(detail) = scraper.poll_url_with_addrs(url, &orbit_addrs).await {
+                store.set_group_detail(&name, &launch, detail);
+            }
+        }
+
+        tokio::time::sleep(POLL_INTERVAL).await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_models_and_prometheus_metrics() {
+        let models = r#"{"object":"list","data":[{"id":"GLM-5.3-Flash","max_model_len":262144,"flare":{"max_concurrency":8,"prefill_chunk_size":4096}}]}"#;
+        let meta = parse_models_json(models);
+        assert_eq!(meta.id, "GLM-5.3-Flash");
+        assert_eq!(meta.max_model_len, Some(262_144));
+        assert_eq!(meta.max_concurrency, Some(8));
+        assert_eq!(meta.prefill_chunk_size, Some(4096));
+
+        let prom = "\
+# HELP flare_active_requests Active requests
+flare_active_requests 2
+flare_free_request_slots 6
+flare_requests_cancelled_total 1
+flare_generated_tokens_last_minute 12000
+flare_cache_lookups_total 100
+flare_cache_hits_total 84
+flare_cached_checkpoints 12
+flare_host_cache_memory_bytes 1073741824
+flare_host_cache_inbound_bytes_per_second 50000000
+flare_accepted_draft_tokens_total 750
+flare_verification_draft_tokens_total 1000
+flare_draft_request_rounds_total 300
+flare_scheduler_execution_nanoseconds_total{kind=\"decode\"} 94000000
+flare_scheduler_executions_total{kind=\"decode\"} 10
+flare_speculative_drafts_total{depth=\"1\",outcome=\"offered\"} 100
+flare_speculative_drafts_total{depth=\"1\",outcome=\"accepted\"} 88
+flare_speculative_drafts_total{depth=\"2\",outcome=\"offered\"} 100
+flare_speculative_drafts_total{depth=\"2\",outcome=\"accepted\"} 62
+flare_graph_launches_total{kind=\"decode_b1\"} 500
+flare_graph_launches_total{kind=\"prefill\"} 120
+";
+        let mut scraper = Scraper::default();
+        let detail = scraper
+            .compute_detail("http://spark-0:7777", meta, prom)
+            .unwrap();
+        assert_eq!(detail.max_concurrency, Some(8));
+        assert_eq!(detail.cancelled, 1);
+        assert!((detail.tps_1m - 200.0).abs() < 1e-6);
+        assert!((detail.step_ms.unwrap() - 9.4).abs() < 1e-6);
+        assert!((detail.cache_hit_rate.unwrap() - 0.84).abs() < 1e-6);
+        assert_eq!(detail.checkpoints, 12);
+        assert_eq!(detail.host_cache_mem_bytes, 1_073_741_824);
+        assert_eq!(detail.mtp_depths.len(), 2);
+        assert_eq!(detail.mtp_depths[0].depth, 1);
+        assert!((detail.mtp_depths[0].rate - 0.88).abs() < 1e-6);
+        assert!((detail.mtp_accept_rate.unwrap() - 0.75).abs() < 1e-6);
+        assert!((detail.mean_toks_per_step.unwrap() - 3.5).abs() < 1e-6);
+        assert_eq!(detail.graphs[0], ("decode_b1".to_owned(), 500));
+        assert!(detail.engram.is_none());
+        assert!(detail.kv_codec.is_none());
+    }
+
+    #[test]
+    fn dynamically_parses_disk_and_ram_engram_and_kv_codec_metrics() {
+        let mut scraper = Scraper::default();
+        let meta = ModelMetadata {
+            id: "Qwen3.8-Flash-Next".into(),
+            ..ModelMetadata::default()
+        };
+        let tick1 = "\
+flare_active_requests 2
+flare_engram_gathers_total 100
+flare_engram_gather_nanoseconds_total 120000000
+flare_engram_row_cache_hits_total 700
+flare_engram_row_cache_misses_total 300
+flare_engram_row_cache_evictions_total 50
+flare_engram_row_cache_resident_rows 80000
+flare_engram_row_cache_capacity_rows 100000
+flare_engram_row_cache_bytes 1073741824
+flare_engram_resident_scale_bytes 3200000000
+flare_engram_disk_reads_total 400
+flare_engram_disk_bytes_total 50000000
+flare_engram_disk_plan_nanoseconds_total 10000000
+flare_engram_disk_submit_nanoseconds_total 5000000
+flare_engram_disk_wait_nanoseconds_total 80000000
+flare_engram_disk_complete_nanoseconds_total 15000000
+flare_engram_prefetch_rows_loaded_total 200
+flare_engram_prefetch_errors_total 0
+flare_kv_codec_active{placement=\"gpu\"} 1
+flare_kv_codec_original_bytes_total{placement=\"gpu\"} 1000000000
+flare_kv_codec_stored_bytes_total{placement=\"gpu\"} 400000000
+flare_kv_codec_failed_windows_total{placement=\"gpu\"} 0
+flare_kv_codec_verification_failures_total{stage=\"stored\"} 0
+flare_kv_codec_verification_failures_total{stage=\"original\"} 0
+";
+        let d1 = scraper
+            .compute_detail_with_dt("http://spark-0:8000", meta.clone(), tick1, None)
+            .unwrap();
+        let e1 = d1.engram.as_ref().unwrap();
+        assert_eq!(e1.storage, "disk");
+        assert!(e1.resident_scales);
+        assert!((e1.avg_gather_ms.unwrap() - 1.2).abs() < 1e-6);
+        assert!((e1.row_cache_hit_rate.unwrap() - 0.7).abs() < 1e-6);
+        assert!(e1.row_cache_live_hit_rate.is_none());
+
+        let codec = d1.kv_codec.as_ref().unwrap();
+        assert_eq!(codec.placement, "gpu");
+        assert!((codec.compression_ratio.unwrap() - 2.5).abs() < 1e-6);
+
+        let tick2 = "\
+flare_active_requests 2
+flare_engram_gathers_total 150
+flare_engram_gather_nanoseconds_total 195000000
+flare_engram_row_cache_hits_total 860
+flare_engram_row_cache_misses_total 340
+flare_engram_row_cache_evictions_total 70
+flare_engram_row_cache_resident_rows 95000
+flare_engram_row_cache_capacity_rows 100000
+flare_engram_row_cache_bytes 1073741824
+flare_engram_resident_scale_bytes 3200000000
+flare_engram_disk_reads_total 600
+flare_engram_disk_bytes_total 90000000
+flare_engram_disk_plan_nanoseconds_total 15000000
+flare_engram_disk_submit_nanoseconds_total 7500000
+flare_engram_disk_wait_nanoseconds_total 130000000
+flare_engram_disk_complete_nanoseconds_total 25000000
+flare_engram_prefetch_rows_loaded_total 320
+flare_engram_prefetch_errors_total 1
+";
+        let d2 = scraper
+            .compute_detail_with_dt("http://spark-0:8000", meta.clone(), tick2, Some(2.0))
+            .unwrap();
+        let e2 = d2.engram.as_ref().unwrap();
+        assert_eq!(e2.gathers_per_sec, 25.0);
+        // Delta gather_ns = 75ms across 50 gathers -> 1.5 ms/gather.
+        assert!((e2.avg_gather_ms.unwrap() - 1.5).abs() < 1e-6);
+        // Delta hits = 160, misses = 40 -> 80% live hit rate.
+        assert!((e2.row_cache_live_hit_rate.unwrap() - 0.8).abs() < 1e-6);
+        assert_eq!(e2.evictions_per_sec, 10.0);
+        assert_eq!(e2.disk_read_iops, 100.0);
+        assert_eq!(e2.disk_read_bps, 20_000_000.0);
+        assert!((e2.disk_wait_ms.unwrap() - 1.0).abs() < 1e-6);
+        assert_eq!(e2.prefetch_rows_per_sec, 60.0);
+        assert_eq!(e2.prefetch_errors_total, 1);
+
+        // RAM-backed Engram (e.g. --embedding-table-storage ram): no row cache or disk reads.
+        let mut ram_scraper = Scraper::default();
+        let ram_prom = "\
+flare_engram_gathers_total 200
+flare_engram_gather_nanoseconds_total 40000000
+flare_engram_row_cache_capacity_rows 0
+flare_engram_row_cache_bytes 0
+flare_engram_resident_scale_bytes 0
+flare_engram_disk_reads_total 0
+";
+        let dr = ram_scraper
+            .compute_detail_with_dt("http://spark-0:8000", meta, ram_prom, None)
+            .unwrap();
+        let er = dr.engram.as_ref().unwrap();
+        assert_eq!(er.storage, "ram");
+        assert!(!er.resident_scales);
+        assert!((er.avg_gather_ms.unwrap() - 0.2).abs() < 1e-6);
+    }
+
+    #[tokio::test]
+    async fn scraper_polls_live_http_models_and_metrics() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        let calls = Arc::new(AtomicU64::new(0));
+        let calls_ref = calls.clone();
+        let app = axum::Router::new()
+            .route(
+                "/v1/models",
+                axum::routing::get(|| async {
+                    r#"{"object":"list","data":[{"id":"GLM-5.3-Flash","max_model_len":131072,"flare":{"max_concurrency":4,"prefill_chunk_size":2048}}]}"#
+                }),
+            )
+            .route(
+                "/metrics",
+                axum::routing::get(move || {
+                    let n = calls_ref.fetch_add(1, Ordering::Relaxed) + 1;
+                    async move {
+                        let ns = n * 100_000_000;
+                        let ex = n * 10;
+                        let off = n * 20;
+                        let acc = n * 16;
+                        format!(
+                            "flare_active_requests 1\n\
+                             flare_free_request_slots 3\n\
+                             flare_scheduler_execution_nanoseconds_total{{kind=\"decode\"}} {ns}\n\
+                             flare_scheduler_executions_total{{kind=\"decode\"}} {ex}\n\
+                             flare_speculative_drafts_total{{depth=\"1\",outcome=\"offered\"}} {off}\n\
+                             flare_speculative_drafts_total{{depth=\"1\",outcome=\"accepted\"}} {acc}\n"
+                        )
+                    }
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let url = format!("http://{addr}");
+        let mut scraper = Scraper::default();
+        let first = scraper.poll_url(&url).await.unwrap();
+        assert_eq!(first.model.id, "GLM-5.3-Flash");
+        assert_eq!(first.model.max_model_len, Some(131_072));
+        assert!(!first.mtp_depths[0].live);
+
+        let second = scraper.poll_url(&url).await.unwrap();
+        assert!((second.step_ms.unwrap() - 10.0).abs() < 1e-6);
+        assert!(second.mtp_depths[0].live);
+        assert!((second.mtp_depths[0].rate - 0.8).abs() < 1e-6);
+        server.abort();
+    }
+}

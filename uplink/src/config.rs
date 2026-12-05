@@ -1,5 +1,6 @@
 //! Uplink's configuration: `uplink.toml` in the configuration directory, every field optional.
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -9,6 +10,217 @@ use crate::Failure;
 
 pub const DEFAULT_LISTEN: &str = "127.0.0.1:7575";
 
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum OrbitBackend {
+    /// Try `flare orbit --json` / `metrics --watch` first; fall back to native Orbit wire
+    /// protocol (v7/v6) when the CLI does not support `--json` (stock upstream HyperFlare).
+    #[default]
+    Auto,
+    /// Always use the `flare orbit` CLI (`--json` / `metrics --watch`).
+    Cli,
+    /// Always speak the encrypted Orbit wire protocol directly for reads (`run`/`stop`/`attach`
+    /// still use stock `flare orbit`).
+    Wire,
+}
+
+impl OrbitBackend {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Cli => "cli",
+            Self::Wire => "wire",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum TopologyKind {
+    /// Switched fabric (any node subset can talk directly over RoCE).
+    #[default]
+    Switched,
+    /// Switchless closed ring (`nodes[0] - nodes[1] - ... - nodes[N-1] - nodes[0]`):
+    /// TP2 uses adjacent pairs, `2 < TP < N` uses contiguous arcs with `--roce-chain`,
+    /// and `TP == N` uses the full ring with `--roce-ring`.
+    Ring,
+    /// Switchless open chain (`nodes[0] - nodes[1] - ... - nodes[N-1]`):
+    /// TP2 uses adjacent pairs and `TP >= 3` uses contiguous slices with `--roce-chain`.
+    Chain,
+}
+
+impl TopologyKind {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Switched => "switched",
+            Self::Ring => "ring",
+            Self::Chain => "chain",
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq)]
+#[serde(default, deny_unknown_fields)]
+pub struct TopologyConfig {
+    /// Physical CX-7 interconnect layout (`switched`, `ring`, or `chain`).
+    pub kind: TopologyKind,
+    /// Ordered physical node sequence around the ring or along the chain
+    /// (e.g. `["spark-0", "spark-1", "spark-2", "spark-3"]`).
+    pub nodes: Vec<String>,
+    /// Optional network mount shared across all Sparks (e.g. `/mnt/models`). When a launch
+    /// targets a path under this mount with explicit `--nodes`, Uplink prefixes `<rank0>:` so
+    /// Orbit reads in place on rank zero instead of uploading from the controller.
+    pub shared_models_mount: Option<PathBuf>,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, serde::Serialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum ServiceKind {
+    /// ComfyUI server: probes `/system_stats` and `/queue`, refusing stops while jobs run/queue.
+    Comfy,
+    /// Generic OpenAI/HTTP GPU service (vLLM pooling, TEI, Speaches, Kokoro, Docling, etc.).
+    #[default]
+    Http,
+}
+
+impl ServiceKind {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Comfy => "comfy",
+            Self::Http => "http",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, serde::Serialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum ServiceDriver {
+    /// Managed via `docker start|stop|logs <container>` (local or over SSH on `node`).
+    Docker,
+    /// Managed via `systemctl [--user] start|stop` and `journalctl` (local or over SSH on `node`).
+    Systemd,
+    /// Managed via explicit `start`/`stop` commands and optional `log` file (config/CLI only).
+    Command,
+    /// Read-only HTTP health monitoring (no start/stop control).
+    #[default]
+    Monitor,
+}
+
+impl ServiceDriver {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Docker => "docker",
+            Self::Systemd => "systemd",
+            Self::Command => "command",
+            Self::Monitor => "monitor",
+        }
+    }
+}
+
+/// One managed auxiliary GPU service (`[[service]]` in `uplink.toml`, or registered dynamically).
+#[derive(Clone, Debug, Deserialize, serde::Serialize, PartialEq, Eq)]
+#[serde(default, deny_unknown_fields)]
+pub struct ServiceConfig {
+    /// Unique identifier (e.g. `"comfy-0"`, `"nemotron-embed"`, `"speaches-2"`).
+    pub id: String,
+    /// Optional human-friendly display name (defaults to `id`).
+    pub name: Option<String>,
+    /// Probe behavior: `"comfy"` (queue/busy aware) or `"http"` (health/models probe).
+    pub kind: ServiceKind,
+    /// Optional UI category tag (`"media"`, `"embeddings"`, `"rerank"`, `"stt"`, `"tts"`, `"ocr"`, `"vision"`, `"voice"`, `"other"`).
+    pub category: Option<String>,
+    /// Lifecycle driver: `"docker"`, `"systemd"`, `"command"`, or `"monitor"`.
+    pub driver: ServiceDriver,
+    /// Target Spark node name (absent = local Uplink controller host).
+    pub node: Option<String>,
+    /// Reachable HTTP base URL for health/status probing (e.g. `http://192.0.2.12:7676`).
+    pub url: String,
+    /// Optional public URL shown to operators (defaults to `url`).
+    pub public_url: Option<String>,
+    /// Health endpoint path for `kind = "http"` [default: `"/health"` with `/v1/models` fallback].
+    pub health_path: Option<String>,
+    /// Docker container name when `driver = "docker"`.
+    pub container: Option<String>,
+    /// Systemd unit name when `driver = "systemd"`.
+    pub unit: Option<String>,
+    /// Whether `driver = "systemd"` uses `--user` (default `true`).
+    pub systemd_user: bool,
+    /// Start command words when `driver = "command"`.
+    pub start: Vec<String>,
+    /// Stop command words when `driver = "command"`.
+    pub stop: Vec<String>,
+    /// Log file path when `driver = "command"`.
+    pub log: Option<PathBuf>,
+    /// Optional PID file path for distinguishing `starting` from `stopped`.
+    pub pid_file: Option<PathBuf>,
+    /// Emit a KV-cache memory warning when launching a Flare group onto this service's `node`.
+    pub warn_on_flare_overlap: bool,
+    /// Seconds to wait for the service HTTP health probe to answer after starting.
+    pub start_timeout_seconds: u64,
+    /// Seconds the stop command may take.
+    pub stop_timeout_seconds: u64,
+}
+
+impl Default for ServiceConfig {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            name: None,
+            kind: ServiceKind::Http,
+            category: None,
+            driver: ServiceDriver::Monitor,
+            node: None,
+            url: String::new(),
+            public_url: None,
+            health_path: None,
+            container: None,
+            unit: None,
+            systemd_user: true,
+            start: Vec::new(),
+            stop: Vec::new(),
+            log: None,
+            pid_file: None,
+            warn_on_flare_overlap: false,
+            start_timeout_seconds: 180,
+            stop_timeout_seconds: 60,
+        }
+    }
+}
+
+/// Disk retention policy for `audit.jsonl`, `benchmarks/*.json`, and `--detach` `uplink.log`.
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[serde(default, deny_unknown_fields)]
+pub struct RetentionConfig {
+    /// Rotate `audit.jsonl` once it reaches this many bytes [default: 5 MiB].
+    pub audit_max_bytes: u64,
+    /// Number of rotated `audit.jsonl.1..N` archives to keep [default: 3].
+    pub audit_keep_files: usize,
+    /// Delete rotated `audit.jsonl.*` archives older than this many days (`0` = size/count only) [default: 90].
+    pub audit_retention_days: u64,
+    /// Maximum saved `benchmarks/bench-*.json` reports to retain on disk [default: 50].
+    pub benchmark_keep_files: usize,
+    /// Delete saved benchmark JSON files older than this many days (`0` = count only) [default: 90].
+    pub benchmark_retention_days: u64,
+    /// Rotate `--detach` `uplink.log` on startup once it reaches this many bytes [default: 10 MiB].
+    pub log_max_bytes: u64,
+    /// Number of rotated `uplink.log.1..N` files to keep on `--detach` [default: 3].
+    pub log_keep_files: usize,
+}
+
+impl Default for RetentionConfig {
+    fn default() -> Self {
+        Self {
+            audit_max_bytes: 5 * 1024 * 1024,
+            audit_keep_files: 3,
+            audit_retention_days: 90,
+            benchmark_keep_files: 50,
+            benchmark_retention_days: 90,
+            log_max_bytes: 10 * 1024 * 1024,
+            log_keep_files: 3,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
 #[serde(default, deny_unknown_fields)]
 pub struct Config {
@@ -16,10 +228,21 @@ pub struct Config {
     pub flare: PathBuf,
     /// The Orbit cluster to show; absent leaves the choice to `flare orbit`.
     pub cluster: Option<String>,
+    /// Read backend for cluster state and metrics (`auto`, `cli`, or `wire`).
+    pub orbit_backend: OrbitBackend,
+    /// Optional path to `orbit.toml` for the native wire backend [default: `~/.config/flare/orbit.toml`].
+    pub orbit_config: Option<PathBuf>,
+    /// Optional path to `controller.key` for the native wire backend [default: `~/.config/flare/orbit/controller.key`].
+    pub orbit_key: Option<PathBuf>,
+    /// Optional Orbit wire protocol version pin (e.g. `7` or `6`); absent tries `[7, 6]`.
+    pub orbit_protocol_version: Option<u32>,
     /// Address and port the API listens on.
     pub listen: String,
     /// Host shown in served model URLs in place of the node name Orbit reports.
     pub public_host: Option<String>,
+    /// Optional override URL for direct Flare `/v1/models` and Prometheus `/metrics` scraping;
+    /// absent uses the URL `flare orbit ls` reports for the serving group.
+    pub flare_metrics_url: Option<String>,
     /// A command, as its words, run before every start: after the previous group stopped and
     /// before `flare orbit run`. It gets `CHALDEA_GROUP` and `CHALDEA_NODES` (the group's
     /// nodes, separated by spaces) in its environment. Empty runs nothing.
@@ -28,6 +251,324 @@ pub struct Config {
     pub pre_start_timeout_seconds: u64,
     /// Seconds a started group may take until rank zero serves.
     pub start_timeout_seconds: u64,
+    /// Optional SSH `ControlMaster` telemetry polling for peer cluster nodes.
+    pub ssh: SshConfig,
+    /// Optional `ntfy` alerting on start failures and unexpected serving-group exits.
+    pub notify: NotifyConfig,
+    /// Optional `astrolabe` CLI runner for on-demand smoke tests and benchmarks.
+    pub astrolabe: AstrolabeConfig,
+    /// Optional ComfyUI integration (absent disables `/api/comfy/*` and `/api/full/*`).
+    pub comfy: Option<ComfyConfig>,
+    /// Auxiliary GPU services across any Spark node (`[[service]]` in `uplink.toml`).
+    #[serde(rename = "service")]
+    pub services: Vec<ServiceConfig>,
+    /// Optional native TLS configuration (PEM certificate chain and private key).
+    pub tls: Option<TlsConfig>,
+    /// Optional overrides/additions/removals for the companion tools registry (`GET /api/tools`).
+    pub tools: Vec<ToolEntry>,
+    /// Fleet OS & firmware maintenance settings (`POST /api/maintenance/update|reboot`).
+    pub maintenance: MaintenanceConfig,
+    /// Ignition recipe catalog & `/mnt/models` download/cleanup settings.
+    pub catalog: CatalogConfig,
+    /// Physical CX-7 fabric topology (`ring`, `chain`, or `switched`) for valid TP placement.
+    pub topology: TopologyConfig,
+    /// Disk rotation & retention caps for audit logs, benchmark reports, and `--detach` logs.
+    pub retention: RetentionConfig,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct RecipeSourceConfig {
+    /// Short label for badges (e.g. `"main"`, `"jmni"`, `"my-fork"`).
+    pub name: String,
+    /// GitHub `owner/repo` (e.g. `"local-inference-lab/hyperflare-recipes"`).
+    #[serde(default)]
+    pub repo: Option<String>,
+    /// Git branch or tag [default: `"main"`].
+    #[serde(default = "default_branch")]
+    pub branch: String,
+    /// Optional local checkout path (skips GitHub fetch when set).
+    #[serde(default)]
+    pub local_path: Option<PathBuf>,
+}
+
+fn default_branch() -> String {
+    "main".to_owned()
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct CoreSourceConfig {
+    /// Short label for badges (e.g. `"local-inference-lab"`, `"jmni-labs"`).
+    pub name: String,
+    /// Hugging Face org/author to scan for `*-FLARE` repositories.
+    #[serde(default)]
+    pub org: Option<String>,
+    /// Optional explicit Hugging Face `owner/repo` to include directly.
+    #[serde(default)]
+    pub repo: Option<String>,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[serde(default, deny_unknown_fields)]
+pub struct CatalogConfig {
+    /// Destination directory for source checkpoints (`hf download --local-dir <models_dir>/<name>`).
+    pub models_dir: PathBuf,
+    /// Optional destination directory for `hf download` of FLARE cores (defaults to `models_dir`).
+    pub cores_dir: Option<PathBuf>,
+    /// Path to the `hf` CLI executable (or `hf` on PATH).
+    pub hf_program: PathBuf,
+    /// Seconds parsed recipe and core catalogs stay cached before automatic refresh.
+    pub cache_ttl_seconds: u64,
+    /// Maximum seconds a single model or core download may run.
+    pub timeout_seconds: u64,
+    /// Recipe repositories to inspect (first `"main"` entry is the baseline; others diff against it).
+    pub recipes: Vec<RecipeSourceConfig>,
+    /// Published FLARE core Hugging Face orgs or explicit repos (`GET /api/catalog/cores`).
+    pub cores: Vec<CoreSourceConfig>,
+}
+
+impl Default for CatalogConfig {
+    fn default() -> Self {
+        Self {
+            models_dir: PathBuf::from("/mnt/models"),
+            cores_dir: None,
+            hf_program: PathBuf::from("hf"),
+            cache_ttl_seconds: 1800,
+            timeout_seconds: 14400,
+            recipes: vec![RecipeSourceConfig {
+                name: "main".into(),
+                repo: Some("local-inference-lab/hyperflare-recipes".into()),
+                branch: "main".into(),
+                local_path: None,
+            }],
+            cores: vec![
+                CoreSourceConfig {
+                    name: "local-inference-lab".into(),
+                    org: Some("local-inference-lab".into()),
+                    repo: None,
+                },
+                CoreSourceConfig {
+                    name: "jmni-labs".into(),
+                    org: Some("JMNI-Labs".into()),
+                    repo: None,
+                },
+            ],
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ToolCheckKind {
+    #[default]
+    None,
+    GithubRelease,
+    GithubCommit,
+    Pypi,
+}
+
+impl ToolCheckKind {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::GithubRelease => "github_release",
+            Self::GithubCommit => "github_commit",
+            Self::Pypi => "pypi",
+        }
+    }
+}
+
+/// One companion tool entry in `[[tools]]`. Setting `enabled = false` hides a built-in default;
+/// reusing a built-in `name` overrides only the fields specified; a new `name` appends a tool.
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct ToolEntry {
+    pub name: String,
+    #[serde(default)]
+    pub program: Option<PathBuf>,
+    #[serde(default)]
+    pub version_args: Option<Vec<String>>,
+    #[serde(default)]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub check: Option<ToolCheckKind>,
+    /// GitHub `owner/repo` when `check` is `github_release` or `github_commit`.
+    #[serde(default)]
+    pub repo: Option<String>,
+    /// PyPI package name when `check` is `pypi`.
+    #[serde(default)]
+    pub package: Option<String>,
+    /// Optional guided install or upgrade command shown in Settings.
+    #[serde(default)]
+    pub install_hint: Option<String>,
+    #[serde(default)]
+    pub enabled: Option<bool>,
+}
+
+/// Fleet OS & firmware update settings (`apt` + `fwupdmgr` + gated `reboot`).
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[serde(default, deny_unknown_fields)]
+pub struct MaintenanceConfig {
+    /// Non-reboot upgrade command executed on each node (locally on controller, over SSH on peers).
+    pub upgrade_cmd: Vec<String>,
+    /// Reboot command executed only after explicit operator confirmation (`POST /api/maintenance/reboot`).
+    pub reboot_cmd: Vec<String>,
+    /// Maximum seconds one node's upgrade step may take.
+    pub timeout_seconds: u64,
+    /// Optional explicit list of nodes to update; empty auto-discovers all Orbit nodes.
+    pub nodes: Vec<String>,
+}
+
+impl Default for MaintenanceConfig {
+    fn default() -> Self {
+        Self {
+            upgrade_cmd: vec![
+                "sudo".into(),
+                "-n".into(),
+                "/usr/local/bin/chaldea-spark-update".into(),
+                "upgrade".into(),
+            ],
+            reboot_cmd: vec![
+                "sudo".into(),
+                "-n".into(),
+                "/usr/local/bin/chaldea-spark-update".into(),
+                "reboot".into(),
+            ],
+            timeout_seconds: 1800,
+            nodes: Vec::new(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct TlsConfig {
+    /// Path to PEM certificate (or fullchain) file.
+    pub cert: PathBuf,
+    /// Path to PEM private key file (mode 0600 recommended).
+    pub key: PathBuf,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[serde(default, deny_unknown_fields)]
+pub struct ComfyConfig {
+    /// Local ComfyUI HTTP base URL (e.g. `http://127.0.0.1:7676`).
+    pub url: String,
+    /// Optional public URL shown in API responses (defaults to `url`).
+    pub public_url: Option<String>,
+    /// Command (as words) to start ComfyUI, e.g. `["/home/operator/.local/bin/comfy", "start"]`.
+    pub start: Vec<String>,
+    /// Command (as words) to stop ComfyUI, e.g. `["/home/operator/.local/bin/comfy", "stop"]`.
+    pub stop: Vec<String>,
+    /// Path to `comfyui.log` streamed by `GET /api/comfy/logs`.
+    pub log: Option<PathBuf>,
+    /// Optional path to `comfyui.pid` (distinguishes `starting` from `stopped`).
+    pub pid_file: Option<PathBuf>,
+    /// Optional default Flare group used by `POST /api/full/start` when `group` is omitted.
+    pub default_group: Option<String>,
+    /// Seconds a ComfyUI start may take until `/system_stats` answers.
+    pub start_timeout_seconds: u64,
+    /// Seconds the ComfyUI stop command may take.
+    pub stop_timeout_seconds: u64,
+}
+
+impl Default for ComfyConfig {
+    fn default() -> Self {
+        Self {
+            url: "http://127.0.0.1:7676".to_owned(),
+            public_url: None,
+            start: Vec::new(),
+            stop: Vec::new(),
+            log: None,
+            pid_file: None,
+            default_group: None,
+            start_timeout_seconds: 210,
+            stop_timeout_seconds: 60,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[serde(default, deny_unknown_fields)]
+pub struct NotifyConfig {
+    /// Target ntfy topic URL (e.g. `http://192.0.2.10:8080/chaldea` or `https://ntfy.sh/topic`).
+    /// Absent disables notifications.
+    pub ntfy_url: Option<String>,
+    /// Optional Bearer token sent to ntfy.
+    pub token: Option<String>,
+    /// Send an alert when a start or switch operation fails.
+    pub on_start_failure: bool,
+    /// Send an alert when a serving group exits unexpectedly outside an operator stop/switch.
+    pub on_unexpected_exit: bool,
+    /// Send an alert when a model or FLARE core download finishes (succeeded or failed).
+    pub on_download_complete: bool,
+    /// Send an alert when Spark OS/firmware maintenance pauses for reboot review or fails.
+    pub on_maintenance_ready: bool,
+    /// Send a debounced alert when any GPU reports active thermal throttling (`HW-THERM`/`SW-THERM`).
+    pub on_thermal_throttle: bool,
+}
+
+impl Default for NotifyConfig {
+    fn default() -> Self {
+        Self {
+            ntfy_url: None,
+            token: None,
+            on_start_failure: true,
+            on_unexpected_exit: true,
+            on_download_complete: true,
+            on_maintenance_ready: true,
+            on_thermal_throttle: true,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[serde(default, deny_unknown_fields)]
+pub struct AstrolabeConfig {
+    /// Path to the `astrolabe` executable (or `astrolabe` on PATH).
+    pub program: PathBuf,
+    /// Seconds an `astrolabe run` may take before being terminated.
+    pub timeout_seconds: u64,
+}
+
+impl Default for AstrolabeConfig {
+    fn default() -> Self {
+        Self {
+            program: PathBuf::from("astrolabe"),
+            timeout_seconds: 1800,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[serde(default, deny_unknown_fields)]
+pub struct SshConfig {
+    /// Poll non-local cluster nodes over multiplexed SSH for host CPU/RAM/power and extra NVML
+    /// readings (GPU power, max clocks, throttle reasons, active compute processes).
+    pub enabled: bool,
+    /// Optional default SSH username applied when a node target has no `user@` prefix.
+    pub user: Option<String>,
+    /// Seconds between SSH telemetry polls per peer node.
+    pub interval_seconds: u64,
+    /// Optional path to `orbit.toml` for resolving node names to fabric IPs [default:
+    /// `~/.config/flare/orbit.toml`]. Only `name` and `address` are read; keys are never opened.
+    pub orbit_config: Option<PathBuf>,
+    /// Explicit map from Orbit node name to SSH destination (alias from `~/.ssh/config` or
+    /// `user@host`), e.g. `spark-1 = "spark-1-fabric"`.
+    pub nodes: BTreeMap<String, String>,
+}
+
+impl Default for SshConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            user: None,
+            interval_seconds: 2,
+            orbit_config: None,
+            nodes: BTreeMap::new(),
+        }
+    }
 }
 
 impl Default for Config {
@@ -35,11 +576,27 @@ impl Default for Config {
         Self {
             flare: PathBuf::from("flare"),
             cluster: None,
+            orbit_backend: OrbitBackend::Auto,
+            orbit_config: None,
+            orbit_key: None,
+            orbit_protocol_version: None,
             listen: DEFAULT_LISTEN.to_owned(),
             public_host: None,
+            flare_metrics_url: None,
             pre_start: Vec::new(),
             pre_start_timeout_seconds: 120,
             start_timeout_seconds: 1800,
+            ssh: SshConfig::default(),
+            notify: NotifyConfig::default(),
+            astrolabe: AstrolabeConfig::default(),
+            comfy: None,
+            services: Vec::new(),
+            tls: None,
+            tools: Vec::new(),
+            maintenance: MaintenanceConfig::default(),
+            catalog: CatalogConfig::default(),
+            topology: TopologyConfig::default(),
+            retention: RetentionConfig::default(),
         }
     }
 }
@@ -56,6 +613,16 @@ pub fn default_directory() -> PathBuf {
 /// `~/.local/state/chaldea`: the pid file and the log of a detached server.
 pub fn state_directory() -> PathBuf {
     home().join(".local/state/chaldea")
+}
+
+/// State directory for a given `--config-dir`. Uses `~/.local/state/chaldea` for the default
+/// configuration directory, and `<config_dir>/state` when an explicit custom directory is passed,
+/// so isolated instances do not collide on pid, log, or audit files.
+pub fn state_directory_for(config_dir: Option<&Path>) -> PathBuf {
+    match config_dir {
+        Some(dir) if dir != default_directory() => dir.join("state"),
+        _ => state_directory(),
+    }
 }
 
 impl Config {
@@ -84,19 +651,52 @@ mod tests {
         assert_eq!(Config::load(&directory).unwrap(), Config::default());
         fs::write(
             directory.join("uplink.toml"),
-            "flare = \"/opt/flare\"\ncluster = \"sparks\"\npublic_host = \"10.0.20.11\"\n\
-             pre_start = [\"/usr/local/bin/purge-all\", \"--quiet\"]\n",
+            "flare = \"/opt/flare\"\ncluster = \"sparks\"\npublic_host = \"192.0.2.11\"\n\
+             orbit_backend = \"wire\"\norbit_protocol_version = 7\n\
+             pre_start = [\"/usr/local/bin/purge-all\", \"--quiet\"]\n\
+             [ssh]\nenabled = true\nuser = \"operator\"\ninterval_seconds = 3\n\
+             [ssh.nodes]\nspark-1 = \"spark-1-fabric\"\n\
+             [tls]\ncert = \"/tmp/cert.pem\"\nkey = \"/tmp/key.pem\"\n",
         )
         .unwrap();
         let config = Config::load(&directory).unwrap();
+        assert_eq!(
+            config.tls,
+            Some(TlsConfig {
+                cert: PathBuf::from("/tmp/cert.pem"),
+                key: PathBuf::from("/tmp/key.pem"),
+            })
+        );
         assert_eq!(config.flare, PathBuf::from("/opt/flare"));
         assert_eq!(config.cluster.as_deref(), Some("sparks"));
+        assert_eq!(config.orbit_backend, OrbitBackend::Wire);
+        assert_eq!(config.orbit_protocol_version, Some(7));
         assert_eq!(config.listen, DEFAULT_LISTEN);
-        assert_eq!(config.public_host.as_deref(), Some("10.0.20.11"));
+        assert_eq!(config.public_host.as_deref(), Some("192.0.2.11"));
         assert_eq!(config.pre_start, ["/usr/local/bin/purge-all", "--quiet"]);
         assert_eq!(config.start_timeout_seconds, 1800);
+        assert!(config.ssh.enabled);
+        assert_eq!(config.ssh.user.as_deref(), Some("operator"));
+        assert_eq!(config.ssh.interval_seconds, 3);
+        assert_eq!(
+            config.ssh.nodes.get("spark-1").map(String::as_str),
+            Some("spark-1-fabric")
+        );
         fs::write(directory.join("uplink.toml"), "lisen = \"0.0.0.0:1\"\n").unwrap();
         assert!(Config::load(&directory).is_err());
         let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn state_directory_follows_explicit_config_dir() {
+        assert_eq!(state_directory_for(None), state_directory());
+        assert_eq!(
+            state_directory_for(Some(&default_directory())),
+            state_directory()
+        );
+        assert_eq!(
+            state_directory_for(Some(Path::new("/tmp/chaldea-dev"))),
+            PathBuf::from("/tmp/chaldea-dev/state")
+        );
     }
 }

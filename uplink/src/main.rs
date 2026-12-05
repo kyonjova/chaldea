@@ -5,11 +5,27 @@
 //! `chaldea uplink stop` ends it. `chaldea key` manages the API keys clients present.
 
 mod api;
+mod audit;
+mod bench;
+mod catalog;
+mod comfy;
 mod config;
 mod control;
 mod flare;
+mod init;
 mod keys;
+mod maint;
 mod metrics;
+mod notify;
+mod nvml;
+mod orbit;
+mod prom;
+mod services;
+mod ssh;
+mod sys;
+mod tls;
+mod tools;
+mod tui;
 
 use std::fs;
 use std::io::Write;
@@ -45,11 +61,191 @@ struct Cli {
 enum Command {
     /// Serve the HTTP API over `flare orbit`, in the foreground unless --detach is given.
     Uplink(Uplink),
+    /// Open the interactive terminal cockpit connected to Uplink.
+    Top(Top),
     /// Manage the API keys clients present.
     Key {
         #[command(subcommand)]
         command: KeyCommand,
     },
+    /// Generate or manage native TLS certificates for Uplink.
+    Tls {
+        #[command(subcommand)]
+        command: TlsCommand,
+    },
+    /// Register, list, or remove auxiliary GPU services in Chaldea's dynamic registry.
+    Service {
+        #[command(subcommand)]
+        command: ServiceCommand,
+    },
+    /// Interactive first-run setup wizard (generates uplink.toml, API key, optional TLS & systemd unit).
+    Init(Box<InitArgs>),
+    /// Check cluster, Orbit, TLS, SSH, RDMA, storage, and companion tool readiness.
+    Doctor {
+        /// Output machine-readable JSON report.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Stop Uplink, remove its systemd user unit and runtime state (optionally purging config).
+    Uninstall {
+        /// Also remove `<config-dir>` (`uplink.toml`, `keys.toml`, `tls/`).
+        #[arg(long)]
+        purge_config: bool,
+        /// Skip interactive confirmation prompt.
+        #[arg(long, short = 'y')]
+        yes: bool,
+    },
+}
+
+#[derive(Args)]
+struct InitArgs {
+    /// Non-interactive mode: accept auto-detected defaults without prompting.
+    #[arg(long, short = 'y')]
+    yes: bool,
+    /// Overwrite an existing uplink.toml (saves a .bak copy first).
+    #[arg(long)]
+    force: bool,
+    /// Generate a native TLS CA + server certificate (`chaldea tls init`).
+    #[arg(long)]
+    tls: bool,
+    /// Install `~/.config/systemd/user/chaldea-uplink.service`.
+    #[arg(long)]
+    install_systemd: bool,
+    /// Override Uplink listen address (e.g. 0.0.0.0:7575).
+    #[arg(long, value_name = "ADDR")]
+    listen: Option<String>,
+    /// Override Orbit cluster name.
+    #[arg(long, value_name = "NAME")]
+    cluster: Option<String>,
+    /// Fabric topology: ring, chain, or switched.
+    #[arg(long, value_name = "KIND")]
+    topology: Option<String>,
+    /// Models directory path (e.g. /mnt/models).
+    #[arg(long, value_name = "DIR")]
+    models_dir: Option<PathBuf>,
+    /// Public host/IP advertised in model URLs.
+    #[arg(long, value_name = "HOST")]
+    public_host: Option<String>,
+}
+
+#[derive(Subcommand)]
+enum ServiceCommand {
+    /// List configured and dynamically registered services.
+    List,
+    /// Register a dynamic service (supports docker, systemd, command, and monitor drivers).
+    Add(Box<ServiceAddArgs>),
+    /// Remove a dynamically registered service by ID.
+    Rm {
+        /// Service ID to remove from services.json.
+        id: String,
+    },
+}
+
+#[derive(Args)]
+struct ServiceAddArgs {
+    /// Unique service ID (lowercase letters, digits, '-' or '_').
+    id: String,
+    /// Reachable HTTP base URL (e.g. http://192.0.2.12:8010).
+    #[arg(long)]
+    url: String,
+    /// Lifecycle driver: docker, systemd, command, or monitor.
+    #[arg(long, default_value = "docker")]
+    driver: String,
+    /// Probe kind: http (default) or comfy.
+    #[arg(long, default_value = "http")]
+    kind: String,
+    /// Optional UI category (media, embeddings, rerank, stt, tts, ocr, vision, voice, other).
+    #[arg(long)]
+    category: Option<String>,
+    /// Target Spark node name (defaults to local controller host).
+    #[arg(long)]
+    node: Option<String>,
+    /// Display name (defaults to id).
+    #[arg(long)]
+    name: Option<String>,
+    /// Docker container name (required for --driver docker).
+    #[arg(long)]
+    container: Option<String>,
+    /// Systemd unit name (required for --driver systemd).
+    #[arg(long)]
+    unit: Option<String>,
+    /// Use system-wide systemctl instead of `systemctl --user`.
+    #[arg(long)]
+    system_unit: bool,
+    /// Start command words (repeatable, for --driver command).
+    #[arg(long = "start-arg")]
+    start: Vec<String>,
+    /// Stop command words (repeatable, for --driver command).
+    #[arg(long = "stop-arg")]
+    stop: Vec<String>,
+    /// Log file path (for --driver command).
+    #[arg(long)]
+    log: Option<PathBuf>,
+    /// Health endpoint path (default /health with /v1/models fallback).
+    #[arg(long)]
+    health_path: Option<String>,
+    /// Warn when launching a Flare model on the same node.
+    #[arg(long)]
+    warn_overlap: bool,
+}
+
+#[derive(Subcommand)]
+enum TlsCommand {
+    /// Generate a self-signed certificate and private key in <config-dir>/tls/.
+    Init {
+        /// Additional DNS names or IP addresses (SANs) to embed (repeatable, e.g. --san 192.0.2.11 --san spark-0).
+        #[arg(long = "san", value_name = "HOST_OR_IP")]
+        sans: Vec<String>,
+        /// Validity period in days.
+        #[arg(long, default_value_t = 825)]
+        days: u32,
+        /// Overwrite existing cert.pem / key.pem.
+        #[arg(long)]
+        force: bool,
+    },
+}
+
+#[derive(Args)]
+struct Top {
+    /// Uplink base URL [default: CHALDEA_URL, uplink.toml listen, else http://127.0.0.1:7575].
+    #[arg(long, short = 'u', value_name = "URL")]
+    url: Option<String>,
+
+    /// Uplink API key [default: CHALDEA_API_KEY].
+    #[arg(long, short = 'k', value_name = "KEY")]
+    key: Option<String>,
+
+    /// Custom PEM CA certificate for verifying a self-signed HTTPS Uplink [default: CHALDEA_CA_CERT].
+    #[arg(long, value_name = "PATH")]
+    ca_cert: Option<PathBuf>,
+
+    /// Color theme (amber, midnight, obsidian, tokyo, synthwave, jade, nord, catppuccin, cyberpunk).
+    #[arg(long, short = 't', value_name = "NAME")]
+    theme: Option<String>,
+
+    /// Pill endcap style (round or block).
+    #[arg(long, value_name = "STYLE")]
+    caps: Option<String>,
+
+    /// Fetch one snapshot, render a single frame to stdout, and exit.
+    #[arg(long)]
+    once: bool,
+
+    /// Render a synthetic two-node Spark cluster demo frame and exit.
+    #[arg(long)]
+    demo: bool,
+
+    /// List available color themes and exit.
+    #[arg(long)]
+    themes: bool,
+
+    /// Override terminal width (for --once or --demo).
+    #[arg(long, value_name = "N")]
+    cols: Option<usize>,
+
+    /// Override terminal height (for --once or --demo).
+    #[arg(long, value_name = "N")]
+    rows: Option<usize>,
 }
 
 #[derive(Args)]
@@ -79,6 +275,8 @@ struct Uplink {
 enum UplinkCommand {
     /// Stop the running server.
     Stop,
+    /// Print whether Uplink is running and check its local `/api/health` endpoint.
+    Status,
 }
 
 #[derive(Subcommand)]
@@ -101,17 +299,21 @@ enum KeyCommand {
     Revoke { name: String },
 }
 
-fn pid_file() -> PathBuf {
-    config::state_directory().join("uplink.pid")
+fn pid_file(state_dir: &Path) -> PathBuf {
+    state_dir.join("uplink.pid")
 }
 
-fn log_file() -> PathBuf {
-    config::state_directory().join("uplink.log")
+fn log_file(state_dir: &Path) -> PathBuf {
+    state_dir.join("uplink.log")
 }
 
 /// The process the pid file names, when it is a live `chaldea`.
-fn running_pid() -> Option<i32> {
-    let pid: i32 = fs::read_to_string(pid_file()).ok()?.trim().parse().ok()?;
+fn running_pid(state_dir: &Path) -> Option<i32> {
+    let pid: i32 = fs::read_to_string(pid_file(state_dir))
+        .ok()?
+        .trim()
+        .parse()
+        .ok()?;
     let name = fs::read_to_string(format!("/proc/{pid}/comm")).ok()?;
     (name.trim() == "chaldea").then_some(pid)
 }
@@ -151,8 +353,8 @@ fn key(directory: &Path, command: KeyCommand) -> Result<(), Failure> {
     Ok(())
 }
 
-fn stop() -> Result<(), Failure> {
-    let Some(pid) = running_pid() else {
+fn stop(state_dir: &Path) -> Result<(), Failure> {
+    let Some(pid) = running_pid(state_dir) else {
         return Err("no uplink is running".into());
     };
     // SAFETY: kill only sends a signal to the process the pid file names.
@@ -164,7 +366,7 @@ fn stop() -> Result<(), Failure> {
         .into());
     }
     for _ in 0..50 {
-        if running_pid() != Some(pid) {
+        if running_pid(state_dir) != Some(pid) {
             eprintln!("uplink (pid {pid}) stopped");
             return Ok(());
         }
@@ -173,18 +375,229 @@ fn stop() -> Result<(), Failure> {
     Err(format!("uplink (pid {pid}) did not stop within 5 s").into())
 }
 
+fn local_health_url(listen: &str, use_tls: bool) -> String {
+    let host_port = listen
+        .strip_prefix("0.0.0.0:")
+        .map(|p| format!("127.0.0.1:{p}"))
+        .or_else(|| listen.strip_prefix("[::]:").map(|p| format!("127.0.0.1:{p}")))
+        .unwrap_or_else(|| listen.to_owned());
+    let scheme = if use_tls { "https" } else { "http" };
+    format!("{scheme}://{host_port}")
+}
+
+fn tls_cmd(directory: &Path, command: TlsCommand) -> Result<(), Failure> {
+    match command {
+        TlsCommand::Init { sans, days, force } => {
+            let cert = tls::generate_self_signed(directory, &sans, days, force)?;
+            println!("generated local CA, server certificate, and private key (mode 0600):");
+            println!(
+                "  ca:     {}  (public trust anchor — copy to remote clients / Aurora host)",
+                cert.ca_path.display()
+            );
+            println!("  cert:   {}", cert.cert_path.display());
+            println!("  key:    {}", cert.key_path.display());
+            println!("  SANs:   {}", cert.sans.join(", "));
+            println!("  SHA256: {}", cert.sha256_fingerprint);
+            println!("\nAdd to {}/uplink.toml:", directory.display());
+            println!("[tls]");
+            println!("cert = \"{}\"", cert.cert_path.display());
+            println!("key = \"{}\"", cert.key_path.display());
+            println!("\nClients:");
+            println!("  chaldea top --url https://<host>:7575 --ca-cert {}", cert.ca_path.display());
+            println!("  Aurora (Node/SvelteKit): NODE_EXTRA_CA_CERTS={}", cert.ca_path.display());
+        }
+    }
+    Ok(())
+}
+
+fn service_cmd(directory: &Path, state_dir: &Path, command: ServiceCommand) -> Result<(), Failure> {
+    let config = Config::load(directory)?;
+    let registry = services::ServiceRegistry::open(
+        config.comfy.as_ref(),
+        &config.services,
+        state_dir.to_path_buf(),
+    );
+    match command {
+        ServiceCommand::List => {
+            let list = registry.list_configs();
+            if list.is_empty() {
+                eprintln!("no services registered; add [[service]] to uplink.toml or run `chaldea service add`");
+                return Ok(());
+            }
+            for item in list {
+                let c = &item.config;
+                println!(
+                    "{}\t{}\t{}\t{}\t{}\t{}",
+                    c.id,
+                    item.source,
+                    c.driver.as_str(),
+                    c.kind.as_str(),
+                    services::effective_node(c),
+                    c.url
+                );
+            }
+        }
+        ServiceCommand::Add(args) => {
+            let ServiceAddArgs {
+                id,
+                url,
+                driver,
+                kind,
+                category,
+                node,
+                name,
+                container,
+                unit,
+                system_unit,
+                start,
+                stop,
+                log,
+                health_path,
+                warn_overlap,
+            } = *args;
+            let driver = match driver.to_ascii_lowercase().as_str() {
+                "docker" => config::ServiceDriver::Docker,
+                "systemd" => config::ServiceDriver::Systemd,
+                "command" => config::ServiceDriver::Command,
+                "monitor" => config::ServiceDriver::Monitor,
+                other => {
+                    return Err(format!(
+                        "invalid --driver '{other}' (expected docker, systemd, command, or monitor)"
+                    )
+                    .into());
+                }
+            };
+            let kind = match kind.to_ascii_lowercase().as_str() {
+                "http" => config::ServiceKind::Http,
+                "comfy" => config::ServiceKind::Comfy,
+                other => {
+                    return Err(
+                        format!("invalid --kind '{other}' (expected http or comfy)").into()
+                    );
+                }
+            };
+            let cfg = config::ServiceConfig {
+                id,
+                name,
+                kind,
+                category,
+                driver,
+                node,
+                url,
+                health_path,
+                container,
+                unit,
+                systemd_user: !system_unit,
+                start,
+                stop,
+                log,
+                warn_on_flare_overlap: warn_overlap,
+                ..config::ServiceConfig::default()
+            };
+            match registry.register_dynamic(cfg, true) {
+                Ok(reg) => {
+                    println!(
+                        "registered service '{}' (driver={}, node={}, url={}) in {}/services.json",
+                        reg.config.id,
+                        reg.config.driver.as_str(),
+                        services::effective_node(&reg.config),
+                        reg.config.url,
+                        state_dir.display()
+                    );
+                }
+                Err(
+                    services::ServiceError::BadRequest(e)
+                    | services::ServiceError::Conflict(e)
+                    | services::ServiceError::NotFound(e)
+                    | services::ServiceError::Internal(e),
+                ) => return Err(e.into()),
+            }
+        }
+        ServiceCommand::Rm { id } => match registry.deregister_dynamic(&id) {
+            Ok(removed) => {
+                println!("removed service '{}'", removed.id);
+            }
+            Err(
+                services::ServiceError::BadRequest(e)
+                | services::ServiceError::Conflict(e)
+                | services::ServiceError::NotFound(e)
+                | services::ServiceError::Internal(e),
+            ) => return Err(e.into()),
+        },
+    }
+    Ok(())
+}
+
+fn status(directory: &Path, state_dir: &Path) -> Result<ExitCode, Failure> {
+    let Some(pid) = running_pid(state_dir) else {
+        eprintln!("uplink is not running");
+        return Ok(ExitCode::from(3));
+    };
+    let cfg = Config::load(directory).unwrap_or_default();
+    let listen = cfg.listen;
+    let ca_cert = cfg.tls.as_ref().map(|t| tls::default_ca_for(&t.cert));
+    println!(
+        "uplink is running (pid {pid}, listen {listen}, tls {}, log {})",
+        if cfg.tls.is_some() { "on" } else { "off" },
+        log_file(state_dir).display()
+    );
+    let url = local_health_url(&listen, cfg.tls.is_some());
+    if let Ok(client) = tui::client::UplinkClient::new_with_ca(&url, String::new(), ca_cert)
+        && let Ok(rt) = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+    {
+        match rt.block_on(client.get_json("/api/health")) {
+            Ok(health) => {
+                let ver = health["version"].as_str().unwrap_or("?");
+                let flare = health["flare"]["version"].as_str().unwrap_or("unknown");
+                let stream = &health["metrics_stream"];
+                let alive = stream["alive"].as_bool().unwrap_or(false);
+                let samples = stream["samples"].as_u64().unwrap_or(0);
+                let restarts = stream["restarts"].as_u64().unwrap_or(0);
+                println!(
+                    "health: ok (chaldea {ver}, flare {flare}, metrics stream {}, {samples} samples, {restarts} restarts)",
+                    if alive { "alive" } else { "down" }
+                );
+                if let Some(err) = stream["last_error"].as_str() {
+                    println!("last stream error: {err}");
+                }
+            }
+            Err(err) => {
+                eprintln!("health check ({url}/api/health) failed: {err}");
+            }
+        }
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
 /// Start this executable again without `--detach`, detached from the terminal.
-fn detach(directory: &Path, uplink: &Uplink) -> Result<(), Failure> {
-    if let Some(pid) = running_pid() {
+fn detach(config_dir: Option<&Path>, state_dir: &Path, uplink: &Uplink) -> Result<(), Failure> {
+    if let Some(pid) = running_pid(state_dir) {
         return Err(format!("uplink is already running (pid {pid})").into());
     }
-    fs::create_dir_all(config::state_directory())?;
+    fs::create_dir_all(state_dir)?;
+    let log_path = log_file(state_dir);
+    let retention = config_dir
+        .map(Config::load)
+        .unwrap_or_else(|| Config::load(&config::default_directory()))
+        .map(|c| c.retention)
+        .unwrap_or_default();
+    audit::rotate_generations_sync(
+        &log_path,
+        retention.log_max_bytes,
+        retention.log_keep_files,
+        0,
+    );
     let log = fs::OpenOptions::new()
         .create(true)
         .append(true)
-        .open(log_file())?;
+        .open(&log_path)?;
     let mut command = std::process::Command::new(std::env::current_exe()?);
-    command.arg("--config-dir").arg(directory).arg("uplink");
+    if let Some(dir) = config_dir {
+        command.arg("--config-dir").arg(dir);
+    }
+    command.arg("uplink");
     if let Some(listen) = &uplink.listen {
         command.arg("--listen").arg(listen);
     }
@@ -210,21 +623,21 @@ fn detach(directory: &Path, uplink: &Uplink) -> Result<(), Failure> {
     // A server that cannot start (no key, address in use) exits at once; report that here.
     std::thread::sleep(Duration::from_millis(800));
     if let Some(status) = child.try_wait()? {
-        let text = fs::read_to_string(log_file()).unwrap_or_default();
+        let text = fs::read_to_string(&log_path).unwrap_or_default();
         let tail: Vec<&str> = text.lines().rev().take(5).collect();
         for line in tail.iter().rev() {
             eprintln!("{line}");
         }
         return Err(format!(
             "uplink did not start ({status}); see {}",
-            log_file().display()
+            log_path.display()
         )
         .into());
     }
     eprintln!(
         "uplink runs in the background (pid {}); output in {}; `chaldea uplink stop` ends it",
         child.id(),
-        log_file().display()
+        log_path.display()
     );
     Ok(())
 }
@@ -238,7 +651,7 @@ async fn shutdown_signal() {
     }
 }
 
-async fn serve(directory: PathBuf, uplink: Uplink) -> Result<(), Failure> {
+async fn serve(directory: PathBuf, state_dir: PathBuf, uplink: Uplink) -> Result<(), Failure> {
     let mut config = Config::load(&directory)?;
     if let Some(listen) = uplink.listen {
         config.listen = listen;
@@ -257,15 +670,23 @@ async fn serve(directory: PathBuf, uplink: Uplink) -> Result<(), Failure> {
         )
         .into());
     }
-    if let Some(pid) = running_pid()
+    if let Some(pid) = running_pid(&state_dir)
         && pid != std::process::id() as i32
     {
         return Err(format!("uplink is already running (pid {pid})").into());
     }
+    let wire = orbit::OrbitWire {
+        orbit_config: config.orbit_config.clone(),
+        controller_key: config.orbit_key.clone(),
+        cluster: config.cluster.clone(),
+        protocol_version: config.orbit_protocol_version,
+    };
     let flare = flare::Flare {
         program: config.flare.clone(),
         cluster: config.cluster.clone(),
         environment: Vec::new(),
+        backend: config.orbit_backend,
+        wire: Some(wire),
     };
     let version = flare.version().await;
     if version.is_none() {
@@ -274,59 +695,208 @@ async fn serve(directory: PathBuf, uplink: Uplink) -> Result<(), Failure> {
             flare.program.display()
         );
     }
+    let tls_acceptor = config
+        .tls
+        .as_ref()
+        .map(tls::load_acceptor)
+        .transpose()?;
     let listener = tokio::net::TcpListener::bind(&config.listen)
         .await
         .map_err(|error| format!("cannot listen on {}: {error}", config.listen))?;
     let address = listener.local_addr()?;
-    if !address.ip().is_loopback() {
+    if tls_acceptor.is_none() && !address.ip().is_loopback() {
         eprintln!(
-            "uplink: listening beyond loopback without TLS; keep {address} on a trusted network"
+            "uplink: listening beyond loopback without TLS; configure [tls] (see `chaldea tls init`) or keep {address} on a trusted network"
         );
     }
-    fs::create_dir_all(config::state_directory())?;
-    fs::File::create(pid_file())?.write_all(format!("{}\n", std::process::id()).as_bytes())?;
+    fs::create_dir_all(&state_dir)?;
+    fs::File::create(pid_file(&state_dir))?
+        .write_all(format!("{}\n", std::process::id()).as_bytes())?;
 
     let store = Arc::new(metrics::Store::new());
     let watcher = tokio::spawn(metrics::supervise(flare.clone(), store.clone()));
+    let prom_watcher = tokio::spawn(prom::supervise(
+        flare.clone(),
+        store.clone(),
+        config.flare_metrics_url.clone(),
+        config.orbit_config.clone(),
+    ));
+    let local_stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let local_sampler = metrics::spawn_local_sampler(store.clone(), local_stop.clone());
+    let ssh_watcher = config
+        .ssh
+        .enabled
+        .then(|| tokio::spawn(ssh::supervise(config.ssh.clone(), store.clone())));
+    let comfy_watcher = config
+        .comfy
+        .clone()
+        .map(|cfg| tokio::spawn(comfy::supervise(cfg, store.clone())));
+    let orbit_config = config
+        .ssh
+        .orbit_config
+        .clone()
+        .or_else(|| config.orbit_config.clone());
     let app = Arc::new(api::App::new(
         config,
         flare,
-        store,
+        store.clone(),
         keys,
         version,
-        config::state_directory(),
+        state_dir.clone(),
     ));
-    eprintln!("uplink: serving http://{address}/api (Ctrl-C stops)");
-    let server = axum::serve(listener, api::router(app)).with_graceful_shutdown(shutdown_signal());
-    tokio::select! {
-        result = server => result?,
-        // Open event streams would hold a graceful shutdown open; give it two seconds.
-        _ = async { shutdown_signal().await; tokio::time::sleep(Duration::from_secs(2)).await } => {}
+    let services_watcher = tokio::spawn(services::supervise(
+        app.services.clone(),
+        orbit_config,
+        store,
+    ));
+    let crash_watcher = control::spawn_exit_watcher(app.clone());
+    let (shutdown_tx, mut shutdown_rx) = tokio::sync::watch::channel(false);
+    let signal_task = tokio::spawn(async move {
+        shutdown_signal().await;
+        let _ = shutdown_tx.send(true);
+    });
+    let mut graceful_rx = shutdown_rx.clone();
+    let router = api::router(app);
+    if let Some(acceptor) = tls_acceptor {
+        eprintln!("uplink: serving https://{address}/api (TLS enabled; Ctrl-C stops)");
+        let tls_listener = tls::TlsListener::new(listener, acceptor)?;
+        let server = axum::serve(tls_listener, router).with_graceful_shutdown(async move {
+            let _ = graceful_rx.wait_for(|&stopped| stopped).await;
+        });
+        tokio::select! {
+            result = server => result?,
+            _ = async {
+                let _ = shutdown_rx.wait_for(|&stopped| stopped).await;
+                tokio::time::sleep(Duration::from_secs(2)).await;
+            } => {}
+        }
+    } else {
+        eprintln!("uplink: serving http://{address}/api (Ctrl-C stops)");
+        let server = axum::serve(listener, router).with_graceful_shutdown(async move {
+            let _ = graceful_rx.wait_for(|&stopped| stopped).await;
+        });
+        tokio::select! {
+            result = server => result?,
+            // Open event streams would hold a graceful shutdown open; give it two seconds.
+            _ = async {
+                let _ = shutdown_rx.wait_for(|&stopped| stopped).await;
+                tokio::time::sleep(Duration::from_secs(2)).await;
+            } => {}
+        }
     }
+    signal_task.abort();
     watcher.abort();
-    let _ = fs::remove_file(pid_file());
+    prom_watcher.abort();
+    crash_watcher.abort();
+    services_watcher.abort();
+    if let Some(task) = ssh_watcher {
+        task.abort();
+    }
+    if let Some(task) = comfy_watcher {
+        task.abort();
+    }
+    local_stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    let _ = local_sampler.join();
+    let _ = fs::remove_file(pid_file(&state_dir));
     eprintln!("uplink: stopped");
     Ok(())
 }
 
-fn run(cli: Cli) -> Result<(), Failure> {
-    let directory = cli.config_dir.unwrap_or_else(config::default_directory);
+fn run(cli: Cli) -> Result<ExitCode, Failure> {
+    let state_dir = config::state_directory_for(cli.config_dir.as_deref());
+    let directory = cli
+        .config_dir
+        .clone()
+        .unwrap_or_else(config::default_directory);
     match cli.command {
-        Command::Key { command } => key(&directory, command),
+        Command::Key { command } => {
+            key(&directory, command)?;
+            Ok(ExitCode::SUCCESS)
+        }
+        Command::Tls { command } => {
+            tls_cmd(&directory, command)?;
+            Ok(ExitCode::SUCCESS)
+        }
+        Command::Service { command } => {
+            service_cmd(&directory, &state_dir, command)?;
+            Ok(ExitCode::SUCCESS)
+        }
+        Command::Init(args) => {
+            init::run_init(
+                &directory,
+                init::InitOptions {
+                    yes: args.yes,
+                    force: args.force,
+                    tls: args.tls,
+                    install_systemd: args.install_systemd,
+                    listen: args.listen,
+                    cluster: args.cluster,
+                    topology: args.topology,
+                    models_dir: args.models_dir,
+                    public_host: args.public_host,
+                },
+            )?;
+            Ok(ExitCode::SUCCESS)
+        }
+        Command::Doctor { json } => {
+            let ok = init::run_doctor(&directory, &state_dir, json)?;
+            Ok(if ok {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::FAILURE
+            })
+        }
+        Command::Uninstall { purge_config, yes } => {
+            init::run_uninstall(
+                &directory,
+                &state_dir,
+                init::UninstallOptions { purge_config, yes },
+            )?;
+            Ok(ExitCode::SUCCESS)
+        }
+        Command::Top(top) => {
+            tui::run(
+                &directory,
+                tui::TopOptions {
+                    url: top.url,
+                    key: top.key,
+                    ca_cert: top.ca_cert,
+                    theme: top.theme,
+                    caps: top.caps,
+                    once: top.once,
+                    demo: top.demo,
+                    list_themes: top.themes,
+                    cols: top.cols,
+                    rows: top.rows,
+                },
+            )?;
+            Ok(ExitCode::SUCCESS)
+        }
         Command::Uplink(uplink) => match uplink.command {
-            Some(UplinkCommand::Stop) => stop(),
-            None if uplink.detach => detach(&directory, &uplink),
-            None => tokio::runtime::Builder::new_multi_thread()
-                .enable_all()
-                .build()?
-                .block_on(serve(directory, uplink)),
+            Some(UplinkCommand::Stop) => {
+                stop(&state_dir)?;
+                Ok(ExitCode::SUCCESS)
+            }
+            Some(UplinkCommand::Status) => status(&directory, &state_dir),
+            None if uplink.detach => {
+                detach(cli.config_dir.as_deref(), &state_dir, &uplink)?;
+                Ok(ExitCode::SUCCESS)
+            }
+            None => {
+                tokio::runtime::Builder::new_multi_thread()
+                    .worker_threads(2)
+                    .enable_all()
+                    .build()?
+                    .block_on(serve(directory, state_dir, uplink))?;
+                Ok(ExitCode::SUCCESS)
+            }
         },
     }
 }
 
 fn main() -> ExitCode {
     match run(Cli::parse()) {
-        Ok(()) => ExitCode::SUCCESS,
+        Ok(code) => code,
         Err(error) => {
             eprintln!("Error: {error}");
             ExitCode::FAILURE
@@ -365,6 +935,14 @@ mod tests {
                 ..
             })
         ));
+        let cli = Cli::try_parse_from(["chaldea", "uplink", "status"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::Uplink(Uplink {
+                command: Some(UplinkCommand::Status),
+                ..
+            })
+        ));
         assert!(Cli::try_parse_from(["chaldea", "uplink", "--detach", "stop"]).is_err());
 
         let cli = Cli::try_parse_from(["chaldea", "--config-dir", "/tmp/c", "key", "new"]).unwrap();
@@ -379,5 +957,91 @@ mod tests {
             cli.command,
             Command::Key { command: KeyCommand::Reset { ref name } } if name == "aurora"
         ));
+
+        let cli = Cli::try_parse_from([
+            "chaldea",
+            "top",
+            "--url",
+            "http://192.0.2.11:7575",
+            "--key",
+            "chu_test",
+            "--theme",
+            "obsidian",
+            "--once",
+        ])
+        .unwrap();
+        let Command::Top(top) = cli.command else {
+            panic!("expected top")
+        };
+        assert_eq!(top.url.as_deref(), Some("http://192.0.2.11:7575"));
+        assert_eq!(top.key.as_deref(), Some("chu_test"));
+        assert_eq!(top.theme.as_deref(), Some("obsidian"));
+        assert!(top.once && !top.demo);
+
+        let cli = Cli::try_parse_from([
+            "chaldea",
+            "tls",
+            "init",
+            "--san",
+            "192.0.2.11",
+            "--san",
+            "spark-0",
+            "--force",
+        ])
+        .unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::Tls {
+                command: TlsCommand::Init { ref sans, force: true, .. }
+            } if sans == &["192.0.2.11", "spark-0"]
+        ));
+
+        let cli = Cli::try_parse_from([
+            "chaldea",
+            "init",
+            "--yes",
+            "--tls",
+            "--topology",
+            "ring",
+            "--models-dir",
+            "/mnt/models",
+        ])
+        .unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::Init(ref args) if args.yes && args.tls && args.topology.as_deref() == Some("ring")
+        ));
+
+        let cli = Cli::try_parse_from(["chaldea", "doctor", "--json"]).unwrap();
+        assert!(matches!(cli.command, Command::Doctor { json: true }));
+
+        let cli =
+            Cli::try_parse_from(["chaldea", "uninstall", "--purge-config", "--yes"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::Uninstall {
+                purge_config: true,
+                yes: true
+            }
+        ));
+    }
+
+    #[test]
+    fn log_file_rotates_once_it_reaches_the_cap() {
+        let dir = std::env::temp_dir().join(format!("chaldea-logrot-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("uplink.log");
+        let rotated = dir.join("uplink.log.1");
+
+        fs::write(&path, "small").unwrap();
+        audit::rotate_generations_sync(&path, 100, 3, 0);
+        assert!(path.exists() && !rotated.exists());
+
+        fs::write(&path, vec![b'x'; 128]).unwrap();
+        audit::rotate_generations_sync(&path, 100, 3, 0);
+        assert!(!path.exists() && rotated.exists());
+        assert_eq!(fs::metadata(&rotated).unwrap().len(), 128);
+        let _ = fs::remove_dir_all(&dir);
     }
 }

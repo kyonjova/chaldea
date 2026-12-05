@@ -1,0 +1,566 @@
+//! Extensible companion-tool registry and on-demand upstream update checks (`GET /api/tools`).
+//!
+//! Ships built-in defaults (`flare`, `astrolabe`, `hf`, `corona`) that users can expand,
+//! override, or hide via `[[tools]]` entries in `uplink.toml`. Custom self-built `flare`
+//! skips upstream update checks by default (`check = "none"`).
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::time::{Duration, Instant};
+
+use serde::Serialize;
+use serde_json::Value;
+use tokio::process::Command;
+
+use crate::config::{Config, ToolCheckKind, ToolEntry};
+
+const PROBE_TIMEOUT: Duration = Duration::from_secs(3);
+const UPDATE_TIMEOUT: Duration = Duration::from_secs(6);
+const UPDATE_CACHE_TTL: Duration = Duration::from_secs(900);
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ResolvedTool {
+    pub name: String,
+    pub program: PathBuf,
+    pub version_args: Vec<String>,
+    pub description: String,
+    pub check: ToolCheckKind,
+    pub repo: Option<String>,
+    pub package: Option<String>,
+    pub install_hint: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct UpstreamInfo {
+    pub latest: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub published_at: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct ToolStatus {
+    pub name: String,
+    pub description: String,
+    pub program: PathBuf,
+    pub installed: bool,
+    pub resolved_path: Option<PathBuf>,
+    pub version: Option<String>,
+    pub check: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub repo: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub package: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub install_hint: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub latest: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub published_at: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub upstream_url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub update_available: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub update_error: Option<String>,
+}
+
+#[derive(Default)]
+pub struct ToolCache {
+    upstream: tokio::sync::Mutex<HashMap<String, (Instant, UpstreamInfo)>>,
+}
+
+/// Merge built-in defaults with `config.tools` (expand, override, or disable with `enabled = false`).
+pub fn resolve_registry(config: &Config) -> Vec<ResolvedTool> {
+    let mut entries: Vec<(ResolvedTool, bool)> = vec![
+        (
+            ResolvedTool {
+                name: "flare".into(),
+                program: config.flare.clone(),
+                version_args: vec!["--version".into()],
+                description: "HyperFlare Orbit & inference CLI (self-built; update checks off by default)"
+                    .into(),
+                check: ToolCheckKind::None,
+                repo: Some("NVIDIA/hyperflare-inference".into()),
+                package: None,
+                install_hint: None,
+            },
+            true,
+        ),
+        (
+            ResolvedTool {
+                name: "astrolabe".into(),
+                program: config.astrolabe.program.clone(),
+                version_args: vec!["--version".into()],
+                description: "HyperFlare cluster smoke test & benchmark runner".into(),
+                check: ToolCheckKind::GithubCommit,
+                repo: Some("original-el8/astrolabe".into()),
+                package: None,
+                install_hint: Some(
+                    "cargo install --git https://github.com/original-el8/astrolabe".into(),
+                ),
+            },
+            true,
+        ),
+        (
+            ResolvedTool {
+                name: "hf".into(),
+                program: PathBuf::from("hf"),
+                version_args: vec!["version".into()],
+                description: "Hugging Face Hub CLI for model checkpoint & core downloads".into(),
+                check: ToolCheckKind::Pypi,
+                repo: None,
+                package: Some("huggingface-hub".into()),
+                install_hint: Some("curl -LsSf https://hf.co/cli/install.sh | bash -s".into()),
+            },
+            true,
+        ),
+        (
+            ResolvedTool {
+                name: "corona".into(),
+                program: PathBuf::from("corona"),
+                version_args: vec!["--version".into()],
+                description:
+                    "Standalone GPU/Flare TUI (optional — chaldea top embeds Corona telemetry natively)"
+                        .into(),
+                check: ToolCheckKind::GithubCommit,
+                repo: Some("original-el8/corona".into()),
+                package: None,
+                install_hint: Some(
+                    "cargo install --git https://github.com/original-el8/corona".into(),
+                ),
+            },
+            true,
+        ),
+    ];
+
+    for custom in &config.tools {
+        apply_override(&mut entries, custom);
+    }
+
+    entries
+        .into_iter()
+        .filter_map(|(tool, enabled)| enabled.then_some(tool))
+        .collect()
+}
+
+fn apply_override(entries: &mut Vec<(ResolvedTool, bool)>, custom: &ToolEntry) {
+    if let Some((existing, enabled)) = entries
+        .iter_mut()
+        .find(|(t, _)| t.name.eq_ignore_ascii_case(&custom.name))
+    {
+        if let Some(p) = &custom.program {
+            existing.program = p.clone();
+        }
+        if let Some(args) = &custom.version_args {
+            existing.version_args = args.clone();
+        }
+        if let Some(desc) = &custom.description {
+            existing.description = desc.clone();
+        }
+        if let Some(check) = custom.check {
+            existing.check = check;
+        }
+        if let Some(repo) = &custom.repo {
+            existing.repo = Some(repo.clone());
+        }
+        if let Some(pkg) = &custom.package {
+            existing.package = Some(pkg.clone());
+        }
+        if let Some(hint) = &custom.install_hint {
+            existing.install_hint = Some(hint.clone());
+        }
+        if let Some(flag) = custom.enabled {
+            *enabled = flag;
+        }
+    } else if custom.enabled.unwrap_or(true) {
+        entries.push((
+            ResolvedTool {
+                name: custom.name.clone(),
+                program: custom
+                    .program
+                    .clone()
+                    .unwrap_or_else(|| PathBuf::from(&custom.name)),
+                version_args: custom
+                    .version_args
+                    .clone()
+                    .unwrap_or_else(|| vec!["--version".into()]),
+                description: custom
+                    .description
+                    .clone()
+                    .unwrap_or_else(|| format!("Custom companion tool ({})", custom.name)),
+                check: custom.check.unwrap_or(ToolCheckKind::None),
+                repo: custom.repo.clone(),
+                package: custom.package.clone(),
+                install_hint: custom.install_hint.clone(),
+            },
+            true,
+        ));
+    }
+}
+
+fn find_on_path(program: &Path) -> Option<PathBuf> {
+    if program.components().count() > 1 {
+        return program.is_file().then(|| program.to_path_buf());
+    }
+    let path_var = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&path_var) {
+        let cand = dir.join(program);
+        if cand.is_file() {
+            return Some(cand);
+        }
+    }
+    None
+}
+
+async fn probe_version(program: &Path, args: &[String]) -> Option<String> {
+    let mut cmd = Command::new(program);
+    cmd.args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    let output = tokio::time::timeout(PROBE_TIMEOUT, cmd.output())
+        .await
+        .ok()?
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let first = stdout
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .or_else(|| {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            stderr
+                .lines()
+                .map(str::trim)
+                .find(|l| !l.is_empty())
+                .map(|_| "")
+        });
+    match first {
+        Some(s) if !s.is_empty() => Some(s.to_owned()),
+        _ => {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            stderr
+                .lines()
+                .map(str::trim)
+                .find(|l| !l.is_empty())
+                .map(str::to_owned)
+        }
+    }
+}
+
+async fn fetch_json_via_curl(url: &str) -> Result<Value, String> {
+    let output = tokio::time::timeout(
+        UPDATE_TIMEOUT,
+        Command::new("curl")
+            .args([
+                "-fsSL",
+                "--max-time",
+                "5",
+                "-H",
+                "User-Agent: chaldea-uplink",
+                "-H",
+                "Accept: application/json",
+                url,
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true)
+            .output(),
+    )
+    .await
+    .map_err(|_| "upstream check timed out".to_owned())?
+    .map_err(|e| format!("cannot run curl: {e}"))?;
+    if !output.status.success() {
+        return Err(format!("upstream check failed ({})", output.status));
+    }
+    serde_json::from_slice(&output.stdout).map_err(|e| format!("invalid upstream JSON: {e}"))
+}
+
+async fn query_upstream(tool: &ResolvedTool) -> UpstreamInfo {
+    match tool.check {
+        ToolCheckKind::None => UpstreamInfo::default(),
+        ToolCheckKind::Pypi => {
+            let Some(pkg) = tool.package.as_deref() else {
+                return UpstreamInfo {
+                    error: Some("no PyPI package configured".into()),
+                    ..UpstreamInfo::default()
+                };
+            };
+            let url = format!("https://pypi.org/pypi/{pkg}/json");
+            match fetch_json_via_curl(&url).await {
+                Ok(v) => UpstreamInfo {
+                    latest: v["info"]["version"].as_str().map(str::to_owned),
+                    published_at: None,
+                    url: v["info"]["project_url"]
+                        .as_str()
+                        .or_else(|| v["info"]["package_url"].as_str())
+                        .map(str::to_owned),
+                    error: None,
+                },
+                Err(e) => UpstreamInfo {
+                    error: Some(e),
+                    ..UpstreamInfo::default()
+                },
+            }
+        }
+        ToolCheckKind::GithubRelease => {
+            let Some(repo) = tool.repo.as_deref() else {
+                return UpstreamInfo {
+                    error: Some("no GitHub repo configured".into()),
+                    ..UpstreamInfo::default()
+                };
+            };
+            let url = format!("https://api.github.com/repos/{repo}/releases/latest");
+            match fetch_json_via_curl(&url).await {
+                Ok(v) => UpstreamInfo {
+                    latest: v["tag_name"].as_str().map(str::to_owned),
+                    published_at: v["published_at"].as_str().map(str::to_owned),
+                    url: v["html_url"].as_str().map(str::to_owned),
+                    error: None,
+                },
+                Err(e) => UpstreamInfo {
+                    error: Some(e),
+                    ..UpstreamInfo::default()
+                },
+            }
+        }
+        ToolCheckKind::GithubCommit => {
+            let Some(repo) = tool.repo.as_deref() else {
+                return UpstreamInfo {
+                    error: Some("no GitHub repo configured".into()),
+                    ..UpstreamInfo::default()
+                };
+            };
+            let url = format!("https://api.github.com/repos/{repo}/commits?per_page=1");
+            match fetch_json_via_curl(&url).await {
+                Ok(v) => {
+                    let first = v.as_array().and_then(|a| a.first());
+                    let sha = first
+                        .and_then(|c| c["sha"].as_str())
+                        .map(|s| s.chars().take(7).collect::<String>());
+                    let date = first
+                        .and_then(|c| c["commit"]["committer"]["date"].as_str())
+                        .map(str::to_owned);
+                    let html = first
+                        .and_then(|c| c["html_url"].as_str())
+                        .map(str::to_owned);
+                    UpstreamInfo {
+                        latest: sha,
+                        published_at: date,
+                        url: html,
+                        error: None,
+                    }
+                }
+                Err(e) => UpstreamInfo {
+                    error: Some(e),
+                    ..UpstreamInfo::default()
+                },
+            }
+        }
+    }
+}
+
+/// Extract a semver-like `MAJOR.MINOR.PATCH` tuple from a version string (`hf 2.4.0`, `v0.1.2`).
+pub fn extract_semver(text: &str) -> Option<(u64, u64, u64)> {
+    for tok in text.split(|c: char| !(c.is_ascii_alphanumeric() || c == '.')) {
+        let cleaned = tok.strip_prefix('v').unwrap_or(tok);
+        let parts: Vec<&str> = cleaned.split('.').collect();
+        if parts.len() >= 2
+            && let (Ok(maj), Ok(min)) = (parts[0].parse::<u64>(), parts[1].parse::<u64>())
+        {
+            let patch = parts
+                .get(2)
+                .and_then(|p| p.parse::<u64>().ok())
+                .unwrap_or(0);
+            return Some((maj, min, patch));
+        }
+    }
+    None
+}
+
+/// Determine whether `latest` appears newer than `installed_version`.
+pub fn compare_update(
+    check: ToolCheckKind,
+    installed_version: Option<&str>,
+    latest: Option<&str>,
+) -> Option<bool> {
+    let (installed, latest) = (installed_version?, latest?);
+    match check {
+        ToolCheckKind::None => None,
+        ToolCheckKind::Pypi | ToolCheckKind::GithubRelease => {
+            let (cur, up) = (extract_semver(installed)?, extract_semver(latest)?);
+            Some(up > cur)
+        }
+        ToolCheckKind::GithubCommit => {
+            // If installed version embeds a git short SHA, compare directly; otherwise unknown.
+            let lower = installed.to_ascii_lowercase();
+            let sha = latest.to_ascii_lowercase();
+            if sha.len() >= 7 && lower.contains(&sha) {
+                Some(false)
+            } else {
+                None
+            }
+        }
+    }
+}
+
+/// Probe all configured companion tools; when `check_updates` is true, also fetch cached upstream
+/// versions for tools whose `check != none`.
+pub async fn probe_all(
+    config: &Config,
+    cache: &ToolCache,
+    check_updates: bool,
+) -> Vec<ToolStatus> {
+    let registry = resolve_registry(config);
+    let mut out = Vec::with_capacity(registry.len());
+    for tool in registry {
+        let resolved_path = find_on_path(&tool.program);
+        let version = match &resolved_path {
+            Some(path) => probe_version(path, &tool.version_args).await,
+            None => probe_version(&tool.program, &tool.version_args).await,
+        };
+        let installed = resolved_path.is_some() || version.is_some();
+
+        let upstream = if check_updates && tool.check != ToolCheckKind::None {
+            let cache_key = format!(
+                "{}:{}:{}:{}",
+                tool.name,
+                tool.check.as_str(),
+                tool.repo.as_deref().unwrap_or(""),
+                tool.package.as_deref().unwrap_or("")
+            );
+            let cached = {
+                let guard = cache.upstream.lock().await;
+                guard
+                    .get(&cache_key)
+                    .filter(|(at, _)| at.elapsed() < UPDATE_CACHE_TTL)
+                    .map(|(_, info)| info.clone())
+            };
+            match cached {
+                Some(info) => Some(info),
+                None => {
+                    let info = query_upstream(&tool).await;
+                    cache
+                        .upstream
+                        .lock()
+                        .await
+                        .insert(cache_key, (Instant::now(), info.clone()));
+                    Some(info)
+                }
+            }
+        } else {
+            None
+        };
+
+        let latest = upstream.as_ref().and_then(|u| u.latest.clone());
+        let update_available = compare_update(tool.check, version.as_deref(), latest.as_deref());
+        out.push(ToolStatus {
+            name: tool.name,
+            description: tool.description,
+            program: tool.program,
+            installed,
+            resolved_path,
+            version,
+            check: tool.check.as_str(),
+            repo: tool.repo,
+            package: tool.package,
+            install_hint: tool.install_hint,
+            latest,
+            published_at: upstream.as_ref().and_then(|u| u.published_at.clone()),
+            upstream_url: upstream.as_ref().and_then(|u| u.url.clone()),
+            update_available,
+            update_error: upstream.as_ref().and_then(|u| u.error.clone()),
+        });
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn registry_expands_overrides_and_contracts_cleanly() {
+        let cfg = Config {
+            tools: vec![
+                ToolEntry {
+                    name: "corona".into(),
+                    program: None,
+                    version_args: None,
+                    description: None,
+                    check: None,
+                    repo: None,
+                    package: None,
+                    install_hint: None,
+                    enabled: Some(false),
+                },
+                ToolEntry {
+                    name: "hf".into(),
+                    program: Some(PathBuf::from("/opt/hf")),
+                    version_args: None,
+                    description: None,
+                    check: None,
+                    repo: None,
+                    package: None,
+                    install_hint: None,
+                    enabled: None,
+                },
+                ToolEntry {
+                    name: "nvtop".into(),
+                    program: None,
+                    version_args: None,
+                    description: Some("Interactive GPU monitor".into()),
+                    check: Some(ToolCheckKind::GithubRelease),
+                    repo: Some("Syllo/nvtop".into()),
+                    package: None,
+                    install_hint: Some("sudo apt install nvtop".into()),
+                    enabled: None,
+                },
+            ],
+            ..Config::default()
+        };
+
+        let reg = resolve_registry(&cfg);
+        let names: Vec<&str> = reg.iter().map(|t| t.name.as_str()).collect();
+        assert_eq!(names, vec!["flare", "astrolabe", "hf", "nvtop"]);
+        assert_eq!(reg[0].check, ToolCheckKind::None);
+        assert_eq!(reg[2].program, PathBuf::from("/opt/hf"));
+        assert_eq!(reg[3].repo.as_deref(), Some("Syllo/nvtop"));
+    }
+
+    #[test]
+    fn semver_and_commit_update_comparison_works() {
+        assert_eq!(extract_semver("huggingface_hub 2.4.0"), Some((2, 4, 0)));
+        assert_eq!(extract_semver("v0.12.3"), Some((0, 12, 3)));
+        assert_eq!(
+            compare_update(ToolCheckKind::Pypi, Some("hf 2.4.0"), Some("2.5.1")),
+            Some(true)
+        );
+        assert_eq!(
+            compare_update(ToolCheckKind::Pypi, Some("hf 2.5.1"), Some("2.5.1")),
+            Some(false)
+        );
+        assert_eq!(
+            compare_update(
+                ToolCheckKind::GithubCommit,
+                Some("astrolabe 0.1.0 (abc1234)"),
+                Some("abc1234")
+            ),
+            Some(false)
+        );
+        assert_eq!(
+            compare_update(ToolCheckKind::None, Some("flare 0.0.0"), Some("0.5.1")),
+            None
+        );
+    }
+}

@@ -19,15 +19,15 @@ import time
 from pathlib import Path
 
 FIXTURES = Path(__file__).resolve().parent / "fixtures"
-NODES = ["spark-ky00", "spark-ky01"]
+NODES = ["spark-0", "spark-1"]
 SAVED = {
     "mimo26f": "MiMo-V2.6-Flash-RL",
     "dsv4f": "DeepSeek-V4-Flash-Vision",
     "glm53f": "GLM-5.3-Flash",
 }
 GPUS = {
-    "spark-ky00": "GPU-75889e02-0b4d-9fb1-ecd7-dc31620c8965",
-    "spark-ky01": "GPU-7d63b1d9-2fae-5860-562f-ac40978dc063",
+    "spark-0": "GPU-75889e02-0b4d-9fb1-ecd7-dc31620c8965",
+    "spark-1": "GPU-7d63b1d9-2fae-5860-562f-ac40978dc063",
 }
 PERIOD = float(os.environ.get("FAKE_FLARE_PERIOD", "1"))
 LOAD = float(os.environ.get("FAKE_FLARE_LOAD", "0.5"))
@@ -71,9 +71,9 @@ def ls_document(state):
     return {
         "cluster": "sparks",
         "saved": [
-            {"name": name, "core": f"spark-ky00:/cores/{name}/model.safetensors",
+            {"name": name, "core": f"spark-0:/cores/{name}/model.safetensors",
              "state": "running" if name in running else "stopped", "model": model,
-             "url": "http://spark-ky00:7777", "nodes": NODES, "gpus": []}
+             "url": "http://spark-0:7777", "nodes": NODES, "gpus": []}
             for name, model in SAVED.items()
         ],
         "nodes": [
@@ -130,15 +130,15 @@ def run(state, arguments):
     if any(launch["name"] == name for launch in running):
         fail(f"persistent group {name} is already running; stop it before starting it again")
     if running:
-        fail(f"rank 0 cannot run on spark-ky00: gpu 0 NVIDIA GB10 is held by group {running[0]['id']}")
+        fail(f"rank 0 cannot run on spark-0: gpu 0 NVIDIA GB10 is held by group {running[0]['id']}")
     launch = f"{name}-20260101T000000Z-{len(state.launches) + 1:04x}"
     state.launches.append({"id": launch, "name": name, "started": time.time(), "exit": None,
                            "fails": os.environ.get("FAKE_FLARE_FAIL") == name})
     state.save()
     print(f"placement of {name} (gb10, 2 hosts):", file=sys.stderr)
-    print(f"group {launch}: 2 ranks, rendezvous 10.0.100.10:29800", file=sys.stderr)
-    print(f"group {launch} started; once loaded, rank zero on spark-ky00 serves "
-          "http://spark-ky00:7777", file=sys.stderr)
+    print(f"group {launch}: 2 ranks, rendezvous 198.51.100.10:29800", file=sys.stderr)
+    print(f"group {launch} started; once loaded, rank zero on spark-0 serves "
+          "http://spark-0:7777", file=sys.stderr)
     print(f"`flare orbit attach {name}` follows its output; `flare orbit stop {name}` stops it",
           file=sys.stderr)
 
@@ -148,9 +148,9 @@ def stop(state, arguments):
     stopped = False
     for launch in state.running():
         if wanted in (None, launch["name"], launch["id"]):
-            print("stopping rank 0 on spark-ky00; waiting for it to drain "
+            print("stopping rank 0 on spark-0; waiting for it to drain "
                   "(Ctrl-C stops every rank now)", file=sys.stderr)
-            print("rank 0 on spark-ky00 exited", file=sys.stderr)
+            print("rank 0 on spark-0 exited", file=sys.stderr)
             print(f"group {launch['id']} stopped", file=sys.stderr)
             launch["exit"] = 0
             stopped = True
@@ -166,13 +166,13 @@ def attach(state, arguments):
     if not launches:
         fail(f"no group named {wanted} on cluster sparks")
     for launch in launches:
-        print("[rank 0 spark-ky00] [ PENDING  ] Verify core.  0.0s")
-        print("[rank 0 spark-ky00] [    OK    ] Verify core.  signatures  0.1s")
+        print("[rank 0 spark-0] [ PENDING  ] Verify core.  0.0s")
+        print("[rank 0 spark-0] [    OK    ] Verify core.  signatures  0.1s")
         if launch["fails"]:
-            print("[rank 0 spark-ky00] [  FAILED  ] Load weights.  0.1s")
-            print("[rank 0 spark-ky00] exited with status 1")
+            print("[rank 0 spark-0] [  FAILED  ] Load weights.  0.1s")
+            print("[rank 0 spark-0] exited with status 1")
         else:
-            print("[rank 0 spark-ky00] [    OK    ] Start server.  http://0.0.0.0:7777  0.7s")
+            print("[rank 0 spark-0] [    OK    ] Start server.  http://0.0.0.0:7777  0.7s")
     sys.stdout.flush()
     # A live launch keeps the stream open, as the real command does.
     while any(launch["exit"] is None for launch in launches):

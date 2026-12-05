@@ -1,0 +1,986 @@
+//! `chaldea top`: terminal operator console for a Flare cluster backed by Uplink.
+
+pub mod client;
+pub mod render;
+pub mod state;
+pub mod term;
+pub mod theme;
+pub mod ui;
+
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use serde_json::{Value, json};
+use tokio::sync::mpsc;
+
+use crate::Failure;
+use crate::config::Config;
+
+use self::client::{ClientEvent, UplinkClient};
+use self::render::{RenderCtx, render_frame};
+use self::state::{ClusterState, ConfirmAction, Modal, demo_state};
+use self::term::{Key, RawTerminal, is_tty, take_resized, terminal_size};
+use self::theme::{
+    CapStyle, THEMES, Theme, find_theme, next_theme_name, persist_prefs, resolve_caps,
+    resolve_theme,
+};
+
+pub struct TopOptions {
+    pub url: Option<String>,
+    pub key: Option<String>,
+    pub ca_cert: Option<PathBuf>,
+    pub theme: Option<String>,
+    pub caps: Option<String>,
+    pub once: bool,
+    pub demo: bool,
+    pub list_themes: bool,
+    pub cols: Option<usize>,
+    pub rows: Option<usize>,
+}
+
+fn epoch_secs() -> f64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs_f64())
+        .unwrap_or(0.0)
+}
+
+fn default_url_and_ca(config_dir: &Path) -> (String, Option<PathBuf>) {
+    let env_ca = std::env::var_os("CHALDEA_CA_CERT")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
+    if let Ok(env_url) = std::env::var("CHALDEA_URL")
+        && !env_url.trim().is_empty()
+    {
+        return (env_url, env_ca);
+    }
+    let cfg = Config::load(config_dir).unwrap_or_default();
+    let host_port = cfg
+        .listen
+        .strip_prefix("0.0.0.0:")
+        .map(|p| format!("127.0.0.1:{p}"))
+        .or_else(|| {
+            cfg.listen
+                .strip_prefix("[::]:")
+                .map(|p| format!("127.0.0.1:{p}"))
+        })
+        .unwrap_or(cfg.listen);
+    let scheme = if cfg.tls.is_some() { "https" } else { "http" };
+    let ca = env_ca.or_else(|| cfg.tls.map(|t| crate::tls::default_ca_for(&t.cert)));
+    (format!("{scheme}://{host_port}"), ca)
+}
+
+fn resolve_key(explicit: Option<String>) -> Result<String, Failure> {
+    if let Some(k) = explicit.filter(|s| !s.trim().is_empty()) {
+        return Ok(k);
+    }
+    if let Ok(k) = std::env::var("CHALDEA_API_KEY")
+        && !k.trim().is_empty()
+    {
+        return Ok(k);
+    }
+    Err("missing Uplink API key; pass --key KEY or set CHALDEA_API_KEY".into())
+}
+
+pub fn print_themes() {
+    let active = resolve_theme(None).name;
+    for t in THEMES {
+        let mark = if t.name == active { " (active)" } else { "" };
+        println!("{:<12}{mark} — {}", t.name, t.desc);
+    }
+}
+
+pub fn run(config_dir: &Path, opts: TopOptions) -> Result<(), Failure> {
+    if opts.list_themes {
+        print_themes();
+        return Ok(());
+    }
+
+    let theme = resolve_theme(opts.theme.as_deref());
+    let caps = resolve_caps(opts.caps.as_deref());
+
+    if opts.demo {
+        let (dcols, drows) = terminal_size();
+        let cols = opts.cols.unwrap_or(dcols);
+        let rows = opts.rows.unwrap_or(drows);
+        let st = demo_state();
+        let ctx = RenderCtx {
+            theme,
+            caps,
+            state: &st,
+            modal: None,
+            toast: None,
+            paused: false,
+            now_s: 100.3,
+        };
+        let frame = render_frame(&ctx, cols, rows)
+            .replace("\x1b[H", "")
+            .replace("\x1b[J", "");
+        println!("{frame}");
+        return Ok(());
+    }
+
+    let (def_url, def_ca) = default_url_and_ca(config_dir);
+    let url = opts.url.unwrap_or(def_url);
+    let ca_cert = opts.ca_cert.or(def_ca);
+    let key = resolve_key(opts.key)?;
+    let client = UplinkClient::new_with_ca(&url, key, ca_cert).map_err(|e| -> Failure { e.into() })?;
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()?;
+
+    if opts.once || !is_tty() {
+        let mut st = ClusterState::default();
+        rt.block_on(async {
+            if let Ok(metrics) = client.get_json("/api/metrics?window=60").await {
+                st.apply_live(&metrics);
+            }
+            if let Ok(cluster) = client.get_json("/api/cluster").await {
+                st.apply_cluster(&cluster);
+            }
+            if let Ok(groups) = client.get_json("/api/groups").await {
+                st.apply_groups(&groups);
+            }
+        });
+        let (dcols, drows) = terminal_size();
+        let cols = opts.cols.unwrap_or(dcols);
+        let rows = opts.rows.unwrap_or(drows);
+        let ctx = RenderCtx {
+            theme,
+            caps,
+            state: &st,
+            modal: None,
+            toast: None,
+            paused: false,
+            now_s: epoch_secs(),
+        };
+        let frame = render_frame(&ctx, cols, rows)
+            .replace("\x1b[H", "")
+            .replace("\x1b[J", "");
+        println!("{frame}");
+        return Ok(());
+    }
+
+    let raw = RawTerminal::enter()?;
+    let (ev_tx, mut ev_rx) = mpsc::channel::<ClientEvent>(128);
+    let (action_tx, mut action_rx) = mpsc::channel::<ActionReq>(16);
+    let (action_res_tx, mut action_res_rx) = mpsc::channel::<ActionResult>(16);
+
+    // Background SSE metrics stream with auto-reconnect.
+    {
+        let c = client.clone();
+        let tx = ev_tx.clone();
+        rt.spawn(async move {
+            loop {
+                match c.stream_metrics(&tx).await {
+                    Ok(()) => {
+                        let _ = tx.send(ClientEvent::Disconnected("stream closed".into())).await;
+                    }
+                    Err(e) => {
+                        let _ = tx.send(ClientEvent::Disconnected(e)).await;
+                    }
+                }
+                tokio::time::sleep(Duration::from_secs(2)).await;
+            }
+        });
+    }
+
+    // Background poller for `/api/groups`, `/api/cluster`, and `/api/operation`.
+    {
+        let c = client.clone();
+        let tx = ev_tx.clone();
+        rt.spawn(async move {
+            let mut ticks = 0u64;
+            loop {
+                if let Ok(groups) = c.get_json("/api/groups").await {
+                    let _ = tx.send(ClientEvent::Groups(groups)).await;
+                }
+                if ticks.is_multiple_of(3)
+                    && let Ok(cluster) = c.get_json("/api/cluster").await
+                {
+                    let _ = tx.send(ClientEvent::Cluster(cluster)).await;
+                }
+                if let Ok(op) = c.get_json("/api/operation").await {
+                    let _ = tx.send(ClientEvent::Operation(op)).await;
+                }
+                if ticks.is_multiple_of(2)
+                    && let Ok(bench) = c.get_json("/api/benchmark").await
+                {
+                    let _ = tx.send(ClientEvent::Benchmark(bench)).await;
+                }
+                ticks += 1;
+                tokio::time::sleep(Duration::from_millis(800)).await;
+            }
+        });
+    }
+
+    // Background executor for user control commands and live log streams.
+    {
+        let c = client.clone();
+        let log_tx = ev_tx.clone();
+        rt.spawn(async move {
+            let mut log_task: Option<tokio::task::JoinHandle<()>> = None;
+            while let Some(req) = action_rx.recv().await {
+                match req {
+                    ActionReq::Start { group } => {
+                        let res = post_control(&c, &format!("/api/groups/{group}/start"), None).await;
+                        let _ = action_res_tx.send(res).await;
+                    }
+                    ActionReq::Switch { to, force } => {
+                        let body = json!({ "to": to, "force": force }).to_string();
+                        let res = post_control(&c, "/api/switch", Some(&body)).await;
+                        let _ = action_res_tx.send(res).await;
+                    }
+                    ActionReq::Stop { group, force } => {
+                        let body = json!({ "force": force }).to_string();
+                        let res = post_control(&c, &format!("/api/groups/{group}/stop"), Some(&body)).await;
+                        let _ = action_res_tx.send(res).await;
+                    }
+                    ActionReq::CancelOperation => {
+                        let res = post_control(&c, "/api/operation/cancel", None).await;
+                        let _ = action_res_tx.send(res).await;
+                    }
+                    ActionReq::RunBenchmark {
+                        group,
+                        profile,
+                        suites,
+                    } => {
+                        let body = match group {
+                            Some(g) => json!({ "group": g, "profile": profile, "suites": suites }),
+                            None => json!({ "profile": profile, "suites": suites }),
+                        }
+                        .to_string();
+                        let res = post_control(&c, "/api/benchmark", Some(&body)).await;
+                        let _ = action_res_tx.send(res).await;
+                    }
+                    ActionReq::CancelBenchmark => {
+                        let res = post_control(&c, "/api/benchmark/cancel", None).await;
+                        let _ = action_res_tx.send(res).await;
+                    }
+                    ActionReq::OpenLogs { group, launch } => {
+                        if let Some(h) = log_task.take() {
+                            h.abort();
+                        }
+                        let c2 = c.clone();
+                        let tx2 = log_tx.clone();
+                        log_task = Some(tokio::spawn(async move {
+                            if let Err(err) = c2.stream_logs(&group, launch.as_deref(), &tx2).await {
+                                let _ = tx2
+                                    .send(ClientEvent::LogLine(format!("(log stream: {err})")))
+                                    .await;
+                                let _ = tx2.send(ClientEvent::LogEnd).await;
+                            }
+                        }));
+                    }
+                    ActionReq::CloseLogs => {
+                        if let Some(h) = log_task.take() {
+                            h.abort();
+                        }
+                    }
+                }
+            }
+        });
+    }
+
+    let mut ui_state = UiLoop {
+        theme,
+        caps,
+        state: ClusterState::default(),
+        modal: None,
+        toast: None,
+        paused: false,
+    };
+
+    loop {
+        while let Ok(ev) = ev_rx.try_recv() {
+            ui_state.apply_event(ev);
+        }
+        while let Ok(res) = action_res_rx.try_recv() {
+            ui_state.apply_action_result(res);
+        }
+        if let Some((_, _, at)) = &ui_state.toast
+            && at.elapsed() >= Duration::from_secs(6)
+        {
+            ui_state.toast = None;
+        }
+
+        let _ = take_resized();
+        let (cols, rows) = terminal_size();
+        let toast_ref = ui_state.toast.as_ref().map(|(m, e, _)| (m.clone(), *e));
+        let ctx = RenderCtx {
+            theme: ui_state.theme,
+            caps: ui_state.caps,
+            state: &ui_state.state,
+            modal: ui_state.modal.as_ref(),
+            toast: toast_ref.as_ref(),
+            paused: ui_state.paused,
+            now_s: epoch_secs(),
+        };
+        let frame = render_frame(&ctx, cols, rows);
+        {
+            let mut out = io::stdout().lock();
+            if out.write_all(frame.as_bytes()).is_err() || out.flush().is_err() {
+                break;
+            }
+        }
+
+        if let Some(key) = raw.poll_key(90)
+            && !ui_state.handle_key(key, &action_tx)
+        {
+            break;
+        }
+    }
+    Ok(())
+}
+
+enum ActionReq {
+    Start { group: String },
+    Switch { to: String, force: bool },
+    Stop { group: String, force: bool },
+    CancelOperation,
+    RunBenchmark {
+        group: Option<String>,
+        profile: String,
+        suites: Vec<String>,
+    },
+    CancelBenchmark,
+    OpenLogs { group: String, launch: Option<String> },
+    CloseLogs,
+}
+
+enum ActionResult {
+    Accepted(String),
+    Busy {
+        action: ConfirmAction,
+        group: String,
+        active: u64,
+        pending: u64,
+    },
+    Error(String),
+}
+
+async fn post_control(client: &UplinkClient, path: &str, body: Option<&str>) -> ActionResult {
+    let resp = match client.request("POST", path, body).await {
+        Ok(r) => r,
+        Err(e) => return ActionResult::Error(e),
+    };
+    let val: Value = serde_json::from_str(&resp.body).unwrap_or(Value::Null);
+    if resp.status == 202 {
+        if path == "/api/benchmark" {
+            let prof = val["benchmark"]["profile"].as_str().unwrap_or("quick");
+            return ActionResult::Accepted(format!("started astrolabe benchmark ({prof})"));
+        }
+        if path == "/api/benchmark/cancel" {
+            return ActionResult::Accepted("cancelling benchmark".into());
+        }
+        let kind = val["operation"]["kind"].as_str().unwrap_or("operation");
+        let group = val["operation"]["group"].as_str().unwrap_or("");
+        let msg = if path.ends_with("/cancel") {
+            format!("cancelling {kind} {group}")
+        } else {
+            format!("started {kind} {group}")
+        };
+        return ActionResult::Accepted(msg);
+    }
+    if resp.status == 409
+        && let Some(busy) = val.get("busy")
+    {
+        let group = busy["group"].as_str().unwrap_or("model").to_owned();
+        let active = busy["active"].as_u64().unwrap_or(0);
+        let pending = busy["pending"].as_u64().unwrap_or(0);
+        let action = if path == "/api/switch" {
+            let to = body
+                .and_then(|b| serde_json::from_str::<Value>(b).ok())
+                .and_then(|v| v["to"].as_str().map(str::to_owned))
+                .unwrap_or_default();
+            ConfirmAction::Switch { to, force: true }
+        } else {
+            ConfirmAction::Stop {
+                group: group.clone(),
+                force: true,
+            }
+        };
+        return ActionResult::Busy {
+            action,
+            group,
+            active,
+            pending,
+        };
+    }
+    let err = val["error"]
+        .as_str()
+        .map(str::to_owned)
+        .unwrap_or_else(|| format!("HTTP {}", resp.status));
+    ActionResult::Error(err)
+}
+
+struct UiLoop {
+    theme: &'static Theme,
+    caps: CapStyle,
+    state: ClusterState,
+    modal: Option<Modal>,
+    toast: Option<(String, bool, Instant)>,
+    paused: bool,
+}
+
+impl UiLoop {
+    fn set_toast(&mut self, msg: impl Into<String>, is_err: bool) {
+        self.toast = Some((msg.into(), is_err, Instant::now()));
+    }
+
+    fn apply_event(&mut self, ev: ClientEvent) {
+        match ev {
+            ClientEvent::Live(val) if !self.paused => self.state.apply_live(&val),
+            ClientEvent::Live(_) => {}
+            ClientEvent::Cluster(val) => self.state.apply_cluster(&val),
+            ClientEvent::Groups(val) => self.state.apply_groups(&val),
+            ClientEvent::Operation(val) => self.state.apply_operation(&val),
+            ClientEvent::Benchmark(val) => self.state.apply_benchmark(&val),
+            ClientEvent::Disconnected(err) => {
+                self.state.connected = false;
+                self.state.connection_error = Some(err);
+            }
+            ClientEvent::LogLine(line) => {
+                if let Some(Modal::Logs { lines, .. }) = &mut self.modal {
+                    if lines.len() >= 1000 {
+                        lines.remove(0);
+                    }
+                    lines.push(line);
+                }
+            }
+            ClientEvent::LogEnd => {
+                if let Some(Modal::Logs { ended, .. }) = &mut self.modal {
+                    *ended = true;
+                }
+            }
+        }
+    }
+
+    fn apply_action_result(&mut self, res: ActionResult) {
+        match res {
+            ActionResult::Accepted(msg) => self.set_toast(msg, false),
+            ActionResult::Busy {
+                action,
+                group,
+                active,
+                pending,
+            } => {
+                self.modal = Some(Modal::Confirm {
+                    action,
+                    title: "ACTIVE REQUESTS".into(),
+                    message: format!(
+                        "{group} has {active} active and {pending} queued request(s). Stopping it will cut them off. Force stop anyway?"
+                    ),
+                    danger: true,
+                });
+            }
+            ActionResult::Error(err) => self.set_toast(err, true),
+        }
+    }
+
+    fn open_logs(&mut self, group: String, launch: Option<String>, tx: &mpsc::Sender<ActionReq>) {
+        let mut initial_lines = Vec::new();
+        if let Some(op) = &self.state.operation
+            && op.group == group
+            && !op.log.is_empty()
+        {
+            initial_lines.extend(op.log.clone());
+            initial_lines.push("─── live launch stream ───".into());
+        }
+        self.modal = Some(Modal::Logs {
+            group: group.clone(),
+            launch: launch.clone(),
+            lines: initial_lines,
+            scroll: 0,
+            follow: true,
+            ended: false,
+        });
+        let _ = tx.try_send(ActionReq::OpenLogs { group, launch });
+    }
+
+    /// Returns `false` when the user quits.
+    fn handle_key(&mut self, key: Key, tx: &mpsc::Sender<ActionReq>) -> bool {
+        if key == Key::CtrlC {
+            return false;
+        }
+        match self.modal.take() {
+            Some(Modal::Models { mut selected }) => {
+                let len = self.state.saved_groups.len();
+                match key {
+                    Key::Esc | Key::Char('q') | Key::Char('m') => return true,
+                    Key::Up | Key::Char('k') => {
+                        if len > 0 {
+                            selected = selected.saturating_sub(1);
+                        }
+                        self.modal = Some(Modal::Models { selected });
+                    }
+                    Key::Down | Key::Char('j') => {
+                        if len > 0 {
+                            selected = (selected + 1).min(len - 1);
+                        }
+                        self.modal = Some(Modal::Models { selected });
+                    }
+                    Key::Enter => {
+                        if let Some(target) = self.state.saved_groups.get(selected).cloned() {
+                            if target.state == "running" {
+                                self.set_toast(format!("{} is already running", target.name), false);
+                            } else {
+                                let running_others: Vec<String> = self
+                                    .state
+                                    .saved_groups
+                                    .iter()
+                                    .filter(|g| {
+                                        g.state == "running"
+                                            && g.name != target.name
+                                            && (target.nodes.is_empty()
+                                                || g.nodes.is_empty()
+                                                || g.nodes.iter().any(|n| target.nodes.contains(n)))
+                                    })
+                                    .map(|g| g.name.clone())
+                                    .collect();
+                                if running_others.is_empty() {
+                                    let _ = tx.try_send(ActionReq::Start { group: target.name });
+                                } else {
+                                    self.modal = Some(Modal::Confirm {
+                                        action: ConfirmAction::Switch {
+                                            to: target.name.clone(),
+                                            force: false,
+                                        },
+                                        title: "SWITCH MODEL".into(),
+                                        message: format!(
+                                            "Stop {} and start {}?",
+                                            running_others.join(", "),
+                                            target.name
+                                        ),
+                                        danger: false,
+                                    });
+                                }
+                            }
+                        }
+                    }
+                    Key::Char('s') | Key::Char('S') => {
+                        if let Some(target) = self.state.saved_groups.get(selected).cloned() {
+                            if target.state != "running" {
+                                self.set_toast(format!("{} is not running", target.name), true);
+                            } else {
+                                let _ = tx.try_send(ActionReq::Stop {
+                                    group: target.name,
+                                    force: false,
+                                });
+                            }
+                        }
+                    }
+                    Key::Char('l') | Key::Char('L') => {
+                        if let Some(target) = self.state.saved_groups.get(selected).cloned() {
+                            let launch = target.launch.map(|l| l.id);
+                            self.open_logs(target.name, launch, tx);
+                        }
+                    }
+                    _ => self.modal = Some(Modal::Models { selected }),
+                }
+                true
+            }
+            Some(Modal::Benchmark { mut scroll }) => {
+                let bench_group = self.state.featured_group().map(|(n, _)| n.to_owned());
+                match key {
+                    Key::Esc | Key::Char('q') | Key::Char('b') | Key::Char('B') => return true,
+                    Key::Char('1') => {
+                        let _ = tx.try_send(ActionReq::RunBenchmark {
+                            group: bench_group,
+                            profile: "quick".into(),
+                            suites: vec!["smoke".into()],
+                        });
+                    }
+                    Key::Char('2') => {
+                        let _ = tx.try_send(ActionReq::RunBenchmark {
+                            group: bench_group,
+                            profile: "quick".into(),
+                            suites: vec!["all".into()],
+                        });
+                    }
+                    Key::Char('3') => {
+                        let _ = tx.try_send(ActionReq::RunBenchmark {
+                            group: bench_group,
+                            profile: "c1".into(),
+                            suites: vec!["decode".into()],
+                        });
+                    }
+                    Key::Char('4') => {
+                        let _ = tx.try_send(ActionReq::RunBenchmark {
+                            group: bench_group,
+                            profile: "standard".into(),
+                            suites: vec!["all".into()],
+                        });
+                    }
+                    Key::Char('x') | Key::Char('X') => {
+                        let _ = tx.try_send(ActionReq::CancelBenchmark);
+                    }
+                    Key::Up | Key::Char('k') => scroll = scroll.saturating_sub(1),
+                    Key::Down | Key::Char('j') => scroll = scroll.saturating_add(1),
+                    Key::PageUp => scroll = scroll.saturating_sub(10),
+                    Key::PageDown => scroll = scroll.saturating_add(10),
+                    _ => {}
+                }
+                self.modal = Some(Modal::Benchmark { scroll });
+                true
+            }
+            Some(Modal::Confirm {
+                action,
+                title,
+                message,
+                danger,
+            }) => {
+                match key {
+                    Key::Char('y') | Key::Char('Y') | Key::Enter => match action {
+                        ConfirmAction::Switch { to, force } => {
+                            let _ = tx.try_send(ActionReq::Switch { to, force });
+                        }
+                        ConfirmAction::Stop { group, force } => {
+                            let _ = tx.try_send(ActionReq::Stop { group, force });
+                        }
+                    },
+                    Key::Char('n') | Key::Char('N') | Key::Esc => {}
+                    _ => {
+                        self.modal = Some(Modal::Confirm {
+                            action,
+                            title,
+                            message,
+                            danger,
+                        });
+                    }
+                }
+                true
+            }
+            Some(Modal::Logs {
+                group,
+                launch,
+                lines,
+                mut scroll,
+                mut follow,
+                ended,
+            }) => {
+                match key {
+                    Key::Esc | Key::Char('q') | Key::Char('l') => {
+                        let _ = tx.try_send(ActionReq::CloseLogs);
+                        return true;
+                    }
+                    Key::Up | Key::Char('k') => {
+                        follow = false;
+                        scroll = scroll.saturating_sub(1);
+                    }
+                    Key::Down | Key::Char('j') => {
+                        follow = false;
+                        scroll = scroll.saturating_add(1).min(lines.len());
+                    }
+                    Key::PageUp => {
+                        follow = false;
+                        scroll = scroll.saturating_sub(10);
+                    }
+                    Key::PageDown => {
+                        follow = false;
+                        scroll = scroll.saturating_add(10).min(lines.len());
+                    }
+                    Key::Char('f') | Key::Char('F') => {
+                        follow = !follow;
+                    }
+                    _ => {}
+                }
+                self.modal = Some(Modal::Logs {
+                    group,
+                    launch,
+                    lines,
+                    scroll,
+                    follow,
+                    ended,
+                });
+                true
+            }
+            None => match key {
+                Key::Char('q') | Key::Char('Q') | Key::Esc => false,
+                Key::Tab | Key::Char(']') => {
+                    self.state.select_next_group();
+                    true
+                }
+                Key::Char('[') => {
+                    self.state.select_prev_group();
+                    true
+                }
+                Key::Char(' ') | Key::Char('p') | Key::Char('P') => {
+                    self.paused = !self.paused;
+                    true
+                }
+                Key::Char('t') | Key::Char('T') => {
+                    let nxt = next_theme_name(self.theme.name);
+                    if let Some(t) = find_theme(nxt) {
+                        self.theme = t;
+                        persist_prefs(t.name, self.caps);
+                    }
+                    true
+                }
+                Key::Char('c') | Key::Char('C') => {
+                    self.caps = match self.caps {
+                        CapStyle::Round => CapStyle::Block,
+                        CapStyle::Block => CapStyle::Round,
+                    };
+                    persist_prefs(self.theme.name, self.caps);
+                    true
+                }
+                Key::Char('r') | Key::Char('R') => {
+                    self.state.reset_history();
+                    true
+                }
+                Key::Char('m') | Key::Char('M') => {
+                    let selected = self
+                        .state
+                        .saved_groups
+                        .iter()
+                        .position(|g| g.state == "running")
+                        .unwrap_or(0);
+                    self.modal = Some(Modal::Models { selected });
+                    true
+                }
+                Key::Char('b') | Key::Char('B') => {
+                    self.modal = Some(Modal::Benchmark { scroll: 0 });
+                    true
+                }
+                Key::Char('x') | Key::Char('X') => {
+                    if self
+                        .state
+                        .operation
+                        .as_ref()
+                        .is_some_and(|op| op.state == "running")
+                    {
+                        let _ = tx.try_send(ActionReq::CancelOperation);
+                    } else {
+                        self.set_toast("no operation is currently running", true);
+                    }
+                    true
+                }
+                Key::Char('l') | Key::Char('L') => {
+                    if let Some((name, grp)) = self.state.featured_group() {
+                        let group = name.to_owned();
+                        let launch = Some(grp.launch.clone());
+                        self.open_logs(group, launch, tx);
+                    } else if let Some(op) = self.state.operation.clone() {
+                        self.open_logs(op.group, op.launch, tx);
+                    } else {
+                        self.set_toast("no running group or recent operation to view logs", true);
+                    }
+                    true
+                }
+                _ => true,
+            },
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::Config;
+    use crate::flare::Flare;
+    use crate::keys::Keys;
+    use std::path::PathBuf;
+    use std::sync::Arc;
+
+    #[test]
+    fn decodes_arrow_and_control_keys() {
+        use super::term::decode_key;
+        assert_eq!(decode_key(b"\x1b[A"), Some(Key::Up));
+        assert_eq!(decode_key(b"\x1b[B"), Some(Key::Down));
+        assert_eq!(decode_key(b"\x1b[5~"), Some(Key::PageUp));
+        assert_eq!(decode_key(b"\x1b[6~"), Some(Key::PageDown));
+        assert_eq!(decode_key(b"\x1b"), Some(Key::Esc));
+        assert_eq!(decode_key(b"\r"), Some(Key::Enter));
+        assert_eq!(decode_key(b"\x03"), Some(Key::CtrlC));
+        assert_eq!(decode_key(b"m"), Some(Key::Char('m')));
+    }
+
+    fn strip_ansi(s: &str) -> String {
+        let mut out = String::with_capacity(s.len());
+        let bytes = s.as_bytes();
+        let mut i = 0;
+        while i < bytes.len() {
+            if bytes[i] == 0x1b && i + 1 < bytes.len() && bytes[i + 1] == b'[' {
+                i += 2;
+                while i < bytes.len() && !bytes[i].is_ascii_alphabetic() {
+                    i += 1;
+                }
+                if i < bytes.len() {
+                    i += 1;
+                }
+            } else if let Some(ch) = s[i..].chars().next() {
+                out.push(ch);
+                i += ch.len_utf8();
+            } else {
+                break;
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn renders_demo_and_modals_to_exact_dimensions() {
+        let st = demo_state();
+        let theme = find_theme("obsidian").unwrap();
+        let modals: Vec<Option<Modal>> = vec![
+            None,
+            Some(Modal::Models { selected: 2 }),
+            Some(Modal::Benchmark { scroll: 0 }),
+            Some(Modal::Confirm {
+                action: ConfirmAction::Switch {
+                    to: "mimo26f".into(),
+                    force: true,
+                },
+                title: "ACTIVE REQUESTS".into(),
+                message: "glm53f has 2 active requests. Force stop?".into(),
+                danger: true,
+            }),
+            Some(Modal::Logs {
+                group: "glm53f".into(),
+                launch: Some("glm53f-20261203T220000Z-6014".into()),
+                lines: vec!["[rank 0 spark-0] [    OK    ] Start server.".into()],
+                scroll: 0,
+                follow: true,
+                ended: false,
+            }),
+        ];
+        for modal in &modals {
+            let ctx = RenderCtx {
+                theme,
+                caps: CapStyle::Round,
+                state: &st,
+                modal: modal.as_ref(),
+                toast: None,
+                paused: false,
+                now_s: 100.3,
+            };
+            let frame = render_frame(&ctx, 140, 32);
+            let stripped = frame.replace("\x1b[H", "").replace("\x1b[J", "");
+            let lines: Vec<&str> = stripped.lines().collect();
+            assert_eq!(lines.len(), 32);
+            for ln in &lines {
+                assert_eq!(ui::visible_len(ln), 140);
+            }
+            let plain = strip_ansi(&stripped);
+            if modal.is_none() {
+                assert!(plain.contains("CHALDEA"));
+                assert!(plain.contains("spark-0"));
+                assert!(plain.contains("spark-1"));
+                assert!(plain.contains("GLM-5.3-Flash"));
+                assert!(plain.contains("31.6/s"));
+                assert!(plain.contains("min free"));
+                assert!(plain.contains("RDMA"));
+                assert!(plain.contains("NET"));
+                assert!(plain.contains("DISK"));
+                // Non-Engram model does not display the Engram row.
+                assert!(!plain.contains("ENGR"));
+            }
+        }
+
+        // Dynamic Engram + KV-codec telemetry lights up automatically when present.
+        let mut eg_st = demo_state();
+        if let Some(grp) = eg_st.groups.get_mut("glm53f")
+            && let Some(detail) = grp.detail.as_mut()
+        {
+            detail.engram = Some(crate::prom::EngramDetail {
+                storage: "disk".into(),
+                resident_scales: true,
+                gathers_total: 1200,
+                gathers_per_sec: 42.0,
+                avg_gather_ms: Some(1.21),
+                row_cache_resident_rows: 85_000,
+                row_cache_capacity_rows: 100_000,
+                row_cache_bytes: 1 << 30,
+                resident_scale_bytes: 3 << 30,
+                row_cache_hit_rate: Some(0.723),
+                row_cache_live_hit_rate: Some(0.745),
+                disk_read_iops: 110.0,
+                disk_read_bps: 180.0 * 1024.0 * 1024.0,
+                disk_wait_ms: Some(0.82),
+                prefetch_rows_loaded_total: 500,
+                prefetch_rows_per_sec: 64.0,
+                ..crate::prom::EngramDetail::default()
+            });
+            detail.kv_codec = Some(crate::prom::KvCodecDetail {
+                placement: "gpu".into(),
+                original_bytes: 2_500_000_000,
+                stored_bytes: 1_000_000_000,
+                compression_ratio: Some(2.5),
+                ..crate::prom::KvCodecDetail::default()
+            });
+        }
+        let ctx = RenderCtx {
+            theme,
+            caps: CapStyle::Round,
+            state: &eg_st,
+            modal: None,
+            toast: None,
+            paused: false,
+            now_s: 100.3,
+        };
+        let frame = render_frame(&ctx, 140, 34);
+        let stripped = frame.replace("\x1b[H", "").replace("\x1b[J", "");
+        let plain = strip_ansi(&stripped);
+        assert!(plain.contains("ENGR"));
+        assert!(plain.contains("DISK+SCALES"));
+        assert!(plain.contains("74.5%"));
+        assert!(plain.contains("1.21ms/g"));
+        assert!(plain.contains("rANS 2.50x"));
+    }
+
+    #[tokio::test]
+    async fn uplink_client_reads_live_api_and_streams_sse() {
+        let dir = std::env::temp_dir().join(format!("chaldea-top-client-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut keys = Keys::open(&dir).unwrap();
+        let secret = keys.create("top").unwrap();
+        let flare = Flare::cli(
+            PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fake-flare")),
+            Some("sparks".into()),
+            Vec::new(),
+        );
+        let app = Arc::new(crate::api::App::new(
+            Config::default(),
+            flare,
+            Arc::new(crate::metrics::tests::recorded()),
+            keys,
+            Some("flare fake".into()),
+            dir.join("state"),
+        ));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, crate::api::router(app)).await;
+        });
+
+        let client = UplinkClient::new(&format!("http://{addr}"), secret).unwrap();
+        let mut st = ClusterState::default();
+        st.apply_live(&client.get_json("/api/metrics?window=60").await.unwrap());
+        st.apply_cluster(&client.get_json("/api/cluster").await.unwrap());
+        st.apply_groups(&client.get_json("/api/groups").await.unwrap());
+        assert_eq!(st.cluster, "sparks");
+        assert_eq!(st.nodes.len(), 2);
+        assert_eq!(st.saved_groups.len(), 3);
+        assert_eq!(st.nodes[0].disk_free, Some(1_395_673_260_032));
+
+        // Verify live SSE stream delivers the initial `sample` event.
+        let (tx, mut rx) = mpsc::channel(8);
+        let sse_client = client.clone();
+        let sse_task = tokio::spawn(async move {
+            let _ = sse_client.stream_metrics(&tx).await;
+        });
+        let ev = tokio::time::timeout(Duration::from_secs(3), rx.recv())
+            .await
+            .expect("SSE event within timeout")
+            .expect("channel open");
+        assert!(matches!(ev, ClientEvent::Live(v) if v["cluster"] == "sparks"));
+
+        sse_task.abort();
+        server.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

@@ -1,10 +1,10 @@
 placement of glm53f (gb10, 2 hosts):
-rank 0 on spark-ky00: gpu 0 NVIDIA GB10 (cached)
-rank 1 on spark-ky01: gpu 0 NVIDIA GB10 (not cached)
-spark-ky00: using installed flare /home/kyo/.local/lib/flare-agent/flare
-spark-ky01: using installed flare /home/kyo/.local/lib/flare-agent/flare
-group glm53f-20261119T035303Z-f95d: 2 ranks, rendezvous 10.0.100.10:29800
-  rank 0 on spark-ky00: gpu 0 NVIDIA GB10
-  rank 1 on spark-ky01: gpu 0 NVIDIA GB10
-group glm53f-20261119T035303Z-f95d started; once loaded, rank zero on spark-ky00 serves http://spark-ky00:7777
+rank 0 on spark-0: gpu 0 NVIDIA GB10 (cached)
+rank 1 on spark-1: gpu 0 NVIDIA GB10 (not cached)
+spark-0: using installed flare /home/operator/.local/lib/flare-agent/flare
+spark-1: using installed flare /home/operator/.local/lib/flare-agent/flare
+group glm53f-20261119T035303Z-f95d: 2 ranks, rendezvous 198.51.100.10:29800
+  rank 0 on spark-0: gpu 0 NVIDIA GB10
+  rank 1 on spark-1: gpu 0 NVIDIA GB10
+group glm53f-20261119T035303Z-f95d started; once loaded, rank zero on spark-0 serves http://spark-0:7777
 `flare orbit attach glm53f` follows its output; `flare orbit stop glm53f` stops it

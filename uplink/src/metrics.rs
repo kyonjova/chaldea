@@ -7,6 +7,7 @@
 //! is draft positions per progressing request round, both over the same window.
 
 use std::collections::{BTreeMap, VecDeque};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -15,7 +16,13 @@ use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
 use tokio::sync::broadcast;
 
+use crate::comfy::ComfyState;
+use crate::config::OrbitBackend;
 use crate::flare::{Counters, Flare, Sample, SampleGroup, last_line};
+use crate::nvml::{GpuProcess, NvmlGpuExtra, NvmlReader};
+use crate::prom::FlareDetail;
+use crate::services::ServiceStatus;
+use crate::sys::{HostReader, HostSample, hostname_short};
 
 /// Points kept per group and per node: one hour at one sample per second.
 pub const HISTORY_POINTS: usize = 3600;
@@ -83,6 +90,8 @@ struct GroupHistory {
     window: VecDeque<(u64, Counters)>,
     points: VecDeque<GroupPoint>,
     peaks: Peaks,
+    /// Enriched telemetry scraped directly from rank zero's `/v1/models` and `/metrics`.
+    detail: Option<FlareDetail>,
 }
 
 #[derive(Clone, Debug, Serialize, PartialEq)]
@@ -100,6 +109,28 @@ pub struct GpuReading {
     pub launch: Option<String>,
     /// That group's name.
     pub group: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub power_w: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub power_limit_w: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sm_max_mhz: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mem_clk_mhz: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mem_max_mhz: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pstate: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fan_pct: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pcie_tx_kbs: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pcie_rx_kbs: Option<u32>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub throttle: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub procs: Vec<GpuProcess>,
 }
 
 /// A node at one sample.
@@ -125,6 +156,17 @@ struct NodeHistory {
     points: VecDeque<NodePoint>,
 }
 
+/// A serving group that stopped running (used to detect unexpected exits / OOM kills).
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+pub struct GroupExit {
+    pub group: String,
+    pub launch: String,
+    pub model: Option<String>,
+    pub exit: Option<i32>,
+    /// Controller clock when the exit was observed, Unix milliseconds.
+    pub at: u64,
+}
+
 #[derive(Default)]
 struct Inner {
     cluster: String,
@@ -138,6 +180,17 @@ struct Inner {
     nodes: BTreeMap<String, NodeHistory>,
     /// Every launch the latest sample lists, running or retained after its exit.
     launches: BTreeMap<String, Launch>,
+    /// Per-node extra telemetry (local host/NVML on controller, optional SSH on peer nodes).
+    node_extras: BTreeMap<String, (HostSample, Vec<NvmlGpuExtra>)>,
+    /// Most recent unexpected exit of a serving group.
+    last_crash: Option<GroupExit>,
+    /// Latest ComfyUI state when `[comfy]` is configured.
+    comfy: Option<ComfyState>,
+    /// Latest live statuses of all registered auxiliary services (`[[service]]` + `services.json`).
+    services: Vec<ServiceStatus>,
+    /// Rank-zero HTTP URL hints recorded for ephemeral `launch_custom` groups so `prom.rs`,
+    /// `bench.rs`, and `/ping` can reach them even when not saved in `orbit.toml`.
+    url_hints: BTreeMap<String, String>,
 }
 
 /// One launch as the latest sample shows it.
@@ -155,6 +208,7 @@ pub struct Launch {
 pub struct Store {
     inner: Mutex<Inner>,
     ticks: broadcast::Sender<Arc<String>>,
+    exits: broadcast::Sender<GroupExit>,
 }
 
 fn push<T>(points: &mut VecDeque<T>, point: T) {
@@ -176,6 +230,7 @@ impl GroupHistory {
             window: VecDeque::new(),
             points: VecDeque::new(),
             peaks: Peaks::default(),
+            detail: None,
         }
     }
 
@@ -250,13 +305,41 @@ impl GroupHistory {
             "ranks": self.ranks,
             "latest": self.points.back(),
             "peaks": self.peaks,
+            "detail": self.detail,
         })
     }
 }
 
+fn matches_local_host(node_name: &str, local_name: &str) -> bool {
+    let left = node_name.split('.').next().unwrap_or(node_name);
+    let right = local_name.split('.').next().unwrap_or(local_name);
+    !left.is_empty() && left.eq_ignore_ascii_case(right)
+}
+
 impl NodeHistory {
-    fn live(&self) -> Value {
+    fn live(&self, host: Option<&HostSample>, nvml: &[NvmlGpuExtra]) -> Value {
         let latest = self.points.back();
+        let gpus: Vec<GpuReading> = self
+            .gpus
+            .iter()
+            .map(|gpu| {
+                let mut enriched = gpu.clone();
+                if let Some(extra) = nvml.iter().find(|e| e.index == gpu.index) {
+                    enriched.power_w = extra.power_w;
+                    enriched.power_limit_w = extra.power_limit_w;
+                    enriched.sm_max_mhz = extra.sm_max_mhz;
+                    enriched.mem_clk_mhz = extra.mem_clk_mhz;
+                    enriched.mem_max_mhz = extra.mem_max_mhz;
+                    enriched.pstate = extra.pstate.clone();
+                    enriched.fan_pct = extra.fan_pct;
+                    enriched.pcie_tx_kbs = extra.pcie_tx_kbs;
+                    enriched.pcie_rx_kbs = extra.pcie_rx_kbs;
+                    enriched.throttle = extra.throttle.clone();
+                    enriched.procs = extra.procs.clone();
+                }
+                enriched
+            })
+            .collect();
         json!({
             "reachable": self.reachable,
             "error": self.error,
@@ -265,7 +348,8 @@ impl NodeHistory {
             "memory_free": latest.map(|point| point.memory_free),
             "utilization": latest.and_then(|point| point.utilization),
             "temperature": latest.and_then(|point| point.temperature),
-            "gpus": self.gpus,
+            "host": host,
+            "gpus": gpus,
         })
     }
 }
@@ -316,10 +400,12 @@ fn node_series(points: &VecDeque<NodePoint>, since: u64) -> Value {
 }
 
 impl Inner {
-    fn ingest(&mut self, sample: &Sample) {
+    fn ingest(&mut self, sample: &Sample, from_stream: bool) -> Vec<GroupExit> {
         self.cluster.clone_from(&sample.cluster);
         self.at = sample.at;
-        self.received = Some(Instant::now());
+        if from_stream {
+            self.received = Some(Instant::now());
+        }
         self.samples += 1;
 
         // The running launch of every group name, with its ranks and rank zero's entry.
@@ -350,13 +436,22 @@ impl Inner {
                 .iter()
                 .any(|node| node.name == name && node.reachable)
         };
+        let mut stopped_serving: Vec<(String, String, Option<String>)> = Vec::new();
         for (name, history) in &mut self.groups {
             if !running.contains_key(name.as_str())
                 && history.ranks.iter().all(|rank| answered(&rank.node))
             {
+                if history.running && history.serving {
+                    stopped_serving.push((
+                        name.clone(),
+                        history.launch.clone(),
+                        history.model.clone(),
+                    ));
+                }
                 history.running = false;
                 history.serving = false;
                 history.ranks.clear();
+                history.detail = None;
             }
         }
         let complete = sample.nodes.iter().all(|node| node.reachable);
@@ -370,6 +465,7 @@ impl Inner {
                 history.launch.clone_from(&any.id);
                 history.window.clear();
                 history.peaks = Peaks::default();
+                history.detail = None;
             }
             ranks.sort_by_key(|rank| rank.rank);
             history.running = true;
@@ -449,6 +545,17 @@ impl Inner {
                         .as_deref()
                         .and_then(|launch| names.get(launch))
                         .map(|name| (*name).to_owned()),
+                    power_w: None,
+                    power_limit_w: None,
+                    sm_max_mhz: None,
+                    mem_clk_mhz: None,
+                    mem_max_mhz: None,
+                    pstate: None,
+                    fan_pct: None,
+                    pcie_tx_kbs: None,
+                    pcie_rx_kbs: None,
+                    throttle: Vec::new(),
+                    procs: Vec::new(),
                 })
                 .collect();
             if node.gpus.is_empty() {
@@ -481,6 +588,19 @@ impl Inner {
                 },
             );
         }
+        stopped_serving
+            .into_iter()
+            .map(|(group, launch, model)| {
+                let exit = self.launches.get(&launch).and_then(|l| l.exit);
+                GroupExit {
+                    group,
+                    launch,
+                    model,
+                    exit,
+                    at: sample.at,
+                }
+            })
+            .collect()
     }
 
     fn stream(&self) -> Value {
@@ -493,15 +613,38 @@ impl Inner {
         })
     }
 
+    fn node_live(&self, name: &str, node: &NodeHistory) -> Value {
+        let extra = self
+            .node_extras
+            .get(name)
+            .or_else(|| {
+                self.node_extras
+                    .iter()
+                    .find(|(k, _)| matches_local_host(name, k))
+                    .map(|(_, v)| v)
+            });
+        match extra {
+            Some((host, nvml)) => node.live(Some(host), nvml),
+            None => node.live(None, &[]),
+        }
+    }
+
     fn live(&self) -> Value {
-        json!({
+        let mut obj = json!({
             "cluster": self.cluster,
             "at": self.at,
             "groups": self.groups.iter().map(|(name, group)| (name.clone(), group.live()))
                 .collect::<serde_json::Map<_, _>>(),
-            "nodes": self.nodes.iter().map(|(name, node)| (name.clone(), node.live()))
+            "nodes": self.nodes.iter().map(|(name, node)| (name.clone(), self.node_live(name, node)))
                 .collect::<serde_json::Map<_, _>>(),
-        })
+        });
+        if let Some(comfy) = &self.comfy {
+            obj["comfy"] = json!(comfy);
+        }
+        if !self.services.is_empty() {
+            obj["services"] = json!(self.services);
+        }
+        obj
     }
 }
 
@@ -510,18 +653,56 @@ impl Store {
         Self {
             inner: Mutex::new(Inner::default()),
             ticks: broadcast::channel(16).0,
+            exits: broadcast::channel(16).0,
         }
     }
 
-    /// Record one sample and publish the live view to the stream's subscribers.
+    /// Record one sample from the `--watch` stream and publish the live view to subscribers.
     pub fn ingest(&self, sample: &Sample) {
-        let live = {
+        self.ingest_with_source(sample, true);
+    }
+
+    /// Record one sample from a one-shot fallback poll without marking the `--watch` stream alive.
+    pub fn ingest_fallback(&self, sample: &Sample) {
+        self.ingest_with_source(sample, false);
+    }
+
+    fn ingest_with_source(&self, sample: &Sample, from_stream: bool) {
+        let (live, exits) = {
             let mut inner = self.inner.lock().unwrap();
-            inner.ingest(sample);
-            inner.live()
+            let exits = inner.ingest(sample, from_stream);
+            (inner.live(), exits)
         };
         // Nobody listening is not an error.
         let _ = self.ticks.send(Arc::new(live.to_string()));
+        for ev in exits {
+            let _ = self.exits.send(ev);
+        }
+    }
+
+    /// Subscribe to serving-group stop transitions (for unexpected-exit detection).
+    pub fn subscribe_exits(&self) -> broadcast::Receiver<GroupExit> {
+        self.exits.subscribe()
+    }
+
+    pub fn record_crash(&self, event: GroupExit) {
+        self.inner.lock().unwrap().last_crash = Some(event);
+    }
+
+    pub fn last_crash(&self) -> Option<GroupExit> {
+        self.inner.lock().unwrap().last_crash.clone()
+    }
+
+    pub fn set_comfy(&self, state: ComfyState) {
+        self.inner.lock().unwrap().comfy = Some(state);
+    }
+
+    pub fn comfy(&self) -> Option<ComfyState> {
+        self.inner.lock().unwrap().comfy.clone()
+    }
+
+    pub fn set_services(&self, list: Vec<ServiceStatus>) {
+        self.inner.lock().unwrap().services = list;
     }
 
     /// The live view as JSON text, once per ingested sample.
@@ -554,7 +735,7 @@ impl Store {
         }
         let mut nodes = serde_json::Map::new();
         for (name, history) in &inner.nodes {
-            let mut value = history.live();
+            let mut value = inner.node_live(name, history);
             value["series"] = node_series(&history.points, since);
             nodes.insert(name.clone(), value);
         }
@@ -599,6 +780,61 @@ impl Store {
         inner
             .received
             .is_some_and(|received| received.elapsed() < STALE)
+    }
+
+    /// `(group_name, launch_id)` for every group currently running and serving.
+    pub fn serving_launches(&self) -> Vec<(String, String)> {
+        let inner = self.inner.lock().unwrap();
+        inner
+            .groups
+            .iter()
+            .filter(|(_, group)| group.running && group.serving)
+            .map(|(name, group)| (name.clone(), group.launch.clone()))
+            .collect()
+    }
+
+    /// Attach enriched Flare Prometheus telemetry to `name` when `launch` is still active.
+    pub fn set_group_detail(&self, name: &str, launch: &str, detail: FlareDetail) {
+        let mut inner = self.inner.lock().unwrap();
+        if let Some(group) = inner
+            .groups
+            .get_mut(name)
+            .filter(|group| group.running && group.launch == launch)
+        {
+            group.detail = Some(detail);
+        }
+    }
+
+    /// Names of all cluster nodes currently known from the metrics stream.
+    pub fn node_names(&self) -> Vec<String> {
+        self.inner.lock().unwrap().nodes.keys().cloned().collect()
+    }
+
+    pub fn set_group_url_hint(&self, group: String, url: String) {
+        self.inner.lock().unwrap().url_hints.insert(group, url);
+    }
+
+    pub fn group_url_hint(&self, group: &str) -> Option<String> {
+        self.inner.lock().unwrap().url_hints.get(group).cloned()
+    }
+
+    pub fn all_url_hints(&self) -> BTreeMap<String, String> {
+        self.inner.lock().unwrap().url_hints.clone()
+    }
+
+    /// Record host and extra NVML telemetry for `node_name` (used by both the local controller
+    /// sampler and optional SSH peer-node probes).
+    pub fn set_node_telemetry(
+        &self,
+        node_name: String,
+        host: HostSample,
+        nvml: Vec<NvmlGpuExtra>,
+    ) {
+        self.inner
+            .lock()
+            .unwrap()
+            .node_extras
+            .insert(node_name, (host, nvml));
     }
 
     fn stopped(&self, reason: String) {
@@ -655,13 +891,60 @@ async fn watch_once(flare: &Flare, store: &Store) -> (u64, String) {
     )
 }
 
-/// Keep a `flare orbit metrics --watch` child running for the life of the server, restarting
-/// it with a growing delay while it fails to deliver samples.
+/// Sample local host (`/proc`, `/sys/class/hwmon`) and NVML GPU telemetry once per second on
+/// a dedicated thread so raw NVML handles stay thread-local and file I/O stays off Tokio.
+pub fn spawn_local_sampler(store: Arc<Store>, stop: Arc<AtomicBool>) -> std::thread::JoinHandle<()> {
+    std::thread::spawn(move || {
+        let host_name = hostname_short();
+        let mut host_reader = HostReader::new();
+        let nvml_reader = NvmlReader::new();
+        while !stop.load(Ordering::Relaxed) {
+            let host = host_reader.sample();
+            let nvml = nvml_reader.sample();
+            store.set_node_telemetry(host_name.clone(), host, nvml);
+            for _ in 0..10 {
+                if stop.load(Ordering::Relaxed) {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+        }
+    })
+}
+
+/// Keep live metrics flowing for the life of the server, either from `flare orbit metrics --watch`
+/// or directly over the native encrypted Orbit wire protocol (`orbit_backend = "wire"` or `"auto"`
+/// fallback when stock upstream `flare` has no `metrics --watch` subcommand).
 pub async fn supervise(flare: Flare, store: Arc<Store>) {
     let mut delay = Duration::from_secs(1);
     loop {
-        let (delivered, reason) = watch_once(&flare, &store).await;
-        let reason = format!("flare orbit metrics --watch {reason}");
+        let (delivered, reason) = match flare.backend {
+            OrbitBackend::Wire => match &flare.wire {
+                Some(wire) => {
+                    let (n, why) = wire.watch_once(&store).await;
+                    (n, format!("orbit wire metrics {why}"))
+                }
+                None => (0, "orbit wire backend is not configured".to_owned()),
+            },
+            OrbitBackend::Cli => {
+                let (n, why) = watch_once(&flare, &store).await;
+                (n, format!("flare orbit metrics --watch {why}"))
+            }
+            OrbitBackend::Auto => {
+                let (n, why) = watch_once(&flare, &store).await;
+                if n == 0
+                    && let Some(wire) = flare.wire.as_ref().filter(|w| w.is_available())
+                {
+                    eprintln!(
+                        "uplink: flare orbit metrics --watch {why}; switching to native Orbit wire protocol"
+                    );
+                    let (wn, wwhy) = wire.watch_once(&store).await;
+                    (wn, format!("orbit wire metrics {wwhy}"))
+                } else {
+                    (n, format!("flare orbit metrics --watch {why}"))
+                }
+            }
+        };
         eprintln!("uplink: {reason}; restarting in {delay:?}");
         store.stopped(reason);
         tokio::time::sleep(delay).await;
@@ -696,7 +979,7 @@ pub(crate) mod tests {
         assert_eq!(group["serving"], true);
         assert_eq!(
             group["ranks"],
-            json!([{"node": "spark-ky00", "rank": 0}, {"node": "spark-ky01", "rank": 1}])
+            json!([{"node": "spark-0", "rank": 0}, {"node": "spark-1", "rank": 1}])
         );
         let series = &group["series"];
         assert_eq!(series["at"].as_array().unwrap().len(), 15);
@@ -749,7 +1032,7 @@ pub(crate) mod tests {
     fn a_gb10_node_reports_host_memory_and_its_gpu_readings() {
         let store = recorded();
         let live = store.live();
-        let node = &live["nodes"]["spark-ky00"];
+        let node = &live["nodes"]["spark-0"];
         assert_eq!(node["reachable"], true);
         assert_eq!(node["memory_kind"], "unified");
         assert_eq!(node["memory_total"], 130_661_068_800u64);
@@ -762,7 +1045,7 @@ pub(crate) mod tests {
         let history = store.history(5, None);
         // Five seconds back from the last sample, inclusive: six points.
         assert_eq!(
-            history["nodes"]["spark-ky01"]["series"]["at"]
+            history["nodes"]["spark-1"]["series"]["at"]
                 .as_array()
                 .unwrap()
                 .len(),
@@ -800,7 +1083,7 @@ pub(crate) mod tests {
                 .unwrap()
                 > 0.0
         );
-        assert_eq!(live["nodes"]["spark-ky00"]["gpus"][0]["group"], Value::Null);
+        assert_eq!(live["nodes"]["spark-0"]["gpus"][0]["group"], Value::Null);
 
         // It starts again under a new launch identifier and is still loading.
         let mut loading = last.clone();
@@ -862,9 +1145,9 @@ pub(crate) mod tests {
         assert_eq!(stopped["serving"], false);
         assert_eq!(stopped["ranks"], json!([]));
         let live = store.live();
-        assert_eq!(live["nodes"]["spark-ky00"]["gpus"][0]["group"], Value::Null);
+        assert_eq!(live["nodes"]["spark-0"]["gpus"][0]["group"], Value::Null);
         // The whole of the stopped model's memory is free again in the first sample.
-        assert!(live["nodes"]["spark-ky00"]["memory_free"].as_u64().unwrap() > 116 << 30);
+        assert!(live["nodes"]["spark-0"]["memory_free"].as_u64().unwrap() > 116 << 30);
 
         // The first seconds of the next launch: ranks hold the GPUs, rank zero does not answer.
         let start = capture!("metrics-watch-start.jsonl");
@@ -927,20 +1210,84 @@ pub(crate) mod tests {
         let store = recorded();
         let sample: Sample = serde_json::from_value(json!({
             "cluster": "sparks", "at": 1795048041000u64,
-            "nodes": [{"name": "spark-ky00", "reachable": false, "error": "connection refused"}],
+            "nodes": [{"name": "spark-0", "reachable": false, "error": "connection refused"}],
         }))
         .unwrap();
         store.ingest(&sample);
         let live = store.live();
-        assert_eq!(live["nodes"]["spark-ky00"]["reachable"], false);
-        assert_eq!(live["nodes"]["spark-ky00"]["error"], "connection refused");
+        assert_eq!(live["nodes"]["spark-0"]["reachable"], false);
+        assert_eq!(live["nodes"]["spark-0"]["error"], "connection refused");
         assert_eq!(
-            live["nodes"]["spark-ky00"]["memory_total"],
+            live["nodes"]["spark-0"]["memory_total"],
             130_661_068_800u64
         );
         // Rank zero's node did not answer, so the group is not declared stopped.
         assert_eq!(live["groups"]["glm53f"]["running"], true);
         assert_eq!(store.stream()["alive"], true);
         assert_eq!(store.stream()["samples"], 16);
+    }
+
+    #[test]
+    fn local_host_nvml_and_prometheus_detail_enrich_live_view() {
+        let store = recorded();
+        store.set_node_telemetry(
+            "spark-0".into(),
+            HostSample {
+                cpu_pct: 22.5,
+                mem_used_bytes: 90 << 30,
+                mem_total_bytes: 122 << 30,
+                cpu_temp_c: Some(53.0),
+                host_power_w: Some(41.0),
+                ..HostSample::default()
+            },
+            vec![NvmlGpuExtra {
+                index: 0,
+                power_w: Some(88.5),
+                power_limit_w: Some(140.0),
+                sm_max_mhz: Some(2415),
+                mem_clk_mhz: Some(4266),
+                mem_max_mhz: Some(4266),
+                pstate: Some("P0".into()),
+                fan_pct: None,
+                pcie_tx_kbs: None,
+                pcie_rx_kbs: None,
+                throttle: Vec::new(),
+                procs: vec![GpuProcess {
+                    pid: 4120,
+                    name: "flare".into(),
+                    used_bytes: 108 << 30,
+                }],
+            }],
+        );
+        store.set_group_detail(
+            "glm53f",
+            "glm53f-20261118T044715Z-6014",
+            FlareDetail {
+                url: "http://spark-0:7777".into(),
+                step_ms: Some(9.4),
+                cache_hit_rate: Some(0.84),
+                ..FlareDetail::default()
+            },
+        );
+        let live = store.live();
+        assert_eq!(live["nodes"]["spark-0"]["host"]["cpu_pct"], 22.5);
+        assert_eq!(live["nodes"]["spark-0"]["host"]["host_power_w"], 41.0);
+        assert_eq!(live["nodes"]["spark-0"]["gpus"][0]["power_w"], 88.5);
+        assert_eq!(live["nodes"]["spark-0"]["gpus"][0]["pstate"], "P0");
+        assert_eq!(
+            live["nodes"]["spark-0"]["gpus"][0]["procs"][0]["name"],
+            "flare"
+        );
+        // Peer node does not get local controller host/NVML data.
+        assert_eq!(live["nodes"]["spark-1"]["host"], Value::Null);
+        assert!(live["nodes"]["spark-1"]["gpus"][0].get("power_w").is_none());
+        assert_eq!(live["groups"]["glm53f"]["detail"]["step_ms"], 9.4);
+        assert_eq!(
+            store.serving_launches(),
+            vec![(
+                "glm53f".to_owned(),
+                "glm53f-20261118T044715Z-6014".to_owned()
+            )]
+        );
     }
 }
