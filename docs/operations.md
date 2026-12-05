@@ -11,8 +11,12 @@ host.
 cargo build --release --manifest-path uplink/Cargo.toml
 install -Dm755 uplink/target/release/chaldea ~/.local/bin/chaldea
 
-# Interactive wizard (or pass --yes --tls --install-systemd for automation)
+# Interactive wizard: configures uplink.toml, API key, optional TLS, systemd (+ lingering),
+# passwordless cache-purge & spark-update helpers (local + peer SSH), ntfy, and ComfyUI.
 chaldea init
+
+# Non-interactive automation example:
+# chaldea init --yes --tls --install-systemd --install-purge --install-spark-update
 
 # Verify config, keys, TLS, Orbit, SSH peers, RDMA links, and storage
 chaldea doctor

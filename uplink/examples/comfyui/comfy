@@ -1,0 +1,420 @@
+#!/usr/bin/env bash
+# ======================================================================
+# comfy — ComfyUI server manager (packaged for Chaldea / DGX Spark)
+# Install: install -m 0755 comfy ~/.local/bin/comfy
+# Optional defaults file: ~/.config/comfy/env
+#
+#   comfy              show status
+#   comfy start        start in the background
+#   comfy stop         stop it
+#   comfy restart      stop, then start
+#   comfy update       git pull + install requirements into .venv
+#                      (restarts ComfyUI if it was running)
+#   comfy attach       follow the live log (-attach/--attach work)
+#   comfy status       is it running? (exit code 3 if not)
+#   comfy help         usage
+#
+#   Add -y / --yes to skip the stop/restart/update confirmation.
+#
+# State: $COMFY_DIR/comfyui.pid
+# Logs:  $COMFY_DIR/comfyui.log (current session), comfyui.prev.log (previous)
+# ======================================================================
+
+# Refuse to be sourced (set -e + cd would affect the caller's shell).
+if [[ "${BASH_SOURCE[0]}" != "$0" ]]; then
+    echo "comfy must be run, not sourced." >&2
+    return 1
+fi
+
+set -euo pipefail
+
+# Preserve caller env overrides before sourcing optional ~/.config/comfy/env.
+_ENV_COMFY_DIR="${COMFY_DIR-}"
+_ENV_SAGE="${SAGE-}"
+_ENV_COMFY_PORT="${COMFY_PORT-}"
+_ENV_COMFY_LISTEN="${COMFY_LISTEN-}"
+_ENV_CONFIRM_STOP="${CONFIRM_STOP-}"
+_ENV_READY_TIMEOUT="${READY_TIMEOUT-}"
+_ENV_PIN_TORCH="${PIN_TORCH-}"
+_ENV_CUDA_ARCH_LIST="${TORCH_CUDA_ARCH_LIST-}"
+
+COMFY_ENV_FILE="${COMFY_ENV_FILE:-$HOME/.config/comfy/env}"
+if [[ -f "$COMFY_ENV_FILE" ]]; then
+    # shellcheck disable=SC1090
+    source "$COMFY_ENV_FILE"
+fi
+
+# ---- settings (caller env > ~/.config/comfy/env > defaults) ----
+COMFY_DIR="${_ENV_COMFY_DIR:-${COMFY_DIR:-$HOME/ComfyUI}}"
+SAGE="${_ENV_SAGE:-${SAGE:-true}}"
+PORT="${_ENV_COMFY_PORT:-${COMFY_PORT:-7676}}"
+LISTEN="${_ENV_COMFY_LISTEN:-${COMFY_LISTEN:-0.0.0.0}}"
+CONFIRM_STOP="${_ENV_CONFIRM_STOP:-${CONFIRM_STOP:-true}}"
+READY_TIMEOUT="${_ENV_READY_TIMEOUT:-${READY_TIMEOUT:-180}}"
+PIN_TORCH="${_ENV_PIN_TORCH:-${PIN_TORCH:-true}}"
+CUDA_ARCH_LIST="${_ENV_CUDA_ARCH_LIST:-${TORCH_CUDA_ARCH_LIST:-12.1+PTX}}"
+
+PROG="$(basename "$0")"
+ASSUME_YES=false
+
+die() { echo "❌ $*" >&2; exit 1; }
+
+usage() {
+    cat <<EOF
+Usage: $PROG [-y] [command]
+
+  (none)              same as status, plus a hint for what to run next
+  start               start ComfyUI as a background task
+  stop                stop ComfyUI (asks first on a terminal)
+  restart             stop, then start (asks first on a terminal)
+  update              git pull, then install requirements.txt and
+                      manager_requirements.txt into .venv; restarts
+                      ComfyUI if it was running (asks first)
+  attach | -attach    follow the live log (Ctrl-C detaches, server keeps running)
+  status              show whether ComfyUI is running (exit code 3 if not)
+  help                show this message
+
+  -y, --yes           skip the stop/restart/update confirmation
+
+Env overrides: COMFY_DIR=/path/to/ComfyUI  COMFY_PORT=7676  COMFY_LISTEN=0.0.0.0
+               SAGE=false  CONFIRM_STOP=false  READY_TIMEOUT=300  PIN_TORCH=false
+               TORCH_CUDA_ARCH_LIST=12.1+PTX  COMFY_ENV_FILE=~/.config/comfy/env
+EOF
+}
+
+is_running() {
+    [[ -f "$PID_FILE" ]] || return 1
+    local pid
+    pid="$(cat "$PID_FILE" 2>/dev/null)" || return 1
+    [[ "$pid" =~ ^[0-9]+$ ]] || return 1
+    kill -0 "$pid" 2>/dev/null || return 1
+    grep -qaF -- "$MAIN_PY" "/proc/$pid/cmdline" 2>/dev/null || return 1
+    return 0
+}
+
+web_answering() {
+    curl -fs -o /dev/null --max-time 2 "http://127.0.0.1:$PORT/system_stats" 2>/dev/null
+}
+
+port_in_use() {
+    (exec 3<>"/dev/tcp/127.0.0.1/$PORT") 2>/dev/null
+}
+
+version_string() {
+    local ver="" commit=""
+    ver="$(sed -n 's/^__version__ *= *"\(.*\)"/\1/p' "$COMFY_DIR/comfyui_version.py" 2>/dev/null)" || true
+    commit="$(git -C "$COMFY_DIR" rev-parse --short HEAD 2>/dev/null)" || true
+    echo "${ver:-unknown version}${commit:+ ($commit)}"
+}
+
+# Poll until the web server answers. Returns:
+#   0 = answering   1 = process died   2 = alive but not answering within READY_TIMEOUT
+wait_ready() {
+    local deadline=$((SECONDS + READY_TIMEOUT))
+    while ((SECONDS < deadline)); do
+        is_running || return 1
+        web_answering && return 0
+        sleep 1
+    done
+    return 2
+}
+
+start_server() {
+    if is_running; then
+        echo "ℹ️  ComfyUI already running (PID $(cat "$PID_FILE"))."
+        echo "   Follow the log: $PROG attach"
+        return 0
+    fi
+    rm -f "$PID_FILE"
+
+    if [[ ! -f .venv/bin/activate ]]; then
+        echo "❌ .venv not found in $COMFY_DIR" >&2
+        return 1
+    fi
+    if port_in_use; then
+        echo "❌ Port $PORT is already in use by something this script didn't start." >&2
+        echo "   See what: ss -ltnp 'sport = :$PORT'" >&2
+        return 1
+    fi
+
+    # activate scripts sometimes reference unset variables, which would trip `set -u`.
+    set +u
+    # shellcheck disable=SC1091
+    source .venv/bin/activate
+    set -u
+
+    export TORCH_CUDA_ARCH_LIST="$CUDA_ARCH_LIST"
+    export PYTHONUNBUFFERED=1
+
+    local args=(--listen "$LISTEN" --port "$PORT" --enable-triton-backend --enable-manager)
+    if [[ "$SAGE" = true ]]; then
+        args+=(--use-sage-attention)
+        echo "▶️  Starting ComfyUI $(version_string) in background (SageAttention on)..."
+    else
+        echo "▶️  Starting ComfyUI $(version_string) in background (SageAttention off)..."
+    fi
+
+    # Keep one previous session around so a crash log survives the next start.
+    if [[ -s "$LOG_FILE" ]]; then
+        mv -f "$LOG_FILE" "$PREV_LOG_FILE"
+    fi
+
+    # setsid: ComfyUI leads its own process group so `stop` signals child workers too.
+    setsid python "$MAIN_PY" "${args[@]}" </dev/null >"$LOG_FILE" 2>&1 &
+    echo $! > "$PID_FILE"
+
+    echo "⏳ Waiting for the web server (up to ${READY_TIMEOUT}s)..."
+    local rc=0
+    wait_ready || rc=$?
+    case "$rc" in
+        0)  echo "✅ Ready (PID $(cat "$PID_FILE")) → http://localhost:$PORT"
+            echo "   Log: $PROG attach   (or: tail -f $LOG_FILE)" ;;
+        1)  echo "❌ ComfyUI exited during startup — last 30 log lines:" >&2
+            tail -n 30 "$LOG_FILE" >&2 || true
+            rm -f "$PID_FILE"
+            return 1 ;;
+        *)  echo "⏳ Still starting after ${READY_TIMEOUT}s (PID $(cat "$PID_FILE")) — not an error yet."
+            echo "   Watch it: $PROG attach" ;;
+    esac
+}
+
+stop_server() {
+    if ! is_running; then
+        rm -f "$PID_FILE"
+        echo "ℹ️  ComfyUI is not running."
+        return 0
+    fi
+    local pid pgid target waited=0
+    pid="$(cat "$PID_FILE")"
+
+    pgid="$(ps -o pgid= -p "$pid" 2>/dev/null | tr -d ' ')" || true
+    if [[ "$pgid" = "$pid" ]]; then target="-$pid"; else target="$pid"; fi
+
+    echo "⏹️  Stopping ComfyUI (PID $pid)..."
+    kill -TERM -- "$target" 2>/dev/null || true
+    while kill -0 -- "$target" 2>/dev/null && [[ "$waited" -lt 30 ]]; do
+        sleep 1
+        waited=$((waited + 1))
+    done
+    if kill -0 -- "$target" 2>/dev/null; then
+        echo "⚠️  Graceful shutdown timed out — sending SIGKILL." >&2
+        kill -KILL -- "$target" 2>/dev/null || true
+    fi
+    rm -f "$PID_FILE"
+    echo "✅ ComfyUI stopped."
+}
+
+# confirm "question" → returns 0 to proceed. Skipped with -y, CONFIRM_STOP=false,
+# or when there is no terminal (e.g. invoked by Chaldea Uplink).
+confirm() {
+    [[ "$CONFIRM_STOP" = true ]] || return 0
+    [[ "$ASSUME_YES" = true ]] && return 0
+    [[ -t 0 ]] || return 0
+    local reply
+    read -r -p "$1 [y/N] " reply || return 1
+    [[ "$reply" =~ ^[Yy]$ ]]
+}
+
+do_stop() {
+    if is_running && ! confirm "Stop ComfyUI (PID $(cat "$PID_FILE"))? Any running job will be lost."; then
+        echo "Cancelled."
+        return 0
+    fi
+    stop_server
+}
+
+do_restart() {
+    if is_running && ! confirm "Restart ComfyUI (PID $(cat "$PID_FILE"))? Any running job will be lost."; then
+        echo "Cancelled."
+        return 0
+    fi
+    echo "🔄 Restarting..."
+    stop_server
+    start_server
+}
+
+# ---- update ---------------------------------------------------------
+
+pip_install() {
+    if command -v uv >/dev/null 2>&1; then
+        uv pip install --python "$VENV_PY" "$@"
+    elif "$VENV_PY" -m pip --version >/dev/null 2>&1; then
+        "$VENV_PY" -m pip install "$@"
+    else
+        echo "❌ Neither uv nor pip is available for $COMFY_DIR/.venv" >&2
+        return 1
+    fi
+}
+
+install_requirements() {
+    local constraints=() req
+    if [[ "$PIN_TORCH" = true ]]; then
+        "$VENV_PY" - >"$CONSTRAINTS_FILE" <<'PY' || return 1
+from importlib.metadata import PackageNotFoundError, version
+
+for pkg in ("torch", "torchvision", "torchaudio"):
+    try:
+        print(f"{pkg}=={version(pkg)}")
+    except PackageNotFoundError:
+        pass
+PY
+        if [[ -s "$CONSTRAINTS_FILE" ]]; then
+            constraints=(-c "$CONSTRAINTS_FILE")
+            echo "📌 Holding $(tr '\n' ' ' <"$CONSTRAINTS_FILE")"
+        fi
+    fi
+    for req in requirements.txt manager_requirements.txt; do
+        [[ -f "$req" ]] || continue
+        echo "📦 Installing $req..."
+        pip_install -r "$req" "${constraints[@]}" || return 1
+    done
+}
+
+do_update() {
+    command -v git >/dev/null 2>&1 || die "git not found."
+    git rev-parse --is-inside-work-tree >/dev/null 2>&1 || die "$COMFY_DIR is not a git checkout."
+    [[ -x "$VENV_PY" ]] || die ".venv not found in $COMFY_DIR"
+
+    local branch upstream old behind ahead was_running=false
+    branch="$(git symbolic-ref --short -q HEAD)" \
+        || die "ComfyUI is on a detached HEAD — check out a branch first (git -C $COMFY_DIR switch master)."
+    upstream="$(git rev-parse --abbrev-ref --symbolic-full-name '@{u}' 2>/dev/null)" \
+        || die "Branch '$branch' has no upstream to pull from."
+
+    echo "🔎 Fetching $upstream..."
+    git fetch --quiet || die "git fetch failed."
+
+    old="$(git rev-parse --short HEAD)"
+    behind="$(git rev-list --count 'HEAD..@{u}')"
+    ahead="$(git rev-list --count '@{u}..HEAD')"
+    if [[ "$behind" -gt 0 ]] && [[ "$ahead" -gt 0 ]]; then
+        die "'$branch' has $ahead local commit(s) and is $behind behind $upstream — rebase or merge by hand."
+    fi
+
+    if [[ "$behind" -eq 0 ]]; then
+        echo "✅ Code already up to date ($(version_string)) — checking requirements only."
+    else
+        echo "⬇️  $behind new commit(s) on $upstream:"
+        git --no-pager log --oneline --no-decorate -n 15 'HEAD..@{u}' | sed 's/^/   /'
+        if [[ "$behind" -gt 15 ]]; then
+            echo "   … and $((behind - 15)) more"
+        fi
+
+        if is_running; then
+            if ! confirm "Updating restarts ComfyUI (PID $(cat "$PID_FILE")). Any running job will be lost. Continue?"; then
+                echo "Cancelled."
+                return 0
+            fi
+            was_running=true
+            stop_server
+        fi
+
+        if ! git merge --ff-only --quiet '@{u}'; then
+            echo "❌ Couldn't fast-forward (local edits in the way?) — code left at $old." >&2
+            echo "   Look: git -C $COMFY_DIR status" >&2
+            if [[ "$was_running" = true ]]; then
+                start_server
+            fi
+            return 1
+        fi
+        echo "✅ Code updated: $old → $(git rev-parse --short HEAD)"
+    fi
+
+    if ! install_requirements; then
+        echo "❌ Installing requirements failed — fix the error above, then re-run: $PROG update" >&2
+        if [[ "$was_running" = true ]]; then
+            echo "   ComfyUI was stopped for the update and has NOT been restarted." >&2
+        fi
+        return 1
+    fi
+    echo "✅ Requirements satisfied — now on $(version_string)."
+
+    if [[ "$was_running" = true ]]; then
+        start_server
+    elif is_running; then
+        echo "ℹ️  ComfyUI is still running. If packages were installed above: $PROG restart"
+    else
+        echo "   Start it with: $PROG start"
+    fi
+}
+
+# ---- attach / status ------------------------------------------------
+
+attach_log() {
+    if [[ ! -f "$LOG_FILE" ]]; then
+        echo "❌ No log yet — start ComfyUI first: $PROG start" >&2
+        return 1
+    fi
+    if ! is_running; then
+        echo "⚠️  ComfyUI is not running — last 100 lines from its previous session:"
+        tail -n 100 "$LOG_FILE"
+        return 0
+    fi
+    echo "👀 Following $LOG_FILE — Ctrl-C to detach (server keeps running)."
+    tail -n 50 --pid="$(cat "$PID_FILE")" -F "$LOG_FILE"
+    echo "ℹ️  ComfyUI exited — detached."
+}
+
+show_status() {
+    if ! is_running; then
+        echo "🔴 Not running   ComfyUI $(version_string) in $COMFY_DIR"
+        return 3
+    fi
+    local pid uptime
+    pid="$(cat "$PID_FILE")"
+    uptime="$(ps -o etime= -p "$pid" 2>/dev/null | tr -d ' ')" || true
+    if web_answering; then
+        echo "🟢 Running (PID $pid, up ${uptime:-?}) → http://localhost:$PORT"
+    else
+        echo "🟡 Running (PID $pid, up ${uptime:-?}) but not answering on port $PORT — starting up or hung."
+    fi
+    echo "   ComfyUI $(version_string) in $COMFY_DIR"
+}
+
+# ---- argument parsing -----------------------------------------------
+CMD=""
+for arg in "$@"; do
+    case "$arg" in
+        -y|--yes) ASSUME_YES=true ;;
+        *)
+            if [[ -n "$CMD" ]]; then
+                echo "Too many commands: '$CMD' and '$arg'" >&2
+                usage >&2
+                exit 1
+            fi
+            CMD="$arg" ;;
+    esac
+done
+
+CMD="${CMD#-}"; CMD="${CMD#-}"
+CMD="${CMD,,}"
+
+case "$CMD" in
+    help|h) usage; exit 0 ;;
+esac
+
+[[ -f "$COMFY_DIR/main.py" ]] || die "No ComfyUI at $COMFY_DIR — set COMFY_DIR or ~/.config/comfy/env."
+COMFY_DIR="$(cd "$COMFY_DIR" && pwd)"
+cd "$COMFY_DIR"
+
+PID_FILE="$COMFY_DIR/comfyui.pid"
+LOG_FILE="$COMFY_DIR/comfyui.log"
+PREV_LOG_FILE="$COMFY_DIR/comfyui.prev.log"
+MAIN_PY="$COMFY_DIR/main.py"
+VENV_PY="$COMFY_DIR/.venv/bin/python"
+CONSTRAINTS_FILE="$COMFY_DIR/.venv/comfy-update-constraints.txt"
+
+case "$CMD" in
+    "")             if show_status; then
+                        echo "   $PROG stop | restart | attach | update | help"
+                    else
+                        echo "   $PROG start | update | help"
+                    fi ;;
+    start|up)       start_server ;;
+    stop|down)      do_stop ;;
+    restart)        do_restart ;;
+    update|upgrade) do_update ;;
+    attach|log|logs|follow) attach_log ;;
+    status)         show_status ;;
+    *)              echo "Unknown command: $CMD" >&2; usage >&2; exit 1 ;;
+esac

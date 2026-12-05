@@ -108,9 +108,24 @@ struct InitArgs {
     /// Generate a native TLS CA + server certificate (`chaldea tls init`).
     #[arg(long)]
     tls: bool,
-    /// Install `~/.config/systemd/user/chaldea-uplink.service`.
+    /// Install `~/.config/systemd/user/chaldea-uplink.service` and enable user lingering.
     #[arg(long)]
     install_systemd: bool,
+    /// Install `chaldea-drop-caches` (with passwordless sudoers) and `chaldea-purge-all`.
+    #[arg(long)]
+    install_purge: bool,
+    /// Install `chaldea-spark-update` (with passwordless sudoers) for Spark OS/firmware updates.
+    #[arg(long)]
+    install_spark_update: bool,
+    /// Install ComfyUI (uv + CUDA PyTorch + SageAttention + custom nodes + `comfy` CLI) and configure `[comfy]` / `[[service]]`.
+    #[arg(long)]
+    install_comfy: bool,
+    /// Target node(s) for `--install-comfy` (`all` or comma-separated Orbit node names; defaults to local controller).
+    #[arg(long, value_name = "NODES")]
+    comfy_nodes: Option<String>,
+    /// Optional ntfy topic URL for `[notify]`.
+    #[arg(long, value_name = "URL")]
+    notify_url: Option<String>,
     /// Override Uplink listen address (e.g. 0.0.0.0:7575).
     #[arg(long, value_name = "ADDR")]
     listen: Option<String>,
@@ -829,6 +844,11 @@ fn run(cli: Cli) -> Result<ExitCode, Failure> {
                     force: args.force,
                     tls: args.tls,
                     install_systemd: args.install_systemd,
+                    install_purge: args.install_purge,
+                    install_spark_update: args.install_spark_update,
+                    install_comfy: args.install_comfy,
+                    comfy_nodes: args.comfy_nodes,
+                    notify_url: args.notify_url,
                     listen: args.listen,
                     cluster: args.cluster,
                     topology: args.topology,

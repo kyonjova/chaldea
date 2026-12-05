@@ -22,12 +22,24 @@ use crate::services::{self, ServiceRegistry};
 use crate::sys::{self, RdmaLink};
 use crate::tls;
 
+const DROP_CACHES_SCRIPT: &str = include_str!("../examples/purge/chaldea-drop-caches");
+const PURGE_ALL_SCRIPT: &str = include_str!("../examples/purge/chaldea-purge-all");
+const PURGE_CLI_SCRIPT: &str = include_str!("../examples/purge/purge");
+const SPARK_UPDATE_SCRIPT: &str = include_str!("../examples/spark-update/chaldea-spark-update");
+const COMFY_CLI_SCRIPT: &str = include_str!("../examples/comfyui/comfy");
+const COMFY_SETUP_SCRIPT: &str = include_str!("../examples/comfyui/comfy-setup.sh");
+
 #[derive(Clone, Debug, Default)]
 pub struct InitOptions {
     pub yes: bool,
     pub force: bool,
     pub tls: bool,
     pub install_systemd: bool,
+    pub install_purge: bool,
+    pub install_spark_update: bool,
+    pub install_comfy: bool,
+    pub comfy_nodes: Option<String>,
+    pub notify_url: Option<String>,
     pub listen: Option<String>,
     pub cluster: Option<String>,
     pub topology: Option<String>,
@@ -207,6 +219,32 @@ pub fn discover_environment(
 }
 
 #[derive(Clone, Debug)]
+pub struct RenderedComfyParams {
+    pub url: String,
+    pub public_url: Option<String>,
+    pub start: Vec<String>,
+    pub stop: Vec<String>,
+    pub log: PathBuf,
+    pub pid_file: PathBuf,
+}
+
+#[derive(Clone, Debug)]
+pub struct RenderedServiceParams {
+    pub id: String,
+    pub name: String,
+    pub kind: String,
+    pub category: String,
+    pub driver: String,
+    pub node: String,
+    pub url: String,
+    pub start: Vec<String>,
+    pub stop: Vec<String>,
+    pub log: PathBuf,
+    pub pid_file: PathBuf,
+    pub warn_on_flare_overlap: bool,
+}
+
+#[derive(Clone, Debug)]
 pub struct RenderedConfigParams {
     pub flare: String,
     pub cluster: Option<String>,
@@ -222,6 +260,9 @@ pub struct RenderedConfigParams {
     pub tls_key: Option<PathBuf>,
     pub astrolabe: Option<String>,
     pub hf: Option<String>,
+    pub notify_url: Option<String>,
+    pub comfy: Option<RenderedComfyParams>,
+    pub services: Vec<RenderedServiceParams>,
 }
 
 fn toml_quote(s: &str) -> String {
@@ -283,8 +324,533 @@ pub fn render_uplink_toml(p: &RenderedConfigParams) -> String {
         out.push_str(&format!("program = {}\n", toml_quote(astro)));
     }
 
-    out.push_str("\n# Optional: add `[notify]`, `[comfy]`, `[[service]]`, or `[[tools]]` blocks below.\n");
+    if let Some(ntfy) = &p.notify_url {
+        out.push_str("\n[notify]\n");
+        out.push_str(&format!("ntfy_url = {}\n", toml_quote(ntfy)));
+    }
+
+    if let Some(comfy) = &p.comfy {
+        out.push_str("\n[comfy]\n");
+        out.push_str(&format!("url = {}\n", toml_quote(&comfy.url)));
+        if let Some(pub_url) = &comfy.public_url {
+            out.push_str(&format!("public_url = {}\n", toml_quote(pub_url)));
+        }
+        let start_words: Vec<String> = comfy.start.iter().map(|w| toml_quote(w)).collect();
+        let stop_words: Vec<String> = comfy.stop.iter().map(|w| toml_quote(w)).collect();
+        out.push_str(&format!("start = [{}]\n", start_words.join(", ")));
+        out.push_str(&format!("stop = [{}]\n", stop_words.join(", ")));
+        out.push_str(&format!(
+            "log = {}\n",
+            toml_quote(&comfy.log.display().to_string())
+        ));
+        out.push_str(&format!(
+            "pid_file = {}\n",
+            toml_quote(&comfy.pid_file.display().to_string())
+        ));
+    }
+
+    for svc in &p.services {
+        out.push_str("\n[[service]]\n");
+        out.push_str(&format!("id = {}\n", toml_quote(&svc.id)));
+        out.push_str(&format!("name = {}\n", toml_quote(&svc.name)));
+        out.push_str(&format!("kind = {}\n", toml_quote(&svc.kind)));
+        out.push_str(&format!("category = {}\n", toml_quote(&svc.category)));
+        out.push_str(&format!("driver = {}\n", toml_quote(&svc.driver)));
+        out.push_str(&format!("node = {}\n", toml_quote(&svc.node)));
+        out.push_str(&format!("url = {}\n", toml_quote(&svc.url)));
+        let start_words: Vec<String> = svc.start.iter().map(|w| toml_quote(w)).collect();
+        let stop_words: Vec<String> = svc.stop.iter().map(|w| toml_quote(w)).collect();
+        out.push_str(&format!("start = [{}]\n", start_words.join(", ")));
+        out.push_str(&format!("stop = [{}]\n", stop_words.join(", ")));
+        out.push_str(&format!(
+            "log = {}\n",
+            toml_quote(&svc.log.display().to_string())
+        ));
+        out.push_str(&format!(
+            "pid_file = {}\n",
+            toml_quote(&svc.pid_file.display().to_string())
+        ));
+        out.push_str(&format!(
+            "warn_on_flare_overlap = {}\n",
+            svc.warn_on_flare_overlap
+        ));
+    }
+
+    out.push_str("\n# Optional: add `[[service]]` or `[[tools]]` blocks below.\n");
     out
+}
+
+fn valid_unix_user(user: &str) -> bool {
+    !user.is_empty()
+        && user.len() <= 64
+        && user
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+}
+
+fn current_username() -> Option<String> {
+    if let Ok(u) = std::env::var("USER")
+        && valid_unix_user(u.trim())
+    {
+        return Some(u.trim().to_owned());
+    }
+    let out = Command::new("id")
+        .arg("-un")
+        .stdin(Stdio::null())
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let u = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+    valid_unix_user(&u).then_some(u)
+}
+
+fn encode_base64(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = chunk.get(1).copied().unwrap_or(0) as u32;
+        let b2 = chunk.get(2).copied().unwrap_or(0) as u32;
+        let triple = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((triple >> 18) & 0x3f) as usize] as char);
+        out.push(TABLE[((triple >> 12) & 0x3f) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(TABLE[((triple >> 6) & 0x3f) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(TABLE[(triple & 0x3f) as usize] as char);
+        } else {
+            out.push('=');
+        }
+    }
+    out
+}
+
+fn render_drop_caches_sudoers(user: &str) -> Result<String, Failure> {
+    if !valid_unix_user(user) {
+        return Err(format!("invalid Unix username '{user}' for sudoers rule").into());
+    }
+    Ok(format!(
+        "# Installed by chaldea init (mode 0440).\n\
+         {user} ALL=(root) NOPASSWD: /usr/local/sbin/chaldea-drop-caches\n"
+    ))
+}
+
+fn render_spark_update_sudoers(user: &str) -> Result<String, Failure> {
+    if !valid_unix_user(user) {
+        return Err(format!("invalid Unix username '{user}' for sudoers rule").into());
+    }
+    Ok(format!(
+        "# Installed by chaldea init (mode 0440).\n\
+         {user} ALL=(root) NOPASSWD: /usr/local/bin/chaldea-spark-update upgrade, /usr/local/bin/chaldea-spark-update reboot\n"
+    ))
+}
+
+fn write_executable(path: &Path, content: &str) -> Result<(), Failure> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    fs::write(path, content)?;
+    fs::set_permissions(path, fs::Permissions::from_mode(0o755))?;
+    Ok(())
+}
+
+/// Install a root-owned helper script + `visudo`-verified sudoers drop-in on the local host.
+fn install_root_helper_local(
+    script_dst: &str,
+    script_content: &str,
+    sudoers_dst: &str,
+    sudoers_content: &str,
+) -> Result<(), Failure> {
+    let now_secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let stamp = format!("{}-{now_secs}", std::process::id());
+    let tmp_script = std::env::temp_dir().join(format!("chaldea-helper-{stamp}.sh"));
+    let tmp_sudoers = std::env::temp_dir().join(format!("chaldea-sudoers-{stamp}"));
+    fs::write(&tmp_script, script_content)?;
+    fs::write(&tmp_sudoers, sudoers_content)?;
+    fs::set_permissions(&tmp_sudoers, fs::Permissions::from_mode(0o440))?;
+
+    let result = (|| -> Result<(), Failure> {
+        let visudo = Command::new("sudo")
+            .args(["visudo", "-cf"])
+            .arg(&tmp_sudoers)
+            .status()?;
+        if !visudo.success() {
+            return Err(format!("visudo rejected generated sudoers for {sudoers_dst}").into());
+        }
+        let s_rc = Command::new("sudo")
+            .args(["install", "-o", "root", "-g", "root", "-m", "0755"])
+            .arg(&tmp_script)
+            .arg(script_dst)
+            .status()?;
+        if !s_rc.success() {
+            return Err(format!("failed to install {script_dst}").into());
+        }
+        let su_rc = Command::new("sudo")
+            .args(["install", "-o", "root", "-g", "root", "-m", "0440"])
+            .arg(&tmp_sudoers)
+            .arg(sudoers_dst)
+            .status()?;
+        if !su_rc.success() {
+            return Err(format!("failed to install {sudoers_dst}").into());
+        }
+        Ok(())
+    })();
+
+    let _ = fs::remove_file(&tmp_script);
+    let _ = fs::remove_file(&tmp_sudoers);
+    result
+}
+
+/// Install a root-owned helper script + `visudo`-verified sudoers drop-in on a peer Spark over SSH.
+fn install_root_helper_peer(
+    peer: &str,
+    script_dst: &str,
+    script_content: &str,
+    sudoers_dst: &str,
+    sudoers_content: &str,
+) -> Result<(), Failure> {
+    let script_b64 = encode_base64(script_content.as_bytes());
+    let sudoers_b64 = encode_base64(sudoers_content.as_bytes());
+    let remote = format!(
+        "set -euo pipefail; \
+         ts=$(mktemp); td=$(mktemp); \
+         trap 'rm -f \"$ts\" \"$td\"' EXIT; \
+         printf '%s' '{script_b64}' | base64 -d > \"$ts\"; \
+         printf '%s' '{sudoers_b64}' | base64 -d > \"$td\"; \
+         chmod 0440 \"$td\"; \
+         sudo visudo -cf \"$td\"; \
+         sudo install -o root -g root -m 0755 \"$ts\" '{script_dst}'; \
+         sudo install -o root -g root -m 0440 \"$td\" '{sudoers_dst}'"
+    );
+    let status = Command::new("ssh")
+        .args(["-t", "-o", "ConnectTimeout=8", peer, "bash", "-c", &remote])
+        .status()?;
+    if !status.success() {
+        return Err(format!("SSH install failed on peer '{peer}'").into());
+    }
+    Ok(())
+}
+
+fn install_purge_helpers(peers: &[String], interactive: bool) -> Result<PathBuf, Failure> {
+    let user = current_username().ok_or("could not determine current Unix username")?;
+    let sudoers = render_drop_caches_sudoers(&user)?;
+
+    let local_bin = home_dir().join(".local/bin");
+    let purge_all = local_bin.join("chaldea-purge-all");
+    let purge_cli = local_bin.join("purge");
+    write_executable(&purge_all, PURGE_ALL_SCRIPT)?;
+    write_executable(&purge_cli, PURGE_CLI_SCRIPT)?;
+    println!("  Installed {} and {}", purge_all.display(), purge_cli.display());
+
+    println!("  Installing /usr/local/sbin/chaldea-drop-caches + sudoers on this host (sudo required once)...");
+    install_root_helper_local(
+        "/usr/local/sbin/chaldea-drop-caches",
+        DROP_CACHES_SCRIPT,
+        "/etc/sudoers.d/chaldea-drop-caches",
+        &sudoers,
+    )?;
+    let verify = Command::new("sudo")
+        .args(["-n", "/usr/local/sbin/chaldea-drop-caches"])
+        .stdin(Stdio::null())
+        .output();
+    if let Ok(out) = verify
+        && out.status.success()
+    {
+        let line = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+        println!("  Verified passwordless purge locally: {line}");
+    }
+
+    if !peers.is_empty() {
+        let do_peers = if interactive {
+            prompt_yes_no(
+                &format!(
+                    "  Also install chaldea-drop-caches + passwordless sudoers on peer node(s) [{}] via SSH?",
+                    peers.join(", ")
+                ),
+                true,
+            )?
+        } else {
+            true
+        };
+        if do_peers {
+            for peer in peers {
+                println!("  Installing chaldea-drop-caches on peer '{peer}'...");
+                match install_root_helper_peer(
+                    peer,
+                    "/usr/local/sbin/chaldea-drop-caches",
+                    DROP_CACHES_SCRIPT,
+                    "/etc/sudoers.d/chaldea-drop-caches",
+                    &sudoers,
+                ) {
+                    Ok(()) => println!("    OK on {peer}"),
+                    Err(e) => eprintln!("    Warning: {e} (install manually on {peer} later)"),
+                }
+            }
+        }
+    }
+    Ok(purge_all)
+}
+
+fn install_spark_update_helpers(peers: &[String], interactive: bool) -> Result<(), Failure> {
+    let user = current_username().ok_or("could not determine current Unix username")?;
+    let sudoers = render_spark_update_sudoers(&user)?;
+
+    println!("  Installing /usr/local/bin/chaldea-spark-update + sudoers on this host (sudo required once)...");
+    install_root_helper_local(
+        "/usr/local/bin/chaldea-spark-update",
+        SPARK_UPDATE_SCRIPT,
+        "/etc/sudoers.d/chaldea-spark-update",
+        &sudoers,
+    )?;
+    println!("  Installed /usr/local/bin/chaldea-spark-update locally.");
+
+    if !peers.is_empty() {
+        let do_peers = if interactive {
+            prompt_yes_no(
+                &format!(
+                    "  Also install chaldea-spark-update + passwordless sudoers on peer node(s) [{}] via SSH?",
+                    peers.join(", ")
+                ),
+                true,
+            )?
+        } else {
+            true
+        };
+        if do_peers {
+            for peer in peers {
+                println!("  Installing chaldea-spark-update on peer '{peer}'...");
+                match install_root_helper_peer(
+                    peer,
+                    "/usr/local/bin/chaldea-spark-update",
+                    SPARK_UPDATE_SCRIPT,
+                    "/etc/sudoers.d/chaldea-spark-update",
+                    &sudoers,
+                ) {
+                    Ok(()) => println!("    OK on {peer}"),
+                    Err(e) => eprintln!("    Warning: {e} (install manually on {peer} later)"),
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn detect_comfy_defaults() -> (PathBuf, u16) {
+    let home = home_dir();
+    let mut dir = home.join("ComfyUI");
+    let mut port: u16 = 7676;
+
+    let env_file = home.join(".config/comfy/env");
+    if let Ok(text) = fs::read_to_string(&env_file) {
+        for line in text.lines() {
+            let trimmed = line.trim();
+            if trimmed.starts_with('#') || !trimmed.contains('=') {
+                continue;
+            }
+            if let Some((k, v)) = trimmed.split_once('=') {
+                let val = v.trim().trim_matches('"').trim_matches('\'');
+                match k.trim() {
+                    "COMFY_DIR" if !val.is_empty() => dir = PathBuf::from(val),
+                    "COMFY_PORT" => {
+                        if let Ok(p) = val.parse::<u16>() {
+                            port = p;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    } else if !dir.join("main.py").is_file() {
+        let alt = home.join("data/projects/ComfyUI");
+        if alt.join("main.py").is_file() {
+            dir = alt;
+        }
+    }
+    (dir, port)
+}
+
+fn sanitize_service_id(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        let c = ch.to_ascii_lowercase();
+        if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+            out.push(c);
+        } else {
+            out.push('-');
+        }
+    }
+    out.trim_matches('-').to_owned()
+}
+
+fn parse_node_selection(input: &str, available: &[String], local_host: &str) -> Vec<String> {
+    let trimmed = input.trim();
+    if trimmed.is_empty() {
+        return vec![local_host.to_owned()];
+    }
+    if trimmed.eq_ignore_ascii_case("all") || trimmed == "*" {
+        return if available.is_empty() {
+            vec![local_host.to_owned()]
+        } else {
+            available.to_vec()
+        };
+    }
+    let mut selected = Vec::new();
+    for part in trimmed.split(|c: char| c == ',' || c.is_whitespace()) {
+        let name = part.trim();
+        if !name.is_empty() && !selected.iter().any(|existing| existing == name) {
+            selected.push(name.to_owned());
+        }
+    }
+    if selected.is_empty() {
+        selected.push(local_host.to_owned());
+    }
+    selected
+}
+
+fn orbit_host_for_node(nodes: &[(String, String)], node: &str) -> String {
+    if let Some((_, addr)) = nodes.iter().find(|(n, _)| n == node) {
+        let trimmed = addr.trim();
+        if !trimmed.is_empty() {
+            // Strip `:port` from IPv4/hostname addresses like `198.51.100.12:7770`.
+            if let Some((host, port)) = trimmed.rsplit_once(':')
+                && !host.is_empty()
+                && port.bytes().all(|b| b.is_ascii_digit())
+            {
+                return host.trim_matches(|c| c == '[' || c == ']').to_owned();
+            }
+            return trimmed.to_owned();
+        }
+    }
+    node.to_owned()
+}
+
+fn shell_single_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "'\\''"))
+}
+
+fn install_comfy_on_peer(
+    peer: &str,
+    peer_host: &str,
+    local_comfy_dir: &Path,
+    storage_dir: Option<&Path>,
+    port: u16,
+) -> Result<RenderedServiceParams, Failure> {
+    // Query peer's $HOME so relative ~/ComfyUI paths map accurately on the remote node.
+    let home_out = Command::new("ssh")
+        .args(["-o", "ConnectTimeout=8", peer, "printf", "%s", "$HOME"])
+        .stdin(Stdio::null())
+        .output()?;
+    if !home_out.status.success() {
+        return Err(format!("could not connect to peer '{peer}' over SSH").into());
+    }
+    let remote_home = String::from_utf8_lossy(&home_out.stdout).trim().to_owned();
+    if remote_home.is_empty() {
+        return Err(format!("could not determine $HOME on peer '{peer}'").into());
+    }
+
+    let local_home = home_dir();
+    let remote_comfy_dir = if let Ok(rel) = local_comfy_dir.strip_prefix(&local_home) {
+        PathBuf::from(&remote_home).join(rel)
+    } else {
+        local_comfy_dir.to_path_buf()
+    };
+    let remote_comfy_cli = PathBuf::from(&remote_home).join(".local/bin/comfy");
+
+    let cli_b64 = encode_base64(COMFY_CLI_SCRIPT.as_bytes());
+    let setup_b64 = encode_base64(COMFY_SETUP_SCRIPT.as_bytes());
+    let dir_q = shell_single_quote(&remote_comfy_dir.display().to_string());
+    let storage_arg = storage_dir
+        .map(|s| format!(" --storage-dir {}", shell_single_quote(&s.display().to_string())))
+        .unwrap_or_default();
+
+    let remote = format!(
+        "set -euo pipefail; \
+         mkdir -p \"$HOME/.local/bin\"; \
+         printf '%s' '{cli_b64}' | base64 -d > \"$HOME/.local/bin/comfy\"; \
+         chmod 0755 \"$HOME/.local/bin/comfy\"; \
+         ts=$(mktemp); \
+         trap 'rm -f \"$ts\"' EXIT; \
+         printf '%s' '{setup_b64}' | base64 -d > \"$ts\"; \
+         chmod 0755 \"$ts\"; \
+         bash \"$ts\" --dir {dir_q}{storage_arg} --port {port}"
+    );
+    let status = Command::new("ssh")
+        .args(["-t", "-o", "ConnectTimeout=8", peer, "bash", "-c", &remote])
+        .status()?;
+    if !status.success() {
+        return Err(format!("ComfyUI setup failed on peer '{peer}' ({status})").into());
+    }
+
+    let id = sanitize_service_id(&format!("comfy-{peer}"));
+    Ok(RenderedServiceParams {
+        id,
+        name: format!("ComfyUI ({peer})"),
+        kind: "comfy".into(),
+        category: "media".into(),
+        driver: "command".into(),
+        node: peer.to_owned(),
+        url: format!("http://{peer_host}:{port}"),
+        start: vec![remote_comfy_cli.display().to_string(), "start".into()],
+        stop: vec![
+            remote_comfy_cli.display().to_string(),
+            "-y".into(),
+            "stop".into(),
+        ],
+        log: remote_comfy_dir.join("comfyui.log"),
+        pid_file: remote_comfy_dir.join("comfyui.pid"),
+        warn_on_flare_overlap: true,
+    })
+}
+
+fn install_comfy_stack(
+    comfy_dir: &Path,
+    storage_dir: Option<&Path>,
+    port: u16,
+    public_host: Option<&str>,
+) -> Result<RenderedComfyParams, Failure> {
+    let comfy_cli = home_dir().join(".local/bin/comfy");
+    write_executable(&comfy_cli, COMFY_CLI_SCRIPT)?;
+    println!("  Installed {}", comfy_cli.display());
+
+    let tmp_setup = std::env::temp_dir().join(format!(
+        "chaldea-comfy-setup-{}.sh",
+        std::process::id()
+    ));
+    write_executable(&tmp_setup, COMFY_SETUP_SCRIPT)?;
+
+    let mut cmd = Command::new("bash");
+    cmd.arg(&tmp_setup)
+        .arg("--dir")
+        .arg(comfy_dir)
+        .arg("--port")
+        .arg(port.to_string());
+    if let Some(storage) = storage_dir {
+        cmd.arg("--storage-dir").arg(storage);
+    }
+    let status = cmd.status();
+    let _ = fs::remove_file(&tmp_setup);
+
+    let status = status?;
+    if !status.success() {
+        return Err(format!("comfy-setup.sh exited with {status}").into());
+    }
+
+    Ok(RenderedComfyParams {
+        url: format!("http://127.0.0.1:{port}"),
+        public_url: public_host.map(|h| format!("http://{h}:{port}")),
+        start: vec![comfy_cli.display().to_string(), "start".into()],
+        stop: vec![comfy_cli.display().to_string(), "-y".into(), "stop".into()],
+        log: comfy_dir.join("comfyui.log"),
+        pid_file: comfy_dir.join("comfyui.pid"),
+    })
 }
 
 fn prompt_line(question: &str, default: &str) -> io::Result<String> {
@@ -353,6 +919,19 @@ fn install_systemd_user_unit(config_dir: &Path) -> Result<PathBuf, Failure> {
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .status();
+    if let Some(user) = current_username() {
+        let linger = Command::new("loginctl")
+            .args(["enable-linger", &user])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+        if let Ok(st) = linger
+            && st.success()
+        {
+            println!("Enabled systemd user lingering for '{user}' (starts at boot without login).");
+        }
+    }
     Ok(unit_path)
 }
 
@@ -531,6 +1110,184 @@ pub fn run_init(config_dir: &Path, opts: InitOptions) -> Result<(), Failure> {
         false
     };
 
+    let peers: Vec<String> = cluster_nodes
+        .iter()
+        .filter(|n| n.as_str() != disc.hostname)
+        .cloned()
+        .collect();
+
+    let mut pre_start: Vec<String> = disc
+        .purge_script
+        .as_ref()
+        .map(|p| vec![p.display().to_string()])
+        .unwrap_or_default();
+
+    let want_purge = if opts.install_purge {
+        true
+    } else if interactive && (disc.purge_script.is_none() || !Path::new("/usr/local/sbin/chaldea-drop-caches").is_file()) {
+        prompt_yes_no(
+            "Install cluster cache-purge helpers (chaldea-drop-caches + chaldea-purge-all + passwordless sudoers)?",
+            true,
+        )?
+    } else {
+        false
+    };
+    if want_purge {
+        match install_purge_helpers(&peers, interactive) {
+            Ok(purge_path) => pre_start = vec![purge_path.display().to_string()],
+            Err(e) => eprintln!("Warning: cache-purge helper install skipped: {e}"),
+        }
+    }
+
+    let want_spark_update = if opts.install_spark_update {
+        true
+    } else if interactive && !disc.spark_update_helper {
+        prompt_yes_no(
+            "Install Spark OS/firmware update helper (chaldea-spark-update + passwordless sudoers)?",
+            false,
+        )?
+    } else {
+        false
+    };
+    if want_spark_update
+        && let Err(e) = install_spark_update_helpers(&peers, interactive)
+    {
+        eprintln!("Warning: spark-update helper install skipped: {e}");
+    }
+
+    let notify_url = if opts.notify_url.is_some() {
+        opts.notify_url.clone()
+    } else if interactive {
+        let ans = prompt_line(
+            "Optional ntfy topic URL for crash/download/maintenance alerts (blank to skip)",
+            "",
+        )?;
+        (!ans.is_empty()).then_some(ans)
+    } else {
+        None
+    };
+
+    let (detected_comfy_dir, detected_comfy_port) = detect_comfy_defaults();
+    let comfy_exists = detected_comfy_dir.join("main.py").is_file();
+    let mut comfy_cfg: Option<RenderedComfyParams> = None;
+    let mut rendered_services: Vec<RenderedServiceParams> = Vec::new();
+
+    let want_install_comfy = if opts.install_comfy {
+        true
+    } else if interactive {
+        prompt_yes_no(
+            if comfy_exists {
+                "Install/update ComfyUI on cluster node(s) (uv + CUDA PyTorch + SageAttention + custom nodes + `comfy` CLI)?"
+            } else {
+                "Install ComfyUI (uv + CUDA PyTorch + SageAttention + custom nodes + `comfy` CLI)?"
+            },
+            false,
+        )?
+    } else {
+        false
+    };
+
+    if want_install_comfy {
+        let target_nodes = if let Some(spec) = &opts.comfy_nodes {
+            parse_node_selection(spec, &cluster_nodes, &disc.hostname)
+        } else if interactive && cluster_nodes.len() > 1 {
+            let ans = prompt_line(
+                &format!(
+                    "  Install ComfyUI on which node(s)? (available: {}; 'all' or comma-separated)",
+                    cluster_nodes.join(", ")
+                ),
+                &disc.hostname,
+            )?;
+            parse_node_selection(&ans, &cluster_nodes, &disc.hostname)
+        } else {
+            vec![disc.hostname.clone()]
+        };
+
+        let comfy_dir = if interactive {
+            PathBuf::from(prompt_line(
+                "  ComfyUI install directory",
+                &detected_comfy_dir.display().to_string(),
+            )?)
+        } else {
+            detected_comfy_dir.clone()
+        };
+        let storage_dir = if interactive {
+            let ans = prompt_line(
+                "  Optional external storage dir for models/input/output symlinks (blank for local)",
+                "",
+            )?;
+            (!ans.is_empty()).then(|| PathBuf::from(ans))
+        } else {
+            None
+        };
+        let comfy_port = if interactive {
+            prompt_line("  ComfyUI port", &detected_comfy_port.to_string())?
+                .parse::<u16>()
+                .unwrap_or(detected_comfy_port)
+        } else {
+            detected_comfy_port
+        };
+
+        for node in &target_nodes {
+            if node == &disc.hostname || node == "localhost" {
+                println!("  Installing ComfyUI locally on '{node}'...");
+                match install_comfy_stack(
+                    &comfy_dir,
+                    storage_dir.as_deref(),
+                    comfy_port,
+                    public_host.as_deref(),
+                ) {
+                    Ok(cfg) => comfy_cfg = Some(cfg),
+                    Err(e) => eprintln!("Warning: local ComfyUI setup did not finish: {e}"),
+                }
+            } else {
+                println!("  Installing ComfyUI on peer '{node}' via SSH...");
+                let peer_host = orbit_host_for_node(&disc.nodes, node);
+                match install_comfy_on_peer(
+                    node,
+                    &peer_host,
+                    &comfy_dir,
+                    storage_dir.as_deref(),
+                    comfy_port,
+                ) {
+                    Ok(svc) => {
+                        println!("  Registered [[service]] '{}' on {node} ({})", svc.id, svc.url);
+                        rendered_services.push(svc);
+                    }
+                    Err(e) => eprintln!("Warning: ComfyUI setup failed on peer '{node}': {e}"),
+                }
+            }
+        }
+    } else if interactive
+        && (comfy_exists || disc.comfy_script.is_some())
+        && prompt_yes_no(
+            &format!(
+                "Configure [comfy] in uplink.toml for existing ComfyUI at {}?",
+                detected_comfy_dir.display()
+            ),
+            true,
+        )?
+    {
+        let comfy_cli = if let Some(existing) = &disc.comfy_script {
+            existing.clone()
+        } else {
+            let dst = home_dir().join(".local/bin/comfy");
+            write_executable(&dst, COMFY_CLI_SCRIPT)?;
+            println!("  Installed {}", dst.display());
+            dst
+        };
+        comfy_cfg = Some(RenderedComfyParams {
+            url: format!("http://127.0.0.1:{detected_comfy_port}"),
+            public_url: public_host
+                .as_deref()
+                .map(|h| format!("http://{h}:{detected_comfy_port}")),
+            start: vec![comfy_cli.display().to_string(), "start".into()],
+            stop: vec![comfy_cli.display().to_string(), "-y".into(), "stop".into()],
+            log: detected_comfy_dir.join("comfyui.log"),
+            pid_file: detected_comfy_dir.join("comfyui.pid"),
+        });
+    }
+
     fs::create_dir_all(config_dir)?;
     if config_path.exists() {
         let backup = config_dir.join("uplink.toml.bak");
@@ -572,11 +1329,7 @@ pub fn run_init(config_dir: &Path, opts: InitOptions) -> Result<(), Failure> {
         cluster,
         listen: listen.clone(),
         public_host: public_host.clone(),
-        pre_start: disc
-            .purge_script
-            .as_ref()
-            .map(|p| vec![p.display().to_string()])
-            .unwrap_or_default(),
+        pre_start,
         ssh_enabled,
         topology_kind,
         topology_nodes: cluster_nodes,
@@ -586,6 +1339,9 @@ pub fn run_init(config_dir: &Path, opts: InitOptions) -> Result<(), Failure> {
         tls_key,
         astrolabe: disc.astrolabe_path.as_ref().map(|p| p.display().to_string()),
         hf: disc.hf_path.as_ref().map(|p| p.display().to_string()),
+        notify_url,
+        comfy: comfy_cfg,
+        services: rendered_services,
     });
     fs::write(&config_path, rendered)?;
     // Verify the generated TOML parses cleanly with strict `deny_unknown_fields`.
@@ -1224,6 +1980,29 @@ mod tests {
             tls_key: Some(cfg_dir.join("tls/key.pem")),
             astrolabe: Some("astrolabe".into()),
             hf: Some("hf".into()),
+            notify_url: Some("https://ntfy.sh/example-chaldea".into()),
+            comfy: Some(RenderedComfyParams {
+                url: "http://127.0.0.1:7676".into(),
+                public_url: Some("http://192.0.2.10:7676".into()),
+                start: vec!["/home/operator/.local/bin/comfy".into(), "start".into()],
+                stop: vec!["/home/operator/.local/bin/comfy".into(), "-y".into(), "stop".into()],
+                log: PathBuf::from("/home/operator/ComfyUI/comfyui.log"),
+                pid_file: PathBuf::from("/home/operator/ComfyUI/comfyui.pid"),
+            }),
+            services: vec![RenderedServiceParams {
+                id: "comfy-spark-1".into(),
+                name: "ComfyUI (spark-1)".into(),
+                kind: "comfy".into(),
+                category: "media".into(),
+                driver: "command".into(),
+                node: "spark-1".into(),
+                url: "http://198.51.100.12:7676".into(),
+                start: vec!["/home/operator/.local/bin/comfy".into(), "start".into()],
+                stop: vec!["/home/operator/.local/bin/comfy".into(), "-y".into(), "stop".into()],
+                log: PathBuf::from("/home/operator/ComfyUI/comfyui.log"),
+                pid_file: PathBuf::from("/home/operator/ComfyUI/comfyui.pid"),
+                warn_on_flare_overlap: true,
+            }],
         });
         fs::create_dir_all(&cfg_dir).unwrap();
         fs::write(cfg_dir.join("uplink.toml"), &rendered).unwrap();
@@ -1234,6 +2013,39 @@ mod tests {
         assert_eq!(parsed.topology.shared_models_mount, Some(models_dir.clone()));
         assert!(parsed.ssh.enabled);
         assert!(parsed.tls.is_some());
+        assert_eq!(
+            parsed.notify.ntfy_url.as_deref(),
+            Some("https://ntfy.sh/example-chaldea")
+        );
+        assert_eq!(parsed.comfy.as_ref().unwrap().url, "http://127.0.0.1:7676");
+        assert_eq!(parsed.services.len(), 1);
+        assert_eq!(parsed.services[0].id, "comfy-spark-1");
+        assert!(parsed.services[0].warn_on_flare_overlap);
+
+        // Verify node selector, Orbit host extractor, sudoers generator & base64 encoder.
+        let all_nodes = vec![
+            "spark-0".into(),
+            "spark-1".into(),
+            "spark-2".into(),
+            "spark-3".into(),
+        ];
+        assert_eq!(
+            parse_node_selection("all", &all_nodes, "spark-0"),
+            all_nodes
+        );
+        assert_eq!(
+            parse_node_selection("spark-0, spark-2 spark-0", &all_nodes, "spark-0"),
+            vec!["spark-0", "spark-2"]
+        );
+        assert_eq!(
+            orbit_host_for_node(&[("spark-1".into(), "198.51.100.12:7770".into())], "spark-1"),
+            "198.51.100.12"
+        );
+        assert!(render_drop_caches_sudoers("operator").unwrap().contains("NOPASSWD: /usr/local/sbin/chaldea-drop-caches"));
+        assert!(render_spark_update_sudoers("operator").unwrap().contains("/usr/local/bin/chaldea-spark-update reboot"));
+        assert!(render_drop_caches_sudoers("bad user; rm -rf /").is_err());
+        assert_eq!(encode_base64(b"hello"), "aGVsbG8=");
+        assert_eq!(encode_base64(b"hi"), "aGk=");
 
         // 2. Non-interactive `chaldea init --yes --force --tls` writes config, key, and TLS certs.
         run_init(
@@ -1243,6 +2055,11 @@ mod tests {
                 force: true,
                 tls: true,
                 install_systemd: false,
+                install_purge: false,
+                install_spark_update: false,
+                install_comfy: false,
+                comfy_nodes: None,
+                notify_url: None,
                 listen: Some("0.0.0.0:7575".into()),
                 cluster: Some("ring".into()),
                 topology: Some("ring".into()),
