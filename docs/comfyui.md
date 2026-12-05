@@ -13,8 +13,8 @@ shell script.
 
 ## What exists
 
-`comfy` (`~/projects/scripts/comfy` on the development machine, installed on
-the Spark's `PATH`) manages one ComfyUI checkout:
+`comfy` (a small host management script installed on `PATH`, e.g. `~/.local/bin/comfy`)
+manages one ComfyUI checkout:
 
 | Command | Behaviour that matters to Uplink |
 |---|---|
@@ -45,7 +45,7 @@ process group, and stays usable by hand.
 url = "http://127.0.0.1:7676"
 start = ["/home/operator/.local/bin/comfy", "start"]
 stop = ["/home/operator/.local/bin/comfy", "stop"]
-log = "/home/operator/data/projects/ComfyUI/comfyui.log"
+log = "/srv/comfyui/comfyui.log"
 ```
 
 Without a `[comfy]` table Uplink knows nothing about ComfyUI and none of the

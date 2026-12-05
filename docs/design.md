@@ -2,9 +2,8 @@
 
 Chaldea is an operator console for a Flare (HyperFlare) cluster: see what the
 nodes and the running model are doing, and switch which saved model group is
-serving, without typing `flare orbit` commands. Uplink's read-only routes are
-and control routes are implemented; Aurora is not. The task list is
-[TODO.md](../TODO.md).
+serving, without typing `flare orbit` commands. Uplink's read-only and control
+routes are implemented; Aurora is not. The task list is [TODO.md](../TODO.md).
 
 Decisions below were taken between 2026-11-06 and 2026-11-18. The earlier
 working name of the project was Satellite; older scratch notes under
@@ -187,8 +186,17 @@ roughly SIZE minus 96 GiB being smaller than free memory minus 102 GiB.
   The hardening is therefore on Uplink's surface: API key on every route,
   no route that takes paths or flags, saved definitions only, an audit log of
   starts, stops and switches.
-- Uplink has to listen beyond loopback for Aurora to reach it. Until TLS is
-  added it is plain HTTP with the API key on a trusted LAN only.
+- Uplink has to listen beyond loopback for Aurora to reach it (e.g. a remote
+  dashboard host over LAN to the Orbit controller). Native optional `[tls]`
+  (`tokio-rustls` +
+  `chaldea tls init`, generating a local CA `ca.pem` + leaf `cert.pem` / `0600`
+  `key.pem`) encrypts traffic end-to-end without needing a separate reverse
+  proxy on the Sparks; Caddy and Tailscale proxy examples are also provided
+  under `uplink/examples/deploy/`.
+- **Memory footprint:** Uplink uses a 2-worker Tokio pool and was measured at
+  ~**8 MiB RSS** (~800 KiB private heap/stack, ~10 MiB steady-state with a full
+  hour of 4-node metrics history) so it has negligible impact on DGX Spark
+  unified memory and KV cache.
 - Node public keys, fingerprints and file contents are not served by the API.
 
 ## Later

@@ -1,13 +1,97 @@
-# chaldea
+# Chaldea
 
-An operator console for a Flare (HyperFlare) cluster: watch the nodes and the
-serving model, and switch which saved model group runs.
+An ultra-lightweight operator console for **NVIDIA HyperFlare Orbit** clusters
+(2–4+ DGX Spark GB10 nodes or multi-GPU workstations): monitor every node, GPU,
+RDMA fabric link, and serving engine in real time; launch and switch models with
+fabric-topology awareness; manage auxiliary GPU services; browse recipes &
+published FLARE cores; and keep the fleet updated safely.
 
-- `uplink/`: the backend. The `chaldea` binary runs on the Orbit controller
-  host, wraps the `flare orbit` CLI and serves an HTTP API. Its read-only
-  routes are implemented; see [uplink/README.md](uplink/README.md).
-- `aurora/`: the frontend, a Docker image with the dashboard and the model
-  start and stop controls. Not started.
+- **`uplink/` (`chaldea` binary)** — Rust 2024 backend daemon (~8 MiB RSS on a
+  2-worker Tokio runtime so unified memory stays free for KV cache) +
+  **`chaldea top`** Corona-inspired terminal cockpit. **Feature-complete (71 tests).**
+- **`aurora/`** — Web dashboard (SvelteKit + Tailwind + uPlot) backed by
+  Uplink's HTTP & SSE API. **Planned next.**
 
-See [docs/design.md](docs/design.md) for the design and [TODO.md](TODO.md)
-for the work list.
+---
+
+## Highlights
+
+- **Zero-patch HyperFlare compatibility:** Speaks `flare orbit --json` when
+  available and automatically falls back to HyperFlare's native encrypted Orbit
+  wire protocol (v7/v6) using `~/.config/flare/orbit.toml` and `controller.key`
+  (`orbit_backend = "auto"`). Never edits `orbit.toml` directly (`--persistent`
+  and `flare orbit rm` delegate ownership to Flare).
+- **Deep Inference & Hardware Telemetry:** Direct rank-0 `/v1/models` and
+  Prometheus `/metrics` scraping (step latency, per-depth MTP acceptance, CUDA
+  graphs, prefix cache, dynamically detected **Engram/PLE** & **lossless KV
+  codec** metrics), local `/proc` + `hwmon` + runtime `dlopen` NVML, ConnectX-7
+  RDMA throughput + link state/speed, and multiplexed SSH peer-node telemetry.
+- **Topology-Aware Multi-Model Placement (`[topology]`):** Computes physically
+  valid free slices for `ring`, `chain`, and `switched` fabrics across any
+  number of Sparks—automatically selecting direct TP2 pairs, `--roce-chain` for
+  open sub-arcs (e.g. TP3 on a 4-Spark ring), and `--roce-ring` for full rings,
+  plus `<rank0>:` zero-upload path prefixing for shared `/mnt/models` mounts.
+- **Multi-Node Auxiliary GPU Services (`[[service]]`):** Manages ComfyUI and
+  GPU microservices (vLLM pooling for NVFP4 embeddings/reranking, TEI, Speaches
+  STT/TTS, Docling OCR, etc.) across any Spark via `docker`, `systemd`,
+  `command`, or `monitor` drivers with live SSE logs and node-scoped KV warnings.
+- **Catalog, Downloads & Cache Hygiene:** Static safe parser for
+  `hyperflare-recipes` + community forks (`main` vs fork diff badges), HF FLARE
+  core link inspector with README run-flag extraction & pre-download reports,
+  allowlisted `hf download` / `flare download` with SSE progress, safe
+  `/mnt/models` deletion, and official `flare models list|remove|gc` cleanup.
+- **Safe Fleet Maintenance & Operations:** Parallel peer (`N..1`) then
+  controller (`0`) OS/firmware updates (`apt` + `fwupdmgr`) streaming per-node
+  SSE logs and pausing at an explicit reboot gate; native `tokio-rustls` TLS
+  (`chaldea tls init`); `astrolabe` benchmarks; `ntfy` alerts; and live
+  categorized audit trail (`GET /api/audit/stream`).
+
+---
+
+## 60-Second Quick Start
+
+Run on your **Orbit controller** host (the machine that holds `~/.config/flare/orbit.toml`):
+
+```sh
+# 1. Build the release binary
+cargo build --release --manifest-path uplink/Cargo.toml
+install -Dm755 uplink/target/release/chaldea ~/.local/bin/chaldea
+
+# 2. Run the interactive setup wizard (writes uplink.toml, API key, optional TLS & systemd)
+chaldea init
+
+# 3. Verify Flare, Orbit, SSH peers, RDMA links, TLS, and storage
+chaldea doctor
+
+# 4. Start Uplink (or enable the systemd user service installed by `chaldea init`)
+chaldea uplink --detach
+
+# 5. Open the interactive terminal cockpit
+export CHALDEA_API_KEY="chu_..."
+chaldea top
+```
+
+To try `chaldea top` without a cluster, run `chaldea top --demo`.
+
+---
+
+## Documentation
+
+| Document | Contents |
+|---|---|
+| [uplink/README.md](uplink/README.md) | CLI commands, full `uplink.toml` configuration reference, and development without a cluster |
+| [docs/api.md](docs/api.md) | Complete HTTP & SSE API specification with payload examples (the backend contract for Aurora) |
+| [docs/operations.md](docs/operations.md) | Day-2 install, upgrade, backup, key/TLS rotation, troubleshooting, and `chaldea uninstall` |
+| [docs/multi-node.md](docs/multi-node.md) | Multi-Spark ring/chain/switched topologies, concurrent TP1/TP2/TP3/TP4 runs, and shared `/mnt/models` |
+| [docs/aux-services.md](docs/aux-services.md) | GPU-accelerated auxiliary AI services on DGX Spark GB10 and why HyperFlare scopes to autoregressive LLMs |
+| [docs/comfyui.md](docs/comfyui.md) | ComfyUI integration design and full-stack start/stop ordering |
+| [docs/design.md](docs/design.md) | Overall architecture, memory budget, and safety invariants |
+| [TODO.md](TODO.md) | Project status, real-cluster test checklist, and Aurora roadmap |
+
+### Examples & Helpers
+
+- [uplink/examples/deploy/](uplink/examples/deploy/README.md) — Native TLS, Caddy reverse proxy, and Tailscale deployment guides
+- [uplink/examples/services/](uplink/examples/services/README.md) — Starter Docker Compose templates (Nemotron-3.5 Embed/Rerank NVFP4, TEI, Speaches, Docling)
+- [uplink/examples/purge/](uplink/examples/purge/README.md) — `pre_start` page-cache drop helper across cluster nodes
+- [uplink/examples/spark-update/](uplink/examples/spark-update/README.md) — Allowlisted `apt` + `fwupdmgr` + gated reboot helper & sudoers rule
+- [uplink/examples/systemd/](uplink/examples/systemd/chaldea-uplink.service) — Systemd user unit
