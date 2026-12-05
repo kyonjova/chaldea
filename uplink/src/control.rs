@@ -9,45 +9,65 @@
 //! (`flare orbit run --name NAME --detach`) and `loading` (until rank zero's metrics appear in
 //! the metrics stream). A switch stops the groups holding the target's nodes first.
 
+use std::collections::VecDeque;
 use std::process::{ExitStatus, Stdio};
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-use serde::Serialize;
-use serde_json::json;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncRead, BufReader};
 use tokio::process::Command;
+use tokio::sync::{broadcast, watch};
 
 use crate::api::App;
+use crate::comfy;
+use crate::config::{ComfyConfig, ServiceConfig, TopologyConfig, TopologyKind};
 use crate::flare::Ls;
+use crate::notify;
+use crate::services::{self, RegisteredService};
 
 /// Lines of command output an operation keeps.
 const LOG_LINES: usize = 400;
 /// How often a start looks for its launch in the metrics stream.
 const POLL: Duration = Duration::from_millis(250);
+/// How often a start falls back to one-shot `flare orbit metrics` when `--watch` is down.
+const FALLBACK_POLL: Duration = Duration::from_secs(2);
 /// How long `flare orbit stop` may take; it waits for the ranks to drain.
 const STOP_TIMEOUT: Duration = Duration::from_secs(600);
 /// How long the retained output of a failed launch is read for.
 const TAIL_TIMEOUT: Duration = Duration::from_secs(3);
 
+type CancelRx = watch::Receiver<Option<String>>;
+
+enum StepError {
+    Failed(String),
+    Cancelled(String),
+}
+
 #[derive(Clone, Debug, Serialize)]
 pub struct Operation {
     pub id: u64,
-    /// `start`, `stop` or `switch`.
+    /// `start`, `stop`, `switch`, `comfy_start`, `comfy_stop`, `full_start`, `full_stop` or
+    /// `full_restart`.
     pub kind: &'static str,
-    /// The group to start, or to stop for a `stop`.
+    /// The group to start/stop, or `"comfy"` for ComfyUI-only operations.
     pub group: String,
-    /// Groups a switch stops first.
+    /// Groups a switch or full stop/restart stops first.
     pub stops: Vec<String>,
-    /// `running`, `succeeded` or `failed`.
+    /// `running`, `succeeded`, `failed` or `cancelled`.
     pub state: &'static str,
-    /// `stopping`, `preparing`, `starting`, `loading`, then `serving` or `stopped`.
+    /// `stopping_comfy`, `stopping`, `preparing`, `starting`, `loading`, `starting_comfy`, then
+    /// `serving`, `ready` or `stopped`.
     pub phase: &'static str,
     /// The launch a start created.
     pub launch: Option<String>,
     pub error: Option<String>,
+    /// Optional non-blocking warning (e.g. starting Flare while ComfyUI is running).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub warning: Option<String>,
     /// Unix milliseconds.
     pub started_at: u64,
     pub finished_at: Option<u64>,
@@ -57,11 +77,41 @@ pub struct Operation {
     pub log: Vec<String>,
 }
 
-/// The operation in progress, or the last one.
+#[derive(Clone, Debug)]
+pub enum OperationEvent {
+    State(Box<Operation>),
+    Line { id: u64, line: String },
+}
+
+pub fn operation_event_to_json(ev: &OperationEvent) -> (&'static str, Value) {
+    match ev {
+        OperationEvent::State(op) => ("state", json!(op)),
+        OperationEvent::Line { id, line } => ("line", json!({ "id": id, "line": line })),
+    }
+}
+
 #[derive(Default)]
+struct ControlState {
+    current: Option<Operation>,
+    cancel: Option<(u64, watch::Sender<Option<String>>)>,
+}
+
+/// The operation in progress, or the last one.
 pub struct Control {
-    current: Mutex<Option<Operation>>,
+    state: Mutex<ControlState>,
     next: AtomicU64,
+    events: broadcast::Sender<OperationEvent>,
+}
+
+impl Default for Control {
+    fn default() -> Self {
+        let (events, _) = broadcast::channel(256);
+        Self {
+            state: Mutex::default(),
+            next: AtomicU64::new(0),
+            events,
+        }
+    }
 }
 
 fn now_millis() -> u64 {
@@ -72,7 +122,22 @@ fn now_millis() -> u64 {
 
 impl Control {
     pub fn snapshot(&self) -> Option<Operation> {
-        self.current.lock().unwrap().clone()
+        self.state.lock().unwrap().current.clone()
+    }
+
+    pub fn subscribe(&self) -> broadcast::Receiver<OperationEvent> {
+        self.events.subscribe()
+    }
+
+    /// The running operation, if one is currently in progress.
+    pub fn running(&self) -> Option<Operation> {
+        self.state
+            .lock()
+            .unwrap()
+            .current
+            .as_ref()
+            .filter(|op| op.state == "running")
+            .cloned()
     }
 
     /// Record a new operation, unless one is running; that one is returned instead.
@@ -81,53 +146,133 @@ impl Control {
         kind: &'static str,
         group: &str,
         stops: Vec<String>,
+        initial_phase: &'static str,
+        warning: Option<String>,
         key: &str,
-    ) -> Result<Operation, Box<Operation>> {
-        let mut current = self.current.lock().unwrap();
-        if let Some(running) = current.as_ref().filter(|op| op.state == "running") {
+    ) -> Result<(Operation, CancelRx), Box<Operation>> {
+        let mut state = self.state.lock().unwrap();
+        if let Some(running) = state.current.as_ref().filter(|op| op.state == "running") {
             return Err(Box::new(running.clone()));
         }
+        let id = self.next.fetch_add(1, Ordering::Relaxed) + 1;
+        let mut log = Vec::new();
+        if let Some(w) = &warning {
+            log.push(format!("warning: {w}"));
+        }
         let operation = Operation {
-            id: self.next.fetch_add(1, Ordering::Relaxed) + 1,
+            id,
             kind,
             group: group.to_owned(),
-            phase: if kind == "start" {
-                "preparing"
-            } else {
-                "stopping"
-            },
+            phase: initial_phase,
             stops,
             state: "running",
             launch: None,
             error: None,
+            warning,
             started_at: now_millis(),
             finished_at: None,
             requested_by: key.to_owned(),
-            log: Vec::new(),
+            log,
         };
-        *current = Some(operation.clone());
-        Ok(operation)
+        let (tx, rx) = watch::channel(None);
+        state.current = Some(operation.clone());
+        state.cancel = Some((id, tx));
+        drop(state);
+        let _ = self
+            .events
+            .send(OperationEvent::State(Box::new(operation.clone())));
+        Ok((operation, rx))
+    }
+
+    /// Request cancellation of the currently running operation.
+    pub fn cancel(&self, key: &str) -> Result<Operation, String> {
+        let mut state = self.state.lock().unwrap();
+        let ControlState { current, cancel } = &mut *state;
+        let Some(op) = current.as_mut().filter(|op| op.state == "running") else {
+            return Err("no operation is running".into());
+        };
+        let id = op.id;
+        let already = cancel
+            .as_ref()
+            .is_some_and(|(cid, tx)| *cid == id && tx.borrow().is_some());
+        let mut cancel_line = None;
+        if !already {
+            let line = format!("cancellation requested by {key}");
+            if op.log.len() == LOG_LINES {
+                op.log.remove(0);
+            }
+            op.log.push(line.clone());
+            cancel_line = Some(line);
+            if let Some((_, tx)) = cancel.as_ref().filter(|(cid, _)| *cid == id) {
+                let _ = tx.send(Some(key.to_owned()));
+            }
+        }
+        let snap = op.clone();
+        drop(state);
+        if let Some(line) = cancel_line {
+            let _ = self.events.send(OperationEvent::Line { id, line });
+        }
+        let _ = self
+            .events
+            .send(OperationEvent::State(Box::new(snap.clone())));
+        Ok(snap)
+    }
+
+    fn clear_cancel(&self, id: u64) {
+        let mut state = self.state.lock().unwrap();
+        if state.cancel.as_ref().is_some_and(|(cid, _)| *cid == id) {
+            state.cancel = None;
+        }
+    }
+
+    /// Whether `group` is being (or was within the last 30 s) stopped by an operator operation.
+    pub fn was_expected_stop(&self, group: &str) -> bool {
+        let state = self.state.lock().unwrap();
+        let Some(op) = state.current.as_ref() else {
+            return false;
+        };
+        let targets_group = (op.kind == "stop" && op.group == group)
+            || (matches!(op.kind, "switch" | "full_stop" | "full_restart")
+                && op.stops.iter().any(|s| s == group));
+        if !targets_group {
+            return false;
+        }
+        if op.state == "running" {
+            return true;
+        }
+        op.finished_at
+            .is_some_and(|done| now_millis().saturating_sub(done) <= 30_000)
     }
 
     fn update(&self, id: u64, change: impl FnOnce(&mut Operation)) {
-        if let Some(operation) = self
-            .current
-            .lock()
-            .unwrap()
-            .as_mut()
-            .filter(|op| op.id == id)
-        {
-            change(operation);
+        let updated = {
+            let mut state = self.state.lock().unwrap();
+            state.current.as_mut().filter(|op| op.id == id).map(|op| {
+                change(op);
+                op.clone()
+            })
+        };
+        if let Some(op) = updated {
+            let _ = self.events.send(OperationEvent::State(Box::new(op)));
         }
     }
 
     fn log(&self, id: u64, line: String) {
-        self.update(id, |operation| {
-            if operation.log.len() == LOG_LINES {
-                operation.log.remove(0);
+        let appended = {
+            let mut state = self.state.lock().unwrap();
+            if let Some(operation) = state.current.as_mut().filter(|op| op.id == id) {
+                if operation.log.len() == LOG_LINES {
+                    operation.log.remove(0);
+                }
+                operation.log.push(line.clone());
+                true
+            } else {
+                false
             }
-            operation.log.push(line);
-        });
+        };
+        if appended {
+            let _ = self.events.send(OperationEvent::Line { id, line });
+        }
     }
 
     fn phase(&self, id: u64, phase: &'static str) {
@@ -150,6 +295,18 @@ pub enum Refusal {
         active: u64,
         pending: u64,
     },
+    /// ComfyUI is running or queueing workflows, and the request did not force it.
+    ComfyBusy { running: u64, pending: u64 },
+    /// A managed service is busy with active/queued jobs and the request did not force it.
+    ServiceBusy {
+        service: String,
+        running: u64,
+        pending: u64,
+    },
+    /// ComfyUI is not configured in `uplink.toml`.
+    NotConfigured(String),
+    /// Missing or invalid input for the requested operation.
+    BadRequest(String),
     /// Another operation is running.
     Busy(Box<Operation>),
 }
@@ -177,49 +334,52 @@ fn running(ls: &Ls, name: &str) -> bool {
         .any(|run| run.running && run.name == name)
 }
 
-/// Append one line per event to the audit log; failures to write are reported, not fatal.
-fn audit(app: &App, operation: &Operation, event: &str) {
-    use std::io::Write;
+/// Append one line per event to the audit log and broadcast to live subscribers.
+async fn audit(app: &App, operation: &Operation, event: &str) {
     let line = json!({
         "at": now_millis(), "event": event, "operation": operation.id, "kind": operation.kind,
         "group": operation.group, "stops": operation.stops, "key": operation.requested_by,
         "state": operation.state, "launch": operation.launch, "error": operation.error,
     });
-    let path = app.state_directory.join("audit.jsonl");
-    let written = std::fs::create_dir_all(&app.state_directory).and_then(|()| {
-        let mut file = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&path)?;
-        writeln!(file, "{line}")
-    });
-    if let Err(error) = written {
-        eprintln!("uplink: cannot write {}: {error}", path.display());
-    }
+    app.record_audit("control", line).await;
 }
 
 async fn forward(
     app: Arc<App>,
     id: u64,
     stream: impl AsyncRead + Unpin,
-    lines: Arc<Mutex<Vec<String>>>,
+    lines: Arc<Mutex<VecDeque<String>>>,
 ) {
     let mut reader = BufReader::new(stream).lines();
     while let Ok(Some(line)) = reader.next_line().await {
         app.control.log(id, line.clone());
-        lines.lock().unwrap().push(line);
+        let mut collected = lines.lock().unwrap();
+        if collected.len() == LOG_LINES {
+            collected.pop_front();
+        }
+        collected.push_back(line);
     }
 }
 
+fn cancelled_by(cancel: &CancelRx) -> Option<String> {
+    cancel.borrow().clone()
+}
+
 /// Run a command to its end, copying its output into the operation's log. Returns its exit
-/// status and its output lines.
+/// status and up to the last `LOG_LINES` output lines, or stops early on timeout/cancellation.
 async fn run_logged(
     app: &Arc<App>,
     id: u64,
     mut command: Command,
     what: &str,
     timeout: Duration,
-) -> Result<(ExitStatus, Vec<String>), String> {
+    cancel: Option<&mut CancelRx>,
+) -> Result<(ExitStatus, Vec<String>), StepError> {
+    if let Some(rx) = cancel.as_deref()
+        && let Some(by) = cancelled_by(rx)
+    {
+        return Err(StepError::Cancelled(by));
+    }
     command
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -227,8 +387,8 @@ async fn run_logged(
         .kill_on_drop(true);
     let mut child = command
         .spawn()
-        .map_err(|error| format!("cannot run {what}: {error}"))?;
-    let lines = Arc::new(Mutex::new(Vec::new()));
+        .map_err(|error| StepError::Failed(format!("cannot run {what}: {error}")))?;
+    let lines = Arc::new(Mutex::new(VecDeque::new()));
     let readers = [
         tokio::spawn(forward(
             app.clone(),
@@ -243,20 +403,46 @@ async fn run_logged(
             lines.clone(),
         )),
     ];
-    let status = match tokio::time::timeout(timeout, child.wait()).await {
-        Ok(status) => status.map_err(|error| format!("{what}: {error}"))?,
-        Err(_) => {
-            let _ = child.start_kill();
-            return Err(format!(
+    let wait_outcome: Result<std::io::Result<ExitStatus>, StepError> = match cancel {
+        Some(rx) => tokio::select! {
+            res = tokio::time::timeout(timeout, child.wait()) => match res {
+                Ok(status) => Ok(status),
+                Err(_) => Err(StepError::Failed(format!(
+                    "{what} did not finish within {} s",
+                    timeout.as_secs()
+                ))),
+            },
+            val = rx.wait_for(Option::is_some) => {
+                let by = val
+                    .ok()
+                    .and_then(|v| v.clone())
+                    .unwrap_or_else(|| "operator".to_owned());
+                Err(StepError::Cancelled(by))
+            }
+        },
+        None => match tokio::time::timeout(timeout, child.wait()).await {
+            Ok(status) => Ok(status),
+            Err(_) => Err(StepError::Failed(format!(
                 "{what} did not finish within {} s",
                 timeout.as_secs()
-            ));
+            ))),
+        },
+    };
+    let status = match wait_outcome {
+        Ok(status) => status.map_err(|error| StepError::Failed(format!("{what}: {error}")))?,
+        Err(err) => {
+            let _ = child.start_kill();
+            let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
+            for reader in &readers {
+                reader.abort();
+            }
+            return Err(err);
         }
     };
     for reader in readers {
         let _ = reader.await;
     }
-    let lines = std::mem::take(&mut *lines.lock().unwrap());
+    let lines: Vec<String> = std::mem::take(&mut *lines.lock().unwrap()).into();
     Ok((status, lines))
 }
 
@@ -269,22 +455,45 @@ fn last_error(lines: &[String]) -> &str {
         .unwrap_or("no output")
 }
 
-async fn stop_group(app: &Arc<App>, id: u64, name: &str) -> Result<(), String> {
+async fn stop_group(
+    app: &Arc<App>,
+    id: u64,
+    name: &str,
+    cancel: &mut CancelRx,
+) -> Result<(), StepError> {
     app.control.phase(id, "stopping");
     app.control.log(id, format!("$ flare orbit stop {name}"));
     let what = format!("flare orbit stop {name}");
-    let (status, lines) = run_logged(app, id, app.flare.stop(name), &what, STOP_TIMEOUT).await?;
+    let (status, lines) = run_logged(
+        app,
+        id,
+        app.flare.stop(name),
+        &what,
+        STOP_TIMEOUT,
+        Some(cancel),
+    )
+    .await?;
     if !status.success() {
-        return Err(format!("{what} failed ({status}): {}", last_error(&lines)));
+        return Err(StepError::Failed(format!(
+            "{what} failed ({status}): {}",
+            last_error(&lines)
+        )));
     }
     Ok(())
 }
 
 /// The configured `pre_start` command. Its failure is logged and does not stop the start: the
 /// command prepares the nodes (for example by dropping the file cache), it is not a condition.
-async fn prepare(app: &Arc<App>, id: u64, name: &str, nodes: &[String]) {
+/// Cancellation, however, stops the operation immediately.
+async fn prepare(
+    app: &Arc<App>,
+    id: u64,
+    name: &str,
+    nodes: &[String],
+    cancel: &mut CancelRx,
+) -> Result<(), StepError> {
     let Some((program, arguments)) = app.config.pre_start.split_first() else {
-        return;
+        return Ok(());
     };
     app.control.phase(id, "preparing");
     app.control
@@ -295,12 +504,23 @@ async fn prepare(app: &Arc<App>, id: u64, name: &str, nodes: &[String]) {
         .env("CHALDEA_GROUP", name)
         .env("CHALDEA_NODES", nodes.join(" "));
     let timeout = Duration::from_secs(app.config.pre_start_timeout_seconds);
-    let outcome = match run_logged(app, id, command, "the pre-start command", timeout).await {
-        Ok((status, _)) if status.success() => return,
+    let outcome = match run_logged(
+        app,
+        id,
+        command,
+        "the pre-start command",
+        timeout,
+        Some(cancel),
+    )
+    .await
+    {
+        Ok((status, _)) if status.success() => return Ok(()),
         Ok((status, _)) => format!("the pre-start command failed ({status})"),
-        Err(error) => error,
+        Err(StepError::Failed(error)) => error,
+        Err(StepError::Cancelled(by)) => return Err(StepError::Cancelled(by)),
     };
     app.control.log(id, format!("{outcome}; starting anyway"));
+    Ok(())
 }
 
 /// The launch identifier in `group LAUNCH started; once loaded, ...`.
@@ -318,45 +538,86 @@ async fn tail(app: &Arc<App>, id: u64, launch: &str) {
         .log(id, format!("$ flare orbit attach {launch}"));
     let what = format!("flare orbit attach {launch}");
     // A launch that still runs keeps the stream open; the timeout ends the read.
-    let _ = run_logged(app, id, app.flare.attach(launch), &what, TAIL_TIMEOUT).await;
+    let _ = run_logged(app, id, app.flare.attach(launch), &what, TAIL_TIMEOUT, None).await;
 }
 
-async fn start_group(app: &Arc<App>, id: u64, name: &str, nodes: &[String]) -> Result<(), String> {
-    prepare(app, id, name, nodes).await;
+async fn start_group(
+    app: &Arc<App>,
+    id: u64,
+    name: &str,
+    nodes: &[String],
+    custom_args: Option<&[String]>,
+    cancel: &mut CancelRx,
+) -> Result<(), StepError> {
+    prepare(app, id, name, nodes, cancel).await?;
     app.control.phase(id, "starting");
-    app.control
-        .log(id, format!("$ flare orbit run --name {name} --detach"));
-    let what = format!("flare orbit run --name {name} --detach");
+    let (what, cmd) = match custom_args {
+        Some(args) => (
+            format!("flare orbit run {}", args.join(" ")),
+            app.flare.run_args(args),
+        ),
+        None => (
+            format!("flare orbit run --name {name} --detach"),
+            app.flare.run(name),
+        ),
+    };
+    app.control.log(id, format!("$ {what}"));
     // No short limit: a definition whose core is not on the nodes copies it before returning.
     let limit = Duration::from_secs(app.config.start_timeout_seconds);
-    let (status, lines) = run_logged(app, id, app.flare.run(name), &what, limit).await?;
+    let (status, lines) = run_logged(app, id, cmd, &what, limit, Some(cancel)).await?;
     if !status.success() {
-        return Err(format!("{what} failed ({status}): {}", last_error(&lines)));
+        return Err(StepError::Failed(format!(
+            "{what} failed ({status}): {}",
+            last_error(&lines)
+        )));
     }
     let launch = started_launch(&lines)
-        .ok_or_else(|| format!("{what} did not name the launch it started"))?;
+        .ok_or_else(|| StepError::Failed(format!("{what} did not name the launch it started")))?;
+    // Forget the pre-start listing before exposing the launch id, so clients opening
+    // `/api/groups/{name}/logs` immediately during `loading` see the new launch.
+    app.invalidate().await;
     app.control.update(id, |operation| {
         operation.launch = Some(launch.clone());
         operation.phase = "loading";
     });
 
     let deadline = Instant::now() + limit;
-    let mut checked = Instant::now();
+    let mut checked = Instant::now()
+        .checked_sub(FALLBACK_POLL)
+        .unwrap_or_else(Instant::now);
     loop {
+        if let Some(by) = cancelled_by(cancel) {
+            return Err(StepError::Cancelled(by));
+        }
         match app.store.launch(&launch) {
             Some(state) if state.serving => return Ok(()),
             Some(state) if !state.running => {
                 tail(app, id, &launch).await;
-                return Err(format!(
+                return Err(StepError::Failed(format!(
                     "launch {launch} exited with status {} before serving",
                     state.exit.unwrap_or(-1)
-                ));
+                )));
             }
             _ => {}
         }
-        // Without the metrics stream a launch that died would go unnoticed; ask the listing.
-        if !app.store.alive() && checked.elapsed() >= Duration::from_secs(5) {
+        // Without a live metrics stream, fall back to one-shot `flare orbit metrics` (which sees
+        // both serving readiness and early exit), then `flare orbit ls` if metrics itself fails.
+        if !app.store.alive() && checked.elapsed() >= FALLBACK_POLL {
             checked = Instant::now();
+            let sample = tokio::select! {
+                res = app.flare.metrics_once() => res,
+                val = cancel.wait_for(Option::is_some) => {
+                    let by = val
+                        .ok()
+                        .and_then(|v| v.clone())
+                        .unwrap_or_else(|| "operator".to_owned());
+                    return Err(StepError::Cancelled(by));
+                }
+            };
+            if let Ok(sample) = sample {
+                app.store.ingest_fallback(&sample);
+                continue;
+            }
             if let Ok(ls) = app.flare.ls().await {
                 let runs: Vec<_> = ls
                     .nodes
@@ -366,59 +627,358 @@ async fn start_group(app: &Arc<App>, id: u64, name: &str, nodes: &[String]) -> R
                     .collect();
                 if !runs.is_empty() && runs.iter().all(|run| !run.running) {
                     tail(app, id, &launch).await;
-                    return Err(format!("launch {launch} exited before serving"));
+                    return Err(StepError::Failed(format!(
+                        "launch {launch} exited before serving"
+                    )));
                 }
             }
         }
         if Instant::now() >= deadline {
-            return Err(format!(
+            return Err(StepError::Failed(format!(
                 "launch {launch} did not serve within {} s; it is left running",
                 limit.as_secs()
-            ));
+            )));
         }
-        tokio::time::sleep(POLL).await;
+        tokio::select! {
+            _ = tokio::time::sleep(POLL) => {}
+            val = cancel.wait_for(Option::is_some) => {
+                let by = val
+                    .ok()
+                    .and_then(|v| v.clone())
+                    .unwrap_or_else(|| "operator".to_owned());
+                return Err(StepError::Cancelled(by));
+            }
+        }
     }
 }
 
-/// Carry an operation to its end and record the result.
-async fn carry(app: Arc<App>, operation: Operation, nodes: Vec<String>) {
-    let id = operation.id;
-    audit(&app, &operation, "requested");
-    let result = async {
-        for name in &operation.stops {
-            stop_group(&app, id, name).await?;
+async fn start_comfy_step(
+    app: &Arc<App>,
+    id: u64,
+    cfg: &ComfyConfig,
+    cancel: &mut CancelRx,
+) -> Result<(), StepError> {
+    let Some((program, args)) = cfg.start.split_first() else {
+        return Err(StepError::Failed(
+            "[comfy].start command is not configured in uplink.toml".into(),
+        ));
+    };
+    app.control.phase(id, "starting_comfy");
+    app.control.log(id, format!("$ {}", cfg.start.join(" ")));
+    let timeout = Duration::from_secs(cfg.start_timeout_seconds.max(10));
+    let mut cmd = Command::new(program);
+    cmd.args(args);
+    let (status, lines) = run_logged(app, id, cmd, "comfy start", timeout, Some(cancel)).await?;
+    if !status.success() {
+        return Err(StepError::Failed(format!(
+            "comfy start failed ({status}): {}",
+            last_error(&lines)
+        )));
+    }
+    let deadline = Instant::now() + timeout;
+    loop {
+        if let Some(by) = cancelled_by(cancel) {
+            return Err(StepError::Cancelled(by));
         }
-        match operation.kind {
-            "stop" => stop_group(&app, id, &operation.group).await,
-            _ => start_group(&app, id, &operation.group, &nodes).await,
+        let state = comfy::probe_once(cfg).await;
+        let ready = state.state == "ready";
+        app.store.set_comfy(state);
+        if ready {
+            return Ok(());
+        }
+        if Instant::now() >= deadline {
+            return Err(StepError::Failed(format!(
+                "ComfyUI did not become ready within {} s",
+                timeout.as_secs()
+            )));
+        }
+        tokio::select! {
+            _ = tokio::time::sleep(Duration::from_millis(500)) => {}
+            val = cancel.wait_for(Option::is_some) => {
+                let by = val
+                    .ok()
+                    .and_then(|v| v.clone())
+                    .unwrap_or_else(|| "operator".to_owned());
+                return Err(StepError::Cancelled(by));
+            }
         }
     }
+}
+
+async fn stop_comfy_step(
+    app: &Arc<App>,
+    id: u64,
+    cfg: &ComfyConfig,
+    cancel: &mut CancelRx,
+) -> Result<(), StepError> {
+    let Some((program, args)) = cfg.stop.split_first() else {
+        return Err(StepError::Failed(
+            "[comfy].stop command is not configured in uplink.toml".into(),
+        ));
+    };
+    app.control.phase(id, "stopping_comfy");
+    app.control.log(id, format!("$ {}", cfg.stop.join(" ")));
+    let timeout = Duration::from_secs(cfg.stop_timeout_seconds.max(5));
+    let mut cmd = Command::new(program);
+    cmd.args(args);
+    let (status, lines) = run_logged(app, id, cmd, "comfy stop", timeout, Some(cancel)).await?;
+    if !status.success() {
+        return Err(StepError::Failed(format!(
+            "comfy stop failed ({status}): {}",
+            last_error(&lines)
+        )));
+    }
+    let state = comfy::probe_once(cfg).await;
+    app.store.set_comfy(state);
+    Ok(())
+}
+
+/// Plan of steps executed by `carry`.
+#[derive(Default)]
+struct Plan {
+    nodes: Vec<String>,
+    stop_comfy_first: bool,
+    start_flare: bool,
+    custom_run_args: Option<Vec<String>>,
+    start_comfy_after: bool,
+    purge_only: bool,
+    service_start: Option<RegisteredService>,
+    service_stop: Option<RegisteredService>,
+}
+
+/// Carry an operation to its end and record the result.
+async fn carry(app: Arc<App>, operation: Operation, plan: Plan, mut cancel: CancelRx) {
+    let id = operation.id;
+    audit(&app, &operation, "requested").await;
+    let result = async {
+        if plan.stop_comfy_first
+            && let Some(cfg) = app.config.comfy.as_ref()
+        {
+            stop_comfy_step(&app, id, cfg, &mut cancel).await?;
+        }
+        for name in &operation.stops {
+            stop_group(&app, id, name, &mut cancel).await?;
+        }
+        if operation.kind == "stop" {
+            stop_group(&app, id, &operation.group, &mut cancel).await?;
+        }
+        if let Some(svc) = &plan.service_start {
+            start_service_step(&app, id, svc, &mut cancel).await?;
+            return Ok(());
+        }
+        if let Some(svc) = &plan.service_stop {
+            stop_service_step(&app, id, svc, &mut cancel).await?;
+            return Ok(());
+        }
+        if plan.purge_only {
+            let (program, arguments) = app.config.pre_start.split_first().ok_or_else(|| {
+                StepError::Failed("pre_start is not configured in uplink.toml".into())
+            })?;
+            app.control.phase(id, "preparing");
+            app.control
+                .log(id, format!("$ {}", app.config.pre_start.join(" ")));
+            let mut command = Command::new(program);
+            command
+                .args(arguments)
+                .env("CHALDEA_GROUP", &operation.group)
+                .env("CHALDEA_NODES", plan.nodes.join(" "));
+            let timeout = Duration::from_secs(app.config.pre_start_timeout_seconds);
+            let (status, lines) = run_logged(
+                &app,
+                id,
+                command,
+                "cluster cache purge",
+                timeout,
+                Some(&mut cancel),
+            )
+            .await?;
+            if !status.success() {
+                return Err(StepError::Failed(format!(
+                    "cluster cache purge failed ({status}): {}",
+                    last_error(&lines)
+                )));
+            }
+            return Ok(());
+        }
+        if plan.start_flare {
+            start_group(
+                &app,
+                id,
+                &operation.group,
+                &plan.nodes,
+                plan.custom_run_args.as_deref(),
+                &mut cancel,
+            )
+            .await?;
+        }
+        if plan.start_comfy_after
+            && let Some(cfg) = app.config.comfy.as_ref()
+        {
+            start_comfy_step(&app, id, cfg, &mut cancel).await?;
+        }
+        Ok(())
+    }
     .await;
-    app.control.update(id, |operation| {
-        operation.finished_at = Some(now_millis());
+    let audit_event = match &result {
+        Err(StepError::Cancelled(_)) => "cancelled",
+        _ => "finished",
+    };
+    let finished_at = now_millis();
+    let apply_outcome = |operation: &mut Operation| {
+        operation.finished_at = Some(finished_at);
         match &result {
             Ok(()) => {
                 operation.state = "succeeded";
-                operation.phase = if operation.kind == "stop" {
-                    "stopped"
-                } else {
-                    "serving"
+                operation.phase = match operation.kind {
+                    "stop" | "comfy_stop" | "full_stop" | "service_stop" => "stopped",
+                    "comfy_start" | "full_start" | "full_restart" | "service_start" => "ready",
+                    "purge" => "purged",
+                    _ => "serving",
                 };
             }
-            Err(error) => {
+            Err(StepError::Failed(error)) => {
                 operation.state = "failed";
                 operation.error = Some(error.clone());
             }
+            Err(StepError::Cancelled(by)) => {
+                operation.state = "cancelled";
+                operation.error = Some(format!("cancelled by {by}"));
+            }
         }
-    });
+    };
+    // Invalidate cached listings and append the final audit record before publishing the terminal
+    // operation state, so callers observing `state != "running"` immediately see fresh state.
     app.invalidate().await;
-    if let Some(finished) = app
+    let finished_snapshot = app
         .control
         .snapshot()
         .filter(|operation| operation.id == id)
-    {
-        audit(&app, &finished, "finished");
+        .map(|mut operation| {
+            apply_outcome(&mut operation);
+            operation
+        });
+    if let Some(finished) = &finished_snapshot {
+        audit(&app, finished, audit_event).await;
     }
+    app.control.update(id, apply_outcome);
+    app.control.clear_cancel(id);
+    if let Some(finished) = finished_snapshot
+        && finished.state == "failed"
+        && matches!(
+            finished.kind,
+            "start" | "switch" | "comfy_start" | "full_start" | "full_restart"
+        )
+        && app.config.notify.on_start_failure
+    {
+        let title = format!("Chaldea: {} {} failed", finished.kind, finished.group);
+        let body = finished
+            .error
+            .as_deref()
+            .unwrap_or("operation failed")
+            .to_owned();
+        let _ = notify::send(&app.config.notify, &title, "high", "rotating_light", &body).await;
+    }
+}
+
+/// Inspect a live cluster snapshot for GPUs actively reporting `HW-THERM` or `SW-THERM`
+/// throttle reasons, returning `(node_name, gpu_index, temp_c, reasons)`.
+pub fn detect_thermal_throttles(live: &Value) -> Vec<(String, u64, Option<u64>, Vec<String>)> {
+    let mut alerts = Vec::new();
+    let Some(nodes) = live["nodes"].as_object() else {
+        return alerts;
+    };
+    for (node_name, node) in nodes {
+        let Some(gpus) = node["gpus"].as_array() else {
+            continue;
+        };
+        for gpu in gpus {
+            let reasons: Vec<String> = gpu["throttle_reasons"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .filter(|r| matches!(*r, "HW-THERM" | "SW-THERM"))
+                .map(str::to_owned)
+                .collect();
+            if !reasons.is_empty() {
+                let idx = gpu["index"].as_u64().unwrap_or(0);
+                let temp = gpu["temperature"].as_u64();
+                alerts.push((node_name.clone(), idx, temp, reasons));
+            }
+        }
+    }
+    alerts
+}
+
+/// Spawn a watchdog for serving groups that stop outside an operator stop/switch (recording
+/// `last_crash` and sending an `ntfy` alert) and debounced GPU thermal-throttle alerts.
+/// Subscribes synchronously before spawning so no exit event can be missed.
+pub fn spawn_exit_watcher(app: Arc<App>) -> tokio::task::JoinHandle<()> {
+    let mut rx = app.store.subscribe_exits();
+    tokio::spawn(async move {
+        let mut thermal_tick = tokio::time::interval(Duration::from_secs(10));
+        thermal_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut last_thermal_alert: std::collections::HashMap<String, Instant> =
+            std::collections::HashMap::new();
+        let thermal_cooldown = Duration::from_secs(900);
+
+        loop {
+            tokio::select! {
+                res = rx.recv() => {
+                    let event = match res {
+                        Ok(ev) => ev,
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                    };
+                    if app.control.was_expected_stop(&event.group) {
+                        continue;
+                    }
+                    app.store.record_crash(event.clone());
+                    let exit_note = match event.exit {
+                        Some(137) => "exit 137 (SIGKILL / likely OOM)".to_owned(),
+                        Some(code) => format!("exit {code}"),
+                        None => "exited unexpectedly".to_owned(),
+                    };
+                    let model = event.model.as_deref().unwrap_or(&event.group);
+                    eprintln!(
+                        "uplink: unexpected exit of serving group {} ({model}, launch {}): {exit_note}",
+                        event.group, event.launch
+                    );
+                    if app.config.notify.on_unexpected_exit {
+                        let title = format!("Chaldea: {} exited unexpectedly", event.group);
+                        let body = format!(
+                            "Serving model {model} (launch {}) stopped outside an operator stop/switch: {exit_note}.",
+                            event.launch
+                        );
+                        let _ = notify::send(&app.config.notify, &title, "urgent", "skull", &body).await;
+                    }
+                }
+                _ = thermal_tick.tick() => {
+                    if !app.config.notify.on_thermal_throttle || app.config.notify.ntfy_url.is_none() {
+                        continue;
+                    }
+                    let live = app.store.live();
+                    for (node, gpu_idx, temp_c, reasons) in detect_thermal_throttles(&live) {
+                        let key = format!("{node}:{gpu_idx}");
+                        if last_thermal_alert
+                            .get(&key)
+                            .is_some_and(|at| at.elapsed() < thermal_cooldown)
+                        {
+                            continue;
+                        }
+                        last_thermal_alert.insert(key, Instant::now());
+                        let temp_note = temp_c.map(|t| format!(" at {t} C")).unwrap_or_default();
+                        let title = format!("Chaldea: thermal throttling on {node}");
+                        let body = format!(
+                            "{node} GPU {gpu_idx} reported {}{temp_note}.",
+                            reasons.join(", ")
+                        );
+                        let _ = notify::send(&app.config.notify, &title, "high", "fire", &body).await;
+                    }
+                }
+            }
+        }
+    })
 }
 
 /// Start `name`, a saved group. Refused while other groups hold its nodes.
@@ -460,6 +1020,263 @@ fn active(app: &App, groups: &[String]) -> Option<Refusal> {
     })
 }
 
+async fn start_service_step(
+    app: &Arc<App>,
+    id: u64,
+    svc: &RegisteredService,
+    cancel: &mut CancelRx,
+) -> Result<(), StepError> {
+    let cfg: &ServiceConfig = &svc.config;
+    let words = services::lifecycle_words(cfg, true).map_err(StepError::Failed)?;
+    let orbit_addrs = crate::ssh::load_orbit_addresses(
+        app.config
+            .ssh
+            .orbit_config
+            .as_deref()
+            .or(app.config.orbit_config.as_deref()),
+    );
+    let node = services::effective_node(cfg);
+    let (cmd, display) =
+        services::wrap_for_node(&node, &words, &app.config.ssh, &orbit_addrs)
+            .map_err(StepError::Failed)?;
+    app.control.phase(id, "starting_service");
+    app.control.log(id, format!("$ {display}"));
+    let timeout = Duration::from_secs(cfg.start_timeout_seconds.max(15));
+    let (status, lines) = run_logged(
+        app,
+        id,
+        cmd,
+        &format!("start service {}", cfg.id),
+        timeout,
+        Some(cancel),
+    )
+    .await?;
+    if !status.success() {
+        return Err(StepError::Failed(format!(
+            "starting service {} failed ({status}): {}",
+            cfg.id,
+            last_error(&lines)
+        )));
+    }
+    app.control.phase(id, "loading");
+    let deadline = Instant::now() + timeout;
+    loop {
+        if let Some(by) = cancelled_by(cancel) {
+            return Err(StepError::Cancelled(by));
+        }
+        let st = services::probe_once(svc, &orbit_addrs).await;
+        app.services.set_status(st.clone());
+        app.store.set_services(app.services.all_statuses());
+        if st.state == "ready" {
+            return Ok(());
+        }
+        if Instant::now() >= deadline {
+            return Err(StepError::Failed(format!(
+                "service {} did not become ready within {} s",
+                cfg.id,
+                timeout.as_secs()
+            )));
+        }
+        tokio::select! {
+            _ = tokio::time::sleep(Duration::from_secs(1)) => {}
+            val = cancel.wait_for(Option::is_some) => {
+                let by = val
+                    .ok()
+                    .and_then(|v| v.clone())
+                    .unwrap_or_else(|| "operator".to_owned());
+                return Err(StepError::Cancelled(by));
+            }
+        }
+    }
+}
+
+async fn stop_service_step(
+    app: &Arc<App>,
+    id: u64,
+    svc: &RegisteredService,
+    cancel: &mut CancelRx,
+) -> Result<(), StepError> {
+    let cfg: &ServiceConfig = &svc.config;
+    let words = services::lifecycle_words(cfg, false).map_err(StepError::Failed)?;
+    let orbit_addrs = crate::ssh::load_orbit_addresses(
+        app.config
+            .ssh
+            .orbit_config
+            .as_deref()
+            .or(app.config.orbit_config.as_deref()),
+    );
+    let node = services::effective_node(cfg);
+    let (cmd, display) =
+        services::wrap_for_node(&node, &words, &app.config.ssh, &orbit_addrs)
+            .map_err(StepError::Failed)?;
+    app.control.phase(id, "stopping_service");
+    app.control.log(id, format!("$ {display}"));
+    let timeout = Duration::from_secs(cfg.stop_timeout_seconds.max(10));
+    let (status, lines) = run_logged(
+        app,
+        id,
+        cmd,
+        &format!("stop service {}", cfg.id),
+        timeout,
+        Some(cancel),
+    )
+    .await?;
+    if !status.success() {
+        return Err(StepError::Failed(format!(
+            "stopping service {} failed ({status}): {}",
+            cfg.id,
+            last_error(&lines)
+        )));
+    }
+    let st = services::probe_once(svc, &orbit_addrs).await;
+    app.services.set_status(st);
+    app.store.set_services(app.services.all_statuses());
+    Ok(())
+}
+
+/// Start one registered service (`POST /api/services/{id}/start`).
+pub async fn service_start(app: &Arc<App>, id: &str, key: &str) -> Result<Operation, Refusal> {
+    if let Some(running) = app.control.running() {
+        return Err(Refusal::Busy(Box::new(running)));
+    }
+    let Some(svc) = app.services.get(id) else {
+        return Err(Refusal::NotConfigured(format!("no service named '{id}'")));
+    };
+    if let Err(err) = services::lifecycle_words(&svc.config, true) {
+        return Err(Refusal::BadRequest(err));
+    }
+    let orbit_addrs = crate::ssh::load_orbit_addresses(
+        app.config
+            .ssh
+            .orbit_config
+            .as_deref()
+            .or(app.config.orbit_config.as_deref()),
+    );
+    let st = services::probe_once(&svc, &orbit_addrs).await;
+    app.services.set_status(st.clone());
+    app.store.set_services(app.services.all_statuses());
+    if st.state == "ready" {
+        return Err(Refusal::State(format!("service '{id}' is already ready")));
+    }
+    let (operation, cancel_rx) = app
+        .control
+        .begin(
+            "service_start",
+            id,
+            Vec::new(),
+            "starting_service",
+            None,
+            key,
+        )
+        .map_err(Refusal::Busy)?;
+    let plan = Plan {
+        service_start: Some(svc),
+        ..Plan::default()
+    };
+    tokio::spawn(carry(app.clone(), operation.clone(), plan, cancel_rx));
+    Ok(operation)
+}
+
+/// Stop one registered service (`POST /api/services/{id}/stop`), refusing busy ComfyUI queues
+/// unless `force` is set.
+pub async fn service_stop(
+    app: &Arc<App>,
+    id: &str,
+    key: &str,
+    force: bool,
+) -> Result<Operation, Refusal> {
+    if let Some(running) = app.control.running() {
+        return Err(Refusal::Busy(Box::new(running)));
+    }
+    let Some(svc) = app.services.get(id) else {
+        return Err(Refusal::NotConfigured(format!("no service named '{id}'")));
+    };
+    if let Err(err) = services::lifecycle_words(&svc.config, false) {
+        return Err(Refusal::BadRequest(err));
+    }
+    let orbit_addrs = crate::ssh::load_orbit_addresses(
+        app.config
+            .ssh
+            .orbit_config
+            .as_deref()
+            .or(app.config.orbit_config.as_deref()),
+    );
+    let st = services::probe_once(&svc, &orbit_addrs).await;
+    app.services.set_status(st.clone());
+    app.store.set_services(app.services.all_statuses());
+    if st.state == "stopped" {
+        return Err(Refusal::State(format!("service '{id}' is already stopped")));
+    }
+    if !force && st.busy {
+        return Err(Refusal::ServiceBusy {
+            service: id.to_owned(),
+            running: st.running,
+            pending: st.pending,
+        });
+    }
+    let (operation, cancel_rx) = app
+        .control
+        .begin(
+            "service_stop",
+            id,
+            Vec::new(),
+            "stopping_service",
+            None,
+            key,
+        )
+        .map_err(Refusal::Busy)?;
+    let plan = Plan {
+        service_stop: Some(svc),
+        ..Plan::default()
+    };
+    tokio::spawn(carry(app.clone(), operation.clone(), plan, cancel_rx));
+    Ok(operation)
+}
+
+async fn overlap_kv_warning(app: &App, target_nodes: &[String]) -> Option<String> {
+    let mut hits = app.services.overlapping_warnings(target_nodes);
+    // Preserve legacy `[comfy]` live probe fallback if the background service poller hasn't ticked yet.
+    if hits.is_empty()
+        && let Some(cfg) = app.config.comfy.as_ref()
+    {
+        let local = crate::sys::hostname_short();
+        let cluster_has_local = app
+            .store
+            .live()["nodes"]
+            .as_object()
+            .is_some_and(|nodes| nodes.keys().any(|k| k.eq_ignore_ascii_case(&local)));
+        let on_target = target_nodes.is_empty()
+            || !cluster_has_local
+            || target_nodes.iter().any(|n| n.eq_ignore_ascii_case(&local));
+        if on_target {
+            let st = match app.store.comfy() {
+                Some(s) => s,
+                None => comfy::probe_once(cfg).await,
+            };
+            if st.state != "stopped" {
+                hits.push(("ComfyUI".into(), local));
+            }
+        }
+    }
+    if hits.is_empty() {
+        return None;
+    }
+    if hits.len() == 1 {
+        let (name, node) = &hits[0];
+        return Some(format!(
+            "{name} is running on {node}; the new launch will receive less KV cache"
+        ));
+    }
+    let labels: Vec<String> = hits
+        .into_iter()
+        .map(|(name, node)| format!("{name} on {node}"))
+        .collect();
+    Some(format!(
+        "{} are running on target nodes; the new launch will receive less KV cache",
+        labels.join(", ")
+    ))
+}
+
 async fn request(
     app: &Arc<App>,
     kind: &'static str,
@@ -467,6 +1284,10 @@ async fn request(
     key: &str,
     force: bool,
 ) -> Result<Operation, Refusal> {
+    // Reject at once while another operation runs, avoiding an unnecessary `flare orbit ls`.
+    if let Some(running) = app.control.running() {
+        return Err(Refusal::Busy(Box::new(running)));
+    }
     // Decide on a fresh listing, not a cached one.
     app.invalidate().await;
     let ls = app
@@ -502,12 +1323,958 @@ async fn request(
         }
         (holders, saved.nodes.clone())
     };
-    let operation = app
+    let warning = if kind != "stop" {
+        overlap_kv_warning(app, &nodes).await
+    } else {
+        None
+    };
+    let initial_phase = if kind == "start" {
+        "preparing"
+    } else {
+        "stopping"
+    };
+    let (operation, cancel_rx) = app
         .control
-        .begin(kind, name, stops, key)
+        .begin(kind, name, stops, initial_phase, warning, key)
         .map_err(Refusal::Busy)?;
-    tokio::spawn(carry(app.clone(), operation.clone(), nodes));
+    let plan = Plan {
+        nodes,
+        start_flare: kind != "stop",
+        ..Plan::default()
+    };
+    tokio::spawn(carry(app.clone(), operation.clone(), plan, cancel_rx));
     Ok(operation)
+}
+
+fn require_comfy(app: &App) -> Result<&ComfyConfig, Refusal> {
+    app.config
+        .comfy
+        .as_ref()
+        .ok_or_else(|| Refusal::NotConfigured("ComfyUI is not configured in uplink.toml".into()))
+}
+
+/// Start ComfyUI alone via `[comfy].start`.
+pub async fn comfy_start(app: &Arc<App>, key: &str) -> Result<Operation, Refusal> {
+    if let Some(running) = app.control.running() {
+        return Err(Refusal::Busy(Box::new(running)));
+    }
+    let cfg = require_comfy(app)?.clone();
+    let st = comfy::probe_once(&cfg).await;
+    app.store.set_comfy(st.clone());
+    if st.state == "ready" {
+        return Err(Refusal::State("ComfyUI is already ready".into()));
+    }
+    let (operation, cancel_rx) = app
+        .control
+        .begin("comfy_start", "comfy", Vec::new(), "starting_comfy", None, key)
+        .map_err(Refusal::Busy)?;
+    let plan = Plan {
+        start_comfy_after: true,
+        ..Plan::default()
+    };
+    tokio::spawn(carry(app.clone(), operation.clone(), plan, cancel_rx));
+    Ok(operation)
+}
+
+/// Stop ComfyUI alone via `[comfy].stop`. Refused while workflows run/queue unless `force`.
+pub async fn comfy_stop(app: &Arc<App>, key: &str, force: bool) -> Result<Operation, Refusal> {
+    if let Some(running) = app.control.running() {
+        return Err(Refusal::Busy(Box::new(running)));
+    }
+    let cfg = require_comfy(app)?.clone();
+    let st = comfy::probe_once(&cfg).await;
+    app.store.set_comfy(st.clone());
+    if st.state == "stopped" {
+        return Err(Refusal::State("ComfyUI is not running".into()));
+    }
+    if st.busy && !force {
+        return Err(Refusal::ComfyBusy {
+            running: st.running,
+            pending: st.pending,
+        });
+    }
+    let (operation, cancel_rx) = app
+        .control
+        .begin("comfy_stop", "comfy", Vec::new(), "stopping_comfy", None, key)
+        .map_err(Refusal::Busy)?;
+    let plan = Plan {
+        stop_comfy_first: true,
+        ..Plan::default()
+    };
+    tokio::spawn(carry(app.clone(), operation.clone(), plan, cancel_rx));
+    Ok(operation)
+}
+
+/// Full start: Flare group first (for full KV sizing), then ComfyUI.
+pub async fn full_start(
+    app: &Arc<App>,
+    group: Option<String>,
+    key: &str,
+) -> Result<Operation, Refusal> {
+    if let Some(running) = app.control.running() {
+        return Err(Refusal::Busy(Box::new(running)));
+    }
+    let cfg = require_comfy(app)?.clone();
+    let target = group
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| cfg.default_group.clone())
+        .ok_or_else(|| {
+            Refusal::BadRequest(
+                "specify {\"group\": \"NAME\"} or set [comfy].default_group in uplink.toml".into(),
+            )
+        })?;
+    app.invalidate().await;
+    let ls = app
+        .ls()
+        .await
+        .map_err(|error| Refusal::State(format!("cannot list the groups: {error}")))?;
+    let saved = ls
+        .saved
+        .iter()
+        .find(|s| s.name == target)
+        .ok_or_else(|| Refusal::Unknown(target.clone()))?;
+    let flare_running = running(&ls, &target);
+    if !flare_running {
+        let h = holders(&ls, &saved.nodes);
+        if !h.is_empty() {
+            return Err(Refusal::Held {
+                group: target,
+                holders: h,
+            });
+        }
+    }
+    let comfy_st = comfy::probe_once(&cfg).await;
+    app.store.set_comfy(comfy_st.clone());
+    let comfy_ready = comfy_st.state == "ready";
+    if flare_running && comfy_ready {
+        return Err(Refusal::State(format!(
+            "group {target} and ComfyUI are already running"
+        )));
+    }
+    let initial_phase = if !flare_running {
+        "preparing"
+    } else {
+        "starting_comfy"
+    };
+    let (operation, cancel_rx) = app
+        .control
+        .begin("full_start", &target, Vec::new(), initial_phase, None, key)
+        .map_err(Refusal::Busy)?;
+    let plan = Plan {
+        nodes: saved.nodes.clone(),
+        start_flare: !flare_running,
+        start_comfy_after: !comfy_ready,
+        ..Plan::default()
+    };
+    tokio::spawn(carry(app.clone(), operation.clone(), plan, cancel_rx));
+    Ok(operation)
+}
+
+/// Full stop: ComfyUI first, then any running Flare group(s).
+pub async fn full_stop(app: &Arc<App>, key: &str, force: bool) -> Result<Operation, Refusal> {
+    if let Some(running) = app.control.running() {
+        return Err(Refusal::Busy(Box::new(running)));
+    }
+    let cfg = require_comfy(app)?.clone();
+    app.invalidate().await;
+    let ls = app
+        .ls()
+        .await
+        .map_err(|error| Refusal::State(format!("cannot list the groups: {error}")))?;
+    let running_groups = holders(&ls, &[]);
+    let comfy_st = comfy::probe_once(&cfg).await;
+    app.store.set_comfy(comfy_st.clone());
+    let comfy_running = comfy_st.state != "stopped";
+    if !comfy_running && running_groups.is_empty() {
+        return Err(Refusal::State(
+            "neither Flare nor ComfyUI is running".into(),
+        ));
+    }
+    if !force {
+        if comfy_st.busy {
+            return Err(Refusal::ComfyBusy {
+                running: comfy_st.running,
+                pending: comfy_st.pending,
+            });
+        }
+        if let Some(refusal) = active(app, &running_groups) {
+            return Err(refusal);
+        }
+    }
+    let initial_phase = if comfy_running {
+        "stopping_comfy"
+    } else {
+        "stopping"
+    };
+    let label = running_groups
+        .first()
+        .cloned()
+        .unwrap_or_else(|| "comfy".to_owned());
+    let (operation, cancel_rx) = app
+        .control
+        .begin("full_stop", &label, running_groups, initial_phase, None, key)
+        .map_err(Refusal::Busy)?;
+    let plan = Plan {
+        stop_comfy_first: comfy_running,
+        ..Plan::default()
+    };
+    tokio::spawn(carry(app.clone(), operation.clone(), plan, cancel_rx));
+    Ok(operation)
+}
+
+/// Full restart: stop ComfyUI -> stop running Flare -> start target Flare -> start ComfyUI.
+pub async fn full_restart(
+    app: &Arc<App>,
+    group: Option<String>,
+    key: &str,
+    force: bool,
+) -> Result<Operation, Refusal> {
+    if let Some(running) = app.control.running() {
+        return Err(Refusal::Busy(Box::new(running)));
+    }
+    let cfg = require_comfy(app)?.clone();
+    app.invalidate().await;
+    let ls = app
+        .ls()
+        .await
+        .map_err(|error| Refusal::State(format!("cannot list the groups: {error}")))?;
+    let running_groups = holders(&ls, &[]);
+    let target = group
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| running_groups.first().cloned())
+        .or_else(|| cfg.default_group.clone())
+        .ok_or_else(|| {
+            Refusal::BadRequest(
+                "specify {\"group\": \"NAME\"} or set [comfy].default_group in uplink.toml".into(),
+            )
+        })?;
+    let saved = ls
+        .saved
+        .iter()
+        .find(|s| s.name == target)
+        .ok_or_else(|| Refusal::Unknown(target.clone()))?;
+    let comfy_st = comfy::probe_once(&cfg).await;
+    app.store.set_comfy(comfy_st.clone());
+    let comfy_running = comfy_st.state != "stopped";
+    if !force {
+        if comfy_st.busy {
+            return Err(Refusal::ComfyBusy {
+                running: comfy_st.running,
+                pending: comfy_st.pending,
+            });
+        }
+        if let Some(refusal) = active(app, &running_groups) {
+            return Err(refusal);
+        }
+    }
+    let initial_phase = if comfy_running {
+        "stopping_comfy"
+    } else if !running_groups.is_empty() {
+        "stopping"
+    } else {
+        "preparing"
+    };
+    let (operation, cancel_rx) = app
+        .control
+        .begin(
+            "full_restart",
+            &target,
+            running_groups,
+            initial_phase,
+            None,
+            key,
+        )
+        .map_err(Refusal::Busy)?;
+    let plan = Plan {
+        nodes: saved.nodes.clone(),
+        stop_comfy_first: comfy_running,
+        start_flare: true,
+        start_comfy_after: true,
+        ..Plan::default()
+    };
+    tokio::spawn(carry(app.clone(), operation.clone(), plan, cancel_rx));
+    Ok(operation)
+}
+
+// ---- Structured `flare orbit run` builder, dynamic node launch, and `flare orbit rm` -----------
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct OrbitRunSpec {
+    /// HF repo (`ORG/MODEL[@REV]`), absolute path (`/path/to/core`), or `NODE:/absolute/path`.
+    pub core: String,
+    /// Optional explicit ordered target nodes (e.g. `["spark-2", "spark-3"]`; first is rank 0).
+    pub nodes: Vec<String>,
+    /// Optional group name; required when `persistent = true`.
+    pub name: Option<String>,
+    /// When true, passes `--persistent` so `flare orbit run` itself saves the group into `orbit.toml`.
+    pub persistent: bool,
+    /// When true, passes `--dry-run` to preview placement without launching.
+    pub dry_run: bool,
+    /// Fabric transport override: `"auto"` (default, uses `[topology]`), `"direct"`, `"ring"`
+    /// (`--roce-ring`), or `"chain"` (`--roce-chain`).
+    pub roce_topology: Option<String>,
+    pub host: Option<String>,
+    pub port: Option<u16>,
+    pub served_model_name: Option<String>,
+    pub embedding_table_storage: Option<String>,
+    pub embedding_table_cache_size: Option<String>,
+    pub embedding_table_workers: Option<u32>,
+    pub embedding_table_resident_scales: Option<bool>,
+    pub mtp_draft_tokens: Option<u32>,
+    pub mtp_adaptive_verification: Option<bool>,
+    pub mtp_adaptive_verification_alpha: Option<f64>,
+    pub lossless_kv_compression: Option<String>,
+    pub memory_limit: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct BuiltOrbitRun {
+    pub args: Vec<String>,
+    pub command: String,
+    pub persistent: bool,
+    pub dry_run: bool,
+    pub nodes: Vec<String>,
+    pub roce_flag: Option<String>,
+    pub transport: String,
+    pub warnings: Vec<String>,
+}
+
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+pub struct PlacementOption {
+    pub nodes: Vec<String>,
+    pub roce_flag: Option<String>,
+    pub transport: String,
+    pub port_suggestion: u16,
+}
+
+/// Choose the first free serving port starting at 7777 (avoiding any port currently in use).
+pub fn suggest_serving_port(used_ports: &[u16]) -> u16 {
+    (7777u16..=7899)
+        .find(|p| !used_ports.contains(p))
+        .unwrap_or(8000)
+}
+
+/// Ordered ring/chain node sequence from `[topology].nodes`, falling back to `cluster_nodes`.
+pub fn ordered_topology_nodes(topology: &TopologyConfig, cluster_nodes: &[String]) -> Vec<String> {
+    if !topology.nodes.is_empty() {
+        topology.nodes.clone()
+    } else {
+        cluster_nodes.to_vec()
+    }
+}
+
+/// Compute all physically valid free node placements of size `tp_size` for the configured
+/// interconnect topology (`switched`, `ring`, or `chain`), along with the required RoCE flag.
+pub fn compute_placements(
+    topology: &TopologyConfig,
+    cluster_nodes: &[String],
+    busy_nodes: &[String],
+    tp_size: usize,
+    used_ports: &[u16],
+) -> Vec<PlacementOption> {
+    if tp_size == 0 {
+        return Vec::new();
+    }
+    let ordered = ordered_topology_nodes(topology, cluster_nodes);
+    let n = ordered.len();
+    if n < tp_size {
+        return Vec::new();
+    }
+    let is_free = |node: &str| !busy_nodes.iter().any(|b| b == node);
+    let port_suggestion = suggest_serving_port(used_ports);
+    let mut out = Vec::new();
+
+    if tp_size == 1 {
+        for node in &ordered {
+            if is_free(node) {
+                out.push(PlacementOption {
+                    nodes: vec![node.clone()],
+                    roce_flag: None,
+                    transport: "local".into(),
+                    port_suggestion,
+                });
+            }
+        }
+        return out;
+    }
+
+    match topology.kind {
+        TopologyKind::Switched => {
+            let free: Vec<String> = ordered
+                .iter()
+                .filter(|node| is_free(node))
+                .cloned()
+                .collect();
+            if free.len() < tp_size {
+                return out;
+            }
+            for start in 0..=free.len() - tp_size {
+                out.push(PlacementOption {
+                    nodes: free[start..start + tp_size].to_vec(),
+                    roce_flag: None,
+                    transport: "direct".into(),
+                    port_suggestion,
+                });
+            }
+        }
+        TopologyKind::Ring => {
+            if tp_size == n {
+                if ordered.iter().all(|node| is_free(node)) {
+                    out.push(PlacementOption {
+                        nodes: ordered,
+                        roce_flag: Some("--roce-ring".into()),
+                        transport: "roce-ring".into(),
+                        port_suggestion,
+                    });
+                }
+            } else {
+                // Any contiguous arc around the closed ring (including wrap-around `N-1 -> 0`).
+                let (roce_flag, transport) = if tp_size == 2 {
+                    (None, "direct")
+                } else {
+                    (Some("--roce-chain".into()), "roce-chain")
+                };
+                for start in 0..n {
+                    let slice: Vec<String> = (0..tp_size)
+                        .map(|offset| ordered[(start + offset) % n].clone())
+                        .collect();
+                    if slice.iter().all(|node| is_free(node)) {
+                        out.push(PlacementOption {
+                            nodes: slice,
+                            roce_flag: roce_flag.clone(),
+                            transport: transport.into(),
+                            port_suggestion,
+                        });
+                    }
+                }
+            }
+        }
+        TopologyKind::Chain => {
+            let (roce_flag, transport) = if tp_size == 2 {
+                (None, "direct")
+            } else {
+                (Some("--roce-chain".into()), "roce-chain")
+            };
+            for start in 0..=n - tp_size {
+                let slice = ordered[start..start + tp_size].to_vec();
+                if slice.iter().all(|node| is_free(node)) {
+                    out.push(PlacementOption {
+                        nodes: slice,
+                        roce_flag: roce_flag.clone(),
+                        transport: transport.into(),
+                        port_suggestion,
+                    });
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Check whether `selected` forms a contiguous arc (clockwise or counter-clockwise) in `ring`
+/// (with wrap-around when `closed == true`).
+fn is_contiguous_in_order(order: &[String], selected: &[String], closed: bool) -> bool {
+    let n = order.len();
+    let k = selected.len();
+    if k <= 1 {
+        return true;
+    }
+    if n < k {
+        return false;
+    }
+    let Some(positions): Option<Vec<usize>> = selected
+        .iter()
+        .map(|s| order.iter().position(|o| o == s))
+        .collect()
+    else {
+        return false;
+    };
+    // Ensure all selected nodes are unique.
+    let mut uniq = positions.clone();
+    uniq.sort_unstable();
+    uniq.dedup();
+    if uniq.len() != k {
+        return false;
+    }
+    let step_matches = |dir: isize| -> bool {
+        positions.windows(2).all(|w| {
+            let a = w[0] as isize;
+            let b = w[1] as isize;
+            if closed {
+                (a + dir).rem_euclid(n as isize) == b
+            } else {
+                a + dir == b
+            }
+        })
+    };
+    step_matches(1) || step_matches(-1)
+}
+
+/// Validate `nodes` and `roce_topology` against `[topology]`, returning
+/// `(optional_cli_flag, transport_label, warnings)`.
+fn resolve_roce_transport(
+    topology: &TopologyConfig,
+    nodes: &[String],
+    requested: Option<&str>,
+) -> Result<(Option<&'static str>, &'static str, Vec<String>), String> {
+    let mode = requested
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("auto");
+    if !matches!(mode, "auto" | "direct" | "ring" | "chain") {
+        return Err(format!(
+            "invalid roce_topology '{mode}' (expected 'auto', 'direct', 'ring', or 'chain')"
+        ));
+    }
+
+    let k = nodes.len();
+    let mut warnings = Vec::new();
+    if k <= 1 {
+        return Ok((None, "local", warnings));
+    }
+
+    let has_order = !topology.nodes.is_empty();
+    let n = topology.nodes.len();
+
+    if has_order && matches!(topology.kind, TopologyKind::Ring | TopologyKind::Chain) {
+        let closed = topology.kind == TopologyKind::Ring;
+        if !is_contiguous_in_order(&topology.nodes, nodes, closed) {
+            let valid = compute_placements(topology, &topology.nodes, &[], k, &[]);
+            let examples: Vec<String> = valid
+                .iter()
+                .take(4)
+                .map(|p| p.nodes.join(","))
+                .collect();
+            let hint = if examples.is_empty() {
+                String::new()
+            } else {
+                format!("; valid adjacent placements: {}", examples.join(" | "))
+            };
+            if mode == "auto" || mode == "ring" || mode == "chain" {
+                return Err(format!(
+                    "nodes [{}] are not contiguous on the {} topology [{}]{hint}",
+                    nodes.join(", "),
+                    topology.kind.as_str(),
+                    topology.nodes.join(", ")
+                ));
+            }
+            warnings.push(format!(
+                "Selected nodes [{}] are non-adjacent in {} topology; direct override requested.",
+                nodes.join(", "),
+                topology.kind.as_str()
+            ));
+        }
+    }
+
+    match mode {
+        "direct" => Ok((None, "direct", warnings)),
+        "ring" => {
+            if topology.kind == TopologyKind::Ring && has_order && k > 2 && k < n {
+                return Err(format!(
+                    "cannot use --roce-ring for {k} nodes of a {n}-node ring (the two ends have no direct cable); use roce_topology='chain' (--roce-chain)"
+                ));
+            }
+            if topology.kind == TopologyKind::Chain && k > 2 {
+                return Err(
+                    "cannot use --roce-ring on an open chain topology; use roce_topology='chain' (--roce-chain)"
+                        .into(),
+                );
+            }
+            Ok((Some("--roce-ring"), "roce-ring", warnings))
+        }
+        "chain" => Ok((Some("--roce-chain"), "roce-chain", warnings)),
+        _ => {
+            // "auto": pick the exact transport for this slice size & topology.
+            match topology.kind {
+                TopologyKind::Switched => Ok((None, "direct", warnings)),
+                TopologyKind::Ring => {
+                    if k == 2 {
+                        Ok((None, "direct", warnings))
+                    } else if has_order && k == n {
+                        Ok((Some("--roce-ring"), "roce-ring", warnings))
+                    } else if has_order && k < n {
+                        Ok((Some("--roce-chain"), "roce-chain", warnings))
+                    } else {
+                        Ok((Some("--roce-ring"), "roce-ring", warnings))
+                    }
+                }
+                TopologyKind::Chain => {
+                    if k == 2 {
+                        Ok((None, "direct", warnings))
+                    } else {
+                        Ok((Some("--roce-chain"), "roce-chain", warnings))
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn is_safe_token(s: &str, allow_slash_colon_at: bool) -> bool {
+    !s.is_empty()
+        && s.len() <= 256
+        && !s.starts_with('-')
+        && !s.contains("..")
+        && s.bytes().all(|b| {
+            b.is_ascii_alphanumeric()
+                || b"-_.".contains(&b)
+                || (allow_slash_colon_at && b"/:@".contains(&b))
+        })
+}
+
+fn is_safe_size_spec(s: &str) -> bool {
+    let trimmed = s.trim();
+    let rest = trimmed.strip_prefix('-').unwrap_or(trimmed);
+    !rest.is_empty()
+        && rest.len() <= 32
+        && rest
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'.')
+}
+
+/// Validate an [`OrbitRunSpec`] and assemble the exact allowlisted `flare orbit run` arguments,
+/// applying `[topology]` RoCE transport rules and shared-mount `<rank0>:` prefixing.
+pub fn build_orbit_run(
+    spec: &OrbitRunSpec,
+    default_cluster: Option<&str>,
+    topology: &TopologyConfig,
+) -> Result<BuiltOrbitRun, String> {
+    let raw_core = spec.core.trim();
+    if !is_safe_token(raw_core, true) {
+        return Err(format!("invalid core reference '{raw_core}'"));
+    }
+    if spec.persistent && spec.name.as_deref().map(str::trim).unwrap_or("").is_empty() {
+        return Err("name is required when persistent=true".into());
+    }
+
+    let mut clean_nodes = Vec::with_capacity(spec.nodes.len());
+    for n in &spec.nodes {
+        let t = n.trim();
+        if !is_safe_token(t, false) {
+            return Err(format!("invalid node name '{t}'"));
+        }
+        clean_nodes.push(t.to_owned());
+    }
+
+    let (roce_flag, transport, mut warnings) =
+        resolve_roce_transport(topology, &clean_nodes, spec.roce_topology.as_deref())?;
+
+    // If `raw_core` is an absolute path inside `topology.shared_models_mount` (e.g. `/mnt/models/...`)
+    // and we know the rank-zero node, prefix `<rank0>:` so Orbit reads in place on rank zero
+    // instead of uploading the core from the controller.
+    let mut core = raw_core.to_owned();
+    if let (Some(mount), Some(rank0)) = (&topology.shared_models_mount, clean_nodes.first())
+        && !raw_core.contains(':')
+        && raw_core.starts_with('/')
+    {
+        let mount_str = mount.to_string_lossy();
+        let mount_prefix = mount_str.trim_end_matches('/');
+        if !mount_prefix.is_empty()
+            && (raw_core == mount_prefix
+                || raw_core
+                    .strip_prefix(mount_prefix)
+                    .is_some_and(|rest| rest.starts_with('/')))
+        {
+            core = format!("{rank0}:{raw_core}");
+        }
+    }
+
+    let mut args = vec![core];
+
+    if !clean_nodes.is_empty() {
+        args.push("--nodes".into());
+        args.push(clean_nodes.join(","));
+    } else if let Some(cluster) = default_cluster {
+        args.push("--cluster".into());
+        args.push(cluster.to_owned());
+    }
+
+    if let Some(flag) = roce_flag {
+        args.push(flag.into());
+    }
+
+    if let Some(name) = spec.name.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        if !is_safe_token(name, false) {
+            return Err(format!("invalid group name '{name}'"));
+        }
+        args.push("--name".into());
+        args.push(name.to_owned());
+    }
+    if spec.persistent {
+        args.push("--persistent".into());
+    } else {
+        warnings.push("Ephemeral launch: will not be saved to orbit.toml (toggle persistent=true to save).".into());
+    }
+    if spec.dry_run {
+        args.push("--dry-run".into());
+    } else {
+        args.push("--detach".into());
+    }
+
+    if let Some(host) = spec.host.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        if !is_safe_token(host, true) {
+            return Err(format!("invalid host '{host}'"));
+        }
+        args.push("--host".into());
+        args.push(host.to_owned());
+    }
+    if let Some(port) = spec.port {
+        if port == 0 {
+            return Err("port must be 1..=65535".into());
+        }
+        args.push("--port".into());
+        args.push(port.to_string());
+    }
+    if let Some(model) = spec
+        .served_model_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if !is_safe_token(model, true) {
+            return Err(format!("invalid served_model_name '{model}'"));
+        }
+        args.push("--served-model-name".into());
+        args.push(model.to_owned());
+    }
+    if let Some(storage) = spec.embedding_table_storage.as_deref() {
+        if !matches!(storage, "disk" | "ram") {
+            return Err(format!(
+                "invalid embedding_table_storage '{storage}' (expected 'disk' or 'ram')"
+            ));
+        }
+        args.push("--embedding-table-storage".into());
+        args.push(storage.to_owned());
+    }
+    if let Some(sz) = spec.embedding_table_cache_size.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        if !is_safe_size_spec(sz) {
+            return Err(format!("invalid embedding_table_cache_size '{sz}'"));
+        }
+        args.push("--embedding-table-cache-size".into());
+        args.push(sz.to_owned());
+    }
+    if let Some(w) = spec.embedding_table_workers {
+        if !matches!(w, 1 | 2 | 4 | 8) {
+            return Err(format!("embedding_table_workers must be 1, 2, 4, or 8 (got {w})"));
+        }
+        args.push("--embedding-table-workers".into());
+        args.push(w.to_string());
+    }
+    match spec.embedding_table_resident_scales {
+        Some(true) => args.push("--embedding-table-resident-scales".into()),
+        Some(false) => args.push("--no-embedding-table-resident-scales".into()),
+        None => {}
+    }
+    if let Some(n) = spec.mtp_draft_tokens {
+        if n > 16 {
+            return Err(format!("mtp_draft_tokens must be 0..=16 (got {n})"));
+        }
+        args.push("--mtp-draft-tokens".into());
+        args.push(n.to_string());
+    }
+    match spec.mtp_adaptive_verification {
+        Some(true) => args.push("--mtp-adaptive-verification".into()),
+        Some(false) => args.push("--no-mtp-adaptive-verification".into()),
+        None => {}
+    }
+    if let Some(alpha) = spec.mtp_adaptive_verification_alpha {
+        if !alpha.is_finite() || alpha <= 0.0 || alpha > 10.0 {
+            return Err("mtp_adaptive_verification_alpha must be between 0 and 10".into());
+        }
+        args.push("--mtp-adaptive-verification-alpha".into());
+        args.push(format!("{alpha}"));
+    }
+    if let Some(codec) = spec.lossless_kv_compression.as_deref() {
+        if !matches!(codec, "off" | "cpu" | "gpu") {
+            return Err(format!(
+                "invalid lossless_kv_compression '{codec}' (expected 'off', 'cpu', or 'gpu')"
+            ));
+        }
+        args.push("--lossless-kv-compression".into());
+        args.push(codec.to_owned());
+    }
+    if let Some(limit) = spec.memory_limit.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        if !is_safe_size_spec(limit) {
+            return Err(format!("invalid memory_limit '{limit}'"));
+        }
+        args.push(format!("--memory-limit={limit}"));
+    }
+
+    let command = format!("flare orbit run {}", args.join(" "));
+    Ok(BuiltOrbitRun {
+        args,
+        command,
+        persistent: spec.persistent,
+        dry_run: spec.dry_run,
+        nodes: clean_nodes,
+        roce_flag: roce_flag.map(str::to_owned),
+        transport: transport.to_owned(),
+        warnings,
+    })
+}
+
+pub enum LaunchResult {
+    DryRun(Value),
+    Started(Box<Operation>),
+}
+
+/// Either run `flare orbit run ... --dry-run` synchronously (returning placement output) or
+/// launch the group asynchronously through Uplink's operation serializer.
+pub async fn launch_custom(
+    app: &Arc<App>,
+    spec: OrbitRunSpec,
+    key: &str,
+) -> Result<LaunchResult, Refusal> {
+    let built = build_orbit_run(&spec, app.flare.cluster.as_deref(), &app.config.topology)
+        .map_err(Refusal::BadRequest)?;
+    if spec.dry_run {
+        let mut cmd = app.flare.run_args(&built.args);
+        let output = tokio::time::timeout(Duration::from_secs(20), cmd.output())
+            .await
+            .map_err(|_| Refusal::BadRequest("flare orbit run --dry-run timed out".into()))?
+            .map_err(|e| Refusal::BadRequest(format!("cannot run flare: {e}")))?;
+        let mut lines: Vec<String> = String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .map(str::to_owned)
+            .collect();
+        lines.extend(String::from_utf8_lossy(&output.stderr).lines().map(str::to_owned));
+        return Ok(LaunchResult::DryRun(json!({
+            "ok": output.status.success(),
+            "command": built.command,
+            "args": built.args,
+            "output": lines,
+        })));
+    }
+
+    if let Some(running_op) = app
+        .control
+        .snapshot()
+        .filter(|op| op.state == "running")
+    {
+        return Err(Refusal::Busy(Box::new(running_op)));
+    }
+    let ls = app
+        .ls()
+        .await
+        .map_err(|e| Refusal::BadRequest(e.0))?;
+    let held = holders(&ls, &spec.nodes);
+    let label = spec
+        .name
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or(&spec.core)
+        .to_owned();
+    if !held.is_empty() {
+        return Err(Refusal::Held {
+            group: label,
+            holders: held,
+        });
+    }
+
+    let warning = overlap_kv_warning(app, &built.nodes).await;
+    let initial_phase = if app.config.pre_start.is_empty() {
+        "starting"
+    } else {
+        "preparing"
+    };
+    let (operation, cancel_rx) = app
+        .control
+        .begin("launch", &label, Vec::new(), initial_phase, warning, key)
+        .map_err(Refusal::Busy)?;
+    if let Some(rank0) = built.nodes.first() {
+        let port = spec.port.unwrap_or(8000);
+        app.store
+            .set_group_url_hint(label.clone(), format!("http://{rank0}:{port}"));
+    }
+    let plan = Plan {
+        nodes: built.nodes,
+        start_flare: true,
+        custom_run_args: Some(built.args),
+        ..Plan::default()
+    };
+    tokio::spawn(carry(app.clone(), operation.clone(), plan, cancel_rx));
+    Ok(LaunchResult::Started(Box::new(operation)))
+}
+
+/// Run the configured `pre_start` command (e.g. `uplink/examples/purge`) on demand across
+/// the cluster nodes through Uplink's operation serializer, streaming live logs via SSE.
+pub async fn purge_cluster(app: &Arc<App>, key: &str) -> Result<Operation, Refusal> {
+    if app.config.pre_start.is_empty() {
+        return Err(Refusal::NotConfigured(
+            "pre_start cache purge command is not configured in uplink.toml".into(),
+        ));
+    }
+    if let Some(running) = app.control.running() {
+        return Err(Refusal::Busy(Box::new(running)));
+    }
+    let mut nodes: Vec<String> = match app.ls().await {
+        Ok(ls) => ls.nodes.iter().map(|n| n.name.clone()).collect(),
+        Err(_) => Vec::new(),
+    };
+    if nodes.is_empty()
+        && let Some(obj) = app.store.live()["nodes"].as_object()
+    {
+        nodes = obj.keys().cloned().collect();
+    }
+    nodes.sort();
+    nodes.dedup();
+    let (operation, cancel_rx) = app
+        .control
+        .begin("purge", "cluster", Vec::new(), "preparing", None, key)
+        .map_err(Refusal::Busy)?;
+    let plan = Plan {
+        nodes,
+        purge_only: true,
+        ..Plan::default()
+    };
+    tokio::spawn(carry(app.clone(), operation.clone(), plan, cancel_rx));
+    Ok(operation)
+}
+
+/// Remove a stopped saved group via `flare orbit rm NAME` (never edits `orbit.toml` directly).
+pub async fn remove_group(app: &Arc<App>, name: &str, key: &str) -> Result<Value, Refusal> {
+    if !is_safe_token(name, false) {
+        return Err(Refusal::BadRequest(format!("invalid group name '{name}'")));
+    }
+    let ls = app.ls().await.map_err(|e| Refusal::BadRequest(e.0))?;
+    if !ls.saved.iter().any(|s| s.name == name) {
+        return Err(Refusal::Unknown(name.to_owned()));
+    }
+    if running(&ls, name) {
+        return Err(Refusal::State(format!(
+            "group {name} is currently running; stop it before removing"
+        )));
+    }
+    let mut cmd = app.flare.rm(name);
+    let output = tokio::time::timeout(Duration::from_secs(20), cmd.output())
+        .await
+        .map_err(|_| Refusal::BadRequest("flare orbit rm timed out".into()))?
+        .map_err(|e| Refusal::BadRequest(format!("cannot run flare orbit rm: {e}")))?;
+    if !output.status.success() {
+        return Err(Refusal::BadRequest(format!(
+            "flare orbit rm {name} failed: {}",
+            crate::flare::last_line(&output.stderr)
+        )));
+    }
+    app.invalidate().await;
+    let op = Operation {
+        id: 0,
+        kind: "remove",
+        group: name.to_owned(),
+        stops: Vec::new(),
+        state: "succeeded",
+        phase: "removed",
+        launch: None,
+        error: None,
+        warning: None,
+        requested_by: key.to_owned(),
+        started_at: now_millis(),
+        finished_at: Some(now_millis()),
+        log: Vec::new(),
+    };
+    audit(app, &op, "removed").await;
+    Ok(json!({ "removed": name }))
 }
 
 #[cfg(test)]
@@ -518,7 +2285,7 @@ mod tests {
     fn the_launch_is_read_from_the_started_line() {
         let lines: Vec<String> = [
             "placement of glm53f (gb10, 2 hosts):",
-            "group glm53f-20261119T035303Z-f95d: 2 ranks, rendezvous 203.0.113.10:29800",
+            "group glm53f-20261119T035303Z-f95d: 2 ranks, rendezvous 198.51.100.10:29800",
             "group glm53f-20261119T035303Z-f95d started; once loaded, rank zero on spark-0 serves http://spark-0:7777",
         ]
         .iter()
@@ -556,20 +2323,20 @@ mod tests {
     #[test]
     fn one_operation_runs_at_a_time() {
         let control = Control::default();
-        let first = control
-            .begin("switch", "mimo26f", vec!["glm53f".into()], "aurora")
+        let (first, _rx) = control
+            .begin("switch", "mimo26f", vec!["glm53f".into()], "stopping", None, "aurora")
             .unwrap();
         assert_eq!(
             (first.id, first.state, first.phase),
             (1, "running", "stopping")
         );
         let busy = control
-            .begin("stop", "glm53f", Vec::new(), "aurora")
+            .begin("stop", "glm53f", Vec::new(), "stopping", None, "aurora")
             .unwrap_err();
         assert_eq!(busy.id, 1);
         control.update(1, |operation| operation.state = "failed");
-        let second = control
-            .begin("start", "glm53f", Vec::new(), "aurora")
+        let (second, _rx2) = control
+            .begin("start", "glm53f", Vec::new(), "preparing", None, "aurora")
             .unwrap();
         assert_eq!((second.id, second.phase), (2, "preparing"));
         for n in 0..LOG_LINES + 5 {
@@ -578,5 +2345,170 @@ mod tests {
         let log = control.snapshot().unwrap().log;
         assert_eq!(log.len(), LOG_LINES);
         assert_eq!(log[0], "line 5");
+    }
+
+    #[test]
+    fn builds_validated_flare_orbit_run_commands_with_nodes_and_persistence() {
+        let spec = OrbitRunSpec {
+            core: "JMNI-Labs/Qwen3.8-Flash-Next-CSF-QAD-FLARE@gb10-tp2".into(),
+            nodes: vec!["spark-2".into(), "spark-3".into()],
+            name: Some("qwen38".into()),
+            persistent: true,
+            port: Some(7778),
+            served_model_name: Some("Qwen3.8-Flash-Next".into()),
+            embedding_table_storage: Some("ram".into()),
+            mtp_draft_tokens: Some(7),
+            mtp_adaptive_verification: Some(true),
+            mtp_adaptive_verification_alpha: Some(0.5),
+            lossless_kv_compression: Some("gpu".into()),
+            ..OrbitRunSpec::default()
+        };
+        let built = build_orbit_run(&spec, Some("sparks"), &TopologyConfig::default()).unwrap();
+        assert!(built.command.contains("--nodes spark-2,spark-3"));
+        assert!(!built.command.contains("--cluster"));
+        assert!(built.command.contains("--name qwen38 --persistent --detach"));
+        assert!(built.command.contains("--embedding-table-storage ram"));
+        assert!(built.command.contains("--mtp-draft-tokens 7"));
+        assert!(built.command.contains("--lossless-kv-compression gpu"));
+        assert!(built.warnings.is_empty());
+
+        // `persistent = true` requires a group name.
+        let bad = OrbitRunSpec {
+            core: "org/model@gb10".into(),
+            persistent: true,
+            ..OrbitRunSpec::default()
+        };
+        assert!(build_orbit_run(&bad, None, &TopologyConfig::default()).is_err());
+
+        // Rejects shell injection in core/node names.
+        let inject = OrbitRunSpec {
+            core: "org/model;rm -rf /".into(),
+            ..OrbitRunSpec::default()
+        };
+        assert!(build_orbit_run(&inject, None, &TopologyConfig::default()).is_err());
+
+        // Closed 4-Spark ring topology (`0 - 1 - 2 - 3 - 0`) + shared `/mnt/models` mount.
+        let ring = TopologyConfig {
+            kind: TopologyKind::Ring,
+            nodes: vec![
+                "spark-0".into(),
+                "spark-1".into(),
+                "spark-2".into(),
+                "spark-3".into(),
+            ],
+            shared_models_mount: Some(std::path::PathBuf::from("/mnt/models")),
+        };
+        // TP2 adjacent pair (including wrap-around 3 -> 0) uses direct mode + `<rank0>:` prefix.
+        let tp2 = build_orbit_run(
+            &OrbitRunSpec {
+                core: "/mnt/models/qwen/model.safetensors".into(),
+                nodes: vec!["spark-3".into(), "spark-0".into()],
+                ..OrbitRunSpec::default()
+            },
+            None,
+            &ring,
+        )
+        .unwrap();
+        assert_eq!(tp2.roce_flag, None);
+        assert_eq!(tp2.transport, "direct");
+        assert_eq!(tp2.args[0], "spark-3:/mnt/models/qwen/model.safetensors");
+
+        // Diagonal pair (0 <-> 2) has no direct CX-7 cable and is rejected in auto mode.
+        assert!(
+            build_orbit_run(
+                &OrbitRunSpec {
+                    core: "org/model@gb10-tp2".into(),
+                    nodes: vec!["spark-0".into(), "spark-2".into()],
+                    ..OrbitRunSpec::default()
+                },
+                None,
+                &ring,
+            )
+            .is_err()
+        );
+
+        // TP3 contiguous arc (3 -> 0 -> 1) on a 4-node ring selects `--roce-chain` automatically
+        // and rejects explicit `--roce-ring`.
+        let tp3 = build_orbit_run(
+            &OrbitRunSpec {
+                core: "org/model@gb10-tp3".into(),
+                nodes: vec!["spark-3".into(), "spark-0".into(), "spark-1".into()],
+                ..OrbitRunSpec::default()
+            },
+            None,
+            &ring,
+        )
+        .unwrap();
+        assert_eq!(tp3.roce_flag.as_deref(), Some("--roce-chain"));
+        assert!(tp3.command.contains("--roce-chain"));
+        assert!(
+            build_orbit_run(
+                &OrbitRunSpec {
+                    core: "org/model@gb10-tp3".into(),
+                    nodes: vec!["spark-0".into(), "spark-1".into(), "spark-2".into()],
+                    roce_topology: Some("ring".into()),
+                    ..OrbitRunSpec::default()
+                },
+                None,
+                &ring,
+            )
+            .is_err()
+        );
+
+        // Full TP4 ring selects `--roce-ring` automatically.
+        let tp4 = build_orbit_run(
+            &OrbitRunSpec {
+                core: "org/model@gb10-tp4".into(),
+                nodes: ring.nodes.clone(),
+                ..OrbitRunSpec::default()
+            },
+            None,
+            &ring,
+        )
+        .unwrap();
+        assert_eq!(tp4.roce_flag.as_deref(), Some("--roce-ring"));
+        assert!(tp4.command.contains("--roce-ring"));
+
+        // Placement solver: with spark-0 & spark-1 busy, only `spark-2, spark-3` is a valid TP2 slice;
+        // with only spark-3 busy, `spark-0-spark-1-spark-2` is the sole valid TP3 chain slice.
+        let tp2_free = compute_placements(
+            &ring,
+            &ring.nodes,
+            &["spark-0".into(), "spark-1".into()],
+            2,
+            &[7777],
+        );
+        assert_eq!(tp2_free.len(), 1);
+        assert_eq!(tp2_free[0].nodes, vec!["spark-2", "spark-3"]);
+        assert_eq!(tp2_free[0].port_suggestion, 7778);
+
+        let tp3_free = compute_placements(&ring, &ring.nodes, &["spark-3".into()], 3, &[]);
+        assert_eq!(tp3_free.len(), 1);
+        assert_eq!(
+            tp3_free[0].nodes,
+            vec!["spark-0", "spark-1", "spark-2"]
+        );
+        assert_eq!(tp3_free[0].roce_flag.as_deref(), Some("--roce-chain"));
+
+        // Thermal throttle detection picks up HW-THERM/SW-THERM and ignores PWR-CAP.
+        let live = json!({
+            "nodes": {
+                "spark-0": {
+                    "gpus": [
+                        {"index": 0, "temperature": 84, "throttle_reasons": ["PWR-CAP", "HW-THERM"]}
+                    ]
+                },
+                "spark-1": {
+                    "gpus": [
+                        {"index": 0, "temperature": 62, "throttle_reasons": ["PWR-CAP"]}
+                    ]
+                }
+            }
+        });
+        let throttles = detect_thermal_throttles(&live);
+        assert_eq!(throttles.len(), 1);
+        assert_eq!(throttles[0].0, "spark-0");
+        assert_eq!(throttles[0].2, Some(84));
+        assert_eq!(throttles[0].3, vec!["HW-THERM"]);
     }
 }

@@ -3,7 +3,7 @@ rank 0 on spark-0: gpu 0 NVIDIA GB10 (cached)
 rank 1 on spark-1: gpu 0 NVIDIA GB10 (not cached)
 spark-0: using installed flare /home/operator/.local/lib/flare-agent/flare
 spark-1: using installed flare /home/operator/.local/lib/flare-agent/flare
-group glm53f-20261119T035303Z-f95d: 2 ranks, rendezvous 203.0.113.10:29800
+group glm53f-20261119T035303Z-f95d: 2 ranks, rendezvous 198.51.100.10:29800
   rank 0 on spark-0: gpu 0 NVIDIA GB10
   rank 1 on spark-1: gpu 0 NVIDIA GB10
 group glm53f-20261119T035303Z-f95d started; once loaded, rank zero on spark-0 serves http://spark-0:7777

@@ -1,0 +1,2895 @@
+//! Ignition recipe catalog (`local-inference-lab/hyperflare-recipes` + community forks),
+//! local `/mnt/models` revision/`CONFIG_SHA256` detection, `hf download` runner, and safe
+//! model directory deletion.
+//!
+//! All recipe files are parsed statically in Rust — untrusted Python code from third-party
+//! forks is never executed.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::ffi::CString;
+use std::fs;
+use std::os::unix::ffi::OsStrExt;
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use tokio::io::{AsyncBufReadExt, AsyncRead, BufReader};
+use tokio::process::Command;
+use tokio::sync::{Semaphore, broadcast, watch};
+
+use crate::api::App;
+use crate::config::{CatalogConfig, RecipeSourceConfig};
+use crate::metrics::Store;
+
+const FETCH_TIMEOUT: Duration = Duration::from_secs(12);
+const MAX_DOWNLOAD_LOG_LINES: usize = 500;
+const MAX_HISTORY: usize = 10;
+const SIDECAR_FILE: &str = ".chaldea-source.json";
+
+fn now_millis() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as u64)
+}
+
+// ---- Data structures ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DraftCheckpoint {
+    pub name: String,
+    pub repository: String,
+    pub revision: String,
+    pub hf_command: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RawRecipeEntry {
+    pub recipe: String,
+    pub alias: String,
+    pub served_model_name: String,
+    pub repository: String,
+    pub revision: String,
+    pub architecture: Option<String>,
+    pub context: Option<u64>,
+    pub stored_bytes: Option<u64>,
+    pub device_bytes: Option<u64>,
+    pub tp_sizes: Vec<u32>,
+    pub has_engram: bool,
+    pub config_sha256: Option<String>,
+    pub draft_repos: Vec<(String, String, String)>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct SourceStatus {
+    pub name: String,
+    pub repo: Option<String>,
+    pub branch: String,
+    pub local_path: Option<PathBuf>,
+    pub ok: bool,
+    pub recipe_count: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct RecipeCatalogItem {
+    pub recipe: String,
+    pub alias: String,
+    pub served_model_name: String,
+    pub repository: String,
+    pub revision: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub architecture: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub context: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stored_bytes: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub device_bytes: Option<u64>,
+    pub tp_sizes: Vec<u32>,
+    pub has_engram: bool,
+    /// Origin badge: `"main"`, `"fork_new"`, or `"fork_override"`.
+    pub source_kind: &'static str,
+    pub source_name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub overrides_repository: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub overrides_revision: Option<String>,
+    pub local_only: bool,
+    pub dir_name: String,
+    pub target_dir: PathBuf,
+    pub hf_command: String,
+    pub draft_checkpoints: Vec<DraftCheckpoint>,
+    /// `up_to_date`, `update_available`, `present_unverified`, `not_downloaded`, or `local_only`.
+    pub local_status: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub installed_revision: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub local_bytes: Option<u64>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct LocalModelDir {
+    pub dir_name: String,
+    pub path: PathBuf,
+    pub bytes: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub repository: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub revision: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct CatalogResponse {
+    pub models_dir: PathBuf,
+    pub disk_total_bytes: Option<u64>,
+    pub disk_free_bytes: Option<u64>,
+    pub fetched_at: u64,
+    pub sources: Vec<SourceStatus>,
+    pub recipes: Vec<RecipeCatalogItem>,
+    pub local_dirs: Vec<LocalModelDir>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct DownloadSidecar {
+    repository: String,
+    revision: String,
+    #[serde(default)]
+    source: Option<String>,
+    downloaded_at: u64,
+}
+
+#[derive(Clone)]
+struct CachedFetch {
+    at: Instant,
+    fetched_at: u64,
+    sources: Vec<SourceStatus>,
+    diffed: Vec<DiffedEntry>,
+}
+
+#[derive(Clone)]
+struct DiffedEntry {
+    entry: RawRecipeEntry,
+    source_name: String,
+    source_kind: &'static str,
+    overrides_repository: Option<String>,
+    overrides_revision: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct CoreBranchVariant {
+    pub revision: String,
+    pub platform: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tp_size: Option<u32>,
+    pub archive: bool,
+    pub target_commit: String,
+    pub matches_cluster: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub compat_note: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub total_bytes: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub file_count: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub has_engram: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub has_publisher_json: Option<bool>,
+    pub dir_name: String,
+    pub flare_command: String,
+    pub hf_command: String,
+    pub local_status: &'static str,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct CoreRepoEntry {
+    pub repository: String,
+    pub source_name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub requested_revision: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub base_model: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub license: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_modified: Option<String>,
+    pub likes: u64,
+    pub gated: bool,
+    pub tags: Vec<String>,
+    pub platforms: Vec<String>,
+    pub variants: Vec<CoreBranchVariant>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct CoreSourceStatus {
+    pub name: String,
+    pub org: Option<String>,
+    pub repo: Option<String>,
+    pub ok: bool,
+    pub repo_count: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct CoreCatalogResponse {
+    pub cluster_platform: Option<String>,
+    pub cluster_gpus: usize,
+    pub cores_dir: PathBuf,
+    pub fetched_at: u64,
+    pub sources: Vec<CoreSourceStatus>,
+    pub repos: Vec<CoreRepoEntry>,
+}
+
+#[derive(Clone)]
+struct CachedCoreCatalog {
+    at: Instant,
+    fetched_at: u64,
+    sources: Vec<CoreSourceStatus>,
+    repos: Vec<CoreRepoEntry>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct DownloadJob {
+    pub id: u64,
+    /// `running`, `succeeded`, `failed`, `cancelled`.
+    pub state: &'static str,
+    /// `"hf"` (`hf download --local-dir`) or `"flare"` (`flare download --revision`).
+    pub mode: &'static str,
+    pub repository: String,
+    pub revision: String,
+    pub dir_name: String,
+    pub target_dir: PathBuf,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+    pub requested_by: String,
+    pub started_at: u64,
+    pub finished_at: Option<u64>,
+    pub error: Option<String>,
+    pub log: Vec<String>,
+}
+
+#[derive(Clone, Debug)]
+pub enum DownloadEvent {
+    Line { job: u64, line: String },
+    State(Box<DownloadJob>),
+}
+
+#[derive(Default)]
+struct DownloadInner {
+    next_id: u64,
+    current: Option<DownloadJob>,
+    history: Vec<DownloadJob>,
+    cancel_tx: Option<watch::Sender<Option<String>>>,
+}
+
+pub struct CatalogState {
+    cache: tokio::sync::Mutex<Option<CachedFetch>>,
+    core_cache: tokio::sync::Mutex<Option<CachedCoreCatalog>>,
+    downloads: Mutex<DownloadInner>,
+    events: broadcast::Sender<DownloadEvent>,
+}
+
+impl Default for CatalogState {
+    fn default() -> Self {
+        Self {
+            cache: tokio::sync::Mutex::new(None),
+            core_cache: tokio::sync::Mutex::new(None),
+            downloads: Mutex::new(DownloadInner::default()),
+            events: broadcast::channel(256).0,
+        }
+    }
+}
+
+#[derive(Debug)]
+pub enum CatalogError {
+    BadRequest(String),
+    Conflict(String),
+    NotFound(String),
+    Internal(String),
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DownloadRequest {
+    pub repository: String,
+    pub revision: String,
+    /// `"hf"` (default, downloads into `models_dir` / `cores_dir`) or `"flare"` (`flare download`).
+    #[serde(default)]
+    pub mode: Option<String>,
+    /// `"models"` (default) or `"cores"` when `mode == "hf"`.
+    #[serde(default)]
+    pub target: Option<String>,
+    #[serde(default)]
+    pub dir_name: Option<String>,
+    #[serde(default)]
+    pub source: Option<String>,
+    #[serde(default)]
+    pub expected_bytes: Option<u64>,
+    #[serde(default)]
+    pub force: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DeleteModelRequest {
+    pub dir_name: String,
+    #[serde(default)]
+    pub confirm: bool,
+}
+
+// ---- Safe static Python recipe parser ----------------------------------------------------------
+
+/// Strip Python `# ...` comments outside string literals.
+fn strip_python_comments(src: &str) -> String {
+    let mut out = String::with_capacity(src.len());
+    let bytes = src.as_bytes();
+    let mut i = 0;
+    let mut in_quote: Option<u8> = None;
+    let mut triple = false;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = in_quote {
+            out.push(b as char);
+            if b == b'\\' && !triple && i + 1 < bytes.len() {
+                out.push(bytes[i + 1] as char);
+                i += 2;
+                continue;
+            }
+            if triple {
+                if i + 2 < bytes.len() && bytes[i] == q && bytes[i + 1] == q && bytes[i + 2] == q {
+                    out.push(q as char);
+                    out.push(q as char);
+                    i += 3;
+                    in_quote = None;
+                    triple = false;
+                    continue;
+                }
+            } else if b == q {
+                in_quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'#' {
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if b == b'"' || b == b'\'' {
+            if i + 2 < bytes.len() && bytes[i + 1] == b && bytes[i + 2] == b {
+                in_quote = Some(b);
+                triple = true;
+                out.push(b as char);
+                out.push(b as char);
+                out.push(b as char);
+                i += 3;
+                continue;
+            }
+            in_quote = Some(b);
+            triple = false;
+        }
+        out.push(b as char);
+        i += 1;
+    }
+    out
+}
+
+fn unquote_python_str(raw: &str) -> Option<String> {
+    let t = raw.trim();
+    let t = t
+        .strip_prefix("f\"")
+        .or_else(|| t.strip_prefix("r\""))
+        .map(|s| format!("\"{s}"))
+        .unwrap_or_else(|| t.to_owned());
+    let s = t.as_str();
+    if (s.starts_with('"') && s.ends_with('"') && s.len() >= 2)
+        || (s.starts_with('\'') && s.ends_with('\'') && s.len() >= 2)
+    {
+        return Some(s[1..s.len() - 1].to_owned());
+    }
+    None
+}
+
+/// Evaluate simple positive Python integer expressions (`177_421_592_008`, `16 << 30`,
+/// `1_000 + 16 * 357_052_416`, constant references).
+pub fn eval_py_int(expr: &str, int_consts: &HashMap<String, u64>) -> Option<u64> {
+    let cleaned = expr.trim();
+    if cleaned.is_empty() {
+        return None;
+    }
+    // Strip wrapping parens.
+    if cleaned.starts_with('(') && cleaned.ends_with(')') {
+        let mut depth = 0i32;
+        let mut wraps_all = true;
+        for (idx, ch) in cleaned.char_indices() {
+            match ch {
+                '(' => depth += 1,
+                ')' => {
+                    depth -= 1;
+                    if depth == 0 && idx + 1 < cleaned.len() {
+                        wraps_all = false;
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        if wraps_all {
+            return eval_py_int(&cleaned[1..cleaned.len() - 1], int_consts);
+        }
+    }
+    // Lowest precedence: '+' / '-' at depth 0 (right-to-left for left-associativity).
+    if let Some((pos, op)) = find_top_level_op(cleaned, &["+", "-"]) {
+        let lhs = eval_py_int(&cleaned[..pos], int_consts)?;
+        let rhs = eval_py_int(&cleaned[pos + 1..], int_consts)?;
+        return if op == "+" {
+            lhs.checked_add(rhs)
+        } else {
+            lhs.checked_sub(rhs)
+        };
+    }
+    // Shift: '<<'
+    if let Some((pos, _)) = find_top_level_op(cleaned, &["<<"]) {
+        let lhs = eval_py_int(&cleaned[..pos], int_consts)?;
+        let rhs = eval_py_int(&cleaned[pos + 2..], int_consts)?;
+        return (rhs < 64).then(|| lhs.wrapping_shl(rhs as u32));
+    }
+    // Multiply / floor-div: '*' / '//'
+    if let Some((pos, op)) = find_top_level_op(cleaned, &["//", "*"]) {
+        let lhs = eval_py_int(&cleaned[..pos], int_consts)?;
+        let rhs = eval_py_int(&cleaned[pos + op.len()..], int_consts)?;
+        return if op == "*" {
+            lhs.checked_mul(rhs)
+        } else {
+            (rhs > 0).then(|| lhs / rhs)
+        };
+    }
+    let no_us: String = cleaned.chars().filter(|&c| c != '_').collect();
+    if let Ok(v) = no_us.parse::<u64>() {
+        return Some(v);
+    }
+    if let Some(&v) = int_consts.get(cleaned) {
+        return Some(v);
+    }
+    // Also handle `OBJ.attr` where `attr` is known (e.g. `QWEN4_35B_GEOMETRY.max_position_embeddings`).
+    if let Some((_, attr)) = cleaned.rsplit_once('.')
+        && let Some(&v) = int_consts.get(attr)
+    {
+        return Some(v);
+    }
+    None
+}
+
+fn find_top_level_op<'a>(s: &str, ops: &[&'a str]) -> Option<(usize, &'a str)> {
+    let bytes = s.as_bytes();
+    let mut depth = 0i32;
+    let mut found = None;
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'(' | b'[' | b'{' => depth += 1,
+            b')' | b']' | b'}' => depth -= 1,
+            _ if depth == 0 => {
+                for &op in ops {
+                    if s[i..].starts_with(op) && i > 0 {
+                        // Avoid splitting `//` as `/` or `<<` as `<`, and skip unary signs.
+                        if op == "-" && bytes[i - 1] == b'<' {
+                            continue;
+                        }
+                        found = Some((i, op));
+                        i += op.len().saturating_sub(1);
+                        break;
+                    }
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    found
+}
+
+/// Extract balanced call argument body for every occurrence of `<ident>(` in `src`.
+fn find_calls<'a>(src: &'a str, ident: &str) -> Vec<&'a str> {
+    let mut results = Vec::new();
+    let bytes = src.as_bytes();
+    let needle = format!("{ident}(");
+    let mut pos = 0;
+    while let Some(rel) = src[pos..].find(&needle) {
+        let start = pos + rel;
+        let prev_ok = start == 0
+            || !(bytes[start - 1].is_ascii_alphanumeric() || bytes[start - 1] == b'_');
+        let open = start + ident.len();
+        if prev_ok && let Some(close) = find_matching_paren(src, open) {
+            results.push(&src[open + 1..close]);
+            pos = close + 1;
+            continue;
+        }
+        pos = start + needle.len();
+    }
+    results
+}
+
+fn find_matching_paren(src: &str, open: usize) -> Option<usize> {
+    let bytes = src.as_bytes();
+    let open_ch = *bytes.get(open)?;
+    let close_ch = match open_ch {
+        b'(' => b')',
+        b'[' => b']',
+        b'{' => b'}',
+        _ => return None,
+    };
+    let mut depth = 0i32;
+    let mut in_quote: Option<u8> = None;
+    let mut i = open;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = in_quote {
+            if b == b'\\' && i + 1 < bytes.len() {
+                i += 2;
+                continue;
+            }
+            if b == q {
+                in_quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'"' || b == b'\'' {
+            in_quote = Some(b);
+        } else if b == open_ch {
+            depth += 1;
+        } else if b == close_ch {
+            depth -= 1;
+            if depth == 0 {
+                return Some(i);
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Split top-level `key=value` keyword arguments inside a Python call body.
+fn parse_kwargs(body: &str) -> BTreeMap<String, String> {
+    let mut map = BTreeMap::new();
+    let bytes = body.as_bytes();
+    let mut depth = 0i32;
+    let mut in_quote: Option<u8> = None;
+    let mut start = 0usize;
+    let mut parts = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = in_quote {
+            if b == b'\\' && i + 1 < bytes.len() {
+                i += 2;
+                continue;
+            }
+            if b == q {
+                in_quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        match b {
+            b'"' | b'\'' => in_quote = Some(b),
+            b'(' | b'[' | b'{' => depth += 1,
+            b')' | b']' | b'}' => depth -= 1,
+            b',' if depth == 0 => {
+                parts.push(&body[start..i]);
+                start = i + 1;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    if start < body.len() {
+        parts.push(&body[start..]);
+    }
+    for part in parts {
+        let trimmed = part.trim();
+        if let Some((k, v)) = split_top_level_eq(trimmed) {
+            let key = k.trim();
+            if !key.is_empty() && key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+                map.insert(key.to_owned(), v.trim().to_owned());
+            }
+        }
+    }
+    map
+}
+
+fn split_top_level_eq(s: &str) -> Option<(&str, &str)> {
+    let bytes = s.as_bytes();
+    let mut depth = 0i32;
+    let mut in_quote: Option<u8> = None;
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = in_quote {
+            if b == b'\\' && i + 1 < bytes.len() {
+                i += 2;
+                continue;
+            }
+            if b == q {
+                in_quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        match b {
+            b'"' | b'\'' => in_quote = Some(b),
+            b'(' | b'[' | b'{' => depth += 1,
+            b')' | b']' | b'}' => depth -= 1,
+            b'=' if depth == 0 => {
+                let next_eq = bytes.get(i + 1) == Some(&b'=');
+                let prev_op = i > 0 && matches!(bytes[i - 1], b'!' | b'<' | b'>' | b'=');
+                if !next_eq && !prev_op {
+                    return Some((&s[..i], &s[i + 1..]));
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Extract supported TP sizes from `ranks=MappingProxyType({...})` or `ranks={1: ..., 2: ...}`
+/// or comprehension `{world: ... for world in (2, 3, 4, 6)}`.
+fn parse_tp_sizes(expr: &str) -> Vec<u32> {
+    let mut set = BTreeSet::new();
+    let Some(brace) = expr.find('{') else {
+        return Vec::new();
+    };
+    let Some(end) = find_matching_paren(expr, brace) else {
+        return Vec::new();
+    };
+    let inner = &expr[brace + 1..end];
+
+    // Pattern 1: comprehension `for <var> in (2, 3, 4, 6)` or `[2, 4]`
+    if let Some(idx) = inner.find(" in ") {
+        let rest = inner[idx + 4..].trim();
+        if let Some(open) = rest.find(['(', '['])
+            && let Some(close) = find_matching_paren(rest, open)
+        {
+            for tok in rest[open + 1..close].split(',') {
+                if let Ok(n) = tok.trim().parse::<u32>()
+                    && n > 0
+                    && n <= 64
+                {
+                    set.insert(n);
+                }
+            }
+            if !set.is_empty() {
+                return set.into_iter().collect();
+            }
+        }
+    }
+
+    // Pattern 2: explicit dict keys `1: ..., 2: ..., 4: ...` at depth 0 inside `{ ... }`
+    let bytes = inner.as_bytes();
+    let mut depth = 0i32;
+    let mut in_quote: Option<u8> = None;
+    let mut start = 0usize;
+    let mut i = 0;
+    let mut entries = Vec::new();
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = in_quote {
+            if b == b'\\' && i + 1 < bytes.len() {
+                i += 2;
+                continue;
+            }
+            if b == q {
+                in_quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        match b {
+            b'"' | b'\'' => in_quote = Some(b),
+            b'(' | b'[' | b'{' => depth += 1,
+            b')' | b']' | b'}' => depth -= 1,
+            b',' if depth == 0 => {
+                entries.push(&inner[start..i]);
+                start = i + 1;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    if start < inner.len() {
+        entries.push(&inner[start..]);
+    }
+    for entry in entries {
+        if let Some((k, _)) = entry.split_once(':')
+            && let Ok(n) = k.trim().parse::<u32>()
+            && n > 0
+            && n <= 64
+        {
+            set.insert(n);
+        }
+    }
+    set.into_iter().collect()
+}
+
+fn collect_module_constants(
+    files: &BTreeMap<String, String>,
+) -> (HashMap<String, String>, HashMap<String, u64>) {
+    let mut str_consts: HashMap<String, String> = HashMap::new();
+    let mut int_consts: HashMap<String, u64> = HashMap::new();
+    for text in files.values() {
+        let clean = strip_python_comments(text);
+        for line in clean.lines() {
+            let trimmed = line.trim();
+            // Capture top-level `CONST = ...` and dict entries `"max_position_embeddings": 262144`
+            if let Some((lhs, rhs)) = split_top_level_eq(trimmed) {
+                let ident = lhs.trim().split(':').next().unwrap_or("").trim();
+                if !ident.is_empty()
+                    && ident
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+                {
+                    if let Some(s) = unquote_python_str(rhs) {
+                        str_consts.insert(ident.to_owned(), s);
+                    } else if let Some(v) = eval_py_int(rhs, &int_consts) {
+                        int_consts.insert(ident.to_owned(), v);
+                    }
+                }
+            }
+            if let Some(rest) = trimmed.strip_prefix("\"max_position_embeddings\"")
+                && let Some((_, val)) = rest.split_once(':')
+                && let Some(v) = eval_py_int(val.trim_end_matches(','), &int_consts)
+            {
+                int_consts.insert("max_position_embeddings".to_owned(), v);
+            }
+        }
+    }
+    (str_consts, int_consts)
+}
+
+fn resolve_str(raw: &str, str_consts: &HashMap<String, String>) -> Option<String> {
+    if let Some(s) = unquote_python_str(raw) {
+        return Some(s);
+    }
+    let t = raw.trim();
+    if let Some(v) = str_consts.get(t) {
+        return Some(v.clone());
+    }
+    if let Some((_, attr)) = t.rsplit_once('.')
+        && let Some(v) = str_consts.get(attr)
+    {
+        return Some(v.clone());
+    }
+    None
+}
+
+/// Statically parse all `Recipe(...)` and `Checkpoint(...)` declarations from one recipe folder's
+/// `.py` files (filename -> text).
+pub fn parse_recipe_folder(files: &BTreeMap<String, String>) -> Vec<RawRecipeEntry> {
+    let Some(recipe_src) = files.get("recipe.py") else {
+        return Vec::new();
+    };
+    let (str_consts, int_consts) = collect_module_constants(files);
+
+    // Detect Engram / PLE usage across recipe files.
+    let has_engram = files.values().any(|t| {
+        let lower = t.to_ascii_lowercase();
+        lower.contains("engram") || lower.contains("ple_embedding") || lower.contains("ple_prefix")
+    });
+
+    // Discover companion draft repos like `DFLY2_REPOSITORY` / `DFLY2_REVISION`.
+    let mut draft_repos: Vec<(String, String, String)> = Vec::new();
+    for (k, repo) in &str_consts {
+        if let Some(prefix) = k.strip_suffix("_REPOSITORY") {
+            let rev_key = format!("{prefix}_REVISION");
+            if let Some(rev) = str_consts.get(&rev_key)
+                && repo.contains('/')
+            {
+                draft_repos.push((prefix.to_ascii_lowercase(), repo.clone(), rev.clone()));
+            }
+        }
+    }
+    draft_repos.sort();
+
+    let clean_recipe = strip_python_comments(recipe_src);
+    let mut out = Vec::new();
+    for recipe_body in find_calls(&clean_recipe, "Recipe") {
+        let rkw = parse_kwargs(recipe_body);
+        let Some(recipe_name) = rkw
+            .get("name")
+            .and_then(|v| resolve_str(v, &str_consts))
+        else {
+            continue;
+        };
+        let default_served = rkw
+            .get("served_model_name")
+            .and_then(|v| resolve_str(v, &str_consts))
+            .unwrap_or_else(|| recipe_name.clone());
+        let context = rkw
+            .get("context")
+            .and_then(|v| eval_py_int(v, &int_consts));
+        let recipe_tp = rkw
+            .get("ranks")
+            .map(|v| parse_tp_sizes(v))
+            .unwrap_or_default();
+        let Some(ckpts_expr) = rkw.get("checkpoints") else {
+            continue;
+        };
+
+        for ckpt_body in find_calls(ckpts_expr, "Checkpoint") {
+            let ckw = parse_kwargs(ckpt_body);
+            let Some(alias) = ckw
+                .get("alias")
+                .and_then(|v| resolve_str(v, &str_consts))
+            else {
+                continue;
+            };
+            let Some(repository) = ckw
+                .get("repository")
+                .and_then(|v| resolve_str(v, &str_consts))
+            else {
+                continue;
+            };
+            let revision = ckw
+                .get("revision")
+                .and_then(|v| resolve_str(v, &str_consts))
+                .unwrap_or_else(|| "main".to_owned());
+            let served_model_name = ckw
+                .get("served_model_name")
+                .and_then(|v| resolve_str(v, &str_consts))
+                .unwrap_or_else(|| default_served.clone());
+            let architecture = ckw
+                .get("architecture")
+                .and_then(|v| resolve_str(v, &str_consts));
+            let stored_bytes = ckw
+                .get("stored_bytes")
+                .and_then(|v| eval_py_int(v, &int_consts));
+            let device_bytes = ckw
+                .get("device_bytes")
+                .and_then(|v| eval_py_int(v, &int_consts));
+            let tp_sizes = ckw
+                .get("ranks")
+                .map(|v| parse_tp_sizes(v))
+                .filter(|v| !v.is_empty())
+                .unwrap_or_else(|| recipe_tp.clone());
+
+            // Match `CONFIG_SHA256` when this checkpoint matches `MODEL_ID` (or is the sole checkpoint).
+            let matches_schema_model = str_consts
+                .get("MODEL_ID")
+                .is_none_or(|m| m == &repository);
+            let config_sha256 = if matches_schema_model {
+                str_consts.get("CONFIG_SHA256").cloned()
+            } else {
+                None
+            };
+
+            out.push(RawRecipeEntry {
+                recipe: recipe_name.clone(),
+                alias,
+                served_model_name,
+                repository,
+                revision,
+                architecture,
+                context,
+                stored_bytes,
+                device_bytes,
+                tp_sizes,
+                has_engram,
+                config_sha256,
+                draft_repos: draft_repos.clone(),
+            });
+        }
+    }
+    out
+}
+
+// ---- Fetching from local checkout or GitHub ----------------------------------------------------
+
+fn find_recipes_root(base: &Path) -> Option<PathBuf> {
+    for rel in ["hyperflare_recipes/recipes", "ignition/recipes", "recipes"] {
+        let cand = base.join(rel);
+        if cand.is_dir() {
+            return Some(cand);
+        }
+    }
+    None
+}
+
+fn load_source_local(base: &Path) -> Result<Vec<RawRecipeEntry>, String> {
+    let root = find_recipes_root(base)
+        .ok_or_else(|| format!("no recipes directory found under {}", base.display()))?;
+    let mut entries = Vec::new();
+    let mut dirs: Vec<PathBuf> = fs::read_dir(&root)
+        .map_err(|e| format!("cannot read {}: {e}", root.display()))?
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.is_dir())
+        .collect();
+    dirs.sort();
+    for dir in dirs {
+        let mut files = BTreeMap::new();
+        if let Ok(read) = fs::read_dir(&dir) {
+            for item in read.flatten() {
+                let p = item.path();
+                if p.extension().and_then(|e| e.to_str()) == Some("py")
+                    && let Some(fname) = p.file_name().and_then(|s| s.to_str())
+                    && let Ok(text) = fs::read_to_string(&p)
+                {
+                    files.insert(fname.to_owned(), text);
+                }
+            }
+        }
+        entries.extend(parse_recipe_folder(&files));
+    }
+    Ok(entries)
+}
+
+async fn curl_text(url: &str) -> Result<String, String> {
+    let output = tokio::time::timeout(
+        FETCH_TIMEOUT,
+        Command::new("curl")
+            .args([
+                "-fsSL",
+                "--max-time",
+                "10",
+                "-H",
+                "User-Agent: chaldea-uplink",
+                url,
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true)
+            .output(),
+    )
+    .await
+    .map_err(|_| format!("fetch timed out: {url}"))?
+    .map_err(|e| format!("cannot run curl: {e}"))?;
+    if !output.status.success() {
+        return Err(format!("fetch failed ({}) for {url}", output.status));
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
+async fn load_source_github(repo: &str, branch: &str) -> Result<Vec<RawRecipeEntry>, String> {
+    let tree_url =
+        format!("https://api.github.com/repos/{repo}/git/trees/{branch}?recursive=1");
+    let tree_text = curl_text(&tree_url).await?;
+    let tree: Value =
+        serde_json::from_str(&tree_text).map_err(|e| format!("invalid GitHub tree JSON: {e}"))?;
+    let items = tree["tree"]
+        .as_array()
+        .ok_or_else(|| "GitHub tree missing `tree` array".to_owned())?;
+
+    // Group relevant `.py` files per recipe folder (`recipe.py`, `checkpoint_schema.py`,
+    // `config.py`, `draft_config.py`, `geometry.py`).
+    let mut by_folder: BTreeMap<String, Vec<(String, String)>> = BTreeMap::new();
+    for item in items {
+        if item["type"].as_str() != Some("blob") {
+            continue;
+        }
+        let Some(path) = item["path"].as_str() else {
+            continue;
+        };
+        let rel = path
+            .strip_prefix("hyperflare_recipes/recipes/")
+            .or_else(|| path.strip_prefix("ignition/recipes/"));
+        let Some(rel) = rel else { continue };
+        let Some((folder, file)) = rel.split_once('/') else {
+            continue;
+        };
+        if file.contains('/') {
+            continue;
+        }
+        if matches!(
+            file,
+            "recipe.py" | "checkpoint_schema.py" | "config.py" | "draft_config.py" | "geometry.py"
+        ) {
+            by_folder
+                .entry(folder.to_owned())
+                .or_default()
+                .push((file.to_owned(), path.to_owned()));
+        }
+    }
+
+    let sem = Arc::new(Semaphore::new(8));
+    let mut handles = Vec::new();
+    for (folder, file_list) in by_folder {
+        if !file_list.iter().any(|(f, _)| f == "recipe.py") {
+            continue;
+        }
+        for (fname, full_path) in file_list {
+            let sem = sem.clone();
+            let folder = folder.clone();
+            let raw_url = format!("https://raw.githubusercontent.com/{repo}/{branch}/{full_path}");
+            handles.push(tokio::spawn(async move {
+                let _permit = sem.acquire_owned().await.ok();
+                let content = curl_text(&raw_url).await.ok();
+                (folder, fname, content)
+            }));
+        }
+    }
+
+    let mut fetched: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
+    for h in handles {
+        if let Ok((folder, fname, Some(text))) = h.await {
+            fetched.entry(folder).or_default().insert(fname, text);
+        }
+    }
+
+    let mut entries = Vec::new();
+    for files in fetched.values() {
+        entries.extend(parse_recipe_folder(files));
+    }
+    Ok(entries)
+}
+
+async fn fetch_source(src: &RecipeSourceConfig) -> Result<Vec<RawRecipeEntry>, String> {
+    if let Some(local) = &src.local_path {
+        let path = local.clone();
+        return tokio::task::spawn_blocking(move || load_source_local(&path))
+            .await
+            .map_err(|e| format!("local recipe task failed: {e}"))?;
+    }
+    let repo = src
+        .repo
+        .as_deref()
+        .ok_or_else(|| format!("recipe source '{}' has neither repo nor local_path", src.name))?;
+    load_source_github(repo, &src.branch).await
+}
+
+/// Diff fork recipes against the baseline `"main"` source so forks surface new recipes
+/// (`fork_new`) and changed revisions/repos (`fork_override`) without duplicating unchanged main
+/// entries.
+fn diff_sources(sources: Vec<(String, Vec<RawRecipeEntry>)>) -> Vec<DiffedEntry> {
+    let mut out = Vec::new();
+    let mut baseline: HashMap<(String, String), (String, String)> = HashMap::new();
+
+    for (idx, (source_name, entries)) in sources.into_iter().enumerate() {
+        let is_main = idx == 0 || source_name.eq_ignore_ascii_case("main");
+        for entry in entries {
+            let key = (entry.recipe.clone(), entry.alias.clone());
+            if is_main {
+                baseline.insert(key, (entry.repository.clone(), entry.revision.clone()));
+                out.push(DiffedEntry {
+                    entry,
+                    source_name: source_name.clone(),
+                    source_kind: "main",
+                    overrides_repository: None,
+                    overrides_revision: None,
+                });
+            } else if let Some((main_repo, main_rev)) = baseline.get(&key) {
+                if main_repo == &entry.repository && main_rev == &entry.revision {
+                    // Identical to main: omit duplicate.
+                    continue;
+                }
+                out.push(DiffedEntry {
+                    entry,
+                    source_name: source_name.clone(),
+                    source_kind: "fork_override",
+                    overrides_repository: Some(main_repo.clone()),
+                    overrides_revision: Some(main_rev.clone()),
+                });
+            } else {
+                out.push(DiffedEntry {
+                    entry,
+                    source_name: source_name.clone(),
+                    source_kind: "fork_new",
+                    overrides_repository: None,
+                    overrides_revision: None,
+                });
+            }
+        }
+    }
+    out
+}
+
+// ---- Local `/mnt/models` inspection & disk stats -----------------------------------------------
+
+fn statvfs_bytes(path: &Path) -> (Option<u64>, Option<u64>) {
+    let mut probe = path;
+    while !probe.exists() {
+        let Some(parent) = probe.parent() else {
+            return (None, None);
+        };
+        probe = parent;
+    }
+    let Ok(c_path) = CString::new(probe.as_os_str().as_bytes()) else {
+        return (None, None);
+    };
+    let mut stat: libc::statvfs = unsafe { std::mem::zeroed() };
+    // SAFETY: `c_path` is a valid NUL-terminated path and `stat` is writable.
+    if unsafe { libc::statvfs(c_path.as_ptr(), &mut stat) } != 0 {
+        return (None, None);
+    }
+    let frsize = stat.f_frsize;
+    let total = stat.f_blocks.saturating_mul(frsize);
+    let free = stat.f_bavail.saturating_mul(frsize);
+    (Some(total), Some(free))
+}
+
+fn dir_size_bytes(path: &Path) -> u64 {
+    let mut total = 0u64;
+    let mut stack = vec![path.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let Ok(meta) = entry.metadata() else {
+                continue;
+            };
+            if meta.is_file() {
+                total = total.saturating_add(meta.len());
+            } else if meta.is_dir() && !meta.file_type().is_symlink() {
+                stack.push(entry.path());
+            }
+        }
+    }
+    total
+}
+
+fn file_sha256_hex(path: &Path) -> Option<String> {
+    let bytes = fs::read(path).ok()?;
+    let digest = Sha256::digest(&bytes);
+    Some(digest.iter().map(|b| format!("{b:02x}")).collect())
+}
+
+fn default_dir_name(repository: &str) -> String {
+    repository
+        .trim_end_matches('/')
+        .rsplit('/')
+        .next()
+        .unwrap_or("model")
+        .to_owned()
+}
+
+fn read_sidecar(dir: &Path) -> Option<DownloadSidecar> {
+    let text = fs::read_to_string(dir.join(SIDECAR_FILE)).ok()?;
+    serde_json::from_str(&text).ok()
+}
+
+fn scan_local_dirs(models_dir: &Path) -> Vec<LocalModelDir> {
+    let Ok(entries) = fs::read_dir(models_dir) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if !meta.is_dir() || meta.file_type().is_symlink() {
+            continue;
+        }
+        let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        if name.starts_with('.') {
+            continue;
+        }
+        let sidecar = read_sidecar(&path);
+        out.push(LocalModelDir {
+            dir_name: name.to_owned(),
+            bytes: dir_size_bytes(&path),
+            path,
+            repository: sidecar.as_ref().map(|s| s.repository.clone()),
+            revision: sidecar.as_ref().map(|s| s.revision.clone()),
+            source: sidecar.and_then(|s| s.source),
+        });
+    }
+    out.sort_by(|a, b| a.dir_name.cmp(&b.dir_name));
+    out
+}
+
+fn format_hf_command(repo: &str, rev: &str, target: &Path) -> String {
+    format!(
+        "hf download {repo} --revision {rev} --local-dir {}",
+        target.display()
+    )
+}
+
+fn materialize_catalog(
+    cfg: &CatalogConfig,
+    fetched: &CachedFetch,
+) -> CatalogResponse {
+    let (disk_total_bytes, disk_free_bytes) = statvfs_bytes(&cfg.models_dir);
+    let local_dirs = scan_local_dirs(&cfg.models_dir);
+    let local_by_name: HashMap<&str, &LocalModelDir> = local_dirs
+        .iter()
+        .map(|d| (d.dir_name.as_str(), d))
+        .collect();
+
+    let mut recipes = Vec::with_capacity(fetched.diffed.len());
+    for diff in &fetched.diffed {
+        let e = &diff.entry;
+        let local_only = e.repository.starts_with('/') || e.revision == "local";
+        let dir_name = default_dir_name(&e.repository);
+        let target_dir = if local_only && e.repository.starts_with('/') {
+            PathBuf::from(&e.repository)
+        } else {
+            cfg.models_dir.join(&dir_name)
+        };
+        let hf_command = if local_only {
+            String::new()
+        } else {
+            format_hf_command(&e.repository, &e.revision, &target_dir)
+        };
+
+        let draft_checkpoints = e
+            .draft_repos
+            .iter()
+            .map(|(name, repo, rev)| {
+                let ddir = cfg.models_dir.join(default_dir_name(repo));
+                DraftCheckpoint {
+                    name: name.clone(),
+                    repository: repo.clone(),
+                    revision: rev.clone(),
+                    hf_command: format_hf_command(repo, rev, &ddir),
+                }
+            })
+            .collect();
+
+        let (local_status, installed_revision, local_bytes) = if local_only {
+            let exists = target_dir.is_dir();
+            (
+                if exists { "up_to_date" } else { "local_only" },
+                exists.then(|| "local".to_owned()),
+                exists.then(|| dir_size_bytes(&target_dir)),
+            )
+        } else if let Some(local) = local_by_name.get(dir_name.as_str()) {
+            let sidecar_rev = local.revision.clone();
+            let config_match = e.config_sha256.as_deref().and_then(|expected| {
+                let actual = file_sha256_hex(&local.path.join("config.json"))?;
+                Some(actual.eq_ignore_ascii_case(expected))
+            });
+            let status = if sidecar_rev.as_deref() == Some(e.revision.as_str())
+                || config_match == Some(true)
+            {
+                "up_to_date"
+            } else if sidecar_rev.is_some() || config_match == Some(false) {
+                "update_available"
+            } else {
+                "present_unverified"
+            };
+            (status, sidecar_rev, Some(local.bytes))
+        } else {
+            ("not_downloaded", None, None)
+        };
+
+        recipes.push(RecipeCatalogItem {
+            recipe: e.recipe.clone(),
+            alias: e.alias.clone(),
+            served_model_name: e.served_model_name.clone(),
+            repository: e.repository.clone(),
+            revision: e.revision.clone(),
+            architecture: e.architecture.clone(),
+            context: e.context,
+            stored_bytes: e.stored_bytes,
+            device_bytes: e.device_bytes,
+            tp_sizes: e.tp_sizes.clone(),
+            has_engram: e.has_engram,
+            source_kind: diff.source_kind,
+            source_name: diff.source_name.clone(),
+            overrides_repository: diff.overrides_repository.clone(),
+            overrides_revision: diff.overrides_revision.clone(),
+            local_only,
+            dir_name,
+            target_dir,
+            hf_command,
+            draft_checkpoints,
+            local_status,
+            installed_revision,
+            local_bytes,
+        });
+    }
+
+    CatalogResponse {
+        models_dir: cfg.models_dir.clone(),
+        disk_total_bytes,
+        disk_free_bytes,
+        fetched_at: fetched.fetched_at,
+        sources: fetched.sources.clone(),
+        recipes,
+        local_dirs,
+    }
+}
+
+/// Fetch (or reuse cached) Ignition recipes across all configured sources and join with local
+/// `/mnt/models` state.
+pub async fn get_recipe_catalog(app: &App, force_refresh: bool) -> CatalogResponse {
+    let ttl = Duration::from_secs(app.config.catalog.cache_ttl_seconds.max(60));
+    if !force_refresh {
+        let guard = app.catalog.cache.lock().await;
+        if let Some(cached) = guard.as_ref()
+            && cached.at.elapsed() < ttl
+        {
+            let cloned = cached.clone();
+            drop(guard);
+            let cfg = app.config.catalog.clone();
+            return tokio::task::spawn_blocking(move || materialize_catalog(&cfg, &cloned))
+                .await
+                .unwrap_or_else(|_| materialize_catalog(&app.config.catalog, cached_empty()));
+        }
+    }
+
+    let mut source_statuses = Vec::new();
+    let mut raw_by_source = Vec::new();
+    for src in &app.config.catalog.recipes {
+        match fetch_source(src).await {
+            Ok(list) => {
+                source_statuses.push(SourceStatus {
+                    name: src.name.clone(),
+                    repo: src.repo.clone(),
+                    branch: src.branch.clone(),
+                    local_path: src.local_path.clone(),
+                    ok: true,
+                    recipe_count: list.len(),
+                    error: None,
+                });
+                raw_by_source.push((src.name.clone(), list));
+            }
+            Err(err) => {
+                source_statuses.push(SourceStatus {
+                    name: src.name.clone(),
+                    repo: src.repo.clone(),
+                    branch: src.branch.clone(),
+                    local_path: src.local_path.clone(),
+                    ok: false,
+                    recipe_count: 0,
+                    error: Some(err),
+                });
+            }
+        }
+    }
+
+    let fetched = CachedFetch {
+        at: Instant::now(),
+        fetched_at: now_millis(),
+        sources: source_statuses,
+        diffed: diff_sources(raw_by_source),
+    };
+    *app.catalog.cache.lock().await = Some(fetched.clone());
+
+    let cfg = app.config.catalog.clone();
+    tokio::task::spawn_blocking(move || materialize_catalog(&cfg, &fetched))
+        .await
+        .unwrap_or_else(|_| materialize_catalog(&app.config.catalog, cached_empty()))
+}
+
+fn cached_empty() -> &'static CachedFetch {
+    static EMPTY: std::sync::OnceLock<CachedFetch> = std::sync::OnceLock::new();
+    EMPTY.get_or_init(|| CachedFetch {
+        at: Instant::now(),
+        fetched_at: 0,
+        sources: Vec::new(),
+        diffed: Vec::new(),
+    })
+}
+
+// ---- Download runner & safe model delete -------------------------------------------------------
+
+fn is_valid_hf_repo(repo: &str) -> bool {
+    let Some((owner, name)) = repo.split_once('/') else {
+        return false;
+    };
+    if name.contains('/') || owner.is_empty() || name.is_empty() {
+        return false;
+    }
+    let ok = |s: &str| {
+        s != "."
+            && s != ".."
+            && s.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
+    };
+    ok(owner) && ok(name)
+}
+
+fn is_valid_revision(rev: &str) -> bool {
+    !rev.is_empty()
+        && rev.len() <= 128
+        && !rev.starts_with('-')
+        && rev
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-_./".contains(&b))
+        && !rev.contains("..")
+}
+
+fn is_valid_dir_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 160
+        && !name.starts_with('.')
+        && !name.contains('/')
+        && !name.contains('\\')
+        && name != "."
+        && name != ".."
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
+}
+
+impl CatalogState {
+    pub fn download_snapshot(&self) -> (Option<DownloadJob>, Vec<DownloadJob>) {
+        let inner = self.downloads.lock().unwrap();
+        (inner.current.clone(), inner.history.clone())
+    }
+
+    pub fn subscribe_downloads(&self) -> broadcast::Receiver<DownloadEvent> {
+        self.events.subscribe()
+    }
+
+    pub fn cancel_download(&self, key: &str) -> Result<DownloadJob, CatalogError> {
+        let inner = self.downloads.lock().unwrap();
+        let Some(job) = inner.current.as_ref().filter(|j| j.state == "running") else {
+            return Err(CatalogError::Conflict(
+                "no download is currently running".into(),
+            ));
+        };
+        let snap = job.clone();
+        if let Some(tx) = &inner.cancel_tx {
+            let _ = tx.send(Some(key.to_owned()));
+        }
+        Ok(snap)
+    }
+
+    fn push_download_line(&self, id: u64, line: String) {
+        {
+            let mut inner = self.downloads.lock().unwrap();
+            if let Some(job) = inner.current.as_mut().filter(|j| j.id == id) {
+                if job.log.len() >= MAX_DOWNLOAD_LOG_LINES {
+                    job.log.remove(0);
+                }
+                job.log.push(line.clone());
+            }
+        }
+        let _ = self.events.send(DownloadEvent::Line { job: id, line });
+    }
+
+    fn finish_download(
+        &self,
+        id: u64,
+        state: &'static str,
+        error: Option<String>,
+    ) -> Option<DownloadJob> {
+        let snap = {
+            let mut inner = self.downloads.lock().unwrap();
+            let job = inner.current.as_mut().filter(|j| j.id == id)?;
+            job.state = state;
+            job.finished_at = Some(now_millis());
+            job.error = error;
+            let done = job.clone();
+            inner.history.insert(0, done.clone());
+            inner.history.truncate(MAX_HISTORY);
+            inner.cancel_tx = None;
+            done
+        };
+        let _ = self.events.send(DownloadEvent::State(Box::new(snap.clone())));
+        Some(snap)
+    }
+}
+
+async fn audit_catalog(app: &App, event: &str, detail: Value) {
+    let line = json!({
+        "at": now_millis(),
+        "event": event,
+        "detail": detail,
+    });
+    app.record_audit("downloads", line).await;
+}
+
+/// Start an allowlisted `hf download` or `flare download` job.
+pub async fn start_download(
+    app: &Arc<App>,
+    key: &str,
+    req: DownloadRequest,
+) -> Result<DownloadJob, CatalogError> {
+    if !is_valid_hf_repo(&req.repository) {
+        return Err(CatalogError::BadRequest(format!(
+            "invalid Hugging Face repository '{}' (expected owner/name)",
+            req.repository
+        )));
+    }
+    if !is_valid_revision(&req.revision) {
+        return Err(CatalogError::BadRequest(format!(
+            "invalid revision '{}'",
+            req.revision
+        )));
+    }
+    let mode: &'static str = match req.mode.as_deref().unwrap_or("hf") {
+        "hf" => "hf",
+        "flare" => "flare",
+        other => {
+            return Err(CatalogError::BadRequest(format!(
+                "invalid download mode '{other}' (expected 'hf' or 'flare')"
+            )));
+        }
+    };
+    let base_dir = match req.target.as_deref().unwrap_or("models") {
+        "models" => app.config.catalog.models_dir.clone(),
+        "cores" => app
+            .config
+            .catalog
+            .cores_dir
+            .clone()
+            .unwrap_or_else(|| app.config.catalog.models_dir.clone()),
+        other => {
+            return Err(CatalogError::BadRequest(format!(
+                "invalid download target '{other}' (expected 'models' or 'cores')"
+            )));
+        }
+    };
+    let dir_name = req
+        .dir_name
+        .unwrap_or_else(|| default_dir_name(&req.repository));
+    if !is_valid_dir_name(&dir_name) {
+        return Err(CatalogError::BadRequest(format!(
+            "invalid target directory name '{dir_name}'"
+        )));
+    }
+
+    if mode == "hf"
+        && let Some(expected) = req.expected_bytes
+        && !req.force
+        && let (_, Some(free)) = statvfs_bytes(&base_dir)
+        && free < expected
+    {
+        return Err(CatalogError::Conflict(format!(
+            "insufficient free space in {}: need {:.1} GiB, only {:.1} GiB available (pass force=true to override)",
+            base_dir.display(),
+            expected as f64 / (1024.0 * 1024.0 * 1024.0),
+            free as f64 / (1024.0 * 1024.0 * 1024.0),
+        )));
+    }
+
+    let target_dir = if mode == "flare" {
+        PathBuf::from("flare-core-cache")
+    } else {
+        base_dir.join(&dir_name)
+    };
+    let (cancel_tx, cancel_rx) = watch::channel(None);
+    let job = {
+        let mut inner = app.catalog.downloads.lock().unwrap();
+        if let Some(cur) = inner.current.as_ref().filter(|j| j.state == "running") {
+            return Err(CatalogError::Conflict(format!(
+                "download job {} ({}) is already running",
+                cur.id, cur.repository
+            )));
+        }
+        inner.next_id += 1;
+        let id = inner.next_id;
+        let job = DownloadJob {
+            id,
+            state: "running",
+            mode,
+            repository: req.repository,
+            revision: req.revision,
+            dir_name,
+            target_dir,
+            source: req.source,
+            requested_by: key.to_owned(),
+            started_at: now_millis(),
+            finished_at: None,
+            error: None,
+            log: Vec::new(),
+        };
+        inner.current = Some(job.clone());
+        inner.cancel_tx = Some(cancel_tx);
+        job
+    };
+    let _ = app
+        .catalog
+        .events
+        .send(DownloadEvent::State(Box::new(job.clone())));
+    audit_catalog(
+        app,
+        "download_requested",
+        json!({
+            "job": job.id,
+            "mode": job.mode,
+            "repository": job.repository,
+            "revision": job.revision,
+            "target_dir": job.target_dir,
+            "key": key,
+        }),
+    )
+    .await;
+
+    let app_bg = app.clone();
+    let job_bg = job.clone();
+    tokio::spawn(run_download_job(app_bg, job_bg, cancel_rx));
+    Ok(job)
+}
+
+async fn forward_dl_stream(app: Arc<App>, id: u64, stream: impl AsyncRead + Unpin) {
+    let mut lines = BufReader::new(stream).lines();
+    while let Ok(Some(line)) = lines.next_line().await {
+        app.catalog.push_download_line(id, line);
+    }
+}
+
+async fn run_download_job(
+    app: Arc<App>,
+    job: DownloadJob,
+    mut cancel_rx: watch::Receiver<Option<String>>,
+) {
+    let (program_display, mut cmd) = if job.mode == "flare" {
+        let mut c = Command::new(&app.flare.program);
+        c.args(["download", &job.repository, "--revision", &job.revision]);
+        c.envs(app.flare.environment.iter().cloned());
+        (app.flare.program.display().to_string(), c)
+    } else {
+        if let Err(e) = tokio::fs::create_dir_all(&job.target_dir).await {
+            let err = format!("cannot create {}: {e}", job.target_dir.display());
+            if let Some(done) = app.catalog.finish_download(job.id, "failed", Some(err)) {
+                audit_catalog(&app, "download_finished", json!(done)).await;
+            }
+            return;
+        }
+        let mut c = Command::new(&app.config.catalog.hf_program);
+        c.args([
+            "download",
+            &job.repository,
+            "--revision",
+            &job.revision,
+            "--local-dir",
+        ])
+        .arg(&job.target_dir);
+        (app.config.catalog.hf_program.display().to_string(), c)
+    };
+
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(e) => {
+            let err = format!("cannot run {program_display}: {e}");
+            if let Some(done) = app.catalog.finish_download(job.id, "failed", Some(err)) {
+                audit_catalog(&app, "download_finished", json!(done)).await;
+            }
+            return;
+        }
+    };
+
+    let out_task = tokio::spawn(forward_dl_stream(
+        app.clone(),
+        job.id,
+        child.stdout.take().expect("piped stdout"),
+    ));
+    let err_task = tokio::spawn(forward_dl_stream(
+        app.clone(),
+        job.id,
+        child.stderr.take().expect("piped stderr"),
+    ));
+
+    let timeout = Duration::from_secs(app.config.catalog.timeout_seconds.max(60));
+    let sleep = tokio::time::sleep(timeout);
+    tokio::pin!(sleep);
+
+    let (state, error) = tokio::select! {
+        res = child.wait() => match res {
+            Ok(st) if st.success() => ("succeeded", None),
+            Ok(st) => ("failed", Some(format!("{} download exited with {st}", job.mode))),
+            Err(e) => ("failed", Some(format!("wait failed: {e}"))),
+        },
+        _ = &mut sleep => {
+            let _ = child.start_kill();
+            let _ = child.wait().await;
+            ("failed", Some(format!("download timed out after {} s", timeout.as_secs())))
+        }
+        _ = async { let _ = cancel_rx.wait_for(|v| v.is_some()).await; } => {
+            let _ = child.start_kill();
+            let _ = child.wait().await;
+            let by = cancel_rx.borrow().clone().unwrap_or_else(|| "operator".into());
+            ("cancelled", Some(format!("cancelled by {by}")))
+        }
+    };
+
+    out_task.abort();
+    err_task.abort();
+
+    if state == "succeeded" && job.mode == "hf" {
+        let sidecar = DownloadSidecar {
+            repository: job.repository.clone(),
+            revision: job.revision.clone(),
+            source: job.source.clone(),
+            downloaded_at: now_millis(),
+        };
+        if let Ok(text) = serde_json::to_string_pretty(&sidecar) {
+            let _ = tokio::fs::write(job.target_dir.join(SIDECAR_FILE), text).await;
+        }
+    }
+
+    if let Some(done) = app.catalog.finish_download(job.id, state, error) {
+        audit_catalog(&app, "download_finished", json!(done)).await;
+        if app.config.notify.on_download_complete && done.state != "cancelled" {
+            let (title, priority, tags, body) = if done.state == "succeeded" {
+                (
+                    format!("Chaldea: downloaded {}", done.repository),
+                    "default",
+                    "white_check_mark",
+                    format!(
+                        "{} download of {} @ {} completed.",
+                        done.mode, done.repository, done.revision
+                    ),
+                )
+            } else {
+                (
+                    format!("Chaldea: download failed ({})", done.repository),
+                    "high",
+                    "warning",
+                    format!(
+                        "{} download of {} @ {} failed: {}",
+                        done.mode,
+                        done.repository,
+                        done.revision,
+                        done.error.as_deref().unwrap_or("unknown error")
+                    ),
+                )
+            };
+            let _ = crate::notify::send(&app.config.notify, &title, priority, tags, &body).await;
+        }
+    }
+}
+
+/// Safely delete a direct model subdirectory inside `catalog.models_dir`.
+pub async fn delete_local_model(
+    app: &Arc<App>,
+    key: &str,
+    req: DeleteModelRequest,
+) -> Result<Value, CatalogError> {
+    if !is_valid_dir_name(&req.dir_name) {
+        return Err(CatalogError::BadRequest(format!(
+            "invalid model directory name '{}'",
+            req.dir_name
+        )));
+    }
+    let models_dir = &app.config.catalog.models_dir;
+    let candidate = models_dir.join(&req.dir_name);
+    let meta = tokio::fs::symlink_metadata(&candidate).await.map_err(|e| {
+        if e.kind() == std::io::ErrorKind::NotFound {
+            CatalogError::NotFound(format!("model directory '{}' not found", req.dir_name))
+        } else {
+            CatalogError::Internal(format!("cannot inspect {}: {e}", candidate.display()))
+        }
+    })?;
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return Err(CatalogError::BadRequest(
+            "target must be a real directory inside models_dir".into(),
+        ));
+    }
+
+    let canon_root = tokio::fs::canonicalize(models_dir)
+        .await
+        .map_err(|e| CatalogError::Internal(format!("cannot resolve models_dir: {e}")))?;
+    let canon_target = tokio::fs::canonicalize(&candidate)
+        .await
+        .map_err(|e| CatalogError::Internal(format!("cannot resolve target: {e}")))?;
+    if canon_target.parent() != Some(canon_root.as_path()) {
+        return Err(CatalogError::BadRequest(
+            "refusing to delete path outside models_dir".into(),
+        ));
+    }
+
+    // Refuse if an active download is writing to this directory.
+    if let (Some(cur), _) = app.catalog.download_snapshot()
+        && cur.state == "running"
+        && cur.dir_name == req.dir_name
+    {
+        return Err(CatalogError::Conflict(format!(
+            "cannot delete '{}': download job {} is currently writing to it",
+            req.dir_name, cur.id
+        )));
+    }
+
+    // Refuse if a currently running Flare group's core path lives inside this directory.
+    if let Ok(ls) = app.ls().await {
+        let target_str = canon_target.to_string_lossy();
+        for saved in &ls.saved {
+            if saved.state == "running" && saved.core.contains(target_str.as_ref()) {
+                return Err(CatalogError::Conflict(format!(
+                    "cannot delete '{}': running group '{}' uses it",
+                    req.dir_name, saved.name
+                )));
+            }
+        }
+    }
+
+    let path_for_size = canon_target.clone();
+    let bytes = tokio::task::spawn_blocking(move || dir_size_bytes(&path_for_size))
+        .await
+        .unwrap_or(0);
+
+    if !req.confirm {
+        return Err(CatalogError::BadRequest(format!(
+            "pass confirm=true to delete '{}' ({:.2} GiB)",
+            req.dir_name,
+            bytes as f64 / (1024.0 * 1024.0 * 1024.0)
+        )));
+    }
+
+    tokio::fs::remove_dir_all(&canon_target)
+        .await
+        .map_err(|e| CatalogError::Internal(format!("cannot remove {}: {e}", canon_target.display())))?;
+
+    audit_catalog(
+        app,
+        "model_deleted",
+        json!({
+            "dir_name": req.dir_name,
+            "path": canon_target,
+            "freed_bytes": bytes,
+            "key": key,
+        }),
+    )
+    .await;
+
+    Ok(json!({
+        "deleted": req.dir_name,
+        "path": canon_target,
+        "freed_bytes": bytes,
+    }))
+}
+
+pub fn download_event_to_json(ev: &DownloadEvent) -> (&'static str, Value) {
+    match ev {
+        DownloadEvent::Line { job, line } => ("line", json!({ "job": job, "line": line })),
+        DownloadEvent::State(job) => ("state", json!(job)),
+    }
+}
+
+// ---- Phase 2: Published FLARE Core Inspector & Catalog -----------------------------------------
+
+/// Known NVIDIA Flare GPU platform identifiers (Ampere `ga*` & Blackwell `gb*`).
+const FLARE_PLATFORMS: &[&str] = &[
+    "gb300", "gb207", "gb206", "gb205", "gb203", "gb202", "gb120", "gb112", "gb102", "gb100",
+    "gb10b", "gb10", "ga10b", "ga107", "ga106", "ga104", "ga103", "ga102", "ga100",
+];
+
+/// Parse a Hugging Face link or shorthand into `(owner/repo, optional_revision)`.
+///
+/// Accepts:
+/// - `https://huggingface.co/JMNI-Labs/Qwen3.8-Flash-Next-CSF-QAD-FLARE`
+/// - `https://huggingface.co/local-inference-lab/DeepSeek-V4.1-Flash-1017-FLARE/tree/gb10`
+/// - `https://huggingface.co/org/repo/blob/gb202/README.md`
+/// - `hf.co/org/repo`
+/// - `org/repo@gb10-tp2`
+/// - `org/repo`
+pub fn parse_hf_link(raw: &str) -> Option<(String, Option<String>)> {
+    let trimmed = raw.trim().trim_end_matches('/');
+    if trimmed.is_empty() {
+        return None;
+    }
+    let stripped = trimmed
+        .strip_prefix("https://huggingface.co/")
+        .or_else(|| trimmed.strip_prefix("http://huggingface.co/"))
+        .or_else(|| trimmed.strip_prefix("https://hf.co/"))
+        .or_else(|| trimmed.strip_prefix("http://hf.co/"))
+        .or_else(|| trimmed.strip_prefix("huggingface.co/"))
+        .or_else(|| trimmed.strip_prefix("hf.co/"))
+        .unwrap_or(trimmed);
+    let no_query = stripped.split(['?', '#']).next().unwrap_or(stripped);
+    let parts: Vec<&str> = no_query.split('/').filter(|p| !p.is_empty()).collect();
+    if parts.len() < 2 {
+        return None;
+    }
+    let owner = parts[0];
+    let (repo_name, at_rev) = match parts[1].split_once('@') {
+        Some((r, rev)) if !rev.is_empty() => (r, Some(rev.to_owned())),
+        _ => (parts[1], None),
+    };
+    let repo = format!("{owner}/{repo_name}");
+    if !is_valid_hf_repo(&repo) {
+        return None;
+    }
+    let url_rev = if parts.len() >= 4 && matches!(parts[2], "tree" | "blob" | "resolve") {
+        Some(parts[3].to_owned())
+    } else {
+        None
+    };
+    let rev = at_rev.or(url_rev).filter(|r| is_valid_revision(r));
+    Some((repo, rev))
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CoreBranchClass {
+    pub platform: String,
+    pub tp_size: Option<u32>,
+    pub archive: bool,
+}
+
+/// Classify a Hugging Face branch name (e.g. `gb10`, `gb10-tp2`, `gb202-preview`, `gb10-tp2-mtp-20261102`)
+/// into its NVIDIA Flare platform, optional TP rank count, and whether it looks like an archive/preview.
+pub fn classify_core_branch(branch: &str) -> Option<CoreBranchClass> {
+    let lower = branch.trim().to_ascii_lowercase();
+    let platform = FLARE_PLATFORMS.iter().copied().find(|&p| {
+        lower == p || lower.starts_with(&format!("{p}-")) || lower.starts_with(&format!("{p}_"))
+    })?;
+    let suffix = lower.strip_prefix(platform).unwrap_or("");
+    let tokens: Vec<&str> = suffix
+        .split(['-', '_'])
+        .filter(|t| !t.is_empty())
+        .collect();
+    let mut tp_size = None;
+    let mut archive = false;
+    for tok in &tokens {
+        if let Some(rest) = tok.strip_prefix("tp")
+            && let Ok(n) = rest.parse::<u32>()
+            && n > 0
+            && n <= 64
+        {
+            tp_size = Some(n);
+            continue;
+        }
+        if tok.len() >= 8 && tok.bytes().all(|b| b.is_ascii_digit()) {
+            archive = true;
+        }
+        if matches!(*tok, "preview" | "legacy" | "archive" | "old") {
+            archive = true;
+        }
+    }
+    Some(CoreBranchClass {
+        platform: platform.to_owned(),
+        tp_size,
+        archive,
+    })
+}
+
+/// Read the cluster's GPU hardware revision (e.g. `"gb10"`) and total GPU count from live metrics.
+pub fn detect_cluster_hardware(store: &Store) -> (Option<String>, usize) {
+    let live = store.live();
+    let Some(nodes) = live["nodes"].as_object() else {
+        return (None, 0);
+    };
+    let mut platform: Option<String> = None;
+    let mut gpus = 0usize;
+    for node in nodes.values() {
+        if let Some(arr) = node["gpus"].as_array() {
+            gpus += arr.len();
+            if platform.is_none() {
+                for g in arr {
+                    if let Some(rev) = g["revision"].as_str().filter(|s| !s.is_empty()) {
+                        platform = Some(rev.to_ascii_lowercase());
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    (platform, gpus)
+}
+
+fn evaluate_branch_compat(
+    class: &CoreBranchClass,
+    cluster_platform: Option<&str>,
+    cluster_gpus: usize,
+) -> (bool, Option<String>) {
+    if let Some(cp) = cluster_platform {
+        let same_plat = cp == class.platform
+            || (cp == "gb10" && class.platform == "gb10b")
+            || (cp == "gb10b" && class.platform == "gb10");
+        if !same_plat {
+            return (
+                false,
+                Some(format!(
+                    "built for {} (cluster is {cp})",
+                    class.platform
+                )),
+            );
+        }
+    }
+    if let Some(tp) = class.tp_size
+        && cluster_gpus > 0
+        && (tp as usize) > cluster_gpus
+    {
+        return (
+            false,
+            Some(format!(
+                "requires TP{tp} ({tp} GPUs), cluster currently has {cluster_gpus}"
+            )),
+        );
+    }
+    (true, None)
+}
+
+fn core_dir_name(repo: &str, revision: &str) -> String {
+    let base = default_dir_name(repo);
+    let rev_safe: String = revision
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.' { c } else { '-' })
+        .collect();
+    format!("{base}-{rev_safe}")
+}
+
+fn format_flare_download_cmd(repo: &str, revision: &str) -> String {
+    format!("flare download {repo} --revision {revision}")
+}
+
+async fn fetch_hf_branch_tree(repo: &str, branch: &str) -> Option<(u64, usize, bool, bool)> {
+    let url = format!("https://huggingface.co/api/models/{repo}/tree/{branch}?recursive=true");
+    let text = curl_text(&url).await.ok()?;
+    let val: Value = serde_json::from_str(&text).ok()?;
+    let items = val.as_array()?;
+    let mut total_bytes = 0u64;
+    let mut file_count = 0usize;
+    let mut has_engram = false;
+    let mut has_publisher_json = false;
+    for item in items {
+        if item["type"].as_str() != Some("file") {
+            continue;
+        }
+        file_count += 1;
+        let size = item["lfs"]["size"]
+            .as_u64()
+            .or_else(|| item["size"].as_u64())
+            .unwrap_or(0);
+        total_bytes = total_bytes.saturating_add(size);
+        if let Some(path) = item["path"].as_str() {
+            let lower = path.to_ascii_lowercase();
+            if lower.contains("engram") {
+                has_engram = true;
+            }
+            if lower == "publisher.json" || lower.ends_with("/publisher.json") {
+                has_publisher_json = true;
+            }
+        }
+    }
+    Some((total_bytes, file_count, has_engram, has_publisher_json))
+}
+
+async fn fetch_core_repo_entry(
+    repo: &str,
+    source_name: &str,
+    requested_revision: Option<String>,
+    cluster_platform: Option<&str>,
+    cluster_gpus: usize,
+    cores_dir: &Path,
+    include_trees: bool,
+) -> Result<CoreRepoEntry, String> {
+    let meta_url = format!("https://huggingface.co/api/models/{repo}");
+    let refs_url = format!("https://huggingface.co/api/models/{repo}/refs");
+    let (meta_res, refs_res) = tokio::join!(curl_text(&meta_url), curl_text(&refs_url));
+    let meta: Value = serde_json::from_str(&meta_res?)
+        .map_err(|e| format!("invalid HF model metadata for {repo}: {e}"))?;
+    let refs: Value = serde_json::from_str(&refs_res?)
+        .map_err(|e| format!("invalid HF refs for {repo}: {e}"))?;
+
+    let tags: Vec<String> = meta["tags"]
+        .as_array()
+        .map(|a| {
+            a.iter()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default();
+    let base_model = meta["cardData"]["base_model"]
+        .as_str()
+        .map(str::to_owned)
+        .or_else(|| {
+            tags.iter()
+                .find_map(|t| t.strip_prefix("base_model:").map(str::to_owned))
+        });
+    let license = meta["cardData"]["license"]
+        .as_str()
+        .map(str::to_owned)
+        .or_else(|| {
+            tags.iter()
+                .find_map(|t| t.strip_prefix("license:").map(str::to_owned))
+        });
+    let last_modified = meta["lastModified"].as_str().map(str::to_owned);
+    let likes = meta["likes"].as_u64().unwrap_or(0);
+    let gated = meta["gated"].as_bool().unwrap_or(false)
+        || meta["gated"].as_str().is_some_and(|s| s != "false");
+
+    let branches = refs["branches"].as_array().cloned().unwrap_or_default();
+    let mut raw_variants = Vec::new();
+    let mut platform_set = BTreeSet::new();
+    for b in branches {
+        let Some(name) = b["name"].as_str() else {
+            continue;
+        };
+        let commit = b["targetCommit"].as_str().unwrap_or("").to_owned();
+        let Some(class) = classify_core_branch(name) else {
+            continue;
+        };
+        platform_set.insert(class.platform.clone());
+        raw_variants.push((name.to_owned(), commit, class));
+    }
+
+    // Optionally fetch per-branch file trees (sizes, Engram presence, publisher.json) in parallel.
+    let mut tree_map: HashMap<String, (u64, usize, bool, bool)> = HashMap::new();
+    if include_trees && !raw_variants.is_empty() {
+        let sem = Arc::new(Semaphore::new(6));
+        let mut handles = Vec::new();
+        for (name, _, _) in &raw_variants {
+            let sem = sem.clone();
+            let r = repo.to_owned();
+            let b = name.clone();
+            handles.push(tokio::spawn(async move {
+                let _p = sem.acquire_owned().await.ok();
+                let res = fetch_hf_branch_tree(&r, &b).await;
+                (b, res)
+            }));
+        }
+        for h in handles {
+            if let Ok((b, Some(info))) = h.await {
+                tree_map.insert(b, info);
+            }
+        }
+    }
+
+    let mut variants = Vec::with_capacity(raw_variants.len());
+    for (rev, commit, class) in raw_variants {
+        let (matches_cluster, compat_note) =
+            evaluate_branch_compat(&class, cluster_platform, cluster_gpus);
+        let dir_name = core_dir_name(repo, &rev);
+        let target_dir = cores_dir.join(&dir_name);
+        let local_status = if target_dir.is_dir() {
+            match read_sidecar(&target_dir) {
+                Some(sc) if sc.revision == rev || sc.revision == commit => "up_to_date",
+                Some(_) => "update_available",
+                None => "present_unverified",
+            }
+        } else {
+            "not_downloaded"
+        };
+        let tree = tree_map.get(&rev).copied();
+        variants.push(CoreBranchVariant {
+            flare_command: format_flare_download_cmd(repo, &rev),
+            hf_command: format_hf_command(repo, &rev, &target_dir),
+            revision: rev,
+            platform: class.platform,
+            tp_size: class.tp_size,
+            archive: class.archive,
+            target_commit: commit,
+            matches_cluster,
+            compat_note,
+            total_bytes: tree.map(|t| t.0),
+            file_count: tree.map(|t| t.1),
+            has_engram: tree.map(|t| t.2),
+            has_publisher_json: tree.map(|t| t.3),
+            dir_name,
+            local_status,
+        });
+    }
+    // Sort: cluster-compatible & non-archive first, then by revision name.
+    variants.sort_by(|a, b| {
+        b.matches_cluster
+            .cmp(&a.matches_cluster)
+            .then(a.archive.cmp(&b.archive))
+            .then(a.revision.cmp(&b.revision))
+    });
+
+    Ok(CoreRepoEntry {
+        repository: repo.to_owned(),
+        source_name: source_name.to_owned(),
+        requested_revision,
+        base_model,
+        license,
+        last_modified,
+        likes,
+        gated,
+        tags,
+        platforms: platform_set.into_iter().collect(),
+        variants,
+    })
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+pub struct RecommendedRunFlags {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub embedding_table_storage: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub embedding_table_cache_size: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub embedding_table_workers: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub embedding_table_resident_scales: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mtp_draft_tokens: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mtp_adaptive_verification: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mtp_adaptive_verification_alpha: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub lossless_kv_compression: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub memory_limit: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub port: Option<u16>,
+}
+
+/// Extract `flare run` / `flare orbit run` commands and structured serving flags from a model card README.
+pub fn extract_readme_run_recommendations(readme: &str) -> (Vec<String>, RecommendedRunFlags) {
+    let mut commands = Vec::new();
+    let mut in_fence = false;
+    let mut acc = String::new();
+    let flush = |acc: &mut String, commands: &mut Vec<String>| {
+        let joined = acc.split_whitespace().collect::<Vec<_>>().join(" ");
+        acc.clear();
+        if joined.starts_with("flare run ") || joined.starts_with("flare orbit run ") {
+            commands.push(joined);
+        }
+    };
+
+    for raw_line in readme.lines() {
+        let line = raw_line.trim();
+        if line.starts_with("```") {
+            if in_fence {
+                flush(&mut acc, &mut commands);
+            }
+            in_fence = !in_fence;
+            continue;
+        }
+        if !in_fence {
+            continue;
+        }
+        if line.is_empty() || line.starts_with('#') {
+            flush(&mut acc, &mut commands);
+            continue;
+        }
+        let continued = line.ends_with('\\');
+        let piece = line.trim_end_matches('\\').trim();
+        if !acc.is_empty() {
+            acc.push(' ');
+        }
+        acc.push_str(piece);
+        if !continued {
+            flush(&mut acc, &mut commands);
+        }
+    }
+    flush(&mut acc, &mut commands);
+
+    // Prefer a command mentioning `--rank 0`, `orbit run`, or `gb10`; fallback to first found.
+    let best = commands
+        .iter()
+        .find(|c| c.contains("orbit run"))
+        .or_else(|| commands.iter().find(|c| c.contains("--rank 0")))
+        .or_else(|| commands.iter().find(|c| c.contains("gb10")))
+        .or_else(|| commands.first());
+
+    let mut flags = RecommendedRunFlags::default();
+    if let Some(cmd) = best {
+        parse_flags_from_command(cmd, &mut flags);
+    } else {
+        // Fallback: also scan prose lines mentioning inline `--embedding-table-*` / `--mtp-*` flags.
+        parse_flags_from_command(readme, &mut flags);
+    }
+    (commands, flags)
+}
+
+fn parse_flags_from_command(text: &str, flags: &mut RecommendedRunFlags) {
+    let tokens: Vec<&str> = text
+        .split_whitespace()
+        .map(|t| t.trim_matches(|c: char| matches!(c, '`' | ',' | ')' | '(' | ';')))
+        .collect();
+    let mut i = 0;
+    while i < tokens.len() {
+        let tok = tokens[i];
+        let (flag, inline_val) = match tok.split_once('=') {
+            Some((k, v)) => (k, Some(v)),
+            None => (tok, None),
+        };
+        let next_val = |idx: usize| -> Option<&str> {
+            inline_val.or_else(|| tokens.get(idx + 1).copied().filter(|s| !s.starts_with("--")))
+        };
+        match flag {
+            "--embedding-table-storage" => {
+                if let Some(v) = next_val(i)
+                    && matches!(v, "disk" | "ram")
+                {
+                    flags.embedding_table_storage = Some(v.to_owned());
+                }
+            }
+            "--embedding-table-cache-size" => {
+                if let Some(v) = next_val(i) {
+                    flags.embedding_table_cache_size = Some(v.to_owned());
+                }
+            }
+            "--embedding-table-workers" => {
+                if let Some(v) = next_val(i).and_then(|s| s.parse::<u32>().ok())
+                    && matches!(v, 1 | 2 | 4 | 8)
+                {
+                    flags.embedding_table_workers = Some(v);
+                }
+            }
+            "--embedding-table-resident-scales" => {
+                flags.embedding_table_resident_scales = Some(true);
+            }
+            "--no-embedding-table-resident-scales" => {
+                flags.embedding_table_resident_scales = Some(false);
+            }
+            "--mtp-draft-tokens" => {
+                if let Some(v) = next_val(i).and_then(|s| s.parse::<u32>().ok())
+                    && v <= 16
+                {
+                    flags.mtp_draft_tokens = Some(v);
+                }
+            }
+            "--mtp-adaptive-verification" => {
+                flags.mtp_adaptive_verification = Some(true);
+            }
+            "--no-mtp-adaptive-verification" => {
+                flags.mtp_adaptive_verification = Some(false);
+            }
+            "--mtp-adaptive-verification-alpha" => {
+                if let Some(v) = next_val(i).and_then(|s| s.parse::<f64>().ok())
+                    && v.is_finite()
+                    && v > 0.0
+                {
+                    flags.mtp_adaptive_verification_alpha = Some(v);
+                }
+            }
+            "--lossless-kv-compression" => {
+                if let Some(v) = next_val(i)
+                    && matches!(v, "off" | "cpu" | "gpu")
+                {
+                    flags.lossless_kv_compression = Some(v.to_owned());
+                }
+            }
+            "--memory-limit" => {
+                if let Some(v) = next_val(i) {
+                    flags.memory_limit = Some(v.to_owned());
+                }
+            }
+            "--port" => {
+                if let Some(v) = next_val(i).and_then(|s| s.parse::<u16>().ok()) {
+                    flags.port = Some(v);
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+}
+
+/// Find cluster nodes whose GPUs are currently free (not held by a running group), ordered by name.
+pub fn free_cluster_nodes(store: &Store) -> Vec<String> {
+    let live = store.live();
+    let Some(nodes) = live["nodes"].as_object() else {
+        return Vec::new();
+    };
+    let mut free = Vec::new();
+    for (name, node) in nodes {
+        if node["reachable"].as_bool() != Some(true) {
+            continue;
+        }
+        let gpus = node["gpus"].as_array();
+        let busy = gpus.is_some_and(|arr| {
+            arr.iter()
+                .any(|g| g["group"].as_str().is_some_and(|s| !s.is_empty()))
+        });
+        if !busy {
+            free.push(name.clone());
+        }
+    }
+    free.sort();
+    free
+}
+
+/// Inspect any user-provided Hugging Face FLARE core link (or `owner/repo[@rev]`) dynamically,
+/// returning a full pre-download confirmation report: hardware branches (`gb10`, `gb202`, `gb300`,
+/// etc.), sizes vs disk free space, Engram flags, cluster compatibility, recommended `gb10` run
+/// flags parsed from the model README, suggested free nodes, and ready-to-run download commands.
+pub async fn inspect_hf_core_repo(app: &App, raw_url: &str) -> Result<Value, CatalogError> {
+    let Some((repo, requested_rev)) = parse_hf_link(raw_url) else {
+        return Err(CatalogError::BadRequest(format!(
+            "invalid Hugging Face repository link '{raw_url}'"
+        )));
+    };
+    let (cluster_platform, cluster_gpus) = detect_cluster_hardware(&app.store);
+    let cores_dir = app
+        .config
+        .catalog
+        .cores_dir
+        .clone()
+        .unwrap_or_else(|| app.config.catalog.models_dir.clone());
+    let (disk_total_bytes, disk_free_bytes) = statvfs_bytes(&cores_dir);
+    let entry = fetch_core_repo_entry(
+        &repo,
+        "custom",
+        requested_rev.clone(),
+        cluster_platform.as_deref(),
+        cluster_gpus,
+        &cores_dir,
+        true,
+    )
+    .await
+    .map_err(CatalogError::Internal)?;
+
+    let recommended_variant = requested_rev
+        .as_deref()
+        .and_then(|r| entry.variants.iter().find(|v| v.revision == r))
+        .or_else(|| entry.variants.iter().find(|v| v.matches_cluster && !v.archive))
+        .or_else(|| entry.variants.first());
+
+    // Fetch README from the recommended hardware branch first, then fallback to `main`.
+    let mut readme_text = None;
+    let mut readme_source = None;
+    let mut readme_revs: Vec<&str> = Vec::new();
+    if let Some(rv) = recommended_variant {
+        readme_revs.push(rv.revision.as_str());
+    }
+    readme_revs.push("main");
+    for rev in readme_revs {
+        let url = format!("https://huggingface.co/{repo}/raw/{rev}/README.md");
+        if let Ok(text) = curl_text(&url).await
+            && !text.trim().is_empty()
+        {
+            readme_text = Some(text);
+            readme_source = Some(rev.to_owned());
+            break;
+        }
+    }
+    let (readme_commands, recommended_flags) = readme_text
+        .as_deref()
+        .map(extract_readme_run_recommendations)
+        .unwrap_or_default();
+
+    let live = app.store.live();
+    let mut all_nodes: Vec<String> = live["nodes"]
+        .as_object()
+        .map(|m| m.keys().cloned().collect())
+        .unwrap_or_default();
+    all_nodes.sort();
+    let free_nodes = free_cluster_nodes(&app.store);
+    let busy_nodes: Vec<String> = all_nodes
+        .iter()
+        .filter(|n| !free_nodes.contains(n))
+        .cloned()
+        .collect();
+    let tp_size = recommended_variant
+        .and_then(|v| v.tp_size)
+        .unwrap_or(1) as usize;
+    let used_ports: Vec<u16> = app
+        .store
+        .all_url_hints()
+        .values()
+        .filter_map(|u| crate::prom::parse_http_url(u).map(|(_, p)| p))
+        .collect();
+    let valid_placements = crate::control::compute_placements(
+        &app.config.topology,
+        &all_nodes,
+        &busy_nodes,
+        tp_size,
+        &used_ports,
+    );
+    let suggested_nodes: Vec<String> = valid_placements
+        .first()
+        .map(|p| p.nodes.clone())
+        .unwrap_or_else(|| free_nodes.iter().take(tp_size).cloned().collect());
+    let suggested_roce_flag = valid_placements.first().and_then(|p| p.roce_flag.clone());
+    let suggested_port = valid_placements
+        .first()
+        .map(|p| p.port_suggestion)
+        .unwrap_or_else(|| crate::control::suggest_serving_port(&used_ports));
+    let fits_disk = match (
+        recommended_variant.and_then(|v| v.total_bytes),
+        disk_free_bytes,
+    ) {
+        (Some(need), Some(free)) => Some(free >= need),
+        _ => None,
+    };
+
+    Ok(json!({
+        "cluster_platform": cluster_platform,
+        "cluster_gpus": cluster_gpus,
+        "cores_dir": cores_dir,
+        "disk_total_bytes": disk_total_bytes,
+        "disk_free_bytes": disk_free_bytes,
+        "repo": entry,
+        "report": {
+            "requires_confirmation": true,
+            "recommended_revision": recommended_variant.map(|v| &v.revision),
+            "fits_disk": fits_disk,
+            "free_nodes": free_nodes,
+            "suggested_nodes": suggested_nodes,
+            "suggested_roce_flag": suggested_roce_flag,
+            "suggested_port": suggested_port,
+            "valid_placements": valid_placements,
+            "readme_revision": readme_source,
+            "readme_commands": readme_commands,
+            "recommended_flags": recommended_flags,
+        }
+    }))
+}
+
+async fn discover_org_flare_repos(org: &str) -> Result<Vec<String>, String> {
+    let url = format!(
+        "https://huggingface.co/api/models?author={org}&limit=50&sort=lastModified&direction=-1"
+    );
+    let text = curl_text(&url).await?;
+    let val: Value =
+        serde_json::from_str(&text).map_err(|e| format!("invalid HF org response for {org}: {e}"))?;
+    let list = val
+        .as_array()
+        .ok_or_else(|| format!("unexpected HF org response for {org}"))?;
+    let mut repos = Vec::new();
+    for item in list {
+        let Some(id) = item["id"].as_str() else {
+            continue;
+        };
+        let tags_has_flare = item["tags"]
+            .as_array()
+            .is_some_and(|t| t.iter().any(|x| x.as_str() == Some("flare")));
+        let name_has_flare = id.to_ascii_lowercase().contains("flare");
+        if (tags_has_flare || name_has_flare) && is_valid_hf_repo(id) {
+            repos.push(id.to_owned());
+        }
+    }
+    Ok(repos)
+}
+
+/// Fetch (or reuse cached) published FLARE core repos across configured HF orgs/repos.
+pub async fn get_core_catalog(app: &App, force_refresh: bool) -> CoreCatalogResponse {
+    let (cluster_platform, cluster_gpus) = detect_cluster_hardware(&app.store);
+    let cores_dir = app
+        .config
+        .catalog
+        .cores_dir
+        .clone()
+        .unwrap_or_else(|| app.config.catalog.models_dir.clone());
+    let ttl = Duration::from_secs(app.config.catalog.cache_ttl_seconds.max(60));
+
+    if !force_refresh {
+        let guard = app.catalog.core_cache.lock().await;
+        if let Some(cached) = guard.as_ref()
+            && cached.at.elapsed() < ttl
+        {
+            return CoreCatalogResponse {
+                cluster_platform,
+                cluster_gpus,
+                cores_dir,
+                fetched_at: cached.fetched_at,
+                sources: cached.sources.clone(),
+                repos: cached.repos.clone(),
+            };
+        }
+    }
+
+    let mut source_statuses = Vec::new();
+    let mut targets: Vec<(String, String)> = Vec::new();
+    let mut seen = BTreeSet::new();
+
+    for src in &app.config.catalog.cores {
+        match (&src.org, &src.repo) {
+            (Some(org), _) => match discover_org_flare_repos(org).await {
+                Ok(found) => {
+                    let count = found.len();
+                    for r in found {
+                        if seen.insert(r.clone()) {
+                            targets.push((src.name.clone(), r));
+                        }
+                    }
+                    source_statuses.push(CoreSourceStatus {
+                        name: src.name.clone(),
+                        org: Some(org.clone()),
+                        repo: None,
+                        ok: true,
+                        repo_count: count,
+                        error: None,
+                    });
+                }
+                Err(err) => {
+                    source_statuses.push(CoreSourceStatus {
+                        name: src.name.clone(),
+                        org: Some(org.clone()),
+                        repo: None,
+                        ok: false,
+                        repo_count: 0,
+                        error: Some(err),
+                    });
+                }
+            },
+            (None, Some(repo)) => {
+                if let Some((norm, _)) = parse_hf_link(repo) {
+                    if seen.insert(norm.clone()) {
+                        targets.push((src.name.clone(), norm));
+                    }
+                    source_statuses.push(CoreSourceStatus {
+                        name: src.name.clone(),
+                        org: None,
+                        repo: Some(repo.clone()),
+                        ok: true,
+                        repo_count: 1,
+                        error: None,
+                    });
+                } else {
+                    source_statuses.push(CoreSourceStatus {
+                        name: src.name.clone(),
+                        org: None,
+                        repo: Some(repo.clone()),
+                        ok: false,
+                        repo_count: 0,
+                        error: Some(format!("invalid repo '{repo}'")),
+                    });
+                }
+            }
+            (None, None) => {
+                source_statuses.push(CoreSourceStatus {
+                    name: src.name.clone(),
+                    org: None,
+                    repo: None,
+                    ok: false,
+                    repo_count: 0,
+                    error: Some("source has neither org nor repo".into()),
+                });
+            }
+        }
+    }
+
+    let sem = Arc::new(Semaphore::new(6));
+    let mut handles = Vec::new();
+    for (src_name, repo) in targets {
+        let sem = sem.clone();
+        let cp = cluster_platform.clone();
+        let cdir = cores_dir.clone();
+        handles.push(tokio::spawn(async move {
+            let _p = sem.acquire_owned().await.ok();
+            fetch_core_repo_entry(
+                &repo,
+                &src_name,
+                None,
+                cp.as_deref(),
+                cluster_gpus,
+                &cdir,
+                false,
+            )
+            .await
+            .ok()
+        }));
+    }
+
+    let mut repos = Vec::new();
+    for h in handles {
+        if let Ok(Some(entry)) = h.await
+            && !entry.variants.is_empty()
+        {
+            repos.push(entry);
+        }
+    }
+    repos.sort_by(|a, b| b.likes.cmp(&a.likes).then(a.repository.cmp(&b.repository)));
+
+    let cached = CachedCoreCatalog {
+        at: Instant::now(),
+        fetched_at: now_millis(),
+        sources: source_statuses.clone(),
+        repos: repos.clone(),
+    };
+    *app.catalog.core_cache.lock().await = Some(cached);
+
+    CoreCatalogResponse {
+        cluster_platform,
+        cluster_gpus,
+        cores_dir,
+        fetched_at: now_millis(),
+        sources: source_statuses,
+        repos,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_real_upstream_recipe_patterns_and_diffs_forks() {
+        let mut qwen_files = BTreeMap::new();
+        qwen_files.insert(
+            "checkpoint_schema.py".into(),
+            r#"
+MODEL_ID = "nvidia/Qwen3.8-Flash-Next-FP4-Local"
+REVISION = "b9ce18a6887e18c089fdea8509a33e63429a3300"
+ARCHITECTURE = "Qwen4ExpForConditionalGeneration"
+CONFIG_SHA256 = "b50dbc52a0c83b0cd2a44a372c1fb6b5e0e6827d22f2611c97d4d030f92f6b28"
+PLE_PREFIX = "model.language_model.layers.1.ple.ple_embedding"
+"#
+            .into(),
+        );
+        qwen_files.insert(
+            "recipe.py".into(),
+            r#"
+RECIPE = Recipe(
+    name="qwen38",
+    served_model_name="Qwen3.8-Flash-Next",
+    checkpoints=(
+        Checkpoint(
+            alias="qwen3.8-flash-next",
+            repository=MODEL_ID,
+            revision=REVISION,
+            architecture=ARCHITECTURE,
+            stored_bytes=98_000_000_000,
+            device_bytes=70_000_000_000 + 2 << 30,
+        ),
+    ),
+    context=262144,
+    ranks=MappingProxyType({
+        1: _costs(1),
+        2: _costs(2),
+        4: _costs(4),
+    }),
+)
+"#
+            .into(),
+        );
+        let qwen = parse_recipe_folder(&qwen_files);
+        assert_eq!(qwen.len(), 1);
+        assert_eq!(qwen[0].recipe, "qwen38");
+        assert_eq!(qwen[0].repository, "nvidia/Qwen3.8-Flash-Next-FP4-Local");
+        assert_eq!(qwen[0].revision, "b9ce18a6887e18c089fdea8509a33e63429a3300");
+        assert_eq!(qwen[0].tp_sizes, vec![1, 2, 4]);
+        assert!(qwen[0].has_engram);
+        assert_eq!(
+            qwen[0].config_sha256.as_deref(),
+            Some("b50dbc52a0c83b0cd2a44a372c1fb6b5e0e6827d22f2611c97d4d030f92f6b28")
+        );
+
+        let mut ds_files = BTreeMap::new();
+        ds_files.insert(
+            "config.py".into(),
+            r#"
+DFLY2_REPOSITORY = "local-inference-lab/DeepSeek-V4.1-Flash-DFly2"
+DFLY2_REVISION = "1111111111111111111111111111111111111111"
+"#
+            .into(),
+        );
+        ds_files.insert(
+            "recipe.py".into(),
+            r#"
+RECIPE = Recipe(
+    name="deepseek41",
+    served_model_name="DeepSeek-V4.1-Flash",
+    checkpoints=(
+        Checkpoint(
+            alias="deepseek-v4.1-flash",
+            repository="deepseek-ai/DeepSeek-V4.1-Flash-1017",
+            revision="1bae0e1088993b9b82de08f59de5be5a34e42170",
+            stored_bytes=510_286_023_000,
+            device_bytes=306_557_453_640,
+        ),
+    ),
+    context=1048576,
+    ranks=MappingProxyType({world: RankCosts(1, 2, 8 << 30) for world in (2, 3, 4, 6)}),
+)
+"#
+            .into(),
+        );
+        let ds = parse_recipe_folder(&ds_files);
+        assert_eq!(ds.len(), 1);
+        assert_eq!(ds[0].tp_sizes, vec![2, 3, 4, 6]);
+        assert_eq!(ds[0].draft_repos.len(), 1);
+        assert_eq!(ds[0].draft_repos[0].0, "dfly2");
+
+        // Fork diffing: unchanged item omitted, override flagged, new item flagged.
+        let mut fork_override = qwen[0].clone();
+        fork_override.revision = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into();
+        let mut fork_new = ds[0].clone();
+        fork_new.recipe = "custom_model".into();
+        fork_new.alias = "custom-v1".into();
+
+        let diffed = diff_sources(vec![
+            ("main".into(), vec![qwen[0].clone(), ds[0].clone()]),
+            (
+                "jmni".into(),
+                vec![ds[0].clone(), fork_override, fork_new],
+            ),
+        ]);
+        assert_eq!(diffed.len(), 4);
+        assert_eq!(diffed[0].source_kind, "main");
+        assert_eq!(diffed[1].source_kind, "main");
+        assert_eq!(diffed[2].source_kind, "fork_override");
+        assert_eq!(diffed[2].source_name, "jmni");
+        assert_eq!(
+            diffed[2].overrides_revision.as_deref(),
+            Some("b9ce18a6887e18c089fdea8509a33e63429a3300")
+        );
+        assert_eq!(diffed[3].source_kind, "fork_new");
+        assert_eq!(diffed[3].entry.alias, "custom-v1");
+    }
+
+    #[test]
+    fn evaluates_python_integer_expressions() {
+        let mut c = HashMap::new();
+        c.insert("BASE".into(), 1000);
+        assert_eq!(eval_py_int("16 << 30", &c), Some(16u64 << 30));
+        assert_eq!(
+            eval_py_int("1_491_026_420_236 + 16 * 357_052_416 + 8_558_149_632", &c),
+            Some(1_491_026_420_236 + 16 * 357_052_416 + 8_558_149_632)
+        );
+        assert_eq!(eval_py_int("BASE + (2 << 10)", &c), Some(3048));
+    }
+
+    #[test]
+    fn parses_hf_links_and_classifies_flare_core_branches() {
+        assert_eq!(
+            parse_hf_link("https://huggingface.co/JMNI-Labs/Qwen3.8-Flash-Next-CSF-QAD-FLARE"),
+            Some(("JMNI-Labs/Qwen3.8-Flash-Next-CSF-QAD-FLARE".into(), None))
+        );
+        assert_eq!(
+            parse_hf_link("https://huggingface.co/local-inference-lab/DeepSeek-V4.1-Flash-1017-FLARE/tree/gb10"),
+            Some((
+                "local-inference-lab/DeepSeek-V4.1-Flash-1017-FLARE".into(),
+                Some("gb10".into())
+            ))
+        );
+        assert_eq!(
+            parse_hf_link("hf.co/JMNI-Labs/DeepSeek-V4.1-Flash-1017-FLARE/blob/gb10-tp4/README.md"),
+            Some((
+                "JMNI-Labs/DeepSeek-V4.1-Flash-1017-FLARE".into(),
+                Some("gb10-tp4".into())
+            ))
+        );
+        assert_eq!(
+            parse_hf_link("JMNI-Labs/Qwen3.8-Flash-Next-CSF-QAD-FLARE@gb10-tp2"),
+            Some((
+                "JMNI-Labs/Qwen3.8-Flash-Next-CSF-QAD-FLARE".into(),
+                Some("gb10-tp2".into())
+            ))
+        );
+        assert_eq!(parse_hf_link("not-a-repo"), None);
+
+        let gb10_tp2 = classify_core_branch("gb10-tp2").unwrap();
+        assert_eq!(gb10_tp2.platform, "gb10");
+        assert_eq!(gb10_tp2.tp_size, Some(2));
+        assert!(!gb10_tp2.archive);
+        assert_eq!(evaluate_branch_compat(&gb10_tp2, Some("gb10"), 2), (true, None));
+        assert!(!evaluate_branch_compat(&gb10_tp2, Some("gb10"), 1).0);
+
+        let gb202 = classify_core_branch("gb202-preview").unwrap();
+        assert_eq!(gb202.platform, "gb202");
+        assert!(gb202.archive);
+        assert!(!evaluate_branch_compat(&gb202, Some("gb10"), 4).0);
+
+        let dated = classify_core_branch("gb10-tp2-mtp-20261102").unwrap();
+        assert!(dated.archive);
+        assert_eq!(dated.tp_size, Some(2));
+        assert!(classify_core_branch("main").is_none());
+
+        // Hardware detection from recorded two-Spark GB10 metrics store.
+        let store = crate::metrics::tests::recorded();
+        assert_eq!(detect_cluster_hardware(&store), (Some("gb10".into()), 2));
+
+        // README run-flag extraction (matching real JMNI-Labs Qwen3.8 gb10-tp2 README format).
+        let readme = r#"
+## Running `gb10-tp2` across two DGX Sparks
+
+```sh
+# Rank 1 (peer Spark)
+flare run --rank 1 --rendezvous 198.51.100.5:29800 \
+  --embedding-table-storage ram \
+  --mtp-draft-tokens 7 --mtp-adaptive-verification --mtp-adaptive-verification-alpha 0.5 \
+  --gpus 0
+
+# Rank 0 (head Spark)
+flare run JMNI-Labs/Qwen3.8-Flash-Next-CSF-QAD-FLARE@gb10-tp2 \
+  --rank 0 --rendezvous 0.0.0.0:29800 \
+  --embedding-table-storage disk --embedding-table-workers 4 --embedding-table-resident-scales \
+  --mtp-draft-tokens 7 --mtp-adaptive-verification --mtp-adaptive-verification-alpha 0.5 \
+  --lossless-kv-compression gpu --host 0.0.0.0 --port 8000 --gpus 0
+```
+"#;
+        let (cmds, flags) = extract_readme_run_recommendations(readme);
+        assert_eq!(cmds.len(), 2);
+        assert_eq!(flags.embedding_table_storage.as_deref(), Some("disk"));
+        assert_eq!(flags.embedding_table_workers, Some(4));
+        assert_eq!(flags.embedding_table_resident_scales, Some(true));
+        assert_eq!(flags.mtp_draft_tokens, Some(7));
+        assert_eq!(flags.mtp_adaptive_verification, Some(true));
+        assert_eq!(flags.mtp_adaptive_verification_alpha, Some(0.5));
+        assert_eq!(flags.lossless_kv_compression.as_deref(), Some("gpu"));
+        assert_eq!(flags.port, Some(8000));
+    }
+}

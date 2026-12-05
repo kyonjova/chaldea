@@ -29,7 +29,7 @@
 [rank 1 spark-1] [    OK    ] Connect RoCE transport.  2 rails per peer: rank 0 direct rocep1s0f0,roceP2p1s0f0  0.1s
 [rank 1 spark-1] [ PENDING  ] Join host prefix stores.  0.0s
 [rank 1 spark-1] [    OK    ] Join host prefix stores.  none  0.0s
-[rank 1 spark-1] Serving rank 1 of 2 for rank zero at 203.0.113.10:29800
+[rank 1 spark-1] Serving rank 1 of 2 for rank zero at 198.51.100.10:29800
 [rank 1 spark-1] [flare] frame completion wait: WFET
 [rank 0 spark-0] [ PENDING  ] Wait for tensor-parallel hosts.  0.0s
 [rank 1 spark-1] [ PENDING  ] Verify cached rank core.  0.0s
@@ -71,7 +71,7 @@
 [rank 0 spark-0] [ PENDING  ] Allocate model memory.  0.0s
 [rank 0 spark-0] [    OK    ] Allocate model memory.  89.7 GiB GPU · 0.3 GiB host  2.9s
 [rank 1 spark-1] [    OK    ] Join host prefix stores.  none  0.0s
-[rank 1 spark-1] Serving rank 1 of 2 for rank zero at 203.0.113.10:29800
+[rank 1 spark-1] Serving rank 1 of 2 for rank zero at 198.51.100.10:29800
 [rank 1 spark-1] [flare] frame completion wait: WFET
 [rank 0 spark-0] [ PENDING  ] Load weights.  0.0s
 [rank 0 spark-0] [    OK    ] Load weights.  84.0 GiB  9.0s

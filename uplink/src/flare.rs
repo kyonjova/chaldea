@@ -8,9 +8,12 @@ use std::path::PathBuf;
 use std::process::Stdio;
 use std::time::Duration;
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde::de::DeserializeOwned;
 use tokio::process::Command;
+
+use crate::config::OrbitBackend;
+use crate::orbit::OrbitWire;
 
 /// How long a one-shot `flare orbit` query may take before Uplink gives up on it.
 const QUERY_TIMEOUT: Duration = Duration::from_secs(20);
@@ -34,6 +37,10 @@ pub struct Flare {
     /// Extra environment for every invocation. The tests point the fake `flare` at its state
     /// with it; the server leaves it empty.
     pub environment: Vec<(String, String)>,
+    /// Read backend for cluster state and metrics (`auto`, `cli`, or `wire`).
+    pub backend: OrbitBackend,
+    /// Native encrypted Orbit wire client used in `wire` mode or `auto` fallback.
+    pub wire: Option<OrbitWire>,
 }
 
 // ---- `flare orbit ls --json` -------------------------------------------------------------------
@@ -107,6 +114,47 @@ pub struct StatusNode {
     /// Free bytes on the filesystem of the node's core cache.
     #[serde(default)]
     pub free_bytes: Option<u64>,
+}
+
+// ---- `flare orbit cores --json` ----------------------------------------------------------------
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct Cores {
+    #[serde(default)]
+    pub cluster: String,
+    #[serde(default)]
+    pub nodes: Vec<CoresNode>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct CoresNode {
+    pub name: String,
+    #[serde(default)]
+    pub reachable: bool,
+    #[serde(default)]
+    pub error: Option<String>,
+    #[serde(default)]
+    pub free_bytes: Option<u64>,
+    #[serde(default)]
+    pub cores: Vec<CoreEntry>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct CoreEntry {
+    pub name: String,
+    #[serde(default)]
+    pub files: Vec<CoreFile>,
+    #[serde(default)]
+    pub verified: bool,
+    #[serde(default)]
+    pub bytes: u64,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct CoreFile {
+    pub name: String,
+    #[serde(default)]
+    pub size: u64,
 }
 
 // ---- `flare orbit metrics` ---------------------------------------------------------------------
@@ -219,6 +267,21 @@ pub struct FirstResponse {
 }
 
 impl Flare {
+    #[cfg(test)]
+    pub fn cli(
+        program: PathBuf,
+        cluster: Option<String>,
+        environment: Vec<(String, String)>,
+    ) -> Self {
+        Self {
+            program,
+            cluster,
+            environment,
+            backend: OrbitBackend::Cli,
+            wire: None,
+        }
+    }
+
     fn orbit(&self, arguments: &[&str]) -> Command {
         let mut command = Command::new(&self.program);
         command.arg("orbit").args(arguments);
@@ -242,6 +305,29 @@ impl Flare {
     /// are launched, with `group LAUNCH started; ...` on standard error.
     pub fn run(&self, name: &str) -> Command {
         Self::piped(self.orbit(&["run", "--name", name, "--detach"]))
+    }
+
+    /// `flare orbit run <args...>`: launch or dry-run a structured `flare orbit run` command
+    /// built from validated allowlisted flags (does not append `--cluster` when `--nodes` is set).
+    pub fn run_args(&self, args: &[String]) -> Command {
+        let mut command = Command::new(&self.program);
+        command.args(["orbit", "run"]).args(args);
+        let has_nodes = args.iter().any(|a| a == "--nodes");
+        let has_cluster = args.iter().any(|a| a == "--cluster");
+        if !has_nodes
+            && !has_cluster
+            && let Some(cluster) = &self.cluster
+        {
+            command.args(["--cluster", cluster]);
+        }
+        command.envs(self.environment.iter().cloned());
+        command.stdin(Stdio::null());
+        Self::piped(command)
+    }
+
+    /// `flare orbit rm GROUP`: remove a stopped saved group definition via Flare itself.
+    pub fn rm(&self, group: &str) -> Command {
+        Self::piped(self.orbit(&["rm", group]))
     }
 
     /// `flare orbit stop GROUP`, by name or launch identifier. It returns once the ranks exited.
@@ -279,12 +365,75 @@ impl Flare {
             .map_err(|error| FlareError(format!("{name} printed unexpected output: {error}")))
     }
 
+    fn wire_client(&self) -> Result<&OrbitWire, FlareError> {
+        self.wire
+            .as_ref()
+            .ok_or_else(|| FlareError("orbit wire backend is not configured".into()))
+    }
+
     pub async fn ls(&self) -> Result<Ls, FlareError> {
-        self.query(&["ls", "--json"]).await
+        match self.backend {
+            OrbitBackend::Cli => self.query(&["ls", "--json"]).await,
+            OrbitBackend::Wire => self.wire_client()?.ls().await,
+            OrbitBackend::Auto => match self.query(&["ls", "--json"]).await {
+                Ok(ls) => Ok(ls),
+                Err(cli_err) => match self.wire.as_ref().filter(|w| w.is_available()) {
+                    Some(wire) => wire.ls().await.map_err(|wire_err| {
+                        FlareError(format!("{cli_err}; orbit wire fallback failed: {wire_err}"))
+                    }),
+                    None => Err(cli_err),
+                },
+            },
+        }
     }
 
     pub async fn status(&self) -> Result<Status, FlareError> {
-        self.query(&["status", "--json"]).await
+        match self.backend {
+            OrbitBackend::Cli => self.query(&["status", "--json"]).await,
+            OrbitBackend::Wire => self.wire_client()?.status().await,
+            OrbitBackend::Auto => match self.query(&["status", "--json"]).await {
+                Ok(status) => Ok(status),
+                Err(cli_err) => match self.wire.as_ref().filter(|w| w.is_available()) {
+                    Some(wire) => wire.status().await.map_err(|wire_err| {
+                        FlareError(format!("{cli_err}; orbit wire fallback failed: {wire_err}"))
+                    }),
+                    None => Err(cli_err),
+                },
+            },
+        }
+    }
+
+    pub async fn cores(&self) -> Result<Cores, FlareError> {
+        match self.backend {
+            OrbitBackend::Cli => self.query(&["cores", "--json"]).await,
+            OrbitBackend::Wire => self.wire_client()?.cores().await,
+            OrbitBackend::Auto => match self.query(&["cores", "--json"]).await {
+                Ok(cores) => Ok(cores),
+                Err(cli_err) => match self.wire.as_ref().filter(|w| w.is_available()) {
+                    Some(wire) => wire.cores().await.map_err(|wire_err| {
+                        FlareError(format!("{cli_err}; orbit wire fallback failed: {wire_err}"))
+                    }),
+                    None => Err(cli_err),
+                },
+            },
+        }
+    }
+
+    /// One-shot `flare orbit metrics` (or native Orbit wire `FRAME_METRICS`) when `--watch` is down.
+    pub async fn metrics_once(&self) -> Result<Sample, FlareError> {
+        match self.backend {
+            OrbitBackend::Cli => self.query(&["metrics"]).await,
+            OrbitBackend::Wire => self.wire_client()?.metrics_once().await,
+            OrbitBackend::Auto => match self.query(&["metrics"]).await {
+                Ok(sample) => Ok(sample),
+                Err(cli_err) => match self.wire.as_ref().filter(|w| w.is_available()) {
+                    Some(wire) => wire.metrics_once().await.map_err(|wire_err| {
+                        FlareError(format!("{cli_err}; orbit wire fallback failed: {wire_err}"))
+                    }),
+                    None => Err(cli_err),
+                },
+            },
+        }
     }
 
     /// `flare orbit metrics --watch`: one [`Sample`] per line on its standard output.
@@ -293,6 +442,17 @@ impl Flare {
         command
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
+            .kill_on_drop(true);
+        command
+    }
+
+    /// `flare models ...`: execute an allowlisted prepared-core cache command (`list`/`remove`/`gc`).
+    pub fn models_cmd(&self, args: &[String]) -> Command {
+        let mut command = Command::new(&self.program);
+        command
+            .args(args)
+            .envs(self.environment.iter().cloned())
+            .stdin(Stdio::null())
             .kill_on_drop(true);
         command
     }
@@ -347,6 +507,14 @@ mod tests {
         let status: Status =
             serde_json::from_str(include_str!("../tests/fixtures/status.json")).unwrap();
         assert_eq!(status.nodes[0].free_bytes, Some(1_395_673_260_032));
+
+        let cores: Cores =
+            serde_json::from_str(include_str!("../tests/fixtures/cores.json")).unwrap();
+        assert_eq!(cores.cluster, "sparks");
+        assert_eq!(cores.nodes.len(), 2);
+        assert_eq!(cores.nodes[0].cores.len(), 1);
+        assert_eq!(cores.nodes[0].cores[0].bytes, 180_528_123_904);
+        assert!(cores.nodes[1].cores.is_empty());
 
         let lines = include_str!("../tests/fixtures/metrics-watch.jsonl");
         let samples: Vec<Sample> = lines

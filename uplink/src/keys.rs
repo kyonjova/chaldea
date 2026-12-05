@@ -82,6 +82,31 @@ impl Keys {
         &self.entries
     }
 
+    pub fn modified(&self) -> Option<SystemTime> {
+        self.modified
+    }
+
+    #[cfg(test)]
+    pub fn clear_modified(&mut self) {
+        self.modified = None;
+    }
+
+    /// Replace entries from already-read file contents. Parse errors keep the previous entries.
+    pub fn apply_text(&mut self, text: Option<&str>, modified: Option<SystemTime>) {
+        match text {
+            Some(text) => {
+                if let Ok(stored) = toml::from_str::<Stored>(text) {
+                    self.entries = stored.key;
+                }
+                self.modified = modified;
+            }
+            None => {
+                self.entries.clear();
+                self.modified = None;
+            }
+        }
+    }
+
     fn reload(&mut self) -> Result<(), Failure> {
         match fs::read_to_string(&self.path) {
             Ok(text) => {
@@ -97,19 +122,6 @@ impl Keys {
             Err(error) => return Err(format!("{}: {error}", self.path.display()).into()),
         }
         Ok(())
-    }
-
-    /// Read the file again when it changed on disk, so `chaldea key new` and `revoke` take
-    /// effect in a running server. A file that fails to parse keeps the previous entries.
-    pub fn refresh(&mut self) {
-        let modified = fs::metadata(&self.path).and_then(|m| m.modified()).ok();
-        if modified != self.modified {
-            let previous = std::mem::take(&mut self.entries);
-            if self.reload().is_err() {
-                self.entries = previous;
-                self.modified = modified;
-            }
-        }
     }
 
     fn save(&mut self) -> Result<(), Failure> {
@@ -234,18 +246,23 @@ mod tests {
         assert_eq!(keys.verify(&replaced), Some("aurora"));
         assert_eq!(keys.verify(&secret), None);
         assert!(keys.reset("absent").is_err());
-        reopened.modified = None;
-        reopened.refresh();
+        let text = fs::read_to_string(keys.path()).unwrap();
+        reopened.apply_text(Some(&text), None);
         assert_eq!(reopened.verify(&secret), None);
+        assert_eq!(reopened.verify(&replaced), Some("aurora"));
+        // Invalid TOML keeps the previous entries.
+        reopened.apply_text(Some("not = [valid"), None);
         assert_eq!(reopened.verify(&replaced), Some("aurora"));
         let secret = replaced;
 
         keys.revoke("aurora").unwrap();
         assert!(keys.revoke("aurora").is_err());
-        // The other handle sees the revocation once the file's timestamp differs.
-        reopened.modified = None;
-        reopened.refresh();
+        let text = fs::read_to_string(keys.path()).unwrap();
+        reopened.apply_text(Some(&text), None);
         assert_eq!(reopened.verify(&secret), None);
+        // Removing the file clears all entries.
+        reopened.apply_text(None, None);
+        assert!(reopened.entries().is_empty());
         let _ = fs::remove_dir_all(&directory);
     }
 }

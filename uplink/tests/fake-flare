@@ -136,7 +136,7 @@ def run(state, arguments):
                            "fails": os.environ.get("FAKE_FLARE_FAIL") == name})
     state.save()
     print(f"placement of {name} (gb10, 2 hosts):", file=sys.stderr)
-    print(f"group {launch}: 2 ranks, rendezvous 203.0.113.10:29800", file=sys.stderr)
+    print(f"group {launch}: 2 ranks, rendezvous 198.51.100.10:29800", file=sys.stderr)
     print(f"group {launch} started; once loaded, rank zero on spark-0 serves "
           "http://spark-0:7777", file=sys.stderr)
     print(f"`flare orbit attach {name}` follows its output; `flare orbit stop {name}` stops it",
