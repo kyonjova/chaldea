@@ -1,0 +1,19 @@
+# Unified OpenAI-compatible Speech-to-Text (Whisper) + Text-to-Speech (Kokoro/Piper).
+# Exposes /health, /v1/models, /v1/audio/transcriptions, and /v1/audio/speech.
+
+services:
+  speaches:
+    image: ghcr.io/speaches-ai/speaches:latest-cuda
+    container_name: speaches
+    restart: unless-stopped
+    ports:
+      - "8030:8000"
+    volumes:
+      - ${HF_HOME:-~/.cache/huggingface}:/home/ubuntu/.cache/huggingface
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: 1
+              capabilities: [gpu]

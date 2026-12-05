@@ -1,0 +1,24 @@
+# Lightweight Rust/CUDA text embeddings & reranking (Hugging Face TEI, ~1-2 GiB RAM).
+# Adjust TEI_IMAGE to the latest CUDA ARM64 tag for your Blackwell driver.
+
+services:
+  tei-embed:
+    image: ${TEI_IMAGE:-ghcr.io/huggingface/text-embeddings-inference:latest}
+    container_name: tei-embed
+    restart: unless-stopped
+    ports:
+      - "8020:80"
+    volumes:
+      - ${HF_HOME:-~/.cache/huggingface}:/data
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: 1
+              capabilities: [gpu]
+    command:
+      - --model-id
+      - BAAI/bge-m3
+      - --port
+      - "80"

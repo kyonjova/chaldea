@@ -1,0 +1,12 @@
+# Example Caddyfile for fronting a loopback-only `chaldea uplink` (127.0.0.1:7575).
+# Replace `spark-0.lan` with your hostname or IP.
+
+spark-0.lan:7575 {
+    tls internal
+
+    reverse_proxy 127.0.0.1:7575 {
+        # Disable response buffering so SSE streams (/api/metrics/stream, logs)
+        # deliver every event immediately.
+        flush_interval -1
+    }
+}

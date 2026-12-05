@@ -1,0 +1,68 @@
+# Multimodal NVFP4 Embeddings & Reranking on Blackwell (GB10) via vLLM pooling runner.
+# Requires vLLM >= 0.34.0 and transformers >= 5.17.0 for Pixtral + bidirectional Ministral-3.
+# Set HF_TOKEN in the environment if the model requires authentication.
+
+services:
+  nemotron-embed:
+    image: vllm/vllm-openai:v0.34.0
+    container_name: nemotron-embed
+    restart: unless-stopped
+    ipc: host
+    ports:
+      - "8010:8000"
+    environment:
+      - HF_TOKEN=${HF_TOKEN:-}
+    volumes:
+      - ${HF_HOME:-~/.cache/huggingface}:/root/.cache/huggingface
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: 1
+              capabilities: [gpu]
+    command:
+      - --model
+      - nvidia/Nemotron-3.5-Embed-8B-NVFP4
+      - --runner
+      - pooling
+      - --dtype
+      - bfloat16
+      - --max-model-len
+      - "32768"
+      - --gpu-memory-utilization
+      - "0.15"
+      - --limit-mm-per-prompt
+      - '{"image":1}'
+
+  nemotron-rerank:
+    image: vllm/vllm-openai:v0.34.0
+    container_name: nemotron-rerank
+    restart: unless-stopped
+    ipc: host
+    ports:
+      - "8011:8000"
+    environment:
+      - HF_TOKEN=${HF_TOKEN:-}
+    volumes:
+      - ${HF_HOME:-~/.cache/huggingface}:/root/.cache/huggingface
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: 1
+              capabilities: [gpu]
+    command:
+      - --model
+      - nvidia/Nemotron-3.5-Rerank-8B-NVFP4
+      - --runner
+      - pooling
+      - --dtype
+      - bfloat16
+      - --max-model-len
+      - "32768"
+      - --gpu-memory-utilization
+      - "0.15"
+      - --limit-mm-per-prompt
+      - '{"image":1}'

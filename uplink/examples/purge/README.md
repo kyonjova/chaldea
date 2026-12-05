@@ -19,7 +19,7 @@ sudo visudo -cf /etc/sudoers.d/chaldea-drop-caches     # must print "parsed OK"
 sudo -n /usr/local/sbin/chaldea-drop-caches            # prints the before and after figures
 ```
 
-Edit the user name in the sudoers file first if it is not `kyo`.
+Edit the user name in the sudoers file first if it is not `operator`.
 
 On the node that runs Uplink:
 
