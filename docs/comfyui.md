@@ -1,6 +1,9 @@
-# ComfyUI in Chaldea: scope
+# ComfyUI in Chaldea
 
-A proposal, not yet agreed and not implemented. Written 2026-11-22.
+Implemented in Uplink (`[comfy]` controller shorthand plus multi-node
+`[[service]]` / `services.json`), with packaged setup and management scripts
+under [uplink/examples/comfyui/](../uplink/examples/comfyui/README.md) and
+optional installation during `chaldea init`.
 
 ## Why it belongs here
 
