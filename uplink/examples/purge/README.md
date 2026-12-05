@@ -19,20 +19,20 @@ sudo visudo -cf /etc/sudoers.d/chaldea-drop-caches     # must print "parsed OK"
 sudo -n /usr/local/sbin/chaldea-drop-caches            # prints the before and after figures
 ```
 
-Edit the user name in the sudoers file first if it is not `kyo`.
+Edit the user name in the sudoers file first if it is not `operator`.
 
 On the node that runs Uplink:
 
 ```sh
 install -m 0755 chaldea-purge-all ~/.local/bin/chaldea-purge-all
-ssh -o BatchMode=yes spark-ky01 true                   # must succeed without a prompt
-CHALDEA_NODES="spark-ky00 spark-ky01" chaldea-purge-all
+ssh -o BatchMode=yes spark-1 true                   # must succeed without a prompt
+CHALDEA_NODES="spark-0 spark-1" chaldea-purge-all
 ```
 
 Then in `~/.config/chaldea/uplink.toml`:
 
 ```toml
-pre_start = ["/home/kyo/.local/bin/chaldea-purge-all"]
+pre_start = ["/home/operator/.local/bin/chaldea-purge-all"]
 ```
 
 and restart Uplink. The command's output appears in the log of every start

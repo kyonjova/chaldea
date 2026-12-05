@@ -1,0 +1,19 @@
+# GPU-accelerated document layout analysis, table extraction, and OCR (Docling Serve).
+# Exposes /health and REST conversion endpoints.
+
+services:
+  docling:
+    image: quay.io/docling-project/docling-serve-cu128:latest
+    container_name: docling
+    restart: unless-stopped
+    ports:
+      - "8040:5001"
+    environment:
+      - DOCLING_SERVE_ENABLE_UI=true
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: 1
+              capabilities: [gpu]
