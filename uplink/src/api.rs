@@ -480,6 +480,7 @@ async fn get_benchmark(State(app): State<Arc<App>>) -> Json {
         "available": astrolabe_version.is_some(),
         "version": astrolabe_version,
         "program": app.config.astrolabe.program,
+        "catalog": bench::catalog_metadata(),
         "current": current,
         "history": history,
     }))

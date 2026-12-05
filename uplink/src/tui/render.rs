@@ -1689,7 +1689,7 @@ fn render_modal(ctx: &RenderCtx<'_>, modal: &Modal, cols: usize, rows: usize) ->
                 ));
             } else {
                 body.push(format!(
-                    "{}[1]{} smoke   {}[2]{} quick   {}[3]{} c1 decode   {}[4]{} standard   {}[x]{} cancel   {}[Esc]{} close",
+                    "{}[1]{} smoke  {}[2]{} quick  {}[3]{} c1 decode  {}[4]{} standard  {}[x]{} cancel  {}[Esc]{} close",
                     fg(t.aqua),
                     fg(t.muted),
                     fg(t.aqua),
@@ -1701,6 +1701,21 @@ fn render_modal(ctx: &RenderCtx<'_>, modal: &Modal, cols: usize, rows: usize) ->
                     fg(t.coral),
                     fg(t.muted),
                     fg(t.aqua),
+                    fg(t.muted),
+                ));
+                body.push(format!(
+                    "{}[5]{} tetris  {}[6]{} hotel  {}[7]{} lavd  {}[8]{} estonia  {}[9]{} needle  {}[0]{} tool-eval",
+                    fg(t.violet),
+                    fg(t.muted),
+                    fg(t.violet),
+                    fg(t.muted),
+                    fg(t.violet),
+                    fg(t.muted),
+                    fg(t.violet),
+                    fg(t.muted),
+                    fg(t.violet),
+                    fg(t.muted),
+                    fg(t.violet),
                     fg(t.muted),
                 ));
             }
@@ -1726,6 +1741,16 @@ fn render_modal(ctx: &RenderCtx<'_>, modal: &Modal, cols: usize, rows: usize) ->
                 if let Some(err) = &b.error {
                     body.push(format!("{}{}{}", fg(t.coral), clip_plain(err, inner), RESET));
                 }
+                if let Some(parsed) = &b.parsed {
+                    for hl in &parsed.headline {
+                        body.push(format!(
+                            "{}▸ {}{}",
+                            fg(t.ok),
+                            clip_plain(hl, inner.saturating_sub(2)),
+                            RESET
+                        ));
+                    }
+                }
                 let lines_src: Vec<String> = if let Some(card) = &b.discord_card {
                     card.lines().map(str::to_owned).collect()
                 } else {
@@ -1744,7 +1769,7 @@ fn render_modal(ctx: &RenderCtx<'_>, modal: &Modal, cols: usize, rows: usize) ->
             } else {
                 body.push(String::new());
                 body.push(format!(
-                    "{}No benchmark run yet. Press 1–4 to hand off a run to astrolabe.{}",
+                    "{}No benchmark run yet. Press 1–0 to hand off a perf/eval run to astrolabe.{}",
                     fg(t.muted),
                     RESET
                 ));

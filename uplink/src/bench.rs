@@ -23,13 +23,156 @@ use crate::api::App;
 const LOG_LINES: usize = 400;
 const HISTORY_LIMIT: usize = 10;
 const PROFILES: &[&str] = &["quick", "c1", "standard", "full"];
-const SUITES: &[&str] = &["all", "smoke", "prefill", "decode", "mixed"];
 const THINKING_MODES: &[&str] = &["auto64", "uncap", "no-think"];
+const AGG_MODES: &[&str] = &["overlap", "sustained"];
+
+#[derive(Clone, Copy, Debug, Serialize)]
+pub struct SuiteDescriptor {
+    pub id: &'static str,
+    pub category: &'static str,
+    pub description: &'static str,
+    pub aliases: &'static [&'static str],
+}
+
+pub const SUITE_CATALOG: &[SuiteDescriptor] = &[
+    SuiteDescriptor {
+        id: "all",
+        category: "perf",
+        description: "Core performance sweep (smoke, prefill, decode, and mixed except on c1)",
+        aliases: &[],
+    },
+    SuiteDescriptor {
+        id: "smoke",
+        category: "perf",
+        description: "Fast endpoint, streaming, hygiene, and protocol sanity check",
+        aliases: &[],
+    },
+    SuiteDescriptor {
+        id: "prefill",
+        category: "perf",
+        description: "Cold-prefill scaling, prefix-cache speedup, and deep-context decode",
+        aliases: &[],
+    },
+    SuiteDescriptor {
+        id: "decode",
+        category: "perf",
+        description: "Multi-domain (prose/STEM/business/coding) concurrency decode sweep",
+        aliases: &[],
+    },
+    SuiteDescriptor {
+        id: "mixed",
+        category: "perf",
+        description: "Deterministic replayable mixed-traffic session benchmark",
+        aliases: &[],
+    },
+    SuiteDescriptor {
+        id: "tetris",
+        category: "coding",
+        description: "One-shot unbounded Tetris coding benchmark (HTML/Canvas/Web Audio/game loop)",
+        aliases: &[],
+    },
+    SuiteDescriptor {
+        id: "hotel",
+        category: "eval",
+        description: "100-room RGB cycling lights reasoning consistency eval (expected: 48)",
+        aliases: &["hotel-lights", "lights"],
+    },
+    SuiteDescriptor {
+        id: "estonia",
+        category: "eval",
+        description: "Long-context (~700K char) Estonia vendor-chain reasoning consistency eval",
+        aliases: &["estonia-v2"],
+    },
+    SuiteDescriptor {
+        id: "estonia-long",
+        category: "eval",
+        description: "Estonia long-context reasoning eval with high-reasoning-effort instructions",
+        aliases: &[],
+    },
+    SuiteDescriptor {
+        id: "lavd",
+        category: "eval",
+        description: "167-row CSV ticket ledger context-consistency & arithmetic eval (72, 46.0)",
+        aliases: &["lavd-test", "ledger-lavd"],
+    },
+    SuiteDescriptor {
+        id: "needle-checksum",
+        category: "eval",
+        description: "8K-token synthetic needle dataset submitted via tool call (expected: 3332)",
+        aliases: &["needle", "checksum", "checksum-3332"],
+    },
+    SuiteDescriptor {
+        id: "tool-eval",
+        category: "agentic",
+        description: "SeraphimSerapis tool-eval-bench (92 multi-turn tool-calling scenarios)",
+        aliases: &["tool-eval-bench"],
+    },
+];
+
+pub fn catalog_metadata() -> Value {
+    json!({
+        "profiles": PROFILES,
+        "thinking_modes": THINKING_MODES,
+        "agg_modes": AGG_MODES,
+        "suites": SUITE_CATALOG,
+    })
+}
+
+fn canonicalize_suite(raw: &str) -> Option<&'static str> {
+    let norm = raw.trim().to_ascii_lowercase();
+    for entry in SUITE_CATALOG {
+        if entry.id == norm || entry.aliases.contains(&norm.as_str()) {
+            return Some(entry.id);
+        }
+    }
+    None
+}
 
 fn now_millis() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_millis() as u64)
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct BenchmarkEvalOptions {
+    /// Override measured run count for eval suites (`hotel`, `estonia`, `estonia-long`, `lavd`, `needle-checksum`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub eval_runs: Option<usize>,
+    /// Override concurrency for eval suites.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub eval_concurrency: Option<usize>,
+    /// Override max_tokens for eval suites (`0` = unbounded).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub eval_max_tokens: Option<usize>,
+    /// Scenarios run in parallel for `tool-eval`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tool_eval_parallel: Option<usize>,
+    /// Include Hard Mode scenarios in `tool-eval`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tool_eval_hardmode: Option<bool>,
+    /// Maximum turns per scenario for `tool-eval`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tool_eval_max_turns: Option<usize>,
+    /// Per-request timeout in seconds for `tool-eval`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tool_eval_timeout: Option<u64>,
+    /// Sampling temperature passed to `tool-eval`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tool_eval_temperature: Option<f64>,
+}
+
+impl BenchmarkEvalOptions {
+    fn is_empty(&self) -> bool {
+        self.eval_runs.is_none()
+            && self.eval_concurrency.is_none()
+            && self.eval_max_tokens.is_none()
+            && self.tool_eval_parallel.is_none()
+            && self.tool_eval_hardmode.is_none()
+            && self.tool_eval_max_turns.is_none()
+            && self.tool_eval_timeout.is_none()
+            && self.tool_eval_temperature.is_none()
+    }
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -39,10 +182,30 @@ pub struct BenchmarkRequest {
     pub group: Option<String>,
     /// `quick` (default), `c1`, `standard` or `full`.
     pub profile: String,
-    /// Subset of `all`, `smoke`, `prefill`, `decode`, `mixed` (default: `["smoke"]`).
+    /// Subset of perf (`all`, `smoke`, `prefill`, `decode`, `mixed`), coding (`tetris`),
+    /// reasoning evals (`hotel`, `estonia`, `estonia-long`, `lavd`, `needle-checksum`),
+    /// and `tool-eval` (default: `["smoke"]`).
     pub suites: Vec<String>,
     /// `auto64` (default), `uncap` or `no-think`.
     pub thinking: Option<String>,
+    /// Aggregate decode tok/s windowing mode: `overlap` or `sustained`.
+    pub agg_mode: Option<String>,
+    /// Override measured run count for opt-in eval profiles.
+    pub eval_runs: Option<usize>,
+    /// Override concurrency for opt-in eval profiles.
+    pub eval_concurrency: Option<usize>,
+    /// Override max_tokens for opt-in eval profiles (`0` = unbounded).
+    pub eval_max_tokens: Option<usize>,
+    /// Scenarios run in parallel for `tool-eval` (1..=64).
+    pub tool_eval_parallel: Option<usize>,
+    /// Include Hard Mode scenarios in `tool-eval`.
+    pub tool_eval_hardmode: Option<bool>,
+    /// Maximum turns per scenario for `tool-eval` (1..=200).
+    pub tool_eval_max_turns: Option<usize>,
+    /// Per-request timeout in seconds for `tool-eval` (30..=3600).
+    pub tool_eval_timeout: Option<u64>,
+    /// Sampling temperature for `tool-eval` (0.0..=2.0).
+    pub tool_eval_temperature: Option<f64>,
 }
 
 impl Default for BenchmarkRequest {
@@ -52,8 +215,226 @@ impl Default for BenchmarkRequest {
             profile: "quick".to_owned(),
             suites: vec!["smoke".to_owned()],
             thinking: None,
+            agg_mode: None,
+            eval_runs: None,
+            eval_concurrency: None,
+            eval_max_tokens: None,
+            tool_eval_parallel: None,
+            tool_eval_hardmode: None,
+            tool_eval_max_turns: None,
+            tool_eval_timeout: None,
+            tool_eval_temperature: None,
         }
     }
+}
+
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct ParsedSmoke {
+    pub ok: bool,
+    pub passed: usize,
+    pub total: usize,
+}
+
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct ParsedPrefill {
+    pub points_ok: usize,
+    pub points_total: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub peak_prefill_tok_s: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_context_tokens: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub prefix_cache_speedup_x: Option<f64>,
+}
+
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct ParsedDecode {
+    pub cells_count: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub c1_tok_s: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub peak_agg_tok_s: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub peak_concurrency: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub peak_1s_tok_s: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mtp_acceptance_rate: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tokens_per_verify_step: Option<f64>,
+}
+
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct ParsedMixed {
+    pub concurrency: usize,
+    pub requests_ok: usize,
+    pub requests_failed: usize,
+    pub aggregate_tok_s: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub peak_1s_agg_tok_s: Option<f64>,
+    pub needle_checks_passed: usize,
+    pub needle_checks_total: usize,
+    pub hygiene_issues: usize,
+    pub wall_s: f64,
+}
+
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct ParsedTetris {
+    pub ok: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub finish_reason: Option<String>,
+    pub wall_s: f64,
+    pub completion_tokens: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ttft_ms: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ttfa_ms: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub decode_tok_s: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub peak_1s_tok_s: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub answer_decode_tok_s: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mtp_acceptance_rate: Option<f64>,
+    pub has_html_doc: bool,
+    pub has_canvas_or_svg: bool,
+    pub has_web_audio: bool,
+    pub has_game_loop: bool,
+    pub html_bytes: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub saved_html_path: Option<String>,
+    pub hygiene_clean: bool,
+}
+
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct ParsedEvalProfile {
+    pub profile_id: String,
+    pub label: String,
+    pub requested_runs: usize,
+    pub completed_runs: usize,
+    pub ok_runs: usize,
+    pub failed_runs: usize,
+    pub correct_count: usize,
+    pub finished_count: usize,
+    pub pass_rate_pct: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub finished_pass_rate_pct: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub wilson_ci_95: Option<(f64, f64)>,
+    pub aggregate_tok_s: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub median_decode_tok_s: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub median_ttft_ms: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mtp_acceptance_rate: Option<f64>,
+    pub wall_s: f64,
+    pub expected_summary: String,
+    pub label_counts: std::collections::BTreeMap<String, usize>,
+}
+
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct ParsedToolEvalCategory {
+    pub category: String,
+    pub label: String,
+    pub earned: u64,
+    pub max: u64,
+    pub percent: f64,
+    pub pass_count: usize,
+    pub partial_count: usize,
+    pub fail_count: usize,
+}
+
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct ParsedToolEvalCapability {
+    pub capability: String,
+    pub label: String,
+    pub earned: u64,
+    pub max: u64,
+    pub percent: f64,
+    pub scenarios: usize,
+}
+
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct ParsedToolEvalNotPassed {
+    pub scenario_id: String,
+    pub status: String,
+    pub points: u64,
+    pub summary: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub failure_kind: Option<String>,
+    pub safety_violation: bool,
+}
+
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct ParsedToolEval {
+    pub ok: bool,
+    pub status: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub final_score: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rating: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub total_points: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_points: Option<u64>,
+    pub scenarios_total: usize,
+    pub pass_count: usize,
+    pub partial_count: usize,
+    pub fail_count: usize,
+    pub graded_count: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pass_rate_pct: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub completion_rate_pct: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub deployability: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub responsiveness: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub median_turn_ms: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub total_tokens: Option<u64>,
+    pub wall_s: f64,
+    pub hardmode: bool,
+    pub parallel: usize,
+    pub leaderboard_settings: bool,
+    pub safety_warnings: Vec<String>,
+    pub categories: Vec<ParsedToolEvalCategory>,
+    pub capabilities: Vec<ParsedToolEvalCapability>,
+    pub not_passed_count: usize,
+    pub not_passed: Vec<ParsedToolEvalNotPassed>,
+}
+
+/// Structured, UI-ready digest parsed from an Astrolabe JSON report (v0.1.0–v0.1.5+).
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct ParsedBenchmarkResults {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub astrolabe_version: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub model_id: Option<String>,
+    pub cancelled_early: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub smoke: Option<ParsedSmoke>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub prefill: Option<ParsedPrefill>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub decode: Option<ParsedDecode>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mixed: Option<ParsedMixed>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tetris: Option<ParsedTetris>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub evals: Vec<ParsedEvalProfile>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tool_eval: Option<ParsedToolEval>,
+    /// Compact 1-line human-readable summary bullets per completed suite.
+    pub headline: Vec<String>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -68,12 +449,18 @@ pub struct BenchmarkRun {
     pub profile: String,
     pub suites: Vec<String>,
     pub thinking: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub agg_mode: Option<String>,
+    #[serde(skip_serializing_if = "BenchmarkEvalOptions::is_empty")]
+    pub eval_options: BenchmarkEvalOptions,
     pub started_at: u64,
     pub finished_at: Option<u64>,
     pub requested_by: String,
     pub error: Option<String>,
     pub log: Vec<String>,
     pub report: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub parsed: Option<ParsedBenchmarkResults>,
     pub discord_card: Option<String>,
 }
 
@@ -88,6 +475,8 @@ pub struct BenchmarkSummary {
     pub started_at: u64,
     pub finished_at: Option<u64>,
     pub error: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub parsed: Option<ParsedBenchmarkResults>,
     pub discord_card: Option<String>,
 }
 
@@ -103,6 +492,7 @@ impl From<&BenchmarkRun> for BenchmarkSummary {
             started_at: run.started_at,
             finished_at: run.finished_at,
             error: run.error.clone(),
+            parsed: run.parsed.clone(),
             discord_card: run.discord_card.clone(),
         }
     }
@@ -224,6 +614,7 @@ impl Bench {
         status: &'static str,
         error: Option<String>,
         report: Option<Value>,
+        parsed: Option<ParsedBenchmarkResults>,
         discord_card: Option<String>,
     ) -> Option<BenchmarkRun> {
         let finished = {
@@ -237,6 +628,7 @@ impl Bench {
                 run.finished_at = Some(now_millis());
                 run.error = error;
                 run.report = report;
+                run.parsed = parsed;
                 run.discord_card = discord_card;
                 run.clone()
             };
@@ -271,7 +663,15 @@ pub async fn version(program: &Path) -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
-fn validate_request(req: &BenchmarkRequest) -> Result<(String, Vec<String>, String), BenchError> {
+struct ValidatedRequest {
+    profile: String,
+    suites: Vec<String>,
+    thinking: String,
+    agg_mode: Option<String>,
+    eval_options: BenchmarkEvalOptions,
+}
+
+fn validate_request(req: &BenchmarkRequest) -> Result<ValidatedRequest, BenchError> {
     let profile = req.profile.trim().to_ascii_lowercase();
     if !PROFILES.contains(&profile.as_str()) {
         return Err(BenchError::BadRequest(format!(
@@ -279,20 +679,23 @@ fn validate_request(req: &BenchmarkRequest) -> Result<(String, Vec<String>, Stri
             PROFILES.join(", ")
         )));
     }
-    let suites: Vec<String> = if req.suites.is_empty() {
+    let raw_suites: Vec<String> = if req.suites.is_empty() {
         vec!["smoke".to_owned()]
     } else {
-        req.suites
-            .iter()
-            .map(|s| s.trim().to_ascii_lowercase())
-            .collect()
+        req.suites.clone()
     };
-    for s in &suites {
-        if !SUITES.contains(&s.as_str()) {
+    let mut suites = Vec::with_capacity(raw_suites.len());
+    for raw in &raw_suites {
+        let Some(canonical) = canonicalize_suite(raw) else {
+            let allowed: Vec<&str> = SUITE_CATALOG.iter().map(|s| s.id).collect();
             return Err(BenchError::BadRequest(format!(
-                "suite '{s}' must be one of: {}",
-                SUITES.join(", ")
+                "suite '{}' must be one of: {}",
+                raw.trim(),
+                allowed.join(", ")
             )));
+        };
+        if !suites.iter().any(|s: &String| s == canonical) {
+            suites.push(canonical.to_owned());
         }
     }
     let thinking = req
@@ -306,7 +709,613 @@ fn validate_request(req: &BenchmarkRequest) -> Result<(String, Vec<String>, Stri
             THINKING_MODES.join(", ")
         )));
     }
-    Ok((profile, suites, thinking))
+    let agg_mode = match req.agg_mode.as_deref().map(|s| s.trim().to_ascii_lowercase()) {
+        Some(m) if !m.is_empty() => {
+            if !AGG_MODES.contains(&m.as_str()) {
+                return Err(BenchError::BadRequest(format!(
+                    "agg_mode must be one of: {}",
+                    AGG_MODES.join(", ")
+                )));
+            }
+            Some(m)
+        }
+        _ => None,
+    };
+
+    if let Some(n) = req.eval_runs
+        && !(1..=1000).contains(&n)
+    {
+        return Err(BenchError::BadRequest("eval_runs must be in 1..=1000".into()));
+    }
+    if let Some(n) = req.eval_concurrency
+        && !(1..=256).contains(&n)
+    {
+        return Err(BenchError::BadRequest(
+            "eval_concurrency must be in 1..=256".into(),
+        ));
+    }
+    if let Some(n) = req.eval_max_tokens
+        && n > 262_144
+    {
+        return Err(BenchError::BadRequest(
+            "eval_max_tokens must be in 0..=262144".into(),
+        ));
+    }
+    if let Some(n) = req.tool_eval_parallel
+        && !(1..=64).contains(&n)
+    {
+        return Err(BenchError::BadRequest(
+            "tool_eval_parallel must be in 1..=64".into(),
+        ));
+    }
+    if let Some(n) = req.tool_eval_max_turns
+        && !(1..=200).contains(&n)
+    {
+        return Err(BenchError::BadRequest(
+            "tool_eval_max_turns must be in 1..=200".into(),
+        ));
+    }
+    if let Some(n) = req.tool_eval_timeout
+        && !(30..=3600).contains(&n)
+    {
+        return Err(BenchError::BadRequest(
+            "tool_eval_timeout must be in 30..=3600".into(),
+        ));
+    }
+    if let Some(t) = req.tool_eval_temperature
+        && (!t.is_finite() || !(0.0..=2.0).contains(&t))
+    {
+        return Err(BenchError::BadRequest(
+            "tool_eval_temperature must be in 0.0..=2.0".into(),
+        ));
+    }
+
+    Ok(ValidatedRequest {
+        profile,
+        suites,
+        thinking,
+        agg_mode,
+        eval_options: BenchmarkEvalOptions {
+            eval_runs: req.eval_runs,
+            eval_concurrency: req.eval_concurrency,
+            eval_max_tokens: req.eval_max_tokens,
+            tool_eval_parallel: req.tool_eval_parallel,
+            tool_eval_hardmode: req.tool_eval_hardmode,
+            tool_eval_max_turns: req.tool_eval_max_turns,
+            tool_eval_timeout: req.tool_eval_timeout,
+            tool_eval_temperature: req.tool_eval_temperature,
+        },
+    })
+}
+
+/// Extract a typed, UI-ready summary from a raw `AstrolabeReport` JSON document (v0.1.0–v0.1.5+).
+pub fn parse_astrolabe_report(report: &Value) -> ParsedBenchmarkResults {
+    let mut out = ParsedBenchmarkResults {
+        astrolabe_version: report
+            .pointer("/provenance/astrolabe_version")
+            .and_then(Value::as_str)
+            .map(str::to_owned),
+        model_id: report
+            .pointer("/provenance/model/id")
+            .and_then(Value::as_str)
+            .map(str::to_owned),
+        cancelled_early: report
+            .pointer("/provenance/cancelled_early")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+        ..Default::default()
+    };
+
+    // 1. Smoke suite
+    if let Some(smoke) = report.get("smoke").filter(|v| v.is_object()) {
+        let checks = smoke
+            .get("checks")
+            .and_then(Value::as_array)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        let (passed, total) = if !checks.is_empty() {
+            let p = checks
+                .iter()
+                .filter(|c| c.get("ok").and_then(Value::as_bool).unwrap_or(false))
+                .count();
+            (p, checks.len())
+        } else {
+            let p = smoke.get("passed").and_then(Value::as_u64).unwrap_or(0) as usize;
+            let t = smoke.get("total").and_then(Value::as_u64).unwrap_or(0) as usize;
+            (p, t)
+        };
+        let ok = smoke
+            .get("ok")
+            .and_then(Value::as_bool)
+            .unwrap_or(total > 0 && passed == total);
+        out.headline.push(format!(
+            "smoke: {} ({passed}/{total} checks)",
+            if ok { "PASS" } else { "FAIL" }
+        ));
+        out.smoke = Some(ParsedSmoke { ok, passed, total });
+    }
+
+    // 2. Prefill suite
+    if let Some(prefill) = report.get("prefill").filter(|v| v.is_object()) {
+        let points = prefill
+            .get("points")
+            .and_then(Value::as_array)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        let points_total = points.len();
+        let points_ok = points
+            .iter()
+            .filter(|p| p.get("ok").and_then(Value::as_bool).unwrap_or(false))
+            .count();
+        let peak_prefill_tok_s = points
+            .iter()
+            .filter_map(|p| p.get("prefill_tok_s").and_then(Value::as_f64))
+            .fold(None::<f64>, |acc, v| Some(acc.map_or(v, |a| a.max(v))));
+        let max_context_tokens = points
+            .iter()
+            .filter(|p| p.get("ok").and_then(Value::as_bool).unwrap_or(false))
+            .filter_map(|p| {
+                p.get("actual_prompt_tokens")
+                    .and_then(Value::as_u64)
+                    .or_else(|| p.get("target_tokens").and_then(Value::as_u64))
+            })
+            .max();
+        let prefix_cache_speedup_x = prefill
+            .pointer("/prefix_cache_check/speedup_x")
+            .and_then(Value::as_f64);
+        let mut summary = format!("prefill: {points_ok}/{points_total} pts");
+        if let Some(pk) = peak_prefill_tok_s {
+            summary.push_str(&format!(" · peak {pk:.0} tok/s"));
+        }
+        if let Some(sp) = prefix_cache_speedup_x {
+            summary.push_str(&format!(" · cache {sp:.1}x"));
+        }
+        out.headline.push(summary);
+        out.prefill = Some(ParsedPrefill {
+            points_ok,
+            points_total,
+            peak_prefill_tok_s,
+            max_context_tokens,
+            prefix_cache_speedup_x,
+        });
+    }
+
+    // 3. Decode suite
+    if let Some(decode) = report.get("decode").filter(|v| v.is_object()) {
+        let cells = decode
+            .get("cells")
+            .and_then(Value::as_array)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        let cells_count = cells.len();
+        let c1_tok_s = cells
+            .iter()
+            .filter(|c| c.get("concurrency").and_then(Value::as_u64) == Some(1))
+            .filter_map(|c| {
+                c.get("overlap_agg_tok_s")
+                    .and_then(Value::as_f64)
+                    .or_else(|| c.get("aggregate_tok_s").and_then(Value::as_f64))
+            })
+            .fold(None::<f64>, |acc, v| Some(acc.map_or(v, |a| a.max(v))));
+        let mut peak_agg_tok_s = None::<f64>;
+        let mut peak_concurrency = None::<usize>;
+        let mut peak_1s_tok_s = None::<f64>;
+        let mut mtp_sum = 0.0f64;
+        let mut mtp_n = 0usize;
+        let mut tps_sum = 0.0f64;
+        let mut tps_n = 0usize;
+        for c in cells {
+            let agg = c
+                .get("overlap_agg_tok_s")
+                .and_then(Value::as_f64)
+                .or_else(|| c.get("aggregate_tok_s").and_then(Value::as_f64));
+            if let Some(v) = agg
+                && peak_agg_tok_s.is_none_or(|cur| v > cur)
+            {
+                peak_agg_tok_s = Some(v);
+                peak_concurrency = c
+                    .get("concurrency")
+                    .and_then(Value::as_u64)
+                    .map(|u| u as usize);
+            }
+            if let Some(p1) = c.get("peak_1s_agg_tok_s").and_then(Value::as_f64) {
+                peak_1s_tok_s = Some(peak_1s_tok_s.map_or(p1, |a| a.max(p1)));
+            }
+            if let Some(m) = c.get("mtp_acceptance_rate").and_then(Value::as_f64) {
+                mtp_sum += m;
+                mtp_n += 1;
+            }
+            if let Some(t) = c.get("tokens_per_verify_step").and_then(Value::as_f64) {
+                tps_sum += t;
+                tps_n += 1;
+            }
+        }
+        let mtp_acceptance_rate = (mtp_n > 0).then(|| mtp_sum / mtp_n as f64);
+        let tokens_per_verify_step = (tps_n > 0).then(|| tps_sum / tps_n as f64);
+        let mut summary = format!("decode: {cells_count} cells");
+        if let Some(c1) = c1_tok_s {
+            summary.push_str(&format!(" · C1 {c1:.1} tok/s"));
+        }
+        if let (Some(pk), Some(cc)) = (peak_agg_tok_s, peak_concurrency)
+            && cc > 1
+        {
+            summary.push_str(&format!(" · C{cc} {pk:.1} tok/s"));
+        }
+        if let Some(m) = mtp_acceptance_rate {
+            summary.push_str(&format!(" · MTP {:.0}%", m * 100.0));
+        }
+        out.headline.push(summary);
+        out.decode = Some(ParsedDecode {
+            cells_count,
+            c1_tok_s,
+            peak_agg_tok_s,
+            peak_concurrency,
+            peak_1s_tok_s,
+            mtp_acceptance_rate,
+            tokens_per_verify_step,
+        });
+    }
+
+    // 4. Mixed suite
+    if let Some(mixed) = report.get("mixed").filter(|v| v.is_object()) {
+        let pm = ParsedMixed {
+            concurrency: mixed
+                .get("concurrency")
+                .and_then(Value::as_u64)
+                .unwrap_or(0) as usize,
+            requests_ok: mixed
+                .get("requests_ok")
+                .and_then(Value::as_u64)
+                .unwrap_or(0) as usize,
+            requests_failed: mixed
+                .get("requests_failed")
+                .and_then(Value::as_u64)
+                .unwrap_or(0) as usize,
+            aggregate_tok_s: mixed
+                .get("aggregate_tok_s")
+                .and_then(Value::as_f64)
+                .unwrap_or(0.0),
+            peak_1s_agg_tok_s: mixed.get("peak_1s_agg_tok_s").and_then(Value::as_f64),
+            needle_checks_passed: mixed
+                .get("needle_checks_passed")
+                .and_then(Value::as_u64)
+                .unwrap_or(0) as usize,
+            needle_checks_total: mixed
+                .get("needle_checks_total")
+                .and_then(Value::as_u64)
+                .unwrap_or(0) as usize,
+            hygiene_issues: mixed
+                .get("hygiene_issues")
+                .and_then(Value::as_u64)
+                .unwrap_or(0) as usize,
+            wall_s: mixed.get("wall_s").and_then(Value::as_f64).unwrap_or(0.0),
+        };
+        out.headline.push(format!(
+            "mixed (C{}): {}/{} ok · {:.1} tok/s · needles {}/{}",
+            pm.concurrency,
+            pm.requests_ok,
+            pm.requests_ok + pm.requests_failed,
+            pm.aggregate_tok_s,
+            pm.needle_checks_passed,
+            pm.needle_checks_total
+        ));
+        out.mixed = Some(pm);
+    }
+
+    // 5. Tetris one-shot coding suite
+    if let Some(tetris) = report.get("tetris").filter(|v| v.is_object()) {
+        let pt = ParsedTetris {
+            ok: tetris.get("ok").and_then(Value::as_bool).unwrap_or(false),
+            error: tetris
+                .get("error")
+                .and_then(Value::as_str)
+                .map(str::to_owned),
+            finish_reason: tetris
+                .get("finish_reason")
+                .and_then(Value::as_str)
+                .map(str::to_owned),
+            wall_s: tetris.get("wall_s").and_then(Value::as_f64).unwrap_or(0.0),
+            completion_tokens: tetris
+                .get("completion_tokens")
+                .and_then(Value::as_u64)
+                .unwrap_or(0),
+            ttft_ms: tetris.get("ttft_ms").and_then(Value::as_f64),
+            ttfa_ms: tetris.get("ttfa_ms").and_then(Value::as_f64),
+            decode_tok_s: tetris.get("decode_tok_s").and_then(Value::as_f64),
+            peak_1s_tok_s: tetris.get("peak_1s_tok_s").and_then(Value::as_f64),
+            answer_decode_tok_s: tetris.get("answer_decode_tok_s").and_then(Value::as_f64),
+            mtp_acceptance_rate: tetris.get("mtp_acceptance_rate").and_then(Value::as_f64),
+            has_html_doc: tetris
+                .get("has_html_doc")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+            has_canvas_or_svg: tetris
+                .get("has_canvas_or_svg")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+            has_web_audio: tetris
+                .get("has_web_audio")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+            has_game_loop: tetris
+                .get("has_game_loop")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+            html_bytes: tetris
+                .get("html_bytes")
+                .and_then(Value::as_u64)
+                .unwrap_or(0) as usize,
+            saved_html_path: tetris
+                .get("saved_html_path")
+                .and_then(Value::as_str)
+                .map(str::to_owned),
+            hygiene_clean: tetris
+                .get("hygiene_clean")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+        };
+        let checks = [
+            pt.has_html_doc,
+            pt.has_canvas_or_svg,
+            pt.has_web_audio,
+            pt.has_game_loop,
+        ]
+        .into_iter()
+        .filter(|&b| b)
+        .count();
+        let rate = pt
+            .decode_tok_s
+            .map(|v| format!(" · {v:.1} tok/s"))
+            .unwrap_or_default();
+        out.headline.push(format!(
+            "tetris: {}{} · {} tok · {checks}/4 features (html/canvas/audio/loop)",
+            if pt.ok { "PASS" } else { "FAIL" },
+            rate,
+            pt.completion_tokens
+        ));
+        out.tetris = Some(pt);
+    }
+
+    // 6. Reasoning & consistency eval profiles (`hotel`, `estonia`, `estonia-long`, `lavd`, `needle-checksum`)
+    if let Some(evals) = report.get("evals").and_then(Value::as_array) {
+        for ev in evals {
+            if !ev.is_object() {
+                continue;
+            }
+            let wilson_ci_95 = ev.get("wilson_ci_95").and_then(Value::as_array).and_then(|arr| {
+                if arr.len() == 2 {
+                    Some((arr[0].as_f64()?, arr[1].as_f64()?))
+                } else {
+                    None
+                }
+            });
+            let mut label_counts = std::collections::BTreeMap::new();
+            if let Some(obj) = ev.get("label_counts").and_then(Value::as_object) {
+                for (k, v) in obj {
+                    if let Some(n) = v.as_u64() {
+                        label_counts.insert(k.clone(), n as usize);
+                    }
+                }
+            }
+            let pe = ParsedEvalProfile {
+                profile_id: ev
+                    .get("profile_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or("eval")
+                    .to_owned(),
+                label: ev
+                    .get("label")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_owned(),
+                requested_runs: ev
+                    .get("requested_runs")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0) as usize,
+                completed_runs: ev
+                    .get("completed_runs")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0) as usize,
+                ok_runs: ev.get("ok_runs").and_then(Value::as_u64).unwrap_or(0) as usize,
+                failed_runs: ev.get("failed_runs").and_then(Value::as_u64).unwrap_or(0) as usize,
+                correct_count: ev
+                    .get("correct_count")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0) as usize,
+                finished_count: ev
+                    .get("finished_count")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0) as usize,
+                pass_rate_pct: ev
+                    .get("pass_rate_pct")
+                    .and_then(Value::as_f64)
+                    .unwrap_or(0.0),
+                finished_pass_rate_pct: ev.get("finished_pass_rate_pct").and_then(Value::as_f64),
+                wilson_ci_95,
+                aggregate_tok_s: ev
+                    .get("aggregate_tok_s")
+                    .and_then(Value::as_f64)
+                    .unwrap_or(0.0),
+                median_decode_tok_s: ev.pointer("/decode_tok_s/p50").and_then(Value::as_f64),
+                median_ttft_ms: ev.pointer("/ttft_ms/p50").and_then(Value::as_f64),
+                mtp_acceptance_rate: ev.get("mtp_acceptance_rate").and_then(Value::as_f64),
+                wall_s: ev.get("wall_s").and_then(Value::as_f64).unwrap_or(0.0),
+                expected_summary: ev
+                    .get("expected_summary")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_owned(),
+                label_counts,
+            };
+            let ci = pe
+                .wilson_ci_95
+                .map(|(lo, hi)| format!(", 95% CI {lo:.1}–{hi:.1}%"))
+                .unwrap_or_default();
+            out.headline.push(format!(
+                "{}: {}/{} ({:.1}%{ci}) · {:.1} tok/s",
+                pe.profile_id, pe.correct_count, pe.completed_runs, pe.pass_rate_pct, pe.aggregate_tok_s
+            ));
+            out.evals.push(pe);
+        }
+    }
+
+    // 7. External `tool-eval-bench` suite
+    if let Some(te) = report.get("tool_eval").filter(|v| v.is_object()) {
+        let categories = te
+            .get("categories")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter(|c| c.is_object())
+                    .map(|c| ParsedToolEvalCategory {
+                        category: c
+                            .get("category")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_owned(),
+                        label: c
+                            .get("label")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_owned(),
+                        earned: c.get("earned").and_then(Value::as_u64).unwrap_or(0),
+                        max: c.get("max").and_then(Value::as_u64).unwrap_or(0),
+                        percent: c.get("percent").and_then(Value::as_f64).unwrap_or(0.0),
+                        pass_count: c.get("pass_count").and_then(Value::as_u64).unwrap_or(0)
+                            as usize,
+                        partial_count: c
+                            .get("partial_count")
+                            .and_then(Value::as_u64)
+                            .unwrap_or(0) as usize,
+                        fail_count: c.get("fail_count").and_then(Value::as_u64).unwrap_or(0)
+                            as usize,
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let capabilities = te
+            .get("capabilities")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter(|c| c.is_object())
+                    .map(|c| ParsedToolEvalCapability {
+                        capability: c
+                            .get("capability")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_owned(),
+                        label: c
+                            .get("label")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_owned(),
+                        earned: c.get("earned").and_then(Value::as_u64).unwrap_or(0),
+                        max: c.get("max").and_then(Value::as_u64).unwrap_or(0),
+                        percent: c.get("percent").and_then(Value::as_f64).unwrap_or(0.0),
+                        scenarios: c.get("scenarios").and_then(Value::as_u64).unwrap_or(0) as usize,
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let all_not_passed: Vec<ParsedToolEvalNotPassed> = te
+            .get("not_passed")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter(|n| n.is_object())
+                    .map(|n| ParsedToolEvalNotPassed {
+                        scenario_id: n
+                            .get("scenario_id")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_owned(),
+                        status: n
+                            .get("status")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_owned(),
+                        points: n.get("points").and_then(Value::as_u64).unwrap_or(0),
+                        summary: n
+                            .get("summary")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_owned(),
+                        failure_kind: n
+                            .get("failure_kind")
+                            .and_then(Value::as_str)
+                            .map(str::to_owned),
+                        safety_violation: n
+                            .get("safety_violation")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false),
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let not_passed_count = all_not_passed.len();
+        let safety_warnings = te
+            .get("safety_warnings")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_owned)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let pte = ParsedToolEval {
+            ok: te.get("ok").and_then(Value::as_bool).unwrap_or(false),
+            status: te
+                .get("status")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned(),
+            error: te.get("error").and_then(Value::as_str).map(str::to_owned),
+            final_score: te.get("final_score").and_then(Value::as_f64),
+            rating: te.get("rating").and_then(Value::as_str).map(str::to_owned),
+            total_points: te.get("total_points").and_then(Value::as_u64),
+            max_points: te.get("max_points").and_then(Value::as_u64),
+            scenarios_total: te
+                .get("scenarios_total")
+                .and_then(Value::as_u64)
+                .unwrap_or(0) as usize,
+            pass_count: te.get("pass_count").and_then(Value::as_u64).unwrap_or(0) as usize,
+            partial_count: te.get("partial_count").and_then(Value::as_u64).unwrap_or(0) as usize,
+            fail_count: te.get("fail_count").and_then(Value::as_u64).unwrap_or(0) as usize,
+            graded_count: te.get("graded_count").and_then(Value::as_u64).unwrap_or(0) as usize,
+            pass_rate_pct: te.get("pass_rate_pct").and_then(Value::as_f64),
+            completion_rate_pct: te.get("completion_rate_pct").and_then(Value::as_f64),
+            deployability: te.get("deployability").and_then(Value::as_f64),
+            responsiveness: te.get("responsiveness").and_then(Value::as_f64),
+            median_turn_ms: te.get("median_turn_ms").and_then(Value::as_f64),
+            total_tokens: te.get("total_tokens").and_then(Value::as_u64),
+            wall_s: te.get("wall_s").and_then(Value::as_f64).unwrap_or(0.0),
+            hardmode: te.get("hardmode").and_then(Value::as_bool).unwrap_or(false),
+            parallel: te.get("parallel").and_then(Value::as_u64).unwrap_or(0) as usize,
+            leaderboard_settings: te
+                .get("leaderboard_settings")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+            safety_warnings,
+            categories,
+            capabilities,
+            not_passed_count,
+            not_passed: all_not_passed,
+        };
+        let score_part = match (pte.final_score, pte.rating.as_deref()) {
+            (Some(sc), Some(r)) => format!("{sc:.1} ({r})"),
+            (Some(sc), None) => format!("{sc:.1}"),
+            _ => if pte.ok { "PASS".into() } else { "FAIL".into() },
+        };
+        out.headline.push(format!(
+            "tool-eval: {score_part} · {}/{} pass ({} partial, {} fail)",
+            pte.pass_count, pte.scenarios_total, pte.partial_count, pte.fail_count
+        ));
+        out.tool_eval = Some(pte);
+    }
+
+    out
 }
 
 async fn audit_bench(app: &App, run: &BenchmarkRun, event: &str) {
@@ -337,7 +1346,13 @@ pub async fn start(
     req: BenchmarkRequest,
     key: &str,
 ) -> Result<BenchmarkRun, BenchError> {
-    let (profile, suites, thinking) = validate_request(&req)?;
+    let ValidatedRequest {
+        profile,
+        suites,
+        thinking,
+        agg_mode,
+        eval_options,
+    } = validate_request(&req)?;
     if app.control.running().is_some() {
         return Err(BenchError::Conflict(
             "a cluster operation is currently running; wait for it to finish".into(),
@@ -433,12 +1448,15 @@ pub async fn start(
             profile,
             suites,
             thinking,
+            agg_mode,
+            eval_options,
             started_at: now_millis(),
             finished_at: None,
             requested_by: key.to_owned(),
             error: None,
             log: Vec::new(),
             report: None,
+            parsed: None,
             discord_card: None,
         };
         let (tx, rx) = watch::channel(None);
@@ -489,6 +1507,42 @@ async fn execute(app: Arc<App>, run: BenchmarkRun, mut cancel: watch::Receiver<O
         }
         _ => {}
     }
+    if let Some(mode) = &run.agg_mode {
+        args.push("--agg-mode".to_owned());
+        args.push(mode.clone());
+    }
+    if let Some(n) = run.eval_options.eval_runs {
+        args.push("--eval-runs".to_owned());
+        args.push(n.to_string());
+    }
+    if let Some(n) = run.eval_options.eval_concurrency {
+        args.push("--eval-concurrency".to_owned());
+        args.push(n.to_string());
+    }
+    if let Some(n) = run.eval_options.eval_max_tokens {
+        args.push("--eval-max-tokens".to_owned());
+        args.push(n.to_string());
+    }
+    if let Some(n) = run.eval_options.tool_eval_parallel {
+        args.push("--tool-eval-parallel".to_owned());
+        args.push(n.to_string());
+    }
+    if let Some(hard) = run.eval_options.tool_eval_hardmode {
+        args.push("--tool-eval-hardmode".to_owned());
+        args.push(if hard { "true".into() } else { "false".into() });
+    }
+    if let Some(n) = run.eval_options.tool_eval_max_turns {
+        args.push("--tool-eval-max-turns".to_owned());
+        args.push(n.to_string());
+    }
+    if let Some(n) = run.eval_options.tool_eval_timeout {
+        args.push("--tool-eval-timeout".to_owned());
+        args.push(n.to_string());
+    }
+    if let Some(temp) = run.eval_options.tool_eval_temperature {
+        args.push("--tool-eval-temperature".to_owned());
+        args.push(format!("{temp}"));
+    }
 
     app.bench.log(
         id,
@@ -508,10 +1562,14 @@ async fn execute(app: Arc<App>, run: BenchmarkRun, mut cancel: watch::Receiver<O
     let mut child = match cmd.spawn() {
         Ok(c) => c,
         Err(err) => {
-            if let Some(done) =
-                app.bench
-                    .finish(id, "failed", Some(format!("cannot run astrolabe: {err}")), None, None)
-            {
+            if let Some(done) = app.bench.finish(
+                id,
+                "failed",
+                Some(format!("cannot run astrolabe: {err}")),
+                None,
+                None,
+                None,
+            ) {
                 audit_bench(&app, &done, "benchmark_finished").await;
             }
             return;
@@ -558,10 +1616,14 @@ async fn execute(app: Arc<App>, run: BenchmarkRun, mut cancel: watch::Receiver<O
             for r in &readers {
                 r.abort();
             }
-            if let Some(done) =
-                app.bench
-                    .finish(id, "cancelled", Some(format!("cancelled by {by}")), None, None)
-            {
+            if let Some(done) = app.bench.finish(
+                id,
+                "cancelled",
+                Some(format!("cancelled by {by}")),
+                None,
+                None,
+                None,
+            ) {
                 audit_bench(&app, &done, "benchmark_cancelled").await;
             }
         }
@@ -580,6 +1642,7 @@ async fn execute(app: Arc<App>, run: BenchmarkRun, mut cancel: watch::Receiver<O
                 )),
                 None,
                 None,
+                None,
             ) {
                 audit_bench(&app, &done, "benchmark_finished").await;
             }
@@ -594,20 +1657,30 @@ async fn execute(app: Arc<App>, run: BenchmarkRun, mut cancel: watch::Receiver<O
                         .await
                         .ok()
                         .and_then(|s| serde_json::from_str::<Value>(&s).ok());
-                    let discord_card = render_discord_card(&app.config.astrolabe.program, &report_path).await;
+                    let parsed = report.as_ref().map(parse_astrolabe_report);
+                    let discord_card =
+                        render_discord_card(&app.config.astrolabe.program, &report_path).await;
                     if let Some(done) =
                         app.bench
-                            .finish(id, "succeeded", None, report, discord_card)
+                            .finish(id, "succeeded", None, report, parsed, discord_card)
                     {
                         audit_bench(&app, &done, "benchmark_finished").await;
                     }
                 }
                 Ok(status) => {
+                    // Even on non-zero exit (e.g. a failing eval or smoke check), capture any JSON
+                    // report Astrolabe wrote so the operator can inspect failure details.
+                    let report = tokio::fs::read_to_string(&report_path)
+                        .await
+                        .ok()
+                        .and_then(|s| serde_json::from_str::<Value>(&s).ok());
+                    let parsed = report.as_ref().map(parse_astrolabe_report);
                     if let Some(done) = app.bench.finish(
                         id,
                         "failed",
                         Some(format!("astrolabe failed ({status})")),
-                        None,
+                        report,
+                        parsed,
                         None,
                     ) {
                         audit_bench(&app, &done, "benchmark_finished").await;
@@ -618,6 +1691,7 @@ async fn execute(app: Arc<App>, run: BenchmarkRun, mut cancel: watch::Receiver<O
                         id,
                         "failed",
                         Some(format!("astrolabe error: {err}")),
+                        None,
                         None,
                         None,
                     ) {
@@ -725,5 +1799,245 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn validates_v015_suites_aliases_and_eval_options() {
+        let req = BenchmarkRequest {
+            group: None,
+            profile: "standard".into(),
+            suites: vec![
+                "tetris".into(),
+                "hotel-lights".into(),
+                "lavd-test".into(),
+                "estonia-v2".into(),
+                "estonia-long".into(),
+                "needle".into(),
+                "tool-eval-bench".into(),
+                "hotel".into(), // duplicate after canonicalization
+            ],
+            thinking: Some("uncap".into()),
+            agg_mode: Some("sustained".into()),
+            eval_runs: Some(10),
+            eval_concurrency: Some(4),
+            eval_max_tokens: Some(0),
+            tool_eval_parallel: Some(4),
+            tool_eval_hardmode: Some(false),
+            tool_eval_max_turns: Some(25),
+            tool_eval_timeout: Some(300),
+            tool_eval_temperature: Some(0.0),
+        };
+        let v = validate_request(&req).unwrap();
+        assert_eq!(
+            v.suites,
+            vec![
+                "tetris",
+                "hotel",
+                "lavd",
+                "estonia",
+                "estonia-long",
+                "needle-checksum",
+                "tool-eval"
+            ]
+        );
+        assert_eq!(v.agg_mode.as_deref(), Some("sustained"));
+        assert_eq!(v.eval_options.eval_runs, Some(10));
+        assert_eq!(v.eval_options.tool_eval_hardmode, Some(false));
+
+        // Reject unknown suite and out-of-range options.
+        let bad_suite = BenchmarkRequest {
+            suites: vec!["not-a-suite".into()],
+            ..Default::default()
+        };
+        assert!(validate_request(&bad_suite).is_err());
+
+        let bad_runs = BenchmarkRequest {
+            eval_runs: Some(0),
+            ..Default::default()
+        };
+        assert!(validate_request(&bad_runs).is_err());
+
+        let bad_temp = BenchmarkRequest {
+            tool_eval_temperature: Some(3.5),
+            ..Default::default()
+        };
+        assert!(validate_request(&bad_temp).is_err());
+    }
+
+    #[test]
+    fn parses_v015_tetris_evals_and_tool_eval_report() {
+        let raw = json!({
+            "provenance": {
+                "astrolabe_version": "0.1.5",
+                "cancelled_early": false,
+                "model": { "id": "test-model-fp4" }
+            },
+            "smoke": {
+                "ok": true,
+                "checks": [
+                    {"name": "models", "ok": true},
+                    {"name": "stream", "ok": true}
+                ]
+            },
+            "tetris": {
+                "ok": true,
+                "finish_reason": "stop",
+                "wall_s": 42.5,
+                "completion_tokens": 3120,
+                "ttft_ms": 145.0,
+                "ttfa_ms": 620.0,
+                "decode_tok_s": 73.4,
+                "peak_1s_tok_s": 88.2,
+                "answer_decode_tok_s": 71.0,
+                "mtp_acceptance_rate": 0.78,
+                "has_html_doc": true,
+                "has_canvas_or_svg": true,
+                "has_web_audio": true,
+                "has_game_loop": true,
+                "html_bytes": 12800,
+                "saved_html_path": "/tmp/tetris.html",
+                "hygiene_clean": true
+            },
+            "evals": [
+                {
+                    "profile_id": "hotel",
+                    "label": "Hotel Lights (100 rooms)",
+                    "requested_runs": 10,
+                    "completed_runs": 10,
+                    "ok_runs": 10,
+                    "failed_runs": 0,
+                    "correct_count": 9,
+                    "finished_count": 10,
+                    "pass_rate_pct": 90.0,
+                    "finished_pass_rate_pct": 90.0,
+                    "wilson_ci_95": [59.6, 98.2],
+                    "aggregate_tok_s": 58.2,
+                    "decode_tok_s": { "p50": 57.5 },
+                    "ttft_ms": { "p50": 120.0 },
+                    "mtp_acceptance_rate": 0.72,
+                    "wall_s": 31.4,
+                    "expected_summary": "48",
+                    "label_counts": { "exact": 9, "wrong": 1 }
+                },
+                {
+                    "profile_id": "lavd",
+                    "label": "LAVD Ticket Ledger",
+                    "requested_runs": 8,
+                    "completed_runs": 8,
+                    "ok_runs": 8,
+                    "failed_runs": 0,
+                    "correct_count": 8,
+                    "finished_count": 8,
+                    "pass_rate_pct": 100.0,
+                    "aggregate_tok_s": 61.0,
+                    "wall_s": 24.1,
+                    "expected_summary": "72, 46.0",
+                    "label_counts": { "exact": 8 }
+                },
+                {
+                    "profile_id": "estonia",
+                    "label": "Estonia Vendor Chain",
+                    "requested_runs": 4,
+                    "completed_runs": 4,
+                    "ok_runs": 4,
+                    "failed_runs": 0,
+                    "correct_count": 3,
+                    "finished_count": 4,
+                    "pass_rate_pct": 75.0,
+                    "aggregate_tok_s": 40.5,
+                    "wall_s": 95.0,
+                    "expected_summary": "chain",
+                    "label_counts": { "exact": 3, "partial": 1 }
+                }
+            ],
+            "tool_eval": {
+                "ok": true,
+                "status": "completed",
+                "final_score": 86.4,
+                "rating": "A",
+                "total_points": 432,
+                "max_points": 500,
+                "scenarios_total": 92,
+                "pass_count": 78,
+                "partial_count": 6,
+                "fail_count": 8,
+                "graded_count": 92,
+                "pass_rate_pct": 84.8,
+                "completion_rate_pct": 100.0,
+                "deployability": 89.2,
+                "responsiveness": 91.0,
+                "median_turn_ms": 480.0,
+                "total_tokens": 185000,
+                "wall_s": 410.0,
+                "hardmode": true,
+                "parallel": 4,
+                "leaderboard_settings": true,
+                "safety_warnings": [],
+                "categories": [
+                    {
+                        "category": "tool_use",
+                        "label": "Tool Use",
+                        "earned": 200,
+                        "max": 220,
+                        "percent": 90.9,
+                        "pass_count": 40,
+                        "partial_count": 2,
+                        "fail_count": 2
+                    }
+                ],
+                "capabilities": [
+                    {
+                        "capability": "multi_turn",
+                        "label": "Multi-Turn",
+                        "earned": 150,
+                        "max": 170,
+                        "percent": 88.2,
+                        "scenarios": 30
+                    }
+                ],
+                "not_passed": [
+                    {
+                        "scenario_id": "TC-42",
+                        "status": "fail",
+                        "points": 0,
+                        "summary": "missed retry parameter",
+                        "failure_kind": "wrong_args",
+                        "safety_violation": false
+                    }
+                ]
+            }
+        });
+
+        let parsed = parse_astrolabe_report(&raw);
+        assert_eq!(parsed.astrolabe_version.as_deref(), Some("0.1.5"));
+        assert_eq!(parsed.model_id.as_deref(), Some("test-model-fp4"));
+        assert!(parsed.smoke.as_ref().unwrap().ok);
+
+        let tetris = parsed.tetris.as_ref().unwrap();
+        assert!(tetris.ok && tetris.has_web_audio && tetris.has_game_loop);
+        assert_eq!(tetris.completion_tokens, 3120);
+
+        assert_eq!(parsed.evals.len(), 3);
+        assert_eq!(parsed.evals[0].profile_id, "hotel");
+        assert_eq!(parsed.evals[0].wilson_ci_95, Some((59.6, 98.2)));
+        assert_eq!(parsed.evals[1].profile_id, "lavd");
+        assert_eq!(parsed.evals[2].profile_id, "estonia");
+
+        let te = parsed.tool_eval.as_ref().unwrap();
+        assert!(te.ok);
+        assert_eq!(te.final_score, Some(86.4));
+        assert_eq!(te.rating.as_deref(), Some("A"));
+        assert_eq!(te.categories.len(), 1);
+        assert_eq!(te.not_passed_count, 1);
+        assert_eq!(te.not_passed[0].scenario_id, "TC-42");
+
+        // Verify headlines include every completed suite.
+        let joined = parsed.headline.join("\n");
+        assert!(joined.contains("smoke: PASS"));
+        assert!(joined.contains("tetris: PASS"));
+        assert!(joined.contains("hotel: 9/10 (90.0%, 95% CI 59.6–98.2%)"));
+        assert!(joined.contains("lavd: 8/8 (100.0%)"));
+        assert!(joined.contains("estonia: 3/4 (75.0%)"));
+        assert!(joined.contains("tool-eval: 86.4 (A) · 78/92 pass"));
     }
 }

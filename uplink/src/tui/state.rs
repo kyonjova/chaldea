@@ -227,6 +227,12 @@ pub struct ComfyView {
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
+pub struct BenchmarkParsedView {
+    #[serde(default)]
+    pub headline: Vec<String>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
 pub struct BenchmarkView {
     pub state: String,
     pub group: String,
@@ -237,6 +243,8 @@ pub struct BenchmarkView {
     pub error: Option<String>,
     #[serde(default)]
     pub log: Vec<String>,
+    #[serde(default)]
+    pub parsed: Option<BenchmarkParsedView>,
     #[serde(default)]
     pub discord_card: Option<String>,
 }
