@@ -33,7 +33,6 @@ use crate::sys::{
     is_physical_net_iface, parse_rdma_rate_gbps, parse_rdma_state,
 };
 
-const CONTROL_PATH: &str = "/tmp/chaldea-ssh-%C";
 const PROBE_TIMEOUT: Duration = Duration::from_secs(4);
 const FAILURE_COOLDOWN: Duration = Duration::from_secs(60);
 
@@ -365,13 +364,22 @@ pub fn parse_remote_probe(
                 let Some(pid) = cols[1].trim().parse::<u32>().ok() else {
                     continue;
                 };
-                let full_name = cols[2].trim();
+                let full_name = cols[2..cols.len() - 1].join(",");
+                let full_name = full_name.trim();
                 let name = Path::new(full_name)
                     .file_name()
                     .and_then(|s| s.to_str())
                     .unwrap_or(full_name)
                     .to_owned();
-                let used_bytes = parse_opt_f32(cols[3])
+                let used_bytes = cols
+                    .last()
+                    .and_then(|s| {
+                        let t = s.trim();
+                        (!t.is_empty() && !t.starts_with('[') && t != "N/A")
+                            .then(|| t.parse::<f64>().ok())
+                            .flatten()
+                    })
+                    .filter(|v| v.is_finite() && *v >= 0.0)
                     .map(|mib| (mib * 1024.0 * 1024.0) as u64)
                     .unwrap_or(0);
                 if let Some((_, extra)) = gpus.iter_mut().find(|(u, _)| u == uuid) {
@@ -494,16 +502,61 @@ pub fn parse_remote_probe(
     )
 }
 
-async fn ensure_control_master(target: &str) -> bool {
+fn control_path() -> String {
+    let base = std::env::var_os("XDG_RUNTIME_DIR")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| {
+            let uid = unsafe { libc::geteuid() };
+            std::env::temp_dir().join(format!("chaldea-ssh-{uid}"))
+        });
+    let dir = base.join("chaldea-ssh");
+    let _ = std::fs::create_dir_all(&dir);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
+    }
+    dir.join("cm-%C").display().to_string()
+}
+
+async fn close_control_master(target: &str, cp: &str) {
+    let _ = tokio::time::timeout(
+        Duration::from_secs(2),
+        Command::new("ssh")
+            .args([
+                "-n",
+                "-O",
+                "exit",
+                "-o",
+                &format!("ControlPath={cp}"),
+                "-o",
+                "LogLevel=ERROR",
+                "--",
+                target,
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .status(),
+    )
+    .await;
+}
+
+async fn ensure_control_master(target: &str, cp: &str) -> bool {
+    if target.starts_with('-') {
+        return false;
+    }
     let check = Command::new("ssh")
         .args([
             "-n",
             "-O",
             "check",
             "-o",
-            &format!("ControlPath={CONTROL_PATH}"),
+            &format!("ControlPath={cp}"),
             "-o",
             "LogLevel=ERROR",
+            "--",
             target,
         ])
         .stdin(Stdio::null())
@@ -517,7 +570,7 @@ async fn ensure_control_master(target: &str) -> bool {
         return true;
     }
 
-    // Spawn persistent background master with stdio directed to /dev/null so it never holds pipes.
+    // Spawn persistent background master with ServerAlive timeouts so half-open TCP drops recover quickly.
     let start = Command::new("ssh")
         .args([
             "-n",
@@ -528,20 +581,26 @@ async fn ensure_control_master(target: &str) -> bool {
             "-o",
             "ConnectTimeout=2",
             "-o",
+            "ServerAliveInterval=5",
+            "-o",
+            "ServerAliveCountMax=2",
+            "-o",
             "StrictHostKeyChecking=accept-new",
             "-o",
             "ControlMaster=yes",
             "-o",
             "ControlPersist=60",
             "-o",
-            &format!("ControlPath={CONTROL_PATH}"),
+            &format!("ControlPath={cp}"),
             "-o",
             "LogLevel=ERROR",
+            "--",
             target,
         ])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
+        .kill_on_drop(true)
         .status();
     matches!(
         tokio::time::timeout(PROBE_TIMEOUT, start).await,
@@ -550,10 +609,14 @@ async fn ensure_control_master(target: &str) -> bool {
 }
 
 async fn run_probe(target: &str) -> Option<String> {
-    if !ensure_control_master(target).await {
+    if target.starts_with('-') {
         return None;
     }
-    let output = tokio::time::timeout(
+    let cp = control_path();
+    if !ensure_control_master(target, &cp).await {
+        return None;
+    }
+    let res = tokio::time::timeout(
         PROBE_TIMEOUT,
         Command::new("ssh")
             .args([
@@ -563,9 +626,10 @@ async fn run_probe(target: &str) -> Option<String> {
                 "-o",
                 "ConnectTimeout=2",
                 "-o",
-                &format!("ControlPath={CONTROL_PATH}"),
+                &format!("ControlPath={cp}"),
                 "-o",
                 "LogLevel=ERROR",
+                "--",
                 target,
                 REMOTE_PROBE_CMD,
             ])
@@ -575,13 +639,18 @@ async fn run_probe(target: &str) -> Option<String> {
             .kill_on_drop(true)
             .output(),
     )
-    .await
-    .ok()?
-    .ok()?;
-    output
-        .status
-        .success()
-        .then(|| String::from_utf8_lossy(&output.stdout).into_owned())
+    .await;
+    match res {
+        Ok(Ok(output)) if output.status.success() => {
+            Some(String::from_utf8_lossy(&output.stdout).into_owned())
+        }
+        Err(_) => {
+            // Timed out: tear down wedged ControlMaster so the next cycle can reconnect cleanly.
+            close_control_master(target, &cp).await;
+            None
+        }
+        _ => None,
+    }
 }
 
 fn is_local(node_name: &str, local_short: &str) -> bool {

@@ -267,6 +267,8 @@ pub struct DownloadJob {
     pub target_nodes: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub roce_flag: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub roce_proxy: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub transfer_streams: Option<u8>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -338,6 +340,9 @@ pub struct DownloadRequest {
     /// Optional RoCE fabric mode (`"auto"`, `"direct"`, `"ring"`, `"chain"`) when staging to `nodes`.
     #[serde(default)]
     pub roce_topology: Option<String>,
+    /// Enable `--roce-proxy` (CPU relay) alongside `--roce-ring` / `--roce-chain`.
+    #[serde(default)]
+    pub roce_proxy: Option<bool>,
     /// Optional parallel fabric transfer streams (`1..=64`) when staging to `nodes`.
     #[serde(default)]
     pub transfer_streams: Option<u8>,
@@ -366,6 +371,9 @@ pub struct CorePushRequest {
     /// Fabric mode: `"auto"` (default, uses `[topology]`), `"direct"`, `"ring"`, or `"chain"`.
     #[serde(default)]
     pub roce_topology: Option<String>,
+    /// Enable `--roce-proxy` (CPU relay) alongside `--roce-ring` / `--roce-chain`.
+    #[serde(default)]
+    pub roce_proxy: Option<bool>,
     /// Optional parallel TCP transfer streams per file over CX-7 (`1..=64`, Flare default 8).
     #[serde(default)]
     pub transfer_streams: Option<u8>,
@@ -384,58 +392,64 @@ pub struct DeleteModelRequest {
 
 // ---- Safe static Python recipe parser ----------------------------------------------------------
 
-/// Strip Python `# ...` comments outside string literals.
+/// Strip Python `# ...` comments outside string literals, preserving full UTF-8 characters.
 fn strip_python_comments(src: &str) -> String {
     let mut out = String::with_capacity(src.len());
-    let bytes = src.as_bytes();
-    let mut i = 0;
-    let mut in_quote: Option<u8> = None;
+    let mut chars = src.char_indices().peekable();
+    let mut in_quote: Option<char> = None;
     let mut triple = false;
-    while i < bytes.len() {
-        let b = bytes[i];
+    while let Some((idx, ch)) = chars.next() {
         if let Some(q) = in_quote {
-            out.push(b as char);
-            if b == b'\\' && !triple && i + 1 < bytes.len() {
-                out.push(bytes[i + 1] as char);
-                i += 2;
+            out.push(ch);
+            if ch == '\\' && !triple {
+                if let Some((_, esc)) = chars.next() {
+                    out.push(esc);
+                }
                 continue;
             }
             if triple {
-                if i + 2 < bytes.len() && bytes[i] == q && bytes[i + 1] == q && bytes[i + 2] == q {
-                    out.push(q as char);
-                    out.push(q as char);
-                    i += 3;
+                if ch == q && src[idx..].starts_with(if q == '"' { "\"\"\"" } else { "'''" }) {
+                    if let Some((_, c2)) = chars.next() {
+                        out.push(c2);
+                    }
+                    if let Some((_, c3)) = chars.next() {
+                        out.push(c3);
+                    }
                     in_quote = None;
                     triple = false;
-                    continue;
                 }
-            } else if b == q {
+            } else if ch == q {
                 in_quote = None;
             }
-            i += 1;
             continue;
         }
-        if b == b'#' {
-            while i < bytes.len() && bytes[i] != b'\n' {
-                i += 1;
+        if ch == '#' {
+            for (_, c) in chars.by_ref() {
+                if c == '\n' {
+                    out.push('\n');
+                    break;
+                }
             }
             continue;
         }
-        if b == b'"' || b == b'\'' {
-            if i + 2 < bytes.len() && bytes[i + 1] == b && bytes[i + 2] == b {
-                in_quote = Some(b);
+        if ch == '"' || ch == '\'' {
+            let tri = if ch == '"' { "\"\"\"" } else { "'''" };
+            if src[idx..].starts_with(tri) {
+                in_quote = Some(ch);
                 triple = true;
-                out.push(b as char);
-                out.push(b as char);
-                out.push(b as char);
-                i += 3;
+                out.push(ch);
+                if let Some((_, c2)) = chars.next() {
+                    out.push(c2);
+                }
+                if let Some((_, c3)) = chars.next() {
+                    out.push(c3);
+                }
                 continue;
             }
-            in_quote = Some(b);
+            in_quote = Some(ch);
             triple = false;
         }
-        out.push(b as char);
-        i += 1;
+        out.push(ch);
     }
     out
 }
@@ -484,7 +498,13 @@ pub fn eval_py_int(expr: &str, int_consts: &HashMap<String, u64>) -> Option<u64>
             return eval_py_int(&cleaned[1..cleaned.len() - 1], int_consts);
         }
     }
-    // Lowest precedence: '+' / '-' at depth 0 (right-to-left for left-associativity).
+    // Python precedence: shift (`<<`) is lower than add/sub (`+`/`-`), which is lower than `*`/`//`.
+    if let Some((pos, _)) = find_top_level_op(cleaned, &["<<"]) {
+        let lhs = eval_py_int(&cleaned[..pos], int_consts)?;
+        let rhs = eval_py_int(&cleaned[pos + 2..], int_consts)?;
+        let shift = u32::try_from(rhs).ok()?;
+        return lhs.checked_shl(shift);
+    }
     if let Some((pos, op)) = find_top_level_op(cleaned, &["+", "-"]) {
         let lhs = eval_py_int(&cleaned[..pos], int_consts)?;
         let rhs = eval_py_int(&cleaned[pos + 1..], int_consts)?;
@@ -493,12 +513,6 @@ pub fn eval_py_int(expr: &str, int_consts: &HashMap<String, u64>) -> Option<u64>
         } else {
             lhs.checked_sub(rhs)
         };
-    }
-    // Shift: '<<'
-    if let Some((pos, _)) = find_top_level_op(cleaned, &["<<"]) {
-        let lhs = eval_py_int(&cleaned[..pos], int_consts)?;
-        let rhs = eval_py_int(&cleaned[pos + 2..], int_consts)?;
-        return (rhs < 64).then(|| lhs.wrapping_shl(rhs as u32));
     }
     // Multiply / floor-div: '*' / '//'
     if let Some((pos, op)) = find_top_level_op(cleaned, &["//", "*"]) {
@@ -530,27 +544,29 @@ fn find_top_level_op<'a>(s: &str, ops: &[&'a str]) -> Option<(usize, &'a str)> {
     let bytes = s.as_bytes();
     let mut depth = 0i32;
     let mut found = None;
-    let mut i = 0;
-    while i < bytes.len() {
-        match bytes[i] {
-            b'(' | b'[' | b'{' => depth += 1,
-            b')' | b']' | b'}' => depth -= 1,
+    let mut skip_until = 0usize;
+    for (i, ch) in s.char_indices() {
+        if i < skip_until {
+            continue;
+        }
+        match ch {
+            '(' | '[' | '{' => depth += 1,
+            ')' | ']' | '}' => depth -= 1,
             _ if depth == 0 => {
                 for &op in ops {
                     if s[i..].starts_with(op) && i > 0 {
-                        // Avoid splitting `//` as `/` or `<<` as `<`, and skip unary signs.
+                        // Avoid splitting `<-` and skip unary signs.
                         if op == "-" && bytes[i - 1] == b'<' {
                             continue;
                         }
                         found = Some((i, op));
-                        i += op.len().saturating_sub(1);
+                        skip_until = i + op.len();
                         break;
                     }
                 }
             }
             _ => {}
         }
-        i += 1;
     }
     found
 }
@@ -992,27 +1008,76 @@ fn load_source_local(base: &Path) -> Result<Vec<RawRecipeEntry>, String> {
     Ok(entries)
 }
 
+struct CurlAuthGuard(PathBuf);
+impl Drop for CurlAuthGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+fn optional_auth_header_for(url: &str) -> Option<CurlAuthGuard> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let token = if url.starts_with("https://huggingface.co/") {
+        std::env::var("HF_TOKEN")
+            .ok()
+            .or_else(|| std::env::var("HUGGING_FACE_HUB_TOKEN").ok())
+    } else if url.starts_with("https://api.github.com/")
+        || url.starts_with("https://raw.githubusercontent.com/")
+    {
+        std::env::var("GITHUB_TOKEN")
+            .ok()
+            .or_else(|| std::env::var("GH_TOKEN").ok())
+    } else {
+        None
+    };
+    let tok = token
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.contains('\r') && !s.contains('\n'))?;
+
+    let mut nonce = [0u8; 8];
+    getrandom::fill(&mut nonce).ok()?;
+    let hex: String = nonce.iter().map(|b| format!("{b:02x}")).collect();
+    let path = std::env::temp_dir().join(format!(
+        "chaldea-curl-{}-{hex}.cfg",
+        std::process::id()
+    ));
+    let mut f = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&path)
+        .ok()?;
+    let escaped = tok.replace('\\', "\\\\").replace('"', "\\\"");
+    writeln!(f, "header = \"Authorization: Bearer {escaped}\"").ok()?;
+    Some(CurlAuthGuard(path))
+}
+
 async fn curl_text(url: &str) -> Result<String, String> {
-    let output = tokio::time::timeout(
-        FETCH_TIMEOUT,
-        Command::new("curl")
-            .args([
-                "-fsSL",
-                "--max-time",
-                "10",
-                "-H",
-                "User-Agent: chaldea-uplink",
-                url,
-            ])
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true)
-            .output(),
-    )
-    .await
-    .map_err(|_| format!("fetch timed out: {url}"))?
-    .map_err(|e| format!("cannot run curl: {e}"))?;
+    let mut cmd = Command::new("curl");
+    cmd.args([
+        "-fsSL",
+        "--max-time",
+        "10",
+        "-H",
+        "User-Agent: chaldea-uplink",
+    ]);
+    let _auth_guard = optional_auth_header_for(url);
+    if let Some(guard) = &_auth_guard {
+        cmd.arg("-K").arg(&guard.0);
+    }
+    cmd.arg("--")
+        .arg(url)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    let output = tokio::time::timeout(FETCH_TIMEOUT, cmd.output())
+        .await
+        .map_err(|_| format!("fetch timed out: {url}"))?
+        .map_err(|e| format!("cannot run curl: {e}"))?;
     if !output.status.success() {
         return Err(format!("fetch failed ({}) for {url}", output.status));
     }
@@ -1347,10 +1412,23 @@ fn materialize_catalog(
 
         let (local_status, installed_revision, local_bytes) = if local_only {
             let exists = target_dir.is_dir();
+            let safe_size = if exists {
+                let in_managed_root = std::fs::canonicalize(&target_dir).ok().is_some_and(|ct| {
+                    std::fs::canonicalize(&cfg.models_dir)
+                        .ok()
+                        .is_some_and(|mr| ct.starts_with(&mr))
+                        || std::fs::canonicalize(cfg.effective_cores_dir())
+                            .ok()
+                            .is_some_and(|cr| ct.starts_with(&cr))
+                });
+                in_managed_root.then(|| dir_size_bytes(&target_dir))
+            } else {
+                None
+            };
             (
                 if exists { "up_to_date" } else { "local_only" },
                 exists.then(|| "local".to_owned()),
-                exists.then(|| dir_size_bytes(&target_dir)),
+                safe_size,
             )
         } else if let Some(local) = local_by_name.get(dir_name.as_str()) {
             let sidecar_rev = local.revision.clone();
@@ -1459,13 +1537,16 @@ pub async fn get_recipe_catalog(app: &App, force_refresh: bool) -> CatalogRespon
         }
     }
 
+    let any_ok = source_statuses.is_empty() || source_statuses.iter().any(|s| s.ok);
     let fetched = CachedFetch {
         at: Instant::now(),
         fetched_at: now_millis(),
         sources: source_statuses,
         diffed: diff_sources(raw_by_source),
     };
-    *app.catalog.cache.lock().await = Some(fetched.clone());
+    if any_ok {
+        *app.catalog.cache.lock().await = Some(fetched.clone());
+    }
 
     let cfg = app.config.catalog.clone();
     tokio::task::spawn_blocking(move || materialize_catalog(&cfg, &fetched))
@@ -1495,6 +1576,7 @@ fn is_valid_hf_repo(repo: &str) -> bool {
     let ok = |s: &str| {
         s != "."
             && s != ".."
+            && !s.starts_with('-')
             && s.bytes()
                 .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
     };
@@ -1629,6 +1711,7 @@ pub async fn start_download(
                 nodes: req.nodes,
                 revision: Some(req.revision),
                 roce_topology: req.roce_topology,
+                roce_proxy: req.roce_proxy,
                 transfer_streams: req.transfer_streams,
             },
         )
@@ -1713,6 +1796,7 @@ pub async fn start_download(
             target_dir,
             target_nodes: Vec::new(),
             roce_flag: None,
+            roce_proxy: false,
             transfer_streams: None,
             source: req.source,
             requested_by: key.to_owned(),
@@ -1831,6 +1915,7 @@ pub async fn start_core_push(
             target_dir: PathBuf::from(format!("orbit:{}", clean_nodes.join(","))),
             target_nodes: clean_nodes.clone(),
             roce_flag: roce_flag.map(str::to_owned),
+            roce_proxy: req.roce_proxy.unwrap_or(false),
             transfer_streams: req.transfer_streams,
             source: Some("orbit_push".into()),
             requested_by: key.to_owned(),
@@ -1869,9 +1954,23 @@ pub async fn start_core_push(
 }
 
 async fn forward_dl_stream(app: Arc<App>, id: u64, stream: impl AsyncRead + Unpin) {
-    let mut lines = BufReader::new(stream).lines();
-    while let Ok(Some(line)) = lines.next_line().await {
-        app.catalog.push_download_line(id, line);
+    let mut reader = BufReader::new(stream);
+    let mut buf = Vec::with_capacity(512);
+    loop {
+        buf.clear();
+        match reader.read_until(b'\n', &mut buf).await {
+            Ok(0) | Err(_) => break,
+            Ok(_) => {
+                if buf.len() > 64 * 1024 {
+                    buf.truncate(64 * 1024);
+                }
+                while matches!(buf.last(), Some(b'\n' | b'\r')) {
+                    buf.pop();
+                }
+                let line = String::from_utf8_lossy(&buf).into_owned();
+                app.catalog.push_download_line(id, line);
+            }
+        }
     }
 }
 
@@ -1885,6 +1984,9 @@ async fn run_download_job(
         c.args(["orbit", "push", &job.repository, "--to", &job.target_nodes.join(",")]);
         if let Some(flag) = &job.roce_flag {
             c.arg(flag);
+        }
+        if job.roce_proxy {
+            c.arg("--roce-proxy");
         }
         if let Some(streams) = job.transfer_streams {
             c.args(["--transfer-streams", &streams.to_string()]);
@@ -1950,27 +2052,35 @@ async fn run_download_job(
     let sleep = tokio::time::sleep(timeout);
     tokio::pin!(sleep);
 
-    let (state, error) = tokio::select! {
+    let (normal_exit, state, error) = tokio::select! {
         res = child.wait() => match res {
-            Ok(st) if st.success() => ("succeeded", None),
-            Ok(st) => ("failed", Some(format!("{} download exited with {st}", job.mode))),
-            Err(e) => ("failed", Some(format!("wait failed: {e}"))),
+            Ok(st) if st.success() => (true, "succeeded", None),
+            Ok(st) => (true, "failed", Some(format!("{} download exited with {st}", job.mode))),
+            Err(e) => (false, "failed", Some(format!("wait failed: {e}"))),
         },
         _ = &mut sleep => {
             let _ = child.start_kill();
             let _ = child.wait().await;
-            ("failed", Some(format!("download timed out after {} s", timeout.as_secs())))
+            (false, "failed", Some(format!("download timed out after {} s", timeout.as_secs())))
         }
         _ = async { let _ = cancel_rx.wait_for(|v| v.is_some()).await; } => {
             let _ = child.start_kill();
             let _ = child.wait().await;
             let by = cancel_rx.borrow().clone().unwrap_or_else(|| "operator".into());
-            ("cancelled", Some(format!("cancelled by {by}")))
+            (false, "cancelled", Some(format!("cancelled by {by}")))
         }
     };
 
-    out_task.abort();
-    err_task.abort();
+    if normal_exit {
+        let _ = tokio::time::timeout(Duration::from_secs(2), async {
+            let _ = out_task.await;
+            let _ = err_task.await;
+        })
+        .await;
+    } else {
+        out_task.abort();
+        err_task.abort();
+    }
 
     if state == "succeeded" && (job.mode == "flare" || job.mode == "orbit_push") {
         app.invalidate_cores().await;
@@ -2077,25 +2187,49 @@ pub async fn delete_local_model(
     // Refuse if an active download is writing to this directory.
     if let (Some(cur), _) = app.catalog.download_snapshot()
         && cur.state == "running"
-        && cur.target == target_kind
-        && cur.dir_name == req.dir_name
     {
-        return Err(CatalogError::Conflict(format!(
-            "cannot delete '{}': download job {} is currently writing to it",
-            req.dir_name, cur.id
-        )));
+        let same_slot = cur.target == target_kind && cur.dir_name == req.dir_name;
+        let same_canon = tokio::fs::canonicalize(&cur.target_dir)
+            .await
+            .ok()
+            .is_some_and(|p| p == canon_target);
+        if same_slot || same_canon {
+            return Err(CatalogError::Conflict(format!(
+                "cannot delete '{}': download job {} is currently writing to it",
+                req.dir_name, cur.id
+            )));
+        }
     }
 
     // Refuse if a currently running Flare group's core path lives inside this directory.
-    if let Ok(ls) = app.ls().await {
-        let target_str = canon_target.to_string_lossy();
-        for saved in &ls.saved {
-            if saved.state == "running" && saved.core.contains(target_str.as_ref()) {
-                return Err(CatalogError::Conflict(format!(
-                    "cannot delete '{}': running group '{}' uses it",
-                    req.dir_name, saved.name
-                )));
-            }
+    // Fail closed if Orbit cannot be queried so we never delete an active model blind.
+    let ls = app.ls().await.map_err(|e| {
+        CatalogError::Conflict(format!(
+            "cannot verify running groups before deleting '{}': {}",
+            req.dir_name, e.0
+        ))
+    })?;
+    for saved in &ls.saved {
+        if saved.state != "running" {
+            continue;
+        }
+        let raw_core = saved
+            .core
+            .split_once(':')
+            .filter(|(_, p)| p.starts_with('/'))
+            .map_or(saved.core.as_str(), |(_, p)| p);
+        let core_path = Path::new(raw_core);
+        let core_canon = tokio::fs::canonicalize(core_path).await.ok();
+        let uses_target = core_path.starts_with(&canon_target)
+            || core_path.starts_with(&candidate)
+            || core_canon
+                .as_deref()
+                .is_some_and(|p| p.starts_with(&canon_target));
+        if uses_target {
+            return Err(CatalogError::Conflict(format!(
+                "cannot delete '{}': running group '{}' uses it",
+                req.dir_name, saved.name
+            )));
         }
     }
 
@@ -2311,8 +2445,13 @@ fn format_flare_download_cmd(repo: &str, revision: &str) -> String {
     format!("flare download {repo} --revision {revision}")
 }
 
+fn encode_hf_revision(rev: &str) -> String {
+    rev.replace('%', "%25").replace('/', "%2F")
+}
+
 async fn fetch_hf_branch_tree(repo: &str, branch: &str) -> Option<(u64, usize, bool, bool)> {
-    let url = format!("https://huggingface.co/api/models/{repo}/tree/{branch}?recursive=true");
+    let enc_branch = encode_hf_revision(branch);
+    let url = format!("https://huggingface.co/api/models/{repo}/tree/{enc_branch}?recursive=true");
     let text = curl_text(&url).await.ok()?;
     let val: Value = serde_json::from_str(&text).ok()?;
     let items = val.as_array()?;
@@ -2729,7 +2868,8 @@ pub async fn inspect_hf_core_repo(app: &App, raw_url: &str) -> Result<Value, Cat
     }
     readme_revs.push("main");
     for rev in readme_revs {
-        let url = format!("https://huggingface.co/{repo}/raw/{rev}/README.md");
+        let enc_rev = encode_hf_revision(rev);
+        let url = format!("https://huggingface.co/{repo}/raw/{enc_rev}/README.md");
         if let Ok(text) = curl_text(&url).await
             && !text.trim().is_empty()
         {
@@ -2865,6 +3005,34 @@ pub async fn get_core_catalog(app: &App, force_refresh: bool) -> CoreCatalogResp
             && cached.at.elapsed() < ttl
         {
             let mut repos = cached.repos.clone();
+            let fetched_at = cached.fetched_at;
+            let sources = cached.sources.clone();
+            drop(guard);
+            let cdir_check = cores_dir.clone();
+            repos = tokio::task::spawn_blocking(move || {
+                for entry in &mut repos {
+                    for v in &mut entry.variants {
+                        let target_dir = cdir_check.join(&v.dir_name);
+                        v.local_status = if target_dir.is_dir() {
+                            match read_sidecar(&target_dir) {
+                                Some(sc)
+                                    if sc.revision == v.revision
+                                        || sc.revision == v.target_commit =>
+                                {
+                                    "up_to_date"
+                                }
+                                Some(_) => "update_available",
+                                None => "present_unverified",
+                            }
+                        } else {
+                            "not_downloaded"
+                        };
+                    }
+                }
+                repos
+            })
+            .await
+            .unwrap_or_default();
             for entry in &mut repos {
                 annotate_cached_nodes(entry, orbit_cores.as_deref(), orbit_ls.as_deref());
             }
@@ -2876,8 +3044,8 @@ pub async fn get_core_catalog(app: &App, force_refresh: bool) -> CoreCatalogResp
                 disk_total_bytes,
                 disk_free_bytes,
                 is_network_fs: cores_is_network_fs,
-                fetched_at: cached.fetched_at,
-                sources: cached.sources.clone(),
+                fetched_at,
+                sources,
                 repos,
                 local_dirs,
             };
@@ -2987,13 +3155,16 @@ pub async fn get_core_catalog(app: &App, force_refresh: bool) -> CoreCatalogResp
     }
     repos.sort_by(|a, b| b.likes.cmp(&a.likes).then(a.repository.cmp(&b.repository)));
 
+    let any_ok = source_statuses.is_empty() || source_statuses.iter().any(|s| s.ok);
     let cached = CachedCoreCatalog {
         at: Instant::now(),
         fetched_at: now_millis(),
         sources: source_statuses.clone(),
         repos: repos.clone(),
     };
-    *app.catalog.core_cache.lock().await = Some(cached);
+    if any_ok {
+        *app.catalog.core_cache.lock().await = Some(cached);
+    }
 
     for entry in &mut repos {
         annotate_cached_nodes(entry, orbit_cores.as_deref(), orbit_ls.as_deref());
@@ -3143,66 +3314,64 @@ pub async fn get_storage_inventory(app: &App) -> Value {
     let (cold_scan, hot_local_scan) = tokio::task::spawn_blocking(move || {
         let cold_disk = statvfs_bytes(&models_dir_scan);
         let cold_net = is_network_fs(&models_dir_scan);
-        let cold_dirs = scan_local_dirs(&models_dir_scan);
+        let cold_items: Vec<Value> = scan_local_dirs(&models_dir_scan)
+            .into_iter()
+            .map(|d| {
+                let (kind, promotable) = classify_local_dir(&d, false);
+                json!({
+                    "dir_name": d.dir_name,
+                    "path": d.path,
+                    "bytes": d.bytes,
+                    "kind": kind,
+                    "repository": d.repository,
+                    "revision": d.revision,
+                    "source": d.source,
+                    "promotable_core_path": promotable,
+                })
+            })
+            .collect();
 
         let local_disk = statvfs_bytes(&cores_dir_scan);
         let local_net = is_network_fs(&cores_dir_scan);
-        let local_dirs = if cores_dir_scan == models_dir_scan {
+        let local_core_items: Vec<Value> = if cores_dir_scan == models_dir_scan {
             Vec::new()
         } else {
             scan_local_dirs(&cores_dir_scan)
+                .into_iter()
+                .map(|d| {
+                    let (kind, promotable) = classify_local_dir(&d, true);
+                    json!({
+                        "dir_name": d.dir_name,
+                        "path": d.path,
+                        "bytes": d.bytes,
+                        "kind": kind,
+                        "repository": d.repository,
+                        "revision": d.revision,
+                        "source": d.source,
+                        "promotable_core_path": promotable,
+                    })
+                })
+                .collect()
         };
         (
-            (cold_disk, cold_net, cold_dirs),
-            (local_disk, local_net, local_dirs),
+            (cold_disk, cold_net, cold_items),
+            (local_disk, local_net, local_core_items),
         )
     })
     .await
     .unwrap_or_else(|_| (((None, None), None, Vec::new()), ((None, None), None, Vec::new())));
 
-    let ((cold_total, cold_free), cold_net, cold_dirs) = cold_scan;
-    let ((local_total, local_free), local_net, local_dirs) = hot_local_scan;
-
-    let cold_items: Vec<Value> = cold_dirs
-        .iter()
-        .map(|d| {
-            let (kind, promotable) = classify_local_dir(d, false);
-            json!({
-                "dir_name": d.dir_name,
-                "path": d.path,
-                "bytes": d.bytes,
-                "kind": kind,
-                "repository": d.repository,
-                "revision": d.revision,
-                "source": d.source,
-                "promotable_core_path": promotable,
-            })
-        })
-        .collect();
-
-    let local_core_items: Vec<Value> = local_dirs
-        .iter()
-        .map(|d| {
-            let (kind, promotable) = classify_local_dir(d, true);
-            json!({
-                "dir_name": d.dir_name,
-                "path": d.path,
-                "bytes": d.bytes,
-                "kind": kind,
-                "repository": d.repository,
-                "revision": d.revision,
-                "source": d.source,
-                "promotable_core_path": promotable,
-            })
-        })
-        .collect();
+    let ((cold_total, cold_free), cold_net, cold_items) = cold_scan;
+    let ((local_total, local_free), local_net, local_core_items) = hot_local_scan;
 
     let orbit_cores = app.cores().await.ok();
     let orbit_ls = app.ls().await.ok();
 
     let mut nodes_json = Vec::new();
-    // Cross-node matrix keyed by canonical core display name -> per-node sizes/verification.
-    let mut matrix: BTreeMap<String, (BTreeMap<String, Value>, Vec<String>)> = BTreeMap::new();
+    // Cross-node matrix keyed by unique Orbit cache core name (`c.name`) so two models with a
+    // generic filename like `model.safetensors` never collide.
+    type CoreMatrixEntry = (String, BTreeMap<String, Value>, Vec<String>);
+    let mut matrix: BTreeMap<String, CoreMatrixEntry> = BTreeMap::new();
 
     if let Some(cores_doc) = &orbit_cores {
         for node in &cores_doc.nodes {
@@ -3228,8 +3397,10 @@ pub async fn get_storage_inventory(app: &App) -> Value {
                             .collect()
                     })
                     .unwrap_or_default();
-                let entry = matrix.entry(display_name.clone()).or_default();
-                entry.0.insert(
+                let entry = matrix
+                    .entry(c.name.clone())
+                    .or_insert_with(|| (display_name.clone(), BTreeMap::new(), Vec::new()));
+                entry.1.insert(
                     node.name.clone(),
                     json!({
                         "cache_name": c.name,
@@ -3238,8 +3409,8 @@ pub async fn get_storage_inventory(app: &App) -> Value {
                     }),
                 );
                 for g in &saved_groups {
-                    if !entry.1.contains(g) {
-                        entry.1.push(g.clone());
+                    if !entry.2.contains(g) {
+                        entry.2.push(g.clone());
                     }
                 }
                 node_cores.push(json!({
@@ -3265,10 +3436,11 @@ pub async fn get_storage_inventory(app: &App) -> Value {
 
     let by_core: Vec<Value> = matrix
         .into_iter()
-        .map(|(core_name, (per_node, saved_groups))| {
+        .map(|(core_key, (display_name, per_node, saved_groups))| {
             let node_names: Vec<&String> = per_node.keys().collect();
             json!({
-                "name": core_name,
+                "name": core_key,
+                "display_name": display_name,
                 "nodes": node_names,
                 "per_node": per_node,
                 "saved_groups": saved_groups,

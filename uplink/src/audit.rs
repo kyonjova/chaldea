@@ -14,12 +14,16 @@ const CHANNEL_CAPACITY: usize = 128;
 
 pub struct AuditBus {
     events: broadcast::Sender<Value>,
+    write_lock: tokio::sync::Mutex<()>,
 }
 
 impl Default for AuditBus {
     fn default() -> Self {
         let (events, _) = broadcast::channel(CHANNEL_CAPACITY);
-        Self { events }
+        Self {
+            events,
+            write_lock: tokio::sync::Mutex::new(()),
+        }
     }
 }
 
@@ -100,14 +104,20 @@ impl AuditBus {
         let keep_files = retention.audit_keep_files;
         let retention_days = retention.audit_retention_days;
         let written: std::io::Result<()> = async {
+            let _guard = self.write_lock.lock().await;
             tokio::fs::create_dir_all(state_directory).await?;
-            rotate_generations_sync(&path, max_bytes, keep_files, retention_days);
+            let rotate_path = path.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                rotate_generations_sync(&rotate_path, max_bytes, keep_files, retention_days);
+            })
+            .await;
             let mut file = tokio::fs::OpenOptions::new()
                 .create(true)
                 .append(true)
                 .open(&path)
                 .await?;
-            file.write_all(format!("{entry}\n").as_bytes()).await
+            file.write_all(format!("{entry}\n").as_bytes()).await?;
+            file.flush().await
         }
         .await;
         if let Err(error) = written {
@@ -117,8 +127,8 @@ impl AuditBus {
     }
 }
 
-/// Read recent audit entries seamlessly across rotated archives (`audit.jsonl.N` .. `.1`)
-/// and active `audit.jsonl`, returning `(newest_first_entries, total_matching)`.
+/// Read recent audit entries seamlessly across active `audit.jsonl` and rotated archives
+/// (`audit.jsonl.1` .. `.N`) newest-first without loading the full archive DOM into RAM.
 pub async fn read_entries(
     state_directory: &Path,
     keep_files: usize,
@@ -127,38 +137,46 @@ pub async fn read_entries(
     limit: usize,
 ) -> (Vec<Value>, usize) {
     let base = state_directory.join("audit.jsonl");
-    let mut files = Vec::with_capacity(keep_files + 1);
-    for i in (1..=keep_files).rev() {
-        files.push(rotated_path(&base, i));
-    }
-    files.push(base);
+    let cat_owned = category.map(str::to_owned);
+    let ev_owned = event.map(str::to_owned);
+    tokio::task::spawn_blocking(move || {
+        // Newest-first file order: `audit.jsonl`, then `.1`, `.2`, ...
+        let mut files = Vec::with_capacity(keep_files + 1);
+        files.push(base.clone());
+        for i in 1..=keep_files {
+            files.push(rotated_path(&base, i));
+        }
 
-    let mut parsed = Vec::new();
-    for path in files {
-        let Ok(text) = tokio::fs::read_to_string(&path).await else {
-            continue;
-        };
-        for line in text.lines() {
-            if line.trim().is_empty() {
-                continue;
-            }
-            let Ok(mut entry) = serde_json::from_str::<Value>(line) else {
+        let mut out = Vec::with_capacity(limit.min(512));
+        let mut total = 0usize;
+        for path in files {
+            let Ok(text) = std::fs::read_to_string(&path) else {
                 continue;
             };
-            if !matches_filters(&entry, category, event) {
-                continue;
+            for line in text.lines().rev() {
+                if line.trim().is_empty() {
+                    continue;
+                }
+                let Ok(mut entry) = serde_json::from_str::<Value>(line) else {
+                    continue;
+                };
+                if !matches_filters(&entry, cat_owned.as_deref(), ev_owned.as_deref()) {
+                    continue;
+                }
+                total += 1;
+                if out.len() < limit {
+                    let cat = entry_category(&entry).to_owned();
+                    if let Some(obj) = entry.as_object_mut() {
+                        obj.entry("category".to_owned()).or_insert(Value::from(cat));
+                    }
+                    out.push(entry);
+                }
             }
-            let cat = entry_category(&entry).to_owned();
-            if let Some(obj) = entry.as_object_mut() {
-                obj.entry("category".to_owned()).or_insert(Value::from(cat));
-            }
-            parsed.push(entry);
         }
-    }
-    let total = parsed.len();
-    parsed.reverse();
-    parsed.truncate(limit);
-    (parsed, total)
+        (out, total)
+    })
+    .await
+    .unwrap_or_default()
 }
 
 /// Infer a category for legacy entries written before `category` was stored explicitly.

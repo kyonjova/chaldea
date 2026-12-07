@@ -76,9 +76,13 @@ done
 
 TMP_DIRS=()
 cleanup() {
-    for d in "${TMP_DIRS[@]:-}"; do
-        [[ -n "$d" && -d "$d" ]] && rm -rf "$d"
-    done
+    if (( ${#TMP_DIRS[@]} > 0 )); then
+        for d in "${TMP_DIRS[@]}"; do
+            if [[ -n "$d" && -d "$d" ]]; then
+                rm -rf "$d"
+            fi
+        done
+    fi
 }
 trap cleanup EXIT
 
@@ -119,6 +123,9 @@ COMFY_DIR="$(cd "$COMFY_DIR" && pwd)"
 
 # ---- Step 3: Optional external storage symlinks (safe) --------------
 if [[ -n "$STORAGE_DIR" ]]; then
+    if [[ -d "$STORAGE_DIR" ]]; then
+        STORAGE_DIR="$(cd "$STORAGE_DIR" && pwd)"
+    fi
     echo "🔗 Linking external storage from $STORAGE_DIR..."
     for sub in input models output; do
         target="$STORAGE_DIR/$sub"
@@ -266,11 +273,12 @@ else
         find "$SAGE_SRC" -name setup.py -exec sed -i 's/-std=c++17/-std=c++20/g' {} +
 
         echo "🛠️  Building SageAttention 2++ for sm_${CUDA_ARCH_FLAT}..."
+        BUILD_JOBS="${MAX_JOBS:-4}"
         if (
             cd "$SAGE_SRC"
             export EXT_PARALLEL=4
-            export NVCC_APPEND_FLAGS="--threads 8"
-            export MAX_JOBS="$(nproc 2>/dev/null || echo 16)"
+            export NVCC_APPEND_FLAGS="--threads 4"
+            export MAX_JOBS="$BUILD_JOBS"
             export TORCH_CUDA_ARCH_LIST="$CUDA_ARCH"
             uv pip install --python "$VENV_PY" --no-build-isolation --no-deps .
         ); then
@@ -290,8 +298,8 @@ else
             if (
                 cd "$SAGE_SRC/sageattention3_blackwell"
                 export EXT_PARALLEL=4
-                export NVCC_APPEND_FLAGS="--threads 8"
-                export MAX_JOBS="$(nproc 2>/dev/null || echo 16)"
+                export NVCC_APPEND_FLAGS="--threads 4"
+                export MAX_JOBS="$BUILD_JOBS"
                 export TORCH_CUDA_ARCH_LIST="$CUDA_ARCH"
                 uv pip install --python "$VENV_PY" --no-build-isolation --no-deps .
             ); then
@@ -360,14 +368,14 @@ if [[ "$INSTALL_COMFY_CLI" = true ]]; then
         install -m 0755 "$SCRIPT_DIR/comfy" "$HOME/.local/bin/comfy"
         echo "✅ Installed $HOME/.local/bin/comfy"
     fi
-    cat >"$HOME/.config/comfy/env" <<EOF
-# Managed by comfy-setup.sh — override per-run with env vars (e.g. SAGE=false comfy start)
-COMFY_DIR="$COMFY_DIR"
-COMFY_PORT="$COMFY_PORT"
-COMFY_LISTEN="$COMFY_LISTEN"
-SAGE="$SAGE2_OK"
-TORCH_CUDA_ARCH_LIST="${CUDA_ARCH}+PTX"
-EOF
+    {
+        echo "# Managed by comfy-setup.sh — override per-run with env vars (e.g. SAGE=false comfy start)"
+        printf 'COMFY_DIR=%q\n' "$COMFY_DIR"
+        printf 'COMFY_PORT=%q\n' "$COMFY_PORT"
+        printf 'COMFY_LISTEN=%q\n' "$COMFY_LISTEN"
+        printf 'SAGE=%q\n' "$SAGE2_OK"
+        printf 'TORCH_CUDA_ARCH_LIST=%q\n' "${CUDA_ARCH}+PTX"
+    } >"$HOME/.config/comfy/env"
     echo "✅ Wrote $HOME/.config/comfy/env"
 fi
 

@@ -77,7 +77,7 @@ unified memory / KV cache.
   [topology]                              # physical CX-7 fabric topology for multi-node placement
   kind = "ring"                           # "ring", "chain", or "switched"
   nodes = ["spark-0", "spark-1", "spark-2", "spark-3"]
-  shared_models_mount = "/mnt/models"     # auto-prefixes <rank0>: to skip controller uploads
+  shared_models_mount = "/mnt/models"     # shared cold storage; stages to local NVMe by default (opt-in read_in_place=true prefixes <rank0>:)
 
   [ssh]                                   # optional peer-node ControlMaster telemetry
   enabled = true
@@ -89,11 +89,14 @@ unified memory / KV cache.
   spark-2 = "spark-2-fabric"
   spark-3 = "spark-3-fabric"
 
-  [notify]                                # optional ntfy alerts on failures / crashes
+  [notify]                                # optional ntfy alerts on failures, crashes, downloads, maintenance, thermals
   ntfy_url = "http://192.0.2.10:8080/chaldea"
   # token = "tk_..."
   on_start_failure = true
   on_unexpected_exit = true
+  on_download_complete = true
+  on_maintenance_ready = true
+  on_thermal_throttle = true
 
   [astrolabe]                             # optional astrolabe smoke/benchmark runner
   program = "/home/operator/.local/bin/astrolabe"
@@ -185,6 +188,7 @@ milliseconds, sizes are bytes.
 | `POST /api/cluster/purge` | Runs the configured `pre_start` cache purge command on demand across cluster nodes (202 operation, live SSE logs, audited) |
 | `GET /api/cores` | Per node: cached model cores, total cache bytes, and free disk space (`flare orbit cores --json`) |
 | `GET /api/cores/local?node=NAME` | Lists cached prepared FLARE models via `flare models list --json --offline` (controller or named peer over SSH) |
+| `POST /api/cores/push` | Stages a HF FLARE core (`ORG/REPO`) or cold-storage core (`/mnt/models/.../model.safetensors`) directly into target Sparks' local NVMe caches over CX-7 via `flare orbit push --to N1,N2` (202 job, live SSE on `/api/downloads/stream`) |
 | `POST /api/cores/remove` | Safely removes a cached FLARE model version via `flare models remove MODEL@VERSION [--clear-default]` (`confirm: true` required; supports controller or peer `nodes`) |
 | `POST /api/cores/gc` | Runs `flare models gc [--prune] [--downloads] --json` on the controller or named peer `nodes` to reclaim unused core cache storage |
 | `GET /api/groups` | Saved groups with state, served model name, URL, and the running launch with its ranks and whether rank zero serves; retained runs that exited; unreachable nodes |
@@ -197,7 +201,7 @@ milliseconds, sizes are bytes.
 | `DELETE /api/groups/NAME` | Removes a stopped saved group via `flare orbit rm NAME` (refuses running groups with `409`; never edits `orbit.toml` directly) |
 | `POST /api/groups/NAME/ping` | Live end-to-end OpenAI inference ping (`GET /v1/models` + `POST /v1/chat/completions` with `max_tokens: 1`) returning HTTP status, model ID, latency (`ms`), and reply snippet |
 | `POST /api/switch` | Body `{"to": "NAME"}`, optionally `"force": true`: stops the groups holding NAME's nodes, then starts it |
-| `GET /api/audit?limit=100&category=...&event=...` | Recent operator actions from `audit.jsonl`, newest first (up to 500 entries), filterable by `category` (`control`, `maintenance`, `downloads`, `benchmarks`, `cores`, `notify`) and `event` |
+| `GET /api/audit?limit=100&category=...&event=...` | Recent operator actions from `audit.jsonl`, newest first (up to 500 entries), filterable by `category` (`control`, `maintenance`, `downloads`, `benchmarks`, `cores`, `services`, `notify`) and `event` |
 | `GET /api/audit/stream?category=...` | Server-sent `entry` events streaming operator actions in real time |
 | `GET /api/config` | Active Uplink configuration with all secrets redacted (`notify.token` -> `has_token`, TLS private key omitted) |
 | `GET /api/doctor?ssh=1` | Preflight diagnostic report over HTTP (same checks as `chaldea doctor`) |
@@ -216,10 +220,11 @@ milliseconds, sizes are bytes.
 | `POST /api/maintenance/dismiss`, `cancel` | Dismisses the reboot prompt without rebooting, or cancels an active upgrade |
 | `GET /api/maintenance/stream` | Server-sent `state` and per-node `line` events for live multi-pane update logs |
 | `GET /api/catalog/recipes?refresh=1` | Statically parsed Ignition recipes from `main` + configured forks (`main`/`fork_new`/`fork_override` badges), local `/mnt/models` revision/`CONFIG_SHA256` status, disk free space, and formatted `hf download` commands |
-| `GET /api/catalog/cores?refresh=1` | Published `*-FLARE` core repos from configured HF orgs/repos (`local-inference-lab`, `JMNI-Labs`, etc.) with hardware branch detection (`gb10`, `gb202`, `gb300`, `-tpN`) and automatic cluster compatibility matching |
-| `GET /api/catalog/cores/inspect?url=...` | Dynamically inspects any pasted Hugging Face FLARE core URL or `owner/repo[@rev]` and returns a pre-download confirmation report: supported hardware branches, sizes, disk free-space check, Engram files, README-extracted recommended `gb10` run flags, suggested free cluster nodes (`tp_size`), and `flare download` / `hf download` commands |
-| `GET /api/downloads`, `POST /api/downloads`, `POST /api/downloads/cancel`, `GET /api/downloads/stream` | Allowlisted `hf download` (`mode: "hf"`) or `flare download` (`mode: "flare"`) runner with disk-space precheck, live SSE progress, `.chaldea-source.json` revision tracking, and cancellation |
-| `POST /api/models/delete` | Safely deletes a model directory inside `catalog.models_dir` (`{"dir_name":"...","confirm":true}`), rejecting traversal/symlinks/in-use models |
+| `GET /api/catalog/cores?refresh=1` | Published `*-FLARE` core repos from configured HF orgs/repos (`local-inference-lab`, `JMNI-Labs`, etc.) with hardware branch detection (`gb10`, `gb202`, `gb300`, `-tpN`), `cached_on_nodes` badges, and automatic cluster compatibility matching |
+| `GET /api/catalog/cores/inspect?url=...` | Dynamically inspects any pasted Hugging Face FLARE core URL or `owner/repo[@rev]` and returns a pre-download confirmation report: supported hardware branches, `cached_on_nodes`, sizes, disk free-space check (`cores_dir`), Engram files, README-extracted recommended `gb10` run flags, suggested free cluster nodes (`tp_size`), and `flare download` / `hf download` commands |
+| `GET /api/catalog/inventory` | Unified storage & model inventory across cold storage (`models_dir`), controller `cores_dir`, per-Spark hot NVMe Orbit caches (`nodes[]`), and a cross-node `by_core` matrix |
+| `GET /api/downloads`, `POST /api/downloads`, `POST /api/downloads/cancel`, `GET /api/downloads/stream` | Allowlisted `hf download` (`mode: "hf"` -> `models_dir` or `cores_dir`), `flare download` (`mode: "flare"`), or `flare orbit push` (`mode: "flare"` + `nodes: [...]`) runner with disk-space precheck, live SSE progress, `.chaldea-source.json` revision tracking, and cancellation |
+| `POST /api/models/delete` | Safely deletes a model directory inside `catalog.models_dir` (default) or `catalog.cores_dir` (`{"dir_name":"...","target":"models"|"cores","confirm":true}`), rejecting traversal/symlinks/in-use models |
 | `GET /api/comfy` | ComfyUI state (`stopped`/`starting`/`ready`), version, memory, running/pending queue counts (404 when `[comfy]` is absent) |
 | `POST /api/comfy/start`, `POST /api/comfy/stop` | Start or stop ComfyUI via the configured `comfy` script (`{"force": true}` needed while jobs run/queue) |
 | `GET /api/comfy/logs` | Server-sent `line` events tailing `[comfy].log` |

@@ -25,7 +25,7 @@ Unix milliseconds; memory and disk sizes are bytes. Errors return
 | Route | Method | Description |
 |---|---|---|
 | `/api/cluster` | `GET` | Live per-node state: reachability, unified/discrete memory, GPU readings + NVML power/clocks/throttling/processes, core-cache `disk_free`, local + SSH `host` telemetry (CPU %, RAM, Grace socket power, net/disk/RDMA I/O, `rdma_links` state & Gb/s), plus `comfy` and `services` arrays when configured. |
-| `/api/cluster/placements?tp=N` | `GET` | Computes all physically valid free node placements for `tp` ranks under `[topology]` (`ring`, `chain`, or `switched`), returning `free_nodes`, `busy_nodes`, `used_ports`, and each valid option's `nodes`, `roce_flag` (`--roce-ring` / `--roce-chain` / `null`), `transport`, and `port_suggestion`. |
+| `/api/cluster/placements?tp=N` | `GET` | Computes all physically valid free node placements for `tp` ranks under `[topology]` (`ring`, `chain`, or `switched`), returning `free_nodes`, `busy_nodes`, `unreachable_nodes`, `used_ports`, and each valid option's `nodes`, `roce_flag` (`--roce-ring` / `--roce-chain` / `null`), `transport`, and `port_suggestion`. |
 | `/api/cluster/purge` | `POST` | Runs the configured `pre_start` cache-purge command on demand through the operation serializer (`202`, live SSE logs via `/api/operation/stream`, audited; `404` if `pre_start` is empty). |
 
 ---
@@ -35,7 +35,7 @@ Unix milliseconds; memory and disk sizes are bytes. Errors return
 | Route | Method | Description |
 |---|---|---|
 | `/api/groups` | `GET` | Saved groups (state, model, URL, core, nodes, active/pending requests, running launch & ranks), unsaved running launches, retained exited runs, unreachable nodes, active/last `operation`, and `last_crash`. |
-| `/api/groups/build-command` | `POST` | Validates a structured `OrbitRunSpec` and returns `{ args, command, persistent, dry_run, nodes, roce_flag, transport, warnings }`. Automatically selects `--roce-chain`/`--roce-ring`, rejects non-adjacent diagonals on `ring`/`chain` topologies, and prefixes `<rank0>:` for paths under `topology.shared_models_mount`. |
+| `/api/groups/build-command` | `POST` | Validates a structured `OrbitRunSpec` and returns `{ args, command, persistent, dry_run, nodes, roce_flag, transport, warnings }`. Automatically selects `--roce-chain`/`--roce-ring` (with optional `roce_proxy: true` -> `--roce-proxy`), rejects non-adjacent diagonals on `ring`/`chain` topologies, and keeps cold-storage paths local-NVMe staged by default (pass `read_in_place: true` to opt into `<rank0>:` prefixing under `topology.shared_models_mount`). |
 | `/api/groups/launch` | `POST` | Executes a structured `OrbitRunSpec`. When `dry_run: true`, runs synchronously and returns `200` with placement output; otherwise launches asynchronously (`202` operation, respecting node-scoped `holders`). Setting `persistent: true` passes `--persistent` so **Flare itself** writes `orbit.toml`. |
 | `/api/groups/{name}/start` | `POST` | Starts a saved group (`202`). Returns `409` with `{"holders": [...]}` when another running group holds any of its nodes. |
 | `/api/groups/{name}/stop` | `POST` | Stops a running group (`202`). Refuses with `409` and `{"busy": {"group","active","pending"}}` while requests are active/queued unless `{"force": true}`. |
@@ -72,7 +72,7 @@ Only one cluster control operation runs at a time (`409` with the active
 |---|---|---|
 | `/api/cores` | `GET` | Per-node Orbit core cache inventory (`flare orbit cores --json` or wire protocol): cached cores, verified status, `cache_bytes`, and `disk_free`. |
 | `/api/cores/local?node=NAME` | `GET` | Lists prepared FLARE model versions via `flare models list --json --offline` (locally on controller, or on peer `NAME` over SSH). |
-| `/api/cores/push` | `POST` | Stages a HF FLARE core (`ORG/REPO` + optional `revision`) or cold-storage core (`/mnt/models/.../model.safetensors`) directly into target Sparks' local NVMe Orbit caches via `flare orbit push --to N1,N2` (validates `[topology]` ring/chain adjacency, auto-adds `--roce-chain`/`--roce-ring`, streams live progress on `/api/downloads/stream`, and invalidates `/api/cores`). |
+| `/api/cores/push` | `POST` | Stages a HF FLARE core (`ORG/REPO` + optional `revision`) or cold-storage core (`/mnt/models/.../model.safetensors`) directly into target Sparks' local NVMe Orbit caches via `flare orbit push --to N1,N2` (validates `[topology]` ring/chain adjacency, auto-adds `--roce-chain`/`--roce-ring` + optional `roce_proxy: true`, streams live progress on `/api/downloads/stream`, and invalidates `/api/cores`). |
 | `/api/cores/remove` | `POST` | Body `{"spec":"MODEL@VERSION","clear_default":true,"nodes":[],"confirm":true}`: removes a cached prepared model via `flare models remove` (locally or across named peer `nodes` over SSH). |
 | `/api/cores/gc` | `POST` | Body `{"prune":false,"downloads":false,"nodes":[]}`: reclaims unused core storage via `flare models gc --json` locally or across named peer `nodes`. |
 
@@ -84,7 +84,7 @@ Only one cluster control operation runs at a time (`409` with the active
 |---|---|---|
 | `/api/services?refresh=1` | `GET` | All configured (`[[service]]`, `[comfy]`) and dynamically registered (`services.json`) GPU services with live health, latency, busy queue counts, and loaded `models`. |
 | `/api/services/{id}` | `GET` | Single service live status, config, and `source` (`"config"` or `"dynamic"`). |
-| `/api/services` | `POST` | Dynamically registers a new service (`201 Created`) in `services.json`. Accepts `driver`: `"docker"`, `"systemd"`, or `"monitor"` (rejects `"command"` over HTTP with `400`). |
+| `/api/services` | `POST` | Dynamically registers a new service (`201 Created`) in `services.json`. Accepts `driver`: `"docker"`, `"systemd"` (user units only over HTTP), or `"monitor"` on known cluster nodes (rejects `"command"` and `systemd_user: false` over HTTP with `400`). |
 | `/api/services/{id}` | `DELETE` | Deregisters a dynamic service (`200`). Refuses static `uplink.toml` entries (`409`). |
 | `/api/services/{id}/start`, `/stop` | `POST` | Starts or stops any managed service locally or over SSH on its `node` (`202` operation). Refuses busy `comfy` queues unless `{"force": true}`. |
 | `/api/services/{id}/logs` | `GET` | **SSE (`line`, `end`).** Streams `docker logs -f`, `journalctl -f`, local file tail, or remote SSH `tail -F`. |
@@ -141,7 +141,7 @@ Each completed run populates `parsed` (`smoke`, `prefill`, `decode`, `mixed`, `t
 | `/api/maintenance/update` | `POST` | Runs non-rebooting upgrades on peer nodes (`N..1`) in parallel then controller (`0`), pausing in `awaiting_reboot` for log review. Refuses while models serve unless `{"force": true}`. |
 | `/api/maintenance/reboot` | `POST` | Explicitly confirms reboot after log review (peers first, controller last). |
 | `/api/maintenance/dismiss`, `/cancel` | `POST` | Dismisses the reboot gate without rebooting, or cancels an active upgrade. |
-| `/api/maintenance/stream` | `GET` | **SSE (`state`, `line`).** Per-node live upgrade logs (`{ job_id, node, line }`). |
+| `/api/maintenance/stream` | `GET` | **SSE (`state`, `line`).** Per-node live upgrade logs (`{ job, node, line }`). |
 
 ---
 
@@ -197,11 +197,11 @@ Request:
 }
 ```
 
-Response (`build-command`, `200 OK`):
+Response (`build-command`, `200 OK` — cold-storage paths default to staging onto each Spark's local NVMe; pass `"read_in_place": true` to opt into `spark-1:/mnt/models/...` in-place reads):
 ```json
 {
   "args": [
-    "spark-1:/mnt/models/qwen38/model.safetensors",
+    "/mnt/models/qwen38/model.safetensors",
     "--nodes", "spark-1,spark-2,spark-3",
     "--roce-chain",
     "--name", "qwen38-tp3",
@@ -213,13 +213,15 @@ Response (`build-command`, `200 OK`):
     "--embedding-table-resident-scales",
     "--lossless-kv-compression", "gpu"
   ],
-  "command": "flare orbit run spark-1:/mnt/models/qwen38/model.safetensors --nodes spark-1,spark-2,spark-3 --roce-chain --name qwen38-tp3 --persistent --detach --port 7778 ...",
+  "command": "flare orbit run /mnt/models/qwen38/model.safetensors --nodes spark-1,spark-2,spark-3 --roce-chain --name qwen38-tp3 --persistent --detach --port 7778 ...",
   "persistent": true,
   "dry_run": false,
   "nodes": ["spark-1", "spark-2", "spark-3"],
   "roce_flag": "--roce-chain",
   "transport": "roce-chain",
-  "warnings": []
+  "warnings": [
+    "Core path '/mnt/models/qwen38/model.safetensors' is under shared_models_mount '/mnt/models' — Flare will stage slices into each node's fast local NVMe Orbit cache (recommended for fast startup; set read_in_place=true to stream directly from shared storage instead)."
+  ]
 }
 ```
 
@@ -288,7 +290,7 @@ Response (`201 Created`):
 {
   "cluster_platform": "gb10",
   "cluster_gpus": 4,
-  "cores_dir": "/mnt/models",
+  "cores_dir": "/home/operator/flare-cores",
   "disk_free_bytes": 1400000000000,
   "repo": { "repository": "ORG/MODEL-FLARE", "variants": [] },
   "report": {
@@ -326,7 +328,7 @@ Response (`201 Created`):
 - **`GET /api/maintenance/stream`**:
   ```text
   event: line
-  data: {"job_id":1,"node":"spark-2","line":"Reading package lists..."}
+  data: {"job":1,"node":"spark-2","line":"Reading package lists..."}
 
   event: state
   data: {"id":1,"state":"awaiting_reboot","any_needs_reboot":true,"any_failed":false}

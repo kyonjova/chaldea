@@ -15,9 +15,12 @@ use tokio::net::TcpStream;
 use tokio::sync::mpsc;
 use tokio_rustls::client::TlsStream as ClientTlsStream;
 
-use crate::prom::parse_http_url;
+use crate::prom::{format_host_header, parse_http_url};
 
 const HTTP_TIMEOUT: Duration = Duration::from_secs(5);
+const MAX_HTTP_BODY_BYTES: u64 = 8 * 1024 * 1024;
+const METRICS_SSE_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+const LOGS_SSE_IDLE_TIMEOUT: Duration = Duration::from_secs(45);
 
 enum ClientStream {
     Plain(TcpStream),
@@ -64,13 +67,23 @@ impl AsyncWrite for ClientStream {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct UplinkClient {
     host: String,
     port: u16,
-    use_tls: bool,
-    ca_cert: Option<PathBuf>,
+    tls_connector: Option<tokio_rustls::TlsConnector>,
     api_key: String,
+}
+
+impl std::fmt::Debug for UplinkClient {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("UplinkClient")
+            .field("host", &self.host)
+            .field("port", &self.port)
+            .field("use_tls", &self.tls_connector.is_some())
+            .field("api_key", &"<redacted>")
+            .finish()
+    }
 }
 
 #[derive(Debug)]
@@ -87,8 +100,8 @@ pub enum ClientEvent {
     Operation(Value),
     Benchmark(Value),
     Disconnected(String),
-    LogLine(String),
-    LogEnd,
+    LogLine { stream_id: u64, line: String },
+    LogEnd { stream_id: u64 },
 }
 
 impl UplinkClient {
@@ -104,45 +117,38 @@ impl UplinkClient {
     ) -> Result<Self, String> {
         let trimmed = base_url.trim();
         let use_tls = trimmed.starts_with("https://");
-        let (host, mut port) =
+        let (host, port) =
             parse_http_url(trimmed).ok_or_else(|| format!("invalid Uplink URL: {base_url}"))?;
-        // Default port for `https://host` without explicit `:port` is 443.
-        if use_tls && port == 80 {
-            let after_scheme = trimmed.strip_prefix("https://").unwrap_or(trimmed);
-            let authority = after_scheme.split('/').next().unwrap_or(after_scheme);
-            let has_explicit_port = if let Some(rest) = authority.strip_prefix('[') {
-                rest.contains("]:")
-            } else {
-                authority.contains(':')
-            };
-            if !has_explicit_port {
-                port = 443;
-            }
-        }
+        let tls_connector = if use_tls {
+            Some(
+                crate::tls::build_client_connector(ca_cert.as_deref())
+                    .map_err(|e| e.to_string())?,
+            )
+        } else {
+            None
+        };
         Ok(Self {
             host,
             port,
-            use_tls,
-            ca_cert,
+            tls_connector,
             api_key,
         })
     }
 
     async fn connect(&self) -> Result<ClientStream, String> {
+        let host_hdr = format_host_header(&self.host, self.port);
         let tcp = TcpStream::connect((self.host.as_str(), self.port))
             .await
-            .map_err(|e| format!("cannot connect to {}:{}: {e}", self.host, self.port))?;
-        if !self.use_tls {
+            .map_err(|e| format!("cannot connect to {host_hdr}: {e}"))?;
+        let Some(connector) = &self.tls_connector else {
             return Ok(ClientStream::Plain(tcp));
-        }
-        let connector = crate::tls::build_client_connector(self.ca_cert.as_deref())
-            .map_err(|e| e.to_string())?;
+        };
         let server_name = ServerName::try_from(self.host.clone())
             .map_err(|_| format!("invalid TLS server name: {}", self.host))?;
         let tls = connector
             .connect(server_name, tcp)
             .await
-            .map_err(|e| format!("TLS handshake failed with {}:{}: {e}", self.host, self.port))?;
+            .map_err(|e| format!("TLS handshake failed with {host_hdr}: {e}"))?;
         Ok(ClientStream::Tls(Box::new(tls)))
     }
 
@@ -154,16 +160,19 @@ impl UplinkClient {
     ) -> Result<HttpResponse, String> {
         tokio::time::timeout(HTTP_TIMEOUT, async {
             let mut stream = self.connect().await?;
+            let host_hdr = format_host_header(&self.host, self.port);
             let body = json_body.unwrap_or("");
             let mut req = format!(
-                "{method} {path} HTTP/1.1\r\nHost: {}:{}\r\nAuthorization: Bearer {}\r\nAccept: application/json\r\nConnection: close\r\n",
-                self.host, self.port, self.api_key
+                "{method} {path} HTTP/1.1\r\nHost: {host_hdr}\r\nAuthorization: Bearer {}\r\nAccept: application/json\r\nConnection: close\r\n",
+                self.api_key
             );
             if json_body.is_some() {
                 req.push_str(&format!(
                     "Content-Type: application/json\r\nContent-Length: {}\r\n",
                     body.len()
                 ));
+            } else if matches!(method, "POST" | "PUT" | "PATCH") {
+                req.push_str("Content-Length: 0\r\n");
             }
             req.push_str("\r\n");
             stream
@@ -179,6 +188,7 @@ impl UplinkClient {
 
             let mut raw = Vec::with_capacity(8192);
             stream
+                .take(MAX_HTTP_BODY_BYTES)
                 .read_to_end(&mut raw)
                 .await
                 .map_err(|e| format!("read error: {e}"))?;
@@ -232,20 +242,25 @@ impl UplinkClient {
 
     /// Subscribe to `/api/metrics/stream`, forwarding `sample` events until disconnected.
     pub async fn stream_metrics(&self, tx: &mpsc::Sender<ClientEvent>) -> Result<(), String> {
-        self.stream_sse("/api/metrics/stream", |event, data| {
-            if event == "sample"
-                && let Ok(val) = serde_json::from_str::<Value>(&data)
-            {
-                let _ = tx.try_send(ClientEvent::Live(val));
+        self.stream_sse("/api/metrics/stream", METRICS_SSE_IDLE_TIMEOUT, |event, data| {
+            let tx = tx.clone();
+            async move {
+                if event == "sample"
+                    && let Ok(val) = serde_json::from_str::<Value>(&data)
+                {
+                    let _ = tx.try_send(ClientEvent::Live(val));
+                }
+                true
             }
-            true
         })
         .await
     }
 
-    /// Subscribe to `/api/groups/{group}/logs`, forwarding `line` and `end` events.
+    /// Subscribe to `/api/groups/{group}/logs`, forwarding `line` and `end` events with async
+    /// backpressure so large initial bursts never drop or terminate the stream.
     pub async fn stream_logs(
         &self,
+        stream_id: u64,
         group: &str,
         launch: Option<&str>,
         tx: &mpsc::Sender<ClientEvent>,
@@ -254,103 +269,139 @@ impl UplinkClient {
             Some(id) => format!("/api/groups/{group}/logs?launch={id}"),
             None => format!("/api/groups/{group}/logs"),
         };
-        self.stream_sse(&path, |event, data| match event.as_str() {
-            "line" => tx.try_send(ClientEvent::LogLine(data)).is_ok(),
-            "end" => {
-                let _ = tx.try_send(ClientEvent::LogEnd);
-                false
+        self.stream_sse(&path, LOGS_SSE_IDLE_TIMEOUT, |event, data| {
+            let tx = tx.clone();
+            async move {
+                match event.as_str() {
+                    "line" => tx
+                        .send(ClientEvent::LogLine {
+                            stream_id,
+                            line: data,
+                        })
+                        .await
+                        .is_ok(),
+                    "end" => {
+                        let _ = tx.send(ClientEvent::LogEnd { stream_id }).await;
+                        false
+                    }
+                    _ => true,
+                }
             }
-            _ => true,
         })
         .await
     }
 
-    async fn stream_sse(
+    async fn stream_sse<F, Fut>(
         &self,
         path: &str,
-        mut on_event: impl FnMut(String, String) -> bool,
-    ) -> Result<(), String> {
-        let mut stream = tokio::time::timeout(HTTP_TIMEOUT, self.connect())
-            .await
-            .map_err(|_| "connect timed out".to_owned())??;
-
-        let req = format!(
-            "GET {path} HTTP/1.1\r\nHost: {}:{}\r\nAuthorization: Bearer {}\r\nAccept: text/event-stream\r\nConnection: close\r\n\r\n",
-            self.host, self.port, self.api_key
-        );
-        stream
-            .write_all(req.as_bytes())
-            .await
-            .map_err(|e| format!("write error: {e}"))?;
-
-        let mut reader = BufReader::new(stream);
-        let mut status_line = String::new();
-        reader
-            .read_line(&mut status_line)
-            .await
-            .map_err(|e| format!("read error: {e}"))?;
-        let status = status_line
-            .split_whitespace()
-            .nth(1)
-            .and_then(|c| c.parse::<u16>().ok())
-            .unwrap_or(0);
-        let mut chunked = false;
-        loop {
-            let mut hdr = String::new();
-            let n = reader
-                .read_line(&mut hdr)
+        idle_timeout: Duration,
+        mut on_event: F,
+    ) -> Result<(), String>
+    where
+        F: FnMut(String, String) -> Fut,
+        Fut: std::future::Future<Output = bool>,
+    {
+        let mut reader = tokio::time::timeout(HTTP_TIMEOUT, async {
+            let mut stream = self.connect().await?;
+            let host_hdr = format_host_header(&self.host, self.port);
+            let req = format!(
+                "GET {path} HTTP/1.1\r\nHost: {host_hdr}\r\nAuthorization: Bearer {}\r\nAccept: text/event-stream\r\nConnection: close\r\n\r\n",
+                self.api_key
+            );
+            stream
+                .write_all(req.as_bytes())
                 .await
-                .map_err(|e| format!("header error: {e}"))?;
-            if n == 0 || hdr == "\r\n" || hdr == "\n" {
-                break;
-            }
-            let lower = hdr.to_ascii_lowercase();
-            if lower.starts_with("transfer-encoding:") && lower.contains("chunked") {
-                chunked = true;
-            }
-        }
-        if status == 401 {
-            return Err("unauthorized: invalid or missing API key".to_owned());
-        }
-        if status != 200 {
-            return Err(format!("stream returned HTTP {status}"));
-        }
+                .map_err(|e| format!("write error: {e}"))?;
 
-        let mut event_name = String::new();
-        let mut data_buf = String::new();
-        let mut line_buf = String::new();
-        let mut pending = String::new();
-
-        loop {
-            let chunk = if chunked {
-                match read_http_chunk(&mut reader).await? {
-                    Some(c) => c,
-                    None => break,
-                }
-            } else {
-                line_buf.clear();
+            let mut reader = BufReader::new(stream);
+            let mut status_line = String::new();
+            reader
+                .read_line(&mut status_line)
+                .await
+                .map_err(|e| format!("read error: {e}"))?;
+            let status = status_line
+                .split_whitespace()
+                .nth(1)
+                .and_then(|c| c.parse::<u16>().ok())
+                .unwrap_or(0);
+            let mut chunked = false;
+            loop {
+                let mut hdr = String::new();
                 let n = reader
-                    .read_line(&mut line_buf)
+                    .read_line(&mut hdr)
                     .await
-                    .map_err(|e| format!("stream error: {e}"))?;
-                if n == 0 {
+                    .map_err(|e| format!("header error: {e}"))?;
+                if n == 0 || hdr == "\r\n" || hdr == "\n" {
                     break;
                 }
-                line_buf.clone()
-            };
-            pending.push_str(&chunk);
-            while let Some(nl) = pending.find('\n') {
-                let raw_line = pending[..nl].trim_end_matches('\r').to_owned();
-                pending.drain(..=nl);
+                let lower = hdr.to_ascii_lowercase();
+                if lower.starts_with("transfer-encoding:") && lower.contains("chunked") {
+                    chunked = true;
+                }
+            }
+            if status == 401 {
+                return Err("unauthorized: invalid or missing API key".to_owned());
+            }
+            if status != 200 {
+                return Err(format!("stream returned HTTP {status}"));
+            }
+            Ok((reader, chunked))
+        })
+        .await
+        .map_err(|_| "SSE connect/header timed out".to_owned())??;
+
+        let chunked = reader.1;
+        let reader = &mut reader.0;
+        let mut event_name = String::new();
+        let mut data_buf = String::new();
+        let mut has_data = false;
+        let mut raw_line_buf = Vec::with_capacity(512);
+        let mut pending: Vec<u8> = Vec::new();
+
+        loop {
+            let chunk: Vec<u8> = tokio::time::timeout(idle_timeout, async {
+                if chunked {
+                    read_http_chunk(reader).await
+                } else {
+                    raw_line_buf.clear();
+                    let n = reader
+                        .read_until(b'\n', &mut raw_line_buf)
+                        .await
+                        .map_err(|e| format!("stream error: {e}"))?;
+                    if n == 0 {
+                        Ok(None)
+                    } else {
+                        Ok(Some(raw_line_buf.clone()))
+                    }
+                }
+            })
+            .await
+            .map_err(|_| format!("stream idle timeout after {} s", idle_timeout.as_secs()))??
+            .unwrap_or_default();
+
+            if chunk.is_empty() {
+                break;
+            }
+            pending.extend_from_slice(&chunk);
+            while let Some(nl) = pending.iter().position(|&b| b == b'\n') {
+                let mut line_bytes = pending.drain(..=nl).collect::<Vec<u8>>();
+                if line_bytes.last() == Some(&b'\n') {
+                    line_bytes.pop();
+                }
+                if line_bytes.last() == Some(&b'\r') {
+                    line_bytes.pop();
+                }
+                let raw_line = String::from_utf8_lossy(&line_bytes);
                 if raw_line.is_empty() {
-                    if !data_buf.is_empty() {
+                    if has_data {
                         let ev = if event_name.is_empty() {
                             "message".to_owned()
                         } else {
                             std::mem::take(&mut event_name)
                         };
                         let data = std::mem::take(&mut data_buf);
-                        if !on_event(ev, data) {
+                        has_data = false;
+                        if !on_event(ev, data).await {
                             return Ok(());
                         }
                     } else {
@@ -359,9 +410,10 @@ impl UplinkClient {
                 } else if let Some(ev) = raw_line.strip_prefix("event:") {
                     event_name = ev.trim().to_owned();
                 } else if let Some(d) = raw_line.strip_prefix("data:") {
-                    if !data_buf.is_empty() {
+                    if has_data {
                         data_buf.push('\n');
                     }
+                    has_data = true;
                     data_buf.push_str(d.strip_prefix(' ').unwrap_or(d));
                 }
             }
@@ -370,7 +422,7 @@ impl UplinkClient {
     }
 }
 
-async fn read_http_chunk(reader: &mut BufReader<ClientStream>) -> Result<Option<String>, String> {
+async fn read_http_chunk(reader: &mut BufReader<ClientStream>) -> Result<Option<Vec<u8>>, String> {
     let mut size_line = String::new();
     let n = reader
         .read_line(&mut size_line)
@@ -384,6 +436,9 @@ async fn read_http_chunk(reader: &mut BufReader<ClientStream>) -> Result<Option<
     if size == 0 {
         return Ok(None);
     }
+    if size > 16 * 1024 * 1024 {
+        return Err(format!("chunk too large ({size} bytes)"));
+    }
     let mut buf = vec![0u8; size];
     reader
         .read_exact(&mut buf)
@@ -391,7 +446,7 @@ async fn read_http_chunk(reader: &mut BufReader<ClientStream>) -> Result<Option<
         .map_err(|e| format!("chunk read error: {e}"))?;
     let mut crlf = [0u8; 2];
     let _ = reader.read_exact(&mut crlf).await;
-    Ok(Some(String::from_utf8_lossy(&buf).into_owned()))
+    Ok(Some(buf))
 }
 
 fn decode_chunked(mut data: &[u8]) -> Option<Vec<u8>> {

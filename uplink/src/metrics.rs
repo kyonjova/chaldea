@@ -13,12 +13,12 @@ use std::time::{Duration, Instant};
 
 use serde::Serialize;
 use serde_json::{Value, json};
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
+use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::sync::broadcast;
 
 use crate::comfy::ComfyState;
 use crate::config::OrbitBackend;
-use crate::flare::{Counters, Flare, Sample, SampleGroup, last_line};
+use crate::flare::{Counters, Flare, Sample, SampleGroup};
 use crate::nvml::{GpuProcess, NvmlGpuExtra, NvmlReader};
 use crate::prom::FlareDetail;
 use crate::services::ServiceStatus;
@@ -437,6 +437,7 @@ impl Inner {
                 .any(|node| node.name == name && node.reachable)
         };
         let mut stopped_serving: Vec<(String, String, Option<String>)> = Vec::new();
+        let mut stopped_names: Vec<String> = Vec::new();
         for (name, history) in &mut self.groups {
             if !running.contains_key(name.as_str())
                 && history.ranks.iter().all(|rank| answered(&rank.node))
@@ -448,11 +449,17 @@ impl Inner {
                         history.model.clone(),
                     ));
                 }
+                if history.running {
+                    stopped_names.push(name.clone());
+                }
                 history.running = false;
                 history.serving = false;
                 history.ranks.clear();
                 history.detail = None;
             }
+        }
+        for name in &stopped_names {
+            self.url_hints.remove(name);
         }
         let complete = sample.nodes.iter().all(|node| node.reachable);
         for (name, (any, mut ranks, rank_zero)) in running {
@@ -460,6 +467,11 @@ impl Inner {
                 .groups
                 .entry(name.to_owned())
                 .or_insert_with(|| GroupHistory::new(&any.id));
+            let prev_rank0_node = history
+                .ranks
+                .iter()
+                .find(|r| r.rank == 0)
+                .map(|r| r.node.clone());
             if history.launch != any.id {
                 // A new launch: its counters start from zero and its peaks are its own.
                 history.launch.clone_from(&any.id);
@@ -469,16 +481,23 @@ impl Inner {
             }
             ranks.sort_by_key(|rank| rank.rank);
             history.running = true;
-            history.model.clone_from(&any.model);
-            history.uptime_seconds = any.uptime_seconds;
-            if complete || ranks.len() >= history.ranks.len() {
-                history.ranks = ranks;
-            }
-            if let Some(rank_zero) = rank_zero {
-                history.serving = rank_zero.metrics.is_some();
-                if let (Some(at), Some(counters)) = (rank_zero.metrics_at, rank_zero.metrics) {
+            if let Some(rz) = rank_zero {
+                history.model = rz.model.clone().or_else(|| any.model.clone());
+                history.uptime_seconds = rz.uptime_seconds;
+                history.serving = rz.metrics.is_some();
+                if let (Some(at), Some(counters)) = (rz.metrics_at, rz.metrics) {
                     history.sample(at, counters);
                 }
+            } else {
+                history.model = any.model.clone().or(history.model.clone());
+                history.uptime_seconds = any.uptime_seconds;
+                if complete || prev_rank0_node.as_deref().is_some_and(answered) {
+                    history.serving = false;
+                    history.detail = None;
+                }
+            }
+            if complete || ranks.len() >= history.ranks.len() {
+                history.ranks = ranks;
             }
         }
 
@@ -561,7 +580,10 @@ impl Inner {
             if node.gpus.is_empty() {
                 continue;
             }
-            let unified = node.gpus.iter().all(|gpu| gpu.revision == "gb10");
+            let unified = node.gpus.iter().all(|gpu| {
+                gpu.integrated
+                    .unwrap_or(matches!(gpu.revision.as_str(), "gb10" | "gb10b" | "ga10b"))
+            });
             history.memory_kind = if unified { "unified" } else { "device" };
             let (memory_total, memory_free) = if unified {
                 // Every GPU of the node reports the same host memory.
@@ -668,13 +690,16 @@ impl Store {
     }
 
     fn ingest_with_source(&self, sample: &Sample, from_stream: bool) {
+        let has_listeners = self.ticks.receiver_count() > 0;
         let (live, exits) = {
             let mut inner = self.inner.lock().unwrap();
             let exits = inner.ingest(sample, from_stream);
-            (inner.live(), exits)
+            let live = has_listeners.then(|| inner.live().to_string());
+            (live, exits)
         };
-        // Nobody listening is not an error.
-        let _ = self.ticks.send(Arc::new(live.to_string()));
+        if let Some(text) = live {
+            let _ = self.ticks.send(Arc::new(text));
+        }
         for ev in exits {
             let _ = self.exits.send(ev);
         }
@@ -856,11 +881,23 @@ async fn watch_once(flare: &Flare, store: &Store) -> (u64, String) {
         }
     };
     let stdout = child.stdout.take().expect("piped stdout");
-    let mut stderr = child.stderr.take().expect("piped stderr");
+    let stderr = child.stderr.take().expect("piped stderr");
     let errors = tokio::spawn(async move {
-        let mut bytes = Vec::new();
-        let _ = stderr.read_to_end(&mut bytes).await;
-        bytes
+        let mut last = String::new();
+        let mut reader = BufReader::new(stderr);
+        let mut buf = Vec::new();
+        while let Ok(n) = reader.read_until(b'\n', &mut buf).await {
+            if n == 0 {
+                break;
+            }
+            let s = String::from_utf8_lossy(&buf);
+            let t = s.trim();
+            if !t.is_empty() {
+                last = t.to_owned();
+            }
+            buf.clear();
+        }
+        last
     });
     let mut lines = BufReader::new(stdout).lines();
     let mut delivered = 0u64;
@@ -885,10 +922,7 @@ async fn watch_once(flare: &Flare, store: &Store) -> (u64, String) {
     }
     let errors = errors.await.unwrap_or_default();
     let status = status.map_or_else(|error| error.to_string(), |status| status.to_string());
-    (
-        delivered,
-        format!("ended ({status}): {}", last_line(&errors)),
-    )
+    (delivered, format!("ended ({status}): {errors}"))
 }
 
 /// Sample local host (`/proc`, `/sys/class/hwmon`) and NVML GPU telemetry once per second on

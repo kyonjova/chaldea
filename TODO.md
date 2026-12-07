@@ -1,7 +1,7 @@
 # Chaldea TODO
 
 Design and the reasons behind it: [docs/design.md](docs/design.md). Uplink
-usage: [uplink/README.md](uplink/README.md). Updated 2026-12-03.
+usage: [uplink/README.md](uplink/README.md). Updated 2026-12-07.
 
 ## State
 
@@ -14,7 +14,7 @@ status/cancellation, ComfyUI/full-stack control, `astrolabe` benchmarks, and a
 launch's log stream. `chaldea top` provides a Corona-inspired multi-node
 terminal cockpit over Uplink with interactive model switching, benchmarks,
 cancellation, and live log streaming.
-73 tests pass on the development machine, the control ones
+75 tests pass on the development machine, the control ones
 against a fake cluster (`uplink/tests/fake-flare` with `FAKE_FLARE_STATE`)
 whose messages and exit statuses follow the captures. The read-only side has
 run on `spark-0`, and under load its rates equalled rates recomputed from
@@ -276,8 +276,8 @@ start/stop script.
 - [ ] *(Low priority)* Allowlisted Ignition job runner with live SSE logs to
       compile/quantize FLARE cores directly from `/mnt/models` checkpoints +
       recipes (closing the loop between Phase 1 recipes and Phase 2 cores).
-- [ ] **Multi-model, multi-ComfyUI, and multi-AI-service topologies (investigate & design):**
-      Support running multiple independent models and auxiliary AI services
+- [x] **Multi-model, multi-ComfyUI, and multi-AI-service topologies (Uplink complete):**
+      Supports running multiple independent models and auxiliary AI services
       across arbitrary subsets of Spark nodes (e.g., on 2 nodes: 1 model on
       `spark-0` + 1 model on `spark-1` + 2 ComfyUI instances; on 4 nodes:
       `TP2 + TP2` running the same or different models; or 4+ independent
@@ -286,10 +286,12 @@ start/stop script.
         Physical `ring` / `chain` / `switched` placement solver (`GET /api/cluster/placements?tp=N`
         and core-inspect report integration) auto-selecting direct / `--roce-chain`
         (e.g. TP3 contiguous arcs on a 4-Spark ring) / `--roce-ring` (full ring),
-        rejecting diagonal non-adjacent pairs, auto-prefixing `<rank0>:` for shared
-        `/mnt/models` mounts, full multi-group peer rank-0 URL & `orbit.toml` IP
-        resolution in `prom.rs`, targetable `"group"` on `POST /api/benchmark`, and
-        `Tab`/`[`/`]` multi-group switching + overlap-aware `[m]` modal in `chaldea top`.
+        rejecting diagonal non-adjacent pairs, two-tier cold NFS vs local NVMe
+        storage (`models_dir` vs `cores_dir` + `POST /api/cores/push` + opt-in
+        `read_in_place` `<rank0>:` prefixing), full multi-group peer rank-0 URL &
+        `orbit.toml` IP resolution in `prom.rs`, targetable `"group"` on
+        `POST /api/benchmark`, and `Tab`/`[`/`]` multi-group switching +
+        overlap-aware `[m]` modal in `chaldea top`.
       - [x] **Generalized multi-node service registry (`services.rs`, `[[service]]` + `services.json`):**
         Supports `docker`, `systemd`, `command`, and `monitor` drivers across any
         Spark node (local or SSH), `kind = "comfy"` (busy-queue aware) and
@@ -297,7 +299,8 @@ start/stop script.
         `GET/POST/DELETE /api/services*`, `POST /api/services/{id}/{start,stop}`,
         `GET /api/services/{id}/logs` SSE, `chaldea service list|add|rm` CLI,
         node-scoped KV-cache overlap warnings, backwards-compatible `[comfy]`
-        shorthand, and starter compose templates under `uplink/examples/services/`.
-      - **Replicated `TP2 + TP2` serving:** Investigate optional health/routing
-        integration when two independent TP2 launches serve the same model
-        across a 4-node Spark cluster.
+        shorthand, packaged `uplink/examples/comfyui/` + multi-node `chaldea init`
+        installer, and starter compose templates under `uplink/examples/services/`.
+      - [ ] **Replicated `TP2 + TP2` serving (future):** Investigate optional
+        health/routing integration when two independent TP2 launches serve the
+        same model across a 4-node Spark cluster.

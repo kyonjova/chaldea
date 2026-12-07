@@ -43,10 +43,26 @@ const RECORD_PLAINTEXT: usize = RECORD_LIMIT - TAG_LEN;
 const HEADER_LEN: usize = 9;
 const FRAME_OK: u8 = 1;
 const FRAME_ERROR: u8 = 2;
+const FRAME_HELLO: u8 = 3;
 const FRAME_STATUS: u8 = 12;
 const FRAME_METRICS: u8 = 18;
 const IO_TIMEOUT: Duration = Duration::from_secs(4);
 const MAX_FRAME_BYTES: usize = 4 * 1024 * 1024;
+
+#[derive(serde::Serialize, Deserialize)]
+struct OrbitHello {
+    version: u32,
+    kind: String,
+    name: String,
+    public_key: String,
+    controllers_revision: u64,
+    #[serde(default)]
+    free_bytes: u64,
+    #[serde(default)]
+    download_progress: bool,
+    #[serde(default)]
+    roce_hairpin: bool,
+}
 
 #[derive(Clone, Debug)]
 pub struct OrbitWire {
@@ -98,7 +114,7 @@ struct AgentStatusReply {
     free_bytes: Option<u64>,
     #[serde(default)]
     groups: Vec<Run>,
-    #[serde(default)]
+    #[serde(default, alias = "packages")]
     cores: Vec<CoreEntry>,
 }
 
@@ -262,7 +278,12 @@ impl OrbitWire {
                 .collect();
             handles
                 .into_iter()
-                .map(|h| h.join().expect("orbit status thread"))
+                .zip(loaded.nodes.iter())
+                .map(|(h, node)| {
+                    h.join().unwrap_or_else(|_| {
+                        (node.clone(), Err("orbit status worker panicked".to_owned()))
+                    })
+                })
                 .collect()
         });
         Ok((loaded, results))
@@ -313,10 +334,14 @@ impl OrbitWire {
                 } else {
                     "stopped"
                 };
-                let rank0_name = spec
-                    .nodes
-                    .first()
-                    .map(String::as_str)
+                let running_rank0 = nodes.iter().find_map(|n| {
+                    n.groups
+                        .iter()
+                        .any(|r| r.running && r.name == spec.name && r.rank == 0)
+                        .then_some(n.name.as_str())
+                });
+                let rank0_name = running_rank0
+                    .or_else(|| spec.nodes.first().map(String::as_str))
                     .or_else(|| loaded.nodes.first().map(|n| n.name.as_str()));
                 let port = extract_port(&spec.rank_zero).unwrap_or(8000);
                 let url = rank0_name.map(|h| format!("http://{h}:{port}"));
@@ -324,7 +349,8 @@ impl OrbitWire {
                     name: spec.name.clone(),
                     core: spec.core.clone(),
                     state: state.to_owned(),
-                    model: extract_served_model_name(&spec.serving),
+                    model: extract_served_model_name(&spec.rank_zero)
+                        .or_else(|| extract_served_model_name(&spec.serving)),
                     url,
                     nodes: spec.nodes.clone(),
                 }
@@ -406,7 +432,21 @@ fn poll_metrics_persistent(
             .collect();
         handles
             .into_iter()
-            .map(|h| h.join().expect("orbit metrics thread"))
+            .zip(loaded.nodes.iter())
+            .map(|(h, node)| {
+                h.join().unwrap_or_else(|_| {
+                    (
+                        SampleNode {
+                            name: node.name.clone(),
+                            reachable: false,
+                            error: Some("orbit metrics worker panicked".to_owned()),
+                            gpus: Vec::new(),
+                            groups: Vec::new(),
+                        },
+                        None,
+                    )
+                })
+            })
             .collect()
     });
 
@@ -532,7 +572,11 @@ fn select_cluster(
 fn group_model_map(groups: &[OrbitGroupSpec]) -> BTreeMap<String, String> {
     groups
         .iter()
-        .filter_map(|g| extract_served_model_name(&g.serving).map(|m| (g.name.clone(), m)))
+        .filter_map(|g| {
+            extract_served_model_name(&g.rank_zero)
+                .or_else(|| extract_served_model_name(&g.serving))
+                .map(|m| (g.name.clone(), m))
+        })
         .collect()
 }
 
@@ -554,19 +598,19 @@ fn extract_served_model_name(args: &[String]) -> Option<String> {
 }
 
 fn extract_port(args: &[String]) -> Option<u16> {
+    let mut found = None;
     for (i, arg) in args.iter().enumerate() {
         if arg == "--port"
             && let Some(p) = args.get(i + 1).and_then(|v| v.parse::<u16>().ok())
         {
-            return Some(p);
-        }
-        if let Some(rest) = arg.strip_prefix("--port=")
+            found = Some(p);
+        } else if let Some(rest) = arg.strip_prefix("--port=")
             && let Ok(p) = rest.parse::<u16>()
         {
-            return Some(p);
+            found = Some(p);
         }
     }
-    None
+    found
 }
 
 fn query_node_json<T: serde::de::DeserializeOwned>(
@@ -589,7 +633,16 @@ fn connect_any_version(
     for &version in versions {
         match OrbitSession::connect(&node.address, seed, &expected_pk, version) {
             Ok(sess) => return Ok(sess),
-            Err(err) => last_err = err,
+            Err(err) => {
+                // Do not retry older protocol versions on DNS/TCP-reachability failure; retrying
+                // doubles the connect timeout and can push healthy nodes past the 10s stale mark.
+                let network_unreachable =
+                    err.starts_with("cannot resolve ") || err.starts_with("cannot reach ");
+                last_err = err;
+                if network_unreachable {
+                    break;
+                }
+            }
         }
     }
     Err(last_err)
@@ -750,11 +803,57 @@ impl OrbitSession {
         let record3 = send.seal(&proof3)?;
         write_record(&mut stream, &record3)?;
 
-        Ok(Self {
+        let mut sess = Self {
             stream,
             send,
             receive,
-        })
+        };
+
+        // Mandatory Orbit HELLO exchange immediately after the encrypted handshake.
+        let my_hello = OrbitHello {
+            version: protocol_version,
+            kind: "controller".to_owned(),
+            name: crate::sys::hostname_short(),
+            public_key: hex_lower(my_pk),
+            controllers_revision: 0,
+            free_bytes: 0,
+            download_progress: true,
+            roce_hairpin: true,
+        };
+        let hello_bytes =
+            serde_json::to_vec(&my_hello).map_err(|e| format!("cannot encode HELLO: {e}"))?;
+        sess.write_frame(FRAME_HELLO, &hello_bytes)?;
+        let (hello_tag, hello_body) = sess.read_frame()?;
+        if hello_tag == FRAME_ERROR {
+            return Err(format!(
+                "orbit agent rejected HELLO: {}",
+                String::from_utf8_lossy(&hello_body)
+            ));
+        }
+        if hello_tag != FRAME_HELLO {
+            return Err(format!(
+                "unexpected orbit HELLO reply tag {hello_tag} (expected {FRAME_HELLO})"
+            ));
+        }
+        let peer_hello: OrbitHello = serde_json::from_slice(&hello_body)
+            .map_err(|e| format!("invalid orbit HELLO reply: {e}"))?;
+        if peer_hello.version != protocol_version {
+            return Err(format!(
+                "orbit HELLO version mismatch: got {}, expected {protocol_version}",
+                peer_hello.version
+            ));
+        }
+        if peer_hello.kind != "node" {
+            return Err(format!("unexpected orbit peer kind '{}'", peer_hello.kind));
+        }
+        if !peer_hello
+            .public_key
+            .eq_ignore_ascii_case(&hex_lower(expected_node_pk))
+        {
+            return Err("orbit HELLO public key mismatch".to_owned());
+        }
+
+        Ok(sess)
     }
 
     fn request_json<T: serde::de::DeserializeOwned>(&mut self, tag: u8) -> Result<T, String> {
@@ -836,9 +935,18 @@ fn sha256_parts(parts: &[&[u8]]) -> [u8; 32] {
     ctx.finish().as_ref().try_into().unwrap()
 }
 
+fn hex_lower(bytes: &[u8]) -> String {
+    let mut s = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        use std::fmt::Write as _;
+        let _ = write!(&mut s, "{b:02x}");
+    }
+    s
+}
+
 fn unhex32(text: &str) -> Result<[u8; 32], String> {
-    if text.len() != 64 {
-        return Err(format!("expected 64 hex chars, got {}", text.len()));
+    if text.len() != 64 || !text.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(format!("expected 64 ASCII hex chars, got len {}", text.len()));
     }
     let mut out = [0u8; 32];
     for i in 0..32 {
@@ -927,12 +1035,33 @@ mod tests {
                     .verify(&c_auth, &proof3[32..])
                     .unwrap();
 
-                // Serve frames on this session until client closes.
+                // Enforce mandatory HELLO exchange (matching real HyperFlare agents), then serve frames.
                 let mut sess = OrbitSession {
                     stream,
                     send,
                     receive: recv,
                 };
+                let Ok((hello_tag, hello_body)) = sess.read_frame() else {
+                    continue;
+                };
+                assert_eq!(hello_tag, FRAME_HELLO, "client must send HELLO first");
+                let client_hello: OrbitHello = serde_json::from_slice(&hello_body).unwrap();
+                assert_eq!(client_hello.version, expected_version);
+                assert_eq!(client_hello.kind, "controller");
+                let agent_hello = OrbitHello {
+                    version: expected_version,
+                    kind: "node".to_owned(),
+                    name: "spark-0".to_owned(),
+                    public_key: hex_bytes(npk),
+                    controllers_revision: 1,
+                    free_bytes: 1_000_000,
+                    download_progress: true,
+                    roce_hairpin: true,
+                };
+                let _ = sess.write_frame(
+                    FRAME_HELLO,
+                    &serde_json::to_vec(&agent_hello).unwrap(),
+                );
                 while let Ok((tag, _)) = sess.read_frame() {
                     let reply = match tag {
                         FRAME_STATUS => serde_json::json!({

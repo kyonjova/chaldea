@@ -6,7 +6,7 @@
 
 use std::fs;
 use std::io::Write;
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
@@ -31,10 +31,18 @@ struct Stored {
     key: Vec<Entry>,
 }
 
+/// Stat fingerprint used to detect edits/replacements of `keys.toml` even within one filesystem
+/// timestamp tick: `(mtime, inode, byte_len)`.
+pub type FileStamp = (Option<SystemTime>, u64, u64);
+
+pub fn stamp_of(meta: &fs::Metadata) -> FileStamp {
+    (meta.modified().ok(), meta.ino(), meta.len())
+}
+
 /// The key file and the entries last read from it.
 pub struct Keys {
     path: PathBuf,
-    modified: Option<SystemTime>,
+    stamp: Option<FileStamp>,
     entries: Vec<Entry>,
 }
 
@@ -53,21 +61,26 @@ pub fn generate() -> Result<String, Failure> {
     Ok(format!("{PREFIX}{}", hex(&bytes)))
 }
 
-/// Compare without stopping at the first differing byte.
+/// Constant-time comparison using `black_box` over every byte so the compiler cannot turn it into
+/// a short-circuiting branch.
 fn same(left: &str, right: &str) -> bool {
-    left.len() == right.len()
-        && left
-            .bytes()
-            .zip(right.bytes())
-            .fold(0u8, |difference, (a, b)| difference | (a ^ b))
-            == 0
+    let a = left.as_bytes();
+    let b = right.as_bytes();
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= std::hint::black_box(x ^ y);
+    }
+    std::hint::black_box(diff) == 0
 }
 
 impl Keys {
     pub fn open(directory: &Path) -> Result<Self, Failure> {
         let mut keys = Self {
             path: directory.join("keys.toml"),
-            modified: None,
+            stamp: None,
             entries: Vec::new(),
         };
         keys.reload()?;
@@ -82,27 +95,34 @@ impl Keys {
         &self.entries
     }
 
-    pub fn modified(&self) -> Option<SystemTime> {
-        self.modified
+    pub fn stamp(&self) -> Option<FileStamp> {
+        self.stamp
     }
 
     #[cfg(test)]
     pub fn clear_modified(&mut self) {
-        self.modified = None;
+        self.stamp = None;
     }
 
-    /// Replace entries from already-read file contents. Parse errors keep the previous entries.
-    pub fn apply_text(&mut self, text: Option<&str>, modified: Option<SystemTime>) {
+    /// Replace entries from already-read file contents. Parse errors keep the previous entries
+    /// and leave `stamp` unchanged so a transient half-write is retried on the next request.
+    pub fn apply_text(&mut self, text: Option<&str>, stamp: Option<FileStamp>) {
         match text {
-            Some(text) => {
-                if let Ok(stored) = toml::from_str::<Stored>(text) {
+            Some(text) => match toml::from_str::<Stored>(text) {
+                Ok(stored) => {
                     self.entries = stored.key;
+                    self.stamp = stamp;
                 }
-                self.modified = modified;
-            }
+                Err(error) => {
+                    eprintln!(
+                        "uplink: ignoring malformed {} (keeping previous keys): {error}",
+                        self.path.display()
+                    );
+                }
+            },
             None => {
                 self.entries.clear();
-                self.modified = None;
+                self.stamp = None;
             }
         }
     }
@@ -113,11 +133,11 @@ impl Keys {
                 let stored: Stored = toml::from_str(&text)
                     .map_err(|error| format!("{}: {error}", self.path.display()))?;
                 self.entries = stored.key;
-                self.modified = fs::metadata(&self.path).and_then(|m| m.modified()).ok();
+                self.stamp = fs::metadata(&self.path).ok().map(|m| stamp_of(&m));
             }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 self.entries.clear();
-                self.modified = None;
+                self.stamp = None;
             }
             Err(error) => return Err(format!("{}: {error}", self.path.display()).into()),
         }
@@ -131,17 +151,28 @@ impl Keys {
         let text = toml::to_string(&Stored {
             key: self.entries.clone(),
         })?;
-        let temporary = self.path.with_extension("toml.tmp");
+        let mut nonce = [0u8; 8];
+        getrandom::fill(&mut nonce)
+            .map_err(|error| format!("cannot read random bytes: {error}"))?;
+        let temporary = self.path.with_extension(format!(
+            "toml.{}.{}.tmp",
+            std::process::id(),
+            hex(&nonce)
+        ));
         let mut file = fs::OpenOptions::new()
             .write(true)
-            .create(true)
-            .truncate(true)
+            .create_new(true)
             .mode(0o600)
             .open(&temporary)?;
-        file.write_all(text.as_bytes())?;
-        file.sync_all()?;
-        fs::rename(&temporary, &self.path)?;
-        self.modified = fs::metadata(&self.path).and_then(|m| m.modified()).ok();
+        if let Err(error) = file
+            .write_all(text.as_bytes())
+            .and_then(|()| file.sync_all())
+            .and_then(|()| fs::rename(&temporary, &self.path))
+        {
+            let _ = fs::remove_file(&temporary);
+            return Err(error.into());
+        }
+        self.stamp = fs::metadata(&self.path).ok().map(|m| stamp_of(&m));
         Ok(())
     }
 

@@ -71,16 +71,20 @@ fn decode_chunked(mut data: &[u8]) -> Option<Vec<u8>> {
 }
 
 async fn http_get_json(url: &str, path: &str) -> Option<Value> {
+    if !url.starts_with("http://") {
+        return None;
+    }
     let (host, port) = parse_http_url(url)?;
     tokio::time::timeout(PROBE_TIMEOUT, async {
         let mut stream = TcpStream::connect((host.as_str(), port)).await.ok()?;
+        let host_hdr = crate::prom::format_host_header(&host, port);
         let req = format!(
-            "GET {path} HTTP/1.1\r\nHost: {host}:{port}\r\nAccept: application/json\r\nConnection: close\r\n\r\n"
+            "GET {path} HTTP/1.1\r\nHost: {host_hdr}\r\nAccept: application/json\r\nConnection: close\r\n\r\n"
         );
         stream.write_all(req.as_bytes()).await.ok()?;
 
         let mut raw = Vec::with_capacity(4096);
-        stream.read_to_end(&mut raw).await.ok()?;
+        stream.take(1024 * 1024).read_to_end(&mut raw).await.ok()?;
         let split = raw.windows(4).position(|w| w == b"\r\n\r\n")?;
         let header_str = std::str::from_utf8(&raw[..split]).ok()?;
         let code = header_str.lines().next()?.split_whitespace().nth(1)?;
@@ -111,7 +115,13 @@ fn pid_alive(pid_file: &Path) -> bool {
     let Ok(pid) = text.trim().parse::<u32>() else {
         return false;
     };
-    pid > 0 && Path::new(&format!("/proc/{pid}")).exists()
+    if pid == 0 {
+        return false;
+    }
+    match std::fs::read(format!("/proc/{pid}/cmdline")) {
+        Ok(cmdline) => !cmdline.is_empty(),
+        Err(_) => false,
+    }
 }
 
 /// Probe ComfyUI once (`/system_stats`, `/queue`, and optional `pid_file`).

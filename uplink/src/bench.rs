@@ -506,7 +506,15 @@ pub enum BenchmarkEvent {
 
 pub fn benchmark_event_to_json(ev: &BenchmarkEvent) -> (&'static str, Value) {
     match ev {
-        BenchmarkEvent::State(run) => ("state", json!(run)),
+        BenchmarkEvent::State(run) => {
+            // Keep SSE state broadcasts lean: omit multi-MiB raw `report` blob (clients can read
+            // `parsed` + `discord_card` immediately or fetch full `report` via `GET /api/benchmark`).
+            let mut v = json!(run);
+            if let Some(obj) = v.as_object_mut() {
+                obj.insert("report".into(), Value::Null);
+            }
+            ("state", v)
+        }
         BenchmarkEvent::Line { id, line } => ("line", json!({ "id": id, "line": line })),
     }
 }
@@ -881,6 +889,10 @@ pub fn parse_astrolabe_report(report: &Value) -> ParsedBenchmarkResults {
     }
 
     // 3. Decode suite
+    let sustained_mode = report
+        .pointer("/provenance/config/agg_mode")
+        .and_then(Value::as_str)
+        .is_some_and(|m| m.eq_ignore_ascii_case("sustained"));
     if let Some(decode) = report.get("decode").filter(|v| v.is_object()) {
         let cells = decode
             .get("cells")
@@ -888,14 +900,22 @@ pub fn parse_astrolabe_report(report: &Value) -> ParsedBenchmarkResults {
             .map(Vec::as_slice)
             .unwrap_or(&[]);
         let cells_count = cells.len();
+        let pick_agg = |c: &Value| -> Option<f64> {
+            if sustained_mode {
+                c.get("sustained_agg_tok_s")
+                    .and_then(Value::as_f64)
+                    .or_else(|| c.get("aggregate_tok_s").and_then(Value::as_f64))
+            } else {
+                c.get("overlap_agg_tok_s")
+                    .and_then(Value::as_f64)
+                    .or_else(|| c.get("sustained_agg_tok_s").and_then(Value::as_f64))
+                    .or_else(|| c.get("aggregate_tok_s").and_then(Value::as_f64))
+            }
+        };
         let c1_tok_s = cells
             .iter()
             .filter(|c| c.get("concurrency").and_then(Value::as_u64) == Some(1))
-            .filter_map(|c| {
-                c.get("overlap_agg_tok_s")
-                    .and_then(Value::as_f64)
-                    .or_else(|| c.get("aggregate_tok_s").and_then(Value::as_f64))
-            })
+            .filter_map(pick_agg)
             .fold(None::<f64>, |acc, v| Some(acc.map_or(v, |a| a.max(v))));
         let mut peak_agg_tok_s = None::<f64>;
         let mut peak_concurrency = None::<usize>;
@@ -905,10 +925,7 @@ pub fn parse_astrolabe_report(report: &Value) -> ParsedBenchmarkResults {
         let mut tps_sum = 0.0f64;
         let mut tps_n = 0usize;
         for c in cells {
-            let agg = c
-                .get("overlap_agg_tok_s")
-                .and_then(Value::as_f64)
-                .or_else(|| c.get("aggregate_tok_s").and_then(Value::as_f64));
+            let agg = pick_agg(c);
             if let Some(v) = agg
                 && peak_agg_tok_s.is_none_or(|cur| v > cur)
             {
@@ -1433,6 +1450,11 @@ pub async fn start(
     }
 
     let (run, cancel_rx) = {
+        if app.control.running().is_some() {
+            return Err(BenchError::Conflict(
+                "a cluster operation is currently running; wait for it to finish".into(),
+            ));
+        }
         let mut state = app.bench.state.lock().unwrap();
         if state.current.as_ref().is_some_and(|r| r.state == "running") {
             return Err(BenchError::Conflict("a benchmark is already running".into()));
@@ -1480,11 +1502,13 @@ async fn execute(app: Arc<App>, run: BenchmarkRun, mut cancel: watch::Receiver<O
     let report_dir = app.state_directory.join("benchmarks");
     let _ = tokio::fs::create_dir_all(&report_dir).await;
     let report_path: PathBuf = report_dir.join(format!("bench-{}-{id}.json", run.started_at));
-    prune_benchmark_reports(
-        &report_dir,
-        app.config.retention.benchmark_keep_files,
-        app.config.retention.benchmark_retention_days,
-    );
+    let prune_dir = report_dir.clone();
+    let keep_files = app.config.retention.benchmark_keep_files;
+    let retention_days = app.config.retention.benchmark_retention_days;
+    let _ = tokio::task::spawn_blocking(move || {
+        prune_benchmark_reports(&prune_dir, keep_files, retention_days);
+    })
+    .await;
 
     let mut args = vec![
         "run".to_owned(),

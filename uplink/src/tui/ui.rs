@@ -33,7 +33,7 @@ pub fn push_bg(out: &mut String, rgb: Rgb) {
     let _ = write!(out, "\x1b[48;2;{};{};{}m", rgb.0, rgb.1, rgb.2);
 }
 
-/// Column width of an ANSI-styled string, stripping CSI SGR sequences.
+/// Column width of an ANSI-styled string, stripping CSI sequences (`\x1b[...<0x40..=0x7E>`).
 pub fn visible_len(s: &str) -> usize {
     let bytes = s.as_bytes();
     let mut i = 0;
@@ -41,7 +41,7 @@ pub fn visible_len(s: &str) -> usize {
     while i < bytes.len() {
         if bytes[i] == 0x1b && i + 1 < bytes.len() && bytes[i + 1] == b'[' {
             i += 2;
-            while i < bytes.len() && bytes[i] != b'm' {
+            while i < bytes.len() && !(0x40..=0x7E).contains(&bytes[i]) {
                 i += 1;
             }
             if i < bytes.len() {
@@ -99,7 +99,7 @@ pub fn pad_ansi(text: &str, width: usize) -> String {
         if bytes[i] == 0x1b && i + 1 < bytes.len() && bytes[i + 1] == b'[' {
             let start = i;
             i += 2;
-            while i < bytes.len() && bytes[i] != b'm' {
+            while i < bytes.len() && !(0x40..=0x7E).contains(&bytes[i]) {
                 i += 1;
             }
             if i < bytes.len() {
@@ -127,20 +127,76 @@ pub fn pad_ansi(text: &str, width: usize) -> String {
     out
 }
 
+/// Sanitize untrusted plain text (stripping ANSI escape sequences and replacing tabs/control
+/// chars) and clip to at most `max_w` display columns.
 pub fn clip_plain(text: &str, max_w: usize) -> String {
     if max_w == 0 {
         return String::new();
     }
-    let count = text.chars().count();
-    if count <= max_w {
-        return text.to_owned();
+    let mut clean = String::with_capacity(text.len());
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == 0x1b {
+            if i + 1 < bytes.len() && bytes[i + 1] == b'[' {
+                i += 2;
+                while i < bytes.len() && !(0x40..=0x7E).contains(&bytes[i]) {
+                    i += 1;
+                }
+                if i < bytes.len() {
+                    i += 1;
+                }
+                continue;
+            } else if i + 1 < bytes.len() && bytes[i + 1] == b']' {
+                i += 2;
+                while i < bytes.len() {
+                    if bytes[i] == 0x07 {
+                        i += 1;
+                        break;
+                    }
+                    if bytes[i] == 0x1b && i + 1 < bytes.len() && bytes[i + 1] == b'\\' {
+                        i += 2;
+                        break;
+                    }
+                    i += 1;
+                }
+                continue;
+            } else {
+                i += 1;
+                continue;
+            }
+        }
+        if let Some(ch) = text[i..].chars().next() {
+            match ch {
+                '\t' => clean.push(' '),
+                '\r' | '\n' => {}
+                c if c.is_control() => {}
+                c => clean.push(c),
+            }
+            i += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    let total_w: usize = clean.chars().map(char_width).sum();
+    if total_w <= max_w {
+        return clean;
     }
     if max_w == 1 {
-        return text.chars().take(1).collect();
+        return "…".to_owned();
     }
-    let mut s: String = text.chars().take(max_w - 1).collect();
-    s.push('…');
-    s
+    let mut out = String::with_capacity(clean.len());
+    let mut cur = 0;
+    for ch in clean.chars() {
+        let cw = char_width(ch);
+        if cur + cw > max_w - 1 {
+            break;
+        }
+        out.push(ch);
+        cur += cw;
+    }
+    out.push('…');
+    out
 }
 
 fn sample_loop(stops: &[Rgb], phase: f32) -> Rgb {
@@ -398,22 +454,46 @@ pub fn draw_card(
     border_col: Rgb,
 ) -> Vec<String> {
     let inner_w = width.saturating_sub(4).max(8);
-    let tv = visible_len(title);
-    let rv = visible_len(right_tag);
     let extra = if right_tag.is_empty() { 1 } else { 2 };
-    let dashes = width.saturating_sub(2 + tv + rv + extra).max(1);
+    let budget = width.saturating_sub(2 + extra + 1);
+    let mut title_owned = title.to_owned();
+    let mut rtag_owned = right_tag.to_owned();
+    let mut tv = visible_len(&title_owned);
+    let mut rv = visible_len(&rtag_owned);
+    if tv + rv > budget {
+        if !rtag_owned.is_empty() && rv > budget / 2 {
+            let cap = (budget / 2).max(1);
+            rtag_owned = pad_ansi(&rtag_owned, cap);
+            rv = visible_len(&rtag_owned);
+        }
+        if tv + rv > budget {
+            let cap = budget.saturating_sub(rv);
+            title_owned = if cap > 0 {
+                pad_ansi(&title_owned, cap)
+            } else {
+                String::new()
+            };
+            tv = visible_len(&title_owned);
+        }
+        if tv + rv > budget {
+            rtag_owned.clear();
+            rv = 0;
+        }
+    }
+    let eff_extra = if rtag_owned.is_empty() { 1 } else { 2 };
+    let dashes = width.saturating_sub(2 + tv + rv + eff_extra).max(1);
 
     let bc = fg(border_col);
     let top = format!(
         "{}╭─{}{}{}{}{}{}{}╮{}",
         bc,
         RESET,
-        title,
+        title_owned,
         bc,
         "─".repeat(dashes),
         RESET,
-        right_tag,
-        if right_tag.is_empty() {
+        rtag_owned,
+        if rtag_owned.is_empty() {
             bc.clone()
         } else {
             format!("{bc}─")

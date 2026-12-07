@@ -8,7 +8,7 @@ published FLARE cores; and keep the fleet updated safely.
 
 - **`uplink/` (`chaldea` binary)** — Rust 2024 backend daemon (~8 MiB RSS on a
   2-worker Tokio runtime so unified memory stays free for KV cache) +
-  **`chaldea top`** Corona-inspired terminal cockpit. **Feature-complete (71 tests).**
+  **`chaldea top`** Corona-inspired terminal cockpit. **Feature-complete (75 tests).**
 - **`aurora/`** — Web dashboard (SvelteKit + Tailwind + uPlot) backed by
   Uplink's HTTP & SSE API. **Planned next.**
 
@@ -35,11 +35,14 @@ published FLARE cores; and keep the fleet updated safely.
   GPU microservices (vLLM pooling for NVFP4 embeddings/reranking, TEI, Speaches
   STT/TTS, Docling OCR, etc.) across any Spark via `docker`, `systemd`,
   `command`, or `monitor` drivers with live SSE logs and node-scoped KV warnings.
-- **Catalog, Downloads & Cache Hygiene:** Static safe parser for
+- **Catalog, Two-Tier Storage & Cache Hygiene:** Static safe parser for
   `hyperflare-recipes` + community forks (`main` vs fork diff badges), HF FLARE
   core link inspector with README run-flag extraction & pre-download reports,
-  allowlisted `hf download` / `flare download` with SSE progress, safe
-  `/mnt/models` deletion, and official `flare models list|remove|gc` cleanup.
+  two-tier storage (`models_dir` cold NFS for Ignition vs local NVMe `cores_dir`
+  and per-Spark Orbit caches via `POST /api/cores/push`), unified
+  `GET /api/catalog/inventory`, allowlisted `hf download` / `flare download` /
+  `flare orbit push` with SSE progress, safe local deletion, and official
+  `flare models list|remove|gc` cleanup.
 - **Safe Fleet Maintenance & Operations:** Parallel peer (`N..1`) then
   controller (`0`) OS/firmware updates (`apt` + `fwupdmgr`) streaming per-node
   SSE logs and pausing at an explicit reboot gate; native `tokio-rustls` TLS
@@ -90,6 +93,7 @@ To try `chaldea top` without a cluster, run `chaldea top --demo`.
 
 ### Examples & Helpers
 
+- [uplink/examples/comfyui/](uplink/examples/comfyui/README.md) — Idempotent `uv` ComfyUI installer (`comfy-setup.sh`) and `comfy` server manager (installed optionally during `chaldea init`)
 - [uplink/examples/deploy/](uplink/examples/deploy/README.md) — Native TLS, Caddy reverse proxy, and Tailscale deployment guides
 - [uplink/examples/services/](uplink/examples/services/README.md) — Starter Docker Compose templates (Nemotron-3.5 Embed/Rerank NVFP4, TEI, Speaches, Docling)
 - [uplink/examples/purge/](uplink/examples/purge/README.md) — `pre_start` page-cache drop helper across cluster nodes

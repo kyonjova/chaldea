@@ -8,9 +8,31 @@
 
 use std::io::{self, Write};
 use std::mem::MaybeUninit;
+use std::sync::{Mutex, Once};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 static RESIZED: AtomicBool = AtomicBool::new(false);
+static SAVED_TERMIOS: Mutex<Option<libc::termios>> = Mutex::new(None);
+static PANIC_HOOK_ONCE: Once = Once::new();
+
+fn install_panic_restore_hook() {
+    PANIC_HOOK_ONCE.call_once(|| {
+        let prev = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            if let Ok(guard) = SAVED_TERMIOS.lock()
+                && let Some(orig) = *guard
+            {
+                unsafe {
+                    let _ = libc::tcsetattr(libc::STDIN_FILENO, libc::TCSADRAIN, &orig);
+                }
+                let mut out = io::stdout().lock();
+                let _ = out.write_all(b"\x1b[?25h\x1b[?1049l");
+                let _ = out.flush();
+            }
+            prev(info);
+        }));
+    });
+}
 
 extern "C" fn handle_sigwinch(_sig: libc::c_int) {
     RESIZED.store(true, Ordering::Relaxed);
@@ -74,6 +96,12 @@ pub fn decode_key(bytes: &[u8]) -> Option<Key> {
                     b'6' if bytes.get(3) == Some(&b'~') => Some(Key::PageDown),
                     _ => None,
                 }
+            } else if bytes.len() >= 3 && bytes[1] == b'O' {
+                match bytes[2] {
+                    b'A' => Some(Key::Up),
+                    b'B' => Some(Key::Down),
+                    _ => None,
+                }
             } else if bytes.len() == 1 {
                 Some(Key::Esc)
             } else {
@@ -91,18 +119,26 @@ pub struct RawTerminal {
 
 impl RawTerminal {
     pub fn enter() -> io::Result<Self> {
+        install_panic_restore_hook();
         let mut orig = MaybeUninit::<libc::termios>::zeroed();
         if unsafe { libc::tcgetattr(libc::STDIN_FILENO, orig.as_mut_ptr()) } != 0 {
             return Err(io::Error::last_os_error());
         }
         let orig = unsafe { orig.assume_init() };
         let mut raw = orig;
-        raw.c_lflag &= !(libc::ICANON | libc::ECHO);
+        // Disable ISIG too so Ctrl-C arrives as 0x03 and runs Drop cleanly instead of killing the
+        // process while the terminal is still in alt-screen / no-echo mode.
+        raw.c_lflag &= !(libc::ICANON | libc::ECHO | libc::ISIG);
         raw.c_cc[libc::VMIN] = 0;
         raw.c_cc[libc::VTIME] = 0;
         if unsafe { libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, &raw) } != 0 {
             return Err(io::Error::last_os_error());
         }
+        if let Ok(mut saved) = SAVED_TERMIOS.lock() {
+            *saved = Some(orig);
+        }
+        // Construct the RAII guard immediately so any subsequent error restores termios on drop.
+        let guard = Self { orig };
 
         unsafe {
             libc::signal(
@@ -114,7 +150,7 @@ impl RawTerminal {
         let mut out = io::stdout().lock();
         out.write_all(b"\x1b[?1049h\x1b[?25l\x1b[2J")?;
         out.flush()?;
-        Ok(Self { orig })
+        Ok(guard)
     }
 
     pub fn poll_key(&self, timeout_ms: i32) -> Option<Key> {
@@ -137,6 +173,9 @@ impl RawTerminal {
 
 impl Drop for RawTerminal {
     fn drop(&mut self) {
+        if let Ok(mut saved) = SAVED_TERMIOS.lock() {
+            *saved = None;
+        }
         unsafe {
             let _ = libc::tcsetattr(libc::STDIN_FILENO, libc::TCSADRAIN, &self.orig);
         }

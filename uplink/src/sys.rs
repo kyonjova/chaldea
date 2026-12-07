@@ -204,8 +204,14 @@ pub fn parse_proc_net_dev(text: &str) -> (u64, u64) {
 pub fn is_physical_disk(name: &str) -> bool {
     let n = name.trim();
     if let Some(rest) = n.strip_prefix("nvme") {
-        // Whole NVMe namespace: nvme0n1 (no 'p' partition suffix).
-        return rest.contains('n') && !rest.contains('p');
+        // Whole NVMe namespace: nvme0n1 (exclude partitions `nvme0n1p1` and multipath `nvme0c0n1`).
+        if let Some((ctrl, ns)) = rest.split_once('n') {
+            return !ctrl.is_empty()
+                && !ns.is_empty()
+                && ctrl.bytes().all(|b| b.is_ascii_digit())
+                && ns.bytes().all(|b| b.is_ascii_digit());
+        }
+        return false;
     }
     if let Some(rest) = n.strip_prefix("mmcblk") {
         return !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit());
@@ -450,9 +456,12 @@ fn read_hwmon_sensors() -> (Option<f32>, Option<f32>) {
                 .filter(|&v| v > 0 && v < 150_000)
             {
                 let c = mc as f32 / 1000.0;
-                if preferred_temp.is_none_or(|(bp, _)| p > bp) {
-                    preferred_temp = Some((p, c));
-                }
+                preferred_temp = match preferred_temp {
+                    None => Some((p, c)),
+                    Some((bp, _)) if p > bp => Some((p, c)),
+                    Some((bp, prev)) if p == bp => Some((bp, prev.max(c))),
+                    existing => existing,
+                };
             }
         } else if drv.starts_with("acpitz") {
             if let Some(mc) = read_trimmed(&dir.join("temp1_input"))

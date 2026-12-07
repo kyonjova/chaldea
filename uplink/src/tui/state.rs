@@ -30,8 +30,9 @@ pub struct ClusterState {
     pub decode_hist: HashMap<String, VecDeque<f64>>,
     pub disk_free: HashMap<String, u64>,
     pub group_urls: HashMap<String, String>,
-    /// Index into `active_groups()` for the Flare Engine panel when multiple groups run at once.
-    pub selected_group: usize,
+    /// Name of the selected group in `active_groups()` for the Flare Engine panel when multiple
+    /// groups run at once (keyed by name so adding/removing another group never jumps focus).
+    pub selected_group: Option<String>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -265,6 +266,7 @@ pub enum Modal {
         danger: bool,
     },
     Logs {
+        stream_id: u64,
         group: String,
         launch: Option<String>,
         lines: Vec<String>,
@@ -335,9 +337,17 @@ impl ClusterState {
         }
 
         if let Some(groups_obj) = value.get("groups").and_then(Value::as_object) {
+            let prev_launches: HashMap<String, String> = self
+                .groups
+                .iter()
+                .map(|(k, g)| (k.clone(), g.launch.clone()))
+                .collect();
             self.groups.clear();
             for (name, v) in groups_obj {
                 if let Ok(group) = serde_json::from_value::<LiveGroupView>(v.clone()) {
+                    if prev_launches.get(name).is_some_and(|prev| prev != &group.launch) {
+                        self.decode_hist.remove(name);
+                    }
                     if group.running
                         && let Some(latest) = &group.latest
                     {
@@ -384,6 +394,7 @@ impl ClusterState {
             .get("groups")
             .and_then(|g| serde_json::from_value::<Vec<SavedGroupView>>(g.clone()).ok())
         {
+            self.group_urls.clear();
             for g in &groups {
                 if let Some(url) = &g.url {
                     self.group_urls.insert(g.name.clone(), url.clone());
@@ -434,27 +445,50 @@ impl ClusterState {
     }
 
     pub fn select_next_group(&mut self) {
-        let count = self.active_groups().len();
-        if count > 1 {
-            self.selected_group = (self.selected_group + 1) % count;
+        let active: Vec<String> = self
+            .active_groups()
+            .into_iter()
+            .map(|(n, _)| n.to_owned())
+            .collect();
+        if active.len() > 1 {
+            let cur = self
+                .selected_group
+                .as_deref()
+                .and_then(|sel| active.iter().position(|n| n == sel))
+                .unwrap_or(0);
+            self.selected_group = Some(active[(cur + 1) % active.len()].clone());
         }
     }
 
     pub fn select_prev_group(&mut self) {
-        let count = self.active_groups().len();
-        if count > 1 {
-            self.selected_group = (self.selected_group + count - 1) % count;
+        let active: Vec<String> = self
+            .active_groups()
+            .into_iter()
+            .map(|(n, _)| n.to_owned())
+            .collect();
+        if active.len() > 1 {
+            let cur = self
+                .selected_group
+                .as_deref()
+                .and_then(|sel| active.iter().position(|n| n == sel))
+                .unwrap_or(0);
+            self.selected_group = Some(active[(cur + active.len() - 1) % active.len()].clone());
         }
     }
 
-    /// Primary active group to feature in the Flare panel (respects `selected_group` when
+    /// Primary active group to feature in the Flare panel (respects `selected_group` by name when
     /// multiple groups run simultaneously).
     pub fn featured_group(&self) -> Option<(&str, &LiveGroupView)> {
         let active = self.active_groups();
         if active.is_empty() {
             return None;
         }
-        Some(active[self.selected_group % active.len()])
+        if let Some(sel) = self.selected_group.as_deref()
+            && let Some(&found) = active.iter().find(|(n, _)| *n == sel)
+        {
+            return Some(found);
+        }
+        Some(active[0])
     }
 
     pub fn reset_history(&mut self) {
@@ -584,7 +618,7 @@ pub fn demo_state() -> ClusterState {
         decode_hist: HashMap::new(),
         disk_free: HashMap::new(),
         group_urls: HashMap::from([("glm53f".into(), "http://192.0.2.11:7777".into())]),
-        selected_group: 0,
+        selected_group: None,
     };
 
     state.groups.insert(

@@ -210,6 +210,9 @@ pub struct Gpu {
     /// Launch identifier of the running group holding the GPU.
     #[serde(default)]
     pub group: Option<String>,
+    /// Unified-memory / integrated GPU flag reported by HyperFlare agents.
+    #[serde(default)]
+    pub integrated: Option<bool>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -282,15 +285,28 @@ impl Flare {
         }
     }
 
-    fn orbit(&self, arguments: &[&str]) -> Command {
+    fn orbit_base(&self, arguments: &[&str], include_cluster: bool) -> Command {
         let mut command = Command::new(&self.program);
-        command.arg("orbit").args(arguments);
-        if let Some(cluster) = &self.cluster {
+        command.arg("orbit");
+        if let Some(wire) = &self.wire {
+            if let Some(path) = &wire.orbit_config {
+                command.arg("--orbit-file").arg(path);
+            }
+            if let Some(key) = &wire.controller_key {
+                command.arg("--key-file").arg(key);
+            }
+        }
+        command.args(arguments);
+        if include_cluster && let Some(cluster) = &self.cluster {
             command.args(["--cluster", cluster]);
         }
         command.envs(self.environment.iter().cloned());
         command.stdin(Stdio::null());
         command
+    }
+
+    fn orbit(&self, arguments: &[&str]) -> Command {
+        self.orbit_base(arguments, true)
     }
 
     fn piped(mut command: Command) -> Command {
@@ -311,7 +327,16 @@ impl Flare {
     /// built from validated allowlisted flags (does not append `--cluster` when `--nodes` is set).
     pub fn run_args(&self, args: &[String]) -> Command {
         let mut command = Command::new(&self.program);
-        command.args(["orbit", "run"]).args(args);
+        command.arg("orbit");
+        if let Some(wire) = &self.wire {
+            if let Some(path) = &wire.orbit_config {
+                command.arg("--orbit-file").arg(path);
+            }
+            if let Some(key) = &wire.controller_key {
+                command.arg("--key-file").arg(key);
+            }
+        }
+        command.arg("run").args(args);
         let has_nodes = args.iter().any(|a| a == "--nodes");
         let has_cluster = args.iter().any(|a| a == "--cluster");
         if !has_nodes
@@ -326,8 +351,9 @@ impl Flare {
     }
 
     /// `flare orbit rm GROUP`: remove a stopped saved group definition via Flare itself.
+    /// Note: HyperFlare's `orbit rm` queries all paired nodes and does not accept `--cluster`.
     pub fn rm(&self, group: &str) -> Command {
-        Self::piped(self.orbit(&["rm", group]))
+        Self::piped(self.orbit_base(&["rm", group], false))
     }
 
     /// `flare orbit stop GROUP`, by name or launch identifier. It returns once the ranks exited.

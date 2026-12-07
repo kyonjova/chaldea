@@ -76,11 +76,12 @@ async fn send_http(
     let (host, port, path) =
         split_http_url(url).ok_or_else(|| format!("invalid ntfy_url: {url}"))?;
     tokio::time::timeout(SEND_TIMEOUT, async {
+        let host_hdr = crate::prom::format_host_header(&host, port);
         let mut stream = TcpStream::connect((host.as_str(), port))
             .await
-            .map_err(|e| format!("cannot connect to {host}:{port}: {e}"))?;
+            .map_err(|e| format!("cannot connect to {host_hdr}: {e}"))?;
         let mut req = format!(
-            "POST {path} HTTP/1.1\r\nHost: {host}:{port}\r\nTitle: {title}\r\nPriority: {priority}\r\nTags: {tags}\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n",
+            "POST {path} HTTP/1.1\r\nHost: {host_hdr}\r\nTitle: {title}\r\nPriority: {priority}\r\nTags: {tags}\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n",
             body.len()
         );
         if let Some(tok) = token.map(str::trim).filter(|s| !s.is_empty()) {
@@ -98,6 +99,7 @@ async fn send_http(
 
         let mut resp = Vec::new();
         stream
+            .take(64 * 1024)
             .read_to_end(&mut resp)
             .await
             .map_err(|e| format!("read error: {e}"))?;
@@ -114,6 +116,38 @@ async fn send_http(
     })
     .await
     .map_err(|_| "ntfy request timed out".to_owned())?
+}
+
+struct TempFileGuard(std::path::PathBuf);
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+fn write_curl_auth_config(token: &str) -> Result<TempFileGuard, String> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let mut nonce = [0u8; 8];
+    getrandom::fill(&mut nonce).map_err(|e| format!("cannot generate nonce: {e}"))?;
+    let hex: String = nonce.iter().map(|b| format!("{b:02x}")).collect();
+    let path = std::env::temp_dir().join(format!(
+        "chaldea-ntfy-{}-{hex}.cfg",
+        std::process::id()
+    ));
+    let mut f = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&path)
+        .map_err(|e| format!("cannot create curl auth config: {e}"))?;
+    let escaped = sanitize_header(token)
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"");
+    writeln!(f, "header = \"Authorization: Bearer {escaped}\"")
+        .map_err(|e| format!("cannot write curl auth config: {e}"))?;
+    Ok(TempFileGuard(path))
 }
 
 async fn send_curl(
@@ -140,10 +174,15 @@ async fn send_curl(
         "--data-binary",
         "@-",
     ]);
-    if let Some(tok) = token.map(str::trim).filter(|s| !s.is_empty()) {
-        cmd.args(["-H", &format!("Authorization: Bearer {}", sanitize_header(tok))]);
-    }
-    cmd.arg(url)
+    let _auth_guard = if let Some(tok) = token.map(str::trim).filter(|s| !s.is_empty()) {
+        let guard = write_curl_auth_config(tok)?;
+        cmd.arg("-K").arg(&guard.0);
+        Some(guard)
+    } else {
+        None
+    };
+    cmd.arg("--")
+        .arg(url)
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
@@ -151,13 +190,17 @@ async fn send_curl(
     let mut child = cmd
         .spawn()
         .map_err(|e| format!("cannot run curl for https ntfy: {e}"))?;
-    if let Some(mut stdin) = child.stdin.take() {
-        let _ = stdin.write_all(body.as_bytes()).await;
-    }
-    let out = tokio::time::timeout(SEND_TIMEOUT, child.wait_with_output())
-        .await
-        .map_err(|_| "curl ntfy timed out".to_owned())?
-        .map_err(|e| format!("curl error: {e}"))?;
+    let body_bytes = body.as_bytes().to_vec();
+    let out = tokio::time::timeout(SEND_TIMEOUT, async {
+        if let Some(mut stdin) = child.stdin.take() {
+            let _ = stdin.write_all(&body_bytes).await;
+            drop(stdin);
+        }
+        child.wait_with_output().await
+    })
+    .await
+    .map_err(|_| "curl ntfy timed out".to_owned())?
+    .map_err(|e| format!("curl error: {e}"))?;
     if !out.status.success() {
         return Err(format!(
             "curl failed ({}): {}",

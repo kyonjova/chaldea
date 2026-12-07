@@ -89,15 +89,22 @@ pub struct TlsListener {
     pump: tokio::task::JoinHandle<()>,
 }
 
+const MAX_CONCURRENT_HANDSHAKES: usize = 64;
+
 impl TlsListener {
     pub fn new(tcp: TcpListener, acceptor: TlsAcceptor) -> std::io::Result<Self> {
         let local_addr = tcp.local_addr()?;
         let (tx, rx) = mpsc::channel(64);
+        let sem = Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_HANDSHAKES));
         let pump = tokio::spawn(async move {
             loop {
+                let Ok(permit) = sem.clone().acquire_owned().await else {
+                    break;
+                };
                 let (stream, addr) = match tcp.accept().await {
                     Ok(pair) => pair,
                     Err(err) => {
+                        drop(permit);
                         eprintln!("uplink: TCP accept error: {err}");
                         tokio::time::sleep(Duration::from_millis(50)).await;
                         continue;
@@ -107,9 +114,14 @@ impl TlsListener {
                 let acceptor = acceptor.clone();
                 let tx = tx.clone();
                 tokio::spawn(async move {
+                    let _permit = permit;
                     match tokio::time::timeout(HANDSHAKE_TIMEOUT, acceptor.accept(stream)).await {
                         Ok(Ok(tls_stream)) => {
-                            let _ = tx.send((tls_stream, addr)).await;
+                            let _ = tokio::time::timeout(
+                                HANDSHAKE_TIMEOUT,
+                                tx.send((tls_stream, addr)),
+                            )
+                            .await;
                         }
                         Ok(Err(err)) => {
                             eprintln!("uplink: TLS handshake failed from {addr}: {err}");
@@ -212,9 +224,12 @@ pub fn generate_self_signed(
         push_san(san);
     }
 
+    if days == 0 || days > 36_500 {
+        return Err("certificate validity --days must be between 1 and 36500".into());
+    }
     let now_sys = std::time::SystemTime::now();
     let not_before = (now_sys - Duration::from_secs(3600)).into();
-    let not_after = (now_sys + Duration::from_secs(u64::from(days.max(1)) * 86_400)).into();
+    let not_after = (now_sys + Duration::from_secs(u64::from(days) * 86_400)).into();
 
     // 1. Ephemeral local CA (private key discarded immediately after signing the leaf cert).
     let mut ca_params = CertificateParams::default();

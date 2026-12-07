@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use axum::Router;
-use axum::extract::{Extension, Path, Query, Request, State};
+use axum::extract::{DefaultBodyLimit, Extension, Path, Query, Request, State};
 use axum::http::{StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::sse::{Event, KeepAlive, Sse};
@@ -51,6 +51,7 @@ pub struct App {
     pub flare: Flare,
     pub store: Arc<Store>,
     pub keys: Mutex<Keys>,
+    keys_reload_lock: tokio::sync::Mutex<()>,
     pub flare_version: Option<String>,
     pub control: Control,
     pub bench: Bench,
@@ -85,6 +86,7 @@ impl App {
             flare,
             store,
             keys: Mutex::new(keys),
+            keys_reload_lock: tokio::sync::Mutex::new(()),
             flare_version,
             control: Control::default(),
             bench: Bench::default(),
@@ -185,15 +187,16 @@ impl From<FlareError> for ApiError {
 struct KeyName(String);
 
 async fn refresh_keys(app: &App) {
-    let (path, cached_modified) = {
-        let keys = app.keys.lock().unwrap();
-        (keys.path().to_path_buf(), keys.modified())
+    let _guard = app.keys_reload_lock.lock().await;
+    let (path, cached_stamp) = {
+        let keys = app.keys.lock().unwrap_or_else(|e| e.into_inner());
+        (keys.path().to_path_buf(), keys.stamp())
     };
-    let modified = tokio::fs::metadata(&path)
+    let stamp = tokio::fs::metadata(&path)
         .await
-        .and_then(|m| m.modified())
-        .ok();
-    if modified == cached_modified {
+        .ok()
+        .map(|m| crate::keys::stamp_of(&m));
+    if stamp == cached_stamp {
         return;
     }
     let text = match tokio::fs::read_to_string(&path).await {
@@ -201,8 +204,8 @@ async fn refresh_keys(app: &App) {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
         Err(_) => return,
     };
-    let mut keys = app.keys.lock().unwrap();
-    keys.apply_text(text.as_deref(), modified);
+    let mut keys = app.keys.lock().unwrap_or_else(|e| e.into_inner());
+    keys.apply_text(text.as_deref(), stamp);
 }
 
 async fn authorize(State(app): State<Arc<App>>, mut request: Request, next: Next) -> Response {
@@ -210,11 +213,16 @@ async fn authorize(State(app): State<Arc<App>>, mut request: Request, next: Next
         .headers()
         .get(header::AUTHORIZATION)
         .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.strip_prefix("Bearer "))
-        .map(str::trim);
+        .and_then(|value| {
+            let (scheme, token) = value.trim().split_once(|c: char| c.is_ascii_whitespace())?;
+            scheme
+                .eq_ignore_ascii_case("bearer")
+                .then_some(token.trim())
+                .filter(|t| !t.is_empty())
+        });
     let name = if let Some(key) = presented {
         refresh_keys(&app).await;
-        let keys = app.keys.lock().unwrap();
+        let keys = app.keys.lock().unwrap_or_else(|e| e.into_inner());
         keys.verify(key).map(str::to_owned)
     } else {
         None
@@ -236,17 +244,35 @@ async fn authorize(State(app): State<Arc<App>>, mut request: Request, next: Next
     }
 }
 
-/// `url` with its host replaced: `http://spark-0:7777` and `192.0.2.11` give
-/// `http://192.0.2.11:7777`.
+/// `url` with its host replaced: `http://spark-0:7777/v1` and `192.0.2.11` give
+/// `http://192.0.2.11:7777/v1`. IPv6 hosts are bracketed automatically.
 fn with_host(url: &str, host: &str) -> String {
     let Some((scheme, rest)) = url.split_once("://") else {
         return url.to_owned();
     };
-    match rest.rsplit_once(':') {
-        Some((_, port)) if port.bytes().all(|b| b.is_ascii_digit()) => {
-            format!("{scheme}://{host}:{port}")
-        }
-        _ => format!("{scheme}://{host}"),
+    let (authority, suffix) = match rest.find(['/', '?', '#']) {
+        Some(idx) => (&rest[..idx], &rest[idx..]),
+        None => (rest, ""),
+    };
+    let port = if let Some(after_bracket) = authority.strip_prefix('[') {
+        after_bracket
+            .split_once("]:")
+            .map(|(_, p)| p)
+            .filter(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
+    } else {
+        authority
+            .rsplit_once(':')
+            .map(|(_, p)| p)
+            .filter(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
+    };
+    let formatted_host = if host.contains(':') && !host.starts_with('[') {
+        format!("[{host}]")
+    } else {
+        host.to_owned()
+    };
+    match port {
+        Some(port) => format!("{scheme}://{formatted_host}:{port}{suffix}"),
+        None => format!("{scheme}://{formatted_host}{suffix}"),
     }
 }
 
@@ -418,11 +444,12 @@ async fn operation(State(app): State<Arc<App>>) -> Json {
 async fn stream_operation(
     State(app): State<Arc<App>>,
 ) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
+    let rx = app.control.subscribe();
     let initial = app
         .control
         .snapshot()
         .map(|op| ("state", json!(op).to_string()));
-    let later = BroadcastStream::new(app.control.subscribe())
+    let later = BroadcastStream::new(rx)
         .filter_map(|res| async move { res.ok() })
         .map(|ev| {
             let (name, val) = control::operation_event_to_json(&ev);
@@ -519,9 +546,10 @@ async fn cancel_benchmark(
 async fn stream_benchmark(
     State(app): State<Arc<App>>,
 ) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
+    let rx = app.bench.subscribe();
     let (current, _) = app.bench.snapshot();
     let initial = current.map(|run| ("state", json!(run).to_string()));
-    let later = BroadcastStream::new(app.bench.subscribe())
+    let later = BroadcastStream::new(rx)
         .filter_map(|res| async move { res.ok() })
         .map(|ev| {
             let (name, val) = bench::benchmark_event_to_json(&ev);
@@ -692,6 +720,190 @@ async fn stop_comfy(
     }
 }
 
+const MAX_LOG_TAIL_BYTES: u64 = 256 * 1024;
+const MAX_SSE_LINE_BYTES: usize = 64 * 1024;
+
+/// Tail a local log file over SSE: reads at most the trailing 256 KiB initially (emitting the
+/// last 200 lines), then polls for appended bytes (bounded per poll) and detects rotation via
+/// `(st_dev, st_ino)` or truncation. Raw bytes are buffered until `\n` so split multi-byte UTF-8
+/// or binary output never corrupts or aborts the stream.
+fn spawn_file_tail_sse(log_path: PathBuf, sender: tokio::sync::mpsc::Sender<Event>) {
+    tokio::spawn(async move {
+        use std::os::unix::fs::MetadataExt;
+        use tokio::io::{AsyncReadExt, AsyncSeekExt};
+
+        let mut offset = 0u64;
+        let mut dev_ino: Option<(u64, u64)> = None;
+        if let Ok(mut file) = tokio::fs::File::open(&log_path).await
+            && let Ok(meta) = file.metadata().await
+        {
+            let len = meta.len();
+            dev_ino = Some((meta.dev(), meta.ino()));
+            let start_pos = len.saturating_sub(MAX_LOG_TAIL_BYTES);
+            if file.seek(std::io::SeekFrom::Start(start_pos)).await.is_ok() {
+                let mut buf = Vec::new();
+                if file
+                    .take(MAX_LOG_TAIL_BYTES)
+                    .read_to_end(&mut buf)
+                    .await
+                    .is_ok()
+                {
+                    offset = start_pos + buf.len() as u64;
+                    let slice = if start_pos > 0 {
+                        match buf.iter().position(|&b| b == b'\n') {
+                            Some(pos) => &buf[pos + 1..],
+                            None => &buf[..],
+                        }
+                    } else {
+                        &buf[..]
+                    };
+                    let text = String::from_utf8_lossy(slice);
+                    let lines: Vec<&str> = text.lines().collect();
+                    let skip = lines.len().saturating_sub(200);
+                    for line in &lines[skip..] {
+                        if sender
+                            .send(Event::default().event("line").data(*line))
+                            .await
+                            .is_err()
+                        {
+                            return;
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut pending: Vec<u8> = Vec::new();
+        loop {
+            tokio::select! {
+                _ = sender.closed() => return,
+                _ = tokio::time::sleep(Duration::from_millis(250)) => {}
+            }
+            let Ok(meta) = tokio::fs::metadata(&log_path).await else {
+                continue;
+            };
+            let cur_id = (meta.dev(), meta.ino());
+            let len = meta.len();
+            if dev_ino != Some(cur_id) || len < offset {
+                dev_ino = Some(cur_id);
+                offset = 0;
+                pending.clear();
+            }
+            if len == offset {
+                continue;
+            }
+            let Ok(mut file) = tokio::fs::File::open(&log_path).await else {
+                continue;
+            };
+            if file.seek(std::io::SeekFrom::Start(offset)).await.is_err() {
+                continue;
+            }
+            let mut buf = Vec::new();
+            if file
+                .take(MAX_LOG_TAIL_BYTES)
+                .read_to_end(&mut buf)
+                .await
+                .is_err()
+            {
+                continue;
+            }
+            if buf.is_empty() {
+                continue;
+            }
+            offset += buf.len() as u64;
+            pending.extend_from_slice(&buf);
+            if pending.len() > MAX_SSE_LINE_BYTES * 4 {
+                let keep = pending.len() - MAX_SSE_LINE_BYTES;
+                pending.drain(..keep);
+            }
+            while let Some(nl) = pending.iter().position(|&b| b == b'\n') {
+                let mut raw_line = pending.drain(..=nl).collect::<Vec<u8>>();
+                if raw_line.last() == Some(&b'\n') {
+                    raw_line.pop();
+                }
+                if raw_line.last() == Some(&b'\r') {
+                    raw_line.pop();
+                }
+                let line = String::from_utf8_lossy(&raw_line).into_owned();
+                if sender
+                    .send(Event::default().event("line").data(line))
+                    .await
+                    .is_err()
+                {
+                    return;
+                }
+            }
+        }
+    });
+}
+
+/// Stream a child process's stdout and stderr as SSE `line` events (decoding invalid UTF-8
+/// lossily instead of terminating the stream) and terminate the child when the client disconnects.
+fn spawn_child_logs_sse(
+    mut child: tokio::process::Child,
+    end_label: String,
+    sender: tokio::sync::mpsc::Sender<Event>,
+) {
+    let stdout = child.stdout.take().expect("piped stdout");
+    let stderr = child.stderr.take().expect("piped stderr");
+    tokio::spawn(async move {
+        use tokio::io::{AsyncBufReadExt, BufReader};
+        let mut stdout = BufReader::new(stdout);
+        let mut stderr = BufReader::new(stderr);
+        let mut out_buf = Vec::with_capacity(512);
+        let mut err_buf = Vec::with_capacity(512);
+        let (mut out_open, mut err_open) = (true, true);
+        while out_open || err_open {
+            out_buf.clear();
+            err_buf.clear();
+            let line = tokio::select! {
+                _ = sender.closed() => {
+                    let _ = child.kill().await;
+                    let _ = child.wait().await;
+                    return;
+                }
+                res = stdout.read_until(b'\n', &mut out_buf), if out_open => match res {
+                    Ok(0) | Err(_) => { out_open = false; continue }
+                    Ok(_) => {
+                        if out_buf.len() > MAX_SSE_LINE_BYTES {
+                            out_buf.truncate(MAX_SSE_LINE_BYTES);
+                        }
+                        while matches!(out_buf.last(), Some(b'\n' | b'\r')) {
+                            out_buf.pop();
+                        }
+                        String::from_utf8_lossy(&out_buf).into_owned()
+                    }
+                },
+                res = stderr.read_until(b'\n', &mut err_buf), if err_open => match res {
+                    Ok(0) | Err(_) => { err_open = false; continue }
+                    Ok(_) => {
+                        if err_buf.len() > MAX_SSE_LINE_BYTES {
+                            err_buf.truncate(MAX_SSE_LINE_BYTES);
+                        }
+                        while matches!(err_buf.last(), Some(b'\n' | b'\r')) {
+                            err_buf.pop();
+                        }
+                        String::from_utf8_lossy(&err_buf).into_owned()
+                    }
+                },
+            };
+            if sender
+                .send(Event::default().event("line").data(line))
+                .await
+                .is_err()
+            {
+                let _ = child.kill().await;
+                let _ = child.wait().await;
+                return;
+            }
+        }
+        let _ = child.wait().await;
+        let _ = sender
+            .send(Event::default().event("end").data(end_label))
+            .await;
+    });
+}
+
 /// Server-sent `line` events following `[comfy].log`, emitting the last 200 lines first.
 async fn comfy_logs(
     State(app): State<Arc<App>>,
@@ -715,65 +927,7 @@ async fn comfy_logs(
         ));
     }
     let (sender, receiver) = tokio::sync::mpsc::channel::<Event>(64);
-    tokio::spawn(async move {
-        use tokio::io::{AsyncReadExt, AsyncSeekExt};
-        let mut offset = 0u64;
-        if let Ok(initial) = tokio::fs::read_to_string(&log_path).await {
-            offset = initial.len() as u64;
-            let lines: Vec<&str> = initial.lines().collect();
-            let start = lines.len().saturating_sub(200);
-            for line in &lines[start..] {
-                if sender
-                    .send(Event::default().event("line").data(*line))
-                    .await
-                    .is_err()
-                {
-                    return;
-                }
-            }
-        }
-        let mut pending = String::new();
-        loop {
-            tokio::select! {
-                _ = sender.closed() => return,
-                _ = tokio::time::sleep(Duration::from_millis(250)) => {}
-            }
-            let Ok(meta) = tokio::fs::metadata(&log_path).await else {
-                continue;
-            };
-            let len = meta.len();
-            if len < offset {
-                offset = 0;
-                pending.clear();
-            }
-            if len == offset {
-                continue;
-            }
-            let Ok(mut file) = tokio::fs::File::open(&log_path).await else {
-                continue;
-            };
-            if file.seek(std::io::SeekFrom::Start(offset)).await.is_err() {
-                continue;
-            }
-            let mut buf = Vec::new();
-            if file.read_to_end(&mut buf).await.is_err() {
-                continue;
-            }
-            offset += buf.len() as u64;
-            pending.push_str(&String::from_utf8_lossy(&buf));
-            while let Some(nl) = pending.find('\n') {
-                let line = pending[..nl].trim_end_matches('\r').to_owned();
-                pending.drain(..=nl);
-                if sender
-                    .send(Event::default().event("line").data(line))
-                    .await
-                    .is_err()
-                {
-                    return;
-                }
-            }
-        }
-    });
+    spawn_file_tail_sse(log_path, sender);
     let events = tokio_stream::wrappers::ReceiverStream::new(receiver).map(Ok);
     Ok(Sse::new(events).keep_alive(KeepAlive::default()))
 }
@@ -889,46 +1043,14 @@ async fn logs(
                 },
             )
         })?;
-    let mut child = app.flare.attach(&launch).spawn().map_err(|error| {
+    let child = app.flare.attach(&launch).spawn().map_err(|error| {
         ApiError(
             StatusCode::BAD_GATEWAY,
             format!("cannot run flare orbit attach: {error}"),
         )
     })?;
     let (sender, receiver) = tokio::sync::mpsc::channel::<Event>(64);
-    let stdout = child.stdout.take().expect("piped stdout");
-    let stderr = child.stderr.take().expect("piped stderr");
-    tokio::spawn(async move {
-        use tokio::io::{AsyncBufReadExt, BufReader};
-        let mut stdout = BufReader::new(stdout).lines();
-        let mut stderr = BufReader::new(stderr).lines();
-        let (mut out_open, mut err_open) = (true, true);
-        while out_open || err_open {
-            let line = tokio::select! {
-                // The client went away: dropping the child ends `flare orbit attach`.
-                _ = sender.closed() => return,
-                line = stdout.next_line(), if out_open => match line {
-                    Ok(Some(line)) => line,
-                    _ => { out_open = false; continue }
-                },
-                line = stderr.next_line(), if err_open => match line {
-                    Ok(Some(line)) => line,
-                    _ => { err_open = false; continue }
-                },
-            };
-            if sender
-                .send(Event::default().event("line").data(line))
-                .await
-                .is_err()
-            {
-                return;
-            }
-        }
-        let _ = child.wait().await;
-        let _ = sender
-            .send(Event::default().event("end").data(launch))
-            .await;
-    });
+    spawn_child_logs_sse(child, launch, sender);
     let events = tokio_stream::wrappers::ReceiverStream::new(receiver).map(Ok);
     Ok(Sse::new(events).keep_alive(KeepAlive::default()))
 }
@@ -952,8 +1074,9 @@ async fn metrics(State(app): State<Arc<App>>, Query(query): Query<MetricsQuery>)
 /// Server-sent events: one `sample` event per second with the live view of every group and
 /// node, the same object `GET /api/metrics` returns without the `series`.
 async fn stream(State(app): State<Arc<App>>) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
+    let rx = app.store.subscribe();
     let first = app.store.live().to_string();
-    let later = BroadcastStream::new(app.store.subscribe())
+    let later = BroadcastStream::new(rx)
         // A subscriber that fell behind skips the samples it missed.
         .filter_map(|tick| async move { tick.ok() })
         .map(|tick| tick.as_str().to_owned());
@@ -1014,8 +1137,20 @@ async fn confirm_maintenance_reboot(
     Ok((StatusCode::ACCEPTED, Json(json!({ "job": job }))))
 }
 
-async fn dismiss_maintenance_reboot(State(app): State<Arc<App>>) -> Result<Json, ApiError> {
+async fn dismiss_maintenance_reboot(
+    State(app): State<Arc<App>>,
+    Extension(KeyName(key)): Extension<KeyName>,
+) -> Result<Json, ApiError> {
     let job = app.maint.dismiss()?;
+    app.record_audit(
+        "maintenance",
+        json!({
+            "event": "maintenance_reboot_dismissed",
+            "key": key,
+            "job": job.id,
+        }),
+    )
+    .await;
     Ok(Json(json!({ "job": job })))
 }
 
@@ -1030,11 +1165,12 @@ async fn cancel_maintenance(
 async fn stream_maintenance(
     State(app): State<Arc<App>>,
 ) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
+    let rx = app.maint.subscribe();
     let initial = app
         .maint
         .snapshot()
         .map(|job| ("state", json!(job).to_string()));
-    let later = BroadcastStream::new(app.maint.subscribe())
+    let later = BroadcastStream::new(rx)
         .filter_map(|res| async move { res.ok() })
         .map(|ev| {
             let (name, val) = maint::event_to_json(&ev);
@@ -1122,9 +1258,10 @@ async fn cancel_download(
 async fn stream_downloads(
     State(app): State<Arc<App>>,
 ) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
+    let rx = app.catalog.subscribe_downloads();
     let (current, _) = app.catalog.download_snapshot();
     let initial = current.map(|job| ("state", json!(job).to_string()));
-    let later = BroadcastStream::new(app.catalog.subscribe_downloads())
+    let later = BroadcastStream::new(rx)
         .filter_map(|res| async move { res.ok() })
         .map(|ev| {
             let (name, val) = catalog::download_event_to_json(&ev);
@@ -1182,12 +1319,15 @@ async fn cluster_placements(
 
     let mut cluster_nodes: Vec<String> = Vec::new();
     let mut busy_nodes: Vec<String> = Vec::new();
+    let mut unreachable_nodes: Vec<String> = Vec::new();
     let mut used_ports: Vec<u16> = Vec::new();
 
     if let Some(ls) = &ls {
         for n in &ls.nodes {
             cluster_nodes.push(n.name.clone());
-            if n.groups.iter().any(|g| g.running) {
+            if !n.reachable {
+                unreachable_nodes.push(n.name.clone());
+            } else if n.groups.iter().any(|g| g.running) {
                 busy_nodes.push(n.name.clone());
             }
         }
@@ -1221,19 +1361,26 @@ async fn cluster_placements(
     }
     busy_nodes.sort();
     busy_nodes.dedup();
+    unreachable_nodes.sort();
+    unreachable_nodes.dedup();
     used_ports.sort_unstable();
     used_ports.dedup();
+
+    let mut unavailable_nodes = busy_nodes.clone();
+    unavailable_nodes.extend(unreachable_nodes.iter().cloned());
+    unavailable_nodes.sort();
+    unavailable_nodes.dedup();
 
     let ordered = control::ordered_topology_nodes(&app.config.topology, &cluster_nodes);
     let free_nodes: Vec<String> = ordered
         .iter()
-        .filter(|n| !busy_nodes.contains(n))
+        .filter(|n| !unavailable_nodes.contains(n))
         .cloned()
         .collect();
     let placements = control::compute_placements(
         &app.config.topology,
         &cluster_nodes,
-        &busy_nodes,
+        &unavailable_nodes,
         tp,
         &used_ports,
     );
@@ -1247,6 +1394,7 @@ async fn cluster_placements(
         "tp": tp,
         "free_nodes": free_nodes,
         "busy_nodes": busy_nodes,
+        "unreachable_nodes": unreachable_nodes,
         "used_ports": used_ports,
         "placements": placements,
     })))
@@ -1329,24 +1477,26 @@ async fn http_json_call(
         let mut stream = tokio::net::TcpStream::connect((host, port))
             .await
             .map_err(|e| format!("connect {host}:{port}: {e}"))?;
+        let host_hdr = crate::prom::format_host_header(host, port);
         let req = match body_str {
             Some(b) => format!(
-                "{method} {path} HTTP/1.1\r\nHost: {host}:{port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nAccept: application/json\r\nConnection: close\r\n\r\n{b}",
+                "{method} {path} HTTP/1.1\r\nHost: {host_hdr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nAccept: application/json\r\nConnection: close\r\n\r\n{b}",
                 b.len()
             ),
             None => format!(
-                "{method} {path} HTTP/1.1\r\nHost: {host}:{port}\r\nAccept: application/json\r\nConnection: close\r\n\r\n"
+                "{method} {path} HTTP/1.1\r\nHost: {host_hdr}\r\nAccept: application/json\r\nConnection: close\r\n\r\n"
             ),
         };
         stream
             .write_all(req.as_bytes())
             .await
-            .map_err(|e| format!("write {host}:{port}: {e}"))?;
+            .map_err(|e| format!("write {host_hdr}: {e}"))?;
         let mut raw = Vec::with_capacity(8 * 1024);
         stream
+            .take(1024 * 1024)
             .read_to_end(&mut raw)
             .await
-            .map_err(|e| format!("read {host}:{port}: {e}"))?;
+            .map_err(|e| format!("read {host_hdr}: {e}"))?;
         let split = raw
             .windows(4)
             .position(|w| w == b"\r\n\r\n")
@@ -1516,22 +1666,35 @@ async fn ping_group(
         Ok((status, text)) => {
             let latency_ms = call_started.elapsed().as_millis() as u64;
             if status == 200 {
-                let parsed: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
-                let reply = parsed["choices"][0]["message"]["content"]
-                    .as_str()
-                    .or_else(|| parsed["choices"][0]["message"]["reasoning_content"].as_str())
-                    .or_else(|| parsed["choices"][0]["text"].as_str())
-                    .map(|s| s.trim().to_owned());
-                Ok(Json(json!({
-                    "ok": true,
-                    "group": name,
-                    "url": display_url,
-                    "model": model_id,
-                    "status": status,
-                    "latency_ms": latency_ms,
-                    "reply": reply,
-                    "error": null,
-                })))
+                match serde_json::from_str::<Value>(&text) {
+                    Ok(parsed) => {
+                        let reply = parsed["choices"][0]["message"]["content"]
+                            .as_str()
+                            .or_else(|| parsed["choices"][0]["message"]["reasoning_content"].as_str())
+                            .or_else(|| parsed["choices"][0]["text"].as_str())
+                            .map(|s| s.trim().to_owned());
+                        Ok(Json(json!({
+                            "ok": true,
+                            "group": name,
+                            "url": display_url,
+                            "model": model_id,
+                            "status": status,
+                            "latency_ms": latency_ms,
+                            "reply": reply,
+                            "error": null,
+                        })))
+                    }
+                    Err(err) => Ok(Json(json!({
+                        "ok": false,
+                        "group": name,
+                        "url": display_url,
+                        "model": model_id,
+                        "status": status,
+                        "latency_ms": latency_ms,
+                        "reply": null,
+                        "error": format!("/v1/chat/completions returned invalid JSON: {err}"),
+                    }))),
+                }
             } else {
                 Ok(Json(json!({
                     "ok": false,
@@ -1816,6 +1979,85 @@ fn is_valid_core_spec(spec: &str) -> bool {
     ok_part(model) && ok_part(version)
 }
 
+fn is_local_node_name(n: &str) -> bool {
+    let trimmed = n.trim();
+    if trimmed.eq_ignore_ascii_case("localhost") || trimmed == "127.0.0.1" || trimmed == "::1" {
+        return true;
+    }
+    let local_host = crate::sys::hostname_short();
+    let short = trimmed.split('.').next().unwrap_or(trimmed);
+    short.eq_ignore_ascii_case(&local_host)
+}
+
+/// Allowlist check for remote node targets: must be the local host or appear in `orbit.toml`,
+/// `[ssh.nodes]`, `[topology].nodes`, or the live cluster store.
+pub(crate) fn is_known_cluster_node(app: &App, node: &str) -> bool {
+    if is_local_node_name(node) {
+        return true;
+    }
+    let orbit_addrs = crate::ssh::load_orbit_addresses(
+        app.config
+            .ssh
+            .orbit_config
+            .as_deref()
+            .or(app.config.orbit_config.as_deref()),
+    );
+    if orbit_addrs.keys().any(|k| k.eq_ignore_ascii_case(node)) {
+        return true;
+    }
+    if app
+        .config
+        .ssh
+        .nodes
+        .keys()
+        .any(|k| k.eq_ignore_ascii_case(node))
+    {
+        return true;
+    }
+    if app
+        .config
+        .topology
+        .nodes
+        .iter()
+        .any(|k| k.eq_ignore_ascii_case(node))
+    {
+        return true;
+    }
+    app.store
+        .node_names()
+        .iter()
+        .any(|k| k.eq_ignore_ascii_case(node))
+}
+
+fn validate_and_dedup_nodes(app: &App, nodes: &[String]) -> Result<Vec<String>, ApiError> {
+    let mut out = Vec::with_capacity(nodes.len());
+    for raw in nodes {
+        let trimmed = raw.trim();
+        if !is_valid_node_name(trimmed) {
+            return Err(ApiError(
+                StatusCode::BAD_REQUEST,
+                format!("invalid node name '{raw}'"),
+            ));
+        }
+        if !is_known_cluster_node(app, trimmed) {
+            return Err(ApiError(
+                StatusCode::BAD_REQUEST,
+                format!("unknown cluster node '{trimmed}'"),
+            ));
+        }
+        if !out.iter().any(|existing: &String| existing.eq_ignore_ascii_case(trimmed)) {
+            out.push(trimmed.to_owned());
+        }
+        if out.len() > 64 {
+            return Err(ApiError(
+                StatusCode::BAD_REQUEST,
+                "too many target nodes (maximum 64)".into(),
+            ));
+        }
+    }
+    Ok(out)
+}
+
 /// Run a `flare models ...` command either locally on the controller or over SSH on a peer node.
 async fn run_flare_models_on_node(
     app: &App,
@@ -1823,15 +2065,9 @@ async fn run_flare_models_on_node(
     args: &[String],
     timeout: Duration,
 ) -> Result<(bool, String, String), String> {
-    let local_host = crate::sys::hostname_short();
     let is_local = match node {
         None => true,
-        Some(n) => {
-            let short = n.split('.').next().unwrap_or(n);
-            short.eq_ignore_ascii_case(&local_host)
-                || short.eq_ignore_ascii_case("localhost")
-                || short == "127.0.0.1"
-        }
+        Some(n) => is_local_node_name(n),
     };
 
     if is_local {
@@ -1875,8 +2111,8 @@ async fn run_flare_models_on_node(
             "ConnectTimeout=5",
             "-o",
             "StrictHostKeyChecking=accept-new",
-            &target,
             "--",
+            &target,
             &remote_cmd,
         ])
         .stdin(std::process::Stdio::null())
@@ -1939,6 +2175,20 @@ async fn get_cores_local(
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty());
+    if let Some(n) = target_node {
+        if !is_valid_node_name(n) {
+            return Err(ApiError(
+                StatusCode::BAD_REQUEST,
+                format!("invalid node name '{n}'"),
+            ));
+        }
+        if !is_known_cluster_node(&app, n) {
+            return Err(ApiError(
+                StatusCode::BAD_REQUEST,
+                format!("unknown cluster node '{n}'"),
+            ));
+        }
+    }
     let args: Vec<String> = ["models", "list", "--json", "--offline"]
         .into_iter()
         .map(str::to_owned)
@@ -2010,22 +2260,15 @@ async fn remove_core(
             format!("invalid core spec '{spec}' (expected MODEL@VERSION)"),
         ));
     }
-    for n in &req.nodes {
-        if !is_valid_node_name(n.trim()) {
-            return Err(ApiError(
-                StatusCode::BAD_REQUEST,
-                format!("invalid node name '{n}'"),
-            ));
-        }
-    }
+    let valid_nodes = validate_and_dedup_nodes(&app, &req.nodes)?;
     let mut args = vec!["models".into(), "remove".into(), spec.to_owned()];
     if req.clear_default {
         args.push("--clear-default".into());
     }
-    let targets: Vec<Option<String>> = if req.nodes.is_empty() {
+    let targets: Vec<Option<String>> = if valid_nodes.is_empty() {
         vec![None]
     } else {
-        req.nodes.iter().map(|n| Some(n.trim().to_owned())).collect()
+        valid_nodes.into_iter().map(Some).collect()
     };
     let mut results = Vec::with_capacity(targets.len());
     let mut all_ok = true;
@@ -2093,14 +2336,7 @@ async fn gc_cores(
     bytes: axum::body::Bytes,
 ) -> Result<Json, ApiError> {
     let req: CoreGcRequest = body(&bytes)?;
-    for n in &req.nodes {
-        if !is_valid_node_name(n.trim()) {
-            return Err(ApiError(
-                StatusCode::BAD_REQUEST,
-                format!("invalid node name '{n}'"),
-            ));
-        }
-    }
+    let valid_nodes = validate_and_dedup_nodes(&app, &req.nodes)?;
     let mut args = vec!["models".into(), "gc".into(), "--json".into()];
     if req.prune {
         args.push("--prune".into());
@@ -2108,10 +2344,10 @@ async fn gc_cores(
     if req.downloads {
         args.push("--downloads".into());
     }
-    let targets: Vec<Option<String>> = if req.nodes.is_empty() {
+    let targets: Vec<Option<String>> = if valid_nodes.is_empty() {
         vec![None]
     } else {
-        req.nodes.iter().map(|n| Some(n.trim().to_owned())).collect()
+        valid_nodes.into_iter().map(Some).collect()
     };
     let mut results = Vec::with_capacity(targets.len());
     let mut all_ok = true;
@@ -2246,7 +2482,15 @@ async fn register_service(
 ) -> Result<(StatusCode, Json), ApiError> {
     let cfg: ServiceConfig = serde_json::from_slice(&bytes)
         .map_err(|e| ApiError(StatusCode::BAD_REQUEST, format!("invalid request body: {e}")))?;
-    // HTTP API allows docker, systemd, and monitor drivers only (never arbitrary shell commands).
+    if let Some(node) = cfg.node.as_deref().map(str::trim).filter(|s| !s.is_empty())
+        && !is_known_cluster_node(&app, node)
+    {
+        return Err(ApiError(
+            StatusCode::BAD_REQUEST,
+            format!("unknown cluster node '{node}'"),
+        ));
+    }
+    // HTTP API allows docker, systemd (user units only), and monitor drivers only.
     let registered = app.services.register_dynamic(cfg, false)?;
     let orbit_addrs = crate::ssh::load_orbit_addresses(
         app.config
@@ -2348,103 +2592,16 @@ async fn service_logs(
     let (sender, receiver) = tokio::sync::mpsc::channel::<Event>(64);
     match source {
         LogSource::LocalFile(log_path) => {
-            tokio::spawn(async move {
-                use tokio::io::{AsyncReadExt, AsyncSeekExt};
-                let mut offset = 0u64;
-                if let Ok(initial) = tokio::fs::read_to_string(&log_path).await {
-                    offset = initial.len() as u64;
-                    let lines: Vec<&str> = initial.lines().collect();
-                    let start = lines.len().saturating_sub(200);
-                    for line in &lines[start..] {
-                        if sender
-                            .send(Event::default().event("line").data(*line))
-                            .await
-                            .is_err()
-                        {
-                            return;
-                        }
-                    }
-                }
-                let mut pending = String::new();
-                loop {
-                    tokio::select! {
-                        _ = sender.closed() => return,
-                        _ = tokio::time::sleep(Duration::from_millis(250)) => {}
-                    }
-                    let Ok(meta) = tokio::fs::metadata(&log_path).await else {
-                        continue;
-                    };
-                    let len = meta.len();
-                    if len < offset {
-                        offset = 0;
-                        pending.clear();
-                    }
-                    if len == offset {
-                        continue;
-                    }
-                    let Ok(mut file) = tokio::fs::File::open(&log_path).await else {
-                        continue;
-                    };
-                    if file.seek(std::io::SeekFrom::Start(offset)).await.is_err() {
-                        continue;
-                    }
-                    let mut buf = Vec::new();
-                    if file.read_to_end(&mut buf).await.is_err() {
-                        continue;
-                    }
-                    offset += buf.len() as u64;
-                    pending.push_str(&String::from_utf8_lossy(&buf));
-                    while let Some(nl) = pending.find('\n') {
-                        let line = pending[..nl].trim_end_matches('\r').to_owned();
-                        pending.drain(..=nl);
-                        if sender
-                            .send(Event::default().event("line").data(line))
-                            .await
-                            .is_err()
-                        {
-                            return;
-                        }
-                    }
-                }
-            });
+            spawn_file_tail_sse(log_path, sender);
         }
         LogSource::Command(mut cmd) => {
-            let mut child = cmd.spawn().map_err(|e| {
+            let child = cmd.spawn().map_err(|e| {
                 ApiError(
                     StatusCode::BAD_GATEWAY,
                     format!("cannot stream logs for service '{id}': {e}"),
                 )
             })?;
-            let stdout = child.stdout.take().expect("piped stdout");
-            let stderr = child.stderr.take().expect("piped stderr");
-            tokio::spawn(async move {
-                use tokio::io::{AsyncBufReadExt, BufReader};
-                let mut stdout = BufReader::new(stdout).lines();
-                let mut stderr = BufReader::new(stderr).lines();
-                let (mut out_open, mut err_open) = (true, true);
-                while out_open || err_open {
-                    let line = tokio::select! {
-                        _ = sender.closed() => return,
-                        line = stdout.next_line(), if out_open => match line {
-                            Ok(Some(l)) => l,
-                            _ => { out_open = false; continue }
-                        },
-                        line = stderr.next_line(), if err_open => match line {
-                            Ok(Some(l)) => l,
-                            _ => { err_open = false; continue }
-                        },
-                    };
-                    if sender
-                        .send(Event::default().event("line").data(line))
-                        .await
-                        .is_err()
-                    {
-                        return;
-                    }
-                }
-                let _ = child.wait().await;
-                let _ = sender.send(Event::default().event("end").data(id)).await;
-            });
+            spawn_child_logs_sse(child, id, sender);
         }
     }
     let events = tokio_stream::wrappers::ReceiverStream::new(receiver).map(Ok);
@@ -2515,6 +2672,7 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/api/health", get(health))
         .merge(protected)
         .fallback(|| async { ApiError(StatusCode::NOT_FOUND, "no such route".into()) })
+        .layer(DefaultBodyLimit::max(256 * 1024))
         .with_state(app)
 }
 
@@ -4206,7 +4364,8 @@ RECIPE = Recipe(
         assert_eq!(inv["nodes"].as_array().unwrap().len(), 3);
         let by_core = inv["by_core"].as_array().unwrap();
         assert_eq!(by_core.len(), 1);
-        assert_eq!(by_core[0]["name"], "qwen38-gb10-tp2.safetensors");
+        assert_eq!(by_core[0]["name"], "qwen38-gb10-tp2");
+        assert_eq!(by_core[0]["display_name"], "qwen38-gb10-tp2.safetensors");
         assert_eq!(by_core[0]["nodes"], json!(["spark-2", "spark-3"]));
 
         let _ = std::fs::remove_dir_all(&dir);
@@ -4965,6 +5124,16 @@ RECIPE = Recipe(
         let secret = keys.create("aurora").unwrap();
 
         let config = Config {
+            orbit_config: Some(dir.join("no-orbit.toml")),
+            topology: crate::config::TopologyConfig {
+                nodes: vec![
+                    "spark-0".into(),
+                    "spark-1".into(),
+                    "spark-2".into(),
+                    "spark-3".into(),
+                ],
+                ..crate::config::TopologyConfig::default()
+            },
             services: vec![ServiceConfig {
                 id: "comfy-0".into(),
                 name: Some("ComfyUI Node 0".into()),
