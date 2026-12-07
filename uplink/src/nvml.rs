@@ -168,10 +168,11 @@ impl NvmlReader {
                             for i in 0..count.min(16) {
                                 let mut h = std::ptr::null_mut();
                                 if get_handle(i, &mut h) == 0 {
-                                    // Confirm handle is readable; ignore name output.
+                                    // Confirm handle is readable; guarantee NUL termination.
                                     if let Some(f) = _get_name {
                                         let mut nbuf = [0 as c_char; 96];
-                                        if f(h, nbuf.as_mut_ptr(), 96) == 0 {
+                                        if f(h, nbuf.as_mut_ptr(), 95) == 0 {
+                                            nbuf[95] = 0;
                                             let _ = CStr::from_ptr(nbuf.as_ptr());
                                         }
                                     }
@@ -235,7 +236,8 @@ impl NvmlReader {
 
             let sm_max_mhz = syms.get_max_clock.and_then(|f| {
                 let mut v: c_uint = 0;
-                (unsafe { f(h, 0, &mut v) } == 0).then_some(v)
+                // NVML_CLOCK_SM = 1 (0 is NVML_CLOCK_GRAPHICS).
+                (unsafe { f(h, 1, &mut v) } == 0).then_some(v)
             });
             let mem_clk_mhz = syms.get_clock.and_then(|f| {
                 let mut v: c_uint = 0;
@@ -280,9 +282,18 @@ impl NvmlReader {
             let mut procs = Vec::new();
             if let Some(f) = syms.get_procs_v3 {
                 let mut count: c_uint = 16;
-                let mut arr = [NvmlProcessInfoV2::default(); 16];
-                if unsafe { f(h, &mut count, arr.as_mut_ptr()) } == 0 {
-                    for item in arr.iter().take((count as usize).min(16)) {
+                let mut buf = vec![NvmlProcessInfoV2::default(); count as usize];
+                let mut rc = unsafe { f(h, &mut count, buf.as_mut_ptr()) };
+                // NVML_ERROR_INSUFFICIENT_SIZE = 7: grow buffer once to fit all active processes.
+                if rc == 7 && count > 0 {
+                    let cap = (count as usize).min(256);
+                    count = cap as c_uint;
+                    buf.resize(cap, NvmlProcessInfoV2::default());
+                    rc = unsafe { f(h, &mut count, buf.as_mut_ptr()) };
+                }
+                if rc == 0 {
+                    let n = (count as usize).min(buf.len());
+                    for item in buf.iter().take(n) {
                         let used = if item.used_gpu_memory > (1u64 << 60) {
                             0
                         } else {
@@ -324,11 +335,9 @@ impl Drop for NvmlReader {
                 let _ = (syms.shutdown)();
             }
         }
-        if !self.lib_handle.is_null() {
-            unsafe {
-                libc::dlclose(self.lib_handle);
-            }
-        }
+        // Intentionally do NOT call `dlclose` on `libnvidia-ml.so.1`: NVIDIA's NVML driver
+        // can crash or leak event FDs across unload/reload cycles in the same process.
+        let _ = self.lib_handle;
     }
 }
 

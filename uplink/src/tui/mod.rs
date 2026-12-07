@@ -63,7 +63,7 @@ fn default_url_and_ca(config_dir: &Path) -> (String, Option<PathBuf>) {
         .or_else(|| {
             cfg.listen
                 .strip_prefix("[::]:")
-                .map(|p| format!("127.0.0.1:{p}"))
+                .map(|p| format!("[::1]:{p}"))
         })
         .unwrap_or(cfg.listen);
     let scheme = if cfg.tls.is_some() { "https" } else { "http" };
@@ -134,9 +134,10 @@ pub fn run(config_dir: &Path, opts: TopOptions) -> Result<(), Failure> {
 
     if opts.once || !is_tty() {
         let mut st = ClusterState::default();
-        rt.block_on(async {
-            if let Ok(metrics) = client.get_json("/api/metrics?window=60").await {
-                st.apply_live(&metrics);
+        let fetch_err: Option<String> = rt.block_on(async {
+            match client.get_json("/api/metrics?window=60").await {
+                Ok(metrics) => st.apply_live(&metrics),
+                Err(err) => return Some(format!("cannot reach {url}/api/metrics: {err}")),
             }
             if let Ok(cluster) = client.get_json("/api/cluster").await {
                 st.apply_cluster(&cluster);
@@ -144,7 +145,11 @@ pub fn run(config_dir: &Path, opts: TopOptions) -> Result<(), Failure> {
             if let Ok(groups) = client.get_json("/api/groups").await {
                 st.apply_groups(&groups);
             }
+            None
         });
+        if let Some(err) = fetch_err {
+            return Err(err.into());
+        }
         let (dcols, drows) = terminal_size();
         let cols = opts.cols.unwrap_or(dcols);
         let rows = opts.rows.unwrap_or(drows);
@@ -260,18 +265,27 @@ pub fn run(config_dir: &Path, opts: TopOptions) -> Result<(), Failure> {
                         let res = post_control(&c, "/api/benchmark/cancel", None).await;
                         let _ = action_res_tx.send(res).await;
                     }
-                    ActionReq::OpenLogs { group, launch } => {
+                    ActionReq::OpenLogs {
+                        stream_id,
+                        group,
+                        launch,
+                    } => {
                         if let Some(h) = log_task.take() {
                             h.abort();
                         }
                         let c2 = c.clone();
                         let tx2 = log_tx.clone();
                         log_task = Some(tokio::spawn(async move {
-                            if let Err(err) = c2.stream_logs(&group, launch.as_deref(), &tx2).await {
+                            if let Err(err) =
+                                c2.stream_logs(stream_id, &group, launch.as_deref(), &tx2).await
+                            {
                                 let _ = tx2
-                                    .send(ClientEvent::LogLine(format!("(log stream: {err})")))
+                                    .send(ClientEvent::LogLine {
+                                        stream_id,
+                                        line: format!("(log stream: {err})"),
+                                    })
                                     .await;
-                                let _ = tx2.send(ClientEvent::LogEnd).await;
+                                let _ = tx2.send(ClientEvent::LogEnd { stream_id }).await;
                             }
                         }));
                     }
@@ -292,6 +306,8 @@ pub fn run(config_dir: &Path, opts: TopOptions) -> Result<(), Failure> {
         modal: None,
         toast: None,
         paused: false,
+        next_log_stream_id: 1,
+        last_rows: 32,
     };
 
     loop {
@@ -299,7 +315,7 @@ pub fn run(config_dir: &Path, opts: TopOptions) -> Result<(), Failure> {
             ui_state.apply_event(ev);
         }
         while let Ok(res) = action_res_rx.try_recv() {
-            ui_state.apply_action_result(res);
+            ui_state.apply_action_result(res, &action_tx);
         }
         if let Some((_, _, at)) = &ui_state.toast
             && at.elapsed() >= Duration::from_secs(6)
@@ -309,6 +325,7 @@ pub fn run(config_dir: &Path, opts: TopOptions) -> Result<(), Failure> {
 
         let _ = take_resized();
         let (cols, rows) = terminal_size();
+        ui_state.last_rows = rows;
         let toast_ref = ui_state.toast.as_ref().map(|(m, e, _)| (m.clone(), *e));
         let ctx = RenderCtx {
             theme: ui_state.theme,
@@ -347,7 +364,11 @@ enum ActionReq {
         suites: Vec<String>,
     },
     CancelBenchmark,
-    OpenLogs { group: String, launch: Option<String> },
+    OpenLogs {
+        stream_id: u64,
+        group: String,
+        launch: Option<String>,
+    },
     CloseLogs,
 }
 
@@ -424,6 +445,8 @@ struct UiLoop {
     modal: Option<Modal>,
     toast: Option<(String, bool, Instant)>,
     paused: bool,
+    next_log_stream_id: u64,
+    last_rows: usize,
 }
 
 impl UiLoop {
@@ -436,30 +459,50 @@ impl UiLoop {
             ClientEvent::Live(val) if !self.paused => self.state.apply_live(&val),
             ClientEvent::Live(_) => {}
             ClientEvent::Cluster(val) => self.state.apply_cluster(&val),
-            ClientEvent::Groups(val) => self.state.apply_groups(&val),
+            ClientEvent::Groups(val) => {
+                self.state.apply_groups(&val);
+                if let Some(Modal::Models { selected }) = &mut self.modal {
+                    let max_idx = self.state.saved_groups.len().saturating_sub(1);
+                    if *selected > max_idx {
+                        *selected = max_idx;
+                    }
+                }
+            }
             ClientEvent::Operation(val) => self.state.apply_operation(&val),
             ClientEvent::Benchmark(val) => self.state.apply_benchmark(&val),
             ClientEvent::Disconnected(err) => {
                 self.state.connected = false;
                 self.state.connection_error = Some(err);
             }
-            ClientEvent::LogLine(line) => {
-                if let Some(Modal::Logs { lines, .. }) = &mut self.modal {
+            ClientEvent::LogLine { stream_id, line } => {
+                if let Some(Modal::Logs {
+                    stream_id: cur_id,
+                    lines,
+                    ..
+                }) = &mut self.modal
+                    && *cur_id == stream_id
+                {
                     if lines.len() >= 1000 {
                         lines.remove(0);
                     }
                     lines.push(line);
                 }
             }
-            ClientEvent::LogEnd => {
-                if let Some(Modal::Logs { ended, .. }) = &mut self.modal {
+            ClientEvent::LogEnd { stream_id } => {
+                if let Some(Modal::Logs {
+                    stream_id: cur_id,
+                    ended,
+                    ..
+                }) = &mut self.modal
+                    && *cur_id == stream_id
+                {
                     *ended = true;
                 }
             }
         }
     }
 
-    fn apply_action_result(&mut self, res: ActionResult) {
+    fn apply_action_result(&mut self, res: ActionResult, tx: &mpsc::Sender<ActionReq>) {
         match res {
             ActionResult::Accepted(msg) => self.set_toast(msg, false),
             ActionResult::Busy {
@@ -468,6 +511,9 @@ impl UiLoop {
                 active,
                 pending,
             } => {
+                if matches!(self.modal, Some(Modal::Logs { .. })) {
+                    let _ = tx.try_send(ActionReq::CloseLogs);
+                }
                 self.modal = Some(Modal::Confirm {
                     action,
                     title: "ACTIVE REQUESTS".into(),
@@ -482,6 +528,8 @@ impl UiLoop {
     }
 
     fn open_logs(&mut self, group: String, launch: Option<String>, tx: &mpsc::Sender<ActionReq>) {
+        let stream_id = self.next_log_stream_id;
+        self.next_log_stream_id = self.next_log_stream_id.wrapping_add(1).max(1);
         let mut initial_lines = Vec::new();
         if let Some(op) = &self.state.operation
             && op.group == group
@@ -491,6 +539,7 @@ impl UiLoop {
             initial_lines.push("─── live launch stream ───".into());
         }
         self.modal = Some(Modal::Logs {
+            stream_id,
             group: group.clone(),
             launch: launch.clone(),
             lines: initial_lines,
@@ -498,7 +547,11 @@ impl UiLoop {
             follow: true,
             ended: false,
         });
-        let _ = tx.try_send(ActionReq::OpenLogs { group, launch });
+        let _ = tx.try_send(ActionReq::OpenLogs {
+            stream_id,
+            group,
+            launch,
+        });
     }
 
     /// Returns `false` when the user quits.
@@ -697,6 +750,7 @@ impl UiLoop {
                 true
             }
             Some(Modal::Logs {
+                stream_id,
                 group,
                 launch,
                 lines,
@@ -704,33 +758,51 @@ impl UiLoop {
                 mut follow,
                 ended,
             }) => {
+                let visible_rows = self.last_rows.saturating_sub(6).clamp(8, 28).saturating_sub(2);
+                let max_scroll = lines.len().saturating_sub(visible_rows);
                 match key {
                     Key::Esc | Key::Char('q') | Key::Char('l') => {
                         let _ = tx.try_send(ActionReq::CloseLogs);
                         return true;
                     }
                     Key::Up | Key::Char('k') => {
-                        follow = false;
+                        if follow {
+                            scroll = max_scroll;
+                            follow = false;
+                        }
                         scroll = scroll.saturating_sub(1);
                     }
                     Key::Down | Key::Char('j') => {
-                        follow = false;
-                        scroll = scroll.saturating_add(1).min(lines.len());
+                        if follow {
+                            scroll = max_scroll;
+                            follow = false;
+                        }
+                        scroll = scroll.saturating_add(1).min(max_scroll);
                     }
                     Key::PageUp => {
-                        follow = false;
+                        if follow {
+                            scroll = max_scroll;
+                            follow = false;
+                        }
                         scroll = scroll.saturating_sub(10);
                     }
                     Key::PageDown => {
-                        follow = false;
-                        scroll = scroll.saturating_add(10).min(lines.len());
+                        if follow {
+                            scroll = max_scroll;
+                            follow = false;
+                        }
+                        scroll = scroll.saturating_add(10).min(max_scroll);
                     }
                     Key::Char('f') | Key::Char('F') => {
                         follow = !follow;
+                        if follow {
+                            scroll = max_scroll;
+                        }
                     }
                     _ => {}
                 }
                 self.modal = Some(Modal::Logs {
+                    stream_id,
                     group,
                     launch,
                     lines,
@@ -882,6 +954,7 @@ mod tests {
                 danger: true,
             }),
             Some(Modal::Logs {
+                stream_id: 1,
                 group: "glm53f".into(),
                 launch: Some("glm53f-20261203T220000Z-6014".into()),
                 lines: vec!["[rank 0 spark-0] [    OK    ] Start server.".into()],

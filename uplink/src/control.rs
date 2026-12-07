@@ -892,8 +892,10 @@ pub fn detect_thermal_throttles(live: &Value) -> Vec<(String, u64, Option<u64>, 
             continue;
         };
         for gpu in gpus {
-            let reasons: Vec<String> = gpu["throttle_reasons"]
-                .as_array()
+            let reasons: Vec<String> = gpu
+                .get("throttle")
+                .or_else(|| gpu.get("throttle_reasons"))
+                .and_then(Value::as_array)
                 .into_iter()
                 .flatten()
                 .filter_map(Value::as_str)
@@ -1036,27 +1038,42 @@ async fn start_service_step(
             .or(app.config.orbit_config.as_deref()),
     );
     let node = services::effective_node(cfg);
-    let (cmd, display) =
-        services::wrap_for_node(&node, &words, &app.config.ssh, &orbit_addrs)
+    let candidates =
+        services::wrap_for_node_candidates(&node, &words, &app.config.ssh, &orbit_addrs)
             .map_err(StepError::Failed)?;
     app.control.phase(id, "starting_service");
-    app.control.log(id, format!("$ {display}"));
     let timeout = Duration::from_secs(cfg.start_timeout_seconds.max(15));
-    let (status, lines) = run_logged(
-        app,
-        id,
-        cmd,
-        &format!("start service {}", cfg.id),
-        timeout,
-        Some(cancel),
-    )
-    .await?;
-    if !status.success() {
-        return Err(StepError::Failed(format!(
+    let mut last_fail: Option<String> = None;
+    for (idx, (cmd, display)) in candidates.into_iter().enumerate() {
+        app.control.log(id, format!("$ {display}"));
+        let (status, lines) = run_logged(
+            app,
+            id,
+            cmd,
+            &format!("start service {}", cfg.id),
+            timeout,
+            Some(cancel),
+        )
+        .await?;
+        if status.success() {
+            last_fail = None;
+            break;
+        }
+        last_fail = Some(format!(
             "starting service {} failed ({status}): {}",
             cfg.id,
             last_error(&lines)
-        )));
+        ));
+        if status.code() != Some(255) {
+            break;
+        }
+        if idx == 0 {
+            app.control
+                .log(id, format!("SSH failed on primary target for {node}; trying fallback"));
+        }
+    }
+    if let Some(err) = last_fail {
+        return Err(StepError::Failed(err));
     }
     app.control.phase(id, "loading");
     let deadline = Instant::now() + timeout;
@@ -1106,27 +1123,42 @@ async fn stop_service_step(
             .or(app.config.orbit_config.as_deref()),
     );
     let node = services::effective_node(cfg);
-    let (cmd, display) =
-        services::wrap_for_node(&node, &words, &app.config.ssh, &orbit_addrs)
+    let candidates =
+        services::wrap_for_node_candidates(&node, &words, &app.config.ssh, &orbit_addrs)
             .map_err(StepError::Failed)?;
     app.control.phase(id, "stopping_service");
-    app.control.log(id, format!("$ {display}"));
     let timeout = Duration::from_secs(cfg.stop_timeout_seconds.max(10));
-    let (status, lines) = run_logged(
-        app,
-        id,
-        cmd,
-        &format!("stop service {}", cfg.id),
-        timeout,
-        Some(cancel),
-    )
-    .await?;
-    if !status.success() {
-        return Err(StepError::Failed(format!(
+    let mut last_fail: Option<String> = None;
+    for (idx, (cmd, display)) in candidates.into_iter().enumerate() {
+        app.control.log(id, format!("$ {display}"));
+        let (status, lines) = run_logged(
+            app,
+            id,
+            cmd,
+            &format!("stop service {}", cfg.id),
+            timeout,
+            Some(cancel),
+        )
+        .await?;
+        if status.success() {
+            last_fail = None;
+            break;
+        }
+        last_fail = Some(format!(
             "stopping service {} failed ({status}): {}",
             cfg.id,
             last_error(&lines)
-        )));
+        ));
+        if status.code() != Some(255) {
+            break;
+        }
+        if idx == 0 {
+            app.control
+                .log(id, format!("SSH failed on primary target for {node}; trying fallback"));
+        }
+    }
+    if let Some(err) = last_fail {
+        return Err(StepError::Failed(err));
     }
     let st = services::probe_once(svc, &orbit_addrs).await;
     app.services.set_status(st);
@@ -1620,6 +1652,8 @@ pub struct OrbitRunSpec {
     /// Fabric transport override: `"auto"` (default, uses `[topology]`), `"direct"`, `"ring"`
     /// (`--roce-ring`), or `"chain"` (`--roce-chain`).
     pub roce_topology: Option<String>,
+    /// Use host CPU proxy relaying instead of NIC hardware hairpin (`--roce-proxy`; requires `--roce-ring` or `--roce-chain`).
+    pub roce_proxy: Option<bool>,
     pub host: Option<String>,
     pub port: Option<u16>,
     pub served_model_name: Option<String>,
@@ -2009,6 +2043,11 @@ pub fn build_orbit_run(
 
     if let Some(flag) = roce_flag {
         args.push(flag.into());
+        if spec.roce_proxy == Some(true) {
+            args.push("--roce-proxy".into());
+        }
+    } else if spec.roce_proxy == Some(true) {
+        return Err("roce_proxy requires --roce-ring or --roce-chain transport".into());
     }
 
     if let Some(name) = spec.name.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
@@ -2065,7 +2104,7 @@ pub fn build_orbit_run(
         args.push(storage.to_owned());
     }
     if let Some(sz) = spec.embedding_table_cache_size.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        if !is_safe_size_spec(sz) {
+        if sz.starts_with('-') || !is_safe_size_spec(sz) {
             return Err(format!("invalid embedding_table_cache_size '{sz}'"));
         }
         args.push("--embedding-table-cache-size".into());
@@ -2171,17 +2210,18 @@ pub async fn launch_custom(
     {
         return Err(Refusal::Busy(Box::new(running_op)));
     }
+    app.invalidate().await;
     let ls = app
         .ls()
         .await
         .map_err(|e| Refusal::BadRequest(e.0))?;
-    let held = holders(&ls, &spec.nodes);
-    let label = spec
+    let held = holders(&ls, &built.nodes);
+    let explicit_name = spec
         .name
         .as_deref()
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or(&spec.core)
-        .to_owned();
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let label = explicit_name.unwrap_or(spec.core.trim()).to_owned();
     if !held.is_empty() {
         return Err(Refusal::Held {
             group: label,
@@ -2199,10 +2239,10 @@ pub async fn launch_custom(
         .control
         .begin("launch", &label, Vec::new(), initial_phase, warning, key)
         .map_err(Refusal::Busy)?;
-    if let Some(rank0) = built.nodes.first() {
+    if let (Some(name), Some(rank0)) = (explicit_name, built.nodes.first()) {
         let port = spec.port.unwrap_or(8000);
         app.store
-            .set_group_url_hint(label.clone(), format!("http://{rank0}:{port}"));
+            .set_group_url_hint(name.to_owned(), format!("http://{rank0}:{port}"));
     }
     let plan = Plan {
         nodes: built.nodes,
@@ -2254,6 +2294,10 @@ pub async fn remove_group(app: &Arc<App>, name: &str, key: &str) -> Result<Value
     if !is_safe_token(name, false) {
         return Err(Refusal::BadRequest(format!("invalid group name '{name}'")));
     }
+    if let Some(running_op) = app.control.running() {
+        return Err(Refusal::Busy(Box::new(running_op)));
+    }
+    app.invalidate().await;
     let ls = app.ls().await.map_err(|e| Refusal::BadRequest(e.0))?;
     if !ls.saved.iter().any(|s| s.name == name) {
         return Err(Refusal::Unknown(name.to_owned()));

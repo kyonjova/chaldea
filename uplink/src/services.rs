@@ -23,6 +23,8 @@ use crate::prom::parse_http_url;
 const PROBE_TIMEOUT: Duration = Duration::from_millis(1500);
 const POLL_INTERVAL: Duration = Duration::from_secs(2);
 const DYNAMIC_FILE: &str = "services.json";
+const MAX_DYNAMIC_SERVICES: usize = 64;
+const MAX_PROBE_BYTES: u64 = 1024 * 1024;
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ServiceStatus {
@@ -80,6 +82,7 @@ pub enum ServiceError {
 struct RegistryInner {
     static_entries: BTreeMap<String, ServiceConfig>,
     dynamic_entries: BTreeMap<String, ServiceConfig>,
+    dynamic_stamp: Option<crate::keys::FileStamp>,
     statuses: BTreeMap<String, ServiceStatus>,
     state_dir: PathBuf,
 }
@@ -152,8 +155,11 @@ pub fn validate_service_config(
             "invalid service id '{id}' (use 1-64 lowercase letters, digits, '-' or '_')"
         ));
     }
-    if parse_http_url(&cfg.url).is_none() {
-        return Err(format!("invalid service url '{}'", cfg.url));
+    if !cfg.url.starts_with("http://") || parse_http_url(&cfg.url).is_none() {
+        return Err(format!(
+            "invalid service url '{}' (must be a valid http://host[:port] URL)",
+            cfg.url
+        ));
     }
     if let Some(pub_url) = &cfg.public_url
         && parse_http_url(pub_url).is_none()
@@ -180,6 +186,12 @@ pub fn validate_service_config(
             }
         }
         ServiceDriver::Systemd => {
+            if !allow_command_driver && !cfg.systemd_user {
+                return Err(
+                    "system-level systemd units (systemd_user=false) cannot be registered over HTTP; configure them in uplink.toml or via `chaldea service add --system-unit`"
+                        .into(),
+                );
+            }
             let unit = cfg.unit.as_deref().map(str::trim).unwrap_or("");
             if !is_valid_systemd_unit(unit) {
                 return Err(format!(
@@ -240,18 +252,64 @@ pub fn load_dynamic_file(state_dir: &Path) -> Vec<ServiceConfig> {
     serde_json::from_str::<Vec<ServiceConfig>>(&text).unwrap_or_default()
 }
 
+fn dynamic_file_stamp(state_dir: &Path) -> Option<crate::keys::FileStamp> {
+    std::fs::metadata(state_dir.join(DYNAMIC_FILE))
+        .ok()
+        .map(|m| crate::keys::stamp_of(&m))
+}
+
 pub fn save_dynamic_file(state_dir: &Path, list: &[ServiceConfig]) -> Result<(), String> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+
     std::fs::create_dir_all(state_dir)
         .map_err(|e| format!("cannot create {}: {e}", state_dir.display()))?;
     let path = state_dir.join(DYNAMIC_FILE);
-    let tmp = state_dir.join(format!("{DYNAMIC_FILE}.tmp"));
+    let mut nonce = [0u8; 8];
+    let _ = getrandom::fill(&mut nonce);
+    let hex_nonce: String = nonce.iter().map(|b| format!("{b:02x}")).collect();
+    let tmp = state_dir.join(format!(
+        "{DYNAMIC_FILE}.{}.{hex_nonce}.tmp",
+        std::process::id()
+    ));
     let body = serde_json::to_string_pretty(list)
         .map_err(|e| format!("cannot serialize services: {e}"))?;
-    std::fs::write(&tmp, format!("{body}\n"))
-        .map_err(|e| format!("cannot write {}: {e}", tmp.display()))?;
-    std::fs::rename(&tmp, &path)
-        .map_err(|e| format!("cannot replace {}: {e}", path.display()))?;
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&tmp)
+        .map_err(|e| format!("cannot create {}: {e}", tmp.display()))?;
+    if let Err(e) = file
+        .write_all(format!("{body}\n").as_bytes())
+        .and_then(|()| file.sync_all())
+        .and_then(|()| std::fs::rename(&tmp, &path))
+    {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("cannot replace {}: {e}", path.display()));
+    }
     Ok(())
+}
+
+impl RegistryInner {
+    fn sync_dynamic_from_disk(&mut self) {
+        let current_stamp = dynamic_file_stamp(&self.state_dir);
+        if current_stamp == self.dynamic_stamp {
+            return;
+        }
+        let mut reloaded = BTreeMap::new();
+        for svc in load_dynamic_file(&self.state_dir) {
+            if !self.static_entries.contains_key(&svc.id)
+                && validate_service_config(&svc, true).is_ok()
+            {
+                reloaded.insert(svc.id.clone(), svc);
+            }
+        }
+        self.statuses
+            .retain(|id, _| self.static_entries.contains_key(id) || reloaded.contains_key(id));
+        self.dynamic_entries = reloaded;
+        self.dynamic_stamp = current_stamp;
+    }
 }
 
 impl ServiceRegistry {
@@ -273,6 +331,7 @@ impl ServiceRegistry {
             }
         }
         let mut dynamic_entries = BTreeMap::new();
+        let dynamic_stamp = dynamic_file_stamp(&state_dir);
         for svc in load_dynamic_file(&state_dir) {
             if !static_entries.contains_key(&svc.id) && validate_service_config(&svc, true).is_ok() {
                 dynamic_entries.insert(svc.id.clone(), svc);
@@ -282,6 +341,7 @@ impl ServiceRegistry {
             inner: Mutex::new(RegistryInner {
                 static_entries,
                 dynamic_entries,
+                dynamic_stamp,
                 statuses: BTreeMap::new(),
                 state_dir,
             }),
@@ -289,7 +349,8 @@ impl ServiceRegistry {
     }
 
     pub fn list_configs(&self) -> Vec<RegisteredService> {
-        let inner = self.inner.lock().unwrap();
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.sync_dynamic_from_disk();
         let mut out = Vec::with_capacity(inner.static_entries.len() + inner.dynamic_entries.len());
         for cfg in inner.static_entries.values() {
             out.push(RegisteredService {
@@ -309,7 +370,8 @@ impl ServiceRegistry {
     }
 
     pub fn get(&self, id: &str) -> Option<RegisteredService> {
-        let inner = self.inner.lock().unwrap();
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.sync_dynamic_from_disk();
         if let Some(cfg) = inner.static_entries.get(id) {
             return Some(RegisteredService {
                 config: cfg.clone(),
@@ -337,7 +399,8 @@ impl ServiceRegistry {
             }
         }
         validate_service_config(&cfg, allow_command_driver).map_err(ServiceError::BadRequest)?;
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.sync_dynamic_from_disk();
         if inner.static_entries.contains_key(&cfg.id) {
             return Err(ServiceError::Conflict(format!(
                 "service '{}' is statically configured in uplink.toml",
@@ -350,12 +413,18 @@ impl ServiceRegistry {
                 cfg.id
             )));
         }
+        if inner.dynamic_entries.len() >= MAX_DYNAMIC_SERVICES {
+            return Err(ServiceError::BadRequest(format!(
+                "maximum of {MAX_DYNAMIC_SERVICES} dynamic services reached"
+            )));
+        }
         inner.dynamic_entries.insert(cfg.id.clone(), cfg.clone());
         let list: Vec<ServiceConfig> = inner.dynamic_entries.values().cloned().collect();
         if let Err(err) = save_dynamic_file(&inner.state_dir, &list) {
             inner.dynamic_entries.remove(&cfg.id);
             return Err(ServiceError::Internal(err));
         }
+        inner.dynamic_stamp = dynamic_file_stamp(&inner.state_dir);
         Ok(RegisteredService {
             config: cfg,
             source: "dynamic",
@@ -363,7 +432,8 @@ impl ServiceRegistry {
     }
 
     pub fn deregister_dynamic(&self, id: &str) -> Result<ServiceConfig, ServiceError> {
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.sync_dynamic_from_disk();
         if inner.static_entries.contains_key(id) {
             return Err(ServiceError::Conflict(format!(
                 "service '{id}' is defined in uplink.toml; remove it from uplink.toml instead"
@@ -378,23 +448,30 @@ impl ServiceRegistry {
             inner.dynamic_entries.insert(id.to_owned(), removed);
             return Err(ServiceError::Internal(err));
         }
+        inner.dynamic_stamp = dynamic_file_stamp(&inner.state_dir);
         Ok(removed)
     }
 
     pub fn set_status(&self, status: ServiceStatus) {
         self.inner
             .lock()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .statuses
             .insert(status.id.clone(), status);
     }
 
     pub fn status(&self, id: &str) -> Option<ServiceStatus> {
-        self.inner.lock().unwrap().statuses.get(id).cloned()
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .statuses
+            .get(id)
+            .cloned()
     }
 
     pub fn all_statuses(&self) -> Vec<ServiceStatus> {
-        let inner = self.inner.lock().unwrap();
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.sync_dynamic_from_disk();
         let mut out = Vec::new();
         let configs = inner
             .static_entries
@@ -420,7 +497,7 @@ impl ServiceRegistry {
     /// Running services with `warn_on_flare_overlap = true` that sit on any of `target_nodes`
     /// (or any node when `target_nodes` is empty).
     pub fn overlapping_warnings(&self, target_nodes: &[String]) -> Vec<(String, String)> {
-        let inner = self.inner.lock().unwrap();
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let mut hits = Vec::new();
         for st in inner.statuses.values() {
             if !st.warn_on_flare_overlap || st.state == "stopped" {
@@ -448,11 +525,13 @@ pub fn effective_node(cfg: &ServiceConfig) -> String {
 }
 
 pub fn is_local_node(node: &str) -> bool {
+    let trimmed = node.trim();
+    if trimmed.eq_ignore_ascii_case("localhost") || trimmed == "127.0.0.1" || trimmed == "::1" {
+        return true;
+    }
     let local = crate::sys::hostname_short();
-    let short = node.split('.').next().unwrap_or(node);
+    let short = trimmed.split('.').next().unwrap_or(trimmed);
     short.eq_ignore_ascii_case(&local)
-        || short.eq_ignore_ascii_case("localhost")
-        || short == "127.0.0.1"
 }
 
 fn default_status(cfg: &ServiceConfig, source: &str) -> ServiceStatus {
@@ -516,21 +595,23 @@ async fn http_get_raw(
 ) -> Result<(u16, String, u64), String> {
     let started = Instant::now();
     tokio::time::timeout(PROBE_TIMEOUT, async {
+        let host_hdr = crate::prom::format_host_header(host, port);
         let mut stream = TcpStream::connect((host, port))
             .await
-            .map_err(|e| format!("connect {host}:{port}: {e}"))?;
+            .map_err(|e| format!("connect {host_hdr}: {e}"))?;
         let req = format!(
-            "GET {path} HTTP/1.1\r\nHost: {host}:{port}\r\nAccept: application/json, */*\r\nConnection: close\r\n\r\n"
+            "GET {path} HTTP/1.1\r\nHost: {host_hdr}\r\nAccept: application/json, */*\r\nConnection: close\r\n\r\n"
         );
         stream
             .write_all(req.as_bytes())
             .await
-            .map_err(|e| format!("write {host}:{port}: {e}"))?;
+            .map_err(|e| format!("write {host_hdr}: {e}"))?;
         let mut raw = Vec::with_capacity(4096);
         stream
+            .take(MAX_PROBE_BYTES)
             .read_to_end(&mut raw)
             .await
-            .map_err(|e| format!("read {host}:{port}: {e}"))?;
+            .map_err(|e| format!("read {host_hdr}: {e}"))?;
         let split = raw
             .windows(4)
             .position(|w| w == b"\r\n\r\n")
@@ -568,7 +649,13 @@ fn pid_alive(path: &Path) -> bool {
     let Ok(pid) = text.trim().parse::<u32>() else {
         return false;
     };
-    pid > 0 && Path::new(&format!("/proc/{pid}")).exists()
+    if pid == 0 {
+        return false;
+    }
+    match std::fs::read(format!("/proc/{pid}/cmdline")) {
+        Ok(cmdline) => !cmdline.is_empty(),
+        Err(_) => false,
+    }
 }
 
 fn extract_models_from_json(text: &str) -> Vec<String> {
@@ -736,43 +823,89 @@ pub fn lifecycle_words(cfg: &ServiceConfig, start: bool) -> Result<Vec<String>, 
     }
 }
 
-/// Wrap `words` for execution locally (if `node` is controller) or via SSH on a peer Spark.
-pub fn wrap_for_node(
-    node: &str,
-    words: &[String],
-    ssh: &SshConfig,
-    orbit_addrs: &HashMap<String, String>,
-) -> Result<(Command, String), String> {
-    let Some((prog, args)) = words.split_first() else {
-        return Err("empty command".into());
-    };
-    if is_local_node(node) {
-        let mut cmd = Command::new(prog);
-        cmd.args(args).stdin(Stdio::null()).kill_on_drop(true);
-        return Ok((cmd, words.join(" ")));
-    }
-    let candidates = crate::ssh::candidate_targets(node, ssh, orbit_addrs);
-    let target = candidates
-        .into_iter()
-        .next()
-        .ok_or_else(|| format!("no SSH target available for node '{node}'"))?;
-    let remote = crate::maint::shell_join(words);
+fn build_ssh_command(target: &str, remote: &str, allocate_pty: bool) -> Command {
     let mut cmd = Command::new("ssh");
+    if allocate_pty {
+        cmd.arg("-tt");
+    }
     cmd.args([
         "-o",
         "BatchMode=yes",
         "-o",
         "ConnectTimeout=5",
         "-o",
+        "ServerAliveInterval=5",
+        "-o",
+        "ServerAliveCountMax=2",
+        "-o",
         "StrictHostKeyChecking=accept-new",
-        &target,
         "--",
-        &remote,
+        target,
+        remote,
     ])
     .stdin(Stdio::null())
     .kill_on_drop(true);
-    let display = format!("ssh {target} -- {remote}");
-    Ok((cmd, display))
+    cmd
+}
+
+/// Build all candidate commands for executing `words` locally or over SSH (with `orbit.toml` IP
+/// fallbacks when hostname SSH fails with exit code 255).
+pub fn wrap_for_node_candidates(
+    node: &str,
+    words: &[String],
+    ssh: &SshConfig,
+    orbit_addrs: &HashMap<String, String>,
+) -> Result<Vec<(Command, String)>, String> {
+    let Some((prog, args)) = words.split_first() else {
+        return Err("empty command".into());
+    };
+    if is_local_node(node) {
+        let mut cmd = Command::new(prog);
+        cmd.args(args).stdin(Stdio::null()).kill_on_drop(true);
+        return Ok(vec![(cmd, words.join(" "))]);
+    }
+    let candidates = crate::ssh::candidate_targets(node, ssh, orbit_addrs);
+    if candidates.is_empty() {
+        return Err(format!("no SSH target available for node '{node}'"));
+    }
+    let remote = crate::maint::shell_join(words);
+    Ok(candidates
+        .into_iter()
+        .map(|target| {
+            let cmd = build_ssh_command(&target, &remote, false);
+            let display = format!("ssh -- {target} {remote}");
+            (cmd, display)
+        })
+        .collect())
+}
+
+fn wrap_for_node_log_stream(
+    node: &str,
+    words: &[String],
+    ssh: &SshConfig,
+    orbit_addrs: &HashMap<String, String>,
+) -> Result<Command, String> {
+    let Some((prog, args)) = words.split_first() else {
+        return Err("empty command".into());
+    };
+    if is_local_node(node) {
+        let mut cmd = Command::new(prog);
+        cmd.args(args).stdin(Stdio::null()).kill_on_drop(true);
+        return Ok(cmd);
+    }
+    let candidates = crate::ssh::candidate_targets(node, ssh, orbit_addrs);
+    // Prefer an explicit orbit.toml IP target when present for streaming logs (no fallback loop).
+    let target = candidates
+        .iter()
+        .find(|t| {
+            let host_part = t.rsplit_once('@').map_or(t.as_str(), |(_, h)| h);
+            host_part.parse::<std::net::IpAddr>().is_ok()
+        })
+        .or_else(|| candidates.first())
+        .cloned()
+        .ok_or_else(|| format!("no SSH target available for node '{node}'"))?;
+    let remote = crate::maint::shell_join(words);
+    Ok(build_ssh_command(&target, &remote, true))
 }
 
 pub enum LogSource {
@@ -803,7 +936,7 @@ pub fn build_log_source(
                 "200".into(),
                 name.to_owned(),
             ];
-            let (mut cmd, _) = wrap_for_node(&node, &words, ssh, orbit_addrs)?;
+            let mut cmd = wrap_for_node_log_stream(&node, &words, ssh, orbit_addrs)?;
             cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
             Ok(LogSource::Command(cmd))
         }
@@ -826,7 +959,7 @@ pub fn build_log_source(
                 "-f".into(),
                 "--no-pager".into(),
             ]);
-            let (mut cmd, _) = wrap_for_node(&node, &words, ssh, orbit_addrs)?;
+            let mut cmd = wrap_for_node_log_stream(&node, &words, ssh, orbit_addrs)?;
             cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
             Ok(LogSource::Command(cmd))
         }
@@ -847,7 +980,7 @@ pub fn build_log_source(
                     "-F".into(),
                     log_path.display().to_string(),
                 ];
-                let (mut cmd, _) = wrap_for_node(&node, &words, ssh, orbit_addrs)?;
+                let mut cmd = wrap_for_node_log_stream(&node, &words, ssh, orbit_addrs)?;
                 cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
                 Ok(LogSource::Command(cmd))
             }

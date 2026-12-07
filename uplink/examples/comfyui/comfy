@@ -92,12 +92,24 @@ is_running() {
     return 0
 }
 
+probe_host() {
+    case "$LISTEN" in
+        0.0.0.0|""|"::") echo "127.0.0.1" ;;
+        *)               echo "$LISTEN" ;;
+    esac
+}
+
 web_answering() {
-    curl -fs -o /dev/null --max-time 2 "http://127.0.0.1:$PORT/system_stats" 2>/dev/null
+    local host url_host
+    host="$(probe_host)"
+    if [[ "$host" == *:* && "$host" != \[*\] ]]; then url_host="[$host]"; else url_host="$host"; fi
+    curl -fs -o /dev/null --max-time 2 "http://$url_host:$PORT/system_stats" 2>/dev/null
 }
 
 port_in_use() {
-    (exec 3<>"/dev/tcp/127.0.0.1/$PORT") 2>/dev/null
+    local host
+    host="$(probe_host)"
+    (exec 3<>"/dev/tcp/$host/$PORT") 2>/dev/null
 }
 
 version_string() {

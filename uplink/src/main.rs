@@ -375,6 +375,9 @@ fn stop(state_dir: &Path) -> Result<(), Failure> {
     let Some(pid) = running_pid(state_dir) else {
         return Err("no uplink is running".into());
     };
+    if pid == std::process::id() as i32 {
+        return Err("pid file points to this process; refusing to signal self".into());
+    }
     // SAFETY: kill only sends a signal to the process the pid file names.
     if unsafe { libc::kill(pid, libc::SIGTERM) } != 0 {
         return Err(format!(
@@ -397,7 +400,7 @@ fn local_health_url(listen: &str, use_tls: bool) -> String {
     let host_port = listen
         .strip_prefix("0.0.0.0:")
         .map(|p| format!("127.0.0.1:{p}"))
-        .or_else(|| listen.strip_prefix("[::]:").map(|p| format!("127.0.0.1:{p}")))
+        .or_else(|| listen.strip_prefix("[::]:").map(|p| format!("[::1]:{p}")))
         .unwrap_or_else(|| listen.to_owned());
     let scheme = if use_tls { "https" } else { "http" };
     format!("{scheme}://{host_port}")
@@ -551,7 +554,13 @@ fn status(directory: &Path, state_dir: &Path) -> Result<ExitCode, Failure> {
         eprintln!("uplink is not running");
         return Ok(ExitCode::from(3));
     };
-    let cfg = Config::load(directory).unwrap_or_default();
+    let cfg = match Config::load(directory) {
+        Ok(cfg) => cfg,
+        Err(err) => {
+            eprintln!("warning: cannot load {}: {err}", directory.join("uplink.toml").display());
+            Config::default()
+        }
+    };
     let listen = cfg.listen;
     let ca_cert = cfg.tls.as_ref().map(|t| tls::default_ca_for(&t.cert));
     println!(
@@ -560,33 +569,42 @@ fn status(directory: &Path, state_dir: &Path) -> Result<ExitCode, Failure> {
         log_file(state_dir).display()
     );
     let url = local_health_url(&listen, cfg.tls.is_some());
-    if let Ok(client) = tui::client::UplinkClient::new_with_ca(&url, String::new(), ca_cert)
-        && let Ok(rt) = tokio::runtime::Builder::new_current_thread()
+    let mut healthy = false;
+    match tui::client::UplinkClient::new_with_ca(&url, String::new(), ca_cert) {
+        Ok(client) => match tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
-    {
-        match rt.block_on(client.get_json("/api/health")) {
-            Ok(health) => {
-                let ver = health["version"].as_str().unwrap_or("?");
-                let flare = health["flare"]["version"].as_str().unwrap_or("unknown");
-                let stream = &health["metrics_stream"];
-                let alive = stream["alive"].as_bool().unwrap_or(false);
-                let samples = stream["samples"].as_u64().unwrap_or(0);
-                let restarts = stream["restarts"].as_u64().unwrap_or(0);
-                println!(
-                    "health: ok (chaldea {ver}, flare {flare}, metrics stream {}, {samples} samples, {restarts} restarts)",
-                    if alive { "alive" } else { "down" }
-                );
-                if let Some(err) = stream["last_error"].as_str() {
-                    println!("last stream error: {err}");
+        {
+            Ok(rt) => match rt.block_on(client.get_json("/api/health")) {
+                Ok(health) => {
+                    let ver = health["version"].as_str().unwrap_or("?");
+                    let flare = health["flare"]["version"].as_str().unwrap_or("unknown");
+                    let stream = &health["metrics_stream"];
+                    let alive = stream["alive"].as_bool().unwrap_or(false);
+                    let samples = stream["samples"].as_u64().unwrap_or(0);
+                    let restarts = stream["restarts"].as_u64().unwrap_or(0);
+                    println!(
+                        "health: ok (chaldea {ver}, flare {flare}, metrics stream {}, {samples} samples, {restarts} restarts)",
+                        if alive { "alive" } else { "down" }
+                    );
+                    if let Some(err) = stream["last_error"].as_str() {
+                        println!("last stream error: {err}");
+                    }
+                    healthy = true;
                 }
-            }
-            Err(err) => {
-                eprintln!("health check ({url}/api/health) failed: {err}");
-            }
-        }
+                Err(err) => {
+                    eprintln!("health check ({url}/api/health) failed: {err}");
+                }
+            },
+            Err(err) => eprintln!("health check runtime error: {err}"),
+        },
+        Err(err) => eprintln!("health check client error ({url}): {err}"),
     }
-    Ok(ExitCode::SUCCESS)
+    Ok(if healthy {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    })
 }
 
 /// Start this executable again without `--detach`, detached from the terminal.
@@ -775,18 +793,23 @@ async fn serve(directory: PathBuf, state_dir: PathBuf, uplink: Uplink) -> Result
     });
     let mut graceful_rx = shutdown_rx.clone();
     let router = api::router(app);
-    if let Some(acceptor) = tls_acceptor {
+    let serve_result: Result<(), Failure> = if let Some(acceptor) = tls_acceptor {
         eprintln!("uplink: serving https://{address}/api (TLS enabled; Ctrl-C stops)");
-        let tls_listener = tls::TlsListener::new(listener, acceptor)?;
-        let server = axum::serve(tls_listener, router).with_graceful_shutdown(async move {
-            let _ = graceful_rx.wait_for(|&stopped| stopped).await;
-        });
-        tokio::select! {
-            result = server => result?,
-            _ = async {
-                let _ = shutdown_rx.wait_for(|&stopped| stopped).await;
-                tokio::time::sleep(Duration::from_secs(2)).await;
-            } => {}
+        match tls::TlsListener::new(listener, acceptor) {
+            Ok(tls_listener) => {
+                let server =
+                    axum::serve(tls_listener, router).with_graceful_shutdown(async move {
+                        let _ = graceful_rx.wait_for(|&stopped| stopped).await;
+                    });
+                tokio::select! {
+                    result = server => result.map_err(Into::into),
+                    _ = async {
+                        let _ = shutdown_rx.wait_for(|&stopped| stopped).await;
+                        tokio::time::sleep(Duration::from_secs(2)).await;
+                    } => Ok(()),
+                }
+            }
+            Err(err) => Err(err.into()),
         }
     } else {
         eprintln!("uplink: serving http://{address}/api (Ctrl-C stops)");
@@ -794,14 +817,14 @@ async fn serve(directory: PathBuf, state_dir: PathBuf, uplink: Uplink) -> Result
             let _ = graceful_rx.wait_for(|&stopped| stopped).await;
         });
         tokio::select! {
-            result = server => result?,
+            result = server => result.map_err(Into::into),
             // Open event streams would hold a graceful shutdown open; give it two seconds.
             _ = async {
                 let _ = shutdown_rx.wait_for(|&stopped| stopped).await;
                 tokio::time::sleep(Duration::from_secs(2)).await;
-            } => {}
+            } => Ok(()),
         }
-    }
+    };
     signal_task.abort();
     watcher.abort();
     prom_watcher.abort();
@@ -817,7 +840,7 @@ async fn serve(directory: PathBuf, state_dir: PathBuf, uplink: Uplink) -> Result
     let _ = local_sampler.join();
     let _ = fs::remove_file(pid_file(&state_dir));
     eprintln!("uplink: stopped");
-    Ok(())
+    serve_result
 }
 
 fn run(cli: Cli) -> Result<ExitCode, Failure> {

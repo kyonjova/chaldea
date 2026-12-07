@@ -209,8 +209,21 @@ impl Maintenance {
     }
 }
 
+fn is_valid_maint_node(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 128
+        && !s.starts_with('-')
+        && !s.contains("..")
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
+}
+
 fn is_local_node(node: &str, local_short: &str) -> bool {
-    let left = node.split('.').next().unwrap_or(node);
+    let trimmed = node.trim();
+    if trimmed.eq_ignore_ascii_case("localhost") || trimmed == "127.0.0.1" || trimmed == "::1" {
+        return true;
+    }
+    let left = trimmed.split('.').next().unwrap_or(trimmed);
     !left.is_empty() && left.eq_ignore_ascii_case(local_short)
 }
 
@@ -274,6 +287,11 @@ async fn audit_maint(app: &App, job: &MaintenanceJob, event: &str) {
 }
 
 fn check_cluster_idle(app: &App, force: bool) -> Result<(), MaintError> {
+    if app.control.snapshot().is_some_and(|op| op.state == "running") {
+        return Err(MaintError::Conflict(
+            "a cluster control operation is already running".into(),
+        ));
+    }
     if force {
         return Ok(());
     }
@@ -281,7 +299,7 @@ fn check_cluster_idle(app: &App, force: bool) -> Result<(), MaintError> {
     if !serving.is_empty() {
         let names: Vec<&str> = serving.iter().map(|(n, _)| n.as_str()).collect();
         return Err(MaintError::Conflict(format!(
-            "stop serving model(s) ({}) before running OS/firmware updates, or pass force=true",
+            "stop serving model(s) ({}) before running OS/firmware maintenance, or pass force=true",
             names.join(", ")
         )));
     }
@@ -289,7 +307,34 @@ fn check_cluster_idle(app: &App, force: bool) -> Result<(), MaintError> {
         && comfy.state != "stopped"
     {
         return Err(MaintError::Conflict(
-            "stop ComfyUI before running OS/firmware updates, or pass force=true".into(),
+            "stop ComfyUI before running OS/firmware maintenance, or pass force=true".into(),
+        ));
+    }
+    let active_services: Vec<String> = app
+        .services
+        .all_statuses()
+        .into_iter()
+        .filter(|s| s.state != "stopped")
+        .map(|s| s.id)
+        .collect();
+    if !active_services.is_empty() {
+        return Err(MaintError::Conflict(format!(
+            "stop running service(s) ({}) before running OS/firmware maintenance, or pass force=true",
+            active_services.join(", ")
+        )));
+    }
+    let (cur_bench, _) = app.bench.snapshot();
+    if cur_bench.is_some_and(|b| b.state == "running") {
+        return Err(MaintError::Conflict(
+            "a benchmark is currently running; wait or cancel it before maintenance, or pass force=true"
+                .into(),
+        ));
+    }
+    let (cur_dl, _) = app.catalog.download_snapshot();
+    if cur_dl.is_some_and(|d| d.state == "running") {
+        return Err(MaintError::Conflict(
+            "a download or core push is currently running; wait or cancel it before maintenance, or pass force=true"
+                .into(),
         ));
     }
     Ok(())
@@ -307,17 +352,36 @@ pub async fn start_update(
             "maintenance.upgrade_cmd is empty in uplink.toml".into(),
         ));
     }
-    if app.control.snapshot().is_some_and(|op| op.state == "running") {
-        return Err(MaintError::Conflict(
-            "a cluster control operation is already running".into(),
-        ));
-    }
     check_cluster_idle(app, req.force)?;
 
     let local_short = hostname_short();
     let raw_nodes = if !req.nodes.is_empty() {
-        req.nodes
+        let mut validated = Vec::with_capacity(req.nodes.len());
+        for raw in &req.nodes {
+            let trimmed = raw.trim();
+            if !is_valid_maint_node(trimmed) {
+                return Err(MaintError::BadRequest(format!(
+                    "invalid node name '{raw}'"
+                )));
+            }
+            if !crate::api::is_known_cluster_node(app, trimmed) {
+                return Err(MaintError::BadRequest(format!(
+                    "unknown cluster node '{trimmed}'"
+                )));
+            }
+            if !validated.iter().any(|existing: &String| existing.eq_ignore_ascii_case(trimmed)) {
+                validated.push(trimmed.to_owned());
+            }
+        }
+        validated
     } else if !app.config.maintenance.nodes.is_empty() {
+        for raw in &app.config.maintenance.nodes {
+            if !is_valid_maint_node(raw.trim()) {
+                return Err(MaintError::BadRequest(format!(
+                    "invalid configured maintenance node '{raw}'"
+                )));
+            }
+        }
         app.config.maintenance.nodes.clone()
     } else {
         let mut discovered = app.store.node_names();
@@ -375,13 +439,19 @@ pub async fn start_update(
     let (cancel_tx, cancel_rx) = watch::channel(None);
     let job = {
         let mut inner = app.maint.inner.lock().unwrap();
-        if let Some(cur) = &inner.current
-            && Maintenance::is_active_state(cur.state)
-        {
-            return Err(MaintError::Conflict(format!(
-                "maintenance job {} is already running ({})",
-                cur.id, cur.state
-            )));
+        if let Some(cur) = &inner.current {
+            if Maintenance::is_active_state(cur.state) {
+                return Err(MaintError::Conflict(format!(
+                    "maintenance job {} is already running ({})",
+                    cur.id, cur.state
+                )));
+            }
+            if cur.state == "awaiting_reboot" {
+                return Err(MaintError::Conflict(format!(
+                    "maintenance job {} is awaiting reboot; confirm reboot or dismiss it first",
+                    cur.id
+                )));
+            }
         }
         inner.next_id += 1;
         let id = inner.next_id;
@@ -462,7 +532,32 @@ pub async fn confirm_reboot(
                 .cloned()
                 .collect()
         } else {
-            req.nodes.clone()
+            let mut validated = Vec::with_capacity(req.nodes.len());
+            for raw in &req.nodes {
+                let trimmed = raw.trim();
+                if !is_valid_maint_node(trimmed) {
+                    return Err(MaintError::BadRequest(format!(
+                        "invalid node name '{raw}'"
+                    )));
+                }
+                let Some(st) = job.nodes.get(trimmed) else {
+                    return Err(MaintError::BadRequest(format!(
+                        "node '{trimmed}' was not part of maintenance job {}",
+                        job.id
+                    )));
+                };
+                let eligible = st.status == "upgraded" || (req.force && st.status == "failed");
+                if !eligible {
+                    return Err(MaintError::Conflict(format!(
+                        "node '{trimmed}' is {} (not eligible for reboot)",
+                        st.status
+                    )));
+                }
+                if !validated.iter().any(|existing: &String| existing == trimmed) {
+                    validated.push(trimmed.to_owned());
+                }
+            }
+            validated
         };
         if selected.is_empty() {
             return Err(MaintError::BadRequest(
@@ -639,6 +734,12 @@ async fn run_reboot_pipeline(
         .await;
     }
 
+    let cancelled = cancel_rx.borrow().clone();
+    if let Some(by) = cancelled {
+        finish_cancelled(&app, id, &by).await;
+        return;
+    }
+
     if let Some(snap) = app.maint.update_job(id, |j| {
         j.finished_at = Some(now_millis());
         j.state = if j.any_failed { "failed" } else { "succeeded" };
@@ -663,9 +764,23 @@ async fn forward_stream(
     node: String,
     stream: impl AsyncRead + Unpin,
 ) {
-    let mut lines = BufReader::new(stream).lines();
-    while let Ok(Some(line)) = lines.next_line().await {
-        app.maint.push_line(id, &node, line);
+    let mut reader = BufReader::new(stream);
+    let mut buf = Vec::with_capacity(512);
+    loop {
+        buf.clear();
+        match reader.read_until(b'\n', &mut buf).await {
+            Ok(0) | Err(_) => break,
+            Ok(_) => {
+                if buf.len() > 64 * 1024 {
+                    buf.truncate(64 * 1024);
+                }
+                while matches!(buf.last(), Some(b'\n' | b'\r')) {
+                    buf.pop();
+                }
+                let line = String::from_utf8_lossy(&buf).into_owned();
+                app.maint.push_line(id, &node, line);
+            }
+        }
     }
 }
 
@@ -688,14 +803,20 @@ async fn run_node_command(
         }
     });
 
-    let mut command = if local {
+    let attempts: Vec<(Command, Option<String>)> = if local {
         let mut c = Command::new(&words[0]);
         c.args(&words[1..]);
-        c
+        vec![(c, None)]
     } else {
-        let orbit_addrs = load_orbit_addresses(app.config.ssh.orbit_config.as_deref());
+        let orbit_addrs = load_orbit_addresses(
+            app.config
+                .ssh
+                .orbit_config
+                .as_deref()
+                .or(app.config.orbit_config.as_deref()),
+        );
         let candidates = candidate_targets(node, &app.config.ssh, &orbit_addrs);
-        let Some(target) = candidates.into_iter().next() else {
+        if candidates.is_empty() {
             app.maint.update_job(id, |j| {
                 if let Some(ns) = j.nodes.get_mut(node) {
                     ns.status = "failed";
@@ -703,80 +824,118 @@ async fn run_node_command(
                 }
             });
             return;
+        }
+        let remote = shell_join(words);
+        candidates
+            .into_iter()
+            .map(|target| {
+                let mut c = Command::new("ssh");
+                c.args([
+                    "-n",
+                    "-o",
+                    "BatchMode=yes",
+                    "-o",
+                    "ConnectTimeout=5",
+                    "-o",
+                    "ServerAliveInterval=5",
+                    "-o",
+                    "ServerAliveCountMax=2",
+                    "-o",
+                    "StrictHostKeyChecking=accept-new",
+                    "-o",
+                    "LogLevel=ERROR",
+                    "--",
+                    &target,
+                    &remote,
+                ]);
+                let banner = format!("[chaldea] ssh -- {target} {remote}");
+                (c, Some(banner))
+            })
+            .collect()
+    };
+
+    let mut final_outcome: Result<std::process::ExitStatus, String> =
+        Err("no command attempts".into());
+    for (idx, (mut command, banner)) in attempts.into_iter().enumerate() {
+        if let Some(line) = banner {
+            app.maint.push_line(id, node, line);
+        }
+        command
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+
+        let mut child = match command.spawn() {
+            Ok(c) => c,
+            Err(e) => {
+                final_outcome = Err(format!("cannot start command: {e}"));
+                break;
+            }
         };
-        app.maint
-            .push_line(id, node, format!("[chaldea] ssh {target} {}", shell_join(words)));
-        let mut c = Command::new("ssh");
-        c.args([
-            "-n",
-            "-o",
-            "BatchMode=yes",
-            "-o",
-            "ConnectTimeout=5",
-            "-o",
-            "StrictHostKeyChecking=accept-new",
-            "-o",
-            "LogLevel=ERROR",
-            &target,
-            &shell_join(words),
-        ]);
-        c
-    };
 
-    command
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true);
+        let out_task = tokio::spawn(forward_stream(
+            app.clone(),
+            id,
+            node.to_owned(),
+            child.stdout.take().expect("piped stdout"),
+        ));
+        let err_task = tokio::spawn(forward_stream(
+            app.clone(),
+            id,
+            node.to_owned(),
+            child.stderr.take().expect("piped stderr"),
+        ));
 
-    let mut child = match command.spawn() {
-        Ok(c) => c,
-        Err(e) => {
-            app.maint.update_job(id, |j| {
-                if let Some(ns) = j.nodes.get_mut(node) {
-                    ns.status = "failed";
-                    ns.error = Some(format!("cannot start command: {e}"));
-                }
-            });
-            return;
+        let sleep = tokio::time::sleep(timeout);
+        tokio::pin!(sleep);
+        let outcome = tokio::select! {
+            res = child.wait() => res.map_err(|e| format!("wait failed: {e}")),
+            _ = &mut sleep => {
+                let _ = child.start_kill();
+                let _ = child.wait().await;
+                Err(format!("timed out after {} s", timeout.as_secs()))
+            }
+            _ = async { let _ = cancel_rx.wait_for(|v| v.is_some()).await; } => {
+                let _ = child.start_kill();
+                let _ = child.wait().await;
+                Err("cancelled".to_owned())
+            }
+        };
+
+        if outcome.is_ok() {
+            // Drain final stdout/stderr lines (e.g. `[spark-update] REBOOT_REQUIRED=1`) cleanly.
+            let _ = tokio::time::timeout(Duration::from_secs(2), async {
+                let _ = out_task.await;
+                let _ = err_task.await;
+            })
+            .await;
+        } else {
+            out_task.abort();
+            err_task.abort();
         }
-    };
 
-    let out_task = tokio::spawn(forward_stream(
-        app.clone(),
-        id,
-        node.to_owned(),
-        child.stdout.take().expect("piped stdout"),
-    ));
-    let err_task = tokio::spawn(forward_stream(
-        app.clone(),
-        id,
-        node.to_owned(),
-        child.stderr.take().expect("piped stderr"),
-    ));
-
-    let sleep = tokio::time::sleep(timeout);
-    tokio::pin!(sleep);
-    let outcome = tokio::select! {
-        res = child.wait() => res.map_err(|e| format!("wait failed: {e}")),
-        _ = &mut sleep => {
-            let _ = child.start_kill();
-            let _ = child.wait().await;
-            Err(format!("timed out after {} s", timeout.as_secs()))
+        let ssh_unreachable = !local
+            && outcome
+                .as_ref()
+                .ok()
+                .is_some_and(|st| st.code() == Some(255));
+        final_outcome = outcome;
+        if !ssh_unreachable {
+            break;
         }
-        _ = async { let _ = cancel_rx.wait_for(|v| v.is_some()).await; } => {
-            let _ = child.start_kill();
-            let _ = child.wait().await;
-            Err("cancelled".to_owned())
+        if idx == 0 {
+            app.maint.push_line(
+                id,
+                node,
+                format!("[chaldea] SSH failed on primary target for {node}; trying fallback"),
+            );
         }
-    };
-
-    out_task.abort();
-    err_task.abort();
+    }
 
     app.maint.update_job(id, |j| {
         if let Some(ns) = j.nodes.get_mut(node) {
-            match outcome {
+            match final_outcome {
                 Ok(st) if st.success() => {
                     ns.status = done_status;
                     ns.exit_code = st.code();

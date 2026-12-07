@@ -118,18 +118,25 @@ pub type LabeledSeries = HashMap<String, Vec<(HashMap<String, String>, f64)>>;
 
 pub fn parse_http_url(raw: &str) -> Option<(String, u16)> {
     let trimmed = raw.trim().trim_end_matches('/');
-    let stripped = trimmed
-        .strip_prefix("http://")
-        .or_else(|| trimmed.strip_prefix("https://"))
-        .unwrap_or(trimmed);
+    let (default_port, stripped) = if let Some(rest) = trimmed.strip_prefix("https://") {
+        (443u16, rest)
+    } else if let Some(rest) = trimmed.strip_prefix("http://") {
+        (80u16, rest)
+    } else {
+        (80u16, trimmed)
+    };
     let authority = stripped.split('/').next().unwrap_or(stripped);
     if authority.is_empty() {
         return None;
     }
     if let Some(rest) = authority.strip_prefix('[') {
         let (host, port_part) = rest.split_once(']')?;
-        let port = port_part.strip_prefix(':')?.parse::<u16>().ok()?;
-        let norm = if host == "::" { "127.0.0.1" } else { host };
+        let port = if port_part.is_empty() {
+            default_port
+        } else {
+            port_part.strip_prefix(':')?.parse::<u16>().ok()?
+        };
+        let norm = if host == "::" { "::1" } else { host };
         return Some((norm.to_owned(), port));
     }
     if let Some((host, port_s)) = authority.rsplit_once(':') {
@@ -141,7 +148,15 @@ pub fn parse_http_url(raw: &str) -> Option<(String, u16)> {
         };
         return Some((norm.to_owned(), port));
     }
-    Some((authority.to_owned(), 80))
+    Some((authority.to_owned(), default_port))
+}
+
+pub fn format_host_header(host: &str, port: u16) -> String {
+    if host.contains(':') && !host.starts_with('[') {
+        format!("[{host}]:{port}")
+    } else {
+        format!("{host}:{port}")
+    }
 }
 
 fn decode_chunked(mut data: &[u8]) -> Option<Vec<u8>> {
@@ -170,16 +185,23 @@ fn decode_chunked(mut data: &[u8]) -> Option<Vec<u8>> {
     Some(out)
 }
 
+const MAX_PROM_RESPONSE_BYTES: u64 = 2 * 1024 * 1024;
+
 async fn http_get(host: &str, port: u16, path: &str, timeout: Duration) -> Option<String> {
     tokio::time::timeout(timeout, async {
         let mut stream = TcpStream::connect((host, port)).await.ok()?;
+        let host_hdr = format_host_header(host, port);
         let req = format!(
-            "GET {path} HTTP/1.1\r\nHost: {host}:{port}\r\nAccept: */*\r\nConnection: close\r\n\r\n"
+            "GET {path} HTTP/1.1\r\nHost: {host_hdr}\r\nAccept: */*\r\nConnection: close\r\n\r\n"
         );
         stream.write_all(req.as_bytes()).await.ok()?;
 
         let mut raw = Vec::with_capacity(16 * 1024);
-        stream.read_to_end(&mut raw).await.ok()?;
+        stream
+            .take(MAX_PROM_RESPONSE_BYTES)
+            .read_to_end(&mut raw)
+            .await
+            .ok()?;
         let split = raw.windows(4).position(|w| w == b"\r\n\r\n")?;
         let header_str = std::str::from_utf8(&raw[..split]).ok()?;
         let status_line = header_str.lines().next()?;
@@ -231,6 +253,29 @@ pub fn parse_models_json(body: &str) -> ModelMetadata {
     }
 }
 
+/// Find closing `}` outside double-quoted label values (respecting `\"` and `\\` escapes).
+fn find_label_close(s: &str) -> Option<usize> {
+    let bytes = s.as_bytes();
+    let mut in_quotes = false;
+    let mut escaped = false;
+    for (i, &b) in bytes.iter().enumerate() {
+        if in_quotes {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_quotes = false;
+            }
+        } else if b == b'"' {
+            in_quotes = true;
+        } else if b == b'}' {
+            return Some(i);
+        }
+    }
+    None
+}
+
 /// Parse Prometheus 0.0.4 exposition text into scalar gauges and labeled series.
 pub fn parse_prometheus(text: &str) -> (HashMap<String, f64>, LabeledSeries) {
     let mut scalars = HashMap::new();
@@ -243,10 +288,10 @@ pub fn parse_prometheus(text: &str) -> (HashMap<String, f64>, LabeledSeries) {
         }
 
         let (name, labels, val_str) = if let Some(brace_start) = line.find('{') {
-            let Some(brace_end) = line[brace_start + 1..].find('}') else {
+            let Some(rel_end) = find_label_close(&line[brace_start + 1..]) else {
                 continue;
             };
-            let brace_end = brace_start + 1 + brace_end;
+            let brace_end = brace_start + 1 + rel_end;
             let name = &line[..brace_start];
             if name.ends_with("_bucket") {
                 continue;
@@ -683,13 +728,15 @@ impl Scraper {
             raw_host
         };
         let now = Instant::now();
-        if self.model.id.is_empty()
-            || self
-                .last_models
-                .is_none_or(|t| now.duration_since(t) >= MODELS_TTL)
+        if self
+            .last_models
+            .is_none_or(|t| now.duration_since(t) >= MODELS_TTL)
         {
             if let Some(body) = http_get(&host, port, "/v1/models", HTTP_TIMEOUT).await {
-                self.model = parse_models_json(&body);
+                let parsed = parse_models_json(&body);
+                if !parsed.id.is_empty() || self.model.id.is_empty() {
+                    self.model = parsed;
+                }
             }
             self.last_models = Some(now);
         }
@@ -714,20 +761,39 @@ pub async fn supervise(
 ) {
     let mut scrapers: HashMap<String, Scraper> = HashMap::new();
     let mut urls: HashMap<String, String> = HashMap::new();
+    let mut known_launches: HashMap<String, String> = HashMap::new();
     let mut last_ls: Option<Instant> = None;
+    let mut orbit_addrs: HashMap<String, String> = HashMap::new();
+    let mut last_orbit_reload: Option<Instant> = None;
 
     loop {
         let serving = store.serving_launches();
         if serving.is_empty() {
             scrapers.clear();
+            known_launches.clear();
             tokio::time::sleep(POLL_INTERVAL).await;
             continue;
+        }
+
+        // Prune stale scrapers when one of several concurrent groups stops.
+        scrapers.retain(|name, _| serving.iter().any(|(n, _)| n == name));
+        known_launches.retain(|name, _| serving.iter().any(|(n, _)| n == name));
+
+        // Drop cached URLs for groups whose launch ID changed so re-placed groups re-resolve.
+        for (name, launch) in &serving {
+            if known_launches
+                .get(name)
+                .is_some_and(|prev| prev != launch)
+            {
+                urls.remove(name);
+            }
+            known_launches.insert(name.clone(), launch.clone());
         }
 
         // Pull any ephemeral launch URL hints recorded by `control::launch_custom`.
         let hints = store.all_url_hints();
         for (name, url) in hints {
-            urls.insert(name, url);
+            urls.entry(name).or_insert(url);
         }
 
         let need_url = override_url.is_none()
@@ -753,7 +819,15 @@ pub async fn supervise(
             }
         }
 
-        let orbit_addrs = crate::ssh::load_orbit_addresses(orbit_config.as_deref());
+        if last_orbit_reload.is_none_or(|t| t.elapsed() >= Duration::from_secs(60)) {
+            let cfg_path = orbit_config.clone();
+            orbit_addrs = tokio::task::spawn_blocking(move || {
+                crate::ssh::load_orbit_addresses(cfg_path.as_deref())
+            })
+            .await
+            .unwrap_or_default();
+            last_orbit_reload = Some(Instant::now());
+        }
 
         for (name, launch) in serving {
             let Some(url) = override_url

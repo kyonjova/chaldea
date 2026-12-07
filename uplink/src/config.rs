@@ -68,8 +68,9 @@ pub struct TopologyConfig {
     /// (e.g. `["spark-0", "spark-1", "spark-2", "spark-3"]`).
     pub nodes: Vec<String>,
     /// Optional network mount shared across all Sparks (e.g. `/mnt/models`). When a launch
-    /// targets a path under this mount with explicit `--nodes`, Uplink prefixes `<rank0>:` so
-    /// Orbit reads in place on rank zero instead of uploading from the controller.
+    /// targets a path under this mount with `read_in_place = true`, Uplink prefixes `<rank0>:`
+    /// so Orbit reads in place on rank zero; by default (`read_in_place = false`) Orbit stages
+    /// the core into local NVMe cache.
     pub shared_models_mount: Option<PathBuf>,
 }
 
@@ -314,7 +315,7 @@ pub struct CoreSourceConfig {
 pub struct CatalogConfig {
     /// Destination directory for source checkpoints (`hf download --local-dir <models_dir>/<name>`).
     pub models_dir: PathBuf,
-    /// Optional destination directory for `hf download` of FLARE cores (defaults to `models_dir`).
+    /// Optional local NVMe directory for `hf download` of FLARE cores (defaults to `~/flare-cores`).
     pub cores_dir: Option<PathBuf>,
     /// Path to the `hf` CLI executable (or `hf` on PATH).
     pub hf_program: PathBuf,
@@ -526,7 +527,7 @@ impl Default for ComfyConfig {
     }
 }
 
-#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Deserialize, PartialEq, Eq)]
 #[serde(default, deny_unknown_fields)]
 pub struct NotifyConfig {
     /// Target ntfy topic URL (e.g. `http://192.0.2.10:8080/chaldea` or `https://ntfy.sh/topic`).
@@ -544,6 +545,20 @@ pub struct NotifyConfig {
     pub on_maintenance_ready: bool,
     /// Send a debounced alert when any GPU reports active thermal throttling (`HW-THERM`/`SW-THERM`).
     pub on_thermal_throttle: bool,
+}
+
+impl std::fmt::Debug for NotifyConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("NotifyConfig")
+            .field("ntfy_url", &self.ntfy_url)
+            .field("token", &self.token.as_ref().map(|_| "[REDACTED]"))
+            .field("on_start_failure", &self.on_start_failure)
+            .field("on_unexpected_exit", &self.on_unexpected_exit)
+            .field("on_download_complete", &self.on_download_complete)
+            .field("on_maintenance_ready", &self.on_maintenance_ready)
+            .field("on_thermal_throttle", &self.on_thermal_throttle)
+            .finish()
+    }
 }
 
 impl Default for NotifyConfig {

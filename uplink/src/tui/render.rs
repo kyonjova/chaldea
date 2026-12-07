@@ -435,7 +435,7 @@ fn render_node_card(
     }
 
     let Some(g) = gpu else {
-        let title = format!(" {}{}{} ", fg(t.subtext), BOLD, node.name);
+        let title = format!(" {}{}{}{} ", fg(t.subtext), BOLD, node.name, RESET);
         return draw_card(
             &title,
             "",
@@ -914,7 +914,13 @@ fn render_active_flare_card(
     };
     let active_groups = ctx.state.active_groups();
     let multi_badge = if active_groups.len() > 1 {
-        let idx = (ctx.state.selected_group % active_groups.len()) + 1;
+        let idx = ctx
+            .state
+            .selected_group
+            .as_deref()
+            .and_then(|sel| active_groups.iter().position(|(n, _)| *n == sel))
+            .unwrap_or(0)
+            + 1;
         format!(
             " {}[{}/{} Tab]{}",
             fg(t.subtext),
@@ -1255,15 +1261,24 @@ fn render_active_flare_card(
                 kv_row = cand;
             }
         }
-        // Highlight the tightest node's free memory (Flare sizes KV from min across ranks).
-        if ctx.state.nodes.len() >= 2
-            && let Some((min_name, min_free)) = ctx
-                .state
-                .nodes
-                .iter()
-                .filter(|n| n.reachable)
-                .filter_map(|n| n.memory_free.map(|f| (n.name.as_str(), f)))
-                .min_by_key(|&(_, f)| f)
+        // Highlight the tightest node's free memory across this group's ranks (Flare sizes KV from
+        // the tightest rank in the group).
+        let rank_nodes: Vec<&str> = grp.ranks.iter().map(|r| r.node.as_str()).collect();
+        let relevant_min = ctx
+            .state
+            .nodes
+            .iter()
+            .filter(|n| n.reachable && (rank_nodes.is_empty() || rank_nodes.contains(&n.name.as_str())))
+            .filter_map(|n| n.memory_free.map(|f| (n.name.as_str(), f)))
+            .min_by_key(|&(_, f)| f);
+        let relevant_count = ctx
+            .state
+            .nodes
+            .iter()
+            .filter(|n| n.reachable && (rank_nodes.is_empty() || rank_nodes.contains(&n.name.as_str())))
+            .count();
+        if relevant_count >= 2
+            && let Some((min_name, min_free)) = relevant_min
         {
             let warn_col = if min_free < (8u64 << 30) {
                 t.coral
@@ -1579,6 +1594,7 @@ fn render_modal(ctx: &RenderCtx<'_>, modal: &Modal, cols: usize, rows: usize) ->
         Modal::Models { selected } => {
             let w = (cols.saturating_sub(8)).clamp(54, 92);
             let inner = w.saturating_sub(4);
+            let max_visible_models = rows.saturating_sub(12).max(4);
             let mut body = Vec::new();
             if ctx.state.saved_groups.is_empty() {
                 body.push(format!(
@@ -1587,8 +1603,21 @@ fn render_modal(ctx: &RenderCtx<'_>, modal: &Modal, cols: usize, rows: usize) ->
                     RESET
                 ));
             } else {
-                for (idx, g) in ctx.state.saved_groups.iter().enumerate() {
-                    let is_sel = idx == *selected;
+                let total = ctx.state.saved_groups.len();
+                let clamped_sel = (*selected).min(total.saturating_sub(1));
+                let win_start = if total <= max_visible_models {
+                    0
+                } else {
+                    clamped_sel
+                        .saturating_sub(max_visible_models / 2)
+                        .min(total - max_visible_models)
+                };
+                let win_end = (win_start + max_visible_models).min(total);
+                if win_start > 0 {
+                    body.push(format!("{}  ↑ {win_start} more above{}", fg(t.muted), RESET));
+                }
+                for (idx, g) in ctx.state.saved_groups.iter().enumerate().skip(win_start).take(win_end - win_start) {
+                    let is_sel = idx == clamped_sel;
                     let marker = if is_sel { "▸" } else { " " };
                     let (dot, dot_col, state_s) = match &g.launch {
                         Some(l) if l.serving => ("●", t.ok, "serving"),
@@ -1628,6 +1657,14 @@ fn render_modal(ctx: &RenderCtx<'_>, modal: &Modal, cols: usize, rows: usize) ->
                     } else {
                         body.push(line);
                     }
+                }
+                if win_end < total {
+                    body.push(format!(
+                        "{}  ↓ {} more below{}",
+                        fg(t.muted),
+                        total - win_end,
+                        RESET
+                    ));
                 }
             }
             if let Some(op) = &ctx.state.operation {
@@ -1774,9 +1811,14 @@ fn render_modal(ctx: &RenderCtx<'_>, modal: &Modal, cols: usize, rows: usize) ->
                     RESET
                 ));
             }
+            let target_tag = ctx
+                .state
+                .featured_group()
+                .map(|(n, _)| format!(" {}target: {n}{} ", fg(t.muted), RESET))
+                .unwrap_or_default();
             draw_modal_card(
                 &format!(" {}{}✦ ASTROLABE BENCHMARK{} ", fg(t.violet), BOLD, RESET),
-                "",
+                &target_tag,
                 &body,
                 w,
                 t.violet,
@@ -1821,6 +1863,7 @@ fn render_modal(ctx: &RenderCtx<'_>, modal: &Modal, cols: usize, rows: usize) ->
             scroll,
             follow,
             ended,
+            ..
         } => {
             let w = cols.saturating_sub(4).max(56);
             let h = rows.saturating_sub(6).clamp(8, 28);
@@ -1885,16 +1928,38 @@ fn render_modal(ctx: &RenderCtx<'_>, modal: &Modal, cols: usize, rows: usize) ->
 }
 
 fn wrap_plain(text: &str, width: usize) -> Vec<String> {
+    let width = width.max(4);
     let mut out = Vec::new();
     let mut cur = String::new();
+    let mut cur_w = 0usize;
     for word in text.split_whitespace() {
-        if !cur.is_empty() && cur.len() + 1 + word.len() > width {
+        let word_w = visible_len(word);
+        if !cur.is_empty() && cur_w + 1 + word_w > width {
             out.push(std::mem::take(&mut cur));
+            cur_w = 0;
+        }
+        if word_w > width {
+            if !cur.is_empty() {
+                out.push(std::mem::take(&mut cur));
+                cur_w = 0;
+            }
+            for ch in word.chars() {
+                let cw = visible_len(&ch.to_string());
+                if cur_w + cw > width && !cur.is_empty() {
+                    out.push(std::mem::take(&mut cur));
+                    cur_w = 0;
+                }
+                cur.push(ch);
+                cur_w += cw;
+            }
+            continue;
         }
         if !cur.is_empty() {
             cur.push(' ');
+            cur_w += 1;
         }
         cur.push_str(word);
+        cur_w += word_w;
     }
     if !cur.is_empty() {
         out.push(cur);

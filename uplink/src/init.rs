@@ -112,11 +112,26 @@ fn find_executable(name: &str) -> Option<PathBuf> {
 }
 
 fn probe_version(program: &Path, arg: &str) -> Option<String> {
-    let out = Command::new(program)
+    let mut child = Command::new(program)
         .arg(arg)
         .stdin(Stdio::null())
-        .output()
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
         .ok()?;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    loop {
+        match child.try_wait().ok()? {
+            Some(_) => break,
+            None if std::time::Instant::now() >= deadline => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+            None => std::thread::sleep(std::time::Duration::from_millis(25)),
+        }
+    }
+    let out = child.wait_with_output().ok()?;
     if !out.status.success() {
         return None;
     }
@@ -393,27 +408,60 @@ pub fn render_uplink_toml(p: &RenderedConfigParams) -> String {
 fn valid_unix_user(user: &str) -> bool {
     !user.is_empty()
         && user.len() <= 64
+        && !user.starts_with('-')
+        && !user.eq_ignore_ascii_case("ALL")
         && user
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
 }
 
 fn current_username() -> Option<String> {
-    if let Ok(u) = std::env::var("USER")
-        && valid_unix_user(u.trim())
-    {
-        return Some(u.trim().to_owned());
-    }
-    let out = Command::new("id")
+    if let Ok(out) = Command::new("id")
         .arg("-un")
         .stdin(Stdio::null())
         .output()
-        .ok()?;
-    if !out.status.success() {
-        return None;
+        && out.status.success()
+    {
+        let u = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+        if valid_unix_user(&u) {
+            return Some(u);
+        }
     }
-    let u = String::from_utf8_lossy(&out.stdout).trim().to_owned();
-    valid_unix_user(&u).then_some(u)
+    std::env::var("USER")
+        .ok()
+        .map(|u| u.trim().to_owned())
+        .filter(|u| valid_unix_user(u))
+}
+
+fn make_private_temp_dir(prefix: &str) -> Result<PathBuf, Failure> {
+    use std::os::unix::fs::DirBuilderExt;
+    let mut nonce = [0u8; 8];
+    getrandom::fill(&mut nonce).map_err(|e| format!("cannot generate random nonce: {e}"))?;
+    let hex: String = nonce.iter().map(|b| format!("{b:02x}")).collect();
+    let dir = std::env::temp_dir().join(format!("{prefix}-{}-{hex}", std::process::id()));
+    let mut builder = fs::DirBuilder::new();
+    builder.mode(0o700);
+    builder.create(&dir)?;
+    Ok(dir)
+}
+
+fn write_private_file(path: &Path, content: &str, mode: u32) -> Result<(), Failure> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(mode)
+        .open(path)?;
+    file.write_all(content.as_bytes())?;
+    Ok(())
+}
+
+fn format_url_host(host: &str) -> String {
+    if host.contains(':') && !host.starts_with('[') {
+        format!("[{host}]")
+    } else {
+        host.to_owned()
+    }
 }
 
 fn encode_base64(input: &[u8]) -> String {
@@ -446,7 +494,7 @@ fn render_drop_caches_sudoers(user: &str) -> Result<String, Failure> {
     }
     Ok(format!(
         "# Installed by chaldea init (mode 0440).\n\
-         {user} ALL=(root) NOPASSWD: /usr/local/sbin/chaldea-drop-caches\n"
+         {user} ALL=(root) NOPASSWD: /usr/local/sbin/chaldea-drop-caches \"\"\n"
     ))
 }
 
@@ -476,18 +524,13 @@ fn install_root_helper_local(
     sudoers_dst: &str,
     sudoers_content: &str,
 ) -> Result<(), Failure> {
-    let now_secs = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
-    let stamp = format!("{}-{now_secs}", std::process::id());
-    let tmp_script = std::env::temp_dir().join(format!("chaldea-helper-{stamp}.sh"));
-    let tmp_sudoers = std::env::temp_dir().join(format!("chaldea-sudoers-{stamp}"));
-    fs::write(&tmp_script, script_content)?;
-    fs::write(&tmp_sudoers, sudoers_content)?;
-    fs::set_permissions(&tmp_sudoers, fs::Permissions::from_mode(0o440))?;
+    let tmp_dir = make_private_temp_dir("chaldea-helper")?;
+    let tmp_script = tmp_dir.join("helper.sh");
+    let tmp_sudoers = tmp_dir.join("sudoers");
 
     let result = (|| -> Result<(), Failure> {
+        write_private_file(&tmp_script, script_content, 0o600)?;
+        write_private_file(&tmp_sudoers, sudoers_content, 0o440)?;
         let visudo = Command::new("sudo")
             .args(["visudo", "-cf"])
             .arg(&tmp_sudoers)
@@ -514,42 +557,91 @@ fn install_root_helper_local(
         Ok(())
     })();
 
-    let _ = fs::remove_file(&tmp_script);
-    let _ = fs::remove_file(&tmp_sudoers);
+    let _ = fs::remove_dir_all(&tmp_dir);
     result
+}
+
+fn peer_ssh_candidates(peer: &str, orbit_nodes: &[(String, String)]) -> Vec<String> {
+    let mut out = Vec::new();
+    let trimmed = peer.trim();
+    if !trimmed.is_empty() && !trimmed.starts_with('-') {
+        out.push(trimmed.to_owned());
+    }
+    let mapped = orbit_host_for_node(orbit_nodes, trimmed);
+    if !mapped.is_empty() && !mapped.starts_with('-') && !out.contains(&mapped) {
+        out.push(mapped);
+    }
+    out
 }
 
 /// Install a root-owned helper script + `visudo`-verified sudoers drop-in on a peer Spark over SSH.
 fn install_root_helper_peer(
     peer: &str,
+    orbit_nodes: &[(String, String)],
     script_dst: &str,
     script_content: &str,
     sudoers_dst: &str,
-    sudoers_content: &str,
+    render_sudoers: fn(&str) -> Result<String, Failure>,
+    fallback_user: &str,
 ) -> Result<(), Failure> {
-    let script_b64 = encode_base64(script_content.as_bytes());
-    let sudoers_b64 = encode_base64(sudoers_content.as_bytes());
-    let remote = format!(
-        "set -euo pipefail; \
-         ts=$(mktemp); td=$(mktemp); \
-         trap 'rm -f \"$ts\" \"$td\"' EXIT; \
-         printf '%s' '{script_b64}' | base64 -d > \"$ts\"; \
-         printf '%s' '{sudoers_b64}' | base64 -d > \"$td\"; \
-         chmod 0440 \"$td\"; \
-         sudo visudo -cf \"$td\"; \
-         sudo install -o root -g root -m 0755 \"$ts\" '{script_dst}'; \
-         sudo install -o root -g root -m 0440 \"$td\" '{sudoers_dst}'"
-    );
-    let status = Command::new("ssh")
-        .args(["-t", "-o", "ConnectTimeout=8", peer, "bash", "-c", &remote])
-        .status()?;
-    if !status.success() {
-        return Err(format!("SSH install failed on peer '{peer}'").into());
+    let candidates = peer_ssh_candidates(peer, orbit_nodes);
+    if candidates.is_empty() {
+        return Err(format!("invalid peer SSH target '{peer}'").into());
     }
-    Ok(())
+    let script_b64 = encode_base64(script_content.as_bytes());
+    let mut last_err = format!("SSH install failed on peer '{peer}'");
+    for target in candidates {
+        // Resolve the actual remote Unix username so sudoers matches the peer account.
+        let remote_user = Command::new("ssh")
+            .args([
+                "-o",
+                "BatchMode=yes",
+                "-o",
+                "ConnectTimeout=8",
+                "--",
+                &target,
+                "id -un",
+            ])
+            .stdin(Stdio::null())
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned())
+            .filter(|u| valid_unix_user(u))
+            .unwrap_or_else(|| fallback_user.to_owned());
+        let sudoers_content = render_sudoers(&remote_user)?;
+        let sudoers_b64 = encode_base64(sudoers_content.as_bytes());
+        let remote = format!(
+            "set -euo pipefail; \
+             ts=$(mktemp); td=$(mktemp); \
+             trap 'rm -f \"$ts\" \"$td\"' EXIT; \
+             printf '%s' '{script_b64}' | base64 -d > \"$ts\"; \
+             printf '%s' '{sudoers_b64}' | base64 -d > \"$td\"; \
+             chmod 0440 \"$td\"; \
+             sudo visudo -cf \"$td\"; \
+             sudo install -o root -g root -m 0755 \"$ts\" '{script_dst}'; \
+             sudo install -o root -g root -m 0440 \"$td\" '{sudoers_dst}'"
+        );
+        let remote_cmd = format!("bash -c {}", shell_single_quote(&remote));
+        let status = Command::new("ssh")
+            .args(["-t", "-o", "ConnectTimeout=8", "--", &target, &remote_cmd])
+            .status()?;
+        if status.success() {
+            return Ok(());
+        }
+        last_err = format!("SSH install failed on peer '{peer}' via {target} ({status})");
+        if status.code() != Some(255) {
+            break;
+        }
+    }
+    Err(last_err.into())
 }
 
-fn install_purge_helpers(peers: &[String], interactive: bool) -> Result<PathBuf, Failure> {
+fn install_purge_helpers(
+    peers: &[String],
+    orbit_nodes: &[(String, String)],
+    interactive: bool,
+) -> Result<PathBuf, Failure> {
     let user = current_username().ok_or("could not determine current Unix username")?;
     let sudoers = render_drop_caches_sudoers(&user)?;
 
@@ -595,10 +687,12 @@ fn install_purge_helpers(peers: &[String], interactive: bool) -> Result<PathBuf,
                 println!("  Installing chaldea-drop-caches on peer '{peer}'...");
                 match install_root_helper_peer(
                     peer,
+                    orbit_nodes,
                     "/usr/local/sbin/chaldea-drop-caches",
                     DROP_CACHES_SCRIPT,
                     "/etc/sudoers.d/chaldea-drop-caches",
-                    &sudoers,
+                    render_drop_caches_sudoers,
+                    &user,
                 ) {
                     Ok(()) => println!("    OK on {peer}"),
                     Err(e) => eprintln!("    Warning: {e} (install manually on {peer} later)"),
@@ -609,7 +703,11 @@ fn install_purge_helpers(peers: &[String], interactive: bool) -> Result<PathBuf,
     Ok(purge_all)
 }
 
-fn install_spark_update_helpers(peers: &[String], interactive: bool) -> Result<(), Failure> {
+fn install_spark_update_helpers(
+    peers: &[String],
+    orbit_nodes: &[(String, String)],
+    interactive: bool,
+) -> Result<(), Failure> {
     let user = current_username().ok_or("could not determine current Unix username")?;
     let sudoers = render_spark_update_sudoers(&user)?;
 
@@ -639,10 +737,12 @@ fn install_spark_update_helpers(peers: &[String], interactive: bool) -> Result<(
                 println!("  Installing chaldea-spark-update on peer '{peer}'...");
                 match install_root_helper_peer(
                     peer,
+                    orbit_nodes,
                     "/usr/local/bin/chaldea-spark-update",
                     SPARK_UPDATE_SCRIPT,
                     "/etc/sudoers.d/chaldea-spark-update",
-                    &sudoers,
+                    render_spark_update_sudoers,
+                    &user,
                 ) {
                     Ok(()) => println!("    OK on {peer}"),
                     Err(e) => eprintln!("    Warning: {e} (install manually on {peer} later)"),
@@ -749,22 +849,43 @@ fn shell_single_quote(s: &str) -> String {
 fn install_comfy_on_peer(
     peer: &str,
     peer_host: &str,
+    orbit_nodes: &[(String, String)],
     local_comfy_dir: &Path,
     storage_dir: Option<&Path>,
     port: u16,
 ) -> Result<RenderedServiceParams, Failure> {
-    // Query peer's $HOME so relative ~/ComfyUI paths map accurately on the remote node.
-    let home_out = Command::new("ssh")
-        .args(["-o", "ConnectTimeout=8", peer, "printf", "%s", "$HOME"])
-        .stdin(Stdio::null())
-        .output()?;
-    if !home_out.status.success() {
+    let candidates = peer_ssh_candidates(peer, orbit_nodes);
+    if candidates.is_empty() {
+        return Err(format!("invalid peer SSH target '{peer}'").into());
+    }
+    // Query peer's $HOME (trying hostname then orbit.toml IP fallback) so relative ~/ComfyUI paths map accurately.
+    let mut ssh_target: Option<String> = None;
+    let mut remote_home = String::new();
+    for target in &candidates {
+        let home_out = Command::new("ssh")
+            .args([
+                "-o",
+                "BatchMode=yes",
+                "-o",
+                "ConnectTimeout=8",
+                "--",
+                target,
+                "printf '%s' \"$HOME\"",
+            ])
+            .stdin(Stdio::null())
+            .output()?;
+        if home_out.status.success() {
+            let h = String::from_utf8_lossy(&home_out.stdout).trim().to_owned();
+            if !h.is_empty() {
+                ssh_target = Some(target.clone());
+                remote_home = h;
+                break;
+            }
+        }
+    }
+    let Some(target) = ssh_target else {
         return Err(format!("could not connect to peer '{peer}' over SSH").into());
-    }
-    let remote_home = String::from_utf8_lossy(&home_out.stdout).trim().to_owned();
-    if remote_home.is_empty() {
-        return Err(format!("could not determine $HOME on peer '{peer}'").into());
-    }
+    };
 
     let local_home = home_dir();
     let remote_comfy_dir = if let Ok(rel) = local_comfy_dir.strip_prefix(&local_home) {
@@ -792,8 +913,9 @@ fn install_comfy_on_peer(
          chmod 0755 \"$ts\"; \
          bash \"$ts\" --dir {dir_q}{storage_arg} --port {port}"
     );
+    let remote_cmd = format!("bash -c {}", shell_single_quote(&remote));
     let status = Command::new("ssh")
-        .args(["-t", "-o", "ConnectTimeout=8", peer, "bash", "-c", &remote])
+        .args(["-t", "-o", "ConnectTimeout=8", "--", &target, &remote_cmd])
         .status()?;
     if !status.success() {
         return Err(format!("ComfyUI setup failed on peer '{peer}' ({status})").into());
@@ -807,7 +929,7 @@ fn install_comfy_on_peer(
         category: "media".into(),
         driver: "command".into(),
         node: peer.to_owned(),
-        url: format!("http://{peer_host}:{port}"),
+        url: format!("http://{}:{port}", format_url_host(peer_host)),
         start: vec![remote_comfy_cli.display().to_string(), "start".into()],
         stop: vec![
             remote_comfy_cli.display().to_string(),
@@ -830,23 +952,22 @@ fn install_comfy_stack(
     write_executable(&comfy_cli, COMFY_CLI_SCRIPT)?;
     println!("  Installed {}", comfy_cli.display());
 
-    let tmp_setup = std::env::temp_dir().join(format!(
-        "chaldea-comfy-setup-{}.sh",
-        std::process::id()
-    ));
-    write_executable(&tmp_setup, COMFY_SETUP_SCRIPT)?;
-
-    let mut cmd = Command::new("bash");
-    cmd.arg(&tmp_setup)
-        .arg("--dir")
-        .arg(comfy_dir)
-        .arg("--port")
-        .arg(port.to_string());
-    if let Some(storage) = storage_dir {
-        cmd.arg("--storage-dir").arg(storage);
-    }
-    let status = cmd.status();
-    let _ = fs::remove_file(&tmp_setup);
+    let tmp_dir = make_private_temp_dir("chaldea-comfy-setup")?;
+    let tmp_setup = tmp_dir.join("comfy-setup.sh");
+    let status = (|| -> Result<std::process::ExitStatus, Failure> {
+        write_private_file(&tmp_setup, COMFY_SETUP_SCRIPT, 0o700)?;
+        let mut cmd = Command::new("bash");
+        cmd.arg(&tmp_setup)
+            .arg("--dir")
+            .arg(comfy_dir)
+            .arg("--port")
+            .arg(port.to_string());
+        if let Some(storage) = storage_dir {
+            cmd.arg("--storage-dir").arg(storage);
+        }
+        Ok(cmd.status()?)
+    })();
+    let _ = fs::remove_dir_all(&tmp_dir);
 
     let status = status?;
     if !status.success() {
@@ -855,7 +976,7 @@ fn install_comfy_stack(
 
     Ok(RenderedComfyParams {
         url: format!("http://127.0.0.1:{port}"),
-        public_url: public_host.map(|h| format!("http://{h}:{port}")),
+        public_url: public_host.map(|h| format!("http://{}:{port}", format_url_host(h))),
         start: vec![comfy_cli.display().to_string(), "start".into()],
         stop: vec![comfy_cli.display().to_string(), "-y".into(), "stop".into()],
         log: comfy_dir.join("comfyui.log"),
@@ -956,6 +1077,9 @@ pub fn run_init(config_dir: &Path, opts: InitOptions) -> Result<(), Failure> {
         .clone()
         .unwrap_or_else(|| home_dir().join("flare-cores"));
     let disc = discover_environment(None, None);
+    if !opts.yes && !io::stdin().is_terminal() {
+        return Err("non-interactive uninstall requires --yes".into());
+    }
     let interactive = !opts.yes && io::stdin().is_terminal();
 
     println!("Chaldea Uplink Setup Wizard");
@@ -1167,7 +1291,7 @@ pub fn run_init(config_dir: &Path, opts: InitOptions) -> Result<(), Failure> {
         false
     };
     if want_purge {
-        match install_purge_helpers(&peers, interactive) {
+        match install_purge_helpers(&peers, &disc.nodes, interactive) {
             Ok(purge_path) => pre_start = vec![purge_path.display().to_string()],
             Err(e) => eprintln!("Warning: cache-purge helper install skipped: {e}"),
         }
@@ -1184,7 +1308,7 @@ pub fn run_init(config_dir: &Path, opts: InitOptions) -> Result<(), Failure> {
         false
     };
     if want_spark_update
-        && let Err(e) = install_spark_update_helpers(&peers, interactive)
+        && let Err(e) = install_spark_update_helpers(&peers, &disc.nodes, interactive)
     {
         eprintln!("Warning: spark-update helper install skipped: {e}");
     }
@@ -1280,6 +1404,7 @@ pub fn run_init(config_dir: &Path, opts: InitOptions) -> Result<(), Failure> {
                 match install_comfy_on_peer(
                     node,
                     &peer_host,
+                    &disc.nodes,
                     &comfy_dir,
                     storage_dir.as_deref(),
                     comfy_port,
@@ -1472,6 +1597,9 @@ fn check_mode_0600(path: &Path) -> Option<u32> {
 }
 
 fn test_ssh_target(target: &str) -> bool {
+    if target.is_empty() || target.starts_with('-') {
+        return false;
+    }
     Command::new("ssh")
         .args([
             "-o",
@@ -1480,6 +1608,7 @@ fn test_ssh_target(target: &str) -> bool {
             "ConnectTimeout=3",
             "-o",
             "StrictHostKeyChecking=accept-new",
+            "--",
             target,
             "true",
         ])
@@ -1549,14 +1678,31 @@ pub fn collect_doctor_report(
                     hint: Some("Create one with `chaldea key new aurora`.".into()),
                 });
             } else {
-                let mode = check_mode_0600(keys.path()).unwrap_or(0);
-                let bad_perm = (mode & 0o077) != 0;
-                checks.push(DoctorCheck {
-                    name: "api_keys".into(),
-                    status: if bad_perm { "warn" } else { "pass" },
-                    detail: format!("{count} key(s) in {} (mode {:04o})", keys.path().display(), mode),
-                    hint: bad_perm.then(|| format!("Run `chmod 600 {}`.", keys.path().display())),
-                });
+                match check_mode_0600(keys.path()) {
+                    Some(mode) => {
+                        let bad_perm = (mode & 0o077) != 0;
+                        checks.push(DoctorCheck {
+                            name: "api_keys".into(),
+                            status: if bad_perm { "warn" } else { "pass" },
+                            detail: format!(
+                                "{count} key(s) in {} (mode {:04o})",
+                                keys.path().display(),
+                                mode
+                            ),
+                            hint: bad_perm
+                                .then(|| format!("Run `chmod 600 {}`.", keys.path().display())),
+                        });
+                    }
+                    None => checks.push(DoctorCheck {
+                        name: "api_keys".into(),
+                        status: "warn",
+                        detail: format!(
+                            "{count} key(s) in {} (could not stat permissions)",
+                            keys.path().display()
+                        ),
+                        hint: Some(format!("Run `chmod 600 {}`.", keys.path().display())),
+                    }),
+                }
             }
         }
         Err(err) => checks.push(DoctorCheck {
@@ -1571,7 +1717,7 @@ pub fn collect_doctor_report(
     if let Some(tls_cfg) = &config.tls {
         let cert_ok = tls_cfg.cert.is_file();
         let key_ok = tls_cfg.key.is_file();
-        let key_mode = check_mode_0600(&tls_cfg.key).unwrap_or(0);
+        let key_mode = check_mode_0600(&tls_cfg.key);
         if !cert_ok || !key_ok {
             checks.push(DoctorCheck {
                 name: "tls".into(),
@@ -1582,22 +1728,32 @@ pub fn collect_doctor_report(
                 ),
                 hint: Some("Run `chaldea tls init --san <LAN_IP>`.".into()),
             });
-        } else if (key_mode & 0o077) != 0 {
+        } else if key_mode.is_none_or(|m| (m & 0o077) != 0) {
             checks.push(DoctorCheck {
                 name: "tls".into(),
                 status: "warn",
-                detail: format!(
-                    "TLS key {} has permissive mode {:04o}",
-                    tls_cfg.key.display(),
-                    key_mode
-                ),
+                detail: match key_mode {
+                    Some(m) => format!(
+                        "TLS key {} has permissive mode {:04o}",
+                        tls_cfg.key.display(),
+                        m
+                    ),
+                    None => format!(
+                        "TLS key {} permissions could not be verified",
+                        tls_cfg.key.display()
+                    ),
+                },
                 hint: Some(format!("Run `chmod 600 {}`.", tls_cfg.key.display())),
             });
         } else {
             checks.push(DoctorCheck {
                 name: "tls".into(),
                 status: "pass",
-                detail: format!("TLS enabled ({}, key mode {:04o})", tls_cfg.cert.display(), key_mode),
+                detail: format!(
+                    "TLS enabled ({}, key mode {:04o})",
+                    tls_cfg.cert.display(),
+                    key_mode.unwrap()
+                ),
                 hint: None,
             });
         }
@@ -1895,6 +2051,9 @@ fn stop_running_uplink(state_dir: &Path) -> bool {
     let Ok(pid) = text.trim().parse::<i32>() else {
         return false;
     };
+    if pid <= 0 || pid == std::process::id() as i32 {
+        return false;
+    }
     let Ok(comm) = fs::read_to_string(format!("/proc/{pid}/comm")) else {
         return false;
     };
@@ -1925,6 +2084,9 @@ pub fn run_uninstall(
     state_dir: &Path,
     opts: UninstallOptions,
 ) -> Result<(), Failure> {
+    if !opts.yes && !io::stdin().is_terminal() {
+        return Err("non-interactive uninstall requires --yes".into());
+    }
     let interactive = !opts.yes && io::stdin().is_terminal();
     let unit_path = home_dir().join(".config/systemd/user/chaldea-uplink.service");
 

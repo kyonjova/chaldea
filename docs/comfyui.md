@@ -34,7 +34,7 @@ and `comfyui.prev.log` in the checkout, and probes readiness at
 ComfyUI's own HTTP API gives the rest without the script: `/system_stats`
 (version, memory) and `/queue` (jobs running and pending).
 
-## Proposal
+## Design & Implemented Architecture
 
 ### 1. Uplink drives the `comfy` script; it does not replace it
 
@@ -43,19 +43,26 @@ Uplink runs configured commands to start and stop ComfyUI, the way it runs
 script keeps the knowledge of the virtual environment, the flags and the
 process group, and stays usable by hand.
 
+**Controller shorthand (`[comfy]`):**
+
 ```toml
 [comfy]
 url = "http://127.0.0.1:7676"
 start = ["/home/operator/.local/bin/comfy", "start"]
-stop = ["/home/operator/.local/bin/comfy", "stop"]
-log = "/srv/comfyui/comfyui.log"
+stop = ["/home/operator/.local/bin/comfy", "-y", "stop"]
+log = "/home/operator/ComfyUI/comfyui.log"
+pid_file = "/home/operator/ComfyUI/comfyui.pid"
 ```
 
-Without a `[comfy]` table Uplink knows nothing about ComfyUI and none of the
-routes below exist.
+**Multi-node ComfyUI (`[[service]]`):**
 
-Limit: ComfyUI must run on the host Uplink runs on. A ComfyUI on another
-node would need the same ssh arrangement as the cache purge.
+ComfyUI on peer Sparks (`spark-1`, `spark-2`, `spark-3`, ...) is managed via
+`[[service]]` with `kind = "comfy"` and `node = "spark-N"` (starting/stopping
+and streaming `comfyui.log` over SSH, probing `http://<peer>:7676/system_stats`
+and `/queue`, and emitting node-scoped KV-cache overlap warnings when a Flare
+launch targets that Spark). `chaldea init --install-comfy --comfy-nodes all`
+installs ComfyUI + `~/.local/bin/comfy` across chosen nodes and generates both
+`[comfy]` (local) and `[[service]]` (peers) automatically.
 
 ### 2. State
 
@@ -124,37 +131,18 @@ group definition (`--memory-limit` with a cap that binds, see
 only show the numbers: memory free after both started, and ComfyUI's own
 figure from `/system_stats`.
 
-### 6. Aurora
+### 6. Aurora (Planned)
 
-A ComfyUI tile beside the model: state, idle or active with the job counts,
-start and stop, a link to its web page. Three buttons for the combined
-operations. The same confirmation as for models when something busy would be
-stopped.
+A ComfyUI tile (or multi-node service cards from `GET /api/services`) beside
+the serving models: state, idle or active with job counts, start and stop,
+live log drawer, and a link to its web page, plus the three combined
+controller buttons. The same busy-force confirmation applies when a running
+generation would be interrupted.
 
-## Not in the first version
+## Out of Scope (Use `comfy` CLI Directly)
 
-- `comfy update` from the UI.
-- Installing or configuring ComfyUI (`comfySetup_uv.sh`).
-- ComfyUI on a node other than Uplink's.
-- More than one ComfyUI.
-
-## Questions to settle first
-
-1. Drive the `comfy` script (proposed) or have Uplink manage the process
-   itself?
-2. Which group does a full start launch: chosen each time (proposed), or a
-   configured default so the button needs no choice?
-3. Full stop order: ComfyUI then Flare (proposed) or Flare then ComfyUI?
-4. Should a plain model start or switch warn when ComfyUI is running, since
-   the new launch then gets less KV cache?
-5. Does ComfyUI ever run on `spark-1`, or only on `spark-0`?
-6. Should ComfyUI's port and listen address stay as the script sets them, or
-   should Aurora proxy its page?
-
-## Order of work, once agreed
-
-1. `[comfy]` configuration, the state poller, `GET /api/comfy`, ComfyUI in
-   the cluster view and the event stream.
-2. `POST /api/comfy/start`, `stop` with the busy check, and the log stream.
-3. The three combined operations.
-4. Aurora's tile and buttons.
+- Running `comfy update` from the HTTP UI (update interactively on each node
+  with `comfy update` so torch pinning and custom-node conflicts stay under
+  direct operator control).
+- Proxying ComfyUI's web UI through Aurora (Aurora links directly to
+  `public_url` / `url`).
