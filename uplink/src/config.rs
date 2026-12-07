@@ -545,6 +545,15 @@ pub struct NotifyConfig {
     pub on_maintenance_ready: bool,
     /// Send a debounced alert when any GPU reports active thermal throttling (`HW-THERM`/`SW-THERM`).
     pub on_thermal_throttle: bool,
+    /// Send an alert when a cluster node stays unreachable beyond `node_unreachable_after_seconds`
+    /// (and a recovery notice when it returns).
+    pub on_node_unreachable: bool,
+    /// Seconds a node must remain unreachable before alerting [default: `30`].
+    pub node_unreachable_after_seconds: u64,
+    /// Send a debounced alert when a unified-memory node's free RAM stays below `low_memory_gib`.
+    pub on_low_memory: bool,
+    /// Free-memory threshold in GiB for `on_low_memory` [default: `6`].
+    pub low_memory_gib: u64,
 }
 
 impl std::fmt::Debug for NotifyConfig {
@@ -557,6 +566,13 @@ impl std::fmt::Debug for NotifyConfig {
             .field("on_download_complete", &self.on_download_complete)
             .field("on_maintenance_ready", &self.on_maintenance_ready)
             .field("on_thermal_throttle", &self.on_thermal_throttle)
+            .field("on_node_unreachable", &self.on_node_unreachable)
+            .field(
+                "node_unreachable_after_seconds",
+                &self.node_unreachable_after_seconds,
+            )
+            .field("on_low_memory", &self.on_low_memory)
+            .field("low_memory_gib", &self.low_memory_gib)
             .finish()
     }
 }
@@ -571,6 +587,10 @@ impl Default for NotifyConfig {
             on_download_complete: true,
             on_maintenance_ready: true,
             on_thermal_throttle: true,
+            on_node_unreachable: true,
+            node_unreachable_after_seconds: 30,
+            on_low_memory: true,
+            low_memory_gib: 6,
         }
     }
 }

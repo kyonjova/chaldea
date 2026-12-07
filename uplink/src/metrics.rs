@@ -156,6 +156,30 @@ struct NodeHistory {
     points: VecDeque<NodePoint>,
 }
 
+/// Classify a process exit code into `(likely_oom, human_reason)`.
+pub fn classify_exit(code: Option<i32>) -> (bool, Option<String>) {
+    match code {
+        Some(137) | Some(-9) => (
+            true,
+            Some("SIGKILL (exit 137) — likely unified-memory OOM killer".to_owned()),
+        ),
+        Some(139) | Some(-11) => (
+            false,
+            Some("SIGSEGV (exit 139) — segmentation fault".to_owned()),
+        ),
+        Some(134) | Some(-6) => (
+            false,
+            Some("SIGABRT (exit 134) — process aborted".to_owned()),
+        ),
+        Some(143) | Some(-15) => (
+            false,
+            Some("SIGTERM (exit 143) — terminated externally".to_owned()),
+        ),
+        Some(c) if c != 0 => (false, Some(format!("exited with status {c}"))),
+        _ => (false, None),
+    }
+}
+
 /// A serving group that stopped running (used to detect unexpected exits / OOM kills).
 #[derive(Clone, Debug, Serialize, PartialEq, Eq)]
 pub struct GroupExit {
@@ -163,6 +187,13 @@ pub struct GroupExit {
     pub launch: String,
     pub model: Option<String>,
     pub exit: Option<i32>,
+    /// True when the exit status matches SIGKILL (137 / -9), strongly indicating unified-RAM OOM.
+    pub likely_oom: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    /// Last known free memory (bytes) on each rank node at the moment the exit was observed.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub node_memory_free: BTreeMap<String, u64>,
     /// Controller clock when the exit was observed, Unix milliseconds.
     pub at: u64,
 }
@@ -436,17 +467,19 @@ impl Inner {
                 .iter()
                 .any(|node| node.name == name && node.reachable)
         };
-        let mut stopped_serving: Vec<(String, String, Option<String>)> = Vec::new();
+        let mut stopped_serving: Vec<(String, String, Option<String>, Vec<String>)> = Vec::new();
         let mut stopped_names: Vec<String> = Vec::new();
         for (name, history) in &mut self.groups {
             if !running.contains_key(name.as_str())
                 && history.ranks.iter().all(|rank| answered(&rank.node))
             {
                 if history.running && history.serving {
+                    let rank_nodes = history.ranks.iter().map(|r| r.node.clone()).collect();
                     stopped_serving.push((
                         name.clone(),
                         history.launch.clone(),
                         history.model.clone(),
+                        rank_nodes,
                     ));
                 }
                 if history.running {
@@ -612,13 +645,25 @@ impl Inner {
         }
         stopped_serving
             .into_iter()
-            .map(|(group, launch, model)| {
+            .map(|(group, launch, model, rank_nodes)| {
                 let exit = self.launches.get(&launch).and_then(|l| l.exit);
+                let (likely_oom, reason) = classify_exit(exit);
+                let mut node_memory_free = BTreeMap::new();
+                for node_name in rank_nodes {
+                    if let Some(nh) = self.nodes.get(&node_name)
+                        && let Some(pt) = nh.points.back()
+                    {
+                        node_memory_free.insert(node_name, pt.memory_free);
+                    }
+                }
                 GroupExit {
                     group,
                     launch,
                     model,
                     exit,
+                    likely_oom,
+                    reason,
+                    node_memory_free,
                     at: sample.at,
                 }
             })

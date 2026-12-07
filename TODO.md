@@ -14,7 +14,7 @@ status/cancellation, ComfyUI/full-stack control, `astrolabe` benchmarks, and a
 launch's log stream. `chaldea top` provides a Corona-inspired multi-node
 terminal cockpit over Uplink with interactive model switching, benchmarks,
 cancellation, and live log streaming.
-75 tests pass on the development machine, the control ones
+78 tests pass on the development machine, the control ones
 against a fake cluster (`uplink/tests/fake-flare` with `FAKE_FLARE_STATE`)
 whose messages and exit statuses follow the captures. The read-only side has
 run on `spark-0`, and under load its rates equalled rates recomputed from

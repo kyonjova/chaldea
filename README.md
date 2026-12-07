@@ -8,7 +8,9 @@ published FLARE cores; and keep the fleet updated safely.
 
 - **`uplink/` (`chaldea` binary)** — Rust 2024 backend daemon (~8 MiB RSS on a
   2-worker Tokio runtime so unified memory stays free for KV cache) +
-  **`chaldea top`** Corona-inspired terminal cockpit. **Feature-complete (75 tests).**
+  **`chaldea top`** Corona-inspired terminal cockpit (4-Spark ultra-compact
+  layout, `[v]` multi-node services modal, `[d]` graceful drain, `!RDMA DOWN`
+  and `OOM (137)` alerts). **Feature-complete (78 tests).**
 - **`aurora/`** — Web dashboard (SvelteKit + Tailwind + uPlot) backed by
   Uplink's HTTP & SSE API. **Planned next.**
 

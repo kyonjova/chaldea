@@ -291,6 +291,36 @@ impl UplinkClient {
         .await
     }
 
+    /// Subscribe to `/api/services/{id}/logs`, forwarding `line` and `end` events.
+    pub async fn stream_service_logs(
+        &self,
+        stream_id: u64,
+        service_id: &str,
+        tx: &mpsc::Sender<ClientEvent>,
+    ) -> Result<(), String> {
+        let path = format!("/api/services/{service_id}/logs");
+        self.stream_sse(&path, LOGS_SSE_IDLE_TIMEOUT, |event, data| {
+            let tx = tx.clone();
+            async move {
+                match event.as_str() {
+                    "line" => tx
+                        .send(ClientEvent::LogLine {
+                            stream_id,
+                            line: data,
+                        })
+                        .await
+                        .is_ok(),
+                    "end" => {
+                        let _ = tx.send(ClientEvent::LogEnd { stream_id }).await;
+                        false
+                    }
+                    _ => true,
+                }
+            }
+        })
+        .await
+    }
+
     async fn stream_sse<F, Fut>(
         &self,
         path: &str,

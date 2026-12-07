@@ -234,14 +234,32 @@ pub fn run(config_dir: &Path, opts: TopOptions) -> Result<(), Failure> {
                         let res = post_control(&c, &format!("/api/groups/{group}/start"), None).await;
                         let _ = action_res_tx.send(res).await;
                     }
-                    ActionReq::Switch { to, force } => {
-                        let body = json!({ "to": to, "force": force }).to_string();
+                    ActionReq::Switch { to, force, drain } => {
+                        let body = json!({ "to": to, "force": force, "drain": drain }).to_string();
                         let res = post_control(&c, "/api/switch", Some(&body)).await;
                         let _ = action_res_tx.send(res).await;
                     }
-                    ActionReq::Stop { group, force } => {
+                    ActionReq::Stop {
+                        group,
+                        force,
+                        drain,
+                    } => {
+                        let body = json!({ "force": force, "drain": drain }).to_string();
+                        let res =
+                            post_control(&c, &format!("/api/groups/{group}/stop"), Some(&body))
+                                .await;
+                        let _ = action_res_tx.send(res).await;
+                    }
+                    ActionReq::ServiceStart { id } => {
+                        let res =
+                            post_control(&c, &format!("/api/services/{id}/start"), None).await;
+                        let _ = action_res_tx.send(res).await;
+                    }
+                    ActionReq::ServiceStop { id, force } => {
                         let body = json!({ "force": force }).to_string();
-                        let res = post_control(&c, &format!("/api/groups/{group}/stop"), Some(&body)).await;
+                        let res =
+                            post_control(&c, &format!("/api/services/{id}/stop"), Some(&body))
+                                .await;
                         let _ = action_res_tx.send(res).await;
                     }
                     ActionReq::CancelOperation => {
@@ -283,6 +301,29 @@ pub fn run(config_dir: &Path, opts: TopOptions) -> Result<(), Failure> {
                                     .send(ClientEvent::LogLine {
                                         stream_id,
                                         line: format!("(log stream: {err})"),
+                                    })
+                                    .await;
+                                let _ = tx2.send(ClientEvent::LogEnd { stream_id }).await;
+                            }
+                        }));
+                    }
+                    ActionReq::OpenServiceLogs {
+                        stream_id,
+                        service_id,
+                    } => {
+                        if let Some(h) = log_task.take() {
+                            h.abort();
+                        }
+                        let c2 = c.clone();
+                        let tx2 = log_tx.clone();
+                        log_task = Some(tokio::spawn(async move {
+                            if let Err(err) =
+                                c2.stream_service_logs(stream_id, &service_id, &tx2).await
+                            {
+                                let _ = tx2
+                                    .send(ClientEvent::LogLine {
+                                        stream_id,
+                                        line: format!("(service log stream: {err})"),
                                     })
                                     .await;
                                 let _ = tx2.send(ClientEvent::LogEnd { stream_id }).await;
@@ -355,8 +396,10 @@ pub fn run(config_dir: &Path, opts: TopOptions) -> Result<(), Failure> {
 
 enum ActionReq {
     Start { group: String },
-    Switch { to: String, force: bool },
-    Stop { group: String, force: bool },
+    Switch { to: String, force: bool, drain: bool },
+    Stop { group: String, force: bool, drain: bool },
+    ServiceStart { id: String },
+    ServiceStop { id: String, force: bool },
     CancelOperation,
     RunBenchmark {
         group: Option<String>,
@@ -369,6 +412,10 @@ enum ActionReq {
         group: String,
         launch: Option<String>,
     },
+    OpenServiceLogs {
+        stream_id: u64,
+        service_id: String,
+    },
     CloseLogs,
 }
 
@@ -379,6 +426,7 @@ enum ActionResult {
         group: String,
         active: u64,
         pending: u64,
+        can_drain: bool,
     },
     Error(String),
 }
@@ -409,6 +457,20 @@ async fn post_control(client: &UplinkClient, path: &str, body: Option<&str>) -> 
     if resp.status == 409
         && let Some(busy) = val.get("busy")
     {
+        if let Some(svc) = busy["service"].as_str() {
+            let running = busy["running"].as_u64().unwrap_or(0);
+            let pending = busy["pending"].as_u64().unwrap_or(0);
+            return ActionResult::Busy {
+                action: ConfirmAction::ServiceStop {
+                    id: svc.to_owned(),
+                    force: true,
+                },
+                group: svc.to_owned(),
+                active: running,
+                pending,
+                can_drain: false,
+            };
+        }
         let group = busy["group"].as_str().unwrap_or("model").to_owned();
         let active = busy["active"].as_u64().unwrap_or(0);
         let pending = busy["pending"].as_u64().unwrap_or(0);
@@ -429,6 +491,7 @@ async fn post_control(client: &UplinkClient, path: &str, body: Option<&str>) -> 
             group,
             active,
             pending,
+            can_drain: true,
         };
     }
     let err = val["error"]
@@ -510,6 +573,7 @@ impl UiLoop {
                 group,
                 active,
                 pending,
+                can_drain,
             } => {
                 if matches!(self.modal, Some(Modal::Logs { .. })) {
                     let _ = tx.try_send(ActionReq::CloseLogs);
@@ -517,10 +581,17 @@ impl UiLoop {
                 self.modal = Some(Modal::Confirm {
                     action,
                     title: "ACTIVE REQUESTS".into(),
-                    message: format!(
-                        "{group} has {active} active and {pending} queued request(s). Stopping it will cut them off. Force stop anyway?"
-                    ),
+                    message: if can_drain {
+                        format!(
+                            "{group} has {active} active and {pending} queued request(s). Press [d] to drain gracefully or [y] to force stop immediately."
+                        )
+                    } else {
+                        format!(
+                            "{group} has {active} active and {pending} queued job(s). Stopping it will cut them off. Force stop anyway?"
+                        )
+                    },
                     danger: true,
+                    can_drain,
                 });
             }
             ActionResult::Error(err) => self.set_toast(err, true),
@@ -551,6 +622,24 @@ impl UiLoop {
             stream_id,
             group,
             launch,
+        });
+    }
+
+    fn open_service_logs(&mut self, service_id: String, tx: &mpsc::Sender<ActionReq>) {
+        let stream_id = self.next_log_stream_id;
+        self.next_log_stream_id = self.next_log_stream_id.wrapping_add(1).max(1);
+        self.modal = Some(Modal::Logs {
+            stream_id,
+            group: format!("service:{service_id}"),
+            launch: None,
+            lines: Vec::new(),
+            scroll: 0,
+            follow: true,
+            ended: false,
+        });
+        let _ = tx.try_send(ActionReq::OpenServiceLogs {
+            stream_id,
+            service_id,
         });
     }
 
@@ -609,6 +698,7 @@ impl UiLoop {
                                             target.name
                                         ),
                                         danger: false,
+                                        can_drain: true,
                                     });
                                 }
                             }
@@ -622,6 +712,7 @@ impl UiLoop {
                                 let _ = tx.try_send(ActionReq::Stop {
                                     group: target.name,
                                     force: false,
+                                    drain: false,
                                 });
                             }
                         }
@@ -633,6 +724,52 @@ impl UiLoop {
                         }
                     }
                     _ => self.modal = Some(Modal::Models { selected }),
+                }
+                true
+            }
+            Some(Modal::Services { mut selected }) => {
+                let len = self.state.services.len();
+                match key {
+                    Key::Esc | Key::Char('q') | Key::Char('v') | Key::Char('V') => return true,
+                    Key::Up | Key::Char('k') => {
+                        if len > 0 {
+                            selected = selected.saturating_sub(1);
+                        }
+                        self.modal = Some(Modal::Services { selected });
+                    }
+                    Key::Down | Key::Char('j') => {
+                        if len > 0 {
+                            selected = (selected + 1).min(len - 1);
+                        }
+                        self.modal = Some(Modal::Services { selected });
+                    }
+                    Key::Enter => {
+                        if let Some(svc) = self.state.services.get(selected).cloned() {
+                            if svc.driver == "monitor" {
+                                self.set_toast(
+                                    format!("{} is monitor-only (no start/stop)", svc.id),
+                                    true,
+                                );
+                            } else if svc.state == "stopped" {
+                                let _ = tx.try_send(ActionReq::ServiceStart { id: svc.id });
+                            } else {
+                                let _ = tx.try_send(ActionReq::ServiceStop {
+                                    id: svc.id,
+                                    force: false,
+                                });
+                            }
+                        }
+                    }
+                    Key::Char('l') | Key::Char('L') => {
+                        if let Some(svc) = self.state.services.get(selected).cloned() {
+                            if svc.driver == "monitor" {
+                                self.set_toast(format!("{} has no log stream", svc.id), true);
+                            } else {
+                                self.open_service_logs(svc.id, tx);
+                            }
+                        }
+                    }
+                    _ => self.modal = Some(Modal::Services { selected }),
                 }
                 true
             }
@@ -727,14 +864,45 @@ impl UiLoop {
                 title,
                 message,
                 danger,
+                can_drain,
             }) => {
                 match key {
+                    Key::Char('d') | Key::Char('D') if can_drain => match action {
+                        ConfirmAction::Switch { to, .. } => {
+                            let _ = tx.try_send(ActionReq::Switch {
+                                to,
+                                force: false,
+                                drain: true,
+                            });
+                        }
+                        ConfirmAction::Stop { group, .. } => {
+                            let _ = tx.try_send(ActionReq::Stop {
+                                group,
+                                force: false,
+                                drain: true,
+                            });
+                        }
+                        ConfirmAction::ServiceStop { id, force } => {
+                            let _ = tx.try_send(ActionReq::ServiceStop { id, force });
+                        }
+                    },
                     Key::Char('y') | Key::Char('Y') | Key::Enter => match action {
                         ConfirmAction::Switch { to, force } => {
-                            let _ = tx.try_send(ActionReq::Switch { to, force });
+                            let _ = tx.try_send(ActionReq::Switch {
+                                to,
+                                force,
+                                drain: false,
+                            });
                         }
                         ConfirmAction::Stop { group, force } => {
-                            let _ = tx.try_send(ActionReq::Stop { group, force });
+                            let _ = tx.try_send(ActionReq::Stop {
+                                group,
+                                force,
+                                drain: false,
+                            });
+                        }
+                        ConfirmAction::ServiceStop { id, force } => {
+                            let _ = tx.try_send(ActionReq::ServiceStop { id, force });
                         }
                     },
                     Key::Char('n') | Key::Char('N') | Key::Esc => {}
@@ -744,6 +912,7 @@ impl UiLoop {
                             title,
                             message,
                             danger,
+                            can_drain,
                         });
                     }
                 }
@@ -856,6 +1025,10 @@ impl UiLoop {
                     self.modal = Some(Modal::Models { selected });
                     true
                 }
+                Key::Char('v') | Key::Char('V') => {
+                    self.modal = Some(Modal::Services { selected: 0 });
+                    true
+                }
                 Key::Char('b') | Key::Char('B') => {
                     self.modal = Some(Modal::Benchmark { scroll: 0 });
                     true
@@ -952,7 +1125,9 @@ mod tests {
                 title: "ACTIVE REQUESTS".into(),
                 message: "glm53f has 2 active requests. Force stop?".into(),
                 danger: true,
+                can_drain: true,
             }),
+            Some(Modal::Services { selected: 0 }),
             Some(Modal::Logs {
                 stream_id: 1,
                 group: "glm53f".into(),
@@ -1045,6 +1220,151 @@ mod tests {
         assert!(plain.contains("74.5%"));
         assert!(plain.contains("1.21ms/g"));
         assert!(plain.contains("rANS 2.50x"));
+    }
+
+    #[test]
+    fn renders_4node_ultra_compact_rdma_down_oom_and_services_modal() {
+        let mut st = demo_state();
+        let node2 = state::NodeView {
+            name: "spark-2".into(),
+            host: Some(crate::sys::HostSample {
+                rdma_links: vec![crate::sys::RdmaLink {
+                    port: "rocep1s0f0:1".into(),
+                    state: "DOWN".into(),
+                    active: false,
+                    rate: String::new(),
+                    rate_gbps: None,
+                }],
+                ..st.nodes[0].host.clone().unwrap()
+            }),
+            ..st.nodes[1].clone()
+        };
+        let node3 = state::NodeView {
+            name: "spark-3".into(),
+            ..st.nodes[1].clone()
+        };
+        st.nodes.push(node2);
+        st.nodes.push(node3);
+        st.services = vec![
+            crate::services::ServiceStatus {
+                id: "comfy-0".into(),
+                name: "ComfyUI (spark-0)".into(),
+                kind: "comfy".into(),
+                category: Some("media".into()),
+                driver: "command".into(),
+                node: "spark-0".into(),
+                url: "http://127.0.0.1:7676".into(),
+                source: "config".into(),
+                warn_on_flare_overlap: true,
+                state: "ready".into(),
+                latency_ms: Some(4),
+                http_status: Some(200),
+                version: Some("0.3.21".into()),
+                running: 0,
+                pending: 0,
+                busy: false,
+                models: Vec::new(),
+                ram_total: None,
+                ram_free: None,
+                vram_total: None,
+                vram_free: None,
+                last_error: None,
+                checked_at: 1,
+            },
+            crate::services::ServiceStatus {
+                id: "embed-2".into(),
+                name: "Nemotron Embed".into(),
+                kind: "http".into(),
+                category: Some("embeddings".into()),
+                driver: "docker".into(),
+                node: "spark-2".into(),
+                url: "http://192.0.2.12:8010".into(),
+                source: "dynamic".into(),
+                warn_on_flare_overlap: true,
+                state: "ready".into(),
+                latency_ms: Some(3),
+                http_status: Some(200),
+                version: None,
+                running: 0,
+                pending: 0,
+                busy: false,
+                models: vec!["nvidia/Nemotron-3.5-Embed-8B-NVFP4".into()],
+                ram_total: None,
+                ram_free: None,
+                vram_total: None,
+                vram_free: None,
+                last_error: None,
+                checked_at: 1,
+            },
+        ];
+
+        let theme = theme::find_theme("amber").unwrap();
+        for (cols, rows) in [(140usize, 32usize), (120, 28)] {
+            let ctx = RenderCtx {
+                theme,
+                caps: CapStyle::Round,
+                state: &st,
+                modal: None,
+                toast: None,
+                paused: false,
+                now_s: 100.3,
+            };
+            let frame = render_frame(&ctx, cols, rows);
+            let stripped = frame.replace("\x1b[H", "").replace("\x1b[J", "");
+            let lines: Vec<&str> = stripped.lines().collect();
+            assert_eq!(lines.len(), rows);
+            for ln in &lines {
+                assert_eq!(ui::visible_len(ln), cols);
+            }
+            let plain = strip_ansi(&stripped);
+            assert!(plain.contains("spark-0"));
+            assert!(plain.contains("spark-1"));
+            assert!(plain.contains("spark-2"));
+            assert!(plain.contains("spark-3"));
+            assert!(plain.contains("!RDMA DOWN"), "{plain}");
+            assert!(plain.contains("SVC 2/2"), "{plain}");
+            assert!(plain.contains("comfy-0"), "{plain}");
+            assert!(plain.contains("GLM-5.3-Flash"), "{plain}");
+        }
+
+        // Idle + OOM crash + Services modal.
+        st.groups.clear();
+        st.last_crash = Some(state::CrashView {
+            group: "glm53f".into(),
+            exit: Some(137),
+            likely_oom: true,
+            reason: Some("SIGKILL (exit 137) — likely unified-memory OOM killer".into()),
+        });
+        let ctx_oom = RenderCtx {
+            theme,
+            caps: CapStyle::Round,
+            state: &st,
+            modal: None,
+            toast: None,
+            paused: false,
+            now_s: 100.3,
+        };
+        let oom_plain = strip_ansi(&render_frame(&ctx_oom, 140, 32));
+        assert!(oom_plain.contains("OOM (exit 137)"), "{oom_plain}");
+
+        let svc_modal = Modal::Services { selected: 1 };
+        let ctx_svc = RenderCtx {
+            theme,
+            caps: CapStyle::Round,
+            state: &st,
+            modal: Some(&svc_modal),
+            toast: None,
+            paused: false,
+            now_s: 100.3,
+        };
+        let svc_frame = render_frame(&ctx_svc, 140, 32)
+            .replace("\x1b[H", "")
+            .replace("\x1b[J", "");
+        assert_eq!(svc_frame.lines().count(), 32);
+        let svc_plain = strip_ansi(&svc_frame);
+        assert!(svc_plain.contains("AUXILIARY SERVICES"), "{svc_plain}");
+        assert!(svc_plain.contains("embed-2"), "{svc_plain}");
+        assert!(svc_plain.contains("Nemotron-3.5-Embed"), "{svc_plain}");
     }
 
     #[tokio::test]

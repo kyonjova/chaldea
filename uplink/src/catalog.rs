@@ -273,6 +273,8 @@ pub struct DownloadJob {
     pub transfer_streams: Option<u8>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub source: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
     pub requested_by: String,
     pub started_at: u64,
     pub finished_at: Option<u64>,
@@ -1799,6 +1801,7 @@ pub async fn start_download(
             roce_proxy: false,
             transfer_streams: None,
             source: req.source,
+            warnings: Vec::new(),
             requested_by: key.to_owned(),
             started_at: now_millis(),
             finished_at: None,
@@ -1881,12 +1884,16 @@ pub async fn start_core_push(
         ));
     }
 
-    let (roce_flag, _transport, _warnings) = crate::control::resolve_roce_transport(
+    let (roce_flag, _transport, mut push_warnings) = crate::control::resolve_roce_transport(
         &app.config.topology,
         &clean_nodes,
         req.roce_topology.as_deref(),
     )
     .map_err(CatalogError::BadRequest)?;
+    push_warnings.extend(crate::control::check_rdma_links_for_nodes(
+        &app.store.live(),
+        &clean_nodes,
+    ));
 
     let dir_name = if revision.is_empty() {
         default_dir_name(raw_core)
@@ -1894,6 +1901,10 @@ pub async fn start_core_push(
         core_dir_name(raw_core, &revision)
     };
     let (cancel_tx, cancel_rx) = watch::channel(None);
+    let initial_log: Vec<String> = push_warnings
+        .iter()
+        .map(|w| format!("[chaldea warning] {w}"))
+        .collect();
     let job = {
         let mut inner = app.catalog.downloads.lock().unwrap();
         if let Some(cur) = inner.current.as_ref().filter(|j| j.state == "running") {
@@ -1918,11 +1929,12 @@ pub async fn start_core_push(
             roce_proxy: req.roce_proxy.unwrap_or(false),
             transfer_streams: req.transfer_streams,
             source: Some("orbit_push".into()),
+            warnings: push_warnings,
             requested_by: key.to_owned(),
             started_at: now_millis(),
             finished_at: None,
             error: None,
-            log: Vec::new(),
+            log: initial_log,
         };
         inner.current = Some(job.clone());
         inner.cancel_tx = Some(cancel_tx);
