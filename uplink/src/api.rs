@@ -25,7 +25,7 @@ use tokio_stream::wrappers::BroadcastStream;
 use crate::audit::{self, AuditBus};
 use crate::bench::{self, Bench, BenchError, BenchmarkRequest};
 use crate::catalog::{
-    self, CatalogError, CatalogState, DeleteModelRequest, DownloadRequest,
+    self, CatalogError, CatalogState, CorePushRequest, DeleteModelRequest, DownloadRequest,
 };
 use crate::comfy;
 use crate::config::{Config, ServiceConfig};
@@ -141,7 +141,7 @@ impl App {
         Ok(status)
     }
 
-    async fn cores(&self) -> Result<Arc<Cores>, FlareError> {
+    pub async fn cores(&self) -> Result<Arc<Cores>, FlareError> {
         let mut cached = self.cores.lock().await;
         if let Some((at, cores)) = cached.as_ref()
             && at.elapsed() < CORES_TTL
@@ -1915,6 +1915,21 @@ struct CoresLocalQuery {
 }
 
 /// List cached prepared FLARE models via `flare models list --json --offline` (controller or `?node=`).
+async fn push_core(
+    State(app): State<Arc<App>>,
+    Extension(KeyName(key)): Extension<KeyName>,
+    bytes: axum::body::Bytes,
+) -> Result<(StatusCode, Json), ApiError> {
+    let req: CorePushRequest = serde_json::from_slice(&bytes)
+        .map_err(|e| ApiError(StatusCode::BAD_REQUEST, format!("invalid request body: {e}")))?;
+    let job = catalog::start_core_push(&app, &key, req).await?;
+    Ok((StatusCode::ACCEPTED, Json(json!({ "job": job }))))
+}
+
+async fn get_catalog_inventory(State(app): State<Arc<App>>) -> Json {
+    Json(catalog::get_storage_inventory(&app).await)
+}
+
 async fn get_cores_local(
     State(app): State<Arc<App>>,
     Query(query): Query<CoresLocalQuery>,
@@ -2443,6 +2458,7 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/api/cluster/purge", post(purge_cluster))
         .route("/api/cores", get(cores))
         .route("/api/cores/local", get(get_cores_local))
+        .route("/api/cores/push", post(push_core))
         .route("/api/cores/remove", post(remove_core))
         .route("/api/cores/gc", post(gc_cores))
         .route("/api/notify/test", post(test_notify))
@@ -2475,6 +2491,7 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/api/catalog/recipes", get(get_catalog_recipes))
         .route("/api/catalog/cores", get(get_catalog_cores))
         .route("/api/catalog/cores/inspect", get(inspect_catalog_core))
+        .route("/api/catalog/inventory", get(get_catalog_inventory))
         .route("/api/downloads", get(get_downloads).post(start_download))
         .route("/api/downloads/cancel", post(cancel_download))
         .route("/api/downloads/stream", get(stream_downloads))
@@ -4066,6 +4083,132 @@ RECIPE = Recipe(
                 .any(|l| l.as_str().is_some_and(|s| s.contains("/cache/cores/")))
         );
 
+        // `POST /api/cores/push` stages cores directly onto target Sparks' local NVMe caches
+        // via `flare orbit push`, validating ring topology (rejects diagonal, auto-adds --roce-chain).
+        let fake_push = dir.join("fake-flare-push");
+        std::fs::write(
+            &fake_push,
+            "#!/bin/sh\n\
+             if [ \"$1\" = \"orbit\" ] && [ \"$2\" = \"push\" ]; then\n\
+               echo \"PUSH_ARGS: $*\"\n\
+               exit 0\n\
+             fi\n\
+             if [ \"$1\" = \"orbit\" ] && [ \"$2\" = \"cores\" ]; then\n\
+               cat \"$(dirname \"$0\")/cores.json\"\n\
+               exit 0\n\
+             fi\n\
+             exit 1\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake_push, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::write(
+            dir.join("cores.json"),
+            r#"{"cluster":"sparks","nodes":[{"name":"spark-0","reachable":true,"free_bytes":1000,"cores":[]},{"name":"spark-2","reachable":true,"free_bytes":2000,"cores":[{"name":"qwen38-gb10-tp2","files":[{"name":"qwen38-gb10-tp2.safetensors","size":500}],"verified":true,"bytes":500}]},{"name":"spark-3","reachable":true,"free_bytes":2000,"cores":[{"name":"qwen38-gb10-tp2","files":[{"name":"qwen38-gb10-tp2.safetensors","size":250}],"verified":true,"bytes":250}]}]}"#,
+        )
+        .unwrap();
+        let cold_dir = dir.join("cold-nfs");
+        let cold_ckpt = cold_dir.join("Qwen3-32B-Source");
+        let cold_core = cold_dir.join("Qwen3-32B-FLARE");
+        std::fs::create_dir_all(&cold_ckpt).unwrap();
+        std::fs::create_dir_all(&cold_core).unwrap();
+        std::fs::write(cold_ckpt.join("config.json"), "{}").unwrap();
+        std::fs::write(cold_core.join("model.safetensors"), "fake-core").unwrap();
+        std::fs::write(cold_core.join("publisher.json"), "{}").unwrap();
+
+        let mut cfg3 = Config::default();
+        cfg3.catalog.models_dir = cold_dir.clone();
+        cfg3.catalog.cores_dir = Some(dir.join("hot-cores"));
+        cfg3.topology.kind = crate::config::TopologyKind::Ring;
+        cfg3.topology.nodes = vec![
+            "spark-0".into(),
+            "spark-1".into(),
+            "spark-2".into(),
+            "spark-3".into(),
+        ];
+        let mut keys3 = Keys::open(&dir.join("k3")).unwrap();
+        let secret3 = keys3.create("aurora").unwrap();
+        let flare3 = Flare::cli(fake_push, Some("sparks".into()), Vec::new());
+        let app3 = Arc::new(App::new(
+            cfg3,
+            flare3,
+            Arc::new(Store::new()),
+            keys3,
+            None,
+            dir.join("state3"),
+        ));
+        let router3 = super::router(app3);
+
+        // Diagonal TP2 push on ring is rejected.
+        let (status, _) = post_json(
+            &router3,
+            "/api/cores/push",
+            &secret3,
+            r#"{"core":"JMNI-Labs/Qwen3.8-FLARE","nodes":["spark-0","spark-2"],"revision":"gb10-tp2"}"#,
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+
+        // Valid TP2 push onto spark-2,spark-3 runs `flare orbit push` cleanly.
+        let (status, pushed) = post_json(
+            &router3,
+            "/api/cores/push",
+            &secret3,
+            r#"{"core":"JMNI-Labs/Qwen3.8-FLARE","nodes":["spark-2","spark-3"],"revision":"gb10-tp2","transfer_streams":8}"#,
+        )
+        .await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{pushed}");
+        assert_eq!(pushed["job"]["mode"], "orbit_push");
+        assert_eq!(pushed["job"]["target"], "orbit_nodes");
+        assert_eq!(pushed["job"]["target_nodes"], json!(["spark-2", "spark-3"]));
+        let mut finished_push = Value::Null;
+        for _ in 0..80 {
+            let (_, st) = get_json(&router3, "/api/downloads", Some(&secret3)).await;
+            if st["current"]["state"] != "running" {
+                finished_push = st["current"].clone();
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert_eq!(finished_push["state"], "succeeded", "{finished_push}");
+        let log_joined: String = finished_push["log"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            log_joined.contains("orbit push JMNI-Labs/Qwen3.8-FLARE --to spark-2,spark-3 --transfer-streams 8 --revision gb10-tp2"),
+            "{log_joined}"
+        );
+
+        // `GET /api/catalog/inventory` returns cold storage classification + per-node NVMe caches + `by_core` matrix.
+        let (status, inv) = get_json(&router3, "/api/catalog/inventory", Some(&secret3)).await;
+        assert_eq!(status, StatusCode::OK, "{inv}");
+        let cold_items = inv["cold_storage"]["items"].as_array().unwrap();
+        assert_eq!(cold_items.len(), 2);
+        let ckpt_item = cold_items
+            .iter()
+            .find(|i| i["dir_name"] == "Qwen3-32B-Source")
+            .unwrap();
+        assert_eq!(ckpt_item["kind"], "ignition_checkpoint");
+        let core_item = cold_items
+            .iter()
+            .find(|i| i["dir_name"] == "Qwen3-32B-FLARE")
+            .unwrap();
+        assert_eq!(core_item["kind"], "flare_core");
+        assert!(
+            core_item["promotable_core_path"]
+                .as_str()
+                .unwrap()
+                .ends_with("Qwen3-32B-FLARE/model.safetensors")
+        );
+        assert_eq!(inv["nodes"].as_array().unwrap().len(), 3);
+        let by_core = inv["by_core"].as_array().unwrap();
+        assert_eq!(by_core.len(), 1);
+        assert_eq!(by_core[0]["name"], "qwen38-gb10-tp2.safetensors");
+        assert_eq!(by_core[0]["nodes"], json!(["spark-2", "spark-3"]));
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -4653,8 +4796,9 @@ RECIPE = Recipe(
         );
         assert_eq!(pl["placements"][0]["port_suggestion"], 7779);
 
-        // 2. Command builder auto-selects `--roce-chain` for TP3 arc and prefixes `<rank0>:` for `/mnt/models`.
-        let (status, built) = post_json(
+        // 2. Command builder auto-selects `--roce-chain` for TP3 arc; keeps cold-storage path
+        //    unprefixed by default (stages to local NVMe) and prefixes `<rank0>:` when `read_in_place=true`.
+        let (status, built_stage) = post_json(
             &router,
             "/api/groups/build-command",
             &secret,
@@ -4663,6 +4807,23 @@ RECIPE = Recipe(
                 "nodes": ["spark-1", "spark-2", "spark-3"],
                 "name": "qwen38-tp3",
                 "persistent": true
+            }"#,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{built_stage}");
+        assert_eq!(built_stage["roce_flag"], "--roce-chain");
+        assert_eq!(built_stage["args"][0], "/mnt/models/qwen38/model.safetensors");
+
+        let (status, built) = post_json(
+            &router,
+            "/api/groups/build-command",
+            &secret,
+            r#"{
+                "core": "/mnt/models/qwen38/model.safetensors",
+                "nodes": ["spark-1", "spark-2", "spark-3"],
+                "name": "qwen38-tp3",
+                "persistent": true,
+                "read_in_place": true
             }"#,
         )
         .await;

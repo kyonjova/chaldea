@@ -187,6 +187,9 @@ pub struct CoreBranchVariant {
     pub flare_command: String,
     pub hf_command: String,
     pub local_status: &'static str,
+    /// Cluster Spark nodes that currently hold a matching core in their local Orbit NVMe cache.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cached_on_nodes: Vec<String>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -248,15 +251,24 @@ pub struct DownloadJob {
     pub id: u64,
     /// `running`, `succeeded`, `failed`, `cancelled`.
     pub state: &'static str,
-    /// `"hf"` (`hf download --local-dir`) or `"flare"` (`flare download --revision`).
+    /// `"hf"` (`hf download --local-dir`), `"flare"` (`flare download --revision`),
+    /// or `"orbit_push"` (`flare orbit push --to ...`).
     pub mode: &'static str,
-    /// Storage destination tier: `"models"` (Ignition source checkpoints),
-    /// `"cores"` (local FLARE cores via `hf`), or `"flare_cache"` (Flare native cache).
+    /// Storage destination tier: `"models"` (cold storage / Ignition checkpoints),
+    /// `"cores"` (local FLARE cores via `hf`), `"flare_cache"` (controller Flare cache),
+    /// or `"orbit_nodes"` (staged directly into target Sparks' local NVMe caches).
     pub target: &'static str,
     pub repository: String,
     pub revision: String,
     pub dir_name: String,
     pub target_dir: PathBuf,
+    /// Ordered target Spark nodes when `mode == "orbit_push"`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub target_nodes: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub roce_flag: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub transfer_streams: Option<u8>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub source: Option<String>,
     pub requested_by: String,
@@ -311,12 +323,24 @@ pub enum CatalogError {
 pub struct DownloadRequest {
     pub repository: String,
     pub revision: String,
-    /// `"hf"` (default, downloads into `models_dir` / `cores_dir`) or `"flare"` (`flare download`).
+    /// `"hf"` (default, downloads into `models_dir` / `cores_dir`) or `"flare"` (`flare download`
+    /// locally, or `flare orbit push` directly to target Sparks when `nodes` is non-empty).
     #[serde(default)]
     pub mode: Option<String>,
-    /// `"models"` (default) or `"cores"` when `mode == "hf"`.
+    /// `"models"` (cold storage / Ignition) or `"cores"` (local NVMe) when `mode == "hf"`.
+    /// Omitted auto-routes `*-FLARE` repos / hardware branches to `"cores"`.
     #[serde(default)]
     pub target: Option<String>,
+    /// Optional target Spark nodes (e.g. `["spark-2", "spark-3"]`) when `mode == "flare"`.
+    /// Stages directly into those nodes' local NVMe caches over CX-7 via `flare orbit push`.
+    #[serde(default)]
+    pub nodes: Vec<String>,
+    /// Optional RoCE fabric mode (`"auto"`, `"direct"`, `"ring"`, `"chain"`) when staging to `nodes`.
+    #[serde(default)]
+    pub roce_topology: Option<String>,
+    /// Optional parallel fabric transfer streams (`1..=64`) when staging to `nodes`.
+    #[serde(default)]
+    pub transfer_streams: Option<u8>,
     #[serde(default)]
     pub dir_name: Option<String>,
     #[serde(default)]
@@ -325,6 +349,26 @@ pub struct DownloadRequest {
     pub expected_bytes: Option<u64>,
     #[serde(default)]
     pub force: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CorePushRequest {
+    /// HF repo (`ORG/MODEL[@REV]`), controller-local/NFS core path (`/mnt/models/.../model.safetensors`),
+    /// or `NODE:/absolute/path`.
+    pub core: String,
+    /// Ordered target Spark nodes (e.g. `["spark-2", "spark-3"]`; node 0 gets the complete core,
+    /// peers get sparse rank slices over CX-7 when count matches TP).
+    pub nodes: Vec<String>,
+    /// Optional HF branch/revision (`--revision REV`) when `core` is a Hugging Face repository.
+    #[serde(default)]
+    pub revision: Option<String>,
+    /// Fabric mode: `"auto"` (default, uses `[topology]`), `"direct"`, `"ring"`, or `"chain"`.
+    #[serde(default)]
+    pub roce_topology: Option<String>,
+    /// Optional parallel TCP transfer streams per file over CX-7 (`1..=64`, Flare default 8).
+    #[serde(default)]
+    pub transfer_streams: Option<u8>,
 }
 
 #[derive(Deserialize)]
@@ -1576,6 +1620,20 @@ pub async fn start_download(
             )));
         }
     };
+    if mode == "flare" && !req.nodes.is_empty() {
+        return start_core_push(
+            app,
+            key,
+            CorePushRequest {
+                core: req.repository,
+                nodes: req.nodes,
+                revision: Some(req.revision),
+                roce_topology: req.roce_topology,
+                transfer_streams: req.transfer_streams,
+            },
+        )
+        .await;
+    }
     let (target_kind, base_dir): (&'static str, PathBuf) = if mode == "flare" {
         ("flare_cache", CatalogConfig::flare_core_cache_dir())
     } else {
@@ -1653,6 +1711,9 @@ pub async fn start_download(
             revision: req.revision,
             dir_name,
             target_dir,
+            target_nodes: Vec::new(),
+            roce_flag: None,
+            transfer_streams: None,
             source: req.source,
             requested_by: key.to_owned(),
             started_at: now_millis(),
@@ -1689,6 +1750,124 @@ pub async fn start_download(
     Ok(job)
 }
 
+/// Stage a prepared FLARE core (from Hugging Face `ORG/REPO` or from cold storage `/mnt/models/...`)
+/// directly into target Sparks' local NVMe Orbit caches via `flare orbit push --to NODE,...`.
+pub async fn start_core_push(
+    app: &Arc<App>,
+    key: &str,
+    req: CorePushRequest,
+) -> Result<DownloadJob, CatalogError> {
+    let raw_core = req.core.trim();
+    if raw_core.is_empty() || !crate::control::is_safe_token(raw_core, true) {
+        return Err(CatalogError::BadRequest(format!(
+            "invalid core reference '{raw_core}'"
+        )));
+    }
+    if req.nodes.is_empty() {
+        return Err(CatalogError::BadRequest(
+            "nodes must name at least one target Spark node".into(),
+        ));
+    }
+    let mut clean_nodes = Vec::with_capacity(req.nodes.len());
+    for n in &req.nodes {
+        let t = n.trim();
+        if t.is_empty() || !crate::control::is_safe_token(t, false) {
+            return Err(CatalogError::BadRequest(format!(
+                "invalid target node name '{t}'"
+            )));
+        }
+        if !clean_nodes.iter().any(|x: &String| x == t) {
+            clean_nodes.push(t.to_owned());
+        }
+    }
+    let revision = match req.revision.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(rev) => {
+            if !is_valid_revision(rev) {
+                return Err(CatalogError::BadRequest(format!("invalid revision '{rev}'")));
+            }
+            rev.to_owned()
+        }
+        None => String::new(),
+    };
+    if let Some(streams) = req.transfer_streams
+        && !(1..=64).contains(&streams)
+    {
+        return Err(CatalogError::BadRequest(
+            "transfer_streams must be in 1..=64".into(),
+        ));
+    }
+
+    let (roce_flag, _transport, _warnings) = crate::control::resolve_roce_transport(
+        &app.config.topology,
+        &clean_nodes,
+        req.roce_topology.as_deref(),
+    )
+    .map_err(CatalogError::BadRequest)?;
+
+    let dir_name = if revision.is_empty() {
+        default_dir_name(raw_core)
+    } else {
+        core_dir_name(raw_core, &revision)
+    };
+    let (cancel_tx, cancel_rx) = watch::channel(None);
+    let job = {
+        let mut inner = app.catalog.downloads.lock().unwrap();
+        if let Some(cur) = inner.current.as_ref().filter(|j| j.state == "running") {
+            return Err(CatalogError::Conflict(format!(
+                "download/stage job {} ({}) is already running",
+                cur.id, cur.repository
+            )));
+        }
+        inner.next_id += 1;
+        let id = inner.next_id;
+        let job = DownloadJob {
+            id,
+            state: "running",
+            mode: "orbit_push",
+            target: "orbit_nodes",
+            repository: raw_core.to_owned(),
+            revision,
+            dir_name,
+            target_dir: PathBuf::from(format!("orbit:{}", clean_nodes.join(","))),
+            target_nodes: clean_nodes.clone(),
+            roce_flag: roce_flag.map(str::to_owned),
+            transfer_streams: req.transfer_streams,
+            source: Some("orbit_push".into()),
+            requested_by: key.to_owned(),
+            started_at: now_millis(),
+            finished_at: None,
+            error: None,
+            log: Vec::new(),
+        };
+        inner.current = Some(job.clone());
+        inner.cancel_tx = Some(cancel_tx);
+        job
+    };
+    let _ = app
+        .catalog
+        .events
+        .send(DownloadEvent::State(Box::new(job.clone())));
+    audit_catalog(
+        app,
+        "core_push_requested",
+        json!({
+            "job": job.id,
+            "core": job.repository,
+            "revision": job.revision,
+            "nodes": job.target_nodes,
+            "roce_flag": job.roce_flag,
+            "transfer_streams": job.transfer_streams,
+            "key": key,
+        }),
+    )
+    .await;
+
+    let app_bg = app.clone();
+    let job_bg = job.clone();
+    tokio::spawn(run_download_job(app_bg, job_bg, cancel_rx));
+    Ok(job)
+}
+
 async fn forward_dl_stream(app: Arc<App>, id: u64, stream: impl AsyncRead + Unpin) {
     let mut lines = BufReader::new(stream).lines();
     while let Ok(Some(line)) = lines.next_line().await {
@@ -1701,7 +1880,21 @@ async fn run_download_job(
     job: DownloadJob,
     mut cancel_rx: watch::Receiver<Option<String>>,
 ) {
-    let (program_display, mut cmd) = if job.mode == "flare" {
+    let (program_display, mut cmd) = if job.mode == "orbit_push" {
+        let mut c = Command::new(&app.flare.program);
+        c.args(["orbit", "push", &job.repository, "--to", &job.target_nodes.join(",")]);
+        if let Some(flag) = &job.roce_flag {
+            c.arg(flag);
+        }
+        if let Some(streams) = job.transfer_streams {
+            c.args(["--transfer-streams", &streams.to_string()]);
+        }
+        if !job.revision.is_empty() {
+            c.args(["--revision", &job.revision]);
+        }
+        c.envs(app.flare.environment.iter().cloned());
+        (app.flare.program.display().to_string(), c)
+    } else if job.mode == "flare" {
         let mut c = Command::new(&app.flare.program);
         c.args(["download", &job.repository, "--revision", &job.revision]);
         c.envs(app.flare.environment.iter().cloned());
@@ -1778,6 +1971,10 @@ async fn run_download_job(
 
     out_task.abort();
     err_task.abort();
+
+    if state == "succeeded" && (job.mode == "flare" || job.mode == "orbit_push") {
+        app.invalidate_cores().await;
+    }
 
     if state == "succeeded" && job.mode == "hf" {
         let sidecar = DownloadSidecar {
@@ -2260,6 +2457,7 @@ async fn fetch_core_repo_entry(
             has_publisher_json: tree.map(|t| t.3),
             dir_name,
             local_status,
+            cached_on_nodes: Vec::new(),
         });
     }
     // Sort: cluster-compatible & non-archive first, then by revision name.
@@ -2500,7 +2698,7 @@ pub async fn inspect_hf_core_repo(app: &App, raw_url: &str) -> Result<Value, Cat
     } else {
         None
     };
-    let entry = fetch_core_repo_entry(
+    let mut entry = fetch_core_repo_entry(
         &repo,
         "custom",
         requested_rev.clone(),
@@ -2511,6 +2709,10 @@ pub async fn inspect_hf_core_repo(app: &App, raw_url: &str) -> Result<Value, Cat
     )
     .await
     .map_err(CatalogError::Internal)?;
+
+    let orbit_cores = app.cores().await.ok();
+    let orbit_ls = app.ls().await.ok();
+    annotate_cached_nodes(&mut entry, orbit_cores.as_deref(), orbit_ls.as_deref());
 
     let recommended_variant = requested_rev
         .as_deref()
@@ -2598,6 +2800,7 @@ pub async fn inspect_hf_core_repo(app: &App, raw_url: &str) -> Result<Value, Cat
         "report": {
             "requires_confirmation": true,
             "recommended_revision": recommended_variant.map(|v| &v.revision),
+            "cached_on_nodes": recommended_variant.map(|v| &v.cached_on_nodes),
             "fits_disk": fits_disk,
             "storage_warning": storage_warning,
             "free_nodes": free_nodes,
@@ -2653,11 +2856,18 @@ pub async fn get_core_catalog(app: &App, force_refresh: bool) -> CoreCatalogResp
     };
     let ttl = Duration::from_secs(app.config.catalog.cache_ttl_seconds.max(60));
 
+    let orbit_cores = app.cores().await.ok();
+    let orbit_ls = app.ls().await.ok();
+
     if !force_refresh {
         let guard = app.catalog.core_cache.lock().await;
         if let Some(cached) = guard.as_ref()
             && cached.at.elapsed() < ttl
         {
+            let mut repos = cached.repos.clone();
+            for entry in &mut repos {
+                annotate_cached_nodes(entry, orbit_cores.as_deref(), orbit_ls.as_deref());
+            }
             return CoreCatalogResponse {
                 cluster_platform,
                 cluster_gpus,
@@ -2668,7 +2878,7 @@ pub async fn get_core_catalog(app: &App, force_refresh: bool) -> CoreCatalogResp
                 is_network_fs: cores_is_network_fs,
                 fetched_at: cached.fetched_at,
                 sources: cached.sources.clone(),
-                repos: cached.repos.clone(),
+                repos,
                 local_dirs,
             };
         }
@@ -2785,6 +2995,10 @@ pub async fn get_core_catalog(app: &App, force_refresh: bool) -> CoreCatalogResp
     };
     *app.catalog.core_cache.lock().await = Some(cached);
 
+    for entry in &mut repos {
+        annotate_cached_nodes(entry, orbit_cores.as_deref(), orbit_ls.as_deref());
+    }
+
     CoreCatalogResponse {
         cluster_platform,
         cluster_gpus,
@@ -2798,6 +3012,289 @@ pub async fn get_core_catalog(app: &App, force_refresh: bool) -> CoreCatalogResp
         repos,
         local_dirs,
     }
+}
+
+/// Cross-reference a FLARE core repo's variants against live Orbit per-node NVMe caches
+/// (`flare orbit cores`) and saved Orbit groups (`flare orbit ls`), populating `cached_on_nodes`.
+fn annotate_cached_nodes(
+    entry: &mut CoreRepoEntry,
+    cores: Option<&crate::flare::Cores>,
+    ls: Option<&crate::flare::Ls>,
+) {
+    let repo_lower = entry.repository.to_ascii_lowercase();
+    let short_lower = default_dir_name(&entry.repository).to_ascii_lowercase();
+    let stem_lower = short_lower
+        .trim_end_matches("-flare")
+        .trim_end_matches("_flare")
+        .to_owned();
+
+    for variant in &mut entry.variants {
+        let rev_lower = variant.revision.to_ascii_lowercase();
+        let mut nodes = BTreeSet::new();
+
+        if let Some(cores_doc) = cores {
+            for node in &cores_doc.nodes {
+                if !node.reachable {
+                    continue;
+                }
+                let hit = node.cores.iter().any(|c| {
+                    let cname = c.name.to_ascii_lowercase();
+                    let name_matches = cname.contains(&repo_lower)
+                        || (cname.contains(&short_lower) && cname.contains(&rev_lower))
+                        || (!variant.target_commit.is_empty()
+                            && cname.contains(&variant.target_commit.to_ascii_lowercase()));
+                    let file_matches = c.files.iter().any(|f| {
+                        let fname = f.name.to_ascii_lowercase();
+                        (fname.contains(&short_lower) || (!stem_lower.is_empty() && fname.contains(&stem_lower)))
+                            && (fname.contains(&rev_lower)
+                                || variant
+                                    .tp_size
+                                    .is_some_and(|tp| fname.contains(&format!("tp{tp}"))))
+                    });
+                    name_matches || file_matches
+                });
+                if hit {
+                    nodes.insert(node.name.clone());
+                }
+            }
+        }
+
+        // Also match saved Orbit groups whose `core` references `ORG/REPO@REV` and have cached entries on their nodes.
+        if let Some(ls_doc) = ls {
+            for saved in &ls_doc.saved {
+                let sc = saved.core.to_ascii_lowercase();
+                if sc.contains(&repo_lower) && (sc.contains(&rev_lower) || !sc.contains('@')) {
+                    for n in &saved.nodes {
+                        let has_any = cores.is_none_or(|c| {
+                            c.nodes
+                                .iter()
+                                .find(|cn| cn.name == *n)
+                                .is_some_and(|cn| !cn.cores.is_empty())
+                        });
+                        if has_any {
+                            nodes.insert(n.clone());
+                        }
+                    }
+                }
+            }
+        }
+
+        variant.cached_on_nodes = nodes.into_iter().collect();
+    }
+}
+
+/// Classify a directory under `models_dir` or `cores_dir` and locate a primary `.safetensors` core
+/// file when it looks like a prepared FLARE core ready to promote via `POST /api/cores/push`.
+fn classify_local_dir(dir: &LocalModelDir, is_cores_tier: bool) -> (&'static str, Option<PathBuf>) {
+    let mut first_safetensors: Option<PathBuf> = None;
+    let mut has_config_json = false;
+    let mut has_flare_marker = false;
+    if let Ok(entries) = fs::read_dir(&dir.path) {
+        let mut safetensors: Vec<PathBuf> = Vec::new();
+        for e in entries.flatten() {
+            let p = e.path();
+            let Some(name) = p.file_name().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            if name == "config.json" {
+                has_config_json = true;
+            } else if name == "publisher.json"
+                || name == ".flare-verified.json"
+                || name.ends_with(".flare")
+            {
+                has_flare_marker = true;
+            } else if name.ends_with(".safetensors") && !name.contains("-of-") {
+                safetensors.push(p);
+            }
+        }
+        safetensors.sort();
+        first_safetensors = safetensors
+            .iter()
+            .find(|p| p.file_name().and_then(|s| s.to_str()) == Some("model.safetensors"))
+            .cloned()
+            .or_else(|| safetensors.into_iter().next());
+    }
+    let repo_looks_flare = dir
+        .repository
+        .as_deref()
+        .is_some_and(|r| looks_like_flare_core_repo(r, dir.revision.as_deref().unwrap_or("")))
+        || dir.dir_name.to_ascii_lowercase().contains("flare");
+
+    if is_cores_tier || has_flare_marker || (repo_looks_flare && first_safetensors.is_some()) {
+        ("flare_core", first_safetensors)
+    } else if has_config_json {
+        ("ignition_checkpoint", None)
+    } else {
+        ("unknown", first_safetensors)
+    }
+}
+
+/// Unified cluster storage & model inventory (`GET /api/catalog/inventory`):
+/// shows cold storage (`models_dir`, e.g. NFS for Ignition + archived cores), controller local
+/// `cores_dir`, per-Spark hot local NVMe Orbit caches (`flare orbit cores`), and a cross-node
+/// `by_core` matrix ready for Aurora.
+pub async fn get_storage_inventory(app: &App) -> Value {
+    let models_dir = app.config.catalog.models_dir.clone();
+    let cores_dir = app.config.catalog.effective_cores_dir();
+    let flare_core_cache = CatalogConfig::flare_core_cache_dir();
+
+    let models_dir_scan = models_dir.clone();
+    let cores_dir_scan = cores_dir.clone();
+    let (cold_scan, hot_local_scan) = tokio::task::spawn_blocking(move || {
+        let cold_disk = statvfs_bytes(&models_dir_scan);
+        let cold_net = is_network_fs(&models_dir_scan);
+        let cold_dirs = scan_local_dirs(&models_dir_scan);
+
+        let local_disk = statvfs_bytes(&cores_dir_scan);
+        let local_net = is_network_fs(&cores_dir_scan);
+        let local_dirs = if cores_dir_scan == models_dir_scan {
+            Vec::new()
+        } else {
+            scan_local_dirs(&cores_dir_scan)
+        };
+        (
+            (cold_disk, cold_net, cold_dirs),
+            (local_disk, local_net, local_dirs),
+        )
+    })
+    .await
+    .unwrap_or_else(|_| (((None, None), None, Vec::new()), ((None, None), None, Vec::new())));
+
+    let ((cold_total, cold_free), cold_net, cold_dirs) = cold_scan;
+    let ((local_total, local_free), local_net, local_dirs) = hot_local_scan;
+
+    let cold_items: Vec<Value> = cold_dirs
+        .iter()
+        .map(|d| {
+            let (kind, promotable) = classify_local_dir(d, false);
+            json!({
+                "dir_name": d.dir_name,
+                "path": d.path,
+                "bytes": d.bytes,
+                "kind": kind,
+                "repository": d.repository,
+                "revision": d.revision,
+                "source": d.source,
+                "promotable_core_path": promotable,
+            })
+        })
+        .collect();
+
+    let local_core_items: Vec<Value> = local_dirs
+        .iter()
+        .map(|d| {
+            let (kind, promotable) = classify_local_dir(d, true);
+            json!({
+                "dir_name": d.dir_name,
+                "path": d.path,
+                "bytes": d.bytes,
+                "kind": kind,
+                "repository": d.repository,
+                "revision": d.revision,
+                "source": d.source,
+                "promotable_core_path": promotable,
+            })
+        })
+        .collect();
+
+    let orbit_cores = app.cores().await.ok();
+    let orbit_ls = app.ls().await.ok();
+
+    let mut nodes_json = Vec::new();
+    // Cross-node matrix keyed by canonical core display name -> per-node sizes/verification.
+    let mut matrix: BTreeMap<String, (BTreeMap<String, Value>, Vec<String>)> = BTreeMap::new();
+
+    if let Some(cores_doc) = &orbit_cores {
+        for node in &cores_doc.nodes {
+            let used_bytes: u64 = node.cores.iter().map(|c| c.bytes).sum();
+            let mut node_cores = Vec::new();
+            for c in &node.cores {
+                let display_name = c
+                    .files
+                    .first()
+                    .map(|f| f.name.clone())
+                    .unwrap_or_else(|| c.name.clone());
+                let saved_groups: Vec<String> = orbit_ls
+                    .as_ref()
+                    .map(|l| {
+                        l.saved
+                            .iter()
+                            .filter(|s| {
+                                s.nodes.contains(&node.name)
+                                    && (s.core.contains(&c.name)
+                                        || c.files.iter().any(|f| s.core.contains(&f.name)))
+                            })
+                            .map(|s| s.name.clone())
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let entry = matrix.entry(display_name.clone()).or_default();
+                entry.0.insert(
+                    node.name.clone(),
+                    json!({
+                        "cache_name": c.name,
+                        "bytes": c.bytes,
+                        "verified": c.verified,
+                    }),
+                );
+                for g in &saved_groups {
+                    if !entry.1.contains(g) {
+                        entry.1.push(g.clone());
+                    }
+                }
+                node_cores.push(json!({
+                    "name": c.name,
+                    "display_name": display_name,
+                    "bytes": c.bytes,
+                    "verified": c.verified,
+                    "files": c.files,
+                    "saved_groups": saved_groups,
+                }));
+            }
+            nodes_json.push(json!({
+                "name": node.name,
+                "reachable": node.reachable,
+                "error": node.error,
+                "free_bytes": node.free_bytes,
+                "used_bytes": used_bytes,
+                "core_count": node.cores.len(),
+                "cores": node_cores,
+            }));
+        }
+    }
+
+    let by_core: Vec<Value> = matrix
+        .into_iter()
+        .map(|(core_name, (per_node, saved_groups))| {
+            let node_names: Vec<&String> = per_node.keys().collect();
+            json!({
+                "name": core_name,
+                "nodes": node_names,
+                "per_node": per_node,
+                "saved_groups": saved_groups,
+            })
+        })
+        .collect();
+
+    json!({
+        "cold_storage": {
+            "path": models_dir,
+            "is_network_fs": cold_net,
+            "disk_total_bytes": cold_total,
+            "disk_free_bytes": cold_free,
+            "items": cold_items,
+        },
+        "local_cores_dir": {
+            "path": cores_dir,
+            "is_network_fs": local_net,
+            "disk_total_bytes": local_total,
+            "disk_free_bytes": local_free,
+            "items": local_core_items,
+        },
+        "flare_core_cache": flare_core_cache,
+        "nodes": nodes_json,
+        "by_core": by_core,
+    })
 }
 
 #[cfg(test)]

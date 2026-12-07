@@ -1611,6 +1611,12 @@ pub struct OrbitRunSpec {
     pub persistent: bool,
     /// When true, passes `--dry-run` to preview placement without launching.
     pub dry_run: bool,
+    /// When `core` is an absolute path under `topology.shared_models_mount` (e.g. NFS `/mnt/models`):
+    /// - `false` (default): leave path unprefixed so Orbit stages the core into each node's fast
+    ///   local NVMe cache (`~/.cache/flare/cores`) instead of streaming over NFS on every launch.
+    /// - `true`: prefix `<rank0>:` so Orbit reads directly in place from the shared mount without
+    ///   using local NVMe cache space.
+    pub read_in_place: bool,
     /// Fabric transport override: `"auto"` (default, uses `[topology]`), `"direct"`, `"ring"`
     /// (`--roce-ring`), or `"chain"` (`--roce-chain`).
     pub roce_topology: Option<String>,
@@ -1813,7 +1819,7 @@ fn is_contiguous_in_order(order: &[String], selected: &[String], closed: bool) -
 
 /// Validate `nodes` and `roce_topology` against `[topology]`, returning
 /// `(optional_cli_flag, transport_label, warnings)`.
-fn resolve_roce_transport(
+pub(crate) fn resolve_roce_transport(
     topology: &TopologyConfig,
     nodes: &[String],
     requested: Option<&str>,
@@ -1911,7 +1917,7 @@ fn resolve_roce_transport(
     }
 }
 
-fn is_safe_token(s: &str, allow_slash_colon_at: bool) -> bool {
+pub(crate) fn is_safe_token(s: &str, allow_slash_colon_at: bool) -> bool {
     !s.is_empty()
         && s.len() <= 256
         && !s.starts_with('-')
@@ -1960,9 +1966,11 @@ pub fn build_orbit_run(
     let (roce_flag, transport, mut warnings) =
         resolve_roce_transport(topology, &clean_nodes, spec.roce_topology.as_deref())?;
 
-    // If `raw_core` is an absolute path inside `topology.shared_models_mount` (e.g. `/mnt/models/...`)
-    // and we know the rank-zero node, prefix `<rank0>:` so Orbit reads in place on rank zero
-    // instead of uploading the core from the controller.
+    // If `raw_core` is an absolute path inside `topology.shared_models_mount` (e.g. NFS `/mnt/models/...`)
+    // and we know the rank-zero node:
+    // - By default (`read_in_place == false`), keep it unprefixed so Orbit stages the core once
+    //   into local NVMe cache (`~/.cache/flare/cores`) rather than streaming over NFS on every start.
+    // - When `read_in_place == true`, prefix `<rank0>:` so Orbit reads directly in place from NFS.
     let mut core = raw_core.to_owned();
     if let (Some(mount), Some(rank0)) = (&topology.shared_models_mount, clean_nodes.first())
         && !raw_core.contains(':')
@@ -1976,7 +1984,16 @@ pub fn build_orbit_run(
                     .strip_prefix(mount_prefix)
                     .is_some_and(|rest| rest.starts_with('/')))
         {
-            core = format!("{rank0}:{raw_core}");
+            if spec.read_in_place {
+                core = format!("{rank0}:{raw_core}");
+                warnings.push(format!(
+                    "read_in_place=true: {rank0} will read directly from {mount_prefix} (no local NVMe caching); pre-stage with POST /api/cores/push for full NVMe/Engram speed"
+                ));
+            } else {
+                warnings.push(format!(
+                    "core resides in cold storage ({mount_prefix}); Orbit will stage it to local NVMe on launch (pre-stage with POST /api/cores/push, or set read_in_place=true to stream directly from {rank0}:)"
+                ));
+            }
         }
     }
 
@@ -2398,11 +2415,29 @@ mod tests {
             ],
             shared_models_mount: Some(std::path::PathBuf::from("/mnt/models")),
         };
-        // TP2 adjacent pair (including wrap-around 3 -> 0) uses direct mode + `<rank0>:` prefix.
+        // TP2 adjacent pair (including wrap-around 3 -> 0) uses direct mode;
+        // default `read_in_place = false` keeps the path unprefixed so Orbit stages to local NVMe,
+        // while `read_in_place = true` prefixes `<rank0>:`.
+        let tp2_stage = build_orbit_run(
+            &OrbitRunSpec {
+                core: "/mnt/models/qwen/model.safetensors".into(),
+                nodes: vec!["spark-3".into(), "spark-0".into()],
+                ..OrbitRunSpec::default()
+            },
+            None,
+            &ring,
+        )
+        .unwrap();
+        assert_eq!(tp2_stage.roce_flag, None);
+        assert_eq!(tp2_stage.transport, "direct");
+        assert_eq!(tp2_stage.args[0], "/mnt/models/qwen/model.safetensors");
+        assert!(tp2_stage.warnings.iter().any(|w| w.contains("cold storage")));
+
         let tp2 = build_orbit_run(
             &OrbitRunSpec {
                 core: "/mnt/models/qwen/model.safetensors".into(),
                 nodes: vec!["spark-3".into(), "spark-0".into()],
+                read_in_place: true,
                 ..OrbitRunSpec::default()
             },
             None,
