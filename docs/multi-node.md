@@ -68,17 +68,29 @@ serving port (`7777`, `7778`, …).
 
 ---
 
-## 3. Shared `/mnt/models` Zero-Upload Boot
+## 3. Cold Storage (`/mnt/models`) vs. Hot Local NVMe Staging
 
-When `shared_models_mount = "/mnt/models"` is set in `[topology]` and you build
-or launch a core located under `/mnt/models/...` with explicit `--nodes`:
+Keep slow shared storage (e.g. NFS `/mnt/models`) for **Ignition source
+checkpoints and cold-archived cores**, and run Flare out of each Spark's **local
+NVMe Orbit cache** (`~/.cache/flare/cores`):
 
-- Passing `/mnt/models/qwen/model.safetensors` directly to `flare orbit run`
-  would make Orbit treat it as a controller-local file and upload it from the
-  controller to rank 0.
-- Chaldea automatically rewrites it to `<rank0>:/mnt/models/qwen/model.safetensors`
-  (e.g. `spark-2:/mnt/models/qwen/model.safetensors`) so Orbit reads in place on
-  rank 0, verifies it, and streams only peer shards over CX-7.
+- **Direct HF core staging (recommended for published cores):** Call
+  `POST /api/cores/push` (or `POST /api/downloads` with `mode: "flare"` and
+  `nodes: ["spark-2", "spark-3"]`). Rank 0 (`spark-2`) downloads directly from
+  Hugging Face onto its own local NVMe and transfers only peer rank slices to
+  `spark-3` over 200 Gb/s CX-7 (8 streams). Zero controller disk or NFS traffic.
+- **Promoting from cold storage (NFS → local NVMe):** Call
+  `POST /api/cores/push` with `core: "/mnt/models/.../model.safetensors"` and
+  `nodes: ["spark-2", "spark-3"]` (or view promotable paths in
+  `GET /api/catalog/inventory`). Orbit stages the complete core onto rank 0's
+  NVMe and sparse shards onto peers once; every subsequent launch is 100% local
+  NVMe (and safe for disk-offloaded Engram tables).
+- **Opt-in NFS in-place reads (`read_in_place: true`):** When
+  `shared_models_mount = "/mnt/models"` is set in `[topology]`, passing
+  `read_in_place: true` to `POST /api/groups/build-command` or `launch` rewrites
+  the path to `<rank0>:/mnt/models/...` so rank 0 streams directly from NFS
+  without consuming local NVMe cache space (default `false` stages to local NVMe
+  for full speed).
 
 ---
 
