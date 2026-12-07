@@ -18,9 +18,14 @@ chaldea init
 # Non-interactive automation example:
 # chaldea init --yes --tls --install-systemd --install-purge --install-spark-update
 
-# Verify config, keys, TLS, Orbit, SSH peers, RDMA links, and storage
+# Verify config, keys, TLS, Orbit, SSH peers, RDMA links, and local vs NFS storage
 chaldea doctor
 ```
+
+**Storage tiers (`[catalog]` in `uplink.toml`):**
+- `models_dir` (default `/mnt/models`, e.g. shared NFS/NAS): raw Hugging Face source checkpoints for Ignition (`target: "models"`).
+- `cores_dir` (default `~/flare-cores`, local NVMe): prepared Hugging Face FLARE cores (`target: "cores"`, auto-selected for `*-FLARE` repos / hardware branches) so Flare reads off local NVMe instead of streaming over NFS.
+- `flare download` (`mode: "flare"`): uses Flare's native local cache (`paths.core_cache` or `~/.cache/flare/cores`).
 
 Start Uplink either via systemd (recommended) or `--detach`:
 

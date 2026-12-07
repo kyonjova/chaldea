@@ -130,6 +130,8 @@ pub struct CatalogResponse {
     pub models_dir: PathBuf,
     pub disk_total_bytes: Option<u64>,
     pub disk_free_bytes: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub is_network_fs: Option<bool>,
     pub fetched_at: u64,
     pub sources: Vec<SourceStatus>,
     pub recipes: Vec<RecipeCatalogItem>,
@@ -222,9 +224,15 @@ pub struct CoreCatalogResponse {
     pub cluster_platform: Option<String>,
     pub cluster_gpus: usize,
     pub cores_dir: PathBuf,
+    pub flare_core_cache: PathBuf,
+    pub disk_total_bytes: Option<u64>,
+    pub disk_free_bytes: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub is_network_fs: Option<bool>,
     pub fetched_at: u64,
     pub sources: Vec<CoreSourceStatus>,
     pub repos: Vec<CoreRepoEntry>,
+    pub local_dirs: Vec<LocalModelDir>,
 }
 
 #[derive(Clone)]
@@ -242,6 +250,9 @@ pub struct DownloadJob {
     pub state: &'static str,
     /// `"hf"` (`hf download --local-dir`) or `"flare"` (`flare download --revision`).
     pub mode: &'static str,
+    /// Storage destination tier: `"models"` (Ignition source checkpoints),
+    /// `"cores"` (local FLARE cores via `hf`), or `"flare_cache"` (Flare native cache).
+    pub target: &'static str,
     pub repository: String,
     pub revision: String,
     pub dir_name: String,
@@ -320,6 +331,9 @@ pub struct DownloadRequest {
 #[serde(deny_unknown_fields)]
 pub struct DeleteModelRequest {
     pub dir_name: String,
+    /// `"models"` (default, deletes inside `catalog.models_dir`) or `"cores"` (`catalog.cores_dir`).
+    #[serde(default)]
+    pub target: Option<String>,
     #[serde(default)]
     pub confirm: bool,
 }
@@ -1096,7 +1110,7 @@ fn diff_sources(sources: Vec<(String, Vec<RawRecipeEntry>)>) -> Vec<DiffedEntry>
 
 // ---- Local `/mnt/models` inspection & disk stats -----------------------------------------------
 
-fn statvfs_bytes(path: &Path) -> (Option<u64>, Option<u64>) {
+pub fn statvfs_bytes(path: &Path) -> (Option<u64>, Option<u64>) {
     let mut probe = path;
     while !probe.exists() {
         let Some(parent) = probe.parent() else {
@@ -1116,6 +1130,53 @@ fn statvfs_bytes(path: &Path) -> (Option<u64>, Option<u64>) {
     let total = stat.f_blocks.saturating_mul(frsize);
     let free = stat.f_bavail.saturating_mul(frsize);
     (Some(total), Some(free))
+}
+
+/// Detect whether `path` (or its nearest existing ancestor) resides on a network filesystem
+/// (NFS, SMB/CIFS, CephFS, Lustre, 9P, AFS, or FUSE mounts such as sshfs/rclone).
+pub fn is_network_fs(path: &Path) -> Option<bool> {
+    let mut probe = path;
+    while !probe.exists() {
+        probe = probe.parent()?;
+    }
+    let c_path = CString::new(probe.as_os_str().as_bytes()).ok()?;
+    let mut stat: libc::statfs = unsafe { std::mem::zeroed() };
+    // SAFETY: `c_path` is a valid NUL-terminated path and `stat` is writable.
+    if unsafe { libc::statfs(c_path.as_ptr(), &mut stat) } != 0 {
+        return None;
+    }
+    let magic = stat.f_type as u64;
+    // Linux filesystem magic constants from `<linux/magic.h>`.
+    const NFS_SUPER_MAGIC: u64 = 0x6969;
+    const SMB_SUPER_MAGIC: u64 = 0x517B;
+    const CIFS_SUPER_MAGIC: u64 = 0xFF53_4D42;
+    const SMB2_SUPER_MAGIC: u64 = 0xFE53_4D42;
+    const FUSE_SUPER_MAGIC: u64 = 0x6573_5546;
+    const CEPH_SUPER_MAGIC: u64 = 0x00C3_6400;
+    const LUSTRE_SUPER_MAGIC: u64 = 0x0BD0_0BD0;
+    const V9FS_MAGIC: u64 = 0x0102_1997;
+    const AFS_SUPER_MAGIC: u64 = 0x5346_414F;
+    Some(matches!(
+        magic,
+        NFS_SUPER_MAGIC
+            | SMB_SUPER_MAGIC
+            | CIFS_SUPER_MAGIC
+            | SMB2_SUPER_MAGIC
+            | FUSE_SUPER_MAGIC
+            | CEPH_SUPER_MAGIC
+            | LUSTRE_SUPER_MAGIC
+            | V9FS_MAGIC
+            | AFS_SUPER_MAGIC
+    ))
+}
+
+/// Heuristic: returns true when a repository/revision looks like a prepared FLARE core rather
+/// than a raw Ignition source checkpoint (e.g. `org/Model-FLARE` or `gb10-tp2` revision).
+pub fn looks_like_flare_core_repo(repository: &str, revision: &str) -> bool {
+    let repo_name = default_dir_name(repository).to_ascii_lowercase();
+    repo_name.ends_with("-flare")
+        || repo_name.ends_with("_flare")
+        || classify_core_branch(revision).is_some()
 }
 
 fn dir_size_bytes(path: &Path) -> u64 {
@@ -1298,6 +1359,7 @@ fn materialize_catalog(
         models_dir: cfg.models_dir.clone(),
         disk_total_bytes,
         disk_free_bytes,
+        is_network_fs: is_network_fs(&cfg.models_dir),
         fetched_at: fetched.fetched_at,
         sources: fetched.sources.clone(),
         recipes,
@@ -1514,31 +1576,46 @@ pub async fn start_download(
             )));
         }
     };
-    let base_dir = match req.target.as_deref().unwrap_or("models") {
-        "models" => app.config.catalog.models_dir.clone(),
-        "cores" => app
-            .config
-            .catalog
-            .cores_dir
-            .clone()
-            .unwrap_or_else(|| app.config.catalog.models_dir.clone()),
-        other => {
-            return Err(CatalogError::BadRequest(format!(
-                "invalid download target '{other}' (expected 'models' or 'cores')"
-            )));
-        }
+    let (target_kind, base_dir): (&'static str, PathBuf) = if mode == "flare" {
+        ("flare_cache", CatalogConfig::flare_core_cache_dir())
+    } else {
+        let resolved_target = match req.target.as_deref() {
+            Some("models") => "models",
+            Some("cores") => "cores",
+            Some(other) => {
+                return Err(CatalogError::BadRequest(format!(
+                    "invalid download target '{other}' (expected 'models' or 'cores')"
+                )));
+            }
+            None => {
+                if looks_like_flare_core_repo(&req.repository, &req.revision) {
+                    "cores"
+                } else {
+                    "models"
+                }
+            }
+        };
+        let dir = if resolved_target == "cores" {
+            app.config.catalog.effective_cores_dir()
+        } else {
+            app.config.catalog.models_dir.clone()
+        };
+        (resolved_target, dir)
     };
-    let dir_name = req
-        .dir_name
-        .unwrap_or_else(|| default_dir_name(&req.repository));
+    let dir_name = req.dir_name.unwrap_or_else(|| {
+        if target_kind == "cores" || mode == "flare" {
+            core_dir_name(&req.repository, &req.revision)
+        } else {
+            default_dir_name(&req.repository)
+        }
+    });
     if !is_valid_dir_name(&dir_name) {
         return Err(CatalogError::BadRequest(format!(
             "invalid target directory name '{dir_name}'"
         )));
     }
 
-    if mode == "hf"
-        && let Some(expected) = req.expected_bytes
+    if let Some(expected) = req.expected_bytes
         && !req.force
         && let (_, Some(free)) = statvfs_bytes(&base_dir)
         && free < expected
@@ -1552,7 +1629,7 @@ pub async fn start_download(
     }
 
     let target_dir = if mode == "flare" {
-        PathBuf::from("flare-core-cache")
+        base_dir
     } else {
         base_dir.join(&dir_name)
     };
@@ -1571,6 +1648,7 @@ pub async fn start_download(
             id,
             state: "running",
             mode,
+            target: target_kind,
             repository: req.repository,
             revision: req.revision,
             dir_name,
@@ -1596,6 +1674,7 @@ pub async fn start_download(
         json!({
             "job": job.id,
             "mode": job.mode,
+            "target": job.target,
             "repository": job.repository,
             "revision": job.revision,
             "target_dir": job.target_dir,
@@ -1744,7 +1823,8 @@ async fn run_download_job(
     }
 }
 
-/// Safely delete a direct model subdirectory inside `catalog.models_dir`.
+/// Safely delete a direct model subdirectory inside `catalog.models_dir` (default) or
+/// `catalog.cores_dir` (`target = "cores"`).
 pub async fn delete_local_model(
     app: &Arc<App>,
     key: &str,
@@ -1756,36 +1836,51 @@ pub async fn delete_local_model(
             req.dir_name
         )));
     }
-    let models_dir = &app.config.catalog.models_dir;
-    let candidate = models_dir.join(&req.dir_name);
+    let (target_kind, root_dir): (&'static str, PathBuf) = match req.target.as_deref().unwrap_or("models") {
+        "models" => ("models", app.config.catalog.models_dir.clone()),
+        "cores" => ("cores", app.config.catalog.effective_cores_dir()),
+        other => {
+            return Err(CatalogError::BadRequest(format!(
+                "invalid delete target '{other}' (expected 'models' or 'cores')"
+            )));
+        }
+    };
+    let candidate = root_dir.join(&req.dir_name);
     let meta = tokio::fs::symlink_metadata(&candidate).await.map_err(|e| {
         if e.kind() == std::io::ErrorKind::NotFound {
-            CatalogError::NotFound(format!("model directory '{}' not found", req.dir_name))
+            CatalogError::NotFound(format!(
+                "{target_kind} directory '{}' not found in {}",
+                req.dir_name,
+                root_dir.display()
+            ))
         } else {
             CatalogError::Internal(format!("cannot inspect {}: {e}", candidate.display()))
         }
     })?;
     if meta.file_type().is_symlink() || !meta.is_dir() {
-        return Err(CatalogError::BadRequest(
-            "target must be a real directory inside models_dir".into(),
-        ));
+        return Err(CatalogError::BadRequest(format!(
+            "target must be a real directory inside {}",
+            root_dir.display()
+        )));
     }
 
-    let canon_root = tokio::fs::canonicalize(models_dir)
+    let canon_root = tokio::fs::canonicalize(&root_dir)
         .await
-        .map_err(|e| CatalogError::Internal(format!("cannot resolve models_dir: {e}")))?;
+        .map_err(|e| CatalogError::Internal(format!("cannot resolve {}: {e}", root_dir.display())))?;
     let canon_target = tokio::fs::canonicalize(&candidate)
         .await
         .map_err(|e| CatalogError::Internal(format!("cannot resolve target: {e}")))?;
     if canon_target.parent() != Some(canon_root.as_path()) {
-        return Err(CatalogError::BadRequest(
-            "refusing to delete path outside models_dir".into(),
-        ));
+        return Err(CatalogError::BadRequest(format!(
+            "refusing to delete path outside {}",
+            root_dir.display()
+        )));
     }
 
     // Refuse if an active download is writing to this directory.
     if let (Some(cur), _) = app.catalog.download_snapshot()
         && cur.state == "running"
+        && cur.target == target_kind
         && cur.dir_name == req.dir_name
     {
         return Err(CatalogError::Conflict(format!(
@@ -1828,6 +1923,7 @@ pub async fn delete_local_model(
         app,
         "model_deleted",
         json!({
+            "target": target_kind,
             "dir_name": req.dir_name,
             "path": canon_target,
             "freed_bytes": bytes,
@@ -1838,6 +1934,7 @@ pub async fn delete_local_model(
 
     Ok(json!({
         "deleted": req.dir_name,
+        "target": target_kind,
         "path": canon_target,
         "freed_bytes": bytes,
     }))
@@ -2391,13 +2488,18 @@ pub async fn inspect_hf_core_repo(app: &App, raw_url: &str) -> Result<Value, Cat
         )));
     };
     let (cluster_platform, cluster_gpus) = detect_cluster_hardware(&app.store);
-    let cores_dir = app
-        .config
-        .catalog
-        .cores_dir
-        .clone()
-        .unwrap_or_else(|| app.config.catalog.models_dir.clone());
+    let cores_dir = app.config.catalog.effective_cores_dir();
+    let flare_core_cache = CatalogConfig::flare_core_cache_dir();
     let (disk_total_bytes, disk_free_bytes) = statvfs_bytes(&cores_dir);
+    let cores_is_network_fs = is_network_fs(&cores_dir);
+    let storage_warning = if cores_is_network_fs == Some(true) {
+        Some(format!(
+            "cores_dir ({}) appears to be on a network filesystem (NFS/SMB); point [catalog].cores_dir at local NVMe so Flare does not stream core weights over the network",
+            cores_dir.display()
+        ))
+    } else {
+        None
+    };
     let entry = fetch_core_repo_entry(
         &repo,
         "custom",
@@ -2488,13 +2590,16 @@ pub async fn inspect_hf_core_repo(app: &App, raw_url: &str) -> Result<Value, Cat
         "cluster_platform": cluster_platform,
         "cluster_gpus": cluster_gpus,
         "cores_dir": cores_dir,
+        "flare_core_cache": flare_core_cache,
         "disk_total_bytes": disk_total_bytes,
         "disk_free_bytes": disk_free_bytes,
+        "is_network_fs": cores_is_network_fs,
         "repo": entry,
         "report": {
             "requires_confirmation": true,
             "recommended_revision": recommended_variant.map(|v| &v.revision),
             "fits_disk": fits_disk,
+            "storage_warning": storage_warning,
             "free_nodes": free_nodes,
             "suggested_nodes": suggested_nodes,
             "suggested_roce_flag": suggested_roce_flag,
@@ -2536,12 +2641,16 @@ async fn discover_org_flare_repos(org: &str) -> Result<Vec<String>, String> {
 /// Fetch (or reuse cached) published FLARE core repos across configured HF orgs/repos.
 pub async fn get_core_catalog(app: &App, force_refresh: bool) -> CoreCatalogResponse {
     let (cluster_platform, cluster_gpus) = detect_cluster_hardware(&app.store);
-    let cores_dir = app
-        .config
-        .catalog
-        .cores_dir
-        .clone()
-        .unwrap_or_else(|| app.config.catalog.models_dir.clone());
+    let cores_dir = app.config.catalog.effective_cores_dir();
+    let flare_core_cache = CatalogConfig::flare_core_cache_dir();
+    let (disk_total_bytes, disk_free_bytes) = statvfs_bytes(&cores_dir);
+    let cores_is_network_fs = is_network_fs(&cores_dir);
+    let local_dirs = {
+        let dir = cores_dir.clone();
+        tokio::task::spawn_blocking(move || scan_local_dirs(&dir))
+            .await
+            .unwrap_or_default()
+    };
     let ttl = Duration::from_secs(app.config.catalog.cache_ttl_seconds.max(60));
 
     if !force_refresh {
@@ -2553,9 +2662,14 @@ pub async fn get_core_catalog(app: &App, force_refresh: bool) -> CoreCatalogResp
                 cluster_platform,
                 cluster_gpus,
                 cores_dir,
+                flare_core_cache,
+                disk_total_bytes,
+                disk_free_bytes,
+                is_network_fs: cores_is_network_fs,
                 fetched_at: cached.fetched_at,
                 sources: cached.sources.clone(),
                 repos: cached.repos.clone(),
+                local_dirs,
             };
         }
     }
@@ -2675,9 +2789,14 @@ pub async fn get_core_catalog(app: &App, force_refresh: bool) -> CoreCatalogResp
         cluster_platform,
         cluster_gpus,
         cores_dir,
+        flare_core_cache,
+        disk_total_bytes,
+        disk_free_bytes,
+        is_network_fs: cores_is_network_fs,
         fetched_at: now_millis(),
         sources: source_statuses,
         repos,
+        local_dirs,
     }
 }
 

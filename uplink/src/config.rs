@@ -328,6 +328,43 @@ pub struct CatalogConfig {
     pub cores: Vec<CoreSourceConfig>,
 }
 
+impl CatalogConfig {
+    /// Local directory for Hugging Face FLARE core downloads (`target = "cores"`).
+    ///
+    /// Kept separate from `models_dir` (which is often shared NFS storage for Ignition source
+    /// checkpoints) so Flare does not stream prepared core files over the network. Defaults to
+    /// `~/flare-cores` when `cores_dir` is unset.
+    pub fn effective_cores_dir(&self) -> PathBuf {
+        if let Some(dir) = &self.cores_dir {
+            return dir.clone();
+        }
+        let home = std::env::var_os("HOME").map_or_else(|| PathBuf::from("."), PathBuf::from);
+        home.join("flare-cores")
+    }
+
+    /// Flare's native prepared-core cache root (`paths.core_cache` from `~/.config/flare/config.toml`,
+    /// else `~/.cache/flare/cores`).
+    pub fn flare_core_cache_dir() -> PathBuf {
+        let home = std::env::var_os("HOME").map_or_else(|| PathBuf::from("."), PathBuf::from);
+        let cfg_path = home.join(".config/flare/config.toml");
+        if let Ok(text) = std::fs::read_to_string(&cfg_path)
+            && let Ok(val) = toml::from_str::<toml::Value>(&text)
+            && let Some(raw) = val
+                .get("paths")
+                .and_then(|p| p.get("core_cache"))
+                .and_then(toml::Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        {
+            if let Some(rest) = raw.strip_prefix("~/") {
+                return home.join(rest);
+            }
+            return PathBuf::from(raw);
+        }
+        home.join(".cache/flare/cores")
+    }
+}
+
 impl Default for CatalogConfig {
     fn default() -> Self {
         Self {

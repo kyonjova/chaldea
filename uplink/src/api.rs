@@ -1691,7 +1691,9 @@ async fn get_config(State(app): State<Arc<App>>) -> Json {
         },
         "catalog": {
             "models_dir": cfg.catalog.models_dir,
-            "cores_dir": cfg.catalog.cores_dir,
+            "cores_dir": cfg.catalog.effective_cores_dir(),
+            "cores_dir_configured": cfg.catalog.cores_dir,
+            "flare_core_cache": crate::config::CatalogConfig::flare_core_cache_dir(),
             "hf_program": cfg.catalog.hf_program,
             "cache_ttl_seconds": cfg.catalog.cache_ttl_seconds,
             "timeout_seconds": cfg.catalog.timeout_seconds,
@@ -3845,7 +3847,10 @@ RECIPE = Recipe(
             Vec::new(),
         );
         let mut config = Config::default();
+        let cores_dir = dir.join("local-cores");
+        std::fs::create_dir_all(&cores_dir).unwrap();
         config.catalog.models_dir = models_dir.clone();
+        config.catalog.cores_dir = Some(cores_dir.clone());
         config.catalog.hf_program = fake_hf;
         config.catalog.recipes = vec![
             crate::config::RecipeSourceConfig {
@@ -3963,7 +3968,45 @@ RECIPE = Recipe(
         .await;
         assert_eq!(status, StatusCode::OK, "{del}");
         assert_eq!(del["deleted"], "GLM-5.3-Flash-FP4-Local");
+        assert_eq!(del["target"], "models");
         assert!(!models_dir.join("GLM-5.3-Flash-FP4-Local").exists());
+
+        // HF download of a FLARE core repo auto-routes to local `cores_dir` (never NFS `models_dir`)
+        // and `POST /api/models/delete` with `target: "cores"` safely removes it.
+        let (status, core_dl) = post_json(
+            &router,
+            "/api/downloads",
+            &secret,
+            r#"{"repository":"JMNI-Labs/Qwen3.8-Flash-Next-CSF-QAD-FLARE","revision":"gb10-tp2","mode":"hf"}"#,
+        )
+        .await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{core_dl}");
+        assert_eq!(core_dl["job"]["target"], "cores");
+        assert_eq!(
+            core_dl["job"]["dir_name"],
+            "Qwen3.8-Flash-Next-CSF-QAD-FLARE-gb10-tp2"
+        );
+        for _ in 0..80 {
+            let (_, st) = get_json(&router, "/api/downloads", Some(&secret)).await;
+            if st["current"]["state"] != "running" {
+                assert_eq!(st["current"]["state"], "succeeded", "{st}");
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(cores_dir.join("Qwen3.8-Flash-Next-CSF-QAD-FLARE-gb10-tp2").is_dir());
+        assert!(!models_dir.join("Qwen3.8-Flash-Next-CSF-QAD-FLARE-gb10-tp2").exists());
+
+        let (status, del_core) = post_json(
+            &router,
+            "/api/models/delete",
+            &secret,
+            r#"{"dir_name":"Qwen3.8-Flash-Next-CSF-QAD-FLARE-gb10-tp2","target":"cores","confirm":true}"#,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{del_core}");
+        assert_eq!(del_core["target"], "cores");
+        assert!(!cores_dir.join("Qwen3.8-Flash-Next-CSF-QAD-FLARE-gb10-tp2").exists());
 
         // Inspect rejects invalid HF links with 400.
         let (status, _) = get_json(&router, "/api/catalog/cores/inspect?url=not-a-repo", Some(&secret)).await;
@@ -4004,6 +4047,7 @@ RECIPE = Recipe(
         .await;
         assert_eq!(status, StatusCode::ACCEPTED, "{dl2}");
         assert_eq!(dl2["job"]["mode"], "flare");
+        assert_eq!(dl2["job"]["target"], "flare_cache");
         let mut finished_dl = Value::Null;
         for _ in 0..80 {
             let (_, st) = get_json(&router2, "/api/downloads", Some(&secret2)).await;

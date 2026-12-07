@@ -96,13 +96,13 @@ Only one cluster control operation runs at a time (`409` with the active
 
 | Route | Method | Description |
 |---|---|---|
-| `/api/catalog/recipes?refresh=1` | `GET` | Statically parsed `hyperflare-recipes` from `main` + configured forks (`main` / `fork_new` / `fork_override` badges), local `models_dir` revision & `CONFIG_SHA256` verification, disk free space, and exact `hf download` commands. |
-| `/api/catalog/cores?refresh=1` | `GET` | Discovers published `*-FLARE` repositories across configured HF orgs/repos with hardware branch detection (`gb10`, `gb202`, `gb300`, `-tpN`) and live cluster compatibility matching. |
-| `/api/catalog/cores/inspect?url=...` | `GET` | Dynamically inspects any HF FLARE URL or `owner/repo[@rev]` and returns a pre-download confirmation `report`: hardware variants, sizes, disk-fit check, Engram files, README-extracted `gb10` run flags, topology-aware `valid_placements` + `suggested_nodes` + `suggested_roce_flag` + `suggested_port`, and `flare download` / `hf download` commands. |
-| `/api/downloads` | `GET` / `POST` | Lists current/recent download jobs (`GET`) or starts an allowlisted `hf download` (`mode: "hf"`) or `flare download` (`mode: "flare"`) job (`POST`, `202`) with disk-space precheck. |
+| `/api/catalog/recipes?refresh=1` | `GET` | Statically parsed `hyperflare-recipes` from `main` + configured forks (`main` / `fork_new` / `fork_override` badges), local `models_dir` revision & `CONFIG_SHA256` verification, disk free space + `is_network_fs`, and exact `hf download` commands. |
+| `/api/catalog/cores?refresh=1` | `GET` | Discovers published `*-FLARE` repositories across configured HF orgs/repos with hardware branch detection (`gb10`, `gb202`, `gb300`, `-tpN`), live cluster compatibility matching, local `cores_dir` + `flare_core_cache` paths, `local_dirs`, and `cores_dir` free space + `is_network_fs`. |
+| `/api/catalog/cores/inspect?url=...` | `GET` | Dynamically inspects any HF FLARE URL or `owner/repo[@rev]` and returns a pre-download confirmation `report`: hardware variants, sizes, disk-fit check on `cores_dir` (with `storage_warning` if on NFS/SMB), Engram files, README-extracted `gb10` run flags, topology-aware `valid_placements` + `suggested_nodes` + `suggested_roce_flag` + `suggested_port`, and `flare download` / `hf download` commands. |
+| `/api/downloads` | `GET` / `POST` | Lists current/recent download jobs (`GET`) or starts an allowlisted `hf download` (`mode: "hf"`) or `flare download` (`mode: "flare"`) job (`POST`, `202`) with disk-space precheck. Differentiates storage tiers automatically: Ignition checkpoints go to `catalog.models_dir` (`target: "models"`, e.g. NFS `/mnt/models`), HF FLARE cores (`target: "cores"` or auto-detected `-FLARE` repo / hardware branch like `gb10-tp2`) go to local NVMe `catalog.cores_dir` (default `~/flare-cores`), and `mode: "flare"` targets Flare's local core cache (`~/.cache/flare/cores`). |
 | `/api/downloads/cancel` | `POST` | Cancels the active download (`202`). |
 | `/api/downloads/stream` | `GET` | **SSE (`state`, `line`).** Live download progress and output. |
-| `/api/models/delete` | `POST` | Body `{"dir_name":"...","confirm":true}`: safely deletes a direct subdirectory inside `catalog.models_dir` (rejects path traversal, symlinks, and in-use models). |
+| `/api/models/delete` | `POST` | Body `{"dir_name":"...","target":"models"|"cores","confirm":true}`: safely deletes a direct subdirectory inside `catalog.models_dir` (default) or `catalog.cores_dir` (rejects path traversal, symlinks, active downloads, and in-use models). |
 
 ---
 

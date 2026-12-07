@@ -135,9 +135,12 @@ struct InitArgs {
     /// Fabric topology: ring, chain, or switched.
     #[arg(long, value_name = "KIND")]
     topology: Option<String>,
-    /// Models directory path (e.g. /mnt/models).
+    /// Source models directory for Ignition (e.g. shared NFS `/mnt/models`).
     #[arg(long, value_name = "DIR")]
     models_dir: Option<PathBuf>,
+    /// Local NVMe directory for Hugging Face FLARE core downloads (default: `~/flare-cores`).
+    #[arg(long, value_name = "DIR")]
+    cores_dir: Option<PathBuf>,
     /// Public host/IP advertised in model URLs.
     #[arg(long, value_name = "HOST")]
     public_host: Option<String>,
@@ -853,6 +856,7 @@ fn run(cli: Cli) -> Result<ExitCode, Failure> {
                     cluster: args.cluster,
                     topology: args.topology,
                     models_dir: args.models_dir,
+                    cores_dir: args.cores_dir,
                     public_host: args.public_host,
                 },
             )?;

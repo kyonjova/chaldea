@@ -44,6 +44,7 @@ pub struct InitOptions {
     pub cluster: Option<String>,
     pub topology: Option<String>,
     pub models_dir: Option<PathBuf>,
+    pub cores_dir: Option<PathBuf>,
     pub public_host: Option<String>,
 }
 
@@ -255,6 +256,7 @@ pub struct RenderedConfigParams {
     pub topology_kind: TopologyKind,
     pub topology_nodes: Vec<String>,
     pub models_dir: PathBuf,
+    pub cores_dir: Option<PathBuf>,
     pub shared_models_mount: Option<PathBuf>,
     pub tls_cert: Option<PathBuf>,
     pub tls_key: Option<PathBuf>,
@@ -311,10 +313,18 @@ pub fn render_uplink_toml(p: &RenderedConfigParams) -> String {
     out.push_str(&format!("enabled = {}\n", p.ssh_enabled));
 
     out.push_str("\n[catalog]\n");
+    out.push_str("# Source checkpoints for Ignition (often shared NFS/NAS storage).\n");
     out.push_str(&format!(
         "models_dir = {}\n",
         toml_quote(&p.models_dir.display().to_string())
     ));
+    if let Some(cores) = &p.cores_dir {
+        out.push_str("# Local NVMe directory for downloaded Hugging Face FLARE cores (avoids streaming over NFS).\n");
+        out.push_str(&format!(
+            "cores_dir = {}\n",
+            toml_quote(&cores.display().to_string())
+        ));
+    }
     if let Some(hf) = &p.hf {
         out.push_str(&format!("hf_program = {}\n", toml_quote(hf)));
     }
@@ -941,6 +951,10 @@ pub fn run_init(config_dir: &Path, opts: InitOptions) -> Result<(), Failure> {
         .models_dir
         .clone()
         .unwrap_or_else(|| PathBuf::from("/mnt/models"));
+    let default_cores = opts
+        .cores_dir
+        .clone()
+        .unwrap_or_else(|| home_dir().join("flare-cores"));
     let disc = discover_environment(None, None);
     let interactive = !opts.yes && io::stdin().is_terminal();
 
@@ -1085,13 +1099,33 @@ pub fn run_init(config_dir: &Path, opts: InitOptions) -> Result<(), Failure> {
 
     let models_dir = if interactive {
         let ans = prompt_line(
-            "Models directory (shared NAS or local checkpoint storage)",
+            "Ignition source models directory (e.g. shared NFS /mnt/models)",
             &default_models.display().to_string(),
         )?;
         PathBuf::from(ans)
     } else {
         default_models
     };
+
+    let cores_dir = if interactive {
+        let ans = prompt_line(
+            "Local FLARE cores directory for HF core downloads (fast local NVMe, separate from NFS)",
+            &default_cores.display().to_string(),
+        )?;
+        let p = PathBuf::from(ans);
+        if crate::catalog::is_network_fs(&p) == Some(true) {
+            eprintln!(
+                "  Warning: {} appears to be on a network filesystem (NFS/SMB); local NVMe is recommended for FLARE cores.",
+                p.display()
+            );
+        }
+        p
+    } else {
+        default_cores
+    };
+    if !cores_dir.exists() {
+        let _ = fs::create_dir_all(&cores_dir);
+    }
 
     let ssh_enabled = if interactive {
         prompt_yes_no(
@@ -1334,6 +1368,7 @@ pub fn run_init(config_dir: &Path, opts: InitOptions) -> Result<(), Failure> {
         topology_kind,
         topology_nodes: cluster_nodes,
         models_dir,
+        cores_dir: Some(cores_dir),
         shared_models_mount,
         tls_cert,
         tls_key,
@@ -1724,12 +1759,24 @@ pub fn collect_doctor_report(
         }
     }
 
-    // 8. Models directory
+    // 8. Storage directories (Ignition source models_dir + local NVMe cores_dir)
+    let fmt_gib = |bytes: u64| format!("{:.1} GiB", bytes as f64 / (1024.0 * 1024.0 * 1024.0));
+    let models_net = crate::catalog::is_network_fs(&config.catalog.models_dir);
+    let (_, models_free) = crate::catalog::statvfs_bytes(&config.catalog.models_dir);
     if config.catalog.models_dir.is_dir() {
+        let fs_kind = match models_net {
+            Some(true) => "network/NFS",
+            Some(false) => "local",
+            None => "unknown fs",
+        };
+        let free_str = models_free.map(|b| format!(", {} free", fmt_gib(b))).unwrap_or_default();
         checks.push(DoctorCheck {
             name: "models_dir".into(),
             status: "pass",
-            detail: format!("{} exists", config.catalog.models_dir.display()),
+            detail: format!(
+                "{} ({fs_kind}{free_str})",
+                config.catalog.models_dir.display()
+            ),
             hint: None,
         });
     } else {
@@ -1737,7 +1784,44 @@ pub fn collect_doctor_report(
             name: "models_dir".into(),
             status: "warn",
             detail: format!("{} does not exist", config.catalog.models_dir.display()),
-            hint: Some("Mount your models directory or set `[catalog].models_dir` in uplink.toml.".into()),
+            hint: Some("Mount your Ignition models directory or set `[catalog].models_dir` in uplink.toml.".into()),
+        });
+    }
+
+    let cores_dir = config.catalog.effective_cores_dir();
+    let cores_net = crate::catalog::is_network_fs(&cores_dir);
+    let (_, cores_free) = crate::catalog::statvfs_bytes(&cores_dir);
+    let same_as_models = cores_dir == config.catalog.models_dir;
+    if cores_net == Some(true) {
+        let free_str = cores_free.map(|b| format!(", {} free", fmt_gib(b))).unwrap_or_default();
+        checks.push(DoctorCheck {
+            name: "cores_dir".into(),
+            status: "warn",
+            detail: format!("{} is on a network filesystem (NFS/SMB{free_str})", cores_dir.display()),
+            hint: Some("Set `[catalog].cores_dir` to fast local NVMe so Flare does not stream prepared cores over NFS.".into()),
+        });
+    } else if same_as_models {
+        checks.push(DoctorCheck {
+            name: "cores_dir".into(),
+            status: "warn",
+            detail: format!("{} is the same path as models_dir", cores_dir.display()),
+            hint: Some("Point `[catalog].cores_dir` at a dedicated local folder to separate FLARE cores from Ignition checkpoints.".into()),
+        });
+    } else if cores_dir.is_dir() {
+        let free_str = cores_free.map(|b| format!(", {} free", fmt_gib(b))).unwrap_or_default();
+        checks.push(DoctorCheck {
+            name: "cores_dir".into(),
+            status: "pass",
+            detail: format!("{} (local{free_str})", cores_dir.display()),
+            hint: None,
+        });
+    } else {
+        let free_str = cores_free.map(|b| format!(" ({} free on parent)", fmt_gib(b))).unwrap_or_default();
+        checks.push(DoctorCheck {
+            name: "cores_dir".into(),
+            status: "info",
+            detail: format!("{} will be created on first core download{free_str}", cores_dir.display()),
+            hint: None,
         });
     }
 
@@ -1962,7 +2046,9 @@ mod tests {
         let cfg_dir = dir.join("config");
         let state_dir = dir.join("state");
         let models_dir = dir.join("models");
+        let cores_dir = dir.join("flare-cores");
         fs::create_dir_all(&models_dir).unwrap();
+        fs::create_dir_all(&cores_dir).unwrap();
 
         // 1. Rendered TOML parses cleanly under `deny_unknown_fields`.
         let rendered = render_uplink_toml(&RenderedConfigParams {
@@ -1975,6 +2061,7 @@ mod tests {
             topology_kind: TopologyKind::Ring,
             topology_nodes: vec!["spark-0".into(), "spark-1".into(), "spark-2".into(), "spark-3".into()],
             models_dir: models_dir.clone(),
+            cores_dir: Some(cores_dir.clone()),
             shared_models_mount: Some(models_dir.clone()),
             tls_cert: Some(cfg_dir.join("tls/cert.pem")),
             tls_key: Some(cfg_dir.join("tls/key.pem")),
@@ -2011,6 +2098,7 @@ mod tests {
         assert_eq!(parsed.topology.kind, TopologyKind::Ring);
         assert_eq!(parsed.topology.nodes.len(), 4);
         assert_eq!(parsed.topology.shared_models_mount, Some(models_dir.clone()));
+        assert_eq!(parsed.catalog.cores_dir, Some(cores_dir.clone()));
         assert!(parsed.ssh.enabled);
         assert!(parsed.tls.is_some());
         assert_eq!(
@@ -2064,6 +2152,7 @@ mod tests {
                 cluster: Some("ring".into()),
                 topology: Some("ring".into()),
                 models_dir: Some(models_dir.clone()),
+                cores_dir: Some(cores_dir.clone()),
                 public_host: Some("192.0.2.10".into()),
             },
         )
@@ -2090,6 +2179,10 @@ mod tests {
         );
         assert_eq!(
             report.checks.iter().find(|c| c.name == "models_dir").unwrap().status,
+            "pass"
+        );
+        assert_eq!(
+            report.checks.iter().find(|c| c.name == "cores_dir").unwrap().status,
             "pass"
         );
 
