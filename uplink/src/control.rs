@@ -733,6 +733,345 @@ async fn stop_comfy_step(
     Ok(())
 }
 
+/// Options controlling busy-request handling on stop/switch/full_stop/full_restart.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct StopDrain {
+    pub force: bool,
+    pub drain: bool,
+    pub drain_timeout_seconds: Option<u64>,
+}
+
+impl StopDrain {
+    pub fn timeout(self) -> Duration {
+        Duration::from_secs(self.drain_timeout_seconds.unwrap_or(120).clamp(5, 1800))
+    }
+}
+
+/// Inspect a live cluster snapshot for degraded ConnectX-7 RDMA links on `nodes` (only relevant
+/// when launching or pushing across 2+ nodes).
+pub fn check_rdma_links_for_nodes(live: &Value, nodes: &[String]) -> Vec<String> {
+    if nodes.len() < 2 {
+        return Vec::new();
+    }
+    let Some(nodes_map) = live["nodes"].as_object() else {
+        return Vec::new();
+    };
+    let mut warnings = Vec::new();
+    for node_name in nodes {
+        let Some(links) = nodes_map
+            .get(node_name)
+            .and_then(|n| n.get("host"))
+            .and_then(|h| h.get("rdma_links"))
+            .and_then(Value::as_array)
+            .filter(|a| !a.is_empty())
+        else {
+            continue;
+        };
+        let mut active_count = 0usize;
+        let mut down_ports = Vec::new();
+        for link in links {
+            let state = link["state"].as_str().unwrap_or("UNKNOWN");
+            let is_active = link
+                .get("active")
+                .and_then(Value::as_bool)
+                .unwrap_or_else(|| state.eq_ignore_ascii_case("ACTIVE"));
+            if is_active {
+                active_count += 1;
+            } else {
+                let port = link["port"].as_str().unwrap_or("rdma");
+                down_ports.push(format!("{port} ({state})"));
+            }
+        }
+        if active_count == 0 {
+            warnings.push(format!(
+                "{node_name}: all ConnectX-7 RDMA ports are down ({}) — multi-node RoCE will stall or fail",
+                down_ports.join(", ")
+            ));
+        } else if nodes.len() >= 3 && !down_ports.is_empty() && active_count < 2 {
+            warnings.push(format!(
+                "{node_name}: ConnectX-7 RDMA link degraded ({active_count}/{} active; down: {}) — ring/chain requires 2 active ports",
+                links.len(),
+                down_ports.join(", ")
+            ));
+        } else if !down_ports.is_empty() {
+            warnings.push(format!(
+                "{node_name}: ConnectX-7 RDMA port down ({}); verify active cable matches target peer",
+                down_ports.join(", ")
+            ));
+        }
+    }
+    warnings
+}
+
+/// Return sorted names of cluster nodes reporting at least one non-`ACTIVE` RDMA link.
+pub fn rdma_degraded_nodes(live: &Value) -> Vec<String> {
+    let Some(nodes_map) = live["nodes"].as_object() else {
+        return Vec::new();
+    };
+    let mut degraded = Vec::new();
+    for (name, node) in nodes_map {
+        let Some(links) = node
+            .get("host")
+            .and_then(|h| h.get("rdma_links"))
+            .and_then(Value::as_array)
+            .filter(|a| !a.is_empty())
+        else {
+            continue;
+        };
+        if links.iter().any(|l| {
+            !l.get("active").and_then(Value::as_bool).unwrap_or_else(|| {
+                l["state"]
+                    .as_str()
+                    .unwrap_or("")
+                    .eq_ignore_ascii_case("ACTIVE")
+            })
+        }) {
+            degraded.push(name.clone());
+        }
+    }
+    degraded.sort();
+    degraded
+}
+
+fn combine_warnings(primary: Option<String>, extra: Vec<String>) -> Option<String> {
+    let mut all = Vec::new();
+    if let Some(p) = primary
+        && !p.trim().is_empty()
+    {
+        all.push(p);
+    }
+    for w in extra {
+        if !w.trim().is_empty() && !all.contains(&w) {
+            all.push(w);
+        }
+    }
+    if all.is_empty() {
+        None
+    } else {
+        Some(all.join("; "))
+    }
+}
+
+/// Inspect a live cluster snapshot for unreachable nodes, returning `(node_name, error)`.
+pub fn detect_unreachable_nodes(live: &Value) -> Vec<(String, Option<String>)> {
+    let Some(nodes_map) = live["nodes"].as_object() else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for (name, node) in nodes_map {
+        if node.get("reachable").and_then(Value::as_bool) == Some(false) {
+            let err = node["error"].as_str().map(str::to_owned);
+            out.push((name.clone(), err));
+        }
+    }
+    out.sort_by(|a, b| a.0.cmp(&b.0));
+    out
+}
+
+/// Inspect a live cluster snapshot for reachable unified-memory nodes with `memory_free` below
+/// `threshold_bytes`, returning `(node_name, memory_free, memory_total)`.
+pub fn detect_low_memory_nodes(live: &Value, threshold_bytes: u64) -> Vec<(String, u64, u64)> {
+    if threshold_bytes == 0 {
+        return Vec::new();
+    }
+    let Some(nodes_map) = live["nodes"].as_object() else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for (name, node) in nodes_map {
+        if node.get("reachable").and_then(Value::as_bool) != Some(true) {
+            continue;
+        }
+        if node.get("memory_kind").and_then(Value::as_str) != Some("unified") {
+            continue;
+        }
+        if let (Some(free), Some(total)) = (
+            node.get("memory_free").and_then(Value::as_u64),
+            node.get("memory_total").and_then(Value::as_u64),
+        ) && total > 0
+            && free < threshold_bytes
+        {
+            out.push((name.clone(), free, total));
+        }
+    }
+    out.sort_by(|a, b| a.0.cmp(&b.0));
+    out
+}
+
+/// Wait for a serving group's active + queued requests to reach zero before stopping it.
+async fn drain_group_step(
+    app: &Arc<App>,
+    id: u64,
+    name: &str,
+    timeout: Duration,
+    force_on_timeout: bool,
+    cancel: &mut CancelRx,
+) -> Result<(), StepError> {
+    let read_activity = |app: &Arc<App>| -> Option<(u64, u64)> { app.store.activity(name) };
+    let initial = match read_activity(app) {
+        Some((0, 0)) | None => return Ok(()),
+        Some(counts) => counts,
+    };
+    app.control.phase(id, "draining");
+    app.control.log(
+        id,
+        format!(
+            "draining {name}: {} active, {} queued (timeout {} s)",
+            initial.0,
+            initial.1,
+            timeout.as_secs()
+        ),
+    );
+    let started = Instant::now();
+    let deadline = started + timeout;
+    let mut last_logged = Instant::now();
+    loop {
+        if let Some(by) = cancelled_by(cancel) {
+            return Err(StepError::Cancelled(by));
+        }
+        let stream_alive = app.store.stream()["alive"].as_bool().unwrap_or(false);
+        let counts = if stream_alive {
+            read_activity(app)
+        } else if let Ok(sample) = app.flare.metrics_once().await {
+            app.store.ingest(&sample);
+            read_activity(app)
+        } else {
+            read_activity(app)
+        };
+        let (act, pend) = counts.unwrap_or((0, 0));
+        if act == 0 && pend == 0 {
+            app.control.log(
+                id,
+                format!("drained {name} in {} s", started.elapsed().as_secs()),
+            );
+            return Ok(());
+        }
+        if Instant::now() >= deadline {
+            if force_on_timeout {
+                app.control.log(
+                    id,
+                    format!(
+                        "drain timed out after {} s ({act} active, {pend} queued); force-stopping {name}",
+                        timeout.as_secs()
+                    ),
+                );
+                return Ok(());
+            }
+            return Err(StepError::Failed(format!(
+                "drain of {name} timed out after {} s with {act} active and {pend} queued request(s)",
+                timeout.as_secs()
+            )));
+        }
+        if last_logged.elapsed() >= Duration::from_secs(5) {
+            app.control.log(
+                id,
+                format!(
+                    "draining {name}: {act} active, {pend} queued ({}s / {}s)",
+                    started.elapsed().as_secs(),
+                    timeout.as_secs()
+                ),
+            );
+            last_logged = Instant::now();
+        }
+        tokio::select! {
+            _ = tokio::time::sleep(Duration::from_secs(1)) => {}
+            val = cancel.wait_for(Option::is_some) => {
+                let by = val
+                    .ok()
+                    .and_then(|v| v.clone())
+                    .unwrap_or_else(|| "operator".to_owned());
+                return Err(StepError::Cancelled(by));
+            }
+        }
+    }
+}
+
+/// Wait for ComfyUI's running + pending queue to empty before stopping ComfyUI.
+async fn drain_comfy_step(
+    app: &Arc<App>,
+    id: u64,
+    cfg: &ComfyConfig,
+    timeout: Duration,
+    force_on_timeout: bool,
+    cancel: &mut CancelRx,
+) -> Result<(), StepError> {
+    let initial = comfy::probe_once(cfg).await;
+    app.store.set_comfy(initial.clone());
+    if !initial.busy {
+        return Ok(());
+    }
+    app.control.phase(id, "draining");
+    app.control.log(
+        id,
+        format!(
+            "draining ComfyUI: {} running, {} pending (timeout {} s)",
+            initial.running,
+            initial.pending,
+            timeout.as_secs()
+        ),
+    );
+    let started = Instant::now();
+    let deadline = started + timeout;
+    let mut last_logged = Instant::now();
+    loop {
+        if let Some(by) = cancelled_by(cancel) {
+            return Err(StepError::Cancelled(by));
+        }
+        let st = comfy::probe_once(cfg).await;
+        app.store.set_comfy(st.clone());
+        if !st.busy || st.state == "stopped" {
+            app.control.log(
+                id,
+                format!("drained ComfyUI in {} s", started.elapsed().as_secs()),
+            );
+            return Ok(());
+        }
+        if Instant::now() >= deadline {
+            if force_on_timeout {
+                app.control.log(
+                    id,
+                    format!(
+                        "ComfyUI drain timed out after {} s ({} running, {} pending); forcing stop",
+                        timeout.as_secs(),
+                        st.running,
+                        st.pending
+                    ),
+                );
+                return Ok(());
+            }
+            return Err(StepError::Failed(format!(
+                "ComfyUI drain timed out after {} s with {} running and {} pending job(s)",
+                timeout.as_secs(),
+                st.running,
+                st.pending
+            )));
+        }
+        if last_logged.elapsed() >= Duration::from_secs(5) {
+            app.control.log(
+                id,
+                format!(
+                    "draining ComfyUI: {} running, {} pending ({}s / {}s)",
+                    st.running,
+                    st.pending,
+                    started.elapsed().as_secs(),
+                    timeout.as_secs()
+                ),
+            );
+            last_logged = Instant::now();
+        }
+        tokio::select! {
+            _ = tokio::time::sleep(Duration::from_secs(1)) => {}
+            val = cancel.wait_for(Option::is_some) => {
+                let by = val
+                    .ok()
+                    .and_then(|v| v.clone())
+                    .unwrap_or_else(|| "operator".to_owned());
+                return Err(StepError::Cancelled(by));
+            }
+        }
+    }
+}
+
 /// Plan of steps executed by `carry`.
 #[derive(Default)]
 struct Plan {
@@ -744,6 +1083,9 @@ struct Plan {
     purge_only: bool,
     service_start: Option<RegisteredService>,
     service_stop: Option<RegisteredService>,
+    drain: bool,
+    drain_timeout: Duration,
+    force_after_drain: bool,
 }
 
 /// Carry an operation to its end and record the result.
@@ -754,12 +1096,45 @@ async fn carry(app: Arc<App>, operation: Operation, plan: Plan, mut cancel: Canc
         if plan.stop_comfy_first
             && let Some(cfg) = app.config.comfy.as_ref()
         {
+            if plan.drain {
+                drain_comfy_step(
+                    &app,
+                    id,
+                    cfg,
+                    plan.drain_timeout,
+                    plan.force_after_drain,
+                    &mut cancel,
+                )
+                .await?;
+            }
             stop_comfy_step(&app, id, cfg, &mut cancel).await?;
         }
         for name in &operation.stops {
+            if plan.drain {
+                drain_group_step(
+                    &app,
+                    id,
+                    name,
+                    plan.drain_timeout,
+                    plan.force_after_drain,
+                    &mut cancel,
+                )
+                .await?;
+            }
             stop_group(&app, id, name, &mut cancel).await?;
         }
         if operation.kind == "stop" {
+            if plan.drain {
+                drain_group_step(
+                    &app,
+                    id,
+                    &operation.group,
+                    plan.drain_timeout,
+                    plan.force_after_drain,
+                    &mut cancel,
+                )
+                .await?;
+            }
             stop_group(&app, id, &operation.group, &mut cancel).await?;
         }
         if let Some(svc) = &plan.service_start {
@@ -913,16 +1288,28 @@ pub fn detect_thermal_throttles(live: &Value) -> Vec<(String, u64, Option<u64>, 
 }
 
 /// Spawn a watchdog for serving groups that stop outside an operator stop/switch (recording
-/// `last_crash` and sending an `ntfy` alert) and debounced GPU thermal-throttle alerts.
+/// `last_crash` with OOM attribution and sending an `ntfy` alert) plus debounced GPU
+/// thermal-throttle, node-unreachable (+ recovery), and unified low-memory alerts.
 /// Subscribes synchronously before spawning so no exit event can be missed.
 pub fn spawn_exit_watcher(app: Arc<App>) -> tokio::task::JoinHandle<()> {
     let mut rx = app.store.subscribe_exits();
     tokio::spawn(async move {
-        let mut thermal_tick = tokio::time::interval(Duration::from_secs(10));
-        thermal_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut health_tick = tokio::time::interval(Duration::from_secs(10));
+        health_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut last_thermal_alert: std::collections::HashMap<String, Instant> =
             std::collections::HashMap::new();
+        let mut unreachable_since: std::collections::HashMap<String, Instant> =
+            std::collections::HashMap::new();
+        let mut unreachable_alerted: std::collections::HashMap<String, Instant> =
+            std::collections::HashMap::new();
+        let mut low_mem_since: std::collections::HashMap<String, Instant> =
+            std::collections::HashMap::new();
+        let mut low_mem_alerted: std::collections::HashMap<String, Instant> =
+            std::collections::HashMap::new();
         let thermal_cooldown = Duration::from_secs(900);
+        let unreachable_cooldown = Duration::from_secs(600);
+        let low_mem_cooldown = Duration::from_secs(900);
+        let low_mem_sustain = Duration::from_secs(15);
 
         loop {
             tokio::select! {
@@ -936,46 +1323,205 @@ pub fn spawn_exit_watcher(app: Arc<App>) -> tokio::task::JoinHandle<()> {
                         continue;
                     }
                     app.store.record_crash(event.clone());
-                    let exit_note = match event.exit {
-                        Some(137) => "exit 137 (SIGKILL / likely OOM)".to_owned(),
-                        Some(code) => format!("exit {code}"),
-                        None => "exited unexpectedly".to_owned(),
+                    let exit_note = event
+                        .reason
+                        .clone()
+                        .unwrap_or_else(|| match event.exit {
+                            Some(code) => format!("exit {code}"),
+                            None => "exited unexpectedly".to_owned(),
+                        });
+                    let mem_note = if event.node_memory_free.is_empty() {
+                        String::new()
+                    } else {
+                        let parts: Vec<String> = event
+                            .node_memory_free
+                            .iter()
+                            .map(|(n, b)| format!("{n}: {:.1} GiB free", *b as f64 / (1024.0 * 1024.0 * 1024.0)))
+                            .collect();
+                        format!(" [memory at exit: {}]", parts.join(", "))
                     };
                     let model = event.model.as_deref().unwrap_or(&event.group);
                     eprintln!(
-                        "uplink: unexpected exit of serving group {} ({model}, launch {}): {exit_note}",
+                        "uplink: unexpected exit of serving group {} ({model}, launch {}): {exit_note}{mem_note}",
                         event.group, event.launch
                     );
+                    app.record_audit(
+                        "control",
+                        json!({
+                            "at": event.at,
+                            "event": "unexpected_exit",
+                            "group": event.group,
+                            "launch": event.launch,
+                            "model": event.model,
+                            "exit": event.exit,
+                            "likely_oom": event.likely_oom,
+                            "reason": event.reason,
+                            "node_memory_free": event.node_memory_free,
+                        }),
+                    )
+                    .await;
                     if app.config.notify.on_unexpected_exit {
-                        let title = format!("Chaldea: {} exited unexpectedly", event.group);
+                        let title = if event.likely_oom {
+                            format!("Chaldea: {} OOM-killed (exit 137)", event.group)
+                        } else {
+                            format!("Chaldea: {} exited unexpectedly", event.group)
+                        };
                         let body = format!(
-                            "Serving model {model} (launch {}) stopped outside an operator stop/switch: {exit_note}.",
+                            "Serving model {model} (launch {}) stopped outside an operator stop/switch: {exit_note}.{mem_note}",
                             event.launch
                         );
                         let _ = notify::send(&app.config.notify, &title, "urgent", "skull", &body).await;
                     }
                 }
-                _ = thermal_tick.tick() => {
-                    if !app.config.notify.on_thermal_throttle || app.config.notify.ntfy_url.is_none() {
-                        continue;
-                    }
+                _ = health_tick.tick() => {
                     let live = app.store.live();
-                    for (node, gpu_idx, temp_c, reasons) in detect_thermal_throttles(&live) {
-                        let key = format!("{node}:{gpu_idx}");
-                        if last_thermal_alert
-                            .get(&key)
-                            .is_some_and(|at| at.elapsed() < thermal_cooldown)
-                        {
-                            continue;
+                    let ntfy_enabled = app.config.notify.ntfy_url.is_some();
+
+                    // 1. GPU thermal throttling alerts
+                    if ntfy_enabled && app.config.notify.on_thermal_throttle {
+                        for (node, gpu_idx, temp_c, reasons) in detect_thermal_throttles(&live) {
+                            let key = format!("{node}:{gpu_idx}");
+                            if last_thermal_alert
+                                .get(&key)
+                                .is_some_and(|at| at.elapsed() < thermal_cooldown)
+                            {
+                                continue;
+                            }
+                            last_thermal_alert.insert(key, Instant::now());
+                            let temp_note = temp_c.map(|t| format!(" at {t} C")).unwrap_or_default();
+                            let title = format!("Chaldea: thermal throttling on {node}");
+                            let body = format!(
+                                "{node} GPU {gpu_idx} reported {}{temp_note}.",
+                                reasons.join(", ")
+                            );
+                            app.record_audit(
+                                "notify",
+                                json!({
+                                    "event": "thermal_throttle_alert",
+                                    "node": node,
+                                    "gpu": gpu_idx,
+                                    "temperature_c": temp_c,
+                                    "reasons": reasons,
+                                }),
+                            )
+                            .await;
+                            let _ = notify::send(&app.config.notify, &title, "high", "fire", &body).await;
                         }
-                        last_thermal_alert.insert(key, Instant::now());
-                        let temp_note = temp_c.map(|t| format!(" at {t} C")).unwrap_or_default();
-                        let title = format!("Chaldea: thermal throttling on {node}");
-                        let body = format!(
-                            "{node} GPU {gpu_idx} reported {}{temp_note}.",
-                            reasons.join(", ")
+                    }
+
+                    // 2. Node-unreachable sustained alerts (+ recovery notices)
+                    if ntfy_enabled && app.config.notify.on_node_unreachable {
+                        let hold = Duration::from_secs(
+                            app.config.notify.node_unreachable_after_seconds.max(10),
                         );
-                        let _ = notify::send(&app.config.notify, &title, "high", "fire", &body).await;
+                        let down_now = detect_unreachable_nodes(&live);
+                        let down_names: std::collections::HashSet<&str> =
+                            down_now.iter().map(|(n, _)| n.as_str()).collect();
+
+                        // Detect recoveries for nodes we previously alerted on.
+                        let recovered: Vec<String> = unreachable_alerted
+                            .keys()
+                            .filter(|n| {
+                                !down_names.contains(n.as_str())
+                                    && live["nodes"]
+                                        .get(n.as_str())
+                                        .and_then(|v| v.get("reachable"))
+                                        .and_then(Value::as_bool)
+                                        == Some(true)
+                            })
+                            .cloned()
+                            .collect();
+                        for node in recovered {
+                            unreachable_since.remove(&node);
+                            unreachable_alerted.remove(&node);
+                            let title = format!("Chaldea: {node} is reachable again");
+                            let body = format!("Cluster node {node} recovered and is answering Orbit.");
+                            app.record_audit(
+                                "notify",
+                                json!({ "event": "node_recovered", "node": node }),
+                            )
+                            .await;
+                            let _ = notify::send(&app.config.notify, &title, "default", "white_check_mark", &body).await;
+                        }
+                        unreachable_since.retain(|n, _| down_names.contains(n.as_str()));
+
+                        for (node, err) in down_now {
+                            let first = *unreachable_since.entry(node.clone()).or_insert_with(Instant::now);
+                            if first.elapsed() < hold {
+                                continue;
+                            }
+                            if unreachable_alerted
+                                .get(&node)
+                                .is_some_and(|at| at.elapsed() < unreachable_cooldown)
+                            {
+                                continue;
+                            }
+                            unreachable_alerted.insert(node.clone(), Instant::now());
+                            let err_note = err
+                                .as_deref()
+                                .map(|e| format!(" ({e})"))
+                                .unwrap_or_default();
+                            let title = format!("Chaldea: node {node} unreachable");
+                            let body = format!(
+                                "Cluster node {node} has been unreachable for {} s{err_note}.",
+                                first.elapsed().as_secs()
+                            );
+                            app.record_audit(
+                                "notify",
+                                json!({
+                                    "event": "node_unreachable_alert",
+                                    "node": node,
+                                    "error": err,
+                                }),
+                            )
+                            .await;
+                            let _ = notify::send(&app.config.notify, &title, "high", "warning", &body).await;
+                        }
+                    }
+
+                    // 3. Unified-memory low-RAM alerts
+                    if ntfy_enabled
+                        && app.config.notify.on_low_memory
+                        && app.config.notify.low_memory_gib > 0
+                    {
+                        let thresh = app.config.notify.low_memory_gib.saturating_mul(1024 * 1024 * 1024);
+                        let low_now = detect_low_memory_nodes(&live, thresh);
+                        let low_names: std::collections::HashSet<&str> =
+                            low_now.iter().map(|(n, _, _)| n.as_str()).collect();
+                        low_mem_since.retain(|n, _| low_names.contains(n.as_str()));
+
+                        for (node, free, total) in low_now {
+                            let first = *low_mem_since.entry(node.clone()).or_insert_with(Instant::now);
+                            if first.elapsed() < low_mem_sustain {
+                                continue;
+                            }
+                            if low_mem_alerted
+                                .get(&node)
+                                .is_some_and(|at| at.elapsed() < low_mem_cooldown)
+                            {
+                                continue;
+                            }
+                            low_mem_alerted.insert(node.clone(), Instant::now());
+                            let free_gib = free as f64 / (1024.0 * 1024.0 * 1024.0);
+                            let total_gib = total as f64 / (1024.0 * 1024.0 * 1024.0);
+                            let title = format!("Chaldea: low unified RAM on {node}");
+                            let body = format!(
+                                "{node} has only {free_gib:.1} GiB free of {total_gib:.0} GiB unified memory (threshold: {} GiB) — risk of OOM kill.",
+                                app.config.notify.low_memory_gib
+                            );
+                            app.record_audit(
+                                "notify",
+                                json!({
+                                    "event": "low_memory_alert",
+                                    "node": node,
+                                    "memory_free": free,
+                                    "memory_total": total,
+                                    "threshold_gib": app.config.notify.low_memory_gib,
+                                }),
+                            )
+                            .await;
+                            let _ = notify::send(&app.config.notify, &title, "high", "warning", &body).await;
+                        }
                     }
                 }
             }
@@ -985,29 +1531,29 @@ pub fn spawn_exit_watcher(app: Arc<App>) -> tokio::task::JoinHandle<()> {
 
 /// Start `name`, a saved group. Refused while other groups hold its nodes.
 pub async fn start(app: &Arc<App>, name: &str, key: &str) -> Result<Operation, Refusal> {
-    request(app, "start", name, key, false).await
+    request(app, "start", name, key, StopDrain::default()).await
 }
 
-/// Stop the groups holding `name`'s nodes, then start it. Without `force` it is refused while
-/// one of those groups works on requests.
+/// Stop the groups holding `name`'s nodes, then start it. Without `force` or `drain` it is
+/// refused while one of those groups works on requests.
 pub async fn switch(
     app: &Arc<App>,
     name: &str,
     key: &str,
-    force: bool,
+    opts: StopDrain,
 ) -> Result<Operation, Refusal> {
-    request(app, "switch", name, key, force).await
+    request(app, "switch", name, key, opts).await
 }
 
-/// Stop `name`, a running group, saved or not. Without `force` it is refused while the group
-/// works on requests.
+/// Stop `name`, a running group, saved or not. Without `force` or `drain` it is refused while the
+/// group works on requests.
 pub async fn stop(
     app: &Arc<App>,
     name: &str,
     key: &str,
-    force: bool,
+    opts: StopDrain,
 ) -> Result<Operation, Refusal> {
-    request(app, "stop", name, key, force).await
+    request(app, "stop", name, key, opts).await
 }
 
 /// The first of `groups` that is working on or queueing requests.
@@ -1314,7 +1860,7 @@ async fn request(
     kind: &'static str,
     name: &str,
     key: &str,
-    force: bool,
+    opts: StopDrain,
 ) -> Result<Operation, Refusal> {
     // Reject at once while another operation runs, avoiding an unnecessary `flare orbit ls`.
     if let Some(running) = app.control.running() {
@@ -1330,7 +1876,10 @@ async fn request(
         if !running(&ls, name) {
             return Err(Refusal::State(format!("group {name} is not running")));
         }
-        if let Some(refusal) = active(app, &[name.to_owned()]).filter(|_| !force) {
+        if !opts.drain
+            && !opts.force
+            && let Some(refusal) = active(app, &[name.to_owned()])
+        {
             return Err(refusal);
         }
         (Vec::new(), Vec::new())
@@ -1350,18 +1899,25 @@ async fn request(
                 holders,
             });
         }
-        if let Some(refusal) = active(app, &holders).filter(|_| !force) {
+        if !opts.drain
+            && !opts.force
+            && let Some(refusal) = active(app, &holders)
+        {
             return Err(refusal);
         }
         (holders, saved.nodes.clone())
     };
     let warning = if kind != "stop" {
-        overlap_kv_warning(app, &nodes).await
+        let kv_warn = overlap_kv_warning(app, &nodes).await;
+        let rdma_warns = check_rdma_links_for_nodes(&app.store.live(), &nodes);
+        combine_warnings(kv_warn, rdma_warns)
     } else {
         None
     };
     let initial_phase = if kind == "start" {
         "preparing"
+    } else if opts.drain && (kind == "stop" || !stops.is_empty()) {
+        "draining"
     } else {
         "stopping"
     };
@@ -1372,6 +1928,9 @@ async fn request(
     let plan = Plan {
         nodes,
         start_flare: kind != "stop",
+        drain: opts.drain,
+        drain_timeout: opts.timeout(),
+        force_after_drain: opts.force,
         ..Plan::default()
     };
     tokio::spawn(carry(app.clone(), operation.clone(), plan, cancel_rx));
@@ -1483,6 +2042,12 @@ pub async fn full_start(
             "group {target} and ComfyUI are already running"
         )));
     }
+    let rdma_warns = if !flare_running {
+        check_rdma_links_for_nodes(&app.store.live(), &saved.nodes)
+    } else {
+        Vec::new()
+    };
+    let warning = combine_warnings(None, rdma_warns);
     let initial_phase = if !flare_running {
         "preparing"
     } else {
@@ -1490,7 +2055,7 @@ pub async fn full_start(
     };
     let (operation, cancel_rx) = app
         .control
-        .begin("full_start", &target, Vec::new(), initial_phase, None, key)
+        .begin("full_start", &target, Vec::new(), initial_phase, warning, key)
         .map_err(Refusal::Busy)?;
     let plan = Plan {
         nodes: saved.nodes.clone(),
@@ -1503,7 +2068,11 @@ pub async fn full_start(
 }
 
 /// Full stop: ComfyUI first, then any running Flare group(s).
-pub async fn full_stop(app: &Arc<App>, key: &str, force: bool) -> Result<Operation, Refusal> {
+pub async fn full_stop(
+    app: &Arc<App>,
+    key: &str,
+    opts: StopDrain,
+) -> Result<Operation, Refusal> {
     if let Some(running) = app.control.running() {
         return Err(Refusal::Busy(Box::new(running)));
     }
@@ -1522,7 +2091,7 @@ pub async fn full_stop(app: &Arc<App>, key: &str, force: bool) -> Result<Operati
             "neither Flare nor ComfyUI is running".into(),
         ));
     }
-    if !force {
+    if !opts.force && !opts.drain {
         if comfy_st.busy {
             return Err(Refusal::ComfyBusy {
                 running: comfy_st.running,
@@ -1533,7 +2102,9 @@ pub async fn full_stop(app: &Arc<App>, key: &str, force: bool) -> Result<Operati
             return Err(refusal);
         }
     }
-    let initial_phase = if comfy_running {
+    let initial_phase = if opts.drain {
+        "draining"
+    } else if comfy_running {
         "stopping_comfy"
     } else {
         "stopping"
@@ -1548,6 +2119,9 @@ pub async fn full_stop(app: &Arc<App>, key: &str, force: bool) -> Result<Operati
         .map_err(Refusal::Busy)?;
     let plan = Plan {
         stop_comfy_first: comfy_running,
+        drain: opts.drain,
+        drain_timeout: opts.timeout(),
+        force_after_drain: opts.force,
         ..Plan::default()
     };
     tokio::spawn(carry(app.clone(), operation.clone(), plan, cancel_rx));
@@ -1559,7 +2133,7 @@ pub async fn full_restart(
     app: &Arc<App>,
     group: Option<String>,
     key: &str,
-    force: bool,
+    opts: StopDrain,
 ) -> Result<Operation, Refusal> {
     if let Some(running) = app.control.running() {
         return Err(Refusal::Busy(Box::new(running)));
@@ -1588,7 +2162,7 @@ pub async fn full_restart(
     let comfy_st = comfy::probe_once(&cfg).await;
     app.store.set_comfy(comfy_st.clone());
     let comfy_running = comfy_st.state != "stopped";
-    if !force {
+    if !opts.force && !opts.drain {
         if comfy_st.busy {
             return Err(Refusal::ComfyBusy {
                 running: comfy_st.running,
@@ -1599,7 +2173,11 @@ pub async fn full_restart(
             return Err(refusal);
         }
     }
-    let initial_phase = if comfy_running {
+    let rdma_warns = check_rdma_links_for_nodes(&app.store.live(), &saved.nodes);
+    let warning = combine_warnings(None, rdma_warns);
+    let initial_phase = if opts.drain && (comfy_running || !running_groups.is_empty()) {
+        "draining"
+    } else if comfy_running {
         "stopping_comfy"
     } else if !running_groups.is_empty() {
         "stopping"
@@ -1613,7 +2191,7 @@ pub async fn full_restart(
             &target,
             running_groups,
             initial_phase,
-            None,
+            warning,
             key,
         )
         .map_err(Refusal::Busy)?;
@@ -1622,6 +2200,9 @@ pub async fn full_restart(
         stop_comfy_first: comfy_running,
         start_flare: true,
         start_comfy_after: true,
+        drain: opts.drain,
+        drain_timeout: opts.timeout(),
+        force_after_drain: opts.force,
         ..Plan::default()
     };
     tokio::spawn(carry(app.clone(), operation.clone(), plan, cancel_rx));
@@ -2229,7 +2810,10 @@ pub async fn launch_custom(
         });
     }
 
-    let warning = overlap_kv_warning(app, &built.nodes).await;
+    let kv_warn = overlap_kv_warning(app, &built.nodes).await;
+    let mut all_warns = built.warnings.clone();
+    all_warns.extend(check_rdma_links_for_nodes(&app.store.live(), &built.nodes));
+    let warning = combine_warnings(kv_warn, all_warns);
     let initial_phase = if app.config.pre_start.is_empty() {
         "starting"
     } else {
@@ -2589,5 +3173,74 @@ mod tests {
         assert_eq!(throttles[0].0, "spark-0");
         assert_eq!(throttles[0].2, Some(84));
         assert_eq!(throttles[0].3, vec!["HW-THERM"]);
+    }
+
+    #[test]
+    fn rdma_preflight_and_cluster_health_detectors_work() {
+        let gib = 1024u64 * 1024 * 1024;
+        let live = json!({
+            "nodes": {
+                "spark-0": {
+                    "reachable": true,
+                    "memory_kind": "unified",
+                    "memory_total": 122 * gib,
+                    "memory_free": 4 * gib,
+                    "host": {
+                        "rdma_links": [
+                            {"port": "rocep1s0f0:1", "state": "ACTIVE", "active": true, "rate": "200 Gb/sec", "rate_gbps": 200.0},
+                            {"port": "rocep1s0f1:1", "state": "ACTIVE", "active": true, "rate": "200 Gb/sec", "rate_gbps": 200.0}
+                        ]
+                    }
+                },
+                "spark-1": {
+                    "reachable": true,
+                    "memory_kind": "unified",
+                    "memory_total": 122 * gib,
+                    "memory_free": 20 * gib,
+                    "host": {
+                        "rdma_links": [
+                            {"port": "rocep1s0f0:1", "state": "ACTIVE", "active": true, "rate": "200 Gb/sec", "rate_gbps": 200.0},
+                            {"port": "rocep1s0f1:1", "state": "DOWN", "active": false, "rate": "", "rate_gbps": 0.0}
+                        ]
+                    }
+                },
+                "spark-2": {
+                    "reachable": false,
+                    "error": "connection refused",
+                    "memory_kind": "unified",
+                    "memory_total": 122 * gib,
+                    "memory_free": gib,
+                    "host": {
+                        "rdma_links": [
+                            {"port": "rocep1s0f0:1", "state": "DOWN", "active": false, "rate": "", "rate_gbps": 0.0}
+                        ]
+                    }
+                }
+            }
+        });
+
+        // Single-node launch skips RDMA link warnings.
+        assert!(check_rdma_links_for_nodes(&live, &["spark-2".into()]).is_empty());
+        // Multi-node ring flags both partial (1/2) and all-down links.
+        let warns = check_rdma_links_for_nodes(
+            &live,
+            &["spark-0".into(), "spark-1".into(), "spark-2".into()],
+        );
+        assert_eq!(warns.len(), 2, "{warns:?}");
+        assert!(warns[0].contains("spark-1") && warns[0].contains("degraded"));
+        assert!(warns[1].contains("spark-2") && warns[1].contains("all ConnectX-7 RDMA ports are down"));
+        assert_eq!(
+            rdma_degraded_nodes(&live),
+            vec!["spark-1".to_owned(), "spark-2".to_owned()]
+        );
+
+        // Unreachable & low-memory detectors ignore unreachable nodes for low-RAM alerts.
+        let down = detect_unreachable_nodes(&live);
+        assert_eq!(down.len(), 1);
+        assert_eq!(down[0].0, "spark-2");
+        let low = detect_low_memory_nodes(&live, 6 * gib);
+        assert_eq!(low.len(), 1);
+        assert_eq!(low[0].0, "spark-0");
+        assert_eq!(low[0].1, 4 * gib);
     }
 }

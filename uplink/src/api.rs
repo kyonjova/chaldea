@@ -29,7 +29,9 @@ use crate::catalog::{
 };
 use crate::comfy;
 use crate::config::{Config, ServiceConfig};
-use crate::control::{self, Control, LaunchResult, Operation, OrbitRunSpec, Refusal};
+use crate::control::{
+    self, Control, LaunchResult, Operation, OrbitRunSpec, Refusal, StopDrain,
+};
 use crate::flare::{Cores, Flare, FlareError, Ls, Status};
 use crate::keys::Keys;
 use crate::maint::{self, MaintError, Maintenance, RebootRequest, UpdateRequest};
@@ -647,6 +649,20 @@ fn accepted(result: Result<Operation, Refusal>) -> Response {
 struct StopOptions {
     /// Stop a group even while it works on requests.
     force: bool,
+    /// Wait for active/queued requests to finish before stopping (phase `"draining"`).
+    drain: bool,
+    /// Maximum seconds to wait while draining [default: `120`, clamped to `5..=1800`].
+    drain_timeout_seconds: Option<u64>,
+}
+
+impl StopOptions {
+    fn to_drain(&self) -> StopDrain {
+        StopDrain {
+            force: self.force,
+            drain: self.drain,
+            drain_timeout_seconds: self.drain_timeout_seconds,
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -656,6 +672,10 @@ struct SwitchRequest {
     to: String,
     #[serde(default)]
     force: bool,
+    #[serde(default)]
+    drain: bool,
+    #[serde(default)]
+    drain_timeout_seconds: Option<u64>,
 }
 
 /// An absent body is the defaults; a present one must be the expected JSON object.
@@ -682,6 +702,8 @@ struct FullStartRequest {
 struct FullRestartRequest {
     group: Option<String>,
     force: bool,
+    drain: bool,
+    drain_timeout_seconds: Option<u64>,
 }
 
 async fn get_comfy(State(app): State<Arc<App>>) -> Result<Json, ApiError> {
@@ -949,7 +971,7 @@ async fn full_stop(
     bytes: axum::body::Bytes,
 ) -> Response {
     match body::<StopOptions>(&bytes) {
-        Ok(options) => accepted(control::full_stop(&app, &key, options.force).await),
+        Ok(options) => accepted(control::full_stop(&app, &key, options.to_drain()).await),
         Err(error) => error.into_response(),
     }
 }
@@ -960,7 +982,19 @@ async fn full_restart(
     bytes: axum::body::Bytes,
 ) -> Response {
     match body::<FullRestartRequest>(&bytes) {
-        Ok(req) => accepted(control::full_restart(&app, req.group, &key, req.force).await),
+        Ok(req) => accepted(
+            control::full_restart(
+                &app,
+                req.group,
+                &key,
+                StopDrain {
+                    force: req.force,
+                    drain: req.drain,
+                    drain_timeout_seconds: req.drain_timeout_seconds,
+                },
+            )
+            .await,
+        ),
         Err(error) => error.into_response(),
     }
 }
@@ -987,7 +1021,7 @@ async fn stop_group(
     bytes: axum::body::Bytes,
 ) -> Response {
     match body::<StopOptions>(&bytes) {
-        Ok(options) => accepted(control::stop(&app, &name, &key, options.force).await),
+        Ok(options) => accepted(control::stop(&app, &name, &key, options.to_drain()).await),
         Err(error) => error.into_response(),
     }
 }
@@ -998,7 +1032,19 @@ async fn switch_group(
     bytes: axum::body::Bytes,
 ) -> Response {
     match serde_json::from_slice::<SwitchRequest>(&bytes) {
-        Ok(request) => accepted(control::switch(&app, &request.to, &key, request.force).await),
+        Ok(request) => accepted(
+            control::switch(
+                &app,
+                &request.to,
+                &key,
+                StopDrain {
+                    force: request.force,
+                    drain: request.drain,
+                    drain_timeout_seconds: request.drain_timeout_seconds,
+                },
+            )
+            .await,
+        ),
         Err(error) => ApiError(
             StatusCode::BAD_REQUEST,
             format!("expected {{\"to\": \"GROUP\"}}: {error}"),
@@ -1289,9 +1335,12 @@ async fn build_group_command(
 ) -> Result<Json, ApiError> {
     let spec: OrbitRunSpec = serde_json::from_slice(&bytes)
         .map_err(|e| ApiError(StatusCode::BAD_REQUEST, format!("invalid request body: {e}")))?;
-    let built =
+    let mut built =
         control::build_orbit_run(&spec, app.flare.cluster.as_deref(), &app.config.topology)
             .map_err(|e| ApiError(StatusCode::BAD_REQUEST, e))?;
+    built
+        .warnings
+        .extend(control::check_rdma_links_for_nodes(&app.store.live(), &built.nodes));
     Ok(Json(json!(built)))
 }
 
@@ -1385,6 +1434,7 @@ async fn cluster_placements(
         &used_ports,
     );
 
+    let rdma_degraded_nodes = control::rdma_degraded_nodes(&live);
     Ok(Json(json!({
         "topology": {
             "kind": app.config.topology.kind.as_str(),
@@ -1395,6 +1445,7 @@ async fn cluster_placements(
         "free_nodes": free_nodes,
         "busy_nodes": busy_nodes,
         "unreachable_nodes": unreachable_nodes,
+        "rdma_degraded_nodes": rdma_degraded_nodes,
         "used_ports": used_ports,
         "placements": placements,
     })))
@@ -1831,6 +1882,10 @@ async fn get_config(State(app): State<Arc<App>>) -> Json {
             "on_download_complete": cfg.notify.on_download_complete,
             "on_maintenance_ready": cfg.notify.on_maintenance_ready,
             "on_thermal_throttle": cfg.notify.on_thermal_throttle,
+            "on_node_unreachable": cfg.notify.on_node_unreachable,
+            "node_unreachable_after_seconds": cfg.notify.node_unreachable_after_seconds,
+            "on_low_memory": cfg.notify.on_low_memory,
+            "low_memory_gib": cfg.notify.low_memory_gib,
         },
         "astrolabe": {
             "program": cfg.astrolabe.program,
@@ -3392,9 +3447,127 @@ mod tests {
         assert_eq!(status, StatusCode::OK);
         assert_eq!(body["last_crash"]["group"], "glm53f");
         assert_eq!(body["last_crash"]["exit"], 137);
+        assert_eq!(body["last_crash"]["likely_oom"], true);
+        assert!(
+            body["last_crash"]["reason"]
+                .as_str()
+                .unwrap_or("")
+                .contains("OOM"),
+            "{body}"
+        );
+        assert!(
+            body["last_crash"]["node_memory_free"]["spark-0"].is_u64(),
+            "{body}"
+        );
+        assert!(received[0].0.contains("OOM-killed"), "{received:?}");
 
         watcher.abort();
         ntfy_server.abort();
+        let _ = std::fs::remove_dir_all(&directory);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn busy_group_drains_gracefully_and_stops_once_idle() {
+        let directory = std::env::temp_dir().join(format!("chaldea-drain-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&directory);
+        let mut keys = Keys::open(&directory).unwrap();
+        let secret = keys.create("aurora").unwrap();
+        let flare = Flare::cli(
+            PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fake-flare")),
+            Some("sparks".into()),
+            vec![
+                (
+                    "FAKE_FLARE_STATE".to_owned(),
+                    directory.join("cluster").display().to_string(),
+                ),
+                ("FAKE_FLARE_PERIOD".to_owned(), "0.1".to_owned()),
+                ("FAKE_FLARE_LOAD".to_owned(), "0.1".to_owned()),
+            ],
+        );
+        let state_dir = directory.join("state");
+        let store = Arc::new(Store::new());
+        let app = Arc::new(App::new(
+            Config {
+                start_timeout_seconds: 20,
+                ..Config::default()
+            },
+            flare.clone(),
+            store.clone(),
+            keys,
+            None,
+            state_dir,
+        ));
+        let router = router(app.clone());
+
+        // Start glm53f on the fake cluster first.
+        let (status, _) = post_json(&router, "/api/groups/glm53f/start", &secret, "").await;
+        assert_eq!(status, StatusCode::ACCEPTED);
+        let op = finished(&router, &secret).await;
+        assert_eq!(op["state"], "succeeded", "{op}");
+
+        // Inject a busy live sample (2 active requests) and keep the stream marked alive.
+        let mut busy_sample = flare.metrics_once().await.unwrap();
+        for node in &mut busy_sample.nodes {
+            for g in &mut node.groups {
+                if g.name == "glm53f"
+                    && g.rank == 0
+                    && let Some(m) = g.metrics.as_mut()
+                {
+                    g.metrics_at = Some(g.metrics_at.unwrap_or(busy_sample.at) + 1000);
+                    m.active = 2;
+                    m.pending = 1;
+                }
+            }
+        }
+        store.ingest(&busy_sample);
+
+        // Plain stop is refused with 409 busy.
+        let (status, body) = post_json(&router, "/api/groups/glm53f/stop", &secret, "{}").await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        assert_eq!(body["busy"]["active"], 2);
+
+        // Drain stop accepts 202 in phase "draining".
+        let (status, body) = post_json(
+            &router,
+            "/api/groups/glm53f/stop",
+            &secret,
+            r#"{"drain":true,"drain_timeout_seconds":10}"#,
+        )
+        .await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+        assert_eq!(body["operation"]["phase"], "draining");
+
+        // Clear active/pending requests on the next sample; drain finishes and stops the group.
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        let mut idle_sample = busy_sample.clone();
+        idle_sample.at += 1000;
+        for node in &mut idle_sample.nodes {
+            for g in &mut node.groups {
+                if g.name == "glm53f"
+                    && g.rank == 0
+                    && let Some(m) = g.metrics.as_mut()
+                {
+                    g.metrics_at = Some(g.metrics_at.unwrap_or(idle_sample.at) + 1000);
+                    m.active = 0;
+                    m.pending = 0;
+                }
+            }
+        }
+        store.ingest(&idle_sample);
+
+        let op = finished(&router, &secret).await;
+        assert_eq!(op["state"], "succeeded", "{op}");
+        assert_eq!(op["phase"], "stopped", "{op}");
+        let log_joined = op["log"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(log_joined.contains("draining glm53f"), "{log_joined}");
+        assert!(log_joined.contains("drained glm53f"), "{log_joined}");
+
         let _ = std::fs::remove_dir_all(&directory);
     }
 

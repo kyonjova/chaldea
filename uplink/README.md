@@ -89,7 +89,7 @@ unified memory / KV cache.
   spark-2 = "spark-2-fabric"
   spark-3 = "spark-3-fabric"
 
-  [notify]                                # optional ntfy alerts on failures, crashes, downloads, maintenance, thermals
+  [notify]                                # optional ntfy alerts on failures, OOM crashes, downloads, maintenance, thermals, node health
   ntfy_url = "http://192.0.2.10:8080/chaldea"
   # token = "tk_..."
   on_start_failure = true
@@ -97,6 +97,10 @@ unified memory / KV cache.
   on_download_complete = true
   on_maintenance_ready = true
   on_thermal_throttle = true
+  on_node_unreachable = true
+  node_unreachable_after_seconds = 30
+  on_low_memory = true
+  low_memory_gib = 6
 
   [astrolabe]                             # optional astrolabe smoke/benchmark runner
   program = "/home/operator/.local/bin/astrolabe"
@@ -195,12 +199,12 @@ milliseconds, sizes are bytes.
 | `GET /api/metrics?window=SECONDS&group=NAME` | The live view plus columns of history (default 600 s, at most 3600 s) for groups and nodes |
 | `GET /api/metrics/stream` | Server-sent `sample` events, one per second, with the live view |
 | `POST /api/groups/NAME/start` | Starts a saved group. 409 with `holders` when other groups hold its nodes |
-| `POST /api/groups/NAME/stop` | Stops a running group. Body `{"force": true}` is needed while it works on requests |
-| `POST /api/groups/build-command` | Validates a structured `OrbitRunSpec` and returns the exact allowlisted `flare orbit run` command/args (supporting dynamic `--nodes`, `--name`, `--persistent`, Engram/MTP/KV-codec flags, and `--dry-run`) without editing `orbit.toml` |
+| `POST /api/groups/NAME/stop` | Stops a running group. Accepts `{"drain": true, "drain_timeout_seconds": 120}` to wait in phase `"draining"` until requests finish, or `{"force": true}` to stop immediately |
+| `POST /api/groups/build-command` | Validates a structured `OrbitRunSpec` and returns the exact allowlisted `flare orbit run` command/args (supporting dynamic `--nodes`, `--name`, `--persistent`, Engram/MTP/KV-codec flags, CX-7 RDMA link-down warnings, and `--dry-run`) without editing `orbit.toml` |
 | `POST /api/groups/launch` | Runs a structured `flare orbit run` — returns `200` placement output when `dry_run: true`, or `202` async operation (respecting node-scoped `holders`, `--persistent` lets Flare itself save to `orbit.toml`) |
 | `DELETE /api/groups/NAME` | Removes a stopped saved group via `flare orbit rm NAME` (refuses running groups with `409`; never edits `orbit.toml` directly) |
 | `POST /api/groups/NAME/ping` | Live end-to-end OpenAI inference ping (`GET /v1/models` + `POST /v1/chat/completions` with `max_tokens: 1`) returning HTTP status, model ID, latency (`ms`), and reply snippet |
-| `POST /api/switch` | Body `{"to": "NAME"}`, optionally `"force": true`: stops the groups holding NAME's nodes, then starts it |
+| `POST /api/switch` | Body `{"to": "NAME"}`, optionally `"drain": true` / `"drain_timeout_seconds"` or `"force": true`: stops the groups holding NAME's nodes, then starts it |
 | `GET /api/audit?limit=100&category=...&event=...` | Recent operator actions from `audit.jsonl`, newest first (up to 500 entries), filterable by `category` (`control`, `maintenance`, `downloads`, `benchmarks`, `cores`, `services`, `notify`) and `event` |
 | `GET /api/audit/stream?category=...` | Server-sent `entry` events streaming operator actions in real time |
 | `GET /api/config` | Active Uplink configuration with all secrets redacted (`notify.token` -> `has_token`, TLS private key omitted) |

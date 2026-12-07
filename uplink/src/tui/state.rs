@@ -7,6 +7,7 @@ use serde_json::Value;
 
 use crate::nvml::{GpuProcess, short_gpu_name};
 use crate::prom::{FlareDetail, ModelMetadata, MtpDepthStat};
+use crate::services::ServiceStatus;
 use crate::sys::HostSample;
 
 pub const WAVE_HISTORY: usize = 80;
@@ -24,6 +25,7 @@ pub struct ClusterState {
     pub benchmark_available: bool,
     pub benchmark: Option<BenchmarkView>,
     pub comfy: Option<ComfyView>,
+    pub services: Vec<ServiceStatus>,
     /// Keyed by `(node_name, gpu_index)`.
     pub gpu_util_hist: HashMap<(String, u32), VecDeque<f32>>,
     /// Keyed by group name.
@@ -214,6 +216,10 @@ pub struct CrashView {
     pub group: String,
     #[serde(default)]
     pub exit: Option<i32>,
+    #[serde(default)]
+    pub likely_oom: bool,
+    #[serde(default)]
+    pub reason: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -256,6 +262,9 @@ pub enum Modal {
     Models {
         selected: usize,
     },
+    Services {
+        selected: usize,
+    },
     Benchmark {
         scroll: usize,
     },
@@ -264,6 +273,7 @@ pub enum Modal {
         title: String,
         message: String,
         danger: bool,
+        can_drain: bool,
     },
     Logs {
         stream_id: u64,
@@ -280,6 +290,7 @@ pub enum Modal {
 pub enum ConfirmAction {
     Switch { to: String, force: bool },
     Stop { group: String, force: bool },
+    ServiceStop { id: String, force: bool },
 }
 
 impl ClusterState {
@@ -294,6 +305,12 @@ impl ClusterState {
         self.connection_error = None;
         if let Some(c) = value.get("comfy") {
             self.comfy = serde_json::from_value::<ComfyView>(c.clone()).ok();
+        }
+        if let Some(svcs) = value
+            .get("services")
+            .and_then(|s| serde_json::from_value::<Vec<ServiceStatus>>(s.clone()).ok())
+        {
+            self.services = svcs;
         }
 
         if let Some(nodes_obj) = value.get("nodes").and_then(Value::as_object) {
@@ -366,8 +383,14 @@ impl ClusterState {
         }
     }
 
-    /// Merge `/api/cluster` response (provides per-node `disk_free` and fallback node state).
+    /// Merge `/api/cluster` response (provides per-node `disk_free`, `services`, and fallback node state).
     pub fn apply_cluster(&mut self, value: &Value) {
+        if let Some(svcs) = value
+            .get("services")
+            .and_then(|s| serde_json::from_value::<Vec<ServiceStatus>>(s.clone()).ok())
+        {
+            self.services = svcs;
+        }
         if let Some(nodes) = value.get("nodes").and_then(Value::as_array) {
             for node in nodes {
                 if let (Some(name), Some(free)) = (
@@ -614,6 +637,7 @@ pub fn demo_state() -> ClusterState {
         benchmark_available: true,
         benchmark: None,
         comfy: None,
+        services: Vec::new(),
         gpu_util_hist: HashMap::new(),
         decode_hist: HashMap::new(),
         disk_free: HashMap::new(),

@@ -25,7 +25,7 @@ Unix milliseconds; memory and disk sizes are bytes. Errors return
 | Route | Method | Description |
 |---|---|---|
 | `/api/cluster` | `GET` | Live per-node state: reachability, unified/discrete memory, GPU readings + NVML power/clocks/throttling/processes, core-cache `disk_free`, local + SSH `host` telemetry (CPU %, RAM, Grace socket power, net/disk/RDMA I/O, `rdma_links` state & Gb/s), plus `comfy` and `services` arrays when configured. |
-| `/api/cluster/placements?tp=N` | `GET` | Computes all physically valid free node placements for `tp` ranks under `[topology]` (`ring`, `chain`, or `switched`), returning `free_nodes`, `busy_nodes`, `unreachable_nodes`, `used_ports`, and each valid option's `nodes`, `roce_flag` (`--roce-ring` / `--roce-chain` / `null`), `transport`, and `port_suggestion`. |
+| `/api/cluster/placements?tp=N` | `GET` | Computes all physically valid free node placements for `tp` ranks under `[topology]` (`ring`, `chain`, or `switched`), returning `free_nodes`, `busy_nodes`, `unreachable_nodes`, `rdma_degraded_nodes`, `used_ports`, and each valid option's `nodes`, `roce_flag` (`--roce-ring` / `--roce-chain` / `null`), `transport`, and `port_suggestion`. |
 | `/api/cluster/purge` | `POST` | Runs the configured `pre_start` cache-purge command on demand through the operation serializer (`202`, live SSE logs via `/api/operation/stream`, audited; `404` if `pre_start` is empty). |
 
 ---
@@ -34,12 +34,12 @@ Unix milliseconds; memory and disk sizes are bytes. Errors return
 
 | Route | Method | Description |
 |---|---|---|
-| `/api/groups` | `GET` | Saved groups (state, model, URL, core, nodes, active/pending requests, running launch & ranks), unsaved running launches, retained exited runs, unreachable nodes, active/last `operation`, and `last_crash`. |
-| `/api/groups/build-command` | `POST` | Validates a structured `OrbitRunSpec` and returns `{ args, command, persistent, dry_run, nodes, roce_flag, transport, warnings }`. Automatically selects `--roce-chain`/`--roce-ring` (with optional `roce_proxy: true` -> `--roce-proxy`), rejects non-adjacent diagonals on `ring`/`chain` topologies, and keeps cold-storage paths local-NVMe staged by default (pass `read_in_place: true` to opt into `<rank0>:` prefixing under `topology.shared_models_mount`). |
+| `/api/groups` | `GET` | Saved groups (state, model, URL, core, nodes, active/pending requests, running launch & ranks), unsaved running launches, retained exited runs, unreachable nodes, active/last `operation`, and `last_crash` (including `likely_oom`, `reason`, and per-node `node_memory_free` at exit). |
+| `/api/groups/build-command` | `POST` | Validates a structured `OrbitRunSpec` and returns `{ args, command, persistent, dry_run, nodes, roce_flag, transport, warnings }`. Automatically selects `--roce-chain`/`--roce-ring` (with optional `roce_proxy: true` -> `--roce-proxy`), rejects non-adjacent diagonals on `ring`/`chain` topologies, emits CX-7 RDMA link-down preflight warnings for multi-node targets, and keeps cold-storage paths local-NVMe staged by default (pass `read_in_place: true` to opt into `<rank0>:` prefixing under `topology.shared_models_mount`). |
 | `/api/groups/launch` | `POST` | Executes a structured `OrbitRunSpec`. When `dry_run: true`, runs synchronously and returns `200` with placement output; otherwise launches asynchronously (`202` operation, respecting node-scoped `holders`). Setting `persistent: true` passes `--persistent` so **Flare itself** writes `orbit.toml`. |
-| `/api/groups/{name}/start` | `POST` | Starts a saved group (`202`). Returns `409` with `{"holders": [...]}` when another running group holds any of its nodes. |
-| `/api/groups/{name}/stop` | `POST` | Stops a running group (`202`). Refuses with `409` and `{"busy": {"group","active","pending"}}` while requests are active/queued unless `{"force": true}`. |
-| `/api/switch` | `POST` | Body `{"to": "GROUP", "force": false}`: stops overlapping holder groups, runs `pre_start`, then starts `GROUP` (`202`). |
+| `/api/groups/{name}/start` | `POST` | Starts a saved group (`202`). Returns `409` with `{"holders": [...]}` when another running group holds any of its nodes; surfaces KV-overlap and CX-7 RDMA link-down warnings in `operation.warning`. |
+| `/api/groups/{name}/stop` | `POST` | Stops a running group (`202`). Refuses with `409` and `{"busy": {"group","active","pending"}}` while requests are active/queued unless `{"force": true}` or `{"drain": true, "drain_timeout_seconds": 120}` (waits in phase `"draining"` until idle before stopping; add `"force": true` to fall through on timeout). |
+| `/api/switch` | `POST` | Body `{"to": "GROUP", "force": false, "drain": false, "drain_timeout_seconds": 120}`: optionally drains active requests, stops overlapping holder groups, runs `pre_start`, then starts `GROUP` (`202`). |
 | `/api/groups/{name}` | `DELETE` | Removes a stopped saved group via `flare orbit rm NAME` (`200`). Refuses running groups (`409`). Never edits `orbit.toml` directly. |
 | `/api/groups/{name}/ping` | `POST` | Live end-to-end OpenAI probe (`GET /v1/models` + `POST /v1/chat/completions` with `max_tokens: 1`, `temperature: 0`). Optional body `{"prompt":"...","max_tokens":1,"timeout_seconds":15}`. Returns `{ ok, group, url, model, status, latency_ms, reply, error }`. |
 | `/api/groups/{name}/logs?launch=ID` | `GET` | **SSE (`line`, `end`).** Streams `flare orbit attach` output for the running launch (or a named retained launch). |
@@ -89,7 +89,7 @@ Only one cluster control operation runs at a time (`409` with the active
 | `/api/services/{id}/start`, `/stop` | `POST` | Starts or stops any managed service locally or over SSH on its `node` (`202` operation). Refuses busy `comfy` queues unless `{"force": true}`. |
 | `/api/services/{id}/logs` | `GET` | **SSE (`line`, `end`).** Streams `docker logs -f`, `journalctl -f`, local file tail, or remote SSH `tail -F`. |
 | `/api/comfy`, `/api/comfy/{start,stop,logs}` | `GET`/`POST` | Backwards-compatible shorthand routes when `[comfy]` is configured. |
-| `/api/full/{start,stop,restart}` | `POST` | Combined Flare + ComfyUI lifecycle operations (Flare starts first; ComfyUI stops first). |
+| `/api/full/{start,stop,restart}` | `POST` | Combined Flare + ComfyUI lifecycle operations (Flare starts first; ComfyUI stops first; `/stop` and `/restart` also accept `drain` / `drain_timeout_seconds`). |
 
 ---
 

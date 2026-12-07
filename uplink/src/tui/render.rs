@@ -64,6 +64,7 @@ pub fn render_frame(ctx: &RenderCtx<'_>, cols: usize, rows: usize) -> String {
         .collect();
 
     let compact_gpu = rows < 28 || cards.len() > 2;
+    let ultra_compact = cards.len() >= 4 && rows < 42;
     if cards.len() >= 2 && cols >= 112 {
         let gap = 2;
         let left_w = (cols - gap) / 2;
@@ -71,8 +72,22 @@ pub fn render_frame(ctx: &RenderCtx<'_>, cols: usize, rows: usize) -> String {
         let mut i = 0;
         while i < cards.len() {
             if i + 1 < cards.len() {
-                let c1 = render_node_card(ctx, cards[i].0, cards[i].1, left_w, compact_gpu);
-                let c2 = render_node_card(ctx, cards[i + 1].0, cards[i + 1].1, right_w, compact_gpu);
+                let c1 = render_node_card(
+                    ctx,
+                    cards[i].0,
+                    cards[i].1,
+                    left_w,
+                    compact_gpu,
+                    ultra_compact,
+                );
+                let c2 = render_node_card(
+                    ctx,
+                    cards[i + 1].0,
+                    cards[i + 1].1,
+                    right_w,
+                    compact_gpu,
+                    ultra_compact,
+                );
                 lines.extend(hstack_cards(&c1, &c2, left_w, right_w, gap));
                 i += 2;
             } else {
@@ -82,13 +97,14 @@ pub fn render_frame(ctx: &RenderCtx<'_>, cols: usize, rows: usize) -> String {
                     cards[i].1,
                     cols,
                     compact_gpu,
+                    ultra_compact,
                 ));
                 i += 1;
             }
         }
     } else if !cards.is_empty() {
         for (node, gpu) in cards {
-            lines.extend(render_node_card(ctx, node, gpu, cols, true));
+            lines.extend(render_node_card(ctx, node, gpu, cols, true, ultra_compact));
         }
     } else {
         let msg = if let Some(err) = &ctx.state.connection_error {
@@ -370,24 +386,83 @@ fn render_header(ctx: &RenderCtx<'_>, cols: usize) -> String {
         )
     };
 
-    let comfy_pill = st.comfy.as_ref().map(|c| {
-        let (dot, col, label) = match c.state.as_str() {
-            "ready" if c.busy => (
-                "●",
-                t.amber,
-                format!("COMFY {}+{}q", c.running, c.pending),
-            ),
-            "ready" => ("●", t.ok, "COMFY".to_owned()),
-            "starting" => ("◐", t.amber, "COMFY…".to_owned()),
-            _ => ("○", t.muted, "COMFY off".to_owned()),
+    let comfy_pill = if st.services.len() > 1 {
+        let ready = st.services.iter().filter(|s| s.state == "ready").count();
+        let any_busy = st.services.iter().any(|s| s.busy);
+        let any_starting = st.services.iter().any(|s| s.state == "starting");
+        let (dot, col) = if any_busy || any_starting {
+            ("●", t.amber)
+        } else if ready > 0 {
+            ("●", t.ok)
+        } else {
+            ("○", t.muted)
         };
-        render_pill(
-            &format!("{}{}{dot}{} {}{label}{}", fg(col), BOLD, RESET, fg(t.subtext), RESET),
+        Some(render_pill(
+            &format!(
+                "{}{}{dot}{} {}SVC {ready}/{}{}",
+                fg(col),
+                BOLD,
+                RESET,
+                fg(t.subtext),
+                st.services.len(),
+                RESET
+            ),
             t.pill_bg,
             ctx.caps,
             false,
-        )
-    });
+        ))
+    } else if let Some(s) = st.services.first() {
+        let short_lbl = if s.kind == "comfy" { "COMFY" } else { s.id.as_str() };
+        let (dot, col, label) = match s.state.as_str() {
+            "ready" if s.busy => (
+                "●",
+                t.amber,
+                format!("{short_lbl} {}+{}q", s.running, s.pending),
+            ),
+            "ready" => ("●", t.ok, short_lbl.to_owned()),
+            "starting" => ("◐", t.amber, format!("{short_lbl}…")),
+            _ => ("○", t.muted, format!("{short_lbl} off")),
+        };
+        Some(render_pill(
+            &format!(
+                "{}{}{dot}{} {}{label}{}",
+                fg(col),
+                BOLD,
+                RESET,
+                fg(t.subtext),
+                RESET
+            ),
+            t.pill_bg,
+            ctx.caps,
+            false,
+        ))
+    } else {
+        st.comfy.as_ref().map(|c| {
+            let (dot, col, label) = match c.state.as_str() {
+                "ready" if c.busy => (
+                    "●",
+                    t.amber,
+                    format!("COMFY {}+{}q", c.running, c.pending),
+                ),
+                "ready" => ("●", t.ok, "COMFY".to_owned()),
+                "starting" => ("◐", t.amber, "COMFY…".to_owned()),
+                _ => ("○", t.muted, "COMFY off".to_owned()),
+            };
+            render_pill(
+                &format!(
+                    "{}{}{dot}{} {}{label}{}",
+                    fg(col),
+                    BOLD,
+                    RESET,
+                    fg(t.subtext),
+                    RESET
+                ),
+                t.pill_bg,
+                ctx.caps,
+                false,
+            )
+        })
+    };
 
     let mut left = if sys_pill.is_empty() {
         format!("{hero_pill} {cluster_pill}")
@@ -410,12 +485,66 @@ fn render_header(ctx: &RenderCtx<'_>, cols: usize) -> String {
     format!("{}{}{}", left, " ".repeat(gap as usize), right)
 }
 
+fn node_rdma_badge(node: &NodeView, t: &Theme) -> Option<String> {
+    let links = node
+        .host
+        .as_ref()
+        .map(|h| h.rdma_links.as_slice())
+        .filter(|l| !l.is_empty())?;
+    let active = links
+        .iter()
+        .filter(|l| l.active || l.state.eq_ignore_ascii_case("ACTIVE"))
+        .count();
+    if active == links.len() {
+        return None;
+    }
+    if active == 0 {
+        Some(format!("{}{}!RDMA DOWN{}", fg(t.crimson), BOLD, RESET))
+    } else {
+        Some(format!(
+            "{}{}!RDMA {active}/{}{}",
+            fg(t.coral),
+            BOLD,
+            links.len(),
+            RESET
+        ))
+    }
+}
+
+fn node_services_badge(ctx: &RenderCtx<'_>, node_name: &str) -> Option<String> {
+    let t = ctx.theme;
+    let matched: Vec<_> = ctx
+        .state
+        .services
+        .iter()
+        .filter(|s| s.node.eq_ignore_ascii_case(node_name))
+        .collect();
+    if matched.is_empty() {
+        return None;
+    }
+    let bits: Vec<String> = matched
+        .into_iter()
+        .take(2)
+        .map(|s| {
+            let (dot, col) = match s.state.as_str() {
+                "ready" if s.busy => ("●", t.amber),
+                "ready" => ("●", t.ok),
+                "starting" => ("◐", t.amber),
+                _ => ("○", t.muted),
+            };
+            format!("{}{dot}{} {}{}{}", fg(col), RESET, fg(t.subtext), s.id, RESET)
+        })
+        .collect();
+    Some(bits.join(" "))
+}
+
 fn render_node_card(
     ctx: &RenderCtx<'_>,
     node: &NodeView,
     gpu: Option<&GpuView>,
     width: usize,
     compact_rows: bool,
+    ultra_compact: bool,
 ) -> Vec<String> {
     let t = ctx.theme;
     let inner_w = width.saturating_sub(4).max(24);
@@ -479,6 +608,9 @@ fn render_node_card(
     let title = format!(" {callsign}{sub} ");
 
     let mut rtag_bits = Vec::new();
+    if let Some(rdma_bad) = node_rdma_badge(node, t) {
+        rtag_bits.push(rdma_bad);
+    }
     if let Some(thr) = g.throttle.first() {
         rtag_bits.push(format!("{}{}!{thr}{}", fg(t.coral), BOLD, RESET));
     }
@@ -499,6 +631,105 @@ fn render_node_card(
     } else {
         None
     };
+
+    // Ultra-compact 4-line body for 4+ Spark grids on standard terminal heights (28-41 rows).
+    if ultra_compact {
+        let mut body = Vec::with_capacity(4);
+        let sm_bar = render_gauge(t, util_f, bar_w, shimmer);
+        let sm_col = sample_gradient(&t.usage, util_f);
+        let temp_part = g
+            .temperature
+            .map(|tc| format!(" {}{}{tc}°C{}", fg(temp_color(t, tc as f32)), BOLD, RESET))
+            .unwrap_or_default();
+        let pwr_part = g
+            .power_w
+            .map(|p| format!(" {}{}W{}", fg(t.muted), p.round() as u32, RESET))
+            .unwrap_or_default();
+        body.push(format!(
+            "{}{}SM  {} {} {}{}{:>3.0}%{}{temp_part}{pwr_part}",
+            fg(t.subtext),
+            BOLD,
+            RESET,
+            sm_bar,
+            fg(sm_col),
+            BOLD,
+            util,
+            RESET
+        ));
+
+        let mem_lbl = if node.memory_kind == "unified" {
+            "RAM "
+        } else {
+            "VRAM"
+        };
+        if g.memory_total > 0 {
+            let used = g.memory_total.saturating_sub(g.memory_free);
+            let mf = used as f32 / g.memory_total as f32;
+            let vr_bar = render_gauge(t, mf, bar_w, shimmer);
+            let vr_col = sample_gradient(&t.usage, mf);
+            let (us, ts) = fmt_gib_pair(used, g.memory_total);
+            let disk_part = node
+                .disk_free
+                .map(|d| format!("  {}disk {}{}", fg(t.muted), fmt_bytes_gib(d), RESET))
+                .unwrap_or_default();
+            body.push(format!(
+                "{}{}{mem_lbl}{} {} {}{}{:>3.0}%{} {}{}{}{}/{}{}{}{disk_part}",
+                fg(t.subtext),
+                BOLD,
+                RESET,
+                vr_bar,
+                fg(vr_col),
+                BOLD,
+                mf * 100.0,
+                RESET,
+                fg(vr_col),
+                BOLD,
+                us,
+                RESET,
+                fg(t.muted),
+                ts,
+                RESET
+            ));
+        }
+
+        let wave_w = inner_w.saturating_sub(6).max(10);
+        let hist_vec: Vec<f32> = ctx
+            .state
+            .gpu_util_hist
+            .get(&(node.name.clone(), g.index))
+            .map(|d| d.iter().copied().collect())
+            .unwrap_or_else(|| vec![util]);
+        if let Some(wl) = render_waveform(t, &hist_vec, wave_w, 100.0, 1).into_iter().next() {
+            body.push(format!("{}HIST{} {wl}", fg(t.muted), RESET));
+        }
+
+        let mut foot = if let Some(grp) = &g.group {
+            format!("{}{}▸ {}{}", fg(t.aqua), BOLD, grp, RESET)
+        } else {
+            format!("{}◇ idle{}", fg(t.muted), RESET)
+        };
+        if let Some(host) = &node.host
+            && let (Some(rx), Some(tx)) = (host.rdma_rx_bps, host.rdma_tx_bps)
+            && (rx >= 1024.0 * 1024.0 || tx >= 1024.0 * 1024.0)
+        {
+            foot.push_str(&format!(
+                " {}· RDMA ↓{} ↑{}{}",
+                fg(t.aqua),
+                fmt_bps(rx),
+                fmt_bps(tx),
+                RESET
+            ));
+        }
+        if let Some(svc_tag) = node_services_badge(ctx, &node.name) {
+            let cand = format!("{foot} {}·{} {svc_tag}", fg(t.sep), RESET);
+            if visible_len(&cand) <= inner_w {
+                foot = cand;
+            }
+        }
+        body.push(foot);
+        let border = if util >= 85.0 { t.coral } else { t.border };
+        return draw_card(&title, &rtag, &body, width, border);
+    }
 
     let mut body = Vec::new();
 
@@ -744,7 +975,7 @@ fn render_node_card(
     }
 
     // 7. Holding group / NVML processes / host CPU footer
-    let proc_line = if !g.procs.is_empty() {
+    let mut proc_line = if !g.procs.is_empty() {
         g.procs
             .iter()
             .take(2)
@@ -783,6 +1014,12 @@ fn render_node_card(
     } else {
         format!("{}◇ idle — GPU available{}", fg(t.muted), RESET)
     };
+    if let Some(svc_tag) = node_services_badge(ctx, &node.name) {
+        let cand = format!("{proc_line}  {}·{} {svc_tag}", fg(t.sep), RESET);
+        if visible_len(&cand) <= inner_w {
+            proc_line = cand;
+        }
+    }
     body.push(proc_line);
 
     let bcol = if computing {
@@ -844,12 +1081,18 @@ fn render_flare_panel(ctx: &RenderCtx<'_>, width: usize, max_rows: usize) -> Vec
                 RESET
             ));
             if let Some(crash) = &st.last_crash {
-                let code = crash
-                    .exit
-                    .map(|c| format!("exit {c}"))
-                    .unwrap_or_else(|| "unexpected exit".to_owned());
+                let detail = if crash.likely_oom {
+                    "OOM (exit 137)".to_owned()
+                } else if let Some(reason) = &crash.reason {
+                    reason.clone()
+                } else {
+                    crash
+                        .exit
+                        .map(|c| format!("exit {c}"))
+                        .unwrap_or_else(|| "unexpected exit".to_owned())
+                };
                 body.push(format!(
-                    "{}{}⚠ last crash:{} {} ({code}){}",
+                    "{}{}⚠ last crash:{} {} ({detail}){}",
                     fg(t.crimson),
                     BOLD,
                     RESET,
@@ -1713,6 +1956,117 @@ fn render_modal(ctx: &RenderCtx<'_>, modal: &Modal, cols: usize, rows: usize) ->
                 t.pill_bg,
             )
         }
+        Modal::Services { selected } => {
+            let w = (cols.saturating_sub(8)).clamp(58, 98);
+            let inner = w.saturating_sub(4);
+            let max_visible = rows.saturating_sub(11).max(4);
+            let mut body = Vec::new();
+            if ctx.state.services.is_empty() {
+                body.push(format!(
+                    "{}No auxiliary services configured (add [[service]] to uplink.toml or run `chaldea service add`).{}",
+                    fg(t.muted),
+                    RESET
+                ));
+            } else {
+                let total = ctx.state.services.len();
+                let clamped = (*selected).min(total.saturating_sub(1));
+                let win_start = if total <= max_visible {
+                    0
+                } else {
+                    clamped
+                        .saturating_sub(max_visible / 2)
+                        .min(total - max_visible)
+                };
+                let win_end = (win_start + max_visible).min(total);
+                if win_start > 0 {
+                    body.push(format!("{}  ↑ {win_start} more above{}", fg(t.muted), RESET));
+                }
+                for (idx, s) in ctx
+                    .state
+                    .services
+                    .iter()
+                    .enumerate()
+                    .skip(win_start)
+                    .take(win_end - win_start)
+                {
+                    let is_sel = idx == clamped;
+                    let marker = if is_sel { "▸" } else { " " };
+                    let (dot, dot_col) = match s.state.as_str() {
+                        "ready" if s.busy => ("●", t.amber),
+                        "ready" => ("●", t.ok),
+                        "starting" => ("◐", t.amber),
+                        _ => ("○", t.muted),
+                    };
+                    let extra = if s.kind == "comfy" && s.busy {
+                        format!(" {}({} act, {} q){}", fg(t.amber), s.running, s.pending, RESET)
+                    } else if let Some(first_model) = s.models.first() {
+                        format!(
+                            " {}{}{}",
+                            fg(t.subtext),
+                            clip_plain(first_model, inner.saturating_sub(46).max(8)),
+                            RESET
+                        )
+                    } else if let Some(ms) = s.latency_ms {
+                        format!(" {}{ms}ms{}", fg(t.muted), RESET)
+                    } else {
+                        String::new()
+                    };
+                    let name_col = if is_sel { t.specular } else { t.text };
+                    let line = format!(
+                        "{}{}{marker} {}{dot}{} {}{:<14}{} {}{:<10}{} {}{:<8}{} {}{:<8}{}{extra}",
+                        fg(t.aqua),
+                        BOLD,
+                        fg(dot_col),
+                        RESET,
+                        fg(name_col),
+                        clip_plain(&s.id, 14),
+                        RESET,
+                        fg(t.muted),
+                        clip_plain(&s.node, 10),
+                        RESET,
+                        fg(dot_col),
+                        s.state,
+                        RESET,
+                        fg(t.muted),
+                        s.driver,
+                        RESET,
+                    );
+                    if is_sel {
+                        body.push(format!("{}{}{}", bg(t.hero_bg), pad_ansi(&line, inner), RESET));
+                    } else {
+                        body.push(line);
+                    }
+                }
+                if win_end < total {
+                    body.push(format!(
+                        "{}  ↓ {} more below{}",
+                        fg(t.muted),
+                        total - win_end,
+                        RESET
+                    ));
+                }
+            }
+            body.push(String::new());
+            body.push(format!(
+                "{}[↑/↓]{} select  {}[Enter]{} start/stop  {}[l]{} logs  {}[Esc]{} close",
+                fg(t.aqua),
+                fg(t.muted),
+                fg(t.aqua),
+                fg(t.muted),
+                fg(t.aqua),
+                fg(t.muted),
+                fg(t.aqua),
+                fg(t.muted),
+            ));
+            draw_modal_card(
+                &format!(" {}{}✦ AUXILIARY SERVICES{} ", fg(t.aqua), BOLD, RESET),
+                &format!(" {} ", ctx.state.services.len()),
+                &body,
+                w,
+                t.aqua,
+                t.pill_bg,
+            )
+        }
         Modal::Benchmark { scroll } => {
             let w = cols.saturating_sub(6).clamp(60, 104);
             let h = rows.saturating_sub(6).clamp(10, 26);
@@ -1829,6 +2183,7 @@ fn render_modal(ctx: &RenderCtx<'_>, modal: &Modal, cols: usize, rows: usize) ->
             title,
             message,
             danger,
+            can_drain,
             ..
         } => {
             let w = (cols.saturating_sub(10)).clamp(50, 78);
@@ -1839,14 +2194,28 @@ fn render_modal(ctx: &RenderCtx<'_>, modal: &Modal, cols: usize, rows: usize) ->
                 body.push(format!("{}{}{}", fg(t.text), chunk, RESET));
             }
             body.push(String::new());
-            body.push(format!(
-                "{}{}[y]{} confirm   {}[n / Esc]{} cancel",
-                fg(accent),
-                BOLD,
-                fg(t.subtext),
-                fg(t.muted),
-                RESET
-            ));
+            if *can_drain {
+                body.push(format!(
+                    "{}{}[d]{} drain & stop   {}{}[y]{} force now   {}[n / Esc]{} cancel",
+                    fg(t.aqua),
+                    BOLD,
+                    fg(t.subtext),
+                    fg(accent),
+                    BOLD,
+                    fg(t.subtext),
+                    fg(t.muted),
+                    RESET
+                ));
+            } else {
+                body.push(format!(
+                    "{}{}[y]{} confirm   {}[n / Esc]{} cancel",
+                    fg(accent),
+                    BOLD,
+                    fg(t.subtext),
+                    fg(t.muted),
+                    RESET
+                ));
+            }
             draw_modal_card(
                 &format!(" {}{}⚠ {title}{} ", fg(accent), BOLD, RESET),
                 "",
@@ -1989,6 +2358,9 @@ fn render_footer(ctx: &RenderCtx<'_>, cols: usize) -> String {
         ("t", format!("theme:{}", t.name)),
         ("r", "reset".to_owned()),
     ];
+    if !ctx.state.services.is_empty() {
+        items.insert(2, ("v", "services".to_owned()));
+    }
     if ctx
         .state
         .operation
