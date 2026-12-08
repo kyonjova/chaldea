@@ -1,7 +1,7 @@
 # Chaldea TODO
 
 Design and the reasons behind it: [docs/design.md](docs/design.md). Uplink
-usage: [uplink/README.md](uplink/README.md). Updated 2026-12-07.
+usage: [uplink/README.md](uplink/README.md). Updated 2026-12-08.
 
 ## State
 
@@ -10,59 +10,69 @@ metrics (including direct rank-0 Flare `/v1/models` + Prometheus `/metrics`
 enrichment, local controller host/NVML readings, optional SSH peer-node
 telemetry, and native encrypted Orbit v7/v6 wire-protocol fallback for stock
 upstream HyperFlare), the event stream, start, stop, switch, operation
-status/cancellation, ComfyUI/full-stack control, `astrolabe` benchmarks, and a
-launch's log stream. `chaldea top` provides a Corona-inspired multi-node
-terminal cockpit over Uplink with interactive model switching, benchmarks,
-cancellation, and live log streaming.
-78 tests pass on the development machine, the control ones
-against a fake cluster (`uplink/tests/fake-flare` with `FAKE_FLARE_STATE`)
-whose messages and exit statuses follow the captures. The read-only side has
-run on `spark-0`, and under load its rates equalled rates recomputed from
-raw `flare orbit metrics`. **The control routes have not run against the
-real cluster.** Aurora is not started.
+status/cancellation, ComfyUI/auxiliary services and full-stack control,
+`astrolabe` benchmarks (including NVIDIA SPEED-Bench), recipe/core catalog +
+downloads, fleet maintenance, and a launch's log stream. `chaldea top` provides
+a Corona-inspired multi-node terminal cockpit over Uplink with interactive
+model switching, auxiliary services, benchmarks, theme picker, cancellation,
+and live log streaming.
+
+84 unit and integration tests pass on the development machine (control tests
+against `uplink/tests/fake-flare` with `FAKE_FLARE_STATE`). Core Uplink routes,
+TLS, 4-node NVML/SSH/RDMA telemetry, 4-node passwordless cache purge, TP4
+launch + live Engram/MTP Prometheus + ping + busy-stop/graceful-drain guards,
+`chaldea doctor --fix` helper sync, `/api/tools?check_updates=1`, HTTPS
+`/api/services`, memory-aware `/api/catalog/cores/inspect`, Astrolabe `0.1.6`
+`smoke` + `speed-bench`, and `chaldea top` are all verified live on a 4-node
+DGX Spark GB10 ring. Only a handful of optional spot-checks remain below.
+Aurora is not started yet.
 
 ## Next
 
-Pinned for now: the first run of the control routes on the real cluster, and
-installing the cache purge. Both wait in "On spark-0, when resumed".
-
-- [x] ComfyUI backend in Uplink (`[comfy]`, `/api/comfy/*`, `/api/full/*`);
-      verify against the real `comfy` script on `spark-0` when resumed.
+- [x] Verify core Uplink control, telemetry, TLS, cache purge, catalog
+      inspection, tools, services, and Astrolabe benchmarks on the 4-Spark
+      cluster.
+- [ ] Run remaining optional live-cluster spot-checks below (`switch`/`cancel`,
+      `orbit_backend = "wire"`, ComfyUI + `/api/full/*`, download + delete +
+      persistent launch/rm, and OS update/reboot when ready).
 - [ ] Aurora: confirm the stack and start it (section below).
 
-## End-to-End Test Checklist (on `spark-0` once Uplink is feature-complete)
+## End-to-End Test Checklist (4-Spark cluster)
 
-Run once after pulling and building the finished `chaldea` binary on `spark-0`:
-
-- [ ] **Core control & logs:** `POST /api/switch` between two groups, a refused
-      plain start (`409 holders`), a busy-refused stop (`409 busy`) + forced
-      stop, `POST /api/operation/cancel`, `GET /api/groups/NAME/logs` during a
-      load and after exit, and `GET /api/operation` + `audit.jsonl` after each.
-- [ ] **Cache purge & RAM check:** Install `uplink/examples/purge` on all
-      nodes, verify `MemAvailable` gains, wire `pre_start`, and verify rank-0
-      baseline memory (`free -m`, `ps -eo rss,args --sort=-rss | head`).
-- [ ] **Native Orbit wire protocol:** Test `orbit_backend = "wire"` and `"auto"`
-      against stock upstream HyperFlare (v7/v6 handshake, `ls`, `status`,
-      `cores`, persistent 1 Hz metrics stream).
-- [ ] **Telemetry & `chaldea top`:** Verify live Prometheus `/metrics` (MTP
+- [x] **Cache purge & RAM check:** Installed `uplink/examples/purge` on all 4
+      nodes (`chaldea doctor --fix`), verified passwordless 4-node cache drop
+      and low Uplink RSS (~20–28 MiB steady-state).
+- [x] **Telemetry & `chaldea top`:** Verified live Prometheus `/metrics` (MTP
       depths, step ms, host cache), dynamic **Engram/PLE** + **KV-codec**
-      detection on Qwen3.8 / DeepSeek V4.1, local + SSH peer-node telemetry
-      (`spark-1`..`03` via `ControlMaster`), and host CPU/power/RDMA/NET/DISK.
-- [ ] **ComfyUI & Full Stack:** Verify `[comfy]` polling, `/api/comfy/logs`,
-      KV warning on plain Flare start, and `/api/full/{start,stop,restart}`
-      against the real `comfy` script.
-- [ ] **Alerts & Benchmarks:** Trigger a test `ntfy` alert and run an
-      `astrolabe` `smoke` run via `POST /api/benchmark` / `[b]` in `chaldea top`.
-- [ ] **TLS:** Generate cert via `chaldea tls init`, connect `chaldea top` with
-      `--ca-cert`, and verify remote LAN client -> `spark-0` HTTPS + SSE.
-- [ ] **Recipe catalog, FLARE core inspector, command builder & ping:** Inspect
-      main + fork recipes, verify local `/mnt/models` revision detection, run a
-      download & delete, inspect an HF FLARE core link (verify README run flags +
-      free-node suggestion), dry-run + launch via `POST /api/groups/launch` with
-      `--nodes` and `--persistent` + `DELETE /api/groups/{name}`, and run
-      `POST /api/groups/{name}/ping`, `GET /api/audit`, and `GET /api/config`.
-- [ ] **Spark OS/firmware updates:** Verify dry-run/update log streaming and
-      reconnect behavior across a Spark reboot.
+      telemetry, local + SSH peer-node NVML/CPU/disk/RDMA telemetry across all
+      4 Sparks (16×200G ConnectX-7 ports), and `chaldea top`.
+- [x] **TLS & Diagnostics:** Generated cert via `chaldea tls init`, verified
+      HTTPS + `--ca-cert`, Bearer auth 401/200 + secret redaction,
+      `chaldea doctor` + `--fix` helper sync, `/api/tools?check_updates=1`, and
+      HTTPS dynamic `/api/services` probe.
+- [x] **Benchmarks (`astrolabe` 0.1.6):** Verified `smoke` (`15/15 PASS`) and
+      `speed-bench` (`POST /api/benchmark`) with parsed metrics & headline.
+- [ ] **Remaining core control spot-checks:** `POST /api/switch` between two
+      saved groups, `409 holders` plain-start refusal, and
+      `POST /api/operation/cancel` mid-load. *(Start/stop, `409 busy`, graceful
+      drain, `/api/groups/{name}/logs`, and `audit.jsonl` already verified.)*
+- [ ] **Native Orbit wire protocol:** Verify `orbit_backend = "wire"` end to
+      end (v7/v6 handshake, `ls`, `status`, `cores`, persistent 1 Hz metrics
+      stream).
+- [ ] **ComfyUI & Full Stack:** Verify `[comfy]` / multi-node ComfyUI start,
+      stop, `/api/comfy/logs`, KV-overlap warning on Flare start while ComfyUI
+      runs, and `/api/full/{start,stop,restart}`.
+- [ ] **Remaining catalog & group lifecycle spot-checks:** End-to-end
+      `POST /api/downloads` + `POST /api/models/delete`, `POST /api/groups/launch`
+      with `--nodes` and `--persistent`, and `DELETE /api/groups/{name}`.
+      *(Recipes, core catalog, memory-aware `/api/catalog/cores/inspect`,
+      command builder, placements, ping, audit, and config already verified.)*
+- [ ] **Spark OS/firmware updates:** Verify `POST /api/maintenance/update` SSE
+      streaming, `awaiting_reboot` gate (`dismiss` or `reboot`), and reconnect
+      across a Spark reboot. *(`chaldea-spark-update check` + `chaldea doctor --fix`
+      already verified on all 4 nodes.)*
+- [ ] **`ntfy` alerts:** Trigger a live `POST /api/notify/test` once
+      `[notify].ntfy_url` is configured via `chaldea config`.
 
 ## Open points
 
@@ -128,9 +138,9 @@ Control, done:
       again with `force`. Show idle or active beside the running model.
 - [ ] Dockerfile and a compose example. The development machine has no
       Docker installed.
-- [ ] Benchmark panel handing off smoke/quick/c1/standard runs to Uplink's
-      `POST /api/benchmark` (`astrolabe`) with one-click Discord card copy and
-      crash badge from `last_crash`.
+- [ ] Benchmark panel handing off smoke/quick/c1/standard/SPEED-Bench runs to
+      Uplink's `POST /api/benchmark` (`astrolabe`) with one-click Discord card
+      copy and crash badge from `last_crash`.
 - [x] Settings & companion-tool diagnostics in Uplink (`GET /api/tools`,
       `?check_updates=1`): extensible tool registry (defaulting to `flare`,
       `astrolabe`, `hf`, `corona`, expandable/contractible via `[[tools]]` in
@@ -184,15 +194,19 @@ Control, done:
               (`flare download`) alongside `mode: "hf"`.
         - [ ] Aurora Core Catalog, Paste-Link Pre-Download Report, Command
               Builder, Ping Probe, and Audit Timeline UI.
-- [x] **Chaldea onboarding, preflight diagnostics & clean uninstall (`chaldea init`, `chaldea doctor`, `chaldea uninstall`, `GET /api/doctor`):**
-      Interactive (or `--yes` non-interactive) first-run wizard that auto-detects
+- [x] **Chaldea onboarding, configuration, preflight diagnostics & clean uninstall (`chaldea init`, `chaldea config`, `chaldea doctor [--fix]`, `chaldea uninstall`, `GET /api/doctor`):**
+      Interactive (or `--yes` non-interactive) first-run wizard with Tab path
+      completion, checkboxes, and batched helper installs that auto-detects
       `flare`, `orbit.toml`, cluster nodes & topology, LAN IP, companion tools,
       RDMA links, and `/mnt/models`, writes a validated `uplink.toml`, creates
-      the first API key, optionally runs `chaldea tls init` + installs the
-      systemd user unit, and prints ready-to-copy Aurora env vars; `chaldea doctor [--json]`
+      the first API key + owner-only local `top.key`, optionally runs
+      `chaldea tls init` + installs the systemd user unit, and prints
+      ready-to-copy Aurora env vars; `chaldea config` edits settings
+      interactively or via `show`/`path`/`set`; `chaldea doctor [--json] [--fix]`
       and `GET /api/doctor` verify config, key/TLS permissions, Orbit, SSH peers,
-      RDMA links, models storage, tools, and registered services; `chaldea uninstall`
-      cleanly stops Uplink and removes systemd unit/state (and config with
+      RDMA links, helper script drift (with `--fix` multi-node sync), models
+      storage, tools, and registered services; `chaldea uninstall` cleanly
+      stops Uplink and removes systemd unit/state (prompting to purge config, or
       `--purge-config`), and `[retention]` governs multi-generation size + age
       rotation across `audit.jsonl` (seamless cross-archive reads), timestamped
       `benchmarks/bench-*.json` reports, and `--detach` `uplink.log`.
