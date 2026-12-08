@@ -2907,19 +2907,7 @@ pub async fn inspect_hf_core_repo(app: &App, raw_url: &str) -> Result<Value, Cat
         .filter(|n| !free_nodes.contains(n))
         .cloned()
         .collect();
-    let per_node_mem_bytes = live["nodes"]
-        .as_object()
-        .and_then(|nodes| {
-            nodes
-                .values()
-                .filter_map(|n| {
-                    n["memory"]["total"]
-                        .as_u64()
-                        .or_else(|| n["gpus"][0]["memory"]["total"].as_u64())
-                })
-                .filter(|&b| b > 0)
-                .min()
-        });
+    let per_node_mem_bytes = extract_per_node_mem_bytes(&live);
     let tp_size = infer_recommended_tp(
         recommended_variant,
         &readme_commands,
@@ -2982,6 +2970,23 @@ pub async fn inspect_hf_core_repo(app: &App, raw_url: &str) -> Result<Value, Cat
             "recommended_flags": recommended_flags,
         }
     }))
+}
+
+fn extract_per_node_mem_bytes(live: &Value) -> Option<u64> {
+    live["nodes"].as_object().and_then(|nodes| {
+        nodes
+            .values()
+            .filter_map(|n| {
+                n["memory_total"]
+                    .as_u64()
+                    .or_else(|| n["gpus"][0]["memory_total"].as_u64())
+                    .or_else(|| n["host"]["mem_total_bytes"].as_u64())
+                    .or_else(|| n["memory"]["total"].as_u64())
+                    .or_else(|| n["gpus"][0]["memory"]["total"].as_u64())
+            })
+            .filter(|&b| b > 0)
+            .min()
+    })
 }
 
 /// Infer recommended tensor-parallel rank count for a FLARE core variant when the branch name
@@ -3776,7 +3781,8 @@ flare run JMNI-Labs/Qwen3.8-Flash-Next-CSF-QAD-FLARE@gb10-tp2 \
             local_status: "not_downloaded",
             cached_on_nodes: Vec::new(),
         };
-        let spark_mem = 122 * 1024 * 1024 * 1024;
+        let spark_mem = extract_per_node_mem_bytes(&store.live()).unwrap();
+        assert!(spark_mem >= 100 * 1024 * 1024 * 1024);
         assert_eq!(infer_recommended_tp(Some(&big_gb10), &[], Some(spark_mem), 4), 4);
         let small_gb10 = CoreBranchVariant {
             total_bytes: Some(40 * 1024 * 1024 * 1024),
