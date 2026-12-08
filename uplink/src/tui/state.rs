@@ -258,6 +258,17 @@ pub struct BenchmarkView {
 
 /// Interactive overlay mode.
 #[derive(Clone, Debug)]
+pub struct LogsPane {
+    pub stream_id: u64,
+    pub group: String,
+    pub launch: Option<String>,
+    pub lines: Vec<String>,
+    pub scroll: usize,
+    pub follow: bool,
+    pub ended: bool,
+}
+
+#[derive(Clone, Debug)]
 pub enum Modal {
     Models {
         selected: usize,
@@ -280,15 +291,6 @@ pub enum Modal {
         message: String,
         danger: bool,
         can_drain: bool,
-    },
-    Logs {
-        stream_id: u64,
-        group: String,
-        launch: Option<String>,
-        lines: Vec<String>,
-        scroll: usize,
-        follow: bool,
-        ended: bool,
     },
 }
 

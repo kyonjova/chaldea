@@ -19,7 +19,7 @@ use crate::config::Config;
 
 use self::client::{ClientEvent, UplinkClient};
 use self::render::{RenderCtx, render_frame};
-use self::state::{ClusterState, ConfirmAction, Modal, demo_state};
+use self::state::{ClusterState, ConfirmAction, LogsPane, Modal, demo_state};
 use self::term::{Key, RawTerminal, is_tty, take_resized, terminal_size};
 use self::theme::{
     CapStyle, THEMES, Theme, find_theme, next_theme_name, persist_prefs, resolve_caps,
@@ -140,6 +140,7 @@ pub fn run(config_dir: &Path, opts: TopOptions) -> Result<(), Failure> {
             theme,
             caps,
             state: &st,
+            logs: None,
             modal: None,
             toast: None,
             paused: false,
@@ -188,6 +189,7 @@ pub fn run(config_dir: &Path, opts: TopOptions) -> Result<(), Failure> {
             theme,
             caps,
             state: &st,
+            logs: None,
             modal: None,
             toast: None,
             paused: false,
@@ -381,6 +383,7 @@ pub fn run(config_dir: &Path, opts: TopOptions) -> Result<(), Failure> {
         theme,
         caps,
         state: ClusterState::default(),
+        logs: None,
         modal: None,
         toast: None,
         paused: false,
@@ -409,6 +412,7 @@ pub fn run(config_dir: &Path, opts: TopOptions) -> Result<(), Failure> {
             theme: ui_state.theme,
             caps: ui_state.caps,
             state: &ui_state.state,
+            logs: ui_state.logs.as_ref(),
             modal: ui_state.modal.as_ref(),
             toast: toast_ref.as_ref(),
             paused: ui_state.paused,
@@ -543,6 +547,7 @@ struct UiLoop {
     theme: &'static Theme,
     caps: CapStyle,
     state: ClusterState,
+    logs: Option<LogsPane>,
     modal: Option<Modal>,
     toast: Option<(String, bool, Instant)>,
     paused: bool,
@@ -576,34 +581,26 @@ impl UiLoop {
                 self.state.connection_error = Some(err);
             }
             ClientEvent::LogLine { stream_id, line } => {
-                if let Some(Modal::Logs {
-                    stream_id: cur_id,
-                    lines,
-                    ..
-                }) = &mut self.modal
-                    && *cur_id == stream_id
+                if let Some(log) = &mut self.logs
+                    && log.stream_id == stream_id
                 {
-                    if lines.len() >= 1000 {
-                        lines.remove(0);
+                    if log.lines.len() >= 1000 {
+                        log.lines.remove(0);
                     }
-                    lines.push(line);
+                    log.lines.push(line);
                 }
             }
             ClientEvent::LogEnd { stream_id } => {
-                if let Some(Modal::Logs {
-                    stream_id: cur_id,
-                    ended,
-                    ..
-                }) = &mut self.modal
-                    && *cur_id == stream_id
+                if let Some(log) = &mut self.logs
+                    && log.stream_id == stream_id
                 {
-                    *ended = true;
+                    log.ended = true;
                 }
             }
         }
     }
 
-    fn apply_action_result(&mut self, res: ActionResult, tx: &mpsc::Sender<ActionReq>) {
+    fn apply_action_result(&mut self, res: ActionResult, _tx: &mpsc::Sender<ActionReq>) {
         match res {
             ActionResult::Accepted(msg) => self.set_toast(msg, false),
             ActionResult::Busy {
@@ -613,9 +610,6 @@ impl UiLoop {
                 pending,
                 can_drain,
             } => {
-                if matches!(self.modal, Some(Modal::Logs { .. })) {
-                    let _ = tx.try_send(ActionReq::CloseLogs);
-                }
                 self.modal = Some(Modal::Confirm {
                     action,
                     title: "ACTIVE REQUESTS".into(),
@@ -647,7 +641,7 @@ impl UiLoop {
             initial_lines.extend(op.log.clone());
             initial_lines.push("─── live launch stream ───".into());
         }
-        self.modal = Some(Modal::Logs {
+        self.logs = Some(LogsPane {
             stream_id,
             group: group.clone(),
             launch: launch.clone(),
@@ -666,7 +660,7 @@ impl UiLoop {
     fn open_service_logs(&mut self, service_id: String, tx: &mpsc::Sender<ActionReq>) {
         let stream_id = self.next_log_stream_id;
         self.next_log_stream_id = self.next_log_stream_id.wrapping_add(1).max(1);
-        self.modal = Some(Modal::Logs {
+        self.logs = Some(LogsPane {
             stream_id,
             group: format!("service:{service_id}"),
             launch: None,
@@ -1107,71 +1101,76 @@ impl UiLoop {
                 }
                 true
             }
-            Some(Modal::Logs {
-                stream_id,
-                group,
-                launch,
-                lines,
-                mut scroll,
-                mut follow,
-                ended,
-            }) => {
-                let visible_rows = self.last_rows.saturating_sub(6).clamp(8, 28).saturating_sub(2);
-                let max_scroll = lines.len().saturating_sub(visible_rows);
-                match key {
-                    Key::Esc | Key::Char('q') | Key::Char('l') => {
-                        let _ = tx.try_send(ActionReq::CloseLogs);
-                        return true;
-                    }
-                    Key::Up | Key::Char('k') => {
-                        if follow {
-                            scroll = max_scroll;
-                            follow = false;
-                        }
-                        scroll = scroll.saturating_sub(1);
-                    }
-                    Key::Down | Key::Char('j') => {
-                        if follow {
-                            scroll = max_scroll;
-                            follow = false;
-                        }
-                        scroll = scroll.saturating_add(1).min(max_scroll);
-                    }
-                    Key::PageUp => {
-                        if follow {
-                            scroll = max_scroll;
-                            follow = false;
-                        }
-                        scroll = scroll.saturating_sub(10);
-                    }
-                    Key::PageDown => {
-                        if follow {
-                            scroll = max_scroll;
-                            follow = false;
-                        }
-                        scroll = scroll.saturating_add(10).min(max_scroll);
-                    }
-                    Key::Char('f') | Key::Char('F') => {
-                        follow = !follow;
-                        if follow {
-                            scroll = max_scroll;
-                        }
-                    }
-                    _ => {}
-                }
-                self.modal = Some(Modal::Logs {
-                    stream_id,
-                    group,
-                    launch,
-                    lines,
-                    scroll,
-                    follow,
-                    ended,
-                });
-                true
-            }
             None => match key {
-                Key::Char('q') | Key::Char('Q') | Key::Esc => false,
+                Key::Char('q') | Key::Char('Q') => false,
+                Key::Esc => {
+                    if self.logs.is_some() {
+                        self.logs = None;
+                        let _ = tx.try_send(ActionReq::CloseLogs);
+                        true
+                    } else {
+                        false
+                    }
+                }
+                Key::Up | Key::Char('k') if self.logs.is_some() => {
+                    if let Some(log) = &mut self.logs {
+                        let visible_rows = self.last_rows.saturating_sub(24).max(6);
+                        let max_scroll = log.lines.len().saturating_sub(visible_rows);
+                        if log.follow {
+                            log.scroll = max_scroll;
+                            log.follow = false;
+                        }
+                        log.scroll = log.scroll.saturating_sub(1);
+                    }
+                    true
+                }
+                Key::Down | Key::Char('j') if self.logs.is_some() => {
+                    if let Some(log) = &mut self.logs {
+                        let visible_rows = self.last_rows.saturating_sub(24).max(6);
+                        let max_scroll = log.lines.len().saturating_sub(visible_rows);
+                        if log.follow {
+                            log.scroll = max_scroll;
+                            log.follow = false;
+                        }
+                        log.scroll = log.scroll.saturating_add(1).min(max_scroll);
+                    }
+                    true
+                }
+                Key::PageUp if self.logs.is_some() => {
+                    if let Some(log) = &mut self.logs {
+                        let visible_rows = self.last_rows.saturating_sub(24).max(6);
+                        let max_scroll = log.lines.len().saturating_sub(visible_rows);
+                        if log.follow {
+                            log.scroll = max_scroll;
+                            log.follow = false;
+                        }
+                        log.scroll = log.scroll.saturating_sub(10);
+                    }
+                    true
+                }
+                Key::PageDown if self.logs.is_some() => {
+                    if let Some(log) = &mut self.logs {
+                        let visible_rows = self.last_rows.saturating_sub(24).max(6);
+                        let max_scroll = log.lines.len().saturating_sub(visible_rows);
+                        if log.follow {
+                            log.scroll = max_scroll;
+                            log.follow = false;
+                        }
+                        log.scroll = log.scroll.saturating_add(10).min(max_scroll);
+                    }
+                    true
+                }
+                Key::Char('f') | Key::Char('F') if self.logs.is_some() => {
+                    if let Some(log) = &mut self.logs {
+                        let visible_rows = self.last_rows.saturating_sub(24).max(6);
+                        let max_scroll = log.lines.len().saturating_sub(visible_rows);
+                        log.follow = !log.follow;
+                        if log.follow {
+                            log.scroll = max_scroll;
+                        }
+                    }
+                    true
+                }
                 Key::Tab | Key::Char(']') => {
                     self.state.select_next_group();
                     true
@@ -1243,7 +1242,10 @@ impl UiLoop {
                     true
                 }
                 Key::Char('l') | Key::Char('L') => {
-                    if let Some((name, grp)) = self.state.featured_group() {
+                    if self.logs.is_some() {
+                        self.logs = None;
+                        let _ = tx.try_send(ActionReq::CloseLogs);
+                    } else if let Some((name, grp)) = self.state.featured_group() {
                         let group = name.to_owned();
                         let launch = Some(grp.launch.clone());
                         self.open_logs(group, launch, tx);
@@ -1332,21 +1334,22 @@ mod tests {
                 node_tab: 0,
                 selected: 0,
             }),
-            Some(Modal::Logs {
-                stream_id: 1,
-                group: "glm53f".into(),
-                launch: Some("glm53f-20261203T220000Z-6014".into()),
-                lines: vec!["[rank 0 spark-0] [    OK    ] Start server.".into()],
-                scroll: 0,
-                follow: true,
-                ended: false,
-            }),
         ];
+        let sample_logs = LogsPane {
+            stream_id: 1,
+            group: "glm53f".into(),
+            launch: Some("glm53f-20261203T220000Z-6014".into()),
+            lines: vec!["[rank 0 spark-0] [    OK    ] Start server.".into()],
+            scroll: 0,
+            follow: true,
+            ended: false,
+        };
         for modal in &modals {
             let ctx = RenderCtx {
                 theme,
                 caps: CapStyle::Round,
                 state: &st,
+                logs: Some(&sample_logs),
                 modal: modal.as_ref(),
                 toast: None,
                 paused: false,
@@ -1411,6 +1414,7 @@ mod tests {
             theme,
             caps: CapStyle::Round,
             state: &eg_st,
+            logs: None,
             modal: None,
             toast: None,
             paused: false,
@@ -1508,6 +1512,7 @@ mod tests {
                 theme,
                 caps: CapStyle::Round,
                 state: &st,
+                logs: None,
                 modal: None,
                 toast: None,
                 paused: false,
@@ -1543,6 +1548,7 @@ mod tests {
             theme,
             caps: CapStyle::Round,
             state: &st,
+            logs: None,
             modal: None,
             toast: None,
             paused: false,
@@ -1559,6 +1565,7 @@ mod tests {
             theme,
             caps: CapStyle::Round,
             state: &st,
+            logs: None,
             modal: Some(&svc_modal),
             toast: None,
             paused: false,

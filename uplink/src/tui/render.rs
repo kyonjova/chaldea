@@ -9,20 +9,21 @@
 
 use std::fmt::Write as _;
 
-use super::state::{ClusterState, GpuView, LiveGroupView, Modal, NodeView};
+use super::state::{ClusterState, GpuView, LiveGroupView, LogsPane, Modal, NodeView};
 use super::theme::{CapStyle, Rgb, THEMES, Theme, lerp_rgb, sample_gradient, temp_color};
 use super::ui::{
     BOLD, RESET, SPARKS, STAR_FRAMES, animated_gradient_text, bg, clip_plain, draw_card,
     draw_modal_card, fg, fmt_bytes_gib, fmt_compact_int, fmt_gib_pair, fmt_num, fmt_uptime,
-    fmt_watts, gradient_text, hstack_cards, overlay_at_row, overlay_centered, pad_ansi,
-    render_arrow_stream, render_gauge, render_pill, render_stacked_kv_bar, render_waveform,
-    visible_len,
+    fmt_watts, gradient_text, hstack_cards, overlay_at_pos, overlay_at_row, overlay_centered,
+    pad_ansi, render_arrow_stream, render_gauge, render_pill, render_stacked_kv_bar,
+    render_waveform, visible_len,
 };
 
 pub struct RenderCtx<'a> {
     pub theme: &'a Theme,
     pub caps: CapStyle,
     pub state: &'a ClusterState,
+    pub logs: Option<&'a LogsPane>,
     pub modal: Option<&'a Modal>,
     pub toast: Option<&'a (String, bool)>,
     pub paused: bool,
@@ -126,21 +127,13 @@ pub fn render_frame(ctx: &RenderCtx<'_>, cols: usize, rows: usize) -> String {
     lines.extend(render_flare_panel(ctx, cols, remaining));
     let content_end = lines.len();
 
-    // When Logs are open and there is vertical room below the Flare engine card, inlay the
-    // logs pane directly on the bottom-left (leaving all Spark GPU cards visible above and
-    // avoiding a huge mostly-empty centered popup).
-    let mut modal_docked = false;
-    if let Some(Modal::Logs {
-        group,
-        launch,
-        lines: log_lines,
-        scroll,
-        follow,
-        ended,
-        ..
-    }) = ctx.modal
-    {
-        let dock_avail = rows.saturating_sub(1).saturating_sub(lines.len());
+    // Independent inlaid Logs pane: whenever logs are open and there is vertical room below
+    // the Flare engine card, inlay on the bottom-left so Spark cards, Flare telemetry, and
+    // live logs stay visible simultaneously (even while opening [m] Models, [v] Services, etc.).
+    let mut logs_docked_width: Option<usize> = None;
+    let mut logs_fallback_overlay: Option<Vec<String>> = None;
+    if let Some(log) = ctx.logs {
+        let dock_avail = rows.saturating_sub(1).saturating_sub(content_end);
         if dock_avail >= 6 {
             let left_w = if cols >= 112 {
                 ((cols - 2) / 2).max(78).min(cols)
@@ -149,17 +142,34 @@ pub fn render_frame(ctx: &RenderCtx<'_>, cols: usize, rows: usize) -> String {
             };
             lines.extend(render_logs_card(
                 ctx,
-                group,
-                launch.as_deref(),
-                log_lines,
-                *scroll,
-                *follow,
-                *ended,
+                &log.group,
+                log.launch.as_deref(),
+                &log.lines,
+                log.scroll,
+                log.follow,
+                log.ended,
                 left_w,
                 dock_avail,
                 true,
             ));
-            modal_docked = true;
+            logs_docked_width = Some(left_w);
+        } else if ctx.modal.is_none() {
+            let w = (cols * 3 / 4)
+                .clamp(72, 110)
+                .min(cols.saturating_sub(4).max(56));
+            let h = rows.saturating_sub(6).clamp(8, 28);
+            logs_fallback_overlay = Some(render_logs_card(
+                ctx,
+                &log.group,
+                log.launch.as_deref(),
+                &log.lines,
+                log.scroll,
+                log.follow,
+                log.ended,
+                w,
+                h,
+                false,
+            ));
         }
     }
 
@@ -169,21 +179,29 @@ pub fn render_frame(ctx: &RenderCtx<'_>, cols: usize, rows: usize) -> String {
     lines.truncate(rows.saturating_sub(1));
     lines.push(render_footer(ctx, cols));
 
-    // Modal overlay (models, services, benchmark, help, confirm, or fallback logs).
-    // When the modal fits cleanly in the empty space below the Flare engine panel, place it
-    // there so all Spark cards AND the live Flare panel stay 100% visible; otherwise center
-    // it while preserving left/right background columns.
-    if let Some(modal) = ctx.modal
-        && !modal_docked
-    {
+    // Modal overlay (models, services, benchmark, help, themes, confirm) or fallback logs.
+    // If logs are docked bottom-left and the modal fits neatly in the bottom-right space,
+    // place them side-by-side! Otherwise place below Flare when room allows, else centered.
+    if let Some(modal) = ctx.modal {
         let overlay = render_modal(ctx, modal, cols, rows);
         let free_below = rows.saturating_sub(1).saturating_sub(content_end);
-        if free_below >= overlay.len() {
+        let modal_w = overlay.first().map_or(0, |l| visible_len(l));
+        if let Some(lw) = logs_docked_width
+            && free_below >= overlay.len()
+            && cols >= lw + 2 + modal_w
+        {
+            let right_space = cols - (lw + 2);
+            let start_x = lw + 2 + (right_space - modal_w) / 2;
+            let start_y = content_end + (free_below - overlay.len()) / 2;
+            overlay_at_pos(&mut lines, &overlay, cols, start_y, start_x);
+        } else if free_below >= overlay.len() {
             let start_y = content_end + (free_below - overlay.len()) / 2;
             overlay_at_row(&mut lines, &overlay, cols, start_y);
         } else {
             overlay_centered(&mut lines, &overlay, cols);
         }
+    } else if let Some(log_overlay) = logs_fallback_overlay {
+        overlay_centered(&mut lines, &log_overlay, cols);
     }
 
     let mut buf = String::with_capacity(cols * rows * 3);
@@ -2714,30 +2732,6 @@ fn render_modal(ctx: &RenderCtx<'_>, modal: &Modal, cols: usize, rows: usize) ->
                 w,
                 accent,
                 t.pill_bg,
-            )
-        }
-        Modal::Logs {
-            group,
-            launch,
-            lines,
-            scroll,
-            follow,
-            ended,
-            ..
-        } => {
-            let w = (cols * 3 / 4).clamp(72, 110).min(cols.saturating_sub(4).max(56));
-            let h = rows.saturating_sub(6).clamp(8, 28);
-            render_logs_card(
-                ctx,
-                group,
-                launch.as_deref(),
-                lines,
-                *scroll,
-                *follow,
-                *ended,
-                w,
-                h,
-                false,
             )
         }
     }
