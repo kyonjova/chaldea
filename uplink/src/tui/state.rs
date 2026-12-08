@@ -269,6 +269,7 @@ pub enum Modal {
     Benchmark {
         scroll: usize,
     },
+    Help,
     Confirm {
         action: ConfirmAction,
         title: String,

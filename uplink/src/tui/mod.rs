@@ -960,6 +960,54 @@ impl UiLoop {
                 self.modal = Some(Modal::Benchmark { scroll });
                 true
             }
+            Some(Modal::Help) => {
+                match key {
+                    Key::Esc | Key::Char('q') | Key::Char('h') | Key::Char('H') | Key::Char('?') => {
+                        return true;
+                    }
+                    Key::Char('t') | Key::Char('T') => {
+                        let nxt = next_theme_name(self.theme.name);
+                        if let Some(t) = find_theme(nxt) {
+                            self.theme = t;
+                            persist_prefs(t.name, self.caps);
+                        }
+                        self.modal = Some(Modal::Help);
+                    }
+                    Key::Char('c') | Key::Char('C') => {
+                        self.caps = match self.caps {
+                            CapStyle::Round => CapStyle::Block,
+                            CapStyle::Block => CapStyle::Round,
+                        };
+                        persist_prefs(self.theme.name, self.caps);
+                        self.modal = Some(Modal::Help);
+                    }
+                    Key::Char('r') | Key::Char('R') => {
+                        self.state.reset_history();
+                        self.set_toast("Reset session peak counters", false);
+                        self.modal = Some(Modal::Help);
+                    }
+                    Key::Char('m') | Key::Char('M') => {
+                        let selected = self
+                            .state
+                            .saved_groups
+                            .iter()
+                            .position(|g| g.state == "running")
+                            .unwrap_or(0);
+                        self.modal = Some(Modal::Models { selected });
+                    }
+                    Key::Char('v') | Key::Char('V') => {
+                        self.modal = Some(Modal::Services {
+                            node_tab: 0,
+                            selected: 0,
+                        });
+                    }
+                    Key::Char('b') | Key::Char('B') => {
+                        self.modal = Some(Modal::Benchmark { scroll: 0 });
+                    }
+                    _ => self.modal = Some(Modal::Help),
+                }
+                true
+            }
             Some(Modal::Confirm {
                 action,
                 title,
@@ -1137,6 +1185,10 @@ impl UiLoop {
                     self.modal = Some(Modal::Benchmark { scroll: 0 });
                     true
                 }
+                Key::Char('h') | Key::Char('H') | Key::Char('?') => {
+                    self.modal = Some(Modal::Help);
+                    true
+                }
                 Key::Char('x') | Key::Char('X') => {
                     if self
                         .state
@@ -1221,6 +1273,7 @@ mod tests {
             None,
             Some(Modal::Models { selected: 2 }),
             Some(Modal::Benchmark { scroll: 0 }),
+            Some(Modal::Help),
             Some(Modal::Confirm {
                 action: ConfirmAction::Switch {
                     to: "mimo26f".into(),

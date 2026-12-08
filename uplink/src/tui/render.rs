@@ -2403,6 +2403,159 @@ fn render_modal(ctx: &RenderCtx<'_>, modal: &Modal, cols: usize, rows: usize) ->
                 t.track_bg,
             )
         }
+        Modal::Help => {
+            let w = cols.saturating_sub(6).clamp(64, 114);
+            let inner = w.saturating_sub(4);
+            let mut body = Vec::new();
+
+            let left_rows: [(&str, &str); 10] = [
+                ("m", "Models & saved groups launcher / switcher"),
+                ("v", "Aux services (←/→ node tab, ↑/↓ service, l logs)"),
+                ("b", "Astrolabe benchmarks (1–0, s/t SPEED-Bench)"),
+                ("l", "Live logs for featured serving group"),
+                ("s", "Stop featured group ([d] graceful drain in confirm)"),
+                ("x", "Cancel running cluster op or benchmark"),
+                ("Tab", "Cycle featured group when 2+ models serve (or [ / ])"),
+                ("Space", "Pause / resume live telemetry updates"),
+                ("r", "Reset session peak tok/s counters"),
+                ("q", "Quit chaldea top (or Ctrl-C)"),
+            ];
+
+            let theme_val = format!("theme: {} (press [t] now to cycle)", t.name);
+            let caps_val = format!("pill endcaps: {} (press [c] now to toggle)", ctx.caps.name());
+            let right_rows: [(&str, String); 10] = [
+                ("t", theme_val),
+                ("c", caps_val),
+                ("", String::new()),
+                ("CLI", "── Day-2 Settings & Operations ──".to_owned()),
+                ("config", "chaldea config (TUI menu: ntfy, paths, SSH, topo)".to_owned()),
+                ("doctor", "chaldea doctor (Orbit, RDMA, TLS, SSH preflight)".to_owned()),
+                ("svc", "chaldea service list|add|rm (GPU microservices)".to_owned()),
+                ("key", "chaldea key new|reset|list|revoke (API keys)".to_owned()),
+                ("status", "chaldea uplink status|stop (daemon health)".to_owned()),
+                ("remove", "chaldea uninstall (prompts to keep/purge config)".to_owned()),
+            ];
+
+            if inner >= 94 {
+                let sep_w = 3usize;
+                let lw = (inner - sep_w) / 2;
+                let rw = inner - sep_w - lw;
+                let sep = format!(" {}│{} ", fg(t.border), RESET);
+
+                body.push(format!(
+                    "{}{sep}{}",
+                    pad_ansi(&format!("{}{}COCKPIT KEYBINDINGS{}", fg(t.aqua), BOLD, RESET), lw),
+                    pad_ansi(
+                        &format!("{}{}DISPLAY SETTINGS & CLI{}", fg(t.violet), BOLD, RESET),
+                        rw
+                    ),
+                ));
+                body.push(format!(
+                    "{}{}─┼─{}{}",
+                    fg(t.border),
+                    "─".repeat(lw),
+                    "─".repeat(rw),
+                    RESET
+                ));
+
+                for i in 0..left_rows.len() {
+                    let (lk, ld) = left_rows[i];
+                    let lcell = format!(
+                        "{}[{:<5}]{} {}{}{}",
+                        fg(t.aqua),
+                        lk,
+                        RESET,
+                        fg(t.subtext),
+                        clip_plain(ld, lw.saturating_sub(8)),
+                        RESET
+                    );
+                    let (rk, rd) = &right_rows[i];
+                    let rcell = if rk.is_empty() {
+                        String::new()
+                    } else if *rk == "CLI" {
+                        format!("{}{}{}{}", fg(t.amber), BOLD, clip_plain(rd, rw), RESET)
+                    } else if matches!(*rk, "t" | "c") {
+                        format!(
+                            "{}[{rk}]{} {}{}{}",
+                            fg(t.violet),
+                            RESET,
+                            fg(t.text),
+                            clip_plain(rd, rw.saturating_sub(4)),
+                            RESET
+                        )
+                    } else {
+                        format!(
+                            "{}{:<6}{} {}{}{}",
+                            fg(t.muted),
+                            rk,
+                            RESET,
+                            fg(t.subtext),
+                            clip_plain(rd, rw.saturating_sub(7)),
+                            RESET
+                        )
+                    };
+                    body.push(format!(
+                        "{}{sep}{}",
+                        pad_ansi(&lcell, lw),
+                        pad_ansi(&rcell, rw)
+                    ));
+                }
+            } else {
+                body.push(format!("{}{}COCKPIT KEYBINDINGS{}", fg(t.aqua), BOLD, RESET));
+                for (lk, ld) in left_rows {
+                    body.push(format!(
+                        "{}[{:<5}]{} {}{}{}",
+                        fg(t.aqua),
+                        lk,
+                        RESET,
+                        fg(t.subtext),
+                        clip_plain(ld, inner.saturating_sub(8)),
+                        RESET
+                    ));
+                }
+                body.push(String::new());
+                body.push(format!("{}{}DISPLAY & CLI{}", fg(t.violet), BOLD, RESET));
+                body.push(format!(
+                    "{}[t]{} {}{}  {}[c]{} {}{}",
+                    fg(t.violet),
+                    fg(t.text),
+                    t.name,
+                    RESET,
+                    fg(t.violet),
+                    fg(t.text),
+                    ctx.caps.name(),
+                    RESET
+                ));
+                body.push(format!(
+                    "{}CLI: chaldea config · doctor · service · key · uplink status{}",
+                    fg(t.muted),
+                    RESET
+                ));
+            }
+
+            body.push(String::new());
+            body.push(format!(
+                "{}[t]{} cycle theme   {}[c]{} toggle caps   {}[m/v/b]{} jump to panel   {}[Esc/h]{} close{}",
+                fg(t.violet),
+                fg(t.muted),
+                fg(t.violet),
+                fg(t.muted),
+                fg(t.aqua),
+                fg(t.muted),
+                fg(t.aqua),
+                fg(t.muted),
+                RESET
+            ));
+
+            draw_modal_card(
+                &format!(" {}{}✦ CHALDEA HELP & SETTINGS{} ", fg(t.aqua), BOLD, RESET),
+                &format!(" {} ", t.name),
+                &body,
+                w,
+                t.aqua,
+                t.pill_bg,
+            )
+        }
         Modal::Confirm {
             title,
             message,
@@ -2578,6 +2731,7 @@ fn render_footer(ctx: &RenderCtx<'_>, cols: usize) -> String {
         ("m", "models".to_owned()),
         ("l", "logs".to_owned()),
         ("b", "bench".to_owned()),
+        ("h", "help".to_owned()),
         ("Space", "pause".to_owned()),
         ("t", format!("theme:{}", t.name)),
         ("r", "reset".to_owned()),
