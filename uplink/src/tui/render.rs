@@ -124,14 +124,53 @@ pub fn render_frame(ctx: &RenderCtx<'_>, cols: usize, rows: usize) -> String {
     let remaining = rows.saturating_sub(lines.len() + 2).max(6);
     lines.extend(render_flare_panel(ctx, cols, remaining));
 
+    // When Logs are open and there is vertical room below the Flare engine card, inlay the
+    // logs pane directly on the bottom-left (leaving all Spark GPU cards visible above and
+    // avoiding a huge mostly-empty centered popup).
+    let mut modal_docked = false;
+    if let Some(Modal::Logs {
+        group,
+        launch,
+        lines: log_lines,
+        scroll,
+        follow,
+        ended,
+        ..
+    }) = ctx.modal
+    {
+        let dock_avail = rows.saturating_sub(1).saturating_sub(lines.len());
+        if dock_avail >= 6 {
+            let left_w = if cols >= 112 {
+                ((cols - 2) / 2).max(78).min(cols)
+            } else {
+                cols
+            };
+            lines.extend(render_logs_card(
+                ctx,
+                group,
+                launch.as_deref(),
+                log_lines,
+                *scroll,
+                *follow,
+                *ended,
+                left_w,
+                dock_avail,
+                true,
+            ));
+            modal_docked = true;
+        }
+    }
+
     while lines.len() < rows.saturating_sub(1) {
         lines.push(String::new());
     }
     lines.truncate(rows.saturating_sub(1));
     lines.push(render_footer(ctx, cols));
 
-    // Floating modal overlay (models, confirm, logs).
-    if let Some(modal) = ctx.modal {
+    // Floating modal overlay (models, services, benchmark, help, confirm, or fallback logs).
+    if let Some(modal) = ctx.modal
+        && !modal_docked
+    {
         let overlay = render_modal(ctx, modal, cols, rows);
         overlay_centered(&mut lines, &overlay, cols);
     }
@@ -2618,65 +2657,92 @@ fn render_modal(ctx: &RenderCtx<'_>, modal: &Modal, cols: usize, rows: usize) ->
             ended,
             ..
         } => {
-            let w = cols.saturating_sub(4).max(56);
+            let w = (cols * 3 / 4).clamp(72, 110).min(cols.saturating_sub(4).max(56));
             let h = rows.saturating_sub(6).clamp(8, 28);
-            let inner = w.saturating_sub(4);
-            let visible_rows = h.saturating_sub(2);
-            let max_scroll = lines.len().saturating_sub(visible_rows);
-            let offset = if *follow {
-                max_scroll
-            } else {
-                (*scroll).min(max_scroll)
-            };
-            let mut body = Vec::with_capacity(visible_rows + 2);
-            if lines.is_empty() {
-                body.push(format!("{}Waiting for log lines…{}", fg(t.muted), RESET));
-            } else {
-                for ln in lines.iter().skip(offset).take(visible_rows) {
-                    let col = if ln.contains("FAILED") || ln.contains("Error:") {
-                        t.crimson
-                    } else if ln.contains("[    OK    ]") {
-                        t.ok
-                    } else if ln.starts_with("$ ") {
-                        t.aqua
-                    } else {
-                        t.subtext
-                    };
-                    body.push(format!("{}{}{}", fg(col), clip_plain(ln, inner), RESET));
-                }
-            }
-            while body.len() < visible_rows {
-                body.push(String::new());
-            }
-            let status_s = if *ended {
-                "ended"
-            } else if *follow {
-                "following"
-            } else {
-                "paused"
-            };
-            body.push(format!(
-                "{}[↑/↓/PgUp/PgDn]{} scroll  {}[f]{} follow ({status_s})  {}[Esc]{} close",
-                fg(t.aqua),
-                fg(t.muted),
-                fg(t.aqua),
-                fg(t.muted),
-                fg(t.aqua),
-                fg(t.muted),
-            ));
-            let rtag = launch
-                .as_deref()
-                .map(|l| format!(" {}{l}{} ", fg(t.muted), RESET))
-                .unwrap_or_default();
-            draw_modal_card(
-                &format!(" {}{}✦ LOGS: {group}{} ", fg(t.aqua), BOLD, RESET),
-                &rtag,
-                &body,
+            render_logs_card(
+                ctx,
+                group,
+                launch.as_deref(),
+                lines,
+                *scroll,
+                *follow,
+                *ended,
                 w,
-                t.aqua,
-                t.track_bg,
+                h,
+                false,
             )
         }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_logs_card(
+    ctx: &RenderCtx<'_>,
+    group: &str,
+    launch: Option<&str>,
+    lines: &[String],
+    scroll: usize,
+    follow: bool,
+    ended: bool,
+    w: usize,
+    total_rows: usize,
+    inlaid: bool,
+) -> Vec<String> {
+    let t = ctx.theme;
+    let inner = w.saturating_sub(4);
+    let visible_rows = total_rows.saturating_sub(3).max(3);
+    let max_scroll = lines.len().saturating_sub(visible_rows);
+    let offset = if follow {
+        max_scroll
+    } else {
+        scroll.min(max_scroll)
+    };
+    let mut body = Vec::with_capacity(visible_rows + 1);
+    if lines.is_empty() {
+        body.push(format!("{}Waiting for log lines…{}", fg(t.muted), RESET));
+    } else {
+        for ln in lines.iter().skip(offset).take(visible_rows) {
+            let col = if ln.contains("FAILED") || ln.contains("Error:") {
+                t.crimson
+            } else if ln.contains("[    OK    ]") {
+                t.ok
+            } else if ln.starts_with("$ ") {
+                t.aqua
+            } else {
+                t.subtext
+            };
+            body.push(format!("{}{}{}", fg(col), clip_plain(ln, inner), RESET));
+        }
+    }
+    while body.len() < visible_rows {
+        body.push(String::new());
+    }
+    let status_s = if ended {
+        "ended"
+    } else if follow {
+        "following"
+    } else {
+        "paused"
+    };
+    body.push(format!(
+        "{}[↑/↓/PgUp/PgDn]{} scroll  {}[f]{} follow ({status_s})  {}[Esc/l]{} close",
+        fg(t.aqua),
+        fg(t.muted),
+        fg(t.aqua),
+        fg(t.muted),
+        fg(t.aqua),
+        fg(t.muted),
+    ));
+    let title = format!(" {}{}✦ LOGS: {group}{} ", fg(t.aqua), BOLD, RESET);
+    let max_launch = w.saturating_sub(visible_len(&title) + 6);
+    let rtag = launch
+        .filter(|_| max_launch >= 8)
+        .map(|l| format!(" {}{}{} ", fg(t.muted), clip_plain(l, max_launch), RESET))
+        .unwrap_or_default();
+    if inlaid {
+        draw_card(&title, &rtag, &body, w, t.aqua)
+    } else {
+        draw_modal_card(&title, &rtag, &body, w, t.aqua, t.track_bg)
     }
 }
 
