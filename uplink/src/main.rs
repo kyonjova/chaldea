@@ -93,12 +93,12 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
-    /// Stop Uplink, remove its systemd user unit and runtime state (optionally purging config).
+    /// Stop Uplink, remove its systemd user unit and runtime state (prompts to purge config).
     Uninstall {
-        /// Also remove `<config-dir>` (`uplink.toml`, `keys.toml`, `tls/`).
+        /// Also remove `<config-dir>` (`uplink.toml`, `keys.toml`, `tls/`) without prompting (for `--yes` scripts).
         #[arg(long)]
         purge_config: bool,
-        /// Skip interactive confirmation prompt.
+        /// Skip interactive prompts.
         #[arg(long, short = 'y')]
         yes: bool,
     },
