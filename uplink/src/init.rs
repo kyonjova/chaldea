@@ -2221,18 +2221,29 @@ pub fn run_uninstall(
     if state_dir.exists() {
         println!("  Will remove state directory: {}", state_dir.display());
     }
-    if opts.purge_config && config_dir.exists() {
-        println!(
-            "  Will PURGE config directory: {} (uplink.toml, keys.toml, tls/)",
-            config_dir.display()
-        );
-    } else if config_dir.exists() {
-        println!(
-            "  Will KEEP config directory:  {} (pass --purge-config to delete)",
-            config_dir.display()
-        );
-    }
     println!("  Will NOT touch ~/.config/flare/orbit.toml, models directories, or containers.");
+
+    let mut purge_config = opts.purge_config;
+    if config_dir.exists() {
+        if interactive && !purge_config {
+            println!();
+            purge_config = prompt_yes_no(
+                &format!(
+                    "Also purge config directory {} (uplink.toml, keys.toml, tls/)?",
+                    config_dir.display()
+                ),
+                false,
+            )?;
+        }
+        if purge_config {
+            println!(
+                "  Will PURGE config directory: {} (uplink.toml, keys.toml, tls/)",
+                config_dir.display()
+            );
+        } else {
+            println!("  Will KEEP config directory:  {}", config_dir.display());
+        }
+    }
 
     if interactive && !prompt_yes_no("Proceed with uninstall?", false)? {
         println!("Aborted.");
@@ -2265,7 +2276,7 @@ pub fn run_uninstall(
         println!("Removed state directory {}", state_dir.display());
     }
 
-    if opts.purge_config && config_dir.exists() {
+    if purge_config && config_dir.exists() {
         fs::remove_dir_all(config_dir)?;
         println!("Purged config directory {}", config_dir.display());
     }
