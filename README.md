@@ -10,7 +10,7 @@ published FLARE cores; and keep the fleet updated safely.
   2-worker Tokio runtime so unified memory stays free for KV cache) +
   **`chaldea top`** Corona-inspired terminal cockpit (4-Spark ultra-compact
   layout, `[v]` multi-node services modal, `[d]` graceful drain, `!RDMA DOWN`
-  and `OOM (137)` alerts). **Feature-complete (82 tests).**
+  and `OOM (137)` alerts). **Feature-complete (83 tests).**
 - **`aurora/`** — Web dashboard (SvelteKit + Tailwind + uPlot) backed by
   Uplink's HTTP & SSE API. **Planned next.**
 
@@ -71,8 +71,7 @@ chaldea doctor
 # 4. Start Uplink (or enable the systemd user service installed by `chaldea init`)
 chaldea uplink --detach
 
-# 5. Open the interactive terminal cockpit
-export CHALDEA_API_KEY="chu_..."
+# 5. Open the interactive terminal cockpit (auto-uses ~/.config/chaldea/top.key + tls/ca.pem)
 chaldea top
 ```
 
