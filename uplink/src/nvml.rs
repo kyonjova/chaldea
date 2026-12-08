@@ -341,12 +341,161 @@ impl Drop for NvmlReader {
     }
 }
 
-fn proc_comm(pid: u32) -> String {
-    fs::read_to_string(format!("/proc/{pid}/comm"))
-        .ok()
-        .map(|s| s.trim().to_string())
+fn is_generic_proc_wrapper(name: &str) -> bool {
+    let lower = name.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return true;
+    }
+    if matches!(
+        lower.as_str(),
+        "python"
+            | "python3"
+            | "pt_main_thread"
+            | "mainthread"
+            | "bash"
+            | "sh"
+            | "zsh"
+            | "env"
+            | "uv"
+            | "torchrun"
+    ) {
+        return true;
+    }
+    if let Some(rest) = lower.strip_prefix("python3.") {
+        return rest.chars().all(|c| c.is_ascii_digit() || c == '.');
+    }
+    false
+}
+
+fn is_generic_script_name(stem: &str) -> bool {
+    matches!(
+        stem.to_ascii_lowercase().as_str(),
+        "main" | "app" | "run" | "server" | "worker" | "cli" | "__main__" | "launch" | "start"
+    )
+}
+
+fn extract_workload_from_argv(argv: &[&str]) -> Option<String> {
+    if argv.is_empty() {
+        return None;
+    }
+    // Skip argv[0] if it's a generic interpreter/wrapper (e.g. `/.../bin/python3`).
+    let first_base = std::path::Path::new(argv[0])
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or(argv[0]);
+    if !is_generic_proc_wrapper(first_base) && !first_base.starts_with('-') {
+        let stem = first_base.strip_suffix(".py").unwrap_or(first_base);
+        if !stem.is_empty() {
+            return Some(stem.to_owned());
+        }
+    }
+
+    let mut i = 1usize;
+    while i < argv.len() {
+        let arg = argv[i].trim();
+        if arg.is_empty() {
+            i += 1;
+            continue;
+        }
+        if arg == "-m" {
+            if let Some(module) = argv.get(i + 1).map(|s| s.trim()).filter(|s| !s.is_empty()) {
+                let top = module.split('.').next().unwrap_or(module);
+                if !matches!(
+                    top.to_ascii_lowercase().as_str(),
+                    "torch" | "multiprocessing" | "runpy" | "accelerate"
+                ) && !is_generic_proc_wrapper(top)
+                {
+                    return Some(top.to_owned());
+                }
+                i += 2;
+                continue;
+            }
+            break;
+        }
+        if arg == "-c" {
+            // Inline snippet (e.g. `from multiprocessing.spawn ...` or `import ignition...`):
+            // check for recognizable module names, otherwise stop scanning.
+            if let Some(code) = argv.get(i + 1) {
+                for known in ["ignition", "vllm", "sglang", "comfy", "flare"] {
+                    if code.to_ascii_lowercase().contains(known) {
+                        return Some(known.to_owned());
+                    }
+                }
+            }
+            return None;
+        }
+        if arg.starts_with('-') {
+            // Skip interpreter flags (e.g. `-u`, `-O`, `-W`, `-X`).
+            if matches!(arg, "-W" | "-X") {
+                i += 2;
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+        let path = std::path::Path::new(arg);
+        let base = path.file_name().and_then(|s| s.to_str()).unwrap_or(arg);
+        let stem = base.strip_suffix(".py").unwrap_or(base);
+        if is_generic_script_name(stem)
+            && let Some(parent) = path
+                .parent()
+                .and_then(|p| p.file_name())
+                .and_then(|s| s.to_str())
+            && !parent.is_empty()
+            && !matches!(parent, "bin" | "src" | "scripts" | "app" | "local" | "usr")
+        {
+            return Some(parent.to_owned());
+        }
+        if !stem.is_empty() && !is_generic_proc_wrapper(stem) {
+            return Some(stem.to_owned());
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Resolve a human-friendly GPU workload name from `/proc/<pid>/comm`, `/proc/<pid>/cmdline`
+/// argv tokens, and a fallback executable name (such as `nvidia-smi`'s `process_name`).
+/// Avoids displaying generic `python` / `pt_main_thread` when the actual script or module
+/// (e.g. `ignition`, `ComfyUI`, `vllm`, `flare`) is identifiable.
+pub fn resolve_proc_name(fallback: &str, comm: Option<&str>, argv: &[&str]) -> String {
+    if let Some(c) = comm.map(str::trim).filter(|s| !s.is_empty())
+        && !is_generic_proc_wrapper(c)
+    {
+        return c.to_owned();
+    }
+    if let Some(workload) = extract_workload_from_argv(argv) {
+        return workload;
+    }
+    if let Some(c) = comm.map(str::trim).filter(|s| !s.is_empty()) {
+        return c.to_owned();
+    }
+    std::path::Path::new(fallback.trim())
+        .file_name()
+        .and_then(|s| s.to_str())
         .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| format!("pid:{pid}"))
+        .unwrap_or(fallback.trim())
+        .to_owned()
+}
+
+fn proc_comm(pid: u32) -> String {
+    let comm = fs::read_to_string(format!("/proc/{pid}/comm"))
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty());
+    let cmdline_raw = fs::read(format!("/proc/{pid}/cmdline")).ok();
+    let argv_owned: Vec<String> = cmdline_raw
+        .map(|bytes| {
+            bytes
+                .split(|&b| b == 0)
+                .filter(|s| !s.is_empty())
+                .map(|s| String::from_utf8_lossy(s).into_owned())
+                .collect()
+        })
+        .unwrap_or_default();
+    let argv_refs: Vec<&str> = argv_owned.iter().map(String::as_str).collect();
+    let fallback = format!("pid:{pid}");
+    resolve_proc_name(&fallback, comm.as_deref(), &argv_refs)
 }
 
 /// Condense verbose NVIDIA product strings into a 4-6 character callsign.
@@ -440,5 +589,41 @@ mod tests {
         assert_eq!(short_gpu_name("NVIDIA H100 80GB HBM3", 0), "H100");
         assert_eq!(short_gpu_name("NVIDIA GeForce RTX 4090", 0), "4090");
         assert_eq!(short_gpu_name("NVIDIA GeForce RTX 3090 Ti", 0), "3090Ti");
+    }
+
+    #[test]
+    fn resolves_friendly_gpu_process_names_from_comm_and_cmdline() {
+        assert_eq!(
+            resolve_proc_name("/usr/bin/python", Some("ignition"), &["/usr/bin/python"]),
+            "ignition"
+        );
+        assert_eq!(
+            resolve_proc_name(
+                "/opt/venv/bin/python",
+                Some("python3.13"),
+                &["/opt/venv/bin/python", "-u", "-m", "ignition.worker", "--rank", "2"]
+            ),
+            "ignition"
+        );
+        assert_eq!(
+            resolve_proc_name(
+                "/opt/venv/bin/python",
+                Some("pt_main_thread"),
+                &["/opt/venv/bin/python", "/srv/ComfyUI/main.py", "--port", "7676"]
+            ),
+            "ComfyUI"
+        );
+        assert_eq!(
+            resolve_proc_name(
+                "/opt/venv/bin/python",
+                Some("python"),
+                &["/opt/venv/bin/python", "-m", "vllm.entrypoints.openai.api_server"]
+            ),
+            "vllm"
+        );
+        assert_eq!(
+            resolve_proc_name("/usr/local/bin/flare", None, &[]),
+            "flare"
+        );
     }
 }

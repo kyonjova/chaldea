@@ -54,7 +54,14 @@ echo '---GPU---'; \
 nvidia-smi --query-gpu=index,uuid,power.draw,power.limit,clocks.max.sm,clocks.current.memory,clocks.max.memory,pstate,fan.speed,clocks_event_reasons.active --format=csv,noheader,nounits 2>/dev/null \
 || nvidia-smi --query-gpu=index,uuid,power.draw,power.limit,clocks.max.sm,clocks.current.memory,clocks.max.memory,pstate,fan.speed,clocks_throttle_reasons.active --format=csv,noheader,nounits 2>/dev/null || true; \
 echo '---PROC---'; \
-nvidia-smi --query-compute-apps=gpu_uuid,pid,process_name,used_memory --format=csv,noheader,nounits 2>/dev/null || true; \
+P=$(nvidia-smi --query-compute-apps=gpu_uuid,pid,process_name,used_memory --format=csv,noheader,nounits 2>/dev/null || true); \
+[ -n \"$P\" ] && printf '%s\\n' \"$P\"; \
+echo '---PROCMETA---'; \
+for pid in $(printf '%s\\n' \"$P\" | awk -F',' '{gsub(/ /,\"\",$2); if($2~/^[0-9]+$/) print $2}' | sort -u); do \
+  c=$(cat \"/proc/$pid/comm\" 2>/dev/null || true); \
+  a=$(tr '\\0' '\\037' < \"/proc/$pid/cmdline\" 2>/dev/null | head -c 512 || true); \
+  printf '%s|%s|%s\\n' \"$pid\" \"$c\" \"$a\"; \
+done; \
 echo '---NET---'; \
 cat /proc/net/dev 2>/dev/null || true; \
 echo '---RDMA---'; \
@@ -228,6 +235,8 @@ pub fn parse_remote_probe(
     let mut cpu_io_w = 0.0f32;
     let mut saw_cpu_io = false;
     let mut gpus: Vec<(String, NvmlGpuExtra)> = Vec::new();
+    let mut proc_meta: std::collections::BTreeMap<u32, (String, Vec<String>)> =
+        std::collections::BTreeMap::new();
     let mut net_rx_bytes = 0u64;
     let mut net_tx_bytes = 0u64;
     let mut rdma_rx_bytes = 0u64;
@@ -390,6 +399,21 @@ pub fn parse_remote_probe(
                     });
                 }
             }
+            "---PROCMETA---" => {
+                let mut parts = line.splitn(3, '|');
+                let Some(pid) = parts.next().and_then(|s| s.trim().parse::<u32>().ok()) else {
+                    continue;
+                };
+                let comm = parts.next().unwrap_or("").trim().to_owned();
+                let cmdline = parts.next().unwrap_or("");
+                let argv: Vec<String> = cmdline
+                    .split('\x1f')
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+                    .collect();
+                proc_meta.insert(pid, (comm, argv));
+            }
             "---NET---" => {
                 if let Some((iface, rest)) = line.split_once(':')
                     && is_physical_net_iface(iface)
@@ -450,6 +474,16 @@ pub fn parse_remote_probe(
     }
 
     for (_, extra) in &mut gpus {
+        for proc in &mut extra.procs {
+            if let Some((comm, argv)) = proc_meta.get(&proc.pid) {
+                let argv_refs: Vec<&str> = argv.iter().map(String::as_str).collect();
+                proc.name = crate::nvml::resolve_proc_name(
+                    &proc.name,
+                    (!comm.is_empty()).then_some(comm.as_str()),
+                    &argv_refs,
+                );
+            }
+        }
         extra.procs.sort_by_key(|p| std::cmp::Reverse(p.used_bytes));
     }
 
@@ -795,6 +829,9 @@ power_meter||38500000|Grace Socket Power
 0, GPU-7d63b1d9, 89.4, 140.0, 2415, 4266, 4266, P0, [N/A], 0x0000000000000004
 ---PROC---
 GPU-7d63b1d9, 4201, /home/operator/.local/bin/flare, 102400
+GPU-7d63b1d9, 4202, /home/operator/.venv/bin/python, 86400
+---PROCMETA---
+4202|pt_main_thread|/home/operator/.venv/bin/python\x1f-u\x1f-m\x1fignition.worker\x1f--rank\x1f1
 ---NET---
   enp1s0f0: 5000000 10 0 0 0 0 0 0 9000000 10 0 0 0 0 0 0
 ---RDMA---
@@ -846,8 +883,17 @@ rocep1s0f1:1|1: DOWN|0 Gb/sec
         assert_eq!(gpus[0].sm_max_mhz, Some(2415));
         assert_eq!(gpus[0].pstate.as_deref(), Some("P0"));
         assert_eq!(gpus[0].throttle, vec!["PWR-CAP"]);
-        assert_eq!(gpus[0].procs.len(), 1);
+        assert_eq!(gpus[0].procs.len(), 2);
         assert_eq!(gpus[0].procs[0].name, "flare");
         assert_eq!(gpus[0].procs[0].used_bytes, 102400 * 1024 * 1024);
+        assert_eq!(gpus[0].procs[1].name, "ignition");
+        assert_eq!(gpus[0].procs[1].used_bytes, 86400 * 1024 * 1024);
+
+        // Verify the remote SSH probe command itself has valid POSIX/bash syntax.
+        let st = std::process::Command::new("bash")
+            .args(["-n", "-c", REMOTE_PROBE_CMD])
+            .status()
+            .unwrap();
+        assert!(st.success(), "REMOTE_PROBE_CMD failed bash -n syntax check");
     }
 }
