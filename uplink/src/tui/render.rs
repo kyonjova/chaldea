@@ -790,7 +790,16 @@ fn render_node_card(
 
     let mut body = Vec::new();
 
-    // 1. GPU compute utilization (SM%)
+    // 1. GPU compute utilization (SM%), clock, and GPU temperature
+    let temp_str = g.temperature.map(|tc| {
+        let col = temp_color(t, tc as f32);
+        let hot = if tc >= 83 {
+            format!("{}{}!{}", fg(t.crimson), BOLD, RESET)
+        } else {
+            String::new()
+        };
+        format!("{}{}{tc}°C{}{}", fg(col), BOLD, RESET, hot)
+    });
     let sm_bar = render_gauge(t, util_f, bar_w, shimmer);
     let sm_col = sample_gradient(&t.usage, util_f);
     let sm_clk = match (g.clock_mhz, g.sm_max_mhz) {
@@ -798,8 +807,8 @@ fn render_node_card(
         (Some(c), None) => format!("{c} MHz"),
         _ => String::new(),
     };
-    body.push(format!(
-        "{}{}GPU {} {} {}{}{:>3.0}%{}  {}{}{}",
+    let mut gpu_row = format!(
+        "{}{}GPU {} {} {}{}{:>3.0}%{}",
         fg(t.subtext),
         BOLD,
         RESET,
@@ -808,10 +817,14 @@ fn render_node_card(
         BOLD,
         util,
         RESET,
-        fg(t.muted),
-        sm_clk,
-        RESET
-    ));
+    );
+    if !sm_clk.is_empty() {
+        gpu_row.push_str(&format!("  {}{sm_clk}{}", fg(t.muted), RESET));
+    }
+    if let Some(ts) = &temp_str {
+        gpu_row.push_str(&format!("  {ts}"));
+    }
+    body.push(gpu_row);
 
     // 2. Per-node CPU utilization on unified-memory GB10 (where NVML memory-BW is unsupported / 0%),
     //    otherwise VRAM memory bandwidth utilization on discrete GPUs.
@@ -911,16 +924,7 @@ fn render_node_card(
         ));
     }
 
-    // 4. Thermal / Power + Disk free
-    let temp_str = g.temperature.map(|tc| {
-        let col = temp_color(t, tc as f32);
-        let hot = if tc >= 83 {
-            format!("{}{}!{}", fg(t.crimson), BOLD, RESET)
-        } else {
-            String::new()
-        };
-        format!("{}{}{tc}°C{}{}", fg(col), BOLD, RESET, hot)
-    });
+    // 4. Power + Disk free (GPU temperature is shown on the GPU row above)
     if let Some(pwr) = g.power_w {
         let pwr_lim = g.power_limit_w.unwrap_or(0.0);
         // GB10 NVML reports N/A for power_limit_w; scale the visual bar against an 85 W nominal
@@ -953,9 +957,6 @@ fn render_node_card(
             lim_str,
             RESET
         );
-        if let Some(ts) = temp_str {
-            row.push_str(&format!("  {ts}"));
-        }
         let mut extras = Vec::new();
         if let Some(fan) = g.fan_pct {
             extras.push(format!("fan {fan}%"));
