@@ -508,7 +508,7 @@ fn render_spark_update_sudoers(user: &str) -> Result<String, Failure> {
     }
     Ok(format!(
         "# Installed by chaldea init (mode 0440).\n\
-         {user} ALL=(root) NOPASSWD: /usr/local/bin/chaldea-spark-update upgrade, /usr/local/bin/chaldea-spark-update reboot\n"
+         {user} ALL=(root) NOPASSWD: /usr/local/bin/chaldea-spark-update check, /usr/local/bin/chaldea-spark-update upgrade, /usr/local/bin/chaldea-spark-update reboot\n"
     ))
 }
 

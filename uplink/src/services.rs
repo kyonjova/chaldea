@@ -155,9 +155,11 @@ pub fn validate_service_config(
             "invalid service id '{id}' (use 1-64 lowercase letters, digits, '-' or '_')"
         ));
     }
-    if !cfg.url.starts_with("http://") || parse_http_url(&cfg.url).is_none() {
+    if !(cfg.url.starts_with("http://") || cfg.url.starts_with("https://"))
+        || parse_http_url(&cfg.url).is_none()
+    {
         return Err(format!(
-            "invalid service url '{}' (must be a valid http://host[:port] URL)",
+            "invalid service url '{}' (must be a valid http:// or https:// URL)",
             cfg.url
         ));
     }
@@ -642,6 +644,69 @@ async fn http_get_raw(
     .map_err(|_| "probe timed out".to_owned())?
 }
 
+async fn https_get_via_curl(
+    host: &str,
+    port: u16,
+    path: &str,
+) -> Result<(u16, String, u64), String> {
+    let started = Instant::now();
+    let host_hdr = crate::prom::format_host_header(host, port);
+    let url = format!("https://{host_hdr}{path}");
+    let out = tokio::time::timeout(
+        PROBE_TIMEOUT,
+        Command::new("curl")
+            .args([
+                "-skS",
+                "--max-time",
+                "2",
+                "-H",
+                "Accept: application/json, */*",
+                "-w",
+                "\n%{http_code}",
+                "--",
+                &url,
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true)
+            .output(),
+    )
+    .await
+    .map_err(|_| "probe timed out".to_owned())?
+    .map_err(|e| format!("cannot run curl for https probe: {e}"))?;
+    if !out.status.success() {
+        let err = String::from_utf8_lossy(&out.stderr).trim().to_owned();
+        return Err(if err.is_empty() {
+            format!("https probe failed ({})", out.status)
+        } else {
+            err
+        });
+    }
+    let raw = String::from_utf8_lossy(&out.stdout);
+    let (body, code_str) = raw
+        .rsplit_once('\n')
+        .ok_or_else(|| "malformed curl status output".to_owned())?;
+    let code: u16 = code_str
+        .trim()
+        .parse()
+        .map_err(|_| format!("invalid HTTP status '{}'", code_str.trim()))?;
+    Ok((code, body.to_owned(), started.elapsed().as_millis() as u64))
+}
+
+async fn http_or_https_get(
+    use_https: bool,
+    host: &str,
+    port: u16,
+    path: &str,
+) -> Result<(u16, String, u64), String> {
+    if use_https {
+        https_get_via_curl(host, port, path).await
+    } else {
+        http_get_raw(host, port, path).await
+    }
+}
+
 fn pid_alive(path: &Path) -> bool {
     let Ok(text) = std::fs::read_to_string(path) else {
         return false;
@@ -682,6 +747,7 @@ pub async fn probe_once(
     let mut status = default_status(cfg, svc.source);
     status.checked_at = now_millis();
 
+    let use_https = cfg.url.starts_with("https://");
     let Some((raw_host, port)) = parse_http_url(&cfg.url) else {
         status.last_error = Some(format!("invalid url '{}'", cfg.url));
         return status;
@@ -694,7 +760,7 @@ pub async fn probe_once(
 
     match cfg.kind {
         ServiceKind::Comfy => {
-            match http_get_raw(&host, port, "/system_stats").await {
+            match http_or_https_get(use_https, &host, port, "/system_stats").await {
                 Ok((200, body, ms)) => {
                     status.state = "ready".into();
                     status.http_status = Some(200);
@@ -709,7 +775,8 @@ pub async fn probe_once(
                         status.vram_total = dev0["vram_total"].as_u64();
                         status.vram_free = dev0["vram_free"].as_u64();
                     }
-                    if let Ok((200, q_body, _)) = http_get_raw(&host, port, "/queue").await
+                    if let Ok((200, q_body, _)) =
+                        http_or_https_get(use_https, &host, port, "/queue").await
                         && let Ok(q) = serde_json::from_str::<Value>(&q_body)
                     {
                         status.running = q["queue_running"]
@@ -737,7 +804,7 @@ pub async fn probe_once(
         }
         ServiceKind::Http => {
             let primary = cfg.health_path.as_deref().unwrap_or("/health");
-            match http_get_raw(&host, port, primary).await {
+            match http_or_https_get(use_https, &host, port, primary).await {
                 Ok((code, body, ms)) if (200..300).contains(&code) => {
                     status.state = "ready".into();
                     status.http_status = Some(code);
@@ -746,7 +813,8 @@ pub async fn probe_once(
                     // If primary wasn't `/v1/models`, opportunistically check `/v1/models` when empty.
                     if status.models.is_empty()
                         && primary != "/v1/models"
-                        && let Ok((200, m_body, _)) = http_get_raw(&host, port, "/v1/models").await
+                        && let Ok((200, m_body, _)) =
+                            http_or_https_get(use_https, &host, port, "/v1/models").await
                     {
                         status.models = extract_models_from_json(&m_body);
                     }
@@ -754,7 +822,8 @@ pub async fn probe_once(
                 Ok((code, _, ms)) => {
                     // Fallback to `/v1/models` if default `/health` returned 404.
                     if cfg.health_path.is_none()
-                        && let Ok((200, m_body, ms2)) = http_get_raw(&host, port, "/v1/models").await
+                        && let Ok((200, m_body, ms2)) =
+                            http_or_https_get(use_https, &host, port, "/v1/models").await
                     {
                         status.state = "ready".into();
                         status.http_status = Some(200);
@@ -1061,6 +1130,16 @@ mod tests {
             ..ServiceConfig::default()
         };
         assert!(validate_service_config(&bad_docker, true).is_err());
+
+        // HTTPS monitor services are accepted cleanly.
+        let https_mon = ServiceConfig {
+            id: "uplink-tls".into(),
+            driver: ServiceDriver::Monitor,
+            url: "https://127.0.0.1:7575".into(),
+            health_path: Some("/api/health".into()),
+            ..ServiceConfig::default()
+        };
+        assert!(validate_service_config(&https_mon, false).is_ok());
     }
 
     #[tokio::test]
