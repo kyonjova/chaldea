@@ -124,12 +124,14 @@ Only one cluster control operation runs at a time (`409` with the active
   - Coding: `"tetris"` (one-shot HTML/Canvas/Web Audio Tetris benchmark)
   - Reasoning/consistency evals: `"hotel"` (`hotel-lights`, `lights`), `"estonia"` (`estonia-v2`), `"estonia-long"`, `"lavd"` (`lavd-test`, `ledger-lavd`), `"needle-checksum"` (`needle`, `checksum`)
   - Agentic tool calling: `"tool-eval"` (`tool-eval-bench`)
+  - Speculative decoding (Astrolabe v0.1.6+): `"speed-bench"` (`speedbench`, `speed-qual` — NVIDIA SPEED-Bench Qualitative 11-domain τ/MTP% suite) and `"speed-bench-throughput"` (`speed-tp`, `speedbench-throughput` — ISL 1K–100K × entropy × concurrency sweep)
 - `thinking`: `"auto64"` (default), `"uncap"`, or `"no-think"`
 - `agg_mode`: `"overlap"` or `"sustained"`
 - Eval overrides: `eval_runs` (`1..=1000`), `eval_concurrency` (`1..=256`), `eval_max_tokens` (`0..=262144`, `0` = unbounded)
 - Tool-eval overrides: `tool_eval_parallel` (`1..=64`), `tool_eval_hardmode` (`bool`), `tool_eval_max_turns` (`1..=200`), `tool_eval_timeout` (`30..=3600`), `tool_eval_temperature` (`0.0..=2.0`)
+- SPEED-Bench overrides: `speed_bench_per_category` (`0..=1000`, `0` = full split), `speed_bench_categories` (`string[]`), `speed_bench_isls` (`1k`/`2k`/`4k`/`8k`/`16k`/`32k`/`64k`/`100k`/`128k`), `speed_bench_entropies` (`low_entropy`, `mixed`, `high_entropy`), `speed_bench_concurrency` (`1..=256`), `speed_bench_max_tokens` (`64..=32768`), `speed_bench_skip_gated` (`bool`)
 
-Each completed run populates `parsed` (`smoke`, `prefill`, `decode`, `mixed`, `tetris`, `evals[]`, `tool_eval`, and human-readable `headline[]`) alongside the raw Astrolabe JSON `report` and `discord_card`.
+Each completed run populates `parsed` (`smoke`, `prefill`, `decode`, `mixed`, `tetris`, `evals[]`, `tool_eval`, `speed_bench`, and human-readable `headline[]`) alongside the raw Astrolabe JSON `report` and `discord_card`.
 
 ---
 

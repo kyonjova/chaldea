@@ -49,6 +49,33 @@ impl Drop for InlineRawTerm {
     }
 }
 
+fn term_cols() -> usize {
+    let mut ws = MaybeUninit::<libc::winsize>::zeroed();
+    if unsafe { libc::ioctl(libc::STDOUT_FILENO, libc::TIOCGWINSZ, ws.as_mut_ptr()) } == 0 {
+        let cols = unsafe { ws.assume_init() }.ws_col as usize;
+        if cols >= 20 {
+            return cols;
+        }
+    }
+    80
+}
+
+fn truncate_chars(s: &str, max_chars: usize) -> String {
+    if max_chars == 0 {
+        return String::new();
+    }
+    let count = s.chars().count();
+    if count <= max_chars {
+        return s.to_owned();
+    }
+    if max_chars == 1 {
+        return "…".to_owned();
+    }
+    let mut out: String = s.chars().take(max_chars - 1).collect();
+    out.push('…');
+    out
+}
+
 fn read_raw_bytes(buf: &mut [u8]) -> io::Result<usize> {
     let n = unsafe { libc::read(libc::STDIN_FILENO, buf.as_mut_ptr().cast(), buf.len()) };
     if n < 0 {
@@ -181,21 +208,52 @@ pub fn prompt_path(question: &str, default: &str) -> io::Result<String> {
         });
     }
 
-    let prompt_prefix = if default.is_empty() {
-        format!("{question} {DIM}(Tab completes){RESET}: ")
+    let mut stdout = io::stdout();
+    // Print the question + default once on its own line so narrow terminals never wrap-duplicate
+    // the prompt text when redrawing the editable input line below.
+    if default.is_empty() {
+        writeln!(stdout, "{question} {DIM}(Tab completes){RESET}")?;
     } else {
-        format!("{question} [{default}] {DIM}(Tab completes){RESET}: ")
-    };
+        writeln!(
+            stdout,
+            "{question} [{default}] {DIM}(Tab completes, Enter keeps default){RESET}"
+        )?;
+    }
+    stdout.flush()?;
 
     let _raw = InlineRawTerm::enter()?;
     let mut buf = String::new();
     let mut cursor = 0usize; // char index
-    let mut stdout = io::stdout();
 
     let redraw = |out: &mut io::Stdout, buf: &str, cursor: usize| -> io::Result<()> {
-        write!(out, "\r\x1b[2K{prompt_prefix}{buf}")?;
-        let total_chars = buf.chars().count();
-        let back = total_chars.saturating_sub(cursor);
+        let cols = term_cols();
+        // Reserve 4 cols for "  > " + 2 cols safety margin so the input row never wraps.
+        let avail = cols.saturating_sub(6).max(16);
+        let chars: Vec<char> = buf.chars().collect();
+        let total = chars.len();
+
+        let (visible, cursor_in_visible) = if total <= avail {
+            (buf.to_owned(), cursor)
+        } else {
+            // Horizontally scroll around the cursor with a leading '…' marker when scrolled.
+            let budget = avail.saturating_sub(1).max(1);
+            let start = if cursor < budget {
+                0
+            } else {
+                cursor.saturating_sub(budget)
+            };
+            let end = (start + budget).min(total);
+            let slice: String = chars[start..end].iter().collect();
+            if start > 0 {
+                (format!("…{slice}"), (cursor - start) + 1)
+            } else {
+                (slice, cursor)
+            }
+        };
+
+        write!(out, "\r\x1b[2K  {CYAN}>{RESET} {visible}")?;
+        let vis_chars = visible.chars().count();
+        let back = vis_chars.saturating_sub(cursor_in_visible);
         if back > 0 {
             write!(out, "\x1b[{back}D")?;
         }
@@ -352,7 +410,9 @@ pub fn prompt_checkboxes(title: &str, items: &[(String, String, bool)]) -> io::R
         }
         first_draw = false;
 
-        write!(stdout, "\r\x1b[2K{BOLD}{title}{RESET}\r\n")?;
+        let cols = term_cols();
+        let title_fit = truncate_chars(title, cols.saturating_sub(2));
+        write!(stdout, "\r\x1b[2K{BOLD}{title_fit}{RESET}\r\n")?;
         for (idx, (label, desc, _)) in items.iter().enumerate() {
             let is_cur = idx == cursor;
             let arrow = if is_cur { format!("{CYAN}▸{RESET}") } else { " ".to_owned() };
@@ -361,24 +421,31 @@ pub fn prompt_checkboxes(title: &str, items: &[(String, String, bool)]) -> io::R
             } else {
                 format!("{DIM}[ ]{RESET}")
             };
+            // Prefix "  ▸ [x] " is 8 display columns.
+            let max_label = cols.saturating_sub(10).max(8);
+            let label_fit = truncate_chars(label, max_label);
             let label_styled = if is_cur {
-                format!("{BOLD}{CYAN}{label}{RESET}")
+                format!("{BOLD}{CYAN}{label_fit}{RESET}")
             } else {
-                label.clone()
+                label_fit.clone()
             };
-            if desc.is_empty() {
+            let used = 8 + label_fit.chars().count();
+            let desc_budget = cols.saturating_sub(used + 4);
+            if desc.is_empty() || desc_budget < 4 {
                 write!(stdout, "\r\x1b[2K  {arrow} {box_str} {label_styled}\r\n")?;
             } else {
+                let desc_fit = truncate_chars(desc, desc_budget);
                 write!(
                     stdout,
-                    "\r\x1b[2K  {arrow} {box_str} {label_styled} {DIM}— {desc}{RESET}\r\n"
+                    "\r\x1b[2K  {arrow} {box_str} {label_styled} {DIM}— {desc_fit}{RESET}\r\n"
                 )?;
             }
         }
-        write!(
-            stdout,
-            "\r\x1b[2K  {DIM}[↑/↓] move  [Space] toggle  [a] all/none  [Enter] confirm{RESET}\r\n"
-        )?;
+        let hint_fit = truncate_chars(
+            "[↑/↓] move  [Space] toggle  [a] all/none  [Enter] confirm",
+            cols.saturating_sub(4),
+        );
+        write!(stdout, "\r\x1b[2K  {DIM}{hint_fit}{RESET}\r\n")?;
         stdout.flush()?;
 
         let mut buf = [0u8; 16];
@@ -442,7 +509,9 @@ pub fn prompt_select(
         }
         first_draw = false;
 
-        write!(stdout, "\r\x1b[2K{BOLD}{title}{RESET}\r\n")?;
+        let cols = term_cols();
+        let title_fit = truncate_chars(title, cols.saturating_sub(2));
+        write!(stdout, "\r\x1b[2K{BOLD}{title_fit}{RESET}\r\n")?;
         for (idx, (label, desc)) in items.iter().enumerate() {
             let is_cur = idx == cursor;
             let arrow = if is_cur {
@@ -450,24 +519,31 @@ pub fn prompt_select(
             } else {
                 " ".to_owned()
             };
+            // Prefix "  ▸ " is 4 display columns.
+            let max_label = cols.saturating_sub(6).max(8);
+            let label_fit = truncate_chars(label, max_label);
             let label_styled = if is_cur {
-                format!("{BOLD}{CYAN}{label}{RESET}")
+                format!("{BOLD}{CYAN}{label_fit}{RESET}")
             } else {
-                label.clone()
+                label_fit.clone()
             };
-            if desc.is_empty() {
+            let used = 4 + label_fit.chars().count();
+            let desc_budget = cols.saturating_sub(used + 3);
+            if desc.is_empty() || desc_budget < 4 {
                 write!(stdout, "\r\x1b[2K  {arrow} {label_styled}\r\n")?;
             } else {
+                let desc_fit = truncate_chars(desc, desc_budget);
                 write!(
                     stdout,
-                    "\r\x1b[2K  {arrow} {label_styled}  {YELLOW}{desc}{RESET}\r\n"
+                    "\r\x1b[2K  {arrow} {label_styled}  {YELLOW}{desc_fit}{RESET}\r\n"
                 )?;
             }
         }
-        write!(
-            stdout,
-            "\r\x1b[2K  {DIM}[↑/↓] move  [Enter] select  [Esc] cancel{RESET}\r\n"
-        )?;
+        let hint_fit = truncate_chars(
+            "[↑/↓] move  [Enter] select  [Esc] cancel",
+            cols.saturating_sub(4),
+        );
+        write!(stdout, "\r\x1b[2K  {DIM}{hint_fit}{RESET}\r\n")?;
         stdout.flush()?;
 
         let mut buf = [0u8; 16];

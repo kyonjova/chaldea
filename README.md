@@ -10,7 +10,7 @@ published FLARE cores; and keep the fleet updated safely.
   2-worker Tokio runtime so unified memory stays free for KV cache) +
   **`chaldea top`** Corona-inspired terminal cockpit (4-Spark ultra-compact
   layout, `[v]` multi-node services modal, `[d]` graceful drain, `!RDMA DOWN`
-  and `OOM (137)` alerts). **Feature-complete (81 tests).**
+  and `OOM (137)` alerts). **Feature-complete (82 tests).**
 - **`aurora/`** — Web dashboard (SvelteKit + Tailwind + uPlot) backed by
   Uplink's HTTP & SSE API. **Planned next.**
 

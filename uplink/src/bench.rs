@@ -107,6 +107,18 @@ pub const SUITE_CATALOG: &[SuiteDescriptor] = &[
         description: "SeraphimSerapis tool-eval-bench (92 multi-turn tool-calling scenarios)",
         aliases: &["tool-eval-bench"],
     },
+    SuiteDescriptor {
+        id: "speed-bench",
+        category: "specdec",
+        description: "NVIDIA SPEED-Bench Qualitative (11 domains, multi-turn; per-domain & macro acceptance length τ, MTP%, decode tok/s)",
+        aliases: &["speedbench", "speed-qual"],
+    },
+    SuiteDescriptor {
+        id: "speed-bench-throughput",
+        category: "specdec",
+        description: "NVIDIA SPEED-Bench Throughput (ISL 1K–100K × low/mixed/high entropy × concurrency sweep)",
+        aliases: &["speed-tp", "speedbench-throughput"],
+    },
 ];
 
 pub fn catalog_metadata() -> Value {
@@ -160,6 +172,27 @@ pub struct BenchmarkEvalOptions {
     /// Sampling temperature passed to `tool-eval`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tool_eval_temperature: Option<f64>,
+    /// Stratified prompts per domain (Qualitative) or per (ISL, entropy) bucket (Throughput); `0` = full split.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub speed_bench_per_category: Option<usize>,
+    /// Qualitative domains subset for `speed-bench` (empty = all 11 domains).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub speed_bench_categories: Vec<String>,
+    /// Throughput ISL buckets for `speed-bench-throughput` (e.g. `1k`, `8k`, `32k`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub speed_bench_isls: Vec<String>,
+    /// Throughput entropy tiers (`low_entropy`, `mixed`, `high_entropy`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub speed_bench_entropies: Vec<String>,
+    /// Override concurrency for SPEED-Bench Qualitative track (default: 1 for canonical τ).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub speed_bench_concurrency: Option<usize>,
+    /// Max output tokens per turn for SPEED-Bench.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub speed_bench_max_tokens: Option<usize>,
+    /// Skip gated upstream rows (e.g. `cais/hle`) when HF auth is unavailable.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub speed_bench_skip_gated: Option<bool>,
 }
 
 impl BenchmarkEvalOptions {
@@ -172,6 +205,13 @@ impl BenchmarkEvalOptions {
             && self.tool_eval_max_turns.is_none()
             && self.tool_eval_timeout.is_none()
             && self.tool_eval_temperature.is_none()
+            && self.speed_bench_per_category.is_none()
+            && self.speed_bench_categories.is_empty()
+            && self.speed_bench_isls.is_empty()
+            && self.speed_bench_entropies.is_empty()
+            && self.speed_bench_concurrency.is_none()
+            && self.speed_bench_max_tokens.is_none()
+            && self.speed_bench_skip_gated.is_none()
     }
 }
 
@@ -184,7 +224,7 @@ pub struct BenchmarkRequest {
     pub profile: String,
     /// Subset of perf (`all`, `smoke`, `prefill`, `decode`, `mixed`), coding (`tetris`),
     /// reasoning evals (`hotel`, `estonia`, `estonia-long`, `lavd`, `needle-checksum`),
-    /// and `tool-eval` (default: `["smoke"]`).
+    /// `tool-eval`, and NVIDIA SPEED-Bench (`speed-bench`, `speed-bench-throughput`) (default: `["smoke"]`).
     pub suites: Vec<String>,
     /// `auto64` (default), `uncap` or `no-think`.
     pub thinking: Option<String>,
@@ -206,6 +246,20 @@ pub struct BenchmarkRequest {
     pub tool_eval_timeout: Option<u64>,
     /// Sampling temperature for `tool-eval` (0.0..=2.0).
     pub tool_eval_temperature: Option<f64>,
+    /// Stratified prompts per domain/bucket for SPEED-Bench (`0` = all 880).
+    pub speed_bench_per_category: Option<usize>,
+    /// Qualitative domains for `speed-bench` (e.g. `["coding", "math", "rag"]`).
+    pub speed_bench_categories: Option<Vec<String>>,
+    /// Throughput ISL buckets for `speed-bench-throughput` (e.g. `["1k", "8k", "32k"]`).
+    pub speed_bench_isls: Option<Vec<String>>,
+    /// Throughput entropy tiers (`["low_entropy", "mixed", "high_entropy"]`).
+    pub speed_bench_entropies: Option<Vec<String>>,
+    /// Override concurrency for SPEED-Bench Qualitative track (1..=256).
+    pub speed_bench_concurrency: Option<usize>,
+    /// Max output tokens per turn for SPEED-Bench (64..=32768).
+    pub speed_bench_max_tokens: Option<usize>,
+    /// Skip gated upstream rows (e.g. `cais/hle`) when HF auth is absent.
+    pub speed_bench_skip_gated: Option<bool>,
 }
 
 impl Default for BenchmarkRequest {
@@ -224,6 +278,13 @@ impl Default for BenchmarkRequest {
             tool_eval_max_turns: None,
             tool_eval_timeout: None,
             tool_eval_temperature: None,
+            speed_bench_per_category: None,
+            speed_bench_categories: None,
+            speed_bench_isls: None,
+            speed_bench_entropies: None,
+            speed_bench_concurrency: None,
+            speed_bench_max_tokens: None,
+            speed_bench_skip_gated: None,
         }
     }
 }
@@ -411,7 +472,91 @@ pub struct ParsedToolEval {
     pub not_passed: Vec<ParsedToolEvalNotPassed>,
 }
 
-/// Structured, UI-ready digest parsed from an Astrolabe JSON report (v0.1.0–v0.1.5+).
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct ParsedSpeedBenchCategory {
+    pub category: String,
+    pub prompts_total: usize,
+    pub prompts_ok: usize,
+    pub prompts_failed: usize,
+    pub turns_completed: usize,
+    pub concurrency: usize,
+    pub wall_s: f64,
+    pub aggregate_tok_s: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub median_decode_tok_s: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub median_ttft_ms: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub median_itl_ms: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mean_acceptance_len: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mtp_acceptance_rate: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub verify_steps_per_sec: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub effective_weight_bandwidth_gb_s: Option<f64>,
+}
+
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct ParsedSpeedBenchThroughputCell {
+    pub isl_label: String,
+    pub isl_target_tokens: usize,
+    pub entropy_tier: String,
+    pub concurrency: usize,
+    pub prompts_total: usize,
+    pub prompts_ok: usize,
+    pub prompts_failed: usize,
+    pub wall_s: f64,
+    pub aggregate_tok_s: f64,
+    pub sustained_agg_tok_s: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub median_decode_tok_s: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub median_ttft_ms: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub median_itl_ms: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mean_acceptance_len: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mtp_acceptance_rate: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub verify_steps_per_sec: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub effective_weight_bandwidth_gb_s: Option<f64>,
+}
+
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct ParsedSpeedBench {
+    pub ok: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    pub dataset_source: String,
+    pub learned_drafter: bool,
+    pub max_tokens_per_turn: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub per_category_cap: Option<usize>,
+    pub skipped_placeholder_count: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub skipped_isls: Vec<String>,
+    pub wall_s: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub macro_acceptance_len: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub macro_mtp_acceptance_rate: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub macro_decode_tok_s: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub peak_throughput_agg_tok_s: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub peak_effective_bw_gb_s: Option<f64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub qualitative: Vec<ParsedSpeedBenchCategory>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub throughput: Vec<ParsedSpeedBenchThroughputCell>,
+}
+
+/// Structured, UI-ready digest parsed from an Astrolabe JSON report (v0.1.0–v0.1.6+).
 #[derive(Clone, Debug, Default, Serialize)]
 pub struct ParsedBenchmarkResults {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -433,6 +578,8 @@ pub struct ParsedBenchmarkResults {
     pub evals: Vec<ParsedEvalProfile>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tool_eval: Option<ParsedToolEval>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub speed_bench: Option<ParsedSpeedBench>,
     /// Compact 1-line human-readable summary bullets per completed suite.
     pub headline: Vec<String>,
 }
@@ -777,6 +924,87 @@ fn validate_request(req: &BenchmarkRequest) -> Result<ValidatedRequest, BenchErr
             "tool_eval_temperature must be in 0.0..=2.0".into(),
         ));
     }
+    if let Some(n) = req.speed_bench_per_category
+        && n > 1000
+    {
+        return Err(BenchError::BadRequest(
+            "speed_bench_per_category must be in 0..=1000 (0 = full split)".into(),
+        ));
+    }
+    let mut speed_bench_categories = Vec::new();
+    if let Some(cats) = &req.speed_bench_categories {
+        if cats.len() > 16 {
+            return Err(BenchError::BadRequest(
+                "speed_bench_categories may contain at most 16 items".into(),
+            ));
+        }
+        for raw in cats {
+            let norm = raw.trim().to_ascii_lowercase();
+            if norm.is_empty()
+                || norm.len() > 32
+                || !norm
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_')
+            {
+                return Err(BenchError::BadRequest(format!(
+                    "invalid speed_bench_categories entry '{}'",
+                    raw.trim()
+                )));
+            }
+            if !speed_bench_categories.contains(&norm) {
+                speed_bench_categories.push(norm);
+            }
+        }
+    }
+    const ALLOWED_ISLS: &[&str] = &["1k", "2k", "4k", "8k", "16k", "32k", "64k", "100k", "128k"];
+    let mut speed_bench_isls = Vec::new();
+    if let Some(isls) = &req.speed_bench_isls {
+        for raw in isls {
+            let norm = raw.trim().to_ascii_lowercase();
+            if !ALLOWED_ISLS.contains(&norm.as_str()) {
+                return Err(BenchError::BadRequest(format!(
+                    "invalid speed_bench_isls entry '{}' (allowed: {})",
+                    raw.trim(),
+                    ALLOWED_ISLS.join(", ")
+                )));
+            }
+            if !speed_bench_isls.contains(&norm) {
+                speed_bench_isls.push(norm);
+            }
+        }
+    }
+    let mut speed_bench_entropies = Vec::new();
+    if let Some(ents) = &req.speed_bench_entropies {
+        for raw in ents {
+            let norm = match raw.trim().to_ascii_lowercase().as_str() {
+                "low" | "low_entropy" | "low-entropy" => "low_entropy",
+                "mixed" => "mixed",
+                "high" | "high_entropy" | "high-entropy" => "high_entropy",
+                other => {
+                    return Err(BenchError::BadRequest(format!(
+                        "invalid speed_bench_entropies entry '{other}' (expected low_entropy, mixed, or high_entropy)"
+                    )));
+                }
+            };
+            if !speed_bench_entropies.iter().any(|e| e == norm) {
+                speed_bench_entropies.push(norm.to_owned());
+            }
+        }
+    }
+    if let Some(n) = req.speed_bench_concurrency
+        && !(1..=256).contains(&n)
+    {
+        return Err(BenchError::BadRequest(
+            "speed_bench_concurrency must be in 1..=256".into(),
+        ));
+    }
+    if let Some(n) = req.speed_bench_max_tokens
+        && !(64..=32_768).contains(&n)
+    {
+        return Err(BenchError::BadRequest(
+            "speed_bench_max_tokens must be in 64..=32768".into(),
+        ));
+    }
 
     Ok(ValidatedRequest {
         profile,
@@ -792,6 +1020,13 @@ fn validate_request(req: &BenchmarkRequest) -> Result<ValidatedRequest, BenchErr
             tool_eval_max_turns: req.tool_eval_max_turns,
             tool_eval_timeout: req.tool_eval_timeout,
             tool_eval_temperature: req.tool_eval_temperature,
+            speed_bench_per_category: req.speed_bench_per_category,
+            speed_bench_categories,
+            speed_bench_isls,
+            speed_bench_entropies,
+            speed_bench_concurrency: req.speed_bench_concurrency,
+            speed_bench_max_tokens: req.speed_bench_max_tokens,
+            speed_bench_skip_gated: req.speed_bench_skip_gated,
         },
     })
 }
@@ -1332,6 +1567,209 @@ pub fn parse_astrolabe_report(report: &Value) -> ParsedBenchmarkResults {
         out.tool_eval = Some(pte);
     }
 
+    // 8. NVIDIA SPEED-Bench (Qualitative and/or Throughput tracks, Astrolabe v0.1.6+)
+    if let Some(sb) = report.get("speed_bench").filter(|v| v.is_object()) {
+        let qualitative: Vec<ParsedSpeedBenchCategory> = sb
+            .get("qualitative")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter(|c| c.is_object())
+                    .map(|c| ParsedSpeedBenchCategory {
+                        category: c
+                            .get("category")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_owned(),
+                        prompts_total: c.get("prompts_total").and_then(Value::as_u64).unwrap_or(0)
+                            as usize,
+                        prompts_ok: c.get("prompts_ok").and_then(Value::as_u64).unwrap_or(0)
+                            as usize,
+                        prompts_failed: c
+                            .get("prompts_failed")
+                            .and_then(Value::as_u64)
+                            .unwrap_or(0) as usize,
+                        turns_completed: c
+                            .get("turns_completed")
+                            .and_then(Value::as_u64)
+                            .unwrap_or(0) as usize,
+                        concurrency: c.get("concurrency").and_then(Value::as_u64).unwrap_or(1)
+                            as usize,
+                        wall_s: c.get("wall_s").and_then(Value::as_f64).unwrap_or(0.0),
+                        aggregate_tok_s: c
+                            .get("aggregate_tok_s")
+                            .and_then(Value::as_f64)
+                            .unwrap_or(0.0),
+                        median_decode_tok_s: c
+                            .pointer("/request_decode_tok_s/p50")
+                            .and_then(Value::as_f64),
+                        median_ttft_ms: c.pointer("/ttft_ms/p50").and_then(Value::as_f64),
+                        median_itl_ms: c.pointer("/itl_ms/p50").and_then(Value::as_f64),
+                        mean_acceptance_len: c.get("mean_acceptance_len").and_then(Value::as_f64),
+                        mtp_acceptance_rate: c.get("mtp_acceptance_rate").and_then(Value::as_f64),
+                        verify_steps_per_sec: c.get("verify_steps_per_sec").and_then(Value::as_f64),
+                        effective_weight_bandwidth_gb_s: c
+                            .get("effective_weight_bandwidth_gb_s")
+                            .and_then(Value::as_f64),
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        let throughput: Vec<ParsedSpeedBenchThroughputCell> = sb
+            .get("throughput")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter(|c| c.is_object())
+                    .map(|c| ParsedSpeedBenchThroughputCell {
+                        isl_label: c
+                            .get("isl_label")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_owned(),
+                        isl_target_tokens: c
+                            .get("isl_target_tokens")
+                            .and_then(Value::as_u64)
+                            .unwrap_or(0) as usize,
+                        entropy_tier: c
+                            .get("entropy_tier")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_owned(),
+                        concurrency: c.get("concurrency").and_then(Value::as_u64).unwrap_or(1)
+                            as usize,
+                        prompts_total: c.get("prompts_total").and_then(Value::as_u64).unwrap_or(0)
+                            as usize,
+                        prompts_ok: c.get("prompts_ok").and_then(Value::as_u64).unwrap_or(0)
+                            as usize,
+                        prompts_failed: c
+                            .get("prompts_failed")
+                            .and_then(Value::as_u64)
+                            .unwrap_or(0) as usize,
+                        wall_s: c.get("wall_s").and_then(Value::as_f64).unwrap_or(0.0),
+                        aggregate_tok_s: c
+                            .get("aggregate_tok_s")
+                            .and_then(Value::as_f64)
+                            .unwrap_or(0.0),
+                        sustained_agg_tok_s: c
+                            .get("sustained_agg_tok_s")
+                            .and_then(Value::as_f64)
+                            .unwrap_or(0.0),
+                        median_decode_tok_s: c
+                            .pointer("/request_decode_tok_s/p50")
+                            .and_then(Value::as_f64),
+                        median_ttft_ms: c.pointer("/ttft_ms/p50").and_then(Value::as_f64),
+                        median_itl_ms: c.pointer("/itl_ms/p50").and_then(Value::as_f64),
+                        mean_acceptance_len: c.get("mean_acceptance_len").and_then(Value::as_f64),
+                        mtp_acceptance_rate: c.get("mtp_acceptance_rate").and_then(Value::as_f64),
+                        verify_steps_per_sec: c.get("verify_steps_per_sec").and_then(Value::as_f64),
+                        effective_weight_bandwidth_gb_s: c
+                            .get("effective_weight_bandwidth_gb_s")
+                            .and_then(Value::as_f64),
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        let peak_throughput_agg_tok_s = throughput
+            .iter()
+            .map(|c| {
+                if sustained_mode && c.sustained_agg_tok_s > 0.0 {
+                    c.sustained_agg_tok_s
+                } else {
+                    c.aggregate_tok_s
+                }
+            })
+            .filter(|v| *v > 0.0)
+            .fold(None::<f64>, |acc, v| Some(acc.map_or(v, |a| a.max(v))));
+
+        let peak_effective_bw_gb_s = qualitative
+            .iter()
+            .filter_map(|c| c.effective_weight_bandwidth_gb_s)
+            .chain(
+                throughput
+                    .iter()
+                    .filter_map(|c| c.effective_weight_bandwidth_gb_s),
+            )
+            .fold(None::<f64>, |acc, v| Some(acc.map_or(v, |a| a.max(v))));
+
+        let skipped_isls = sb
+            .get("skipped_isls")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_owned)
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        let psb = ParsedSpeedBench {
+            ok: sb.get("ok").and_then(Value::as_bool).unwrap_or(false),
+            error: sb.get("error").and_then(Value::as_str).map(str::to_owned),
+            dataset_source: sb
+                .get("dataset_source")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned(),
+            learned_drafter: sb
+                .get("learned_drafter")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+            max_tokens_per_turn: sb
+                .get("max_tokens_per_turn")
+                .and_then(Value::as_u64)
+                .unwrap_or(0) as usize,
+            per_category_cap: sb
+                .get("per_category_cap")
+                .and_then(Value::as_u64)
+                .map(|v| v as usize),
+            skipped_placeholder_count: sb
+                .get("skipped_placeholder_count")
+                .and_then(Value::as_u64)
+                .unwrap_or(0) as usize,
+            skipped_isls,
+            wall_s: sb.get("wall_s").and_then(Value::as_f64).unwrap_or(0.0),
+            macro_acceptance_len: sb.get("macro_acceptance_len").and_then(Value::as_f64),
+            macro_mtp_acceptance_rate: sb.get("macro_mtp_acceptance_rate").and_then(Value::as_f64),
+            macro_decode_tok_s: sb.get("macro_decode_tok_s").and_then(Value::as_f64),
+            peak_throughput_agg_tok_s,
+            peak_effective_bw_gb_s,
+            qualitative,
+            throughput,
+        };
+
+        if !psb.qualitative.is_empty() {
+            let mut line = format!("speed-bench: {} domains", psb.qualitative.len());
+            if let Some(tau) = psb.macro_acceptance_len {
+                line.push_str(&format!(" · macro τ={tau:.2}"));
+            }
+            if let Some(mtp) = psb.macro_mtp_acceptance_rate {
+                line.push_str(&format!(" · MTP {:.1}%", mtp * 100.0));
+            }
+            if let Some(tok_s) = psb.macro_decode_tok_s {
+                line.push_str(&format!(" · {tok_s:.1} tok/s"));
+            }
+            out.headline.push(line);
+        }
+        if !psb.throughput.is_empty() {
+            let mut line = format!("speed-bench-throughput: {} cells", psb.throughput.len());
+            if let Some(pk) = psb.peak_throughput_agg_tok_s {
+                line.push_str(&format!(" · peak {pk:.1} tok/s"));
+            }
+            if let Some(bw) = psb.peak_effective_bw_gb_s {
+                line.push_str(&format!(" · peak {bw:.0} GB/s eff BW"));
+            }
+            out.headline.push(line);
+        }
+        if psb.qualitative.is_empty() && psb.throughput.is_empty() {
+            let status = if psb.ok { "PASS" } else { "FAIL" };
+            out.headline.push(format!("speed-bench: {status}"));
+        }
+        out.speed_bench = Some(psb);
+    }
+
     out
 }
 
@@ -1566,6 +2004,33 @@ async fn execute(app: Arc<App>, run: BenchmarkRun, mut cancel: watch::Receiver<O
     if let Some(temp) = run.eval_options.tool_eval_temperature {
         args.push("--tool-eval-temperature".to_owned());
         args.push(format!("{temp}"));
+    }
+    if let Some(n) = run.eval_options.speed_bench_per_category {
+        args.push("--speed-bench-per-category".to_owned());
+        args.push(n.to_string());
+    }
+    if !run.eval_options.speed_bench_categories.is_empty() {
+        args.push("--speed-bench-categories".to_owned());
+        args.push(run.eval_options.speed_bench_categories.join(","));
+    }
+    if !run.eval_options.speed_bench_isls.is_empty() {
+        args.push("--speed-bench-isls".to_owned());
+        args.push(run.eval_options.speed_bench_isls.join(","));
+    }
+    if !run.eval_options.speed_bench_entropies.is_empty() {
+        args.push("--speed-bench-entropies".to_owned());
+        args.push(run.eval_options.speed_bench_entropies.join(","));
+    }
+    if let Some(n) = run.eval_options.speed_bench_concurrency {
+        args.push("--speed-bench-concurrency".to_owned());
+        args.push(n.to_string());
+    }
+    if let Some(n) = run.eval_options.speed_bench_max_tokens {
+        args.push("--speed-bench-max-tokens".to_owned());
+        args.push(n.to_string());
+    }
+    if run.eval_options.speed_bench_skip_gated == Some(true) {
+        args.push("--speed-bench-skip-gated".to_owned());
     }
 
     app.bench.log(
@@ -1850,6 +2315,7 @@ mod tests {
             tool_eval_max_turns: Some(25),
             tool_eval_timeout: Some(300),
             tool_eval_temperature: Some(0.0),
+            ..Default::default()
         };
         let v = validate_request(&req).unwrap();
         assert_eq!(
@@ -2063,5 +2529,128 @@ mod tests {
         assert!(joined.contains("lavd: 8/8 (100.0%)"));
         assert!(joined.contains("estonia: 3/4 (75.0%)"));
         assert!(joined.contains("tool-eval: 86.4 (A) · 78/92 pass"));
+    }
+
+    #[test]
+    fn validates_and_parses_v016_speed_bench_suites() {
+        let req = BenchmarkRequest {
+            profile: "standard".into(),
+            suites: vec!["speed-qual".into(), "speed-tp".into()],
+            speed_bench_per_category: Some(5),
+            speed_bench_categories: Some(vec!["Coding".into(), "math".into(), "rag".into()]),
+            speed_bench_isls: Some(vec!["1K".into(), "8k".into(), "32k".into()]),
+            speed_bench_entropies: Some(vec!["low".into(), "mixed".into(), "high_entropy".into()]),
+            speed_bench_concurrency: Some(2),
+            speed_bench_max_tokens: Some(1024),
+            speed_bench_skip_gated: Some(true),
+            ..Default::default()
+        };
+        let v = validate_request(&req).unwrap();
+        assert_eq!(v.suites, vec!["speed-bench", "speed-bench-throughput"]);
+        assert_eq!(v.eval_options.speed_bench_per_category, Some(5));
+        assert_eq!(v.eval_options.speed_bench_categories, vec!["coding", "math", "rag"]);
+        assert_eq!(v.eval_options.speed_bench_isls, vec!["1k", "8k", "32k"]);
+        assert_eq!(
+            v.eval_options.speed_bench_entropies,
+            vec!["low_entropy", "mixed", "high_entropy"]
+        );
+        assert_eq!(v.eval_options.speed_bench_concurrency, Some(2));
+        assert_eq!(v.eval_options.speed_bench_max_tokens, Some(1024));
+        assert_eq!(v.eval_options.speed_bench_skip_gated, Some(true));
+
+        // Reject invalid ISL, entropy, and category characters.
+        assert!(validate_request(&BenchmarkRequest {
+            speed_bench_isls: Some(vec!["999k".into()]),
+            ..Default::default()
+        })
+        .is_err());
+        assert!(validate_request(&BenchmarkRequest {
+            speed_bench_entropies: Some(vec!["random".into()]),
+            ..Default::default()
+        })
+        .is_err());
+        assert!(validate_request(&BenchmarkRequest {
+            speed_bench_categories: Some(vec!["bad;cat".into()]),
+            ..Default::default()
+        })
+        .is_err());
+
+        let raw = json!({
+            "provenance": {
+                "astrolabe_version": "0.1.6",
+                "cancelled_early": false,
+                "model": { "id": "test-model-mtp" }
+            },
+            "speed_bench": {
+                "ok": true,
+                "dataset_source": "nvidia/SPEED-Bench",
+                "learned_drafter": true,
+                "max_tokens_per_turn": 1024,
+                "per_category_cap": 5,
+                "skipped_placeholder_count": 2,
+                "skipped_isls": ["100k"],
+                "wall_s": 182.4,
+                "macro_acceptance_len": 2.84,
+                "macro_mtp_acceptance_rate": 0.642,
+                "macro_decode_tok_s": 118.4,
+                "qualitative": [
+                    {
+                        "category": "coding",
+                        "prompts_total": 5,
+                        "prompts_ok": 5,
+                        "prompts_failed": 0,
+                        "turns_completed": 10,
+                        "concurrency": 1,
+                        "wall_s": 24.0,
+                        "aggregate_tok_s": 142.5,
+                        "request_decode_tok_s": { "p50": 141.0 },
+                        "ttft_ms": { "p50": 95.0 },
+                        "itl_ms": { "p50": 7.1 },
+                        "mean_acceptance_len": 3.45,
+                        "mtp_acceptance_rate": 0.81,
+                        "verify_steps_per_sec": 41.2,
+                        "effective_weight_bandwidth_gb_s": 740.0
+                    }
+                ],
+                "throughput": [
+                    {
+                        "isl_label": "8k",
+                        "isl_target_tokens": 8192,
+                        "entropy_tier": "low_entropy",
+                        "concurrency": 8,
+                        "prompts_total": 8,
+                        "prompts_ok": 8,
+                        "prompts_failed": 0,
+                        "wall_s": 19.5,
+                        "aggregate_tok_s": 412.5,
+                        "sustained_agg_tok_s": 390.0,
+                        "request_decode_tok_s": { "p50": 51.4 },
+                        "ttft_ms": { "p50": 620.0 },
+                        "itl_ms": { "p50": 19.4 },
+                        "mean_acceptance_len": 2.65,
+                        "mtp_acceptance_rate": 0.55,
+                        "verify_steps_per_sec": 19.4,
+                        "effective_weight_bandwidth_gb_s": 890.0
+                    }
+                ]
+            }
+        });
+
+        let parsed = parse_astrolabe_report(&raw);
+        let sb = parsed.speed_bench.as_ref().unwrap();
+        assert!(sb.ok && sb.learned_drafter);
+        assert_eq!(sb.macro_acceptance_len, Some(2.84));
+        assert_eq!(sb.qualitative.len(), 1);
+        assert_eq!(sb.qualitative[0].category, "coding");
+        assert_eq!(sb.qualitative[0].mean_acceptance_len, Some(3.45));
+        assert_eq!(sb.throughput.len(), 1);
+        assert_eq!(sb.throughput[0].isl_label, "8k");
+        assert_eq!(sb.peak_throughput_agg_tok_s, Some(412.5));
+        assert_eq!(sb.peak_effective_bw_gb_s, Some(890.0));
+        assert_eq!(sb.skipped_isls, vec!["100k"]);
+
+        let joined = parsed.headline.join("\n");
+        assert!(joined.contains("speed-bench: 1 domains · macro τ=2.84 · MTP 64.2% · 118.4 tok/s"));
+        assert!(joined.contains("speed-bench-throughput: 1 cells · peak 412.5 tok/s · peak 890 GB/s eff BW"));
     }
 }
