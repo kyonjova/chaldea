@@ -2831,9 +2831,6 @@ fn render_footer(ctx: &RenderCtx<'_>, cols: usize) -> String {
     {
         items.insert(3, ("x", "cancel op".to_owned()));
     }
-    if cols >= 96 {
-        items.push(("c", format!("caps:{}", ctx.caps.name())));
-    }
     let sep = format!("  {}·{}  ", fg(t.sep), RESET);
     let mut out = String::from(" ");
     for (idx, (k, v)) in items.iter().enumerate() {
