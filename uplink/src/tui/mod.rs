@@ -301,12 +301,18 @@ pub fn run(config_dir: &Path, opts: TopOptions) -> Result<(), Failure> {
                         group,
                         profile,
                         suites,
+                        skip_gated,
                     } => {
-                        let body = match group {
-                            Some(g) => json!({ "group": g, "profile": profile, "suites": suites }),
-                            None => json!({ "profile": profile, "suites": suites }),
+                        let mut obj = serde_json::Map::new();
+                        if let Some(g) = group {
+                            obj.insert("group".into(), json!(g));
                         }
-                        .to_string();
+                        obj.insert("profile".into(), json!(profile));
+                        obj.insert("suites".into(), json!(suites));
+                        if skip_gated {
+                            obj.insert("speed_bench_skip_gated".into(), json!(true));
+                        }
+                        let body = serde_json::Value::Object(obj).to_string();
                         let res = post_control(&c, "/api/benchmark", Some(&body)).await;
                         let _ = action_res_tx.send(res).await;
                     }
@@ -436,6 +442,7 @@ enum ActionReq {
         group: Option<String>,
         profile: String,
         suites: Vec<String>,
+        skip_gated: bool,
     },
     CancelBenchmark,
     OpenLogs {
@@ -813,6 +820,7 @@ impl UiLoop {
                             group: bench_group,
                             profile: "quick".into(),
                             suites: vec!["smoke".into()],
+                            skip_gated: false,
                         });
                     }
                     Key::Char('2') => {
@@ -820,6 +828,7 @@ impl UiLoop {
                             group: bench_group,
                             profile: "quick".into(),
                             suites: vec!["all".into()],
+                            skip_gated: false,
                         });
                     }
                     Key::Char('3') => {
@@ -827,6 +836,7 @@ impl UiLoop {
                             group: bench_group,
                             profile: "c1".into(),
                             suites: vec!["decode".into()],
+                            skip_gated: false,
                         });
                     }
                     Key::Char('4') => {
@@ -834,6 +844,7 @@ impl UiLoop {
                             group: bench_group,
                             profile: "standard".into(),
                             suites: vec!["all".into()],
+                            skip_gated: false,
                         });
                     }
                     Key::Char('5') => {
@@ -841,6 +852,7 @@ impl UiLoop {
                             group: bench_group,
                             profile: "standard".into(),
                             suites: vec!["tetris".into()],
+                            skip_gated: false,
                         });
                     }
                     Key::Char('6') => {
@@ -848,6 +860,7 @@ impl UiLoop {
                             group: bench_group,
                             profile: "standard".into(),
                             suites: vec!["hotel".into()],
+                            skip_gated: false,
                         });
                     }
                     Key::Char('7') => {
@@ -855,6 +868,7 @@ impl UiLoop {
                             group: bench_group,
                             profile: "standard".into(),
                             suites: vec!["lavd".into()],
+                            skip_gated: false,
                         });
                     }
                     Key::Char('8') => {
@@ -862,6 +876,7 @@ impl UiLoop {
                             group: bench_group,
                             profile: "standard".into(),
                             suites: vec!["estonia".into()],
+                            skip_gated: false,
                         });
                     }
                     Key::Char('9') => {
@@ -869,6 +884,7 @@ impl UiLoop {
                             group: bench_group,
                             profile: "standard".into(),
                             suites: vec!["needle-checksum".into()],
+                            skip_gated: false,
                         });
                     }
                     Key::Char('0') => {
@@ -876,6 +892,23 @@ impl UiLoop {
                             group: bench_group,
                             profile: "standard".into(),
                             suites: vec!["tool-eval".into()],
+                            skip_gated: false,
+                        });
+                    }
+                    Key::Char('s') | Key::Char('S') => {
+                        let _ = tx.try_send(ActionReq::RunBenchmark {
+                            group: bench_group,
+                            profile: "quick".into(),
+                            suites: vec!["speed-bench".into()],
+                            skip_gated: true,
+                        });
+                    }
+                    Key::Char('t') | Key::Char('T') => {
+                        let _ = tx.try_send(ActionReq::RunBenchmark {
+                            group: bench_group,
+                            profile: "quick".into(),
+                            suites: vec!["speed-bench-throughput".into()],
+                            skip_gated: true,
                         });
                     }
                     Key::Char('x') | Key::Char('X') => {

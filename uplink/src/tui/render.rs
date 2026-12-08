@@ -2068,8 +2068,8 @@ fn render_modal(ctx: &RenderCtx<'_>, modal: &Modal, cols: usize, rows: usize) ->
             )
         }
         Modal::Benchmark { scroll } => {
-            let w = cols.saturating_sub(6).clamp(60, 104);
-            let h = rows.saturating_sub(6).clamp(10, 26);
+            let w = cols.saturating_sub(6).clamp(64, 108);
+            let h = rows.saturating_sub(4).clamp(16, 36);
             let inner = w.saturating_sub(4);
             let mut body = Vec::new();
             if !ctx.state.benchmark_available {
@@ -2079,38 +2079,68 @@ fn render_modal(ctx: &RenderCtx<'_>, modal: &Modal, cols: usize, rows: usize) ->
                     RESET
                 ));
             } else {
-                body.push(format!(
-                    "{}[1]{} smoke  {}[2]{} quick  {}[3]{} c1 decode  {}[4]{} standard  {}[x]{} cancel  {}[Esc]{} close",
-                    fg(t.aqua),
-                    fg(t.muted),
-                    fg(t.aqua),
-                    fg(t.muted),
-                    fg(t.aqua),
-                    fg(t.muted),
-                    fg(t.aqua),
-                    fg(t.muted),
-                    fg(t.coral),
-                    fg(t.muted),
-                    fg(t.aqua),
-                    fg(t.muted),
-                ));
-                body.push(format!(
-                    "{}[5]{} tetris  {}[6]{} hotel  {}[7]{} lavd  {}[8]{} estonia  {}[9]{} needle  {}[0]{} tool-eval",
-                    fg(t.violet),
-                    fg(t.muted),
-                    fg(t.violet),
-                    fg(t.muted),
-                    fg(t.violet),
-                    fg(t.muted),
-                    fg(t.violet),
-                    fg(t.muted),
-                    fg(t.violet),
-                    fg(t.muted),
-                    fg(t.violet),
-                    fg(t.muted),
-                ));
+                let compact_menu = ctx.state.benchmark.is_some() && h < 24;
+                if compact_menu {
+                    body.push(format!(
+                        "{}[1–4]{} perf  {}[5–0]{} evals  {}[s/t]{} speed-bench  {}[x]{} cancel  {}[Esc]{} close",
+                        fg(t.aqua),
+                        fg(t.muted),
+                        fg(t.violet),
+                        fg(t.muted),
+                        fg(t.amber),
+                        fg(t.muted),
+                        fg(t.coral),
+                        fg(t.muted),
+                        fg(t.aqua),
+                        fg(t.muted),
+                    ));
+                } else {
+                    let presets = [
+                        ("1", "smoke", "Endpoint, streaming, hygiene & protocol sanity check", t.aqua),
+                        ("2", "quick", "Fast perf sweep (smoke + prefill + decode + mixed)", t.aqua),
+                        ("3", "c1 decode", "Single-user (C1) decode tok/s across prose, STEM & code", t.aqua),
+                        ("4", "standard", "Full perf sweep (smoke, prefill, concurrency decode, mixed)", t.aqua),
+                        ("5", "tetris", "One-shot unbounded HTML5/Canvas/Web Audio Tetris coding test", t.violet),
+                        ("6", "hotel", "100-room RGB cycling lights reasoning consistency eval", t.violet),
+                        ("7", "lavd", "167-row CSV ticket ledger context & arithmetic eval", t.violet),
+                        ("8", "estonia", "Long-context (~700K char) vendor-chain reasoning eval", t.violet),
+                        ("9", "needle", "8K-token synthetic needle retrieval via tool call", t.violet),
+                        ("0", "tool-eval", "92 multi-turn agentic tool-calling scenarios", t.violet),
+                        ("s", "speed-bench", "NVIDIA SPEED-Bench: 11-domain MTP/specdec acceptance τ & tok/s", t.amber),
+                        ("t", "speed-tp", "NVIDIA SPEED-Bench Throughput: 1K–100K ISL × entropy × C", t.amber),
+                    ];
+                    let desc_budget = inner.saturating_sub(18);
+                    for (key, name, blurb, col) in presets {
+                        let clipped = clip_plain(blurb, desc_budget);
+                        body.push(format!(
+                            "{}[{key}]{} {}{:<11}{}  {}{}{}",
+                            fg(col),
+                            RESET,
+                            fg(t.text),
+                            name,
+                            RESET,
+                            fg(t.muted),
+                            clipped,
+                            RESET
+                        ));
+                    }
+                    body.push(String::new());
+                    body.push(format!(
+                        "{}[1–0, s, t]{} run   {}[x]{} cancel   {}[↑/↓]{} scroll   {}[Esc]{} close{}",
+                        fg(t.aqua),
+                        fg(t.muted),
+                        fg(t.coral),
+                        fg(t.muted),
+                        fg(t.aqua),
+                        fg(t.muted),
+                        fg(t.aqua),
+                        fg(t.muted),
+                        RESET,
+                    ));
+                }
             }
             if let Some(b) = &ctx.state.benchmark {
+                body.push(format!("{}{}{}", fg(t.border), "─".repeat(inner), RESET));
                 let st_col = match b.state.as_str() {
                     "running" => t.amber,
                     "succeeded" => t.ok,
@@ -2157,13 +2187,6 @@ fn render_modal(ctx: &RenderCtx<'_>, modal: &Modal, cols: usize, rows: usize) ->
                 for ln in lines_src.iter().skip(offset).take(avail) {
                     body.push(format!("{}{}{}", fg(t.subtext), clip_plain(ln, inner), RESET));
                 }
-            } else {
-                body.push(String::new());
-                body.push(format!(
-                    "{}No benchmark run yet. Press 1–0 to hand off a perf/eval run to astrolabe.{}",
-                    fg(t.muted),
-                    RESET
-                ));
             }
             let target_tag = ctx
                 .state
