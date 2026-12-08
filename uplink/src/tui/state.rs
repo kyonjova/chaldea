@@ -270,6 +270,10 @@ pub enum Modal {
         scroll: usize,
     },
     Help,
+    Themes {
+        selected: usize,
+        original: String,
+    },
     Confirm {
         action: ConfirmAction,
         title: String,

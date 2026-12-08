@@ -966,12 +966,14 @@ impl UiLoop {
                         return true;
                     }
                     Key::Char('t') | Key::Char('T') => {
-                        let nxt = next_theme_name(self.theme.name);
-                        if let Some(t) = find_theme(nxt) {
-                            self.theme = t;
-                            persist_prefs(t.name, self.caps);
-                        }
-                        self.modal = Some(Modal::Help);
+                        let cur_idx = THEMES
+                            .iter()
+                            .position(|t| t.name == self.theme.name)
+                            .unwrap_or(0);
+                        self.modal = Some(Modal::Themes {
+                            selected: cur_idx,
+                            original: self.theme.name.to_owned(),
+                        });
                     }
                     Key::Char('c') | Key::Char('C') => {
                         self.caps = match self.caps {
@@ -1005,6 +1007,44 @@ impl UiLoop {
                         self.modal = Some(Modal::Benchmark { scroll: 0 });
                     }
                     _ => self.modal = Some(Modal::Help),
+                }
+                true
+            }
+            Some(Modal::Themes {
+                mut selected,
+                original,
+            }) => {
+                let len = THEMES.len();
+                match key {
+                    Key::Esc | Key::Char('q') => {
+                        if let Some(t) = find_theme(&original) {
+                            self.theme = t;
+                        }
+                        self.modal = Some(Modal::Help);
+                    }
+                    Key::Up | Key::Char('k') => {
+                        if len > 0 {
+                            selected = if selected == 0 { len - 1 } else { selected - 1 };
+                            self.theme = &THEMES[selected];
+                        }
+                        self.modal = Some(Modal::Themes { selected, original });
+                    }
+                    Key::Down | Key::Char('j') => {
+                        if len > 0 {
+                            selected = (selected + 1) % len;
+                            self.theme = &THEMES[selected];
+                        }
+                        self.modal = Some(Modal::Themes { selected, original });
+                    }
+                    Key::Enter => {
+                        if let Some(t) = THEMES.get(selected) {
+                            self.theme = t;
+                            persist_prefs(t.name, self.caps);
+                            self.set_toast(format!("Theme set to {}", t.name), false);
+                        }
+                        self.modal = Some(Modal::Help);
+                    }
+                    _ => self.modal = Some(Modal::Themes { selected, original }),
                 }
                 true
             }
@@ -1274,6 +1314,10 @@ mod tests {
             Some(Modal::Models { selected: 2 }),
             Some(Modal::Benchmark { scroll: 0 }),
             Some(Modal::Help),
+            Some(Modal::Themes {
+                selected: 0,
+                original: "obsidian".into(),
+            }),
             Some(Modal::Confirm {
                 action: ConfirmAction::Switch {
                     to: "mimo26f".into(),
