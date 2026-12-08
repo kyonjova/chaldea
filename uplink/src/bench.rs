@@ -1059,16 +1059,26 @@ pub fn parse_astrolabe_report(report: &Value) -> ParsedBenchmarkResults {
         let (passed, total) = if !checks.is_empty() {
             let p = checks
                 .iter()
-                .filter(|c| c.get("ok").and_then(Value::as_bool).unwrap_or(false))
+                .filter(|c| {
+                    c.get("passed")
+                        .or_else(|| c.get("ok"))
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false)
+                })
                 .count();
             (p, checks.len())
         } else {
-            let p = smoke.get("passed").and_then(Value::as_u64).unwrap_or(0) as usize;
+            let p = smoke
+                .get("passed")
+                .or_else(|| smoke.get("passed_count"))
+                .and_then(Value::as_u64)
+                .unwrap_or(0) as usize;
             let t = smoke.get("total").and_then(Value::as_u64).unwrap_or(0) as usize;
             (p, t)
         };
         let ok = smoke
             .get("ok")
+            .or_else(|| smoke.get("all_passed"))
             .and_then(Value::as_bool)
             .unwrap_or(total > 0 && passed == total);
         out.headline.push(format!(
@@ -2581,6 +2591,13 @@ mod tests {
                 "cancelled_early": false,
                 "model": { "id": "test-model-mtp" }
             },
+            "smoke": {
+                "checks": [
+                    { "name": "models_endpoint", "passed": true, "latency_ms": 12.1 },
+                    { "name": "streaming_sse", "passed": true, "latency_ms": 48.0 },
+                    { "name": "hygiene_clean", "passed": true, "latency_ms": 60.2 }
+                ]
+            },
             "speed_bench": {
                 "ok": true,
                 "dataset_source": "nvidia/SPEED-Bench",
@@ -2637,6 +2654,8 @@ mod tests {
         });
 
         let parsed = parse_astrolabe_report(&raw);
+        let sm = parsed.smoke.as_ref().unwrap();
+        assert!(sm.ok && sm.passed == 3 && sm.total == 3);
         let sb = parsed.speed_bench.as_ref().unwrap();
         assert!(sb.ok && sb.learned_drafter);
         assert_eq!(sb.macro_acceptance_len, Some(2.84));

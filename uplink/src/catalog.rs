@@ -2907,9 +2907,25 @@ pub async fn inspect_hf_core_repo(app: &App, raw_url: &str) -> Result<Value, Cat
         .filter(|n| !free_nodes.contains(n))
         .cloned()
         .collect();
-    let tp_size = recommended_variant
-        .and_then(|v| v.tp_size)
-        .unwrap_or(1) as usize;
+    let per_node_mem_bytes = live["nodes"]
+        .as_object()
+        .and_then(|nodes| {
+            nodes
+                .values()
+                .filter_map(|n| {
+                    n["memory"]["total"]
+                        .as_u64()
+                        .or_else(|| n["gpus"][0]["memory"]["total"].as_u64())
+                })
+                .filter(|&b| b > 0)
+                .min()
+        });
+    let tp_size = infer_recommended_tp(
+        recommended_variant,
+        &readme_commands,
+        per_node_mem_bytes,
+        all_nodes.len(),
+    );
     let used_ports: Vec<u16> = app
         .store
         .all_url_hints()
@@ -2956,6 +2972,7 @@ pub async fn inspect_hf_core_repo(app: &App, raw_url: &str) -> Result<Value, Cat
             "fits_disk": fits_disk,
             "storage_warning": storage_warning,
             "free_nodes": free_nodes,
+            "suggested_tp": tp_size,
             "suggested_nodes": suggested_nodes,
             "suggested_roce_flag": suggested_roce_flag,
             "suggested_port": suggested_port,
@@ -2965,6 +2982,54 @@ pub async fn inspect_hf_core_repo(app: &App, raw_url: &str) -> Result<Value, Cat
             "recommended_flags": recommended_flags,
         }
     }))
+}
+
+/// Infer recommended tensor-parallel rank count for a FLARE core variant when the branch name
+/// omits `-tpN` (e.g. a 483 GiB `gb10` core on a 4×122 GiB Spark cluster).
+fn infer_recommended_tp(
+    variant: Option<&CoreBranchVariant>,
+    readme_commands: &[String],
+    per_node_mem_bytes: Option<u64>,
+    cluster_node_count: usize,
+) -> usize {
+    if let Some(tp) = variant.and_then(|v| v.tp_size)
+        && tp >= 1
+    {
+        return tp as usize;
+    }
+    let max_nodes = cluster_node_count.max(1);
+    for cmd in readme_commands {
+        let words: Vec<&str> = cmd.split_whitespace().collect();
+        for (idx, &w) in words.iter().enumerate() {
+            if w == "--nodes"
+                && let Some(list) = words.get(idx + 1)
+            {
+                let count = list.split(',').filter(|s| !s.trim().is_empty()).count();
+                if count >= 1 {
+                    return count.min(max_nodes);
+                }
+            }
+            if w == "--roce-ring" && max_nodes >= 2 {
+                return max_nodes;
+            }
+        }
+    }
+    if let (Some(v), Some(node_mem)) = (variant, per_node_mem_bytes)
+        && let Some(total) = v.total_bytes
+        && node_mem > 0
+    {
+        // Keep ~20% headroom per node for OS + KV cache; when Engram disk offloading is present,
+        // assume ~70% of total repo bytes stay memory-resident across ranks.
+        let resident = if v.has_engram == Some(true) {
+            total.saturating_mul(7) / 10
+        } else {
+            total
+        };
+        let usable_per_node = (node_mem.saturating_mul(4) / 5).max(1);
+        let needed = resident.div_ceil(usable_per_node) as usize;
+        return needed.clamp(1, max_nodes);
+    }
+    1
 }
 
 async fn discover_org_flare_repos(org: &str) -> Result<Vec<String>, String> {
@@ -3691,5 +3756,33 @@ flare run JMNI-Labs/Qwen3.8-Flash-Next-CSF-QAD-FLARE@gb10-tp2 \
         assert_eq!(flags.mtp_adaptive_verification_alpha, Some(0.5));
         assert_eq!(flags.lossless_kv_compression.as_deref(), Some("gpu"));
         assert_eq!(flags.port, Some(8000));
+
+        // Memory-aware TP suggestion for large cores whose branch omits `-tpN`.
+        let big_gb10 = CoreBranchVariant {
+            revision: "gb10".into(),
+            platform: "gb10".into(),
+            tp_size: None,
+            archive: false,
+            target_commit: "deadbeef".into(),
+            matches_cluster: true,
+            compat_note: None,
+            total_bytes: Some(483 * 1024 * 1024 * 1024),
+            file_count: Some(12),
+            has_engram: Some(true),
+            has_publisher_json: Some(true),
+            dir_name: "demo-gb10".into(),
+            flare_command: String::new(),
+            hf_command: String::new(),
+            local_status: "not_downloaded",
+            cached_on_nodes: Vec::new(),
+        };
+        let spark_mem = 122 * 1024 * 1024 * 1024;
+        assert_eq!(infer_recommended_tp(Some(&big_gb10), &[], Some(spark_mem), 4), 4);
+        let small_gb10 = CoreBranchVariant {
+            total_bytes: Some(40 * 1024 * 1024 * 1024),
+            has_engram: Some(false),
+            ..big_gb10
+        };
+        assert_eq!(infer_recommended_tp(Some(&small_gb10), &[], Some(spark_mem), 4), 1);
     }
 }

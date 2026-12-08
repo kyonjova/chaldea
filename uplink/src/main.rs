@@ -600,7 +600,10 @@ fn status(directory: &Path, state_dir: &Path) -> Result<ExitCode, Failure> {
             Ok(rt) => match rt.block_on(client.get_json("/api/health")) {
                 Ok(health) => {
                     let ver = health["version"].as_str().unwrap_or("?");
-                    let flare = health["flare"]["version"].as_str().unwrap_or("unknown");
+                    let raw_flare = health["flare"]["version"].as_str().unwrap_or("unknown");
+                    let flare = raw_flare
+                        .strip_prefix("flare ")
+                        .unwrap_or(raw_flare);
                     let stream = &health["metrics_stream"];
                     let alive = stream["alive"].as_bool().unwrap_or(false);
                     let samples = stream["samples"].as_u64().unwrap_or(0);

@@ -97,7 +97,7 @@ pub fn resolve_registry(config: &Config) -> Vec<ResolvedTool> {
                 program: config.astrolabe.program.clone(),
                 version_args: vec!["--version".into()],
                 description: "HyperFlare cluster smoke test & benchmark runner".into(),
-                check: ToolCheckKind::GithubCommit,
+                check: ToolCheckKind::GithubRelease,
                 repo: Some("original-el8/astrolabe".into()),
                 package: None,
                 install_hint: Some(
@@ -123,11 +123,11 @@ pub fn resolve_registry(config: &Config) -> Vec<ResolvedTool> {
             ResolvedTool {
                 name: "corona".into(),
                 program: PathBuf::from("corona"),
-                version_args: vec!["--version".into()],
+                version_args: vec!["--help".into()],
                 description:
                     "Standalone GPU/Flare TUI (optional — chaldea top embeds Corona telemetry natively)"
                         .into(),
-                check: ToolCheckKind::GithubCommit,
+                check: ToolCheckKind::GithubRelease,
                 repo: Some("original-el8/corona".into()),
                 package: None,
                 install_hint: Some(
@@ -217,9 +217,80 @@ fn find_on_path(program: &Path) -> Option<PathBuf> {
     None
 }
 
+/// Strip ANSI CSI/OSC escape sequences so version probes never return raw terminal styling.
+pub fn strip_ansi(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == 0x1b && i + 1 < bytes.len() {
+            if bytes[i + 1] == b'[' {
+                i += 2;
+                while i < bytes.len() && !(0x40..=0x7E).contains(&bytes[i]) {
+                    i += 1;
+                }
+                if i < bytes.len() {
+                    i += 1;
+                }
+                continue;
+            } else if bytes[i + 1] == b']' {
+                i += 2;
+                while i < bytes.len() && bytes[i] != 0x07 {
+                    if bytes[i] == 0x1b && bytes.get(i + 1) == Some(&b'\\') {
+                        i += 2;
+                        break;
+                    }
+                    i += 1;
+                }
+                if i < bytes.len() && bytes[i] == 0x07 {
+                    i += 1;
+                }
+                continue;
+            }
+        }
+        if let Some(ch) = input[i..].chars().next() {
+            if !ch.is_control() || ch == '\n' || ch == '\t' {
+                out.push(ch);
+            }
+            i += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    out
+}
+
+/// Extract the cleanest version line from tool stdout/stderr: strips ANSI codes, prefers the
+/// first line containing a semver tuple (handles multi-line `hf version` banners), and strips
+/// `--help` description suffixes after ` — `.
+pub fn extract_version_line(stdout: &str, stderr: &str) -> Option<String> {
+    let clean_out = strip_ansi(stdout);
+    let clean_err = strip_ansi(stderr);
+    let lines: Vec<String> = clean_out
+        .lines()
+        .chain(clean_err.lines())
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .map(|l| {
+            l.split_once(" — ")
+                .or_else(|| l.split_once(" -- "))
+                .map_or(l, |(head, _)| head.trim())
+                .to_owned()
+        })
+        .filter(|l| !l.is_empty())
+        .collect();
+    if let Some(with_ver) = lines.iter().find(|l| extract_semver(l).is_some()) {
+        return Some(with_ver.clone());
+    }
+    lines.into_iter().next()
+}
+
 async fn probe_version(program: &Path, args: &[String]) -> Option<String> {
     let mut cmd = Command::new(program);
     cmd.args(args)
+        .env("NO_COLOR", "1")
+        .env("CLICOLOR", "0")
+        .env("TERM", "dumb")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -232,29 +303,8 @@ async fn probe_version(program: &Path, args: &[String]) -> Option<String> {
         return None;
     }
     let stdout = String::from_utf8_lossy(&output.stdout);
-    let first = stdout
-        .lines()
-        .map(str::trim)
-        .find(|l| !l.is_empty())
-        .or_else(|| {
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            stderr
-                .lines()
-                .map(str::trim)
-                .find(|l| !l.is_empty())
-                .map(|_| "")
-        });
-    match first {
-        Some(s) if !s.is_empty() => Some(s.to_owned()),
-        _ => {
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            stderr
-                .lines()
-                .map(str::trim)
-                .find(|l| !l.is_empty())
-                .map(str::to_owned)
-        }
-    }
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    extract_version_line(&stdout, &stderr)
 }
 
 async fn fetch_json_via_curl(url: &str) -> Result<Value, String> {
@@ -322,16 +372,35 @@ async fn query_upstream(tool: &ResolvedTool) -> UpstreamInfo {
             };
             let url = format!("https://api.github.com/repos/{repo}/releases/latest");
             match fetch_json_via_curl(&url).await {
-                Ok(v) => UpstreamInfo {
+                Ok(v) if v["tag_name"].as_str().is_some() => UpstreamInfo {
                     latest: v["tag_name"].as_str().map(str::to_owned),
                     published_at: v["published_at"].as_str().map(str::to_owned),
                     url: v["html_url"].as_str().map(str::to_owned),
                     error: None,
                 },
-                Err(e) => UpstreamInfo {
-                    error: Some(e),
-                    ..UpstreamInfo::default()
-                },
+                _ => {
+                    // Fallback to latest commit on repos without published GitHub Releases.
+                    let commit_url = format!("https://api.github.com/repos/{repo}/commits?per_page=1");
+                    match fetch_json_via_curl(&commit_url).await {
+                        Ok(v) => {
+                            let first = v.as_array().and_then(|a| a.first());
+                            UpstreamInfo {
+                                latest: first
+                                    .and_then(|c| c["sha"].as_str())
+                                    .map(|s| s.chars().take(7).collect::<String>()),
+                                published_at: first
+                                    .and_then(|c| c["commit"]["committer"]["date"].as_str())
+                                    .map(str::to_owned),
+                                url: first.and_then(|c| c["html_url"].as_str()).map(str::to_owned),
+                                error: None,
+                            }
+                        }
+                        Err(e) => UpstreamInfo {
+                            error: Some(e),
+                            ..UpstreamInfo::default()
+                        },
+                    }
+                }
             }
         }
         ToolCheckKind::GithubCommit => {
@@ -561,6 +630,15 @@ mod tests {
         assert_eq!(
             compare_update(ToolCheckKind::None, Some("flare 0.0.0"), Some("0.5.1")),
             None
+        );
+        // Strip ANSI and pick real semver line from multi-line `hf version` and `corona --help`.
+        assert_eq!(
+            extract_version_line("\x1b[32m✓ hf version\x1b[0m\nhuggingface_hub version: 1.2.3\n", ""),
+            Some("huggingface_hub version: 1.2.3".to_owned())
+        );
+        assert_eq!(
+            extract_version_line("corona 0.1.0 — Modular NVIDIA GPU dashboard\n\nUSAGE:\n", ""),
+            Some("corona 0.1.0".to_owned())
         );
     }
 }
