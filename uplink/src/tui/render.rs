@@ -10,7 +10,7 @@
 use std::fmt::Write as _;
 
 use super::state::{ClusterState, GpuView, LiveGroupView, Modal, NodeView};
-use super::theme::{CapStyle, Rgb, Theme, lerp_rgb, sample_gradient, temp_color};
+use super::theme::{CapStyle, Rgb, THEMES, Theme, lerp_rgb, sample_gradient, temp_color};
 use super::ui::{
     BOLD, RESET, SPARKS, STAR_FRAMES, animated_gradient_text, bg, clip_plain, draw_card,
     draw_modal_card, fg, fmt_bytes_gib, fmt_compact_int, fmt_gib_pair, fmt_num, fmt_uptime,
@@ -2478,7 +2478,7 @@ fn render_modal(ctx: &RenderCtx<'_>, modal: &Modal, cols: usize, rows: usize) ->
                 ("q", "Quit chaldea top (or Ctrl-C)"),
             ];
 
-            let theme_val = format!("theme: {} (press [t] now to cycle)", t.name);
+            let theme_val = format!("theme: {} (press [t] for theme list)", t.name);
             let caps_val = format!("pill endcaps: {} (press [c] now to toggle)", ctx.caps.name());
             let right_rows: [(&str, String); 10] = [
                 ("t", theme_val),
@@ -2592,7 +2592,7 @@ fn render_modal(ctx: &RenderCtx<'_>, modal: &Modal, cols: usize, rows: usize) ->
 
             body.push(String::new());
             body.push(format!(
-                "{}[t]{} cycle theme   {}[c]{} toggle caps   {}[m/v/b]{} jump to panel   {}[Esc/h]{} close{}",
+                "{}[t]{} themes   {}[c]{} toggle caps   {}[m/v/b]{} jump to panel   {}[Esc/h]{} close{}",
                 fg(t.violet),
                 fg(t.muted),
                 fg(t.violet),
@@ -2610,6 +2610,62 @@ fn render_modal(ctx: &RenderCtx<'_>, modal: &Modal, cols: usize, rows: usize) ->
                 &body,
                 w,
                 t.aqua,
+                t.pill_bg,
+            )
+        }
+        Modal::Themes { selected, .. } => {
+            let w = cols.saturating_sub(8).clamp(62, 92);
+            let inner = w.saturating_sub(4);
+            let clamped = (*selected).min(THEMES.len().saturating_sub(1));
+            let mut body = Vec::with_capacity(THEMES.len() + 3);
+            for (idx, th) in THEMES.iter().enumerate() {
+                let is_sel = idx == clamped;
+                let marker = if is_sel { "▸" } else { " " };
+                let swatch = format!(
+                    "{}██{}██{}██{}██{}",
+                    fg(th.aqua),
+                    fg(th.violet),
+                    fg(th.ok),
+                    fg(th.coral),
+                    RESET
+                );
+                let name_col = if is_sel { t.specular } else { t.text };
+                let desc_budget = inner.saturating_sub(26);
+                let line = format!(
+                    "{}{}{marker}{} {swatch} {}{:<11}{} {}{}{}",
+                    fg(t.aqua),
+                    BOLD,
+                    RESET,
+                    fg(name_col),
+                    th.name,
+                    RESET,
+                    fg(t.muted),
+                    clip_plain(th.desc, desc_budget),
+                    RESET
+                );
+                if is_sel {
+                    body.push(format!("{}{}{}", bg(t.hero_bg), pad_ansi(&line, inner), RESET));
+                } else {
+                    body.push(line);
+                }
+            }
+            body.push(String::new());
+            body.push(format!(
+                "{}[↑/↓]{} live preview   {}[Enter]{} apply & save   {}[Esc]{} cancel{}",
+                fg(t.aqua),
+                fg(t.muted),
+                fg(t.aqua),
+                fg(t.muted),
+                fg(t.aqua),
+                fg(t.muted),
+                RESET
+            ));
+            draw_modal_card(
+                &format!(" {}{}✦ COLOR THEMES{} ", fg(t.violet), BOLD, RESET),
+                &format!(" {} ", THEMES.len()),
+                &body,
+                w,
+                t.violet,
                 t.pill_bg,
             )
         }
@@ -2832,7 +2888,7 @@ fn render_footer(ctx: &RenderCtx<'_>, cols: usize) -> String {
         items.insert(3, ("x", "cancel op".to_owned()));
     }
     let sep = format!("  {}·{}  ", fg(t.sep), RESET);
-    let mut out = String::from(" ");
+    let mut out = String::new();
     for (idx, (k, v)) in items.iter().enumerate() {
         let seg = format!(
             "{}{}[{k}]{} {}{v}{}",
@@ -2843,13 +2899,14 @@ fn render_footer(ctx: &RenderCtx<'_>, cols: usize) -> String {
             RESET
         );
         let cand = if idx == 0 {
-            format!("{out}{seg}")
+            seg
         } else {
             format!("{out}{sep}{seg}")
         };
-        if visible_len(&cand) <= cols.saturating_sub(1) {
+        if visible_len(&cand) <= cols.saturating_sub(2) {
             out = cand;
         }
     }
-    out
+    let pad = cols.saturating_sub(visible_len(&out)) / 2;
+    format!("{}{out}", " ".repeat(pad))
 }
