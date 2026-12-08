@@ -541,22 +541,120 @@ pub fn draw_modal_card(
         .collect()
 }
 
-/// Center `modal` lines vertically and horizontally over `frame_lines` (keeping header/footer).
+/// Extract visible columns `[start_col, end_col)` from an ANSI-styled line, preserving
+/// active SGR styling across the cut and padding with spaces up to `end_col - start_col`.
+fn slice_ansi_cols(s: &str, start_col: usize, end_col: usize) -> String {
+    if end_col <= start_col {
+        return String::new();
+    }
+    let want = end_col - start_col;
+    let bytes = s.as_bytes();
+    let mut i = 0usize;
+    let mut col = 0usize;
+    let mut active_sgr = String::new();
+    let mut out = String::new();
+    let mut emitted_sgr = false;
+    let mut written_cols = 0usize;
+
+    while i < bytes.len() && col < end_col {
+        if bytes[i] == 0x1b && i + 1 < bytes.len() && bytes[i + 1] == b'[' {
+            let seq_start = i;
+            i += 2;
+            while i < bytes.len() && !(0x40..=0x7E).contains(&bytes[i]) {
+                i += 1;
+            }
+            if i < bytes.len() {
+                i += 1;
+            }
+            let seq = &s[seq_start..i];
+            if seq == RESET || seq == "\x1b[m" {
+                active_sgr.clear();
+            } else if seq.ends_with('m') {
+                active_sgr.push_str(seq);
+            }
+            if col >= start_col && emitted_sgr {
+                out.push_str(seq);
+            }
+            continue;
+        }
+        let Some(ch) = s[i..].chars().next() else {
+            break;
+        };
+        let cw = char_width(ch);
+        i += ch.len_utf8();
+        let next_col = col + cw;
+        if next_col <= start_col {
+            col = next_col;
+            continue;
+        }
+        if col < start_col && next_col > start_col {
+            // Wide glyph straddles start_col: emit a space for the visible trailing half.
+            if !emitted_sgr {
+                out.push_str(&active_sgr);
+                emitted_sgr = true;
+            }
+            out.push(' ');
+            written_cols += 1;
+            col = next_col;
+            continue;
+        }
+        if next_col > end_col {
+            // Wide glyph straddles end_col: pad with space instead of overflowing.
+            break;
+        }
+        if !emitted_sgr {
+            out.push_str(&active_sgr);
+            emitted_sgr = true;
+        }
+        out.push(ch);
+        written_cols += cw;
+        col = next_col;
+    }
+
+    if written_cols > 0 {
+        out.push_str(RESET);
+    }
+    if written_cols < want {
+        for _ in 0..(want - written_cols) {
+            out.push(' ');
+        }
+    }
+    out
+}
+
+/// Composite `modal` lines horizontally centered starting at row `start_y`, preserving
+/// background content to the left and right of the modal.
+pub fn overlay_at_row(frame_lines: &mut [String], modal: &[String], cols: usize, start_y: usize) {
+    if frame_lines.len() <= 2 || modal.is_empty() {
+        return;
+    }
+    let modal_w = visible_len(&modal[0]);
+    let pad_l = cols.saturating_sub(modal_w) / 2;
+    let right_start = (pad_l + modal_w).min(cols);
+    for (idx, mline) in modal.iter().enumerate() {
+        let y = start_y + idx;
+        if y < frame_lines.len() - 1 {
+            let bg_line = &frame_lines[y];
+            let left = slice_ansi_cols(bg_line, 0, pad_l);
+            let right = if right_start < cols {
+                slice_ansi_cols(bg_line, right_start, cols)
+            } else {
+                String::new()
+            };
+            frame_lines[y] = format!("{left}{mline}{RESET}{right}");
+        }
+    }
+}
+
+/// Center `modal` lines vertically and horizontally over `frame_lines` (keeping header/footer
+/// and preserving background content to the left and right of the modal).
 pub fn overlay_centered(frame_lines: &mut [String], modal: &[String], cols: usize) {
     if frame_lines.len() <= 2 || modal.is_empty() {
         return;
     }
     let avail_h = frame_lines.len() - 2;
     let start_y = 1 + avail_h.saturating_sub(modal.len()) / 2;
-    let modal_w = visible_len(&modal[0]);
-    let pad_l = cols.saturating_sub(modal_w) / 2;
-    let left_pad = " ".repeat(pad_l);
-    for (idx, mline) in modal.iter().enumerate() {
-        let y = start_y + idx;
-        if y < frame_lines.len() - 1 {
-            frame_lines[y] = format!("{left_pad}{mline}");
-        }
-    }
+    overlay_at_row(frame_lines, modal, cols, start_y);
 }
 
 pub fn hstack_cards(
