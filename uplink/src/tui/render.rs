@@ -14,8 +14,9 @@ use super::theme::{CapStyle, Rgb, Theme, lerp_rgb, sample_gradient, temp_color};
 use super::ui::{
     BOLD, RESET, SPARKS, STAR_FRAMES, animated_gradient_text, bg, clip_plain, draw_card,
     draw_modal_card, fg, fmt_bytes_gib, fmt_compact_int, fmt_gib_pair, fmt_num, fmt_uptime,
-    fmt_watts, gradient_text, hstack_cards, overlay_centered, pad_ansi, render_arrow_stream,
-    render_gauge, render_pill, render_stacked_kv_bar, render_waveform, visible_len,
+    fmt_watts, gradient_text, hstack_cards, overlay_at_row, overlay_centered, pad_ansi,
+    render_arrow_stream, render_gauge, render_pill, render_stacked_kv_bar, render_waveform,
+    visible_len,
 };
 
 pub struct RenderCtx<'a> {
@@ -123,6 +124,7 @@ pub fn render_frame(ctx: &RenderCtx<'_>, cols: usize, rows: usize) -> String {
 
     let remaining = rows.saturating_sub(lines.len() + 2).max(6);
     lines.extend(render_flare_panel(ctx, cols, remaining));
+    let content_end = lines.len();
 
     // When Logs are open and there is vertical room below the Flare engine card, inlay the
     // logs pane directly on the bottom-left (leaving all Spark GPU cards visible above and
@@ -167,12 +169,21 @@ pub fn render_frame(ctx: &RenderCtx<'_>, cols: usize, rows: usize) -> String {
     lines.truncate(rows.saturating_sub(1));
     lines.push(render_footer(ctx, cols));
 
-    // Floating modal overlay (models, services, benchmark, help, confirm, or fallback logs).
+    // Modal overlay (models, services, benchmark, help, confirm, or fallback logs).
+    // When the modal fits cleanly in the empty space below the Flare engine panel, place it
+    // there so all Spark cards AND the live Flare panel stay 100% visible; otherwise center
+    // it while preserving left/right background columns.
     if let Some(modal) = ctx.modal
         && !modal_docked
     {
         let overlay = render_modal(ctx, modal, cols, rows);
-        overlay_centered(&mut lines, &overlay, cols);
+        let free_below = rows.saturating_sub(1).saturating_sub(content_end);
+        if free_below >= overlay.len() {
+            let start_y = content_end + (free_below - overlay.len()) / 2;
+            overlay_at_row(&mut lines, &overlay, cols, start_y);
+        } else {
+            overlay_centered(&mut lines, &overlay, cols);
+        }
     }
 
     let mut buf = String::with_capacity(cols * rows * 3);
@@ -1509,7 +1520,7 @@ fn render_active_flare_card(
             )
         } else {
             format!(
-                "{}re {:>10}/s{} ",
+                "{}REUSE {:>7}/s{} ",
                 fg(t.muted),
                 fmt_num(latest.map(|p| p.reused_tps).unwrap_or(0.0)),
                 RESET
