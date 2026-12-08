@@ -263,6 +263,7 @@ pub enum Modal {
         selected: usize,
     },
     Services {
+        node_tab: usize,
         selected: usize,
     },
     Benchmark {
@@ -294,6 +295,32 @@ pub enum ConfirmAction {
 }
 
 impl ClusterState {
+    /// Group auxiliary services by node in cluster-node order, appending any extra node names
+    /// referenced by services not currently in `self.nodes`.
+    pub fn service_node_groups(&self) -> Vec<(String, Vec<&ServiceStatus>)> {
+        let mut order: Vec<String> = self.nodes.iter().map(|n| n.name.clone()).collect();
+        for s in &self.services {
+            if !s.node.is_empty() && !order.iter().any(|n| n == &s.node) {
+                order.push(s.node.clone());
+            }
+        }
+        if order.is_empty() && !self.services.is_empty() {
+            order.push("local".to_owned());
+        }
+        order
+            .into_iter()
+            .map(|node_name| {
+                let svcs: Vec<&ServiceStatus> = self
+                    .services
+                    .iter()
+                    .filter(|s| {
+                        s.node == node_name || (s.node.is_empty() && node_name == "local")
+                    })
+                    .collect();
+                (node_name, svcs)
+            })
+            .collect()
+    }
     /// Merge a live sample payload (from `/api/metrics/stream` or `/api/metrics`).
     pub fn apply_live(&mut self, value: &Value) {
         if let Some(cluster) = value.get("cluster").and_then(Value::as_str)
