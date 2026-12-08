@@ -1,0 +1,1234 @@
+//! Interactive TUI and scriptable CLI for viewing and editing `uplink.toml` (`chaldea config`).
+//!
+//! Mutates the existing `uplink.toml` as a `toml::Table` so unrelated sections (`[tls]`,
+//! `[comfy]`, `[[service]]`, `[[catalog.recipes]]`, `[[catalog.cores]]`, `[retention]`,
+//! `[maintenance]`) are preserved intact, then validates against the strict `Config` schema
+//! before writing atomically.
+
+use std::fs;
+use std::io::{self, IsTerminal, Write};
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use crate::Failure;
+use crate::config::Config;
+use crate::prompt::{prompt_checkboxes, prompt_path, prompt_select};
+
+const RESET: &str = "\x1b[0m";
+const BOLD: &str = "\x1b[1m";
+const DIM: &str = "\x1b[2m";
+const CYAN: &str = "\x1b[36m";
+const GREEN: &str = "\x1b[32m";
+const YELLOW: &str = "\x1b[33m";
+const RED: &str = "\x1b[31m";
+
+struct ConfigDoc {
+    path: PathBuf,
+    table: toml::Table,
+    dirty: bool,
+}
+
+impl ConfigDoc {
+    fn load(config_dir: &Path) -> Result<Self, Failure> {
+        let path = config_dir.join("uplink.toml");
+        let table = if path.exists() {
+            let text = fs::read_to_string(&path)
+                .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+            toml::from_str::<toml::Table>(&text)
+                .map_err(|e| format!("cannot parse {}: {e}", path.display()))?
+        } else {
+            toml::Table::new()
+        };
+        // Ensure any existing file is schema-valid before editing.
+        let doc = Self {
+            path,
+            table,
+            dirty: false,
+        };
+        let _ = doc.effective_config()?;
+        Ok(doc)
+    }
+
+    fn effective_config(&self) -> Result<Config, Failure> {
+        let rendered = toml::to_string_pretty(&self.table)
+            .map_err(|e| format!("cannot serialize config: {e}"))?;
+        toml::from_str::<Config>(&rendered)
+            .map_err(|e| format!("invalid uplink.toml after edit: {e}").into())
+    }
+
+    fn save(&mut self) -> Result<(), Failure> {
+        let cfg = self.effective_config()?;
+        let rendered = toml::to_string_pretty(&self.table)
+            .map_err(|e| format!("cannot serialize config: {e}"))?;
+        if let Some(parent) = self.path.parent() {
+            fs::create_dir_all(parent)
+                .map_err(|e| format!("cannot create {}: {e}", parent.display()))?;
+        }
+        let has_secret = cfg
+            .notify
+            .token
+            .as_deref()
+            .is_some_and(|t| !t.trim().is_empty());
+        let mode = if has_secret { 0o600 } else { 0o644 };
+
+        let tmp = self.path.with_extension(format!("toml.tmp.{}", std::process::id()));
+        fs::write(&tmp, rendered.as_bytes())
+            .map_err(|e| format!("cannot write {}: {e}", tmp.display()))?;
+        let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(mode));
+        fs::rename(&tmp, &self.path)
+            .map_err(|e| format!("cannot replace {}: {e}", self.path.display()))?;
+        self.dirty = false;
+        Ok(())
+    }
+}
+
+fn ensure_subtable<'a>(root: &'a mut toml::Table, section: &str) -> Result<&'a mut toml::Table, Failure> {
+    let entry = root
+        .entry(section.to_owned())
+        .or_insert_with(|| toml::Value::Table(toml::Table::new()));
+    entry
+        .as_table_mut()
+        .ok_or_else(|| format!("'{section}' in uplink.toml is not a table").into())
+}
+
+fn remove_key_and_prune(root: &mut toml::Table, section: &str, key: &str) {
+    if let Some(toml::Value::Table(sub)) = root.get_mut(section) {
+        sub.remove(key);
+        if sub.is_empty() {
+            root.remove(section);
+        }
+    }
+}
+
+fn is_clear_sentinel(raw: &str) -> bool {
+    let t = raw.trim();
+    t.is_empty() || t == "-" || t.eq_ignore_ascii_case("none") || t.eq_ignore_ascii_case("unset")
+}
+
+fn parse_bool(raw: &str) -> Result<bool, Failure> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "true" | "1" | "yes" | "y" | "on" => Ok(true),
+        "false" | "0" | "no" | "n" | "off" => Ok(false),
+        other => Err(format!("invalid boolean '{other}' (expected true/false, yes/no, on/off)").into()),
+    }
+}
+
+fn parse_u64(raw: &str, key: &str, min: u64) -> Result<u64, Failure> {
+    let v: u64 = raw
+        .trim()
+        .parse()
+        .map_err(|_| format!("invalid integer for {key}: '{raw}'"))?;
+    if v < min {
+        return Err(format!("{key} must be at least {min}").into());
+    }
+    Ok(v)
+}
+
+fn set_optional_string(
+    root: &mut toml::Table,
+    section: Option<&str>,
+    key: &str,
+    raw: &str,
+) -> Result<(), Failure> {
+    if is_clear_sentinel(raw) {
+        match section {
+            Some(sec) => remove_key_and_prune(root, sec, key),
+            None => {
+                root.remove(key);
+            }
+        }
+        return Ok(());
+    }
+    let val = toml::Value::String(raw.trim().to_owned());
+    match section {
+        Some(sec) => {
+            ensure_subtable(root, sec)?.insert(key.to_owned(), val);
+        }
+        None => {
+            root.insert(key.to_owned(), val);
+        }
+    }
+    Ok(())
+}
+
+/// Apply one dotted key/value update (e.g. `notify.ntfy_url`, `catalog.cores_dir`) to a TOML table.
+pub fn set_config_key(table: &mut toml::Table, key: &str, raw_value: &str) -> Result<(), Failure> {
+    let trimmed = raw_value.trim();
+    match key {
+        // Top-level
+        "cluster" => set_optional_string(table, None, "cluster", trimmed),
+        "public_host" => set_optional_string(table, None, "public_host", trimmed),
+        "flare_metrics_url" => set_optional_string(table, None, "flare_metrics_url", trimmed),
+        "listen" => {
+            if trimmed.is_empty() {
+                return Err("listen address cannot be empty".into());
+            }
+            table.insert("listen".into(), toml::Value::String(trimmed.to_owned()));
+            Ok(())
+        }
+        "flare" => {
+            if trimmed.is_empty() {
+                return Err("flare executable path cannot be empty".into());
+            }
+            table.insert("flare".into(), toml::Value::String(trimmed.to_owned()));
+            Ok(())
+        }
+        "orbit_backend" => {
+            let v = trimmed.to_ascii_lowercase();
+            if !matches!(v.as_str(), "auto" | "cli" | "wire") {
+                return Err(format!("invalid orbit_backend '{trimmed}' (expected auto, cli, or wire)").into());
+            }
+            table.insert("orbit_backend".into(), toml::Value::String(v));
+            Ok(())
+        }
+        "start_timeout_seconds" => {
+            let n = parse_u64(trimmed, key, 10)?;
+            table.insert("start_timeout_seconds".into(), toml::Value::Integer(n as i64));
+            Ok(())
+        }
+
+        // [notify]
+        "notify.ntfy_url" => {
+            if !is_clear_sentinel(trimmed)
+                && !trimmed.starts_with("http://")
+                && !trimmed.starts_with("https://")
+            {
+                return Err("notify.ntfy_url must start with http:// or https:// (or pass 'none' to clear)".into());
+            }
+            set_optional_string(table, Some("notify"), "ntfy_url", trimmed)
+        }
+        "notify.token" => set_optional_string(table, Some("notify"), "token", trimmed),
+        "notify.on_start_failure"
+        | "notify.on_unexpected_exit"
+        | "notify.on_download_complete"
+        | "notify.on_maintenance_ready"
+        | "notify.on_thermal_throttle"
+        | "notify.on_node_unreachable"
+        | "notify.on_low_memory" => {
+            let field = key.strip_prefix("notify.").unwrap();
+            let b = parse_bool(trimmed)?;
+            ensure_subtable(table, "notify")?.insert(field.into(), toml::Value::Boolean(b));
+            Ok(())
+        }
+        "notify.node_unreachable_after_seconds" => {
+            let n = parse_u64(trimmed, key, 5)?;
+            ensure_subtable(table, "notify")?
+                .insert("node_unreachable_after_seconds".into(), toml::Value::Integer(n as i64));
+            Ok(())
+        }
+        "notify.low_memory_gib" => {
+            let n = parse_u64(trimmed, key, 1)?;
+            ensure_subtable(table, "notify")?
+                .insert("low_memory_gib".into(), toml::Value::Integer(n as i64));
+            Ok(())
+        }
+
+        // [catalog]
+        "catalog.models_dir" => {
+            if trimmed.is_empty() {
+                return Err("catalog.models_dir cannot be empty".into());
+            }
+            ensure_subtable(table, "catalog")?
+                .insert("models_dir".into(), toml::Value::String(trimmed.to_owned()));
+            Ok(())
+        }
+        "catalog.cores_dir" => set_optional_string(table, Some("catalog"), "cores_dir", trimmed),
+        "catalog.hf_program" => {
+            if trimmed.is_empty() {
+                return Err("catalog.hf_program cannot be empty".into());
+            }
+            ensure_subtable(table, "catalog")?
+                .insert("hf_program".into(), toml::Value::String(trimmed.to_owned()));
+            Ok(())
+        }
+        "catalog.cache_ttl_seconds" => {
+            let n = parse_u64(trimmed, key, 60)?;
+            ensure_subtable(table, "catalog")?
+                .insert("cache_ttl_seconds".into(), toml::Value::Integer(n as i64));
+            Ok(())
+        }
+        "catalog.timeout_seconds" => {
+            let n = parse_u64(trimmed, key, 60)?;
+            ensure_subtable(table, "catalog")?
+                .insert("timeout_seconds".into(), toml::Value::Integer(n as i64));
+            Ok(())
+        }
+
+        // [topology]
+        "topology.kind" => {
+            let v = trimmed.to_ascii_lowercase();
+            if !matches!(v.as_str(), "ring" | "chain" | "switched") {
+                return Err(format!("invalid topology.kind '{trimmed}' (expected ring, chain, or switched)").into());
+            }
+            ensure_subtable(table, "topology")?
+                .insert("kind".into(), toml::Value::String(v));
+            Ok(())
+        }
+        "topology.shared_models_mount" => {
+            set_optional_string(table, Some("topology"), "shared_models_mount", trimmed)
+        }
+
+        // [ssh]
+        "ssh.enabled" => {
+            let b = parse_bool(trimmed)?;
+            ensure_subtable(table, "ssh")?.insert("enabled".into(), toml::Value::Boolean(b));
+            Ok(())
+        }
+        "ssh.user" => set_optional_string(table, Some("ssh"), "user", trimmed),
+        "ssh.interval_seconds" => {
+            let n = parse_u64(trimmed, key, 1)?;
+            ensure_subtable(table, "ssh")?
+                .insert("interval_seconds".into(), toml::Value::Integer(n as i64));
+            Ok(())
+        }
+
+        // [astrolabe]
+        "astrolabe.program" => {
+            if trimmed.is_empty() {
+                return Err("astrolabe.program cannot be empty".into());
+            }
+            ensure_subtable(table, "astrolabe")?
+                .insert("program".into(), toml::Value::String(trimmed.to_owned()));
+            Ok(())
+        }
+        "astrolabe.timeout_seconds" => {
+            let n = parse_u64(trimmed, key, 10)?;
+            ensure_subtable(table, "astrolabe")?
+                .insert("timeout_seconds".into(), toml::Value::Integer(n as i64));
+            Ok(())
+        }
+
+        other => Err(format!(
+            "unknown config key '{other}'. Run `chaldea config show` to inspect supported keys or `chaldea config` for the interactive menu."
+        )
+        .into()),
+    }
+}
+
+pub fn run_path(config_dir: &Path) -> Result<(), Failure> {
+    println!("{}", config_dir.join("uplink.toml").display());
+    Ok(())
+}
+
+pub fn run_show(config_dir: &Path) -> Result<(), Failure> {
+    let doc = ConfigDoc::load(config_dir)?;
+    let cfg = doc.effective_config()?;
+    let exists_tag = if doc.path.exists() { "" } else { " (not created yet — showing defaults)" };
+    println!("Config file: {}{exists_tag}\n", doc.path.display());
+
+    println!("[general]");
+    println!("  cluster                    = {}", opt_display(cfg.cluster.as_deref(), "(Orbit default)"));
+    println!("  orbit_backend              = {}", cfg.orbit_backend.as_str());
+    println!("  listen                     = {}", cfg.listen);
+    println!("  public_host                = {}", opt_display(cfg.public_host.as_deref(), "(auto)"));
+    println!("  flare                      = {}", cfg.flare.display());
+    println!("  tls                        = {}", if cfg.tls.is_some() { "enabled" } else { "disabled" });
+    println!("  start_timeout_seconds      = {}", cfg.start_timeout_seconds);
+
+    println!("\n[topology]");
+    println!("  topology.kind              = {}", cfg.topology.kind.as_str());
+    println!(
+        "  topology.shared_models_mount = {}",
+        cfg.topology
+            .shared_models_mount
+            .as_deref()
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|| "(unset)".into())
+    );
+
+    println!("\n[catalog]");
+    println!("  catalog.models_dir         = {}", cfg.catalog.models_dir.display());
+    println!(
+        "  catalog.cores_dir          = {}",
+        cfg.catalog
+            .cores_dir
+            .as_deref()
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|| format!("{} (default)", cfg.catalog.effective_cores_dir().display()))
+    );
+    println!("  catalog.hf_program         = {}", cfg.catalog.hf_program.display());
+    println!("  catalog.cache_ttl_seconds  = {}", cfg.catalog.cache_ttl_seconds);
+    println!("  catalog.timeout_seconds    = {}", cfg.catalog.timeout_seconds);
+
+    println!("\n[notify]");
+    println!(
+        "  notify.ntfy_url            = {}",
+        opt_display(cfg.notify.ntfy_url.as_deref(), "(disabled)")
+    );
+    println!(
+        "  notify.token               = {}",
+        if cfg.notify.token.as_deref().is_some_and(|t| !t.trim().is_empty()) {
+            "[set]"
+        } else {
+            "(unset)"
+        }
+    );
+    println!("  notify.on_start_failure    = {}", cfg.notify.on_start_failure);
+    println!("  notify.on_unexpected_exit  = {}", cfg.notify.on_unexpected_exit);
+    println!("  notify.on_download_complete = {}", cfg.notify.on_download_complete);
+    println!("  notify.on_maintenance_ready = {}", cfg.notify.on_maintenance_ready);
+    println!("  notify.on_thermal_throttle = {}", cfg.notify.on_thermal_throttle);
+    println!("  notify.on_node_unreachable = {}", cfg.notify.on_node_unreachable);
+    println!(
+        "  notify.node_unreachable_after_seconds = {}",
+        cfg.notify.node_unreachable_after_seconds
+    );
+    println!("  notify.on_low_memory       = {}", cfg.notify.on_low_memory);
+    println!("  notify.low_memory_gib      = {}", cfg.notify.low_memory_gib);
+
+    println!("\n[ssh]");
+    println!("  ssh.enabled                = {}", cfg.ssh.enabled);
+    println!("  ssh.user                   = {}", opt_display(cfg.ssh.user.as_deref(), "(current user)"));
+    println!("  ssh.interval_seconds       = {}", cfg.ssh.interval_seconds);
+
+    println!("\n[astrolabe]");
+    println!("  astrolabe.program          = {}", cfg.astrolabe.program.display());
+    println!("  astrolabe.timeout_seconds  = {}", cfg.astrolabe.timeout_seconds);
+
+    if cfg.comfy.is_some() || !cfg.services.is_empty() {
+        println!("\n[services]");
+        println!("  [comfy] configured         = {}", cfg.comfy.is_some());
+        println!("  [[service]] entries        = {}", cfg.services.len());
+    }
+    Ok(())
+}
+
+pub fn run_set(config_dir: &Path, key: &str, value: &str) -> Result<(), Failure> {
+    let mut doc = ConfigDoc::load(config_dir)?;
+    set_config_key(&mut doc.table, key, value)?;
+    doc.dirty = true;
+    doc.save()?;
+    let shown = if key == "notify.token" && !is_clear_sentinel(value) {
+        "[REDACTED]"
+    } else if is_clear_sentinel(value) {
+        "(unset)"
+    } else {
+        value.trim()
+    };
+    println!("Updated {key} = {shown} in {}", doc.path.display());
+    if systemd_uplink_active() {
+        println!("Note: chaldea-uplink.service is running; restart it with `systemctl --user restart chaldea-uplink.service` to apply.");
+    }
+    Ok(())
+}
+
+fn opt_display<'a>(v: Option<&'a str>, fallback: &'a str) -> &'a str {
+    v.map(str::trim).filter(|s| !s.is_empty()).unwrap_or(fallback)
+}
+
+fn clear_screen(doc: &ConfigDoc, subtitle: &str) {
+    print!("\x1b[2J\x1b[H");
+    let badge = if doc.dirty {
+        format!("  {YELLOW}[unsaved changes]{RESET}")
+    } else {
+        format!("  {DIM}[saved]{RESET}")
+    };
+    println!("{BOLD}{CYAN}Chaldea Config{RESET}  {DIM}{}{RESET}{badge}", doc.path.display());
+    if !subtitle.is_empty() {
+        println!("{DIM}{subtitle}{RESET}");
+    }
+    println!();
+    let _ = io::stdout().flush();
+}
+
+fn prompt_line_keep(label: &str, current: &str, allow_clear: bool) -> io::Result<Option<String>> {
+    let clear_hint = if allow_clear { ", '-' to clear" } else { "" };
+    print!("{label} [{current}] {DIM}(Enter to keep{clear_hint}){RESET}: ");
+    io::stdout().flush()?;
+    let mut line = String::new();
+    io::stdin().read_line(&mut line)?;
+    let trimmed = line.trim();
+    if trimmed.is_empty() {
+        Ok(None)
+    } else {
+        Ok(Some(trimmed.to_owned()))
+    }
+}
+
+fn prompt_secret_keep(label: &str, is_set: bool) -> io::Result<Option<String>> {
+    let state = if is_set { "currently set" } else { "unset" };
+    print!("{label} [{state}] {DIM}(hidden input; Enter to keep, '-' to clear){RESET}: ");
+    io::stdout().flush()?;
+
+    // Temporarily disable terminal ECHO while reading the bearer token.
+    let mut orig = std::mem::MaybeUninit::<libc::termios>::zeroed();
+    let mut restored = false;
+    let orig_termios = if unsafe { libc::tcgetattr(libc::STDIN_FILENO, orig.as_mut_ptr()) } == 0 {
+        let orig = unsafe { orig.assume_init() };
+        let mut no_echo = orig;
+        no_echo.c_lflag &= !libc::ECHO;
+        if unsafe { libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, &no_echo) } == 0 {
+            restored = true;
+            Some(orig)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    let mut line = String::new();
+    let read_res = io::stdin().read_line(&mut line);
+
+    if restored && let Some(orig) = orig_termios {
+        unsafe {
+            let _ = libc::tcsetattr(libc::STDIN_FILENO, libc::TCSADRAIN, &orig);
+        }
+    }
+    println!();
+
+    read_res?;
+    let trimmed = line.trim();
+    if trimmed.is_empty() {
+        Ok(None)
+    } else {
+        Ok(Some(trimmed.to_owned()))
+    }
+}
+
+fn pause_message(msg: &str) {
+    println!("\n{msg}");
+    print!("{DIM}Press Enter to continue...{RESET}");
+    let _ = io::stdout().flush();
+    let mut buf = String::new();
+    let _ = io::stdin().read_line(&mut buf);
+}
+
+fn systemd_uplink_active() -> bool {
+    Command::new("systemctl")
+        .args(["--user", "is-active", "--quiet", "chaldea-uplink.service"])
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
+fn prompt_yes_no_inline(question: &str, default: bool) -> io::Result<bool> {
+    let hint = if default { "[Y/n]" } else { "[y/N]" };
+    print!("{question} {hint}: ");
+    io::stdout().flush()?;
+    let mut line = String::new();
+    io::stdin().read_line(&mut line)?;
+    let t = line.trim().to_ascii_lowercase();
+    if t.is_empty() {
+        Ok(default)
+    } else {
+        Ok(t == "y" || t == "yes")
+    }
+}
+
+pub fn run_interactive(config_dir: &Path) -> Result<(), Failure> {
+    if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
+        return Err(
+            "interactive `chaldea config` requires a TTY; use `chaldea config show` or `chaldea config set <key> <value>`"
+                .into(),
+        );
+    }
+
+    let mut doc = ConfigDoc::load(config_dir)?;
+    let mut main_cursor = 0usize;
+
+    loop {
+        let cfg = doc.effective_config()?;
+        clear_screen(&doc, "Use ↑/↓ and Enter to edit settings. Save before exiting.");
+
+        let notify_enabled_count = [
+            cfg.notify.on_start_failure,
+            cfg.notify.on_unexpected_exit,
+            cfg.notify.on_download_complete,
+            cfg.notify.on_maintenance_ready,
+            cfg.notify.on_thermal_throttle,
+            cfg.notify.on_node_unreachable,
+            cfg.notify.on_low_memory,
+        ]
+        .into_iter()
+        .filter(|&b| b)
+        .count();
+        let notify_summary = match cfg.notify.ntfy_url.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            Some(url) => format!("{url} ({notify_enabled_count}/7 alerts on)"),
+            None => "disabled (set ntfy URL + test)".to_owned(),
+        };
+        let storage_summary = format!(
+            "models={}  cores={}",
+            cfg.catalog.models_dir.display(),
+            cfg.catalog.effective_cores_dir().display()
+        );
+        let cluster_summary = format!(
+            "cluster={}  topology={}  backend={}",
+            opt_display(cfg.cluster.as_deref(), "auto"),
+            cfg.topology.kind.as_str(),
+            cfg.orbit_backend.as_str()
+        );
+        let net_summary = format!(
+            "listen={}  ssh={}",
+            cfg.listen,
+            if cfg.ssh.enabled { "on" } else { "off" }
+        );
+        let bench_summary = format!(
+            "program={}  timeout={}s",
+            cfg.astrolabe.program.display(),
+            cfg.astrolabe.timeout_seconds
+        );
+        let save_desc = if doc.dirty {
+            "write changes to uplink.toml".to_owned()
+        } else {
+            "no pending changes".to_owned()
+        };
+
+        let items = vec![
+            ("Notifications ([notify])".to_owned(), notify_summary),
+            ("Storage & Catalog ([catalog])".to_owned(), storage_summary),
+            ("Cluster & Topology".to_owned(), cluster_summary),
+            ("Network & SSH".to_owned(), net_summary),
+            ("Benchmarks ([astrolabe])".to_owned(), bench_summary),
+            ("Save & Exit".to_owned(), save_desc),
+            ("Discard & Exit".to_owned(), "exit without saving".to_owned()),
+        ];
+
+        match prompt_select("Select a configuration section:", &items, main_cursor)? {
+            Some(0) => {
+                main_cursor = 0;
+                edit_notify_menu(&mut doc)?;
+            }
+            Some(1) => {
+                main_cursor = 1;
+                edit_catalog_menu(&mut doc)?;
+            }
+            Some(2) => {
+                main_cursor = 2;
+                edit_cluster_menu(&mut doc)?;
+            }
+            Some(3) => {
+                main_cursor = 3;
+                edit_network_menu(&mut doc)?;
+            }
+            Some(4) => {
+                main_cursor = 4;
+                edit_astrolabe_menu(&mut doc)?;
+            }
+            Some(5) => {
+                if doc.dirty {
+                    doc.save()?;
+                    println!("\n{GREEN}Saved {}{RESET}", doc.path.display());
+                    if systemd_uplink_active() {
+                        if prompt_yes_no_inline(
+                            "Restart chaldea-uplink.service now to apply changes?",
+                            true,
+                        )? {
+                            let st = Command::new("systemctl")
+                                .args(["--user", "restart", "chaldea-uplink.service"])
+                                .status();
+                            match st {
+                                Ok(s) if s.success() => {
+                                    println!("{GREEN}Restarted chaldea-uplink.service.{RESET}");
+                                }
+                                _ => {
+                                    println!("{YELLOW}Could not restart chaldea-uplink.service automatically; run `systemctl --user restart chaldea-uplink.service`.{RESET}");
+                                }
+                            }
+                        }
+                    } else {
+                        println!(
+                            "{DIM}If Uplink is already running, restart it (`chaldea uplink stop && chaldea uplink --detach`) to apply.{RESET}"
+                        );
+                    }
+                } else {
+                    println!("\nNo changes made.");
+                }
+                return Ok(());
+            }
+            Some(6) | None => {
+                if doc.dirty
+                    && !prompt_yes_no_inline("\nYou have unsaved changes. Discard and exit?", false)?
+                {
+                    continue;
+                }
+                println!("\nExited without saving.");
+                return Ok(());
+            }
+            _ => {}
+        }
+    }
+}
+
+fn edit_notify_menu(doc: &mut ConfigDoc) -> Result<(), Failure> {
+    let mut cursor = 0usize;
+    loop {
+        let cfg = doc.effective_config()?;
+        let n = &cfg.notify;
+        clear_screen(doc, "Notifications ([notify]) — ntfy push alerts");
+
+        let triggers_on = [
+            n.on_start_failure,
+            n.on_unexpected_exit,
+            n.on_download_complete,
+            n.on_maintenance_ready,
+            n.on_thermal_throttle,
+            n.on_node_unreachable,
+            n.on_low_memory,
+        ]
+        .into_iter()
+        .filter(|&b| b)
+        .count();
+
+        let items = vec![
+            (
+                "ntfy_url".to_owned(),
+                opt_display(n.ntfy_url.as_deref(), "(disabled)").to_owned(),
+            ),
+            (
+                "token (Bearer)".to_owned(),
+                if n.token.as_deref().is_some_and(|t| !t.trim().is_empty()) {
+                    "[set]".to_owned()
+                } else {
+                    "(unset)".to_owned()
+                },
+            ),
+            (
+                "Alert triggers (checkboxes)".to_owned(),
+                format!("{triggers_on}/7 enabled"),
+            ),
+            (
+                "node_unreachable_after_seconds".to_owned(),
+                format!("{} s", n.node_unreachable_after_seconds),
+            ),
+            ("low_memory_gib".to_owned(), format!("{} GiB", n.low_memory_gib)),
+            (
+                "Send test ntfy alert now".to_owned(),
+                if n.ntfy_url.is_some() {
+                    "POST a test message to ntfy_url".to_owned()
+                } else {
+                    "set ntfy_url first".to_owned()
+                },
+            ),
+            ("← Back".to_owned(), String::new()),
+        ];
+
+        match prompt_select("Notifications settings:", &items, cursor)? {
+            Some(0) => {
+                cursor = 0;
+                println!();
+                let cur = opt_display(n.ntfy_url.as_deref(), "disabled");
+                if let Some(val) = prompt_line_keep(
+                    "ntfy topic URL (e.g. https://ntfy.sh/my-cluster)",
+                    cur,
+                    true,
+                )? {
+                    if let Err(e) = set_config_key(&mut doc.table, "notify.ntfy_url", &val) {
+                        pause_message(&format!("{RED}Error: {e}{RESET}"));
+                    } else {
+                        doc.dirty = true;
+                    }
+                }
+            }
+            Some(1) => {
+                cursor = 1;
+                println!();
+                let is_set = n.token.as_deref().is_some_and(|t| !t.trim().is_empty());
+                if let Some(val) = prompt_secret_keep("ntfy Bearer token", is_set)? {
+                    if let Err(e) = set_config_key(&mut doc.table, "notify.token", &val) {
+                        pause_message(&format!("{RED}Error: {e}{RESET}"));
+                    } else {
+                        doc.dirty = true;
+                    }
+                }
+            }
+            Some(2) => {
+                cursor = 2;
+                println!();
+                let toggles: [(&str, &str, bool); 7] = [
+                    ("notify.on_start_failure", "model start / switch failures", n.on_start_failure),
+                    ("notify.on_unexpected_exit", "serving group crash or OOM exit 137", n.on_unexpected_exit),
+                    ("notify.on_download_complete", "HF model / core download finished", n.on_download_complete),
+                    ("notify.on_maintenance_ready", "Spark OS/firmware update ready or failed", n.on_maintenance_ready),
+                    ("notify.on_thermal_throttle", "GPU HW/SW thermal throttling", n.on_thermal_throttle),
+                    ("notify.on_node_unreachable", "Spark node offline & recovery", n.on_node_unreachable),
+                    ("notify.on_low_memory", "unified RAM below low_memory_gib", n.on_low_memory),
+                ];
+                let box_items: Vec<(String, String, bool)> = toggles
+                    .iter()
+                    .map(|(k, desc, on)| {
+                        (
+                            k.strip_prefix("notify.").unwrap_or(k).to_owned(),
+                            (*desc).to_owned(),
+                            *on,
+                        )
+                    })
+                    .collect();
+                let selected = prompt_checkboxes("Enable ntfy alerts for:", &box_items)?;
+                for (idx, (key, _, prev)) in toggles.iter().enumerate() {
+                    let next = selected.contains(&idx);
+                    if next != *prev {
+                        set_config_key(&mut doc.table, key, if next { "true" } else { "false" })?;
+                        doc.dirty = true;
+                    }
+                }
+            }
+            Some(3) => {
+                cursor = 3;
+                println!();
+                if let Some(val) = prompt_line_keep(
+                    "Seconds offline before alerting",
+                    &n.node_unreachable_after_seconds.to_string(),
+                    false,
+                )? {
+                    if let Err(e) =
+                        set_config_key(&mut doc.table, "notify.node_unreachable_after_seconds", &val)
+                    {
+                        pause_message(&format!("{RED}Error: {e}{RESET}"));
+                    } else {
+                        doc.dirty = true;
+                    }
+                }
+            }
+            Some(4) => {
+                cursor = 4;
+                println!();
+                if let Some(val) = prompt_line_keep(
+                    "Low unified-RAM threshold (GiB)",
+                    &n.low_memory_gib.to_string(),
+                    false,
+                )? {
+                    if let Err(e) = set_config_key(&mut doc.table, "notify.low_memory_gib", &val) {
+                        pause_message(&format!("{RED}Error: {e}{RESET}"));
+                    } else {
+                        doc.dirty = true;
+                    }
+                }
+            }
+            Some(5) => {
+                cursor = 5;
+                if n.ntfy_url
+                    .as_deref()
+                    .map(str::trim)
+                    .is_none_or(str::is_empty)
+                {
+                    pause_message(&format!("{YELLOW}Set notify.ntfy_url first.{RESET}"));
+                    continue;
+                }
+                println!("\nSending test notification...");
+                let rt = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()?;
+                let res = rt.block_on(crate::notify::send(
+                    n,
+                    "Chaldea test notification",
+                    "default",
+                    "white_check_mark",
+                    "Test alert sent from `chaldea config`.",
+                ));
+                match res {
+                    Ok(()) => pause_message(&format!(
+                        "{GREEN}Test alert delivered to {}. Remember to Save & Exit!{RESET}",
+                        n.ntfy_url.as_deref().unwrap_or("")
+                    )),
+                    Err(err) => pause_message(&format!("{RED}Delivery failed: {err}{RESET}")),
+                }
+            }
+            Some(6) | None => return Ok(()),
+            _ => {}
+        }
+    }
+}
+
+fn edit_catalog_menu(doc: &mut ConfigDoc) -> Result<(), Failure> {
+    let mut cursor = 0usize;
+    loop {
+        let cfg = doc.effective_config()?;
+        let c = &cfg.catalog;
+        clear_screen(doc, "Storage & Catalog ([catalog]) — cold storage vs local NVMe cores");
+
+        let cores_shown = c
+            .cores_dir
+            .as_deref()
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|| format!("{} (default)", c.effective_cores_dir().display()));
+
+        let items = vec![
+            ("models_dir (Ignition / NFS)".to_owned(), c.models_dir.display().to_string()),
+            ("cores_dir (local NVMe cores)".to_owned(), cores_shown),
+            ("hf_program".to_owned(), c.hf_program.display().to_string()),
+            ("cache_ttl_seconds".to_owned(), format!("{} s", c.cache_ttl_seconds)),
+            ("timeout_seconds".to_owned(), format!("{} s", c.timeout_seconds)),
+            ("← Back".to_owned(), String::new()),
+        ];
+
+        match prompt_select("Storage & Catalog settings:", &items, cursor)? {
+            Some(0) => {
+                cursor = 0;
+                println!();
+                let cur = c.models_dir.display().to_string();
+                let next = prompt_path("Ignition source models directory", &cur)?;
+                if next != cur {
+                    set_config_key(&mut doc.table, "catalog.models_dir", &next)?;
+                    doc.dirty = true;
+                }
+            }
+            Some(1) => {
+                cursor = 1;
+                println!();
+                let cur = c
+                    .cores_dir
+                    .as_deref()
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_else(|| c.effective_cores_dir().display().to_string());
+                let next = prompt_path(
+                    "Local FLARE cores directory ('-' to reset to ~/flare-cores)",
+                    &cur,
+                )?;
+                if next != cur {
+                    set_config_key(&mut doc.table, "catalog.cores_dir", &next)?;
+                    doc.dirty = true;
+                }
+            }
+            Some(2) => {
+                cursor = 2;
+                println!();
+                let cur = c.hf_program.display().to_string();
+                let next = prompt_path("hf CLI executable path", &cur)?;
+                if next != cur {
+                    set_config_key(&mut doc.table, "catalog.hf_program", &next)?;
+                    doc.dirty = true;
+                }
+            }
+            Some(3) => {
+                cursor = 3;
+                println!();
+                if let Some(val) = prompt_line_keep(
+                    "Catalog cache TTL (seconds)",
+                    &c.cache_ttl_seconds.to_string(),
+                    false,
+                )? {
+                    if let Err(e) = set_config_key(&mut doc.table, "catalog.cache_ttl_seconds", &val) {
+                        pause_message(&format!("{RED}Error: {e}{RESET}"));
+                    } else {
+                        doc.dirty = true;
+                    }
+                }
+            }
+            Some(4) => {
+                cursor = 4;
+                println!();
+                if let Some(val) = prompt_line_keep(
+                    "Download timeout (seconds)",
+                    &c.timeout_seconds.to_string(),
+                    false,
+                )? {
+                    if let Err(e) = set_config_key(&mut doc.table, "catalog.timeout_seconds", &val) {
+                        pause_message(&format!("{RED}Error: {e}{RESET}"));
+                    } else {
+                        doc.dirty = true;
+                    }
+                }
+            }
+            Some(5) | None => return Ok(()),
+            _ => {}
+        }
+    }
+}
+
+fn edit_cluster_menu(doc: &mut ConfigDoc) -> Result<(), Failure> {
+    let mut cursor = 0usize;
+    loop {
+        let cfg = doc.effective_config()?;
+        clear_screen(doc, "Cluster & Topology — Orbit cluster and CX-7 fabric");
+
+        let mount = cfg
+            .topology
+            .shared_models_mount
+            .as_deref()
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|| "(unset)".into());
+
+        let items = vec![
+            (
+                "cluster".to_owned(),
+                opt_display(cfg.cluster.as_deref(), "(Orbit default)").to_owned(),
+            ),
+            ("orbit_backend".to_owned(), cfg.orbit_backend.as_str().to_owned()),
+            ("topology.kind".to_owned(), cfg.topology.kind.as_str().to_owned()),
+            ("topology.shared_models_mount".to_owned(), mount),
+            ("← Back".to_owned(), String::new()),
+        ];
+
+        match prompt_select("Cluster & Topology settings:", &items, cursor)? {
+            Some(0) => {
+                cursor = 0;
+                println!();
+                let cur = opt_display(cfg.cluster.as_deref(), "Orbit default");
+                if let Some(val) = prompt_line_keep("Orbit cluster name", cur, true)? {
+                    set_config_key(&mut doc.table, "cluster", &val)?;
+                    doc.dirty = true;
+                }
+            }
+            Some(1) => {
+                cursor = 1;
+                println!();
+                let opts = vec![
+                    ("auto".to_owned(), "try CLI --json, fall back to native wire".to_owned()),
+                    ("cli".to_owned(), "always shell out to `flare orbit`".to_owned()),
+                    ("wire".to_owned(), "speak encrypted Orbit wire protocol directly".to_owned()),
+                ];
+                let init = match cfg.orbit_backend.as_str() {
+                    "cli" => 1,
+                    "wire" => 2,
+                    _ => 0,
+                };
+                if let Some(idx) = prompt_select("Select orbit_backend:", &opts, init)? {
+                    set_config_key(&mut doc.table, "orbit_backend", &opts[idx].0)?;
+                    doc.dirty = true;
+                }
+            }
+            Some(2) => {
+                cursor = 2;
+                println!();
+                let opts = vec![
+                    ("ring".to_owned(), "switchless closed CX-7 ring".to_owned()),
+                    ("chain".to_owned(), "switchless open CX-7 daisy chain".to_owned()),
+                    ("switched".to_owned(), "switched RoCE fabric (any subset)".to_owned()),
+                ];
+                let init = match cfg.topology.kind.as_str() {
+                    "chain" => 1,
+                    "switched" => 2,
+                    _ => 0,
+                };
+                if let Some(idx) = prompt_select("Select CX-7 topology.kind:", &opts, init)? {
+                    set_config_key(&mut doc.table, "topology.kind", &opts[idx].0)?;
+                    doc.dirty = true;
+                }
+            }
+            Some(3) => {
+                cursor = 3;
+                println!();
+                let cur = cfg
+                    .topology
+                    .shared_models_mount
+                    .as_deref()
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_default();
+                let next = prompt_path(
+                    "Shared network models mount (e.g. /mnt/models, '-' to clear)",
+                    &cur,
+                )?;
+                if next != cur {
+                    set_config_key(&mut doc.table, "topology.shared_models_mount", &next)?;
+                    doc.dirty = true;
+                }
+            }
+            Some(4) | None => return Ok(()),
+            _ => {}
+        }
+    }
+}
+
+fn edit_network_menu(doc: &mut ConfigDoc) -> Result<(), Failure> {
+    let mut cursor = 0usize;
+    loop {
+        let cfg = doc.effective_config()?;
+        clear_screen(doc, "Network & SSH — Uplink listener and peer-node telemetry");
+
+        let items = vec![
+            ("listen".to_owned(), cfg.listen.clone()),
+            (
+                "public_host".to_owned(),
+                opt_display(cfg.public_host.as_deref(), "(auto)").to_owned(),
+            ),
+            (
+                "ssh.enabled (Enter to toggle)".to_owned(),
+                if cfg.ssh.enabled { "true".to_owned() } else { "false".to_owned() },
+            ),
+            (
+                "ssh.user".to_owned(),
+                opt_display(cfg.ssh.user.as_deref(), "(current user)").to_owned(),
+            ),
+            (
+                "ssh.interval_seconds".to_owned(),
+                format!("{} s", cfg.ssh.interval_seconds),
+            ),
+            ("← Back".to_owned(), String::new()),
+        ];
+
+        match prompt_select("Network & SSH settings:", &items, cursor)? {
+            Some(0) => {
+                cursor = 0;
+                println!();
+                if let Some(val) = prompt_line_keep("Uplink listen address", &cfg.listen, false)? {
+                    if let Err(e) = set_config_key(&mut doc.table, "listen", &val) {
+                        pause_message(&format!("{RED}Error: {e}{RESET}"));
+                    } else {
+                        doc.dirty = true;
+                    }
+                }
+            }
+            Some(1) => {
+                cursor = 1;
+                println!();
+                let cur = opt_display(cfg.public_host.as_deref(), "auto");
+                if let Some(val) = prompt_line_keep("Public host/IP for model URLs", cur, true)? {
+                    set_config_key(&mut doc.table, "public_host", &val)?;
+                    doc.dirty = true;
+                }
+            }
+            Some(2) => {
+                cursor = 2;
+                let next = !cfg.ssh.enabled;
+                set_config_key(&mut doc.table, "ssh.enabled", if next { "true" } else { "false" })?;
+                doc.dirty = true;
+            }
+            Some(3) => {
+                cursor = 3;
+                println!();
+                let cur = opt_display(cfg.ssh.user.as_deref(), "current user");
+                if let Some(val) = prompt_line_keep("SSH username for peer nodes", cur, true)? {
+                    set_config_key(&mut doc.table, "ssh.user", &val)?;
+                    doc.dirty = true;
+                }
+            }
+            Some(4) => {
+                cursor = 4;
+                println!();
+                if let Some(val) = prompt_line_keep(
+                    "SSH telemetry poll interval (seconds)",
+                    &cfg.ssh.interval_seconds.to_string(),
+                    false,
+                )? {
+                    if let Err(e) = set_config_key(&mut doc.table, "ssh.interval_seconds", &val) {
+                        pause_message(&format!("{RED}Error: {e}{RESET}"));
+                    } else {
+                        doc.dirty = true;
+                    }
+                }
+            }
+            Some(5) | None => return Ok(()),
+            _ => {}
+        }
+    }
+}
+
+fn edit_astrolabe_menu(doc: &mut ConfigDoc) -> Result<(), Failure> {
+    let mut cursor = 0usize;
+    loop {
+        let cfg = doc.effective_config()?;
+        clear_screen(doc, "Benchmarks ([astrolabe]) — astrolabe runner settings");
+
+        let items = vec![
+            ("astrolabe.program".to_owned(), cfg.astrolabe.program.display().to_string()),
+            (
+                "astrolabe.timeout_seconds".to_owned(),
+                format!("{} s", cfg.astrolabe.timeout_seconds),
+            ),
+            ("← Back".to_owned(), String::new()),
+        ];
+
+        match prompt_select("Benchmarks settings:", &items, cursor)? {
+            Some(0) => {
+                cursor = 0;
+                println!();
+                let cur = cfg.astrolabe.program.display().to_string();
+                let next = prompt_path("astrolabe executable path", &cur)?;
+                if next != cur {
+                    set_config_key(&mut doc.table, "astrolabe.program", &next)?;
+                    doc.dirty = true;
+                }
+            }
+            Some(1) => {
+                cursor = 1;
+                println!();
+                if let Some(val) = prompt_line_keep(
+                    "Benchmark timeout (seconds)",
+                    &cfg.astrolabe.timeout_seconds.to_string(),
+                    false,
+                )? {
+                    if let Err(e) = set_config_key(&mut doc.table, "astrolabe.timeout_seconds", &val) {
+                        pause_message(&format!("{RED}Error: {e}{RESET}"));
+                    } else {
+                        doc.dirty = true;
+                    }
+                }
+            }
+            Some(2) | None => return Ok(()),
+            _ => {}
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn set_config_key_preserves_unrelated_sections_and_validates() {
+        let dir = std::env::temp_dir().join(format!("chaldea-cfgtui-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        fs::write(
+            dir.join("uplink.toml"),
+            r#"
+cluster = "ring"
+listen = "0.0.0.0:7575"
+
+[tls]
+cert = "/tmp/cert.pem"
+key = "/tmp/key.pem"
+
+[[service]]
+id = "comfy-0"
+kind = "comfy"
+driver = "command"
+url = "http://127.0.0.1:7676"
+"#,
+        )
+        .unwrap();
+
+        let mut doc = ConfigDoc::load(&dir).unwrap();
+        set_config_key(&mut doc.table, "notify.ntfy_url", "https://ntfy.sh/test-topic").unwrap();
+        set_config_key(&mut doc.table, "notify.token", "tk_secret").unwrap();
+        set_config_key(&mut doc.table, "notify.on_low_memory", "false").unwrap();
+        set_config_key(&mut doc.table, "notify.low_memory_gib", "8").unwrap();
+        set_config_key(&mut doc.table, "catalog.cores_dir", "/var/lib/flare-cores").unwrap();
+        set_config_key(&mut doc.table, "topology.kind", "ring").unwrap();
+        set_config_key(&mut doc.table, "ssh.enabled", "true").unwrap();
+        doc.save().unwrap();
+
+        let reloaded = Config::load(&dir).unwrap();
+        assert_eq!(reloaded.notify.ntfy_url.as_deref(), Some("https://ntfy.sh/test-topic"));
+        assert_eq!(reloaded.notify.token.as_deref(), Some("tk_secret"));
+        assert!(!reloaded.notify.on_low_memory);
+        assert_eq!(reloaded.notify.low_memory_gib, 8);
+        assert_eq!(
+            reloaded.catalog.cores_dir.as_deref(),
+            Some(Path::new("/var/lib/flare-cores"))
+        );
+        assert_eq!(reloaded.topology.kind.as_str(), "ring");
+        assert!(reloaded.ssh.enabled);
+        // Unrelated sections preserved intact:
+        assert!(reloaded.tls.is_some());
+        assert_eq!(reloaded.services.len(), 1);
+        assert_eq!(reloaded.services[0].id, "comfy-0");
+
+        // File mode should be 0600 because notify.token is set:
+        let mode = fs::metadata(dir.join("uplink.toml")).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+
+        // Clearing optional fields works cleanly:
+        let mut doc2 = ConfigDoc::load(&dir).unwrap();
+        set_config_key(&mut doc2.table, "notify.token", "none").unwrap();
+        set_config_key(&mut doc2.table, "notify.ntfy_url", "-").unwrap();
+        doc2.save().unwrap();
+        let reloaded2 = Config::load(&dir).unwrap();
+        assert!(reloaded2.notify.ntfy_url.is_none());
+        assert!(reloaded2.notify.token.is_none());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn set_config_key_rejects_invalid_keys_and_values() {
+        let mut table = toml::Table::new();
+        assert!(set_config_key(&mut table, "notify.ntfy_url", "ftp://bad").is_err());
+        assert!(set_config_key(&mut table, "topology.kind", "mesh").is_err());
+        assert!(set_config_key(&mut table, "orbit_backend", "grpc").is_err());
+        assert!(set_config_key(&mut table, "ssh.interval_seconds", "0").is_err());
+        assert!(set_config_key(&mut table, "nonexistent.key", "1").is_err());
+    }
+}

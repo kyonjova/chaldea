@@ -6,8 +6,10 @@ DGX Spark (GB10 / `sm_121`) or general CUDA Linux nodes.
 ## Files
 
 - `comfy-setup.sh` — Idempotent `uv`-based installer (Python 3.13, CUDA 13.0
-  PyTorch pinned via constraints, SageAttention 2++/3 source build, curated
-  custom nodes, and preconfigured `user/__manager/config.ini` with `use_uv = True`).
+  PyTorch pinned via constraints, SageAttention 2++/3 source build — skipped
+  automatically when already installed unless `--rebuild-sage` is passed —
+  curated custom nodes, and preconfigured `user/__manager/config.ini` with
+  `use_uv = True`).
 - `comfy` — Lightweight server manager (`start`, `stop`, `restart`, `update`,
   `attach`, `status`) using `setsid` process groups and `comfyui.pid`/`comfyui.log`.
 

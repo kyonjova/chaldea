@@ -108,6 +108,10 @@ fn find_executable(name: &str) -> Option<PathBuf> {
     if local.is_file() {
         return Some(local);
     }
+    let cargo_bin = home_dir().join(".cargo/bin").join(name);
+    if cargo_bin.is_file() {
+        return Some(cargo_bin);
+    }
     None
 }
 
@@ -517,42 +521,67 @@ fn write_executable(path: &Path, content: &str) -> Result<(), Failure> {
     Ok(())
 }
 
-/// Install a root-owned helper script + `visudo`-verified sudoers drop-in on the local host.
-fn install_root_helper_local(
-    script_dst: &str,
-    script_content: &str,
-    sudoers_dst: &str,
-    sudoers_content: &str,
-) -> Result<(), Failure> {
-    let tmp_dir = make_private_temp_dir("chaldea-helper")?;
-    let tmp_script = tmp_dir.join("helper.sh");
-    let tmp_sudoers = tmp_dir.join("sudoers");
+struct RootHelperSpec {
+    label: &'static str,
+    script_dst: &'static str,
+    script_content: &'static str,
+    sudoers_dst: &'static str,
+    render_sudoers: fn(&str) -> Result<String, Failure>,
+}
+
+/// Install one or more root-owned helper scripts + `visudo`-verified sudoers drop-ins locally
+/// in a single `sudo` session (so the user only enters their sudo password once).
+fn install_root_helpers_local(helpers: &[RootHelperSpec], user: &str) -> Result<(), Failure> {
+    if helpers.is_empty() {
+        return Ok(());
+    }
+    let tmp_dir = make_private_temp_dir("chaldea-helpers")?;
 
     let result = (|| -> Result<(), Failure> {
-        write_private_file(&tmp_script, script_content, 0o600)?;
-        write_private_file(&tmp_sudoers, sudoers_content, 0o440)?;
-        let visudo = Command::new("sudo")
-            .args(["visudo", "-cf"])
-            .arg(&tmp_sudoers)
-            .status()?;
-        if !visudo.success() {
-            return Err(format!("visudo rejected generated sudoers for {sudoers_dst}").into());
+        let mut staged: Vec<(PathBuf, PathBuf, &RootHelperSpec)> = Vec::with_capacity(helpers.len());
+        for (idx, h) in helpers.iter().enumerate() {
+            let sudoers_content = (h.render_sudoers)(user)?;
+            let tmp_script = tmp_dir.join(format!("helper-{idx}.sh"));
+            let tmp_sudoers = tmp_dir.join(format!("sudoers-{idx}"));
+            write_private_file(&tmp_script, h.script_content, 0o600)?;
+            write_private_file(&tmp_sudoers, &sudoers_content, 0o440)?;
+            staged.push((tmp_script, tmp_sudoers, h));
         }
-        let s_rc = Command::new("sudo")
-            .args(["install", "-o", "root", "-g", "root", "-m", "0755"])
-            .arg(&tmp_script)
-            .arg(script_dst)
-            .status()?;
-        if !s_rc.success() {
-            return Err(format!("failed to install {script_dst}").into());
+
+        // Prompt for sudo password once up front so every subsequent install reuses the timestamp.
+        let auth = Command::new("sudo").arg("-v").status()?;
+        if !auth.success() {
+            return Err("sudo authentication failed".into());
         }
-        let su_rc = Command::new("sudo")
-            .args(["install", "-o", "root", "-g", "root", "-m", "0440"])
-            .arg(&tmp_sudoers)
-            .arg(sudoers_dst)
-            .status()?;
-        if !su_rc.success() {
-            return Err(format!("failed to install {sudoers_dst}").into());
+
+        for (tmp_script, tmp_sudoers, h) in &staged {
+            let visudo = Command::new("sudo")
+                .args(["visudo", "-cf"])
+                .arg(tmp_sudoers)
+                .status()?;
+            if !visudo.success() {
+                return Err(format!(
+                    "visudo rejected generated sudoers for {}",
+                    h.sudoers_dst
+                )
+                .into());
+            }
+            let s_rc = Command::new("sudo")
+                .args(["install", "-o", "root", "-g", "root", "-m", "0755"])
+                .arg(tmp_script)
+                .arg(h.script_dst)
+                .status()?;
+            if !s_rc.success() {
+                return Err(format!("failed to install {}", h.script_dst).into());
+            }
+            let su_rc = Command::new("sudo")
+                .args(["install", "-o", "root", "-g", "root", "-m", "0440"])
+                .arg(tmp_sudoers)
+                .arg(h.sudoers_dst)
+                .status()?;
+            if !su_rc.success() {
+                return Err(format!("failed to install {}", h.sudoers_dst).into());
+            }
         }
         Ok(())
     })();
@@ -574,24 +603,23 @@ fn peer_ssh_candidates(peer: &str, orbit_nodes: &[(String, String)]) -> Vec<Stri
     out
 }
 
-/// Install a root-owned helper script + `visudo`-verified sudoers drop-in on a peer Spark over SSH.
-fn install_root_helper_peer(
+/// Install one or more root-owned helpers + `visudo`-verified sudoers drop-ins on a peer Spark
+/// in a single SSH + `sudo` session (1 password prompt per peer total).
+fn install_root_helpers_peer(
     peer: &str,
     orbit_nodes: &[(String, String)],
-    script_dst: &str,
-    script_content: &str,
-    sudoers_dst: &str,
-    render_sudoers: fn(&str) -> Result<String, Failure>,
+    helpers: &[RootHelperSpec],
     fallback_user: &str,
 ) -> Result<(), Failure> {
+    if helpers.is_empty() {
+        return Ok(());
+    }
     let candidates = peer_ssh_candidates(peer, orbit_nodes);
     if candidates.is_empty() {
         return Err(format!("invalid peer SSH target '{peer}'").into());
     }
-    let script_b64 = encode_base64(script_content.as_bytes());
     let mut last_err = format!("SSH install failed on peer '{peer}'");
     for target in candidates {
-        // Resolve the actual remote Unix username so sudoers matches the peer account.
         let remote_user = Command::new("ssh")
             .args([
                 "-o",
@@ -609,20 +637,26 @@ fn install_root_helper_peer(
             .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned())
             .filter(|u| valid_unix_user(u))
             .unwrap_or_else(|| fallback_user.to_owned());
-        let sudoers_content = render_sudoers(&remote_user)?;
-        let sudoers_b64 = encode_base64(sudoers_content.as_bytes());
-        let remote = format!(
-            "set -euo pipefail; \
-             ts=$(mktemp); td=$(mktemp); \
-             trap 'rm -f \"$ts\" \"$td\"' EXIT; \
-             printf '%s' '{script_b64}' | base64 -d > \"$ts\"; \
-             printf '%s' '{sudoers_b64}' | base64 -d > \"$td\"; \
-             chmod 0440 \"$td\"; \
-             sudo visudo -cf \"$td\"; \
-             sudo install -o root -g root -m 0755 \"$ts\" '{script_dst}'; \
-             sudo install -o root -g root -m 0440 \"$td\" '{sudoers_dst}'"
+
+        let mut steps = String::from(
+            "set -euo pipefail; td=$(mktemp -d); trap 'rm -rf \"$td\"' EXIT; sudo -v;",
         );
-        let remote_cmd = format!("bash -c {}", shell_single_quote(&remote));
+        for (idx, h) in helpers.iter().enumerate() {
+            let script_b64 = encode_base64(h.script_content.as_bytes());
+            let sudoers_content = (h.render_sudoers)(&remote_user)?;
+            let sudoers_b64 = encode_base64(sudoers_content.as_bytes());
+            steps.push_str(&format!(
+                " printf '%s' '{script_b64}' | base64 -d > \"$td/s{idx}\"; \
+                  printf '%s' '{sudoers_b64}' | base64 -d > \"$td/u{idx}\"; \
+                  chmod 0440 \"$td/u{idx}\"; \
+                  sudo visudo -cf \"$td/u{idx}\"; \
+                  sudo install -o root -g root -m 0755 \"$td/s{idx}\" '{}'; \
+                  sudo install -o root -g root -m 0440 \"$td/u{idx}\" '{}';",
+                h.script_dst, h.sudoers_dst
+            ));
+        }
+
+        let remote_cmd = format!("bash -c {}", shell_single_quote(&steps));
         let status = Command::new("ssh")
             .args(["-t", "-o", "ConnectTimeout=8", "--", &target, &remote_cmd])
             .status()?;
@@ -637,44 +671,78 @@ fn install_root_helper_peer(
     Err(last_err.into())
 }
 
-fn install_purge_helpers(
+/// Batch-install selected root helpers (`chaldea-drop-caches` and/or `chaldea-spark-update`)
+/// locally and across peers with a single `sudo` password prompt per host.
+fn install_root_helpers_batch(
+    want_purge: bool,
+    want_spark_update: bool,
     peers: &[String],
     orbit_nodes: &[(String, String)],
     interactive: bool,
-) -> Result<PathBuf, Failure> {
+) -> Result<Option<PathBuf>, Failure> {
+    if !want_purge && !want_spark_update {
+        return Ok(None);
+    }
     let user = current_username().ok_or("could not determine current Unix username")?;
-    let sudoers = render_drop_caches_sudoers(&user)?;
+    let mut helpers = Vec::new();
+    let mut purge_all_path = None;
 
-    let local_bin = home_dir().join(".local/bin");
-    let purge_all = local_bin.join("chaldea-purge-all");
-    let purge_cli = local_bin.join("purge");
-    write_executable(&purge_all, PURGE_ALL_SCRIPT)?;
-    write_executable(&purge_cli, PURGE_CLI_SCRIPT)?;
-    println!("  Installed {} and {}", purge_all.display(), purge_cli.display());
+    if want_purge {
+        let local_bin = home_dir().join(".local/bin");
+        let purge_all = local_bin.join("chaldea-purge-all");
+        let purge_cli = local_bin.join("purge");
+        write_executable(&purge_all, PURGE_ALL_SCRIPT)?;
+        write_executable(&purge_cli, PURGE_CLI_SCRIPT)?;
+        println!(
+            "  Installed {} and {}",
+            purge_all.display(),
+            purge_cli.display()
+        );
+        purge_all_path = Some(purge_all);
+        helpers.push(RootHelperSpec {
+            label: "chaldea-drop-caches",
+            script_dst: "/usr/local/sbin/chaldea-drop-caches",
+            script_content: DROP_CACHES_SCRIPT,
+            sudoers_dst: "/etc/sudoers.d/chaldea-drop-caches",
+            render_sudoers: render_drop_caches_sudoers,
+        });
+    }
+    if want_spark_update {
+        helpers.push(RootHelperSpec {
+            label: "chaldea-spark-update",
+            script_dst: "/usr/local/bin/chaldea-spark-update",
+            script_content: SPARK_UPDATE_SCRIPT,
+            sudoers_dst: "/etc/sudoers.d/chaldea-spark-update",
+            render_sudoers: render_spark_update_sudoers,
+        });
+    }
 
-    println!("  Installing /usr/local/sbin/chaldea-drop-caches + sudoers on this host (sudo required once)...");
-    install_root_helper_local(
-        "/usr/local/sbin/chaldea-drop-caches",
-        DROP_CACHES_SCRIPT,
-        "/etc/sudoers.d/chaldea-drop-caches",
-        &sudoers,
-    )?;
-    let verify = Command::new("sudo")
-        .args(["-n", "/usr/local/sbin/chaldea-drop-caches"])
-        .stdin(Stdio::null())
-        .output();
-    if let Ok(out) = verify
-        && out.status.success()
-    {
-        let line = String::from_utf8_lossy(&out.stdout).trim().to_owned();
-        println!("  Verified passwordless purge locally: {line}");
+    let names: Vec<&str> = helpers.iter().map(|h| h.label).collect();
+    println!(
+        "  Installing [{}] + passwordless sudoers on this host (sudo required once)...",
+        names.join(", ")
+    );
+    install_root_helpers_local(&helpers, &user)?;
+
+    if want_purge {
+        let verify = Command::new("sudo")
+            .args(["-n", "/usr/local/sbin/chaldea-drop-caches"])
+            .stdin(Stdio::null())
+            .output();
+        if let Ok(out) = verify
+            && out.status.success()
+        {
+            let line = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+            println!("  Verified passwordless purge locally: {line}");
+        }
     }
 
     if !peers.is_empty() {
         let do_peers = if interactive {
             prompt_yes_no(
                 &format!(
-                    "  Also install chaldea-drop-caches + passwordless sudoers on peer node(s) [{}] via SSH?",
+                    "  Also install [{}] + passwordless sudoers on peer node(s) [{}] via SSH (1 sudo prompt per peer)?",
+                    names.join(", "),
                     peers.join(", ")
                 ),
                 true,
@@ -684,73 +752,86 @@ fn install_purge_helpers(
         };
         if do_peers {
             for peer in peers {
-                println!("  Installing chaldea-drop-caches on peer '{peer}'...");
-                match install_root_helper_peer(
-                    peer,
-                    orbit_nodes,
-                    "/usr/local/sbin/chaldea-drop-caches",
-                    DROP_CACHES_SCRIPT,
-                    "/etc/sudoers.d/chaldea-drop-caches",
-                    render_drop_caches_sudoers,
-                    &user,
-                ) {
+                println!("  Installing [{}] on peer '{peer}'...", names.join(", "));
+                match install_root_helpers_peer(peer, orbit_nodes, &helpers, &user) {
                     Ok(()) => println!("    OK on {peer}"),
                     Err(e) => eprintln!("    Warning: {e} (install manually on {peer} later)"),
                 }
             }
         }
     }
-    Ok(purge_all)
+    Ok(purge_all_path)
 }
 
-fn install_spark_update_helpers(
-    peers: &[String],
-    orbit_nodes: &[(String, String)],
-    interactive: bool,
-) -> Result<(), Failure> {
-    let user = current_username().ok_or("could not determine current Unix username")?;
-    let sudoers = render_spark_update_sudoers(&user)?;
-
-    println!("  Installing /usr/local/bin/chaldea-spark-update + sudoers on this host (sudo required once)...");
-    install_root_helper_local(
-        "/usr/local/bin/chaldea-spark-update",
-        SPARK_UPDATE_SCRIPT,
-        "/etc/sudoers.d/chaldea-spark-update",
-        &sudoers,
-    )?;
-    println!("  Installed /usr/local/bin/chaldea-spark-update locally.");
-
-    if !peers.is_empty() {
-        let do_peers = if interactive {
-            prompt_yes_no(
-                &format!(
-                    "  Also install chaldea-spark-update + passwordless sudoers on peer node(s) [{}] via SSH?",
-                    peers.join(", ")
-                ),
-                true,
-            )?
-        } else {
-            true
+fn offer_install_missing_tools(disc: &mut EnvironmentDiscovery) {
+    let mut missing: Vec<(&'static str, String, bool)> = Vec::new();
+    if disc.astrolabe_path.is_none() {
+        missing.push((
+            "astrolabe",
+            "HyperFlare benchmark & eval runner (cargo install from GitHub)".into(),
+            true,
+        ));
+    }
+    if disc.hf_path.is_none() {
+        missing.push((
+            "hf",
+            "Hugging Face Hub CLI for model & core downloads".into(),
+            true,
+        ));
+    }
+    if disc.corona_path.is_none() {
+        missing.push((
+            "corona",
+            "Standalone GPU/Flare TUI (optional — chaldea top already includes it)".into(),
+            false,
+        ));
+    }
+    if missing.is_empty() {
+        return;
+    }
+    let items: Vec<(String, String, bool)> = missing
+        .iter()
+        .map(|(name, desc, checked)| ((*name).to_owned(), desc.clone(), *checked))
+        .collect();
+    let Ok(selected) = crate::prompt::prompt_checkboxes(
+        "Install missing companion tools? (Space toggles, Enter confirms — uncheck all to skip)",
+        &items,
+    ) else {
+        return;
+    };
+    for idx in selected {
+        let name = missing[idx].0;
+        println!("  Installing {name}...");
+        let status = match name {
+            "astrolabe" => Command::new("cargo")
+                .args([
+                    "install",
+                    "--git",
+                    "https://github.com/original-el8/astrolabe",
+                ])
+                .status(),
+            "hf" => Command::new("bash")
+                .args(["-c", "curl -LsSf https://hf.co/cli/install.sh | bash -s"])
+                .status(),
+            "corona" => Command::new("cargo")
+                .args(["install", "--git", "https://github.com/original-el8/corona"])
+                .status(),
+            _ => continue,
         };
-        if do_peers {
-            for peer in peers {
-                println!("  Installing chaldea-spark-update on peer '{peer}'...");
-                match install_root_helper_peer(
-                    peer,
-                    orbit_nodes,
-                    "/usr/local/bin/chaldea-spark-update",
-                    SPARK_UPDATE_SCRIPT,
-                    "/etc/sudoers.d/chaldea-spark-update",
-                    render_spark_update_sudoers,
-                    &user,
-                ) {
-                    Ok(()) => println!("    OK on {peer}"),
-                    Err(e) => eprintln!("    Warning: {e} (install manually on {peer} later)"),
+        match status {
+            Ok(st) if st.success() => {
+                println!("  Installed {name}.");
+                match name {
+                    "astrolabe" => disc.astrolabe_path = find_executable("astrolabe"),
+                    "hf" => disc.hf_path = find_executable("hf"),
+                    "corona" => disc.corona_path = find_executable("corona"),
+                    _ => {}
                 }
             }
+            Ok(st) => eprintln!("  Warning: {name} install exited with {st}; continuing."),
+            Err(e) => eprintln!("  Warning: could not run installer for {name}: {e}; continuing."),
         }
     }
-    Ok(())
 }
 
 fn detect_comfy_defaults() -> (PathBuf, u16) {
@@ -1076,9 +1157,9 @@ pub fn run_init(config_dir: &Path, opts: InitOptions) -> Result<(), Failure> {
         .cores_dir
         .clone()
         .unwrap_or_else(|| home_dir().join("flare-cores"));
-    let disc = discover_environment(None, None);
+    let mut disc = discover_environment(None, None);
     if !opts.yes && !io::stdin().is_terminal() {
-        return Err("non-interactive uninstall requires --yes".into());
+        return Err("non-interactive init requires --yes".into());
     }
     let interactive = !opts.yes && io::stdin().is_terminal();
 
@@ -1120,6 +1201,10 @@ pub fn run_init(config_dir: &Path, opts: InitOptions) -> Result<(), Failure> {
         if disc.docker_path.is_some() { "yes" } else { "no" }
     );
     println!();
+
+    if interactive {
+        offer_install_missing_tools(&mut disc);
+    }
 
     let config_path = config_dir.join("uplink.toml");
     if config_path.exists() && !opts.force {
@@ -1167,10 +1252,20 @@ pub fn run_init(config_dir: &Path, opts: InitOptions) -> Result<(), Failure> {
         "switched".into()
     };
     let topo_str = if interactive {
-        prompt_line(
-            "CX-7 fabric topology (ring / chain / switched)",
-            &default_topo,
-        )?
+        let choices = vec![
+            ("ring".to_owned(), "direct CX-7 cables wired in a closed loop (e.g. 4 Sparks)".to_owned()),
+            ("chain".to_owned(), "direct CX-7 cables wired in an open daisy-chain".to_owned()),
+            ("switched".to_owned(), "all nodes connected via a RoCE/InfiniBand switch".to_owned()),
+        ];
+        let initial = match default_topo.as_str() {
+            "ring" => 0,
+            "chain" => 1,
+            _ => 2,
+        };
+        match crate::prompt::prompt_select("CX-7 fabric topology", &choices, initial)? {
+            Some(idx) => choices[idx].0.clone(),
+            None => default_topo,
+        }
     } else {
         default_topo
     };
@@ -1222,7 +1317,7 @@ pub fn run_init(config_dir: &Path, opts: InitOptions) -> Result<(), Failure> {
     };
 
     let models_dir = if interactive {
-        let ans = prompt_line(
+        let ans = crate::prompt::prompt_path(
             "Ignition source models directory (e.g. shared NFS /mnt/models)",
             &default_models.display().to_string(),
         )?;
@@ -1232,7 +1327,7 @@ pub fn run_init(config_dir: &Path, opts: InitOptions) -> Result<(), Failure> {
     };
 
     let cores_dir = if interactive {
-        let ans = prompt_line(
+        let ans = crate::prompt::prompt_path(
             "Local FLARE cores directory for HF core downloads (fast local NVMe, separate from NFS)",
             &default_cores.display().to_string(),
         )?;
@@ -1290,12 +1385,6 @@ pub fn run_init(config_dir: &Path, opts: InitOptions) -> Result<(), Failure> {
     } else {
         false
     };
-    if want_purge {
-        match install_purge_helpers(&peers, &disc.nodes, interactive) {
-            Ok(purge_path) => pre_start = vec![purge_path.display().to_string()],
-            Err(e) => eprintln!("Warning: cache-purge helper install skipped: {e}"),
-        }
-    }
 
     let want_spark_update = if opts.install_spark_update {
         true
@@ -1307,17 +1396,26 @@ pub fn run_init(config_dir: &Path, opts: InitOptions) -> Result<(), Failure> {
     } else {
         false
     };
-    if want_spark_update
-        && let Err(e) = install_spark_update_helpers(&peers, &disc.nodes, interactive)
-    {
-        eprintln!("Warning: spark-update helper install skipped: {e}");
+
+    if want_purge || want_spark_update {
+        match install_root_helpers_batch(
+            want_purge,
+            want_spark_update,
+            &peers,
+            &disc.nodes,
+            interactive,
+        ) {
+            Ok(Some(purge_path)) => pre_start = vec![purge_path.display().to_string()],
+            Ok(None) => {}
+            Err(e) => eprintln!("Warning: root helper install skipped: {e}"),
+        }
     }
 
     let notify_url = if opts.notify_url.is_some() {
         opts.notify_url.clone()
     } else if interactive {
         let ans = prompt_line(
-            "Optional ntfy topic URL for crash/download/maintenance alerts (blank to skip)",
+            "Optional ntfy topic URL for alerts (blank to skip — configure anytime via `chaldea config`)",
             "",
         )?;
         (!ans.is_empty()).then_some(ans)
@@ -1349,20 +1447,28 @@ pub fn run_init(config_dir: &Path, opts: InitOptions) -> Result<(), Failure> {
         let target_nodes = if let Some(spec) = &opts.comfy_nodes {
             parse_node_selection(spec, &cluster_nodes, &disc.hostname)
         } else if interactive && cluster_nodes.len() > 1 {
-            let ans = prompt_line(
-                &format!(
-                    "  Install ComfyUI on which node(s)? (available: {}; 'all' or comma-separated)",
-                    cluster_nodes.join(", ")
-                ),
-                &disc.hostname,
+            let items: Vec<(String, String, bool)> = cluster_nodes
+                .iter()
+                .map(|n| {
+                    let is_local = n == &disc.hostname;
+                    let note = if is_local { "controller (local)".to_owned() } else { "peer (via SSH)".to_owned() };
+                    (n.clone(), note, is_local)
+                })
+                .collect();
+            let picked = crate::prompt::prompt_checkboxes(
+                "Select cluster node(s) for ComfyUI installation:",
+                &items,
             )?;
-            parse_node_selection(&ans, &cluster_nodes, &disc.hostname)
+            picked.into_iter().map(|i| cluster_nodes[i].clone()).collect()
         } else {
             vec![disc.hostname.clone()]
         };
 
+        if target_nodes.is_empty() {
+            println!("  No nodes selected — skipping ComfyUI installation.");
+        } else {
         let comfy_dir = if interactive {
-            PathBuf::from(prompt_line(
+            PathBuf::from(crate::prompt::prompt_path(
                 "  ComfyUI install directory",
                 &detected_comfy_dir.display().to_string(),
             )?)
@@ -1370,11 +1476,21 @@ pub fn run_init(config_dir: &Path, opts: InitOptions) -> Result<(), Failure> {
             detected_comfy_dir.clone()
         };
         let storage_dir = if interactive {
-            let ans = prompt_line(
-                "  Optional external storage dir for models/input/output symlinks (blank for local)",
-                "",
-            )?;
-            (!ans.is_empty()).then(|| PathBuf::from(ans))
+            if prompt_yes_no(
+                &format!(
+                    "  Store ComfyUI models/input/output on a separate drive or NAS instead of inside {}?",
+                    comfy_dir.display()
+                ),
+                false,
+            )? {
+                let ans = crate::prompt::prompt_path(
+                    "  Parent folder containing models/, input/, output/ (e.g. /mnt/comfyui)",
+                    "",
+                )?;
+                (!ans.is_empty()).then(|| PathBuf::from(ans))
+            } else {
+                None
+            }
         } else {
             None
         };
@@ -1416,6 +1532,7 @@ pub fn run_init(config_dir: &Path, opts: InitOptions) -> Result<(), Failure> {
                     Err(e) => eprintln!("Warning: ComfyUI setup failed on peer '{node}': {e}"),
                 }
             }
+        }
         }
     } else if interactive
         && (comfy_exists || disc.comfy_script.is_some())
@@ -1555,15 +1672,20 @@ pub fn run_init(config_dir: &Path, opts: InitOptions) -> Result<(), Failure> {
             "  3. Open terminal UI:    chaldea top --url {connect_url} --ca-cert {}",
             ca.display()
         );
-        println!("\nAurora environment variables (copy ca.pem to your Aurora host):");
+        println!("  4. Edit settings later: chaldea config");
+        println!("\nAurora web UI environment variables (only needed when running Aurora on another host):");
         println!("  UPLINK_URL={connect_url}");
         if let Some(secret) = &created_secret {
             println!("  UPLINK_API_KEY={secret}");
         }
-        println!("  NODE_EXTRA_CA_CERTS=/path/to/ca.pem");
+        println!(
+            "  NODE_EXTRA_CA_CERTS={}   # copy this ca.pem to the Aurora host so Node.js trusts Chaldea's self-signed HTTPS cert",
+            ca.display()
+        );
     } else {
         println!("  3. Open terminal UI:    chaldea top --url {connect_url}");
-        println!("\nAurora environment variables:");
+        println!("  4. Edit settings later: chaldea config");
+        println!("\nAurora web UI environment variables:");
         println!("  UPLINK_URL={connect_url}");
         if let Some(secret) = &created_secret {
             println!("  UPLINK_API_KEY={secret}");
