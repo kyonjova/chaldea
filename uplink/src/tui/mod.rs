@@ -765,24 +765,61 @@ impl UiLoop {
                 }
                 true
             }
-            Some(Modal::Services { mut selected }) => {
-                let len = self.state.services.len();
+            Some(Modal::Services {
+                mut node_tab,
+                mut selected,
+            }) => {
+                let groups = self.state.service_node_groups();
+                let tab_count = groups.len();
+                if tab_count > 0 {
+                    node_tab = node_tab.min(tab_count - 1);
+                } else {
+                    node_tab = 0;
+                }
+                let col_len = groups.get(node_tab).map_or(0, |(_, v)| v.len());
+                if col_len > 0 {
+                    selected = selected.min(col_len - 1);
+                } else {
+                    selected = 0;
+                }
+                let active_svc = groups
+                    .get(node_tab)
+                    .and_then(|(_, v)| v.get(selected))
+                    .map(|s| (*s).clone());
                 match key {
                     Key::Esc | Key::Char('q') | Key::Char('v') | Key::Char('V') => return true,
+                    Key::Left | Key::Char('[') => {
+                        if tab_count > 0 {
+                            node_tab = if node_tab == 0 {
+                                tab_count - 1
+                            } else {
+                                node_tab - 1
+                            };
+                            selected = 0;
+                        }
+                        self.modal = Some(Modal::Services { node_tab, selected });
+                    }
+                    Key::Right | Key::Char(']') | Key::Tab => {
+                        if tab_count > 0 {
+                            node_tab = (node_tab + 1) % tab_count;
+                            selected = 0;
+                        }
+                        self.modal = Some(Modal::Services { node_tab, selected });
+                    }
                     Key::Up | Key::Char('k') => {
-                        if len > 0 {
+                        if col_len > 0 {
                             selected = selected.saturating_sub(1);
                         }
-                        self.modal = Some(Modal::Services { selected });
+                        self.modal = Some(Modal::Services { node_tab, selected });
                     }
                     Key::Down | Key::Char('j') => {
-                        if len > 0 {
-                            selected = (selected + 1).min(len - 1);
+                        if col_len > 0 {
+                            selected = (selected + 1).min(col_len - 1);
                         }
-                        self.modal = Some(Modal::Services { selected });
+                        self.modal = Some(Modal::Services { node_tab, selected });
                     }
                     Key::Enter => {
-                        if let Some(svc) = self.state.services.get(selected).cloned() {
+                        if let Some(svc) = active_svc {
                             if svc.driver == "monitor" {
                                 self.set_toast(
                                     format!("{} is monitor-only (no start/stop)", svc.id),
@@ -799,7 +836,7 @@ impl UiLoop {
                         }
                     }
                     Key::Char('l') | Key::Char('L') => {
-                        if let Some(svc) = self.state.services.get(selected).cloned() {
+                        if let Some(svc) = active_svc {
                             if svc.driver == "monitor" {
                                 self.set_toast(format!("{} has no log stream", svc.id), true);
                             } else {
@@ -807,7 +844,7 @@ impl UiLoop {
                             }
                         }
                     }
-                    _ => self.modal = Some(Modal::Services { selected }),
+                    _ => self.modal = Some(Modal::Services { node_tab, selected }),
                 }
                 true
             }
@@ -1090,7 +1127,10 @@ impl UiLoop {
                     true
                 }
                 Key::Char('v') | Key::Char('V') => {
-                    self.modal = Some(Modal::Services { selected: 0 });
+                    self.modal = Some(Modal::Services {
+                        node_tab: 0,
+                        selected: 0,
+                    });
                     true
                 }
                 Key::Char('b') | Key::Char('B') => {
@@ -1191,7 +1231,10 @@ mod tests {
                 danger: true,
                 can_drain: true,
             }),
-            Some(Modal::Services { selected: 0 }),
+            Some(Modal::Services {
+                node_tab: 0,
+                selected: 0,
+            }),
             Some(Modal::Logs {
                 stream_id: 1,
                 group: "glm53f".into(),
@@ -1411,7 +1454,10 @@ mod tests {
         let oom_plain = strip_ansi(&render_frame(&ctx_oom, 140, 32));
         assert!(oom_plain.contains("OOM (exit 137)"), "{oom_plain}");
 
-        let svc_modal = Modal::Services { selected: 1 };
+        let svc_modal = Modal::Services {
+            node_tab: 2,
+            selected: 0,
+        };
         let ctx_svc = RenderCtx {
             theme,
             caps: CapStyle::Round,

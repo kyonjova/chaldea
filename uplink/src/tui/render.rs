@@ -646,7 +646,7 @@ fn render_node_card(
             .map(|p| format!(" {}{}W{}", fg(t.muted), p.round() as u32, RESET))
             .unwrap_or_default();
         body.push(format!(
-            "{}{}SM  {} {} {}{}{:>3.0}%{}{temp_part}{pwr_part}",
+            "{}{}GPU {} {} {}{}{:>3.0}%{}{temp_part}{pwr_part}",
             fg(t.subtext),
             BOLD,
             RESET,
@@ -733,7 +733,7 @@ fn render_node_card(
 
     let mut body = Vec::new();
 
-    // 1. SM compute utilization
+    // 1. GPU compute utilization (SM%)
     let sm_bar = render_gauge(t, util_f, bar_w, shimmer);
     let sm_col = sample_gradient(&t.usage, util_f);
     let sm_clk = match (g.clock_mhz, g.sm_max_mhz) {
@@ -742,7 +742,7 @@ fn render_node_card(
         _ => String::new(),
     };
     body.push(format!(
-        "{}{}SM  {} {} {}{}{:>3.0}%{}  {}{}{}",
+        "{}{}GPU {} {} {}{}{:>3.0}%{}  {}{}{}",
         fg(t.subtext),
         BOLD,
         RESET,
@@ -756,30 +756,71 @@ fn render_node_card(
         RESET
     ));
 
-    // 2. Memory bandwidth utilization
+    // 2. Per-node CPU utilization on unified-memory GB10 (where NVML memory-BW is unsupported / 0%),
+    //    otherwise VRAM memory bandwidth utilization on discrete GPUs.
     let mem_bw = g.memory_utilization.unwrap_or(0) as f32;
-    let mem_bw_f = mem_bw / 100.0;
-    let bw_bar = render_gauge(t, mem_bw_f, bar_w, None);
-    let bw_col = sample_gradient(&t.usage, mem_bw_f);
     let mem_clk = match (g.mem_clk_mhz, g.mem_max_mhz) {
         (Some(c), Some(m)) => format!("{c}/{m} MHz"),
         (Some(c), None) => format!("{c} MHz"),
         _ => String::new(),
     };
-    body.push(format!(
-        "{}{}BW  {} {} {}{}{:>3.0}%{}  {}{}{}",
-        fg(t.subtext),
-        BOLD,
-        RESET,
-        bw_bar,
-        fg(bw_col),
-        BOLD,
-        mem_bw,
-        RESET,
-        fg(t.muted),
-        mem_clk,
-        RESET
-    ));
+    if node.memory_kind == "unified"
+        && mem_bw <= 0.0
+        && mem_clk.is_empty()
+        && let Some(host) = &node.host
+    {
+        let cpu = host.cpu_pct.clamp(0.0, 100.0);
+        let cpu_f = cpu / 100.0;
+        let cpu_bar = render_gauge(t, cpu_f, bar_w, None);
+        let cpu_col = sample_gradient(&t.usage, cpu_f);
+        let mut cpu_meta = Vec::new();
+        if let Some(ct) = host.cpu_temp_c {
+            cpu_meta.push(format!(
+                "{}{}{:.0}°C{}",
+                fg(temp_color(t, ct)),
+                BOLD,
+                ct,
+                RESET
+            ));
+        }
+        if let Some(hp) = host.host_power_w {
+            cpu_meta.push(format!("{}SoC {}W{}", fg(t.muted), hp.round() as u32, RESET));
+        }
+        let meta_str = if cpu_meta.is_empty() {
+            String::new()
+        } else {
+            format!("  {}", cpu_meta.join("  "))
+        };
+        body.push(format!(
+            "{}{}CPU {} {} {}{}{:>3.0}%{}{meta_str}",
+            fg(t.subtext),
+            BOLD,
+            RESET,
+            cpu_bar,
+            fg(cpu_col),
+            BOLD,
+            cpu,
+            RESET,
+        ));
+    } else {
+        let mem_bw_f = mem_bw / 100.0;
+        let bw_bar = render_gauge(t, mem_bw_f, bar_w, None);
+        let bw_col = sample_gradient(&t.usage, mem_bw_f);
+        body.push(format!(
+            "{}{}BW  {} {} {}{}{:>3.0}%{}  {}{}{}",
+            fg(t.subtext),
+            BOLD,
+            RESET,
+            bw_bar,
+            fg(bw_col),
+            BOLD,
+            mem_bw,
+            RESET,
+            fg(t.muted),
+            mem_clk,
+            RESET
+        ));
+    }
 
     // 3. RAM / VRAM bar (shows unified host RAM cleanly on GB10)
     let mem_lbl = if node.memory_kind == "unified" {
@@ -825,7 +866,15 @@ fn render_node_card(
     });
     if let Some(pwr) = g.power_w {
         let pwr_lim = g.power_limit_w.unwrap_or(0.0);
-        let pwr_f = if pwr_lim > 0.0 { pwr / pwr_lim } else { 0.0 };
+        // GB10 NVML reports N/A for power_limit_w; scale the visual bar against an 85 W nominal
+        // GPU-domain ceiling while still displaying the exact watt reading with no invented cap.
+        let pwr_f = if pwr_lim > 0.0 {
+            (pwr / pwr_lim).clamp(0.0, 1.0)
+        } else if node.memory_kind == "unified" {
+            (pwr / 85.0).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
         let pw_bar = render_gauge(t, pwr_f, bar_w, None);
         let pw_col = sample_gradient(&t.usage, pwr_f);
         let lim_str = if pwr_lim > 0.0 {
@@ -1956,11 +2005,13 @@ fn render_modal(ctx: &RenderCtx<'_>, modal: &Modal, cols: usize, rows: usize) ->
                 t.pill_bg,
             )
         }
-        Modal::Services { selected } => {
-            let w = (cols.saturating_sub(8)).clamp(58, 98);
+        Modal::Services { node_tab, selected } => {
+            let w = (cols.saturating_sub(6)).clamp(64, 136);
             let inner = w.saturating_sub(4);
-            let max_visible = rows.saturating_sub(11).max(4);
+            let max_visible = rows.saturating_sub(14).max(4);
+            let groups = ctx.state.service_node_groups();
             let mut body = Vec::new();
+
             if ctx.state.services.is_empty() {
                 body.push(format!(
                     "{}No auxiliary services configured (add [[service]] to uplink.toml or run `chaldea service add`).{}",
@@ -1968,87 +2019,237 @@ fn render_modal(ctx: &RenderCtx<'_>, modal: &Modal, cols: usize, rows: usize) ->
                     RESET
                 ));
             } else {
-                let total = ctx.state.services.len();
-                let clamped = (*selected).min(total.saturating_sub(1));
-                let win_start = if total <= max_visible {
+                let active_tab = (*node_tab).min(groups.len().saturating_sub(1));
+                let active_col = &groups[active_tab].1;
+                let clamped_sel = if active_col.is_empty() {
                     0
                 } else {
-                    clamped
-                        .saturating_sub(max_visible / 2)
-                        .min(total - max_visible)
+                    (*selected).min(active_col.len() - 1)
                 };
-                let win_end = (win_start + max_visible).min(total);
-                if win_start > 0 {
-                    body.push(format!("{}  ↑ {win_start} more above{}", fg(t.muted), RESET));
-                }
-                for (idx, s) in ctx
-                    .state
-                    .services
-                    .iter()
-                    .enumerate()
-                    .skip(win_start)
-                    .take(win_end - win_start)
-                {
-                    let is_sel = idx == clamped;
-                    let marker = if is_sel { "▸" } else { " " };
-                    let (dot, dot_col) = match s.state.as_str() {
-                        "ready" if s.busy => ("●", t.amber),
-                        "ready" => ("●", t.ok),
-                        "starting" => ("◐", t.amber),
-                        _ => ("○", t.muted),
-                    };
-                    let extra = if s.kind == "comfy" && s.busy {
-                        format!(" {}({} act, {} q){}", fg(t.amber), s.running, s.pending, RESET)
-                    } else if let Some(first_model) = s.models.first() {
-                        format!(
-                            " {}{}{}",
-                            fg(t.subtext),
-                            clip_plain(first_model, inner.saturating_sub(46).max(8)),
+                let selected_svc = active_col.get(clamped_sel).copied();
+
+                let short_svc_label = |svc: &crate::services::ServiceStatus, node: &str| -> String {
+                    let suffix = format!("-{node}");
+                    if let Some(stripped) = svc.id.strip_suffix(&suffix)
+                        && !stripped.is_empty()
+                    {
+                        return stripped.to_owned();
+                    }
+                    svc.id.clone()
+                };
+
+                let sep_w = 3usize; // " │ "
+                let col_count = groups.len();
+                let can_columns = (2..=4).contains(&col_count)
+                    && inner >= col_count * 18 + (col_count - 1) * sep_w;
+
+                if can_columns {
+                    let col_w = (inner - (col_count - 1) * sep_w) / col_count;
+                    let sep = format!(" {}│{} ", fg(t.border), RESET);
+
+                    // Header row: one vertical tab header per node
+                    let mut hdr_cells = Vec::with_capacity(col_count);
+                    for (ci, (node_name, svcs)) in groups.iter().enumerate() {
+                        let is_tab = ci == active_tab;
+                        let ready_n = svcs.iter().filter(|s| s.state == "ready").count();
+                        let count_str = format!("{ready_n}/{}", svcs.len());
+                        let name_budget = col_w.saturating_sub(count_str.len() + 3).max(4);
+                        let name_clip = clip_plain(node_name, name_budget);
+                        let cell = if is_tab {
+                            let raw = format!(
+                                "{}{}▸ {name_clip}{} {}{count_str}{}",
+                                fg(t.aqua),
+                                BOLD,
+                                RESET,
+                                fg(t.subtext),
+                                RESET
+                            );
+                            format!("{}{}{}", bg(t.hero_bg), pad_ansi(&raw, col_w), RESET)
+                        } else {
+                            let raw = format!("{}  {name_clip} {count_str}{}", fg(t.muted), RESET);
+                            pad_ansi(&raw, col_w)
+                        };
+                        hdr_cells.push(cell);
+                    }
+                    body.push(hdr_cells.join(&sep));
+
+                    // Divider row
+                    let div_cells: Vec<String> = (0..col_count)
+                        .map(|ci| {
+                            let col = if ci == active_tab { t.aqua } else { t.border };
+                            format!("{}{}{}", fg(col), "─".repeat(col_w), RESET)
+                        })
+                        .collect();
+                    let div_sep = format!("{}─┼─{}", fg(t.border), RESET);
+                    body.push(div_cells.join(&div_sep));
+
+                    // Service rows aligned vertically inside each node column
+                    let tallest = groups
+                        .iter()
+                        .map(|(_, v)| v.len())
+                        .max()
+                        .unwrap_or(1)
+                        .clamp(1, max_visible);
+
+                    for r in 0..tallest {
+                        let mut row_cells = Vec::with_capacity(col_count);
+                        for (ci, (node_name, svcs)) in groups.iter().enumerate() {
+                            let is_tab = ci == active_tab;
+                            let cell = if let Some(s) = svcs.get(r) {
+                                let is_sel = is_tab && r == clamped_sel;
+                                let marker = if is_sel { "▸" } else { " " };
+                                let (dot, dot_col) = match s.state.as_str() {
+                                    "ready" if s.busy => ("●", t.amber),
+                                    "ready" => ("●", t.ok),
+                                    "starting" => ("◐", t.amber),
+                                    _ => ("○", t.muted),
+                                };
+                                let st_tag = match s.state.as_str() {
+                                    "ready" if s.busy => "busy",
+                                    "ready" => "ready",
+                                    "starting" => "start",
+                                    _ => "stop",
+                                };
+                                let lbl = short_svc_label(s, node_name);
+                                let lbl_budget = col_w.saturating_sub(5 + st_tag.len() + 1).max(4);
+                                let lbl_clip = clip_plain(&lbl, lbl_budget);
+                                let name_col = if is_sel {
+                                    t.specular
+                                } else if is_tab {
+                                    t.text
+                                } else {
+                                    t.subtext
+                                };
+                                let raw = format!(
+                                    "{}{marker}{} {}{dot}{} {}{lbl_clip}{} {}{st_tag}{}",
+                                    fg(t.aqua),
+                                    RESET,
+                                    fg(dot_col),
+                                    RESET,
+                                    fg(name_col),
+                                    RESET,
+                                    fg(dot_col),
+                                    RESET
+                                );
+                                if is_sel {
+                                    format!("{}{}{}", bg(t.hero_bg), pad_ansi(&raw, col_w), RESET)
+                                } else {
+                                    pad_ansi(&raw, col_w)
+                                }
+                            } else if r == 0 && svcs.is_empty() {
+                                pad_ansi(&format!("{}  (none){}", fg(t.muted), RESET), col_w)
+                            } else {
+                                " ".repeat(col_w)
+                            };
+                            row_cells.push(cell);
+                        }
+                        body.push(row_cells.join(&sep));
+                    }
+                } else {
+                    // Narrow terminal or >4 nodes: horizontal tab strip + vertical list for active node
+                    let mut tabs = Vec::with_capacity(col_count);
+                    for (ci, (node_name, svcs)) in groups.iter().enumerate() {
+                        let ready_n = svcs.iter().filter(|s| s.state == "ready").count();
+                        if ci == active_tab {
+                            tabs.push(format!(
+                                "{}{}[{node_name} {ready_n}/{}]{}",
+                                fg(t.aqua),
+                                BOLD,
+                                svcs.len(),
+                                RESET
+                            ));
+                        } else {
+                            tabs.push(format!(
+                                "{} {node_name} {ready_n}/{} {}",
+                                fg(t.muted),
+                                svcs.len(),
+                                RESET
+                            ));
+                        }
+                    }
+                    body.push(tabs.join(" "));
+                    body.push(format!("{}{}{}", fg(t.border), "─".repeat(inner), RESET));
+
+                    let (node_name, svcs) = &groups[active_tab];
+                    if svcs.is_empty() {
+                        body.push(format!(
+                            "{}  No services configured on {node_name}.{}",
+                            fg(t.muted),
                             RESET
-                        )
-                    } else if let Some(ms) = s.latency_ms {
-                        format!(" {}{ms}ms{}", fg(t.muted), RESET)
+                        ));
                     } else {
-                        String::new()
-                    };
-                    let name_col = if is_sel { t.specular } else { t.text };
-                    let line = format!(
-                        "{}{}{marker} {}{dot}{} {}{:<14}{} {}{:<10}{} {}{:<8}{} {}{:<8}{}{extra}",
-                        fg(t.aqua),
-                        BOLD,
-                        fg(dot_col),
-                        RESET,
-                        fg(name_col),
-                        clip_plain(&s.id, 14),
-                        RESET,
-                        fg(t.muted),
-                        clip_plain(&s.node, 10),
-                        RESET,
-                        fg(dot_col),
-                        s.state,
-                        RESET,
-                        fg(t.muted),
-                        s.driver,
-                        RESET,
-                    );
-                    if is_sel {
-                        body.push(format!("{}{}{}", bg(t.hero_bg), pad_ansi(&line, inner), RESET));
-                    } else {
-                        body.push(line);
+                        for (idx, s) in svcs.iter().take(max_visible).enumerate() {
+                            let is_sel = idx == clamped_sel;
+                            let marker = if is_sel { "▸" } else { " " };
+                            let (dot, dot_col) = match s.state.as_str() {
+                                "ready" if s.busy => ("●", t.amber),
+                                "ready" => ("●", t.ok),
+                                "starting" => ("◐", t.amber),
+                                _ => ("○", t.muted),
+                            };
+                            let name_col = if is_sel { t.specular } else { t.text };
+                            let line = format!(
+                                "{}{}{marker} {}{dot}{} {}{:<18}{} {}{:<8}{} {}{:<8}{}",
+                                fg(t.aqua),
+                                BOLD,
+                                fg(dot_col),
+                                RESET,
+                                fg(name_col),
+                                clip_plain(&s.id, 18),
+                                RESET,
+                                fg(dot_col),
+                                s.state,
+                                RESET,
+                                fg(t.muted),
+                                s.driver,
+                                RESET,
+                            );
+                            if is_sel {
+                                body.push(format!("{}{}{}", bg(t.hero_bg), pad_ansi(&line, inner), RESET));
+                            } else {
+                                body.push(line);
+                            }
+                        }
                     }
                 }
-                if win_end < total {
+
+                // Selected service detail strip (full id, driver, url, queue/models)
+                body.push(format!("{}{}{}", fg(t.border), "─".repeat(inner), RESET));
+                if let Some(s) = selected_svc {
+                    let mut parts = vec![
+                        format!("{}{}{}", fg(t.text), s.id, RESET),
+                        format!("{}{}{}", fg(t.muted), s.driver, RESET),
+                        format!("{}{}{}", fg(t.subtext), s.url, RESET),
+                    ];
+                    if s.kind == "comfy" && s.busy {
+                        parts.push(format!(
+                            "{}({} act, {} q){}",
+                            fg(t.amber),
+                            s.running,
+                            s.pending,
+                            RESET
+                        ));
+                    } else if let Some(first_model) = s.models.first() {
+                        parts.push(format!("{}{}{}", fg(t.aqua), first_model, RESET));
+                    } else if let Some(ms) = s.latency_ms {
+                        parts.push(format!("{}{ms}ms{}", fg(t.muted), RESET));
+                    }
+                    body.push(parts.join("  "));
+                } else {
                     body.push(format!(
-                        "{}  ↓ {} more below{}",
+                        "{}No services on {} — press ←/→ to switch node.{}",
                         fg(t.muted),
-                        total - win_end,
+                        groups[active_tab].0,
                         RESET
                     ));
                 }
             }
+
             body.push(String::new());
             body.push(format!(
-                "{}[↑/↓]{} select  {}[Enter]{} start/stop  {}[l]{} logs  {}[Esc]{} close",
+                "{}[←/→]{} node  {}[↑/↓]{} select  {}[Enter]{} start/stop  {}[l]{} logs  {}[Esc]{} close",
+                fg(t.aqua),
+                fg(t.muted),
                 fg(t.aqua),
                 fg(t.muted),
                 fg(t.aqua),

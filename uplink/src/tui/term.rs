@@ -76,6 +76,8 @@ pub enum Key {
     Tab,
     Up,
     Down,
+    Left,
+    Right,
     PageUp,
     PageDown,
     CtrlC,
@@ -92,6 +94,8 @@ pub fn decode_key(bytes: &[u8]) -> Option<Key> {
                 match bytes[2] {
                     b'A' => Some(Key::Up),
                     b'B' => Some(Key::Down),
+                    b'C' => Some(Key::Right),
+                    b'D' => Some(Key::Left),
                     b'5' if bytes.get(3) == Some(&b'~') => Some(Key::PageUp),
                     b'6' if bytes.get(3) == Some(&b'~') => Some(Key::PageDown),
                     _ => None,
@@ -100,6 +104,8 @@ pub fn decode_key(bytes: &[u8]) -> Option<Key> {
                 match bytes[2] {
                     b'A' => Some(Key::Up),
                     b'B' => Some(Key::Down),
+                    b'C' => Some(Key::Right),
+                    b'D' => Some(Key::Left),
                     _ => None,
                 }
             } else if bytes.len() == 1 {
