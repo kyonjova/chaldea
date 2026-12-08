@@ -29,6 +29,7 @@ PYTHON_VERSION="${COMFY_PYTHON:-3.13}"
 PYTORCH_INDEX_URL="${PYTORCH_INDEX_URL:-https://download.pytorch.org/whl/cu130}"
 CUDA_ARCH="${CUDA_ARCH:-}"              # empty = auto-detect from PyTorch (12.1 on GB10)
 SKIP_SAGE=false
+REBUILD_SAGE=false
 SKIP_CUSTOM_NODES=false
 KEEP_MANAGER_CONFIG=false
 INSTALL_COMFY_CLI=true
@@ -50,6 +51,7 @@ Options:
   --cuda-arch ARCH        Override CUDA compute capability (e.g. 12.1, 12.0; default: auto)
   --pytorch-index URL     PyTorch wheel index URL (default: cu130)
   --skip-sage             Skip SageAttention 2++/3 source builds
+  --rebuild-sage          Force rebuilding SageAttention 2++/3 even if already installed
   --skip-custom-nodes     Skip third-party custom nodes
   --keep-manager-config   Do not overwrite an existing user/__manager/config.ini
   --no-comfy-cli          Do not install ~/.local/bin/comfy or ~/.config/comfy/env
@@ -66,6 +68,7 @@ while [[ $# -gt 0 ]]; do
         --cuda-arch)           CUDA_ARCH="${2:?missing arch for --cuda-arch}"; shift 2 ;;
         --pytorch-index)       PYTORCH_INDEX_URL="${2:?missing url for --pytorch-index}"; shift 2 ;;
         --skip-sage)           SKIP_SAGE=true; shift ;;
+        --rebuild-sage)        REBUILD_SAGE=true; shift ;;
         --skip-custom-nodes)   SKIP_CUSTOM_NODES=true; shift ;;
         --keep-manager-config) KEEP_MANAGER_CONFIG=true; shift ;;
         --no-comfy-cli)        INSTALL_COMFY_CLI=false; shift ;;
@@ -251,62 +254,92 @@ echo "🎯 CUDA compute capability: sm_${CUDA_ARCH_FLAT} (TORCH_CUDA_ARCH_LIST=$
 
 SAGE2_OK=false
 SAGE3_OK=false
+NEED_SAGE2=true
+NEED_SAGE3=true
+
+if [[ "${CUDA_ARCH%%.*}" -lt 12 ]]; then
+    NEED_SAGE3=false
+fi
 
 if [[ "$SKIP_SAGE" = true ]]; then
     echo "⏭️  Skipping SageAttention build (--skip-sage)."
-else
-    if ! command -v nvcc >/dev/null 2>&1 && [[ -x /usr/local/cuda/bin/nvcc ]]; then
-        export PATH="/usr/local/cuda/bin:$PATH"
+    # Preserve existing install state for ~/.config/comfy/env if already installed.
+    if "$VENV_PY" -c "import sageattention" >/dev/null 2>&1; then
+        SAGE2_OK=true
     fi
-    if ! command -v nvcc >/dev/null 2>&1; then
-        echo "⚠️  nvcc not found — skipping SageAttention source build (install CUDA toolkit to enable)."
-    else
-        echo "🛠️  Preparing CUDA build tools (setuptools, wheel, packaging, ninja)..."
-        uv pip install --python "$VENV_PY" setuptools wheel packaging ninja -c "$CONSTRAINTS_FILE"
-
-        SAGE_SRC="$(mktemp -d "${TMPDIR:-/tmp}/chaldea-sage.XXXXXX")"
-        TMP_DIRS+=("$SAGE_SRC")
-        echo "🛠️  Cloning SageAttention into $SAGE_SRC..."
-        git clone --depth=1 https://github.com/thu-ml/SageAttention.git "$SAGE_SRC"
-
-        # PyTorch CUDA 13 headers require C++20; upstream setup.py files may still pass c++17.
-        find "$SAGE_SRC" -name setup.py -exec sed -i 's/-std=c++17/-std=c++20/g' {} +
-
-        echo "🛠️  Building SageAttention 2++ for sm_${CUDA_ARCH_FLAT}..."
-        BUILD_JOBS="${MAX_JOBS:-4}"
-        if (
-            cd "$SAGE_SRC"
-            export EXT_PARALLEL=4
-            export NVCC_APPEND_FLAGS="--threads 4"
-            export MAX_JOBS="$BUILD_JOBS"
-            export TORCH_CUDA_ARCH_LIST="$CUDA_ARCH"
-            uv pip install --python "$VENV_PY" --no-build-isolation --no-deps .
-        ); then
+    if "$VENV_PY" -c "import sageattn3" >/dev/null 2>&1; then
+        SAGE3_OK=true
+    fi
+else
+    if [[ "$REBUILD_SAGE" = false ]]; then
+        if "$VENV_PY" -c "import sageattention" >/dev/null 2>&1; then
             SAGE2_OK=true
-            echo "✅ SageAttention 2++ installed."
-        else
-            echo "⚠️  SageAttention 2++ build failed — continuing without it (set SAGE=false in ~/.config/comfy/env)."
+            NEED_SAGE2=false
+            echo "✅ SageAttention 2++ already installed in .venv — skipping source build (pass --rebuild-sage to force)."
         fi
+        if [[ "$NEED_SAGE3" = true ]] && "$VENV_PY" -c "import sageattn3" >/dev/null 2>&1; then
+            SAGE3_OK=true
+            NEED_SAGE3=false
+            echo "✅ SageAttention 3 already installed in .venv — skipping source build (pass --rebuild-sage to force)."
+        fi
+    fi
 
-        # Optional Blackwell FP4 SageAttention 3 (sm_120 / sm_121 only).
-        if [[ "${CUDA_ARCH%%.*}" -ge 12 ]] && [[ -f "$SAGE_SRC/sageattention3_blackwell/setup.py" ]]; then
-            if [[ "$CUDA_ARCH_FLAT" != "120" ]]; then
-                sed -i "s/compute_120a,code=sm_120a/compute_${CUDA_ARCH_FLAT}a,code=sm_${CUDA_ARCH_FLAT}a/g" \
-                    "$SAGE_SRC/sageattention3_blackwell/setup.py"
+    if [[ "$NEED_SAGE2" = true || "$NEED_SAGE3" = true ]]; then
+        if ! command -v nvcc >/dev/null 2>&1 && [[ -x /usr/local/cuda/bin/nvcc ]]; then
+            export PATH="/usr/local/cuda/bin:$PATH"
+        fi
+        if ! command -v nvcc >/dev/null 2>&1; then
+            echo "⚠️  nvcc not found — skipping SageAttention source build (install CUDA toolkit to enable)."
+        else
+            echo "🛠️  Preparing CUDA build tools (setuptools, wheel, packaging, ninja)..."
+            uv pip install --python "$VENV_PY" setuptools wheel packaging ninja -c "$CONSTRAINTS_FILE"
+
+            SAGE_SRC="$(mktemp -d "${TMPDIR:-/tmp}/chaldea-sage.XXXXXX")"
+            TMP_DIRS+=("$SAGE_SRC")
+            echo "🛠️  Cloning SageAttention into $SAGE_SRC..."
+            git clone --depth=1 https://github.com/thu-ml/SageAttention.git "$SAGE_SRC"
+
+            # PyTorch CUDA 13 headers require C++20; upstream setup.py files may still pass c++17.
+            find "$SAGE_SRC" -name setup.py -exec sed -i 's/-std=c++17/-std=c++20/g' {} +
+            BUILD_JOBS="${MAX_JOBS:-4}"
+
+            if [[ "$NEED_SAGE2" = true ]]; then
+                echo "🛠️  Building SageAttention 2++ for sm_${CUDA_ARCH_FLAT}..."
+                if (
+                    cd "$SAGE_SRC"
+                    export EXT_PARALLEL=4
+                    export NVCC_APPEND_FLAGS="--threads 4"
+                    export MAX_JOBS="$BUILD_JOBS"
+                    export TORCH_CUDA_ARCH_LIST="$CUDA_ARCH"
+                    uv pip install --python "$VENV_PY" --no-build-isolation --no-deps .
+                ); then
+                    SAGE2_OK=true
+                    echo "✅ SageAttention 2++ installed."
+                else
+                    echo "⚠️  SageAttention 2++ build failed — continuing without it (set SAGE=false in ~/.config/comfy/env)."
+                fi
             fi
-            echo "🛠️  Building SageAttention 3 (Blackwell FP4, best-effort)..."
-            if (
-                cd "$SAGE_SRC/sageattention3_blackwell"
-                export EXT_PARALLEL=4
-                export NVCC_APPEND_FLAGS="--threads 4"
-                export MAX_JOBS="$BUILD_JOBS"
-                export TORCH_CUDA_ARCH_LIST="$CUDA_ARCH"
-                uv pip install --python "$VENV_PY" --no-build-isolation --no-deps .
-            ); then
-                SAGE3_OK=true
-                echo "✅ SageAttention 3 installed."
-            else
-                echo "⚠️  SageAttention 3 build failed — skipping (optional)."
+
+            # Optional Blackwell FP4 SageAttention 3 (sm_120 / sm_121 only).
+            if [[ "$NEED_SAGE3" = true ]] && [[ -f "$SAGE_SRC/sageattention3_blackwell/setup.py" ]]; then
+                if [[ "$CUDA_ARCH_FLAT" != "120" ]]; then
+                    sed -i "s/compute_120a,code=sm_120a/compute_${CUDA_ARCH_FLAT}a,code=sm_${CUDA_ARCH_FLAT}a/g" \
+                        "$SAGE_SRC/sageattention3_blackwell/setup.py"
+                fi
+                echo "🛠️  Building SageAttention 3 (Blackwell FP4, best-effort)..."
+                if (
+                    cd "$SAGE_SRC/sageattention3_blackwell"
+                    export EXT_PARALLEL=4
+                    export NVCC_APPEND_FLAGS="--threads 4"
+                    export MAX_JOBS="$BUILD_JOBS"
+                    export TORCH_CUDA_ARCH_LIST="$CUDA_ARCH"
+                    uv pip install --python "$VENV_PY" --no-build-isolation --no-deps .
+                ); then
+                    SAGE3_OK=true
+                    echo "✅ SageAttention 3 installed."
+                else
+                    echo "⚠️  SageAttention 3 build failed — skipping (optional)."
+                fi
             fi
         fi
     fi

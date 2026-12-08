@@ -10,6 +10,7 @@ mod bench;
 mod catalog;
 mod comfy;
 mod config;
+mod config_tui;
 mod control;
 mod flare;
 mod init;
@@ -20,6 +21,7 @@ mod notify;
 mod nvml;
 mod orbit;
 mod prom;
+mod prompt;
 mod services;
 mod ssh;
 mod sys;
@@ -80,6 +82,11 @@ enum Command {
     },
     /// Interactive first-run setup wizard (generates uplink.toml, API key, optional TLS & systemd unit).
     Init(Box<InitArgs>),
+    /// Interactively view or edit uplink.toml settings (ntfy alerts, storage paths, topology, SSH).
+    Config {
+        #[command(subcommand)]
+        command: Option<ConfigCommand>,
+    },
     /// Check cluster, Orbit, TLS, SSH, RDMA, storage, and companion tool readiness.
     Doctor {
         /// Output machine-readable JSON report.
@@ -144,6 +151,21 @@ struct InitArgs {
     /// Public host/IP advertised in model URLs.
     #[arg(long, value_name = "HOST")]
     public_host: Option<String>,
+}
+
+#[derive(Subcommand)]
+enum ConfigCommand {
+    /// Print active uplink.toml settings (redacting secrets).
+    Show,
+    /// Print the path to uplink.toml.
+    Path,
+    /// Update one setting by dotted key (e.g. `chaldea config set notify.ntfy_url https://ntfy.sh/topic`).
+    Set {
+        /// Dotted config key (e.g. notify.ntfy_url, catalog.cores_dir, topology.kind).
+        key: String,
+        /// New value (use `-` or `none` to clear optional fields).
+        value: String,
+    },
 }
 
 #[derive(Subcommand)]
@@ -885,6 +907,17 @@ fn run(cli: Cli) -> Result<ExitCode, Failure> {
             )?;
             Ok(ExitCode::SUCCESS)
         }
+        Command::Config { command } => {
+            match command {
+                None => config_tui::run_interactive(&directory)?,
+                Some(ConfigCommand::Show) => config_tui::run_show(&directory)?,
+                Some(ConfigCommand::Path) => config_tui::run_path(&directory)?,
+                Some(ConfigCommand::Set { key, value }) => {
+                    config_tui::run_set(&directory, &key, &value)?;
+                }
+            }
+            Ok(ExitCode::SUCCESS)
+        }
         Command::Doctor { json } => {
             let ok = init::run_doctor(&directory, &state_dir, json)?;
             Ok(if ok {
@@ -1061,6 +1094,32 @@ mod tests {
 
         let cli = Cli::try_parse_from(["chaldea", "doctor", "--json"]).unwrap();
         assert!(matches!(cli.command, Command::Doctor { json: true }));
+
+        let cli = Cli::try_parse_from(["chaldea", "config"]).unwrap();
+        assert!(matches!(cli.command, Command::Config { command: None }));
+
+        let cli = Cli::try_parse_from(["chaldea", "config", "show"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::Config {
+                command: Some(ConfigCommand::Show)
+            }
+        ));
+
+        let cli = Cli::try_parse_from([
+            "chaldea",
+            "config",
+            "set",
+            "notify.ntfy_url",
+            "https://ntfy.sh/demo",
+        ])
+        .unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::Config {
+                command: Some(ConfigCommand::Set { ref key, ref value })
+            } if key == "notify.ntfy_url" && value == "https://ntfy.sh/demo"
+        ));
 
         let cli =
             Cli::try_parse_from(["chaldea", "uninstall", "--purge-config", "--yes"]).unwrap();
