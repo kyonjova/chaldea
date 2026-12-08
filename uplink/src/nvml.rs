@@ -44,6 +44,26 @@ const THROTTLE_BITS: &[(u64, &str)] = &[
     (0x0000_0010, "SYNC"),
 ];
 
+const GPU_IDLE_BIT: u64 = 0x0000_0001;
+const SW_POWER_CAP_BIT: u64 = 0x0000_0004;
+
+pub fn decode_throttle_bits(bits: u64, pstate: Option<&str>) -> Vec<String> {
+    let is_idle = (bits & GPU_IDLE_BIT) != 0 || pstate.is_some_and(|p| p.eq_ignore_ascii_case("P8"));
+    let mut out = Vec::new();
+    for &(mask, label) in THROTTLE_BITS {
+        if (bits & mask) == 0 {
+            continue;
+        }
+        // GB10/Blackwell asserts SwPowerCap (0x0004) alongside GpuIdle (0x0001) / P8 at ~4W idle.
+        // Suppress that false-positive idle power cap while keeping real thermal/HW faults.
+        if mask == SW_POWER_CAP_BIT && is_idle {
+            continue;
+        }
+        out.push(label.to_owned());
+    }
+    out
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct GpuProcess {
     pub pid: u32,
@@ -271,11 +291,7 @@ impl NvmlReader {
             if let Some(f) = syms.get_throttle {
                 let mut bits: c_ulonglong = 0;
                 if unsafe { f(h, &mut bits) } == 0 {
-                    for &(mask, label) in THROTTLE_BITS {
-                        if (bits & mask) != 0 {
-                            throttle.push(label.to_owned());
-                        }
-                    }
+                    throttle = decode_throttle_bits(bits, pstate.as_deref());
                 }
             }
 
@@ -625,5 +641,11 @@ mod tests {
             resolve_proc_name("/usr/local/bin/flare", None, &[]),
             "flare"
         );
+        // Idle P8 / GpuIdle (0x0001) suppresses false-positive GB10 SwPowerCap (0x0004),
+        // while real active P0 power caps and hardware thermal faults still surface.
+        assert!(decode_throttle_bits(0x0005, Some("P8")).is_empty());
+        assert!(decode_throttle_bits(0x0004, Some("P8")).is_empty());
+        assert_eq!(decode_throttle_bits(0x0004, Some("P0")), vec!["PWR-CAP"]);
+        assert_eq!(decode_throttle_bits(0x0025, Some("P8")), vec!["HW-THERM"]);
     }
 }

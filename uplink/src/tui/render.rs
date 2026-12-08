@@ -612,7 +612,14 @@ fn render_node_card(
         rtag_bits.push(rdma_bad);
     }
     if let Some(thr) = g.throttle.first() {
-        rtag_bits.push(format!("{}{}!{thr}{}", fg(t.coral), BOLD, RESET));
+        if thr == "PWR-CAP" {
+            // Active TDP boost ceiling (amber info) vs thermal/HW fault (coral alert).
+            if util >= 5.0 {
+                rtag_bits.push(format!("{}{}{thr}{}", fg(t.amber), BOLD, RESET));
+            }
+        } else {
+            rtag_bits.push(format!("{}{}!{thr}{}", fg(t.coral), BOLD, RESET));
+        }
     }
     if let Some(ps) = &g.pstate {
         let pc = if ps == "P0" { t.ok } else { t.muted };
