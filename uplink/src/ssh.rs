@@ -83,15 +83,6 @@ done; \
 echo '---DISK---'; \
 cat /proc/diskstats 2>/dev/null || true";
 
-const THROTTLE_BITS: &[(u64, &str)] = &[
-    (0x0000_0040, "SW-THERM"),
-    (0x0000_0020, "HW-THERM"),
-    (0x0000_0008, "HW-SLOW"),
-    (0x0000_0004, "PWR-CAP"),
-    (0x0000_0080, "PWR-BRK"),
-    (0x0000_0010, "SYNC"),
-];
-
 #[derive(Default, Deserialize)]
 struct OrbitNodesFile {
     #[serde(default)]
@@ -199,7 +190,7 @@ fn parse_opt_u32(s: &str) -> Option<u32> {
     parse_opt_f32(s).filter(|&v| v >= 0.0).map(|v| v.round() as u32)
 }
 
-fn decode_throttle(raw: &str) -> Vec<String> {
+fn decode_throttle(raw: &str, pstate: Option<&str>) -> Vec<String> {
     let t = raw.trim();
     let hex = t
         .strip_prefix("0x")
@@ -208,11 +199,7 @@ fn decode_throttle(raw: &str) -> Vec<String> {
     let Ok(bits) = u64::from_str_radix(hex, 16) else {
         return Vec::new();
     };
-    THROTTLE_BITS
-        .iter()
-        .filter(|&&(mask, _)| (bits & mask) != 0)
-        .map(|&(_, label)| label.to_owned())
-        .collect()
+    crate::nvml::decode_throttle_bits(bits, pstate)
 }
 
 /// Parse the output of `REMOTE_PROBE_CMD` into CPU ticks, I/O counters, host summary, and per-GPU extras.
@@ -346,6 +333,7 @@ pub fn parse_remote_probe(
                     let s = cols[7].trim();
                     (s.starts_with('P') && s.len() <= 3).then(|| s.to_owned())
                 };
+                let throttle = decode_throttle(cols[9], pstate.as_deref());
                 gpus.push((
                     uuid,
                     NvmlGpuExtra {
@@ -359,7 +347,7 @@ pub fn parse_remote_probe(
                         fan_pct: parse_opt_u32(cols[8]),
                         pcie_tx_kbs: None,
                         pcie_rx_kbs: None,
-                        throttle: decode_throttle(cols[9]),
+                        throttle,
                         procs: Vec::new(),
                     },
                 ));
