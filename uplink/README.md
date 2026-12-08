@@ -28,7 +28,7 @@ chaldea uplink --detach
 |---|---|
 | `chaldea init [--yes] [--tls] [--install-systemd] [--install-purge] [--install-spark-update] [--install-comfy] [--comfy-nodes all\|N1,N2] [--models-dir DIR] [--cores-dir DIR] [--notify-url URL]` | Interactive (or `--yes`) first-run setup wizard (with Tab path completion, checkbox pickers for missing tools and ComfyUI nodes, batched `sudo` helper installs); writes `uplink.toml`, API key, optional TLS certs, systemd unit, and prints Aurora env vars |
 | `chaldea config [show \| path \| set KEY VALUE]` | Interactive TUI menu (or scriptable `show`/`set`/`path`) for editing `uplink.toml` later — including `[notify]` (`ntfy` URL, Bearer token, alert trigger checkboxes, and live test-alert sender), storage paths, topology, SSH, and `astrolabe` |
-| `chaldea doctor [--json]` | Checks config, API key/TLS permissions, `flare`, `orbit.toml`, peer SSH reachability, ConnectX-7 RDMA links, models storage, tools, and services |
+| `chaldea doctor [--json] [--fix]` | Checks config, API key/TLS permissions, `flare`, `orbit.toml`, peer SSH reachability, ConnectX-7 RDMA links, models storage, tools, services, and helper script parity (`--fix` / `--sync-helpers` updates `chaldea-drop-caches`, `chaldea-spark-update`, `comfy`, and sudoers locally + across peers) |
 | `chaldea uninstall [--purge-config] [--yes]` | Stops Uplink, disables/removes the systemd user unit and runtime state (and optionally purges `<config-dir>`) |
 | `chaldea uplink [--listen ADDR] [--flare PATH] [--cluster NAME]` | Serves in the foreground until Ctrl-C |
 | `chaldea uplink --detach ...` | Serves in the background; output goes to `~/.local/state/chaldea/uplink.log` |

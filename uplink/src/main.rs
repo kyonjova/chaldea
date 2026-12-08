@@ -87,11 +87,14 @@ enum Command {
         #[command(subcommand)]
         command: Option<ConfigCommand>,
     },
-    /// Check cluster, Orbit, TLS, SSH, RDMA, storage, and companion tool readiness.
+    /// Check cluster, Orbit, TLS, SSH, RDMA, storage, helper scripts, and companion tool readiness.
     Doctor {
         /// Output machine-readable JSON report.
         #[arg(long)]
         json: bool,
+        /// Sync updated helper scripts & sudoers (`chaldea-drop-caches`, `chaldea-spark-update`, `comfy`) locally and across peers.
+        #[arg(long, alias = "sync-helpers")]
+        fix: bool,
     },
     /// Stop Uplink, remove its systemd user unit and runtime state (prompts to purge config).
     Uninstall {
@@ -921,8 +924,8 @@ fn run(cli: Cli) -> Result<ExitCode, Failure> {
             }
             Ok(ExitCode::SUCCESS)
         }
-        Command::Doctor { json } => {
-            let ok = init::run_doctor(&directory, &state_dir, json)?;
+        Command::Doctor { json, fix } => {
+            let ok = init::run_doctor(&directory, &state_dir, json, fix)?;
             Ok(if ok {
                 ExitCode::SUCCESS
             } else {
@@ -1096,7 +1099,13 @@ mod tests {
         ));
 
         let cli = Cli::try_parse_from(["chaldea", "doctor", "--json"]).unwrap();
-        assert!(matches!(cli.command, Command::Doctor { json: true }));
+        assert!(matches!(cli.command, Command::Doctor { json: true, fix: false }));
+
+        let cli = Cli::try_parse_from(["chaldea", "doctor", "--fix"]).unwrap();
+        assert!(matches!(cli.command, Command::Doctor { json: false, fix: true }));
+
+        let cli = Cli::try_parse_from(["chaldea", "doctor", "--sync-helpers"]).unwrap();
+        assert!(matches!(cli.command, Command::Doctor { json: false, fix: true }));
 
         let cli = Cli::try_parse_from(["chaldea", "config"]).unwrap();
         assert!(matches!(cli.command, Command::Config { command: None }));

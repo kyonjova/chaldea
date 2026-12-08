@@ -2149,6 +2149,32 @@ pub fn collect_doctor_report(
         hint: None,
     });
 
+    // 11. Installed helper script parity against this `chaldea` binary
+    let drift = detect_helper_drift();
+    if drift.installed_count > 0 {
+        if drift.outdated.is_empty() {
+            checks.push(DoctorCheck {
+                name: "helpers".into(),
+                status: "pass",
+                detail: format!(
+                    "all {} installed helper script(s) match this chaldea binary",
+                    drift.installed_count
+                ),
+                hint: None,
+            });
+        } else {
+            checks.push(DoctorCheck {
+                name: "helpers".into(),
+                status: "warn",
+                detail: format!("outdated helper(s): {}", drift.outdated.join(", ")),
+                hint: Some(
+                    "Run `chaldea doctor --fix` to sync updated scripts & sudoers across local and peer Sparks."
+                        .into(),
+                ),
+            });
+        }
+    }
+
     let ok = !checks.iter().any(|c| c.status == "fail");
     DoctorReport {
         ok,
@@ -2157,6 +2183,250 @@ pub fn collect_doctor_report(
         state_dir: state_dir.to_path_buf(),
         checks,
     }
+}
+
+struct HelperDrift {
+    installed_count: usize,
+    outdated: Vec<String>,
+    purge_installed: bool,
+    purge_outdated: bool,
+    spark_update_installed: bool,
+    spark_update_outdated: bool,
+    comfy_installed: bool,
+    comfy_outdated: bool,
+}
+
+fn file_matches_embedded(path: &Path, expected: &str) -> Option<bool> {
+    if !path.is_file() {
+        return None;
+    }
+    let current = fs::read_to_string(path).ok()?;
+    Some(current == expected)
+}
+
+fn detect_helper_drift() -> HelperDrift {
+    let home = home_dir();
+    let local_bin = home.join(".local/bin");
+    let mut d = HelperDrift {
+        installed_count: 0,
+        outdated: Vec::new(),
+        purge_installed: false,
+        purge_outdated: false,
+        spark_update_installed: false,
+        spark_update_outdated: false,
+        comfy_installed: false,
+        comfy_outdated: false,
+    };
+
+    // Cache-purge helpers
+    let drop_caches = file_matches_embedded(Path::new("/usr/local/sbin/chaldea-drop-caches"), DROP_CACHES_SCRIPT);
+    let purge_all = file_matches_embedded(&local_bin.join("chaldea-purge-all"), PURGE_ALL_SCRIPT);
+    let purge_cli = file_matches_embedded(&local_bin.join("purge"), PURGE_CLI_SCRIPT);
+    if drop_caches.is_some() || purge_all.is_some() {
+        d.purge_installed = true;
+        d.installed_count += 1;
+        let drop_ok = drop_caches.unwrap_or(false);
+        let all_ok = purge_all.unwrap_or(false);
+        let cli_ok = purge_cli.unwrap_or(true);
+        if !(drop_ok && all_ok && cli_ok) {
+            d.purge_outdated = true;
+            d.outdated.push("chaldea-drop-caches / chaldea-purge-all".into());
+        }
+    }
+
+    // Spark OS/firmware update helper + sudoers `check` capability
+    let spark_upd = file_matches_embedded(Path::new("/usr/local/bin/chaldea-spark-update"), SPARK_UPDATE_SCRIPT);
+    if let Some(script_ok) = spark_upd {
+        d.spark_update_installed = true;
+        d.installed_count += 1;
+        let check_sudo_ok = Command::new("sudo")
+            .args(["-n", "/usr/local/bin/chaldea-spark-update", "check"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success());
+        if !script_ok || !check_sudo_ok {
+            d.spark_update_outdated = true;
+            if !script_ok {
+                d.outdated.push("chaldea-spark-update".into());
+            } else {
+                d.outdated.push("chaldea-spark-update (sudoers missing `check`)".into());
+            }
+        }
+    }
+
+    // ComfyUI manager CLI
+    if let Some(comfy_ok) = file_matches_embedded(&local_bin.join("comfy"), COMFY_CLI_SCRIPT) {
+        d.comfy_installed = true;
+        d.installed_count += 1;
+        if !comfy_ok {
+            d.comfy_outdated = true;
+            d.outdated.push("comfy".into());
+        }
+    }
+
+    d
+}
+
+fn sync_comfy_cli_peers(peers: &[String], orbit_nodes: &[(String, String)]) {
+    let local_comfy = home_dir().join(".local/bin/comfy");
+    if let Err(e) = write_executable(&local_comfy, COMFY_CLI_SCRIPT) {
+        eprintln!("  Warning: failed to update {}: {e}", local_comfy.display());
+    } else {
+        println!("  Updated {} locally.", local_comfy.display());
+    }
+    let b64 = encode_base64(COMFY_CLI_SCRIPT.as_bytes());
+    let script = format!(
+        "set -euo pipefail; \
+         if [ -f \"$HOME/.local/bin/comfy\" ]; then \
+           printf '%s' {b64} | base64 -d > \"$HOME/.local/bin/comfy.tmp\" && \
+           chmod 755 \"$HOME/.local/bin/comfy.tmp\" && \
+           mv \"$HOME/.local/bin/comfy.tmp\" \"$HOME/.local/bin/comfy\" && \
+           echo updated; \
+         else \
+           echo skipped; \
+         fi",
+        b64 = shell_single_quote(&b64)
+    );
+    for peer in peers {
+        let mut ok = false;
+        for target in peer_ssh_candidates(peer, orbit_nodes) {
+            let out = Command::new("ssh")
+                .args([
+                    "-o",
+                    "BatchMode=yes",
+                    "-o",
+                    "ConnectTimeout=5",
+                    "--",
+                    &target,
+                    "bash",
+                    "-c",
+                    &script,
+                ])
+                .stdin(Stdio::null())
+                .output();
+            if let Ok(o) = out
+                && o.status.success()
+            {
+                let msg = String::from_utf8_lossy(&o.stdout).trim().to_owned();
+                if msg == "updated" {
+                    println!("  Updated ~/.local/bin/comfy on peer '{peer}'.");
+                }
+                ok = true;
+                break;
+            }
+        }
+        if !ok {
+            eprintln!("  Warning: could not check/update comfy CLI on peer '{peer}'.");
+        }
+    }
+}
+
+fn run_doctor_fix(config_dir: &Path) -> Result<(), Failure> {
+    let cfg = Config::load(config_dir).unwrap_or_default();
+    let disc = discover_environment(cfg.orbit_config.as_deref(), cfg.orbit_key.as_deref());
+    let drift = detect_helper_drift();
+    let peers: Vec<String> = disc
+        .nodes
+        .iter()
+        .map(|(n, _)| n.clone())
+        .filter(|n| !services::is_local_node(n))
+        .collect();
+    let interactive = io::stdin().is_terminal() && io::stdout().is_terminal();
+
+    let mut choices: Vec<(&str, String, String, bool)> = Vec::new();
+    choices.push((
+        "purge",
+        "Cache-purge helpers".into(),
+        if drift.purge_outdated {
+            "chaldea-drop-caches + chaldea-purge-all + sudoers (OUTDATED)".into()
+        } else if drift.purge_installed {
+            "chaldea-drop-caches + chaldea-purge-all + sudoers (installed)".into()
+        } else {
+            "chaldea-drop-caches + chaldea-purge-all + sudoers (not installed)".into()
+        },
+        drift.purge_outdated || (drift.purge_installed && drift.outdated.is_empty()),
+    ));
+    choices.push((
+        "spark-update",
+        "Spark update helper".into(),
+        if drift.spark_update_outdated {
+            "chaldea-spark-update (with `check`) + sudoers (OUTDATED)".into()
+        } else if drift.spark_update_installed {
+            "chaldea-spark-update (with `check`) + sudoers (installed)".into()
+        } else {
+            "chaldea-spark-update (with `check`) + sudoers (not installed)".into()
+        },
+        drift.spark_update_outdated || (drift.spark_update_installed && drift.outdated.is_empty()),
+    ));
+    if drift.comfy_installed {
+        choices.push((
+            "comfy",
+            "ComfyUI CLI (`comfy`)".into(),
+            if drift.comfy_outdated {
+                "~/.local/bin/comfy on local + peers (OUTDATED)".into()
+            } else {
+                "~/.local/bin/comfy on local + peers (installed)".into()
+            },
+            drift.comfy_outdated,
+        ));
+    }
+
+    let selected_ids: Vec<&str> = if interactive {
+        let items: Vec<(String, String, bool)> = choices
+            .iter()
+            .map(|(_, label, desc, checked)| (label.clone(), desc.clone(), *checked))
+            .collect();
+        let picked = crate::prompt::prompt_checkboxes(
+            "Select helper scripts to sync across local and peer Sparks:",
+            &items,
+        )?;
+        picked.into_iter().map(|i| choices[i].0).collect()
+    } else {
+        choices
+            .iter()
+            .filter(|(_, _, _, checked)| *checked)
+            .map(|(id, _, _, _)| *id)
+            .collect()
+    };
+
+    if selected_ids.is_empty() {
+        println!("No helpers selected.");
+        return Ok(());
+    }
+
+    let want_purge = selected_ids.contains(&"purge");
+    let want_spark_update = selected_ids.contains(&"spark-update");
+    let want_comfy = selected_ids.contains(&"comfy");
+
+    if want_purge || want_spark_update {
+        let _ = install_root_helpers_batch(
+            want_purge,
+            want_spark_update,
+            &peers,
+            &disc.nodes,
+            interactive,
+        )?;
+    }
+    if want_comfy {
+        sync_comfy_cli_peers(&peers, &disc.nodes);
+    }
+    if want_spark_update {
+        let out = Command::new("sudo")
+            .args(["-n", "/usr/local/bin/chaldea-spark-update", "check"])
+            .output();
+        if let Ok(o) = out
+            && o.status.success()
+        {
+            println!(
+                "  Verified local check: {}",
+                String::from_utf8_lossy(&o.stdout).trim()
+            );
+        }
+    }
+    println!();
+    Ok(())
 }
 
 #[derive(Clone, Debug, Default)]
@@ -2298,7 +2568,15 @@ pub fn run_uninstall(
     Ok(())
 }
 
-pub fn run_doctor(config_dir: &Path, state_dir: &Path, as_json: bool) -> Result<bool, Failure> {
+pub fn run_doctor(
+    config_dir: &Path,
+    state_dir: &Path,
+    as_json: bool,
+    fix: bool,
+) -> Result<bool, Failure> {
+    if fix {
+        run_doctor_fix(config_dir)?;
+    }
     let report = collect_doctor_report(config_dir, state_dir, true);
     if as_json {
         println!("{}", serde_json::to_string_pretty(&report)?);

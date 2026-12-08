@@ -622,14 +622,20 @@ fn slice_ansi_cols(s: &str, start_col: usize, end_col: usize) -> String {
     out
 }
 
-/// Composite `modal` lines horizontally centered starting at row `start_y`, preserving
-/// background content to the left and right of the modal.
-pub fn overlay_at_row(frame_lines: &mut [String], modal: &[String], cols: usize, start_y: usize) {
+/// Composite `modal` lines starting at `(start_x, start_y)`, preserving background content
+/// to the left and right of the modal.
+pub fn overlay_at_pos(
+    frame_lines: &mut [String],
+    modal: &[String],
+    cols: usize,
+    start_y: usize,
+    start_x: usize,
+) {
     if frame_lines.len() <= 2 || modal.is_empty() {
         return;
     }
     let modal_w = visible_len(&modal[0]);
-    let pad_l = cols.saturating_sub(modal_w) / 2;
+    let pad_l = start_x.min(cols.saturating_sub(modal_w));
     let right_start = (pad_l + modal_w).min(cols);
     for (idx, mline) in modal.iter().enumerate() {
         let y = start_y + idx;
@@ -644,6 +650,17 @@ pub fn overlay_at_row(frame_lines: &mut [String], modal: &[String], cols: usize,
             frame_lines[y] = format!("{left}{mline}{RESET}{right}");
         }
     }
+}
+
+/// Composite `modal` lines horizontally centered starting at row `start_y`, preserving
+/// background content to the left and right of the modal.
+pub fn overlay_at_row(frame_lines: &mut [String], modal: &[String], cols: usize, start_y: usize) {
+    if modal.is_empty() {
+        return;
+    }
+    let modal_w = visible_len(&modal[0]);
+    let pad_l = cols.saturating_sub(modal_w) / 2;
+    overlay_at_pos(frame_lines, modal, cols, start_y, pad_l);
 }
 
 /// Center `modal` lines vertically and horizontally over `frame_lines` (keeping header/footer
