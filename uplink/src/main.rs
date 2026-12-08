@@ -251,7 +251,7 @@ struct Top {
     #[arg(long, short = 'u', value_name = "URL")]
     url: Option<String>,
 
-    /// Uplink API key [default: CHALDEA_API_KEY].
+    /// Uplink API key [default: CHALDEA_API_KEY, or <config-dir>/top.key].
     #[arg(long, short = 'k', value_name = "KEY")]
     key: Option<String>,
 

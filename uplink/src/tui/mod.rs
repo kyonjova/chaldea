@@ -71,7 +71,25 @@ fn default_url_and_ca(config_dir: &Path) -> (String, Option<PathBuf>) {
     (format!("{scheme}://{host_port}"), ca)
 }
 
-fn resolve_key(explicit: Option<String>) -> Result<String, Failure> {
+fn is_local_uplink_target(config_dir: &Path, url: &str) -> bool {
+    let Some((host, _)) = crate::prom::parse_http_url(url) else {
+        return false;
+    };
+    if matches!(host.as_str(), "127.0.0.1" | "localhost" | "::1") {
+        return true;
+    }
+    if let Ok(cfg) = Config::load(config_dir)
+        && cfg
+            .public_host
+            .as_deref()
+            .is_some_and(|h| h.eq_ignore_ascii_case(&host))
+    {
+        return true;
+    }
+    crate::init::detect_lan_ip().is_some_and(|ip| ip.eq_ignore_ascii_case(&host))
+}
+
+fn resolve_key(config_dir: &Path, target_url: &str, explicit: Option<String>) -> Result<String, Failure> {
     if let Some(k) = explicit.filter(|s| !s.trim().is_empty()) {
         return Ok(k);
     }
@@ -80,7 +98,20 @@ fn resolve_key(explicit: Option<String>) -> Result<String, Failure> {
     {
         return Ok(k);
     }
-    Err("missing Uplink API key; pass --key KEY or set CHALDEA_API_KEY".into())
+    // On the controller host (where `keys.toml` lives locally), auto-load or provision
+    // `<config-dir>/top.key` (mode 0600) so `chaldea top` works out of the box without
+    // requiring `CHALDEA_API_KEY` to be exported manually.
+    if config_dir.join("keys.toml").is_file()
+        && is_local_uplink_target(config_dir, target_url)
+        && let Ok(secret) = crate::keys::ensure_local_top_key(config_dir)
+    {
+        return Ok(secret);
+    }
+    // On remote clients, allow an operator-saved `<config-dir>/top.key` as a fallback.
+    if let Some(saved) = crate::keys::read_local_top_key(config_dir) {
+        return Ok(saved);
+    }
+    Err("missing Uplink API key; pass --key KEY, set CHALDEA_API_KEY, or save it in ~/.config/chaldea/top.key (mode 0600)".into())
 }
 
 pub fn print_themes() {
@@ -124,7 +155,7 @@ pub fn run(config_dir: &Path, opts: TopOptions) -> Result<(), Failure> {
     let (def_url, def_ca) = default_url_and_ca(config_dir);
     let url = opts.url.unwrap_or(def_url);
     let ca_cert = opts.ca_cert.or(def_ca);
-    let key = resolve_key(opts.key)?;
+    let key = resolve_key(config_dir, &url, opts.key)?;
     let client = UplinkClient::new_with_ca(&url, key, ca_cert).map_err(|e| -> Failure { e.into() })?;
 
     let rt = tokio::runtime::Builder::new_multi_thread()

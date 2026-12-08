@@ -1631,6 +1631,7 @@ pub fn run_init(config_dir: &Path, opts: InitOptions) -> Result<(), Failure> {
     } else {
         None
     };
+    let _ = crate::keys::ensure_local_top_key(config_dir)?;
 
     let unit_path = if install_systemd {
         let p = install_systemd_user_unit(config_dir)?;
@@ -1650,7 +1651,7 @@ pub fn run_init(config_dir: &Path, opts: InitOptions) -> Result<(), Failure> {
 
     println!("\nSetup complete!");
     if let Some(secret) = &created_secret {
-        println!("\nCreated API key `aurora` (shown ONCE — save it now):");
+        println!("\nCreated API key `aurora` (shown ONCE — save it now for remote/Aurora clients):");
         println!("  CHALDEA_API_KEY={secret}");
     } else {
         println!(
@@ -1659,6 +1660,10 @@ pub fn run_init(config_dir: &Path, opts: InitOptions) -> Result<(), Failure> {
             keys.entries().len()
         );
     }
+    println!(
+        "Saved local TUI key in {} (mode 0600 — `chaldea top` works automatically on this host).",
+        crate::keys::local_top_key_path(config_dir).display()
+    );
 
     println!("\nNext steps:");
     println!("  1. Verify environment:  chaldea doctor");
@@ -1667,13 +1672,10 @@ pub fn run_init(config_dir: &Path, opts: InitOptions) -> Result<(), Failure> {
     } else {
         println!("  2. Start Uplink:        chaldea uplink --detach");
     }
+    println!("  3. Open terminal UI:    chaldea top");
+    println!("  4. Edit settings later: chaldea config");
     if let Some(ca) = &ca_path {
-        println!(
-            "  3. Open terminal UI:    chaldea top --url {connect_url} --ca-cert {}",
-            ca.display()
-        );
-        println!("  4. Edit settings later: chaldea config");
-        println!("\nAurora web UI environment variables (only needed when running Aurora on another host):");
+        println!("\nRemote / Aurora client environment variables (only needed from another host):");
         println!("  UPLINK_URL={connect_url}");
         if let Some(secret) = &created_secret {
             println!("  UPLINK_API_KEY={secret}");
@@ -1683,9 +1685,7 @@ pub fn run_init(config_dir: &Path, opts: InitOptions) -> Result<(), Failure> {
             ca.display()
         );
     } else {
-        println!("  3. Open terminal UI:    chaldea top --url {connect_url}");
-        println!("  4. Edit settings later: chaldea config");
-        println!("\nAurora web UI environment variables:");
+        println!("\nRemote / Aurora client environment variables:");
         println!("  UPLINK_URL={connect_url}");
         if let Some(secret) = &created_secret {
             println!("  UPLINK_API_KEY={secret}");

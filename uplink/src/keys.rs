@@ -244,6 +244,60 @@ impl Keys {
     }
 }
 
+/// Name of the dedicated API key auto-provisioned for local `chaldea top` sessions.
+pub const LOCAL_TOP_KEY_NAME: &str = "local-top";
+
+/// Path to the local `chaldea top` client key file (`<config-dir>/top.key`, mode `0600`).
+pub fn local_top_key_path(directory: &Path) -> PathBuf {
+    directory.join("top.key")
+}
+
+/// Read a saved API key from `<config-dir>/top.key` if present and non-empty.
+pub fn read_local_top_key(directory: &Path) -> Option<String> {
+    let raw = fs::read_to_string(local_top_key_path(directory)).ok()?;
+    let trimmed = raw.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_owned())
+}
+
+/// Write a client API key to `<config-dir>/top.key` with owner-only `0600` permissions.
+fn write_local_top_key(directory: &Path, secret: &str) -> Result<(), Failure> {
+    use std::io::Write;
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+
+    fs::create_dir_all(directory)?;
+    let path = local_top_key_path(directory);
+    let tmp = directory.join(format!("top.key.tmp.{}", std::process::id()));
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(&tmp)?;
+    writeln!(file, "{secret}")?;
+    file.sync_all()?;
+    let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
+    fs::rename(&tmp, &path)?;
+    Ok(())
+}
+
+/// Ensure a valid local `chaldea top` key exists in `<config-dir>/top.key` (mode `0600`)
+/// and matches an entry in `<config-dir>/keys.toml`.
+pub fn ensure_local_top_key(directory: &Path) -> Result<String, Failure> {
+    let mut keys = Keys::open(directory)?;
+    if let Some(existing) = read_local_top_key(directory)
+        && keys.verify(&existing).is_some()
+    {
+        return Ok(existing);
+    }
+    let secret = if keys.entries().iter().any(|e| e.name == LOCAL_TOP_KEY_NAME) {
+        keys.reset(LOCAL_TOP_KEY_NAME)?
+    } else {
+        keys.create(LOCAL_TOP_KEY_NAME)?
+    };
+    write_local_top_key(directory, &secret)?;
+    Ok(secret)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -295,5 +349,34 @@ mod tests {
         reopened.apply_text(None, None);
         assert!(reopened.entries().is_empty());
         let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn ensure_local_top_key_persists_0600_and_rotates_if_stale() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!("chaldea-topkey-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+
+        let k1 = ensure_local_top_key(&dir).unwrap();
+        assert!(k1.starts_with("chu_"));
+        let mode = fs::metadata(local_top_key_path(&dir))
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o600);
+        assert_eq!(Keys::open(&dir).unwrap().verify(&k1), Some(LOCAL_TOP_KEY_NAME));
+
+        // Second call returns the same key without rotating.
+        assert_eq!(ensure_local_top_key(&dir).unwrap(), k1);
+
+        // Stale top.key rotates cleanly and stays verifiable.
+        fs::write(local_top_key_path(&dir), "chu_stale_value\n").unwrap();
+        let k2 = ensure_local_top_key(&dir).unwrap();
+        assert_ne!(k2, k1);
+        assert_eq!(Keys::open(&dir).unwrap().verify(&k2), Some(LOCAL_TOP_KEY_NAME));
+        assert_eq!(Keys::open(&dir).unwrap().verify(&k1), None);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
