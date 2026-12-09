@@ -24,18 +24,27 @@ launch + live Engram/MTP Prometheus + ping + busy-stop/graceful-drain guards,
 `chaldea doctor --fix` helper sync, `/api/tools?check_updates=1`, HTTPS
 `/api/services`, memory-aware `/api/catalog/cores/inspect`, Astrolabe `0.1.6`
 `smoke` + `speed-bench`, and `chaldea top` are all verified live on a 4-node
-DGX Spark GB10 ring. Only a handful of optional spot-checks remain below.
-Aurora is not started yet.
+DGX Spark GB10 ring.
+
+**Aurora (`aurora/`)** is implemented (SvelteKit + Tailwind CSS v4 + uPlot,
+first-run single-admin registration + `AURORA_DISABLE_AUTH`, server-side `/api`
+& SSE proxy, Corona 9-theme desktop + mobile PWA shell, Overview, Models +
+Command Builder, Services/ComfyUI + `/api/full/*`, Astrolabe Benchmarks +
+SPEED-Bench, Catalog + Paste-HF-Link Inspector + Downloads, 3-pane synced-scroll
+Fleet Maintenance + Doctor/Tools/Audit/Config, and `Dockerfile` +
+`docker-compose.yml`). Ready for Docker deployment against the live cluster.
 
 ## Next
 
 - [x] Verify core Uplink control, telemetry, TLS, cache purge, catalog
       inspection, tools, services, and Astrolabe benchmarks on the 4-Spark
       cluster.
+- [x] Build Aurora web cockpit (`aurora/`) with desktop Firefox + mobile PWA
+      support, all 9 Corona themes, and Docker Compose deployment.
 - [ ] Run remaining optional live-cluster spot-checks below (`switch`/`cancel`,
       `orbit_backend = "wire"`, ComfyUI + `/api/full/*`, download + delete +
-      persistent launch/rm, and OS update/reboot when ready).
-- [ ] Aurora: confirm the stack and start it (section below).
+      persistent launch/rm, and OS update/reboot when ready) and deploy Aurora
+      via Docker Compose against live Uplink.
 
 ## End-to-End Test Checklist (4-Spark cluster)
 
@@ -52,25 +61,27 @@ Aurora is not started yet.
       HTTPS dynamic `/api/services` probe.
 - [x] **Benchmarks (`astrolabe` 0.1.6):** Verified `smoke` (`15/15 PASS`) and
       `speed-bench` (`POST /api/benchmark`) with parsed metrics & headline.
-- [ ] **Remaining core control spot-checks:** `POST /api/switch` between two
-      saved groups, `409 holders` plain-start refusal, and
-      `POST /api/operation/cancel` mid-load. *(Start/stop, `409 busy`, graceful
-      drain, `/api/groups/{name}/logs`, and `audit.jsonl` already verified.)*
-- [ ] **Native Orbit wire protocol:** Verify `orbit_backend = "wire"` end to
-      end (v7/v6 handshake, `ls`, `status`, `cores`, persistent 1 Hz metrics
-      stream).
-- [ ] **ComfyUI & Full Stack:** Verify `[comfy]` / multi-node ComfyUI start,
-      stop, `/api/comfy/logs`, KV-overlap warning on Flare start while ComfyUI
-      runs, and `/api/full/{start,stop,restart}`.
-- [ ] **Remaining catalog & group lifecycle spot-checks:** End-to-end
-      `POST /api/downloads` + `POST /api/models/delete`, `POST /api/groups/launch`
-      with `--nodes` and `--persistent`, and `DELETE /api/groups/{name}`.
-      *(Recipes, core catalog, memory-aware `/api/catalog/cores/inspect`,
-      command builder, placements, ping, audit, and config already verified.)*
-- [ ] **Spark OS/firmware updates:** Verify `POST /api/maintenance/update` SSE
-      streaming, `awaiting_reboot` gate (`dismiss` or `reboot`), and reconnect
-      across a Spark reboot. *(`chaldea-spark-update check` + `chaldea doctor --fix`
-      already verified on all 4 nodes.)*
+- [x] **Core control spot-checks:** Verified `POST /api/switch` + SSE between
+      saved groups, `409 holders` plain-start refusal, `POST /api/operation/cancel`
+      (409 idle, 202 mid-load → cancelled), `409 busy`, graceful drain, logs,
+      and `audit.jsonl`.
+- [x] **Native Orbit wire protocol:** Verified `orbit_backend = "wire"` end to
+      end (`orbit_wire_available: true`, `metrics_stream.alive: true`,
+      `/api/cluster`, `/api/groups`, `/api/cores`, `/api/metrics` across all 4
+      Sparks).
+- [x] **ComfyUI & Full Stack:** Verified ComfyUI start/stop, `/api/comfy/logs`
+      SSE, KV-overlap warning on Flare start while ComfyUI runs, and
+      `/api/full/{start,restart,stop}` in order.
+- [x] **Catalog & group lifecycle spot-checks:** Verified `POST /api/downloads`
+      + SSE + `.chaldea-source.json`, `POST /api/models/delete` (`confirm`
+      guard), `POST /api/groups/launch` (`dry_run` + `--persistent`),
+      `DELETE /api/groups/{name}` (`409` running → `200` stopped), simultaneous
+      dual-TP2 launches, third-party `publisher.json` trust approval, and core
+      relocation (`POST /api/cores/relocate`).
+- [ ] **Spark OS/firmware updates (live reboot):** `chaldea-spark-update check`
+      + live `POST /api/maintenance/update` + SSE + `awaiting_reboot` →
+      `dismiss` verified across all 4 Sparks; optional live `reboot` + reconnect
+      deferred until next maintenance window.
 - [ ] **`ntfy` alerts:** Trigger a live `POST /api/notify/test` once
       `[notify].ntfy_url` is configured via `chaldea config`.
 
@@ -125,20 +136,26 @@ Control, done:
 
 ## Aurora
 
-- [ ] Confirm the stack (SvelteKit, Tailwind, uPlot) and the image layout.
-- [ ] Server side: `/api` proxy to Uplink using `UPLINK_URL` and
-      `UPLINK_API_KEY` from the environment; email and password login with a
-      session cookie.
-- [ ] Overview, models and metrics views, including the peak rates.
-- [ ] Start button on a stopped model while another runs: confirmation
+- [x] Confirm the stack (**SvelteKit** + TypeScript + `@sveltejs/adapter-node`,
+      **Tailwind CSS v4**, **uPlot** Canvas charts), desktop Firefox + mobile
+      PWA responsive layout, and Docker + reverse-proxy (NPM HTTPS / Tailscale)
+      deployment layout.
+- [x] Server side: `/api` proxy to Uplink using `UPLINK_URL`, `UPLINK_API_KEY`,
+      and `NODE_EXTRA_CA_CERTS` (with `X-Accel-Buffering: no` for SSE through
+      reverse proxies); first-run single-admin email & password registration
+      persisted to `/data/auth.json` with `HttpOnly` session cookies + optional
+      `AURORA_DISABLE_AUTH=true` escape hatch; built-in `AURORA_MOCK=1` 4-Spark
+      simulator for local UI development.
+- [x] Overview, models and metrics views, including the peak rates.
+- [x] Start button on a stopped model while another runs: confirmation
       "Stop the current model to run this one?", then switch.
-- [ ] When the model to stop is busy (`active` or `pending` above zero in
+- [x] When the model to stop is busy (`active` or `pending` above zero in
       `/api/groups`, or a 409 with `busy`): a second, stronger confirmation
-      naming the number of requests that would be cut off, then the request
-      again with `force`. Show idle or active beside the running model.
-- [ ] Dockerfile and a compose example. The development machine has no
-      Docker installed.
-- [ ] Benchmark panel handing off smoke/quick/c1/standard/SPEED-Bench runs to
+      naming the number of requests that would be cut off, then Drain vs Force.
+      Show idle or active beside the running model.
+- [x] Dockerfile and a compose example (`aurora/Dockerfile`,
+      `aurora/docker-compose.yml`, `aurora/README.md`).
+- [x] Benchmark panel handing off smoke/quick/c1/standard/SPEED-Bench runs to
       Uplink's `POST /api/benchmark` (`astrolabe`) with one-click Discord card
       copy and crash badge from `last_crash`.
 - [x] Settings & companion-tool diagnostics in Uplink (`GET /api/tools`,
@@ -153,13 +170,13 @@ Control, done:
       per-node SSE logs (`GET /api/maintenance/stream`), and pauses in
       `awaiting_reboot` for explicit operator confirmation (`POST /api/maintenance/reboot`
       or `dismiss`) so logs can always be reviewed before rebooting.
-- [ ] **Aurora Maintenance UI:** Side-by-side 3-pane peer log viewer (`3, 2, 1`)
+- [x] **Aurora Maintenance UI:** Side-by-side 3-pane peer log viewer (`3, 2, 1`)
       with a **synced scrollbar** that scrolls all 3 logs together by default
       and switches to **individual pane scroll** when hovering over a specific
       log, transitioning to node `0`'s log and a `"Reboot now?"` confirmation
       prompt once all nodes finish upgrading (with auto-reconnect after reboot).
-- [ ] **Ignition Recipe & Model Catalog (2 phases):**
-      - **Phase 1 — Recipe / source checkpoint catalog (for Ignition) [Uplink done]:**
+- [x] **Ignition Recipe & Model Catalog (2 phases):**
+      - **Phase 1 — Recipe / source checkpoint catalog (for Ignition) [done]:**
         - [x] Static safe parser (`catalog.rs`, zero untrusted Python execution)
               for `local-inference-lab/hyperflare-recipes` + user-configured
               forks/branches or local checkouts (`[[catalog.recipes]]`), diffing
@@ -170,9 +187,9 @@ Control, done:
               `not_downloaded`), disk free space, exact `hf download` commands,
               allowlisted `POST /api/downloads` + SSE progress + cancel, and
               safe `POST /api/models/delete`.
-        - [ ] Aurora Recipe Catalog UI (main vs fork icon/badges, update button,
+        - [x] Aurora Recipe Catalog UI (main vs fork icon/badges, update button,
               download progress drawer, and confirm-delete modal).
-      - **Phase 2 — Published FLARE core catalog & HF link inspector [Uplink done]:**
+      - **Phase 2 — Published FLARE core catalog & HF link inspector [done]:**
         - [x] `GET /api/catalog/cores/inspect?url=...` dynamically inspects any
               Hugging Face FLARE link or `owner/repo[@rev]` and returns a
               pre-download confirmation report: hardware branches (`gb10`,
@@ -192,7 +209,7 @@ Control, done:
               configured HF orgs/repos (`local-inference-lab`, `JMNI-Labs`,
               custom forks), and `POST /api/downloads` supports `mode: "flare"`
               (`flare download`) alongside `mode: "hf"`.
-        - [ ] Aurora Core Catalog, Paste-Link Pre-Download Report, Command
+        - [x] Aurora Core Catalog, Paste-Link Pre-Download Report, Command
               Builder, Ping Probe, and Audit Timeline UI.
 - [x] **Chaldea onboarding, configuration, preflight diagnostics & clean uninstall (`chaldea init`, `chaldea config`, `chaldea doctor [--fix]`, `chaldea uninstall`, `GET /api/doctor`):**
       Interactive (or `--yes` non-interactive) first-run wizard with Tab path
@@ -243,7 +260,7 @@ Jason Cook); see [THIRD_PARTY_LICENSES/APACHE-2.0.txt](THIRD_PARTY_LICENSES/APAC
       `[ssh.nodes]` aliases -> node name -> `orbit.toml` fabric IP, and feeds
       CPU %, RAM, Grace socket power, GPU power/clocks/throttling, and active
       compute processes into the same per-node store.
-- [ ] **Visual design & themes in Aurora:** Port `corona`'s cockpit pill-deck
+- [x] **Visual design & themes in Aurora:** Port `corona`'s cockpit pill-deck
       layout and 9 themes (`amber`, `midnight`, `obsidian`, `tokyo`,
       `synthwave`, `jade`, `nord`, `catppuccin`, `cyberpunk`) to CSS variables /
       Tailwind tokens with a theme switcher; match its node/GPU cards, KPI pills
@@ -263,7 +280,7 @@ start/stop script.
       plain Flare start/switch while ComfyUI is running.
 - [x] Combined operations: `POST /api/full/start` (Flare, then ComfyUI),
       `POST /api/full/stop` (ComfyUI, then Flare), `POST /api/full/restart`.
-- [ ] Aurora: ComfyUI tile, idle or active, the three combined buttons.
+- [x] Aurora: ComfyUI tile, idle or active, the three combined buttons.
 
 ## Later
 
@@ -318,3 +335,8 @@ start/stop script.
       - [ ] **Replicated `TP2 + TP2` serving (future):** Investigate optional
         health/routing integration when two independent TP2 launches serve the
         same model across a 4-node Spark cluster.
+      - [ ] **Dynamic OpenAI gateway / Bifrost sync hook (future):** Optional
+        webhook/sync adapter to update external LLM gateways (e.g. Bifrost)
+        whenever HyperFlare models start/stop/switch, or a lightweight unified
+        OpenAI pass-through router on Uplink/Aurora that dynamically routes by
+        served model across active rank-0 endpoints.

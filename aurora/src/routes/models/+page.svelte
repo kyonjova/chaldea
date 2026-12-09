@@ -1,0 +1,481 @@
+<script lang="ts">
+	import { onDestroy, onMount } from 'svelte';
+	import { page } from '$app/state';
+	import {
+		AlertTriangle,
+		ArrowRightLeft,
+		Copy,
+		Play,
+		Plus,
+		Radio,
+		RefreshCw,
+		Square,
+		Terminal,
+		Trash2,
+		Undo2,
+		X
+	} from '@lucide/svelte';
+	import CommandBuilderModal from '$lib/components/CommandBuilderModal.svelte';
+	import { fmtTps } from '$lib/format';
+	import { cluster } from '$lib/stores/cluster.svelte';
+	import type { PingResult, SavedGroup } from '$lib/types';
+
+	let pingingGroup = $state<string | null>(null);
+	let confirmDeleteGroup = $state<string | null>(null);
+	let pendingDeletes = $state<Record<string, number>>({});
+	const deleteTimers = new Map<string, ReturnType<typeof setInterval>>();
+
+	let builderOpen = $state(false);
+	let builderCore = $state('');
+	let builderNodes = $state<string[]>([]);
+	let builderEngram = $state(false);
+	let builderKv = $state('');
+
+	onMount(() => {
+		const sp = page.url.searchParams;
+		const coreParam = sp.get('core');
+		if (coreParam) {
+			builderCore = coreParam;
+			builderNodes = sp.get('nodes') ? sp.get('nodes')!.split(',').filter(Boolean) : [];
+			builderEngram = sp.get('engram') === '1';
+			builderKv = sp.get('kv') || '';
+			builderOpen = true;
+		}
+	});
+
+	onDestroy(() => {
+		for (const timer of deleteTimers.values()) clearInterval(timer);
+		deleteTimers.clear();
+	});
+
+	function scheduleDelete(name: string) {
+		if (confirmDeleteGroup !== name) {
+			confirmDeleteGroup = name;
+			return;
+		}
+		confirmDeleteGroup = null;
+		if (deleteTimers.has(name)) return;
+
+		pendingDeletes = { ...pendingDeletes, [name]: 5 };
+		const timer = setInterval(() => {
+			const left = (pendingDeletes[name] ?? 1) - 1;
+			if (left <= 0) {
+				clearInterval(timer);
+				deleteTimers.delete(name);
+				const next = { ...pendingDeletes };
+				delete next[name];
+				pendingDeletes = next;
+				void commitDelete(name);
+			} else {
+				pendingDeletes = { ...pendingDeletes, [name]: left };
+			}
+		}, 1000);
+		deleteTimers.set(name, timer);
+	}
+
+	function undoDelete(name: string) {
+		const timer = deleteTimers.get(name);
+		if (timer) {
+			clearInterval(timer);
+			deleteTimers.delete(name);
+		}
+		const next = { ...pendingDeletes };
+		delete next[name];
+		pendingDeletes = next;
+		cluster.pushToast('ok', `Cancelled removal of ${name}`);
+	}
+
+	async function commitDelete(name: string) {
+		const res = await fetch(`/api/groups/${encodeURIComponent(name)}`, { method: 'DELETE' });
+		const data = (await res.json().catch(() => ({}))) as { error?: string };
+		if (!res.ok) {
+			cluster.pushToast('err', data.error || `Delete failed (${res.status})`);
+			return;
+		}
+		cluster.pushToast('ok', `Removed saved group ${name}`);
+		await cluster.refreshGroups();
+	}
+
+	function liveStats(name: string) {
+		return cluster.sample?.groups[name] ?? null;
+	}
+
+	function hasOverlap(g: SavedGroup): boolean {
+		return cluster.groups.some(
+			(other) =>
+				other.name !== g.name &&
+				other.state === 'running' &&
+				other.nodes.some((n) => g.nodes.includes(n))
+		);
+	}
+
+	async function copyUrl(url: string) {
+		try {
+			await navigator.clipboard.writeText(url);
+			cluster.pushToast('ok', `Copied ${url}`);
+		} catch {
+			cluster.pushToast('err', 'Clipboard copy failed');
+		}
+	}
+
+	async function pingGroup(name: string) {
+		pingingGroup = name;
+		try {
+			const res = await fetch(`/api/groups/${encodeURIComponent(name)}/ping`, {
+				method: 'POST',
+				headers: { 'Content-Type': 'application/json' },
+				body: '{}'
+			});
+			const data = (await res.json()) as PingResult;
+			if (data.ok) {
+				cluster.pushToast('ok', `Ping ${name}: ${data.latency_ms} ms (${data.reply ?? 'OK'})`);
+			} else {
+				cluster.pushToast('err', data.error || 'Ping failed');
+			}
+		} catch {
+			cluster.pushToast('err', 'Ping request failed');
+		} finally {
+			pingingGroup = null;
+		}
+	}
+</script>
+
+<div class="mx-auto max-w-6xl space-y-4 sm:space-y-5">
+	<!-- Header -->
+	<div class="flex flex-wrap items-center justify-between gap-2">
+		<div>
+			<h1 class="text-lg font-bold tracking-tight sm:text-xl" style="color: var(--c-text)">
+				Saved Models &amp; Groups
+			</h1>
+			<p class="text-xs" style="color: var(--c-muted)">
+				Start, stop, or switch saved HyperFlare Orbit groups with busy-traffic protection
+			</p>
+		</div>
+
+		<div class="flex flex-wrap items-center gap-2">
+			<button
+				type="button"
+				class="inline-flex min-h-9 items-center gap-1.5 rounded-xl px-3.5 text-xs font-semibold transition hover:brightness-110"
+				style="background: var(--c-accent); color: var(--c-bg)"
+				onclick={() => {
+					builderCore = '';
+					builderNodes = [];
+					builderEngram = false;
+					builderKv = '';
+					builderOpen = true;
+				}}
+			>
+				<Plus class="h-3.5 w-3.5" />
+				Launch / Build
+			</button>
+
+			<button
+				type="button"
+				class="inline-flex min-h-9 items-center gap-1.5 rounded-xl border px-3 text-xs font-medium transition hover:bg-white/5"
+				style="border-color: var(--c-border); color: var(--c-subtext)"
+				onclick={() => cluster.refreshGroups()}
+			>
+				<RefreshCw class="h-3.5 w-3.5" />
+				Refresh
+			</button>
+		</div>
+	</div>
+
+	<!-- Active Operation Banner -->
+	{#if cluster.operation && cluster.operation.state === 'running'}
+		{@const op = cluster.operation}
+		<div
+			class="cockpit-card flex flex-wrap items-center justify-between gap-3 p-3.5"
+			style="border-color: var(--c-amber); background: color-mix(in srgb, var(--c-amber) 10%, var(--c-surface))"
+		>
+			<div class="min-w-0 flex-1 space-y-1">
+				<div class="flex items-center gap-2 text-xs font-semibold">
+					<span class="h-2 w-2 animate-pulse rounded-full" style="background: var(--c-amber)"></span>
+					<span class="uppercase" style="color: var(--c-amber)">{op.kind}</span>
+					{#if op.group}
+						<span style="color: var(--c-text)">{op.group}</span>
+					{/if}
+					<span class="cockpit-pill px-2 py-0.5 text-[11px]" style="color: var(--c-subtext)">
+						{op.phase ?? op.state}
+					</span>
+				</div>
+				{#if op.log && op.log.length > 0}
+					<p class="truncate font-mono text-[11px]" style="color: var(--c-subtext)">
+						{op.log[op.log.length - 1]}
+					</p>
+				{/if}
+			</div>
+
+			<div class="flex items-center gap-2">
+				<button
+					type="button"
+					class="inline-flex min-h-9 items-center gap-1.5 rounded-xl border px-3 text-xs font-medium transition hover:bg-white/10"
+					style="border-color: var(--c-border); color: var(--c-text)"
+					onclick={() => cluster.openOperationLogs()}
+				>
+					<Terminal class="h-3.5 w-3.5" />
+					View Logs
+				</button>
+				<button
+					type="button"
+					class="inline-flex min-h-9 items-center gap-1.5 rounded-xl border px-3 text-xs font-semibold transition hover:bg-white/10"
+					style="border-color: var(--c-crimson); color: var(--c-crimson)"
+					onclick={() => cluster.cancelOperation()}
+				>
+					<Square class="h-3.5 w-3.5" />
+					Cancel
+				</button>
+			</div>
+		</div>
+	{/if}
+
+	<!-- Last Crash Notice -->
+	{#if cluster.lastCrash}
+		{@const cr = cluster.lastCrash}
+		<div
+			class="cockpit-card flex items-start gap-3 p-3.5 text-xs"
+			style="border-color: var(--c-crimson); background: color-mix(in srgb, var(--c-crimson) 10%, var(--c-surface))"
+		>
+			<AlertTriangle class="mt-0.5 h-4 w-4 shrink-0" style="color: var(--c-crimson)" />
+			<div>
+				<div class="font-semibold" style="color: var(--c-text)">
+					Unexpected exit: {cr.group}
+					{#if cr.likely_oom}
+						<span
+							class="ml-1.5 rounded px-1.5 py-0.5 text-[10px] font-bold uppercase"
+							style="background: var(--c-crimson); color: var(--c-bg)"
+						>
+							LIKELY OOM
+						</span>
+					{/if}
+				</div>
+				<p class="mt-0.5" style="color: var(--c-subtext)">{cr.reason}</p>
+			</div>
+		</div>
+	{/if}
+
+	<!-- Groups List -->
+	{#if cluster.groups.length === 0}
+		<div class="cockpit-card p-8 text-center text-sm" style="color: var(--c-muted)">
+			No saved Orbit groups reported by Uplink yet.
+		</div>
+	{:else}
+		<div class="grid min-w-0 gap-3">
+			{#each cluster.groups as g (g.name)}
+				{@const live = liveStats(g.name)}
+				{@const isRunning = g.state === 'running'}
+				{@const isServing = Boolean(live?.serving ?? g.launch?.serving)}
+				{@const activeReq = live?.latest?.active ?? g.active ?? 0}
+				{@const pendingReq = live?.latest?.pending ?? g.pending ?? 0}
+				{@const isBusy = activeReq > 0 || pendingReq > 0}
+				{@const willSwitch = !isRunning && hasOverlap(g)}
+				{@const opActive = cluster.operation?.state === 'running'}
+				{@const deletingIn = pendingDeletes[g.name]}
+
+				<article
+					class="cockpit-card flex min-w-0 flex-col gap-3 overflow-hidden p-3.5 transition sm:p-4 {deletingIn ? 'opacity-75' : ''}"
+					style="border-color: {deletingIn
+						? 'var(--c-crimson)'
+						: isRunning
+							? 'color-mix(in srgb, var(--c-accent) 60%, transparent)'
+							: 'color-mix(in srgb, var(--c-border) 45%, transparent)'}"
+				>
+					<div class="flex min-w-0 flex-col justify-between gap-3 sm:flex-row sm:items-start">
+						<!-- Group Identity & Metadata -->
+						<div class="min-w-0 flex-1 space-y-1.5">
+							<div class="flex flex-wrap items-center gap-2">
+								<span
+									class="h-2.5 w-2.5 shrink-0 rounded-full"
+									style="background: {isServing
+										? 'var(--c-ok)'
+										: isRunning
+											? 'var(--c-amber)'
+											: 'var(--c-border)'}"
+								></span>
+								<h2 class="text-base font-bold" style="color: var(--c-text)">{g.name}</h2>
+
+								<span
+									class="rounded-full px-2 py-0.5 text-[11px] font-semibold uppercase"
+									style="
+										background: {isServing
+										? 'color-mix(in srgb, var(--c-ok) 18%, transparent)'
+										: isRunning
+											? 'color-mix(in srgb, var(--c-amber) 18%, transparent)'
+											: 'var(--c-surface-alt)'};
+										color: {isServing ? 'var(--c-ok)' : isRunning ? 'var(--c-amber)' : 'var(--c-muted)'};
+									"
+								>
+									{isServing ? 'Serving' : isRunning ? 'Loading' : 'Stopped'}
+								</span>
+
+								{#if isRunning}
+									<span
+										class="tabular rounded-full px-2 py-0.5 font-mono text-[11px] font-semibold"
+										style="
+											background: {isBusy
+											? 'color-mix(in srgb, var(--c-amber) 20%, transparent)'
+											: 'var(--c-bg)'};
+											color: {isBusy ? 'var(--c-amber)' : 'var(--c-muted)'};
+										"
+									>
+										{isBusy ? `ACTIVE · ${activeReq} req${pendingReq > 0 ? ` + ${pendingReq} q` : ''}` : 'IDLE'}
+									</span>
+								{/if}
+
+								{#if isServing && live?.latest}
+									<span class="tabular font-mono text-xs font-semibold" style="color: var(--c-accent)">
+										{fmtTps(live.latest.generation_tps)} tok/s
+									</span>
+								{/if}
+							</div>
+
+							{#if g.model}
+								<div class="truncate text-sm font-medium" style="color: var(--c-subtext)">
+									{g.model}
+								</div>
+							{/if}
+
+							<div class="flex flex-wrap items-center gap-2 pt-0.5 font-mono text-[11px]">
+								<span class="cockpit-pill px-2 py-0.5" style="color: var(--c-cyan)">
+									TP{g.nodes.length}
+								</span>
+								{#each g.nodes as n (n)}
+									<span class="rounded-md px-2 py-0.5" style="background: var(--c-bg); color: var(--c-subtext)">
+										{n}
+									</span>
+								{/each}
+
+								{#if g.url}
+									<button
+										type="button"
+										class="inline-flex items-center gap-1 rounded-md px-2 py-0.5 transition hover:bg-white/10"
+										style="background: var(--c-bg); color: var(--c-muted)"
+										onclick={() => copyUrl(g.url!)}
+										title="Copy OpenAI endpoint URL"
+									>
+										<span>{g.url}</span>
+										<Copy class="h-3 w-3" />
+									</button>
+								{/if}
+							</div>
+
+							{#if g.core}
+								<div class="break-all font-mono text-[11px]" style="color: var(--c-muted)">
+									{g.core}
+								</div>
+							{/if}
+						</div>
+
+						<!-- Controls -->
+						<div class="flex flex-wrap items-center gap-2 sm:shrink-0">
+							{#if isRunning}
+								<button
+									type="button"
+									class="inline-flex min-h-11 flex-1 items-center justify-center gap-1.5 rounded-xl border px-3.5 text-xs font-medium transition hover:bg-white/5 disabled:opacity-45 sm:min-h-9 sm:flex-none"
+									style="border-color: var(--c-border); color: var(--c-text)"
+									disabled={!isServing || pingingGroup === g.name}
+									onclick={() => pingGroup(g.name)}
+								>
+									<Radio class="h-3.5 w-3.5" style="color: var(--c-ok)" />
+									{pingingGroup === g.name ? 'Pinging…' : 'Ping'}
+								</button>
+
+								<button
+									type="button"
+									class="inline-flex min-h-11 flex-1 items-center justify-center gap-1.5 rounded-xl border px-3.5 text-xs font-medium transition hover:bg-white/5 sm:min-h-9 sm:flex-none"
+									style="border-color: var(--c-border); color: var(--c-subtext)"
+									onclick={() => cluster.openGroupLogs(g.name)}
+								>
+									<Terminal class="h-3.5 w-3.5" />
+									Logs
+								</button>
+
+								<button
+									type="button"
+									class="inline-flex min-h-11 flex-1 items-center justify-center gap-1.5 rounded-xl border px-4 text-xs font-semibold transition hover:bg-white/5 disabled:opacity-45 sm:min-h-9 sm:flex-none"
+									style="border-color: var(--c-crimson); color: var(--c-crimson)"
+									disabled={opActive || cluster.actionBusy}
+									onclick={() => cluster.stopGroup(g.name)}
+								>
+									<Square class="h-3.5 w-3.5" />
+									Stop
+								</button>
+							{:else if deletingIn}
+								<div class="flex w-full items-center justify-between gap-2 sm:w-auto">
+									<span class="font-mono text-xs font-semibold" style="color: var(--c-crimson)">
+										Removing in {deletingIn}s…
+									</span>
+									<button
+										type="button"
+										class="inline-flex min-h-10 items-center gap-1.5 rounded-xl border px-3.5 text-xs font-semibold transition hover:bg-white/10"
+										style="border-color: var(--c-ok); color: var(--c-ok)"
+										onclick={() => undoDelete(g.name)}
+									>
+										<Undo2 class="h-3.5 w-3.5" />
+										Undo
+									</button>
+								</div>
+							{:else}
+								<button
+									type="button"
+									class="inline-flex min-h-11 flex-1 items-center justify-center gap-1.5 rounded-xl px-4 text-xs font-semibold transition hover:brightness-110 disabled:opacity-45 sm:min-h-9 sm:flex-none"
+									style="background: var(--c-accent); color: var(--c-bg)"
+									disabled={opActive || cluster.actionBusy}
+									onclick={() => cluster.startGroup(g.name)}
+								>
+									{#if willSwitch}
+										<ArrowRightLeft class="h-3.5 w-3.5" />
+										Switch Here
+									{:else}
+										<Play class="h-3.5 w-3.5" />
+										Start
+									{/if}
+								</button>
+
+								{#if confirmDeleteGroup === g.name}
+									<button
+										type="button"
+										class="inline-flex min-h-11 items-center gap-1 rounded-xl border px-3 text-xs font-semibold transition hover:bg-white/5 sm:min-h-9"
+										style="border-color: var(--c-crimson); background: color-mix(in srgb, var(--c-crimson) 18%, transparent); color: var(--c-crimson)"
+										onclick={() => scheduleDelete(g.name)}
+									>
+										<Trash2 class="h-3.5 w-3.5" />
+										Delete?
+									</button>
+									<button
+										type="button"
+										class="inline-flex min-h-11 items-center rounded-xl border px-2.5 text-xs transition hover:bg-white/5 sm:min-h-9"
+										style="border-color: var(--c-border); color: var(--c-subtext)"
+										onclick={() => (confirmDeleteGroup = null)}
+										aria-label="Cancel delete"
+									>
+										<X class="h-3.5 w-3.5" />
+									</button>
+								{:else}
+									<button
+										type="button"
+										class="inline-flex min-h-11 items-center rounded-xl border px-3 text-xs font-medium transition hover:bg-white/5 sm:min-h-9"
+										style="border-color: color-mix(in srgb, var(--c-border) 45%, transparent); color: var(--c-muted)"
+										onclick={() => scheduleDelete(g.name)}
+										title="Remove saved group via flare orbit rm"
+										aria-label="Remove {g.name}"
+									>
+										<Trash2 class="h-3.5 w-3.5" />
+									</button>
+								{/if}
+							{/if}
+						</div>
+					</div>
+				</article>
+			{/each}
+		</div>
+	{/if}
+</div>
+
+<CommandBuilderModal
+	bind:open={builderOpen}
+	initialCore={builderCore}
+	initialNodes={builderNodes}
+	initialEngram={builderEngram}
+	initialKvCodec={builderKv}
+/>

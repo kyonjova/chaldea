@@ -1,0 +1,432 @@
+<script lang="ts">
+	import '../app.css';
+	import { onMount } from 'svelte';
+	import { goto } from '$app/navigation';
+	import { page } from '$app/state';
+	import {
+		Activity,
+		Boxes,
+		Cpu,
+		Database,
+		Gauge,
+		LogOut,
+		Menu,
+		Palette,
+		Smartphone,
+		Terminal,
+		Wrench,
+		X
+	} from '@lucide/svelte';
+	import { cluster } from '$lib/stores/cluster.svelte';
+	import { fmtTps } from '$lib/format';
+	import ThemePickerModal from '$lib/components/ThemePickerModal.svelte';
+	import LogsDrawer from '$lib/components/LogsDrawer.svelte';
+	import ConfirmActionModal from '$lib/components/ConfirmActionModal.svelte';
+	import type { Snippet } from 'svelte';
+	import type { LayoutData } from './$types';
+
+	let { data, children }: { data: LayoutData; children: Snippet } = $props();
+
+	let isStandalonePage = $derived(
+		page.url.pathname === '/login' ||
+			page.url.pathname === '/setup' ||
+			page.url.pathname === '/mobile'
+	);
+
+	let mobileMoreOpen = $state(false);
+
+	const navItems = [
+		{ href: '/', label: 'Overview', icon: Activity },
+		{ href: '/models', label: 'Models', icon: Cpu },
+		{ href: '/services', label: 'Services', icon: Boxes },
+		{ href: '/benchmarks', label: 'Bench', icon: Gauge },
+		{ href: '/catalog', label: 'Catalog', icon: Database },
+		{ href: '/system', label: 'System', icon: Wrench }
+	];
+
+	const mobilePrimary = [
+		{ href: '/', label: 'Overview', icon: Activity },
+		{ href: '/models', label: 'Models', icon: Cpu },
+		{ href: '/services', label: 'Services', icon: Boxes },
+		{ href: '/catalog', label: 'Catalog', icon: Database }
+	];
+
+	let mobileMoreActive = $derived(
+		page.url.pathname.startsWith('/benchmarks') || page.url.pathname.startsWith('/system')
+	);
+
+	onMount(() => {
+		cluster.initTheme();
+		if (!isStandalonePage) {
+			cluster.start();
+			return () => cluster.stop();
+		}
+	});
+
+	$effect(() => {
+		if (!isStandalonePage) {
+			cluster.start();
+		}
+	});
+
+	async function logout() {
+		await fetch('/api/auth/logout', { method: 'POST' });
+		cluster.stop();
+		await goto('/login', { invalidateAll: true });
+	}
+</script>
+
+{#if isStandalonePage}
+	{@render children()}
+{:else}
+	{@const activeGroup = cluster.activeGroupMetrics}
+	<div class="flex min-h-dvh flex-col md:flex-row">
+		<!-- Desktop Left Sidebar -->
+		<aside
+			class="hidden w-56 shrink-0 flex-col border-r md:flex"
+			style="background: color-mix(in srgb, var(--c-surface) 75%, var(--c-bg)); border-color: color-mix(in srgb, var(--c-border) 40%, transparent)"
+		>
+			<div
+				class="flex h-14 items-center gap-2.5 border-b px-4"
+				style="border-color: color-mix(in srgb, var(--c-border) 40%, transparent)"
+			>
+				<span class="text-lg leading-none" style="color: var(--c-accent)">✦</span>
+				<div class="min-w-0">
+					<div class="text-sm font-bold tracking-wider uppercase" style="color: var(--c-text)">
+						Chaldea
+					</div>
+					<div class="truncate text-[11px]" style="color: var(--c-muted)">
+						{cluster.sample?.cluster ?? 'Aurora'}
+					</div>
+				</div>
+				{#if data.mockMode}
+					<span
+						class="ml-auto rounded-md px-1.5 py-0.5 text-[10px] font-semibold uppercase"
+						style="background: color-mix(in srgb, var(--c-amber) 20%, transparent); color: var(--c-amber)"
+					>
+						DEMO
+					</span>
+				{/if}
+			</div>
+
+			<nav class="flex-1 space-y-1 p-2.5">
+				{#each navItems as item (item.href)}
+					{@const active =
+						item.href === '/'
+							? page.url.pathname === '/'
+							: page.url.pathname.startsWith(item.href)}
+					{@const Icon = item.icon}
+					<a
+						href={item.href}
+						class="flex items-center gap-2.5 rounded-xl px-3 py-2.5 text-sm font-medium transition"
+						style="
+							background: {active ? 'var(--c-surface-alt)' : 'transparent'};
+							color: {active ? 'var(--c-accent)' : 'var(--c-subtext)'};
+							border: 1px solid {active ? 'color-mix(in srgb, var(--c-accent) 40%, transparent)' : 'transparent'};
+						"
+					>
+						<Icon class="h-4 w-4 shrink-0" />
+						<span>{item.label}</span>
+					</a>
+				{/each}
+			</nav>
+
+			<div
+				class="space-y-2 border-t p-3 text-xs"
+				style="border-color: color-mix(in srgb, var(--c-border) 40%, transparent)"
+			>
+				<button
+					type="button"
+					class="flex w-full items-center justify-between rounded-xl border px-3 py-2 transition hover:bg-white/5"
+					style="border-color: color-mix(in srgb, var(--c-border) 45%, transparent); color: var(--c-subtext)"
+					onclick={() => cluster.openThemePicker()}
+				>
+					<span class="flex items-center gap-2">
+						<Palette class="h-3.5 w-3.5" style="color: var(--c-accent)" />
+						Theme
+					</span>
+					<span class="font-medium capitalize" style="color: var(--c-text)">{cluster.themeName}</span>
+				</button>
+
+				<button
+					type="button"
+					class="flex w-full items-center justify-between rounded-xl border px-3 py-2 transition hover:bg-white/5"
+					style="
+						border-color: {cluster.logsOpen ? 'var(--c-accent)' : 'color-mix(in srgb, var(--c-border) 45%, transparent)'};
+						color: {cluster.logsOpen ? 'var(--c-accent)' : 'var(--c-subtext)'};
+					"
+					onclick={() => (cluster.logsOpen ? cluster.closeLogs() : cluster.openGroupLogs())}
+				>
+					<span class="flex items-center gap-2">
+						<Terminal class="h-3.5 w-3.5" />
+						Live Logs
+					</span>
+					{#if cluster.operation?.state === 'running'}
+						<span class="h-2 w-2 animate-pulse rounded-full" style="background: var(--c-amber)"></span>
+					{/if}
+				</button>
+
+				{#if data.authMode === 'authenticated' && data.user}
+					<div class="flex items-center justify-between pt-1" style="color: var(--c-muted)">
+						<span class="truncate pr-2 text-[11px]">{data.user.email}</span>
+						<button
+							type="button"
+							class="rounded-lg p-1.5 transition hover:bg-white/10"
+							onclick={logout}
+							title="Sign out"
+							aria-label="Sign out"
+						>
+							<LogOut class="h-3.5 w-3.5" />
+						</button>
+					</div>
+				{/if}
+			</div>
+		</aside>
+
+		<!-- Main Column -->
+		<div class="flex min-w-0 flex-1 flex-col">
+			<!-- Sticky Top Status Bar (Desktop + Mobile) -->
+			<header
+				class="sticky top-0 z-30 flex h-14 items-center justify-between gap-2 border-b px-3 backdrop-blur-md sm:px-5"
+				style="background: color-mix(in srgb, var(--c-bg) 88%, transparent); border-color: color-mix(in srgb, var(--c-border) 40%, transparent)"
+			>
+				<!-- Mobile Brand -->
+				<div class="flex min-w-0 items-center gap-2 md:hidden">
+					<span class="text-base" style="color: var(--c-accent)">✦</span>
+					<span class="truncate text-sm font-bold tracking-wide uppercase">Chaldea</span>
+					{#if data.mockMode}
+						<span
+							class="rounded px-1.5 py-0.5 text-[10px] font-semibold"
+							style="background: color-mix(in srgb, var(--c-amber) 20%, transparent); color: var(--c-amber)"
+						>
+							DEMO
+						</span>
+					{/if}
+				</div>
+
+				<!-- Live Telemetry Pill -->
+				<div class="flex min-w-0 items-center gap-2">
+					<div class="cockpit-pill flex min-w-0 items-center gap-2 px-3 py-1 text-xs">
+						<span
+							class="h-2 w-2 shrink-0 rounded-full {cluster.reconnecting ? 'animate-pulse' : ''}"
+							style="background: {cluster.connected ? 'var(--c-ok)' : 'var(--c-crimson)'}"
+						></span>
+						{#if activeGroup?.serving}
+							<span class="truncate font-semibold" style="color: var(--c-text)">
+								{cluster.activeGroupName}
+							</span>
+							<span class="hidden sm:inline" style="color: var(--c-muted)">·</span>
+							<span class="tabular hidden font-mono sm:inline" style="color: var(--c-accent)">
+								{fmtTps(activeGroup.latest?.generation_tps)} tok/s
+							</span>
+						{:else}
+							<span style="color: var(--c-muted)">
+								{cluster.connected ? 'Idle' : 'Reconnecting…'}
+							</span>
+						{/if}
+					</div>
+
+					{#if cluster.operation?.state === 'running'}
+						<button
+							type="button"
+							class="cockpit-pill flex items-center gap-1.5 px-2.5 py-1 text-xs font-medium"
+							style="border-color: var(--c-amber); color: var(--c-amber)"
+							onclick={() => cluster.openOperationLogs()}
+						>
+							<span class="h-1.5 w-1.5 animate-pulse rounded-full" style="background: var(--c-amber)"></span>
+							<span class="capitalize">{cluster.operation.phase ?? cluster.operation.kind}</span>
+						</button>
+					{/if}
+				</div>
+
+				<!-- Right Utility Controls -->
+				<div class="flex shrink-0 items-center gap-1.5">
+					{#if data.mockMode}
+						<a
+							href="/mobile"
+							class="hidden h-9 items-center gap-1.5 rounded-xl border px-2.5 text-xs font-medium transition hover:bg-white/5 md:inline-flex"
+							style="border-color: color-mix(in srgb, var(--c-border) 45%, transparent); color: var(--c-subtext)"
+							title="Preview mobile viewport in desktop browser"
+						>
+							<Smartphone class="h-3.5 w-3.5" style="color: var(--c-accent)" />
+							<span>Mobile View</span>
+						</a>
+					{/if}
+
+					<button
+						type="button"
+						class="flex h-9 items-center gap-1.5 rounded-xl border px-2.5 text-xs font-medium transition hover:bg-white/5"
+						style="
+							border-color: {cluster.logsOpen ? 'var(--c-accent)' : 'color-mix(in srgb, var(--c-border) 45%, transparent)'};
+							color: {cluster.logsOpen ? 'var(--c-accent)' : 'var(--c-subtext)'};
+						"
+						onclick={() => (cluster.logsOpen ? cluster.closeLogs() : cluster.openGroupLogs())}
+						aria-label="Toggle live logs"
+					>
+						<Terminal class="h-4 w-4" />
+						<span class="hidden sm:inline">Logs</span>
+					</button>
+
+					<button
+						type="button"
+						class="flex h-9 items-center gap-1.5 rounded-xl border px-2.5 text-xs font-medium transition hover:bg-white/5 md:hidden"
+						style="border-color: color-mix(in srgb, var(--c-border) 45%, transparent); color: var(--c-subtext)"
+						onclick={() => cluster.openThemePicker()}
+						aria-label="Themes"
+					>
+						<Palette class="h-4 w-4" style="color: var(--c-accent)" />
+					</button>
+
+					{#if data.authMode === 'authenticated'}
+						<button
+							type="button"
+							class="flex h-9 items-center rounded-xl border px-2.5 text-xs transition hover:bg-white/5 md:hidden"
+							style="border-color: color-mix(in srgb, var(--c-border) 45%, transparent); color: var(--c-muted)"
+							onclick={logout}
+							aria-label="Sign out"
+						>
+							<LogOut class="h-4 w-4" />
+						</button>
+					{/if}
+				</div>
+			</header>
+
+			<!-- Page Content -->
+			<main
+				class="main-with-logs min-w-0 flex-1 overflow-x-hidden p-3 pb-24 sm:p-5 md:pb-6"
+				style="--logs-w: {cluster.logsOpen ? `${cluster.logsDesktopWidth}px` : '0px'}"
+			>
+				{@render children()}
+			</main>
+		</div>
+
+		<!-- Mobile Bottom Navigation Bar (5 roomy touch tabs) -->
+		<nav
+			class="pb-safe fixed inset-x-0 bottom-0 z-30 flex items-center justify-around border-t px-1 pt-1.5 backdrop-blur-md md:hidden"
+			style="background: color-mix(in srgb, var(--c-surface) 94%, transparent); border-color: color-mix(in srgb, var(--c-border) 45%, transparent)"
+			aria-label="Primary navigation"
+		>
+			{#each mobilePrimary as item (item.href)}
+				{@const active =
+					item.href === '/'
+						? page.url.pathname === '/'
+						: page.url.pathname.startsWith(item.href)}
+				{@const Icon = item.icon}
+				<a
+					href={item.href}
+					class="flex min-h-11 min-w-14 flex-col items-center justify-center gap-0.5 rounded-xl px-1.5 py-1 text-[11px] font-medium transition"
+					style="color: {active ? 'var(--c-accent)' : 'var(--c-muted)'}"
+					onclick={() => (mobileMoreOpen = false)}
+				>
+					<Icon class="h-5 w-5" />
+					<span>{item.label}</span>
+				</a>
+			{/each}
+
+			<button
+				type="button"
+				class="flex min-h-11 min-w-14 flex-col items-center justify-center gap-0.5 rounded-xl px-1.5 py-1 text-[11px] font-medium transition"
+				style="color: {mobileMoreActive || mobileMoreOpen ? 'var(--c-accent)' : 'var(--c-muted)'}"
+				onclick={() => (mobileMoreOpen = !mobileMoreOpen)}
+			>
+				<Menu class="h-5 w-5" />
+				<span>More</span>
+			</button>
+		</nav>
+
+		<!-- Mobile "More" Drawer (Benchmarks, Maintenance & System, Themes, Logout) -->
+		{#if mobileMoreOpen}
+			<div class="fixed inset-0 z-40 flex items-end bg-black/65 md:hidden" role="dialog" aria-modal="true">
+				<button
+					type="button"
+					class="fixed inset-0 cursor-default"
+					aria-label="Close menu"
+					onclick={() => (mobileMoreOpen = false)}
+				></button>
+				<div class="cockpit-card pb-safe relative z-10 w-full rounded-t-2xl p-4">
+					<div class="mb-3 flex items-center justify-between">
+						<span class="text-xs font-bold tracking-wider uppercase" style="color: var(--c-accent)">More Tools</span>
+						<button type="button" class="rounded-lg p-1.5" onclick={() => (mobileMoreOpen = false)} aria-label="Close">
+							<X class="h-4 w-4" />
+						</button>
+					</div>
+					<div class="grid gap-2">
+						<a
+							href="/benchmarks"
+							class="flex min-h-11 items-center gap-3 rounded-xl px-3.5 text-sm font-medium"
+							style="background: var(--c-bg); color: var(--c-text)"
+							onclick={() => (mobileMoreOpen = false)}
+						>
+							<Gauge class="h-4 w-4" style="color: var(--c-accent)" />
+							Astrolabe Benchmarks &amp; SPEED-Bench
+						</a>
+						<a
+							href="/system"
+							class="flex min-h-11 items-center gap-3 rounded-xl px-3.5 text-sm font-medium"
+							style="background: var(--c-bg); color: var(--c-text)"
+							onclick={() => (mobileMoreOpen = false)}
+						>
+							<Wrench class="h-4 w-4" style="color: var(--c-cyan)" />
+							Fleet Maintenance, Doctor &amp; Audit
+						</a>
+						<button
+							type="button"
+							class="flex min-h-11 items-center gap-3 rounded-xl px-3.5 text-left text-sm font-medium"
+							style="background: var(--c-bg); color: var(--c-text)"
+							onclick={() => {
+								mobileMoreOpen = false;
+								cluster.openThemePicker();
+							}}
+						>
+							<Palette class="h-4 w-4" style="color: var(--c-violet)" />
+							Color Themes ({cluster.themeName})
+						</button>
+						{#if data.authMode === 'authenticated'}
+							<button
+								type="button"
+								class="flex min-h-11 items-center gap-3 rounded-xl px-3.5 text-left text-sm font-medium"
+								style="background: var(--c-bg); color: var(--c-crimson)"
+								onclick={() => {
+									mobileMoreOpen = false;
+									void logout();
+								}}
+							>
+								<LogOut class="h-4 w-4" />
+								Sign Out ({data.user?.email})
+							</button>
+						{/if}
+					</div>
+				</div>
+			</div>
+		{/if}
+	</div>
+
+	<!-- Toasts -->
+	{#if cluster.toasts.length > 0}
+		<div class="pointer-events-none fixed right-3 bottom-20 z-50 flex flex-col gap-2 md:right-5 md:bottom-5">
+			{#each cluster.toasts as t (t.id)}
+				{@const color =
+					t.kind === 'ok' ? 'var(--c-ok)' : t.kind === 'warn' ? 'var(--c-amber)' : 'var(--c-crimson)'}
+				<div
+					class="cockpit-card pointer-events-auto flex items-center gap-2 px-3.5 py-2.5 text-xs font-medium shadow-xl"
+					style="border-color: {color}"
+				>
+					<span class="h-2 w-2 shrink-0 rounded-full" style="background: {color}"></span>
+					<span style="color: var(--c-text)">{t.message}</span>
+				</div>
+			{/each}
+		</div>
+	{/if}
+
+	<ThemePickerModal />
+	<LogsDrawer />
+	<ConfirmActionModal />
+{/if}
+
+<style>
+	@media (min-width: 768px) {
+		.main-with-logs {
+			margin-right: var(--logs-w, 0px);
+		}
+	}
+</style>

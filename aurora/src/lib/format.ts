@@ -1,0 +1,51 @@
+const KIB = 1024;
+const MIB = 1024 ** 2;
+const GIB = 1024 ** 3;
+const TIB = 1024 ** 4;
+
+export function fmtBytes(bytes?: number | null, digits = 1): string {
+	if (bytes == null || !Number.isFinite(bytes)) return '—';
+	if (bytes >= TIB) return `${(bytes / TIB).toFixed(digits)}T`;
+	if (bytes >= GIB) return `${(bytes / GIB).toFixed(digits)}G`;
+	if (bytes >= MIB) return `${(bytes / MIB).toFixed(0)}M`;
+	if (bytes >= KIB) return `${(bytes / KIB).toFixed(0)}K`;
+	return `${bytes}B`;
+}
+
+export function fmtGib(bytes?: number | null, digits = 0): string {
+	if (bytes == null || !Number.isFinite(bytes)) return '—';
+	return `${(bytes / GIB).toFixed(digits)}G`;
+}
+
+export function fmtTokens(n?: number | null): string {
+	if (n == null || !Number.isFinite(n)) return '—';
+	if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(2)}M`;
+	if (n >= 1_000) return `${(n / 1_000).toFixed(1)}K`;
+	return String(Math.round(n));
+}
+
+export function fmtTps(n?: number | null): string {
+	if (n == null || !Number.isFinite(n)) return '0.0';
+	if (n >= 1000) return n.toFixed(0);
+	return n.toFixed(1);
+}
+
+export function fmtRateBps(bps?: number | null): string {
+	if (bps == null || !Number.isFinite(bps) || bps <= 0) return '0 B/s';
+	if (bps >= GIB) return `${(bps / GIB).toFixed(1)} GB/s`;
+	if (bps >= MIB) return `${(bps / MIB).toFixed(1)} MB/s`;
+	if (bps >= KIB) return `${(bps / KIB).toFixed(0)} KB/s`;
+	return `${bps.toFixed(0)} B/s`;
+}
+
+export function fmtUptime(seconds?: number | null): string {
+	if (seconds == null || seconds < 0) return '—';
+	const d = Math.floor(seconds / 86400);
+	const h = Math.floor((seconds % 86400) / 3600);
+	const m = Math.floor((seconds % 3600) / 60);
+	const s = Math.floor(seconds % 60);
+	if (d > 0) return `${d}d ${h}h`;
+	if (h > 0) return `${h}h ${m}m`;
+	if (m > 0) return `${m}m ${s}s`;
+	return `${s}s`;
+}
