@@ -411,18 +411,10 @@ fn proc_matches_chaldea_uplink(pid: i32, expected_start: Option<u64>) -> bool {
     {
         return false;
     }
-    // Verify executable path when readable (stripping ` (deleted)` after self-update).
-    if let (Ok(proc_exe), Ok(self_exe)) = (
-        fs::read_link(format!("/proc/{pid}/exe")),
-        std::env::current_exe(),
-    ) {
-        let proc_s = proc_exe.to_string_lossy();
-        let proc_clean = proc_s.strip_suffix(" (deleted)").unwrap_or(&proc_s);
-        let self_s = self_exe.to_string_lossy();
-        if proc_clean != self_s {
-            return false;
-        }
-    }
+    // Note: intentionally do NOT compare `/proc/<pid>/exe` against `std::env::current_exe()`
+    // of the calling CLI (Q-1): operators routinely run `uplink status`/`stop` from a build
+    // tree binary while the daemon runs from `~/.local/bin/chaldea`. Checking `/proc/<pid>/comm`
+    // plus the 64-bit boot-relative `starttime` already defeats PID reuse.
     // For legacy plain-PID files without a recorded start time, also confirm `uplink` in cmdline
     // so `chaldea top` or `chaldea doctor` can never be signalled on PID reuse.
     if expected_start.is_none()
@@ -825,11 +817,16 @@ fn detach(config_dir: Option<&Path>, state_dir: &Path, uplink: &Uplink) -> Resul
         std::thread::sleep(Duration::from_millis(100));
     }
     if !ready {
-        eprintln!(
-            "uplink: WARNING: detached pid {child_pid} has not bound {listen} within 10 s; \
-             check {}",
+        let text = fs::read_to_string(&log_path).unwrap_or_default();
+        let tail: Vec<&str> = text.lines().rev().take(5).collect();
+        for line in tail.iter().rev() {
+            eprintln!("{line}");
+        }
+        return Err(format!(
+            "uplink (pid {child_pid}) did not bind {listen} within 10 s; see {} (`chaldea uplink stop` ends it)",
             log_path.display()
-        );
+        )
+        .into());
     }
     eprintln!(
         "uplink runs in the background (pid {}); output in {}; `chaldea uplink stop` ends it",

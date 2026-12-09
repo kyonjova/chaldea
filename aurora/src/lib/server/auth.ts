@@ -16,6 +16,8 @@ const BASE_LOCKOUT_MS = 60 * 1000; // 1 min, doubles per consecutive failure up 
 const MAX_LOCKOUT_EXP = 4;
 const GLOBAL_WINDOW_MS = 60 * 1000; // 1 minute
 const GLOBAL_MAX_ATTEMPTS = 30;
+const UNKNOWN_WINDOW_MS = 60 * 1000; // 1 minute
+const UNKNOWN_MAX_ATTEMPTS = 5; // bounded share of global budget, no lockout escalation (P-1 + Q-7)
 const MAX_TRACKED_IPS = 2048;
 const AUTH_AUDIT_MAX_BYTES = 1024 * 1024; // 1 MiB active + 1 rotated archive = 2 MiB hard cap
 
@@ -47,6 +49,7 @@ interface IpBucket {
 
 const ipBuckets = new Map<string, IpBucket>();
 let globalAttempts: number[] = [];
+let unknownAttempts: number[] = [];
 
 export function isAuthDisabled(): boolean {
 	const v = (process.env.AURORA_DISABLE_AUTH ?? '').trim().toLowerCase();
@@ -217,10 +220,25 @@ export function checkAuthRateLimit(ip: string, now = Date.now()): RateLimitDecis
 		};
 	}
 
-	// 2. Never collapse unidentifiable clients ('unknown') into a shared per-IP lockout bucket (P-1):
-	// rely on the global cap alone so one client cannot lock out everyone else.
+	// 2. Unidentifiable clients ('unknown') get a dedicated bounded sliding-window cap
+	// (no exponential lockout escalation per P-1, while preventing missing-header clients from
+	// burning the 30/min global ceiling and 429'ing identified operators per Q-7).
 	const cleanIp = ip.trim();
 	if (!cleanIp || cleanIp === 'unknown') {
+		unknownAttempts = unknownAttempts.filter((t) => now - t < UNKNOWN_WINDOW_MS);
+		if (unknownAttempts.length >= UNKNOWN_MAX_ATTEMPTS) {
+			const oldest = unknownAttempts[0] ?? now;
+			const retryAfterSeconds = Math.max(
+				1,
+				Math.ceil((oldest + UNKNOWN_WINDOW_MS - now) / 1000)
+			);
+			return {
+				allowed: false,
+				retryAfterSeconds,
+				reason: 'unknown_ip_rate_limit'
+			};
+		}
+		unknownAttempts.push(now);
 		globalAttempts.push(now);
 		return { allowed: true };
 	}
@@ -279,7 +297,12 @@ export function recordAuthSuccess(ip: string): void {
 		globalAttempts.pop();
 	}
 	const cleanIp = ip.trim();
-	if (!cleanIp || cleanIp === 'unknown') return;
+	if (!cleanIp || cleanIp === 'unknown') {
+		if (unknownAttempts.length > 0) {
+			unknownAttempts.pop();
+		}
+		return;
+	}
 	const bucket = ipBuckets.get(cleanIp);
 	if (bucket) {
 		if (bucket.attempts.length > 0) {
@@ -293,6 +316,7 @@ export function recordAuthSuccess(ip: string): void {
 export function resetAuthStateForTests(): void {
 	ipBuckets.clear();
 	globalAttempts = [];
+	unknownAttempts = [];
 	cachedSource = 'none';
 	cachedFileStamp = '';
 	cachedEnvHash = '';

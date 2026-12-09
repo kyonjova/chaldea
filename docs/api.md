@@ -152,7 +152,7 @@ Each completed run populates `parsed` (`smoke`, `prefill`, `decode`, `mixed`, `t
 
 | Route | Method | Description |
 |---|---|---|
-| `/api/audit?limit=100&category=...&event=...&count_total=1` | `GET` | Recent operator actions from `audit.jsonl`, newest first (up to 500). Filterable by `category` (`control`, `gateway`, `maintenance`, `downloads`, `benchmarks`, `cores`, `services`, `notify`) and `event` substring. Stops scanning rotated archives once `limit` is reached (`"truncated": true`); pass `count_total=1` for an exact full-archive `total`. |
+| `/api/audit?limit=100&category=...&event=...&count_total=1` | `GET` | Recent operator actions from `audit.jsonl`, newest first (up to 500). Filterable by `category` (`control`, `gateway`, `maintenance`, `downloads`, `benchmarks`, `cores`, `services`, `notify`) and `event` substring. Stops scanning rotated archives once `limit` is reached (`"truncated": true`, `"total": null`); pass `count_total=1` for an exact full-archive `total`. |
 | `/api/audit/stream?category=...&event=...` | `GET` | **SSE (`entry`).** Streams operator actions in real time as they happen. |
 
 ---

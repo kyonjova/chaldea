@@ -47,6 +47,8 @@ const STATUS_TTL: Duration = Duration::from_secs(10);
 const CORES_TTL: Duration = Duration::from_secs(10);
 /// Seconds of history `GET /api/metrics` returns when the request names no window.
 const DEFAULT_WINDOW: u64 = 600;
+/// Minimum interval between `flare --version` re-probes when startup probing returned `None` (Q-3).
+const FLARE_VERSION_REPROBE_COOLDOWN: Duration = Duration::from_secs(15);
 
 type Cached<T> = tokio::sync::Mutex<Option<(Instant, Arc<T>)>>;
 
@@ -56,7 +58,7 @@ pub struct App {
     pub store: Arc<Store>,
     pub keys: Mutex<Keys>,
     keys_reload_lock: tokio::sync::Mutex<()>,
-    pub flare_version: Option<String>,
+    flare_version: tokio::sync::Mutex<(Option<String>, Option<Instant>)>,
     pub control: Control,
     pub bench: Bench,
     pub maint: Maintenance,
@@ -93,7 +95,7 @@ impl App {
             store,
             keys: Mutex::new(keys),
             keys_reload_lock: tokio::sync::Mutex::new(()),
-            flare_version,
+            flare_version: tokio::sync::Mutex::new((flare_version, None)),
             control: Control::open(&state_directory),
             bench: Bench::default(),
             maint: Maintenance::default(),
@@ -108,6 +110,29 @@ impl App {
             status: Cached::default(),
             cores: Cached::default(),
         }
+    }
+
+    /// Return cached `flare --version`, re-probing with a cooldown when `None` so a transient
+    /// startup failure never pins `/api/health` and `/api/ready` to `degraded` forever (Q-3).
+    pub async fn resolve_flare_version(&self) -> Option<String> {
+        let mut guard = self.flare_version.lock().await;
+        if let Some(ref v) = guard.0 {
+            return Some(v.clone());
+        }
+        if let Some(last_probe) = guard.1
+            && last_probe.elapsed() < FLARE_VERSION_REPROBE_COOLDOWN
+        {
+            return None;
+        }
+        guard.1 = Some(Instant::now());
+        let probed = self.flare.version().await;
+        guard.0 = probed.clone();
+        probed
+    }
+
+    #[cfg(test)]
+    pub async fn reset_flare_version_probe_cooldown(&self) {
+        self.flare_version.lock().await.1 = None;
     }
 
     /// Forget the cached listing, so the next read shows what an operation changed.
@@ -284,10 +309,11 @@ fn with_host(url: &str, host: &str) -> String {
     }
 }
 
-fn build_health_document(app: &App) -> (bool, Value) {
+async fn build_health_document(app: &App) -> (bool, Value) {
     let stream_alive = app.store.alive();
     let wire_available = app.flare.wire.as_ref().is_some_and(|w| w.is_available());
-    let backend_ok = app.flare_version.is_some() || wire_available;
+    let flare_version = app.resolve_flare_version().await;
+    let backend_ok = flare_version.is_some() || wire_available;
     let healthy = stream_alive && backend_ok;
     let mut degraded_reasons: Vec<&'static str> = Vec::new();
     if !stream_alive {
@@ -304,7 +330,7 @@ fn build_health_document(app: &App) -> (bool, Value) {
         "tls": app.config.tls.is_some(),
         "flare": {
             "program": app.flare.program,
-            "version": app.flare_version,
+            "version": flare_version,
             "orbit_backend": app.config.orbit_backend.as_str(),
             "orbit_wire_available": wire_available,
         },
@@ -315,14 +341,14 @@ fn build_health_document(app: &App) -> (bool, Value) {
 
 /// Liveness + honest subsystem health summary (`200 OK` with `"status": "ok" | "degraded"`).
 async fn health(State(app): State<Arc<App>>) -> Json {
-    let (_, body) = build_health_document(&app);
+    let (_, body) = build_health_document(&app).await;
     Json(body)
 }
 
 /// Readiness probe: returns `200 OK` when metrics stream and Flare/Orbit backend are healthy,
 /// or `503 Service Unavailable` when degraded (CR-1).
 async fn ready(State(app): State<Arc<App>>) -> Response {
-    let (healthy, body) = build_health_document(&app);
+    let (healthy, body) = build_health_document(&app).await;
     let code = if healthy {
         StatusCode::OK
     } else {
@@ -3558,6 +3584,35 @@ mod tests {
         let (rd_status, rd_body) = get_json(&deg_router, "/api/ready", None).await;
         assert_eq!(rd_status, StatusCode::SERVICE_UNAVAILABLE);
         assert_eq!(rd_body["status"], "degraded");
+
+        // Q-3: a transient `flare --version` failure at startup self-heals once flare becomes available.
+        let heal_flare = deg_dir.join("transient-flare.sh");
+        let heal_store = Arc::new(crate::metrics::tests::recorded());
+        let heal_app = Arc::new(App::new(
+            Config::default(),
+            Flare::cli(heal_flare.clone(), None, Vec::new()),
+            heal_store,
+            Keys::open(&deg_dir).unwrap(),
+            None,
+            deg_dir.join("heal-state"),
+        ));
+        let heal_router = super::router(heal_app.clone());
+        let (st1, b1) = get_json(&heal_router, "/api/ready", None).await;
+        assert_eq!(st1, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(b1["degraded_reasons"], json!(["flare_unavailable"]));
+
+        // Now materialize the flare script and clear cooldown -> /api/ready self-heals to 200 ok.
+        std::fs::write(&heal_flare, "#!/bin/sh\necho 'flare 0.9.9-recovered'\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&heal_flare, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        heal_app.reset_flare_version_probe_cooldown().await;
+        let (st2, b2) = get_json(&heal_router, "/api/ready", None).await;
+        assert_eq!(st2, StatusCode::OK);
+        assert_eq!(b2["status"], "ok");
+        assert_eq!(b2["flare"]["version"], "flare 0.9.9-recovered");
         let _ = std::fs::remove_dir_all(&deg_dir);
 
         for path in [

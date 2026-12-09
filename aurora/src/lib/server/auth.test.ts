@@ -110,13 +110,29 @@ test('per-IP lockout, global rate cap, and failed-auth audit persistence', async
 		assert.equal(parsed.event, 'login_failed');
 		assert.equal(parsed.ip, '192.0.2.99');
 
-		// P-1: 'unknown' clients never share a per-IP lockout bucket.
+		// P-1 + Q-7: 'unknown' clients are capped to 5/min without lockout escalation and
+		// cannot exhaust the 30/min global budget for identified operators.
 		resetAuthStateForTests();
-		for (let i = 0; i < 8; i++) {
+		for (let i = 0; i < 5; i++) {
 			assert.equal(checkAuthRateLimit('unknown', baseNow + i * 100).allowed, true);
 			recordAuthFailure('unknown', baseNow + i * 100);
 		}
-		assert.equal(checkAuthRateLimit('unknown', baseNow + 1000).allowed, true);
+		// 6th..40th attempts from 'unknown' are rejected without burning globalAttempts.
+		for (let i = 5; i < 40; i++) {
+			const res = checkAuthRateLimit('unknown', baseNow + i * 100);
+			assert.equal(res.allowed, false);
+			assert.equal(res.reason, 'unknown_ip_rate_limit');
+		}
+		// Identified operator still has headroom in the global 30/min budget (Q-7).
+		assert.equal(checkAuthRateLimit('192.0.2.99', baseNow + 5000).allowed, true);
+		// No exponential lockout persisted on 'unknown': after the 60s window passes, it resumes (P-1).
+		assert.equal(checkAuthRateLimit('unknown', baseNow + 61_000).allowed, true);
+		// Successful 'unknown' logins refund their slot so legitimate traffic is unaffected.
+		recordAuthSuccess('unknown');
+		for (let i = 0; i < 10; i++) {
+			assert.equal(checkAuthRateLimit('unknown', baseNow + 61_500 + i * 50).allowed, true);
+			recordAuthSuccess('unknown');
+		}
 
 		// P-4: legitimate successful logins refund the global 30/min budget.
 		resetAuthStateForTests();

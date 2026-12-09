@@ -552,6 +552,11 @@ class ClusterStore {
 		});
 		es.addEventListener('error', () => {
 			this.logsConnected = false;
+			es.close();
+			if (this.logEs === es) {
+				this.logEs = null;
+			}
+			void this.checkSessionTerminated();
 		});
 	}
 
@@ -576,6 +581,11 @@ class ClusterStore {
 		});
 		es.addEventListener('error', () => {
 			this.logsConnected = false;
+			es.close();
+			if (this.logEs === es) {
+				this.logEs = null;
+			}
+			void this.checkSessionTerminated();
 		});
 	}
 

@@ -133,6 +133,8 @@ impl AuditBus {
 /// When `include_total` is `false` (default for `/api/audit`), stops reading older lines and
 /// rotated archive files as soon as `limit` entries are collected (plus 1 lookahead to set
 /// `truncated`), avoiding full-archive scans on every UI visit (CR-10).
+/// Returns `(entries, total, truncated)` where `total` is `None` (`null` in JSON) when
+/// `truncated && !include_total` so callers never mistake a scanned floor for an exact count (Q-4).
 pub async fn read_entries(
     state_directory: &Path,
     keep_files: usize,
@@ -140,7 +142,7 @@ pub async fn read_entries(
     event: Option<&str>,
     limit: usize,
     include_total: bool,
-) -> (Vec<Value>, usize, bool) {
+) -> (Vec<Value>, Option<usize>, bool) {
     let base = state_directory.join("audit.jsonl");
     let cat_owned = category.map(str::to_owned);
     let ev_owned = event.map(str::to_owned);
@@ -185,7 +187,8 @@ pub async fn read_entries(
                 }
             }
         }
-        (out, total, truncated)
+        let exact_total = (!truncated || include_total).then_some(total);
+        (out, exact_total, truncated)
     })
     .await
     .unwrap_or_default()
@@ -270,25 +273,25 @@ mod tests {
         // `read_entries` seamlessly reads `.2`, `.1`, and active file newest-first!
         let (entries, total, truncated) =
             read_entries(&dir, 2, Some("control"), None, 10, false).await;
-        assert_eq!(total, 3);
+        assert_eq!(total, Some(3));
         assert!(!truncated);
         assert_eq!(entries[0]["at"], 3);
         assert_eq!(entries[1]["at"], 2);
         assert_eq!(entries[2]["at"], 1);
 
-        // Early-exit when `limit` is reached with `include_total = false` (CR-10).
+        // Early-exit when `limit` is reached with `include_total = false` (CR-10, Q-4).
         let (limited, lim_total, lim_trunc) =
             read_entries(&dir, 2, Some("control"), None, 1, false).await;
         assert_eq!(limited.len(), 1);
         assert_eq!(limited[0]["at"], 3);
-        assert_eq!(lim_total, 1);
+        assert_eq!(lim_total, None);
         assert!(lim_trunc);
 
         // Exact count when `include_total = true`.
         let (exact_entries, exact_total, exact_trunc) =
             read_entries(&dir, 2, Some("control"), None, 1, true).await;
         assert_eq!(exact_entries.len(), 1);
-        assert_eq!(exact_total, 3);
+        assert_eq!(exact_total, Some(3));
         assert!(exact_trunc);
 
         let _ = std::fs::remove_dir_all(&dir);
