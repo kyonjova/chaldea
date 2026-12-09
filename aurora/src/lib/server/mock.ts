@@ -11,6 +11,9 @@ import type {
 	NodeLive,
 	Operation,
 	OrbitRunSpec,
+	QuietHoursConfig,
+	QuietHoursStatus,
+	QuietHoursWeekday,
 	SavedGroup,
 	ServiceStatus
 } from '$lib/types';
@@ -127,6 +130,26 @@ class MockCluster {
 	private opSubscribers = new Set<(ev: { event: 'state' | 'line'; data: unknown }) => void>();
 	private sampleSubscribers = new Set<(sample: LiveSample) => void>();
 	private logSubscribers = new Map<string, Set<(line: string) => void>>();
+	private quietHours: QuietHoursConfig = {
+		enabled: false,
+		days: ['mon', 'tue', 'wed', 'thu', 'fri', 'sat', 'sun'],
+		start_time: '02:00',
+		end_time: '08:00',
+		stop_services: true,
+		purge_caches: true,
+		drain_timeout_seconds: 120,
+		force_after_drain: false,
+		resume_mode: 'none',
+		resume_groups: [],
+		resume_services: false
+	};
+	private quietHoursSnoozedWindow: string | null = null;
+	private quietHoursLastUnloadedAt: number | null = null;
+	private quietHoursLastUnloadedGroups: string[] = [];
+	private quietHoursLastUnloadedServices: string[] = [];
+	private quietHoursLastResumedAt: number | null = null;
+	private quietHoursLastEvent: string | null = null;
+	private quietHoursLastError: string | null = null;
 	private services: ServiceStatus[] = [
 		...NODE_NAMES.map((node, idx) => ({
 			id: idx === 0 ? 'comfy' : `comfy-${node}`,
@@ -1471,6 +1494,128 @@ class MockCluster {
 			});
 		}
 
+		if (subpath === 'quiet-hours' && method === 'GET') {
+			return jsonRes(this.buildQuietHoursStatus());
+		}
+
+		if (subpath === 'quiet-hours' && method === 'POST') {
+			const body = (await safeJson(event.request)) as Partial<QuietHoursConfig>;
+			const startTime = String(body.start_time ?? this.quietHours.start_time);
+			const endTime = String(body.end_time ?? this.quietHours.end_time);
+			const hhmmRe = /^([01]\d|2[0-3]):[0-5]\d$/;
+			if (!hhmmRe.test(startTime) || !hhmmRe.test(endTime)) {
+				return jsonRes({ error: 'start_time and end_time must be valid HH:MM (24-hour)' }, 400);
+			}
+			if (startTime === endTime) {
+				return jsonRes({ error: 'start_time and end_time must differ' }, 400);
+			}
+			const enabled = Boolean(body.enabled ?? this.quietHours.enabled);
+			const allowedDays: QuietHoursWeekday[] = ['mon', 'tue', 'wed', 'thu', 'fri', 'sat', 'sun'];
+			const rawDays = Array.isArray(body.days) ? body.days : this.quietHours.days;
+			const days = allowedDays.filter((d) => rawDays.includes(d));
+			if (enabled && days.length === 0) {
+				return jsonRes({ error: 'select at least one day when Quiet Hours are enabled' }, 400);
+			}
+			const resumeMode =
+				body.resume_mode === 'last_running' || body.resume_mode === 'saved_groups'
+					? body.resume_mode
+					: 'none';
+			const resumeGroups = Array.isArray(body.resume_groups)
+				? [...new Set(body.resume_groups.map((g) => String(g).trim()).filter(Boolean))]
+				: [];
+			if (enabled && resumeMode === 'saved_groups' && resumeGroups.length === 0) {
+				return jsonRes(
+					{ error: "select at least one saved group when resume_mode is 'saved_groups'" },
+					400
+				);
+			}
+			this.quietHours = {
+				enabled,
+				days,
+				start_time: startTime,
+				end_time: endTime,
+				stop_services: Boolean(body.stop_services ?? this.quietHours.stop_services),
+				purge_caches: Boolean(body.purge_caches ?? this.quietHours.purge_caches),
+				drain_timeout_seconds: Math.min(
+					1800,
+					Math.max(5, Number(body.drain_timeout_seconds ?? this.quietHours.drain_timeout_seconds) || 120)
+				),
+				force_after_drain: Boolean(body.force_after_drain ?? this.quietHours.force_after_drain),
+				resume_mode: resumeMode,
+				resume_groups: resumeGroups,
+				resume_services: Boolean(body.resume_services ?? this.quietHours.resume_services)
+			};
+			if (!enabled) this.quietHoursSnoozedWindow = null;
+			this.quietHoursLastEvent = enabled
+				? `schedule saved (${startTime}–${endTime})`
+				: 'Quiet Hours disabled';
+			this.pushAudit({
+				category: 'schedule',
+				event: 'quiet_hours_config_updated',
+				key: 'operator'
+			});
+			return jsonRes(this.buildQuietHoursStatus());
+		}
+
+		if (subpath === 'quiet-hours/snooze' && method === 'POST') {
+			const body = (await safeJson(event.request)) as { action?: string };
+			const action = body.action ?? 'skip_next';
+			if (action === 'clear') {
+				this.quietHoursSnoozedWindow = null;
+				this.quietHoursLastEvent = 'snooze cleared';
+			} else if (action === 'skip_next') {
+				if (!this.quietHours.enabled) {
+					return jsonRes({ error: 'Quiet Hours are disabled' }, 409);
+				}
+				const status = this.buildQuietHoursStatus();
+				const target = status.active_window_id ?? status.next_window_id;
+				if (!target) {
+					return jsonRes({ error: 'no upcoming Quiet Hours window configured' }, 409);
+				}
+				this.quietHoursSnoozedWindow = target;
+				this.quietHoursLastEvent = `snoozed window ${target}`;
+			} else {
+				return jsonRes({ error: "action must be 'skip_next' or 'clear'" }, 400);
+			}
+			this.pushAudit({
+				category: 'schedule',
+				event: action === 'clear' ? 'quiet_hours_snooze_cleared' : 'quiet_hours_snoozed',
+				key: 'operator'
+			});
+			return jsonRes(this.buildQuietHoursStatus());
+		}
+
+		if (subpath === 'quiet-hours/run-now' && method === 'POST') {
+			const stoppedGroups = [...this.running.keys()].sort();
+			this.running.clear();
+			const stoppedServices: string[] = [];
+			if (this.quietHours.stop_services) {
+				for (const svc of this.services) {
+					if (svc.driver !== 'monitor' && svc.state !== 'stopped') {
+						svc.state = 'stopped';
+						svc.busy = false;
+						svc.running = 0;
+						svc.pending = 0;
+						stoppedServices.push(svc.id);
+					}
+				}
+			}
+			this.quietHoursLastUnloadedAt = Date.now();
+			this.quietHoursLastUnloadedGroups = stoppedGroups;
+			this.quietHoursLastUnloadedServices = stoppedServices;
+			this.quietHoursLastError = null;
+			this.quietHoursLastEvent =
+				stoppedGroups.length === 0 && stoppedServices.length === 0
+					? 'run-now: cluster already idle'
+					: `unloaded ${stoppedGroups.length} group(s), ${stoppedServices.length} service(s)${this.quietHours.purge_caches ? ' + dropped caches' : ''}`;
+			this.pushAudit({
+				category: 'schedule',
+				event: 'quiet_hours_unload',
+				key: 'operator'
+			});
+			return jsonRes({ accepted: true }, 202);
+		}
+
 		if (subpath === 'config' && method === 'GET') {
 			return jsonRes({
 				listen: '0.0.0.0:7575',
@@ -2538,6 +2683,90 @@ class MockCluster {
 		this.emitDl('state', job);
 		this.dlHistory = [job, ...this.dlHistory.slice(0, 9)];
 		this.pushAudit({ category: 'downloads', event: 'download_finished', repository: job.repository, key: 'operator' });
+	}
+
+	private buildQuietHoursStatus(): QuietHoursStatus {
+		const now = new Date();
+		const tz = Intl.DateTimeFormat().resolvedOptions().timeZone || 'Local';
+		const pad = (n: number) => String(n).padStart(2, '0');
+		const localTime = `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())} ${pad(now.getHours())}:${pad(now.getMinutes())} ${tz}`;
+		const dayMap: QuietHoursWeekday[] = ['sun', 'mon', 'tue', 'wed', 'thu', 'fri', 'sat'];
+		const dayLabel: Record<QuietHoursWeekday, string> = {
+			mon: 'Mon',
+			tue: 'Tue',
+			wed: 'Wed',
+			thu: 'Thu',
+			fri: 'Fri',
+			sat: 'Sat',
+			sun: 'Sun'
+		};
+		const toMin = (hhmm: string) => {
+			const [h, m] = hhmm.split(':').map(Number);
+			return h * 60 + m;
+		};
+		const startMin = toMin(this.quietHours.start_time);
+		const endMin = toMin(this.quietHours.end_time);
+		const nowMin = now.getHours() * 60 + now.getMinutes();
+		const todayWd = dayMap[now.getDay()];
+		const yest = new Date(now.getTime() - 86_400_000);
+		const yestWd = dayMap[yest.getDay()];
+
+		let inWindow = false;
+		let activeWindowId: string | null = null;
+		let nextWindowId: string | null = null;
+		let nextWindowLabel: string | null = null;
+
+		if (this.quietHours.enabled && this.quietHours.days.length > 0 && startMin !== endMin) {
+			const fmtId = (d: Date) =>
+				`${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}@${this.quietHours.start_time}-${this.quietHours.end_time}`;
+			if (startMin < endMin) {
+				if (this.quietHours.days.includes(todayWd) && nowMin >= startMin && nowMin < endMin) {
+					inWindow = true;
+					activeWindowId = fmtId(now);
+				}
+			} else if (nowMin >= startMin && this.quietHours.days.includes(todayWd)) {
+				inWindow = true;
+				activeWindowId = fmtId(now);
+			} else if (nowMin < endMin && this.quietHours.days.includes(yestWd)) {
+				inWindow = true;
+				activeWindowId = fmtId(yest);
+			}
+
+			for (let offset = 0; offset <= 7; offset++) {
+				const cand = new Date(now.getTime() + offset * 86_400_000);
+				const cwd = dayMap[cand.getDay()];
+				if (this.quietHours.days.includes(cwd) && (offset > 0 || nowMin < startMin)) {
+					nextWindowId = fmtId(cand);
+					const prefix = offset === 0 ? 'Today' : offset === 1 ? 'Tomorrow' : dayLabel[cwd];
+					nextWindowLabel = `${prefix} ${this.quietHours.start_time}–${this.quietHours.end_time} (${tz})`;
+					break;
+				}
+			}
+		}
+
+		const target = activeWindowId ?? nextWindowId;
+		const snoozed = Boolean(target && this.quietHoursSnoozedWindow === target);
+
+		return {
+			config: { ...this.quietHours, days: [...this.quietHours.days], resume_groups: [...this.quietHours.resume_groups] },
+			timezone: tz,
+			local_time: localTime,
+			in_window: inWindow,
+			active_window_id: activeWindowId,
+			next_window_id: nextWindowId,
+			next_window_label: nextWindowLabel,
+			snoozed,
+			snoozed_window_id: this.quietHoursSnoozedWindow,
+			running: false,
+			last_unloaded_window_id: null,
+			last_unloaded_at: this.quietHoursLastUnloadedAt,
+			last_unloaded_groups: [...this.quietHoursLastUnloadedGroups],
+			last_unloaded_services: [...this.quietHoursLastUnloadedServices],
+			last_resumed_window_id: null,
+			last_resumed_at: this.quietHoursLastResumedAt,
+			last_event: this.quietHoursLastEvent,
+			last_error: this.quietHoursLastError
+		};
 	}
 
 	private emitMaint(event: 'state' | 'line', data: unknown) {

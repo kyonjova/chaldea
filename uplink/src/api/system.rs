@@ -337,6 +337,7 @@ pub(super) async fn get_config(State(app): State<Arc<App>>) -> Json {
             "node_unreachable_after_seconds": cfg.notify.node_unreachable_after_seconds,
             "on_low_memory": cfg.notify.on_low_memory,
             "low_memory_gib": cfg.notify.low_memory_gib,
+            "on_quiet_hours": cfg.notify.on_quiet_hours,
         },
         "astrolabe": {
             "program": cfg.astrolabe.program,

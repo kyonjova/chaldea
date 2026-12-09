@@ -17,10 +17,12 @@ prior in-memory keyring on live reload):
   probes on demand.
 - **`control`** — Everything in `read` plus serving lifecycle control (start,
   stop, switch, ping, cancel operation, services/ComfyUI start/stop, full-stack
-  start/stop/restart, benchmarks, gateway sync, cache purge, notify test).
+  start/stop/restart, benchmarks, gateway sync, cache purge, notify test, Quiet
+  Hours snooze/run-now).
 - **`admin`** — Full authority, adding fleet OS updates/reboots, model/core
-  deletion & GC, core push/relocate, downloads, group launch/rm, and service
-  registration/deregistration (fail-closed default for any unclassified route).
+  deletion & GC, core push/relocate, downloads, group launch/rm, Quiet Hours
+  schedule updates, and service registration/deregistration (fail-closed default
+  for any unclassified route).
 
 Missing, invalid, or expired keys return `401 Unauthorized`; valid keys lacking
 the route's required scope return `403 Forbidden` and record a rate-limited
@@ -172,11 +174,24 @@ Each completed run populates `parsed` (`smoke`, `prefill`, `decode`, `mixed`, `t
 
 ---
 
+## 9a. Scheduled Quiet Hours (Off-Hours Unload & Optional Auto-Resume)
+
+Runtime unload only: gracefully drains and stops running Flare groups and optional auxiliary AI services (plus optional OS page-cache drop) during user-selected local days and hours. **Never** deletes model weights, prepared FLARE cores, or saved group definitions on disk.
+
+| Route | Method | Scope | Description |
+|---|---|---|---|
+| `/api/quiet-hours` | `GET` | `read` | Returns the persisted `QuietHoursConfig`, host timezone/local time, whether the cluster is currently inside the quiet window, next upcoming window, snooze status, and last unload/wake activity. |
+| `/api/quiet-hours` | `POST` | `admin` | Validates (`deny_unknown_fields`) and persists Quiet Hours config (`enabled`, `days`, 24-hour `start_time`/`end_time`, `stop_services`, `purge_caches`, `drain_timeout_seconds`, `force_after_drain`, `resume_mode`: `"none" \| "last_running" \| "saved_groups"`, `resume_groups`, `resume_services`) to `state_dir/quiet-hours.json` and records a `schedule` audit entry. |
+| `/api/quiet-hours/snooze` | `POST` | `control` | Body `{"action": "skip_next" \| "clear"}` (default `"skip_next"`): skips the active or next scheduled quiet window once without disabling the schedule, or clears an active snooze. |
+| `/api/quiet-hours/run-now` | `POST` | `control` | Triggers an immediate runtime unload pass (`202 Accepted`; `409 Conflict` if a quiet-hours run or cluster job is already active). |
+
+---
+
 ## 10. Activity & Audit Timeline
 
 | Route | Method | Description |
 |---|---|---|
-| `/api/audit?limit=100&category=...&event=...&count_total=1` | `GET` | Recent operator actions from `audit.jsonl`, newest first (up to 500). Filterable by `category` (`auth`, `control`, `gateway`, `maintenance`, `downloads`, `benchmarks`, `cores`, `services`, `notify`) and `event` substring. Stops scanning rotated archives once `limit` is reached (`"truncated": true`, `"total": null`); pass `count_total=1` for an exact full-archive `total`. |
+| `/api/audit?limit=100&category=...&event=...&count_total=1` | `GET` | Recent operator actions from `audit.jsonl`, newest first (up to 500). Filterable by `category` (`auth`, `control`, `schedule`, `gateway`, `maintenance`, `downloads`, `benchmarks`, `cores`, `services`, `notify`) and `event` substring. Stops scanning rotated archives once `limit` is reached (`"truncated": true`, `"total": null`); pass `count_total=1` for an exact full-archive `total`. |
 | `/api/audit/stream?category=...&event=...` | `GET` | **SSE (`entry`).** Streams operator actions in real time as they happen. |
 
 ---

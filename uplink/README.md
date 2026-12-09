@@ -105,6 +105,7 @@ cache.
   node_unreachable_after_seconds = 30
   on_low_memory = true
   low_memory_gib = 6
+  on_quiet_hours = true
 
   [astrolabe]                             # optional astrolabe smoke/benchmark runner
   program = "/home/operator/.local/bin/astrolabe"
@@ -167,6 +168,19 @@ cache.
   # url = "http://192.0.2.12:8010"
   # warn_on_flare_overlap = true
 
+  # [quiet_hours]                         # optional default schedule (editable live in Aurora -> System -> Quiet Hours)
+  # enabled = false
+  # days = ["mon", "tue", "wed", "thu", "fri", "sat", "sun"]
+  # start_time = "02:00"                  # 24-hour host local time (supports overnight e.g. 23:00 -> 07:00)
+  # end_time = "08:00"
+  # stop_services = true                  # also stop ComfyUI & controllable auxiliary services
+  # purge_caches = true                   # drop OS page caches after unload (requires pre_start)
+  # drain_timeout_seconds = 120           # graceful drain window before deferring (or forcing)
+  # force_after_drain = false             # false = defer & retry in 5m while active inference runs
+  # resume_mode = "none"                  # "none" | "last_running" | "saved_groups"
+  # resume_groups = []                    # saved group name(s) when resume_mode = "saved_groups"
+  # resume_services = false               # also restart services stopped at unload time
+
   # [retention]                           # optional disk caps for audit, benchmarks, and --detach logs
   # audit_max_bytes = 5242880             # 5 MiB per file (rotates to .1..N)
   # audit_keep_files = 3
@@ -210,7 +224,7 @@ milliseconds, sizes are bytes.
 | `DELETE /api/groups/NAME` | Removes a stopped saved group via `flare orbit rm NAME` (refuses running groups with `409`; never edits `orbit.toml` directly) |
 | `POST /api/groups/NAME/ping` | Live end-to-end OpenAI inference ping (`GET /v1/models` + `POST /v1/chat/completions` with `max_tokens: 1`) returning HTTP status, model ID, latency (`ms`), and reply snippet |
 | `POST /api/switch` | Body `{"to": "NAME"}`, optionally `"drain": true` / `"drain_timeout_seconds"` or `"force": true`: stops the groups holding NAME's nodes, then starts it |
-| `GET /api/audit?limit=100&category=...&event=...` | Recent operator actions from `audit.jsonl`, newest first (up to 500 entries), filterable by `category` (`control`, `maintenance`, `downloads`, `benchmarks`, `cores`, `services`, `notify`) and `event` |
+| `GET /api/audit?limit=100&category=...&event=...` | Recent operator actions from `audit.jsonl`, newest first (up to 500 entries), filterable by `category` (`auth`, `control`, `schedule`, `gateway`, `maintenance`, `downloads`, `benchmarks`, `cores`, `services`, `notify`) and `event` |
 | `GET /api/audit/stream?category=...` | Server-sent `entry` events streaming operator actions in real time |
 | `GET /api/config` | Active Uplink configuration with `schema_version`, forward-compatibility `warnings`, and all secrets redacted (`notify.token` -> `has_token`, TLS private key omitted) |
 | `GET /api/doctor?ssh=1` | Preflight diagnostic report over HTTP (same checks as `chaldea doctor`) |
@@ -228,6 +242,8 @@ milliseconds, sizes are bytes.
 | `POST /api/maintenance/reboot` | Explicitly confirms reboot after log review (peers first, controller last) |
 | `POST /api/maintenance/dismiss`, `cancel` | Dismisses the reboot prompt without rebooting, or cancels an active upgrade |
 | `GET /api/maintenance/stream` | Server-sent `state` and per-node `line` events for live multi-pane update logs |
+| `GET /api/quiet-hours`, `POST /api/quiet-hours` | Read (`read`) or update (`admin`) the Scheduled Quiet Hours off-hours unload & optional auto-resume schedule (`state_dir/quiet-hours.json`; runtime unload only, never deletes disk weights/cores) |
+| `POST /api/quiet-hours/snooze`, `POST /api/quiet-hours/run-now` | Skip/clear the next quiet window or trigger an immediate runtime unload pass (`control` scope) |
 | `GET /api/catalog/recipes?refresh=1` | Statically parsed Ignition recipes from `main` + configured forks (`main`/`fork_new`/`fork_override` badges), local `/mnt/models` revision/`CONFIG_SHA256` status, disk free space, and formatted `hf download` commands |
 | `GET /api/catalog/cores?refresh=1` | Published `*-FLARE` core repos from configured HF orgs/repos (`local-inference-lab`, `JMNI-Labs`, etc.) with hardware branch detection (`gb10`, `gb202`, `gb300`, `-tpN`), `cached_on_nodes` badges, and automatic cluster compatibility matching |
 | `GET /api/catalog/cores/inspect?url=...` | Dynamically inspects any pasted Hugging Face FLARE core URL or `owner/repo[@rev]` and returns a pre-download confirmation report: supported hardware branches, `cached_on_nodes`, sizes, disk free-space check (`cores_dir`), Engram files, README-extracted recommended `gb10` run flags, suggested free cluster nodes (`tp_size`), and `flare download` / `hf download` commands |

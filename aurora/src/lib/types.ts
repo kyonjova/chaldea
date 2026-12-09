@@ -862,4 +862,44 @@ export interface AuditEntry {
 	[k: string]: unknown;
 }
 
+export type QuietHoursWeekday = 'mon' | 'tue' | 'wed' | 'thu' | 'fri' | 'sat' | 'sun';
+
+export type QuietHoursResumeMode = 'none' | 'last_running' | 'saved_groups';
+
+export interface QuietHoursConfig {
+	enabled: boolean;
+	days: QuietHoursWeekday[];
+	start_time: string;
+	end_time: string;
+	stop_services: boolean;
+	purge_caches: boolean;
+	drain_timeout_seconds: number;
+	force_after_drain: boolean;
+	resume_mode: QuietHoursResumeMode;
+	resume_groups: string[];
+	resume_services: boolean;
+}
+
+export interface QuietHoursStatus {
+	config: QuietHoursConfig;
+	timezone: string;
+	local_time: string;
+	in_window: boolean;
+	active_window_id?: string | null;
+	next_window_id?: string | null;
+	next_window_label?: string | null;
+	snoozed: boolean;
+	snoozed_window_id?: string | null;
+	running: boolean;
+	last_unloaded_window_id?: string | null;
+	last_unloaded_at?: number | null;
+	last_unloaded_groups: string[];
+	last_unloaded_services: string[];
+	last_resumed_window_id?: string | null;
+	last_resumed_at?: number | null;
+	last_event?: string | null;
+	last_error?: string | null;
+}
+
+
 

@@ -1527,7 +1527,7 @@ token = "gw-secret"
         let future_path = dir.join("uplink.toml");
         fs::write(
             &future_path,
-            "schema_version = 2\nlisten = \"127.0.0.1:7575\"\n\n[quiet_hours]\nenabled = true\nstart = \"02:00\"\n",
+            "schema_version = 2\nlisten = \"127.0.0.1:7575\"\n\n[future_section]\nenabled = true\nstart = \"02:00\"\n",
         )
         .unwrap();
         fs::set_permissions(&future_path, fs::Permissions::from_mode(0o600)).unwrap();
@@ -1536,7 +1536,7 @@ token = "gw-secret"
         doc3.save().unwrap();
         let saved_text = fs::read_to_string(&future_path).unwrap();
         assert!(saved_text.contains("schema_version = 2"));
-        assert!(saved_text.contains("[quiet_hours]"));
+        assert!(saved_text.contains("[future_section]"));
         assert!(saved_text.contains("start = \"02:00\""));
         assert_eq!(
             fs::metadata(&future_path).unwrap().permissions().mode() & 0o777,

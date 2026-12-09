@@ -286,6 +286,9 @@ pub struct Config {
     /// Optional unified OpenAI pass-through router (`[openai]`, e.g. `:7979`) routing `/v1/*` by
     /// served model across all active HyperFlare rank-0 endpoints.
     pub openai: OpenAiRouterConfig,
+    /// Optional default schedule for Quiet Hours / off-hours unload (`[quiet_hours]`).
+    /// Runtime edits via `/api/quiet-hours` persist to `state_dir/quiet-hours.json`.
+    pub quiet_hours: crate::quiet_hours::QuietHoursConfig,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
@@ -561,6 +564,8 @@ pub struct NotifyConfig {
     pub on_low_memory: bool,
     /// Free-memory threshold in GiB for `on_low_memory` [default: `6`].
     pub low_memory_gib: u64,
+    /// Send a low-priority alert when Quiet Hours unloads or auto-resumes workloads.
+    pub on_quiet_hours: bool,
 }
 
 impl std::fmt::Debug for NotifyConfig {
@@ -580,6 +585,7 @@ impl std::fmt::Debug for NotifyConfig {
             )
             .field("on_low_memory", &self.on_low_memory)
             .field("low_memory_gib", &self.low_memory_gib)
+            .field("on_quiet_hours", &self.on_quiet_hours)
             .finish()
     }
 }
@@ -598,6 +604,7 @@ impl Default for NotifyConfig {
             node_unreachable_after_seconds: 30,
             on_low_memory: true,
             low_memory_gib: 6,
+            on_quiet_hours: true,
         }
     }
 }
@@ -853,6 +860,7 @@ impl Default for Config {
             retention: RetentionConfig::default(),
             gateway_hooks: Vec::new(),
             openai: OpenAiRouterConfig::default(),
+            quiet_hours: crate::quiet_hours::QuietHoursConfig::default(),
         }
     }
 }
@@ -1069,7 +1077,7 @@ mod tests {
              [notify]\ntokn = \"super_secret_typo_value\"\n\
              [tls]\ncert = \"/tmp/c.pem\"\nkey = \"/tmp/k.pem\"\nfuture_opt = true\n\
              [[gateway_hook]]\nname = \"gw\"\nurl = \"http://127.0.0.1:9000/sync\"\nextra = 1\n\
-             [quiet_hours]\nenabled = true\nstart = \"02:00\"\n",
+             [future_section]\nenabled = true\nstart = \"02:00\"\n",
         )
         .unwrap();
         let fwd = Config::load_with_report(&directory).unwrap();
@@ -1078,10 +1086,10 @@ mod tests {
         assert_eq!(
             fwd.unknown_fields,
             vec![
+                "future_section",
                 "gateway_hook[0].extra",
                 "lisen",
                 "notify.tokn",
-                "quiet_hours",
                 "tls.future_opt"
             ]
         );
@@ -1089,7 +1097,7 @@ mod tests {
         assert!(fwd.warnings[0].contains("schema_version = 2"));
         assert!(fwd.warnings[1].contains("lisen"));
         assert!(fwd.warnings[1].contains("notify.tokn"));
-        assert!(fwd.warnings[1].contains("quiet_hours"));
+        assert!(fwd.warnings[1].contains("future_section"));
         for w in &fwd.warnings {
             assert!(!w.contains("super_secret_typo_value"));
         }

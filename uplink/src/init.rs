@@ -2931,7 +2931,7 @@ mod tests {
 
         // 3b. Unknown fields or newer schema_version surface as a doctor `warn` (not `fail`).
         let mut with_unknown = fs::read_to_string(cfg_dir.join("uplink.toml")).unwrap();
-        with_unknown.push_str("\n[quiet_hours]\nenabled = true\n");
+        with_unknown.push_str("\n[future_section]\nenabled = true\n");
         fs::write(cfg_dir.join("uplink.toml"), with_unknown).unwrap();
         let warn_report = collect_doctor_report(&cfg_dir, &state_dir, false);
         let cfg_check = warn_report
@@ -2940,7 +2940,7 @@ mod tests {
             .find(|c| c.name == "config")
             .unwrap();
         assert_eq!(cfg_check.status, "warn");
-        assert!(cfg_check.detail.contains("quiet_hours"));
+        assert!(cfg_check.detail.contains("future_section"));
 
         // 4. Uninstall without `--purge-config` removes state_dir while preserving config_dir;
         //    with `--purge-config`, removes config_dir too.

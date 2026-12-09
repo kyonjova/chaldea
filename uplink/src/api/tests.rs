@@ -3341,8 +3341,8 @@ fn every_registered_route_has_explicit_scope_classification() {
 
     assert_eq!(
         pairs.len(),
-        66,
-        "expected 66 protected (method, path) pairs in api::router(), got {}: {pairs:?}",
+        70,
+        "expected 70 protected (method, path) pairs in api::router(), got {}: {pairs:?}",
         pairs.len()
     );
     let (mut read_n, mut ctrl_n, mut admin_n) = (0usize, 0usize, 0usize);
@@ -3356,7 +3356,7 @@ fn every_registered_route_has_explicit_scope_classification() {
             KeyScope::Admin => admin_n += 1,
         }
     }
-    assert_eq!((read_n, ctrl_n, admin_n), (34, 17, 15));
+    assert_eq!((read_n, ctrl_n, admin_n), (35, 19, 16));
     // Unclassified routes fail closed to Admin.
     assert_eq!(
         required_scope_explicit(&Method::POST, "/api/future-unclassified"),
@@ -3538,5 +3538,206 @@ async fn self_metrics_exposes_prometheus_and_json_behind_read_auth() {
         .unwrap();
     assert_eq!(res.status(), StatusCode::BAD_REQUEST);
 
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn quiet_hours_routes_enforce_scopes_persist_snooze_and_unload_running_group() {
+    let dir = std::env::temp_dir().join(format!("chaldea-qh-api-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let mut keys = Keys::open(&dir).unwrap();
+    let read_secret = keys
+        .create_with_options("viewer", KeyScope::Read, None)
+        .unwrap();
+    let ctrl_secret = keys
+        .create_with_options("ops", KeyScope::Control, None)
+        .unwrap();
+    let admin_secret = keys
+        .create_with_options("boss", KeyScope::Admin, None)
+        .unwrap();
+
+    let flare = Flare::cli(
+        PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fake-flare")),
+        Some("sparks".into()),
+        vec![
+            (
+                "FAKE_FLARE_STATE".to_owned(),
+                dir.join("cluster").display().to_string(),
+            ),
+            ("FAKE_FLARE_PERIOD".to_owned(), "0.1".to_owned()),
+            ("FAKE_FLARE_LOAD".to_owned(), "0.2".to_owned()),
+        ],
+    );
+    let store = Arc::new(Store::new());
+    let metrics_task = tokio::spawn(crate::metrics::supervise(flare.clone(), store.clone()));
+    let state_dir = dir.join("state");
+    let app = Arc::new(App::new(
+        Config {
+            start_timeout_seconds: 20,
+            ..Config::default()
+        },
+        flare,
+        store,
+        keys,
+        Some("0.22.0".into()),
+        state_dir.clone(),
+    ));
+    let router = router(app.clone());
+
+    // 1. GET /api/quiet-hours succeeds at read scope with default disabled config.
+    let (status, body) = get_json(&router, "/api/quiet-hours", Some(&read_secret)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["config"]["enabled"], false);
+    assert_eq!(body["config"]["resume_mode"], "none");
+
+    // 2. POST /api/quiet-hours requires admin scope; control key gets 403.
+    let valid_payload = serde_json::json!({
+        "enabled": true,
+        "days": ["mon", "tue", "wed", "thu", "fri"],
+        "start_time": "02:00",
+        "end_time": "08:00",
+        "stop_services": true,
+        "purge_caches": false,
+        "drain_timeout_seconds": 30,
+        "force_after_drain": false,
+        "resume_mode": "last_running",
+        "resume_groups": [],
+        "resume_services": false
+    })
+    .to_string();
+    let (status, _) = post_json(&router, "/api/quiet-hours", &ctrl_secret, &valid_payload).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    // 3. Invalid payloads (unknown field, empty saved_groups) return 400.
+    let (status, _) = post_json(
+        &router,
+        "/api/quiet-hours",
+        &admin_secret,
+        r#"{"enabled":true,"days":["mon"],"start_time":"02:00","end_time":"08:00","bogus":1}"#,
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (status, _) = post_json(
+        &router,
+        "/api/quiet-hours",
+        &admin_secret,
+        r#"{"enabled":true,"days":["mon"],"start_time":"02:00","end_time":"08:00","resume_mode":"saved_groups","resume_groups":[]}"#,
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    // 4. Admin updates and persists schedule.
+    let (status, updated) =
+        post_json(&router, "/api/quiet-hours", &admin_secret, &valid_payload).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(updated["config"]["enabled"], true);
+    assert_eq!(updated["config"]["resume_mode"], "last_running");
+    assert!(state_dir.join("quiet-hours.json").is_file());
+
+    // 5. Snooze requires control scope (read -> 403, control -> 200) and toggles cleanly.
+    let (status, _) = post_json(&router, "/api/quiet-hours/snooze", &read_secret, "{}").await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (status, snoozed) = post_json(&router, "/api/quiet-hours/snooze", &ctrl_secret, "{}").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(snoozed["snoozed"], true);
+    let (status, cleared) = post_json(
+        &router,
+        "/api/quiet-hours/snooze",
+        &ctrl_secret,
+        r#"{"action":"clear"}"#,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(cleared["snoozed"], false);
+
+    // 6. Start a saved group (`glm53f`), then run Quiet Hours unload on demand (`run-now`).
+    let (status, _) = post_json(&router, "/api/groups/glm53f/start", &ctrl_secret, "").await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    let started_op = finished(&router, &ctrl_secret).await;
+    assert_eq!(started_op["state"], "succeeded");
+
+    let (status, _) = post_json(&router, "/api/quiet-hours/run-now", &ctrl_secret, "").await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+
+    // Wait for quiet-hours unload to finish stopping `glm53f` and record `last_unloaded_groups`.
+    let mut final_qh = Value::Null;
+    for _ in 0..100 {
+        let (_, snap) = get_json(&router, "/api/quiet-hours", Some(&read_secret)).await;
+        if snap["running"] == false && snap["last_unloaded_at"].is_u64() {
+            final_qh = snap;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert_eq!(
+        final_qh["last_unloaded_groups"],
+        serde_json::json!(["glm53f"]),
+        "quiet hours should record stopped saved group: {final_qh}"
+    );
+    assert!(final_qh["last_error"].is_null(), "{final_qh}");
+
+    // Verify `glm53f` is stopped (unloaded) AND still present in saved groups (never deleted!).
+    let (_, groups_body) = get_json(&router, "/api/groups", Some(&read_secret)).await;
+    let glm = groups_body["groups"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|g| g["name"] == "glm53f")
+        .expect("saved group must NEVER be deleted by Quiet Hours");
+    assert_eq!(glm["state"], "stopped");
+
+    // 7. Auto-resume in `last_running` mode brings `glm53f` back up cleanly.
+    crate::quiet_hours::execute_resume(app.clone(), "2026-12-09@02:00-08:00".to_owned()).await;
+    let (_, after_resume) = get_json(&router, "/api/quiet-hours", Some(&read_secret)).await;
+    assert_eq!(
+        after_resume["last_resumed_window_id"],
+        "2026-12-09@02:00-08:00"
+    );
+    assert!(after_resume["last_error"].is_null(), "{after_resume}");
+
+    let (_, groups_after) = get_json(&router, "/api/groups", Some(&read_secret)).await;
+    let glm_after = groups_after["groups"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|g| g["name"] == "glm53f")
+        .unwrap();
+    assert_eq!(glm_after["state"], "running", "{groups_after}");
+
+    // 8. Auto-resume in `saved_groups` mode skips occupied nodes without clobbering `glm53f`.
+    let saved_payload = serde_json::json!({
+        "enabled": true,
+        "days": ["mon", "tue", "wed", "thu", "fri"],
+        "start_time": "02:00",
+        "end_time": "08:00",
+        "stop_services": true,
+        "purge_caches": false,
+        "drain_timeout_seconds": 30,
+        "force_after_drain": false,
+        "resume_mode": "saved_groups",
+        "resume_groups": ["glm53f"],
+        "resume_services": false
+    })
+    .to_string();
+    let (status, _) = post_json(&router, "/api/quiet-hours", &admin_secret, &saved_payload).await;
+    assert_eq!(status, StatusCode::OK);
+    crate::quiet_hours::execute_resume(app.clone(), "2026-12-10@02:00-08:00".to_owned()).await;
+    let (_, after_skip) = get_json(&router, "/api/quiet-hours", Some(&read_secret)).await;
+    assert_eq!(
+        after_skip["last_resumed_window_id"],
+        "2026-12-10@02:00-08:00"
+    );
+    assert!(
+        after_skip["last_event"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("skipped occupied: glm53f"),
+        "expected occupied skip summary: {after_skip}"
+    );
+    assert!(after_skip["last_error"].is_null(), "{after_skip}");
+
+    metrics_task.abort();
     let _ = std::fs::remove_dir_all(&dir);
 }

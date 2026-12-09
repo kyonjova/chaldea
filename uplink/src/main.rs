@@ -26,6 +26,7 @@ mod openai;
 mod orbit;
 mod prom;
 mod prompt;
+mod quiet_hours;
 mod services;
 mod ssh;
 mod sys;
@@ -1226,6 +1227,14 @@ async fn serve(directory: PathBuf, state_dir: PathBuf, uplink: Uplink) -> Result
             "exit_watcher",
             self_metrics.clone(),
             move || control::run_exit_watcher(app_c.clone()),
+        ));
+    }
+    {
+        let app_q = app.clone();
+        supervised_tasks.push(spawn_supervised(
+            "quiet_hours",
+            self_metrics.clone(),
+            move || quiet_hours::supervise(app_q.clone()),
         ));
     }
     for warn in gateway::validate_hooks(&app.config.gateway_hooks) {

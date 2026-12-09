@@ -1,0 +1,1449 @@
+//! Scheduled Quiet Hours / Off-Hours Unload & Optional Auto-Resume.
+//!
+//! Automatically puts the Spark cluster into a low-power, free-RAM state during user-selected
+//! days and local hours (e.g. `02:00`–`08:00`) by gracefully draining and stopping running Flare
+//! groups and configured auxiliary AI services (with optional OS page-cache drop). Never deletes
+//! model weights, prepared FLARE cores, or saved group definitions on disk.
+//!
+//! At the end of the quiet window, optionally auto-resumes either the saved group(s) that were
+//! running before unload (`resume_mode = "last_running"`) or a user-chosen list of saved group(s)
+//! (`resume_mode = "saved_groups"`), skipping any group whose nodes are already occupied by a
+//! manually started model.
+
+use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+
+use crate::api::App;
+use crate::control::{self, OperationEvent, OperationState, StopDrain};
+use crate::notify;
+
+const POLL_INTERVAL: Duration = Duration::from_secs(15);
+/// Cooldown before retrying an unload deferred due to active inference or a busy cluster job.
+const DEFER_RETRY_COOLDOWN: Duration = Duration::from_secs(300);
+/// Maximum minutes after `end_time` during which an un-resumed window may still auto-resume
+/// (prevents a stale day-old state from unexpectedly starting models after a long downtime).
+const RESUME_GRACE_SECS: i64 = 60 * 60;
+const MAX_RESUME_GROUPS: usize = 16;
+const OP_WAIT_TIMEOUT: Duration = Duration::from_secs(660);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Weekday {
+    Mon,
+    Tue,
+    Wed,
+    Thu,
+    Fri,
+    Sat,
+    Sun,
+}
+
+impl Weekday {
+    pub const ALL: [Self; 7] = [
+        Self::Mon,
+        Self::Tue,
+        Self::Wed,
+        Self::Thu,
+        Self::Fri,
+        Self::Sat,
+        Self::Sun,
+    ];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Mon => "Mon",
+            Self::Tue => "Tue",
+            Self::Wed => "Wed",
+            Self::Thu => "Thu",
+            Self::Fri => "Fri",
+            Self::Sat => "Sat",
+            Self::Sun => "Sun",
+        }
+    }
+
+    pub const fn from_tm_wday(wday: i32) -> Self {
+        match wday {
+            1 => Self::Mon,
+            2 => Self::Tue,
+            3 => Self::Wed,
+            4 => Self::Thu,
+            5 => Self::Fri,
+            6 => Self::Sat,
+            _ => Self::Sun,
+        }
+    }
+
+    pub const fn prev(self) -> Self {
+        match self {
+            Self::Mon => Self::Sun,
+            Self::Tue => Self::Mon,
+            Self::Wed => Self::Tue,
+            Self::Thu => Self::Wed,
+            Self::Fri => Self::Thu,
+            Self::Sat => Self::Fri,
+            Self::Sun => Self::Sat,
+        }
+    }
+
+    pub const fn next(self) -> Self {
+        match self {
+            Self::Mon => Self::Tue,
+            Self::Tue => Self::Wed,
+            Self::Wed => Self::Thu,
+            Self::Thu => Self::Fri,
+            Self::Fri => Self::Sat,
+            Self::Sat => Self::Sun,
+            Self::Sun => Self::Mon,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ResumeMode {
+    /// Unload-only: keep models and services stopped after Quiet Hours end.
+    #[default]
+    None,
+    /// Re-start whatever saved Flare group(s) (and optionally services) were running before unload.
+    LastRunning,
+    /// Start an explicit user-selected list of saved group(s) (`resume_groups`) at window end.
+    SavedGroups,
+}
+
+impl ResumeMode {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::LastRunning => "last_running",
+            Self::SavedGroups => "saved_groups",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct QuietHoursConfig {
+    pub enabled: bool,
+    pub days: Vec<Weekday>,
+    /// Local 24-hour `HH:MM` start time (e.g. `"02:00"` or `"23:00"`).
+    pub start_time: String,
+    /// Local 24-hour `HH:MM` end time (e.g. `"08:00"` or `"07:00"`).
+    pub end_time: String,
+    /// Also stop configured ComfyUI and auxiliary GPU services when unloading.
+    pub stop_services: bool,
+    /// Run `[uplink].pre_start` page-cache drop helper after unloading.
+    pub purge_caches: bool,
+    /// Graceful inference drain timeout before stopping a busy group (`1..=3600` seconds).
+    pub drain_timeout_seconds: u64,
+    /// Whether to force-stop a group if requests are still active after `drain_timeout_seconds`.
+    pub force_after_drain: bool,
+    /// What to do when the quiet window ends (`none`, `last_running`, or `saved_groups`).
+    pub resume_mode: ResumeMode,
+    /// Saved group names to start at `end_time` when `resume_mode == "saved_groups"`.
+    pub resume_groups: Vec<String>,
+    /// Also re-start services stopped during quiet hours when auto-resuming.
+    pub resume_services: bool,
+}
+
+impl Default for QuietHoursConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            days: Weekday::ALL.to_vec(),
+            start_time: "02:00".to_owned(),
+            end_time: "08:00".to_owned(),
+            stop_services: true,
+            purge_caches: false,
+            drain_timeout_seconds: 120,
+            force_after_drain: false,
+            resume_mode: ResumeMode::None,
+            resume_groups: Vec::new(),
+            resume_services: false,
+        }
+    }
+}
+
+/// Parse strict 24-hour `HH:MM` into minutes since midnight (`0..1440`).
+pub fn parse_hhmm(raw: &str) -> Result<u32, String> {
+    let s = raw.trim();
+    let bytes = s.as_bytes();
+    if bytes.len() != 5 || bytes[2] != b':' {
+        return Err(format!("invalid time '{s}' (expected 24-hour HH:MM)"));
+    }
+    let h: u32 = s[0..2]
+        .parse()
+        .map_err(|_| format!("invalid hour in '{s}' (expected 00..=23)"))?;
+    let m: u32 = s[3..5]
+        .parse()
+        .map_err(|_| format!("invalid minute in '{s}' (expected 00..=59)"))?;
+    if h > 23 || m > 59 {
+        return Err(format!("time '{s}' out of range (expected 00:00..=23:59)"));
+    }
+    Ok(h * 60 + m)
+}
+
+fn is_safe_group_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 64
+        && !name.starts_with('-')
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+}
+
+impl QuietHoursConfig {
+    /// Normalize and validate all schedule parameters.
+    pub fn normalize_and_validate(mut self) -> Result<Self, String> {
+        let start_min = parse_hhmm(&self.start_time)?;
+        let end_min = parse_hhmm(&self.end_time)?;
+        self.start_time = format!("{:02}:{:02}", start_min / 60, start_min % 60);
+        self.end_time = format!("{:02}:{:02}", end_min / 60, end_min % 60);
+        if start_min == end_min {
+            return Err("start_time and end_time cannot be identical".to_owned());
+        }
+        if !(1..=3600).contains(&self.drain_timeout_seconds) {
+            return Err("drain_timeout_seconds must be between 1 and 3600".to_owned());
+        }
+
+        let unique_days: BTreeSet<Weekday> = self.days.into_iter().collect();
+        self.days = unique_days.into_iter().collect();
+        if self.enabled && self.days.is_empty() {
+            return Err("select at least one day of the week when Quiet Hours are enabled".into());
+        }
+
+        let mut dedup_groups = Vec::new();
+        for raw in self.resume_groups {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if !is_safe_group_name(trimmed) {
+                return Err(format!("invalid group name '{trimmed}' in resume_groups"));
+            }
+            if !dedup_groups.iter().any(|g: &String| g == trimmed) {
+                dedup_groups.push(trimmed.to_owned());
+            }
+        }
+        if dedup_groups.len() > MAX_RESUME_GROUPS {
+            return Err(format!(
+                "resume_groups cannot exceed {MAX_RESUME_GROUPS} entries"
+            ));
+        }
+        if self.enabled && self.resume_mode == ResumeMode::SavedGroups && dedup_groups.is_empty() {
+            return Err(
+                "select at least one saved group when resume_mode is 'saved_groups'".to_owned(),
+            );
+        }
+        self.resume_groups = dedup_groups;
+        Ok(self)
+    }
+}
+
+/// Host local wall-clock snapshot (pure value type for deterministic testing).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LocalClock {
+    pub year: i32,
+    pub month: u32,
+    pub day: u32,
+    pub weekday: Weekday,
+    pub hour: u32,
+    pub minute: u32,
+    pub unix_secs: i64,
+    pub utc_offset_secs: i64,
+    pub tz_name: String,
+}
+
+impl LocalClock {
+    pub fn minutes_since_midnight(&self) -> u32 {
+        self.hour * 60 + self.minute
+    }
+
+    pub fn formatted_local(&self) -> String {
+        format!(
+            "{:04}-{:02}-{:02} {:02}:{:02} {}",
+            self.year, self.month, self.day, self.hour, self.minute, self.tz_name
+        )
+    }
+}
+
+/// Read the host's current local wall clock via POSIX `localtime_r`.
+pub fn local_clock_now() -> LocalClock {
+    let unix_secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs() as i64);
+    let t = unix_secs as libc::time_t;
+    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+    unsafe {
+        libc::localtime_r(&t, &mut tm);
+    }
+    let tz_name = if tm.tm_zone.is_null() {
+        format_utc_offset(tm.tm_gmtoff)
+    } else {
+        unsafe { std::ffi::CStr::from_ptr(tm.tm_zone) }
+            .to_str()
+            .ok()
+            .filter(|s| !s.is_empty())
+            .map_or_else(|| format_utc_offset(tm.tm_gmtoff), str::to_owned)
+    };
+    LocalClock {
+        year: tm.tm_year + 1900,
+        month: (tm.tm_mon + 1).clamp(1, 12) as u32,
+        day: tm.tm_mday.clamp(1, 31) as u32,
+        weekday: Weekday::from_tm_wday(tm.tm_wday),
+        hour: tm.tm_hour.clamp(0, 23) as u32,
+        minute: tm.tm_min.clamp(0, 59) as u32,
+        unix_secs,
+        utc_offset_secs: tm.tm_gmtoff,
+        tz_name,
+    }
+}
+
+fn format_utc_offset(offset_secs: i64) -> String {
+    let sign = if offset_secs >= 0 { '+' } else { '-' };
+    let abs = offset_secs.unsigned_abs();
+    let h = abs / 3600;
+    let m = (abs % 3600) / 60;
+    format!("UTC{sign}{h:02}:{m:02}")
+}
+
+fn is_leap_year(year: i32) -> bool {
+    (year % 4 == 0 && year % 100 != 0) || year % 400 == 0
+}
+
+fn days_in_month(year: i32, month: u32) -> u32 {
+    match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => {
+            if is_leap_year(year) {
+                29
+            } else {
+                28
+            }
+        }
+        _ => 30,
+    }
+}
+
+fn prev_calendar_date(year: i32, month: u32, day: u32) -> (i32, u32, u32) {
+    if day > 1 {
+        (year, month, day - 1)
+    } else if month > 1 {
+        let pm = month - 1;
+        (year, pm, days_in_month(year, pm))
+    } else {
+        (year - 1, 12, 31)
+    }
+}
+
+fn next_calendar_date(year: i32, month: u32, day: u32) -> (i32, u32, u32) {
+    let dim = days_in_month(year, month);
+    if day < dim {
+        (year, month, day + 1)
+    } else if month < 12 {
+        (year, month + 1, 1)
+    } else {
+        (year + 1, 1, 1)
+    }
+}
+
+fn window_id_for(year: i32, month: u32, day: u32, start_time: &str, end_time: &str) -> String {
+    format!("{year:04}-{month:02}-{day:02}@{start_time}-{end_time}")
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WindowEval {
+    pub in_window: bool,
+    pub active_window_id: Option<String>,
+    /// Approximate Unix seconds when the currently active window ends.
+    pub active_window_end_unix_secs: Option<i64>,
+    pub next_window_id: Option<String>,
+    pub next_window_label: Option<String>,
+}
+
+/// Evaluate whether `now` falls inside `cfg`'s quiet window, plus the active and next window IDs.
+pub fn evaluate_window(cfg: &QuietHoursConfig, now: &LocalClock) -> WindowEval {
+    let (Ok(start_min), Ok(end_min)) = (parse_hhmm(&cfg.start_time), parse_hhmm(&cfg.end_time))
+    else {
+        return WindowEval {
+            in_window: false,
+            active_window_id: None,
+            active_window_end_unix_secs: None,
+            next_window_id: None,
+            next_window_label: None,
+        };
+    };
+    if !cfg.enabled || cfg.days.is_empty() || start_min == end_min {
+        return WindowEval {
+            in_window: false,
+            active_window_id: None,
+            active_window_end_unix_secs: None,
+            next_window_id: None,
+            next_window_label: None,
+        };
+    }
+
+    let now_min = now.minutes_since_midnight();
+    let (in_window, active_window_id, active_window_end_unix_secs) = if start_min < end_min {
+        if cfg.days.contains(&now.weekday) && now_min >= start_min && now_min < end_min {
+            let wid = window_id_for(now.year, now.month, now.day, &cfg.start_time, &cfg.end_time);
+            let rem_mins = i64::from(end_min - now_min);
+            (true, Some(wid), Some(now.unix_secs + rem_mins * 60))
+        } else {
+            (false, None, None)
+        }
+    } else {
+        // Overnight window (e.g. 23:00 -> 07:00)
+        if now_min >= start_min && cfg.days.contains(&now.weekday) {
+            let wid = window_id_for(now.year, now.month, now.day, &cfg.start_time, &cfg.end_time);
+            let rem_mins = i64::from((1440 - now_min) + end_min);
+            (true, Some(wid), Some(now.unix_secs + rem_mins * 60))
+        } else if now_min < end_min && cfg.days.contains(&now.weekday.prev()) {
+            let (py, pm, pd) = prev_calendar_date(now.year, now.month, now.day);
+            let wid = window_id_for(py, pm, pd, &cfg.start_time, &cfg.end_time);
+            let rem_mins = i64::from(end_min - now_min);
+            (true, Some(wid), Some(now.unix_secs + rem_mins * 60))
+        } else {
+            (false, None, None)
+        }
+    };
+
+    // Find next upcoming window start (scanning today..today+7).
+    let mut cy = now.year;
+    let mut cm = now.month;
+    let mut cd = now.day;
+    let mut cwd = now.weekday;
+    let mut next_window_id = None;
+    let mut next_window_label = None;
+    for offset in 0..=7u32 {
+        let candidate_ok = cfg.days.contains(&cwd) && (offset > 0 || now_min < start_min);
+        if candidate_ok {
+            let wid = window_id_for(cy, cm, cd, &cfg.start_time, &cfg.end_time);
+            let day_word = match offset {
+                0 => "Today".to_owned(),
+                1 => "Tomorrow".to_owned(),
+                _ => cwd.label().to_owned(),
+            };
+            next_window_id = Some(wid);
+            next_window_label = Some(format!(
+                "{day_word} {}–{} ({})",
+                cfg.start_time, cfg.end_time, now.tz_name
+            ));
+            break;
+        }
+        let (ny, nm, nd) = next_calendar_date(cy, cm, cd);
+        cy = ny;
+        cm = nm;
+        cd = nd;
+        cwd = cwd.next();
+    }
+
+    WindowEval {
+        in_window,
+        active_window_id,
+        active_window_end_unix_secs,
+        next_window_id,
+        next_window_label,
+    }
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct QuietHoursPersisted {
+    pub config: QuietHoursConfig,
+    pub snoozed_window_id: Option<String>,
+    pub last_unloaded_window_id: Option<String>,
+    pub last_unloaded_at: Option<u64>,
+    pub last_unloaded_groups: Vec<String>,
+    pub last_unloaded_services: Vec<String>,
+    pub last_window_end_unix_secs: Option<i64>,
+    /// Accumulates saved groups/services stopped in a partial pass that later deferred on another workload.
+    pub pending_window_id: Option<String>,
+    pub pending_unloaded_groups: Vec<String>,
+    pub pending_unloaded_services: Vec<String>,
+    pub last_resumed_window_id: Option<String>,
+    pub last_resumed_at: Option<u64>,
+    pub last_event: Option<String>,
+    pub last_error: Option<String>,
+}
+
+fn now_millis() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as u64)
+}
+
+fn persist_file(path: &Path, state: &QuietHoursPersisted) {
+    let Some(parent) = path.parent() else {
+        return;
+    };
+    if let Err(err) = std::fs::create_dir_all(parent) {
+        if tracing::dispatcher::has_been_set() {
+            tracing::warn!(path = %parent.display(), error = %err, "failed to create state dir for quiet-hours.json");
+        }
+        return;
+    }
+    let Ok(bytes) = serde_json::to_vec_pretty(state) else {
+        return;
+    };
+    let tmp = path.with_extension(format!("json.tmp.{}", std::process::id()));
+    if let Err(err) = std::fs::write(&tmp, &bytes) {
+        if tracing::dispatcher::has_been_set() {
+            tracing::warn!(path = %tmp.display(), error = %err, "failed to write quiet-hours temp file");
+        }
+        return;
+    }
+    if let Err(err) = std::fs::rename(&tmp, path)
+        && tracing::dispatcher::has_been_set()
+    {
+        tracing::warn!(path = %path.display(), error = %err, "failed to persist quiet-hours.json");
+    }
+}
+
+/// Shared runtime state and persistence manager for Scheduled Quiet Hours.
+pub struct QuietHoursManager {
+    state: Mutex<QuietHoursPersisted>,
+    persist_path: PathBuf,
+    run_lock: Arc<tokio::sync::Mutex<()>>,
+    running_now: Arc<AtomicBool>,
+    last_defer_at: Mutex<Option<Instant>>,
+}
+
+impl QuietHoursManager {
+    pub fn open(defaults: &QuietHoursConfig, state_dir: &Path) -> Self {
+        let persist_path = state_dir.join("quiet-hours.json");
+        let persisted = match std::fs::read_to_string(&persist_path) {
+            Ok(text) => match serde_json::from_str::<QuietHoursPersisted>(&text) {
+                Ok(mut p) => match p.config.clone().normalize_and_validate() {
+                    Ok(clean) => {
+                        p.config = clean;
+                        p
+                    }
+                    Err(err) => {
+                        if tracing::dispatcher::has_been_set() {
+                            tracing::warn!(
+                                path = %persist_path.display(),
+                                error = %err,
+                                "persisted quiet-hours.json had invalid config; falling back to defaults"
+                            );
+                        }
+                        QuietHoursPersisted {
+                            config: defaults.clone(),
+                            ..QuietHoursPersisted::default()
+                        }
+                    }
+                },
+                Err(err) => {
+                    if tracing::dispatcher::has_been_set() {
+                        tracing::warn!(
+                            path = %persist_path.display(),
+                            error = %err,
+                            "could not parse quiet-hours.json; falling back to defaults"
+                        );
+                    }
+                    QuietHoursPersisted {
+                        config: defaults.clone(),
+                        ..QuietHoursPersisted::default()
+                    }
+                }
+            },
+            Err(_) => QuietHoursPersisted {
+                config: defaults
+                    .clone()
+                    .normalize_and_validate()
+                    .unwrap_or_default(),
+                ..QuietHoursPersisted::default()
+            },
+        };
+        Self {
+            state: Mutex::new(persisted),
+            persist_path,
+            run_lock: Arc::new(tokio::sync::Mutex::new(())),
+            running_now: Arc::new(AtomicBool::new(false)),
+            last_defer_at: Mutex::new(None),
+        }
+    }
+
+    pub fn snapshot(&self) -> Value {
+        let now = local_clock_now();
+        self.snapshot_at(&now)
+    }
+
+    pub fn snapshot_at(&self, now: &LocalClock) -> Value {
+        let s = self.state.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let eval = evaluate_window(&s.config, now);
+        let target_window = eval
+            .active_window_id
+            .as_deref()
+            .or(eval.next_window_id.as_deref());
+        let snoozed = target_window.is_some_and(|w| s.snoozed_window_id.as_deref() == Some(w));
+        json!({
+            "config": s.config,
+            "timezone": now.tz_name,
+            "local_time": now.formatted_local(),
+            "in_window": eval.in_window,
+            "active_window_id": eval.active_window_id,
+            "next_window_id": eval.next_window_id,
+            "next_window_label": eval.next_window_label,
+            "snoozed": snoozed,
+            "snoozed_window_id": s.snoozed_window_id,
+            "running": self.running_now.load(Ordering::Relaxed),
+            "last_unloaded_window_id": s.last_unloaded_window_id,
+            "last_unloaded_at": s.last_unloaded_at,
+            "last_unloaded_groups": s.last_unloaded_groups,
+            "last_unloaded_services": s.last_unloaded_services,
+            "last_resumed_window_id": s.last_resumed_window_id,
+            "last_resumed_at": s.last_resumed_at,
+            "last_event": s.last_event,
+            "last_error": s.last_error,
+        })
+    }
+
+    pub fn update_config(&self, cfg: QuietHoursConfig) -> Result<QuietHoursConfig, String> {
+        let clean = cfg.normalize_and_validate()?;
+        let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let schedule_changed = s.config.start_time != clean.start_time
+            || s.config.end_time != clean.end_time
+            || s.config.days != clean.days
+            || !clean.enabled;
+        s.config = clean.clone();
+        if schedule_changed {
+            s.snoozed_window_id = None;
+            s.pending_window_id = None;
+            s.pending_unloaded_groups.clear();
+            s.pending_unloaded_services.clear();
+            s.last_window_end_unix_secs = None;
+        }
+        persist_file(&self.persist_path, &s);
+        *self.last_defer_at.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        Ok(clean)
+    }
+
+    /// Skip the current (if active) or next upcoming quiet window, or clear an existing snooze.
+    pub fn set_snooze(&self, skip: bool) -> Result<Option<String>, String> {
+        let now = local_clock_now();
+        self.set_snooze_at(skip, &now)
+    }
+
+    pub fn set_snooze_at(&self, skip: bool, now: &LocalClock) -> Result<Option<String>, String> {
+        let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if !skip {
+            s.snoozed_window_id = None;
+            s.last_event = Some("snooze cleared".to_owned());
+            persist_file(&self.persist_path, &s);
+            return Ok(None);
+        }
+        if !s.config.enabled {
+            return Err("Quiet Hours are disabled".to_owned());
+        }
+        let eval = evaluate_window(&s.config, now);
+        let target = eval
+            .active_window_id
+            .or(eval.next_window_id)
+            .ok_or_else(|| "no upcoming Quiet Hours window configured".to_owned())?;
+        s.snoozed_window_id = Some(target.clone());
+        s.last_event = Some(format!("snoozed window {target}"));
+        persist_file(&self.persist_path, &s);
+        Ok(Some(target))
+    }
+
+    fn current_state(&self) -> QuietHoursPersisted {
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    fn mutate_and_persist(&self, f: impl FnOnce(&mut QuietHoursPersisted)) {
+        let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        f(&mut s);
+        persist_file(&self.persist_path, &s);
+    }
+
+    fn defer_ready(&self) -> bool {
+        let guard = self.last_defer_at.lock().unwrap_or_else(|e| e.into_inner());
+        guard.is_none_or(|t| t.elapsed() >= DEFER_RETRY_COOLDOWN)
+    }
+
+    fn mark_deferred(&self, reason: &str) {
+        *self.last_defer_at.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
+        self.mutate_and_persist(|s| {
+            s.last_event = Some(format!("deferred: {reason}"));
+        });
+    }
+}
+
+fn cluster_busy_reason(app: &App) -> Option<&'static str> {
+    if app.control.running().is_some() {
+        return Some("control operation running");
+    }
+    if app
+        .bench
+        .snapshot()
+        .0
+        .is_some_and(|b| b.state == crate::bench::BenchmarkState::Running)
+    {
+        return Some("benchmark running");
+    }
+    if app.maint.snapshot().is_some_and(|m| m.state.is_active()) {
+        return Some("fleet maintenance active");
+    }
+    if app
+        .catalog
+        .download_snapshot()
+        .0
+        .is_some_and(|d| d.state == crate::catalog::DownloadState::Running)
+    {
+        return Some("download running");
+    }
+    None
+}
+
+async fn wait_for_operation(app: &Arc<App>, op_id: u64) -> Option<control::Operation> {
+    let mut rx = app.control.subscribe();
+    if let Some(snap) = app.control.snapshot()
+        && snap.id == op_id
+        && snap.state != OperationState::Running
+    {
+        return Some(snap);
+    }
+    let deadline = Instant::now() + OP_WAIT_TIMEOUT;
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return app.control.snapshot().filter(|o| o.id == op_id);
+        }
+        match tokio::time::timeout(remaining.min(Duration::from_secs(2)), rx.recv()).await {
+            Ok(Ok(OperationEvent::State(op)))
+                if op.id == op_id && op.state != OperationState::Running =>
+            {
+                return Some(*op);
+            }
+            Ok(Ok(_)) => {}
+            Ok(Err(_)) | Err(_) => {
+                if let Some(snap) = app.control.snapshot()
+                    && snap.id == op_id
+                    && snap.state != OperationState::Running
+                {
+                    return Some(snap);
+                }
+            }
+        }
+    }
+}
+
+/// Snapshot running saved Flare groups and running controllable services right before unload.
+async fn snapshot_running_workloads(
+    app: &Arc<App>,
+    include_services: bool,
+) -> Result<(Vec<String>, Vec<String>, bool), String> {
+    app.invalidate().await;
+    let ls = app.ls().await.map_err(|e| e.0)?;
+    let saved_names: BTreeSet<&str> = ls.saved.iter().map(|s| s.name.as_str()).collect();
+    let mut running_groups: Vec<String> = ls
+        .nodes
+        .iter()
+        .flat_map(|n| &n.groups)
+        .filter(|g| g.running && saved_names.contains(g.name.as_str()))
+        .map(|g| g.name.clone())
+        .collect();
+    // Also detect any running non-saved launch groups so unload stops them too (never saved in resume list).
+    let mut all_running_groups: Vec<String> = ls
+        .nodes
+        .iter()
+        .flat_map(|n| &n.groups)
+        .filter(|g| g.running)
+        .map(|g| g.name.clone())
+        .collect();
+    running_groups.sort();
+    running_groups.dedup();
+    all_running_groups.sort();
+    all_running_groups.dedup();
+
+    let mut running_services = Vec::new();
+    let mut comfy_running = false;
+    if include_services {
+        if app.config.comfy.is_some() && app.store.comfy().is_some_and(|c| c.state != "stopped") {
+            comfy_running = true;
+            running_services.push("comfy".to_owned());
+        }
+        for svc in app.services.all_statuses() {
+            if svc.state != "stopped"
+                && svc.driver != "monitor"
+                && !(svc.id == "comfy" && comfy_running)
+            {
+                running_services.push(svc.id);
+            }
+        }
+    }
+    running_services.sort();
+    running_services.dedup();
+
+    let any_active = !all_running_groups.is_empty() || !running_services.is_empty();
+    Ok((running_groups, running_services, any_active))
+}
+
+/// Execute a quiet-hours unload pass while holding `run_lock` (either scheduled or manual `run-now`).
+async fn execute_unload_locked(
+    app: Arc<App>,
+    _guard: tokio::sync::OwnedMutexGuard<()>,
+    _reset: ResetBoolOnDrop,
+    window_id: Option<String>,
+    window_end_unix_secs: Option<i64>,
+    key: &str,
+) {
+    if let Some(reason) = cluster_busy_reason(&app) {
+        if window_id.is_some() {
+            app.quiet_hours.mark_deferred(reason);
+        }
+        tracing::info!(reason, "quiet hours unload deferred");
+        return;
+    }
+
+    let cfg = app.quiet_hours.current_state().config;
+    let (running_saved_groups, running_services, any_active) =
+        match snapshot_running_workloads(&app, cfg.stop_services).await {
+            Ok(v) => v,
+            Err(err) => {
+                app.quiet_hours.mutate_and_persist(|s| {
+                    s.last_error = Some(err.clone());
+                    s.last_event = Some(format!("unload probe failed: {err}"));
+                });
+                tracing::warn!(error = %err, "quiet hours unload probe failed");
+                return;
+            }
+        };
+
+    if !any_active {
+        // Still record the window so `resume_mode = saved_groups` can wake cleanly at `end_time`,
+        // while `last_running` records empty lists and does nothing on wake.
+        if let Some(wid) = window_id {
+            app.quiet_hours.mutate_and_persist(|s| {
+                s.last_unloaded_window_id = Some(wid);
+                s.last_unloaded_at = Some(now_millis());
+                s.last_unloaded_groups = Vec::new();
+                s.last_unloaded_services = Vec::new();
+                s.last_window_end_unix_secs = window_end_unix_secs;
+                s.last_event = Some("cluster already idle".to_owned());
+                s.last_error = None;
+            });
+        } else {
+            app.quiet_hours.mutate_and_persist(|s| {
+                s.last_event = Some("run-now: cluster already idle".to_owned());
+                s.last_error = None;
+            });
+        }
+        return;
+    }
+
+    let opts = StopDrain {
+        force: cfg.force_after_drain,
+        drain: true,
+        drain_timeout_seconds: Some(cfg.drain_timeout_seconds),
+    };
+
+    let mut errors: Vec<String> = Vec::new();
+    let mut deferred_busy = false;
+    let mut stopped_services: Vec<String> = Vec::new();
+    let mut stopped_saved_groups: Vec<String> = Vec::new();
+    let mut stopped_total_groups: usize = 0;
+
+    // 1. Stop auxiliary GPU services (and legacy ComfyUI) first when `stop_services` is enabled.
+    if cfg.stop_services {
+        for svc_id in &running_services {
+            let res = if svc_id == "comfy" && app.config.comfy.is_some() {
+                control::comfy_stop(&app, key, cfg.force_after_drain).await
+            } else {
+                control::service_stop(&app, svc_id, key, cfg.force_after_drain).await
+            };
+            match res {
+                Ok(op) => {
+                    if let Some(done) = wait_for_operation(&app, op.id).await {
+                        if done.state == OperationState::Succeeded {
+                            stopped_services.push(svc_id.clone());
+                        } else {
+                            errors.push(format!(
+                                "service {svc_id}: {}",
+                                done.error.unwrap_or_else(|| done.state.to_string())
+                            ));
+                        }
+                    }
+                }
+                Err(
+                    control::Refusal::Busy(_)
+                    | control::Refusal::Active { .. }
+                    | control::Refusal::ComfyBusy { .. }
+                    | control::Refusal::ServiceBusy { .. },
+                ) => {
+                    deferred_busy = true;
+                }
+                Err(control::Refusal::State(_) | control::Refusal::NotConfigured(_)) => {}
+                Err(err) => errors.push(format!("service {svc_id}: {err:?}")),
+            }
+        }
+    }
+
+    // 2. Stop all running Flare groups (saved and ad-hoc) via `control::stop` with graceful drain.
+    let saved_set: BTreeSet<&str> = running_saved_groups.iter().map(String::as_str).collect();
+    let ls = app.ls().await.ok();
+    let mut to_stop: Vec<String> = ls
+        .map(|l| {
+            l.nodes
+                .iter()
+                .flat_map(|n| &n.groups)
+                .filter(|g| g.running)
+                .map(|g| g.name.clone())
+                .collect()
+        })
+        .unwrap_or_else(|| running_saved_groups.clone());
+    to_stop.sort();
+    to_stop.dedup();
+    for g in to_stop {
+        match control::stop(&app, &g, key, opts).await {
+            Ok(op) => {
+                if let Some(done) = wait_for_operation(&app, op.id).await {
+                    if done.state == OperationState::Succeeded {
+                        stopped_total_groups += 1;
+                        if saved_set.contains(g.as_str()) {
+                            stopped_saved_groups.push(g);
+                        }
+                    } else {
+                        let msg = done.error.unwrap_or_else(|| done.state.to_string());
+                        if msg.contains("timed out")
+                            || msg.contains("still has")
+                            || msg.contains("active")
+                        {
+                            deferred_busy = true;
+                        } else {
+                            errors.push(format!("stop {g}: {msg}"));
+                        }
+                    }
+                }
+            }
+            Err(control::Refusal::Active { .. } | control::Refusal::Busy(_)) => {
+                deferred_busy = true;
+            }
+            Err(control::Refusal::State(_)) => {}
+            Err(err) => errors.push(format!("stop {g}: {err:?}")),
+        }
+    }
+
+    if deferred_busy && errors.is_empty() {
+        if let Some(wid) = window_id {
+            app.quiet_hours.mutate_and_persist(|s| {
+                if s.pending_window_id.as_deref() != Some(wid.as_str()) {
+                    s.pending_window_id = Some(wid);
+                    s.pending_unloaded_groups.clear();
+                    s.pending_unloaded_services.clear();
+                }
+                for g in &stopped_saved_groups {
+                    if !s.pending_unloaded_groups.contains(g) {
+                        s.pending_unloaded_groups.push(g.clone());
+                    }
+                }
+                for svc in &stopped_services {
+                    if !s.pending_unloaded_services.contains(svc) {
+                        s.pending_unloaded_services.push(svc.clone());
+                    }
+                }
+            });
+            app.quiet_hours
+                .mark_deferred("active inference in progress");
+        } else {
+            app.quiet_hours.mutate_and_persist(|s| {
+                s.last_event = Some("run-now deferred: active inference in progress".to_owned());
+            });
+        }
+        tracing::info!("quiet hours unload deferred due to active inference");
+        return;
+    }
+
+    // 3. Optional OS page-cache drop (`pre_start`) once workloads are stopped.
+    if cfg.purge_caches && !app.config.pre_start.is_empty() && errors.is_empty() {
+        match control::purge_cluster(&app, key).await {
+            Ok(op) => {
+                if let Some(done) = wait_for_operation(&app, op.id).await
+                    && done.state != OperationState::Succeeded
+                {
+                    errors.push(format!(
+                        "purge_caches: {}",
+                        done.error.unwrap_or_else(|| done.state.to_string())
+                    ));
+                }
+            }
+            Err(err) => errors.push(format!("purge_caches: {err:?}")),
+        }
+    }
+
+    // Merge any workloads already stopped in an earlier deferred pass of the same window.
+    let (final_saved_groups, final_services) = {
+        let s = app.quiet_hours.current_state();
+        let mut groups = if window_id.is_some() && s.pending_window_id == window_id {
+            s.pending_unloaded_groups
+        } else {
+            Vec::new()
+        };
+        for g in stopped_saved_groups {
+            if !groups.contains(&g) {
+                groups.push(g);
+            }
+        }
+        let mut services = if window_id.is_some() && s.pending_window_id == window_id {
+            s.pending_unloaded_services
+        } else {
+            Vec::new()
+        };
+        for svc in stopped_services {
+            if !services.contains(&svc) {
+                services.push(svc);
+            }
+        }
+        (groups, services)
+    };
+    let reported_groups_count = stopped_total_groups.max(final_saved_groups.len());
+
+    let summary = if errors.is_empty() {
+        format!(
+            "unloaded {} group(s), {} service(s){}",
+            reported_groups_count,
+            final_services.len(),
+            if cfg.purge_caches && !app.config.pre_start.is_empty() {
+                " + dropped caches"
+            } else {
+                ""
+            }
+        )
+    } else {
+        format!("unload finished with errors: {}", errors.join("; "))
+    };
+
+    let err_opt = (!errors.is_empty()).then(|| errors.join("; "));
+    app.quiet_hours.mutate_and_persist(|s| {
+        if let Some(wid) = window_id.clone() {
+            s.last_unloaded_window_id = Some(wid);
+            s.last_window_end_unix_secs = window_end_unix_secs;
+        }
+        s.pending_window_id = None;
+        s.pending_unloaded_groups.clear();
+        s.pending_unloaded_services.clear();
+        s.last_unloaded_at = Some(now_millis());
+        s.last_unloaded_groups = final_saved_groups.clone();
+        s.last_unloaded_services = final_services.clone();
+        s.last_event = Some(summary.clone());
+        s.last_error = err_opt.clone();
+    });
+
+    tracing::info!(
+        groups = ?final_saved_groups,
+        services = ?final_services,
+        purge_caches = cfg.purge_caches,
+        error = err_opt.as_deref().unwrap_or(""),
+        "quiet hours unload completed"
+    );
+
+    app.record_audit(
+        "schedule",
+        json!({
+            "event": "quiet_hours_unload",
+            "key": key,
+            "window_id": window_id,
+            "groups": final_saved_groups,
+            "services": final_services,
+            "purge_caches": cfg.purge_caches,
+            "error": err_opt,
+        }),
+    )
+    .await;
+
+    if app.config.notify.on_quiet_hours {
+        let title = "Chaldea: Quiet Hours unload";
+        let _ = notify::send(&app.config.notify, title, "low", "crescent_moon", &summary).await;
+    }
+}
+
+/// Execute automated wake / resume when a previously unloaded quiet window ends.
+pub(crate) async fn execute_resume(app: Arc<App>, window_id: String) {
+    let _guard = match app.quiet_hours.run_lock.clone().try_lock_owned() {
+        Ok(g) => g,
+        Err(_) => return,
+    };
+    app.quiet_hours.running_now.store(true, Ordering::Relaxed);
+    let _reset = ResetBoolOnDrop(app.quiet_hours.running_now.clone());
+
+    if let Some(reason) = cluster_busy_reason(&app) {
+        app.quiet_hours.mark_deferred(reason);
+        tracing::info!(reason, "quiet hours auto-resume deferred");
+        return;
+    }
+
+    let snap = app.quiet_hours.current_state();
+    let cfg = &snap.config;
+    let target_groups: Vec<String> = match cfg.resume_mode {
+        ResumeMode::None => Vec::new(),
+        ResumeMode::LastRunning => snap.last_unloaded_groups.clone(),
+        ResumeMode::SavedGroups => cfg.resume_groups.clone(),
+    };
+    let target_services: Vec<String> = if cfg.resume_services {
+        snap.last_unloaded_services.clone()
+    } else {
+        Vec::new()
+    };
+
+    let mut started_groups = Vec::new();
+    let mut skipped_groups = Vec::new();
+    let mut started_services = Vec::new();
+    let mut errors = Vec::new();
+
+    for group in &target_groups {
+        app.invalidate().await;
+        match control::start(&app, group, "quiet-hours").await {
+            Ok(op) => {
+                if let Some(done) = wait_for_operation(&app, op.id).await {
+                    if done.state == OperationState::Succeeded {
+                        started_groups.push(group.clone());
+                    } else {
+                        errors.push(format!(
+                            "start {group}: {}",
+                            done.error.unwrap_or_else(|| done.state.to_string())
+                        ));
+                    }
+                }
+            }
+            // Never clobber an already-running or manually-started model holding the nodes!
+            Err(control::Refusal::Held { .. } | control::Refusal::State(_)) => {
+                skipped_groups.push(group.clone());
+            }
+            Err(control::Refusal::Unknown(_)) => {
+                errors.push(format!("saved group '{group}' no longer exists"));
+            }
+            Err(err) => errors.push(format!("start {group}: {err:?}")),
+        }
+    }
+
+    for svc_id in &target_services {
+        let res = if svc_id == "comfy" && app.config.comfy.is_some() {
+            control::comfy_start(&app, "quiet-hours").await
+        } else {
+            control::service_start(&app, svc_id, "quiet-hours").await
+        };
+        match res {
+            Ok(op) => {
+                if let Some(done) = wait_for_operation(&app, op.id).await {
+                    if done.state == OperationState::Succeeded {
+                        started_services.push(svc_id.clone());
+                    } else {
+                        errors.push(format!(
+                            "start service {svc_id}: {}",
+                            done.error.unwrap_or_else(|| done.state.to_string())
+                        ));
+                    }
+                }
+            }
+            Err(control::Refusal::State(_)) => {}
+            Err(err) => errors.push(format!("start service {svc_id}: {err:?}")),
+        }
+    }
+
+    let summary = if errors.is_empty() {
+        format!(
+            "resumed {} group(s), {} service(s){}",
+            started_groups.len(),
+            started_services.len(),
+            if skipped_groups.is_empty() {
+                String::new()
+            } else {
+                format!(" (skipped occupied: {})", skipped_groups.join(", "))
+            }
+        )
+    } else {
+        format!("resume finished with errors: {}", errors.join("; "))
+    };
+    let err_opt = (!errors.is_empty()).then(|| errors.join("; "));
+
+    app.quiet_hours.mutate_and_persist(|s| {
+        s.last_resumed_window_id = Some(window_id.clone());
+        s.last_resumed_at = Some(now_millis());
+        s.last_event = Some(summary.clone());
+        s.last_error = err_opt.clone();
+    });
+
+    tracing::info!(
+        window_id = %window_id,
+        started_groups = ?started_groups,
+        skipped_groups = ?skipped_groups,
+        started_services = ?started_services,
+        error = err_opt.as_deref().unwrap_or(""),
+        "quiet hours auto-resume completed"
+    );
+
+    app.record_audit(
+        "schedule",
+        json!({
+            "event": "quiet_hours_resume",
+            "key": "quiet-hours",
+            "window_id": window_id,
+            "started_groups": started_groups,
+            "skipped_groups": skipped_groups,
+            "started_services": started_services,
+            "error": err_opt,
+        }),
+    )
+    .await;
+
+    if app.config.notify.on_quiet_hours {
+        let title = "Chaldea: Quiet Hours wake";
+        let _ = notify::send(&app.config.notify, title, "low", "sunrise", &summary).await;
+    }
+}
+
+struct ResetBoolOnDrop(Arc<AtomicBool>);
+impl Drop for ResetBoolOnDrop {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Relaxed);
+    }
+}
+
+/// Trigger an immediate quiet-hours unload on demand (`POST /api/quiet-hours/run-now`).
+pub fn trigger_unload_now(
+    app: Arc<App>,
+    key: String,
+) -> Result<Value, (axum::http::StatusCode, String)> {
+    let guard = app
+        .quiet_hours
+        .run_lock
+        .clone()
+        .try_lock_owned()
+        .map_err(|_| {
+            (
+                axum::http::StatusCode::CONFLICT,
+                "a quiet-hours action is already in progress".to_owned(),
+            )
+        })?;
+    if let Some(reason) = cluster_busy_reason(&app) {
+        return Err((
+            axum::http::StatusCode::CONFLICT,
+            format!("cannot start quiet-hours unload while {reason}"),
+        ));
+    }
+    app.quiet_hours.running_now.store(true, Ordering::Relaxed);
+    let reset = ResetBoolOnDrop(app.quiet_hours.running_now.clone());
+    tokio::spawn(async move {
+        execute_unload_locked(app, guard, reset, None, None, &key).await;
+    });
+    Ok(json!({ "accepted": true }))
+}
+
+/// Long-lived supervised background loop driving scheduled Quiet Hours unload & wake.
+pub async fn supervise(app: Arc<App>) {
+    loop {
+        tokio::time::sleep(POLL_INTERVAL).await;
+        let now = local_clock_now();
+        let snap = app.quiet_hours.current_state();
+        if !snap.config.enabled {
+            continue;
+        }
+        let eval = evaluate_window(&snap.config, &now);
+
+        if eval.in_window
+            && let Some(wid) = eval.active_window_id
+        {
+            if snap.snoozed_window_id.as_deref() == Some(wid.as_str()) {
+                continue;
+            }
+            if snap.last_unloaded_window_id.as_deref() == Some(wid.as_str()) {
+                continue;
+            }
+            if !app.quiet_hours.defer_ready() {
+                continue;
+            }
+            if let Ok(guard) = app.quiet_hours.run_lock.clone().try_lock_owned() {
+                app.quiet_hours.running_now.store(true, Ordering::Relaxed);
+                let reset = ResetBoolOnDrop(app.quiet_hours.running_now.clone());
+                execute_unload_locked(
+                    app.clone(),
+                    guard,
+                    reset,
+                    Some(wid),
+                    eval.active_window_end_unix_secs,
+                    "quiet-hours",
+                )
+                .await;
+            }
+        } else if !eval.in_window
+            && snap.config.resume_mode != ResumeMode::None
+            && let Some(wid) = snap.last_unloaded_window_id.clone()
+            && snap.last_resumed_window_id.as_deref() != Some(wid.as_str())
+            && snap.snoozed_window_id.as_deref() != Some(wid.as_str())
+            && let Some(end_ts) = snap.last_window_end_unix_secs
+            // Tolerate a 1-hour DST spring-forward/fall-back shift while still rejecting stale days-old state.
+            && now.unix_secs >= end_ts - 3600
+            && now.unix_secs <= end_ts + RESUME_GRACE_SECS + 3600
+            && app.quiet_hours.defer_ready()
+        {
+            execute_resume(app.clone(), wid).await;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn clock(
+        year: i32,
+        month: u32,
+        day: u32,
+        weekday: Weekday,
+        hour: u32,
+        minute: u32,
+        unix_secs: i64,
+    ) -> LocalClock {
+        LocalClock {
+            year,
+            month,
+            day,
+            weekday,
+            hour,
+            minute,
+            unix_secs,
+            utc_offset_secs: -5 * 3600,
+            tz_name: "EST".to_owned(),
+        }
+    }
+
+    #[test]
+    fn validates_config_and_time_bounds() {
+        let ok = QuietHoursConfig {
+            enabled: true,
+            days: vec![Weekday::Fri, Weekday::Mon, Weekday::Mon],
+            start_time: "02:00".into(),
+            end_time: "08:00".into(),
+            resume_mode: ResumeMode::SavedGroups,
+            resume_groups: vec!["glm53f".into(), "glm53f".into(), "dsv4f".into()],
+            ..QuietHoursConfig::default()
+        }
+        .normalize_and_validate()
+        .unwrap();
+        assert_eq!(ok.days, vec![Weekday::Mon, Weekday::Fri]);
+        assert_eq!(ok.resume_groups, vec!["glm53f", "dsv4f"]);
+
+        // Rejects identical start/end, bad HH:MM, empty days when enabled, empty saved_groups, bad group token.
+        assert!(
+            QuietHoursConfig {
+                start_time: "02:00".into(),
+                end_time: "02:00".into(),
+                ..QuietHoursConfig::default()
+            }
+            .normalize_and_validate()
+            .is_err()
+        );
+        assert!(
+            QuietHoursConfig {
+                start_time: "25:00".into(),
+                ..QuietHoursConfig::default()
+            }
+            .normalize_and_validate()
+            .is_err()
+        );
+        assert!(
+            QuietHoursConfig {
+                enabled: true,
+                days: vec![],
+                ..QuietHoursConfig::default()
+            }
+            .normalize_and_validate()
+            .is_err()
+        );
+        assert!(
+            QuietHoursConfig {
+                enabled: true,
+                resume_mode: ResumeMode::SavedGroups,
+                resume_groups: vec![],
+                ..QuietHoursConfig::default()
+            }
+            .normalize_and_validate()
+            .is_err()
+        );
+        assert!(
+            QuietHoursConfig {
+                resume_groups: vec!["../evil".into()],
+                ..QuietHoursConfig::default()
+            }
+            .normalize_and_validate()
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn evaluates_same_day_and_overnight_windows_across_month_and_leap_boundaries() {
+        // Same-day window Mon-Fri 02:00-08:00
+        let cfg = QuietHoursConfig {
+            enabled: true,
+            days: vec![
+                Weekday::Mon,
+                Weekday::Tue,
+                Weekday::Wed,
+                Weekday::Thu,
+                Weekday::Fri,
+            ],
+            start_time: "02:00".into(),
+            end_time: "08:00".into(),
+            ..QuietHoursConfig::default()
+        };
+        let inside = evaluate_window(&cfg, &clock(2026, 12, 9, Weekday::Wed, 3, 15, 1_000_000));
+        assert!(inside.in_window);
+        assert_eq!(
+            inside.active_window_id.as_deref(),
+            Some("2026-12-09@02:00-08:00")
+        );
+        assert_eq!(
+            inside.active_window_end_unix_secs,
+            Some(1_000_000 + 285 * 60)
+        );
+
+        let after = evaluate_window(&cfg, &clock(2026, 12, 9, Weekday::Wed, 8, 0, 1_000_000));
+        assert!(!after.in_window);
+        assert_eq!(
+            after.next_window_id.as_deref(),
+            Some("2026-12-10@02:00-08:00")
+        );
+
+        // Overnight window Fri 23:00-07:00 checked on Saturday 01:30 across leap-day boundary (2024-03-01 prev is 2024-02-29!)
+        let overnight = QuietHoursConfig {
+            enabled: true,
+            days: vec![Weekday::Thu],
+            start_time: "23:00".into(),
+            end_time: "07:00".into(),
+            ..QuietHoursConfig::default()
+        };
+        let early_fri =
+            evaluate_window(&overnight, &clock(2024, 3, 1, Weekday::Fri, 1, 30, 500_000));
+        assert!(early_fri.in_window);
+        assert_eq!(
+            early_fri.active_window_id.as_deref(),
+            Some("2024-02-29@23:00-07:00")
+        );
+        assert_eq!(
+            early_fri.active_window_end_unix_secs,
+            Some(500_000 + 330 * 60)
+        );
+
+        // Snooze targets active or upcoming window and persists across reopen.
+        let dir = std::env::temp_dir().join(format!("chaldea-qh-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mgr = QuietHoursManager::open(&cfg, &dir);
+        let snoozed_id = mgr
+            .set_snooze_at(true, &clock(2026, 12, 9, Weekday::Wed, 1, 0, 1_000_000))
+            .unwrap();
+        assert_eq!(snoozed_id.as_deref(), Some("2026-12-09@02:00-08:00"));
+        let reopened = QuietHoursManager::open(&QuietHoursConfig::default(), &dir);
+        let snap = reopened.snapshot_at(&clock(2026, 12, 9, Weekday::Wed, 3, 0, 1_000_000));
+        assert_eq!(snap["snoozed"], true);
+        assert_eq!(snap["snoozed_window_id"], "2026-12-09@02:00-08:00");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

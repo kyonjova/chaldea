@@ -7,6 +7,7 @@
 mod cores;
 mod groups;
 mod jobs;
+mod schedule;
 mod services;
 mod system;
 #[cfg(test)]
@@ -37,6 +38,7 @@ use crate::maint::Maintenance;
 use crate::metrics::Store;
 use crate::observability::SelfMetrics;
 use crate::openai::OpenAiRouterState;
+use crate::quiet_hours::QuietHoursManager;
 use crate::services::ServiceRegistry;
 use crate::tools::ToolCache;
 
@@ -73,6 +75,7 @@ pub struct App {
     pub services: Arc<ServiceRegistry>,
     pub gateway: GatewayState,
     pub openai: OpenAiRouterState,
+    pub quiet_hours: QuietHoursManager,
     pub audit: AuditBus,
     pub self_metrics: Arc<SelfMetrics>,
     pub config_warnings: Vec<String>,
@@ -97,6 +100,7 @@ impl App {
             &config.services,
             state_directory.clone(),
         ));
+        let quiet_hours = QuietHoursManager::open(&config.quiet_hours, &state_directory);
         Self {
             config,
             flare,
@@ -113,6 +117,7 @@ impl App {
             services,
             gateway: GatewayState::default(),
             openai: OpenAiRouterState::default(),
+            quiet_hours,
             audit: AuditBus::default(),
             self_metrics: Arc::new(SelfMetrics::default()),
             config_warnings: Vec::new(),
@@ -348,6 +353,7 @@ fn required_scope_explicit(method: &Method, path: &str) -> Option<KeyScope> {
         | (true, _, "/api/metrics")
         | (true, _, "/api/metrics/stream")
         | (true, _, "/api/self-metrics")
+        | (true, _, "/api/quiet-hours")
         // Pure dry-run preview builder (zero side effects).
         | (false, &Method::POST, "/api/groups/build-command") => Some(KeyScope::Read),
 
@@ -368,7 +374,9 @@ fn required_scope_explicit(method: &Method, path: &str) -> Option<KeyScope> {
         | (false, &Method::POST, "/api/services/{id}/stop")
         | (false, &Method::POST, "/api/full/start")
         | (false, &Method::POST, "/api/full/stop")
-        | (false, &Method::POST, "/api/full/restart") => Some(KeyScope::Control),
+        | (false, &Method::POST, "/api/full/restart")
+        | (false, &Method::POST, "/api/quiet-hours/snooze")
+        | (false, &Method::POST, "/api/quiet-hours/run-now") => Some(KeyScope::Control),
 
         // Destructive, host-modifying, or persistent-definition mutations.
         (false, &Method::POST, "/api/cores/push")
@@ -385,7 +393,8 @@ fn required_scope_explicit(method: &Method, path: &str) -> Option<KeyScope> {
         | (false, &Method::POST, "/api/downloads/cancel")
         | (false, &Method::POST, "/api/models/delete")
         | (false, &Method::POST, "/api/services")
-        | (false, &Method::DELETE, "/api/services/{id}") => Some(KeyScope::Admin),
+        | (false, &Method::DELETE, "/api/services/{id}")
+        | (false, &Method::POST, "/api/quiet-hours") => Some(KeyScope::Admin),
 
         _ => None,
     }
@@ -779,6 +788,18 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/api/metrics", get(system::metrics))
         .route("/api/metrics/stream", get(system::stream))
         .route("/api/self-metrics", get(system::get_self_metrics))
+        .route(
+            "/api/quiet-hours",
+            get(schedule::get_quiet_hours).post(schedule::update_quiet_hours),
+        )
+        .route(
+            "/api/quiet-hours/snooze",
+            post(schedule::snooze_quiet_hours),
+        )
+        .route(
+            "/api/quiet-hours/run-now",
+            post(schedule::run_quiet_hours_now),
+        )
         .route_layer(middleware::from_fn_with_state(app.clone(), authorize));
     Router::new()
         .route("/api/health", get(system::health))
