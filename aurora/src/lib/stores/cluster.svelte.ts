@@ -40,6 +40,7 @@ class ClusterStore {
 	// Connection & telemetry state
 	connected = $state(false);
 	reconnecting = $state(false);
+	sessionExpired = $state(false);
 	lastError = $state<string | null>(null);
 	health = $state<HealthResponse | null>(null);
 	sample = $state<LiveSample | null>(null);
@@ -78,6 +79,9 @@ class ClusterStore {
 	private opEs: EventSource | null = null;
 	private logEs: EventSource | null = null;
 	private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+	private opReconnectTimer: ReturnType<typeof setTimeout> | null = null;
+	private reconnectAttempt = 0;
+	private opReconnectAttempt = 0;
 	private toastSeq = 1;
 	private visibilityHandler: (() => void) | null = null;
 
@@ -199,6 +203,10 @@ class ClusterStore {
 		if (this.reconnectTimer) {
 			clearTimeout(this.reconnectTimer);
 			this.reconnectTimer = null;
+		}
+		if (this.opReconnectTimer) {
+			clearTimeout(this.opReconnectTimer);
+			this.opReconnectTimer = null;
 		}
 		if (this.visibilityHandler) {
 			document.removeEventListener('visibilitychange', this.visibilityHandler);
@@ -336,7 +344,57 @@ class ClusterStore {
 		this.historyVersion++;
 	}
 
+	private nextBackoffMs(attempt: number): number {
+		const base = Math.min(30_000, 1000 * 2 ** Math.min(attempt, 5));
+		const jitter = 0.8 + Math.random() * 0.4;
+		return Math.round(base * jitter);
+	}
+
+	/** Probe `/api/auth/status` when an EventSource errors to detect expired sessions (CR-22). */
+	private async checkSessionTerminated(): Promise<boolean> {
+		try {
+			const res = await fetch('/api/auth/status', { cache: 'no-store' });
+			if (res.status === 401) {
+				this.handleExpiredSession('/login');
+				return true;
+			}
+			if (res.ok) {
+				const data = (await res.json()) as { authMode?: string };
+				if (data.authMode === 'login' || data.authMode === 'setup') {
+					this.handleExpiredSession(data.authMode === 'setup' ? '/setup' : '/login');
+					return true;
+				}
+			}
+		} catch {
+			// Transient network failure; caller should continue backoff reconnects
+		}
+		return false;
+	}
+
+	private handleExpiredSession(targetPath: string) {
+		this.sessionExpired = true;
+		this.connected = false;
+		this.reconnecting = false;
+		this.lastError = 'Session expired — sign in again';
+		this.metricsEs?.close();
+		this.metricsEs = null;
+		this.opEs?.close();
+		this.opEs = null;
+		if (this.reconnectTimer) {
+			clearTimeout(this.reconnectTimer);
+			this.reconnectTimer = null;
+		}
+		if (this.opReconnectTimer) {
+			clearTimeout(this.opReconnectTimer);
+			this.opReconnectTimer = null;
+		}
+		if (typeof window !== 'undefined' && window.location.pathname !== targetPath) {
+			window.location.href = targetPath;
+		}
+	}
+
 	private connectMetricsStream() {
+		if (this.sessionExpired) return;
 		this.metricsEs?.close();
 		if (this.reconnectTimer) {
 			clearTimeout(this.reconnectTimer);
@@ -349,6 +407,7 @@ class ClusterStore {
 		es.addEventListener('open', () => {
 			this.connected = true;
 			this.reconnecting = false;
+			this.reconnectAttempt = 0;
 			this.lastError = null;
 		});
 
@@ -357,6 +416,7 @@ class ClusterStore {
 				const parsed = JSON.parse((ev as MessageEvent).data) as LiveSample;
 				this.connected = true;
 				this.reconnecting = false;
+				this.reconnectAttempt = 0;
 				this.lastError = null;
 				this.sample = parsed;
 				this.appendSampleToSeries(parsed);
@@ -367,21 +427,33 @@ class ClusterStore {
 
 		es.addEventListener('error', () => {
 			this.connected = false;
-			this.reconnecting = true;
 			es.close();
-			if (this.started && !this.reconnectTimer) {
+			if (!this.started || this.sessionExpired) return;
+			this.reconnecting = true;
+			void this.checkSessionTerminated().then((expired) => {
+				if (expired || !this.started || this.reconnectTimer) return;
+				const delay = this.nextBackoffMs(this.reconnectAttempt++);
 				this.reconnectTimer = setTimeout(() => {
 					this.reconnectTimer = null;
 					this.connectMetricsStream();
-				}, 2500);
-			}
+				}, delay);
+			});
 		});
 	}
 
 	private connectOperationStream() {
+		if (this.sessionExpired) return;
 		this.opEs?.close();
+		if (this.opReconnectTimer) {
+			clearTimeout(this.opReconnectTimer);
+			this.opReconnectTimer = null;
+		}
 		const es = new EventSource('/api/operation/stream');
 		this.opEs = es;
+
+		es.addEventListener('open', () => {
+			this.opReconnectAttempt = 0;
+		});
 
 		es.addEventListener('state', (ev) => {
 			try {
@@ -417,6 +489,19 @@ class ClusterStore {
 			} catch {
 				// Ignore
 			}
+		});
+
+		es.addEventListener('error', () => {
+			es.close();
+			if (!this.started || this.sessionExpired) return;
+			void this.checkSessionTerminated().then((expired) => {
+				if (expired || !this.started || this.opReconnectTimer) return;
+				const delay = this.nextBackoffMs(this.opReconnectAttempt++);
+				this.opReconnectTimer = setTimeout(() => {
+					this.opReconnectTimer = null;
+					this.connectOperationStream();
+				}, delay);
+			});
 		});
 	}
 

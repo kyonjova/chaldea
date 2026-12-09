@@ -75,8 +75,13 @@ export const handle: Handle = async ({ event, resolve }) => {
 
 	const { pathname } = event.url;
 
-	// Public auth endpoints and unauthenticated health probe
-	if (pathname.startsWith('/api/auth/') || pathname === '/api/health') {
+	// Public auth endpoints and unauthenticated health/liveness probes
+	if (
+		pathname.startsWith('/api/auth/') ||
+		pathname === '/api/health' ||
+		pathname === '/api/ready' ||
+		pathname === '/api/aurora/health'
+	) {
 		return applySecurityHeaders(await resolve(event), https);
 	}
 
