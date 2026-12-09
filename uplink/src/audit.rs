@@ -197,6 +197,8 @@ pub fn entry_category(entry: &Value) -> &str {
         "services"
     } else if event.starts_with("notify_") {
         "notify"
+    } else if event == "models_changed" || event == "manual_sync" {
+        "gateway"
     } else {
         "control"
     }
@@ -209,7 +211,11 @@ pub fn matches_filters(entry: &Value, category: Option<&str>, event: Option<&str
         return false;
     }
     if let Some(wanted) = event.map(str::trim).filter(|s| !s.is_empty()) {
-        let ev = entry.get("event").and_then(Value::as_str).unwrap_or("");
+        let ev = entry
+            .get("event")
+            .or_else(|| entry.get("action"))
+            .and_then(Value::as_str)
+            .unwrap_or("");
         if !ev.to_ascii_lowercase().contains(&wanted.to_ascii_lowercase()) {
             return false;
         }

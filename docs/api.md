@@ -151,7 +151,7 @@ Each completed run populates `parsed` (`smoke`, `prefill`, `decode`, `mixed`, `t
 
 | Route | Method | Description |
 |---|---|---|
-| `/api/audit?limit=100&category=...&event=...` | `GET` | Recent operator actions from `audit.jsonl`, newest first (up to 500). Filterable by `category` (`control`, `maintenance`, `downloads`, `benchmarks`, `cores`, `services`, `notify`) and `event` substring. |
+| `/api/audit?limit=100&category=...&event=...` | `GET` | Recent operator actions from `audit.jsonl`, newest first (up to 500). Filterable by `category` (`control`, `gateway`, `maintenance`, `downloads`, `benchmarks`, `cores`, `services`, `notify`) and `event` substring. |
 | `/api/audit/stream?category=...&event=...` | `GET` | **SSE (`entry`).** Streams operator actions in real time as they happen. |
 
 ---
@@ -343,8 +343,8 @@ Response (`201 Created`):
 
 ### Gateway Sync Hooks & Unified OpenAI Router
 
-- **`GET /api/gateway`**: Returns active serving endpoints, configured `[[gateway_hook]]` delivery status (deliveries, failures, HTTP status, latency, last error — secrets redacted), and `[openai]` router telemetry (`enabled`, `listen`, `public_url`, `active_streams`, `requests_total`, `errors_total`, and live deduplicated `routes` with replica counts).
-- **`POST /api/gateway/sync`**: Manually fires all enabled `[[gateway_hook]]` targets (or a single named hook via `{"hook": "dsh-push"}`), returning per-hook delivery results and recording a `"gateway"` audit entry.
+- **`GET /api/gateway`**: Returns active serving endpoints (with controller `public_host` and peer `orbit.toml` IPs resolved), configured `[[gateway_hook]]` delivery status (deliveries, failures, HTTP status, latency, last error — secrets redacted), and `[openai]` router telemetry (`enabled`, `listen`, `public_url`, `active_streams`, `requests_total`, `errors_total`, and live deduplicated `routes` with replica counts).
+- **`POST /api/gateway/sync`**: Manually fires all enabled `[[gateway_hook]]` targets (or a single named hook via `{"hook": "dsh-push"}`; returns `404` for unknown hooks and `409` for disabled hooks). Per-hook locks serialize deliveries per target without blocking unrelated hooks, so latency is bounded by the targeted hook's `timeout_seconds` (default `10s`, max `60s`). `payload = "chaldea"` webhooks include `event`, `at`, `active_models`, `added`, `removed`, `active`, and (when `[openai]` is enabled with `public_url`) `openai_url`, and record a `"gateway"` audit entry (`event = "manual_sync"`, `key = "<api-key>"`).
 - **Unified OpenAI Pass-Through Router (`[openai]`, default `0.0.0.0:7979`)**: Dedicated listener with zero `/api/*` control routes and its own inference bearer keys (`api_keys` / `api_key_env`):
   - `GET /health` — unauthenticated router health (`{"status":"ok","models":N,"endpoints":M}`).
   - `GET /v1/models` (and `/models`) — live deduplicated OpenAI model list built directly from active rank-0 Flare endpoints (plus optional `kind = "http"` auxiliary services when `include_http_services = true`).

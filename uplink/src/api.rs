@@ -2166,14 +2166,31 @@ pub(crate) async fn resolve_active_endpoints(
         return active;
     }
     let orbit_addrs = app.openai.orbit_addrs_snapshot(app).await;
-    let controller_node = app.config.topology.nodes.first().map(String::as_str);
+    // Match the same controller-node rule as `infer_controller_node`: prefer the node matching
+    // `local_host` (in live store or `[topology].nodes`), falling back to `topology.nodes.first()`
+    // only when `local_host` is not present, so a peer listed first in cable order is never
+    // misclassified as the controller.
+    let local_host = crate::sys::hostname_short();
+    let matches_local = |n: &str| {
+        n.eq_ignore_ascii_case(&local_host)
+            || n.split('.')
+                .next()
+                .is_some_and(|s| s.eq_ignore_ascii_case(local_host.split('.').next().unwrap_or("")))
+    };
+    let live_nodes = app.store.node_names();
+    let controller_node: Option<String> = live_nodes
+        .iter()
+        .find(|n| matches_local(n))
+        .or_else(|| app.config.topology.nodes.iter().find(|n| matches_local(n)))
+        .or_else(|| app.config.topology.nodes.first())
+        .cloned();
     for ep in &mut active {
         if let Some(raw_url) = ep.url.as_deref() {
             ep.url = Some(resolve_group_display_url(
                 app,
                 raw_url,
                 ep.rank0_node.as_deref(),
-                controller_node,
+                controller_node.as_deref(),
                 &orbit_addrs,
             ));
         }

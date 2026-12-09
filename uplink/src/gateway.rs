@@ -96,32 +96,38 @@ fn raw_hook_name(hook: &GatewayHookConfig, idx: usize) -> String {
     }
 }
 
-/// Compute deterministic, collision-free names for configured `[[gateway_hook]]` entries.
+/// Compute deterministic, guaranteed collision-free names for configured `[[gateway_hook]]` entries.
 pub fn effective_hook_names(hooks: &[GatewayHookConfig]) -> Vec<String> {
-    let mut seen: BTreeMap<String, usize> = BTreeMap::new();
+    let mut used: BTreeSet<String> = BTreeSet::new();
     hooks
         .iter()
         .enumerate()
         .map(|(idx, hook)| {
             let base = raw_hook_name(hook, idx);
-            let count = seen.entry(base.clone()).or_insert(0);
-            *count += 1;
-            if *count == 1 {
-                base
-            } else {
-                format!("{base}#{}", *count)
+            let mut candidate = base.clone();
+            let mut suffix = 1usize;
+            while !used.insert(candidate.clone()) {
+                suffix += 1;
+                candidate = format!("{base}#{suffix}");
             }
+            candidate
         })
         .collect()
 }
 
 /// Validate `[[gateway_hook]]` entries at startup and return human-readable warnings for any
-/// misconfiguration (duplicate names, missing URL/command, unsupported scheme or HTTP method).
+/// misconfiguration (duplicate names, reserved `#` in names, missing URL/command, both `token`
+/// and `token_env` set, unsupported scheme or HTTP method).
 pub fn validate_hooks(hooks: &[GatewayHookConfig]) -> Vec<String> {
     let mut warnings = Vec::new();
     let mut seen = BTreeSet::new();
     for (idx, hook) in hooks.iter().enumerate() {
         let base = raw_hook_name(hook, idx);
+        if base.contains('#') {
+            warnings.push(format!(
+                "gateway hook name '{base}' contains '#' (reserved for duplicate disambiguation)"
+            ));
+        }
         if !seen.insert(base.clone()) {
             warnings.push(format!(
                 "duplicate [[gateway_hook]] name '{base}' (disambiguated at runtime)"
@@ -150,6 +156,19 @@ pub fn validate_hooks(hooks: &[GatewayHookConfig]) -> Vec<String> {
                 }
                 if let Err(err) = sanitize_method(&hook.method) {
                     warnings.push(format!("gateway hook '{base}': {err}"));
+                }
+                if hook
+                    .token
+                    .as_deref()
+                    .is_some_and(|t| !t.trim().is_empty())
+                    && hook
+                        .token_env
+                        .as_deref()
+                        .is_some_and(|t| !t.trim().is_empty())
+                {
+                    warnings.push(format!(
+                        "gateway hook '{base}' sets both 'token' and 'token_env' ('token' takes precedence)"
+                    ));
                 }
             }
             GatewayHookKind::Command => {
@@ -218,11 +237,18 @@ struct GatewayInner {
 #[derive(Default)]
 pub struct GatewayState {
     inner: Mutex<GatewayInner>,
-    /// Serializes webhook/command sync waves so manual and automatic updates never race out of order.
-    deliver_lock: tokio::sync::Mutex<()>,
+    /// Per-hook delivery mutexes so manual and automatic syncs serialize in order per hook
+    /// without blocking unrelated fast hooks behind a slow or timing-out hook.
+    hook_locks: Mutex<BTreeMap<String, Arc<tokio::sync::Mutex<()>>>>,
 }
 
 impl GatewayState {
+    fn lock_for(&self, hook_name: &str) -> Arc<tokio::sync::Mutex<()>> {
+        let mut map = self.hook_locks.lock().unwrap_or_else(|e| e.into_inner());
+        map.entry(hook_name.to_owned())
+            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+            .clone()
+    }
     fn record_delivery(&self, event: &str, at: u64, delivery: &HookDelivery) {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         inner.last_sync_at = Some(at);
@@ -317,7 +343,6 @@ pub async fn fire_hooks(
     active: Vec<ActiveModelEndpoint>,
     openai_url: Option<&str>,
 ) -> SyncReport {
-    let _deliver_guard = state.deliver_lock.lock().await;
     let at = now_millis();
     let active_models = unique_sorted_models(&active);
     let payload_val = build_payload(event, at, &added, &removed, &active, openai_url);
@@ -334,6 +359,7 @@ pub async fn fire_hooks(
         {
             continue;
         }
+        let hook_lock = state.lock_for(&name);
         let hook_cloned = hook.clone();
         let event_s = event.to_owned();
         let active_s = active_models.join(",");
@@ -341,6 +367,7 @@ pub async fn fire_hooks(
         let removed_s = removed.join(",");
         let json_s = payload_json.clone();
         handles.push(tokio::spawn(async move {
+            let _guard = hook_lock.lock().await;
             deliver_one(
                 &name,
                 &hook_cloned,
@@ -772,13 +799,32 @@ async fn deliver_command(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
+    // Run the command in its own process group so timeout/drop kills any forked children too.
+    unsafe {
+        cmd.pre_exec(|| {
+            libc::setsid();
+            Ok(())
+        });
+    }
+    struct ProcessGroupGuard(Option<libc::pid_t>);
+    impl Drop for ProcessGroupGuard {
+        fn drop(&mut self) {
+            if let Some(pgid) = self.0.take() {
+                unsafe {
+                    libc::kill(-pgid, libc::SIGKILL);
+                }
+            }
+        }
+    }
     let child = cmd
         .spawn()
         .map_err(|e| format!("cannot start command '{prog}': {e}"))?;
+    let mut pg_guard = ProcessGroupGuard(child.id().map(|p| p as libc::pid_t));
     let out = tokio::time::timeout(timeout, child.wait_with_output())
         .await
         .map_err(|_| format!("command timed out after {}s", timeout.as_secs()))?
         .map_err(|e| format!("command error: {e}"))?;
+    pg_guard.0 = None;
     if out.status.success() {
         Ok(())
     } else {
@@ -1170,27 +1216,106 @@ mod tests {
             Some(("192.0.2.10".into(), 8080, "/api/sync?x=1".into()))
         );
 
-        // 2. Duplicate names are disambiguated and flagged by validate_hooks.
+        // 2. Duplicate names (including names containing `#N`) are guaranteed collision-free
+        //    and flagged by validate_hooks (R-1 & R-5).
         let dup_hooks = vec![
             GatewayHookConfig {
-                name: "gw".into(),
+                name: "foo".into(),
                 enabled: true,
                 kind: GatewayHookKind::Webhook,
                 url: Some("http://127.0.0.1:8080/sync".into()),
+                token: Some("inline".into()),
+                token_env: Some("ENV_TOK".into()),
                 ..GatewayHookConfig::default()
             },
             GatewayHookConfig {
-                name: "gw".into(),
+                name: "foo".into(),
                 enabled: true,
                 kind: GatewayHookKind::Command,
                 command: vec![],
                 ..GatewayHookConfig::default()
             },
+            GatewayHookConfig {
+                name: "foo#2".into(),
+                enabled: true,
+                kind: GatewayHookKind::Webhook,
+                url: Some("http://127.0.0.1:8080/sync2".into()),
+                ..GatewayHookConfig::default()
+            },
         ];
-        assert_eq!(effective_hook_names(&dup_hooks), vec!["gw", "gw#2"]);
+        let eff = effective_hook_names(&dup_hooks);
+        assert_eq!(eff, vec!["foo", "foo#2", "foo#2#2"]);
+        let unique: BTreeSet<&String> = eff.iter().collect();
+        assert_eq!(unique.len(), dup_hooks.len(), "names must be strictly unique");
         let warns = validate_hooks(&dup_hooks);
         assert!(warns.iter().any(|w| w.contains("duplicate")));
+        assert!(warns.iter().any(|w| w.contains("contains '#'")));
+        assert!(warns.iter().any(|w| w.contains("both 'token' and 'token_env'")));
         assert!(warns.iter().any(|w| w.contains("empty 'command'")));
+
+        // 2b. Per-hook locks (R-4): a slow hook must not block an unrelated fast hook.
+        let slow_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let slow_addr = slow_listener.local_addr().unwrap();
+        let slow_srv = tokio::spawn(async move {
+            let (mut sock, _) = slow_listener.accept().await.unwrap();
+            let mut b = [0u8; 512];
+            let _ = sock.read(&mut b).await;
+            tokio::time::sleep(Duration::from_secs(3)).await;
+            let _ = sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n").await;
+        });
+        let fast_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let fast_addr = fast_listener.local_addr().unwrap();
+        let fast_srv = tokio::spawn(async move {
+            let (mut sock, _) = fast_listener.accept().await.unwrap();
+            let mut b = [0u8; 512];
+            let _ = sock.read(&mut b).await;
+            let _ = sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n").await;
+        });
+        let iso_state = Arc::new(GatewayState::default());
+        let iso_hooks = vec![
+            GatewayHookConfig {
+                name: "slow".into(),
+                enabled: true,
+                kind: GatewayHookKind::Webhook,
+                url: Some(format!("http://{slow_addr}/slow")),
+                timeout_seconds: 5,
+                ..GatewayHookConfig::default()
+            },
+            GatewayHookConfig {
+                name: "fast".into(),
+                enabled: true,
+                kind: GatewayHookKind::Webhook,
+                url: Some(format!("http://{fast_addr}/fast")),
+                timeout_seconds: 5,
+                ..GatewayHookConfig::default()
+            },
+        ];
+        let s1 = iso_state.clone();
+        let h1 = iso_hooks.clone();
+        let slow_task = tokio::spawn(async move {
+            fire_hooks(&s1, &h1, Some("slow"), "manual_sync", vec![], vec![], vec![], None).await
+        });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let fast_started = Instant::now();
+        let fast_report = fire_hooks(
+            &iso_state,
+            &iso_hooks,
+            Some("fast"),
+            "manual_sync",
+            vec![],
+            vec![],
+            vec![],
+            None,
+        )
+        .await;
+        assert!(fast_report.results[0].ok);
+        assert!(
+            fast_started.elapsed() < Duration::from_secs(1),
+            "fast hook must not queue behind unrelated slow hook"
+        );
+        slow_task.abort();
+        slow_srv.abort();
+        fast_srv.abort();
 
         // 3. write_curl_headers_config escapes values, filters hop/host headers, sets 0600, cleans up.
         let mut hdrs = BTreeMap::new();
