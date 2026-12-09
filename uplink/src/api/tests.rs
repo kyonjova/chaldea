@@ -1,0 +1,3542 @@
+use super::groups::with_host;
+use super::*;
+use crate::config::ServiceConfig;
+use crate::{control, gateway};
+use axum::body::Body;
+use http_body_util::BodyExt;
+use std::path::PathBuf;
+use tower::ServiceExt;
+
+/// An app over the recorded metrics and the fake `flare` that replays the recorded
+/// listings, with one key. Returns the app's router and the key's secret.
+fn app(name: &str, public_host: Option<&str>) -> (Router, String) {
+    let directory = std::env::temp_dir().join(format!("chaldea-api-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&directory);
+    let mut keys = Keys::open(&directory).unwrap();
+    let secret = keys.create("test").unwrap();
+    let flare = Flare::cli(
+        PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fake-flare")),
+        Some("sparks".into()),
+        Vec::new(),
+    );
+    let config = Config {
+        public_host: public_host.map(str::to_owned),
+        ..Config::default()
+    };
+    let store = Arc::new(crate::metrics::tests::recorded());
+    let app = App::new(
+        config,
+        flare,
+        store,
+        keys,
+        Some("flare fake".into()),
+        directory.clone(),
+    );
+    (router(Arc::new(app)), secret)
+}
+
+async fn get_json(router: &Router, path: &str, key: Option<&str>) -> (StatusCode, Value) {
+    let mut request = axum::http::Request::builder().uri(path);
+    if let Some(key) = key {
+        request = request.header("authorization", format!("Bearer {key}"));
+    }
+    let response = router
+        .clone()
+        .oneshot(request.body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    let status = response.status();
+    assert_eq!(
+        response.headers()["content-type"],
+        "application/json",
+        "{path}"
+    );
+    let bytes = response.into_body().collect().await.unwrap().to_bytes();
+    assert!(bytes.ends_with(b"}\n"), "{path}");
+    (status, serde_json::from_slice(&bytes).unwrap())
+}
+
+/// An app over the fake cluster of `tests/fake-flare`: three saved groups sharing two
+/// nodes, none running. Its metrics stream is supervised as in the server.
+fn cluster_app(name: &str, extra: &[(&str, &str)], pre_start: &[&str]) -> (Router, String) {
+    let directory =
+        std::env::temp_dir().join(format!("chaldea-control-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&directory);
+    let mut keys = Keys::open(&directory).unwrap();
+    let secret = keys.create("aurora").unwrap();
+    let mut environment = vec![
+        (
+            "FAKE_FLARE_STATE".to_owned(),
+            directory.join("cluster").display().to_string(),
+        ),
+        ("FAKE_FLARE_PERIOD".to_owned(), "0.1".to_owned()),
+        ("FAKE_FLARE_LOAD".to_owned(), "0.4".to_owned()),
+    ];
+    environment.extend(
+        extra
+            .iter()
+            .map(|(k, v)| ((*k).to_owned(), (*v).to_owned())),
+    );
+    let flare = Flare::cli(
+        PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fake-flare")),
+        Some("sparks".into()),
+        environment,
+    );
+    let config = Config {
+        pre_start: pre_start.iter().map(|word| (*word).to_owned()).collect(),
+        start_timeout_seconds: 20,
+        ..Config::default()
+    };
+    let store = Arc::new(Store::new());
+    tokio::spawn(crate::metrics::supervise(flare.clone(), store.clone()));
+    let app = App::new(config, flare, store, keys, None, directory.join("state"));
+    (router(Arc::new(app)), secret)
+}
+
+async fn post_json(router: &Router, path: &str, key: &str, body: &str) -> (StatusCode, Value) {
+    let request = axum::http::Request::builder()
+        .method("POST")
+        .uri(path)
+        .header("authorization", format!("Bearer {key}"))
+        .body(Body::from(body.to_owned()))
+        .unwrap();
+    let response = router.clone().oneshot(request).await.unwrap();
+    let status = response.status();
+    let bytes = response.into_body().collect().await.unwrap().to_bytes();
+    (status, serde_json::from_slice(&bytes).unwrap())
+}
+
+/// The operation once it is no longer running.
+async fn finished(router: &Router, key: &str) -> Value {
+    for _ in 0..200 {
+        let (_, body) = get_json(router, "/api/operation", Some(key)).await;
+        if body["operation"]["state"] != "running" {
+            return body["operation"].clone();
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    panic!("the operation did not finish");
+}
+
+async fn states(router: &Router, key: &str) -> Vec<(String, String)> {
+    let (_, body) = get_json(router, "/api/groups", Some(key)).await;
+    body["groups"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|group| {
+            (
+                group["name"].as_str().unwrap().to_owned(),
+                group["state"].as_str().unwrap().to_owned(),
+            )
+        })
+        .collect()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_group_is_started_switched_and_stopped() {
+    let (router, key) = cluster_app("flow", &[], &[]);
+    let (_, body) = get_json(&router, "/api/operation", Some(&key)).await;
+    assert_eq!(body["operation"], Value::Null);
+
+    let (status, body) = post_json(&router, "/api/groups/glm53f/start", &key, "").await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    assert_eq!(body["operation"]["kind"], "start");
+    assert_eq!(body["operation"]["state"], "running");
+    assert_eq!(body["operation"]["requested_by"], "aurora");
+    // A second request while it runs is refused immediately as busy, without re-listing.
+    let (status, body) = post_json(&router, "/api/groups/mimo26f/start", &key, "").await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(body["error"], "another operation is running", "{body}");
+    let operation = finished(&router, &key).await;
+    assert_eq!(operation["state"], "succeeded", "{operation}");
+    assert_eq!(operation["phase"], "serving");
+    assert_eq!(operation["launch"], "glm53f-20260101T000000Z-0001");
+    let log = operation["log"].as_array().unwrap();
+    assert_eq!(log[0], "$ flare orbit run --name glm53f --detach");
+    assert!(
+        log.iter()
+            .any(|line| line.as_str().unwrap().contains("started; once loaded"))
+    );
+    let (_, body) = get_json(&router, "/api/groups", Some(&key)).await;
+    assert_eq!(body["groups"][2]["launch"]["serving"], true);
+    assert_eq!(body["groups"][2]["launch"]["active"], 0);
+    assert_eq!(body["operation"]["id"], 1);
+
+    // Starting another group does not stop this one; switching does.
+    let (status, body) = post_json(&router, "/api/groups/mimo26f/start", &key, "").await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(body["holders"], json!(["glm53f"]));
+    let (status, body) = post_json(&router, "/api/groups/glm53f/start", &key, "").await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(body["error"], "group glm53f is already running");
+    let (status, body) = post_json(&router, "/api/switch", &key, r#"{"to":"mimo26f"}"#).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    assert_eq!(body["operation"]["stops"], json!(["glm53f"]));
+    assert_eq!(body["operation"]["phase"], "stopping");
+    let operation = finished(&router, &key).await;
+    assert_eq!(operation["state"], "succeeded", "{operation}");
+    assert_eq!(operation["launch"], "mimo26f-20260101T000000Z-0002");
+    assert_eq!(
+        states(&router, &key).await,
+        [
+            ("mimo26f", "running"),
+            ("dsv4f", "stopped"),
+            ("glm53f", "stopped")
+        ]
+        .map(|(name, state)| (name.to_owned(), state.to_owned()))
+    );
+
+    let (status, _) = post_json(&router, "/api/groups/mimo26f/stop", &key, "").await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    let operation = finished(&router, &key).await;
+    assert_eq!(operation["state"], "succeeded", "{operation}");
+    assert_eq!(operation["phase"], "stopped");
+    let (status, body) = post_json(&router, "/api/groups/mimo26f/stop", &key, "").await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(body["error"], "group mimo26f is not running");
+
+    let (status, body) = post_json(&router, "/api/groups/absent/start", &key, "").await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(body["error"], "no saved group named absent");
+    let (status, _) = post_json(&router, "/api/switch", &key, r#"{"group":"x"}"#).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_launch_that_exits_fails_the_start_with_its_output() {
+    let (router, key) = cluster_app("fail", &[("FAKE_FLARE_FAIL", "dsv4f")], &[]);
+    let (status, _) = post_json(&router, "/api/groups/dsv4f/start", &key, "").await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    let operation = finished(&router, &key).await;
+    assert_eq!(operation["state"], "failed", "{operation}");
+    assert_eq!(operation["phase"], "loading");
+    assert_eq!(
+        operation["error"],
+        "launch dsv4f-20260101T000000Z-0001 exited with status 1 before serving"
+    );
+    let log: Vec<&str> = operation["log"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert!(
+        log.contains(&"[rank 0 spark-0] [  FAILED  ] Load weights.  0.1s"),
+        "{log:?}"
+    );
+    // Nothing is restarted: the group is stopped and the failed launch is retained.
+    let (_, body) = get_json(&router, "/api/groups", Some(&key)).await;
+    assert_eq!(body["groups"][1]["state"], "stopped");
+    assert_eq!(body["retained"][0]["exit"], 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_busy_group_is_stopped_only_with_force() {
+    let (router, key) = cluster_app("busy", &[("FAKE_FLARE_ACTIVE", "3")], &[]);
+    post_json(&router, "/api/groups/glm53f/start", &key, "").await;
+    assert_eq!(finished(&router, &key).await["state"], "succeeded");
+    // The serving group reports three requests in progress.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let (status, body) = post_json(&router, "/api/groups/glm53f/stop", &key, "").await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(
+        body["busy"],
+        json!({"group": "glm53f", "active": 3, "pending": 0})
+    );
+    let (status, body) = post_json(&router, "/api/switch", &key, r#"{"to":"dsv4f"}"#).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["busy"]["group"], "glm53f");
+    let (status, body) = post_json(
+        &router,
+        "/api/groups/glm53f/stop",
+        &key,
+        r#"{"force":true}"#,
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    assert_eq!(finished(&router, &key).await["state"], "succeeded");
+    let (status, _) = post_json(&router, "/api/groups/glm53f/stop", &key, "{force}").await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_pre_start_command_runs_before_the_start_and_may_fail() {
+    let script = "echo purged for $CHALDEA_GROUP on $CHALDEA_NODES; exit 3";
+    let (router, key) = cluster_app("hook", &[], &["sh", "-c", script]);
+    post_json(&router, "/api/groups/glm53f/start", &key, "").await;
+    let operation = finished(&router, &key).await;
+    assert_eq!(operation["state"], "succeeded", "{operation}");
+    let log: Vec<&str> = operation["log"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert_eq!(log[0], format!("$ sh -c {script}"));
+    assert_eq!(log[1], "purged for glm53f on spark-0 spark-1");
+    assert_eq!(
+        log[2],
+        "the pre-start command failed (exit status: 3); starting anyway"
+    );
+    assert_eq!(log[3], "$ flare orbit run --name glm53f --detach");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_log_stream_follows_one_launch() {
+    let (router, key) = cluster_app("logs", &[], &[]);
+    let (status, body) = get_json(&router, "/api/groups/glm53f/logs", Some(&key)).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(
+        body["error"],
+        "group glm53f is not running; name a retained launch"
+    );
+    post_json(&router, "/api/groups/glm53f/start", &key, "").await;
+    assert_eq!(finished(&router, &key).await["state"], "succeeded");
+
+    let request = axum::http::Request::builder()
+        .uri("/api/groups/glm53f/logs")
+        .header("authorization", format!("Bearer {key}"))
+        .body(Body::empty())
+        .unwrap();
+    let response = router.clone().oneshot(request).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let mut body = response.into_body();
+    let mut text = String::new();
+    // The launch keeps running, so the stream stays open: read until the server line.
+    while !text.contains("Start server") {
+        let frame = tokio::time::timeout(Duration::from_secs(10), body.frame())
+            .await
+            .expect("a log event")
+            .expect("an open stream")
+            .unwrap();
+        text.push_str(std::str::from_utf8(frame.data_ref().unwrap()).unwrap());
+    }
+    assert!(text.starts_with("event: line\ndata: [rank 0 spark-0] [ PENDING  ] Verify core."));
+    drop(body);
+
+    let (status, body) =
+        get_json(&router, "/api/groups/glm53f/logs?launch=--help", Some(&key)).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(body["error"], "group glm53f has no launch --help");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn logs_open_immediately_while_a_launch_is_loading() {
+    // Keep the launch in `loading` longer than LS_TTL (2s) so we verify the listing cache is
+    // invalidated as soon as `operation.launch` appears.
+    let (router, key) = cluster_app("loading-logs", &[("FAKE_FLARE_LOAD", "3.0")], &[]);
+    let (status, _) = post_json(&router, "/api/groups/glm53f/start", &key, "").await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+
+    let launch = {
+        let mut found = None;
+        for _ in 0..100 {
+            let (_, body) = get_json(&router, "/api/operation", Some(&key)).await;
+            if let Some(id) = body["operation"]["launch"].as_str() {
+                assert_eq!(body["operation"]["phase"], "loading");
+                found = Some(id.to_owned());
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        found.expect("operation.launch to be populated during loading")
+    };
+
+    let request = axum::http::Request::builder()
+        .uri(format!("/api/groups/glm53f/logs?launch={launch}"))
+        .header("authorization", format!("Bearer {key}"))
+        .body(Body::empty())
+        .unwrap();
+    let response = router.clone().oneshot(request).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let mut body = response.into_body();
+    let frame = tokio::time::timeout(Duration::from_secs(5), body.frame())
+        .await
+        .expect("a log event")
+        .expect("an open stream")
+        .unwrap();
+    let text = std::str::from_utf8(frame.data_ref().unwrap()).unwrap();
+    assert!(text.contains("Verify core."), "{text}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn pre_start_timeout_cleans_up_and_continues() {
+    let directory =
+        std::env::temp_dir().join(format!("chaldea-control-timeout-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&directory);
+    let mut keys = Keys::open(&directory).unwrap();
+    let secret = keys.create("aurora").unwrap();
+    let flare = Flare::cli(
+        PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fake-flare")),
+        Some("sparks".into()),
+        vec![
+            (
+                "FAKE_FLARE_STATE".to_owned(),
+                directory.join("cluster").display().to_string(),
+            ),
+            ("FAKE_FLARE_PERIOD".to_owned(), "0.1".to_owned()),
+            ("FAKE_FLARE_LOAD".to_owned(), "0.3".to_owned()),
+        ],
+    );
+    let config = Config {
+        pre_start: vec!["sh".into(), "-c".into(), "echo starting; sleep 30".into()],
+        pre_start_timeout_seconds: 1,
+        start_timeout_seconds: 20,
+        ..Config::default()
+    };
+    let store = Arc::new(Store::new());
+    tokio::spawn(crate::metrics::supervise(flare.clone(), store.clone()));
+    let state_dir = directory.join("state");
+    let app = App::new(config, flare, store, keys, None, state_dir.clone());
+    let router = router(Arc::new(app));
+
+    let (status, _) = post_json(&router, "/api/groups/glm53f/start", &secret, "").await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    let operation = finished(&router, &secret).await;
+    assert_eq!(operation["state"], "succeeded", "{operation}");
+    let log: Vec<&str> = operation["log"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert!(
+        log.contains(&"the pre-start command did not finish within 1 s; starting anyway"),
+        "{log:?}"
+    );
+    // Audit log was written asynchronously for both requested and finished events.
+    let audit = std::fs::read_to_string(state_dir.join("audit.jsonl")).unwrap();
+    assert_eq!(audit.lines().count(), 2, "{audit}");
+}
+
+#[tokio::test]
+async fn health_is_open_and_everything_else_needs_a_key() {
+    let (router, key) = app("auth", None);
+    let (status, body) = get_json(&router, "/api/health", None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["status"], "ok");
+    assert_eq!(body["healthy"], true);
+    assert_eq!(body["flare"]["version"], "flare fake");
+    assert_eq!(body["metrics_stream"]["samples"], 15);
+    let (r_status, r_body) = get_json(&router, "/api/ready", None).await;
+    assert_eq!(r_status, StatusCode::OK);
+    assert_eq!(r_body["status"], "ok");
+
+    // Degraded instance (no metrics samples, no flare version) reports "degraded" and 503 on /api/ready (CR-1).
+    let deg_dir = std::env::temp_dir().join(format!("chaldea-deg-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&deg_dir);
+    std::fs::create_dir_all(&deg_dir).unwrap();
+    let mut deg_keys = Keys::open(&deg_dir).unwrap();
+    let _ = deg_keys.create("ops").unwrap();
+    let deg_app = Arc::new(App::new(
+        Config::default(),
+        Flare::cli(PathBuf::from("/nonexistent/flare"), None, Vec::new()),
+        Arc::new(Store::new()),
+        deg_keys,
+        None,
+        deg_dir.join("state"),
+    ));
+    let deg_router = super::router(deg_app);
+    let (h_status, h_body) = get_json(&deg_router, "/api/health", None).await;
+    assert_eq!(h_status, StatusCode::OK);
+    assert_eq!(h_body["status"], "degraded");
+    assert_eq!(h_body["healthy"], false);
+    let (rd_status, rd_body) = get_json(&deg_router, "/api/ready", None).await;
+    assert_eq!(rd_status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(rd_body["status"], "degraded");
+
+    // Q-3: a transient `flare --version` failure at startup self-heals once flare becomes available.
+    let heal_flare = deg_dir.join("transient-flare.sh");
+    let heal_store = Arc::new(crate::metrics::tests::recorded());
+    let heal_app = Arc::new(App::new(
+        Config::default(),
+        Flare::cli(heal_flare.clone(), None, Vec::new()),
+        heal_store,
+        Keys::open(&deg_dir).unwrap(),
+        None,
+        deg_dir.join("heal-state"),
+    ));
+    let heal_router = super::router(heal_app.clone());
+    let (st1, b1) = get_json(&heal_router, "/api/ready", None).await;
+    assert_eq!(st1, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(b1["degraded_reasons"], json!(["flare_unavailable"]));
+
+    // Now materialize the flare script and clear cooldown -> /api/ready self-heals to 200 ok.
+    std::fs::write(&heal_flare, "#!/bin/sh\necho 'flare 0.9.9-recovered'\n").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&heal_flare, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    heal_app.reset_flare_version_probe_cooldown().await;
+    let (st2, b2) = get_json(&heal_router, "/api/ready", None).await;
+    assert_eq!(st2, StatusCode::OK);
+    assert_eq!(b2["status"], "ok");
+    assert_eq!(b2["flare"]["version"], "flare 0.9.9-recovered");
+    let _ = std::fs::remove_dir_all(&deg_dir);
+
+    for path in [
+        "/api/cluster",
+        "/api/groups",
+        "/api/metrics",
+        "/api/metrics/stream",
+    ] {
+        let (status, body) = get_json(&router, path, None).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "{path}");
+        assert_eq!(body["error"], "missing or invalid API key");
+        let (status, _) = get_json(&router, path, Some("chu_wrong")).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "{path}");
+    }
+    let (status, _) = get_json(&router, "/api/groups", Some(&key)).await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, body) = get_json(&router, "/api/nothing", Some(&key)).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(body["error"], "no such route");
+}
+
+#[tokio::test]
+async fn key_revocation_takes_effect_asynchronously() {
+    let directory = std::env::temp_dir().join(format!("chaldea-api-revoke-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&directory);
+    let mut keys = Keys::open(&directory).unwrap();
+    let secret = keys.create("test").unwrap();
+    let flare = Flare::cli(
+        PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fake-flare")),
+        Some("sparks".into()),
+        Vec::new(),
+    );
+    let app = Arc::new(App::new(
+        Config::default(),
+        flare,
+        Arc::new(crate::metrics::tests::recorded()),
+        keys,
+        None,
+        directory.join("state"),
+    ));
+    let router = router(app.clone());
+    let (status, _) = get_json(&router, "/api/cluster", Some(&secret)).await;
+    assert_eq!(status, StatusCode::OK);
+
+    // Add a new key and revoke the old one via a separate handle (like `chaldea key`).
+    let mut cli_keys = Keys::open(&directory).unwrap();
+    let added = cli_keys.create("second").unwrap();
+    cli_keys.revoke("test").unwrap();
+    app.keys.lock().unwrap().clear_modified();
+
+    let (status, _) = get_json(&router, "/api/cluster", Some(&secret)).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    let (status, _) = get_json(&router, "/api/cluster", Some(&added)).await;
+    assert_eq!(status, StatusCode::OK);
+    let _ = std::fs::remove_dir_all(&directory);
+}
+
+#[tokio::test]
+async fn groups_list_saved_definitions_with_the_running_launch() {
+    let (router, key) = app("groups", Some("192.0.2.11"));
+    let (status, body) = get_json(&router, "/api/groups", Some(&key)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["cluster"], "sparks");
+    let groups = body["groups"].as_array().unwrap();
+    assert_eq!(groups.len(), 3);
+    assert_eq!(groups[0]["name"], "mimo26f");
+    assert_eq!(groups[0]["state"], "stopped");
+    assert_eq!(groups[0]["launch"], Value::Null);
+    assert_eq!(groups[0]["url"], "http://192.0.2.11:7777");
+    let glm = &groups[2];
+    assert_eq!(glm["state"], "running");
+    assert_eq!(glm["model"], "GLM-5.3-Flash");
+    assert_eq!(glm["launch"]["id"], "glm53f-20261118T044715Z-6014");
+    assert_eq!(glm["launch"]["serving"], true);
+    assert_eq!(
+        glm["launch"]["ranks"],
+        json!([{"node": "spark-0", "rank": 0}, {"node": "spark-1", "rank": 1}])
+    );
+    assert_eq!(body["retained"], json!([]));
+    assert_eq!(body["unreachable"], json!([]));
+}
+
+#[tokio::test]
+async fn cluster_reports_memory_gpus_and_disk() {
+    let (router, key) = app("cluster", None);
+    let (status, body) = get_json(&router, "/api/cluster", Some(&key)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["warning"], Value::Null);
+    let node = &body["nodes"][0];
+    assert_eq!(node["name"], "spark-0");
+    assert_eq!(node["memory_kind"], "unified");
+    assert_eq!(node["memory_total"], 130_661_068_800u64);
+    assert_eq!(node["disk_free"], 1_395_673_260_032u64);
+    assert_eq!(node["gpus"][0]["group"], "glm53f");
+    assert_eq!(node["gpus"][0]["temperature"], 60);
+}
+
+#[tokio::test]
+async fn cores_reports_cached_cores_and_disk_usage() {
+    let (router, key) = app("cores", None);
+    let (status, body) = get_json(&router, "/api/cores", Some(&key)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["cluster"], "sparks");
+    assert_eq!(body["nodes"][0]["name"], "spark-0");
+    assert_eq!(body["nodes"][0]["cache_bytes"], 180_528_123_904u64);
+    assert_eq!(body["nodes"][0]["disk_free"], 1_395_673_260_032u64);
+    assert_eq!(body["nodes"][0]["cores"].as_array().unwrap().len(), 1);
+    assert_eq!(body["nodes"][1]["cache_bytes"], 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn start_succeeds_via_one_shot_metrics_when_stream_is_down() {
+    let directory =
+        std::env::temp_dir().join(format!("chaldea-control-fallback-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&directory);
+    let mut keys = Keys::open(&directory).unwrap();
+    let secret = keys.create("aurora").unwrap();
+    let flare = Flare::cli(
+        PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fake-flare")),
+        Some("sparks".into()),
+        vec![
+            (
+                "FAKE_FLARE_STATE".to_owned(),
+                directory.join("cluster").display().to_string(),
+            ),
+            ("FAKE_FLARE_LOAD".to_owned(), "0.2".to_owned()),
+        ],
+    );
+    // Intentionally do NOT spawn `metrics::supervise`: `store.alive()` stays false until
+    // one-shot `flare orbit metrics` delivers samples.
+    let store = Arc::new(Store::new());
+    let app = App::new(
+        Config {
+            start_timeout_seconds: 20,
+            ..Config::default()
+        },
+        flare,
+        store,
+        keys,
+        None,
+        directory.join("state"),
+    );
+    let router = router(Arc::new(app));
+
+    let (status, _) = post_json(&router, "/api/groups/glm53f/start", &secret, "").await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    let operation = finished(&router, &secret).await;
+    assert_eq!(operation["state"], "succeeded", "{operation}");
+    assert_eq!(operation["phase"], "serving");
+    let _ = std::fs::remove_dir_all(&directory);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn running_operation_can_be_cancelled() {
+    let directory =
+        std::env::temp_dir().join(format!("chaldea-control-cancel-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&directory);
+    let mut keys = Keys::open(&directory).unwrap();
+    let secret = keys.create("aurora").unwrap();
+    let flare = Flare::cli(
+        PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fake-flare")),
+        Some("sparks".into()),
+        vec![
+            (
+                "FAKE_FLARE_STATE".to_owned(),
+                directory.join("cluster").display().to_string(),
+            ),
+            ("FAKE_FLARE_PERIOD".to_owned(), "0.1".to_owned()),
+            ("FAKE_FLARE_LOAD".to_owned(), "0.3".to_owned()),
+        ],
+    );
+    let state_dir = directory.join("state");
+    let store = Arc::new(Store::new());
+    tokio::spawn(crate::metrics::supervise(flare.clone(), store.clone()));
+    let app = App::new(
+        Config {
+            pre_start: vec!["sh".into(), "-c".into(), "sleep 30".into()],
+            pre_start_timeout_seconds: 60,
+            start_timeout_seconds: 20,
+            ..Config::default()
+        },
+        flare,
+        store,
+        keys,
+        None,
+        state_dir.clone(),
+    );
+    let router = router(Arc::new(app));
+
+    // Cancelling when idle returns 409.
+    let (status, _) = post_json(&router, "/api/operation/cancel", &secret, "").await;
+    assert_eq!(status, StatusCode::CONFLICT);
+
+    let (status, _) = post_json(&router, "/api/groups/glm53f/start", &secret, "").await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    tokio::time::sleep(Duration::from_millis(150)).await;
+
+    let (status, _) = post_json(&router, "/api/operation/cancel", &secret, "").await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+
+    let operation = finished(&router, &secret).await;
+    assert_eq!(operation["state"], "cancelled", "{operation}");
+    assert_eq!(operation["error"], "cancelled by aurora");
+    let audit = std::fs::read_to_string(state_dir.join("audit.jsonl")).unwrap();
+    assert!(audit.contains("\"event\":\"cancelled\""), "{audit}");
+    let _ = std::fs::remove_dir_all(&directory);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn unexpected_exit_records_last_crash_and_notifies() {
+    let alerts = Arc::new(Mutex::new(Vec::<(String, String)>::new()));
+    let alerts_ref = alerts.clone();
+    let ntfy_app = axum::Router::new().route(
+        "/alerts",
+        axum::routing::post(move |headers: axum::http::HeaderMap, body: String| {
+            let alerts_ref = alerts_ref.clone();
+            async move {
+                let title = headers
+                    .get("title")
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or("")
+                    .to_owned();
+                alerts_ref.lock().unwrap().push((title, body));
+                "ok"
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let ntfy_addr = listener.local_addr().unwrap();
+    let ntfy_server = tokio::spawn(async move {
+        let _ = axum::serve(listener, ntfy_app).await;
+    });
+
+    let directory = std::env::temp_dir().join(format!("chaldea-crash-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&directory);
+    let mut keys = Keys::open(&directory).unwrap();
+    let secret = keys.create("aurora").unwrap();
+    let flare = Flare::cli(
+        PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fake-flare")),
+        Some("sparks".into()),
+        Vec::new(),
+    );
+    let mut config = Config::default();
+    config.notify.ntfy_url = Some(format!("http://{ntfy_addr}/alerts"));
+    let store = Arc::new(crate::metrics::tests::recorded());
+    let app = Arc::new(App::new(
+        config,
+        flare,
+        store.clone(),
+        keys,
+        None,
+        directory.join("state"),
+    ));
+    let watcher = control::spawn_exit_watcher(app.clone());
+
+    // Simulate rank 0 dying with exit 137 (OOM kill) while no stop/switch operation ran.
+    let mut crashed: Value = serde_json::from_str(
+        include_str!("../../tests/fixtures/metrics-watch.jsonl")
+            .lines()
+            .last()
+            .unwrap(),
+    )
+    .unwrap();
+    crashed["at"] = json!(crashed["at"].as_u64().unwrap() + 1000);
+    for node in crashed["nodes"].as_array_mut().unwrap() {
+        node["groups"][0]["running"] = json!(false);
+        node["groups"][0]["exit"] = json!(137);
+        node["groups"][0]["metrics"] = Value::Null;
+        node["gpus"][0]["group"] = Value::Null;
+    }
+    store.ingest(&serde_json::from_value(crashed).unwrap());
+
+    for _ in 0..40 {
+        if !alerts.lock().unwrap().is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    let received = alerts.lock().unwrap().clone();
+    assert_eq!(received.len(), 1, "{received:?}");
+    assert!(received[0].0.contains("glm53f"));
+    assert!(received[0].1.contains("137"));
+
+    let router = router(app);
+    let (status, body) = get_json(&router, "/api/groups", Some(&secret)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["last_crash"]["group"], "glm53f");
+    assert_eq!(body["last_crash"]["exit"], 137);
+    assert_eq!(body["last_crash"]["likely_oom"], true);
+    assert!(
+        body["last_crash"]["reason"]
+            .as_str()
+            .unwrap_or("")
+            .contains("OOM"),
+        "{body}"
+    );
+    assert!(
+        body["last_crash"]["node_memory_free"]["spark-0"].is_u64(),
+        "{body}"
+    );
+    assert!(received[0].0.contains("OOM-killed"), "{received:?}");
+
+    watcher.abort();
+    ntfy_server.abort();
+    let _ = std::fs::remove_dir_all(&directory);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn busy_group_drains_gracefully_and_stops_once_idle() {
+    let directory = std::env::temp_dir().join(format!("chaldea-drain-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&directory);
+    let mut keys = Keys::open(&directory).unwrap();
+    let secret = keys.create("aurora").unwrap();
+    let flare = Flare::cli(
+        PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fake-flare")),
+        Some("sparks".into()),
+        vec![
+            (
+                "FAKE_FLARE_STATE".to_owned(),
+                directory.join("cluster").display().to_string(),
+            ),
+            ("FAKE_FLARE_PERIOD".to_owned(), "0.1".to_owned()),
+            ("FAKE_FLARE_LOAD".to_owned(), "0.1".to_owned()),
+        ],
+    );
+    let state_dir = directory.join("state");
+    let store = Arc::new(Store::new());
+    let app = Arc::new(App::new(
+        Config {
+            start_timeout_seconds: 20,
+            ..Config::default()
+        },
+        flare.clone(),
+        store.clone(),
+        keys,
+        None,
+        state_dir,
+    ));
+    let router = router(app.clone());
+
+    // Start glm53f on the fake cluster first.
+    let (status, _) = post_json(&router, "/api/groups/glm53f/start", &secret, "").await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    let op = finished(&router, &secret).await;
+    assert_eq!(op["state"], "succeeded", "{op}");
+
+    // Inject a busy live sample (2 active requests) and keep the stream marked alive.
+    let mut busy_sample = flare.metrics_once().await.unwrap();
+    for node in &mut busy_sample.nodes {
+        for g in &mut node.groups {
+            if g.name == "glm53f"
+                && g.rank == 0
+                && let Some(m) = g.metrics.as_mut()
+            {
+                g.metrics_at = Some(g.metrics_at.unwrap_or(busy_sample.at) + 1000);
+                m.active = 2;
+                m.pending = 1;
+            }
+        }
+    }
+    store.ingest(&busy_sample);
+
+    // Plain stop is refused with 409 busy.
+    let (status, body) = post_json(&router, "/api/groups/glm53f/stop", &secret, "{}").await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["busy"]["active"], 2);
+
+    // Drain stop accepts 202 in phase "draining".
+    let (status, body) = post_json(
+        &router,
+        "/api/groups/glm53f/stop",
+        &secret,
+        r#"{"drain":true,"drain_timeout_seconds":10}"#,
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    assert_eq!(body["operation"]["phase"], "draining");
+
+    // Clear active/pending requests on the next sample; drain finishes and stops the group.
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    let mut idle_sample = busy_sample.clone();
+    idle_sample.at += 1000;
+    for node in &mut idle_sample.nodes {
+        for g in &mut node.groups {
+            if g.name == "glm53f"
+                && g.rank == 0
+                && let Some(m) = g.metrics.as_mut()
+            {
+                g.metrics_at = Some(g.metrics_at.unwrap_or(idle_sample.at) + 1000);
+                m.active = 0;
+                m.pending = 0;
+            }
+        }
+    }
+    store.ingest(&idle_sample);
+
+    let op = finished(&router, &secret).await;
+    assert_eq!(op["state"], "succeeded", "{op}");
+    assert_eq!(op["phase"], "stopped", "{op}");
+    let log_joined = op["log"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(log_joined.contains("draining glm53f"), "{log_joined}");
+    assert!(log_joined.contains("drained glm53f"), "{log_joined}");
+
+    let _ = std::fs::remove_dir_all(&directory);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn benchmark_runs_astrolabe_and_captures_report_and_discord_card() {
+    use std::os::unix::fs::PermissionsExt;
+    let directory = std::env::temp_dir().join(format!("chaldea-bench-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&directory);
+    std::fs::create_dir_all(&directory).unwrap();
+    let fake_astrolabe = directory.join("fake-astrolabe");
+    std::fs::write(
+            &fake_astrolabe,
+            "#!/bin/sh\n\
+             if [ \"$1\" = \"--version\" ]; then echo 'astrolabe 0.1.0'; exit 0; fi\n\
+             if [ \"$1\" = \"discord\" ]; then echo '## Astrolabe Summary'; echo 'Smoke 15/15'; exit 0; fi\n\
+             if [ \"$1\" = \"run\" ]; then\n\
+               out=''\n\
+               while [ $# -gt 0 ]; do\n\
+                 if [ \"$1\" = \"--json\" ]; then shift; out=\"$1\"; fi\n\
+                 shift\n\
+               done\n\
+               echo 'running smoke suite...'\n\
+               printf '{\"smoke\":{\"passed\":15,\"total\":15}}' > \"$out\"\n\
+               exit 0\n\
+             fi\n\
+             exit 1\n",
+        )
+        .unwrap();
+    std::fs::set_permissions(&fake_astrolabe, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let mut keys = Keys::open(&directory).unwrap();
+    let secret = keys.create("aurora").unwrap();
+    let flare = Flare::cli(
+        PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fake-flare")),
+        Some("sparks".into()),
+        Vec::new(),
+    );
+    let mut config = Config::default();
+    config.astrolabe.program = fake_astrolabe;
+    let app = App::new(
+        config,
+        flare,
+        Arc::new(crate::metrics::tests::recorded()),
+        keys,
+        None,
+        directory.join("state"),
+    );
+    let router = router(Arc::new(app));
+
+    let (status, body) = get_json(&router, "/api/benchmark", Some(&secret)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["available"], true);
+    assert_eq!(body["version"], "astrolabe 0.1.0");
+
+    let (status, _) = post_json(&router, "/api/benchmark", &secret, r#"{"profile":"bogus"}"#).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    let (status, body) = post_json(
+        &router,
+        "/api/benchmark",
+        &secret,
+        r#"{"profile":"quick","suites":["smoke"]}"#,
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+
+    let mut finished_bench = Value::Null;
+    for _ in 0..80 {
+        let (_, body) = get_json(&router, "/api/benchmark", Some(&secret)).await;
+        if body["current"]["state"] != "running" {
+            finished_bench = body;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(
+        finished_bench["current"]["state"], "succeeded",
+        "{finished_bench}"
+    );
+    assert_eq!(finished_bench["current"]["report"]["smoke"]["passed"], 15);
+    assert!(
+        finished_bench["current"]["discord_card"]
+            .as_str()
+            .unwrap()
+            .contains("Smoke 15/15")
+    );
+    assert_eq!(finished_bench["history"].as_array().unwrap().len(), 1);
+    let _ = std::fs::remove_dir_all(&directory);
+}
+
+#[tokio::test]
+async fn comfy_routes_return_404_when_unconfigured() {
+    let (router, key) = app("no-comfy", None);
+    let (status, _) = get_json(&router, "/api/comfy", Some(&key)).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (status, _) = post_json(&router, "/api/full/start", &key, "").await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn comfy_and_full_operations_enforce_order_busy_warnings_and_logs() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let directory = std::env::temp_dir().join(format!("chaldea-comfy-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&directory);
+    std::fs::create_dir_all(&directory).unwrap();
+    let running_flag = directory.join("comfy.running");
+    let comfy_log = directory.join("comfyui.log");
+    let fake_comfy = directory.join("fake-comfy");
+    std::fs::write(
+        &fake_comfy,
+        format!(
+            "#!/bin/sh\n\
+                 if [ \"$1\" = \"start\" ]; then\n\
+                   touch \"{}\"\n\
+                   echo 'ComfyUI started on :7676' >> \"{}\"\n\
+                   echo 'comfy started'\n\
+                   exit 0\n\
+                 fi\n\
+                 if [ \"$1\" = \"stop\" ]; then\n\
+                   rm -f \"{}\"\n\
+                   echo 'comfy stopped'\n\
+                   exit 0\n\
+                 fi\n\
+                 exit 1\n",
+            running_flag.display(),
+            comfy_log.display(),
+            running_flag.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&fake_comfy, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let busy_jobs = Arc::new(AtomicUsize::new(0));
+    let flag_stats = running_flag.clone();
+    let flag_queue = running_flag.clone();
+    let jobs_ref = busy_jobs.clone();
+    let mock_comfy = axum::Router::new()
+            .route(
+                "/system_stats",
+                axum::routing::get(move || {
+                    let flag = flag_stats.clone();
+                    async move {
+                        if flag.exists() {
+                            (
+                                StatusCode::OK,
+                                r#"{"system":{"comfyui_version":"0.3.21","ram_total":130000000000,"ram_free":15000000000},"devices":[{"vram_total":130000000000,"vram_free":15000000000}]}"#,
+                            )
+                        } else {
+                            (StatusCode::SERVICE_UNAVAILABLE, "{}")
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/queue",
+                axum::routing::get(move || {
+                    let flag = flag_queue.clone();
+                    let jobs = jobs_ref.clone();
+                    async move {
+                        if !flag.exists() {
+                            return (StatusCode::SERVICE_UNAVAILABLE, "{}".to_owned());
+                        }
+                        let n = jobs.load(Ordering::Relaxed);
+                        let items: Vec<Value> = (0..n).map(|i| json!([i])).collect();
+                        (
+                            StatusCode::OK,
+                            json!({"queue_running": items, "queue_pending": []}).to_string(),
+                        )
+                    }
+                }),
+            );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let comfy_addr = listener.local_addr().unwrap();
+    let comfy_server = tokio::spawn(async move {
+        let _ = axum::serve(listener, mock_comfy).await;
+    });
+
+    let mut keys = Keys::open(&directory).unwrap();
+    let secret = keys.create("aurora").unwrap();
+    let flare = Flare::cli(
+        PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fake-flare")),
+        Some("sparks".into()),
+        vec![
+            (
+                "FAKE_FLARE_STATE".to_owned(),
+                directory.join("cluster").display().to_string(),
+            ),
+            ("FAKE_FLARE_PERIOD".to_owned(), "0.1".to_owned()),
+            ("FAKE_FLARE_LOAD".to_owned(), "0.2".to_owned()),
+        ],
+    );
+    let comfy_cfg = crate::config::ComfyConfig {
+        url: format!("http://{comfy_addr}"),
+        start: vec![fake_comfy.display().to_string(), "start".into()],
+        stop: vec![fake_comfy.display().to_string(), "stop".into()],
+        log: Some(comfy_log.clone()),
+        default_group: Some("glm53f".into()),
+        start_timeout_seconds: 15,
+        stop_timeout_seconds: 15,
+        ..crate::config::ComfyConfig::default()
+    };
+    let config = Config {
+        start_timeout_seconds: 20,
+        comfy: Some(comfy_cfg),
+        ..Config::default()
+    };
+    let store = Arc::new(Store::new());
+    tokio::spawn(crate::metrics::supervise(flare.clone(), store.clone()));
+    let app = App::new(config, flare, store, keys, None, directory.join("state"));
+    let router = router(Arc::new(app));
+
+    // 1. Full start using default_group (`glm53f`): Flare first, then ComfyUI.
+    let (status, _) = post_json(&router, "/api/full/start", &secret, "").await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    let op = finished(&router, &secret).await;
+    assert_eq!(op["state"], "succeeded", "{op}");
+    assert_eq!(op["phase"], "ready");
+    let log: Vec<&str> = op["log"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    let flare_pos = log
+        .iter()
+        .position(|l| l.contains("flare orbit run --name glm53f"))
+        .unwrap();
+    let comfy_pos = log
+        .iter()
+        .position(|l| l.contains("fake-comfy start"))
+        .unwrap();
+    assert!(
+        flare_pos < comfy_pos,
+        "Flare must start before ComfyUI: {log:?}"
+    );
+
+    // 2. GET /api/comfy and GET /api/comfy/logs both work.
+    let (status, body) = get_json(&router, "/api/comfy", Some(&secret)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["state"], "ready");
+    assert_eq!(body["version"], "0.3.21");
+
+    let log_req = axum::http::Request::builder()
+        .uri("/api/comfy/logs")
+        .header("authorization", format!("Bearer {secret}"))
+        .body(Body::empty())
+        .unwrap();
+    let log_resp = router.clone().oneshot(log_req).await.unwrap();
+    assert_eq!(log_resp.status(), StatusCode::OK);
+    let mut log_body = log_resp.into_body();
+    let frame = tokio::time::timeout(Duration::from_secs(3), log_body.frame())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let text = std::str::from_utf8(frame.data_ref().unwrap()).unwrap();
+    assert!(text.contains("ComfyUI started on :7676"), "{text}");
+    drop(log_body);
+
+    // 3. Plain Flare switch while ComfyUI runs succeeds with a KV-cache warning.
+    let (status, body) = post_json(&router, "/api/switch", &secret, r#"{"to":"mimo26f"}"#).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    assert!(
+        body["warning"]
+            .as_str()
+            .unwrap_or("")
+            .contains("ComfyUI is running"),
+        "{body}"
+    );
+    assert_eq!(finished(&router, &secret).await["state"], "succeeded");
+
+    // 4. Busy check blocks both /api/comfy/stop and /api/full/stop unless forced.
+    busy_jobs.store(2, Ordering::Relaxed);
+    let (status, body) = post_json(&router, "/api/comfy/stop", &secret, "").await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["busy"]["service"], "comfy");
+    assert_eq!(body["busy"]["running"], 2);
+    let (status, body) = post_json(&router, "/api/full/stop", &secret, "").await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["busy"]["service"], "comfy");
+
+    // 5. Forced full stop stops ComfyUI FIRST, then Flare.
+    let (status, _) = post_json(&router, "/api/full/stop", &secret, r#"{"force":true}"#).await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    let op = finished(&router, &secret).await;
+    assert_eq!(op["state"], "succeeded", "{op}");
+    let log: Vec<&str> = op["log"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    let comfy_stop_pos = log
+        .iter()
+        .position(|l| l.contains("fake-comfy stop"))
+        .unwrap();
+    let flare_stop_pos = log
+        .iter()
+        .position(|l| l.contains("flare orbit stop mimo26f"))
+        .unwrap();
+    assert!(
+        comfy_stop_pos < flare_stop_pos,
+        "ComfyUI must stop before Flare: {log:?}"
+    );
+
+    // 6. Full restart brings both back cleanly.
+    busy_jobs.store(0, Ordering::Relaxed);
+    let (status, _) = post_json(
+        &router,
+        "/api/full/restart",
+        &secret,
+        r#"{"group":"glm53f"}"#,
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    let op = finished(&router, &secret).await;
+    assert_eq!(op["state"], "succeeded", "{op}");
+    assert_eq!(op["phase"], "ready");
+
+    comfy_server.abort();
+    let _ = std::fs::remove_dir_all(&directory);
+}
+
+#[tokio::test]
+async fn metrics_return_the_requested_window() {
+    let (router, key) = app("metrics", None);
+    let (_, body) = get_json(&router, "/api/metrics?window=5&group=glm53f", Some(&key)).await;
+    assert_eq!(body["window_seconds"], 5);
+    let group = &body["groups"]["glm53f"];
+    // The window counts back from the controller's clock at the last sample; rank zero's
+    // metrics were read half a second before it, so five of its reads fall inside.
+    assert_eq!(group["series"]["at"].as_array().unwrap().len(), 5);
+    assert_eq!(
+        body["nodes"]["spark-0"]["series"]["at"]
+            .as_array()
+            .unwrap()
+            .len(),
+        6
+    );
+    assert!(group["peaks"]["generation_tps"]["value"].as_f64().unwrap() > 0.0);
+    let (_, body) = get_json(&router, "/api/metrics?window=999999", Some(&key)).await;
+    assert_eq!(body["window_seconds"], 3600);
+    let (_, body) = get_json(&router, "/api/metrics?group=absent", Some(&key)).await;
+    assert_eq!(body["groups"], json!({}));
+    assert!(body["nodes"]["spark-1"]["series"]["at"].is_array());
+}
+
+#[test]
+fn a_public_host_replaces_the_node_name_in_urls() {
+    assert_eq!(
+        with_host("http://spark-0:7777", "192.0.2.11"),
+        "http://192.0.2.11:7777"
+    );
+    assert_eq!(
+        with_host("http://[::1]:8000", "sparks.lan"),
+        "http://sparks.lan:8000"
+    );
+    assert_eq!(with_host("http://spark-0", "a"), "http://a");
+    assert_eq!(with_host("spark-0", "a"), "spark-0");
+}
+
+#[tokio::test]
+async fn tools_endpoint_probes_builtin_and_custom_entries() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = std::env::temp_dir().join(format!("chaldea-tools-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let fake_tool = dir.join("my-tool");
+    std::fs::write(&fake_tool, "#!/bin/sh\necho 'my-tool 1.2.3'\n").unwrap();
+    std::fs::set_permissions(&fake_tool, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let mut keys = Keys::open(&dir).unwrap();
+    let secret = keys.create("aurora").unwrap();
+    let flare = Flare::cli(
+        PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fake-flare")),
+        Some("sparks".into()),
+        Vec::new(),
+    );
+    let config = Config {
+        tools: vec![
+            crate::config::ToolEntry {
+                name: "corona".into(),
+                program: None,
+                version_args: None,
+                description: None,
+                check: None,
+                repo: None,
+                package: None,
+                install_hint: None,
+                enabled: Some(false),
+            },
+            crate::config::ToolEntry {
+                name: "my-tool".into(),
+                program: Some(fake_tool),
+                version_args: Some(vec!["--version".into()]),
+                description: Some("Custom test tool".into()),
+                check: Some(crate::config::ToolCheckKind::None),
+                repo: None,
+                package: None,
+                install_hint: None,
+                enabled: None,
+            },
+        ],
+        ..Config::default()
+    };
+    let app = Arc::new(App::new(
+        config,
+        flare,
+        Arc::new(Store::new()),
+        keys,
+        None,
+        dir.join("state"),
+    ));
+    let router = router(app);
+
+    let (status, body) = get_json(&router, "/api/tools", Some(&secret)).await;
+    assert_eq!(status, StatusCode::OK);
+    let list = body["tools"].as_array().unwrap();
+    assert!(!list.iter().any(|t| t["name"] == "corona"));
+    let mine = list.iter().find(|t| t["name"] == "my-tool").unwrap();
+    assert_eq!(mine["installed"], true);
+    assert_eq!(mine["version"], "my-tool 1.2.3");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn maintenance_pauses_at_reboot_gate_and_reboots_only_after_confirm() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = std::env::temp_dir().join(format!("chaldea-maint-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let reboot_flag = dir.join("rebooted.flag");
+    let fake_helper = dir.join("fake-spark-update");
+    std::fs::write(
+        &fake_helper,
+        format!(
+            "#!/bin/sh\n\
+                 if [ \"$1\" = \"upgrade\" ]; then\n\
+                   echo 'apt-get update ok'\n\
+                   echo 'fwupdmgr upgrade ok'\n\
+                   echo 'REBOOT_REQUIRED=1'\n\
+                   exit 0\n\
+                 fi\n\
+                 if [ \"$1\" = \"reboot\" ]; then\n\
+                   touch \"{}\"\n\
+                   echo 'reboot scheduled'\n\
+                   exit 0\n\
+                 fi\n\
+                 exit 2\n",
+            reboot_flag.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&fake_helper, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let mut keys = Keys::open(&dir).unwrap();
+    let secret = keys.create("aurora").unwrap();
+    let flare = Flare::cli(
+        PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fake-flare")),
+        Some("sparks".into()),
+        Vec::new(),
+    );
+    let local_node = crate::sys::hostname_short();
+    let mut config = Config::default();
+    config.maintenance.upgrade_cmd = vec![fake_helper.display().to_string(), "upgrade".into()];
+    config.maintenance.reboot_cmd = vec![fake_helper.display().to_string(), "reboot".into()];
+    config.maintenance.nodes = vec![local_node.clone()];
+
+    // Store with a serving model verifies busy refusal unless `force=true`.
+    let store = Arc::new(crate::metrics::tests::recorded());
+    let app = Arc::new(App::new(
+        config,
+        flare,
+        store,
+        keys,
+        None,
+        dir.join("state"),
+    ));
+    let router = router(app);
+
+    let (status, _) = post_json(&router, "/api/maintenance/update", &secret, "{}").await;
+    assert_eq!(status, StatusCode::CONFLICT);
+
+    let (status, body) = post_json(
+        &router,
+        "/api/maintenance/update",
+        &secret,
+        r#"{"force":true}"#,
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+
+    let mut job = Value::Null;
+    for _ in 0..80 {
+        let (_, body) = get_json(&router, "/api/maintenance", Some(&secret)).await;
+        if body["job"]["state"] == "awaiting_reboot" {
+            job = body["job"].clone();
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert_eq!(job["state"], "awaiting_reboot", "{job}");
+    assert_eq!(job["any_needs_reboot"], true);
+    assert_eq!(job["nodes"][&local_node]["status"], "upgraded");
+    assert!(
+        !reboot_flag.exists(),
+        "upgrade must never reboot without explicit confirmation"
+    );
+
+    // Explicitly confirm reboot.
+    let (status, body) = post_json(
+        &router,
+        "/api/maintenance/reboot",
+        &secret,
+        r#"{"force":true}"#,
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+
+    for _ in 0..80 {
+        let (_, body) = get_json(&router, "/api/maintenance", Some(&secret)).await;
+        if body["job"]["state"] == "succeeded" {
+            job = body["job"].clone();
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert_eq!(job["state"], "succeeded", "{job}");
+    assert_eq!(job["nodes"][&local_node]["status"], "rebooted");
+    assert!(reboot_flag.exists());
+
+    // Dismiss path check: start another update and dismiss without rebooting.
+    let (status, _) = post_json(
+        &router,
+        "/api/maintenance/update",
+        &secret,
+        r#"{"force":true}"#,
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    for _ in 0..80 {
+        let (_, body) = get_json(&router, "/api/maintenance", Some(&secret)).await;
+        if body["job"]["state"] == "awaiting_reboot" {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    let (status, body) = post_json(&router, "/api/maintenance/dismiss", &secret, "").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["job"]["state"], "completed_no_reboot");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn catalog_diffs_forks_tracks_local_revisions_downloads_and_deletes_safely() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = std::env::temp_dir().join(format!("chaldea-catalog-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let models_dir = dir.join("models");
+    let main_repo = dir.join("recipes-main");
+    let fork_repo = dir.join("recipes-fork");
+    std::fs::create_dir_all(&models_dir).unwrap();
+    std::fs::create_dir_all(main_repo.join("hyperflare_recipes/recipes/glm53")).unwrap();
+    std::fs::create_dir_all(fork_repo.join("hyperflare_recipes/recipes/glm53")).unwrap();
+    std::fs::create_dir_all(fork_repo.join("hyperflare_recipes/recipes/custom_exp")).unwrap();
+
+    std::fs::write(
+        main_repo.join("hyperflare_recipes/recipes/glm53/recipe.py"),
+        r#"
+RECIPE = Recipe(
+    name="glm53",
+    served_model_name="GLM-5.3-Flash",
+    checkpoints=(
+        Checkpoint(
+            alias="glm-5.3-flash",
+            repository="nvidia/GLM-5.3-Flash-FP4-Local",
+            revision="1111111111111111111111111111111111111111",
+            stored_bytes=1024,
+            device_bytes=1024,
+        ),
+    ),
+    context=1048576,
+    ranks={1: _c(), 2: _c(), 4: _c()},
+)
+"#,
+    )
+    .unwrap();
+    // Fork overrides glm53 revision AND adds a brand-new recipe.
+    std::fs::write(
+        fork_repo.join("hyperflare_recipes/recipes/glm53/recipe.py"),
+        r#"
+RECIPE = Recipe(
+    name="glm53",
+    served_model_name="GLM-5.3-Flash",
+    checkpoints=(
+        Checkpoint(
+            alias="glm-5.3-flash",
+            repository="nvidia/GLM-5.3-Flash-FP4-Local",
+            revision="2222222222222222222222222222222222222222",
+            stored_bytes=1024,
+            device_bytes=1024,
+        ),
+    ),
+    context=1048576,
+    ranks={2: _c(), 4: _c()},
+)
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        fork_repo.join("hyperflare_recipes/recipes/custom_exp/recipe.py"),
+        r#"
+RECIPE = Recipe(
+    name="custom_exp",
+    served_model_name="Custom-Exp",
+    checkpoints=(
+        Checkpoint(
+            alias="custom-exp",
+            repository="myorg/Custom-Exp-NVFP4",
+            revision="3333333333333333333333333333333333333333",
+            stored_bytes=2048,
+            device_bytes=2048,
+        ),
+    ),
+    context=262144,
+    ranks={1: _c(), 2: _c()},
+)
+"#,
+    )
+    .unwrap();
+
+    // Fake `hf` CLI that writes a dummy file into `--local-dir`.
+    let fake_hf = dir.join("fake-hf");
+    std::fs::write(
+        &fake_hf,
+        "#!/bin/sh\n\
+             # hf download REPO --revision REV --local-dir DIR\n\
+             echo \"downloading $2 @ $4 into $6\"\n\
+             mkdir -p \"$6\"\n\
+             echo '{\"arch\":\"glm\"}' > \"$6/config.json\"\n\
+             exit 0\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&fake_hf, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let mut keys = Keys::open(&dir).unwrap();
+    let secret = keys.create("aurora").unwrap();
+    let flare = Flare::cli(
+        PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fake-flare")),
+        Some("sparks".into()),
+        Vec::new(),
+    );
+    let mut config = Config::default();
+    let cores_dir = dir.join("local-cores");
+    std::fs::create_dir_all(&cores_dir).unwrap();
+    config.catalog.models_dir = models_dir.clone();
+    config.catalog.cores_dir = Some(cores_dir.clone());
+    config.catalog.hf_program = fake_hf;
+    config.catalog.recipes = vec![
+        crate::config::RecipeSourceConfig {
+            name: "main".into(),
+            repo: None,
+            branch: "main".into(),
+            local_path: Some(main_repo),
+        },
+        crate::config::RecipeSourceConfig {
+            name: "my-fork".into(),
+            repo: None,
+            branch: "main".into(),
+            local_path: Some(fork_repo),
+        },
+    ];
+
+    let app = Arc::new(App::new(
+        config,
+        flare,
+        Arc::new(Store::new()),
+        keys,
+        None,
+        dir.join("state"),
+    ));
+    let router = router(app);
+
+    let (status, cat) = get_json(&router, "/api/catalog/recipes?refresh=1", Some(&secret)).await;
+    assert_eq!(status, StatusCode::OK);
+    let recipes = cat["recipes"].as_array().unwrap();
+    assert_eq!(recipes.len(), 3, "{cat}");
+    let main_glm = recipes
+        .iter()
+        .find(|r| r["source_kind"] == "main" && r["alias"] == "glm-5.3-flash")
+        .unwrap();
+    assert_eq!(main_glm["local_status"], "not_downloaded");
+    assert!(
+            main_glm["hf_command"]
+                .as_str()
+                .unwrap()
+                .contains("hf download nvidia/GLM-5.3-Flash-FP4-Local --revision 1111111111111111111111111111111111111111 --local-dir")
+        );
+    let fork_glm = recipes
+        .iter()
+        .find(|r| r["source_kind"] == "fork_override" && r["alias"] == "glm-5.3-flash")
+        .unwrap();
+    assert_eq!(fork_glm["source_name"], "my-fork");
+    assert_eq!(
+        fork_glm["overrides_revision"],
+        "1111111111111111111111111111111111111111"
+    );
+    let fork_custom = recipes
+        .iter()
+        .find(|r| r["source_kind"] == "fork_new" && r["alias"] == "custom-exp")
+        .unwrap();
+    assert_eq!(fork_custom["source_name"], "my-fork");
+
+    // Download the main revision via POST /api/downloads.
+    let (status, dl) = post_json(
+            &router,
+            "/api/downloads",
+            &secret,
+            r#"{"repository":"nvidia/GLM-5.3-Flash-FP4-Local","revision":"1111111111111111111111111111111111111111","source":"main"}"#,
+        )
+        .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{dl}");
+
+    for _ in 0..80 {
+        let (_, st) = get_json(&router, "/api/downloads", Some(&secret)).await;
+        if st["current"]["state"] == "succeeded" {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    // Catalog now sees main as `up_to_date` and fork_override as `update_available`!
+    let (_, cat2) = get_json(&router, "/api/catalog/recipes", Some(&secret)).await;
+    let r2 = cat2["recipes"].as_array().unwrap();
+    let main2 = r2
+        .iter()
+        .find(|r| r["source_kind"] == "main" && r["alias"] == "glm-5.3-flash")
+        .unwrap();
+    let fork2 = r2
+        .iter()
+        .find(|r| r["source_kind"] == "fork_override" && r["alias"] == "glm-5.3-flash")
+        .unwrap();
+    assert_eq!(main2["local_status"], "up_to_date", "{cat2}");
+    assert_eq!(fork2["local_status"], "update_available", "{cat2}");
+    assert_eq!(cat2["local_dirs"].as_array().unwrap().len(), 1);
+
+    // Path traversal is rejected; missing confirm is rejected; confirm=true deletes cleanly.
+    let (status, _) = post_json(
+        &router,
+        "/api/models/delete",
+        &secret,
+        r#"{"dir_name":"../escape","confirm":true}"#,
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    let (status, _) = post_json(
+        &router,
+        "/api/models/delete",
+        &secret,
+        r#"{"dir_name":"GLM-5.3-Flash-FP4-Local","confirm":false}"#,
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    let (status, del) = post_json(
+        &router,
+        "/api/models/delete",
+        &secret,
+        r#"{"dir_name":"GLM-5.3-Flash-FP4-Local","confirm":true}"#,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{del}");
+    assert_eq!(del["deleted"], "GLM-5.3-Flash-FP4-Local");
+    assert_eq!(del["target"], "models");
+    assert!(!models_dir.join("GLM-5.3-Flash-FP4-Local").exists());
+
+    // HF download of a FLARE core repo auto-routes to local `cores_dir` (never NFS `models_dir`)
+    // and `POST /api/models/delete` with `target: "cores"` safely removes it.
+    let (status, core_dl) = post_json(
+            &router,
+            "/api/downloads",
+            &secret,
+            r#"{"repository":"JMNI-Labs/Qwen3.8-Flash-Next-CSF-QAD-FLARE","revision":"gb10-tp2","mode":"hf"}"#,
+        )
+        .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{core_dl}");
+    assert_eq!(core_dl["job"]["target"], "cores");
+    assert_eq!(
+        core_dl["job"]["dir_name"],
+        "Qwen3.8-Flash-Next-CSF-QAD-FLARE-gb10-tp2"
+    );
+    for _ in 0..80 {
+        let (_, st) = get_json(&router, "/api/downloads", Some(&secret)).await;
+        if st["current"]["state"] != "running" {
+            assert_eq!(st["current"]["state"], "succeeded", "{st}");
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(
+        cores_dir
+            .join("Qwen3.8-Flash-Next-CSF-QAD-FLARE-gb10-tp2")
+            .is_dir()
+    );
+    assert!(
+        !models_dir
+            .join("Qwen3.8-Flash-Next-CSF-QAD-FLARE-gb10-tp2")
+            .exists()
+    );
+
+    let (status, del_core) = post_json(
+            &router,
+            "/api/models/delete",
+            &secret,
+            r#"{"dir_name":"Qwen3.8-Flash-Next-CSF-QAD-FLARE-gb10-tp2","target":"cores","confirm":true}"#,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{del_core}");
+    assert_eq!(del_core["target"], "cores");
+    assert!(
+        !cores_dir
+            .join("Qwen3.8-Flash-Next-CSF-QAD-FLARE-gb10-tp2")
+            .exists()
+    );
+
+    // Inspect rejects invalid HF links with 400.
+    let (status, _) = get_json(
+        &router,
+        "/api/catalog/cores/inspect?url=not-a-repo",
+        Some(&secret),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    // Download mode "flare" runs `flare download <repo> --revision <rev>` cleanly.
+    let fake_flare_dl = dir.join("fake-flare-dl");
+    std::fs::write(
+        &fake_flare_dl,
+        "#!/bin/sh\n\
+             if [ \"$1\" = \"download\" ]; then\n\
+               echo \"downloading core $2 @ $4\" >&2\n\
+               echo \"/cache/cores/$2-$4\"\n\
+               exit 0\n\
+             fi\n\
+             exit 1\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&fake_flare_dl, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let mut keys2 = Keys::open(&dir.join("k2")).unwrap();
+    let secret2 = keys2.create("aurora").unwrap();
+    let flare2 = Flare::cli(fake_flare_dl, Some("sparks".into()), Vec::new());
+    let app2 = Arc::new(App::new(
+        Config::default(),
+        flare2,
+        Arc::new(Store::new()),
+        keys2,
+        None,
+        dir.join("state2"),
+    ));
+    let router2 = super::router(app2);
+    let (status, dl2) = post_json(
+            &router2,
+            "/api/downloads",
+            &secret2,
+            r#"{"repository":"JMNI-Labs/Qwen3.8-Flash-Next-CSF-QAD-FLARE","revision":"gb10-tp2","mode":"flare"}"#,
+        )
+        .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{dl2}");
+    assert_eq!(dl2["job"]["mode"], "flare");
+    assert_eq!(dl2["job"]["target"], "flare_cache");
+    let mut finished_dl = Value::Null;
+    for _ in 0..80 {
+        let (_, st) = get_json(&router2, "/api/downloads", Some(&secret2)).await;
+        if st["current"]["state"] != "running" {
+            finished_dl = st["current"].clone();
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert_eq!(finished_dl["state"], "succeeded", "{finished_dl}");
+    assert!(
+        finished_dl["log"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|l| l.as_str().is_some_and(|s| s.contains("/cache/cores/")))
+    );
+
+    // `POST /api/cores/push` stages cores directly onto target Sparks' local NVMe caches
+    // via `flare orbit push`, validating ring topology (rejects diagonal, auto-adds --roce-chain).
+    let fake_push = dir.join("fake-flare-push");
+    std::fs::write(
+        &fake_push,
+        "#!/bin/sh\n\
+             if [ \"$1\" = \"orbit\" ] && [ \"$2\" = \"push\" ]; then\n\
+               echo \"PUSH_ARGS: $*\"\n\
+               exit 0\n\
+             fi\n\
+             if [ \"$1\" = \"orbit\" ] && [ \"$2\" = \"cores\" ]; then\n\
+               cat \"$(dirname \"$0\")/cores.json\"\n\
+               exit 0\n\
+             fi\n\
+             exit 1\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&fake_push, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::write(
+            dir.join("cores.json"),
+            r#"{"cluster":"sparks","nodes":[{"name":"spark-0","reachable":true,"free_bytes":1000,"cores":[]},{"name":"spark-2","reachable":true,"free_bytes":2000,"cores":[{"name":"qwen38-gb10-tp2","files":[{"name":"qwen38-gb10-tp2.safetensors","size":500}],"verified":true,"bytes":500}]},{"name":"spark-3","reachable":true,"free_bytes":2000,"cores":[{"name":"qwen38-gb10-tp2","files":[{"name":"qwen38-gb10-tp2.safetensors","size":250}],"verified":true,"bytes":250}]}]}"#,
+        )
+        .unwrap();
+    let cold_dir = dir.join("cold-nfs");
+    let cold_ckpt = cold_dir.join("Qwen3-32B-Source");
+    let cold_core = cold_dir.join("Qwen3-32B-FLARE");
+    std::fs::create_dir_all(&cold_ckpt).unwrap();
+    std::fs::create_dir_all(&cold_core).unwrap();
+    std::fs::write(cold_ckpt.join("config.json"), "{}").unwrap();
+    std::fs::write(cold_core.join("model.safetensors"), "fake-core").unwrap();
+    std::fs::write(cold_core.join("publisher.json"), "{}").unwrap();
+
+    let mut cfg3 = Config::default();
+    cfg3.catalog.models_dir = cold_dir.clone();
+    cfg3.catalog.cores_dir = Some(dir.join("hot-cores"));
+    cfg3.topology.kind = crate::config::TopologyKind::Ring;
+    cfg3.topology.nodes = vec![
+        "spark-0".into(),
+        "spark-1".into(),
+        "spark-2".into(),
+        "spark-3".into(),
+    ];
+    let mut keys3 = Keys::open(&dir.join("k3")).unwrap();
+    let secret3 = keys3.create("aurora").unwrap();
+    let flare3 = Flare::cli(fake_push, Some("sparks".into()), Vec::new());
+    let app3 = Arc::new(App::new(
+        cfg3,
+        flare3,
+        Arc::new(Store::new()),
+        keys3,
+        None,
+        dir.join("state3"),
+    ));
+    let router3 = super::router(app3);
+
+    // Diagonal TP2 push on ring is rejected.
+    let (status, _) = post_json(
+        &router3,
+        "/api/cores/push",
+        &secret3,
+        r#"{"core":"JMNI-Labs/Qwen3.8-FLARE","nodes":["spark-0","spark-2"],"revision":"gb10-tp2"}"#,
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    // Valid TP2 push onto spark-2,spark-3 runs `flare orbit push` cleanly.
+    let (status, pushed) = post_json(
+            &router3,
+            "/api/cores/push",
+            &secret3,
+            r#"{"core":"JMNI-Labs/Qwen3.8-FLARE","nodes":["spark-2","spark-3"],"revision":"gb10-tp2","transfer_streams":8}"#,
+        )
+        .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{pushed}");
+    assert_eq!(pushed["job"]["mode"], "orbit_push");
+    assert_eq!(pushed["job"]["target"], "orbit_nodes");
+    assert_eq!(pushed["job"]["target_nodes"], json!(["spark-2", "spark-3"]));
+    let mut finished_push = Value::Null;
+    for _ in 0..80 {
+        let (_, st) = get_json(&router3, "/api/downloads", Some(&secret3)).await;
+        if st["current"]["state"] != "running" {
+            finished_push = st["current"].clone();
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert_eq!(finished_push["state"], "succeeded", "{finished_push}");
+    let log_joined: String = finished_push["log"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+            log_joined.contains("orbit push JMNI-Labs/Qwen3.8-FLARE --to spark-2,spark-3 --transfer-streams 8 --revision gb10-tp2"),
+            "{log_joined}"
+        );
+
+    // `GET /api/catalog/inventory` returns cold storage classification + per-node NVMe caches + `by_core` matrix.
+    let (status, inv) = get_json(&router3, "/api/catalog/inventory", Some(&secret3)).await;
+    assert_eq!(status, StatusCode::OK, "{inv}");
+    let cold_items = inv["cold_storage"]["items"].as_array().unwrap();
+    assert_eq!(cold_items.len(), 2);
+    let ckpt_item = cold_items
+        .iter()
+        .find(|i| i["dir_name"] == "Qwen3-32B-Source")
+        .unwrap();
+    assert_eq!(ckpt_item["kind"], "ignition_checkpoint");
+    let core_item = cold_items
+        .iter()
+        .find(|i| i["dir_name"] == "Qwen3-32B-FLARE")
+        .unwrap();
+    assert_eq!(core_item["kind"], "flare_core");
+    assert!(
+        core_item["promotable_core_path"]
+            .as_str()
+            .unwrap()
+            .ends_with("Qwen3-32B-FLARE/model.safetensors")
+    );
+    assert_eq!(inv["nodes"].as_array().unwrap().len(), 3);
+    let by_core = inv["by_core"].as_array().unwrap();
+    assert_eq!(by_core.len(), 1);
+    assert_eq!(by_core[0]["name"], "qwen38-gb10-tp2");
+    assert_eq!(by_core[0]["display_name"], "qwen38-gb10-tp2.safetensors");
+    assert_eq!(by_core[0]["nodes"], json!(["spark-2", "spark-3"]));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+async fn delete_json(router: &Router, path: &str, key: &str) -> (StatusCode, Value) {
+    let request = axum::http::Request::builder()
+        .method("DELETE")
+        .uri(path)
+        .header("authorization", format!("Bearer {key}"))
+        .body(Body::empty())
+        .unwrap();
+    let response = router.clone().oneshot(request).await.unwrap();
+    let status = response.status();
+    let bytes = response.into_body().collect().await.unwrap().to_bytes();
+    (status, serde_json::from_slice(&bytes).unwrap())
+}
+
+#[tokio::test]
+async fn group_builder_launch_rm_ping_audit_and_config_routes() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = std::env::temp_dir().join(format!("chaldea-api-4b-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    // Spawn a local mock OpenAI server to test `POST /api/groups/{name}/ping`.
+    let mock_openai = Router::new()
+        .route(
+            "/v1/models",
+            get(|| async {
+                Json(json!({
+                    "object": "list",
+                    "data": [{"id": "GLM-5.3-Flash", "max_model_len": 262144}]
+                }))
+            }),
+        )
+        .route(
+            "/v1/chat/completions",
+            post(|| async {
+                Json(json!({
+                    "id": "chatcmpl-ping",
+                    "choices": [{
+                        "index": 0,
+                        "message": {"role": "assistant", "content": "OK"},
+                        "finish_reason": "length"
+                    }]
+                }))
+            }),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mock_addr = listener.local_addr().unwrap();
+    let mock_task = tokio::spawn(async move {
+        let _ = axum::serve(listener, mock_openai).await;
+    });
+
+    // Fake `flare` script supporting `orbit ls --json`, `orbit run ... --dry-run`, and `orbit rm`.
+    let fake_flare = dir.join("fake-flare");
+    let ls_json = json!({
+        "cluster": "sparks",
+        "saved": [
+            {
+                "name": "glm",
+                "state": "running",
+                "model": "GLM-5.3-Flash",
+                "url": format!("http://127.0.0.1:{}", mock_addr.port()),
+                "core": "/cores/glm",
+                "nodes": ["spark-0", "spark-1"]
+            },
+            {
+                "name": "qwen-old",
+                "state": "stopped",
+                "model": "Qwen3.8",
+                "url": null,
+                "core": "/cores/qwen",
+                "nodes": ["spark-2", "spark-3"]
+            }
+        ],
+        "nodes": [
+            {
+                "name": "spark-0",
+                "reachable": true,
+                "groups": [{
+                    "id": "g-1", "name": "glm", "running": true, "rank": 0,
+                    "uptime_seconds": 120, "model": "GLM-5.3-Flash"
+                }]
+            },
+            {
+                "name": "spark-1",
+                "reachable": true,
+                "groups": [{
+                    "id": "g-1", "name": "glm", "running": true, "rank": 1,
+                    "uptime_seconds": 120, "model": "GLM-5.3-Flash"
+                }]
+            }
+        ]
+    })
+    .to_string();
+    std::fs::write(
+        &fake_flare,
+        format!(
+            "#!/bin/sh\n\
+                 shift\n\
+                 case \"$1\" in\n\
+                   ls) printf '%s\\n' '{ls_json}'; exit 0 ;;\n\
+                   run) echo \"dry-run placement ok: $*\"; exit 0 ;;\n\
+                   rm) echo \"removed group $2\"; exit 0 ;;\n\
+                   *) exit 1 ;;\n\
+                 esac\n"
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&fake_flare, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let state_dir = dir.join("state");
+    std::fs::create_dir_all(&state_dir).unwrap();
+    let mut keys = Keys::open(&state_dir).unwrap();
+    let secret = keys.create("aurora").unwrap();
+    let mut config = Config::default();
+    config.notify.ntfy_url = Some("http://192.0.2.10:8080/chaldea".into());
+    config.notify.token = Some("super-secret-ntfy-token-12345".into());
+    config.tls = Some(crate::config::TlsConfig {
+        cert: PathBuf::from("/etc/chaldea/cert.pem"),
+        key: PathBuf::from("/etc/chaldea/key.pem"),
+    });
+
+    let flare = Flare::cli(fake_flare, Some("sparks".into()), Vec::new());
+    let app = Arc::new(App::new(
+        config,
+        flare,
+        Arc::new(Store::new()),
+        keys,
+        Some("flare fake".into()),
+        state_dir.clone(),
+    ));
+    let router = super::router(app);
+
+    // 1. Command builder: valid spec + injection rejection.
+    let (status, built) = post_json(
+        &router,
+        "/api/groups/build-command",
+        &secret,
+        r#"{
+                "core": "JMNI-Labs/Qwen3.8-Flash-Next-CSF-QAD-FLARE@gb10-tp2",
+                "nodes": ["spark-2", "spark-3"],
+                "name": "qwen38",
+                "persistent": true,
+                "embedding_table_storage": "disk",
+                "embedding_table_cache_size": "32G",
+                "embedding_table_resident_scales": true,
+                "lossless_kv_compression": "gpu"
+            }"#,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{built}");
+    assert_eq!(built["persistent"], true);
+    let cmd_str = built["command"].as_str().unwrap();
+    assert!(cmd_str.contains("--nodes spark-2,spark-3"), "{cmd_str}");
+    assert!(cmd_str.contains("--name qwen38"), "{cmd_str}");
+    assert!(cmd_str.contains("--persistent"), "{cmd_str}");
+    assert!(
+        cmd_str.contains("--embedding-table-storage disk"),
+        "{cmd_str}"
+    );
+    assert!(
+        cmd_str.contains("--lossless-kv-compression gpu"),
+        "{cmd_str}"
+    );
+
+    let (status, _) = post_json(
+        &router,
+        "/api/groups/build-command",
+        &secret,
+        r#"{"core": "foo;rm -rf /", "nodes": ["spark-2"]}"#,
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    // 2. Dry-run launch returns 200 with placement output.
+    let (status, dry) = post_json(
+        &router,
+        "/api/groups/launch",
+        &secret,
+        r#"{
+                "core": "JMNI-Labs/Qwen3.8-Flash-Next-CSF-QAD-FLARE@gb10-tp2",
+                "nodes": ["spark-2", "spark-3"],
+                "name": "qwen38",
+                "persistent": true,
+                "dry_run": true
+            }"#,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{dry}");
+    assert_eq!(dry["ok"], true);
+    assert!(dry["output"].as_array().unwrap().iter().any(|l| {
+        l.as_str()
+            .is_some_and(|s| s.contains("dry-run placement ok"))
+    }));
+
+    // 3. DELETE /api/groups/{name}: refuses running group (409), removes stopped group (200).
+    let (status, _) = delete_json(&router, "/api/groups/glm", &secret).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    let (status, removed) = delete_json(&router, "/api/groups/qwen-old", &secret).await;
+    assert_eq!(status, StatusCode::OK, "{removed}");
+    assert_eq!(removed["removed"], "qwen-old");
+
+    // 4. POST /api/groups/{name}/ping: live OpenAI ping succeeds for running group, 409 for stopped.
+    let (status, ping) = post_json(&router, "/api/groups/glm/ping", &secret, "{}").await;
+    assert_eq!(status, StatusCode::OK, "{ping}");
+    assert_eq!(ping["ok"], true);
+    assert_eq!(ping["model"], "GLM-5.3-Flash");
+    assert_eq!(ping["status"], 200);
+    assert_eq!(ping["reply"], "OK");
+    assert!(ping["latency_ms"].is_u64());
+
+    let (status, _) = post_json(&router, "/api/groups/qwen-old/ping", &secret, "{}").await;
+    assert_eq!(status, StatusCode::CONFLICT);
+
+    // 5. GET /api/audit: returns newest-first entries including our remove action.
+    let (status, audit) = get_json(&router, "/api/audit?limit=10", Some(&secret)).await;
+    assert_eq!(status, StatusCode::OK, "{audit}");
+    assert!(audit["total"].as_u64().unwrap() >= 1);
+    assert_eq!(audit["entries"][0]["kind"], "remove");
+    assert_eq!(audit["entries"][0]["group"], "qwen-old");
+    assert_eq!(audit["entries"][0]["key"], "aurora");
+
+    // 6. GET /api/config: exposes non-secret config and NEVER leaks tokens or key paths.
+    let (status, cfg) = get_json(&router, "/api/config", Some(&secret)).await;
+    assert_eq!(status, StatusCode::OK, "{cfg}");
+    assert_eq!(cfg["notify"]["enabled"], true);
+    assert_eq!(cfg["notify"]["has_token"], true);
+    assert_eq!(cfg["tls"]["enabled"], true);
+    let raw_cfg = cfg.to_string();
+    assert!(!raw_cfg.contains("super-secret-ntfy-token-12345"));
+    assert!(!raw_cfg.contains("key.pem"));
+
+    // 7. GET /api/doctor: returns structured preflight checks over HTTP.
+    let (status, doc) = get_json(&router, "/api/doctor", Some(&secret)).await;
+    assert_eq!(status, StatusCode::OK, "{doc}");
+    assert!(doc["checks"].as_array().unwrap().len() >= 6);
+    assert!(
+        doc["checks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|c| c["name"] == "api_keys" && c["status"] == "pass")
+    );
+
+    mock_task.abort();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn purge_notify_test_cores_cleanup_and_live_sse_streams() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let dir = std::env::temp_dir().join(format!("chaldea-api-iter5-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    // Mock ntfy server counting received alerts.
+    let ntfy_hits = Arc::new(AtomicUsize::new(0));
+    let hits_clone = ntfy_hits.clone();
+    let mock_ntfy = Router::new().route(
+        "/chaldea",
+        post(move || {
+            let hits = hits_clone.clone();
+            async move {
+                hits.fetch_add(1, Ordering::Relaxed);
+                StatusCode::OK
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let ntfy_addr = listener.local_addr().unwrap();
+    let ntfy_task = tokio::spawn(async move {
+        let _ = axum::serve(listener, mock_ntfy).await;
+    });
+
+    // Fake `flare` script supporting `models list/remove/gc` and `orbit ls`.
+    let fake_flare = dir.join("fake-flare");
+    std::fs::write(
+            &fake_flare,
+            "#!/bin/sh\n\
+             if [ \"$1\" = \"models\" ]; then\n\
+               case \"$2\" in\n\
+                 list) echo '[{\"model\":\"Qwen3.8\",\"version\":\"gb10-tp2\",\"logical_bytes\":1000}]'; exit 0 ;;\n\
+                 remove) echo \"removed $3\"; exit 0 ;;\n\
+                 gc) echo '{\"reclaimed_bytes\":42000,\"removed_entries\":2}'; exit 0 ;;\n\
+               esac\n\
+             fi\n\
+             if [ \"$1\" = \"orbit\" ] && [ \"$2\" = \"ls\" ]; then\n\
+               echo '{\"cluster\":\"sparks\",\"saved\":[],\"nodes\":[{\"name\":\"spark-0\",\"reachable\":true,\"groups\":[]}]}'\n\
+               exit 0\n\
+             fi\n\
+             exit 1\n",
+        )
+        .unwrap();
+    std::fs::set_permissions(&fake_flare, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    // Fake purge script.
+    let fake_purge = dir.join("fake-purge");
+    std::fs::write(
+        &fake_purge,
+        "#!/bin/sh\necho \"purging $CHALDEA_NODES\"\nexit 0\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&fake_purge, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let state_dir = dir.join("state");
+    std::fs::create_dir_all(&state_dir).unwrap();
+    let mut keys = Keys::open(&state_dir).unwrap();
+    let secret = keys.create("aurora").unwrap();
+
+    let mut config = Config {
+        pre_start: vec![fake_purge.display().to_string()],
+        ..Config::default()
+    };
+    config.notify.ntfy_url = Some(format!("http://127.0.0.1:{}/chaldea", ntfy_addr.port()));
+
+    let app = Arc::new(App::new(
+        config,
+        Flare::cli(fake_flare, Some("sparks".into()), Vec::new()),
+        Arc::new(Store::new()),
+        keys,
+        Some("flare fake".into()),
+        state_dir.clone(),
+    ));
+    let router = super::router(app.clone());
+
+    // Subscribe to audit & operation broadcast buses before triggering actions.
+    let mut audit_rx = app.audit.subscribe();
+    let mut op_rx = app.control.subscribe();
+
+    // 1. POST /api/notify/test sends a real HTTP alert to mock ntfy and audits under "notify".
+    let (status, ntfy_res) = post_json(&router, "/api/notify/test", &secret, "{}").await;
+    assert_eq!(status, StatusCode::OK, "{ntfy_res}");
+    assert_eq!(ntfy_res["ok"], true);
+    assert_eq!(ntfy_hits.load(Ordering::Relaxed), 1);
+    let ev = tokio::time::timeout(Duration::from_secs(2), audit_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(ev["category"], "notify");
+    assert_eq!(ev["event"], "notify_test_sent");
+
+    // 2. GET /api/cores/local, POST /api/cores/remove, POST /api/cores/gc.
+    let (status, local_cores) = get_json(&router, "/api/cores/local", Some(&secret)).await;
+    assert_eq!(status, StatusCode::OK, "{local_cores}");
+    assert_eq!(local_cores["models"][0]["model"], "Qwen3.8");
+
+    let (status, _) = post_json(
+        &router,
+        "/api/cores/remove",
+        &secret,
+        r#"{"spec":"Qwen3.8@gb10-tp2","confirm":false}"#,
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    let (status, _) = post_json(
+        &router,
+        "/api/cores/remove",
+        &secret,
+        r#"{"spec":"bad;rm -rf /","confirm":true}"#,
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    let (status, rm_res) = post_json(
+        &router,
+        "/api/cores/remove",
+        &secret,
+        r#"{"spec":"Qwen3.8@gb10-tp2","confirm":true}"#,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{rm_res}");
+    assert_eq!(rm_res["ok"], true);
+
+    let (status, gc_res) = post_json(
+        &router,
+        "/api/cores/gc",
+        &secret,
+        r#"{"prune":true,"downloads":true}"#,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{gc_res}");
+    assert_eq!(gc_res["ok"], true);
+    assert_eq!(gc_res["results"][0]["report"]["reclaimed_bytes"], 42000);
+
+    // 3. POST /api/cluster/purge runs through operation serializer & streams events.
+    let (status, purge_res) = post_json(&router, "/api/cluster/purge", &secret, "{}").await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{purge_res}");
+    assert_eq!(purge_res["operation"]["kind"], "purge");
+    let first_op_ev = tokio::time::timeout(Duration::from_secs(2), op_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(control::operation_event_to_json(&first_op_ev).0, "state");
+
+    // Wait for purge to complete.
+    let mut final_phase = String::new();
+    for _ in 0..80 {
+        let (_, op) = get_json(&router, "/api/operation", Some(&secret)).await;
+        if op["operation"]["state"] != "running" {
+            final_phase = op["operation"]["phase"].as_str().unwrap_or("").to_owned();
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert_eq!(final_phase, "purged");
+
+    // 4. Category & event filters on GET /api/audit.
+    let (status, cores_audit) =
+        get_json(&router, "/api/audit?category=cores&limit=10", Some(&secret)).await;
+    assert_eq!(status, StatusCode::OK, "{cores_audit}");
+    assert_eq!(cores_audit["total"], 2);
+    assert_eq!(cores_audit["entries"][0]["event"], "cores_gc");
+    assert_eq!(cores_audit["entries"][1]["event"], "cores_removed");
+
+    let (status, notify_audit) =
+        get_json(&router, "/api/audit?category=notify", Some(&secret)).await;
+    assert_eq!(status, StatusCode::OK, "{notify_audit}");
+    assert_eq!(notify_audit["total"], 1);
+
+    // 5. SSE routes return text/event-stream headers cleanly.
+    for sse_path in [
+        "/api/operation/stream",
+        "/api/benchmark/stream",
+        "/api/audit/stream?category=control",
+    ] {
+        let req = axum::http::Request::builder()
+            .uri(sse_path)
+            .header("authorization", format!("Bearer {secret}"))
+            .body(Body::empty())
+            .unwrap();
+        let resp = router.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK, "{sse_path}");
+        let ct = resp.headers()[header::CONTENT_TYPE].to_str().unwrap();
+        assert!(ct.starts_with("text/event-stream"), "{sse_path}: {ct}");
+    }
+
+    ntfy_task.abort();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn topology_placements_ring_builder_and_multi_group_benchmark_targeting() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = std::env::temp_dir().join(format!("chaldea-api-topo-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    // Fake `flare` showing spark-0+spark-1 running `glm` and spark-2+spark-3 free.
+    let fake_flare = dir.join("fake-flare");
+    let ls_json = json!({
+            "cluster": "ring",
+            "saved": [
+                {
+                    "name": "glm",
+                    "state": "running",
+                    "model": "GLM-5.3-Flash",
+                    "url": "http://spark-0:7777",
+                    "core": "/cores/glm",
+                    "nodes": ["spark-0", "spark-1"]
+                },
+                {
+                    "name": "qwen38",
+                    "state": "running",
+                    "model": "Qwen3.8-Flash-Next",
+                    "url": "http://spark-2:7778",
+                    "core": "/cores/qwen",
+                    "nodes": ["spark-2", "spark-3"]
+                }
+            ],
+            "nodes": [
+                {"name": "spark-0", "reachable": true, "groups": [{"id": "g1", "name": "glm", "running": true, "rank": 0}]},
+                {"name": "spark-1", "reachable": true, "groups": [{"id": "g1", "name": "glm", "running": true, "rank": 1}]},
+                {"name": "spark-2", "reachable": true, "groups": []},
+                {"name": "spark-3", "reachable": true, "groups": []}
+            ]
+        })
+        .to_string();
+    std::fs::write(
+        &fake_flare,
+        format!(
+            "#!/bin/sh\n\
+                 if [ \"$1\" = \"orbit\" ] && [ \"$2\" = \"ls\" ]; then\n\
+                   printf '%s\\n' '{ls_json}'\n\
+                   exit 0\n\
+                 fi\n\
+                 exit 1\n"
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&fake_flare, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    // Fake `astrolabe` script.
+    let fake_astro = dir.join("fake-astrolabe");
+    std::fs::write(
+        &fake_astro,
+        "#!/bin/sh\n\
+             if [ \"$1\" = \"--version\" ]; then echo 'astrolabe 0.9.0'; exit 0; fi\n\
+             if [ \"$1\" = \"run\" ]; then\n\
+               while [ $# -gt 0 ]; do\n\
+                 if [ \"$1\" = \"--json\" ]; then echo '{\"ok\":true}' > \"$2\"; fi\n\
+                 shift\n\
+               done\n\
+               exit 0\n\
+             fi\n\
+             if [ \"$1\" = \"discord\" ]; then echo 'card'; exit 0; fi\n\
+             exit 1\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&fake_astro, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let state_dir = dir.join("state");
+    std::fs::create_dir_all(&state_dir).unwrap();
+    let mut keys = Keys::open(&state_dir).unwrap();
+    let secret = keys.create("aurora").unwrap();
+
+    let mut config = Config::default();
+    config.topology = crate::config::TopologyConfig {
+        kind: crate::config::TopologyKind::Ring,
+        nodes: vec![
+            "spark-0".into(),
+            "spark-1".into(),
+            "spark-2".into(),
+            "spark-3".into(),
+        ],
+        shared_models_mount: Some(PathBuf::from("/mnt/models")),
+    };
+    config.astrolabe.program = fake_astro;
+
+    // Seed store with TWO simultaneously serving groups (`glm` and `qwen38`).
+    let store = Arc::new(Store::new());
+    let two_groups: crate::flare::Sample = serde_json::from_value(json!({
+            "at": 1_700_000_000_000u64,
+            "cluster": "ring",
+            "nodes": [
+                {
+                    "name": "spark-0",
+                    "reachable": true,
+                    "gpus": [{"index": 0, "group": "glm"}],
+                    "groups": [{"id": "g1", "name": "glm", "running": true, "rank": 0, "metrics": {}}]
+                },
+                {
+                    "name": "spark-1",
+                    "reachable": true,
+                    "gpus": [{"index": 0, "group": "glm"}],
+                    "groups": [{"id": "g1", "name": "glm", "running": true, "rank": 1}]
+                },
+                {
+                    "name": "spark-2",
+                    "reachable": true,
+                    "gpus": [{"index": 0, "group": "qwen38"}],
+                    "groups": [{"id": "g2", "name": "qwen38", "running": true, "rank": 0, "metrics": {}}]
+                },
+                {
+                    "name": "spark-3",
+                    "reachable": true,
+                    "gpus": [{"index": 0, "group": "qwen38"}],
+                    "groups": [{"id": "g2", "name": "qwen38", "running": true, "rank": 1}]
+                }
+            ]
+        }))
+        .unwrap();
+    store.ingest(&two_groups);
+
+    let app = Arc::new(App::new(
+        config,
+        Flare::cli(fake_flare, Some("ring".into()), Vec::new()),
+        store,
+        keys,
+        Some("flare fake".into()),
+        state_dir,
+    ));
+    let router = super::router(app);
+
+    // 1. GET /api/cluster/placements?tp=2 returns only `[spark-2, spark-3]` on next free port 7779.
+    let (status, pl) = get_json(&router, "/api/cluster/placements?tp=2", Some(&secret)).await;
+    assert_eq!(status, StatusCode::OK, "{pl}");
+    assert_eq!(pl["topology"]["kind"], "ring");
+    assert_eq!(pl["placements"].as_array().unwrap().len(), 1);
+    assert_eq!(pl["placements"][0]["nodes"], json!(["spark-2", "spark-3"]));
+    assert_eq!(pl["placements"][0]["port_suggestion"], 7779);
+
+    // 2. Command builder auto-selects `--roce-chain` for TP3 arc; keeps cold-storage path
+    //    unprefixed by default (stages to local NVMe) and prefixes `<rank0>:` when `read_in_place=true`.
+    let (status, built_stage) = post_json(
+        &router,
+        "/api/groups/build-command",
+        &secret,
+        r#"{
+                "core": "/mnt/models/qwen38/model.safetensors",
+                "nodes": ["spark-1", "spark-2", "spark-3"],
+                "name": "qwen38-tp3",
+                "persistent": true
+            }"#,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{built_stage}");
+    assert_eq!(built_stage["roce_flag"], "--roce-chain");
+    assert_eq!(
+        built_stage["args"][0],
+        "/mnt/models/qwen38/model.safetensors"
+    );
+
+    let (status, built) = post_json(
+        &router,
+        "/api/groups/build-command",
+        &secret,
+        r#"{
+                "core": "/mnt/models/qwen38/model.safetensors",
+                "nodes": ["spark-1", "spark-2", "spark-3"],
+                "name": "qwen38-tp3",
+                "persistent": true,
+                "read_in_place": true
+            }"#,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{built}");
+    assert_eq!(built["roce_flag"], "--roce-chain");
+    assert_eq!(
+        built["args"][0],
+        "spark-1:/mnt/models/qwen38/model.safetensors"
+    );
+
+    // Diagonal TP2 (`spark-0, spark-2`) is rejected on a ring.
+    let (status, _) = post_json(
+        &router,
+        "/api/groups/build-command",
+        &secret,
+        r#"{"core": "org/model@gb10-tp2", "nodes": ["spark-0", "spark-2"]}"#,
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    // 3. Multi-group benchmark: omitted `group` returns 400 when 2 groups serve; explicit `group` succeeds!
+    let (status, ambig) = post_json(&router, "/api/benchmark", &secret, "{}").await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{ambig}");
+    assert!(ambig["error"].as_str().unwrap().contains("multiple groups"));
+
+    let (status, targeted) = post_json(
+        &router,
+        "/api/benchmark",
+        &secret,
+        r#"{"group":"qwen38","profile":"quick","suites":["smoke"]}"#,
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{targeted}");
+    assert_eq!(targeted["benchmark"]["group"], "qwen38");
+    assert_eq!(targeted["benchmark"]["url"], "http://spark-2:7778");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn services_register_probe_control_overlap_and_deregister() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let dir = std::env::temp_dir().join(format!("chaldea-api-svc-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    // Mock ComfyUI server toggled by a marker file created/deleted by fake start/stop scripts.
+    let running_marker = dir.join("comfy.running");
+    let busy_flag = Arc::new(AtomicBool::new(true));
+    let marker_a = running_marker.clone();
+    let marker_b = running_marker.clone();
+    let busy_b = busy_flag.clone();
+    let mock_comfy = Router::new()
+            .route(
+                "/system_stats",
+                get(move || {
+                    let m = marker_a.clone();
+                    async move {
+                        if m.exists() {
+                            (
+                                StatusCode::OK,
+                                Json(json!({
+                                    "system": {"comfyui_version": "0.3.20", "ram_total": 128, "ram_free": 64},
+                                    "devices": [{"vram_total": 128, "vram_free": 64}]
+                                })),
+                            )
+                                .into_response()
+                        } else {
+                            StatusCode::SERVICE_UNAVAILABLE.into_response()
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/queue",
+                get(move || {
+                    let m = marker_b.clone();
+                    let b = busy_b.clone();
+                    async move {
+                        if !m.exists() {
+                            return StatusCode::SERVICE_UNAVAILABLE.into_response();
+                        }
+                        let running = if b.load(Ordering::Relaxed) {
+                            json!([["job-1"]])
+                        } else {
+                            json!([])
+                        };
+                        (
+                            StatusCode::OK,
+                            Json(json!({"queue_running": running, "queue_pending": []})),
+                        )
+                            .into_response()
+                    }
+                }),
+            );
+    let comfy_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let comfy_addr = comfy_listener.local_addr().unwrap();
+    let comfy_task = tokio::spawn(async move {
+        let _ = axum::serve(comfy_listener, mock_comfy).await;
+    });
+
+    // Mock HTTP embedding server for dynamic docker service registration.
+    let mock_embed = Router::new()
+        .route("/health", get(|| async { "ok" }))
+        .route(
+            "/v1/models",
+            get(|| async {
+                Json(json!({
+                    "object": "list",
+                    "data": [{"id": "nvidia/Nemotron-3.5-Embed-8B-NVFP4"}]
+                }))
+            }),
+        );
+    let embed_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let embed_addr = embed_listener.local_addr().unwrap();
+    let embed_task = tokio::spawn(async move {
+        let _ = axum::serve(embed_listener, mock_embed).await;
+    });
+
+    let start_script = dir.join("svc-start");
+    let stop_script = dir.join("svc-stop");
+    let log_file = dir.join("comfy.log");
+    std::fs::write(&log_file, "booting comfy\nready on 7676\n").unwrap();
+    std::fs::write(
+        &start_script,
+        format!(
+            "#!/bin/sh\ntouch '{}'\necho started\n",
+            running_marker.display()
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        &stop_script,
+        format!(
+            "#!/bin/sh\nrm -f '{}'\necho stopped\n",
+            running_marker.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&start_script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::set_permissions(&stop_script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let state_dir = dir.join("state");
+    std::fs::create_dir_all(&state_dir).unwrap();
+    let mut keys = Keys::open(&state_dir).unwrap();
+    let secret = keys.create("aurora").unwrap();
+
+    let config = Config {
+        orbit_config: Some(dir.join("no-orbit.toml")),
+        topology: crate::config::TopologyConfig {
+            nodes: vec![
+                "spark-0".into(),
+                "spark-1".into(),
+                "spark-2".into(),
+                "spark-3".into(),
+            ],
+            ..crate::config::TopologyConfig::default()
+        },
+        services: vec![ServiceConfig {
+            id: "comfy-0".into(),
+            name: Some("ComfyUI Node 0".into()),
+            kind: crate::config::ServiceKind::Comfy,
+            category: Some("media".into()),
+            driver: crate::config::ServiceDriver::Command,
+            node: None,
+            url: format!("http://127.0.0.1:{}", comfy_addr.port()),
+            log: Some(log_file),
+            start: vec![start_script.display().to_string()],
+            stop: vec![stop_script.display().to_string()],
+            warn_on_flare_overlap: true,
+            start_timeout_seconds: 15,
+            stop_timeout_seconds: 15,
+            ..ServiceConfig::default()
+        }],
+        ..Config::default()
+    };
+
+    let flare = Flare::cli(
+        PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fake-flare")),
+        Some("sparks".into()),
+        Vec::new(),
+    );
+    let app = Arc::new(App::new(
+        config,
+        flare,
+        Arc::new(Store::new()),
+        keys,
+        Some("flare fake".into()),
+        state_dir.clone(),
+    ));
+    let router = super::router(app.clone());
+
+    // 1. Start static command service, verify busy-refusal on stop, then force stop.
+    let (status, started) = post_json(&router, "/api/services/comfy-0/start", &secret, "{}").await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{started}");
+    for _ in 0..80 {
+        let (_, op) = get_json(&router, "/api/operation", Some(&secret)).await;
+        if op["operation"]["state"] != "running" {
+            assert_eq!(op["operation"]["state"], "succeeded", "{op}");
+            assert_eq!(op["operation"]["phase"], "ready");
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    // Busy ComfyUI service refuses plain stop with 409 + busy payload.
+    let (status, busy_res) = post_json(&router, "/api/services/comfy-0/stop", &secret, "{}").await;
+    assert_eq!(status, StatusCode::CONFLICT, "{busy_res}");
+    assert_eq!(busy_res["busy"]["service"], "comfy-0");
+    assert_eq!(busy_res["busy"]["running"], 1);
+
+    // Logs SSE stream opens cleanly with text/event-stream.
+    let log_req = axum::http::Request::builder()
+        .uri("/api/services/comfy-0/logs")
+        .header("authorization", format!("Bearer {secret}"))
+        .body(Body::empty())
+        .unwrap();
+    let log_resp = router.clone().oneshot(log_req).await.unwrap();
+    assert_eq!(log_resp.status(), StatusCode::OK);
+    assert!(
+        log_resp.headers()[header::CONTENT_TYPE]
+            .to_str()
+            .unwrap()
+            .starts_with("text/event-stream")
+    );
+
+    // Force stop succeeds.
+    let (status, stop_res) = post_json(
+        &router,
+        "/api/services/comfy-0/stop",
+        &secret,
+        r#"{"force":true}"#,
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{stop_res}");
+    for _ in 0..80 {
+        let (_, op) = get_json(&router, "/api/operation", Some(&secret)).await;
+        if op["operation"]["state"] != "running" {
+            assert_eq!(op["operation"]["phase"], "stopped", "{op}");
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    // Cannot deregister static uplink.toml service over HTTP.
+    let (status, _) = delete_json(&router, "/api/services/comfy-0", &secret).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+
+    // 2. Dynamic registration: rejects command driver over HTTP (400), accepts docker (201).
+    let (status, _) = post_json(
+        &router,
+        "/api/services",
+        &secret,
+        r#"{"id":"evil","driver":"command","start":["/bin/sh"],"url":"http://127.0.0.1:9000"}"#,
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    let reg_body = json!({
+        "id": "nemotron-embed",
+        "name": "Nemotron Embed",
+        "kind": "http",
+        "category": "embeddings",
+        "driver": "docker",
+        "container": "nemotron-embed",
+        "node": "spark-2",
+        "url": format!("http://127.0.0.1:{}", embed_addr.port()),
+        "warn_on_flare_overlap": true
+    })
+    .to_string();
+    let (status, created) = post_json(&router, "/api/services", &secret, &reg_body).await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    assert_eq!(created["service"]["state"], "ready");
+    assert_eq!(
+        created["service"]["models"][0],
+        "nvidia/Nemotron-3.5-Embed-8B-NVFP4"
+    );
+    assert!(state_dir.join("services.json").exists());
+
+    // Node-aware overlap warning triggers for spark-2, NOT for spark-0 + spark-1.
+    assert!(
+        app.services
+            .overlapping_warnings(&["spark-0".into(), "spark-1".into()])
+            .is_empty()
+    );
+    assert_eq!(
+        app.services
+            .overlapping_warnings(&["spark-2".into(), "spark-3".into()]),
+        vec![("Nemotron Embed".into(), "spark-2".into())]
+    );
+
+    // Dynamic service appears in GET /api/services and GET /api/cluster, then deregisters cleanly.
+    let (status, list) = get_json(&router, "/api/services", Some(&secret)).await;
+    assert_eq!(status, StatusCode::OK, "{list}");
+    assert_eq!(list["services"].as_array().unwrap().len(), 2);
+
+    let (status, del) = delete_json(&router, "/api/services/nemotron-embed", &secret).await;
+    assert_eq!(status, StatusCode::OK, "{del}");
+    assert_eq!(del["removed"], "nemotron-embed");
+
+    let (status, svc_audit) =
+        get_json(&router, "/api/audit?category=services", Some(&secret)).await;
+    assert_eq!(status, StatusCode::OK, "{svc_audit}");
+    assert_eq!(svc_audit["total"], 2);
+    assert_eq!(svc_audit["entries"][0]["event"], "service_deregistered");
+    assert_eq!(svc_audit["entries"][1]["event"], "service_registered");
+
+    comfy_task.abort();
+    embed_task.abort();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn gateway_routes_report_status_fire_sync_and_redact_config() {
+    let received = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let rec = received.clone();
+    let mock_gw = Router::new().route(
+        "/sync",
+        post(move |body: String| {
+            let rec = rec.clone();
+            async move {
+                let val: Value = serde_json::from_str(&body).unwrap_or(json!(null));
+                rec.lock().unwrap().push(val);
+                StatusCode::OK
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let gw_task = tokio::spawn(async move {
+        let _ = axum::serve(listener, mock_gw).await;
+    });
+
+    let dir = std::env::temp_dir().join(format!("chaldea-api-gw-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut keys = Keys::open(&dir).unwrap();
+    let secret = keys.create("ops").unwrap();
+    let state_dir = dir.join("state");
+    std::fs::create_dir_all(&state_dir).unwrap();
+
+    let mut cfg = Config {
+        flare: PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fake-flare"),
+        ..Config::default()
+    };
+    let mut hdrs = std::collections::BTreeMap::new();
+    hdrs.insert("X-Secret".into(), "do-not-expose".into());
+    cfg.gateway_hooks = vec![
+        crate::config::GatewayHookConfig {
+            name: "dsh-push".into(),
+            enabled: true,
+            kind: crate::config::GatewayHookKind::Webhook,
+            url: Some(format!("http://{addr}/sync")),
+            method: "POST".into(),
+            payload: crate::config::GatewayHookPayload::Chaldea,
+            token: Some("top-secret-bearer".into()),
+            headers: hdrs,
+            ..crate::config::GatewayHookConfig::default()
+        },
+        crate::config::GatewayHookConfig {
+            name: "disabled-gw".into(),
+            enabled: false,
+            kind: crate::config::GatewayHookKind::Webhook,
+            url: Some(format!("http://{addr}/sync")),
+            ..crate::config::GatewayHookConfig::default()
+        },
+    ];
+
+    let store = Arc::new(Store::new());
+    let flare = Flare::cli(cfg.flare.clone(), None, Vec::new());
+    let app = Arc::new(App::new(cfg, flare, store, keys, None, state_dir));
+    let router = router(app);
+
+    // 1. GET /api/config redacts webhook token and header values.
+    let (status, cfg_json) = get_json(&router, "/api/config", Some(&secret)).await;
+    assert_eq!(status, StatusCode::OK, "{cfg_json}");
+    let cfg_text = cfg_json.to_string();
+    assert!(!cfg_text.contains("top-secret-bearer"));
+    assert!(!cfg_text.contains("do-not-expose"));
+    assert_eq!(cfg_json["gateway_hooks"][0]["name"], "dsh-push");
+    assert_eq!(cfg_json["gateway_hooks"][0]["has_token"], true);
+    assert_eq!(
+        cfg_json["gateway_hooks"][0]["header_names"],
+        json!(["X-Secret"])
+    );
+
+    // 2. GET /api/gateway before any sync.
+    let (status, gw_before) = get_json(&router, "/api/gateway", Some(&secret)).await;
+    assert_eq!(status, StatusCode::OK, "{gw_before}");
+    assert_eq!(gw_before["hooks"][0]["deliveries"], 0);
+
+    // 3. POST /api/gateway/sync with unknown hook returns 404; disabled hook returns 409.
+    let (status, _) = post_json(&router, "/api/gateway/sync", &secret, r#"{"hook":"nope"}"#).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (status, _) = post_json(
+        &router,
+        "/api/gateway/sync",
+        &secret,
+        r#"{"hook":"disabled-gw"}"#,
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+
+    // 4. POST /api/gateway/sync fires configured hook and records audit.
+    let (status, sync_res) = post_json(&router, "/api/gateway/sync", &secret, "{}").await;
+    assert_eq!(status, StatusCode::OK, "{sync_res}");
+    assert_eq!(sync_res["event"], "manual_sync");
+    assert_eq!(sync_res["results"][0]["name"], "dsh-push");
+    assert_eq!(sync_res["results"][0]["ok"], true);
+    assert_eq!(received.lock().unwrap().len(), 1);
+    assert_eq!(received.lock().unwrap()[0]["event"], "manual_sync");
+
+    let (status, gw_after) = get_json(&router, "/api/gateway", Some(&secret)).await;
+    assert_eq!(status, StatusCode::OK, "{gw_after}");
+    assert_eq!(gw_after["hooks"][0]["deliveries"], 1);
+    assert_eq!(gw_after["hooks"][0]["last_ok"], true);
+
+    let (status, gw_audit) = get_json(
+        &router,
+        "/api/audit?category=gateway&event=manual_sync",
+        Some(&secret),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{gw_audit}");
+    assert_eq!(gw_audit["total"], 1);
+    assert_eq!(gw_audit["entries"][0]["event"], "manual_sync");
+    assert_eq!(gw_audit["entries"][0]["key"], "ops");
+
+    gw_task.abort();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn concurrent_starts_allow_only_one_and_reject_the_racer() {
+    let (router, secret) = cluster_app("race-start", &[], &[]);
+    let (res_a, res_b) = tokio::join!(
+        post_json(&router, "/api/groups/glm53f/start", &secret, ""),
+        post_json(&router, "/api/groups/glm53f/start", &secret, ""),
+    );
+    let mut statuses = [res_a.0, res_b.0];
+    statuses.sort_by_key(|s| s.as_u16());
+    assert_eq!(
+        statuses,
+        [StatusCode::ACCEPTED, StatusCode::CONFLICT],
+        "expected exactly one 202 and one 409, got {res_a:?} / {res_b:?}"
+    );
+    let op = finished(&router, &secret).await;
+    assert_eq!(op["state"], "succeeded", "{op}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn cancellation_during_graceful_drain_aborts_cleanly() {
+    let directory =
+        std::env::temp_dir().join(format!("chaldea-drain-cancel-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&directory);
+    let mut keys = Keys::open(&directory).unwrap();
+    let secret = keys.create("aurora").unwrap();
+    let flare = Flare::cli(
+        PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fake-flare")),
+        Some("sparks".into()),
+        vec![
+            (
+                "FAKE_FLARE_STATE".to_owned(),
+                directory.join("cluster").display().to_string(),
+            ),
+            ("FAKE_FLARE_PERIOD".to_owned(), "0.1".to_owned()),
+            ("FAKE_FLARE_LOAD".to_owned(), "0.1".to_owned()),
+        ],
+    );
+    let store = Arc::new(Store::new());
+    let app = Arc::new(App::new(
+        Config {
+            start_timeout_seconds: 20,
+            ..Config::default()
+        },
+        flare.clone(),
+        store.clone(),
+        keys,
+        None,
+        directory.join("state"),
+    ));
+    let router = router(app);
+
+    let (status, _) = post_json(&router, "/api/groups/glm53f/start", &secret, "").await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    assert_eq!(finished(&router, &secret).await["state"], "succeeded");
+
+    // Keep group busy so drain waits until cancelled.
+    let mut busy_sample = flare.metrics_once().await.unwrap();
+    for node in &mut busy_sample.nodes {
+        for g in &mut node.groups {
+            if g.name == "glm53f"
+                && g.rank == 0
+                && let Some(m) = g.metrics.as_mut()
+            {
+                g.metrics_at = Some(g.metrics_at.unwrap_or(busy_sample.at) + 1000);
+                m.active = 3;
+                m.pending = 2;
+            }
+        }
+    }
+    store.ingest(&busy_sample);
+
+    let (status, body) = post_json(
+        &router,
+        "/api/groups/glm53f/stop",
+        &secret,
+        r#"{"drain":true,"drain_timeout_seconds":30}"#,
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    assert_eq!(body["operation"]["phase"], "draining");
+
+    let (c_status, c_body) = post_json(&router, "/api/operation/cancel", &secret, "").await;
+    assert_eq!(c_status, StatusCode::ACCEPTED, "{c_body}");
+
+    let op = finished(&router, &secret).await;
+    assert_eq!(op["state"], "cancelled", "{op}");
+    let _ = std::fs::remove_dir_all(&directory);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn concurrent_key_reload_and_auth_requests_honor_revocation() {
+    let dir = std::env::temp_dir().join(format!("chaldea-key-race-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut keys = Keys::open(&dir).unwrap();
+    let keep_secret = keys.create("keep").unwrap();
+    let revoke_secret = keys.create("ephemeral").unwrap();
+    let app = Arc::new(App::new(
+        Config::default(),
+        Flare::cli(
+            PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fake-flare")),
+            Some("sparks".into()),
+            Vec::new(),
+        ),
+        Arc::new(crate::metrics::tests::recorded()),
+        keys,
+        Some("flare fake".into()),
+        dir.join("state"),
+    ));
+    let router = router(app);
+
+    // Concurrently fire authenticated requests while revoking `ephemeral` on disk.
+    let dir_clone = dir.clone();
+    let mutator = tokio::task::spawn_blocking(move || {
+        let mut disk_keys = Keys::open(&dir_clone).unwrap();
+        disk_keys.revoke("ephemeral").unwrap();
+        disk_keys.create("fresh").unwrap()
+    });
+    let mut reqs = Vec::new();
+    for i in 0..8 {
+        let r = router.clone();
+        let k = if i % 2 == 0 {
+            keep_secret.clone()
+        } else {
+            revoke_secret.clone()
+        };
+        reqs.push(tokio::spawn(async move {
+            get_json(&r, "/api/cluster", Some(&k)).await.0
+        }));
+    }
+    let fresh_secret = mutator.await.unwrap();
+    for (i, h) in reqs.into_iter().enumerate() {
+        let status = h.await.unwrap();
+        if i % 2 == 0 {
+            assert_eq!(status, StatusCode::OK, "retained key must always succeed");
+        } else {
+            assert!(
+                matches!(status, StatusCode::OK | StatusCode::UNAUTHORIZED),
+                "unexpected status during concurrent revocation: {status}"
+            );
+        }
+    }
+    // After revocation completes on disk, old key is rejected and fresh key is accepted.
+    assert_eq!(
+        get_json(&router, "/api/cluster", Some(&revoke_secret))
+            .await
+            .0,
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        get_json(&router, "/api/cluster", Some(&fresh_secret))
+            .await
+            .0,
+        StatusCode::OK
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn api_key_scopes_and_expiry_enforce_least_privilege() {
+    let dir = std::env::temp_dir().join(format!("chaldea-key-scopes-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut keys = Keys::open(&dir).unwrap();
+    let ro_secret = keys
+        .create_with_options("monitor", KeyScope::Read, None)
+        .unwrap();
+    let ctrl_secret = keys
+        .create_with_options("operator", KeyScope::Control, None)
+        .unwrap();
+    let admin_secret = keys
+        .create_with_options("admin", KeyScope::Admin, None)
+        .unwrap();
+    // Inject an already-expired key directly into keys.toml to verify 401 rejection.
+    let expired_secret = crate::keys::generate().unwrap();
+    let existing_toml = std::fs::read_to_string(keys.path()).unwrap();
+    std::fs::write(
+            keys.path(),
+            format!(
+                "{existing_toml}\n[[key]]\nname = \"expired\"\nsha256 = \"{}\"\ncreated = 1700000000\nscope = \"admin\"\nexpires_at = 1700000001\n",
+                crate::keys::digest(&expired_secret)
+            ),
+        )
+        .unwrap();
+    let keys = Keys::open(&dir).unwrap();
+    let state_dir = dir.join("state");
+    let app = Arc::new(App::new(
+        Config::default(),
+        Flare::cli(
+            PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fake-flare")),
+            Some("sparks".into()),
+            Vec::new(),
+        ),
+        Arc::new(crate::metrics::tests::recorded()),
+        keys,
+        Some("flare fake".into()),
+        state_dir.clone(),
+    ));
+    let router = router(app);
+
+    // 1. Expired key is rejected with 401 even on read routes.
+    assert_eq!(
+        get_json(&router, "/api/cluster", Some(&expired_secret))
+            .await
+            .0,
+        StatusCode::UNAUTHORIZED
+    );
+
+    // 2. Read-only key can read cluster/groups/services/audit, and dry-run build-command,
+    //    but receives 403 on control and admin mutations (including shared-path POST/DELETE).
+    for path in [
+        "/api/cluster",
+        "/api/groups",
+        "/api/services",
+        "/api/audit",
+        "/api/config",
+    ] {
+        assert_eq!(
+            get_json(&router, path, Some(&ro_secret)).await.0,
+            StatusCode::OK,
+            "read key should access {path}"
+        );
+    }
+    // Also exercise the single read-tier POST route (dry-run command builder).
+    let (bc_st, _) = post_json(&router, "/api/groups/build-command", &ro_secret, "{}").await;
+    assert_ne!(bc_st, StatusCode::FORBIDDEN);
+    assert_ne!(bc_st, StatusCode::UNAUTHORIZED);
+
+    let (st, body) = post_json(&router, "/api/groups/glm53f/start", &ro_secret, "{}").await;
+    assert_eq!(st, StatusCode::FORBIDDEN, "{body}");
+    assert!(body["error"].as_str().unwrap_or("").contains("control"));
+    assert_eq!(
+        post_json(&router, "/api/services", &ro_secret, "{}")
+            .await
+            .0,
+        StatusCode::FORBIDDEN
+    );
+    // Repeated identical 403s AND arbitrary HTTP extension methods from the same key within
+    // 60s all collapse into a single deduped audit record per (key, matched_route).
+    for _ in 0..10 {
+        assert_eq!(
+            post_json(&router, "/api/maintenance/reboot", &ro_secret, "{}")
+                .await
+                .0,
+            StatusCode::FORBIDDEN
+        );
+    }
+    for i in 0..20 {
+        let ext_method = Method::from_bytes(format!("X_FLOOD_{i}").as_bytes()).unwrap();
+        let req = axum::http::Request::builder()
+            .method(ext_method)
+            .uri("/api/maintenance/reboot")
+            .header("authorization", format!("Bearer {ro_secret}"))
+            .body(Body::empty())
+            .unwrap();
+        let res = router.clone().oneshot(req).await.unwrap();
+        assert_eq!(res.status(), StatusCode::FORBIDDEN);
+    }
+
+    // 3. Control key passes auth+scope on control routes (409 idle on cancel proves handler ran)
+    //    but receives 403 on admin routes (reboot, model delete, core relocate, service register, group rm).
+    assert_eq!(
+        get_json(&router, "/api/services", Some(&ctrl_secret))
+            .await
+            .0,
+        StatusCode::OK
+    );
+    assert_eq!(
+        post_json(&router, "/api/operation/cancel", &ctrl_secret, "{}")
+            .await
+            .0,
+        StatusCode::CONFLICT
+    );
+    for admin_post in [
+        "/api/maintenance/reboot",
+        "/api/maintenance/update",
+        "/api/models/delete",
+        "/api/cores/relocate",
+        "/api/cores/remove",
+        "/api/services",
+        "/api/groups/launch",
+        "/api/downloads",
+    ] {
+        let (st, body) = post_json(&router, admin_post, &ctrl_secret, "{}").await;
+        assert_eq!(
+            st,
+            StatusCode::FORBIDDEN,
+            "control key must be refused on {admin_post}: {body}"
+        );
+        assert!(body["error"].as_str().unwrap_or("").contains("admin"));
+    }
+    // DELETE /api/groups/{name} and DELETE /api/services/{id} also require admin.
+    let del_req = axum::http::Request::builder()
+        .method(Method::DELETE)
+        .uri("/api/groups/glm53f")
+        .header("authorization", format!("Bearer {ctrl_secret}"))
+        .body(Body::empty())
+        .unwrap();
+    let del_res = router.clone().oneshot(del_req).await.unwrap();
+    assert_eq!(del_res.status(), StatusCode::FORBIDDEN);
+
+    // 4. Admin key passes scope enforcement on admin routes (reaches handler validation, not 403).
+    let (st, _) = post_json(&router, "/api/models/delete", &admin_secret, "{}").await;
+    assert_ne!(st, StatusCode::FORBIDDEN);
+    assert_ne!(st, StatusCode::UNAUTHORIZED);
+
+    // 5. Forbidden attempts are recorded in audit.jsonl under category "auth" and deduplicated
+    //    per (key, method, route) within the 60s window.
+    let (st, audit_body) = get_json(
+        &router,
+        "/api/audit?category=auth&event=auth_forbidden",
+        Some(&ro_secret),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{audit_body}");
+    let entries = audit_body["entries"].as_array().unwrap();
+    let reboot_403_count = entries
+        .iter()
+        .filter(|e| e["key"] == "monitor" && e["path"] == "/api/maintenance/reboot")
+        .count();
+    assert_eq!(
+        reboot_403_count, 1,
+        "10 identical 403s within 60s must dedupe to 1 audit record: {audit_body}"
+    );
+
+    // 6. Redacted URL helper strips secret ntfy/webhook paths and userinfo.
+    assert_eq!(
+        gateway::redact_secret_url("https://ntfy.sh/secret-topic-99"),
+        "https://ntfy.sh/<redacted>"
+    );
+    assert_eq!(
+        gateway::redact_secret_url("http://user:pass@127.0.0.1:8080/hook?token=xyz"),
+        "http://127.0.0.1:8080/<redacted>"
+    );
+    assert_eq!(
+        gateway::redact_secret_url("http://127.0.0.1:8080"),
+        "http://127.0.0.1:8080"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn every_registered_route_has_explicit_scope_classification() {
+    let src = include_str!("mod.rs");
+    let start = src
+        .find("pub fn router(app: Arc<App>) -> Router {")
+        .expect("router() definition not found");
+    let body = &src[start..];
+    let protected_end = body
+        .find(".route_layer(middleware::from_fn_with_state(")
+        .expect("protected router end not found");
+    let protected_block = &body[..protected_end];
+
+    let mut pairs: Vec<(Method, String)> = Vec::new();
+    let mut cursor = protected_block;
+    while let Some(idx) = cursor.find(".route(") {
+        cursor = &cursor[idx + 7..];
+        let Some(q1) = cursor.find('"') else {
+            break;
+        };
+        let after_q1 = &cursor[q1 + 1..];
+        let Some(q2) = after_q1.find('"') else {
+            break;
+        };
+        let path = after_q1[..q2].to_owned();
+        // Scan handler expression up to the next `.route(` or end of block.
+        let expr_end = after_q1[q2 + 1..]
+            .find(".route(")
+            .unwrap_or(after_q1.len() - q2 - 1);
+        let expr = &after_q1[q2 + 1..q2 + 1 + expr_end];
+        if expr.contains("get(") {
+            pairs.push((Method::GET, path.clone()));
+        }
+        if expr.contains("post(") || expr.contains(".post(") {
+            pairs.push((Method::POST, path.clone()));
+        }
+        if expr.contains("delete(") || expr.contains(".delete(") {
+            pairs.push((Method::DELETE, path));
+        }
+    }
+
+    assert_eq!(
+        pairs.len(),
+        66,
+        "expected 66 protected (method, path) pairs in api::router(), got {}: {pairs:?}",
+        pairs.len()
+    );
+    let (mut read_n, mut ctrl_n, mut admin_n) = (0usize, 0usize, 0usize);
+    for (method, path) in &pairs {
+        let scope = required_scope_explicit(method, path).unwrap_or_else(|| {
+            panic!("route {method} {path} is missing from required_scope_explicit")
+        });
+        match scope {
+            KeyScope::Read => read_n += 1,
+            KeyScope::Control => ctrl_n += 1,
+            KeyScope::Admin => admin_n += 1,
+        }
+    }
+    assert_eq!((read_n, ctrl_n, admin_n), (34, 17, 15));
+    // Unclassified routes fail closed to Admin.
+    assert_eq!(
+        required_scope_explicit(&Method::POST, "/api/future-unclassified"),
+        None
+    );
+    assert_eq!(
+        required_scope(&Method::POST, "/api/future-unclassified"),
+        KeyScope::Admin
+    );
+}
+
+#[tokio::test]
+async fn self_metrics_exposes_prometheus_and_json_behind_read_auth() {
+    let dir = std::env::temp_dir().join(format!("chaldea-self-metrics-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let mut keys = Keys::open(&dir).unwrap();
+    let read_secret = keys
+        .create_with_options("viewer", KeyScope::Read, None)
+        .unwrap();
+    let _admin_secret = keys
+        .create_with_options("boss", KeyScope::Admin, None)
+        .unwrap();
+    let store = Arc::new(crate::metrics::tests::recorded());
+    let app = Arc::new(App::new(
+        Config::default(),
+        Flare::cli(PathBuf::from("flare"), None, vec![]),
+        store,
+        keys,
+        Some("0.22.0".into()),
+        dir.clone(),
+    ));
+    let router = router(app);
+
+    // 1. Unauthenticated /api/self-metrics is rejected with 401 and increments unauthorized.
+    let res = router
+        .clone()
+        .oneshot(
+            axum::http::Request::builder()
+                .uri("/api/self-metrics")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+
+    // 2. Unauthenticated /api/health succeeds and is tracked under its matched route.
+    let res = router
+        .clone()
+        .oneshot(
+            axum::http::Request::builder()
+                .uri("/api/health")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+
+    // 3. Read key attempting a control mutation gets 403 and increments forbidden.
+    let res = router
+        .clone()
+        .oneshot(
+            axum::http::Request::builder()
+                .method(Method::POST)
+                .uri("/api/groups/g/start")
+                .header(header::AUTHORIZATION, format!("Bearer {read_secret}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::FORBIDDEN);
+
+    // 4. Unmatched path and custom HTTP verb are bounded to "<unmatched>" and "OTHER".
+    let res = router
+        .clone()
+        .oneshot(
+            axum::http::Request::builder()
+                .uri("/api/does-not-exist-12345")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::NOT_FOUND);
+
+    let custom_method = Method::from_bytes(b"PROPFIND").unwrap();
+    let res = router
+        .clone()
+        .oneshot(
+            axum::http::Request::builder()
+                .method(custom_method)
+                .uri("/api/health")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::METHOD_NOT_ALLOWED);
+
+    // 5. Default format with read key returns Prometheus 0.0.4 text exposition.
+    let res = router
+        .clone()
+        .oneshot(
+            axum::http::Request::builder()
+                .uri("/api/self-metrics")
+                .header(header::AUTHORIZATION, format!("Bearer {read_secret}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    assert_eq!(
+        res.headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok()),
+        Some("text/plain; version=0.0.4; charset=utf-8")
+    );
+    let bytes = res.into_body().collect().await.unwrap().to_bytes();
+    let prom = String::from_utf8(bytes.to_vec()).unwrap();
+    assert!(prom.contains("# TYPE chaldea_http_requests_total counter"));
+    assert!(prom.contains(
+        "chaldea_http_requests_total{method=\"GET\",route=\"/api/health\",status_class=\"2xx\"} 1"
+    ));
+    assert!(prom.contains(
+        "chaldea_http_requests_total{method=\"GET\",route=\"<unmatched>\",status_class=\"4xx\"} 1"
+    ));
+    assert!(prom.contains(
+        "chaldea_http_requests_total{method=\"OTHER\",route=\"/api/health\",status_class=\"4xx\"} 1"
+    ));
+    assert!(prom.contains("chaldea_http_auth_failures_total{reason=\"unauthorized\"} 1"));
+    assert!(prom.contains("chaldea_http_auth_failures_total{reason=\"forbidden\"} 1"));
+    assert!(prom.contains("chaldea_api_keys_configured 2"));
+    assert!(prom.contains("chaldea_api_keys_active 2"));
+    // Secrets and key names must never appear in self-metrics output.
+    assert!(!prom.contains(&read_secret));
+    assert!(!prom.contains("viewer"));
+    assert!(!prom.contains("boss"));
+
+    // 6. ?format=json and Accept: application/json return structured JSON.
+    for (uri, accept) in [
+        ("/api/self-metrics?format=json", None),
+        ("/api/self-metrics", Some("application/json")),
+    ] {
+        let mut req = axum::http::Request::builder()
+            .uri(uri)
+            .header(header::AUTHORIZATION, format!("Bearer {read_secret}"));
+        if let Some(a) = accept {
+            req = req.header(header::ACCEPT, a);
+        }
+        let res = router
+            .clone()
+            .oneshot(req.body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let body: Value =
+            serde_json::from_slice(&res.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        assert_eq!(body["http"]["auth_failures"]["unauthorized"], 1);
+        assert_eq!(body["http"]["auth_failures"]["forbidden"], 1);
+        assert_eq!(body["api_keys"]["configured"], 2);
+        assert_eq!(body["api_keys"]["active"], 2);
+    }
+
+    // 7. Unsupported ?format= returns 400 Bad Request.
+    let res = router
+        .oneshot(
+            axum::http::Request::builder()
+                .uri("/api/self-metrics?format=xml")
+                .header(header::AUTHORIZATION, format!("Bearer {read_secret}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

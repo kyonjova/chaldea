@@ -1,0 +1,627 @@
+//! Core cache inventory, cleanup/push/relocate, recipe/core catalog, and download routes.
+
+use std::convert::Infallible;
+use std::sync::Arc;
+use std::time::Duration;
+
+use axum::extract::{Extension, Query, State};
+use axum::http::StatusCode;
+use axum::response::sse::{Event, KeepAlive, Sse};
+use futures_util::{Stream, StreamExt};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use tokio_stream::wrappers::BroadcastStream;
+
+use crate::catalog::{self, CatalogError, CorePushRequest, DeleteModelRequest, DownloadRequest};
+
+use super::{ApiError, App, Json, KeyName, body};
+
+/// Cached model cores and disk usage per node, from `flare orbit cores --json`.
+pub(super) async fn cores(State(app): State<Arc<App>>) -> Result<Json, ApiError> {
+    let cores = app.cores().await?;
+    let nodes: Vec<Value> = cores
+        .nodes
+        .iter()
+        .map(|node| {
+            let cache_bytes: u64 = node.cores.iter().map(|c| c.bytes).sum();
+            json!({
+                "name": node.name,
+                "reachable": node.reachable,
+                "error": node.error,
+                "disk_free": node.free_bytes,
+                "cache_bytes": cache_bytes,
+                "cores": node.cores,
+            })
+        })
+        .collect();
+    Ok(Json(json!({
+        "cluster": cores.cluster,
+        "nodes": nodes,
+    })))
+}
+
+impl From<CatalogError> for ApiError {
+    fn from(err: CatalogError) -> Self {
+        match err {
+            CatalogError::BadRequest(msg) => Self(StatusCode::BAD_REQUEST, msg),
+            CatalogError::Conflict(msg) => Self(StatusCode::CONFLICT, msg),
+            CatalogError::NotFound(msg) => Self(StatusCode::NOT_FOUND, msg),
+            CatalogError::Internal(msg) => Self(StatusCode::INTERNAL_SERVER_ERROR, msg),
+        }
+    }
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default)]
+pub(super) struct CatalogQuery {
+    refresh: Option<String>,
+}
+
+pub(super) async fn get_catalog_recipes(
+    State(app): State<Arc<App>>,
+    Query(query): Query<CatalogQuery>,
+) -> Json {
+    let refresh = matches!(query.refresh.as_deref(), Some("1" | "true" | "yes"));
+    Json(json!(catalog::get_recipe_catalog(&app, refresh).await))
+}
+
+#[derive(Deserialize)]
+pub(super) struct InspectCoreQuery {
+    url: String,
+}
+
+pub(super) async fn get_catalog_cores(
+    State(app): State<Arc<App>>,
+    Query(query): Query<CatalogQuery>,
+) -> Json {
+    let refresh = matches!(query.refresh.as_deref(), Some("1" | "true" | "yes"));
+    Json(json!(catalog::get_core_catalog(&app, refresh).await))
+}
+
+pub(super) async fn inspect_catalog_core(
+    State(app): State<Arc<App>>,
+    Query(query): Query<InspectCoreQuery>,
+) -> Result<Json, ApiError> {
+    Ok(Json(catalog::inspect_hf_core_repo(&app, &query.url).await?))
+}
+
+pub(super) async fn get_downloads(State(app): State<Arc<App>>) -> Json {
+    let (current, history) = app.catalog.download_snapshot();
+    Json(json!({
+        "models_dir": app.config.catalog.models_dir,
+        "current": current,
+        "history": history,
+    }))
+}
+
+pub(super) async fn start_download(
+    State(app): State<Arc<App>>,
+    Extension(KeyName(key)): Extension<KeyName>,
+    bytes: axum::body::Bytes,
+) -> Result<(StatusCode, Json), ApiError> {
+    let req: DownloadRequest = serde_json::from_slice(&bytes).map_err(|e| {
+        ApiError(
+            StatusCode::BAD_REQUEST,
+            format!("invalid request body: {e}"),
+        )
+    })?;
+    let job = catalog::start_download(&app, &key, req).await?;
+    Ok((StatusCode::ACCEPTED, Json(json!({ "job": job }))))
+}
+
+pub(super) async fn cancel_download(
+    State(app): State<Arc<App>>,
+    Extension(KeyName(key)): Extension<KeyName>,
+) -> Result<(StatusCode, Json), ApiError> {
+    let job = app.catalog.cancel_download(&key)?;
+    Ok((StatusCode::ACCEPTED, Json(json!({ "job": job }))))
+}
+
+pub(super) async fn stream_downloads(
+    State(app): State<Arc<App>>,
+) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
+    let rx = app.catalog.subscribe_downloads();
+    let (current, _) = app.catalog.download_snapshot();
+    let initial = current.map(|job| ("state", json!(job).to_string()));
+    let later = BroadcastStream::new(rx)
+        .filter_map(|res| async move { res.ok() })
+        .map(|ev| {
+            let (name, val) = catalog::download_event_to_json(&ev);
+            (name, val.to_string())
+        });
+    let events = futures_util::stream::iter(initial)
+        .chain(later)
+        .map(|(name, data)| Ok(Event::default().event(name).data(data)));
+    Sse::new(events).keep_alive(KeepAlive::default())
+}
+
+#[derive(Deserialize)]
+pub(super) struct InspectTrustQuery {
+    core: String,
+}
+
+pub(super) async fn inspect_core_trust(
+    Query(query): Query<InspectTrustQuery>,
+) -> Result<Json, ApiError> {
+    Ok(Json(catalog::inspect_core_trust(&query.core).await?))
+}
+
+pub(super) async fn relocate_core(
+    State(app): State<Arc<App>>,
+    Extension(KeyName(key)): Extension<KeyName>,
+    bytes: axum::body::Bytes,
+) -> Result<Json, ApiError> {
+    let req: catalog::RelocateCoreRequest = serde_json::from_slice(&bytes).map_err(|e| {
+        ApiError(
+            StatusCode::BAD_REQUEST,
+            format!("invalid request body: {e}"),
+        )
+    })?;
+    Ok(Json(catalog::relocate_local_core(&app, &key, req).await?))
+}
+
+pub(super) async fn delete_model(
+    State(app): State<Arc<App>>,
+    Extension(KeyName(key)): Extension<KeyName>,
+    bytes: axum::body::Bytes,
+) -> Result<Json, ApiError> {
+    let req: DeleteModelRequest = serde_json::from_slice(&bytes).map_err(|e| {
+        ApiError(
+            StatusCode::BAD_REQUEST,
+            format!("invalid request body: {e}"),
+        )
+    })?;
+    Ok(Json(catalog::delete_local_model(&app, &key, req).await?))
+}
+
+fn is_valid_node_name(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 128
+        && !s.starts_with('-')
+        && !s.contains("..")
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
+}
+
+fn is_valid_core_spec(spec: &str) -> bool {
+    let Some((model, version)) = spec.rsplit_once('@') else {
+        return false;
+    };
+    let ok_part = |p: &str| {
+        !p.is_empty()
+            && p.len() <= 192
+            && !p.starts_with('-')
+            && !p.contains("..")
+            && p.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"-_.+/".contains(&b))
+    };
+    ok_part(model) && ok_part(version)
+}
+
+pub(crate) fn is_local_node_name(n: &str) -> bool {
+    let trimmed = n.trim();
+    if trimmed.eq_ignore_ascii_case("localhost") || trimmed == "127.0.0.1" || trimmed == "::1" {
+        return true;
+    }
+    let local_host = crate::sys::hostname_short();
+    let short = trimmed.split('.').next().unwrap_or(trimmed);
+    short.eq_ignore_ascii_case(&local_host)
+}
+
+/// Allowlist check for remote node targets: must be the local host or appear in `orbit.toml`,
+/// `[ssh.nodes]`, `[topology].nodes`, or the live cluster store.
+pub(crate) fn is_known_cluster_node(app: &App, node: &str) -> bool {
+    if is_local_node_name(node) {
+        return true;
+    }
+    let orbit_addrs = crate::ssh::load_orbit_addresses(
+        app.config
+            .ssh
+            .orbit_config
+            .as_deref()
+            .or(app.config.orbit_config.as_deref()),
+    );
+    if orbit_addrs.keys().any(|k| k.eq_ignore_ascii_case(node)) {
+        return true;
+    }
+    if app
+        .config
+        .ssh
+        .nodes
+        .keys()
+        .any(|k| k.eq_ignore_ascii_case(node))
+    {
+        return true;
+    }
+    if app
+        .config
+        .topology
+        .nodes
+        .iter()
+        .any(|k| k.eq_ignore_ascii_case(node))
+    {
+        return true;
+    }
+    app.store
+        .node_names()
+        .iter()
+        .any(|k| k.eq_ignore_ascii_case(node))
+}
+
+fn validate_and_dedup_nodes(app: &App, nodes: &[String]) -> Result<Vec<String>, ApiError> {
+    let mut out = Vec::with_capacity(nodes.len());
+    for raw in nodes {
+        let trimmed = raw.trim();
+        if !is_valid_node_name(trimmed) {
+            return Err(ApiError(
+                StatusCode::BAD_REQUEST,
+                format!("invalid node name '{raw}'"),
+            ));
+        }
+        if !is_known_cluster_node(app, trimmed) {
+            return Err(ApiError(
+                StatusCode::BAD_REQUEST,
+                format!("unknown cluster node '{trimmed}'"),
+            ));
+        }
+        if !out
+            .iter()
+            .any(|existing: &String| existing.eq_ignore_ascii_case(trimmed))
+        {
+            out.push(trimmed.to_owned());
+        }
+        if out.len() > 64 {
+            return Err(ApiError(
+                StatusCode::BAD_REQUEST,
+                "too many target nodes (maximum 64)".into(),
+            ));
+        }
+    }
+    Ok(out)
+}
+
+/// Run a `flare models ...` command either locally on the controller or over SSH on a peer node.
+async fn run_flare_models_on_node(
+    app: &App,
+    node: Option<&str>,
+    args: &[String],
+    timeout: Duration,
+) -> Result<(bool, String, String), String> {
+    let is_local = match node {
+        None => true,
+        Some(n) => is_local_node_name(n),
+    };
+
+    if is_local {
+        let mut cmd = app.flare.models_cmd(args);
+        let out = tokio::time::timeout(timeout, cmd.output())
+            .await
+            .map_err(|_| format!("flare command timed out after {} s", timeout.as_secs()))?
+            .map_err(|e| format!("cannot run flare: {e}"))?;
+        return Ok((
+            out.status.success(),
+            String::from_utf8_lossy(&out.stdout).into_owned(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        ));
+    }
+
+    let node_name = node.unwrap();
+    if !is_valid_node_name(node_name) {
+        return Err(format!("invalid node name '{node_name}'"));
+    }
+    let orbit_addrs = crate::ssh::load_orbit_addresses(
+        app.config
+            .ssh
+            .orbit_config
+            .as_deref()
+            .or(app.config.orbit_config.as_deref()),
+    );
+    let candidates = crate::ssh::candidate_targets(node_name, &app.config.ssh, &orbit_addrs);
+    let mut remote_words = Vec::with_capacity(args.len() + 1);
+    remote_words.push(app.flare.program.display().to_string());
+    remote_words.extend(args.iter().cloned());
+    let remote_cmd = crate::maint::shell_join(&remote_words);
+
+    let mut last_err = format!("no SSH candidates for node {node_name}");
+    for target in candidates {
+        let mut cmd = tokio::process::Command::new("ssh");
+        cmd.args([
+            "-o",
+            "BatchMode=yes",
+            "-o",
+            "ConnectTimeout=5",
+            "-o",
+            "StrictHostKeyChecking=accept-new",
+            "--",
+            &target,
+            &remote_cmd,
+        ])
+        .stdin(std::process::Stdio::null())
+        .kill_on_drop(true);
+        match tokio::time::timeout(timeout, cmd.output()).await {
+            Ok(Ok(out)) => {
+                if out.status.code() == Some(255) {
+                    last_err = format!(
+                        "ssh {target} failed: {}",
+                        crate::flare::last_line(&out.stderr)
+                    );
+                    continue;
+                }
+                return Ok((
+                    out.status.success(),
+                    String::from_utf8_lossy(&out.stdout).into_owned(),
+                    String::from_utf8_lossy(&out.stderr).into_owned(),
+                ));
+            }
+            Ok(Err(e)) => last_err = format!("cannot run ssh: {e}"),
+            Err(_) => {
+                return Err(format!(
+                    "ssh {target} flare command timed out after {} s",
+                    timeout.as_secs()
+                ));
+            }
+        }
+    }
+    Err(last_err)
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default)]
+pub(super) struct CoresLocalQuery {
+    node: Option<String>,
+}
+
+/// List cached prepared FLARE models via `flare models list --json --offline` (controller or `?node=`).
+pub(super) async fn push_core(
+    State(app): State<Arc<App>>,
+    Extension(KeyName(key)): Extension<KeyName>,
+    bytes: axum::body::Bytes,
+) -> Result<(StatusCode, Json), ApiError> {
+    let req: CorePushRequest = serde_json::from_slice(&bytes).map_err(|e| {
+        ApiError(
+            StatusCode::BAD_REQUEST,
+            format!("invalid request body: {e}"),
+        )
+    })?;
+    let job = catalog::start_core_push(&app, &key, req).await?;
+    Ok((StatusCode::ACCEPTED, Json(json!({ "job": job }))))
+}
+
+pub(super) async fn get_catalog_inventory(State(app): State<Arc<App>>) -> Json {
+    Json(catalog::get_storage_inventory(&app).await)
+}
+
+pub(super) async fn get_cores_local(
+    State(app): State<Arc<App>>,
+    Query(query): Query<CoresLocalQuery>,
+) -> Result<Json, ApiError> {
+    let target_node = query
+        .node
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if let Some(n) = target_node {
+        if !is_valid_node_name(n) {
+            return Err(ApiError(
+                StatusCode::BAD_REQUEST,
+                format!("invalid node name '{n}'"),
+            ));
+        }
+        if !is_known_cluster_node(&app, n) {
+            return Err(ApiError(
+                StatusCode::BAD_REQUEST,
+                format!("unknown cluster node '{n}'"),
+            ));
+        }
+    }
+    let args: Vec<String> = ["models", "list", "--json", "--offline"]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+    let (ok, stdout, stderr) =
+        run_flare_models_on_node(&app, target_node, &args, Duration::from_secs(20))
+            .await
+            .map_err(|e| ApiError(StatusCode::BAD_GATEWAY, e))?;
+    if !ok {
+        return Err(ApiError(
+            StatusCode::BAD_GATEWAY,
+            format!(
+                "flare models list failed: {}",
+                crate::flare::last_line(stderr.as_bytes())
+            ),
+        ));
+    }
+    let parsed: Value = serde_json::from_str(&stdout).map_err(|e| {
+        ApiError(
+            StatusCode::BAD_GATEWAY,
+            format!("cannot parse flare models list JSON: {e}"),
+        )
+    })?;
+    let label = target_node
+        .map(str::to_owned)
+        .unwrap_or_else(crate::sys::hostname_short);
+    Ok(Json(json!({
+        "node": label,
+        "models": parsed,
+    })))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RemoveCoreRequest {
+    /// Prepared model version specifier (`MODEL@VERSION`), as shown by `GET /api/cores/local`.
+    spec: String,
+    #[serde(default = "default_true")]
+    clear_default: bool,
+    /// Target nodes (empty runs on the controller only).
+    #[serde(default)]
+    nodes: Vec<String>,
+    /// Explicit confirmation required before deleting cached core files.
+    confirm: bool,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+/// Remove a cached FLARE model version via `flare models remove MODEL@VERSION [--clear-default]`.
+pub(super) async fn remove_core(
+    State(app): State<Arc<App>>,
+    Extension(KeyName(key)): Extension<KeyName>,
+    bytes: axum::body::Bytes,
+) -> Result<Json, ApiError> {
+    let req: RemoveCoreRequest = serde_json::from_slice(&bytes).map_err(|e| {
+        ApiError(
+            StatusCode::BAD_REQUEST,
+            format!("invalid request body: {e}"),
+        )
+    })?;
+    if !req.confirm {
+        return Err(ApiError(
+            StatusCode::BAD_REQUEST,
+            "confirm=true is required to remove a cached FLARE core".into(),
+        ));
+    }
+    let spec = req.spec.trim();
+    if !is_valid_core_spec(spec) {
+        return Err(ApiError(
+            StatusCode::BAD_REQUEST,
+            format!("invalid core spec '{spec}' (expected MODEL@VERSION)"),
+        ));
+    }
+    let valid_nodes = validate_and_dedup_nodes(&app, &req.nodes)?;
+    let mut args = vec!["models".into(), "remove".into(), spec.to_owned()];
+    if req.clear_default {
+        args.push("--clear-default".into());
+    }
+    let targets: Vec<Option<String>> = if valid_nodes.is_empty() {
+        vec![None]
+    } else {
+        valid_nodes.into_iter().map(Some).collect()
+    };
+    let mut results = Vec::with_capacity(targets.len());
+    let mut all_ok = true;
+    for target in targets {
+        let label = target.clone().unwrap_or_else(crate::sys::hostname_short);
+        match run_flare_models_on_node(&app, target.as_deref(), &args, Duration::from_secs(60))
+            .await
+        {
+            Ok((ok, stdout, stderr)) => {
+                if !ok {
+                    all_ok = false;
+                }
+                results.push(json!({
+                    "node": label,
+                    "ok": ok,
+                    "stdout": stdout.trim(),
+                    "stderr": stderr.trim(),
+                }));
+            }
+            Err(err) => {
+                all_ok = false;
+                results.push(json!({
+                    "node": label,
+                    "ok": false,
+                    "error": err,
+                }));
+            }
+        }
+    }
+    app.invalidate_cores().await;
+    app.record_audit(
+        "cores",
+        json!({
+            "event": "cores_removed",
+            "key": key,
+            "spec": spec,
+            "clear_default": req.clear_default,
+            "ok": all_ok,
+            "results": results,
+        }),
+    )
+    .await;
+    Ok(Json(json!({
+        "spec": spec,
+        "ok": all_ok,
+        "results": results,
+    })))
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct CoreGcRequest {
+    prune: bool,
+    downloads: bool,
+    /// Target nodes (empty runs on the controller only).
+    nodes: Vec<String>,
+}
+
+/// Reclaim unused FLARE core storage via `flare models gc [--prune] [--downloads] --json`.
+pub(super) async fn gc_cores(
+    State(app): State<Arc<App>>,
+    Extension(KeyName(key)): Extension<KeyName>,
+    bytes: axum::body::Bytes,
+) -> Result<Json, ApiError> {
+    let req: CoreGcRequest = body(&bytes)?;
+    let valid_nodes = validate_and_dedup_nodes(&app, &req.nodes)?;
+    let mut args = vec!["models".into(), "gc".into(), "--json".into()];
+    if req.prune {
+        args.push("--prune".into());
+    }
+    if req.downloads {
+        args.push("--downloads".into());
+    }
+    let targets: Vec<Option<String>> = if valid_nodes.is_empty() {
+        vec![None]
+    } else {
+        valid_nodes.into_iter().map(Some).collect()
+    };
+    let mut results = Vec::with_capacity(targets.len());
+    let mut all_ok = true;
+    for target in targets {
+        let label = target.clone().unwrap_or_else(crate::sys::hostname_short);
+        match run_flare_models_on_node(&app, target.as_deref(), &args, Duration::from_secs(120))
+            .await
+        {
+            Ok((ok, stdout, stderr)) => {
+                if !ok {
+                    all_ok = false;
+                }
+                let report: Value = serde_json::from_str(&stdout).unwrap_or(Value::Null);
+                results.push(json!({
+                    "node": label,
+                    "ok": ok,
+                    "report": report,
+                    "stderr": stderr.trim(),
+                }));
+            }
+            Err(err) => {
+                all_ok = false;
+                results.push(json!({
+                    "node": label,
+                    "ok": false,
+                    "error": err,
+                }));
+            }
+        }
+    }
+    app.invalidate_cores().await;
+    app.record_audit(
+        "cores",
+        json!({
+            "event": "cores_gc",
+            "key": key,
+            "prune": req.prune,
+            "downloads": req.downloads,
+            "ok": all_ok,
+            "results": results,
+        }),
+    )
+    .await;
+    Ok(Json(json!({
+        "prune": req.prune,
+        "downloads": req.downloads,
+        "ok": all_ok,
+        "results": results,
+    })))
+}

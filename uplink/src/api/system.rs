@@ -1,0 +1,617 @@
+//! System, health, telemetry, audit, config, doctor, tools, gateway, and notify routes.
+
+use std::convert::Infallible;
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use axum::extract::{Extension, Query, State};
+use axum::http::{StatusCode, header};
+use axum::response::sse::{Event, KeepAlive, Sse};
+use axum::response::{IntoResponse, Response};
+use futures_util::{Stream, StreamExt};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use tokio_stream::wrappers::BroadcastStream;
+
+use crate::audit;
+use crate::gateway;
+use crate::metrics::HISTORY_POINTS;
+use crate::observability::LiveSelfMetrics;
+use crate::tools;
+
+use super::groups::resolve_group_display_url;
+use super::{ApiError, App, Json, KeyName, body};
+
+/// Seconds of history `GET /api/metrics` returns when the request names no window.
+const DEFAULT_WINDOW: u64 = 600;
+
+async fn build_health_document(app: &App) -> (bool, Value) {
+    let stream_alive = app.store.alive();
+    let wire_available = app.flare.wire.as_ref().is_some_and(|w| w.is_available());
+    let flare_version = app.resolve_flare_version().await;
+    let backend_ok = flare_version.is_some() || wire_available;
+    let healthy = stream_alive && backend_ok;
+    let mut degraded_reasons: Vec<&'static str> = Vec::new();
+    if !stream_alive {
+        degraded_reasons.push("metrics_stream_down");
+    }
+    if !backend_ok {
+        degraded_reasons.push("flare_unavailable");
+    }
+    let body = json!({
+        "status": if healthy { "ok" } else { "degraded" },
+        "healthy": healthy,
+        "degraded_reasons": degraded_reasons,
+        "version": env!("CARGO_PKG_VERSION"),
+        "tls": app.config.tls.is_some(),
+        "flare": {
+            "program": app.flare.program,
+            "version": flare_version,
+            "orbit_backend": app.config.orbit_backend.as_str(),
+            "orbit_wire_available": wire_available,
+        },
+        "metrics_stream": app.store.stream(),
+    });
+    (healthy, body)
+}
+
+/// Liveness + honest subsystem health summary (`200 OK` with `"status": "ok" | "degraded"`).
+pub(super) async fn health(State(app): State<Arc<App>>) -> Json {
+    let (_, body) = build_health_document(&app).await;
+    Json(body)
+}
+
+/// Readiness probe: returns `200 OK` when metrics stream and Flare/Orbit backend are healthy,
+/// or `503 Service Unavailable` when degraded (CR-1).
+pub(super) async fn ready(State(app): State<Arc<App>>) -> Response {
+    let (healthy, body) = build_health_document(&app).await;
+    let code = if healthy {
+        StatusCode::OK
+    } else {
+        StatusCode::SERVICE_UNAVAILABLE
+    };
+    (code, Json(body)).into_response()
+}
+
+#[derive(Deserialize)]
+pub(super) struct SelfMetricsQuery {
+    format: Option<String>,
+}
+
+/// Auth-gated (`read` scope) self-metrics endpoint exposing Uplink's own operational counters
+/// and gauges in Prometheus 0.0.4 text format (default) or JSON (`?format=json` /
+/// `Accept: application/json`) (CR-12).
+pub(super) async fn get_self_metrics(
+    State(app): State<Arc<App>>,
+    Query(query): Query<SelfMetricsQuery>,
+    headers: axum::http::HeaderMap,
+) -> Response {
+    let want_json = match query.format.as_deref().map(str::trim) {
+        Some(f) if f.eq_ignore_ascii_case("json") => true,
+        Some(f)
+            if f.eq_ignore_ascii_case("prometheus")
+                || f.eq_ignore_ascii_case("prom")
+                || f.eq_ignore_ascii_case("text") =>
+        {
+            false
+        }
+        Some(other) => {
+            return ApiError(
+                StatusCode::BAD_REQUEST,
+                format!("unsupported format '{other}' (expected 'prometheus' or 'json')"),
+            )
+            .into_response();
+        }
+        None => headers
+            .get(header::ACCEPT)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|accept| {
+                accept.contains("application/json") && !accept.contains("text/plain")
+            }),
+    };
+
+    let (stream_alive, stream_samples, stream_restarts) = app.store.stream_counters();
+    let (openai_active, openai_requests, openai_errors) = app.openai.counters();
+    let (keys_configured, keys_active) = {
+        let keys = app.keys.lock().unwrap_or_else(|e| e.into_inner());
+        (keys.entries().len(), keys.active_count())
+    };
+    let mut sse_subscribers = std::collections::BTreeMap::new();
+    sse_subscribers.insert("metrics", app.store.subscriber_count());
+    sse_subscribers.insert("operation", app.control.subscriber_count());
+    sse_subscribers.insert("audit", app.audit.subscriber_count());
+    sse_subscribers.insert("benchmark", app.bench.subscriber_count());
+    sse_subscribers.insert("maintenance", app.maint.subscriber_count());
+    sse_subscribers.insert("downloads", app.catalog.subscriber_count());
+
+    let snapshot = app.self_metrics.snapshot(LiveSelfMetrics {
+        metrics_stream_alive: stream_alive,
+        metrics_stream_samples: stream_samples,
+        metrics_stream_restarts: stream_restarts,
+        operation_running: app.control.running().is_some(),
+        sse_subscribers,
+        gateway_hooks: app.gateway.hook_counters(&app.config.gateway_hooks),
+        openai_active_streams: openai_active,
+        openai_requests_total: openai_requests,
+        openai_errors_total: openai_errors,
+        api_keys_configured: keys_configured,
+        api_keys_active: keys_active,
+    });
+
+    if want_json {
+        Json(snapshot.to_json()).into_response()
+    } else {
+        (
+            [(
+                header::CONTENT_TYPE,
+                "text/plain; version=0.0.4; charset=utf-8",
+            )],
+            snapshot.to_prometheus(),
+        )
+            .into_response()
+    }
+}
+
+#[derive(Deserialize)]
+pub(super) struct MetricsQuery {
+    /// Seconds of history, at most the hour Uplink keeps.
+    window: Option<u64>,
+    /// Only this group's history.
+    group: Option<String>,
+}
+
+pub(super) async fn metrics(
+    State(app): State<Arc<App>>,
+    Query(query): Query<MetricsQuery>,
+) -> Json {
+    let window = query
+        .window
+        .unwrap_or(DEFAULT_WINDOW)
+        .min(HISTORY_POINTS as u64);
+    Json(app.store.history(window, query.group.as_deref()))
+}
+
+/// Server-sent events: one `sample` event per second with the live view of every group and
+/// node, the same object `GET /api/metrics` returns without the `series`.
+pub(super) async fn stream(
+    State(app): State<Arc<App>>,
+) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
+    let rx = app.store.subscribe();
+    let first = app.store.live().to_string();
+    let later = BroadcastStream::new(rx)
+        // A subscriber that fell behind skips the samples it missed.
+        .filter_map(|tick| async move { tick.ok() })
+        .map(|tick| tick.as_str().to_owned());
+    let events = futures_util::stream::once(async move { first })
+        .chain(later)
+        .map(|data| Ok(Event::default().event("sample").data(data)));
+    Sse::new(events).keep_alive(KeepAlive::default())
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default)]
+pub(super) struct ToolsQuery {
+    check_updates: Option<String>,
+}
+
+pub(super) async fn get_tools(
+    State(app): State<Arc<App>>,
+    Query(query): Query<ToolsQuery>,
+) -> Json {
+    let check_updates = matches!(query.check_updates.as_deref(), Some("1" | "true" | "yes"));
+    let list = tools::probe_all(&app.config, &app.tool_cache, check_updates).await;
+    Json(json!({
+        "check_updates": check_updates,
+        "tools": list,
+    }))
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default)]
+pub(super) struct AuditQuery {
+    limit: Option<usize>,
+    category: Option<String>,
+    event: Option<String>,
+    /// Pass `count_total=1` (or `true`) to scan all rotated archives for an exact `total`.
+    count_total: Option<String>,
+}
+
+/// Recent operator actions across rotated archives (`audit.jsonl.N..1`) and active
+/// `audit.jsonl`, newest first, with optional `category` and `event` substring filters.
+pub(super) async fn get_audit(
+    State(app): State<Arc<App>>,
+    Query(query): Query<AuditQuery>,
+) -> Json {
+    let limit = query.limit.unwrap_or(100).clamp(1, 500);
+    let include_total = query
+        .count_total
+        .as_deref()
+        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"));
+    let (entries, total, truncated) = audit::read_entries(
+        &app.state_directory,
+        app.config.retention.audit_keep_files,
+        query.category.as_deref(),
+        query.event.as_deref(),
+        limit,
+        include_total,
+    )
+    .await;
+    Json(json!({
+        "entries": entries,
+        "total": total,
+        "truncated": truncated,
+    }))
+}
+
+/// Server-sent `entry` events streaming operator actions in real time, with optional
+/// `category` and `event` filters.
+pub(super) async fn stream_audit(
+    State(app): State<Arc<App>>,
+    Query(query): Query<AuditQuery>,
+) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
+    let category = query.category;
+    let event = query.event;
+    let events = BroadcastStream::new(app.audit.subscribe()).filter_map(move |res| {
+        let category = category.clone();
+        let event = event.clone();
+        async move {
+            let entry = res.ok()?;
+            audit::matches_filters(&entry, category.as_deref(), event.as_deref())
+                .then(|| Ok(Event::default().event("entry").data(entry.to_string())))
+        }
+    });
+    Sse::new(events).keep_alive(KeepAlive::default())
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default)]
+pub(super) struct DoctorQuery {
+    ssh: Option<String>,
+}
+
+/// Run Chaldea preflight diagnostics over HTTP (passes `ssh=1` to also test peer SSH reachability).
+pub(super) async fn get_doctor(
+    State(app): State<Arc<App>>,
+    Query(query): Query<DoctorQuery>,
+) -> Result<Json, ApiError> {
+    let check_ssh = matches!(query.ssh.as_deref(), Some("1" | "true" | "yes"));
+    let config_dir = {
+        let keys = app.keys.lock().unwrap();
+        keys.path()
+            .parent()
+            .map(PathBuf::from)
+            .unwrap_or_else(crate::config::default_directory)
+    };
+    let state_dir = app.state_directory.clone();
+    let report = tokio::task::spawn_blocking(move || {
+        crate::init::collect_doctor_report(&config_dir, &state_dir, check_ssh)
+    })
+    .await
+    .map_err(|e| {
+        ApiError(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("doctor task failed: {e}"),
+        )
+    })?;
+    Ok(Json(json!(report)))
+}
+
+/// Active Uplink configuration with every secret redacted (`notify.token` -> `has_token`,
+/// TLS private key omitted, API keys and Orbit controller key never read or returned).
+pub(super) async fn get_config(State(app): State<Arc<App>>) -> Json {
+    let cfg = &app.config;
+    Json(json!({
+        "schema_version": cfg.effective_schema_version(),
+        "warnings": app.config_warnings,
+        "listen": cfg.listen,
+        "cluster": cfg.cluster,
+        "orbit_backend": cfg.orbit_backend.as_str(),
+        "orbit_protocol_version": cfg.orbit_protocol_version,
+        "public_host": cfg.public_host,
+        "flare": cfg.flare,
+        "flare_metrics_url": cfg.flare_metrics_url,
+        "pre_start": cfg.pre_start,
+        "pre_start_timeout_seconds": cfg.pre_start_timeout_seconds,
+        "start_timeout_seconds": cfg.start_timeout_seconds,
+        "tls": {
+            "enabled": cfg.tls.is_some(),
+            "cert": cfg.tls.as_ref().map(|t| &t.cert),
+        },
+        "ssh": {
+            "enabled": cfg.ssh.enabled,
+            "user": cfg.ssh.user,
+            "interval_seconds": cfg.ssh.interval_seconds,
+            "orbit_config": cfg.ssh.orbit_config,
+            "nodes": cfg.ssh.nodes,
+        },
+        "notify": {
+            "enabled": cfg.notify.ntfy_url.is_some(),
+            "ntfy_url": cfg.notify.ntfy_url.as_deref().map(gateway::redact_secret_url),
+            "has_token": cfg.notify.token.is_some(),
+            "on_start_failure": cfg.notify.on_start_failure,
+            "on_unexpected_exit": cfg.notify.on_unexpected_exit,
+            "on_download_complete": cfg.notify.on_download_complete,
+            "on_maintenance_ready": cfg.notify.on_maintenance_ready,
+            "on_thermal_throttle": cfg.notify.on_thermal_throttle,
+            "on_node_unreachable": cfg.notify.on_node_unreachable,
+            "node_unreachable_after_seconds": cfg.notify.node_unreachable_after_seconds,
+            "on_low_memory": cfg.notify.on_low_memory,
+            "low_memory_gib": cfg.notify.low_memory_gib,
+        },
+        "astrolabe": {
+            "program": cfg.astrolabe.program,
+            "timeout_seconds": cfg.astrolabe.timeout_seconds,
+        },
+        "comfy": cfg.comfy.as_ref().map(|c| json!({
+            "url": c.url,
+            "public_url": c.public_url,
+            "default_group": c.default_group,
+            "has_start": !c.start.is_empty(),
+            "has_stop": !c.stop.is_empty(),
+            "has_log": c.log.is_some(),
+            "start_timeout_seconds": c.start_timeout_seconds,
+            "stop_timeout_seconds": c.stop_timeout_seconds,
+        })),
+        "maintenance": {
+            "nodes": cfg.maintenance.nodes,
+            "timeout_seconds": cfg.maintenance.timeout_seconds,
+            "upgrade_cmd": cfg.maintenance.upgrade_cmd,
+            "reboot_cmd": cfg.maintenance.reboot_cmd,
+        },
+        "catalog": {
+            "models_dir": cfg.catalog.models_dir,
+            "cores_dir": cfg.catalog.effective_cores_dir(),
+            "cores_dir_configured": cfg.catalog.cores_dir,
+            "flare_core_cache": crate::config::CatalogConfig::flare_core_cache_dir(),
+            "hf_program": cfg.catalog.hf_program,
+            "cache_ttl_seconds": cfg.catalog.cache_ttl_seconds,
+            "timeout_seconds": cfg.catalog.timeout_seconds,
+            "recipes": cfg.catalog.recipes.iter().map(|r| json!({
+                "name": r.name,
+                "repo": r.repo,
+                "branch": r.branch,
+                "local_path": r.local_path,
+            })).collect::<Vec<_>>(),
+            "cores": cfg.catalog.cores.iter().map(|c| json!({
+                "name": c.name,
+                "org": c.org,
+                "repo": c.repo,
+            })).collect::<Vec<_>>(),
+        },
+        "topology": {
+            "kind": cfg.topology.kind.as_str(),
+            "nodes": cfg.topology.nodes,
+            "shared_models_mount": cfg.topology.shared_models_mount,
+        },
+        "retention": {
+            "audit_max_bytes": cfg.retention.audit_max_bytes,
+            "audit_keep_files": cfg.retention.audit_keep_files,
+            "audit_retention_days": cfg.retention.audit_retention_days,
+            "benchmark_keep_files": cfg.retention.benchmark_keep_files,
+            "benchmark_retention_days": cfg.retention.benchmark_retention_days,
+            "log_max_bytes": cfg.retention.log_max_bytes,
+            "log_keep_files": cfg.retention.log_keep_files,
+        },
+        "openai": {
+            "enabled": cfg.openai.enabled,
+            "listen": cfg.openai.listen,
+            "public_url": cfg.openai.public_url,
+            "require_auth": cfg.openai.require_auth,
+            "api_keys_count": crate::openai::configured_key_count(&cfg.openai),
+            "api_key_env": cfg.openai.api_key_env,
+            "include_http_services": cfg.openai.include_http_services,
+            "max_body_bytes": cfg.openai.max_body_bytes,
+            "connect_timeout_seconds": cfg.openai.connect_timeout_seconds,
+        },
+        "gateway_hooks": cfg
+            .gateway_hooks
+            .iter()
+            .zip(gateway::effective_hook_names(&cfg.gateway_hooks))
+            .map(|(h, name)| json!({
+                "name": name,
+                "enabled": h.enabled,
+                "kind": h.kind.as_str(),
+                "url": h.url.as_deref().map(gateway::redact_secret_url),
+                "method": h.method,
+                "payload": h.payload.as_str(),
+                "has_token": h.token.is_some() || h.token_env.is_some(),
+                "token_env": h.token_env,
+                "header_names": h.headers.keys().collect::<Vec<_>>(),
+                "has_command": !h.command.is_empty(),
+                "timeout_seconds": h.timeout_seconds,
+            }))
+            .collect::<Vec<_>>(),
+        "services_count": app.services.list_configs().len(),
+        "tools_overrides_count": cfg.tools.len(),
+    }))
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct GatewaySyncRequest {
+    /// Optional hook name to target a single hook (fires all enabled hooks when absent).
+    hook: Option<String>,
+}
+
+/// Resolve all currently serving endpoints' URLs using `[uplink].public_host` (for controller
+/// rank-0) and cached `orbit.toml` peer IPs (for peer rank-0), so external gateways and Aurora
+/// receive LAN-reachable URLs rather than raw hostnames or `127.0.0.1`.
+pub(crate) async fn resolve_active_endpoints(
+    app: &App,
+) -> Vec<crate::metrics::ActiveModelEndpoint> {
+    let mut active = app.store.active_model_endpoints();
+    if active.is_empty() {
+        return active;
+    }
+    let orbit_addrs = app.openai.orbit_addrs_snapshot(app).await;
+    // Match the same controller-node rule as `infer_controller_node`: prefer the node matching
+    // `local_host` (in live store or `[topology].nodes`), falling back to `topology.nodes.first()`
+    // only when `local_host` is not present, so a peer listed first in cable order is never
+    // misclassified as the controller.
+    let local_host = crate::sys::hostname_short();
+    let matches_local = |n: &str| {
+        n.eq_ignore_ascii_case(&local_host)
+            || n.split('.')
+                .next()
+                .is_some_and(|s| s.eq_ignore_ascii_case(local_host.split('.').next().unwrap_or("")))
+    };
+    let live_nodes = app.store.node_names();
+    let controller_node: Option<String> = live_nodes
+        .iter()
+        .find(|n| matches_local(n))
+        .or_else(|| app.config.topology.nodes.iter().find(|n| matches_local(n)))
+        .or_else(|| app.config.topology.nodes.first())
+        .cloned();
+    for ep in &mut active {
+        if let Some(raw_url) = ep.url.as_deref() {
+            ep.url = Some(resolve_group_display_url(
+                app,
+                raw_url,
+                ep.rank0_node.as_deref(),
+                controller_node.as_deref(),
+                &orbit_addrs,
+            ));
+        }
+    }
+    active
+}
+
+/// Inspect configured gateway sync hooks, OpenAI router status, and live serving model endpoints.
+pub(super) async fn get_gateway(State(app): State<Arc<App>>) -> Json {
+    let active = resolve_active_endpoints(&app).await;
+    let mut snap = app.gateway.snapshot(&app.config.gateway_hooks, &active);
+    snap["openai"] = app.openai.snapshot(&app);
+    Json(snap)
+}
+
+/// Manually trigger all enabled `[[gateway_hook]]` targets (or one named hook via `{"hook": "..."}`).
+pub(super) async fn sync_gateway(
+    State(app): State<Arc<App>>,
+    Extension(KeyName(key)): Extension<KeyName>,
+    bytes: axum::body::Bytes,
+) -> Result<Json, ApiError> {
+    let req: GatewaySyncRequest = body(&bytes)?;
+    let filter = req.hook.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    if let Some(target) = filter {
+        let names = gateway::effective_hook_names(&app.config.gateway_hooks);
+        let found = app
+            .config
+            .gateway_hooks
+            .iter()
+            .zip(names)
+            .find(|(_, name)| name == target);
+        match found {
+            None => {
+                return Err(ApiError(
+                    StatusCode::NOT_FOUND,
+                    format!("unknown gateway hook '{target}'"),
+                ));
+            }
+            Some((hook, _)) if !hook.enabled => {
+                return Err(ApiError(
+                    StatusCode::CONFLICT,
+                    format!("gateway hook '{target}' is disabled"),
+                ));
+            }
+            Some(_) => {}
+        }
+    }
+    let active = resolve_active_endpoints(&app).await;
+    let openai_url = app
+        .config
+        .openai
+        .enabled
+        .then_some(app.config.openai.public_url.as_deref())
+        .flatten();
+    let report = gateway::fire_hooks(
+        &app.gateway,
+        &app.config.gateway_hooks,
+        filter,
+        "manual_sync",
+        Vec::new(),
+        Vec::new(),
+        active,
+        openai_url,
+    )
+    .await;
+    let ok_count = report.results.iter().filter(|r| r.ok).count();
+    let fail_count = report.results.len().saturating_sub(ok_count);
+    app.record_audit(
+        "gateway",
+        json!({
+            "event": "manual_sync",
+            "key": key,
+            "hook": filter,
+            "active_models": report.active_models,
+            "ok_count": ok_count,
+            "fail_count": fail_count,
+        }),
+    )
+    .await;
+    Ok(Json(json!(report)))
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct NotifyTestRequest {
+    title: Option<String>,
+    message: Option<String>,
+}
+
+/// Send a test `ntfy` notification using the configured `[notify]` section.
+pub(super) async fn test_notify(
+    State(app): State<Arc<App>>,
+    Extension(KeyName(key)): Extension<KeyName>,
+    bytes: axum::body::Bytes,
+) -> Result<Json, ApiError> {
+    let req: NotifyTestRequest = body(&bytes)?;
+    let Some(url) = app
+        .config
+        .notify
+        .ntfy_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return Err(ApiError(
+            StatusCode::NOT_FOUND,
+            "notifications are not configured ([notify].ntfy_url is absent)".into(),
+        ));
+    };
+    let title = req
+        .title
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("Chaldea: test notification");
+    let message = req
+        .message
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("Test alert from Chaldea Uplink. Notifications are working.");
+    match crate::notify::send(&app.config.notify, title, "default", "bell", message).await {
+        Ok(()) => {
+            let redacted_url = gateway::redact_secret_url(url);
+            app.record_audit(
+                "notify",
+                json!({
+                    "event": "notify_test_sent",
+                    "key": key,
+                    "ntfy_url": redacted_url,
+                    "title": title,
+                }),
+            )
+            .await;
+            Ok(Json(json!({
+                "ok": true,
+                "ntfy_url": redacted_url,
+                "title": title,
+            })))
+        }
+        Err(err) => Err(ApiError(
+            StatusCode::BAD_GATEWAY,
+            format!("ntfy test failed: {err}"),
+        )),
+    }
+}
