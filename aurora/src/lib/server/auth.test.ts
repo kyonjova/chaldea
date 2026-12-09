@@ -4,7 +4,9 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import {
+	MISSING_ADDRESS_HEADER_IP,
 	checkAuthRateLimit,
+	getClientIp,
 	isSetupRequired,
 	recordAuthAuditEvent,
 	recordAuthFailure,
@@ -132,6 +134,33 @@ test('per-IP lockout, global rate cap, and failed-auth audit persistence', async
 		for (let i = 0; i < 10; i++) {
 			assert.equal(checkAuthRateLimit('unknown', baseNow + 61_500 + i * 50).allowed, true);
 			recordAuthSuccess('unknown');
+		}
+
+		// S-3: when ADDRESS_HEADER is configured and the header is absent, getClientIp returns
+		// MISSING_ADDRESS_HEADER_IP and checkAuthRateLimit fails closed without spending global/unknown slots.
+		const prevAddrHeader = process.env.ADDRESS_HEADER;
+		try {
+			resetAuthStateForTests();
+			process.env.ADDRESS_HEADER = 'x-forwarded-for';
+			const fakeEvent = {
+				getClientAddress() {
+					throw new Error('Address header not present');
+				},
+				request: new Request('http://aurora.local/api/auth/login')
+			} as unknown as Parameters<typeof getClientIp>[0];
+			const missingIp = getClientIp(fakeEvent);
+			assert.equal(missingIp, MISSING_ADDRESS_HEADER_IP);
+			for (let i = 0; i < 40; i++) {
+				const res = checkAuthRateLimit(missingIp, baseNow + i * 10);
+				assert.equal(res.allowed, false);
+				assert.equal(res.reason, 'missing_address_header');
+			}
+			// Neither global nor unknown budget was consumed by missing-header requests.
+			assert.equal(checkAuthRateLimit('192.0.2.99', baseNow + 500).allowed, true);
+			assert.equal(checkAuthRateLimit('unknown', baseNow + 600).allowed, true);
+		} finally {
+			if (prevAddrHeader === undefined) delete process.env.ADDRESS_HEADER;
+			else process.env.ADDRESS_HEADER = prevAddrHeader;
 		}
 
 		// P-4: legitimate successful logins refund the global 30/min budget.

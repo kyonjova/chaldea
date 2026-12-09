@@ -80,8 +80,10 @@ class ClusterStore {
 	private logEs: EventSource | null = null;
 	private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
 	private opReconnectTimer: ReturnType<typeof setTimeout> | null = null;
+	private logReconnectTimer: ReturnType<typeof setTimeout> | null = null;
 	private reconnectAttempt = 0;
 	private opReconnectAttempt = 0;
+	private logReconnectAttempt = 0;
 	private toastSeq = 1;
 	private visibilityHandler: (() => void) | null = null;
 
@@ -533,43 +535,26 @@ class ClusterStore {
 
 	attachGroupLogs(groupName: string) {
 		this.logsGroup = groupName;
-		this.groupLogLines = [];
-		this.closeLogsStream();
-		if (!browser) return;
-
-		const es = new EventSource(`/api/groups/${encodeURIComponent(groupName)}/logs`);
-		this.logEs = es;
-		es.addEventListener('open', () => {
-			this.logsConnected = true;
-		});
-		es.addEventListener('line', (ev) => {
-			const line = (ev as MessageEvent).data as string;
-			this.groupLogLines = [...this.groupLogLines.slice(-500), line];
-		});
-		es.addEventListener('end', () => {
-			this.logsConnected = false;
-			es.close();
-		});
-		es.addEventListener('error', () => {
-			this.logsConnected = false;
-			es.close();
-			if (this.logEs === es) {
-				this.logEs = null;
-			}
-			void this.checkSessionTerminated();
-		});
+		this.openLogStream(`/api/groups/${encodeURIComponent(groupName)}/logs`, true);
 	}
 
 	attachServiceLogs(serviceId: string) {
 		this.logsServiceId = serviceId;
-		this.groupLogLines = [];
-		this.closeLogsStream();
-		if (!browser) return;
+		this.openLogStream(`/api/services/${encodeURIComponent(serviceId)}/logs`, true);
+	}
 
-		const es = new EventSource(`/api/services/${encodeURIComponent(serviceId)}/logs`);
+	private openLogStream(url: string, resetLines: boolean) {
+		if (resetLines) {
+			this.groupLogLines = [];
+		}
+		this.closeLogsStream();
+		if (!browser || this.sessionExpired) return;
+
+		const es = new EventSource(url);
 		this.logEs = es;
 		es.addEventListener('open', () => {
 			this.logsConnected = true;
+			this.logReconnectAttempt = 0;
 		});
 		es.addEventListener('line', (ev) => {
 			const line = (ev as MessageEvent).data as string;
@@ -578,6 +563,9 @@ class ClusterStore {
 		es.addEventListener('end', () => {
 			this.logsConnected = false;
 			es.close();
+			if (this.logEs === es) {
+				this.logEs = null;
+			}
 		});
 		es.addEventListener('error', () => {
 			this.logsConnected = false;
@@ -585,11 +573,24 @@ class ClusterStore {
 			if (this.logEs === es) {
 				this.logEs = null;
 			}
-			void this.checkSessionTerminated();
+			void this.checkSessionTerminated().then((expired) => {
+				if (expired || !this.logsOpen || !this.started || this.logReconnectTimer) return;
+				const delay = this.nextBackoffMs(this.logReconnectAttempt++);
+				this.logReconnectTimer = setTimeout(() => {
+					this.logReconnectTimer = null;
+					if (this.logsOpen && !this.sessionExpired) {
+						this.openLogStream(url, false);
+					}
+				}, delay);
+			});
 		});
 	}
 
 	private closeLogsStream() {
+		if (this.logReconnectTimer) {
+			clearTimeout(this.logReconnectTimer);
+			this.logReconnectTimer = null;
+		}
 		this.logEs?.close();
 		this.logEs = null;
 		this.logsConnected = false;

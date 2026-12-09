@@ -5,6 +5,7 @@ import path from 'node:path';
 import type { Cookies, RequestEvent } from '@sveltejs/kit';
 
 export const SESSION_COOKIE = 'chaldea_aurora_session';
+export const MISSING_ADDRESS_HEADER_IP = 'missing_address_header';
 const SESSION_TTL_MS = 30 * 24 * 60 * 60 * 1000; // 30 days
 const SCRYPT_OPTIONS: crypto.ScryptOptions = { N: 16384, r: 8, p: 1 };
 
@@ -187,6 +188,9 @@ export function getClientIp(event: RequestEvent): string {
 			const picked = parts.length >= depth ? parts[parts.length - depth] : parts[0];
 			if (picked) return picked;
 		}
+		// ADDRESS_HEADER is configured for a reverse proxy but the header is absent: fail closed
+		// instead of sharing the `'unknown'` bucket (S-3).
+		return MISSING_ADDRESS_HEADER_IP;
 	}
 	return 'unknown';
 }
@@ -208,6 +212,17 @@ function pruneBuckets(now: number): void {
 export function checkAuthRateLimit(ip: string, now = Date.now()): RateLimitDecision {
 	pruneBuckets(now);
 
+	const cleanIp = ip.trim();
+	// 0. Fail closed when ADDRESS_HEADER is configured but absent on the request (S-3):
+	// never consume global or unknown budget slots for a misrouted/bypassed proxy request.
+	if (cleanIp === MISSING_ADDRESS_HEADER_IP) {
+		return {
+			allowed: false,
+			retryAfterSeconds: 60,
+			reason: 'missing_address_header'
+		};
+	}
+
 	// 1. Global attempt ceiling across all sources
 	globalAttempts = globalAttempts.filter((t) => now - t < GLOBAL_WINDOW_MS);
 	if (globalAttempts.length >= GLOBAL_MAX_ATTEMPTS) {
@@ -223,7 +238,6 @@ export function checkAuthRateLimit(ip: string, now = Date.now()): RateLimitDecis
 	// 2. Unidentifiable clients ('unknown') get a dedicated bounded sliding-window cap
 	// (no exponential lockout escalation per P-1, while preventing missing-header clients from
 	// burning the 30/min global ceiling and 429'ing identified operators per Q-7).
-	const cleanIp = ip.trim();
 	if (!cleanIp || cleanIp === 'unknown') {
 		unknownAttempts = unknownAttempts.filter((t) => now - t < UNKNOWN_WINDOW_MS);
 		if (unknownAttempts.length >= UNKNOWN_MAX_ATTEMPTS) {
@@ -274,7 +288,7 @@ export function checkAuthRateLimit(ip: string, now = Date.now()): RateLimitDecis
 
 export function recordAuthFailure(ip: string, now = Date.now()): void {
 	const cleanIp = ip.trim();
-	if (!cleanIp || cleanIp === 'unknown') return;
+	if (!cleanIp || cleanIp === 'unknown' || cleanIp === MISSING_ADDRESS_HEADER_IP) return;
 	const bucket = ipBuckets.get(cleanIp) ?? {
 		attempts: [],
 		consecutiveFailures: 0,
@@ -291,12 +305,13 @@ export function recordAuthFailure(ip: string, now = Date.now()): void {
 }
 
 export function recordAuthSuccess(ip: string): void {
+	const cleanIp = ip.trim();
+	if (cleanIp === MISSING_ADDRESS_HEADER_IP) return;
 	// Refund the just-accepted attempt from the global budget (P-4) so legitimate logins
 	// never exhaust the 30/min flood ceiling while pre-scrypt flood protection remains intact.
 	if (globalAttempts.length > 0) {
 		globalAttempts.pop();
 	}
-	const cleanIp = ip.trim();
 	if (!cleanIp || cleanIp === 'unknown') {
 		if (unknownAttempts.length > 0) {
 			unknownAttempts.pop();

@@ -19,6 +19,9 @@ export const POST: RequestHandler = async (event) => {
 			ip,
 			reason: limit.reason ?? 'rate_limited'
 		});
+		if (limit.reason === 'missing_address_header') {
+			return json({ error: 'Reverse proxy address header is missing' }, { status: 400 });
+		}
 		return json(
 			{ error: `Too many setup attempts. Retry in ${limit.retryAfterSeconds ?? 60}s.` },
 			{

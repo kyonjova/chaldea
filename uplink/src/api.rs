@@ -114,19 +114,25 @@ impl App {
 
     /// Return cached `flare --version`, re-probing with a cooldown when `None` so a transient
     /// startup failure never pins `/api/health` and `/api/ready` to `degraded` forever (Q-3).
+    /// Releases the mutex before awaiting the subprocess so concurrent health/ready probes
+    /// fail fast instead of queuing behind an in-flight probe (S-1).
     pub async fn resolve_flare_version(&self) -> Option<String> {
-        let mut guard = self.flare_version.lock().await;
-        if let Some(ref v) = guard.0 {
-            return Some(v.clone());
-        }
-        if let Some(last_probe) = guard.1
-            && last_probe.elapsed() < FLARE_VERSION_REPROBE_COOLDOWN
         {
-            return None;
+            let mut guard = self.flare_version.lock().await;
+            if let Some(ref v) = guard.0 {
+                return Some(v.clone());
+            }
+            if let Some(last_probe) = guard.1
+                && last_probe.elapsed() < FLARE_VERSION_REPROBE_COOLDOWN
+            {
+                return None;
+            }
+            guard.1 = Some(Instant::now());
         }
-        guard.1 = Some(Instant::now());
         let probed = self.flare.version().await;
-        guard.0 = probed.clone();
+        if let Some(ref v) = probed {
+            self.flare_version.lock().await.0 = Some(v.clone());
+        }
         probed
     }
 
