@@ -2108,6 +2108,26 @@ async fn run_download_job(
         if let Ok(text) = serde_json::to_string_pretty(&sidecar) {
             let _ = tokio::fs::write(job.target_dir.join(SIDECAR_FILE), text).await;
         }
+        // If a platform branch (e.g. `gb10`) omitted `publisher.json`, try fetching it from `main`
+        // so `--publisher-keys <dir>/publisher.json` works offline out-of-the-box.
+        let pub_path = job.target_dir.join("publisher.json");
+        if job.target == "cores"
+            && job.revision != "main"
+            && tokio::fs::metadata(&pub_path).await.is_err()
+        {
+            let url = format!("https://huggingface.co/{}/raw/main/publisher.json", job.repository);
+            if let Ok(raw) = curl_text(&url).await
+                && serde_json::from_str::<Value>(&raw)
+                    .ok()
+                    .is_some_and(|v| v.is_object())
+                && tokio::fs::write(&pub_path, raw).await.is_ok()
+            {
+                app.catalog.push_download_line(
+                    job.id,
+                    "[chaldea] fetched publisher.json from main branch for offline trust verification".into(),
+                );
+            }
+        }
     }
 
     if let Some(done) = app.catalog.finish_download(job.id, state, error) {
@@ -2895,6 +2915,36 @@ pub async fn inspect_hf_core_repo(app: &App, raw_url: &str) -> Result<Value, Cat
         .map(extract_readme_run_recommendations)
         .unwrap_or_default();
 
+    // Check publisher.json on the cluster-matching platform branch (`gb10`, `gb10-tp*`) FIRST,
+    // then fall back to `main` ONLY if the platform branch omits `publisher.json` (avoiding
+    // accidentally steering operators to a `gb202` core on `main`).
+    let mut publisher_profile: Option<Value> = None;
+    let mut publisher_warning: Option<String> = None;
+    let primary_rev = recommended_variant.map(|v| v.revision.as_str());
+    let mut pub_revs: Vec<&str> = Vec::new();
+    if let Some(rev) = primary_rev {
+        pub_revs.push(rev);
+    }
+    if primary_rev != Some("main") {
+        pub_revs.push("main");
+    }
+    for rev in pub_revs {
+        let enc_rev = encode_hf_revision(rev);
+        let url = format!("https://huggingface.co/{repo}/raw/{enc_rev}/publisher.json");
+        if let Ok(text) = curl_text(&url).await
+            && let Some(parsed) = parse_publisher_json(&text, rev)
+        {
+            if primary_rev.is_some_and(|pr| pr != rev) {
+                let pr = primary_rev.unwrap();
+                publisher_warning = Some(format!(
+                    "Branch '{pr}' has no publisher.json, but 'main' does. Chaldea keeps '{pr}' for hardware safety (avoiding non-GB10 cores on 'main') and will fetch publisher.json from 'main' alongside '{pr}' during download."
+                ));
+            }
+            publisher_profile = Some(parsed);
+            break;
+        }
+    }
+
     let live = app.store.live();
     let mut all_nodes: Vec<String> = live["nodes"]
         .as_object()
@@ -2968,8 +3018,319 @@ pub async fn inspect_hf_core_repo(app: &App, raw_url: &str) -> Result<Value, Cat
             "readme_revision": readme_source,
             "readme_commands": readme_commands,
             "recommended_flags": recommended_flags,
+            "publisher_profile": publisher_profile,
+            "publisher_warning": publisher_warning,
         }
     }))
+}
+
+fn parse_publisher_json(raw: &str, branch: &str) -> Option<Value> {
+    let val: Value = serde_json::from_str(raw).ok()?;
+    let obj = val.as_object()?;
+    let name = obj
+        .get("name")
+        .or_else(|| obj.get("publisher"))
+        .or_else(|| obj.get("display_name"))
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    let namespace = obj
+        .get("namespace")
+        .or_else(|| obj.get("id"))
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    let official_source = obj
+        .get("official_source")
+        .or_else(|| obj.get("source"))
+        .or_else(|| obj.get("url"))
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    let license = obj
+        .get("license")
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    let fingerprint = obj
+        .get("fingerprint")
+        .or_else(|| obj.get("key_fingerprint"))
+        .and_then(Value::as_str)
+        .or_else(|| {
+            obj.get("keys")
+                .and_then(Value::as_array)
+                .and_then(|arr| arr.first())
+                .and_then(|k| {
+                    k.get("fingerprint")
+                        .or_else(|| k.get("sha256"))
+                        .or_else(|| k.get("key_id"))
+                        .and_then(Value::as_str)
+                })
+        })
+        .map(str::to_owned);
+    Some(json!({
+        "name": name,
+        "namespace": namespace,
+        "fingerprint": fingerprint,
+        "official_source": official_source,
+        "license": license,
+        "branch": branch,
+    }))
+}
+
+fn trust_toml_mentions(trust_raw: &str, namespace: Option<&str>, fingerprint: Option<&str>) -> bool {
+    if let Some(fp) = fingerprint {
+        let clean = fp.strip_prefix("sha256:").unwrap_or(fp);
+        if !clean.is_empty() && trust_raw.contains(clean) {
+            return true;
+        }
+    }
+    if let Some(ns) = namespace
+        && !ns.is_empty()
+        && trust_raw.contains(&format!("\"{ns}\""))
+    {
+        return true;
+    }
+    false
+}
+
+/// Inspect a local FLARE core path for `publisher.json` and check whether its publisher/key is
+/// already trusted in `~/.config/flare/trust.toml`.
+pub async fn inspect_core_trust(raw_core: &str) -> Result<Value, CatalogError> {
+    let trimmed = raw_core.trim();
+    if trimmed.is_empty() {
+        return Err(CatalogError::BadRequest("core query param is required".into()));
+    }
+    // Strip optional `<node>:` prefix if present.
+    let path_str = trimmed
+        .split_once(':')
+        .filter(|(_, p)| p.starts_with('/'))
+        .map_or(trimmed, |(_, p)| p);
+    let path = Path::new(path_str);
+    let dir = if path.is_file() || path_str.ends_with(".safetensors") {
+        path.parent().unwrap_or(path)
+    } else {
+        path
+    };
+    let pub_path = dir.join("publisher.json");
+    let pub_exists = tokio::fs::metadata(&pub_path).await.is_ok();
+    let profile = if pub_exists {
+        tokio::fs::read_to_string(&pub_path)
+            .await
+            .ok()
+            .and_then(|raw| parse_publisher_json(&raw, "local"))
+    } else {
+        None
+    };
+
+    let trust_path = std::env::var_os("HOME")
+        .map(|h| PathBuf::from(h).join(".config/flare/trust.toml"));
+    let trust_raw = match &trust_path {
+        Some(p) => tokio::fs::read_to_string(p).await.unwrap_or_default(),
+        None => String::new(),
+    };
+    let namespace = profile
+        .as_ref()
+        .and_then(|p| p["namespace"].as_str());
+    let fingerprint = profile
+        .as_ref()
+        .and_then(|p| p["fingerprint"].as_str());
+    let trusted = if profile.is_some() {
+        trust_toml_mentions(&trust_raw, namespace, fingerprint)
+    } else {
+        true
+    };
+
+    Ok(json!({
+        "core": trimmed,
+        "has_publisher_json": pub_exists,
+        "publisher_keys_path": pub_exists.then(|| pub_path.display().to_string()),
+        "publisher": profile.as_ref().and_then(|p| p["name"].clone().into()),
+        "namespace": profile.as_ref().and_then(|p| p["namespace"].clone().into()),
+        "fingerprint": profile.as_ref().and_then(|p| p["fingerprint"].clone().into()),
+        "official_source": profile.as_ref().and_then(|p| p["official_source"].clone().into()),
+        "license": profile.as_ref().and_then(|p| p["license"].clone().into()),
+        "trusted": trusted,
+        "needs_approval": pub_exists && !trusted,
+    }))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RelocateCoreRequest {
+    pub dir_name: String,
+    /// `"cold_storage"` (archive to `models_dir`) or `"node"` (copy to `target_node`'s `cores_dir` via SSH).
+    pub destination: String,
+    #[serde(default)]
+    pub target_node: Option<String>,
+    /// Remove the controller's `cores_dir/<dir_name>` copy after verified transfer.
+    #[serde(default)]
+    pub delete_source: bool,
+}
+
+/// Offload a core directory from the controller's `cores_dir` to cold NFS storage (`models_dir`)
+/// or directly to a peer Spark's `cores_dir` over SSH so rank-0 NVMe does not fill up.
+pub async fn relocate_local_core(
+    app: &Arc<App>,
+    key: &str,
+    req: RelocateCoreRequest,
+) -> Result<Value, CatalogError> {
+    if !is_valid_dir_name(&req.dir_name) {
+        return Err(CatalogError::BadRequest(format!(
+            "invalid core directory name '{}'",
+            req.dir_name
+        )));
+    }
+    let cores_dir = app.config.catalog.effective_cores_dir();
+    let src = cores_dir.join(&req.dir_name);
+    let meta = tokio::fs::symlink_metadata(&src).await.map_err(|_| {
+        CatalogError::NotFound(format!(
+            "core directory '{}' not found in {}",
+            req.dir_name,
+            cores_dir.display()
+        ))
+    })?;
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return Err(CatalogError::BadRequest(
+            "source must be a real directory inside cores_dir".into(),
+        ));
+    }
+
+    // Refuse if currently in use by a running group.
+    if let Ok(ls) = app.ls().await {
+        for saved in &ls.saved {
+            if saved.state == "running" && saved.core.contains(&req.dir_name) {
+                return Err(CatalogError::Conflict(format!(
+                    "cannot relocate '{}': running group '{}' uses it",
+                    req.dir_name, saved.name
+                )));
+            }
+        }
+    }
+
+    match req.destination.as_str() {
+        "cold_storage" => {
+            let dest_root = app.config.catalog.models_dir.clone();
+            if dest_root == cores_dir {
+                return Err(CatalogError::BadRequest(
+                    "models_dir and cores_dir are identical".into(),
+                ));
+            }
+            let dest = dest_root.join(&req.dir_name);
+            let status = Command::new("cp")
+                .args(["-a", "--"])
+                .arg(&src)
+                .arg(&dest)
+                .status()
+                .await
+                .map_err(|e| CatalogError::Internal(format!("cp failed: {e}")))?;
+            if !status.success() {
+                return Err(CatalogError::Internal(format!(
+                    "failed to copy '{}' to cold storage ({})",
+                    req.dir_name,
+                    dest.display()
+                )));
+            }
+            if req.delete_source {
+                tokio::fs::remove_dir_all(&src)
+                    .await
+                    .map_err(|e| CatalogError::Internal(format!("copied ok but failed removing source: {e}")))?;
+            }
+            audit_catalog(
+                app,
+                "core_relocated",
+                json!({
+                    "dir_name": req.dir_name,
+                    "destination": "cold_storage",
+                    "dest_path": dest,
+                    "deleted_source": req.delete_source,
+                    "key": key,
+                }),
+            )
+            .await;
+            Ok(json!({
+                "ok": true,
+                "destination": "cold_storage",
+                "new_path": dest,
+                "deleted_source": req.delete_source,
+            }))
+        }
+        "node" => {
+            let target_node = req
+                .target_node
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    CatalogError::BadRequest("target_node is required when destination='node'".into())
+                })?;
+            if !target_node
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
+            {
+                return Err(CatalogError::BadRequest(format!(
+                    "invalid target_node '{target_node}'"
+                )));
+            }
+            let addrs = crate::ssh::load_orbit_addresses(app.config.orbit_config.as_deref());
+            let ssh_host = addrs
+                .get(target_node)
+                .cloned()
+                .unwrap_or_else(|| target_node.to_owned());
+            let remote_parent = cores_dir.display().to_string();
+            let mkdir_status = Command::new("ssh")
+                .args(["-o", "BatchMode=yes", "--", &ssh_host, "mkdir", "-p", &remote_parent])
+                .status()
+                .await
+                .map_err(|e| CatalogError::Internal(format!("ssh mkdir failed: {e}")))?;
+            if !mkdir_status.success() {
+                return Err(CatalogError::Internal(format!(
+                    "failed creating {} on peer '{}'",
+                    remote_parent, target_node
+                )));
+            }
+            let remote_dest = format!("{ssh_host}:{remote_parent}/");
+            let copy_status = Command::new("rsync")
+                .args(["-a", "--"])
+                .arg(&src)
+                .arg(&remote_dest)
+                .status()
+                .await
+                .map_err(|e| CatalogError::Internal(format!("rsync failed (is rsync installed?): {e}")))?;
+            if !copy_status.success() {
+                return Err(CatalogError::Internal(format!(
+                    "rsync to '{}' failed with exit {:?}",
+                    target_node,
+                    copy_status.code()
+                )));
+            }
+            if req.delete_source {
+                tokio::fs::remove_dir_all(&src)
+                    .await
+                    .map_err(|e| CatalogError::Internal(format!("transferred ok but failed removing source: {e}")))?;
+            }
+            let new_core_ref = format!("{target_node}:{}/{}", remote_parent, req.dir_name);
+            audit_catalog(
+                app,
+                "core_relocated",
+                json!({
+                    "dir_name": req.dir_name,
+                    "destination": "node",
+                    "target_node": target_node,
+                    "new_core_ref": new_core_ref,
+                    "deleted_source": req.delete_source,
+                    "key": key,
+                }),
+            )
+            .await;
+            Ok(json!({
+                "ok": true,
+                "destination": "node",
+                "target_node": target_node,
+                "new_core_ref": new_core_ref,
+                "deleted_source": req.delete_source,
+            }))
+        }
+        other => Err(CatalogError::BadRequest(format!(
+            "invalid destination '{other}' (expected 'cold_storage' or 'node')"
+        ))),
+    }
 }
 
 fn extract_per_node_mem_bytes(live: &Value) -> Option<u64> {

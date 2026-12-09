@@ -2247,6 +2247,16 @@ pub struct OrbitRunSpec {
     pub mtp_adaptive_verification_alpha: Option<f64>,
     pub lossless_kv_compression: Option<String>,
     pub memory_limit: Option<String>,
+    /// Optional path to a local `publisher.json` bundle (`--publisher-keys`).
+    pub publisher_keys: Option<String>,
+    /// Explicit operator opt-in namespace for first-use third-party trust (`--dangerously-accept-publisher`).
+    pub approve_publisher: Option<String>,
+    /// Explicit operator opt-in SHA-256 key fingerprint (`--dangerously-approve-key`).
+    pub approve_key_fingerprint: Option<String>,
+    /// Optional extra `flare orbit run` CLI flags (validated `--flag [value]` tokens; blocks
+    /// shell metacharacters and security-sensitive overrides).
+    #[serde(default)]
+    pub extra_args: Vec<String>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -2738,6 +2748,53 @@ pub fn build_orbit_run(
         args.push(format!("--memory-limit={limit}"));
     }
 
+    if let Some(pk) = spec
+        .publisher_keys
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if !pk.starts_with('/') || !is_safe_token(pk, true) || pk.contains("..") {
+            return Err(format!(
+                "invalid publisher_keys path '{pk}' (must be an absolute path without '..')"
+            ));
+        }
+        args.push("--publisher-keys".into());
+        args.push(pk.to_owned());
+    }
+    if let Some(pub_ns) = spec
+        .approve_publisher
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if !is_safe_token(pub_ns, false) {
+            return Err(format!("invalid approve_publisher namespace '{pub_ns}'"));
+        }
+        args.push("--dangerously-accept-publisher".into());
+        args.push(pub_ns.to_owned());
+    }
+    if let Some(fp) = spec
+        .approve_key_fingerprint
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let clean = fp.strip_prefix("sha256:").unwrap_or(fp);
+        let valid_fp = !clean.is_empty()
+            && clean.len() <= 128
+            && clean
+                .bytes()
+                .all(|b| b.is_ascii_hexdigit() || b == b':' || b == b'-');
+        if !valid_fp {
+            return Err(format!("invalid approve_key_fingerprint '{fp}'"));
+        }
+        args.push("--dangerously-approve-key".into());
+        args.push(fp.to_owned());
+    }
+
+    validate_and_append_extra_args(&spec.extra_args, &mut args)?;
+
     let command = format!("flare orbit run {}", args.join(" "));
     Ok(BuiltOrbitRun {
         args,
@@ -2749,6 +2806,73 @@ pub fn build_orbit_run(
         transport: transport.to_owned(),
         warnings,
     })
+}
+
+fn validate_and_append_extra_args(extra: &[String], args: &mut Vec<String>) -> Result<(), String> {
+    if extra.len() > 64 {
+        return Err("too many extra_args (max 64 tokens)".into());
+    }
+    const BLOCKED_FLAGS: &[&str] = &[
+        "--nodes",
+        "--cluster",
+        "--name",
+        "--persistent",
+        "--detach",
+        "--dry-run",
+        "--publisher-keys",
+        "--dangerously-accept-publisher",
+        "--dangerously-approve-key",
+    ];
+    let mut expect_value_allowed = false;
+    for raw in extra {
+        let tok = raw.trim();
+        if tok.is_empty() {
+            continue;
+        }
+        if let Some(rest) = tok.strip_prefix("--") {
+            let (flag_name, inline_val) = match rest.split_once('=') {
+                Some((k, v)) => (k, Some(v)),
+                None => (rest, None),
+            };
+            if flag_name.is_empty()
+                || flag_name.len() > 64
+                || !flag_name
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+            {
+                return Err(format!("invalid custom flag '{tok}'"));
+            }
+            let full_flag = format!("--{flag_name}");
+            if BLOCKED_FLAGS.contains(&full_flag.as_str())
+                || full_flag.starts_with("--dangerously-")
+            {
+                return Err(format!(
+                    "flag '{full_flag}' cannot be passed via extra_args (use its dedicated field)"
+                ));
+            }
+            if let Some(val) = inline_val {
+                if val.is_empty() || !is_safe_token(val, true) {
+                    return Err(format!("invalid value in custom flag '{tok}'"));
+                }
+                expect_value_allowed = false;
+            } else {
+                expect_value_allowed = true;
+            }
+            args.push(tok.to_owned());
+        } else {
+            if !expect_value_allowed {
+                return Err(format!(
+                    "unexpected positional token '{tok}' in extra_args (custom args must start with --flag)"
+                ));
+            }
+            if !is_safe_token(tok, true) {
+                return Err(format!("invalid custom flag value '{tok}'"));
+            }
+            args.push(tok.to_owned());
+            expect_value_allowed = false;
+        }
+    }
+    Ok(())
 }
 
 pub enum LaunchResult {

@@ -853,6 +853,28 @@ fn validate_request(req: &BenchmarkRequest) -> Result<ValidatedRequest, BenchErr
             suites.push(canonical.to_owned());
         }
     }
+    // Astrolabe treats `--suites all,foo` as just the `all` perf bundle, silently dropping `foo`.
+    // When `"all"` is combined with other suites, expand it explicitly so all selected suites run.
+    if suites.len() > 1 && suites.iter().any(|s| s == "all") {
+        let mut expanded = Vec::with_capacity(suites.len() + 3);
+        for s in suites {
+            if s == "all" {
+                let bundle: &[&str] = if profile == "c1" {
+                    &["smoke", "prefill", "decode"]
+                } else {
+                    &["smoke", "prefill", "decode", "mixed"]
+                };
+                for b in bundle {
+                    if !expanded.iter().any(|x: &String| x == b) {
+                        expanded.push((*b).to_owned());
+                    }
+                }
+            } else if !expanded.iter().any(|x| x == &s) {
+                expanded.push(s);
+            }
+        }
+        suites = expanded;
+    }
     let thinking = req
         .thinking
         .as_deref()
