@@ -3738,6 +3738,58 @@ async fn quiet_hours_routes_enforce_scopes_persist_snooze_and_unload_running_gro
     );
     assert!(after_skip["last_error"].is_null(), "{after_skip}");
 
+    // 9. Partial deferral that outlasts the window is promoted by `supervise_tick` once `!in_window`
+    //    and immediately auto-resumes the partially unloaded group (`glm53f`).
+    let (status, _) = post_json(&router, "/api/groups/glm53f/stop", &ctrl_secret, "").await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    assert_eq!(finished(&router, &ctrl_secret).await["state"], "succeeded");
+
+    let (status, _) = post_json(&router, "/api/quiet-hours", &admin_secret, &valid_payload).await;
+    assert_eq!(status, StatusCode::OK);
+    // Simulate pass 1 stopping `glm53f` then deferring on another busy workload until window end.
+    let end_ts = 1_800_000_000i64;
+    app.quiet_hours.record_pending_deferral(
+        "2026-12-11@02:00-08:00".to_owned(),
+        Some(end_ts),
+        &["glm53f".to_owned()],
+        &[],
+    );
+    app.quiet_hours
+        .mark_deferred("active inference in progress");
+
+    let after_end = crate::quiet_hours::LocalClock {
+        year: 2026,
+        month: 12,
+        day: 11,
+        weekday: crate::quiet_hours::Weekday::Fri,
+        hour: 8,
+        minute: 1,
+        unix_secs: end_ts + 60,
+        utc_offset_secs: -5 * 3600,
+        tz_name: "EST".to_owned(),
+    };
+    crate::quiet_hours::supervise_tick(&app, &after_end).await;
+
+    let (_, promoted_snap) = get_json(&router, "/api/quiet-hours", Some(&read_secret)).await;
+    assert_eq!(
+        promoted_snap["last_unloaded_window_id"], "2026-12-11@02:00-08:00",
+        "{promoted_snap}"
+    );
+    assert_eq!(
+        promoted_snap["last_resumed_window_id"], "2026-12-11@02:00-08:00",
+        "{promoted_snap}"
+    );
+    assert!(promoted_snap["last_error"].is_null(), "{promoted_snap}");
+
+    let (_, groups_resumed) = get_json(&router, "/api/groups", Some(&read_secret)).await;
+    let glm_resumed = groups_resumed["groups"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|g| g["name"] == "glm53f")
+        .unwrap();
+    assert_eq!(glm_resumed["state"], "running", "{groups_resumed}");
+
     metrics_task.abort();
     let _ = std::fs::remove_dir_all(&dir);
 }

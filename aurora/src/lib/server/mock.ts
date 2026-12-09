@@ -1529,6 +1529,13 @@ class MockCluster {
 					400
 				);
 			}
+			const rawDrain =
+				body.drain_timeout_seconds === undefined
+					? this.quietHours.drain_timeout_seconds
+					: Number(body.drain_timeout_seconds);
+			if (!Number.isFinite(rawDrain) || !Number.isInteger(rawDrain) || rawDrain < 5 || rawDrain > 1800) {
+				return jsonRes({ error: 'drain_timeout_seconds must be between 5 and 1800' }, 400);
+			}
 			this.quietHours = {
 				enabled,
 				days,
@@ -1536,10 +1543,7 @@ class MockCluster {
 				end_time: endTime,
 				stop_services: Boolean(body.stop_services ?? this.quietHours.stop_services),
 				purge_caches: Boolean(body.purge_caches ?? this.quietHours.purge_caches),
-				drain_timeout_seconds: Math.min(
-					1800,
-					Math.max(5, Number(body.drain_timeout_seconds ?? this.quietHours.drain_timeout_seconds) || 120)
-				),
+				drain_timeout_seconds: rawDrain,
 				force_after_drain: Boolean(body.force_after_drain ?? this.quietHours.force_after_drain),
 				resume_mode: resumeMode,
 				resume_groups: resumeGroups,
@@ -1551,7 +1555,7 @@ class MockCluster {
 				: 'Quiet Hours disabled';
 			this.pushAudit({
 				category: 'schedule',
-				event: 'quiet_hours_config_updated',
+				event: 'quiet_hours_updated',
 				key: 'operator'
 			});
 			return jsonRes(this.buildQuietHoursStatus());

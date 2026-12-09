@@ -207,8 +207,8 @@ impl QuietHoursConfig {
         if start_min == end_min {
             return Err("start_time and end_time cannot be identical".to_owned());
         }
-        if !(1..=3600).contains(&self.drain_timeout_seconds) {
-            return Err("drain_timeout_seconds must be between 1 and 3600".to_owned());
+        if !(5..=1800).contains(&self.drain_timeout_seconds) {
+            return Err("drain_timeout_seconds must be between 5 and 1800".to_owned());
         }
 
         let unique_days: BTreeSet<Weekday> = self.days.into_iter().collect();
@@ -465,6 +465,7 @@ pub struct QuietHoursPersisted {
     pub last_window_end_unix_secs: Option<i64>,
     /// Accumulates saved groups/services stopped in a partial pass that later deferred on another workload.
     pub pending_window_id: Option<String>,
+    pub pending_window_end_unix_secs: Option<i64>,
     pub pending_unloaded_groups: Vec<String>,
     pub pending_unloaded_services: Vec<String>,
     pub last_resumed_window_id: Option<String>,
@@ -616,6 +617,7 @@ impl QuietHoursManager {
         if schedule_changed {
             s.snoozed_window_id = None;
             s.pending_window_id = None;
+            s.pending_window_end_unix_secs = None;
             s.pending_unloaded_groups.clear();
             s.pending_unloaded_services.clear();
             s.last_window_end_unix_secs = None;
@@ -668,11 +670,70 @@ impl QuietHoursManager {
         guard.is_none_or(|t| t.elapsed() >= DEFER_RETRY_COOLDOWN)
     }
 
-    fn mark_deferred(&self, reason: &str) {
+    pub(crate) fn mark_deferred(&self, reason: &str) {
         *self.last_defer_at.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
         self.mutate_and_persist(|s| {
             s.last_event = Some(format!("deferred: {reason}"));
         });
+    }
+
+    pub(crate) fn record_pending_deferral(
+        &self,
+        wid: String,
+        window_end_unix_secs: Option<i64>,
+        stopped_saved_groups: &[String],
+        stopped_services: &[String],
+    ) {
+        self.mutate_and_persist(|s| {
+            if s.pending_window_id.as_deref() != Some(wid.as_str()) {
+                s.pending_window_id = Some(wid);
+                s.pending_window_end_unix_secs = window_end_unix_secs;
+                s.pending_unloaded_groups.clear();
+                s.pending_unloaded_services.clear();
+            } else if s.pending_window_end_unix_secs.is_none() {
+                s.pending_window_end_unix_secs = window_end_unix_secs;
+            }
+            for g in stopped_saved_groups {
+                if !s.pending_unloaded_groups.contains(g) {
+                    s.pending_unloaded_groups.push(g.clone());
+                }
+            }
+            for svc in stopped_services {
+                if !s.pending_unloaded_services.contains(svc) {
+                    s.pending_unloaded_services.push(svc.clone());
+                }
+            }
+        });
+    }
+
+    /// When a quiet window ends while one or more unload passes were deferred, promote any
+    /// accumulated `pending_*` state into `last_unloaded_*` so the normal auto-resume gate
+    /// wakes partially unloaded workloads (or configured `saved_groups`) without losing them.
+    pub(crate) fn promote_pending_window_if_ended(&self) -> bool {
+        let mut promoted = false;
+        let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(pwid) = s.pending_window_id.take() {
+            let pend_end = s.pending_window_end_unix_secs.take();
+            let pend_groups = std::mem::take(&mut s.pending_unloaded_groups);
+            let pend_services = std::mem::take(&mut s.pending_unloaded_services);
+            if s.last_unloaded_window_id.as_deref() != Some(pwid.as_str()) {
+                s.last_unloaded_window_id = Some(pwid);
+                s.last_window_end_unix_secs = pend_end;
+                s.last_unloaded_groups = pend_groups;
+                s.last_unloaded_services = pend_services;
+                if !s.last_unloaded_groups.is_empty() || !s.last_unloaded_services.is_empty() {
+                    s.last_unloaded_at = Some(now_millis());
+                }
+                promoted = true;
+            }
+            persist_file(&self.persist_path, &s);
+        }
+        drop(s);
+        if promoted {
+            // Clear the unload deferral cooldown so morning auto-resume runs promptly at window end.
+            *self.last_defer_at.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        }
+        promoted
     }
 }
 
@@ -796,7 +857,9 @@ async fn execute_unload_locked(
     key: &str,
 ) {
     if let Some(reason) = cluster_busy_reason(&app) {
-        if window_id.is_some() {
+        if let Some(wid) = window_id {
+            app.quiet_hours
+                .record_pending_deferral(wid, window_end_unix_secs, &[], &[]);
             app.quiet_hours.mark_deferred(reason);
         }
         tracing::info!(reason, "quiet hours unload deferred");
@@ -819,15 +882,37 @@ async fn execute_unload_locked(
 
     if !any_active {
         // Still record the window so `resume_mode = saved_groups` can wake cleanly at `end_time`,
-        // while `last_running` records empty lists and does nothing on wake.
+        // while preserving any groups/services already unloaded in an earlier deferred pass of the
+        // same window!
         if let Some(wid) = window_id {
             app.quiet_hours.mutate_and_persist(|s| {
+                let (prev_groups, prev_services) =
+                    if s.pending_window_id.as_deref() == Some(wid.as_str()) {
+                        (
+                            std::mem::take(&mut s.pending_unloaded_groups),
+                            std::mem::take(&mut s.pending_unloaded_services),
+                        )
+                    } else {
+                        (Vec::new(), Vec::new())
+                    };
+                s.pending_window_id = None;
+                s.pending_window_end_unix_secs = None;
                 s.last_unloaded_window_id = Some(wid);
                 s.last_unloaded_at = Some(now_millis());
-                s.last_unloaded_groups = Vec::new();
-                s.last_unloaded_services = Vec::new();
+                s.last_unloaded_groups = prev_groups;
+                s.last_unloaded_services = prev_services;
                 s.last_window_end_unix_secs = window_end_unix_secs;
-                s.last_event = Some("cluster already idle".to_owned());
+                s.last_event = Some(
+                    if s.last_unloaded_groups.is_empty() && s.last_unloaded_services.is_empty() {
+                        "cluster already idle".to_owned()
+                    } else {
+                        format!(
+                            "unloaded {} group(s), {} service(s)",
+                            s.last_unloaded_groups.len(),
+                            s.last_unloaded_services.len()
+                        )
+                    },
+                );
                 s.last_error = None;
             });
         } else {
@@ -933,23 +1018,12 @@ async fn execute_unload_locked(
 
     if deferred_busy && errors.is_empty() {
         if let Some(wid) = window_id {
-            app.quiet_hours.mutate_and_persist(|s| {
-                if s.pending_window_id.as_deref() != Some(wid.as_str()) {
-                    s.pending_window_id = Some(wid);
-                    s.pending_unloaded_groups.clear();
-                    s.pending_unloaded_services.clear();
-                }
-                for g in &stopped_saved_groups {
-                    if !s.pending_unloaded_groups.contains(g) {
-                        s.pending_unloaded_groups.push(g.clone());
-                    }
-                }
-                for svc in &stopped_services {
-                    if !s.pending_unloaded_services.contains(svc) {
-                        s.pending_unloaded_services.push(svc.clone());
-                    }
-                }
-            });
+            app.quiet_hours.record_pending_deferral(
+                wid,
+                window_end_unix_secs,
+                &stopped_saved_groups,
+                &stopped_services,
+            );
             app.quiet_hours
                 .mark_deferred("active inference in progress");
         } else {
@@ -1027,6 +1101,7 @@ async fn execute_unload_locked(
             s.last_window_end_unix_secs = window_end_unix_secs;
         }
         s.pending_window_id = None;
+        s.pending_window_end_unix_secs = None;
         s.pending_unloaded_groups.clear();
         s.pending_unloaded_services.clear();
         s.last_unloaded_at = Some(now_millis());
@@ -1236,44 +1311,46 @@ pub fn trigger_unload_now(
     Ok(json!({ "accepted": true }))
 }
 
-/// Long-lived supervised background loop driving scheduled Quiet Hours unload & wake.
-pub async fn supervise(app: Arc<App>) {
-    loop {
-        tokio::time::sleep(POLL_INTERVAL).await;
-        let now = local_clock_now();
-        let snap = app.quiet_hours.current_state();
-        if !snap.config.enabled {
-            continue;
-        }
-        let eval = evaluate_window(&snap.config, &now);
+/// Execute one scheduler tick at `now` (factored out for deterministic testing).
+pub(crate) async fn supervise_tick(app: &Arc<App>, now: &LocalClock) {
+    let mut snap = app.quiet_hours.current_state();
+    if !snap.config.enabled {
+        return;
+    }
+    let eval = evaluate_window(&snap.config, now);
 
-        if eval.in_window
-            && let Some(wid) = eval.active_window_id
-        {
-            if snap.snoozed_window_id.as_deref() == Some(wid.as_str()) {
-                continue;
-            }
-            if snap.last_unloaded_window_id.as_deref() == Some(wid.as_str()) {
-                continue;
-            }
-            if !app.quiet_hours.defer_ready() {
-                continue;
-            }
-            if let Ok(guard) = app.quiet_hours.run_lock.clone().try_lock_owned() {
-                app.quiet_hours.running_now.store(true, Ordering::Relaxed);
-                let reset = ResetBoolOnDrop(app.quiet_hours.running_now.clone());
-                execute_unload_locked(
-                    app.clone(),
-                    guard,
-                    reset,
-                    Some(wid),
-                    eval.active_window_end_unix_secs,
-                    "quiet-hours",
-                )
-                .await;
-            }
-        } else if !eval.in_window
-            && snap.config.resume_mode != ResumeMode::None
+    if eval.in_window
+        && let Some(wid) = eval.active_window_id
+    {
+        if snap.snoozed_window_id.as_deref() == Some(wid.as_str()) {
+            return;
+        }
+        if snap.last_unloaded_window_id.as_deref() == Some(wid.as_str()) {
+            return;
+        }
+        if !app.quiet_hours.defer_ready() {
+            return;
+        }
+        if let Ok(guard) = app.quiet_hours.run_lock.clone().try_lock_owned() {
+            app.quiet_hours.running_now.store(true, Ordering::Relaxed);
+            let reset = ResetBoolOnDrop(app.quiet_hours.running_now.clone());
+            execute_unload_locked(
+                app.clone(),
+                guard,
+                reset,
+                Some(wid),
+                eval.active_window_end_unix_secs,
+                "quiet-hours",
+            )
+            .await;
+        }
+    } else if !eval.in_window {
+        // Promote any partially unloaded / deferred window into `last_unloaded_*` once the window
+        // ends so `resume_mode` wakes those workloads instead of leaving them orphaned in `pending_*`.
+        if app.quiet_hours.promote_pending_window_if_ended() {
+            snap = app.quiet_hours.current_state();
+        }
+        if snap.config.resume_mode != ResumeMode::None
             && let Some(wid) = snap.last_unloaded_window_id.clone()
             && snap.last_resumed_window_id.as_deref() != Some(wid.as_str())
             && snap.snoozed_window_id.as_deref() != Some(wid.as_str())
@@ -1285,6 +1362,15 @@ pub async fn supervise(app: Arc<App>) {
         {
             execute_resume(app.clone(), wid).await;
         }
+    }
+}
+
+/// Long-lived supervised background loop driving scheduled Quiet Hours unload & wake.
+pub async fn supervise(app: Arc<App>) {
+    loop {
+        tokio::time::sleep(POLL_INTERVAL).await;
+        let now = local_clock_now();
+        supervise_tick(&app, &now).await;
     }
 }
 
@@ -1375,6 +1461,90 @@ mod tests {
             .normalize_and_validate()
             .is_err()
         );
+        // drain_timeout_seconds matches StopDrain::timeout() bounds (5..=1800).
+        assert!(
+            QuietHoursConfig {
+                drain_timeout_seconds: 4,
+                ..QuietHoursConfig::default()
+            }
+            .normalize_and_validate()
+            .is_err()
+        );
+        assert!(
+            QuietHoursConfig {
+                drain_timeout_seconds: 1801,
+                ..QuietHoursConfig::default()
+            }
+            .normalize_and_validate()
+            .is_err()
+        );
+        assert!(
+            QuietHoursConfig {
+                drain_timeout_seconds: 5,
+                ..QuietHoursConfig::default()
+            }
+            .normalize_and_validate()
+            .is_ok()
+        );
+        assert!(
+            QuietHoursConfig {
+                drain_timeout_seconds: 1800,
+                ..QuietHoursConfig::default()
+            }
+            .normalize_and_validate()
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn promotes_partially_unloaded_deferred_window_at_window_end() {
+        let dir = std::env::temp_dir().join(format!("chaldea-qh-promote-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let cfg = QuietHoursConfig {
+            enabled: true,
+            days: vec![Weekday::Wed],
+            start_time: "02:00".into(),
+            end_time: "08:00".into(),
+            resume_mode: ResumeMode::LastRunning,
+            ..QuietHoursConfig::default()
+        };
+        let mgr = QuietHoursManager::open(&cfg, &dir);
+        mgr.record_pending_deferral(
+            "2026-12-09@02:00-08:00".to_owned(),
+            Some(1_021_600),
+            &["glm53f".to_owned()],
+            &["comfy".to_owned()],
+        );
+        mgr.mark_deferred("active inference in progress");
+        assert!(
+            !mgr.defer_ready(),
+            "deferral cooldown must be active right after mark_deferred"
+        );
+
+        assert!(mgr.promote_pending_window_if_ended());
+        assert!(
+            mgr.defer_ready(),
+            "promotion at window end must clear unload deferral cooldown"
+        );
+
+        let st = mgr.current_state();
+        assert_eq!(
+            st.last_unloaded_window_id.as_deref(),
+            Some("2026-12-09@02:00-08:00")
+        );
+        assert_eq!(st.last_window_end_unix_secs, Some(1_021_600));
+        assert_eq!(st.last_unloaded_groups, vec!["glm53f"]);
+        assert_eq!(st.last_unloaded_services, vec!["comfy"]);
+        assert!(st.pending_window_id.is_none());
+        assert!(st.pending_unloaded_groups.is_empty());
+        assert!(st.pending_unloaded_services.is_empty());
+
+        // Second promotion call is a no-op.
+        assert!(!mgr.promote_pending_window_if_ended());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
