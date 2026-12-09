@@ -507,7 +507,10 @@ async fn deliver_webhook(
     } else if url.starts_with("https://") {
         send_curl_webhook(url, method, token.as_deref(), &hook.headers, body, timeout).await
     } else {
-        Err((None, format!("unsupported webhook URL scheme: {url}")))
+        Err((
+            None,
+            format!("unsupported webhook URL scheme: {}", redact_secret_url(url)),
+        ))
     }
 }
 
@@ -519,8 +522,12 @@ async fn send_http_webhook(
     body: &str,
     timeout: Duration,
 ) -> Result<u16, (Option<u16>, String)> {
-    let (host, port, path) =
-        split_http_url(url).ok_or_else(|| (None, format!("invalid webhook url: {url}")))?;
+    let (host, port, path) = split_http_url(url).ok_or_else(|| {
+        (
+            None,
+            format!("invalid webhook url: {}", redact_secret_url(url)),
+        )
+    })?;
     tokio::time::timeout(timeout, async {
         let host_hdr = format_host_header(&host, port);
         let mut stream = TcpStream::connect((host.as_str(), port))

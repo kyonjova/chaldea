@@ -58,11 +58,12 @@ on `spark-0` by the operator.
    `uninstall`. `uplink/examples/systemd/chaldea-uplink.service` provides an
    optional systemd user unit. The default port is 7575, bound to loopback
    unless configured otherwise.
-5. **Authentication is an API key only.** `chaldea key new NAME` prints the
-   secret once and stores its SHA-256 digest in `~/.config/chaldea/keys.toml`;
-   `key revoke` takes effect in a running server. Uplink refuses to start
-   without a key. No username or password on Uplink. Hand-edited settings
-   live beside it in `uplink.toml`.
+5. **Authentication is a scoped API key.** `chaldea key new NAME [--scope read|control|admin] [--expires-in DUR]`
+   prints the secret once and stores its SHA-256 digest, scope (`read < control < admin`),
+   and optional expiry in `~/.config/chaldea/keys.toml`; `key reset`, `key scope`,
+   `key expire`, and `key revoke` take effect in a running server without restart.
+   Uplink refuses to start without a key. No username or password on Uplink. Hand-edited
+   settings live beside it in `uplink.toml`.
 6. **A "model" is an Orbit group.** Uplink starts and stops saved definitions
    by name, and `POST /api/groups/launch` also builds allowlisted `flare orbit
    run` commands (with structured fields, strict token/flag validation, banned

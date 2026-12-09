@@ -3,11 +3,12 @@
 All routes except `GET /api/health` and `GET /api/ready` require
 `Authorization: Bearer <API_KEY>` created with
 `chaldea key new [NAME] [--scope read|control|admin] [--expires-in <DURATION>]`
-(manage existing keys via `chaldea key scope`, `chaldea key expire`,
-`chaldea key reset`, `chaldea key list`, and `chaldea key revoke`). Keys carry
-one of three ordered privilege scopes (`read < control < admin`; legacy entries
-in `keys.toml` without `scope` default to `admin`, while unknown fields are
-rejected):
+(`--scope` defaults to `admin` for backwards compatibility; manage existing keys
+via `chaldea key scope`, `chaldea key expire`, `chaldea key reset`, `chaldea key list`,
+and `chaldea key revoke`). Keys carry one of three ordered privilege scopes
+(`read < control < admin`; legacy entries in `keys.toml` without `scope` default
+to `admin`, while unknown fields fail parsing — refusing startup and keeping the
+prior in-memory keyring on live reload):
 
 - **`read`** — Observation and diagnostic routes (cluster, telemetry, logs,
   catalog, audit, doctor, redacted config with secret URL paths redacted, and

@@ -47,13 +47,13 @@ const CORES_TTL: Duration = Duration::from_secs(10);
 const DEFAULT_WINDOW: u64 = 600;
 /// Minimum interval between `flare --version` re-probes when startup probing returned `None` (Q-3).
 const FLARE_VERSION_REPROBE_COOLDOWN: Duration = Duration::from_secs(15);
-/// Per-(key, method, route) dedupe window for `auth_forbidden` audit writes so a `read` key
-/// cannot flood `audit.jsonl` and rotate out prior history.
+/// Per-(key, matched_route) dedupe window for `auth_forbidden` audit writes so a `read` key
+/// cannot flood `audit.jsonl` (even via distinct HTTP extension methods) and rotate out history.
 const AUTH_FORBIDDEN_DEDUPE_WINDOW: Duration = Duration::from_secs(60);
 const AUTH_FORBIDDEN_DEDUPE_CAP: usize = 512;
 
 type Cached<T> = tokio::sync::Mutex<Option<(Instant, Arc<T>)>>;
-type ForbiddenDedupeKey = (String, String, String);
+type ForbiddenDedupeKey = (String, String);
 
 pub struct App {
     pub config: Config,
@@ -117,15 +117,16 @@ impl App {
         }
     }
 
-    /// Dedupe `auth_forbidden` audit writes per `(key, method, matched_route)` within a 60 s
-    /// window so a leaked `read` key cannot flood `audit.jsonl` or serialize hot 403 paths.
-    fn should_audit_forbidden(&self, key: &str, method: &str, path: &str) -> Option<u64> {
+    /// Dedupe `auth_forbidden` audit writes per `(key, matched_route)` within a 60 s window
+    /// (intentionally omitting the attacker-controlled HTTP method from the bucket key) so a
+    /// leaked `read` key cannot flood `audit.jsonl` with arbitrary extension methods.
+    fn should_audit_forbidden(&self, key: &str, path: &str) -> Option<u64> {
         let now = Instant::now();
         let mut map = self
             .auth_forbidden_dedupe
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        let bucket_key = (key.to_owned(), method.to_owned(), path.to_owned());
+        let bucket_key = (key.to_owned(), path.to_owned());
         if let Some((window_start, suppressed)) = map.get_mut(&bucket_key) {
             if now.duration_since(*window_start) < AUTH_FORBIDDEN_DEDUPE_WINDOW {
                 *suppressed = suppressed.saturating_add(1);
@@ -424,7 +425,7 @@ async fn authorize(State(app): State<Arc<App>>, mut request: Request, next: Next
         let path = matched_path
             .unwrap_or_else(|| request.uri().path())
             .to_owned();
-        if let Some(suppressed) = app.should_audit_forbidden(&verified.name, &method, &path) {
+        if let Some(suppressed) = app.should_audit_forbidden(&verified.name, &path) {
             let mut ev = json!({
                 "event": "auth_forbidden",
                 "key": verified.name,
@@ -6547,7 +6548,8 @@ RECIPE = Recipe(
                 .0,
             StatusCode::FORBIDDEN
         );
-        // Repeated identical 403s from the same key within 60s are deduplicated in audit.jsonl.
+        // Repeated identical 403s AND arbitrary HTTP extension methods from the same key within
+        // 60s all collapse into a single deduped audit record per (key, matched_route).
         for _ in 0..10 {
             assert_eq!(
                 post_json(&router, "/api/maintenance/reboot", &ro_secret, "{}")
@@ -6555,6 +6557,17 @@ RECIPE = Recipe(
                     .0,
                 StatusCode::FORBIDDEN
             );
+        }
+        for i in 0..20 {
+            let ext_method = Method::from_bytes(format!("X_FLOOD_{i}").as_bytes()).unwrap();
+            let req = axum::http::Request::builder()
+                .method(ext_method)
+                .uri("/api/maintenance/reboot")
+                .header("authorization", format!("Bearer {ro_secret}"))
+                .body(Body::empty())
+                .unwrap();
+            let res = router.clone().oneshot(req).await.unwrap();
+            assert_eq!(res.status(), StatusCode::FORBIDDEN);
         }
 
         // 3. Control key passes auth+scope on control routes (409 idle on cancel proves handler ran)

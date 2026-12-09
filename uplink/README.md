@@ -44,9 +44,9 @@ chaldea uplink --detach
 | `chaldea key list`, `chaldea key revoke NAME` | Lists (with scope & expiry status) and removes keys |
 | `chaldea tls init [--san HOST_OR_IP]...` | Generates a local CA + signed server TLS cert & `0600` key in `<config-dir>/tls/` |
 
-A running server follows `keys.toml`, so `new`, `reset` and `revoke` take
-effect without a restart. A secret cannot be shown again; a lost one is
-replaced with `chaldea key reset`.
+A running server follows `keys.toml`, so `new`, `reset`, `scope`, `expire`, and
+`revoke` take effect without a restart. A secret cannot be shown again; a lost
+one is replaced with `chaldea key reset`.
 
 Uplink refuses to serve until a key exists. The default listen address is
 `127.0.0.1:7575`. When listening beyond loopback, configure `[tls]` (generate a

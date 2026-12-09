@@ -121,8 +121,7 @@ pub struct VerifiedKey {
     pub scope: KeyScope,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct Entry {
     pub name: String,
     pub sha256: String,
@@ -130,11 +129,14 @@ pub struct Entry {
     pub created: u64,
     /// Privilege scope (`read`, `control`, `admin`). Legacy entries without `scope` default
     /// to `admin` for backwards compatibility (CR-11).
-    #[serde(default = "default_scope")]
     pub scope: KeyScope,
     /// Optional expiry timestamp in Unix seconds. `None` means never expires.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expires_at: Option<u64>,
+    /// True when `scope` was explicitly present in `keys.toml` (or set via CLI); false only
+    /// for pre-CR-11 legacy entries loaded without a `scope` field.
+    #[serde(skip)]
+    explicit_scope: bool,
 }
 
 impl Entry {
@@ -143,10 +145,40 @@ impl Entry {
     }
 }
 
-#[derive(Default, Serialize, Deserialize)]
+#[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Stored {
+struct RawEntry {
+    name: String,
+    sha256: String,
+    created: u64,
     #[serde(default)]
+    scope: Option<KeyScope>,
+    #[serde(default)]
+    expires_at: Option<u64>,
+}
+
+impl From<RawEntry> for Entry {
+    fn from(raw: RawEntry) -> Self {
+        Self {
+            name: raw.name,
+            sha256: raw.sha256,
+            created: raw.created,
+            explicit_scope: raw.scope.is_some(),
+            scope: raw.scope.unwrap_or_else(default_scope),
+            expires_at: raw.expires_at,
+        }
+    }
+}
+
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawStored {
+    #[serde(default)]
+    key: Vec<RawEntry>,
+}
+
+#[derive(Default, Serialize)]
+struct Stored {
     key: Vec<Entry>,
 }
 
@@ -227,9 +259,9 @@ impl Keys {
     /// and leave `stamp` unchanged so a transient half-write is retried on the next request.
     pub fn apply_text(&mut self, text: Option<&str>, stamp: Option<FileStamp>) {
         match text {
-            Some(text) => match toml::from_str::<Stored>(text) {
+            Some(text) => match toml::from_str::<RawStored>(text) {
                 Ok(stored) => {
-                    self.entries = stored.key;
+                    self.entries = stored.key.into_iter().map(Entry::from).collect();
                     self.stamp = stamp;
                 }
                 Err(error) => {
@@ -249,9 +281,9 @@ impl Keys {
     fn reload(&mut self) -> Result<(), Failure> {
         match fs::read_to_string(&self.path) {
             Ok(text) => {
-                let stored: Stored = toml::from_str(&text)
+                let stored: RawStored = toml::from_str(&text)
                     .map_err(|error| format!("{}: {error}", self.path.display()))?;
-                self.entries = stored.key;
+                self.entries = stored.key.into_iter().map(Entry::from).collect();
                 self.stamp = fs::metadata(&self.path).ok().map(|m| stamp_of(&m));
             }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
@@ -328,6 +360,7 @@ impl Keys {
             created: now,
             scope,
             expires_at,
+            explicit_scope: true,
         });
         self.save()?;
         Ok(secret)
@@ -375,6 +408,7 @@ impl Keys {
         entry.created = now;
         if let Some(new_scope) = scope {
             entry.scope = new_scope;
+            entry.explicit_scope = true;
         }
         if let Some(new_expiry) = expires_at {
             entry.expires_at = new_expiry;
@@ -391,6 +425,7 @@ impl Keys {
             .find(|entry| entry.name == name)
             .ok_or_else(|| format!("no key named {name}"))?;
         entry.scope = scope;
+        entry.explicit_scope = true;
         self.save()
     }
 
@@ -500,21 +535,32 @@ fn write_local_top_key(directory: &Path, secret: &str) -> Result<(), Failure> {
 }
 
 /// Ensure a valid local `chaldea top` key exists in `<config-dir>/top.key` (mode `0600`)
-/// and matches an entry in `<config-dir>/keys.toml` scoped to `control`.
+/// and matches an entry in `<config-dir>/keys.toml`.
+///
+/// Newly provisioned `local-top` keys default to `control` scope. Pre-CR-11 legacy entries
+/// lacking an explicit `scope` field are downgraded to `control` in-place; any explicit
+/// operator-configured scope (including `read`) is strictly preserved and never escalated.
 pub fn ensure_local_top_key(directory: &Path) -> Result<String, Failure> {
     let mut keys = Keys::open(directory)?;
     if let Some(existing) = read_local_top_key(directory)
         && let Some(verified) = keys.verify_entry(&existing)
     {
-        // Downgrade pre-CR-11 legacy `local-top` keys (defaulted to `admin`) to `control`
-        // in-place without rotating the secret.
-        if verified.name == LOCAL_TOP_KEY_NAME && verified.scope != KeyScope::Control {
+        let needs_legacy_downgrade = verified.name == LOCAL_TOP_KEY_NAME
+            && verified.scope == KeyScope::Admin
+            && keys
+                .entries()
+                .iter()
+                .any(|e| e.name == LOCAL_TOP_KEY_NAME && !e.explicit_scope);
+        if needs_legacy_downgrade {
             keys.set_scope(LOCAL_TOP_KEY_NAME, KeyScope::Control)?;
         }
         return Ok(existing);
     }
-    let secret = if keys.entries().iter().any(|e| e.name == LOCAL_TOP_KEY_NAME) {
-        keys.reset_with_options(LOCAL_TOP_KEY_NAME, Some(KeyScope::Control), Some(None))?
+    let secret = if let Some(existing_entry) =
+        keys.entries().iter().find(|e| e.name == LOCAL_TOP_KEY_NAME)
+    {
+        let scope_override = (!existing_entry.explicit_scope).then_some(KeyScope::Control);
+        keys.reset_with_options(LOCAL_TOP_KEY_NAME, scope_override, Some(None))?
     } else {
         keys.create_with_options(LOCAL_TOP_KEY_NAME, KeyScope::Control, None)?
     };
@@ -734,6 +780,33 @@ mod tests {
             Some(VerifiedKey {
                 name: LOCAL_TOP_KEY_NAME.to_owned(),
                 scope: KeyScope::Control,
+            })
+        );
+
+        // An explicitly narrowed `scope = "read"` `local-top` key is NEVER silently escalated
+        // to `control` (nor is an explicit `scope = "admin"` overridden).
+        let mut explicit_keys = Keys::open(&dir).unwrap();
+        explicit_keys
+            .set_scope(LOCAL_TOP_KEY_NAME, KeyScope::Read)
+            .unwrap();
+        assert_eq!(ensure_local_top_key(&dir).unwrap(), legacy_top);
+        assert_eq!(
+            Keys::open(&dir).unwrap().verify_entry(&legacy_top),
+            Some(VerifiedKey {
+                name: LOCAL_TOP_KEY_NAME.to_owned(),
+                scope: KeyScope::Read,
+            })
+        );
+        let mut explicit_keys = Keys::open(&dir).unwrap();
+        explicit_keys
+            .set_scope(LOCAL_TOP_KEY_NAME, KeyScope::Admin)
+            .unwrap();
+        assert_eq!(ensure_local_top_key(&dir).unwrap(), legacy_top);
+        assert_eq!(
+            Keys::open(&dir).unwrap().verify_entry(&legacy_top),
+            Some(VerifiedKey {
+                name: LOCAL_TOP_KEY_NAME.to_owned(),
+                scope: KeyScope::Admin,
             })
         );
 

@@ -55,7 +55,10 @@ pub async fn send(
     } else if url.starts_with("https://") {
         send_curl(url, config.token.as_deref(), &title, &priority, &tags, body).await
     } else {
-        Err(format!("unsupported ntfy_url scheme: {url}"))
+        Err(format!(
+            "unsupported ntfy_url scheme: {}",
+            crate::gateway::redact_secret_url(url)
+        ))
     };
     if let Err(err) = &result {
         eprintln!("uplink: notification failed: {err}");
@@ -71,8 +74,12 @@ async fn send_http(
     tags: &str,
     body: &str,
 ) -> Result<(), String> {
-    let (host, port, path) =
-        split_http_url(url).ok_or_else(|| format!("invalid ntfy_url: {url}"))?;
+    let (host, port, path) = split_http_url(url).ok_or_else(|| {
+        format!(
+            "invalid ntfy_url: {}",
+            crate::gateway::redact_secret_url(url)
+        )
+    })?;
     tokio::time::timeout(SEND_TIMEOUT, async {
         let host_hdr = crate::prom::format_host_header(&host, port);
         let mut stream = TcpStream::connect((host.as_str(), port))
