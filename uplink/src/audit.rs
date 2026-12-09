@@ -214,6 +214,8 @@ pub fn entry_category(entry: &Value) -> &str {
         "notify"
     } else if event == "models_changed" || event == "manual_sync" {
         "gateway"
+    } else if event.starts_with("auth_") {
+        "auth"
     } else {
         "control"
     }

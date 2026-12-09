@@ -1,7 +1,23 @@
 # Chaldea Uplink HTTP & SSE API Reference
 
-All routes except `GET /api/health` require `Authorization: Bearer <API_KEY>`
-created with `chaldea key new`. Responses are newline-terminated JSON
+All routes except `GET /api/health` and `GET /api/ready` require
+`Authorization: Bearer <API_KEY>` created with
+`chaldea key new [NAME] [--scope read|control|admin] [--expires-in <DURATION>]`.
+Keys carry one of three ordered privilege scopes (`read < control < admin`; legacy
+entries in `keys.toml` without `scope` default to `admin`):
+
+- **`read`** — Read-only cluster, telemetry, logs, catalog, audit, doctor,
+  redacted config, and dry-run `POST /api/groups/build-command`.
+- **`control`** — Everything in `read` plus serving lifecycle control (start,
+  stop, switch, ping, cancel operation, services/ComfyUI start/stop, full-stack
+  start/stop/restart, benchmarks, gateway sync, cache purge, notify test).
+- **`admin`** — Full authority, adding fleet OS updates/reboots, model/core
+  deletion & GC, core push/relocate, downloads, group launch/rm, and service
+  registration/deregistration (fail-closed default for any unclassified route).
+
+Missing, invalid, or expired keys return `401 Unauthorized`; valid keys lacking
+the route's required scope return `403 Forbidden` and record an `auth_forbidden`
+entry in `audit.jsonl`. Responses are newline-terminated JSON
 (`application/json`) or Server-Sent Events (`text/event-stream`). Timestamps are
 Unix milliseconds; memory and disk sizes are bytes. Errors return
 `{"error": "..."}` with an appropriate `4xx`/`5xx` status code.

@@ -17,12 +17,113 @@ use crate::Failure;
 
 const PREFIX: &str = "chu_";
 
+/// Privilege tier attached to an API key (ordered: `Read < Control < Admin`, CR-11).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum KeyScope {
+    /// Read-only cluster, metrics, groups, cores, catalog, logs, audit, doctor, and redacted config.
+    Read,
+    /// Everything in `read` plus serving lifecycle control (start/stop/switch/ping groups,
+    /// start/stop services & ComfyUI, full-stack control, cancel operations, benchmarks,
+    /// gateway sync, cache purge, and notify test).
+    Control,
+    /// Full authority: everything in `control` plus fleet OS updates/reboots, model/core
+    /// deletion & GC, core push/relocate, downloads, group launch/rm, and service registration.
+    Admin,
+}
+
+impl KeyScope {
+    pub fn parse(raw: &str) -> Result<Self, Failure> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "read" | "readonly" | "ro" => Ok(Self::Read),
+            "control" | "operator" => Ok(Self::Control),
+            "admin" | "maintenance" | "full" => Ok(Self::Admin),
+            other => Err(format!(
+                "invalid key scope '{other}'; expected one of: read, control, admin"
+            )
+            .into()),
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Read => "read",
+            Self::Control => "control",
+            Self::Admin => "admin",
+        }
+    }
+
+    pub fn satisfies(self, required: Self) -> bool {
+        self >= required
+    }
+}
+
+fn default_scope() -> KeyScope {
+    KeyScope::Admin
+}
+
+/// Parse a human-friendly duration such as `30m`, `24h`, `7d`, `90d`, or `3600s` into seconds.
+pub fn parse_duration_secs(raw: &str) -> Result<u64, Failure> {
+    let trimmed = raw.trim().to_ascii_lowercase();
+    if trimmed.is_empty() {
+        return Err("duration cannot be empty (examples: 30m, 24h, 7d, 90d)".into());
+    }
+    let (num_str, mult): (&str, u64) = if let Some(s) = trimmed.strip_suffix('d') {
+        (s, 86_400)
+    } else if let Some(s) = trimmed.strip_suffix('h') {
+        (s, 3_600)
+    } else if let Some(s) = trimmed.strip_suffix('m') {
+        (s, 60)
+    } else if let Some(s) = trimmed.strip_suffix('s') {
+        (s, 1)
+    } else {
+        return Err(format!(
+            "invalid duration '{raw}'; use a suffix of s, m, h, or d (e.g. 24h, 30d)"
+        )
+        .into());
+    };
+    let value = num_str.parse::<u64>().map_err(|_| {
+        format!("invalid duration '{raw}'; expected positive integer followed by s, m, h, or d")
+    })?;
+    if value == 0 {
+        return Err("duration must be greater than zero".into());
+    }
+    value
+        .checked_mul(mult)
+        .ok_or_else(|| format!("duration '{raw}' overflows u64 seconds").into())
+}
+
+fn now_unix_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VerifiedKey {
+    pub name: String,
+    pub scope: KeyScope,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Entry {
     pub name: String,
     pub sha256: String,
     /// Unix seconds.
     pub created: u64,
+    /// Privilege scope (`read`, `control`, `admin`). Legacy entries without `scope` default
+    /// to `admin` for backwards compatibility (CR-11).
+    #[serde(default = "default_scope")]
+    pub scope: KeyScope,
+    /// Optional expiry timestamp in Unix seconds. `None` means never expires.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<u64>,
+}
+
+impl Entry {
+    pub fn is_expired_at(&self, now_secs: u64) -> bool {
+        self.expires_at.is_some_and(|exp| now_secs >= exp)
+    }
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -174,8 +275,18 @@ impl Keys {
         Ok(())
     }
 
-    /// Add a key under `name` and return its secret.
+    /// Add an `admin` key under `name` (never expiring) and return its secret.
     pub fn create(&mut self, name: &str) -> Result<String, Failure> {
+        self.create_with_options(name, KeyScope::Admin, None)
+    }
+
+    /// Add a key under `name` with an explicit [`KeyScope`] and optional Unix-second expiry.
+    pub fn create_with_options(
+        &mut self,
+        name: &str,
+        scope: KeyScope,
+        expires_at: Option<u64>,
+    ) -> Result<String, Failure> {
         if name.is_empty()
             || !name
                 .chars()
@@ -186,21 +297,46 @@ impl Keys {
         if self.entries.iter().any(|entry| entry.name == name) {
             return Err(format!("a key named {name} exists; revoke it first").into());
         }
+        let now = now_unix_secs();
+        if let Some(exp) = expires_at
+            && exp <= now
+        {
+            return Err("key expiry timestamp must be in the future".into());
+        }
         let secret = generate()?;
         self.entries.push(Entry {
             name: name.to_owned(),
             sha256: digest(&secret),
-            created: SystemTime::now()
-                .duration_since(SystemTime::UNIX_EPOCH)
-                .map_or(0, |d| d.as_secs()),
+            created: now,
+            scope,
+            expires_at,
         });
         self.save()?;
         Ok(secret)
     }
 
     /// Replace the secret of the key `name` and return the new one. The old secret stops
-    /// working; the key keeps its name.
+    /// working; the key keeps its name, scope, and expiry unless overridden via
+    /// [`Self::reset_with_options`].
+    #[cfg(test)]
     pub fn reset(&mut self, name: &str) -> Result<String, Failure> {
+        self.reset_with_options(name, None, None)
+    }
+
+    /// Replace the secret of `name`, optionally updating its scope and/or expiry
+    /// (`Some(None)` clears an existing expiry, `Some(Some(ts))` sets a new expiry, `None` keeps).
+    pub fn reset_with_options(
+        &mut self,
+        name: &str,
+        scope: Option<KeyScope>,
+        expires_at: Option<Option<u64>>,
+    ) -> Result<String, Failure> {
+        let now = now_unix_secs();
+        if let Some(Some(exp)) = expires_at
+            && exp <= now
+        {
+            return Err("key expiry timestamp must be in the future".into());
+        }
         let entry = self
             .entries
             .iter_mut()
@@ -210,11 +346,26 @@ impl Keys {
             })?;
         let secret = generate()?;
         entry.sha256 = digest(&secret);
-        entry.created = SystemTime::now()
-            .duration_since(SystemTime::UNIX_EPOCH)
-            .map_or(0, |d| d.as_secs());
+        entry.created = now;
+        if let Some(new_scope) = scope {
+            entry.scope = new_scope;
+        }
+        if let Some(new_expiry) = expires_at {
+            entry.expires_at = new_expiry;
+        }
         self.save()?;
         Ok(secret)
+    }
+
+    /// Update the privilege scope of an existing key without rotating its secret.
+    pub fn set_scope(&mut self, name: &str, scope: KeyScope) -> Result<(), Failure> {
+        let entry = self
+            .entries
+            .iter_mut()
+            .find(|entry| entry.name == name)
+            .ok_or_else(|| format!("no key named {name}"))?;
+        entry.scope = scope;
+        self.save()
     }
 
     pub fn revoke(&mut self, name: &str) -> Result<(), Failure> {
@@ -226,19 +377,53 @@ impl Keys {
         self.save()
     }
 
-    /// The name of the key `presented` matches.
-    pub fn verify(&self, presented: &str) -> Option<&str> {
+    /// Verify `presented` against all entries in constant time, rejecting expired keys.
+    pub fn verify_entry_at(&self, presented: &str, now_secs: u64) -> Option<VerifiedKey> {
         if !presented.starts_with(PREFIX) {
             return None;
         }
         let digest = digest(presented);
-        let mut found = None;
+        let mut matched: Option<&Entry> = None;
         for entry in &self.entries {
             if same(&entry.sha256, &digest) {
-                found = Some(entry.name.as_str());
+                matched = Some(entry);
             }
         }
-        found
+        matched
+            .filter(|entry| !entry.is_expired_at(now_secs))
+            .map(|entry| VerifiedKey {
+                name: entry.name.clone(),
+                scope: entry.scope,
+            })
+    }
+
+    /// Verify `presented` at the current system time.
+    pub fn verify_entry(&self, presented: &str) -> Option<VerifiedKey> {
+        self.verify_entry_at(presented, now_unix_secs())
+    }
+
+    /// The name of the non-expired key `presented` matches.
+    pub fn verify(&self, presented: &str) -> Option<&str> {
+        if !presented.starts_with(PREFIX) {
+            return None;
+        }
+        let now_secs = now_unix_secs();
+        let digest = digest(presented);
+        let mut matched: Option<&Entry> = None;
+        for entry in &self.entries {
+            if same(&entry.sha256, &digest) {
+                matched = Some(entry);
+            }
+        }
+        matched
+            .filter(|entry| !entry.is_expired_at(now_secs))
+            .map(|entry| entry.name.as_str())
+    }
+
+    /// Whether at least one key in the keyring is currently unexpired.
+    pub fn has_active_key(&self) -> bool {
+        let now = now_unix_secs();
+        self.entries.iter().any(|entry| !entry.is_expired_at(now))
     }
 }
 
@@ -288,9 +473,9 @@ pub fn ensure_local_top_key(directory: &Path) -> Result<String, Failure> {
         return Ok(existing);
     }
     let secret = if keys.entries().iter().any(|e| e.name == LOCAL_TOP_KEY_NAME) {
-        keys.reset(LOCAL_TOP_KEY_NAME)?
+        keys.reset_with_options(LOCAL_TOP_KEY_NAME, Some(KeyScope::Control), Some(None))?
     } else {
-        keys.create(LOCAL_TOP_KEY_NAME)?
+        keys.create_with_options(LOCAL_TOP_KEY_NAME, KeyScope::Control, None)?
     };
     write_local_top_key(directory, &secret)?;
     Ok(secret)
@@ -380,6 +565,94 @@ mod tests {
             Some(LOCAL_TOP_KEY_NAME)
         );
         assert_eq!(Keys::open(&dir).unwrap().verify(&k1), None);
+        assert_eq!(
+            Keys::open(&dir).unwrap().verify_entry(&k2),
+            Some(VerifiedKey {
+                name: LOCAL_TOP_KEY_NAME.to_owned(),
+                scope: KeyScope::Control,
+            })
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn key_scopes_expiry_and_legacy_defaults_are_enforced() {
+        let dir = std::env::temp_dir().join(format!("chaldea-scopes-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let mut keys = Keys::open(&dir).unwrap();
+
+        let now = now_unix_secs();
+        let ro_secret = keys
+            .create_with_options("monitor", KeyScope::Read, Some(now + 3600))
+            .unwrap();
+        let ctrl_secret = keys
+            .create_with_options("ops", KeyScope::Control, None)
+            .unwrap();
+        assert!(
+            keys.create_with_options("past", KeyScope::Read, Some(now.saturating_sub(1)))
+                .is_err()
+        );
+
+        let reopened = Keys::open(&dir).unwrap();
+        assert_eq!(
+            reopened.verify_entry_at(&ro_secret, now + 100),
+            Some(VerifiedKey {
+                name: "monitor".to_owned(),
+                scope: KeyScope::Read,
+            })
+        );
+        // Once time reaches or passes `expires_at`, verification fails closed.
+        assert_eq!(reopened.verify_entry_at(&ro_secret, now + 3600), None);
+        assert_eq!(reopened.verify_entry_at(&ro_secret, now + 3601), None);
+        assert_eq!(
+            reopened.verify_entry_at(&ctrl_secret, now + 10_000),
+            Some(VerifiedKey {
+                name: "ops".to_owned(),
+                scope: KeyScope::Control,
+            })
+        );
+
+        // set_scope updates privileges without rotating the secret.
+        keys.set_scope("ops", KeyScope::Admin).unwrap();
+        assert_eq!(
+            Keys::open(&dir).unwrap().verify_entry(&ctrl_secret),
+            Some(VerifiedKey {
+                name: "ops".to_owned(),
+                scope: KeyScope::Admin,
+            })
+        );
+
+        // Legacy TOML entries without `scope` or `expires_at` default to `admin` + no expiry.
+        let legacy_secret = generate().unwrap();
+        let legacy_toml = format!(
+            "[[key]]\nname = \"legacy\"\nsha256 = \"{}\"\ncreated = 1700000000\n",
+            digest(&legacy_secret)
+        );
+        fs::write(keys.path(), legacy_toml).unwrap();
+        let legacy_keys = Keys::open(&dir).unwrap();
+        assert_eq!(
+            legacy_keys.verify_entry(&legacy_secret),
+            Some(VerifiedKey {
+                name: "legacy".to_owned(),
+                scope: KeyScope::Admin,
+            })
+        );
+
+        // Duration parsing covers valid and invalid forms.
+        assert_eq!(parse_duration_secs("30s").unwrap(), 30);
+        assert_eq!(parse_duration_secs("15m").unwrap(), 900);
+        assert_eq!(parse_duration_secs("24h").unwrap(), 86_400);
+        assert_eq!(parse_duration_secs("7d").unwrap(), 604_800);
+        assert!(parse_duration_secs("0h").is_err());
+        assert!(parse_duration_secs("10w").is_err());
+        assert!(parse_duration_secs("").is_err());
+
+        assert!(KeyScope::Admin.satisfies(KeyScope::Admin));
+        assert!(KeyScope::Admin.satisfies(KeyScope::Control));
+        assert!(KeyScope::Control.satisfies(KeyScope::Read));
+        assert!(!KeyScope::Control.satisfies(KeyScope::Admin));
+        assert!(!KeyScope::Read.satisfies(KeyScope::Control));
 
         let _ = fs::remove_dir_all(&dir);
     }

@@ -349,14 +349,36 @@ enum KeyCommand {
         /// A name to tell keys apart, such as the client that will hold it.
         #[arg(default_value = "default")]
         name: String,
+        /// Privilege scope: read, control, or admin [default: admin].
+        #[arg(long, default_value = "admin", value_name = "SCOPE")]
+        scope: String,
+        /// Optional lifetime from now (e.g. 24h, 7d, 90d, 3600s); omit for non-expiring.
+        #[arg(long, value_name = "DURATION")]
+        expires_in: Option<String>,
     },
     /// Replace a key's secret and print the new one once; the old secret stops working.
     Reset {
         /// The key to reset.
         #[arg(default_value = "default")]
         name: String,
+        /// Optionally update the privilege scope (read, control, admin).
+        #[arg(long, value_name = "SCOPE")]
+        scope: Option<String>,
+        /// Optionally set a new lifetime from now (e.g. 24h, 30d).
+        #[arg(long, value_name = "DURATION", conflicts_with = "no_expiry")]
+        expires_in: Option<String>,
+        /// Clear any existing expiry so the key no longer expires.
+        #[arg(long)]
+        no_expiry: bool,
     },
-    /// List the keys' names and creation times.
+    /// Change an existing key's privilege scope without rotating its secret.
+    Scope {
+        /// The key to update.
+        name: String,
+        /// New scope: read, control, or admin.
+        scope: String,
+    },
+    /// List the keys' names, scopes, creation times, and expiry status.
     List,
     /// Remove a key; clients presenting it are refused from the next request.
     Revoke { name: String },
@@ -437,29 +459,83 @@ fn running_pid(state_dir: &Path) -> Option<i32> {
 
 fn key(directory: &Path, command: KeyCommand) -> Result<(), Failure> {
     let mut keys = Keys::open(directory)?;
+    let now_secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
     match command {
-        KeyCommand::New { name } => {
-            let secret = keys.create(&name)?;
+        KeyCommand::New {
+            name,
+            scope,
+            expires_in,
+        } => {
+            let parsed_scope = keys::KeyScope::parse(&scope)?;
+            let expires_at = expires_in
+                .as_deref()
+                .map(|raw| {
+                    keys::parse_duration_secs(raw).and_then(|secs| {
+                        now_secs
+                            .checked_add(secs)
+                            .ok_or_else(|| "key expiry timestamp overflow".into())
+                    })
+                })
+                .transpose()?;
+            let secret = keys.create_with_options(&name, parsed_scope, expires_at)?;
+            let exp_note = expires_at
+                .map(|ts| format!(", expires {ts}"))
+                .unwrap_or_default();
             eprintln!(
-                "created key {name} in {}; this is the only time its secret is shown:",
+                "created key {name} (scope: {}{exp_note}) in {}; this is the only time its secret is shown:",
+                parsed_scope.as_str(),
                 keys.path().display()
             );
             println!("{secret}");
         }
-        KeyCommand::Reset { name } => {
-            let secret = keys.reset(&name)?;
+        KeyCommand::Reset {
+            name,
+            scope,
+            expires_in,
+            no_expiry,
+        } => {
+            let parsed_scope = scope.as_deref().map(keys::KeyScope::parse).transpose()?;
+            let expiry_update = if no_expiry {
+                Some(None)
+            } else if let Some(raw) = expires_in.as_deref() {
+                let secs = keys::parse_duration_secs(raw)?;
+                let ts = now_secs
+                    .checked_add(secs)
+                    .ok_or("key expiry timestamp overflow")?;
+                Some(Some(ts))
+            } else {
+                None
+            };
+            let secret = keys.reset_with_options(&name, parsed_scope, expiry_update)?;
             eprintln!(
                 "reset key {name}: its previous secret no longer works. This is the only time \
                  the new one is shown:"
             );
             println!("{secret}");
         }
+        KeyCommand::Scope { name, scope } => {
+            let parsed_scope = keys::KeyScope::parse(&scope)?;
+            keys.set_scope(&name, parsed_scope)?;
+            eprintln!("updated key {name} scope to {}", parsed_scope.as_str());
+        }
         KeyCommand::List => {
             if keys.entries().is_empty() {
                 eprintln!("no keys; create one with `chaldea key new`");
             }
             for entry in keys.entries() {
-                println!("{}\tcreated {} (unix seconds)", entry.name, entry.created);
+                let expiry = match entry.expires_at {
+                    Some(ts) if entry.is_expired_at(now_secs) => format!("EXPIRED ({ts})"),
+                    Some(ts) => format!("expires {ts}"),
+                    None => "never".to_owned(),
+                };
+                println!(
+                    "{}\tscope={}\tcreated {}\texpiry={expiry}",
+                    entry.name,
+                    entry.scope.as_str(),
+                    entry.created
+                );
             }
         }
         KeyCommand::Revoke { name } => {
@@ -912,6 +988,12 @@ async fn serve(directory: PathBuf, state_dir: PathBuf, uplink: Uplink) -> Result
             keys.path().display()
         )
         .into());
+    }
+    if !keys.has_active_key() {
+        eprintln!(
+            "uplink: WARNING: all API keys in {} are expired; create or reset a key with `chaldea key new`",
+            keys.path().display()
+        );
     }
     if let Some(pid) = running_pid(&state_dir)
         && pid != std::process::id() as i32
@@ -1481,13 +1563,54 @@ mod tests {
         assert_eq!(cli.config_dir, Some(PathBuf::from("/tmp/c")));
         assert!(matches!(
             cli.command,
-            Command::Key { command: KeyCommand::New { ref name } } if name == "default"
+            Command::Key { command: KeyCommand::New { ref name, .. } } if name == "default"
         ));
         assert!(Cli::try_parse_from(["chaldea", "key", "revoke"]).is_err());
         let cli = Cli::try_parse_from(["chaldea", "key", "reset", "aurora"]).unwrap();
         assert!(matches!(
             cli.command,
-            Command::Key { command: KeyCommand::Reset { ref name } } if name == "aurora"
+            Command::Key { command: KeyCommand::Reset { ref name, .. } } if name == "aurora"
+        ));
+
+        let cli = Cli::try_parse_from([
+            "chaldea",
+            "key",
+            "new",
+            "monitor",
+            "--scope",
+            "read",
+            "--expires-in",
+            "7d",
+        ])
+        .unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::Key {
+                command: KeyCommand::New {
+                    ref name,
+                    ref scope,
+                    ref expires_in,
+                }
+            } if name == "monitor" && scope == "read" && expires_in.as_deref() == Some("7d")
+        ));
+        let cli = Cli::try_parse_from(["chaldea", "key", "scope", "monitor", "control"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::Key {
+                command: KeyCommand::Scope { ref name, ref scope }
+            } if name == "monitor" && scope == "control"
+        ));
+        let cli =
+            Cli::try_parse_from(["chaldea", "key", "reset", "aurora", "--no-expiry"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::Key {
+                command: KeyCommand::Reset {
+                    ref name,
+                    no_expiry: true,
+                    ..
+                }
+            } if name == "aurora"
         ));
 
         let cli = Cli::try_parse_from([

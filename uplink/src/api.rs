@@ -10,8 +10,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use axum::Router;
-use axum::extract::{DefaultBodyLimit, Extension, Path, Query, Request, State};
-use axum::http::{StatusCode, header};
+use axum::extract::{DefaultBodyLimit, Extension, MatchedPath, Path, Query, Request, State};
+use axum::http::{Method, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
@@ -32,7 +32,7 @@ use crate::config::{Config, ServiceConfig};
 use crate::control::{self, Control, LaunchResult, Operation, OrbitRunSpec, Refusal, StopDrain};
 use crate::flare::{Cores, Flare, FlareError, Ls, Status};
 use crate::gateway::{self, GatewayState};
-use crate::keys::Keys;
+use crate::keys::{KeyScope, Keys};
 use crate::maint::{self, MaintError, Maintenance, RebootRequest, UpdateRequest};
 use crate::metrics::{HISTORY_POINTS, Store};
 use crate::openai::OpenAiRouterState;
@@ -250,6 +250,72 @@ async fn refresh_keys(app: &App) {
     keys.apply_text(text.as_deref(), stamp);
 }
 
+/// Required privilege tier for every protected Uplink API route (CR-11).
+///
+/// Fails closed: any unrecognized method/path defaults to [`KeyScope::Admin`].
+fn required_scope(method: &Method, path: &str) -> KeyScope {
+    let is_get = *method == Method::GET || *method == Method::HEAD;
+    match (is_get, method, path) {
+        // Read-only cluster, telemetry, logs, catalog, audit, doctor, and redacted config routes.
+        (true, _, "/api/cluster")
+        | (true, _, "/api/cluster/placements")
+        | (true, _, "/api/cores")
+        | (true, _, "/api/cores/local")
+        | (true, _, "/api/cores/inspect-trust")
+        | (true, _, "/api/gateway")
+        | (true, _, "/api/groups")
+        | (true, _, "/api/groups/{name}/logs")
+        | (true, _, "/api/audit")
+        | (true, _, "/api/audit/stream")
+        | (true, _, "/api/config")
+        | (true, _, "/api/doctor")
+        | (true, _, "/api/operation")
+        | (true, _, "/api/operation/stream")
+        | (true, _, "/api/benchmark")
+        | (true, _, "/api/benchmark/stream")
+        | (true, _, "/api/tools")
+        | (true, _, "/api/maintenance")
+        | (true, _, "/api/maintenance/stream")
+        | (true, _, "/api/catalog/recipes")
+        | (true, _, "/api/catalog/cores")
+        | (true, _, "/api/catalog/cores/inspect")
+        | (true, _, "/api/catalog/inventory")
+        | (true, _, "/api/downloads")
+        | (true, _, "/api/downloads/stream")
+        | (true, _, "/api/comfy")
+        | (true, _, "/api/comfy/logs")
+        | (true, _, "/api/services")
+        | (true, _, "/api/services/{id}")
+        | (true, _, "/api/services/{id}/logs")
+        | (true, _, "/api/metrics")
+        | (true, _, "/api/metrics/stream")
+        // Pure dry-run preview builder (zero side effects).
+        | (false, &Method::POST, "/api/groups/build-command") => KeyScope::Read,
+
+        // Day-to-day serving lifecycle control (no destructive disk/OS/config mutations).
+        (false, &Method::POST, "/api/cluster/purge")
+        | (false, &Method::POST, "/api/notify/test")
+        | (false, &Method::POST, "/api/gateway/sync")
+        | (false, &Method::POST, "/api/groups/{name}/start")
+        | (false, &Method::POST, "/api/groups/{name}/stop")
+        | (false, &Method::POST, "/api/groups/{name}/ping")
+        | (false, &Method::POST, "/api/switch")
+        | (false, &Method::POST, "/api/operation/cancel")
+        | (false, &Method::POST, "/api/benchmark")
+        | (false, &Method::POST, "/api/benchmark/cancel")
+        | (false, &Method::POST, "/api/comfy/start")
+        | (false, &Method::POST, "/api/comfy/stop")
+        | (false, &Method::POST, "/api/services/{id}/start")
+        | (false, &Method::POST, "/api/services/{id}/stop")
+        | (false, &Method::POST, "/api/full/start")
+        | (false, &Method::POST, "/api/full/stop")
+        | (false, &Method::POST, "/api/full/restart") => KeyScope::Control,
+
+        // Destructive, host-modifying, or persistent-definition mutations + fail-closed default.
+        _ => KeyScope::Admin,
+    }
+}
+
 async fn authorize(State(app): State<Arc<App>>, mut request: Request, next: Next) -> Response {
     let presented = request
         .headers()
@@ -262,17 +328,14 @@ async fn authorize(State(app): State<Arc<App>>, mut request: Request, next: Next
                 .then_some(token.trim())
                 .filter(|t| !t.is_empty())
         });
-    let name = if let Some(key) = presented {
+    let verified = if let Some(key) = presented {
         refresh_keys(&app).await;
         let keys = app.keys.lock().unwrap_or_else(|e| e.into_inner());
-        keys.verify(key).map(str::to_owned)
+        keys.verify_entry(key)
     } else {
         None
     };
-    if let Some(name) = name {
-        request.extensions_mut().insert(KeyName(name));
-        next.run(request).await
-    } else {
+    let Some(verified) = verified else {
         let mut response = ApiError(
             StatusCode::UNAUTHORIZED,
             "missing or invalid API key".into(),
@@ -282,8 +345,47 @@ async fn authorize(State(app): State<Arc<App>>, mut request: Request, next: Next
             header::WWW_AUTHENTICATE,
             header::HeaderValue::from_static("Bearer"),
         );
-        response
+        return response;
+    };
+
+    let matched_path = request
+        .extensions()
+        .get::<MatchedPath>()
+        .map(MatchedPath::as_str);
+    let required = matched_path
+        .map(|p| required_scope(request.method(), p))
+        .unwrap_or(KeyScope::Admin);
+    if !verified.scope.satisfies(required) {
+        let method = request.method().as_str().to_owned();
+        let path = matched_path
+            .unwrap_or_else(|| request.uri().path())
+            .to_owned();
+        app.record_audit(
+            "auth",
+            json!({
+                "event": "auth_forbidden",
+                "key": verified.name,
+                "key_scope": verified.scope.as_str(),
+                "required_scope": required.as_str(),
+                "method": method,
+                "path": path,
+            }),
+        )
+        .await;
+        return ApiError(
+            StatusCode::FORBIDDEN,
+            format!(
+                "key '{}' (scope: {}) lacks required scope '{}'",
+                verified.name,
+                verified.scope.as_str(),
+                required.as_str()
+            ),
+        )
+        .into_response();
     }
+
+    request.extensions_mut().insert(KeyName(verified.name));
+    next.run(request).await
 }
 
 /// `url` with its host replaced: `http://spark-0:7777/v1` and `192.0.2.11` give
@@ -6294,6 +6396,152 @@ RECIPE = Recipe(
                 .0,
             StatusCode::OK
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn api_key_scopes_and_expiry_enforce_least_privilege() {
+        let dir = std::env::temp_dir().join(format!("chaldea-key-scopes-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut keys = Keys::open(&dir).unwrap();
+        let ro_secret = keys
+            .create_with_options("monitor", KeyScope::Read, None)
+            .unwrap();
+        let ctrl_secret = keys
+            .create_with_options("operator", KeyScope::Control, None)
+            .unwrap();
+        let admin_secret = keys
+            .create_with_options("admin", KeyScope::Admin, None)
+            .unwrap();
+        // Inject an already-expired key directly into keys.toml to verify 401 rejection.
+        let expired_secret = crate::keys::generate().unwrap();
+        let existing_toml = std::fs::read_to_string(keys.path()).unwrap();
+        std::fs::write(
+            keys.path(),
+            format!(
+                "{existing_toml}\n[[key]]\nname = \"expired\"\nsha256 = \"{}\"\ncreated = 1700000000\nscope = \"admin\"\nexpires_at = 1700000001\n",
+                crate::keys::digest(&expired_secret)
+            ),
+        )
+        .unwrap();
+        let keys = Keys::open(&dir).unwrap();
+        let state_dir = dir.join("state");
+        let app = Arc::new(App::new(
+            Config::default(),
+            Flare::cli(
+                PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fake-flare")),
+                Some("sparks".into()),
+                Vec::new(),
+            ),
+            Arc::new(crate::metrics::tests::recorded()),
+            keys,
+            Some("flare fake".into()),
+            state_dir.clone(),
+        ));
+        let router = router(app);
+
+        // 1. Expired key is rejected with 401 even on read routes.
+        assert_eq!(
+            get_json(&router, "/api/cluster", Some(&expired_secret))
+                .await
+                .0,
+            StatusCode::UNAUTHORIZED
+        );
+
+        // 2. Read-only key can read cluster/groups/services/audit, and dry-run build-command,
+        //    but receives 403 on control and admin mutations (including shared-path POST/DELETE).
+        for path in [
+            "/api/cluster",
+            "/api/groups",
+            "/api/services",
+            "/api/audit",
+            "/api/config",
+        ] {
+            assert_eq!(
+                get_json(&router, path, Some(&ro_secret)).await.0,
+                StatusCode::OK,
+                "read key should access {path}"
+            );
+        }
+        let (st, body) = post_json(&router, "/api/groups/glm53f/start", &ro_secret, "{}").await;
+        assert_eq!(st, StatusCode::FORBIDDEN, "{body}");
+        assert!(body["error"].as_str().unwrap_or("").contains("control"));
+        assert_eq!(
+            post_json(&router, "/api/services", &ro_secret, "{}")
+                .await
+                .0,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            post_json(&router, "/api/maintenance/reboot", &ro_secret, "{}")
+                .await
+                .0,
+            StatusCode::FORBIDDEN
+        );
+
+        // 3. Control key passes auth+scope on control routes (409 idle on cancel proves handler ran)
+        //    but receives 403 on admin routes (reboot, model delete, core relocate, service register, group rm).
+        assert_eq!(
+            get_json(&router, "/api/services", Some(&ctrl_secret))
+                .await
+                .0,
+            StatusCode::OK
+        );
+        assert_eq!(
+            post_json(&router, "/api/operation/cancel", &ctrl_secret, "{}")
+                .await
+                .0,
+            StatusCode::CONFLICT
+        );
+        for admin_post in [
+            "/api/maintenance/reboot",
+            "/api/maintenance/update",
+            "/api/models/delete",
+            "/api/cores/relocate",
+            "/api/cores/remove",
+            "/api/services",
+            "/api/groups/launch",
+            "/api/downloads",
+        ] {
+            let (st, body) = post_json(&router, admin_post, &ctrl_secret, "{}").await;
+            assert_eq!(
+                st,
+                StatusCode::FORBIDDEN,
+                "control key must be refused on {admin_post}: {body}"
+            );
+            assert!(body["error"].as_str().unwrap_or("").contains("admin"));
+        }
+        // DELETE /api/groups/{name} and DELETE /api/services/{id} also require admin.
+        let del_req = axum::http::Request::builder()
+            .method(Method::DELETE)
+            .uri("/api/groups/glm53f")
+            .header("authorization", format!("Bearer {ctrl_secret}"))
+            .body(Body::empty())
+            .unwrap();
+        let del_res = router.clone().oneshot(del_req).await.unwrap();
+        assert_eq!(del_res.status(), StatusCode::FORBIDDEN);
+
+        // 4. Admin key passes scope enforcement on admin routes (reaches handler validation, not 403).
+        let (st, _) = post_json(&router, "/api/models/delete", &admin_secret, "{}").await;
+        assert_ne!(st, StatusCode::FORBIDDEN);
+        assert_ne!(st, StatusCode::UNAUTHORIZED);
+
+        // 5. Forbidden attempts are recorded in audit.jsonl under category "auth".
+        let (st, audit_body) = get_json(
+            &router,
+            "/api/audit?category=auth&event=auth_forbidden",
+            Some(&ro_secret),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{audit_body}");
+        assert!(
+            audit_body["entries"]
+                .as_array()
+                .is_some_and(|arr| !arr.is_empty()),
+            "expected auth_forbidden audit entries: {audit_body}"
+        );
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
