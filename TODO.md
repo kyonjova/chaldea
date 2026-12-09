@@ -17,7 +17,7 @@ a Corona-inspired multi-node terminal cockpit over Uplink with interactive
 model switching, auxiliary services, benchmarks, theme picker, cancellation,
 and live log streaming.
 
-84 unit and integration tests pass on the development machine (control tests
+110 unit and integration tests pass on the development machine (control tests
 against `uplink/tests/fake-flare` with `FAKE_FLARE_STATE`). Core Uplink routes,
 TLS, 4-node NVML/SSH/RDMA telemetry, 4-node passwordless cache purge, TP4
 launch + live Engram/MTP Prometheus + ping + busy-stop/graceful-drain guards,
@@ -28,7 +28,7 @@ DGX Spark GB10 ring.
 
 **Aurora (`aurora/`)** is implemented (SvelteKit + Tailwind CSS v4 + uPlot,
 first-run single-admin registration + `AURORA_DISABLE_AUTH`, server-side `/api`
-& SSE proxy, Corona 9-theme desktop + mobile PWA shell, Overview, Models +
+& SSE proxy, Corona 9-theme desktop + mobile-responsive web shell, Overview, Models +
 Command Builder, Services/ComfyUI + `/api/full/*`, Astrolabe Benchmarks +
 SPEED-Bench, Catalog + Paste-HF-Link Inspector + Downloads, 3-pane synced-scroll
 Fleet Maintenance + Doctor/Tools/Audit/Config, and `Dockerfile` +
@@ -39,8 +39,8 @@ Fleet Maintenance + Doctor/Tools/Audit/Config, and `Dockerfile` +
 - [x] Verify core Uplink control, telemetry, TLS, cache purge, catalog
       inspection, tools, services, and Astrolabe benchmarks on the 4-Spark
       cluster.
-- [x] Build Aurora web cockpit (`aurora/`) with desktop Firefox + mobile PWA
-      support, all 9 Corona themes, and Docker Compose deployment.
+- [x] Build Aurora web cockpit (`aurora/`) with desktop Firefox + mobile-responsive
+      web support, all 9 Corona themes, and Docker Compose deployment.
 - [ ] Run remaining optional live-cluster spot-checks below (`switch`/`cancel`,
       `orbit_backend = "wire"`, ComfyUI + `/api/full/*`, download + delete +
       persistent launch/rm, and OS update/reboot when ready) and deploy Aurora
@@ -137,8 +137,8 @@ Control, done:
 ## Aurora
 
 - [x] Confirm the stack (**SvelteKit** + TypeScript + `@sveltejs/adapter-node`,
-      **Tailwind CSS v4**, **uPlot** Canvas charts), desktop Firefox + mobile
-      PWA responsive layout, and Docker + reverse-proxy (NPM HTTPS / Tailscale)
+      **Tailwind CSS v4**, **uPlot** Canvas charts), desktop Firefox + mobile-responsive
+      layout, and Docker + reverse-proxy (NPM HTTPS / Tailscale)
       deployment layout.
 - [x] Server side: `/api` proxy to Uplink using `UPLINK_URL`, `UPLINK_API_KEY`,
       and `NODE_EXTRA_CA_CERTS` (with `X-Accel-Buffering: no` for SSE through
@@ -343,6 +343,10 @@ start/stop script.
         supporting outbound `webhook` (`POST`/`PUT`, `chaldea` JSON or `empty` payload,
         `http://` TCP & `https://` `curl -K` auth) and `command` hooks, surfaced in Aurora's
         Models page (Unified Endpoint bar + Sync Gateways button) and System audit/config views.
-      - [ ] **Scheduled models purge (future):** Scheduled/cron-driven cleanup of stale
-        local model cores or cache purge across cluster nodes (respecting active/running
-        groups and retention policies).
+      - [ ] **Scheduled quiet hours / off-hours unload (future):** User-configured
+        day/hour schedules (e.g., 02:00–08:00 America/New_York) to gracefully stop
+        running Flare groups and AI services (ComfyUI, HTTP services) plus optional
+        OS page-cache purge to free unified RAM and lower Spark idle power draw —
+        never deleting cores or model files on disk, respecting active requests
+        (drain/defer when busy), with optional wake-up reload of a chosen or
+        previously running stack and one-click Aurora pause/override.

@@ -2,8 +2,9 @@
 
 Chaldea is an operator console for a Flare (HyperFlare) cluster: see what the
 nodes and the running model are doing, and switch which saved model group is
-serving, without typing `flare orbit` commands. Uplink's read-only and control
-routes are implemented; Aurora is not. The task list is [TODO.md](../TODO.md).
+serving, without typing `flare orbit` commands. Both Uplink and Aurora are
+implemented; see [TODO.md](../TODO.md) for current status and
+[docs/api.md](api.md) for the full HTTP/SSE API surface.
 
 Decisions below were taken between 2026-11-06 and 2026-11-18. The earlier
 working name of the project was Satellite; older scratch notes under
@@ -18,53 +19,55 @@ working name of the project was Satellite; older scratch notes under
 
 ## The cluster it is built against
 
-Two DGX Sparks (GB10, unified memory), `spark-0` (rank 0, Orbit controller)
-and `spark-1` (rank 1), Orbit cluster name `sparks`. Three saved groups,
-`mimo26f`, `dsv4f` and `glm53f`, each spanning both nodes at tensor parallel
-2. They use the same GPUs and the same port (7777), so one serves at a time.
-The development machine is a separate x86 box that cannot reach the Sparks:
-Uplink is developed against recorded command output and built and run on
-`spark-0` by the operator.
+Originally prototyped against two DGX Sparks (GB10, unified memory) and now
+deployed and verified on 4-Spark GB10 rings (`spark-0`..`spark-3`, `spark-0` as
+Orbit controller, cluster name `sparks`) supporting single-group TP4 as well as
+concurrent multi-group topologies (`TP2+TP2`, `TP3+TP1`, `4×TP1`). The
+development machine is a separate x86 box that cannot reach the Sparks: Uplink
+is tested against recorded captures and `tests/fake-flare`, then built and run
+on `spark-0` by the operator.
 
 ## Uplink
 
-1. **Uplink wraps the `flare orbit` CLI; it does not speak the agent
-   protocol.** Agent sessions are encrypted and mutually authenticated;
-   reimplementing that is a maintenance liability. Uplink runs:
-   - `flare orbit ls --json`, `status --json`, `cores --json` for state;
-   - one long-lived `flare orbit metrics --watch` child for live GPU readings
-     and each group's serving metrics, one JSON line per second;
-   - `flare orbit run --name NAME --detach` and `flare orbit stop NAME` for
-     control;
+1. **Uplink drives `flare orbit` CLI and includes a read-only native Orbit wire
+   fallback (`orbit.rs`).** Uplink runs:
+   - `flare orbit ls --json`, `status --json`, `cores --json` for state (or
+     falls back automatically to encrypted Orbit v7/v6 read queries via
+     `orbit_backend = "auto" | "cli" | "wire"` against stock upstream
+     HyperFlare);
+   - one long-lived `flare orbit metrics --watch` child (or persistent Orbit
+     wire poller) for live GPU readings and each group's serving metrics;
+   - `flare orbit run --name NAME --detach`, allowlisted `POST /api/groups/launch`
+     commands, and `flare orbit stop NAME` for control;
    - a `flare orbit attach NAME` child for the rank log stream, whose lines
      carry a `[rank N host]` prefix.
-2. **It depends on JSON output that exists only on the fork.** `--json` on
-   `status`, `ls` and `cores`, and the `metrics` subcommand, are on
+2. **Fork `--json` support plus stock-upstream wire fallback.** `--json` on
+   `status`, `ls` and `cores`, and the `metrics` subcommand, originated on
    `kyonjova/flare-local-inference` branch `sparks-integration` (source branch
-   `orbit-json-output`). They are not upstream; a pull request follows once
-   Uplink has exercised them. Their shapes are documented in that branch's
-   `docs/orbit.md` ("Metrics and the dashboard", and the `ls` section).
+   `orbit-json-output`). When running against stock upstream HyperFlare without
+   those flags, `orbit_backend = "auto"` transparently falls back to the native
+   read-only Orbit wire backend.
 3. **It runs as the operator's user on the controller host.** Saved group
-   definitions and the controller key live in that user's `~/.config/flare/`;
-   the `flare` CLI reads them. Uplink never parses `orbit.toml` or opens
-   `controller.key`.
-4. **Command structure follows `flare` and `flare orbit`: a foreground CLI
-   with subcommands, no service installer.** The binary is `chaldea`, named
-   after the project as `flare` is; Uplink is its serving role, as the agent
-   is `flare agent`. `chaldea uplink --listen ADDR` runs in the foreground,
-   `--detach` puts it in the background (log and pid file under
-   `~/.local/state/chaldea/`) and `chaldea uplink stop` ends it. No systemd
-   unit for now. The default port is 7575, bound to loopback unless told
-   otherwise.
+   definitions and the controller key live in `~/.config/flare/`. Uplink never
+   edits `orbit.toml` directly (`--persistent` and `flare orbit rm` delegate
+   ownership to Flare); the optional native wire backend reads `orbit.toml` and
+   `controller.key` strictly in-memory for read-only status/metrics queries.
+4. **Command structure follows `flare` and `flare orbit`.** The binary is
+   `chaldea`, with `uplink` (foreground, `--detach`, `stop`, `status`), `top`,
+   `init`, `config`, `doctor`, `tls`, `key`, `service`, `update`, and
+   `uninstall`. `uplink/examples/systemd/chaldea-uplink.service` provides an
+   optional systemd user unit. The default port is 7575, bound to loopback
+   unless configured otherwise.
 5. **Authentication is an API key only.** `chaldea key new NAME` prints the
    secret once and stores its SHA-256 digest in `~/.config/chaldea/keys.toml`;
    `key revoke` takes effect in a running server. Uplink refuses to start
    without a key. No username or password on Uplink. Hand-edited settings
    live beside it in `uplink.toml`.
-6. **A "model" is a saved Orbit group.** Uplink starts and stops saved
-   definitions by name. It never accepts core paths or launch flags from a
-   client: the operator creates definitions with `flare orbit run
-   --persistent` from the shell.
+6. **A "model" is an Orbit group.** Uplink starts and stops saved definitions
+   by name, and `POST /api/groups/launch` also builds allowlisted `flare orbit
+   run` commands (with structured fields, strict token/flag validation, banned
+   `--dangerously-*` flags, `--` option termination, and `--persistent` so
+   Flare itself owns `orbit.toml`).
 7. **Starting never stops anything implicitly.** `start` refuses when another
    group holds the nodes and says which one. `switch` is the explicit
    operation: stop the holders, start the target, wait until rank zero
@@ -100,25 +103,26 @@ Uplink is developed against recorded command output and built and run on
     The agent reads it from the serving process, so it appears once the HTTP
     server answers; no log parsing is involved.
 
-### API (v1)
+### Core API (v1 subset)
 
-All routes require the API key as a bearer token except `GET /api/health`.
-The implemented routes are described in [uplink/README.md](../uplink/README.md).
+All routes require the API key as a bearer token except `GET /api/health` and
+`GET /api/ready`. The table below captures the original core v1 routes; for the
+complete route specification (cores, catalog, services, maintenance, benchmarks,
+gateway hooks, OpenAI router, audit, doctor, config), see [docs/api.md](api.md).
 
 | Method and path | Purpose | State |
 |---|---|---|
-| `GET /api/health` | Uplink's version, the `flare` version, whether the metrics child delivers | done |
+| `GET /api/health` | Uplink's version, `flare` version, and honest `ok` / `degraded` status | done |
+| `GET /api/ready` | Readiness probe (`200 OK` when healthy, `503` when degraded) | done |
 | `GET /api/cluster` | Nodes: reachable, memory total and free, disk free, GPUs, the group holding each GPU | done |
 | `GET /api/groups` | Saved groups: state, served model name, URL, running launch; retained runs with exit status | done |
 | `GET /api/metrics` | Live view and up to an hour of history for groups and nodes | done |
 | `GET /api/metrics/stream` | Server-sent events, one sample per second | done |
 | `POST /api/groups/{name}/start` | Start a saved group; 409 naming the holder when the GPUs are held | done |
-| `POST /api/groups/{name}/stop` | Stop a running group | done |
+| `POST /api/groups/{name}/stop` | Stop a running group (with busy refusal, graceful drain, or `force`) | done |
 | `POST /api/switch` | `{to}`: stop the holder, start `to`, report progress | done |
 | `GET /api/groups/{name}/logs` | Server-sent events from an `attach` child, by launch identifier | done |
 | `GET /api/operation` | The operation in progress or the last one, with phase, result and log | done |
-
-Later: cores and cache disk use per node (`flare orbit cores --json`).
 
 ### What the control commands do (captured 2026-11-19)
 
@@ -175,17 +179,19 @@ roughly SIZE minus 96 GiB being smaller than free memory minus 102 GiB.
 4. **Views:** overview (the running model, rates, requests, KV use; per node
    memory, GPU utilization, temperature), models (saved groups, start, stop,
    switch, live log during startup), metrics (the hour of history as plots).
-5. **Stack:** SvelteKit with Tailwind and uPlot was the earlier choice; to be
-   confirmed when Aurora starts.
+5. **Stack:** Implemented with SvelteKit (`@sveltejs/adapter-node`), Tailwind
+   CSS v4, and uPlot under `aurora/`, with `Dockerfile` and `docker-compose.yml`.
 
 ## Security boundary
 
 - Orbit has no read-only controller role: anyone holding an authorized
   controller key can run code as the agent's user on every node. Uplink acts
   with the operator's controller, so a hole in Uplink is cluster control.
-  The hardening is therefore on Uplink's surface: API key on every route,
-  no route that takes paths or flags, saved definitions only, an audit log of
-  starts, stops and switches.
+  The hardening is therefore on Uplink's surface: Bearer API key on every
+  control/read route (except `/api/health` and `/api/ready`), strict token and
+  path/node allowlists on structured launch/catalog/relocate routes, `--`
+  option termination on subprocess invocations, `0600` private credential files
+  under a `0700` state dir, and a categorized audit log of operator actions.
 - Uplink has to listen beyond loopback for Aurora to reach it (e.g. a remote
   dashboard host over LAN to the Orbit controller). Native optional `[tls]`
   (`tokio-rustls` +
@@ -193,18 +199,16 @@ roughly SIZE minus 96 GiB being smaller than free memory minus 102 GiB.
   `key.pem`) encrypts traffic end-to-end without needing a separate reverse
   proxy on the Sparks; Caddy and Tailscale proxy examples are also provided
   under `uplink/examples/deploy/`.
-- **Memory footprint:** Uplink uses a 2-worker Tokio pool and was measured at
-  ~**8 MiB RSS** (~800 KiB private heap/stack, ~10 MiB steady-state with a full
-  hour of 4-node metrics history) so it has negligible impact on DGX Spark
-  unified memory and KV cache.
+- **Memory footprint:** Uplink uses a 2-worker Tokio pool and runs at
+  ~**20–28 MiB steady-state RSS** on a 4-node DGX Spark ring with a full hour
+  of metrics history, keeping negligible pressure on unified memory and KV cache.
 - Node public keys, fingerprints and file contents are not served by the API.
 
 ## Later
 
-- TLS on Uplink (or documented reverse-proxy setup).
-- Notifications through ntfy when a start fails or a serving group exits
-  unexpectedly.
-- Running Uplink as a service.
-- Host metrics Orbit does not carry: power, network, CPU, disk I/O.
-- Upstream pull request for the Orbit JSON output; a read-only controller
-  capability would let the read-only views run without start/stop authority.
+- Upstream pull request for the Orbit `--json` output in HyperFlare; a read-only
+  controller capability / scoped Uplink API key roles would let read-only views
+  run without start/stop authority.
+- Scheduled quiet hours / off-hours unload (gracefully stopping running Flare
+  groups and AI services on user-configured schedules without deleting cores).
+- Optional allowlisted Ignition job runner with live SSE logs.

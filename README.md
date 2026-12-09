@@ -6,13 +6,14 @@ RDMA fabric link, and serving engine in real time; launch and switch models with
 fabric-topology awareness; manage auxiliary GPU services; browse recipes &
 published FLARE cores; and keep the fleet updated safely.
 
-- **`uplink/` (`chaldea` binary)** — Rust 2024 backend daemon (~8 MiB RSS on a
-  2-worker Tokio runtime so unified memory stays free for KV cache) +
-  **`chaldea top`** Corona-inspired terminal cockpit (4-Spark ultra-compact
-  layout, `[v]` multi-node services modal, `[d]` graceful drain, `!RDMA DOWN`
-  and `OOM (137)` alerts). **Feature-complete (84 tests).**
-- **`aurora/`** — Web dashboard (SvelteKit + Tailwind + uPlot) backed by
-  Uplink's HTTP & SSE API. **Planned next.**
+- **`uplink/` (`chaldea` binary)** — Rust 2024 backend daemon (~20–28 MiB
+  steady-state RSS on a 2-worker Tokio runtime so unified memory stays free for
+  KV cache) + **`chaldea top`** Corona-inspired terminal cockpit (4-Spark
+  ultra-compact layout, `[v]` multi-node services modal, `[d]` graceful drain,
+  `!RDMA DOWN` and `OOM (137)` alerts). **Feature-complete (110 tests).**
+- **`aurora/`** — Responsive desktop & mobile web dashboard (SvelteKit +
+  Tailwind CSS v4 + uPlot, Docker Compose ready) backed by Uplink's HTTP & SSE
+  API with first-run single-admin auth. **Implemented.**
 
 ---
 
@@ -50,6 +51,12 @@ published FLARE cores; and keep the fleet updated safely.
   SSE logs and pausing at an explicit reboot gate; native `tokio-rustls` TLS
   (`chaldea tls init`); `astrolabe` benchmarks; `ntfy` alerts; and live
   categorized audit trail (`GET /api/audit/stream`).
+- **Unified OpenAI Pass-Through Router & Gateway Sync (`[openai]`, `[[gateway_hook]]`):**
+  Optional dedicated inference listener serving `GET /v1/models`, `GET /v1/models/{id}`,
+  and zero-buffering streaming completions routed across active rank-0 replicas
+  (`TP2+TP2`, `4×TP1`) with local in-flight + Prometheus load balancing and
+  connect-failure failover, plus debounced outbound webhook/command hooks to
+  keep external gateways (Bifrost, LiteLLM, etc.) synchronized.
 
 ---
 
