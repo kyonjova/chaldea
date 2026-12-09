@@ -13,6 +13,7 @@ mod config;
 mod config_tui;
 mod control;
 mod flare;
+mod gateway;
 mod init;
 mod keys;
 mod maint;
@@ -832,6 +833,7 @@ async fn serve(directory: PathBuf, state_dir: PathBuf, uplink: Uplink) -> Result
         store,
     ));
     let crash_watcher = control::spawn_exit_watcher(app.clone());
+    let gateway_watcher = gateway::spawn_watcher(app.clone());
     let (shutdown_tx, mut shutdown_rx) = tokio::sync::watch::channel(false);
     let signal_task = tokio::spawn(async move {
         shutdown_signal().await;
@@ -875,6 +877,9 @@ async fn serve(directory: PathBuf, state_dir: PathBuf, uplink: Uplink) -> Result
     watcher.abort();
     prom_watcher.abort();
     crash_watcher.abort();
+    if let Some(task) = gateway_watcher {
+        task.abort();
+    }
     services_watcher.abort();
     if let Some(task) = ssh_watcher {
         task.abort();

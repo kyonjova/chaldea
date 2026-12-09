@@ -180,6 +180,18 @@ pub fn classify_exit(code: Option<i32>) -> (bool, Option<String>) {
     }
 }
 
+/// One actively serving model endpoint observed in the live metrics store.
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+pub struct ActiveModelEndpoint {
+    pub group: String,
+    pub launch: String,
+    pub model: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rank0_node: Option<String>,
+}
+
 /// A serving group that stopped running (used to detect unexpected exits / OOM kills).
 #[derive(Clone, Debug, Serialize, PartialEq, Eq)]
 pub struct GroupExit {
@@ -861,6 +873,53 @@ impl Store {
             .filter(|(_, group)| group.running && group.serving)
             .map(|(name, group)| (name.clone(), group.launch.clone()))
             .collect()
+    }
+
+    /// Snapshot of all currently serving groups with their resolved model IDs and rank-0 URLs,
+    /// sorted deterministically by `(model, group)`.
+    pub fn active_model_endpoints(&self) -> Vec<ActiveModelEndpoint> {
+        let inner = self.inner.lock().unwrap();
+        let mut out: Vec<ActiveModelEndpoint> = inner
+            .groups
+            .iter()
+            .filter(|(_, group)| group.running && group.serving)
+            .map(|(name, group)| {
+                let model = group
+                    .detail
+                    .as_ref()
+                    .map(|d| d.model.id.trim())
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| group.model.as_deref().map(str::trim).filter(|s| !s.is_empty()))
+                    .unwrap_or(name.as_str())
+                    .to_owned();
+                let url = group
+                    .detail
+                    .as_ref()
+                    .map(|d| d.url.trim())
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+                    .or_else(|| inner.url_hints.get(name).cloned());
+                let rank0_node = group
+                    .ranks
+                    .iter()
+                    .find(|r| r.rank == 0)
+                    .map(|r| r.node.clone());
+                ActiveModelEndpoint {
+                    group: name.clone(),
+                    launch: group.launch.clone(),
+                    model,
+                    url,
+                    rank0_node,
+                }
+            })
+            .collect();
+        out.sort_by(|a, b| a.model.cmp(&b.model).then_with(|| a.group.cmp(&b.group)));
+        out
+    }
+
+    /// Whether the metrics stream has delivered at least one sample since startup.
+    pub fn has_samples(&self) -> bool {
+        self.inner.lock().unwrap().samples > 0
     }
 
     /// Attach enriched Flare Prometheus telemetry to `name` when `launch` is still active.

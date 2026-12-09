@@ -33,6 +33,7 @@ use crate::control::{
     self, Control, LaunchResult, Operation, OrbitRunSpec, Refusal, StopDrain,
 };
 use crate::flare::{Cores, Flare, FlareError, Ls, Status};
+use crate::gateway::{self, GatewayState};
 use crate::keys::Keys;
 use crate::maint::{self, MaintError, Maintenance, RebootRequest, UpdateRequest};
 use crate::metrics::{HISTORY_POINTS, Store};
@@ -61,6 +62,7 @@ pub struct App {
     pub tool_cache: ToolCache,
     pub catalog: CatalogState,
     pub services: Arc<ServiceRegistry>,
+    pub gateway: GatewayState,
     pub audit: AuditBus,
     /// Where the audit log is written.
     pub state_directory: PathBuf,
@@ -96,6 +98,7 @@ impl App {
             tool_cache: ToolCache::default(),
             catalog: CatalogState::default(),
             services,
+            gateway: GatewayState::default(),
             audit: AuditBus::default(),
             state_directory,
             ls: Cached::default(),
@@ -2108,9 +2111,96 @@ async fn get_config(State(app): State<Arc<App>>) -> Json {
             "log_max_bytes": cfg.retention.log_max_bytes,
             "log_keep_files": cfg.retention.log_keep_files,
         },
+        "gateway_hooks": cfg.gateway_hooks.iter().map(|h| json!({
+            "name": h.name,
+            "enabled": h.enabled,
+            "kind": h.kind.as_str(),
+            "url": h.url,
+            "method": h.method,
+            "payload": h.payload.as_str(),
+            "has_token": h.token.is_some() || h.token_env.is_some(),
+            "token_env": h.token_env,
+            "header_names": h.headers.keys().collect::<Vec<_>>(),
+            "has_command": !h.command.is_empty(),
+            "timeout_seconds": h.timeout_seconds,
+        })).collect::<Vec<_>>(),
         "services_count": app.services.list_configs().len(),
         "tools_overrides_count": cfg.tools.len(),
     }))
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct GatewaySyncRequest {
+    /// Optional hook name to target a single hook (fires all enabled hooks when absent).
+    hook: Option<String>,
+}
+
+/// Inspect configured gateway sync hooks, delivery history, and live serving model endpoints.
+async fn get_gateway(State(app): State<Arc<App>>) -> Json {
+    let active = app.store.active_model_endpoints();
+    Json(app.gateway.snapshot(&app.config.gateway_hooks, &active))
+}
+
+/// Manually trigger all enabled `[[gateway_hook]]` targets (or one named hook via `{"hook": "..."}`).
+async fn sync_gateway(
+    State(app): State<Arc<App>>,
+    Extension(KeyName(key)): Extension<KeyName>,
+    bytes: axum::body::Bytes,
+) -> Result<Json, ApiError> {
+    let req: GatewaySyncRequest = body(&bytes)?;
+    let filter = req
+        .hook
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if let Some(target) = filter {
+        let exists = app
+            .config
+            .gateway_hooks
+            .iter()
+            .enumerate()
+            .any(|(idx, h)| {
+                let name = if h.name.trim().is_empty() {
+                    format!("hook-{}", idx + 1)
+                } else {
+                    h.name.trim().to_owned()
+                };
+                name == target
+            });
+        if !exists {
+            return Err(ApiError(
+                StatusCode::NOT_FOUND,
+                format!("unknown gateway hook '{target}'"),
+            ));
+        }
+    }
+    let active = app.store.active_model_endpoints();
+    let report = gateway::fire_hooks(
+        &app.gateway,
+        &app.config.gateway_hooks,
+        filter,
+        "manual_sync",
+        Vec::new(),
+        Vec::new(),
+        active,
+    )
+    .await;
+    let ok_count = report.results.iter().filter(|r| r.ok).count();
+    let fail_count = report.results.len().saturating_sub(ok_count);
+    app.record_audit(
+        "gateway",
+        json!({
+            "action": "manual_sync",
+            "requested_by": key,
+            "hook": filter,
+            "active_models": report.active_models,
+            "ok_count": ok_count,
+            "fail_count": fail_count,
+        }),
+    )
+    .await;
+    Ok(Json(json!(report)))
 }
 
 #[derive(Default, Deserialize)]
@@ -2843,6 +2933,8 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/api/cores/remove", post(remove_core))
         .route("/api/cores/gc", post(gc_cores))
         .route("/api/notify/test", post(test_notify))
+        .route("/api/gateway", get(get_gateway))
+        .route("/api/gateway/sync", post(sync_gateway))
         .route("/api/groups", get(groups))
         .route("/api/groups/build-command", post(build_group_command))
         .route("/api/groups/launch", post(launch_group))
@@ -5628,6 +5720,102 @@ RECIPE = Recipe(
 
         comfy_task.abort();
         embed_task.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn gateway_routes_report_status_fire_sync_and_redact_config() {
+        let received = Arc::new(Mutex::new(Vec::<Value>::new()));
+        let rec = received.clone();
+        let mock_gw = Router::new().route(
+            "/sync",
+            post(move |body: String| {
+                let rec = rec.clone();
+                async move {
+                    let val: Value = serde_json::from_str(&body).unwrap_or(json!(null));
+                    rec.lock().unwrap().push(val);
+                    StatusCode::OK
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let gw_task = tokio::spawn(async move {
+            let _ = axum::serve(listener, mock_gw).await;
+        });
+
+        let dir = std::env::temp_dir().join(format!("chaldea-api-gw-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut keys = Keys::open(&dir).unwrap();
+        let secret = keys.create("ops").unwrap();
+        let state_dir = dir.join("state");
+        std::fs::create_dir_all(&state_dir).unwrap();
+
+        let mut cfg = Config {
+            flare: PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fake-flare"),
+            ..Config::default()
+        };
+        let mut hdrs = std::collections::BTreeMap::new();
+        hdrs.insert("X-Secret".into(), "do-not-expose".into());
+        cfg.gateway_hooks = vec![crate::config::GatewayHookConfig {
+            name: "dsh-push".into(),
+            enabled: true,
+            kind: crate::config::GatewayHookKind::Webhook,
+            url: Some(format!("http://{addr}/sync")),
+            method: "POST".into(),
+            payload: crate::config::GatewayHookPayload::Chaldea,
+            token: Some("top-secret-bearer".into()),
+            headers: hdrs,
+            ..crate::config::GatewayHookConfig::default()
+        }];
+
+        let store = Arc::new(Store::new());
+        let flare = Flare::cli(cfg.flare.clone(), None, Vec::new());
+        let app = Arc::new(App::new(cfg, flare, store, keys, None, state_dir));
+        let router = router(app);
+
+        // 1. GET /api/config redacts webhook token and header values.
+        let (status, cfg_json) = get_json(&router, "/api/config", Some(&secret)).await;
+        assert_eq!(status, StatusCode::OK, "{cfg_json}");
+        let cfg_text = cfg_json.to_string();
+        assert!(!cfg_text.contains("top-secret-bearer"));
+        assert!(!cfg_text.contains("do-not-expose"));
+        assert_eq!(cfg_json["gateway_hooks"][0]["name"], "dsh-push");
+        assert_eq!(cfg_json["gateway_hooks"][0]["has_token"], true);
+        assert_eq!(cfg_json["gateway_hooks"][0]["header_names"], json!(["X-Secret"]));
+
+        // 2. GET /api/gateway before any sync.
+        let (status, gw_before) = get_json(&router, "/api/gateway", Some(&secret)).await;
+        assert_eq!(status, StatusCode::OK, "{gw_before}");
+        assert_eq!(gw_before["hooks"][0]["deliveries"], 0);
+
+        // 3. POST /api/gateway/sync with unknown hook returns 404.
+        let (status, _) =
+            post_json(&router, "/api/gateway/sync", &secret, r#"{"hook":"nope"}"#).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+
+        // 4. POST /api/gateway/sync fires configured hook and records audit.
+        let (status, sync_res) = post_json(&router, "/api/gateway/sync", &secret, "{}").await;
+        assert_eq!(status, StatusCode::OK, "{sync_res}");
+        assert_eq!(sync_res["event"], "manual_sync");
+        assert_eq!(sync_res["results"][0]["name"], "dsh-push");
+        assert_eq!(sync_res["results"][0]["ok"], true);
+        assert_eq!(received.lock().unwrap().len(), 1);
+        assert_eq!(received.lock().unwrap()[0]["event"], "manual_sync");
+
+        let (status, gw_after) = get_json(&router, "/api/gateway", Some(&secret)).await;
+        assert_eq!(status, StatusCode::OK, "{gw_after}");
+        assert_eq!(gw_after["hooks"][0]["deliveries"], 1);
+        assert_eq!(gw_after["hooks"][0]["last_ok"], true);
+
+        let (status, gw_audit) =
+            get_json(&router, "/api/audit?category=gateway", Some(&secret)).await;
+        assert_eq!(status, StatusCode::OK, "{gw_audit}");
+        assert_eq!(gw_audit["total"], 1);
+        assert_eq!(gw_audit["entries"][0]["action"], "manual_sync");
+
+        gw_task.abort();
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

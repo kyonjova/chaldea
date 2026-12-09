@@ -275,6 +275,9 @@ pub struct Config {
     pub topology: TopologyConfig,
     /// Disk rotation & retention caps for audit logs, benchmark reports, and `--detach` logs.
     pub retention: RetentionConfig,
+    /// Optional outbound webhooks or commands fired whenever serving models change (`[[gateway_hook]]`).
+    #[serde(rename = "gateway_hook")]
+    pub gateway_hooks: Vec<GatewayHookConfig>,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
@@ -643,6 +646,114 @@ impl Default for SshConfig {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, Deserialize, serde::Serialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum GatewayHookKind {
+    /// Outbound HTTP/HTTPS POST or PUT webhook (e.g. Bifrost refresh or external sync listener).
+    #[default]
+    Webhook,
+    /// Operator-configured local command receiving live model topology in `CHALDEA_*` env vars.
+    Command,
+}
+
+impl GatewayHookKind {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Webhook => "webhook",
+            Self::Command => "command",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, serde::Serialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum GatewayHookPayload {
+    /// Chaldea JSON topology payload (`event`, `at`, `added`, `removed`, `active`).
+    #[default]
+    Chaldea,
+    /// Empty body (for trigger-only refresh endpoints).
+    Empty,
+}
+
+impl GatewayHookPayload {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Chaldea => "chaldea",
+            Self::Empty => "empty",
+        }
+    }
+}
+
+/// One outbound gateway sync hook (`[[gateway_hook]]` in `uplink.toml`), fired whenever the
+/// cluster's serving model set changes or when triggered via `POST /api/gateway/sync`.
+#[derive(Clone, Deserialize, PartialEq, Eq)]
+#[serde(default, deny_unknown_fields)]
+pub struct GatewayHookConfig {
+    /// Unique operator label shown in `GET /api/gateway`, logs, and audit entries.
+    pub name: String,
+    /// Whether this hook is active [default: `true`].
+    pub enabled: bool,
+    /// Driver: `"webhook"` (default) or `"command"`.
+    pub kind: GatewayHookKind,
+    /// Target `http://` or `https://` URL when `kind = "webhook"`.
+    pub url: Option<String>,
+    /// HTTP method for webhooks (`"POST"` or `"PUT"`) [default: `"POST"`].
+    pub method: String,
+    /// Body format for webhooks: `"chaldea"` (JSON) or `"empty"` [default: `"chaldea"`].
+    pub payload: GatewayHookPayload,
+    /// Optional Bearer token sent in `Authorization: Bearer ...` (redacted in Debug & `/api/config`).
+    pub token: Option<String>,
+    /// Optional environment variable name holding a Bearer token (used when `token` is absent).
+    pub token_env: Option<String>,
+    /// Optional extra HTTP headers sent on webhook requests (values redacted in Debug & `/api/config`).
+    pub headers: BTreeMap<String, String>,
+    /// Command words executed when `kind = "command"`.
+    pub command: Vec<String>,
+    /// Seconds each hook delivery may take [default: `10`].
+    pub timeout_seconds: u64,
+}
+
+impl std::fmt::Debug for GatewayHookConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let redacted_headers: BTreeMap<&str, &str> = self
+            .headers
+            .keys()
+            .map(|k| (k.as_str(), "[REDACTED]"))
+            .collect();
+        f.debug_struct("GatewayHookConfig")
+            .field("name", &self.name)
+            .field("enabled", &self.enabled)
+            .field("kind", &self.kind)
+            .field("url", &self.url)
+            .field("method", &self.method)
+            .field("payload", &self.payload)
+            .field("token", &self.token.as_ref().map(|_| "[REDACTED]"))
+            .field("token_env", &self.token_env)
+            .field("headers", &redacted_headers)
+            .field("command", &self.command)
+            .field("timeout_seconds", &self.timeout_seconds)
+            .finish()
+    }
+}
+
+impl Default for GatewayHookConfig {
+    fn default() -> Self {
+        Self {
+            name: String::new(),
+            enabled: true,
+            kind: GatewayHookKind::Webhook,
+            url: None,
+            method: "POST".to_owned(),
+            payload: GatewayHookPayload::Chaldea,
+            token: None,
+            token_env: None,
+            headers: BTreeMap::new(),
+            command: Vec::new(),
+            timeout_seconds: 10,
+        }
+    }
+}
+
 impl Default for Config {
     fn default() -> Self {
         Self {
@@ -669,6 +780,7 @@ impl Default for Config {
             catalog: CatalogConfig::default(),
             topology: TopologyConfig::default(),
             retention: RetentionConfig::default(),
+            gateway_hooks: Vec::new(),
         }
     }
 }
@@ -770,5 +882,63 @@ mod tests {
             state_directory_for(Some(Path::new("/tmp/chaldea-dev"))),
             PathBuf::from("/tmp/chaldea-dev/state")
         );
+    }
+
+    #[test]
+    fn parses_gateway_hooks_and_redacts_secrets_in_debug() {
+        let dir = std::env::temp_dir().join(format!("chaldea-cfg-gw-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            dir.join("uplink.toml"),
+            r#"
+[[gateway_hook]]
+name = "dsh-sync"
+kind = "webhook"
+url = "http://198.51.100.20:7117/sync"
+method = "POST"
+payload = "chaldea"
+token = "super_secret_token"
+timeout_seconds = 5
+
+[gateway_hook.headers]
+X-Api-Key = "header_secret"
+
+[[gateway_hook]]
+name = "bifrost-refresh"
+kind = "webhook"
+url = "http://192.0.2.23:8080/api/llm-providers/refresh-models"
+payload = "empty"
+token_env = "BIFROST_ADMIN_TOKEN"
+
+[[gateway_hook]]
+name = "local-adapter"
+kind = "command"
+command = ["/usr/local/bin/sync-gateway"]
+enabled = false
+"#,
+        )
+        .unwrap();
+
+        let cfg = Config::load(&dir).unwrap();
+        assert_eq!(cfg.gateway_hooks.len(), 3);
+        assert_eq!(cfg.gateway_hooks[0].name, "dsh-sync");
+        assert_eq!(cfg.gateway_hooks[0].kind, GatewayHookKind::Webhook);
+        assert_eq!(cfg.gateway_hooks[0].payload, GatewayHookPayload::Chaldea);
+        assert_eq!(cfg.gateway_hooks[0].timeout_seconds, 5);
+        assert_eq!(cfg.gateway_hooks[1].payload, GatewayHookPayload::Empty);
+        assert_eq!(
+            cfg.gateway_hooks[1].token_env.as_deref(),
+            Some("BIFROST_ADMIN_TOKEN")
+        );
+        assert_eq!(cfg.gateway_hooks[2].kind, GatewayHookKind::Command);
+        assert!(!cfg.gateway_hooks[2].enabled);
+
+        let dbg = format!("{:?}", cfg.gateway_hooks[0]);
+        assert!(!dbg.contains("super_secret_token"));
+        assert!(!dbg.contains("header_secret"));
+        assert!(dbg.contains("[REDACTED]"));
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
