@@ -1,0 +1,118 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import {
+	checkAuthRateLimit,
+	isSetupRequired,
+	recordAuthAuditEvent,
+	recordAuthFailure,
+	recordAuthSuccess,
+	registerFirstAdmin,
+	resetAuthStateForTests,
+	verifyLogin
+} from './auth.ts';
+
+test('async scrypt registration, login, and live auth.json reload/deletion', async () => {
+	const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'aurora-auth-test-'));
+	const prevDataDir = process.env.AURORA_DATA_DIR;
+	const prevDisable = process.env.AURORA_DISABLE_AUTH;
+	const prevEmail = process.env.AURORA_ADMIN_EMAIL;
+	const prevPass = process.env.AURORA_ADMIN_PASSWORD;
+	try {
+		process.env.AURORA_DATA_DIR = dir;
+		delete process.env.AURORA_DISABLE_AUTH;
+		delete process.env.AURORA_ADMIN_EMAIL;
+		delete process.env.AURORA_ADMIN_PASSWORD;
+		resetAuthStateForTests();
+
+		assert.equal(await isSetupRequired(), true);
+
+		const reg = await registerFirstAdmin('ops@chaldea.local', 'correct-horse-battery');
+		assert.deepEqual(reg, { ok: true, email: 'ops@chaldea.local' });
+		assert.equal(await isSetupRequired(), false);
+
+		const okLogin = await verifyLogin('ops@chaldea.local', 'correct-horse-battery');
+		assert.deepEqual(okLogin, { ok: true, email: 'ops@chaldea.local' });
+
+		const badLogin = await verifyLogin('ops@chaldea.local', 'wrong-password');
+		assert.equal(badLogin.ok, false);
+
+		// Deleting auth.json on disk immediately triggers setupRequired without restart (CR-2).
+		fs.unlinkSync(path.join(dir, 'auth.json'));
+		assert.equal(await isSetupRequired(), true);
+
+		// Re-registering with a rotated password works immediately.
+		const reg2 = await registerFirstAdmin('ops2@chaldea.local', 'rotated-password-99');
+		assert.deepEqual(reg2, { ok: true, email: 'ops2@chaldea.local' });
+		const okLogin2 = await verifyLogin('ops2@chaldea.local', 'rotated-password-99');
+		assert.deepEqual(okLogin2, { ok: true, email: 'ops2@chaldea.local' });
+	} finally {
+		resetAuthStateForTests();
+		if (prevDataDir === undefined) delete process.env.AURORA_DATA_DIR;
+		else process.env.AURORA_DATA_DIR = prevDataDir;
+		if (prevDisable === undefined) delete process.env.AURORA_DISABLE_AUTH;
+		else process.env.AURORA_DISABLE_AUTH = prevDisable;
+		if (prevEmail === undefined) delete process.env.AURORA_ADMIN_EMAIL;
+		else process.env.AURORA_ADMIN_EMAIL = prevEmail;
+		if (prevPass === undefined) delete process.env.AURORA_ADMIN_PASSWORD;
+		else process.env.AURORA_ADMIN_PASSWORD = prevPass;
+		fs.rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+test('per-IP lockout, global rate cap, and failed-auth audit persistence', async () => {
+	const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'aurora-ratelimit-test-'));
+	const prevDataDir = process.env.AURORA_DATA_DIR;
+	try {
+		process.env.AURORA_DATA_DIR = dir;
+		resetAuthStateForTests();
+
+		const baseNow = 1_800_000_000_000;
+		const ip = '192.0.2.99';
+		for (let i = 0; i < 5; i++) {
+			assert.equal(checkAuthRateLimit(ip, baseNow + i * 100).allowed, true);
+			recordAuthFailure(ip, baseNow + i * 100);
+		}
+		// 6th attempt from same IP is locked out for 60s.
+		const blocked = checkAuthRateLimit(ip, baseNow + 1000);
+		assert.equal(blocked.allowed, false);
+		assert.equal(blocked.reason, 'ip_locked_out');
+		assert.ok((blocked.retryAfterSeconds ?? 0) >= 59);
+
+		// Success clears consecutive failure lockout.
+		recordAuthSuccess(ip);
+		assert.equal(checkAuthRateLimit(ip, baseNow + 1000).allowed, true);
+
+		// Global ceiling stops rotating-IP floods.
+		resetAuthStateForTests();
+		for (let i = 0; i < 30; i++) {
+			assert.equal(checkAuthRateLimit(`192.0.2.${i}`, baseNow + i * 10).allowed, true);
+		}
+		const globalBlocked = checkAuthRateLimit('192.0.2.250', baseNow + 500);
+		assert.equal(globalBlocked.allowed, false);
+		assert.equal(globalBlocked.reason, 'global_rate_limit');
+
+		// Audit event writes 0600 JSONL record.
+		await recordAuthAuditEvent({
+			event: 'login_failed',
+			ip: '192.0.2.99',
+			email: 'ops@chaldea.local',
+			reason: 'Invalid email or password'
+		});
+		const auditPath = path.join(dir, 'auth-audit.jsonl');
+		const mode = fs.statSync(auditPath).mode & 0o777;
+		assert.equal(mode, 0o600);
+		const lines = fs.readFileSync(auditPath, 'utf8').trim().split('\n');
+		assert.equal(lines.length, 1);
+		const parsed = JSON.parse(lines[0]) as { event: string; ip: string };
+		assert.equal(parsed.event, 'login_failed');
+		assert.equal(parsed.ip, '192.0.2.99');
+	} finally {
+		resetAuthStateForTests();
+		if (prevDataDir === undefined) delete process.env.AURORA_DATA_DIR;
+		else process.env.AURORA_DATA_DIR = prevDataDir;
+		fs.rmSync(dir, { recursive: true, force: true });
+	}
+});

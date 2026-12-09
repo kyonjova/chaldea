@@ -1,10 +1,22 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+import fsp from 'node:fs/promises';
 import path from 'node:path';
 import type { Cookies, RequestEvent } from '@sveltejs/kit';
 
 export const SESSION_COOKIE = 'chaldea_aurora_session';
 const SESSION_TTL_MS = 30 * 24 * 60 * 60 * 1000; // 30 days
+const SCRYPT_OPTIONS: crypto.ScryptOptions = { N: 16384, r: 8, p: 1 };
+
+// Per-IP & global auth rate-limiting limits (CR-2)
+const IP_WINDOW_MS = 5 * 60 * 1000; // 5 minutes
+const IP_MAX_ATTEMPTS = 10;
+const LOCKOUT_THRESHOLD = 5;
+const BASE_LOCKOUT_MS = 60 * 1000; // 1 min, doubles per consecutive failure up to 16 min
+const MAX_LOCKOUT_EXP = 4;
+const GLOBAL_WINDOW_MS = 60 * 1000; // 1 minute
+const GLOBAL_MAX_ATTEMPTS = 30;
+const MAX_TRACKED_IPS = 2048;
 
 interface StoredAuth {
 	version: 1;
@@ -18,6 +30,22 @@ export interface SessionPayload {
 	email: string;
 	exp: number;
 }
+
+export interface RateLimitDecision {
+	allowed: boolean;
+	retryAfterSeconds?: number;
+	reason?: string;
+}
+
+interface IpBucket {
+	attempts: number[];
+	consecutiveFailures: number;
+	lockedUntil: number;
+	lastSeen: number;
+}
+
+const ipBuckets = new Map<string, IpBucket>();
+let globalAttempts: number[] = [];
 
 export function isAuthDisabled(): boolean {
 	const v = (process.env.AURORA_DISABLE_AUTH ?? '').trim().toLowerCase();
@@ -37,75 +65,244 @@ function authFilePath(): string {
 	return path.join(dataDir(), 'auth.json');
 }
 
-function hashPassword(password: string): string {
+function authAuditFilePath(): string {
+	return path.join(dataDir(), 'auth-audit.jsonl');
+}
+
+function scryptAsync(password: string, salt: string, keylen: number): Promise<Buffer> {
+	return new Promise((resolve, reject) => {
+		crypto.scrypt(password, salt, keylen, SCRYPT_OPTIONS, (err, derived) => {
+			if (err) reject(err);
+			else resolve(derived);
+		});
+	});
+}
+
+async function hashPassword(password: string): Promise<string> {
 	const salt = crypto.randomBytes(16).toString('hex');
-	const derived = crypto.scryptSync(password, salt, 64, { N: 16384, r: 8, p: 1 });
+	const derived = await scryptAsync(password, salt, 64);
 	return `scrypt$${salt}$${derived.toString('hex')}`;
 }
 
-function verifyPassword(password: string, encoded: string): boolean {
+async function verifyPassword(password: string, encoded: string): Promise<boolean> {
 	const parts = encoded.split('$');
 	if (parts.length !== 3 || parts[0] !== 'scrypt') return false;
 	const [, salt, expectedHex] = parts;
 	const expected = Buffer.from(expectedHex, 'hex');
-	const actual = crypto.scryptSync(password, salt, expected.length, { N: 16384, r: 8, p: 1 });
+	if (expected.length === 0) return false;
+	const actual = await scryptAsync(password, salt, expected.length);
 	if (actual.length !== expected.length) return false;
 	return crypto.timingSafeEqual(actual, expected);
 }
 
-let cachedAuth: StoredAuth | null | undefined = undefined;
+// Stat-stamped credential cache: automatically detects external edits, rotations, or deletion
+// of `auth.json` and changes to `AURORA_ADMIN_*` env vars without restarting Aurora.
+let cachedSource: 'none' | 'file' | 'env' = 'none';
+let cachedFileStamp = '';
+let cachedEnvHash = '';
+let cachedAuth: StoredAuth | null = null;
 
-function readAuthFile(): StoredAuth | null {
-	if (cachedAuth !== undefined) return cachedAuth;
+function envBootstrapHash(email: string, password: string, secret: string): string {
+	return crypto
+		.createHash('sha256')
+		.update(`${email}\0${password}\0${secret}`)
+		.digest('hex');
+}
 
-	// Optional env bootstrap for non-interactive Docker deployments
-	const envEmail = process.env.AURORA_ADMIN_EMAIL?.trim().toLowerCase();
-	const envPassword = process.env.AURORA_ADMIN_PASSWORD;
-	const envSecret = process.env.AURORA_SESSION_SECRET?.trim();
-
+async function readAuthFile(): Promise<StoredAuth | null> {
 	const file = authFilePath();
-	if (fs.existsSync(file)) {
-		try {
-			const raw = fs.readFileSync(file, 'utf8');
-			const parsed = JSON.parse(raw) as StoredAuth;
-			if (parsed?.email && parsed?.passwordHash && parsed?.sessionSecret) {
-				cachedAuth = parsed;
-				return parsed;
-			}
-		} catch {
-			// Fall through to null so corrupt file doesn't crash boot
+	try {
+		const stat = await fsp.stat(file);
+		const stamp = `${stat.mtimeMs}:${stat.ino}:${stat.size}`;
+		if (cachedSource === 'file' && cachedFileStamp === stamp && cachedAuth) {
+			return cachedAuth;
 		}
+		const raw = await fsp.readFile(file, 'utf8');
+		const parsed = JSON.parse(raw) as StoredAuth;
+		if (parsed?.email && parsed?.passwordHash && parsed?.sessionSecret) {
+			cachedSource = 'file';
+			cachedFileStamp = stamp;
+			cachedEnvHash = '';
+			cachedAuth = parsed;
+			return parsed;
+		}
+	} catch {
+		// File absent or unreadable; fall through to optional env bootstrap or null
 	}
 
+	// Optional env bootstrap for non-interactive Docker deployments
+	const envEmail = process.env.AURORA_ADMIN_EMAIL?.trim().toLowerCase() ?? '';
+	const envPassword = process.env.AURORA_ADMIN_PASSWORD ?? '';
+	const envSecret = process.env.AURORA_SESSION_SECRET?.trim() ?? '';
+
 	if (envEmail && envPassword && envPassword.length >= 8) {
+		const digest = envBootstrapHash(envEmail, envPassword, envSecret);
+		if (cachedSource === 'env' && cachedEnvHash === digest && cachedAuth) {
+			return cachedAuth;
+		}
 		const bootstrapped: StoredAuth = {
 			version: 1,
 			email: envEmail,
-			passwordHash: hashPassword(envPassword),
+			passwordHash: await hashPassword(envPassword),
 			sessionSecret:
-				envSecret && envSecret.length >= 32
-					? envSecret
-					: crypto.randomBytes(32).toString('hex'),
+				envSecret.length >= 32 ? envSecret : crypto.randomBytes(32).toString('hex'),
 			createdAt: new Date().toISOString()
 		};
+		cachedSource = 'env';
+		cachedFileStamp = '';
+		cachedEnvHash = digest;
 		cachedAuth = bootstrapped;
 		return bootstrapped;
 	}
 
+	cachedSource = 'none';
+	cachedFileStamp = '';
+	cachedEnvHash = '';
 	cachedAuth = null;
 	return null;
 }
 
-export function isSetupRequired(): boolean {
-	if (isAuthDisabled()) return false;
-	return readAuthFile() === null;
+export function getClientIp(event: RequestEvent): string {
+	try {
+		const addr = event.getClientAddress();
+		if (addr) return addr;
+	} catch {
+		// Adapter may not expose getClientAddress in tests
+	}
+	const xff = event.request.headers.get('x-forwarded-for')?.split(',')[0]?.trim();
+	return xff || 'unknown';
 }
 
-export function registerFirstAdmin(email: string, password: string): { ok: true; email: string } | { ok: false; error: string } {
+function pruneBuckets(now: number): void {
+	if (ipBuckets.size <= MAX_TRACKED_IPS) return;
+	for (const [ip, b] of ipBuckets.entries()) {
+		if (b.lockedUntil <= now && now - b.lastSeen > IP_WINDOW_MS) {
+			ipBuckets.delete(ip);
+		}
+	}
+	while (ipBuckets.size > MAX_TRACKED_IPS) {
+		const oldestKey = ipBuckets.keys().next().value;
+		if (!oldestKey) break;
+		ipBuckets.delete(oldestKey);
+	}
+}
+
+export function checkAuthRateLimit(ip: string, now = Date.now()): RateLimitDecision {
+	pruneBuckets(now);
+
+	// 1. Global attempt ceiling across all sources
+	globalAttempts = globalAttempts.filter((t) => now - t < GLOBAL_WINDOW_MS);
+	if (globalAttempts.length >= GLOBAL_MAX_ATTEMPTS) {
+		const oldest = globalAttempts[0] ?? now;
+		const retryAfterSeconds = Math.max(1, Math.ceil((oldest + GLOBAL_WINDOW_MS - now) / 1000));
+		return {
+			allowed: false,
+			retryAfterSeconds,
+			reason: 'global_rate_limit'
+		};
+	}
+
+	// 2. Per-IP lockout & sliding window
+	let bucket = ipBuckets.get(ip);
+	if (!bucket) {
+		bucket = { attempts: [], consecutiveFailures: 0, lockedUntil: 0, lastSeen: now };
+		ipBuckets.set(ip, bucket);
+	}
+	bucket.lastSeen = now;
+	if (bucket.lockedUntil > now) {
+		return {
+			allowed: false,
+			retryAfterSeconds: Math.max(1, Math.ceil((bucket.lockedUntil - now) / 1000)),
+			reason: 'ip_locked_out'
+		};
+	}
+	bucket.attempts = bucket.attempts.filter((t) => now - t < IP_WINDOW_MS);
+	if (bucket.attempts.length >= IP_MAX_ATTEMPTS) {
+		const oldest = bucket.attempts[0] ?? now;
+		return {
+			allowed: false,
+			retryAfterSeconds: Math.max(1, Math.ceil((oldest + IP_WINDOW_MS - now) / 1000)),
+			reason: 'ip_rate_limit'
+		};
+	}
+
+	bucket.attempts.push(now);
+	globalAttempts.push(now);
+	return { allowed: true };
+}
+
+export function recordAuthFailure(ip: string, now = Date.now()): void {
+	const bucket = ipBuckets.get(ip) ?? {
+		attempts: [],
+		consecutiveFailures: 0,
+		lockedUntil: 0,
+		lastSeen: now
+	};
+	bucket.consecutiveFailures += 1;
+	bucket.lastSeen = now;
+	if (bucket.consecutiveFailures >= LOCKOUT_THRESHOLD) {
+		const exp = Math.min(bucket.consecutiveFailures - LOCKOUT_THRESHOLD, MAX_LOCKOUT_EXP);
+		bucket.lockedUntil = now + BASE_LOCKOUT_MS * 2 ** exp;
+	}
+	ipBuckets.set(ip, bucket);
+}
+
+export function recordAuthSuccess(ip: string): void {
+	const bucket = ipBuckets.get(ip);
+	if (bucket) {
+		bucket.consecutiveFailures = 0;
+		bucket.lockedUntil = 0;
+	}
+}
+
+export function resetAuthStateForTests(): void {
+	ipBuckets.clear();
+	globalAttempts = [];
+	cachedSource = 'none';
+	cachedFileStamp = '';
+	cachedEnvHash = '';
+	cachedAuth = null;
+}
+
+export async function recordAuthAuditEvent(entry: {
+	event: 'login_failed' | 'login_rate_limited' | 'setup_failed' | 'setup_rate_limited';
+	ip: string;
+	email?: string;
+	reason: string;
+}): Promise<void> {
+	const record = {
+		at: Date.now(),
+		category: 'auth',
+		event: entry.event,
+		ip: entry.ip,
+		email: entry.email ? entry.email.trim().toLowerCase() : undefined,
+		reason: entry.reason
+	};
+	const line = JSON.stringify(record);
+	console.warn(`[aurora-auth] ${line}`);
+	try {
+		const dir = dataDir();
+		await fsp.mkdir(dir, { recursive: true, mode: 0o700 });
+		const target = authAuditFilePath();
+		await fsp.appendFile(target, `${line}\n`, { mode: 0o600 });
+	} catch {
+		// Best-effort audit persistence; warning already logged to stderr
+	}
+}
+
+export async function isSetupRequired(): Promise<boolean> {
+	if (isAuthDisabled()) return false;
+	return (await readAuthFile()) === null;
+}
+
+export async function registerFirstAdmin(
+	email: string,
+	password: string
+): Promise<{ ok: true; email: string } | { ok: false; error: string }> {
 	if (isAuthDisabled()) {
 		return { ok: false, error: 'Authentication is disabled via AURORA_DISABLE_AUTH' };
 	}
-	if (readAuthFile() !== null) {
+	if ((await readAuthFile()) !== null) {
 		return { ok: false, error: 'Admin account is already registered' };
 	}
 
@@ -121,12 +318,12 @@ export function registerFirstAdmin(email: string, password: string): { ok: true;
 	}
 
 	const dir = dataDir();
-	fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+	await fsp.mkdir(dir, { recursive: true, mode: 0o700 });
 
 	const stored: StoredAuth = {
 		version: 1,
 		email: cleanEmail,
-		passwordHash: hashPassword(password),
+		passwordHash: await hashPassword(password),
 		sessionSecret:
 			process.env.AURORA_SESSION_SECRET?.trim() || crypto.randomBytes(32).toString('hex'),
 		createdAt: new Date().toISOString()
@@ -134,22 +331,34 @@ export function registerFirstAdmin(email: string, password: string): { ok: true;
 
 	const target = authFilePath();
 	const tmp = `${target}.${process.pid}.${crypto.randomBytes(4).toString('hex')}.tmp`;
-	fs.writeFileSync(tmp, JSON.stringify(stored, null, 2) + '\n', { mode: 0o600 });
-	fs.chmodSync(tmp, 0o600);
-	fs.renameSync(tmp, target);
+	await fsp.writeFile(tmp, JSON.stringify(stored, null, 2) + '\n', { mode: 0o600 });
+	await fsp.chmod(tmp, 0o600);
+	await fsp.rename(tmp, target);
 
-	cachedAuth = stored;
+	try {
+		const stat = fs.statSync(target);
+		cachedSource = 'file';
+		cachedFileStamp = `${stat.mtimeMs}:${stat.ino}:${stat.size}`;
+		cachedEnvHash = '';
+		cachedAuth = stored;
+	} catch {
+		cachedSource = 'none';
+		cachedAuth = null;
+	}
 	return { ok: true, email: cleanEmail };
 }
 
-export function verifyLogin(email: string, password: string): { ok: true; email: string } | { ok: false; error: string } {
-	const auth = readAuthFile();
+export async function verifyLogin(
+	email: string,
+	password: string
+): Promise<{ ok: true; email: string } | { ok: false; error: string }> {
+	const auth = await readAuthFile();
 	if (!auth) {
 		return { ok: false, error: 'Admin account has not been set up yet' };
 	}
 	const cleanEmail = email.trim().toLowerCase();
 	const emailMatches = cleanEmail === auth.email;
-	const pwMatches = verifyPassword(password, auth.passwordHash);
+	const pwMatches = await verifyPassword(password, auth.passwordHash);
 	if (!emailMatches || !pwMatches) {
 		return { ok: false, error: 'Invalid email or password' };
 	}
@@ -188,8 +397,8 @@ export function isRequestHttps(event: RequestEvent): boolean {
 	return event.url.protocol === 'https:';
 }
 
-export function setSessionCookie(event: RequestEvent, email: string): void {
-	const auth = readAuthFile();
+export async function setSessionCookie(event: RequestEvent, email: string): Promise<void> {
+	const auth = await readAuthFile();
 	if (!auth) return;
 	const token = signToken({ email, exp: Date.now() + SESSION_TTL_MS }, auth.sessionSecret);
 	event.cookies.set(SESSION_COOKIE, token, {
@@ -205,11 +414,11 @@ export function clearSessionCookie(cookies: Cookies): void {
 	cookies.delete(SESSION_COOKIE, { path: '/' });
 }
 
-export function readSessionUser(cookies: Cookies): { email: string } | null {
+export async function readSessionUser(cookies: Cookies): Promise<{ email: string } | null> {
 	if (isAuthDisabled()) {
 		return { email: 'operator@local' };
 	}
-	const auth = readAuthFile();
+	const auth = await readAuthFile();
 	if (!auth) return null;
 	const raw = cookies.get(SESSION_COOKIE);
 	if (!raw) return null;
