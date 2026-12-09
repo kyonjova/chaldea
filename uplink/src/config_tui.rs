@@ -2,8 +2,8 @@
 //!
 //! Mutates the existing `uplink.toml` as a `toml::Table` so unrelated sections (`[tls]`,
 //! `[comfy]`, `[[service]]`, `[[catalog.recipes]]`, `[[catalog.cores]]`, `[retention]`,
-//! `[maintenance]`) are preserved intact, then validates against the strict `Config` schema
-//! before writing atomically.
+//! `[maintenance]`) and any forward-compatible unknown fields are preserved intact, then
+//! validates against `Config::parse_str` before writing atomically.
 
 use std::fs;
 use std::io::{self, IsTerminal, Write};
@@ -50,11 +50,15 @@ impl ConfigDoc {
         Ok(doc)
     }
 
-    fn effective_config(&self) -> Result<Config, Failure> {
+    fn effective_report(&self) -> Result<crate::config::ConfigLoadReport, Failure> {
         let rendered = toml::to_string_pretty(&self.table)
             .map_err(|e| format!("cannot serialize config: {e}"))?;
-        toml::from_str::<Config>(&rendered)
+        Config::parse_str(&rendered)
             .map_err(|e| format!("invalid uplink.toml after edit: {e}").into())
+    }
+
+    fn effective_config(&self) -> Result<Config, Failure> {
+        Ok(self.effective_report()?.config)
     }
 
     fn save(&mut self) -> Result<(), Failure> {
@@ -74,7 +78,16 @@ impl ConfigDoc {
             || cfg.gateway_hooks.iter().any(|h| {
                 h.token.as_deref().is_some_and(|t| !t.trim().is_empty()) || !h.headers.is_empty()
             });
-        let mode = if has_secret { 0o600 } else { 0o644 };
+        // Never loosen an existing 0600 config back to 0644 (e.g. if an unknown future section
+        // holds credentials that this binary does not recognize).
+        let existing_private = fs::metadata(&self.path)
+            .ok()
+            .is_some_and(|m| (m.permissions().mode() & 0o077) == 0);
+        let mode = if has_secret || existing_private {
+            0o600
+        } else {
+            0o644
+        };
 
         let tmp = self
             .path
@@ -324,7 +337,11 @@ pub fn run_path(config_dir: &Path) -> Result<(), Failure> {
 
 pub fn run_show(config_dir: &Path) -> Result<(), Failure> {
     let doc = ConfigDoc::load(config_dir)?;
-    let cfg = doc.effective_config()?;
+    let report = doc.effective_report()?;
+    let cfg = report.config;
+    for warn in &report.warnings {
+        eprintln!("Warning: {warn}");
+    }
     let exists_tag = if doc.path.exists() {
         ""
     } else {
@@ -333,6 +350,10 @@ pub fn run_show(config_dir: &Path) -> Result<(), Failure> {
     println!("Config file: {}{exists_tag}\n", doc.path.display());
 
     println!("[general]");
+    println!(
+        "  schema_version             = {}",
+        cfg.effective_schema_version()
+    );
     println!(
         "  cluster                    = {}",
         opt_display(cfg.cluster.as_deref(), "(Orbit default)")
@@ -489,9 +510,13 @@ pub fn run_show(config_dir: &Path) -> Result<(), Failure> {
 
 pub fn run_set(config_dir: &Path, key: &str, value: &str) -> Result<(), Failure> {
     let mut doc = ConfigDoc::load(config_dir)?;
+    let pre_warnings = doc.effective_report()?.warnings;
     set_config_key(&mut doc.table, key, value)?;
     doc.dirty = true;
     doc.save()?;
+    for warn in &pre_warnings {
+        eprintln!("Warning: {warn}");
+    }
     let shown = if key == "notify.token" && !is_clear_sentinel(value) {
         "[REDACTED]"
     } else if is_clear_sentinel(value) {
@@ -1496,6 +1521,27 @@ token = "gw-secret"
         assert_eq!(
             mode2, 0o600,
             "uplink.toml with [[gateway_hook]].token must stay 0600"
+        );
+
+        // Editing a forward-compatible config preserves unknown future sections and existing 0600.
+        let future_path = dir.join("uplink.toml");
+        fs::write(
+            &future_path,
+            "schema_version = 2\nlisten = \"127.0.0.1:7575\"\n\n[quiet_hours]\nenabled = true\nstart = \"02:00\"\n",
+        )
+        .unwrap();
+        fs::set_permissions(&future_path, fs::Permissions::from_mode(0o600)).unwrap();
+        let mut doc3 = ConfigDoc::load(&dir).unwrap();
+        set_config_key(&mut doc3.table, "listen", "0.0.0.0:7575").unwrap();
+        doc3.save().unwrap();
+        let saved_text = fs::read_to_string(&future_path).unwrap();
+        assert!(saved_text.contains("schema_version = 2"));
+        assert!(saved_text.contains("[quiet_hours]"));
+        assert!(saved_text.contains("start = \"02:00\""));
+        assert_eq!(
+            fs::metadata(&future_path).unwrap().permissions().mode() & 0o777,
+            0o600,
+            "existing 0600 permissions must never be loosened on save"
         );
 
         let _ = fs::remove_dir_all(&dir);

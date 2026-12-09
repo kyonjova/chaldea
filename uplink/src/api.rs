@@ -74,6 +74,7 @@ pub struct App {
     pub openai: OpenAiRouterState,
     pub audit: AuditBus,
     pub self_metrics: Arc<SelfMetrics>,
+    pub config_warnings: Vec<String>,
     /// Where the audit log is written.
     pub state_directory: PathBuf,
     ls: Cached<Ls>,
@@ -113,6 +114,7 @@ impl App {
             openai: OpenAiRouterState::default(),
             audit: AuditBus::default(),
             self_metrics: Arc::new(SelfMetrics::default()),
+            config_warnings: Vec::new(),
             state_directory,
             ls: Cached::default(),
             status: Cached::default(),
@@ -122,6 +124,11 @@ impl App {
 
     pub fn with_self_metrics(mut self, self_metrics: Arc<SelfMetrics>) -> Self {
         self.self_metrics = self_metrics;
+        self
+    }
+
+    pub fn with_config_warnings(mut self, config_warnings: Vec<String>) -> Self {
+        self.config_warnings = config_warnings;
         self
     }
 
@@ -2470,6 +2477,8 @@ async fn get_doctor(
 async fn get_config(State(app): State<Arc<App>>) -> Json {
     let cfg = &app.config;
     Json(json!({
+        "schema_version": cfg.effective_schema_version(),
+        "warnings": app.config_warnings,
         "listen": cfg.listen,
         "cluster": cfg.cluster,
         "orbit_backend": cfg.orbit_backend.as_str(),

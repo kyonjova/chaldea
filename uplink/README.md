@@ -31,7 +31,7 @@ chaldea uplink --detach
 | `chaldea doctor [--json] [--fix]` | Checks config, API key/TLS permissions, `flare`, `orbit.toml`, peer SSH reachability, ConnectX-7 RDMA links, models storage, tools, services, and helper script parity (`--fix` / `--sync-helpers` updates `chaldea-drop-caches`, `chaldea-spark-update`, `comfy`, and sudoers locally + across peers) |
 | `chaldea update [--repo DIR] [--force] [--no-restart] [--allow-dirty]` | Auto-detects the `chaldea` git checkout, runs `git pull --ff-only`, builds the release binary, atomically installs it, restarts `chaldea-uplink.service` if active, and prints `chaldea --version` + `uplink status` |
 | `chaldea uninstall [--purge-config] [--yes]` | Stops Uplink, disables/removes the systemd user unit and runtime state (and optionally purges `<config-dir>`) |
-| `chaldea uplink [--listen ADDR] [--flare PATH] [--cluster NAME] [--log-format text\|json] [--log-level FILTER]` | Serves in the foreground until Ctrl-C with structured `tracing` logs on `stderr` (also respects `CHALDEA_LOG_FORMAT` and `RUST_LOG`) |
+| `chaldea uplink [--listen ADDR] [--flare PATH] [--cluster NAME] [--log-format text\|json] [--log-level FILTER] [--strict-config]` | Serves in the foreground until Ctrl-C with structured `tracing` logs on `stderr` (also respects `CHALDEA_LOG_FORMAT` and `RUST_LOG`; `--strict-config` rejects unknown `uplink.toml` keys instead of warning) |
 | `chaldea uplink --detach ...` | Serves in the background; structured output goes to `~/.local/state/chaldea/uplink.log` |
 | `chaldea uplink stop` | Stops the running server |
 | `chaldea uplink status` | Shows running PID and probes local `/api/health` (exit 3 when stopped) |
@@ -212,7 +212,7 @@ milliseconds, sizes are bytes.
 | `POST /api/switch` | Body `{"to": "NAME"}`, optionally `"drain": true` / `"drain_timeout_seconds"` or `"force": true`: stops the groups holding NAME's nodes, then starts it |
 | `GET /api/audit?limit=100&category=...&event=...` | Recent operator actions from `audit.jsonl`, newest first (up to 500 entries), filterable by `category` (`control`, `maintenance`, `downloads`, `benchmarks`, `cores`, `services`, `notify`) and `event` |
 | `GET /api/audit/stream?category=...` | Server-sent `entry` events streaming operator actions in real time |
-| `GET /api/config` | Active Uplink configuration with all secrets redacted (`notify.token` -> `has_token`, TLS private key omitted) |
+| `GET /api/config` | Active Uplink configuration with `schema_version`, forward-compatibility `warnings`, and all secrets redacted (`notify.token` -> `has_token`, TLS private key omitted) |
 | `GET /api/doctor?ssh=1` | Preflight diagnostic report over HTTP (same checks as `chaldea doctor`) |
 | `POST /api/notify/test` | Sends a test `ntfy` alert using `[notify]` (`404` when unconfigured; audited under `notify`) |
 | `GET /api/operation` | The operation in progress or the last one, with its phase, result and log |

@@ -9,6 +9,8 @@ use serde::Deserialize;
 use crate::Failure;
 
 pub const DEFAULT_LISTEN: &str = "127.0.0.1:7575";
+/// Current `uplink.toml` configuration schema version (CR-23).
+pub const CURRENT_SCHEMA_VERSION: u32 = 1;
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
@@ -60,7 +62,7 @@ impl TopologyKind {
 }
 
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq)]
-#[serde(default, deny_unknown_fields)]
+#[serde(default)]
 pub struct TopologyConfig {
     /// Physical CX-7 interconnect layout (`switched`, `ring`, or `chain`).
     pub kind: TopologyKind,
@@ -120,7 +122,7 @@ impl ServiceDriver {
 
 /// One managed auxiliary GPU service (`[[service]]` in `uplink.toml`, or registered dynamically).
 #[derive(Clone, Debug, Deserialize, serde::Serialize, PartialEq, Eq)]
-#[serde(default, deny_unknown_fields)]
+#[serde(default)]
 pub struct ServiceConfig {
     /// Unique identifier (e.g. `"comfy-0"`, `"nemotron-embed"`, `"speaches-2"`).
     pub id: String,
@@ -190,7 +192,7 @@ impl Default for ServiceConfig {
 
 /// Disk retention policy for `audit.jsonl`, `benchmarks/*.json`, and `--detach` `uplink.log`.
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
-#[serde(default, deny_unknown_fields)]
+#[serde(default)]
 pub struct RetentionConfig {
     /// Rotate `audit.jsonl` once it reaches this many bytes [default: 5 MiB].
     pub audit_max_bytes: u64,
@@ -223,8 +225,11 @@ impl Default for RetentionConfig {
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
-#[serde(default, deny_unknown_fields)]
+#[serde(default)]
 pub struct Config {
+    /// Optional schema version marker (`1` = current). Omitted defaults to `1`.
+    /// Higher versions emit a forward-compatibility warning and ignore unknown keys.
+    pub schema_version: Option<u32>,
     /// The `flare` executable: a path, or a name found on `PATH`.
     pub flare: PathBuf,
     /// The Orbit cluster to show; absent leaves the choice to `flare orbit`.
@@ -284,7 +289,6 @@ pub struct Config {
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
-#[serde(deny_unknown_fields)]
 pub struct RecipeSourceConfig {
     /// Short label for badges (e.g. `"main"`, `"jmni"`, `"my-fork"`).
     pub name: String,
@@ -304,7 +308,6 @@ fn default_branch() -> String {
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
-#[serde(deny_unknown_fields)]
 pub struct CoreSourceConfig {
     /// Short label for badges (e.g. `"local-inference-lab"`, `"jmni-labs"`).
     pub name: String,
@@ -317,7 +320,7 @@ pub struct CoreSourceConfig {
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
-#[serde(default, deny_unknown_fields)]
+#[serde(default)]
 pub struct CatalogConfig {
     /// Destination directory for source checkpoints (`hf download --local-dir <models_dir>/<name>`).
     pub models_dir: PathBuf,
@@ -426,7 +429,6 @@ impl ToolCheckKind {
 /// One companion tool entry in `[[tools]]`. Setting `enabled = false` hides a built-in default;
 /// reusing a built-in `name` overrides only the fields specified; a new `name` appends a tool.
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
-#[serde(deny_unknown_fields)]
 pub struct ToolEntry {
     pub name: String,
     #[serde(default)]
@@ -452,7 +454,7 @@ pub struct ToolEntry {
 
 /// Fleet OS & firmware update settings (`apt` + `fwupdmgr` + gated `reboot`).
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
-#[serde(default, deny_unknown_fields)]
+#[serde(default)]
 pub struct MaintenanceConfig {
     /// Non-reboot upgrade command executed on each node (locally on controller, over SSH on peers).
     pub upgrade_cmd: Vec<String>,
@@ -486,7 +488,6 @@ impl Default for MaintenanceConfig {
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
-#[serde(deny_unknown_fields)]
 pub struct TlsConfig {
     /// Path to PEM certificate (or fullchain) file.
     pub cert: PathBuf,
@@ -495,7 +496,7 @@ pub struct TlsConfig {
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
-#[serde(default, deny_unknown_fields)]
+#[serde(default)]
 pub struct ComfyConfig {
     /// Local ComfyUI HTTP base URL (e.g. `http://127.0.0.1:7676`).
     pub url: String,
@@ -534,7 +535,7 @@ impl Default for ComfyConfig {
 }
 
 #[derive(Clone, Deserialize, PartialEq, Eq)]
-#[serde(default, deny_unknown_fields)]
+#[serde(default)]
 pub struct NotifyConfig {
     /// Target ntfy topic URL (e.g. `http://192.0.2.10:8080/chaldea` or `https://ntfy.sh/topic`).
     /// Absent disables notifications.
@@ -602,7 +603,7 @@ impl Default for NotifyConfig {
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
-#[serde(default, deny_unknown_fields)]
+#[serde(default)]
 pub struct AstrolabeConfig {
     /// Path to the `astrolabe` executable (or `astrolabe` on PATH).
     pub program: PathBuf,
@@ -620,7 +621,7 @@ impl Default for AstrolabeConfig {
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
-#[serde(default, deny_unknown_fields)]
+#[serde(default)]
 pub struct SshConfig {
     /// Poll non-local cluster nodes over multiplexed SSH for host CPU/RAM/power and extra NVML
     /// readings (GPU power, max clocks, throttle reasons, active compute processes).
@@ -690,7 +691,7 @@ impl GatewayHookPayload {
 /// One outbound gateway sync hook (`[[gateway_hook]]` in `uplink.toml`), fired whenever the
 /// cluster's serving model set changes or when triggered via `POST /api/gateway/sync`.
 #[derive(Clone, Deserialize, PartialEq, Eq)]
-#[serde(default, deny_unknown_fields)]
+#[serde(default)]
 pub struct GatewayHookConfig {
     /// Unique operator label shown in `GET /api/gateway`, logs, and audit entries.
     pub name: String,
@@ -768,7 +769,7 @@ pub const DEFAULT_OPENAI_MAX_BODY_BYTES: usize = 32 * 1024 * 1024;
 /// `/health` with zero `/api/*` cluster-control routes, authenticated by dedicated inference
 /// bearer keys separate from Uplink's admin keys.
 #[derive(Clone, Deserialize, PartialEq, Eq)]
-#[serde(default, deny_unknown_fields)]
+#[serde(default)]
 pub struct OpenAiRouterConfig {
     /// Enable the unified OpenAI pass-through router [default: `false`].
     pub enabled: bool,
@@ -826,6 +827,7 @@ impl Default for OpenAiRouterConfig {
 impl Default for Config {
     fn default() -> Self {
         Self {
+            schema_version: None,
             flare: PathBuf::from("flare"),
             cluster: None,
             orbit_backend: OrbitBackend::Auto,
@@ -879,17 +881,124 @@ pub fn state_directory_for(config_dir: Option<&Path>) -> PathBuf {
     }
 }
 
+/// Parsed `uplink.toml` alongside forward-compatibility diagnostics (CR-23).
+#[derive(Clone, Debug)]
+pub struct ConfigLoadReport {
+    pub config: Config,
+    /// Sorted, deduplicated TOML paths of unrecognized keys ignored during load.
+    pub unknown_fields: Vec<String>,
+    /// Human-readable warnings (newer `schema_version` and/or unknown fields).
+    pub warnings: Vec<String>,
+}
+
+fn format_ignored_path(path: serde_ignored::Path<'_>) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    let mut cur = &path;
+    loop {
+        match cur {
+            serde_ignored::Path::Root => break,
+            serde_ignored::Path::Seq { parent, index } => {
+                parts.push(format!("[{index}]"));
+                cur = parent;
+            }
+            serde_ignored::Path::Map { parent, key } => {
+                parts.push(key.clone());
+                cur = parent;
+            }
+            serde_ignored::Path::Some { parent }
+            | serde_ignored::Path::NewtypeStruct { parent }
+            | serde_ignored::Path::NewtypeVariant { parent } => {
+                cur = parent;
+            }
+        }
+    }
+    parts.reverse();
+    let mut out = String::new();
+    for part in parts {
+        if !out.is_empty() && !part.starts_with('[') {
+            out.push('.');
+        }
+        out.push_str(&part);
+    }
+    out
+}
+
 impl Config {
-    /// Read `uplink.toml` from `directory`; a missing file is the defaults.
-    pub fn load(directory: &Path) -> Result<Self, Failure> {
+    /// Effective schema version (`CURRENT_SCHEMA_VERSION` when omitted in `uplink.toml`).
+    pub fn effective_schema_version(&self) -> u32 {
+        self.schema_version.unwrap_or(CURRENT_SCHEMA_VERSION)
+    }
+
+    /// Parse `uplink.toml` text with forward-compatibility diagnostics: unknown fields are
+    /// collected as warnings rather than fatal errors, while syntax errors, type mismatches,
+    /// missing required fields in enabled sections, and `schema_version = 0` still fail fast.
+    pub fn parse_str(text: &str) -> Result<ConfigLoadReport, String> {
+        let mut unknown = std::collections::BTreeSet::new();
+        let deserializer = toml::Deserializer::new(text);
+        let config: Config = serde_ignored::deserialize(deserializer, |path| {
+            let formatted = format_ignored_path(path);
+            if !formatted.is_empty() {
+                unknown.insert(formatted);
+            }
+        })
+        .map_err(|error| error.to_string())?;
+
+        if config.schema_version == Some(0) {
+            return Err("schema_version must be >= 1".to_owned());
+        }
+
+        let unknown_fields: Vec<String> = unknown.into_iter().collect();
+        let mut warnings = Vec::new();
+        if let Some(ver) = config.schema_version
+            && ver > CURRENT_SCHEMA_VERSION
+        {
+            warnings.push(format!(
+                "uplink.toml declares schema_version = {ver}, which is newer than supported schema_version = {CURRENT_SCHEMA_VERSION}; unknown fields will be ignored"
+            ));
+        }
+        if !unknown_fields.is_empty() {
+            warnings.push(format!(
+                "unknown field(s) in uplink.toml ignored for forward-compatibility: {} (check for typos or upgrade Uplink)",
+                unknown_fields.join(", ")
+            ));
+        }
+
+        Ok(ConfigLoadReport {
+            config,
+            unknown_fields,
+            warnings,
+        })
+    }
+
+    /// Read `uplink.toml` from `directory`, returning the parsed config plus any
+    /// forward-compatibility warnings (missing file yields defaults with no warnings).
+    pub fn load_with_report(directory: &Path) -> Result<ConfigLoadReport, Failure> {
         let path = directory.join("uplink.toml");
         match fs::read_to_string(&path) {
-            Ok(text) => {
-                toml::from_str(&text).map_err(|error| format!("{}: {error}", path.display()).into())
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
+            Ok(text) => Self::parse_str(&text)
+                .map_err(|error| format!("{}: {error}", path.display()).into()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(ConfigLoadReport {
+                config: Self::default(),
+                unknown_fields: Vec::new(),
+                warnings: Vec::new(),
+            }),
             Err(error) => Err(format!("{}: {error}", path.display()).into()),
         }
+    }
+
+    /// Read `uplink.toml` from `directory`; a missing file is the defaults.
+    pub fn load(directory: &Path) -> Result<Self, Failure> {
+        Ok(Self::load_with_report(directory)?.config)
+    }
+
+    /// Read `uplink.toml` strictly, rejecting any unknown fields or newer `schema_version`.
+    pub fn load_strict(directory: &Path) -> Result<Self, Failure> {
+        let path = directory.join("uplink.toml");
+        let report = Self::load_with_report(directory)?;
+        if !report.warnings.is_empty() {
+            return Err(format!("{}: {}", path.display(), report.warnings.join("; ")).into());
+        }
+        Ok(report.config)
     }
 }
 
@@ -1072,22 +1181,37 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_missing_file_gives_defaults_and_unknown_fields_are_rejected() {
+    fn a_missing_file_gives_defaults_and_unknown_fields_warn_without_failing() {
         let directory = std::env::temp_dir().join(format!("chaldea-config-{}", std::process::id()));
         let _ = fs::remove_dir_all(&directory);
         fs::create_dir_all(&directory).unwrap();
-        assert_eq!(Config::load(&directory).unwrap(), Config::default());
+        let default_report = Config::load_with_report(&directory).unwrap();
+        assert_eq!(default_report.config, Config::default());
+        assert!(default_report.unknown_fields.is_empty());
+        assert!(default_report.warnings.is_empty());
+
         fs::write(
             directory.join("uplink.toml"),
-            "flare = \"/opt/flare\"\ncluster = \"sparks\"\npublic_host = \"192.0.2.11\"\n\
+            "schema_version = 1\nflare = \"/opt/flare\"\ncluster = \"sparks\"\npublic_host = \"192.0.2.11\"\n\
              orbit_backend = \"wire\"\norbit_protocol_version = 7\n\
              pre_start = [\"/usr/local/bin/purge-all\", \"--quiet\"]\n\
              [ssh]\nenabled = true\nuser = \"operator\"\ninterval_seconds = 3\n\
              [ssh.nodes]\nspark-1 = \"spark-1-fabric\"\n\
-             [tls]\ncert = \"/tmp/cert.pem\"\nkey = \"/tmp/key.pem\"\n",
+             [tls]\ncert = \"/tmp/cert.pem\"\nkey = \"/tmp/key.pem\"\n\
+             [[gateway_hook]]\nname = \"gw\"\nurl = \"http://127.0.0.1:9000/sync\"\n\
+             [gateway_hook.headers]\nX-Custom = \"val\"\n",
         )
         .unwrap();
-        let config = Config::load(&directory).unwrap();
+        let report = Config::load_with_report(&directory).unwrap();
+        assert!(
+            report.unknown_fields.is_empty(),
+            "dynamic map keys must not trigger unknown_fields: {:?}",
+            report.unknown_fields
+        );
+        assert!(report.warnings.is_empty(), "{:?}", report.warnings);
+        let config = report.config;
+        assert_eq!(config.schema_version, Some(1));
+        assert_eq!(config.effective_schema_version(), 1);
         assert_eq!(
             config.tls,
             Some(TlsConfig {
@@ -1110,8 +1234,53 @@ mod tests {
             config.ssh.nodes.get("spark-1").map(String::as_str),
             Some("spark-1-fabric")
         );
-        fs::write(directory.join("uplink.toml"), "lisen = \"0.0.0.0:1\"\n").unwrap();
+
+        // Unknown top-level, nested, and future sections warn instead of failing load, never
+        // leaking field values, while `load_strict` rejects them.
+        fs::write(
+            directory.join("uplink.toml"),
+            "schema_version = 2\nlisen = \"0.0.0.0:1\"\nlisten = \"127.0.0.1:7576\"\n\
+             [notify]\ntokn = \"super_secret_typo_value\"\n\
+             [tls]\ncert = \"/tmp/c.pem\"\nkey = \"/tmp/k.pem\"\nfuture_opt = true\n\
+             [[gateway_hook]]\nname = \"gw\"\nurl = \"http://127.0.0.1:9000/sync\"\nextra = 1\n\
+             [quiet_hours]\nenabled = true\nstart = \"02:00\"\n",
+        )
+        .unwrap();
+        let fwd = Config::load_with_report(&directory).unwrap();
+        assert_eq!(fwd.config.listen, "127.0.0.1:7576");
+        assert_eq!(fwd.config.schema_version, Some(2));
+        assert_eq!(
+            fwd.unknown_fields,
+            vec![
+                "gateway_hook[0].extra",
+                "lisen",
+                "notify.tokn",
+                "quiet_hours",
+                "tls.future_opt"
+            ]
+        );
+        assert_eq!(fwd.warnings.len(), 2);
+        assert!(fwd.warnings[0].contains("schema_version = 2"));
+        assert!(fwd.warnings[1].contains("lisen"));
+        assert!(fwd.warnings[1].contains("notify.tokn"));
+        assert!(fwd.warnings[1].contains("quiet_hours"));
+        for w in &fwd.warnings {
+            assert!(!w.contains("super_secret_typo_value"));
+        }
+        assert!(Config::load_strict(&directory).is_err());
+
+        // Invalid schema_version = 0, type errors, and missing required fields still fail fast.
+        fs::write(directory.join("uplink.toml"), "schema_version = 0\n").unwrap();
         assert!(Config::load(&directory).is_err());
+        fs::write(directory.join("uplink.toml"), "listen = 12345\n").unwrap();
+        assert!(Config::load(&directory).is_err());
+        fs::write(
+            directory.join("uplink.toml"),
+            "[tls]\ncert = \"/tmp/only-cert.pem\"\n",
+        )
+        .unwrap();
+        assert!(Config::load(&directory).is_err());
+
         let _ = fs::remove_dir_all(&directory);
     }
 

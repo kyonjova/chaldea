@@ -341,6 +341,10 @@ struct Uplink {
     /// Tracing log filter override (e.g. debug, info, warn, or a RUST_LOG directive).
     #[arg(long, value_name = "FILTER")]
     log_level: Option<String>,
+
+    /// Reject unknown fields or newer schema_version in uplink.toml instead of warning.
+    #[arg(long)]
+    strict_config: bool,
 }
 
 #[derive(Subcommand)]
@@ -871,18 +875,21 @@ fn resolve_log_format(explicit: Option<&str>) -> Result<observability::LogFormat
 
 /// Start this executable again without `--detach`, detached from the terminal.
 fn detach(config_dir: Option<&Path>, state_dir: &Path, uplink: &Uplink) -> Result<(), Failure> {
-    // Validate logging options up front so bad flags fail fast before spawning a daemon.
+    // Validate logging and strict config options up front so bad flags fail fast before spawning.
     let resolved_format = resolve_log_format(uplink.log_format.as_deref())?;
     observability::build_env_filter(uplink.log_level.as_deref())?;
+    let cfg_dir_owned = config_dir
+        .map(Path::to_path_buf)
+        .unwrap_or_else(config::default_directory);
+    if uplink.strict_config {
+        Config::load_strict(&cfg_dir_owned)?;
+    }
     if let Some(pid) = running_pid(state_dir) {
         return Err(format!("uplink is already running (pid {pid})").into());
     }
     fs::create_dir_all(state_dir)?;
     let log_path = log_file(state_dir);
-    let cfg = config_dir
-        .map(Config::load)
-        .unwrap_or_else(|| Config::load(&config::default_directory()))
-        .unwrap_or_default();
+    let cfg = Config::load(&cfg_dir_owned).unwrap_or_default();
     let retention = cfg.retention.clone();
     let listen = uplink.listen.clone().unwrap_or_else(|| cfg.listen.clone());
     audit::rotate_generations_sync(
@@ -912,6 +919,9 @@ fn detach(config_dir: Option<&Path>, state_dir: &Path, uplink: &Uplink) -> Resul
     command.arg("--log-format").arg(resolved_format.as_str());
     if let Some(level) = &uplink.log_level {
         command.arg("--log-level").arg(level);
+    }
+    if uplink.strict_config {
+        command.arg("--strict-config");
     }
     command
         .stdin(std::process::Stdio::null())
@@ -1053,7 +1063,32 @@ async fn serve(directory: PathBuf, state_dir: PathBuf, uplink: Uplink) -> Result
     let log_format = resolve_log_format(uplink.log_format.as_deref())?;
     observability::init_logging(log_format, uplink.log_level.as_deref())?;
 
-    let mut config = Config::load(&directory)?;
+    let report = Config::load_with_report(&directory)?;
+    if uplink.strict_config && !report.warnings.is_empty() {
+        return Err(format!(
+            "{}: {}",
+            directory.join("uplink.toml").display(),
+            report.warnings.join("; ")
+        )
+        .into());
+    }
+    if !report.unknown_fields.is_empty() {
+        tracing::warn!(
+            unknown_fields = ?report.unknown_fields,
+            "unknown field(s) in uplink.toml ignored for forward-compatibility"
+        );
+    }
+    if let Some(ver) = report.config.schema_version
+        && ver > config::CURRENT_SCHEMA_VERSION
+    {
+        tracing::warn!(
+            schema_version = ver,
+            supported_schema_version = config::CURRENT_SCHEMA_VERSION,
+            "uplink.toml declares a newer schema_version than this Uplink supports"
+        );
+    }
+    let config_warnings = report.warnings;
+    let mut config = report.config;
     if let Some(listen) = uplink.listen {
         config.listen = listen;
     }
@@ -1179,7 +1214,8 @@ async fn serve(directory: PathBuf, state_dir: PathBuf, uplink: Uplink) -> Result
             version,
             state_dir.clone(),
         )
-        .with_self_metrics(self_metrics.clone()),
+        .with_self_metrics(self_metrics.clone())
+        .with_config_warnings(config_warnings),
     );
     {
         let services = app.services.clone();
@@ -1868,6 +1904,7 @@ mod tests {
             "json",
             "--log-level",
             "debug",
+            "--strict-config",
         ])
         .unwrap();
         assert!(matches!(
@@ -1875,6 +1912,7 @@ mod tests {
             Command::Uplink(ref u)
                 if u.log_format.as_deref() == Some("json")
                     && u.log_level.as_deref() == Some("debug")
+                    && u.strict_config
         ));
     }
 
