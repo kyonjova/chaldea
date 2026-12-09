@@ -121,7 +121,7 @@ pub struct VerifiedKey {
     pub scope: KeyScope,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Entry {
     pub name: String,
     pub sha256: String,
@@ -131,11 +131,9 @@ pub struct Entry {
     /// to `admin` for backwards compatibility (CR-11).
     pub scope: KeyScope,
     /// Optional expiry timestamp in Unix seconds. `None` means never expires.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expires_at: Option<u64>,
     /// True when `scope` was explicitly present in `keys.toml` (or set via CLI); false only
     /// for pre-CR-11 legacy entries loaded without a `scope` field.
-    #[serde(skip)]
     explicit_scope: bool,
 }
 
@@ -143,17 +141,29 @@ impl Entry {
     pub fn is_expired_at(&self, now_secs: u64) -> bool {
         self.expires_at.is_some_and(|exp| now_secs >= exp)
     }
+
+    fn to_raw(&self) -> RawEntry {
+        RawEntry {
+            name: self.name.clone(),
+            sha256: self.sha256.clone(),
+            created: self.created,
+            // Preserve legacy provenance across unrelated saves: only emit `scope` when
+            // explicitly set, so adding another key never freezes a legacy entry as `admin`.
+            scope: self.explicit_scope.then_some(self.scope),
+            expires_at: self.expires_at,
+        }
+    }
 }
 
-#[derive(Deserialize)]
+#[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawEntry {
     name: String,
     sha256: String,
     created: u64,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     scope: Option<KeyScope>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     expires_at: Option<u64>,
 }
 
@@ -170,16 +180,11 @@ impl From<RawEntry> for Entry {
     }
 }
 
-#[derive(Default, Deserialize)]
+#[derive(Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawStored {
     #[serde(default)]
     key: Vec<RawEntry>,
-}
-
-#[derive(Default, Serialize)]
-struct Stored {
-    key: Vec<Entry>,
 }
 
 /// Stat fingerprint used to detect edits/replacements of `keys.toml` even within one filesystem
@@ -299,8 +304,8 @@ impl Keys {
         if let Some(parent) = self.path.parent() {
             fs::create_dir_all(parent)?;
         }
-        let text = toml::to_string(&Stored {
-            key: self.entries.clone(),
+        let text = toml::to_string(&RawStored {
+            key: self.entries.iter().map(Entry::to_raw).collect(),
         })?;
         let mut nonce = [0u8; 8];
         getrandom::fill(&mut nonce)
@@ -765,7 +770,8 @@ mod tests {
         );
 
         // Pre-existing legacy `local-top` (no `scope` field -> defaulted to admin) is downgraded
-        // to `control` in-place by `ensure_local_top_key` without rotating the secret.
+        // to `control` in-place by `ensure_local_top_key` without rotating the secret — even
+        // when another key is created and saved in `keys.toml` first.
         let legacy_top = generate().unwrap();
         let legacy_top_toml = format!(
             "[[key]]\nname = \"{LOCAL_TOP_KEY_NAME}\"\nsha256 = \"{}\"\ncreated = 1700000000\n",
@@ -773,6 +779,11 @@ mod tests {
         );
         fs::write(keys.path(), legacy_top_toml).unwrap();
         write_local_top_key(&dir, &legacy_top).unwrap();
+        // Intervening save of an unrelated key must preserve legacy `local-top`'s omitted scope.
+        let mut intervening = Keys::open(&dir).unwrap();
+        let _ = intervening
+            .create_with_options("monitor-other", KeyScope::Read, None)
+            .unwrap();
         let returned = ensure_local_top_key(&dir).unwrap();
         assert_eq!(returned, legacy_top);
         assert_eq!(
