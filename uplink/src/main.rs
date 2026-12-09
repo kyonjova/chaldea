@@ -370,15 +370,79 @@ fn log_file(state_dir: &Path) -> PathBuf {
     state_dir.join("uplink.log")
 }
 
-/// The process the pid file names, when it is a live `chaldea`.
+/// Extract Linux `/proc/<pid>/stat` field 22 (`starttime` in clock ticks since boot),
+/// handling process names (`comm`) that contain spaces or parentheses (CR-7).
+fn parse_proc_stat_starttime(stat: &str) -> Option<u64> {
+    let (_, rest) = stat.rsplit_once(')')?;
+    // Field 3 (`state`) is index 0 in `rest.split_whitespace()`, so field 22 is index 19.
+    rest.split_whitespace().nth(19)?.parse::<u64>().ok()
+}
+
+fn proc_start_time(pid: i32) -> Option<u64> {
+    let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    parse_proc_stat_starttime(&stat)
+}
+
+fn write_pid_file(state_dir: &Path) -> std::io::Result<()> {
+    let pid = std::process::id() as i32;
+    let content = match proc_start_time(pid) {
+        Some(start) => format!("{pid} {start}\n"),
+        None => format!("{pid}\n"),
+    };
+    fs::File::create(pid_file(state_dir))?.write_all(content.as_bytes())
+}
+
+fn parse_pid_file_contents(raw: &str) -> Option<(i32, Option<u64>)> {
+    let mut parts = raw.split_whitespace();
+    let pid = parts.next()?.parse::<i32>().ok()?;
+    let start = parts.next().and_then(|s| s.parse::<u64>().ok());
+    Some((pid, start))
+}
+
+fn proc_matches_chaldea_uplink(pid: i32, expected_start: Option<u64>) -> bool {
+    let Ok(name) = fs::read_to_string(format!("/proc/{pid}/comm")) else {
+        return false;
+    };
+    if name.trim() != "chaldea" {
+        return false;
+    }
+    if let Some(expected) = expected_start
+        && proc_start_time(pid) != Some(expected)
+    {
+        return false;
+    }
+    // Verify executable path when readable (stripping ` (deleted)` after self-update).
+    if let (Ok(proc_exe), Ok(self_exe)) = (
+        fs::read_link(format!("/proc/{pid}/exe")),
+        std::env::current_exe(),
+    ) {
+        let proc_s = proc_exe.to_string_lossy();
+        let proc_clean = proc_s.strip_suffix(" (deleted)").unwrap_or(&proc_s);
+        let self_s = self_exe.to_string_lossy();
+        if proc_clean != self_s {
+            return false;
+        }
+    }
+    // For legacy plain-PID files without a recorded start time, also confirm `uplink` in cmdline
+    // so `chaldea top` or `chaldea doctor` can never be signalled on PID reuse.
+    if expected_start.is_none()
+        && let Ok(cmdline) = fs::read(format!("/proc/{pid}/cmdline"))
+    {
+        let has_uplink = cmdline
+            .split(|&b| b == 0)
+            .any(|arg| arg == b"uplink");
+        if !has_uplink {
+            return false;
+        }
+    }
+    true
+}
+
+/// The process the pid file names, when it is verified to be the live `chaldea uplink` daemon (CR-7).
 fn running_pid(state_dir: &Path) -> Option<i32> {
-    let pid: i32 = fs::read_to_string(pid_file(state_dir))
-        .ok()?
-        .trim()
-        .parse()
-        .ok()?;
-    let name = fs::read_to_string(format!("/proc/{pid}/comm")).ok()?;
-    (name.trim() == "chaldea").then_some(pid)
+    let raw = fs::read_to_string(pid_file(state_dir)).ok()?;
+    let (pid, expected_start) = parse_pid_file_contents(&raw)?;
+    proc_matches_chaldea_uplink(pid, expected_start).then_some(pid)
 }
 
 fn key(directory: &Path, command: KeyCommand) -> Result<(), Failure> {
@@ -635,6 +699,7 @@ fn status(directory: &Path, state_dir: &Path) -> Result<ExitCode, Failure> {
         {
             Ok(rt) => match rt.block_on(client.get_json("/api/health")) {
                 Ok(health) => {
+                    let status_str = health["status"].as_str().unwrap_or("unknown");
                     let ver = health["version"].as_str().unwrap_or("?");
                     let raw_flare = health["flare"]["version"].as_str().unwrap_or("unknown");
                     let flare = raw_flare
@@ -645,13 +710,15 @@ fn status(directory: &Path, state_dir: &Path) -> Result<ExitCode, Failure> {
                     let samples = stream["samples"].as_u64().unwrap_or(0);
                     let restarts = stream["restarts"].as_u64().unwrap_or(0);
                     println!(
-                        "health: ok (chaldea {ver}, flare {flare}, metrics stream {}, {samples} samples, {restarts} restarts)",
+                        "health: {status_str} (chaldea {ver}, flare {flare}, metrics stream {}, {samples} samples, {restarts} restarts)",
                         if alive { "alive" } else { "down" }
                     );
                     if let Some(err) = stream["last_error"].as_str() {
                         println!("last stream error: {err}");
                     }
-                    healthy = true;
+                    healthy = health["healthy"]
+                        .as_bool()
+                        .unwrap_or(status_str == "ok" && alive);
                 }
                 Err(err) => {
                     eprintln!("health check ({url}/api/health) failed: {err}");
@@ -675,11 +742,12 @@ fn detach(config_dir: Option<&Path>, state_dir: &Path, uplink: &Uplink) -> Resul
     }
     fs::create_dir_all(state_dir)?;
     let log_path = log_file(state_dir);
-    let retention = config_dir
+    let cfg = config_dir
         .map(Config::load)
         .unwrap_or_else(|| Config::load(&config::default_directory()))
-        .map(|c| c.retention)
         .unwrap_or_default();
+    let retention = cfg.retention.clone();
+    let listen = uplink.listen.clone().unwrap_or_else(|| cfg.listen.clone());
     audit::rotate_generations_sync(
         &log_path,
         retention.log_max_bytes,
@@ -717,19 +785,51 @@ fn detach(config_dir: Option<&Path>, state_dir: &Path, uplink: &Uplink) -> Resul
         });
     }
     let mut child = command.spawn()?;
-    // A server that cannot start (no key, address in use) exits at once; report that here.
-    std::thread::sleep(Duration::from_millis(800));
-    if let Some(status) = child.try_wait()? {
-        let text = fs::read_to_string(&log_path).unwrap_or_default();
-        let tail: Vec<&str> = text.lines().rev().take(5).collect();
-        for line in tail.iter().rev() {
-            eprintln!("{line}");
+    let child_pid = child.id() as i32;
+    let probe_addr = listen
+        .strip_prefix("0.0.0.0:")
+        .map(|p| format!("127.0.0.1:{p}"))
+        .or_else(|| listen.strip_prefix("[::]:").map(|p| format!("[::1]:{p}")))
+        .unwrap_or_else(|| listen.clone());
+    // Poll PID registration + listening socket up to 10s instead of sleeping a fixed 800ms (CR-6):
+    // fast startups return in ~100–200ms while slow `flare --version` + bind failures are caught.
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    let mut ready = false;
+    while std::time::Instant::now() < deadline {
+        if let Some(status) = child.try_wait()? {
+            let text = fs::read_to_string(&log_path).unwrap_or_default();
+            let tail: Vec<&str> = text.lines().rev().take(5).collect();
+            for line in tail.iter().rev() {
+                eprintln!("{line}");
+            }
+            return Err(format!(
+                "uplink did not start ({status}); see {}",
+                log_path.display()
+            )
+            .into());
         }
-        return Err(format!(
-            "uplink did not start ({status}); see {}",
+        if running_pid(state_dir) == Some(child_pid) {
+            use std::net::ToSocketAddrs;
+            let reachable = probe_addr
+                .to_socket_addrs()
+                .ok()
+                .and_then(|mut it| it.next())
+                .is_some_and(|sock| {
+                    std::net::TcpStream::connect_timeout(&sock, Duration::from_millis(150)).is_ok()
+                });
+            if reachable {
+                ready = true;
+                break;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    if !ready {
+        eprintln!(
+            "uplink: WARNING: detached pid {child_pid} has not bound {listen} within 10 s; \
+             check {}",
             log_path.display()
-        )
-        .into());
+        );
     }
     eprintln!(
         "uplink runs in the background (pid {}); output in {}; `chaldea uplink stop` ends it",
@@ -737,6 +837,50 @@ fn detach(config_dir: Option<&Path>, state_dir: &Path, uplink: &Uplink) -> Resul
         log_path.display()
     );
     Ok(())
+}
+
+/// Supervise a long-lived background task: catches panics and unexpected exits, logs them,
+/// and restarts with bounded exponential backoff (1s..30s) so no telemetry/watcher loop can
+/// die silently (CR-15). Dropping or aborting the returned handle aborts the active child task.
+fn spawn_supervised<F, Fut>(name: &'static str, mut factory: F) -> tokio::task::JoinHandle<()>
+where
+    F: FnMut() -> Fut + Send + 'static,
+    Fut: std::future::Future<Output = ()> + Send + 'static,
+{
+    struct AbortOnDrop(tokio::task::JoinHandle<()>);
+    impl Drop for AbortOnDrop {
+        fn drop(&mut self) {
+            self.0.abort();
+        }
+    }
+    tokio::spawn(async move {
+        let mut backoff = Duration::from_secs(1);
+        loop {
+            let started = std::time::Instant::now();
+            let mut inner = AbortOnDrop(tokio::spawn(factory()));
+            let result = (&mut inner.0).await;
+            if started.elapsed() >= Duration::from_secs(60) {
+                backoff = Duration::from_secs(1);
+            }
+            match result {
+                Ok(()) => {
+                    eprintln!(
+                        "uplink: supervised task '{name}' exited unexpectedly; restarting in {}s",
+                        backoff.as_secs()
+                    );
+                }
+                Err(err) if err.is_cancelled() => break,
+                Err(err) => {
+                    eprintln!(
+                        "uplink: supervised task '{name}' panicked ({err}); restarting in {}s",
+                        backoff.as_secs()
+                    );
+                }
+            }
+            tokio::time::sleep(backoff).await;
+            backoff = (backoff * 2).min(Duration::from_secs(30));
+        }
+    })
 }
 
 async fn shutdown_signal() {
@@ -812,27 +956,46 @@ async fn serve(directory: PathBuf, state_dir: PathBuf, uplink: Uplink) -> Result
     if swept > 0 {
         eprintln!("uplink: swept {swept} stale curl credential temp file(s)");
     }
-    fs::File::create(pid_file(&state_dir))?
-        .write_all(format!("{}\n", std::process::id()).as_bytes())?;
+    write_pid_file(&state_dir)?;
 
     let store = Arc::new(metrics::Store::new());
-    let watcher = tokio::spawn(metrics::supervise(flare.clone(), store.clone()));
-    let prom_watcher = tokio::spawn(prom::supervise(
-        flare.clone(),
-        store.clone(),
-        config.flare_metrics_url.clone(),
-        config.orbit_config.clone(),
-    ));
+    let mut supervised_tasks: Vec<tokio::task::JoinHandle<()>> = Vec::new();
+    {
+        let flare = flare.clone();
+        let store = store.clone();
+        supervised_tasks.push(spawn_supervised("metrics", move || {
+            metrics::supervise(flare.clone(), store.clone())
+        }));
+    }
+    {
+        let flare = flare.clone();
+        let store = store.clone();
+        let prom_url = config.flare_metrics_url.clone();
+        let orbit_cfg = config.orbit_config.clone();
+        supervised_tasks.push(spawn_supervised("prom", move || {
+            prom::supervise(
+                flare.clone(),
+                store.clone(),
+                prom_url.clone(),
+                orbit_cfg.clone(),
+            )
+        }));
+    }
     let local_stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let local_sampler = metrics::spawn_local_sampler(store.clone(), local_stop.clone());
-    let ssh_watcher = config
-        .ssh
-        .enabled
-        .then(|| tokio::spawn(ssh::supervise(config.ssh.clone(), store.clone())));
-    let comfy_watcher = config
-        .comfy
-        .clone()
-        .map(|cfg| tokio::spawn(comfy::supervise(cfg, store.clone())));
+    if config.ssh.enabled {
+        let ssh_cfg = config.ssh.clone();
+        let store = store.clone();
+        supervised_tasks.push(spawn_supervised("ssh", move || {
+            ssh::supervise(ssh_cfg.clone(), store.clone())
+        }));
+    }
+    if let Some(comfy_cfg) = config.comfy.clone() {
+        let store = store.clone();
+        supervised_tasks.push(spawn_supervised("comfy", move || {
+            comfy::supervise(comfy_cfg.clone(), store.clone())
+        }));
+    }
     let orbit_config = config
         .ssh
         .orbit_config
@@ -846,16 +1009,29 @@ async fn serve(directory: PathBuf, state_dir: PathBuf, uplink: Uplink) -> Result
         version,
         state_dir.clone(),
     ));
-    let services_watcher = tokio::spawn(services::supervise(
-        app.services.clone(),
-        orbit_config,
-        store,
-    ));
-    let crash_watcher = control::spawn_exit_watcher(app.clone());
+    {
+        let services = app.services.clone();
+        let orbit_cfg = orbit_config.clone();
+        let store = store.clone();
+        supervised_tasks.push(spawn_supervised("services", move || {
+            services::supervise(services.clone(), orbit_cfg.clone(), store.clone())
+        }));
+    }
+    {
+        let app_c = app.clone();
+        supervised_tasks.push(spawn_supervised("exit_watcher", move || {
+            control::run_exit_watcher(app_c.clone())
+        }));
+    }
     for warn in gateway::validate_hooks(&app.config.gateway_hooks) {
         eprintln!("uplink: WARNING: {warn}");
     }
-    let gateway_watcher = gateway::spawn_watcher(app.clone());
+    if app.config.gateway_hooks.iter().any(|h| h.enabled) {
+        let app_g = app.clone();
+        supervised_tasks.push(spawn_supervised("gateway_watcher", move || {
+            gateway::run_watcher(app_g.clone())
+        }));
+    }
     let (shutdown_tx, mut shutdown_rx) = tokio::sync::watch::channel(false);
     let shutdown_tx = Arc::new(shutdown_tx);
     let signal_tx = shutdown_tx.clone();
@@ -898,10 +1074,11 @@ async fn serve(directory: PathBuf, state_dir: PathBuf, uplink: Uplink) -> Result
     } else {
         None
     };
+    let app_shutdown = app.clone();
     let router = api::router(app);
     let serve_result: Result<(), Failure> = if let Some(acceptor) = tls_acceptor {
         eprintln!("uplink: serving https://{address}/api (TLS enabled; Ctrl-C stops)");
-        match tls::TlsListener::new(listener, acceptor) {
+        match tls::TlsListener::new_with_shutdown(listener, acceptor, Some(shutdown_tx.clone())) {
             Ok(tls_listener) => {
                 let server =
                     axum::serve(tls_listener, router).with_graceful_shutdown(async move {
@@ -933,27 +1110,26 @@ async fn serve(directory: PathBuf, state_dir: PathBuf, uplink: Uplink) -> Result
     };
     let _ = shutdown_tx.send(true);
     signal_task.abort();
-    if let Some(mut task) = openai_server {
-        // Give active OpenAI streaming responses up to OPENAI_SHUTDOWN_GRACE to drain
-        // (kept strictly below STOP_CLI_PATIENCE so `chaldea uplink stop` never false-fails).
-        if tokio::time::timeout(OPENAI_SHUTDOWN_GRACE, &mut task)
-            .await
-            .is_err()
+    // Drain OpenAI streaming responses AND give any in-flight control operation a short window
+    // to settle concurrently within OPENAI_SHUTDOWN_GRACE (strictly below STOP_CLI_PATIENCE).
+    let op_drain = async {
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while app_shutdown.control.running().is_some() && std::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    };
+    let openai_drain = async {
+        if let Some(mut task) = openai_server
+            && tokio::time::timeout(OPENAI_SHUTDOWN_GRACE, &mut task)
+                .await
+                .is_err()
         {
             task.abort();
         }
-    }
-    watcher.abort();
-    prom_watcher.abort();
-    crash_watcher.abort();
-    if let Some(task) = gateway_watcher {
-        task.abort();
-    }
-    services_watcher.abort();
-    if let Some(task) = ssh_watcher {
-        task.abort();
-    }
-    if let Some(task) = comfy_watcher {
+    };
+    tokio::join!(op_drain, openai_drain);
+    app_shutdown.control.mark_shutdown_interrupted();
+    for task in supervised_tasks {
         task.abort();
     }
     local_stop.store(true, std::sync::atomic::Ordering::Relaxed);
@@ -1440,5 +1616,41 @@ mod tests {
         assert!(!path.exists() && rotated.exists());
         assert_eq!(fs::metadata(&rotated).unwrap().len(), 128);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pid_file_parses_starttime_and_rejects_mismatched_start_time() {
+        let fake_stat = "1234 (chaldea (v1)) S 1 1234 1234 0 -1 4194304 1 0 0 0 1 1 0 0 20 0 4 0 987654321 0 0";
+        assert_eq!(parse_proc_stat_starttime(fake_stat), Some(987_654_321));
+        assert_eq!(parse_pid_file_contents("42 987654321\n"), Some((42, Some(987_654_321))));
+        assert_eq!(parse_pid_file_contents("42\n"), Some((42, None)));
+        // Current test process has a real /proc/<pid>/stat starttime; passing a bogus starttime
+        // must fail verification (prevents PID reuse collisions, CR-7).
+        let me = std::process::id() as i32;
+        assert!(proc_start_time(me).is_some());
+        assert!(!proc_matches_chaldea_uplink(me, Some(u64::MAX)));
+    }
+
+    #[tokio::test]
+    async fn supervised_task_restarts_after_panic() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let runs = Arc::new(AtomicUsize::new(0));
+        let r = runs.clone();
+        let sup = spawn_supervised("panic-test", move || {
+            let r = r.clone();
+            async move {
+                let n = r.fetch_add(1, Ordering::SeqCst);
+                if n == 0 {
+                    panic!("simulated background panic");
+                }
+                std::future::pending::<()>().await;
+            }
+        });
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while runs.load(Ordering::SeqCst) < 2 && std::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(runs.load(Ordering::SeqCst) >= 2, "supervisor must restart panicked task");
+        sup.abort();
     }
 }

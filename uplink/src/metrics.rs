@@ -401,9 +401,8 @@ impl NodeHistory {
     }
 }
 
-/// Columns of the points at or after `since`, oldest first.
-fn group_series(points: &VecDeque<GroupPoint>, since: u64) -> Value {
-    let points: Vec<&GroupPoint> = points.iter().filter(|point| point.at >= since).collect();
+/// Columns of the pre-filtered points, oldest first.
+fn group_series(points: &[GroupPoint]) -> Value {
     macro_rules! column {
         ($field:ident) => {
             points
@@ -428,8 +427,7 @@ fn group_series(points: &VecDeque<GroupPoint>, since: u64) -> Value {
     })
 }
 
-fn node_series(points: &VecDeque<NodePoint>, since: u64) -> Value {
-    let points: Vec<&NodePoint> = points.iter().filter(|point| point.at >= since).collect();
+fn node_series(points: &[NodePoint]) -> Value {
     macro_rules! column {
         ($field:ident) => {
             points
@@ -807,27 +805,53 @@ impl Store {
     }
 
     /// The live view plus the columns of the last `window` seconds, for one group or for all.
+    ///
+    /// Holds the ingest mutex only long enough to snapshot the filtered point vectors, then builds
+    /// the columnar JSON outside the critical section so `/api/metrics` refreshes never stall
+    /// 1 Hz ingestion, control-plane busy checks, or OpenAI router lookups (CR-5).
     pub fn history(&self, window: u64, group: Option<&str>) -> Value {
-        let inner = self.inner.lock().unwrap();
-        let since = inner.at.saturating_sub(window.saturating_mul(1000));
-        let mut groups = serde_json::Map::new();
-        for (name, history) in &inner.groups {
-            if group.is_some_and(|wanted| wanted != name) {
-                continue;
+        let (cluster, at, group_snaps, node_snaps) = {
+            let inner = self.inner.lock().unwrap();
+            let since = inner.at.saturating_sub(window.saturating_mul(1000));
+            let mut g_snaps = Vec::with_capacity(inner.groups.len());
+            for (name, history) in &inner.groups {
+                if group.is_some_and(|wanted| wanted != name) {
+                    continue;
+                }
+                let pts: Vec<GroupPoint> = history
+                    .points
+                    .iter()
+                    .filter(|p| p.at >= since)
+                    .cloned()
+                    .collect();
+                g_snaps.push((name.clone(), history.live(), pts));
             }
-            let mut value = history.live();
-            value["series"] = group_series(&history.points, since);
-            groups.insert(name.clone(), value);
+            let mut n_snaps = Vec::with_capacity(inner.nodes.len());
+            for (name, history) in &inner.nodes {
+                let pts: Vec<NodePoint> = history
+                    .points
+                    .iter()
+                    .filter(|p| p.at >= since)
+                    .cloned()
+                    .collect();
+                n_snaps.push((name.clone(), inner.node_live(name, history), pts));
+            }
+            (inner.cluster.clone(), inner.at, g_snaps, n_snaps)
+        };
+
+        let mut groups = serde_json::Map::with_capacity(group_snaps.len());
+        for (name, mut value, pts) in group_snaps {
+            value["series"] = group_series(&pts);
+            groups.insert(name, value);
         }
-        let mut nodes = serde_json::Map::new();
-        for (name, history) in &inner.nodes {
-            let mut value = inner.node_live(name, history);
-            value["series"] = node_series(&history.points, since);
-            nodes.insert(name.clone(), value);
+        let mut nodes = serde_json::Map::with_capacity(node_snaps.len());
+        for (name, mut value, pts) in node_snaps {
+            value["series"] = node_series(&pts);
+            nodes.insert(name, value);
         }
         json!({
-            "cluster": inner.cluster,
-            "at": inner.at,
+            "cluster": cluster,
+            "at": at,
             "window_seconds": window,
             "groups": groups,
             "nodes": nodes,

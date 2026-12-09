@@ -12,7 +12,8 @@ Unix milliseconds; memory and disk sizes are bytes. Errors return
 
 | Route | Method | Description |
 |---|---|---|
-| `/api/health` | `GET` | **Unauthenticated.** Returns Uplink version, TLS state, `flare` version, active `orbit_backend` (`auto`/`cli`/`wire`), wire availability, and `metrics_stream` health. |
+| `/api/health` | `GET` | **Unauthenticated.** Liveness + honest subsystem summary (`200 OK` with `"status": "ok" \| "degraded"`, `"healthy": bool`, `"degraded_reasons"`, Uplink version, TLS state, `flare` version, `orbit_backend`, wire availability, and `metrics_stream` health). |
+| `/api/ready` | `GET` | **Unauthenticated.** Readiness probe returning the same payload as `/api/health` with `200 OK` when healthy or `503 Service Unavailable` when degraded (metrics stream down or Flare/Orbit backend unavailable). |
 | `/api/config` | `GET` | Active configuration with every secret redacted (`notify.token` → `has_token`, TLS private key omitted, API keys and Orbit controller key never returned). |
 | `/api/doctor?ssh=1` | `GET` | Runs Chaldea's preflight diagnostic checks (config, API key/TLS perms, `flare`, `orbit.toml`, ConnectX-7 RDMA links, models dir, tools, services; pass `ssh=1` to also probe peer SSH reachability). |
 | `/api/tools?check_updates=1` | `GET` | Companion tool inventory (`flare`, `astrolabe`, `hf`, `corona`, plus custom `[[tools]]` overrides). Passing `check_updates=1` runs 15-minute cached GitHub/PyPI update checks (skipping tools with `check = "none"`). |
@@ -151,7 +152,7 @@ Each completed run populates `parsed` (`smoke`, `prefill`, `decode`, `mixed`, `t
 
 | Route | Method | Description |
 |---|---|---|
-| `/api/audit?limit=100&category=...&event=...` | `GET` | Recent operator actions from `audit.jsonl`, newest first (up to 500). Filterable by `category` (`control`, `gateway`, `maintenance`, `downloads`, `benchmarks`, `cores`, `services`, `notify`) and `event` substring. |
+| `/api/audit?limit=100&category=...&event=...&count_total=1` | `GET` | Recent operator actions from `audit.jsonl`, newest first (up to 500). Filterable by `category` (`control`, `gateway`, `maintenance`, `downloads`, `benchmarks`, `cores`, `services`, `notify`) and `event` substring. Stops scanning rotated archives once `limit` is reached (`"truncated": true`); pass `count_total=1` for an exact full-archive `total`. |
 | `/api/audit/stream?category=...&event=...` | `GET` | **SSE (`entry`).** Streams operator actions in real time as they happen. |
 
 ---
@@ -347,5 +348,5 @@ Response (`201 Created`):
 - **`POST /api/gateway/sync`**: Manually fires all enabled `[[gateway_hook]]` targets (or a single named hook via `{"hook": "dsh-push"}`; returns `404` for unknown hooks and `409` for disabled hooks). Per-hook locks serialize deliveries per target without blocking unrelated hooks, so latency is bounded by the targeted hook's `timeout_seconds` (default `10s`, max `60s`). `payload = "chaldea"` webhooks include `event`, `at`, `active_models`, `added`, `removed`, `active`, and (when `[openai]` is enabled with `public_url`) `openai_url`, and record a `"gateway"` audit entry (`event = "manual_sync"`, `key = "<api-key>"`).
 - **Unified OpenAI Pass-Through Router (`[openai]`, default `0.0.0.0:7979`)**: Dedicated listener with zero `/api/*` control routes and its own inference bearer keys (`api_keys` / `api_key_env`):
   - `GET /health` — unauthenticated router health (`{"status":"ok","models":N,"endpoints":M}`).
-  - `GET /v1/models` (and `/models`) — live deduplicated OpenAI model list built directly from active rank-0 Flare endpoints (plus optional `kind = "http"` auxiliary services when `include_http_services = true`).
-  - `POST /v1/chat/completions`, `/v1/completions`, `/v1/embeddings`, `/v1/responses` — parses `"model"`, routes to the matching rank-0 endpoint (picking the least-loaded `(active + pending)` replica for replicated `TP2 + TP2` launches), and streams chunked/SSE responses directly without buffering.
+  - `GET /v1/models` (and `/models`) and `GET /v1/models/{id}` — live deduplicated OpenAI model list & single-model lookup built from active rank-0 Flare endpoints (plus optional `kind = "http"` auxiliary services when `include_http_services = true`).
+  - `POST /v1/chat/completions`, `/v1/completions`, `/v1/embeddings`, `/v1/responses` — parses `"model"` (rewriting group-name aliases to served model IDs), routes across active replicas (`TP2 + TP2` or `4× TP1`) by least `max(metrics_load, local_inflight)` with connect-failure failover to remaining healthy replicas, formats `413` body-limit errors as OpenAI JSON, and streams chunked/SSE responses directly without buffering.

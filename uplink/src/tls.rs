@@ -87,12 +87,22 @@ pub struct TlsListener {
     local_addr: SocketAddr,
     rx: mpsc::Receiver<(ServerTlsStream<TcpStream>, SocketAddr)>,
     pump: tokio::task::JoinHandle<()>,
+    shutdown_tx: Option<Arc<tokio::sync::watch::Sender<bool>>>,
 }
 
 const MAX_CONCURRENT_HANDSHAKES: usize = 64;
 
 impl TlsListener {
+    #[cfg(test)]
     pub fn new(tcp: TcpListener, acceptor: TlsAcceptor) -> std::io::Result<Self> {
+        Self::new_with_shutdown(tcp, acceptor, None)
+    }
+
+    pub fn new_with_shutdown(
+        tcp: TcpListener,
+        acceptor: TlsAcceptor,
+        shutdown_tx: Option<Arc<tokio::sync::watch::Sender<bool>>>,
+    ) -> std::io::Result<Self> {
         let local_addr = tcp.local_addr()?;
         let (tx, rx) = mpsc::channel(64);
         let sem = Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_HANDSHAKES));
@@ -137,6 +147,7 @@ impl TlsListener {
             local_addr,
             rx,
             pump,
+            shutdown_tx,
         })
     }
 }
@@ -154,7 +165,15 @@ impl Listener for TlsListener {
     async fn accept(&mut self) -> (Self::Io, Self::Addr) {
         match self.rx.recv().await {
             Some(pair) => pair,
-            None => std::future::pending().await,
+            None => {
+                // Trigger graceful shutdown if the accept pump ever terminates so the daemon
+                // exits cleanly rather than hanging silently on a bound port (CR-9).
+                eprintln!("uplink: TLS accept pump closed unexpectedly; initiating shutdown");
+                if let Some(tx) = &self.shutdown_tx {
+                    let _ = tx.send(true);
+                }
+                std::future::pending().await
+            }
         }
     }
 

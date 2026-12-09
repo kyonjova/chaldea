@@ -128,14 +128,19 @@ impl AuditBus {
 }
 
 /// Read recent audit entries seamlessly across active `audit.jsonl` and rotated archives
-/// (`audit.jsonl.1` .. `.N`) newest-first without loading the full archive DOM into RAM.
+/// (`audit.jsonl.1` .. `.N`) newest-first.
+///
+/// When `include_total` is `false` (default for `/api/audit`), stops reading older lines and
+/// rotated archive files as soon as `limit` entries are collected (plus 1 lookahead to set
+/// `truncated`), avoiding full-archive scans on every UI visit (CR-10).
 pub async fn read_entries(
     state_directory: &Path,
     keep_files: usize,
     category: Option<&str>,
     event: Option<&str>,
     limit: usize,
-) -> (Vec<Value>, usize) {
+    include_total: bool,
+) -> (Vec<Value>, usize, bool) {
     let base = state_directory.join("audit.jsonl");
     let cat_owned = category.map(str::to_owned);
     let ev_owned = event.map(str::to_owned);
@@ -149,7 +154,8 @@ pub async fn read_entries(
 
         let mut out = Vec::with_capacity(limit.min(512));
         let mut total = 0usize;
-        for path in files {
+        let mut truncated = false;
+        'files: for path in files {
             let Ok(text) = std::fs::read_to_string(&path) else {
                 continue;
             };
@@ -163,17 +169,23 @@ pub async fn read_entries(
                 if !matches_filters(&entry, cat_owned.as_deref(), ev_owned.as_deref()) {
                     continue;
                 }
-                total += 1;
                 if out.len() < limit {
+                    total += 1;
                     let cat = entry_category(&entry).to_owned();
                     if let Some(obj) = entry.as_object_mut() {
                         obj.entry("category".to_owned()).or_insert(Value::from(cat));
                     }
                     out.push(entry);
+                } else if include_total {
+                    total += 1;
+                    truncated = true;
+                } else {
+                    truncated = true;
+                    break 'files;
                 }
             }
         }
-        (out, total)
+        (out, total, truncated)
     })
     .await
     .unwrap_or_default()
@@ -256,11 +268,28 @@ mod tests {
         std::fs::write(&path, format!("{}\n", json!({"at": 3, "event": "removed", "kind": "remove"}))).unwrap();
 
         // `read_entries` seamlessly reads `.2`, `.1`, and active file newest-first!
-        let (entries, total) = read_entries(&dir, 2, Some("control"), None, 10).await;
+        let (entries, total, truncated) =
+            read_entries(&dir, 2, Some("control"), None, 10, false).await;
         assert_eq!(total, 3);
+        assert!(!truncated);
         assert_eq!(entries[0]["at"], 3);
         assert_eq!(entries[1]["at"], 2);
         assert_eq!(entries[2]["at"], 1);
+
+        // Early-exit when `limit` is reached with `include_total = false` (CR-10).
+        let (limited, lim_total, lim_trunc) =
+            read_entries(&dir, 2, Some("control"), None, 1, false).await;
+        assert_eq!(limited.len(), 1);
+        assert_eq!(limited[0]["at"], 3);
+        assert_eq!(lim_total, 1);
+        assert!(lim_trunc);
+
+        // Exact count when `include_total = true`.
+        let (exact_entries, exact_total, exact_trunc) =
+            read_entries(&dir, 2, Some("control"), None, 1, true).await;
+        assert_eq!(exact_entries.len(), 1);
+        assert_eq!(exact_total, 3);
+        assert!(exact_trunc);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

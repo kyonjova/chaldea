@@ -96,11 +96,91 @@ struct ControlState {
     cancel: Option<(u64, watch::Sender<Option<String>>)>,
 }
 
+#[derive(Deserialize)]
+struct PersistedOperation {
+    id: u64,
+    kind: String,
+    group: String,
+    #[serde(default)]
+    stops: Vec<String>,
+    state: String,
+    phase: String,
+    launch: Option<String>,
+    error: Option<String>,
+    warning: Option<String>,
+    started_at: u64,
+    finished_at: Option<u64>,
+    requested_by: String,
+    #[serde(default)]
+    log: Vec<String>,
+}
+
+fn static_kind(s: &str) -> &'static str {
+    match s {
+        "start" => "start",
+        "stop" => "stop",
+        "switch" => "switch",
+        "comfy_start" => "comfy_start",
+        "comfy_stop" => "comfy_stop",
+        "service_start" => "service_start",
+        "service_stop" => "service_stop",
+        "full_start" => "full_start",
+        "full_stop" => "full_stop",
+        "full_restart" => "full_restart",
+        _ => "operation",
+    }
+}
+
+fn static_state(s: &str) -> &'static str {
+    match s {
+        "running" => "running",
+        "succeeded" => "succeeded",
+        "failed" => "failed",
+        "cancelled" => "cancelled",
+        _ => "failed",
+    }
+}
+
+fn static_phase(s: &str) -> &'static str {
+    match s {
+        "stopping_comfy" => "stopping_comfy",
+        "stopping" => "stopping",
+        "preparing" => "preparing",
+        "starting" => "starting",
+        "loading" => "loading",
+        "starting_comfy" => "starting_comfy",
+        "serving" => "serving",
+        "ready" => "ready",
+        "stopped" => "stopped",
+        "cancelled" => "cancelled",
+        "failed" => "failed",
+        "interrupted" => "interrupted",
+        _ => "unknown",
+    }
+}
+
+fn persist_operation_file(path: &std::path::Path, op: &Operation) {
+    let Some(parent) = path.parent() else {
+        return;
+    };
+    if std::fs::create_dir_all(parent).is_err() {
+        return;
+    }
+    let Ok(bytes) = serde_json::to_vec_pretty(op) else {
+        return;
+    };
+    let tmp = path.with_extension(format!("json.tmp.{}", std::process::id()));
+    if std::fs::write(&tmp, &bytes).is_ok() {
+        let _ = std::fs::rename(&tmp, path);
+    }
+}
+
 /// The operation in progress, or the last one.
 pub struct Control {
     state: Mutex<ControlState>,
     next: AtomicU64,
     events: broadcast::Sender<OperationEvent>,
+    persist_path: Option<std::path::PathBuf>,
 }
 
 impl Default for Control {
@@ -110,6 +190,7 @@ impl Default for Control {
             state: Mutex::default(),
             next: AtomicU64::new(0),
             events,
+            persist_path: None,
         }
     }
 }
@@ -121,6 +202,93 @@ fn now_millis() -> u64 {
 }
 
 impl Control {
+    /// Load any persisted last operation from `state_directory/last-operation.json`.
+    /// If Uplink restarted while an operation was `"running"`, reconcile it to `"failed"` /
+    /// `"interrupted"` so its log and outcome are never silently lost (CR-8).
+    pub fn open(state_directory: &std::path::Path) -> Self {
+        let (events, _) = broadcast::channel(256);
+        let persist_path = state_directory.join("last-operation.json");
+        let mut current = None;
+        let mut next_id = 0u64;
+
+        if let Ok(text) = std::fs::read_to_string(&persist_path)
+            && let Ok(p) = serde_json::from_str::<PersistedOperation>(&text)
+        {
+            next_id = p.id;
+            let mut op = Operation {
+                id: p.id,
+                kind: static_kind(&p.kind),
+                group: p.group,
+                stops: p.stops,
+                state: static_state(&p.state),
+                phase: static_phase(&p.phase),
+                launch: p.launch,
+                error: p.error,
+                warning: p.warning,
+                started_at: p.started_at,
+                finished_at: p.finished_at,
+                requested_by: p.requested_by,
+                log: p.log,
+            };
+            if op.state == "running" {
+                op.state = "failed";
+                op.phase = "interrupted";
+                op.error = Some("interrupted by Uplink restart before completion".to_owned());
+                op.finished_at = Some(now_millis());
+                if op.log.len() == LOG_LINES {
+                    op.log.remove(0);
+                }
+                op.log
+                    .push("operation interrupted: Uplink restarted before completion".to_owned());
+                persist_operation_file(&persist_path, &op);
+            }
+            current = Some(op);
+        }
+
+        Self {
+            state: Mutex::new(ControlState {
+                current,
+                cancel: None,
+            }),
+            next: AtomicU64::new(next_id),
+            events,
+            persist_path: Some(persist_path),
+        }
+    }
+
+    fn persist_if_enabled(&self, op: &Operation) {
+        if let Some(path) = &self.persist_path {
+            persist_operation_file(path, op);
+        }
+    }
+
+    /// Mark any still-running operation as interrupted right before Uplink exits so its
+    /// retained log and outcome survive the restart (CR-8).
+    pub fn mark_shutdown_interrupted(&self) {
+        let updated = {
+            let mut state = self.state.lock().unwrap();
+            state
+                .current
+                .as_mut()
+                .filter(|op| op.state == "running")
+                .map(|op| {
+                    op.state = "failed";
+                    op.phase = "interrupted";
+                    op.error = Some("interrupted by Uplink shutdown".to_owned());
+                    op.finished_at = Some(now_millis());
+                    if op.log.len() == LOG_LINES {
+                        op.log.remove(0);
+                    }
+                    op.log
+                        .push("operation interrupted: Uplink shutting down".to_owned());
+                    op.clone()
+                })
+        };
+        if let Some(op) = updated {
+            self.persist_if_enabled(&op);
+            let _ = self.events.send(OperationEvent::State(Box::new(op)));
+        }
+    }
     pub fn snapshot(&self) -> Option<Operation> {
         self.state.lock().unwrap().current.clone()
     }
@@ -178,6 +346,7 @@ impl Control {
         state.current = Some(operation.clone());
         state.cancel = Some((id, tx));
         drop(state);
+        self.persist_if_enabled(&operation);
         let _ = self
             .events
             .send(OperationEvent::State(Box::new(operation.clone())));
@@ -253,6 +422,9 @@ impl Control {
             })
         };
         if let Some(op) = updated {
+            if op.state != "running" {
+                self.persist_if_enabled(&op);
+            }
             let _ = self.events.send(OperationEvent::State(Box::new(op)));
         }
     }
@@ -1291,9 +1463,23 @@ pub fn detect_thermal_throttles(live: &Value) -> Vec<(String, u64, Option<u64>, 
 /// `last_crash` with OOM attribution and sending an `ntfy` alert) plus debounced GPU
 /// thermal-throttle, node-unreachable (+ recovery), and unified low-memory alerts.
 /// Subscribes synchronously before spawning so no exit event can be missed.
+#[cfg(test)]
 pub fn spawn_exit_watcher(app: Arc<App>) -> tokio::task::JoinHandle<()> {
-    let mut rx = app.store.subscribe_exits();
-    tokio::spawn(async move {
+    let rx = app.store.subscribe_exits();
+    tokio::spawn(run_exit_watcher_with_rx(app, rx))
+}
+
+/// Long-lived future for the exit/alert watchdog (used by the background task supervisor).
+pub async fn run_exit_watcher(app: Arc<App>) {
+    let rx = app.store.subscribe_exits();
+    run_exit_watcher_with_rx(app, rx).await;
+}
+
+async fn run_exit_watcher_with_rx(
+    app: Arc<App>,
+    mut rx: broadcast::Receiver<crate::metrics::GroupExit>,
+) {
+    {
         let mut health_tick = tokio::time::interval(Duration::from_secs(10));
         health_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut last_thermal_alert: std::collections::HashMap<String, Instant> =
@@ -1526,7 +1712,7 @@ pub fn spawn_exit_watcher(app: Arc<App>) -> tokio::task::JoinHandle<()> {
                 }
             }
         }
-    })
+    }
 }
 
 /// Start `name`, a saved group. Refused while other groups hold its nodes.
@@ -3366,5 +3552,40 @@ mod tests {
         assert_eq!(low.len(), 1);
         assert_eq!(low[0].0, "spark-0");
         assert_eq!(low[0].1, 4 * gib);
+    }
+
+    #[test]
+    fn persisted_running_operation_reconciles_to_interrupted_on_restart() {
+        let dir = std::env::temp_dir().join(format!("chaldea-ctrl-rec-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let ctrl = Control::open(&dir);
+        let (op, _rx) = ctrl
+            .begin("stop", "glm53f", vec![], "stopping", None, "ops")
+            .unwrap();
+        assert_eq!(op.id, 1);
+        assert_eq!(op.state, "running");
+
+        // Simulate crash/restart before finish: reopening reconciles running -> failed/interrupted
+        // while keeping `was_expected_stop` intact for 30s and preserving the operation ID counter.
+        let reloaded = Control::open(&dir);
+        let snap = reloaded.snapshot().unwrap();
+        assert_eq!(snap.id, 1);
+        assert_eq!(snap.state, "failed");
+        assert_eq!(snap.phase, "interrupted");
+        assert!(snap.error.as_deref().unwrap_or("").contains("restart"));
+        assert!(reloaded.was_expected_stop("glm53f"));
+
+        let (op2, _rx2) = reloaded
+            .begin("start", "dsv4f", vec![], "preparing", None, "ops")
+            .unwrap();
+        assert_eq!(op2.id, 2);
+        reloaded.mark_shutdown_interrupted();
+        let snap2 = reloaded.snapshot().unwrap();
+        assert_eq!(snap2.state, "failed");
+        assert_eq!(snap2.phase, "interrupted");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

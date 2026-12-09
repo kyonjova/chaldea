@@ -94,7 +94,7 @@ impl App {
             keys: Mutex::new(keys),
             keys_reload_lock: tokio::sync::Mutex::new(()),
             flare_version,
-            control: Control::default(),
+            control: Control::open(&state_directory),
             bench: Bench::default(),
             maint: Maintenance::default(),
             tool_cache: ToolCache::default(),
@@ -284,19 +284,51 @@ fn with_host(url: &str, host: &str) -> String {
     }
 }
 
-async fn health(State(app): State<Arc<App>>) -> Json {
-    Json(json!({
-        "status": "ok",
+fn build_health_document(app: &App) -> (bool, Value) {
+    let stream_alive = app.store.alive();
+    let wire_available = app.flare.wire.as_ref().is_some_and(|w| w.is_available());
+    let backend_ok = app.flare_version.is_some() || wire_available;
+    let healthy = stream_alive && backend_ok;
+    let mut degraded_reasons: Vec<&'static str> = Vec::new();
+    if !stream_alive {
+        degraded_reasons.push("metrics_stream_down");
+    }
+    if !backend_ok {
+        degraded_reasons.push("flare_unavailable");
+    }
+    let body = json!({
+        "status": if healthy { "ok" } else { "degraded" },
+        "healthy": healthy,
+        "degraded_reasons": degraded_reasons,
         "version": env!("CARGO_PKG_VERSION"),
         "tls": app.config.tls.is_some(),
         "flare": {
             "program": app.flare.program,
             "version": app.flare_version,
             "orbit_backend": app.config.orbit_backend.as_str(),
-            "orbit_wire_available": app.flare.wire.as_ref().is_some_and(|w| w.is_available()),
+            "orbit_wire_available": wire_available,
         },
         "metrics_stream": app.store.stream(),
-    }))
+    });
+    (healthy, body)
+}
+
+/// Liveness + honest subsystem health summary (`200 OK` with `"status": "ok" | "degraded"`).
+async fn health(State(app): State<Arc<App>>) -> Json {
+    let (_, body) = build_health_document(&app);
+    Json(body)
+}
+
+/// Readiness probe: returns `200 OK` when metrics stream and Flare/Orbit backend are healthy,
+/// or `503 Service Unavailable` when degraded (CR-1).
+async fn ready(State(app): State<Arc<App>>) -> Response {
+    let (healthy, body) = build_health_document(&app);
+    let code = if healthy {
+        StatusCode::OK
+    } else {
+        StatusCode::SERVICE_UNAVAILABLE
+    };
+    (code, Json(body)).into_response()
 }
 
 /// Nodes with their memory, GPUs and the groups holding them, from the metrics stream; the
@@ -1951,23 +1983,31 @@ struct AuditQuery {
     limit: Option<usize>,
     category: Option<String>,
     event: Option<String>,
+    /// Pass `count_total=1` (or `true`) to scan all rotated archives for an exact `total`.
+    count_total: Option<String>,
 }
 
 /// Recent operator actions across rotated archives (`audit.jsonl.N..1`) and active
 /// `audit.jsonl`, newest first, with optional `category` and `event` substring filters.
 async fn get_audit(State(app): State<Arc<App>>, Query(query): Query<AuditQuery>) -> Json {
     let limit = query.limit.unwrap_or(100).clamp(1, 500);
-    let (entries, total) = audit::read_entries(
+    let include_total = query
+        .count_total
+        .as_deref()
+        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"));
+    let (entries, total, truncated) = audit::read_entries(
         &app.state_directory,
         app.config.retention.audit_keep_files,
         query.category.as_deref(),
         query.event.as_deref(),
         limit,
+        include_total,
     )
     .await;
     Json(json!({
         "entries": entries,
         "total": total,
+        "truncated": truncated,
     }))
 }
 
@@ -3060,6 +3100,7 @@ pub fn router(app: Arc<App>) -> Router {
         .route_layer(middleware::from_fn_with_state(app.clone(), authorize));
     Router::new()
         .route("/api/health", get(health))
+        .route("/api/ready", get(ready))
         .merge(protected)
         .fallback(|| async { ApiError(StatusCode::NOT_FOUND, "no such route".into()) })
         .layer(DefaultBodyLimit::max(256 * 1024))
@@ -3488,8 +3529,36 @@ mod tests {
         let (status, body) = get_json(&router, "/api/health", None).await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(body["status"], "ok");
+        assert_eq!(body["healthy"], true);
         assert_eq!(body["flare"]["version"], "flare fake");
         assert_eq!(body["metrics_stream"]["samples"], 15);
+        let (r_status, r_body) = get_json(&router, "/api/ready", None).await;
+        assert_eq!(r_status, StatusCode::OK);
+        assert_eq!(r_body["status"], "ok");
+
+        // Degraded instance (no metrics samples, no flare version) reports "degraded" and 503 on /api/ready (CR-1).
+        let deg_dir = std::env::temp_dir().join(format!("chaldea-deg-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&deg_dir);
+        std::fs::create_dir_all(&deg_dir).unwrap();
+        let mut deg_keys = Keys::open(&deg_dir).unwrap();
+        let _ = deg_keys.create("ops").unwrap();
+        let deg_app = Arc::new(App::new(
+            Config::default(),
+            Flare::cli(PathBuf::from("/nonexistent/flare"), None, Vec::new()),
+            Arc::new(Store::new()),
+            deg_keys,
+            None,
+            deg_dir.join("state"),
+        ));
+        let deg_router = super::router(deg_app);
+        let (h_status, h_body) = get_json(&deg_router, "/api/health", None).await;
+        assert_eq!(h_status, StatusCode::OK);
+        assert_eq!(h_body["status"], "degraded");
+        assert_eq!(h_body["healthy"], false);
+        let (rd_status, rd_body) = get_json(&deg_router, "/api/ready", None).await;
+        assert_eq!(rd_status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(rd_body["status"], "degraded");
+        let _ = std::fs::remove_dir_all(&deg_dir);
 
         for path in [
             "/api/cluster",

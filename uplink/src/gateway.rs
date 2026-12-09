@@ -865,106 +865,102 @@ fn diff_models(prev: &[ActiveModelEndpoint], next: &[ActiveModelEndpoint]) -> (V
     (added, removed)
 }
 
-/// Spawn a lightweight background watcher that fires enabled `[[gateway_hook]]` entries
-/// whenever the cluster's serving model topology changes. Returns `None` when no enabled
-/// hooks are configured (zero runtime overhead).
-pub fn spawn_watcher(app: Arc<App>) -> Option<tokio::task::JoinHandle<()>> {
+/// Run the gateway model-change watcher loop (used by the background task supervisor).
+pub async fn run_watcher(app: Arc<App>) {
     if !app.config.gateway_hooks.iter().any(|h| h.enabled) {
-        return None;
+        return;
     }
-    Some(tokio::spawn(async move {
-        // Wait until the metrics stream has delivered an initial sample so we capture the
-        // baseline serving models instead of firing a spurious change on startup.
-        while !app.store.has_samples() {
-            tokio::time::sleep(WATCH_POLL).await;
+    // Wait until the metrics stream has delivered an initial sample so we capture the
+    // baseline serving models instead of firing a spurious change on startup.
+    while !app.store.has_samples() {
+        tokio::time::sleep(WATCH_POLL).await;
+    }
+    // Wait up to ENRICH_GRACE for `prom::supervise` to populate model IDs & rank-0 URLs on startup.
+    let boot_deadline = Instant::now() + ENRICH_GRACE;
+    loop {
+        let eps = app.store.active_model_endpoints();
+        if eps.iter().all(|e| e.url.is_some()) || Instant::now() >= boot_deadline {
+            break;
         }
-        // Wait up to ENRICH_GRACE for `prom::supervise` to populate model IDs & rank-0 URLs on startup.
-        let boot_deadline = Instant::now() + ENRICH_GRACE;
+        tokio::time::sleep(WATCH_POLL).await;
+    }
+
+    let mut last_endpoints = crate::api::resolve_active_endpoints(&app).await;
+    let mut last_sig = signature_of(&last_endpoints);
+
+    loop {
+        tokio::time::sleep(WATCH_POLL).await;
+        let current = crate::api::resolve_active_endpoints(&app).await;
+        let sig = signature_of(&current);
+        if sig == last_sig {
+            continue;
+        }
+
+        // Sliding debounce longer than `prom::POLL_INTERVAL` (1s) so rapid transitions and
+        // Prometheus `/v1/models` enrichment settle into a single clean notification.
+        let mut candidate = current;
+        let mut candidate_sig = sig;
+        let mut stable_since = Instant::now();
+        let enrich_deadline = Instant::now() + ENRICH_GRACE;
         loop {
-            let eps = app.store.active_model_endpoints();
-            if eps.iter().all(|e| e.url.is_some()) || Instant::now() >= boot_deadline {
+            tokio::time::sleep(WATCH_POLL).await;
+            let next = crate::api::resolve_active_endpoints(&app).await;
+            let next_sig = signature_of(&next);
+            if next_sig != candidate_sig {
+                candidate = next;
+                candidate_sig = next_sig;
+                stable_since = Instant::now();
+                continue;
+            }
+            let missing_url = candidate.iter().any(|e| e.url.is_none());
+            if stable_since.elapsed() >= SLIDING_DEBOUNCE
+                && (!missing_url || Instant::now() >= enrich_deadline)
+            {
                 break;
             }
-            tokio::time::sleep(WATCH_POLL).await;
         }
 
-        let mut last_endpoints = crate::api::resolve_active_endpoints(&app).await;
-        let mut last_sig = signature_of(&last_endpoints);
-
-        loop {
-            tokio::time::sleep(WATCH_POLL).await;
-            let current = crate::api::resolve_active_endpoints(&app).await;
-            let sig = signature_of(&current);
-            if sig == last_sig {
-                continue;
-            }
-
-            // Sliding debounce longer than `prom::POLL_INTERVAL` (1s) so rapid transitions and
-            // Prometheus `/v1/models` enrichment settle into a single clean notification.
-            let mut candidate = current;
-            let mut candidate_sig = sig;
-            let mut stable_since = Instant::now();
-            let enrich_deadline = Instant::now() + ENRICH_GRACE;
-            loop {
-                tokio::time::sleep(WATCH_POLL).await;
-                let next = crate::api::resolve_active_endpoints(&app).await;
-                let next_sig = signature_of(&next);
-                if next_sig != candidate_sig {
-                    candidate = next;
-                    candidate_sig = next_sig;
-                    stable_since = Instant::now();
-                    continue;
-                }
-                let missing_url = candidate.iter().any(|e| e.url.is_none());
-                if stable_since.elapsed() >= SLIDING_DEBOUNCE
-                    && (!missing_url || Instant::now() >= enrich_deadline)
-                {
-                    break;
-                }
-            }
-
-            if candidate_sig == last_sig {
-                continue;
-            }
-
-            let (added, removed) = diff_models(&last_endpoints, &candidate);
-            last_endpoints = candidate.clone();
-            last_sig = candidate_sig;
-
-            let openai_url = app
-                .config
-                .openai
-                .enabled
-                .then_some(app.config.openai.public_url.as_deref())
-                .flatten();
-            let report = fire_hooks(
-                &app.gateway,
-                &app.config.gateway_hooks,
-                None,
-                "models_changed",
-                added,
-                removed,
-                candidate,
-                openai_url,
-            )
-            .await;
-
-            let ok_count = report.results.iter().filter(|r| r.ok).count();
-            let fail_count = report.results.len().saturating_sub(ok_count);
-            app.record_audit(
-                "gateway",
-                json!({
-                    "event": "models_changed",
-                    "active_models": report.active_models,
-                    "added": report.added,
-                    "removed": report.removed,
-                    "ok_count": ok_count,
-                    "fail_count": fail_count,
-                }),
-            )
-            .await;
+        if candidate_sig == last_sig {
+            continue;
         }
-    }))
+
+        let (added, removed) = diff_models(&last_endpoints, &candidate);
+        last_endpoints = candidate.clone();
+        last_sig = candidate_sig;
+
+        let openai_url = app
+            .config
+            .openai
+            .enabled
+            .then_some(app.config.openai.public_url.as_deref())
+            .flatten();
+        let report = fire_hooks(
+            &app.gateway,
+            &app.config.gateway_hooks,
+            None,
+            "models_changed",
+            added,
+            removed,
+            candidate,
+            openai_url,
+        )
+        .await;
+
+        let ok_count = report.results.iter().filter(|r| r.ok).count();
+        let fail_count = report.results.len().saturating_sub(ok_count);
+        app.record_audit(
+            "gateway",
+            json!({
+                "event": "models_changed",
+                "active_models": report.active_models,
+                "added": report.added,
+                "removed": report.removed,
+                "ok_count": ok_count,
+                "fail_count": fail_count,
+            }),
+        )
+        .await;
+    }
 }
 
 #[cfg(test)]
