@@ -3164,6 +3164,15 @@ pub struct RelocateCoreRequest {
     pub delete_source: bool,
 }
 
+fn build_remote_mkdir_cmd(remote_parent: &str) -> String {
+    crate::maint::shell_join(&[
+        "mkdir".to_owned(),
+        "-p".to_owned(),
+        "--".to_owned(),
+        remote_parent.to_owned(),
+    ])
+}
+
 /// Offload a core directory from the controller's `cores_dir` to cold NFS storage (`models_dir`)
 /// or directly to a peer Spark's `cores_dir` over SSH so rank-0 NVMe does not fill up.
 pub async fn relocate_local_core(
@@ -3217,6 +3226,8 @@ pub async fn relocate_local_core(
                 .args(["-a", "--"])
                 .arg(&src)
                 .arg(&dest)
+                .stdin(Stdio::null())
+                .kill_on_drop(true)
                 .status()
                 .await
                 .map_err(|e| CatalogError::Internal(format!("cp failed: {e}")))?;
@@ -3268,28 +3279,86 @@ pub async fn relocate_local_core(
                     "invalid target_node '{target_node}'"
                 )));
             }
-            let addrs = crate::ssh::load_orbit_addresses(app.config.orbit_config.as_deref());
-            let ssh_host = addrs
-                .get(target_node)
-                .cloned()
-                .unwrap_or_else(|| target_node.to_owned());
-            let remote_parent = cores_dir.display().to_string();
-            let mkdir_status = Command::new("ssh")
-                .args(["-o", "BatchMode=yes", "--", &ssh_host, "mkdir", "-p", &remote_parent])
-                .status()
-                .await
-                .map_err(|e| CatalogError::Internal(format!("ssh mkdir failed: {e}")))?;
-            if !mkdir_status.success() {
-                return Err(CatalogError::Internal(format!(
-                    "failed creating {} on peer '{}'",
-                    remote_parent, target_node
+            if !crate::api::is_known_cluster_node(app, target_node) {
+                return Err(CatalogError::BadRequest(format!(
+                    "unknown cluster node '{target_node}'"
                 )));
             }
+            if crate::api::is_local_node_name(target_node) {
+                return Err(CatalogError::BadRequest(format!(
+                    "target_node '{target_node}' is the local controller (already in cores_dir)"
+                )));
+            }
+            let orbit_cfg = app
+                .config
+                .ssh
+                .orbit_config
+                .clone()
+                .or_else(|| app.config.orbit_config.clone());
+            let addrs = tokio::task::spawn_blocking(move || {
+                crate::ssh::load_orbit_addresses(orbit_cfg.as_deref())
+            })
+            .await
+            .unwrap_or_default();
+            let candidates =
+                crate::ssh::candidate_targets(target_node, &app.config.ssh, &addrs);
+            if candidates.is_empty() {
+                return Err(CatalogError::BadRequest(format!(
+                    "no SSH target candidates resolved for '{target_node}'"
+                )));
+            }
+            let remote_parent = cores_dir.display().to_string();
+            let mkdir_cmd = build_remote_mkdir_cmd(&remote_parent);
+            let mut chosen_host: Option<String> = None;
+            let mut last_err = String::new();
+            for candidate in &candidates {
+                let mut cmd = Command::new("ssh");
+                cmd.args([
+                    "-o",
+                    "BatchMode=yes",
+                    "-o",
+                    "ConnectTimeout=10",
+                    "--",
+                    candidate,
+                    &mkdir_cmd,
+                ])
+                .stdin(Stdio::null())
+                .kill_on_drop(true);
+                match tokio::time::timeout(Duration::from_secs(30), cmd.status()).await {
+                    Ok(Ok(status)) if status.success() => {
+                        chosen_host = Some(candidate.clone());
+                        break;
+                    }
+                    Ok(Ok(status)) => {
+                        last_err = format!("ssh {candidate} mkdir exited with {status}");
+                    }
+                    Ok(Err(e)) => {
+                        last_err = format!("ssh {candidate} mkdir failed: {e}");
+                    }
+                    Err(_) => {
+                        last_err = format!("ssh {candidate} mkdir timed out after 30s");
+                    }
+                }
+            }
+            let Some(ssh_host) = chosen_host else {
+                return Err(CatalogError::Internal(format!(
+                    "failed creating {} on peer '{}': {last_err}",
+                    remote_parent, target_node
+                )));
+            };
             let remote_dest = format!("{ssh_host}:{remote_parent}/");
             let copy_status = Command::new("rsync")
-                .args(["-a", "--"])
+                .args([
+                    "-a",
+                    "-s",
+                    "-e",
+                    "ssh -o BatchMode=yes -o ConnectTimeout=10",
+                    "--",
+                ])
                 .arg(&src)
                 .arg(&remote_dest)
+                .stdin(Stdio::null())
+                .kill_on_drop(true)
                 .status()
                 .await
                 .map_err(|e| CatalogError::Internal(format!("rsync failed (is rsync installed?): {e}")))?;
@@ -4151,5 +4220,94 @@ flare run JMNI-Labs/Qwen3.8-Flash-Next-CSF-QAD-FLARE@gb10-tp2 \
             ..big_gb10
         };
         assert_eq!(infer_recommended_tp(Some(&small_gb10), &[], Some(spark_mem), 4), 1);
+    }
+
+    #[tokio::test]
+    async fn relocate_local_core_enforces_allowlist_quotes_paths_and_moves_to_cold_storage() {
+        // 1. Remote mkdir command safely shell-quotes spaces and shell metacharacters.
+        let quoted = build_remote_mkdir_cmd("/mnt/My Models/$(id)");
+        assert_eq!(quoted, "mkdir -p -- '/mnt/My Models/$(id)'");
+
+        let dir = std::env::temp_dir().join(format!("chaldea-relocate-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let cores_dir = dir.join("cores");
+        let models_dir = dir.join("cold");
+        let state_dir = dir.join("state");
+        fs::create_dir_all(cores_dir.join("demo-core")).unwrap();
+        fs::write(cores_dir.join("demo-core/weights.bin"), b"test-weights").unwrap();
+        fs::create_dir_all(&models_dir).unwrap();
+        fs::create_dir_all(&state_dir).unwrap();
+
+        let mut keys = crate::keys::Keys::open(&dir).unwrap();
+        let _ = keys.create("ops").unwrap();
+        let mut cfg = crate::config::Config {
+            flare: PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fake-flare"),
+            ..crate::config::Config::default()
+        };
+        cfg.catalog.cores_dir = Some(cores_dir.clone());
+        cfg.catalog.models_dir = models_dir.clone();
+        cfg.topology.nodes = vec!["spark-0".into(), "spark-1".into()];
+
+        let store = Arc::new(Store::new());
+        let flare = crate::flare::Flare::cli(cfg.flare.clone(), None, Vec::new());
+        let app = Arc::new(App::new(cfg, flare, store, keys, None, state_dir));
+
+        // 2. Unknown node is rejected before SSH is ever invoked.
+        let err = relocate_local_core(
+            &app,
+            "ops",
+            RelocateCoreRequest {
+                dir_name: "demo-core".into(),
+                destination: "node".into(),
+                target_node: Some("evil-host.example.com".into()),
+                delete_source: false,
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(err, CatalogError::BadRequest(ref m) if m.contains("unknown cluster node")),
+            "expected unknown cluster node error, got {err:?}"
+        );
+
+        // 3. Local controller node is rejected to prevent self-overwrite + delete_source data loss.
+        let err = relocate_local_core(
+            &app,
+            "ops",
+            RelocateCoreRequest {
+                dir_name: "demo-core".into(),
+                destination: "node".into(),
+                target_node: Some("localhost".into()),
+                delete_source: true,
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(err, CatalogError::BadRequest(ref m) if m.contains("local controller")),
+            "expected local controller error, got {err:?}"
+        );
+
+        // 4. Cold storage relocation copies directory and removes source when requested.
+        let res = relocate_local_core(
+            &app,
+            "ops",
+            RelocateCoreRequest {
+                dir_name: "demo-core".into(),
+                destination: "cold_storage".into(),
+                target_node: None,
+                delete_source: true,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(res["ok"], true);
+        assert!(!cores_dir.join("demo-core").exists());
+        assert_eq!(
+            fs::read(models_dir.join("demo-core/weights.bin")).unwrap(),
+            b"test-weights"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

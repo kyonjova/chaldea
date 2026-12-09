@@ -52,8 +52,49 @@
 			builderKv = sp.get('kv') || '';
 			builderOpen = true;
 		}
+	});
+
+	let lastGatewaySig = '';
+	let servingSignature = $derived.by(() => {
+		const running = cluster.groups
+			.filter((g) => g.state === 'running')
+			.map((g) => `${g.name}:${g.model ?? ''}`)
+			.sort()
+			.join('|');
+		const live = Object.entries(cluster.sample?.groups ?? {})
+			.filter(([, g]) => g.running && g.serving)
+			.map(([name, g]) => `${name}:${g.model ?? ''}`)
+			.sort()
+			.join('|');
+		return `${running}#${live}`;
+	});
+
+	$effect(() => {
+		const sig = servingSignature;
+		if (sig === lastGatewaySig) return;
+		lastGatewaySig = sig;
 		void loadGateway();
 	});
+
+	function resolveOpenAiEndpoint(
+		oa: GatewayStatusResponse['openai']
+	): string | null {
+		if (!oa) return null;
+		if (oa.public_url) return oa.public_url;
+		if (!oa.listen) return null;
+		const fallbackHost =
+			typeof window !== 'undefined' && window.location.hostname
+				? window.location.hostname
+				: '127.0.0.1';
+		const formattedHost =
+			fallbackHost.includes(':') && !fallbackHost.startsWith('[')
+				? `[${fallbackHost}]`
+				: fallbackHost;
+		const hostPort = oa.listen
+			.replace(/^0\.0\.0\.0(?=:)/, formattedHost)
+			.replace(/^\[::\](?=:)/, formattedHost);
+		return `http://${hostPort}/v1`;
+	}
 
 	async function loadGateway() {
 		try {
@@ -74,19 +115,22 @@
 				headers: { 'Content-Type': 'application/json' },
 				body: JSON.stringify(hookName ? { hook: hookName } : {})
 			});
-			const data = (await res.json()) as GatewaySyncReport & { error?: string };
+			const data = (await res.json().catch(() => ({}))) as Partial<GatewaySyncReport> & {
+				error?: string;
+			};
 			if (!res.ok) {
 				cluster.pushToast('err', data.error || `Gateway sync failed (${res.status})`);
 				return;
 			}
-			const okCount = data.results.filter((r) => r.ok).length;
-			const failCount = data.results.length - okCount;
-			if (data.results.length === 0) {
+			const results = data.results ?? [];
+			const okCount = results.filter((r) => r.ok).length;
+			const failCount = results.length - okCount;
+			if (results.length === 0) {
 				cluster.pushToast('ok', 'No enabled gateway hooks to sync');
 			} else if (failCount === 0) {
 				cluster.pushToast('ok', `Synced ${okCount} gateway hook(s)`);
 			} else {
-				const firstErr = data.results.find((r) => !r.ok)?.error ?? 'check hook logs';
+				const firstErr = results.find((r) => !r.ok)?.error ?? 'check hook logs';
 				cluster.pushToast('err', `Gateway sync: ${okCount} ok, ${failCount} failed (${firstErr})`);
 			}
 			await loadGateway();
@@ -241,9 +285,9 @@
 	<!-- Unified OpenAI Router & Gateway Sync Bar -->
 	{#if gateway && (gateway.openai?.enabled || gateway.hooks.length > 0)}
 		{@const oa = gateway.openai}
-		{@const endpointUrl =
-			oa?.public_url || (oa?.listen ? `http://${oa.listen.replace('0.0.0.0', '127.0.0.1')}/v1` : null)}
+		{@const endpointUrl = resolveOpenAiEndpoint(oa)}
 		{@const maxReplicas = Math.max(0, ...(oa?.routes.map((r) => r.replicas) ?? [0]))}
+		{@const failedHooks = gateway.hooks.filter((h) => h.enabled && h.last_ok === false && h.last_error)}
 		<div
 			class="cockpit-card flex flex-col gap-2.5 p-3.5 text-xs sm:flex-row sm:items-center sm:justify-between"
 			style="border-color: color-mix(in srgb, var(--c-accent) 40%, var(--c-border))"
@@ -289,30 +333,58 @@
 
 				{#if gateway.hooks.length > 0}
 					<div class="flex flex-wrap items-center gap-1.5">
-						{#each gateway.hooks as h (h.name)}
-							<span
-								class="inline-flex items-center gap-1 rounded-full border px-2 py-0.5 font-mono text-[11px]"
-								style="border-color: var(--c-border); color: {!h.enabled
-									? 'var(--c-muted)'
-									: h.last_ok === false
-										? 'var(--c-crimson)'
-										: h.last_ok === true
-											? 'var(--c-ok)'
-											: 'var(--c-subtext)'}"
-								title={h.last_error || h.url || h.kind}
-							>
-								{#if h.last_ok === true}
-									<CheckCircle2 class="h-3 w-3" />
-								{:else if h.last_ok === false}
-									<XCircle class="h-3 w-3" />
-								{:else}
+						{#each gateway.hooks as h, idx (`${idx}:${h.name}`)}
+							{@const pillColor = !h.enabled
+								? 'var(--c-muted)'
+								: h.last_ok === false
+									? 'var(--c-crimson)'
+									: h.last_ok === true
+										? 'var(--c-ok)'
+										: 'var(--c-subtext)'}
+							{#if h.enabled}
+								<button
+									type="button"
+									disabled={syncingGateways}
+									class="inline-flex items-center gap-1 rounded-full border px-2 py-0.5 font-mono text-[11px] transition hover:bg-white/5 disabled:opacity-50"
+									style="border-color: var(--c-border); color: {pillColor}"
+									title={h.last_error
+										? `${h.last_error} (click to retry)`
+										: `Click to sync ${h.name}${h.url ? ` (${h.url})` : ''}`}
+									onclick={() => syncGateways(h.name)}
+								>
+									{#if h.last_ok === true}
+										<CheckCircle2 class="h-3 w-3" />
+									{:else if h.last_ok === false}
+										<XCircle class="h-3 w-3" />
+									{:else}
+										<Webhook class="h-3 w-3" />
+									{/if}
+									<span>{h.name}</span>
+									{#if h.last_latency_ms != null}
+										<span style="color: var(--c-muted)">{h.last_latency_ms}ms</span>
+									{/if}
+								</button>
+							{:else}
+								<span
+									class="inline-flex items-center gap-1 rounded-full border px-2 py-0.5 font-mono text-[11px] opacity-70"
+									style="border-color: var(--c-border); color: {pillColor}"
+									title={`Disabled (${h.url || h.kind})`}
+								>
 									<Webhook class="h-3 w-3" />
-								{/if}
-								<span>{h.name}</span>
-								{#if h.last_latency_ms != null}
-									<span style="color: var(--c-muted)">{h.last_latency_ms}ms</span>
-								{/if}
-							</span>
+									<span>{h.name}</span>
+									<span style="color: var(--c-muted)">off</span>
+								</span>
+							{/if}
+						{/each}
+					</div>
+				{/if}
+
+				{#if failedHooks.length > 0}
+					<div class="space-y-0.5 font-mono text-[11px]" style="color: var(--c-crimson)">
+						{#each failedHooks as fh, idx (`err:${idx}:${fh.name}`)}
+							<p class="truncate">
+								<span class="font-semibold">{fh.name}:</span> {fh.last_error}
+							</p>
 						{/each}
 					</div>
 				{/if}

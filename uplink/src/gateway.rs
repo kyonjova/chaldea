@@ -28,7 +28,8 @@ use crate::metrics::ActiveModelEndpoint;
 use crate::prom::{format_host_header, parse_http_url};
 
 const WATCH_POLL: Duration = Duration::from_millis(500);
-const DEBOUNCE: Duration = Duration::from_millis(500);
+const SLIDING_DEBOUNCE: Duration = Duration::from_millis(1500);
+const ENRICH_GRACE: Duration = Duration::from_millis(2500);
 const MAX_RESPONSE_BYTES: u64 = 64 * 1024;
 const MAX_ERROR_SNIPPET: usize = 240;
 
@@ -54,9 +55,13 @@ fn sanitize_method(raw: &str) -> Result<&'static str, String> {
 
 fn split_http_url(url: &str) -> Option<(String, u16, String)> {
     let rest = url.trim().strip_prefix("http://")?;
-    let (authority, path) = match rest.split_once('/') {
-        Some((a, p)) => (a, format!("/{p}")),
-        None => (rest, "/".to_owned()),
+    let without_frag = rest.split_once('#').map_or(rest, |(before, _)| before);
+    let (authority, path) = match without_frag.find(['/', '?']) {
+        Some(idx) if without_frag.as_bytes()[idx] == b'/' => {
+            (&without_frag[..idx], without_frag[idx..].to_owned())
+        }
+        Some(idx) => (&without_frag[..idx], format!("/{}", &without_frag[idx..])),
+        None => (without_frag, "/".to_owned()),
     };
     let (host, port) = parse_http_url(&format!("http://{authority}"))?;
     Some((host, port, path))
@@ -82,13 +87,81 @@ fn resolve_token(hook: &GatewayHookConfig) -> Option<String> {
         .filter(|v| !v.is_empty())
 }
 
-fn effective_hook_name(hook: &GatewayHookConfig, idx: usize) -> String {
+fn raw_hook_name(hook: &GatewayHookConfig, idx: usize) -> String {
     let trimmed = hook.name.trim();
     if trimmed.is_empty() {
         format!("hook-{}", idx + 1)
     } else {
         trimmed.to_owned()
     }
+}
+
+/// Compute deterministic, collision-free names for configured `[[gateway_hook]]` entries.
+pub fn effective_hook_names(hooks: &[GatewayHookConfig]) -> Vec<String> {
+    let mut seen: BTreeMap<String, usize> = BTreeMap::new();
+    hooks
+        .iter()
+        .enumerate()
+        .map(|(idx, hook)| {
+            let base = raw_hook_name(hook, idx);
+            let count = seen.entry(base.clone()).or_insert(0);
+            *count += 1;
+            if *count == 1 {
+                base
+            } else {
+                format!("{base}#{}", *count)
+            }
+        })
+        .collect()
+}
+
+/// Validate `[[gateway_hook]]` entries at startup and return human-readable warnings for any
+/// misconfiguration (duplicate names, missing URL/command, unsupported scheme or HTTP method).
+pub fn validate_hooks(hooks: &[GatewayHookConfig]) -> Vec<String> {
+    let mut warnings = Vec::new();
+    let mut seen = BTreeSet::new();
+    for (idx, hook) in hooks.iter().enumerate() {
+        let base = raw_hook_name(hook, idx);
+        if !seen.insert(base.clone()) {
+            warnings.push(format!(
+                "duplicate [[gateway_hook]] name '{base}' (disambiguated at runtime)"
+            ));
+        }
+        if !hook.enabled {
+            continue;
+        }
+        match hook.kind {
+            GatewayHookKind::Webhook => {
+                match hook.url.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                    None => warnings.push(format!(
+                        "gateway hook '{base}' (webhook) is missing 'url'"
+                    )),
+                    Some(u) if !u.starts_with("http://") && !u.starts_with("https://") => {
+                        warnings.push(format!(
+                            "gateway hook '{base}' has unsupported webhook URL scheme '{u}'"
+                        ));
+                    }
+                    Some(u) if u.starts_with("http://") && split_http_url(u).is_none() => {
+                        warnings.push(format!(
+                            "gateway hook '{base}' has invalid webhook URL '{u}'"
+                        ));
+                    }
+                    Some(_) => {}
+                }
+                if let Err(err) = sanitize_method(&hook.method) {
+                    warnings.push(format!("gateway hook '{base}': {err}"));
+                }
+            }
+            GatewayHookKind::Command => {
+                if hook.command.is_empty() {
+                    warnings.push(format!(
+                        "gateway hook '{base}' (command) has empty 'command' array"
+                    ));
+                }
+            }
+        }
+    }
+    warnings
 }
 
 fn unique_sorted_models(active: &[ActiveModelEndpoint]) -> Vec<String> {
@@ -145,6 +218,8 @@ struct GatewayInner {
 #[derive(Default)]
 pub struct GatewayState {
     inner: Mutex<GatewayInner>,
+    /// Serializes webhook/command sync waves so manual and automatic updates never race out of order.
+    deliver_lock: tokio::sync::Mutex<()>,
 }
 
 impl GatewayState {
@@ -171,11 +246,11 @@ impl GatewayState {
         active: &[ActiveModelEndpoint],
     ) -> Value {
         let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let names = effective_hook_names(hooks);
         let hook_rows: Vec<Value> = hooks
             .iter()
-            .enumerate()
-            .map(|(idx, hook)| {
-                let name = effective_hook_name(hook, idx);
+            .zip(names)
+            .map(|(hook, name)| {
                 let rec = inner.records.get(&name);
                 json!({
                     "name": name,
@@ -214,18 +289,24 @@ pub fn build_payload(
     added: &[String],
     removed: &[String],
     active: &[ActiveModelEndpoint],
+    openai_url: Option<&str>,
 ) -> Value {
-    json!({
+    let mut obj = json!({
         "event": event,
         "at": at,
         "active_models": unique_sorted_models(active),
         "added": added,
         "removed": removed,
         "active": active,
-    })
+    });
+    if let Some(url) = openai_url.map(str::trim).filter(|s| !s.is_empty()) {
+        obj["openai_url"] = json!(url);
+    }
+    obj
 }
 
-/// Deliver one sync event to all enabled hooks (or a single named hook when `filter_name` is set).
+/// Deliver one sync event to all enabled hooks (or a single named enabled hook when `filter_name` is set).
+#[allow(clippy::too_many_arguments)]
 pub async fn fire_hooks(
     state: &GatewayState,
     hooks: &[GatewayHookConfig],
@@ -234,20 +315,23 @@ pub async fn fire_hooks(
     added: Vec<String>,
     removed: Vec<String>,
     active: Vec<ActiveModelEndpoint>,
+    openai_url: Option<&str>,
 ) -> SyncReport {
+    let _deliver_guard = state.deliver_lock.lock().await;
     let at = now_millis();
     let active_models = unique_sorted_models(&active);
-    let payload_val = build_payload(event, at, &added, &removed, &active);
+    let payload_val = build_payload(event, at, &added, &removed, &active, openai_url);
     let payload_json = payload_val.to_string();
 
+    let names = effective_hook_names(hooks);
     let mut handles = Vec::new();
-    for (idx, hook) in hooks.iter().enumerate() {
-        let name = effective_hook_name(hook, idx);
-        if let Some(target) = filter_name {
-            if name != target {
-                continue;
-            }
-        } else if !hook.enabled {
+    for (hook, name) in hooks.iter().zip(names) {
+        if !hook.enabled {
+            continue;
+        }
+        if let Some(target) = filter_name
+            && name != target
+        {
             continue;
         }
         let hook_cloned = hook.clone();
@@ -451,36 +535,82 @@ async fn send_http_webhook(
                 .map_err(|e| (None, format!("write error: {e}")))?;
         }
 
-        let mut resp = Vec::new();
-        stream
-            .take(MAX_RESPONSE_BYTES)
-            .read_to_end(&mut resp)
-            .await
-            .map_err(|e| (None, format!("read error: {e}")))?;
-        let text = String::from_utf8_lossy(&resp);
-        let status = text
-            .lines()
+        // Read response headers first so keep-alive servers that ignore `Connection: close`
+        // do not hang until timeout after sending `200 OK` + `Content-Length: 0`.
+        let mut resp = Vec::with_capacity(1024);
+        let mut tmp = [0u8; 4096];
+        let header_end = loop {
+            if let Some(pos) = resp.windows(4).position(|w| w == b"\r\n\r\n") {
+                break Some(pos);
+            }
+            if resp.len() >= MAX_RESPONSE_BYTES as usize {
+                break None;
+            }
+            match stream.read(&mut tmp).await {
+                Ok(0) => break None,
+                Ok(n) => {
+                    let take = n.min(MAX_RESPONSE_BYTES as usize - resp.len());
+                    resp.extend_from_slice(&tmp[..take]);
+                }
+                Err(e) => return Err((None, format!("read error: {e}"))),
+            }
+        };
+
+        let head_bytes = match header_end {
+            Some(pos) => &resp[..pos],
+            None => &resp[..],
+        };
+        let head_text = String::from_utf8_lossy(head_bytes);
+        let mut head_lines = head_text.lines();
+        let status = head_lines
             .next()
             .and_then(|l| l.split_whitespace().nth(1))
             .and_then(|c| c.parse::<u16>().ok())
             .unwrap_or(0);
         if (200..300).contains(&status) {
-            Ok(status)
-        } else {
-            let body_snippet = text
-                .split_once("\r\n\r\n")
-                .map(|(_, b)| b.trim())
-                .unwrap_or("")
-                .chars()
-                .take(MAX_ERROR_SNIPPET)
-                .collect::<String>();
-            let detail = if body_snippet.is_empty() {
-                format!("webhook returned HTTP {status}")
-            } else {
-                format!("webhook returned HTTP {status}: {body_snippet}")
-            };
-            Err((Some(status).filter(|&s| s > 0), detail))
+            return Ok(status);
         }
+
+        let mut content_length: Option<usize> = None;
+        for line in head_lines {
+            if let Some((k, v)) = line.split_once(':')
+                && k.trim().eq_ignore_ascii_case("content-length")
+                && let Ok(n) = v.trim().parse::<usize>()
+            {
+                content_length = Some(n);
+            }
+        }
+        let body_start = header_end.map_or(resp.len(), |pos| pos + 4);
+        let mut body_bytes = resp[body_start..].to_vec();
+        let max_body = content_length
+            .unwrap_or(MAX_RESPONSE_BYTES as usize)
+            .min(MAX_RESPONSE_BYTES as usize);
+        if body_bytes.len() < max_body {
+            let drain_limit = Duration::from_secs(1).min(timeout);
+            let _ = tokio::time::timeout(drain_limit, async {
+                while body_bytes.len() < max_body {
+                    match stream.read(&mut tmp).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            let take = n.min(max_body - body_bytes.len());
+                            body_bytes.extend_from_slice(&tmp[..take]);
+                        }
+                    }
+                }
+            })
+            .await;
+        }
+        let body_snippet = String::from_utf8_lossy(&body_bytes)
+            .trim()
+            .chars()
+            .take(MAX_ERROR_SNIPPET)
+            .collect::<String>();
+        let detail = if body_snippet.is_empty() {
+            format!("webhook returned HTTP {status}")
+        } else {
+            format!("webhook returned HTTP {status}: {body_snippet}")
+        };
+        Err((Some(status).filter(|&s| s > 0), detail))
     })
     .await
     .map_err(|_| (None, format!("webhook timed out after {}s", timeout.as_secs())))?
@@ -527,6 +657,12 @@ fn write_curl_headers_config(
         let k_clean = sanitize_header(k);
         let k_trim = k_clean.trim();
         if k_trim.is_empty() || k_trim.contains(':') {
+            continue;
+        }
+        if k_trim.eq_ignore_ascii_case("host")
+            || k_trim.eq_ignore_ascii_case("content-length")
+            || k_trim.eq_ignore_ascii_case("connection")
+        {
             continue;
         }
         if k_trim.eq_ignore_ascii_case("content-type") {
@@ -591,16 +727,24 @@ async fn send_curl_webhook(
         .spawn()
         .map_err(|e| (None, format!("cannot run curl for https webhook: {e}")))?;
     let body_bytes = body.as_bytes().to_vec();
-    let out = tokio::time::timeout(timeout + Duration::from_secs(2), async {
-        if let Some(mut stdin) = child.stdin.take() {
+    let stdin_writer = child.stdin.take().map(|mut stdin| {
+        tokio::spawn(async move {
             let _ = stdin.write_all(&body_bytes).await;
-            drop(stdin);
-        }
-        child.wait_with_output().await
-    })
-    .await
-    .map_err(|_| (None, format!("https webhook timed out after {}s", timeout.as_secs())))?
-    .map_err(|e| (None, format!("curl error: {e}")))?;
+            let _ = stdin.shutdown().await;
+        })
+    });
+    let out = tokio::time::timeout(timeout + Duration::from_secs(2), child.wait_with_output())
+        .await
+        .map_err(|_| {
+            if let Some(handle) = &stdin_writer {
+                handle.abort();
+            }
+            (None, format!("https webhook timed out after {}s", timeout.as_secs()))
+        })?
+        .map_err(|e| (None, format!("curl error: {e}")))?;
+    if let Some(handle) = stdin_writer {
+        let _ = handle.await;
+    }
 
     let stdout = String::from_utf8_lossy(&out.stdout);
     let (resp_body, code_str) = stdout.rsplit_once('\n').unwrap_or(("", stdout.trim()));
@@ -712,32 +856,65 @@ pub fn spawn_watcher(app: Arc<App>) -> Option<tokio::task::JoinHandle<()>> {
         while !app.store.has_samples() {
             tokio::time::sleep(WATCH_POLL).await;
         }
-        // Give `prom::supervise` one tick to populate model IDs from `/v1/models` on startup.
-        tokio::time::sleep(Duration::from_secs(1)).await;
+        // Wait up to ENRICH_GRACE for `prom::supervise` to populate model IDs & rank-0 URLs on startup.
+        let boot_deadline = Instant::now() + ENRICH_GRACE;
+        loop {
+            let eps = app.store.active_model_endpoints();
+            if eps.iter().all(|e| e.url.is_some()) || Instant::now() >= boot_deadline {
+                break;
+            }
+            tokio::time::sleep(WATCH_POLL).await;
+        }
 
-        let mut last_endpoints = app.store.active_model_endpoints();
+        let mut last_endpoints = crate::api::resolve_active_endpoints(&app).await;
         let mut last_sig = signature_of(&last_endpoints);
 
         loop {
             tokio::time::sleep(WATCH_POLL).await;
-            let current = app.store.active_model_endpoints();
+            let current = crate::api::resolve_active_endpoints(&app).await;
             let sig = signature_of(&current);
             if sig == last_sig {
                 continue;
             }
 
-            // Short debounce so rapid state transitions settle into one clean notification.
-            tokio::time::sleep(DEBOUNCE).await;
-            let settled = app.store.active_model_endpoints();
-            let settled_sig = signature_of(&settled);
-            if settled_sig == last_sig {
+            // Sliding debounce longer than `prom::POLL_INTERVAL` (1s) so rapid transitions and
+            // Prometheus `/v1/models` enrichment settle into a single clean notification.
+            let mut candidate = current;
+            let mut candidate_sig = sig;
+            let mut stable_since = Instant::now();
+            let enrich_deadline = Instant::now() + ENRICH_GRACE;
+            loop {
+                tokio::time::sleep(WATCH_POLL).await;
+                let next = crate::api::resolve_active_endpoints(&app).await;
+                let next_sig = signature_of(&next);
+                if next_sig != candidate_sig {
+                    candidate = next;
+                    candidate_sig = next_sig;
+                    stable_since = Instant::now();
+                    continue;
+                }
+                let missing_url = candidate.iter().any(|e| e.url.is_none());
+                if stable_since.elapsed() >= SLIDING_DEBOUNCE
+                    && (!missing_url || Instant::now() >= enrich_deadline)
+                {
+                    break;
+                }
+            }
+
+            if candidate_sig == last_sig {
                 continue;
             }
 
-            let (added, removed) = diff_models(&last_endpoints, &settled);
-            last_endpoints = settled.clone();
-            last_sig = settled_sig;
+            let (added, removed) = diff_models(&last_endpoints, &candidate);
+            last_endpoints = candidate.clone();
+            last_sig = candidate_sig;
 
+            let openai_url = app
+                .config
+                .openai
+                .enabled
+                .then_some(app.config.openai.public_url.as_deref())
+                .flatten();
             let report = fire_hooks(
                 &app.gateway,
                 &app.config.gateway_hooks,
@@ -745,7 +922,8 @@ pub fn spawn_watcher(app: Arc<App>) -> Option<tokio::task::JoinHandle<()>> {
                 "models_changed",
                 added,
                 removed,
-                settled,
+                candidate,
+                openai_url,
             )
             .await;
 
@@ -754,7 +932,7 @@ pub fn spawn_watcher(app: Arc<App>) -> Option<tokio::task::JoinHandle<()>> {
             app.record_audit(
                 "gateway",
                 json!({
-                    "action": "models_changed",
+                    "event": "models_changed",
                     "active_models": report.active_models,
                     "added": report.added,
                     "removed": report.removed,
@@ -848,6 +1026,7 @@ mod tests {
             vec!["Deepseek-V4.1-Flash-1017".into()],
             vec!["GLM-5.3-Flash".into()],
             active.clone(),
+            Some("http://192.0.2.10:7979/v1"),
         )
         .await;
 
@@ -860,6 +1039,7 @@ mod tests {
         assert_eq!(custom, "dsh-sync");
         assert_eq!(ct, "application/json");
         assert_eq!(body["event"], "models_changed");
+        assert_eq!(body["openai_url"], "http://192.0.2.10:7979/v1");
         assert_eq!(body["added"], json!(["Deepseek-V4.1-Flash-1017"]));
         assert_eq!(body["removed"], json!(["GLM-5.3-Flash"]));
         assert_eq!(body["active"][0]["group"], "dsv4f");
@@ -925,7 +1105,17 @@ mod tests {
             },
         ];
         let state = GatewayState::default();
-        let report = fire_hooks(&state, &hooks, None, "manual_sync", vec![], vec![], vec![]).await;
+        let report = fire_hooks(
+            &state,
+            &hooks,
+            None,
+            "manual_sync",
+            vec![],
+            vec![],
+            vec![],
+            None,
+        )
+        .await;
 
         assert_eq!(report.results.len(), 2);
         let ok_res = report.results.iter().find(|r| r.name == "bifrost").unwrap();
@@ -977,6 +1167,7 @@ mod tests {
             vec!["GLM-5.3-Flash".into()],
             vec![],
             active,
+            None,
         )
         .await;
 
@@ -989,5 +1180,87 @@ mod tests {
         assert_eq!(parts[1], "GLM-5.3-Flash");
         let parsed: Value = serde_json::from_str(parts[2]).unwrap();
         assert_eq!(parsed["active_models"], json!(["GLM-5.3-Flash"]));
+    }
+
+    #[tokio::test]
+    async fn split_url_validation_curl_config_and_keep_alive_webhook() {
+        // 1. split_http_url strips fragments and handles query without slash.
+        assert_eq!(
+            split_http_url("http://192.0.2.10:8080?refresh=1#frag"),
+            Some(("192.0.2.10".into(), 8080, "/?refresh=1".into()))
+        );
+        assert_eq!(
+            split_http_url("http://192.0.2.10:8080/api/sync?x=1#top"),
+            Some(("192.0.2.10".into(), 8080, "/api/sync?x=1".into()))
+        );
+
+        // 2. Duplicate names are disambiguated and flagged by validate_hooks.
+        let dup_hooks = vec![
+            GatewayHookConfig {
+                name: "gw".into(),
+                enabled: true,
+                kind: GatewayHookKind::Webhook,
+                url: Some("http://127.0.0.1:8080/sync".into()),
+                ..GatewayHookConfig::default()
+            },
+            GatewayHookConfig {
+                name: "gw".into(),
+                enabled: true,
+                kind: GatewayHookKind::Command,
+                command: vec![],
+                ..GatewayHookConfig::default()
+            },
+        ];
+        assert_eq!(effective_hook_names(&dup_hooks), vec!["gw", "gw#2"]);
+        let warns = validate_hooks(&dup_hooks);
+        assert!(warns.iter().any(|w| w.contains("duplicate")));
+        assert!(warns.iter().any(|w| w.contains("empty 'command'")));
+
+        // 3. write_curl_headers_config escapes values, filters hop/host headers, sets 0600, cleans up.
+        let mut hdrs = BTreeMap::new();
+        hdrs.insert("Host".into(), "evil.example".into());
+        hdrs.insert("Content-Length".into(), "999".into());
+        hdrs.insert("X-Custom".into(), "a\"b\\c\r\nInjected: 1".into());
+        let path = {
+            let guard = write_curl_headers_config(Some("tok\"1"), &hdrs, true).unwrap();
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&guard.0).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+            let txt = std::fs::read_to_string(&guard.0).unwrap();
+            assert!(!txt.contains("evil.example"));
+            assert!(!txt.contains("Content-Length"));
+            assert!(txt.contains("header = \"X-Custom: a\\\"b\\\\cInjected: 1\""));
+            assert!(txt.contains("header = \"Authorization: Bearer tok\\\"1\""));
+            guard.0.clone()
+        };
+        assert!(!path.exists(), "TempFileGuard must delete curl config on drop");
+
+        // 4. Keep-alive HTTP server that ignores `Connection: close` still returns 200 immediately.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let ka_srv = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 1024];
+            let _ = sock.read(&mut buf).await;
+            let _ = sock
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: keep-alive\r\n\r\n")
+                .await;
+            // Hold socket open far longer than the webhook timeout to prove we don't hang on EOF.
+            tokio::time::sleep(Duration::from_secs(30)).await;
+        });
+        let started = Instant::now();
+        let status = send_http_webhook(
+            &format!("http://{addr}/ping"),
+            "POST",
+            None,
+            &BTreeMap::new(),
+            "",
+            Duration::from_secs(5),
+        )
+        .await
+        .unwrap();
+        assert_eq!(status, 200);
+        assert!(started.elapsed() < Duration::from_secs(2));
+        ka_srv.abort();
     }
 }

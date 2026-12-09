@@ -343,3 +343,6 @@ start/stop script.
         supporting outbound `webhook` (`POST`/`PUT`, `chaldea` JSON or `empty` payload,
         `http://` TCP & `https://` `curl -K` auth) and `command` hooks, surfaced in Aurora's
         Models page (Unified Endpoint bar + Sync Gateways button) and System audit/config views.
+      - [ ] **Scheduled models purge (future):** Scheduled/cron-driven cleanup of stale
+        local model cores or cache purge across cluster nodes (respecting active/running
+        groups and retention policies).

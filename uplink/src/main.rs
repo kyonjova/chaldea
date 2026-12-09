@@ -834,11 +834,16 @@ async fn serve(directory: PathBuf, state_dir: PathBuf, uplink: Uplink) -> Result
         store,
     ));
     let crash_watcher = control::spawn_exit_watcher(app.clone());
+    for warn in gateway::validate_hooks(&app.config.gateway_hooks) {
+        eprintln!("uplink: WARNING: {warn}");
+    }
     let gateway_watcher = gateway::spawn_watcher(app.clone());
     let (shutdown_tx, mut shutdown_rx) = tokio::sync::watch::channel(false);
+    let shutdown_tx = Arc::new(shutdown_tx);
+    let signal_tx = shutdown_tx.clone();
     let signal_task = tokio::spawn(async move {
         shutdown_signal().await;
-        let _ = shutdown_tx.send(true);
+        let _ = signal_tx.send(true);
     });
     let mut graceful_rx = shutdown_rx.clone();
     let openai_server = if app.config.openai.enabled {
@@ -850,12 +855,19 @@ async fn serve(directory: PathBuf, state_dir: PathBuf, uplink: Uplink) -> Result
             .local_addr()
             .map(|a| a.to_string())
             .unwrap_or_else(|_| openai_listen.clone());
+        let key_count = openai::configured_key_count(&app.config.openai);
         let auth_mode = if app.config.openai.require_auth {
-            format!("bearer ({} key(s))", openai::configured_key_count(&app.config.openai))
+            format!("bearer ({key_count} key(s))")
         } else {
             "open".to_owned()
         };
         eprintln!("uplink: serving OpenAI router on http://{openai_addr}/v1 (auth: {auth_mode})");
+        if app.config.openai.require_auth && key_count == 0 {
+            eprintln!(
+                "uplink: WARNING: [openai].require_auth = true but 0 API keys are configured \
+                 (set api_keys or api_key_env); all /v1/* requests will return 503"
+            );
+        }
         let openai_router = openai::router(app.clone());
         let mut openai_shutdown_rx = shutdown_rx.clone();
         Some(tokio::spawn(async move {
@@ -901,14 +913,21 @@ async fn serve(directory: PathBuf, state_dir: PathBuf, uplink: Uplink) -> Result
             } => Ok(()),
         }
     };
+    let _ = shutdown_tx.send(true);
     signal_task.abort();
+    if let Some(mut task) = openai_server {
+        // Give active OpenAI streaming responses up to 10s to drain before aborting.
+        if tokio::time::timeout(Duration::from_secs(10), &mut task)
+            .await
+            .is_err()
+        {
+            task.abort();
+        }
+    }
     watcher.abort();
     prom_watcher.abort();
     crash_watcher.abort();
     if let Some(task) = gateway_watcher {
-        task.abort();
-    }
-    if let Some(task) = openai_server {
         task.abort();
     }
     services_watcher.abort();

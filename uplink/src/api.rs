@@ -2125,19 +2125,24 @@ async fn get_config(State(app): State<Arc<App>>) -> Json {
             "max_body_bytes": cfg.openai.max_body_bytes,
             "connect_timeout_seconds": cfg.openai.connect_timeout_seconds,
         },
-        "gateway_hooks": cfg.gateway_hooks.iter().map(|h| json!({
-            "name": h.name,
-            "enabled": h.enabled,
-            "kind": h.kind.as_str(),
-            "url": h.url,
-            "method": h.method,
-            "payload": h.payload.as_str(),
-            "has_token": h.token.is_some() || h.token_env.is_some(),
-            "token_env": h.token_env,
-            "header_names": h.headers.keys().collect::<Vec<_>>(),
-            "has_command": !h.command.is_empty(),
-            "timeout_seconds": h.timeout_seconds,
-        })).collect::<Vec<_>>(),
+        "gateway_hooks": cfg
+            .gateway_hooks
+            .iter()
+            .zip(gateway::effective_hook_names(&cfg.gateway_hooks))
+            .map(|(h, name)| json!({
+                "name": name,
+                "enabled": h.enabled,
+                "kind": h.kind.as_str(),
+                "url": h.url,
+                "method": h.method,
+                "payload": h.payload.as_str(),
+                "has_token": h.token.is_some() || h.token_env.is_some(),
+                "token_env": h.token_env,
+                "header_names": h.headers.keys().collect::<Vec<_>>(),
+                "has_command": !h.command.is_empty(),
+                "timeout_seconds": h.timeout_seconds,
+            }))
+            .collect::<Vec<_>>(),
         "services_count": app.services.list_configs().len(),
         "tools_overrides_count": cfg.tools.len(),
     }))
@@ -2150,9 +2155,35 @@ struct GatewaySyncRequest {
     hook: Option<String>,
 }
 
+/// Resolve all currently serving endpoints' URLs using `[uplink].public_host` (for controller
+/// rank-0) and cached `orbit.toml` peer IPs (for peer rank-0), so external gateways and Aurora
+/// receive LAN-reachable URLs rather than raw hostnames or `127.0.0.1`.
+pub(crate) async fn resolve_active_endpoints(
+    app: &App,
+) -> Vec<crate::metrics::ActiveModelEndpoint> {
+    let mut active = app.store.active_model_endpoints();
+    if active.is_empty() {
+        return active;
+    }
+    let orbit_addrs = app.openai.orbit_addrs_snapshot(app).await;
+    let controller_node = app.config.topology.nodes.first().map(String::as_str);
+    for ep in &mut active {
+        if let Some(raw_url) = ep.url.as_deref() {
+            ep.url = Some(resolve_group_display_url(
+                app,
+                raw_url,
+                ep.rank0_node.as_deref(),
+                controller_node,
+                &orbit_addrs,
+            ));
+        }
+    }
+    active
+}
+
 /// Inspect configured gateway sync hooks, OpenAI router status, and live serving model endpoints.
 async fn get_gateway(State(app): State<Arc<App>>) -> Json {
-    let active = app.store.active_model_endpoints();
+    let active = resolve_active_endpoints(&app).await;
     let mut snap = app.gateway.snapshot(&app.config.gateway_hooks, &active);
     snap["openai"] = app.openai.snapshot(&app);
     Json(snap)
@@ -2171,27 +2202,36 @@ async fn sync_gateway(
         .map(str::trim)
         .filter(|s| !s.is_empty());
     if let Some(target) = filter {
-        let exists = app
+        let names = gateway::effective_hook_names(&app.config.gateway_hooks);
+        let found = app
             .config
             .gateway_hooks
             .iter()
-            .enumerate()
-            .any(|(idx, h)| {
-                let name = if h.name.trim().is_empty() {
-                    format!("hook-{}", idx + 1)
-                } else {
-                    h.name.trim().to_owned()
-                };
-                name == target
-            });
-        if !exists {
-            return Err(ApiError(
-                StatusCode::NOT_FOUND,
-                format!("unknown gateway hook '{target}'"),
-            ));
+            .zip(names)
+            .find(|(_, name)| name == target);
+        match found {
+            None => {
+                return Err(ApiError(
+                    StatusCode::NOT_FOUND,
+                    format!("unknown gateway hook '{target}'"),
+                ));
+            }
+            Some((hook, _)) if !hook.enabled => {
+                return Err(ApiError(
+                    StatusCode::CONFLICT,
+                    format!("gateway hook '{target}' is disabled"),
+                ));
+            }
+            Some(_) => {}
         }
     }
-    let active = app.store.active_model_endpoints();
+    let active = resolve_active_endpoints(&app).await;
+    let openai_url = app
+        .config
+        .openai
+        .enabled
+        .then_some(app.config.openai.public_url.as_deref())
+        .flatten();
     let report = gateway::fire_hooks(
         &app.gateway,
         &app.config.gateway_hooks,
@@ -2200,6 +2240,7 @@ async fn sync_gateway(
         Vec::new(),
         Vec::new(),
         active,
+        openai_url,
     )
     .await;
     let ok_count = report.results.iter().filter(|r| r.ok).count();
@@ -2207,8 +2248,8 @@ async fn sync_gateway(
     app.record_audit(
         "gateway",
         json!({
-            "action": "manual_sync",
-            "requested_by": key,
+            "event": "manual_sync",
+            "key": key,
             "hook": filter,
             "active_models": report.active_models,
             "ok_count": ok_count,
@@ -2307,7 +2348,7 @@ fn is_valid_core_spec(spec: &str) -> bool {
     ok_part(model) && ok_part(version)
 }
 
-fn is_local_node_name(n: &str) -> bool {
+pub(crate) fn is_local_node_name(n: &str) -> bool {
     let trimmed = n.trim();
     if trimmed.eq_ignore_ascii_case("localhost") || trimmed == "127.0.0.1" || trimmed == "::1" {
         return true;
@@ -5774,17 +5815,26 @@ RECIPE = Recipe(
         };
         let mut hdrs = std::collections::BTreeMap::new();
         hdrs.insert("X-Secret".into(), "do-not-expose".into());
-        cfg.gateway_hooks = vec![crate::config::GatewayHookConfig {
-            name: "dsh-push".into(),
-            enabled: true,
-            kind: crate::config::GatewayHookKind::Webhook,
-            url: Some(format!("http://{addr}/sync")),
-            method: "POST".into(),
-            payload: crate::config::GatewayHookPayload::Chaldea,
-            token: Some("top-secret-bearer".into()),
-            headers: hdrs,
-            ..crate::config::GatewayHookConfig::default()
-        }];
+        cfg.gateway_hooks = vec![
+            crate::config::GatewayHookConfig {
+                name: "dsh-push".into(),
+                enabled: true,
+                kind: crate::config::GatewayHookKind::Webhook,
+                url: Some(format!("http://{addr}/sync")),
+                method: "POST".into(),
+                payload: crate::config::GatewayHookPayload::Chaldea,
+                token: Some("top-secret-bearer".into()),
+                headers: hdrs,
+                ..crate::config::GatewayHookConfig::default()
+            },
+            crate::config::GatewayHookConfig {
+                name: "disabled-gw".into(),
+                enabled: false,
+                kind: crate::config::GatewayHookKind::Webhook,
+                url: Some(format!("http://{addr}/sync")),
+                ..crate::config::GatewayHookConfig::default()
+            },
+        ];
 
         let store = Arc::new(Store::new());
         let flare = Flare::cli(cfg.flare.clone(), None, Vec::new());
@@ -5806,10 +5856,13 @@ RECIPE = Recipe(
         assert_eq!(status, StatusCode::OK, "{gw_before}");
         assert_eq!(gw_before["hooks"][0]["deliveries"], 0);
 
-        // 3. POST /api/gateway/sync with unknown hook returns 404.
+        // 3. POST /api/gateway/sync with unknown hook returns 404; disabled hook returns 409.
         let (status, _) =
             post_json(&router, "/api/gateway/sync", &secret, r#"{"hook":"nope"}"#).await;
         assert_eq!(status, StatusCode::NOT_FOUND);
+        let (status, _) =
+            post_json(&router, "/api/gateway/sync", &secret, r#"{"hook":"disabled-gw"}"#).await;
+        assert_eq!(status, StatusCode::CONFLICT);
 
         // 4. POST /api/gateway/sync fires configured hook and records audit.
         let (status, sync_res) = post_json(&router, "/api/gateway/sync", &secret, "{}").await;
@@ -5825,11 +5878,16 @@ RECIPE = Recipe(
         assert_eq!(gw_after["hooks"][0]["deliveries"], 1);
         assert_eq!(gw_after["hooks"][0]["last_ok"], true);
 
-        let (status, gw_audit) =
-            get_json(&router, "/api/audit?category=gateway", Some(&secret)).await;
+        let (status, gw_audit) = get_json(
+            &router,
+            "/api/audit?category=gateway&event=manual_sync",
+            Some(&secret),
+        )
+        .await;
         assert_eq!(status, StatusCode::OK, "{gw_audit}");
         assert_eq!(gw_audit["total"], 1);
-        assert_eq!(gw_audit["entries"][0]["action"], "manual_sync");
+        assert_eq!(gw_audit["entries"][0]["event"], "manual_sync");
+        assert_eq!(gw_audit["entries"][0]["key"], "ops");
 
         gw_task.abort();
         let _ = std::fs::remove_dir_all(&dir);

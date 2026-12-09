@@ -29,6 +29,7 @@ use crate::config::OpenAiRouterConfig;
 use crate::prom::{format_host_header, parse_http_url};
 
 const MAX_UPSTREAM_HEADER_BYTES: usize = 64 * 1024;
+const MAX_CHUNK_LINE_BYTES: usize = 4096;
 const STREAM_CHUNK_BYTES: usize = 16 * 1024;
 const ORBIT_ADDR_CACHE_TTL: Duration = Duration::from_secs(60);
 
@@ -40,7 +41,7 @@ struct OrbitAddrCache {
 /// Shared runtime counters and cached address map for the `[openai]` pass-through router.
 pub struct OpenAiRouterState {
     requests_total: AtomicU64,
-    errors_total: AtomicU64,
+    errors_total: Arc<AtomicU64>,
     active_streams: Arc<AtomicU64>,
     rr_counter: AtomicUsize,
     orbit_cache: Mutex<OrbitAddrCache>,
@@ -50,7 +51,7 @@ impl Default for OpenAiRouterState {
     fn default() -> Self {
         Self {
             requests_total: AtomicU64::new(0),
-            errors_total: AtomicU64::new(0),
+            errors_total: Arc::new(AtomicU64::new(0)),
             active_streams: Arc::new(AtomicU64::new(0)),
             rr_counter: AtomicUsize::new(0),
             orbit_cache: Mutex::new(OrbitAddrCache {
@@ -105,7 +106,7 @@ fn collect_targets(app: &App) -> Vec<RouteTarget> {
                     group: svc.id.clone(),
                     url: svc.url.clone(),
                     max_model_len: None,
-                    load: 0,
+                    load: svc.running.saturating_add(svc.pending),
                     source: "service",
                 });
             }
@@ -116,26 +117,40 @@ fn collect_targets(app: &App) -> Vec<RouteTarget> {
 }
 
 impl OpenAiRouterState {
-    fn resolve_orbit_host(&self, app: &App, raw_host: &str) -> String {
+    /// Return a cached `orbit.toml` node->IP map, refreshing off the async runtime thread when stale.
+    pub(crate) async fn orbit_addrs_snapshot(&self, app: &App) -> HashMap<String, String> {
+        {
+            let cache = self.orbit_cache.lock().unwrap_or_else(|e| e.into_inner());
+            if cache
+                .loaded_at
+                .is_some_and(|t| t.elapsed() < ORBIT_ADDR_CACHE_TTL)
+            {
+                return cache.addrs.clone();
+            }
+        }
+        let orbit_cfg = app
+            .config
+            .ssh
+            .orbit_config
+            .clone()
+            .or_else(|| app.config.orbit_config.clone());
+        let fresh = tokio::task::spawn_blocking(move || {
+            crate::ssh::load_orbit_addresses(orbit_cfg.as_deref())
+        })
+        .await
+        .unwrap_or_default();
+        let mut cache = self.orbit_cache.lock().unwrap_or_else(|e| e.into_inner());
+        cache.addrs = fresh.clone();
+        cache.loaded_at = Some(Instant::now());
+        fresh
+    }
+
+    async fn resolve_orbit_host(&self, app: &App, raw_host: &str) -> String {
         if raw_host == "127.0.0.1" || raw_host == "localhost" || raw_host == "::1" {
             return raw_host.to_owned();
         }
-        let mut cache = self.orbit_cache.lock().unwrap_or_else(|e| e.into_inner());
-        let stale = cache
-            .loaded_at
-            .is_none_or(|t| t.elapsed() >= ORBIT_ADDR_CACHE_TTL);
-        if stale {
-            let orbit_cfg = app
-                .config
-                .ssh
-                .orbit_config
-                .as_deref()
-                .or(app.config.orbit_config.as_deref());
-            cache.addrs = crate::ssh::load_orbit_addresses(orbit_cfg);
-            cache.loaded_at = Some(Instant::now());
-        }
-        cache
-            .addrs
+        let addrs = self.orbit_addrs_snapshot(app).await;
+        addrs
             .get(raw_host)
             .cloned()
             .unwrap_or_else(|| raw_host.to_owned())
@@ -418,6 +433,40 @@ fn is_hop_by_hop_response_header(name: &str) -> bool {
     )
 }
 
+/// Parse an upstream `http://` base URL into `(host, port, base_path)`.
+/// Rejects `https://` explicitly rather than sending plaintext HTTP to port 443.
+fn parse_upstream_http_url(raw: &str) -> Result<(String, u16, String), String> {
+    let trimmed = raw.trim();
+    if trimmed.starts_with("https://") {
+        return Err(format!(
+            "HTTPS upstream '{trimmed}' is not supported by the OpenAI pass-through router; use an http:// endpoint on the private LAN"
+        ));
+    }
+    let without_scheme = trimmed
+        .strip_prefix("http://")
+        .unwrap_or(trimmed);
+    let without_frag = without_scheme
+        .split_once('#')
+        .map_or(without_scheme, |(b, _)| b);
+    let without_query = without_frag
+        .split_once('?')
+        .map_or(without_frag, |(b, _)| b);
+    let (authority, base_path) = match without_query.split_once('/') {
+        Some((a, p)) => {
+            let clean = p.trim_end_matches('/');
+            if clean.is_empty() {
+                (a, String::new())
+            } else {
+                (a, format!("/{clean}"))
+            }
+        }
+        None => (without_query, String::new()),
+    };
+    let (host, port) = parse_http_url(&format!("http://{authority}"))
+        .ok_or_else(|| format!("Cannot parse upstream URL '{trimmed}'"))?;
+    Ok((host, port, base_path))
+}
+
 async fn proxy_v1_post(
     State(app): State<Arc<App>>,
     method: Method,
@@ -427,7 +476,7 @@ async fn proxy_v1_post(
 ) -> Response {
     app.openai.requests_total.fetch_add(1, Ordering::Relaxed);
 
-    let parsed: Value = match serde_json::from_slice(&body) {
+    let mut parsed: Value = match serde_json::from_slice(&body) {
         Ok(v) => v,
         Err(err) => {
             app.openai.errors_total.fetch_add(1, Ordering::Relaxed);
@@ -444,6 +493,7 @@ async fn proxy_v1_post(
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty())
+        .map(str::to_owned)
     else {
         app.openai.errors_total.fetch_add(1, Ordering::Relaxed);
         return openai_error(
@@ -455,7 +505,7 @@ async fn proxy_v1_post(
     };
 
     let targets = collect_targets(&app);
-    let Some(target) = pick_target(&targets, requested_model, &app.openai.rr_counter) else {
+    let Some(target) = pick_target(&targets, &requested_model, &app.openai.rr_counter) else {
         app.openai.errors_total.fetch_add(1, Ordering::Relaxed);
         let available: Vec<&str> = targets
             .iter()
@@ -479,16 +529,28 @@ async fn proxy_v1_post(
         );
     };
 
-    let Some((raw_host, port)) = parse_http_url(&target.url) else {
-        app.openai.errors_total.fetch_add(1, Ordering::Relaxed);
-        return openai_error(
-            StatusCode::BAD_GATEWAY,
-            "server_error",
-            "bad_upstream_url",
-            format!("Cannot parse upstream URL '{}'", target.url),
-        );
+    // If routed via group-name fallback (e.g. "dsv4f" -> "Deepseek-V4.1-Flash-1017"),
+    // rewrite `"model"` in the forwarded JSON so strict OpenAI upstreams accept it.
+    let forward_body: Bytes = if requested_model != target.model {
+        parsed["model"] = json!(target.model);
+        Bytes::from(parsed.to_string())
+    } else {
+        body
     };
-    let host = app.openai.resolve_orbit_host(&app, &raw_host);
+
+    let (raw_host, port, base_path) = match parse_upstream_http_url(&target.url) {
+        Ok(parts) => parts,
+        Err(msg) => {
+            app.openai.errors_total.fetch_add(1, Ordering::Relaxed);
+            return openai_error(
+                StatusCode::BAD_GATEWAY,
+                "server_error",
+                "bad_upstream_url",
+                msg,
+            );
+        }
+    };
+    let host = app.openai.resolve_orbit_host(&app, &raw_host).await;
     let connect_timeout = Duration::from_secs(app.config.openai.connect_timeout_seconds.clamp(1, 60));
 
     let mut stream = match tokio::time::timeout(connect_timeout, TcpStream::connect((host.as_str(), port))).await {
@@ -514,10 +576,15 @@ async fn proxy_v1_post(
     };
     let _ = stream.set_nodelay(true);
 
-    let path_and_query = uri
+    let incoming_pq = uri
         .path_and_query()
         .map(|pq| pq.as_str())
         .unwrap_or("/v1/chat/completions");
+    let path_and_query = if !base_path.is_empty() && !incoming_pq.starts_with(&base_path) {
+        format!("{base_path}{incoming_pq}")
+    } else {
+        incoming_pq.to_owned()
+    };
     let host_hdr = format_host_header(&host, port);
 
     let mut req_head = format!(
@@ -544,12 +611,10 @@ async fn proxy_v1_post(
     }
     req_head.push_str(&format!(
         "Content-Length: {}\r\nConnection: close\r\n\r\n",
-        body.len()
+        forward_body.len()
     ));
 
-    if let Err(err) = stream.write_all(req_head.as_bytes()).await
-        .and(Ok(()))
-    {
+    if let Err(err) = stream.write_all(req_head.as_bytes()).await {
         app.openai.errors_total.fetch_add(1, Ordering::Relaxed);
         return openai_error(
             StatusCode::BAD_GATEWAY,
@@ -558,7 +623,7 @@ async fn proxy_v1_post(
             format!("Failed writing request headers to upstream: {err}"),
         );
     }
-    if let Err(err) = stream.write_all(&body).await {
+    if let Err(err) = stream.write_all(&forward_body).await {
         app.openai.errors_total.fetch_add(1, Ordering::Relaxed);
         return openai_error(
             StatusCode::BAD_GATEWAY,
@@ -654,14 +719,25 @@ async fn proxy_v1_post(
         resp_builder = resp_builder.header("x-chaldea-group", hv);
     }
 
+    if status_code.is_server_error() {
+        app.openai.errors_total.fetch_add(1, Ordering::Relaxed);
+    }
+
     let leftover = header_buf.split_off(header_end + 4);
     app.openai.active_streams.fetch_add(1, Ordering::Relaxed);
     let guard = ActiveStreamGuard(app.openai.active_streams.clone());
+    let errors_total = app.openai.errors_total.clone();
 
     let body_stream: Body = if is_chunked {
-        Body::from_stream(chunked_body_stream(stream, leftover, guard))
+        Body::from_stream(chunked_body_stream(stream, leftover, guard, errors_total))
     } else {
-        Body::from_stream(raw_body_stream(stream, leftover, content_length, guard))
+        Body::from_stream(raw_body_stream(
+            stream,
+            leftover,
+            content_length,
+            guard,
+            errors_total,
+        ))
     };
 
     resp_builder.body(body_stream).unwrap_or_else(|_| {
@@ -679,20 +755,28 @@ fn raw_body_stream(
     initial: Vec<u8>,
     content_length: Option<u64>,
     guard: ActiveStreamGuard,
+    errors_total: Arc<AtomicU64>,
 ) -> impl futures_util::Stream<Item = Result<Bytes, std::io::Error>> + Send + 'static {
     struct State {
         conn: TcpStream,
         initial: Option<Vec<u8>>,
         remaining: Option<u64>,
+        done: bool,
+        errors_total: Arc<AtomicU64>,
         _guard: ActiveStreamGuard,
     }
     let state = State {
         conn: stream_conn,
         initial: (!initial.is_empty()).then_some(initial),
         remaining: content_length,
+        done: false,
+        errors_total,
         _guard: guard,
     };
     stream::unfold(state, |mut st| async move {
+        if st.done {
+            return None;
+        }
         if let Some(mut buf) = st.initial.take() {
             if let Some(rem) = st.remaining.as_mut() {
                 let take = (*rem as usize).min(buf.len());
@@ -711,7 +795,20 @@ fn raw_body_stream(
             .map_or(STREAM_CHUNK_BYTES, |r| (r as usize).min(STREAM_CHUNK_BYTES));
         let mut buf = vec![0u8; max_read];
         match st.conn.read(&mut buf).await {
-            Ok(0) => None,
+            Ok(0) => {
+                st.done = true;
+                if st.remaining.is_some_and(|r| r > 0) {
+                    st.errors_total.fetch_add(1, Ordering::Relaxed);
+                    return Some((
+                        Err(std::io::Error::new(
+                            std::io::ErrorKind::UnexpectedEof,
+                            "upstream closed connection before Content-Length completed",
+                        )),
+                        st,
+                    ));
+                }
+                None
+            }
             Ok(n) => {
                 buf.truncate(n);
                 if let Some(rem) = st.remaining.as_mut() {
@@ -719,7 +816,11 @@ fn raw_body_stream(
                 }
                 Some((Ok(Bytes::from(buf)), st))
             }
-            Err(err) => Some((Err(err), st)),
+            Err(err) => {
+                st.done = true;
+                st.errors_total.fetch_add(1, Ordering::Relaxed);
+                Some((Err(err), st))
+            }
         }
     })
 }
@@ -730,6 +831,7 @@ fn chunked_body_stream(
     stream_conn: TcpStream,
     initial: Vec<u8>,
     guard: ActiveStreamGuard,
+    errors_total: Arc<AtomicU64>,
 ) -> impl futures_util::Stream<Item = Result<Bytes, std::io::Error>> + Send + 'static {
     enum Phase {
         SizeLine,
@@ -741,12 +843,14 @@ fn chunked_body_stream(
         conn: TcpStream,
         buf: Vec<u8>,
         phase: Phase,
+        errors_total: Arc<AtomicU64>,
         _guard: ActiveStreamGuard,
     }
     let state = State {
         conn: stream_conn,
         buf: initial,
         phase: Phase::SizeLine,
+        errors_total,
         _guard: guard,
     };
     stream::unfold(state, |mut st| async move {
@@ -760,6 +864,7 @@ fn chunked_body_stream(
                         let hex = size_line.split(';').next().unwrap_or("").trim();
                         let Ok(size) = usize::from_str_radix(hex, 16) else {
                             st.phase = Phase::Done;
+                            st.errors_total.fetch_add(1, Ordering::Relaxed);
                             return Some((
                                 Err(std::io::Error::new(
                                     std::io::ErrorKind::InvalidData,
@@ -774,6 +879,17 @@ fn chunked_body_stream(
                         }
                         st.phase = Phase::Data(size);
                         continue;
+                    }
+                    if st.buf.len() > MAX_CHUNK_LINE_BYTES {
+                        st.phase = Phase::Done;
+                        st.errors_total.fetch_add(1, Ordering::Relaxed);
+                        return Some((
+                            Err(std::io::Error::new(
+                                std::io::ErrorKind::InvalidData,
+                                "upstream chunk size line exceeded 4 KiB",
+                            )),
+                            st,
+                        ));
                     }
                 }
                 Phase::Data(rem) => {
@@ -791,19 +907,39 @@ fn chunked_body_stream(
                 }
                 Phase::TrailingCrlf => {
                     if st.buf.len() >= 2 {
-                        if &st.buf[..2] == b"\r\n" {
-                            st.buf.drain(..2);
+                        if &st.buf[..2] != b"\r\n" {
+                            st.phase = Phase::Done;
+                            st.errors_total.fetch_add(1, Ordering::Relaxed);
+                            return Some((
+                                Err(std::io::Error::new(
+                                    std::io::ErrorKind::InvalidData,
+                                    "malformed chunk terminator (expected CRLF)",
+                                )),
+                                st,
+                            ));
                         }
+                        st.buf.drain(..2);
                         st.phase = Phase::SizeLine;
                         continue;
                     }
                 }
             }
             match st.conn.read(&mut scratch).await {
-                Ok(0) => return None,
+                Ok(0) => {
+                    st.phase = Phase::Done;
+                    st.errors_total.fetch_add(1, Ordering::Relaxed);
+                    return Some((
+                        Err(std::io::Error::new(
+                            std::io::ErrorKind::UnexpectedEof,
+                            "upstream closed connection before chunked stream terminator",
+                        )),
+                        st,
+                    ));
+                }
                 Ok(n) => st.buf.extend_from_slice(&scratch[..n]),
                 Err(err) => {
                     st.phase = Phase::Done;
+                    st.errors_total.fetch_add(1, Ordering::Relaxed);
                     return Some((Err(err), st));
                 }
             }
@@ -1187,6 +1323,172 @@ mod tests {
 
         srv_a.abort();
         srv_b.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn rewrites_group_alias_model_rejects_https_and_preserves_base_path() {
+        // 1. parse_upstream_http_url rejects https:// and preserves base paths.
+        assert!(parse_upstream_http_url("https://192.0.2.10:8443/v1").is_err());
+        assert_eq!(
+            parse_upstream_http_url("http://192.0.2.10:8080/openai/").unwrap(),
+            ("192.0.2.10".into(), 8080, "/openai".into())
+        );
+
+        // 2. Routing by group alias ("dsv4f") rewrites `"model"` to served model ID.
+        let seen_model = Arc::new(Mutex::new(None::<String>));
+        let sm = seen_model.clone();
+        let upstream = Router::new().route(
+            "/v1/chat/completions",
+            post(move |body: String| {
+                let sm = sm.clone();
+                async move {
+                    let parsed: Value = serde_json::from_str(&body).unwrap();
+                    let m = parsed["model"].as_str().unwrap_or("").to_owned();
+                    *sm.lock().unwrap() = Some(m.clone());
+                    (
+                        StatusCode::OK,
+                        [(header::CONTENT_TYPE, "application/json")],
+                        format!(r#"{{"received_model":"{m}"}}"#),
+                    )
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, upstream).await;
+        });
+
+        let (app, dir) = make_test_app(
+            "alias",
+            OpenAiRouterConfig {
+                enabled: true,
+                require_auth: false,
+                ..OpenAiRouterConfig::default()
+            },
+        );
+        seed_serving_group(
+            &app.store,
+            "dsv4f",
+            "Deepseek-V4.1-Flash-1017",
+            &format!("http://{addr}"),
+            0,
+            0,
+        );
+        let resp = router(app.clone())
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/v1/chat/completions")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"model":"dsv4f","messages":[]}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(
+            seen_model.lock().unwrap().as_deref(),
+            Some("Deepseek-V4.1-Flash-1017")
+        );
+
+        srv.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn detects_unexpected_eof_on_truncated_chunked_and_content_length_streams() {
+        // 1. Truncated chunked response (no terminating `0\r\n\r\n`).
+        let chunk_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let chunk_addr = chunk_listener.local_addr().unwrap();
+        let chunk_srv = tokio::spawn(async move {
+            let (mut sock, _) = chunk_listener.accept().await.unwrap();
+            let mut req = [0u8; 1024];
+            let _ = sock.read(&mut req).await;
+            let _ = sock
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Type: text/event-stream\r\n\r\n5\r\nhello\r\n",
+                )
+                .await;
+            drop(sock);
+        });
+
+        let (app, dir) = make_test_app(
+            "eof",
+            OpenAiRouterConfig {
+                enabled: true,
+                require_auth: false,
+                ..OpenAiRouterConfig::default()
+            },
+        );
+        seed_serving_group(
+            &app.store,
+            "trunc-chunk",
+            "TruncModel",
+            &format!("http://{chunk_addr}"),
+            0,
+            0,
+        );
+        let resp = router(app.clone())
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/v1/chat/completions")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"model":"TruncModel","messages":[]}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert!(
+            resp.into_body().collect().await.is_err(),
+            "truncated chunked stream must error instead of silently completing"
+        );
+        assert!(app.openai.errors_total.load(Ordering::Relaxed) >= 1);
+        chunk_srv.abort();
+
+        // 2. Truncated Content-Length response (claims 50 bytes, sends 5 then closes).
+        let cl_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let cl_addr = cl_listener.local_addr().unwrap();
+        let cl_srv = tokio::spawn(async move {
+            let (mut sock, _) = cl_listener.accept().await.unwrap();
+            let mut req = [0u8; 1024];
+            let _ = sock.read(&mut req).await;
+            let _ = sock
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 50\r\n\r\nshort")
+                .await;
+            drop(sock);
+        });
+        let before_errs = app.openai.errors_total.load(Ordering::Relaxed);
+        seed_serving_group(
+            &app.store,
+            "trunc-cl",
+            "TruncCL",
+            &format!("http://{cl_addr}"),
+            0,
+            0,
+        );
+        let resp = router(app.clone())
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/v1/chat/completions")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"model":"TruncCL","messages":[]}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert!(
+            resp.into_body().collect().await.is_err(),
+            "truncated Content-Length stream must error"
+        );
+        assert!(app.openai.errors_total.load(Ordering::Relaxed) > before_errs);
+
+        cl_srv.abort();
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

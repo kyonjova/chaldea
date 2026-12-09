@@ -69,7 +69,12 @@ impl ConfigDoc {
             .notify
             .token
             .as_deref()
-            .is_some_and(|t| !t.trim().is_empty());
+            .is_some_and(|t| !t.trim().is_empty())
+            || cfg.openai.api_keys.iter().any(|k| !k.trim().is_empty())
+            || cfg.gateway_hooks.iter().any(|h| {
+                h.token.as_deref().is_some_and(|t| !t.trim().is_empty())
+                    || !h.headers.is_empty()
+            });
         let mode = if has_secret { 0o600 } else { 0o644 };
 
         let tmp = self.path.with_extension(format!("toml.tmp.{}", std::process::id()));
@@ -1230,5 +1235,46 @@ url = "http://127.0.0.1:7676"
         assert!(set_config_key(&mut table, "orbit_backend", "grpc").is_err());
         assert!(set_config_key(&mut table, "ssh.interval_seconds", "0").is_err());
         assert!(set_config_key(&mut table, "nonexistent.key", "1").is_err());
+    }
+
+    #[test]
+    fn save_keeps_0600_when_openai_or_gateway_secrets_exist() {
+        let dir = std::env::temp_dir().join(format!("chaldea-cfg-perm-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            dir.join("uplink.toml"),
+            r#"
+[openai]
+enabled = true
+api_keys = ["sk-secret-key"]
+"#,
+        )
+        .unwrap();
+
+        let mut doc = ConfigDoc::load(&dir).unwrap();
+        set_config_key(&mut doc.table, "public_host", "192.0.2.10").unwrap();
+        doc.save().unwrap();
+        let mode = fs::metadata(dir.join("uplink.toml")).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "uplink.toml with [openai].api_keys must stay 0600");
+
+        // Also check [[gateway_hook]] token without notify.token or openai.api_keys.
+        fs::write(
+            dir.join("uplink.toml"),
+            r#"
+[[gateway_hook]]
+name = "dsh"
+url = "http://198.51.100.20:7117/sync"
+token = "gw-secret"
+"#,
+        )
+        .unwrap();
+        let mut doc2 = ConfigDoc::load(&dir).unwrap();
+        set_config_key(&mut doc2.table, "public_host", "192.0.2.11").unwrap();
+        doc2.save().unwrap();
+        let mode2 = fs::metadata(dir.join("uplink.toml")).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode2, 0o600, "uplink.toml with [[gateway_hook]].token must stay 0600");
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
