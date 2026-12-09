@@ -275,7 +275,7 @@ impl GatewayState {
                     "name": name,
                     "enabled": hook.enabled,
                     "kind": hook.kind.as_str(),
-                    "url": hook.url,
+                    "url": hook.url.as_deref().map(redact_secret_url),
                     "method": hook.method,
                     "payload": hook.payload.as_str(),
                     "has_token": hook.token.is_some() || hook.token_env.is_some(),
@@ -298,6 +298,25 @@ impl GatewayState {
             "last_event": inner.last_event,
             "hooks": hook_rows,
         })
+    }
+}
+
+/// Redact userinfo and secret path/query tokens from outbound notification/webhook URLs
+/// (e.g., hosted `ntfy.sh/<topic>` or Slack/Discord webhook URLs), keeping scheme + host[:port].
+pub fn redact_secret_url(url: &str) -> String {
+    let trimmed = url.trim();
+    let Some((scheme, rest)) = trimmed.split_once("://") else {
+        return "<redacted>".to_owned();
+    };
+    let (authority, tail) = match rest.find(['/', '?', '#']) {
+        Some(idx) => (&rest[..idx], &rest[idx..]),
+        None => (rest, ""),
+    };
+    let host_port = authority.rsplit_once('@').map_or(authority, |(_, hp)| hp);
+    if tail.is_empty() || tail == "/" {
+        format!("{scheme}://{host_port}")
+    } else {
+        format!("{scheme}://{host_port}/<redacted>")
     }
 }
 

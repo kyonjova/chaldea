@@ -47,8 +47,13 @@ const CORES_TTL: Duration = Duration::from_secs(10);
 const DEFAULT_WINDOW: u64 = 600;
 /// Minimum interval between `flare --version` re-probes when startup probing returned `None` (Q-3).
 const FLARE_VERSION_REPROBE_COOLDOWN: Duration = Duration::from_secs(15);
+/// Per-(key, method, route) dedupe window for `auth_forbidden` audit writes so a `read` key
+/// cannot flood `audit.jsonl` and rotate out prior history.
+const AUTH_FORBIDDEN_DEDUPE_WINDOW: Duration = Duration::from_secs(60);
+const AUTH_FORBIDDEN_DEDUPE_CAP: usize = 512;
 
 type Cached<T> = tokio::sync::Mutex<Option<(Instant, Arc<T>)>>;
+type ForbiddenDedupeKey = (String, String, String);
 
 pub struct App {
     pub config: Config,
@@ -57,6 +62,7 @@ pub struct App {
     pub keys: Mutex<Keys>,
     keys_reload_lock: tokio::sync::Mutex<()>,
     flare_version: tokio::sync::Mutex<(Option<String>, Option<Instant>)>,
+    auth_forbidden_dedupe: Mutex<std::collections::HashMap<ForbiddenDedupeKey, (Instant, u64)>>,
     pub control: Control,
     pub bench: Bench,
     pub maint: Maintenance,
@@ -94,6 +100,7 @@ impl App {
             keys: Mutex::new(keys),
             keys_reload_lock: tokio::sync::Mutex::new(()),
             flare_version: tokio::sync::Mutex::new((flare_version, None)),
+            auth_forbidden_dedupe: Mutex::new(std::collections::HashMap::new()),
             control: Control::open(&state_directory),
             bench: Bench::default(),
             maint: Maintenance::default(),
@@ -108,6 +115,40 @@ impl App {
             status: Cached::default(),
             cores: Cached::default(),
         }
+    }
+
+    /// Dedupe `auth_forbidden` audit writes per `(key, method, matched_route)` within a 60 s
+    /// window so a leaked `read` key cannot flood `audit.jsonl` or serialize hot 403 paths.
+    fn should_audit_forbidden(&self, key: &str, method: &str, path: &str) -> Option<u64> {
+        let now = Instant::now();
+        let mut map = self
+            .auth_forbidden_dedupe
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let bucket_key = (key.to_owned(), method.to_owned(), path.to_owned());
+        if let Some((window_start, suppressed)) = map.get_mut(&bucket_key) {
+            if now.duration_since(*window_start) < AUTH_FORBIDDEN_DEDUPE_WINDOW {
+                *suppressed = suppressed.saturating_add(1);
+                return None;
+            }
+            let prev = *suppressed;
+            *window_start = now;
+            *suppressed = 0;
+            return Some(prev);
+        }
+        if map.len() >= AUTH_FORBIDDEN_DEDUPE_CAP {
+            map.retain(|_, (ts, _)| now.duration_since(*ts) < AUTH_FORBIDDEN_DEDUPE_WINDOW);
+            if map.len() >= AUTH_FORBIDDEN_DEDUPE_CAP
+                && let Some(oldest) = map
+                    .iter()
+                    .min_by_key(|(_, (ts, _))| *ts)
+                    .map(|(k, _)| k.clone())
+            {
+                map.remove(&oldest);
+            }
+        }
+        map.insert(bucket_key, (now, 0));
+        Some(0)
     }
 
     /// Return cached `flare --version`, re-probing with a cooldown when `None` so a transient
@@ -250,10 +291,10 @@ async fn refresh_keys(app: &App) {
     keys.apply_text(text.as_deref(), stamp);
 }
 
-/// Required privilege tier for every protected Uplink API route (CR-11).
-///
-/// Fails closed: any unrecognized method/path defaults to [`KeyScope::Admin`].
-fn required_scope(method: &Method, path: &str) -> KeyScope {
+/// Explicit scope classification for every protected Uplink API `(method, path)` pair (CR-11).
+/// Returns `None` for any unregistered/unclassified route so tests can verify 1-to-1 parity
+/// with `api::router()` while [`required_scope`] fails closed to [`KeyScope::Admin`].
+fn required_scope_explicit(method: &Method, path: &str) -> Option<KeyScope> {
     let is_get = *method == Method::GET || *method == Method::HEAD;
     match (is_get, method, path) {
         // Read-only cluster, telemetry, logs, catalog, audit, doctor, and redacted config routes.
@@ -290,7 +331,7 @@ fn required_scope(method: &Method, path: &str) -> KeyScope {
         | (true, _, "/api/metrics")
         | (true, _, "/api/metrics/stream")
         // Pure dry-run preview builder (zero side effects).
-        | (false, &Method::POST, "/api/groups/build-command") => KeyScope::Read,
+        | (false, &Method::POST, "/api/groups/build-command") => Some(KeyScope::Read),
 
         // Day-to-day serving lifecycle control (no destructive disk/OS/config mutations).
         (false, &Method::POST, "/api/cluster/purge")
@@ -309,11 +350,34 @@ fn required_scope(method: &Method, path: &str) -> KeyScope {
         | (false, &Method::POST, "/api/services/{id}/stop")
         | (false, &Method::POST, "/api/full/start")
         | (false, &Method::POST, "/api/full/stop")
-        | (false, &Method::POST, "/api/full/restart") => KeyScope::Control,
+        | (false, &Method::POST, "/api/full/restart") => Some(KeyScope::Control),
 
-        // Destructive, host-modifying, or persistent-definition mutations + fail-closed default.
-        _ => KeyScope::Admin,
+        // Destructive, host-modifying, or persistent-definition mutations.
+        (false, &Method::POST, "/api/cores/push")
+        | (false, &Method::POST, "/api/cores/relocate")
+        | (false, &Method::POST, "/api/cores/remove")
+        | (false, &Method::POST, "/api/cores/gc")
+        | (false, &Method::POST, "/api/groups/launch")
+        | (false, &Method::DELETE, "/api/groups/{name}")
+        | (false, &Method::POST, "/api/maintenance/update")
+        | (false, &Method::POST, "/api/maintenance/reboot")
+        | (false, &Method::POST, "/api/maintenance/dismiss")
+        | (false, &Method::POST, "/api/maintenance/cancel")
+        | (false, &Method::POST, "/api/downloads")
+        | (false, &Method::POST, "/api/downloads/cancel")
+        | (false, &Method::POST, "/api/models/delete")
+        | (false, &Method::POST, "/api/services")
+        | (false, &Method::DELETE, "/api/services/{id}") => Some(KeyScope::Admin),
+
+        _ => None,
     }
+}
+
+/// Required privilege tier for every protected Uplink API route (CR-11).
+///
+/// Fails closed: any unrecognized method/path defaults to [`KeyScope::Admin`].
+fn required_scope(method: &Method, path: &str) -> KeyScope {
+    required_scope_explicit(method, path).unwrap_or(KeyScope::Admin)
 }
 
 async fn authorize(State(app): State<Arc<App>>, mut request: Request, next: Next) -> Response {
@@ -360,18 +424,22 @@ async fn authorize(State(app): State<Arc<App>>, mut request: Request, next: Next
         let path = matched_path
             .unwrap_or_else(|| request.uri().path())
             .to_owned();
-        app.record_audit(
-            "auth",
-            json!({
+        if let Some(suppressed) = app.should_audit_forbidden(&verified.name, &method, &path) {
+            let mut ev = json!({
                 "event": "auth_forbidden",
                 "key": verified.name,
                 "key_scope": verified.scope.as_str(),
                 "required_scope": required.as_str(),
                 "method": method,
                 "path": path,
-            }),
-        )
-        .await;
+            });
+            if suppressed > 0
+                && let Some(obj) = ev.as_object_mut()
+            {
+                obj.insert("suppressed".to_owned(), json!(suppressed));
+            }
+            app.record_audit("auth", ev).await;
+        }
         return ApiError(
             StatusCode::FORBIDDEN,
             format!(
@@ -2250,7 +2318,7 @@ async fn get_config(State(app): State<Arc<App>>) -> Json {
         },
         "notify": {
             "enabled": cfg.notify.ntfy_url.is_some(),
-            "ntfy_url": cfg.notify.ntfy_url,
+            "ntfy_url": cfg.notify.ntfy_url.as_deref().map(gateway::redact_secret_url),
             "has_token": cfg.notify.token.is_some(),
             "on_start_failure": cfg.notify.on_start_failure,
             "on_unexpected_exit": cfg.notify.on_unexpected_exit,
@@ -2335,7 +2403,7 @@ async fn get_config(State(app): State<Arc<App>>) -> Json {
                 "name": name,
                 "enabled": h.enabled,
                 "kind": h.kind.as_str(),
-                "url": h.url,
+                "url": h.url.as_deref().map(gateway::redact_secret_url),
                 "method": h.method,
                 "payload": h.payload.as_str(),
                 "has_token": h.token.is_some() || h.token_env.is_some(),
@@ -2516,19 +2584,20 @@ async fn test_notify(
         .unwrap_or("Test alert from Chaldea Uplink. Notifications are working.");
     match crate::notify::send(&app.config.notify, title, "default", "bell", message).await {
         Ok(()) => {
+            let redacted_url = gateway::redact_secret_url(url);
             app.record_audit(
                 "notify",
                 json!({
                     "event": "notify_test_sent",
                     "key": key,
-                    "ntfy_url": url,
+                    "ntfy_url": redacted_url,
                     "title": title,
                 }),
             )
             .await;
             Ok(Json(json!({
                 "ok": true,
-                "ntfy_url": url,
+                "ntfy_url": redacted_url,
                 "title": title,
             })))
         }
@@ -6464,6 +6533,11 @@ RECIPE = Recipe(
                 "read key should access {path}"
             );
         }
+        // Also exercise the single read-tier POST route (dry-run command builder).
+        let (bc_st, _) = post_json(&router, "/api/groups/build-command", &ro_secret, "{}").await;
+        assert_ne!(bc_st, StatusCode::FORBIDDEN);
+        assert_ne!(bc_st, StatusCode::UNAUTHORIZED);
+
         let (st, body) = post_json(&router, "/api/groups/glm53f/start", &ro_secret, "{}").await;
         assert_eq!(st, StatusCode::FORBIDDEN, "{body}");
         assert!(body["error"].as_str().unwrap_or("").contains("control"));
@@ -6473,12 +6547,15 @@ RECIPE = Recipe(
                 .0,
             StatusCode::FORBIDDEN
         );
-        assert_eq!(
-            post_json(&router, "/api/maintenance/reboot", &ro_secret, "{}")
-                .await
-                .0,
-            StatusCode::FORBIDDEN
-        );
+        // Repeated identical 403s from the same key within 60s are deduplicated in audit.jsonl.
+        for _ in 0..10 {
+            assert_eq!(
+                post_json(&router, "/api/maintenance/reboot", &ro_secret, "{}")
+                    .await
+                    .0,
+                StatusCode::FORBIDDEN
+            );
+        }
 
         // 3. Control key passes auth+scope on control routes (409 idle on cancel proves handler ran)
         //    but receives 403 on admin routes (reboot, model delete, core relocate, service register, group rm).
@@ -6527,7 +6604,8 @@ RECIPE = Recipe(
         assert_ne!(st, StatusCode::FORBIDDEN);
         assert_ne!(st, StatusCode::UNAUTHORIZED);
 
-        // 5. Forbidden attempts are recorded in audit.jsonl under category "auth".
+        // 5. Forbidden attempts are recorded in audit.jsonl under category "auth" and deduplicated
+        //    per (key, method, route) within the 60s window.
         let (st, audit_body) = get_json(
             &router,
             "/api/audit?category=auth&event=auth_forbidden",
@@ -6535,13 +6613,99 @@ RECIPE = Recipe(
         )
         .await;
         assert_eq!(st, StatusCode::OK, "{audit_body}");
-        assert!(
-            audit_body["entries"]
-                .as_array()
-                .is_some_and(|arr| !arr.is_empty()),
-            "expected auth_forbidden audit entries: {audit_body}"
+        let entries = audit_body["entries"].as_array().unwrap();
+        let reboot_403_count = entries
+            .iter()
+            .filter(|e| e["key"] == "monitor" && e["path"] == "/api/maintenance/reboot")
+            .count();
+        assert_eq!(
+            reboot_403_count, 1,
+            "10 identical 403s within 60s must dedupe to 1 audit record: {audit_body}"
+        );
+
+        // 6. Redacted URL helper strips secret ntfy/webhook paths and userinfo.
+        assert_eq!(
+            gateway::redact_secret_url("https://ntfy.sh/secret-topic-99"),
+            "https://ntfy.sh/<redacted>"
+        );
+        assert_eq!(
+            gateway::redact_secret_url("http://user:pass@127.0.0.1:8080/hook?token=xyz"),
+            "http://127.0.0.1:8080/<redacted>"
+        );
+        assert_eq!(
+            gateway::redact_secret_url("http://127.0.0.1:8080"),
+            "http://127.0.0.1:8080"
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn every_registered_route_has_explicit_scope_classification() {
+        let src = include_str!("api.rs");
+        let start = src
+            .find("pub fn router(app: Arc<App>) -> Router {")
+            .expect("router() definition not found");
+        let body = &src[start..];
+        let protected_end = body
+            .find(".route_layer(middleware::from_fn_with_state(")
+            .expect("protected router end not found");
+        let protected_block = &body[..protected_end];
+
+        let mut pairs: Vec<(Method, String)> = Vec::new();
+        let mut cursor = protected_block;
+        while let Some(idx) = cursor.find(".route(") {
+            cursor = &cursor[idx + 7..];
+            let Some(q1) = cursor.find('"') else {
+                break;
+            };
+            let after_q1 = &cursor[q1 + 1..];
+            let Some(q2) = after_q1.find('"') else {
+                break;
+            };
+            let path = after_q1[..q2].to_owned();
+            // Scan handler expression up to the next `.route(` or end of block.
+            let expr_end = after_q1[q2 + 1..]
+                .find(".route(")
+                .unwrap_or(after_q1.len() - q2 - 1);
+            let expr = &after_q1[q2 + 1..q2 + 1 + expr_end];
+            if expr.contains("get(") {
+                pairs.push((Method::GET, path.clone()));
+            }
+            if expr.contains("post(") || expr.contains(".post(") {
+                pairs.push((Method::POST, path.clone()));
+            }
+            if expr.contains("delete(") || expr.contains(".delete(") {
+                pairs.push((Method::DELETE, path));
+            }
+        }
+
+        assert_eq!(
+            pairs.len(),
+            65,
+            "expected 65 protected (method, path) pairs in api::router(), got {}: {pairs:?}",
+            pairs.len()
+        );
+        let (mut read_n, mut ctrl_n, mut admin_n) = (0usize, 0usize, 0usize);
+        for (method, path) in &pairs {
+            let scope = required_scope_explicit(method, path).unwrap_or_else(|| {
+                panic!("route {method} {path} is missing from required_scope_explicit")
+            });
+            match scope {
+                KeyScope::Read => read_n += 1,
+                KeyScope::Control => ctrl_n += 1,
+                KeyScope::Admin => admin_n += 1,
+            }
+        }
+        assert_eq!((read_n, ctrl_n, admin_n), (33, 17, 15));
+        // Unclassified routes fail closed to Admin.
+        assert_eq!(
+            required_scope_explicit(&Method::POST, "/api/future-unclassified"),
+            None
+        );
+        assert_eq!(
+            required_scope(&Method::POST, "/api/future-unclassified"),
+            KeyScope::Admin
+        );
     }
 }

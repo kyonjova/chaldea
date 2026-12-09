@@ -2,12 +2,18 @@
 
 All routes except `GET /api/health` and `GET /api/ready` require
 `Authorization: Bearer <API_KEY>` created with
-`chaldea key new [NAME] [--scope read|control|admin] [--expires-in <DURATION>]`.
-Keys carry one of three ordered privilege scopes (`read < control < admin`; legacy
-entries in `keys.toml` without `scope` default to `admin`):
+`chaldea key new [NAME] [--scope read|control|admin] [--expires-in <DURATION>]`
+(manage existing keys via `chaldea key scope`, `chaldea key expire`,
+`chaldea key reset`, `chaldea key list`, and `chaldea key revoke`). Keys carry
+one of three ordered privilege scopes (`read < control < admin`; legacy entries
+in `keys.toml` without `scope` default to `admin`, while unknown fields are
+rejected):
 
-- **`read`** — Read-only cluster, telemetry, logs, catalog, audit, doctor,
-  redacted config, and dry-run `POST /api/groups/build-command`.
+- **`read`** — Observation and diagnostic routes (cluster, telemetry, logs,
+  catalog, audit, doctor, redacted config with secret URL paths redacted, and
+  dry-run `POST /api/groups/build-command`). Note that opt-in query flags such
+  as `?refresh=1`, `?check_updates=1`, and `?ssh=1` perform read-only network/SSH
+  probes on demand.
 - **`control`** — Everything in `read` plus serving lifecycle control (start,
   stop, switch, ping, cancel operation, services/ComfyUI start/stop, full-stack
   start/stop/restart, benchmarks, gateway sync, cache purge, notify test).
@@ -16,8 +22,8 @@ entries in `keys.toml` without `scope` default to `admin`):
   registration/deregistration (fail-closed default for any unclassified route).
 
 Missing, invalid, or expired keys return `401 Unauthorized`; valid keys lacking
-the route's required scope return `403 Forbidden` and record an `auth_forbidden`
-entry in `audit.jsonl`. Responses are newline-terminated JSON
+the route's required scope return `403 Forbidden` and record a rate-limited
+(per-key, per-route 60 s dedupe) `auth_forbidden` entry in `audit.jsonl`. Responses are newline-terminated JSON
 (`application/json`) or Server-Sent Events (`text/event-stream`). Timestamps are
 Unix milliseconds; memory and disk sizes are bytes. Errors return
 `{"error": "..."}` with an appropriate `4xx`/`5xx` status code.
@@ -30,7 +36,7 @@ Unix milliseconds; memory and disk sizes are bytes. Errors return
 |---|---|---|
 | `/api/health` | `GET` | **Unauthenticated.** Liveness + honest subsystem summary (`200 OK` with `"status": "ok" \| "degraded"`, `"healthy": bool`, `"degraded_reasons"`, Uplink version, TLS state, `flare` version, `orbit_backend`, wire availability, and `metrics_stream` health). |
 | `/api/ready` | `GET` | **Unauthenticated.** Readiness probe returning the same payload as `/api/health` with `200 OK` when healthy or `503 Service Unavailable` when degraded (metrics stream down or Flare/Orbit backend unavailable). |
-| `/api/config` | `GET` | Active configuration with every secret redacted (`notify.token` → `has_token`, TLS private key omitted, API keys and Orbit controller key never returned). |
+| `/api/config` | `GET` | Active configuration with secrets redacted (`notify.token` → `has_token`, `notify.ntfy_url` and `gateway_hooks[*].url` userinfo/paths redacted to `/<redacted>`, TLS private key omitted, API keys and Orbit controller key never returned). |
 | `/api/doctor?ssh=1` | `GET` | Runs Chaldea's preflight diagnostic checks (config, API key/TLS perms, `flare`, `orbit.toml`, ConnectX-7 RDMA links, models dir, tools, services; pass `ssh=1` to also probe peer SSH reachability). |
 | `/api/tools?check_updates=1` | `GET` | Companion tool inventory (`flare`, `astrolabe`, `hf`, `corona`, plus custom `[[tools]]` overrides). Passing `check_updates=1` runs 15-minute cached GitHub/PyPI update checks (skipping tools with `check = "none"`). |
 | `/api/notify/test` | `POST` | Sends a test `ntfy` notification using `[notify]`. Optional body `{"title":"...","message":"..."}`. Returns `404` when `[notify].ntfy_url` is unset. |
@@ -168,7 +174,7 @@ Each completed run populates `parsed` (`smoke`, `prefill`, `decode`, `mixed`, `t
 
 | Route | Method | Description |
 |---|---|---|
-| `/api/audit?limit=100&category=...&event=...&count_total=1` | `GET` | Recent operator actions from `audit.jsonl`, newest first (up to 500). Filterable by `category` (`control`, `gateway`, `maintenance`, `downloads`, `benchmarks`, `cores`, `services`, `notify`) and `event` substring. Stops scanning rotated archives once `limit` is reached (`"truncated": true`, `"total": null`); pass `count_total=1` for an exact full-archive `total`. |
+| `/api/audit?limit=100&category=...&event=...&count_total=1` | `GET` | Recent operator actions from `audit.jsonl`, newest first (up to 500). Filterable by `category` (`auth`, `control`, `gateway`, `maintenance`, `downloads`, `benchmarks`, `cores`, `services`, `notify`) and `event` substring. Stops scanning rotated archives once `limit` is reached (`"truncated": true`, `"total": null`); pass `count_total=1` for an exact full-archive `total`. |
 | `/api/audit/stream?category=...&event=...` | `GET` | **SSE (`entry`).** Streams operator actions in real time as they happen. |
 
 ---

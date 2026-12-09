@@ -378,6 +378,22 @@ enum KeyCommand {
         /// New scope: read, control, or admin.
         scope: String,
     },
+    /// Update or clear an existing key's expiry without rotating its secret.
+    Expire {
+        /// The key to update.
+        name: String,
+        /// New lifetime from now (e.g. 24h, 30d).
+        #[arg(
+            long,
+            value_name = "DURATION",
+            conflicts_with = "no_expiry",
+            required_unless_present = "no_expiry"
+        )]
+        expires_in: Option<String>,
+        /// Clear any existing expiry so the key no longer expires.
+        #[arg(long)]
+        no_expiry: bool,
+    },
     /// List the keys' names, scopes, creation times, and expiry status.
     List,
     /// Remove a key; clients presenting it are refused from the next request.
@@ -519,6 +535,30 @@ fn key(directory: &Path, command: KeyCommand) -> Result<(), Failure> {
             let parsed_scope = keys::KeyScope::parse(&scope)?;
             keys.set_scope(&name, parsed_scope)?;
             eprintln!("updated key {name} scope to {}", parsed_scope.as_str());
+        }
+        KeyCommand::Expire {
+            name,
+            expires_in,
+            no_expiry,
+        } => {
+            let new_expiry = if no_expiry {
+                None
+            } else {
+                let raw = expires_in
+                    .as_deref()
+                    .ok_or("pass `--expires-in <DURATION>` or `--no-expiry`")?;
+                let secs = keys::parse_duration_secs(raw)?;
+                Some(
+                    now_secs
+                        .checked_add(secs)
+                        .ok_or("key expiry timestamp overflow")?,
+                )
+            };
+            keys.set_expiry(&name, new_expiry)?;
+            match new_expiry {
+                Some(ts) => eprintln!("updated key {name} expiry to {ts} (unix seconds)"),
+                None => eprintln!("cleared expiry for key {name} (never expires)"),
+            }
         }
         KeyCommand::List => {
             if keys.entries().is_empty() {
@@ -991,7 +1031,7 @@ async fn serve(directory: PathBuf, state_dir: PathBuf, uplink: Uplink) -> Result
     }
     if !keys.has_active_key() {
         eprintln!(
-            "uplink: WARNING: all API keys in {} are expired; create or reset a key with `chaldea key new`",
+            "uplink: WARNING: all API keys in {} are expired; create a new key with `chaldea key new <name>` or reactivate an existing one with `chaldea key expire <name> --no-expiry` (or `chaldea key reset <name> --no-expiry`)",
             keys.path().display()
         );
     }
@@ -1599,6 +1639,19 @@ mod tests {
             Command::Key {
                 command: KeyCommand::Scope { ref name, ref scope }
             } if name == "monitor" && scope == "control"
+        ));
+        let cli =
+            Cli::try_parse_from(["chaldea", "key", "expire", "monitor", "--expires-in", "30d"])
+                .unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::Key {
+                command: KeyCommand::Expire {
+                    ref name,
+                    ref expires_in,
+                    no_expiry: false,
+                }
+            } if name == "monitor" && expires_in.as_deref() == Some("30d")
         ));
         let cli =
             Cli::try_parse_from(["chaldea", "key", "reset", "aurora", "--no-expiry"]).unwrap();

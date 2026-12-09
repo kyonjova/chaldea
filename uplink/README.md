@@ -37,9 +37,11 @@ chaldea uplink --detach
 | `chaldea uplink status` | Shows running PID and probes local `/api/health` (exit 3 when stopped) |
 | `chaldea top [--url URL] [--key KEY] [--ca-cert PATH] [--theme NAME]` | Opens the interactive multi-node terminal cockpit (`--demo` previews without a server, `--once` prints one frame; `Tab`/`[`/`]` switches concurrent models) |
 | `chaldea service list \| add \| rm` | Lists, registers (`docker`, `systemd`, `command`, `monitor`), or removes dynamic auxiliary GPU services |
-| `chaldea key new [NAME]` | Creates an API key and prints its secret once |
-| `chaldea key reset [NAME]` | Replaces a key's secret and prints the new one once; the old one stops working |
-| `chaldea key list`, `chaldea key revoke NAME` | Lists and removes keys |
+| `chaldea key new [NAME] [--scope read\|control\|admin] [--expires-in DUR]` | Creates a scoped API key (default `admin`, optional expiry e.g. `24h`, `30d`) and prints its secret once |
+| `chaldea key reset [NAME] [--scope ...] [--expires-in DUR \| --no-expiry]` | Replaces a key's secret (and optionally updates scope/expiry); refuses expired keys unless an expiry flag is supplied |
+| `chaldea key scope NAME <read\|control\|admin>` | Updates an existing key's privilege scope without rotating its secret |
+| `chaldea key expire NAME <--expires-in DUR \| --no-expiry>` | Updates or clears an existing key's expiry without rotating its secret |
+| `chaldea key list`, `chaldea key revoke NAME` | Lists (with scope & expiry status) and removes keys |
 | `chaldea tls init [--san HOST_OR_IP]...` | Generates a local CA + signed server TLS cert & `0600` key in `<config-dir>/tls/` |
 
 A running server follows `keys.toml`, so `new`, `reset` and `revoke` take
@@ -52,9 +54,9 @@ self-signed cert with `chaldea tls init --san 192.0.2.11 --san spark-0`) or
 front loopback with Caddy / Tailscale — see [examples/deploy](examples/deploy/README.md).
 
 **Memory footprint:** `chaldea uplink` runs on a lean 2-worker Tokio pool and
-uses ~**8 MiB RSS** (~800 KiB private heap/stack, ~10 MiB steady-state with a
-full hour of 4-node metrics history), avoiding any meaningful impact on Spark
-unified memory / KV cache.
+uses ~**20–28 MiB steady-state RSS** on a 4-node DGX Spark ring with a full hour
+of metrics history, avoiding any meaningful impact on Spark unified memory / KV
+cache.
 
 ## Configuration
 

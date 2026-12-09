@@ -16,9 +16,11 @@ use sha2::{Digest, Sha256};
 use crate::Failure;
 
 const PREFIX: &str = "chu_";
+/// Maximum allowed key lifetime for `--expires-in` (10 years).
+const MAX_KEY_LIFETIME_SECS: u64 = 10 * 365 * 86_400;
 
-/// Privilege tier attached to an API key (ordered: `Read < Control < Admin`, CR-11).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+/// Privilege tier attached to an API key (`read < control < admin`, CR-11).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum KeyScope {
     /// Read-only cluster, metrics, groups, cores, catalog, logs, audit, doctor, and redacted config.
@@ -53,8 +55,17 @@ impl KeyScope {
         }
     }
 
+    /// Explicit numeric privilege rank so reordering enum variants can never silently invert access.
+    fn rank(self) -> u8 {
+        match self {
+            Self::Read => 1,
+            Self::Control => 2,
+            Self::Admin => 3,
+        }
+    }
+
     pub fn satisfies(self, required: Self) -> bool {
-        self >= required
+        self.rank() >= required.rank()
     }
 }
 
@@ -62,7 +73,8 @@ fn default_scope() -> KeyScope {
     KeyScope::Admin
 }
 
-/// Parse a human-friendly duration such as `30m`, `24h`, `7d`, `90d`, or `3600s` into seconds.
+/// Parse a human-friendly duration such as `30m`, `24h`, `7d`, `90d`, or `3600s` into seconds
+/// (capped at 10 years).
 pub fn parse_duration_secs(raw: &str) -> Result<u64, Failure> {
     let trimmed = raw.trim().to_ascii_lowercase();
     if trimmed.is_empty() {
@@ -88,9 +100,13 @@ pub fn parse_duration_secs(raw: &str) -> Result<u64, Failure> {
     if value == 0 {
         return Err("duration must be greater than zero".into());
     }
-    value
+    let secs = value
         .checked_mul(mult)
-        .ok_or_else(|| format!("duration '{raw}' overflows u64 seconds").into())
+        .ok_or_else(|| format!("duration '{raw}' overflows u64 seconds"))?;
+    if secs > MAX_KEY_LIFETIME_SECS {
+        return Err(format!("duration '{raw}' exceeds maximum allowed lifetime (3650d)").into());
+    }
+    Ok(secs)
 }
 
 fn now_unix_secs() -> u64 {
@@ -106,6 +122,7 @@ pub struct VerifiedKey {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Entry {
     pub name: String,
     pub sha256: String,
@@ -127,6 +144,7 @@ impl Entry {
 }
 
 #[derive(Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Stored {
     #[serde(default)]
     key: Vec<Entry>,
@@ -325,6 +343,8 @@ impl Keys {
 
     /// Replace the secret of `name`, optionally updating its scope and/or expiry
     /// (`Some(None)` clears an existing expiry, `Some(Some(ts))` sets a new expiry, `None` keeps).
+    /// Refuses to silently re-issue an already-expired key unless a new expiry or `--no-expiry`
+    /// is explicitly provided.
     pub fn reset_with_options(
         &mut self,
         name: &str,
@@ -344,6 +364,12 @@ impl Keys {
             .ok_or_else(|| {
                 format!("no key named {name}; create it with `chaldea key new {name}`")
             })?;
+        if expires_at.is_none() && entry.is_expired_at(now) {
+            return Err(format!(
+                "key '{name}' is expired; pass `--expires-in <DURATION>` or `--no-expiry` to reactivate it"
+            )
+            .into());
+        }
         let secret = generate()?;
         entry.sha256 = digest(&secret);
         entry.created = now;
@@ -368,6 +394,23 @@ impl Keys {
         self.save()
     }
 
+    /// Update or clear the expiry of an existing key without rotating its secret.
+    pub fn set_expiry(&mut self, name: &str, expires_at: Option<u64>) -> Result<(), Failure> {
+        let now = now_unix_secs();
+        if let Some(exp) = expires_at
+            && exp <= now
+        {
+            return Err("key expiry timestamp must be in the future".into());
+        }
+        let entry = self
+            .entries
+            .iter_mut()
+            .find(|entry| entry.name == name)
+            .ok_or_else(|| format!("no key named {name}"))?;
+        entry.expires_at = expires_at;
+        self.save()
+    }
+
     pub fn revoke(&mut self, name: &str) -> Result<(), Failure> {
         let before = self.entries.len();
         self.entries.retain(|entry| entry.name != name);
@@ -377,8 +420,8 @@ impl Keys {
         self.save()
     }
 
-    /// Verify `presented` against all entries in constant time, rejecting expired keys.
-    pub fn verify_entry_at(&self, presented: &str, now_secs: u64) -> Option<VerifiedKey> {
+    /// Constant-time scan over all entries, returning the matched entry only if unexpired.
+    fn match_entry_at(&self, presented: &str, now_secs: u64) -> Option<&Entry> {
         if !presented.starts_with(PREFIX) {
             return None;
         }
@@ -389,8 +432,12 @@ impl Keys {
                 matched = Some(entry);
             }
         }
-        matched
-            .filter(|entry| !entry.is_expired_at(now_secs))
+        matched.filter(|entry| !entry.is_expired_at(now_secs))
+    }
+
+    /// Verify `presented` against all entries in constant time, rejecting expired keys.
+    pub fn verify_entry_at(&self, presented: &str, now_secs: u64) -> Option<VerifiedKey> {
+        self.match_entry_at(presented, now_secs)
             .map(|entry| VerifiedKey {
                 name: entry.name.clone(),
                 scope: entry.scope,
@@ -403,20 +450,9 @@ impl Keys {
     }
 
     /// The name of the non-expired key `presented` matches.
+    #[cfg(test)]
     pub fn verify(&self, presented: &str) -> Option<&str> {
-        if !presented.starts_with(PREFIX) {
-            return None;
-        }
-        let now_secs = now_unix_secs();
-        let digest = digest(presented);
-        let mut matched: Option<&Entry> = None;
-        for entry in &self.entries {
-            if same(&entry.sha256, &digest) {
-                matched = Some(entry);
-            }
-        }
-        matched
-            .filter(|entry| !entry.is_expired_at(now_secs))
+        self.match_entry_at(presented, now_unix_secs())
             .map(|entry| entry.name.as_str())
     }
 
@@ -464,12 +500,17 @@ fn write_local_top_key(directory: &Path, secret: &str) -> Result<(), Failure> {
 }
 
 /// Ensure a valid local `chaldea top` key exists in `<config-dir>/top.key` (mode `0600`)
-/// and matches an entry in `<config-dir>/keys.toml`.
+/// and matches an entry in `<config-dir>/keys.toml` scoped to `control`.
 pub fn ensure_local_top_key(directory: &Path) -> Result<String, Failure> {
     let mut keys = Keys::open(directory)?;
     if let Some(existing) = read_local_top_key(directory)
-        && keys.verify(&existing).is_some()
+        && let Some(verified) = keys.verify_entry(&existing)
     {
+        // Downgrade pre-CR-11 legacy `local-top` keys (defaulted to `admin`) to `control`
+        // in-place without rotating the secret.
+        if verified.name == LOCAL_TOP_KEY_NAME && verified.scope != KeyScope::Control {
+            keys.set_scope(LOCAL_TOP_KEY_NAME, KeyScope::Control)?;
+        }
         return Ok(existing);
     }
     let secret = if keys.entries().iter().any(|e| e.name == LOCAL_TOP_KEY_NAME) {
@@ -646,7 +687,55 @@ mod tests {
         assert_eq!(parse_duration_secs("7d").unwrap(), 604_800);
         assert!(parse_duration_secs("0h").is_err());
         assert!(parse_duration_secs("10w").is_err());
+        assert!(parse_duration_secs("4000d").is_err());
         assert!(parse_duration_secs("").is_err());
+
+        // Unknown fields (e.g. typo `scopes = "read"`) must fail parsing rather than silently
+        // yielding an admin key.
+        let typo_toml = format!(
+            "[[key]]\nname = \"typo\"\nsha256 = \"{}\"\ncreated = 1700000000\nscopes = \"read\"\n",
+            digest(&legacy_secret)
+        );
+        fs::write(keys.path(), typo_toml).unwrap();
+        assert!(Keys::open(&dir).is_err());
+
+        // Resetting an already-expired key without explicit expiry flags must fail loudly,
+        // while `set_expiry` reactivates it without rotating the secret.
+        let expired_secret = generate().unwrap();
+        let expired_toml = format!(
+            "[[key]]\nname = \"old\"\nsha256 = \"{}\"\ncreated = 1700000000\nscope = \"read\"\nexpires_at = 1700000001\n",
+            digest(&expired_secret)
+        );
+        fs::write(keys.path(), expired_toml).unwrap();
+        let mut exp_keys = Keys::open(&dir).unwrap();
+        assert!(exp_keys.reset_with_options("old", None, None).is_err());
+        exp_keys.set_expiry("old", None).unwrap();
+        assert_eq!(
+            Keys::open(&dir).unwrap().verify_entry(&expired_secret),
+            Some(VerifiedKey {
+                name: "old".to_owned(),
+                scope: KeyScope::Read,
+            })
+        );
+
+        // Pre-existing legacy `local-top` (no `scope` field -> defaulted to admin) is downgraded
+        // to `control` in-place by `ensure_local_top_key` without rotating the secret.
+        let legacy_top = generate().unwrap();
+        let legacy_top_toml = format!(
+            "[[key]]\nname = \"{LOCAL_TOP_KEY_NAME}\"\nsha256 = \"{}\"\ncreated = 1700000000\n",
+            digest(&legacy_top)
+        );
+        fs::write(keys.path(), legacy_top_toml).unwrap();
+        write_local_top_key(&dir, &legacy_top).unwrap();
+        let returned = ensure_local_top_key(&dir).unwrap();
+        assert_eq!(returned, legacy_top);
+        assert_eq!(
+            Keys::open(&dir).unwrap().verify_entry(&legacy_top),
+            Some(VerifiedKey {
+                name: LOCAL_TOP_KEY_NAME.to_owned(),
+                scope: KeyScope::Control,
+            })
+        );
 
         assert!(KeyScope::Admin.satisfies(KeyScope::Admin));
         assert!(KeyScope::Admin.satisfies(KeyScope::Control));

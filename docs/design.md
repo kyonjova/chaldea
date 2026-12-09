@@ -206,9 +206,9 @@ roughly SIZE minus 96 GiB being smaller than free memory minus 102 GiB.
 
 ## Later
 
-- Upstream pull request for the Orbit `--json` output in HyperFlare; a read-only
-  controller capability / scoped Uplink API key roles would let read-only views
-  run without start/stop authority.
+- Upstream pull request for the Orbit `--json` output in HyperFlare (a native
+  read-only Orbit controller capability would complement Uplink's own
+  `read`/`control`/`admin` API key scopes).
 - Scheduled quiet hours / off-hours unload (gracefully stopping running Flare
   groups and AI services on user-configured schedules without deleting cores).
 - Optional allowlisted Ignition job runner with live SSE logs.
