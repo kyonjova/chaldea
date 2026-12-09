@@ -47,21 +47,153 @@ enum StepError {
     Cancelled(String),
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OperationKind {
+    Start,
+    Stop,
+    Switch,
+    Launch,
+    Remove,
+    Purge,
+    ComfyStart,
+    ComfyStop,
+    ServiceStart,
+    ServiceStop,
+    FullStart,
+    FullStop,
+    FullRestart,
+}
+
+impl OperationKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Start => "start",
+            Self::Stop => "stop",
+            Self::Switch => "switch",
+            Self::Launch => "launch",
+            Self::Remove => "remove",
+            Self::Purge => "purge",
+            Self::ComfyStart => "comfy_start",
+            Self::ComfyStop => "comfy_stop",
+            Self::ServiceStart => "service_start",
+            Self::ServiceStop => "service_stop",
+            Self::FullStart => "full_start",
+            Self::FullStop => "full_stop",
+            Self::FullRestart => "full_restart",
+        }
+    }
+
+    pub fn is_start(self) -> bool {
+        match self {
+            Self::Start
+            | Self::Switch
+            | Self::Launch
+            | Self::ComfyStart
+            | Self::ServiceStart
+            | Self::FullStart
+            | Self::FullRestart => true,
+            Self::Stop
+            | Self::Remove
+            | Self::Purge
+            | Self::ComfyStop
+            | Self::ServiceStop
+            | Self::FullStop => false,
+        }
+    }
+}
+
+impl std::fmt::Display for OperationKind {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OperationState {
+    Running,
+    Succeeded,
+    Failed,
+    Cancelled,
+}
+
+impl OperationState {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Running => "running",
+            Self::Succeeded => "succeeded",
+            Self::Failed => "failed",
+            Self::Cancelled => "cancelled",
+        }
+    }
+}
+
+impl std::fmt::Display for OperationState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OperationPhase {
+    Draining,
+    StoppingComfy,
+    StoppingService,
+    Stopping,
+    Preparing,
+    Starting,
+    Loading,
+    StartingComfy,
+    StartingService,
+    Serving,
+    Ready,
+    Stopped,
+    Removed,
+    Purged,
+    Interrupted,
+}
+
+impl OperationPhase {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Draining => "draining",
+            Self::StoppingComfy => "stopping_comfy",
+            Self::StoppingService => "stopping_service",
+            Self::Stopping => "stopping",
+            Self::Preparing => "preparing",
+            Self::Starting => "starting",
+            Self::Loading => "loading",
+            Self::StartingComfy => "starting_comfy",
+            Self::StartingService => "starting_service",
+            Self::Serving => "serving",
+            Self::Ready => "ready",
+            Self::Stopped => "stopped",
+            Self::Removed => "removed",
+            Self::Purged => "purged",
+            Self::Interrupted => "interrupted",
+        }
+    }
+}
+
+impl std::fmt::Display for OperationPhase {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Operation {
     pub id: u64,
-    /// `start`, `stop`, `switch`, `comfy_start`, `comfy_stop`, `full_start`, `full_stop` or
-    /// `full_restart`.
-    pub kind: &'static str,
+    pub kind: OperationKind,
     /// The group to start/stop, or `"comfy"` for ComfyUI-only operations.
     pub group: String,
     /// Groups a switch or full stop/restart stops first.
+    #[serde(default)]
     pub stops: Vec<String>,
-    /// `running`, `succeeded`, `failed` or `cancelled`.
-    pub state: &'static str,
-    /// `stopping_comfy`, `stopping`, `preparing`, `starting`, `loading`, `starting_comfy`, then
-    /// `serving`, `ready` or `stopped`.
-    pub phase: &'static str,
+    pub state: OperationState,
+    pub phase: OperationPhase,
     /// The launch a start created.
     pub launch: Option<String>,
     pub error: Option<String>,
@@ -74,6 +206,7 @@ pub struct Operation {
     /// Name of the API key that asked.
     pub requested_by: String,
     /// Output of the commands the operation ran, oldest first.
+    #[serde(default)]
     pub log: Vec<String>,
 }
 
@@ -94,69 +227,6 @@ pub fn operation_event_to_json(ev: &OperationEvent) -> (&'static str, Value) {
 struct ControlState {
     current: Option<Operation>,
     cancel: Option<(u64, watch::Sender<Option<String>>)>,
-}
-
-#[derive(Deserialize)]
-struct PersistedOperation {
-    id: u64,
-    kind: String,
-    group: String,
-    #[serde(default)]
-    stops: Vec<String>,
-    state: String,
-    phase: String,
-    launch: Option<String>,
-    error: Option<String>,
-    warning: Option<String>,
-    started_at: u64,
-    finished_at: Option<u64>,
-    requested_by: String,
-    #[serde(default)]
-    log: Vec<String>,
-}
-
-fn static_kind(s: &str) -> &'static str {
-    match s {
-        "start" => "start",
-        "stop" => "stop",
-        "switch" => "switch",
-        "comfy_start" => "comfy_start",
-        "comfy_stop" => "comfy_stop",
-        "service_start" => "service_start",
-        "service_stop" => "service_stop",
-        "full_start" => "full_start",
-        "full_stop" => "full_stop",
-        "full_restart" => "full_restart",
-        _ => "operation",
-    }
-}
-
-fn static_state(s: &str) -> &'static str {
-    match s {
-        "running" => "running",
-        "succeeded" => "succeeded",
-        "failed" => "failed",
-        "cancelled" => "cancelled",
-        _ => "failed",
-    }
-}
-
-fn static_phase(s: &str) -> &'static str {
-    match s {
-        "stopping_comfy" => "stopping_comfy",
-        "stopping" => "stopping",
-        "preparing" => "preparing",
-        "starting" => "starting",
-        "loading" => "loading",
-        "starting_comfy" => "starting_comfy",
-        "serving" => "serving",
-        "ready" => "ready",
-        "stopped" => "stopped",
-        "cancelled" => "cancelled",
-        "failed" => "failed",
-        "interrupted" => "interrupted",
-        _ => "unknown",
-    }
 }
 
 fn persist_operation_file(path: &std::path::Path, op: &Operation) {
@@ -211,38 +281,30 @@ impl Control {
         let mut current = None;
         let mut next_id = 0u64;
 
-        if let Ok(text) = std::fs::read_to_string(&persist_path)
-            && let Ok(p) = serde_json::from_str::<PersistedOperation>(&text)
-        {
-            next_id = p.id;
-            let mut op = Operation {
-                id: p.id,
-                kind: static_kind(&p.kind),
-                group: p.group,
-                stops: p.stops,
-                state: static_state(&p.state),
-                phase: static_phase(&p.phase),
-                launch: p.launch,
-                error: p.error,
-                warning: p.warning,
-                started_at: p.started_at,
-                finished_at: p.finished_at,
-                requested_by: p.requested_by,
-                log: p.log,
-            };
-            if op.state == "running" {
-                op.state = "failed";
-                op.phase = "interrupted";
-                op.error = Some("interrupted by Uplink restart before completion".to_owned());
-                op.finished_at = Some(now_millis());
-                if op.log.len() == LOG_LINES {
-                    op.log.remove(0);
+        if let Ok(text) = std::fs::read_to_string(&persist_path) {
+            if let Ok(mut op) = serde_json::from_str::<Operation>(&text) {
+                next_id = op.id;
+                if op.state == OperationState::Running {
+                    op.state = OperationState::Failed;
+                    op.phase = OperationPhase::Interrupted;
+                    op.error = Some("interrupted by Uplink restart before completion".to_owned());
+                    op.finished_at = Some(now_millis());
+                    if op.log.len() == LOG_LINES {
+                        op.log.remove(0);
+                    }
+                    op.log.push(
+                        "operation interrupted: Uplink restarted before completion".to_owned(),
+                    );
+                    persist_operation_file(&persist_path, &op);
                 }
-                op.log
-                    .push("operation interrupted: Uplink restarted before completion".to_owned());
-                persist_operation_file(&persist_path, &op);
+                current = Some(op);
+            } else if let Ok(val) = serde_json::from_str::<Value>(&text)
+                && let Some(id) = val.get("id").and_then(Value::as_u64)
+            {
+                // Preserve operation ID monotonicity even if an older/newer persisted record
+                // contains an unrecognized variant.
+                next_id = id;
             }
-            current = Some(op);
         }
 
         Self {
@@ -270,10 +332,10 @@ impl Control {
             state
                 .current
                 .as_mut()
-                .filter(|op| op.state == "running")
+                .filter(|op| op.state == OperationState::Running)
                 .map(|op| {
-                    op.state = "failed";
-                    op.phase = "interrupted";
+                    op.state = OperationState::Failed;
+                    op.phase = OperationPhase::Interrupted;
                     op.error = Some("interrupted by Uplink shutdown".to_owned());
                     op.finished_at = Some(now_millis());
                     if op.log.len() == LOG_LINES {
@@ -304,22 +366,26 @@ impl Control {
             .unwrap()
             .current
             .as_ref()
-            .filter(|op| op.state == "running")
+            .filter(|op| op.state == OperationState::Running)
             .cloned()
     }
 
     /// Record a new operation, unless one is running; that one is returned instead.
     fn begin(
         &self,
-        kind: &'static str,
+        kind: OperationKind,
         group: &str,
         stops: Vec<String>,
-        initial_phase: &'static str,
+        initial_phase: OperationPhase,
         warning: Option<String>,
         key: &str,
     ) -> Result<(Operation, CancelRx), Box<Operation>> {
         let mut state = self.state.lock().unwrap();
-        if let Some(running) = state.current.as_ref().filter(|op| op.state == "running") {
+        if let Some(running) = state
+            .current
+            .as_ref()
+            .filter(|op| op.state == OperationState::Running)
+        {
             return Err(Box::new(running.clone()));
         }
         let id = self.next.fetch_add(1, Ordering::Relaxed) + 1;
@@ -333,7 +399,7 @@ impl Control {
             group: group.to_owned(),
             phase: initial_phase,
             stops,
-            state: "running",
+            state: OperationState::Running,
             launch: None,
             error: None,
             warning,
@@ -357,7 +423,10 @@ impl Control {
     pub fn cancel(&self, key: &str) -> Result<Operation, String> {
         let mut state = self.state.lock().unwrap();
         let ControlState { current, cancel } = &mut *state;
-        let Some(op) = current.as_mut().filter(|op| op.state == "running") else {
+        let Some(op) = current
+            .as_mut()
+            .filter(|op| op.state == OperationState::Running)
+        else {
             return Err("no operation is running".into());
         };
         let id = op.id;
@@ -400,13 +469,15 @@ impl Control {
         let Some(op) = state.current.as_ref() else {
             return false;
         };
-        let targets_group = (op.kind == "stop" && op.group == group)
-            || (matches!(op.kind, "switch" | "full_stop" | "full_restart")
-                && op.stops.iter().any(|s| s == group));
+        let targets_group = (op.kind == OperationKind::Stop && op.group == group)
+            || (matches!(
+                op.kind,
+                OperationKind::Switch | OperationKind::FullStop | OperationKind::FullRestart
+            ) && op.stops.iter().any(|s| s == group));
         if !targets_group {
             return false;
         }
-        if op.state == "running" {
+        if op.state == OperationState::Running {
             return true;
         }
         op.finished_at
@@ -422,7 +493,7 @@ impl Control {
             })
         };
         if let Some(op) = updated {
-            if op.state != "running" {
+            if op.state != OperationState::Running {
                 self.persist_if_enabled(&op);
             }
             let _ = self.events.send(OperationEvent::State(Box::new(op)));
@@ -447,7 +518,7 @@ impl Control {
         }
     }
 
-    fn phase(&self, id: u64, phase: &'static str) {
+    fn phase(&self, id: u64, phase: OperationPhase) {
         self.update(id, |operation| operation.phase = phase);
     }
 }
@@ -633,7 +704,7 @@ async fn stop_group(
     name: &str,
     cancel: &mut CancelRx,
 ) -> Result<(), StepError> {
-    app.control.phase(id, "stopping");
+    app.control.phase(id, OperationPhase::Stopping);
     app.control.log(id, format!("$ flare orbit stop {name}"));
     let what = format!("flare orbit stop {name}");
     let (status, lines) = run_logged(
@@ -667,7 +738,7 @@ async fn prepare(
     let Some((program, arguments)) = app.config.pre_start.split_first() else {
         return Ok(());
     };
-    app.control.phase(id, "preparing");
+    app.control.phase(id, OperationPhase::Preparing);
     app.control
         .log(id, format!("$ {}", app.config.pre_start.join(" ")));
     let mut command = Command::new(program);
@@ -722,7 +793,7 @@ async fn start_group(
     cancel: &mut CancelRx,
 ) -> Result<(), StepError> {
     prepare(app, id, name, nodes, cancel).await?;
-    app.control.phase(id, "starting");
+    app.control.phase(id, OperationPhase::Starting);
     let (what, cmd) = match custom_args {
         Some(args) => (
             format!("flare orbit run {}", args.join(" ")),
@@ -750,7 +821,7 @@ async fn start_group(
     app.invalidate().await;
     app.control.update(id, |operation| {
         operation.launch = Some(launch.clone());
-        operation.phase = "loading";
+        operation.phase = OperationPhase::Loading;
     });
 
     let deadline = Instant::now() + limit;
@@ -835,7 +906,7 @@ async fn start_comfy_step(
             "[comfy].start command is not configured in uplink.toml".into(),
         ));
     };
-    app.control.phase(id, "starting_comfy");
+    app.control.phase(id, OperationPhase::StartingComfy);
     app.control.log(id, format!("$ {}", cfg.start.join(" ")));
     let timeout = Duration::from_secs(cfg.start_timeout_seconds.max(10));
     let mut cmd = Command::new(program);
@@ -888,7 +959,7 @@ async fn stop_comfy_step(
             "[comfy].stop command is not configured in uplink.toml".into(),
         ));
     };
-    app.control.phase(id, "stopping_comfy");
+    app.control.phase(id, OperationPhase::StoppingComfy);
     app.control.log(id, format!("$ {}", cfg.stop.join(" ")));
     let timeout = Duration::from_secs(cfg.stop_timeout_seconds.max(5));
     let mut cmd = Command::new(program);
@@ -1084,7 +1155,7 @@ async fn drain_group_step(
         Some((0, 0)) | None => return Ok(()),
         Some(counts) => counts,
     };
-    app.control.phase(id, "draining");
+    app.control.phase(id, OperationPhase::Draining);
     app.control.log(
         id,
         format!(
@@ -1172,7 +1243,7 @@ async fn drain_comfy_step(
     if !initial.busy {
         return Ok(());
     }
-    app.control.phase(id, "draining");
+    app.control.phase(id, OperationPhase::Draining);
     app.control.log(
         id,
         format!(
@@ -1295,7 +1366,7 @@ async fn carry(app: Arc<App>, operation: Operation, plan: Plan, mut cancel: Canc
             }
             stop_group(&app, id, name, &mut cancel).await?;
         }
-        if operation.kind == "stop" {
+        if operation.kind == OperationKind::Stop {
             if plan.drain {
                 drain_group_step(
                     &app,
@@ -1321,7 +1392,7 @@ async fn carry(app: Arc<App>, operation: Operation, plan: Plan, mut cancel: Canc
             let (program, arguments) = app.config.pre_start.split_first().ok_or_else(|| {
                 StepError::Failed("pre_start is not configured in uplink.toml".into())
             })?;
-            app.control.phase(id, "preparing");
+            app.control.phase(id, OperationPhase::Preparing);
             app.control
                 .log(id, format!("$ {}", app.config.pre_start.join(" ")));
             let mut command = Command::new(program);
@@ -1375,20 +1446,29 @@ async fn carry(app: Arc<App>, operation: Operation, plan: Plan, mut cancel: Canc
         operation.finished_at = Some(finished_at);
         match &result {
             Ok(()) => {
-                operation.state = "succeeded";
+                operation.state = OperationState::Succeeded;
                 operation.phase = match operation.kind {
-                    "stop" | "comfy_stop" | "full_stop" | "service_stop" => "stopped",
-                    "comfy_start" | "full_start" | "full_restart" | "service_start" => "ready",
-                    "purge" => "purged",
-                    _ => "serving",
+                    OperationKind::Stop
+                    | OperationKind::ComfyStop
+                    | OperationKind::FullStop
+                    | OperationKind::ServiceStop => OperationPhase::Stopped,
+                    OperationKind::ComfyStart
+                    | OperationKind::FullStart
+                    | OperationKind::FullRestart
+                    | OperationKind::ServiceStart => OperationPhase::Ready,
+                    OperationKind::Purge => OperationPhase::Purged,
+                    OperationKind::Remove => OperationPhase::Removed,
+                    OperationKind::Start | OperationKind::Switch | OperationKind::Launch => {
+                        OperationPhase::Serving
+                    }
                 };
             }
             Err(StepError::Failed(error)) => {
-                operation.state = "failed";
+                operation.state = OperationState::Failed;
                 operation.error = Some(error.clone());
             }
             Err(StepError::Cancelled(by)) => {
-                operation.state = "cancelled";
+                operation.state = OperationState::Cancelled;
                 operation.error = Some(format!("cancelled by {by}"));
             }
         }
@@ -1410,11 +1490,8 @@ async fn carry(app: Arc<App>, operation: Operation, plan: Plan, mut cancel: Canc
     app.control.update(id, apply_outcome);
     app.control.clear_cancel(id);
     if let Some(finished) = finished_snapshot
-        && finished.state == "failed"
-        && matches!(
-            finished.kind,
-            "start" | "switch" | "comfy_start" | "full_start" | "full_restart"
-        )
+        && finished.state == OperationState::Failed
+        && finished.kind.is_start()
         && app.config.notify.on_start_failure
     {
         let title = format!("Chaldea: {} {} failed", finished.kind, finished.group);
@@ -1717,7 +1794,7 @@ async fn run_exit_watcher_with_rx(
 
 /// Start `name`, a saved group. Refused while other groups hold its nodes.
 pub async fn start(app: &Arc<App>, name: &str, key: &str) -> Result<Operation, Refusal> {
-    request(app, "start", name, key, StopDrain::default()).await
+    request(app, OperationKind::Start, name, key, StopDrain::default()).await
 }
 
 /// Stop the groups holding `name`'s nodes, then start it. Without `force` or `drain` it is
@@ -1728,7 +1805,7 @@ pub async fn switch(
     key: &str,
     opts: StopDrain,
 ) -> Result<Operation, Refusal> {
-    request(app, "switch", name, key, opts).await
+    request(app, OperationKind::Switch, name, key, opts).await
 }
 
 /// Stop `name`, a running group, saved or not. Without `force` or `drain` it is refused while the
@@ -1739,7 +1816,7 @@ pub async fn stop(
     key: &str,
     opts: StopDrain,
 ) -> Result<Operation, Refusal> {
-    request(app, "stop", name, key, opts).await
+    request(app, OperationKind::Stop, name, key, opts).await
 }
 
 /// The first of `groups` that is working on or queueing requests.
@@ -1773,7 +1850,7 @@ async fn start_service_step(
     let candidates =
         services::wrap_for_node_candidates(&node, &words, &app.config.ssh, &orbit_addrs)
             .map_err(StepError::Failed)?;
-    app.control.phase(id, "starting_service");
+    app.control.phase(id, OperationPhase::StartingService);
     let timeout = Duration::from_secs(cfg.start_timeout_seconds.max(15));
     let mut last_fail: Option<String> = None;
     for (idx, (cmd, display)) in candidates.into_iter().enumerate() {
@@ -1809,7 +1886,7 @@ async fn start_service_step(
     if let Some(err) = last_fail {
         return Err(StepError::Failed(err));
     }
-    app.control.phase(id, "loading");
+    app.control.phase(id, OperationPhase::Loading);
     let deadline = Instant::now() + timeout;
     loop {
         if let Some(by) = cancelled_by(cancel) {
@@ -1860,7 +1937,7 @@ async fn stop_service_step(
     let candidates =
         services::wrap_for_node_candidates(&node, &words, &app.config.ssh, &orbit_addrs)
             .map_err(StepError::Failed)?;
-    app.control.phase(id, "stopping_service");
+    app.control.phase(id, OperationPhase::StoppingService);
     let timeout = Duration::from_secs(cfg.stop_timeout_seconds.max(10));
     let mut last_fail: Option<String> = None;
     for (idx, (cmd, display)) in candidates.into_iter().enumerate() {
@@ -1929,10 +2006,10 @@ pub async fn service_start(app: &Arc<App>, id: &str, key: &str) -> Result<Operat
     let (operation, cancel_rx) = app
         .control
         .begin(
-            "service_start",
+            OperationKind::ServiceStart,
             id,
             Vec::new(),
-            "starting_service",
+            OperationPhase::StartingService,
             None,
             key,
         )
@@ -1985,10 +2062,10 @@ pub async fn service_stop(
     let (operation, cancel_rx) = app
         .control
         .begin(
-            "service_stop",
+            OperationKind::ServiceStop,
             id,
             Vec::new(),
-            "stopping_service",
+            OperationPhase::StoppingService,
             None,
             key,
         )
@@ -2045,7 +2122,7 @@ async fn overlap_kv_warning(app: &App, target_nodes: &[String]) -> Option<String
 
 async fn request(
     app: &Arc<App>,
-    kind: &'static str,
+    kind: OperationKind,
     name: &str,
     key: &str,
     opts: StopDrain,
@@ -2060,7 +2137,7 @@ async fn request(
         .ls()
         .await
         .map_err(|error| Refusal::State(format!("cannot list the groups: {error}")))?;
-    let (stops, nodes) = if kind == "stop" {
+    let (stops, nodes) = if kind == OperationKind::Stop {
         if !running(&ls, name) {
             return Err(Refusal::State(format!("group {name} is not running")));
         }
@@ -2081,7 +2158,7 @@ async fn request(
             return Err(Refusal::State(format!("group {name} is already running")));
         }
         let holders = holders(&ls, &saved.nodes);
-        if kind == "start" && !holders.is_empty() {
+        if kind == OperationKind::Start && !holders.is_empty() {
             return Err(Refusal::Held {
                 group: name.to_owned(),
                 holders,
@@ -2095,19 +2172,19 @@ async fn request(
         }
         (holders, saved.nodes.clone())
     };
-    let warning = if kind != "stop" {
+    let warning = if kind != OperationKind::Stop {
         let kv_warn = overlap_kv_warning(app, &nodes).await;
         let rdma_warns = check_rdma_links_for_nodes(&app.store.live(), &nodes);
         combine_warnings(kv_warn, rdma_warns)
     } else {
         None
     };
-    let initial_phase = if kind == "start" {
-        "preparing"
-    } else if opts.drain && (kind == "stop" || !stops.is_empty()) {
-        "draining"
+    let initial_phase = if kind == OperationKind::Start {
+        OperationPhase::Preparing
+    } else if opts.drain && (kind == OperationKind::Stop || !stops.is_empty()) {
+        OperationPhase::Draining
     } else {
-        "stopping"
+        OperationPhase::Stopping
     };
     let (operation, cancel_rx) = app
         .control
@@ -2115,7 +2192,7 @@ async fn request(
         .map_err(Refusal::Busy)?;
     let plan = Plan {
         nodes,
-        start_flare: kind != "stop",
+        start_flare: kind != OperationKind::Stop,
         drain: opts.drain,
         drain_timeout: opts.timeout(),
         force_after_drain: opts.force,
@@ -2146,10 +2223,10 @@ pub async fn comfy_start(app: &Arc<App>, key: &str) -> Result<Operation, Refusal
     let (operation, cancel_rx) = app
         .control
         .begin(
-            "comfy_start",
+            OperationKind::ComfyStart,
             "comfy",
             Vec::new(),
-            "starting_comfy",
+            OperationPhase::StartingComfy,
             None,
             key,
         )
@@ -2182,10 +2259,10 @@ pub async fn comfy_stop(app: &Arc<App>, key: &str, force: bool) -> Result<Operat
     let (operation, cancel_rx) = app
         .control
         .begin(
-            "comfy_stop",
+            OperationKind::ComfyStop,
             "comfy",
             Vec::new(),
-            "stopping_comfy",
+            OperationPhase::StoppingComfy,
             None,
             key,
         )
@@ -2251,14 +2328,14 @@ pub async fn full_start(
     };
     let warning = combine_warnings(None, rdma_warns);
     let initial_phase = if !flare_running {
-        "preparing"
+        OperationPhase::Preparing
     } else {
-        "starting_comfy"
+        OperationPhase::StartingComfy
     };
     let (operation, cancel_rx) = app
         .control
         .begin(
-            "full_start",
+            OperationKind::FullStart,
             &target,
             Vec::new(),
             initial_phase,
@@ -2308,11 +2385,11 @@ pub async fn full_stop(app: &Arc<App>, key: &str, opts: StopDrain) -> Result<Ope
         }
     }
     let initial_phase = if opts.drain {
-        "draining"
+        OperationPhase::Draining
     } else if comfy_running {
-        "stopping_comfy"
+        OperationPhase::StoppingComfy
     } else {
-        "stopping"
+        OperationPhase::Stopping
     };
     let label = running_groups
         .first()
@@ -2321,7 +2398,7 @@ pub async fn full_stop(app: &Arc<App>, key: &str, opts: StopDrain) -> Result<Ope
     let (operation, cancel_rx) = app
         .control
         .begin(
-            "full_stop",
+            OperationKind::FullStop,
             &label,
             running_groups,
             initial_phase,
@@ -2388,18 +2465,18 @@ pub async fn full_restart(
     let rdma_warns = check_rdma_links_for_nodes(&app.store.live(), &saved.nodes);
     let warning = combine_warnings(None, rdma_warns);
     let initial_phase = if opts.drain && (comfy_running || !running_groups.is_empty()) {
-        "draining"
+        OperationPhase::Draining
     } else if comfy_running {
-        "stopping_comfy"
+        OperationPhase::StoppingComfy
     } else if !running_groups.is_empty() {
-        "stopping"
+        OperationPhase::Stopping
     } else {
-        "preparing"
+        OperationPhase::Preparing
     };
     let (operation, cancel_rx) = app
         .control
         .begin(
-            "full_restart",
+            OperationKind::FullRestart,
             &target,
             running_groups,
             initial_phase,
@@ -3143,7 +3220,11 @@ pub async fn launch_custom(
         })));
     }
 
-    if let Some(running_op) = app.control.snapshot().filter(|op| op.state == "running") {
+    if let Some(running_op) = app
+        .control
+        .snapshot()
+        .filter(|op| op.state == OperationState::Running)
+    {
         return Err(Refusal::Busy(Box::new(running_op)));
     }
     app.invalidate().await;
@@ -3167,13 +3248,20 @@ pub async fn launch_custom(
     all_warns.extend(check_rdma_links_for_nodes(&app.store.live(), &built.nodes));
     let warning = combine_warnings(kv_warn, all_warns);
     let initial_phase = if app.config.pre_start.is_empty() {
-        "starting"
+        OperationPhase::Starting
     } else {
-        "preparing"
+        OperationPhase::Preparing
     };
     let (operation, cancel_rx) = app
         .control
-        .begin("launch", &label, Vec::new(), initial_phase, warning, key)
+        .begin(
+            OperationKind::Launch,
+            &label,
+            Vec::new(),
+            initial_phase,
+            warning,
+            key,
+        )
         .map_err(Refusal::Busy)?;
     if let (Some(name), Some(rank0)) = (explicit_name, built.nodes.first()) {
         let port = spec.port.unwrap_or(8000);
@@ -3214,7 +3302,14 @@ pub async fn purge_cluster(app: &Arc<App>, key: &str) -> Result<Operation, Refus
     nodes.dedup();
     let (operation, cancel_rx) = app
         .control
-        .begin("purge", "cluster", Vec::new(), "preparing", None, key)
+        .begin(
+            OperationKind::Purge,
+            "cluster",
+            Vec::new(),
+            OperationPhase::Preparing,
+            None,
+            key,
+        )
         .map_err(Refusal::Busy)?;
     let plan = Plan {
         nodes,
@@ -3257,11 +3352,11 @@ pub async fn remove_group(app: &Arc<App>, name: &str, key: &str) -> Result<Value
     app.invalidate().await;
     let op = Operation {
         id: 0,
-        kind: "remove",
+        kind: OperationKind::Remove,
         group: name.to_owned(),
         stops: Vec::new(),
-        state: "succeeded",
-        phase: "removed",
+        state: OperationState::Succeeded,
+        phase: OperationPhase::Removed,
         launch: None,
         error: None,
         warning: None,
@@ -3322,27 +3417,41 @@ mod tests {
         let control = Control::default();
         let (first, _rx) = control
             .begin(
-                "switch",
+                OperationKind::Switch,
                 "mimo26f",
                 vec!["glm53f".into()],
-                "stopping",
+                OperationPhase::Stopping,
                 None,
                 "aurora",
             )
             .unwrap();
         assert_eq!(
             (first.id, first.state, first.phase),
-            (1, "running", "stopping")
+            (1, OperationState::Running, OperationPhase::Stopping)
         );
         let busy = control
-            .begin("stop", "glm53f", Vec::new(), "stopping", None, "aurora")
+            .begin(
+                OperationKind::Stop,
+                "glm53f",
+                Vec::new(),
+                OperationPhase::Stopping,
+                None,
+                "aurora",
+            )
             .unwrap_err();
         assert_eq!(busy.id, 1);
-        control.update(1, |operation| operation.state = "failed");
+        control.update(1, |operation| operation.state = OperationState::Failed);
         let (second, _rx2) = control
-            .begin("start", "glm53f", Vec::new(), "preparing", None, "aurora")
+            .begin(
+                OperationKind::Start,
+                "glm53f",
+                Vec::new(),
+                OperationPhase::Preparing,
+                None,
+                "aurora",
+            )
             .unwrap();
-        assert_eq!((second.id, second.phase), (2, "preparing"));
+        assert_eq!((second.id, second.phase), (2, OperationPhase::Preparing));
         for n in 0..LOG_LINES + 5 {
             control.log(2, format!("line {n}"));
         }
@@ -3619,29 +3728,124 @@ mod tests {
 
         let ctrl = Control::open(&dir);
         let (op, _rx) = ctrl
-            .begin("stop", "glm53f", vec![], "stopping", None, "ops")
+            .begin(
+                OperationKind::Stop,
+                "glm53f",
+                vec![],
+                OperationPhase::Stopping,
+                None,
+                "ops",
+            )
             .unwrap();
         assert_eq!(op.id, 1);
-        assert_eq!(op.state, "running");
+        assert_eq!(op.state, OperationState::Running);
 
         // Simulate crash/restart before finish: reopening reconciles running -> failed/interrupted
         // while keeping `was_expected_stop` intact for 30s and preserving the operation ID counter.
         let reloaded = Control::open(&dir);
         let snap = reloaded.snapshot().unwrap();
         assert_eq!(snap.id, 1);
-        assert_eq!(snap.state, "failed");
-        assert_eq!(snap.phase, "interrupted");
+        assert_eq!(snap.state, OperationState::Failed);
+        assert_eq!(snap.phase, OperationPhase::Interrupted);
         assert!(snap.error.as_deref().unwrap_or("").contains("restart"));
         assert!(reloaded.was_expected_stop("glm53f"));
 
         let (op2, _rx2) = reloaded
-            .begin("start", "dsv4f", vec![], "preparing", None, "ops")
+            .begin(
+                OperationKind::Start,
+                "dsv4f",
+                vec![],
+                OperationPhase::Preparing,
+                None,
+                "ops",
+            )
             .unwrap();
         assert_eq!(op2.id, 2);
         reloaded.mark_shutdown_interrupted();
         let snap2 = reloaded.snapshot().unwrap();
-        assert_eq!(snap2.state, "failed");
-        assert_eq!(snap2.phase, "interrupted");
+        assert_eq!(snap2.state, OperationState::Failed);
+        assert_eq!(snap2.phase, OperationPhase::Interrupted);
+
+        // An unrecognized legacy/future variant in last-operation.json still preserves monotonic IDs.
+        std::fs::write(
+            dir.join("last-operation.json"),
+            r#"{"id":42,"kind":"operation","group":"g","state":"failed","phase":"unknown","started_at":1,"requested_by":"ops"}"#,
+        )
+        .unwrap();
+        let fallback = Control::open(&dir);
+        assert!(fallback.snapshot().is_none());
+        let (op43, _rx43) = fallback
+            .begin(
+                OperationKind::Start,
+                "g",
+                vec![],
+                OperationPhase::Preparing,
+                None,
+                "ops",
+            )
+            .unwrap();
+        assert_eq!(op43.id, 43);
+
+        // Wire-format serialization round-trip pins every closed enum string (CR-16).
+        for (kind, expected) in [
+            (OperationKind::Start, "\"start\""),
+            (OperationKind::Stop, "\"stop\""),
+            (OperationKind::Switch, "\"switch\""),
+            (OperationKind::Launch, "\"launch\""),
+            (OperationKind::Remove, "\"remove\""),
+            (OperationKind::Purge, "\"purge\""),
+            (OperationKind::ComfyStart, "\"comfy_start\""),
+            (OperationKind::ComfyStop, "\"comfy_stop\""),
+            (OperationKind::ServiceStart, "\"service_start\""),
+            (OperationKind::ServiceStop, "\"service_stop\""),
+            (OperationKind::FullStart, "\"full_start\""),
+            (OperationKind::FullStop, "\"full_stop\""),
+            (OperationKind::FullRestart, "\"full_restart\""),
+        ] {
+            assert_eq!(serde_json::to_string(&kind).unwrap(), expected);
+            assert_eq!(format!("\"{kind}\""), expected);
+            assert_eq!(
+                serde_json::from_str::<OperationKind>(expected).unwrap(),
+                kind
+            );
+        }
+        for (state, expected) in [
+            (OperationState::Running, "\"running\""),
+            (OperationState::Succeeded, "\"succeeded\""),
+            (OperationState::Failed, "\"failed\""),
+            (OperationState::Cancelled, "\"cancelled\""),
+        ] {
+            assert_eq!(serde_json::to_string(&state).unwrap(), expected);
+            assert_eq!(format!("\"{state}\""), expected);
+            assert_eq!(
+                serde_json::from_str::<OperationState>(expected).unwrap(),
+                state
+            );
+        }
+        for (phase, expected) in [
+            (OperationPhase::Draining, "\"draining\""),
+            (OperationPhase::StoppingComfy, "\"stopping_comfy\""),
+            (OperationPhase::StoppingService, "\"stopping_service\""),
+            (OperationPhase::Stopping, "\"stopping\""),
+            (OperationPhase::Preparing, "\"preparing\""),
+            (OperationPhase::Starting, "\"starting\""),
+            (OperationPhase::Loading, "\"loading\""),
+            (OperationPhase::StartingComfy, "\"starting_comfy\""),
+            (OperationPhase::StartingService, "\"starting_service\""),
+            (OperationPhase::Serving, "\"serving\""),
+            (OperationPhase::Ready, "\"ready\""),
+            (OperationPhase::Stopped, "\"stopped\""),
+            (OperationPhase::Removed, "\"removed\""),
+            (OperationPhase::Purged, "\"purged\""),
+            (OperationPhase::Interrupted, "\"interrupted\""),
+        ] {
+            assert_eq!(serde_json::to_string(&phase).unwrap(), expected);
+            assert_eq!(format!("\"{phase}\""), expected);
+            assert_eq!(
+                serde_json::from_str::<OperationPhase>(expected).unwrap(),
+                phase
+            );
+        }
 
         let _ = std::fs::remove_dir_all(&dir);
     }

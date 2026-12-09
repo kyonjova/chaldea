@@ -246,18 +246,91 @@ struct CachedCoreCatalog {
     repos: Vec<CoreRepoEntry>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DownloadState {
+    Running,
+    Succeeded,
+    Failed,
+    Cancelled,
+}
+
+impl DownloadState {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Running => "running",
+            Self::Succeeded => "succeeded",
+            Self::Failed => "failed",
+            Self::Cancelled => "cancelled",
+        }
+    }
+}
+
+impl std::fmt::Display for DownloadState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DownloadMode {
+    Hf,
+    Flare,
+    OrbitPush,
+}
+
+impl DownloadMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Hf => "hf",
+            Self::Flare => "flare",
+            Self::OrbitPush => "orbit_push",
+        }
+    }
+}
+
+impl std::fmt::Display for DownloadMode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DownloadTarget {
+    Models,
+    Cores,
+    FlareCache,
+    OrbitNodes,
+}
+
+impl DownloadTarget {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Models => "models",
+            Self::Cores => "cores",
+            Self::FlareCache => "flare_cache",
+            Self::OrbitNodes => "orbit_nodes",
+        }
+    }
+}
+
+impl std::fmt::Display for DownloadTarget {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 #[derive(Clone, Debug, Serialize)]
 pub struct DownloadJob {
     pub id: u64,
-    /// `running`, `succeeded`, `failed`, `cancelled`.
-    pub state: &'static str,
-    /// `"hf"` (`hf download --local-dir`), `"flare"` (`flare download --revision`),
-    /// or `"orbit_push"` (`flare orbit push --to ...`).
-    pub mode: &'static str,
-    /// Storage destination tier: `"models"` (cold storage / Ignition checkpoints),
-    /// `"cores"` (local FLARE cores via `hf`), `"flare_cache"` (controller Flare cache),
-    /// or `"orbit_nodes"` (staged directly into target Sparks' local NVMe caches).
-    pub target: &'static str,
+    pub state: DownloadState,
+    /// `hf` (`hf download --local-dir`), `flare` (`flare download --revision`),
+    /// or `orbit_push` (`flare orbit push --to ...`).
+    pub mode: DownloadMode,
+    /// Storage destination tier: `models`, `cores`, `flare_cache`, or `orbit_nodes`.
+    pub target: DownloadTarget,
     pub repository: String,
     pub revision: String,
     pub dir_name: String,
@@ -1585,7 +1658,11 @@ impl CatalogState {
 
     pub fn cancel_download(&self, key: &str) -> Result<DownloadJob, CatalogError> {
         let inner = self.downloads.lock().unwrap();
-        let Some(job) = inner.current.as_ref().filter(|j| j.state == "running") else {
+        let Some(job) = inner
+            .current
+            .as_ref()
+            .filter(|j| j.state == DownloadState::Running)
+        else {
             return Err(CatalogError::Conflict(
                 "no download is currently running".into(),
             ));
@@ -1613,7 +1690,7 @@ impl CatalogState {
     fn finish_download(
         &self,
         id: u64,
-        state: &'static str,
+        state: DownloadState,
         error: Option<String>,
     ) -> Option<DownloadJob> {
         let snap = {
@@ -1662,16 +1739,16 @@ pub async fn start_download(
             req.revision
         )));
     }
-    let mode: &'static str = match req.mode.as_deref().unwrap_or("hf") {
-        "hf" => "hf",
-        "flare" => "flare",
+    let mode = match req.mode.as_deref().unwrap_or("hf") {
+        "hf" => DownloadMode::Hf,
+        "flare" => DownloadMode::Flare,
         other => {
             return Err(CatalogError::BadRequest(format!(
                 "invalid download mode '{other}' (expected 'hf' or 'flare')"
             )));
         }
     };
-    if mode == "flare" && !req.nodes.is_empty() {
+    if mode == DownloadMode::Flare && !req.nodes.is_empty() {
         return start_core_push(
             app,
             key,
@@ -1686,12 +1763,15 @@ pub async fn start_download(
         )
         .await;
     }
-    let (target_kind, base_dir): (&'static str, PathBuf) = if mode == "flare" {
-        ("flare_cache", CatalogConfig::flare_core_cache_dir())
+    let (target_kind, base_dir): (DownloadTarget, PathBuf) = if mode == DownloadMode::Flare {
+        (
+            DownloadTarget::FlareCache,
+            CatalogConfig::flare_core_cache_dir(),
+        )
     } else {
         let resolved_target = match req.target.as_deref() {
-            Some("models") => "models",
-            Some("cores") => "cores",
+            Some("models") => DownloadTarget::Models,
+            Some("cores") => DownloadTarget::Cores,
             Some(other) => {
                 return Err(CatalogError::BadRequest(format!(
                     "invalid download target '{other}' (expected 'models' or 'cores')"
@@ -1699,13 +1779,13 @@ pub async fn start_download(
             }
             None => {
                 if looks_like_flare_core_repo(&req.repository, &req.revision) {
-                    "cores"
+                    DownloadTarget::Cores
                 } else {
-                    "models"
+                    DownloadTarget::Models
                 }
             }
         };
-        let dir = if resolved_target == "cores" {
+        let dir = if resolved_target == DownloadTarget::Cores {
             app.config.catalog.effective_cores_dir()
         } else {
             app.config.catalog.models_dir.clone()
@@ -1713,7 +1793,7 @@ pub async fn start_download(
         (resolved_target, dir)
     };
     let dir_name = req.dir_name.unwrap_or_else(|| {
-        if target_kind == "cores" || mode == "flare" {
+        if target_kind == DownloadTarget::Cores || mode == DownloadMode::Flare {
             core_dir_name(&req.repository, &req.revision)
         } else {
             default_dir_name(&req.repository)
@@ -1738,7 +1818,7 @@ pub async fn start_download(
         )));
     }
 
-    let target_dir = if mode == "flare" {
+    let target_dir = if mode == DownloadMode::Flare {
         base_dir
     } else {
         base_dir.join(&dir_name)
@@ -1746,7 +1826,11 @@ pub async fn start_download(
     let (cancel_tx, cancel_rx) = watch::channel(None);
     let job = {
         let mut inner = app.catalog.downloads.lock().unwrap();
-        if let Some(cur) = inner.current.as_ref().filter(|j| j.state == "running") {
+        if let Some(cur) = inner
+            .current
+            .as_ref()
+            .filter(|j| j.state == DownloadState::Running)
+        {
             return Err(CatalogError::Conflict(format!(
                 "download job {} ({}) is already running",
                 cur.id, cur.repository
@@ -1756,7 +1840,7 @@ pub async fn start_download(
         let id = inner.next_id;
         let job = DownloadJob {
             id,
-            state: "running",
+            state: DownloadState::Running,
             mode,
             target: target_kind,
             repository: req.repository,
@@ -1881,7 +1965,11 @@ pub async fn start_core_push(
         .collect();
     let job = {
         let mut inner = app.catalog.downloads.lock().unwrap();
-        if let Some(cur) = inner.current.as_ref().filter(|j| j.state == "running") {
+        if let Some(cur) = inner
+            .current
+            .as_ref()
+            .filter(|j| j.state == DownloadState::Running)
+        {
             return Err(CatalogError::Conflict(format!(
                 "download/stage job {} ({}) is already running",
                 cur.id, cur.repository
@@ -1891,9 +1979,9 @@ pub async fn start_core_push(
         let id = inner.next_id;
         let job = DownloadJob {
             id,
-            state: "running",
-            mode: "orbit_push",
-            target: "orbit_nodes",
+            state: DownloadState::Running,
+            mode: DownloadMode::OrbitPush,
+            target: DownloadTarget::OrbitNodes,
             repository: raw_core.to_owned(),
             revision,
             dir_name,
@@ -1965,52 +2053,59 @@ async fn run_download_job(
     job: DownloadJob,
     mut cancel_rx: watch::Receiver<Option<String>>,
 ) {
-    let (program_display, mut cmd) = if job.mode == "orbit_push" {
-        let mut c = Command::new(&app.flare.program);
-        c.args([
-            "orbit",
-            "push",
-            &job.repository,
-            "--to",
-            &job.target_nodes.join(","),
-        ]);
-        if let Some(flag) = &job.roce_flag {
-            c.arg(flag);
-        }
-        if job.roce_proxy {
-            c.arg("--roce-proxy");
-        }
-        if let Some(streams) = job.transfer_streams {
-            c.args(["--transfer-streams", &streams.to_string()]);
-        }
-        if !job.revision.is_empty() {
-            c.args(["--revision", &job.revision]);
-        }
-        c.envs(app.flare.environment.iter().cloned());
-        (app.flare.program.display().to_string(), c)
-    } else if job.mode == "flare" {
-        let mut c = Command::new(&app.flare.program);
-        c.args(["download", &job.repository, "--revision", &job.revision]);
-        c.envs(app.flare.environment.iter().cloned());
-        (app.flare.program.display().to_string(), c)
-    } else {
-        if let Err(e) = tokio::fs::create_dir_all(&job.target_dir).await {
-            let err = format!("cannot create {}: {e}", job.target_dir.display());
-            if let Some(done) = app.catalog.finish_download(job.id, "failed", Some(err)) {
-                audit_catalog(&app, "download_finished", json!(done)).await;
+    let (program_display, mut cmd) = match job.mode {
+        DownloadMode::OrbitPush => {
+            let mut c = Command::new(&app.flare.program);
+            c.args([
+                "orbit",
+                "push",
+                &job.repository,
+                "--to",
+                &job.target_nodes.join(","),
+            ]);
+            if let Some(flag) = &job.roce_flag {
+                c.arg(flag);
             }
-            return;
+            if job.roce_proxy {
+                c.arg("--roce-proxy");
+            }
+            if let Some(streams) = job.transfer_streams {
+                c.args(["--transfer-streams", &streams.to_string()]);
+            }
+            if !job.revision.is_empty() {
+                c.args(["--revision", &job.revision]);
+            }
+            c.envs(app.flare.environment.iter().cloned());
+            (app.flare.program.display().to_string(), c)
         }
-        let mut c = Command::new(&app.config.catalog.hf_program);
-        c.args([
-            "download",
-            &job.repository,
-            "--revision",
-            &job.revision,
-            "--local-dir",
-        ])
-        .arg(&job.target_dir);
-        (app.config.catalog.hf_program.display().to_string(), c)
+        DownloadMode::Flare => {
+            let mut c = Command::new(&app.flare.program);
+            c.args(["download", &job.repository, "--revision", &job.revision]);
+            c.envs(app.flare.environment.iter().cloned());
+            (app.flare.program.display().to_string(), c)
+        }
+        DownloadMode::Hf => {
+            if let Err(e) = tokio::fs::create_dir_all(&job.target_dir).await {
+                let err = format!("cannot create {}: {e}", job.target_dir.display());
+                if let Some(done) =
+                    app.catalog
+                        .finish_download(job.id, DownloadState::Failed, Some(err))
+                {
+                    audit_catalog(&app, "download_finished", json!(done)).await;
+                }
+                return;
+            }
+            let mut c = Command::new(&app.config.catalog.hf_program);
+            c.args([
+                "download",
+                &job.repository,
+                "--revision",
+                &job.revision,
+                "--local-dir",
+            ])
+            .arg(&job.target_dir);
+            (app.config.catalog.hf_program.display().to_string(), c)
+        }
     };
 
     cmd.stdin(Stdio::null())
@@ -2022,7 +2117,10 @@ async fn run_download_job(
         Ok(c) => c,
         Err(e) => {
             let err = format!("cannot run {program_display}: {e}");
-            if let Some(done) = app.catalog.finish_download(job.id, "failed", Some(err)) {
+            if let Some(done) =
+                app.catalog
+                    .finish_download(job.id, DownloadState::Failed, Some(err))
+            {
                 audit_catalog(&app, "download_finished", json!(done)).await;
             }
             return;
@@ -2046,20 +2144,20 @@ async fn run_download_job(
 
     let (normal_exit, state, error) = tokio::select! {
         res = child.wait() => match res {
-            Ok(st) if st.success() => (true, "succeeded", None),
-            Ok(st) => (true, "failed", Some(format!("{} download exited with {st}", job.mode))),
-            Err(e) => (false, "failed", Some(format!("wait failed: {e}"))),
+            Ok(st) if st.success() => (true, DownloadState::Succeeded, None),
+            Ok(st) => (true, DownloadState::Failed, Some(format!("{} download exited with {st}", job.mode))),
+            Err(e) => (false, DownloadState::Failed, Some(format!("wait failed: {e}"))),
         },
         _ = &mut sleep => {
             let _ = child.start_kill();
             let _ = child.wait().await;
-            (false, "failed", Some(format!("download timed out after {} s", timeout.as_secs())))
+            (false, DownloadState::Failed, Some(format!("download timed out after {} s", timeout.as_secs())))
         }
         _ = async { let _ = cancel_rx.wait_for(|v| v.is_some()).await; } => {
             let _ = child.start_kill();
             let _ = child.wait().await;
             let by = cancel_rx.borrow().clone().unwrap_or_else(|| "operator".into());
-            (false, "cancelled", Some(format!("cancelled by {by}")))
+            (false, DownloadState::Cancelled, Some(format!("cancelled by {by}")))
         }
     };
 
@@ -2074,11 +2172,13 @@ async fn run_download_job(
         err_task.abort();
     }
 
-    if state == "succeeded" && (job.mode == "flare" || job.mode == "orbit_push") {
+    if state == DownloadState::Succeeded
+        && matches!(job.mode, DownloadMode::Flare | DownloadMode::OrbitPush)
+    {
         app.invalidate_cores().await;
     }
 
-    if state == "succeeded" && job.mode == "hf" {
+    if state == DownloadState::Succeeded && job.mode == DownloadMode::Hf {
         let sidecar = DownloadSidecar {
             repository: job.repository.clone(),
             revision: job.revision.clone(),
@@ -2091,7 +2191,7 @@ async fn run_download_job(
         // If a platform branch (e.g. `gb10`) omitted `publisher.json`, try fetching it from `main`
         // so `--publisher-keys <dir>/publisher.json` works offline out-of-the-box.
         let pub_path = job.target_dir.join("publisher.json");
-        if job.target == "cores"
+        if job.target == DownloadTarget::Cores
             && job.revision != "main"
             && tokio::fs::metadata(&pub_path).await.is_err()
         {
@@ -2115,8 +2215,8 @@ async fn run_download_job(
 
     if let Some(done) = app.catalog.finish_download(job.id, state, error) {
         audit_catalog(&app, "download_finished", json!(done)).await;
-        if app.config.notify.on_download_complete && done.state != "cancelled" {
-            let (title, priority, tags, body) = if done.state == "succeeded" {
+        if app.config.notify.on_download_complete && done.state != DownloadState::Cancelled {
+            let (title, priority, tags, body) = if done.state == DownloadState::Succeeded {
                 (
                     format!("Chaldea: downloaded {}", done.repository),
                     "default",
@@ -2158,10 +2258,16 @@ pub async fn delete_local_model(
             req.dir_name
         )));
     }
-    let (target_kind, root_dir): (&'static str, PathBuf) =
+    let (target_kind, root_dir): (DownloadTarget, PathBuf) =
         match req.target.as_deref().unwrap_or("models") {
-            "models" => ("models", app.config.catalog.models_dir.clone()),
-            "cores" => ("cores", app.config.catalog.effective_cores_dir()),
+            "models" => (
+                DownloadTarget::Models,
+                app.config.catalog.models_dir.clone(),
+            ),
+            "cores" => (
+                DownloadTarget::Cores,
+                app.config.catalog.effective_cores_dir(),
+            ),
             other => {
                 return Err(CatalogError::BadRequest(format!(
                     "invalid delete target '{other}' (expected 'models' or 'cores')"
@@ -2202,7 +2308,7 @@ pub async fn delete_local_model(
 
     // Refuse if an active download is writing to this directory.
     if let (Some(cur), _) = app.catalog.download_snapshot()
-        && cur.state == "running"
+        && cur.state == DownloadState::Running
     {
         let same_slot = cur.target == target_kind && cur.dir_name == req.dir_name;
         let same_canon = tokio::fs::canonicalize(&cur.target_dir)
@@ -4521,5 +4627,42 @@ flare run JMNI-Labs/Qwen3.8-Flash-Next-CSF-QAD-FLARE@gb10-tp2 \
         assert!(deep_res == Some(1) || deep_res.is_none());
         // Sanity check valid expression with constants.
         assert_eq!(eval_py_int("BASE * 4 + 16", &consts), Some(4112));
+
+        // Wire-format serialization round-trip pins every DownloadJob enum string (CR-16).
+        for (state, expected) in [
+            (DownloadState::Running, "\"running\""),
+            (DownloadState::Succeeded, "\"succeeded\""),
+            (DownloadState::Failed, "\"failed\""),
+            (DownloadState::Cancelled, "\"cancelled\""),
+        ] {
+            assert_eq!(serde_json::to_string(&state).unwrap(), expected);
+            assert_eq!(
+                serde_json::from_str::<DownloadState>(expected).unwrap(),
+                state
+            );
+        }
+        for (mode, expected) in [
+            (DownloadMode::Hf, "\"hf\""),
+            (DownloadMode::Flare, "\"flare\""),
+            (DownloadMode::OrbitPush, "\"orbit_push\""),
+        ] {
+            assert_eq!(serde_json::to_string(&mode).unwrap(), expected);
+            assert_eq!(
+                serde_json::from_str::<DownloadMode>(expected).unwrap(),
+                mode
+            );
+        }
+        for (target, expected) in [
+            (DownloadTarget::Models, "\"models\""),
+            (DownloadTarget::Cores, "\"cores\""),
+            (DownloadTarget::FlareCache, "\"flare_cache\""),
+            (DownloadTarget::OrbitNodes, "\"orbit_nodes\""),
+        ] {
+            assert_eq!(serde_json::to_string(&target).unwrap(), expected);
+            assert_eq!(
+                serde_json::from_str::<DownloadTarget>(expected).unwrap(),
+                target
+            );
+        }
     }
 }

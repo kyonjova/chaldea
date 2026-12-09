@@ -29,14 +29,112 @@ fn now_millis() -> u64 {
         .map_or(0, |d| d.as_millis() as u64)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MaintRole {
+    Peer,
+    Controller,
+}
+
+impl MaintRole {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Peer => "peer",
+            Self::Controller => "controller",
+        }
+    }
+}
+
+impl std::fmt::Display for MaintRole {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MaintNodeStatus {
+    Pending,
+    Upgrading,
+    Upgraded,
+    Rebooting,
+    Rebooted,
+    Failed,
+    Skipped,
+}
+
+impl MaintNodeStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Pending => "pending",
+            Self::Upgrading => "upgrading",
+            Self::Upgraded => "upgraded",
+            Self::Rebooting => "rebooting",
+            Self::Rebooted => "rebooted",
+            Self::Failed => "failed",
+            Self::Skipped => "skipped",
+        }
+    }
+}
+
+impl std::fmt::Display for MaintNodeStatus {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MaintState {
+    UpgradingPeers,
+    UpgradingController,
+    AwaitingReboot,
+    RebootingPeers,
+    RebootingController,
+    Succeeded,
+    CompletedNoReboot,
+    Failed,
+    Cancelled,
+}
+
+impl MaintState {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::UpgradingPeers => "upgrading_peers",
+            Self::UpgradingController => "upgrading_controller",
+            Self::AwaitingReboot => "awaiting_reboot",
+            Self::RebootingPeers => "rebooting_peers",
+            Self::RebootingController => "rebooting_controller",
+            Self::Succeeded => "succeeded",
+            Self::CompletedNoReboot => "completed_no_reboot",
+            Self::Failed => "failed",
+            Self::Cancelled => "cancelled",
+        }
+    }
+
+    pub fn is_active(self) -> bool {
+        matches!(
+            self,
+            Self::UpgradingPeers
+                | Self::UpgradingController
+                | Self::RebootingPeers
+                | Self::RebootingController
+        )
+    }
+}
+
+impl std::fmt::Display for MaintState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 #[derive(Clone, Debug, Serialize)]
 pub struct NodeMaintState {
     pub name: String,
-    /// `"peer"` or `"controller"`.
-    pub role: &'static str,
+    pub role: MaintRole,
     pub order: usize,
-    /// `pending`, `upgrading`, `upgraded`, `rebooting`, `rebooted`, `failed`, `skipped`.
-    pub status: &'static str,
+    pub status: MaintNodeStatus,
     pub exit_code: Option<i32>,
     pub needs_reboot: bool,
     pub error: Option<String>,
@@ -46,9 +144,7 @@ pub struct NodeMaintState {
 #[derive(Clone, Debug, Serialize)]
 pub struct MaintenanceJob {
     pub id: u64,
-    /// `upgrading_peers`, `upgrading_controller`, `awaiting_reboot`, `rebooting_peers`,
-    /// `rebooting_controller`, `succeeded`, `completed_no_reboot`, `failed`, `cancelled`.
-    pub state: &'static str,
+    pub state: MaintState,
     pub requested_by: String,
     pub started_at: u64,
     pub finished_at: Option<u64>,
@@ -124,13 +220,6 @@ impl Maintenance {
         self.events.subscribe()
     }
 
-    fn is_active_state(state: &str) -> bool {
-        matches!(
-            state,
-            "upgrading_peers" | "upgrading_controller" | "rebooting_peers" | "rebooting_controller"
-        )
-    }
-
     fn emit_state(&self, job: &MaintenanceJob) {
         let _ = self.events.send(MaintEvent::State(job.clone()));
     }
@@ -141,7 +230,10 @@ impl Maintenance {
             let job = inner.current.as_mut().filter(|j| j.id == id)?;
             f(job);
             job.any_needs_reboot = job.nodes.values().any(|n| n.needs_reboot);
-            job.any_failed = job.nodes.values().any(|n| n.status == "failed");
+            job.any_failed = job
+                .nodes
+                .values()
+                .any(|n| n.status == MaintNodeStatus::Failed);
             job.clone()
         };
         self.emit_state(&snap);
@@ -177,11 +269,7 @@ impl Maintenance {
 
     pub fn cancel(&self, key: &str) -> Result<MaintenanceJob, MaintError> {
         let inner = self.inner.lock().unwrap();
-        let Some(job) = inner
-            .current
-            .as_ref()
-            .filter(|j| Self::is_active_state(j.state))
-        else {
+        let Some(job) = inner.current.as_ref().filter(|j| j.state.is_active()) else {
             return Err(MaintError::Conflict(
                 "no maintenance operation is currently running".into(),
             ));
@@ -201,13 +289,13 @@ impl Maintenance {
                     "no maintenance job awaiting reboot".into(),
                 ));
             };
-            if job.state != "awaiting_reboot" {
+            if job.state != MaintState::AwaitingReboot {
                 return Err(MaintError::Conflict(format!(
                     "maintenance job is {}, not awaiting_reboot",
                     job.state
                 )));
             }
-            job.state = "completed_no_reboot";
+            job.state = MaintState::CompletedNoReboot;
             job.finished_at = Some(now_millis());
             job.clone()
         };
@@ -297,7 +385,7 @@ fn check_cluster_idle(app: &App, force: bool) -> Result<(), MaintError> {
     if app
         .control
         .snapshot()
-        .is_some_and(|op| op.state == "running")
+        .is_some_and(|op| op.state == crate::control::OperationState::Running)
     {
         return Err(MaintError::Conflict(
             "a cluster control operation is already running".into(),
@@ -335,14 +423,14 @@ fn check_cluster_idle(app: &App, force: bool) -> Result<(), MaintError> {
         )));
     }
     let (cur_bench, _) = app.bench.snapshot();
-    if cur_bench.is_some_and(|b| b.state == "running") {
+    if cur_bench.is_some_and(|b| b.state == crate::bench::BenchmarkState::Running) {
         return Err(MaintError::Conflict(
             "a benchmark is currently running; wait or cancel it before maintenance, or pass force=true"
                 .into(),
         ));
     }
     let (cur_dl, _) = app.catalog.download_snapshot();
-    if cur_dl.is_some_and(|d| d.state == "running") {
+    if cur_dl.is_some_and(|d| d.state == crate::catalog::DownloadState::Running) {
         return Err(MaintError::Conflict(
             "a download or core push is currently running; wait or cancel it before maintenance, or pass force=true"
                 .into(),
@@ -415,9 +503,9 @@ pub async fn start_update(
             name.clone(),
             NodeMaintState {
                 name: name.clone(),
-                role: "peer",
+                role: MaintRole::Peer,
                 order: idx,
-                status: "pending",
+                status: MaintNodeStatus::Pending,
                 exit_code: None,
                 needs_reboot: false,
                 error: None,
@@ -432,9 +520,9 @@ pub async fn start_update(
             ctrl.clone(),
             NodeMaintState {
                 name: ctrl.clone(),
-                role: "controller",
+                role: MaintRole::Controller,
                 order: idx,
-                status: "pending",
+                status: MaintNodeStatus::Pending,
                 exit_code: None,
                 needs_reboot: false,
                 error: None,
@@ -444,21 +532,21 @@ pub async fn start_update(
     }
 
     let initial_state = if !peers.is_empty() {
-        "upgrading_peers"
+        MaintState::UpgradingPeers
     } else {
-        "upgrading_controller"
+        MaintState::UpgradingController
     };
     let (cancel_tx, cancel_rx) = watch::channel(None);
     let job = {
         let mut inner = app.maint.inner.lock().unwrap();
         if let Some(cur) = &inner.current {
-            if Maintenance::is_active_state(cur.state) {
+            if cur.state.is_active() {
                 return Err(MaintError::Conflict(format!(
                     "maintenance job {} is already running ({})",
                     cur.id, cur.state
                 )));
             }
-            if cur.state == "awaiting_reboot" {
+            if cur.state == MaintState::AwaitingReboot {
                 return Err(MaintError::Conflict(format!(
                     "maintenance job {} is awaiting reboot; confirm reboot or dismiss it first",
                     cur.id
@@ -516,7 +604,7 @@ pub async fn confirm_reboot(
                 "no maintenance job awaiting reboot; run POST /api/maintenance/update first".into(),
             ));
         };
-        if job.state != "awaiting_reboot" {
+        if job.state != MaintState::AwaitingReboot {
             return Err(MaintError::Conflict(format!(
                 "maintenance job {} is in state {}, not awaiting_reboot",
                 job.id, job.state
@@ -534,7 +622,8 @@ pub async fn confirm_reboot(
                 .iter()
                 .filter(|n| {
                     job.nodes.get(*n).is_some_and(|st| {
-                        st.status == "upgraded" || (req.force && st.status == "failed")
+                        st.status == MaintNodeStatus::Upgraded
+                            || (req.force && st.status == MaintNodeStatus::Failed)
                     })
                 })
                 .cloned()
@@ -552,7 +641,8 @@ pub async fn confirm_reboot(
                         job.id
                     )));
                 };
-                let eligible = st.status == "upgraded" || (req.force && st.status == "failed");
+                let eligible = st.status == MaintNodeStatus::Upgraded
+                    || (req.force && st.status == MaintNodeStatus::Failed);
                 if !eligible {
                     return Err(MaintError::Conflict(format!(
                         "node '{trimmed}' is {} (not eligible for reboot)",
@@ -577,9 +667,9 @@ pub async fn confirm_reboot(
         let (peers, controller) = plan_node_order(&selected, &local_short);
         job.requested_by = key.to_owned();
         job.state = if !peers.is_empty() {
-            "rebooting_peers"
+            MaintState::RebootingPeers
         } else {
-            "rebooting_controller"
+            MaintState::RebootingController
         };
         let snap = job.clone();
         inner.cancel_tx = Some(cancel_tx);
@@ -620,8 +710,8 @@ async fn run_upgrade_pipeline(
                     false,
                     &cmd2,
                     timeout,
-                    "upgrading",
-                    "upgraded",
+                    MaintNodeStatus::Upgrading,
+                    MaintNodeStatus::Upgraded,
                     cancel2,
                 )
                 .await;
@@ -641,7 +731,7 @@ async fn run_upgrade_pipeline(
     // 2. Run the controller node (`0`) after peers finish.
     if let Some(ctrl) = controller {
         app.maint
-            .update_job(id, |j| j.state = "upgrading_controller");
+            .update_job(id, |j| j.state = MaintState::UpgradingController);
         run_node_command(
             &app,
             id,
@@ -649,8 +739,8 @@ async fn run_upgrade_pipeline(
             true,
             &cmd,
             timeout,
-            "upgrading",
-            "upgraded",
+            MaintNodeStatus::Upgrading,
+            MaintNodeStatus::Upgraded,
             cancel_rx.clone(),
         )
         .await;
@@ -664,18 +754,21 @@ async fn run_upgrade_pipeline(
 
     // Pause in `awaiting_reboot` so the operator can inspect all logs before confirming reboot.
     if let Some(snap) = app.maint.update_job(id, |j| {
-        let any_ok = j.nodes.values().any(|n| n.status == "upgraded");
+        let any_ok = j
+            .nodes
+            .values()
+            .any(|n| n.status == MaintNodeStatus::Upgraded);
         if any_ok {
-            j.state = "awaiting_reboot";
+            j.state = MaintState::AwaitingReboot;
         } else {
-            j.state = "failed";
+            j.state = MaintState::Failed;
             j.finished_at = Some(now_millis());
             j.error = Some("all node upgrades failed".into());
         }
     }) {
         audit_maint(&app, &snap, "maintenance_update_finished").await;
         if app.config.notify.on_maintenance_ready {
-            let (title, priority, tags, body) = if snap.state == "awaiting_reboot" {
+            let (title, priority, tags, body) = if snap.state == MaintState::AwaitingReboot {
                 (
                     "Chaldea: Spark updates ready for reboot review".to_owned(),
                     "default",
@@ -727,8 +820,8 @@ async fn run_reboot_pipeline(
                     false,
                     &cmd2,
                     timeout,
-                    "rebooting",
-                    "rebooted",
+                    MaintNodeStatus::Rebooting,
+                    MaintNodeStatus::Rebooted,
                     cancel2,
                 )
                 .await;
@@ -748,7 +841,7 @@ async fn run_reboot_pipeline(
     // 2. Dispatch reboot to controller (`0`) last so Uplink stays alive until peers are rebooting.
     if let Some(ctrl) = controller {
         app.maint
-            .update_job(id, |j| j.state = "rebooting_controller");
+            .update_job(id, |j| j.state = MaintState::RebootingController);
         run_node_command(
             &app,
             id,
@@ -756,8 +849,8 @@ async fn run_reboot_pipeline(
             true,
             &cmd,
             timeout,
-            "rebooting",
-            "rebooted",
+            MaintNodeStatus::Rebooting,
+            MaintNodeStatus::Rebooted,
             cancel_rx.clone(),
         )
         .await;
@@ -771,7 +864,11 @@ async fn run_reboot_pipeline(
 
     if let Some(snap) = app.maint.update_job(id, |j| {
         j.finished_at = Some(now_millis());
-        j.state = if j.any_failed { "failed" } else { "succeeded" };
+        j.state = if j.any_failed {
+            MaintState::Failed
+        } else {
+            MaintState::Succeeded
+        };
     }) {
         audit_maint(&app, &snap, "maintenance_reboot_dispatched").await;
     }
@@ -779,7 +876,7 @@ async fn run_reboot_pipeline(
 
 async fn finish_cancelled(app: &App, id: u64, by: &str) {
     if let Some(snap) = app.maint.update_job(id, |j| {
-        j.state = "cancelled";
+        j.state = MaintState::Cancelled;
         j.finished_at = Some(now_millis());
         j.error = Some(format!("cancelled by {by}"));
     }) {
@@ -816,8 +913,8 @@ async fn run_node_command(
     local: bool,
     words: &[String],
     timeout: Duration,
-    running_status: &'static str,
-    done_status: &'static str,
+    running_status: MaintNodeStatus,
+    done_status: MaintNodeStatus,
     mut cancel_rx: watch::Receiver<Option<String>>,
 ) {
     app.maint.update_job(id, |j| {
@@ -843,7 +940,7 @@ async fn run_node_command(
         if candidates.is_empty() {
             app.maint.update_job(id, |j| {
                 if let Some(ns) = j.nodes.get_mut(node) {
-                    ns.status = "failed";
+                    ns.status = MaintNodeStatus::Failed;
                     ns.error = Some(format!("cannot resolve SSH target for {node}"));
                 }
             });
@@ -965,12 +1062,12 @@ async fn run_node_command(
                     ns.exit_code = st.code();
                 }
                 Ok(st) => {
-                    ns.status = "failed";
+                    ns.status = MaintNodeStatus::Failed;
                     ns.exit_code = st.code();
                     ns.error = Some(format!("exited with {st}"));
                 }
                 Err(err) => {
-                    ns.status = "failed";
+                    ns.status = MaintNodeStatus::Failed;
                     ns.error = Some(err);
                 }
             }
@@ -1016,5 +1113,45 @@ mod tests {
             "sudo -n /usr/local/bin/chaldea-spark-update upgrade"
         );
         assert_eq!(shell_quote("a b'c"), "'a b'\\''c'");
+    }
+
+    #[test]
+    fn maint_enums_match_wire_format() {
+        for (role, expected) in [
+            (MaintRole::Peer, "\"peer\""),
+            (MaintRole::Controller, "\"controller\""),
+        ] {
+            assert_eq!(serde_json::to_string(&role).unwrap(), expected);
+            assert_eq!(serde_json::from_str::<MaintRole>(expected).unwrap(), role);
+        }
+        for (status, expected) in [
+            (MaintNodeStatus::Pending, "\"pending\""),
+            (MaintNodeStatus::Upgrading, "\"upgrading\""),
+            (MaintNodeStatus::Upgraded, "\"upgraded\""),
+            (MaintNodeStatus::Rebooting, "\"rebooting\""),
+            (MaintNodeStatus::Rebooted, "\"rebooted\""),
+            (MaintNodeStatus::Failed, "\"failed\""),
+            (MaintNodeStatus::Skipped, "\"skipped\""),
+        ] {
+            assert_eq!(serde_json::to_string(&status).unwrap(), expected);
+            assert_eq!(
+                serde_json::from_str::<MaintNodeStatus>(expected).unwrap(),
+                status
+            );
+        }
+        for (state, expected) in [
+            (MaintState::UpgradingPeers, "\"upgrading_peers\""),
+            (MaintState::UpgradingController, "\"upgrading_controller\""),
+            (MaintState::AwaitingReboot, "\"awaiting_reboot\""),
+            (MaintState::RebootingPeers, "\"rebooting_peers\""),
+            (MaintState::RebootingController, "\"rebooting_controller\""),
+            (MaintState::Succeeded, "\"succeeded\""),
+            (MaintState::CompletedNoReboot, "\"completed_no_reboot\""),
+            (MaintState::Failed, "\"failed\""),
+            (MaintState::Cancelled, "\"cancelled\""),
+        ] {
+            assert_eq!(serde_json::to_string(&state).unwrap(), expected);
+            assert_eq!(serde_json::from_str::<MaintState>(expected).unwrap(), state);
+        }
     }
 }

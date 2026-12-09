@@ -584,11 +584,36 @@ pub struct ParsedBenchmarkResults {
     pub headline: Vec<String>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BenchmarkState {
+    Running,
+    Succeeded,
+    Failed,
+    Cancelled,
+}
+
+impl BenchmarkState {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Running => "running",
+            Self::Succeeded => "succeeded",
+            Self::Failed => "failed",
+            Self::Cancelled => "cancelled",
+        }
+    }
+}
+
+impl std::fmt::Display for BenchmarkState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 #[derive(Clone, Debug, Serialize)]
 pub struct BenchmarkRun {
     pub id: u64,
-    /// `running`, `succeeded`, `failed` or `cancelled`.
-    pub state: &'static str,
+    pub state: BenchmarkState,
     pub group: String,
     pub launch: String,
     pub model: Option<String>,
@@ -614,7 +639,7 @@ pub struct BenchmarkRun {
 #[derive(Clone, Debug, Serialize)]
 pub struct BenchmarkSummary {
     pub id: u64,
-    pub state: &'static str,
+    pub state: BenchmarkState,
     pub group: String,
     pub model: Option<String>,
     pub profile: String,
@@ -715,7 +740,10 @@ impl Bench {
         let BenchState {
             current, cancel, ..
         } = &mut *state;
-        let Some(run) = current.as_mut().filter(|r| r.state == "running") else {
+        let Some(run) = current
+            .as_mut()
+            .filter(|r| r.state == BenchmarkState::Running)
+        else {
             return Err("no benchmark is running".into());
         };
         let id = run.id;
@@ -766,7 +794,7 @@ impl Bench {
     fn finish(
         &self,
         id: u64,
-        status: &'static str,
+        status: BenchmarkState,
         error: Option<String>,
         report: Option<Value>,
         parsed: Option<ParsedBenchmarkResults>,
@@ -1937,7 +1965,11 @@ pub async fn start(
             ));
         }
         let mut state = app.bench.state.lock().unwrap();
-        if state.current.as_ref().is_some_and(|r| r.state == "running") {
+        if state
+            .current
+            .as_ref()
+            .is_some_and(|r| r.state == BenchmarkState::Running)
+        {
             return Err(BenchError::Conflict(
                 "a benchmark is already running".into(),
             ));
@@ -1945,7 +1977,7 @@ pub async fn start(
         let id = app.bench.next.fetch_add(1, Ordering::Relaxed) + 1;
         let run = BenchmarkRun {
             id,
-            state: "running",
+            state: BenchmarkState::Running,
             group,
             launch,
             model,
@@ -2098,7 +2130,7 @@ async fn execute(app: Arc<App>, run: BenchmarkRun, mut cancel: watch::Receiver<O
         Err(err) => {
             if let Some(done) = app.bench.finish(
                 id,
-                "failed",
+                BenchmarkState::Failed,
                 Some(format!("cannot run astrolabe: {err}")),
                 None,
                 None,
@@ -2152,7 +2184,7 @@ async fn execute(app: Arc<App>, run: BenchmarkRun, mut cancel: watch::Receiver<O
             }
             if let Some(done) = app.bench.finish(
                 id,
-                "cancelled",
+                BenchmarkState::Cancelled,
                 Some(format!("cancelled by {by}")),
                 None,
                 None,
@@ -2169,7 +2201,7 @@ async fn execute(app: Arc<App>, run: BenchmarkRun, mut cancel: watch::Receiver<O
             }
             if let Some(done) = app.bench.finish(
                 id,
-                "failed",
+                BenchmarkState::Failed,
                 Some(format!(
                     "astrolabe did not finish within {} s",
                     timeout.as_secs()
@@ -2194,10 +2226,14 @@ async fn execute(app: Arc<App>, run: BenchmarkRun, mut cancel: watch::Receiver<O
                     let parsed = report.as_ref().map(parse_astrolabe_report);
                     let discord_card =
                         render_discord_card(&app.config.astrolabe.program, &report_path).await;
-                    if let Some(done) =
-                        app.bench
-                            .finish(id, "succeeded", None, report, parsed, discord_card)
-                    {
+                    if let Some(done) = app.bench.finish(
+                        id,
+                        BenchmarkState::Succeeded,
+                        None,
+                        report,
+                        parsed,
+                        discord_card,
+                    ) {
                         audit_bench(&app, &done, "benchmark_finished").await;
                     }
                 }
@@ -2211,7 +2247,7 @@ async fn execute(app: Arc<App>, run: BenchmarkRun, mut cancel: watch::Receiver<O
                     let parsed = report.as_ref().map(parse_astrolabe_report);
                     if let Some(done) = app.bench.finish(
                         id,
-                        "failed",
+                        BenchmarkState::Failed,
                         Some(format!("astrolabe failed ({status})")),
                         report,
                         parsed,
@@ -2223,7 +2259,7 @@ async fn execute(app: Arc<App>, run: BenchmarkRun, mut cancel: watch::Receiver<O
                 Err(err) => {
                     if let Some(done) = app.bench.finish(
                         id,
-                        "failed",
+                        BenchmarkState::Failed,
                         Some(format!("astrolabe error: {err}")),
                         None,
                         None,
@@ -2721,5 +2757,18 @@ mod tests {
                 "speed-bench-throughput: 1 cells · peak 412.5 tok/s · peak 890 GB/s eff BW"
             )
         );
+
+        for (state, expected) in [
+            (BenchmarkState::Running, "\"running\""),
+            (BenchmarkState::Succeeded, "\"succeeded\""),
+            (BenchmarkState::Failed, "\"failed\""),
+            (BenchmarkState::Cancelled, "\"cancelled\""),
+        ] {
+            assert_eq!(serde_json::to_string(&state).unwrap(), expected);
+            assert_eq!(
+                serde_json::from_str::<BenchmarkState>(expected).unwrap(),
+                state
+            );
+        }
     }
 }
