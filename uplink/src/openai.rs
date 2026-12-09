@@ -13,7 +13,8 @@ use std::time::{Duration, Instant};
 
 use axum::Router;
 use axum::body::{Body, Bytes};
-use axum::extract::{DefaultBodyLimit, Request, State};
+use axum::extract::rejection::BytesRejection;
+use axum::extract::{DefaultBodyLimit, Path as AxumPath, Request, State};
 use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
@@ -45,6 +46,9 @@ pub struct OpenAiRouterState {
     active_streams: Arc<AtomicU64>,
     rr_counter: AtomicUsize,
     orbit_cache: Mutex<OrbitAddrCache>,
+    /// Per-group in-flight request counters so bursts between 1–2s metrics ticks spread evenly
+    /// across replicated `TP2 + TP2` or `4× TP1` launches.
+    inflight_by_group: Mutex<HashMap<String, Arc<AtomicU64>>>,
 }
 
 impl Default for OpenAiRouterState {
@@ -58,12 +62,24 @@ impl Default for OpenAiRouterState {
                 loaded_at: None,
                 addrs: HashMap::new(),
             }),
+            inflight_by_group: Mutex::new(HashMap::new()),
         }
     }
 }
 
-struct ActiveStreamGuard(Arc<AtomicU64>);
+struct ActiveStreamGuard {
+    active_streams: Arc<AtomicU64>,
+    group_inflight: InflightGuard,
+}
 impl Drop for ActiveStreamGuard {
+    fn drop(&mut self) {
+        self.active_streams.fetch_sub(1, Ordering::Relaxed);
+        let _ = &self.group_inflight;
+    }
+}
+
+struct InflightGuard(Arc<AtomicU64>);
+impl Drop for InflightGuard {
     fn drop(&mut self) {
         self.0.fetch_sub(1, Ordering::Relaxed);
     }
@@ -83,12 +99,14 @@ fn collect_targets(app: &App) -> Vec<RouteTarget> {
     let mut targets = Vec::new();
     for ep in app.store.active_model_endpoints() {
         let Some(url) = ep.url else { continue };
+        let metrics_load = ep.active_requests.saturating_add(ep.pending_requests);
+        let local_inflight = app.openai.inflight_count(&ep.group);
         targets.push(RouteTarget {
             model: ep.model,
             group: ep.group,
             url,
             max_model_len: ep.max_model_len,
-            load: ep.active_requests.saturating_add(ep.pending_requests),
+            load: metrics_load.max(local_inflight),
             source: "flare",
         });
     }
@@ -97,6 +115,8 @@ fn collect_targets(app: &App) -> Vec<RouteTarget> {
             if svc.kind != "http" || svc.state != "ready" {
                 continue;
             }
+            let local_inflight = app.openai.inflight_count(&svc.id);
+            let metrics_load = svc.running.saturating_add(svc.pending);
             for model in svc.models {
                 if model.trim().is_empty() {
                     continue;
@@ -106,7 +126,7 @@ fn collect_targets(app: &App) -> Vec<RouteTarget> {
                     group: svc.id.clone(),
                     url: svc.url.clone(),
                     max_model_len: None,
-                    load: svc.running.saturating_add(svc.pending),
+                    load: metrics_load.max(local_inflight),
                     source: "service",
                 });
             }
@@ -117,6 +137,27 @@ fn collect_targets(app: &App) -> Vec<RouteTarget> {
 }
 
 impl OpenAiRouterState {
+    fn inflight_count(&self, group: &str) -> u64 {
+        self.inflight_by_group
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(group)
+            .map_or(0, |c| c.load(Ordering::Relaxed))
+    }
+
+    fn acquire_inflight(&self, group: &str) -> InflightGuard {
+        let counter = {
+            let mut map = self
+                .inflight_by_group
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            map.entry(group.to_owned())
+                .or_insert_with(|| Arc::new(AtomicU64::new(0)))
+                .clone()
+        };
+        counter.fetch_add(1, Ordering::Relaxed);
+        InflightGuard(counter)
+    }
     /// Return a cached `orbit.toml` node->IP map, refreshing off the async runtime thread when stale.
     pub(crate) async fn orbit_addrs_snapshot(&self, app: &App) -> HashMap<String, String> {
         {
@@ -327,6 +368,23 @@ async fn health(State(app): State<Arc<App>>) -> Response {
         .into_response()
 }
 
+fn build_model_object(id: &str, list: &[&RouteTarget]) -> Value {
+    let mut obj = json!({
+        "id": id,
+        "object": "model",
+        "owned_by": "chaldea",
+    });
+    if let Some(max_len) = list.iter().find_map(|t| t.max_model_len) {
+        obj["max_model_len"] = json!(max_len);
+    }
+    obj["chaldea"] = json!({
+        "replicas": list.len(),
+        "groups": list.iter().map(|t| t.group.as_str()).collect::<Vec<_>>(),
+        "source": list[0].source,
+    });
+    obj
+}
+
 async fn list_models(State(app): State<Arc<App>>) -> Response {
     let targets = collect_targets(&app);
     let mut by_model: BTreeMap<String, Vec<&RouteTarget>> = BTreeMap::new();
@@ -335,22 +393,7 @@ async fn list_models(State(app): State<Arc<App>>) -> Response {
     }
     let data: Vec<Value> = by_model
         .into_iter()
-        .map(|(id, list)| {
-            let mut obj = json!({
-                "id": id,
-                "object": "model",
-                "owned_by": "chaldea",
-            });
-            if let Some(max_len) = list.iter().find_map(|t| t.max_model_len) {
-                obj["max_model_len"] = json!(max_len);
-            }
-            obj["chaldea"] = json!({
-                "replicas": list.len(),
-                "groups": list.iter().map(|t| t.group.as_str()).collect::<Vec<_>>(),
-                "source": list[0].source,
-            });
-            obj
-        })
+        .map(|(id, list)| build_model_object(&id, &list))
         .collect();
     let body = json!({
         "object": "list",
@@ -365,16 +408,49 @@ async fn list_models(State(app): State<Arc<App>>) -> Response {
         .into_response()
 }
 
-/// Select the best serving target for `requested_model`.
+async fn retrieve_model(
+    State(app): State<Arc<App>>,
+    AxumPath(model_id): AxumPath<String>,
+) -> Response {
+    let targets = collect_targets(&app);
+    let mut matches: Vec<&RouteTarget> = targets
+        .iter()
+        .filter(|t| t.model == model_id)
+        .collect();
+    if matches.is_empty() {
+        matches = targets
+            .iter()
+            .filter(|t| t.group == model_id)
+            .collect();
+    }
+    if matches.is_empty() {
+        return openai_error(
+            StatusCode::NOT_FOUND,
+            "invalid_request_error",
+            "model_not_found",
+            format!("Model '{model_id}' is not currently served"),
+        );
+    }
+    let body = build_model_object(&matches[0].model, &matches).to_string();
+    (
+        StatusCode::OK,
+        [(header::CONTENT_TYPE, "application/json")],
+        body,
+    )
+        .into_response()
+}
+
+/// Rank all serving replicas for `requested_model` from best to worst.
 ///
 /// Exact match on served `model` ID takes priority, with fallback to exact `group` name.
-/// When multiple replicas serve the same model (e.g. `TP2 + TP2`), picks the replica with
-/// the lowest `(active + pending)` request load, breaking ties via round-robin.
-fn pick_target<'a>(
+/// Replicas are ordered by ascending effective load (`max(metrics_load, local_inflight)`),
+/// with equal-load tiers rotated via round-robin so both `TP2 + TP2` and `4× TP1` bursts
+/// spread evenly and connect failures can fail over safely to the next healthy replica.
+fn rank_targets<'a>(
     targets: &'a [RouteTarget],
     requested_model: &str,
     rr: &AtomicUsize,
-) -> Option<&'a RouteTarget> {
+) -> Vec<&'a RouteTarget> {
     let mut matches: Vec<&RouteTarget> = targets
         .iter()
         .filter(|t| t.model == requested_model)
@@ -385,19 +461,23 @@ fn pick_target<'a>(
             .filter(|t| t.group == requested_model)
             .collect();
     }
-    if matches.is_empty() {
-        return None;
+    if matches.len() <= 1 {
+        return matches;
     }
-    if matches.len() == 1 {
-        return Some(matches[0]);
+    let mut by_load: BTreeMap<u64, Vec<&RouteTarget>> = BTreeMap::new();
+    for t in matches {
+        by_load.entry(t.load).or_default().push(t);
     }
-    let min_load = matches.iter().map(|t| t.load).min().unwrap_or(0);
-    let tied: Vec<&RouteTarget> = matches
-        .into_iter()
-        .filter(|t| t.load == min_load)
-        .collect();
-    let idx = rr.fetch_add(1, Ordering::Relaxed) % tied.len();
-    Some(tied[idx])
+    let tick = rr.fetch_add(1, Ordering::Relaxed);
+    let mut ordered = Vec::new();
+    for (_, mut tier) in by_load {
+        if tier.len() > 1 {
+            let offset = tick % tier.len();
+            tier.rotate_left(offset);
+        }
+        ordered.extend(tier);
+    }
+    ordered
 }
 
 fn is_hop_by_hop_or_stripped(name: &str) -> bool {
@@ -474,9 +554,27 @@ async fn proxy_v1_post(
     method: Method,
     uri: axum::http::Uri,
     headers: HeaderMap,
-    body: Bytes,
+    body_res: Result<Bytes, BytesRejection>,
 ) -> Response {
     app.openai.requests_total.fetch_add(1, Ordering::Relaxed);
+
+    let body = match body_res {
+        Ok(b) => b,
+        Err(rej) => {
+            app.openai.errors_total.fetch_add(1, Ordering::Relaxed);
+            let code = if rej.status() == StatusCode::PAYLOAD_TOO_LARGE {
+                "payload_too_large"
+            } else {
+                "invalid_body"
+            };
+            return openai_error(
+                rej.status(),
+                "invalid_request_error",
+                code,
+                rej.body_text(),
+            );
+        }
+    };
 
     let mut parsed: Value = match serde_json::from_slice(&body) {
         Ok(v) => v,
@@ -507,7 +605,8 @@ async fn proxy_v1_post(
     };
 
     let targets = collect_targets(&app);
-    let Some(target) = pick_target(&targets, &requested_model, &app.openai.rr_counter) else {
+    let ranked = rank_targets(&targets, &requested_model, &app.openai.rr_counter);
+    if ranked.is_empty() {
         app.openai.errors_total.fetch_add(1, Ordering::Relaxed);
         let available: Vec<&str> = targets
             .iter()
@@ -529,7 +628,63 @@ async fn proxy_v1_post(
             "model_not_found",
             detail,
         );
+    }
+
+    let connect_timeout = Duration::from_secs(app.config.openai.connect_timeout_seconds.clamp(1, 60));
+    let mut connected: Option<(&RouteTarget, TcpStream, String, u16, String, InflightGuard)> = None;
+    let mut last_connect_err: Option<(StatusCode, &'static str, String)> = None;
+
+    for candidate in &ranked {
+        let (raw_host, port, base_path) = match parse_upstream_http_url(&candidate.url) {
+            Ok(parts) => parts,
+            Err(msg) => {
+                last_connect_err = Some((StatusCode::BAD_GATEWAY, "bad_upstream_url", msg));
+                continue;
+            }
+        };
+        let host = app.openai.resolve_orbit_host(&app, &raw_host).await;
+        let inflight_guard = app.openai.acquire_inflight(&candidate.group);
+        match tokio::time::timeout(connect_timeout, TcpStream::connect((host.as_str(), port))).await
+        {
+            Ok(Ok(s)) => {
+                connected = Some((*candidate, s, host, port, base_path, inflight_guard));
+                break;
+            }
+            Ok(Err(err)) => {
+                last_connect_err = Some((
+                    StatusCode::BAD_GATEWAY,
+                    "upstream_unreachable",
+                    format!(
+                        "Cannot connect to upstream {} ({host}:{port}): {err}",
+                        candidate.group
+                    ),
+                ));
+            }
+            Err(_) => {
+                last_connect_err = Some((
+                    StatusCode::GATEWAY_TIMEOUT,
+                    "upstream_timeout",
+                    format!(
+                        "Timed out connecting to upstream {} ({host}:{port})",
+                        candidate.group
+                    ),
+                ));
+            }
+        }
+    }
+
+    let Some((target, mut stream, host, port, base_path, inflight_guard)) = connected else {
+        app.openai.errors_total.fetch_add(1, Ordering::Relaxed);
+        let (status, code, msg) = last_connect_err.unwrap_or_else(|| {
+            (
+                StatusCode::BAD_GATEWAY,
+                "upstream_unreachable",
+                "No reachable upstream replica".to_owned(),
+            )
+        });
+        return openai_error(status, "server_error", code, msg);
     };
+    let _ = stream.set_nodelay(true);
 
     // If routed via group-name fallback (e.g. "dsv4f" -> "Deepseek-V4.1-Flash-1017"),
     // rewrite `"model"` in the forwarded JSON so strict OpenAI upstreams accept it.
@@ -539,44 +694,6 @@ async fn proxy_v1_post(
     } else {
         body
     };
-
-    let (raw_host, port, base_path) = match parse_upstream_http_url(&target.url) {
-        Ok(parts) => parts,
-        Err(msg) => {
-            app.openai.errors_total.fetch_add(1, Ordering::Relaxed);
-            return openai_error(
-                StatusCode::BAD_GATEWAY,
-                "server_error",
-                "bad_upstream_url",
-                msg,
-            );
-        }
-    };
-    let host = app.openai.resolve_orbit_host(&app, &raw_host).await;
-    let connect_timeout = Duration::from_secs(app.config.openai.connect_timeout_seconds.clamp(1, 60));
-
-    let mut stream = match tokio::time::timeout(connect_timeout, TcpStream::connect((host.as_str(), port))).await {
-        Ok(Ok(s)) => s,
-        Ok(Err(err)) => {
-            app.openai.errors_total.fetch_add(1, Ordering::Relaxed);
-            return openai_error(
-                StatusCode::BAD_GATEWAY,
-                "server_error",
-                "upstream_unreachable",
-                format!("Cannot connect to upstream {} ({host}:{port}): {err}", target.group),
-            );
-        }
-        Err(_) => {
-            app.openai.errors_total.fetch_add(1, Ordering::Relaxed);
-            return openai_error(
-                StatusCode::GATEWAY_TIMEOUT,
-                "server_error",
-                "upstream_timeout",
-                format!("Timed out connecting to upstream {} ({host}:{port})", target.group),
-            );
-        }
-    };
-    let _ = stream.set_nodelay(true);
 
     let incoming_pq = uri
         .path_and_query()
@@ -727,7 +844,10 @@ async fn proxy_v1_post(
 
     let leftover = header_buf.split_off(header_end + 4);
     app.openai.active_streams.fetch_add(1, Ordering::Relaxed);
-    let guard = ActiveStreamGuard(app.openai.active_streams.clone());
+    let guard = ActiveStreamGuard {
+        active_streams: app.openai.active_streams.clone(),
+        group_inflight: inflight_guard,
+    };
     let errors_total = app.openai.errors_total.clone();
 
     let body_stream: Body = if is_chunked {
@@ -954,7 +1074,9 @@ pub fn router(app: Arc<App>) -> Router {
     let max_body = app.config.openai.max_body_bytes.max(64 * 1024);
     let protected = Router::new()
         .route("/v1/models", get(list_models))
+        .route("/v1/models/{id}", get(retrieve_model))
         .route("/models", get(list_models))
+        .route("/models/{id}", get(retrieve_model))
         .route("/v1/chat/completions", post(proxy_v1_post))
         .route("/v1/completions", post(proxy_v1_post))
         .route("/v1/embeddings", post(proxy_v1_post))
@@ -1494,6 +1616,172 @@ mod tests {
         assert!(app.openai.errors_total.load(Ordering::Relaxed) > before_errs);
 
         cl_srv.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn fails_over_on_connect_refused_balances_local_inflight_retrieves_model_and_formats_413() {
+        // Reserve a port and immediately drop the listener so TCP connect fails with ECONNREFUSED.
+        let dead_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dead_addr = dead_listener.local_addr().unwrap();
+        drop(dead_listener);
+
+        let live_app = Router::new().route(
+            "/v1/chat/completions",
+            post(|| async {
+                (
+                    StatusCode::OK,
+                    [(header::CONTENT_TYPE, "application/json")],
+                    r#"{"replica":"live-b"}"#,
+                )
+            }),
+        );
+        let live_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let live_addr = live_listener.local_addr().unwrap();
+        let live_srv = tokio::spawn(async move {
+            let _ = axum::serve(live_listener, live_app).await;
+        });
+
+        let (app, dir) = make_test_app(
+            "failover",
+            OpenAiRouterConfig {
+                enabled: true,
+                require_auth: false,
+                max_body_bytes: 64 * 1024,
+                ..OpenAiRouterConfig::default()
+            },
+        );
+        // Replica A has lower metrics load (0) so it is tried first, but its port is dead;
+        // Replica B has higher load (2) and is live — failover must succeed seamlessly.
+        let sample = Sample {
+            cluster: "sparks".into(),
+            at: 1_796_785_000_000,
+            nodes: vec![
+                SampleNode {
+                    name: "spark-0".into(),
+                    reachable: true,
+                    error: None,
+                    gpus: vec![],
+                    groups: vec![make_sample_group("dead-a", "dead-a-1", "Qwen-TP1", 0, 0)],
+                },
+                SampleNode {
+                    name: "spark-1".into(),
+                    reachable: true,
+                    error: None,
+                    gpus: vec![],
+                    groups: vec![make_sample_group("live-b", "live-b-1", "Qwen-TP1", 2, 0)],
+                },
+            ],
+        };
+        app.store.ingest(&sample);
+        app.store.set_group_detail(
+            "dead-a",
+            "dead-a-1",
+            FlareDetail {
+                url: format!("http://{dead_addr}"),
+                model: ModelMetadata {
+                    id: "Qwen-TP1".into(),
+                    ..ModelMetadata::default()
+                },
+                ..FlareDetail::default()
+            },
+        );
+        app.store.set_group_detail(
+            "live-b",
+            "live-b-1",
+            FlareDetail {
+                url: format!("http://{live_addr}"),
+                model: ModelMetadata {
+                    id: "Qwen-TP1".into(),
+                    ..ModelMetadata::default()
+                },
+                ..FlareDetail::default()
+            },
+        );
+
+        let r = router(app.clone());
+
+        // 1. Failover succeeds cleanly onto live-b without incrementing errors_total.
+        let resp = r
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/v1/chat/completions")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"model":"Qwen-TP1","messages":[]}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(
+            resp.headers()
+                .get("x-chaldea-group")
+                .and_then(|v| v.to_str().ok()),
+            Some("live-b")
+        );
+        assert_eq!(app.openai.errors_total.load(Ordering::Relaxed), 0);
+
+        // 2. Local in-flight tracking raises dead-a's effective load above live-b when bursts hit.
+        {
+            let _g1 = app.openai.acquire_inflight("dead-a");
+            let _g2 = app.openai.acquire_inflight("dead-a");
+            let _g3 = app.openai.acquire_inflight("dead-a");
+            let targets = collect_targets(&app);
+            let ranked = rank_targets(&targets, "Qwen-TP1", &app.openai.rr_counter);
+            assert_eq!(ranked[0].group, "live-b");
+        }
+        assert_eq!(app.openai.inflight_count("dead-a"), 0);
+
+        // 3. GET /v1/models/{id} returns single model object or OpenAI 404.
+        let resp = r
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/v1/models/Qwen-TP1")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let obj: Value =
+            serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        assert_eq!(obj["id"], "Qwen-TP1");
+        assert_eq!(obj["chaldea"]["replicas"], 2);
+
+        let resp = r
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/v1/models/nope")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+
+        // 4. Exceeding max_body_bytes returns OpenAI JSON 413 error.
+        let oversized = vec![b'a'; 70 * 1024];
+        let resp = r
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/v1/chat/completions")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(oversized))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        let err_json: Value =
+            serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        assert_eq!(err_json["error"]["code"], "payload_too_large");
+
+        live_srv.abort();
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
