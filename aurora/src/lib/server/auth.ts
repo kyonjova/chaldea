@@ -17,6 +17,7 @@ const MAX_LOCKOUT_EXP = 4;
 const GLOBAL_WINDOW_MS = 60 * 1000; // 1 minute
 const GLOBAL_MAX_ATTEMPTS = 30;
 const MAX_TRACKED_IPS = 2048;
+const AUTH_AUDIT_MAX_BYTES = 1024 * 1024; // 1 MiB active + 1 rotated archive = 2 MiB hard cap
 
 interface StoredAuth {
 	version: 1;
@@ -167,10 +168,24 @@ export function getClientIp(event: RequestEvent): string {
 		const addr = event.getClientAddress();
 		if (addr) return addr;
 	} catch {
-		// Adapter may not expose getClientAddress in tests
+		// Adapter may not expose getClientAddress in unit tests
 	}
-	const xff = event.request.headers.get('x-forwarded-for')?.split(',')[0]?.trim();
-	return xff || 'unknown';
+	// Only consult X-Forwarded-For when ADDRESS_HEADER is explicitly configured for a
+	// reverse-proxy deployment (P-5); never trust client-supplied headers on direct exposure.
+	const addrHeader = process.env.ADDRESS_HEADER?.trim().toLowerCase();
+	if (addrHeader) {
+		const raw = event.request.headers.get(addrHeader);
+		if (raw) {
+			const parts = raw
+				.split(',')
+				.map((s) => s.trim())
+				.filter(Boolean);
+			const depth = Math.max(1, Number.parseInt(process.env.XFF_DEPTH ?? '1', 10) || 1);
+			const picked = parts.length >= depth ? parts[parts.length - depth] : parts[0];
+			if (picked) return picked;
+		}
+	}
+	return 'unknown';
 }
 
 function pruneBuckets(now: number): void {
@@ -202,11 +217,19 @@ export function checkAuthRateLimit(ip: string, now = Date.now()): RateLimitDecis
 		};
 	}
 
-	// 2. Per-IP lockout & sliding window
-	let bucket = ipBuckets.get(ip);
+	// 2. Never collapse unidentifiable clients ('unknown') into a shared per-IP lockout bucket (P-1):
+	// rely on the global cap alone so one client cannot lock out everyone else.
+	const cleanIp = ip.trim();
+	if (!cleanIp || cleanIp === 'unknown') {
+		globalAttempts.push(now);
+		return { allowed: true };
+	}
+
+	// 3. Per-IP lockout & sliding window
+	let bucket = ipBuckets.get(cleanIp);
 	if (!bucket) {
 		bucket = { attempts: [], consecutiveFailures: 0, lockedUntil: 0, lastSeen: now };
-		ipBuckets.set(ip, bucket);
+		ipBuckets.set(cleanIp, bucket);
 	}
 	bucket.lastSeen = now;
 	if (bucket.lockedUntil > now) {
@@ -232,7 +255,9 @@ export function checkAuthRateLimit(ip: string, now = Date.now()): RateLimitDecis
 }
 
 export function recordAuthFailure(ip: string, now = Date.now()): void {
-	const bucket = ipBuckets.get(ip) ?? {
+	const cleanIp = ip.trim();
+	if (!cleanIp || cleanIp === 'unknown') return;
+	const bucket = ipBuckets.get(cleanIp) ?? {
 		attempts: [],
 		consecutiveFailures: 0,
 		lockedUntil: 0,
@@ -244,12 +269,22 @@ export function recordAuthFailure(ip: string, now = Date.now()): void {
 		const exp = Math.min(bucket.consecutiveFailures - LOCKOUT_THRESHOLD, MAX_LOCKOUT_EXP);
 		bucket.lockedUntil = now + BASE_LOCKOUT_MS * 2 ** exp;
 	}
-	ipBuckets.set(ip, bucket);
+	ipBuckets.set(cleanIp, bucket);
 }
 
 export function recordAuthSuccess(ip: string): void {
-	const bucket = ipBuckets.get(ip);
+	// Refund the just-accepted attempt from the global budget (P-4) so legitimate logins
+	// never exhaust the 30/min flood ceiling while pre-scrypt flood protection remains intact.
+	if (globalAttempts.length > 0) {
+		globalAttempts.pop();
+	}
+	const cleanIp = ip.trim();
+	if (!cleanIp || cleanIp === 'unknown') return;
+	const bucket = ipBuckets.get(cleanIp);
 	if (bucket) {
+		if (bucket.attempts.length > 0) {
+			bucket.attempts.pop();
+		}
 		bucket.consecutiveFailures = 0;
 		bucket.lockedUntil = 0;
 	}
@@ -264,12 +299,15 @@ export function resetAuthStateForTests(): void {
 	cachedAuth = null;
 }
 
-export async function recordAuthAuditEvent(entry: {
-	event: 'login_failed' | 'login_rate_limited' | 'setup_failed' | 'setup_rate_limited';
-	ip: string;
-	email?: string;
-	reason: string;
-}): Promise<void> {
+export async function recordAuthAuditEvent(
+	entry: {
+		event: 'login_failed' | 'login_rate_limited' | 'setup_failed' | 'setup_rate_limited';
+		ip: string;
+		email?: string;
+		reason: string;
+	},
+	maxBytes = AUTH_AUDIT_MAX_BYTES
+): Promise<void> {
 	const record = {
 		at: Date.now(),
 		category: 'auth',
@@ -284,6 +322,17 @@ export async function recordAuthAuditEvent(entry: {
 		const dir = dataDir();
 		await fsp.mkdir(dir, { recursive: true, mode: 0o700 });
 		const target = authAuditFilePath();
+		// Rotate active file -> .1 once it reaches `maxBytes` (1 active + 1 archive hard cap, P-3).
+		if (maxBytes > 0) {
+			try {
+				const stat = await fsp.stat(target);
+				if (stat.size >= maxBytes) {
+					await fsp.rename(target, `${target}.1`);
+				}
+			} catch {
+				// File does not exist yet
+			}
+		}
 		await fsp.appendFile(target, `${line}\n`, { mode: 0o600 });
 	} catch {
 		// Best-effort audit persistence; warning already logged to stderr

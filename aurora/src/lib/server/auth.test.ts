@@ -109,6 +109,33 @@ test('per-IP lockout, global rate cap, and failed-auth audit persistence', async
 		const parsed = JSON.parse(lines[0]) as { event: string; ip: string };
 		assert.equal(parsed.event, 'login_failed');
 		assert.equal(parsed.ip, '192.0.2.99');
+
+		// P-1: 'unknown' clients never share a per-IP lockout bucket.
+		resetAuthStateForTests();
+		for (let i = 0; i < 8; i++) {
+			assert.equal(checkAuthRateLimit('unknown', baseNow + i * 100).allowed, true);
+			recordAuthFailure('unknown', baseNow + i * 100);
+		}
+		assert.equal(checkAuthRateLimit('unknown', baseNow + 1000).allowed, true);
+
+		// P-4: legitimate successful logins refund the global 30/min budget.
+		resetAuthStateForTests();
+		for (let i = 0; i < 35; i++) {
+			assert.equal(checkAuthRateLimit('192.0.2.5', baseNow + i * 100).allowed, true);
+			recordAuthSuccess('192.0.2.5');
+		}
+
+		// P-3: auth-audit.jsonl rotates to .1 when reaching maxBytes cap.
+		await recordAuthAuditEvent(
+			{
+				event: 'login_failed',
+				ip: '192.0.2.99',
+				reason: 'trigger-rotate'
+			},
+			10 // tiny cap to verify rotation
+		);
+		assert.equal(fs.existsSync(`${auditPath}.1`), true);
+		assert.equal(fs.existsSync(auditPath), true);
 	} finally {
 		resetAuthStateForTests();
 		if (prevDataDir === undefined) delete process.env.AURORA_DATA_DIR;

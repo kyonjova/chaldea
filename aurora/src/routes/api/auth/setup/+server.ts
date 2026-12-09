@@ -45,14 +45,18 @@ export const POST: RequestHandler = async (event) => {
 	const password = typeof body.password === 'string' ? body.password : '';
 	const res = await registerFirstAdmin(email, password);
 	if (!res.ok) {
-		recordAuthFailure(ip);
+		const status = res.error.includes('already registered') ? 409 : 400;
+		// Only count input-validation 400s toward lockout; stale 409 setup POSTs carry no
+		// password guess and must not lock out legitimate logins (P-2).
+		if (status !== 409) {
+			recordAuthFailure(ip);
+		}
 		await recordAuthAuditEvent({
 			event: 'setup_failed',
 			ip,
 			email,
 			reason: res.error
 		});
-		const status = res.error.includes('already registered') ? 409 : 400;
 		return json({ error: res.error }, { status });
 	}
 

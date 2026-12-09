@@ -51,6 +51,8 @@ open registration locks permanently.
 | `UPLINK_API_KEY` | *(required)* | Bearer API key (`chaldea key new aurora`), server-side only |
 | `NODE_EXTRA_CA_CERTS` | *(optional)* | Path to Uplink's `ca.pem` for native LAN TLS |
 | `ORIGIN` | *(optional)* | External HTTPS origin when behind a reverse proxy |
-| `AURORA_DATA_DIR` | `.data` (`/data` in Docker) | Persistent directory for `auth.json` |
+| `ADDRESS_HEADER` | *(empty)* | Set `x-forwarded-for` (with `XFF_DEPTH=1`) **only** when behind a trusted reverse proxy so login rate limiting keys on client IPs; leave empty for direct container access |
+| `XFF_DEPTH` | `1` | Number of trusted reverse-proxy hops when `ADDRESS_HEADER=x-forwarded-for` |
+| `AURORA_DATA_DIR` | `.data` (`/data` in Docker) | Persistent directory for `auth.json` and size-rotated `auth-audit.jsonl` (1 MiB active + 1 archive `.1`, mode `0600`) |
 | `AURORA_DISABLE_AUTH` | `false` | Set `true` to disable built-in login behind external SSO/Tailscale |
 | `AURORA_MOCK` | `false` | Set `1` for built-in 4-Spark GB10 simulator mode |
