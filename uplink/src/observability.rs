@@ -478,17 +478,34 @@ impl SelfMetricsSnapshot {
             );
         }
 
+        // Disambiguate escaped hook labels so distinct raw hook names that normalize identically
+        // after control-char stripping (e.g. `"a\0b"` and `"ab"`) never emit duplicate series.
+        let mut used_hook_labels = std::collections::BTreeSet::new();
+        let hook_series: Vec<(String, u64, u64)> = self
+            .live
+            .gateway_hooks
+            .iter()
+            .map(|(hook, deliveries, failures)| {
+                let base = escape_prom_label(hook);
+                let mut candidate = base.clone();
+                let mut suffix = 1usize;
+                while !used_hook_labels.insert(candidate.clone()) {
+                    suffix += 1;
+                    candidate = format!("{base}#{suffix}");
+                }
+                (candidate, *deliveries, *failures)
+            })
+            .collect();
+
         let _ = writeln!(
             out,
             "# HELP chaldea_gateway_hook_deliveries_total Total outbound gateway sync hook deliveries."
         );
         let _ = writeln!(out, "# TYPE chaldea_gateway_hook_deliveries_total counter");
-        for (hook, deliveries, _) in &self.live.gateway_hooks {
+        for (hook, deliveries, _) in &hook_series {
             let _ = writeln!(
                 out,
-                "chaldea_gateway_hook_deliveries_total{{hook=\"{}\"}} {}",
-                escape_prom_label(hook),
-                deliveries
+                "chaldea_gateway_hook_deliveries_total{{hook=\"{hook}\"}} {deliveries}"
             );
         }
 
@@ -497,12 +514,10 @@ impl SelfMetricsSnapshot {
             "# HELP chaldea_gateway_hook_failures_total Total failed outbound gateway sync hook deliveries."
         );
         let _ = writeln!(out, "# TYPE chaldea_gateway_hook_failures_total counter");
-        for (hook, _, failures) in &self.live.gateway_hooks {
+        for (hook, _, failures) in &hook_series {
             let _ = writeln!(
                 out,
-                "chaldea_gateway_hook_failures_total{{hook=\"{}\"}} {}",
-                escape_prom_label(hook),
-                failures
+                "chaldea_gateway_hook_failures_total{{hook=\"{hook}\"}} {failures}"
             );
         }
 
@@ -735,5 +750,39 @@ mod tests {
                 .copied(),
             Some(50)
         );
+    }
+
+    #[test]
+    fn colliding_sanitized_gateway_hook_labels_are_disambiguated() {
+        let metrics = SelfMetrics::default();
+        let snap = metrics.snapshot(LiveSelfMetrics {
+            gateway_hooks: vec![
+                ("a\0b".to_owned(), 1, 0),
+                ("ab".to_owned(), 2, 1),
+                ("ab#2".to_owned(), 3, 2),
+                ("a\tb".to_owned(), 4, 3),
+            ],
+            ..LiveSelfMetrics::default()
+        });
+        let prom = snap.to_prometheus();
+        assert!(!prom.bytes().any(|b| b < 0x20 && b != b'\n'));
+
+        let delivery_lines: Vec<&str> = prom
+            .lines()
+            .filter(|l| l.starts_with("chaldea_gateway_hook_deliveries_total{"))
+            .collect();
+        assert_eq!(delivery_lines.len(), 4);
+        assert!(delivery_lines.contains(&"chaldea_gateway_hook_deliveries_total{hook=\"ab\"} 1"));
+        assert!(delivery_lines.contains(&"chaldea_gateway_hook_deliveries_total{hook=\"ab#2\"} 2"));
+        assert!(
+            delivery_lines.contains(&"chaldea_gateway_hook_deliveries_total{hook=\"ab#2#2\"} 3")
+        );
+        assert!(delivery_lines.contains(&"chaldea_gateway_hook_deliveries_total{hook=\"ab#3\"} 4"));
+
+        let unique_labels: std::collections::BTreeSet<&str> = delivery_lines
+            .iter()
+            .map(|l| l.split_once(' ').unwrap().0)
+            .collect();
+        assert_eq!(unique_labels.len(), 4);
     }
 }
