@@ -327,9 +327,7 @@ impl ClusterState {
                 let svcs: Vec<&ServiceStatus> = self
                     .services
                     .iter()
-                    .filter(|s| {
-                        s.node == node_name || (s.node.is_empty() && node_name == "local")
-                    })
+                    .filter(|s| s.node == node_name || (s.node.is_empty() && node_name == "local"))
                     .collect();
                 (node_name, svcs)
             })
@@ -403,7 +401,10 @@ impl ClusterState {
             self.groups.clear();
             for (name, v) in groups_obj {
                 if let Ok(group) = serde_json::from_value::<LiveGroupView>(v.clone()) {
-                    if prev_launches.get(name).is_some_and(|prev| prev != &group.launch) {
+                    if prev_launches
+                        .get(name)
+                        .is_some_and(|prev| prev != &group.launch)
+                    {
                         self.decode_hist.remove(name);
                     }
                     if group.running
@@ -782,7 +783,9 @@ pub fn demo_state() -> ClusterState {
                 (22.0 + 70.0 * ramp + ripple).clamp(15.0, 99.0)
             })
             .collect();
-        state.gpu_util_hist.insert(((*node_name).to_owned(), 0), wave);
+        state
+            .gpu_util_hist
+            .insert(((*node_name).to_owned(), 0), wave);
     }
     state.decode_hist.insert(
         "glm53f".into(),

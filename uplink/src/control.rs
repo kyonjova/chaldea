@@ -1800,8 +1800,10 @@ async fn start_service_step(
             break;
         }
         if idx == 0 {
-            app.control
-                .log(id, format!("SSH failed on primary target for {node}; trying fallback"));
+            app.control.log(
+                id,
+                format!("SSH failed on primary target for {node}; trying fallback"),
+            );
         }
     }
     if let Some(err) = last_fail {
@@ -1885,8 +1887,10 @@ async fn stop_service_step(
             break;
         }
         if idx == 0 {
-            app.control
-                .log(id, format!("SSH failed on primary target for {node}; trying fallback"));
+            app.control.log(
+                id,
+                format!("SSH failed on primary target for {node}; trying fallback"),
+            );
         }
     }
     if let Some(err) = last_fail {
@@ -2004,9 +2008,7 @@ async fn overlap_kv_warning(app: &App, target_nodes: &[String]) -> Option<String
         && let Some(cfg) = app.config.comfy.as_ref()
     {
         let local = crate::sys::hostname_short();
-        let cluster_has_local = app
-            .store
-            .live()["nodes"]
+        let cluster_has_local = app.store.live()["nodes"]
             .as_object()
             .is_some_and(|nodes| nodes.keys().any(|k| k.eq_ignore_ascii_case(&local)));
         let on_target = target_nodes.is_empty()
@@ -2143,7 +2145,14 @@ pub async fn comfy_start(app: &Arc<App>, key: &str) -> Result<Operation, Refusal
     }
     let (operation, cancel_rx) = app
         .control
-        .begin("comfy_start", "comfy", Vec::new(), "starting_comfy", None, key)
+        .begin(
+            "comfy_start",
+            "comfy",
+            Vec::new(),
+            "starting_comfy",
+            None,
+            key,
+        )
         .map_err(Refusal::Busy)?;
     let plan = Plan {
         start_comfy_after: true,
@@ -2172,7 +2181,14 @@ pub async fn comfy_stop(app: &Arc<App>, key: &str, force: bool) -> Result<Operat
     }
     let (operation, cancel_rx) = app
         .control
-        .begin("comfy_stop", "comfy", Vec::new(), "stopping_comfy", None, key)
+        .begin(
+            "comfy_stop",
+            "comfy",
+            Vec::new(),
+            "stopping_comfy",
+            None,
+            key,
+        )
         .map_err(Refusal::Busy)?;
     let plan = Plan {
         stop_comfy_first: true,
@@ -2241,7 +2257,14 @@ pub async fn full_start(
     };
     let (operation, cancel_rx) = app
         .control
-        .begin("full_start", &target, Vec::new(), initial_phase, warning, key)
+        .begin(
+            "full_start",
+            &target,
+            Vec::new(),
+            initial_phase,
+            warning,
+            key,
+        )
         .map_err(Refusal::Busy)?;
     let plan = Plan {
         nodes: saved.nodes.clone(),
@@ -2254,11 +2277,7 @@ pub async fn full_start(
 }
 
 /// Full stop: ComfyUI first, then any running Flare group(s).
-pub async fn full_stop(
-    app: &Arc<App>,
-    key: &str,
-    opts: StopDrain,
-) -> Result<Operation, Refusal> {
+pub async fn full_stop(app: &Arc<App>, key: &str, opts: StopDrain) -> Result<Operation, Refusal> {
     if let Some(running) = app.control.running() {
         return Err(Refusal::Busy(Box::new(running)));
     }
@@ -2301,7 +2320,14 @@ pub async fn full_stop(
         .unwrap_or_else(|| "comfy".to_owned());
     let (operation, cancel_rx) = app
         .control
-        .begin("full_stop", &label, running_groups, initial_phase, None, key)
+        .begin(
+            "full_stop",
+            &label,
+            running_groups,
+            initial_phase,
+            None,
+            key,
+        )
         .map_err(Refusal::Busy)?;
     let plan = Plan {
         stop_comfy_first: comfy_running,
@@ -2658,11 +2684,7 @@ pub(crate) fn resolve_roce_transport(
         let closed = topology.kind == TopologyKind::Ring;
         if !is_contiguous_in_order(&topology.nodes, nodes, closed) {
             let valid = compute_placements(topology, &topology.nodes, &[], k, &[]);
-            let examples: Vec<String> = valid
-                .iter()
-                .take(4)
-                .map(|p| p.nodes.join(","))
-                .collect();
+            let examples: Vec<String> = valid.iter().take(4).map(|p| p.nodes.join(",")).collect();
             let hint = if examples.is_empty() {
                 String::new()
             } else {
@@ -2745,9 +2767,7 @@ fn is_safe_size_spec(s: &str) -> bool {
     let rest = trimmed.strip_prefix('-').unwrap_or(trimmed);
     !rest.is_empty()
         && rest.len() <= 32
-        && rest
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'.')
+        && rest.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'.')
 }
 
 /// Validate an [`OrbitRunSpec`] and assemble the exact allowlisted `flare orbit run` arguments,
@@ -2827,7 +2847,12 @@ pub fn build_orbit_run(
         return Err("roce_proxy requires --roce-ring or --roce-chain transport".into());
     }
 
-    if let Some(name) = spec.name.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+    if let Some(name) = spec
+        .name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
         if !is_safe_token(name, false) {
             return Err(format!("invalid group name '{name}'"));
         }
@@ -2837,7 +2862,10 @@ pub fn build_orbit_run(
     if spec.persistent {
         args.push("--persistent".into());
     } else {
-        warnings.push("Ephemeral launch: will not be saved to orbit.toml (toggle persistent=true to save).".into());
+        warnings.push(
+            "Ephemeral launch: will not be saved to orbit.toml (toggle persistent=true to save)."
+                .into(),
+        );
     }
     if spec.dry_run {
         args.push("--dry-run".into());
@@ -2845,7 +2873,12 @@ pub fn build_orbit_run(
         args.push("--detach".into());
     }
 
-    if let Some(host) = spec.host.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+    if let Some(host) = spec
+        .host
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
         if !is_safe_token(host, true) {
             return Err(format!("invalid host '{host}'"));
         }
@@ -2880,7 +2913,12 @@ pub fn build_orbit_run(
         args.push("--embedding-table-storage".into());
         args.push(storage.to_owned());
     }
-    if let Some(sz) = spec.embedding_table_cache_size.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+    if let Some(sz) = spec
+        .embedding_table_cache_size
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
         if sz.starts_with('-') || !is_safe_size_spec(sz) {
             return Err(format!("invalid embedding_table_cache_size '{sz}'"));
         }
@@ -2889,7 +2927,9 @@ pub fn build_orbit_run(
     }
     if let Some(w) = spec.embedding_table_workers {
         if !matches!(w, 1 | 2 | 4 | 8) {
-            return Err(format!("embedding_table_workers must be 1, 2, 4, or 8 (got {w})"));
+            return Err(format!(
+                "embedding_table_workers must be 1, 2, 4, or 8 (got {w})"
+            ));
         }
         args.push("--embedding-table-workers".into());
         args.push(w.to_string());
@@ -2927,7 +2967,12 @@ pub fn build_orbit_run(
         args.push("--lossless-kv-compression".into());
         args.push(codec.to_owned());
     }
-    if let Some(limit) = spec.memory_limit.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+    if let Some(limit) = spec
+        .memory_limit
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
         if !is_safe_size_spec(limit) {
             return Err(format!("invalid memory_limit '{limit}'"));
         }
@@ -3085,7 +3130,11 @@ pub async fn launch_custom(
             .lines()
             .map(str::to_owned)
             .collect();
-        lines.extend(String::from_utf8_lossy(&output.stderr).lines().map(str::to_owned));
+        lines.extend(
+            String::from_utf8_lossy(&output.stderr)
+                .lines()
+                .map(str::to_owned),
+        );
         return Ok(LaunchResult::DryRun(json!({
             "ok": output.status.success(),
             "command": built.command,
@@ -3094,18 +3143,11 @@ pub async fn launch_custom(
         })));
     }
 
-    if let Some(running_op) = app
-        .control
-        .snapshot()
-        .filter(|op| op.state == "running")
-    {
+    if let Some(running_op) = app.control.snapshot().filter(|op| op.state == "running") {
         return Err(Refusal::Busy(Box::new(running_op)));
     }
     app.invalidate().await;
-    let ls = app
-        .ls()
-        .await
-        .map_err(|e| Refusal::BadRequest(e.0))?;
+    let ls = app.ls().await.map_err(|e| Refusal::BadRequest(e.0))?;
     let held = holders(&ls, &built.nodes);
     let explicit_name = spec
         .name
@@ -3279,7 +3321,14 @@ mod tests {
     fn one_operation_runs_at_a_time() {
         let control = Control::default();
         let (first, _rx) = control
-            .begin("switch", "mimo26f", vec!["glm53f".into()], "stopping", None, "aurora")
+            .begin(
+                "switch",
+                "mimo26f",
+                vec!["glm53f".into()],
+                "stopping",
+                None,
+                "aurora",
+            )
             .unwrap();
         assert_eq!(
             (first.id, first.state, first.phase),
@@ -3321,7 +3370,11 @@ mod tests {
         let built = build_orbit_run(&spec, Some("sparks"), &TopologyConfig::default()).unwrap();
         assert!(built.command.contains("--nodes spark-2,spark-3"));
         assert!(!built.command.contains("--cluster"));
-        assert!(built.command.contains("--name qwen38 --persistent --detach"));
+        assert!(
+            built
+                .command
+                .contains("--name qwen38 --persistent --detach")
+        );
         assert!(built.command.contains("--embedding-table-storage ram"));
         assert!(built.command.contains("--mtp-draft-tokens 7"));
         assert!(built.command.contains("--lossless-kv-compression gpu"));
@@ -3369,7 +3422,12 @@ mod tests {
         assert_eq!(tp2_stage.roce_flag, None);
         assert_eq!(tp2_stage.transport, "direct");
         assert_eq!(tp2_stage.args[0], "/mnt/models/qwen/model.safetensors");
-        assert!(tp2_stage.warnings.iter().any(|w| w.contains("cold storage")));
+        assert!(
+            tp2_stage
+                .warnings
+                .iter()
+                .any(|w| w.contains("cold storage"))
+        );
 
         let tp2 = build_orbit_run(
             &OrbitRunSpec {
@@ -3457,10 +3515,7 @@ mod tests {
 
         let tp3_free = compute_placements(&ring, &ring.nodes, &["spark-3".into()], 3, &[]);
         assert_eq!(tp3_free.len(), 1);
-        assert_eq!(
-            tp3_free[0].nodes,
-            vec!["spark-0", "spark-1", "spark-2"]
-        );
+        assert_eq!(tp3_free[0].nodes, vec!["spark-0", "spark-1", "spark-2"]);
         assert_eq!(tp3_free[0].roce_flag.as_deref(), Some("--roce-chain"));
 
         // Thermal throttle detection picks up HW-THERM/SW-THERM and ignores PWR-CAP.
@@ -3538,7 +3593,9 @@ mod tests {
         );
         assert_eq!(warns.len(), 2, "{warns:?}");
         assert!(warns[0].contains("spark-1") && warns[0].contains("degraded"));
-        assert!(warns[1].contains("spark-2") && warns[1].contains("all ConnectX-7 RDMA ports are down"));
+        assert!(
+            warns[1].contains("spark-2") && warns[1].contains("all ConnectX-7 RDMA ports are down")
+        );
         assert_eq!(
             rdma_degraded_nodes(&live),
             vec!["spark-1".to_owned(), "spark-2".to_owned()]

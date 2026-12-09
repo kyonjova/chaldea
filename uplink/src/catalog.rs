@@ -581,8 +581,8 @@ fn find_calls<'a>(src: &'a str, ident: &str) -> Vec<&'a str> {
     let mut pos = 0;
     while let Some(rel) = src[pos..].find(&needle) {
         let start = pos + rel;
-        let prev_ok = start == 0
-            || !(bytes[start - 1].is_ascii_alphanumeric() || bytes[start - 1] == b'_');
+        let prev_ok =
+            start == 0 || !(bytes[start - 1].is_ascii_alphanumeric() || bytes[start - 1] == b'_');
         let open = start + ident.len();
         if prev_ok && let Some(close) = find_matching_paren(src, open) {
             results.push(&src[open + 1..close]);
@@ -881,19 +881,14 @@ pub fn parse_recipe_folder(files: &BTreeMap<String, String>) -> Vec<RawRecipeEnt
     let mut out = Vec::new();
     for recipe_body in find_calls(&clean_recipe, "Recipe") {
         let rkw = parse_kwargs(recipe_body);
-        let Some(recipe_name) = rkw
-            .get("name")
-            .and_then(|v| resolve_str(v, &str_consts))
-        else {
+        let Some(recipe_name) = rkw.get("name").and_then(|v| resolve_str(v, &str_consts)) else {
             continue;
         };
         let default_served = rkw
             .get("served_model_name")
             .and_then(|v| resolve_str(v, &str_consts))
             .unwrap_or_else(|| recipe_name.clone());
-        let context = rkw
-            .get("context")
-            .and_then(|v| eval_py_int(v, &int_consts));
+        let context = rkw.get("context").and_then(|v| eval_py_int(v, &int_consts));
         let recipe_tp = rkw
             .get("ranks")
             .map(|v| parse_tp_sizes(v))
@@ -904,10 +899,7 @@ pub fn parse_recipe_folder(files: &BTreeMap<String, String>) -> Vec<RawRecipeEnt
 
         for ckpt_body in find_calls(ckpts_expr, "Checkpoint") {
             let ckw = parse_kwargs(ckpt_body);
-            let Some(alias) = ckw
-                .get("alias")
-                .and_then(|v| resolve_str(v, &str_consts))
-            else {
+            let Some(alias) = ckw.get("alias").and_then(|v| resolve_str(v, &str_consts)) else {
                 continue;
             };
             let Some(repository) = ckw
@@ -940,9 +932,7 @@ pub fn parse_recipe_folder(files: &BTreeMap<String, String>) -> Vec<RawRecipeEnt
                 .unwrap_or_else(|| recipe_tp.clone());
 
             // Match `CONFIG_SHA256` when this checkpoint matches `MODEL_ID` (or is the sole checkpoint).
-            let matches_schema_model = str_consts
-                .get("MODEL_ID")
-                .is_none_or(|m| m == &repository);
+            let matches_schema_model = str_consts.get("MODEL_ID").is_none_or(|m| m == &repository);
             let config_sha256 = if matches_schema_model {
                 str_consts.get("CONFIG_SHA256").cloned()
             } else {
@@ -1064,8 +1054,7 @@ async fn curl_text(url: &str) -> Result<String, String> {
 }
 
 async fn load_source_github(repo: &str, branch: &str) -> Result<Vec<RawRecipeEntry>, String> {
-    let tree_url =
-        format!("https://api.github.com/repos/{repo}/git/trees/{branch}?recursive=1");
+    let tree_url = format!("https://api.github.com/repos/{repo}/git/trees/{branch}?recursive=1");
     let tree_text = curl_text(&tree_url).await?;
     let tree: Value =
         serde_json::from_str(&tree_text).map_err(|e| format!("invalid GitHub tree JSON: {e}"))?;
@@ -1143,10 +1132,12 @@ async fn fetch_source(src: &RecipeSourceConfig) -> Result<Vec<RawRecipeEntry>, S
             .await
             .map_err(|e| format!("local recipe task failed: {e}"))?;
     }
-    let repo = src
-        .repo
-        .as_deref()
-        .ok_or_else(|| format!("recipe source '{}' has neither repo nor local_path", src.name))?;
+    let repo = src.repo.as_deref().ok_or_else(|| {
+        format!(
+            "recipe source '{}' has neither repo nor local_path",
+            src.name
+        )
+    })?;
     load_source_github(repo, &src.branch).await
 }
 
@@ -1348,10 +1339,7 @@ fn format_hf_command(repo: &str, rev: &str, target: &Path) -> String {
     )
 }
 
-fn materialize_catalog(
-    cfg: &CatalogConfig,
-    fetched: &CachedFetch,
-) -> CatalogResponse {
+fn materialize_catalog(cfg: &CatalogConfig, fetched: &CachedFetch) -> CatalogResponse {
     let (disk_total_bytes, disk_free_bytes) = statvfs_bytes(&cfg.models_dir);
     let local_dirs = scan_local_dirs(&cfg.models_dir);
     let local_by_name: HashMap<&str, &LocalModelDir> = local_dirs
@@ -1640,7 +1628,9 @@ impl CatalogState {
             inner.cancel_tx = None;
             done
         };
-        let _ = self.events.send(DownloadEvent::State(Box::new(snap.clone())));
+        let _ = self
+            .events
+            .send(DownloadEvent::State(Box::new(snap.clone())));
         Some(snap)
     }
 }
@@ -1844,10 +1834,17 @@ pub async fn start_core_push(
             clean_nodes.push(t.to_owned());
         }
     }
-    let revision = match req.revision.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+    let revision = match req
+        .revision
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
         Some(rev) => {
             if !is_valid_revision(rev) {
-                return Err(CatalogError::BadRequest(format!("invalid revision '{rev}'")));
+                return Err(CatalogError::BadRequest(format!(
+                    "invalid revision '{rev}'"
+                )));
             }
             rev.to_owned()
         }
@@ -1970,7 +1967,13 @@ async fn run_download_job(
 ) {
     let (program_display, mut cmd) = if job.mode == "orbit_push" {
         let mut c = Command::new(&app.flare.program);
-        c.args(["orbit", "push", &job.repository, "--to", &job.target_nodes.join(",")]);
+        c.args([
+            "orbit",
+            "push",
+            &job.repository,
+            "--to",
+            &job.target_nodes.join(","),
+        ]);
         if let Some(flag) = &job.roce_flag {
             c.arg(flag);
         }
@@ -2092,7 +2095,10 @@ async fn run_download_job(
             && job.revision != "main"
             && tokio::fs::metadata(&pub_path).await.is_err()
         {
-            let url = format!("https://huggingface.co/{}/raw/main/publisher.json", job.repository);
+            let url = format!(
+                "https://huggingface.co/{}/raw/main/publisher.json",
+                job.repository
+            );
             if let Ok(raw) = curl_text(&url).await
                 && serde_json::from_str::<Value>(&raw)
                     .ok()
@@ -2152,15 +2158,16 @@ pub async fn delete_local_model(
             req.dir_name
         )));
     }
-    let (target_kind, root_dir): (&'static str, PathBuf) = match req.target.as_deref().unwrap_or("models") {
-        "models" => ("models", app.config.catalog.models_dir.clone()),
-        "cores" => ("cores", app.config.catalog.effective_cores_dir()),
-        other => {
-            return Err(CatalogError::BadRequest(format!(
-                "invalid delete target '{other}' (expected 'models' or 'cores')"
-            )));
-        }
-    };
+    let (target_kind, root_dir): (&'static str, PathBuf) =
+        match req.target.as_deref().unwrap_or("models") {
+            "models" => ("models", app.config.catalog.models_dir.clone()),
+            "cores" => ("cores", app.config.catalog.effective_cores_dir()),
+            other => {
+                return Err(CatalogError::BadRequest(format!(
+                    "invalid delete target '{other}' (expected 'models' or 'cores')"
+                )));
+            }
+        };
     let candidate = root_dir.join(&req.dir_name);
     let meta = tokio::fs::symlink_metadata(&candidate).await.map_err(|e| {
         if e.kind() == std::io::ErrorKind::NotFound {
@@ -2180,9 +2187,9 @@ pub async fn delete_local_model(
         )));
     }
 
-    let canon_root = tokio::fs::canonicalize(&root_dir)
-        .await
-        .map_err(|e| CatalogError::Internal(format!("cannot resolve {}: {e}", root_dir.display())))?;
+    let canon_root = tokio::fs::canonicalize(&root_dir).await.map_err(|e| {
+        CatalogError::Internal(format!("cannot resolve {}: {e}", root_dir.display()))
+    })?;
     let canon_target = tokio::fs::canonicalize(&candidate)
         .await
         .map_err(|e| CatalogError::Internal(format!("cannot resolve target: {e}")))?;
@@ -2257,7 +2264,9 @@ pub async fn delete_local_model(
 
     tokio::fs::remove_dir_all(&canon_target)
         .await
-        .map_err(|e| CatalogError::Internal(format!("cannot remove {}: {e}", canon_target.display())))?;
+        .map_err(|e| {
+            CatalogError::Internal(format!("cannot remove {}: {e}", canon_target.display()))
+        })?;
 
     audit_catalog(
         app,
@@ -2355,10 +2364,7 @@ pub fn classify_core_branch(branch: &str) -> Option<CoreBranchClass> {
         lower == p || lower.starts_with(&format!("{p}-")) || lower.starts_with(&format!("{p}_"))
     })?;
     let suffix = lower.strip_prefix(platform).unwrap_or("");
-    let tokens: Vec<&str> = suffix
-        .split(['-', '_'])
-        .filter(|t| !t.is_empty())
-        .collect();
+    let tokens: Vec<&str> = suffix.split(['-', '_']).filter(|t| !t.is_empty()).collect();
     let mut tp_size = None;
     let mut archive = false;
     for tok in &tokens {
@@ -2420,10 +2426,7 @@ fn evaluate_branch_compat(
         if !same_plat {
             return (
                 false,
-                Some(format!(
-                    "built for {} (cluster is {cp})",
-                    class.platform
-                )),
+                Some(format!("built for {} (cluster is {cp})", class.platform)),
             );
         }
     }
@@ -2445,7 +2448,13 @@ fn core_dir_name(repo: &str, revision: &str) -> String {
     let base = default_dir_name(repo);
     let rev_safe: String = revision
         .chars()
-        .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.' { c } else { '-' })
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.' {
+                c
+            } else {
+                '-'
+            }
+        })
         .collect();
     format!("{base}-{rev_safe}")
 }
@@ -2505,8 +2514,8 @@ async fn fetch_core_repo_entry(
     let (meta_res, refs_res) = tokio::join!(curl_text(&meta_url), curl_text(&refs_url));
     let meta: Value = serde_json::from_str(&meta_res?)
         .map_err(|e| format!("invalid HF model metadata for {repo}: {e}"))?;
-    let refs: Value = serde_json::from_str(&refs_res?)
-        .map_err(|e| format!("invalid HF refs for {repo}: {e}"))?;
+    let refs: Value =
+        serde_json::from_str(&refs_res?).map_err(|e| format!("invalid HF refs for {repo}: {e}"))?;
 
     let tags: Vec<String> = meta["tags"]
         .as_array()
@@ -2727,7 +2736,12 @@ fn parse_flags_from_command(text: &str, flags: &mut RecommendedRunFlags) {
             None => (tok, None),
         };
         let next_val = |idx: usize| -> Option<&str> {
-            inline_val.or_else(|| tokens.get(idx + 1).copied().filter(|s| !s.starts_with("--")))
+            inline_val.or_else(|| {
+                tokens
+                    .get(idx + 1)
+                    .copied()
+                    .filter(|s| !s.starts_with("--"))
+            })
         };
         match flag {
             "--embedding-table-storage" => {
@@ -2865,7 +2879,12 @@ pub async fn inspect_hf_core_repo(app: &App, raw_url: &str) -> Result<Value, Cat
     let recommended_variant = requested_rev
         .as_deref()
         .and_then(|r| entry.variants.iter().find(|v| v.revision == r))
-        .or_else(|| entry.variants.iter().find(|v| v.matches_cluster && !v.archive))
+        .or_else(|| {
+            entry
+                .variants
+                .iter()
+                .find(|v| v.matches_cluster && !v.archive)
+        })
         .or_else(|| entry.variants.first());
 
     // Fetch README from the recommended hardware branch first, then fallback to `main`.
@@ -3051,7 +3070,11 @@ fn parse_publisher_json(raw: &str, branch: &str) -> Option<Value> {
     }))
 }
 
-fn trust_toml_mentions(trust_raw: &str, namespace: Option<&str>, fingerprint: Option<&str>) -> bool {
+fn trust_toml_mentions(
+    trust_raw: &str,
+    namespace: Option<&str>,
+    fingerprint: Option<&str>,
+) -> bool {
     if let Some(fp) = fingerprint {
         let clean = fp.strip_prefix("sha256:").unwrap_or(fp);
         if !clean.is_empty() && trust_raw.contains(clean) {
@@ -3072,7 +3095,9 @@ fn trust_toml_mentions(trust_raw: &str, namespace: Option<&str>, fingerprint: Op
 pub async fn inspect_core_trust(raw_core: &str) -> Result<Value, CatalogError> {
     let trimmed = raw_core.trim();
     if trimmed.is_empty() {
-        return Err(CatalogError::BadRequest("core query param is required".into()));
+        return Err(CatalogError::BadRequest(
+            "core query param is required".into(),
+        ));
     }
     // Strip optional `<node>:` prefix if present.
     let path_str = trimmed
@@ -3096,18 +3121,14 @@ pub async fn inspect_core_trust(raw_core: &str) -> Result<Value, CatalogError> {
         None
     };
 
-    let trust_path = std::env::var_os("HOME")
-        .map(|h| PathBuf::from(h).join(".config/flare/trust.toml"));
+    let trust_path =
+        std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config/flare/trust.toml"));
     let trust_raw = match &trust_path {
         Some(p) => tokio::fs::read_to_string(p).await.unwrap_or_default(),
         None => String::new(),
     };
-    let namespace = profile
-        .as_ref()
-        .and_then(|p| p["namespace"].as_str());
-    let fingerprint = profile
-        .as_ref()
-        .and_then(|p| p["fingerprint"].as_str());
+    let namespace = profile.as_ref().and_then(|p| p["namespace"].as_str());
+    let fingerprint = profile.as_ref().and_then(|p| p["fingerprint"].as_str());
     let trusted = if profile.is_some() {
         trust_toml_mentions(&trust_raw, namespace, fingerprint)
     } else {
@@ -3236,9 +3257,9 @@ async fn relocate_local_core_with_bins(
                 )));
             }
             if req.delete_source {
-                tokio::fs::remove_dir_all(&src)
-                    .await
-                    .map_err(|e| CatalogError::Internal(format!("copied ok but failed removing source: {e}")))?;
+                tokio::fs::remove_dir_all(&src).await.map_err(|e| {
+                    CatalogError::Internal(format!("copied ok but failed removing source: {e}"))
+                })?;
             }
             audit_catalog(
                 app,
@@ -3266,7 +3287,9 @@ async fn relocate_local_core_with_bins(
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .ok_or_else(|| {
-                    CatalogError::BadRequest("target_node is required when destination='node'".into())
+                    CatalogError::BadRequest(
+                        "target_node is required when destination='node'".into(),
+                    )
                 })?;
             if !target_node
                 .bytes()
@@ -3297,8 +3320,7 @@ async fn relocate_local_core_with_bins(
             })
             .await
             .unwrap_or_default();
-            let candidates =
-                crate::ssh::candidate_targets(target_node, &app.config.ssh, &addrs);
+            let candidates = crate::ssh::candidate_targets(target_node, &app.config.ssh, &addrs);
             if candidates.is_empty() {
                 return Err(CatalogError::BadRequest(format!(
                     "no SSH target candidates resolved for '{target_node}'"
@@ -3358,7 +3380,9 @@ async fn relocate_local_core_with_bins(
                 .kill_on_drop(true)
                 .status()
                 .await
-                .map_err(|e| CatalogError::Internal(format!("rsync failed (is rsync installed?): {e}")))?;
+                .map_err(|e| {
+                    CatalogError::Internal(format!("rsync failed (is rsync installed?): {e}"))
+                })?;
             if !copy_status.success() {
                 return Err(CatalogError::Internal(format!(
                     "rsync to '{}' failed with exit {:?}",
@@ -3367,9 +3391,11 @@ async fn relocate_local_core_with_bins(
                 )));
             }
             if req.delete_source {
-                tokio::fs::remove_dir_all(&src)
-                    .await
-                    .map_err(|e| CatalogError::Internal(format!("transferred ok but failed removing source: {e}")))?;
+                tokio::fs::remove_dir_all(&src).await.map_err(|e| {
+                    CatalogError::Internal(format!(
+                        "transferred ok but failed removing source: {e}"
+                    ))
+                })?;
             }
             let new_core_ref = format!("{target_node}:{}/{}", remote_parent, req.dir_name);
             audit_catalog(
@@ -3469,8 +3495,8 @@ async fn discover_org_flare_repos(org: &str) -> Result<Vec<String>, String> {
         "https://huggingface.co/api/models?author={org}&limit=50&sort=lastModified&direction=-1"
     );
     let text = curl_text(&url).await?;
-    let val: Value =
-        serde_json::from_str(&text).map_err(|e| format!("invalid HF org response for {org}: {e}"))?;
+    let val: Value = serde_json::from_str(&text)
+        .map_err(|e| format!("invalid HF org response for {org}: {e}"))?;
     let list = val
         .as_array()
         .ok_or_else(|| format!("unexpected HF org response for {org}"))?;
@@ -3725,7 +3751,8 @@ fn annotate_cached_nodes(
                             && cname.contains(&variant.target_commit.to_ascii_lowercase()));
                     let file_matches = c.files.iter().any(|f| {
                         let fname = f.name.to_ascii_lowercase();
-                        (fname.contains(&short_lower) || (!stem_lower.is_empty() && fname.contains(&stem_lower)))
+                        (fname.contains(&short_lower)
+                            || (!stem_lower.is_empty() && fname.contains(&stem_lower)))
                             && (fname.contains(&rev_lower)
                                 || variant
                                     .tp_size
@@ -3868,7 +3895,12 @@ pub async fn get_storage_inventory(app: &App) -> Value {
         )
     })
     .await
-    .unwrap_or_else(|_| (((None, None), None, Vec::new()), ((None, None), None, Vec::new())));
+    .unwrap_or_else(|_| {
+        (
+            ((None, None), None, Vec::new()),
+            ((None, None), None, Vec::new()),
+        )
+    });
 
     let ((cold_total, cold_free), cold_net, cold_items) = cold_scan;
     let ((local_total, local_free), local_net, local_core_items) = hot_local_scan;
@@ -4079,10 +4111,7 @@ RECIPE = Recipe(
 
         let diffed = diff_sources(vec![
             ("main".into(), vec![qwen[0].clone(), ds[0].clone()]),
-            (
-                "jmni".into(),
-                vec![ds[0].clone(), fork_override, fork_new],
-            ),
+            ("jmni".into(), vec![ds[0].clone(), fork_override, fork_new]),
         ]);
         assert_eq!(diffed.len(), 4);
         assert_eq!(diffed[0].source_kind, "main");
@@ -4116,7 +4145,9 @@ RECIPE = Recipe(
             Some(("JMNI-Labs/Qwen3.8-Flash-Next-CSF-QAD-FLARE".into(), None))
         );
         assert_eq!(
-            parse_hf_link("https://huggingface.co/local-inference-lab/DeepSeek-V4.1-Flash-1017-FLARE/tree/gb10"),
+            parse_hf_link(
+                "https://huggingface.co/local-inference-lab/DeepSeek-V4.1-Flash-1017-FLARE/tree/gb10"
+            ),
             Some((
                 "local-inference-lab/DeepSeek-V4.1-Flash-1017-FLARE".into(),
                 Some("gb10".into())
@@ -4142,7 +4173,10 @@ RECIPE = Recipe(
         assert_eq!(gb10_tp2.platform, "gb10");
         assert_eq!(gb10_tp2.tp_size, Some(2));
         assert!(!gb10_tp2.archive);
-        assert_eq!(evaluate_branch_compat(&gb10_tp2, Some("gb10"), 2), (true, None));
+        assert_eq!(
+            evaluate_branch_compat(&gb10_tp2, Some("gb10"), 2),
+            (true, None)
+        );
         assert!(!evaluate_branch_compat(&gb10_tp2, Some("gb10"), 1).0);
 
         let gb202 = classify_core_branch("gb202-preview").unwrap();
@@ -4210,13 +4244,19 @@ flare run JMNI-Labs/Qwen3.8-Flash-Next-CSF-QAD-FLARE@gb10-tp2 \
         };
         let spark_mem = extract_per_node_mem_bytes(&store.live()).unwrap();
         assert!(spark_mem >= 100 * 1024 * 1024 * 1024);
-        assert_eq!(infer_recommended_tp(Some(&big_gb10), &[], Some(spark_mem), 4), 4);
+        assert_eq!(
+            infer_recommended_tp(Some(&big_gb10), &[], Some(spark_mem), 4),
+            4
+        );
         let small_gb10 = CoreBranchVariant {
             total_bytes: Some(40 * 1024 * 1024 * 1024),
             has_engram: Some(false),
             ..big_gb10
         };
-        assert_eq!(infer_recommended_tp(Some(&small_gb10), &[], Some(spark_mem), 4), 1);
+        assert_eq!(
+            infer_recommended_tp(Some(&small_gb10), &[], Some(spark_mem), 4),
+            1
+        );
     }
 
     #[tokio::test]
@@ -4384,7 +4424,11 @@ flare run JMNI-Labs/Qwen3.8-Flash-Next-CSF-QAD-FLARE@gb10-tp2 \
 
         let ssh_calls = fs::read_to_string(&ssh_log).unwrap();
         let ssh_lines: Vec<&str> = ssh_calls.lines().collect();
-        assert_eq!(ssh_lines.len(), 2, "expected fallback from bad-alias to spark-1: {ssh_calls}");
+        assert_eq!(
+            ssh_lines.len(),
+            2,
+            "expected fallback from bad-alias to spark-1: {ssh_calls}"
+        );
         assert!(ssh_lines[0].contains("bad-alias"));
         assert!(ssh_lines[1].contains("spark-1"));
         assert!(ssh_lines[1].contains("BatchMode=yes"));

@@ -179,8 +179,12 @@ pub async fn probe_once(config: &ComfyConfig) -> ComfyState {
         running,
         pending,
         busy: running + pending > 0,
-        ram_total: system.and_then(|s| s.get("ram_total")).and_then(Value::as_u64),
-        ram_free: system.and_then(|s| s.get("ram_free")).and_then(Value::as_u64),
+        ram_total: system
+            .and_then(|s| s.get("ram_total"))
+            .and_then(Value::as_u64),
+        ram_free: system
+            .and_then(|s| s.get("ram_free"))
+            .and_then(Value::as_u64),
         vram_total: device
             .and_then(|d| d.get("vram_total"))
             .and_then(Value::as_u64),

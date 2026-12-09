@@ -30,8 +30,8 @@ use ring::signature::{ED25519, Ed25519KeyPair, KeyPair, UnparsedPublicKey};
 use serde::Deserialize;
 
 use crate::flare::{
-    CoreEntry, Cores, CoresNode, FlareError, Gpu, Ls, LsNode, Run, Sample, SampleGroup,
-    SampleNode, Saved, Status, StatusNode,
+    CoreEntry, Cores, CoresNode, FlareError, Gpu, Ls, LsNode, Run, Sample, SampleGroup, SampleNode,
+    Saved, Status, StatusNode,
 };
 use crate::metrics::Store;
 
@@ -946,12 +946,15 @@ fn hex_lower(bytes: &[u8]) -> String {
 
 fn unhex32(text: &str) -> Result<[u8; 32], String> {
     if text.len() != 64 || !text.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return Err(format!("expected 64 ASCII hex chars, got len {}", text.len()));
+        return Err(format!(
+            "expected 64 ASCII hex chars, got len {}",
+            text.len()
+        ));
     }
     let mut out = [0u8; 32];
     for i in 0..32 {
-        out[i] = u8::from_str_radix(&text[i * 2..i * 2 + 2], 16)
-            .map_err(|e| format!("bad hex: {e}"))?;
+        out[i] =
+            u8::from_str_radix(&text[i * 2..i * 2 + 2], 16).map_err(|e| format!("bad hex: {e}"))?;
     }
     Ok(out)
 }
@@ -1058,10 +1061,7 @@ mod tests {
                     download_progress: true,
                     roce_hairpin: true,
                 };
-                let _ = sess.write_frame(
-                    FRAME_HELLO,
-                    &serde_json::to_vec(&agent_hello).unwrap(),
-                );
+                let _ = sess.write_frame(FRAME_HELLO, &serde_json::to_vec(&agent_hello).unwrap());
                 while let Ok((tag, _)) = sess.read_frame() {
                     let reply = match tag {
                         FRAME_STATUS => serde_json::json!({
@@ -1170,7 +1170,10 @@ mod tests {
         assert_eq!(ls.saved[0].state, "running");
         assert_eq!(ls.saved[0].model.as_deref(), Some("GLM-5.3-Flash"));
         assert_eq!(ls.saved[0].url.as_deref(), Some("http://spark-0:7777"));
-        assert_eq!(ls.nodes[0].groups[0].model.as_deref(), Some("GLM-5.3-Flash"));
+        assert_eq!(
+            ls.nodes[0].groups[0].model.as_deref(),
+            Some("GLM-5.3-Flash")
+        );
 
         let status = wire.status().await.unwrap();
         assert_eq!(status.nodes[0].free_bytes, Some(1_395_673_260_032));
@@ -1266,7 +1269,10 @@ mod tests {
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
-        assert!(store.alive(), "expected Orbit wire fallback stream to deliver samples");
+        assert!(
+            store.alive(),
+            "expected Orbit wire fallback stream to deliver samples"
+        );
         assert_eq!(store.live()["cluster"], "sparks");
         sup.abort();
         let _ = fs::remove_dir_all(&dir);
@@ -1302,14 +1308,9 @@ mod tests {
                 let _ = s.write_all(b"not-an-orbit-handshake");
             }
         });
-        let err = OrbitSession::connect(
-            &addr.to_string(),
-            &[0x55u8; 32],
-            &[0x66u8; 32],
-            7,
-        )
-        .err()
-        .expect("rogue handshake must fail cleanly");
+        let err = OrbitSession::connect(&addr.to_string(), &[0x55u8; 32], &[0x66u8; 32], 7)
+            .err()
+            .expect("rogue handshake must fail cleanly");
         assert!(!err.is_empty());
     }
 }

@@ -176,7 +176,9 @@ pub fn validate_service_config(
     if let Some(path) = cfg.health_path.as_deref()
         && !is_valid_health_path(path)
     {
-        return Err(format!("invalid health_path '{path}' (must start with '/')"));
+        return Err(format!(
+            "invalid health_path '{path}' (must start with '/')"
+        ));
     }
     match cfg.driver {
         ServiceDriver::Docker => {
@@ -335,7 +337,8 @@ impl ServiceRegistry {
         let mut dynamic_entries = BTreeMap::new();
         let dynamic_stamp = dynamic_file_stamp(&state_dir);
         for svc in load_dynamic_file(&state_dir) {
-            if !static_entries.contains_key(&svc.id) && validate_service_config(&svc, true).is_ok() {
+            if !static_entries.contains_key(&svc.id) && validate_service_config(&svc, true).is_ok()
+            {
                 dynamic_entries.insert(svc.id.clone(), svc);
             }
         }
@@ -590,11 +593,7 @@ fn decode_chunked(mut data: &[u8]) -> Option<Vec<u8>> {
     Some(out)
 }
 
-async fn http_get_raw(
-    host: &str,
-    port: u16,
-    path: &str,
-) -> Result<(u16, String, u64), String> {
+async fn http_get_raw(host: &str, port: u16, path: &str) -> Result<(u16, String, u64), String> {
     let started = Instant::now();
     tokio::time::timeout(PROBE_TIMEOUT, async {
         let host_hdr = crate::prom::format_host_header(host, port);

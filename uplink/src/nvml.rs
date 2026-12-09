@@ -23,8 +23,7 @@ type FnGetUint = unsafe extern "C" fn(*mut c_void, *mut c_uint) -> c_int;
 type FnGetClock = unsafe extern "C" fn(*mut c_void, c_uint, *mut c_uint) -> c_int;
 type FnGetPcie = unsafe extern "C" fn(*mut c_void, c_uint, *mut c_uint) -> c_int;
 type FnGetThrottle = unsafe extern "C" fn(*mut c_void, *mut c_ulonglong) -> c_int;
-type FnGetProcsV3 =
-    unsafe extern "C" fn(*mut c_void, *mut c_uint, *mut NvmlProcessInfoV2) -> c_int;
+type FnGetProcsV3 = unsafe extern "C" fn(*mut c_void, *mut c_uint, *mut NvmlProcessInfoV2) -> c_int;
 
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
@@ -48,7 +47,8 @@ const GPU_IDLE_BIT: u64 = 0x0000_0001;
 const SW_POWER_CAP_BIT: u64 = 0x0000_0004;
 
 pub fn decode_throttle_bits(bits: u64, pstate: Option<&str>) -> Vec<String> {
-    let is_idle = (bits & GPU_IDLE_BIT) != 0 || pstate.is_some_and(|p| p.eq_ignore_ascii_case("P8"));
+    let is_idle =
+        (bits & GPU_IDLE_BIT) != 0 || pstate.is_some_and(|p| p.eq_ignore_ascii_case("P8"));
     let mut out = Vec::new();
     for &(mask, label) in THROTTLE_BITS {
         if (bits & mask) == 0 {
@@ -553,9 +553,7 @@ pub fn short_gpu_name(raw: &str, index: u32) -> String {
             {
                 return format!("A{d}K");
             }
-            if next.len() == 4
-                && next.ends_with("000")
-                && next.chars().all(|c| c.is_ascii_digit())
+            if next.len() == 4 && next.ends_with("000") && next.chars().all(|c| c.is_ascii_digit())
             {
                 return format!("RTX{}K", &next[..1]);
             }
@@ -617,7 +615,14 @@ mod tests {
             resolve_proc_name(
                 "/opt/venv/bin/python",
                 Some("python3.13"),
-                &["/opt/venv/bin/python", "-u", "-m", "ignition.worker", "--rank", "2"]
+                &[
+                    "/opt/venv/bin/python",
+                    "-u",
+                    "-m",
+                    "ignition.worker",
+                    "--rank",
+                    "2"
+                ]
             ),
             "ignition"
         );
@@ -625,7 +630,12 @@ mod tests {
             resolve_proc_name(
                 "/opt/venv/bin/python",
                 Some("pt_main_thread"),
-                &["/opt/venv/bin/python", "/srv/ComfyUI/main.py", "--port", "7676"]
+                &[
+                    "/opt/venv/bin/python",
+                    "/srv/ComfyUI/main.py",
+                    "--port",
+                    "7676"
+                ]
             ),
             "ComfyUI"
         );
@@ -633,7 +643,11 @@ mod tests {
             resolve_proc_name(
                 "/opt/venv/bin/python",
                 Some("python"),
-                &["/opt/venv/bin/python", "-m", "vllm.entrypoints.openai.api_server"]
+                &[
+                    "/opt/venv/bin/python",
+                    "-m",
+                    "vllm.entrypoints.openai.api_server"
+                ]
             ),
             "vllm"
         );

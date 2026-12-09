@@ -231,7 +231,10 @@ pub fn matches_filters(entry: &Value, category: Option<&str>, event: Option<&str
             .or_else(|| entry.get("action"))
             .and_then(Value::as_str)
             .unwrap_or("");
-        if !ev.to_ascii_lowercase().contains(&wanted.to_ascii_lowercase()) {
+        if !ev
+            .to_ascii_lowercase()
+            .contains(&wanted.to_ascii_lowercase())
+        {
             return false;
         }
     }
@@ -257,18 +260,39 @@ mod tests {
         let path = dir.join("audit.jsonl");
 
         // Write generation 1 and rotate to `.1`.
-        std::fs::write(&path, format!("{}\n", json!({"at": 1, "event": "requested", "kind": "start"}))).unwrap();
+        std::fs::write(
+            &path,
+            format!(
+                "{}\n",
+                json!({"at": 1, "event": "requested", "kind": "start"})
+            ),
+        )
+        .unwrap();
         rotate_generations_sync(&path, 10, 2, 0);
         assert!(dir.join("audit.jsonl.1").is_file());
 
         // Write generation 2 and rotate (`.1` -> `.2`, current -> `.1`).
-        std::fs::write(&path, format!("{}\n", json!({"at": 2, "event": "finished", "kind": "start"}))).unwrap();
+        std::fs::write(
+            &path,
+            format!(
+                "{}\n",
+                json!({"at": 2, "event": "finished", "kind": "start"})
+            ),
+        )
+        .unwrap();
         rotate_generations_sync(&path, 10, 2, 0);
         assert!(dir.join("audit.jsonl.2").is_file());
         assert!(dir.join("audit.jsonl.1").is_file());
 
         // Write active generation 3.
-        std::fs::write(&path, format!("{}\n", json!({"at": 3, "event": "removed", "kind": "remove"}))).unwrap();
+        std::fs::write(
+            &path,
+            format!(
+                "{}\n",
+                json!({"at": 3, "event": "removed", "kind": "remove"})
+            ),
+        )
+        .unwrap();
 
         // `read_entries` seamlessly reads `.2`, `.1`, and active file newest-first!
         let (entries, total, truncated) =

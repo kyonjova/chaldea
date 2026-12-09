@@ -1226,8 +1226,8 @@ connect_timeout_seconds = 5
 
         // 1. Creates 0700 parent dir and 0600 file, then deletes file on Drop.
         let created_path = {
-            let guard = write_private_curl_config_in(&dir, "curl", "header = \"X-Test: 1\"\n")
-                .unwrap();
+            let guard =
+                write_private_curl_config_in(&dir, "curl", "header = \"X-Test: 1\"\n").unwrap();
             let dir_mode = fs::metadata(&dir).unwrap().permissions().mode() & 0o777;
             let file_mode = fs::metadata(&guard.0).unwrap().permissions().mode() & 0o777;
             assert_eq!(dir_mode, 0o700);

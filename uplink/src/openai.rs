@@ -278,7 +278,12 @@ fn constant_time_key_matches(presented: &str, valid_keys: &[String]) -> bool {
     matched
 }
 
-fn openai_error(status: StatusCode, err_type: &str, code: &str, message: impl Into<String>) -> Response {
+fn openai_error(
+    status: StatusCode,
+    err_type: &str,
+    code: &str,
+    message: impl Into<String>,
+) -> Response {
     let body = json!({
         "error": {
             "message": message.into(),
@@ -287,19 +292,10 @@ fn openai_error(status: StatusCode, err_type: &str, code: &str, message: impl In
         }
     })
     .to_string();
-    (
-        status,
-        [(header::CONTENT_TYPE, "application/json")],
-        body,
-    )
-        .into_response()
+    (status, [(header::CONTENT_TYPE, "application/json")], body).into_response()
 }
 
-async fn authorize_openai(
-    State(app): State<Arc<App>>,
-    request: Request,
-    next: Next,
-) -> Response {
+async fn authorize_openai(State(app): State<Arc<App>>, request: Request, next: Next) -> Response {
     let cfg = &app.config.openai;
     if !cfg.require_auth {
         return next.run(request).await;
@@ -343,10 +339,8 @@ async fn authorize_openai(
         "invalid_api_key",
         "Invalid or missing API key for Chaldea OpenAI router",
     );
-    resp.headers_mut().insert(
-        header::WWW_AUTHENTICATE,
-        HeaderValue::from_static("Bearer"),
-    );
+    resp.headers_mut()
+        .insert(header::WWW_AUTHENTICATE, HeaderValue::from_static("Bearer"));
     resp
 }
 
@@ -413,15 +407,9 @@ async fn retrieve_model(
     AxumPath(model_id): AxumPath<String>,
 ) -> Response {
     let targets = collect_targets(&app);
-    let mut matches: Vec<&RouteTarget> = targets
-        .iter()
-        .filter(|t| t.model == model_id)
-        .collect();
+    let mut matches: Vec<&RouteTarget> = targets.iter().filter(|t| t.model == model_id).collect();
     if matches.is_empty() {
-        matches = targets
-            .iter()
-            .filter(|t| t.group == model_id)
-            .collect();
+        matches = targets.iter().filter(|t| t.group == model_id).collect();
     }
     if matches.is_empty() {
         return openai_error(
@@ -567,12 +555,7 @@ async fn proxy_v1_post(
             } else {
                 "invalid_body"
             };
-            return openai_error(
-                rej.status(),
-                "invalid_request_error",
-                code,
-                rej.body_text(),
-            );
+            return openai_error(rej.status(), "invalid_request_error", code, rej.body_text());
         }
     };
 
@@ -630,7 +613,8 @@ async fn proxy_v1_post(
         );
     }
 
-    let connect_timeout = Duration::from_secs(app.config.openai.connect_timeout_seconds.clamp(1, 60));
+    let connect_timeout =
+        Duration::from_secs(app.config.openai.connect_timeout_seconds.clamp(1, 60));
     let mut connected: Option<(&RouteTarget, TcpStream, String, u16, String, InflightGuard)> = None;
     let mut last_connect_err: Option<(StatusCode, &'static str, String)> = None;
 
@@ -1082,7 +1066,10 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/v1/embeddings", post(proxy_v1_post))
         .route("/v1/responses", post(proxy_v1_post))
         .route("/v1/{*path}", post(proxy_v1_post))
-        .route_layer(middleware::from_fn_with_state(app.clone(), authorize_openai));
+        .route_layer(middleware::from_fn_with_state(
+            app.clone(),
+            authorize_openai,
+        ));
 
     Router::new()
         .route("/health", get(health))
@@ -1111,7 +1098,8 @@ mod tests {
     use tower::ServiceExt;
 
     fn make_test_app(name: &str, openai_cfg: OpenAiRouterConfig) -> (Arc<App>, std::path::PathBuf) {
-        let dir = std::env::temp_dir().join(format!("chaldea-openai-{name}-{}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("chaldea-openai-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let mut keys = Keys::open(&dir).unwrap();
@@ -1129,7 +1117,13 @@ mod tests {
         (app, dir)
     }
 
-    fn make_sample_group(group: &str, launch: &str, model: &str, active: u64, pending: u64) -> SampleGroup {
+    fn make_sample_group(
+        group: &str,
+        launch: &str,
+        model: &str,
+        active: u64,
+        pending: u64,
+    ) -> SampleGroup {
         SampleGroup {
             id: launch.into(),
             name: group.into(),
@@ -1234,7 +1228,12 @@ mod tests {
         // 1. /health is open.
         let resp = router
             .clone()
-            .oneshot(Request::builder().uri("/health").body(Body::empty()).unwrap())
+            .oneshot(
+                Request::builder()
+                    .uri("/health")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
             .await
             .unwrap();
         assert_eq!(resp.status(), StatusCode::OK);
@@ -1620,7 +1619,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn fails_over_on_connect_refused_balances_local_inflight_retrieves_model_and_formats_413() {
+    async fn fails_over_on_connect_refused_balances_local_inflight_retrieves_model_and_formats_413()
+    {
         // Reserve a port and immediately drop the listener so TCP connect fails with ECONNREFUSED.
         let dead_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let dead_addr = dead_listener.local_addr().unwrap();

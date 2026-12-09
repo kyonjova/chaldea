@@ -297,7 +297,10 @@ pub fn parse_prometheus(text: &str) -> (HashMap<String, f64>, LabeledSeries) {
                 continue;
             }
             let lbl_raw = &line[brace_start + 1..brace_end];
-            let val_part = line[brace_end + 1..].split_whitespace().next().unwrap_or("");
+            let val_part = line[brace_end + 1..]
+                .split_whitespace()
+                .next()
+                .unwrap_or("");
             (name, Some(parse_prom_labels(lbl_raw)), val_part)
         } else {
             let mut it = line.split_whitespace();
@@ -433,7 +436,8 @@ fn extract_engram(
     let prefetch_rows = cur("flare_engram_prefetch_rows_loaded_total") as u64;
     let prefetch_errors = cur("flare_engram_prefetch_errors_total") as u64;
 
-    let is_disk = capacity_rows > 0 || cache_bytes > 0 || resident_scale_bytes > 0 || disk_reads > 0;
+    let is_disk =
+        capacity_rows > 0 || cache_bytes > 0 || resident_scale_bytes > 0 || disk_reads > 0;
     let storage = if is_disk { "disk" } else { "ram" }.to_owned();
 
     let per_gather_ms = |ns_key: &str| -> Option<f64> {
@@ -513,7 +517,8 @@ fn extract_kv_codec(lb: &LabeledSeries) -> Option<KvCodecDetail> {
         "flare_kv_codec_failed_windows_total",
         &[("placement", &placement)],
     ) as u64;
-    let verification_failures = sum_labeled(lb, "flare_kv_codec_verification_failures_total", &[]) as u64;
+    let verification_failures =
+        sum_labeled(lb, "flare_kv_codec_verification_failures_total", &[]) as u64;
     let compression_ratio = (stored_bytes > 0 && original_bytes > 0)
         .then_some(original_bytes as f64 / stored_bytes as f64);
     Some(KvCodecDetail {
@@ -781,10 +786,7 @@ pub async fn supervise(
 
         // Drop cached URLs for groups whose launch ID changed so re-placed groups re-resolve.
         for (name, launch) in &serving {
-            if known_launches
-                .get(name)
-                .is_some_and(|prev| prev != launch)
-            {
+            if known_launches.get(name).is_some_and(|prev| prev != launch) {
                 urls.remove(name);
             }
             known_launches.insert(name.clone(), launch.clone());
@@ -796,11 +798,9 @@ pub async fn supervise(
             urls.entry(name).or_insert(url);
         }
 
-        let need_url = override_url.is_none()
-            && serving.iter().any(|(name, _)| !urls.contains_key(name));
-        if need_url
-            && last_ls.is_none_or(|t| t.elapsed() >= Duration::from_secs(10))
-        {
+        let need_url =
+            override_url.is_none() && serving.iter().any(|(name, _)| !urls.contains_key(name));
+        if need_url && last_ls.is_none_or(|t| t.elapsed() >= Duration::from_secs(10)) {
             last_ls = Some(Instant::now());
             if let Ok(ls) = flare.ls().await {
                 for saved in ls.saved {

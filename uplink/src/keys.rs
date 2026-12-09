@@ -154,11 +154,9 @@ impl Keys {
         let mut nonce = [0u8; 8];
         getrandom::fill(&mut nonce)
             .map_err(|error| format!("cannot read random bytes: {error}"))?;
-        let temporary = self.path.with_extension(format!(
-            "toml.{}.{}.tmp",
-            std::process::id(),
-            hex(&nonce)
-        ));
+        let temporary =
+            self.path
+                .with_extension(format!("toml.{}.{}.tmp", std::process::id(), hex(&nonce)));
         let mut file = fs::OpenOptions::new()
             .write(true)
             .create_new(true)
@@ -365,7 +363,10 @@ mod tests {
             .permissions()
             .mode();
         assert_eq!(mode & 0o777, 0o600);
-        assert_eq!(Keys::open(&dir).unwrap().verify(&k1), Some(LOCAL_TOP_KEY_NAME));
+        assert_eq!(
+            Keys::open(&dir).unwrap().verify(&k1),
+            Some(LOCAL_TOP_KEY_NAME)
+        );
 
         // Second call returns the same key without rotating.
         assert_eq!(ensure_local_top_key(&dir).unwrap(), k1);
@@ -374,7 +375,10 @@ mod tests {
         fs::write(local_top_key_path(&dir), "chu_stale_value\n").unwrap();
         let k2 = ensure_local_top_key(&dir).unwrap();
         assert_ne!(k2, k1);
-        assert_eq!(Keys::open(&dir).unwrap().verify(&k2), Some(LOCAL_TOP_KEY_NAME));
+        assert_eq!(
+            Keys::open(&dir).unwrap().verify(&k2),
+            Some(LOCAL_TOP_KEY_NAME)
+        );
         assert_eq!(Keys::open(&dir).unwrap().verify(&k1), None);
 
         let _ = fs::remove_dir_all(&dir);

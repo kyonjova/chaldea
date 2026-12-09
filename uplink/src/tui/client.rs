@@ -10,7 +10,9 @@ use std::time::Duration;
 
 use rustls_pki_types::ServerName;
 use serde_json::Value;
-use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader, ReadBuf};
+use tokio::io::{
+    AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader, ReadBuf,
+};
 use tokio::net::TcpStream;
 use tokio::sync::mpsc;
 use tokio_rustls::client::TlsStream as ClientTlsStream;
@@ -242,17 +244,21 @@ impl UplinkClient {
 
     /// Subscribe to `/api/metrics/stream`, forwarding `sample` events until disconnected.
     pub async fn stream_metrics(&self, tx: &mpsc::Sender<ClientEvent>) -> Result<(), String> {
-        self.stream_sse("/api/metrics/stream", METRICS_SSE_IDLE_TIMEOUT, |event, data| {
-            let tx = tx.clone();
-            async move {
-                if event == "sample"
-                    && let Ok(val) = serde_json::from_str::<Value>(&data)
-                {
-                    let _ = tx.try_send(ClientEvent::Live(val));
+        self.stream_sse(
+            "/api/metrics/stream",
+            METRICS_SSE_IDLE_TIMEOUT,
+            |event, data| {
+                let tx = tx.clone();
+                async move {
+                    if event == "sample"
+                        && let Ok(val) = serde_json::from_str::<Value>(&data)
+                    {
+                        let _ = tx.try_send(ClientEvent::Live(val));
+                    }
+                    true
                 }
-                true
-            }
-        })
+            },
+        )
         .await
     }
 

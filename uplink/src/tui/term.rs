@@ -8,8 +8,8 @@
 
 use std::io::{self, Write};
 use std::mem::MaybeUninit;
-use std::sync::{Mutex, Once};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, Once};
 
 static RESIZED: AtomicBool = AtomicBool::new(false);
 static SAVED_TERMIOS: Mutex<Option<libc::termios>> = Mutex::new(None);

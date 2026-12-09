@@ -420,9 +420,7 @@ fn proc_matches_chaldea_uplink(pid: i32, expected_start: Option<u64>) -> bool {
     if expected_start.is_none()
         && let Ok(cmdline) = fs::read(format!("/proc/{pid}/cmdline"))
     {
-        let has_uplink = cmdline
-            .split(|&b| b == 0)
-            .any(|arg| arg == b"uplink");
+        let has_uplink = cmdline.split(|&b| b == 0).any(|arg| arg == b"uplink");
         if !has_uplink {
             return false;
         }
@@ -538,8 +536,14 @@ fn tls_cmd(directory: &Path, command: TlsCommand) -> Result<(), Failure> {
             println!("cert = \"{}\"", cert.cert_path.display());
             println!("key = \"{}\"", cert.key_path.display());
             println!("\nClients:");
-            println!("  chaldea top --url https://<host>:7575 --ca-cert {}", cert.ca_path.display());
-            println!("  Aurora (Node/SvelteKit): NODE_EXTRA_CA_CERTS={}", cert.ca_path.display());
+            println!(
+                "  chaldea top --url https://<host>:7575 --ca-cert {}",
+                cert.ca_path.display()
+            );
+            println!(
+                "  Aurora (Node/SvelteKit): NODE_EXTRA_CA_CERTS={}",
+                cert.ca_path.display()
+            );
         }
     }
     Ok(())
@@ -556,7 +560,9 @@ fn service_cmd(directory: &Path, state_dir: &Path, command: ServiceCommand) -> R
         ServiceCommand::List => {
             let list = registry.list_configs();
             if list.is_empty() {
-                eprintln!("no services registered; add [[service]] to uplink.toml or run `chaldea service add`");
+                eprintln!(
+                    "no services registered; add [[service]] to uplink.toml or run `chaldea service add`"
+                );
                 return Ok(());
             }
             for item in list {
@@ -606,9 +612,7 @@ fn service_cmd(directory: &Path, state_dir: &Path, command: ServiceCommand) -> R
                 "http" => config::ServiceKind::Http,
                 "comfy" => config::ServiceKind::Comfy,
                 other => {
-                    return Err(
-                        format!("invalid --kind '{other}' (expected http or comfy)").into()
-                    );
+                    return Err(format!("invalid --kind '{other}' (expected http or comfy)").into());
                 }
             };
             let cfg = config::ServiceConfig {
@@ -671,7 +675,10 @@ fn status(directory: &Path, state_dir: &Path) -> Result<ExitCode, Failure> {
     let cfg = match Config::load(directory) {
         Ok(cfg) => cfg,
         Err(err) => {
-            eprintln!("warning: cannot load {}: {err}", directory.join("uplink.toml").display());
+            eprintln!(
+                "warning: cannot load {}: {err}",
+                directory.join("uplink.toml").display()
+            );
             Config::default()
         }
     };
@@ -694,9 +701,7 @@ fn status(directory: &Path, state_dir: &Path) -> Result<ExitCode, Failure> {
                     let status_str = health["status"].as_str().unwrap_or("unknown");
                     let ver = health["version"].as_str().unwrap_or("?");
                     let raw_flare = health["flare"]["version"].as_str().unwrap_or("unknown");
-                    let flare = raw_flare
-                        .strip_prefix("flare ")
-                        .unwrap_or(raw_flare);
+                    let flare = raw_flare.strip_prefix("flare ").unwrap_or(raw_flare);
                     let stream = &health["metrics_stream"];
                     let alive = stream["alive"].as_bool().unwrap_or(false);
                     let samples = stream["samples"].as_u64().unwrap_or(0);
@@ -933,11 +938,7 @@ async fn serve(directory: PathBuf, state_dir: PathBuf, uplink: Uplink) -> Result
             flare.program.display()
         );
     }
-    let tls_acceptor = config
-        .tls
-        .as_ref()
-        .map(tls::load_acceptor)
-        .transpose()?;
+    let tls_acceptor = config.tls.as_ref().map(tls::load_acceptor).transpose()?;
     let listener = tokio::net::TcpListener::bind(&config.listen)
         .await
         .map_err(|error| format!("cannot listen on {}: {error}", config.listen))?;
@@ -1077,10 +1078,9 @@ async fn serve(directory: PathBuf, state_dir: PathBuf, uplink: Uplink) -> Result
         eprintln!("uplink: serving https://{address}/api (TLS enabled; Ctrl-C stops)");
         match tls::TlsListener::new_with_shutdown(listener, acceptor, Some(shutdown_tx.clone())) {
             Ok(tls_listener) => {
-                let server =
-                    axum::serve(tls_listener, router).with_graceful_shutdown(async move {
-                        let _ = graceful_rx.wait_for(|&stopped| stopped).await;
-                    });
+                let server = axum::serve(tls_listener, router).with_graceful_shutdown(async move {
+                    let _ = graceful_rx.wait_for(|&stopped| stopped).await;
+                });
                 tokio::select! {
                     result = server => result.map_err(Into::into),
                     _ = async {
@@ -1545,13 +1545,31 @@ mod tests {
         ));
 
         let cli = Cli::try_parse_from(["chaldea", "doctor", "--json"]).unwrap();
-        assert!(matches!(cli.command, Command::Doctor { json: true, fix: false }));
+        assert!(matches!(
+            cli.command,
+            Command::Doctor {
+                json: true,
+                fix: false
+            }
+        ));
 
         let cli = Cli::try_parse_from(["chaldea", "doctor", "--fix"]).unwrap();
-        assert!(matches!(cli.command, Command::Doctor { json: false, fix: true }));
+        assert!(matches!(
+            cli.command,
+            Command::Doctor {
+                json: false,
+                fix: true
+            }
+        ));
 
         let cli = Cli::try_parse_from(["chaldea", "doctor", "--sync-helpers"]).unwrap();
-        assert!(matches!(cli.command, Command::Doctor { json: false, fix: true }));
+        assert!(matches!(
+            cli.command,
+            Command::Doctor {
+                json: false,
+                fix: true
+            }
+        ));
 
         let cli = Cli::try_parse_from(["chaldea", "config"]).unwrap();
         assert!(matches!(cli.command, Command::Config { command: None }));
@@ -1579,8 +1597,7 @@ mod tests {
             } if key == "notify.ntfy_url" && value == "https://ntfy.sh/demo"
         ));
 
-        let cli =
-            Cli::try_parse_from(["chaldea", "uninstall", "--purge-config", "--yes"]).unwrap();
+        let cli = Cli::try_parse_from(["chaldea", "uninstall", "--purge-config", "--yes"]).unwrap();
         assert!(matches!(
             cli.command,
             Command::Uninstall {
@@ -1617,9 +1634,13 @@ mod tests {
 
     #[test]
     fn pid_file_parses_starttime_and_rejects_mismatched_start_time() {
-        let fake_stat = "1234 (chaldea (v1)) S 1 1234 1234 0 -1 4194304 1 0 0 0 1 1 0 0 20 0 4 0 987654321 0 0";
+        let fake_stat =
+            "1234 (chaldea (v1)) S 1 1234 1234 0 -1 4194304 1 0 0 0 1 1 0 0 20 0 4 0 987654321 0 0";
         assert_eq!(parse_proc_stat_starttime(fake_stat), Some(987_654_321));
-        assert_eq!(parse_pid_file_contents("42 987654321\n"), Some((42, Some(987_654_321))));
+        assert_eq!(
+            parse_pid_file_contents("42 987654321\n"),
+            Some((42, Some(987_654_321)))
+        );
         assert_eq!(parse_pid_file_contents("42\n"), Some((42, None)));
         // Current test process has a real /proc/<pid>/stat starttime; passing a bogus starttime
         // must fail verification (prevents PID reuse collisions, CR-7).
@@ -1647,7 +1668,10 @@ mod tests {
         while runs.load(Ordering::SeqCst) < 2 && std::time::Instant::now() < deadline {
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
-        assert!(runs.load(Ordering::SeqCst) >= 2, "supervisor must restart panicked task");
+        assert!(
+            runs.load(Ordering::SeqCst) >= 2,
+            "supervisor must restart panicked task"
+        );
         sup.abort();
     }
 

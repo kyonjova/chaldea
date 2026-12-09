@@ -72,12 +72,13 @@ impl ConfigDoc {
             .is_some_and(|t| !t.trim().is_empty())
             || cfg.openai.api_keys.iter().any(|k| !k.trim().is_empty())
             || cfg.gateway_hooks.iter().any(|h| {
-                h.token.as_deref().is_some_and(|t| !t.trim().is_empty())
-                    || !h.headers.is_empty()
+                h.token.as_deref().is_some_and(|t| !t.trim().is_empty()) || !h.headers.is_empty()
             });
         let mode = if has_secret { 0o600 } else { 0o644 };
 
-        let tmp = self.path.with_extension(format!("toml.tmp.{}", std::process::id()));
+        let tmp = self
+            .path
+            .with_extension(format!("toml.tmp.{}", std::process::id()));
         fs::write(&tmp, rendered.as_bytes())
             .map_err(|e| format!("cannot write {}: {e}", tmp.display()))?;
         let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(mode));
@@ -88,7 +89,10 @@ impl ConfigDoc {
     }
 }
 
-fn ensure_subtable<'a>(root: &'a mut toml::Table, section: &str) -> Result<&'a mut toml::Table, Failure> {
+fn ensure_subtable<'a>(
+    root: &'a mut toml::Table,
+    section: &str,
+) -> Result<&'a mut toml::Table, Failure> {
     let entry = root
         .entry(section.to_owned())
         .or_insert_with(|| toml::Value::Table(toml::Table::new()));
@@ -115,7 +119,9 @@ fn parse_bool(raw: &str) -> Result<bool, Failure> {
     match raw.trim().to_ascii_lowercase().as_str() {
         "true" | "1" | "yes" | "y" | "on" => Ok(true),
         "false" | "0" | "no" | "n" | "off" => Ok(false),
-        other => Err(format!("invalid boolean '{other}' (expected true/false, yes/no, on/off)").into()),
+        other => {
+            Err(format!("invalid boolean '{other}' (expected true/false, yes/no, on/off)").into())
+        }
     }
 }
 
@@ -319,20 +325,46 @@ pub fn run_path(config_dir: &Path) -> Result<(), Failure> {
 pub fn run_show(config_dir: &Path) -> Result<(), Failure> {
     let doc = ConfigDoc::load(config_dir)?;
     let cfg = doc.effective_config()?;
-    let exists_tag = if doc.path.exists() { "" } else { " (not created yet — showing defaults)" };
+    let exists_tag = if doc.path.exists() {
+        ""
+    } else {
+        " (not created yet — showing defaults)"
+    };
     println!("Config file: {}{exists_tag}\n", doc.path.display());
 
     println!("[general]");
-    println!("  cluster                    = {}", opt_display(cfg.cluster.as_deref(), "(Orbit default)"));
-    println!("  orbit_backend              = {}", cfg.orbit_backend.as_str());
+    println!(
+        "  cluster                    = {}",
+        opt_display(cfg.cluster.as_deref(), "(Orbit default)")
+    );
+    println!(
+        "  orbit_backend              = {}",
+        cfg.orbit_backend.as_str()
+    );
     println!("  listen                     = {}", cfg.listen);
-    println!("  public_host                = {}", opt_display(cfg.public_host.as_deref(), "(auto)"));
+    println!(
+        "  public_host                = {}",
+        opt_display(cfg.public_host.as_deref(), "(auto)")
+    );
     println!("  flare                      = {}", cfg.flare.display());
-    println!("  tls                        = {}", if cfg.tls.is_some() { "enabled" } else { "disabled" });
-    println!("  start_timeout_seconds      = {}", cfg.start_timeout_seconds);
+    println!(
+        "  tls                        = {}",
+        if cfg.tls.is_some() {
+            "enabled"
+        } else {
+            "disabled"
+        }
+    );
+    println!(
+        "  start_timeout_seconds      = {}",
+        cfg.start_timeout_seconds
+    );
 
     println!("\n[topology]");
-    println!("  topology.kind              = {}", cfg.topology.kind.as_str());
+    println!(
+        "  topology.kind              = {}",
+        cfg.topology.kind.as_str()
+    );
     println!(
         "  topology.shared_models_mount = {}",
         cfg.topology
@@ -343,18 +375,33 @@ pub fn run_show(config_dir: &Path) -> Result<(), Failure> {
     );
 
     println!("\n[catalog]");
-    println!("  catalog.models_dir         = {}", cfg.catalog.models_dir.display());
+    println!(
+        "  catalog.models_dir         = {}",
+        cfg.catalog.models_dir.display()
+    );
     println!(
         "  catalog.cores_dir          = {}",
         cfg.catalog
             .cores_dir
             .as_deref()
             .map(|p| p.display().to_string())
-            .unwrap_or_else(|| format!("{} (default)", cfg.catalog.effective_cores_dir().display()))
+            .unwrap_or_else(|| format!(
+                "{} (default)",
+                cfg.catalog.effective_cores_dir().display()
+            ))
     );
-    println!("  catalog.hf_program         = {}", cfg.catalog.hf_program.display());
-    println!("  catalog.cache_ttl_seconds  = {}", cfg.catalog.cache_ttl_seconds);
-    println!("  catalog.timeout_seconds    = {}", cfg.catalog.timeout_seconds);
+    println!(
+        "  catalog.hf_program         = {}",
+        cfg.catalog.hf_program.display()
+    );
+    println!(
+        "  catalog.cache_ttl_seconds  = {}",
+        cfg.catalog.cache_ttl_seconds
+    );
+    println!(
+        "  catalog.timeout_seconds    = {}",
+        cfg.catalog.timeout_seconds
+    );
 
     println!("\n[notify]");
     println!(
@@ -363,33 +410,74 @@ pub fn run_show(config_dir: &Path) -> Result<(), Failure> {
     );
     println!(
         "  notify.token               = {}",
-        if cfg.notify.token.as_deref().is_some_and(|t| !t.trim().is_empty()) {
+        if cfg
+            .notify
+            .token
+            .as_deref()
+            .is_some_and(|t| !t.trim().is_empty())
+        {
             "[set]"
         } else {
             "(unset)"
         }
     );
-    println!("  notify.on_start_failure    = {}", cfg.notify.on_start_failure);
-    println!("  notify.on_unexpected_exit  = {}", cfg.notify.on_unexpected_exit);
-    println!("  notify.on_download_complete = {}", cfg.notify.on_download_complete);
-    println!("  notify.on_maintenance_ready = {}", cfg.notify.on_maintenance_ready);
-    println!("  notify.on_thermal_throttle = {}", cfg.notify.on_thermal_throttle);
-    println!("  notify.on_node_unreachable = {}", cfg.notify.on_node_unreachable);
+    println!(
+        "  notify.on_start_failure    = {}",
+        cfg.notify.on_start_failure
+    );
+    println!(
+        "  notify.on_unexpected_exit  = {}",
+        cfg.notify.on_unexpected_exit
+    );
+    println!(
+        "  notify.on_download_complete = {}",
+        cfg.notify.on_download_complete
+    );
+    println!(
+        "  notify.on_maintenance_ready = {}",
+        cfg.notify.on_maintenance_ready
+    );
+    println!(
+        "  notify.on_thermal_throttle = {}",
+        cfg.notify.on_thermal_throttle
+    );
+    println!(
+        "  notify.on_node_unreachable = {}",
+        cfg.notify.on_node_unreachable
+    );
     println!(
         "  notify.node_unreachable_after_seconds = {}",
         cfg.notify.node_unreachable_after_seconds
     );
-    println!("  notify.on_low_memory       = {}", cfg.notify.on_low_memory);
-    println!("  notify.low_memory_gib      = {}", cfg.notify.low_memory_gib);
+    println!(
+        "  notify.on_low_memory       = {}",
+        cfg.notify.on_low_memory
+    );
+    println!(
+        "  notify.low_memory_gib      = {}",
+        cfg.notify.low_memory_gib
+    );
 
     println!("\n[ssh]");
     println!("  ssh.enabled                = {}", cfg.ssh.enabled);
-    println!("  ssh.user                   = {}", opt_display(cfg.ssh.user.as_deref(), "(current user)"));
-    println!("  ssh.interval_seconds       = {}", cfg.ssh.interval_seconds);
+    println!(
+        "  ssh.user                   = {}",
+        opt_display(cfg.ssh.user.as_deref(), "(current user)")
+    );
+    println!(
+        "  ssh.interval_seconds       = {}",
+        cfg.ssh.interval_seconds
+    );
 
     println!("\n[astrolabe]");
-    println!("  astrolabe.program          = {}", cfg.astrolabe.program.display());
-    println!("  astrolabe.timeout_seconds  = {}", cfg.astrolabe.timeout_seconds);
+    println!(
+        "  astrolabe.program          = {}",
+        cfg.astrolabe.program.display()
+    );
+    println!(
+        "  astrolabe.timeout_seconds  = {}",
+        cfg.astrolabe.timeout_seconds
+    );
 
     if cfg.comfy.is_some() || !cfg.services.is_empty() {
         println!("\n[services]");
@@ -413,13 +501,17 @@ pub fn run_set(config_dir: &Path, key: &str, value: &str) -> Result<(), Failure>
     };
     println!("Updated {key} = {shown} in {}", doc.path.display());
     if systemd_uplink_active() {
-        println!("Note: chaldea-uplink.service is running; restart it with `systemctl --user restart chaldea-uplink.service` to apply.");
+        println!(
+            "Note: chaldea-uplink.service is running; restart it with `systemctl --user restart chaldea-uplink.service` to apply."
+        );
     }
     Ok(())
 }
 
 fn opt_display<'a>(v: Option<&'a str>, fallback: &'a str) -> &'a str {
-    v.map(str::trim).filter(|s| !s.is_empty()).unwrap_or(fallback)
+    v.map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(fallback)
 }
 
 fn clear_screen(doc: &ConfigDoc, subtitle: &str) {
@@ -429,7 +521,10 @@ fn clear_screen(doc: &ConfigDoc, subtitle: &str) {
     } else {
         format!("  {DIM}[saved]{RESET}")
     };
-    println!("{BOLD}{CYAN}Chaldea Config{RESET}  {DIM}{}{RESET}{badge}", doc.path.display());
+    println!(
+        "{BOLD}{CYAN}Chaldea Config{RESET}  {DIM}{}{RESET}{badge}",
+        doc.path.display()
+    );
     if !subtitle.is_empty() {
         println!("{DIM}{subtitle}{RESET}");
     }
@@ -534,7 +629,10 @@ pub fn run_interactive(config_dir: &Path) -> Result<(), Failure> {
 
     loop {
         let cfg = doc.effective_config()?;
-        clear_screen(&doc, "Use ↑/↓ and Enter to edit settings. Save before exiting.");
+        clear_screen(
+            &doc,
+            "Use ↑/↓ and Enter to edit settings. Save before exiting.",
+        );
 
         let notify_enabled_count = [
             cfg.notify.on_start_failure,
@@ -548,7 +646,13 @@ pub fn run_interactive(config_dir: &Path) -> Result<(), Failure> {
         .into_iter()
         .filter(|&b| b)
         .count();
-        let notify_summary = match cfg.notify.ntfy_url.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        let notify_summary = match cfg
+            .notify
+            .ntfy_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
             Some(url) => format!("{url} ({notify_enabled_count}/7 alerts on)"),
             None => "disabled (set ntfy URL + test)".to_owned(),
         };
@@ -586,7 +690,10 @@ pub fn run_interactive(config_dir: &Path) -> Result<(), Failure> {
             ("Network & SSH".to_owned(), net_summary),
             ("Benchmarks ([astrolabe])".to_owned(), bench_summary),
             ("Save & Exit".to_owned(), save_desc),
-            ("Discard & Exit".to_owned(), "exit without saving".to_owned()),
+            (
+                "Discard & Exit".to_owned(),
+                "exit without saving".to_owned(),
+            ),
         ];
 
         match prompt_select("Select a configuration section:", &items, main_cursor)? {
@@ -627,7 +734,9 @@ pub fn run_interactive(config_dir: &Path) -> Result<(), Failure> {
                                     println!("{GREEN}Restarted chaldea-uplink.service.{RESET}");
                                 }
                                 _ => {
-                                    println!("{YELLOW}Could not restart chaldea-uplink.service automatically; run `systemctl --user restart chaldea-uplink.service`.{RESET}");
+                                    println!(
+                                        "{YELLOW}Could not restart chaldea-uplink.service automatically; run `systemctl --user restart chaldea-uplink.service`.{RESET}"
+                                    );
                                 }
                             }
                         }
@@ -643,7 +752,10 @@ pub fn run_interactive(config_dir: &Path) -> Result<(), Failure> {
             }
             Some(6) | None => {
                 if doc.dirty
-                    && !prompt_yes_no_inline("\nYou have unsaved changes. Discard and exit?", false)?
+                    && !prompt_yes_no_inline(
+                        "\nYou have unsaved changes. Discard and exit?",
+                        false,
+                    )?
                 {
                     continue;
                 }
@@ -696,7 +808,10 @@ fn edit_notify_menu(doc: &mut ConfigDoc) -> Result<(), Failure> {
                 "node_unreachable_after_seconds".to_owned(),
                 format!("{} s", n.node_unreachable_after_seconds),
             ),
-            ("low_memory_gib".to_owned(), format!("{} GiB", n.low_memory_gib)),
+            (
+                "low_memory_gib".to_owned(),
+                format!("{} GiB", n.low_memory_gib),
+            ),
             (
                 "Send test ntfy alert now".to_owned(),
                 if n.ntfy_url.is_some() {
@@ -741,13 +856,41 @@ fn edit_notify_menu(doc: &mut ConfigDoc) -> Result<(), Failure> {
                 cursor = 2;
                 println!();
                 let toggles: [(&str, &str, bool); 7] = [
-                    ("notify.on_start_failure", "model start / switch failures", n.on_start_failure),
-                    ("notify.on_unexpected_exit", "serving group crash or OOM exit 137", n.on_unexpected_exit),
-                    ("notify.on_download_complete", "HF model / core download finished", n.on_download_complete),
-                    ("notify.on_maintenance_ready", "Spark OS/firmware update ready or failed", n.on_maintenance_ready),
-                    ("notify.on_thermal_throttle", "GPU HW/SW thermal throttling", n.on_thermal_throttle),
-                    ("notify.on_node_unreachable", "Spark node offline & recovery", n.on_node_unreachable),
-                    ("notify.on_low_memory", "unified RAM below low_memory_gib", n.on_low_memory),
+                    (
+                        "notify.on_start_failure",
+                        "model start / switch failures",
+                        n.on_start_failure,
+                    ),
+                    (
+                        "notify.on_unexpected_exit",
+                        "serving group crash or OOM exit 137",
+                        n.on_unexpected_exit,
+                    ),
+                    (
+                        "notify.on_download_complete",
+                        "HF model / core download finished",
+                        n.on_download_complete,
+                    ),
+                    (
+                        "notify.on_maintenance_ready",
+                        "Spark OS/firmware update ready or failed",
+                        n.on_maintenance_ready,
+                    ),
+                    (
+                        "notify.on_thermal_throttle",
+                        "GPU HW/SW thermal throttling",
+                        n.on_thermal_throttle,
+                    ),
+                    (
+                        "notify.on_node_unreachable",
+                        "Spark node offline & recovery",
+                        n.on_node_unreachable,
+                    ),
+                    (
+                        "notify.on_low_memory",
+                        "unified RAM below low_memory_gib",
+                        n.on_low_memory,
+                    ),
                 ];
                 let box_items: Vec<(String, String, bool)> = toggles
                     .iter()
@@ -776,9 +919,11 @@ fn edit_notify_menu(doc: &mut ConfigDoc) -> Result<(), Failure> {
                     &n.node_unreachable_after_seconds.to_string(),
                     false,
                 )? {
-                    if let Err(e) =
-                        set_config_key(&mut doc.table, "notify.node_unreachable_after_seconds", &val)
-                    {
+                    if let Err(e) = set_config_key(
+                        &mut doc.table,
+                        "notify.node_unreachable_after_seconds",
+                        &val,
+                    ) {
                         pause_message(&format!("{RED}Error: {e}{RESET}"));
                     } else {
                         doc.dirty = true;
@@ -840,7 +985,10 @@ fn edit_catalog_menu(doc: &mut ConfigDoc) -> Result<(), Failure> {
     loop {
         let cfg = doc.effective_config()?;
         let c = &cfg.catalog;
-        clear_screen(doc, "Storage & Catalog ([catalog]) — cold storage vs local NVMe cores");
+        clear_screen(
+            doc,
+            "Storage & Catalog ([catalog]) — cold storage vs local NVMe cores",
+        );
 
         let cores_shown = c
             .cores_dir
@@ -849,11 +997,20 @@ fn edit_catalog_menu(doc: &mut ConfigDoc) -> Result<(), Failure> {
             .unwrap_or_else(|| format!("{} (default)", c.effective_cores_dir().display()));
 
         let items = vec![
-            ("models_dir (Ignition / NFS)".to_owned(), c.models_dir.display().to_string()),
+            (
+                "models_dir (Ignition / NFS)".to_owned(),
+                c.models_dir.display().to_string(),
+            ),
             ("cores_dir (local NVMe cores)".to_owned(), cores_shown),
             ("hf_program".to_owned(), c.hf_program.display().to_string()),
-            ("cache_ttl_seconds".to_owned(), format!("{} s", c.cache_ttl_seconds)),
-            ("timeout_seconds".to_owned(), format!("{} s", c.timeout_seconds)),
+            (
+                "cache_ttl_seconds".to_owned(),
+                format!("{} s", c.cache_ttl_seconds),
+            ),
+            (
+                "timeout_seconds".to_owned(),
+                format!("{} s", c.timeout_seconds),
+            ),
             ("← Back".to_owned(), String::new()),
         ];
 
@@ -903,7 +1060,9 @@ fn edit_catalog_menu(doc: &mut ConfigDoc) -> Result<(), Failure> {
                     &c.cache_ttl_seconds.to_string(),
                     false,
                 )? {
-                    if let Err(e) = set_config_key(&mut doc.table, "catalog.cache_ttl_seconds", &val) {
+                    if let Err(e) =
+                        set_config_key(&mut doc.table, "catalog.cache_ttl_seconds", &val)
+                    {
                         pause_message(&format!("{RED}Error: {e}{RESET}"));
                     } else {
                         doc.dirty = true;
@@ -918,7 +1077,8 @@ fn edit_catalog_menu(doc: &mut ConfigDoc) -> Result<(), Failure> {
                     &c.timeout_seconds.to_string(),
                     false,
                 )? {
-                    if let Err(e) = set_config_key(&mut doc.table, "catalog.timeout_seconds", &val) {
+                    if let Err(e) = set_config_key(&mut doc.table, "catalog.timeout_seconds", &val)
+                    {
                         pause_message(&format!("{RED}Error: {e}{RESET}"));
                     } else {
                         doc.dirty = true;
@@ -949,8 +1109,14 @@ fn edit_cluster_menu(doc: &mut ConfigDoc) -> Result<(), Failure> {
                 "cluster".to_owned(),
                 opt_display(cfg.cluster.as_deref(), "(Orbit default)").to_owned(),
             ),
-            ("orbit_backend".to_owned(), cfg.orbit_backend.as_str().to_owned()),
-            ("topology.kind".to_owned(), cfg.topology.kind.as_str().to_owned()),
+            (
+                "orbit_backend".to_owned(),
+                cfg.orbit_backend.as_str().to_owned(),
+            ),
+            (
+                "topology.kind".to_owned(),
+                cfg.topology.kind.as_str().to_owned(),
+            ),
             ("topology.shared_models_mount".to_owned(), mount),
             ("← Back".to_owned(), String::new()),
         ];
@@ -969,9 +1135,18 @@ fn edit_cluster_menu(doc: &mut ConfigDoc) -> Result<(), Failure> {
                 cursor = 1;
                 println!();
                 let opts = vec![
-                    ("auto".to_owned(), "try CLI --json, fall back to native wire".to_owned()),
-                    ("cli".to_owned(), "always shell out to `flare orbit`".to_owned()),
-                    ("wire".to_owned(), "speak encrypted Orbit wire protocol directly".to_owned()),
+                    (
+                        "auto".to_owned(),
+                        "try CLI --json, fall back to native wire".to_owned(),
+                    ),
+                    (
+                        "cli".to_owned(),
+                        "always shell out to `flare orbit`".to_owned(),
+                    ),
+                    (
+                        "wire".to_owned(),
+                        "speak encrypted Orbit wire protocol directly".to_owned(),
+                    ),
                 ];
                 let init = match cfg.orbit_backend.as_str() {
                     "cli" => 1,
@@ -988,8 +1163,14 @@ fn edit_cluster_menu(doc: &mut ConfigDoc) -> Result<(), Failure> {
                 println!();
                 let opts = vec![
                     ("ring".to_owned(), "switchless closed CX-7 ring".to_owned()),
-                    ("chain".to_owned(), "switchless open CX-7 daisy chain".to_owned()),
-                    ("switched".to_owned(), "switched RoCE fabric (any subset)".to_owned()),
+                    (
+                        "chain".to_owned(),
+                        "switchless open CX-7 daisy chain".to_owned(),
+                    ),
+                    (
+                        "switched".to_owned(),
+                        "switched RoCE fabric (any subset)".to_owned(),
+                    ),
                 ];
                 let init = match cfg.topology.kind.as_str() {
                     "chain" => 1,
@@ -1029,7 +1210,10 @@ fn edit_network_menu(doc: &mut ConfigDoc) -> Result<(), Failure> {
     let mut cursor = 0usize;
     loop {
         let cfg = doc.effective_config()?;
-        clear_screen(doc, "Network & SSH — Uplink listener and peer-node telemetry");
+        clear_screen(
+            doc,
+            "Network & SSH — Uplink listener and peer-node telemetry",
+        );
 
         let items = vec![
             ("listen".to_owned(), cfg.listen.clone()),
@@ -1039,7 +1223,11 @@ fn edit_network_menu(doc: &mut ConfigDoc) -> Result<(), Failure> {
             ),
             (
                 "ssh.enabled (Enter to toggle)".to_owned(),
-                if cfg.ssh.enabled { "true".to_owned() } else { "false".to_owned() },
+                if cfg.ssh.enabled {
+                    "true".to_owned()
+                } else {
+                    "false".to_owned()
+                },
             ),
             (
                 "ssh.user".to_owned(),
@@ -1076,7 +1264,11 @@ fn edit_network_menu(doc: &mut ConfigDoc) -> Result<(), Failure> {
             Some(2) => {
                 cursor = 2;
                 let next = !cfg.ssh.enabled;
-                set_config_key(&mut doc.table, "ssh.enabled", if next { "true" } else { "false" })?;
+                set_config_key(
+                    &mut doc.table,
+                    "ssh.enabled",
+                    if next { "true" } else { "false" },
+                )?;
                 doc.dirty = true;
             }
             Some(3) => {
@@ -1116,7 +1308,10 @@ fn edit_astrolabe_menu(doc: &mut ConfigDoc) -> Result<(), Failure> {
         clear_screen(doc, "Benchmarks ([astrolabe]) — astrolabe runner settings");
 
         let items = vec![
-            ("astrolabe.program".to_owned(), cfg.astrolabe.program.display().to_string()),
+            (
+                "astrolabe.program".to_owned(),
+                cfg.astrolabe.program.display().to_string(),
+            ),
             (
                 "astrolabe.timeout_seconds".to_owned(),
                 format!("{} s", cfg.astrolabe.timeout_seconds),
@@ -1143,7 +1338,9 @@ fn edit_astrolabe_menu(doc: &mut ConfigDoc) -> Result<(), Failure> {
                     &cfg.astrolabe.timeout_seconds.to_string(),
                     false,
                 )? {
-                    if let Err(e) = set_config_key(&mut doc.table, "astrolabe.timeout_seconds", &val) {
+                    if let Err(e) =
+                        set_config_key(&mut doc.table, "astrolabe.timeout_seconds", &val)
+                    {
                         pause_message(&format!("{RED}Error: {e}{RESET}"));
                     } else {
                         doc.dirty = true;
@@ -1186,7 +1383,12 @@ url = "http://127.0.0.1:7676"
         .unwrap();
 
         let mut doc = ConfigDoc::load(&dir).unwrap();
-        set_config_key(&mut doc.table, "notify.ntfy_url", "https://ntfy.sh/test-topic").unwrap();
+        set_config_key(
+            &mut doc.table,
+            "notify.ntfy_url",
+            "https://ntfy.sh/test-topic",
+        )
+        .unwrap();
         set_config_key(&mut doc.table, "notify.token", "tk_secret").unwrap();
         set_config_key(&mut doc.table, "notify.on_low_memory", "false").unwrap();
         set_config_key(&mut doc.table, "notify.low_memory_gib", "8").unwrap();
@@ -1196,7 +1398,10 @@ url = "http://127.0.0.1:7676"
         doc.save().unwrap();
 
         let reloaded = Config::load(&dir).unwrap();
-        assert_eq!(reloaded.notify.ntfy_url.as_deref(), Some("https://ntfy.sh/test-topic"));
+        assert_eq!(
+            reloaded.notify.ntfy_url.as_deref(),
+            Some("https://ntfy.sh/test-topic")
+        );
         assert_eq!(reloaded.notify.token.as_deref(), Some("tk_secret"));
         assert!(!reloaded.notify.on_low_memory);
         assert_eq!(reloaded.notify.low_memory_gib, 8);
@@ -1212,7 +1417,11 @@ url = "http://127.0.0.1:7676"
         assert_eq!(reloaded.services[0].id, "comfy-0");
 
         // File mode should be 0600 because notify.token is set:
-        let mode = fs::metadata(dir.join("uplink.toml")).unwrap().permissions().mode() & 0o777;
+        let mode = fs::metadata(dir.join("uplink.toml"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
         assert_eq!(mode, 0o600);
 
         // Clearing optional fields works cleanly:
@@ -1255,8 +1464,15 @@ api_keys = ["sk-secret-key"]
         let mut doc = ConfigDoc::load(&dir).unwrap();
         set_config_key(&mut doc.table, "public_host", "192.0.2.10").unwrap();
         doc.save().unwrap();
-        let mode = fs::metadata(dir.join("uplink.toml")).unwrap().permissions().mode() & 0o777;
-        assert_eq!(mode, 0o600, "uplink.toml with [openai].api_keys must stay 0600");
+        let mode = fs::metadata(dir.join("uplink.toml"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(
+            mode, 0o600,
+            "uplink.toml with [openai].api_keys must stay 0600"
+        );
 
         // Also check [[gateway_hook]] token without notify.token or openai.api_keys.
         fs::write(
@@ -1272,8 +1488,15 @@ token = "gw-secret"
         let mut doc2 = ConfigDoc::load(&dir).unwrap();
         set_config_key(&mut doc2.table, "public_host", "192.0.2.11").unwrap();
         doc2.save().unwrap();
-        let mode2 = fs::metadata(dir.join("uplink.toml")).unwrap().permissions().mode() & 0o777;
-        assert_eq!(mode2, 0o600, "uplink.toml with [[gateway_hook]].token must stay 0600");
+        let mode2 = fs::metadata(dir.join("uplink.toml"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(
+            mode2, 0o600,
+            "uplink.toml with [[gateway_hook]].token must stay 0600"
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }

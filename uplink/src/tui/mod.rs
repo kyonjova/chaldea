@@ -89,7 +89,11 @@ fn is_local_uplink_target(config_dir: &Path, url: &str) -> bool {
     crate::init::detect_lan_ip().is_some_and(|ip| ip.eq_ignore_ascii_case(&host))
 }
 
-fn resolve_key(config_dir: &Path, target_url: &str, explicit: Option<String>) -> Result<String, Failure> {
+fn resolve_key(
+    config_dir: &Path,
+    target_url: &str,
+    explicit: Option<String>,
+) -> Result<String, Failure> {
     if let Some(k) = explicit.filter(|s| !s.trim().is_empty()) {
         return Ok(k);
     }
@@ -157,7 +161,8 @@ pub fn run(config_dir: &Path, opts: TopOptions) -> Result<(), Failure> {
     let url = opts.url.unwrap_or(def_url);
     let ca_cert = opts.ca_cert.or(def_ca);
     let key = resolve_key(config_dir, &url, opts.key)?;
-    let client = UplinkClient::new_with_ca(&url, key, ca_cert).map_err(|e| -> Failure { e.into() })?;
+    let client =
+        UplinkClient::new_with_ca(&url, key, ca_cert).map_err(|e| -> Failure { e.into() })?;
 
     let rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
@@ -215,7 +220,9 @@ pub fn run(config_dir: &Path, opts: TopOptions) -> Result<(), Failure> {
             loop {
                 match c.stream_metrics(&tx).await {
                     Ok(()) => {
-                        let _ = tx.send(ClientEvent::Disconnected("stream closed".into())).await;
+                        let _ = tx
+                            .send(ClientEvent::Disconnected("stream closed".into()))
+                            .await;
                     }
                     Err(e) => {
                         let _ = tx.send(ClientEvent::Disconnected(e)).await;
@@ -264,7 +271,8 @@ pub fn run(config_dir: &Path, opts: TopOptions) -> Result<(), Failure> {
             while let Some(req) = action_rx.recv().await {
                 match req {
                     ActionReq::Start { group } => {
-                        let res = post_control(&c, &format!("/api/groups/{group}/start"), None).await;
+                        let res =
+                            post_control(&c, &format!("/api/groups/{group}/start"), None).await;
                         let _ = action_res_tx.send(res).await;
                     }
                     ActionReq::Switch { to, force, drain } => {
@@ -333,8 +341,9 @@ pub fn run(config_dir: &Path, opts: TopOptions) -> Result<(), Failure> {
                         let c2 = c.clone();
                         let tx2 = log_tx.clone();
                         log_task = Some(tokio::spawn(async move {
-                            if let Err(err) =
-                                c2.stream_logs(stream_id, &group, launch.as_deref(), &tx2).await
+                            if let Err(err) = c2
+                                .stream_logs(stream_id, &group, launch.as_deref(), &tx2)
+                                .await
                             {
                                 let _ = tx2
                                     .send(ClientEvent::LogLine {
@@ -436,11 +445,26 @@ pub fn run(config_dir: &Path, opts: TopOptions) -> Result<(), Failure> {
 }
 
 enum ActionReq {
-    Start { group: String },
-    Switch { to: String, force: bool, drain: bool },
-    Stop { group: String, force: bool, drain: bool },
-    ServiceStart { id: String },
-    ServiceStop { id: String, force: bool },
+    Start {
+        group: String,
+    },
+    Switch {
+        to: String,
+        force: bool,
+        drain: bool,
+    },
+    Stop {
+        group: String,
+        force: bool,
+        drain: bool,
+    },
+    ServiceStart {
+        id: String,
+    },
+    ServiceStop {
+        id: String,
+        force: bool,
+    },
     CancelOperation,
     RunBenchmark {
         group: Option<String>,
@@ -700,7 +724,10 @@ impl UiLoop {
                     Key::Enter => {
                         if let Some(target) = self.state.saved_groups.get(selected).cloned() {
                             if target.state == "running" {
-                                self.set_toast(format!("{} is already running", target.name), false);
+                                self.set_toast(
+                                    format!("{} is already running", target.name),
+                                    false,
+                                );
                             } else {
                                 let running_others: Vec<String> = self
                                     .state
@@ -985,7 +1012,11 @@ impl UiLoop {
             }
             Some(Modal::Help) => {
                 match key {
-                    Key::Esc | Key::Char('q') | Key::Char('h') | Key::Char('H') | Key::Char('?') => {
+                    Key::Esc
+                    | Key::Char('q')
+                    | Key::Char('h')
+                    | Key::Char('H')
+                    | Key::Char('?') => {
                         return true;
                     }
                     Key::Char('t') | Key::Char('T') => {

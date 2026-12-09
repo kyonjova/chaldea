@@ -16,9 +16,7 @@ use crate::prom::parse_http_url;
 const SEND_TIMEOUT: Duration = Duration::from_secs(10);
 
 fn sanitize_header(s: &str) -> String {
-    s.chars()
-        .filter(|&c| c != '\r' && c != '\n')
-        .collect()
+    s.chars().filter(|&c| c != '\r' && c != '\n').collect()
 }
 
 fn split_http_url(url: &str) -> Option<(String, u16, String)> {
@@ -232,9 +230,15 @@ mod tests {
             token: Some("tk_secret".into()),
             ..NotifyConfig::default()
         };
-        send(&cfg, "Chaldea Alert", "high", "warning", "glm53f exited (137)")
-            .await
-            .unwrap();
+        send(
+            &cfg,
+            "Chaldea Alert",
+            "high",
+            "warning",
+            "glm53f exited (137)",
+        )
+        .await
+        .unwrap();
         let got = captured.lock().unwrap().clone().unwrap();
         assert_eq!(got.0, "Chaldea Alert");
         assert_eq!(got.1, "high");

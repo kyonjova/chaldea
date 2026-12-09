@@ -139,9 +139,9 @@ pub fn validate_hooks(hooks: &[GatewayHookConfig]) -> Vec<String> {
         match hook.kind {
             GatewayHookKind::Webhook => {
                 match hook.url.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-                    None => warnings.push(format!(
-                        "gateway hook '{base}' (webhook) is missing 'url'"
-                    )),
+                    None => {
+                        warnings.push(format!("gateway hook '{base}' (webhook) is missing 'url'"))
+                    }
                     Some(u) if !u.starts_with("http://") && !u.starts_with("https://") => {
                         warnings.push(format!(
                             "gateway hook '{base}' has unsupported webhook URL scheme '{u}'"
@@ -157,10 +157,7 @@ pub fn validate_hooks(hooks: &[GatewayHookConfig]) -> Vec<String> {
                 if let Err(err) = sanitize_method(&hook.method) {
                     warnings.push(format!("gateway hook '{base}': {err}"));
                 }
-                if hook
-                    .token
-                    .as_deref()
-                    .is_some_and(|t| !t.trim().is_empty())
+                if hook.token.as_deref().is_some_and(|t| !t.trim().is_empty())
                     && hook
                         .token_env
                         .as_deref()
@@ -266,11 +263,7 @@ impl GatewayState {
         }
     }
 
-    pub fn snapshot(
-        &self,
-        hooks: &[GatewayHookConfig],
-        active: &[ActiveModelEndpoint],
-    ) -> Value {
+    pub fn snapshot(&self, hooks: &[GatewayHookConfig], active: &[ActiveModelEndpoint]) -> Value {
         let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let names = effective_hook_names(hooks);
         let hook_rows: Vec<Value> = hooks
@@ -541,10 +534,11 @@ async fn send_http_webhook(
         if !body.is_empty() && !has_ct {
             req.push_str("Content-Type: application/json\r\n");
         }
-        if !has_auth
-            && let Some(tok) = token
-        {
-            req.push_str(&format!("Authorization: Bearer {}\r\n", sanitize_header(tok)));
+        if !has_auth && let Some(tok) = token {
+            req.push_str(&format!(
+                "Authorization: Bearer {}\r\n",
+                sanitize_header(tok)
+            ));
         }
         req.push_str(&format!(
             "Content-Length: {}\r\nConnection: close\r\n\r\n",
@@ -640,7 +634,12 @@ async fn send_http_webhook(
         Err((Some(status).filter(|&s| s > 0), detail))
     })
     .await
-    .map_err(|_| (None, format!("webhook timed out after {}s", timeout.as_secs())))?
+    .map_err(|_| {
+        (
+            None,
+            format!("webhook timed out after {}s", timeout.as_secs()),
+        )
+    })?
 }
 
 fn write_curl_headers_config(
@@ -682,10 +681,12 @@ fn write_curl_headers_config(
     if has_body && !has_ct {
         let _ = writeln!(content, "header = \"Content-Type: application/json\"");
     }
-    if !has_auth
-        && let Some(tok) = token
-    {
-        let _ = writeln!(content, "header = \"Authorization: Bearer {}\"", escape(tok));
+    if !has_auth && let Some(tok) = token {
+        let _ = writeln!(
+            content,
+            "header = \"Authorization: Bearer {}\"",
+            escape(tok)
+        );
     }
     crate::config::write_private_curl_config("gwhook", &content)
 }
@@ -698,8 +699,8 @@ async fn send_curl_webhook(
     body: &str,
     timeout: Duration,
 ) -> Result<u16, (Option<u16>, String)> {
-    let guard = write_curl_headers_config(token, headers, !body.is_empty())
-        .map_err(|e| (None, e))?;
+    let guard =
+        write_curl_headers_config(token, headers, !body.is_empty()).map_err(|e| (None, e))?;
     let mut cmd = Command::new("curl");
     cmd.args([
         "-sS",
@@ -742,7 +743,10 @@ async fn send_curl_webhook(
             if let Some(handle) = &stdin_writer {
                 handle.abort();
             }
-            (None, format!("https webhook timed out after {}s", timeout.as_secs()))
+            (
+                None,
+                format!("https webhook timed out after {}s", timeout.as_secs()),
+            )
         })?
         .map_err(|e| (None, format!("curl error: {e}")))?;
     if let Some(handle) = stdin_writer {
@@ -847,11 +851,21 @@ type EndpointSig = BTreeSet<(String, String, String, Option<String>)>;
 fn signature_of(endpoints: &[ActiveModelEndpoint]) -> EndpointSig {
     endpoints
         .iter()
-        .map(|e| (e.group.clone(), e.launch.clone(), e.model.clone(), e.url.clone()))
+        .map(|e| {
+            (
+                e.group.clone(),
+                e.launch.clone(),
+                e.model.clone(),
+                e.url.clone(),
+            )
+        })
         .collect()
 }
 
-fn diff_models(prev: &[ActiveModelEndpoint], next: &[ActiveModelEndpoint]) -> (Vec<String>, Vec<String>) {
+fn diff_models(
+    prev: &[ActiveModelEndpoint],
+    next: &[ActiveModelEndpoint],
+) -> (Vec<String>, Vec<String>) {
     let prev_set: BTreeSet<&str> = prev.iter().map(|e| e.model.as_str()).collect();
     let next_set: BTreeSet<&str> = next.iter().map(|e| e.model.as_str()).collect();
     let added = next_set
@@ -1088,7 +1102,10 @@ mod tests {
             .route(
                 "/fail",
                 axum::routing::post(|| async {
-                    (axum::http::StatusCode::INTERNAL_SERVER_ERROR, "upstream down")
+                    (
+                        axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                        "upstream down",
+                    )
                 }),
             );
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1156,10 +1173,8 @@ mod tests {
 
     #[tokio::test]
     async fn command_hook_receives_chaldea_env_vars() {
-        let out_file = std::env::temp_dir().join(format!(
-            "chaldea-gwhook-cmd-{}.txt",
-            std::process::id()
-        ));
+        let out_file =
+            std::env::temp_dir().join(format!("chaldea-gwhook-cmd-{}.txt", std::process::id()));
         let _ = std::fs::remove_file(&out_file);
         let hooks = vec![GatewayHookConfig {
             name: "local-script".into(),
@@ -1176,7 +1191,11 @@ mod tests {
             ..GatewayHookConfig::default()
         }];
         let state = GatewayState::default();
-        let active = vec![sample_endpoint("glm53f", "GLM-5.3-Flash", "http://192.0.2.12:7777")];
+        let active = vec![sample_endpoint(
+            "glm53f",
+            "GLM-5.3-Flash",
+            "http://192.0.2.12:7777",
+        )];
         let report = fire_hooks(
             &state,
             &hooks,
@@ -1242,11 +1261,19 @@ mod tests {
         let eff = effective_hook_names(&dup_hooks);
         assert_eq!(eff, vec!["foo", "foo#2", "foo#2#2"]);
         let unique: BTreeSet<&String> = eff.iter().collect();
-        assert_eq!(unique.len(), dup_hooks.len(), "names must be strictly unique");
+        assert_eq!(
+            unique.len(),
+            dup_hooks.len(),
+            "names must be strictly unique"
+        );
         let warns = validate_hooks(&dup_hooks);
         assert!(warns.iter().any(|w| w.contains("duplicate")));
         assert!(warns.iter().any(|w| w.contains("contains '#'")));
-        assert!(warns.iter().any(|w| w.contains("both 'token' and 'token_env'")));
+        assert!(
+            warns
+                .iter()
+                .any(|w| w.contains("both 'token' and 'token_env'"))
+        );
         assert!(warns.iter().any(|w| w.contains("empty 'command'")));
 
         // 2b. Per-hook locks (R-4): a slow hook must not block an unrelated fast hook.
@@ -1257,7 +1284,9 @@ mod tests {
             let mut b = [0u8; 512];
             let _ = sock.read(&mut b).await;
             tokio::time::sleep(Duration::from_secs(3)).await;
-            let _ = sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n").await;
+            let _ = sock
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+                .await;
         });
         let fast_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let fast_addr = fast_listener.local_addr().unwrap();
@@ -1265,7 +1294,9 @@ mod tests {
             let (mut sock, _) = fast_listener.accept().await.unwrap();
             let mut b = [0u8; 512];
             let _ = sock.read(&mut b).await;
-            let _ = sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n").await;
+            let _ = sock
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+                .await;
         });
         let iso_state = Arc::new(GatewayState::default());
         let iso_hooks = vec![
@@ -1289,7 +1320,17 @@ mod tests {
         let s1 = iso_state.clone();
         let h1 = iso_hooks.clone();
         let slow_task = tokio::spawn(async move {
-            fire_hooks(&s1, &h1, Some("slow"), "manual_sync", vec![], vec![], vec![], None).await
+            fire_hooks(
+                &s1,
+                &h1,
+                Some("slow"),
+                "manual_sync",
+                vec![],
+                vec![],
+                vec![],
+                None,
+            )
+            .await
         });
         tokio::time::sleep(Duration::from_millis(50)).await;
         let fast_started = Instant::now();
@@ -1330,7 +1371,10 @@ mod tests {
             assert!(txt.contains("header = \"Authorization: Bearer tok\\\"1\""));
             guard.0.clone()
         };
-        assert!(!path.exists(), "TempFileGuard must delete curl config on drop");
+        assert!(
+            !path.exists(),
+            "TempFileGuard must delete curl config on drop"
+        );
 
         // 4. Keep-alive HTTP server that ignores `Connection: close` still returns 200 immediately.
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1340,7 +1384,9 @@ mod tests {
             let mut buf = [0u8; 1024];
             let _ = sock.read(&mut buf).await;
             let _ = sock
-                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: keep-alive\r\n\r\n")
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: keep-alive\r\n\r\n",
+                )
                 .await;
             // Hold socket open far longer than the webhook timeout to prove we don't hang on EOF.
             tokio::time::sleep(Duration::from_secs(30)).await;

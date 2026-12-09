@@ -29,9 +29,7 @@ use crate::catalog::{
 };
 use crate::comfy;
 use crate::config::{Config, ServiceConfig};
-use crate::control::{
-    self, Control, LaunchResult, Operation, OrbitRunSpec, Refusal, StopDrain,
-};
+use crate::control::{self, Control, LaunchResult, Operation, OrbitRunSpec, Refusal, StopDrain};
 use crate::flare::{Cores, Flare, FlareError, Ls, Status};
 use crate::gateway::{self, GatewayState};
 use crate::keys::Keys;
@@ -154,7 +152,12 @@ impl App {
     /// Append an entry to `audit.jsonl` (rotating per `[retention]`) and broadcast to live SSE clients.
     pub async fn record_audit(&self, category: &str, entry: Value) {
         self.audit
-            .record(&self.state_directory, &self.config.retention, category, entry)
+            .record(
+                &self.state_directory,
+                &self.config.retention,
+                category,
+                entry,
+            )
             .await;
     }
 
@@ -681,11 +684,9 @@ async fn cancel_operation(
     Extension(KeyName(key)): Extension<KeyName>,
 ) -> Response {
     match app.control.cancel(&key) {
-        Ok(operation) => (
-            StatusCode::ACCEPTED,
-            Json(json!({"operation": operation})),
-        )
-            .into_response(),
+        Ok(operation) => {
+            (StatusCode::ACCEPTED, Json(json!({"operation": operation}))).into_response()
+        }
         Err(error) => ApiError(StatusCode::CONFLICT, error).into_response(),
     }
 }
@@ -1351,10 +1352,7 @@ struct ToolsQuery {
 }
 
 async fn get_tools(State(app): State<Arc<App>>, Query(query): Query<ToolsQuery>) -> Json {
-    let check_updates = matches!(
-        query.check_updates.as_deref(),
-        Some("1" | "true" | "yes")
-    );
+    let check_updates = matches!(query.check_updates.as_deref(), Some("1" | "true" | "yes"));
     let list = tools::probe_all(&app.config, &app.tool_cache, check_updates).await;
     Json(json!({
         "check_updates": check_updates,
@@ -1470,10 +1468,7 @@ struct InspectCoreQuery {
     url: String,
 }
 
-async fn get_catalog_cores(
-    State(app): State<Arc<App>>,
-    Query(query): Query<CatalogQuery>,
-) -> Json {
+async fn get_catalog_cores(State(app): State<Arc<App>>, Query(query): Query<CatalogQuery>) -> Json {
     let refresh = matches!(query.refresh.as_deref(), Some("1" | "true" | "yes"));
     Json(json!(catalog::get_core_catalog(&app, refresh).await))
 }
@@ -1499,8 +1494,12 @@ async fn start_download(
     Extension(KeyName(key)): Extension<KeyName>,
     bytes: axum::body::Bytes,
 ) -> Result<(StatusCode, Json), ApiError> {
-    let req: DownloadRequest = serde_json::from_slice(&bytes)
-        .map_err(|e| ApiError(StatusCode::BAD_REQUEST, format!("invalid request body: {e}")))?;
+    let req: DownloadRequest = serde_json::from_slice(&bytes).map_err(|e| {
+        ApiError(
+            StatusCode::BAD_REQUEST,
+            format!("invalid request body: {e}"),
+        )
+    })?;
     let job = catalog::start_download(&app, &key, req).await?;
     Ok((StatusCode::ACCEPTED, Json(json!({ "job": job }))))
 }
@@ -1536,9 +1535,7 @@ struct InspectTrustQuery {
     core: String,
 }
 
-async fn inspect_core_trust(
-    Query(query): Query<InspectTrustQuery>,
-) -> Result<Json, ApiError> {
+async fn inspect_core_trust(Query(query): Query<InspectTrustQuery>) -> Result<Json, ApiError> {
     Ok(Json(catalog::inspect_core_trust(&query.core).await?))
 }
 
@@ -1547,8 +1544,12 @@ async fn relocate_core(
     Extension(KeyName(key)): Extension<KeyName>,
     bytes: axum::body::Bytes,
 ) -> Result<Json, ApiError> {
-    let req: catalog::RelocateCoreRequest = serde_json::from_slice(&bytes)
-        .map_err(|e| ApiError(StatusCode::BAD_REQUEST, format!("invalid request body: {e}")))?;
+    let req: catalog::RelocateCoreRequest = serde_json::from_slice(&bytes).map_err(|e| {
+        ApiError(
+            StatusCode::BAD_REQUEST,
+            format!("invalid request body: {e}"),
+        )
+    })?;
     Ok(Json(catalog::relocate_local_core(&app, &key, req).await?))
 }
 
@@ -1557,8 +1558,12 @@ async fn delete_model(
     Extension(KeyName(key)): Extension<KeyName>,
     bytes: axum::body::Bytes,
 ) -> Result<Json, ApiError> {
-    let req: DeleteModelRequest = serde_json::from_slice(&bytes)
-        .map_err(|e| ApiError(StatusCode::BAD_REQUEST, format!("invalid request body: {e}")))?;
+    let req: DeleteModelRequest = serde_json::from_slice(&bytes).map_err(|e| {
+        ApiError(
+            StatusCode::BAD_REQUEST,
+            format!("invalid request body: {e}"),
+        )
+    })?;
     Ok(Json(catalog::delete_local_model(&app, &key, req).await?))
 }
 
@@ -1566,14 +1571,19 @@ async fn build_group_command(
     State(app): State<Arc<App>>,
     bytes: axum::body::Bytes,
 ) -> Result<Json, ApiError> {
-    let spec: OrbitRunSpec = serde_json::from_slice(&bytes)
-        .map_err(|e| ApiError(StatusCode::BAD_REQUEST, format!("invalid request body: {e}")))?;
+    let spec: OrbitRunSpec = serde_json::from_slice(&bytes).map_err(|e| {
+        ApiError(
+            StatusCode::BAD_REQUEST,
+            format!("invalid request body: {e}"),
+        )
+    })?;
     let mut built =
         control::build_orbit_run(&spec, app.flare.cluster.as_deref(), &app.config.topology)
             .map_err(|e| ApiError(StatusCode::BAD_REQUEST, e))?;
-    built
-        .warnings
-        .extend(control::check_rdma_links_for_nodes(&app.store.live(), &built.nodes));
+    built.warnings.extend(control::check_rdma_links_for_nodes(
+        &app.store.live(),
+        &built.nodes,
+    ));
     Ok(Json(json!(built)))
 }
 
@@ -1692,8 +1702,11 @@ async fn launch_group(
     let spec: OrbitRunSpec = match serde_json::from_slice(&bytes) {
         Ok(s) => s,
         Err(e) => {
-            return ApiError(StatusCode::BAD_REQUEST, format!("invalid request body: {e}"))
-                .into_response();
+            return ApiError(
+                StatusCode::BAD_REQUEST,
+                format!("invalid request body: {e}"),
+            )
+            .into_response();
         }
     };
     match control::launch_custom(&app, spec, &key).await {
@@ -1887,7 +1900,16 @@ async fn ping_group(
     let timeout = Duration::from_secs(req.timeout_seconds.unwrap_or(15).clamp(2, 60));
     let started = Instant::now();
 
-    let model_id = match http_json_call(&host, port, "GET", "/v1/models", None, timeout.min(Duration::from_secs(5))).await {
+    let model_id = match http_json_call(
+        &host,
+        port,
+        "GET",
+        "/v1/models",
+        None,
+        timeout.min(Duration::from_secs(5)),
+    )
+    .await
+    {
         Ok((200, text)) => {
             let meta = crate::prom::parse_models_json(&text);
             if !meta.id.is_empty() {
@@ -1958,7 +1980,9 @@ async fn ping_group(
                     Ok(parsed) => {
                         let reply = parsed["choices"][0]["message"]["content"]
                             .as_str()
-                            .or_else(|| parsed["choices"][0]["message"]["reasoning_content"].as_str())
+                            .or_else(|| {
+                                parsed["choices"][0]["message"]["reasoning_content"].as_str()
+                            })
                             .or_else(|| parsed["choices"][0]["text"].as_str())
                             .map(|s| s.trim().to_owned());
                         Ok(Json(json!({
@@ -2051,16 +2075,15 @@ async fn stream_audit(
 ) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
     let category = query.category;
     let event = query.event;
-    let events = BroadcastStream::new(app.audit.subscribe())
-        .filter_map(move |res| {
-            let category = category.clone();
-            let event = event.clone();
-            async move {
-                let entry = res.ok()?;
-                audit::matches_filters(&entry, category.as_deref(), event.as_deref())
-                    .then(|| Ok(Event::default().event("entry").data(entry.to_string())))
-            }
-        });
+    let events = BroadcastStream::new(app.audit.subscribe()).filter_map(move |res| {
+        let category = category.clone();
+        let event = event.clone();
+        async move {
+            let entry = res.ok()?;
+            audit::matches_filters(&entry, category.as_deref(), event.as_deref())
+                .then(|| Ok(Event::default().event("entry").data(entry.to_string())))
+        }
+    });
     Sse::new(events).keep_alive(KeepAlive::default())
 }
 
@@ -2088,7 +2111,12 @@ async fn get_doctor(
         crate::init::collect_doctor_report(&config_dir, &state_dir, check_ssh)
     })
     .await
-    .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, format!("doctor task failed: {e}")))?;
+    .map_err(|e| {
+        ApiError(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("doctor task failed: {e}"),
+        )
+    })?;
     Ok(Json(json!(report)))
 }
 
@@ -2285,11 +2313,7 @@ async fn sync_gateway(
     bytes: axum::body::Bytes,
 ) -> Result<Json, ApiError> {
     let req: GatewaySyncRequest = body(&bytes)?;
-    let filter = req
-        .hook
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
+    let filter = req.hook.as_deref().map(str::trim).filter(|s| !s.is_empty());
     if let Some(target) = filter {
         let names = gateway::effective_hook_names(&app.config.gateway_hooks);
         let found = app
@@ -2503,7 +2527,10 @@ fn validate_and_dedup_nodes(app: &App, nodes: &[String]) -> Result<Vec<String>, 
                 format!("unknown cluster node '{trimmed}'"),
             ));
         }
-        if !out.iter().any(|existing: &String| existing.eq_ignore_ascii_case(trimmed)) {
+        if !out
+            .iter()
+            .any(|existing: &String| existing.eq_ignore_ascii_case(trimmed))
+        {
             out.push(trimmed.to_owned());
         }
         if out.len() > 64 {
@@ -2552,8 +2579,7 @@ async fn run_flare_models_on_node(
             .as_deref()
             .or(app.config.orbit_config.as_deref()),
     );
-    let candidates =
-        crate::ssh::candidate_targets(node_name, &app.config.ssh, &orbit_addrs);
+    let candidates = crate::ssh::candidate_targets(node_name, &app.config.ssh, &orbit_addrs);
     let mut remote_words = Vec::with_capacity(args.len() + 1);
     remote_words.push(app.flare.program.display().to_string());
     remote_words.extend(args.iter().cloned());
@@ -2614,8 +2640,12 @@ async fn push_core(
     Extension(KeyName(key)): Extension<KeyName>,
     bytes: axum::body::Bytes,
 ) -> Result<(StatusCode, Json), ApiError> {
-    let req: CorePushRequest = serde_json::from_slice(&bytes)
-        .map_err(|e| ApiError(StatusCode::BAD_REQUEST, format!("invalid request body: {e}")))?;
+    let req: CorePushRequest = serde_json::from_slice(&bytes).map_err(|e| {
+        ApiError(
+            StatusCode::BAD_REQUEST,
+            format!("invalid request body: {e}"),
+        )
+    })?;
     let job = catalog::start_core_push(&app, &key, req).await?;
     Ok((StatusCode::ACCEPTED, Json(json!({ "job": job }))))
 }
@@ -2703,8 +2733,12 @@ async fn remove_core(
     Extension(KeyName(key)): Extension<KeyName>,
     bytes: axum::body::Bytes,
 ) -> Result<Json, ApiError> {
-    let req: RemoveCoreRequest = serde_json::from_slice(&bytes)
-        .map_err(|e| ApiError(StatusCode::BAD_REQUEST, format!("invalid request body: {e}")))?;
+    let req: RemoveCoreRequest = serde_json::from_slice(&bytes).map_err(|e| {
+        ApiError(
+            StatusCode::BAD_REQUEST,
+            format!("invalid request body: {e}"),
+        )
+    })?;
     if !req.confirm {
         return Err(ApiError(
             StatusCode::BAD_REQUEST,
@@ -2731,9 +2765,7 @@ async fn remove_core(
     let mut results = Vec::with_capacity(targets.len());
     let mut all_ok = true;
     for target in targets {
-        let label = target
-            .clone()
-            .unwrap_or_else(crate::sys::hostname_short);
+        let label = target.clone().unwrap_or_else(crate::sys::hostname_short);
         match run_flare_models_on_node(&app, target.as_deref(), &args, Duration::from_secs(60))
             .await
         {
@@ -2810,9 +2842,7 @@ async fn gc_cores(
     let mut results = Vec::with_capacity(targets.len());
     let mut all_ok = true;
     for target in targets {
-        let label = target
-            .clone()
-            .unwrap_or_else(crate::sys::hostname_short);
+        let label = target.clone().unwrap_or_else(crate::sys::hostname_short);
         match run_flare_models_on_node(&app, target.as_deref(), &args, Duration::from_secs(120))
             .await
         {
@@ -2876,10 +2906,7 @@ struct ServicesQuery {
     refresh: Option<String>,
 }
 
-async fn list_services(
-    State(app): State<Arc<App>>,
-    Query(query): Query<ServicesQuery>,
-) -> Json {
+async fn list_services(State(app): State<Arc<App>>, Query(query): Query<ServicesQuery>) -> Json {
     let refresh = matches!(query.refresh.as_deref(), Some("1" | "true" | "yes"));
     if refresh {
         let orbit_addrs = crate::ssh::load_orbit_addresses(
@@ -2938,8 +2965,12 @@ async fn register_service(
     Extension(KeyName(key)): Extension<KeyName>,
     bytes: axum::body::Bytes,
 ) -> Result<(StatusCode, Json), ApiError> {
-    let cfg: ServiceConfig = serde_json::from_slice(&bytes)
-        .map_err(|e| ApiError(StatusCode::BAD_REQUEST, format!("invalid request body: {e}")))?;
+    let cfg: ServiceConfig = serde_json::from_slice(&bytes).map_err(|e| {
+        ApiError(
+            StatusCode::BAD_REQUEST,
+            format!("invalid request body: {e}"),
+        )
+    })?;
     if let Some(node) = cfg.node.as_deref().map(str::trim).filter(|s| !s.is_empty())
         && !is_known_cluster_node(&app, node)
     {
@@ -3120,7 +3151,10 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/api/comfy/stop", post(stop_comfy))
         .route("/api/comfy/logs", get(comfy_logs))
         .route("/api/services", get(list_services).post(register_service))
-        .route("/api/services/{id}", get(get_service).delete(deregister_service))
+        .route(
+            "/api/services/{id}",
+            get(get_service).delete(deregister_service),
+        )
         .route("/api/services/{id}/start", post(start_service))
         .route("/api/services/{id}/stop", post(stop_service))
         .route("/api/services/{id}/logs", get(service_logs))
@@ -3453,9 +3487,7 @@ mod tests {
                 .unwrap();
             text.push_str(std::str::from_utf8(frame.data_ref().unwrap()).unwrap());
         }
-        assert!(
-            text.starts_with("event: line\ndata: [rank 0 spark-0] [ PENDING  ] Verify core.")
-        );
+        assert!(text.starts_with("event: line\ndata: [rank 0 spark-0] [ PENDING  ] Verify core."));
         drop(body);
 
         let (status, body) =
@@ -3505,10 +3537,8 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn pre_start_timeout_cleans_up_and_continues() {
-        let directory = std::env::temp_dir().join(format!(
-            "chaldea-control-timeout-{}",
-            std::process::id()
-        ));
+        let directory =
+            std::env::temp_dir().join(format!("chaldea-control-timeout-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&directory);
         let mut keys = Keys::open(&directory).unwrap();
         let secret = keys.create("aurora").unwrap();
@@ -3732,10 +3762,8 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn start_succeeds_via_one_shot_metrics_when_stream_is_down() {
-        let directory = std::env::temp_dir().join(format!(
-            "chaldea-control-fallback-{}",
-            std::process::id()
-        ));
+        let directory =
+            std::env::temp_dir().join(format!("chaldea-control-fallback-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&directory);
         let mut keys = Keys::open(&directory).unwrap();
         let secret = keys.create("aurora").unwrap();
@@ -3776,10 +3804,8 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn running_operation_can_be_cancelled() {
-        let directory = std::env::temp_dir().join(format!(
-            "chaldea-control-cancel-{}",
-            std::process::id()
-        ));
+        let directory =
+            std::env::temp_dir().join(format!("chaldea-control-cancel-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&directory);
         let mut keys = Keys::open(&directory).unwrap();
         let secret = keys.create("aurora").unwrap();
@@ -4087,7 +4113,8 @@ mod tests {
         assert_eq!(body["available"], true);
         assert_eq!(body["version"], "astrolabe 0.1.0");
 
-        let (status, _) = post_json(&router, "/api/benchmark", &secret, r#"{"profile":"bogus"}"#).await;
+        let (status, _) =
+            post_json(&router, "/api/benchmark", &secret, r#"{"profile":"bogus"}"#).await;
         assert_eq!(status, StatusCode::BAD_REQUEST);
 
         let (status, body) = post_json(
@@ -4108,7 +4135,10 @@ mod tests {
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
-        assert_eq!(finished_bench["current"]["state"], "succeeded", "{finished_bench}");
+        assert_eq!(
+            finished_bench["current"]["state"], "succeeded",
+            "{finished_bench}"
+        );
         assert_eq!(finished_bench["current"]["report"]["smoke"]["passed"], 15);
         assert!(
             finished_bench["current"]["discord_card"]
@@ -4259,8 +4289,14 @@ mod tests {
             .iter()
             .position(|l| l.contains("flare orbit run --name glm53f"))
             .unwrap();
-        let comfy_pos = log.iter().position(|l| l.contains("fake-comfy start")).unwrap();
-        assert!(flare_pos < comfy_pos, "Flare must start before ComfyUI: {log:?}");
+        let comfy_pos = log
+            .iter()
+            .position(|l| l.contains("fake-comfy start"))
+            .unwrap();
+        assert!(
+            flare_pos < comfy_pos,
+            "Flare must start before ComfyUI: {log:?}"
+        );
 
         // 2. GET /api/comfy and GET /api/comfy/logs both work.
         let (status, body) = get_json(&router, "/api/comfy", Some(&secret)).await;
@@ -4286,7 +4322,8 @@ mod tests {
         drop(log_body);
 
         // 3. Plain Flare switch while ComfyUI runs succeeds with a KV-cache warning.
-        let (status, body) = post_json(&router, "/api/switch", &secret, r#"{"to":"mimo26f"}"#).await;
+        let (status, body) =
+            post_json(&router, "/api/switch", &secret, r#"{"to":"mimo26f"}"#).await;
         assert_eq!(status, StatusCode::ACCEPTED, "{body}");
         assert!(
             body["warning"]
@@ -4318,7 +4355,10 @@ mod tests {
             .iter()
             .filter_map(Value::as_str)
             .collect();
-        let comfy_stop_pos = log.iter().position(|l| l.contains("fake-comfy stop")).unwrap();
+        let comfy_stop_pos = log
+            .iter()
+            .position(|l| l.contains("fake-comfy stop"))
+            .unwrap();
         let flare_stop_pos = log
             .iter()
             .position(|l| l.contains("flare orbit stop mimo26f"))
@@ -4330,8 +4370,13 @@ mod tests {
 
         // 6. Full restart brings both back cleanly.
         busy_jobs.store(0, Ordering::Relaxed);
-        let (status, _) =
-            post_json(&router, "/api/full/restart", &secret, r#"{"group":"glm53f"}"#).await;
+        let (status, _) = post_json(
+            &router,
+            "/api/full/restart",
+            &secret,
+            r#"{"group":"glm53f"}"#,
+        )
+        .await;
         assert_eq!(status, StatusCode::ACCEPTED);
         let op = finished(&router, &secret).await;
         assert_eq!(op["state"], "succeeded", "{op}");
@@ -4503,8 +4548,13 @@ mod tests {
         let (status, _) = post_json(&router, "/api/maintenance/update", &secret, "{}").await;
         assert_eq!(status, StatusCode::CONFLICT);
 
-        let (status, body) =
-            post_json(&router, "/api/maintenance/update", &secret, r#"{"force":true}"#).await;
+        let (status, body) = post_json(
+            &router,
+            "/api/maintenance/update",
+            &secret,
+            r#"{"force":true}"#,
+        )
+        .await;
         assert_eq!(status, StatusCode::ACCEPTED, "{body}");
 
         let mut job = Value::Null;
@@ -4525,8 +4575,13 @@ mod tests {
         );
 
         // Explicitly confirm reboot.
-        let (status, body) =
-            post_json(&router, "/api/maintenance/reboot", &secret, r#"{"force":true}"#).await;
+        let (status, body) = post_json(
+            &router,
+            "/api/maintenance/reboot",
+            &secret,
+            r#"{"force":true}"#,
+        )
+        .await;
         assert_eq!(status, StatusCode::ACCEPTED, "{body}");
 
         for _ in 0..80 {
@@ -4542,8 +4597,13 @@ mod tests {
         assert!(reboot_flag.exists());
 
         // Dismiss path check: start another update and dismiss without rebooting.
-        let (status, _) =
-            post_json(&router, "/api/maintenance/update", &secret, r#"{"force":true}"#).await;
+        let (status, _) = post_json(
+            &router,
+            "/api/maintenance/update",
+            &secret,
+            r#"{"force":true}"#,
+        )
+        .await;
         assert_eq!(status, StatusCode::ACCEPTED);
         for _ in 0..80 {
             let (_, body) = get_json(&router, "/api/maintenance", Some(&secret)).await;
@@ -4690,7 +4750,8 @@ RECIPE = Recipe(
         ));
         let router = router(app);
 
-        let (status, cat) = get_json(&router, "/api/catalog/recipes?refresh=1", Some(&secret)).await;
+        let (status, cat) =
+            get_json(&router, "/api/catalog/recipes?refresh=1", Some(&secret)).await;
         assert_eq!(status, StatusCode::OK);
         let recipes = cat["recipes"].as_array().unwrap();
         assert_eq!(recipes.len(), 3, "{cat}");
@@ -4807,8 +4868,16 @@ RECIPE = Recipe(
             }
             tokio::time::sleep(Duration::from_millis(25)).await;
         }
-        assert!(cores_dir.join("Qwen3.8-Flash-Next-CSF-QAD-FLARE-gb10-tp2").is_dir());
-        assert!(!models_dir.join("Qwen3.8-Flash-Next-CSF-QAD-FLARE-gb10-tp2").exists());
+        assert!(
+            cores_dir
+                .join("Qwen3.8-Flash-Next-CSF-QAD-FLARE-gb10-tp2")
+                .is_dir()
+        );
+        assert!(
+            !models_dir
+                .join("Qwen3.8-Flash-Next-CSF-QAD-FLARE-gb10-tp2")
+                .exists()
+        );
 
         let (status, del_core) = post_json(
             &router,
@@ -4819,10 +4888,19 @@ RECIPE = Recipe(
         .await;
         assert_eq!(status, StatusCode::OK, "{del_core}");
         assert_eq!(del_core["target"], "cores");
-        assert!(!cores_dir.join("Qwen3.8-Flash-Next-CSF-QAD-FLARE-gb10-tp2").exists());
+        assert!(
+            !cores_dir
+                .join("Qwen3.8-Flash-Next-CSF-QAD-FLARE-gb10-tp2")
+                .exists()
+        );
 
         // Inspect rejects invalid HF links with 400.
-        let (status, _) = get_json(&router, "/api/catalog/cores/inspect?url=not-a-repo", Some(&secret)).await;
+        let (status, _) = get_json(
+            &router,
+            "/api/catalog/cores/inspect?url=not-a-repo",
+            Some(&secret),
+        )
+        .await;
         assert_eq!(status, StatusCode::BAD_REQUEST);
 
         // Download mode "flare" runs `flare download <repo> --revision <rev>` cleanly.
@@ -5164,8 +5242,14 @@ RECIPE = Recipe(
         assert!(cmd_str.contains("--nodes spark-2,spark-3"), "{cmd_str}");
         assert!(cmd_str.contains("--name qwen38"), "{cmd_str}");
         assert!(cmd_str.contains("--persistent"), "{cmd_str}");
-        assert!(cmd_str.contains("--embedding-table-storage disk"), "{cmd_str}");
-        assert!(cmd_str.contains("--lossless-kv-compression gpu"), "{cmd_str}");
+        assert!(
+            cmd_str.contains("--embedding-table-storage disk"),
+            "{cmd_str}"
+        );
+        assert!(
+            cmd_str.contains("--lossless-kv-compression gpu"),
+            "{cmd_str}"
+        );
 
         let (status, _) = post_json(
             &router,
@@ -5192,13 +5276,10 @@ RECIPE = Recipe(
         .await;
         assert_eq!(status, StatusCode::OK, "{dry}");
         assert_eq!(dry["ok"], true);
-        assert!(
-            dry["output"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .any(|l| l.as_str().is_some_and(|s| s.contains("dry-run placement ok")))
-        );
+        assert!(dry["output"].as_array().unwrap().iter().any(|l| {
+            l.as_str()
+                .is_some_and(|s| s.contains("dry-run placement ok"))
+        }));
 
         // 3. DELETE /api/groups/{name}: refuses running group (409), removes stopped group (200).
         let (status, _) = delete_json(&router, "/api/groups/glm", &secret).await;
@@ -5587,10 +5668,7 @@ RECIPE = Recipe(
         assert_eq!(status, StatusCode::OK, "{pl}");
         assert_eq!(pl["topology"]["kind"], "ring");
         assert_eq!(pl["placements"].as_array().unwrap().len(), 1);
-        assert_eq!(
-            pl["placements"][0]["nodes"],
-            json!(["spark-2", "spark-3"])
-        );
+        assert_eq!(pl["placements"][0]["nodes"], json!(["spark-2", "spark-3"]));
         assert_eq!(pl["placements"][0]["port_suggestion"], 7779);
 
         // 2. Command builder auto-selects `--roce-chain` for TP3 arc; keeps cold-storage path
@@ -5609,7 +5687,10 @@ RECIPE = Recipe(
         .await;
         assert_eq!(status, StatusCode::OK, "{built_stage}");
         assert_eq!(built_stage["roce_flag"], "--roce-chain");
-        assert_eq!(built_stage["args"][0], "/mnt/models/qwen38/model.safetensors");
+        assert_eq!(
+            built_stage["args"][0],
+            "/mnt/models/qwen38/model.safetensors"
+        );
 
         let (status, built) = post_json(
             &router,
@@ -5626,7 +5707,10 @@ RECIPE = Recipe(
         .await;
         assert_eq!(status, StatusCode::OK, "{built}");
         assert_eq!(built["roce_flag"], "--roce-chain");
-        assert_eq!(built["args"][0], "spark-1:/mnt/models/qwen38/model.safetensors");
+        assert_eq!(
+            built["args"][0],
+            "spark-1:/mnt/models/qwen38/model.safetensors"
+        );
 
         // Diagonal TP2 (`spark-0, spark-2`) is rejected on a ring.
         let (status, _) = post_json(
@@ -5745,12 +5829,18 @@ RECIPE = Recipe(
         std::fs::write(&log_file, "booting comfy\nready on 7676\n").unwrap();
         std::fs::write(
             &start_script,
-            format!("#!/bin/sh\ntouch '{}'\necho started\n", running_marker.display()),
+            format!(
+                "#!/bin/sh\ntouch '{}'\necho started\n",
+                running_marker.display()
+            ),
         )
         .unwrap();
         std::fs::write(
             &stop_script,
-            format!("#!/bin/sh\nrm -f '{}'\necho stopped\n", running_marker.display()),
+            format!(
+                "#!/bin/sh\nrm -f '{}'\necho stopped\n",
+                running_marker.display()
+            ),
         )
         .unwrap();
         std::fs::set_permissions(&start_script, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -5902,7 +5992,8 @@ RECIPE = Recipe(
                 .is_empty()
         );
         assert_eq!(
-            app.services.overlapping_warnings(&["spark-2".into(), "spark-3".into()]),
+            app.services
+                .overlapping_warnings(&["spark-2".into(), "spark-3".into()]),
             vec![("Nemotron Embed".into(), "spark-2".into())]
         );
 
@@ -5996,7 +6087,10 @@ RECIPE = Recipe(
         assert!(!cfg_text.contains("do-not-expose"));
         assert_eq!(cfg_json["gateway_hooks"][0]["name"], "dsh-push");
         assert_eq!(cfg_json["gateway_hooks"][0]["has_token"], true);
-        assert_eq!(cfg_json["gateway_hooks"][0]["header_names"], json!(["X-Secret"]));
+        assert_eq!(
+            cfg_json["gateway_hooks"][0]["header_names"],
+            json!(["X-Secret"])
+        );
 
         // 2. GET /api/gateway before any sync.
         let (status, gw_before) = get_json(&router, "/api/gateway", Some(&secret)).await;
@@ -6007,8 +6101,13 @@ RECIPE = Recipe(
         let (status, _) =
             post_json(&router, "/api/gateway/sync", &secret, r#"{"hook":"nope"}"#).await;
         assert_eq!(status, StatusCode::NOT_FOUND);
-        let (status, _) =
-            post_json(&router, "/api/gateway/sync", &secret, r#"{"hook":"disabled-gw"}"#).await;
+        let (status, _) = post_json(
+            &router,
+            "/api/gateway/sync",
+            &secret,
+            r#"{"hook":"disabled-gw"}"#,
+        )
+        .await;
         assert_eq!(status, StatusCode::CONFLICT);
 
         // 4. POST /api/gateway/sync fires configured hook and records audit.
@@ -6060,10 +6159,8 @@ RECIPE = Recipe(
 
     #[tokio::test(flavor = "multi_thread")]
     async fn cancellation_during_graceful_drain_aborts_cleanly() {
-        let directory = std::env::temp_dir().join(format!(
-            "chaldea-drain-cancel-{}",
-            std::process::id()
-        ));
+        let directory =
+            std::env::temp_dir().join(format!("chaldea-drain-cancel-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&directory);
         let mut keys = Keys::open(&directory).unwrap();
         let secret = keys.create("aurora").unwrap();
@@ -6133,10 +6230,7 @@ RECIPE = Recipe(
 
     #[tokio::test(flavor = "multi_thread")]
     async fn concurrent_key_reload_and_auth_requests_honor_revocation() {
-        let dir = std::env::temp_dir().join(format!(
-            "chaldea-key-race-{}",
-            std::process::id()
-        ));
+        let dir = std::env::temp_dir().join(format!("chaldea-key-race-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let mut keys = Keys::open(&dir).unwrap();

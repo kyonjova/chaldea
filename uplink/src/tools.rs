@@ -380,7 +380,8 @@ async fn query_upstream(tool: &ResolvedTool) -> UpstreamInfo {
                 },
                 _ => {
                     // Fallback to latest commit on repos without published GitHub Releases.
-                    let commit_url = format!("https://api.github.com/repos/{repo}/commits?per_page=1");
+                    let commit_url =
+                        format!("https://api.github.com/repos/{repo}/commits?per_page=1");
                     match fetch_json_via_curl(&commit_url).await {
                         Ok(v) => {
                             let first = v.as_array().and_then(|a| a.first());
@@ -391,7 +392,9 @@ async fn query_upstream(tool: &ResolvedTool) -> UpstreamInfo {
                                 published_at: first
                                     .and_then(|c| c["commit"]["committer"]["date"].as_str())
                                     .map(str::to_owned),
-                                url: first.and_then(|c| c["html_url"].as_str()).map(str::to_owned),
+                                url: first
+                                    .and_then(|c| c["html_url"].as_str())
+                                    .map(str::to_owned),
                                 error: None,
                             }
                         }
@@ -485,11 +488,7 @@ pub fn compare_update(
 
 /// Probe all configured companion tools; when `check_updates` is true, also fetch cached upstream
 /// versions for tools whose `check != none`.
-pub async fn probe_all(
-    config: &Config,
-    cache: &ToolCache,
-    check_updates: bool,
-) -> Vec<ToolStatus> {
+pub async fn probe_all(config: &Config, cache: &ToolCache, check_updates: bool) -> Vec<ToolStatus> {
     let registry = resolve_registry(config);
     let mut out = Vec::with_capacity(registry.len());
     for tool in registry {
@@ -633,11 +632,17 @@ mod tests {
         );
         // Strip ANSI and pick real semver line from multi-line `hf version` and `corona --help`.
         assert_eq!(
-            extract_version_line("\x1b[32m✓ hf version\x1b[0m\nhuggingface_hub version: 1.2.3\n", ""),
+            extract_version_line(
+                "\x1b[32m✓ hf version\x1b[0m\nhuggingface_hub version: 1.2.3\n",
+                ""
+            ),
             Some("huggingface_hub version: 1.2.3".to_owned())
         );
         assert_eq!(
-            extract_version_line("corona 0.1.0 — Modular NVIDIA GPU dashboard\n\nUSAGE:\n", ""),
+            extract_version_line(
+                "corona 0.1.0 — Modular NVIDIA GPU dashboard\n\nUSAGE:\n",
+                ""
+            ),
             Some("corona 0.1.0".to_owned())
         );
     }

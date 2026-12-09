@@ -886,7 +886,11 @@ fn validate_request(req: &BenchmarkRequest) -> Result<ValidatedRequest, BenchErr
             THINKING_MODES.join(", ")
         )));
     }
-    let agg_mode = match req.agg_mode.as_deref().map(|s| s.trim().to_ascii_lowercase()) {
+    let agg_mode = match req
+        .agg_mode
+        .as_deref()
+        .map(|s| s.trim().to_ascii_lowercase())
+    {
         Some(m) if !m.is_empty() => {
             if !AGG_MODES.contains(&m.as_str()) {
                 return Err(BenchError::BadRequest(format!(
@@ -902,7 +906,9 @@ fn validate_request(req: &BenchmarkRequest) -> Result<ValidatedRequest, BenchErr
     if let Some(n) = req.eval_runs
         && !(1..=1000).contains(&n)
     {
-        return Err(BenchError::BadRequest("eval_runs must be in 1..=1000".into()));
+        return Err(BenchError::BadRequest(
+            "eval_runs must be in 1..=1000".into(),
+        ));
     }
     if let Some(n) = req.eval_concurrency
         && !(1..=256).contains(&n)
@@ -1366,13 +1372,16 @@ pub fn parse_astrolabe_report(report: &Value) -> ParsedBenchmarkResults {
             if !ev.is_object() {
                 continue;
             }
-            let wilson_ci_95 = ev.get("wilson_ci_95").and_then(Value::as_array).and_then(|arr| {
-                if arr.len() == 2 {
-                    Some((arr[0].as_f64()?, arr[1].as_f64()?))
-                } else {
-                    None
-                }
-            });
+            let wilson_ci_95 = ev
+                .get("wilson_ci_95")
+                .and_then(Value::as_array)
+                .and_then(|arr| {
+                    if arr.len() == 2 {
+                        Some((arr[0].as_f64()?, arr[1].as_f64()?))
+                    } else {
+                        None
+                    }
+                });
             let mut label_counts = std::collections::BTreeMap::new();
             if let Some(obj) = ev.get("label_counts").and_then(Value::as_object) {
                 for (k, v) in obj {
@@ -1402,10 +1411,8 @@ pub fn parse_astrolabe_report(report: &Value) -> ParsedBenchmarkResults {
                     .unwrap_or(0) as usize,
                 ok_runs: ev.get("ok_runs").and_then(Value::as_u64).unwrap_or(0) as usize,
                 failed_runs: ev.get("failed_runs").and_then(Value::as_u64).unwrap_or(0) as usize,
-                correct_count: ev
-                    .get("correct_count")
-                    .and_then(Value::as_u64)
-                    .unwrap_or(0) as usize,
+                correct_count: ev.get("correct_count").and_then(Value::as_u64).unwrap_or(0)
+                    as usize,
                 finished_count: ev
                     .get("finished_count")
                     .and_then(Value::as_u64)
@@ -1437,7 +1444,11 @@ pub fn parse_astrolabe_report(report: &Value) -> ParsedBenchmarkResults {
                 .unwrap_or_default();
             out.headline.push(format!(
                 "{}: {}/{} ({:.1}%{ci}) · {:.1} tok/s",
-                pe.profile_id, pe.correct_count, pe.completed_runs, pe.pass_rate_pct, pe.aggregate_tok_s
+                pe.profile_id,
+                pe.correct_count,
+                pe.completed_runs,
+                pe.pass_rate_pct,
+                pe.aggregate_tok_s
             ));
             out.evals.push(pe);
         }
@@ -1467,10 +1478,8 @@ pub fn parse_astrolabe_report(report: &Value) -> ParsedBenchmarkResults {
                         percent: c.get("percent").and_then(Value::as_f64).unwrap_or(0.0),
                         pass_count: c.get("pass_count").and_then(Value::as_u64).unwrap_or(0)
                             as usize,
-                        partial_count: c
-                            .get("partial_count")
-                            .and_then(Value::as_u64)
-                            .unwrap_or(0) as usize,
+                        partial_count: c.get("partial_count").and_then(Value::as_u64).unwrap_or(0)
+                            as usize,
                         fail_count: c.get("fail_count").and_then(Value::as_u64).unwrap_or(0)
                             as usize,
                     })
@@ -1590,7 +1599,13 @@ pub fn parse_astrolabe_report(report: &Value) -> ParsedBenchmarkResults {
         let score_part = match (pte.final_score, pte.rating.as_deref()) {
             (Some(sc), Some(r)) => format!("{sc:.1} ({r})"),
             (Some(sc), None) => format!("{sc:.1}"),
-            _ => if pte.ok { "PASS".into() } else { "FAIL".into() },
+            _ => {
+                if pte.ok {
+                    "PASS".into()
+                } else {
+                    "FAIL".into()
+                }
+            }
         };
         out.headline.push(format!(
             "tool-eval: {score_part} · {}/{} pass ({} partial, {} fail)",
@@ -1617,10 +1632,8 @@ pub fn parse_astrolabe_report(report: &Value) -> ParsedBenchmarkResults {
                             as usize,
                         prompts_ok: c.get("prompts_ok").and_then(Value::as_u64).unwrap_or(0)
                             as usize,
-                        prompts_failed: c
-                            .get("prompts_failed")
-                            .and_then(Value::as_u64)
-                            .unwrap_or(0) as usize,
+                        prompts_failed: c.get("prompts_failed").and_then(Value::as_u64).unwrap_or(0)
+                            as usize,
                         turns_completed: c
                             .get("turns_completed")
                             .and_then(Value::as_u64)
@@ -1675,10 +1688,8 @@ pub fn parse_astrolabe_report(report: &Value) -> ParsedBenchmarkResults {
                             as usize,
                         prompts_ok: c.get("prompts_ok").and_then(Value::as_u64).unwrap_or(0)
                             as usize,
-                        prompts_failed: c
-                            .get("prompts_failed")
-                            .and_then(Value::as_u64)
-                            .unwrap_or(0) as usize,
+                        prompts_failed: c.get("prompts_failed").and_then(Value::as_u64).unwrap_or(0)
+                            as usize,
                         wall_s: c.get("wall_s").and_then(Value::as_f64).unwrap_or(0.0),
                         aggregate_tok_s: c
                             .get("aggregate_tok_s")
@@ -1927,7 +1938,9 @@ pub async fn start(
         }
         let mut state = app.bench.state.lock().unwrap();
         if state.current.as_ref().is_some_and(|r| r.state == "running") {
-            return Err(BenchError::Conflict("a benchmark is already running".into()));
+            return Err(BenchError::Conflict(
+                "a benchmark is already running".into(),
+            ));
         }
         let id = app.bench.next.fetch_add(1, Ordering::Relaxed) + 1;
         let run = BenchmarkRun {
@@ -2250,10 +2263,12 @@ pub fn prune_benchmark_reports(report_dir: &Path, keep_files: usize, retention_d
     let Ok(entries) = std::fs::read_dir(report_dir) else {
         return;
     };
-    let cutoff = (retention_days > 0).then(|| {
-        std::time::SystemTime::now()
-            .checked_sub(Duration::from_secs(retention_days.saturating_mul(86_400)))
-    }).flatten();
+    let cutoff = (retention_days > 0)
+        .then(|| {
+            std::time::SystemTime::now()
+                .checked_sub(Duration::from_secs(retention_days.saturating_mul(86_400)))
+        })
+        .flatten();
 
     let mut files: Vec<(std::time::SystemTime, PathBuf)> = Vec::new();
     for entry in entries.flatten() {
@@ -2580,7 +2595,10 @@ mod tests {
         let v = validate_request(&req).unwrap();
         assert_eq!(v.suites, vec!["speed-bench", "speed-bench-throughput"]);
         assert_eq!(v.eval_options.speed_bench_per_category, Some(5));
-        assert_eq!(v.eval_options.speed_bench_categories, vec!["coding", "math", "rag"]);
+        assert_eq!(
+            v.eval_options.speed_bench_categories,
+            vec!["coding", "math", "rag"]
+        );
         assert_eq!(v.eval_options.speed_bench_isls, vec!["1k", "8k", "32k"]);
         assert_eq!(
             v.eval_options.speed_bench_entropies,
@@ -2591,21 +2609,27 @@ mod tests {
         assert_eq!(v.eval_options.speed_bench_skip_gated, Some(true));
 
         // Reject invalid ISL, entropy, and category characters.
-        assert!(validate_request(&BenchmarkRequest {
-            speed_bench_isls: Some(vec!["999k".into()]),
-            ..Default::default()
-        })
-        .is_err());
-        assert!(validate_request(&BenchmarkRequest {
-            speed_bench_entropies: Some(vec!["random".into()]),
-            ..Default::default()
-        })
-        .is_err());
-        assert!(validate_request(&BenchmarkRequest {
-            speed_bench_categories: Some(vec!["bad;cat".into()]),
-            ..Default::default()
-        })
-        .is_err());
+        assert!(
+            validate_request(&BenchmarkRequest {
+                speed_bench_isls: Some(vec!["999k".into()]),
+                ..Default::default()
+            })
+            .is_err()
+        );
+        assert!(
+            validate_request(&BenchmarkRequest {
+                speed_bench_entropies: Some(vec!["random".into()]),
+                ..Default::default()
+            })
+            .is_err()
+        );
+        assert!(
+            validate_request(&BenchmarkRequest {
+                speed_bench_categories: Some(vec!["bad;cat".into()]),
+                ..Default::default()
+            })
+            .is_err()
+        );
 
         let raw = json!({
             "provenance": {
@@ -2692,6 +2716,10 @@ mod tests {
 
         let joined = parsed.headline.join("\n");
         assert!(joined.contains("speed-bench: 1 domains · macro τ=2.84 · MTP 64.2% · 118.4 tok/s"));
-        assert!(joined.contains("speed-bench-throughput: 1 cells · peak 412.5 tok/s · peak 890 GB/s eff BW"));
+        assert!(
+            joined.contains(
+                "speed-bench-throughput: 1 cells · peak 412.5 tok/s · peak 890 GB/s eff BW"
+            )
+        );
     }
 }

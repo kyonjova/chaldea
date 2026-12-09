@@ -96,8 +96,8 @@ impl HostReader {
             let d_idle = curr.idle.saturating_sub(prev.idle);
             let d_total = curr.total.saturating_sub(prev.total);
             if d_total > 0 {
-                cpu_pct = (100.0 * (1.0 - (d_idle as f64 / d_total as f64)))
-                    .clamp(0.0, 100.0) as f32;
+                cpu_pct =
+                    (100.0 * (1.0 - (d_idle as f64 / d_total as f64))).clamp(0.0, 100.0) as f32;
             }
         }
         self.prev_ticks = now_ticks;
@@ -264,7 +264,8 @@ fn read_rdma_bytes() -> Option<(u64, u64)> {
         };
         for port in ports.flatten() {
             let counters = port.path().join("counters");
-            let r = read_trimmed(&counters.join("port_rcv_data")).and_then(|s| s.parse::<u64>().ok());
+            let r =
+                read_trimmed(&counters.join("port_rcv_data")).and_then(|s| s.parse::<u64>().ok());
             let t =
                 read_trimmed(&counters.join("port_xmit_data")).and_then(|s| s.parse::<u64>().ok());
             if let (Some(r), Some(t)) = (r, t) {
@@ -472,8 +473,8 @@ fn read_hwmon_sensors() -> (Option<f32>, Option<f32>) {
                 acpi_max_temp = Some(acpi_max_temp.map_or(c, |m| m.max(c)));
             }
         } else if drv == "power_meter"
-            && let Some(uw) = read_trimmed(&dir.join("power1_average"))
-                .and_then(|s| s.parse::<u64>().ok())
+            && let Some(uw) =
+                read_trimmed(&dir.join("power1_average")).and_then(|s| s.parse::<u64>().ok())
         {
             let watts = uw as f32 / 1_000_000.0;
             let oem = read_trimmed(&dir.join("power1_oem_info"))

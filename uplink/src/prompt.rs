@@ -141,7 +141,8 @@ pub fn complete_path_candidates(input: &str) -> (String, Vec<String>) {
     }
 
     let rebuild = |leaf: &str, append_slash: bool| -> String {
-        let joined = if dir_str == "." && !expanded.starts_with("./") && !expanded.starts_with('/') {
+        let joined = if dir_str == "." && !expanded.starts_with("./") && !expanded.starts_with('/')
+        {
             leaf.to_owned()
         } else if dir_str == "/" {
             format!("/{leaf}")
@@ -303,7 +304,11 @@ pub fn prompt_path(question: &str, default: &str) -> io::Result<String> {
                     let shown: Vec<&str> = candidates.iter().take(16).map(String::as_str).collect();
                     let extra = candidates.len().saturating_sub(shown.len());
                     if extra > 0 {
-                        writeln!(stdout, "  {DIM}{}  (+{extra} more){RESET}", shown.join("  "))?;
+                        writeln!(
+                            stdout,
+                            "  {DIM}{}  (+{extra} more){RESET}",
+                            shown.join("  ")
+                        )?;
                     } else {
                         writeln!(stdout, "  {DIM}{}{RESET}", shown.join("  "))?;
                     }
@@ -415,7 +420,11 @@ pub fn prompt_checkboxes(title: &str, items: &[(String, String, bool)]) -> io::R
         write!(stdout, "\r\x1b[2K{BOLD}{title_fit}{RESET}\r\n")?;
         for (idx, (label, desc, _)) in items.iter().enumerate() {
             let is_cur = idx == cursor;
-            let arrow = if is_cur { format!("{CYAN}▸{RESET}") } else { " ".to_owned() };
+            let arrow = if is_cur {
+                format!("{CYAN}▸{RESET}")
+            } else {
+                " ".to_owned()
+            };
             let box_str = if checked[idx] {
                 format!("{GREEN}[x]{RESET}")
             } else {
@@ -458,7 +467,11 @@ pub fn prompt_checkboxes(title: &str, items: &[(String, String, bool)]) -> io::R
                 return Err(io::Error::new(io::ErrorKind::Interrupted, "aborted"));
             }
             Some(Key::Up) | Some(Key::Char('k')) => {
-                cursor = if cursor == 0 { items.len() - 1 } else { cursor - 1 };
+                cursor = if cursor == 0 {
+                    items.len() - 1
+                } else {
+                    cursor - 1
+                };
             }
             Some(Key::Down) | Some(Key::Char('j')) => {
                 cursor = (cursor + 1) % items.len();
@@ -554,7 +567,11 @@ pub fn prompt_select(
         match decode_key(&buf[..n]) {
             Some(Key::CtrlC) | Some(Key::Esc) | Some(Key::Char('q')) => return Ok(None),
             Some(Key::Up) | Some(Key::Char('k')) => {
-                cursor = if cursor == 0 { items.len() - 1 } else { cursor - 1 };
+                cursor = if cursor == 0 {
+                    items.len() - 1
+                } else {
+                    cursor - 1
+                };
             }
             Some(Key::Down) | Some(Key::Char('j')) => {
                 cursor = (cursor + 1) % items.len();

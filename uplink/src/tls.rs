@@ -252,9 +252,10 @@ pub fn generate_self_signed(
 
     // 1. Ephemeral local CA (private key discarded immediately after signing the leaf cert).
     let mut ca_params = CertificateParams::default();
-    ca_params
-        .distinguished_name
-        .push(DnType::CommonName, format!("chaldea-local-ca ({local_host})"));
+    ca_params.distinguished_name.push(
+        DnType::CommonName,
+        format!("chaldea-local-ca ({local_host})"),
+    );
     ca_params.is_ca = IsCa::Ca(BasicConstraints::Constrained(0));
     ca_params.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
     ca_params.not_before = not_before;
@@ -349,7 +350,11 @@ mod tests {
         assert!(generated.cert_path.is_file());
         assert!(generated.key_path.is_file());
         assert_eq!(
-            fs::metadata(&generated.key_path).unwrap().permissions().mode() & 0o777,
+            fs::metadata(&generated.key_path)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
             0o600
         );
         assert!(generated.sans.contains(&"127.0.0.1".to_owned()));

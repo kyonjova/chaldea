@@ -214,7 +214,9 @@ pub fn discover_environment(
         }
     };
     let flare_path = find_executable("flare");
-    let flare_version = flare_path.as_deref().and_then(|p| probe_version(p, "--version"));
+    let flare_version = flare_path
+        .as_deref()
+        .and_then(|p| probe_version(p, "--version"));
 
     EnvironmentDiscovery {
         hostname: sys::hostname_short(),
@@ -311,12 +313,21 @@ pub fn render_uplink_toml(p: &RenderedConfigParams) -> String {
 
     if let (Some(cert), Some(key)) = (&p.tls_cert, &p.tls_key) {
         out.push_str("\n[tls]\n");
-        out.push_str(&format!("cert = {}\n", toml_quote(&cert.display().to_string())));
-        out.push_str(&format!("key = {}\n", toml_quote(&key.display().to_string())));
+        out.push_str(&format!(
+            "cert = {}\n",
+            toml_quote(&cert.display().to_string())
+        ));
+        out.push_str(&format!(
+            "key = {}\n",
+            toml_quote(&key.display().to_string())
+        ));
     }
 
     out.push_str("\n[topology]\n");
-    out.push_str(&format!("kind = {}\n", toml_quote(p.topology_kind.as_str())));
+    out.push_str(&format!(
+        "kind = {}\n",
+        toml_quote(p.topology_kind.as_str())
+    ));
     if !p.topology_nodes.is_empty() {
         let nodes: Vec<String> = p.topology_nodes.iter().map(|n| toml_quote(n)).collect();
         out.push_str(&format!("nodes = [{}]\n", nodes.join(", ")));
@@ -420,10 +431,7 @@ fn valid_unix_user(user: &str) -> bool {
 }
 
 fn current_username() -> Option<String> {
-    if let Ok(out) = Command::new("id")
-        .arg("-un")
-        .stdin(Stdio::null())
-        .output()
+    if let Ok(out) = Command::new("id").arg("-un").stdin(Stdio::null()).output()
         && out.status.success()
     {
         let u = String::from_utf8_lossy(&out.stdout).trim().to_owned();
@@ -538,7 +546,8 @@ fn install_root_helpers_local(helpers: &[RootHelperSpec], user: &str) -> Result<
     let tmp_dir = make_private_temp_dir("chaldea-helpers")?;
 
     let result = (|| -> Result<(), Failure> {
-        let mut staged: Vec<(PathBuf, PathBuf, &RootHelperSpec)> = Vec::with_capacity(helpers.len());
+        let mut staged: Vec<(PathBuf, PathBuf, &RootHelperSpec)> =
+            Vec::with_capacity(helpers.len());
         for (idx, h) in helpers.iter().enumerate() {
             let sudoers_content = (h.render_sudoers)(user)?;
             let tmp_script = tmp_dir.join(format!("helper-{idx}.sh"));
@@ -560,11 +569,9 @@ fn install_root_helpers_local(helpers: &[RootHelperSpec], user: &str) -> Result<
                 .arg(tmp_sudoers)
                 .status()?;
             if !visudo.success() {
-                return Err(format!(
-                    "visudo rejected generated sudoers for {}",
-                    h.sudoers_dst
-                )
-                .into());
+                return Err(
+                    format!("visudo rejected generated sudoers for {}", h.sudoers_dst).into(),
+                );
             }
             let s_rc = Command::new("sudo")
                 .args(["install", "-o", "root", "-g", "root", "-m", "0755"])
@@ -980,7 +987,12 @@ fn install_comfy_on_peer(
     let setup_b64 = encode_base64(COMFY_SETUP_SCRIPT.as_bytes());
     let dir_q = shell_single_quote(&remote_comfy_dir.display().to_string());
     let storage_arg = storage_dir
-        .map(|s| format!(" --storage-dir {}", shell_single_quote(&s.display().to_string())))
+        .map(|s| {
+            format!(
+                " --storage-dir {}",
+                shell_single_quote(&s.display().to_string())
+            )
+        })
         .unwrap_or_default();
 
     let remote = format!(
@@ -1195,10 +1207,22 @@ pub fn run_init(config_dir: &Path, opts: InitOptions) -> Result<(), Failure> {
     );
     println!(
         "  Tools:      astrolabe={}  hf={}  corona={}  docker={}",
-        if disc.astrolabe_path.is_some() { "yes" } else { "no" },
+        if disc.astrolabe_path.is_some() {
+            "yes"
+        } else {
+            "no"
+        },
         if disc.hf_path.is_some() { "yes" } else { "no" },
-        if disc.corona_path.is_some() { "yes" } else { "no" },
-        if disc.docker_path.is_some() { "yes" } else { "no" }
+        if disc.corona_path.is_some() {
+            "yes"
+        } else {
+            "no"
+        },
+        if disc.docker_path.is_some() {
+            "yes"
+        } else {
+            "no"
+        }
     );
     println!();
 
@@ -1210,7 +1234,10 @@ pub fn run_init(config_dir: &Path, opts: InitOptions) -> Result<(), Failure> {
     if config_path.exists() && !opts.force {
         if interactive {
             if !prompt_yes_no(
-                &format!("{} already exists. Overwrite (backing up old file)?", config_path.display()),
+                &format!(
+                    "{} already exists. Overwrite (backing up old file)?",
+                    config_path.display()
+                ),
                 false,
             )? {
                 println!("Keeping existing {}.", config_path.display());
@@ -1253,9 +1280,18 @@ pub fn run_init(config_dir: &Path, opts: InitOptions) -> Result<(), Failure> {
     };
     let topo_str = if interactive {
         let choices = vec![
-            ("ring".to_owned(), "direct CX-7 cables wired in a closed loop (e.g. 4 Sparks)".to_owned()),
-            ("chain".to_owned(), "direct CX-7 cables wired in an open daisy-chain".to_owned()),
-            ("switched".to_owned(), "all nodes connected via a RoCE/InfiniBand switch".to_owned()),
+            (
+                "ring".to_owned(),
+                "direct CX-7 cables wired in a closed loop (e.g. 4 Sparks)".to_owned(),
+            ),
+            (
+                "chain".to_owned(),
+                "direct CX-7 cables wired in an open daisy-chain".to_owned(),
+            ),
+            (
+                "switched".to_owned(),
+                "all nodes connected via a RoCE/InfiniBand switch".to_owned(),
+            ),
         ];
         let initial = match default_topo.as_str() {
             "ring" => 0,
@@ -1274,10 +1310,9 @@ pub fn run_init(config_dir: &Path, opts: InitOptions) -> Result<(), Failure> {
         "chain" => TopologyKind::Chain,
         "switched" => TopologyKind::Switched,
         other => {
-            return Err(format!(
-                "invalid topology '{other}' (expected ring, chain, or switched)"
-            )
-            .into());
+            return Err(
+                format!("invalid topology '{other}' (expected ring, chain, or switched)").into(),
+            );
         }
     };
 
@@ -1358,7 +1393,10 @@ pub fn run_init(config_dir: &Path, opts: InitOptions) -> Result<(), Failure> {
     let install_systemd = if opts.install_systemd {
         true
     } else if interactive {
-        prompt_yes_no("Install systemd user unit (~/.config/systemd/user/chaldea-uplink.service)?", false)?
+        prompt_yes_no(
+            "Install systemd user unit (~/.config/systemd/user/chaldea-uplink.service)?",
+            false,
+        )?
     } else {
         false
     };
@@ -1377,7 +1415,10 @@ pub fn run_init(config_dir: &Path, opts: InitOptions) -> Result<(), Failure> {
 
     let want_purge = if opts.install_purge {
         true
-    } else if interactive && (disc.purge_script.is_none() || !Path::new("/usr/local/sbin/chaldea-drop-caches").is_file()) {
+    } else if interactive
+        && (disc.purge_script.is_none()
+            || !Path::new("/usr/local/sbin/chaldea-drop-caches").is_file())
+    {
         prompt_yes_no(
             "Install cluster cache-purge helpers (chaldea-drop-caches + chaldea-purge-all + passwordless sudoers)?",
             true,
@@ -1451,7 +1492,11 @@ pub fn run_init(config_dir: &Path, opts: InitOptions) -> Result<(), Failure> {
                 .iter()
                 .map(|n| {
                     let is_local = n == &disc.hostname;
-                    let note = if is_local { "controller (local)".to_owned() } else { "peer (via SSH)".to_owned() };
+                    let note = if is_local {
+                        "controller (local)".to_owned()
+                    } else {
+                        "peer (via SSH)".to_owned()
+                    };
                     (n.clone(), note, is_local)
                 })
                 .collect();
@@ -1459,7 +1504,10 @@ pub fn run_init(config_dir: &Path, opts: InitOptions) -> Result<(), Failure> {
                 "Select cluster node(s) for ComfyUI installation:",
                 &items,
             )?;
-            picked.into_iter().map(|i| cluster_nodes[i].clone()).collect()
+            picked
+                .into_iter()
+                .map(|i| cluster_nodes[i].clone())
+                .collect()
         } else {
             vec![disc.hostname.clone()]
         };
@@ -1467,72 +1515,75 @@ pub fn run_init(config_dir: &Path, opts: InitOptions) -> Result<(), Failure> {
         if target_nodes.is_empty() {
             println!("  No nodes selected — skipping ComfyUI installation.");
         } else {
-        let comfy_dir = if interactive {
-            PathBuf::from(crate::prompt::prompt_path(
-                "  ComfyUI install directory",
-                &detected_comfy_dir.display().to_string(),
-            )?)
-        } else {
-            detected_comfy_dir.clone()
-        };
-        let storage_dir = if interactive {
-            if prompt_yes_no(
-                &format!(
-                    "  Store ComfyUI models/input/output on a separate drive or NAS instead of inside {}?",
-                    comfy_dir.display()
-                ),
-                false,
-            )? {
-                let ans = crate::prompt::prompt_path(
-                    "  Parent folder containing models/, input/, output/ (e.g. /mnt/comfyui)",
-                    "",
-                )?;
-                (!ans.is_empty()).then(|| PathBuf::from(ans))
+            let comfy_dir = if interactive {
+                PathBuf::from(crate::prompt::prompt_path(
+                    "  ComfyUI install directory",
+                    &detected_comfy_dir.display().to_string(),
+                )?)
+            } else {
+                detected_comfy_dir.clone()
+            };
+            let storage_dir = if interactive {
+                if prompt_yes_no(
+                    &format!(
+                        "  Store ComfyUI models/input/output on a separate drive or NAS instead of inside {}?",
+                        comfy_dir.display()
+                    ),
+                    false,
+                )? {
+                    let ans = crate::prompt::prompt_path(
+                        "  Parent folder containing models/, input/, output/ (e.g. /mnt/comfyui)",
+                        "",
+                    )?;
+                    (!ans.is_empty()).then(|| PathBuf::from(ans))
+                } else {
+                    None
+                }
             } else {
                 None
-            }
-        } else {
-            None
-        };
-        let comfy_port = if interactive {
-            prompt_line("  ComfyUI port", &detected_comfy_port.to_string())?
-                .parse::<u16>()
-                .unwrap_or(detected_comfy_port)
-        } else {
-            detected_comfy_port
-        };
-
-        for node in &target_nodes {
-            if node == &disc.hostname || node == "localhost" {
-                println!("  Installing ComfyUI locally on '{node}'...");
-                match install_comfy_stack(
-                    &comfy_dir,
-                    storage_dir.as_deref(),
-                    comfy_port,
-                    public_host.as_deref(),
-                ) {
-                    Ok(cfg) => comfy_cfg = Some(cfg),
-                    Err(e) => eprintln!("Warning: local ComfyUI setup did not finish: {e}"),
-                }
+            };
+            let comfy_port = if interactive {
+                prompt_line("  ComfyUI port", &detected_comfy_port.to_string())?
+                    .parse::<u16>()
+                    .unwrap_or(detected_comfy_port)
             } else {
-                println!("  Installing ComfyUI on peer '{node}' via SSH...");
-                let peer_host = orbit_host_for_node(&disc.nodes, node);
-                match install_comfy_on_peer(
-                    node,
-                    &peer_host,
-                    &disc.nodes,
-                    &comfy_dir,
-                    storage_dir.as_deref(),
-                    comfy_port,
-                ) {
-                    Ok(svc) => {
-                        println!("  Registered [[service]] '{}' on {node} ({})", svc.id, svc.url);
-                        rendered_services.push(svc);
+                detected_comfy_port
+            };
+
+            for node in &target_nodes {
+                if node == &disc.hostname || node == "localhost" {
+                    println!("  Installing ComfyUI locally on '{node}'...");
+                    match install_comfy_stack(
+                        &comfy_dir,
+                        storage_dir.as_deref(),
+                        comfy_port,
+                        public_host.as_deref(),
+                    ) {
+                        Ok(cfg) => comfy_cfg = Some(cfg),
+                        Err(e) => eprintln!("Warning: local ComfyUI setup did not finish: {e}"),
                     }
-                    Err(e) => eprintln!("Warning: ComfyUI setup failed on peer '{node}': {e}"),
+                } else {
+                    println!("  Installing ComfyUI on peer '{node}' via SSH...");
+                    let peer_host = orbit_host_for_node(&disc.nodes, node);
+                    match install_comfy_on_peer(
+                        node,
+                        &peer_host,
+                        &disc.nodes,
+                        &comfy_dir,
+                        storage_dir.as_deref(),
+                        comfy_port,
+                    ) {
+                        Ok(svc) => {
+                            println!(
+                                "  Registered [[service]] '{}' on {node} ({})",
+                                svc.id, svc.url
+                            );
+                            rendered_services.push(svc);
+                        }
+                        Err(e) => eprintln!("Warning: ComfyUI setup failed on peer '{node}': {e}"),
+                    }
                 }
             }
-        }
         }
     } else if interactive
         && (comfy_exists || disc.comfy_script.is_some())
@@ -1595,7 +1646,8 @@ pub fn run_init(config_dir: &Path, opts: InitOptions) -> Result<(), Failure> {
         ca_path = Some(cert.ca_path);
     }
 
-    let shared_models_mount = (cluster_nodes.len() > 1 && models_dir.is_dir()).then(|| models_dir.clone());
+    let shared_models_mount =
+        (cluster_nodes.len() > 1 && models_dir.is_dir()).then(|| models_dir.clone());
     let rendered = render_uplink_toml(&RenderedConfigParams {
         flare: disc
             .flare_path
@@ -1614,7 +1666,10 @@ pub fn run_init(config_dir: &Path, opts: InitOptions) -> Result<(), Failure> {
         shared_models_mount,
         tls_cert,
         tls_key,
-        astrolabe: disc.astrolabe_path.as_ref().map(|p| p.display().to_string()),
+        astrolabe: disc
+            .astrolabe_path
+            .as_ref()
+            .map(|p| p.display().to_string()),
         hf: disc.hf_path.as_ref().map(|p| p.display().to_string()),
         notify_url,
         comfy: comfy_cfg,
@@ -1651,7 +1706,9 @@ pub fn run_init(config_dir: &Path, opts: InitOptions) -> Result<(), Failure> {
 
     println!("\nSetup complete!");
     if let Some(secret) = &created_secret {
-        println!("\nCreated API key `aurora` (shown ONCE — save it now for remote/Aurora clients):");
+        println!(
+            "\nCreated API key `aurora` (shown ONCE — save it now for remote/Aurora clients):"
+        );
         println!("  CHALDEA_API_KEY={secret}");
     } else {
         println!(
@@ -1742,11 +1799,7 @@ fn test_ssh_target(target: &str) -> bool {
 }
 
 /// Evaluate all Chaldea Uplink & cluster preflight checks.
-pub fn collect_doctor_report(
-    config_dir: &Path,
-    state_dir: &Path,
-    check_ssh: bool,
-) -> DoctorReport {
+pub fn collect_doctor_report(config_dir: &Path, state_dir: &Path, check_ssh: bool) -> DoctorReport {
     let mut checks = Vec::new();
     let host = sys::hostname_short();
 
@@ -1771,7 +1824,10 @@ pub fn collect_doctor_report(
                 checks.push(DoctorCheck {
                     name: "config".into(),
                     status: "warn",
-                    detail: format!("{} not found (using built-in defaults)", config_path.display()),
+                    detail: format!(
+                        "{} not found (using built-in defaults)",
+                        config_path.display()
+                    ),
                     hint: Some("Run `chaldea init` to generate uplink.toml.".into()),
                 });
             }
@@ -1782,7 +1838,10 @@ pub fn collect_doctor_report(
                 name: "config".into(),
                 status: "fail",
                 detail: format!("cannot load {}: {err}", config_path.display()),
-                hint: Some("Fix syntax/unknown fields in uplink.toml or re-run `chaldea init --force`.".into()),
+                hint: Some(
+                    "Fix syntax/unknown fields in uplink.toml or re-run `chaldea init --force`."
+                        .into(),
+                ),
             });
             Config::default()
         }
@@ -1884,7 +1943,9 @@ pub fn collect_doctor_report(
             name: "tls".into(),
             status: "warn",
             detail: format!("listening on {} without native [tls]", config.listen),
-            hint: Some("Run `chaldea tls init --san <LAN_IP>` or front with a TLS reverse proxy.".into()),
+            hint: Some(
+                "Run `chaldea tls init --san <LAN_IP>` or front with a TLS reverse proxy.".into(),
+            ),
         });
     } else {
         checks.push(DoctorCheck {
@@ -1895,14 +1956,11 @@ pub fn collect_doctor_report(
         });
     }
 
-    let disc = discover_environment(
-        config.orbit_config.as_deref(),
-        config.orbit_key.as_deref(),
-    );
+    let disc = discover_environment(config.orbit_config.as_deref(), config.orbit_key.as_deref());
 
     // 4. Flare binary
-    let flare_ver = probe_version(&config.flare, "--version")
-        .or_else(|| disc.flare_version.clone());
+    let flare_ver =
+        probe_version(&config.flare, "--version").or_else(|| disc.flare_version.clone());
     if let Some(ver) = flare_ver {
         checks.push(DoctorCheck {
             name: "flare".into(),
@@ -1915,7 +1973,9 @@ pub fn collect_doctor_report(
             name: "flare".into(),
             status: "fail",
             detail: format!("cannot execute `{}`", config.flare.display()),
-            hint: Some("Install HyperFlare or set `flare = \"/path/to/flare\"` in uplink.toml.".into()),
+            hint: Some(
+                "Install HyperFlare or set `flare = \"/path/to/flare\"` in uplink.toml.".into(),
+            ),
         });
     }
 
@@ -1985,7 +2045,9 @@ pub fn collect_doctor_report(
                     down.len(),
                     down.join(", ")
                 ),
-                hint: Some("Inspect cables and `ethtool`/`ibdev2netdev` before multi-node TP runs.".into()),
+                hint: Some(
+                    "Inspect cables and `ethtool`/`ibdev2netdev` before multi-node TP runs.".into(),
+                ),
             });
         }
     }
@@ -2047,7 +2109,9 @@ pub fn collect_doctor_report(
             Some(false) => "local",
             None => "unknown fs",
         };
-        let free_str = models_free.map(|b| format!(", {} free", fmt_gib(b))).unwrap_or_default();
+        let free_str = models_free
+            .map(|b| format!(", {} free", fmt_gib(b)))
+            .unwrap_or_default();
         checks.push(DoctorCheck {
             name: "models_dir".into(),
             status: "pass",
@@ -2071,7 +2135,9 @@ pub fn collect_doctor_report(
     let (_, cores_free) = crate::catalog::statvfs_bytes(&cores_dir);
     let same_as_models = cores_dir == config.catalog.models_dir;
     if cores_net == Some(true) {
-        let free_str = cores_free.map(|b| format!(", {} free", fmt_gib(b))).unwrap_or_default();
+        let free_str = cores_free
+            .map(|b| format!(", {} free", fmt_gib(b)))
+            .unwrap_or_default();
         checks.push(DoctorCheck {
             name: "cores_dir".into(),
             status: "warn",
@@ -2086,7 +2152,9 @@ pub fn collect_doctor_report(
             hint: Some("Point `[catalog].cores_dir` at a dedicated local folder to separate FLARE cores from Ignition checkpoints.".into()),
         });
     } else if cores_dir.is_dir() {
-        let free_str = cores_free.map(|b| format!(", {} free", fmt_gib(b))).unwrap_or_default();
+        let free_str = cores_free
+            .map(|b| format!(", {} free", fmt_gib(b)))
+            .unwrap_or_default();
         checks.push(DoctorCheck {
             name: "cores_dir".into(),
             status: "pass",
@@ -2094,11 +2162,16 @@ pub fn collect_doctor_report(
             hint: None,
         });
     } else {
-        let free_str = cores_free.map(|b| format!(" ({} free on parent)", fmt_gib(b))).unwrap_or_default();
+        let free_str = cores_free
+            .map(|b| format!(" ({} free on parent)", fmt_gib(b)))
+            .unwrap_or_default();
         checks.push(DoctorCheck {
             name: "cores_dir".into(),
             status: "info",
-            detail: format!("{} will be created on first core download{free_str}", cores_dir.display()),
+            detail: format!(
+                "{} will be created on first core download{free_str}",
+                cores_dir.display()
+            ),
             hint: None,
         });
     }
@@ -2142,7 +2215,14 @@ pub fn collect_doctor_report(
         } else {
             let names: Vec<String> = svcs
                 .iter()
-                .map(|s| format!("{} ({}/{})", s.config.id, s.config.driver.as_str(), services::effective_node(&s.config)))
+                .map(|s| {
+                    format!(
+                        "{} ({}/{})",
+                        s.config.id,
+                        s.config.driver.as_str(),
+                        services::effective_node(&s.config)
+                    )
+                })
                 .collect();
             format!("{} registered: {}", svcs.len(), names.join(", "))
         },
@@ -2219,7 +2299,10 @@ fn detect_helper_drift() -> HelperDrift {
     };
 
     // Cache-purge helpers
-    let drop_caches = file_matches_embedded(Path::new("/usr/local/sbin/chaldea-drop-caches"), DROP_CACHES_SCRIPT);
+    let drop_caches = file_matches_embedded(
+        Path::new("/usr/local/sbin/chaldea-drop-caches"),
+        DROP_CACHES_SCRIPT,
+    );
     let purge_all = file_matches_embedded(&local_bin.join("chaldea-purge-all"), PURGE_ALL_SCRIPT);
     let purge_cli = file_matches_embedded(&local_bin.join("purge"), PURGE_CLI_SCRIPT);
     if drop_caches.is_some() || purge_all.is_some() {
@@ -2230,12 +2313,16 @@ fn detect_helper_drift() -> HelperDrift {
         let cli_ok = purge_cli.unwrap_or(true);
         if !(drop_ok && all_ok && cli_ok) {
             d.purge_outdated = true;
-            d.outdated.push("chaldea-drop-caches / chaldea-purge-all".into());
+            d.outdated
+                .push("chaldea-drop-caches / chaldea-purge-all".into());
         }
     }
 
     // Spark OS/firmware update helper + sudoers `check` capability
-    let spark_upd = file_matches_embedded(Path::new("/usr/local/bin/chaldea-spark-update"), SPARK_UPDATE_SCRIPT);
+    let spark_upd = file_matches_embedded(
+        Path::new("/usr/local/bin/chaldea-spark-update"),
+        SPARK_UPDATE_SCRIPT,
+    );
     if let Some(script_ok) = spark_upd {
         d.spark_update_installed = true;
         d.installed_count += 1;
@@ -2251,7 +2338,8 @@ fn detect_helper_drift() -> HelperDrift {
             if !script_ok {
                 d.outdated.push("chaldea-spark-update".into());
             } else {
-                d.outdated.push("chaldea-spark-update (sudoers missing `check`)".into());
+                d.outdated
+                    .push("chaldea-spark-update (sudoers missing `check`)".into());
             }
         }
     }
@@ -2558,12 +2646,16 @@ pub fn run_uninstall(
     if Path::new("/usr/local/sbin/chaldea-drop-caches").exists()
         || Path::new("/etc/sudoers.d/chaldea-drop-caches").exists()
     {
-        println!("  Remove purge helper: sudo rm -f /usr/local/sbin/chaldea-drop-caches /etc/sudoers.d/chaldea-drop-caches");
+        println!(
+            "  Remove purge helper: sudo rm -f /usr/local/sbin/chaldea-drop-caches /etc/sudoers.d/chaldea-drop-caches"
+        );
     }
     if Path::new("/usr/local/bin/chaldea-spark-update").exists()
         || Path::new("/etc/sudoers.d/chaldea-spark-update").exists()
     {
-        println!("  Remove update tool:  sudo rm -f /usr/local/bin/chaldea-spark-update /etc/sudoers.d/chaldea-spark-update");
+        println!(
+            "  Remove update tool:  sudo rm -f /usr/local/bin/chaldea-spark-update /etc/sudoers.d/chaldea-spark-update"
+        );
     }
     Ok(())
 }
@@ -2632,7 +2724,12 @@ mod tests {
             pre_start: vec!["/usr/local/bin/chaldea-purge-all".into()],
             ssh_enabled: true,
             topology_kind: TopologyKind::Ring,
-            topology_nodes: vec!["spark-0".into(), "spark-1".into(), "spark-2".into(), "spark-3".into()],
+            topology_nodes: vec![
+                "spark-0".into(),
+                "spark-1".into(),
+                "spark-2".into(),
+                "spark-3".into(),
+            ],
             models_dir: models_dir.clone(),
             cores_dir: Some(cores_dir.clone()),
             shared_models_mount: Some(models_dir.clone()),
@@ -2645,7 +2742,11 @@ mod tests {
                 url: "http://127.0.0.1:7676".into(),
                 public_url: Some("http://192.0.2.10:7676".into()),
                 start: vec!["/home/operator/.local/bin/comfy".into(), "start".into()],
-                stop: vec!["/home/operator/.local/bin/comfy".into(), "-y".into(), "stop".into()],
+                stop: vec![
+                    "/home/operator/.local/bin/comfy".into(),
+                    "-y".into(),
+                    "stop".into(),
+                ],
                 log: PathBuf::from("/home/operator/ComfyUI/comfyui.log"),
                 pid_file: PathBuf::from("/home/operator/ComfyUI/comfyui.pid"),
             }),
@@ -2658,7 +2759,11 @@ mod tests {
                 node: "spark-1".into(),
                 url: "http://198.51.100.12:7676".into(),
                 start: vec!["/home/operator/.local/bin/comfy".into(), "start".into()],
-                stop: vec!["/home/operator/.local/bin/comfy".into(), "-y".into(), "stop".into()],
+                stop: vec![
+                    "/home/operator/.local/bin/comfy".into(),
+                    "-y".into(),
+                    "stop".into(),
+                ],
                 log: PathBuf::from("/home/operator/ComfyUI/comfyui.log"),
                 pid_file: PathBuf::from("/home/operator/ComfyUI/comfyui.pid"),
                 warn_on_flare_overlap: true,
@@ -2670,7 +2775,10 @@ mod tests {
         assert_eq!(parsed.cluster.as_deref(), Some("sparks"));
         assert_eq!(parsed.topology.kind, TopologyKind::Ring);
         assert_eq!(parsed.topology.nodes.len(), 4);
-        assert_eq!(parsed.topology.shared_models_mount, Some(models_dir.clone()));
+        assert_eq!(
+            parsed.topology.shared_models_mount,
+            Some(models_dir.clone())
+        );
         assert_eq!(parsed.catalog.cores_dir, Some(cores_dir.clone()));
         assert!(parsed.ssh.enabled);
         assert!(parsed.tls.is_some());
@@ -2699,11 +2807,22 @@ mod tests {
             vec!["spark-0", "spark-2"]
         );
         assert_eq!(
-            orbit_host_for_node(&[("spark-1".into(), "198.51.100.12:7770".into())], "spark-1"),
+            orbit_host_for_node(
+                &[("spark-1".into(), "198.51.100.12:7770".into())],
+                "spark-1"
+            ),
             "198.51.100.12"
         );
-        assert!(render_drop_caches_sudoers("operator").unwrap().contains("NOPASSWD: /usr/local/sbin/chaldea-drop-caches"));
-        assert!(render_spark_update_sudoers("operator").unwrap().contains("/usr/local/bin/chaldea-spark-update reboot"));
+        assert!(
+            render_drop_caches_sudoers("operator")
+                .unwrap()
+                .contains("NOPASSWD: /usr/local/sbin/chaldea-drop-caches")
+        );
+        assert!(
+            render_spark_update_sudoers("operator")
+                .unwrap()
+                .contains("/usr/local/bin/chaldea-spark-update reboot")
+        );
         assert!(render_drop_caches_sudoers("bad user; rm -rf /").is_err());
         assert_eq!(encode_base64(b"hello"), "aGVsbG8=");
         assert_eq!(encode_base64(b"hi"), "aGk=");
@@ -2739,23 +2858,48 @@ mod tests {
         // 3. `collect_doctor_report` validates config, keys, TLS, and models_dir cleanly.
         let report = collect_doctor_report(&cfg_dir, &state_dir, false);
         assert_eq!(
-            report.checks.iter().find(|c| c.name == "config").unwrap().status,
+            report
+                .checks
+                .iter()
+                .find(|c| c.name == "config")
+                .unwrap()
+                .status,
             "pass"
         );
         assert_eq!(
-            report.checks.iter().find(|c| c.name == "api_keys").unwrap().status,
+            report
+                .checks
+                .iter()
+                .find(|c| c.name == "api_keys")
+                .unwrap()
+                .status,
             "pass"
         );
         assert_eq!(
-            report.checks.iter().find(|c| c.name == "tls").unwrap().status,
+            report
+                .checks
+                .iter()
+                .find(|c| c.name == "tls")
+                .unwrap()
+                .status,
             "pass"
         );
         assert_eq!(
-            report.checks.iter().find(|c| c.name == "models_dir").unwrap().status,
+            report
+                .checks
+                .iter()
+                .find(|c| c.name == "models_dir")
+                .unwrap()
+                .status,
             "pass"
         );
         assert_eq!(
-            report.checks.iter().find(|c| c.name == "cores_dir").unwrap().status,
+            report
+                .checks
+                .iter()
+                .find(|c| c.name == "cores_dir")
+                .unwrap()
+                .status,
             "pass"
         );
 

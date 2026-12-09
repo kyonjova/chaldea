@@ -695,15 +695,12 @@ impl Inner {
     }
 
     fn node_live(&self, name: &str, node: &NodeHistory) -> Value {
-        let extra = self
-            .node_extras
-            .get(name)
-            .or_else(|| {
-                self.node_extras
-                    .iter()
-                    .find(|(k, _)| matches_local_host(name, k))
-                    .map(|(_, v)| v)
-            });
+        let extra = self.node_extras.get(name).or_else(|| {
+            self.node_extras
+                .iter()
+                .find(|(k, _)| matches_local_host(name, k))
+                .map(|(_, v)| v)
+        });
         match extra {
             Some((host, nvml)) => node.live(Some(host), nvml),
             None => node.live(None, &[]),
@@ -917,7 +914,13 @@ impl Store {
                     .as_ref()
                     .map(|d| d.model.id.trim())
                     .filter(|s| !s.is_empty())
-                    .or_else(|| group.model.as_deref().map(str::trim).filter(|s| !s.is_empty()))
+                    .or_else(|| {
+                        group
+                            .model
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                    })
                     .unwrap_or(name.as_str())
                     .to_owned();
                 let url = group
@@ -989,12 +992,7 @@ impl Store {
 
     /// Record host and extra NVML telemetry for `node_name` (used by both the local controller
     /// sampler and optional SSH peer-node probes).
-    pub fn set_node_telemetry(
-        &self,
-        node_name: String,
-        host: HostSample,
-        nvml: Vec<NvmlGpuExtra>,
-    ) {
+    pub fn set_node_telemetry(&self, node_name: String, host: HostSample, nvml: Vec<NvmlGpuExtra>) {
         self.inner
             .lock()
             .unwrap()
@@ -1067,7 +1065,10 @@ async fn watch_once(flare: &Flare, store: &Store) -> (u64, String) {
 
 /// Sample local host (`/proc`, `/sys/class/hwmon`) and NVML GPU telemetry once per second on
 /// a dedicated thread so raw NVML handles stay thread-local and file I/O stays off Tokio.
-pub fn spawn_local_sampler(store: Arc<Store>, stop: Arc<AtomicBool>) -> std::thread::JoinHandle<()> {
+pub fn spawn_local_sampler(
+    store: Arc<Store>,
+    stop: Arc<AtomicBool>,
+) -> std::thread::JoinHandle<()> {
     std::thread::spawn(move || {
         let host_name = hostname_short();
         let mut host_reader = HostReader::new();
@@ -1391,10 +1392,7 @@ pub(crate) mod tests {
         let live = store.live();
         assert_eq!(live["nodes"]["spark-0"]["reachable"], false);
         assert_eq!(live["nodes"]["spark-0"]["error"], "connection refused");
-        assert_eq!(
-            live["nodes"]["spark-0"]["memory_total"],
-            130_661_068_800u64
-        );
+        assert_eq!(live["nodes"]["spark-0"]["memory_total"], 130_661_068_800u64);
         // Rank zero's node did not answer, so the group is not declared stopped.
         assert_eq!(live["groups"]["glm53f"]["running"], true);
         assert_eq!(store.stream()["alive"], true);

@@ -110,9 +110,17 @@ pub fn render_frame(ctx: &RenderCtx<'_>, cols: usize, rows: usize) -> String {
         }
     } else {
         let msg = if let Some(err) = &ctx.state.connection_error {
-            format!("{}Connecting to Uplink… ({err}){}", fg(ctx.theme.coral), RESET)
+            format!(
+                "{}Connecting to Uplink… ({err}){}",
+                fg(ctx.theme.coral),
+                RESET
+            )
         } else {
-            format!("{}Waiting for cluster metrics from Uplink…{}", fg(ctx.theme.muted), RESET)
+            format!(
+                "{}Waiting for cluster metrics from Uplink…{}",
+                fg(ctx.theme.muted),
+                RESET
+            )
         };
         lines.extend(draw_card(
             &format!(" {}◇ CLUSTER NODES{} ", fg(ctx.theme.muted), RESET),
@@ -225,11 +233,14 @@ fn render_header(ctx: &RenderCtx<'_>, cols: usize) -> String {
         .flat_map(|n| &n.gpus)
         .any(|g| g.utilization.unwrap_or(0) >= 10);
     let flare_busy = st.featured_group().is_some_and(|(_, g)| {
-        g.latest.as_ref().is_some_and(|p| {
-            p.active > 0 || p.generation_tps > 1.0 || p.prefill_tps > 1.0
-        })
+        g.latest
+            .as_ref()
+            .is_some_and(|p| p.active > 0 || p.generation_tps > 1.0 || p.prefill_tps > 1.0)
     });
-    let op_running = st.operation.as_ref().is_some_and(|op| op.state == "running")
+    let op_running = st
+        .operation
+        .as_ref()
+        .is_some_and(|op| op.state == "running")
         || st.benchmark.as_ref().is_some_and(|b| b.state == "running");
     let alive = !ctx.paused && (any_gpu_hot || flare_busy || op_running);
 
@@ -239,7 +250,11 @@ fn render_header(ctx: &RenderCtx<'_>, cols: usize) -> String {
         STAR_FRAMES[((ctx.now_s * 4.5) as usize) % STAR_FRAMES.len()]
     };
     let star_col = if alive {
-        lerp_rgb(t.aqua, t.specular, 0.5 + 0.5 * ((ctx.now_s * 5.0) as f32).sin())
+        lerp_rgb(
+            t.aqua,
+            t.specular,
+            0.5 + 0.5 * ((ctx.now_s * 5.0) as f32).sin(),
+        )
     } else {
         t.aqua
     };
@@ -346,7 +361,11 @@ fn render_header(ctx: &RenderCtx<'_>, cols: usize) -> String {
     if tot_pwr > 0.0 {
         let base_p = if tot_pwr >= 900.0 { t.coral } else { t.amber };
         let bolt_col = if alive {
-            lerp_rgb(base_p, t.specular, 0.35 + 0.35 * ((ctx.now_s * 4.8) as f32).sin())
+            lerp_rgb(
+                base_p,
+                t.specular,
+                0.35 + 0.35 * ((ctx.now_s * 4.8) as f32).sin(),
+            )
         } else {
             base_p
         };
@@ -480,7 +499,11 @@ fn render_header(ctx: &RenderCtx<'_>, cols: usize) -> String {
             false,
         ))
     } else if let Some(s) = st.services.first() {
-        let short_lbl = if s.kind == "comfy" { "COMFY" } else { s.id.as_str() };
+        let short_lbl = if s.kind == "comfy" {
+            "COMFY"
+        } else {
+            s.id.as_str()
+        };
         let (dot, col, label) = match s.state.as_str() {
             "ready" if s.busy => (
                 "●",
@@ -507,11 +530,7 @@ fn render_header(ctx: &RenderCtx<'_>, cols: usize) -> String {
     } else {
         st.comfy.as_ref().map(|c| {
             let (dot, col, label) = match c.state.as_str() {
-                "ready" if c.busy => (
-                    "●",
-                    t.amber,
-                    format!("COMFY {}+{}q", c.running, c.pending),
-                ),
+                "ready" if c.busy => ("●", t.amber, format!("COMFY {}+{}q", c.running, c.pending)),
                 "ready" => ("●", t.ok, "COMFY".to_owned()),
                 "starting" => ("◐", t.amber, "COMFY…".to_owned()),
                 _ => ("○", t.muted, "COMFY off".to_owned()),
@@ -600,7 +619,14 @@ fn node_services_badge(ctx: &RenderCtx<'_>, node_name: &str) -> Option<String> {
                 "starting" => ("◐", t.amber),
                 _ => ("○", t.muted),
             };
-            format!("{}{dot}{} {}{}{}", fg(col), RESET, fg(t.subtext), s.id, RESET)
+            format!(
+                "{}{dot}{} {}{}{}",
+                fg(col),
+                RESET,
+                fg(t.subtext),
+                s.id,
+                RESET
+            )
         })
         .collect();
     Some(bits.join(" "))
@@ -625,7 +651,12 @@ fn render_node_card(
         return draw_card(
             &title,
             &rtag,
-            &[format!("{}{}{}", fg(t.coral), clip_plain(err, inner_w), RESET)],
+            &[format!(
+                "{}{}{}",
+                fg(t.coral),
+                clip_plain(err, inner_w),
+                RESET
+            )],
             width,
             t.crimson,
         );
@@ -774,7 +805,10 @@ fn render_node_card(
             .get(&(node.name.clone(), g.index))
             .map(|d| d.iter().copied().collect())
             .unwrap_or_else(|| vec![util]);
-        if let Some(wl) = render_waveform(t, &hist_vec, wave_w, 100.0, 1).into_iter().next() {
+        if let Some(wl) = render_waveform(t, &hist_vec, wave_w, 100.0, 1)
+            .into_iter()
+            .next()
+        {
             body.push(format!("{}HIST{} {wl}", fg(t.muted), RESET));
         }
 
@@ -872,7 +906,12 @@ fn render_node_card(
             ));
         }
         if let Some(hp) = host.host_power_w {
-            cpu_meta.push(format!("{}SoC {}W{}", fg(t.muted), hp.round() as u32, RESET));
+            cpu_meta.push(format!(
+                "{}SoC {}W{}",
+                fg(t.muted),
+                hp.round() as u32,
+                RESET
+            ));
         }
         let meta_str = if cpu_meta.is_empty() {
             String::new()
@@ -1636,14 +1675,18 @@ fn render_active_flare_card(
             .state
             .nodes
             .iter()
-            .filter(|n| n.reachable && (rank_nodes.is_empty() || rank_nodes.contains(&n.name.as_str())))
+            .filter(|n| {
+                n.reachable && (rank_nodes.is_empty() || rank_nodes.contains(&n.name.as_str()))
+            })
             .filter_map(|n| n.memory_free.map(|f| (n.name.as_str(), f)))
             .min_by_key(|&(_, f)| f);
         let relevant_count = ctx
             .state
             .nodes
             .iter()
-            .filter(|n| n.reachable && (rank_nodes.is_empty() || rank_nodes.contains(&n.name.as_str())))
+            .filter(|n| {
+                n.reachable && (rank_nodes.is_empty() || rank_nodes.contains(&n.name.as_str()))
+            })
             .count();
         if relevant_count >= 2
             && let Some((min_name, min_free)) = relevant_min
@@ -1782,7 +1825,13 @@ fn render_active_flare_card(
             }
             if eg.prefetch_rows_loaded_total > 0 || eg.prefetch_errors_total > 0 {
                 let err_s = if eg.prefetch_errors_total > 0 {
-                    format!(" {}{}err:{}{}", fg(t.crimson), BOLD, eg.prefetch_errors_total, RESET)
+                    format!(
+                        " {}{}err:{}{}",
+                        fg(t.crimson),
+                        BOLD,
+                        eg.prefetch_errors_total,
+                        RESET
+                    )
                 } else {
                     String::new()
                 };
@@ -1890,7 +1939,12 @@ fn render_active_flare_card(
                     )
                 })
                 .collect();
-            body.push(format!("{}DEPTH{} {}", fg(t.muted), RESET, cells.join("  ")));
+            body.push(format!(
+                "{}DEPTH{} {}",
+                fg(t.muted),
+                RESET,
+                cells.join("  ")
+            ));
         }
     } else if let Some(p) = latest
         && (p.acceptance.is_some() || p.depth.is_some())
@@ -1982,9 +2036,20 @@ fn render_modal(ctx: &RenderCtx<'_>, modal: &Modal, cols: usize, rows: usize) ->
                 };
                 let win_end = (win_start + max_visible_models).min(total);
                 if win_start > 0 {
-                    body.push(format!("{}  ↑ {win_start} more above{}", fg(t.muted), RESET));
+                    body.push(format!(
+                        "{}  ↑ {win_start} more above{}",
+                        fg(t.muted),
+                        RESET
+                    ));
                 }
-                for (idx, g) in ctx.state.saved_groups.iter().enumerate().skip(win_start).take(win_end - win_start) {
+                for (idx, g) in ctx
+                    .state
+                    .saved_groups
+                    .iter()
+                    .enumerate()
+                    .skip(win_start)
+                    .take(win_end - win_start)
+                {
                     let is_sel = idx == clamped_sel;
                     let marker = if is_sel { "▸" } else { " " };
                     let (dot, dot_col, state_s) = match &g.launch {
@@ -2018,9 +2083,7 @@ fn render_modal(ctx: &RenderCtx<'_>, modal: &Modal, cols: usize, rows: usize) ->
                     } else {
                         0
                     };
-                    let model_max = inner
-                        .saturating_sub(36 + nodes_col_w)
-                        .max(10);
+                    let model_max = inner.saturating_sub(36 + nodes_col_w).max(10);
                     let name_col = if is_sel { t.specular } else { t.text };
                     let left = format!(
                         "{}{}{marker} {}{dot}{} {}{:<12}{} {}{:<8}{} {}{}{}{busy_s}",
@@ -2049,7 +2112,12 @@ fn render_modal(ctx: &RenderCtx<'_>, modal: &Modal, cols: usize, rows: usize) ->
                         left
                     };
                     if is_sel {
-                        body.push(format!("{}{}{}", bg(t.hero_bg), pad_ansi(&line, inner), RESET));
+                        body.push(format!(
+                            "{}{}{}",
+                            bg(t.hero_bg),
+                            pad_ansi(&line, inner),
+                            RESET
+                        ));
                     } else {
                         body.push(line);
                     }
@@ -2140,7 +2208,11 @@ fn render_modal(ctx: &RenderCtx<'_>, modal: &Modal, cols: usize, rows: usize) ->
                     RESET,
                     fg(t.muted),
                     RESET,
-                    fg(if g.state == "running" { t.ok } else { t.subtext }),
+                    fg(if g.state == "running" {
+                        t.ok
+                    } else {
+                        t.subtext
+                    }),
                     g.state,
                     RESET
                 ));
@@ -2233,15 +2305,16 @@ fn render_modal(ctx: &RenderCtx<'_>, modal: &Modal, cols: usize, rows: usize) ->
                 };
                 let selected_svc = active_col.get(clamped_sel).copied();
 
-                let short_svc_label = |svc: &crate::services::ServiceStatus, node: &str| -> String {
-                    let suffix = format!("-{node}");
-                    if let Some(stripped) = svc.id.strip_suffix(&suffix)
-                        && !stripped.is_empty()
-                    {
-                        return stripped.to_owned();
-                    }
-                    svc.id.clone()
-                };
+                let short_svc_label =
+                    |svc: &crate::services::ServiceStatus, node: &str| -> String {
+                        let suffix = format!("-{node}");
+                        if let Some(stripped) = svc.id.strip_suffix(&suffix)
+                            && !stripped.is_empty()
+                        {
+                            return stripped.to_owned();
+                        }
+                        svc.id.clone()
+                    };
 
                 let sep_w = 3usize; // " │ "
                 let col_count = groups.len();
@@ -2410,7 +2483,12 @@ fn render_modal(ctx: &RenderCtx<'_>, modal: &Modal, cols: usize, rows: usize) ->
                                 RESET,
                             );
                             if is_sel {
-                                body.push(format!("{}{}{}", bg(t.hero_bg), pad_ansi(&line, inner), RESET));
+                                body.push(format!(
+                                    "{}{}{}",
+                                    bg(t.hero_bg),
+                                    pad_ansi(&line, inner),
+                                    RESET
+                                ));
                             } else {
                                 body.push(line);
                             }
@@ -2502,18 +2580,78 @@ fn render_modal(ctx: &RenderCtx<'_>, modal: &Modal, cols: usize, rows: usize) ->
                     ));
                 } else {
                     let presets = [
-                        ("1", "smoke", "Endpoint, streaming, hygiene & protocol sanity check", t.aqua),
-                        ("2", "quick", "Fast perf sweep (smoke + prefill + decode + mixed)", t.aqua),
-                        ("3", "c1 decode", "Single-user (C1) decode tok/s across prose, STEM & code", t.aqua),
-                        ("4", "standard", "Full perf sweep (smoke, prefill, concurrency decode, mixed)", t.aqua),
-                        ("5", "tetris", "One-shot unbounded HTML5/Canvas/Web Audio Tetris coding test", t.violet),
-                        ("6", "hotel", "100-room RGB cycling lights reasoning consistency eval", t.violet),
-                        ("7", "lavd", "167-row CSV ticket ledger context & arithmetic eval", t.violet),
-                        ("8", "estonia", "Long-context (~700K char) vendor-chain reasoning eval", t.violet),
-                        ("9", "needle", "8K-token synthetic needle retrieval via tool call", t.violet),
-                        ("0", "tool-eval", "92 multi-turn agentic tool-calling scenarios", t.violet),
-                        ("s", "speed-bench", "NVIDIA SPEED-Bench: 11-domain MTP/specdec acceptance τ & tok/s", t.amber),
-                        ("t", "speed-tp", "NVIDIA SPEED-Bench Throughput: 1K–100K ISL × entropy × C", t.amber),
+                        (
+                            "1",
+                            "smoke",
+                            "Endpoint, streaming, hygiene & protocol sanity check",
+                            t.aqua,
+                        ),
+                        (
+                            "2",
+                            "quick",
+                            "Fast perf sweep (smoke + prefill + decode + mixed)",
+                            t.aqua,
+                        ),
+                        (
+                            "3",
+                            "c1 decode",
+                            "Single-user (C1) decode tok/s across prose, STEM & code",
+                            t.aqua,
+                        ),
+                        (
+                            "4",
+                            "standard",
+                            "Full perf sweep (smoke, prefill, concurrency decode, mixed)",
+                            t.aqua,
+                        ),
+                        (
+                            "5",
+                            "tetris",
+                            "One-shot unbounded HTML5/Canvas/Web Audio Tetris coding test",
+                            t.violet,
+                        ),
+                        (
+                            "6",
+                            "hotel",
+                            "100-room RGB cycling lights reasoning consistency eval",
+                            t.violet,
+                        ),
+                        (
+                            "7",
+                            "lavd",
+                            "167-row CSV ticket ledger context & arithmetic eval",
+                            t.violet,
+                        ),
+                        (
+                            "8",
+                            "estonia",
+                            "Long-context (~700K char) vendor-chain reasoning eval",
+                            t.violet,
+                        ),
+                        (
+                            "9",
+                            "needle",
+                            "8K-token synthetic needle retrieval via tool call",
+                            t.violet,
+                        ),
+                        (
+                            "0",
+                            "tool-eval",
+                            "92 multi-turn agentic tool-calling scenarios",
+                            t.violet,
+                        ),
+                        (
+                            "s",
+                            "speed-bench",
+                            "NVIDIA SPEED-Bench: 11-domain MTP/specdec acceptance τ & tok/s",
+                            t.amber,
+                        ),
+                        (
+                            "t",
+                            "speed-tp",
+                            "NVIDIA SPEED-Bench Throughput: 1K–100K ISL × entropy × C",
+                            t.amber,
+                        ),
                     ];
                     let desc_budget = inner.saturating_sub(18);
                     for (key, name, blurb, col) in presets {
@@ -2566,7 +2704,12 @@ fn render_modal(ctx: &RenderCtx<'_>, modal: &Modal, cols: usize, rows: usize) ->
                     RESET
                 ));
                 if let Some(err) = &b.error {
-                    body.push(format!("{}{}{}", fg(t.coral), clip_plain(err, inner), RESET));
+                    body.push(format!(
+                        "{}{}{}",
+                        fg(t.coral),
+                        clip_plain(err, inner),
+                        RESET
+                    ));
                 }
                 if let Some(parsed) = &b.parsed {
                     for hl in &parsed.headline {
@@ -2591,7 +2734,12 @@ fn render_modal(ctx: &RenderCtx<'_>, modal: &Modal, cols: usize, rows: usize) ->
                     (*scroll).min(max_scroll)
                 };
                 for ln in lines_src.iter().skip(offset).take(avail) {
-                    body.push(format!("{}{}{}", fg(t.subtext), clip_plain(ln, inner), RESET));
+                    body.push(format!(
+                        "{}{}{}",
+                        fg(t.subtext),
+                        clip_plain(ln, inner),
+                        RESET
+                    ));
                 }
             }
             let target_tag = ctx
@@ -2620,25 +2768,49 @@ fn render_modal(ctx: &RenderCtx<'_>, modal: &Modal, cols: usize, rows: usize) ->
                 ("l", "Live logs for featured serving group"),
                 ("s", "Stop featured group ([d] graceful drain in confirm)"),
                 ("x", "Cancel running cluster op or benchmark"),
-                ("Tab", "Cycle featured group when 2+ models serve (or [ / ])"),
+                (
+                    "Tab",
+                    "Cycle featured group when 2+ models serve (or [ / ])",
+                ),
                 ("Space", "Pause / resume live telemetry updates"),
                 ("r", "Reset session peak tok/s counters"),
                 ("q", "Quit chaldea top (or Ctrl-C)"),
             ];
 
             let theme_val = format!("theme: {} (press [t] for theme list)", t.name);
-            let caps_val = format!("pill endcaps: {} (press [c] now to toggle)", ctx.caps.name());
+            let caps_val = format!(
+                "pill endcaps: {} (press [c] now to toggle)",
+                ctx.caps.name()
+            );
             let right_rows: [(&str, String); 10] = [
                 ("t", theme_val),
                 ("c", caps_val),
                 ("", String::new()),
                 ("CLI", "── Day-2 Settings & Operations ──".to_owned()),
-                ("config", "chaldea config (TUI menu: ntfy, paths, SSH, topo)".to_owned()),
-                ("doctor", "chaldea doctor (Orbit, RDMA, TLS, SSH preflight)".to_owned()),
-                ("svc", "chaldea service list|add|rm (GPU microservices)".to_owned()),
-                ("key", "chaldea key new|reset|list|revoke (API keys)".to_owned()),
-                ("status", "chaldea uplink status|stop (daemon health)".to_owned()),
-                ("remove", "chaldea uninstall (prompts to keep/purge config)".to_owned()),
+                (
+                    "config",
+                    "chaldea config (TUI menu: ntfy, paths, SSH, topo)".to_owned(),
+                ),
+                (
+                    "doctor",
+                    "chaldea doctor (Orbit, RDMA, TLS, SSH preflight)".to_owned(),
+                ),
+                (
+                    "svc",
+                    "chaldea service list|add|rm (GPU microservices)".to_owned(),
+                ),
+                (
+                    "key",
+                    "chaldea key new|reset|list|revoke (API keys)".to_owned(),
+                ),
+                (
+                    "status",
+                    "chaldea uplink status|stop (daemon health)".to_owned(),
+                ),
+                (
+                    "remove",
+                    "chaldea uninstall (prompts to keep/purge config)".to_owned(),
+                ),
             ];
 
             if inner >= 94 {
@@ -2649,7 +2821,10 @@ fn render_modal(ctx: &RenderCtx<'_>, modal: &Modal, cols: usize, rows: usize) ->
 
                 body.push(format!(
                     "{}{sep}{}",
-                    pad_ansi(&format!("{}{}COCKPIT KEYBINDINGS{}", fg(t.aqua), BOLD, RESET), lw),
+                    pad_ansi(
+                        &format!("{}{}COCKPIT KEYBINDINGS{}", fg(t.aqua), BOLD, RESET),
+                        lw
+                    ),
                     pad_ansi(
                         &format!("{}{}DISPLAY SETTINGS & CLI{}", fg(t.violet), BOLD, RESET),
                         rw
@@ -2706,7 +2881,12 @@ fn render_modal(ctx: &RenderCtx<'_>, modal: &Modal, cols: usize, rows: usize) ->
                     ));
                 }
             } else {
-                body.push(format!("{}{}COCKPIT KEYBINDINGS{}", fg(t.aqua), BOLD, RESET));
+                body.push(format!(
+                    "{}{}COCKPIT KEYBINDINGS{}",
+                    fg(t.aqua),
+                    BOLD,
+                    RESET
+                ));
                 for (lk, ld) in left_rows {
                     body.push(format!(
                         "{}[{:<5}]{} {}{}{}",
@@ -2792,7 +2972,12 @@ fn render_modal(ctx: &RenderCtx<'_>, modal: &Modal, cols: usize, rows: usize) ->
                     RESET
                 );
                 if is_sel {
-                    body.push(format!("{}{}{}", bg(t.hero_bg), pad_ansi(&line, inner), RESET));
+                    body.push(format!(
+                        "{}{}{}",
+                        bg(t.hero_bg),
+                        pad_ansi(&line, inner),
+                        RESET
+                    ));
                 } else {
                     body.push(line);
                 }
@@ -2948,7 +3133,12 @@ fn format_nodes_compact(nodes: &[String]) -> String {
     if joined.len() <= 24 {
         return format!("{joined} (TP{})", nodes.len());
     }
-    format!("{}..{} (TP{})", nodes[0], nodes[nodes.len() - 1], nodes.len())
+    format!(
+        "{}..{} (TP{})",
+        nodes[0],
+        nodes[nodes.len() - 1],
+        nodes.len()
+    )
 }
 
 fn wrap_plain(text: &str, width: usize) -> Vec<String> {

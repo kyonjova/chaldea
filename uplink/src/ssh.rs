@@ -187,7 +187,9 @@ fn parse_opt_f32(s: &str) -> Option<f32> {
 }
 
 fn parse_opt_u32(s: &str) -> Option<u32> {
-    parse_opt_f32(s).filter(|&v| v >= 0.0).map(|v| v.round() as u32)
+    parse_opt_f32(s)
+        .filter(|&v| v >= 0.0)
+        .map(|v| v.round() as u32)
 }
 
 fn decode_throttle(raw: &str, pstate: Option<&str>) -> Vec<String> {
@@ -480,13 +482,13 @@ pub fn parse_remote_probe(
         let d_idle = curr.idle.saturating_sub(prev.idle);
         let d_total = curr.total.saturating_sub(prev.total);
         if d_total > 0 {
-            cpu_pct =
-                (100.0 * (1.0 - (d_idle as f64 / d_total as f64))).clamp(0.0, 100.0) as f32;
+            cpu_pct = (100.0 * (1.0 - (d_idle as f64 / d_total as f64))).clamp(0.0, 100.0) as f32;
         }
     }
 
     let mem_used_bytes = if mem_total > 0 {
-        let avail = mem_avail.unwrap_or_else(|| mem_free.saturating_add(buffers).saturating_add(cached));
+        let avail =
+            mem_avail.unwrap_or_else(|| mem_free.saturating_add(buffers).saturating_add(cached));
         mem_total.saturating_sub(avail)
     } else {
         0
@@ -741,8 +743,12 @@ pub async fn supervise(config: SshConfig, store: Arc<Store>) {
                 let dt_secs = peer
                     .prev_io
                     .map(|(at, _)| now.saturating_duration_since(at).as_secs_f64());
-                let (ticks, io, host, gpus) =
-                    parse_remote_probe(&stdout, peer.prev_ticks, peer.prev_io.map(|(_, c)| c), dt_secs);
+                let (ticks, io, host, gpus) = parse_remote_probe(
+                    &stdout,
+                    peer.prev_ticks,
+                    peer.prev_io.map(|(_, c)| c),
+                    dt_secs,
+                );
                 peer.prev_ticks = ticks;
                 peer.prev_io = Some((now, io));
                 store.set_node_telemetry(node_name, host, gpus);
@@ -775,14 +781,21 @@ mod tests {
         // Explicit alias comes first, then node name, then orbit.toml IP.
         assert_eq!(
             candidate_targets("spark-1", &cfg, &orbit),
-            vec!["operator@spark-1-fabric", "operator@spark-1", "operator@198.51.100.11"]
+            vec![
+                "operator@spark-1-fabric",
+                "operator@spark-1",
+                "operator@198.51.100.11"
+            ]
         );
         // Unmapped future node (`spark-2`) automatically falls back to its orbit.toml IP.
         assert_eq!(
             candidate_targets("spark-2", &cfg, &orbit),
             vec!["operator@spark-2", "operator@198.51.100.12"]
         );
-        assert_eq!(extract_host("198.51.100.12:29801").as_deref(), Some("198.51.100.12"));
+        assert_eq!(
+            extract_host("198.51.100.12:29801").as_deref(),
+            Some("198.51.100.12")
+        );
         assert_eq!(extract_host("[::1]:29801").as_deref(), Some("::1"));
 
         let dir = std::env::temp_dir().join(format!("chaldea-orbit-toml-{}", std::process::id()));
@@ -797,8 +810,14 @@ mod tests {
         )
         .unwrap();
         let loaded = load_orbit_addresses(Some(&path));
-        assert_eq!(loaded.get("spark-1").map(String::as_str), Some("198.51.100.11"));
-        assert_eq!(loaded.get("spark-2").map(String::as_str), Some("198.51.100.12"));
+        assert_eq!(
+            loaded.get("spark-1").map(String::as_str),
+            Some("198.51.100.11")
+        );
+        assert_eq!(
+            loaded.get("spark-2").map(String::as_str),
+            Some("198.51.100.12")
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -842,7 +861,8 @@ rocep1s0f1:1|1: DOWN|0 Gb/sec
             disk_read_bytes: 2000 * 512,
             disk_write_bytes: 1000 * 512,
         };
-        let (ticks, io, host, gpus) = parse_remote_probe(sample, Some(prev), Some(prev_io), Some(2.0));
+        let (ticks, io, host, gpus) =
+            parse_remote_probe(sample, Some(prev), Some(prev_io), Some(2.0));
         assert_eq!(ticks.unwrap().total, 1000);
         assert_eq!(io.rdma_rx_bytes, Some(100_000_000));
         assert!((host.cpu_pct - 50.0).abs() < 0.01);

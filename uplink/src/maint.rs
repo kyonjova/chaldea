@@ -62,7 +62,11 @@ pub struct MaintenanceJob {
 
 #[derive(Clone, Debug)]
 pub enum MaintEvent {
-    Line { job: u64, node: String, line: String },
+    Line {
+        job: u64,
+        node: String,
+        line: String,
+    },
     State(MaintenanceJob),
 }
 
@@ -123,10 +127,7 @@ impl Maintenance {
     fn is_active_state(state: &str) -> bool {
         matches!(
             state,
-            "upgrading_peers"
-                | "upgrading_controller"
-                | "rebooting_peers"
-                | "rebooting_controller"
+            "upgrading_peers" | "upgrading_controller" | "rebooting_peers" | "rebooting_controller"
         )
     }
 
@@ -149,7 +150,9 @@ impl Maintenance {
 
     fn push_line(&self, id: u64, node: &str, line: String) {
         let marker_reboot = line.contains("REBOOT_REQUIRED=1")
-            || line.to_ascii_lowercase().contains("system restart required");
+            || line
+                .to_ascii_lowercase()
+                .contains("system restart required");
         {
             let mut inner = self.inner.lock().unwrap();
             if let Some(job) = inner.current.as_mut().filter(|j| j.id == id)
@@ -174,7 +177,11 @@ impl Maintenance {
 
     pub fn cancel(&self, key: &str) -> Result<MaintenanceJob, MaintError> {
         let inner = self.inner.lock().unwrap();
-        let Some(job) = inner.current.as_ref().filter(|j| Self::is_active_state(j.state)) else {
+        let Some(job) = inner
+            .current
+            .as_ref()
+            .filter(|j| Self::is_active_state(j.state))
+        else {
             return Err(MaintError::Conflict(
                 "no maintenance operation is currently running".into(),
             ));
@@ -287,7 +294,11 @@ async fn audit_maint(app: &App, job: &MaintenanceJob, event: &str) {
 }
 
 fn check_cluster_idle(app: &App, force: bool) -> Result<(), MaintError> {
-    if app.control.snapshot().is_some_and(|op| op.state == "running") {
+    if app
+        .control
+        .snapshot()
+        .is_some_and(|op| op.state == "running")
+    {
         return Err(MaintError::Conflict(
             "a cluster control operation is already running".into(),
         ));
@@ -360,16 +371,17 @@ pub async fn start_update(
         for raw in &req.nodes {
             let trimmed = raw.trim();
             if !is_valid_maint_node(trimmed) {
-                return Err(MaintError::BadRequest(format!(
-                    "invalid node name '{raw}'"
-                )));
+                return Err(MaintError::BadRequest(format!("invalid node name '{raw}'")));
             }
             if !crate::api::is_known_cluster_node(app, trimmed) {
                 return Err(MaintError::BadRequest(format!(
                     "unknown cluster node '{trimmed}'"
                 )));
             }
-            if !validated.iter().any(|existing: &String| existing.eq_ignore_ascii_case(trimmed)) {
+            if !validated
+                .iter()
+                .any(|existing: &String| existing.eq_ignore_ascii_case(trimmed))
+            {
                 validated.push(trimmed.to_owned());
             }
         }
@@ -476,11 +488,7 @@ pub async fn start_update(
 
     let app_bg = app.clone();
     tokio::spawn(run_upgrade_pipeline(
-        app_bg,
-        job.id,
-        peers,
-        controller,
-        cancel_rx,
+        app_bg, job.id, peers, controller, cancel_rx,
     ));
     Ok(job)
 }
@@ -525,9 +533,9 @@ pub async fn confirm_reboot(
             job.order
                 .iter()
                 .filter(|n| {
-                    job.nodes
-                        .get(*n)
-                        .is_some_and(|st| st.status == "upgraded" || (req.force && st.status == "failed"))
+                    job.nodes.get(*n).is_some_and(|st| {
+                        st.status == "upgraded" || (req.force && st.status == "failed")
+                    })
                 })
                 .cloned()
                 .collect()
@@ -536,9 +544,7 @@ pub async fn confirm_reboot(
             for raw in &req.nodes {
                 let trimmed = raw.trim();
                 if !is_valid_maint_node(trimmed) {
-                    return Err(MaintError::BadRequest(format!(
-                        "invalid node name '{raw}'"
-                    )));
+                    return Err(MaintError::BadRequest(format!("invalid node name '{raw}'")));
                 }
                 let Some(st) = job.nodes.get(trimmed) else {
                     return Err(MaintError::BadRequest(format!(
@@ -553,7 +559,10 @@ pub async fn confirm_reboot(
                         st.status
                     )));
                 }
-                if !validated.iter().any(|existing: &String| existing == trimmed) {
+                if !validated
+                    .iter()
+                    .any(|existing: &String| existing == trimmed)
+                {
                     validated.push(trimmed.to_owned());
                 }
             }
@@ -581,11 +590,7 @@ pub async fn confirm_reboot(
 
     let app_bg = app.clone();
     tokio::spawn(run_reboot_pipeline(
-        app_bg,
-        job.id,
-        peers,
-        controller,
-        cancel_rx,
+        app_bg, job.id, peers, controller, cancel_rx,
     ));
     Ok(job)
 }
@@ -608,7 +613,18 @@ async fn run_upgrade_pipeline(
             let cmd2 = cmd.clone();
             let cancel2 = cancel_rx.clone();
             handles.push(tokio::spawn(async move {
-                run_node_command(&app2, id, &node, false, &cmd2, timeout, "upgrading", "upgraded", cancel2).await;
+                run_node_command(
+                    &app2,
+                    id,
+                    &node,
+                    false,
+                    &cmd2,
+                    timeout,
+                    "upgrading",
+                    "upgraded",
+                    cancel2,
+                )
+                .await;
             }));
         }
         for h in handles {
@@ -624,7 +640,8 @@ async fn run_upgrade_pipeline(
 
     // 2. Run the controller node (`0`) after peers finish.
     if let Some(ctrl) = controller {
-        app.maint.update_job(id, |j| j.state = "upgrading_controller");
+        app.maint
+            .update_job(id, |j| j.state = "upgrading_controller");
         run_node_command(
             &app,
             id,
@@ -703,7 +720,18 @@ async fn run_reboot_pipeline(
             let cmd2 = cmd.clone();
             let cancel2 = cancel_rx.clone();
             handles.push(tokio::spawn(async move {
-                run_node_command(&app2, id, &node, false, &cmd2, timeout, "rebooting", "rebooted", cancel2).await;
+                run_node_command(
+                    &app2,
+                    id,
+                    &node,
+                    false,
+                    &cmd2,
+                    timeout,
+                    "rebooting",
+                    "rebooted",
+                    cancel2,
+                )
+                .await;
             }));
         }
         for h in handles {
@@ -719,7 +747,8 @@ async fn run_reboot_pipeline(
 
     // 2. Dispatch reboot to controller (`0`) last so Uplink stays alive until peers are rebooting.
     if let Some(ctrl) = controller {
-        app.maint.update_job(id, |j| j.state = "rebooting_controller");
+        app.maint
+            .update_job(id, |j| j.state = "rebooting_controller");
         run_node_command(
             &app,
             id,
@@ -758,12 +787,7 @@ async fn finish_cancelled(app: &App, id: u64, by: &str) {
     }
 }
 
-async fn forward_stream(
-    app: Arc<App>,
-    id: u64,
-    node: String,
-    stream: impl AsyncRead + Unpin,
-) {
+async fn forward_stream(app: Arc<App>, id: u64, node: String, stream: impl AsyncRead + Unpin) {
     let mut reader = BufReader::new(stream);
     let mut buf = Vec::with_capacity(512);
     loop {
@@ -956,10 +980,9 @@ async fn run_node_command(
 
 pub fn event_to_json(ev: &MaintEvent) -> (&'static str, Value) {
     match ev {
-        MaintEvent::Line { job, node, line } => (
-            "line",
-            json!({ "job": job, "node": node, "line": line }),
-        ),
+        MaintEvent::Line { job, node, line } => {
+            ("line", json!({ "job": job, "node": node, "line": line }))
+        }
         MaintEvent::State(job) => ("state", json!(job)),
     }
 }
@@ -984,7 +1007,12 @@ mod tests {
     #[test]
     fn shell_quoting_preserves_safe_and_special_args() {
         assert_eq!(
-            shell_join(&["sudo".into(), "-n".into(), "/usr/local/bin/chaldea-spark-update".into(), "upgrade".into()]),
+            shell_join(&[
+                "sudo".into(),
+                "-n".into(),
+                "/usr/local/bin/chaldea-spark-update".into(),
+                "upgrade".into()
+            ]),
             "sudo -n /usr/local/bin/chaldea-spark-update upgrade"
         );
         assert_eq!(shell_quote("a b'c"), "'a b'\\''c'");
