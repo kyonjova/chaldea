@@ -749,6 +749,13 @@ impl UiLoop {
                             }
                         }
                     }
+                    Key::Char('i') | Key::Char('I') => {
+                        if len > 0 {
+                            self.modal = Some(Modal::ModelInfo { selected });
+                        } else {
+                            self.modal = Some(Modal::Models { selected });
+                        }
+                    }
                     Key::Char('l') | Key::Char('L') => {
                         if let Some(target) = self.state.saved_groups.get(selected).cloned() {
                             let launch = target.launch.map(|l| l.id);
@@ -756,6 +763,28 @@ impl UiLoop {
                         }
                     }
                     _ => self.modal = Some(Modal::Models { selected }),
+                }
+                true
+            }
+            Some(Modal::ModelInfo { mut selected }) => {
+                let len = self.state.saved_groups.len();
+                match key {
+                    Key::Esc | Key::Char('i') | Key::Char('I') | Key::Char('q') | Key::Enter => {
+                        self.modal = Some(Modal::Models { selected });
+                    }
+                    Key::Up | Key::Char('k') => {
+                        if len > 0 {
+                            selected = selected.saturating_sub(1);
+                        }
+                        self.modal = Some(Modal::ModelInfo { selected });
+                    }
+                    Key::Down | Key::Char('j') => {
+                        if len > 0 {
+                            selected = (selected + 1).min(len - 1);
+                        }
+                        self.modal = Some(Modal::ModelInfo { selected });
+                    }
+                    _ => self.modal = Some(Modal::ModelInfo { selected }),
                 }
                 true
             }

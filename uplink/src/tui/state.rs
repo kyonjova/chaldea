@@ -192,7 +192,11 @@ pub struct SavedGroupView {
     #[serde(default)]
     pub url: Option<String>,
     #[serde(default)]
+    pub core: Option<String>,
+    #[serde(default)]
     pub nodes: Vec<String>,
+    #[serde(default)]
+    pub command: Option<String>,
     #[serde(default)]
     pub launch: Option<SavedLaunchView>,
 }
@@ -271,6 +275,9 @@ pub struct LogsPane {
 #[derive(Clone, Debug)]
 pub enum Modal {
     Models {
+        selected: usize,
+    },
+    ModelInfo {
         selected: usize,
     },
     Services {
@@ -643,6 +650,7 @@ pub fn demo_state() -> ClusterState {
                 url: Some("http://192.0.2.11:7777".into()),
                 nodes: vec!["spark-0".into(), "spark-1".into()],
                 launch: None,
+                ..SavedGroupView::default()
             },
             SavedGroupView {
                 name: "dsv4f".into(),
@@ -651,6 +659,7 @@ pub fn demo_state() -> ClusterState {
                 url: Some("http://192.0.2.11:7777".into()),
                 nodes: vec!["spark-0".into(), "spark-1".into()],
                 launch: None,
+                ..SavedGroupView::default()
             },
             SavedGroupView {
                 name: "glm53f".into(),
@@ -664,6 +673,7 @@ pub fn demo_state() -> ClusterState {
                     active: Some(2),
                     pending: Some(0),
                 }),
+                ..SavedGroupView::default()
             },
         ],
         operation: None,

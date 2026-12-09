@@ -333,13 +333,142 @@ async fn cluster(State(app): State<Arc<App>>) -> Json {
     Json(out)
 }
 
+/// Resolve a saved/running group's externally reachable serving URL.
+///
+/// Only substitutes `[uplink].public_host` when the group's rank-0 node IS the local controller;
+/// when rank-0 is a peer node (e.g. a TP2 group on `spark-2,spark-3`), preserves that peer's
+/// address from `orbit.toml` (falling back to the peer hostname) so clients do not get pointed at
+/// the wrong host.
+fn resolve_group_display_url(
+    app: &App,
+    raw_url: &str,
+    rank0_node: Option<&str>,
+    controller_node: Option<&str>,
+    orbit_addrs: &std::collections::HashMap<String, String>,
+) -> String {
+    let local_host = crate::sys::hostname_short();
+    let url_host = crate::prom::parse_http_url(raw_url).map(|(h, _)| h);
+    let rank0 = rank0_node.or(url_host.as_deref());
+    let matches_name = |a: &str, b: &str| {
+        a.eq_ignore_ascii_case(b)
+            || a.split('.')
+                .next()
+                .zip(b.split('.').next())
+                .is_some_and(|(x, y)| !x.is_empty() && x.eq_ignore_ascii_case(y))
+    };
+    let is_controller = rank0.is_none_or(|n| {
+        n == "127.0.0.1"
+            || n == "localhost"
+            || matches_name(n, &local_host)
+            || controller_node.is_some_and(|c| matches_name(n, c))
+    });
+    if is_controller {
+        if let Some(pub_host) = &app.config.public_host {
+            return with_host(raw_url, pub_host);
+        }
+        return raw_url.to_owned();
+    }
+    if let Some(peer) = rank0
+        && let Some(ip) = orbit_addrs.get(peer)
+    {
+        return with_host(raw_url, ip);
+    }
+    raw_url.to_owned()
+}
+
+fn infer_controller_node<'a>(app: &'a App, ls: &'a crate::flare::Ls) -> Option<&'a str> {
+    let local_host = crate::sys::hostname_short();
+    if let Some(n) = ls.nodes.iter().find(|n| {
+        n.name.eq_ignore_ascii_case(&local_host)
+            || n.name
+                .split('.')
+                .next()
+                .is_some_and(|s| s.eq_ignore_ascii_case(local_host.split('.').next().unwrap_or("")))
+    }) {
+        return Some(n.name.as_str());
+    }
+    if let Some(first) = app.config.topology.nodes.first() {
+        return Some(first.as_str());
+    }
+    ls.nodes.first().map(|n| n.name.as_str())
+}
+
+/// Reconstruct saved `flare orbit run ...` commands per group name by reading `orbit.toml`
+/// read-only (for operator inspection in `chaldea top [i]` and Aurora).
+fn load_saved_group_commands(
+    orbit_config: Option<&std::path::Path>,
+) -> std::collections::BTreeMap<String, String> {
+    let mut out = std::collections::BTreeMap::new();
+    let path = match orbit_config {
+        Some(p) => p.to_path_buf(),
+        None => {
+            let Some(home) = std::env::var_os("HOME") else {
+                return out;
+            };
+            std::path::PathBuf::from(home).join(".config/flare/orbit.toml")
+        }
+    };
+    let Ok(raw) = std::fs::read_to_string(&path) else {
+        return out;
+    };
+    let Ok(doc) = raw.parse::<toml::Table>() else {
+        return out;
+    };
+    let Some(groups) = doc.get("group").and_then(toml::Value::as_array) else {
+        return out;
+    };
+    for g in groups {
+        let Some(tbl) = g.as_table() else { continue };
+        let Some(name) = tbl.get("name").and_then(toml::Value::as_str) else {
+            continue;
+        };
+        let core = tbl
+            .get("core")
+            .or_else(|| tbl.get("package"))
+            .and_then(toml::Value::as_str)
+            .unwrap_or("");
+        let mut parts: Vec<String> = vec!["flare".into(), "orbit".into(), "run".into()];
+        if !core.is_empty() {
+            parts.push(core.to_owned());
+        }
+        if let Some(nodes) = tbl.get("nodes").and_then(toml::Value::as_array) {
+            let ns: Vec<&str> = nodes.iter().filter_map(toml::Value::as_str).collect();
+            if !ns.is_empty() {
+                parts.push("--nodes".into());
+                parts.push(ns.join(","));
+            }
+        }
+        parts.push("--name".into());
+        parts.push(name.to_owned());
+        parts.push("--persistent".into());
+        for key in ["serving", "rank_zero"] {
+            if let Some(arr) = tbl.get(key).and_then(toml::Value::as_array) {
+                for item in arr.iter().filter_map(toml::Value::as_str) {
+                    parts.push(item.to_owned());
+                }
+            }
+        }
+        if let Some(pks) = tbl.get("publisher_keys").and_then(toml::Value::as_array) {
+            for pk in pks.iter().filter_map(toml::Value::as_str) {
+                parts.push("--publisher-keys".into());
+                parts.push(pk.to_owned());
+            }
+        }
+        out.insert(name.to_owned(), parts.join(" "));
+    }
+    out
+}
+
 /// Saved groups with their state, and the retained runs that are no longer running.
 async fn groups(State(app): State<Arc<App>>) -> Result<Json, ApiError> {
     let ls = app.ls().await?;
-    let url = |url: &Option<String>| match (&app.config.public_host, url) {
-        (Some(host), Some(url)) => Some(with_host(url, host)),
-        (None, url) => url.clone(),
-        (Some(_), None) => None,
+    let orbit_addrs = crate::ssh::load_orbit_addresses(app.config.orbit_config.as_deref());
+    let saved_cmds = load_saved_group_commands(app.config.orbit_config.as_deref());
+    let controller_node = infer_controller_node(&app, &ls);
+    let live = app.store.live();
+    let url = |raw: &Option<String>, rank0: Option<&str>| {
+        raw.as_deref()
+            .map(|u| resolve_group_display_url(&app, u, rank0, controller_node, &orbit_addrs))
     };
     // The running launch of a group name: its identifier and its ranks' nodes.
     let launch = |name: &str| {
@@ -381,15 +510,28 @@ async fn groups(State(app): State<Arc<App>>) -> Result<Json, ApiError> {
         .saved
         .iter()
         .map(|saved| {
+            let l = launch(&saved.name);
+            let rank0 = l
+                .as_ref()
+                .and_then(|v| v["ranks"].as_array())
+                .and_then(|arr| arr.first())
+                .and_then(|r| r["node"].as_str())
+                .or_else(|| saved.nodes.first().map(String::as_str));
+            let model = saved.model.clone().or_else(|| {
+                live["groups"][&saved.name]["model"]
+                    .as_str()
+                    .map(str::to_owned)
+            });
             json!({
                 "name": saved.name,
                 "saved": true,
                 "state": saved.state,
-                "model": saved.model,
-                "url": url(&saved.url),
+                "model": model,
+                "url": url(&saved.url, rank0),
                 "core": saved.core,
                 "nodes": saved.nodes,
-                "launch": launch(&saved.name),
+                "command": saved_cmds.get(&saved.name),
+                "launch": l,
             })
         })
         .collect();
@@ -1319,6 +1461,27 @@ async fn stream_downloads(
     Sse::new(events).keep_alive(KeepAlive::default())
 }
 
+#[derive(Deserialize)]
+struct InspectTrustQuery {
+    core: String,
+}
+
+async fn inspect_core_trust(
+    Query(query): Query<InspectTrustQuery>,
+) -> Result<Json, ApiError> {
+    Ok(Json(catalog::inspect_core_trust(&query.core).await?))
+}
+
+async fn relocate_core(
+    State(app): State<Arc<App>>,
+    Extension(KeyName(key)): Extension<KeyName>,
+    bytes: axum::body::Bytes,
+) -> Result<Json, ApiError> {
+    let req: catalog::RelocateCoreRequest = serde_json::from_slice(&bytes)
+        .map_err(|e| ApiError(StatusCode::BAD_REQUEST, format!("invalid request body: {e}")))?;
+    Ok(Json(catalog::relocate_local_core(&app, &key, req).await?))
+}
+
 async fn delete_model(
     State(app): State<Arc<App>>,
     Extension(KeyName(key)): Extension<KeyName>,
@@ -1633,18 +1796,22 @@ async fn ping_group(
             format!("cannot parse group serving URL '{raw_url}'"),
         )
     })?;
-    let display_url = match &app.config.public_host {
-        Some(pub_host) => with_host(&raw_url, pub_host),
-        None => raw_url.clone(),
-    };
+    let addrs = crate::ssh::load_orbit_addresses(app.config.orbit_config.as_deref());
+    let controller_node = infer_controller_node(&app, &ls);
+    let rank0 = ls
+        .saved
+        .iter()
+        .find(|s| s.name == name)
+        .and_then(|s| s.nodes.first().map(String::as_str));
+    let display_url = resolve_group_display_url(&app, &raw_url, rank0, controller_node, &addrs);
 
     // If `host` is a cluster node name listed in `orbit.toml`, prefer its configured IP when
     // connecting directly (mirrors `ssh.rs` fallback when LAN DNS does not resolve node names).
-    if host != "127.0.0.1" && host != "localhost" {
-        let addrs = crate::ssh::load_orbit_addresses(app.config.orbit_config.as_deref());
-        if let Some(mapped) = addrs.get(&host) {
-            host = mapped.clone();
-        }
+    if host != "127.0.0.1"
+        && host != "localhost"
+        && let Some(mapped) = addrs.get(&host)
+    {
+        host = mapped.clone();
     }
 
     let timeout = Duration::from_secs(req.timeout_seconds.unwrap_or(15).clamp(2, 60));
@@ -2670,7 +2837,9 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/api/cluster/purge", post(purge_cluster))
         .route("/api/cores", get(cores))
         .route("/api/cores/local", get(get_cores_local))
+        .route("/api/cores/inspect-trust", get(inspect_core_trust))
         .route("/api/cores/push", post(push_core))
+        .route("/api/cores/relocate", post(relocate_core))
         .route("/api/cores/remove", post(remove_core))
         .route("/api/cores/gc", post(gc_cores))
         .route("/api/notify/test", post(test_notify))
