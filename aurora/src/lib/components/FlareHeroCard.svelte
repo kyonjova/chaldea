@@ -1,0 +1,342 @@
+<script lang="ts">
+	import { Activity, Layers, Radio, Square, Terminal, Zap } from '@lucide/svelte';
+	import { fmtBytes, fmtRateBps, fmtTokens, fmtTps, fmtUptime } from '$lib/format';
+	import { cluster } from '$lib/stores/cluster.svelte';
+	import type { PingResult } from '$lib/types';
+
+	let pinging = $state(false);
+	let lastPing = $state<PingResult | null>(null);
+
+	let liveGroupNames = $derived(Object.keys(cluster.sample?.groups ?? {}));
+	let activeName = $derived(cluster.activeGroupName);
+	let group = $derived(cluster.activeGroupMetrics);
+	let latest = $derived(group?.latest ?? null);
+	let detail = $derived(group?.detail ?? null);
+
+	let kvTotal = $derived(latest?.kv_total_tokens ?? 0);
+	let kvFree = $derived(latest?.kv_free_tokens ?? 0);
+	let kvCached = $derived(latest?.kv_cached_tokens ?? 0);
+	let kvActive = $derived(Math.max(0, kvTotal - kvFree - kvCached));
+	let kvActivePct = $derived(kvTotal > 0 ? Math.min(100, (kvActive / kvTotal) * 100) : 0);
+	let kvCachedPct = $derived(kvTotal > 0 ? Math.min(100 - kvActivePct, (kvCached / kvTotal) * 100) : 0);
+	let kvUsedPct = $derived(kvTotal > 0 ? Math.round(((kvActive + kvCached) / kvTotal) * 100) : 0);
+
+	async function runPing() {
+		if (!activeName || pinging) return;
+		pinging = true;
+		lastPing = null;
+		try {
+			const res = await fetch(`/api/groups/${encodeURIComponent(activeName)}/ping`, {
+				method: 'POST',
+				headers: { 'Content-Type': 'application/json' },
+				body: '{}'
+			});
+			const data = (await res.json()) as PingResult;
+			lastPing = data;
+			if (data.ok) {
+				cluster.pushToast('ok', `Ping ${activeName}: ${data.latency_ms} ms (${data.reply ?? 'OK'})`);
+			} else {
+				cluster.pushToast('err', data.error || 'Ping failed');
+			}
+		} catch {
+			cluster.pushToast('err', 'Ping request failed');
+		} finally {
+			pinging = false;
+		}
+	}
+</script>
+
+<section class="cockpit-card p-4 sm:p-5">
+	<!-- Header -->
+	<div class="flex flex-wrap items-start justify-between gap-3">
+		<div class="min-w-0 space-y-1">
+			<div class="flex flex-wrap items-center gap-2">
+				<span class="text-xs font-bold tracking-wider uppercase" style="color: var(--c-accent)">
+					✦ Flare Engine
+				</span>
+				{#if group}
+					<span
+						class="rounded-full px-2 py-0.5 text-[11px] font-semibold uppercase"
+						style="
+							background: {group.serving
+							? 'color-mix(in srgb, var(--c-ok) 18%, transparent)'
+							: 'color-mix(in srgb, var(--c-amber) 18%, transparent)'};
+							color: {group.serving ? 'var(--c-ok)' : 'var(--c-amber)'};
+						"
+					>
+						{group.serving ? 'Serving' : 'Loading'}
+					</span>
+					<span class="cockpit-pill px-2 py-0.5 font-mono text-[11px]" style="color: var(--c-subtext)">
+						TP{group.ranks?.length || 1}
+					</span>
+					<span class="tabular text-xs" style="color: var(--c-muted)">
+						up {fmtUptime(group.uptime_seconds)}
+					</span>
+				{:else}
+					<span class="cockpit-pill px-2 py-0.5 text-[11px]" style="color: var(--c-muted)">
+						No active model
+					</span>
+				{/if}
+			</div>
+
+			<h2 class="truncate text-base font-bold sm:text-lg" style="color: var(--c-text)">
+				{#if group}
+					{group.model || activeName}
+					{#if activeName && group.model && group.model !== activeName}
+						<span class="ml-1.5 font-mono text-xs font-normal" style="color: var(--c-muted)">
+							({activeName})
+						</span>
+					{/if}
+				{:else}
+					Cluster idle — start a model from Models
+				{/if}
+			</h2>
+		</div>
+
+		<!-- Multi-group selector + quick actions -->
+		<div class="flex flex-wrap items-center gap-2">
+			{#if liveGroupNames.length > 1}
+				<div class="flex items-center gap-1 rounded-xl p-1" style="background: var(--c-bg)">
+					{#each liveGroupNames as gname (gname)}
+						<button
+							type="button"
+							class="rounded-lg px-2.5 py-1 text-xs font-semibold transition"
+							style="
+								background: {activeName === gname ? 'var(--c-surface-alt)' : 'transparent'};
+								color: {activeName === gname ? 'var(--c-accent)' : 'var(--c-muted)'};
+							"
+							onclick={() => (cluster.selectedGroup = gname)}
+						>
+							{gname}
+						</button>
+					{/each}
+				</div>
+			{/if}
+
+			{#if group && activeName}
+				<button
+					type="button"
+					class="inline-flex min-h-9 items-center gap-1.5 rounded-xl border px-3 text-xs font-medium transition hover:bg-white/5 disabled:opacity-50"
+					style="border-color: var(--c-border); color: var(--c-text)"
+					disabled={pinging || !group.serving}
+					onclick={runPing}
+				>
+					<Radio class="h-3.5 w-3.5" style="color: var(--c-ok)" />
+					{pinging ? 'Pinging…' : lastPing?.ok ? `${lastPing.latency_ms}ms` : 'Ping'}
+				</button>
+
+				<button
+					type="button"
+					class="inline-flex min-h-9 items-center gap-1.5 rounded-xl border px-3 text-xs font-medium transition hover:bg-white/5"
+					style="border-color: var(--c-border); color: var(--c-subtext)"
+					onclick={() => cluster.openGroupLogs(activeName)}
+				>
+					<Terminal class="h-3.5 w-3.5" />
+					Logs
+				</button>
+
+				<button
+					type="button"
+					class="inline-flex min-h-9 items-center gap-1.5 rounded-xl border px-3 text-xs font-semibold transition hover:bg-white/5"
+					style="border-color: color-mix(in srgb, var(--c-crimson) 60%, transparent); color: var(--c-crimson)"
+					onclick={() => cluster.stopGroup(activeName)}
+				>
+					<Square class="h-3.5 w-3.5" />
+					Stop
+				</button>
+			{/if}
+		</div>
+	</div>
+
+	{#if group}
+		<!-- KPI Pill Deck -->
+		<div class="mt-4 grid grid-cols-2 gap-2.5 sm:grid-cols-4">
+			<div class="rounded-xl p-3" style="background: var(--c-bg)">
+				<div class="text-[11px] font-medium uppercase" style="color: var(--c-muted)">Generation</div>
+				<div class="tabular mt-1 flex items-baseline gap-1 font-mono text-xl font-bold" style="color: var(--c-accent)">
+					{fmtTps(latest?.generation_tps)}
+					<span class="text-[11px] font-normal" style="color: var(--c-muted)">tok/s</span>
+				</div>
+				<div class="tabular mt-0.5 font-mono text-[11px]" style="color: var(--c-subtext)">
+					peak {fmtTps(group.peaks?.generation_tps?.value)}
+				</div>
+			</div>
+
+			<div class="rounded-xl p-3" style="background: var(--c-bg)">
+				<div class="text-[11px] font-medium uppercase" style="color: var(--c-muted)">Prefill</div>
+				<div class="tabular mt-1 flex items-baseline gap-1 font-mono text-xl font-bold" style="color: var(--c-cyan)">
+					{fmtTps(latest?.prefill_tps)}
+					<span class="text-[11px] font-normal" style="color: var(--c-muted)">tok/s</span>
+				</div>
+				<div class="tabular mt-0.5 font-mono text-[11px]" style="color: var(--c-subtext)">
+					peak {fmtTps(group.peaks?.prefill_tps?.value)}
+				</div>
+			</div>
+
+			<div class="rounded-xl p-3" style="background: var(--c-bg)">
+				<div class="text-[11px] font-medium uppercase" style="color: var(--c-muted)">Requests</div>
+				<div class="tabular mt-1 flex items-baseline gap-2 font-mono text-xl font-bold">
+					<span style="color: {(latest?.active ?? 0) > 0 ? 'var(--c-ok)' : 'var(--c-text)'}">
+						{latest?.active ?? 0}
+					</span>
+					<span class="text-xs font-normal" style="color: var(--c-muted)">
+						active · {latest?.pending ?? 0} q
+					</span>
+				</div>
+				<div class="tabular mt-0.5 font-mono text-[11px]" style="color: var(--c-subtext)">
+					{latest?.completed ?? 0} done{#if detail?.max_concurrency} / {detail.max_concurrency} max{/if}
+				</div>
+			</div>
+
+			<div class="rounded-xl p-3" style="background: var(--c-bg)">
+				<div class="text-[11px] font-medium uppercase" style="color: var(--c-muted)">Latency / MTP</div>
+				<div class="tabular mt-1 flex items-baseline gap-1.5 font-mono text-xl font-bold" style="color: var(--c-violet)">
+					{detail?.step_ms != null ? `${detail.step_ms.toFixed(1)}` : '—'}
+					<span class="text-[11px] font-normal" style="color: var(--c-muted)">ms/step</span>
+				</div>
+				<div class="tabular mt-0.5 font-mono text-[11px]" style="color: var(--c-subtext)">
+					{#if latest?.depth != null}
+						τ={latest.depth.toFixed(2)} · acc {((latest.acceptance ?? 0) * 100).toFixed(0)}%
+					{:else if latest?.first_response_median_seconds != null}
+						TTFT {(latest.first_response_median_seconds * 1000).toFixed(0)}ms
+					{:else}
+						idle
+					{/if}
+				</div>
+			</div>
+		</div>
+
+		<!-- Stacked KV Cache Bar + Per-Depth MTP Meters -->
+		<div class="mt-4 grid gap-4 lg:grid-cols-2">
+			<!-- KV Cache -->
+			<div class="rounded-xl p-3" style="background: var(--c-bg)">
+				<div class="flex flex-wrap items-center justify-between gap-2 text-xs">
+					<div class="flex items-center gap-1.5 font-semibold" style="color: var(--c-text)">
+						<Layers class="h-3.5 w-3.5" style="color: var(--c-cyan)" />
+						<span>KV Cache Pool</span>
+						{#if detail?.kv_codec?.compression_ratio}
+							<span
+								class="rounded-full px-2 py-0.5 font-mono text-[10px] font-semibold"
+								style="background: color-mix(in srgb, var(--c-ok) 18%, transparent); color: var(--c-ok)"
+							>
+								KV-Codec {detail.kv_codec.compression_ratio.toFixed(2)}× ({detail.kv_codec.placement.toUpperCase()})
+							</span>
+						{/if}
+					</div>
+					<span class="tabular font-mono text-[11px]" style="color: var(--c-subtext)">
+						{kvUsedPct}% · {fmtTokens(kvTotal)} total
+					</span>
+				</div>
+
+				<div class="mt-2 flex h-3 overflow-hidden rounded-full" style="background: var(--c-surface)">
+					<div
+						class="h-full transition-[width] duration-300"
+						style="width: {kvActivePct}%; background: var(--c-accent)"
+						title="Active KV tokens"
+					></div>
+					<div
+						class="h-full transition-[width] duration-300"
+						style="width: {kvCachedPct}%; background: var(--c-cyan)"
+						title="Prefix-cached KV tokens"
+					></div>
+				</div>
+
+				<div class="tabular mt-2 flex flex-wrap items-center gap-x-4 gap-y-1 font-mono text-[11px]" style="color: var(--c-muted)">
+					<span class="inline-flex items-center gap-1.5">
+						<span class="h-2 w-2 rounded-full" style="background: var(--c-accent)"></span>
+						Active {fmtTokens(kvActive)}
+					</span>
+					<span class="inline-flex items-center gap-1.5">
+						<span class="h-2 w-2 rounded-full" style="background: var(--c-cyan)"></span>
+						Prefix {fmtTokens(kvCached)}
+					</span>
+					<span>Free {fmtTokens(kvFree)}</span>
+					{#if detail?.cache_hit_rate != null}
+						<span class="ml-auto" style="color: var(--c-ok)">
+							hit {(detail.cache_hit_rate * 100).toFixed(0)}%
+						</span>
+					{/if}
+				</div>
+			</div>
+
+			<!-- Per-Depth MTP Acceptance -->
+			<div class="rounded-xl p-3" style="background: var(--c-bg)">
+				<div class="flex items-center justify-between text-xs">
+					<div class="flex items-center gap-1.5 font-semibold" style="color: var(--c-text)">
+						<Zap class="h-3.5 w-3.5" style="color: var(--c-accent)" />
+						<span>Speculative Decoding (MTP)</span>
+					</div>
+					<span class="tabular font-mono text-[11px]" style="color: var(--c-muted)">
+						{#if latest?.verify_per_second}
+							{latest.verify_per_second.toFixed(1)} verify/s
+						{:else}
+							standby
+						{/if}
+					</span>
+				</div>
+
+				{#if detail?.mtp_depths && detail.mtp_depths.length > 0}
+					<div class="mt-2.5 grid grid-cols-2 gap-2 sm:grid-cols-4">
+						{#each detail.mtp_depths as d (d.depth)}
+							{@const pct = Math.round(d.rate * 100)}
+							<div>
+								<div class="tabular flex justify-between font-mono text-[11px]">
+									<span style="color: var(--c-muted)">d{d.depth}</span>
+									<span style="color: {d.live ? 'var(--c-text)' : 'var(--c-subtext)'}">{pct}%</span>
+								</div>
+								<div class="mt-1 h-2 overflow-hidden rounded-full" style="background: var(--c-surface)">
+									<div
+										class="h-full rounded-full transition-[width] duration-300"
+										style="width: {pct}%; background: {d.live ? 'var(--c-accent)' : 'var(--c-blue)'}"
+									></div>
+								</div>
+							</div>
+						{/each}
+					</div>
+				{:else}
+					<p class="mt-2 text-xs" style="color: var(--c-muted)">
+						MTP depth breakdown appears when speculative decoding counters are active.
+					</p>
+				{/if}
+			</div>
+		</div>
+
+		<!-- Dynamic Engram / PLE Telemetry Strip -->
+		{#if detail?.engram}
+			{@const eg = detail.engram}
+			{@const fillPct =
+				eg.row_cache_capacity_rows > 0
+					? Math.round((eg.row_cache_resident_rows / eg.row_cache_capacity_rows) * 100)
+					: 0}
+			{@const hitRate = eg.row_cache_live_hit_rate ?? eg.row_cache_hit_rate}
+			<div
+				class="mt-3 flex flex-wrap items-center gap-x-5 gap-y-2 rounded-xl border px-3.5 py-2.5 font-mono text-[11.5px]"
+				style="
+					background: color-mix(in srgb, var(--c-violet) 8%, var(--c-bg));
+					border-color: color-mix(in srgb, var(--c-violet) 35%, transparent);
+				"
+			>
+				<span class="inline-flex items-center gap-1.5 font-semibold" style="color: var(--c-violet)">
+					<Activity class="h-3.5 w-3.5" />
+					ENGRAM ({eg.storage.toUpperCase()}{#if eg.resident_scales}+SCALES{/if})
+				</span>
+				<span class="tabular" style="color: var(--c-subtext)">
+					cache <strong style="color: var(--c-text)">{fillPct}%</strong> ({fmtBytes(eg.row_cache_bytes, 1)})
+				</span>
+				{#if hitRate != null}
+					<span class="tabular" style="color: var(--c-ok)">
+						hit {(hitRate * 100).toFixed(1)}%
+					</span>
+				{/if}
+				{#if eg.avg_gather_ms != null}
+					<span class="tabular" style="color: var(--c-subtext)">
+						gather <strong style="color: var(--c-text)">{eg.avg_gather_ms.toFixed(2)}ms</strong>
+					</span>
+				{/if}
+				<span class="tabular" style="color: var(--c-muted)">
+					NVMe {fmtRateBps(eg.disk_read_bps)} · {Math.round(eg.disk_read_iops)} IOPS
+				</span>
+			</div>
+		{/if}
+	{/if}
+</section>

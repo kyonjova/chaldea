@@ -1,0 +1,2490 @@
+import type { RequestEvent } from '@sveltejs/kit';
+import type {
+	AuditEntry,
+	BenchmarkCatalog,
+	BenchmarkRun,
+	DownloadJob,
+	GroupMetricsLive,
+	GroupPoint,
+	LiveSample,
+	MaintenanceJob,
+	NodeLive,
+	Operation,
+	OrbitRunSpec,
+	SavedGroup,
+	ServiceStatus
+} from '$lib/types';
+
+const BENCH_CATALOG: BenchmarkCatalog = {
+	profiles: ['quick', 'c1', 'standard', 'full'],
+	thinking_modes: ['auto64', 'uncap', 'no-think'],
+	agg_modes: ['overlap', 'sustained'],
+	suites: [
+		{ id: 'all', category: 'perf', description: 'Core performance sweep (smoke, prefill, decode, mixed)', aliases: [] },
+		{ id: 'smoke', category: 'perf', description: 'Fast endpoint, streaming, hygiene & protocol sanity check (15 checks)', aliases: [] },
+		{ id: 'prefill', category: 'perf', description: 'Cold-prefill scaling, prefix-cache speedup & deep-context decode', aliases: [] },
+		{ id: 'decode', category: 'perf', description: 'Multi-domain concurrency decode sweep', aliases: [] },
+		{ id: 'mixed', category: 'perf', description: 'Deterministic replayable mixed-traffic session benchmark', aliases: [] },
+		{ id: 'speed-bench', category: 'specdec', description: 'NVIDIA SPEED-Bench Qualitative (11 domains, multi-turn τ / MTP% / decode tok/s)', aliases: ['speedbench'] },
+		{ id: 'speed-bench-throughput', category: 'specdec', description: 'NVIDIA SPEED-Bench Throughput (ISL 1K–100K × entropy × concurrency sweep)', aliases: ['speed-tp'] },
+		{ id: 'tetris', category: 'coding', description: 'One-shot unbounded Tetris HTML/Canvas/Web Audio coding benchmark', aliases: [] },
+		{ id: 'hotel', category: 'eval', description: '100-room RGB cycling lights reasoning consistency eval (expected: 48)', aliases: ['lights'] },
+		{ id: 'estonia', category: 'eval', description: 'Long-context (~700K char) Estonia vendor-chain reasoning eval', aliases: [] },
+		{ id: 'estonia-long', category: 'eval', description: 'Estonia long-context eval with high reasoning effort', aliases: [] },
+		{ id: 'lavd', category: 'eval', description: '167-row CSV ticket ledger context-consistency & arithmetic eval', aliases: [] },
+		{ id: 'needle-checksum', category: 'eval', description: '8K-token synthetic needle dataset via tool call (expected: 3332)', aliases: ['needle'] },
+		{ id: 'tool-eval', category: 'agentic', description: 'Multi-turn tool-calling benchmark (92 scenarios)', aliases: ['tool-eval-bench'] }
+	]
+};
+
+const GIB = 1024 ** 3;
+const NODE_NAMES = ['spark-0', 'spark-1', 'spark-2', 'spark-3'] as const;
+
+interface MockGroupDef {
+	name: string;
+	model: string;
+	core: string;
+	nodes: string[];
+	port: number;
+	memUsedGib: number;
+	hasEngram: boolean;
+	hasKvCodec: boolean;
+	kvTotalTokens: number;
+	maxModelLen: number;
+	baseGenTps: number;
+	basePrefillTps: number;
+}
+
+const GROUP_DEFS: MockGroupDef[] = [
+	{
+		name: 'ds41f',
+		model: 'DeepSeek-V4.1-Flash-1017',
+		core: '/home/operator/flare-cores/DeepSeek-V4.1-Flash-1017-FLARE',
+		nodes: ['spark-0', 'spark-1', 'spark-2', 'spark-3'],
+		port: 7777,
+		memUsedGib: 98.4,
+		hasEngram: true,
+		hasKvCodec: true,
+		kvTotalTokens: 1_572_864,
+		maxModelLen: 131_072,
+		baseGenTps: 76.5,
+		basePrefillTps: 2150
+	},
+	{
+		name: 'qwen38-tp4',
+		model: 'Qwen3.8-235B-A22B-Instruct',
+		core: '/home/operator/flare-cores/Qwen3.8-235B-FLARE',
+		nodes: ['spark-0', 'spark-1', 'spark-2', 'spark-3'],
+		port: 7777,
+		memUsedGib: 89.2,
+		hasEngram: false,
+		hasKvCodec: true,
+		kvTotalTokens: 2_097_152,
+		maxModelLen: 131_072,
+		baseGenTps: 92.4,
+		basePrefillTps: 2840
+	},
+	{
+		name: 'glm53f-tp2',
+		model: 'GLM-5.3-Flash',
+		core: '/home/operator/flare-cores/GLM-5.3-Flash-FLARE',
+		nodes: ['spark-2', 'spark-3'],
+		port: 7778,
+		memUsedGib: 62.5,
+		hasEngram: false,
+		hasKvCodec: false,
+		kvTotalTokens: 1_048_576,
+		maxModelLen: 65_536,
+		baseGenTps: 118.2,
+		basePrefillTps: 3420
+	}
+];
+
+interface RunningLaunch {
+	group: string;
+	id: string;
+	startedAt: number;
+	serving: boolean;
+	completed: number;
+	peakPrefill: { value: number; at: number } | null;
+	peakGen: { value: number; at: number } | null;
+	logLines: string[];
+	forcedBusy: number;
+}
+
+class MockCluster {
+	private tick = 0;
+	private startedAt = Date.now();
+	private running = new Map<string, RunningLaunch>();
+	private historyNode = new Map<
+		string,
+		{ at: number[]; memory_free: number[]; utilization: number[]; temperature: number[] }
+	>();
+	private historyGroup = new Map<string, GroupPoint[]>();
+	private opSeq = 1;
+	private currentOp: Operation | null = null;
+	private opCancelRequested = false;
+	private opSubscribers = new Set<(ev: { event: 'state' | 'line'; data: unknown }) => void>();
+	private sampleSubscribers = new Set<(sample: LiveSample) => void>();
+	private logSubscribers = new Map<string, Set<(line: string) => void>>();
+	private services: ServiceStatus[] = [
+		...NODE_NAMES.map((node, idx) => ({
+			id: idx === 0 ? 'comfy' : `comfy-${node}`,
+			name: idx === 0 ? 'ComfyUI' : `ComfyUI (${node})`,
+			kind: 'comfy',
+			category: 'image-gen',
+			driver: 'command',
+			node,
+			url: `http://192.0.2.${10 + idx}:8188`,
+			source: 'config',
+			state: 'stopped',
+			busy: false,
+			running: 0,
+			pending: 0,
+			latency_ms: null,
+			http_status: null,
+			models: []
+		})),
+		{
+			id: 'uplink-health',
+			name: 'Uplink HTTPS Monitor',
+			kind: 'http',
+			category: 'monitoring',
+			driver: 'monitor',
+			node: 'spark-0',
+			url: 'https://127.0.0.1:7575',
+			source: 'dynamic',
+			state: 'ready',
+			busy: false,
+			running: 0,
+			pending: 0,
+			latency_ms: 4,
+			http_status: 200,
+			models: []
+		}
+	];
+	private serviceLogs = new Map<string, string[]>();
+	private benchSeq = 2;
+	private currentBench: BenchmarkRun | null = null;
+	private benchHistory: BenchmarkRun[] = [
+		{
+			id: 1,
+			state: 'succeeded',
+			group: 'ds41f',
+			launch: 'ds41f-20261208T231000Z-a7f2',
+			model: 'DeepSeek-V4.1-Flash-1017',
+			url: 'http://192.0.2.10:7777',
+			profile: 'quick',
+			suites: ['smoke', 'speed-bench'],
+			thinking: 'auto64',
+			requested_by: 'operator',
+			started_at: Date.now() - 900_000,
+			finished_at: Date.now() - 882_000,
+			log: [
+				'[astrolabe 0.1.6] Target: DeepSeek-V4.1-Flash-1017 @ http://192.0.2.10:7777',
+				'[smoke] 15/15 protocol, streaming, tool & hygiene checks PASSED',
+				'[speed-bench] coding: τ=2.72 · MTP 51.2% · 79.4 tok/s',
+				'[speed-bench] math:   τ=2.58 · MTP 46.8% · 76.1 tok/s',
+				'[speed-bench] rag:    τ=2.47 · MTP 41.2% · 74.0 tok/s',
+				'[astrolabe] Report saved and Discord card generated.'
+			],
+			parsed: {
+				astrolabe_version: '0.1.6',
+				model_id: 'DeepSeek-V4.1-Flash-1017',
+				smoke: { ok: true, passed: 15, total: 15 },
+				speed_bench: {
+					ok: true,
+					dataset_source: 'nvidia/SPEED-Bench',
+					learned_drafter: true,
+					max_tokens_per_turn: 256,
+					wall_s: 14.2,
+					macro_acceptance_len: 2.59,
+					macro_mtp_acceptance_rate: 0.464,
+					macro_decode_tok_s: 76.5,
+					qualitative: [
+						{
+							category: 'coding',
+							prompts_total: 4,
+							prompts_ok: 4,
+							prompts_failed: 0,
+							turns_completed: 8,
+							wall_s: 4.9,
+							aggregate_tok_s: 79.4,
+							median_decode_tok_s: 79.4,
+							median_ttft_ms: 215,
+							mean_acceptance_len: 2.72,
+							mtp_acceptance_rate: 0.512
+						},
+						{
+							category: 'math',
+							prompts_total: 4,
+							prompts_ok: 4,
+							prompts_failed: 0,
+							turns_completed: 8,
+							wall_s: 4.8,
+							aggregate_tok_s: 76.1,
+							median_decode_tok_s: 76.1,
+							median_ttft_ms: 230,
+							mean_acceptance_len: 2.58,
+							mtp_acceptance_rate: 0.468
+						},
+						{
+							category: 'rag',
+							prompts_total: 4,
+							prompts_ok: 4,
+							prompts_failed: 0,
+							turns_completed: 8,
+							wall_s: 4.5,
+							aggregate_tok_s: 74.0,
+							median_decode_tok_s: 74.0,
+							median_ttft_ms: 268,
+							mean_acceptance_len: 2.47,
+							mtp_acceptance_rate: 0.412
+						}
+					]
+				},
+				headline: [
+					'smoke: PASS (15/15 checks)',
+					'speed-bench: 3 domains · macro τ=2.59 · MTP 46.4% · 76.5 tok/s'
+				]
+			},
+			discord_card:
+				'**DeepSeek-V4.1-Flash-1017** (`ds41f`, TP4 GB10 Ring) — Astrolabe `0.1.6`\n' +
+				'• **Smoke:** PASS (15/15 checks)\n' +
+				'• **SPEED-Bench (3 domains):** macro τ=`2.59` · MTP `46.4%` · `76.5 tok/s`\n' +
+				'  - coding: τ=`2.72` (79.4 tok/s) · math: τ=`2.58` (76.1 tok/s) · rag: τ=`2.47` (74.0 tok/s)'
+		}
+	];
+	private benchCancelRequested = false;
+	private benchSubscribers = new Set<(ev: { event: 'state' | 'line'; data: unknown }) => void>();
+	private dlSeq = 1;
+	private currentDl: DownloadJob | null = null;
+	private dlHistory: DownloadJob[] = [];
+	private dlCancelRequested = false;
+	private dlSubscribers = new Set<(ev: { event: 'state' | 'line'; data: unknown }) => void>();
+	private maintSeq = 1;
+	private currentMaint: MaintenanceJob | null = null;
+	private maintCancelRequested = false;
+	private maintSubscribers = new Set<(ev: { event: 'state' | 'line'; data: unknown }) => void>();
+	private auditEntries: AuditEntry[] = [];
+	private auditSubscribers = new Set<(entry: AuditEntry) => void>();
+	private customGroups: MockGroupDef[] = [...GROUP_DEFS];
+	private timer: ReturnType<typeof setInterval> | null = null;
+
+	constructor() {
+		const now = Date.now();
+		// Boot with ds41f serving and 300s of realistic history so uPlot looks alive immediately
+		const launchId = 'ds41f-20261208T231000Z-a7f2';
+		this.running.set('ds41f', {
+			group: 'ds41f',
+			id: launchId,
+			startedAt: now - 420_000,
+			serving: true,
+			completed: 48,
+			peakPrefill: { value: 2418.4, at: now - 140_000 },
+			peakGen: { value: 84.7, at: now - 95_000 },
+			forcedBusy: 0,
+			logLines: [
+				`[rank 0 spark-0] Flare Orbit launch ${launchId} (tp=4, --roce-ring)`,
+				`[rank 0 spark-0] ConnectX-7 RoCE v2 ring established across spark-0..spark-3 (400 Gbps bi-dir)`,
+				`[rank 0 spark-0] Engram table attached: storage=disk, cache=32G, resident_scales=true`,
+				`[rank 0 spark-0] Lossless KV codec enabled: placement=gpu (CUDA rANS GKV1)`,
+				`[rank 0 spark-0] KV pool allocated: 1,572,864 tokens across 4 unified-memory GB10 ranks`,
+				`[rank 0 spark-0] HTTP OpenAI server listening on http://192.0.2.10:7777`
+			]
+		});
+
+		for (const n of NODE_NAMES) {
+			this.historyNode.set(n, { at: [], memory_free: [], utilization: [], temperature: [] });
+		}
+		this.historyGroup.set('ds41f', []);
+
+		// Backfill 300 seconds of smooth telemetry history
+		const backfillStart = now - 300_000;
+		for (let i = 0; i < 300; i++) {
+			this.advanceStep(backfillStart + i * 1000, i);
+		}
+		this.tick = 300;
+		this.auditEntries = [
+			{
+				at: now - 420_000,
+				category: 'control',
+				event: 'finished',
+				kind: 'start',
+				group: 'ds41f',
+				key: 'operator',
+				state: 'succeeded'
+			},
+			{
+				at: now - 882_000,
+				category: 'benchmarks',
+				event: 'benchmark_finished',
+				group: 'ds41f',
+				key: 'operator',
+				state: 'succeeded'
+			},
+			{
+				at: now - 1_400_000,
+				category: 'control',
+				event: 'finished',
+				kind: 'purge',
+				key: 'operator',
+				state: 'succeeded'
+			}
+		];
+
+		this.timer = setInterval(() => {
+			this.tick++;
+			const sample = this.advanceStep(Date.now(), this.tick);
+			for (const sub of this.sampleSubscribers) {
+				sub(sample);
+			}
+		}, 1000);
+		this.timer.unref?.();
+	}
+
+	private isBurst(step: number): boolean {
+		const mod = step % 28;
+		return mod >= 4 && mod <= 17;
+	}
+
+	private advanceStep(at: number, step: number): LiveSample {
+		const busyWave = this.isBurst(step);
+		const prefillSpike = step % 28 === 4 || step % 28 === 5;
+		const wave = Math.sin(step * 0.27) * 0.5 + 0.5;
+		const jitter = (seed: number) => Math.sin(step * 0.61 + seed * 1.7) * 0.5;
+
+		// Update per-group points
+		for (const [name, launch] of this.running) {
+			const def = GROUP_DEFS.find((g) => g.name === name)!;
+			const active = launch.serving ? (launch.forcedBusy > 0 ? launch.forcedBusy : busyWave ? 1 : 0) : 0;
+			const pending = launch.forcedBusy > 1 ? launch.forcedBusy - 1 : 0;
+			const genTps = active > 0 ? def.baseGenTps + wave * 11.4 + jitter(1) * 4.2 : 0;
+			const prefillTps =
+				active > 0 && prefillSpike ? def.basePrefillTps + wave * 420 : active > 0 ? 180 + wave * 90 : 0;
+			const reusedTps = active > 0 ? prefillTps * 0.62 : 0;
+			const verifyPerSec = active > 0 ? genTps / 2.58 : 0;
+			const cachedTokens = Math.round(def.kvTotalTokens * (0.24 + wave * 0.08));
+			const activeTokens = active > 0 ? Math.round(def.kvTotalTokens * (0.11 + wave * 0.06)) : 0;
+			const freeTokens = Math.max(0, def.kvTotalTokens - cachedTokens - activeTokens);
+
+			if (prefillTps > (launch.peakPrefill?.value ?? 0)) {
+				launch.peakPrefill = { value: prefillTps, at };
+			}
+			if (genTps > (launch.peakGen?.value ?? 0)) {
+				launch.peakGen = { value: genTps, at };
+			}
+			if (step % 28 === 18 && launch.serving) {
+				launch.completed += 1;
+			}
+
+			const pt: GroupPoint = {
+				at,
+				prefill_tps: Number(prefillTps.toFixed(1)),
+				generation_tps: Number(genTps.toFixed(1)),
+				verify_per_second: Number(verifyPerSec.toFixed(1)),
+				reused_tps: Number(reusedTps.toFixed(1)),
+				acceptance: active > 0 ? Number((0.46 + wave * 0.08).toFixed(3)) : null,
+				depth: active > 0 ? Number((2.48 + wave * 0.34).toFixed(2)) : null,
+				active,
+				pending,
+				completed: launch.completed,
+				failed: 0,
+				kv_total_tokens: def.kvTotalTokens,
+				kv_free_tokens: freeTokens,
+				kv_cached_tokens: cachedTokens,
+				first_response_median_seconds: 0.29
+			};
+
+			const arr = this.historyGroup.get(name) ?? [];
+			arr.push(pt);
+			if (arr.length > 3600) arr.shift();
+			this.historyGroup.set(name, arr);
+		}
+
+		// Update per-node history
+		for (let i = 0; i < NODE_NAMES.length; i++) {
+			const node = NODE_NAMES[i];
+			const holder = this.groupHoldingNode(node);
+			const active = holder ? (this.historyGroup.get(holder.group)?.at(-1)?.active ?? 0) > 0 : false;
+			const def = holder ? GROUP_DEFS.find((g) => g.name === holder.group) : null;
+			const memTotal = Math.round(122 * GIB);
+			const usedGib = def ? def.memUsedGib + (i === 0 ? 1.8 : 0.4) + jitter(i) * 0.3 : 8.4 + i * 0.4;
+			const memFree = Math.max(2 * GIB, Math.round((122 - usedGib) * GIB));
+			const util = holder
+				? active
+					? Math.min(99, Math.round(92 + jitter(i) * 8))
+					: Math.round(2 + Math.abs(jitter(i)) * 3)
+				: 0;
+			const temp = holder
+				? Math.round((active ? 64 : 45) + (i === 0 ? 4 : i === 1 ? 3 : 0) + jitter(i) * 3)
+				: Math.round(41 + i + jitter(i) * 2);
+
+			const h = this.historyNode.get(node)!;
+			h.at.push(at);
+			h.memory_free.push(memFree);
+			h.utilization.push(util);
+			h.temperature.push(temp);
+			if (h.at.length > 3600) {
+				h.at.shift();
+				h.memory_free.shift();
+				h.utilization.shift();
+				h.temperature.shift();
+			}
+		}
+
+		return this.buildLiveSample(at);
+	}
+
+	private groupHoldingNode(node: string): RunningLaunch | null {
+		for (const [name, launch] of this.running) {
+			const def = this.customGroups.find((g) => g.name === name);
+			if (def?.nodes.includes(node)) return launch;
+		}
+		return null;
+	}
+
+	buildLiveSample(at = Date.now()): LiveSample {
+		const groups: Record<string, GroupMetricsLive> = {};
+		for (const [name, launch] of this.running) {
+			const def = GROUP_DEFS.find((g) => g.name === name)!;
+			const pts = this.historyGroup.get(name) ?? [];
+			const latest = pts.at(-1) ?? null;
+			const active = (latest?.active ?? 0) > 0;
+			groups[name] = {
+				launch: launch.id,
+				model: def.model,
+				running: true,
+				serving: launch.serving,
+				uptime_seconds: Math.max(1, Math.floor((at - launch.startedAt) / 1000)),
+				ranks: def.nodes.map((node, rank) => ({ rank, node })),
+				latest,
+				peaks: {
+					prefill_tps: launch.peakPrefill,
+					generation_tps: launch.peakGen
+				},
+				detail: launch.serving
+					? {
+							url: `http://192.0.2.10:${def.port}`,
+							model: {
+								id: def.model,
+								max_model_len: def.maxModelLen,
+								max_concurrency: 16,
+								prefill_chunk_size: 4096
+							},
+							max_concurrency: 16,
+							cancelled: 0,
+							tps_1m: active ? Number((def.baseGenTps * 0.72).toFixed(1)) : 18.4,
+							step_ms: active ? Number((1000 / Math.max(1, latest?.verify_per_second ?? 28)).toFixed(1)) : null,
+							cache_hit_rate: 0.78,
+							checkpoints: 4,
+							host_cache_mem_bytes: 18 * GIB,
+							host_cache_disk_bytes: 0,
+							mtp_depths: [
+								{ depth: 1, rate: 0.78, live: active },
+								{ depth: 2, rate: 0.56, live: active },
+								{ depth: 3, rate: 0.37, live: active },
+								{ depth: 4, rate: 0.21, live: active }
+							],
+							engram: def.hasEngram
+								? {
+										storage: 'disk',
+										resident_scales: true,
+										gathers_total: 14_820 + this.tick * 12,
+										gathers_per_sec: active ? 29.4 : 0,
+										avg_gather_ms: active ? 0.64 : null,
+										row_cache_resident_rows: 1_842_000,
+										row_cache_capacity_rows: 2_097_152,
+										row_cache_bytes: Math.round(28.2 * GIB),
+										resident_scale_bytes: Math.round(2.4 * GIB),
+										row_cache_hit_rate: 0.914,
+										row_cache_live_hit_rate: active ? 0.942 : null,
+										disk_read_iops: active ? 680 : 0,
+										disk_read_bps: active ? 185 * 1024 * 1024 : 0
+									}
+								: null,
+							kv_codec: def.hasKvCodec
+								? {
+										placement: 'gpu',
+										original_bytes: Math.round(14.8 * GIB),
+										stored_bytes: Math.round(6.3 * GIB),
+										compression_ratio: 2.35
+									}
+								: null
+						}
+					: null
+			};
+		}
+
+		const nodes: Record<string, NodeLive> = {};
+		const memTotal = Math.round(122 * GIB);
+		for (let i = 0; i < NODE_NAMES.length; i++) {
+			const name = NODE_NAMES[i];
+			const h = this.historyNode.get(name)!;
+			const memFree = h.memory_free.at(-1) ?? Math.round(112 * GIB);
+			const util = h.utilization.at(-1) ?? 0;
+			const temp = h.temperature.at(-1) ?? 43;
+			const holder = this.groupHoldingNode(name);
+			const active = util >= 15;
+			const powerW = active ? Number((30.5 + (i % 2) * 2.1).toFixed(1)) : Number((4.1 + i * 0.2).toFixed(1));
+			const cpuPct = active ? Number((19.5 + (i % 2) * 3.2).toFixed(1)) : Number((2.8 + i * 0.4).toFixed(1));
+			const cpuTemp = active ? 76 + (i === 0 ? 11 : i === 1 ? 6 : 1) : 48 + i;
+
+			nodes[name] = {
+				reachable: true,
+				error: null,
+				memory_kind: 'unified',
+				memory_total: memTotal,
+				memory_free: memFree,
+				utilization: util,
+				temperature: temp,
+				disk_free: Math.round((2100 + i * 320) * GIB),
+				host: {
+					cpu_pct: cpuPct,
+					mem_used_bytes: memTotal - memFree,
+					mem_total_bytes: memTotal,
+					cpu_temp_c: cpuTemp,
+					host_power_w: null,
+					net_rx_bps: active ? 42 * 1024 * 1024 : 180 * 1024,
+					net_tx_bps: active ? 38 * 1024 * 1024 : 120 * 1024,
+					rdma_rx_bps: active ? 11.4 * 1024 * 1024 * 1024 : 0,
+					rdma_tx_bps: active ? 11.2 * 1024 * 1024 * 1024 : 0,
+					disk_read_bps: active ? 165 * 1024 * 1024 : 0,
+					disk_write_bps: 4 * 1024 * 1024,
+					rdma_links: [
+						{ device: 'roceP2p1s0f0', port: 1, state: 'ACTIVE', rate_gbps: 200 },
+						{ device: 'roceP2p1s0f1', port: 1, state: 'ACTIVE', rate_gbps: 200 },
+						{ device: 'rocep1s0f0', port: 1, state: 'ACTIVE', rate_gbps: 200 },
+						{ device: 'rocep1s0f1', port: 1, state: 'ACTIVE', rate_gbps: 200 }
+					]
+				},
+				gpus: [
+					{
+						index: 0,
+						name: 'NVIDIA GB10',
+						revision: 'gb10',
+						integrated: true,
+						memory_total: memTotal,
+						memory_free: memFree,
+						utilization: util,
+						temperature: temp,
+						sm_clock_mhz: active ? 2340 - i * 8 : 310,
+						sm_max_mhz: 3003,
+						power_w: powerW,
+						power_limit_w: 85,
+						pstate: active ? 'P0' : 'P8',
+						throttle: [],
+						group: holder?.id ?? null,
+						procs: holder
+							? [
+									{
+										pid: 1635790 + i * 107,
+										name: 'flare',
+										mem_bytes: Math.round((memTotal - memFree) * 0.78)
+									}
+								]
+							: []
+					}
+				]
+			};
+		}
+
+		return {
+			cluster: 'sparks-demo',
+			at,
+			groups,
+			nodes,
+			comfy: {
+				state: this.services[0].state,
+				busy: false,
+				running: 0,
+				pending: 0,
+				url: this.services[0].url
+			},
+			services: this.services
+		};
+	}
+
+	buildHistory(windowSec: number, groupFilter: string | null) {
+		const live = this.buildLiveSample();
+		const since = live.at - windowSec * 1000;
+
+		const groups: Record<string, GroupMetricsLive> = {};
+		for (const [name, g] of Object.entries(live.groups)) {
+			if (groupFilter && groupFilter !== name) continue;
+			const pts = (this.historyGroup.get(name) ?? []).filter((p) => p.at >= since);
+			groups[name] = {
+				...g,
+				series: {
+					at: pts.map((p) => p.at),
+					prefill_tps: pts.map((p) => p.prefill_tps),
+					generation_tps: pts.map((p) => p.generation_tps),
+					verify_per_second: pts.map((p) => p.verify_per_second),
+					reused_tps: pts.map((p) => p.reused_tps),
+					acceptance: pts.map((p) => p.acceptance ?? null),
+					depth: pts.map((p) => p.depth ?? null),
+					active: pts.map((p) => p.active),
+					pending: pts.map((p) => p.pending),
+					kv_free_tokens: pts.map((p) => p.kv_free_tokens),
+					kv_cached_tokens: pts.map((p) => p.kv_cached_tokens),
+					first_response_median_seconds: pts.map((p) => p.first_response_median_seconds ?? null)
+				}
+			};
+		}
+
+		const nodes: Record<string, NodeLive> = {};
+		for (const [name, n] of Object.entries(live.nodes)) {
+			const h = this.historyNode.get(name)!;
+			let start = 0;
+			while (start < h.at.length && h.at[start] < since) start++;
+			nodes[name] = {
+				...n,
+				series: {
+					at: h.at.slice(start),
+					memory_free: h.memory_free.slice(start),
+					utilization: h.utilization.slice(start),
+					temperature: h.temperature.slice(start)
+				}
+			};
+		}
+
+		return {
+			cluster: live.cluster,
+			at: live.at,
+			window_seconds: windowSec,
+			groups,
+			nodes
+		};
+	}
+
+	getGroupsPayload() {
+		const groups: SavedGroup[] = this.customGroups.map((def) => {
+			const launch = this.running.get(def.name);
+			const latest = this.historyGroup.get(def.name)?.at(-1);
+			return {
+				name: def.name,
+				state: launch ? 'running' : 'stopped',
+				model: def.model,
+				core: def.core,
+				url: `http://192.0.2.10:${def.port}`,
+				nodes: def.nodes,
+				command: `flare orbit run ${def.core} --nodes ${def.nodes.join(',')} --name ${def.name} --persistent --port ${def.port}`,
+				active: launch ? (latest?.active ?? 0) : 0,
+				pending: launch ? (latest?.pending ?? 0) : 0,
+				launch: launch
+					? {
+							id: launch.id,
+							running: true,
+							serving: launch.serving,
+							ranks: def.nodes.map((node, rank) => ({ rank, node }))
+						}
+					: null
+			};
+		});
+
+		return {
+			cluster: 'sparks-demo',
+			groups,
+			operation: this.currentOp,
+			last_crash: null
+		};
+	}
+
+	private emitOp(event: 'state' | 'line', data: unknown) {
+		for (const sub of this.opSubscribers) sub({ event, data });
+	}
+
+	private appendOpLog(line: string) {
+		if (!this.currentOp) return;
+		this.currentOp.log = [...(this.currentOp.log ?? []), line];
+		this.emitOp('line', { id: this.currentOp.id, line });
+		if (this.currentOp.group) {
+			const launch = this.running.get(this.currentOp.group);
+			if (launch) launch.logLines.push(line);
+			const subs = this.logSubscribers.get(this.currentOp.group);
+			if (subs) {
+				for (const s of subs) s(line);
+			}
+		}
+	}
+
+	private checkBusy(groupName: string, force: boolean, drain: boolean): Response | null {
+		const launch = this.running.get(groupName);
+		if (!launch) return null;
+		const latest = this.historyGroup.get(groupName)?.at(-1);
+		const active = latest?.active ?? 0;
+		const pending = latest?.pending ?? 0;
+		if ((active > 0 || pending > 0) && !force && !drain) {
+			return jsonRes(
+				{
+					error: `group '${groupName}' is serving ${active} active and ${pending} queued request(s); pass force=true or drain=true`,
+					busy: { group: groupName, active, pending }
+				},
+				409
+			);
+		}
+		return null;
+	}
+
+	private overlappingHolders(targetName: string): string[] {
+		const target = this.customGroups.find((g) => g.name === targetName);
+		if (!target) return [];
+		const holders: string[] = [];
+		for (const [name] of this.running) {
+			if (name === targetName) continue;
+			const def = this.customGroups.find((g) => g.name === name);
+			if (def && def.nodes.some((n) => target.nodes.includes(n))) {
+				holders.push(name);
+			}
+		}
+		return holders;
+	}
+
+	private startAsyncOp(
+		kind: string,
+		group: string | null,
+		runner: (op: Operation) => Promise<void>
+	): Response {
+		if (this.currentOp?.state === 'running') {
+			return jsonRes({ error: 'another operation is running', operation: this.currentOp }, 409);
+		}
+		const op: Operation = {
+			id: this.opSeq++,
+			kind,
+			group,
+			state: 'running',
+			phase: 'starting',
+			started_at: Date.now(),
+			log: []
+		};
+		this.currentOp = op;
+		this.opCancelRequested = false;
+		this.emitOp('state', op);
+
+		void runner(op)
+			.then(() => {
+				if (this.opCancelRequested) {
+					op.state = 'cancelled';
+					op.phase = 'cancelled';
+				} else if (op.state === 'running') {
+					op.state = 'succeeded';
+					op.phase = 'ready';
+				}
+				op.finished_at = Date.now();
+				this.emitOp('state', op);
+			})
+			.catch((err) => {
+				op.state = 'failed';
+				op.error = err instanceof Error ? err.message : String(err);
+				op.finished_at = Date.now();
+				this.emitOp('state', op);
+			});
+
+		return jsonRes({ operation: op }, 202);
+	}
+
+	private async sleepCancelable(ms: number): Promise<boolean> {
+		const end = Date.now() + ms;
+		while (Date.now() < end) {
+			if (this.opCancelRequested) return true;
+			await new Promise((r) => setTimeout(r, 150));
+		}
+		return this.opCancelRequested;
+	}
+
+	async handle(event: RequestEvent, subpath: string): Promise<Response> {
+		const method = event.request.method;
+
+		if (subpath === 'health' && method === 'GET') {
+			return jsonRes({
+				status: 'ok',
+				version: '0.1.0-mock',
+				tls: false,
+				flare: {
+					program: 'flare',
+					version: '0.0.0-mock',
+					orbit_backend: 'wire',
+					orbit_wire_available: true
+				},
+				metrics_stream: {
+					alive: true,
+					last_sample_at: Date.now(),
+					samples: this.tick,
+					restarts: 0,
+					last_error: null
+				}
+			});
+		}
+
+		if (subpath === 'groups' && method === 'GET') {
+			return jsonRes(this.getGroupsPayload());
+		}
+
+		if (subpath === 'cluster' && method === 'GET') {
+			const live = this.buildLiveSample();
+			return jsonRes({
+				cluster: live.cluster,
+				nodes: Object.entries(live.nodes).map(([name, n]) => ({ name, ...n })),
+				comfy: live.comfy,
+				services: live.services
+			});
+		}
+
+		if (subpath === 'metrics' && method === 'GET') {
+			const win = Math.min(3600, Math.max(30, Number(event.url.searchParams.get('window') ?? '300') || 300));
+			const group = event.url.searchParams.get('group');
+			return jsonRes(this.buildHistory(win, group));
+		}
+
+		if (subpath === 'metrics/stream' && method === 'GET') {
+			const encoder = new TextEncoder();
+			let onSample: ((s: LiveSample) => void) | null = null;
+			const stream = new ReadableStream({
+				start: (controller) => {
+					const push = (sample: LiveSample) => {
+						try {
+							controller.enqueue(
+								encoder.encode(`event: sample\ndata: ${JSON.stringify(sample)}\n\n`)
+							);
+						} catch {
+							if (onSample) this.sampleSubscribers.delete(onSample);
+						}
+					};
+					push(this.buildLiveSample());
+					onSample = push;
+					this.sampleSubscribers.add(push);
+				},
+				cancel: () => {
+					if (onSample) this.sampleSubscribers.delete(onSample);
+				}
+			});
+			return sseRes(stream);
+		}
+
+		if (subpath === 'operation' && method === 'GET') {
+			return jsonRes({ operation: this.currentOp });
+		}
+
+		if (subpath === 'operation/stream' && method === 'GET') {
+			const encoder = new TextEncoder();
+			let listener: ((ev: { event: 'state' | 'line'; data: unknown }) => void) | null = null;
+			const stream = new ReadableStream({
+				start: (controller) => {
+					const send = (eventName: string, data: unknown) => {
+						try {
+							controller.enqueue(
+								encoder.encode(`event: ${eventName}\ndata: ${JSON.stringify(data)}\n\n`)
+							);
+						} catch {
+							if (listener) this.opSubscribers.delete(listener);
+						}
+					};
+					if (this.currentOp) send('state', this.currentOp);
+					listener = (ev) => send(ev.event, ev.data);
+					this.opSubscribers.add(listener);
+				},
+				cancel: () => {
+					if (listener) this.opSubscribers.delete(listener);
+				}
+			});
+			return sseRes(stream);
+		}
+
+		if (subpath === 'operation/cancel' && method === 'POST') {
+			if (!this.currentOp || this.currentOp.state !== 'running') {
+				return jsonRes({ error: 'no operation is currently running' }, 409);
+			}
+			this.opCancelRequested = true;
+			this.appendOpLog('[chaldea] cancellation requested by operator');
+			return jsonRes({ operation: this.currentOp }, 202);
+		}
+
+		if (subpath === 'cluster/purge' && method === 'POST') {
+			return this.startAsyncOp('purge', null, async (op) => {
+				op.phase = 'purging';
+				this.emitOp('state', op);
+				for (const node of NODE_NAMES) {
+					this.appendOpLog(`[purge] dropping page caches on ${node}...`);
+					if (await this.sleepCancelable(350)) return;
+				}
+				this.appendOpLog('[purge] reclaimed 4.2 GiB across 4 nodes');
+			});
+		}
+
+		// Demo helper endpoint (mock mode only): pin an active request on the running group so
+		// operators can test the 409 busy -> Drain / Force flow on demand
+		if (subpath === 'mock/busy' && method === 'POST') {
+			const body = (await safeJson(event.request)) as { group?: string; count?: number };
+			const target = body.group ? this.running.get(body.group) : [...this.running.values()][0];
+			if (target) {
+				target.forcedBusy = Math.max(0, Number(body.count ?? 0));
+			}
+			return jsonRes({ ok: true, group: target?.group ?? null, busy: target?.forcedBusy ?? 0 });
+		}
+
+		if (subpath === 'switch' && method === 'POST') {
+			const body = (await safeJson(event.request)) as {
+				to?: string;
+				force?: boolean;
+				drain?: boolean;
+			};
+			const targetName = body.to ?? '';
+			const def = GROUP_DEFS.find((g) => g.name === targetName);
+			if (!def) return jsonRes({ error: `unknown group '${targetName}'` }, 404);
+
+			const holders = this.overlappingHolders(targetName);
+			for (const h of holders) {
+				const refused = this.checkBusy(h, Boolean(body.force), Boolean(body.drain));
+				if (refused) return refused;
+			}
+
+			return this.startAsyncOp('switch', targetName, async (op) => {
+				if (holders.length > 0 && body.drain) {
+					op.phase = 'draining';
+					this.emitOp('state', op);
+					this.appendOpLog(`[chaldea] draining active requests on ${holders.join(', ')}...`);
+					if (await this.sleepCancelable(1800)) return;
+					for (const h of holders) {
+						const l = this.running.get(h);
+						if (l) l.forcedBusy = 0;
+					}
+				}
+				for (const h of holders) {
+					op.phase = 'stopping';
+					this.emitOp('state', op);
+					this.appendOpLog(`[flare] flare orbit stop ${h}`);
+					if (await this.sleepCancelable(700)) return;
+					this.running.delete(h);
+					this.appendOpLog(`[flare] group ${h} stopped`);
+				}
+				op.phase = 'purging';
+				this.emitOp('state', op);
+				this.appendOpLog('[pre_start] chaldea-purge-all across spark-0..spark-3');
+				if (await this.sleepCancelable(600)) return;
+
+				await this.runStartSequence(op, def);
+			});
+		}
+
+		const groupMatch = subpath.match(/^groups\/([^/]+)\/(start|stop|ping|logs)$/);
+		if (groupMatch) {
+			const [, groupName, action] = groupMatch;
+			const def = GROUP_DEFS.find((g) => g.name === groupName);
+			if (!def) return jsonRes({ error: `unknown group '${groupName}'` }, 404);
+
+			if (action === 'start' && method === 'POST') {
+				if (this.running.has(groupName)) {
+					return jsonRes({ error: `group '${groupName}' is already running` }, 409);
+				}
+				const holders = this.overlappingHolders(groupName);
+				if (holders.length > 0) {
+					return jsonRes(
+						{
+							error: `nodes required by '${groupName}' are held by ${holders.join(', ')}`,
+							holders
+						},
+						409
+					);
+				}
+				return this.startAsyncOp('start', groupName, async (op) => {
+					op.phase = 'purging';
+					this.emitOp('state', op);
+					this.appendOpLog('[pre_start] chaldea-purge-all across target nodes');
+					if (await this.sleepCancelable(600)) return;
+					await this.runStartSequence(op, def);
+				});
+			}
+
+			if (action === 'stop' && method === 'POST') {
+				if (!this.running.has(groupName)) {
+					return jsonRes({ error: `group '${groupName}' is not running` }, 409);
+				}
+				const body = (await safeJson(event.request)) as { force?: boolean; drain?: boolean };
+				const refused = this.checkBusy(groupName, Boolean(body.force), Boolean(body.drain));
+				if (refused) return refused;
+
+				return this.startAsyncOp('stop', groupName, async (op) => {
+					if (body.drain) {
+						op.phase = 'draining';
+						this.emitOp('state', op);
+						this.appendOpLog(`[chaldea] waiting for in-flight requests on ${groupName} to finish...`);
+						if (await this.sleepCancelable(1600)) return;
+					}
+					op.phase = 'stopping';
+					this.emitOp('state', op);
+					this.appendOpLog(`[flare] flare orbit stop ${groupName}`);
+					if (await this.sleepCancelable(700)) return;
+					this.running.delete(groupName);
+					this.appendOpLog(`[flare] group ${groupName} stopped`);
+				});
+			}
+
+			if (action === 'ping' && method === 'POST') {
+				const launch = this.running.get(groupName);
+				if (!launch?.serving) {
+					return jsonRes(
+						{
+							ok: false,
+							group: groupName,
+							error: `group '${groupName}' is not serving`
+						},
+						409
+					);
+				}
+				await new Promise((r) => setTimeout(r, 140));
+				return jsonRes({
+					ok: true,
+					group: groupName,
+					url: `http://192.0.2.10:${def.port}`,
+					model: def.model,
+					status: 200,
+					latency_ms: 142,
+					reply: 'OK',
+					error: null
+				});
+			}
+
+			if (action === 'logs' && method === 'GET') {
+				const encoder = new TextEncoder();
+				let cb: ((line: string) => void) | null = null;
+				const stream = new ReadableStream({
+					start: (controller) => {
+						const push = (line: string) => {
+							try {
+								controller.enqueue(encoder.encode(`event: line\ndata: ${line}\n\n`));
+							} catch {
+								if (cb) this.logSubscribers.get(groupName)?.delete(cb);
+							}
+						};
+						const launch = this.running.get(groupName);
+						for (const line of launch?.logLines ?? [`[chaldea] ${groupName} is stopped`]) {
+							push(line);
+						}
+						cb = push;
+						let set = this.logSubscribers.get(groupName);
+						if (!set) {
+							set = new Set();
+							this.logSubscribers.set(groupName, set);
+						}
+						set.add(push);
+					},
+					cancel: () => {
+						if (cb) this.logSubscribers.get(groupName)?.delete(cb);
+					}
+				});
+				return sseRes(stream);
+			}
+		}
+
+		if (subpath === 'services' && method === 'GET') {
+			return jsonRes({ services: this.services });
+		}
+
+		if (subpath === 'services' && method === 'POST') {
+			const body = (await safeJson(event.request)) as Record<string, unknown>;
+			const id = String(body.id ?? '').trim();
+			const name = String(body.name ?? '').trim();
+			const driver = String(body.driver ?? '').trim();
+			const url = String(body.url ?? '').trim();
+			const kind = String(body.kind ?? 'http').trim();
+			const node = body.node ? String(body.node).trim() : 'spark-0';
+			if (!id || !/^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$/.test(id)) {
+				return jsonRes({ error: 'invalid service id (alphanumeric, -, _, .)' }, 400);
+			}
+			if (!['monitor', 'docker', 'systemd'].includes(driver)) {
+				return jsonRes({ error: `driver '${driver}' is not allowed over HTTP (use monitor, docker, or systemd)` }, 400);
+			}
+			if (!/^https?:\/\/[^/\s]+/i.test(url)) {
+				return jsonRes({ error: 'url must start with http:// or https://' }, 400);
+			}
+			if (this.services.some((s) => s.id === id)) {
+				return jsonRes({ error: `service '${id}' already exists` }, 409);
+			}
+			const created: ServiceStatus = {
+				id,
+				name: name || id,
+				kind: kind === 'comfy' ? 'comfy' : 'http',
+				category: body.category ? String(body.category) : 'custom',
+				driver,
+				node,
+				url,
+				source: 'dynamic',
+				state: driver === 'monitor' ? 'ready' : 'stopped',
+				busy: false,
+				running: 0,
+				pending: 0,
+				latency_ms: driver === 'monitor' ? 6 : null,
+				http_status: driver === 'monitor' ? 200 : null,
+				models: []
+			};
+			this.services = [...this.services, created];
+			return jsonRes({ service: created, source: 'dynamic' }, 201);
+		}
+
+		const svcIdMatch = subpath.match(/^services\/([^/]+)$/);
+		if (svcIdMatch && method === 'DELETE') {
+			const id = decodeURIComponent(svcIdMatch[1]);
+			const existing = this.services.find((s) => s.id === id);
+			if (!existing) return jsonRes({ error: `unknown service '${id}'` }, 404);
+			if (existing.source !== 'dynamic') {
+				return jsonRes({ error: `service '${id}' is defined in uplink.toml and cannot be deleted via API` }, 409);
+			}
+			this.services = this.services.filter((s) => s.id !== id);
+			return jsonRes({ removed: id });
+		}
+
+		const svcActMatch = subpath.match(/^services\/([^/]+)\/(start|stop|logs)$/);
+		if (svcActMatch) {
+			const id = decodeURIComponent(svcActMatch[1]);
+			const action = svcActMatch[2];
+			const svc = this.services.find((s) => s.id === id);
+			if (!svc) return jsonRes({ error: `unknown service '${id}'` }, 404);
+
+			if (action === 'start' && method === 'POST') {
+				if (svc.driver === 'monitor') {
+					return jsonRes({ error: `service '${id}' is a read-only monitor` }, 400);
+				}
+				return this.startAsyncOp('service_start', id, async (op) => {
+					op.phase = 'starting';
+					this.emitOp('state', op);
+					this.appendOpLog(`[service] starting ${svc.name} on ${svc.node ?? 'spark-0'}…`);
+					if (await this.sleepCancelable(900)) return;
+					svc.state = 'ready';
+					svc.latency_ms = 5;
+					svc.http_status = 200;
+					this.serviceLogs.set(id, [
+						`[${svc.node ?? 'spark-0'}] Starting ${svc.name} (${svc.driver})`,
+						`[${svc.node ?? 'spark-0'}] Listening on ${svc.url}`,
+						`[${svc.node ?? 'spark-0'}] Health check ready (HTTP 200)`
+					]);
+					this.appendOpLog(`[service] ${svc.name} is ready`);
+				});
+			}
+
+			if (action === 'stop' && method === 'POST') {
+				if (svc.driver === 'monitor') {
+					return jsonRes({ error: `service '${id}' is a read-only monitor` }, 400);
+				}
+				return this.startAsyncOp('service_stop', id, async (op) => {
+					op.phase = 'stopping';
+					this.emitOp('state', op);
+					this.appendOpLog(`[service] stopping ${svc.name} on ${svc.node ?? 'spark-0'}…`);
+					if (await this.sleepCancelable(700)) return;
+					svc.state = 'stopped';
+					svc.latency_ms = null;
+					svc.http_status = null;
+					this.appendOpLog(`[service] ${svc.name} stopped`);
+				});
+			}
+
+			if (action === 'logs' && method === 'GET') {
+				const encoder = new TextEncoder();
+				const lines = this.serviceLogs.get(id) ?? [
+					`[${svc.node ?? 'spark-0'}] ${svc.name} (${svc.state})`,
+					`[${svc.node ?? 'spark-0'}] Endpoint: ${svc.url ?? 'n/a'}`
+				];
+				const stream = new ReadableStream({
+					start: (controller) => {
+						for (const line of lines) {
+							controller.enqueue(encoder.encode(`event: line\ndata: ${line}\n\n`));
+						}
+					}
+				});
+				return sseRes(stream);
+			}
+		}
+
+		if (subpath === 'comfy' && method === 'GET') {
+			const c = this.services[0];
+			return jsonRes({
+				state: c.state,
+				busy: Boolean(c.busy),
+				running: c.running ?? 0,
+				pending: c.pending ?? 0,
+				url: c.url
+			});
+		}
+
+		if (subpath === 'comfy/start' && method === 'POST') {
+			return this.handle(event, 'services/comfy/start');
+		}
+		if (subpath === 'comfy/stop' && method === 'POST') {
+			return this.handle(event, 'services/comfy/stop');
+		}
+		if (subpath === 'comfy/logs' && method === 'GET') {
+			return this.handle(event, 'services/comfy/logs');
+		}
+
+		if (subpath.startsWith('full/') && method === 'POST') {
+			const act = subpath.slice('full/'.length);
+			const body = (await safeJson(event.request)) as { group?: string; force?: boolean; drain?: boolean };
+			const targetGroup = body.group || [...this.running.keys()][0] || GROUP_DEFS[0].name;
+			const def = GROUP_DEFS.find((g) => g.name === targetGroup) ?? GROUP_DEFS[0];
+			const comfy = this.services[0];
+
+			if (act === 'start') {
+				return this.startAsyncOp('full_start', def.name, async (op) => {
+					if (!this.running.has(def.name)) {
+						for (const h of this.overlappingHolders(def.name)) this.running.delete(h);
+						await this.runStartSequence(op, def);
+						if (this.opCancelRequested) return;
+					}
+					op.phase = 'starting_comfy';
+					this.emitOp('state', op);
+					this.appendOpLog('[full] starting ComfyUI after Flare KV pool allocation…');
+					if (await this.sleepCancelable(700)) return;
+					comfy.state = 'ready';
+					comfy.latency_ms = 5;
+					comfy.http_status = 200;
+					this.appendOpLog('[full] stack ready (Flare + ComfyUI)');
+				});
+			}
+
+			if (act === 'stop') {
+				return this.startAsyncOp('full_stop', def.name, async (op) => {
+					op.phase = 'stopping_comfy';
+					this.emitOp('state', op);
+					this.appendOpLog('[full] stopping ComfyUI first…');
+					if (await this.sleepCancelable(600)) return;
+					comfy.state = 'stopped';
+					comfy.latency_ms = null;
+					comfy.http_status = null;
+					op.phase = 'stopping_flare';
+					this.emitOp('state', op);
+					for (const name of [...this.running.keys()]) {
+						this.appendOpLog(`[full] stopping Flare group ${name}…`);
+						if (await this.sleepCancelable(600)) return;
+						this.running.delete(name);
+					}
+					this.appendOpLog('[full] stack stopped');
+				});
+			}
+
+			if (act === 'restart') {
+				return this.startAsyncOp('full_restart', def.name, async (op) => {
+					op.phase = 'stopping';
+					this.emitOp('state', op);
+					this.appendOpLog('[full] stopping ComfyUI + Flare…');
+					if (await this.sleepCancelable(700)) return;
+					comfy.state = 'stopped';
+					for (const name of [...this.running.keys()]) this.running.delete(name);
+					await this.runStartSequence(op, def);
+					if (this.opCancelRequested) return;
+					op.phase = 'starting_comfy';
+					this.emitOp('state', op);
+					this.appendOpLog('[full] starting ComfyUI…');
+					if (await this.sleepCancelable(700)) return;
+					comfy.state = 'ready';
+					comfy.latency_ms = 5;
+					comfy.http_status = 200;
+					this.appendOpLog('[full] full stack restart succeeded');
+				});
+			}
+		}
+
+		if (subpath === 'benchmark' && method === 'GET') {
+			return jsonRes({
+				available: true,
+				version: 'astrolabe 0.1.6',
+				program: 'astrolabe',
+				catalog: BENCH_CATALOG,
+				current: this.currentBench,
+				history: this.benchHistory
+			});
+		}
+
+		if (subpath === 'benchmark' && method === 'POST') {
+			if (this.currentBench?.state === 'running') {
+				return jsonRes({ error: 'a benchmark is already running' }, 409);
+			}
+			const body = (await safeJson(event.request)) as {
+				group?: string;
+				profile?: string;
+				suites?: string[];
+				thinking?: string;
+				speed_bench_categories?: string[];
+				speed_bench_per_category?: number;
+			};
+			const servingGroups = [...this.running.values()].filter((r) => r.serving);
+			const target = body.group
+				? this.running.get(body.group)
+				: servingGroups[0];
+			if (!target || !target.serving) {
+				return jsonRes({ error: 'no serving Flare group is available to benchmark' }, 409);
+			}
+			const def = GROUP_DEFS.find((g) => g.name === target.group)!;
+			const suites = Array.isArray(body.suites) && body.suites.length > 0 ? body.suites : ['smoke'];
+			const profile = body.profile || 'quick';
+			const run: BenchmarkRun = {
+				id: this.benchSeq++,
+				state: 'running',
+				group: target.group,
+				launch: target.id,
+				model: def.model,
+				url: `http://192.0.2.10:${def.port}`,
+				profile,
+				suites,
+				thinking: body.thinking ?? 'auto64',
+				requested_by: 'operator',
+				started_at: Date.now(),
+				log: []
+			};
+			this.currentBench = run;
+			this.benchCancelRequested = false;
+			this.emitBench('state', run);
+
+			void this.simulateBenchmark(run, def, body.speed_bench_categories);
+			return jsonRes({ benchmark: run }, 202);
+		}
+
+		if (subpath === 'benchmark/cancel' && method === 'POST') {
+			if (!this.currentBench || this.currentBench.state !== 'running') {
+				return jsonRes({ error: 'no benchmark is currently running' }, 409);
+			}
+			this.benchCancelRequested = true;
+			this.appendBenchLog('[astrolabe] cancellation requested…');
+			return jsonRes({ benchmark: this.currentBench }, 202);
+		}
+
+		if (subpath === 'benchmark/stream' && method === 'GET') {
+			const encoder = new TextEncoder();
+			let listener: ((ev: { event: 'state' | 'line'; data: unknown }) => void) | null = null;
+			const stream = new ReadableStream({
+				start: (controller) => {
+					const send = (evName: string, data: unknown) => {
+						try {
+							controller.enqueue(encoder.encode(`event: ${evName}\ndata: ${JSON.stringify(data)}\n\n`));
+						} catch {
+							if (listener) this.benchSubscribers.delete(listener);
+						}
+					};
+					if (this.currentBench) send('state', this.currentBench);
+					listener = (ev) => send(ev.event, ev.data);
+					this.benchSubscribers.add(listener);
+				},
+				cancel: () => {
+					if (listener) this.benchSubscribers.delete(listener);
+				}
+			});
+			return sseRes(stream);
+		}
+
+		if (subpath === 'audit' && method === 'GET') {
+			const cat = event.url.searchParams.get('category');
+			const filtered = cat
+				? this.auditEntries.filter((e) => e.category === cat)
+				: this.auditEntries;
+			return jsonRes({ entries: filtered.slice(0, 100) });
+		}
+
+		if (subpath === 'audit/stream' && method === 'GET') {
+			const encoder = new TextEncoder();
+			let listener: ((entry: AuditEntry) => void) | null = null;
+			const stream = new ReadableStream({
+				start: (controller) => {
+					listener = (entry) => {
+						try {
+							controller.enqueue(encoder.encode(`event: entry\ndata: ${JSON.stringify(entry)}\n\n`));
+						} catch {
+							if (listener) this.auditSubscribers.delete(listener);
+						}
+					};
+					this.auditSubscribers.add(listener);
+				},
+				cancel: () => {
+					if (listener) this.auditSubscribers.delete(listener);
+				}
+			});
+			return sseRes(stream);
+		}
+
+		if (subpath === 'doctor' && method === 'GET') {
+			return jsonRes({
+				ok: true,
+				host: 'spark-0',
+				config_dir: '/home/operator/.config/chaldea',
+				state_dir: '/home/operator/.local/state/chaldea',
+				checks: [
+					{ name: 'config', status: 'pass', detail: 'uplink.toml loaded (listen=0.0.0.0:7575, backend=auto, topology=ring)' },
+					{ name: 'api_keys', status: 'pass', detail: '2 key(s) in keys.toml (mode 0600)' },
+					{ name: 'tls', status: 'pass', detail: 'TLS enabled (cert.pem, key mode 0600)' },
+					{ name: 'flare', status: 'pass', detail: '~/.local/bin/flare (flare 0.0.0)' },
+					{ name: 'orbit', status: 'pass', detail: 'orbit.toml (1 cluster, 4 paired nodes); controller.key mode 0600' },
+					{ name: 'rdma', status: 'pass', detail: 'all 4 port(s) ACTIVE @ 200 Gb/sec (ConnectX-7)' },
+					{ name: 'ssh_peers', status: 'pass', detail: 'passwordless SSH OK to spark-1, spark-2, spark-3' },
+					{ name: 'models_dir', status: 'pass', detail: '/mnt/models (network/NFS, 15750.1 GiB free)' },
+					{ name: 'cores_dir', status: 'pass', detail: '/home/operator/flare-cores (local NVMe, 2116.1 GiB free)' },
+					{ name: 'helpers', status: 'pass', detail: 'all 3 installed helper script(s) match this chaldea binary' }
+				]
+			});
+		}
+
+		if (subpath === 'tools' && method === 'GET') {
+			const check = event.url.searchParams.get('check_updates') === '1';
+			return jsonRes({
+				tools: [
+					{
+						name: 'flare',
+						description: 'HyperFlare distributed inference engine & Orbit CLI',
+						program: 'flare',
+						installed: true,
+						resolved_path: '/home/operator/.local/bin/flare',
+						version: 'flare 0.0.0',
+						check: 'none',
+						latest: null,
+						update_available: null
+					},
+					{
+						name: 'astrolabe',
+						description: 'HyperFlare benchmark & SPEED-Bench runner',
+						program: 'astrolabe',
+						installed: true,
+						resolved_path: '/home/operator/.local/bin/astrolabe',
+						version: 'astrolabe 0.1.6',
+						check: 'github_release',
+						latest: check ? 'v0.1.6' : null,
+						update_available: check ? false : null
+					},
+					{
+						name: 'hf',
+						description: 'Hugging Face Hub CLI for model & core downloads',
+						program: 'hf',
+						installed: true,
+						resolved_path: '/home/operator/.local/bin/hf',
+						version: 'version: 2.3.0',
+						check: 'pypi',
+						latest: check ? '2.6.0' : null,
+						update_available: check ? true : null
+					},
+					{
+						name: 'corona',
+						description: 'Standalone NVIDIA Spark GPU & Flare TUI',
+						program: 'corona',
+						installed: true,
+						resolved_path: '/home/operator/.local/bin/corona',
+						version: 'corona 0.1.1',
+						check: 'github_release',
+						latest: check ? 'v0.1.1' : null,
+						update_available: check ? false : null
+					}
+				]
+			});
+		}
+
+		if (subpath === 'config' && method === 'GET') {
+			return jsonRes({
+				listen: '0.0.0.0:7575',
+				cluster: 'sparks-demo',
+				orbit_backend: 'auto',
+				tls: { enabled: true, cert: '/home/operator/.config/chaldea/tls/cert.pem' },
+				topology: {
+					kind: 'ring',
+					nodes: [...NODE_NAMES],
+					shared_models_mount: '/mnt/models'
+				},
+				catalog: {
+					models_dir: '/mnt/models',
+					cores_dir: '/home/operator/flare-cores',
+					cache_ttl_seconds: 900
+				},
+				notify: { enabled: false, has_token: false },
+				pre_start: 'chaldea-purge-all'
+			});
+		}
+
+		if (subpath === 'cluster/placements' && method === 'GET') {
+			const tp = Math.max(1, Math.min(4, Number(event.url.searchParams.get('tp') ?? '2') || 2));
+			const busyNodes = new Set<string>();
+			for (const name of this.running.keys()) {
+				const def = this.customGroups.find((g) => g.name === name);
+				def?.nodes.forEach((n) => busyNodes.add(n));
+			}
+			const freeNodes: string[] = NODE_NAMES.filter((n) => !busyNodes.has(n));
+			const placements: { nodes: string[]; roce_flag: string | null; transport: string; port_suggestion: number }[] = [];
+			const ring = [...NODE_NAMES];
+			if (tp === 4 && freeNodes.length === 4) {
+				placements.push({ nodes: ring, roce_flag: '--roce-ring', transport: 'roce-ring', port_suggestion: 7777 });
+			} else if (tp < 4) {
+				for (let i = 0; i < ring.length; i++) {
+					const slice: string[] = [];
+					for (let k = 0; k < tp; k++) slice.push(ring[(i + k) % ring.length]);
+					if (slice.every((n) => freeNodes.includes(n))) {
+						placements.push({
+							nodes: slice,
+							roce_flag: tp === 3 ? '--roce-chain' : null,
+							transport: tp === 3 ? 'roce-chain' : tp === 2 ? 'direct' : 'single',
+							port_suggestion: 7777 + i
+						});
+					}
+				}
+			}
+			return jsonRes({
+				topology: { kind: 'ring', nodes: ring, shared_models_mount: '/mnt/models' },
+				tp,
+				free_nodes: freeNodes,
+				busy_nodes: [...busyNodes],
+				unreachable_nodes: [],
+				rdma_degraded_nodes: [],
+				used_ports: [...this.running.keys()].map((k) => this.customGroups.find((g) => g.name === k)?.port ?? 7777),
+				placements
+			});
+		}
+
+		if (subpath === 'groups/build-command' && method === 'POST') {
+			const spec = (await safeJson(event.request)) as unknown as OrbitRunSpec;
+			const built = this.buildCommandPreview(spec);
+			if ('error' in built) return jsonRes(built, 400);
+			return jsonRes(built);
+		}
+
+		if (subpath === 'groups/launch' && method === 'POST') {
+			const spec = (await safeJson(event.request)) as unknown as OrbitRunSpec;
+			const built = this.buildCommandPreview(spec);
+			if ('error' in built) return jsonRes(built, 400);
+			if (spec.dry_run) {
+				return jsonRes({ ...built, output: `[dry-run] Validated placement on ${built.nodes.join(',')} (${built.transport})` });
+			}
+			const groupName = spec.name?.trim() || 'custom-launch';
+			const def: MockGroupDef = {
+				name: groupName,
+				model: spec.served_model_name?.trim() || groupName,
+				core: spec.core,
+				nodes: built.nodes,
+				port: spec.port ?? 7778,
+				memUsedGib: 60,
+				hasEngram: Boolean(spec.embedding_table_storage),
+				hasKvCodec: Boolean(spec.lossless_kv_compression),
+				kvTotalTokens: 1_048_576,
+				maxModelLen: 131_072,
+				baseGenTps: 88,
+				basePrefillTps: 2400
+			};
+			if (spec.persistent && !this.customGroups.some((g) => g.name === groupName)) {
+				this.customGroups = [...this.customGroups, def];
+			}
+			return this.startAsyncOp('launch', groupName, async (op) => {
+				await this.runStartSequence(op, def);
+			});
+		}
+
+		if (subpath === 'cores/inspect-trust' && method === 'GET') {
+			const core = (event.url.searchParams.get('core') ?? '').trim();
+			const isThirdParty = /glm|jedi/i.test(core);
+			return jsonRes({
+				core,
+				has_publisher_json: isThirdParty,
+				publisher_keys_path: isThirdParty
+					? '/home/operator/flare-cores/GLM-5.3-Flash-FLARE/publisher.json'
+					: null,
+				publisher: isThirdParty ? 'Community Publisher (Demo)' : null,
+				namespace: isThirdParty ? 'community-demo' : null,
+				fingerprint: isThirdParty
+					? 'sha256:9f84b2c7e1a04d2f88c31b5e92a17f6d4c3e2b1a0f9e8d7c6b5a4f3e2d1c0b9a'
+					: null,
+				official_source: isThirdParty ? 'https://huggingface.co/JMNI-Labs/GLM-5.3-Flash-FLARE' : null,
+				license: isThirdParty ? 'mit' : null,
+				trusted: !isThirdParty,
+				needs_approval: isThirdParty
+			});
+		}
+
+		if (subpath === 'cores/relocate' && method === 'POST') {
+			const body = (await safeJson(event.request)) as {
+				dir_name?: string;
+				destination?: string;
+				target_node?: string;
+				delete_source?: boolean;
+			};
+			if (!body.dir_name) return jsonRes({ error: 'dir_name is required' }, 400);
+			const dest = body.destination === 'node' ? `${body.target_node || 'spark-2'}:/home/operator/flare-cores/${body.dir_name}` : `/mnt/models/${body.dir_name}`;
+			this.pushAudit({ category: 'cores', event: 'core_relocated', dir_name: body.dir_name, destination: body.destination, key: 'operator' });
+			return jsonRes({
+				ok: true,
+				destination: body.destination,
+				target_node: body.target_node ?? null,
+				new_core_ref: dest,
+				deleted_source: Boolean(body.delete_source)
+			});
+		}
+
+		if (subpath === 'catalog/inventory' && method === 'GET') {
+			return jsonRes({
+				cold_storage: {
+					path: '/mnt/models',
+					is_network_fs: true,
+					items: [
+						{
+							dir_name: 'GLM-5.3-Flash-FLARE',
+							path: '/mnt/models/GLM-5.3-Flash-FLARE',
+							bytes: Math.round(112 * GIB),
+							kind: 'flare_core',
+							repository: 'JMNI-Labs/GLM-5.3-Flash-FLARE',
+							revision: 'gb10-tp2',
+							promotable_core_path: '/mnt/models/GLM-5.3-Flash-FLARE/model.safetensors'
+						}
+					]
+				},
+				local_cores_dir: {
+					path: '/home/operator/flare-cores',
+					items: [
+						{
+							dir_name: 'DeepSeek-V4.1-Flash-1017-FLARE',
+							path: '/home/operator/flare-cores/DeepSeek-V4.1-Flash-1017-FLARE',
+							bytes: Math.round(483 * GIB),
+							kind: 'flare_core',
+							repository: 'local-inference-lab/DeepSeek-V4.1-Flash-1017-FLARE',
+							revision: 'gb10'
+						},
+						{
+							dir_name: 'Qwen3.8-235B-FLARE',
+							path: '/home/operator/flare-cores/Qwen3.8-235B-FLARE',
+							bytes: Math.round(218 * GIB),
+							kind: 'flare_core',
+							repository: 'local-inference-lab/Qwen3.8-235B-FLARE',
+							revision: 'gb10-tp4'
+						}
+					]
+				},
+				by_core: [
+					{
+						name: 'DeepSeek-V4.1-Flash-1017-FLARE',
+						display_name: 'DeepSeek-V4.1-Flash-1017-FLARE',
+						nodes: ['spark-0', 'spark-1', 'spark-2', 'spark-3'],
+						saved_groups: ['ds41f']
+					},
+					{
+						name: 'Qwen3.8-235B-FLARE',
+						display_name: 'Qwen3.8-235B-FLARE',
+						nodes: ['spark-0', 'spark-1', 'spark-2', 'spark-3'],
+						saved_groups: ['qwen38-tp4']
+					}
+				]
+			});
+		}
+
+		const delGroupMatch = subpath.match(/^groups\/([^/]+)$/);
+		if (delGroupMatch && method === 'DELETE') {
+			const name = decodeURIComponent(delGroupMatch[1]);
+			if (this.running.has(name)) {
+				return jsonRes({ error: `cannot remove running group '${name}'; stop it first` }, 409);
+			}
+			const exists = this.customGroups.some((g) => g.name === name);
+			if (!exists) return jsonRes({ error: `unknown group '${name}'` }, 404);
+			this.customGroups = this.customGroups.filter((g) => g.name !== name);
+			this.pushAudit({ category: 'control', event: 'group_removed', group: name, key: 'operator' });
+			return jsonRes({ removed: name });
+		}
+
+		if (subpath === 'catalog/recipes' && method === 'GET') {
+			return jsonRes({
+				models_dir: '/mnt/models',
+				disk_total_bytes: Math.round(18000 * GIB),
+				disk_free_bytes: Math.round(15750 * GIB),
+				is_network_fs: true,
+				fetched_at: Date.now(),
+				recipes: [
+					{
+						recipe: 'deepseek_v4_1_flash',
+						alias: 'ds41f',
+						served_model_name: 'DeepSeek-V4.1-Flash-1017',
+						repository: 'deepseek-ai/DeepSeek-V4.1-Flash',
+						revision: 'main',
+						architecture: 'DeepseekV4ForCausalLM',
+						context: 131072,
+						stored_bytes: Math.round(483 * GIB),
+						tp_sizes: [4],
+						has_engram: true,
+						source_kind: 'main',
+						source_name: 'hyperflare-recipes/main',
+						dir_name: 'DeepSeek-V4.1-Flash',
+						hf_command: 'hf download deepseek-ai/DeepSeek-V4.1-Flash --local-dir /mnt/models/DeepSeek-V4.1-Flash',
+						local_status: 'up_to_date'
+					},
+					{
+						recipe: 'qwen3_8_235b_a22b',
+						alias: 'qwen38',
+						served_model_name: 'Qwen3.8-235B-A22B-Instruct',
+						repository: 'Qwen/Qwen3.8-235B-A22B-Instruct',
+						revision: 'main',
+						architecture: 'Qwen3MoeForCausalLM',
+						context: 131072,
+						stored_bytes: Math.round(235 * GIB),
+						tp_sizes: [2, 4],
+						has_engram: false,
+						source_kind: 'fork_override',
+						source_name: 'custom-fork/sparks',
+						dir_name: 'Qwen3.8-235B-A22B-Instruct',
+						hf_command: 'hf download Qwen/Qwen3.8-235B-A22B-Instruct --local-dir /mnt/models/Qwen3.8-235B-A22B-Instruct',
+						local_status: 'update_available'
+					},
+					{
+						recipe: 'glm_5_3_flash',
+						alias: 'glm53f',
+						served_model_name: 'GLM-5.3-Flash',
+						repository: 'THUDM/GLM-5.3-Flash',
+						revision: 'main',
+						architecture: 'Glm5ForCausalLM',
+						context: 65536,
+						stored_bytes: Math.round(124 * GIB),
+						tp_sizes: [2],
+						has_engram: false,
+						source_kind: 'fork_new',
+						source_name: 'custom-fork/sparks',
+						dir_name: 'GLM-5.3-Flash',
+						hf_command: 'hf download THUDM/GLM-5.3-Flash --local-dir /mnt/models/GLM-5.3-Flash',
+						local_status: 'not_downloaded'
+					}
+				]
+			});
+		}
+
+		if (subpath === 'catalog/cores' && method === 'GET') {
+			return jsonRes({
+				cluster_platform: 'gb10',
+				cluster_gpus: 4,
+				cores_dir: '/home/operator/flare-cores',
+				flare_core_cache: '/home/operator/.cache/flare/cores',
+				disk_total_bytes: Math.round(3700 * GIB),
+				disk_free_bytes: Math.round(2116 * GIB),
+				is_network_fs: false,
+				fetched_at: Date.now(),
+				repos: [
+					{
+						repository: 'local-inference-lab/DeepSeek-V4.1-Flash-1017-FLARE',
+						source_name: 'local-inference-lab',
+						base_model: 'deepseek-ai/DeepSeek-V4.1-Flash',
+						license: 'mit',
+						likes: 84,
+						gated: false,
+						platforms: ['gb10', 'gb202', 'gb300'],
+						variants: [
+							{
+								revision: 'gb10',
+								platform: 'gb10',
+								tp_size: 4,
+								matches_cluster: true,
+								total_bytes: Math.round(483 * GIB),
+								file_count: 14,
+								has_engram: true,
+								dir_name: 'DeepSeek-V4.1-Flash-1017-FLARE--gb10',
+								flare_command: 'flare download local-inference-lab/DeepSeek-V4.1-Flash-1017-FLARE --revision gb10',
+								hf_command: 'hf download local-inference-lab/DeepSeek-V4.1-Flash-1017-FLARE --revision gb10',
+								local_status: 'up_to_date',
+								cached_on_nodes: ['spark-0', 'spark-1', 'spark-2', 'spark-3']
+							}
+						]
+					},
+					{
+						repository: 'local-inference-lab/Qwen3.8-235B-FLARE',
+						source_name: 'local-inference-lab',
+						base_model: 'Qwen/Qwen3.8-235B-A22B-Instruct',
+						license: 'apache-2.0',
+						likes: 62,
+						gated: false,
+						platforms: ['gb10'],
+						variants: [
+							{
+								revision: 'gb10-tp4',
+								platform: 'gb10',
+								tp_size: 4,
+								matches_cluster: true,
+								total_bytes: Math.round(218 * GIB),
+								file_count: 9,
+								has_engram: false,
+								dir_name: 'Qwen3.8-235B-FLARE--gb10-tp4',
+								flare_command: 'flare download local-inference-lab/Qwen3.8-235B-FLARE --revision gb10-tp4',
+								hf_command: 'hf download local-inference-lab/Qwen3.8-235B-FLARE --revision gb10-tp4',
+								local_status: 'not_downloaded',
+								cached_on_nodes: ['spark-0', 'spark-1']
+							}
+						]
+					},
+					{
+						repository: 'JMNI-Labs/GLM-5.3-Flash-FLARE',
+						source_name: 'JMNI-Labs',
+						base_model: 'THUDM/GLM-5.3-Flash',
+						license: 'mit',
+						likes: 31,
+						gated: false,
+						platforms: ['gb10'],
+						variants: [
+							{
+								revision: 'gb10-tp2',
+								platform: 'gb10',
+								tp_size: 2,
+								matches_cluster: true,
+								total_bytes: Math.round(112 * GIB),
+								file_count: 6,
+								has_engram: false,
+								dir_name: 'GLM-5.3-Flash-FLARE--gb10-tp2',
+								flare_command: 'flare download JMNI-Labs/GLM-5.3-Flash-FLARE --revision gb10-tp2',
+								hf_command: 'hf download JMNI-Labs/GLM-5.3-Flash-FLARE --revision gb10-tp2',
+								local_status: 'not_downloaded',
+								cached_on_nodes: []
+							}
+						]
+					}
+				]
+			});
+		}
+
+		if (subpath === 'catalog/cores/inspect' && method === 'GET') {
+			const rawUrl = (event.url.searchParams.get('url') ?? '').trim();
+			if (!rawUrl) return jsonRes({ error: 'url query param is required' }, 400);
+			const cleaned = rawUrl.replace(/^https?:\/\/huggingface\.co\//i, '').replace(/\/+$/, '');
+			const [repoName, revPart] = cleaned.split('@');
+			const isLarge = /deepseek|v4|405b|235b|480/i.test(repoName);
+			const tp = isLarge ? 4 : 2;
+			const nodes = tp === 4 ? [...NODE_NAMES] : ['spark-2', 'spark-3'];
+			return jsonRes({
+				cluster_platform: 'gb10',
+				cluster_gpus: 4,
+				cores_dir: '/home/operator/flare-cores',
+				disk_free_bytes: Math.round(2116 * GIB),
+				repo: {
+					repository: repoName || 'local-inference-lab/DeepSeek-V4.1-Flash-1017-FLARE',
+					source_name: 'inspect',
+					base_model: repoName,
+					license: 'mit',
+					likes: 84,
+					gated: false,
+					platforms: ['gb10', 'gb202'],
+					variants: [
+						{
+							revision: revPart || (tp === 4 ? 'gb10' : 'gb10-tp2'),
+							platform: 'gb10',
+							tp_size: tp,
+							matches_cluster: true,
+							total_bytes: Math.round((isLarge ? 483 : 112) * GIB),
+							file_count: isLarge ? 14 : 6,
+							has_engram: isLarge,
+							dir_name: `${(repoName.split('/').pop() || 'model')}--gb10`,
+							flare_command: `flare download ${repoName} --revision ${revPart || 'gb10'}`,
+							hf_command: `hf download ${repoName} --revision ${revPart || 'gb10'}`,
+							local_status: 'not_downloaded',
+							cached_on_nodes: isLarge ? [...NODE_NAMES] : []
+						}
+					]
+				},
+				report: {
+					requires_confirmation: true,
+					recommended_revision: revPart || (tp === 4 ? 'gb10' : 'gb10-tp2'),
+					fits_disk: true,
+					storage_warning: null,
+					suggested_tp: tp,
+					suggested_nodes: nodes,
+					suggested_roce_flag: tp === 4 ? '--roce-ring' : null,
+					suggested_port: tp === 4 ? 7777 : 7778,
+					free_nodes: nodes,
+					recommended_flags: isLarge
+						? {
+								embedding_table_storage: 'disk',
+								embedding_table_cache_size: '32G',
+								embedding_table_resident_scales: true,
+								lossless_kv_compression: 'gpu'
+							}
+						: { lossless_kv_compression: 'gpu' },
+					publisher_profile: /jedi|glm/i.test(repoName)
+						? {
+								name: 'Community Publisher',
+								namespace: repoName.split('/')[0] || 'community',
+								fingerprint: 'sha256:9f84b2c7e1a04d2f88c31b5e92a17f6d4c3e2b1a',
+								license: 'mit',
+								branch: 'main'
+							}
+						: null,
+					publisher_warning: /jedi|glm/i.test(repoName)
+						? "Branch 'gb10' has no publisher.json, but 'main' does. Chaldea keeps 'gb10' for hardware safety (avoiding non-GB10 cores on 'main') and will fetch publisher.json from 'main' alongside 'gb10' during download."
+						: null
+				}
+			});
+		}
+
+		if (subpath === 'downloads' && method === 'GET') {
+			return jsonRes({
+				models_dir: '/mnt/models',
+				current: this.currentDl,
+				history: this.dlHistory
+			});
+		}
+
+		if (subpath === 'downloads' && method === 'POST') {
+			if (this.currentDl?.state === 'running') {
+				return jsonRes({ error: 'a download is already in progress' }, 409);
+			}
+			const body = (await safeJson(event.request)) as {
+				repository?: string;
+				revision?: string;
+				mode?: string;
+				target?: string;
+				dir_name?: string;
+				nodes?: string[];
+			};
+			const repo = String(body.repository ?? '').trim();
+			if (!repo || !repo.includes('/')) {
+				return jsonRes({ error: 'invalid repository (expected owner/name)' }, 400);
+			}
+			const job: DownloadJob = {
+				id: this.dlSeq++,
+				state: 'running',
+				mode: body.nodes && body.nodes.length > 0 ? 'orbit_push' : (body.mode || 'hf'),
+				target: body.target || 'cores',
+				repository: repo,
+				revision: body.revision || 'main',
+				dir_name: body.dir_name || repo.split('/').pop() || 'download',
+				target_dir: `/home/operator/flare-cores/${body.dir_name || repo.split('/').pop()}`,
+				target_nodes: body.nodes ?? [],
+				started_at: Date.now(),
+				log: []
+			};
+			this.currentDl = job;
+			this.dlCancelRequested = false;
+			this.emitDl('state', job);
+			void this.simulateDownload(job);
+			return jsonRes({ job }, 202);
+		}
+
+		if (subpath === 'downloads/cancel' && method === 'POST') {
+			if (!this.currentDl || this.currentDl.state !== 'running') {
+				return jsonRes({ error: 'no active download' }, 409);
+			}
+			this.dlCancelRequested = true;
+			return jsonRes({ job: this.currentDl }, 202);
+		}
+
+		if (subpath === 'downloads/stream' && method === 'GET') {
+			const encoder = new TextEncoder();
+			let listener: ((ev: { event: 'state' | 'line'; data: unknown }) => void) | null = null;
+			const stream = new ReadableStream({
+				start: (controller) => {
+					const send = (evName: string, data: unknown) => {
+						try {
+							controller.enqueue(encoder.encode(`event: ${evName}\ndata: ${JSON.stringify(data)}\n\n`));
+						} catch {
+							if (listener) this.dlSubscribers.delete(listener);
+						}
+					};
+					if (this.currentDl) send('state', this.currentDl);
+					listener = (ev) => send(ev.event, ev.data);
+					this.dlSubscribers.add(listener);
+				},
+				cancel: () => {
+					if (listener) this.dlSubscribers.delete(listener);
+				}
+			});
+			return sseRes(stream);
+		}
+
+		if (subpath === 'models/delete' && method === 'POST') {
+			const body = (await safeJson(event.request)) as { dir_name?: string; confirm?: boolean };
+			if (!body.confirm) {
+				return jsonRes({ error: `pass confirm=true to delete '${body.dir_name ?? ''}'` }, 400);
+			}
+			this.pushAudit({ category: 'downloads', event: 'model_deleted', dir_name: body.dir_name, key: 'operator' });
+			return jsonRes({ deleted: body.dir_name });
+		}
+
+		if (subpath === 'maintenance' && method === 'GET') {
+			return jsonRes({ job: this.currentMaint });
+		}
+
+		if (subpath === 'maintenance/update' && method === 'POST') {
+			if (this.currentMaint && ['upgrading_peers', 'upgrading_controller', 'rebooting_peers', 'rebooting_controller'].includes(this.currentMaint.state)) {
+				return jsonRes({ error: 'a maintenance job is already running' }, 409);
+			}
+			const body = (await safeJson(event.request)) as { force?: boolean };
+			if (this.running.size > 0 && !body.force) {
+				return jsonRes({ error: 'stop serving Flare models before upgrading, or pass force=true' }, 409);
+			}
+			const order = ['spark-3', 'spark-2', 'spark-1', 'spark-0'];
+			const nodes: MaintenanceJob['nodes'] = {};
+			order.forEach((n, idx) => {
+				nodes[n] = {
+					name: n,
+					role: n === 'spark-0' ? 'controller' : 'peer',
+					order: idx,
+					status: 'pending',
+					needs_reboot: false,
+					log: []
+				};
+			});
+			const job: MaintenanceJob = {
+				id: this.maintSeq++,
+				state: 'upgrading_peers',
+				requested_by: 'operator',
+				started_at: Date.now(),
+				any_needs_reboot: false,
+				any_failed: false,
+				order,
+				nodes
+			};
+			this.currentMaint = job;
+			this.maintCancelRequested = false;
+			this.emitMaint('state', job);
+			void this.simulateMaintenance(job);
+			return jsonRes({ job }, 202);
+		}
+
+		if (subpath === 'maintenance/dismiss' && method === 'POST') {
+			if (!this.currentMaint || this.currentMaint.state !== 'awaiting_reboot') {
+				return jsonRes({ error: 'no maintenance job awaiting reboot' }, 409);
+			}
+			this.currentMaint.state = 'completed_no_reboot';
+			this.currentMaint.finished_at = Date.now();
+			this.emitMaint('state', this.currentMaint);
+			this.pushAudit({ category: 'maintenance', event: 'maintenance_reboot_dismissed', key: 'operator' });
+			return jsonRes({ job: this.currentMaint });
+		}
+
+		if (subpath === 'maintenance/reboot' && method === 'POST') {
+			if (!this.currentMaint || this.currentMaint.state !== 'awaiting_reboot') {
+				return jsonRes({ error: 'no maintenance job awaiting reboot' }, 409);
+			}
+			const job = this.currentMaint;
+			job.state = 'rebooting_peers';
+			this.emitMaint('state', job);
+			void (async () => {
+				for (const peer of ['spark-3', 'spark-2', 'spark-1']) {
+					job.nodes[peer].status = 'rebooting';
+					this.appendMaintLog(peer, `[spark-update] rebooting ${peer}…`);
+				}
+				this.emitMaint('state', job);
+				await new Promise((r) => setTimeout(r, 1400));
+				for (const peer of ['spark-3', 'spark-2', 'spark-1']) {
+					job.nodes[peer].status = 'rebooted';
+					this.appendMaintLog(peer, `[spark-update] ${peer} back online`);
+				}
+				job.state = 'rebooting_controller';
+				job.nodes['spark-0'].status = 'rebooting';
+				this.appendMaintLog('spark-0', '[spark-update] rebooting controller spark-0…');
+				this.emitMaint('state', job);
+				await new Promise((r) => setTimeout(r, 1400));
+				job.nodes['spark-0'].status = 'rebooted';
+				this.appendMaintLog('spark-0', '[spark-update] spark-0 back online · Uplink reconnected');
+				job.state = 'succeeded';
+				job.finished_at = Date.now();
+				this.emitMaint('state', job);
+			})();
+			return jsonRes({ job }, 202);
+		}
+
+		if (subpath === 'maintenance/cancel' && method === 'POST') {
+			if (!this.currentMaint) return jsonRes({ error: 'no maintenance job' }, 409);
+			this.maintCancelRequested = true;
+			return jsonRes({ job: this.currentMaint }, 202);
+		}
+
+		if (subpath === 'maintenance/stream' && method === 'GET') {
+			const encoder = new TextEncoder();
+			let listener: ((ev: { event: 'state' | 'line'; data: unknown }) => void) | null = null;
+			const stream = new ReadableStream({
+				start: (controller) => {
+					const send = (evName: string, data: unknown) => {
+						try {
+							controller.enqueue(encoder.encode(`event: ${evName}\ndata: ${JSON.stringify(data)}\n\n`));
+						} catch {
+							if (listener) this.maintSubscribers.delete(listener);
+						}
+					};
+					if (this.currentMaint) send('state', this.currentMaint);
+					listener = (ev) => send(ev.event, ev.data);
+					this.maintSubscribers.add(listener);
+				},
+				cancel: () => {
+					if (listener) this.maintSubscribers.delete(listener);
+				}
+			});
+			return sseRes(stream);
+		}
+
+		return jsonRes({ error: `Mock route /api/${subpath} not implemented yet (coming in Milestones 2–3)` }, 501);
+	}
+
+	private async runStartSequence(op: Operation, def: MockGroupDef) {
+		const id = `${def.name}-${new Date().toISOString().replace(/[-:]/g, '').slice(0, 15)}Z-demo`;
+		op.phase = 'loading';
+		op.launch = id;
+		this.emitOp('state', op);
+
+		const launch: RunningLaunch = {
+			group: def.name,
+			id,
+			startedAt: Date.now(),
+			serving: false,
+			completed: 0,
+			peakPrefill: null,
+			peakGen: null,
+			forcedBusy: 0,
+			logLines: []
+		};
+		this.running.set(def.name, launch);
+		this.historyGroup.set(def.name, []);
+
+		const steps = [
+			`[rank 0 ${def.nodes[0]}] flare orbit run --name ${def.name} --detach (${def.nodes.join(',')})`,
+			`[rank 0 ${def.nodes[0]}] Loading weights from ${def.core}...`,
+			`[rank 0 ${def.nodes[0]}] ConnectX-7 RoCE v2 communicator ready (${def.nodes.length} ranks)`,
+			`[rank 0 ${def.nodes[0]}] Allocating KV cache pool (${def.kvTotalTokens.toLocaleString()} tokens)`,
+			`[rank 0 ${def.nodes[0]}] Capturing CUDA graphs...`,
+			`[rank 0 ${def.nodes[0]}] HTTP OpenAI server ready on http://192.0.2.10:${def.port}`
+		];
+		for (const line of steps) {
+			this.appendOpLog(line);
+			if (await this.sleepCancelable(650)) {
+				this.running.delete(def.name);
+				return;
+			}
+		}
+		launch.serving = true;
+		this.advanceStep(Date.now(), ++this.tick);
+	}
+
+	private emitBench(event: 'state' | 'line', data: unknown) {
+		for (const sub of this.benchSubscribers) sub({ event, data });
+	}
+
+	private appendBenchLog(line: string) {
+		if (!this.currentBench) return;
+		this.currentBench.log = [...(this.currentBench.log ?? []), line];
+		this.emitBench('line', { id: this.currentBench.id, line });
+	}
+
+	private async sleepBenchCancelable(ms: number): Promise<boolean> {
+		const end = Date.now() + ms;
+		while (Date.now() < end) {
+			if (this.benchCancelRequested) return true;
+			await new Promise((r) => setTimeout(r, 150));
+		}
+		return this.benchCancelRequested;
+	}
+
+	private async simulateBenchmark(run: BenchmarkRun, def: MockGroupDef, sbCats?: string[]) {
+		const hasSmoke = run.suites.includes('smoke') || run.suites.includes('all');
+		const hasPrefill = run.suites.includes('prefill') || run.suites.includes('all');
+		const hasDecode = run.suites.includes('decode') || run.suites.includes('all');
+		const hasSpeed = run.suites.includes('speed-bench') || run.suites.includes('speed-bench-throughput');
+		const cats = sbCats && sbCats.length > 0 ? sbCats : ['coding', 'math', 'rag'];
+
+		const lines = [
+			`[astrolabe 0.1.6] Target: ${def.model} (${run.group}) · profile=${run.profile} · suites=${run.suites.join(',')}`,
+			...(hasSmoke ? ['[smoke] Checking /v1/models, streaming SSE, tool schema & stop tokens…', '[smoke] 15/15 checks PASSED'] : []),
+			...(hasPrefill ? [`[prefill] Cold sweep 1K..64K complete · peak ${(def.basePrefillTps * 1.08).toFixed(0)} tok/s · prefix 4.1×`] : []),
+			...(hasDecode ? [`[decode] c1=${def.baseGenTps.toFixed(1)} tok/s · peak agg ${(def.baseGenTps * 3.8).toFixed(0)} tok/s @ c=8`] : []),
+			...(hasSpeed ? cats.map((c, idx) => `[speed-bench] ${c}: τ=${(2.74 - idx * 0.12).toFixed(2)} · MTP ${(51 - idx * 4.2).toFixed(1)}% · ${(def.baseGenTps + 3 - idx * 2.1).toFixed(1)} tok/s`) : []),
+			'[astrolabe] Generating Discord summary card…'
+		];
+
+		for (const line of lines) {
+			this.appendBenchLog(line);
+			if (await this.sleepBenchCancelable(550)) {
+				run.state = 'cancelled';
+				run.finished_at = Date.now();
+				this.emitBench('state', run);
+				this.benchHistory = [run, ...this.benchHistory.slice(0, 9)];
+				return;
+			}
+		}
+
+		const headline: string[] = [];
+		const parsed: NonNullable<BenchmarkRun['parsed']> = {
+			astrolabe_version: '0.1.6',
+			model_id: def.model,
+			headline
+		};
+		if (hasSmoke) {
+			parsed.smoke = { ok: true, passed: 15, total: 15 };
+			headline.push('smoke: PASS (15/15 checks)');
+		}
+		if (hasPrefill) {
+			parsed.prefill = {
+				points_ok: 6,
+				points_total: 6,
+				peak_prefill_tok_s: Number((def.basePrefillTps * 1.08).toFixed(1)),
+				max_context_tokens: 65536,
+				prefix_cache_speedup_x: 4.1
+			};
+			headline.push(`prefill: peak ${parsed.prefill.peak_prefill_tok_s} tok/s (4.1× prefix)`);
+		}
+		if (hasDecode) {
+			parsed.decode = {
+				cells_count: 8,
+				c1_tok_s: def.baseGenTps,
+				peak_agg_tok_s: Number((def.baseGenTps * 3.8).toFixed(1)),
+				peak_concurrency: 8,
+				mtp_acceptance_rate: 0.48
+			};
+			headline.push(`decode: c1 ${def.baseGenTps.toFixed(1)} tok/s · peak ${parsed.decode.peak_agg_tok_s} tok/s`);
+		}
+		if (hasSpeed) {
+			parsed.speed_bench = {
+				ok: true,
+				dataset_source: 'nvidia/SPEED-Bench',
+				learned_drafter: true,
+				max_tokens_per_turn: 256,
+				wall_s: Number((cats.length * 4.2).toFixed(1)),
+				macro_acceptance_len: 2.61,
+				macro_mtp_acceptance_rate: 0.472,
+				macro_decode_tok_s: def.baseGenTps,
+				qualitative: cats.map((c, idx) => ({
+					category: c,
+					prompts_total: 4,
+					prompts_ok: 4,
+					prompts_failed: 0,
+					turns_completed: 8,
+					wall_s: 4.2,
+					aggregate_tok_s: Number((def.baseGenTps + 3 - idx * 2.1).toFixed(1)),
+					median_decode_tok_s: Number((def.baseGenTps + 3 - idx * 2.1).toFixed(1)),
+					median_ttft_ms: 220 + idx * 18,
+					mean_acceptance_len: Number((2.74 - idx * 0.12).toFixed(2)),
+					mtp_acceptance_rate: Number(((51 - idx * 4.2) / 100).toFixed(3))
+				}))
+			};
+			headline.push(`speed-bench: ${cats.length} domains · macro τ=2.61 · MTP 47.2% · ${def.baseGenTps.toFixed(1)} tok/s`);
+		}
+		if (headline.length === 0) {
+			headline.push(`${run.suites.join(', ')}: completed`);
+		}
+
+		run.parsed = parsed;
+		run.discord_card =
+			`**${def.model}** (\`${run.group}\`, TP${def.nodes.length}) — Astrolabe \`0.1.6\`\n` +
+			headline.map((h) => `• ${h}`).join('\n');
+		run.state = 'succeeded';
+		run.finished_at = Date.now();
+		this.emitBench('state', run);
+		this.benchHistory = [run, ...this.benchHistory.slice(0, 9)];
+	}
+
+	private pushAudit(entry: Omit<AuditEntry, 'at'>) {
+		const full: AuditEntry = { at: Date.now(), ...entry };
+		this.auditEntries = [full, ...this.auditEntries.slice(0, 199)];
+		for (const s of this.auditSubscribers) s(full);
+	}
+
+	private buildCommandPreview(spec: OrbitRunSpec) {
+		const rawCore = (spec.core ?? '').trim();
+		if (!rawCore) {
+			return { error: 'core path or owner/repo[@rev] is required' };
+		}
+		if (/^https?:\/\//i.test(rawCore)) {
+			return {
+				error:
+					'Paste full Hugging Face URLs through "Verify & Pull README" first (flare orbit run expects owner/repo[@rev] or an absolute /path/to/core)'
+			};
+		}
+		const isAbsPath = rawCore.startsWith('/') || /^[a-zA-Z0-9._-]+:\/\S+/.test(rawCore);
+		const isHfRepo = /^[a-zA-Z0-9._-]+\/[a-zA-Z0-9._-]+(@[a-zA-Z0-9._/-]+)?$/.test(rawCore);
+		if (!isAbsPath && !isHfRepo) {
+			return {
+				error: `invalid core '${rawCore}' — pick a downloaded core, enter an absolute /path/to/core, or use owner/repo[@rev]`
+			};
+		}
+
+		const nodes = spec.nodes?.length > 0 ? spec.nodes : [...NODE_NAMES];
+		const roceFlag =
+			spec.roce_topology === 'ring' || (spec.roce_topology !== 'direct' && nodes.length === 4)
+				? '--roce-ring'
+				: spec.roce_topology === 'chain' || nodes.length === 3
+					? '--roce-chain'
+					: null;
+		const coreArg =
+			spec.read_in_place && rawCore.startsWith('/mnt/models')
+				? `${nodes[0]}:${rawCore}`
+				: rawCore;
+		const args = [coreArg, '--nodes', nodes.join(',')];
+		if (roceFlag) args.push(roceFlag);
+		if (spec.roce_proxy && roceFlag) args.push('--roce-proxy');
+		if (spec.name) args.push('--name', spec.name);
+		if (spec.persistent) args.push('--persistent');
+		if (spec.dry_run) args.push('--dry-run');
+		else args.push('--detach');
+		if (spec.host) args.push('--host', spec.host);
+		if (spec.port) args.push('--port', String(spec.port));
+		if (spec.served_model_name) args.push('--served-model-name', spec.served_model_name);
+		if (spec.embedding_table_storage) args.push('--embedding-table-storage', spec.embedding_table_storage);
+		if (spec.embedding_table_cache_size) args.push('--embedding-table-cache-size', spec.embedding_table_cache_size);
+		if (spec.embedding_table_workers) args.push('--embedding-table-workers', String(spec.embedding_table_workers));
+		if (spec.embedding_table_resident_scales) args.push('--embedding-table-resident-scales');
+		if (spec.mtp_draft_tokens) args.push('--mtp-draft-tokens', String(spec.mtp_draft_tokens));
+		if (spec.mtp_adaptive_verification) args.push('--mtp-adaptive-verification');
+		if (spec.mtp_adaptive_verification_alpha != null) {
+			args.push('--mtp-adaptive-verification-alpha', String(spec.mtp_adaptive_verification_alpha));
+		}
+		if (spec.lossless_kv_compression) args.push('--lossless-kv-compression', spec.lossless_kv_compression);
+		if (spec.memory_limit) args.push('--memory-limit', spec.memory_limit);
+		if (spec.publisher_keys) args.push('--publisher-keys', spec.publisher_keys);
+		if (spec.approve_publisher) args.push('--dangerously-accept-publisher', spec.approve_publisher);
+		if (spec.approve_key_fingerprint) args.push('--dangerously-approve-key', spec.approve_key_fingerprint);
+		if (Array.isArray(spec.extra_args)) {
+			for (const tok of spec.extra_args) {
+				const clean = tok.trim();
+				if (!clean) continue;
+				if (clean.startsWith('--dangerously-') || ['--nodes', '--persistent', '--name'].includes(clean)) {
+					return { error: `flag '${clean}' cannot be passed via extra_args (use its dedicated field)` };
+				}
+				args.push(clean);
+			}
+		}
+
+		const warnings: string[] = [];
+		if (rawCore.startsWith('/mnt/models') && !spec.read_in_place) {
+			warnings.push('Core path is under /mnt/models — Orbit will stage slices into each Spark’s fast local NVMe cache.');
+		}
+		return {
+			args,
+			command: `flare orbit run ${args.join(' ')}`,
+			persistent: Boolean(spec.persistent),
+			dry_run: Boolean(spec.dry_run),
+			nodes,
+			roce_flag: roceFlag,
+			transport: roceFlag ? roceFlag.replace('--', '') : nodes.length === 2 ? 'direct' : 'single',
+			warnings
+		};
+	}
+
+	private emitDl(event: 'state' | 'line', data: unknown) {
+		for (const s of this.dlSubscribers) s({ event, data });
+	}
+
+	private async simulateDownload(job: DownloadJob) {
+		const lines = [
+			`[${job.mode}] Resolving ${job.repository}@${job.revision}…`,
+			`[${job.mode}] Destination: ${job.target_dir}`,
+			`[${job.mode}] Fetching config.json & tokenizer files…`,
+			`[${job.mode}] Downloading safetensors shards (25%)…`,
+			`[${job.mode}] Downloading safetensors shards (68%)…`,
+			`[${job.mode}] Verifying SHA-256 checksums & writing .chaldea-source.json…`,
+			`[${job.mode}] Download complete.`
+		];
+		for (const line of lines) {
+			if (this.dlCancelRequested) {
+				job.state = 'cancelled';
+				job.finished_at = Date.now();
+				this.emitDl('state', job);
+				this.dlHistory = [job, ...this.dlHistory.slice(0, 9)];
+				return;
+			}
+			job.log = [...(job.log ?? []), line];
+			this.emitDl('line', { id: job.id, line });
+			await new Promise((r) => setTimeout(r, 500));
+		}
+		job.state = 'succeeded';
+		job.finished_at = Date.now();
+		this.emitDl('state', job);
+		this.dlHistory = [job, ...this.dlHistory.slice(0, 9)];
+		this.pushAudit({ category: 'downloads', event: 'download_finished', repository: job.repository, key: 'operator' });
+	}
+
+	private emitMaint(event: 'state' | 'line', data: unknown) {
+		for (const s of this.maintSubscribers) s({ event, data });
+	}
+
+	private appendMaintLog(node: string, line: string) {
+		if (!this.currentMaint) return;
+		const st = this.currentMaint.nodes[node];
+		if (!st) return;
+		st.log = [...st.log, line];
+		this.emitMaint('line', { job: this.currentMaint.id, node, line });
+	}
+
+	private async simulateMaintenance(job: MaintenanceJob) {
+		const peers = ['spark-3', 'spark-2', 'spark-1'];
+		const steps = [
+			'Hit:1 http://ports.ubuntu.com/ubuntu-ports noble InRelease',
+			'Hit:2 https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2404/sbsa InRelease',
+			'Reading package lists... Done',
+			'Calculating upgrade... Done',
+			'0 upgraded, 0 newly installed, 0 to remove and 0 not upgraded.',
+			'Updating linux-firmware-dgx (2026.12.01-0ubuntu1)...',
+			'Setting up linux-firmware-dgx (2026.12.01-0ubuntu1)...',
+			'Processing triggers for initramfs-tools...',
+			'[fwupdmgr] Refreshing metadata from LVFS...',
+			'[fwupdmgr] ConnectX-7 HCA firmware up to date (28.44.1000)',
+			'[fwupdmgr] NVIDIA GB10 UEFI capsule up to date',
+			'[spark-update] REBOOT_REQUIRED=1 (kernel/firmware trigger)',
+			'[spark-update] Upgrade step complete (awaiting operator reboot confirmation)'
+		];
+
+		for (const p of peers) job.nodes[p].status = 'upgrading';
+		this.emitMaint('state', job);
+
+		for (let i = 0; i < steps.length; i++) {
+			if (this.maintCancelRequested) {
+				job.state = 'cancelled';
+				job.finished_at = Date.now();
+				this.emitMaint('state', job);
+				return;
+			}
+			for (const p of peers) {
+				this.appendMaintLog(p, `[${p}] ${steps[i]}`);
+			}
+			await new Promise((r) => setTimeout(r, 320));
+		}
+
+		for (const p of peers) {
+			job.nodes[p].status = 'upgraded';
+			job.nodes[p].exit_code = 0;
+			job.nodes[p].needs_reboot = true;
+		}
+		job.any_needs_reboot = true;
+		job.state = 'upgrading_controller';
+		job.nodes['spark-0'].status = 'upgrading';
+		this.emitMaint('state', job);
+
+		for (let i = 0; i < steps.length; i++) {
+			if (this.maintCancelRequested) {
+				job.state = 'cancelled';
+				job.finished_at = Date.now();
+				this.emitMaint('state', job);
+				return;
+			}
+			this.appendMaintLog('spark-0', `[spark-0] ${steps[i]}`);
+			await new Promise((r) => setTimeout(r, 260));
+		}
+
+		job.nodes['spark-0'].status = 'upgraded';
+		job.nodes['spark-0'].exit_code = 0;
+		job.nodes['spark-0'].needs_reboot = true;
+		job.state = 'awaiting_reboot';
+		this.emitMaint('state', job);
+		this.pushAudit({ category: 'maintenance', event: 'maintenance_awaiting_reboot', key: 'operator' });
+	}
+}
+
+function jsonRes(body: unknown, status = 200): Response {
+	return new Response(JSON.stringify(body), {
+		status,
+		headers: { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' }
+	});
+}
+
+function sseRes(stream: ReadableStream): Response {
+	return new Response(stream, {
+		status: 200,
+		headers: {
+			'Content-Type': 'text/event-stream',
+			'Cache-Control': 'no-cache, no-transform',
+			Connection: 'keep-alive',
+			'X-Accel-Buffering': 'no'
+		}
+	});
+}
+
+async function safeJson(req: Request): Promise<Record<string, unknown>> {
+	try {
+		const text = await req.text();
+		return text.trim() ? (JSON.parse(text) as Record<string, unknown>) : {};
+	} catch {
+		return {};
+	}
+}
+
+let singleton: MockCluster | null = null;
+function getMock(): MockCluster {
+	if (!singleton) singleton = new MockCluster();
+	return singleton;
+}
+
+export function handleMockApi(event: RequestEvent, subpath: string): Promise<Response> {
+	return getMock().handle(event, subpath);
+}

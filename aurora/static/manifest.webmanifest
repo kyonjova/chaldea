@@ -1,0 +1,17 @@
+{
+	"name": "Chaldea Aurora",
+	"short_name": "Aurora",
+	"description": "Operator console for HyperFlare Orbit clusters",
+	"start_url": "/",
+	"display": "standalone",
+	"background_color": "#13110f",
+	"theme_color": "#13110f",
+	"icons": [
+		{
+			"src": "/favicon.svg",
+			"sizes": "any",
+			"type": "image/svg+xml",
+			"purpose": "any maskable"
+		}
+	]
+}

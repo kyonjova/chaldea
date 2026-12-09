@@ -1,0 +1,254 @@
+@import 'tailwindcss';
+@import 'uplot/dist/uPlot.min.css';
+
+/* 9 Corona-inspired palettes ported 1:1 from chaldea top */
+:root,
+[data-theme='amber'] {
+	--c-bg: #13110f;
+	--c-surface: #24211c;
+	--c-surface-alt: #322d26;
+	--c-border: #645a4c;
+	--c-muted: #9c9080;
+	--c-subtext: #ccc0ae;
+	--c-text: #f6eee0;
+	--c-accent: #f8b83e;
+	--c-ok: #7cd4e2;
+	--c-cyan: #6ecaee;
+	--c-blue: #84c4f0;
+	--c-violet: #e8a272;
+	--c-amber: #f8b83e;
+	--c-coral: #f27a5c;
+	--c-crimson: #ee4e56;
+}
+
+[data-theme='midnight'] {
+	--c-bg: #0e1320;
+	--c-surface: #192238;
+	--c-surface-alt: #243150;
+	--c-border: #42547a;
+	--c-muted: #8092b6;
+	--c-subtext: #b0c4e6;
+	--c-text: #e6f4ff;
+	--c-accent: #38d9f5;
+	--c-ok: #5eead4;
+	--c-cyan: #38bdf8;
+	--c-blue: #6ca8ff;
+	--c-violet: #a78bfa;
+	--c-amber: #fbbf24;
+	--c-coral: #fb7185;
+	--c-crimson: #f43f5e;
+}
+
+[data-theme='obsidian'] {
+	--c-bg: #111318;
+	--c-surface: #1f232b;
+	--c-surface-alt: #2c313c;
+	--c-border: #525866;
+	--c-muted: #8c94a4;
+	--c-subtext: #bcc4d2;
+	--c-text: #eef2f8;
+	--c-accent: #56d8f0;
+	--c-ok: #5eead4;
+	--c-cyan: #60c4f8;
+	--c-blue: #80b2ff;
+	--c-violet: #b49cfc;
+	--c-amber: #fac444;
+	--c-coral: #fa7688;
+	--c-crimson: #f44460;
+}
+
+[data-theme='tokyo'] {
+	--c-bg: #161622;
+	--c-surface: #262a42;
+	--c-surface-alt: #383e60;
+	--c-border: #565f89;
+	--c-muted: #8a94c2;
+	--c-subtext: #b6c0e8;
+	--c-text: #d4e0ff;
+	--c-accent: #d282ff;
+	--c-ok: #73daca;
+	--c-cyan: #2ac3de;
+	--c-blue: #7aa2f7;
+	--c-violet: #d282ff;
+	--c-amber: #ff9e64;
+	--c-coral: #f7768e;
+	--c-crimson: #ff4c78;
+}
+
+[data-theme='synthwave'] {
+	--c-bg: #180e24;
+	--c-surface: #2c1942;
+	--c-surface-alt: #40245e;
+	--c-border: #704894;
+	--c-muted: #a884ca;
+	--c-subtext: #d4b8ee;
+	--c-text: #f8eaff;
+	--c-accent: #ff5cd6;
+	--c-ok: #00f5d4;
+	--c-cyan: #00e0ff;
+	--c-blue: #8ea8ff;
+	--c-violet: #ff5cd6;
+	--c-amber: #ffc638;
+	--c-coral: #ff6692;
+	--c-crimson: #ff2e6c;
+}
+
+[data-theme='jade'] {
+	--c-bg: #0b1715;
+	--c-surface: #152925;
+	--c-surface-alt: #1f3c36;
+	--c-border: #38665c;
+	--c-muted: #76a498;
+	--c-subtext: #a8d4c6;
+	--c-text: #e4faf2;
+	--c-accent: #4aeea6;
+	--c-ok: #4aeea6;
+	--c-cyan: #56d8ee;
+	--c-blue: #7ad6ec;
+	--c-violet: #a6ee8e;
+	--c-amber: #fbc438;
+	--c-coral: #fb7e76;
+	--c-crimson: #f4485e;
+}
+
+[data-theme='nord'] {
+	--c-bg: #1c212c;
+	--c-surface: #2a3140;
+	--c-surface-alt: #374052;
+	--c-border: #4e586e;
+	--c-muted: #8896ae;
+	--c-subtext: #b8c4d8;
+	--c-text: #e8ecf4;
+	--c-accent: #88c0d0;
+	--c-ok: #8fbcbb;
+	--c-cyan: #88c0d0;
+	--c-blue: #81a1c1;
+	--c-violet: #b48ead;
+	--c-amber: #ebcb8b;
+	--c-coral: #d08770;
+	--c-crimson: #bf616a;
+}
+
+[data-theme='catppuccin'] {
+	--c-bg: #161623;
+	--c-surface: #26273a;
+	--c-surface-alt: #34364e;
+	--c-border: #5a5e76;
+	--c-muted: #969cb8;
+	--c-subtext: #bec6e2;
+	--c-text: #d0daf6;
+	--c-accent: #cba6f7;
+	--c-ok: #94e2d5;
+	--c-cyan: #74c7ec;
+	--c-blue: #89b4fa;
+	--c-violet: #cba6f7;
+	--c-amber: #f9e2af;
+	--c-coral: #fab387;
+	--c-crimson: #f38ba8;
+}
+
+[data-theme='cyberpunk'] {
+	--c-bg: #09090d;
+	--c-surface: #121319;
+	--c-surface-alt: #1c1e28;
+	--c-border: #4a4e60;
+	--c-muted: #8a90a8;
+	--c-subtext: #c4cadc;
+	--c-text: #f6f8ff;
+	--c-accent: #fcee0a;
+	--c-ok: #00ff9f;
+	--c-cyan: #00f0ff;
+	--c-blue: #40c4ff;
+	--c-violet: #ff2a6d;
+	--c-amber: #fcee0a;
+	--c-coral: #ff6b35;
+	--c-crimson: #ff204e;
+}
+
+@layer base {
+	html {
+		background-color: var(--c-bg);
+		color: var(--c-text);
+		color-scheme: dark;
+		font-family:
+			'Inter',
+			-apple-system,
+			BlinkMacSystemFont,
+			'Segoe UI',
+			Roboto,
+			sans-serif;
+		-webkit-font-smoothing: antialiased;
+		/* Native Firefox scrollbar styling */
+		scrollbar-color: color-mix(in srgb, var(--c-border) 65%, transparent) transparent;
+		scrollbar-width: thin;
+	}
+
+	body {
+		background-color: var(--c-bg);
+		color: var(--c-text);
+		min-height: 100dvh;
+		overflow-x: hidden;
+	}
+
+	code,
+	pre,
+	.font-mono {
+		font-family:
+			'JetBrains Mono',
+			'Fira Code',
+			ui-monospace,
+			SFMono-Regular,
+			Menlo,
+			Monaco,
+			Consolas,
+			monospace;
+	}
+}
+
+.cockpit-card {
+	background-color: var(--c-surface);
+	border: 1px solid color-mix(in srgb, var(--c-border) 50%, transparent);
+	border-radius: 0.75rem;
+}
+
+.cockpit-pill {
+	background-color: var(--c-surface-alt);
+	border: 1px solid color-mix(in srgb, var(--c-border) 45%, transparent);
+	border-radius: 9999px;
+}
+
+.cockpit-track {
+	background-color: var(--c-bg);
+	border: 1px solid color-mix(in srgb, var(--c-border) 30%, transparent);
+}
+
+.tabular {
+	font-variant-numeric: tabular-nums;
+}
+
+/* uPlot cockpit integration */
+.uplot {
+	color: var(--c-text);
+	font-family: inherit;
+}
+
+.u-legend {
+	font-size: 0.72rem;
+	color: var(--c-subtext);
+	text-align: left !important;
+	padding-top: 0.35rem;
+}
+
+.u-legend .u-series th {
+	font-weight: 500;
+}
+
+.u-legend .u-value {
+	font-variant-numeric: tabular-nums;
+	color: var(--c-text);
+}
+
+/* Mobile bottom nav safe-area padding */
+.pb-safe {
+	padding-bottom: max(0.5rem, env(safe-area-inset-bottom));
+}

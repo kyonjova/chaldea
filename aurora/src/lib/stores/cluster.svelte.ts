@@ -1,0 +1,652 @@
+import { browser } from '$app/environment';
+import { DEFAULT_THEME, getTheme, THEMES, type ThemeDef } from '$lib/themes';
+import type {
+	GroupCrash,
+	GroupMetricsLive,
+	GroupSeries,
+	GroupsResponse,
+	HealthResponse,
+	LiveSample,
+	MetricsHistoryResponse,
+	NodeLive,
+	NodeSeries,
+	Operation,
+	SavedGroup
+} from '$lib/types';
+
+const MAX_POINTS = 3600;
+
+export type ConfirmModalState =
+	| {
+			kind: 'switch';
+			targetGroup: string;
+			holders: string[];
+			busy?: { group: string; active: number; pending: number } | null;
+	  }
+	| {
+			kind: 'busy-stop';
+			targetGroup: string;
+			active: number;
+			pending: number;
+	  };
+
+export interface ToastItem {
+	id: number;
+	kind: 'ok' | 'warn' | 'err';
+	message: string;
+}
+
+class ClusterStore {
+	// Connection & telemetry state
+	connected = $state(false);
+	reconnecting = $state(false);
+	lastError = $state<string | null>(null);
+	health = $state<HealthResponse | null>(null);
+	sample = $state<LiveSample | null>(null);
+	groups = $state<SavedGroup[]>([]);
+	operation = $state<Operation | null>(null);
+	lastCrash = $state<GroupCrash | null>(null);
+	selectedGroup = $state<string | null>(null);
+	historyWindow = $state<number>(600);
+	historyVersion = $state<number>(0);
+
+	// Non-reactive high-frequency time-series buffers (bumped via historyVersion for uPlot)
+	groupSeries = new Map<string, GroupSeries>();
+	nodeSeries = new Map<string, NodeSeries>();
+
+	// Theme state
+	themeName = $state<string>(DEFAULT_THEME);
+	themeModalOpen = $state(false);
+	previewThemeName = $state<string | null>(null);
+
+	// Dockable Live Logs drawer (stays accessible while navigating Overview/Models/Services)
+	logsOpen = $state(false);
+	logsMode = $state<'group' | 'service' | 'operation'>('group');
+	logsGroup = $state<string | null>(null);
+	logsServiceId = $state<string | null>(null);
+	logsDesktopWidth = $state(480);
+	groupLogLines = $state<string[]>([]);
+	logsConnected = $state(false);
+
+	// Confirmation modal & toasts
+	confirmModal = $state<ConfirmModalState | null>(null);
+	actionBusy = $state(false);
+	toasts = $state<ToastItem[]>([]);
+
+	private started = false;
+	private metricsEs: EventSource | null = null;
+	private opEs: EventSource | null = null;
+	private logEs: EventSource | null = null;
+	private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+	private toastSeq = 1;
+	private visibilityHandler: (() => void) | null = null;
+
+	get activeTheme(): ThemeDef {
+		return getTheme(this.previewThemeName ?? this.themeName);
+	}
+
+	get activeGroupName(): string | null {
+		const liveNames = Object.keys(this.sample?.groups ?? {});
+		if (this.selectedGroup && liveNames.includes(this.selectedGroup)) {
+			return this.selectedGroup;
+		}
+		if (liveNames.length > 0) return liveNames[0];
+		return this.groups.find((g) => g.state === 'running')?.name ?? this.groups[0]?.name ?? null;
+	}
+
+	get activeGroupMetrics(): GroupMetricsLive | null {
+		const name = this.activeGroupName;
+		if (!name || !this.sample) return null;
+		return this.sample.groups[name] ?? null;
+	}
+
+	get sortedNodes(): [string, NodeLive][] {
+		if (!this.sample?.nodes) return [];
+		return Object.entries(this.sample.nodes).sort(([a], [b]) => a.localeCompare(b));
+	}
+
+	initTheme() {
+		if (!browser) return;
+		try {
+			const saved = localStorage.getItem('chaldea-theme');
+			if (saved && THEMES.some((t) => t.name === saved)) {
+				this.themeName = saved;
+			}
+		} catch {
+			// Ignore storage errors
+		}
+		this.applyDomTheme(this.themeName);
+	}
+
+	applyDomTheme(name: string) {
+		if (!browser) return;
+		const def = getTheme(name);
+		document.documentElement.setAttribute('data-theme', def.name);
+		const meta = document.querySelector('meta[name="theme-color"]');
+		if (meta) meta.setAttribute('content', def.bg);
+	}
+
+	openThemePicker() {
+		this.previewThemeName = this.themeName;
+		this.themeModalOpen = true;
+	}
+
+	setPreviewTheme(name: string) {
+		this.previewThemeName = name;
+		this.applyDomTheme(name);
+	}
+
+	commitTheme(name: string) {
+		this.themeName = name;
+		this.previewThemeName = null;
+		this.themeModalOpen = false;
+		this.applyDomTheme(name);
+		if (browser) {
+			try {
+				localStorage.setItem('chaldea-theme', name);
+			} catch {
+				// Ignore
+			}
+		}
+		this.pushToast('ok', `Theme set to ${getTheme(name).label}`);
+	}
+
+	cancelThemePicker() {
+		this.previewThemeName = null;
+		this.themeModalOpen = false;
+		this.applyDomTheme(this.themeName);
+	}
+
+	pushToast(kind: ToastItem['kind'], message: string) {
+		const id = this.toastSeq++;
+		this.toasts = [...this.toasts.slice(-3), { id, kind, message }];
+		if (browser) {
+			setTimeout(() => {
+				this.toasts = this.toasts.filter((t) => t.id !== id);
+			}, 4500);
+		}
+	}
+
+	start() {
+		if (!browser || this.started) return;
+		this.started = true;
+		this.initTheme();
+
+		void this.refreshAll();
+		this.connectMetricsStream();
+		this.connectOperationStream();
+
+		this.visibilityHandler = () => {
+			if (document.visibilityState === 'visible') {
+				void this.refreshGroups();
+				if (!this.connected) {
+					this.connectMetricsStream();
+					this.connectOperationStream();
+				}
+			}
+		};
+		document.addEventListener('visibilitychange', this.visibilityHandler);
+	}
+
+	stop() {
+		if (!browser) return;
+		this.started = false;
+		this.metricsEs?.close();
+		this.metricsEs = null;
+		this.opEs?.close();
+		this.opEs = null;
+		this.closeLogsStream();
+		if (this.reconnectTimer) {
+			clearTimeout(this.reconnectTimer);
+			this.reconnectTimer = null;
+		}
+		if (this.visibilityHandler) {
+			document.removeEventListener('visibilitychange', this.visibilityHandler);
+			this.visibilityHandler = null;
+		}
+	}
+
+	async refreshAll() {
+		await Promise.all([this.refreshHealth(), this.refreshGroups(), this.refreshHistory()]);
+	}
+
+	async refreshHealth() {
+		try {
+			const res = await fetch('/api/health');
+			if (res.ok) {
+				this.health = (await res.json()) as HealthResponse;
+			}
+		} catch {
+			// Handled by stream status
+		}
+	}
+
+	async refreshGroups() {
+		try {
+			const res = await fetch('/api/groups');
+			if (res.ok) {
+				const data = (await res.json()) as GroupsResponse;
+				this.groups = data.groups ?? [];
+				if (data.operation !== undefined) this.operation = data.operation;
+				if (data.last_crash !== undefined) this.lastCrash = data.last_crash;
+			}
+		} catch {
+			// Ignore transient network errors
+		}
+	}
+
+	async refreshHistory(windowSec = this.historyWindow) {
+		this.historyWindow = windowSec;
+		try {
+			const res = await fetch(`/api/metrics?window=${windowSec}`);
+			if (!res.ok) return;
+			const data = (await res.json()) as MetricsHistoryResponse;
+			this.sample = {
+				cluster: data.cluster,
+				at: data.at,
+				groups: data.groups ?? {},
+				nodes: data.nodes ?? {},
+				comfy: data.comfy,
+				services: data.services
+			};
+			this.groupSeries.clear();
+			for (const [name, g] of Object.entries(data.groups ?? {})) {
+				if (g.series) this.groupSeries.set(name, g.series);
+			}
+			this.nodeSeries.clear();
+			for (const [name, n] of Object.entries(data.nodes ?? {})) {
+				if (n.series) this.nodeSeries.set(name, n.series);
+			}
+			this.historyVersion++;
+		} catch {
+			// Ignore
+		}
+	}
+
+	private appendSampleToSeries(s: LiveSample) {
+		for (const [name, g] of Object.entries(s.groups ?? {})) {
+			const pt = g.latest;
+			if (!pt) continue;
+			let ser = this.groupSeries.get(name);
+			if (!ser) {
+				ser = {
+					at: [],
+					prefill_tps: [],
+					generation_tps: [],
+					verify_per_second: [],
+					reused_tps: [],
+					acceptance: [],
+					depth: [],
+					active: [],
+					pending: [],
+					kv_free_tokens: [],
+					kv_cached_tokens: [],
+					first_response_median_seconds: []
+				};
+				this.groupSeries.set(name, ser);
+			}
+			if (ser.at.length > 0 && ser.at[ser.at.length - 1] >= pt.at) continue;
+			ser.at.push(pt.at);
+			ser.prefill_tps.push(pt.prefill_tps);
+			ser.generation_tps.push(pt.generation_tps);
+			ser.verify_per_second.push(pt.verify_per_second);
+			ser.reused_tps.push(pt.reused_tps);
+			ser.acceptance.push(pt.acceptance ?? null);
+			ser.depth.push(pt.depth ?? null);
+			ser.active.push(pt.active);
+			ser.pending.push(pt.pending);
+			ser.kv_free_tokens.push(pt.kv_free_tokens);
+			ser.kv_cached_tokens.push(pt.kv_cached_tokens);
+			ser.first_response_median_seconds.push(pt.first_response_median_seconds ?? null);
+			if (ser.at.length > MAX_POINTS) {
+				ser.at.shift();
+				ser.prefill_tps.shift();
+				ser.generation_tps.shift();
+				ser.verify_per_second.shift();
+				ser.reused_tps.shift();
+				ser.acceptance.shift();
+				ser.depth.shift();
+				ser.active.shift();
+				ser.pending.shift();
+				ser.kv_free_tokens.shift();
+				ser.kv_cached_tokens.shift();
+				ser.first_response_median_seconds.shift();
+			}
+		}
+
+		for (const [name, n] of Object.entries(s.nodes ?? {})) {
+			let ser = this.nodeSeries.get(name);
+			if (!ser) {
+				ser = { at: [], memory_free: [], utilization: [], temperature: [] };
+				this.nodeSeries.set(name, ser);
+			}
+			if (ser.at.length > 0 && ser.at[ser.at.length - 1] >= s.at) continue;
+			ser.at.push(s.at);
+			ser.memory_free.push(n.memory_free ?? 0);
+			ser.utilization.push(n.utilization ?? null);
+			ser.temperature.push(n.temperature ?? null);
+			if (ser.at.length > MAX_POINTS) {
+				ser.at.shift();
+				ser.memory_free.shift();
+				ser.utilization.shift();
+				ser.temperature.shift();
+			}
+		}
+
+		this.historyVersion++;
+	}
+
+	private connectMetricsStream() {
+		this.metricsEs?.close();
+		if (this.reconnectTimer) {
+			clearTimeout(this.reconnectTimer);
+			this.reconnectTimer = null;
+		}
+
+		const es = new EventSource('/api/metrics/stream');
+		this.metricsEs = es;
+
+		es.addEventListener('open', () => {
+			this.connected = true;
+			this.reconnecting = false;
+			this.lastError = null;
+		});
+
+		es.addEventListener('sample', (ev) => {
+			try {
+				const parsed = JSON.parse((ev as MessageEvent).data) as LiveSample;
+				this.connected = true;
+				this.reconnecting = false;
+				this.lastError = null;
+				this.sample = parsed;
+				this.appendSampleToSeries(parsed);
+			} catch {
+				// Ignore malformed frame
+			}
+		});
+
+		es.addEventListener('error', () => {
+			this.connected = false;
+			this.reconnecting = true;
+			es.close();
+			if (this.started && !this.reconnectTimer) {
+				this.reconnectTimer = setTimeout(() => {
+					this.reconnectTimer = null;
+					this.connectMetricsStream();
+				}, 2500);
+			}
+		});
+	}
+
+	private connectOperationStream() {
+		this.opEs?.close();
+		const es = new EventSource('/api/operation/stream');
+		this.opEs = es;
+
+		es.addEventListener('state', (ev) => {
+			try {
+				const op = JSON.parse((ev as MessageEvent).data) as Operation;
+				const prev = this.operation?.state;
+				this.operation = op;
+				if (prev === 'running' && op.state !== 'running') {
+					void this.refreshGroups();
+					void this.refreshHistory();
+					if (op.state === 'succeeded') {
+						this.pushToast('ok', `${op.kind} ${op.group ?? ''} completed`.trim());
+					} else if (op.state === 'cancelled') {
+						this.pushToast('warn', `Operation cancelled`);
+					} else if (op.state === 'failed') {
+						this.pushToast('err', op.error || 'Operation failed');
+					}
+				}
+			} catch {
+				// Ignore
+			}
+		});
+
+		es.addEventListener('line', (ev) => {
+			try {
+				const payload = JSON.parse((ev as MessageEvent).data) as { id: number; line: string };
+				if (this.operation && this.operation.id === payload.id) {
+					const existing = this.operation.log ?? [];
+					this.operation = {
+						...this.operation,
+						log: [...existing.slice(-400), payload.line]
+					};
+				}
+			} catch {
+				// Ignore
+			}
+		});
+	}
+
+	openGroupLogs(groupName?: string) {
+		const target = groupName ?? this.activeGroupName;
+		this.logsMode = 'group';
+		this.logsOpen = true;
+		if (target) {
+			this.attachGroupLogs(target);
+		}
+	}
+
+	openServiceLogs(serviceId: string) {
+		this.logsMode = 'service';
+		this.logsServiceId = serviceId;
+		this.logsOpen = true;
+		this.attachServiceLogs(serviceId);
+	}
+
+	openOperationLogs() {
+		this.logsMode = 'operation';
+		this.logsOpen = true;
+	}
+
+	closeLogs() {
+		this.logsOpen = false;
+		this.closeLogsStream();
+	}
+
+	attachGroupLogs(groupName: string) {
+		this.logsGroup = groupName;
+		this.groupLogLines = [];
+		this.closeLogsStream();
+		if (!browser) return;
+
+		const es = new EventSource(`/api/groups/${encodeURIComponent(groupName)}/logs`);
+		this.logEs = es;
+		es.addEventListener('open', () => {
+			this.logsConnected = true;
+		});
+		es.addEventListener('line', (ev) => {
+			const line = (ev as MessageEvent).data as string;
+			this.groupLogLines = [...this.groupLogLines.slice(-500), line];
+		});
+		es.addEventListener('end', () => {
+			this.logsConnected = false;
+			es.close();
+		});
+		es.addEventListener('error', () => {
+			this.logsConnected = false;
+		});
+	}
+
+	attachServiceLogs(serviceId: string) {
+		this.logsServiceId = serviceId;
+		this.groupLogLines = [];
+		this.closeLogsStream();
+		if (!browser) return;
+
+		const es = new EventSource(`/api/services/${encodeURIComponent(serviceId)}/logs`);
+		this.logEs = es;
+		es.addEventListener('open', () => {
+			this.logsConnected = true;
+		});
+		es.addEventListener('line', (ev) => {
+			const line = (ev as MessageEvent).data as string;
+			this.groupLogLines = [...this.groupLogLines.slice(-500), line];
+		});
+		es.addEventListener('end', () => {
+			this.logsConnected = false;
+			es.close();
+		});
+		es.addEventListener('error', () => {
+			this.logsConnected = false;
+		});
+	}
+
+	private closeLogsStream() {
+		this.logEs?.close();
+		this.logEs = null;
+		this.logsConnected = false;
+	}
+
+	// ---- Cluster Control Actions ----
+
+	async startGroup(name: string) {
+		this.actionBusy = true;
+		try {
+			const res = await fetch(`/api/groups/${encodeURIComponent(name)}/start`, {
+				method: 'POST',
+				headers: { 'Content-Type': 'application/json' },
+				body: '{}'
+			});
+			const data = (await res.json().catch(() => ({}))) as {
+				error?: string;
+				holders?: string[];
+				operation?: Operation;
+				warning?: string;
+			};
+			if (res.status === 409 && data.holders && data.holders.length > 0) {
+				// Another model holds these nodes -> prompt to switch
+				const busyHolder = data.holders
+					.map((h) => {
+						const live = this.sample?.groups[h]?.latest;
+						const saved = this.groups.find((g) => g.name === h);
+						const active = live?.active ?? saved?.active ?? 0;
+						const pending = live?.pending ?? saved?.pending ?? 0;
+						return active > 0 || pending > 0 ? { group: h, active, pending } : null;
+					})
+					.find(Boolean);
+				this.confirmModal = {
+					kind: 'switch',
+					targetGroup: name,
+					holders: data.holders,
+					busy: busyHolder ?? null
+				};
+				return;
+			}
+			if (!res.ok) {
+				this.pushToast('err', data.error || `Start failed (${res.status})`);
+				return;
+			}
+			if (data.operation) this.operation = data.operation;
+			if (data.warning) this.pushToast('warn', data.warning);
+			else this.pushToast('ok', `Starting ${name}…`);
+			this.openOperationLogs();
+		} finally {
+			this.actionBusy = false;
+		}
+	}
+
+	async switchGroup(target: string, opts: { drain?: boolean; force?: boolean } = {}) {
+		this.actionBusy = true;
+		try {
+			const res = await fetch('/api/switch', {
+				method: 'POST',
+				headers: { 'Content-Type': 'application/json' },
+				body: JSON.stringify({
+					to: target,
+					drain: Boolean(opts.drain),
+					force: Boolean(opts.force),
+					drain_timeout_seconds: 120
+				})
+			});
+			const data = (await res.json().catch(() => ({}))) as {
+				error?: string;
+				busy?: { group: string; active: number; pending: number };
+				operation?: Operation;
+			};
+			if (res.status === 409 && data.busy) {
+				this.confirmModal = {
+					kind: 'switch',
+					targetGroup: target,
+					holders: [data.busy.group],
+					busy: data.busy
+				};
+				return;
+			}
+			if (!res.ok) {
+				this.pushToast('err', data.error || `Switch failed (${res.status})`);
+				return;
+			}
+			this.confirmModal = null;
+			if (data.operation) this.operation = data.operation;
+			this.pushToast('ok', `Switching to ${target}…`);
+			this.openOperationLogs();
+		} finally {
+			this.actionBusy = false;
+		}
+	}
+
+	async stopGroup(name: string, opts: { drain?: boolean; force?: boolean } = {}) {
+		this.actionBusy = true;
+		try {
+			const res = await fetch(`/api/groups/${encodeURIComponent(name)}/stop`, {
+				method: 'POST',
+				headers: { 'Content-Type': 'application/json' },
+				body: JSON.stringify({
+					drain: Boolean(opts.drain),
+					force: Boolean(opts.force),
+					drain_timeout_seconds: 120
+				})
+			});
+			const data = (await res.json().catch(() => ({}))) as {
+				error?: string;
+				busy?: { group: string; active: number; pending: number };
+				operation?: Operation;
+			};
+			if (res.status === 409 && data.busy) {
+				this.confirmModal = {
+					kind: 'busy-stop',
+					targetGroup: name,
+					active: data.busy.active,
+					pending: data.busy.pending
+				};
+				return;
+			}
+			if (!res.ok) {
+				this.pushToast('err', data.error || `Stop failed (${res.status})`);
+				return;
+			}
+			this.confirmModal = null;
+			if (data.operation) this.operation = data.operation;
+			this.pushToast('ok', `Stopping ${name}…`);
+		} finally {
+			this.actionBusy = false;
+		}
+	}
+
+	async cancelOperation() {
+		const res = await fetch('/api/operation/cancel', { method: 'POST' });
+		const data = (await res.json().catch(() => ({}))) as { error?: string; operation?: Operation };
+		if (!res.ok) {
+			this.pushToast('err', data.error || `Cancel failed (${res.status})`);
+			return;
+		}
+		if (data.operation) this.operation = data.operation;
+		this.pushToast('warn', 'Cancellation requested');
+	}
+
+	async purgeCaches() {
+		const res = await fetch('/api/cluster/purge', { method: 'POST' });
+		const data = (await res.json().catch(() => ({}))) as { error?: string; operation?: Operation };
+		if (!res.ok) {
+			this.pushToast('err', data.error || `Purge failed (${res.status})`);
+			return;
+		}
+		if (data.operation) this.operation = data.operation;
+		this.pushToast('ok', 'Dropping OS page caches across cluster…');
+	}
+}
+
+export const cluster = new ClusterStore();

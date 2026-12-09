@@ -1,0 +1,221 @@
+<script lang="ts">
+	import { Flame, RefreshCw, Trash2 } from '@lucide/svelte';
+	import { page } from '$app/state';
+	import FlareHeroCard from '$lib/components/FlareHeroCard.svelte';
+	import NodeCard from '$lib/components/NodeCard.svelte';
+	import UPlotChart from '$lib/components/UPlotChart.svelte';
+	import { cluster } from '$lib/stores/cluster.svelte';
+
+	let nodeChartMetric = $state<'utilization' | 'temperature'>('utilization');
+	let demoBusy = $state(false);
+
+	const windows = [
+		{ label: '5m', sec: 300 },
+		{ label: '15m', sec: 900 },
+		{ label: '1h', sec: 3600 }
+	];
+
+	let theme = $derived(cluster.activeTheme);
+	let nodes = $derived(cluster.sortedNodes);
+	let services = $derived(cluster.sample?.services ?? []);
+
+	// Recompute uPlot arrays whenever historyVersion bumps
+	let activeGroupSeries = $derived.by(() => {
+		const _v = cluster.historyVersion;
+		const name = cluster.activeGroupName;
+		if (!name || _v < 0) return null;
+		return cluster.groupSeries.get(name) ?? null;
+	});
+
+	let nodeChartData = $derived.by(() => {
+		const _v = cluster.historyVersion;
+		const entries = cluster.sortedNodes;
+		if (entries.length === 0 || _v < 0) {
+			return { timestamps: [] as number[], cols: [] as (number | null)[][], names: [] as string[] };
+		}
+		const first = cluster.nodeSeries.get(entries[0][0]);
+		const timestamps = first?.at ?? [];
+		const cols = entries.map(([n]) => {
+			const s = cluster.nodeSeries.get(n);
+			if (!s) return timestamps.map(() => null);
+			return nodeChartMetric === 'utilization' ? s.utilization : s.temperature;
+		});
+		return { timestamps, cols, names: entries.map(([n]) => n) };
+	});
+
+	let nodePalette = $derived([theme.accent, theme.cyan, theme.ok, theme.violet, theme.coral, theme.blue]);
+
+	async function toggleMockBusy() {
+		demoBusy = !demoBusy;
+		await fetch('/api/mock/busy', {
+			method: 'POST',
+			headers: { 'Content-Type': 'application/json' },
+			body: JSON.stringify({ count: demoBusy ? 2 : 0 })
+		});
+		cluster.pushToast(
+			demoBusy ? 'warn' : 'ok',
+			demoBusy
+				? 'Simulated 2 active requests — try Stop or Switch to test Drain/Force!'
+				: 'Cleared simulated active requests'
+		);
+	}
+</script>
+
+<div class="mx-auto max-w-7xl space-y-4 sm:space-y-5">
+	<!-- Action Bar -->
+	<div class="flex flex-wrap items-center justify-between gap-2">
+		<div>
+			<h1 class="text-lg font-bold tracking-tight sm:text-xl" style="color: var(--c-text)">
+				Cluster Overview
+			</h1>
+			<p class="text-xs" style="color: var(--c-muted)">
+				{nodes.length} node{nodes.length === 1 ? '' : 's'} ·
+				{cluster.groups.filter((g) => g.state === 'running').length} running /
+				{cluster.groups.length} saved group{cluster.groups.length === 1 ? '' : 's'}
+			</p>
+		</div>
+
+		<div class="flex flex-wrap items-center gap-2">
+			{#if page.data.mockMode}
+				<button
+					type="button"
+					class="inline-flex min-h-9 items-center gap-1.5 rounded-xl border px-3 text-xs font-medium transition hover:bg-white/5"
+					style="
+						border-color: {demoBusy ? 'var(--c-crimson)' : 'var(--c-border)'};
+						color: {demoBusy ? 'var(--c-crimson)' : 'var(--c-subtext)'};
+					"
+					onclick={toggleMockBusy}
+				>
+					<Flame class="h-3.5 w-3.5" />
+					{demoBusy ? 'Busy Traffic: ON' : 'Simulate Busy'}
+				</button>
+			{/if}
+
+			<button
+				type="button"
+				class="inline-flex min-h-9 items-center gap-1.5 rounded-xl border px-3 text-xs font-medium transition hover:bg-white/5"
+				style="border-color: var(--c-border); color: var(--c-subtext)"
+				onclick={() => cluster.purgeCaches()}
+			>
+				<Trash2 class="h-3.5 w-3.5" style="color: var(--c-amber)" />
+				Purge Cache
+			</button>
+
+			<button
+				type="button"
+				class="inline-flex min-h-9 items-center gap-1.5 rounded-xl border px-3 text-xs font-medium transition hover:bg-white/5"
+				style="border-color: var(--c-border); color: var(--c-subtext)"
+				onclick={() => cluster.refreshAll()}
+				aria-label="Refresh cluster state"
+			>
+				<RefreshCw class="h-3.5 w-3.5" />
+				<span class="hidden sm:inline">Refresh</span>
+			</button>
+		</div>
+	</div>
+
+	<!-- 4-Spark 2x2 Grid -->
+	{#if nodes.length > 0}
+		<div class="grid grid-cols-1 gap-3 xl:grid-cols-2">
+			{#each nodes as [name, node] (name)}
+				<NodeCard
+					{name}
+					{node}
+					services={services.filter((s) => s.node === name)}
+				/>
+			{/each}
+		</div>
+	{:else}
+		<div class="cockpit-card p-6 text-center text-sm" style="color: var(--c-muted)">
+			Waiting for live telemetry from Uplink…
+		</div>
+	{/if}
+
+	<!-- Flare Engine Hero Panel -->
+	<FlareHeroCard />
+
+	<!-- History Charts Section -->
+	<div class="space-y-3">
+		<div class="flex flex-wrap items-center justify-between gap-2">
+			<h2 class="text-xs font-bold tracking-wider uppercase" style="color: var(--c-subtext)">
+				Telemetry History (uPlot)
+			</h2>
+
+			<div class="flex flex-wrap items-center gap-2">
+				<div class="flex items-center gap-1 rounded-xl p-1 text-xs" style="background: var(--c-surface)">
+					<button
+						type="button"
+						class="rounded-lg px-2.5 py-1 font-medium transition"
+						style="
+							background: {nodeChartMetric === 'utilization' ? 'var(--c-surface-alt)' : 'transparent'};
+							color: {nodeChartMetric === 'utilization' ? 'var(--c-accent)' : 'var(--c-muted)'};
+						"
+						onclick={() => (nodeChartMetric = 'utilization')}
+					>
+						GPU %
+					</button>
+					<button
+						type="button"
+						class="rounded-lg px-2.5 py-1 font-medium transition"
+						style="
+							background: {nodeChartMetric === 'temperature' ? 'var(--c-surface-alt)' : 'transparent'};
+							color: {nodeChartMetric === 'temperature' ? 'var(--c-accent)' : 'var(--c-muted)'};
+						"
+						onclick={() => (nodeChartMetric = 'temperature')}
+					>
+						Temp °C
+					</button>
+				</div>
+
+				<div class="flex items-center gap-1 rounded-xl p-1 text-xs" style="background: var(--c-surface)">
+					{#each windows as w (w.sec)}
+						<button
+							type="button"
+							class="rounded-lg px-2.5 py-1 font-mono font-medium transition"
+							style="
+								background: {cluster.historyWindow === w.sec ? 'var(--c-surface-alt)' : 'transparent'};
+								color: {cluster.historyWindow === w.sec ? 'var(--c-accent)' : 'var(--c-muted)'};
+							"
+							onclick={() => cluster.refreshHistory(w.sec)}
+						>
+							{w.label}
+						</button>
+					{/each}
+				</div>
+			</div>
+		</div>
+
+		<div class="grid grid-cols-1 gap-3 lg:grid-cols-2">
+			<UPlotChart
+				title="Inference Throughput"
+				subtitle={cluster.activeGroupName ?? 'no active group'}
+				timestamps={activeGroupSeries?.at ?? []}
+				seriesData={[
+					activeGroupSeries?.generation_tps ?? [],
+					activeGroupSeries?.prefill_tps ?? [],
+					activeGroupSeries?.reused_tps ?? []
+				]}
+				specs={[
+					{ label: 'Gen', color: theme.accent, fill: `${theme.accent}22`, unit: ' tok/s', width: 2 },
+					{ label: 'Prefill', color: theme.cyan, unit: ' tok/s', width: 1.75 },
+					{ label: 'Reuse', color: theme.ok, unit: ' tok/s', width: 1.5 }
+				]}
+			/>
+
+			<UPlotChart
+				title={nodeChartMetric === 'utilization' ? 'Node GPU Utilization' : 'Node GPU Temperature'}
+				subtitle={`${nodes.length} Sparks`}
+				timestamps={nodeChartData.timestamps}
+				seriesData={nodeChartData.cols}
+				specs={nodeChartData.names.map((n, idx) => ({
+					label: n,
+					color: nodePalette[idx % nodePalette.length],
+					unit: nodeChartMetric === 'utilization' ? '%' : '°C',
+					width: 1.75
+				}))}
+				yMin={nodeChartMetric === 'utilization' ? 0 : 25}
+				yMax={nodeChartMetric === 'utilization' ? 100 : 95}
+			/>
+		</div>
+	</div>
+</div>

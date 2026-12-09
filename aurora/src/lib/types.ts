@@ -1,0 +1,789 @@
+export interface RdmaLink {
+	device: string;
+	port: number;
+	state: string;
+	rate_gbps?: number | null;
+	rate_raw?: string | null;
+}
+
+export interface HostSample {
+	cpu_pct: number;
+	mem_used_bytes: number;
+	mem_total_bytes: number;
+	cpu_temp_c?: number | null;
+	host_power_w?: number | null;
+	net_rx_bps?: number | null;
+	net_tx_bps?: number | null;
+	rdma_rx_bps?: number | null;
+	rdma_tx_bps?: number | null;
+	disk_read_bps?: number | null;
+	disk_write_bps?: number | null;
+	rdma_links?: RdmaLink[];
+}
+
+export interface GpuProc {
+	pid: number;
+	name: string;
+	mem_bytes?: number | null;
+	used_bytes?: number | null;
+}
+
+export interface GpuReading {
+	index: number;
+	name: string;
+	revision?: string;
+	integrated?: boolean | null;
+	memory_total: number;
+	memory_free: number;
+	utilization?: number | null;
+	temperature?: number | null;
+	sm_clock_mhz?: number | null;
+	sm_max_mhz?: number | null;
+	mem_clk_mhz?: number | null;
+	mem_max_mhz?: number | null;
+	power_w?: number | null;
+	power_limit_w?: number | null;
+	pstate?: string | null;
+	fan_pct?: number | null;
+	throttle?: string[];
+	group?: string | null;
+	procs?: GpuProc[];
+}
+
+export interface NodeSeries {
+	at: number[];
+	memory_free: number[];
+	utilization: (number | null)[];
+	temperature: (number | null)[];
+}
+
+export interface NodeLive {
+	reachable: boolean;
+	error?: string | null;
+	memory_kind: 'unified' | 'device' | string;
+	memory_total?: number | null;
+	memory_free?: number | null;
+	utilization?: number | null;
+	temperature?: number | null;
+	disk_free?: number | null;
+	host?: HostSample | null;
+	gpus: GpuReading[];
+	series?: NodeSeries;
+}
+
+export interface MtpDepthStat {
+	depth: number;
+	rate: number;
+	live: boolean;
+}
+
+export interface EngramDetail {
+	storage: string;
+	resident_scales: boolean;
+	gathers_total: number;
+	gathers_per_sec: number;
+	avg_gather_ms?: number | null;
+	row_cache_resident_rows: number;
+	row_cache_capacity_rows: number;
+	row_cache_bytes: number;
+	resident_scale_bytes: number;
+	row_cache_hit_rate?: number | null;
+	row_cache_live_hit_rate?: number | null;
+	disk_read_iops: number;
+	disk_read_bps: number;
+}
+
+export interface KvCodecDetail {
+	placement: string;
+	original_bytes: number;
+	stored_bytes: number;
+	compression_ratio?: number | null;
+}
+
+export interface FlareDetail {
+	url: string;
+	model: {
+		id: string;
+		max_model_len?: number | null;
+		max_concurrency?: number | null;
+		prefill_chunk_size?: number | null;
+	};
+	max_concurrency?: number | null;
+	cancelled: number;
+	tps_1m: number;
+	step_ms?: number | null;
+	cache_hit_rate?: number | null;
+	checkpoints: number;
+	host_cache_mem_bytes: number;
+	host_cache_disk_bytes: number;
+	mtp_depths?: MtpDepthStat[];
+	engram?: EngramDetail | null;
+	kv_codec?: KvCodecDetail | null;
+}
+
+export interface GroupPoint {
+	at: number;
+	prefill_tps: number;
+	generation_tps: number;
+	verify_per_second: number;
+	reused_tps: number;
+	acceptance?: number | null;
+	depth?: number | null;
+	active: number;
+	pending: number;
+	completed: number;
+	failed: number;
+	kv_total_tokens: number;
+	kv_free_tokens: number;
+	kv_cached_tokens: number;
+	first_response_median_seconds?: number | null;
+}
+
+export interface Peak {
+	value: number;
+	at: number;
+}
+
+export interface GroupSeries {
+	at: number[];
+	prefill_tps: number[];
+	generation_tps: number[];
+	verify_per_second: number[];
+	reused_tps: number[];
+	acceptance: (number | null)[];
+	depth: (number | null)[];
+	active: number[];
+	pending: number[];
+	kv_free_tokens: number[];
+	kv_cached_tokens: number[];
+	first_response_median_seconds: (number | null)[];
+}
+
+export interface GroupMetricsLive {
+	launch: string;
+	model?: string | null;
+	running: boolean;
+	serving: boolean;
+	uptime_seconds: number;
+	ranks: { rank: number; node: string }[];
+	latest?: GroupPoint | null;
+	peaks?: {
+		prefill_tps?: Peak | null;
+		generation_tps?: Peak | null;
+	};
+	detail?: FlareDetail | null;
+	series?: GroupSeries;
+}
+
+export interface ComfyState {
+	state: string;
+	busy: boolean;
+	running: number;
+	pending: number;
+	pid?: number | null;
+	url?: string | null;
+	last_error?: string | null;
+}
+
+export interface ServiceStatus {
+	id: string;
+	name: string;
+	kind: string;
+	category?: string | null;
+	driver: string;
+	node?: string | null;
+	url?: string | null;
+	source?: string | null;
+	state: string;
+	busy?: boolean;
+	running?: number;
+	pending?: number;
+	latency_ms?: number | null;
+	http_status?: number | null;
+	models?: string[];
+	last_error?: string | null;
+}
+
+export interface LiveSample {
+	cluster: string;
+	at: number;
+	groups: Record<string, GroupMetricsLive>;
+	nodes: Record<string, NodeLive>;
+	comfy?: ComfyState | null;
+	services?: ServiceStatus[];
+}
+
+export interface MetricsHistoryResponse extends LiveSample {
+	window_seconds: number;
+}
+
+export interface SavedGroupLaunch {
+	id: string;
+	running: boolean;
+	serving: boolean;
+	exit?: number | null;
+	ranks?: { rank: number; node: string }[];
+}
+
+export interface SavedGroup {
+	name: string;
+	state: 'running' | 'stopped' | string;
+	model?: string | null;
+	core?: string | null;
+	url?: string | null;
+	nodes: string[];
+	command?: string | null;
+	active?: number;
+	pending?: number;
+	launch?: SavedGroupLaunch | null;
+}
+
+export interface Operation {
+	id: number;
+	kind: string;
+	group?: string | null;
+	state: 'running' | 'succeeded' | 'failed' | 'cancelled' | string;
+	phase?: string | null;
+	launch?: string | null;
+	warning?: string | null;
+	error?: string | null;
+	started_at?: number;
+	finished_at?: number | null;
+	log?: string[];
+}
+
+export interface GroupCrash {
+	group: string;
+	launch: string;
+	model?: string | null;
+	exit?: number | null;
+	likely_oom: boolean;
+	reason: string;
+	at: number;
+}
+
+export interface GroupsResponse {
+	cluster?: string;
+	groups: SavedGroup[];
+	operation?: Operation | null;
+	last_crash?: GroupCrash | null;
+}
+
+export interface HealthResponse {
+	status: string;
+	version: string;
+	tls: boolean;
+	flare: {
+		program: string;
+		version: string;
+		orbit_backend: string;
+		orbit_wire_available: boolean;
+	};
+	metrics_stream: {
+		alive: boolean;
+		last_sample_at?: number | null;
+		samples: number;
+		restarts: number;
+		last_error?: string | null;
+	};
+}
+
+export interface PingResult {
+	ok: boolean;
+	group: string;
+	url?: string | null;
+	model?: string | null;
+	status?: number | null;
+	latency_ms?: number | null;
+	reply?: string | null;
+	error?: string | null;
+}
+
+export interface ServicesResponse {
+	services: ServiceStatus[];
+}
+
+export interface CreateServiceRequest {
+	id: string;
+	name: string;
+	kind: 'http' | 'comfy';
+	category?: string;
+	driver: 'monitor' | 'docker' | 'systemd';
+	node?: string;
+	url: string;
+	health_path?: string;
+	container?: string;
+	unit?: string;
+	warn_on_flare_overlap?: boolean;
+}
+
+export interface SuiteDescriptor {
+	id: string;
+	category: string;
+	description: string;
+	aliases: string[];
+}
+
+export interface BenchmarkCatalog {
+	profiles: string[];
+	thinking_modes: string[];
+	agg_modes: string[];
+	suites: SuiteDescriptor[];
+}
+
+export interface ParsedSmoke {
+	ok: boolean;
+	passed: number;
+	total: number;
+}
+
+export interface ParsedPrefill {
+	points_ok: number;
+	points_total: number;
+	peak_prefill_tok_s?: number | null;
+	max_context_tokens?: number | null;
+	prefix_cache_speedup_x?: number | null;
+}
+
+export interface ParsedDecode {
+	cells_count: number;
+	c1_tok_s?: number | null;
+	peak_agg_tok_s?: number | null;
+	peak_concurrency?: number | null;
+	peak_1s_tok_s?: number | null;
+	mtp_acceptance_rate?: number | null;
+	tokens_per_verify_step?: number | null;
+}
+
+export interface ParsedMixed {
+	concurrency: number;
+	requests_ok: number;
+	requests_failed: number;
+	aggregate_tok_s: number;
+	peak_1s_agg_tok_s?: number | null;
+	needle_checks_passed: number;
+	needle_checks_total: number;
+	hygiene_issues: number;
+	wall_s: number;
+}
+
+export interface ParsedTetris {
+	ok: boolean;
+	error?: string | null;
+	wall_s: number;
+	completion_tokens: number;
+	decode_tok_s?: number | null;
+	has_html_doc: boolean;
+	has_canvas_or_svg: boolean;
+	has_web_audio: boolean;
+	has_game_loop: boolean;
+	hygiene_clean: boolean;
+}
+
+export interface ParsedEvalProfile {
+	profile_id: string;
+	label: string;
+	requested_runs: number;
+	completed_runs: number;
+	correct_count: number;
+	pass_rate_pct: number;
+	aggregate_tok_s: number;
+	median_decode_tok_s?: number | null;
+	wall_s: number;
+	expected_summary: string;
+}
+
+export interface ParsedToolEval {
+	ok: boolean;
+	status: string;
+	error?: string | null;
+	final_score?: number | null;
+	rating?: string | null;
+	scenarios_total: number;
+	pass_count: number;
+	partial_count: number;
+	fail_count: number;
+	pass_rate_pct?: number | null;
+	wall_s: number;
+}
+
+export interface ParsedSpeedBenchCategory {
+	category: string;
+	prompts_total: number;
+	prompts_ok: number;
+	prompts_failed: number;
+	turns_completed: number;
+	wall_s: number;
+	aggregate_tok_s: number;
+	median_decode_tok_s?: number | null;
+	median_ttft_ms?: number | null;
+	mean_acceptance_len?: number | null;
+	mtp_acceptance_rate?: number | null;
+}
+
+export interface ParsedSpeedBenchThroughputCell {
+	isl_label: string;
+	entropy_tier: string;
+	concurrency: number;
+	prompts_ok: number;
+	prompts_total: number;
+	aggregate_tok_s: number;
+	sustained_agg_tok_s: number;
+	mean_acceptance_len?: number | null;
+	effective_weight_bandwidth_gb_s?: number | null;
+}
+
+export interface ParsedSpeedBench {
+	ok: boolean;
+	error?: string | null;
+	dataset_source: string;
+	learned_drafter: boolean;
+	max_tokens_per_turn: number;
+	wall_s: number;
+	macro_acceptance_len?: number | null;
+	macro_mtp_acceptance_rate?: number | null;
+	macro_decode_tok_s?: number | null;
+	peak_throughput_agg_tok_s?: number | null;
+	peak_effective_bw_gb_s?: number | null;
+	qualitative?: ParsedSpeedBenchCategory[];
+	throughput?: ParsedSpeedBenchThroughputCell[];
+}
+
+export interface ParsedBenchmarkResults {
+	astrolabe_version?: string | null;
+	model_id?: string | null;
+	cancelled_early?: boolean;
+	smoke?: ParsedSmoke | null;
+	prefill?: ParsedPrefill | null;
+	decode?: ParsedDecode | null;
+	mixed?: ParsedMixed | null;
+	tetris?: ParsedTetris | null;
+	evals?: ParsedEvalProfile[];
+	tool_eval?: ParsedToolEval | null;
+	speed_bench?: ParsedSpeedBench | null;
+	headline: string[];
+}
+
+export interface BenchmarkRun {
+	id: number;
+	state: 'running' | 'succeeded' | 'failed' | 'cancelled' | string;
+	group: string;
+	launch?: string;
+	model?: string | null;
+	url?: string;
+	profile: string;
+	suites: string[];
+	thinking?: string | null;
+	requested_by?: string;
+	started_at: number;
+	finished_at?: number | null;
+	error?: string | null;
+	log?: string[];
+	parsed?: ParsedBenchmarkResults | null;
+	discord_card?: string | null;
+}
+
+export interface BenchmarkResponse {
+	available: boolean;
+	version?: string | null;
+	program?: string;
+	catalog: BenchmarkCatalog;
+	current: BenchmarkRun | null;
+	history: BenchmarkRun[];
+}
+
+export interface PlacementOption {
+	nodes: string[];
+	roce_flag?: string | null;
+	transport: string;
+	port_suggestion: number;
+}
+
+export interface PlacementsResponse {
+	topology: {
+		kind: string;
+		nodes: string[];
+		shared_models_mount?: string | null;
+	};
+	tp: number;
+	free_nodes: string[];
+	busy_nodes: string[];
+	unreachable_nodes: string[];
+	rdma_degraded_nodes: string[];
+	used_ports: number[];
+	placements: PlacementOption[];
+}
+
+export interface OrbitRunSpec {
+	core: string;
+	nodes: string[];
+	name?: string | null;
+	persistent: boolean;
+	dry_run: boolean;
+	read_in_place: boolean;
+	roce_topology?: string | null;
+	roce_proxy?: boolean | null;
+	host?: string | null;
+	port?: number | null;
+	served_model_name?: string | null;
+	embedding_table_storage?: string | null;
+	embedding_table_cache_size?: string | null;
+	embedding_table_workers?: number | null;
+	embedding_table_resident_scales?: boolean | null;
+	mtp_draft_tokens?: number | null;
+	mtp_adaptive_verification?: boolean | null;
+	mtp_adaptive_verification_alpha?: number | null;
+	lossless_kv_compression?: string | null;
+	memory_limit?: string | null;
+	publisher_keys?: string | null;
+	approve_publisher?: string | null;
+	approve_key_fingerprint?: string | null;
+	extra_args?: string[];
+}
+
+export interface CoreTrustInfo {
+	core: string;
+	has_publisher_json: boolean;
+	publisher_keys_path?: string | null;
+	publisher?: string | null;
+	namespace?: string | null;
+	fingerprint?: string | null;
+	official_source?: string | null;
+	license?: string | null;
+	trusted: boolean;
+	needs_approval: boolean;
+}
+
+export interface StorageInventoryItem {
+	dir_name: string;
+	path: string;
+	bytes?: number | null;
+	kind: string;
+	repository?: string | null;
+	revision?: string | null;
+	promotable_core_path?: string | null;
+}
+
+export interface StorageInventoryResponse {
+	cold_storage?: {
+		path: string;
+		is_network_fs?: boolean | null;
+		items: StorageInventoryItem[];
+	};
+	local_cores_dir?: {
+		path: string;
+		items: StorageInventoryItem[];
+	};
+	by_core?: {
+		name: string;
+		display_name: string;
+		nodes: string[];
+		saved_groups: string[];
+	}[];
+}
+
+export interface BuiltOrbitRun {
+	args: string[];
+	command: string;
+	persistent: boolean;
+	dry_run: boolean;
+	nodes: string[];
+	roce_flag?: string | null;
+	transport: string;
+	warnings: string[];
+}
+
+export interface RecipeCatalogItem {
+	recipe: string;
+	alias: string;
+	served_model_name: string;
+	repository: string;
+	revision: string;
+	architecture?: string | null;
+	context?: number | null;
+	stored_bytes?: number | null;
+	tp_sizes: number[];
+	has_engram: boolean;
+	source_kind: 'main' | 'fork_new' | 'fork_override' | string;
+	source_name: string;
+	dir_name: string;
+	hf_command: string;
+	local_status: string;
+}
+
+export interface RecipeCatalogResponse {
+	models_dir: string;
+	disk_total_bytes?: number | null;
+	disk_free_bytes?: number | null;
+	is_network_fs?: boolean | null;
+	fetched_at: number;
+	recipes: RecipeCatalogItem[];
+}
+
+export interface CoreBranchVariant {
+	revision: string;
+	platform: string;
+	tp_size?: number | null;
+	matches_cluster: boolean;
+	compat_note?: string | null;
+	total_bytes?: number | null;
+	file_count?: number | null;
+	has_engram?: boolean | null;
+	dir_name: string;
+	flare_command: string;
+	hf_command: string;
+	local_status: string;
+	cached_on_nodes?: string[];
+}
+
+export interface CoreRepoEntry {
+	repository: string;
+	source_name: string;
+	base_model?: string | null;
+	license?: string | null;
+	likes: number;
+	gated: boolean;
+	platforms: string[];
+	variants: CoreBranchVariant[];
+}
+
+export interface CoreCatalogResponse {
+	cluster_platform?: string | null;
+	cluster_gpus: number;
+	cores_dir: string;
+	flare_core_cache: string;
+	disk_total_bytes?: number | null;
+	disk_free_bytes?: number | null;
+	is_network_fs?: boolean | null;
+	fetched_at: number;
+	repos: CoreRepoEntry[];
+}
+
+export interface CoreInspectResponse {
+	cluster_platform?: string | null;
+	cluster_gpus: number;
+	cores_dir: string;
+	disk_free_bytes?: number | null;
+	repo: CoreRepoEntry;
+	report: {
+		requires_confirmation: boolean;
+		recommended_revision?: string | null;
+		fits_disk?: boolean | null;
+		storage_warning?: string | null;
+		suggested_tp?: number | null;
+		suggested_nodes?: string[];
+		suggested_roce_flag?: string | null;
+		suggested_port?: number | null;
+		free_nodes?: string[];
+		valid_placements?: PlacementOption[];
+		recommended_flags?: Record<string, unknown> | null;
+		publisher_profile?: {
+			name?: string | null;
+			namespace?: string | null;
+			fingerprint?: string | null;
+			official_source?: string | null;
+			license?: string | null;
+			branch?: string | null;
+		} | null;
+		publisher_warning?: string | null;
+	};
+}
+
+export interface DownloadJob {
+	id: number;
+	state: 'running' | 'succeeded' | 'failed' | 'cancelled' | string;
+	mode: string;
+	target: string;
+	repository: string;
+	revision: string;
+	dir_name: string;
+	target_dir: string;
+	target_nodes?: string[];
+	roce_flag?: string | null;
+	started_at?: number;
+	finished_at?: number | null;
+	error?: string | null;
+	log?: string[];
+}
+
+export interface DownloadsResponse {
+	models_dir: string;
+	current: DownloadJob | null;
+	history: DownloadJob[];
+}
+
+export interface NodeMaintState {
+	name: string;
+	role: 'peer' | 'controller' | string;
+	order: number;
+	status: 'pending' | 'upgrading' | 'upgraded' | 'rebooting' | 'rebooted' | 'failed' | 'skipped' | string;
+	exit_code?: number | null;
+	needs_reboot: boolean;
+	error?: string | null;
+	log: string[];
+}
+
+export interface MaintenanceJob {
+	id: number;
+	state:
+		| 'upgrading_peers'
+		| 'upgrading_controller'
+		| 'awaiting_reboot'
+		| 'rebooting_peers'
+		| 'rebooting_controller'
+		| 'succeeded'
+		| 'completed_no_reboot'
+		| 'failed'
+		| 'cancelled'
+		| string;
+	requested_by: string;
+	started_at: number;
+	finished_at?: number | null;
+	any_needs_reboot: boolean;
+	any_failed: boolean;
+	error?: string | null;
+	order: string[];
+	nodes: Record<string, NodeMaintState>;
+}
+
+export interface DoctorCheck {
+	name: string;
+	status: 'pass' | 'warn' | 'fail' | 'info' | string;
+	detail: string;
+	hint?: string | null;
+}
+
+export interface DoctorReport {
+	ok: boolean;
+	host: string;
+	config_dir: string;
+	state_dir: string;
+	checks: DoctorCheck[];
+}
+
+export interface ToolStatus {
+	name: string;
+	description: string;
+	program: string;
+	installed: boolean;
+	resolved_path?: string | null;
+	version?: string | null;
+	check: string;
+	latest?: string | null;
+	upstream_url?: string | null;
+	update_available?: boolean | null;
+	update_error?: string | null;
+}
+
+export interface AuditEntry {
+	at: number;
+	category?: string;
+	event?: string;
+	kind?: string;
+	group?: string;
+	key?: string;
+	state?: string;
+	[k: string]: unknown;
+}
+
+

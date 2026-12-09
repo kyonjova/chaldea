@@ -1,2 +1,8 @@
 target/
 __pycache__/
+node_modules/
+aurora/.svelte-kit/
+aurora/build/
+aurora/.data/
+.env
+.env.local
