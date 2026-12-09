@@ -1,36 +1,25 @@
 //! Best-effort `ntfy` notifications for start failures and unexpected serving-group exits.
 //!
-//! Sends plain HTTP directly over Tokio TCP (zero extra crate dependencies) and delegates
-//! `https://` topics to `curl` so TLS works out of the box without bundling a TLS stack.
+//! Uses Uplink's shared non-redirecting `reqwest` client (`crate::http::no_redirect_client`)
+//! for both `http://` and `https://` topics so Bearer tokens stay strictly in memory and never
+//! touch disk.
 
-use std::process::Stdio;
 use std::time::Duration;
 
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::TcpStream;
-use tokio::process::Command;
+use reqwest::header::{AUTHORIZATION, CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue};
 
 use crate::config::NotifyConfig;
-use crate::prom::parse_http_url;
+use crate::http::{ensure_http_url, format_reqwest_error, no_redirect_client, read_bounded_bytes};
 
 const SEND_TIMEOUT: Duration = Duration::from_secs(10);
+const MAX_ERROR_BYTES: usize = 4 * 1024;
 
 fn sanitize_header(s: &str) -> String {
     s.chars().filter(|&c| c != '\r' && c != '\n').collect()
 }
 
-fn split_http_url(url: &str) -> Option<(String, u16, String)> {
-    let rest = url.trim().strip_prefix("http://")?;
-    let (authority, path) = match rest.split_once('/') {
-        Some((a, p)) => (a, format!("/{p}")),
-        None => (rest, "/".to_owned()),
-    };
-    let (host, port) = parse_http_url(&format!("http://{authority}"))?;
-    Some((host, port, path))
-}
-
-/// Send one `ntfy` notification when `[notify].ntfy_url` is configured. Errors are logged to
-/// standard error and never fail the caller.
+/// Send one `ntfy` notification when `[notify].ntfy_url` is configured. Errors are logged via
+/// `tracing` and never fail the caller.
 pub async fn send(
     config: &NotifyConfig,
     title: &str,
@@ -38,7 +27,7 @@ pub async fn send(
     tags: &str,
     body: &str,
 ) -> Result<(), String> {
-    let Some(url) = config
+    let Some(raw_url) = config
         .ntfy_url
         .as_deref()
         .map(str::trim)
@@ -50,70 +39,75 @@ pub async fn send(
     let priority = sanitize_header(priority);
     let tags = sanitize_header(tags);
 
-    let result = if url.starts_with("http://") {
-        send_http(url, config.token.as_deref(), &title, &priority, &tags, body).await
-    } else if url.starts_with("https://") {
-        send_curl(url, config.token.as_deref(), &title, &priority, &tags, body).await
-    } else {
-        Err(format!(
-            "unsupported ntfy_url scheme: {}",
-            crate::gateway::redact_secret_url(url)
-        ))
-    };
+    let result = send_request(
+        raw_url,
+        config.token.as_deref(),
+        &title,
+        &priority,
+        &tags,
+        body,
+    )
+    .await;
     if let Err(err) = &result {
         tracing::warn!(error = %err, "notification delivery failed");
     }
     result
 }
 
-async fn send_http(
-    url: &str,
+async fn send_request(
+    raw_url: &str,
     token: Option<&str>,
     title: &str,
     priority: &str,
     tags: &str,
     body: &str,
 ) -> Result<(), String> {
-    let (host, port, path) = split_http_url(url).ok_or_else(|| {
+    let url = ensure_http_url(raw_url, "ntfy_url")?;
+    let parsed = reqwest::Url::parse(url).map_err(|_| {
         format!(
             "invalid ntfy_url: {}",
             crate::gateway::redact_secret_url(url)
         )
     })?;
-    tokio::time::timeout(SEND_TIMEOUT, async {
-        let host_hdr = crate::prom::format_host_header(&host, port);
-        let mut stream = TcpStream::connect((host.as_str(), port))
-            .await
-            .map_err(|e| format!("cannot connect to {host_hdr}: {e}"))?;
-        let mut req = format!(
-            "POST {path} HTTP/1.1\r\nHost: {host_hdr}\r\nTitle: {title}\r\nPriority: {priority}\r\nTags: {tags}\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n",
-            body.len()
-        );
-        if let Some(tok) = token.map(str::trim).filter(|s| !s.is_empty()) {
-            req.push_str(&format!("Authorization: Bearer {}\r\n", sanitize_header(tok)));
-        }
-        req.push_str("\r\n");
-        stream
-            .write_all(req.as_bytes())
-            .await
-            .map_err(|e| format!("write error: {e}"))?;
-        stream
-            .write_all(body.as_bytes())
-            .await
-            .map_err(|e| format!("write error: {e}"))?;
+    if parsed.host_str().is_none() {
+        return Err(format!(
+            "invalid ntfy_url: {}",
+            crate::gateway::redact_secret_url(url)
+        ));
+    }
 
-        let mut resp = Vec::new();
-        stream
-            .take(64 * 1024)
-            .read_to_end(&mut resp)
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        CONTENT_TYPE,
+        HeaderValue::from_static("text/plain; charset=utf-8"),
+    );
+    if let Ok(val) = HeaderValue::from_str(title) {
+        headers.insert(HeaderName::from_static("title"), val);
+    }
+    if let Ok(val) = HeaderValue::from_str(priority) {
+        headers.insert(HeaderName::from_static("priority"), val);
+    }
+    if let Ok(val) = HeaderValue::from_str(tags) {
+        headers.insert(HeaderName::from_static("tags"), val);
+    }
+    if let Some(tok) = token.map(str::trim).filter(|s| !s.is_empty()) {
+        let auth_val = format!("Bearer {}", sanitize_header(tok));
+        let hv = HeaderValue::from_str(&auth_val)
+            .map_err(|_| "invalid characters in notify.token".to_owned())?;
+        headers.insert(AUTHORIZATION, hv);
+    }
+
+    tokio::time::timeout(SEND_TIMEOUT, async {
+        let resp = no_redirect_client()
+            .post(parsed)
+            .timeout(SEND_TIMEOUT)
+            .headers(headers)
+            .body(body.to_owned())
+            .send()
             .await
-            .map_err(|e| format!("read error: {e}"))?;
-        let status = std::str::from_utf8(&resp)
-            .ok()
-            .and_then(|s| s.lines().next())
-            .and_then(|l| l.split_whitespace().nth(1))
-            .and_then(|c| c.parse::<u16>().ok())
-            .unwrap_or(0);
+            .map_err(|e| format_reqwest_error(url, e))?;
+        let status = resp.status().as_u16();
+        let _ = read_bounded_bytes(resp, MAX_ERROR_BYTES).await;
         if !(200..300).contains(&status) {
             return Err(format!("ntfy returned HTTP {status}"));
         }
@@ -121,75 +115,6 @@ async fn send_http(
     })
     .await
     .map_err(|_| "ntfy request timed out".to_owned())?
-}
-
-fn write_curl_auth_config(token: &str) -> Result<crate::config::PrivateTempFile, String> {
-    let escaped = sanitize_header(token)
-        .replace('\\', "\\\\")
-        .replace('"', "\\\"");
-    let content = format!("header = \"Authorization: Bearer {escaped}\"\n");
-    crate::config::write_private_curl_config("ntfy", &content)
-}
-
-async fn send_curl(
-    url: &str,
-    token: Option<&str>,
-    title: &str,
-    priority: &str,
-    tags: &str,
-    body: &str,
-) -> Result<(), String> {
-    let mut cmd = Command::new("curl");
-    cmd.args([
-        "-fsS",
-        "--max-time",
-        "10",
-        "-X",
-        "POST",
-        "-H",
-        &format!("Title: {title}"),
-        "-H",
-        &format!("Priority: {priority}"),
-        "-H",
-        &format!("Tags: {tags}"),
-        "--data-binary",
-        "@-",
-    ]);
-    let _auth_guard = if let Some(tok) = token.map(str::trim).filter(|s| !s.is_empty()) {
-        let guard = write_curl_auth_config(tok)?;
-        cmd.arg("-K").arg(&guard.0);
-        Some(guard)
-    } else {
-        None
-    };
-    cmd.arg("--")
-        .arg(url)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true);
-    let mut child = cmd
-        .spawn()
-        .map_err(|e| format!("cannot run curl for https ntfy: {e}"))?;
-    let body_bytes = body.as_bytes().to_vec();
-    let out = tokio::time::timeout(SEND_TIMEOUT, async {
-        if let Some(mut stdin) = child.stdin.take() {
-            let _ = stdin.write_all(&body_bytes).await;
-            drop(stdin);
-        }
-        child.wait_with_output().await
-    })
-    .await
-    .map_err(|_| "curl ntfy timed out".to_owned())?
-    .map_err(|e| format!("curl error: {e}"))?;
-    if !out.status.success() {
-        return Err(format!(
-            "curl failed ({}): {}",
-            out.status,
-            String::from_utf8_lossy(&out.stderr).trim()
-        ));
-    }
-    Ok(())
 }
 
 #[cfg(test)]

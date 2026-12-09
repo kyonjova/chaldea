@@ -12,8 +12,6 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::TcpStream;
 use tokio::process::Command;
 
 use crate::config::{ComfyConfig, ServiceConfig, ServiceDriver, ServiceKind, SshConfig};
@@ -24,7 +22,7 @@ const PROBE_TIMEOUT: Duration = Duration::from_millis(1500);
 const POLL_INTERVAL: Duration = Duration::from_secs(2);
 const DYNAMIC_FILE: &str = "services.json";
 const MAX_DYNAMIC_SERVICES: usize = 64;
-const MAX_PROBE_BYTES: u64 = 1024 * 1024;
+const MAX_PROBE_BYTES: usize = 1024 * 1024;
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ServiceStatus {
@@ -569,143 +567,30 @@ fn default_status(cfg: &ServiceConfig, source: &str) -> ServiceStatus {
     }
 }
 
-fn decode_chunked(mut data: &[u8]) -> Option<Vec<u8>> {
-    let mut out = Vec::new();
-    loop {
-        let crlf = data.windows(2).position(|w| w == b"\r\n")?;
-        let size_str = std::str::from_utf8(&data[..crlf])
-            .ok()?
-            .split(';')
-            .next()?
-            .trim();
-        let size = usize::from_str_radix(size_str, 16).ok()?;
-        data = &data[crlf + 2..];
-        if size == 0 {
-            break;
-        }
-        if data.len() < size {
-            return None;
-        }
-        out.extend_from_slice(&data[..size]);
-        data = &data[size..];
-        if data.starts_with(b"\r\n") {
-            data = &data[2..];
-        }
-    }
-    Some(out)
-}
-
-async fn http_get_raw(host: &str, port: u16, path: &str) -> Result<(u16, String, u64), String> {
-    let started = Instant::now();
-    tokio::time::timeout(PROBE_TIMEOUT, async {
-        let host_hdr = crate::prom::format_host_header(host, port);
-        let mut stream = TcpStream::connect((host, port))
-            .await
-            .map_err(|e| format!("connect {host_hdr}: {e}"))?;
-        let req = format!(
-            "GET {path} HTTP/1.1\r\nHost: {host_hdr}\r\nAccept: application/json, */*\r\nConnection: close\r\n\r\n"
-        );
-        stream
-            .write_all(req.as_bytes())
-            .await
-            .map_err(|e| format!("write {host_hdr}: {e}"))?;
-        let mut raw = Vec::with_capacity(4096);
-        stream
-            .take(MAX_PROBE_BYTES)
-            .read_to_end(&mut raw)
-            .await
-            .map_err(|e| format!("read {host_hdr}: {e}"))?;
-        let split = raw
-            .windows(4)
-            .position(|w| w == b"\r\n\r\n")
-            .ok_or_else(|| "malformed HTTP response".to_owned())?;
-        let header_str = std::str::from_utf8(&raw[..split])
-            .map_err(|_| "non-UTF-8 HTTP headers".to_owned())?;
-        let code = header_str
-            .lines()
-            .next()
-            .and_then(|l| l.split_whitespace().nth(1))
-            .and_then(|c| c.parse::<u16>().ok())
-            .ok_or_else(|| "missing HTTP status code".to_owned())?;
-        let body_bytes = &raw[split + 4..];
-        let is_chunked = header_str.lines().any(|l| {
-            let lower = l.to_ascii_lowercase();
-            lower.starts_with("transfer-encoding:") && lower.contains("chunked")
-        });
-        let text = if is_chunked {
-            let decoded =
-                decode_chunked(body_bytes).ok_or_else(|| "malformed chunked body".to_owned())?;
-            String::from_utf8_lossy(&decoded).into_owned()
-        } else {
-            String::from_utf8_lossy(body_bytes).into_owned()
-        };
-        Ok((code, text, started.elapsed().as_millis() as u64))
-    })
-    .await
-    .map_err(|_| "probe timed out".to_owned())?
-}
-
-async fn https_get_via_curl(
-    host: &str,
-    port: u16,
-    path: &str,
-) -> Result<(u16, String, u64), String> {
-    let started = Instant::now();
-    let host_hdr = crate::prom::format_host_header(host, port);
-    let url = format!("https://{host_hdr}{path}");
-    let out = tokio::time::timeout(
-        PROBE_TIMEOUT,
-        Command::new("curl")
-            .args([
-                "-skS",
-                "--max-time",
-                "2",
-                "-H",
-                "Accept: application/json, */*",
-                "-w",
-                "\n%{http_code}",
-                "--",
-                &url,
-            ])
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true)
-            .output(),
-    )
-    .await
-    .map_err(|_| "probe timed out".to_owned())?
-    .map_err(|e| format!("cannot run curl for https probe: {e}"))?;
-    if !out.status.success() {
-        let err = String::from_utf8_lossy(&out.stderr).trim().to_owned();
-        return Err(if err.is_empty() {
-            format!("https probe failed ({})", out.status)
-        } else {
-            err
-        });
-    }
-    let raw = String::from_utf8_lossy(&out.stdout);
-    let (body, code_str) = raw
-        .rsplit_once('\n')
-        .ok_or_else(|| "malformed curl status output".to_owned())?;
-    let code: u16 = code_str
-        .trim()
-        .parse()
-        .map_err(|_| format!("invalid HTTP status '{}'", code_str.trim()))?;
-    Ok((code, body.to_owned(), started.elapsed().as_millis() as u64))
-}
-
 async fn http_or_https_get(
     use_https: bool,
     host: &str,
     port: u16,
     path: &str,
 ) -> Result<(u16, String, u64), String> {
-    if use_https {
-        https_get_via_curl(host, port, path).await
-    } else {
-        http_get_raw(host, port, path).await
-    }
+    let started = Instant::now();
+    let scheme = if use_https { "https" } else { "http" };
+    let host_hdr = crate::prom::format_host_header(host, port);
+    let url = format!("{scheme}://{host_hdr}{path}");
+    tokio::time::timeout(PROBE_TIMEOUT, async {
+        let resp = crate::http::local_probe_client()
+            .get(&url)
+            .timeout(PROBE_TIMEOUT)
+            .header(reqwest::header::ACCEPT, "application/json, */*")
+            .send()
+            .await
+            .map_err(|e| crate::http::format_reqwest_error(&url, e))?;
+        let code = resp.status().as_u16();
+        let body = crate::http::read_bounded_text(resp, &url, MAX_PROBE_BYTES, false).await?;
+        Ok((code, body, started.elapsed().as_millis() as u64))
+    })
+    .await
+    .map_err(|_| "probe timed out".to_owned())?
 }
 
 fn pid_alive(path: &Path) -> bool {

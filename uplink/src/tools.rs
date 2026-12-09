@@ -18,6 +18,7 @@ use crate::config::{Config, ToolCheckKind, ToolEntry};
 const PROBE_TIMEOUT: Duration = Duration::from_secs(3);
 const UPDATE_TIMEOUT: Duration = Duration::from_secs(6);
 const UPDATE_CACHE_TTL: Duration = Duration::from_secs(900);
+const MAX_UPSTREAM_JSON_BYTES: usize = 2 * 1024 * 1024;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ResolvedTool {
@@ -307,33 +308,25 @@ async fn probe_version(program: &Path, args: &[String]) -> Option<String> {
     extract_version_line(&stdout, &stderr)
 }
 
-async fn fetch_json_via_curl(url: &str) -> Result<Value, String> {
-    let output = tokio::time::timeout(
-        UPDATE_TIMEOUT,
-        Command::new("curl")
-            .args([
-                "-fsSL",
-                "--max-time",
-                "5",
-                "-H",
-                "User-Agent: chaldea-uplink",
-                "-H",
-                "Accept: application/json",
-                url,
-            ])
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true)
-            .output(),
-    )
+async fn fetch_json_via_http(url: &str) -> Result<Value, String> {
+    let url = crate::http::ensure_http_url(url, "upstream URL")?;
+    tokio::time::timeout(UPDATE_TIMEOUT, async {
+        let resp = crate::http::redirect_client()
+            .get(url)
+            .timeout(UPDATE_TIMEOUT)
+            .header(reqwest::header::ACCEPT, "application/json")
+            .send()
+            .await
+            .map_err(|e| crate::http::format_reqwest_error(url, e))?;
+        let status = resp.status();
+        if !status.is_success() {
+            return Err(format!("upstream check failed (HTTP {})", status.as_u16()));
+        }
+        let body = crate::http::read_bounded_text(resp, url, MAX_UPSTREAM_JSON_BYTES, true).await?;
+        serde_json::from_str(&body).map_err(|e| format!("invalid upstream JSON: {e}"))
+    })
     .await
     .map_err(|_| "upstream check timed out".to_owned())?
-    .map_err(|e| format!("cannot run curl: {e}"))?;
-    if !output.status.success() {
-        return Err(format!("upstream check failed ({})", output.status));
-    }
-    serde_json::from_slice(&output.stdout).map_err(|e| format!("invalid upstream JSON: {e}"))
 }
 
 async fn query_upstream(tool: &ResolvedTool) -> UpstreamInfo {
@@ -347,7 +340,7 @@ async fn query_upstream(tool: &ResolvedTool) -> UpstreamInfo {
                 };
             };
             let url = format!("https://pypi.org/pypi/{pkg}/json");
-            match fetch_json_via_curl(&url).await {
+            match fetch_json_via_http(&url).await {
                 Ok(v) => UpstreamInfo {
                     latest: v["info"]["version"].as_str().map(str::to_owned),
                     published_at: None,
@@ -371,7 +364,7 @@ async fn query_upstream(tool: &ResolvedTool) -> UpstreamInfo {
                 };
             };
             let url = format!("https://api.github.com/repos/{repo}/releases/latest");
-            match fetch_json_via_curl(&url).await {
+            match fetch_json_via_http(&url).await {
                 Ok(v) if v["tag_name"].as_str().is_some() => UpstreamInfo {
                     latest: v["tag_name"].as_str().map(str::to_owned),
                     published_at: v["published_at"].as_str().map(str::to_owned),
@@ -382,7 +375,7 @@ async fn query_upstream(tool: &ResolvedTool) -> UpstreamInfo {
                     // Fallback to latest commit on repos without published GitHub Releases.
                     let commit_url =
                         format!("https://api.github.com/repos/{repo}/commits?per_page=1");
-                    match fetch_json_via_curl(&commit_url).await {
+                    match fetch_json_via_http(&commit_url).await {
                         Ok(v) => {
                             let first = v.as_array().and_then(|a| a.first());
                             UpstreamInfo {
@@ -414,7 +407,7 @@ async fn query_upstream(tool: &ResolvedTool) -> UpstreamInfo {
                 };
             };
             let url = format!("https://api.github.com/repos/{repo}/commits?per_page=1");
-            match fetch_json_via_curl(&url).await {
+            match fetch_json_via_http(&url).await {
                 Ok(v) => {
                     let first = v.as_array().and_then(|a| a.first());
                     let sha = first

@@ -14,6 +14,7 @@ mod config_tui;
 mod control;
 mod flare;
 mod gateway;
+mod http;
 mod init;
 mod keys;
 mod maint;
@@ -1149,14 +1150,6 @@ async fn serve(directory: PathBuf, state_dir: PathBuf, uplink: Uplink) -> Result
         );
     }
     fs::create_dir_all(&state_dir)?;
-    config::init_private_tmp_dir(&state_dir);
-    let swept = config::sweep_stale_curl_configs(&state_dir);
-    if swept > 0 {
-        tracing::info!(
-            swept,
-            "swept stale curl credential temp files from previous run"
-        );
-    }
     write_pid_file(&state_dir)?;
 
     let self_metrics = Arc::new(observability::SelfMetrics::default());

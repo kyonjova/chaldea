@@ -4,9 +4,8 @@
 //! external launch, or unexpected crash) — or when an operator calls `POST /api/gateway/sync` —
 //! Uplink delivers a structured topology update to each enabled hook:
 //!
-//! - `kind = "webhook"`: sends an HTTP/HTTPS `POST` or `PUT` request (plain HTTP directly over
-//!   Tokio TCP with zero extra crate dependencies; `https://` via `curl` using a `0600` temp
-//!   config file so tokens and custom headers never appear in argv/`ps`).
+//! - `kind = "webhook"`: sends an HTTP/HTTPS `POST` or `PUT` request via Uplink's shared
+//!   non-redirecting `reqwest` client (tokens and custom headers stay strictly in memory).
 //! - `kind = "command"`: runs an operator-configured command with `CHALDEA_EVENT`,
 //!   `CHALDEA_ACTIVE_MODELS`, `CHALDEA_ADDED_MODELS`, `CHALDEA_REMOVED_MODELS`, and
 //!   `CHALDEA_MODELS_JSON` in its environment.
@@ -16,21 +15,21 @@ use std::process::Stdio;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use reqwest::Method as HttpMethod;
+use reqwest::header::{AUTHORIZATION, CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue};
 use serde::Serialize;
 use serde_json::{Value, json};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::TcpStream;
 use tokio::process::Command;
 
 use crate::api::App;
 use crate::config::{GatewayHookConfig, GatewayHookKind, GatewayHookPayload};
+use crate::http::{ensure_http_url, format_reqwest_error, no_redirect_client, read_bounded_bytes};
 use crate::metrics::ActiveModelEndpoint;
-use crate::prom::{format_host_header, parse_http_url};
 
 const WATCH_POLL: Duration = Duration::from_millis(500);
 const SLIDING_DEBOUNCE: Duration = Duration::from_millis(1500);
 const ENRICH_GRACE: Duration = Duration::from_millis(2500);
-const MAX_RESPONSE_BYTES: u64 = 64 * 1024;
+const MAX_RESPONSE_BYTES: usize = 64 * 1024;
 const MAX_ERROR_SNIPPET: usize = 240;
 
 fn now_millis() -> u64 {
@@ -43,28 +42,27 @@ fn sanitize_header(s: &str) -> String {
     s.chars().filter(|&c| c != '\r' && c != '\n').collect()
 }
 
-fn sanitize_method(raw: &str) -> Result<&'static str, String> {
+fn sanitize_method(raw: &str) -> Result<HttpMethod, String> {
     match raw.trim().to_ascii_uppercase().as_str() {
-        "" | "POST" => Ok("POST"),
-        "PUT" => Ok("PUT"),
+        "" | "POST" => Ok(HttpMethod::POST),
+        "PUT" => Ok(HttpMethod::PUT),
         other => Err(format!(
             "unsupported webhook HTTP method '{other}' (use POST or PUT)"
         )),
     }
 }
 
-fn split_http_url(url: &str) -> Option<(String, u16, String)> {
-    let rest = url.trim().strip_prefix("http://")?;
-    let without_frag = rest.split_once('#').map_or(rest, |(before, _)| before);
-    let (authority, path) = match without_frag.find(['/', '?']) {
-        Some(idx) if without_frag.as_bytes()[idx] == b'/' => {
-            (&without_frag[..idx], without_frag[idx..].to_owned())
-        }
-        Some(idx) => (&without_frag[..idx], format!("/{}", &without_frag[idx..])),
-        None => (without_frag, "/".to_owned()),
-    };
-    let (host, port) = parse_http_url(&format!("http://{authority}"))?;
-    Some((host, port, path))
+fn validate_webhook_url(url: &str) -> Result<reqwest::Url, String> {
+    let trimmed = ensure_http_url(url, "webhook URL")?;
+    let parsed = reqwest::Url::parse(trimmed)
+        .map_err(|_| format!("invalid webhook url: {}", redact_secret_url(trimmed)))?;
+    if parsed.host_str().is_none() {
+        return Err(format!(
+            "invalid webhook url: {}",
+            redact_secret_url(trimmed)
+        ));
+    }
+    Ok(parsed)
 }
 
 fn resolve_token(hook: &GatewayHookConfig) -> Option<String> {
@@ -144,12 +142,14 @@ pub fn validate_hooks(hooks: &[GatewayHookConfig]) -> Vec<String> {
                     }
                     Some(u) if !u.starts_with("http://") && !u.starts_with("https://") => {
                         warnings.push(format!(
-                            "gateway hook '{base}' has unsupported webhook URL scheme '{u}'"
+                            "gateway hook '{base}' has unsupported webhook URL scheme '{}'",
+                            redact_secret_url(u)
                         ));
                     }
-                    Some(u) if u.starts_with("http://") && split_http_url(u).is_none() => {
+                    Some(u) if validate_webhook_url(u).is_err() => {
                         warnings.push(format!(
-                            "gateway hook '{base}' has invalid webhook URL '{u}'"
+                            "gateway hook '{base}' has invalid webhook URL '{}'",
+                            redact_secret_url(u)
                         ));
                     }
                     Some(_) => {}
@@ -520,187 +520,15 @@ async fn deliver_webhook(
         .ok_or_else(|| (None, "webhook hook is missing 'url'".to_owned()))?;
     let method = sanitize_method(&hook.method).map_err(|e| (None, e))?;
     let token = resolve_token(hook);
-
-    if url.starts_with("http://") {
-        send_http_webhook(url, method, token.as_deref(), &hook.headers, body, timeout).await
-    } else if url.starts_with("https://") {
-        send_curl_webhook(url, method, token.as_deref(), &hook.headers, body, timeout).await
-    } else {
-        Err((
-            None,
-            format!("unsupported webhook URL scheme: {}", redact_secret_url(url)),
-        ))
-    }
+    send_webhook_request(url, method, token.as_deref(), &hook.headers, body, timeout).await
 }
 
-async fn send_http_webhook(
-    url: &str,
-    method: &str,
-    token: Option<&str>,
-    headers: &BTreeMap<String, String>,
-    body: &str,
-    timeout: Duration,
-) -> Result<u16, (Option<u16>, String)> {
-    let (host, port, path) = split_http_url(url).ok_or_else(|| {
-        (
-            None,
-            format!("invalid webhook url: {}", redact_secret_url(url)),
-        )
-    })?;
-    tokio::time::timeout(timeout, async {
-        let host_hdr = format_host_header(&host, port);
-        let mut stream = TcpStream::connect((host.as_str(), port))
-            .await
-            .map_err(|e| (None, format!("cannot connect to {host_hdr}: {e}")))?;
-
-        let mut req = format!("{method} {path} HTTP/1.1\r\nHost: {host_hdr}\r\n");
-        let mut has_ct = false;
-        let mut has_auth = false;
-        for (k, v) in headers {
-            let k_clean = sanitize_header(k);
-            let k_trim = k_clean.trim();
-            if k_trim.is_empty() || k_trim.contains(':') {
-                continue;
-            }
-            if k_trim.eq_ignore_ascii_case("host")
-                || k_trim.eq_ignore_ascii_case("content-length")
-                || k_trim.eq_ignore_ascii_case("connection")
-            {
-                continue;
-            }
-            if k_trim.eq_ignore_ascii_case("content-type") {
-                has_ct = true;
-            }
-            if k_trim.eq_ignore_ascii_case("authorization") {
-                has_auth = true;
-            }
-            req.push_str(&format!("{k_trim}: {}\r\n", sanitize_header(v)));
-        }
-        if !body.is_empty() && !has_ct {
-            req.push_str("Content-Type: application/json\r\n");
-        }
-        if !has_auth && let Some(tok) = token {
-            req.push_str(&format!(
-                "Authorization: Bearer {}\r\n",
-                sanitize_header(tok)
-            ));
-        }
-        req.push_str(&format!(
-            "Content-Length: {}\r\nConnection: close\r\n\r\n",
-            body.len()
-        ));
-
-        stream
-            .write_all(req.as_bytes())
-            .await
-            .map_err(|e| (None, format!("write error: {e}")))?;
-        if !body.is_empty() {
-            stream
-                .write_all(body.as_bytes())
-                .await
-                .map_err(|e| (None, format!("write error: {e}")))?;
-        }
-
-        // Read response headers first so keep-alive servers that ignore `Connection: close`
-        // do not hang until timeout after sending `200 OK` + `Content-Length: 0`.
-        let mut resp = Vec::with_capacity(1024);
-        let mut tmp = [0u8; 4096];
-        let header_end = loop {
-            if let Some(pos) = resp.windows(4).position(|w| w == b"\r\n\r\n") {
-                break Some(pos);
-            }
-            if resp.len() >= MAX_RESPONSE_BYTES as usize {
-                break None;
-            }
-            match stream.read(&mut tmp).await {
-                Ok(0) => break None,
-                Ok(n) => {
-                    let take = n.min(MAX_RESPONSE_BYTES as usize - resp.len());
-                    resp.extend_from_slice(&tmp[..take]);
-                }
-                Err(e) => return Err((None, format!("read error: {e}"))),
-            }
-        };
-
-        let head_bytes = match header_end {
-            Some(pos) => &resp[..pos],
-            None => &resp[..],
-        };
-        let head_text = String::from_utf8_lossy(head_bytes);
-        let mut head_lines = head_text.lines();
-        let status = head_lines
-            .next()
-            .and_then(|l| l.split_whitespace().nth(1))
-            .and_then(|c| c.parse::<u16>().ok())
-            .unwrap_or(0);
-        if (200..300).contains(&status) {
-            return Ok(status);
-        }
-
-        let mut content_length: Option<usize> = None;
-        for line in head_lines {
-            if let Some((k, v)) = line.split_once(':')
-                && k.trim().eq_ignore_ascii_case("content-length")
-                && let Ok(n) = v.trim().parse::<usize>()
-            {
-                content_length = Some(n);
-            }
-        }
-        let body_start = header_end.map_or(resp.len(), |pos| pos + 4);
-        let mut body_bytes = resp[body_start..].to_vec();
-        let max_body = content_length
-            .unwrap_or(MAX_RESPONSE_BYTES as usize)
-            .min(MAX_RESPONSE_BYTES as usize);
-        if body_bytes.len() < max_body {
-            let drain_limit = Duration::from_secs(1).min(timeout);
-            let _ = tokio::time::timeout(drain_limit, async {
-                while body_bytes.len() < max_body {
-                    match stream.read(&mut tmp).await {
-                        Ok(0) | Err(_) => break,
-                        Ok(n) => {
-                            let take = n.min(max_body - body_bytes.len());
-                            body_bytes.extend_from_slice(&tmp[..take]);
-                        }
-                    }
-                }
-            })
-            .await;
-        }
-        let body_snippet = String::from_utf8_lossy(&body_bytes)
-            .trim()
-            .chars()
-            .take(MAX_ERROR_SNIPPET)
-            .collect::<String>();
-        let detail = if body_snippet.is_empty() {
-            format!("webhook returned HTTP {status}")
-        } else {
-            format!("webhook returned HTTP {status}: {body_snippet}")
-        };
-        Err((Some(status).filter(|&s| s > 0), detail))
-    })
-    .await
-    .map_err(|_| {
-        (
-            None,
-            format!("webhook timed out after {}s", timeout.as_secs()),
-        )
-    })?
-}
-
-fn write_curl_headers_config(
+fn build_webhook_headers(
     token: Option<&str>,
     headers: &BTreeMap<String, String>,
     has_body: bool,
-) -> Result<crate::config::PrivateTempFile, String> {
-    use std::fmt::Write;
-
-    let escape = |s: &str| {
-        sanitize_header(s)
-            .replace('\\', "\\\\")
-            .replace('"', "\\\"")
-    };
-
-    let mut content = String::new();
+) -> Result<HeaderMap, String> {
+    let mut map = HeaderMap::new();
     let mut has_ct = false;
     let mut has_auth = false;
     for (k, v) in headers {
@@ -715,114 +543,94 @@ fn write_curl_headers_config(
         {
             continue;
         }
-        if k_trim.eq_ignore_ascii_case("content-type") {
+        let Ok(name) = HeaderName::from_bytes(k_trim.as_bytes()) else {
+            continue;
+        };
+        let Ok(val) = HeaderValue::from_str(&sanitize_header(v)) else {
+            continue;
+        };
+        if name == CONTENT_TYPE {
             has_ct = true;
         }
-        if k_trim.eq_ignore_ascii_case("authorization") {
+        if name == AUTHORIZATION {
             has_auth = true;
         }
-        let _ = writeln!(content, "header = \"{}: {}\"", escape(k_trim), escape(v));
+        map.insert(name, val);
     }
     if has_body && !has_ct {
-        let _ = writeln!(content, "header = \"Content-Type: application/json\"");
+        map.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
     }
     if !has_auth && let Some(tok) = token {
-        let _ = writeln!(
-            content,
-            "header = \"Authorization: Bearer {}\"",
-            escape(tok)
-        );
+        let auth_val = format!("Bearer {}", sanitize_header(tok));
+        let hv = HeaderValue::from_str(&auth_val)
+            .map_err(|_| "invalid characters in webhook bearer token".to_owned())?;
+        map.insert(AUTHORIZATION, hv);
     }
-    crate::config::write_private_curl_config("gwhook", &content)
+    Ok(map)
 }
 
-async fn send_curl_webhook(
+async fn send_webhook_request(
     url: &str,
-    method: &str,
+    method: HttpMethod,
     token: Option<&str>,
     headers: &BTreeMap<String, String>,
     body: &str,
     timeout: Duration,
 ) -> Result<u16, (Option<u16>, String)> {
-    let guard =
-        write_curl_headers_config(token, headers, !body.is_empty()).map_err(|e| (None, e))?;
-    let mut cmd = Command::new("curl");
-    cmd.args([
-        "-sS",
-        "--max-time",
-        &timeout.as_secs().to_string(),
-        "-X",
-        method,
-        "-w",
-        "\n%{http_code}",
-        "-K",
-    ])
-    .arg(&guard.0);
-    if !body.is_empty() {
-        cmd.args(["--data-binary", "@-"]);
-    }
-    cmd.arg("--")
-        .arg(url)
-        .stdin(if body.is_empty() {
-            Stdio::null()
-        } else {
-            Stdio::piped()
-        })
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true);
+    let parsed = validate_webhook_url(url).map_err(|e| (None, e))?;
+    let req_headers =
+        build_webhook_headers(token, headers, !body.is_empty()).map_err(|e| (None, e))?;
 
-    let mut child = cmd
-        .spawn()
-        .map_err(|e| (None, format!("cannot run curl for https webhook: {e}")))?;
-    let body_bytes = body.as_bytes().to_vec();
-    let stdin_writer = child.stdin.take().map(|mut stdin| {
-        tokio::spawn(async move {
-            let _ = stdin.write_all(&body_bytes).await;
-            let _ = stdin.shutdown().await;
-        })
-    });
-    let out = tokio::time::timeout(timeout + Duration::from_secs(2), child.wait_with_output())
-        .await
-        .map_err(|_| {
-            if let Some(handle) = &stdin_writer {
-                handle.abort();
-            }
-            (
-                None,
-                format!("https webhook timed out after {}s", timeout.as_secs()),
+    tokio::time::timeout(timeout, async {
+        let mut req = no_redirect_client()
+            .request(method, parsed)
+            .timeout(timeout)
+            .headers(req_headers);
+        if !body.is_empty() {
+            req = req.body(body.to_owned());
+        }
+        let resp = req
+            .send()
+            .await
+            .map_err(|e| (None, format_reqwest_error(url, e)))?;
+        let status = resp.status().as_u16();
+        if (200..300).contains(&status) {
+            // Drain up to a tiny cap so keep-alive connections can be reused without blocking.
+            let _ = tokio::time::timeout(
+                Duration::from_millis(250).min(timeout),
+                read_bounded_bytes(resp, 4 * 1024),
             )
-        })?
-        .map_err(|e| (None, format!("curl error: {e}")))?;
-    if let Some(handle) = stdin_writer {
-        let _ = handle.await;
-    }
-
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    let (resp_body, code_str) = stdout.rsplit_once('\n').unwrap_or(("", stdout.trim()));
-    let status = code_str.trim().parse::<u16>().ok().filter(|&s| s > 0);
-    if out.status.success()
-        && let Some(code) = status
-        && (200..300).contains(&code)
-    {
-        return Ok(code);
-    }
-    let stderr = String::from_utf8_lossy(&out.stderr).trim().to_owned();
-    let snippet: String = if !stderr.is_empty() {
-        stderr
-    } else {
-        resp_body.trim().to_owned()
-    }
-    .chars()
-    .take(MAX_ERROR_SNIPPET)
-    .collect();
-    let msg = match (status, snippet.is_empty()) {
-        (Some(code), true) => format!("webhook returned HTTP {code}"),
-        (Some(code), false) => format!("webhook returned HTTP {code}: {snippet}"),
-        (None, true) => format!("curl failed ({})", out.status),
-        (None, false) => format!("curl failed: {snippet}"),
-    };
-    Err((status, msg))
+            .await;
+            return Ok(status);
+        }
+        let body_bytes = tokio::time::timeout(
+            Duration::from_secs(1).min(timeout),
+            read_bounded_bytes(resp, MAX_RESPONSE_BYTES),
+        )
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .map(|(b, _)| b)
+        .unwrap_or_default();
+        let body_snippet: String = String::from_utf8_lossy(&body_bytes)
+            .trim()
+            .chars()
+            .take(MAX_ERROR_SNIPPET)
+            .collect();
+        let detail = if body_snippet.is_empty() {
+            format!("webhook returned HTTP {status}")
+        } else {
+            format!("webhook returned HTTP {status}: {body_snippet}")
+        };
+        Err((Some(status), detail))
+    })
+    .await
+    .map_err(|_| {
+        (
+            None,
+            format!("webhook timed out after {}s", timeout.as_secs()),
+        )
+    })?
 }
 
 async fn deliver_command(
@@ -1265,16 +1073,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn split_url_validation_curl_config_and_keep_alive_webhook() {
-        // 1. split_http_url strips fragments and handles query without slash.
-        assert_eq!(
-            split_http_url("http://192.0.2.10:8080?refresh=1#frag"),
-            Some(("192.0.2.10".into(), 8080, "/?refresh=1".into()))
-        );
-        assert_eq!(
-            split_http_url("http://192.0.2.10:8080/api/sync?x=1#top"),
-            Some(("192.0.2.10".into(), 8080, "/api/sync?x=1".into()))
-        );
+    async fn webhook_url_validation_headers_and_keep_alive_webhook() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        // 1. validate_webhook_url accepts http/https URLs and rejects unsupported schemes.
+        assert!(validate_webhook_url("http://192.0.2.10:8080?refresh=1#frag").is_ok());
+        assert!(validate_webhook_url("https://192.0.2.10:8080/api/sync?x=1#top").is_ok());
+        assert!(validate_webhook_url("ftp://192.0.2.10/sync").is_err());
 
         // 2. Duplicate names (including names containing `#N`) are guaranteed collision-free
         //    and flagged by validate_hooks (R-1 & R-5).
@@ -1399,26 +1204,25 @@ mod tests {
         slow_srv.abort();
         fast_srv.abort();
 
-        // 3. write_curl_headers_config escapes values, filters hop/host headers, sets 0600, cleans up.
+        // 3. build_webhook_headers filters hop/host headers, strips CR/LF, and sets Bearer token.
         let mut hdrs = BTreeMap::new();
         hdrs.insert("Host".into(), "evil.example".into());
         hdrs.insert("Content-Length".into(), "999".into());
         hdrs.insert("X-Custom".into(), "a\"b\\c\r\nInjected: 1".into());
-        let path = {
-            let guard = write_curl_headers_config(Some("tok\"1"), &hdrs, true).unwrap();
-            use std::os::unix::fs::PermissionsExt;
-            let mode = std::fs::metadata(&guard.0).unwrap().permissions().mode() & 0o777;
-            assert_eq!(mode, 0o600);
-            let txt = std::fs::read_to_string(&guard.0).unwrap();
-            assert!(!txt.contains("evil.example"));
-            assert!(!txt.contains("Content-Length"));
-            assert!(txt.contains("header = \"X-Custom: a\\\"b\\\\cInjected: 1\""));
-            assert!(txt.contains("header = \"Authorization: Bearer tok\\\"1\""));
-            guard.0.clone()
-        };
-        assert!(
-            !path.exists(),
-            "TempFileGuard must delete curl config on drop"
+        let built = build_webhook_headers(Some("tok\"1"), &hdrs, true).unwrap();
+        assert!(built.get("host").is_none());
+        assert!(built.get("content-length").is_none());
+        assert_eq!(
+            built.get("x-custom").unwrap().to_str().unwrap(),
+            "a\"b\\cInjected: 1"
+        );
+        assert_eq!(
+            built.get(CONTENT_TYPE).unwrap().to_str().unwrap(),
+            "application/json"
+        );
+        assert_eq!(
+            built.get(AUTHORIZATION).unwrap().to_str().unwrap(),
+            "Bearer tok\"1"
         );
 
         // 4. Keep-alive HTTP server that ignores `Connection: close` still returns 200 immediately.
@@ -1437,9 +1241,9 @@ mod tests {
             tokio::time::sleep(Duration::from_secs(30)).await;
         });
         let started = Instant::now();
-        let status = send_http_webhook(
+        let status = send_webhook_request(
             &format!("http://{addr}/ping"),
-            "POST",
+            HttpMethod::POST,
             None,
             &BTreeMap::new(),
             "",

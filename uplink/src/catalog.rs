@@ -1075,7 +1075,9 @@ fn load_source_local(base: &Path) -> Result<Vec<RawRecipeEntry>, String> {
     Ok(entries)
 }
 
-fn optional_auth_header_for(url: &str) -> Option<crate::config::PrivateTempFile> {
+const MAX_CATALOG_FETCH_BYTES: usize = 8 * 1024 * 1024;
+
+fn optional_auth_token_for(url: &str) -> Option<String> {
     let token = if url.starts_with("https://huggingface.co/") {
         std::env::var("HF_TOKEN")
             .ok()
@@ -1089,48 +1091,50 @@ fn optional_auth_header_for(url: &str) -> Option<crate::config::PrivateTempFile>
     } else {
         None
     };
-    let tok = token
+    token
         .as_deref()
         .map(str::trim)
-        .filter(|s| !s.is_empty() && !s.contains('\r') && !s.contains('\n'))?;
-
-    let escaped = tok.replace('\\', "\\\\").replace('"', "\\\"");
-    let content = format!("header = \"Authorization: Bearer {escaped}\"\n");
-    crate::config::write_private_curl_config("curl", &content).ok()
+        .filter(|s| !s.is_empty() && !s.contains('\r') && !s.contains('\n'))
+        .map(str::to_owned)
 }
 
-async fn curl_text(url: &str) -> Result<String, String> {
-    let mut cmd = Command::new("curl");
-    cmd.args([
-        "-fsSL",
-        "--max-time",
-        "10",
-        "-H",
-        "User-Agent: chaldea-uplink",
-    ]);
-    let _auth_guard = optional_auth_header_for(url);
-    if let Some(guard) = &_auth_guard {
-        cmd.arg("-K").arg(&guard.0);
+async fn fetch_text(url: &str) -> Result<String, String> {
+    let url = crate::http::ensure_http_url(url, "catalog URL")?;
+    let mut req = crate::http::redirect_client()
+        .get(url)
+        .timeout(FETCH_TIMEOUT);
+    if let Some(tok) = optional_auth_token_for(url)
+        && let Ok(hv) = reqwest::header::HeaderValue::from_str(&format!("Bearer {tok}"))
+    {
+        req = req.header(reqwest::header::AUTHORIZATION, hv);
     }
-    cmd.arg("--")
-        .arg(url)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true);
-    let output = tokio::time::timeout(FETCH_TIMEOUT, cmd.output())
-        .await
-        .map_err(|_| format!("fetch timed out: {url}"))?
-        .map_err(|e| format!("cannot run curl: {e}"))?;
-    if !output.status.success() {
-        return Err(format!("fetch failed ({}) for {url}", output.status));
-    }
-    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+    tokio::time::timeout(FETCH_TIMEOUT, async {
+        let resp = req
+            .send()
+            .await
+            .map_err(|e| crate::http::format_reqwest_error(url, e))?;
+        let status = resp.status();
+        if !status.is_success() {
+            return Err(format!(
+                "fetch failed (HTTP {}) for {}",
+                status.as_u16(),
+                crate::gateway::redact_secret_url(url)
+            ));
+        }
+        crate::http::read_bounded_text(resp, url, MAX_CATALOG_FETCH_BYTES, true).await
+    })
+    .await
+    .map_err(|_| {
+        format!(
+            "fetch timed out: {}",
+            crate::gateway::redact_secret_url(url)
+        )
+    })?
 }
 
 async fn load_source_github(repo: &str, branch: &str) -> Result<Vec<RawRecipeEntry>, String> {
     let tree_url = format!("https://api.github.com/repos/{repo}/git/trees/{branch}?recursive=1");
-    let tree_text = curl_text(&tree_url).await?;
+    let tree_text = fetch_text(&tree_url).await?;
     let tree: Value =
         serde_json::from_str(&tree_text).map_err(|e| format!("invalid GitHub tree JSON: {e}"))?;
     let items = tree["tree"]
@@ -1180,7 +1184,7 @@ async fn load_source_github(repo: &str, branch: &str) -> Result<Vec<RawRecipeEnt
             let raw_url = format!("https://raw.githubusercontent.com/{repo}/{branch}/{full_path}");
             handles.push(tokio::spawn(async move {
                 let _permit = sem.acquire_owned().await.ok();
-                let content = curl_text(&raw_url).await.ok();
+                let content = fetch_text(&raw_url).await.ok();
                 (folder, fname, content)
             }));
         }
@@ -2205,7 +2209,7 @@ async fn run_download_job(
                 "https://huggingface.co/{}/raw/main/publisher.json",
                 job.repository
             );
-            if let Ok(raw) = curl_text(&url).await
+            if let Ok(raw) = fetch_text(&url).await
                 && serde_json::from_str::<Value>(&raw)
                     .ok()
                     .is_some_and(|v| v.is_object())
@@ -2582,7 +2586,7 @@ fn encode_hf_revision(rev: &str) -> String {
 async fn fetch_hf_branch_tree(repo: &str, branch: &str) -> Option<(u64, usize, bool, bool)> {
     let enc_branch = encode_hf_revision(branch);
     let url = format!("https://huggingface.co/api/models/{repo}/tree/{enc_branch}?recursive=true");
-    let text = curl_text(&url).await.ok()?;
+    let text = fetch_text(&url).await.ok()?;
     let val: Value = serde_json::from_str(&text).ok()?;
     let items = val.as_array()?;
     let mut total_bytes = 0u64;
@@ -2623,7 +2627,7 @@ async fn fetch_core_repo_entry(
 ) -> Result<CoreRepoEntry, String> {
     let meta_url = format!("https://huggingface.co/api/models/{repo}");
     let refs_url = format!("https://huggingface.co/api/models/{repo}/refs");
-    let (meta_res, refs_res) = tokio::join!(curl_text(&meta_url), curl_text(&refs_url));
+    let (meta_res, refs_res) = tokio::join!(fetch_text(&meta_url), fetch_text(&refs_url));
     let meta: Value = serde_json::from_str(&meta_res?)
         .map_err(|e| format!("invalid HF model metadata for {repo}: {e}"))?;
     let refs: Value =
@@ -3010,7 +3014,7 @@ pub async fn inspect_hf_core_repo(app: &App, raw_url: &str) -> Result<Value, Cat
     for rev in readme_revs {
         let enc_rev = encode_hf_revision(rev);
         let url = format!("https://huggingface.co/{repo}/raw/{enc_rev}/README.md");
-        if let Ok(text) = curl_text(&url).await
+        if let Ok(text) = fetch_text(&url).await
             && !text.trim().is_empty()
         {
             readme_text = Some(text);
@@ -3039,7 +3043,7 @@ pub async fn inspect_hf_core_repo(app: &App, raw_url: &str) -> Result<Value, Cat
     for rev in pub_revs {
         let enc_rev = encode_hf_revision(rev);
         let url = format!("https://huggingface.co/{repo}/raw/{enc_rev}/publisher.json");
-        if let Ok(text) = curl_text(&url).await
+        if let Ok(text) = fetch_text(&url).await
             && let Some(parsed) = parse_publisher_json(&text, rev)
         {
             if primary_rev.is_some_and(|pr| pr != rev) {
@@ -3606,7 +3610,7 @@ async fn discover_org_flare_repos(org: &str) -> Result<Vec<String>, String> {
     let url = format!(
         "https://huggingface.co/api/models?author={org}&limit=50&sort=lastModified&direction=-1"
     );
-    let text = curl_text(&url).await?;
+    let text = fetch_text(&url).await?;
     let val: Value = serde_json::from_str(&text)
         .map_err(|e| format!("invalid HF org response for {org}: {e}"))?;
     let list = val

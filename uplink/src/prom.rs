@@ -17,8 +17,6 @@ use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::TcpStream;
 
 use crate::flare::Flare;
 use crate::metrics::Store;
@@ -159,66 +157,25 @@ pub fn format_host_header(host: &str, port: u16) -> String {
     }
 }
 
-fn decode_chunked(mut data: &[u8]) -> Option<Vec<u8>> {
-    let mut out = Vec::new();
-    loop {
-        let crlf = data.windows(2).position(|w| w == b"\r\n")?;
-        let size_str = std::str::from_utf8(&data[..crlf])
-            .ok()?
-            .split(';')
-            .next()?
-            .trim();
-        let size = usize::from_str_radix(size_str, 16).ok()?;
-        data = &data[crlf + 2..];
-        if size == 0 {
-            break;
-        }
-        if data.len() < size {
-            return None;
-        }
-        out.extend_from_slice(&data[..size]);
-        data = &data[size..];
-        if data.starts_with(b"\r\n") {
-            data = &data[2..];
-        }
-    }
-    Some(out)
-}
-
-const MAX_PROM_RESPONSE_BYTES: u64 = 2 * 1024 * 1024;
+const MAX_PROM_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
 
 async fn http_get(host: &str, port: u16, path: &str, timeout: Duration) -> Option<String> {
+    let host_hdr = format_host_header(host, port);
+    let url = format!("http://{host_hdr}{path}");
     tokio::time::timeout(timeout, async {
-        let mut stream = TcpStream::connect((host, port)).await.ok()?;
-        let host_hdr = format_host_header(host, port);
-        let req = format!(
-            "GET {path} HTTP/1.1\r\nHost: {host_hdr}\r\nAccept: */*\r\nConnection: close\r\n\r\n"
-        );
-        stream.write_all(req.as_bytes()).await.ok()?;
-
-        let mut raw = Vec::with_capacity(16 * 1024);
-        stream
-            .take(MAX_PROM_RESPONSE_BYTES)
-            .read_to_end(&mut raw)
+        let resp = crate::http::no_redirect_client()
+            .get(&url)
+            .timeout(timeout)
+            .header(reqwest::header::ACCEPT, "*/*")
+            .send()
             .await
             .ok()?;
-        let split = raw.windows(4).position(|w| w == b"\r\n\r\n")?;
-        let header_str = std::str::from_utf8(&raw[..split]).ok()?;
-        let status_line = header_str.lines().next()?;
-        let code = status_line.split_whitespace().nth(1)?;
-        if code != "200" {
+        if resp.status() != reqwest::StatusCode::OK {
             return None;
         }
-        let body_bytes = &raw[split + 4..];
-        let is_chunked = header_str.lines().any(|l| {
-            let lower = l.to_ascii_lowercase();
-            lower.starts_with("transfer-encoding:") && lower.contains("chunked")
-        });
-        if is_chunked {
-            decode_chunked(body_bytes).and_then(|v| String::from_utf8(v).ok())
-        } else {
-            Some(String::from_utf8_lossy(body_bytes).into_owned())
-        }
+        crate::http::read_bounded_text(resp, &url, MAX_PROM_RESPONSE_BYTES, false)
+            .await
+            .ok()
     })
     .await
     .ok()

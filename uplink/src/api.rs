@@ -2087,31 +2087,7 @@ struct PingRequest {
     timeout_seconds: Option<u64>,
 }
 
-fn decode_http_chunked(mut data: &[u8]) -> Option<Vec<u8>> {
-    let mut out = Vec::new();
-    loop {
-        let crlf = data.windows(2).position(|w| w == b"\r\n")?;
-        let size_str = std::str::from_utf8(&data[..crlf])
-            .ok()?
-            .split(';')
-            .next()?
-            .trim();
-        let size = usize::from_str_radix(size_str, 16).ok()?;
-        data = &data[crlf + 2..];
-        if size == 0 {
-            break;
-        }
-        if data.len() < size {
-            return None;
-        }
-        out.extend_from_slice(&data[..size]);
-        data = &data[size..];
-        if data.starts_with(b"\r\n") {
-            data = &data[2..];
-        }
-    }
-    Some(out)
-}
+const MAX_PING_RESPONSE_BYTES: usize = 1024 * 1024;
 
 async fn http_json_call(
     host: &str,
@@ -2121,55 +2097,27 @@ async fn http_json_call(
     body_str: Option<&str>,
     timeout: Duration,
 ) -> Result<(u16, String), String> {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let host_hdr = crate::prom::format_host_header(host, port);
+    let url = format!("http://{host_hdr}{path}");
+    let http_method = reqwest::Method::from_bytes(method.as_bytes())
+        .map_err(|_| format!("invalid HTTP method '{method}'"))?;
     tokio::time::timeout(timeout, async {
-        let mut stream = tokio::net::TcpStream::connect((host, port))
+        let mut req = crate::http::no_redirect_client()
+            .request(http_method, &url)
+            .timeout(timeout)
+            .header(reqwest::header::ACCEPT, "application/json");
+        if let Some(b) = body_str {
+            req = req
+                .header(reqwest::header::CONTENT_TYPE, "application/json")
+                .body(b.to_owned());
+        }
+        let resp = req
+            .send()
             .await
-            .map_err(|e| format!("connect {host}:{port}: {e}"))?;
-        let host_hdr = crate::prom::format_host_header(host, port);
-        let req = match body_str {
-            Some(b) => format!(
-                "{method} {path} HTTP/1.1\r\nHost: {host_hdr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nAccept: application/json\r\nConnection: close\r\n\r\n{b}",
-                b.len()
-            ),
-            None => format!(
-                "{method} {path} HTTP/1.1\r\nHost: {host_hdr}\r\nAccept: application/json\r\nConnection: close\r\n\r\n"
-            ),
-        };
-        stream
-            .write_all(req.as_bytes())
-            .await
-            .map_err(|e| format!("write {host_hdr}: {e}"))?;
-        let mut raw = Vec::with_capacity(8 * 1024);
-        stream
-            .take(1024 * 1024)
-            .read_to_end(&mut raw)
-            .await
-            .map_err(|e| format!("read {host_hdr}: {e}"))?;
-        let split = raw
-            .windows(4)
-            .position(|w| w == b"\r\n\r\n")
-            .ok_or_else(|| "malformed HTTP response".to_owned())?;
-        let header_str = std::str::from_utf8(&raw[..split])
-            .map_err(|_| "non-UTF-8 HTTP headers".to_owned())?;
-        let status = header_str
-            .lines()
-            .next()
-            .and_then(|l| l.split_whitespace().nth(1))
-            .and_then(|c| c.parse::<u16>().ok())
-            .ok_or_else(|| "missing HTTP status code".to_owned())?;
-        let body_bytes = &raw[split + 4..];
-        let is_chunked = header_str.lines().any(|l| {
-            let lower = l.to_ascii_lowercase();
-            lower.starts_with("transfer-encoding:") && lower.contains("chunked")
-        });
-        let text = if is_chunked {
-            let decoded = decode_http_chunked(body_bytes)
-                .ok_or_else(|| "malformed chunked HTTP body".to_owned())?;
-            String::from_utf8_lossy(&decoded).into_owned()
-        } else {
-            String::from_utf8_lossy(body_bytes).into_owned()
-        };
+            .map_err(|e| crate::http::format_reqwest_error(&url, e))?;
+        let status = resp.status().as_u16();
+        let text =
+            crate::http::read_bounded_text(resp, &url, MAX_PING_RESPONSE_BYTES, false).await?;
         Ok((status, text))
     })
     .await

@@ -9,15 +9,13 @@ use std::time::Duration;
 
 use serde::Serialize;
 use serde_json::Value;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::TcpStream;
 
 use crate::config::ComfyConfig;
 use crate::metrics::Store;
-use crate::prom::parse_http_url;
 
 const PROBE_TIMEOUT: Duration = Duration::from_millis(1500);
 const POLL_INTERVAL: Duration = Duration::from_secs(2);
+const MAX_COMFY_PROBE_BYTES: usize = 1024 * 1024;
 
 #[derive(Clone, Debug, Serialize, PartialEq, Eq)]
 pub struct ComfyState {
@@ -44,63 +42,26 @@ fn now_millis() -> u64 {
         .map_or(0, |d| d.as_millis() as u64)
 }
 
-fn decode_chunked(mut data: &[u8]) -> Option<Vec<u8>> {
-    let mut out = Vec::new();
-    loop {
-        let crlf = data.windows(2).position(|w| w == b"\r\n")?;
-        let size_str = std::str::from_utf8(&data[..crlf])
-            .ok()?
-            .split(';')
-            .next()?
-            .trim();
-        let size = usize::from_str_radix(size_str, 16).ok()?;
-        data = &data[crlf + 2..];
-        if size == 0 {
-            break;
-        }
-        if data.len() < size {
-            return None;
-        }
-        out.extend_from_slice(&data[..size]);
-        data = &data[size..];
-        if data.starts_with(b"\r\n") {
-            data = &data[2..];
-        }
-    }
-    Some(out)
-}
-
 async fn http_get_json(url: &str, path: &str) -> Option<Value> {
-    if !url.starts_with("http://") {
+    let base = url.trim().trim_end_matches('/');
+    if !base.starts_with("http://") && !base.starts_with("https://") {
         return None;
     }
-    let (host, port) = parse_http_url(url)?;
+    let full = format!("{base}{path}");
     tokio::time::timeout(PROBE_TIMEOUT, async {
-        let mut stream = TcpStream::connect((host.as_str(), port)).await.ok()?;
-        let host_hdr = crate::prom::format_host_header(&host, port);
-        let req = format!(
-            "GET {path} HTTP/1.1\r\nHost: {host_hdr}\r\nAccept: application/json\r\nConnection: close\r\n\r\n"
-        );
-        stream.write_all(req.as_bytes()).await.ok()?;
-
-        let mut raw = Vec::with_capacity(4096);
-        stream.take(1024 * 1024).read_to_end(&mut raw).await.ok()?;
-        let split = raw.windows(4).position(|w| w == b"\r\n\r\n")?;
-        let header_str = std::str::from_utf8(&raw[..split]).ok()?;
-        let code = header_str.lines().next()?.split_whitespace().nth(1)?;
-        if code != "200" {
+        let resp = crate::http::no_redirect_client()
+            .get(&full)
+            .timeout(PROBE_TIMEOUT)
+            .header(reqwest::header::ACCEPT, "application/json")
+            .send()
+            .await
+            .ok()?;
+        if resp.status() != reqwest::StatusCode::OK {
             return None;
         }
-        let body_bytes = &raw[split + 4..];
-        let is_chunked = header_str.lines().any(|l| {
-            let lower = l.to_ascii_lowercase();
-            lower.starts_with("transfer-encoding:") && lower.contains("chunked")
-        });
-        let text = if is_chunked {
-            decode_chunked(body_bytes).and_then(|v| String::from_utf8(v).ok())?
-        } else {
-            String::from_utf8_lossy(body_bytes).into_owned()
-        };
+        let text = crate::http::read_bounded_text(resp, &full, MAX_COMFY_PROBE_BYTES, true)
+            .await
+            .ok()?;
         serde_json::from_str(&text).ok()
     })
     .await
