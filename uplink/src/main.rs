@@ -1650,4 +1650,57 @@ mod tests {
         assert!(runs.load(Ordering::SeqCst) >= 2, "supervisor must restart panicked task");
         sup.abort();
     }
+
+    #[test]
+    fn self_update_rejects_dirty_repo_and_non_git_directory() {
+        let dir = std::env::temp_dir().join(format!("chaldea-update-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        // Non-git directory fails cleanly.
+        let err = run_self_update(UpdateArgs {
+            repo: Some(dir.clone()),
+            allow_dirty: false,
+            force: false,
+            no_restart: true,
+        })
+        .unwrap_err();
+        assert!(!err.to_string().is_empty());
+
+        // Initialize a minimal Chaldea-shaped git repository with an uncommitted dirty file.
+        fs::create_dir_all(dir.join("uplink")).unwrap();
+        fs::write(
+            dir.join("uplink/Cargo.toml"),
+            "[package]\nname = \"chaldea-uplink\"\n",
+        )
+        .unwrap();
+        let run_git = |args: &[&str]| {
+            let st = std::process::Command::new("git")
+                .arg("-C")
+                .arg(&dir)
+                .args(args)
+                .status()
+                .unwrap();
+            assert!(st.success(), "git {args:?} failed");
+        };
+        run_git(&["init", "-q"]);
+        run_git(&["config", "user.email", "test@chaldea.local"]);
+        run_git(&["config", "user.name", "Chaldea Test"]);
+        run_git(&["add", "."]);
+        run_git(&["commit", "-q", "-m", "init"]);
+        fs::write(dir.join("dirty.txt"), "uncommitted").unwrap();
+
+        let err = run_self_update(UpdateArgs {
+            repo: Some(dir.clone()),
+            allow_dirty: false,
+            force: false,
+            no_restart: true,
+        })
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("uncommitted changes"),
+            "unexpected error: {err}"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

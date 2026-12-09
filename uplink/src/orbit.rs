@@ -1271,4 +1271,45 @@ mod tests {
         sup.abort();
         let _ = fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn wire_primitives_reject_truncated_tampered_and_malformed_inputs() {
+        // 1. unhex32 rejects wrong length and non-hex chars.
+        assert!(unhex32("").is_err());
+        assert!(unhex32(&"a".repeat(63)).is_err());
+        assert!(unhex32(&"g".repeat(64)).is_err());
+        assert!(unhex32(&"0a".repeat(32)).is_ok());
+
+        // 2. Direction::open rejects short, tampered, and wrong-key ciphertexts.
+        let key_a = [0x11u8; 32];
+        let key_b = [0x22u8; 32];
+        let mut sender = Direction::new(&key_a).unwrap();
+        let mut receiver_ok = Direction::new(&key_a).unwrap();
+        let mut receiver_wrong = Direction::new(&key_b).unwrap();
+        let sealed = sender.seal(b"hello-orbit").unwrap();
+        let mut tampered = sealed.clone();
+        tampered[0] ^= 0xff;
+        assert!(receiver_ok.open(Vec::new()).is_err());
+        assert!(receiver_ok.open(vec![1, 2, 3]).is_err());
+        assert!(receiver_wrong.open(sealed.clone()).is_err());
+        assert!(receiver_ok.open(tampered).is_err());
+
+        // 3. OrbitSession::connect rejects garbage bytes from a rogue TCP endpoint cleanly.
+        let rogue = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = rogue.local_addr().unwrap();
+        std::thread::spawn(move || {
+            if let Ok((mut s, _)) = rogue.accept() {
+                let _ = s.write_all(b"not-an-orbit-handshake");
+            }
+        });
+        let err = OrbitSession::connect(
+            &addr.to_string(),
+            &[0x55u8; 32],
+            &[0x66u8; 32],
+            7,
+        )
+        .err()
+        .expect("rogue handshake must fail cleanly");
+        assert!(!err.is_empty());
+    }
 }

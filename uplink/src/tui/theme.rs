@@ -552,3 +552,36 @@ pub fn persist_prefs(theme_name: &str, caps: CapStyle) {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cap_style_and_theme_lookup_cover_all_builtin_themes() {
+        assert_eq!(CapStyle::parse("round"), Some(CapStyle::Round));
+        assert_eq!(CapStyle::parse("POWERLINE"), Some(CapStyle::Round));
+        assert_eq!(CapStyle::parse("block"), Some(CapStyle::Block));
+        assert_eq!(CapStyle::parse("unicode"), Some(CapStyle::Block));
+        assert_eq!(CapStyle::parse("unknown"), None);
+        assert_eq!(CapStyle::Round.name(), "round");
+        assert_eq!(CapStyle::Block.name(), "block");
+        assert_ne!(CapStyle::Round.caps(), CapStyle::Block.caps());
+
+        assert_eq!(THEMES.len(), 9);
+        for theme in THEMES {
+            assert_eq!(find_theme(theme.name).map(|t| t.name), Some(theme.name));
+            assert_eq!(
+                find_theme(&theme.name.to_uppercase()).map(|t| t.name),
+                Some(theme.name)
+            );
+            // Gradient sampling must stay bounded across out-of-range temperatures.
+            let cold = temp_color(theme, -10.0);
+            let hot = temp_color(theme, 150.0);
+            assert_eq!(cold, theme.temp[0].1);
+            assert_eq!(hot, theme.temp[theme.temp.len() - 1].1);
+        }
+        assert!(find_theme("nonexistent-theme").is_none());
+        assert_eq!(resolve_theme(Some("nord")).name, "nord");
+    }
+}

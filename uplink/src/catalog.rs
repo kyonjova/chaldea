@@ -4437,4 +4437,45 @@ flare run JMNI-Labs/Qwen3.8-Flash-Next-CSF-QAD-FLARE@gb10-tp2 \
 
         let _ = fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn eval_py_int_handles_adversarial_and_malformed_inputs_without_panicking() {
+        let mut consts = HashMap::new();
+        consts.insert("BASE".to_owned(), 1024);
+        consts.insert("HUGE".to_owned(), u64::MAX);
+
+        let deep_parens = format!("{}1{}", "(".repeat(200), ")".repeat(200));
+        let hostile_cases: Vec<&str> = vec![
+            "",
+            "   ",
+            "1 / 0",
+            "1 // 0",
+            "HUGE + 1",
+            "HUGE * 2",
+            "1 - 2",
+            "0 - 1",
+            "__import__('os').system('id')",
+            "open('/etc/passwd').read()",
+            "BASE + UNKNOWN_CONST",
+            "1 << 999",
+            "((1 + 2)",
+            "1 + 2))",
+            "1 + * 2",
+            "0xZZZ",
+            "999999999999999999999999999999999999",
+            "1.5 + 2.5",
+        ];
+        for expr in hostile_cases {
+            assert_eq!(
+                eval_py_int(expr, &consts),
+                None,
+                "expected None for hostile/malformed expr: {expr:?}"
+            );
+        }
+        // Deeply nested valid expression either evaluates to 1 or returns None — never panics.
+        let deep_res = eval_py_int(&deep_parens, &consts);
+        assert!(deep_res == Some(1) || deep_res.is_none());
+        // Sanity check valid expression with constants.
+        assert_eq!(eval_py_int("BASE * 4 + 16", &consts), Some(4112));
+    }
 }

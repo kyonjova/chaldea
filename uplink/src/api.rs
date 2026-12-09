@@ -6039,4 +6039,167 @@ RECIPE = Recipe(
         gw_task.abort();
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn concurrent_starts_allow_only_one_and_reject_the_racer() {
+        let (router, secret) = cluster_app("race-start", &[], &[]);
+        let (res_a, res_b) = tokio::join!(
+            post_json(&router, "/api/groups/glm53f/start", &secret, ""),
+            post_json(&router, "/api/groups/glm53f/start", &secret, ""),
+        );
+        let mut statuses = [res_a.0, res_b.0];
+        statuses.sort_by_key(|s| s.as_u16());
+        assert_eq!(
+            statuses,
+            [StatusCode::ACCEPTED, StatusCode::CONFLICT],
+            "expected exactly one 202 and one 409, got {res_a:?} / {res_b:?}"
+        );
+        let op = finished(&router, &secret).await;
+        assert_eq!(op["state"], "succeeded", "{op}");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn cancellation_during_graceful_drain_aborts_cleanly() {
+        let directory = std::env::temp_dir().join(format!(
+            "chaldea-drain-cancel-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&directory);
+        let mut keys = Keys::open(&directory).unwrap();
+        let secret = keys.create("aurora").unwrap();
+        let flare = Flare::cli(
+            PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fake-flare")),
+            Some("sparks".into()),
+            vec![
+                (
+                    "FAKE_FLARE_STATE".to_owned(),
+                    directory.join("cluster").display().to_string(),
+                ),
+                ("FAKE_FLARE_PERIOD".to_owned(), "0.1".to_owned()),
+                ("FAKE_FLARE_LOAD".to_owned(), "0.1".to_owned()),
+            ],
+        );
+        let store = Arc::new(Store::new());
+        let app = Arc::new(App::new(
+            Config {
+                start_timeout_seconds: 20,
+                ..Config::default()
+            },
+            flare.clone(),
+            store.clone(),
+            keys,
+            None,
+            directory.join("state"),
+        ));
+        let router = router(app);
+
+        let (status, _) = post_json(&router, "/api/groups/glm53f/start", &secret, "").await;
+        assert_eq!(status, StatusCode::ACCEPTED);
+        assert_eq!(finished(&router, &secret).await["state"], "succeeded");
+
+        // Keep group busy so drain waits until cancelled.
+        let mut busy_sample = flare.metrics_once().await.unwrap();
+        for node in &mut busy_sample.nodes {
+            for g in &mut node.groups {
+                if g.name == "glm53f"
+                    && g.rank == 0
+                    && let Some(m) = g.metrics.as_mut()
+                {
+                    g.metrics_at = Some(g.metrics_at.unwrap_or(busy_sample.at) + 1000);
+                    m.active = 3;
+                    m.pending = 2;
+                }
+            }
+        }
+        store.ingest(&busy_sample);
+
+        let (status, body) = post_json(
+            &router,
+            "/api/groups/glm53f/stop",
+            &secret,
+            r#"{"drain":true,"drain_timeout_seconds":30}"#,
+        )
+        .await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+        assert_eq!(body["operation"]["phase"], "draining");
+
+        let (c_status, c_body) = post_json(&router, "/api/operation/cancel", &secret, "").await;
+        assert_eq!(c_status, StatusCode::ACCEPTED, "{c_body}");
+
+        let op = finished(&router, &secret).await;
+        assert_eq!(op["state"], "cancelled", "{op}");
+        let _ = std::fs::remove_dir_all(&directory);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn concurrent_key_reload_and_auth_requests_honor_revocation() {
+        let dir = std::env::temp_dir().join(format!(
+            "chaldea-key-race-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut keys = Keys::open(&dir).unwrap();
+        let keep_secret = keys.create("keep").unwrap();
+        let revoke_secret = keys.create("ephemeral").unwrap();
+        let app = Arc::new(App::new(
+            Config::default(),
+            Flare::cli(
+                PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fake-flare")),
+                Some("sparks".into()),
+                Vec::new(),
+            ),
+            Arc::new(crate::metrics::tests::recorded()),
+            keys,
+            Some("flare fake".into()),
+            dir.join("state"),
+        ));
+        let router = router(app);
+
+        // Concurrently fire authenticated requests while revoking `ephemeral` on disk.
+        let dir_clone = dir.clone();
+        let mutator = tokio::task::spawn_blocking(move || {
+            let mut disk_keys = Keys::open(&dir_clone).unwrap();
+            disk_keys.revoke("ephemeral").unwrap();
+            disk_keys.create("fresh").unwrap()
+        });
+        let mut reqs = Vec::new();
+        for i in 0..8 {
+            let r = router.clone();
+            let k = if i % 2 == 0 {
+                keep_secret.clone()
+            } else {
+                revoke_secret.clone()
+            };
+            reqs.push(tokio::spawn(async move {
+                get_json(&r, "/api/cluster", Some(&k)).await.0
+            }));
+        }
+        let fresh_secret = mutator.await.unwrap();
+        for (i, h) in reqs.into_iter().enumerate() {
+            let status = h.await.unwrap();
+            if i % 2 == 0 {
+                assert_eq!(status, StatusCode::OK, "retained key must always succeed");
+            } else {
+                assert!(
+                    matches!(status, StatusCode::OK | StatusCode::UNAUTHORIZED),
+                    "unexpected status during concurrent revocation: {status}"
+                );
+            }
+        }
+        // After revocation completes on disk, old key is rejected and fresh key is accepted.
+        assert_eq!(
+            get_json(&router, "/api/cluster", Some(&revoke_secret))
+                .await
+                .0,
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            get_json(&router, "/api/cluster", Some(&fresh_secret))
+                .await
+                .0,
+            StatusCode::OK
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

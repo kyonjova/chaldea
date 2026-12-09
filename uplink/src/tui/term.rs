@@ -190,3 +190,39 @@ impl Drop for RawTerminal {
         let _ = out.flush();
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn decode_key_covers_navigation_controls_and_malformed_escapes() {
+        assert_eq!(decode_key(b""), None);
+        assert_eq!(decode_key(&[0x03]), Some(Key::CtrlC));
+        assert_eq!(decode_key(b"\r"), Some(Key::Enter));
+        assert_eq!(decode_key(b"\n"), Some(Key::Enter));
+        assert_eq!(decode_key(b"\t"), Some(Key::Tab));
+        assert_eq!(decode_key(&[0x1b]), Some(Key::Esc));
+        assert_eq!(decode_key(b"q"), Some(Key::Char('q')));
+        assert_eq!(decode_key(b" "), Some(Key::Char(' ')));
+
+        // CSI & SS3 arrow keys + PageUp/PageDown
+        assert_eq!(decode_key(b"\x1b[A"), Some(Key::Up));
+        assert_eq!(decode_key(b"\x1b[B"), Some(Key::Down));
+        assert_eq!(decode_key(b"\x1b[C"), Some(Key::Right));
+        assert_eq!(decode_key(b"\x1b[D"), Some(Key::Left));
+        assert_eq!(decode_key(b"\x1bOA"), Some(Key::Up));
+        assert_eq!(decode_key(b"\x1bOB"), Some(Key::Down));
+        assert_eq!(decode_key(b"\x1bOC"), Some(Key::Right));
+        assert_eq!(decode_key(b"\x1bOD"), Some(Key::Left));
+        assert_eq!(decode_key(b"\x1b[5~"), Some(Key::PageUp));
+        assert_eq!(decode_key(b"\x1b[6~"), Some(Key::PageDown));
+
+        // Truncated/unknown escapes & control bytes must return None without panicking
+        assert_eq!(decode_key(b"\x1b["), None);
+        assert_eq!(decode_key(b"\x1b[5"), None);
+        assert_eq!(decode_key(b"\x1b[Z"), None);
+        assert_eq!(decode_key(&[0x00]), None);
+        assert_eq!(decode_key(&[0xff]), None);
+    }
+}
