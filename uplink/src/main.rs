@@ -47,7 +47,7 @@ pub type Failure = Box<dyn std::error::Error + Send + Sync>;
 #[derive(Parser)]
 #[command(
     name = "chaldea",
-    version,
+    version = env!("CHALDEA_VERSION"),
     about = "Operator console backend for a Flare cluster"
 )]
 struct Cli {
@@ -105,6 +105,24 @@ enum Command {
         #[arg(long, short = 'y')]
         yes: bool,
     },
+    /// Pull latest git changes, rebuild release binary, reinstall, restart Uplink service, and print version.
+    Update(UpdateArgs),
+}
+
+#[derive(Args)]
+struct UpdateArgs {
+    /// Path to the chaldea git checkout (auto-detected from current directory or build path).
+    #[arg(long, value_name = "DIR")]
+    repo: Option<PathBuf>,
+    /// Rebuild and reinstall even if already on the latest commit.
+    #[arg(long)]
+    force: bool,
+    /// Do not restart chaldea-uplink.service after installing.
+    #[arg(long)]
+    no_restart: bool,
+    /// Allow rebuilding when the git working tree has uncommitted changes (skips git pull).
+    #[arg(long)]
+    allow_dirty: bool,
 }
 
 #[derive(Args)]
@@ -940,6 +958,10 @@ fn run(cli: Cli) -> Result<ExitCode, Failure> {
             )?;
             Ok(ExitCode::SUCCESS)
         }
+        Command::Update(args) => {
+            run_self_update(args)?;
+            Ok(ExitCode::SUCCESS)
+        }
         Command::Top(top) => {
             tui::run(
                 &directory,
@@ -978,6 +1000,183 @@ fn run(cli: Cli) -> Result<ExitCode, Failure> {
             }
         },
     }
+}
+
+fn is_chaldea_repo(dir: &Path) -> bool {
+    let cargo = dir.join("uplink/Cargo.toml");
+    let has_git = dir.join(".git").exists();
+    if !has_git || !cargo.is_file() {
+        return false;
+    }
+    fs::read_to_string(&cargo)
+        .map(|s| s.contains("name = \"chaldea-uplink\""))
+        .unwrap_or(false)
+}
+
+fn find_chaldea_repo(explicit: Option<&Path>) -> Result<PathBuf, Failure> {
+    if let Some(p) = explicit {
+        let canon = fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+        if is_chaldea_repo(&canon) {
+            return Ok(canon);
+        }
+        return Err(format!(
+            "'{}' is not a chaldea git checkout (expected .git and uplink/Cargo.toml)",
+            p.display()
+        )
+        .into());
+    }
+
+    // 1. Check current working directory (or any parent via git rev-parse --show-toplevel).
+    if let Ok(out) = std::process::Command::new("git")
+        .args(["rev-parse", "--show-toplevel"])
+        .output()
+        && out.status.success()
+    {
+        let top = PathBuf::from(String::from_utf8_lossy(&out.stdout).trim());
+        if is_chaldea_repo(&top) {
+            return Ok(top);
+        }
+    }
+
+    // 2. Fallback to the checkout this binary was originally compiled from.
+    let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+    if let Some(parent) = manifest_dir.parent()
+        && is_chaldea_repo(parent)
+    {
+        return Ok(parent.to_path_buf());
+    }
+
+    Err(
+        "Not inside a chaldea git checkout. `cd` into your chaldea repo or pass `--repo /path/to/chaldea`."
+            .into(),
+    )
+}
+
+fn git_output(repo: &Path, args: &[&str]) -> Result<String, Failure> {
+    let out = std::process::Command::new("git")
+        .arg("-C")
+        .arg(repo)
+        .args(args)
+        .output()?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_owned();
+        return Err(format!("git {} failed: {stderr}", args.join(" ")).into());
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).trim().to_owned())
+}
+
+fn resolve_install_target(repo: &Path) -> PathBuf {
+    let default_local = std::env::var_os("HOME")
+        .map(|h| PathBuf::from(h).join(".local/bin/chaldea"))
+        .unwrap_or_else(|| PathBuf::from("/usr/local/bin/chaldea"));
+    if let Ok(exe) = std::env::current_exe() {
+        let target_dir = repo.join("uplink/target");
+        // If invoked directly from `target/release/chaldea`, install to `~/.local/bin/chaldea`;
+        // otherwise atomically replace the installed executable in-place.
+        if !exe.starts_with(&target_dir) {
+            return exe;
+        }
+    }
+    default_local
+}
+
+fn run_self_update(args: UpdateArgs) -> Result<(), Failure> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let repo = find_chaldea_repo(args.repo.as_deref())?;
+    let before_sha = git_output(&repo, &["rev-parse", "--short", "HEAD"])?;
+    println!("Chaldea repo: {} (HEAD {})", repo.display(), before_sha);
+
+    let dirty = !git_output(&repo, &["status", "--porcelain"])?.is_empty();
+    if dirty && !args.allow_dirty {
+        return Err(
+            "git working tree has uncommitted changes; commit/stash them or pass `--allow-dirty` to rebuild local changes."
+                .into(),
+        );
+    }
+
+    let after_sha = if dirty {
+        println!("Working tree is dirty (--allow-dirty); skipping git pull.");
+        before_sha.clone()
+    } else {
+        println!("Fetching & pulling latest from origin...");
+        let status = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&repo)
+            .args(["pull", "--ff-only"])
+            .status()?;
+        if !status.success() {
+            return Err("git pull --ff-only failed".into());
+        }
+        git_output(&repo, &["rev-parse", "--short", "HEAD"])?
+    };
+
+    let install_dest = resolve_install_target(&repo);
+    let current_ver = env!("CHALDEA_VERSION");
+    if !dirty && !args.force && before_sha == after_sha && current_ver.contains(&after_sha) {
+        println!("Already up to date at {after_sha} (pass `--force` to rebuild anyway).");
+        let _ = std::process::Command::new(&install_dest)
+            .arg("--version")
+            .status();
+        return Ok(());
+    }
+
+    if before_sha != after_sha {
+        println!("Updated git HEAD: {before_sha} -> {after_sha}");
+    }
+
+    let manifest = repo.join("uplink/Cargo.toml");
+    println!("Building release binary ({})...", manifest.display());
+    let build_status = std::process::Command::new("cargo")
+        .args(["build", "--release", "--manifest-path"])
+        .arg(&manifest)
+        .status()?;
+    if !build_status.success() {
+        return Err("cargo build --release failed".into());
+    }
+
+    let built_bin = repo.join("uplink/target/release/chaldea");
+    if !built_bin.is_file() {
+        return Err(format!("expected built binary at {}", built_bin.display()).into());
+    }
+    if let Some(parent) = install_dest.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    // Atomic copy + chmod + rename so replacing a running binary never hits ETXTBSY.
+    let tmp_dest = install_dest.with_extension(format!("new.{}", std::process::id()));
+    fs::copy(&built_bin, &tmp_dest)?;
+    fs::set_permissions(&tmp_dest, fs::Permissions::from_mode(0o755))?;
+    fs::rename(&tmp_dest, &install_dest)?;
+    println!("Installed: {}", install_dest.display());
+
+    let mut restarted = false;
+    if !args.no_restart {
+        let active = std::process::Command::new("systemctl")
+            .args(["--user", "is-active", "--quiet", "chaldea-uplink.service"])
+            .status()
+            .is_ok_and(|s| s.success());
+        if active {
+            println!("Restarting chaldea-uplink.service...");
+            let rs = std::process::Command::new("systemctl")
+                .args(["--user", "restart", "chaldea-uplink.service"])
+                .status()?;
+            if !rs.success() {
+                return Err("systemctl --user restart chaldea-uplink.service failed".into());
+            }
+            restarted = true;
+            std::thread::sleep(Duration::from_millis(800));
+        }
+    }
+
+    let _ = std::process::Command::new(&install_dest)
+        .arg("--version")
+        .status();
+    if restarted {
+        let _ = std::process::Command::new(&install_dest)
+            .args(["uplink", "status"])
+            .status();
+    }
+    Ok(())
 }
 
 fn main() -> ExitCode {
@@ -1141,6 +1340,12 @@ mod tests {
                 purge_config: true,
                 yes: true
             }
+        ));
+
+        let cli = Cli::try_parse_from(["chaldea", "update", "--force", "--no-restart"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::Update(ref args) if args.force && args.no_restart && !args.allow_dirty
         ));
     }
 
