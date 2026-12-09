@@ -118,36 +118,12 @@ async fn send_http(
     .map_err(|_| "ntfy request timed out".to_owned())?
 }
 
-struct TempFileGuard(std::path::PathBuf);
-impl Drop for TempFileGuard {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.0);
-    }
-}
-
-fn write_curl_auth_config(token: &str) -> Result<TempFileGuard, String> {
-    use std::io::Write;
-    use std::os::unix::fs::OpenOptionsExt;
-
-    let mut nonce = [0u8; 8];
-    getrandom::fill(&mut nonce).map_err(|e| format!("cannot generate nonce: {e}"))?;
-    let hex: String = nonce.iter().map(|b| format!("{b:02x}")).collect();
-    let path = std::env::temp_dir().join(format!(
-        "chaldea-ntfy-{}-{hex}.cfg",
-        std::process::id()
-    ));
-    let mut f = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(&path)
-        .map_err(|e| format!("cannot create curl auth config: {e}"))?;
+fn write_curl_auth_config(token: &str) -> Result<crate::config::PrivateTempFile, String> {
     let escaped = sanitize_header(token)
         .replace('\\', "\\\\")
         .replace('"', "\\\"");
-    writeln!(f, "header = \"Authorization: Bearer {escaped}\"")
-        .map_err(|e| format!("cannot write curl auth config: {e}"))?;
-    Ok(TempFileGuard(path))
+    let content = format!("header = \"Authorization: Bearer {escaped}\"\n");
+    crate::config::write_private_curl_config("ntfy", &content)
 }
 
 async fn send_curl(

@@ -1010,17 +1010,7 @@ fn load_source_local(base: &Path) -> Result<Vec<RawRecipeEntry>, String> {
     Ok(entries)
 }
 
-struct CurlAuthGuard(PathBuf);
-impl Drop for CurlAuthGuard {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.0);
-    }
-}
-
-fn optional_auth_header_for(url: &str) -> Option<CurlAuthGuard> {
-    use std::io::Write;
-    use std::os::unix::fs::OpenOptionsExt;
-
+fn optional_auth_header_for(url: &str) -> Option<crate::config::PrivateTempFile> {
     let token = if url.starts_with("https://huggingface.co/") {
         std::env::var("HF_TOKEN")
             .ok()
@@ -1039,22 +1029,9 @@ fn optional_auth_header_for(url: &str) -> Option<CurlAuthGuard> {
         .map(str::trim)
         .filter(|s| !s.is_empty() && !s.contains('\r') && !s.contains('\n'))?;
 
-    let mut nonce = [0u8; 8];
-    getrandom::fill(&mut nonce).ok()?;
-    let hex: String = nonce.iter().map(|b| format!("{b:02x}")).collect();
-    let path = std::env::temp_dir().join(format!(
-        "chaldea-curl-{}-{hex}.cfg",
-        std::process::id()
-    ));
-    let mut f = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(&path)
-        .ok()?;
     let escaped = tok.replace('\\', "\\\\").replace('"', "\\\"");
-    writeln!(f, "header = \"Authorization: Bearer {escaped}\"").ok()?;
-    Some(CurlAuthGuard(path))
+    let content = format!("header = \"Authorization: Bearer {escaped}\"\n");
+    crate::config::write_private_curl_config("curl", &content).ok()
 }
 
 async fn curl_text(url: &str) -> Result<String, String> {

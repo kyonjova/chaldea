@@ -616,34 +616,12 @@ async fn send_http_webhook(
     .map_err(|_| (None, format!("webhook timed out after {}s", timeout.as_secs())))?
 }
 
-struct TempFileGuard(std::path::PathBuf);
-impl Drop for TempFileGuard {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.0);
-    }
-}
-
 fn write_curl_headers_config(
     token: Option<&str>,
     headers: &BTreeMap<String, String>,
     has_body: bool,
-) -> Result<TempFileGuard, String> {
-    use std::io::Write;
-    use std::os::unix::fs::OpenOptionsExt;
-
-    let mut nonce = [0u8; 8];
-    getrandom::fill(&mut nonce).map_err(|e| format!("cannot generate nonce: {e}"))?;
-    let hex: String = nonce.iter().map(|b| format!("{b:02x}")).collect();
-    let path = std::env::temp_dir().join(format!(
-        "chaldea-gwhook-{}-{hex}.cfg",
-        std::process::id()
-    ));
-    let mut f = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(&path)
-        .map_err(|e| format!("cannot create curl header config: {e}"))?;
+) -> Result<crate::config::PrivateTempFile, String> {
+    use std::fmt::Write;
 
     let escape = |s: &str| {
         sanitize_header(s)
@@ -651,6 +629,7 @@ fn write_curl_headers_config(
             .replace('"', "\\\"")
     };
 
+    let mut content = String::new();
     let mut has_ct = false;
     let mut has_auth = false;
     for (k, v) in headers {
@@ -671,20 +650,17 @@ fn write_curl_headers_config(
         if k_trim.eq_ignore_ascii_case("authorization") {
             has_auth = true;
         }
-        writeln!(f, "header = \"{}: {}\"", escape(k_trim), escape(v))
-            .map_err(|e| format!("cannot write curl header config: {e}"))?;
+        let _ = writeln!(content, "header = \"{}: {}\"", escape(k_trim), escape(v));
     }
     if has_body && !has_ct {
-        writeln!(f, "header = \"Content-Type: application/json\"")
-            .map_err(|e| format!("cannot write curl header config: {e}"))?;
+        let _ = writeln!(content, "header = \"Content-Type: application/json\"");
     }
     if !has_auth
         && let Some(tok) = token
     {
-        writeln!(f, "header = \"Authorization: Bearer {}\"", escape(tok))
-            .map_err(|e| format!("cannot write curl header config: {e}"))?;
+        let _ = writeln!(content, "header = \"Authorization: Bearer {}\"", escape(tok));
     }
-    Ok(TempFileGuard(path))
+    crate::config::write_private_curl_config("gwhook", &content)
 }
 
 async fn send_curl_webhook(
