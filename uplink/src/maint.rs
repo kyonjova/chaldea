@@ -220,6 +220,10 @@ impl Maintenance {
         self.events.subscribe()
     }
 
+    pub fn subscriber_count(&self) -> usize {
+        self.events.receiver_count()
+    }
+
     fn emit_state(&self, job: &MaintenanceJob) {
         let _ = self.events.send(MaintEvent::State(job.clone()));
     }

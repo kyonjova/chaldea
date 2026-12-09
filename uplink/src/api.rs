@@ -35,6 +35,7 @@ use crate::gateway::{self, GatewayState};
 use crate::keys::{KeyScope, Keys};
 use crate::maint::{self, MaintError, Maintenance, RebootRequest, UpdateRequest};
 use crate::metrics::{HISTORY_POINTS, Store};
+use crate::observability::{LiveSelfMetrics, SelfMetrics};
 use crate::openai::OpenAiRouterState;
 use crate::services::{self, LogSource, ServiceError, ServiceRegistry};
 use crate::tools::{self, ToolCache};
@@ -72,6 +73,7 @@ pub struct App {
     pub gateway: GatewayState,
     pub openai: OpenAiRouterState,
     pub audit: AuditBus,
+    pub self_metrics: Arc<SelfMetrics>,
     /// Where the audit log is written.
     pub state_directory: PathBuf,
     ls: Cached<Ls>,
@@ -110,11 +112,17 @@ impl App {
             gateway: GatewayState::default(),
             openai: OpenAiRouterState::default(),
             audit: AuditBus::default(),
+            self_metrics: Arc::new(SelfMetrics::default()),
             state_directory,
             ls: Cached::default(),
             status: Cached::default(),
             cores: Cached::default(),
         }
+    }
+
+    pub fn with_self_metrics(mut self, self_metrics: Arc<SelfMetrics>) -> Self {
+        self.self_metrics = self_metrics;
+        self
     }
 
     /// Dedupe `auth_forbidden` audit writes per `(key, matched_route)` within a 60 s window
@@ -331,6 +339,7 @@ fn required_scope_explicit(method: &Method, path: &str) -> Option<KeyScope> {
         | (true, _, "/api/services/{id}/logs")
         | (true, _, "/api/metrics")
         | (true, _, "/api/metrics/stream")
+        | (true, _, "/api/self-metrics")
         // Pure dry-run preview builder (zero side effects).
         | (false, &Method::POST, "/api/groups/build-command") => Some(KeyScope::Read),
 
@@ -381,6 +390,11 @@ fn required_scope(method: &Method, path: &str) -> KeyScope {
     required_scope_explicit(method, path).unwrap_or(KeyScope::Admin)
 }
 
+/// Response-only extension attached by `authorize` so the outer HTTP observability middleware
+/// can log the authenticated key name without exposing it in response headers.
+#[derive(Clone)]
+struct LogKeyName(String);
+
 async fn authorize(State(app): State<Arc<App>>, mut request: Request, next: Next) -> Response {
     let presented = request
         .headers()
@@ -401,6 +415,7 @@ async fn authorize(State(app): State<Arc<App>>, mut request: Request, next: Next
         None
     };
     let Some(verified) = verified else {
+        app.self_metrics.record_auth_unauthorized();
         let mut response = ApiError(
             StatusCode::UNAUTHORIZED,
             "missing or invalid API key".into(),
@@ -421,6 +436,7 @@ async fn authorize(State(app): State<Arc<App>>, mut request: Request, next: Next
         .map(|p| required_scope(request.method(), p))
         .unwrap_or(KeyScope::Admin);
     if !verified.scope.satisfies(required) {
+        app.self_metrics.record_auth_forbidden();
         let method = request.method().as_str().to_owned();
         let path = matched_path
             .unwrap_or_else(|| request.uri().path())
@@ -441,7 +457,7 @@ async fn authorize(State(app): State<Arc<App>>, mut request: Request, next: Next
             }
             app.record_audit("auth", ev).await;
         }
-        return ApiError(
+        let mut response = ApiError(
             StatusCode::FORBIDDEN,
             format!(
                 "key '{}' (scope: {}) lacks required scope '{}'",
@@ -451,10 +467,87 @@ async fn authorize(State(app): State<Arc<App>>, mut request: Request, next: Next
             ),
         )
         .into_response();
+        response.extensions_mut().insert(LogKeyName(verified.name));
+        return response;
     }
 
+    let key_name = verified.name.clone();
     request.extensions_mut().insert(KeyName(verified.name));
-    next.run(request).await
+    let mut response = next.run(request).await;
+    response.extensions_mut().insert(LogKeyName(key_name));
+    response
+}
+
+async fn observe_http(State(app): State<Arc<App>>, request: Request, next: Next) -> Response {
+    let started = Instant::now();
+    let method = request.method().clone();
+    let matched_route = request
+        .extensions()
+        .get::<MatchedPath>()
+        .map(|p| p.as_str().to_owned());
+
+    let response = next.run(request).await;
+    let status = response.status().as_u16();
+    let latency_ms = started.elapsed().as_millis() as u64;
+    let key = response
+        .extensions()
+        .get::<LogKeyName>()
+        .map(|k| k.0.as_str())
+        .unwrap_or("-");
+    let route_label = matched_route.as_deref().unwrap_or("<unmatched>");
+
+    app.self_metrics
+        .record_http_request(&method, matched_route.as_deref(), status, latency_ms);
+
+    if status >= 500 {
+        tracing::error!(
+            method = %method,
+            route = route_label,
+            status,
+            latency_ms,
+            key,
+            "http request"
+        );
+    } else if status == 401 || status == 403 {
+        tracing::warn!(
+            method = %method,
+            route = route_label,
+            status,
+            latency_ms,
+            key,
+            "http request"
+        );
+    } else if matches!(route_label, "/api/health" | "/api/ready") && status < 400 {
+        tracing::debug!(
+            method = %method,
+            route = route_label,
+            status,
+            latency_ms,
+            "http request"
+        );
+    } else {
+        tracing::info!(
+            method = %method,
+            route = route_label,
+            status,
+            latency_ms,
+            key,
+            "http request"
+        );
+    }
+    response
+}
+
+async fn not_found(State(app): State<Arc<App>>, method: Method) -> Response {
+    app.self_metrics
+        .record_http_request(&method, None, StatusCode::NOT_FOUND.as_u16(), 0);
+    tracing::debug!(
+        method = %method,
+        route = "<unmatched>",
+        status = 404u16,
+        "http request"
+    );
+    ApiError(StatusCode::NOT_FOUND, "no such route".into()).into_response()
 }
 
 /// `url` with its host replaced: `http://spark-0:7777/v1` and `192.0.2.11` give
@@ -535,6 +628,85 @@ async fn ready(State(app): State<Arc<App>>) -> Response {
         StatusCode::SERVICE_UNAVAILABLE
     };
     (code, Json(body)).into_response()
+}
+
+#[derive(Deserialize)]
+struct SelfMetricsQuery {
+    format: Option<String>,
+}
+
+/// Auth-gated (`read` scope) self-metrics endpoint exposing Uplink's own operational counters
+/// and gauges in Prometheus 0.0.4 text format (default) or JSON (`?format=json` /
+/// `Accept: application/json`) (CR-12).
+async fn get_self_metrics(
+    State(app): State<Arc<App>>,
+    Query(query): Query<SelfMetricsQuery>,
+    headers: axum::http::HeaderMap,
+) -> Response {
+    let want_json = match query.format.as_deref().map(str::trim) {
+        Some(f) if f.eq_ignore_ascii_case("json") => true,
+        Some(f)
+            if f.eq_ignore_ascii_case("prometheus")
+                || f.eq_ignore_ascii_case("prom")
+                || f.eq_ignore_ascii_case("text") =>
+        {
+            false
+        }
+        Some(other) => {
+            return ApiError(
+                StatusCode::BAD_REQUEST,
+                format!("unsupported format '{other}' (expected 'prometheus' or 'json')"),
+            )
+            .into_response();
+        }
+        None => headers
+            .get(header::ACCEPT)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|accept| {
+                accept.contains("application/json") && !accept.contains("text/plain")
+            }),
+    };
+
+    let (stream_alive, stream_samples, stream_restarts) = app.store.stream_counters();
+    let (openai_active, openai_requests, openai_errors) = app.openai.counters();
+    let (keys_configured, keys_active) = {
+        let keys = app.keys.lock().unwrap_or_else(|e| e.into_inner());
+        (keys.entries().len(), keys.active_count())
+    };
+    let mut sse_subscribers = std::collections::BTreeMap::new();
+    sse_subscribers.insert("metrics", app.store.subscriber_count());
+    sse_subscribers.insert("operation", app.control.subscriber_count());
+    sse_subscribers.insert("audit", app.audit.subscriber_count());
+    sse_subscribers.insert("benchmark", app.bench.subscriber_count());
+    sse_subscribers.insert("maintenance", app.maint.subscriber_count());
+    sse_subscribers.insert("downloads", app.catalog.subscriber_count());
+
+    let snapshot = app.self_metrics.snapshot(LiveSelfMetrics {
+        metrics_stream_alive: stream_alive,
+        metrics_stream_samples: stream_samples,
+        metrics_stream_restarts: stream_restarts,
+        operation_running: app.control.running().is_some(),
+        sse_subscribers,
+        gateway_hooks: app.gateway.hook_counters(&app.config.gateway_hooks),
+        openai_active_streams: openai_active,
+        openai_requests_total: openai_requests,
+        openai_errors_total: openai_errors,
+        api_keys_configured: keys_configured,
+        api_keys_active: keys_active,
+    });
+
+    if want_json {
+        Json(snapshot.to_json()).into_response()
+    } else {
+        (
+            [(
+                header::CONTENT_TYPE,
+                "text/plain; version=0.0.4; charset=utf-8",
+            )],
+            snapshot.to_prometheus(),
+        )
+            .into_response()
+    }
 }
 
 /// Nodes with their memory, GPUs and the groups holding them, from the metrics stream; the
@@ -3335,12 +3507,14 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/api/full/restart", post(full_restart))
         .route("/api/metrics", get(metrics))
         .route("/api/metrics/stream", get(stream))
+        .route("/api/self-metrics", get(get_self_metrics))
         .route_layer(middleware::from_fn_with_state(app.clone(), authorize));
     Router::new()
         .route("/api/health", get(health))
         .route("/api/ready", get(ready))
         .merge(protected)
-        .fallback(|| async { ApiError(StatusCode::NOT_FOUND, "no such route".into()) })
+        .route_layer(middleware::from_fn_with_state(app.clone(), observe_http))
+        .fallback(not_found)
         .layer(DefaultBodyLimit::max(256 * 1024))
         .with_state(app)
 }
@@ -6695,8 +6869,8 @@ RECIPE = Recipe(
 
         assert_eq!(
             pairs.len(),
-            65,
-            "expected 65 protected (method, path) pairs in api::router(), got {}: {pairs:?}",
+            66,
+            "expected 66 protected (method, path) pairs in api::router(), got {}: {pairs:?}",
             pairs.len()
         );
         let (mut read_n, mut ctrl_n, mut admin_n) = (0usize, 0usize, 0usize);
@@ -6710,7 +6884,7 @@ RECIPE = Recipe(
                 KeyScope::Admin => admin_n += 1,
             }
         }
-        assert_eq!((read_n, ctrl_n, admin_n), (33, 17, 15));
+        assert_eq!((read_n, ctrl_n, admin_n), (34, 17, 15));
         // Unclassified routes fail closed to Admin.
         assert_eq!(
             required_scope_explicit(&Method::POST, "/api/future-unclassified"),
@@ -6720,5 +6894,179 @@ RECIPE = Recipe(
             required_scope(&Method::POST, "/api/future-unclassified"),
             KeyScope::Admin
         );
+    }
+
+    #[tokio::test]
+    async fn self_metrics_exposes_prometheus_and_json_behind_read_auth() {
+        let dir = std::env::temp_dir().join(format!("chaldea-self-metrics-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let mut keys = Keys::open(&dir).unwrap();
+        let read_secret = keys
+            .create_with_options("viewer", KeyScope::Read, None)
+            .unwrap();
+        let _admin_secret = keys
+            .create_with_options("boss", KeyScope::Admin, None)
+            .unwrap();
+        let store = Arc::new(crate::metrics::tests::recorded());
+        let app = Arc::new(App::new(
+            Config::default(),
+            Flare::cli(PathBuf::from("flare"), None, vec![]),
+            store,
+            keys,
+            Some("0.22.0".into()),
+            dir.clone(),
+        ));
+        let router = router(app);
+
+        // 1. Unauthenticated /api/self-metrics is rejected with 401 and increments unauthorized.
+        let res = router
+            .clone()
+            .oneshot(
+                axum::http::Request::builder()
+                    .uri("/api/self-metrics")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+
+        // 2. Unauthenticated /api/health succeeds and is tracked under its matched route.
+        let res = router
+            .clone()
+            .oneshot(
+                axum::http::Request::builder()
+                    .uri("/api/health")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+
+        // 3. Read key attempting a control mutation gets 403 and increments forbidden.
+        let res = router
+            .clone()
+            .oneshot(
+                axum::http::Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/groups/g/start")
+                    .header(header::AUTHORIZATION, format!("Bearer {read_secret}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::FORBIDDEN);
+
+        // 4. Unmatched path and custom HTTP verb are bounded to "<unmatched>" and "OTHER".
+        let res = router
+            .clone()
+            .oneshot(
+                axum::http::Request::builder()
+                    .uri("/api/does-not-exist-12345")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::NOT_FOUND);
+
+        let custom_method = Method::from_bytes(b"PROPFIND").unwrap();
+        let res = router
+            .clone()
+            .oneshot(
+                axum::http::Request::builder()
+                    .method(custom_method)
+                    .uri("/api/health")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::METHOD_NOT_ALLOWED);
+
+        // 5. Default format with read key returns Prometheus 0.0.4 text exposition.
+        let res = router
+            .clone()
+            .oneshot(
+                axum::http::Request::builder()
+                    .uri("/api/self-metrics")
+                    .header(header::AUTHORIZATION, format!("Bearer {read_secret}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        assert_eq!(
+            res.headers()
+                .get(header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok()),
+            Some("text/plain; version=0.0.4; charset=utf-8")
+        );
+        let bytes = res.into_body().collect().await.unwrap().to_bytes();
+        let prom = String::from_utf8(bytes.to_vec()).unwrap();
+        assert!(prom.contains("# TYPE chaldea_http_requests_total counter"));
+        assert!(prom.contains(
+            "chaldea_http_requests_total{method=\"GET\",route=\"/api/health\",status_class=\"2xx\"} 1"
+        ));
+        assert!(prom.contains(
+            "chaldea_http_requests_total{method=\"GET\",route=\"<unmatched>\",status_class=\"4xx\"} 1"
+        ));
+        assert!(prom.contains(
+            "chaldea_http_requests_total{method=\"OTHER\",route=\"/api/health\",status_class=\"4xx\"} 1"
+        ));
+        assert!(prom.contains("chaldea_http_auth_failures_total{reason=\"unauthorized\"} 1"));
+        assert!(prom.contains("chaldea_http_auth_failures_total{reason=\"forbidden\"} 1"));
+        assert!(prom.contains("chaldea_api_keys_configured 2"));
+        assert!(prom.contains("chaldea_api_keys_active 2"));
+        // Secrets and key names must never appear in self-metrics output.
+        assert!(!prom.contains(&read_secret));
+        assert!(!prom.contains("viewer"));
+        assert!(!prom.contains("boss"));
+
+        // 6. ?format=json and Accept: application/json return structured JSON.
+        for (uri, accept) in [
+            ("/api/self-metrics?format=json", None),
+            ("/api/self-metrics", Some("application/json")),
+        ] {
+            let mut req = axum::http::Request::builder()
+                .uri(uri)
+                .header(header::AUTHORIZATION, format!("Bearer {read_secret}"));
+            if let Some(a) = accept {
+                req = req.header(header::ACCEPT, a);
+            }
+            let res = router
+                .clone()
+                .oneshot(req.body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(res.status(), StatusCode::OK);
+            let body: Value =
+                serde_json::from_slice(&res.into_body().collect().await.unwrap().to_bytes())
+                    .unwrap();
+            assert_eq!(body["http"]["auth_failures"]["unauthorized"], 1);
+            assert_eq!(body["http"]["auth_failures"]["forbidden"], 1);
+            assert_eq!(body["api_keys"]["configured"], 2);
+            assert_eq!(body["api_keys"]["active"], 2);
+        }
+
+        // 7. Unsupported ?format= returns 400 Bad Request.
+        let res = router
+            .oneshot(
+                axum::http::Request::builder()
+                    .uri("/api/self-metrics?format=xml")
+                    .header(header::AUTHORIZATION, format!("Bearer {read_secret}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

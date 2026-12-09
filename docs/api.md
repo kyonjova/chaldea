@@ -87,6 +87,7 @@ Only one cluster control operation runs at a time (`409` with the active
 |---|---|---|
 | `/api/metrics?window=600&group=NAME` | `GET` | Live cluster snapshot plus columnar time-series history (up to `3600` seconds) for nodes and serving groups, including peak rates and enriched Prometheus `detail` (step ms, per-depth MTP, CUDA graphs, prefix cache, dynamic `engram` & `kv_codec`). |
 | `/api/metrics/stream` | `GET` | **SSE (`sample`).** Emits the live view immediately and on every 1 Hz sample. |
+| `/api/self-metrics` | `GET` | **Auth-gated (`read` scope).** Uplink's own operational counters & gauges (HTTP requests/latency by matched route, auth failures, SSE subscribers, metrics stream health/restarts, supervised task restarts, operation outcomes, gateway hooks, OpenAI router, active keys). Returns Prometheus `0.0.4` text format by default, or JSON via `?format=json` / `Accept: application/json`. |
 
 ---
 

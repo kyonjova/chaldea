@@ -735,6 +735,10 @@ impl Bench {
         self.events.subscribe()
     }
 
+    pub fn subscriber_count(&self) -> usize {
+        self.events.receiver_count()
+    }
+
     pub fn cancel(&self, key: &str) -> Result<BenchmarkRun, String> {
         let mut state = self.state.lock().unwrap();
         let BenchState {

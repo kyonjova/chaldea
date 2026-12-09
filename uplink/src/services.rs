@@ -331,7 +331,7 @@ impl ServiceRegistry {
             if validate_service_config(svc, true).is_ok() {
                 static_entries.insert(svc.id.clone(), svc.clone());
             } else {
-                eprintln!("uplink: ignoring invalid [[service]] entry '{}'", svc.id);
+                tracing::warn!(service_id = %svc.id, "ignoring invalid [[service]] entry");
             }
         }
         let mut dynamic_entries = BTreeMap::new();

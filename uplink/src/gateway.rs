@@ -299,6 +299,22 @@ impl GatewayState {
             "hooks": hook_rows,
         })
     }
+
+    /// Snapshot `(effective_name, deliveries, failures)` for every configured gateway hook.
+    pub fn hook_counters(&self, hooks: &[GatewayHookConfig]) -> Vec<(String, u64, u64)> {
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        effective_hook_names(hooks)
+            .into_iter()
+            .map(|name| {
+                let rec = inner.records.get(&name);
+                (
+                    name,
+                    rec.map_or(0, |r| r.deliveries),
+                    rec.map_or(0, |r| r.failures),
+                )
+            })
+            .collect()
+    }
 }
 
 /// Redact userinfo and secret path/query tokens from outbound notification/webhook URLs
@@ -399,9 +415,12 @@ pub async fn fire_hooks(
             if !delivery.ok
                 && let Some(err) = &delivery.error
             {
-                eprintln!(
-                    "uplink: gateway hook '{}' ({}) failed: {err}",
-                    delivery.name, delivery.kind
+                tracing::warn!(
+                    hook = %delivery.name,
+                    kind = %delivery.kind,
+                    status_code = ?delivery.status_code,
+                    error = %err,
+                    "gateway hook failed"
                 );
             }
             state.record_delivery(event, at, &delivery);

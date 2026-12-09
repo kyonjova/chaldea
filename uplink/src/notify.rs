@@ -61,7 +61,7 @@ pub async fn send(
         ))
     };
     if let Err(err) = &result {
-        eprintln!("uplink: notification failed: {err}");
+        tracing::warn!(error = %err, "notification delivery failed");
     }
     result
 }

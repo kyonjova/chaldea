@@ -83,6 +83,10 @@ impl AuditBus {
         self.events.subscribe()
     }
 
+    pub fn subscriber_count(&self) -> usize {
+        self.events.receiver_count()
+    }
+
     /// Ensure `at` and `category` are populated, rotate `audit.jsonl` per [`RetentionConfig`],
     /// append one JSON line, and broadcast to live SSE subscribers.
     pub async fn record(
@@ -121,7 +125,7 @@ impl AuditBus {
         }
         .await;
         if let Err(error) = written {
-            eprintln!("uplink: cannot write {}: {error}", path.display());
+            tracing::warn!(path = %path.display(), error = %error, "cannot write audit log");
         }
         let _ = self.events.send(entry);
     }

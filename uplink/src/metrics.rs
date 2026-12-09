@@ -791,6 +791,22 @@ impl Store {
         self.ticks.subscribe()
     }
 
+    pub fn subscriber_count(&self) -> usize {
+        self.ticks.receiver_count()
+    }
+
+    /// Snapshot `(alive, samples, restarts)` for self-metrics.
+    pub fn stream_counters(&self) -> (bool, u64, u64) {
+        let inner = self.inner.lock().unwrap();
+        (
+            inner
+                .received
+                .is_some_and(|received| received.elapsed() < STALE),
+            inner.samples,
+            inner.restarts,
+        )
+    }
+
     /// State of the watch child for the health route.
     pub fn stream(&self) -> Value {
         self.inner.lock().unwrap().stream()
@@ -1110,8 +1126,9 @@ pub async fn supervise(flare: Flare, store: Arc<Store>) {
                 if n == 0
                     && let Some(wire) = flare.wire.as_ref().filter(|w| w.is_available())
                 {
-                    eprintln!(
-                        "uplink: flare orbit metrics --watch {why}; switching to native Orbit wire protocol"
+                    tracing::info!(
+                        reason = %why,
+                        "flare orbit metrics --watch exited without samples; switching to native Orbit wire protocol"
                     );
                     let (wn, wwhy) = wire.watch_once(&store).await;
                     (wn, format!("orbit wire metrics {wwhy}"))
@@ -1120,7 +1137,11 @@ pub async fn supervise(flare: Flare, store: Arc<Store>) {
                 }
             }
         };
-        eprintln!("uplink: {reason}; restarting in {delay:?}");
+        tracing::warn!(
+            reason = %reason,
+            restart_delay_ms = delay.as_millis() as u64,
+            "metrics stream stopped; restarting"
+        );
         store.stopped(reason);
         tokio::time::sleep(delay).await;
         delay = if delivered > 0 {

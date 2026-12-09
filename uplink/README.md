@@ -31,8 +31,8 @@ chaldea uplink --detach
 | `chaldea doctor [--json] [--fix]` | Checks config, API key/TLS permissions, `flare`, `orbit.toml`, peer SSH reachability, ConnectX-7 RDMA links, models storage, tools, services, and helper script parity (`--fix` / `--sync-helpers` updates `chaldea-drop-caches`, `chaldea-spark-update`, `comfy`, and sudoers locally + across peers) |
 | `chaldea update [--repo DIR] [--force] [--no-restart] [--allow-dirty]` | Auto-detects the `chaldea` git checkout, runs `git pull --ff-only`, builds the release binary, atomically installs it, restarts `chaldea-uplink.service` if active, and prints `chaldea --version` + `uplink status` |
 | `chaldea uninstall [--purge-config] [--yes]` | Stops Uplink, disables/removes the systemd user unit and runtime state (and optionally purges `<config-dir>`) |
-| `chaldea uplink [--listen ADDR] [--flare PATH] [--cluster NAME]` | Serves in the foreground until Ctrl-C |
-| `chaldea uplink --detach ...` | Serves in the background; output goes to `~/.local/state/chaldea/uplink.log` |
+| `chaldea uplink [--listen ADDR] [--flare PATH] [--cluster NAME] [--log-format text\|json] [--log-level FILTER]` | Serves in the foreground until Ctrl-C with structured `tracing` logs on `stderr` (also respects `CHALDEA_LOG_FORMAT` and `RUST_LOG`) |
+| `chaldea uplink --detach ...` | Serves in the background; structured output goes to `~/.local/state/chaldea/uplink.log` |
 | `chaldea uplink stop` | Stops the running server |
 | `chaldea uplink status` | Shows running PID and probes local `/api/health` (exit 3 when stopped) |
 | `chaldea top [--url URL] [--key KEY] [--ca-cert PATH] [--theme NAME]` | Opens the interactive multi-node terminal cockpit (`--demo` previews without a server, `--once` prints one frame; `Tab`/`[`/`]` switches concurrent models) |
@@ -202,6 +202,7 @@ milliseconds, sizes are bytes.
 | `GET /api/groups` | Saved groups with state, served model name, URL, and the running launch with its ranks and whether rank zero serves; retained runs that exited; unreachable nodes |
 | `GET /api/metrics?window=SECONDS&group=NAME` | The live view plus columns of history (default 600 s, at most 3600 s) for groups and nodes |
 | `GET /api/metrics/stream` | Server-sent `sample` events, one per second, with the live view |
+| `GET /api/self-metrics[?format=prometheus\|json]` | Auth-gated (`read` scope) Uplink operational self-metrics in Prometheus `0.0.4` text format (default) or JSON |
 | `POST /api/groups/NAME/start` | Starts a saved group. 409 with `holders` when other groups hold its nodes |
 | `POST /api/groups/NAME/stop` | Stops a running group. Accepts `{"drain": true, "drain_timeout_seconds": 120}` to wait in phase `"draining"` until requests finish, or `{"force": true}` to stop immediately |
 | `POST /api/groups/build-command` | Validates a structured `OrbitRunSpec` and returns the exact allowlisted `flare orbit run` command/args (supporting dynamic `--nodes`, `--name`, `--persistent`, Engram/MTP/KV-codec flags, CX-7 RDMA link-down warnings, and `--dry-run`) without editing `orbit.toml` |

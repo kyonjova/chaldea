@@ -270,9 +270,10 @@ impl Keys {
                     self.stamp = stamp;
                 }
                 Err(error) => {
-                    eprintln!(
-                        "uplink: ignoring malformed {} (keeping previous keys): {error}",
-                        self.path.display()
+                    tracing::warn!(
+                        path = %self.path.display(),
+                        error = %error,
+                        "ignoring malformed keys.toml (keeping previous keys)"
                     );
                 }
             },
@@ -498,8 +499,16 @@ impl Keys {
 
     /// Whether at least one key in the keyring is currently unexpired.
     pub fn has_active_key(&self) -> bool {
+        self.active_count() > 0
+    }
+
+    /// Number of currently unexpired keys in the keyring.
+    pub fn active_count(&self) -> usize {
         let now = now_unix_secs();
-        self.entries.iter().any(|entry| !entry.is_expired_at(now))
+        self.entries
+            .iter()
+            .filter(|entry| !entry.is_expired_at(now))
+            .count()
     }
 }
 

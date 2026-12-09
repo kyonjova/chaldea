@@ -67,6 +67,17 @@ impl Default for OpenAiRouterState {
     }
 }
 
+impl OpenAiRouterState {
+    /// Snapshot `(active_streams, requests_total, errors_total)` for self-metrics.
+    pub fn counters(&self) -> (u64, u64, u64) {
+        (
+            self.active_streams.load(Ordering::Relaxed),
+            self.requests_total.load(Ordering::Relaxed),
+            self.errors_total.load(Ordering::Relaxed),
+        )
+    }
+}
+
 struct ActiveStreamGuard {
     active_streams: Arc<AtomicU64>,
     group_inflight: InflightGuard,

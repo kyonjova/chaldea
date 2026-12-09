@@ -115,7 +115,7 @@ impl TlsListener {
                     Ok(pair) => pair,
                     Err(err) => {
                         drop(permit);
-                        eprintln!("uplink: TCP accept error: {err}");
+                        tracing::warn!(error = %err, "TCP accept error");
                         tokio::time::sleep(Duration::from_millis(50)).await;
                         continue;
                     }
@@ -134,10 +134,10 @@ impl TlsListener {
                             .await;
                         }
                         Ok(Err(err)) => {
-                            eprintln!("uplink: TLS handshake failed from {addr}: {err}");
+                            tracing::warn!(peer = %addr, error = %err, "TLS handshake failed");
                         }
                         Err(_) => {
-                            eprintln!("uplink: TLS handshake timed out from {addr}");
+                            tracing::warn!(peer = %addr, "TLS handshake timed out");
                         }
                     }
                 });
@@ -168,7 +168,7 @@ impl Listener for TlsListener {
             None => {
                 // Trigger graceful shutdown if the accept pump ever terminates so the daemon
                 // exits cleanly rather than hanging silently on a bound port (CR-9).
-                eprintln!("uplink: TLS accept pump closed unexpectedly; initiating shutdown");
+                tracing::error!("TLS accept pump closed unexpectedly; initiating shutdown");
                 if let Some(tx) = &self.shutdown_tx {
                     let _ = tx.send(true);
                 }

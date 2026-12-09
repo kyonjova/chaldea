@@ -47,7 +47,7 @@ enum StepError {
     Cancelled(String),
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum OperationKind {
     Start,
@@ -109,7 +109,7 @@ impl std::fmt::Display for OperationKind {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum OperationState {
     Running,
@@ -263,17 +263,18 @@ impl PersistedOperation {
                 } else {
                     OperationKind::Launch
                 };
-                eprintln!(
-                    "chaldea uplink: persisted last-operation.json had unrecognized kind {:?}; recovering as {}",
-                    self.kind, fallback
+                tracing::warn!(
+                    raw_kind = %self.kind,
+                    recovered_kind = %fallback,
+                    "persisted last-operation.json had unrecognized kind"
                 );
                 fallback
             });
         let state = serde_json::from_value::<OperationState>(Value::String(self.state.clone()))
             .unwrap_or_else(|_| {
-                eprintln!(
-                    "chaldea uplink: persisted last-operation.json had unrecognized state {:?}; recovering as failed",
-                    self.state
+                tracing::warn!(
+                    raw_state = %self.state,
+                    "persisted last-operation.json had unrecognized state; recovering as failed"
                 );
                 OperationState::Failed
             });
@@ -298,9 +299,10 @@ impl PersistedOperation {
                 } else {
                     OperationPhase::Interrupted
                 };
-                eprintln!(
-                    "chaldea uplink: persisted last-operation.json had unrecognized phase {:?}; recovering as {}",
-                    self.phase, fallback
+                tracing::warn!(
+                    raw_phase = %self.phase,
+                    recovered_phase = %fallback,
+                    "persisted last-operation.json had unrecognized phase"
                 );
                 fallback
             });
@@ -400,9 +402,10 @@ impl Control {
                     current = Some(op);
                 }
                 Err(err) => {
-                    eprintln!(
-                        "chaldea uplink: could not parse {}: {err}",
-                        persist_path.display()
+                    tracing::warn!(
+                        path = %persist_path.display(),
+                        error = %err,
+                        "could not parse persisted last-operation.json"
                     );
                     if let Ok(val) = serde_json::from_str::<Value>(&text)
                         && let Some(id) = val.get("id").and_then(Value::as_u64)
@@ -453,6 +456,12 @@ impl Control {
                 })
         };
         if let Some(op) = updated {
+            tracing::warn!(
+                op_id = op.id,
+                kind = %op.kind,
+                group = %op.group,
+                "marked running operation interrupted on shutdown"
+            );
             self.persist_if_enabled(&op);
             let _ = self.events.send(OperationEvent::State(Box::new(op)));
         }
@@ -463,6 +472,10 @@ impl Control {
 
     pub fn subscribe(&self) -> broadcast::Receiver<OperationEvent> {
         self.events.subscribe()
+    }
+
+    pub fn subscriber_count(&self) -> usize {
+        self.events.receiver_count()
     }
 
     /// The running operation, if one is currently in progress.
@@ -1593,6 +1606,39 @@ async fn carry(app: Arc<App>, operation: Operation, plan: Plan, mut cancel: Canc
             operation
         });
     if let Some(finished) = &finished_snapshot {
+        app.self_metrics
+            .record_operation_outcome(finished.kind, finished.state);
+        let duration_ms = finished
+            .finished_at
+            .unwrap_or(finished_at)
+            .saturating_sub(finished.started_at);
+        match finished.state {
+            OperationState::Succeeded => {
+                tracing::info!(
+                    op_id = finished.id,
+                    kind = %finished.kind,
+                    group = %finished.group,
+                    state = %finished.state,
+                    phase = %finished.phase,
+                    duration_ms,
+                    requested_by = %finished.requested_by,
+                    "operation finished"
+                );
+            }
+            OperationState::Failed | OperationState::Cancelled | OperationState::Running => {
+                tracing::warn!(
+                    op_id = finished.id,
+                    kind = %finished.kind,
+                    group = %finished.group,
+                    state = %finished.state,
+                    phase = %finished.phase,
+                    duration_ms,
+                    requested_by = %finished.requested_by,
+                    error = finished.error.as_deref().unwrap_or(""),
+                    "operation finished"
+                );
+            }
+        }
         audit(&app, finished, audit_event).await;
     }
     app.control.update(id, apply_outcome);
@@ -1712,9 +1758,15 @@ async fn run_exit_watcher_with_rx(
                         format!(" [memory at exit: {}]", parts.join(", "))
                     };
                     let model = event.model.as_deref().unwrap_or(&event.group);
-                    eprintln!(
-                        "uplink: unexpected exit of serving group {} ({model}, launch {}): {exit_note}{mem_note}",
-                        event.group, event.launch
+                    tracing::warn!(
+                        group = %event.group,
+                        model = %model,
+                        launch = %event.launch,
+                        exit = ?event.exit,
+                        likely_oom = event.likely_oom,
+                        reason = %exit_note,
+                        memory = %mem_note.trim(),
+                        "unexpected exit of serving group"
                     );
                     app.record_audit(
                         "control",
@@ -3473,6 +3525,14 @@ pub async fn remove_group(app: &Arc<App>, name: &str, key: &str) -> Result<Value
         finished_at: Some(now_millis()),
         log: Vec::new(),
     };
+    app.self_metrics
+        .record_operation_outcome(OperationKind::Remove, OperationState::Succeeded);
+    tracing::info!(
+        kind = %op.kind,
+        group = %op.group,
+        requested_by = %op.requested_by,
+        "removed saved group"
+    );
     audit(app, &op, "removed").await;
     Ok(json!({ "removed": name }))
 }

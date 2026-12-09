@@ -1658,6 +1658,10 @@ impl CatalogState {
         self.events.subscribe()
     }
 
+    pub fn subscriber_count(&self) -> usize {
+        self.events.receiver_count()
+    }
+
     pub fn cancel_download(&self, key: &str) -> Result<DownloadJob, CatalogError> {
         let inner = self.downloads.lock().unwrap();
         let Some(job) = inner

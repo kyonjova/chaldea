@@ -20,6 +20,7 @@ mod maint;
 mod metrics;
 mod notify;
 mod nvml;
+mod observability;
 mod openai;
 mod orbit;
 mod prom;
@@ -332,6 +333,14 @@ struct Uplink {
     /// Run in the background, writing output to ~/.local/state/chaldea/uplink.log.
     #[arg(long)]
     detach: bool,
+
+    /// Daemon log format: text (default) or json [env: CHALDEA_LOG_FORMAT].
+    #[arg(long, value_name = "FORMAT")]
+    log_format: Option<String>,
+
+    /// Tracing log filter override (e.g. debug, info, warn, or a RUST_LOG directive).
+    #[arg(long, value_name = "FILTER")]
+    log_level: Option<String>,
 }
 
 #[derive(Subcommand)]
@@ -848,8 +857,23 @@ fn status(directory: &Path, state_dir: &Path) -> Result<ExitCode, Failure> {
     })
 }
 
+fn resolve_log_format(explicit: Option<&str>) -> Result<observability::LogFormat, Failure> {
+    if let Some(raw) = explicit {
+        return observability::LogFormat::parse(raw).map_err(Into::into);
+    }
+    if let Ok(env_val) = std::env::var("CHALDEA_LOG_FORMAT")
+        && !env_val.trim().is_empty()
+    {
+        return observability::LogFormat::parse(&env_val).map_err(Into::into);
+    }
+    Ok(observability::LogFormat::Text)
+}
+
 /// Start this executable again without `--detach`, detached from the terminal.
 fn detach(config_dir: Option<&Path>, state_dir: &Path, uplink: &Uplink) -> Result<(), Failure> {
+    // Validate logging options up front so bad flags fail fast before spawning a daemon.
+    let resolved_format = resolve_log_format(uplink.log_format.as_deref())?;
+    observability::build_env_filter(uplink.log_level.as_deref())?;
     if let Some(pid) = running_pid(state_dir) {
         return Err(format!("uplink is already running (pid {pid})").into());
     }
@@ -884,6 +908,10 @@ fn detach(config_dir: Option<&Path>, state_dir: &Path, uplink: &Uplink) -> Resul
     }
     if let Some(cluster) = &uplink.cluster {
         command.arg("--cluster").arg(cluster);
+    }
+    command.arg("--log-format").arg(resolved_format.as_str());
+    if let Some(level) = &uplink.log_level {
+        command.arg("--log-level").arg(level);
     }
     command
         .stdin(std::process::Stdio::null())
@@ -960,7 +988,11 @@ fn detach(config_dir: Option<&Path>, state_dir: &Path, uplink: &Uplink) -> Resul
 /// Supervise a long-lived background task: catches panics and unexpected exits, logs them,
 /// and restarts with bounded exponential backoff (1s..30s) so no telemetry/watcher loop can
 /// die silently (CR-15). Dropping or aborting the returned handle aborts the active child task.
-fn spawn_supervised<F, Fut>(name: &'static str, mut factory: F) -> tokio::task::JoinHandle<()>
+fn spawn_supervised<F, Fut>(
+    name: &'static str,
+    self_metrics: Arc<observability::SelfMetrics>,
+    mut factory: F,
+) -> tokio::task::JoinHandle<()>
 where
     F: FnMut() -> Fut + Send + 'static,
     Fut: std::future::Future<Output = ()> + Send + 'static,
@@ -982,16 +1014,23 @@ where
             }
             match result {
                 Ok(()) => {
-                    eprintln!(
-                        "uplink: supervised task '{name}' exited unexpectedly; restarting in {}s",
-                        backoff.as_secs()
+                    self_metrics.record_supervised_restart(name);
+                    tracing::warn!(
+                        task = name,
+                        outcome = "exited",
+                        backoff_secs = backoff.as_secs(),
+                        "supervised background task exited unexpectedly; restarting"
                     );
                 }
                 Err(err) if err.is_cancelled() => break,
                 Err(err) => {
-                    eprintln!(
-                        "uplink: supervised task '{name}' panicked ({err}); restarting in {}s",
-                        backoff.as_secs()
+                    self_metrics.record_supervised_restart(name);
+                    tracing::error!(
+                        task = name,
+                        outcome = "panicked",
+                        error = %err,
+                        backoff_secs = backoff.as_secs(),
+                        "supervised background task panicked; restarting"
                     );
                 }
             }
@@ -1011,6 +1050,9 @@ async fn shutdown_signal() {
 }
 
 async fn serve(directory: PathBuf, state_dir: PathBuf, uplink: Uplink) -> Result<(), Failure> {
+    let log_format = resolve_log_format(uplink.log_format.as_deref())?;
+    observability::init_logging(log_format, uplink.log_level.as_deref())?;
+
     let mut config = Config::load(&directory)?;
     if let Some(listen) = uplink.listen {
         config.listen = listen;
@@ -1030,9 +1072,9 @@ async fn serve(directory: PathBuf, state_dir: PathBuf, uplink: Uplink) -> Result
         .into());
     }
     if !keys.has_active_key() {
-        eprintln!(
-            "uplink: WARNING: all API keys in {} are expired; create a new key with `chaldea key new <name>` or reactivate an existing one with `chaldea key expire <name> --no-expiry` (or `chaldea key reset <name> --no-expiry`)",
-            keys.path().display()
+        tracing::warn!(
+            keys_path = %keys.path().display(),
+            "all API keys are expired; create a new key with `chaldea key new <name>` or reactivate one with `chaldea key expire <name> --no-expiry`"
         );
     }
     if let Some(pid) = running_pid(&state_dir)
@@ -1055,9 +1097,9 @@ async fn serve(directory: PathBuf, state_dir: PathBuf, uplink: Uplink) -> Result
     };
     let version = flare.version().await;
     if version.is_none() {
-        eprintln!(
-            "uplink: `{} --version` did not run; set flare in uplink.toml or pass --flare",
-            flare.program.display()
+        tracing::warn!(
+            program = %flare.program.display(),
+            "flare --version did not run; set flare in uplink.toml or pass --flare"
         );
     }
     let tls_acceptor = config.tls.as_ref().map(tls::load_acceptor).transpose()?;
@@ -1066,33 +1108,40 @@ async fn serve(directory: PathBuf, state_dir: PathBuf, uplink: Uplink) -> Result
         .map_err(|error| format!("cannot listen on {}: {error}", config.listen))?;
     let address = listener.local_addr()?;
     if tls_acceptor.is_none() && !address.ip().is_loopback() {
-        eprintln!(
-            "uplink: listening beyond loopback without TLS; configure [tls] (see `chaldea tls init`) or keep {address} on a trusted network"
+        tracing::warn!(
+            listen = %address,
+            "listening beyond loopback without TLS; configure [tls] (see `chaldea tls init`) or keep on a trusted network"
         );
     }
     fs::create_dir_all(&state_dir)?;
     config::init_private_tmp_dir(&state_dir);
     let swept = config::sweep_stale_curl_configs(&state_dir);
     if swept > 0 {
-        eprintln!("uplink: swept {swept} stale curl credential temp file(s)");
+        tracing::info!(
+            swept,
+            "swept stale curl credential temp files from previous run"
+        );
     }
     write_pid_file(&state_dir)?;
 
+    let self_metrics = Arc::new(observability::SelfMetrics::default());
     let store = Arc::new(metrics::Store::new());
     let mut supervised_tasks: Vec<tokio::task::JoinHandle<()>> = Vec::new();
     {
         let flare = flare.clone();
         let store = store.clone();
-        supervised_tasks.push(spawn_supervised("metrics", move || {
-            metrics::supervise(flare.clone(), store.clone())
-        }));
+        supervised_tasks.push(spawn_supervised(
+            "metrics",
+            self_metrics.clone(),
+            move || metrics::supervise(flare.clone(), store.clone()),
+        ));
     }
     {
         let flare = flare.clone();
         let store = store.clone();
         let prom_url = config.flare_metrics_url.clone();
         let orbit_cfg = config.orbit_config.clone();
-        supervised_tasks.push(spawn_supervised("prom", move || {
+        supervised_tasks.push(spawn_supervised("prom", self_metrics.clone(), move || {
             prom::supervise(
                 flare.clone(),
                 store.clone(),
@@ -1106,13 +1155,13 @@ async fn serve(directory: PathBuf, state_dir: PathBuf, uplink: Uplink) -> Result
     if config.ssh.enabled {
         let ssh_cfg = config.ssh.clone();
         let store = store.clone();
-        supervised_tasks.push(spawn_supervised("ssh", move || {
+        supervised_tasks.push(spawn_supervised("ssh", self_metrics.clone(), move || {
             ssh::supervise(ssh_cfg.clone(), store.clone())
         }));
     }
     if let Some(comfy_cfg) = config.comfy.clone() {
         let store = store.clone();
-        supervised_tasks.push(spawn_supervised("comfy", move || {
+        supervised_tasks.push(spawn_supervised("comfy", self_metrics.clone(), move || {
             comfy::supervise(comfy_cfg.clone(), store.clone())
         }));
     }
@@ -1121,36 +1170,45 @@ async fn serve(directory: PathBuf, state_dir: PathBuf, uplink: Uplink) -> Result
         .orbit_config
         .clone()
         .or_else(|| config.orbit_config.clone());
-    let app = Arc::new(api::App::new(
-        config,
-        flare,
-        store.clone(),
-        keys,
-        version,
-        state_dir.clone(),
-    ));
+    let app = Arc::new(
+        api::App::new(
+            config,
+            flare,
+            store.clone(),
+            keys,
+            version,
+            state_dir.clone(),
+        )
+        .with_self_metrics(self_metrics.clone()),
+    );
     {
         let services = app.services.clone();
         let orbit_cfg = orbit_config.clone();
         let store = store.clone();
-        supervised_tasks.push(spawn_supervised("services", move || {
-            services::supervise(services.clone(), orbit_cfg.clone(), store.clone())
-        }));
+        supervised_tasks.push(spawn_supervised(
+            "services",
+            self_metrics.clone(),
+            move || services::supervise(services.clone(), orbit_cfg.clone(), store.clone()),
+        ));
     }
     {
         let app_c = app.clone();
-        supervised_tasks.push(spawn_supervised("exit_watcher", move || {
-            control::run_exit_watcher(app_c.clone())
-        }));
+        supervised_tasks.push(spawn_supervised(
+            "exit_watcher",
+            self_metrics.clone(),
+            move || control::run_exit_watcher(app_c.clone()),
+        ));
     }
     for warn in gateway::validate_hooks(&app.config.gateway_hooks) {
-        eprintln!("uplink: WARNING: {warn}");
+        tracing::warn!(warning = %warn, "gateway hook validation warning");
     }
     if app.config.gateway_hooks.iter().any(|h| h.enabled) {
         let app_g = app.clone();
-        supervised_tasks.push(spawn_supervised("gateway_watcher", move || {
-            gateway::run_watcher(app_g.clone())
-        }));
+        supervised_tasks.push(spawn_supervised(
+            "gateway_watcher",
+            self_metrics.clone(),
+            move || gateway::run_watcher(app_g.clone()),
+        ));
     }
     let (shutdown_tx, mut shutdown_rx) = tokio::sync::watch::channel(false);
     let shutdown_tx = Arc::new(shutdown_tx);
@@ -1175,11 +1233,14 @@ async fn serve(directory: PathBuf, state_dir: PathBuf, uplink: Uplink) -> Result
         } else {
             "open".to_owned()
         };
-        eprintln!("uplink: serving OpenAI router on http://{openai_addr}/v1 (auth: {auth_mode})");
+        tracing::info!(
+            listen = %openai_addr,
+            auth = %auth_mode,
+            "serving OpenAI router"
+        );
         if app.config.openai.require_auth && key_count == 0 {
-            eprintln!(
-                "uplink: WARNING: [openai].require_auth = true but 0 API keys are configured \
-                 (set api_keys or api_key_env); all /v1/* requests will return 503"
+            tracing::warn!(
+                "openai.require_auth is true but 0 API keys are configured (set api_keys or api_key_env); all /v1/* requests will return 503"
             );
         }
         let openai_router = openai::router(app.clone());
@@ -1197,7 +1258,13 @@ async fn serve(directory: PathBuf, state_dir: PathBuf, uplink: Uplink) -> Result
     let app_shutdown = app.clone();
     let router = api::router(app);
     let serve_result: Result<(), Failure> = if let Some(acceptor) = tls_acceptor {
-        eprintln!("uplink: serving https://{address}/api (TLS enabled; Ctrl-C stops)");
+        tracing::info!(
+            listen = %address,
+            scheme = "https",
+            tls = true,
+            log_format = log_format.as_str(),
+            "uplink serving API"
+        );
         match tls::TlsListener::new_with_shutdown(listener, acceptor, Some(shutdown_tx.clone())) {
             Ok(tls_listener) => {
                 let server = axum::serve(tls_listener, router).with_graceful_shutdown(async move {
@@ -1214,7 +1281,13 @@ async fn serve(directory: PathBuf, state_dir: PathBuf, uplink: Uplink) -> Result
             Err(err) => Err(err.into()),
         }
     } else {
-        eprintln!("uplink: serving http://{address}/api (Ctrl-C stops)");
+        tracing::info!(
+            listen = %address,
+            scheme = "http",
+            tls = false,
+            log_format = log_format.as_str(),
+            "uplink serving API"
+        );
         let server = axum::serve(listener, router).with_graceful_shutdown(async move {
             let _ = graceful_rx.wait_for(|&stopped| stopped).await;
         });
@@ -1254,7 +1327,7 @@ async fn serve(directory: PathBuf, state_dir: PathBuf, uplink: Uplink) -> Result
     local_stop.store(true, std::sync::atomic::Ordering::Relaxed);
     let _ = local_sampler.join();
     let _ = fs::remove_file(pid_file(&state_dir));
-    eprintln!("uplink: stopped");
+    tracing::info!("uplink stopped");
     serve_result
 }
 
@@ -1787,6 +1860,22 @@ mod tests {
             cli.command,
             Command::Update(ref args) if args.force && args.no_restart && !args.allow_dirty
         ));
+
+        let cli = Cli::try_parse_from([
+            "chaldea",
+            "uplink",
+            "--log-format",
+            "json",
+            "--log-level",
+            "debug",
+        ])
+        .unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::Uplink(ref u)
+                if u.log_format.as_deref() == Some("json")
+                    && u.log_level.as_deref() == Some("debug")
+        ));
     }
 
     #[test]
@@ -1829,8 +1918,9 @@ mod tests {
     async fn supervised_task_restarts_after_panic() {
         use std::sync::atomic::{AtomicUsize, Ordering};
         let runs = Arc::new(AtomicUsize::new(0));
+        let self_metrics = Arc::new(observability::SelfMetrics::default());
         let r = runs.clone();
-        let sup = spawn_supervised("panic-test", move || {
+        let sup = spawn_supervised("panic-test", self_metrics.clone(), move || {
             let r = r.clone();
             async move {
                 let n = r.fetch_add(1, Ordering::SeqCst);
@@ -1848,6 +1938,8 @@ mod tests {
             runs.load(Ordering::SeqCst) >= 2,
             "supervisor must restart panicked task"
         );
+        let snap = self_metrics.snapshot(observability::LiveSelfMetrics::default());
+        assert_eq!(snap.supervised_restarts.get("panic-test").copied(), Some(1));
         sup.abort();
     }
 
