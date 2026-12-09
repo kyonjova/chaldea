@@ -263,19 +263,33 @@ impl PersistedOperation {
                 } else {
                     OperationKind::Launch
                 };
-                tracing::warn!(
-                    raw_kind = %self.kind,
-                    recovered_kind = %fallback,
-                    "persisted last-operation.json had unrecognized kind"
-                );
+                if tracing::dispatcher::has_been_set() {
+                    tracing::warn!(
+                        raw_kind = %self.kind,
+                        recovered_kind = %fallback,
+                        "persisted last-operation.json had unrecognized kind"
+                    );
+                } else {
+                    eprintln!(
+                        "chaldea uplink: persisted last-operation.json had unrecognized kind {:?}; recovering as {}",
+                        self.kind, fallback
+                    );
+                }
                 fallback
             });
         let state = serde_json::from_value::<OperationState>(Value::String(self.state.clone()))
             .unwrap_or_else(|_| {
-                tracing::warn!(
-                    raw_state = %self.state,
-                    "persisted last-operation.json had unrecognized state; recovering as failed"
-                );
+                if tracing::dispatcher::has_been_set() {
+                    tracing::warn!(
+                        raw_state = %self.state,
+                        "persisted last-operation.json had unrecognized state; recovering as failed"
+                    );
+                } else {
+                    eprintln!(
+                        "chaldea uplink: persisted last-operation.json had unrecognized state {:?}; recovering as failed",
+                        self.state
+                    );
+                }
                 OperationState::Failed
             });
         let phase = serde_json::from_value::<OperationPhase>(Value::String(self.phase.clone()))
@@ -299,11 +313,18 @@ impl PersistedOperation {
                 } else {
                     OperationPhase::Interrupted
                 };
-                tracing::warn!(
-                    raw_phase = %self.phase,
-                    recovered_phase = %fallback,
-                    "persisted last-operation.json had unrecognized phase"
-                );
+                if tracing::dispatcher::has_been_set() {
+                    tracing::warn!(
+                        raw_phase = %self.phase,
+                        recovered_phase = %fallback,
+                        "persisted last-operation.json had unrecognized phase"
+                    );
+                } else {
+                    eprintln!(
+                        "chaldea uplink: persisted last-operation.json had unrecognized phase {:?}; recovering as {}",
+                        self.phase, fallback
+                    );
+                }
                 fallback
             });
         Operation {
@@ -402,11 +423,18 @@ impl Control {
                     current = Some(op);
                 }
                 Err(err) => {
-                    tracing::warn!(
-                        path = %persist_path.display(),
-                        error = %err,
-                        "could not parse persisted last-operation.json"
-                    );
+                    if tracing::dispatcher::has_been_set() {
+                        tracing::warn!(
+                            path = %persist_path.display(),
+                            error = %err,
+                            "could not parse persisted last-operation.json"
+                        );
+                    } else {
+                        eprintln!(
+                            "chaldea uplink: could not parse {}: {err}",
+                            persist_path.display()
+                        );
+                    }
                     if let Ok(val) = serde_json::from_str::<Value>(&text)
                         && let Some(id) = val.get("id").and_then(Value::as_u64)
                     {

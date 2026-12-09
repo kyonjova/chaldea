@@ -1128,7 +1128,7 @@ pub async fn supervise(flare: Flare, store: Arc<Store>) {
                 {
                     tracing::info!(
                         reason = %why,
-                        "flare orbit metrics --watch exited without samples; switching to native Orbit wire protocol"
+                        "flare orbit metrics --watch unavailable; switching to native Orbit wire protocol"
                     );
                     let (wn, wwhy) = wire.watch_once(&store).await;
                     (wn, format!("orbit wire metrics {wwhy}"))

@@ -270,11 +270,18 @@ impl Keys {
                     self.stamp = stamp;
                 }
                 Err(error) => {
-                    tracing::warn!(
-                        path = %self.path.display(),
-                        error = %error,
-                        "ignoring malformed keys.toml (keeping previous keys)"
-                    );
+                    if tracing::dispatcher::has_been_set() {
+                        tracing::warn!(
+                            path = %self.path.display(),
+                            error = %error,
+                            "ignoring malformed keys.toml (keeping previous keys)"
+                        );
+                    } else {
+                        eprintln!(
+                            "uplink: ignoring malformed {} (keeping previous keys): {error}",
+                            self.path.display()
+                        );
+                    }
                 }
             },
             None => {

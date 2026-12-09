@@ -301,7 +301,8 @@ pub struct SelfMetricsSnapshot {
 }
 
 /// Escape a Prometheus label value per the 0.0.4 text exposition format (`\`, `"`, `\n`).
-/// Strips `\r` because Prometheus text exposition does not define a `\r` escape sequence.
+/// Strips other Unicode/ASCII control characters (including NUL, TAB, CR, ESC) so config-provided
+/// label values cannot inject raw control bytes into Prometheus text responses.
 pub fn escape_prom_label(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
     for ch in raw.chars() {
@@ -309,7 +310,7 @@ pub fn escape_prom_label(raw: &str) -> String {
             '\\' => out.push_str("\\\\"),
             '"' => out.push_str("\\\""),
             '\n' => out.push_str("\\n"),
-            '\r' => {}
+            c if c.is_control() => {}
             _ => out.push(ch),
         }
     }
@@ -358,31 +359,19 @@ impl SelfMetricsSnapshot {
 
         let _ = writeln!(
             out,
-            "# HELP chaldea_http_request_duration_ms_sum Cumulative HTTP API request duration in milliseconds."
+            "# HELP chaldea_http_request_duration_ms HTTP API request duration in milliseconds by method and matched route."
         );
-        let _ = writeln!(out, "# TYPE chaldea_http_request_duration_ms_sum counter");
-        for ((method, route), (_, sum)) in &self.http_latency {
+        let _ = writeln!(out, "# TYPE chaldea_http_request_duration_ms summary");
+        for ((method, route), (count, sum)) in &self.http_latency {
+            let m = escape_prom_label(method);
+            let r = escape_prom_label(route);
             let _ = writeln!(
                 out,
-                "chaldea_http_request_duration_ms_sum{{method=\"{}\",route=\"{}\"}} {}",
-                escape_prom_label(method),
-                escape_prom_label(route),
-                sum
+                "chaldea_http_request_duration_ms_sum{{method=\"{m}\",route=\"{r}\"}} {sum}"
             );
-        }
-
-        let _ = writeln!(
-            out,
-            "# HELP chaldea_http_request_duration_ms_count Total HTTP API requests with recorded duration."
-        );
-        let _ = writeln!(out, "# TYPE chaldea_http_request_duration_ms_count counter");
-        for ((method, route), (count, _)) in &self.http_latency {
             let _ = writeln!(
                 out,
-                "chaldea_http_request_duration_ms_count{{method=\"{}\",route=\"{}\"}} {}",
-                escape_prom_label(method),
-                escape_prom_label(route),
-                count
+                "chaldea_http_request_duration_ms_count{{method=\"{m}\",route=\"{r}\"}} {count}"
             );
         }
 
@@ -669,7 +658,10 @@ mod tests {
             normalize_http_method(&Method::from_bytes(b"PROPFIND").unwrap()),
             "OTHER"
         );
-        assert_eq!(escape_prom_label("hook\"a\\b\nc\rd"), "hook\\\"a\\\\b\\ncd");
+        assert_eq!(
+            escape_prom_label("hook\"a\\b\nc\rd\0e\tf\x1bg"),
+            "hook\\\"a\\\\b\\ncdefg"
+        );
         assert_eq!(LogFormat::parse("text").unwrap(), LogFormat::Text);
         assert_eq!(LogFormat::parse("JSON").unwrap(), LogFormat::Json);
         assert!(LogFormat::parse("xml").is_err());
@@ -705,6 +697,13 @@ mod tests {
         ));
         assert!(prom.contains(
             "chaldea_http_requests_total{method=\"GET\",route=\"/api/health\",status_class=\"2xx\"} 1"
+        ));
+        assert!(prom.contains("# TYPE chaldea_http_request_duration_ms summary"));
+        assert!(prom.contains(
+            "chaldea_http_request_duration_ms_sum{method=\"GET\",route=\"/api/health\"} 3"
+        ));
+        assert!(prom.contains(
+            "chaldea_http_request_duration_ms_count{method=\"GET\",route=\"/api/health\"} 1"
         ));
         assert!(prom.contains("chaldea_http_auth_failures_total{reason=\"unauthorized\"} 1"));
         assert!(prom.contains("chaldea_http_auth_failures_total{reason=\"forbidden\"} 1"));

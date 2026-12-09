@@ -541,6 +541,8 @@ async fn observe_http(State(app): State<Arc<App>>, request: Request, next: Next)
 async fn not_found(State(app): State<Arc<App>>, method: Method) -> Response {
     app.self_metrics
         .record_http_request(&method, None, StatusCode::NOT_FOUND.as_u16(), 0);
+    // Log unmatched 404s at debug level so unauthenticated path scans cannot flood default INFO
+    // logs; the bounded `route="<unmatched>"` counter still tracks volume for alerting.
     tracing::debug!(
         method = %method,
         route = "<unmatched>",

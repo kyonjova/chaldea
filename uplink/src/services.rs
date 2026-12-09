@@ -330,8 +330,10 @@ impl ServiceRegistry {
         for svc in configured {
             if validate_service_config(svc, true).is_ok() {
                 static_entries.insert(svc.id.clone(), svc.clone());
-            } else {
+            } else if tracing::dispatcher::has_been_set() {
                 tracing::warn!(service_id = %svc.id, "ignoring invalid [[service]] entry");
+            } else {
+                eprintln!("uplink: ignoring invalid [[service]] entry '{}'", svc.id);
             }
         }
         let mut dynamic_entries = BTreeMap::new();
