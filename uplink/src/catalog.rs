@@ -326,16 +326,18 @@ impl std::fmt::Display for DownloadTarget {
 pub struct DownloadJob {
     pub id: u64,
     pub state: DownloadState,
-    /// `hf` (`hf download --local-dir`), `flare` (`flare download --revision`),
-    /// or `orbit_push` (`flare orbit push --to ...`).
+    /// Transfer backend: [`DownloadMode::Hf`] (`hf download --local-dir`),
+    /// [`DownloadMode::Flare`] (`flare download --revision`), or
+    /// [`DownloadMode::OrbitPush`] (`flare orbit push --to ...`).
     pub mode: DownloadMode,
-    /// Storage destination tier: `models`, `cores`, `flare_cache`, or `orbit_nodes`.
+    /// Storage destination tier ([`DownloadTarget::Models`], [`DownloadTarget::Cores`],
+    /// [`DownloadTarget::FlareCache`], or [`DownloadTarget::OrbitNodes`]).
     pub target: DownloadTarget,
     pub repository: String,
     pub revision: String,
     pub dir_name: String,
     pub target_dir: PathBuf,
-    /// Ordered target Spark nodes when `mode == "orbit_push"`.
+    /// Ordered target Spark nodes when `mode == DownloadMode::OrbitPush`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub target_nodes: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]

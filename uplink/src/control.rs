@@ -84,19 +84,19 @@ impl OperationKind {
         }
     }
 
-    pub fn is_start(self) -> bool {
+    /// Whether a failed operation of this kind fires `notify.on_start_failure`.
+    /// Uses an exhaustive match so adding a new `OperationKind` requires an explicit decision.
+    fn triggers_start_failure_notify(self) -> bool {
         match self {
-            Self::Start
-            | Self::Switch
-            | Self::Launch
-            | Self::ComfyStart
-            | Self::ServiceStart
-            | Self::FullStart
-            | Self::FullRestart => true,
+            Self::Start | Self::Switch | Self::ComfyStart | Self::FullStart | Self::FullRestart => {
+                true
+            }
             Self::Stop
+            | Self::Launch
             | Self::Remove
             | Self::Purge
             | Self::ComfyStop
+            | Self::ServiceStart
             | Self::ServiceStop
             | Self::FullStop => false,
         }
@@ -229,6 +229,99 @@ struct ControlState {
     cancel: Option<(u64, watch::Sender<Option<String>>)>,
 }
 
+/// Tolerant on-disk representation for `last-operation.json`.
+///
+/// Parses known variants directly through `OperationKind`/`OperationState`/`OperationPhase`
+/// serde deserialization (avoiding manual string tables that can drift), while falling back
+/// with a warning on legacy pre-CR-16 fallback strings (`kind: "operation"`, `phase: "unknown"`,
+/// `"cancelled"`, `"failed"`) so persisted crash/restart logs are never silently discarded.
+#[derive(Deserialize)]
+struct PersistedOperation {
+    id: u64,
+    kind: String,
+    group: String,
+    #[serde(default)]
+    stops: Vec<String>,
+    state: String,
+    phase: String,
+    launch: Option<String>,
+    error: Option<String>,
+    warning: Option<String>,
+    started_at: u64,
+    finished_at: Option<u64>,
+    requested_by: String,
+    #[serde(default)]
+    log: Vec<String>,
+}
+
+impl PersistedOperation {
+    fn into_operation(self) -> Operation {
+        let kind = serde_json::from_value::<OperationKind>(Value::String(self.kind.clone()))
+            .unwrap_or_else(|_| {
+                let fallback = if self.group == "cluster" {
+                    OperationKind::Purge
+                } else {
+                    OperationKind::Launch
+                };
+                eprintln!(
+                    "chaldea uplink: persisted last-operation.json had unrecognized kind {:?}; recovering as {}",
+                    self.kind, fallback
+                );
+                fallback
+            });
+        let state = serde_json::from_value::<OperationState>(Value::String(self.state.clone()))
+            .unwrap_or_else(|_| {
+                eprintln!(
+                    "chaldea uplink: persisted last-operation.json had unrecognized state {:?}; recovering as failed",
+                    self.state
+                );
+                OperationState::Failed
+            });
+        let phase = serde_json::from_value::<OperationPhase>(Value::String(self.phase.clone()))
+            .unwrap_or_else(|_| {
+                let fallback = if state == OperationState::Succeeded {
+                    match kind {
+                        OperationKind::Stop
+                        | OperationKind::ComfyStop
+                        | OperationKind::FullStop
+                        | OperationKind::ServiceStop => OperationPhase::Stopped,
+                        OperationKind::ComfyStart
+                        | OperationKind::FullStart
+                        | OperationKind::FullRestart
+                        | OperationKind::ServiceStart => OperationPhase::Ready,
+                        OperationKind::Purge => OperationPhase::Purged,
+                        OperationKind::Remove => OperationPhase::Removed,
+                        OperationKind::Start | OperationKind::Switch | OperationKind::Launch => {
+                            OperationPhase::Serving
+                        }
+                    }
+                } else {
+                    OperationPhase::Interrupted
+                };
+                eprintln!(
+                    "chaldea uplink: persisted last-operation.json had unrecognized phase {:?}; recovering as {}",
+                    self.phase, fallback
+                );
+                fallback
+            });
+        Operation {
+            id: self.id,
+            kind,
+            group: self.group,
+            stops: self.stops,
+            state,
+            phase,
+            launch: self.launch,
+            error: self.error,
+            warning: self.warning,
+            started_at: self.started_at,
+            finished_at: self.finished_at,
+            requested_by: self.requested_by,
+            log: self.log,
+        }
+    }
+}
+
 fn persist_operation_file(path: &std::path::Path, op: &Operation) {
     let Some(parent) = path.parent() else {
         return;
@@ -275,6 +368,10 @@ impl Control {
     /// Load any persisted last operation from `state_directory/last-operation.json`.
     /// If Uplink restarted while an operation was `"running"`, reconcile it to `"failed"` /
     /// `"interrupted"` so its log and outcome are never silently lost (CR-8).
+    /// Legacy fallback strings written by pre-CR-16 Uplink (`kind: "operation"`, `phase: "unknown"`,
+    /// `"cancelled"`, `"failed"`) are recovered with a warning rather than discarded; if the file
+    /// is structurally unreadable, a warning is logged and any top-level `id` is still salvaged to
+    /// preserve operation ID monotonicity.
     pub fn open(state_directory: &std::path::Path) -> Self {
         let (events, _) = broadcast::channel(256);
         let persist_path = state_directory.join("last-operation.json");
@@ -282,28 +379,37 @@ impl Control {
         let mut next_id = 0u64;
 
         if let Ok(text) = std::fs::read_to_string(&persist_path) {
-            if let Ok(mut op) = serde_json::from_str::<Operation>(&text) {
-                next_id = op.id;
-                if op.state == OperationState::Running {
-                    op.state = OperationState::Failed;
-                    op.phase = OperationPhase::Interrupted;
-                    op.error = Some("interrupted by Uplink restart before completion".to_owned());
-                    op.finished_at = Some(now_millis());
-                    if op.log.len() == LOG_LINES {
-                        op.log.remove(0);
+            match serde_json::from_str::<PersistedOperation>(&text) {
+                Ok(persisted) => {
+                    let mut op = persisted.into_operation();
+                    next_id = op.id;
+                    if op.state == OperationState::Running {
+                        op.state = OperationState::Failed;
+                        op.phase = OperationPhase::Interrupted;
+                        op.error =
+                            Some("interrupted by Uplink restart before completion".to_owned());
+                        op.finished_at = Some(now_millis());
+                        if op.log.len() == LOG_LINES {
+                            op.log.remove(0);
+                        }
+                        op.log.push(
+                            "operation interrupted: Uplink restarted before completion".to_owned(),
+                        );
+                        persist_operation_file(&persist_path, &op);
                     }
-                    op.log.push(
-                        "operation interrupted: Uplink restarted before completion".to_owned(),
-                    );
-                    persist_operation_file(&persist_path, &op);
+                    current = Some(op);
                 }
-                current = Some(op);
-            } else if let Ok(val) = serde_json::from_str::<Value>(&text)
-                && let Some(id) = val.get("id").and_then(Value::as_u64)
-            {
-                // Preserve operation ID monotonicity even if an older/newer persisted record
-                // contains an unrecognized variant.
-                next_id = id;
+                Err(err) => {
+                    eprintln!(
+                        "chaldea uplink: could not parse {}: {err}",
+                        persist_path.display()
+                    );
+                    if let Ok(val) = serde_json::from_str::<Value>(&text)
+                        && let Some(id) = val.get("id").and_then(Value::as_u64)
+                    {
+                        next_id = id;
+                    }
+                }
             }
         }
 
@@ -1457,6 +1563,8 @@ async fn carry(app: Arc<App>, operation: Operation, plan: Plan, mut cancel: Canc
                     | OperationKind::FullRestart
                     | OperationKind::ServiceStart => OperationPhase::Ready,
                     OperationKind::Purge => OperationPhase::Purged,
+                    // `remove_group` constructs its own synchronous `Operation` and does not run
+                    // through `carry()`; kept explicit for exhaustive matching.
                     OperationKind::Remove => OperationPhase::Removed,
                     OperationKind::Start | OperationKind::Switch | OperationKind::Launch => {
                         OperationPhase::Serving
@@ -1491,7 +1599,7 @@ async fn carry(app: Arc<App>, operation: Operation, plan: Plan, mut cancel: Canc
     app.control.clear_cancel(id);
     if let Some(finished) = finished_snapshot
         && finished.state == OperationState::Failed
-        && finished.kind.is_start()
+        && finished.kind.triggers_start_failure_notify()
         && app.config.notify.on_start_failure
     {
         let title = format!("Chaldea: {} {} failed", finished.kind, finished.group);
@@ -3766,15 +3874,23 @@ mod tests {
         assert_eq!(snap2.state, OperationState::Failed);
         assert_eq!(snap2.phase, OperationPhase::Interrupted);
 
-        // An unrecognized legacy/future variant in last-operation.json still preserves monotonic IDs.
+        // Legacy pre-CR-16 fallback strings ("operation", "unknown", "cancelled", "failed") in
+        // last-operation.json are recovered intact with their logs rather than silently discarded.
         std::fs::write(
             dir.join("last-operation.json"),
-            r#"{"id":42,"kind":"operation","group":"g","state":"failed","phase":"unknown","started_at":1,"requested_by":"ops"}"#,
+            r#"{"id":42,"kind":"operation","group":"g","state":"failed","phase":"unknown","started_at":1,"requested_by":"ops","log":["line 1","line 2"]}"#,
         )
         .unwrap();
-        let fallback = Control::open(&dir);
-        assert!(fallback.snapshot().is_none());
-        let (op43, _rx43) = fallback
+        let recovered = Control::open(&dir);
+        let rec_snap = recovered
+            .snapshot()
+            .expect("legacy persisted record should be recovered");
+        assert_eq!(rec_snap.id, 42);
+        assert_eq!(rec_snap.kind, OperationKind::Launch);
+        assert_eq!(rec_snap.state, OperationState::Failed);
+        assert_eq!(rec_snap.phase, OperationPhase::Interrupted);
+        assert_eq!(rec_snap.log, vec!["line 1", "line 2"]);
+        let (op43, _rx43) = recovered
             .begin(
                 OperationKind::Start,
                 "g",
@@ -3785,6 +3901,59 @@ mod tests {
             )
             .unwrap();
         assert_eq!(op43.id, 43);
+
+        // Legacy cluster purge ("kind": "operation", "group": "cluster") and legacy "cancelled"/
+        // "failed" phases also recover cleanly without dropping logs.
+        std::fs::write(
+            dir.join("last-operation.json"),
+            r#"{"id":50,"kind":"operation","group":"cluster","state":"cancelled","phase":"cancelled","started_at":1,"requested_by":"ops","log":["purging"]}"#,
+        )
+        .unwrap();
+        let rec_purge = Control::open(&dir).snapshot().unwrap();
+        assert_eq!(rec_purge.id, 50);
+        assert_eq!(rec_purge.kind, OperationKind::Purge);
+        assert_eq!(rec_purge.state, OperationState::Cancelled);
+        assert_eq!(rec_purge.phase, OperationPhase::Interrupted);
+        assert_eq!(rec_purge.log, vec!["purging"]);
+
+        // Structurally unreadable records still salvage monotonic IDs when present.
+        std::fs::write(dir.join("last-operation.json"), r#"{"id":99}"#).unwrap();
+        let salvaged = Control::open(&dir);
+        assert!(salvaged.snapshot().is_none());
+        let (op100, _rx100) = salvaged
+            .begin(
+                OperationKind::Start,
+                "g",
+                vec![],
+                OperationPhase::Preparing,
+                None,
+                "ops",
+            )
+            .unwrap();
+        assert_eq!(op100.id, 100);
+
+        // Pin exact `on_start_failure` notification policy across all 13 OperationKind variants.
+        for (kind, notifies) in [
+            (OperationKind::Start, true),
+            (OperationKind::Switch, true),
+            (OperationKind::ComfyStart, true),
+            (OperationKind::FullStart, true),
+            (OperationKind::FullRestart, true),
+            (OperationKind::Stop, false),
+            (OperationKind::Launch, false),
+            (OperationKind::Remove, false),
+            (OperationKind::Purge, false),
+            (OperationKind::ComfyStop, false),
+            (OperationKind::ServiceStart, false),
+            (OperationKind::ServiceStop, false),
+            (OperationKind::FullStop, false),
+        ] {
+            assert_eq!(
+                kind.triggers_start_failure_notify(),
+                notifies,
+                "unexpected notify policy for {kind}"
+            );
+        }
 
         // Wire-format serialization round-trip pins every closed enum string (CR-16).
         for (kind, expected) in [
