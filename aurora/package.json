@@ -3,6 +3,7 @@
   "version": "0.1.0",
   "private": true,
   "type": "module",
+  "packageManager": "pnpm@12.26.0",
   "scripts": {
     "dev": "vite dev --host 0.0.0.0",
     "dev:mock": "AURORA_MOCK=1 vite dev --host 0.0.0.0",

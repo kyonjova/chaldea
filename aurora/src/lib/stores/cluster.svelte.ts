@@ -530,21 +530,24 @@ class ClusterStore {
 
 	closeLogs() {
 		this.logsOpen = false;
+		this.logReconnectAttempt = 0;
 		this.closeLogsStream();
 	}
 
 	attachGroupLogs(groupName: string) {
 		this.logsGroup = groupName;
-		this.openLogStream(`/api/groups/${encodeURIComponent(groupName)}/logs`, true);
+		this.logReconnectAttempt = 0;
+		this.openLogStream(`/api/groups/${encodeURIComponent(groupName)}/logs`, false);
 	}
 
 	attachServiceLogs(serviceId: string) {
 		this.logsServiceId = serviceId;
-		this.openLogStream(`/api/services/${encodeURIComponent(serviceId)}/logs`, true);
+		this.logReconnectAttempt = 0;
+		this.openLogStream(`/api/services/${encodeURIComponent(serviceId)}/logs`, false);
 	}
 
-	private openLogStream(url: string, resetLines: boolean) {
-		if (resetLines) {
+	private openLogStream(url: string, isReconnect: boolean) {
+		if (!isReconnect) {
 			this.groupLogLines = [];
 		}
 		this.closeLogsStream();
@@ -555,6 +558,12 @@ class ClusterStore {
 		es.addEventListener('open', () => {
 			this.logsConnected = true;
 			this.logReconnectAttempt = 0;
+			// Server replays retained history on fresh attach (T-1): keep existing lines visible
+			// while disconnected, then reset with a boundary marker once the new stream opens so
+			// replayed lines never duplicate or evict newer output past the 500-line cap.
+			if (isReconnect) {
+				this.groupLogLines = ['--- stream reconnected ---'];
+			}
 		});
 		es.addEventListener('line', (ev) => {
 			const line = (ev as MessageEvent).data as string;
@@ -579,7 +588,7 @@ class ClusterStore {
 				this.logReconnectTimer = setTimeout(() => {
 					this.logReconnectTimer = null;
 					if (this.logsOpen && !this.sessionExpired) {
-						this.openLogStream(url, false);
+						this.openLogStream(url, true);
 					}
 				}, delay);
 			});
