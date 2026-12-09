@@ -3157,6 +3157,16 @@ pub async fn relocate_local_core(
     key: &str,
     req: RelocateCoreRequest,
 ) -> Result<Value, CatalogError> {
+    relocate_local_core_with_bins(app, key, req, Path::new("ssh"), Path::new("rsync")).await
+}
+
+async fn relocate_local_core_with_bins(
+    app: &Arc<App>,
+    key: &str,
+    req: RelocateCoreRequest,
+    ssh_bin: &Path,
+    rsync_bin: &Path,
+) -> Result<Value, CatalogError> {
     if !is_valid_dir_name(&req.dir_name) {
         return Err(CatalogError::BadRequest(format!(
             "invalid core directory name '{}'",
@@ -3178,16 +3188,26 @@ pub async fn relocate_local_core(
         ));
     }
 
-    // Refuse if currently in use by a running group.
-    if let Ok(ls) = app.ls().await {
-        for saved in &ls.saved {
-            if saved.state == "running" && saved.core.contains(&req.dir_name) {
-                return Err(CatalogError::Conflict(format!(
-                    "cannot relocate '{}': running group '{}' uses it",
-                    req.dir_name, saved.name
-                )));
+    // Refuse if currently in use by a running group; fail closed when `delete_source = true`
+    // and Orbit cannot be queried so weights are never deleted out from under a live group.
+    match app.ls().await {
+        Ok(ls) => {
+            for saved in &ls.saved {
+                if saved.state == "running" && saved.core.contains(&req.dir_name) {
+                    return Err(CatalogError::Conflict(format!(
+                        "cannot relocate '{}': running group '{}' uses it",
+                        req.dir_name, saved.name
+                    )));
+                }
             }
         }
+        Err(err) if req.delete_source => {
+            return Err(CatalogError::Conflict(format!(
+                "cannot verify running groups via Orbit before deleting source '{}': {}",
+                req.dir_name, err.0
+            )));
+        }
+        Err(_) => {}
     }
 
     match req.destination.as_str() {
@@ -3289,7 +3309,7 @@ pub async fn relocate_local_core(
             let mut chosen_host: Option<String> = None;
             let mut last_err = String::new();
             for candidate in &candidates {
-                let mut cmd = Command::new("ssh");
+                let mut cmd = Command::new(ssh_bin);
                 cmd.args([
                     "-o",
                     "BatchMode=yes",
@@ -3324,7 +3344,7 @@ pub async fn relocate_local_core(
                 )));
             };
             let remote_dest = format!("{ssh_host}:{remote_parent}/");
-            let copy_status = Command::new("rsync")
+            let copy_status = Command::new(rsync_bin)
                 .args([
                     "-a",
                     "-s",
@@ -4284,6 +4304,136 @@ flare run JMNI-Labs/Qwen3.8-Flash-Next-CSF-QAD-FLARE@gb10-tp2 \
             fs::read(models_dir.join("demo-core/weights.bin")).unwrap(),
             b"test-weights"
         );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn relocate_local_core_executes_ssh_candidate_fallback_and_fails_closed_on_delete() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!("chaldea-relocate-ssh-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        // Use a space in cores_dir to verify remote shell quoting end-to-end.
+        let cores_dir = dir.join("My Cores");
+        let models_dir = dir.join("cold");
+        let state_dir = dir.join("state");
+        fs::create_dir_all(cores_dir.join("demo-core")).unwrap();
+        fs::write(cores_dir.join("demo-core/weights.bin"), b"weights").unwrap();
+        fs::create_dir_all(&models_dir).unwrap();
+        fs::create_dir_all(&state_dir).unwrap();
+
+        let ssh_log = dir.join("ssh.log");
+        let rsync_log = dir.join("rsync.log");
+        let fake_ssh = dir.join("fake-ssh");
+        let fake_rsync = dir.join("fake-rsync");
+
+        // fake-ssh fails on first candidate ("bad-alias") and succeeds on second ("spark-1").
+        fs::write(
+            &fake_ssh,
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\nfor a in \"$@\"; do\n  if [ \"$a\" = \"bad-alias\" ]; then exit 255; fi\ndone\nexit 0\n",
+                ssh_log.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&fake_ssh, fs::Permissions::from_mode(0o755)).unwrap();
+
+        fs::write(
+            &fake_rsync,
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\nexit 0\n",
+                rsync_log.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&fake_rsync, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let mut keys = crate::keys::Keys::open(&dir).unwrap();
+        let _ = keys.create("ops").unwrap();
+        let mut cfg = crate::config::Config {
+            flare: PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fake-flare"),
+            ..crate::config::Config::default()
+        };
+        cfg.catalog.cores_dir = Some(cores_dir.clone());
+        cfg.catalog.models_dir = models_dir.clone();
+        cfg.topology.nodes = vec!["spark-0".into(), "spark-1".into()];
+        cfg.ssh.nodes.insert("spark-1".into(), "bad-alias".into());
+
+        let store = Arc::new(Store::new());
+        let flare = crate::flare::Flare::cli(cfg.flare.clone(), None, Vec::new());
+        let app = Arc::new(App::new(cfg, flare, store, keys, None, state_dir));
+
+        let res = relocate_local_core_with_bins(
+            &app,
+            "ops",
+            RelocateCoreRequest {
+                dir_name: "demo-core".into(),
+                destination: "node".into(),
+                target_node: Some("spark-1".into()),
+                delete_source: true,
+            },
+            &fake_ssh,
+            &fake_rsync,
+        )
+        .await
+        .unwrap();
+        assert_eq!(res["ok"], true);
+        assert_eq!(res["target_node"], "spark-1");
+        assert!(!cores_dir.join("demo-core").exists());
+
+        let ssh_calls = fs::read_to_string(&ssh_log).unwrap();
+        let ssh_lines: Vec<&str> = ssh_calls.lines().collect();
+        assert_eq!(ssh_lines.len(), 2, "expected fallback from bad-alias to spark-1: {ssh_calls}");
+        assert!(ssh_lines[0].contains("bad-alias"));
+        assert!(ssh_lines[1].contains("spark-1"));
+        assert!(ssh_lines[1].contains("BatchMode=yes"));
+        assert!(ssh_lines[1].contains("ConnectTimeout=10"));
+        assert!(
+            ssh_lines[1].contains(&format!("mkdir -p -- '{}'", cores_dir.display())),
+            "remote mkdir must shell-quote space-containing cores_dir: {}",
+            ssh_lines[1]
+        );
+
+        let rsync_call = fs::read_to_string(&rsync_log).unwrap();
+        assert!(rsync_call.contains("-a -s -e ssh -o BatchMode=yes -o ConnectTimeout=10 --"));
+        assert!(rsync_call.contains(&format!("spark-1:{}/", cores_dir.display())));
+
+        // Verify fail-closed when delete_source = true and Orbit (`flare ls`) is unavailable.
+        fs::create_dir_all(cores_dir.join("keep-core")).unwrap();
+        let mut keys2 = crate::keys::Keys::open(&dir).unwrap();
+        let _ = keys2.create("ops2").unwrap();
+        let mut cfg2 = crate::config::Config {
+            flare: dir.join("nonexistent-flare"),
+            ..crate::config::Config::default()
+        };
+        cfg2.catalog.cores_dir = Some(cores_dir.clone());
+        cfg2.catalog.models_dir = models_dir.clone();
+        let app2 = Arc::new(App::new(
+            cfg2.clone(),
+            crate::flare::Flare::cli(cfg2.flare.clone(), None, Vec::new()),
+            Arc::new(Store::new()),
+            keys2,
+            None,
+            dir.join("state2"),
+        ));
+        let err = relocate_local_core(
+            &app2,
+            "ops2",
+            RelocateCoreRequest {
+                dir_name: "keep-core".into(),
+                destination: "cold_storage".into(),
+                target_node: None,
+                delete_source: true,
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(err, CatalogError::Conflict(ref m) if m.contains("Orbit")),
+            "expected fail-closed Conflict on Orbit error, got {err:?}"
+        );
+        assert!(cores_dir.join("keep-core").exists());
 
         let _ = fs::remove_dir_all(&dir);
     }
