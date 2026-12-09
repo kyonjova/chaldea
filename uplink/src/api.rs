@@ -37,6 +37,7 @@ use crate::gateway::{self, GatewayState};
 use crate::keys::Keys;
 use crate::maint::{self, MaintError, Maintenance, RebootRequest, UpdateRequest};
 use crate::metrics::{HISTORY_POINTS, Store};
+use crate::openai::OpenAiRouterState;
 use crate::services::{self, LogSource, ServiceError, ServiceRegistry};
 use crate::tools::{self, ToolCache};
 
@@ -63,6 +64,7 @@ pub struct App {
     pub catalog: CatalogState,
     pub services: Arc<ServiceRegistry>,
     pub gateway: GatewayState,
+    pub openai: OpenAiRouterState,
     pub audit: AuditBus,
     /// Where the audit log is written.
     pub state_directory: PathBuf,
@@ -99,6 +101,7 @@ impl App {
             catalog: CatalogState::default(),
             services,
             gateway: GatewayState::default(),
+            openai: OpenAiRouterState::default(),
             audit: AuditBus::default(),
             state_directory,
             ls: Cached::default(),
@@ -2111,6 +2114,17 @@ async fn get_config(State(app): State<Arc<App>>) -> Json {
             "log_max_bytes": cfg.retention.log_max_bytes,
             "log_keep_files": cfg.retention.log_keep_files,
         },
+        "openai": {
+            "enabled": cfg.openai.enabled,
+            "listen": cfg.openai.listen,
+            "public_url": cfg.openai.public_url,
+            "require_auth": cfg.openai.require_auth,
+            "api_keys_count": crate::openai::configured_key_count(&cfg.openai),
+            "api_key_env": cfg.openai.api_key_env,
+            "include_http_services": cfg.openai.include_http_services,
+            "max_body_bytes": cfg.openai.max_body_bytes,
+            "connect_timeout_seconds": cfg.openai.connect_timeout_seconds,
+        },
         "gateway_hooks": cfg.gateway_hooks.iter().map(|h| json!({
             "name": h.name,
             "enabled": h.enabled,
@@ -2136,10 +2150,12 @@ struct GatewaySyncRequest {
     hook: Option<String>,
 }
 
-/// Inspect configured gateway sync hooks, delivery history, and live serving model endpoints.
+/// Inspect configured gateway sync hooks, OpenAI router status, and live serving model endpoints.
 async fn get_gateway(State(app): State<Arc<App>>) -> Json {
     let active = app.store.active_model_endpoints();
-    Json(app.gateway.snapshot(&app.config.gateway_hooks, &active))
+    let mut snap = app.gateway.snapshot(&app.config.gateway_hooks, &active);
+    snap["openai"] = app.openai.snapshot(&app);
+    Json(snap)
 }
 
 /// Manually trigger all enabled `[[gateway_hook]]` targets (or one named hook via `{"hook": "..."}`).

@@ -278,6 +278,9 @@ pub struct Config {
     /// Optional outbound webhooks or commands fired whenever serving models change (`[[gateway_hook]]`).
     #[serde(rename = "gateway_hook")]
     pub gateway_hooks: Vec<GatewayHookConfig>,
+    /// Optional unified OpenAI pass-through router (`[openai]`, e.g. `:7979`) routing `/v1/*` by
+    /// served model across all active HyperFlare rank-0 endpoints.
+    pub openai: OpenAiRouterConfig,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
@@ -754,6 +757,72 @@ impl Default for GatewayHookConfig {
     }
 }
 
+/// Default bind address for the optional unified OpenAI pass-through router (`[openai]`).
+pub const DEFAULT_OPENAI_LISTEN: &str = "0.0.0.0:7979";
+/// Default max request body size accepted by `[openai]` (32 MiB to accommodate vision payloads).
+pub const DEFAULT_OPENAI_MAX_BODY_BYTES: usize = 32 * 1024 * 1024;
+
+/// Optional unified OpenAI-compatible pass-through router (`[openai]` in `uplink.toml`).
+///
+/// Runs on its own dedicated listener (default `0.0.0.0:7979`) exposing *only* `/v1/*` and
+/// `/health` with zero `/api/*` cluster-control routes, authenticated by dedicated inference
+/// bearer keys separate from Uplink's admin keys.
+#[derive(Clone, Deserialize, PartialEq, Eq)]
+#[serde(default, deny_unknown_fields)]
+pub struct OpenAiRouterConfig {
+    /// Enable the unified OpenAI pass-through router [default: `false`].
+    pub enabled: bool,
+    /// Address and port to bind the OpenAI router on [default: `"0.0.0.0:7979"`].
+    pub listen: String,
+    /// Optional operator-facing base URL shown in `GET /api/gateway` and Aurora (e.g. `http://192.0.2.10:7979/v1`).
+    pub public_url: Option<String>,
+    /// Require `Authorization: Bearer <key>` on `/v1/*` routes [default: `true`].
+    /// Set to `false` only on trusted private LANs / loopback behind an authenticating gateway.
+    pub require_auth: bool,
+    /// Static inference-only Bearer keys accepted on `/v1/*` (redacted in Debug & `/api/config`).
+    pub api_keys: Vec<String>,
+    /// Optional environment variable name holding an inference-only Bearer key.
+    pub api_key_env: Option<String>,
+    /// Also advertise and route `kind = "http"` auxiliary services from `ServiceRegistry` [default: `false`].
+    pub include_http_services: bool,
+    /// Maximum incoming request body size in bytes [default: 32 MiB].
+    pub max_body_bytes: usize,
+    /// Seconds allowed to establish TCP connection to a rank-0 Flare server [default: `10`].
+    pub connect_timeout_seconds: u64,
+}
+
+impl std::fmt::Debug for OpenAiRouterConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OpenAiRouterConfig")
+            .field("enabled", &self.enabled)
+            .field("listen", &self.listen)
+            .field("public_url", &self.public_url)
+            .field("require_auth", &self.require_auth)
+            .field("api_keys_count", &self.api_keys.len())
+            .field("api_key_env", &self.api_key_env)
+            .field("include_http_services", &self.include_http_services)
+            .field("max_body_bytes", &self.max_body_bytes)
+            .field("connect_timeout_seconds", &self.connect_timeout_seconds)
+            .finish()
+    }
+}
+
+impl Default for OpenAiRouterConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            listen: DEFAULT_OPENAI_LISTEN.to_owned(),
+            public_url: None,
+            require_auth: true,
+            api_keys: Vec::new(),
+            api_key_env: None,
+            include_http_services: false,
+            max_body_bytes: DEFAULT_OPENAI_MAX_BODY_BYTES,
+            connect_timeout_seconds: 10,
+        }
+    }
+}
+
 impl Default for Config {
     fn default() -> Self {
         Self {
@@ -781,6 +850,7 @@ impl Default for Config {
             topology: TopologyConfig::default(),
             retention: RetentionConfig::default(),
             gateway_hooks: Vec::new(),
+            openai: OpenAiRouterConfig::default(),
         }
     }
 }
@@ -938,6 +1008,35 @@ enabled = false
         assert!(!dbg.contains("super_secret_token"));
         assert!(!dbg.contains("header_secret"));
         assert!(dbg.contains("[REDACTED]"));
+
+        // Also verify [openai] router config & key redaction.
+        fs::write(
+            dir.join("uplink.toml"),
+            r#"
+[openai]
+enabled = true
+listen = "0.0.0.0:7979"
+public_url = "http://192.0.2.10:7979/v1"
+require_auth = true
+api_keys = ["sk-super-secret-infer"]
+api_key_env = "CHALDEA_OPENAI_KEY"
+include_http_services = true
+max_body_bytes = 16777216
+connect_timeout_seconds = 5
+"#,
+        )
+        .unwrap();
+        let ocfg = Config::load(&dir).unwrap();
+        assert!(ocfg.openai.enabled);
+        assert_eq!(ocfg.openai.listen, "0.0.0.0:7979");
+        assert_eq!(
+            ocfg.openai.public_url.as_deref(),
+            Some("http://192.0.2.10:7979/v1")
+        );
+        assert!(ocfg.openai.include_http_services);
+        assert_eq!(ocfg.openai.max_body_bytes, 16_777_216);
+        let odbg = format!("{:?}", ocfg.openai);
+        assert!(!odbg.contains("sk-super-secret-infer"));
 
         let _ = fs::remove_dir_all(&dir);
     }

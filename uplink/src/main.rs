@@ -20,6 +20,7 @@ mod maint;
 mod metrics;
 mod notify;
 mod nvml;
+mod openai;
 mod orbit;
 mod prom;
 mod prompt;
@@ -840,6 +841,33 @@ async fn serve(directory: PathBuf, state_dir: PathBuf, uplink: Uplink) -> Result
         let _ = shutdown_tx.send(true);
     });
     let mut graceful_rx = shutdown_rx.clone();
+    let openai_server = if app.config.openai.enabled {
+        let openai_listen = app.config.openai.listen.clone();
+        let openai_listener = tokio::net::TcpListener::bind(&openai_listen)
+            .await
+            .map_err(|error| format!("cannot listen on OpenAI router {openai_listen}: {error}"))?;
+        let openai_addr = openai_listener
+            .local_addr()
+            .map(|a| a.to_string())
+            .unwrap_or_else(|_| openai_listen.clone());
+        let auth_mode = if app.config.openai.require_auth {
+            format!("bearer ({} key(s))", openai::configured_key_count(&app.config.openai))
+        } else {
+            "open".to_owned()
+        };
+        eprintln!("uplink: serving OpenAI router on http://{openai_addr}/v1 (auth: {auth_mode})");
+        let openai_router = openai::router(app.clone());
+        let mut openai_shutdown_rx = shutdown_rx.clone();
+        Some(tokio::spawn(async move {
+            let _ = axum::serve(openai_listener, openai_router)
+                .with_graceful_shutdown(async move {
+                    let _ = openai_shutdown_rx.wait_for(|&stopped| stopped).await;
+                })
+                .await;
+        }))
+    } else {
+        None
+    };
     let router = api::router(app);
     let serve_result: Result<(), Failure> = if let Some(acceptor) = tls_acceptor {
         eprintln!("uplink: serving https://{address}/api (TLS enabled; Ctrl-C stops)");
@@ -878,6 +906,9 @@ async fn serve(directory: PathBuf, state_dir: PathBuf, uplink: Uplink) -> Result
     prom_watcher.abort();
     crash_watcher.abort();
     if let Some(task) = gateway_watcher {
+        task.abort();
+    }
+    if let Some(task) = openai_server {
         task.abort();
     }
     services_watcher.abort();

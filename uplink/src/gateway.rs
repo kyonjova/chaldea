@@ -778,6 +778,9 @@ mod tests {
             model: model.to_owned(),
             url: Some(url.to_owned()),
             rank0_node: Some("spark-0".to_owned()),
+            max_model_len: Some(131_072),
+            active_requests: 0,
+            pending_requests: 0,
         }
     }
 

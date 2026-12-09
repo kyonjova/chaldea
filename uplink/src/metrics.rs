@@ -190,6 +190,10 @@ pub struct ActiveModelEndpoint {
     pub url: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub rank0_node: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_model_len: Option<u64>,
+    pub active_requests: u64,
+    pub pending_requests: u64,
 }
 
 /// A serving group that stopped running (used to detect unexpected exits / OOM kills).
@@ -904,12 +908,20 @@ impl Store {
                     .iter()
                     .find(|r| r.rank == 0)
                     .map(|r| r.node.clone());
+                let max_model_len = group.detail.as_ref().and_then(|d| d.model.max_model_len);
+                let (active_requests, pending_requests) = group
+                    .points
+                    .back()
+                    .map_or((0, 0), |p| (p.active, p.pending));
                 ActiveModelEndpoint {
                     group: name.clone(),
                     launch: group.launch.clone(),
                     model,
                     url,
                     rank0_node,
+                    max_model_len,
+                    active_requests,
+                    pending_requests,
                 }
             })
             .collect();

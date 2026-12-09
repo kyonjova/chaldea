@@ -1,0 +1,1192 @@
+//! Lightweight unified OpenAI-compatible pass-through router (`[openai]` in `uplink.toml`).
+//!
+//! Runs on its own dedicated listener (default `0.0.0.0:7979`) exposing *only* `/v1/*`, `/models`,
+//! and `/health` with zero `/api/*` cluster-control routes. Routes inference requests dynamically
+//! by `"model"` across all actively serving HyperFlare rank-0 endpoints (with least-loaded
+//! replica selection for replicated `TP2 + TP2` launches) and streams SSE / chunked responses
+//! straight through with zero response buffering and zero extra crate dependencies.
+
+use std::collections::{BTreeMap, HashMap};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use axum::Router;
+use axum::body::{Body, Bytes};
+use axum::extract::{DefaultBodyLimit, Request, State};
+use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, header};
+use axum::middleware::{self, Next};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use futures_util::stream;
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpStream;
+
+use crate::api::App;
+use crate::config::OpenAiRouterConfig;
+use crate::prom::{format_host_header, parse_http_url};
+
+const MAX_UPSTREAM_HEADER_BYTES: usize = 64 * 1024;
+const STREAM_CHUNK_BYTES: usize = 16 * 1024;
+const ORBIT_ADDR_CACHE_TTL: Duration = Duration::from_secs(60);
+
+struct OrbitAddrCache {
+    loaded_at: Option<Instant>,
+    addrs: HashMap<String, String>,
+}
+
+/// Shared runtime counters and cached address map for the `[openai]` pass-through router.
+pub struct OpenAiRouterState {
+    requests_total: AtomicU64,
+    errors_total: AtomicU64,
+    active_streams: Arc<AtomicU64>,
+    rr_counter: AtomicUsize,
+    orbit_cache: Mutex<OrbitAddrCache>,
+}
+
+impl Default for OpenAiRouterState {
+    fn default() -> Self {
+        Self {
+            requests_total: AtomicU64::new(0),
+            errors_total: AtomicU64::new(0),
+            active_streams: Arc::new(AtomicU64::new(0)),
+            rr_counter: AtomicUsize::new(0),
+            orbit_cache: Mutex::new(OrbitAddrCache {
+                loaded_at: None,
+                addrs: HashMap::new(),
+            }),
+        }
+    }
+}
+
+struct ActiveStreamGuard(Arc<AtomicU64>);
+impl Drop for ActiveStreamGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+#[derive(Clone, Debug)]
+struct RouteTarget {
+    model: String,
+    group: String,
+    url: String,
+    max_model_len: Option<u64>,
+    load: u64,
+    source: &'static str,
+}
+
+fn collect_targets(app: &App) -> Vec<RouteTarget> {
+    let mut targets = Vec::new();
+    for ep in app.store.active_model_endpoints() {
+        let Some(url) = ep.url else { continue };
+        targets.push(RouteTarget {
+            model: ep.model,
+            group: ep.group,
+            url,
+            max_model_len: ep.max_model_len,
+            load: ep.active_requests.saturating_add(ep.pending_requests),
+            source: "flare",
+        });
+    }
+    if app.config.openai.include_http_services {
+        for svc in app.services.all_statuses() {
+            if svc.kind != "http" || svc.state != "ready" {
+                continue;
+            }
+            for model in svc.models {
+                if model.trim().is_empty() {
+                    continue;
+                }
+                targets.push(RouteTarget {
+                    model,
+                    group: svc.id.clone(),
+                    url: svc.url.clone(),
+                    max_model_len: None,
+                    load: 0,
+                    source: "service",
+                });
+            }
+        }
+    }
+    targets.sort_by(|a, b| a.model.cmp(&b.model).then_with(|| a.group.cmp(&b.group)));
+    targets
+}
+
+impl OpenAiRouterState {
+    fn resolve_orbit_host(&self, app: &App, raw_host: &str) -> String {
+        if raw_host == "127.0.0.1" || raw_host == "localhost" || raw_host == "::1" {
+            return raw_host.to_owned();
+        }
+        let mut cache = self.orbit_cache.lock().unwrap_or_else(|e| e.into_inner());
+        let stale = cache
+            .loaded_at
+            .is_none_or(|t| t.elapsed() >= ORBIT_ADDR_CACHE_TTL);
+        if stale {
+            let orbit_cfg = app
+                .config
+                .ssh
+                .orbit_config
+                .as_deref()
+                .or(app.config.orbit_config.as_deref());
+            cache.addrs = crate::ssh::load_orbit_addresses(orbit_cfg);
+            cache.loaded_at = Some(Instant::now());
+        }
+        cache
+            .addrs
+            .get(raw_host)
+            .cloned()
+            .unwrap_or_else(|| raw_host.to_owned())
+    }
+
+    /// Summary block included in `GET /api/gateway`.
+    pub fn snapshot(&self, app: &App) -> Value {
+        let cfg = &app.config.openai;
+        let targets = collect_targets(app);
+        let mut by_model: BTreeMap<String, Vec<&RouteTarget>> = BTreeMap::new();
+        for t in &targets {
+            by_model.entry(t.model.clone()).or_default().push(t);
+        }
+        let routes: Vec<Value> = by_model
+            .into_iter()
+            .map(|(model, list)| {
+                let groups: Vec<&str> = list.iter().map(|t| t.group.as_str()).collect();
+                let urls: Vec<&str> = list.iter().map(|t| t.url.as_str()).collect();
+                let max_model_len = list.iter().find_map(|t| t.max_model_len);
+                json!({
+                    "model": model,
+                    "replicas": list.len(),
+                    "groups": groups,
+                    "endpoints": urls,
+                    "max_model_len": max_model_len,
+                })
+            })
+            .collect();
+        json!({
+            "enabled": cfg.enabled,
+            "listen": cfg.listen,
+            "public_url": cfg.public_url,
+            "require_auth": cfg.require_auth,
+            "configured_keys": configured_key_count(cfg),
+            "include_http_services": cfg.include_http_services,
+            "active_streams": self.active_streams.load(Ordering::Relaxed),
+            "requests_total": self.requests_total.load(Ordering::Relaxed),
+            "errors_total": self.errors_total.load(Ordering::Relaxed),
+            "routes": routes,
+        })
+    }
+}
+
+fn configured_keys(cfg: &OpenAiRouterConfig) -> Vec<String> {
+    let mut keys: Vec<String> = cfg
+        .api_keys
+        .iter()
+        .map(|k| k.trim())
+        .filter(|k| !k.is_empty())
+        .map(str::to_owned)
+        .collect();
+    if let Some(var) = cfg
+        .api_key_env
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        && let Ok(val) = std::env::var(var)
+    {
+        let trimmed = val.trim();
+        if !trimmed.is_empty() && !keys.iter().any(|k| k == trimmed) {
+            keys.push(trimmed.to_owned());
+        }
+    }
+    keys
+}
+
+pub fn configured_key_count(cfg: &OpenAiRouterConfig) -> usize {
+    configured_keys(cfg).len()
+}
+
+fn constant_time_key_matches(presented: &str, valid_keys: &[String]) -> bool {
+    let presented_digest = Sha256::digest(presented.as_bytes());
+    let mut matched = false;
+    for candidate in valid_keys {
+        let cand_digest = Sha256::digest(candidate.as_bytes());
+        let mut diff = 0u8;
+        for (a, b) in presented_digest.iter().zip(cand_digest.iter()) {
+            diff |= a ^ b;
+        }
+        if diff == 0 {
+            matched = true;
+        }
+    }
+    matched
+}
+
+fn openai_error(status: StatusCode, err_type: &str, code: &str, message: impl Into<String>) -> Response {
+    let body = json!({
+        "error": {
+            "message": message.into(),
+            "type": err_type,
+            "code": code,
+        }
+    })
+    .to_string();
+    (
+        status,
+        [(header::CONTENT_TYPE, "application/json")],
+        body,
+    )
+        .into_response()
+}
+
+async fn authorize_openai(
+    State(app): State<Arc<App>>,
+    request: Request,
+    next: Next,
+) -> Response {
+    let cfg = &app.config.openai;
+    if !cfg.require_auth {
+        return next.run(request).await;
+    }
+    let valid_keys = configured_keys(cfg);
+    if valid_keys.is_empty() {
+        return openai_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "server_error",
+            "openai_auth_unconfigured",
+            "OpenAI router requires authentication ([openai].require_auth = true) but no api_keys or api_key_env is configured",
+        );
+    }
+    let presented = request
+        .headers()
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| {
+            let (scheme, token) = v.trim().split_once(|c: char| c.is_ascii_whitespace())?;
+            scheme
+                .eq_ignore_ascii_case("bearer")
+                .then_some(token.trim())
+                .filter(|t| !t.is_empty())
+        })
+        .or_else(|| {
+            request
+                .headers()
+                .get("x-api-key")
+                .and_then(|v| v.to_str().ok())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        });
+    if let Some(tok) = presented
+        && constant_time_key_matches(tok, &valid_keys)
+    {
+        return next.run(request).await;
+    }
+    let mut resp = openai_error(
+        StatusCode::UNAUTHORIZED,
+        "authentication_error",
+        "invalid_api_key",
+        "Invalid or missing API key for Chaldea OpenAI router",
+    );
+    resp.headers_mut().insert(
+        header::WWW_AUTHENTICATE,
+        HeaderValue::from_static("Bearer"),
+    );
+    resp
+}
+
+async fn health(State(app): State<Arc<App>>) -> Response {
+    let targets = collect_targets(&app);
+    let unique_models: std::collections::BTreeSet<&str> =
+        targets.iter().map(|t| t.model.as_str()).collect();
+    let body = json!({
+        "status": "ok",
+        "models": unique_models.len(),
+        "endpoints": targets.len(),
+    })
+    .to_string();
+    (
+        StatusCode::OK,
+        [(header::CONTENT_TYPE, "application/json")],
+        body,
+    )
+        .into_response()
+}
+
+async fn list_models(State(app): State<Arc<App>>) -> Response {
+    let targets = collect_targets(&app);
+    let mut by_model: BTreeMap<String, Vec<&RouteTarget>> = BTreeMap::new();
+    for t in &targets {
+        by_model.entry(t.model.clone()).or_default().push(t);
+    }
+    let data: Vec<Value> = by_model
+        .into_iter()
+        .map(|(id, list)| {
+            let mut obj = json!({
+                "id": id,
+                "object": "model",
+                "owned_by": "chaldea",
+            });
+            if let Some(max_len) = list.iter().find_map(|t| t.max_model_len) {
+                obj["max_model_len"] = json!(max_len);
+            }
+            obj["chaldea"] = json!({
+                "replicas": list.len(),
+                "groups": list.iter().map(|t| t.group.as_str()).collect::<Vec<_>>(),
+                "source": list[0].source,
+            });
+            obj
+        })
+        .collect();
+    let body = json!({
+        "object": "list",
+        "data": data,
+    })
+    .to_string();
+    (
+        StatusCode::OK,
+        [(header::CONTENT_TYPE, "application/json")],
+        body,
+    )
+        .into_response()
+}
+
+/// Select the best serving target for `requested_model`.
+///
+/// Exact match on served `model` ID takes priority, with fallback to exact `group` name.
+/// When multiple replicas serve the same model (e.g. `TP2 + TP2`), picks the replica with
+/// the lowest `(active + pending)` request load, breaking ties via round-robin.
+fn pick_target<'a>(
+    targets: &'a [RouteTarget],
+    requested_model: &str,
+    rr: &AtomicUsize,
+) -> Option<&'a RouteTarget> {
+    let mut matches: Vec<&RouteTarget> = targets
+        .iter()
+        .filter(|t| t.model == requested_model)
+        .collect();
+    if matches.is_empty() {
+        matches = targets
+            .iter()
+            .filter(|t| t.group == requested_model)
+            .collect();
+    }
+    if matches.is_empty() {
+        return None;
+    }
+    if matches.len() == 1 {
+        return Some(matches[0]);
+    }
+    let min_load = matches.iter().map(|t| t.load).min().unwrap_or(0);
+    let tied: Vec<&RouteTarget> = matches
+        .into_iter()
+        .filter(|t| t.load == min_load)
+        .collect();
+    let idx = rr.fetch_add(1, Ordering::Relaxed) % tied.len();
+    Some(tied[idx])
+}
+
+fn is_hop_by_hop_or_stripped(name: &str) -> bool {
+    matches!(
+        name.to_ascii_lowercase().as_str(),
+        "connection"
+            | "keep-alive"
+            | "proxy-authenticate"
+            | "proxy-authorization"
+            | "te"
+            | "trailers"
+            | "transfer-encoding"
+            | "upgrade"
+            | "host"
+            | "content-length"
+            | "authorization"
+            | "x-api-key"
+    )
+}
+
+fn is_hop_by_hop_response_header(name: &str) -> bool {
+    matches!(
+        name.to_ascii_lowercase().as_str(),
+        "connection"
+            | "keep-alive"
+            | "proxy-authenticate"
+            | "proxy-authorization"
+            | "te"
+            | "trailers"
+            | "transfer-encoding"
+            | "upgrade"
+            | "content-length"
+    )
+}
+
+async fn proxy_v1_post(
+    State(app): State<Arc<App>>,
+    method: Method,
+    uri: axum::http::Uri,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    app.openai.requests_total.fetch_add(1, Ordering::Relaxed);
+
+    let parsed: Value = match serde_json::from_slice(&body) {
+        Ok(v) => v,
+        Err(err) => {
+            app.openai.errors_total.fetch_add(1, Ordering::Relaxed);
+            return openai_error(
+                StatusCode::BAD_REQUEST,
+                "invalid_request_error",
+                "invalid_json",
+                format!("Request body must be valid JSON: {err}"),
+            );
+        }
+    };
+    let Some(requested_model) = parsed
+        .get("model")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        app.openai.errors_total.fetch_add(1, Ordering::Relaxed);
+        return openai_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_request_error",
+            "missing_model",
+            "Request body must include a non-empty 'model' field",
+        );
+    };
+
+    let targets = collect_targets(&app);
+    let Some(target) = pick_target(&targets, requested_model, &app.openai.rr_counter) else {
+        app.openai.errors_total.fetch_add(1, Ordering::Relaxed);
+        let available: Vec<&str> = targets
+            .iter()
+            .map(|t| t.model.as_str())
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        let detail = if available.is_empty() {
+            format!("Model '{requested_model}' is not currently served (no active models)")
+        } else {
+            format!(
+                "Model '{requested_model}' is not currently served; active models: {}",
+                available.join(", ")
+            )
+        };
+        return openai_error(
+            StatusCode::NOT_FOUND,
+            "invalid_request_error",
+            "model_not_found",
+            detail,
+        );
+    };
+
+    let Some((raw_host, port)) = parse_http_url(&target.url) else {
+        app.openai.errors_total.fetch_add(1, Ordering::Relaxed);
+        return openai_error(
+            StatusCode::BAD_GATEWAY,
+            "server_error",
+            "bad_upstream_url",
+            format!("Cannot parse upstream URL '{}'", target.url),
+        );
+    };
+    let host = app.openai.resolve_orbit_host(&app, &raw_host);
+    let connect_timeout = Duration::from_secs(app.config.openai.connect_timeout_seconds.clamp(1, 60));
+
+    let mut stream = match tokio::time::timeout(connect_timeout, TcpStream::connect((host.as_str(), port))).await {
+        Ok(Ok(s)) => s,
+        Ok(Err(err)) => {
+            app.openai.errors_total.fetch_add(1, Ordering::Relaxed);
+            return openai_error(
+                StatusCode::BAD_GATEWAY,
+                "server_error",
+                "upstream_unreachable",
+                format!("Cannot connect to upstream {} ({host}:{port}): {err}", target.group),
+            );
+        }
+        Err(_) => {
+            app.openai.errors_total.fetch_add(1, Ordering::Relaxed);
+            return openai_error(
+                StatusCode::GATEWAY_TIMEOUT,
+                "server_error",
+                "upstream_timeout",
+                format!("Timed out connecting to upstream {} ({host}:{port})", target.group),
+            );
+        }
+    };
+    let _ = stream.set_nodelay(true);
+
+    let path_and_query = uri
+        .path_and_query()
+        .map(|pq| pq.as_str())
+        .unwrap_or("/v1/chat/completions");
+    let host_hdr = format_host_header(&host, port);
+
+    let mut req_head = format!(
+        "{} {} HTTP/1.1\r\nHost: {}\r\n",
+        method.as_str(),
+        path_and_query,
+        host_hdr
+    );
+    let mut has_ct = false;
+    for (k, v) in &headers {
+        let name = k.as_str();
+        if is_hop_by_hop_or_stripped(name) {
+            continue;
+        }
+        let Ok(val) = v.to_str() else { continue };
+        let clean_val: String = val.chars().filter(|&c| c != '\r' && c != '\n').collect();
+        if name.eq_ignore_ascii_case("content-type") {
+            has_ct = true;
+        }
+        req_head.push_str(&format!("{name}: {clean_val}\r\n"));
+    }
+    if !has_ct {
+        req_head.push_str("Content-Type: application/json\r\n");
+    }
+    req_head.push_str(&format!(
+        "Content-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    ));
+
+    if let Err(err) = stream.write_all(req_head.as_bytes()).await
+        .and(Ok(()))
+    {
+        app.openai.errors_total.fetch_add(1, Ordering::Relaxed);
+        return openai_error(
+            StatusCode::BAD_GATEWAY,
+            "server_error",
+            "upstream_write_failed",
+            format!("Failed writing request headers to upstream: {err}"),
+        );
+    }
+    if let Err(err) = stream.write_all(&body).await {
+        app.openai.errors_total.fetch_add(1, Ordering::Relaxed);
+        return openai_error(
+            StatusCode::BAD_GATEWAY,
+            "server_error",
+            "upstream_write_failed",
+            format!("Failed writing request body to upstream: {err}"),
+        );
+    }
+
+    // Read only the upstream response header block before returning so streaming SSE begins immediately.
+    let mut header_buf = Vec::with_capacity(2048);
+    let mut tmp = [0u8; 4096];
+    let header_end = loop {
+        if let Some(pos) = header_buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            break pos;
+        }
+        if header_buf.len() >= MAX_UPSTREAM_HEADER_BYTES {
+            app.openai.errors_total.fetch_add(1, Ordering::Relaxed);
+            return openai_error(
+                StatusCode::BAD_GATEWAY,
+                "server_error",
+                "upstream_headers_too_large",
+                "Upstream response headers exceeded 64 KiB",
+            );
+        }
+        match stream.read(&mut tmp).await {
+            Ok(0) => {
+                app.openai.errors_total.fetch_add(1, Ordering::Relaxed);
+                return openai_error(
+                    StatusCode::BAD_GATEWAY,
+                    "server_error",
+                    "upstream_closed",
+                    "Upstream closed connection before sending response headers",
+                );
+            }
+            Ok(n) => header_buf.extend_from_slice(&tmp[..n]),
+            Err(err) => {
+                app.openai.errors_total.fetch_add(1, Ordering::Relaxed);
+                return openai_error(
+                    StatusCode::BAD_GATEWAY,
+                    "server_error",
+                    "upstream_read_failed",
+                    format!("Failed reading response headers from upstream: {err}"),
+                );
+            }
+        }
+    };
+
+    let header_str = String::from_utf8_lossy(&header_buf[..header_end]);
+    let mut lines = header_str.lines();
+    let status_code = lines
+        .next()
+        .and_then(|l| l.split_whitespace().nth(1))
+        .and_then(|c| c.parse::<u16>().ok())
+        .and_then(|c| StatusCode::from_u16(c).ok())
+        .unwrap_or(StatusCode::BAD_GATEWAY);
+
+    let mut is_chunked = false;
+    let mut content_length: Option<u64> = None;
+    let mut resp_builder = Response::builder().status(status_code);
+    for line in lines {
+        let Some((k, v)) = line.split_once(':') else {
+            continue;
+        };
+        let k_trim = k.trim();
+        let v_trim = v.trim();
+        if k_trim.eq_ignore_ascii_case("transfer-encoding")
+            && v_trim.to_ascii_lowercase().contains("chunked")
+        {
+            is_chunked = true;
+            continue;
+        }
+        if k_trim.eq_ignore_ascii_case("content-length") {
+            if let Ok(n) = v_trim.parse::<u64>() {
+                content_length = Some(n);
+            }
+            continue;
+        }
+        if is_hop_by_hop_response_header(k_trim) {
+            continue;
+        }
+        if let (Ok(hn), Ok(hv)) = (
+            HeaderName::from_bytes(k_trim.as_bytes()),
+            HeaderValue::from_str(v_trim),
+        ) {
+            resp_builder = resp_builder.header(hn, hv);
+        }
+    }
+    if !is_chunked && let Some(len) = content_length {
+        resp_builder = resp_builder.header(header::CONTENT_LENGTH, len.to_string());
+    }
+    if let Ok(hv) = HeaderValue::from_str(&target.group) {
+        resp_builder = resp_builder.header("x-chaldea-group", hv);
+    }
+
+    let leftover = header_buf.split_off(header_end + 4);
+    app.openai.active_streams.fetch_add(1, Ordering::Relaxed);
+    let guard = ActiveStreamGuard(app.openai.active_streams.clone());
+
+    let body_stream: Body = if is_chunked {
+        Body::from_stream(chunked_body_stream(stream, leftover, guard))
+    } else {
+        Body::from_stream(raw_body_stream(stream, leftover, content_length, guard))
+    };
+
+    resp_builder.body(body_stream).unwrap_or_else(|_| {
+        openai_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "server_error",
+            "response_build_failed",
+            "Failed to build streaming response",
+        )
+    })
+}
+
+fn raw_body_stream(
+    stream_conn: TcpStream,
+    initial: Vec<u8>,
+    content_length: Option<u64>,
+    guard: ActiveStreamGuard,
+) -> impl futures_util::Stream<Item = Result<Bytes, std::io::Error>> + Send + 'static {
+    struct State {
+        conn: TcpStream,
+        initial: Option<Vec<u8>>,
+        remaining: Option<u64>,
+        _guard: ActiveStreamGuard,
+    }
+    let state = State {
+        conn: stream_conn,
+        initial: (!initial.is_empty()).then_some(initial),
+        remaining: content_length,
+        _guard: guard,
+    };
+    stream::unfold(state, |mut st| async move {
+        if let Some(mut buf) = st.initial.take() {
+            if let Some(rem) = st.remaining.as_mut() {
+                let take = (*rem as usize).min(buf.len());
+                buf.truncate(take);
+                *rem -= take as u64;
+            }
+            if !buf.is_empty() {
+                return Some((Ok(Bytes::from(buf)), st));
+            }
+        }
+        if st.remaining == Some(0) {
+            return None;
+        }
+        let max_read = st
+            .remaining
+            .map_or(STREAM_CHUNK_BYTES, |r| (r as usize).min(STREAM_CHUNK_BYTES));
+        let mut buf = vec![0u8; max_read];
+        match st.conn.read(&mut buf).await {
+            Ok(0) => None,
+            Ok(n) => {
+                buf.truncate(n);
+                if let Some(rem) = st.remaining.as_mut() {
+                    *rem = rem.saturating_sub(n as u64);
+                }
+                Some((Ok(Bytes::from(buf)), st))
+            }
+            Err(err) => Some((Err(err), st)),
+        }
+    })
+}
+
+/// Incremental HTTP/1.1 `Transfer-Encoding: chunked` streaming decoder.
+/// Yields payload bytes immediately as they arrive without waiting for full response completion.
+fn chunked_body_stream(
+    stream_conn: TcpStream,
+    initial: Vec<u8>,
+    guard: ActiveStreamGuard,
+) -> impl futures_util::Stream<Item = Result<Bytes, std::io::Error>> + Send + 'static {
+    enum Phase {
+        SizeLine,
+        Data(usize),
+        TrailingCrlf,
+        Done,
+    }
+    struct State {
+        conn: TcpStream,
+        buf: Vec<u8>,
+        phase: Phase,
+        _guard: ActiveStreamGuard,
+    }
+    let state = State {
+        conn: stream_conn,
+        buf: initial,
+        phase: Phase::SizeLine,
+        _guard: guard,
+    };
+    stream::unfold(state, |mut st| async move {
+        let mut scratch = [0u8; STREAM_CHUNK_BYTES];
+        loop {
+            match st.phase {
+                Phase::Done => return None,
+                Phase::SizeLine => {
+                    if let Some(pos) = st.buf.windows(2).position(|w| w == b"\r\n") {
+                        let size_line = String::from_utf8_lossy(&st.buf[..pos]);
+                        let hex = size_line.split(';').next().unwrap_or("").trim();
+                        let Ok(size) = usize::from_str_radix(hex, 16) else {
+                            st.phase = Phase::Done;
+                            return Some((
+                                Err(std::io::Error::new(
+                                    std::io::ErrorKind::InvalidData,
+                                    "malformed upstream chunk size",
+                                )),
+                                st,
+                            ));
+                        };
+                        st.buf.drain(..pos + 2);
+                        if size == 0 {
+                            return None;
+                        }
+                        st.phase = Phase::Data(size);
+                        continue;
+                    }
+                }
+                Phase::Data(rem) => {
+                    if !st.buf.is_empty() {
+                        let take = rem.min(st.buf.len());
+                        let out: Vec<u8> = st.buf.drain(..take).collect();
+                        let next_rem = rem - take;
+                        st.phase = if next_rem == 0 {
+                            Phase::TrailingCrlf
+                        } else {
+                            Phase::Data(next_rem)
+                        };
+                        return Some((Ok(Bytes::from(out)), st));
+                    }
+                }
+                Phase::TrailingCrlf => {
+                    if st.buf.len() >= 2 {
+                        if &st.buf[..2] == b"\r\n" {
+                            st.buf.drain(..2);
+                        }
+                        st.phase = Phase::SizeLine;
+                        continue;
+                    }
+                }
+            }
+            match st.conn.read(&mut scratch).await {
+                Ok(0) => return None,
+                Ok(n) => st.buf.extend_from_slice(&scratch[..n]),
+                Err(err) => {
+                    st.phase = Phase::Done;
+                    return Some((Err(err), st));
+                }
+            }
+        }
+    })
+}
+
+/// Build the dedicated OpenAI-only Axum router (zero `/api/*` control routes).
+pub fn router(app: Arc<App>) -> Router {
+    let max_body = app.config.openai.max_body_bytes.max(64 * 1024);
+    let protected = Router::new()
+        .route("/v1/models", get(list_models))
+        .route("/models", get(list_models))
+        .route("/v1/chat/completions", post(proxy_v1_post))
+        .route("/v1/completions", post(proxy_v1_post))
+        .route("/v1/embeddings", post(proxy_v1_post))
+        .route("/v1/responses", post(proxy_v1_post))
+        .route("/v1/{*path}", post(proxy_v1_post))
+        .route_layer(middleware::from_fn_with_state(app.clone(), authorize_openai));
+
+    Router::new()
+        .route("/health", get(health))
+        .merge(protected)
+        .fallback(|| async {
+            openai_error(
+                StatusCode::NOT_FOUND,
+                "invalid_request_error",
+                "not_found",
+                "No such route on Chaldea OpenAI router (use /v1/models or /v1/chat/completions)",
+            )
+        })
+        .layer(DefaultBodyLimit::max(max_body))
+        .with_state(app)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::Config;
+    use crate::flare::{Counters, Flare, Sample, SampleGroup, SampleNode};
+    use crate::keys::Keys;
+    use crate::metrics::Store;
+    use crate::prom::{FlareDetail, ModelMetadata};
+    use http_body_util::BodyExt;
+    use tower::ServiceExt;
+
+    fn make_test_app(name: &str, openai_cfg: OpenAiRouterConfig) -> (Arc<App>, std::path::PathBuf) {
+        let dir = std::env::temp_dir().join(format!("chaldea-openai-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut keys = Keys::open(&dir).unwrap();
+        let _admin_secret = keys.create("admin").unwrap();
+        let state_dir = dir.join("state");
+        std::fs::create_dir_all(&state_dir).unwrap();
+        let cfg = Config {
+            flare: std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fake-flare"),
+            openai: openai_cfg,
+            ..Config::default()
+        };
+        let store = Arc::new(Store::new());
+        let flare = Flare::cli(cfg.flare.clone(), None, Vec::new());
+        let app = Arc::new(App::new(cfg, flare, store, keys, None, state_dir));
+        (app, dir)
+    }
+
+    fn make_sample_group(group: &str, launch: &str, model: &str, active: u64, pending: u64) -> SampleGroup {
+        SampleGroup {
+            id: launch.into(),
+            name: group.into(),
+            rank: 0,
+            running: true,
+            exit: None,
+            uptime_seconds: 60,
+            metrics_at: Some(1_796_785_000_000),
+            metrics: Some(Counters {
+                active,
+                pending,
+                completed: 10,
+                ..Counters::default()
+            }),
+            model: Some(model.into()),
+        }
+    }
+
+    fn seed_serving_group(
+        store: &Store,
+        group: &str,
+        model: &str,
+        url: &str,
+        active: u64,
+        pending: u64,
+    ) {
+        let launch = format!("{group}-20261208-0001");
+        let sample = Sample {
+            cluster: "sparks".into(),
+            at: 1_796_785_000_000,
+            nodes: vec![SampleNode {
+                name: "spark-0".into(),
+                reachable: true,
+                error: None,
+                gpus: vec![],
+                groups: vec![make_sample_group(group, &launch, model, active, pending)],
+            }],
+        };
+        store.ingest(&sample);
+        store.set_group_detail(
+            group,
+            &launch,
+            FlareDetail {
+                url: url.into(),
+                model: ModelMetadata {
+                    id: model.into(),
+                    max_model_len: Some(131_072),
+                    max_concurrency: Some(8),
+                    prefill_chunk_size: Some(4096),
+                },
+                ..FlareDetail::default()
+            },
+        );
+    }
+
+    #[tokio::test]
+    async fn streams_chunked_sse_enforces_dedicated_auth_and_handles_missing_models() {
+        let upstream = Router::new().route(
+            "/v1/chat/completions",
+            post(|body: String| async move {
+                let parsed: Value = serde_json::from_str(&body).unwrap();
+                let model = parsed["model"].as_str().unwrap_or("unknown").to_owned();
+                let chunks = stream::iter(vec![
+                    Ok::<_, std::io::Error>(Bytes::from(format!(
+                        "data: {{\"model\":\"{model}\",\"delta\":\"hel\"}}\n\n"
+                    ))),
+                    Ok(Bytes::from("data: {\"delta\":\"lo\"}\n\n")),
+                    Ok(Bytes::from("data: [DONE]\n\n")),
+                ]);
+                Response::builder()
+                    .status(StatusCode::OK)
+                    .header(header::CONTENT_TYPE, "text/event-stream")
+                    .body(Body::from_stream(chunks))
+                    .unwrap()
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, upstream).await;
+        });
+
+        let (app, dir) = make_test_app(
+            "sse",
+            OpenAiRouterConfig {
+                enabled: true,
+                require_auth: true,
+                api_keys: vec!["sk-chaldea-infer".into()],
+                ..OpenAiRouterConfig::default()
+            },
+        );
+        seed_serving_group(
+            &app.store,
+            "dsv4f",
+            "Deepseek-V4.1-Flash-1017",
+            &format!("http://{addr}"),
+            0,
+            0,
+        );
+        let router = router(app.clone());
+
+        // 1. /health is open.
+        let resp = router
+            .clone()
+            .oneshot(Request::builder().uri("/health").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+
+        // 2. /v1/models rejects missing/wrong key with 401.
+        let resp = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/v1/models")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+
+        // 3. /v1/models succeeds with dedicated inference key.
+        let resp = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/v1/models")
+                    .header(header::AUTHORIZATION, "Bearer sk-chaldea-infer")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        let list: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(list["data"][0]["id"], "Deepseek-V4.1-Flash-1017");
+        assert_eq!(list["data"][0]["max_model_len"], 131_072);
+
+        // 4. Unknown model returns OpenAI-formatted 404.
+        let resp = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/v1/chat/completions")
+                    .header(header::AUTHORIZATION, "Bearer sk-chaldea-infer")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"model":"nonexistent","messages":[]}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+        let err_bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        let err_json: Value = serde_json::from_slice(&err_bytes).unwrap();
+        assert_eq!(err_json["error"]["code"], "model_not_found");
+
+        // 5. Streaming SSE chat completion passes through chunked upstream cleanly.
+        let resp = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/v1/chat/completions")
+                    .header(header::AUTHORIZATION, "Bearer sk-chaldea-infer")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        r#"{"model":"Deepseek-V4.1-Flash-1017","stream":true,"messages":[]}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(
+            resp.headers()
+                .get(header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok()),
+            Some("text/event-stream")
+        );
+        assert_eq!(
+            resp.headers()
+                .get("x-chaldea-group")
+                .and_then(|v| v.to_str().ok()),
+            Some("dsv4f")
+        );
+        let sse_bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        let sse_text = String::from_utf8_lossy(&sse_bytes);
+        assert!(sse_text.contains("Deepseek-V4.1-Flash-1017"));
+        assert!(sse_text.contains("data: [DONE]"));
+        assert_eq!(app.openai.active_streams.load(Ordering::Relaxed), 0);
+
+        srv.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn picks_least_loaded_replica_for_replicated_tp2_serving() {
+        let make_upstream = |tag: &'static str| async move {
+            let app = Router::new().route(
+                "/v1/chat/completions",
+                post(move || async move {
+                    (
+                        StatusCode::OK,
+                        [(header::CONTENT_TYPE, "application/json")],
+                        format!(r#"{{"replica":"{tag}"}}"#),
+                    )
+                }),
+            );
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let handle = tokio::spawn(async move {
+                let _ = axum::serve(listener, app).await;
+            });
+            (addr, handle)
+        };
+        let (addr_a, srv_a) = make_upstream("pair-a").await;
+        let (addr_b, srv_b) = make_upstream("pair-b").await;
+
+        let (app, dir) = make_test_app(
+            "tp2",
+            OpenAiRouterConfig {
+                enabled: true,
+                require_auth: false,
+                ..OpenAiRouterConfig::default()
+            },
+        );
+        // Seed both replicas in a single multi-group sample: pair-a is busy (3 active), pair-b is idle (0).
+        let sample = Sample {
+            cluster: "sparks".into(),
+            at: 1_796_785_000_000,
+            nodes: vec![
+                SampleNode {
+                    name: "spark-0".into(),
+                    reachable: true,
+                    error: None,
+                    gpus: vec![],
+                    groups: vec![make_sample_group("glm-a", "glm-a-1", "GLM-5.3-Flash", 3, 1)],
+                },
+                SampleNode {
+                    name: "spark-2".into(),
+                    reachable: true,
+                    error: None,
+                    gpus: vec![],
+                    groups: vec![make_sample_group("glm-b", "glm-b-1", "GLM-5.3-Flash", 0, 0)],
+                },
+            ],
+        };
+        app.store.ingest(&sample);
+        app.store.set_group_detail(
+            "glm-a",
+            "glm-a-1",
+            FlareDetail {
+                url: format!("http://{addr_a}"),
+                model: ModelMetadata {
+                    id: "GLM-5.3-Flash".into(),
+                    ..ModelMetadata::default()
+                },
+                ..FlareDetail::default()
+            },
+        );
+        app.store.set_group_detail(
+            "glm-b",
+            "glm-b-1",
+            FlareDetail {
+                url: format!("http://{addr_b}"),
+                model: ModelMetadata {
+                    id: "GLM-5.3-Flash".into(),
+                    ..ModelMetadata::default()
+                },
+                ..FlareDetail::default()
+            },
+        );
+
+        let router = router(app.clone());
+        let resp = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/v1/chat/completions")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"model":"GLM-5.3-Flash","messages":[]}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(
+            resp.headers()
+                .get("x-chaldea-group")
+                .and_then(|v| v.to_str().ok()),
+            Some("glm-b")
+        );
+        let body = resp.into_body().collect().await.unwrap().to_bytes();
+        let val: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(val["replica"], "pair-b");
+
+        // /v1/models deduplicates the two replicas into one entry with replicas = 2.
+        let resp = router
+            .oneshot(
+                Request::builder()
+                    .uri("/v1/models")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let list: Value =
+            serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        assert_eq!(list["data"].as_array().unwrap().len(), 1);
+        assert_eq!(list["data"][0]["chaldea"]["replicas"], 2);
+
+        srv_a.abort();
+        srv_b.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
