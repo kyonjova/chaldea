@@ -416,6 +416,14 @@ fn key(directory: &Path, command: KeyCommand) -> Result<(), Failure> {
     Ok(())
 }
 
+/// Maximum grace for the main `/api/*` server after SIGTERM/Ctrl-C (SSE streams keep it open).
+const MAIN_SHUTDOWN_GRACE: Duration = Duration::from_secs(2);
+/// Maximum grace for the `[openai]` pass-through router to drain active inference streams.
+const OPENAI_SHUTDOWN_GRACE: Duration = Duration::from_secs(10);
+/// `chaldea uplink stop` patience: strictly exceeds `MAIN_SHUTDOWN_GRACE + OPENAI_SHUTDOWN_GRACE`
+/// (plus thread-join margin) so draining OpenAI streams never causes `uplink stop` or `update` to fail.
+const STOP_CLI_PATIENCE: Duration = Duration::from_secs(16);
+
 fn stop(state_dir: &Path) -> Result<(), Failure> {
     let Some(pid) = running_pid(state_dir) else {
         return Err("no uplink is running".into());
@@ -431,14 +439,19 @@ fn stop(state_dir: &Path) -> Result<(), Failure> {
         )
         .into());
     }
-    for _ in 0..50 {
+    let deadline = std::time::Instant::now() + STOP_CLI_PATIENCE;
+    while std::time::Instant::now() < deadline {
         if running_pid(state_dir) != Some(pid) {
             eprintln!("uplink (pid {pid}) stopped");
             return Ok(());
         }
         std::thread::sleep(Duration::from_millis(100));
     }
-    Err(format!("uplink (pid {pid}) did not stop within 5 s").into())
+    Err(format!(
+        "uplink (pid {pid}) did not stop within {} s",
+        STOP_CLI_PATIENCE.as_secs()
+    )
+    .into())
 }
 
 fn local_health_url(listen: &str, use_tls: bool) -> String {
@@ -898,7 +911,7 @@ async fn serve(directory: PathBuf, state_dir: PathBuf, uplink: Uplink) -> Result
                     result = server => result.map_err(Into::into),
                     _ = async {
                         let _ = shutdown_rx.wait_for(|&stopped| stopped).await;
-                        tokio::time::sleep(Duration::from_secs(2)).await;
+                        tokio::time::sleep(MAIN_SHUTDOWN_GRACE).await;
                     } => Ok(()),
                 }
             }
@@ -911,18 +924,19 @@ async fn serve(directory: PathBuf, state_dir: PathBuf, uplink: Uplink) -> Result
         });
         tokio::select! {
             result = server => result.map_err(Into::into),
-            // Open event streams would hold a graceful shutdown open; give it two seconds.
+            // Open event streams would hold a graceful shutdown open; bound by MAIN_SHUTDOWN_GRACE.
             _ = async {
                 let _ = shutdown_rx.wait_for(|&stopped| stopped).await;
-                tokio::time::sleep(Duration::from_secs(2)).await;
+                tokio::time::sleep(MAIN_SHUTDOWN_GRACE).await;
             } => Ok(()),
         }
     };
     let _ = shutdown_tx.send(true);
     signal_task.abort();
     if let Some(mut task) = openai_server {
-        // Give active OpenAI streaming responses up to 10s to drain before aborting.
-        if tokio::time::timeout(Duration::from_secs(10), &mut task)
+        // Give active OpenAI streaming responses up to OPENAI_SHUTDOWN_GRACE to drain
+        // (kept strictly below STOP_CLI_PATIENCE so `chaldea uplink stop` never false-fails).
+        if tokio::time::timeout(OPENAI_SHUTDOWN_GRACE, &mut task)
             .await
             .is_err()
         {

@@ -434,7 +434,7 @@ fn is_hop_by_hop_response_header(name: &str) -> bool {
 }
 
 /// Parse an upstream `http://` base URL into `(host, port, base_path)`.
-/// Rejects `https://` explicitly rather than sending plaintext HTTP to port 443.
+/// Requires an explicit `http://` scheme so `https://` and scheme typos (e.g. `htp://`) fail clearly.
 fn parse_upstream_http_url(raw: &str) -> Result<(String, u16, String), String> {
     let trimmed = raw.trim();
     if trimmed.starts_with("https://") {
@@ -442,9 +442,11 @@ fn parse_upstream_http_url(raw: &str) -> Result<(String, u16, String), String> {
             "HTTPS upstream '{trimmed}' is not supported by the OpenAI pass-through router; use an http:// endpoint on the private LAN"
         ));
     }
-    let without_scheme = trimmed
-        .strip_prefix("http://")
-        .unwrap_or(trimmed);
+    let Some(without_scheme) = trimmed.strip_prefix("http://") else {
+        return Err(format!(
+            "Upstream URL '{trimmed}' must start with 'http://'"
+        ));
+    };
     let without_frag = without_scheme
         .split_once('#')
         .map_or(without_scheme, |(b, _)| b);
@@ -1328,8 +1330,11 @@ mod tests {
 
     #[tokio::test]
     async fn rewrites_group_alias_model_rejects_https_and_preserves_base_path() {
-        // 1. parse_upstream_http_url rejects https:// and preserves base paths.
+        // 1. parse_upstream_http_url rejects https://, missing scheme, and scheme typos,
+        //    and preserves base paths.
         assert!(parse_upstream_http_url("https://192.0.2.10:8443/v1").is_err());
+        assert!(parse_upstream_http_url("192.0.2.10:8080/v1").is_err());
+        assert!(parse_upstream_http_url("htp://192.0.2.10:8080/v1").is_err());
         assert_eq!(
             parse_upstream_http_url("http://192.0.2.10:8080/openai/").unwrap(),
             ("192.0.2.10".into(), 8080, "/openai".into())
