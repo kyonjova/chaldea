@@ -4,23 +4,34 @@
 	import {
 		AlertTriangle,
 		ArrowRightLeft,
+		CheckCircle2,
 		Copy,
 		Play,
 		Plus,
 		Radio,
 		RefreshCw,
+		Router,
 		Square,
 		Terminal,
 		Trash2,
 		Undo2,
-		X
+		Webhook,
+		X,
+		XCircle
 	} from '@lucide/svelte';
 	import CommandBuilderModal from '$lib/components/CommandBuilderModal.svelte';
 	import { fmtTps } from '$lib/format';
 	import { cluster } from '$lib/stores/cluster.svelte';
-	import type { PingResult, SavedGroup } from '$lib/types';
+	import type {
+		GatewayStatusResponse,
+		GatewaySyncReport,
+		PingResult,
+		SavedGroup
+	} from '$lib/types';
 
 	let pingingGroup = $state<string | null>(null);
+	let gateway = $state<GatewayStatusResponse | null>(null);
+	let syncingGateways = $state(false);
 	let confirmDeleteGroup = $state<string | null>(null);
 	let pendingDeletes = $state<Record<string, number>>({});
 	const deleteTimers = new Map<string, ReturnType<typeof setInterval>>();
@@ -41,7 +52,50 @@
 			builderKv = sp.get('kv') || '';
 			builderOpen = true;
 		}
+		void loadGateway();
 	});
+
+	async function loadGateway() {
+		try {
+			const res = await fetch('/api/gateway');
+			if (res.ok) {
+				gateway = (await res.json()) as GatewayStatusResponse;
+			}
+		} catch {
+			// Optional feature; ignore transient network errors.
+		}
+	}
+
+	async function syncGateways(hookName?: string) {
+		syncingGateways = true;
+		try {
+			const res = await fetch('/api/gateway/sync', {
+				method: 'POST',
+				headers: { 'Content-Type': 'application/json' },
+				body: JSON.stringify(hookName ? { hook: hookName } : {})
+			});
+			const data = (await res.json()) as GatewaySyncReport & { error?: string };
+			if (!res.ok) {
+				cluster.pushToast('err', data.error || `Gateway sync failed (${res.status})`);
+				return;
+			}
+			const okCount = data.results.filter((r) => r.ok).length;
+			const failCount = data.results.length - okCount;
+			if (data.results.length === 0) {
+				cluster.pushToast('ok', 'No enabled gateway hooks to sync');
+			} else if (failCount === 0) {
+				cluster.pushToast('ok', `Synced ${okCount} gateway hook(s)`);
+			} else {
+				const firstErr = data.results.find((r) => !r.ok)?.error ?? 'check hook logs';
+				cluster.pushToast('err', `Gateway sync: ${okCount} ok, ${failCount} failed (${firstErr})`);
+			}
+			await loadGateway();
+		} catch {
+			cluster.pushToast('err', 'Gateway sync request failed');
+		} finally {
+			syncingGateways = false;
+		}
+	}
 
 	onDestroy(() => {
 		for (const timer of deleteTimers.values()) clearInterval(timer);
@@ -173,13 +227,111 @@
 				type="button"
 				class="inline-flex min-h-9 items-center gap-1.5 rounded-xl border px-3 text-xs font-medium transition hover:bg-white/5"
 				style="border-color: var(--c-border); color: var(--c-subtext)"
-				onclick={() => cluster.refreshGroups()}
+				onclick={() => {
+					void cluster.refreshGroups();
+					void loadGateway();
+				}}
 			>
 				<RefreshCw class="h-3.5 w-3.5" />
 				Refresh
 			</button>
 		</div>
 	</div>
+
+	<!-- Unified OpenAI Router & Gateway Sync Bar -->
+	{#if gateway && (gateway.openai?.enabled || gateway.hooks.length > 0)}
+		{@const oa = gateway.openai}
+		{@const endpointUrl =
+			oa?.public_url || (oa?.listen ? `http://${oa.listen.replace('0.0.0.0', '127.0.0.1')}/v1` : null)}
+		{@const maxReplicas = Math.max(0, ...(oa?.routes.map((r) => r.replicas) ?? [0]))}
+		<div
+			class="cockpit-card flex flex-col gap-2.5 p-3.5 text-xs sm:flex-row sm:items-center sm:justify-between"
+			style="border-color: color-mix(in srgb, var(--c-accent) 40%, var(--c-border))"
+		>
+			<div class="min-w-0 flex-1 space-y-1.5">
+				<div class="flex flex-wrap items-center gap-2">
+					{#if oa?.enabled && endpointUrl}
+						<span class="inline-flex items-center gap-1.5 font-semibold" style="color: var(--c-text)">
+							<Router class="h-3.5 w-3.5" style="color: var(--c-accent)" />
+							Unified OpenAI Router
+						</span>
+						<button
+							type="button"
+							class="inline-flex max-w-full items-center gap-1.5 rounded-lg border px-2 py-0.5 font-mono text-[11px] transition hover:bg-white/5"
+							style="border-color: var(--c-border); color: var(--c-accent)"
+							onclick={() => copyUrl(endpointUrl)}
+							title="Copy unified /v1 base URL"
+						>
+							<span class="truncate">{endpointUrl}</span>
+							<Copy class="h-3 w-3 shrink-0" />
+						</button>
+						<span class="cockpit-pill px-2 py-0.5 font-mono text-[11px]" style="color: var(--c-subtext)">
+							{oa.routes.length} model{oa.routes.length === 1 ? '' : 's'}
+						</span>
+						{#if maxReplicas > 1}
+							<span
+								class="rounded-full px-2 py-0.5 font-mono text-[11px] font-semibold"
+								style="background: color-mix(in srgb, var(--c-ok) 16%, transparent); color: var(--c-ok)"
+							>
+								{maxReplicas}× load-balanced
+							</span>
+						{/if}
+						<span class="font-mono text-[11px]" style="color: var(--c-muted)">
+							{oa.active_streams} stream · {oa.requests_total} req
+						</span>
+					{:else}
+						<span class="inline-flex items-center gap-1.5 font-semibold" style="color: var(--c-text)">
+							<Webhook class="h-3.5 w-3.5" style="color: var(--c-accent)" />
+							External Gateway Sync Hooks
+						</span>
+					{/if}
+				</div>
+
+				{#if gateway.hooks.length > 0}
+					<div class="flex flex-wrap items-center gap-1.5">
+						{#each gateway.hooks as h (h.name)}
+							<span
+								class="inline-flex items-center gap-1 rounded-full border px-2 py-0.5 font-mono text-[11px]"
+								style="border-color: var(--c-border); color: {!h.enabled
+									? 'var(--c-muted)'
+									: h.last_ok === false
+										? 'var(--c-crimson)'
+										: h.last_ok === true
+											? 'var(--c-ok)'
+											: 'var(--c-subtext)'}"
+								title={h.last_error || h.url || h.kind}
+							>
+								{#if h.last_ok === true}
+									<CheckCircle2 class="h-3 w-3" />
+								{:else if h.last_ok === false}
+									<XCircle class="h-3 w-3" />
+								{:else}
+									<Webhook class="h-3 w-3" />
+								{/if}
+								<span>{h.name}</span>
+								{#if h.last_latency_ms != null}
+									<span style="color: var(--c-muted)">{h.last_latency_ms}ms</span>
+								{/if}
+							</span>
+						{/each}
+					</div>
+				{/if}
+			</div>
+
+			{#if gateway.hooks.some((h) => h.enabled)}
+				<button
+					type="button"
+					disabled={syncingGateways}
+					class="inline-flex min-h-9 shrink-0 items-center justify-center gap-1.5 rounded-xl border px-3 text-xs font-semibold transition hover:bg-white/5 disabled:opacity-50"
+					style="border-color: var(--c-accent); color: var(--c-accent)"
+					onclick={() => syncGateways()}
+				>
+					<RefreshCw class="h-3.5 w-3.5 {syncingGateways ? 'animate-spin' : ''}" />
+					{syncingGateways ? 'Syncing…' : 'Sync Gateways'}
+				</button>
+			{/if}
+		</div>
+	{/if}
 
 	<!-- Active Operation Banner -->
 	{#if cluster.operation && cluster.operation.state === 'running'}

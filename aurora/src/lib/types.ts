@@ -299,6 +299,82 @@ export interface PingResult {
 	error?: string | null;
 }
 
+export interface GatewayActiveEndpoint {
+	group: string;
+	launch: string;
+	model: string;
+	url?: string | null;
+	rank0_node?: string | null;
+	max_model_len?: number | null;
+	active_requests: number;
+	pending_requests: number;
+}
+
+export interface GatewayHookStatus {
+	name: string;
+	enabled: boolean;
+	kind: 'webhook' | 'command' | string;
+	url?: string | null;
+	method: string;
+	payload: 'chaldea' | 'empty' | string;
+	has_token: boolean;
+	timeout_seconds: number;
+	last_event?: string | null;
+	last_run_at?: number | null;
+	last_ok?: boolean | null;
+	last_status_code?: number | null;
+	last_latency_ms?: number | null;
+	last_error?: string | null;
+	deliveries: number;
+	failures: number;
+}
+
+export interface OpenAiRouteEntry {
+	model: string;
+	replicas: number;
+	groups: string[];
+	endpoints: string[];
+	max_model_len?: number | null;
+}
+
+export interface OpenAiRouterStatus {
+	enabled: boolean;
+	listen: string;
+	public_url?: string | null;
+	require_auth: boolean;
+	configured_keys: number;
+	include_http_services: boolean;
+	active_streams: number;
+	requests_total: number;
+	errors_total: number;
+	routes: OpenAiRouteEntry[];
+}
+
+export interface GatewayStatusResponse {
+	active_models: string[];
+	active_endpoints: GatewayActiveEndpoint[];
+	last_sync_at?: number | null;
+	last_event?: string | null;
+	hooks: GatewayHookStatus[];
+	openai?: OpenAiRouterStatus | null;
+}
+
+export interface GatewaySyncReport {
+	event: string;
+	at: number;
+	active_models: string[];
+	added: string[];
+	removed: string[];
+	results: {
+		name: string;
+		kind: string;
+		ok: boolean;
+		status_code?: number | null;
+		latency_ms: number;
+		error?: string | null;
+	}[];
+}
+
 export interface ServicesResponse {
 	services: ServiceStatus[];
 }

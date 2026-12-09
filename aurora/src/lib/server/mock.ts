@@ -1488,7 +1488,172 @@ class MockCluster {
 					cache_ttl_seconds: 900
 				},
 				notify: { enabled: false, has_token: false },
+				openai: {
+					enabled: true,
+					listen: '0.0.0.0:7979',
+					public_url: 'http://192.0.2.10:7979/v1',
+					require_auth: true,
+					api_keys_count: 1,
+					api_key_env: 'CHALDEA_OPENAI_KEY',
+					include_http_services: false,
+					max_body_bytes: 33554432,
+					connect_timeout_seconds: 10
+				},
+				gateway_hooks: [
+					{
+						name: 'dsh-push',
+						enabled: true,
+						kind: 'webhook',
+						url: 'http://198.51.100.20:7117/sync',
+						method: 'POST',
+						payload: 'chaldea',
+						has_token: true,
+						token_env: 'DSH_SYNC_TOKEN',
+						header_names: [],
+						has_command: false,
+						timeout_seconds: 10
+					},
+					{
+						name: 'bifrost-refresh',
+						enabled: true,
+						kind: 'webhook',
+						url: 'http://192.0.2.23:8080/api/llm-providers/refresh-models',
+						method: 'POST',
+						payload: 'empty',
+						has_token: true,
+						token_env: 'BIFROST_ADMIN_TOKEN',
+						header_names: [],
+						has_command: false,
+						timeout_seconds: 10
+					}
+				],
 				pre_start: 'chaldea-purge-all'
+			});
+		}
+
+		if (subpath === 'gateway' && method === 'GET') {
+			const activeEndpoints: {
+				group: string;
+				launch: string;
+				model: string;
+				url: string;
+				rank0_node: string;
+				max_model_len: number;
+				active_requests: number;
+				pending_requests: number;
+			}[] = [];
+			for (const [name, run] of this.running.entries()) {
+				const def = this.customGroups.find((g) => g.name === name);
+				const rank0 = def?.nodes[0] ?? 'spark-0';
+				activeEndpoints.push({
+					group: name,
+					launch: run.id,
+					model: def?.model ?? name,
+					url: `http://${rank0}:${def?.port ?? 7777}`,
+					rank0_node: rank0,
+					max_model_len: def?.maxModelLen ?? 131072,
+					active_requests: run.forcedBusy,
+					pending_requests: 0
+				});
+			}
+			const activeModels = [...new Set(activeEndpoints.map((e) => e.model))].sort();
+			const byModel = new Map<string, typeof activeEndpoints>();
+			for (const ep of activeEndpoints) {
+				const list = byModel.get(ep.model) ?? [];
+				list.push(ep);
+				byModel.set(ep.model, list);
+			}
+			return jsonRes({
+				active_models: activeModels,
+				active_endpoints: activeEndpoints,
+				last_sync_at: Date.now() - 45_000,
+				last_event: 'models_changed',
+				hooks: [
+					{
+						name: 'dsh-push',
+						enabled: true,
+						kind: 'webhook',
+						url: 'http://198.51.100.20:7117/sync',
+						method: 'POST',
+						payload: 'chaldea',
+						has_token: true,
+						timeout_seconds: 10,
+						last_event: 'models_changed',
+						last_run_at: Date.now() - 45_000,
+						last_ok: true,
+						last_status_code: 200,
+						last_latency_ms: 8,
+						last_error: null,
+						deliveries: 4,
+						failures: 0
+					},
+					{
+						name: 'bifrost-refresh',
+						enabled: true,
+						kind: 'webhook',
+						url: 'http://192.0.2.23:8080/api/llm-providers/refresh-models',
+						method: 'POST',
+						payload: 'empty',
+						has_token: true,
+						timeout_seconds: 10,
+						last_event: 'models_changed',
+						last_run_at: Date.now() - 45_000,
+						last_ok: true,
+						last_status_code: 200,
+						last_latency_ms: 14,
+						last_error: null,
+						deliveries: 4,
+						failures: 0
+					}
+				],
+				openai: {
+					enabled: true,
+					listen: '0.0.0.0:7979',
+					public_url: 'http://192.0.2.10:7979/v1',
+					require_auth: true,
+					configured_keys: 1,
+					include_http_services: false,
+					active_streams: activeEndpoints.reduce((s, e) => s + e.active_requests, 0),
+					requests_total: 128,
+					errors_total: 0,
+					routes: [...byModel.entries()].map(([model, list]) => ({
+						model,
+						replicas: list.length,
+						groups: list.map((e) => e.group),
+						endpoints: list.map((e) => e.url),
+						max_model_len: list[0]?.max_model_len ?? null
+					}))
+				}
+			});
+		}
+
+		if (subpath === 'gateway/sync' && method === 'POST') {
+			const activeModels = [
+				...new Set(
+					[...this.running.keys()].map((name) => {
+						const def = this.customGroups.find((g) => g.name === name);
+						return def?.model ?? name;
+					})
+				)
+			].sort();
+			this.pushAudit({
+				category: 'gateway',
+				event: 'manual_sync',
+				key: 'aurora-mock',
+				active_models: activeModels,
+				ok_count: 2,
+				fail_count: 0
+			});
+			return jsonRes({
+				event: 'manual_sync',
+				at: Date.now(),
+				active_models: activeModels,
+				added: [],
+				removed: [],
+				results: [
+					{ name: 'dsh-push', kind: 'webhook', ok: true, status_code: 200, latency_ms: 7 },
+					{ name: 'bifrost-refresh', kind: 'webhook', ok: true, status_code: 200, latency_ms: 12 }
+				]
 			});
 		}
 

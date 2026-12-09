@@ -332,11 +332,14 @@ start/stop script.
         node-scoped KV-cache overlap warnings, backwards-compatible `[comfy]`
         shorthand, packaged `uplink/examples/comfyui/` + multi-node `chaldea init`
         installer, and starter compose templates under `uplink/examples/services/`.
-      - [ ] **Replicated `TP2 + TP2` serving (future):** Investigate optional
-        health/routing integration when two independent TP2 launches serve the
-        same model across a 4-node Spark cluster.
-      - [ ] **Dynamic OpenAI gateway / Bifrost sync hook (future):** Optional
-        webhook/sync adapter to update external LLM gateways (e.g. Bifrost)
-        whenever HyperFlare models start/stop/switch, or a lightweight unified
-        OpenAI pass-through router on Uplink/Aurora that dynamically routes by
-        served model across active rank-0 endpoints.
+      - [x] **Replicated `TP2 + TP2` serving & dynamic OpenAI pass-through router (`openai.rs`, `[openai]`):**
+        Optional dedicated listener (default `0.0.0.0:7979`, zero `/api/*` control routes,
+        dedicated inference Bearer auth) serving live `GET /v1/models` and zero-buffering
+        streaming `POST /v1/{chat/completions,completions,embeddings,responses}` routed by
+        `"model"` across active rank-0 endpoints (plus optional `kind = "http"` services)
+        with least-loaded `(active + pending)` replica selection for replicated `TP2 + TP2`.
+      - [x] **Dynamic OpenAI gateway / Bifrost sync hooks (`gateway.rs`, `[[gateway_hook]]`):**
+        Debounced live model-change watcher + `GET /api/gateway` + `POST /api/gateway/sync`
+        supporting outbound `webhook` (`POST`/`PUT`, `chaldea` JSON or `empty` payload,
+        `http://` TCP & `https://` `curl -K` auth) and `command` hooks, surfaced in Aurora's
+        Models page (Unified Endpoint bar + Sync Gateways button) and System audit/config views.

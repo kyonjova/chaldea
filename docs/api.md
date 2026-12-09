@@ -340,3 +340,12 @@ Response (`201 Created`):
   event: entry
   data: {"at":1796429810000,"category":"control","event":"finished","kind":"switch","group":"qwen38","key":"aurora","state":"succeeded"}
   ```
+
+### Gateway Sync Hooks & Unified OpenAI Router
+
+- **`GET /api/gateway`**: Returns active serving endpoints, configured `[[gateway_hook]]` delivery status (deliveries, failures, HTTP status, latency, last error — secrets redacted), and `[openai]` router telemetry (`enabled`, `listen`, `public_url`, `active_streams`, `requests_total`, `errors_total`, and live deduplicated `routes` with replica counts).
+- **`POST /api/gateway/sync`**: Manually fires all enabled `[[gateway_hook]]` targets (or a single named hook via `{"hook": "dsh-push"}`), returning per-hook delivery results and recording a `"gateway"` audit entry.
+- **Unified OpenAI Pass-Through Router (`[openai]`, default `0.0.0.0:7979`)**: Dedicated listener with zero `/api/*` control routes and its own inference bearer keys (`api_keys` / `api_key_env`):
+  - `GET /health` — unauthenticated router health (`{"status":"ok","models":N,"endpoints":M}`).
+  - `GET /v1/models` (and `/models`) — live deduplicated OpenAI model list built directly from active rank-0 Flare endpoints (plus optional `kind = "http"` auxiliary services when `include_http_services = true`).
+  - `POST /v1/chat/completions`, `/v1/completions`, `/v1/embeddings`, `/v1/responses` — parses `"model"`, routes to the matching rank-0 endpoint (picking the least-loaded `(active + pending)` replica for replicated `TP2 + TP2` launches), and streams chunked/SSE responses directly without buffering.

@@ -48,7 +48,7 @@
 	let maintEs: EventSource | null = null;
 	let auditEs: EventSource | null = null;
 
-	const auditCategories = ['all', 'control', 'maintenance', 'downloads', 'benchmarks', 'services', 'cores'];
+	const auditCategories = ['all', 'control', 'gateway', 'maintenance', 'downloads', 'benchmarks', 'services', 'cores'];
 
 	let peerNames = $derived.by(() => {
 		if (!maintJob) return [];
