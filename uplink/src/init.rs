@@ -1345,6 +1345,42 @@ fn run_init_upgrade(
     report: &ConfigUpgradeReport,
     existing_cfg: &Config,
 ) -> Result<(), Failure> {
+    // Reject fresh-setup / installer flags that are not executed by non-destructive in-place
+    // upgrade, BEFORE performing any side effects (TLS generation, systemd install, file writes).
+    let mut unsupported_flags = Vec::new();
+    if opts.listen.is_some() {
+        unsupported_flags.push("--listen");
+    }
+    if opts.models_dir.is_some() {
+        unsupported_flags.push("--models-dir");
+    }
+    if opts.cores_dir.is_some() {
+        unsupported_flags.push("--cores-dir");
+    }
+    if opts.install_purge {
+        unsupported_flags.push("--install-purge");
+    }
+    if opts.install_spark_update {
+        unsupported_flags.push("--install-spark-update");
+    }
+    if opts.install_comfy {
+        unsupported_flags.push("--install-comfy");
+    }
+    if opts.comfy_nodes.is_some() {
+        unsupported_flags.push("--comfy-nodes");
+    }
+    if !unsupported_flags.is_empty() {
+        return Err(format!(
+            "{} cannot be combined with in-place upgrade of an existing uplink.toml; use `chaldea config` to edit settings, `chaldea doctor --fix` to sync helpers, or pass `--force` to regenerate from scratch",
+            unsupported_flags.join(", ")
+        )
+        .into());
+    }
+    // Validate `--topology` upfront before any side effects (e.g. TLS cert generation).
+    if let Some(t) = opts.topology.as_deref() {
+        let _ = parse_topology_kind(t)?;
+    }
+
     let mut changed = false;
     let mut added: Vec<String> = Vec::new();
 
@@ -1469,7 +1505,8 @@ fn run_init_upgrade(
                     {
                         sans.push(pub_h.to_owned());
                     }
-                    let cert = tls::generate_self_signed(config_dir, &sans, 825, true)?;
+                    // Non-destructive upgrade must never silently overwrite existing cert/key files.
+                    let cert = tls::generate_self_signed(config_dir, &sans, 825, false)?;
                     let mut tls_tbl = toml::Table::new();
                     tls_tbl.insert(
                         "cert".into(),
@@ -2476,14 +2513,21 @@ pub fn collect_doctor_report(config_dir: &Path, state_dir: &Path, check_ssh: boo
                             ),
                         });
                     } else {
+                        let ver = up
+                            .existing_schema_version
+                            .unwrap_or(crate::config::CURRENT_SCHEMA_VERSION);
+                        let detail = if ver > crate::config::CURRENT_SCHEMA_VERSION {
+                            format!(
+                                "schema v{ver} (newer than supported v{}); all known optional feature blocks configured",
+                                crate::config::CURRENT_SCHEMA_VERSION
+                            )
+                        } else {
+                            format!("schema v{ver} current; all optional feature blocks configured")
+                        };
                         checks.push(DoctorCheck {
                             name: "config_features".into(),
                             status: "pass",
-                            detail: format!(
-                                "schema v{} current; all optional feature blocks configured",
-                                up.existing_schema_version
-                                    .unwrap_or(crate::config::CURRENT_SCHEMA_VERSION)
-                            ),
+                            detail,
                             hint: None,
                         });
                     }
@@ -3734,14 +3778,88 @@ keep_unknown = true
             Some("https://ntfy.sh/chaldea-upgrade-test")
         );
 
-        // 4. Future `schema_version = 99` is NEVER downgraded by `inspect_config_upgrade` or `run_init`.
+        // 4. Unsupported fresh-setup/installer flags are rejected explicitly (not silently ignored)
+        //    before any file or TLS side effects occur.
+        let before_err_text = fs::read_to_string(&cfg_path).unwrap();
+        let err = run_init(
+            &cfg_dir,
+            InitOptions {
+                yes: true,
+                force: false,
+                listen: Some("0.0.0.0:9999".into()),
+                install_purge: true,
+                ..InitOptions::default()
+            },
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("--listen"), "{err}");
+        assert!(err.to_string().contains("--install-purge"), "{err}");
+        assert_eq!(fs::read_to_string(&cfg_path).unwrap(), before_err_text);
+
+        // 4b. Non-destructive upgrade with `--tls` refuses to overwrite pre-existing cert files.
+        fs::create_dir_all(cfg_dir.join("tls")).unwrap();
+        fs::write(cfg_dir.join("tls/cert.pem"), "existing-cert").unwrap();
+        fs::write(cfg_dir.join("tls/key.pem"), "existing-key").unwrap();
+        let tls_err = run_init(
+            &cfg_dir,
+            InitOptions {
+                yes: true,
+                force: false,
+                tls: true,
+                ..InitOptions::default()
+            },
+        )
+        .unwrap_err();
+        assert!(
+            tls_err.to_string().contains("already exist"),
+            "unexpected tls error: {tls_err}"
+        );
+        assert_eq!(
+            fs::read_to_string(cfg_dir.join("tls/cert.pem")).unwrap(),
+            "existing-cert"
+        );
+
+        // 5. Future `schema_version = 99` is NEVER downgraded by `inspect_config_upgrade`,
+        //    and doctor reports "newer than supported" rather than claiming "current".
         let future_tbl: toml::Table =
             toml::from_str("schema_version = 99\nlisten = \"127.0.0.1:7575\"\n").unwrap();
         let future_rep = inspect_config_upgrade(&future_tbl);
         assert_eq!(future_rep.existing_schema_version, Some(99));
         assert!(!future_rep.needs_schema_bump);
 
-        // 5. When all optional blocks are present and schema_version is current, doctor reports `pass`.
+        let complete_future = r#"
+schema_version = 99
+listen = "127.0.0.1:7575"
+[topology]
+kind = "ring"
+[tls]
+cert = "/tmp/cert.pem"
+key = "/tmp/key.pem"
+[notify]
+ntfy_url = "https://ntfy.sh/test"
+[openai]
+enabled = false
+[quiet_hours]
+enabled = false
+[retention]
+audit_keep_files = 3
+"#;
+        fs::write(&cfg_path, complete_future).unwrap();
+        let future_doc = collect_doctor_report(&cfg_dir, &state_dir, false);
+        let future_chk = future_doc
+            .checks
+            .iter()
+            .find(|c| c.name == "config_features")
+            .unwrap();
+        assert_eq!(future_chk.status, "pass");
+        assert!(
+            future_chk.detail.contains("newer than supported"),
+            "{}",
+            future_chk.detail
+        );
+        assert!(!future_chk.detail.contains("current"));
+
+        // 6. When all optional blocks are present and schema_version is current, doctor reports `pass`.
         let complete = r#"
 schema_version = 1
 listen = "127.0.0.1:7575"
