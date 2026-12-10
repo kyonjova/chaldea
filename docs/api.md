@@ -99,7 +99,9 @@ Only one cluster control operation runs at a time (`409` with the active
 |---|---|---|
 | `/api/cores` | `GET` | Per-node Orbit core cache inventory (`flare orbit cores --json` or wire protocol): cached cores, verified status, `cache_bytes`, and `disk_free`. |
 | `/api/cores/local?node=NAME` | `GET` | Lists prepared FLARE model versions via `flare models list --json --offline` (locally on controller, or on peer `NAME` over SSH). |
+| `/api/cores/inspect-trust?core=PATH` | `GET` | Inspects a local FLARE core's `publisher.json` trust metadata (`read` scope; strictly restricted to canonical paths inside `catalog.cores_dir`, `catalog.models_dir`, or Flare's core cache). |
 | `/api/cores/push` | `POST` | Stages a HF FLARE core (`ORG/REPO` + optional `revision`) or cold-storage core (`/mnt/models/.../model.safetensors`) directly into target Sparks' local NVMe Orbit caches via `flare orbit push --to N1,N2` (validates `[topology]` ring/chain adjacency, auto-adds `--roce-chain`/`--roce-ring` + optional `roce_proxy: true`, streams live progress on `/api/downloads/stream`, and invalidates `/api/cores`). |
+| `/api/cores/relocate` | `POST` | Body `{"dir_name":"...","destination":"cold_storage"|"node","target_node":null,"delete_source":false}` (`admin` scope): copies a local core subdirectory from `catalog.cores_dir` to cold storage (`catalog.models_dir`) or a peer node's `cores_dir` while refusing running-group cores (`409`) or already-existing destinations (`409`), and optionally deletes the source copy after layout verification. |
 | `/api/cores/remove` | `POST` | Body `{"spec":"MODEL@VERSION","clear_default":true,"nodes":[],"confirm":true}`: removes a cached prepared model via `flare models remove` (locally or across named peer `nodes` over SSH). |
 | `/api/cores/gc` | `POST` | Body `{"prune":false,"downloads":false,"nodes":[]}`: reclaims unused core storage via `flare models gc --json` locally or across named peer `nodes`. |
 

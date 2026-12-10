@@ -13,9 +13,11 @@ mod system;
 #[cfg(test)]
 mod tests;
 
+use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use axum::Router;
 use axum::extract::{DefaultBodyLimit, MatchedPath, Request, State};
@@ -23,8 +25,9 @@ use axum::http::{Method, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 
 use crate::audit::AuditBus;
 use crate::bench::Bench;
@@ -55,6 +58,108 @@ const FLARE_VERSION_REPROBE_COOLDOWN: Duration = Duration::from_secs(15);
 /// cannot flood `audit.jsonl` (even via distinct HTTP extension methods) and rotate out history.
 const AUTH_FORBIDDEN_DEDUPE_WINDOW: Duration = Duration::from_secs(60);
 const AUTH_FORBIDDEN_DEDUPE_CAP: usize = 512;
+pub(crate) const MAX_SSE_STREAMS: usize = 32;
+pub(crate) const MAX_ATTACH_STREAMS: usize = 8;
+
+/// Single authoritative fleet-wide exclusion lease shared across all mutating subsystems
+/// (`control`, `maintenance`, `flare_update`, `benchmark`, `download`, `relocate`, `delete`)
+/// so no two mutating pipelines can interleave in either direction (H1 + M7).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct FleetLeaseHolder {
+    pub owner: &'static str,
+    pub reason: String,
+    pub acquired_at: u64,
+    #[serde(skip)]
+    token: u64,
+}
+
+#[derive(Default)]
+pub struct FleetLease {
+    next_token: std::sync::atomic::AtomicU64,
+    holder: Mutex<Option<FleetLeaseHolder>>,
+}
+
+pub struct FleetLeaseGuard {
+    lease: Arc<FleetLease>,
+    token: u64,
+}
+
+impl Drop for FleetLeaseGuard {
+    fn drop(&mut self) {
+        let mut g = self.lease.holder.lock().unwrap_or_else(|e| e.into_inner());
+        if g.as_ref().is_some_and(|h| h.token == self.token) {
+            *g = None;
+        }
+    }
+}
+
+impl FleetLease {
+    pub fn try_acquire(
+        self: &Arc<Self>,
+        owner: &'static str,
+        reason: impl Into<String>,
+    ) -> Result<FleetLeaseGuard, FleetLeaseHolder> {
+        let mut g = self.holder.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(existing) = g.as_ref() {
+            return Err(existing.clone());
+        }
+        let token = self
+            .next_token
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            + 1;
+        let acquired_at = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_millis() as u64);
+        *g = Some(FleetLeaseHolder {
+            owner,
+            reason: reason.into(),
+            acquired_at,
+            token,
+        });
+        Ok(FleetLeaseGuard {
+            lease: self.clone(),
+            token,
+        })
+    }
+
+    pub fn current(&self) -> Option<FleetLeaseHolder> {
+        self.holder
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+}
+
+/// Bounded concurrency guard for SSE subscriptions and `flare orbit attach` log streams (M5).
+pub(crate) struct StreamSlotGuard {
+    counter: Arc<AtomicUsize>,
+}
+
+impl Drop for StreamSlotGuard {
+    fn drop(&mut self) {
+        self.counter.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+pub(crate) fn try_acquire_stream_slot(
+    counter: &Arc<AtomicUsize>,
+    cap: usize,
+) -> Option<StreamSlotGuard> {
+    let mut cur = counter.load(Ordering::Acquire);
+    loop {
+        if cur >= cap {
+            return None;
+        }
+        match counter.compare_exchange_weak(cur, cur + 1, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) => {
+                return Some(StreamSlotGuard {
+                    counter: counter.clone(),
+                });
+            }
+            Err(next) => cur = next,
+        }
+    }
+}
 
 type Cached<T> = tokio::sync::Mutex<Option<(Instant, Arc<T>)>>;
 type ForbiddenDedupeKey = (String, String);
@@ -66,7 +171,13 @@ pub struct App {
     pub keys: Mutex<Keys>,
     keys_reload_lock: tokio::sync::Mutex<()>,
     flare_version: tokio::sync::Mutex<(Option<String>, Option<Instant>)>,
-    auth_forbidden_dedupe: Mutex<std::collections::HashMap<ForbiddenDedupeKey, (Instant, u64)>>,
+    auth_forbidden_dedupe: Mutex<HashMap<ForbiddenDedupeKey, (Instant, u64)>>,
+    auth_unauthorized_dedupe: Mutex<HashMap<ForbiddenDedupeKey, (Instant, u64)>>,
+    pub fleet_lease: Arc<FleetLease>,
+    pub(crate) active_sse_streams: Arc<AtomicUsize>,
+    pub(crate) active_attach_streams: Arc<AtomicUsize>,
+    /// Tracks `core` path for unsaved (`persistent: false`) groups launched through Chaldea (H4).
+    ephemeral_cores: Mutex<HashMap<String, String>>,
     pub control: Control,
     pub bench: Bench,
     pub maint: Maintenance,
@@ -115,7 +226,12 @@ impl App {
             keys: Mutex::new(keys),
             keys_reload_lock: tokio::sync::Mutex::new(()),
             flare_version: tokio::sync::Mutex::new((flare_version, None)),
-            auth_forbidden_dedupe: Mutex::new(std::collections::HashMap::new()),
+            auth_forbidden_dedupe: Mutex::new(HashMap::new()),
+            auth_unauthorized_dedupe: Mutex::new(HashMap::new()),
+            fleet_lease: Arc::new(FleetLease::default()),
+            active_sse_streams: Arc::new(AtomicUsize::new(0)),
+            active_attach_streams: Arc::new(AtomicUsize::new(0)),
+            ephemeral_cores: Mutex::new(HashMap::new()),
             control: Control::open(&state_directory),
             bench: Bench::default(),
             maint: Maintenance::default(),
@@ -147,15 +263,50 @@ impl App {
         self
     }
 
-    /// Dedupe `auth_forbidden` audit writes per `(key, matched_route)` within a 60 s window
-    /// (intentionally omitting the attacker-controlled HTTP method from the bucket key) so a
-    /// leaked `read` key cannot flood `audit.jsonl` with arbitrary extension methods.
-    fn should_audit_forbidden(&self, key: &str, path: &str) -> Option<u64> {
-        let now = Instant::now();
+    pub fn record_ephemeral_core(&self, group_name: &str, core: &str) {
         let mut map = self
-            .auth_forbidden_dedupe
+            .ephemeral_cores
             .lock()
             .unwrap_or_else(|e| e.into_inner());
+        if map.len() >= 128 && !map.contains_key(group_name) {
+            map.clear();
+        }
+        map.insert(group_name.to_owned(), core.to_owned());
+    }
+
+    pub fn ephemeral_core_for(&self, group_name: &str) -> Option<String> {
+        self.ephemeral_cores
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(group_name)
+            .cloned()
+    }
+
+    pub(crate) fn acquire_sse_slot(&self) -> Result<StreamSlotGuard, ApiError> {
+        try_acquire_stream_slot(&self.active_sse_streams, MAX_SSE_STREAMS).ok_or_else(|| {
+            ApiError(
+                StatusCode::TOO_MANY_REQUESTS,
+                format!("too many concurrent SSE streams (limit {MAX_SSE_STREAMS})"),
+            )
+        })
+    }
+
+    pub(crate) fn acquire_attach_slot(&self) -> Result<StreamSlotGuard, ApiError> {
+        try_acquire_stream_slot(&self.active_attach_streams, MAX_ATTACH_STREAMS).ok_or_else(|| {
+            ApiError(
+                StatusCode::TOO_MANY_REQUESTS,
+                format!("too many concurrent launch log streams (limit {MAX_ATTACH_STREAMS})"),
+            )
+        })
+    }
+
+    fn dedupe_auth_event(
+        bucket: &Mutex<HashMap<ForbiddenDedupeKey, (Instant, u64)>>,
+        key: &str,
+        path: &str,
+    ) -> Option<u64> {
+        let now = Instant::now();
+        let mut map = bucket.lock().unwrap_or_else(|e| e.into_inner());
         let bucket_key = (key.to_owned(), path.to_owned());
         if let Some((window_start, suppressed)) = map.get_mut(&bucket_key) {
             if now.duration_since(*window_start) < AUTH_FORBIDDEN_DEDUPE_WINDOW {
@@ -180,6 +331,19 @@ impl App {
         }
         map.insert(bucket_key, (now, 0));
         Some(0)
+    }
+
+    /// Dedupe `auth_forbidden` audit writes per `(key, matched_route)` within a 60 s window
+    /// (intentionally omitting the attacker-controlled HTTP method from the bucket key) so a
+    /// leaked `read` key cannot flood `audit.jsonl` with arbitrary extension methods.
+    fn should_audit_forbidden(&self, key: &str, path: &str) -> Option<u64> {
+        Self::dedupe_auth_event(&self.auth_forbidden_dedupe, key, path)
+    }
+
+    /// Dedupe `auth_unauthorized` audit writes per `(key_fingerprint, matched_route)` within a
+    /// 60 s window (M4) so failed Bearer guesses are visible in `audit.jsonl` without flooding.
+    fn should_audit_unauthorized(&self, fingerprint: &str, path: &str) -> Option<u64> {
+        Self::dedupe_auth_event(&self.auth_unauthorized_dedupe, fingerprint, path)
     }
 
     /// Return cached `flare --version`, re-probing with a cooldown when `None` so a transient
@@ -282,11 +446,17 @@ impl IntoResponse for Json {
     }
 }
 
+#[derive(Debug)]
 pub(super) struct ApiError(StatusCode, String);
 
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
-        (self.0, Json(json!({"error": self.1}))).into_response()
+        let mut resp = (self.0, Json(json!({"error": self.1}))).into_response();
+        if self.0 == StatusCode::TOO_MANY_REQUESTS {
+            resp.headers_mut()
+                .insert(header::RETRY_AFTER, header::HeaderValue::from_static("5"));
+        }
+        resp
     }
 }
 
@@ -450,6 +620,37 @@ async fn authorize(State(app): State<Arc<App>>, mut request: Request, next: Next
     };
     let Some(verified) = verified else {
         app.self_metrics.record_auth_unauthorized();
+        let path = request
+            .extensions()
+            .get::<MatchedPath>()
+            .map(MatchedPath::as_str)
+            .unwrap_or_else(|| request.uri().path())
+            .to_owned();
+        let fingerprint = match presented {
+            Some(tok) => {
+                let digest = Sha256::digest(tok.as_bytes());
+                format!(
+                    "sha256:{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+                    digest[0], digest[1], digest[2], digest[3], digest[4], digest[5]
+                )
+            }
+            None => "missing".to_owned(),
+        };
+        if let Some(suppressed) = app.should_audit_unauthorized(&fingerprint, &path) {
+            let mut ev = json!({
+                "event": "auth_unauthorized",
+                "reason": if presented.is_some() { "invalid_key" } else { "missing_key" },
+                "key_fingerprint": fingerprint,
+                "method": request.method().as_str(),
+                "path": path,
+            });
+            if suppressed > 0
+                && let Some(obj) = ev.as_object_mut()
+            {
+                obj.insert("suppressed".to_owned(), json!(suppressed));
+            }
+            app.record_audit("auth", ev).await;
+        }
         let mut response = ApiError(
             StatusCode::UNAUTHORIZED,
             "missing or invalid API key".into(),

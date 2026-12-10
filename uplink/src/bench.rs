@@ -696,6 +696,7 @@ struct BenchState {
     current: Option<BenchmarkRun>,
     history: VecDeque<BenchmarkSummary>,
     cancel: Option<(u64, watch::Sender<Option<String>>)>,
+    lease: Option<crate::api::FleetLeaseGuard>,
 }
 
 pub struct Bench {
@@ -808,6 +809,9 @@ impl Bench {
             let mut state = self.state.lock().unwrap();
             if state.cancel.as_ref().is_some_and(|(cid, _)| *cid == id) {
                 state.cancel = None;
+            }
+            if status != BenchmarkState::Running {
+                state.lease = None;
             }
             let finished = {
                 let run = state.current.as_mut().filter(|r| r.id == id)?;
@@ -1978,6 +1982,12 @@ pub async fn start(
                 "a benchmark is already running".into(),
             ));
         }
+        let lease = app
+            .fleet_lease
+            .try_acquire("benchmark", format!("astrolabe on {group}"))
+            .map_err(|h| {
+                BenchError::Conflict(format!("fleet is busy: {} ({})", h.owner, h.reason))
+            })?;
         let id = app.bench.next.fetch_add(1, Ordering::Relaxed) + 1;
         let run = BenchmarkRun {
             id,
@@ -2003,6 +2013,7 @@ pub async fn start(
         let (tx, rx) = watch::channel(None);
         state.current = Some(run.clone());
         state.cancel = Some((id, tx));
+        state.lease = Some(lease);
         (run, rx)
     };
     let _ = app

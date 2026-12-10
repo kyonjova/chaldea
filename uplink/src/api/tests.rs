@@ -4298,3 +4298,455 @@ async fn fleet_flare_update_routes_enforce_scopes_atomic_rollback_and_parity() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn audit_hardening_fleet_lease_blocks_cross_subsystem_races() {
+    let dir = std::env::temp_dir().join(format!("chaldea-api-lease-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let cores_dir = dir.join("cores");
+    let models_dir = dir.join("models");
+    std::fs::create_dir_all(cores_dir.join("alpha-core")).unwrap();
+    std::fs::create_dir_all(&models_dir).unwrap();
+    std::fs::write(cores_dir.join("alpha-core/model.safetensors"), "ok").unwrap();
+
+    let mut keys = Keys::open(&dir).unwrap();
+    let secret = keys.create("admin").unwrap();
+    let flare = Flare::cli(
+        PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fake-flare")),
+        Some("sparks".into()),
+        vec![(
+            "FAKE_FLARE_STATE".to_owned(),
+            dir.join("cluster").display().to_string(),
+        )],
+    );
+    let mut config = Config {
+        pre_start: vec!["/bin/true".into()],
+        ..Config::default()
+    };
+    config.catalog.cores_dir = Some(cores_dir.clone());
+    config.catalog.models_dir = models_dir.clone();
+    config.flare_update.enabled = true;
+
+    let app_arc = Arc::new(App::new(
+        config,
+        flare,
+        Arc::new(Store::new()),
+        keys,
+        None,
+        dir.join("state"),
+    ));
+    let r = router(app_arc.clone());
+
+    // Hold the FleetLease from a simulated maintenance job: all competing mutators MUST return 409.
+    let lease = app_arc
+        .fleet_lease
+        .try_acquire("maintenance", "test upgrade")
+        .unwrap();
+
+    let (st, body) = post_json(&r, "/api/cluster/purge", &secret, "{}").await;
+    assert_eq!(
+        st,
+        StatusCode::CONFLICT,
+        "control purge while lease held: {body}"
+    );
+
+    let (st, body) = post_json(&r, "/api/maintenance/update", &secret, "{}").await;
+    assert_eq!(st, StatusCode::CONFLICT, "maint while lease held: {body}");
+
+    let (st, body) = post_json(&r, "/api/flare-update/start", &secret, "{}").await;
+    assert_eq!(
+        st,
+        StatusCode::CONFLICT,
+        "flare_update while lease held: {body}"
+    );
+
+    let (st, body) = post_json(
+        &r,
+        "/api/models/delete",
+        &secret,
+        r#"{"dir_name":"alpha-core","target":"cores","confirm":true}"#,
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT, "delete while lease held: {body}");
+
+    let (st, body) = post_json(
+        &r,
+        "/api/cores/relocate",
+        &secret,
+        r#"{"dir_name":"alpha-core","destination":"cold_storage","delete_source":false}"#,
+    )
+    .await;
+    assert_eq!(
+        st,
+        StatusCode::CONFLICT,
+        "relocate while lease held: {body}"
+    );
+
+    // Dropping the lease immediately unblocks control operations.
+    drop(lease);
+    let (st, body) = post_json(&r, "/api/cluster/purge", &secret, "{}").await;
+    assert_eq!(
+        st,
+        StatusCode::ACCEPTED,
+        "control purge after lease drop: {body}"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn audit_hardening_run_logged_does_not_wedge_on_detached_stdout_descendant() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = std::env::temp_dir().join(format!("chaldea-api-h3-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    // Script prints a line, spawns a detached background child that keeps stdout/stderr open for 20s,
+    // and exits 0 immediately. Without bounded reader drain (H3), Control would wedge for 20s!
+    let script = dir.join("spawn-holder.sh");
+    std::fs::write(
+        &script,
+        "#!/bin/sh\necho parent-starting\n(sleep 20) &\necho parent-done\nexit 0\n",
+    )
+    .unwrap();
+    let mut perms = std::fs::metadata(&script).unwrap().permissions();
+    perms.set_mode(0o755);
+    std::fs::set_permissions(&script, perms).unwrap();
+
+    let (r, secret) = cluster_app("h3-detached", &[], &[script.to_str().unwrap()]);
+    let started = std::time::Instant::now();
+    let (st, body) = post_json(&r, "/api/cluster/purge", &secret, "{}").await;
+    assert_eq!(st, StatusCode::ACCEPTED, "{body}");
+
+    let mut final_state = String::new();
+    for _ in 0..120 {
+        let (_, op) = get_json(&r, "/api/operation", Some(&secret)).await;
+        let state = op["operation"]["state"].as_str().unwrap_or("").to_owned();
+        if state != "running" {
+            final_state = state;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let elapsed = started.elapsed();
+    assert_eq!(final_state, "succeeded");
+    assert!(
+        elapsed < Duration::from_secs(6),
+        "run_logged wedged waiting on detached descendant stdout ({elapsed:?})"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn audit_hardening_ephemeral_running_group_blocks_delete_and_relocate() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = std::env::temp_dir().join(format!("chaldea-api-h4-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let cores_dir = dir.join("cores");
+    let models_dir = dir.join("models");
+    let core_path = cores_dir.join("ephemeral-model");
+    std::fs::create_dir_all(&core_path).unwrap();
+    std::fs::create_dir_all(&models_dir).unwrap();
+    std::fs::write(core_path.join("model.safetensors"), "weights").unwrap();
+
+    // Fake flare reporting an UNSAVED (ephemeral) running group `adhoc-run` on spark-0.
+    let fake_flare = dir.join("fake-flare");
+    let ls_json = json!({
+        "cluster": "sparks",
+        "saved": [],
+        "nodes": [
+            {
+                "name": "spark-0",
+                "reachable": true,
+                "groups": [{"id": "g-eph", "name": "adhoc-run", "running": true, "rank": 0}]
+            }
+        ]
+    });
+    std::fs::write(
+        &fake_flare,
+        format!("#!/bin/sh\nif [ \"$2\" = \"ls\" ]; then\n  cat <<'EOF'\n{ls_json}\nEOF\n  exit 0\nfi\nexit 0\n"),
+    )
+    .unwrap();
+    let mut perms = std::fs::metadata(&fake_flare).unwrap().permissions();
+    perms.set_mode(0o755);
+    std::fs::set_permissions(&fake_flare, perms).unwrap();
+
+    let mut keys = Keys::open(&dir).unwrap();
+    let secret = keys.create("admin").unwrap();
+    let mut config = Config::default();
+    config.catalog.cores_dir = Some(cores_dir.clone());
+    config.catalog.models_dir = models_dir.clone();
+    let app_arc = Arc::new(App::new(
+        config,
+        Flare::cli(fake_flare, Some("sparks".into()), Vec::new()),
+        Arc::new(Store::new()),
+        keys,
+        None,
+        dir.join("state"),
+    ));
+    let r = router(app_arc.clone());
+
+    // Case 1: externally launched unsaved group (unknown core path) -> fails closed with 409!
+    let (st, body) = post_json(
+        &r,
+        "/api/models/delete",
+        &secret,
+        r#"{"dir_name":"ephemeral-model","target":"cores","confirm":true}"#,
+    )
+    .await;
+    assert_eq!(
+        st,
+        StatusCode::CONFLICT,
+        "external unsaved group must fail closed: {body}"
+    );
+    assert!(core_path.exists());
+
+    // Case 2: tracked ephemeral launch pointing at this exact core -> also blocked with 409.
+    app_arc.record_ephemeral_core(
+        "adhoc-run",
+        &core_path.join("model.safetensors").display().to_string(),
+    );
+    let (st, body) = post_json(
+        &r,
+        "/api/cores/relocate",
+        &secret,
+        r#"{"dir_name":"ephemeral-model","destination":"cold_storage","delete_source":true}"#,
+    )
+    .await;
+    assert_eq!(
+        st,
+        StatusCode::CONFLICT,
+        "tracked ephemeral core must block relocate: {body}"
+    );
+    assert!(core_path.exists());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn audit_hardening_inspect_trust_containment_and_relocate_existing_dest_guard() {
+    let dir = std::env::temp_dir().join(format!("chaldea-api-m1m2-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let cores_dir = dir.join("cores");
+    let models_dir = dir.join("models");
+    let outside_dir = dir.join("outside");
+    let src_core = cores_dir.join("qwen-core");
+    let existing_dest = models_dir.join("qwen-core");
+    std::fs::create_dir_all(&src_core).unwrap();
+    std::fs::create_dir_all(&existing_dest).unwrap();
+    std::fs::create_dir_all(&outside_dir).unwrap();
+    std::fs::write(src_core.join("model.safetensors"), "hot-copy").unwrap();
+    std::fs::write(
+        src_core.join("publisher.json"),
+        r#"{"publisher":"lab","signature_status":"verified"}"#,
+    )
+    .unwrap();
+    std::fs::write(src_core.join("publisher.keys.json"), r#"{"keys":[]}"#).unwrap();
+    std::fs::write(existing_dest.join("marker.txt"), "pre-existing-cold-copy").unwrap();
+    std::fs::write(outside_dir.join("secret.txt"), "top-secret").unwrap();
+
+    let mut keys = Keys::open(&dir).unwrap();
+    let secret = keys.create("admin").unwrap();
+    let flare = Flare::cli(
+        PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fake-flare")),
+        Some("sparks".into()),
+        vec![(
+            "FAKE_FLARE_STATE".to_owned(),
+            dir.join("cluster").display().to_string(),
+        )],
+    );
+    let mut config = Config::default();
+    config.catalog.cores_dir = Some(cores_dir.clone());
+    config.catalog.models_dir = models_dir.clone();
+    let app_arc = Arc::new(App::new(
+        config,
+        flare,
+        Arc::new(Store::new()),
+        keys,
+        None,
+        dir.join("state"),
+    ));
+    let r = router(app_arc);
+
+    // M1: paths outside configured storage roots (and `..` traversal) are rejected with 400.
+    let outside_q = format!(
+        "/api/cores/inspect-trust?core={}",
+        outside_dir.join("secret.txt").display()
+    );
+    let (st, body) = get_json(&r, &outside_q, Some(&secret)).await;
+    assert_eq!(
+        st,
+        StatusCode::BAD_REQUEST,
+        "outside path must be rejected: {body}"
+    );
+
+    let (st, body) = get_json(
+        &r,
+        "/api/cores/inspect-trust?core=/etc/passwd",
+        Some(&secret),
+    )
+    .await;
+    assert_eq!(
+        st,
+        StatusCode::BAD_REQUEST,
+        "/etc/passwd must be rejected: {body}"
+    );
+
+    let trav_q = format!(
+        "/api/cores/inspect-trust?core={}/../outside/secret.txt",
+        cores_dir.display()
+    );
+    let (st, body) = get_json(&r, &trav_q, Some(&secret)).await;
+    assert_eq!(
+        st,
+        StatusCode::BAD_REQUEST,
+        "traversal must be rejected: {body}"
+    );
+
+    // M1: legitimate in-root core succeeds and exposes its publisher_keys_path for CommandBuilderModal.
+    let valid_q = format!(
+        "/api/cores/inspect-trust?core={}",
+        src_core.join("model.safetensors").display()
+    );
+    let (st, body) = get_json(&r, &valid_q, Some(&secret)).await;
+    assert_eq!(st, StatusCode::OK, "in-root core should succeed: {body}");
+    assert!(
+        body["publisher_keys_path"]
+            .as_str()
+            .unwrap_or("")
+            .ends_with("publisher.json"),
+        "expected publisher.json path: {body}"
+    );
+
+    // M2: relocate to an already-existing cold-storage destination refuses with 409 and deletes nothing.
+    let (st, body) = post_json(
+        &r,
+        "/api/cores/relocate",
+        &secret,
+        r#"{"dir_name":"qwen-core","destination":"cold_storage","delete_source":true}"#,
+    )
+    .await;
+    assert_eq!(
+        st,
+        StatusCode::CONFLICT,
+        "existing dest must refuse with 409: {body}"
+    );
+    assert!(
+        src_core.join("model.safetensors").exists(),
+        "source must remain untouched"
+    );
+    assert!(
+        !existing_dest.join("qwen-core").exists(),
+        "must not nest qwen-core inside existing dest"
+    );
+    assert_eq!(
+        std::fs::read_to_string(existing_dest.join("marker.txt")).unwrap(),
+        "pre-existing-cold-copy"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn audit_hardening_health_redaction_401_audit_and_stream_caps() {
+    let dir = std::env::temp_dir().join(format!("chaldea-api-m3m4m5-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let mut keys = Keys::open(&dir).unwrap();
+    let secret = keys.create("admin").unwrap();
+    let flare = Flare::cli(
+        PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fake-flare")),
+        Some("sparks".into()),
+        Vec::new(),
+    );
+    let store = Arc::new(crate::metrics::tests::recorded());
+    store.set_stream_error_for_test("sensitive-internal-stderr-path".into());
+    let app_arc = Arc::new(App::new(
+        Config::default(),
+        flare,
+        store,
+        keys,
+        Some("flare fake".into()),
+        dir.join("state"),
+    ));
+    let r = router(app_arc.clone());
+
+    // M3: unauthenticated /api/health & /api/ready redact flare.program and metrics_stream.last_error.
+    let (st, health) = get_json(&r, "/api/health", None).await;
+    assert_eq!(st, StatusCode::OK, "{health}");
+    assert!(
+        health["flare"].get("program").is_none(),
+        "program leaked: {health}"
+    );
+    assert!(
+        health["metrics_stream"].get("last_error").is_none(),
+        "last_error leaked: {health}"
+    );
+
+    // M4: 401 unauthorized request records a hashed auth audit entry (never raw secret) and deduplicates bursts.
+    let wrong_secret = "super-secret-wrong-bearer-token-99999";
+    let (st, _) = get_json(&r, "/api/cluster", Some(wrong_secret)).await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED);
+    let (st, _) = get_json(&r, "/api/cluster", Some(wrong_secret)).await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED);
+
+    let (st, audit) = get_json(&r, "/api/audit?category=auth&limit=20", Some(&secret)).await;
+    assert_eq!(st, StatusCode::OK, "{audit}");
+    let entries = audit["entries"].as_array().unwrap();
+    let unauth: Vec<&Value> = entries
+        .iter()
+        .filter(|e| e["event"] == "auth_unauthorized")
+        .collect();
+    assert_eq!(
+        unauth.len(),
+        1,
+        "burst should dedupe to 1 audit entry: {entries:?}"
+    );
+    let serialized = serde_json::to_string(&unauth[0]).unwrap();
+    assert!(
+        !serialized.contains(wrong_secret),
+        "raw invalid secret must NEVER appear in audit log"
+    );
+    let fp = unauth[0]["key_fingerprint"].as_str().unwrap();
+    assert!(
+        fp.starts_with("sha256:") && fp.len() == "sha256:".len() + 12,
+        "{fp}"
+    );
+
+    // M5: holding MAX_SSE_STREAMS slots forces 429 Too Many Requests on SSE endpoints.
+    let mut sse_guards = Vec::new();
+    for _ in 0..MAX_SSE_STREAMS {
+        sse_guards.push(app_arc.acquire_sse_slot().unwrap());
+    }
+    let req = axum::http::Request::builder()
+        .uri("/api/metrics/stream")
+        .header("authorization", format!("Bearer {secret}"))
+        .body(Body::empty())
+        .unwrap();
+    let resp = r.clone().oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert!(resp.headers().contains_key(header::RETRY_AFTER));
+    drop(sse_guards);
+
+    // After freeing SSE slots, stream opens cleanly again.
+    let req_ok = axum::http::Request::builder()
+        .uri("/api/metrics/stream")
+        .header("authorization", format!("Bearer {secret}"))
+        .body(Body::empty())
+        .unwrap();
+    let resp_ok = r.clone().oneshot(req_ok).await.unwrap();
+    assert_eq!(resp_ok.status(), StatusCode::OK);
+
+    // M5: holding MAX_ATTACH_STREAMS slots forces 429 on log-attach command streams.
+    let mut attach_guards = Vec::new();
+    for _ in 0..MAX_ATTACH_STREAMS {
+        attach_guards.push(app_arc.acquire_attach_slot().unwrap());
+    }
+    assert!(app_arc.acquire_attach_slot().is_err());
+    drop(attach_guards);
+    assert!(app_arc.acquire_attach_slot().is_ok());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

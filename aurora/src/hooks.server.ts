@@ -57,7 +57,23 @@ function applySecurityHeaders(response: Response, https: boolean): Response {
 	}
 }
 
+let warnedMissingAddressHeader = false;
+function warnProxyMisconfigurationOnce(): void {
+	if (warnedMissingAddressHeader || isAuthDisabled()) return;
+	const origin = process.env.ORIGIN?.trim().toLowerCase() ?? '';
+	const protoHeader = process.env.PROTOCOL_HEADER?.trim() ?? '';
+	const addrHeader = process.env.ADDRESS_HEADER?.trim() ?? '';
+	if ((origin.startsWith('https://') || protoHeader.length > 0) && addrHeader.length === 0) {
+		warnedMissingAddressHeader = true;
+		console.warn(
+			'[aurora] Reverse-proxy HTTPS detected (ORIGIN/PROTOCOL_HEADER set) without ADDRESS_HEADER. ' +
+				'Set ADDRESS_HEADER=x-forwarded-for (and XFF_DEPTH) so login rate-limiting isolates real client IPs.'
+		);
+	}
+}
+
 export const handle: Handle = async ({ event, resolve }) => {
+	warnProxyMisconfigurationOnce();
 	const disabled = isAuthDisabled();
 	const setupRequired = await isSetupRequired();
 	const user = await readSessionUser(event.cookies);

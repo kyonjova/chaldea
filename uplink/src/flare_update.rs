@@ -513,6 +513,7 @@ struct Inner {
     job: Option<FlareUpdateJob>,
     last_parity: Option<ParityReport>,
     cancel_tx: Option<watch::Sender<bool>>,
+    lease: Option<crate::api::FleetLeaseGuard>,
 }
 
 impl FlareUpdateManager {
@@ -543,6 +544,7 @@ impl FlareUpdateManager {
                 job: None,
                 last_parity: None,
                 cancel_tx: None,
+                lease: None,
             }),
             events,
         }
@@ -616,7 +618,11 @@ impl FlareUpdateManager {
                 return None;
             }
             f(job);
-            job.clone()
+            let snap = job.clone();
+            if !snap.state.is_active() {
+                guard.lease = None;
+            }
+            snap
         };
         self.emit_state(&snap);
         Some(snap)
@@ -1268,6 +1274,15 @@ pub async fn start_update(
                 "a fleet HyperFlare update job is already active".into(),
             ));
         }
+        let lease = app
+            .fleet_lease
+            .try_acquire(
+                "flare_update",
+                format!("HyperFlare update ({})", target.core_branch),
+            )
+            .map_err(|h| {
+                MaintError::Conflict(format!("fleet is busy: {} ({})", h.owner, h.reason))
+            })?;
         let id = guard.next_id;
         guard.next_id += 1;
         let job = FlareUpdateJob {
@@ -1287,6 +1302,7 @@ pub async fn start_update(
         };
         guard.job = Some(job.clone());
         guard.cancel_tx = Some(cancel_tx);
+        guard.lease = Some(lease);
         job
     };
     app.flare_update.emit_state(&job);

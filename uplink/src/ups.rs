@@ -585,6 +585,8 @@ impl UpsManager {
             "on_line": s.last_reading.as_ref().map(|r| r.on_line),
             "on_battery": s.last_reading.as_ref().map(|r| r.on_battery),
             "low_battery": s.last_reading.as_ref().map(|r| r.low_battery),
+            "charging": s.last_reading.as_ref().map(|r| r.charging),
+            "discharging": s.last_reading.as_ref().map(|r| r.discharging),
             "battery_charge": s.last_reading.as_ref().and_then(|r| r.battery_charge),
             "battery_runtime_secs": s.last_reading.as_ref().and_then(|r| r.battery_runtime_secs),
             "load_pct": s.last_reading.as_ref().and_then(|r| r.load_pct),

@@ -119,7 +119,8 @@ pub(super) async fn cancel_download(
 
 pub(super) async fn stream_downloads(
     State(app): State<Arc<App>>,
-) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
+) -> Result<Sse<impl Stream<Item = Result<Event, Infallible>>>, ApiError> {
+    let slot = app.acquire_sse_slot()?;
     let rx = app.catalog.subscribe_downloads();
     let (current, _) = app.catalog.download_snapshot();
     let initial = current.map(|job| ("state", json!(job).to_string()));
@@ -131,8 +132,11 @@ pub(super) async fn stream_downloads(
         });
     let events = futures_util::stream::iter(initial)
         .chain(later)
-        .map(|(name, data)| Ok(Event::default().event(name).data(data)));
-    Sse::new(events).keep_alive(KeepAlive::default())
+        .map(move |(name, data)| {
+            let _hold = &slot;
+            Ok(Event::default().event(name).data(data))
+        });
+    Ok(Sse::new(events).keep_alive(KeepAlive::default()))
 }
 
 #[derive(Deserialize)]
@@ -141,9 +145,10 @@ pub(super) struct InspectTrustQuery {
 }
 
 pub(super) async fn inspect_core_trust(
+    State(app): State<Arc<App>>,
     Query(query): Query<InspectTrustQuery>,
 ) -> Result<Json, ApiError> {
-    Ok(Json(catalog::inspect_core_trust(&query.core).await?))
+    Ok(Json(catalog::inspect_core_trust(&app, &query.core).await?))
 }
 
 pub(super) async fn relocate_core(

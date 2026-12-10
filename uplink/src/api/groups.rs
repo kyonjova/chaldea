@@ -154,6 +154,7 @@ fn infer_controller_node<'a>(app: &'a App, ls: &'a crate::flare::Ls) -> Option<&
 /// read-only (for operator inspection in `chaldea top [i]` and Aurora).
 fn load_saved_group_commands(
     orbit_config: Option<&std::path::Path>,
+    flare_program: &std::path::Path,
 ) -> std::collections::BTreeMap<String, String> {
     let mut out = std::collections::BTreeMap::new();
     let path = match orbit_config {
@@ -184,7 +185,11 @@ fn load_saved_group_commands(
             .or_else(|| tbl.get("package"))
             .and_then(toml::Value::as_str)
             .unwrap_or("");
-        let mut parts: Vec<String> = vec!["flare".into(), "orbit".into(), "run".into()];
+        let mut parts: Vec<String> = vec![
+            flare_program.display().to_string(),
+            "orbit".into(),
+            "run".into(),
+        ];
         if !core.is_empty() {
             parts.push(core.to_owned());
         }
@@ -211,7 +216,7 @@ fn load_saved_group_commands(
                 parts.push(pk.to_owned());
             }
         }
-        out.insert(name.to_owned(), parts.join(" "));
+        out.insert(name.to_owned(), crate::maint::shell_join(&parts));
     }
     out
 }
@@ -220,7 +225,8 @@ fn load_saved_group_commands(
 pub(super) async fn groups(State(app): State<Arc<App>>) -> Result<Json, ApiError> {
     let ls = app.ls().await?;
     let orbit_addrs = crate::ssh::load_orbit_addresses(app.config.orbit_config.as_deref());
-    let saved_cmds = load_saved_group_commands(app.config.orbit_config.as_deref());
+    let saved_cmds =
+        load_saved_group_commands(app.config.orbit_config.as_deref(), &app.flare.program);
     let controller_node = infer_controller_node(&app, &ls);
     let live = app.store.live();
     let url = |raw: &Option<String>, rank0: Option<&str>| {
@@ -344,7 +350,8 @@ pub(super) async fn operation(State(app): State<Arc<App>>) -> Json {
 /// Server-sent `state` and `line` events for active/recent control operations.
 pub(super) async fn stream_operation(
     State(app): State<Arc<App>>,
-) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
+) -> Result<Sse<impl Stream<Item = Result<Event, Infallible>>>, ApiError> {
+    let slot = app.acquire_sse_slot()?;
     let rx = app.control.subscribe();
     let initial = app
         .control
@@ -358,8 +365,11 @@ pub(super) async fn stream_operation(
         });
     let events = futures_util::stream::iter(initial)
         .chain(later)
-        .map(|(name, data)| Ok(Event::default().event(name).data(data)));
-    Sse::new(events).keep_alive(KeepAlive::default())
+        .map(move |(name, data)| {
+            let _hold = &slot;
+            Ok(Event::default().event(name).data(data))
+        });
+    Ok(Sse::new(events).keep_alive(KeepAlive::default()))
 }
 
 /// Request cancellation of the operation currently in progress.
@@ -465,6 +475,8 @@ pub(super) async fn logs(
                 },
             )
         })?;
+    let sse_slot = app.acquire_sse_slot()?;
+    let attach_slot = app.acquire_attach_slot()?;
     let child = app.flare.attach(&launch).spawn().map_err(|error| {
         ApiError(
             StatusCode::BAD_GATEWAY,
@@ -473,7 +485,11 @@ pub(super) async fn logs(
     })?;
     let (sender, receiver) = tokio::sync::mpsc::channel::<Event>(64);
     spawn_child_logs_sse(child, launch, sender);
-    let events = tokio_stream::wrappers::ReceiverStream::new(receiver).map(Ok);
+    let events = tokio_stream::wrappers::ReceiverStream::new(receiver).map(move |ev| {
+        let _hold_sse = &sse_slot;
+        let _hold_attach = &attach_slot;
+        Ok(ev)
+    });
     Ok(Sse::new(events).keep_alive(KeepAlive::default()))
 }
 

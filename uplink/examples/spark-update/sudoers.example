@@ -1,4 +1,6 @@
 # Install as /etc/sudoers.d/chaldea-spark-update (mode 0440, validate with `visudo -c`).
 # Replace `operator` with the user that runs `chaldea uplink` and SSHes into peer Sparks.
+# Security note: `upgrade` runs `apt-get dist-upgrade -y` whose package maintainer scripts run as
+# root, making this rule equivalent to passwordless root for the named operator account.
 
 operator ALL=(root) NOPASSWD: /usr/local/bin/chaldea-spark-update check, /usr/local/bin/chaldea-spark-update upgrade, /usr/local/bin/chaldea-spark-update reboot, /usr/local/bin/chaldea-spark-update shutdown

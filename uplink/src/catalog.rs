@@ -369,6 +369,7 @@ struct DownloadInner {
     current: Option<DownloadJob>,
     history: Vec<DownloadJob>,
     cancel_tx: Option<watch::Sender<Option<String>>>,
+    lease: Option<crate::api::FleetLeaseGuard>,
 }
 
 pub struct CatalogState {
@@ -1713,6 +1714,7 @@ impl CatalogState {
             inner.history.insert(0, done.clone());
             inner.history.truncate(MAX_HISTORY);
             inner.cancel_tx = None;
+            inner.lease = None;
             done
         };
         let _ = self
@@ -1846,6 +1848,12 @@ pub async fn start_download(
                 cur.id, cur.repository
             )));
         }
+        let lease = app
+            .fleet_lease
+            .try_acquire("download", format!("download {}", req.repository))
+            .map_err(|h| {
+                CatalogError::Conflict(format!("fleet is busy: {} ({})", h.owner, h.reason))
+            })?;
         inner.next_id += 1;
         let id = inner.next_id;
         let job = DownloadJob {
@@ -1871,6 +1879,7 @@ pub async fn start_download(
         };
         inner.current = Some(job.clone());
         inner.cancel_tx = Some(cancel_tx);
+        inner.lease = Some(lease);
         job
     };
     let _ = app
@@ -1985,6 +1994,12 @@ pub async fn start_core_push(
                 cur.id, cur.repository
             )));
         }
+        let lease = app
+            .fleet_lease
+            .try_acquire("download", format!("orbit push {raw_core}"))
+            .map_err(|h| {
+                CatalogError::Conflict(format!("fleet is busy: {} ({})", h.owner, h.reason))
+            })?;
         inner.next_id += 1;
         let id = inner.next_id;
         let job = DownloadJob {
@@ -2010,6 +2025,7 @@ pub async fn start_core_push(
         };
         inner.current = Some(job.clone());
         inner.cancel_tx = Some(cancel_tx);
+        inner.lease = Some(lease);
         job
     };
     let _ = app
@@ -2333,37 +2349,29 @@ pub async fn delete_local_model(
         }
     }
 
-    // Refuse if a currently running Flare group's core path lives inside this directory.
+    // Refuse if a currently running Flare group (saved OR unsaved/ephemeral) uses this directory (H4).
     // Fail closed if Orbit cannot be queried so we never delete an active model blind.
+    let _lease = app
+        .fleet_lease
+        .try_acquire("delete", format!("delete {}", req.dir_name))
+        .map_err(|h| {
+            CatalogError::Conflict(format!("fleet is busy: {} ({})", h.owner, h.reason))
+        })?;
     let ls = app.ls().await.map_err(|e| {
         CatalogError::Conflict(format!(
             "cannot verify running groups before deleting '{}': {}",
             req.dir_name, e.0
         ))
     })?;
-    for saved in &ls.saved {
-        if saved.state != "running" {
-            continue;
-        }
-        let raw_core = saved
-            .core
-            .split_once(':')
-            .filter(|(_, p)| p.starts_with('/'))
-            .map_or(saved.core.as_str(), |(_, p)| p);
-        let core_path = Path::new(raw_core);
-        let core_canon = tokio::fs::canonicalize(core_path).await.ok();
-        let uses_target = core_path.starts_with(&canon_target)
-            || core_path.starts_with(&candidate)
-            || core_canon
-                .as_deref()
-                .is_some_and(|p| p.starts_with(&canon_target));
-        if uses_target {
-            return Err(CatalogError::Conflict(format!(
-                "cannot delete '{}': running group '{}' uses it",
-                req.dir_name, saved.name
-            )));
-        }
-    }
+    check_dir_unused_by_running_groups(
+        app,
+        &ls,
+        &req.dir_name,
+        &candidate,
+        &canon_target,
+        "delete",
+    )
+    .await?;
 
     let path_for_size = canon_target.clone();
     let bytes = tokio::task::spawn_blocking(move || dir_size_bytes(&path_for_size))
@@ -3206,14 +3214,93 @@ fn trust_toml_mentions(
     false
 }
 
+/// Check whether `dir_name` / `canon_target` is in use by ANY running Orbit group —
+/// both saved groups (`ls.saved`) AND unsaved/ephemeral launches (`ls.nodes[*].groups`) (H4).
+async fn check_dir_unused_by_running_groups(
+    app: &App,
+    ls: &crate::flare::Ls,
+    dir_name: &str,
+    candidate: &Path,
+    canon_target: &Path,
+    verb: &str,
+) -> Result<(), CatalogError> {
+    let core_matches = |raw: &str, core_canon: Option<&Path>| -> bool {
+        let path_str = raw
+            .split_once(':')
+            .filter(|(_, p)| p.starts_with('/'))
+            .map_or(raw, |(_, p)| p);
+        let core_path = Path::new(path_str);
+        core_path.starts_with(canon_target)
+            || core_path.starts_with(candidate)
+            || core_canon.is_some_and(|p| p.starts_with(canon_target))
+    };
+
+    let mut saved_names = std::collections::HashSet::new();
+    for saved in &ls.saved {
+        saved_names.insert(saved.name.as_str());
+        if saved.state != "running" {
+            continue;
+        }
+        let path_str = saved
+            .core
+            .split_once(':')
+            .filter(|(_, p)| p.starts_with('/'))
+            .map_or(saved.core.as_str(), |(_, p)| p);
+        let core_canon = tokio::fs::canonicalize(Path::new(path_str)).await.ok();
+        if core_matches(&saved.core, core_canon.as_deref()) {
+            return Err(CatalogError::Conflict(format!(
+                "cannot {verb} '{dir_name}': running group '{}' uses it",
+                saved.name
+            )));
+        }
+    }
+
+    // Also inspect unsaved (ephemeral `persistent: false`) running groups on every node (H4).
+    for node in &ls.nodes {
+        for run in &node.groups {
+            if !run.running || saved_names.contains(run.name.as_str()) {
+                continue;
+            }
+            if let Some(tracked_core) = app.ephemeral_core_for(&run.name) {
+                let path_str = tracked_core
+                    .split_once(':')
+                    .filter(|(_, p)| p.starts_with('/'))
+                    .map_or(tracked_core.as_str(), |(_, p)| p);
+                let core_canon = tokio::fs::canonicalize(Path::new(path_str)).await.ok();
+                if core_matches(&tracked_core, core_canon.as_deref()) {
+                    return Err(CatalogError::Conflict(format!(
+                        "cannot {verb} '{dir_name}': unsaved running group '{}' uses it",
+                        run.name
+                    )));
+                }
+            } else {
+                // Externally launched ephemeral group whose core path Orbit `ls` does not expose:
+                // fail closed so weights are never removed out from under a live model.
+                return Err(CatalogError::Conflict(format!(
+                    "cannot {verb} '{dir_name}': unsaved running group '{}' is active with an unverified core path (stop it first)",
+                    run.name
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Inspect a local FLARE core path for `publisher.json` and check whether its publisher/key is
 /// already trusted in `~/.config/flare/trust.toml`.
-pub async fn inspect_core_trust(raw_core: &str) -> Result<Value, CatalogError> {
+///
+/// Restricted strictly to canonical paths inside configured storage roots (`cores_dir`,
+/// `models_dir`, or Flare's local core cache) so `read`-scope keys cannot probe arbitrary
+/// filesystem locations (M1).
+pub async fn inspect_core_trust(app: &App, raw_core: &str) -> Result<Value, CatalogError> {
     let trimmed = raw_core.trim();
     if trimmed.is_empty() {
         return Err(CatalogError::BadRequest(
             "core query param is required".into(),
         ));
+    }
+    if trimmed.contains('\0') {
+        return Err(CatalogError::BadRequest("invalid core path".into()));
     }
     // Strip optional `<node>:` prefix if present.
     let path_str = trimmed
@@ -3221,12 +3308,52 @@ pub async fn inspect_core_trust(raw_core: &str) -> Result<Value, CatalogError> {
         .filter(|(_, p)| p.starts_with('/'))
         .map_or(trimmed, |(_, p)| p);
     let path = Path::new(path_str);
-    let dir = if path.is_file() || path_str.ends_with(".safetensors") {
+    if !path.is_absolute()
+        || path
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return Err(CatalogError::BadRequest(
+            "core path must be an absolute path inside configured storage roots".into(),
+        ));
+    }
+    let dir = if path_str.ends_with(".safetensors") {
         path.parent().unwrap_or(path)
     } else {
         path
     };
-    let pub_path = dir.join("publisher.json");
+    let mut allowed_roots = Vec::new();
+    for root in [
+        app.config.catalog.effective_cores_dir(),
+        app.config.catalog.models_dir.clone(),
+        CatalogConfig::flare_core_cache_dir(),
+    ] {
+        if let Ok(canon) = tokio::fs::canonicalize(&root).await {
+            allowed_roots.push(canon);
+        }
+    }
+    let canon_dir = tokio::fs::canonicalize(dir).await.map_err(|_| {
+        CatalogError::BadRequest(
+            "core path must live inside configured cores_dir, models_dir, or Flare core cache"
+                .into(),
+        )
+    })?;
+    let canon_dir = if tokio::fs::metadata(&canon_dir)
+        .await
+        .is_ok_and(|m| m.is_file())
+    {
+        canon_dir.parent().unwrap_or(&canon_dir).to_path_buf()
+    } else {
+        canon_dir
+    };
+    if !allowed_roots.iter().any(|root| canon_dir.starts_with(root)) {
+        return Err(CatalogError::BadRequest(
+            "core path must live inside configured cores_dir, models_dir, or Flare core cache"
+                .into(),
+        ));
+    }
+
+    let pub_path = canon_dir.join("publisher.json");
     let pub_exists = tokio::fs::metadata(&pub_path).await.is_ok();
     let profile = if pub_exists {
         tokio::fs::read_to_string(&pub_path)
@@ -3324,19 +3451,29 @@ async fn relocate_local_core_with_bins(
             "source must be a real directory inside cores_dir".into(),
         ));
     }
+    let canon_src = tokio::fs::canonicalize(&src)
+        .await
+        .map_err(|e| CatalogError::Internal(format!("cannot canonicalize source core dir: {e}")))?;
+    let _lease = app
+        .fleet_lease
+        .try_acquire("relocate", format!("relocate {}", req.dir_name))
+        .map_err(|h| {
+            CatalogError::Conflict(format!("fleet is busy: {} ({})", h.owner, h.reason))
+        })?;
 
-    // Refuse if currently in use by a running group; fail closed when `delete_source = true`
-    // and Orbit cannot be queried so weights are never deleted out from under a live group.
+    // Refuse if currently in use by ANY running group (saved OR ephemeral) (H4); fail closed when
+    // `delete_source = true` and Orbit cannot be queried so weights are never deleted live.
     match app.ls().await {
         Ok(ls) => {
-            for saved in &ls.saved {
-                if saved.state == "running" && saved.core.contains(&req.dir_name) {
-                    return Err(CatalogError::Conflict(format!(
-                        "cannot relocate '{}': running group '{}' uses it",
-                        req.dir_name, saved.name
-                    )));
-                }
-            }
+            check_dir_unused_by_running_groups(
+                app,
+                &ls,
+                &req.dir_name,
+                &src,
+                &canon_src,
+                "relocate",
+            )
+            .await?;
         }
         Err(err) if req.delete_source => {
             return Err(CatalogError::Conflict(format!(
@@ -3356,6 +3493,14 @@ async fn relocate_local_core_with_bins(
                 ));
             }
             let dest = dest_root.join(&req.dir_name);
+            // Refuse an already-existing destination so `cp -a src dest` can never silently nest
+            // `dest/<dir_name>` and then delete the original source (M2).
+            if tokio::fs::symlink_metadata(&dest).await.is_ok() {
+                return Err(CatalogError::Conflict(format!(
+                    "cold-storage destination '{}' already exists; remove it first to avoid nested directories",
+                    dest.display()
+                )));
+            }
             let status = Command::new("cp")
                 .args(["-a", "--"])
                 .arg(&src)
@@ -3369,6 +3514,16 @@ async fn relocate_local_core_with_bins(
                 return Err(CatalogError::Internal(format!(
                     "failed to copy '{}' to cold storage ({})",
                     req.dir_name,
+                    dest.display()
+                )));
+            }
+            let dest_ok = tokio::fs::metadata(&dest).await.is_ok_and(|m| m.is_dir())
+                && tokio::fs::symlink_metadata(&dest.join(&req.dir_name))
+                    .await
+                    .is_err();
+            if !dest_ok {
+                return Err(CatalogError::Internal(format!(
+                    "post-copy layout verification failed at '{}' (source preserved)",
                     dest.display()
                 )));
             }

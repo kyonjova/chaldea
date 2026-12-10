@@ -62,7 +62,8 @@ pub(super) async fn cancel_benchmark(
 /// Server-sent `state` and `line` events for active/recent `astrolabe` benchmarks.
 pub(super) async fn stream_benchmark(
     State(app): State<Arc<App>>,
-) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
+) -> Result<Sse<impl Stream<Item = Result<Event, Infallible>>>, ApiError> {
+    let slot = app.acquire_sse_slot()?;
     let rx = app.bench.subscribe();
     let (current, _) = app.bench.snapshot();
     let initial = current.map(|run| ("state", json!(run).to_string()));
@@ -74,8 +75,11 @@ pub(super) async fn stream_benchmark(
         });
     let events = futures_util::stream::iter(initial)
         .chain(later)
-        .map(|(name, data)| Ok(Event::default().event(name).data(data)));
-    Sse::new(events).keep_alive(KeepAlive::default())
+        .map(move |(name, data)| {
+            let _hold = &slot;
+            Ok(Event::default().event(name).data(data))
+        });
+    Ok(Sse::new(events).keep_alive(KeepAlive::default()))
 }
 
 impl From<MaintError> for ApiError {
@@ -148,7 +152,8 @@ pub(super) async fn cancel_maintenance(
 
 pub(super) async fn stream_maintenance(
     State(app): State<Arc<App>>,
-) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
+) -> Result<Sse<impl Stream<Item = Result<Event, Infallible>>>, ApiError> {
+    let slot = app.acquire_sse_slot()?;
     let rx = app.maint.subscribe();
     let initial = app
         .maint
@@ -162,8 +167,11 @@ pub(super) async fn stream_maintenance(
         });
     let events = futures_util::stream::iter(initial)
         .chain(later)
-        .map(|(name, data)| Ok(Event::default().event(name).data(data)));
-    Sse::new(events).keep_alive(KeepAlive::default())
+        .map(move |(name, data)| {
+            let _hold = &slot;
+            Ok(Event::default().event(name).data(data))
+        });
+    Ok(Sse::new(events).keep_alive(KeepAlive::default()))
 }
 
 pub(super) async fn get_flare_update(State(app): State<Arc<App>>) -> Json {
@@ -235,7 +243,8 @@ pub(super) async fn cancel_flare_update(
 
 pub(super) async fn stream_flare_update(
     State(app): State<Arc<App>>,
-) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
+) -> Result<Sse<impl Stream<Item = Result<Event, Infallible>>>, ApiError> {
+    let slot = app.acquire_sse_slot()?;
     let rx = app.flare_update.subscribe();
     let (_, cur_job, _) = app.flare_update.snapshot();
     let initial = cur_job.map(|job| ("state", json!(job).to_string()));
@@ -247,6 +256,9 @@ pub(super) async fn stream_flare_update(
         });
     let events = futures_util::stream::iter(initial)
         .chain(later)
-        .map(|(name, data)| Ok(Event::default().event(name).data(data)));
-    Sse::new(events).keep_alive(KeepAlive::default())
+        .map(move |(name, data)| {
+            let _hold = &slot;
+            Ok(Event::default().event(name).data(data))
+        });
+    Ok(Sse::new(events).keep_alive(KeepAlive::default()))
 }

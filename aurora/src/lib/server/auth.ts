@@ -185,8 +185,13 @@ export function getClientIp(event: RequestEvent): string {
 				.map((s) => s.trim())
 				.filter(Boolean);
 			const depth = Math.max(1, Number.parseInt(process.env.XFF_DEPTH ?? '1', 10) || 1);
-			const picked = parts.length >= depth ? parts[parts.length - depth] : parts[0];
-			if (picked) return picked;
+			if (parts.length >= depth) {
+				const picked = parts[parts.length - depth];
+				if (picked) return picked;
+			}
+			// Fewer entries than configured XFF_DEPTH (cannot trust leftmost client-controlled hop):
+			// fail closed into the missing-header bucket rather than trusting parts[0].
+			return MISSING_ADDRESS_HEADER_IP;
 		}
 		// ADDRESS_HEADER is configured for a reverse proxy but the header is absent: fail closed
 		// instead of sharing the `'unknown'` bucket (S-3).
@@ -418,10 +423,19 @@ export async function registerFirstAdmin(
 	};
 
 	const target = authFilePath();
-	const tmp = `${target}.${process.pid}.${crypto.randomBytes(4).toString('hex')}.tmp`;
-	await fsp.writeFile(tmp, JSON.stringify(stored, null, 2) + '\n', { mode: 0o600 });
-	await fsp.chmod(tmp, 0o600);
-	await fsp.rename(tmp, target);
+	try {
+		await fsp.writeFile(target, JSON.stringify(stored, null, 2) + '\n', {
+			flag: 'wx',
+			mode: 0o600
+		});
+		await fsp.chmod(target, 0o600);
+	} catch (err) {
+		const code = (err as NodeJS.ErrnoException | null)?.code;
+		if (code === 'EEXIST') {
+			return { ok: false, error: 'Admin account is already registered' };
+		}
+		throw err;
+	}
 
 	try {
 		const stat = fs.statSync(target);

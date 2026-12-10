@@ -943,6 +943,8 @@ export interface UplinkUpsStatus {
 	on_line?: boolean | null;
 	on_battery?: boolean | null;
 	low_battery?: boolean | null;
+	charging?: boolean | null;
+	discharging?: boolean | null;
 	battery_charge?: number | null;
 	battery_runtime_secs?: number | null;
 	load_pct?: number | null;

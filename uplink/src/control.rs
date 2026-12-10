@@ -227,6 +227,7 @@ pub fn operation_event_to_json(ev: &OperationEvent) -> (&'static str, Value) {
 struct ControlState {
     current: Option<Operation>,
     cancel: Option<(u64, watch::Sender<Option<String>>)>,
+    lease: Option<crate::api::FleetLeaseGuard>,
 }
 
 /// Tolerant on-disk representation for `last-operation.json`.
@@ -448,6 +449,7 @@ impl Control {
             state: Mutex::new(ControlState {
                 current,
                 cancel: None,
+                lease: None,
             }),
             next: AtomicU64::new(next_id),
             events,
@@ -466,7 +468,7 @@ impl Control {
     pub fn mark_shutdown_interrupted(&self) {
         let updated = {
             let mut state = self.state.lock().unwrap();
-            state
+            let updated = state
                 .current
                 .as_mut()
                 .filter(|op| op.state == OperationState::Running)
@@ -481,7 +483,11 @@ impl Control {
                     op.log
                         .push("operation interrupted: Uplink shutting down".to_owned());
                     op.clone()
-                })
+                });
+            if updated.is_some() {
+                state.lease = None;
+            }
+            updated
         };
         if let Some(op) = updated {
             tracing::warn!(
@@ -517,7 +523,63 @@ impl Control {
             .cloned()
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn begin_with_lease(
+        &self,
+        app: &App,
+        kind: OperationKind,
+        group: &str,
+        stops: Vec<String>,
+        initial_phase: OperationPhase,
+        warning: Option<String>,
+        key: &str,
+    ) -> Result<(Operation, CancelRx), Refusal> {
+        let mut state = self.state.lock().unwrap();
+        if let Some(running) = state
+            .current
+            .as_ref()
+            .filter(|op| op.state == OperationState::Running)
+        {
+            return Err(Refusal::Busy(Box::new(running.clone())));
+        }
+        let lease = app
+            .fleet_lease
+            .try_acquire("control", format!("{kind} {group}"))
+            .map_err(|h| Refusal::State(format!("fleet is busy: {} ({})", h.owner, h.reason)))?;
+        let id = self.next.fetch_add(1, Ordering::Relaxed) + 1;
+        let mut log = Vec::new();
+        if let Some(w) = &warning {
+            log.push(format!("warning: {w}"));
+        }
+        let operation = Operation {
+            id,
+            kind,
+            group: group.to_owned(),
+            phase: initial_phase,
+            stops,
+            state: OperationState::Running,
+            launch: None,
+            error: None,
+            warning,
+            started_at: now_millis(),
+            finished_at: None,
+            requested_by: key.to_owned(),
+            log,
+        };
+        let (tx, rx) = watch::channel(None);
+        state.current = Some(operation.clone());
+        state.cancel = Some((id, tx));
+        state.lease = Some(lease);
+        drop(state);
+        self.persist_if_enabled(&operation);
+        let _ = self
+            .events
+            .send(OperationEvent::State(Box::new(operation.clone())));
+        Ok((operation, rx))
+    }
+
     /// Record a new operation, unless one is running; that one is returned instead.
+    #[cfg(test)]
     fn begin(
         &self,
         kind: OperationKind,
@@ -569,7 +631,9 @@ impl Control {
     /// Request cancellation of the currently running operation.
     pub fn cancel(&self, key: &str) -> Result<Operation, String> {
         let mut state = self.state.lock().unwrap();
-        let ControlState { current, cancel } = &mut *state;
+        let ControlState {
+            current, cancel, ..
+        } = &mut *state;
         let Some(op) = current
             .as_mut()
             .filter(|op| op.state == OperationState::Running)
@@ -634,10 +698,17 @@ impl Control {
     fn update(&self, id: u64, change: impl FnOnce(&mut Operation)) {
         let updated = {
             let mut state = self.state.lock().unwrap();
-            state.current.as_mut().filter(|op| op.id == id).map(|op| {
+            let updated = state.current.as_mut().filter(|op| op.id == id).map(|op| {
                 change(op);
                 op.clone()
-            })
+            });
+            if updated
+                .as_ref()
+                .is_some_and(|op| op.state != OperationState::Running)
+            {
+                state.lease = None;
+            }
+            updated
         };
         if let Some(op) = updated {
             if op.state != OperationState::Running {
@@ -775,9 +846,20 @@ async fn run_logged(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
+    // Isolate child in its own process group so timeout/cancellation can kill descendant processes
+    // cleanly without affecting Uplink (H3). On normal exit we keep detached daemons (e.g. ComfyUI)
+    // running and instead bound stdout/stderr reader draining below.
+    // SAFETY: `setpgid(0, 0)` is async-signal-safe and runs between fork and exec.
+    unsafe {
+        command.pre_exec(|| {
+            let _ = libc::setpgid(0, 0);
+            Ok(())
+        });
+    }
     let mut child = command
         .spawn()
         .map_err(|error| StepError::Failed(format!("cannot run {what}: {error}")))?;
+    let child_pgid = child.id().and_then(|pid| i32::try_from(pid).ok());
     let lines = Arc::new(Mutex::new(VecDeque::new()));
     let readers = [
         tokio::spawn(forward(
@@ -821,6 +903,12 @@ async fn run_logged(
     let status = match wait_outcome {
         Ok(status) => status.map_err(|error| StepError::Failed(format!("{what}: {error}")))?,
         Err(err) => {
+            if let Some(pgid) = child_pgid {
+                // SAFETY: signals the isolated process group created via `setpgid(0, 0)`.
+                unsafe {
+                    let _ = libc::kill(-pgid, libc::SIGKILL);
+                }
+            }
             let _ = child.start_kill();
             let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
             for reader in &readers {
@@ -829,8 +917,16 @@ async fn run_logged(
             return Err(err);
         }
     };
-    for reader in readers {
-        let _ = reader.await;
+    // Bound post-exit reader draining so a detached descendant that inherited stdout/stderr cannot
+    // wedge the Control serializer forever (H3).
+    const READER_DRAIN_GRACE: Duration = Duration::from_secs(2);
+    for mut reader in readers {
+        if tokio::time::timeout(READER_DRAIN_GRACE, &mut reader)
+            .await
+            .is_err()
+        {
+            reader.abort();
+        }
     }
     let lines: Vec<String> = std::mem::take(&mut *lines.lock().unwrap()).into();
     Ok((status, lines))
@@ -2191,17 +2287,15 @@ pub async fn service_start(app: &Arc<App>, id: &str, key: &str) -> Result<Operat
     if st.state == "ready" {
         return Err(Refusal::State(format!("service '{id}' is already ready")));
     }
-    let (operation, cancel_rx) = app
-        .control
-        .begin(
-            OperationKind::ServiceStart,
-            id,
-            Vec::new(),
-            OperationPhase::StartingService,
-            None,
-            key,
-        )
-        .map_err(Refusal::Busy)?;
+    let (operation, cancel_rx) = app.control.begin_with_lease(
+        app,
+        OperationKind::ServiceStart,
+        id,
+        Vec::new(),
+        OperationPhase::StartingService,
+        None,
+        key,
+    )?;
     let plan = Plan {
         service_start: Some(svc),
         ..Plan::default()
@@ -2247,17 +2341,15 @@ pub async fn service_stop(
             pending: st.pending,
         });
     }
-    let (operation, cancel_rx) = app
-        .control
-        .begin(
-            OperationKind::ServiceStop,
-            id,
-            Vec::new(),
-            OperationPhase::StoppingService,
-            None,
-            key,
-        )
-        .map_err(Refusal::Busy)?;
+    let (operation, cancel_rx) = app.control.begin_with_lease(
+        app,
+        OperationKind::ServiceStop,
+        id,
+        Vec::new(),
+        OperationPhase::StoppingService,
+        None,
+        key,
+    )?;
     let plan = Plan {
         service_stop: Some(svc),
         ..Plan::default()
@@ -2374,10 +2466,9 @@ async fn request(
     } else {
         OperationPhase::Stopping
     };
-    let (operation, cancel_rx) = app
-        .control
-        .begin(kind, name, stops, initial_phase, warning, key)
-        .map_err(Refusal::Busy)?;
+    let (operation, cancel_rx) =
+        app.control
+            .begin_with_lease(app, kind, name, stops, initial_phase, warning, key)?;
     let plan = Plan {
         nodes,
         start_flare: kind != OperationKind::Stop,
@@ -2408,17 +2499,15 @@ pub async fn comfy_start(app: &Arc<App>, key: &str) -> Result<Operation, Refusal
     if st.state == "ready" {
         return Err(Refusal::State("ComfyUI is already ready".into()));
     }
-    let (operation, cancel_rx) = app
-        .control
-        .begin(
-            OperationKind::ComfyStart,
-            "comfy",
-            Vec::new(),
-            OperationPhase::StartingComfy,
-            None,
-            key,
-        )
-        .map_err(Refusal::Busy)?;
+    let (operation, cancel_rx) = app.control.begin_with_lease(
+        app,
+        OperationKind::ComfyStart,
+        "comfy",
+        Vec::new(),
+        OperationPhase::StartingComfy,
+        None,
+        key,
+    )?;
     let plan = Plan {
         start_comfy_after: true,
         ..Plan::default()
@@ -2444,17 +2533,15 @@ pub async fn comfy_stop(app: &Arc<App>, key: &str, force: bool) -> Result<Operat
             pending: st.pending,
         });
     }
-    let (operation, cancel_rx) = app
-        .control
-        .begin(
-            OperationKind::ComfyStop,
-            "comfy",
-            Vec::new(),
-            OperationPhase::StoppingComfy,
-            None,
-            key,
-        )
-        .map_err(Refusal::Busy)?;
+    let (operation, cancel_rx) = app.control.begin_with_lease(
+        app,
+        OperationKind::ComfyStop,
+        "comfy",
+        Vec::new(),
+        OperationPhase::StoppingComfy,
+        None,
+        key,
+    )?;
     let plan = Plan {
         stop_comfy_first: true,
         ..Plan::default()
@@ -2520,17 +2607,15 @@ pub async fn full_start(
     } else {
         OperationPhase::StartingComfy
     };
-    let (operation, cancel_rx) = app
-        .control
-        .begin(
-            OperationKind::FullStart,
-            &target,
-            Vec::new(),
-            initial_phase,
-            warning,
-            key,
-        )
-        .map_err(Refusal::Busy)?;
+    let (operation, cancel_rx) = app.control.begin_with_lease(
+        app,
+        OperationKind::FullStart,
+        &target,
+        Vec::new(),
+        initial_phase,
+        warning,
+        key,
+    )?;
     let plan = Plan {
         nodes: saved.nodes.clone(),
         start_flare: !flare_running,
@@ -2583,17 +2668,15 @@ pub async fn full_stop(app: &Arc<App>, key: &str, opts: StopDrain) -> Result<Ope
         .first()
         .cloned()
         .unwrap_or_else(|| "comfy".to_owned());
-    let (operation, cancel_rx) = app
-        .control
-        .begin(
-            OperationKind::FullStop,
-            &label,
-            running_groups,
-            initial_phase,
-            None,
-            key,
-        )
-        .map_err(Refusal::Busy)?;
+    let (operation, cancel_rx) = app.control.begin_with_lease(
+        app,
+        OperationKind::FullStop,
+        &label,
+        running_groups,
+        initial_phase,
+        None,
+        key,
+    )?;
     let plan = Plan {
         stop_comfy_first: comfy_running,
         drain: opts.drain,
@@ -2661,17 +2744,15 @@ pub async fn full_restart(
     } else {
         OperationPhase::Preparing
     };
-    let (operation, cancel_rx) = app
-        .control
-        .begin(
-            OperationKind::FullRestart,
-            &target,
-            running_groups,
-            initial_phase,
-            warning,
-            key,
-        )
-        .map_err(Refusal::Busy)?;
+    let (operation, cancel_rx) = app.control.begin_with_lease(
+        app,
+        OperationKind::FullRestart,
+        &target,
+        running_groups,
+        initial_phase,
+        warning,
+        key,
+    )?;
     let plan = Plan {
         nodes: saved.nodes.clone(),
         stop_comfy_first: comfy_running,
@@ -3440,17 +3521,19 @@ pub async fn launch_custom(
     } else {
         OperationPhase::Preparing
     };
-    let (operation, cancel_rx) = app
-        .control
-        .begin(
-            OperationKind::Launch,
-            &label,
-            Vec::new(),
-            initial_phase,
-            warning,
-            key,
-        )
-        .map_err(Refusal::Busy)?;
+    let (operation, cancel_rx) = app.control.begin_with_lease(
+        app,
+        OperationKind::Launch,
+        &label,
+        Vec::new(),
+        initial_phase,
+        warning,
+        key,
+    )?;
+    if !spec.persistent {
+        let track_name = explicit_name.unwrap_or(label.as_str());
+        app.record_ephemeral_core(track_name, &spec.core);
+    }
     if let (Some(name), Some(rank0)) = (explicit_name, built.nodes.first()) {
         let port = spec.port.unwrap_or(8000);
         app.store
@@ -3488,17 +3571,15 @@ pub async fn purge_cluster(app: &Arc<App>, key: &str) -> Result<Operation, Refus
     }
     nodes.sort();
     nodes.dedup();
-    let (operation, cancel_rx) = app
-        .control
-        .begin(
-            OperationKind::Purge,
-            "cluster",
-            Vec::new(),
-            OperationPhase::Preparing,
-            None,
-            key,
-        )
-        .map_err(Refusal::Busy)?;
+    let (operation, cancel_rx) = app.control.begin_with_lease(
+        app,
+        OperationKind::Purge,
+        "cluster",
+        Vec::new(),
+        OperationPhase::Preparing,
+        None,
+        key,
+    )?;
     let plan = Plan {
         nodes,
         purge_only: true,
@@ -3516,6 +3597,15 @@ pub async fn remove_group(app: &Arc<App>, name: &str, key: &str) -> Result<Value
     if let Some(running_op) = app.control.running() {
         return Err(Refusal::Busy(Box::new(running_op)));
     }
+    let _lease = app
+        .fleet_lease
+        .try_acquire("control", format!("remove {name}"))
+        .map_err(|holder| {
+            Refusal::State(format!(
+                "cluster is busy ({}: {}); try again once it finishes",
+                holder.owner, holder.reason
+            ))
+        })?;
     app.invalidate().await;
     let ls = app.ls().await.map_err(|e| Refusal::BadRequest(e.0))?;
     if !ls.saved.iter().any(|s| s.name == name) {

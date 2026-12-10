@@ -38,6 +38,10 @@ async fn build_health_document(app: &App) -> (bool, Value) {
     if !backend_ok {
         degraded_reasons.push("flare_unavailable");
     }
+    let mut stream_info = app.store.stream();
+    if let Some(obj) = stream_info.as_object_mut() {
+        obj.remove("last_error");
+    }
     let body = json!({
         "status": if healthy { "ok" } else { "degraded" },
         "healthy": healthy,
@@ -45,12 +49,11 @@ async fn build_health_document(app: &App) -> (bool, Value) {
         "version": env!("CARGO_PKG_VERSION"),
         "tls": app.config.tls.is_some(),
         "flare": {
-            "program": app.flare.program,
             "version": flare_version,
             "orbit_backend": app.config.orbit_backend.as_str(),
             "orbit_wire_available": wire_available,
         },
-        "metrics_stream": app.store.stream(),
+        "metrics_stream": stream_info,
     });
     (healthy, body)
 }
@@ -175,7 +178,8 @@ pub(super) async fn metrics(
 /// node, the same object `GET /api/metrics` returns without the `series`.
 pub(super) async fn stream(
     State(app): State<Arc<App>>,
-) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
+) -> Result<Sse<impl Stream<Item = Result<Event, Infallible>>>, ApiError> {
+    let slot = app.acquire_sse_slot()?;
     let rx = app.store.subscribe();
     let first = app.store.live().to_string();
     let later = BroadcastStream::new(rx)
@@ -184,8 +188,11 @@ pub(super) async fn stream(
         .map(|tick| tick.as_str().to_owned());
     let events = futures_util::stream::once(async move { first })
         .chain(later)
-        .map(|data| Ok(Event::default().event("sample").data(data)));
-    Sse::new(events).keep_alive(KeepAlive::default())
+        .map(move |data| {
+            let _hold = &slot;
+            Ok(Event::default().event("sample").data(data))
+        });
+    Ok(Sse::new(events).keep_alive(KeepAlive::default()))
 }
 
 #[derive(Default, Deserialize)]
@@ -248,19 +255,25 @@ pub(super) async fn get_audit(
 pub(super) async fn stream_audit(
     State(app): State<Arc<App>>,
     Query(query): Query<AuditQuery>,
-) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
+) -> Result<Sse<impl Stream<Item = Result<Event, Infallible>>>, ApiError> {
+    let slot = app.acquire_sse_slot()?;
     let category = query.category;
     let event = query.event;
-    let events = BroadcastStream::new(app.audit.subscribe()).filter_map(move |res| {
-        let category = category.clone();
-        let event = event.clone();
-        async move {
-            let entry = res.ok()?;
-            audit::matches_filters(&entry, category.as_deref(), event.as_deref())
-                .then(|| Ok(Event::default().event("entry").data(entry.to_string())))
-        }
-    });
-    Sse::new(events).keep_alive(KeepAlive::default())
+    let events = BroadcastStream::new(app.audit.subscribe())
+        .filter_map(move |res| {
+            let category = category.clone();
+            let event = event.clone();
+            async move {
+                let entry = res.ok()?;
+                audit::matches_filters(&entry, category.as_deref(), event.as_deref())
+                    .then(|| Ok(Event::default().event("entry").data(entry.to_string())))
+            }
+        })
+        .map(move |ev| {
+            let _hold = &slot;
+            ev
+        });
+    Ok(Sse::new(events).keep_alive(KeepAlive::default()))
 }
 
 #[derive(Default, Deserialize)]

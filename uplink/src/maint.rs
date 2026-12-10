@@ -200,6 +200,7 @@ struct Inner {
     next_id: u64,
     current: Option<MaintenanceJob>,
     cancel_tx: Option<watch::Sender<Option<String>>>,
+    lease: Option<crate::api::FleetLeaseGuard>,
 }
 
 pub struct Maintenance {
@@ -279,7 +280,11 @@ impl Maintenance {
                 .nodes
                 .values()
                 .any(|n| n.status == MaintNodeStatus::Failed);
-            job.clone()
+            let snap = job.clone();
+            if !snap.state.is_active() {
+                inner.lease = None;
+            }
+            snap
         };
         self.emit_state(&snap);
         Some(snap)
@@ -618,6 +623,12 @@ pub async fn start_update(
                 )));
             }
         }
+        let lease = app
+            .fleet_lease
+            .try_acquire("maintenance", "OS & firmware upgrade")
+            .map_err(|h| {
+                MaintError::Conflict(format!("fleet is busy: {} ({})", h.owner, h.reason))
+            })?;
         inner.next_id += 1;
         let id = inner.next_id;
         let job = MaintenanceJob {
@@ -635,6 +646,7 @@ pub async fn start_update(
         };
         inner.current = Some(job.clone());
         inner.cancel_tx = Some(cancel_tx);
+        inner.lease = Some(lease);
         job
     };
     app.maint.emit_state(&job);
@@ -789,6 +801,12 @@ async fn dispatch_power(
             }
 
             let (peers, controller) = plan_node_order(&selected, &local_short);
+            let lease = app
+                .fleet_lease
+                .try_acquire("maintenance", format!("fleet {}", action.label()))
+                .map_err(|h| {
+                    MaintError::Conflict(format!("fleet is busy: {} ({})", h.owner, h.reason))
+                })?;
             job.kind = action.job_kind();
             job.requested_by = key.to_owned();
             job.state = if !peers.is_empty() {
@@ -798,6 +816,7 @@ async fn dispatch_power(
             };
             let snap = job.clone();
             inner.cancel_tx = Some(cancel_tx);
+            inner.lease = Some(lease);
             let ev = match action {
                 PowerAction::Reboot => "maintenance_reboot_confirmed",
                 PowerAction::Shutdown => "maintenance_shutdown_confirmed",
@@ -806,6 +825,12 @@ async fn dispatch_power(
         } else {
             // Standalone fleet or per-node reboot/shutdown (decoupled from OS upgrade).
             let (peers, controller) = resolve_target_nodes(app, &req.nodes, &local_short)?;
+            let lease = app
+                .fleet_lease
+                .try_acquire("maintenance", format!("fleet {}", action.label()))
+                .map_err(|h| {
+                    MaintError::Conflict(format!("fleet is busy: {} ({})", h.owner, h.reason))
+                })?;
             let (order, nodes) = build_node_states(&peers, controller.as_ref());
             inner.next_id += 1;
             let id = inner.next_id;
@@ -829,6 +854,7 @@ async fn dispatch_power(
             };
             inner.current = Some(job.clone());
             inner.cancel_tx = Some(cancel_tx);
+            inner.lease = Some(lease);
             let ev = match action {
                 PowerAction::Reboot => "maintenance_reboot_requested",
                 PowerAction::Shutdown => "maintenance_shutdown_requested",

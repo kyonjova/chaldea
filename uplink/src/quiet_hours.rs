@@ -30,7 +30,7 @@ const DEFER_RETRY_COOLDOWN: Duration = Duration::from_secs(300);
 /// (prevents a stale day-old state from unexpectedly starting models after a long downtime).
 const RESUME_GRACE_SECS: i64 = 60 * 60;
 const MAX_RESUME_GROUPS: usize = 16;
-const OP_WAIT_TIMEOUT: Duration = Duration::from_secs(660);
+const DEFAULT_OP_WAIT_TIMEOUT: Duration = Duration::from_secs(660);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -752,6 +752,9 @@ fn cluster_busy_reason(app: &App) -> Option<&'static str> {
     if app.maint.snapshot().is_some_and(|m| m.state.is_active()) {
         return Some("fleet maintenance active");
     }
+    if app.flare_update.is_active() {
+        return Some("fleet Flare update active");
+    }
     if app
         .catalog
         .download_snapshot()
@@ -760,10 +763,17 @@ fn cluster_busy_reason(app: &App) -> Option<&'static str> {
     {
         return Some("download running");
     }
+    if app.fleet_lease.current().is_some() {
+        return Some("cluster operation active");
+    }
     None
 }
 
-async fn wait_for_operation(app: &Arc<App>, op_id: u64) -> Option<control::Operation> {
+async fn wait_for_operation(
+    app: &Arc<App>,
+    op_id: u64,
+    max_wait: Duration,
+) -> Option<control::Operation> {
     let mut rx = app.control.subscribe();
     if let Some(snap) = app.control.snapshot()
         && snap.id == op_id
@@ -771,7 +781,7 @@ async fn wait_for_operation(app: &Arc<App>, op_id: u64) -> Option<control::Opera
     {
         return Some(snap);
     }
-    let deadline = Instant::now() + OP_WAIT_TIMEOUT;
+    let deadline = Instant::now() + max_wait;
     loop {
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
@@ -929,6 +939,8 @@ async fn execute_unload_locked(
         drain: true,
         drain_timeout_seconds: Some(cfg.drain_timeout_seconds),
     };
+    let stop_wait = Duration::from_secs(cfg.drain_timeout_seconds.saturating_add(180))
+        .max(DEFAULT_OP_WAIT_TIMEOUT);
 
     let mut errors: Vec<String> = Vec::new();
     let mut deferred_busy = false;
@@ -946,7 +958,9 @@ async fn execute_unload_locked(
             };
             match res {
                 Ok(op) => {
-                    if let Some(done) = wait_for_operation(&app, op.id).await {
+                    if let Some(done) =
+                        wait_for_operation(&app, op.id, DEFAULT_OP_WAIT_TIMEOUT).await
+                    {
                         if done.state == OperationState::Succeeded {
                             stopped_services.push(svc_id.clone());
                         } else {
@@ -989,7 +1003,7 @@ async fn execute_unload_locked(
     for g in to_stop {
         match control::stop(&app, &g, key, opts).await {
             Ok(op) => {
-                if let Some(done) = wait_for_operation(&app, op.id).await {
+                if let Some(done) = wait_for_operation(&app, op.id, stop_wait).await {
                     if done.state == OperationState::Succeeded {
                         stopped_total_groups += 1;
                         if saved_set.contains(g.as_str()) {
@@ -1039,7 +1053,7 @@ async fn execute_unload_locked(
     if cfg.purge_caches && !app.config.pre_start.is_empty() && errors.is_empty() {
         match control::purge_cluster(&app, key).await {
             Ok(op) => {
-                if let Some(done) = wait_for_operation(&app, op.id).await
+                if let Some(done) = wait_for_operation(&app, op.id, DEFAULT_OP_WAIT_TIMEOUT).await
                     && done.state != OperationState::Succeeded
                 {
                     errors.push(format!(
@@ -1176,7 +1190,7 @@ pub(crate) async fn execute_resume(app: Arc<App>, window_id: String) {
         app.invalidate().await;
         match control::start(&app, group, "quiet-hours").await {
             Ok(op) => {
-                if let Some(done) = wait_for_operation(&app, op.id).await {
+                if let Some(done) = wait_for_operation(&app, op.id, DEFAULT_OP_WAIT_TIMEOUT).await {
                     if done.state == OperationState::Succeeded {
                         started_groups.push(group.clone());
                     } else {
@@ -1206,7 +1220,7 @@ pub(crate) async fn execute_resume(app: Arc<App>, window_id: String) {
         };
         match res {
             Ok(op) => {
-                if let Some(done) = wait_for_operation(&app, op.id).await {
+                if let Some(done) = wait_for_operation(&app, op.id, DEFAULT_OP_WAIT_TIMEOUT).await {
                     if done.state == OperationState::Succeeded {
                         started_services.push(svc_id.clone());
                     } else {
@@ -1310,7 +1324,7 @@ pub(crate) async fn unload_for_ups(app: &Arc<App>) -> (Vec<String>, Vec<String>)
             control::service_stop(app, svc_id, "ups-monitor", true).await
         };
         if let Ok(op) = res
-            && let Some(done) = wait_for_operation(app, op.id).await
+            && let Some(done) = wait_for_operation(app, op.id, DEFAULT_OP_WAIT_TIMEOUT).await
             && done.state == OperationState::Succeeded
         {
             stopped_services.push(svc_id.clone());
@@ -1340,7 +1354,7 @@ pub(crate) async fn unload_for_ups(app: &Arc<App>) -> (Vec<String>, Vec<String>)
     let mut stopped_saved = Vec::new();
     for g in to_stop {
         if let Ok(op) = control::stop(app, &g, "ups-monitor", opts).await
-            && let Some(done) = wait_for_operation(app, op.id).await
+            && let Some(done) = wait_for_operation(app, op.id, DEFAULT_OP_WAIT_TIMEOUT).await
             && done.state == OperationState::Succeeded
             && saved_set.contains(g.as_str())
         {
@@ -1370,7 +1384,7 @@ pub(crate) async fn resume_for_ups(
         app.invalidate().await;
         match control::start(app, group, "ups-monitor").await {
             Ok(op) => {
-                if let Some(done) = wait_for_operation(app, op.id).await {
+                if let Some(done) = wait_for_operation(app, op.id, DEFAULT_OP_WAIT_TIMEOUT).await {
                     if done.state == OperationState::Succeeded {
                         started_groups.push(group.clone());
                     } else {
@@ -1395,7 +1409,7 @@ pub(crate) async fn resume_for_ups(
             control::service_start(app, svc_id, "ups-monitor").await
         };
         if let Ok(op) = res
-            && let Some(done) = wait_for_operation(app, op.id).await
+            && let Some(done) = wait_for_operation(app, op.id, DEFAULT_OP_WAIT_TIMEOUT).await
             && done.state == OperationState::Succeeded
         {
             started_services.push(svc_id.clone());

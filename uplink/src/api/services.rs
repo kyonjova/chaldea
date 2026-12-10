@@ -277,9 +277,13 @@ pub(super) async fn comfy_logs(
             format!("ComfyUI log file {} does not exist", log_path.display()),
         ));
     }
+    let sse_slot = app.acquire_sse_slot()?;
     let (sender, receiver) = tokio::sync::mpsc::channel::<Event>(64);
     spawn_file_tail_sse(log_path, sender);
-    let events = tokio_stream::wrappers::ReceiverStream::new(receiver).map(Ok);
+    let events = tokio_stream::wrappers::ReceiverStream::new(receiver).map(move |ev| {
+        let _hold = &sse_slot;
+        Ok(ev)
+    });
     Ok(Sse::new(events).keep_alive(KeepAlive::default()))
 }
 
@@ -520,12 +524,15 @@ pub(super) async fn service_logs(
     let source = services::build_log_source(&svc.config, &app.config.ssh, &orbit_addrs)
         .map_err(|e| ApiError(StatusCode::NOT_FOUND, e))?;
 
+    let sse_slot = app.acquire_sse_slot()?;
+    let mut attach_slot = None;
     let (sender, receiver) = tokio::sync::mpsc::channel::<Event>(64);
     match source {
         LogSource::LocalFile(log_path) => {
             spawn_file_tail_sse(log_path, sender);
         }
         LogSource::Command(mut cmd) => {
+            attach_slot = Some(app.acquire_attach_slot()?);
             let child = cmd.spawn().map_err(|e| {
                 ApiError(
                     StatusCode::BAD_GATEWAY,
@@ -535,6 +542,10 @@ pub(super) async fn service_logs(
             spawn_child_logs_sse(child, id, sender);
         }
     }
-    let events = tokio_stream::wrappers::ReceiverStream::new(receiver).map(Ok);
+    let events = tokio_stream::wrappers::ReceiverStream::new(receiver).map(move |ev| {
+        let _hold_sse = &sse_slot;
+        let _hold_attach = &attach_slot;
+        Ok(ev)
+    });
     Ok(Sse::new(events).keep_alive(KeepAlive::default()))
 }

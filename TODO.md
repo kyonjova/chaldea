@@ -17,7 +17,7 @@ a Corona-inspired multi-node terminal cockpit over Uplink with interactive
 model switching, auxiliary services, benchmarks, theme picker, cancellation,
 and live log streaming.
 
-140 Rust unit/integration tests and 3 Aurora Node server tests pass on the
+146 Rust unit/integration tests and 5 Aurora Node server tests pass on the
 development machine (control tests against `uplink/tests/fake-flare` with
 `FAKE_FLARE_STATE`). Core Uplink routes,
 TLS, 4-node NVML/SSH/RDMA telemetry, 4-node passwordless cache purge, TP4
@@ -308,6 +308,9 @@ start/stop script.
 - [ ] *(Low priority)* Allowlisted Ignition job runner with live SSE logs to
       compile/quantize FLARE cores directly from `/mnt/models` checkpoints +
       recipes (closing the loop between Phase 1 recipes and Phase 2 cores).
+- [ ] *(Future)* Multi-user Aurora accounts & scoped roles (viewer / operator /
+      admin sessions mapped to Uplink's `read` / `control` / `admin` API key
+      scopes, replacing the single-admin `/data/auth.json` model).
 - [x] **Multi-model, multi-ComfyUI, and multi-AI-service topologies (Uplink complete):**
       Supports running multiple independent models and auxiliary AI services
       across arbitrary subsets of Spark nodes (e.g., on 2 nodes: 1 model on

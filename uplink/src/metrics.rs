@@ -566,11 +566,15 @@ impl Inner {
                 launch.exit = None;
             }
         }
-        // A node that did not answer leaves the previous picture of its launches in place.
+        // A node that did not answer leaves the previous picture of its launches in place,
+        // bounded so a flapping unreachable node cannot grow the launch map unboundedly (L5).
         if complete {
             self.launches = launches;
         } else {
             self.launches.extend(launches);
+            if self.launches.len() > 256 {
+                self.launches.retain(|_, l| l.running);
+            }
         }
 
         let names: BTreeMap<&str, &str> = sample
@@ -1020,6 +1024,11 @@ impl Store {
         let mut inner = self.inner.lock().unwrap();
         inner.restarts += 1;
         inner.last_error = Some(reason);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_stream_error_for_test(&self, reason: String) {
+        self.stopped(reason);
     }
 }
 

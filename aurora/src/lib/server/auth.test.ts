@@ -188,3 +188,90 @@ test('per-IP lockout, global rate cap, and failed-auth audit persistence', async
 		fs.rmSync(dir, { recursive: true, force: true });
 	}
 });
+
+test('H2: short X-Forwarded-For fails closed when fewer entries than XFF_DEPTH', () => {
+	const prevAddrHeader = process.env.ADDRESS_HEADER;
+	const prevXffDepth = process.env.XFF_DEPTH;
+	try {
+		process.env.ADDRESS_HEADER = 'x-forwarded-for';
+		process.env.XFF_DEPTH = '2';
+
+		const mkEvent = (xff: string) =>
+			({
+				getClientAddress() {
+					throw new Error('use fallback');
+				},
+				request: new Request('http://aurora.local/api/auth/login', {
+					headers: { 'x-forwarded-for': xff }
+				})
+			}) as unknown as Parameters<typeof getClientIp>[0];
+
+		// Single spoofed hop with XFF_DEPTH=2 MUST fail closed instead of trusting parts[0].
+		assert.equal(getClientIp(mkEvent('198.51.100.77')), MISSING_ADDRESS_HEADER_IP);
+		// Exact depth picks the trusted hop at parts.length - depth.
+		assert.equal(getClientIp(mkEvent('203.0.113.5, 192.0.2.1')), '203.0.113.5');
+		// Extra spoofed prefix hops are ignored; trusted hop is still parts.length - depth.
+		assert.equal(getClientIp(mkEvent('198.51.100.1, 203.0.113.9, 192.0.2.1')), '203.0.113.9');
+	} finally {
+		if (prevAddrHeader === undefined) delete process.env.ADDRESS_HEADER;
+		else process.env.ADDRESS_HEADER = prevAddrHeader;
+		if (prevXffDepth === undefined) delete process.env.XFF_DEPTH;
+		else process.env.XFF_DEPTH = prevXffDepth;
+	}
+});
+
+test('H5: concurrent registerFirstAdmin allows strictly one winner via O_EXCL', async () => {
+	const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'aurora-race-test-'));
+	const prevDataDir = process.env.AURORA_DATA_DIR;
+	const prevDisable = process.env.AURORA_DISABLE_AUTH;
+	const prevEmail = process.env.AURORA_ADMIN_EMAIL;
+	const prevPass = process.env.AURORA_ADMIN_PASSWORD;
+	try {
+		process.env.AURORA_DATA_DIR = dir;
+		delete process.env.AURORA_DISABLE_AUTH;
+		delete process.env.AURORA_ADMIN_EMAIL;
+		delete process.env.AURORA_ADMIN_PASSWORD;
+		resetAuthStateForTests();
+
+		const candidates = [
+			['alice@chaldea.local', 'alice-password-111'],
+			['bob@chaldea.local', 'bob-password-222'],
+			['carol@chaldea.local', 'carol-password-333']
+		] as const;
+
+		const results = await Promise.all(
+			candidates.map(([email, pw]) => registerFirstAdmin(email, pw))
+		);
+		const winners = results.filter((r) => r.ok);
+		const losers = results.filter((r) => !r.ok);
+		assert.equal(winners.length, 1);
+		assert.equal(losers.length, 2);
+		for (const loser of losers) {
+			assert.equal(loser.ok, false);
+			if (!loser.ok) assert.match(loser.error, /already registered/i);
+		}
+
+		const winnerEmail = winners[0].ok ? winners[0].email : '';
+		const winnerPair = candidates.find(([email]) => email === winnerEmail)!;
+		assert.deepEqual(await verifyLogin(winnerPair[0], winnerPair[1]), {
+			ok: true,
+			email: winnerEmail
+		});
+		for (const [email, pw] of candidates) {
+			if (email !== winnerEmail) {
+				assert.equal((await verifyLogin(email, pw)).ok, false);
+			}
+		}
+	} finally {
+		resetAuthStateForTests();
+		if (prevDataDir === undefined) delete process.env.AURORA_DATA_DIR;
+		else process.env.AURORA_DATA_DIR = prevDataDir;
+		if (prevDisable === undefined) delete process.env.AURORA_DISABLE_AUTH;
+		else process.env.AURORA_DISABLE_AUTH = prevDisable;
+		if (prevEmail === undefined) delete process.env.AURORA_ADMIN_EMAIL;
+		else process.env.AURORA_ADMIN_EMAIL = prevEmail;
+		if (prevPass === undefined) delete process.env.AURORA_ADMIN_PASSWORD;
+		else process.env.AURORA_ADMIN_PASSWORD = prevPass;
+		fs.rmSync(dir, { recursive: true, force: true });
+	}
+});

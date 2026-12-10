@@ -2776,7 +2776,7 @@ class MockCluster {
 			return sseRes(stream);
 		}
 
-		return jsonRes({ error: `Mock route /api/${subpath} not implemented yet (coming in Milestones 2–3)` }, 501);
+		return jsonRes({ error: `Mock route /api/${subpath} is not implemented` }, 501);
 	}
 
 	private async runStartSequence(op: Operation, def: MockGroupDef) {

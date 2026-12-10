@@ -114,8 +114,22 @@ pub struct FlareDetail {
 
 pub type LabeledSeries = HashMap<String, Vec<(HashMap<String, String>, f64)>>;
 
+fn is_valid_http_host(host: &str) -> bool {
+    !host.is_empty()
+        && host.len() <= 253
+        && host
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_' | b':'))
+}
+
 pub fn parse_http_url(raw: &str) -> Option<(String, u16)> {
     let trimmed = raw.trim().trim_end_matches('/');
+    if trimmed
+        .bytes()
+        .any(|b| b.is_ascii_control() || b.is_ascii_whitespace())
+    {
+        return None;
+    }
     let (default_port, stripped) = if let Some(rest) = trimmed.strip_prefix("https://") {
         (443u16, rest)
     } else if let Some(rest) = trimmed.strip_prefix("http://") {
@@ -124,7 +138,7 @@ pub fn parse_http_url(raw: &str) -> Option<(String, u16)> {
         (80u16, trimmed)
     };
     let authority = stripped.split('/').next().unwrap_or(stripped);
-    if authority.is_empty() {
+    if authority.is_empty() || authority.contains('@') {
         return None;
     }
     if let Some(rest) = authority.strip_prefix('[') {
@@ -135,6 +149,9 @@ pub fn parse_http_url(raw: &str) -> Option<(String, u16)> {
             port_part.strip_prefix(':')?.parse::<u16>().ok()?
         };
         let norm = if host == "::" { "::1" } else { host };
+        if !is_valid_http_host(norm) {
+            return None;
+        }
         return Some((norm.to_owned(), port));
     }
     if let Some((host, port_s)) = authority.rsplit_once(':') {
@@ -144,7 +161,13 @@ pub fn parse_http_url(raw: &str) -> Option<(String, u16)> {
         } else {
             host
         };
+        if !is_valid_http_host(norm) {
+            return None;
+        }
         return Some((norm.to_owned(), port));
+    }
+    if !is_valid_http_host(authority) {
+        return None;
     }
     Some((authority.to_owned(), default_port))
 }
@@ -1015,5 +1038,26 @@ flare_engram_disk_reads_total 0
         assert!(second.mtp_depths[0].live);
         assert!((second.mtp_depths[0].rate - 0.8).abs() < 1e-6);
         server.abort();
+    }
+
+    #[test]
+    fn parse_http_url_rejects_crlf_userinfo_and_control_chars() {
+        assert_eq!(
+            parse_http_url("http://192.0.2.10:7777"),
+            Some(("192.0.2.10".into(), 7777))
+        );
+        assert_eq!(
+            parse_http_url("http://[::1]:8000/v1"),
+            Some(("::1".into(), 8000))
+        );
+        assert_eq!(
+            parse_http_url("http://0.0.0.0:9000"),
+            Some(("127.0.0.1".into(), 9000))
+        );
+        assert_eq!(parse_http_url("http://evil.com\r\nX-Injected: 1:80"), None);
+        assert_eq!(parse_http_url("http://evil.com\nInjected:80"), None);
+        assert_eq!(parse_http_url("http://user:pass@192.0.2.10:7777"), None);
+        assert_eq!(parse_http_url("http://bad host:7777"), None);
+        assert_eq!(parse_http_url("http://bad$host:7777"), None);
     }
 }
