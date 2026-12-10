@@ -85,7 +85,7 @@ enum Command {
         #[command(subcommand)]
         command: ServiceCommand,
     },
-    /// Interactive first-run setup wizard (generates uplink.toml, API key, optional TLS & systemd unit).
+    /// Interactive setup & upgrade wizard (creates uplink.toml on first run, or upgrades an existing config in place).
     Init(Box<InitArgs>),
     /// Interactively view or edit uplink.toml settings (ntfy alerts, storage paths, topology, SSH).
     Config {
@@ -132,10 +132,10 @@ struct UpdateArgs {
 
 #[derive(Args)]
 struct InitArgs {
-    /// Non-interactive mode: accept auto-detected defaults without prompting.
+    /// Non-interactive mode: accept defaults on first run, or apply safe additive config upgrade if uplink.toml exists.
     #[arg(long, short = 'y')]
     yes: bool,
-    /// Overwrite an existing uplink.toml (saves a .bak copy first).
+    /// Overwrite an existing uplink.toml from scratch instead of upgrading in place (saves a .bak copy first).
     #[arg(long)]
     force: bool,
     /// Generate a native TLS CA + server certificate (`chaldea tls init`).

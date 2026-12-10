@@ -191,7 +191,7 @@ impl Default for ServiceConfig {
 }
 
 /// Disk retention policy for `audit.jsonl`, `benchmarks/*.json`, and `--detach` `uplink.log`.
-#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Debug, serde::Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default)]
 pub struct RetentionConfig {
     /// Rotate `audit.jsonl` once it reaches this many bytes [default: 5 MiB].
