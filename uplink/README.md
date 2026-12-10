@@ -191,7 +191,7 @@ cache.
   # poll_interval_seconds = 5
   # debounce_seconds = 10                 # ignore brief power flickers & ERR DATA-STALE blips
   # unload_on_battery = true              # immediately unload models & controllable services on OB
-  # shutdown_after_seconds = 300          # 5 min on battery -> shutdown peers then controller (0 = disable)
+  # shutdown_after_seconds = 300          # 5 min on battery -> shutdown peers then controller (0 = disable timer; LB/FSD/low_battery_pct still trigger)
   # low_battery_pct = 20                  # early shutdown if battery drops to <= 20% (or LB flag)
   # on_restore = "stay_idle"              # "stay_idle" (default) | "resume_last"
   # restore_settle_seconds = 60           # stable OL wait before resume_last restarts unloaded groups

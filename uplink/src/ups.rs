@@ -32,6 +32,7 @@ use crate::quiet_hours;
 
 const NUT_CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
 const NUT_IO_TIMEOUT: Duration = Duration::from_secs(4);
+const SHUTDOWN_RETRY_COOLDOWN: Duration = Duration::from_secs(15);
 const MAX_NUT_LINES: usize = 512;
 const MAX_NUT_LINE_BYTES: usize = 4096;
 
@@ -367,6 +368,7 @@ pub struct UpsRuntimeState {
     pub on_battery_since_ms: Option<u64>,
     pub unloaded_for_outage: bool,
     pub shutdown_triggered: bool,
+    pub shutdown_retry_after: Option<Instant>,
     pub restored_at: Option<Instant>,
     pub unloaded_groups: Vec<String>,
     pub unloaded_services: Vec<String>,
@@ -419,7 +421,9 @@ pub fn process_poll(
                     });
                 }
 
-                if !st.shutdown_triggered && cfg.shutdown_after_seconds > 0 {
+                if !st.shutdown_triggered
+                    && st.shutdown_retry_after.is_none_or(|until| now >= until)
+                {
                     let low_charge = cfg.low_battery_pct > 0
                         && reading
                             .battery_charge
@@ -434,7 +438,9 @@ pub fn process_poll(
                             reading.battery_charge.unwrap_or(0),
                             cfg.low_battery_pct
                         ))
-                    } else if elapsed >= Duration::from_secs(cfg.shutdown_after_seconds) {
+                    } else if cfg.shutdown_after_seconds > 0
+                        && elapsed >= Duration::from_secs(cfg.shutdown_after_seconds)
+                    {
                         Some(format!(
                             "on battery for {}s (threshold {}s)",
                             elapsed.as_secs(),
@@ -445,6 +451,7 @@ pub fn process_poll(
                     };
                     if let Some(reason) = reason {
                         st.shutdown_triggered = true;
+                        st.shutdown_retry_after = None;
                         st.last_event = Some(format!("auto-shutdown triggered: {reason}"));
                         actions.push(UpsAction::ShutdownAndNotify {
                             reason,
@@ -458,6 +465,7 @@ pub fn process_poll(
                 st.on_battery_since = None;
                 st.on_battery_since_ms = None;
                 st.shutdown_triggered = false;
+                st.shutdown_retry_after = None;
 
                 if was_on_battery && st.unloaded_for_outage {
                     let will_resume = cfg.on_restore == UpsRestoreMode::ResumeLast;
@@ -619,6 +627,16 @@ impl UpsManager {
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         st.last_event = Some(event);
     }
+
+    /// Clear `shutdown_triggered` after a failed shutdown dispatch and arm a short retry cooldown
+    /// so a transient conflict (e.g. an in-flight control op) never permanently disables shutdown
+    /// for the rest of the outage.
+    pub fn schedule_shutdown_retry(&self, retry_after: Instant, event: String) {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.shutdown_triggered = false;
+        st.shutdown_retry_after = Some(retry_after);
+        st.last_event = Some(event);
+    }
 }
 
 /// Long-lived supervised background task polling NUT and executing battery protection actions.
@@ -742,9 +760,14 @@ pub(crate) async fn execute_ups_action(app: &Arc<App>, action: UpsAction) {
             )
             .await
             {
-                tracing::error!(error = ?err, "UPS auto-shutdown dispatch failed");
-                app.ups
-                    .set_last_event(format!("auto-shutdown dispatch failed: {err:?}"));
+                tracing::error!(error = ?err, "UPS auto-shutdown dispatch failed; will retry");
+                app.ups.schedule_shutdown_retry(
+                    Instant::now() + SHUTDOWN_RETRY_COOLDOWN,
+                    format!(
+                        "auto-shutdown dispatch failed (retrying in {}s): {err:?}",
+                        SHUTDOWN_RETRY_COOLDOWN.as_secs()
+                    ),
+                );
             }
         }
         UpsAction::NotifyRestored {
@@ -1051,6 +1074,127 @@ mod tests {
         );
         assert!(matches!(
             acts.as_slice(),
+            [UpsAction::ShutdownAndNotify { .. }]
+        ));
+    }
+
+    #[test]
+    fn timer_disabled_still_honors_fsd_lb_and_low_charge_and_retries_after_dispatch_failure() {
+        // 1. `shutdown_after_seconds = 0` disables ONLY the timer; FSD, LB, and low_battery_pct still trigger.
+        let cfg = UpsConfig {
+            enabled: true,
+            debounce_seconds: 10,
+            shutdown_after_seconds: 0,
+            low_battery_pct: 20,
+            ..UpsConfig::default()
+        };
+        let t0 = Instant::now();
+        let mut st = UpsRuntimeState::default();
+        // Long OB at 60% charge does NOT trigger timer shutdown when shutdown_after_seconds = 0.
+        let _ = process_poll(
+            &mut st,
+            &cfg,
+            NutPollOutcome::Ok(reading_with("OB", 80)),
+            t0,
+            1000,
+        );
+        let _ = process_poll(
+            &mut st,
+            &cfg,
+            NutPollOutcome::Ok(reading_with("OB", 70)),
+            t0 + Duration::from_secs(15),
+            16_000,
+        );
+        assert!(
+            process_poll(
+                &mut st,
+                &cfg,
+                NutPollOutcome::Ok(reading_with("OB", 60)),
+                t0 + Duration::from_secs(900),
+                901_000,
+            )
+            .is_empty(),
+            "timer-only OB must not shut down when shutdown_after_seconds = 0"
+        );
+        // Dropping to <= low_battery_pct (19%) triggers shutdown immediately.
+        let acts = process_poll(
+            &mut st,
+            &cfg,
+            NutPollOutcome::Ok(reading_with("OB", 19)),
+            t0 + Duration::from_secs(910),
+            911_000,
+        );
+        assert!(matches!(
+            acts.as_slice(),
+            [UpsAction::ShutdownAndNotify { .. }]
+        ));
+
+        // FSD also triggers even when both shutdown_after_seconds = 0 and low_battery_pct = 0.
+        let cfg_zero = UpsConfig {
+            enabled: true,
+            debounce_seconds: 10,
+            shutdown_after_seconds: 0,
+            low_battery_pct: 0,
+            ..UpsConfig::default()
+        };
+        let mut st_fsd = UpsRuntimeState::default();
+        let acts_fsd = process_poll(
+            &mut st_fsd,
+            &cfg_zero,
+            NutPollOutcome::Ok(reading_with("OB FSD", 50)),
+            t0,
+            1000,
+        );
+        assert!(matches!(
+            acts_fsd.as_slice(),
+            [UpsAction::ShutdownAndNotify { .. }]
+        ));
+
+        // LB also triggers when both shutdown_after_seconds = 0 and low_battery_pct = 0.
+        let mut st_lb = UpsRuntimeState::default();
+        let acts_lb = process_poll(
+            &mut st_lb,
+            &cfg_zero,
+            NutPollOutcome::Ok(reading_with("OB LB", 50)),
+            t0,
+            1000,
+        );
+        assert!(matches!(
+            acts_lb.as_slice(),
+            [UpsAction::ShutdownAndNotify { .. }]
+        ));
+
+        // 2. Failed shutdown dispatch clears `shutdown_triggered` with retry cooldown and retries cleanly.
+        let mgr = UpsManager::new(cfg);
+        let first = mgr.apply_poll(NutPollOutcome::Ok(reading_with("OB LB", 15)), t0, 1000);
+        assert!(matches!(
+            first.as_slice(),
+            [UpsAction::ShutdownAndNotify { .. }]
+        ));
+        mgr.schedule_shutdown_retry(
+            t0 + Duration::from_secs(15),
+            "transient conflict".to_owned(),
+        );
+        // Before cooldown expires -> no spam ShutdownAndNotify retry.
+        let during_cooldown = mgr.apply_poll(
+            NutPollOutcome::Ok(reading_with("OB LB", 14)),
+            t0 + Duration::from_secs(10),
+            11_000,
+        );
+        assert!(
+            !during_cooldown
+                .iter()
+                .any(|a| matches!(a, UpsAction::ShutdownAndNotify { .. })),
+            "must not retry shutdown before cooldown expires: {during_cooldown:?}"
+        );
+        // After cooldown expires -> retries shutdown!
+        let retry = mgr.apply_poll(
+            NutPollOutcome::Ok(reading_with("OB LB", 13)),
+            t0 + Duration::from_secs(16),
+            17_000,
+        );
+        assert!(matches!(
+            retry.as_slice(),
             [UpsAction::ShutdownAndNotify { .. }]
         ));
     }
