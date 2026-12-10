@@ -110,6 +110,16 @@ pub(super) async fn confirm_maintenance_reboot(
     Ok((StatusCode::ACCEPTED, Json(json!({ "job": job }))))
 }
 
+pub(super) async fn request_maintenance_shutdown(
+    State(app): State<Arc<App>>,
+    Extension(KeyName(key)): Extension<KeyName>,
+    bytes: axum::body::Bytes,
+) -> Result<(StatusCode, Json), ApiError> {
+    let req: RebootRequest = body(&bytes)?;
+    let job = maint::request_shutdown(&app, &key, req).await?;
+    Ok((StatusCode::ACCEPTED, Json(json!({ "job": job }))))
+}
+
 pub(super) async fn dismiss_maintenance_reboot(
     State(app): State<Arc<App>>,
     Extension(KeyName(key)): Extension<KeyName>,

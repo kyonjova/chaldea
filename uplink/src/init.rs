@@ -520,7 +520,7 @@ fn render_spark_update_sudoers(user: &str) -> Result<String, Failure> {
     }
     Ok(format!(
         "# Installed by chaldea init (mode 0440).\n\
-         {user} ALL=(root) NOPASSWD: /usr/local/bin/chaldea-spark-update check, /usr/local/bin/chaldea-spark-update upgrade, /usr/local/bin/chaldea-spark-update reboot\n"
+         {user} ALL=(root) NOPASSWD: /usr/local/bin/chaldea-spark-update check, /usr/local/bin/chaldea-spark-update upgrade, /usr/local/bin/chaldea-spark-update reboot, /usr/local/bin/chaldea-spark-update shutdown\n"
     ))
 }
 
@@ -3534,11 +3534,9 @@ mod tests {
                 .unwrap()
                 .contains("NOPASSWD: /usr/local/sbin/chaldea-drop-caches")
         );
-        assert!(
-            render_spark_update_sudoers("operator")
-                .unwrap()
-                .contains("/usr/local/bin/chaldea-spark-update reboot")
-        );
+        let sudoers = render_spark_update_sudoers("operator").unwrap();
+        assert!(sudoers.contains("/usr/local/bin/chaldea-spark-update reboot"));
+        assert!(sudoers.contains("/usr/local/bin/chaldea-spark-update shutdown"));
         assert!(render_drop_caches_sudoers("bad user; rm -rf /").is_err());
         assert_eq!(encode_base64(b"hello"), "aGVsbG8=");
         assert_eq!(encode_base64(b"hi"), "aGk=");

@@ -127,6 +127,7 @@ cache.
   [maintenance]                           # optional overrides for `POST /api/maintenance/*`
   upgrade_cmd = ["sudo", "-n", "/usr/local/bin/chaldea-spark-update", "upgrade"]
   reboot_cmd = ["sudo", "-n", "/usr/local/bin/chaldea-spark-update", "reboot"]
+  shutdown_cmd = ["sudo", "-n", "/usr/local/bin/chaldea-spark-update", "shutdown"]
   timeout_seconds = 1800
 
   # [[tools]]                             # optional: expand, override, or hide (`enabled = false`) `GET /api/tools`
@@ -239,7 +240,8 @@ milliseconds, sizes are bytes.
 | `GET /api/tools?check_updates=1` | Companion tool diagnostics (`flare`, `astrolabe`, `hf`, `corona`, plus custom `[[tools]]`), with optional cached upstream update checks |
 | `GET /api/maintenance` | Current/last Spark OS & firmware update job (`upgrading_peers`, `upgrading_controller`, `awaiting_reboot`, `rebooting_*`, `succeeded`) |
 | `POST /api/maintenance/update` | Runs non-rebooting `apt` + `fwupdmgr` upgrades on peer Sparks (`3, 2, 1`) in parallel then controller (`0`), pausing in `awaiting_reboot` |
-| `POST /api/maintenance/reboot` | Explicitly confirms reboot after log review (peers first, controller last) |
+| `POST /api/maintenance/reboot` | Reboots the fleet or selected `nodes` (`admin` scope), either after an upgrade (`awaiting_reboot`) or standalone (peers first, controller last) |
+| `POST /api/maintenance/shutdown` | Cleanly powers off the fleet or selected `nodes` (`admin` scope), either after an upgrade (`awaiting_reboot`) or standalone (peers first, controller last) |
 | `POST /api/maintenance/dismiss`, `cancel` | Dismisses the reboot prompt without rebooting, or cancels an active upgrade |
 | `GET /api/maintenance/stream` | Server-sent `state` and per-node `line` events for live multi-pane update logs |
 | `GET /api/quiet-hours`, `POST /api/quiet-hours` | Read (`read`) or update (`admin`) the Scheduled Quiet Hours off-hours unload & optional auto-resume schedule (`state_dir/quiet-hours.json`; runtime unload only, never deletes disk weights/cores) |

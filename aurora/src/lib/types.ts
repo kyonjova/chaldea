@@ -792,7 +792,17 @@ export interface NodeMaintState {
 	name: string;
 	role: 'peer' | 'controller' | string;
 	order: number;
-	status: 'pending' | 'upgrading' | 'upgraded' | 'rebooting' | 'rebooted' | 'failed' | 'skipped' | string;
+	status:
+		| 'pending'
+		| 'upgrading'
+		| 'upgraded'
+		| 'rebooting'
+		| 'rebooted'
+		| 'shutting_down'
+		| 'shutdown'
+		| 'failed'
+		| 'skipped'
+		| string;
 	exit_code?: number | null;
 	needs_reboot: boolean;
 	error?: string | null;
@@ -801,12 +811,15 @@ export interface NodeMaintState {
 
 export interface MaintenanceJob {
 	id: number;
+	kind?: 'upgrade' | 'reboot' | 'shutdown' | string;
 	state:
 		| 'upgrading_peers'
 		| 'upgrading_controller'
 		| 'awaiting_reboot'
 		| 'rebooting_peers'
 		| 'rebooting_controller'
+		| 'shutting_down_peers'
+		| 'shutting_down_controller'
 		| 'succeeded'
 		| 'completed_no_reboot'
 		| 'failed'

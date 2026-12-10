@@ -272,7 +272,7 @@ pub struct Config {
     pub tls: Option<TlsConfig>,
     /// Optional overrides/additions/removals for the companion tools registry (`GET /api/tools`).
     pub tools: Vec<ToolEntry>,
-    /// Fleet OS & firmware maintenance settings (`POST /api/maintenance/update|reboot`).
+    /// Fleet OS & firmware maintenance and power settings (`POST /api/maintenance/update|reboot|shutdown`).
     pub maintenance: MaintenanceConfig,
     /// Ignition recipe catalog & `/mnt/models` download/cleanup settings.
     pub catalog: CatalogConfig,
@@ -461,8 +461,10 @@ pub struct ToolEntry {
 pub struct MaintenanceConfig {
     /// Non-reboot upgrade command executed on each node (locally on controller, over SSH on peers).
     pub upgrade_cmd: Vec<String>,
-    /// Reboot command executed only after explicit operator confirmation (`POST /api/maintenance/reboot`).
+    /// Reboot command executed on explicit operator confirmation (`POST /api/maintenance/reboot`).
     pub reboot_cmd: Vec<String>,
+    /// Power-off command executed on explicit operator confirmation (`POST /api/maintenance/shutdown`).
+    pub shutdown_cmd: Vec<String>,
     /// Maximum seconds one node's upgrade step may take.
     pub timeout_seconds: u64,
     /// Optional explicit list of nodes to update; empty auto-discovers all Orbit nodes.
@@ -483,6 +485,12 @@ impl Default for MaintenanceConfig {
                 "-n".into(),
                 "/usr/local/bin/chaldea-spark-update".into(),
                 "reboot".into(),
+            ],
+            shutdown_cmd: vec![
+                "sudo".into(),
+                "-n".into(),
+                "/usr/local/bin/chaldea-spark-update".into(),
+                "shutdown".into(),
             ],
             timeout_seconds: 1800,
             nodes: Vec::new(),

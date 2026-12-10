@@ -55,6 +55,15 @@ case "$cmd" in
     fi
     echo "[spark-update] reboot scheduled"
     ;;
+  shutdown)
+    echo "[spark-update] scheduling shutdown in 2 seconds..."
+    if command -v systemd-run >/dev/null 2>&1; then
+      systemd-run --collect --on-active=2s --unit="chaldea-spark-shutdown-$$" systemctl poweroff
+    else
+      (sleep 2 && systemctl poweroff) >/dev/null 2>&1 &
+    fi
+    echo "[spark-update] shutdown scheduled"
+    ;;
   check)
     if [ -f /var/run/reboot-required ]; then
       echo "[spark-update] OK REBOOT_REQUIRED=1"
@@ -63,7 +72,7 @@ case "$cmd" in
     fi
     ;;
   *)
-    echo "usage: $0 {check|upgrade|reboot}" >&2
+    echo "usage: $0 {check|upgrade|reboot|shutdown}" >&2
     exit 2
     ;;
 esac

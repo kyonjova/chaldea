@@ -387,6 +387,7 @@ fn required_scope_explicit(method: &Method, path: &str) -> Option<KeyScope> {
         | (false, &Method::DELETE, "/api/groups/{name}")
         | (false, &Method::POST, "/api/maintenance/update")
         | (false, &Method::POST, "/api/maintenance/reboot")
+        | (false, &Method::POST, "/api/maintenance/shutdown")
         | (false, &Method::POST, "/api/maintenance/dismiss")
         | (false, &Method::POST, "/api/maintenance/cancel")
         | (false, &Method::POST, "/api/downloads")
@@ -746,6 +747,10 @@ pub fn router(app: Arc<App>) -> Router {
         .route(
             "/api/maintenance/reboot",
             post(jobs::confirm_maintenance_reboot),
+        )
+        .route(
+            "/api/maintenance/shutdown",
+            post(jobs::request_maintenance_shutdown),
         )
         .route(
             "/api/maintenance/dismiss",

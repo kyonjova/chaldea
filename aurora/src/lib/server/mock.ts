@@ -2303,8 +2303,24 @@ class MockCluster {
 		}
 
 		if (subpath === 'maintenance/update' && method === 'POST') {
-			if (this.currentMaint && ['upgrading_peers', 'upgrading_controller', 'rebooting_peers', 'rebooting_controller'].includes(this.currentMaint.state)) {
+			if (
+				this.currentMaint &&
+				[
+					'upgrading_peers',
+					'upgrading_controller',
+					'rebooting_peers',
+					'rebooting_controller',
+					'shutting_down_peers',
+					'shutting_down_controller'
+				].includes(this.currentMaint.state)
+			) {
 				return jsonRes({ error: 'a maintenance job is already running' }, 409);
+			}
+			if (this.currentMaint?.state === 'awaiting_reboot') {
+				return jsonRes(
+					{ error: 'a maintenance job is awaiting reboot; confirm reboot, shutdown, or dismiss it first' },
+					409
+				);
 			}
 			const body = (await safeJson(event.request)) as { force?: boolean };
 			if (this.running.size > 0 && !body.force) {
@@ -2324,6 +2340,7 @@ class MockCluster {
 			});
 			const job: MaintenanceJob = {
 				id: this.maintSeq++,
+				kind: 'upgrade',
 				state: 'upgrading_peers',
 				requested_by: 'operator',
 				started_at: Date.now(),
@@ -2350,34 +2367,127 @@ class MockCluster {
 			return jsonRes({ job: this.currentMaint });
 		}
 
-		if (subpath === 'maintenance/reboot' && method === 'POST') {
-			if (!this.currentMaint || this.currentMaint.state !== 'awaiting_reboot') {
-				return jsonRes({ error: 'no maintenance job awaiting reboot' }, 409);
+		if ((subpath === 'maintenance/reboot' || subpath === 'maintenance/shutdown') && method === 'POST') {
+			const action = subpath === 'maintenance/shutdown' ? 'shutdown' : 'reboot';
+			const activeStates = [
+				'upgrading_peers',
+				'upgrading_controller',
+				'rebooting_peers',
+				'rebooting_controller',
+				'shutting_down_peers',
+				'shutting_down_controller'
+			];
+			if (this.currentMaint && activeStates.includes(this.currentMaint.state)) {
+				return jsonRes({ error: `maintenance job ${this.currentMaint.id} is already running` }, 409);
 			}
-			const job = this.currentMaint;
-			job.state = 'rebooting_peers';
+			const body = (await safeJson(event.request)) as { nodes?: string[]; force?: boolean };
+			if (this.running.size > 0 && !body.force) {
+				return jsonRes(
+					{ error: `stop serving Flare models before ${action}, or pass force=true` },
+					409
+				);
+			}
+			const allOrdered = ['spark-3', 'spark-2', 'spark-1', 'spark-0'];
+			let targetOrder: string[];
+			if (Array.isArray(body.nodes) && body.nodes.length > 0) {
+				for (const n of body.nodes) {
+					if (!allOrdered.includes(n)) {
+						return jsonRes({ error: `unknown cluster node '${n}'` }, 400);
+					}
+				}
+				targetOrder = allOrdered.filter((n) => body.nodes!.includes(n));
+			} else {
+				targetOrder = [...allOrdered];
+			}
+			const peers = targetOrder.filter((n) => n !== 'spark-0');
+			const hasController = targetOrder.includes('spark-0');
+			const peersState = action === 'shutdown' ? 'shutting_down_peers' : 'rebooting_peers';
+			const ctrlState = action === 'shutdown' ? 'shutting_down_controller' : 'rebooting_controller';
+			const activeNodeStatus = action === 'shutdown' ? 'shutting_down' : 'rebooting';
+			const doneNodeStatus = action === 'shutdown' ? 'shutdown' : 'rebooted';
+
+			let job: MaintenanceJob;
+			if (this.currentMaint?.state === 'awaiting_reboot') {
+				job = this.currentMaint;
+				job.state = peers.length > 0 ? peersState : ctrlState;
+				this.pushAudit({
+					category: 'maintenance',
+					event: action === 'shutdown' ? 'maintenance_shutdown_confirmed' : 'maintenance_reboot_confirmed',
+					key: 'operator'
+				});
+			} else {
+				const nodes: MaintenanceJob['nodes'] = {};
+				targetOrder.forEach((n, idx) => {
+					nodes[n] = {
+						name: n,
+						role: n === 'spark-0' ? 'controller' : 'peer',
+						order: idx,
+						status: 'pending',
+						needs_reboot: false,
+						log: []
+					};
+				});
+				job = {
+					id: this.maintSeq++,
+					kind: action,
+					state: peers.length > 0 ? peersState : ctrlState,
+					requested_by: 'operator',
+					started_at: Date.now(),
+					any_needs_reboot: false,
+					any_failed: false,
+					order: targetOrder,
+					nodes
+				};
+				this.currentMaint = job;
+				this.pushAudit({
+					category: 'maintenance',
+					event: action === 'shutdown' ? 'maintenance_shutdown_requested' : 'maintenance_reboot_requested',
+					key: 'operator'
+				});
+			}
+			this.maintCancelRequested = false;
 			this.emitMaint('state', job);
+
 			void (async () => {
-				for (const peer of ['spark-3', 'spark-2', 'spark-1']) {
-					job.nodes[peer].status = 'rebooting';
-					this.appendMaintLog(peer, `[spark-update] rebooting ${peer}…`);
+				if (peers.length > 0) {
+					for (const peer of peers) {
+						job.nodes[peer].status = activeNodeStatus;
+						this.appendMaintLog(peer, `[spark-update] scheduling ${action} on ${peer}…`);
+					}
+					this.emitMaint('state', job);
+					await new Promise((r) => setTimeout(r, 1200));
+					for (const peer of peers) {
+						job.nodes[peer].status = doneNodeStatus;
+						this.appendMaintLog(
+							peer,
+							action === 'shutdown'
+								? `[spark-update] ${peer} shutdown dispatched`
+								: `[spark-update] ${peer} back online`
+						);
+					}
 				}
-				this.emitMaint('state', job);
-				await new Promise((r) => setTimeout(r, 1400));
-				for (const peer of ['spark-3', 'spark-2', 'spark-1']) {
-					job.nodes[peer].status = 'rebooted';
-					this.appendMaintLog(peer, `[spark-update] ${peer} back online`);
+				if (hasController) {
+					job.state = ctrlState;
+					job.nodes['spark-0'].status = activeNodeStatus;
+					this.appendMaintLog('spark-0', `[spark-update] scheduling ${action} on controller spark-0…`);
+					this.emitMaint('state', job);
+					await new Promise((r) => setTimeout(r, 1200));
+					job.nodes['spark-0'].status = doneNodeStatus;
+					this.appendMaintLog(
+						'spark-0',
+						action === 'shutdown'
+							? '[spark-update] spark-0 shutdown dispatched'
+							: '[spark-update] spark-0 back online · Uplink reconnected'
+					);
 				}
-				job.state = 'rebooting_controller';
-				job.nodes['spark-0'].status = 'rebooting';
-				this.appendMaintLog('spark-0', '[spark-update] rebooting controller spark-0…');
-				this.emitMaint('state', job);
-				await new Promise((r) => setTimeout(r, 1400));
-				job.nodes['spark-0'].status = 'rebooted';
-				this.appendMaintLog('spark-0', '[spark-update] spark-0 back online · Uplink reconnected');
 				job.state = 'succeeded';
 				job.finished_at = Date.now();
 				this.emitMaint('state', job);
+				this.pushAudit({
+					category: 'maintenance',
+					event: action === 'shutdown' ? 'maintenance_shutdown_dispatched' : 'maintenance_reboot_dispatched',
+					key: 'operator'
+				});
 			})();
 			return jsonRes({ job }, 202);
 		}

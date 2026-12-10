@@ -1442,6 +1442,164 @@ async fn maintenance_pauses_at_reboot_gate_and_reboots_only_after_confirm() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn standalone_reboot_and_shutdown_enforce_scopes_busy_guard_and_post_upgrade_shutdown() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = std::env::temp_dir().join(format!("chaldea-power-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let reboot_flag = dir.join("rebooted");
+    let shutdown_flag = dir.join("shutdown");
+    let fake_helper = dir.join("fake-spark-update");
+    std::fs::write(
+        &fake_helper,
+        format!(
+            "#!/bin/sh\n\
+             if [ \"$1\" = \"upgrade\" ]; then\n\
+               echo \"REBOOT_REQUIRED=1\"\n\
+             elif [ \"$1\" = \"reboot\" ]; then\n\
+               touch \"{}\"\n\
+               echo \"reboot scheduled\"\n\
+             elif [ \"$1\" = \"shutdown\" ]; then\n\
+               touch \"{}\"\n\
+               echo \"shutdown scheduled\"\n\
+             fi\n",
+            reboot_flag.display(),
+            shutdown_flag.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&fake_helper, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let mut keys = Keys::open(&dir).unwrap();
+    let ctrl_secret = keys
+        .create_with_options("ops", KeyScope::Control, None)
+        .unwrap();
+    let admin_secret = keys
+        .create_with_options("boss", KeyScope::Admin, None)
+        .unwrap();
+    let flare = Flare::cli(
+        PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fake-flare")),
+        Some("sparks".into()),
+        Vec::new(),
+    );
+    let local_node = crate::sys::hostname_short();
+    let mut config = Config::default();
+    config.maintenance.upgrade_cmd = vec![fake_helper.display().to_string(), "upgrade".into()];
+    config.maintenance.reboot_cmd = vec![fake_helper.display().to_string(), "reboot".into()];
+    config.maintenance.shutdown_cmd = vec![fake_helper.display().to_string(), "shutdown".into()];
+    config.maintenance.nodes = vec![local_node.clone()];
+
+    // Recorded store has an active serving model to verify busy guards.
+    let store = Arc::new(crate::metrics::tests::recorded());
+    let app = Arc::new(App::new(
+        config,
+        flare,
+        store,
+        keys,
+        None,
+        dir.join("state"),
+    ));
+    let router = router(app);
+
+    // 1. Control scope is forbidden on shutdown and reboot.
+    let (status, _) = post_json(&router, "/api/maintenance/shutdown", &ctrl_secret, "{}").await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (status, _) = post_json(&router, "/api/maintenance/reboot", &ctrl_secret, "{}").await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    // 2. Standalone reboot & shutdown refuse while a model is serving unless `force: true`.
+    let (status, _) = post_json(&router, "/api/maintenance/reboot", &admin_secret, "{}").await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    let (status, _) = post_json(&router, "/api/maintenance/shutdown", &admin_secret, "{}").await;
+    assert_eq!(status, StatusCode::CONFLICT);
+
+    // 3. Standalone reboot works directly without any prior upgrade job.
+    let (status, body) = post_json(
+        &router,
+        "/api/maintenance/reboot",
+        &admin_secret,
+        r#"{"force":true}"#,
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    assert_eq!(body["job"]["kind"], "reboot");
+    let mut job = Value::Null;
+    for _ in 0..80 {
+        let (_, b) = get_json(&router, "/api/maintenance", Some(&admin_secret)).await;
+        if b["job"]["state"] == "succeeded" {
+            job = b["job"].clone();
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert_eq!(job["state"], "succeeded", "{job}");
+    assert_eq!(job["nodes"][&local_node]["status"], "rebooted");
+    assert!(reboot_flag.exists());
+
+    // 4. Standalone shutdown works directly and marks node `shutdown`.
+    let (status, body) = post_json(
+        &router,
+        "/api/maintenance/shutdown",
+        &admin_secret,
+        r#"{"force":true}"#,
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    assert_eq!(body["job"]["kind"], "shutdown");
+    for _ in 0..80 {
+        let (_, b) = get_json(&router, "/api/maintenance", Some(&admin_secret)).await;
+        if b["job"]["state"] == "succeeded" {
+            job = b["job"].clone();
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert_eq!(job["state"], "succeeded", "{job}");
+    assert_eq!(job["nodes"][&local_node]["status"], "shutdown");
+    assert!(shutdown_flag.exists());
+
+    // 5. Post-upgrade shutdown works cleanly from `awaiting_reboot` gate too.
+    let _ = std::fs::remove_file(&shutdown_flag);
+    let (status, _) = post_json(
+        &router,
+        "/api/maintenance/update",
+        &admin_secret,
+        r#"{"force":true}"#,
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    for _ in 0..80 {
+        let (_, b) = get_json(&router, "/api/maintenance", Some(&admin_secret)).await;
+        if b["job"]["state"] == "awaiting_reboot" {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    let (status, body) = post_json(
+        &router,
+        "/api/maintenance/shutdown",
+        &admin_secret,
+        r#"{"force":true}"#,
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    for _ in 0..80 {
+        let (_, b) = get_json(&router, "/api/maintenance", Some(&admin_secret)).await;
+        if b["job"]["state"] == "succeeded" {
+            job = b["job"].clone();
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert_eq!(job["state"], "succeeded", "{job}");
+    assert_eq!(job["nodes"][&local_node]["status"], "shutdown");
+    assert!(shutdown_flag.exists());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn catalog_diffs_forks_tracks_local_revisions_downloads_and_deletes_safely() {
     use std::os::unix::fs::PermissionsExt;
 
@@ -3341,8 +3499,8 @@ fn every_registered_route_has_explicit_scope_classification() {
 
     assert_eq!(
         pairs.len(),
-        70,
-        "expected 70 protected (method, path) pairs in api::router(), got {}: {pairs:?}",
+        71,
+        "expected 71 protected (method, path) pairs in api::router(), got {}: {pairs:?}",
         pairs.len()
     );
     let (mut read_n, mut ctrl_n, mut admin_n) = (0usize, 0usize, 0usize);
@@ -3356,7 +3514,7 @@ fn every_registered_route_has_explicit_scope_classification() {
             KeyScope::Admin => admin_n += 1,
         }
     }
-    assert_eq!((read_n, ctrl_n, admin_n), (35, 19, 16));
+    assert_eq!((read_n, ctrl_n, admin_n), (35, 19, 17));
     // Unclassified routes fail closed to Admin.
     assert_eq!(
         required_scope_explicit(&Method::POST, "/api/future-unclassified"),
