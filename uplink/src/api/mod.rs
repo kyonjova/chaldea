@@ -76,6 +76,7 @@ pub struct App {
     pub gateway: GatewayState,
     pub openai: OpenAiRouterState,
     pub quiet_hours: QuietHoursManager,
+    pub ups: crate::ups::UpsManager,
     pub audit: AuditBus,
     pub self_metrics: Arc<SelfMetrics>,
     pub config_warnings: Vec<String>,
@@ -101,6 +102,7 @@ impl App {
             state_directory.clone(),
         ));
         let quiet_hours = QuietHoursManager::open(&config.quiet_hours, &state_directory);
+        let ups = crate::ups::UpsManager::new(config.ups.clone());
         Self {
             config,
             flare,
@@ -118,6 +120,7 @@ impl App {
             gateway: GatewayState::default(),
             openai: OpenAiRouterState::default(),
             quiet_hours,
+            ups,
             audit: AuditBus::default(),
             self_metrics: Arc::new(SelfMetrics::default()),
             config_warnings: Vec::new(),
@@ -354,6 +357,7 @@ fn required_scope_explicit(method: &Method, path: &str) -> Option<KeyScope> {
         | (true, _, "/api/metrics/stream")
         | (true, _, "/api/self-metrics")
         | (true, _, "/api/quiet-hours")
+        | (true, _, "/api/ups")
         // Pure dry-run preview builder (zero side effects).
         | (false, &Method::POST, "/api/groups/build-command") => Some(KeyScope::Read),
 
@@ -805,6 +809,7 @@ pub fn router(app: Arc<App>) -> Router {
             "/api/quiet-hours/run-now",
             post(schedule::run_quiet_hours_now),
         )
+        .route("/api/ups", get(schedule::get_ups))
         .route_layer(middleware::from_fn_with_state(app.clone(), authorize));
     Router::new()
         .route("/api/health", get(system::health))

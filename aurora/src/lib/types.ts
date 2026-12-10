@@ -914,5 +914,109 @@ export interface QuietHoursStatus {
 	last_error?: string | null;
 }
 
+export interface UpsReadingInfo {
+	connection_state: 'ok' | 'stale' | 'unreachable' | 'disabled' | 'starting' | string;
+	raw_status: string;
+	status_label: string;
+	on_line: boolean;
+	on_battery: boolean;
+	low_battery: boolean;
+	battery_charge: number | null;
+	battery_runtime_secs: number | null;
+	load_pct: number | null;
+	realpower_nominal_w: number | null;
+	estimated_load_w: number | null;
+	input_voltage: number | null;
+	output_voltage: number | null;
+	model: string | null;
+	error: string | null;
+}
+
+export interface UplinkUpsStatus {
+	enabled: boolean;
+	host: string;
+	port: number;
+	ups_name: string;
+	connection_state: string;
+	status_label: string;
+	raw_status?: string | null;
+	on_line?: boolean | null;
+	on_battery?: boolean | null;
+	low_battery?: boolean | null;
+	battery_charge?: number | null;
+	battery_runtime_secs?: number | null;
+	load_pct?: number | null;
+	realpower_nominal_w?: number | null;
+	estimated_load_w?: number | null;
+	input_voltage?: number | null;
+	output_voltage?: number | null;
+	model?: string | null;
+	on_battery_since?: number | null;
+	on_battery_seconds?: number | null;
+	shutdown_in_seconds?: number | null;
+	restore_in_seconds?: number | null;
+	unloaded_for_outage: boolean;
+	shutdown_triggered: boolean;
+	unloaded_groups: string[];
+	unloaded_services: string[];
+	last_poll_at?: number | null;
+	last_event?: string | null;
+	last_error?: string | null;
+	policy?: {
+		poll_interval_seconds: number;
+		debounce_seconds: number;
+		unload_on_battery: boolean;
+		shutdown_after_seconds: number;
+		low_battery_pct: number;
+		on_restore: 'stay_idle' | 'resume_last' | string;
+		restore_settle_seconds: number;
+	};
+}
+
+export interface AuroraPowerTargetInfo {
+	id: string;
+	name: string;
+	scope: 'fleet' | 'node';
+	node?: string;
+	driver: 'nut' | 'webhook';
+	can_wake: boolean;
+	host?: string;
+	port?: number;
+	ups_name?: string;
+	wake_cmd?: string;
+	ups: UpsReadingInfo | null;
+}
+
+export interface AuroraPowerJob {
+	id: number;
+	kind: 'wake' | 'graceful_cycle';
+	target_id: string;
+	phase:
+		| 'unloading'
+		| 'shutting_down'
+		| 'waiting_offline'
+		| 'settling'
+		| 'cycling_ups'
+		| 'waiting_for_uplink'
+		| 'succeeded'
+		| 'failed';
+	started_at: number;
+	finished_at: number | null;
+	error: string | null;
+	log: string[];
+}
+
+export interface AuroraPowerStatus {
+	configured: boolean;
+	uplink_online: boolean;
+	active_groups: string[];
+	active_services: string[];
+	settle_seconds: number;
+	boot_timeout_seconds: number;
+	targets: AuroraPowerTargetInfo[];
+	job: AuroraPowerJob | null;
+}
+
+
 
 

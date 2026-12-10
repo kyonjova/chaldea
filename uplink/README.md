@@ -106,6 +106,7 @@ cache.
   on_low_memory = true
   low_memory_gib = 6
   on_quiet_hours = true
+  on_ups = true
 
   [astrolabe]                             # optional astrolabe smoke/benchmark runner
   program = "/home/operator/.local/bin/astrolabe"
@@ -182,6 +183,19 @@ cache.
   # resume_groups = []                    # saved group name(s) when resume_mode = "saved_groups"
   # resume_services = false               # also restart services stopped at unload time
 
+  # [ups]                                 # optional read-only NUT upsd monitor (no credentials needed in uplink.toml)
+  # enabled = false
+  # host = "192.0.2.50"                   # NUT netserver IP (e.g. Raspberry Pi)
+  # port = 3493
+  # ups_name = "cyberpower"
+  # poll_interval_seconds = 5
+  # debounce_seconds = 10                 # ignore brief power flickers & ERR DATA-STALE blips
+  # unload_on_battery = true              # immediately unload models & controllable services on OB
+  # shutdown_after_seconds = 300          # 5 min on battery -> shutdown peers then controller (0 = disable)
+  # low_battery_pct = 20                  # early shutdown if battery drops to <= 20% (or LB flag)
+  # on_restore = "stay_idle"              # "stay_idle" (default) | "resume_last"
+  # restore_settle_seconds = 60           # stable OL wait before resume_last restarts unloaded groups
+
   # [retention]                           # optional disk caps for audit, benchmarks, and --detach logs
   # audit_max_bytes = 5242880             # 5 MiB per file (rotates to .1..N)
   # audit_keep_files = 3
@@ -246,6 +260,7 @@ milliseconds, sizes are bytes.
 | `GET /api/maintenance/stream` | Server-sent `state` and per-node `line` events for live multi-pane update logs |
 | `GET /api/quiet-hours`, `POST /api/quiet-hours` | Read (`read`) or update (`admin`) the Scheduled Quiet Hours off-hours unload & optional auto-resume schedule (`state_dir/quiet-hours.json`; runtime unload only, never deletes disk weights/cores) |
 | `POST /api/quiet-hours/snooze`, `POST /api/quiet-hours/run-now` | Skip/clear the next quiet window or trigger an immediate runtime unload pass (`control` scope) |
+| `GET /api/ups` | Live read-only NUT UPS status, battery/load telemetry, and automatic on-battery unload/shutdown countdown (`read` scope) |
 | `GET /api/catalog/recipes?refresh=1` | Statically parsed Ignition recipes from `main` + configured forks (`main`/`fork_new`/`fork_override` badges), local `/mnt/models` revision/`CONFIG_SHA256` status, disk free space, and formatted `hf download` commands |
 | `GET /api/catalog/cores?refresh=1` | Published `*-FLARE` core repos from configured HF orgs/repos (`local-inference-lab`, `JMNI-Labs`, etc.) with hardware branch detection (`gb10`, `gb202`, `gb300`, `-tpN`), `cached_on_nodes` badges, and automatic cluster compatibility matching |
 | `GET /api/catalog/cores/inspect?url=...` | Dynamically inspects any pasted Hugging Face FLARE core URL or `owner/repo[@rev]` and returns a pre-download confirmation report: supported hardware branches, `cached_on_nodes`, sizes, disk free-space check (`cores_dir`), Engram files, README-extracted recommended `gb10` run flags, suggested free cluster nodes (`tp_size`), and `flare download` / `hf download` commands |

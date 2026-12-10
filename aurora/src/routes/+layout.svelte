@@ -15,7 +15,8 @@
 		Smartphone,
 		Terminal,
 		Wrench,
-		X
+		X,
+		Zap
 	} from '@lucide/svelte';
 	import { cluster } from '$lib/stores/cluster.svelte';
 	import { fmtTps } from '$lib/format';
@@ -221,10 +222,22 @@
 							</span>
 						{:else}
 							<span style="color: var(--c-muted)">
-								{cluster.connected ? 'Idle' : 'Reconnecting…'}
+								{cluster.connected ? 'Idle' : 'Offline · Reconnecting…'}
 							</span>
 						{/if}
 					</div>
+
+					{#if !cluster.connected}
+						<a
+							href="/system"
+							class="cockpit-pill inline-flex items-center gap-1 px-2.5 py-1 text-xs font-semibold transition hover:brightness-110"
+							style="border-color: var(--c-ok); color: var(--c-ok)"
+							title="Open System → UPS Wake Fleet controls"
+						>
+							<Zap class="h-3 w-3" />
+							<span class="hidden sm:inline">Wake Fleet</span>
+						</a>
+					{/if}
 
 					{#if cluster.operation?.state === 'running'}
 						<button

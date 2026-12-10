@@ -17,6 +17,11 @@ pub(super) async fn get_quiet_hours(State(app): State<Arc<App>>) -> Json {
     Json(app.quiet_hours.snapshot())
 }
 
+/// Inspect live read-only NUT UPS telemetry and battery-protection countdown state (`GET /api/ups`).
+pub(super) async fn get_ups(State(app): State<Arc<App>>) -> Json {
+    Json(app.ups.snapshot())
+}
+
 /// Update and persist Quiet Hours schedule settings (live, no Uplink restart required).
 pub(super) async fn update_quiet_hours(
     State(app): State<Arc<App>>,

@@ -289,6 +289,8 @@ pub struct Config {
     /// Optional default schedule for Quiet Hours / off-hours unload (`[quiet_hours]`).
     /// Runtime edits via `/api/quiet-hours` persist to `state_dir/quiet-hours.json`.
     pub quiet_hours: crate::quiet_hours::QuietHoursConfig,
+    /// Optional read-only NUT UPS monitor & two-stage battery protection (`[ups]`).
+    pub ups: crate::ups::UpsConfig,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
@@ -574,6 +576,8 @@ pub struct NotifyConfig {
     pub low_memory_gib: u64,
     /// Send a low-priority alert when Quiet Hours unloads or auto-resumes workloads.
     pub on_quiet_hours: bool,
+    /// Send ntfy alerts when UPS enters battery mode, restores mains, or triggers auto-shutdown.
+    pub on_ups: bool,
 }
 
 impl std::fmt::Debug for NotifyConfig {
@@ -594,6 +598,7 @@ impl std::fmt::Debug for NotifyConfig {
             .field("on_low_memory", &self.on_low_memory)
             .field("low_memory_gib", &self.low_memory_gib)
             .field("on_quiet_hours", &self.on_quiet_hours)
+            .field("on_ups", &self.on_ups)
             .finish()
     }
 }
@@ -613,6 +618,7 @@ impl Default for NotifyConfig {
             on_low_memory: true,
             low_memory_gib: 6,
             on_quiet_hours: true,
+            on_ups: true,
         }
     }
 }
@@ -869,6 +875,7 @@ impl Default for Config {
             gateway_hooks: Vec::new(),
             openai: OpenAiRouterConfig::default(),
             quiet_hours: crate::quiet_hours::QuietHoursConfig::default(),
+            ups: crate::ups::UpsConfig::default(),
         }
     }
 }

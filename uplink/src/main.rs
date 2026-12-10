@@ -33,6 +33,7 @@ mod sys;
 mod tls;
 mod tools;
 mod tui;
+mod ups;
 
 use std::fs;
 use std::io::Write;
@@ -1236,6 +1237,12 @@ async fn serve(directory: PathBuf, state_dir: PathBuf, uplink: Uplink) -> Result
             self_metrics.clone(),
             move || quiet_hours::supervise(app_q.clone()),
         ));
+    }
+    if app.config.ups.enabled {
+        let app_u = app.clone();
+        supervised_tasks.push(spawn_supervised("ups", self_metrics.clone(), move || {
+            ups::supervise(app_u.clone())
+        }));
     }
     for warn in gateway::validate_hooks(&app.config.gateway_hooks) {
         tracing::warn!(warning = %warn, "gateway hook validation warning");

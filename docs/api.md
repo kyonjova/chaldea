@@ -185,6 +185,7 @@ Runtime unload only: gracefully drains and stops running Flare groups and option
 | `/api/quiet-hours` | `POST` | `admin` | Validates (`deny_unknown_fields`) and persists Quiet Hours config (`enabled`, `days`, 24-hour `start_time`/`end_time`, `stop_services`, `purge_caches`, `drain_timeout_seconds`, `force_after_drain`, `resume_mode`: `"none" \| "last_running" \| "saved_groups"`, `resume_groups`, `resume_services`) to `state_dir/quiet-hours.json` and records a `schedule` audit entry. |
 | `/api/quiet-hours/snooze` | `POST` | `control` | Body `{"action": "skip_next" \| "clear"}` (default `"skip_next"`): skips the active or next scheduled quiet window once without disabling the schedule, or clears an active snooze. |
 | `/api/quiet-hours/run-now` | `POST` | `control` | Triggers an immediate runtime unload pass (`202 Accepted`; `409 Conflict` if a quiet-hours run or cluster job is already active). |
+| `/api/ups` | `GET` | `read` | Live read-only NUT UPS telemetry (`status_label`, `on_line`/`on_battery`/`low_battery`, `battery_charge`, `battery_runtime_secs`, `load_pct`, `estimated_load_w`, `DATA-STALE` handling) and two-stage battery-protection countdown state (`unload_on_battery` → `shutdown_after_seconds` → configurable `on_restore`: `"stay_idle" \| "resume_last"`). |
 
 ---
 
@@ -192,7 +193,7 @@ Runtime unload only: gracefully drains and stops running Flare groups and option
 
 | Route | Method | Description |
 |---|---|---|
-| `/api/audit?limit=100&category=...&event=...&count_total=1` | `GET` | Recent operator actions from `audit.jsonl`, newest first (up to 500). Filterable by `category` (`auth`, `control`, `schedule`, `gateway`, `maintenance`, `downloads`, `benchmarks`, `cores`, `services`, `notify`) and `event` substring. Stops scanning rotated archives once `limit` is reached (`"truncated": true`, `"total": null`); pass `count_total=1` for an exact full-archive `total`. |
+| `/api/audit?limit=100&category=...&event=...&count_total=1` | `GET` | Recent operator actions from `audit.jsonl`, newest first (up to 500). Filterable by `category` (`auth`, `control`, `schedule`, `ups`, `gateway`, `maintenance`, `downloads`, `benchmarks`, `cores`, `services`, `notify`) and `event` substring. Stops scanning rotated archives once `limit` is reached (`"truncated": true`, `"total": null`); pass `count_total=1` for an exact full-archive `total`. |
 | `/api/audit/stream?category=...&event=...` | `GET` | **SSE (`entry`).** Streams operator actions in real time as they happen. |
 
 ---

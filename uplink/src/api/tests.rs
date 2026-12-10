@@ -3503,8 +3503,8 @@ fn every_registered_route_has_explicit_scope_classification() {
 
     assert_eq!(
         pairs.len(),
-        71,
-        "expected 71 protected (method, path) pairs in api::router(), got {}: {pairs:?}",
+        72,
+        "expected 72 protected (method, path) pairs in api::router(), got {}: {pairs:?}",
         pairs.len()
     );
     let (mut read_n, mut ctrl_n, mut admin_n) = (0usize, 0usize, 0usize);
@@ -3518,7 +3518,7 @@ fn every_registered_route_has_explicit_scope_classification() {
             KeyScope::Admin => admin_n += 1,
         }
     }
-    assert_eq!((read_n, ctrl_n, admin_n), (35, 19, 17));
+    assert_eq!((read_n, ctrl_n, admin_n), (36, 19, 17));
     // Unclassified routes fail closed to Admin.
     assert_eq!(
         required_scope_explicit(&Method::POST, "/api/future-unclassified"),
@@ -3951,6 +3951,147 @@ async fn quiet_hours_routes_enforce_scopes_persist_snooze_and_unload_running_gro
         .find(|g| g["name"] == "glm53f")
         .unwrap();
     assert_eq!(glm_resumed["state"], "running", "{groups_resumed}");
+
+    metrics_task.abort();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn ups_route_and_outage_actions_unload_resume_and_shutdown_cleanly() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = std::env::temp_dir().join(format!("chaldea-ups-api-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let shutdown_flag = dir.join("ups-shutdown");
+    let fake_helper = dir.join("fake-spark-update");
+    std::fs::write(
+        &fake_helper,
+        format!(
+            "#!/bin/sh\nif [ \"$1\" = \"shutdown\" ]; then touch \"{}\"; echo \"shutdown scheduled\"; fi\n",
+            shutdown_flag.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&fake_helper, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let mut keys = Keys::open(&dir).unwrap();
+    let read_secret = keys
+        .create_with_options("viewer", KeyScope::Read, None)
+        .unwrap();
+    let ctrl_secret = keys
+        .create_with_options("ops", KeyScope::Control, None)
+        .unwrap();
+
+    let flare = Flare::cli(
+        PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fake-flare")),
+        Some("sparks".into()),
+        vec![
+            (
+                "FAKE_FLARE_STATE".to_owned(),
+                dir.join("cluster").display().to_string(),
+            ),
+            ("FAKE_FLARE_PERIOD".to_owned(), "0.1".to_owned()),
+            ("FAKE_FLARE_LOAD".to_owned(), "0.2".to_owned()),
+        ],
+    );
+    let store = Arc::new(Store::new());
+    let metrics_task = tokio::spawn(crate::metrics::supervise(flare.clone(), store.clone()));
+    let local_node = crate::sys::hostname_short();
+    let mut cfg = Config {
+        start_timeout_seconds: 20,
+        ..Config::default()
+    };
+    cfg.ups.enabled = true;
+    cfg.ups.ups_name = "cyberpower".into();
+    cfg.maintenance.shutdown_cmd = vec![fake_helper.display().to_string(), "shutdown".into()];
+    cfg.maintenance.nodes = vec![local_node.clone()];
+
+    let app = Arc::new(App::new(
+        cfg,
+        flare,
+        store,
+        keys,
+        Some("0.22.0".into()),
+        dir.join("state"),
+    ));
+    let router = router(app.clone());
+
+    // 1. GET /api/ups succeeds at read scope and reports policy.
+    let (status, ups_snap) = get_json(&router, "/api/ups", Some(&read_secret)).await;
+    assert_eq!(status, StatusCode::OK, "{ups_snap}");
+    assert_eq!(ups_snap["enabled"], true);
+    assert_eq!(ups_snap["ups_name"], "cyberpower");
+    assert_eq!(ups_snap["policy"]["on_restore"], "stay_idle");
+
+    // 2. Start `glm53f`, then simulate UPS UnloadAndNotify -> stops `glm53f` (disk untouched!).
+    let (status, _) = post_json(&router, "/api/groups/glm53f/start", &ctrl_secret, "").await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    assert_eq!(finished(&router, &ctrl_secret).await["state"], "succeeded");
+
+    crate::ups::execute_ups_action(
+        &app,
+        crate::ups::UpsAction::UnloadAndNotify {
+            battery_charge: Some(90),
+            runtime_secs: Some(900),
+            load_pct: Some(45),
+        },
+    )
+    .await;
+    let (_, after_unload) = get_json(&router, "/api/ups", Some(&read_secret)).await;
+    assert_eq!(
+        after_unload["unloaded_groups"],
+        serde_json::json!(["glm53f"]),
+        "{after_unload}"
+    );
+    let (_, groups_stopped) = get_json(&router, "/api/groups", Some(&read_secret)).await;
+    let glm = groups_stopped["groups"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|g| g["name"] == "glm53f")
+        .unwrap();
+    assert_eq!(glm["state"], "stopped");
+
+    // 3. Simulate UPS ResumeUnloaded -> restarts `glm53f` cleanly.
+    crate::ups::execute_ups_action(
+        &app,
+        crate::ups::UpsAction::ResumeUnloaded {
+            groups: vec!["glm53f".to_owned()],
+            services: vec![],
+        },
+    )
+    .await;
+    let (_, groups_resumed) = get_json(&router, "/api/groups", Some(&read_secret)).await;
+    let glm_resumed = groups_resumed["groups"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|g| g["name"] == "glm53f")
+        .unwrap();
+    assert_eq!(glm_resumed["state"], "running");
+
+    // 4. Simulate UPS ShutdownAndNotify -> dispatches fleet shutdown helper.
+    crate::ups::execute_ups_action(
+        &app,
+        crate::ups::UpsAction::ShutdownAndNotify {
+            reason: "on battery for 300s".to_owned(),
+            battery_charge: Some(40),
+            runtime_secs: Some(300),
+        },
+    )
+    .await;
+    for _ in 0..80 {
+        if shutdown_flag.exists() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(
+        shutdown_flag.exists(),
+        "UPS ShutdownAndNotify must invoke shutdown_cmd"
+    );
 
     metrics_task.abort();
     let _ = std::fs::remove_dir_all(&dir);

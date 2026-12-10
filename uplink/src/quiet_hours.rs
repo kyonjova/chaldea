@@ -1281,6 +1281,146 @@ impl Drop for ResetBoolOnDrop {
     }
 }
 
+/// Immediately unload all running Flare groups & controllable auxiliary services during a UPS
+/// power outage (runtime stop ONLY — never deletes weights, FLARE cores, or saved groups).
+/// Uses a short 10s drain with `force: true` so battery draw drops rapidly even if a request
+/// was mid-flight. Returns `(stopped_saved_groups, stopped_services)`.
+pub(crate) async fn unload_for_ups(app: &Arc<App>) -> (Vec<String>, Vec<String>) {
+    let _guard = app.quiet_hours.run_lock.clone().lock_owned().await;
+    app.quiet_hours.running_now.store(true, Ordering::Relaxed);
+    let _reset = ResetBoolOnDrop(app.quiet_hours.running_now.clone());
+
+    let (running_saved_groups, running_services, any_active) =
+        match snapshot_running_workloads(app, true).await {
+            Ok(v) => v,
+            Err(err) => {
+                tracing::warn!(error = %err, "UPS outage unload probe failed");
+                return (Vec::new(), Vec::new());
+            }
+        };
+    if !any_active {
+        return (Vec::new(), Vec::new());
+    }
+
+    let mut stopped_services = Vec::new();
+    for svc_id in &running_services {
+        let res = if svc_id == "comfy" && app.config.comfy.is_some() {
+            control::comfy_stop(app, "ups-monitor", true).await
+        } else {
+            control::service_stop(app, svc_id, "ups-monitor", true).await
+        };
+        if let Ok(op) = res
+            && let Some(done) = wait_for_operation(app, op.id).await
+            && done.state == OperationState::Succeeded
+        {
+            stopped_services.push(svc_id.clone());
+        }
+    }
+
+    let saved_set: BTreeSet<&str> = running_saved_groups.iter().map(String::as_str).collect();
+    let ls = app.ls().await.ok();
+    let mut to_stop: Vec<String> = ls
+        .map(|l| {
+            l.nodes
+                .iter()
+                .flat_map(|n| &n.groups)
+                .filter(|g| g.running)
+                .map(|g| g.name.clone())
+                .collect()
+        })
+        .unwrap_or_else(|| running_saved_groups.clone());
+    to_stop.sort();
+    to_stop.dedup();
+
+    let opts = StopDrain {
+        force: true,
+        drain: true,
+        drain_timeout_seconds: Some(10),
+    };
+    let mut stopped_saved = Vec::new();
+    for g in to_stop {
+        if let Ok(op) = control::stop(app, &g, "ups-monitor", opts).await
+            && let Some(done) = wait_for_operation(app, op.id).await
+            && done.state == OperationState::Succeeded
+            && saved_set.contains(g.as_str())
+        {
+            stopped_saved.push(g);
+        }
+    }
+    (stopped_saved, stopped_services)
+}
+
+/// Optionally resume saved group(s) & auxiliary service(s) after utility mains power has
+/// stabilized (`[ups].on_restore = "resume_last"`), skipping any group whose nodes are occupied.
+pub(crate) async fn resume_for_ups(
+    app: &Arc<App>,
+    groups: &[String],
+    services: &[String],
+) -> String {
+    let _guard = app.quiet_hours.run_lock.clone().lock_owned().await;
+    app.quiet_hours.running_now.store(true, Ordering::Relaxed);
+    let _reset = ResetBoolOnDrop(app.quiet_hours.running_now.clone());
+
+    let mut started_groups = Vec::new();
+    let mut skipped_groups = Vec::new();
+    let mut started_services = Vec::new();
+    let mut errors = Vec::new();
+
+    for group in groups {
+        app.invalidate().await;
+        match control::start(app, group, "ups-monitor").await {
+            Ok(op) => {
+                if let Some(done) = wait_for_operation(app, op.id).await {
+                    if done.state == OperationState::Succeeded {
+                        started_groups.push(group.clone());
+                    } else {
+                        errors.push(format!(
+                            "start {group}: {}",
+                            done.error.unwrap_or_else(|| done.state.to_string())
+                        ));
+                    }
+                }
+            }
+            Err(control::Refusal::Held { .. } | control::Refusal::State(_)) => {
+                skipped_groups.push(group.clone());
+            }
+            Err(err) => errors.push(format!("start {group}: {err:?}")),
+        }
+    }
+
+    for svc_id in services {
+        let res = if svc_id == "comfy" && app.config.comfy.is_some() {
+            control::comfy_start(app, "ups-monitor").await
+        } else {
+            control::service_start(app, svc_id, "ups-monitor").await
+        };
+        if let Ok(op) = res
+            && let Some(done) = wait_for_operation(app, op.id).await
+            && done.state == OperationState::Succeeded
+        {
+            started_services.push(svc_id.clone());
+        }
+    }
+
+    if errors.is_empty() {
+        format!(
+            "resumed {} group(s), {} service(s){}",
+            started_groups.len(),
+            started_services.len(),
+            if skipped_groups.is_empty() {
+                String::new()
+            } else {
+                format!(" (skipped occupied: {})", skipped_groups.join(", "))
+            }
+        )
+    } else {
+        format!(
+            "UPS restore resume finished with errors: {}",
+            errors.join("; ")
+        )
+    }
+}
+
 /// Trigger an immediate quiet-hours unload on demand (`POST /api/quiet-hours/run-now`).
 pub fn trigger_unload_now(
     app: Arc<App>,

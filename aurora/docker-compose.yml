@@ -26,6 +26,16 @@ services:
       # Set AURORA_DISABLE_AUTH=true only if Aurora is strictly gated by external SSO/Tailscale.
       AURORA_DATA_DIR: "/data"
       AURORA_DISABLE_AUTH: "${AURORA_DISABLE_AUTH:-false}"
+      # Optional: Aurora server-side NUT UPS connection for offline status, Wake Fleet, and Graceful Power-Cycle
+      AURORA_NUT_HOST: "${AURORA_NUT_HOST:-}"
+      AURORA_NUT_PORT: "${AURORA_NUT_PORT:-3493}"
+      AURORA_NUT_UPS: "${AURORA_NUT_UPS:-cyberpower}"
+      AURORA_NUT_USER: "${AURORA_NUT_USER:-}"
+      AURORA_NUT_PASSWORD: "${AURORA_NUT_PASSWORD:-}"
+      AURORA_NUT_WAKE_CMD: "${AURORA_NUT_WAKE_CMD:-shutdown.return}"
+      AURORA_NUT_CYCLE_DELAY_SECONDS: "${AURORA_NUT_CYCLE_DELAY_SECONDS:-12}"
+      AURORA_POWER_SETTLE_SECONDS: "${AURORA_POWER_SETTLE_SECONDS:-30}"
+      AURORA_POWER_BOOT_TIMEOUT_SECONDS: "${AURORA_POWER_BOOT_TIMEOUT_SECONDS:-300}"
     volumes:
       - aurora_data:/data
       # Copy ~/.config/chaldea/tls/ca.pem from the Orbit controller host to ./certs/ca.pem

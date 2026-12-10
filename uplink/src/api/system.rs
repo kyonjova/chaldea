@@ -338,6 +338,7 @@ pub(super) async fn get_config(State(app): State<Arc<App>>) -> Json {
             "on_low_memory": cfg.notify.on_low_memory,
             "low_memory_gib": cfg.notify.low_memory_gib,
             "on_quiet_hours": cfg.notify.on_quiet_hours,
+            "on_ups": cfg.notify.on_ups,
         },
         "astrolabe": {
             "program": cfg.astrolabe.program,
@@ -358,6 +359,7 @@ pub(super) async fn get_config(State(app): State<Arc<App>>) -> Json {
             "timeout_seconds": cfg.maintenance.timeout_seconds,
             "upgrade_cmd": cfg.maintenance.upgrade_cmd,
             "reboot_cmd": cfg.maintenance.reboot_cmd,
+            "shutdown_cmd": cfg.maintenance.shutdown_cmd,
         },
         "catalog": {
             "models_dir": cfg.catalog.models_dir,
@@ -403,6 +405,19 @@ pub(super) async fn get_config(State(app): State<Arc<App>>) -> Json {
             "include_http_services": cfg.openai.include_http_services,
             "max_body_bytes": cfg.openai.max_body_bytes,
             "connect_timeout_seconds": cfg.openai.connect_timeout_seconds,
+        },
+        "ups": {
+            "enabled": cfg.ups.enabled,
+            "host": cfg.ups.host,
+            "port": cfg.ups.port,
+            "ups_name": cfg.ups.ups_name,
+            "poll_interval_seconds": cfg.ups.poll_interval_seconds,
+            "debounce_seconds": cfg.ups.debounce_seconds,
+            "unload_on_battery": cfg.ups.unload_on_battery,
+            "shutdown_after_seconds": cfg.ups.shutdown_after_seconds,
+            "low_battery_pct": cfg.ups.low_battery_pct,
+            "on_restore": cfg.ups.on_restore.as_str(),
+            "restore_settle_seconds": cfg.ups.restore_settle_seconds,
         },
         "gateway_hooks": cfg
             .gateway_hooks

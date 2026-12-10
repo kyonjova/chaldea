@@ -1171,6 +1171,7 @@ pub enum UnsetFeature {
     Notify,
     OpenAi,
     QuietHours,
+    Ups,
     Retention,
 }
 
@@ -1182,6 +1183,7 @@ impl UnsetFeature {
             Self::Notify => "[notify]",
             Self::OpenAi => "[openai]",
             Self::QuietHours => "[quiet_hours]",
+            Self::Ups => "[ups]",
             Self::Retention => "[retention]",
         }
     }
@@ -1190,9 +1192,10 @@ impl UnsetFeature {
         match self {
             Self::Topology => "multi-Spark CX-7 fabric topology & placement rules",
             Self::Tls => "native HTTPS TLS certificate for Uplink",
-            Self::Notify => "ntfy push notifications (crashes, OOM, Quiet Hours, maintenance)",
+            Self::Notify => "ntfy push notifications (crashes, OOM, Quiet Hours, UPS, maintenance)",
             Self::OpenAi => "unified OpenAI pass-through router (:7979)",
             Self::QuietHours => "scheduled off-hours runtime unload & optional auto-resume",
+            Self::Ups => "read-only NUT UPS monitor (unload on battery + auto-shutdown)",
             Self::Retention => "audit log, benchmark, and detach log disk caps",
         }
     }
@@ -1229,6 +1232,7 @@ pub fn inspect_config_upgrade(table: &toml::Table) -> ConfigUpgradeReport {
         ("notify", "[notify]"),
         ("openai", "[openai]"),
         ("quiet_hours", "[quiet_hours]"),
+        ("ups", "[ups]"),
         ("retention", "[retention]"),
         ("catalog", "[catalog]"),
         ("comfy", "[comfy]"),
@@ -1250,6 +1254,7 @@ pub fn inspect_config_upgrade(table: &toml::Table) -> ConfigUpgradeReport {
         ("notify", UnsetFeature::Notify),
         ("openai", UnsetFeature::OpenAi),
         ("quiet_hours", UnsetFeature::QuietHours),
+        ("ups", UnsetFeature::Ups),
         ("retention", UnsetFeature::Retention),
     ] {
         if !table.contains_key(key) {
@@ -1653,6 +1658,47 @@ fn run_init_upgrade(
                         qh_cfg.start_time,
                         qh_cfg.end_time,
                         qh_cfg.resume_mode.as_str()
+                    ));
+                }
+            }
+            UnsetFeature::Ups => {
+                if interactive
+                    && prompt_yes_no(
+                        &format!("Configure {} ({})?", feat.section_name(), feat.summary()),
+                        false,
+                    )?
+                {
+                    let host = prompt_line("  NUT upsd host/IP (e.g. 192.0.2.50)", "127.0.0.1")?;
+                    let port: u16 = prompt_line("  NUT upsd port", "3493")?
+                        .trim()
+                        .parse()
+                        .unwrap_or(3493);
+                    let ups_name = prompt_line("  NUT UPS name (from ups.conf)", "cyberpower")?;
+                    let shutdown_after: u64 = prompt_line(
+                        "  Seconds on battery before auto-shutdown (0 = unload only)",
+                        "300",
+                    )?
+                    .trim()
+                    .parse()
+                    .unwrap_or(300);
+                    let ups_cfg = crate::ups::UpsConfig {
+                        enabled: true,
+                        host: host.trim().to_owned(),
+                        port,
+                        ups_name: ups_name.trim().to_owned(),
+                        shutdown_after_seconds: shutdown_after,
+                        ..crate::ups::UpsConfig::default()
+                    };
+                    if !crate::ups::UpsConfig::is_valid_ups_name(&ups_cfg.ups_name) {
+                        return Err(format!("invalid NUT ups_name '{}'", ups_cfg.ups_name).into());
+                    }
+                    let ups_val = toml::Value::try_from(&ups_cfg)
+                        .map_err(|e| format!("cannot serialize [ups]: {e}"))?;
+                    table.insert("ups".into(), ups_val);
+                    changed = true;
+                    added.push(format!(
+                        "[ups] ({}@{}:{})",
+                        ups_cfg.ups_name, ups_cfg.host, ups_cfg.port
                     ));
                 }
             }
@@ -3839,6 +3885,8 @@ ntfy_url = "https://ntfy.sh/test"
 enabled = false
 [quiet_hours]
 enabled = false
+[ups]
+enabled = false
 [retention]
 audit_keep_files = 3
 "#;
@@ -3871,6 +3919,8 @@ ntfy_url = "https://ntfy.sh/test"
 [openai]
 enabled = false
 [quiet_hours]
+enabled = false
+[ups]
 enabled = false
 [retention]
 audit_keep_files = 3

@@ -1494,6 +1494,49 @@ class MockCluster {
 			});
 		}
 
+		if (subpath === 'ups' && method === 'GET') {
+			return jsonRes({
+				enabled: true,
+				host: '192.0.2.50',
+				port: 3493,
+				ups_name: 'cyberpower',
+				connection_state: 'ok',
+				status_label: 'On Mains (OL)',
+				raw_status: 'OL',
+				on_line: true,
+				on_battery: false,
+				low_battery: false,
+				battery_charge: 100,
+				battery_runtime_secs: 11425,
+				load_pct: this.running.size > 0 ? 42 : 7,
+				realpower_nominal_w: 1000,
+				estimated_load_w: this.running.size > 0 ? 420 : 70,
+				input_voltage: 122.0,
+				output_voltage: 122.0,
+				model: 'CP1500PFCLCDa',
+				on_battery_since: null,
+				on_battery_seconds: null,
+				shutdown_in_seconds: null,
+				restore_in_seconds: null,
+				unloaded_for_outage: false,
+				shutdown_triggered: false,
+				unloaded_groups: [],
+				unloaded_services: [],
+				last_poll_at: Date.now(),
+				last_event: null,
+				last_error: null,
+				policy: {
+					poll_interval_seconds: 5,
+					debounce_seconds: 10,
+					unload_on_battery: true,
+					shutdown_after_seconds: 300,
+					low_battery_pct: 20,
+					on_restore: 'stay_idle',
+					restore_settle_seconds: 60
+				}
+			});
+		}
+
 		if (subpath === 'quiet-hours' && method === 'GET') {
 			return jsonRes(this.buildQuietHoursStatus());
 		}
