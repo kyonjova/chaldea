@@ -2409,6 +2409,7 @@ class MockCluster {
 			let job: MaintenanceJob;
 			if (this.currentMaint?.state === 'awaiting_reboot') {
 				job = this.currentMaint;
+				job.kind = action;
 				job.state = peers.length > 0 ? peersState : ctrlState;
 				this.pushAudit({
 					category: 'maintenance',

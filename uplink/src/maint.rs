@@ -775,6 +775,7 @@ async fn dispatch_power(
             }
 
             let (peers, controller) = plan_node_order(&selected, &local_short);
+            job.kind = action.job_kind();
             job.requested_by = key.to_owned();
             job.state = if !peers.is_empty() {
                 action.peers_state()

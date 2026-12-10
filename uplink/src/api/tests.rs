@@ -1415,6 +1415,7 @@ async fn maintenance_pauses_at_reboot_gate_and_reboots_only_after_confirm() {
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
     assert_eq!(job["state"], "succeeded", "{job}");
+    assert_eq!(job["kind"], "reboot", "{job}");
     assert_eq!(job["nodes"][&local_node]["status"], "rebooted");
     assert!(reboot_flag.exists());
 
@@ -1534,6 +1535,7 @@ async fn standalone_reboot_and_shutdown_enforce_scopes_busy_guard_and_post_upgra
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
     assert_eq!(job["state"], "succeeded", "{job}");
+    assert_eq!(job["kind"], "reboot", "{job}");
     assert_eq!(job["nodes"][&local_node]["status"], "rebooted");
     assert!(reboot_flag.exists());
 
@@ -1584,6 +1586,7 @@ async fn standalone_reboot_and_shutdown_enforce_scopes_busy_guard_and_post_upgra
     )
     .await;
     assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    assert_eq!(body["job"]["kind"], "shutdown", "{body}");
     for _ in 0..80 {
         let (_, b) = get_json(&router, "/api/maintenance", Some(&admin_secret)).await;
         if b["job"]["state"] == "succeeded" {
@@ -1593,6 +1596,7 @@ async fn standalone_reboot_and_shutdown_enforce_scopes_busy_guard_and_post_upgra
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
     assert_eq!(job["state"], "succeeded", "{job}");
+    assert_eq!(job["kind"], "shutdown", "{job}");
     assert_eq!(job["nodes"][&local_node]["status"], "shutdown");
     assert!(shutdown_flag.exists());
 
