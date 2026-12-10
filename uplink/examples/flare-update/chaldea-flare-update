@@ -126,20 +126,27 @@ RECIPES_BRANCH="main"
 RECIPES_SHA=""
 CLEAN_DIRTY="0"
 
+require_arg() {
+  if [ "$#" -lt 2 ]; then
+    echo "[flare-update] error: missing value for $1" >&2
+    exit 2
+  fi
+}
+
 while [ "$#" -gt 0 ]; do
   case "$1" in
-    --core-dir) CORE_DIR="${2:-}"; shift 2 ;;
-    --core-url) CORE_URL="${2:-}"; shift 2 ;;
-    --core-branch) CORE_BRANCH="${2:-}"; shift 2 ;;
-    --core-sha) CORE_SHA="${2:-}"; shift 2 ;;
-    --build-selene) BUILD_SELENE="${2:-0}"; shift 2 ;;
-    --install-agent) INSTALL_AGENT="${2:-0}"; shift 2 ;;
-    --update-recipes) UPDATE_RECIPES="${2:-0}"; shift 2 ;;
-    --recipes-dir) RECIPES_DIR="${2:-}"; shift 2 ;;
-    --recipes-url) RECIPES_URL="${2:-}"; shift 2 ;;
-    --recipes-branch) RECIPES_BRANCH="${2:-}"; shift 2 ;;
-    --recipes-sha) RECIPES_SHA="${2:-}"; shift 2 ;;
-    --clean-dirty) CLEAN_DIRTY="${2:-0}"; shift 2 ;;
+    --core-dir) require_arg "$@"; CORE_DIR="$2"; shift 2 ;;
+    --core-url) require_arg "$@"; CORE_URL="$2"; shift 2 ;;
+    --core-branch) require_arg "$@"; CORE_BRANCH="$2"; shift 2 ;;
+    --core-sha) require_arg "$@"; CORE_SHA="$2"; shift 2 ;;
+    --build-selene) require_arg "$@"; BUILD_SELENE="$2"; shift 2 ;;
+    --install-agent) require_arg "$@"; INSTALL_AGENT="$2"; shift 2 ;;
+    --update-recipes) require_arg "$@"; UPDATE_RECIPES="$2"; shift 2 ;;
+    --recipes-dir) require_arg "$@"; RECIPES_DIR="$2"; shift 2 ;;
+    --recipes-url) require_arg "$@"; RECIPES_URL="$2"; shift 2 ;;
+    --recipes-branch) require_arg "$@"; RECIPES_BRANCH="$2"; shift 2 ;;
+    --recipes-sha) require_arg "$@"; RECIPES_SHA="$2"; shift 2 ;;
+    --clean-dirty) require_arg "$@"; CLEAN_DIRTY="$2"; shift 2 ;;
     *)
       echo "[flare-update] unknown flag: $1" >&2
       exit 2

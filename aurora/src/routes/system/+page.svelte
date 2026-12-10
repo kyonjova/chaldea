@@ -600,7 +600,7 @@
 			const res = await fetch('/api/flare-update/config', {
 				method: 'POST',
 				headers: { 'Content-Type': 'application/json' },
-				body: JSON.stringify({ ...flareUpdateDraft, enabled: true })
+				body: JSON.stringify(flareUpdateDraft)
 			});
 			const data = (await res.json().catch(() => ({}))) as {
 				config?: FlareUpdateSettings;
@@ -614,7 +614,9 @@
 			flareUpdateShowSettings = false;
 			cluster.pushToast(
 				'ok',
-				`Saved HyperFlare update defaults (${flareUpdateDraft.core_branch})`
+				flareUpdateDraft.enabled
+					? `Saved HyperFlare update defaults (${flareUpdateDraft.core_branch})`
+					: 'Saved settings (Fleet HyperFlare updates disabled)'
 			);
 		} finally {
 			flareUpdateSaving = false;
@@ -1206,6 +1208,11 @@
 							<span>Recipes: {flareUpdateDraft.recipes_repo_url.replace(/^https:\/\/github\.com\//, '')} @ <strong>{flareUpdateDraft.recipes_branch}</strong></span>
 						{/if}
 					</div>
+					{#if !flareUpdateDraft.enabled}
+						<p class="text-[11px]" style="color: var(--c-amber)">
+							Fleet HyperFlare updates are currently disabled (<code class="font-mono">[flare_update].enabled = false</code>) — open <strong>Fork &amp; Branch Settings</strong> to enable.
+						</p>
+					{/if}
 					{#if !flareUpdateHelperInstalled}
 						<p class="text-[11px]" style="color: var(--c-amber)">
 							Helper <code class="font-mono">~/.local/bin/chaldea-flare-update</code> not detected yet — run <code class="font-mono">chaldea doctor --fix</code> on the controller to sync it to all Sparks (no sudo needed).
@@ -1246,7 +1253,7 @@
 							type="button"
 							class="inline-flex min-h-9 items-center gap-1.5 rounded-xl px-4 text-xs font-semibold transition hover:brightness-110 disabled:opacity-45"
 							style="background: var(--c-cyan); color: var(--c-bg)"
-							disabled={flareUpdateBusy || maintActive}
+							disabled={flareUpdateBusy || maintActive || !flareUpdateDraft.enabled}
 							onclick={startFleetFlareUpdate}
 						>
 							<Play class="h-3.5 w-3.5" />
@@ -1346,6 +1353,10 @@
 
 					<div class="flex flex-wrap items-center justify-between gap-3 pt-1">
 						<div class="flex flex-wrap items-center gap-4" style="color: var(--c-subtext)">
+							<label class="flex cursor-pointer items-center gap-1.5 select-none font-semibold" style="color: var(--c-text)">
+								<input type="checkbox" bind:checked={flareUpdateDraft.enabled} class="accent-[var(--c-ok)]" />
+								<span>Enabled</span>
+							</label>
 							<label class="flex cursor-pointer items-center gap-1.5 select-none">
 								<input type="checkbox" bind:checked={flareUpdateDraft.build_selene} class="accent-[var(--c-cyan)]" />
 								<span>Build selene-manager</span>

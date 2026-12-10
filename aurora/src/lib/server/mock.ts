@@ -2666,6 +2666,15 @@ class MockCluster {
 				clean_dirty?: boolean;
 				force?: boolean;
 			};
+			if (!this.flareUpdateConfig.enabled) {
+				return jsonRes(
+					{
+						error:
+							'fleet HyperFlare update is disabled ([flare_update].enabled = false); enable it in settings or uplink.toml first'
+					},
+					409
+				);
+			}
 			if (
 				this.currentFlareUpdate &&
 				['resolving', 'building', 'installing', 'verifying'].includes(this.currentFlareUpdate.state)

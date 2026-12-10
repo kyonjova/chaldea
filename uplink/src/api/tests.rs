@@ -4216,7 +4216,20 @@ async fn fleet_flare_update_routes_enforce_scopes_atomic_rollback_and_parity() {
     .await;
     assert_eq!(st, StatusCode::BAD_REQUEST);
 
-    // Valid config update persists cleanly.
+    // Disabling via config enforces enabled=false gate (409 on start).
+    let (st, disabled_cfg) = post_json(
+        &router,
+        "/api/flare-update/config",
+        &admin_secret,
+        r#"{"enabled":false,"core_dir":"~/data/projects/hyperflare-inference","core_repo_url":"https://github.com/kyonjova/flare-local-inference.git","core_branch":"develop","build_selene":true,"install_agent":true,"update_recipes":true,"recipes_nodes":"all","recipes_dir":"~/data/projects/hyperflare-recipes","recipes_repo_url":"https://github.com/local-inference-lab/hyperflare-recipes.git","recipes_branch":"main","build_timeout_seconds":900}"#,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{disabled_cfg}");
+    assert_eq!(disabled_cfg["config"]["enabled"], false);
+    let (st, refused) = post_json(&router, "/api/flare-update/start", &admin_secret, "{}").await;
+    assert_eq!(st, StatusCode::CONFLICT, "{refused}");
+
+    // Valid enabled config update persists cleanly and unlocks start.
     let (st, saved) = post_json(
         &router,
         "/api/flare-update/config",

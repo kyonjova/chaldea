@@ -1179,8 +1179,14 @@ pub async fn start_update(
     check_cluster_idle(app, req.force, "fleet HyperFlare update")?;
 
     let saved = app.flare_update.settings();
+    if !saved.enabled {
+        return Err(MaintError::Conflict(
+            "fleet HyperFlare update is disabled ([flare_update].enabled = false); enable it in settings or uplink.toml first"
+                .into(),
+        ));
+    }
     let merged = FlareUpdateSettings {
-        enabled: true,
+        enabled: saved.enabled,
         core_dir: req.core_dir.unwrap_or(saved.core_dir),
         core_repo_url: req.core_repo_url.unwrap_or(saved.core_repo_url),
         core_branch: req.core_branch.unwrap_or(saved.core_branch),
