@@ -64,6 +64,7 @@ See [`.env.example`](.env.example) for a complete, ready-to-copy template.
 | `AURORA_NUT_HOST` | *(empty — disabled)* | Optional NUT `upsd` host IP (e.g. Raspberry Pi) for offline UPS status, **Wake Fleet**, and **Graceful Power-Cycle** |
 | `AURORA_NUT_PORT` | `3493` | NUT `upsd` TCP port |
 | `AURORA_NUT_UPS` | `cyberpower` | NUT UPS identifier (from `ups.conf`) |
+| `AURORA_NUT_LABEL` | `Spark Fleet UPS (NUT)` | Display name shown in Aurora's Power & UPS panel |
 | `AURORA_NUT_USER` | *(empty)* | Least-privilege NUT username (kept strictly server-side; never sent to browsers) |
 | `AURORA_NUT_PASSWORD` | *(empty)* | NUT password for `AURORA_NUT_USER` |
 | `AURORA_NUT_WAKE_CMD` | `shutdown.return` | NUT instant command to power-cycle/wake UPS outlets (verified for CyberPower HID UPSes with Spark BIOS *"Restore on AC Power Loss = Power On"*) |

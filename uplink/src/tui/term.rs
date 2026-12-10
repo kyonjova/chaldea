@@ -89,8 +89,23 @@ pub enum Key {
 /// Maximum time to wait for trailing bytes of a split ANSI escape sequence before treating a lone
 /// `0x1b` as `Key::Esc`.
 pub const ESC_DISAMBIGUATION_MS: i32 = 15;
+/// Bounds buffered parameter/intermediate bytes for a single CSI sequence before entering
+/// discard-to-terminator mode so an unterminated or overlong CSI cannot grow the queue.
 const MAX_CSI_LEN: usize = 64;
+/// Bounds buffered payload bytes for OSC/DCS/APC string sequences before entering
+/// discard-to-terminator mode.
+const MAX_STRING_SEQ_LEN: usize = 256;
 const READ_CHUNK_BYTES: usize = 256;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum DiscardMode {
+    #[default]
+    None,
+    /// Skipping remaining parameter/intermediate bytes of an overlong CSI until its final byte.
+    CsiFinal,
+    /// Skipping remaining payload of an overlong OSC/DCS/APC string until `ST` (`ESC \`) or `BEL`.
+    StringSeq { allow_bel: bool },
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Decoded {
@@ -102,11 +117,13 @@ pub enum Decoded {
 /// Incremental byte-stream ANSI key decoder.
 ///
 /// Preserves unread bytes across `read(2)` chunk boundaries so rapid escape-sequence bursts (such
-/// as free-wheel mouse scrolling emitting concatenated `\x1b[B` arrows or SGR/X10 mouse reports)
-/// can never split mid-sequence and misinterpret trailing bytes like `'B'` as printable shortcuts.
+/// as free-wheel mouse scrolling emitting concatenated `\x1b[B` arrows, SGR/X10 mouse reports,
+/// SS3 arrows, OSC/DCS/APC strings, or Alt+key pairs) can never split mid-sequence and
+/// misinterpret trailing bytes like `'B'` as printable shortcuts.
 #[derive(Default, Debug)]
 pub struct KeyDecoder {
     buf: VecDeque<u8>,
+    discard: DiscardMode,
 }
 
 impl KeyDecoder {
@@ -115,7 +132,7 @@ impl KeyDecoder {
     }
 
     pub fn is_empty(&self) -> bool {
-        self.buf.is_empty()
+        self.buf.is_empty() && self.discard == DiscardMode::None
     }
 
     fn drain_n(&mut self, count: usize) {
@@ -126,11 +143,18 @@ impl KeyDecoder {
     /// Decode and consume the next token from the queue.
     ///
     /// When `flush_incomplete` is `false`, a trailing partial escape sequence (lone `0x1b`,
-    /// incomplete CSI/SS3/X10 mouse report) returns `Decoded::NeedMore` without consuming bytes so
-    /// the caller can wait briefly for the rest of the sequence. When `flush_incomplete` is `true`,
-    /// a lone `0x1b` resolves to `Decoded::Key(Key::Esc)` and any truncated escape sequence is
+    /// incomplete CSI/SS3/X10/OSC/DCS) returns `Decoded::NeedMore` without consuming bytes so the
+    /// caller can wait briefly for the rest of the sequence. When `flush_incomplete` is `true`, a
+    /// lone `0x1b` resolves to `Decoded::Key(Key::Esc)` and any truncated escape sequence is
     /// discarded as `Decoded::Ignored`.
     pub fn pop(&mut self, flush_incomplete: bool) -> Decoded {
+        match self.discard {
+            DiscardMode::None => {}
+            DiscardMode::CsiFinal => return self.continue_discard_csi(flush_incomplete),
+            DiscardMode::StringSeq { allow_bel } => {
+                return self.continue_discard_string(allow_bel, flush_incomplete);
+            }
+        }
         let Some(&first) = self.buf.front() else {
             return Decoded::NeedMore;
         };
@@ -159,6 +183,61 @@ impl KeyDecoder {
         }
     }
 
+    fn continue_discard_csi(&mut self, flush_incomplete: bool) -> Decoded {
+        while let Some(&b) = self.buf.front() {
+            if (0x20..=0x3f).contains(&b) {
+                self.buf.pop_front();
+                continue;
+            }
+            self.discard = DiscardMode::None;
+            if b != 0x1b {
+                // Consume the CSI final byte (0x40..=0x7e) or invalid non-ESC byte.
+                self.buf.pop_front();
+            }
+            return Decoded::Ignored;
+        }
+        if flush_incomplete {
+            self.discard = DiscardMode::None;
+            Decoded::Ignored
+        } else {
+            Decoded::NeedMore
+        }
+    }
+
+    fn continue_discard_string(&mut self, allow_bel: bool, flush_incomplete: bool) -> Decoded {
+        while let Some(&b) = self.buf.front() {
+            if allow_bel && b == 0x07 {
+                self.buf.pop_front();
+                self.discard = DiscardMode::None;
+                return Decoded::Ignored;
+            }
+            if b == 0x1b {
+                if self.buf.len() < 2 {
+                    if flush_incomplete {
+                        self.buf.pop_front();
+                        self.discard = DiscardMode::None;
+                        return Decoded::Ignored;
+                    }
+                    return Decoded::NeedMore;
+                }
+                self.discard = DiscardMode::None;
+                if self.buf[1] == b'\\' {
+                    // Consume ST (`ESC \`).
+                    self.drain_n(2);
+                }
+                // Otherwise leave the new ESC in the buffer for normal decoding.
+                return Decoded::Ignored;
+            }
+            self.buf.pop_front();
+        }
+        if flush_incomplete {
+            self.discard = DiscardMode::None;
+            Decoded::Ignored
+        } else {
+            Decoded::NeedMore
+        }
+    }
+
     fn pop_escape(&mut self, flush_incomplete: bool) -> Decoded {
         if self.buf.len() == 1 {
             if flush_incomplete {
@@ -171,6 +250,11 @@ impl KeyDecoder {
         match self.buf[1] {
             b'[' => self.pop_csi(flush_incomplete),
             b'O' => self.pop_ss3(flush_incomplete),
+            // OSC (`ESC ] ... BEL` or `ST`): consume payload whole so titles/clipboard replies
+            // never leak printable characters into the key stream.
+            b']' => self.pop_string_seq(true, flush_incomplete),
+            // DCS (`ESC P`), APC (`ESC _`), PM (`ESC ^`), SOS (`ESC X`): ST-terminated strings.
+            b'P' | b'_' | b'^' | b'X' => self.pop_string_seq(false, flush_incomplete),
             0x1b => {
                 // Double-Esc: emit the first Esc and leave the second in the queue.
                 self.buf.pop_front();
@@ -182,6 +266,47 @@ impl KeyDecoder {
                 self.drain_n(2);
                 Decoded::Ignored
             }
+        }
+    }
+
+    fn pop_string_seq(&mut self, allow_bel: bool, flush_incomplete: bool) -> Decoded {
+        let mut i = 2;
+        while i < self.buf.len() {
+            let b = self.buf[i];
+            if allow_bel && b == 0x07 {
+                self.drain_n(i + 1);
+                return Decoded::Ignored;
+            }
+            if b == 0x1b {
+                if i + 1 >= self.buf.len() {
+                    if flush_incomplete {
+                        let len = self.buf.len();
+                        self.drain_n(len);
+                        return Decoded::Ignored;
+                    }
+                    return Decoded::NeedMore;
+                }
+                if self.buf[i + 1] == b'\\' {
+                    self.drain_n(i + 2);
+                } else {
+                    // Resynchronize before a new ESC sequence.
+                    self.drain_n(i);
+                }
+                return Decoded::Ignored;
+            }
+            i += 1;
+            if i >= MAX_STRING_SEQ_LEN {
+                self.drain_n(i);
+                self.discard = DiscardMode::StringSeq { allow_bel };
+                return self.continue_discard_string(allow_bel, flush_incomplete);
+            }
+        }
+        if flush_incomplete {
+            let len = self.buf.len();
+            self.drain_n(len);
+            Decoded::Ignored
+        } else {
+            Decoded::NeedMore
         }
     }
 
@@ -227,7 +352,8 @@ impl KeyDecoder {
             if (0x20..=0x3f).contains(&b) {
                 if i + 1 >= MAX_CSI_LEN {
                     self.drain_n(i + 1);
-                    return Decoded::Ignored;
+                    self.discard = DiscardMode::CsiFinal;
+                    return self.continue_discard_csi(flush_incomplete);
                 }
                 continue;
             }
@@ -512,5 +638,47 @@ mod tests {
 
         // Alt+B (`\x1bB`) must be ignored rather than triggering `'B'` (Astrolabe Benchmark).
         assert_eq!(drain_chunked(b"\x1bB", 2), Vec::<Key>::new());
+    }
+
+    #[test]
+    fn osc_and_dcs_sequences_do_not_leak_payloads_into_keys() {
+        let mut stream = Vec::new();
+        // OSC title containing 'B' (BEL-terminated)
+        stream.extend_from_slice(b"\x1b]0;Benchmark\x07");
+        // OSC 52 clipboard reply containing 'B' (ST-terminated), longer than MAX_STRING_SEQ_LEN
+        stream.extend_from_slice(b"\x1b]52;c;");
+        stream.extend(std::iter::repeat_n(b'B', 320));
+        stream.extend_from_slice(b"\x1b\\");
+        // DCS reply containing 'B' (ST-terminated)
+        stream.extend_from_slice(b"\x1bP+q42B\x1b\\");
+        // Legitimate trailing key must survive intact
+        stream.push(b'q');
+
+        for chunk_size in [1, 2, 5, 16, 64, 512] {
+            let keys = drain_chunked(&stream, chunk_size);
+            assert_eq!(
+                keys,
+                vec![Key::Char('q')],
+                "chunk_size={chunk_size} leaked OSC/DCS payload bytes"
+            );
+        }
+    }
+
+    #[test]
+    fn overlong_csi_discards_until_final_byte_without_leaking_tail() {
+        let mut stream = Vec::new();
+        stream.extend_from_slice(b"\x1b[");
+        stream.extend(std::iter::repeat_n(b'0', 120));
+        stream.push(b'm');
+        stream.push(b'q');
+
+        for chunk_size in [1, 7, 16, 64, 256] {
+            let keys = drain_chunked(&stream, chunk_size);
+            assert_eq!(
+                keys,
+                vec![Key::Char('q')],
+                "chunk_size={chunk_size} leaked overlong CSI tail"
+            );
+        }
     }
 }
