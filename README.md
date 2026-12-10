@@ -15,7 +15,7 @@ UPS battery events; and keep every node updated safely.
   steady-state RSS on a 2-worker Tokio runtime so unified memory stays free for
   KV cache) + **`chaldea top`** Corona-inspired terminal cockpit (4-Spark
   ultra-compact layout, `[v]` multi-node services modal, `[d]` graceful drain,
-  `!RDMA DOWN` and `OOM (137)` alerts). **Feature-complete (136 tests).**
+  `!RDMA DOWN` and `OOM (137)` alerts). **Feature-complete (140 tests).**
 - **`aurora/`** — Responsive desktop & mobile web dashboard (SvelteKit +
   Tailwind CSS v4 + uPlot, Docker Compose ready with `.env.example`) backed by
   Uplink's HTTP & SSE API with first-run single-admin auth and optional
@@ -52,15 +52,19 @@ UPS battery events; and keep every node updated safely.
   `GET /api/catalog/inventory`, allowlisted `hf download` / `flare download` /
   `flare orbit push` with SSE progress, safe local deletion, and official
   `flare models list|remove|gc` cleanup.
-- **Safe Fleet Maintenance, Power Controls & Observability:** Parallel peer
-  (`N..1`) then controller (`0`) OS/firmware updates (`apt` + `fwupdmgr`)
-  streaming per-node SSE logs and pausing at an explicit post-upgrade gate;
-  decoupled standalone or post-upgrade fleet/node **Reboot** and **Shutdown**
-  (peers-first, controller-last); scoped & expiring API keys (`read < control <
-  admin`); structured `tracing` logs + `/api/self-metrics`; auto-upgrading
-  `chaldea init` & `chaldea doctor`; native `tokio-rustls` TLS (`chaldea tls
-  init`); `astrolabe` benchmarks; `ntfy` alerts; and live categorized audit
-  trail (`GET /api/audit/stream`).
+- **Safe Fleet Maintenance, HyperFlare Updates, Power Controls & Observability:**
+  Parallel peer (`N..1`) then controller (`0`) OS/firmware updates (`apt` +
+  `fwupdmgr`) streaming per-node SSE logs and pausing at an explicit
+  post-upgrade gate; **two-stage atomic Fleet HyperFlare Updates**
+  (`[flare_update]` — pins one commit SHA, builds `flare` + `selene` +
+  `hyperflare-recipes`/`heliopause`/`ignition` in parallel across all Sparks,
+  installs `flare-agent` only when all builds pass, and verifies fleet-wide
+  SHA/binary parity); decoupled standalone or post-upgrade fleet/node **Reboot**
+  and **Shutdown** (peers-first, controller-last); scoped & expiring API keys
+  (`read < control < admin`); structured `tracing` logs + `/api/self-metrics`;
+  auto-upgrading `chaldea init` & `chaldea doctor`; native `tokio-rustls` TLS
+  (`chaldea tls init`); `astrolabe` benchmarks; `ntfy` alerts; and live
+  categorized audit trail (`GET /api/audit/stream`).
 - **Scheduled Quiet Hours (`[quiet_hours]`):** Runtime-only off-hours unload of
   running Flare groups and controllable AI services (plus optional page-cache
   drop) on user-selected days/hours to reclaim unified RAM and reduce idle draw
@@ -129,5 +133,6 @@ To try `chaldea top` without a cluster, run `chaldea top --demo`.
 - [uplink/examples/deploy/](uplink/examples/deploy/README.md) — Native TLS, Caddy reverse proxy, and Tailscale deployment guides
 - [uplink/examples/services/](uplink/examples/services/README.md) — Starter Docker Compose templates (Nemotron-3.5 Embed/Rerank NVFP4, TEI, Speaches, Docling)
 - [uplink/examples/purge/](uplink/examples/purge/README.md) — `pre_start` page-cache drop helper across cluster nodes
-- [uplink/examples/spark-update/](uplink/examples/spark-update/README.md) — Allowlisted `apt` + `fwupdmgr` + gated reboot helper & sudoers rule
+- [uplink/examples/spark-update/](uplink/examples/spark-update/README.md) — Allowlisted `apt` + `fwupdmgr` + gated reboot/shutdown helper & sudoers rule
+- [uplink/examples/flare-update/](uplink/examples/flare-update/README.md) — User-owned two-stage Fleet HyperFlare (`flare` + `selene` + `hyperflare-recipes`) build, install, and parity helper (no sudo required)
 - [uplink/examples/systemd/](uplink/examples/systemd/chaldea-uplink.service) — Systemd user unit

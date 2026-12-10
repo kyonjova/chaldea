@@ -4,6 +4,10 @@ import type {
 	BenchmarkCatalog,
 	BenchmarkRun,
 	DownloadJob,
+	FlareNodeParity,
+	FlareParityReport,
+	FlareUpdateJob,
+	FlareUpdateSettings,
 	GroupMetricsLive,
 	GroupPoint,
 	LiveSample,
@@ -150,6 +154,25 @@ class MockCluster {
 	private quietHoursLastResumedAt: number | null = null;
 	private quietHoursLastEvent: string | null = null;
 	private quietHoursLastError: string | null = null;
+	private flareUpdateSeq = 1;
+	private flareUpdateConfig: FlareUpdateSettings = {
+		enabled: true,
+		core_dir: '~/data/projects/hyperflare-inference',
+		core_repo_url: 'https://github.com/NVIDIA/hyperflare-inference.git',
+		core_branch: 'main',
+		build_selene: true,
+		install_agent: true,
+		update_recipes: true,
+		recipes_nodes: 'all',
+		recipes_dir: '~/data/projects/hyperflare-recipes',
+		recipes_repo_url: 'https://github.com/local-inference-lab/hyperflare-recipes.git',
+		recipes_branch: 'main',
+		build_timeout_seconds: 1800
+	};
+	private currentFlareUpdate: FlareUpdateJob | null = null;
+	private lastFlareParity: FlareParityReport | null = null;
+	private flareUpdateCancelRequested = false;
+	private flareUpdateSubscribers = new Set<(ev: { event: 'state' | 'line'; data: unknown }) => void>();
 	private services: ServiceStatus[] = [
 		...NODE_NAMES.map((node, idx) => ({
 			id: idx === 0 ? 'comfy' : `comfy-${node}`,
@@ -2565,6 +2588,185 @@ class MockCluster {
 			return sseRes(stream);
 		}
 
+		if (subpath === 'flare-update' && method === 'GET') {
+			return jsonRes({
+				config: this.flareUpdateConfig,
+				helper_installed: true,
+				job: this.currentFlareUpdate,
+				parity: this.lastFlareParity
+			});
+		}
+
+		if (subpath === 'flare-update/config' && method === 'POST') {
+			const body = (await safeJson(event.request)) as Partial<FlareUpdateSettings>;
+			const next: FlareUpdateSettings = {
+				enabled: Boolean(body.enabled ?? this.flareUpdateConfig.enabled),
+				core_dir: String(body.core_dir ?? this.flareUpdateConfig.core_dir).trim(),
+				core_repo_url: String(body.core_repo_url ?? this.flareUpdateConfig.core_repo_url).trim(),
+				core_branch: String(body.core_branch ?? this.flareUpdateConfig.core_branch).trim(),
+				build_selene: Boolean(body.build_selene ?? this.flareUpdateConfig.build_selene),
+				install_agent: Boolean(body.install_agent ?? this.flareUpdateConfig.install_agent),
+				update_recipes: Boolean(body.update_recipes ?? this.flareUpdateConfig.update_recipes),
+				recipes_nodes: body.recipes_nodes === 'controller' ? 'controller' : 'all',
+				recipes_dir: String(body.recipes_dir ?? this.flareUpdateConfig.recipes_dir).trim(),
+				recipes_repo_url: String(body.recipes_repo_url ?? this.flareUpdateConfig.recipes_repo_url).trim(),
+				recipes_branch: String(body.recipes_branch ?? this.flareUpdateConfig.recipes_branch).trim(),
+				build_timeout_seconds: Math.max(
+					60,
+					Math.min(7200, Math.round(Number(body.build_timeout_seconds ?? this.flareUpdateConfig.build_timeout_seconds)))
+				)
+			};
+			if (!next.core_repo_url.startsWith('https://') && !next.core_repo_url.startsWith('git@')) {
+				return jsonRes({ error: 'core_repo_url must start with https:// or git@' }, 400);
+			}
+			if (!next.core_branch) return jsonRes({ error: 'core_branch is required' }, 400);
+			this.flareUpdateConfig = next;
+			this.pushAudit({
+				category: 'maintenance',
+				event: 'flare_update_config_updated',
+				key: 'operator',
+				core_repo_url: next.core_repo_url,
+				core_branch: next.core_branch
+			});
+			return jsonRes({ config: this.flareUpdateConfig });
+		}
+
+		if (subpath === 'flare-update/verify' && method === 'POST') {
+			const order = ['spark-3', 'spark-2', 'spark-1', 'spark-0'];
+			const nodes: Record<string, FlareNodeParity> = {};
+			for (const n of order) {
+				nodes[n] = {
+					core_sha: 'a8f4c21',
+					core_branch: this.flareUpdateConfig.core_branch,
+					recipes_sha:
+						this.flareUpdateConfig.update_recipes &&
+						(this.flareUpdateConfig.recipes_nodes === 'all' || n === 'spark-0')
+							? '4b2e91d'
+							: 'skipped',
+					flare_version: 'flare 0.4.0 (a8f4c21)',
+					selene_status: this.flareUpdateConfig.build_selene ? 'installed' : 'skipped',
+					agent_state: 'active'
+				};
+			}
+			this.lastFlareParity = {
+				checked_at: Date.now(),
+				parity_ok: true,
+				mismatches: [],
+				order,
+				nodes
+			};
+			return jsonRes({ parity: this.lastFlareParity });
+		}
+
+		if (subpath === 'flare-update/start' && method === 'POST') {
+			const body = (await safeJson(event.request)) as {
+				core_repo_url?: string;
+				core_branch?: string;
+				recipes_branch?: string;
+				clean_dirty?: boolean;
+				force?: boolean;
+			};
+			if (
+				this.currentFlareUpdate &&
+				['resolving', 'building', 'installing', 'verifying'].includes(this.currentFlareUpdate.state)
+			) {
+				return jsonRes({ error: 'a fleet HyperFlare update job is already active' }, 409);
+			}
+			if (!body.force && this.running.size > 0) {
+				return jsonRes(
+					{ error: `stop serving model(s) (${[...this.running.keys()].join(', ')}) before fleet HyperFlare update, or pass force=true` },
+					409
+				);
+			}
+			const order = ['spark-3', 'spark-2', 'spark-1', 'spark-0'];
+			const cfg = this.flareUpdateConfig;
+			const coreBranch = (body.core_branch || cfg.core_branch).trim();
+			const coreUrl = (body.core_repo_url || cfg.core_repo_url).trim();
+			const recipesBranch = (body.recipes_branch || cfg.recipes_branch).trim();
+			const nodes: FlareUpdateJob['nodes'] = {};
+			order.forEach((n, idx) => {
+				nodes[n] = {
+					name: n,
+					role: n === 'spark-0' ? 'controller' : 'peer',
+					order: idx,
+					status: 'pending',
+					exit_code: null,
+					error: null,
+					parity: {},
+					log: []
+				};
+			});
+			const job: FlareUpdateJob = {
+				id: this.flareUpdateSeq++,
+				state: 'resolving',
+				requested_by: 'operator',
+				started_at: Date.now(),
+				finished_at: null,
+				target: {
+					core_dir: cfg.core_dir,
+					core_repo_url: coreUrl,
+					core_branch: coreBranch,
+					pinned_core_sha: null,
+					build_selene: cfg.build_selene,
+					install_agent: cfg.install_agent,
+					update_recipes: cfg.update_recipes,
+					recipes_nodes: cfg.recipes_nodes,
+					recipes_dir: cfg.recipes_dir,
+					recipes_repo_url: cfg.recipes_repo_url,
+					recipes_branch: recipesBranch,
+					pinned_recipes_sha: null,
+					clean_dirty: Boolean(body.clean_dirty)
+				},
+				agents_untouched: true,
+				parity_ok: null,
+				parity_mismatches: [],
+				any_failed: false,
+				error: null,
+				order,
+				nodes
+			};
+			this.currentFlareUpdate = job;
+			this.flareUpdateCancelRequested = false;
+			this.emitFlareUpdate('state', job);
+			this.pushAudit({
+				category: 'maintenance',
+				event: 'flare_update_started',
+				key: 'operator',
+				core_branch: coreBranch
+			});
+			void this.runMockFlareUpdate(job);
+			return jsonRes({ job }, 202);
+		}
+
+		if (subpath === 'flare-update/cancel' && method === 'POST') {
+			if (!this.currentFlareUpdate) return jsonRes({ error: 'no fleet Flare update job' }, 409);
+			this.flareUpdateCancelRequested = true;
+			return jsonRes({ job: this.currentFlareUpdate }, 202);
+		}
+
+		if (subpath === 'flare-update/stream' && method === 'GET') {
+			const encoder = new TextEncoder();
+			let listener: ((ev: { event: 'state' | 'line'; data: unknown }) => void) | null = null;
+			const stream = new ReadableStream({
+				start: (controller) => {
+					const send = (evName: string, data: unknown) => {
+						try {
+							controller.enqueue(encoder.encode(`event: ${evName}\ndata: ${JSON.stringify(data)}\n\n`));
+						} catch {
+							if (listener) this.flareUpdateSubscribers.delete(listener);
+						}
+					};
+					if (this.currentFlareUpdate) send('state', this.currentFlareUpdate);
+					listener = (ev) => send(ev.event, ev.data);
+					this.flareUpdateSubscribers.add(listener);
+				},
+				cancel: () => {
+					if (listener) this.flareUpdateSubscribers.delete(listener);
+				}
+			});
+			return sseRes(stream);
+		}
+
 		return jsonRes({ error: `Mock route /api/${subpath} not implemented yet (coming in Milestones 2–3)` }, 501);
 	}
 
@@ -3000,6 +3202,120 @@ class MockCluster {
 		job.state = 'awaiting_reboot';
 		this.emitMaint('state', job);
 		this.pushAudit({ category: 'maintenance', event: 'maintenance_awaiting_reboot', key: 'operator' });
+	}
+
+	private emitFlareUpdate(event: 'state' | 'line', data: unknown) {
+		for (const fn of this.flareUpdateSubscribers) fn({ event, data });
+	}
+
+	private appendFlareUpdateLog(node: string, line: string) {
+		const job = this.currentFlareUpdate;
+		if (!job || !job.nodes[node]) return;
+		job.nodes[node].log.push(line);
+		this.emitFlareUpdate('line', { job: job.id, node, stream: 'stdout', line });
+	}
+
+	private async runMockFlareUpdate(job: FlareUpdateJob) {
+		const coreSha = 'b9e31f4';
+		const recSha = '7c1d8a2';
+		await new Promise((r) => setTimeout(r, 250));
+		job.target.pinned_core_sha = coreSha;
+		if (job.target.update_recipes) job.target.pinned_recipes_sha = recSha;
+		job.state = 'building';
+		for (const n of job.order) job.nodes[n].status = 'building';
+		this.emitFlareUpdate('state', job);
+
+		const buildSteps = [
+			`[flare-update] === Fetching core (${job.target.core_repo_url} @ ${job.target.core_branch}) ===`,
+			`[flare-update] checking out pinned core commit ${coreSha}`,
+			'[flare-update] === Building flare (helios + flare-cli) ===',
+			'   Compiling flare-helios v0.4.0',
+			'   Compiling flare-cli v0.4.0',
+			'    Finished `release` profile [optimized] target(s) in 1m 42s',
+			...(job.target.build_selene ? ['[flare-update] === Building selene-manager (shared target dir) ==='] : []),
+			...(job.target.update_recipes
+				? ['[flare-update] === Refreshing hyperflare-recipes uv env + heliopause & ignition ===']
+				: []),
+			`CHALDEA_FLARE_BUILD_CORE_SHA=${coreSha}`,
+			`CHALDEA_FLARE_BUILD_RECIPES_SHA=${job.target.update_recipes ? recSha : 'skipped'}`
+		];
+
+		for (const step of buildSteps) {
+			if (this.flareUpdateCancelRequested) {
+				job.state = 'cancelled';
+				job.finished_at = Date.now();
+				this.emitFlareUpdate('state', job);
+				return;
+			}
+			for (const n of job.order) {
+				this.appendFlareUpdateLog(n, `[${n}] ${step}`);
+			}
+			await new Promise((r) => setTimeout(r, 220));
+		}
+
+		for (const n of job.order) {
+			job.nodes[n].status = 'built';
+			job.nodes[n].exit_code = 0;
+		}
+		job.state = 'installing';
+		job.agents_untouched = false;
+		for (const n of job.order) job.nodes[n].status = 'installing';
+		this.emitFlareUpdate('state', job);
+
+		for (const n of job.order) {
+			this.appendFlareUpdateLog(n, `[${n}] [flare-update] === Installing ~/.local/bin/flare ===`);
+			if (job.target.build_selene) {
+				this.appendFlareUpdateLog(n, `[${n}] [flare-update] === Installing ~/.local/bin/selene ===`);
+			}
+			if (job.target.install_agent) {
+				this.appendFlareUpdateLog(n, `[${n}] [flare-update] === Running flare agent install ===`);
+			}
+			job.nodes[n].status = 'installed';
+		}
+		await new Promise((r) => setTimeout(r, 300));
+
+		job.state = 'verifying';
+		for (const n of job.order) job.nodes[n].status = 'verifying';
+		this.emitFlareUpdate('state', job);
+
+		const parityNodes: Record<string, FlareNodeParity> = {};
+		for (const n of job.order) {
+			const p: FlareNodeParity = {
+				core_sha: coreSha,
+				core_branch: job.target.core_branch,
+				recipes_sha:
+					job.target.update_recipes &&
+					(job.target.recipes_nodes === 'all' || job.nodes[n].role === 'controller')
+						? recSha
+						: 'skipped',
+				flare_version: `flare 0.4.0 (${coreSha})`,
+				selene_status: job.target.build_selene ? 'installed' : 'skipped',
+				agent_state: 'active'
+			};
+			job.nodes[n].parity = p;
+			job.nodes[n].status = 'verified';
+			parityNodes[n] = p;
+		}
+		this.lastFlareParity = {
+			checked_at: Date.now(),
+			parity_ok: true,
+			mismatches: [],
+			order: [...job.order],
+			nodes: parityNodes
+		};
+		job.parity_ok = true;
+		job.parity_mismatches = [];
+		job.state = 'succeeded';
+		job.finished_at = Date.now();
+		this.emitFlareUpdate('state', job);
+		this.pushAudit({
+			category: 'maintenance',
+			event: 'flare_update_finished',
+			key: 'operator',
+			core_branch: job.target.core_branch,
+			pinned_core_sha: coreSha,
+			parity_ok: true
+		});
 	}
 }
 

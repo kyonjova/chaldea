@@ -79,6 +79,7 @@ chaldea doctor
 - **Dynamic services, schedule, audit trail & benchmark reports:**
   - `~/.local/state/chaldea/services.json`
   - `~/.local/state/chaldea/quiet-hours.json` (live Quiet Hours overrides saved via API/Aurora)
+  - `~/.local/state/chaldea/flare-update.json` (live Fleet HyperFlare fork/branch defaults saved via API/Aurora)
   - `audit.jsonl` (rotates at 5 MiB into `.1`..`.3`, pruned after 90 days by
     default; `GET /api/audit` reads across rotated files seamlessly)
   - `benchmarks/bench-<timestamp>-<id>.json` (pruned to last 50 files / 90 days

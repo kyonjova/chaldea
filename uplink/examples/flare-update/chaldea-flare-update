@@ -1,0 +1,296 @@
+#!/usr/bin/env bash
+# Allowlisted fleet HyperFlare build, install, and parity-verification helper.
+# Installed in ~/.local/bin/chaldea-flare-update (mode 0755) on controller and peer Sparks
+# by `chaldea init` and kept in sync by `chaldea doctor --fix`. No sudo required.
+set -euo pipefail
+
+export PATH="$HOME/.cargo/bin:$HOME/.local/bin:$PATH"
+
+expand_home() {
+  local p="$1"
+  case "$p" in
+    "~") printf '%s\n' "$HOME" ;;
+    "~/"*) printf '%s/%s\n' "$HOME" "${p#~/}" ;;
+    *) printf '%s\n' "$p" ;;
+  esac
+}
+
+validate_safe_dir() {
+  local label="$1" p="$2"
+  if [ -z "$p" ]; then
+    echo "[flare-update] error: $label directory is empty" >&2
+    exit 2
+  fi
+  case "$p" in
+    /*|"~/"*) ;;
+    *)
+      echo "[flare-update] error: $label must be an absolute or ~/ path: $p" >&2
+      exit 2
+      ;;
+  esac
+  case "/$p/" in
+    *"/../"*)
+      echo "[flare-update] error: $label must not contain '..': $p" >&2
+      exit 2
+      ;;
+  esac
+}
+
+validate_url() {
+  local label="$1" url="$2"
+  case "$url" in
+    https://*|"git@"*) ;;
+    *)
+      echo "[flare-update] error: $label must start with https:// or git@: $url" >&2
+      exit 2
+      ;;
+  esac
+}
+
+validate_branch() {
+  local label="$1" br="$2"
+  if [ -z "$br" ]; then
+    echo "[flare-update] error: $label branch is empty" >&2
+    exit 2
+  fi
+  case "$br" in
+    -*|/*|.*|*".."*|*" "*)
+      echo "[flare-update] error: invalid $label branch: $br" >&2
+      exit 2
+      ;;
+  esac
+}
+
+validate_sha() {
+  local label="$1" sha="$2"
+  if [ -n "$sha" ] && ! printf '%s' "$sha" | grep -Eq '^[0-9a-fA-F]{7,40}$'; then
+    echo "[flare-update] error: invalid $label commit SHA: $sha" >&2
+    exit 2
+  fi
+}
+
+sync_git_repo() {
+  local label="$1" dir="$2" url="$3" branch="$4" pinned_sha="$5" clean_dirty="$6"
+  if [ ! -d "$dir/.git" ]; then
+    echo "[flare-update] error: $label repo not found at $dir" >&2
+    exit 1
+  fi
+
+  local dirty
+  dirty="$(git -C "$dir" status --porcelain)"
+  if [ -n "$dirty" ]; then
+    if [ "$clean_dirty" = "1" ]; then
+      echo "[flare-update] cleaning dirty working tree in $dir (--clean-dirty=1)"
+      git -C "$dir" reset --hard
+      git -C "$dir" clean -fd
+    else
+      echo "[flare-update] error: $label repo at $dir has uncommitted changes (pass clean_dirty=true to reset):" >&2
+      printf '%s\n' "$dirty" >&2
+      exit 1
+    fi
+  fi
+
+  if git -C "$dir" remote get-url chaldea-target >/dev/null 2>&1; then
+    git -C "$dir" remote set-url chaldea-target "$url"
+  else
+    git -C "$dir" remote add chaldea-target "$url"
+  fi
+
+  echo "[flare-update] === Fetching $label ($url @ $branch) ==="
+  git -C "$dir" fetch --prune chaldea-target "$branch"
+
+  if [ -n "$pinned_sha" ]; then
+    if ! git -C "$dir" cat-file -e "${pinned_sha}^{commit}" 2>/dev/null; then
+      git -C "$dir" fetch chaldea-target "$pinned_sha"
+    fi
+    echo "[flare-update] checking out pinned $label commit $pinned_sha on branch $branch"
+    git -C "$dir" switch -C "$branch" "$pinned_sha"
+  else
+    git -C "$dir" switch -C "$branch" --track "chaldea-target/$branch"
+  fi
+}
+
+phase="${1:-}"
+shift || true
+
+CORE_DIR="~/data/projects/hyperflare-inference"
+CORE_URL="https://github.com/NVIDIA/hyperflare-inference.git"
+CORE_BRANCH="main"
+CORE_SHA=""
+BUILD_SELENE="1"
+INSTALL_AGENT="1"
+UPDATE_RECIPES="0"
+RECIPES_DIR="~/data/projects/hyperflare-recipes"
+RECIPES_URL="https://github.com/local-inference-lab/hyperflare-recipes.git"
+RECIPES_BRANCH="main"
+RECIPES_SHA=""
+CLEAN_DIRTY="0"
+
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --core-dir) CORE_DIR="${2:-}"; shift 2 ;;
+    --core-url) CORE_URL="${2:-}"; shift 2 ;;
+    --core-branch) CORE_BRANCH="${2:-}"; shift 2 ;;
+    --core-sha) CORE_SHA="${2:-}"; shift 2 ;;
+    --build-selene) BUILD_SELENE="${2:-0}"; shift 2 ;;
+    --install-agent) INSTALL_AGENT="${2:-0}"; shift 2 ;;
+    --update-recipes) UPDATE_RECIPES="${2:-0}"; shift 2 ;;
+    --recipes-dir) RECIPES_DIR="${2:-}"; shift 2 ;;
+    --recipes-url) RECIPES_URL="${2:-}"; shift 2 ;;
+    --recipes-branch) RECIPES_BRANCH="${2:-}"; shift 2 ;;
+    --recipes-sha) RECIPES_SHA="${2:-}"; shift 2 ;;
+    --clean-dirty) CLEAN_DIRTY="${2:-0}"; shift 2 ;;
+    *)
+      echo "[flare-update] unknown flag: $1" >&2
+      exit 2
+      ;;
+  esac
+done
+
+case "$phase" in
+  build)
+    validate_safe_dir "core_dir" "$CORE_DIR"
+    validate_url "core_url" "$CORE_URL"
+    validate_branch "core_branch" "$CORE_BRANCH"
+    validate_sha "core_sha" "$CORE_SHA"
+    CORE_ABS="$(expand_home "$CORE_DIR")"
+
+    sync_git_repo "core" "$CORE_ABS" "$CORE_URL" "$CORE_BRANCH" "$CORE_SHA" "$CLEAN_DIRTY"
+    BUILT_CORE_SHA="$(git -C "$CORE_ABS" rev-parse --short HEAD)"
+
+    if [ "$UPDATE_RECIPES" = "1" ]; then
+      validate_safe_dir "recipes_dir" "$RECIPES_DIR"
+      validate_url "recipes_url" "$RECIPES_URL"
+      validate_branch "recipes_branch" "$RECIPES_BRANCH"
+      validate_sha "recipes_sha" "$RECIPES_SHA"
+      RECIPES_ABS="$(expand_home "$RECIPES_DIR")"
+      sync_git_repo "recipes" "$RECIPES_ABS" "$RECIPES_URL" "$RECIPES_BRANCH" "$RECIPES_SHA" "$CLEAN_DIRTY"
+      BUILT_RECIPES_SHA="$(git -C "$RECIPES_ABS" rev-parse --short HEAD)"
+    else
+      BUILT_RECIPES_SHA="skipped"
+    fi
+
+    echo "[flare-update] === Building flare (helios + flare-cli) ==="
+    cargo build --locked --release --manifest-path "$CORE_ABS/flare-cli/Cargo.toml"
+
+    if [ "$BUILD_SELENE" = "1" ]; then
+      if [ -f "$CORE_ABS/selene-manager/Cargo.toml" ]; then
+        echo "[flare-update] === Building selene-manager (shared target dir) ==="
+        cargo build --locked --release --manifest-path "$CORE_ABS/selene-manager/Cargo.toml" \
+          --target-dir "$CORE_ABS/flare-cli/target"
+      else
+        echo "[flare-update] selene-manager/Cargo.toml not found; skipping selene build"
+      fi
+    fi
+
+    if [ "$UPDATE_RECIPES" = "1" ]; then
+      echo "[flare-update] === Refreshing hyperflare-recipes uv env + heliopause & ignition ==="
+      (
+        cd "$RECIPES_ABS"
+        BUILD_NVEP=0 FLASHINFER_BUILD_NO_PIP=1 uv sync --locked --extra test
+        if [ -d "$CORE_ABS/heliopause" ]; then
+          uv pip install --python .venv/bin/python --no-deps "$CORE_ABS/heliopause"
+        fi
+        uv pip install --python .venv/bin/python --no-deps -e "$CORE_ABS"
+      )
+    fi
+
+    echo "CHALDEA_FLARE_BUILD_CORE_SHA=$BUILT_CORE_SHA"
+    echo "CHALDEA_FLARE_BUILD_RECIPES_SHA=$BUILT_RECIPES_SHA"
+    echo "[flare-update] build stage complete (core=$BUILT_CORE_SHA recipes=$BUILT_RECIPES_SHA)"
+    ;;
+
+  install)
+    validate_safe_dir "core_dir" "$CORE_DIR"
+    CORE_ABS="$(expand_home "$CORE_DIR")"
+    FLARE_BIN="$CORE_ABS/flare-cli/target/release/flare"
+    SELENE_BIN="$CORE_ABS/flare-cli/target/release/selene"
+
+    if [ ! -x "$FLARE_BIN" ]; then
+      echo "[flare-update] error: built flare binary not found at $FLARE_BIN" >&2
+      exit 1
+    fi
+
+    mkdir -p "$HOME/.local/bin"
+    echo "[flare-update] === Installing ~/.local/bin/flare ==="
+    ln -sfn "$FLARE_BIN" "$HOME/.local/bin/flare"
+
+    if [ "$BUILD_SELENE" = "1" ]; then
+      if [ -x "$SELENE_BIN" ]; then
+        echo "[flare-update] === Installing ~/.local/bin/selene ==="
+        ln -sfn "$SELENE_BIN" "$HOME/.local/bin/selene"
+      else
+        echo "[flare-update] warning: selene binary not found at $SELENE_BIN; skipping symlink"
+      fi
+    fi
+
+    if [ "$INSTALL_AGENT" = "1" ]; then
+      echo "[flare-update] === Running flare agent install ==="
+      "$HOME/.local/bin/flare" agent install
+    fi
+    echo "[flare-update] install stage complete"
+    ;;
+
+  verify)
+    validate_safe_dir "core_dir" "$CORE_DIR"
+    CORE_ABS="$(expand_home "$CORE_DIR")"
+
+    core_sha="-"
+    core_branch="-"
+    if [ -d "$CORE_ABS/.git" ]; then
+      core_sha="$(git -C "$CORE_ABS" rev-parse --short HEAD 2>/dev/null || echo "-")"
+      core_branch="$(git -C "$CORE_ABS" rev-parse --abbrev-ref HEAD 2>/dev/null || echo "-")"
+    fi
+
+    recipes_sha="skipped"
+    if [ "$UPDATE_RECIPES" = "1" ]; then
+      validate_safe_dir "recipes_dir" "$RECIPES_DIR"
+      RECIPES_ABS="$(expand_home "$RECIPES_DIR")"
+      if [ -d "$RECIPES_ABS/.git" ]; then
+        recipes_sha="$(git -C "$RECIPES_ABS" rev-parse --short HEAD 2>/dev/null || echo "-")"
+      else
+        recipes_sha="missing"
+      fi
+    fi
+
+    flare_ver="-"
+    if [ -x "$HOME/.local/bin/flare" ]; then
+      flare_ver="$("$HOME/.local/bin/flare" --version 2>/dev/null | head -n 1 | tr '\r\n' ' ' | sed 's/ *$//' || echo "-")"
+    elif command -v flare >/dev/null 2>&1; then
+      flare_ver="$(flare --version 2>/dev/null | head -n 1 | tr '\r\n' ' ' | sed 's/ *$//' || echo "-")"
+    fi
+
+    selene_state="skipped"
+    if [ "$BUILD_SELENE" = "1" ]; then
+      if [ -x "$HOME/.local/bin/selene" ]; then
+        selene_state="installed"
+      else
+        selene_state="missing"
+      fi
+    fi
+
+    agent_state="unknown"
+    if command -v systemctl >/dev/null 2>&1; then
+      if systemctl --user is-active --quiet flare-agent.service 2>/dev/null; then
+        agent_state="active"
+      elif systemctl --user list-unit-files flare-agent.service 2>/dev/null | grep -q flare-agent; then
+        agent_state="$(systemctl --user is-active flare-agent.service 2>/dev/null || true)"
+        [ -z "$agent_state" ] && agent_state="inactive"
+      else
+        agent_state="not_installed"
+      fi
+    fi
+
+    echo "CHALDEA_VERIFY_CORE_SHA=$core_sha"
+    echo "CHALDEA_VERIFY_CORE_BRANCH=$core_branch"
+    echo "CHALDEA_VERIFY_RECIPES_SHA=$recipes_sha"
+    echo "CHALDEA_VERIFY_FLARE_VERSION=$flare_ver"
+    echo "CHALDEA_VERIFY_SELENE=$selene_state"
+    echo "CHALDEA_VERIFY_AGENT_STATE=$agent_state"
+    ;;
+
+  *)
+    echo "usage: $0 {build|install|verify} [flags]" >&2
+    exit 2
+    ;;
+esac

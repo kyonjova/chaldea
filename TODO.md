@@ -17,7 +17,7 @@ a Corona-inspired multi-node terminal cockpit over Uplink with interactive
 model switching, auxiliary services, benchmarks, theme picker, cancellation,
 and live log streaming.
 
-136 Rust unit/integration tests and 3 Aurora Node server tests pass on the
+140 Rust unit/integration tests and 3 Aurora Node server tests pass on the
 development machine (control tests against `uplink/tests/fake-flare` with
 `FAKE_FLARE_STATE`). Core Uplink routes,
 TLS, 4-node NVML/SSH/RDMA telemetry, 4-node passwordless cache purge, TP4
@@ -368,3 +368,12 @@ start/stop script.
         configurable `stay_idle`/`resume_last` restore), and Aurora server-side
         NUT/webhook **Wake Fleet** & **Graceful Power-Cycle** (`AURORA_NUT_*`,
         `.env.example`, `/data/power.json`).
+      - [x] **Fleet-wide HyperFlare updater & parity verifier (`flare_update.rs`, `[flare_update]`, `chaldea-flare-update`):**
+        Pins one commit SHA via `git ls-remote`, builds `flare` (`helios` +
+        `flare-cli`), optional `selene-manager` (shared target dir), and
+        optional `hyperflare-recipes` `uv sync` + `heliopause`/`ignition`
+        overlay in parallel across all Sparks, installs symlinks & runs
+        `flare agent install` only if every Spark compiles cleanly
+        (`agents_untouched` guarantee), and verifies fleet-wide SHA/version/agent
+        parity with live Aurora SSE logs, fork/branch defaults editor, and
+        `chaldea init` / `chaldea doctor --fix` helper sync.

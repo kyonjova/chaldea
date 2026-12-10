@@ -1018,6 +1018,99 @@ export interface AuroraPowerStatus {
 	job: AuroraPowerJob | null;
 }
 
+export type FlareRecipesNodeScope = 'all' | 'controller';
+
+export interface FlareUpdateSettings {
+	enabled: boolean;
+	core_dir: string;
+	core_repo_url: string;
+	core_branch: string;
+	build_selene: boolean;
+	install_agent: boolean;
+	update_recipes: boolean;
+	recipes_nodes: FlareRecipesNodeScope;
+	recipes_dir: string;
+	recipes_repo_url: string;
+	recipes_branch: string;
+	build_timeout_seconds: number;
+}
+
+export interface FlareNodeParity {
+	core_sha?: string | null;
+	core_branch?: string | null;
+	recipes_sha?: string | null;
+	flare_version?: string | null;
+	selene_status?: string | null;
+	agent_state?: string | null;
+}
+
+export interface NodeFlareState {
+	name: string;
+	role: 'peer' | 'controller';
+	order: number;
+	status:
+		| 'pending'
+		| 'building'
+		| 'built'
+		| 'installing'
+		| 'installed'
+		| 'verifying'
+		| 'verified'
+		| 'failed'
+		| 'skipped';
+	exit_code?: number | null;
+	error?: string | null;
+	parity: FlareNodeParity;
+	log: string[];
+}
+
+export interface FlareUpdateTarget {
+	core_dir: string;
+	core_repo_url: string;
+	core_branch: string;
+	pinned_core_sha?: string | null;
+	build_selene: boolean;
+	install_agent: boolean;
+	update_recipes: boolean;
+	recipes_nodes: FlareRecipesNodeScope;
+	recipes_dir: string;
+	recipes_repo_url: string;
+	recipes_branch: string;
+	pinned_recipes_sha?: string | null;
+	clean_dirty: boolean;
+}
+
+export interface FlareUpdateJob {
+	id: number;
+	state: 'resolving' | 'building' | 'installing' | 'verifying' | 'succeeded' | 'failed' | 'cancelled';
+	requested_by: string;
+	started_at: number;
+	finished_at?: number | null;
+	target: FlareUpdateTarget;
+	agents_untouched: boolean;
+	parity_ok?: boolean | null;
+	parity_mismatches: string[];
+	any_failed: boolean;
+	error?: string | null;
+	order: string[];
+	nodes: Record<string, NodeFlareState>;
+}
+
+export interface FlareParityReport {
+	checked_at: number;
+	parity_ok: boolean;
+	mismatches: string[];
+	order: string[];
+	nodes: Record<string, FlareNodeParity>;
+}
+
+export interface FlareUpdateSnapshot {
+	config: FlareUpdateSettings;
+	helper_installed: boolean;
+	job: FlareUpdateJob | null;
+	parity: FlareParityReport | null;
+}
+
 
 
 

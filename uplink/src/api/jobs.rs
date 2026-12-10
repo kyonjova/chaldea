@@ -12,6 +12,7 @@ use serde_json::json;
 use tokio_stream::wrappers::BroadcastStream;
 
 use crate::bench::{self, BenchError, BenchmarkRequest};
+use crate::flare_update::{self, FlareUpdateSettings, StartFlareUpdateRequest, VerifyFlareRequest};
 use crate::maint::{self, MaintError, RebootRequest, UpdateRequest};
 
 use super::{ApiError, App, Json, KeyName, body};
@@ -157,6 +158,91 @@ pub(super) async fn stream_maintenance(
         .filter_map(|res| async move { res.ok() })
         .map(|ev| {
             let (name, val) = maint::event_to_json(&ev);
+            (name, val.to_string())
+        });
+    let events = futures_util::stream::iter(initial)
+        .chain(later)
+        .map(|(name, data)| Ok(Event::default().event(name).data(data)));
+    Sse::new(events).keep_alive(KeepAlive::default())
+}
+
+pub(super) async fn get_flare_update(State(app): State<Arc<App>>) -> Json {
+    let (config, job, parity) = app.flare_update.snapshot();
+    Json(json!({
+        "config": config,
+        "helper_installed": app.flare_update.helper_installed(),
+        "job": job,
+        "parity": parity,
+    }))
+}
+
+pub(super) async fn update_flare_update_config(
+    State(app): State<Arc<App>>,
+    Extension(KeyName(key)): Extension<KeyName>,
+    bytes: axum::body::Bytes,
+) -> Result<Json, ApiError> {
+    let req: FlareUpdateSettings = body(&bytes)?;
+    let saved = app
+        .flare_update
+        .update_settings(req)
+        .map_err(|e| ApiError(StatusCode::BAD_REQUEST, e))?;
+    app.record_audit(
+        "maintenance",
+        json!({
+            "event": "flare_update_config_updated",
+            "key": key,
+            "core_repo_url": saved.core_repo_url,
+            "core_branch": saved.core_branch,
+            "update_recipes": saved.update_recipes,
+            "recipes_nodes": saved.recipes_nodes.as_str(),
+            "recipes_branch": saved.recipes_branch,
+        }),
+    )
+    .await;
+    Ok(Json(json!({ "config": saved })))
+}
+
+pub(super) async fn start_flare_update(
+    State(app): State<Arc<App>>,
+    Extension(KeyName(key)): Extension<KeyName>,
+    bytes: axum::body::Bytes,
+) -> Result<(StatusCode, Json), ApiError> {
+    let req: StartFlareUpdateRequest = body(&bytes)?;
+    let job = flare_update::start_update(&app, &key, req).await?;
+    Ok((StatusCode::ACCEPTED, Json(json!({ "job": job }))))
+}
+
+pub(super) async fn verify_flare_update(
+    State(app): State<Arc<App>>,
+    bytes: axum::body::Bytes,
+) -> Result<Json, ApiError> {
+    let req: VerifyFlareRequest = if bytes.is_empty() {
+        VerifyFlareRequest::default()
+    } else {
+        body(&bytes)?
+    };
+    let parity = flare_update::verify_fleet_parity(&app, req).await?;
+    Ok(Json(json!({ "parity": parity })))
+}
+
+pub(super) async fn cancel_flare_update(
+    State(app): State<Arc<App>>,
+    Extension(KeyName(key)): Extension<KeyName>,
+) -> Result<(StatusCode, Json), ApiError> {
+    let job = app.flare_update.cancel(&key)?;
+    Ok((StatusCode::ACCEPTED, Json(json!({ "job": job }))))
+}
+
+pub(super) async fn stream_flare_update(
+    State(app): State<Arc<App>>,
+) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
+    let rx = app.flare_update.subscribe();
+    let (_, cur_job, _) = app.flare_update.snapshot();
+    let initial = cur_job.map(|job| ("state", json!(job).to_string()));
+    let later = BroadcastStream::new(rx)
+        .filter_map(|res| async move { res.ok() })
+        .map(|ev| {
+            let (name, val) = flare_update::event_to_json(&ev);
             (name, val.to_string())
         });
     let events = futures_util::stream::iter(initial)

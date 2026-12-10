@@ -291,6 +291,8 @@ pub struct Config {
     pub quiet_hours: crate::quiet_hours::QuietHoursConfig,
     /// Optional read-only NUT UPS monitor & two-stage battery protection (`[ups]`).
     pub ups: crate::ups::UpsConfig,
+    /// Optional fleet-wide HyperFlare build, install, and parity verification (`[flare_update]`).
+    pub flare_update: crate::flare_update::FlareUpdateConfig,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
@@ -876,6 +878,7 @@ impl Default for Config {
             openai: OpenAiRouterConfig::default(),
             quiet_hours: crate::quiet_hours::QuietHoursConfig::default(),
             ups: crate::ups::UpsConfig::default(),
+            flare_update: crate::flare_update::FlareUpdateConfig::default(),
         }
     }
 }

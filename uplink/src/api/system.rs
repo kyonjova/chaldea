@@ -419,6 +419,7 @@ pub(super) async fn get_config(State(app): State<Arc<App>>) -> Json {
             "on_restore": cfg.ups.on_restore.as_str(),
             "restore_settle_seconds": cfg.ups.restore_settle_seconds,
         },
+        "flare_update": app.flare_update.settings(),
         "gateway_hooks": cfg
             .gateway_hooks
             .iter()

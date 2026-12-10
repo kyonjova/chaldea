@@ -3503,8 +3503,8 @@ fn every_registered_route_has_explicit_scope_classification() {
 
     assert_eq!(
         pairs.len(),
-        72,
-        "expected 72 protected (method, path) pairs in api::router(), got {}: {pairs:?}",
+        78,
+        "expected 78 protected (method, path) pairs in api::router(), got {}: {pairs:?}",
         pairs.len()
     );
     let (mut read_n, mut ctrl_n, mut admin_n) = (0usize, 0usize, 0usize);
@@ -3518,7 +3518,7 @@ fn every_registered_route_has_explicit_scope_classification() {
             KeyScope::Admin => admin_n += 1,
         }
     }
-    assert_eq!((read_n, ctrl_n, admin_n), (36, 19, 17));
+    assert_eq!((read_n, ctrl_n, admin_n), (38, 20, 20));
     // Unclassified routes fail closed to Admin.
     assert_eq!(
         required_scope_explicit(&Method::POST, "/api/future-unclassified"),
@@ -4094,5 +4094,194 @@ async fn ups_route_and_outage_actions_unload_resume_and_shutdown_cleanly() {
     );
 
     metrics_task.abort();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn fleet_flare_update_routes_enforce_scopes_atomic_rollback_and_parity() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = std::env::temp_dir().join(format!("chaldea-flare-update-api-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let state_dir = dir.join("state");
+    std::fs::create_dir_all(&state_dir).unwrap();
+    let installed_flag = dir.join("installed.flag");
+    let fail_build_flag = dir.join("fail-build.flag");
+
+    let helper_script = dir.join("fake-flare-update.sh");
+    std::fs::write(
+        &helper_script,
+        format!(
+            "#!/usr/bin/env bash\n\
+             set -euo pipefail\n\
+             phase=\"${{1:-}}\"\n\
+             case \"$phase\" in\n\
+               build)\n\
+                 echo \"[fake] building $*\"\n\
+                 if [ -f \"{}\" ]; then\n\
+                   echo \"[fake] simulated compile error\" >&2\n\
+                   exit 1\n\
+                 fi\n\
+                 echo \"CHALDEA_FLARE_BUILD_CORE_SHA=abc1234\"\n\
+                 echo \"CHALDEA_FLARE_BUILD_RECIPES_SHA=def5678\"\n\
+                 ;;\n\
+               install)\n\
+                 echo \"[fake] installing $*\"\n\
+                 touch \"{}\"\n\
+                 ;;\n\
+               verify)\n\
+                 echo \"CHALDEA_VERIFY_CORE_SHA=abc1234\"\n\
+                 echo \"CHALDEA_VERIFY_CORE_BRANCH=develop\"\n\
+                 echo \"CHALDEA_VERIFY_RECIPES_SHA=def5678\"\n\
+                 echo \"CHALDEA_VERIFY_FLARE_VERSION=flare 0.4.0 (abc1234)\"\n\
+                 echo \"CHALDEA_VERIFY_SELENE=installed\"\n\
+                 echo \"CHALDEA_VERIFY_AGENT_STATE=active\"\n\
+                 ;;\n\
+               *) exit 2 ;;\n\
+             esac\n",
+            fail_build_flag.display(),
+            installed_flag.display(),
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&helper_script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let mut keys = Keys::open(&dir).unwrap();
+    let read_secret = keys
+        .create_with_options("ro", KeyScope::Read, None)
+        .unwrap();
+    let ctrl_secret = keys
+        .create_with_options("ctl", KeyScope::Control, None)
+        .unwrap();
+    let admin_secret = keys
+        .create_with_options("adm", KeyScope::Admin, None)
+        .unwrap();
+
+    let local = crate::sys::hostname_short();
+    let mut config = Config::default();
+    config.maintenance.nodes = vec![local.clone()];
+    config.flare_update = crate::flare_update::FlareUpdateConfig {
+        enabled: true,
+        helper_cmd: vec![helper_script.to_string_lossy().into_owned()],
+        core_repo_url: "https://github.com/kyonjova/flare-local-inference.git".into(),
+        core_branch: "develop".into(),
+        skip_ls_remote: true,
+        ..crate::flare_update::FlareUpdateConfig::default()
+    };
+
+    let flare = Flare {
+        program: PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fake-flare"),
+        cluster: None,
+        environment: vec![("FAKE_FLARE_STATE".into(), state_dir.display().to_string())],
+        backend: crate::config::OrbitBackend::Cli,
+        wire: None,
+    };
+    let app = Arc::new(App::new(
+        config,
+        flare,
+        Arc::new(Store::new()),
+        keys,
+        Some("flare 0.4.0".into()),
+        state_dir.clone(),
+    ));
+    let router = router(app.clone());
+
+    // 1. Scope checks: GET allowed at read; config/start require admin; verify requires control.
+    let (st, snap) = get_json(&router, "/api/flare-update", Some(&read_secret)).await;
+    assert_eq!(st, StatusCode::OK, "{snap}");
+    assert_eq!(snap["config"]["core_branch"], "develop");
+    assert_eq!(snap["helper_installed"], true);
+
+    let (st, _) = post_json(&router, "/api/flare-update/start", &ctrl_secret, "{}").await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+    let (st, _) = post_json(&router, "/api/flare-update/verify", &read_secret, "{}").await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+
+    // 2. Config validation rejects helper_cmd injection (deny_unknown_fields) and file:// URLs.
+    let (st, _) = post_json(
+        &router,
+        "/api/flare-update/config",
+        &admin_secret,
+        r#"{"enabled":true,"helper_cmd":["/bin/sh"],"core_dir":"~/data/projects/hyperflare-inference","core_repo_url":"https://github.com/NVIDIA/hyperflare-inference.git","core_branch":"main","build_selene":true,"install_agent":true,"update_recipes":true,"recipes_nodes":"all","recipes_dir":"~/data/projects/hyperflare-recipes","recipes_repo_url":"https://github.com/local-inference-lab/hyperflare-recipes.git","recipes_branch":"main","build_timeout_seconds":1800}"#,
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+
+    let (st, _) = post_json(
+        &router,
+        "/api/flare-update/config",
+        &admin_secret,
+        r#"{"enabled":true,"core_dir":"~/data/projects/hyperflare-inference","core_repo_url":"file:///etc/passwd","core_branch":"main","build_selene":true,"install_agent":true,"update_recipes":true,"recipes_nodes":"all","recipes_dir":"~/data/projects/hyperflare-recipes","recipes_repo_url":"https://github.com/local-inference-lab/hyperflare-recipes.git","recipes_branch":"main","build_timeout_seconds":1800}"#,
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+
+    // Valid config update persists cleanly.
+    let (st, saved) = post_json(
+        &router,
+        "/api/flare-update/config",
+        &admin_secret,
+        r#"{"enabled":true,"core_dir":"~/data/projects/hyperflare-inference","core_repo_url":"https://github.com/kyonjova/flare-local-inference.git","core_branch":"develop","build_selene":true,"install_agent":true,"update_recipes":true,"recipes_nodes":"all","recipes_dir":"~/data/projects/hyperflare-recipes","recipes_repo_url":"https://github.com/local-inference-lab/hyperflare-recipes.git","recipes_branch":"main","build_timeout_seconds":900}"#,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{saved}");
+    assert_eq!(saved["config"]["build_timeout_seconds"], 900);
+    assert!(state_dir.join("flare-update.json").is_file());
+
+    // 3. Atomic Stage-1 failure: when build fails, install NEVER runs and agents_untouched stays true.
+    std::fs::write(&fail_build_flag, "1").unwrap();
+    let (st, started) = post_json(&router, "/api/flare-update/start", &admin_secret, "{}").await;
+    assert_eq!(st, StatusCode::ACCEPTED, "{started}");
+
+    let mut final_fail = serde_json::Value::Null;
+    for _ in 0..80 {
+        let (_, cur) = get_json(&router, "/api/flare-update", Some(&read_secret)).await;
+        if cur["job"]["state"] == "failed" {
+            final_fail = cur["job"].clone();
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert_eq!(final_fail["state"], "failed", "{final_fail}");
+    assert_eq!(final_fail["agents_untouched"], true);
+    assert!(
+        !installed_flag.exists(),
+        "install stage must NOT run when build stage fails"
+    );
+
+    // 4. Happy path: build -> install -> verify succeeds with parity_ok = true.
+    std::fs::remove_file(&fail_build_flag).unwrap();
+    let (st, started2) = post_json(&router, "/api/flare-update/start", &admin_secret, "{}").await;
+    assert_eq!(st, StatusCode::ACCEPTED, "{started2}");
+
+    let mut final_ok = serde_json::Value::Null;
+    for _ in 0..80 {
+        let (_, cur) = get_json(&router, "/api/flare-update", Some(&read_secret)).await;
+        if cur["job"]["state"] == "succeeded" || cur["job"]["state"] == "failed" {
+            final_ok = cur["job"].clone();
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert_eq!(final_ok["state"], "succeeded", "{final_ok}");
+    assert_eq!(final_ok["agents_untouched"], false);
+    assert_eq!(final_ok["parity_ok"], true);
+    assert!(
+        installed_flag.exists(),
+        "install stage must run after build succeeds"
+    );
+    assert_eq!(final_ok["nodes"][&local]["parity"]["core_sha"], "abc1234");
+    assert_eq!(
+        final_ok["nodes"][&local]["parity"]["recipes_sha"],
+        "def5678"
+    );
+    assert_eq!(final_ok["nodes"][&local]["parity"]["agent_state"], "active");
+
+    // 5. Standalone parity verify succeeds at control scope.
+    let (st, ver) = post_json(&router, "/api/flare-update/verify", &ctrl_secret, "{}").await;
+    assert_eq!(st, StatusCode::OK, "{ver}");
+    assert_eq!(ver["parity"]["parity_ok"], true);
+    assert_eq!(ver["parity"]["nodes"][&local]["core_sha"], "abc1234");
+
     let _ = std::fs::remove_dir_all(&dir);
 }

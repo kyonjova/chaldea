@@ -29,6 +29,10 @@
 		AuroraPowerJob,
 		AuroraPowerStatus,
 		DoctorReport,
+		FlareParityReport,
+		FlareUpdateJob,
+		FlareUpdateSettings,
+		FlareUpdateSnapshot,
 		MaintenanceJob,
 		QuietHoursConfig,
 		QuietHoursResumeMode,
@@ -112,7 +116,46 @@
 	let showConfig = $state(false);
 
 	let maintEs: EventSource | null = null;
+	let flareUpdateEs: EventSource | null = null;
 	let auditEs: EventSource | null = null;
+
+	// Fleet HyperFlare Update state
+	let flareUpdateHelperInstalled = $state(true);
+	let flareUpdateDraft = $state<FlareUpdateSettings>({
+		enabled: false,
+		core_dir: '~/data/projects/hyperflare-inference',
+		core_repo_url: 'https://github.com/NVIDIA/hyperflare-inference.git',
+		core_branch: 'main',
+		build_selene: true,
+		install_agent: true,
+		update_recipes: true,
+		recipes_nodes: 'all',
+		recipes_dir: '~/data/projects/hyperflare-recipes',
+		recipes_repo_url: 'https://github.com/local-inference-lab/hyperflare-recipes.git',
+		recipes_branch: 'main',
+		build_timeout_seconds: 1800
+	});
+	let flareUpdateJob = $state<FlareUpdateJob | null>(null);
+	let flareParity = $state<FlareParityReport | null>(null);
+	let flareUpdateShowSettings = $state(false);
+	let flareUpdateSaving = $state(false);
+	let flareUpdateBusy = $state(false);
+	let flareUpdateVerifying = $state(false);
+	let flareBranchOverride = $state('');
+	let flareCleanDirty = $state(false);
+	let flareForce = $state(false);
+	let flareActiveNodeTab = $state('');
+
+	let flareUpdateActive = $derived(
+		Boolean(
+			flareUpdateJob &&
+				['resolving', 'building', 'installing', 'verifying'].includes(flareUpdateJob.state)
+		)
+	);
+	let flareUpdateCtrlName = $derived.by(() => {
+		if (!flareUpdateJob) return null;
+		return flareUpdateJob.order.find((n) => flareUpdateJob!.nodes[n]?.role === 'controller') ?? null;
+	});
 
 	const auditCategories = [
 		'all',
@@ -219,16 +262,19 @@
 
 	onMount(() => {
 		void loadMaintenance();
+		void loadFlareUpdate();
 		void loadQuietHours();
 		void loadUpsAndPower();
 		void loadDoctorAndTools(false);
 		void loadAuditAndConfig();
 		connectMaintStream();
+		connectFlareUpdateStream();
 		connectAuditStream();
 	});
 
 	onDestroy(() => {
 		maintEs?.close();
+		flareUpdateEs?.close();
 		auditEs?.close();
 		if (qhPollTimer) {
 			clearInterval(qhPollTimer);
@@ -492,6 +538,152 @@
 		}
 	}
 
+	async function loadFlareUpdate(syncDraft = true) {
+		const res = await fetch('/api/flare-update').catch(() => null);
+		if (!res?.ok) return;
+		const data = (await res.json()) as FlareUpdateSnapshot;
+		flareUpdateHelperInstalled = Boolean(data.helper_installed);
+		flareUpdateJob = data.job ?? null;
+		flareParity = data.parity ?? null;
+		if (syncDraft && data.config) {
+			flareUpdateDraft = { ...data.config };
+		}
+		if (flareUpdateJob && !flareActiveNodeTab && flareUpdateJob.order.length > 0) {
+			flareActiveNodeTab = flareUpdateJob.order[0];
+		}
+	}
+
+	function connectFlareUpdateStream() {
+		flareUpdateEs?.close();
+		const src = new EventSource('/api/flare-update/stream');
+		flareUpdateEs = src;
+		src.addEventListener('state', (ev) => {
+			try {
+				const job = JSON.parse((ev as MessageEvent).data) as FlareUpdateJob;
+				flareUpdateJob = job;
+				if (!flareActiveNodeTab && job.order.length > 0) {
+					flareActiveNodeTab = job.order[0];
+				}
+				if (job.state === 'succeeded' || job.state === 'failed') {
+					void loadFlareUpdate(false);
+				}
+			} catch {
+				// Ignore
+			}
+		});
+		src.addEventListener('line', (ev) => {
+			try {
+				const payload = JSON.parse((ev as MessageEvent).data) as {
+					job: number;
+					node: string;
+					line: string;
+				};
+				if (flareUpdateJob && flareUpdateJob.id === payload.job && flareUpdateJob.nodes[payload.node]) {
+					const prev = flareUpdateJob.nodes[payload.node];
+					flareUpdateJob = {
+						...flareUpdateJob,
+						nodes: {
+							...flareUpdateJob.nodes,
+							[payload.node]: { ...prev, log: [...prev.log.slice(-1500), payload.line] }
+						}
+					};
+				}
+			} catch {
+				// Ignore
+			}
+		});
+	}
+
+	async function saveFlareUpdateConfig() {
+		flareUpdateSaving = true;
+		try {
+			const res = await fetch('/api/flare-update/config', {
+				method: 'POST',
+				headers: { 'Content-Type': 'application/json' },
+				body: JSON.stringify({ ...flareUpdateDraft, enabled: true })
+			});
+			const data = (await res.json().catch(() => ({}))) as {
+				config?: FlareUpdateSettings;
+				error?: string;
+			};
+			if (!res.ok) {
+				cluster.pushToast('err', data.error || `Save failed (${res.status})`);
+				return;
+			}
+			if (data.config) flareUpdateDraft = { ...data.config };
+			flareUpdateShowSettings = false;
+			cluster.pushToast(
+				'ok',
+				`Saved HyperFlare update defaults (${flareUpdateDraft.core_branch})`
+			);
+		} finally {
+			flareUpdateSaving = false;
+		}
+	}
+
+	async function runFleetFlareVerify() {
+		flareUpdateVerifying = true;
+		try {
+			const res = await fetch('/api/flare-update/verify', {
+				method: 'POST',
+				headers: { 'Content-Type': 'application/json' },
+				body: JSON.stringify({})
+			});
+			const data = (await res.json().catch(() => ({}))) as {
+				parity?: FlareParityReport;
+				error?: string;
+			};
+			if (!res.ok) {
+				cluster.pushToast('err', data.error || `Parity check failed (${res.status})`);
+				return;
+			}
+			if (data.parity) flareParity = data.parity;
+			cluster.pushToast(
+				data.parity?.parity_ok ? 'ok' : 'err',
+				data.parity?.parity_ok
+					? 'Fleet parity verified — all Sparks match'
+					: `Parity mismatch: ${data.parity?.mismatches[0] ?? 'check table'}`
+			);
+		} finally {
+			flareUpdateVerifying = false;
+		}
+	}
+
+	async function startFleetFlareUpdate() {
+		flareUpdateBusy = true;
+		try {
+			const payload: Record<string, unknown> = {
+				clean_dirty: flareCleanDirty,
+				force: flareForce
+			};
+			if (flareBranchOverride.trim()) {
+				payload.core_branch = flareBranchOverride.trim();
+			}
+			const res = await fetch('/api/flare-update/start', {
+				method: 'POST',
+				headers: { 'Content-Type': 'application/json' },
+				body: JSON.stringify(payload)
+			});
+			const data = (await res.json().catch(() => ({}))) as {
+				job?: FlareUpdateJob;
+				error?: string;
+			};
+			if (!res.ok) {
+				cluster.pushToast('err', data.error || `Fleet Flare update refused (${res.status})`);
+				return;
+			}
+			if (data.job) flareUpdateJob = data.job;
+			cluster.pushToast('ok', 'Started two-stage Fleet HyperFlare update');
+		} finally {
+			flareUpdateBusy = false;
+		}
+	}
+
+	async function cancelFleetFlareUpdate() {
+		await fetch('/api/flare-update/cancel', { method: 'POST' });
+		cluster.pushToast('warn', 'Fleet HyperFlare update cancellation requested');
+	}
+
 	function connectMaintStream() {
 		maintEs?.close();
 		const src = new EventSource('/api/maintenance/stream');
@@ -738,12 +930,23 @@
 	}
 
 	function statusColor(status: string): string {
-		if (status === 'upgraded' || status === 'rebooted' || status === 'shutdown' || status === 'pass')
+		if (
+			status === 'upgraded' ||
+			status === 'rebooted' ||
+			status === 'shutdown' ||
+			status === 'verified' ||
+			status === 'built' ||
+			status === 'installed' ||
+			status === 'pass'
+		)
 			return 'var(--c-ok)';
 		if (
 			status === 'upgrading' ||
 			status === 'rebooting' ||
 			status === 'shutting_down' ||
+			status === 'building' ||
+			status === 'installing' ||
+			status === 'verifying' ||
 			status === 'warn'
 		)
 			return 'var(--c-amber)';
@@ -961,6 +1164,343 @@
 							</button>
 						{/if}
 					</div>
+				</div>
+			{/if}
+		</section>
+
+		<!-- Fleet HyperFlare Update (flare + selene + hyperflare-recipes + Parity Verification) -->
+		<section class="cockpit-card space-y-3 p-4">
+			<div class="flex flex-col justify-between gap-3 sm:flex-row sm:items-start">
+				<div class="space-y-1">
+					<div class="flex flex-wrap items-center gap-2">
+						<Package class="h-4 w-4" style="color: var(--c-cyan)" />
+						<span class="text-xs font-bold tracking-wider uppercase" style="color: var(--c-accent)">
+							Fleet HyperFlare Update (flare · selene · recipes)
+						</span>
+						{#if flareUpdateJob}
+							<span
+								class="rounded-full px-2.5 py-0.5 font-mono text-[11px] font-semibold uppercase"
+								style="background: var(--c-surface-alt); color: {flareUpdateJob.state === 'succeeded' ? 'var(--c-ok)' : flareUpdateJob.state === 'failed' ? 'var(--c-crimson)' : 'var(--c-cyan)'}"
+							>
+								{flareUpdateJob.state.replaceAll('_', ' ')}
+							</span>
+						{/if}
+						{#if flareParity}
+							<span
+								class="rounded-full px-2 py-0.5 font-mono text-[10px] font-semibold uppercase"
+								style="background: color-mix(in srgb, {flareParity.parity_ok ? 'var(--c-ok)' : 'var(--c-amber)'} 16%, var(--c-bg)); color: {flareParity.parity_ok ? 'var(--c-ok)' : 'var(--c-amber)'}"
+							>
+								{flareParity.parity_ok ? 'Fleet Parity: MATCH' : 'Fleet Parity: DRIFT'}
+							</span>
+						{/if}
+					</div>
+					<p class="text-xs" style="color: var(--c-muted)">
+						Pins one commit SHA across all Sparks, compiles <code class="font-mono">flare</code>
+						{#if flareUpdateDraft.build_selene}+ <code class="font-mono">selene</code>{/if}
+						{#if flareUpdateDraft.update_recipes}+ <code class="font-mono">hyperflare-recipes</code> ({flareUpdateDraft.recipes_nodes}){/if}
+						in parallel, and installs <code class="font-mono">flare-agent</code> only if every Spark compiles cleanly.
+					</p>
+					<div class="flex flex-wrap items-center gap-x-3 gap-y-1 font-mono text-[11px]" style="color: var(--c-subtext)">
+						<span>Core: {flareUpdateDraft.core_repo_url.replace(/^https:\/\/github\.com\//, '')} @ <strong>{flareUpdateDraft.core_branch}</strong></span>
+						{#if flareUpdateDraft.update_recipes}
+							<span>Recipes: {flareUpdateDraft.recipes_repo_url.replace(/^https:\/\/github\.com\//, '')} @ <strong>{flareUpdateDraft.recipes_branch}</strong></span>
+						{/if}
+					</div>
+					{#if !flareUpdateHelperInstalled}
+						<p class="text-[11px]" style="color: var(--c-amber)">
+							Helper <code class="font-mono">~/.local/bin/chaldea-flare-update</code> not detected yet — run <code class="font-mono">chaldea doctor --fix</code> on the controller to sync it to all Sparks (no sudo needed).
+						</p>
+					{/if}
+				</div>
+
+				<div class="flex flex-wrap items-center gap-2">
+					<button
+						type="button"
+						class="min-h-9 rounded-xl border px-3 text-xs font-medium transition hover:bg-white/5"
+						style="border-color: var(--c-border); color: var(--c-subtext)"
+						onclick={() => (flareUpdateShowSettings = !flareUpdateShowSettings)}
+					>
+						{flareUpdateShowSettings ? 'Hide Fork Settings' : 'Fork & Branch Settings'}
+					</button>
+					<button
+						type="button"
+						class="inline-flex min-h-9 items-center gap-1.5 rounded-xl border px-3 text-xs font-semibold transition hover:bg-white/5 disabled:opacity-45"
+						style="border-color: var(--c-cyan); color: var(--c-cyan)"
+						disabled={flareUpdateVerifying || flareUpdateActive}
+						onclick={runFleetFlareVerify}
+					>
+						<ShieldCheck class="h-3.5 w-3.5" />
+						{flareUpdateVerifying ? 'Checking…' : 'Check Parity'}
+					</button>
+					{#if flareUpdateActive}
+						<button
+							type="button"
+							class="inline-flex min-h-9 items-center gap-1.5 rounded-xl border px-3.5 text-xs font-semibold"
+							style="border-color: var(--c-crimson); color: var(--c-crimson)"
+							onclick={cancelFleetFlareUpdate}
+						>
+							<Square class="h-3.5 w-3.5" /> Cancel
+						</button>
+					{:else}
+						<button
+							type="button"
+							class="inline-flex min-h-9 items-center gap-1.5 rounded-xl px-4 text-xs font-semibold transition hover:brightness-110 disabled:opacity-45"
+							style="background: var(--c-cyan); color: var(--c-bg)"
+							disabled={flareUpdateBusy || maintActive}
+							onclick={startFleetFlareUpdate}
+						>
+							<Play class="h-3.5 w-3.5" />
+							Update Fleet Flare
+						</button>
+					{/if}
+				</div>
+			</div>
+
+			<!-- Quick per-run options bar -->
+			<div class="flex flex-wrap items-center gap-3 text-xs" style="color: var(--c-muted)">
+				<label class="flex items-center gap-1.5">
+					<span>One-run branch override:</span>
+					<input
+						type="text"
+						placeholder={flareUpdateDraft.core_branch}
+						bind:value={flareBranchOverride}
+						class="w-36 rounded-lg border px-2 py-1 font-mono text-xs"
+						style="background: var(--c-bg); border-color: var(--c-border); color: var(--c-text)"
+					/>
+				</label>
+				<label class="flex cursor-pointer items-center gap-1.5 select-none">
+					<input type="checkbox" bind:checked={flareCleanDirty} class="accent-[var(--c-amber)]" />
+					<span>Clean dirty trees</span>
+				</label>
+				<label class="flex cursor-pointer items-center gap-1.5 select-none">
+					<input type="checkbox" bind:checked={flareForce} class="accent-[var(--c-accent)]" />
+					<span>Force while serving</span>
+				</label>
+			</div>
+
+			<!-- Collapsible Default Fork & Branch Settings -->
+			{#if flareUpdateShowSettings}
+				<div
+					class="space-y-3 rounded-xl border p-3.5 text-xs"
+					style="background: var(--c-bg); border-color: color-mix(in srgb, var(--c-border) 50%, transparent)"
+				>
+					<div class="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
+						<label class="space-y-1">
+							<span style="color: var(--c-muted)">Core Repo URL (NVIDIA or Fork)</span>
+							<input
+								type="text"
+								bind:value={flareUpdateDraft.core_repo_url}
+								class="w-full rounded-lg border px-2.5 py-1.5 font-mono text-xs"
+								style="background: var(--c-surface); border-color: var(--c-border); color: var(--c-text)"
+							/>
+						</label>
+						<label class="space-y-1">
+							<span style="color: var(--c-muted)">Default Core Branch</span>
+							<input
+								type="text"
+								bind:value={flareUpdateDraft.core_branch}
+								class="w-full rounded-lg border px-2.5 py-1.5 font-mono text-xs"
+								style="background: var(--c-surface); border-color: var(--c-border); color: var(--c-text)"
+							/>
+						</label>
+						<label class="space-y-1">
+							<span style="color: var(--c-muted)">Core Checkout Dir</span>
+							<input
+								type="text"
+								bind:value={flareUpdateDraft.core_dir}
+								class="w-full rounded-lg border px-2.5 py-1.5 font-mono text-xs"
+								style="background: var(--c-surface); border-color: var(--c-border); color: var(--c-text)"
+							/>
+						</label>
+						<label class="space-y-1">
+							<span style="color: var(--c-muted)">Recipes Repo URL</span>
+							<input
+								type="text"
+								bind:value={flareUpdateDraft.recipes_repo_url}
+								disabled={!flareUpdateDraft.update_recipes}
+								class="w-full rounded-lg border px-2.5 py-1.5 font-mono text-xs disabled:opacity-45"
+								style="background: var(--c-surface); border-color: var(--c-border); color: var(--c-text)"
+							/>
+						</label>
+						<label class="space-y-1">
+							<span style="color: var(--c-muted)">Recipes Branch</span>
+							<input
+								type="text"
+								bind:value={flareUpdateDraft.recipes_branch}
+								disabled={!flareUpdateDraft.update_recipes}
+								class="w-full rounded-lg border px-2.5 py-1.5 font-mono text-xs disabled:opacity-45"
+								style="background: var(--c-surface); border-color: var(--c-border); color: var(--c-text)"
+							/>
+						</label>
+						<label class="space-y-1">
+							<span style="color: var(--c-muted)">Recipes Checkout Dir</span>
+							<input
+								type="text"
+								bind:value={flareUpdateDraft.recipes_dir}
+								disabled={!flareUpdateDraft.update_recipes}
+								class="w-full rounded-lg border px-2.5 py-1.5 font-mono text-xs disabled:opacity-45"
+								style="background: var(--c-surface); border-color: var(--c-border); color: var(--c-text)"
+							/>
+						</label>
+					</div>
+
+					<div class="flex flex-wrap items-center justify-between gap-3 pt-1">
+						<div class="flex flex-wrap items-center gap-4" style="color: var(--c-subtext)">
+							<label class="flex cursor-pointer items-center gap-1.5 select-none">
+								<input type="checkbox" bind:checked={flareUpdateDraft.build_selene} class="accent-[var(--c-cyan)]" />
+								<span>Build selene-manager</span>
+							</label>
+							<label class="flex cursor-pointer items-center gap-1.5 select-none">
+								<input type="checkbox" bind:checked={flareUpdateDraft.install_agent} class="accent-[var(--c-cyan)]" />
+								<span>Run flare agent install</span>
+							</label>
+							<label class="flex cursor-pointer items-center gap-1.5 select-none">
+								<input type="checkbox" bind:checked={flareUpdateDraft.update_recipes} class="accent-[var(--c-cyan)]" />
+								<span>Update recipes + uv sync</span>
+							</label>
+							{#if flareUpdateDraft.update_recipes}
+								<label class="flex items-center gap-1.5">
+									<span style="color: var(--c-muted)">Recipes scope:</span>
+									<select
+										bind:value={flareUpdateDraft.recipes_nodes}
+										class="rounded-lg border px-2 py-1 text-xs"
+										style="background: var(--c-surface); border-color: var(--c-border); color: var(--c-text)"
+									>
+										<option value="all">All Sparks (multi-node Ignition)</option>
+										<option value="controller">Controller only</option>
+									</select>
+								</label>
+							{/if}
+						</div>
+
+						<button
+							type="button"
+							class="inline-flex min-h-9 items-center gap-1.5 rounded-xl px-4 text-xs font-semibold transition hover:brightness-110 disabled:opacity-45"
+							style="background: var(--c-accent); color: var(--c-bg)"
+							disabled={flareUpdateSaving}
+							onclick={saveFlareUpdateConfig}
+						>
+							<Save class="h-3.5 w-3.5" />
+							{flareUpdateSaving ? 'Saving…' : 'Save Defaults'}
+						</button>
+					</div>
+				</div>
+			{/if}
+
+			<!-- Active/Recent Job Banner & Error Summary -->
+			{#if flareUpdateJob?.error}
+				<div
+					class="rounded-xl border p-3 text-xs"
+					style="background: color-mix(in srgb, var(--c-crimson) 12%, var(--c-bg)); border-color: var(--c-crimson); color: var(--c-text)"
+				>
+					<div class="font-bold">
+						{flareUpdateJob.agents_untouched
+							? 'Build failed — flare-agent services were NOT touched (fleet still consistent)'
+							: 'Fleet HyperFlare update reported errors'}
+					</div>
+					<div class="mt-1 font-mono text-[11px]" style="color: var(--c-subtext)">{flareUpdateJob.error}</div>
+				</div>
+			{/if}
+
+			<!-- Fleet Parity Summary Table -->
+			{#if flareParity}
+				<div class="overflow-x-auto rounded-xl border" style="border-color: color-mix(in srgb, var(--c-border) 45%, transparent)">
+					<table class="w-full text-left font-mono text-[11px]">
+						<thead style="background: var(--c-surface-alt); color: var(--c-muted)">
+							<tr>
+								<th class="px-3 py-2">Node</th>
+								<th class="px-3 py-2">Core SHA</th>
+								<th class="px-3 py-2">Recipes SHA</th>
+								<th class="px-3 py-2">flare --version</th>
+								<th class="px-3 py-2">selene</th>
+								<th class="px-3 py-2">flare-agent</th>
+							</tr>
+						</thead>
+						<tbody class="divide-y" style="border-color: color-mix(in srgb, var(--c-border) 25%, transparent)">
+							{#each flareParity.order as nodeName (nodeName)}
+								{@const p = flareParity.nodes[nodeName]}
+								<tr style="background: var(--c-bg); color: var(--c-text)">
+									<td class="px-3 py-1.5 font-semibold">{nodeName}</td>
+									<td class="px-3 py-1.5">{p?.core_sha ?? '—'} {#if p?.core_branch}<span style="color: var(--c-muted)">({p.core_branch})</span>{/if}</td>
+									<td class="px-3 py-1.5">{p?.recipes_sha ?? '—'}</td>
+									<td class="px-3 py-1.5">{p?.flare_version ?? '—'}</td>
+									<td class="px-3 py-1.5" style="color: {p?.selene_status === 'installed' ? 'var(--c-ok)' : p?.selene_status === 'skipped' ? 'var(--c-muted)' : 'var(--c-crimson)'}">
+										{p?.selene_status ?? '—'}
+									</td>
+									<td class="px-3 py-1.5" style="color: {p?.agent_state === 'active' ? 'var(--c-ok)' : 'var(--c-amber)'}">
+										{p?.agent_state ?? '—'}
+									</td>
+								</tr>
+							{/each}
+						</tbody>
+					</table>
+					{#if flareParity.mismatches.length > 0}
+						<div class="border-t px-3 py-2 text-[11px]" style="border-color: color-mix(in srgb, var(--c-amber) 40%, transparent); color: var(--c-amber)">
+							{flareParity.mismatches.join(' · ')}
+						</div>
+					{/if}
+				</div>
+			{/if}
+
+			<!-- Live Per-Node Build & Install Logs -->
+			{#if flareUpdateJob}
+				<div class="space-y-2">
+					<div class="flex flex-wrap items-center justify-between gap-2 text-[11px]" style="color: var(--c-muted)">
+						<span class="font-semibold uppercase">
+							Job #{flareUpdateJob.id} Logs
+							{#if flareUpdateJob.target.pinned_core_sha}
+								· pinned core <code class="font-mono">{flareUpdateJob.target.pinned_core_sha.slice(0, 8)}</code>
+							{/if}
+						</span>
+						<div class="flex flex-wrap gap-1">
+							{#each flareUpdateJob.order as nodeName (nodeName)}
+								{@const ns = flareUpdateJob.nodes[nodeName]}
+								<button
+									type="button"
+									class="rounded-lg border px-2 py-0.5 font-mono text-[11px]"
+									style="
+										border-color: {flareActiveNodeTab === nodeName ? 'var(--c-cyan)' : 'var(--c-border)'};
+										color: {statusColor(ns?.status ?? 'pending')};
+									"
+									onclick={() => (flareActiveNodeTab = nodeName)}
+								>
+									{nodeName}: {ns?.status}
+								</button>
+							{/each}
+						</div>
+					</div>
+					{#if flareUpdateJob.order.length > 0}
+						<div class="hidden gap-2 lg:grid" style="grid-template-columns: repeat({Math.min(4, flareUpdateJob.order.length)}, minmax(0, 1fr))">
+							{#each flareUpdateJob.order as nodeName (nodeName)}
+								{@const ns = flareUpdateJob.nodes[nodeName]}
+								<div class="flex flex-col overflow-hidden rounded-xl border" style="background: var(--c-bg); border-color: color-mix(in srgb, var(--c-border) 40%, transparent)">
+									<div class="flex items-center justify-between border-b px-2.5 py-1.5 font-mono text-[11px]" style="background: var(--c-surface-alt); border-color: color-mix(in srgb, var(--c-border) 35%, transparent)">
+										<span class="font-bold" style="color: var(--c-text)">{nodeName}{#if nodeName === flareUpdateCtrlName} (ctrl){/if}</span>
+										<span style="color: {statusColor(ns?.status ?? 'pending')}">{ns?.status}</span>
+									</div>
+									<div class="h-44 overflow-y-auto p-2 font-mono text-[10px] leading-relaxed" style="color: var(--c-subtext)">
+										{#if ns?.log.length}
+											{#each ns.log as line, idx (idx)}
+												<div class="whitespace-pre-wrap break-all">{line}</div>
+											{/each}
+										{:else}
+											<span style="color: var(--c-muted)">Waiting…</span>
+										{/if}
+									</div>
+								</div>
+							{/each}
+						</div>
+					{/if}
+					{#if flareActiveNodeTab && flareUpdateJob.nodes[flareActiveNodeTab]}
+						{@const ns = flareUpdateJob.nodes[flareActiveNodeTab]}
+						<div class="overflow-hidden rounded-xl border lg:hidden" style="background: var(--c-bg); border-color: color-mix(in srgb, var(--c-border) 40%, transparent)">
+							<div class="h-48 overflow-y-auto p-2.5 font-mono text-[11px] leading-relaxed" style="color: var(--c-subtext)">
+								{#each ns.log as line, idx (idx)}
+									<div class="whitespace-pre-wrap break-all">{line}</div>
+								{/each}
+							</div>
+						</div>
+					{/if}
 				</div>
 			{/if}
 		</section>
@@ -2135,5 +2675,6 @@
 				>{JSON.stringify(redactedConfig, null, 2)}</pre>
 			{/if}
 		</section>
+
 	{/if}
 </div>

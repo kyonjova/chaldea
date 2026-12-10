@@ -200,6 +200,21 @@ Read-only anonymous NUT `upsd` monitor (`[ups]` in `uplink.toml`) for automatic 
 
 ---
 
+## 9c. Fleet-Wide HyperFlare Update (`flare` + `selene` + `hyperflare-recipes`)
+
+Two-stage atomic rollout (`resolving` → `building` all Sparks in parallel → `installing` peers-first only if all builds succeed → `verifying` fleet SHA/binary/agent parity).
+
+| Route | Method | Scope | Description |
+|---|---|---|---|
+| `/api/flare-update` | `GET` | `read` | Returns active `FlareUpdateSettings` (persisted in `state_dir/flare-update.json` over `[flare_update]` defaults; never exposes `helper_cmd`), `helper_installed`, current/last `job`, and latest `parity` report. |
+| `/api/flare-update/config` | `POST` | `admin` | Validates (`deny_unknown_fields`; strict `https://`/`git@` URL, branch, and path checks) and persists default fork/branch/recipes/selene/agent settings to `state_dir/flare-update.json` (`0600`). |
+| `/api/flare-update/start` | `POST` | `admin` | Starts a two-stage fleet HyperFlare update (`202 Accepted`; `409` if serving unless `force: true`, or if another maintenance/Flare job is active). Accepts optional one-run overrides (`core_repo_url`, `core_branch`, `recipes_branch`, `clean_dirty`, `force`, `nodes`). |
+| `/api/flare-update/verify` | `POST` | `control` | Runs a read-only parity probe (`chaldea-flare-update verify`) across all Sparks and returns `{ "parity": { parity_ok, mismatches, order, nodes } }`. |
+| `/api/flare-update/cancel` | `POST` | `admin` | Cancels an active fleet HyperFlare update job (`202 Accepted`). |
+| `/api/flare-update/stream` | `GET` | `read` | **SSE (`state`, `line`).** Streams live job state transitions and per-node build/install/verify log lines. |
+
+---
+
 ## 10. Activity & Audit Timeline
 
 | Route | Method | Description |

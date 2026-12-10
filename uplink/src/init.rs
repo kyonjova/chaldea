@@ -28,6 +28,7 @@ const PURGE_CLI_SCRIPT: &str = include_str!("../examples/purge/purge");
 const SPARK_UPDATE_SCRIPT: &str = include_str!("../examples/spark-update/chaldea-spark-update");
 const COMFY_CLI_SCRIPT: &str = include_str!("../examples/comfyui/comfy");
 const COMFY_SETUP_SCRIPT: &str = include_str!("../examples/comfyui/comfy-setup.sh");
+const FLARE_UPDATE_SCRIPT: &str = include_str!("../examples/flare-update/chaldea-flare-update");
 
 #[derive(Clone, Debug, Default)]
 pub struct InitOptions {
@@ -88,6 +89,7 @@ pub struct EnvironmentDiscovery {
     pub docker_path: Option<PathBuf>,
     pub purge_script: Option<PathBuf>,
     pub spark_update_helper: bool,
+    pub flare_update_helper: bool,
     pub rdma_links: Vec<RdmaLink>,
 }
 
@@ -236,6 +238,7 @@ pub fn discover_environment(
         docker_path: find_executable("docker"),
         purge_script: find_executable("chaldea-purge-all"),
         spark_update_helper: Path::new("/usr/local/bin/chaldea-spark-update").is_file(),
+        flare_update_helper: home_dir().join(".local/bin/chaldea-flare-update").is_file(),
         rdma_links: sys::read_rdma_links(),
     }
 }
@@ -1172,6 +1175,7 @@ pub enum UnsetFeature {
     OpenAi,
     QuietHours,
     Ups,
+    FlareUpdate,
     Retention,
 }
 
@@ -1184,6 +1188,7 @@ impl UnsetFeature {
             Self::OpenAi => "[openai]",
             Self::QuietHours => "[quiet_hours]",
             Self::Ups => "[ups]",
+            Self::FlareUpdate => "[flare_update]",
             Self::Retention => "[retention]",
         }
     }
@@ -1196,6 +1201,9 @@ impl UnsetFeature {
             Self::OpenAi => "unified OpenAI pass-through router (:7979)",
             Self::QuietHours => "scheduled off-hours runtime unload & optional auto-resume",
             Self::Ups => "read-only NUT UPS monitor (unload on battery + auto-shutdown)",
+            Self::FlareUpdate => {
+                "fleet-wide HyperFlare build, install & parity check (fork/branch)"
+            }
             Self::Retention => "audit log, benchmark, and detach log disk caps",
         }
     }
@@ -1233,6 +1241,7 @@ pub fn inspect_config_upgrade(table: &toml::Table) -> ConfigUpgradeReport {
         ("openai", "[openai]"),
         ("quiet_hours", "[quiet_hours]"),
         ("ups", "[ups]"),
+        ("flare_update", "[flare_update]"),
         ("retention", "[retention]"),
         ("catalog", "[catalog]"),
         ("comfy", "[comfy]"),
@@ -1255,6 +1264,7 @@ pub fn inspect_config_upgrade(table: &toml::Table) -> ConfigUpgradeReport {
         ("openai", UnsetFeature::OpenAi),
         ("quiet_hours", UnsetFeature::QuietHours),
         ("ups", UnsetFeature::Ups),
+        ("flare_update", UnsetFeature::FlareUpdate),
         ("retention", UnsetFeature::Retention),
     ] {
         if !table.contains_key(key) {
@@ -1700,6 +1710,96 @@ fn run_init_upgrade(
                         "[ups] ({}@{}:{})",
                         ups_cfg.ups_name, ups_cfg.host, ups_cfg.port
                     ));
+                }
+            }
+            UnsetFeature::FlareUpdate => {
+                if interactive
+                    && prompt_yes_no(
+                        &format!("Configure {} ({})?", feat.section_name(), feat.summary()),
+                        false,
+                    )?
+                {
+                    let core_url = prompt_line(
+                        "  HyperFlare core git URL (upstream or your fork)",
+                        crate::flare_update::DEFAULT_CORE_REPO_URL,
+                    )?;
+                    let core_branch = prompt_line(
+                        "  Default core branch (e.g. main or develop)",
+                        crate::flare_update::DEFAULT_CORE_BRANCH,
+                    )?;
+                    let core_dir = prompt_line(
+                        "  Core checkout directory on Sparks",
+                        crate::flare_update::DEFAULT_CORE_DIR,
+                    )?;
+                    let build_selene =
+                        prompt_yes_no("  Also build & install selene-manager?", true)?;
+                    let install_agent = prompt_yes_no(
+                        "  Run `flare agent install` after all builds succeed?",
+                        true,
+                    )?;
+                    let update_recipes = prompt_yes_no(
+                        "  Also update hyperflare-recipes + uv sync (heliopause/ignition)?",
+                        true,
+                    )?;
+                    let (recipes_nodes, recipes_url, recipes_branch, recipes_dir) =
+                        if update_recipes {
+                            let scope_raw = prompt_line(
+                                "  Recipes nodes (`all` for multi-node Ignition, or `controller`)",
+                                "all",
+                            )?;
+                            let scope = crate::flare_update::RecipesNodeScope::parse(&scope_raw)?;
+                            let r_url = prompt_line(
+                                "  hyperflare-recipes git URL",
+                                crate::flare_update::DEFAULT_RECIPES_REPO_URL,
+                            )?;
+                            let r_branch = prompt_line(
+                                "  hyperflare-recipes branch",
+                                crate::flare_update::DEFAULT_RECIPES_BRANCH,
+                            )?;
+                            let r_dir = prompt_line(
+                                "  hyperflare-recipes checkout directory",
+                                crate::flare_update::DEFAULT_RECIPES_DIR,
+                            )?;
+                            (scope, r_url, r_branch, r_dir)
+                        } else {
+                            (
+                                crate::flare_update::RecipesNodeScope::All,
+                                crate::flare_update::DEFAULT_RECIPES_REPO_URL.to_owned(),
+                                crate::flare_update::DEFAULT_RECIPES_BRANCH.to_owned(),
+                                crate::flare_update::DEFAULT_RECIPES_DIR.to_owned(),
+                            )
+                        };
+                    let settings = crate::flare_update::validate_settings(
+                        &crate::flare_update::FlareUpdateSettings {
+                            enabled: true,
+                            core_dir,
+                            core_repo_url: core_url,
+                            core_branch,
+                            build_selene,
+                            install_agent,
+                            update_recipes,
+                            recipes_nodes,
+                            recipes_dir,
+                            recipes_repo_url: recipes_url,
+                            recipes_branch,
+                            build_timeout_seconds: crate::flare_update::DEFAULT_BUILD_TIMEOUT_SECS,
+                        },
+                    )?;
+                    let val = toml::Value::try_from(&settings)
+                        .map_err(|e| format!("cannot serialize [flare_update]: {e}"))?;
+                    table.insert("flare_update".into(), val);
+                    changed = true;
+                    added.push(format!(
+                        "[flare_update] ({} @ {})",
+                        settings.core_repo_url, settings.core_branch
+                    ));
+                    let peers: Vec<String> = disc
+                        .nodes
+                        .iter()
+                        .map(|(n, _)| n.clone())
+                        .filter(|n| !services::is_local_node(n))
+                        .collect();
+                    sync_flare_update_peers(&peers, &disc.nodes);
                 }
             }
             UnsetFeature::Retention => {
@@ -2943,6 +3043,7 @@ pub fn collect_doctor_report(config_dir: &Path, state_dir: &Path, check_ssh: boo
         disc.comfy_script.as_ref().map(|_| "comfy"),
         disc.purge_script.as_ref().map(|_| "chaldea-purge-all"),
         disc.spark_update_helper.then_some("chaldea-spark-update"),
+        disc.flare_update_helper.then_some("chaldea-flare-update"),
     ]
     .into_iter()
     .flatten()
@@ -3032,6 +3133,8 @@ struct HelperDrift {
     spark_update_outdated: bool,
     comfy_installed: bool,
     comfy_outdated: bool,
+    flare_update_installed: bool,
+    flare_update_outdated: bool,
 }
 
 fn file_matches_embedded(path: &Path, expected: &str) -> Option<bool> {
@@ -3054,6 +3157,8 @@ fn detect_helper_drift() -> HelperDrift {
         spark_update_outdated: false,
         comfy_installed: false,
         comfy_outdated: false,
+        flare_update_installed: false,
+        flare_update_outdated: false,
     };
 
     // Cache-purge helpers
@@ -3112,7 +3217,69 @@ fn detect_helper_drift() -> HelperDrift {
         }
     }
 
+    // Fleet HyperFlare update helper (no sudo required)
+    if let Some(fu_ok) =
+        file_matches_embedded(&local_bin.join("chaldea-flare-update"), FLARE_UPDATE_SCRIPT)
+    {
+        d.flare_update_installed = true;
+        d.installed_count += 1;
+        if !fu_ok {
+            d.flare_update_outdated = true;
+            d.outdated.push("chaldea-flare-update".into());
+        }
+    }
+
     d
+}
+
+fn sync_flare_update_peers(peers: &[String], orbit_nodes: &[(String, String)]) {
+    let local_helper = home_dir().join(".local/bin/chaldea-flare-update");
+    if let Err(e) = write_executable(&local_helper, FLARE_UPDATE_SCRIPT) {
+        eprintln!(
+            "  Warning: failed to install {}: {e}",
+            local_helper.display()
+        );
+    } else {
+        println!("  Installed {} locally.", local_helper.display());
+    }
+    let b64 = encode_base64(FLARE_UPDATE_SCRIPT.as_bytes());
+    let script = format!(
+        "set -euo pipefail; \
+         mkdir -p \"$HOME/.local/bin\"; \
+         printf '%s' {b64} | base64 -d > \"$HOME/.local/bin/chaldea-flare-update.tmp\" && \
+         chmod 755 \"$HOME/.local/bin/chaldea-flare-update.tmp\" && \
+         mv \"$HOME/.local/bin/chaldea-flare-update.tmp\" \"$HOME/.local/bin/chaldea-flare-update\"",
+        b64 = shell_single_quote(&b64)
+    );
+    for peer in peers {
+        let mut ok = false;
+        for target in peer_ssh_candidates(peer, orbit_nodes) {
+            let out = Command::new("ssh")
+                .args([
+                    "-o",
+                    "BatchMode=yes",
+                    "-o",
+                    "ConnectTimeout=5",
+                    "--",
+                    &target,
+                    "bash",
+                    "-c",
+                    &script,
+                ])
+                .stdin(Stdio::null())
+                .output();
+            if let Ok(o) = out
+                && o.status.success()
+            {
+                println!("  Installed ~/.local/bin/chaldea-flare-update on peer '{peer}'.");
+                ok = true;
+                break;
+            }
+        }
+        if !ok {
+            eprintln!("  Warning: could not install chaldea-flare-update on peer '{peer}'.");
+        }
+    }
 }
 
 fn sync_comfy_cli_peers(peers: &[String], orbit_nodes: &[(String, String)]) {
@@ -3206,6 +3373,18 @@ fn run_doctor_fix(config_dir: &Path) -> Result<(), Failure> {
         },
         drift.spark_update_outdated || (drift.spark_update_installed && drift.outdated.is_empty()),
     ));
+    choices.push((
+        "flare-update",
+        "Fleet HyperFlare update helper".into(),
+        if drift.flare_update_outdated {
+            "~/.local/bin/chaldea-flare-update on local + peers (OUTDATED)".into()
+        } else if drift.flare_update_installed {
+            "~/.local/bin/chaldea-flare-update on local + peers (installed)".into()
+        } else {
+            "~/.local/bin/chaldea-flare-update on local + peers (not installed, no sudo)".into()
+        },
+        drift.flare_update_outdated || (drift.flare_update_installed && drift.outdated.is_empty()),
+    ));
     if drift.comfy_installed {
         choices.push((
             "comfy",
@@ -3244,6 +3423,7 @@ fn run_doctor_fix(config_dir: &Path) -> Result<(), Failure> {
 
     let want_purge = selected_ids.contains(&"purge");
     let want_spark_update = selected_ids.contains(&"spark-update");
+    let want_flare_update = selected_ids.contains(&"flare-update");
     let want_comfy = selected_ids.contains(&"comfy");
 
     if want_purge || want_spark_update {
@@ -3254,6 +3434,9 @@ fn run_doctor_fix(config_dir: &Path) -> Result<(), Failure> {
             &disc.nodes,
             interactive,
         )?;
+    }
+    if want_flare_update {
+        sync_flare_update_peers(&peers, &disc.nodes);
     }
     if want_comfy {
         sync_comfy_cli_peers(&peers, &disc.nodes);
@@ -3887,6 +4070,8 @@ enabled = false
 enabled = false
 [ups]
 enabled = false
+[flare_update]
+enabled = false
 [retention]
 audit_keep_files = 3
 "#;
@@ -3921,6 +4106,8 @@ enabled = false
 [quiet_hours]
 enabled = false
 [ups]
+enabled = false
+[flare_update]
 enabled = false
 [retention]
 audit_keep_files = 3

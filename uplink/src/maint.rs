@@ -248,6 +248,15 @@ impl Maintenance {
         self.inner.lock().unwrap().current.clone()
     }
 
+    pub fn is_active(&self) -> bool {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .current
+            .as_ref()
+            .is_some_and(|j| j.state.is_active())
+    }
+
     pub fn subscribe(&self) -> broadcast::Receiver<MaintEvent> {
         self.events.subscribe()
     }
@@ -418,7 +427,7 @@ async fn audit_maint(app: &App, job: &MaintenanceJob, event: &str) {
     app.record_audit("maintenance", line).await;
 }
 
-fn check_cluster_idle(app: &App, force: bool, action: &str) -> Result<(), MaintError> {
+pub(crate) fn check_cluster_idle(app: &App, force: bool, action: &str) -> Result<(), MaintError> {
     if app
         .control
         .snapshot()
@@ -426,6 +435,11 @@ fn check_cluster_idle(app: &App, force: bool, action: &str) -> Result<(), MaintE
     {
         return Err(MaintError::Conflict(
             "a cluster control operation is already running".into(),
+        ));
+    }
+    if app.flare_update.is_active() {
+        return Err(MaintError::Conflict(
+            "a fleet HyperFlare update job is already active".into(),
         ));
     }
     if force {
@@ -474,7 +488,7 @@ fn check_cluster_idle(app: &App, force: bool, action: &str) -> Result<(), MaintE
     Ok(())
 }
 
-fn resolve_target_nodes(
+pub(crate) fn resolve_target_nodes(
     app: &App,
     requested: &[String],
     local_short: &str,

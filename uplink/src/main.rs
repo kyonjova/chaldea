@@ -13,6 +13,7 @@ mod config;
 mod config_tui;
 mod control;
 mod flare;
+mod flare_update;
 mod gateway;
 mod http;
 mod init;

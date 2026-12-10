@@ -1,0 +1,1930 @@
+//! Fleet-wide HyperFlare update orchestrator (`flare` + `selene` + `hyperflare-recipes`).
+//!
+//! Executes a two-stage atomic rollout across all Sparks:
+//! 1. **Resolving:** Resolves exact commit SHA(s) once on the controller via `git ls-remote`
+//!    so every Spark checks out the exact same revision (zero mid-rollout drift).
+//! 2. **Building (parallel):** Runs `chaldea-flare-update build` across all target Sparks
+//!    simultaneously (`cargo build --locked --release` for `flare` + optional `selene`, plus
+//!    optional `hyperflare-recipes` `uv sync` + `heliopause`/`ignition` overlay). If *any*
+//!    Spark fails, the rollout halts before Stage 3 so zero `flare-agent` services are touched.
+//! 3. **Installing (peers first, controller last):** Atomically updates `~/.local/bin/flare`
+//!    (and `selene`) symlinks and runs `flare agent install`.
+//! 4. **Verifying (parallel):** Queries every Spark for `core_sha`, `recipes_sha`,
+//!    `flare --version`, `selene` status, and `flare-agent.service` active status, producing a
+//!    structured Fleet Parity Summary.
+
+use std::collections::{BTreeMap, HashMap};
+use std::fs;
+use std::os::unix::fs::PermissionsExt;
+use std::path::PathBuf;
+use std::process::Stdio;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use tokio::io::{AsyncBufReadExt, AsyncRead, BufReader};
+use tokio::process::Command;
+use tokio::sync::{broadcast, watch};
+
+use crate::api::App;
+use crate::maint::{MaintError, MaintRole, check_cluster_idle, resolve_target_nodes, shell_join};
+use crate::ssh::{candidate_targets, load_orbit_addresses};
+use crate::sys::hostname_short;
+
+const MAX_NODE_LOG_LINES: usize = 2000;
+const LS_REMOTE_TIMEOUT: Duration = Duration::from_secs(20);
+const INSTALL_TIMEOUT: Duration = Duration::from_secs(180);
+const VERIFY_TIMEOUT: Duration = Duration::from_secs(30);
+
+pub const DEFAULT_CORE_DIR: &str = "~/data/projects/hyperflare-inference";
+pub const DEFAULT_CORE_REPO_URL: &str = "https://github.com/NVIDIA/hyperflare-inference.git";
+pub const DEFAULT_CORE_BRANCH: &str = "main";
+pub const DEFAULT_RECIPES_DIR: &str = "~/data/projects/hyperflare-recipes";
+pub const DEFAULT_RECIPES_REPO_URL: &str =
+    "https://github.com/local-inference-lab/hyperflare-recipes.git";
+pub const DEFAULT_RECIPES_BRANCH: &str = "main";
+pub const DEFAULT_BUILD_TIMEOUT_SECS: u64 = 1800;
+
+fn now_millis() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as u64)
+}
+
+fn home_dir() -> PathBuf {
+    std::env::var_os("HOME").map_or_else(|| PathBuf::from("."), PathBuf::from)
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RecipesNodeScope {
+    /// Sync `hyperflare-recipes` + `heliopause`/`ignition` on all Sparks (required for multi-node Ignition).
+    #[default]
+    All,
+    /// Sync `hyperflare-recipes` only on the controller node.
+    Controller,
+}
+
+impl RecipesNodeScope {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::All => "all",
+            Self::Controller => "controller",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "all" => Ok(Self::All),
+            "controller" => Ok(Self::Controller),
+            other => Err(format!(
+                "invalid recipes_nodes '{other}' (expected \"all\" or \"controller\")"
+            )),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct FlareUpdateConfig {
+    pub enabled: bool,
+    /// Optional command override for `chaldea-flare-update` (configurable only in `uplink.toml`,
+    /// never via HTTP). Empty uses `~/.local/bin/chaldea-flare-update`.
+    pub helper_cmd: Vec<String>,
+    /// Checkout directory for `hyperflare-inference` on each Spark (absolute or `~/`).
+    pub core_dir: String,
+    /// Git remote URL (`https://...` or `git@...`) for `hyperflare-inference` or fork.
+    pub core_repo_url: String,
+    /// Default git branch to build (e.g. `"main"` or `"develop"`).
+    pub core_branch: String,
+    /// Also build and install `selene-manager` sharing `flare-cli/target`.
+    pub build_selene: bool,
+    /// Run `flare agent install` after all Sparks finish building.
+    pub install_agent: bool,
+    /// Also update `hyperflare-recipes` + `uv sync` + local `heliopause`/`ignition` overlay.
+    pub update_recipes: bool,
+    /// Which Sparks update `hyperflare-recipes` (`"all"` or `"controller"`).
+    pub recipes_nodes: RecipesNodeScope,
+    /// Checkout directory for `hyperflare-recipes` (absolute or `~/`).
+    pub recipes_dir: String,
+    /// Git remote URL (`https://...` or `git@...`) for `hyperflare-recipes` or fork.
+    pub recipes_repo_url: String,
+    /// Default git branch for `hyperflare-recipes`.
+    pub recipes_branch: String,
+    /// Per-node build stage timeout in seconds (`60..=7200`, default `1800`).
+    pub build_timeout_seconds: u64,
+    /// Internal test hook to skip network `git ls-remote` in offline unit tests.
+    #[serde(skip)]
+    pub skip_ls_remote: bool,
+}
+
+impl Default for FlareUpdateConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            helper_cmd: Vec::new(),
+            core_dir: DEFAULT_CORE_DIR.to_owned(),
+            core_repo_url: DEFAULT_CORE_REPO_URL.to_owned(),
+            core_branch: DEFAULT_CORE_BRANCH.to_owned(),
+            build_selene: true,
+            install_agent: true,
+            update_recipes: true,
+            recipes_nodes: RecipesNodeScope::All,
+            recipes_dir: DEFAULT_RECIPES_DIR.to_owned(),
+            recipes_repo_url: DEFAULT_RECIPES_REPO_URL.to_owned(),
+            recipes_branch: DEFAULT_RECIPES_BRANCH.to_owned(),
+            build_timeout_seconds: DEFAULT_BUILD_TIMEOUT_SECS,
+            skip_ls_remote: false,
+        }
+    }
+}
+
+/// Public HTTP-safe view of `FlareUpdateConfig` (never exposes or accepts `helper_cmd`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FlareUpdateSettings {
+    pub enabled: bool,
+    pub core_dir: String,
+    pub core_repo_url: String,
+    pub core_branch: String,
+    pub build_selene: bool,
+    pub install_agent: bool,
+    pub update_recipes: bool,
+    pub recipes_nodes: RecipesNodeScope,
+    pub recipes_dir: String,
+    pub recipes_repo_url: String,
+    pub recipes_branch: String,
+    pub build_timeout_seconds: u64,
+}
+
+impl Default for FlareUpdateSettings {
+    fn default() -> Self {
+        Self::from(&FlareUpdateConfig::default())
+    }
+}
+
+impl From<&FlareUpdateConfig> for FlareUpdateSettings {
+    fn from(c: &FlareUpdateConfig) -> Self {
+        Self {
+            enabled: c.enabled,
+            core_dir: c.core_dir.clone(),
+            core_repo_url: c.core_repo_url.clone(),
+            core_branch: c.core_branch.clone(),
+            build_selene: c.build_selene,
+            install_agent: c.install_agent,
+            update_recipes: c.update_recipes,
+            recipes_nodes: c.recipes_nodes,
+            recipes_dir: c.recipes_dir.clone(),
+            recipes_repo_url: c.recipes_repo_url.clone(),
+            recipes_branch: c.recipes_branch.clone(),
+            build_timeout_seconds: c.build_timeout_seconds,
+        }
+    }
+}
+
+pub fn validate_repo_url(label: &str, url: &str) -> Result<String, String> {
+    let trimmed = url.trim();
+    if trimmed.is_empty() || trimmed.len() > 256 {
+        return Err(format!("{label} must be 1..=256 characters"));
+    }
+    if !(trimmed.starts_with("https://") || trimmed.starts_with("git@")) {
+        return Err(format!(
+            "{label} must start with https:// or git@ (got '{trimmed}')"
+        ));
+    }
+    if trimmed.bytes().any(|b| {
+        !b.is_ascii_graphic()
+            || matches!(
+                b,
+                b';' | b'|'
+                    | b'&'
+                    | b'$'
+                    | b'`'
+                    | b'\''
+                    | b'"'
+                    | b'\\'
+                    | b'('
+                    | b')'
+                    | b'<'
+                    | b'>'
+                    | b'*'
+                    | b'?'
+                    | b'{'
+                    | b'}'
+                    | b'['
+                    | b']'
+                    | b'!'
+                    | b'#'
+            )
+    }) {
+        return Err(format!("{label} contains disallowed characters"));
+    }
+    if let Some(rest) = trimmed.strip_prefix("https://") {
+        let host = rest.split('/').next().unwrap_or("");
+        if host.is_empty() || !host.contains('.') || rest.len() <= host.len() + 1 {
+            return Err(format!(
+                "{label} must include a valid host and repository path"
+            ));
+        }
+    } else if let Some(rest) = trimmed.strip_prefix("git@") {
+        let (host, path) = rest
+            .split_once(':')
+            .ok_or_else(|| format!("{label} git@ URL must contain ':' separator"))?;
+        if host.is_empty() || path.is_empty() || path.starts_with('-') {
+            return Err(format!(
+                "{label} must include a valid host and repository path"
+            ));
+        }
+    }
+    Ok(trimmed.to_owned())
+}
+
+pub fn validate_branch_name(label: &str, branch: &str) -> Result<String, String> {
+    let trimmed = branch.trim();
+    if trimmed.is_empty() || trimmed.len() > 128 {
+        return Err(format!("{label} must be 1..=128 characters"));
+    }
+    if trimmed.starts_with('-')
+        || trimmed.starts_with('/')
+        || trimmed.starts_with('.')
+        || trimmed.ends_with('/')
+        || trimmed.ends_with('.')
+        || trimmed.ends_with(".lock")
+        || trimmed.contains("..")
+        || trimmed.contains("//")
+        || trimmed.contains("@{")
+    {
+        return Err(format!("invalid {label} '{trimmed}'"));
+    }
+    if !trimmed
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'/'))
+    {
+        return Err(format!("{label} contains disallowed characters"));
+    }
+    Ok(trimmed.to_owned())
+}
+
+pub fn validate_safe_dir(label: &str, dir: &str) -> Result<String, String> {
+    let trimmed = dir.trim();
+    if trimmed.is_empty() || trimmed.len() > 256 {
+        return Err(format!("{label} must be 1..=256 characters"));
+    }
+    if !(trimmed.starts_with('/') || trimmed.starts_with("~/")) {
+        return Err(format!("{label} must start with '/' or '~/'"));
+    }
+    if trimmed.split('/').any(|seg| seg == "..") {
+        return Err(format!("{label} must not contain '..' segments"));
+    }
+    if !trimmed
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'.' | b'_' | b'-' | b'~' | b'+'))
+    {
+        return Err(format!("{label} contains disallowed characters"));
+    }
+    Ok(trimmed.to_owned())
+}
+
+pub fn validate_settings(s: &FlareUpdateSettings) -> Result<FlareUpdateSettings, String> {
+    let core_dir = validate_safe_dir("core_dir", &s.core_dir)?;
+    let core_repo_url = validate_repo_url("core_repo_url", &s.core_repo_url)?;
+    let core_branch = validate_branch_name("core_branch", &s.core_branch)?;
+    let recipes_dir = validate_safe_dir("recipes_dir", &s.recipes_dir)?;
+    let recipes_repo_url = validate_repo_url("recipes_repo_url", &s.recipes_repo_url)?;
+    let recipes_branch = validate_branch_name("recipes_branch", &s.recipes_branch)?;
+    if !(60..=7200).contains(&s.build_timeout_seconds) {
+        return Err("build_timeout_seconds must be between 60 and 7200".into());
+    }
+    Ok(FlareUpdateSettings {
+        enabled: s.enabled,
+        core_dir,
+        core_repo_url,
+        core_branch,
+        build_selene: s.build_selene,
+        install_agent: s.install_agent,
+        update_recipes: s.update_recipes,
+        recipes_nodes: s.recipes_nodes,
+        recipes_dir,
+        recipes_repo_url,
+        recipes_branch,
+        build_timeout_seconds: s.build_timeout_seconds,
+    })
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FlareUpdateState {
+    Resolving,
+    Building,
+    Installing,
+    Verifying,
+    Succeeded,
+    Failed,
+    Cancelled,
+}
+
+impl FlareUpdateState {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Resolving => "resolving",
+            Self::Building => "building",
+            Self::Installing => "installing",
+            Self::Verifying => "verifying",
+            Self::Succeeded => "succeeded",
+            Self::Failed => "failed",
+            Self::Cancelled => "cancelled",
+        }
+    }
+
+    pub fn is_active(self) -> bool {
+        matches!(
+            self,
+            Self::Resolving | Self::Building | Self::Installing | Self::Verifying
+        )
+    }
+}
+
+impl std::fmt::Display for FlareUpdateState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FlareNodeStatus {
+    Pending,
+    Building,
+    Built,
+    Installing,
+    Installed,
+    Verifying,
+    Verified,
+    Failed,
+    Skipped,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FlareNodeParity {
+    pub core_sha: Option<String>,
+    pub core_branch: Option<String>,
+    pub recipes_sha: Option<String>,
+    pub flare_version: Option<String>,
+    pub selene_status: Option<String>,
+    pub agent_state: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct NodeFlareState {
+    pub name: String,
+    pub role: MaintRole,
+    pub order: usize,
+    pub status: FlareNodeStatus,
+    pub exit_code: Option<i32>,
+    pub error: Option<String>,
+    pub parity: FlareNodeParity,
+    pub log: Vec<String>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct FlareUpdateTarget {
+    pub core_dir: String,
+    pub core_repo_url: String,
+    pub core_branch: String,
+    pub pinned_core_sha: Option<String>,
+    pub build_selene: bool,
+    pub install_agent: bool,
+    pub update_recipes: bool,
+    pub recipes_nodes: RecipesNodeScope,
+    pub recipes_dir: String,
+    pub recipes_repo_url: String,
+    pub recipes_branch: String,
+    pub pinned_recipes_sha: Option<String>,
+    pub clean_dirty: bool,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct FlareUpdateJob {
+    pub id: u64,
+    pub state: FlareUpdateState,
+    pub requested_by: String,
+    pub started_at: u64,
+    pub finished_at: Option<u64>,
+    pub target: FlareUpdateTarget,
+    pub agents_untouched: bool,
+    pub parity_ok: Option<bool>,
+    pub parity_mismatches: Vec<String>,
+    pub any_failed: bool,
+    pub error: Option<String>,
+    pub order: Vec<String>,
+    pub nodes: BTreeMap<String, NodeFlareState>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct ParityReport {
+    pub checked_at: u64,
+    pub parity_ok: bool,
+    pub mismatches: Vec<String>,
+    pub order: Vec<String>,
+    pub nodes: BTreeMap<String, FlareNodeParity>,
+}
+
+#[derive(Clone, Debug)]
+pub enum FlareUpdateEvent {
+    State(Box<FlareUpdateJob>),
+    Line {
+        job: u64,
+        node: String,
+        stream: &'static str,
+        line: String,
+    },
+}
+
+pub fn event_to_json(ev: &FlareUpdateEvent) -> (&'static str, Value) {
+    match ev {
+        FlareUpdateEvent::State(job) => ("state", json!(job)),
+        FlareUpdateEvent::Line {
+            job,
+            node,
+            stream,
+            line,
+        } => (
+            "line",
+            json!({
+                "job": job,
+                "node": node,
+                "stream": stream,
+                "line": line,
+            }),
+        ),
+    }
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StartFlareUpdateRequest {
+    #[serde(default)]
+    pub core_repo_url: Option<String>,
+    #[serde(default)]
+    pub core_branch: Option<String>,
+    #[serde(default)]
+    pub core_dir: Option<String>,
+    #[serde(default)]
+    pub update_recipes: Option<bool>,
+    #[serde(default)]
+    pub recipes_nodes: Option<RecipesNodeScope>,
+    #[serde(default)]
+    pub recipes_repo_url: Option<String>,
+    #[serde(default)]
+    pub recipes_branch: Option<String>,
+    #[serde(default)]
+    pub recipes_dir: Option<String>,
+    #[serde(default)]
+    pub build_selene: Option<bool>,
+    #[serde(default)]
+    pub install_agent: Option<bool>,
+    #[serde(default)]
+    pub clean_dirty: bool,
+    #[serde(default)]
+    pub force: bool,
+    #[serde(default)]
+    pub nodes: Vec<String>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct VerifyFlareRequest {
+    #[serde(default)]
+    pub nodes: Vec<String>,
+}
+
+pub struct FlareUpdateManager {
+    state_dir: PathBuf,
+    helper_cmd: Vec<String>,
+    skip_ls_remote: bool,
+    settings: Mutex<FlareUpdateSettings>,
+    inner: Mutex<Inner>,
+    events: broadcast::Sender<FlareUpdateEvent>,
+}
+
+struct Inner {
+    next_id: u64,
+    job: Option<FlareUpdateJob>,
+    last_parity: Option<ParityReport>,
+    cancel_tx: Option<watch::Sender<bool>>,
+}
+
+impl FlareUpdateManager {
+    pub fn open(config: &FlareUpdateConfig, state_dir: PathBuf) -> Self {
+        let mut settings = FlareUpdateSettings::from(config);
+        let persisted_path = state_dir.join("flare-update.json");
+        if let Ok(raw) = fs::read_to_string(&persisted_path) {
+            match serde_json::from_str::<FlareUpdateSettings>(&raw) {
+                Ok(loaded) => match validate_settings(&loaded) {
+                    Ok(valid) => settings = valid,
+                    Err(e) => {
+                        tracing::warn!(path = %persisted_path.display(), error = %e, "ignoring invalid persisted flare-update.json");
+                    }
+                },
+                Err(e) => {
+                    tracing::warn!(path = %persisted_path.display(), error = %e, "ignoring unreadable persisted flare-update.json");
+                }
+            }
+        }
+        let (events, _) = broadcast::channel(512);
+        Self {
+            state_dir,
+            helper_cmd: config.helper_cmd.clone(),
+            skip_ls_remote: config.skip_ls_remote,
+            settings: Mutex::new(settings),
+            inner: Mutex::new(Inner {
+                next_id: 1,
+                job: None,
+                last_parity: None,
+                cancel_tx: None,
+            }),
+            events,
+        }
+    }
+
+    pub fn settings(&self) -> FlareUpdateSettings {
+        self.settings
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    pub fn update_settings(
+        &self,
+        next: FlareUpdateSettings,
+    ) -> Result<FlareUpdateSettings, String> {
+        let valid = validate_settings(&next)?;
+        fs::create_dir_all(&self.state_dir).map_err(|e| format!("cannot create state dir: {e}"))?;
+        let path = self.state_dir.join("flare-update.json");
+        let tmp = self.state_dir.join("flare-update.json.tmp");
+        let serialized = serde_json::to_string_pretty(&valid)
+            .map_err(|e| format!("cannot serialize flare-update config: {e}"))?;
+        fs::write(&tmp, serialized.as_bytes())
+            .map_err(|e| format!("cannot write {}: {e}", tmp.display()))?;
+        let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
+        fs::rename(&tmp, &path).map_err(|e| format!("cannot save {}: {e}", path.display()))?;
+        let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o600));
+        *self.settings.lock().unwrap_or_else(|e| e.into_inner()) = valid.clone();
+        Ok(valid)
+    }
+
+    pub fn helper_installed(&self) -> bool {
+        if !self.helper_cmd.is_empty() {
+            return true;
+        }
+        home_dir().join(".local/bin/chaldea-flare-update").is_file()
+    }
+
+    pub fn snapshot(
+        &self,
+    ) -> (
+        FlareUpdateSettings,
+        Option<FlareUpdateJob>,
+        Option<ParityReport>,
+    ) {
+        let settings = self.settings();
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        (settings, guard.job.clone(), guard.last_parity.clone())
+    }
+
+    pub fn is_active(&self) -> bool {
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard.job.as_ref().is_some_and(|j| j.state.is_active())
+    }
+
+    pub fn subscribe(&self) -> broadcast::Receiver<FlareUpdateEvent> {
+        self.events.subscribe()
+    }
+
+    fn emit_state(&self, job: &FlareUpdateJob) {
+        let _ = self
+            .events
+            .send(FlareUpdateEvent::State(Box::new(job.clone())));
+    }
+
+    fn update_job(&self, id: u64, f: impl FnOnce(&mut FlareUpdateJob)) -> Option<FlareUpdateJob> {
+        let snap = {
+            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let job = guard.job.as_mut()?;
+            if job.id != id {
+                return None;
+            }
+            f(job);
+            job.clone()
+        };
+        self.emit_state(&snap);
+        Some(snap)
+    }
+
+    fn append_line(&self, id: u64, node: &str, stream: &'static str, line: String) {
+        let emit = {
+            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(job) = guard.job.as_mut() else {
+                return;
+            };
+            if job.id != id {
+                return;
+            }
+            if let Some(ns) = job.nodes.get_mut(node) {
+                if ns.log.len() >= MAX_NODE_LOG_LINES {
+                    let drop_n = ns.log.len() + 1 - MAX_NODE_LOG_LINES;
+                    ns.log.drain(0..drop_n);
+                }
+                ns.log.push(line.clone());
+                true
+            } else {
+                false
+            }
+        };
+        if emit {
+            let _ = self.events.send(FlareUpdateEvent::Line {
+                job: id,
+                node: node.to_owned(),
+                stream,
+                line,
+            });
+        }
+    }
+
+    pub fn cancel(&self, requested_by: &str) -> Result<FlareUpdateJob, MaintError> {
+        let (snap, cancel_tx) = {
+            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(job) = guard.job.as_mut() else {
+                return Err(MaintError::Conflict(
+                    "no fleet Flare update job exists".into(),
+                ));
+            };
+            if !job.state.is_active() {
+                return Err(MaintError::Conflict(format!(
+                    "fleet Flare update job is already {}",
+                    job.state
+                )));
+            }
+            job.error = Some(format!("cancellation requested by {requested_by}"));
+            (job.clone(), guard.cancel_tx.clone())
+        };
+        if let Some(tx) = cancel_tx {
+            let _ = tx.send(true);
+        }
+        self.emit_state(&snap);
+        Ok(snap)
+    }
+}
+
+/// Parse `CHALDEA_VERIFY_*=value` markers emitted by `chaldea-flare-update verify`.
+pub fn parse_verify_output(lines: &[String]) -> FlareNodeParity {
+    let mut p = FlareNodeParity::default();
+    for line in lines {
+        let trimmed = line.trim();
+        let Some((k, v)) = trimmed.split_once('=') else {
+            continue;
+        };
+        let val = v.trim();
+        let opt = (!val.is_empty() && val != "-").then(|| val.to_owned());
+        match k {
+            "CHALDEA_VERIFY_CORE_SHA" => p.core_sha = opt,
+            "CHALDEA_VERIFY_CORE_BRANCH" => p.core_branch = opt,
+            "CHALDEA_VERIFY_RECIPES_SHA" => p.recipes_sha = opt,
+            "CHALDEA_VERIFY_FLARE_VERSION" => p.flare_version = opt,
+            "CHALDEA_VERIFY_SELENE" => p.selene_status = opt,
+            "CHALDEA_VERIFY_AGENT_STATE" => p.agent_state = opt,
+            _ => {}
+        }
+    }
+    p
+}
+
+/// Evaluate fleet-wide revision & binary parity across all participating Sparks.
+pub fn compute_fleet_parity(
+    nodes: &[(String, MaintRole, FlareNodeParity)],
+    update_recipes: bool,
+    recipes_nodes: RecipesNodeScope,
+    build_selene: bool,
+    install_agent: bool,
+) -> (bool, Vec<String>) {
+    let mut mismatches = Vec::new();
+    if nodes.is_empty() {
+        return (false, vec!["no nodes checked".into()]);
+    }
+
+    // 1. Core SHA parity
+    let mut core_shas: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for (name, _, p) in nodes {
+        match p.core_sha.as_deref() {
+            Some(sha) if !sha.is_empty() => {
+                core_shas
+                    .entry(sha.to_owned())
+                    .or_default()
+                    .push(name.clone());
+            }
+            _ => mismatches.push(format!("{name}: missing core git SHA")),
+        }
+    }
+    if core_shas.len() > 1 {
+        let detail = core_shas
+            .iter()
+            .map(|(sha, ns)| format!("{sha} ({})", ns.join(",")))
+            .collect::<Vec<_>>()
+            .join(" vs ");
+        mismatches.push(format!("core SHA mismatch across fleet: {detail}"));
+    }
+
+    // 2. Flare binary version parity
+    let mut flare_vers: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for (name, _, p) in nodes {
+        match p.flare_version.as_deref() {
+            Some(ver) if !ver.is_empty() => {
+                flare_vers
+                    .entry(ver.to_owned())
+                    .or_default()
+                    .push(name.clone());
+            }
+            _ => mismatches.push(format!(
+                "{name}: flare binary not found or --version failed"
+            )),
+        }
+    }
+    if flare_vers.len() > 1 {
+        let detail = flare_vers
+            .iter()
+            .map(|(ver, ns)| format!("'{ver}' ({})", ns.join(",")))
+            .collect::<Vec<_>>()
+            .join(" vs ");
+        mismatches.push(format!("flare --version mismatch across fleet: {detail}"));
+    }
+
+    // 3. Recipes SHA parity (when enabled)
+    if update_recipes {
+        let mut recipe_shas: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        for (name, role, p) in nodes {
+            if recipes_nodes == RecipesNodeScope::Controller && *role != MaintRole::Controller {
+                continue;
+            }
+            match p.recipes_sha.as_deref() {
+                Some(sha) if !sha.is_empty() && sha != "missing" && sha != "skipped" => {
+                    recipe_shas
+                        .entry(sha.to_owned())
+                        .or_default()
+                        .push(name.clone());
+                }
+                _ => mismatches.push(format!("{name}: missing hyperflare-recipes git SHA")),
+            }
+        }
+        if recipe_shas.len() > 1 {
+            let detail = recipe_shas
+                .iter()
+                .map(|(sha, ns)| format!("{sha} ({})", ns.join(",")))
+                .collect::<Vec<_>>()
+                .join(" vs ");
+            mismatches.push(format!("recipes SHA mismatch across fleet: {detail}"));
+        }
+    }
+
+    // 4. Selene binary presence (when enabled)
+    if build_selene {
+        for (name, _, p) in nodes {
+            if p.selene_status.as_deref() != Some("installed") {
+                mismatches.push(format!(
+                    "{name}: selene binary {}",
+                    p.selene_status.as_deref().unwrap_or("missing")
+                ));
+            }
+        }
+    }
+
+    // 5. flare-agent active status (when enabled)
+    if install_agent {
+        for (name, _, p) in nodes {
+            if p.agent_state.as_deref() != Some("active") {
+                mismatches.push(format!(
+                    "{name}: flare-agent is {}",
+                    p.agent_state.as_deref().unwrap_or("unknown")
+                ));
+            }
+        }
+    }
+
+    (mismatches.is_empty(), mismatches)
+}
+
+async fn resolve_remote_sha(url: &str, branch: &str) -> Result<String, String> {
+    let ref_spec = format!("refs/heads/{branch}");
+    let fut = Command::new("git")
+        .args(["ls-remote", "--heads", "--", url, &ref_spec])
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output();
+    let out = tokio::time::timeout(LS_REMOTE_TIMEOUT, fut)
+        .await
+        .map_err(|_| {
+            format!(
+                "git ls-remote {url} timed out after {}s",
+                LS_REMOTE_TIMEOUT.as_secs()
+            )
+        })?
+        .map_err(|e| format!("failed to run git ls-remote: {e}"))?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_owned();
+        return Err(format!("git ls-remote {url} {branch} failed: {stderr}"));
+    }
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let sha = stdout
+        .lines()
+        .next()
+        .and_then(|l| l.split_whitespace().next())
+        .unwrap_or("")
+        .trim();
+    if sha.len() < 7 || !sha.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(format!(
+            "branch '{branch}' not found on remote {url} (git ls-remote returned no commit SHA)"
+        ));
+    }
+    Ok(sha.to_owned())
+}
+
+fn spawn_helper_command(
+    app: &App,
+    role: MaintRole,
+    ssh_target: Option<&str>,
+    phase_args: &[String],
+) -> Result<tokio::process::Child, String> {
+    let helper_cmd = &app.flare_update.helper_cmd;
+    if role == MaintRole::Controller {
+        let (prog, mut args) = if helper_cmd.is_empty() {
+            (
+                home_dir()
+                    .join(".local/bin/chaldea-flare-update")
+                    .to_string_lossy()
+                    .into_owned(),
+                Vec::new(),
+            )
+        } else {
+            (helper_cmd[0].clone(), helper_cmd[1..].to_vec())
+        };
+        args.extend(phase_args.iter().cloned());
+        let mut cmd = Command::new(&prog);
+        cmd.args(&args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+        return cmd
+            .spawn()
+            .map_err(|e| format!("failed to spawn {prog}: {e}"));
+    }
+
+    let target = ssh_target.ok_or_else(|| "missing SSH target for peer node".to_owned())?;
+    let remote_script = if helper_cmd.is_empty() {
+        format!(
+            "\"$HOME/.local/bin/chaldea-flare-update\" {}",
+            shell_join(phase_args)
+        )
+    } else {
+        let mut full = helper_cmd.clone();
+        full.extend(phase_args.iter().cloned());
+        shell_join(&full)
+    };
+    let mut cmd = Command::new("ssh");
+    cmd.args([
+        "-o",
+        "BatchMode=yes",
+        "-o",
+        "ConnectTimeout=10",
+        "-o",
+        "ServerAliveInterval=15",
+        "-o",
+        "ServerAliveCountMax=3",
+        "--",
+        target,
+        "bash",
+        "-lc",
+        &remote_script,
+    ])
+    .stdin(Stdio::null())
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped())
+    .kill_on_drop(true);
+    cmd.spawn()
+        .map_err(|e| format!("failed to spawn ssh to {target}: {e}"))
+}
+
+async fn pump_lines<R: AsyncRead + Unpin>(
+    reader: R,
+    app: Arc<App>,
+    job_id: Option<u64>,
+    node: String,
+    stream: &'static str,
+    collected: Arc<Mutex<Vec<String>>>,
+) {
+    let mut lines = BufReader::new(reader).lines();
+    while let Ok(Some(line)) = lines.next_line().await {
+        if let Ok(mut buf) = collected.lock() {
+            buf.push(line.clone());
+        }
+        if let Some(id) = job_id {
+            app.flare_update.append_line(id, &node, stream, line);
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_node_phase(
+    app: Arc<App>,
+    job_id: Option<u64>,
+    node: &str,
+    role: MaintRole,
+    phase_args: &[String],
+    timeout: Duration,
+    cancel_rx: Option<watch::Receiver<bool>>,
+    orbit_addrs: &HashMap<String, String>,
+) -> Result<Vec<String>, (Option<i32>, String)> {
+    let targets: Vec<Option<String>> = if role == MaintRole::Controller {
+        vec![None]
+    } else {
+        let cands = candidate_targets(node, &app.config.ssh, orbit_addrs);
+        if cands.is_empty() {
+            return Err((None, format!("no SSH target resolved for peer {node}")));
+        }
+        cands.into_iter().map(Some).collect()
+    };
+
+    let mut last_err = String::new();
+    for (idx, target) in targets.iter().enumerate() {
+        if cancel_rx.as_ref().is_some_and(|rx| *rx.borrow()) {
+            return Err((None, "cancelled".into()));
+        }
+        if let (Some(id), Some(tgt)) = (job_id, target.as_deref()) {
+            if idx == 0 {
+                app.flare_update.append_line(
+                    id,
+                    node,
+                    "stdout",
+                    format!(
+                        "[chaldea] running `chaldea-flare-update {}` on {node} via ssh {tgt}",
+                        phase_args.first().map_or("", String::as_str)
+                    ),
+                );
+            } else {
+                app.flare_update.append_line(
+                    id,
+                    node,
+                    "stderr",
+                    format!("[chaldea] retrying {node} via fallback ssh target {tgt}"),
+                );
+            }
+        }
+        let mut child = match spawn_helper_command(&app, role, target.as_deref(), phase_args) {
+            Ok(c) => c,
+            Err(e) => {
+                last_err = e;
+                continue;
+            }
+        };
+        let collected = Arc::new(Mutex::new(Vec::<String>::new()));
+        let out_task = child.stdout.take().map(|r| {
+            tokio::spawn(pump_lines(
+                r,
+                app.clone(),
+                job_id,
+                node.to_owned(),
+                "stdout",
+                collected.clone(),
+            ))
+        });
+        let err_task = child.stderr.take().map(|r| {
+            tokio::spawn(pump_lines(
+                r,
+                app.clone(),
+                job_id,
+                node.to_owned(),
+                "stderr",
+                collected.clone(),
+            ))
+        });
+
+        let mut cancel_clone = cancel_rx.clone();
+        let wait_res = tokio::select! {
+            status = tokio::time::timeout(timeout, child.wait()) => {
+                match status {
+                    Ok(Ok(s)) => Ok(s),
+                    Ok(Err(e)) => Err(format!("wait failed: {e}")),
+                    Err(_) => {
+                        let _ = child.kill().await;
+                        Err(format!("timed out after {}s", timeout.as_secs()))
+                    }
+                }
+            }
+            _ = async {
+                if let Some(ref mut rx) = cancel_clone {
+                    let _ = rx.wait_for(|&c| c).await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            } => {
+                let _ = child.kill().await;
+                Err("cancelled".into())
+            }
+        };
+
+        if let Some(t) = out_task {
+            let _ = t.await;
+        }
+        if let Some(t) = err_task {
+            let _ = t.await;
+        }
+        let lines = collected.lock().map(|g| g.clone()).unwrap_or_default();
+
+        match wait_res {
+            Ok(status) if status.success() => return Ok(lines),
+            Ok(status) => {
+                let code = status.code();
+                // SSH transport failure (exit 255): retry next SSH candidate if available.
+                if role == MaintRole::Peer && code == Some(255) && idx + 1 < targets.len() {
+                    last_err = format!("ssh to {} exited 255", target.as_deref().unwrap_or(""));
+                    continue;
+                }
+                let tail = lines
+                    .iter()
+                    .rev()
+                    .find(|l| !l.trim().is_empty())
+                    .cloned()
+                    .unwrap_or_else(|| format!("exited with status {:?}", code));
+                return Err((code, tail));
+            }
+            Err(msg) => return Err((None, msg)),
+        }
+    }
+    Err((None, last_err))
+}
+
+fn build_phase_args(target: &FlareUpdateTarget, role: MaintRole) -> Vec<String> {
+    let node_updates_recipes = target.update_recipes
+        && (target.recipes_nodes == RecipesNodeScope::All || role == MaintRole::Controller);
+    let mut args = vec![
+        "build".to_owned(),
+        "--core-dir".to_owned(),
+        target.core_dir.clone(),
+        "--core-url".to_owned(),
+        target.core_repo_url.clone(),
+        "--core-branch".to_owned(),
+        target.core_branch.clone(),
+        "--build-selene".to_owned(),
+        if target.build_selene { "1" } else { "0" }.to_owned(),
+        "--update-recipes".to_owned(),
+        if node_updates_recipes { "1" } else { "0" }.to_owned(),
+        "--clean-dirty".to_owned(),
+        if target.clean_dirty { "1" } else { "0" }.to_owned(),
+    ];
+    if let Some(ref sha) = target.pinned_core_sha {
+        args.push("--core-sha".to_owned());
+        args.push(sha.clone());
+    }
+    if node_updates_recipes {
+        args.push("--recipes-dir".to_owned());
+        args.push(target.recipes_dir.clone());
+        args.push("--recipes-url".to_owned());
+        args.push(target.recipes_repo_url.clone());
+        args.push("--recipes-branch".to_owned());
+        args.push(target.recipes_branch.clone());
+        if let Some(ref sha) = target.pinned_recipes_sha {
+            args.push("--recipes-sha".to_owned());
+            args.push(sha.clone());
+        }
+    }
+    args
+}
+
+fn install_phase_args(target: &FlareUpdateTarget) -> Vec<String> {
+    vec![
+        "install".to_owned(),
+        "--core-dir".to_owned(),
+        target.core_dir.clone(),
+        "--build-selene".to_owned(),
+        if target.build_selene { "1" } else { "0" }.to_owned(),
+        "--install-agent".to_owned(),
+        if target.install_agent { "1" } else { "0" }.to_owned(),
+    ]
+}
+
+fn verify_phase_args(
+    core_dir: &str,
+    recipes_dir: &str,
+    update_recipes: bool,
+    recipes_nodes: RecipesNodeScope,
+    build_selene: bool,
+    role: MaintRole,
+) -> Vec<String> {
+    let node_updates_recipes =
+        update_recipes && (recipes_nodes == RecipesNodeScope::All || role == MaintRole::Controller);
+    vec![
+        "verify".to_owned(),
+        "--core-dir".to_owned(),
+        core_dir.to_owned(),
+        "--recipes-dir".to_owned(),
+        recipes_dir.to_owned(),
+        "--update-recipes".to_owned(),
+        if node_updates_recipes { "1" } else { "0" }.to_owned(),
+        "--build-selene".to_owned(),
+        if build_selene { "1" } else { "0" }.to_owned(),
+    ]
+}
+
+async fn audit_flare_update(app: &App, job: &FlareUpdateJob, event: &str) {
+    app.record_audit(
+        "maintenance",
+        json!({
+            "at": now_millis(),
+            "event": event,
+            "flare_update_job": job.id,
+            "state": job.state,
+            "key": job.requested_by,
+            "nodes": job.order,
+            "core_repo_url": job.target.core_repo_url,
+            "core_branch": job.target.core_branch,
+            "pinned_core_sha": job.target.pinned_core_sha,
+            "recipes_branch": job.target.recipes_branch,
+            "pinned_recipes_sha": job.target.pinned_recipes_sha,
+            "agents_untouched": job.agents_untouched,
+            "parity_ok": job.parity_ok,
+            "error": job.error,
+        }),
+    )
+    .await;
+}
+
+/// Start a two-stage atomic fleet HyperFlare update (`202 Accepted`).
+pub async fn start_update(
+    app: &Arc<App>,
+    requested_by: &str,
+    req: StartFlareUpdateRequest,
+) -> Result<FlareUpdateJob, MaintError> {
+    if app.maint.is_active() {
+        return Err(MaintError::Conflict(
+            "a fleet OS maintenance or power job is already active".into(),
+        ));
+    }
+    if app.flare_update.is_active() {
+        return Err(MaintError::Conflict(
+            "a fleet HyperFlare update job is already active".into(),
+        ));
+    }
+    check_cluster_idle(app, req.force, "fleet HyperFlare update")?;
+
+    let saved = app.flare_update.settings();
+    let merged = FlareUpdateSettings {
+        enabled: true,
+        core_dir: req.core_dir.unwrap_or(saved.core_dir),
+        core_repo_url: req.core_repo_url.unwrap_or(saved.core_repo_url),
+        core_branch: req.core_branch.unwrap_or(saved.core_branch),
+        build_selene: req.build_selene.unwrap_or(saved.build_selene),
+        install_agent: req.install_agent.unwrap_or(saved.install_agent),
+        update_recipes: req.update_recipes.unwrap_or(saved.update_recipes),
+        recipes_nodes: req.recipes_nodes.unwrap_or(saved.recipes_nodes),
+        recipes_dir: req.recipes_dir.unwrap_or(saved.recipes_dir),
+        recipes_repo_url: req.recipes_repo_url.unwrap_or(saved.recipes_repo_url),
+        recipes_branch: req.recipes_branch.unwrap_or(saved.recipes_branch),
+        build_timeout_seconds: saved.build_timeout_seconds,
+    };
+    let valid = validate_settings(&merged).map_err(MaintError::BadRequest)?;
+
+    let local_short = hostname_short();
+    let (peers, controller) = resolve_target_nodes(app, &req.nodes, &local_short)?;
+
+    let mut order = Vec::new();
+    let mut nodes = BTreeMap::new();
+    for (idx, name) in peers.iter().enumerate() {
+        order.push(name.clone());
+        nodes.insert(
+            name.clone(),
+            NodeFlareState {
+                name: name.clone(),
+                role: MaintRole::Peer,
+                order: idx,
+                status: FlareNodeStatus::Pending,
+                exit_code: None,
+                error: None,
+                parity: FlareNodeParity::default(),
+                log: Vec::new(),
+            },
+        );
+    }
+    if let Some(ctrl) = controller.as_ref() {
+        let idx = order.len();
+        order.push(ctrl.clone());
+        nodes.insert(
+            ctrl.clone(),
+            NodeFlareState {
+                name: ctrl.clone(),
+                role: MaintRole::Controller,
+                order: idx,
+                status: FlareNodeStatus::Pending,
+                exit_code: None,
+                error: None,
+                parity: FlareNodeParity::default(),
+                log: Vec::new(),
+            },
+        );
+    }
+
+    let target = FlareUpdateTarget {
+        core_dir: valid.core_dir.clone(),
+        core_repo_url: valid.core_repo_url.clone(),
+        core_branch: valid.core_branch.clone(),
+        pinned_core_sha: None,
+        build_selene: valid.build_selene,
+        install_agent: valid.install_agent,
+        update_recipes: valid.update_recipes,
+        recipes_nodes: valid.recipes_nodes,
+        recipes_dir: valid.recipes_dir.clone(),
+        recipes_repo_url: valid.recipes_repo_url.clone(),
+        recipes_branch: valid.recipes_branch.clone(),
+        pinned_recipes_sha: None,
+        clean_dirty: req.clean_dirty,
+    };
+
+    let (cancel_tx, cancel_rx) = watch::channel(false);
+    let job = {
+        let mut guard = app
+            .flare_update
+            .inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if guard.job.as_ref().is_some_and(|j| j.state.is_active()) {
+            return Err(MaintError::Conflict(
+                "a fleet HyperFlare update job is already active".into(),
+            ));
+        }
+        let id = guard.next_id;
+        guard.next_id += 1;
+        let job = FlareUpdateJob {
+            id,
+            state: FlareUpdateState::Resolving,
+            requested_by: requested_by.to_owned(),
+            started_at: now_millis(),
+            finished_at: None,
+            target,
+            agents_untouched: true,
+            parity_ok: None,
+            parity_mismatches: Vec::new(),
+            any_failed: false,
+            error: None,
+            order,
+            nodes,
+        };
+        guard.job = Some(job.clone());
+        guard.cancel_tx = Some(cancel_tx);
+        job
+    };
+    app.flare_update.emit_state(&job);
+    audit_flare_update(app, &job, "flare_update_started").await;
+
+    let app_bg = app.clone();
+    let job_id = job.id;
+    let build_timeout = Duration::from_secs(valid.build_timeout_seconds);
+    tokio::spawn(async move {
+        run_fleet_flare_update(app_bg, job_id, peers, controller, build_timeout, cancel_rx).await;
+    });
+
+    Ok(job)
+}
+
+async fn run_fleet_flare_update(
+    app: Arc<App>,
+    job_id: u64,
+    peers: Vec<String>,
+    controller: Option<String>,
+    build_timeout: Duration,
+    cancel_rx: watch::Receiver<bool>,
+) {
+    let orbit_addrs = load_orbit_addresses(app.config.ssh.orbit_config.as_deref());
+    let mut target = match app.flare_update.snapshot().1 {
+        Some(j) if j.id == job_id => j.target,
+        _ => return,
+    };
+
+    // Stage 0: Resolve exact pinned commit SHA(s) once on controller so zero drift can occur.
+    if !app.flare_update.skip_ls_remote {
+        if *cancel_rx.borrow() {
+            finish_cancelled(&app, job_id).await;
+            return;
+        }
+        match resolve_remote_sha(&target.core_repo_url, &target.core_branch).await {
+            Ok(sha) => {
+                target.pinned_core_sha = Some(sha.clone());
+                app.flare_update.update_job(job_id, |j| {
+                    j.target.pinned_core_sha = Some(sha);
+                });
+            }
+            Err(err) => {
+                finish_failed(&app, job_id, format!("failed to resolve core SHA: {err}")).await;
+                return;
+            }
+        }
+        if target.update_recipes {
+            match resolve_remote_sha(&target.recipes_repo_url, &target.recipes_branch).await {
+                Ok(sha) => {
+                    target.pinned_recipes_sha = Some(sha.clone());
+                    app.flare_update.update_job(job_id, |j| {
+                        j.target.pinned_recipes_sha = Some(sha);
+                    });
+                }
+                Err(err) => {
+                    finish_failed(
+                        &app,
+                        job_id,
+                        format!("failed to resolve recipes SHA: {err}"),
+                    )
+                    .await;
+                    return;
+                }
+            }
+        }
+    }
+
+    if *cancel_rx.borrow() {
+        finish_cancelled(&app, job_id).await;
+        return;
+    }
+
+    // Stage 1: Build ALL Sparks in parallel (peers + controller).
+    app.flare_update.update_job(job_id, |j| {
+        j.state = FlareUpdateState::Building;
+        for ns in j.nodes.values_mut() {
+            ns.status = FlareNodeStatus::Building;
+        }
+    });
+
+    let mut all_nodes: Vec<(String, MaintRole)> =
+        peers.iter().map(|n| (n.clone(), MaintRole::Peer)).collect();
+    if let Some(ref ctrl) = controller {
+        all_nodes.push((ctrl.clone(), MaintRole::Controller));
+    }
+
+    let mut build_handles = Vec::with_capacity(all_nodes.len());
+    for (node, role) in &all_nodes {
+        let app_c = app.clone();
+        let node_c = node.clone();
+        let role_c = *role;
+        let args = build_phase_args(&target, role_c);
+        let cancel_c = cancel_rx.clone();
+        let orbit_c = orbit_addrs.clone();
+        build_handles.push(tokio::spawn(async move {
+            let res = run_node_phase(
+                app_c.clone(),
+                Some(job_id),
+                &node_c,
+                role_c,
+                &args,
+                build_timeout,
+                Some(cancel_c),
+                &orbit_c,
+            )
+            .await;
+            (node_c, res)
+        }));
+    }
+
+    let mut build_failed = Vec::new();
+    for handle in build_handles {
+        if let Ok((node, res)) = handle.await {
+            match res {
+                Ok(_) => {
+                    app.flare_update.update_job(job_id, |j| {
+                        if let Some(ns) = j.nodes.get_mut(&node) {
+                            ns.status = FlareNodeStatus::Built;
+                            ns.exit_code = Some(0);
+                        }
+                    });
+                }
+                Err((code, msg)) => {
+                    build_failed.push(format!("{node}: {msg}"));
+                    app.flare_update.update_job(job_id, |j| {
+                        j.any_failed = true;
+                        if let Some(ns) = j.nodes.get_mut(&node) {
+                            ns.status = FlareNodeStatus::Failed;
+                            ns.exit_code = code;
+                            ns.error = Some(msg);
+                        }
+                    });
+                }
+            }
+        }
+    }
+
+    if *cancel_rx.borrow() {
+        finish_cancelled(&app, job_id).await;
+        return;
+    }
+    if !build_failed.is_empty() {
+        finish_failed(
+            &app,
+            job_id,
+            format!(
+                "build stage failed on {} node(s); install skipped so flare-agent services remain untouched ({})",
+                build_failed.len(),
+                build_failed.join("; ")
+            ),
+        )
+        .await;
+        return;
+    }
+
+    // Stage 2: Install binaries & restart flare-agent (peers in parallel, then controller last).
+    app.flare_update.update_job(job_id, |j| {
+        j.state = FlareUpdateState::Installing;
+        j.agents_untouched = false;
+    });
+
+    let install_args = install_phase_args(&target);
+    let mut install_failed = Vec::new();
+    if !peers.is_empty() {
+        app.flare_update.update_job(job_id, |j| {
+            for p in &peers {
+                if let Some(ns) = j.nodes.get_mut(p) {
+                    ns.status = FlareNodeStatus::Installing;
+                }
+            }
+        });
+        let mut handles = Vec::with_capacity(peers.len());
+        for peer in &peers {
+            let app_c = app.clone();
+            let node_c = peer.clone();
+            let args_c = install_args.clone();
+            let cancel_c = cancel_rx.clone();
+            let orbit_c = orbit_addrs.clone();
+            handles.push(tokio::spawn(async move {
+                let res = run_node_phase(
+                    app_c,
+                    Some(job_id),
+                    &node_c,
+                    MaintRole::Peer,
+                    &args_c,
+                    INSTALL_TIMEOUT,
+                    Some(cancel_c),
+                    &orbit_c,
+                )
+                .await;
+                (node_c, res)
+            }));
+        }
+        for h in handles {
+            if let Ok((node, res)) = h.await {
+                match res {
+                    Ok(_) => {
+                        app.flare_update.update_job(job_id, |j| {
+                            if let Some(ns) = j.nodes.get_mut(&node) {
+                                ns.status = FlareNodeStatus::Installed;
+                                ns.exit_code = Some(0);
+                            }
+                        });
+                    }
+                    Err((code, msg)) => {
+                        install_failed.push(format!("{node}: {msg}"));
+                        app.flare_update.update_job(job_id, |j| {
+                            j.any_failed = true;
+                            if let Some(ns) = j.nodes.get_mut(&node) {
+                                ns.status = FlareNodeStatus::Failed;
+                                ns.exit_code = code;
+                                ns.error = Some(msg);
+                            }
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    if *cancel_rx.borrow() {
+        finish_cancelled(&app, job_id).await;
+        return;
+    }
+
+    if let Some(ref ctrl) = controller {
+        app.flare_update.update_job(job_id, |j| {
+            if let Some(ns) = j.nodes.get_mut(ctrl) {
+                ns.status = FlareNodeStatus::Installing;
+            }
+        });
+        match run_node_phase(
+            app.clone(),
+            Some(job_id),
+            ctrl,
+            MaintRole::Controller,
+            &install_args,
+            INSTALL_TIMEOUT,
+            Some(cancel_rx.clone()),
+            &orbit_addrs,
+        )
+        .await
+        {
+            Ok(_) => {
+                app.flare_update.update_job(job_id, |j| {
+                    if let Some(ns) = j.nodes.get_mut(ctrl) {
+                        ns.status = FlareNodeStatus::Installed;
+                        ns.exit_code = Some(0);
+                    }
+                });
+            }
+            Err((code, msg)) => {
+                install_failed.push(format!("{ctrl}: {msg}"));
+                app.flare_update.update_job(job_id, |j| {
+                    j.any_failed = true;
+                    if let Some(ns) = j.nodes.get_mut(ctrl) {
+                        ns.status = FlareNodeStatus::Failed;
+                        ns.exit_code = code;
+                        ns.error = Some(msg);
+                    }
+                });
+            }
+        }
+    }
+
+    // Stage 3: Verify fleet parity across all Sparks even if an install step warned/failed
+    // so the operator sees exact installed SHAs and agent states on every Spark.
+    app.flare_update.update_job(job_id, |j| {
+        j.state = FlareUpdateState::Verifying;
+        for ns in j.nodes.values_mut() {
+            if ns.status != FlareNodeStatus::Failed {
+                ns.status = FlareNodeStatus::Verifying;
+            }
+        }
+    });
+
+    let mut verify_handles = Vec::with_capacity(all_nodes.len());
+    for (node, role) in &all_nodes {
+        let app_c = app.clone();
+        let node_c = node.clone();
+        let role_c = *role;
+        let args = verify_phase_args(
+            &target.core_dir,
+            &target.recipes_dir,
+            target.update_recipes,
+            target.recipes_nodes,
+            target.build_selene,
+            role_c,
+        );
+        let orbit_c = orbit_addrs.clone();
+        verify_handles.push(tokio::spawn(async move {
+            let res = run_node_phase(
+                app_c,
+                Some(job_id),
+                &node_c,
+                role_c,
+                &args,
+                VERIFY_TIMEOUT,
+                None,
+                &orbit_c,
+            )
+            .await;
+            (node_c, role_c, res)
+        }));
+    }
+
+    let mut parity_inputs = Vec::new();
+    let mut parity_map = BTreeMap::new();
+    for h in verify_handles {
+        if let Ok((node, role, res)) = h.await {
+            match res {
+                Ok(lines) => {
+                    let parity = parse_verify_output(&lines);
+                    parity_inputs.push((node.clone(), role, parity.clone()));
+                    parity_map.insert(node.clone(), parity.clone());
+                    app.flare_update.update_job(job_id, |j| {
+                        if let Some(ns) = j.nodes.get_mut(&node) {
+                            ns.parity = parity;
+                            if ns.status != FlareNodeStatus::Failed {
+                                ns.status = FlareNodeStatus::Verified;
+                            }
+                        }
+                    });
+                }
+                Err((code, msg)) => {
+                    let empty = FlareNodeParity::default();
+                    parity_inputs.push((node.clone(), role, empty.clone()));
+                    parity_map.insert(node.clone(), empty);
+                    app.flare_update.update_job(job_id, |j| {
+                        j.any_failed = true;
+                        if let Some(ns) = j.nodes.get_mut(&node) {
+                            ns.status = FlareNodeStatus::Failed;
+                            if ns.exit_code.is_none() {
+                                ns.exit_code = code;
+                            }
+                            if ns.error.is_none() {
+                                ns.error = Some(format!("verify failed: {msg}"));
+                            }
+                        }
+                    });
+                }
+            }
+        }
+    }
+
+    let (parity_ok, mismatches) = compute_fleet_parity(
+        &parity_inputs,
+        target.update_recipes,
+        target.recipes_nodes,
+        target.build_selene,
+        target.install_agent,
+    );
+    let report = ParityReport {
+        checked_at: now_millis(),
+        parity_ok,
+        mismatches: mismatches.clone(),
+        order: all_nodes.iter().map(|(n, _)| n.clone()).collect(),
+        nodes: parity_map,
+    };
+    {
+        let mut guard = app
+            .flare_update
+            .inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        guard.last_parity = Some(report);
+    }
+
+    if !install_failed.is_empty() || !parity_ok {
+        let mut reasons = install_failed;
+        if !parity_ok {
+            reasons.extend(mismatches.clone());
+        }
+        let err = reasons.join("; ");
+        if let Some(snap) = app.flare_update.update_job(job_id, |j| {
+            j.state = FlareUpdateState::Failed;
+            j.any_failed = true;
+            j.parity_ok = Some(parity_ok);
+            j.parity_mismatches = mismatches;
+            j.error = Some(err.clone());
+            j.finished_at = Some(now_millis());
+        }) {
+            audit_flare_update(&app, &snap, "flare_update_failed").await;
+            notify_flare_update(&app, &snap).await;
+        }
+    } else if let Some(snap) = app.flare_update.update_job(job_id, |j| {
+        j.state = FlareUpdateState::Succeeded;
+        j.parity_ok = Some(true);
+        j.parity_mismatches.clear();
+        j.finished_at = Some(now_millis());
+    }) {
+        audit_flare_update(&app, &snap, "flare_update_finished").await;
+        notify_flare_update(&app, &snap).await;
+    }
+}
+
+async fn finish_failed(app: &App, job_id: u64, err: String) {
+    if let Some(snap) = app.flare_update.update_job(job_id, |j| {
+        j.state = FlareUpdateState::Failed;
+        j.any_failed = true;
+        j.error = Some(err);
+        j.finished_at = Some(now_millis());
+    }) {
+        audit_flare_update(app, &snap, "flare_update_failed").await;
+        notify_flare_update(app, &snap).await;
+    }
+}
+
+async fn finish_cancelled(app: &App, job_id: u64) {
+    if let Some(snap) = app.flare_update.update_job(job_id, |j| {
+        j.state = FlareUpdateState::Cancelled;
+        j.finished_at = Some(now_millis());
+        for ns in j.nodes.values_mut() {
+            if matches!(
+                ns.status,
+                FlareNodeStatus::Pending | FlareNodeStatus::Building | FlareNodeStatus::Installing
+            ) {
+                ns.status = FlareNodeStatus::Skipped;
+            }
+        }
+    }) {
+        audit_flare_update(app, &snap, "flare_update_cancelled").await;
+    }
+}
+
+async fn notify_flare_update(app: &App, job: &FlareUpdateJob) {
+    if !app.config.notify.on_maintenance_ready {
+        return;
+    }
+    let (title, priority, tags, body) = if job.state == FlareUpdateState::Succeeded {
+        let sha = job
+            .nodes
+            .values()
+            .find_map(|n| n.parity.core_sha.as_deref())
+            .unwrap_or("unknown");
+        (
+            "Chaldea: Fleet HyperFlare Updated",
+            "default",
+            "rocket,white_check_mark",
+            format!(
+                "All {} Spark(s) verified in parity on {} ({sha}).",
+                job.order.len(),
+                job.target.core_branch
+            ),
+        )
+    } else {
+        (
+            "Chaldea: Fleet HyperFlare Update Failed",
+            "high",
+            "warning,rotating_light",
+            job.error
+                .clone()
+                .unwrap_or_else(|| "Fleet HyperFlare update failed".to_owned()),
+        )
+    };
+    let _ = crate::notify::send(&app.config.notify, title, priority, tags, &body).await;
+}
+
+/// Run a standalone read-only parity probe across all target Sparks without modifying any repo or service.
+pub async fn verify_fleet_parity(
+    app: &Arc<App>,
+    req: VerifyFlareRequest,
+) -> Result<ParityReport, MaintError> {
+    let settings = app.flare_update.settings();
+    let local_short = hostname_short();
+    let (peers, controller) = resolve_target_nodes(app, &req.nodes, &local_short)?;
+    let orbit_addrs = load_orbit_addresses(app.config.ssh.orbit_config.as_deref());
+
+    let mut all_nodes: Vec<(String, MaintRole)> =
+        peers.into_iter().map(|n| (n, MaintRole::Peer)).collect();
+    if let Some(ctrl) = controller {
+        all_nodes.push((ctrl, MaintRole::Controller));
+    }
+
+    let mut handles = Vec::with_capacity(all_nodes.len());
+    for (node, role) in &all_nodes {
+        let app_c = app.clone();
+        let node_c = node.clone();
+        let role_c = *role;
+        let args = verify_phase_args(
+            &settings.core_dir,
+            &settings.recipes_dir,
+            settings.update_recipes,
+            settings.recipes_nodes,
+            settings.build_selene,
+            role_c,
+        );
+        let orbit_c = orbit_addrs.clone();
+        handles.push(tokio::spawn(async move {
+            let res = run_node_phase(
+                app_c,
+                None,
+                &node_c,
+                role_c,
+                &args,
+                VERIFY_TIMEOUT,
+                None,
+                &orbit_c,
+            )
+            .await;
+            (node_c, role_c, res)
+        }));
+    }
+
+    let mut inputs = Vec::new();
+    let mut nodes_map = BTreeMap::new();
+    for h in handles {
+        if let Ok((node, role, res)) = h.await {
+            let parity = match res {
+                Ok(lines) => parse_verify_output(&lines),
+                Err(_) => FlareNodeParity::default(),
+            };
+            inputs.push((node.clone(), role, parity.clone()));
+            nodes_map.insert(node, parity);
+        }
+    }
+
+    let (parity_ok, mismatches) = compute_fleet_parity(
+        &inputs,
+        settings.update_recipes,
+        settings.recipes_nodes,
+        settings.build_selene,
+        settings.install_agent,
+    );
+    let report = ParityReport {
+        checked_at: now_millis(),
+        parity_ok,
+        mismatches,
+        order: all_nodes.into_iter().map(|(n, _)| n).collect(),
+        nodes: nodes_map,
+    };
+    {
+        let mut guard = app
+            .flare_update
+            .inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        guard.last_parity = Some(report.clone());
+    }
+    Ok(report)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validators_reject_injection_traversal_and_bad_schemes() {
+        assert!(
+            validate_repo_url(
+                "core_repo_url",
+                "https://github.com/NVIDIA/hyperflare-inference.git"
+            )
+            .is_ok()
+        );
+        assert!(
+            validate_repo_url(
+                "core_repo_url",
+                "git@github.com:kyonjova/flare-local-inference.git"
+            )
+            .is_ok()
+        );
+        assert!(validate_repo_url("core_repo_url", "file:///etc/passwd").is_err());
+        assert!(validate_repo_url("core_repo_url", "https://github.com/a/b;rm -rf /").is_err());
+        assert!(validate_repo_url("core_repo_url", "ext::sh -c id").is_err());
+
+        assert!(validate_branch_name("core_branch", "develop").is_ok());
+        assert!(validate_branch_name("core_branch", "feat/roce-ring").is_ok());
+        assert!(validate_branch_name("core_branch", "-u").is_err());
+        assert!(validate_branch_name("core_branch", "a..b").is_err());
+        assert!(validate_branch_name("core_branch", "main;id").is_err());
+
+        assert!(validate_safe_dir("core_dir", "~/data/projects/hyperflare-inference").is_ok());
+        assert!(validate_safe_dir("core_dir", "/opt/hyperflare").is_ok());
+        assert!(validate_safe_dir("core_dir", "relative/path").is_err());
+        assert!(validate_safe_dir("core_dir", "~/data/../etc").is_err());
+        assert!(validate_safe_dir("core_dir", "~/data/$(whoami)").is_err());
+    }
+
+    #[test]
+    fn compute_fleet_parity_detects_matching_and_drifted_nodes() {
+        let ok_node = |sha: &str, rec: &str| FlareNodeParity {
+            core_sha: Some(sha.into()),
+            core_branch: Some("develop".into()),
+            recipes_sha: Some(rec.into()),
+            flare_version: Some("flare 0.2.0 (abc1234)".into()),
+            selene_status: Some("installed".into()),
+            agent_state: Some("active".into()),
+        };
+
+        let matching = vec![
+            (
+                "spark-1".into(),
+                MaintRole::Peer,
+                ok_node("abc1234", "def5678"),
+            ),
+            (
+                "spark-0".into(),
+                MaintRole::Controller,
+                ok_node("abc1234", "def5678"),
+            ),
+        ];
+        let (ok, mismatches) =
+            compute_fleet_parity(&matching, true, RecipesNodeScope::All, true, true);
+        assert!(ok, "expected parity match: {mismatches:?}");
+
+        let mut drifted = matching.clone();
+        drifted[0].2.core_sha = Some("9999999".into());
+        drifted[1].2.agent_state = Some("inactive".into());
+        let (ok2, mismatches2) =
+            compute_fleet_parity(&drifted, true, RecipesNodeScope::All, true, true);
+        assert!(!ok2);
+        assert!(mismatches2.iter().any(|m| m.contains("core SHA mismatch")));
+        assert!(
+            mismatches2
+                .iter()
+                .any(|m| m.contains("flare-agent is inactive"))
+        );
+
+        // Controller-only recipes scope ignores skipped peer recipes.
+        let mut ctrl_only = matching;
+        ctrl_only[0].2.recipes_sha = Some("skipped".into());
+        let (ok3, mismatches3) =
+            compute_fleet_parity(&ctrl_only, true, RecipesNodeScope::Controller, true, true);
+        assert!(ok3, "controller-only recipes should pass: {mismatches3:?}");
+    }
+
+    #[test]
+    fn parse_verify_output_extracts_all_markers() {
+        let lines = vec![
+            "CHALDEA_VERIFY_CORE_SHA=a1b2c3d".to_owned(),
+            "CHALDEA_VERIFY_CORE_BRANCH=develop".to_owned(),
+            "CHALDEA_VERIFY_RECIPES_SHA=9f8e7d6".to_owned(),
+            "CHALDEA_VERIFY_FLARE_VERSION=flare 0.3.1 (a1b2c3d)".to_owned(),
+            "CHALDEA_VERIFY_SELENE=installed".to_owned(),
+            "CHALDEA_VERIFY_AGENT_STATE=active".to_owned(),
+        ];
+        let p = parse_verify_output(&lines);
+        assert_eq!(p.core_sha.as_deref(), Some("a1b2c3d"));
+        assert_eq!(p.core_branch.as_deref(), Some("develop"));
+        assert_eq!(p.recipes_sha.as_deref(), Some("9f8e7d6"));
+        assert_eq!(p.flare_version.as_deref(), Some("flare 0.3.1 (a1b2c3d)"));
+        assert_eq!(p.selene_status.as_deref(), Some("installed"));
+        assert_eq!(p.agent_state.as_deref(), Some("active"));
+    }
+}

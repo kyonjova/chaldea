@@ -77,6 +77,7 @@ pub struct App {
     pub openai: OpenAiRouterState,
     pub quiet_hours: QuietHoursManager,
     pub ups: crate::ups::UpsManager,
+    pub flare_update: crate::flare_update::FlareUpdateManager,
     pub audit: AuditBus,
     pub self_metrics: Arc<SelfMetrics>,
     pub config_warnings: Vec<String>,
@@ -103,6 +104,10 @@ impl App {
         ));
         let quiet_hours = QuietHoursManager::open(&config.quiet_hours, &state_directory);
         let ups = crate::ups::UpsManager::new(config.ups.clone());
+        let flare_update = crate::flare_update::FlareUpdateManager::open(
+            &config.flare_update,
+            state_directory.clone(),
+        );
         Self {
             config,
             flare,
@@ -121,6 +126,7 @@ impl App {
             openai: OpenAiRouterState::default(),
             quiet_hours,
             ups,
+            flare_update,
             audit: AuditBus::default(),
             self_metrics: Arc::new(SelfMetrics::default()),
             config_warnings: Vec::new(),
@@ -342,6 +348,8 @@ fn required_scope_explicit(method: &Method, path: &str) -> Option<KeyScope> {
         | (true, _, "/api/tools")
         | (true, _, "/api/maintenance")
         | (true, _, "/api/maintenance/stream")
+        | (true, _, "/api/flare-update")
+        | (true, _, "/api/flare-update/stream")
         | (true, _, "/api/catalog/recipes")
         | (true, _, "/api/catalog/cores")
         | (true, _, "/api/catalog/cores/inspect")
@@ -380,7 +388,8 @@ fn required_scope_explicit(method: &Method, path: &str) -> Option<KeyScope> {
         | (false, &Method::POST, "/api/full/stop")
         | (false, &Method::POST, "/api/full/restart")
         | (false, &Method::POST, "/api/quiet-hours/snooze")
-        | (false, &Method::POST, "/api/quiet-hours/run-now") => Some(KeyScope::Control),
+        | (false, &Method::POST, "/api/quiet-hours/run-now")
+        | (false, &Method::POST, "/api/flare-update/verify") => Some(KeyScope::Control),
 
         // Destructive, host-modifying, or persistent-definition mutations.
         (false, &Method::POST, "/api/cores/push")
@@ -394,6 +403,9 @@ fn required_scope_explicit(method: &Method, path: &str) -> Option<KeyScope> {
         | (false, &Method::POST, "/api/maintenance/shutdown")
         | (false, &Method::POST, "/api/maintenance/dismiss")
         | (false, &Method::POST, "/api/maintenance/cancel")
+        | (false, &Method::POST, "/api/flare-update/config")
+        | (false, &Method::POST, "/api/flare-update/start")
+        | (false, &Method::POST, "/api/flare-update/cancel")
         | (false, &Method::POST, "/api/downloads")
         | (false, &Method::POST, "/api/downloads/cancel")
         | (false, &Method::POST, "/api/models/delete")
@@ -762,6 +774,15 @@ pub fn router(app: Arc<App>) -> Router {
         )
         .route("/api/maintenance/cancel", post(jobs::cancel_maintenance))
         .route("/api/maintenance/stream", get(jobs::stream_maintenance))
+        .route("/api/flare-update", get(jobs::get_flare_update))
+        .route(
+            "/api/flare-update/config",
+            post(jobs::update_flare_update_config),
+        )
+        .route("/api/flare-update/start", post(jobs::start_flare_update))
+        .route("/api/flare-update/verify", post(jobs::verify_flare_update))
+        .route("/api/flare-update/cancel", post(jobs::cancel_flare_update))
+        .route("/api/flare-update/stream", get(jobs::stream_flare_update))
         .route("/api/catalog/recipes", get(cores::get_catalog_recipes))
         .route("/api/catalog/cores", get(cores::get_catalog_cores))
         .route(

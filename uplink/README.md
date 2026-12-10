@@ -196,6 +196,20 @@ cache.
   # on_restore = "stay_idle"              # "stay_idle" (default) | "resume_last"
   # restore_settle_seconds = 60           # stable OL wait before resume_last restarts unloaded groups
 
+  # [flare_update]                        # optional fleet-wide HyperFlare updater (editable live in Aurora -> System -> Maintenance)
+  # enabled = true
+  # core_dir = "~/data/projects/hyperflare-inference"
+  # core_repo_url = "https://github.com/NVIDIA/hyperflare-inference.git"  # or your fork
+  # core_branch = "main"                  # e.g. "develop"
+  # build_selene = true                   # also build selene-manager sharing flare-cli/target
+  # install_agent = true                  # run `flare agent install` only after all Sparks build cleanly
+  # update_recipes = true                 # also sync hyperflare-recipes + uv sync + heliopause/ignition overlay
+  # recipes_nodes = "all"                 # "all" (for multi-node Ignition) or "controller"
+  # recipes_dir = "~/data/projects/hyperflare-recipes"
+  # recipes_repo_url = "https://github.com/local-inference-lab/hyperflare-recipes.git"
+  # recipes_branch = "main"
+  # build_timeout_seconds = 1800
+
   # [retention]                           # optional disk caps for audit, benchmarks, and --detach logs
   # audit_max_bytes = 5242880             # 5 MiB per file (rotates to .1..N)
   # audit_keep_files = 3

@@ -323,6 +323,50 @@ pub fn set_config_key(table: &mut toml::Table, key: &str, raw_value: &str) -> Re
             Ok(())
         }
 
+        // [flare_update]
+        "flare_update.enabled"
+        | "flare_update.build_selene"
+        | "flare_update.install_agent"
+        | "flare_update.update_recipes" => {
+            let b = parse_bool(trimmed)?;
+            let field = key.strip_prefix("flare_update.").unwrap();
+            ensure_subtable(table, "flare_update")?.insert(field.into(), toml::Value::Boolean(b));
+            Ok(())
+        }
+        "flare_update.core_repo_url" | "flare_update.recipes_repo_url" => {
+            let field = key.strip_prefix("flare_update.").unwrap();
+            let valid = crate::flare_update::validate_repo_url(field, trimmed)?;
+            ensure_subtable(table, "flare_update")?.insert(field.into(), toml::Value::String(valid));
+            Ok(())
+        }
+        "flare_update.core_branch" | "flare_update.recipes_branch" => {
+            let field = key.strip_prefix("flare_update.").unwrap();
+            let valid = crate::flare_update::validate_branch_name(field, trimmed)?;
+            ensure_subtable(table, "flare_update")?.insert(field.into(), toml::Value::String(valid));
+            Ok(())
+        }
+        "flare_update.core_dir" | "flare_update.recipes_dir" => {
+            let field = key.strip_prefix("flare_update.").unwrap();
+            let valid = crate::flare_update::validate_safe_dir(field, trimmed)?;
+            ensure_subtable(table, "flare_update")?.insert(field.into(), toml::Value::String(valid));
+            Ok(())
+        }
+        "flare_update.recipes_nodes" => {
+            let scope = crate::flare_update::RecipesNodeScope::parse(trimmed)?;
+            ensure_subtable(table, "flare_update")?
+                .insert("recipes_nodes".into(), toml::Value::String(scope.as_str().to_owned()));
+            Ok(())
+        }
+        "flare_update.build_timeout_seconds" => {
+            let n = parse_u64(trimmed, key, 60)?;
+            if n > 7200 {
+                return Err("flare_update.build_timeout_seconds must be <= 7200".into());
+            }
+            ensure_subtable(table, "flare_update")?
+                .insert("build_timeout_seconds".into(), toml::Value::Integer(n as i64));
+            Ok(())
+        }
+
         other => Err(format!(
             "unknown config key '{other}'. Run `chaldea config show` to inspect supported keys or `chaldea config` for the interactive menu."
         )
@@ -498,6 +542,52 @@ pub fn run_show(config_dir: &Path) -> Result<(), Failure> {
     println!(
         "  astrolabe.timeout_seconds  = {}",
         cfg.astrolabe.timeout_seconds
+    );
+
+    println!("\n[flare_update]");
+    println!(
+        "  flare_update.enabled       = {}",
+        cfg.flare_update.enabled
+    );
+    println!(
+        "  flare_update.core_repo_url = {}",
+        cfg.flare_update.core_repo_url
+    );
+    println!(
+        "  flare_update.core_branch   = {}",
+        cfg.flare_update.core_branch
+    );
+    println!(
+        "  flare_update.core_dir      = {}",
+        cfg.flare_update.core_dir
+    );
+    println!(
+        "  flare_update.build_selene  = {}",
+        cfg.flare_update.build_selene
+    );
+    println!(
+        "  flare_update.install_agent = {}",
+        cfg.flare_update.install_agent
+    );
+    println!(
+        "  flare_update.update_recipes = {}",
+        cfg.flare_update.update_recipes
+    );
+    println!(
+        "  flare_update.recipes_nodes = {}",
+        cfg.flare_update.recipes_nodes.as_str()
+    );
+    println!(
+        "  flare_update.recipes_repo_url = {}",
+        cfg.flare_update.recipes_repo_url
+    );
+    println!(
+        "  flare_update.recipes_branch = {}",
+        cfg.flare_update.recipes_branch
+    );
+    println!(
+        "  flare_update.recipes_dir   = {}",
+        cfg.flare_update.recipes_dir
     );
 
     if cfg.comfy.is_some() || !cfg.services.is_empty() {
