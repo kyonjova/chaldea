@@ -4,5 +4,6 @@ node_modules/
 aurora/.svelte-kit/
 aurora/build/
 aurora/.data/
+aurora/certs/*.pem
 .env
 .env.local

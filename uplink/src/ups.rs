@@ -553,6 +553,10 @@ impl UpsManager {
             }
             _ => None,
         };
+        let shutdown_retry_in_seconds = s
+            .shutdown_retry_after
+            .and_then(|until| until.checked_duration_since(now))
+            .map(|d| d.as_secs().max(1));
         let restore_in_seconds = s.restored_at.map(|t| {
             self.config
                 .restore_settle()
@@ -592,6 +596,7 @@ impl UpsManager {
             "on_battery_since": s.on_battery_since_ms,
             "on_battery_seconds": on_battery_secs,
             "shutdown_in_seconds": shutdown_in_seconds,
+            "shutdown_retry_in_seconds": shutdown_retry_in_seconds,
             "restore_in_seconds": restore_in_seconds,
             "unloaded_for_outage": s.unloaded_for_outage,
             "shutdown_triggered": s.shutdown_triggered,

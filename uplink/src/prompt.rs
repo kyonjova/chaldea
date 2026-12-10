@@ -10,7 +10,7 @@ use std::io::{self, IsTerminal, Write};
 use std::mem::MaybeUninit;
 use std::path::{Path, PathBuf};
 
-use crate::tui::term::{Key, decode_key};
+use crate::tui::term::{Decoded, ESC_DISAMBIGUATION_MS, Key, KeyDecoder};
 
 const RESET: &str = "\x1b[0m";
 const BOLD: &str = "\x1b[1m";
@@ -82,6 +82,45 @@ fn read_raw_bytes(buf: &mut [u8]) -> io::Result<usize> {
         Err(io::Error::last_os_error())
     } else {
         Ok(n as usize)
+    }
+}
+
+fn read_decoded_key(decoder: &mut KeyDecoder) -> io::Result<Option<Key>> {
+    loop {
+        loop {
+            match decoder.pop(false) {
+                Decoded::Key(k) => return Ok(Some(k)),
+                Decoded::Ignored => continue,
+                Decoded::NeedMore => break,
+            }
+        }
+        if !decoder.is_empty() {
+            let mut pfd = libc::pollfd {
+                fd: libc::STDIN_FILENO,
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            let ready = unsafe { libc::poll(&mut pfd, 1, ESC_DISAMBIGUATION_MS) };
+            if ready > 0 && (pfd.revents & libc::POLLIN) != 0 {
+                let mut buf = [0u8; 256];
+                let n = read_raw_bytes(&mut buf)?;
+                if n > 0 {
+                    decoder.push(&buf[..n]);
+                    continue;
+                }
+            }
+            match decoder.pop(true) {
+                Decoded::Key(k) => return Ok(Some(k)),
+                Decoded::Ignored => continue,
+                Decoded::NeedMore => return Ok(None),
+            }
+        }
+        let mut buf = [0u8; 256];
+        let n = read_raw_bytes(&mut buf)?;
+        if n == 0 {
+            return Ok(None);
+        }
+        decoder.push(&buf[..n]);
     }
 }
 
@@ -408,6 +447,7 @@ pub fn prompt_checkboxes(title: &str, items: &[(String, String, bool)]) -> io::R
     let _raw = InlineRawTerm::enter()?;
     let mut stdout = io::stdout();
     let mut first_draw = true;
+    let mut decoder = KeyDecoder::default();
 
     loop {
         if !first_draw {
@@ -457,12 +497,7 @@ pub fn prompt_checkboxes(title: &str, items: &[(String, String, bool)]) -> io::R
         write!(stdout, "\r\x1b[2K  {DIM}{hint_fit}{RESET}\r\n")?;
         stdout.flush()?;
 
-        let mut buf = [0u8; 16];
-        let n = read_raw_bytes(&mut buf)?;
-        if n == 0 {
-            continue;
-        }
-        match decode_key(&buf[..n]) {
+        match read_decoded_key(&mut decoder)? {
             Some(Key::CtrlC) => {
                 return Err(io::Error::new(io::ErrorKind::Interrupted, "aborted"));
             }
@@ -515,6 +550,7 @@ pub fn prompt_select(
     let _raw = InlineRawTerm::enter()?;
     let mut stdout = io::stdout();
     let mut first_draw = true;
+    let mut decoder = KeyDecoder::default();
 
     loop {
         if !first_draw {
@@ -559,12 +595,7 @@ pub fn prompt_select(
         write!(stdout, "\r\x1b[2K  {DIM}{hint_fit}{RESET}\r\n")?;
         stdout.flush()?;
 
-        let mut buf = [0u8; 16];
-        let n = read_raw_bytes(&mut buf)?;
-        if n == 0 {
-            continue;
-        }
-        match decode_key(&buf[..n]) {
+        match read_decoded_key(&mut decoder)? {
             Some(Key::CtrlC) | Some(Key::Esc) | Some(Key::Char('q')) => return Ok(None),
             Some(Key::Up) | Some(Key::Char('k')) => {
                 cursor = if cursor == 0 {

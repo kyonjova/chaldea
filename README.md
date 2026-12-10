@@ -1,19 +1,25 @@
+<p align="center">
+  <img src="docs/images/chaldea.jpg" alt="Chaldea — Astronomical Observatory on a Snowy Mountain" width="100%" />
+</p>
+
 # Chaldea
 
 An ultra-lightweight operator console for **NVIDIA HyperFlare Orbit** clusters
 (2–4+ DGX Spark GB10 nodes or multi-GPU workstations): monitor every node, GPU,
 RDMA fabric link, and serving engine in real time; launch and switch models with
 fabric-topology awareness; manage auxiliary GPU services; browse recipes &
-published FLARE cores; and keep the fleet updated safely.
+published FLARE cores; schedule off-hours quiet windows; protect the fleet on
+UPS battery events; and keep every node updated safely.
 
 - **`uplink/` (`chaldea` binary)** — Rust 2024 backend daemon (~20–28 MiB
   steady-state RSS on a 2-worker Tokio runtime so unified memory stays free for
   KV cache) + **`chaldea top`** Corona-inspired terminal cockpit (4-Spark
   ultra-compact layout, `[v]` multi-node services modal, `[d]` graceful drain,
-  `!RDMA DOWN` and `OOM (137)` alerts). **Feature-complete (110 tests).**
+  `!RDMA DOWN` and `OOM (137)` alerts). **Feature-complete (134 tests).**
 - **`aurora/`** — Responsive desktop & mobile web dashboard (SvelteKit +
-  Tailwind CSS v4 + uPlot, Docker Compose ready) backed by Uplink's HTTP & SSE
-  API with first-run single-admin auth. **Implemented.**
+  Tailwind CSS v4 + uPlot, Docker Compose ready with `.env.example`) backed by
+  Uplink's HTTP & SSE API with first-run single-admin auth and optional
+  server-side NUT UPS power controls. **Implemented.**
 
 ---
 
@@ -46,11 +52,29 @@ published FLARE cores; and keep the fleet updated safely.
   `GET /api/catalog/inventory`, allowlisted `hf download` / `flare download` /
   `flare orbit push` with SSE progress, safe local deletion, and official
   `flare models list|remove|gc` cleanup.
-- **Safe Fleet Maintenance & Operations:** Parallel peer (`N..1`) then
-  controller (`0`) OS/firmware updates (`apt` + `fwupdmgr`) streaming per-node
-  SSE logs and pausing at an explicit reboot gate; native `tokio-rustls` TLS
-  (`chaldea tls init`); `astrolabe` benchmarks; `ntfy` alerts; and live
-  categorized audit trail (`GET /api/audit/stream`).
+- **Safe Fleet Maintenance, Power Controls & Observability:** Parallel peer
+  (`N..1`) then controller (`0`) OS/firmware updates (`apt` + `fwupdmgr`)
+  streaming per-node SSE logs and pausing at an explicit post-upgrade gate;
+  decoupled standalone or post-upgrade fleet/node **Reboot** and **Shutdown**
+  (peers-first, controller-last); scoped & expiring API keys (`read < control <
+  admin`); structured `tracing` logs + `/api/self-metrics`; auto-upgrading
+  `chaldea init` & `chaldea doctor`; native `tokio-rustls` TLS (`chaldea tls
+  init`); `astrolabe` benchmarks; `ntfy` alerts; and live categorized audit
+  trail (`GET /api/audit/stream`).
+- **Scheduled Quiet Hours (`[quiet_hours]`):** Runtime-only off-hours unload of
+  running Flare groups and controllable AI services (plus optional page-cache
+  drop) on user-selected days/hours to reclaim unified RAM and reduce idle draw
+  — never deleting model weights or cores on disk, deferring while active
+  inference runs, with optional auto-resume (`last_running` or `saved_groups`)
+  and one-click Aurora snooze/run-now overrides.
+- **NUT UPS Battery Protection & Remote Wake (`[ups]`, Aurora Power):**
+  Read-only NUT `upsd` monitoring on Uplink (treats `ERR DATA-STALE` as inert;
+  debounces brief flickers → immediately unloads inference & services →
+  triggers graceful fleet shutdown on timer, `LB`, `FSD`, or `low_battery_pct`
+  → configurable `stay_idle` / `resume_last` on restore), paired with Aurora
+  server-side **Wake Fleet** and **Graceful Power-Cycle** (e.g. CyberPower
+  `shutdown.return` with Spark BIOS *Restore on AC Power Loss*) strictly behind
+  Aurora auth.
 - **Unified OpenAI Pass-Through Router & Gateway Sync (`[openai]`, `[[gateway_hook]]`):**
   Optional dedicated inference listener serving `GET /v1/models`, `GET /v1/models/{id}`,
   and zero-buffering streaming completions routed across active rank-0 replicas

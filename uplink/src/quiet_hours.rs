@@ -139,7 +139,7 @@ pub struct QuietHoursConfig {
     pub stop_services: bool,
     /// Run `[uplink].pre_start` page-cache drop helper after unloading.
     pub purge_caches: bool,
-    /// Graceful inference drain timeout before stopping a busy group (`1..=3600` seconds).
+    /// Graceful inference drain timeout before stopping a busy group (`5..=1800` seconds).
     pub drain_timeout_seconds: u64,
     /// Whether to force-stop a group if requests are still active after `drain_timeout_seconds`.
     pub force_after_drain: bool,

@@ -954,6 +954,7 @@ export interface UplinkUpsStatus {
 	on_battery_since?: number | null;
 	on_battery_seconds?: number | null;
 	shutdown_in_seconds?: number | null;
+	shutdown_retry_in_seconds?: number | null;
 	restore_in_seconds?: number | null;
 	unloaded_for_outage: boolean;
 	shutdown_triggered: boolean;

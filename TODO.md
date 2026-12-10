@@ -1,7 +1,7 @@
 # Chaldea TODO
 
 Design and the reasons behind it: [docs/design.md](docs/design.md). Uplink
-usage: [uplink/README.md](uplink/README.md). Updated 2026-12-08.
+usage: [uplink/README.md](uplink/README.md). Updated 2026-12-10.
 
 ## State
 
@@ -17,8 +17,9 @@ a Corona-inspired multi-node terminal cockpit over Uplink with interactive
 model switching, auxiliary services, benchmarks, theme picker, cancellation,
 and live log streaming.
 
-110 unit and integration tests pass on the development machine (control tests
-against `uplink/tests/fake-flare` with `FAKE_FLARE_STATE`). Core Uplink routes,
+134 Rust unit/integration tests and 3 Aurora Node server tests pass on the
+development machine (control tests against `uplink/tests/fake-flare` with
+`FAKE_FLARE_STATE`). Core Uplink routes,
 TLS, 4-node NVML/SSH/RDMA telemetry, 4-node passwordless cache purge, TP4
 launch + live Engram/MTP Prometheus + ping + busy-stop/graceful-drain guards,
 `chaldea doctor --fix` helper sync, `/api/tools?check_updates=1`, HTTPS
@@ -343,10 +344,27 @@ start/stop script.
         supporting outbound `webhook` (`POST`/`PUT`, `chaldea` JSON or `empty` payload,
         `http://` TCP & `https://` `curl -K` auth) and `command` hooks, surfaced in Aurora's
         Models page (Unified Endpoint bar + Sync Gateways button) and System audit/config views.
-      - [ ] **Scheduled quiet hours / off-hours unload (future):** User-configured
-        day/hour schedules (e.g., 02:00–08:00 America/New_York) to gracefully stop
-        running Flare groups and AI services (ComfyUI, HTTP services) plus optional
-        OS page-cache purge to free unified RAM and lower Spark idle power draw —
-        never deleting cores or model files on disk, respecting active requests
-        (drain/defer when busy), with optional wake-up reload of a chosen or
-        previously running stack and one-click Aurora pause/override.
+      - [x] **Scheduled quiet hours / off-hours unload (`quiet_hours.rs`, `[quiet_hours]`):**
+        User-configured day/hour schedules (e.g., 02:00–08:00 local time) to
+        gracefully stop running Flare groups and controllable AI services plus
+        optional OS page-cache purge to free unified RAM and lower Spark idle
+        power draw — never deleting cores or model files on disk, deferring
+        when active inference runs, with optional wake-up reload
+        (`last_running` or `saved_groups`) and one-click Aurora snooze/run-now
+        overrides.
+      - [x] **Architectural hardening & config lifecycle:** Scoped & expiring API
+        keys (`read < control < admin`, `chaldea key scope|expire`), typed domain
+        enums + restart-safe operation reconciliation, structured `tracing` logs
+        + `/api/self-metrics` (Prometheus & JSON), `schema_version = 1` +
+        forward-compatible unknown-field warnings (`--strict-config`), unified
+        `reqwest`/`rustls` HTTP client, modular `uplink/src/api/*` layout,
+        non-destructive auto-upgrading `chaldea init`, `chaldea doctor`
+        `config_features` check, and post-update reminders in `chaldea update`.
+      - [x] **Decoupled fleet power controls & NUT UPS protection (`ups.rs`, `aurora/src/lib/server/power.ts`):**
+        Standalone and post-upgrade fleet/node reboot & shutdown (`POST /api/maintenance/{reboot,shutdown}`,
+        peers-first then controller, busy-workload guards), read-only NUT `upsd`
+        monitor (`[ups]`, `GET /api/ups`, inert `ERR DATA-STALE`, debounce →
+        immediate unload → timed/`LB`/`FSD`/`low_battery_pct` shutdown →
+        configurable `stay_idle`/`resume_last` restore), and Aurora server-side
+        NUT/webhook **Wake Fleet** & **Graceful Power-Cycle** (`AURORA_NUT_*`,
+        `.env.example`, `/data/power.json`).

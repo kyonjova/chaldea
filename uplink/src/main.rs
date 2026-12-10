@@ -1446,7 +1446,7 @@ fn run(cli: Cli) -> Result<ExitCode, Failure> {
             Ok(ExitCode::SUCCESS)
         }
         Command::Update(args) => {
-            run_self_update(args)?;
+            run_self_update(&directory, args)?;
             Ok(ExitCode::SUCCESS)
         }
         Command::Top(top) => {
@@ -1567,7 +1567,24 @@ fn resolve_install_target(repo: &Path) -> PathBuf {
     default_local
 }
 
-fn run_self_update(args: UpdateArgs) -> Result<(), Failure> {
+fn post_update_hints(config_dir: &Path) -> Vec<String> {
+    if config_dir.join("uplink.toml").is_file() {
+        vec![
+            "Next steps:".to_owned(),
+            "  • Review new optional features (non-destructive):  chaldea init".to_owned(),
+            "  • Verify config & sync helper scripts/sudoers:     chaldea doctor  (or `chaldea doctor --fix`)"
+                .to_owned(),
+        ]
+    } else {
+        vec![
+            "Next steps:".to_owned(),
+            "  • Create initial configuration:                    chaldea init".to_owned(),
+            "  • Verify environment:                              chaldea doctor".to_owned(),
+        ]
+    }
+}
+
+fn run_self_update(config_dir: &Path, args: UpdateArgs) -> Result<(), Failure> {
     use std::os::unix::fs::PermissionsExt;
 
     let repo = find_chaldea_repo(args.repo.as_deref())?;
@@ -1662,6 +1679,10 @@ fn run_self_update(args: UpdateArgs) -> Result<(), Failure> {
         let _ = std::process::Command::new(&install_dest)
             .args(["uplink", "status"])
             .status();
+    }
+    println!();
+    for line in post_update_hints(config_dir) {
+        println!("{line}");
     }
     Ok(())
 }
@@ -1997,12 +2018,15 @@ mod tests {
         fs::create_dir_all(&dir).unwrap();
 
         // Non-git directory fails cleanly.
-        let err = run_self_update(UpdateArgs {
-            repo: Some(dir.clone()),
-            allow_dirty: false,
-            force: false,
-            no_restart: true,
-        })
+        let err = run_self_update(
+            &dir,
+            UpdateArgs {
+                repo: Some(dir.clone()),
+                allow_dirty: false,
+                force: false,
+                no_restart: true,
+            },
+        )
         .unwrap_err();
         assert!(!err.to_string().is_empty());
 
@@ -2029,17 +2053,40 @@ mod tests {
         run_git(&["commit", "-q", "-m", "init"]);
         fs::write(dir.join("dirty.txt"), "uncommitted").unwrap();
 
-        let err = run_self_update(UpdateArgs {
-            repo: Some(dir.clone()),
-            allow_dirty: false,
-            force: false,
-            no_restart: true,
-        })
+        let err = run_self_update(
+            &dir,
+            UpdateArgs {
+                repo: Some(dir.clone()),
+                allow_dirty: false,
+                force: false,
+                no_restart: true,
+            },
+        )
         .unwrap_err();
         assert!(
             err.to_string().contains("uncommitted changes"),
             "unexpected error: {err}"
         );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn post_update_hints_remind_init_and_doctor() {
+        let dir = std::env::temp_dir().join(format!("chaldea-update-hints-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let fresh = post_update_hints(&dir).join("\n");
+        assert!(fresh.contains("chaldea init"));
+        assert!(fresh.contains("chaldea doctor"));
+        assert!(fresh.contains("Create initial configuration"));
+
+        fs::write(dir.join("uplink.toml"), "schema_version = 1\n").unwrap();
+        let existing = post_update_hints(&dir).join("\n");
+        assert!(existing.contains("chaldea init"));
+        assert!(existing.contains("chaldea doctor --fix"));
+        assert!(existing.contains("non-destructive"));
+
         let _ = fs::remove_dir_all(&dir);
     }
 }

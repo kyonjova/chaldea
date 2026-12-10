@@ -38,18 +38,36 @@ chaldea uplink status
 
 ---
 
-## 2. Upgrading the Binary
+## 2. Upgrading the Binary & Config
 
 Uplink stores all configuration in `~/.config/chaldea/` and runtime state in
 `~/.local/state/chaldea/`, so replacing the binary preserves all keys, TLS
-certs, services, and audit history:
+certs, services, quiet-hours schedules, and audit history:
 
 ```sh
-git pull
+# Recommended one-command upgrade (pulls git, builds release, atomically installs,
+# restarts chaldea-uplink.service if active, and prints next steps):
+chaldea update
+
+# Or manually:
+git pull --ff-only
 cargo build --release --manifest-path uplink/Cargo.toml
 install -Dm755 uplink/target/release/chaldea ~/.local/bin/chaldea
 systemctl --user restart chaldea-uplink   # or: chaldea uplink stop && chaldea uplink --detach
+```
+
+After upgrading to a version that adds new optional features (such as `[quiet_hours]`
+or `[ups]`), run:
+
+```sh
+# Auto-detects existing uplink.toml and upgrades non-destructively (keeps all
+# secrets, custom settings, and mode 0600; writes a .bak backup first):
+chaldea init
+
+# Verifies config, keys, TLS, and helper parity (`--fix` syncs updated scripts
+# such as `chaldea-spark-update shutdown` and sudoers across local + peer Sparks):
 chaldea doctor
+# chaldea doctor --fix
 ```
 
 ---
@@ -58,8 +76,9 @@ chaldea doctor
 
 - **Configuration (back up securely — includes TLS private key & key digests):**
   `~/.config/chaldea/` (`uplink.toml`, `keys.toml`, `tls/`)
-- **Dynamic services, audit trail & benchmark reports:**
+- **Dynamic services, schedule, audit trail & benchmark reports:**
   - `~/.local/state/chaldea/services.json`
+  - `~/.local/state/chaldea/quiet-hours.json` (live Quiet Hours overrides saved via API/Aurora)
   - `audit.jsonl` (rotates at 5 MiB into `.1`..`.3`, pruned after 90 days by
     default; `GET /api/audit` reads across rotated files seamlessly)
   - `benchmarks/bench-<timestamp>-<id>.json` (pruned to last 50 files / 90 days
@@ -80,6 +99,9 @@ chmod 600 ~/.config/chaldea/keys.toml ~/.config/chaldea/tls/key.pem
 
 - **API keys (live reload, no Uplink restart required):**
   ```sh
+  chaldea key new readonly --scope read --expires-in 30d
+  chaldea key scope readonly control
+  chaldea key expire readonly --no-expiry
   chaldea key reset aurora    # invalidates the old secret immediately
   chaldea key revoke old-key
   ```
@@ -102,6 +124,8 @@ chmod 600 ~/.config/chaldea/keys.toml ~/.config/chaldea/tls/key.pem
 | `rdma` warning (`DOWN` port) | Inspect physical QSFP DACs, `ibdev2netdev`, and `ethtool <iface>` before running multi-node TP launches. |
 | `POST /api/groups/build-command` rejects nodes on a ring | Diagonal pairs (e.g. `spark-0,spark-2` on a 4-node ring) have no direct CX-7 cable; query `GET /api/cluster/placements?tp=2` for valid adjacent pairs. |
 | Remote HTTPS client rejects cert | Copy `~/.config/chaldea/tls/ca.pem` (not `cert.pem` or `key.pem`) to the client and pass `--ca-cert ca.pem` or `NODE_EXTRA_CA_CERTS=/path/to/ca.pem`. |
+| `chaldea doctor` reports `config_features` missing sections | Run `chaldea init` to upgrade `uplink.toml` non-destructively (existing settings & secrets are preserved). |
+| `GET /api/ups` shows `connection_state: "stale"` | NUT `usbhid-ups` is reconnecting after a USB HID reset (`ERR DATA-STALE`); Chaldea treats stale readings as inert (never triggers spurious unload/shutdown). On the NUT server, verify `usbhid-ups` permissions/udev rules and `MAXAGE 25` in `upsd.conf`. |
 
 ---
 

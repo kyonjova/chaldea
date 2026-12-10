@@ -136,7 +136,7 @@ class MockCluster {
 		start_time: '02:00',
 		end_time: '08:00',
 		stop_services: true,
-		purge_caches: true,
+		purge_caches: false,
 		drain_timeout_seconds: 120,
 		force_after_drain: false,
 		resume_mode: 'none',

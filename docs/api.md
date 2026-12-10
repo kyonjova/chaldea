@@ -185,7 +185,18 @@ Runtime unload only: gracefully drains and stops running Flare groups and option
 | `/api/quiet-hours` | `POST` | `admin` | Validates (`deny_unknown_fields`) and persists Quiet Hours config (`enabled`, `days`, 24-hour `start_time`/`end_time`, `stop_services`, `purge_caches`, `drain_timeout_seconds`, `force_after_drain`, `resume_mode`: `"none" \| "last_running" \| "saved_groups"`, `resume_groups`, `resume_services`) to `state_dir/quiet-hours.json` and records a `schedule` audit entry. |
 | `/api/quiet-hours/snooze` | `POST` | `control` | Body `{"action": "skip_next" \| "clear"}` (default `"skip_next"`): skips the active or next scheduled quiet window once without disabling the schedule, or clears an active snooze. |
 | `/api/quiet-hours/run-now` | `POST` | `control` | Triggers an immediate runtime unload pass (`202 Accepted`; `409 Conflict` if a quiet-hours run or cluster job is already active). |
-| `/api/ups` | `GET` | `read` | Live read-only NUT UPS telemetry (`status_label`, `on_line`/`on_battery`/`low_battery`, `battery_charge`, `battery_runtime_secs`, `load_pct`, `estimated_load_w`, `DATA-STALE` handling) and two-stage battery-protection countdown state (`unload_on_battery` → `shutdown_after_seconds` → configurable `on_restore`: `"stay_idle" \| "resume_last"`). |
+
+---
+
+## 9b. NUT UPS Battery Protection
+
+Read-only anonymous NUT `upsd` monitor (`[ups]` in `uplink.toml`) for automatic battery-event protection. `ERR DATA-STALE` is always treated as inert.
+
+| Route | Method | Scope | Description |
+|---|---|---|---|
+| `/api/ups` | `GET` | `read` | Live read-only NUT UPS telemetry (`status_label`, `on_line`/`on_battery`/`low_battery`, `battery_charge`, `battery_runtime_secs`, `load_pct`, `estimated_load_w`, `DATA-STALE` handling) and two-stage battery-protection state (`on_battery_seconds`, `shutdown_in_seconds`, `shutdown_retry_in_seconds`, `restore_in_seconds`, `unload_on_battery` → `shutdown_after_seconds` → configurable `on_restore`: `"stay_idle" \| "resume_last"`). |
+
+> **Aurora server-side power endpoints** (served directly by Aurora behind Aurora's session auth, never proxied to Uplink): `GET /api/aurora/power` (live NUT telemetry even when Uplink is offline + job progress), `POST /api/aurora/power/wake` (guarded UPS wake when Uplink is offline and UPS is `OL`), and `POST /api/aurora/power/cycle` (active-workload `409` gate → Uplink fleet shutdown → settle wait → UPS `OL` re-check → outlet cycle → boot confirmation).
 
 ---
 

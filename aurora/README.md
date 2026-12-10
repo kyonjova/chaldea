@@ -21,38 +21,61 @@ open registration locks permanently.
 
 1. Generate a dedicated API key on your Orbit controller host:
    ```bash
-   chaldea key new aurora
+   chaldea key new aurora --scope admin
    ```
 2. Copy Uplink's CA certificate (`~/.config/chaldea/tls/ca.pem`) from the controller host to
-   `aurora/certs/ca.pem` on your Docker host.
-3. Create `aurora/.env`:
-   ```env
-   UPLINK_URL=https://<controller-lan-ip>:7575
-   UPLINK_API_KEY=<chu_key_from_step_1>
-   ORIGIN=https://aurora.yourdomain.com
+   `aurora/certs/ca.pem` on your Docker host (`aurora/certs/*.pem` is gitignored and mounted
+   read-only into `/certs` at runtime).
+3. Copy `.env.example` to `aurora/.env` and fill in your values:
+   ```bash
+   cp .env.example .env
    ```
+   At minimum, set `UPLINK_URL`, `UPLINK_API_KEY`, and `ORIGIN`.
 4. Build and start:
    ```bash
    docker compose up -d --build
    ```
 5. In **Nginx Proxy Manager** (or Caddy/Traefik):
-   - Forward your HTTPS domain to `http://<docker-host>:3000`.
+   - Forward your HTTPS domain to `http://<docker-host>:3000` (or your configured `AURORA_PORT`).
    - Aurora sets `X-Accel-Buffering: no` and `Cache-Control: no-cache, no-transform` on all
      Server-Sent Event streams (`/api/*/stream`, `/api/*/logs`) so live telemetry, logs,
      downloads, benchmarks, and fleet maintenance stream without proxy buffering.
    - Ensure `ORIGIN` in `.env` matches your external HTTPS URL so SvelteKit CSRF and
      `Secure` session cookies work cleanly.
+   - Set `ADDRESS_HEADER=x-forwarded-for` and `XFF_DEPTH=1` in `.env` so login rate limiting
+     keys on real client IPs behind your proxy.
 
 ## Environment Variables
+
+See [`.env.example`](.env.example) for a complete, ready-to-copy template.
 
 | Variable | Default | Description |
 |---|---|---|
 | `UPLINK_URL` | `http://127.0.0.1:7575` | Base URL of Chaldea Uplink |
-| `UPLINK_API_KEY` | *(required)* | Bearer API key (`chaldea key new aurora`), server-side only |
-| `NODE_EXTRA_CA_CERTS` | *(optional)* | Path to Uplink's `ca.pem` for native LAN TLS |
+| `UPLINK_API_KEY` | *(required)* | Bearer API key (`chaldea key new aurora --scope admin`), server-side only |
+| `AURORA_PORT` | `3000` | Host port mapped to container port `3000` in `docker-compose.yml` |
+| `NODE_EXTRA_CA_CERTS` | `/certs/ca.pem` (in Compose) | Path to Uplink's `ca.pem` for native LAN TLS |
 | `ORIGIN` | *(optional)* | External HTTPS origin when behind a reverse proxy |
 | `ADDRESS_HEADER` | *(empty)* | Set `x-forwarded-for` (with `XFF_DEPTH=1`) **only** when behind a trusted reverse proxy so login rate limiting keys on client IPs; leave empty for direct container access |
 | `XFF_DEPTH` | `1` | Number of trusted reverse-proxy hops when `ADDRESS_HEADER=x-forwarded-for` |
-| `AURORA_DATA_DIR` | `.data` (`/data` in Docker) | Persistent directory for `auth.json` and size-rotated `auth-audit.jsonl` (1 MiB active + 1 archive `.1`, mode `0600`) |
+| `AURORA_DATA_DIR` | `.data` (`/data` in Docker) | Persistent directory for `auth.json`, size-rotated `auth-audit.jsonl`, and optional `power.json` webhook config (mode `0600`) |
 | `AURORA_DISABLE_AUTH` | `false` | Set `true` to disable built-in login behind external SSO/Tailscale |
-| `AURORA_MOCK` | `false` | Set `1` for built-in 4-Spark GB10 simulator mode |
+| `AURORA_MOCK` | *(empty)* | Set `1` for built-in 4-Spark GB10 simulator mode |
+| `AURORA_NUT_HOST` | *(empty — disabled)* | Optional NUT `upsd` host IP (e.g. Raspberry Pi) for offline UPS status, **Wake Fleet**, and **Graceful Power-Cycle** |
+| `AURORA_NUT_PORT` | `3493` | NUT `upsd` TCP port |
+| `AURORA_NUT_UPS` | `cyberpower` | NUT UPS identifier (from `ups.conf`) |
+| `AURORA_NUT_USER` | *(empty)* | Least-privilege NUT username (kept strictly server-side; never sent to browsers) |
+| `AURORA_NUT_PASSWORD` | *(empty)* | NUT password for `AURORA_NUT_USER` |
+| `AURORA_NUT_WAKE_CMD` | `shutdown.return` | NUT instant command to power-cycle/wake UPS outlets (verified for CyberPower HID UPSes with Spark BIOS *"Restore on AC Power Loss = Power On"*) |
+| `AURORA_NUT_CYCLE_DELAY_SECONDS` | `12` | Delay between `load.off` and `load.on` when using two-step outlet commands |
+| `AURORA_POWER_SETTLE_SECONDS` | `30` | Settle wait after Uplink goes offline before firing the UPS outlet cycle |
+| `AURORA_POWER_BOOT_TIMEOUT_SECONDS` | `300` | Max seconds to wait for Uplink `/api/health` to return online after wake/cycle |
+
+### Optional Server-Side Webhook Power Backend (`/data/power.json`)
+
+For smart plugs, switched PDUs, or Home Assistant webhooks instead of (or alongside) NUT,
+create `${AURORA_DATA_DIR}/power.json` (`chmod 600`) inside the persistent Aurora data volume
+with `wake_webhook` / `cycle_webhook` URLs and optional `bearer_token`. Aurora routes
+`POST /api/aurora/power/wake` and `POST /api/aurora/power/cycle` strictly behind Aurora's
+session auth and enforces the same safety gates (active-workload check, Uplink offline
+verification, and UPS `OL` guard).
