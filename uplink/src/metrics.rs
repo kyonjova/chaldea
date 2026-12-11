@@ -192,6 +192,8 @@ pub struct ActiveModelEndpoint {
     pub rank0_node: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub max_model_len: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub model_meta: Option<crate::prom::ModelMetadata>,
     pub active_requests: u64,
     pub pending_requests: u64,
 }
@@ -1077,6 +1079,7 @@ impl Store {
                     .find(|r| r.rank == 0)
                     .map(|r| r.node.clone());
                 let max_model_len = group.detail.as_ref().and_then(|d| d.model.max_model_len);
+                let model_meta = group.detail.as_ref().map(|d| d.model.clone());
                 let (active_requests, pending_requests) = group
                     .points
                     .back()
@@ -1088,6 +1091,7 @@ impl Store {
                     url,
                     rank0_node,
                     max_model_len,
+                    model_meta,
                     active_requests,
                     pending_requests,
                 }

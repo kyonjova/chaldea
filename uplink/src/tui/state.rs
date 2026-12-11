@@ -822,6 +822,7 @@ pub fn demo_state() -> ClusterState {
                     max_model_len: Some(262_144),
                     max_concurrency: Some(8),
                     prefill_chunk_size: Some(4096),
+                    ..ModelMetadata::default()
                 },
                 max_concurrency: Some(8),
                 cancelled: 0,
@@ -856,6 +857,7 @@ pub fn demo_state() -> ClusterState {
                 graphs: vec![("decode_b2".into(), 38_400), ("prefill".into(), 2_190)],
                 engram: None,
                 kv_codec: None,
+                diffusion: None,
             }),
         },
     );

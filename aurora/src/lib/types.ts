@@ -116,6 +116,20 @@ export interface KvCodecDetail {
 	compression_ratio?: number | null;
 }
 
+export interface DiffusionSteps {
+	default: number;
+	min: number;
+	max: number;
+}
+
+export interface DiffusionDetail {
+	images_generations_total: number;
+	images_edits_total: number;
+	encode_launches: number;
+	denoise_launches: number;
+	decode_launches: number;
+}
+
 export interface FlareDetail {
 	url: string;
 	model: {
@@ -123,6 +137,13 @@ export interface FlareDetail {
 		max_model_len?: number | null;
 		max_concurrency?: number | null;
 		prefill_chunk_size?: number | null;
+		modality?: string | null;
+		input_modalities?: string[];
+		output_modalities?: string[];
+		resolutions?: string[];
+		default_resolution?: string | null;
+		image_editing?: boolean;
+		steps?: DiffusionSteps | null;
 	};
 	max_concurrency?: number | null;
 	cancelled: number;
@@ -135,6 +156,7 @@ export interface FlareDetail {
 	mtp_depths?: MtpDepthStat[];
 	engram?: EngramDetail | null;
 	kv_codec?: KvCodecDetail | null;
+	diffusion?: DiffusionDetail | null;
 }
 
 export interface GroupPoint {

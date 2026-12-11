@@ -1304,6 +1304,16 @@ fn render_active_flare_card(
     } else {
         String::new()
     };
+    let is_pure_diffusion = detail.is_some_and(|d| d.model.is_pure_diffusion());
+    let is_omni = detail.is_some_and(|d| d.model.is_omni());
+    let modality_badge = if is_pure_diffusion {
+        format!(" {}[DIFFUSION]{}", fg(t.violet), RESET)
+    } else if is_omni {
+        format!(" {}[OMNI]{}", fg(t.aqua), RESET)
+    } else {
+        String::new()
+    };
+
     let active_groups = ctx.state.active_groups();
     let multi_badge = if active_groups.len() > 1 {
         let idx = ctx
@@ -1324,21 +1334,25 @@ fn render_active_flare_card(
         String::new()
     };
     let title = format!(
-        " {}{}✦{} {}{}{} ",
+        " {}{}✦{} {}{}{}{} ",
         fg(dot_col),
         BOLD,
         RESET,
         model_text,
+        modality_badge,
         arrows,
         multi_badge
     );
 
     let mut meta = Vec::new();
     if let Some(d) = detail {
-        if let Some(ctx_len) = d.model.max_model_len {
+        if let Some(res) = d.model.default_resolution.as_deref() {
+            meta.push(res.to_owned());
+        }
+        if !is_pure_diffusion && let Some(ctx_len) = d.model.max_model_len {
             meta.push(format!("ctx {}", fmt_compact_int(ctx_len as f64)));
         }
-        if let Some(chunk) = d.model.prefill_chunk_size {
+        if !is_pure_diffusion && let Some(chunk) = d.model.prefill_chunk_size {
             meta.push(format!("chunk {}", fmt_compact_int(chunk as f64)));
         }
     }
@@ -1518,62 +1532,94 @@ fn render_active_flare_card(
         false,
     );
 
-    let kpi_row = format!("{p_dec} {p_pre} {p_lat} {p_req}");
-    if visible_len(&kpi_row) <= inner_w {
-        body.push(kpi_row);
-    } else {
-        body.push(format!("{p_dec} {p_pre}"));
-        body.push(format!("{p_lat} {p_req}"));
-    }
-
-    // 2. Live decode tok/s waveform
-    let dec_hist: Vec<f32> = ctx
-        .state
-        .decode_hist
-        .get(group_name)
-        .map(|d| d.iter().map(|&v| v as f32).collect())
-        .unwrap_or_default();
-    let peak_obs = grp
-        .peaks
-        .generation_tps
-        .map(|p| p.value as f32)
-        .unwrap_or(0.0)
-        .max(dec_hist.iter().copied().fold(dec_val as f32, f32::max));
-    let scale = peak_obs.max(50.0);
-    let wf_rows = if max_rows >= 11 { 2 } else { 1 };
-    let wf_w = inner_w.saturating_sub(20).max(14);
-    let wave_data = if dec_hist.is_empty() {
-        vec![dec_val as f32]
-    } else {
-        dec_hist
-    };
-    for (ri, wl) in render_waveform(t, &wave_data, wf_w, scale, wf_rows)
-        .into_iter()
-        .enumerate()
-    {
-        let lbl = if ri == 0 {
-            format!(
-                "{}{}TOK/S{} {}pk {:>6}{} ",
+    if is_pure_diffusion {
+        let diff = detail.and_then(|d| d.diffusion.as_ref());
+        let gen_total = diff.map_or(0, |df| df.images_generations_total);
+        let edit_total = diff.map_or(0, |df| df.images_edits_total);
+        let p_img = render_pill(
+            &format!(
+                "{}IMG{} {}{}{gen_total}{} gen {}·{} {}{}{edit_total}{} edit",
                 fg(t.subtext),
+                RESET,
+                fg(t.violet),
                 BOLD,
                 RESET,
-                fg(t.muted),
-                fmt_num(peak_obs as f64),
-                RESET
-            )
+                fg(t.sep),
+                RESET,
+                fg(t.aqua),
+                BOLD,
+                RESET,
+            ),
+            if is_busy { t.hero_bg } else { t.pill_bg },
+            ctx.caps,
+            false,
+        );
+        let kpi_row = format!("{p_img} {p_lat} {p_req}");
+        if visible_len(&kpi_row) <= inner_w {
+            body.push(kpi_row);
         } else {
-            format!(
-                "{}REUSE {:>7}/s{} ",
-                fg(t.muted),
-                fmt_num(latest.map(|p| p.reused_tps).unwrap_or(0.0)),
-                RESET
-            )
+            body.push(format!("{p_img} {p_req}"));
+            body.push(p_lat);
+        }
+    } else {
+        let kpi_row = format!("{p_dec} {p_pre} {p_lat} {p_req}");
+        if visible_len(&kpi_row) <= inner_w {
+            body.push(kpi_row);
+        } else {
+            body.push(format!("{p_dec} {p_pre}"));
+            body.push(format!("{p_lat} {p_req}"));
+        }
+
+        // 2. Live decode tok/s waveform
+        let dec_hist: Vec<f32> = ctx
+            .state
+            .decode_hist
+            .get(group_name)
+            .map(|d| d.iter().map(|&v| v as f32).collect())
+            .unwrap_or_default();
+        let peak_obs = grp
+            .peaks
+            .generation_tps
+            .map(|p| p.value as f32)
+            .unwrap_or(0.0)
+            .max(dec_hist.iter().copied().fold(dec_val as f32, f32::max));
+        let scale = peak_obs.max(50.0);
+        let wf_rows = if max_rows >= 11 { 2 } else { 1 };
+        let wf_w = inner_w.saturating_sub(20).max(14);
+        let wave_data = if dec_hist.is_empty() {
+            vec![dec_val as f32]
+        } else {
+            dec_hist
         };
-        body.push(format!("{lbl}{wl}"));
+        for (ri, wl) in render_waveform(t, &wave_data, wf_w, scale, wf_rows)
+            .into_iter()
+            .enumerate()
+        {
+            let lbl = if ri == 0 {
+                format!(
+                    "{}{}TOK/S{} {}pk {:>6}{} ",
+                    fg(t.subtext),
+                    BOLD,
+                    RESET,
+                    fg(t.muted),
+                    fmt_num(peak_obs as f64),
+                    RESET
+                )
+            } else {
+                format!(
+                    "{}REUSE {:>7}/s{} ",
+                    fg(t.muted),
+                    fmt_num(latest.map(|p| p.reused_tps).unwrap_or(0.0)),
+                    RESET
+                )
+            };
+            body.push(format!("{lbl}{wl}"));
+        }
     }
 
-    // 3. Stacked KV cache bar
-    if let Some(p) = latest
+    // 3. Stacked KV cache bar (suppressed for zero-KV pure-diffusion cores)
+    if !is_pure_diffusion
+        && let Some(p) = latest
         && p.kv_total_tokens > 0
     {
         let total = p.kv_total_tokens as f64;
@@ -1694,6 +1740,83 @@ fn render_active_flare_card(
             }
         }
         body.push(kv_row);
+    }
+
+    // 3b. Diffusion / Omni capability & graph launch row (`#952`)
+    if let Some(d) = detail
+        && (d.model.produces_image() || d.diffusion.is_some())
+    {
+        let tag = if is_pure_diffusion { "DIFF" } else { "OMNI" };
+        let tag_col = if is_pure_diffusion { t.violet } else { t.aqua };
+        let mut row = format!("{}{}{tag:<4}{} ", fg(t.subtext), BOLD, RESET,);
+        let sep = format!(" {}·{} ", fg(t.sep), RESET);
+        let mut parts: Vec<String> = Vec::new();
+        if let Some(mod_str) = d.model.modality.as_deref() {
+            parts.push(format!("{}{}{mod_str}{}", fg(tag_col), BOLD, RESET));
+        }
+        if !d.model.resolutions.is_empty() {
+            let shown: Vec<&str> = d
+                .model
+                .resolutions
+                .iter()
+                .take(3)
+                .map(String::as_str)
+                .collect();
+            let extra = if d.model.resolutions.len() > 3 {
+                format!(" +{}", d.model.resolutions.len() - 3)
+            } else {
+                String::new()
+            };
+            parts.push(format!("{}{}{extra}{}", fg(t.text), shown.join(","), RESET));
+        }
+        if d.model.image_editing {
+            parts.push(format!("{}{}edit{}", fg(t.ok), BOLD, RESET));
+        }
+        if let Some(steps) = &d.model.steps {
+            parts.push(format!(
+                "{}steps {} ({}-{}){}",
+                fg(t.muted),
+                steps.default,
+                steps.min,
+                steps.max,
+                RESET
+            ));
+        }
+        if let Some(df) = &d.diffusion {
+            if !is_pure_diffusion && (df.images_generations_total > 0 || df.images_edits_total > 0)
+            {
+                parts.push(format!(
+                    "{}img gen:{} edit:{}{}",
+                    fg(t.aqua),
+                    df.images_generations_total,
+                    df.images_edits_total,
+                    RESET
+                ));
+            }
+            if df.encode_launches > 0 || df.denoise_launches > 0 || df.decode_launches > 0 {
+                parts.push(format!(
+                    "{}graphs enc:{} den:{} dec:{}{}",
+                    fg(t.muted),
+                    fmt_compact_int(df.encode_launches as f64),
+                    fmt_compact_int(df.denoise_launches as f64),
+                    fmt_compact_int(df.decode_launches as f64),
+                    RESET
+                ));
+            }
+        }
+        let mut first = true;
+        for bit in parts {
+            let cand = if first {
+                format!("{row}{bit}")
+            } else {
+                format!("{row}{sep}{bit}")
+            };
+            if first || visible_len(&cand) <= inner_w {
+                row = cand;
+                first = false;
+            }
+        }
+        body.push(row);
     }
 
     // 4. Optional DRAM/NVMe host cache row (from Prometheus detail)

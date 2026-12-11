@@ -3576,6 +3576,202 @@ async fn check_dir_unused_by_running_groups(
     Ok(())
 }
 
+/// Detected modality & diffusion capabilities from a local core's `manifest.json` or diffusers
+/// `model_index.json` metadata (HyperFlare `#952`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct CoreModalityInfo {
+    /// `"diffusion"`, `"omni"`, or `"text"`.
+    pub modality: &'static str,
+    pub zero_kv: bool,
+    pub image_editing: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub resolutions: Vec<String>,
+}
+
+fn read_small_json_file(path: &Path) -> Option<Value> {
+    const MAX_JSON_BYTES: u64 = 2 * 1024 * 1024;
+    let meta = fs::metadata(path).ok()?;
+    if !meta.is_file() || meta.len() > MAX_JSON_BYTES {
+        return None;
+    }
+    let mut raw = String::new();
+    let file = fs::File::open(path).ok()?;
+    file.take(MAX_JSON_BYTES).read_to_string(&mut raw).ok()?;
+    serde_json::from_str(&raw).ok()
+}
+
+fn parse_manifest_capabilities(v: &Value) -> Option<CoreModalityInfo> {
+    let mut has_diffusion = false;
+    let mut has_text = false;
+    let mut zero_kv = false;
+    let mut image_editing = false;
+    let mut resolutions: Vec<String> = Vec::new();
+
+    if let Some(mod_str) = v
+        .get("architecture")
+        .and_then(|a| a.get("modality"))
+        .and_then(Value::as_str)
+        .or_else(|| v.get("modality").and_then(Value::as_str))
+        && let Some((_, rhs)) = mod_str.split_once("->")
+    {
+        let parts: Vec<&str> = rhs.split('+').map(str::trim).collect();
+        if parts.iter().any(|p| p.eq_ignore_ascii_case("image")) {
+            has_diffusion = true;
+        }
+        if parts.iter().any(|p| p.eq_ignore_ascii_case("text")) {
+            has_text = true;
+        }
+    }
+
+    if let Some(graphs) = v.get("graphs") {
+        let iter_graphs: Vec<&Value> = if let Some(arr) = graphs.as_array() {
+            arr.iter().collect()
+        } else if let Some(obj) = graphs.as_object() {
+            obj.values().collect()
+        } else {
+            Vec::new()
+        };
+        for g in iter_graphs {
+            if let Some(op) = g
+                .get("operation")
+                .or_else(|| g.get("kind"))
+                .and_then(Value::as_str)
+            {
+                let up = op.to_ascii_uppercase();
+                if matches!(
+                    up.as_str(),
+                    "DIFFUSION_ENCODE" | "DIFFUSION_DENOISE" | "DIFFUSION_DECODE"
+                ) {
+                    has_diffusion = true;
+                } else if matches!(
+                    up.as_str(),
+                    "PREFILL"
+                        | "TERMINAL_PREFILL"
+                        | "SCORED_PREFILL"
+                        | "DECODE"
+                        | "SPECULATIVE"
+                        | "MIXED"
+                        | "RESUME"
+                ) {
+                    has_text = true;
+                }
+            }
+            if let Some(outputs) = g
+                .get("outputs")
+                .or_else(|| g.get("output_bindings"))
+                .and_then(Value::as_array)
+            {
+                for out in outputs {
+                    if let Some(kind) = out.get("kind").and_then(Value::as_str) {
+                        let up = kind.to_ascii_uppercase();
+                        if matches!(
+                            up.as_str(),
+                            "IMAGE_RGB_U8" | "IMAGE_RGBA_U8" | "IMAGE_PREVIEW_RGB_U8"
+                        ) {
+                            has_diffusion = true;
+                        } else if up == "TEXT_TOKENS" {
+                            has_text = true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if v.get("zero_kv").and_then(Value::as_bool) == Some(true)
+        || v.get("kv_cache")
+            .and_then(|kv| kv.get("layers").or_else(|| kv.get("blocks")))
+            .and_then(Value::as_u64)
+            == Some(0)
+    {
+        zero_kv = true;
+    }
+
+    if v.get("image_editing").and_then(Value::as_bool) == Some(true)
+        || v.get("capabilities")
+            .and_then(|c| c.get("image_editing"))
+            .and_then(Value::as_bool)
+            == Some(true)
+    {
+        image_editing = true;
+    }
+
+    if let Some(arr) = v.get("resolutions").and_then(Value::as_array) {
+        for item in arr {
+            if let Some(s) = item.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                resolutions.push(s.to_owned());
+            }
+        }
+    }
+    if let Some(arr) = v
+        .get("image_outputs")
+        .or_else(|| v.get("capabilities").and_then(|c| c.get("image_outputs")))
+        .and_then(Value::as_array)
+    {
+        for item in arr {
+            if let (Some(w), Some(h)) = (
+                item.get("width").and_then(Value::as_u64),
+                item.get("height").and_then(Value::as_u64),
+            ) && w > 0
+                && h > 0
+            {
+                let res = format!("{w}x{h}");
+                if !resolutions.contains(&res) {
+                    resolutions.push(res);
+                }
+            }
+        }
+    }
+
+    if has_diffusion && has_text {
+        Some(CoreModalityInfo {
+            modality: "omni",
+            zero_kv: false,
+            image_editing,
+            resolutions,
+        })
+    } else if has_diffusion {
+        Some(CoreModalityInfo {
+            modality: "diffusion",
+            zero_kv: true,
+            image_editing,
+            resolutions,
+        })
+    } else if has_text {
+        Some(CoreModalityInfo {
+            modality: "text",
+            zero_kv,
+            image_editing: false,
+            resolutions: Vec::new(),
+        })
+    } else {
+        None
+    }
+}
+
+/// Inspect a local core directory for diffusion/omni capability metadata without reading weights.
+pub fn inspect_core_manifest_capabilities(dir: &Path) -> Option<CoreModalityInfo> {
+    for rel in ["manifest.json", "rank0/manifest.json"] {
+        if let Some(val) = read_small_json_file(&dir.join(rel))
+            && let Some(info) = parse_manifest_capabilities(&val)
+        {
+            return Some(info);
+        }
+    }
+    if let Some(val) = read_small_json_file(&dir.join("model_index.json"))
+        && let Some(class_name) = val.get("_class_name").and_then(Value::as_str)
+        && class_name.to_ascii_lowercase().contains("pipeline")
+    {
+        return Some(CoreModalityInfo {
+            modality: "diffusion",
+            zero_kv: true,
+            image_editing: false,
+            resolutions: Vec::new(),
+        });
+    }
+    None
+}
+
 /// Inspect a local FLARE core path for `publisher.json` and check whether its publisher/key is
 /// already trusted in `~/.config/flare/trust.toml`.
 ///
@@ -3668,7 +3864,15 @@ pub async fn inspect_core_trust(app: &App, raw_core: &str) -> Result<Value, Cata
         true
     };
 
-    Ok(json!({
+    let capabilities = tokio::task::spawn_blocking({
+        let dir = canon_dir.clone();
+        move || inspect_core_manifest_capabilities(&dir)
+    })
+    .await
+    .ok()
+    .flatten();
+
+    let mut out = json!({
         "core": trimmed,
         "has_publisher_json": pub_exists,
         "publisher_keys_path": pub_exists.then(|| pub_path.display().to_string()),
@@ -3679,7 +3883,11 @@ pub async fn inspect_core_trust(app: &App, raw_core: &str) -> Result<Value, Cata
         "license": profile.as_ref().and_then(|p| p["license"].clone().into()),
         "trusted": trusted,
         "needs_approval": pub_exists && !trusted,
-    }))
+    });
+    if let Some(caps) = capabilities {
+        out["capabilities"] = json!(caps);
+    }
+    Ok(out)
 }
 
 #[derive(Deserialize)]
@@ -6294,5 +6502,74 @@ flare run JMNI-Labs/Qwen3.8-Flash-Next-CSF-QAD-FLARE@gb10-tp2 \
                 .any(|r| r.contains("shard file list missing"))
         );
         assert!(consensus.is_none());
+    }
+
+    #[test]
+    fn inspects_diffusion_omni_and_diffusers_core_manifests() {
+        let root =
+            std::env::temp_dir().join(format!("chaldea-core-caps-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+
+        // 1. Pure-diffusion core manifest (zero KV, image_editing, image_outputs).
+        let diff_dir = root.join("flux-core");
+        fs::create_dir_all(&diff_dir).unwrap();
+        fs::write(
+            diff_dir.join("manifest.json"),
+            r#"{
+              "kv_cache": {"layers": 0},
+              "image_editing": true,
+              "image_outputs": [{"width": 1024, "height": 1024}, {"width": 1280, "height": 720}],
+              "graphs": [
+                {"operation": "DIFFUSION_ENCODE"},
+                {"operation": "DIFFUSION_DENOISE"},
+                {"operation": "DIFFUSION_DECODE", "outputs": [{"kind": "IMAGE_RGB_U8"}]}
+              ]
+            }"#,
+        )
+        .unwrap();
+        let diff = inspect_core_manifest_capabilities(&diff_dir).expect("diffusion caps");
+        assert_eq!(diff.modality, "diffusion");
+        assert!(diff.zero_kv);
+        assert!(diff.image_editing);
+        assert_eq!(diff.resolutions, vec!["1024x1024", "1280x720"]);
+
+        // 2. Omni core manifest (text + diffusion graphs in rank0/manifest.json).
+        let omni_dir = root.join("omni-core");
+        fs::create_dir_all(omni_dir.join("rank0")).unwrap();
+        fs::write(
+            omni_dir.join("rank0/manifest.json"),
+            r#"{
+              "graphs": [
+                {"operation": "PREFILL", "outputs": [{"kind": "TEXT_TOKENS"}]},
+                {"operation": "DIFFUSION_DECODE", "outputs": [{"kind": "IMAGE_RGB_U8"}]}
+              ],
+              "resolutions": ["1024x1024"]
+            }"#,
+        )
+        .unwrap();
+        let omni = inspect_core_manifest_capabilities(&omni_dir).expect("omni caps");
+        assert_eq!(omni.modality, "omni");
+        assert!(!omni.zero_kv);
+        assert_eq!(omni.resolutions, vec!["1024x1024"]);
+
+        // 3. Diffusers pipeline checkpoint (model_index.json).
+        let diffusers_dir = root.join("z-image");
+        fs::create_dir_all(&diffusers_dir).unwrap();
+        fs::write(
+            diffusers_dir.join("model_index.json"),
+            r#"{"_class_name": "ZImagePipeline"}"#,
+        )
+        .unwrap();
+        let diffusers = inspect_core_manifest_capabilities(&diffusers_dir).expect("diffusers caps");
+        assert_eq!(diffusers.modality, "diffusion");
+        assert!(diffusers.zero_kv);
+
+        // 4. Plain text checkpoint without manifest returns None.
+        let plain_dir = root.join("plain");
+        fs::create_dir_all(&plain_dir).unwrap();
+        fs::write(plain_dir.join("config.json"), r#"{"model_type": "llama"}"#).unwrap();
+        assert!(inspect_core_manifest_capabilities(&plain_dir).is_none());
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

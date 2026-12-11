@@ -1839,4 +1839,109 @@ mod tests {
             "R2: disk free must render on a single DISK row when memory_total == 0: {plain_zero_mem}"
         );
     }
+
+    #[test]
+    fn flare_card_renders_pure_diffusion_and_omni_badges_and_telemetry() {
+        use crate::prom::{DiffusionDetail, DiffusionSteps, FlareDetail, ModelMetadata};
+
+        let theme = find_theme("obsidian").unwrap();
+        let render_plain = |state: &ClusterState| {
+            let ctx = RenderCtx {
+                theme,
+                caps: CapStyle::Round,
+                state,
+                logs: None,
+                modal: None,
+                toast: None,
+                paused: false,
+                now_s: 10.0,
+            };
+            strip_ansi(
+                &render_frame(&ctx, 140, 36)
+                    .replace("\x1b[H", "")
+                    .replace("\x1b[J", ""),
+            )
+        };
+
+        // 1. Pure-diffusion core: shows [DIFFUSION], IMG pill, DIFF row, and suppresses TOK/S & KV.
+        let mut st = demo_state();
+        let grp = st.groups.values_mut().next().unwrap();
+        grp.model = Some("FLUX.2-klein".into());
+        grp.latest.as_mut().unwrap().kv_total_tokens = 0;
+        grp.detail = Some(FlareDetail {
+            url: "http://192.0.2.10:7777".into(),
+            model: ModelMetadata {
+                id: "FLUX.2-klein".into(),
+                modality: Some("text+image->image".into()),
+                input_modalities: vec!["text".into(), "image".into()],
+                output_modalities: vec!["image".into()],
+                resolutions: vec!["1024x1024".into(), "1280x720".into()],
+                default_resolution: Some("1024x1024".into()),
+                image_editing: true,
+                steps: Some(DiffusionSteps {
+                    default: 4,
+                    min: 1,
+                    max: 8,
+                }),
+                ..ModelMetadata::default()
+            },
+            diffusion: Some(DiffusionDetail {
+                images_generations_total: 12,
+                images_edits_total: 3,
+                encode_launches: 15,
+                denoise_launches: 60,
+                decode_launches: 15,
+            }),
+            ..FlareDetail::default()
+        });
+        let plain = render_plain(&st);
+        assert!(
+            plain.contains("[DIFFUSION]"),
+            "missing [DIFFUSION]: {plain}"
+        );
+        assert!(
+            plain.contains("12 gen") && plain.contains("3 edit"),
+            "missing IMG counts: {plain}"
+        );
+        assert!(
+            plain.contains("DIFF ") && plain.contains("1024x1024"),
+            "missing DIFF row: {plain}"
+        );
+        assert!(
+            !plain.contains("TOK/S"),
+            "pure diffusion must omit TOK/S waveform: {plain}"
+        );
+        assert!(
+            !plain.contains("KV   "),
+            "pure diffusion must omit KV bar: {plain}"
+        );
+
+        // 2. Omni core: shows [OMNI], keeps TOK/S & KV, and adds compact OMNI row.
+        let grp = st.groups.values_mut().next().unwrap();
+        grp.model = Some("Qwen-Omni".into());
+        grp.latest.as_mut().unwrap().kv_total_tokens = 1_000_000;
+        grp.latest.as_mut().unwrap().kv_free_tokens = 800_000;
+        grp.latest.as_mut().unwrap().kv_cached_tokens = 100_000;
+        let d = grp.detail.as_mut().unwrap();
+        d.model.id = "Qwen-Omni".into();
+        d.model.modality = Some("text+image->text+image".into());
+        d.model.output_modalities = vec!["text".into(), "image".into()];
+        let plain_omni = render_plain(&st);
+        assert!(
+            plain_omni.contains("[OMNI]"),
+            "missing [OMNI]: {plain_omni}"
+        );
+        assert!(
+            plain_omni.contains("TOK/S"),
+            "omni must retain TOK/S: {plain_omni}"
+        );
+        assert!(
+            plain_omni.contains("KV   "),
+            "omni must retain KV bar: {plain_omni}"
+        );
+        assert!(
+            plain_omni.contains("OMNI "),
+            "omni must show OMNI diffusion strip: {plain_omni}"
+        );
+    }
 }

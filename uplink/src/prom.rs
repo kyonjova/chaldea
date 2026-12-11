@@ -25,12 +25,108 @@ const HTTP_TIMEOUT: Duration = Duration::from_millis(800);
 const POLL_INTERVAL: Duration = Duration::from_secs(1);
 const MODELS_TTL: Duration = Duration::from_secs(15);
 
+fn is_false(v: &bool) -> bool {
+    !*v
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DiffusionSteps {
+    pub default: u32,
+    pub min: u32,
+    pub max: u32,
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ModelMetadata {
     pub id: String,
     pub max_model_len: Option<u64>,
     pub max_concurrency: Option<u64>,
     pub prefill_chunk_size: Option<u64>,
+    /// Modality arrow from `/v1/models` `architecture.modality` (e.g. `"text->image"`,
+    /// `"text+image->text+image"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub modality: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub input_modalities: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub output_modalities: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub resolutions: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_resolution: Option<String>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub image_editing: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub steps: Option<DiffusionSteps>,
+}
+
+impl ModelMetadata {
+    /// True when the core serves text generation. Legacy LLM cores predating HyperFlare `#952`
+    /// omit `output_modalities`, so empty defaults to text-producing.
+    pub fn produces_text(&self) -> bool {
+        self.output_modalities.is_empty() || self.output_modalities.iter().any(|m| m == "text")
+    }
+
+    /// True when the core produces images (`DiffusionRuntime` or `OmniDiffusion`).
+    pub fn produces_image(&self) -> bool {
+        self.output_modalities.iter().any(|m| m == "image")
+    }
+
+    /// True when the core accepts vision/image inputs.
+    pub fn accepts_image(&self) -> bool {
+        self.input_modalities.iter().any(|m| m == "image")
+    }
+
+    /// Pure-diffusion core (zero-KV `ServingRuntime::Diffusion`): produces images without text.
+    pub fn is_pure_diffusion(&self) -> bool {
+        self.produces_image() && !self.produces_text()
+    }
+
+    /// Multimodal omni core (`ServingRuntime::Text` with `OmniDiffusion`): produces both text and images.
+    pub fn is_omni(&self) -> bool {
+        self.produces_image() && self.produces_text()
+    }
+
+    /// LiteLLM-compatible `mode` string matching Helios `/v1/model/info`.
+    pub fn litellm_mode(&self) -> &'static str {
+        if self.produces_text() {
+            "chat"
+        } else if self.produces_image() {
+            "image_generation"
+        } else if self.output_modalities.iter().any(|m| m == "video") {
+            "video_generation"
+        } else {
+            "chat"
+        }
+    }
+
+    /// OpenAI endpoints advertised in `/v1/model/info` derived structurally from capabilities.
+    pub fn supported_endpoints(&self) -> Vec<&'static str> {
+        let mut out = Vec::new();
+        if self.produces_text() {
+            out.push("/v1/chat/completions");
+            out.push("/v1/responses");
+            out.push("/v1/messages");
+            out.push("/v1/completions");
+        }
+        if self.produces_image() {
+            out.push("/v1/images/generations");
+            if self.image_editing {
+                out.push("/v1/images/edits");
+            }
+        }
+        out
+    }
+}
+
+/// Diffusion request & graph launch telemetry scraped from Helios `/metrics` (`#952`).
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DiffusionDetail {
+    pub images_generations_total: u64,
+    pub images_edits_total: u64,
+    pub encode_launches: u64,
+    pub denoise_launches: u64,
+    pub decode_launches: u64,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -110,6 +206,9 @@ pub struct FlareDetail {
     /// Populated automatically when lossless KV-cache checkpoint compression is enabled.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kv_codec: Option<KvCodecDetail>,
+    /// Populated automatically for pure-diffusion and multimodal omni cores (`#952`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diffusion: Option<DiffusionDetail>,
 }
 
 pub type LabeledSeries = HashMap<String, Vec<(HashMap<String, String>, f64)>>;
@@ -205,6 +304,19 @@ async fn http_get(host: &str, port: u16, path: &str, timeout: Duration) -> Optio
     .flatten()
 }
 
+fn parse_string_list(val: Option<&Value>) -> Vec<String> {
+    val.and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 pub fn parse_models_json(body: &str) -> ModelMetadata {
     let Ok(val) = serde_json::from_str::<Value>(body) else {
         return ModelMetadata::default();
@@ -215,6 +327,56 @@ pub fn parse_models_json(body: &str) -> ModelMetadata {
         .and_then(|arr| arr.first())
         .unwrap_or(&val);
     let flare = item.get("flare");
+    let arch = item.get("architecture");
+    let input_modalities = {
+        let from_arch = parse_string_list(arch.and_then(|a| a.get("input_modalities")));
+        if !from_arch.is_empty() {
+            from_arch
+        } else {
+            parse_string_list(flare.and_then(|f| f.get("input_modalities")))
+        }
+    };
+    let output_modalities = {
+        let from_arch = parse_string_list(arch.and_then(|a| a.get("output_modalities")));
+        if !from_arch.is_empty() {
+            from_arch
+        } else {
+            parse_string_list(flare.and_then(|f| f.get("output_modalities")))
+        }
+    };
+    let modality = arch
+        .and_then(|a| a.get("modality"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .or_else(|| {
+            (!input_modalities.is_empty() && !output_modalities.is_empty()).then(|| {
+                format!(
+                    "{}->{}",
+                    input_modalities.join("+"),
+                    output_modalities.join("+")
+                )
+            })
+        });
+    let resolutions = parse_string_list(flare.and_then(|f| f.get("resolutions")));
+    let default_resolution = flare
+        .and_then(|f| f.get("default_resolution"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let image_editing = flare
+        .and_then(|f| f.get("image_editing"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let steps = flare.and_then(|f| f.get("steps")).and_then(|s| {
+        Some(DiffusionSteps {
+            default: s.get("default")?.as_u64()? as u32,
+            min: s.get("min")?.as_u64()? as u32,
+            max: s.get("max")?.as_u64()? as u32,
+        })
+    });
     ModelMetadata {
         id: item
             .get("id")
@@ -230,6 +392,13 @@ pub fn parse_models_json(body: &str) -> ModelMetadata {
             .and_then(|f| f.get("prefill_chunk_size"))
             .or_else(|| item.get("prefill_chunk_size"))
             .and_then(Value::as_u64),
+        modality,
+        input_modalities,
+        output_modalities,
+        resolutions,
+        default_resolution,
+        image_editing,
+        steps,
     }
 }
 
@@ -653,6 +822,41 @@ impl Scraper {
 
         let engram = extract_engram(&sc, &self.prev_scalars, dt_secs);
         let kv_codec = extract_kv_codec(&lb);
+        let images_generations_total = sum_labeled(
+            &lb,
+            "flare_http_requests_total",
+            &[("api", "images_generations")],
+        ) as u64;
+        let images_edits_total =
+            sum_labeled(&lb, "flare_http_requests_total", &[("api", "images_edits")]) as u64;
+        let encode_launches = sum_labeled(
+            &lb,
+            "flare_graph_launches_total",
+            &[("kind", "diffusion_encode")],
+        ) as u64;
+        let denoise_launches = sum_labeled(
+            &lb,
+            "flare_graph_launches_total",
+            &[("kind", "diffusion_denoise")],
+        ) as u64;
+        let decode_launches = sum_labeled(
+            &lb,
+            "flare_graph_launches_total",
+            &[("kind", "diffusion_decode")],
+        ) as u64;
+        let has_diffusion_activity = images_generations_total > 0
+            || images_edits_total > 0
+            || encode_launches > 0
+            || denoise_launches > 0
+            || decode_launches > 0;
+        let diffusion =
+            (model.produces_image() || has_diffusion_activity).then_some(DiffusionDetail {
+                images_generations_total,
+                images_edits_total,
+                encode_launches,
+                denoise_launches,
+                decode_launches,
+            });
 
         let detail = FlareDetail {
             url: url.to_owned(),
@@ -693,6 +897,7 @@ impl Scraper {
             graphs,
             engram,
             kv_codec,
+            diffusion,
         };
 
         self.prev_scalars = sc;
@@ -1059,5 +1264,93 @@ flare_engram_disk_reads_total 0
         assert_eq!(parse_http_url("http://user:pass@192.0.2.10:7777"), None);
         assert_eq!(parse_http_url("http://bad host:7777"), None);
         assert_eq!(parse_http_url("http://bad$host:7777"), None);
+    }
+
+    #[test]
+    fn parses_diffusion_and_omni_model_metadata_and_prometheus_counters() {
+        let diff_json = r#"{
+            "object": "list",
+            "data": [{
+                "id": "FLUX.2-dev",
+                "max_model_len": 512,
+                "architecture": {
+                    "modality": "text+image->image",
+                    "input_modalities": ["text", "image"],
+                    "output_modalities": ["image"]
+                },
+                "flare": {
+                    "max_concurrency": 4,
+                    "resolutions": ["1024x1024", "832x1216"],
+                    "default_resolution": "1024x1024",
+                    "image_editing": true,
+                    "steps": {"default": 28, "min": 4, "max": 50}
+                }
+            }]
+        }"#;
+        let meta = parse_models_json(diff_json);
+        assert_eq!(meta.id, "FLUX.2-dev");
+        assert!(meta.is_pure_diffusion());
+        assert!(!meta.is_omni());
+        assert!(meta.accepts_image());
+        assert!(meta.image_editing);
+        assert_eq!(meta.default_resolution.as_deref(), Some("1024x1024"));
+        assert_eq!(meta.resolutions, vec!["1024x1024", "832x1216"]);
+        assert_eq!(
+            meta.steps,
+            Some(DiffusionSteps {
+                default: 28,
+                min: 4,
+                max: 50
+            })
+        );
+        assert_eq!(meta.litellm_mode(), "image_generation");
+        assert_eq!(
+            meta.supported_endpoints(),
+            vec!["/v1/images/generations", "/v1/images/edits"]
+        );
+
+        let prom = concat!(
+            "flare_active_requests 1\n",
+            "flare_free_request_slots 3\n",
+            "flare_http_requests_total{api=\"images_generations\"} 12\n",
+            "flare_http_requests_total{api=\"images_edits\"} 3\n",
+            "flare_graph_launches_total{kind=\"diffusion_encode\"} 15\n",
+            "flare_graph_launches_total{kind=\"diffusion_denoise\"} 420\n",
+            "flare_graph_launches_total{kind=\"diffusion_decode\"} 15\n",
+        );
+        let mut scraper = Scraper::default();
+        let detail = scraper
+            .compute_detail_with_dt("http://127.0.0.1:7778", meta, prom, Some(1.0))
+            .unwrap();
+        let diff = detail.diffusion.expect("diffusion counters populated");
+        assert_eq!(diff.images_generations_total, 12);
+        assert_eq!(diff.images_edits_total, 3);
+        assert_eq!(diff.encode_launches, 15);
+        assert_eq!(diff.denoise_launches, 420);
+        assert_eq!(diff.decode_launches, 15);
+
+        // Omni model produces both text and image.
+        let omni_json = r#"{
+            "data": [{
+                "id": "Omni-Unified",
+                "max_model_len": 131072,
+                "architecture": {
+                    "modality": "text+image->text+image",
+                    "input_modalities": ["text", "image"],
+                    "output_modalities": ["text", "image"]
+                },
+                "flare": {
+                    "resolutions": ["1024x1024"],
+                    "default_resolution": "1024x1024",
+                    "image_editing": true
+                }
+            }]
+        }"#;
+        let omni = parse_models_json(omni_json);
+        assert!(omni.is_omni());
+        assert!(!omni.is_pure_diffusion());
+        assert_eq!(omni.litellm_mode(), "chat");
+        assert!(omni.supported_endpoints().contains(&"/v1/chat/completions"));
+        assert!(omni.supported_endpoints().contains(&"/v1/images/edits"));
     }
 }

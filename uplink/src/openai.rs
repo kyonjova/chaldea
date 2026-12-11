@@ -27,7 +27,7 @@ use tokio::net::TcpStream;
 
 use crate::api::App;
 use crate::config::OpenAiRouterConfig;
-use crate::prom::{format_host_header, parse_http_url};
+use crate::prom::{ModelMetadata, format_host_header, parse_http_url};
 
 const MAX_UPSTREAM_HEADER_BYTES: usize = 64 * 1024;
 const MAX_CHUNK_LINE_BYTES: usize = 4096;
@@ -102,6 +102,7 @@ struct RouteTarget {
     group: String,
     url: String,
     max_model_len: Option<u64>,
+    model_meta: Option<ModelMetadata>,
     load: u64,
     source: &'static str,
 }
@@ -117,6 +118,7 @@ fn collect_targets(app: &App) -> Vec<RouteTarget> {
             group: ep.group,
             url,
             max_model_len: ep.max_model_len,
+            model_meta: ep.model_meta,
             load: metrics_load.max(local_inflight),
             source: "flare",
         });
@@ -137,6 +139,7 @@ fn collect_targets(app: &App) -> Vec<RouteTarget> {
                     group: svc.id.clone(),
                     url: svc.url.clone(),
                     max_model_len: None,
+                    model_meta: None,
                     load: metrics_load.max(local_inflight),
                     source: "service",
                 });
@@ -222,12 +225,16 @@ impl OpenAiRouterState {
                 let groups: Vec<&str> = list.iter().map(|t| t.group.as_str()).collect();
                 let urls: Vec<&str> = list.iter().map(|t| t.url.as_str()).collect();
                 let max_model_len = list.iter().find_map(|t| t.max_model_len);
+                let modality = list
+                    .iter()
+                    .find_map(|t| t.model_meta.as_ref().and_then(|m| m.modality.as_deref()));
                 json!({
                     "model": model,
                     "replicas": list.len(),
                     "groups": groups,
                     "endpoints": urls,
                     "max_model_len": max_model_len,
+                    "modality": modality,
                 })
             })
             .collect();
@@ -382,12 +389,111 @@ fn build_model_object(id: &str, list: &[&RouteTarget]) -> Value {
     if let Some(max_len) = list.iter().find_map(|t| t.max_model_len) {
         obj["max_model_len"] = json!(max_len);
     }
+    if let Some(meta) = list.iter().find_map(|t| t.model_meta.as_ref()) {
+        let has_modality = meta.modality.is_some()
+            || !meta.input_modalities.is_empty()
+            || !meta.output_modalities.is_empty();
+        if has_modality {
+            let modality_str = meta.modality.clone().unwrap_or_else(|| {
+                format!(
+                    "{}->{}",
+                    meta.input_modalities.join("+"),
+                    meta.output_modalities.join("+")
+                )
+            });
+            obj["architecture"] = json!({
+                "modality": modality_str,
+                "input_modalities": meta.input_modalities,
+                "output_modalities": meta.output_modalities,
+            });
+        }
+        if has_modality || meta.produces_image() {
+            let mut flare = serde_json::Map::new();
+            if !meta.input_modalities.is_empty() {
+                flare.insert("input_modalities".into(), json!(meta.input_modalities));
+            }
+            if !meta.output_modalities.is_empty() {
+                flare.insert("output_modalities".into(), json!(meta.output_modalities));
+            }
+            if meta.produces_image() {
+                flare.insert("resolutions".into(), json!(meta.resolutions));
+                if let Some(ref def_res) = meta.default_resolution {
+                    flare.insert("default_resolution".into(), json!(def_res));
+                }
+                flare.insert("image_editing".into(), json!(meta.image_editing));
+            }
+            if let Some(ref steps) = meta.steps {
+                flare.insert(
+                    "steps".into(),
+                    json!({
+                        "default": steps.default,
+                        "min": steps.min,
+                        "max": steps.max,
+                    }),
+                );
+            }
+            obj["flare"] = Value::Object(flare);
+        }
+    }
     obj["chaldea"] = json!({
         "replicas": list.len(),
         "groups": list.iter().map(|t| t.group.as_str()).collect::<Vec<_>>(),
         "source": list[0].source,
     });
     obj
+}
+
+fn build_model_info_object(id: &str, list: &[&RouteTarget]) -> Value {
+    let meta = list.iter().find_map(|t| t.model_meta.as_ref());
+    let mode = meta.map_or("chat", ModelMetadata::litellm_mode);
+    let supported_endpoints: Vec<&'static str> = match meta {
+        Some(m) => m.supported_endpoints(),
+        None => vec![
+            "/v1/chat/completions",
+            "/v1/responses",
+            "/v1/messages",
+            "/v1/completions",
+        ],
+    };
+    let supports_vision = meta.is_some_and(ModelMetadata::accepts_image);
+    let mut info = serde_json::Map::new();
+    info.insert("mode".into(), json!(mode));
+    info.insert("supported_endpoints".into(), json!(supported_endpoints));
+    info.insert("supports_vision".into(), json!(supports_vision));
+    if let Some(max_len) = list.iter().find_map(|t| t.max_model_len) {
+        info.insert("max_input_tokens".into(), json!(max_len));
+    }
+    if let Some(m) = meta
+        && m.produces_image()
+    {
+        info.insert("supported_sizes".into(), json!(m.resolutions));
+        if let Some(ref def_res) = m.default_resolution {
+            info.insert("default_size".into(), json!(def_res));
+        }
+    }
+    json!({
+        "model_name": id,
+        "model_info": Value::Object(info),
+    })
+}
+
+async fn list_model_info(State(app): State<Arc<App>>) -> Response {
+    let targets = collect_targets(&app);
+    let mut by_model: BTreeMap<String, Vec<&RouteTarget>> = BTreeMap::new();
+    for t in &targets {
+        by_model.entry(t.model.clone()).or_default().push(t);
+    }
+    let data: Vec<Value> = by_model
+        .into_iter()
+        .map(|(id, list)| build_model_info_object(&id, &list))
+        .collect();
+    let body = json!({ "data": data }).to_string();
+    (
+        StatusCode::OK,
+        [(header::CONTENT_TYPE, "application/json")],
+        body,
+    )
+        .into_response()
 }
 
 async fn list_models(State(app): State<Arc<App>>) -> Response {
@@ -548,6 +654,192 @@ fn parse_upstream_http_url(raw: &str) -> Result<(String, u16, String), String> {
     Ok((host, port, base_path))
 }
 
+fn is_multipart_form_data(headers: &HeaderMap) -> bool {
+    headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|ct| ct.split(';').next())
+        .is_some_and(|mime| mime.trim().eq_ignore_ascii_case("multipart/form-data"))
+}
+
+fn extract_multipart_boundary(content_type: &str) -> Option<String> {
+    let mut parts = content_type.split(';');
+    let mime = parts.next()?.trim();
+    if !mime.eq_ignore_ascii_case("multipart/form-data") {
+        return None;
+    }
+    for param in parts {
+        let Some((k, v)) = param.split_once('=') else {
+            continue;
+        };
+        if !k.trim().eq_ignore_ascii_case("boundary") {
+            continue;
+        }
+        let mut val = v.trim();
+        if val.len() >= 2 && val.starts_with('"') && val.ends_with('"') {
+            val = &val[1..val.len() - 1];
+        }
+        if val.is_empty() || val.len() > 256 || val.contains('\r') || val.contains('\n') {
+            return None;
+        }
+        return Some(val.to_owned());
+    }
+    None
+}
+
+fn find_bytes(haystack: &[u8], needle: &[u8], start: usize) -> Option<usize> {
+    if needle.is_empty() || start + needle.len() > haystack.len() {
+        return None;
+    }
+    haystack[start..]
+        .windows(needle.len())
+        .position(|w| w == needle)
+        .map(|off| start + off)
+}
+
+fn is_valid_boundary_suffix(body: &[u8], after_delim: usize) -> bool {
+    let rest = &body[after_delim..];
+    rest.is_empty()
+        || rest.starts_with(b"--")
+        || rest.starts_with(b"\r\n")
+        || rest.starts_with(b"\n")
+        || rest.starts_with(b" ")
+        || rest.starts_with(b"\t")
+}
+
+fn parse_disposition_field_name(headers_bytes: &[u8]) -> Option<String> {
+    let headers_text = String::from_utf8_lossy(headers_bytes);
+    for line in headers_text.lines() {
+        let Some((k, v)) = line.split_once(':') else {
+            continue;
+        };
+        if !k.trim().eq_ignore_ascii_case("content-disposition") {
+            continue;
+        }
+        let mut field_name: Option<String> = None;
+        let mut has_filename = false;
+        for param in v.split(';').skip(1) {
+            let Some((pk, pv)) = param.split_once('=') else {
+                continue;
+            };
+            let pk = pk.trim();
+            let mut pv = pv.trim();
+            if pv.len() >= 2 && pv.starts_with('"') && pv.ends_with('"') {
+                pv = &pv[1..pv.len() - 1];
+            }
+            if pk.eq_ignore_ascii_case("name") {
+                field_name = Some(pv.to_owned());
+            } else if pk.eq_ignore_ascii_case("filename") || pk.eq_ignore_ascii_case("filename*") {
+                has_filename = true;
+            }
+        }
+        if !has_filename {
+            return field_name;
+        }
+    }
+    None
+}
+
+/// Byte-safe zero-copy scanner for the `"model"` form field in a `multipart/form-data` body.
+///
+/// Scans raw bytes without UTF-8 validating binary image parts (`image`, `image[]`, `mask`) and
+/// returns `(trimmed_model_value, raw_value_byte_range)` so group-alias rewrites can splice only
+/// the `"model"` part while preserving every uploaded image byte bit-for-bit.
+fn find_multipart_model_field(
+    body: &[u8],
+    boundary: &str,
+) -> Option<(String, std::ops::Range<usize>)> {
+    let delim = format!("--{boundary}");
+    let delim_bytes = delim.as_bytes();
+
+    // Locate the first boundary delimiter at start of body or immediately after a line break.
+    let mut pos =
+        if body.starts_with(delim_bytes) && is_valid_boundary_suffix(body, delim_bytes.len()) {
+            delim_bytes.len()
+        } else {
+            let mut scan = 0usize;
+            loop {
+                let idx = find_bytes(body, delim_bytes, scan)?;
+                let after = idx + delim_bytes.len();
+                if idx > 0 && body[idx - 1] == b'\n' && is_valid_boundary_suffix(body, after) {
+                    break after;
+                }
+                scan = idx + 1;
+            }
+        };
+
+    loop {
+        if body[pos..].starts_with(b"--") {
+            return None;
+        }
+        while pos < body.len() && matches!(body[pos], b' ' | b'\t') {
+            pos += 1;
+        }
+        if body[pos..].starts_with(b"\r\n") {
+            pos += 2;
+        } else if body[pos..].starts_with(b"\n") {
+            pos += 1;
+        } else {
+            return None;
+        }
+
+        let headers_start = pos;
+        let (headers_end, body_start) = if body[pos..].starts_with(b"\r\n") {
+            (pos, pos + 2)
+        } else if body[pos..].starts_with(b"\n") {
+            (pos, pos + 1)
+        } else {
+            let crlf = find_bytes(body, b"\r\n\r\n", pos).map(|p| (p, p + 4));
+            let lf = find_bytes(body, b"\n\n", pos).map(|p| (p, p + 2));
+            match (crlf, lf) {
+                (Some(a), Some(b)) => {
+                    if a.0 <= b.0 {
+                        a
+                    } else {
+                        b
+                    }
+                }
+                (Some(a), None) => a,
+                (None, Some(b)) => b,
+                (None, None) => return None,
+            }
+        };
+
+        // Find the next valid boundary delimiter framing the end of this part.
+        let mut scan = body_start;
+        let (body_end, next_pos) = loop {
+            let idx = find_bytes(body, delim_bytes, scan)?;
+            let after = idx + delim_bytes.len();
+            let preceded_by_crlf = idx >= body_start + 2 && &body[idx - 2..idx] == b"\r\n";
+            let preceded_by_lf = idx > body_start && body[idx - 1] == b'\n';
+            if (preceded_by_crlf || preceded_by_lf) && is_valid_boundary_suffix(body, after) {
+                let end = if preceded_by_crlf { idx - 2 } else { idx - 1 };
+                break (end, after);
+            }
+            scan = idx + 1;
+        };
+
+        let headers_bytes = &body[headers_start..headers_end];
+        if parse_disposition_field_name(headers_bytes).as_deref() == Some("model") {
+            let raw_val = std::str::from_utf8(&body[body_start..body_end]).ok()?;
+            let trimmed = raw_val.trim();
+            if !trimmed.is_empty() {
+                return Some((trimmed.to_owned(), body_start..body_end));
+            }
+            return None;
+        }
+
+        pos = next_pos;
+    }
+}
+
+enum ParsedRequestBody {
+    Json(Value),
+    Multipart {
+        model_range: Option<std::ops::Range<usize>>,
+    },
+}
+
 async fn proxy_v1_post(
     State(app): State<Arc<App>>,
     method: Method,
@@ -570,35 +862,95 @@ async fn proxy_v1_post(
         }
     };
 
-    let mut parsed: Value = match serde_json::from_slice(&body) {
-        Ok(v) => v,
-        Err(err) => {
+    let (parsed_body, explicit_model): (ParsedRequestBody, Option<String>) =
+        if is_multipart_form_data(&headers) {
+            let Some(boundary) = headers
+                .get(header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok())
+                .and_then(extract_multipart_boundary)
+            else {
+                app.openai.errors_total.fetch_add(1, Ordering::Relaxed);
+                return openai_error(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_request_error",
+                    "invalid_multipart",
+                    "multipart/form-data Content-Type must include a valid boundary parameter",
+                );
+            };
+            let found = find_multipart_model_field(&body, &boundary);
+            let model = found.as_ref().map(|(m, _)| m.clone());
+            let range = found.map(|(_, r)| r);
+            (ParsedRequestBody::Multipart { model_range: range }, model)
+        } else {
+            let parsed: Value = match serde_json::from_slice(&body) {
+                Ok(v) => v,
+                Err(err) => {
+                    app.openai.errors_total.fetch_add(1, Ordering::Relaxed);
+                    return openai_error(
+                        StatusCode::BAD_REQUEST,
+                        "invalid_request_error",
+                        "invalid_json",
+                        format!("Request body must be valid JSON: {err}"),
+                    );
+                }
+            };
+            let model = parsed
+                .get("model")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            (ParsedRequestBody::Json(parsed), model)
+        };
+
+    let targets = collect_targets(&app);
+    let model_was_explicit = explicit_model.is_some();
+    let requested_model = match explicit_model {
+        Some(m) => m,
+        None if uri.path().starts_with("/v1/images/") => {
+            let image_models: Vec<String> = targets
+                .iter()
+                .filter(|t| {
+                    t.model_meta
+                        .as_ref()
+                        .is_some_and(ModelMetadata::produces_image)
+                })
+                .map(|t| t.model.clone())
+                .collect::<std::collections::BTreeSet<_>>()
+                .into_iter()
+                .collect();
+            if image_models.len() == 1 {
+                image_models.into_iter().next().unwrap()
+            } else {
+                app.openai.errors_total.fetch_add(1, Ordering::Relaxed);
+                let msg = if image_models.is_empty() {
+                    "Request omitted 'model' and no active image-producing model is currently served"
+                        .to_owned()
+                } else {
+                    format!(
+                        "Request omitted 'model' and multiple image-producing models are active ({}); specify 'model' explicitly",
+                        image_models.join(", ")
+                    )
+                };
+                return openai_error(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_request_error",
+                    "missing_model",
+                    msg,
+                );
+            }
+        }
+        None => {
             app.openai.errors_total.fetch_add(1, Ordering::Relaxed);
             return openai_error(
                 StatusCode::BAD_REQUEST,
                 "invalid_request_error",
-                "invalid_json",
-                format!("Request body must be valid JSON: {err}"),
+                "missing_model",
+                "Request body must include a non-empty 'model' field",
             );
         }
     };
-    let Some(requested_model) = parsed
-        .get("model")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned)
-    else {
-        app.openai.errors_total.fetch_add(1, Ordering::Relaxed);
-        return openai_error(
-            StatusCode::BAD_REQUEST,
-            "invalid_request_error",
-            "missing_model",
-            "Request body must include a non-empty 'model' field",
-        );
-    };
 
-    let targets = collect_targets(&app);
     let ranked = rank_targets(&targets, &requested_model, &app.openai.rr_counter);
     if ranked.is_empty() {
         app.openai.errors_total.fetch_add(1, Ordering::Relaxed);
@@ -682,10 +1034,25 @@ async fn proxy_v1_post(
     let _ = stream.set_nodelay(true);
 
     // If routed via group-name fallback (e.g. "dsv4f" -> "Deepseek-V4.1-Flash-1017"),
-    // rewrite `"model"` in the forwarded JSON so strict OpenAI upstreams accept it.
-    let forward_body: Bytes = if requested_model != target.model {
-        parsed["model"] = json!(target.model);
-        Bytes::from(parsed.to_string())
+    // rewrite `"model"` in the forwarded JSON or multipart body so strict OpenAI upstreams accept it.
+    let forward_body: Bytes = if model_was_explicit && requested_model != target.model {
+        match parsed_body {
+            ParsedRequestBody::Json(mut parsed) => {
+                parsed["model"] = json!(target.model);
+                Bytes::from(parsed.to_string())
+            }
+            ParsedRequestBody::Multipart {
+                model_range: Some(range),
+            } => {
+                let mut rebuilt =
+                    Vec::with_capacity(body.len() - (range.end - range.start) + target.model.len());
+                rebuilt.extend_from_slice(&body[..range.start]);
+                rebuilt.extend_from_slice(target.model.as_bytes());
+                rebuilt.extend_from_slice(&body[range.end..]);
+                Bytes::from(rebuilt)
+            }
+            ParsedRequestBody::Multipart { model_range: None } => body,
+        }
     } else {
         body
     };
@@ -1069,13 +1436,18 @@ pub fn router(app: Arc<App>) -> Router {
     let max_body = app.config.openai.max_body_bytes.max(64 * 1024);
     let protected = Router::new()
         .route("/v1/models", get(list_models))
-        .route("/v1/models/{id}", get(retrieve_model))
+        .route("/v1/models/{*id}", get(retrieve_model))
+        .route("/v1/model/info", get(list_model_info))
         .route("/models", get(list_models))
-        .route("/models/{id}", get(retrieve_model))
+        .route("/models/{*id}", get(retrieve_model))
+        .route("/model/info", get(list_model_info))
         .route("/v1/chat/completions", post(proxy_v1_post))
         .route("/v1/completions", post(proxy_v1_post))
         .route("/v1/embeddings", post(proxy_v1_post))
         .route("/v1/responses", post(proxy_v1_post))
+        .route("/v1/messages", post(proxy_v1_post))
+        .route("/v1/images/generations", post(proxy_v1_post))
+        .route("/v1/images/edits", post(proxy_v1_post))
         .route("/v1/{*path}", post(proxy_v1_post))
         .route_layer(middleware::from_fn_with_state(
             app.clone(),
@@ -1184,6 +1556,7 @@ mod tests {
                     max_model_len: Some(131_072),
                     max_concurrency: Some(8),
                     prefill_chunk_size: Some(4096),
+                    ..ModelMetadata::default()
                 },
                 ..FlareDetail::default()
             },
@@ -1793,6 +2166,362 @@ mod tests {
         assert_eq!(err_json["error"]["code"], "payload_too_large");
 
         live_srv.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn serves_diffusion_and_omni_model_info_images_json_sse_and_multipart_edits() {
+        use crate::prom::DiffusionSteps;
+
+        let seen_multipart = Arc::new(Mutex::new(Vec::<u8>::new()));
+        let seen_gen_model = Arc::new(Mutex::new(None::<String>));
+        let sm_mp = seen_multipart.clone();
+        let sm_gen = seen_gen_model.clone();
+
+        let upstream = Router::new()
+            .route(
+                "/v1/images/generations",
+                post(move |body: String| {
+                    let sm_gen = sm_gen.clone();
+                    async move {
+                        let parsed: Value = serde_json::from_str(&body).unwrap();
+                        let model = parsed
+                            .get("model")
+                            .and_then(Value::as_str)
+                            .unwrap_or("(omitted)")
+                            .to_owned();
+                        *sm_gen.lock().unwrap() = Some(model.clone());
+                        if parsed.get("stream").and_then(Value::as_bool) == Some(true) {
+                            let chunks = stream::iter(vec![
+                                Ok::<_, std::io::Error>(Bytes::from(
+                                    "event: image_generation.partial_image\ndata: {\"step\":1}\n\n",
+                                )),
+                                Ok(Bytes::from(format!(
+                                    "event: image_generation.completed\ndata: {{\"model\":\"{model}\",\"b64_json\":\"AA==\"}}\n\n"
+                                ))),
+                            ]);
+                            Response::builder()
+                                .status(StatusCode::OK)
+                                .header(header::CONTENT_TYPE, "text/event-stream")
+                                .body(Body::from_stream(chunks))
+                                .unwrap()
+                        } else {
+                            (
+                                StatusCode::OK,
+                                [(header::CONTENT_TYPE, "application/json")],
+                                format!(r#"{{"model":"{model}","data":[{{"b64_json":"AA=="}}]}}"#),
+                            )
+                                .into_response()
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/v1/images/edits",
+                post(move |body: Bytes| {
+                    let sm_mp = sm_mp.clone();
+                    async move {
+                        *sm_mp.lock().unwrap() = body.to_vec();
+                        (
+                            StatusCode::OK,
+                            [(header::CONTENT_TYPE, "application/json")],
+                            r#"{"data":[{"b64_json":"AQ=="}]}"#,
+                        )
+                    }
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, upstream).await;
+        });
+
+        let (app, dir) = make_test_app(
+            "diffusion-omni",
+            OpenAiRouterConfig {
+                enabled: true,
+                require_auth: false,
+                ..OpenAiRouterConfig::default()
+            },
+        );
+        let sample = Sample {
+            cluster: "sparks".into(),
+            at: 1_796_785_000_000,
+            nodes: vec![
+                SampleNode {
+                    name: "spark-0".into(),
+                    reachable: true,
+                    error: None,
+                    gpus: vec![],
+                    groups: vec![make_sample_group(
+                        "flux-img",
+                        "flux-img-1",
+                        "black-forest-labs/FLUX.2-klein",
+                        0,
+                        0,
+                    )],
+                },
+                SampleNode {
+                    name: "spark-1".into(),
+                    reachable: true,
+                    error: None,
+                    gpus: vec![],
+                    groups: vec![make_sample_group(
+                        "omni-chat",
+                        "omni-chat-1",
+                        "Qwen-Omni-2.5",
+                        0,
+                        0,
+                    )],
+                },
+            ],
+        };
+        app.store.ingest(&sample);
+        app.store.set_group_detail(
+            "flux-img",
+            "flux-img-1",
+            FlareDetail {
+                url: format!("http://{addr}"),
+                model: ModelMetadata {
+                    id: "black-forest-labs/FLUX.2-klein".into(),
+                    max_model_len: Some(512),
+                    modality: Some("text+image->image".into()),
+                    input_modalities: vec!["text".into(), "image".into()],
+                    output_modalities: vec!["image".into()],
+                    resolutions: vec!["1024x1024".into(), "1280x720".into()],
+                    default_resolution: Some("1024x1024".into()),
+                    image_editing: true,
+                    steps: Some(DiffusionSteps {
+                        default: 4,
+                        min: 1,
+                        max: 8,
+                    }),
+                    ..ModelMetadata::default()
+                },
+                ..FlareDetail::default()
+            },
+        );
+        app.store.set_group_detail(
+            "omni-chat",
+            "omni-chat-1",
+            FlareDetail {
+                url: format!("http://{addr}"),
+                model: ModelMetadata {
+                    id: "Qwen-Omni-2.5".into(),
+                    max_model_len: Some(65_536),
+                    modality: Some("text+image->text+image".into()),
+                    input_modalities: vec!["text".into(), "image".into()],
+                    output_modalities: vec!["text".into(), "image".into()],
+                    resolutions: vec!["1024x1024".into()],
+                    default_resolution: Some("1024x1024".into()),
+                    image_editing: true,
+                    ..ModelMetadata::default()
+                },
+                ..FlareDetail::default()
+            },
+        );
+
+        let r = router(app.clone());
+
+        // 1. /v1/models advertises architecture + flare diffusion metadata, and /v1/models/{*id} handles org/model.
+        let resp = r
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/v1/models/black-forest-labs/FLUX.2-klein")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let card: Value =
+            serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        assert_eq!(card["architecture"]["modality"], "text+image->image");
+        assert_eq!(card["flare"]["default_resolution"], "1024x1024");
+        assert_eq!(card["flare"]["image_editing"], true);
+        assert_eq!(card["flare"]["steps"]["default"], 4);
+
+        // 2. /v1/model/info and /model/info expose LiteLLM mode + supported_endpoints + supported_sizes.
+        let resp = r
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/v1/model/info")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let info: Value =
+            serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        let entries = info["data"].as_array().unwrap();
+        let flux_info = entries
+            .iter()
+            .find(|e| e["model_name"] == "black-forest-labs/FLUX.2-klein")
+            .unwrap();
+        assert_eq!(flux_info["model_info"]["mode"], "image_generation");
+        assert_eq!(flux_info["model_info"]["supports_vision"], true);
+        assert_eq!(flux_info["model_info"]["default_size"], "1024x1024");
+        assert_eq!(
+            flux_info["model_info"]["supported_endpoints"],
+            json!(["/v1/images/generations", "/v1/images/edits"])
+        );
+        let omni_info = entries
+            .iter()
+            .find(|e| e["model_name"] == "Qwen-Omni-2.5")
+            .unwrap();
+        assert_eq!(omni_info["model_info"]["mode"], "chat");
+        assert!(
+            omni_info["model_info"]["supported_endpoints"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("/v1/images/generations"))
+        );
+
+        // 3. POST /v1/images/generations streams SSE and rewrites group alias -> served model ID.
+        let resp = r
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/v1/images/generations")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        r#"{"model":"flux-img","prompt":"aurora borealis","stream":true}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let sse_text = String::from_utf8(
+            resp.into_body()
+                .collect()
+                .await
+                .unwrap()
+                .to_bytes()
+                .to_vec(),
+        )
+        .unwrap();
+        assert!(sse_text.contains("image_generation.partial_image"));
+        assert!(sse_text.contains("black-forest-labs/FLUX.2-klein"));
+        assert_eq!(
+            seen_gen_model.lock().unwrap().as_deref(),
+            Some("black-forest-labs/FLUX.2-klein")
+        );
+
+        // 4. Omitting "model" on /v1/images/generations returns 400 when 2 image models are active.
+        let resp = r
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/v1/images/generations")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"prompt":"ambiguous"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+
+        // 5. POST /v1/images/edits with multipart/form-data preserves raw non-UTF-8 PNG bytes
+        //    bit-for-bit while rewriting the group alias in the "model" part.
+        let fake_png: Vec<u8> = vec![
+            0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0xFF, 0xFE, 0x00, 0x80,
+        ];
+        let boundary = "----ChaldeaTestBoundary7MA4YWxkTrZu0gW";
+        let mut mp_body = Vec::new();
+        mp_body.extend_from_slice(format!("--{boundary}\r\n").as_bytes());
+        mp_body.extend_from_slice(
+            b"Content-Disposition: form-data; name=\"image\"; filename=\"in.png\"\r\nContent-Type: image/png\r\n\r\n",
+        );
+        mp_body.extend_from_slice(&fake_png);
+        mp_body.extend_from_slice(format!("\r\n--{boundary}\r\n").as_bytes());
+        mp_body.extend_from_slice(b"Content-Disposition: form-data; name=\"model\"\r\n\r\n");
+        mp_body.extend_from_slice(b"flux-img");
+        mp_body.extend_from_slice(format!("\r\n--{boundary}\r\n").as_bytes());
+        mp_body.extend_from_slice(b"Content-Disposition: form-data; name=\"prompt\"\r\n\r\n");
+        mp_body.extend_from_slice(b"make the sky gold");
+        mp_body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+
+        let resp = r
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/v1/images/edits")
+                    .header(
+                        header::CONTENT_TYPE,
+                        format!("multipart/form-data; boundary=\"{boundary}\""),
+                    )
+                    .body(Body::from(mp_body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let forwarded = seen_multipart.lock().unwrap().clone();
+        assert!(
+            forwarded
+                .windows(fake_png.len())
+                .any(|w| w == fake_png.as_slice()),
+            "binary PNG payload must pass through bit-for-bit untouched"
+        );
+        assert!(
+            forwarded
+                .windows(b"black-forest-labs/FLUX.2-klein".len())
+                .any(|w| w == b"black-forest-labs/FLUX.2-klein"),
+            "multipart group alias must be rewritten to served model ID"
+        );
+
+        // 6. When strictly one image-producing model is active, omitted model auto-routes cleanly.
+        let mut stopped_omni = make_sample_group("omni-chat", "omni-chat-1", "Qwen-Omni-2.5", 0, 0);
+        stopped_omni.running = false;
+        let single_sample = Sample {
+            cluster: "sparks".into(),
+            at: 1_796_785_001_000,
+            nodes: vec![
+                SampleNode {
+                    name: "spark-0".into(),
+                    reachable: true,
+                    error: None,
+                    gpus: vec![],
+                    groups: vec![make_sample_group(
+                        "flux-img",
+                        "flux-img-1",
+                        "black-forest-labs/FLUX.2-klein",
+                        0,
+                        0,
+                    )],
+                },
+                SampleNode {
+                    name: "spark-1".into(),
+                    reachable: true,
+                    error: None,
+                    gpus: vec![],
+                    groups: vec![stopped_omni],
+                },
+            ],
+        };
+        app.store.ingest(&single_sample);
+        let resp = r
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/v1/images/generations")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"prompt":"single active image model"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(seen_gen_model.lock().unwrap().as_deref(), Some("(omitted)"));
+
+        srv.abort();
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

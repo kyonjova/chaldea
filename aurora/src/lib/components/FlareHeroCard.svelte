@@ -1,5 +1,5 @@
 <script lang="ts">
-	import { Activity, Layers, Radio, Square, Terminal, Zap } from '@lucide/svelte';
+	import { Activity, Image, Layers, Radio, Square, Terminal, Zap } from '@lucide/svelte';
 	import { fmtBytes, fmtRateBps, fmtTokens, fmtTps, fmtUptime } from '$lib/format';
 	import { cluster } from '$lib/stores/cluster.svelte';
 	import type { PingResult } from '$lib/types';
@@ -12,6 +12,14 @@
 	let group = $derived(cluster.activeGroupMetrics);
 	let latest = $derived(group?.latest ?? null);
 	let detail = $derived(group?.detail ?? null);
+	let outputModalities = $derived(detail?.model?.output_modalities ?? []);
+	let producesImage = $derived(outputModalities.includes('image'));
+	let producesText = $derived(
+		outputModalities.length === 0 || outputModalities.includes('text')
+	);
+	let isPureDiffusion = $derived(producesImage && !producesText);
+	let isOmni = $derived(producesImage && producesText);
+	let diffusion = $derived(detail?.diffusion ?? null);
 
 	let kvTotal = $derived(latest?.kv_total_tokens ?? 0);
 	let kvFree = $derived(latest?.kv_free_tokens ?? 0);
@@ -69,6 +77,34 @@
 					<span class="cockpit-pill px-2 py-0.5 font-mono text-[11px]" style="color: var(--c-subtext)">
 						TP{group.ranks?.length || 1}
 					</span>
+					{#if isPureDiffusion}
+						<span
+							class="rounded-full px-2 py-0.5 text-[11px] font-semibold uppercase"
+							style="background: color-mix(in srgb, var(--c-violet) 18%, transparent); color: var(--c-violet)"
+						>
+							Diffusion
+						</span>
+					{:else if isOmni}
+						<span
+							class="rounded-full px-2 py-0.5 text-[11px] font-semibold uppercase"
+							style="background: color-mix(in srgb, var(--c-cyan) 18%, transparent); color: var(--c-cyan)"
+						>
+							Omni
+						</span>
+					{/if}
+					{#if detail?.model?.image_editing}
+						<span
+							class="rounded-full px-2 py-0.5 font-mono text-[10px] font-semibold uppercase"
+							style="background: color-mix(in srgb, var(--c-ok) 15%, transparent); color: var(--c-ok)"
+						>
+							Edit
+						</span>
+					{/if}
+					{#if detail?.model?.default_resolution}
+						<span class="cockpit-pill px-2 py-0.5 font-mono text-[11px]" style="color: var(--c-subtext)">
+							{detail.model.default_resolution}
+						</span>
+					{/if}
 					<span class="tabular text-xs" style="color: var(--c-muted)">
 						up {fmtUptime(group.uptime_seconds)}
 					</span>
@@ -151,27 +187,51 @@
 	{#if group}
 		<!-- KPI Pill Deck -->
 		<div class="mt-4 grid grid-cols-2 gap-2.5 sm:grid-cols-4">
-			<div class="rounded-xl p-3" style="background: var(--c-bg)">
-				<div class="text-[11px] font-medium uppercase" style="color: var(--c-muted)">Generation</div>
-				<div class="tabular mt-1 flex items-baseline gap-1 font-mono text-xl font-bold" style="color: var(--c-accent)">
-					{fmtTps(latest?.generation_tps)}
-					<span class="text-[11px] font-normal" style="color: var(--c-muted)">tok/s</span>
+			{#if isPureDiffusion}
+				<div class="rounded-xl p-3" style="background: var(--c-bg)">
+					<div class="text-[11px] font-medium uppercase" style="color: var(--c-muted)">Generations</div>
+					<div class="tabular mt-1 flex items-baseline gap-1 font-mono text-xl font-bold" style="color: var(--c-violet)">
+						{diffusion?.images_generations_total ?? 0}
+						<span class="text-[11px] font-normal" style="color: var(--c-muted)">images</span>
+					</div>
+					<div class="tabular mt-0.5 font-mono text-[11px]" style="color: var(--c-subtext)">
+						{detail?.model?.default_resolution ?? 'diffusion'}
+					</div>
 				</div>
-				<div class="tabular mt-0.5 font-mono text-[11px]" style="color: var(--c-subtext)">
-					peak {fmtTps(group.peaks?.generation_tps?.value)}
-				</div>
-			</div>
 
-			<div class="rounded-xl p-3" style="background: var(--c-bg)">
-				<div class="text-[11px] font-medium uppercase" style="color: var(--c-muted)">Prefill</div>
-				<div class="tabular mt-1 flex items-baseline gap-1 font-mono text-xl font-bold" style="color: var(--c-cyan)">
-					{fmtTps(latest?.prefill_tps)}
-					<span class="text-[11px] font-normal" style="color: var(--c-muted)">tok/s</span>
+				<div class="rounded-xl p-3" style="background: var(--c-bg)">
+					<div class="text-[11px] font-medium uppercase" style="color: var(--c-muted)">Image Edits</div>
+					<div class="tabular mt-1 flex items-baseline gap-1 font-mono text-xl font-bold" style="color: var(--c-cyan)">
+						{diffusion?.images_edits_total ?? 0}
+						<span class="text-[11px] font-normal" style="color: var(--c-muted)">edits</span>
+					</div>
+					<div class="tabular mt-0.5 font-mono text-[11px]" style="color: var(--c-subtext)">
+						{detail?.model?.image_editing ? 'editing enabled' : 'generate only'}
+					</div>
 				</div>
-				<div class="tabular mt-0.5 font-mono text-[11px]" style="color: var(--c-subtext)">
-					peak {fmtTps(group.peaks?.prefill_tps?.value)}
+			{:else}
+				<div class="rounded-xl p-3" style="background: var(--c-bg)">
+					<div class="text-[11px] font-medium uppercase" style="color: var(--c-muted)">Generation</div>
+					<div class="tabular mt-1 flex items-baseline gap-1 font-mono text-xl font-bold" style="color: var(--c-accent)">
+						{fmtTps(latest?.generation_tps)}
+						<span class="text-[11px] font-normal" style="color: var(--c-muted)">tok/s</span>
+					</div>
+					<div class="tabular mt-0.5 font-mono text-[11px]" style="color: var(--c-subtext)">
+						peak {fmtTps(group.peaks?.generation_tps?.value)}
+					</div>
 				</div>
-			</div>
+
+				<div class="rounded-xl p-3" style="background: var(--c-bg)">
+					<div class="text-[11px] font-medium uppercase" style="color: var(--c-muted)">Prefill</div>
+					<div class="tabular mt-1 flex items-baseline gap-1 font-mono text-xl font-bold" style="color: var(--c-cyan)">
+						{fmtTps(latest?.prefill_tps)}
+						<span class="text-[11px] font-normal" style="color: var(--c-muted)">tok/s</span>
+					</div>
+					<div class="tabular mt-0.5 font-mono text-[11px]" style="color: var(--c-subtext)">
+						peak {fmtTps(group.peaks?.prefill_tps?.value)}
+					</div>
+				</div>
+			{/if}
 
 			<div class="rounded-xl p-3" style="background: var(--c-bg)">
 				<div class="text-[11px] font-medium uppercase" style="color: var(--c-muted)">Requests</div>
@@ -189,13 +249,17 @@
 			</div>
 
 			<div class="rounded-xl p-3" style="background: var(--c-bg)">
-				<div class="text-[11px] font-medium uppercase" style="color: var(--c-muted)">Latency / MTP</div>
+				<div class="text-[11px] font-medium uppercase" style="color: var(--c-muted)">
+					{isPureDiffusion ? 'Denoise Step' : 'Latency / MTP'}
+				</div>
 				<div class="tabular mt-1 flex items-baseline gap-1.5 font-mono text-xl font-bold" style="color: var(--c-violet)">
 					{detail?.step_ms != null ? `${detail.step_ms.toFixed(1)}` : '—'}
 					<span class="text-[11px] font-normal" style="color: var(--c-muted)">ms/step</span>
 				</div>
 				<div class="tabular mt-0.5 font-mono text-[11px]" style="color: var(--c-subtext)">
-					{#if latest?.depth != null}
+					{#if isPureDiffusion && detail?.model?.steps}
+						{detail.model.steps.default} steps ({detail.model.steps.min}–{detail.model.steps.max})
+					{:else if latest?.depth != null}
 						τ={latest.depth.toFixed(2)} · acc {((latest.acceptance ?? 0) * 100).toFixed(0)}%
 					{:else if latest?.first_response_median_seconds != null}
 						TTFT {(latest.first_response_median_seconds * 1000).toFixed(0)}ms
@@ -206,100 +270,173 @@
 			</div>
 		</div>
 
-		<!-- Stacked KV Cache Bar + Per-Depth MTP Meters -->
-		<div class="mt-4 grid gap-4 lg:grid-cols-2">
-			<!-- KV Cache -->
-			<div class="rounded-xl p-3" style="background: var(--c-bg)">
+		{#if isPureDiffusion}
+			<!-- Pure-Diffusion Engine Card (Zero-KV) -->
+			<div class="mt-4 rounded-xl p-3.5" style="background: var(--c-bg)">
 				<div class="flex flex-wrap items-center justify-between gap-2 text-xs">
 					<div class="flex items-center gap-1.5 font-semibold" style="color: var(--c-text)">
-						<Layers class="h-3.5 w-3.5" style="color: var(--c-cyan)" />
-						<span>KV Cache Pool</span>
-						{#if detail?.kv_codec?.compression_ratio}
-							<span
-								class="rounded-full px-2 py-0.5 font-mono text-[10px] font-semibold"
-								style="background: color-mix(in srgb, var(--c-ok) 18%, transparent); color: var(--c-ok)"
-							>
-								KV-Codec {detail.kv_codec.compression_ratio.toFixed(2)}× ({detail.kv_codec.placement.toUpperCase()})
+						<Image class="h-3.5 w-3.5" style="color: var(--c-violet)" />
+						<span>Diffusion Engine</span>
+						{#if detail?.model?.modality}
+							<span class="cockpit-pill px-2 py-0.5 font-mono text-[10px]" style="color: var(--c-violet)">
+								{detail.model.modality}
 							</span>
 						{/if}
 					</div>
-					<span class="tabular font-mono text-[11px]" style="color: var(--c-subtext)">
-						{kvUsedPct}% · {fmtTokens(kvTotal)} total
+					<span class="tabular font-mono text-[11px]" style="color: var(--c-muted)">
+						Zero-KV iterative runtime
 					</span>
 				</div>
 
-				<div class="mt-2 flex h-3 overflow-hidden rounded-full" style="background: var(--c-surface)">
-					<div
-						class="h-full transition-[width] duration-300"
-						style="width: {kvActivePct}%; background: var(--c-accent)"
-						title="Active KV tokens"
-					></div>
-					<div
-						class="h-full transition-[width] duration-300"
-						style="width: {kvCachedPct}%; background: var(--c-cyan)"
-						title="Prefix-cached KV tokens"
-					></div>
+				<div class="mt-2.5 flex flex-wrap items-center gap-2 font-mono text-[11px]">
+					{#if detail?.model?.resolutions && detail.model.resolutions.length > 0}
+						<span style="color: var(--c-muted)">Resolutions:</span>
+						{#each detail.model.resolutions as res (res)}
+							<span
+								class="rounded-md border px-2 py-0.5"
+								style="
+									border-color: {res === detail.model.default_resolution
+									? 'color-mix(in srgb, var(--c-violet) 55%, transparent)'
+									: 'var(--c-border)'};
+									color: {res === detail.model.default_resolution ? 'var(--c-violet)' : 'var(--c-subtext)'};
+								"
+							>
+								{res}
+							</span>
+						{/each}
+					{/if}
 				</div>
 
-				<div class="tabular mt-2 flex flex-wrap items-center gap-x-4 gap-y-1 font-mono text-[11px]" style="color: var(--c-muted)">
-					<span class="inline-flex items-center gap-1.5">
-						<span class="h-2 w-2 rounded-full" style="background: var(--c-accent)"></span>
-						Active {fmtTokens(kvActive)}
-					</span>
-					<span class="inline-flex items-center gap-1.5">
-						<span class="h-2 w-2 rounded-full" style="background: var(--c-cyan)"></span>
-						Prefix {fmtTokens(kvCached)}
-					</span>
-					<span>Free {fmtTokens(kvFree)}</span>
-					{#if detail?.cache_hit_rate != null}
-						<span class="ml-auto" style="color: var(--c-ok)">
-							hit {(detail.cache_hit_rate * 100).toFixed(0)}%
+				<div class="tabular mt-2.5 flex flex-wrap items-center gap-x-5 gap-y-1 font-mono text-[11px]" style="color: var(--c-subtext)">
+					<span>Encode launches <strong style="color: var(--c-text)">{diffusion?.encode_launches ?? 0}</strong></span>
+					<span>Denoise launches <strong style="color: var(--c-violet)">{diffusion?.denoise_launches ?? 0}</strong></span>
+					<span>Decode launches <strong style="color: var(--c-cyan)">{diffusion?.decode_launches ?? 0}</strong></span>
+				</div>
+			</div>
+		{:else}
+			<!-- Stacked KV Cache Bar + Per-Depth MTP Meters -->
+			<div class="mt-4 grid gap-4 lg:grid-cols-2">
+				<!-- KV Cache -->
+				<div class="rounded-xl p-3" style="background: var(--c-bg)">
+					<div class="flex flex-wrap items-center justify-between gap-2 text-xs">
+						<div class="flex items-center gap-1.5 font-semibold" style="color: var(--c-text)">
+							<Layers class="h-3.5 w-3.5" style="color: var(--c-cyan)" />
+							<span>KV Cache Pool</span>
+							{#if detail?.kv_codec?.compression_ratio}
+								<span
+									class="rounded-full px-2 py-0.5 font-mono text-[10px] font-semibold"
+									style="background: color-mix(in srgb, var(--c-ok) 18%, transparent); color: var(--c-ok)"
+								>
+									KV-Codec {detail.kv_codec.compression_ratio.toFixed(2)}× ({detail.kv_codec.placement.toUpperCase()})
+								</span>
+							{/if}
+						</div>
+						<span class="tabular font-mono text-[11px]" style="color: var(--c-subtext)">
+							{kvUsedPct}% · {fmtTokens(kvTotal)} total
 						</span>
+					</div>
+
+					<div class="mt-2 flex h-3 overflow-hidden rounded-full" style="background: var(--c-surface)">
+						<div
+							class="h-full transition-[width] duration-300"
+							style="width: {kvActivePct}%; background: var(--c-accent)"
+							title="Active KV tokens"
+						></div>
+						<div
+							class="h-full transition-[width] duration-300"
+							style="width: {kvCachedPct}%; background: var(--c-cyan)"
+							title="Prefix-cached KV tokens"
+						></div>
+					</div>
+
+					<div class="tabular mt-2 flex flex-wrap items-center gap-x-4 gap-y-1 font-mono text-[11px]" style="color: var(--c-muted)">
+						<span class="inline-flex items-center gap-1.5">
+							<span class="h-2 w-2 rounded-full" style="background: var(--c-accent)"></span>
+							Active {fmtTokens(kvActive)}
+						</span>
+						<span class="inline-flex items-center gap-1.5">
+							<span class="h-2 w-2 rounded-full" style="background: var(--c-cyan)"></span>
+							Prefix {fmtTokens(kvCached)}
+						</span>
+						<span>Free {fmtTokens(kvFree)}</span>
+						{#if detail?.cache_hit_rate != null}
+							<span class="ml-auto" style="color: var(--c-ok)">
+								hit {(detail.cache_hit_rate * 100).toFixed(0)}%
+							</span>
+						{/if}
+					</div>
+				</div>
+
+				<!-- Per-Depth MTP Acceptance -->
+				<div class="rounded-xl p-3" style="background: var(--c-bg)">
+					<div class="flex items-center justify-between text-xs">
+						<div class="flex items-center gap-1.5 font-semibold" style="color: var(--c-text)">
+							<Zap class="h-3.5 w-3.5" style="color: var(--c-accent)" />
+							<span>Speculative Decoding (MTP)</span>
+						</div>
+						<span class="tabular font-mono text-[11px]" style="color: var(--c-muted)">
+							{#if latest?.verify_per_second}
+								{latest.verify_per_second.toFixed(1)} verify/s
+							{:else}
+								standby
+							{/if}
+						</span>
+					</div>
+
+					{#if detail?.mtp_depths && detail.mtp_depths.length > 0}
+						<div class="mt-2.5 grid grid-cols-2 gap-2 sm:grid-cols-4">
+							{#each detail.mtp_depths as d (d.depth)}
+								{@const pct = Math.round(d.rate * 100)}
+								<div>
+									<div class="tabular flex justify-between font-mono text-[11px]">
+										<span style="color: var(--c-muted)">d{d.depth}</span>
+										<span style="color: {d.live ? 'var(--c-text)' : 'var(--c-subtext)'}">{pct}%</span>
+									</div>
+									<div class="mt-1 h-2 overflow-hidden rounded-full" style="background: var(--c-surface)">
+										<div
+											class="h-full rounded-full transition-[width] duration-300"
+											style="width: {pct}%; background: {d.live ? 'var(--c-accent)' : 'var(--c-blue)'}"
+										></div>
+									</div>
+								</div>
+							{/each}
+						</div>
+					{:else}
+						<p class="mt-2 text-xs" style="color: var(--c-muted)">
+							MTP depth breakdown appears when speculative decoding counters are active.
+						</p>
 					{/if}
 				</div>
 			</div>
 
-			<!-- Per-Depth MTP Acceptance -->
-			<div class="rounded-xl p-3" style="background: var(--c-bg)">
-				<div class="flex items-center justify-between text-xs">
-					<div class="flex items-center gap-1.5 font-semibold" style="color: var(--c-text)">
-						<Zap class="h-3.5 w-3.5" style="color: var(--c-accent)" />
-						<span>Speculative Decoding (MTP)</span>
-					</div>
-					<span class="tabular font-mono text-[11px]" style="color: var(--c-muted)">
-						{#if latest?.verify_per_second}
-							{latest.verify_per_second.toFixed(1)} verify/s
-						{:else}
-							standby
-						{/if}
+			{#if isOmni}
+				<!-- Compact Omni Diffusion Telemetry Strip -->
+				<div
+					class="mt-3 flex flex-wrap items-center gap-x-5 gap-y-2 rounded-xl border px-3.5 py-2.5 font-mono text-[11.5px]"
+					style="
+						background: color-mix(in srgb, var(--c-cyan) 8%, var(--c-bg));
+						border-color: color-mix(in srgb, var(--c-cyan) 35%, transparent);
+					"
+				>
+					<span class="inline-flex items-center gap-1.5 font-semibold" style="color: var(--c-cyan)">
+						<Image class="h-3.5 w-3.5" />
+						Omni Diffusion{#if detail?.model?.modality} · {detail.model.modality}{/if}
+					</span>
+					<span style="color: var(--c-subtext)">
+						gen <strong style="color: var(--c-text)">{diffusion?.images_generations_total ?? 0}</strong> ·
+						edit <strong style="color: var(--c-text)">{diffusion?.images_edits_total ?? 0}</strong>
+					</span>
+					{#if detail?.model?.resolutions && detail.model.resolutions.length > 0}
+						<span style="color: var(--c-muted)">
+							{detail.model.resolutions.slice(0, 3).join(', ')}
+						</span>
+					{/if}
+					<span class="tabular" style="color: var(--c-muted)">
+						enc:{diffusion?.encode_launches ?? 0} · den:{diffusion?.denoise_launches ?? 0} · dec:{diffusion?.decode_launches ?? 0}
 					</span>
 				</div>
-
-				{#if detail?.mtp_depths && detail.mtp_depths.length > 0}
-					<div class="mt-2.5 grid grid-cols-2 gap-2 sm:grid-cols-4">
-						{#each detail.mtp_depths as d (d.depth)}
-							{@const pct = Math.round(d.rate * 100)}
-							<div>
-								<div class="tabular flex justify-between font-mono text-[11px]">
-									<span style="color: var(--c-muted)">d{d.depth}</span>
-									<span style="color: {d.live ? 'var(--c-text)' : 'var(--c-subtext)'}">{pct}%</span>
-								</div>
-								<div class="mt-1 h-2 overflow-hidden rounded-full" style="background: var(--c-surface)">
-									<div
-										class="h-full rounded-full transition-[width] duration-300"
-										style="width: {pct}%; background: {d.live ? 'var(--c-accent)' : 'var(--c-blue)'}"
-									></div>
-								</div>
-							</div>
-						{/each}
-					</div>
-				{:else}
-					<p class="mt-2 text-xs" style="color: var(--c-muted)">
-						MTP depth breakdown appears when speculative decoding counters are active.
-					</p>
-				{/if}
-			</div>
-		</div>
+			{/if}
+		{/if}
 
 		<!-- Dynamic Engram / PLE Telemetry Strip -->
 		{#if detail?.engram}

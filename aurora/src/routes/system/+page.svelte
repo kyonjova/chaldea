@@ -144,12 +144,17 @@
 	let flareUpdateVerifying = $state(false);
 	let flareRepoUrlOverride = $state('');
 	let flareBranchOverride = $state('');
+	let flareRecipesRepoUrlOverride = $state('');
+	let flareRecipesBranchOverride = $state('');
 	let flareCleanDirty = $state(false);
 	let flareForce = $state(false);
 	let flareActiveNodeTab = $state('');
 
 	let hasFlareOneRunOverride = $derived(
-		flareRepoUrlOverride.trim().length > 0 || flareBranchOverride.trim().length > 0
+		flareRepoUrlOverride.trim().length > 0 ||
+			flareBranchOverride.trim().length > 0 ||
+			flareRecipesRepoUrlOverride.trim().length > 0 ||
+			flareRecipesBranchOverride.trim().length > 0
 	);
 	let effectiveFlareCoreRepo = $derived(
 		flareRepoUrlOverride.trim() || flareUpdateDraft.core_repo_url.trim()
@@ -157,11 +162,20 @@
 	let effectiveFlareCoreBranch = $derived(
 		flareBranchOverride.trim() || flareUpdateDraft.core_branch.trim()
 	);
+	let effectiveFlareRecipesRepo = $derived(
+		flareRecipesRepoUrlOverride.trim() || flareUpdateDraft.recipes_repo_url.trim()
+	);
+	let effectiveFlareRecipesBranch = $derived(
+		flareRecipesBranchOverride.trim() || flareUpdateDraft.recipes_branch.trim()
+	);
 	let flareRemoteMatchesTarget = $derived(
 		Boolean(
 			flareParity?.remote &&
 				flareParity.remote.core_repo_url === effectiveFlareCoreRepo &&
-				flareParity.remote.core_branch === effectiveFlareCoreBranch
+				flareParity.remote.core_branch === effectiveFlareCoreBranch &&
+				(!flareParity.remote.recipes_checked ||
+					((flareParity.remote.recipes_repo_url ?? '') === effectiveFlareRecipesRepo &&
+						(flareParity.remote.recipes_branch ?? '') === effectiveFlareRecipesBranch))
 		)
 	);
 
@@ -182,6 +196,8 @@
 	function clearFlareOneRunOverrides() {
 		flareRepoUrlOverride = '';
 		flareBranchOverride = '';
+		flareRecipesRepoUrlOverride = '';
+		flareRecipesBranchOverride = '';
 	}
 
 	function applyUpstreamMainDefault() {
@@ -680,6 +696,12 @@
 			if (flareBranchOverride.trim()) {
 				payload.core_branch = flareBranchOverride.trim();
 			}
+			if (flareRecipesRepoUrlOverride.trim()) {
+				payload.recipes_repo_url = flareRecipesRepoUrlOverride.trim();
+			}
+			if (flareRecipesBranchOverride.trim()) {
+				payload.recipes_branch = flareRecipesBranchOverride.trim();
+			}
 			const res = await fetch('/api/flare-update/verify', {
 				method: 'POST',
 				headers: { 'Content-Type': 'application/json' },
@@ -720,6 +742,12 @@
 			}
 			if (flareBranchOverride.trim()) {
 				payload.core_branch = flareBranchOverride.trim();
+			}
+			if (flareRecipesRepoUrlOverride.trim()) {
+				payload.recipes_repo_url = flareRecipesRepoUrlOverride.trim();
+			}
+			if (flareRecipesBranchOverride.trim()) {
+				payload.recipes_branch = flareRecipesBranchOverride.trim();
 			}
 			const res = await fetch('/api/flare-update/start', {
 				method: 'POST',
@@ -1342,54 +1370,78 @@
 			</div>
 
 			<!-- Quick per-run options bar -->
-			<div class="flex flex-wrap items-center gap-2.5 text-xs" style="color: var(--c-muted)">
-				<label class="flex items-center gap-1.5">
-					<span>One-run repo:</span>
-					<input
-						type="text"
-						placeholder={flareUpdateDraft.core_repo_url}
-						bind:value={flareRepoUrlOverride}
-						class="w-72 rounded-lg border px-2 py-1 font-mono text-xs"
-						style="background: var(--c-bg); border-color: var(--c-border); color: var(--c-text)"
-					/>
-				</label>
-				<label class="flex items-center gap-1.5">
-					<span>Branch:</span>
-					<input
-						type="text"
-						placeholder={flareUpdateDraft.core_branch}
-						bind:value={flareBranchOverride}
-						class="w-28 rounded-lg border px-2 py-1 font-mono text-xs"
-						style="background: var(--c-bg); border-color: var(--c-border); color: var(--c-text)"
-					/>
-				</label>
-				<button
-					type="button"
-					class="rounded-lg border px-2.5 py-1 font-mono text-[11px] font-medium transition hover:bg-white/5"
-					style="border-color: var(--c-cyan); color: var(--c-cyan)"
-					title="Fill one-run override with upstream NVIDIA/hyperflare-inference @ main"
-					onclick={applyUpstreamMainOneRun}
-				>
-					Preset: Upstream NVIDIA (main)
-				</button>
-				{#if hasFlareOneRunOverride}
+			<div class="space-y-2 text-xs" style="color: var(--c-muted)">
+				<div class="flex flex-wrap items-center gap-2.5">
+					<label class="flex items-center gap-1.5">
+						<span>One-run core:</span>
+						<input
+							type="text"
+							placeholder={flareUpdateDraft.core_repo_url}
+							bind:value={flareRepoUrlOverride}
+							class="w-72 rounded-lg border px-2 py-1 font-mono text-xs"
+							style="background: var(--c-bg); border-color: var(--c-border); color: var(--c-text)"
+						/>
+					</label>
+					<label class="flex items-center gap-1.5">
+						<span>Branch:</span>
+						<input
+							type="text"
+							placeholder={flareUpdateDraft.core_branch}
+							bind:value={flareBranchOverride}
+							class="w-28 rounded-lg border px-2 py-1 font-mono text-xs"
+							style="background: var(--c-bg); border-color: var(--c-border); color: var(--c-text)"
+						/>
+					</label>
 					<button
 						type="button"
-						class="rounded-lg border px-2 py-1 text-[11px] transition hover:bg-white/5"
-						style="border-color: var(--c-border); color: var(--c-subtext)"
-						onclick={clearFlareOneRunOverrides}
+						class="rounded-lg border px-2.5 py-1 font-mono text-[11px] font-medium transition hover:bg-white/5"
+						style="border-color: var(--c-cyan); color: var(--c-cyan)"
+						title="Fill one-run override with upstream NVIDIA/hyperflare-inference @ main"
+						onclick={applyUpstreamMainOneRun}
 					>
-						Clear override
+						Preset: Upstream NVIDIA (main)
 					</button>
-				{/if}
-				<label class="flex cursor-pointer items-center gap-1.5 select-none">
-					<input type="checkbox" bind:checked={flareCleanDirty} class="accent-[var(--c-amber)]" />
-					<span>Clean dirty trees</span>
-				</label>
-				<label class="flex cursor-pointer items-center gap-1.5 select-none">
-					<input type="checkbox" bind:checked={flareForce} class="accent-[var(--c-accent)]" />
-					<span>Force while serving</span>
-				</label>
+					{#if hasFlareOneRunOverride}
+						<button
+							type="button"
+							class="rounded-lg border px-2 py-1 text-[11px] transition hover:bg-white/5"
+							style="border-color: var(--c-border); color: var(--c-subtext)"
+							onclick={clearFlareOneRunOverrides}
+						>
+							Clear override
+						</button>
+					{/if}
+				</div>
+				<div class="flex flex-wrap items-center gap-2.5">
+					<label class="flex items-center gap-1.5">
+						<span>One-run recipes:</span>
+						<input
+							type="text"
+							placeholder={flareUpdateDraft.recipes_repo_url}
+							bind:value={flareRecipesRepoUrlOverride}
+							class="w-72 rounded-lg border px-2 py-1 font-mono text-xs"
+							style="background: var(--c-bg); border-color: var(--c-border); color: var(--c-text)"
+						/>
+					</label>
+					<label class="flex items-center gap-1.5">
+						<span>Branch:</span>
+						<input
+							type="text"
+							placeholder={flareUpdateDraft.recipes_branch}
+							bind:value={flareRecipesBranchOverride}
+							class="w-28 rounded-lg border px-2 py-1 font-mono text-xs"
+							style="background: var(--c-bg); border-color: var(--c-border); color: var(--c-text)"
+						/>
+					</label>
+					<label class="flex cursor-pointer items-center gap-1.5 select-none">
+						<input type="checkbox" bind:checked={flareCleanDirty} class="accent-[var(--c-amber)]" />
+						<span>Clean dirty trees</span>
+					</label>
+					<label class="flex cursor-pointer items-center gap-1.5 select-none">
+						<input type="checkbox" bind:checked={flareForce} class="accent-[var(--c-accent)]" />
+						<span>Force while serving</span>
+					</label>
+				</div>
 			</div>
 
 			<!-- Collapsible Default Fork & Branch Settings -->
