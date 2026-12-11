@@ -94,7 +94,7 @@ Only one cluster control operation runs at a time (`409` with the active
 | `/api/metrics/stream` | `GET` | **SSE (`sample`).** Emits the live view immediately and on every 1 Hz sample. |
 | `/api/self-metrics` | `GET` | **Auth-gated (`read` scope).** Uplink's own operational counters & gauges (HTTP requests/latency by matched route, auth failures, SSE subscribers, metrics stream health/restarts, supervised task restarts, operation outcomes, gateway hooks, OpenAI router, active keys). Returns Prometheus `0.0.4` text format by default, or JSON via `?format=json` / `Accept: application/json`. |
 
-Example `prometheus.yml` scrape configuration (create a least-privilege key with `chaldea key create prometheus --scope read`):
+Example `prometheus.yml` scrape configuration (create a least-privilege key with `chaldea key new prometheus --scope read`):
 
 ```yaml
 scrape_configs:

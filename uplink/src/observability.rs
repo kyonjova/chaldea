@@ -303,7 +303,11 @@ pub struct SelfMetricsSnapshot {
 
 /// Escape a Prometheus label value per the 0.0.4 text exposition format (`\`, `"`, `\n`).
 /// Strips other Unicode/ASCII control characters (including NUL, TAB, CR, ESC) so config-provided
-/// label values cannot inject raw control bytes into Prometheus text responses.
+/// Escape a Prometheus label value per the 0.0.4 text exposition format (`\`, `"`, `\n`).
+///
+/// Other ASCII/Unicode control characters are deliberately stripped so malformed inputs cannot
+/// inject raw control bytes into Prometheus text responses; callers with untrusted label domains
+/// (such as gateway hooks) disambiguate collisions explicitly.
 pub fn escape_prom_label(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
     for ch in raw.chars() {
@@ -738,7 +742,10 @@ impl PromBuilder {
             if fam.samples.is_empty() {
                 continue;
             }
-            let _ = writeln!(out, "# HELP {name} {}", fam.help);
+            // Escape `\` and `\n` per Prometheus 0.0.4 `# HELP` rules so future HELP strings can
+            // never break line-protocol framing.
+            let help = fam.help.replace('\\', "\\\\").replace('\n', "\\n");
+            let _ = writeln!(out, "# HELP {name} {help}");
             let _ = writeln!(out, "# TYPE {name} {}", fam.kind);
             for (series, val) in fam.samples {
                 let _ = writeln!(out, "{series} {val}");
@@ -965,12 +972,23 @@ pub fn render_cluster_prometheus(live: &Value, ups: Option<&Value>, stream_alive
             }
 
             if let Some(gpus) = node.get("gpus").and_then(Value::as_array) {
+                let mut seen_gpu_ids = std::collections::BTreeSet::new();
                 for (pos, gpu) in gpus.iter().enumerate() {
                     let idx_num = gpu
                         .get("index")
                         .and_then(Value::as_u64)
                         .unwrap_or(pos as u64);
-                    let idx_str = idx_num.to_string();
+                    let mut idx_str = idx_num.to_string();
+                    if !seen_gpu_ids.insert(idx_str.clone()) {
+                        tracing::warn!(
+                            node = %node_name,
+                            gpu_index = idx_num,
+                            position = pos,
+                            "duplicate GPU index in cluster telemetry; disambiguating Prometheus label"
+                        );
+                        idx_str = format!("{idx_num}#{pos}");
+                        seen_gpu_ids.insert(idx_str.clone());
+                    }
                     let glbl = [("node", *node_name), ("gpu", idx_str.as_str())];
 
                     if let Some(util) = gpu.get("utilization").and_then(json_f64) {
@@ -1089,18 +1107,22 @@ pub fn render_cluster_prometheus(live: &Value, ups: Option<&Value>, stream_alive
                         .filter(|s| !s.trim().is_empty())
                 })
                 .unwrap_or("");
+            // Lifecycle gauges intentionally omit `model` so swapping models on a group updates a
+            // single stable series instead of leaving two competing series until Prometheus's
+            // staleness window expires.
+            let lifecycle_lbl = [("group", gname)];
             let glbl = [("group", gname), ("model", model)];
 
             b.gauge(
                 "chaldea_cluster_group_running",
                 "Whether the Flare serving group is running (1=running, 0=stopped).",
-                &glbl,
+                &lifecycle_lbl,
                 if running { 1.0 } else { 0.0 },
             );
             b.gauge(
                 "chaldea_cluster_group_serving",
                 "Whether the Flare serving group is ready and serving requests (1=serving, 0=not serving).",
-                &glbl,
+                &lifecycle_lbl,
                 if serving { 1.0 } else { 0.0 },
             );
             // Only emit runtime throughput, request, KV, and detail series while the group is
@@ -1169,10 +1191,12 @@ pub fn render_cluster_prometheus(live: &Value, ups: Option<&Value>, stream_alive
                         b.gauge(metric, help, &glbl, v);
                     }
                 }
+                // Per-launch monotonic totals (reset to 0 when the group restarts; Prometheus
+                // `rate()`/`increase()` handles counter resets within a launch).
                 if let Some(v) = latest.get("completed").and_then(json_f64) {
                     b.counter(
                         "chaldea_cluster_group_completed_requests_total",
-                        "Total completed inference requests for the current launch.",
+                        "Total completed inference requests for the current launch (resets on group restart).",
                         &glbl,
                         v,
                     );
@@ -1180,7 +1204,7 @@ pub fn render_cluster_prometheus(live: &Value, ups: Option<&Value>, stream_alive
                 if let Some(v) = latest.get("failed").and_then(json_f64) {
                     b.counter(
                         "chaldea_cluster_group_failed_requests_total",
-                        "Total failed inference requests for the current launch.",
+                        "Total failed inference requests for the current launch (resets on group restart).",
                         &glbl,
                         v,
                     );
@@ -1658,7 +1682,8 @@ mod tests {
                     "reachable": true,
                     "gpus": [
                         { "utilization": 1.0, "throttle": ["GPU-IDLE"] },
-                        { "utilization": 42.0, "throttle": [] }
+                        { "utilization": 42.0, "throttle": [] },
+                        { "index": 0, "utilization": 55.0, "throttle": [] }
                     ]
                 },
                 "spark-down": {
@@ -1695,22 +1720,22 @@ mod tests {
 
         let text = render_cluster_prometheus(&live, Some(&stale_ups), false);
         assert!(text.contains("chaldea_cluster_metrics_stream_up 0\n"));
-        // Idle-only GPU throttle at <5% util reports 0; missing GPU indices fall back to positional 0, 1.
+        // Idle-only GPU throttle at <5% util reports 0; missing indices use positional 0, 1;
+        // duplicate explicit index 0 is disambiguated instead of silently dropped.
         assert!(text.contains("chaldea_cluster_gpu_throttled{node=\"spark-idle\",gpu=\"0\"} 0\n"));
         assert!(text.contains(
             "chaldea_cluster_gpu_utilization_ratio{node=\"spark-idle\",gpu=\"1\"} 0.42\n"
+        ));
+        assert!(text.contains(
+            "chaldea_cluster_gpu_utilization_ratio{node=\"spark-idle\",gpu=\"0#2\"} 0.55\n"
         ));
         // Offline node only reports reachable=0.
         assert!(text.contains("chaldea_cluster_node_reachable{node=\"spark-down\"} 0\n"));
         assert!(!text.contains("node=\"spark-down\",gpu="));
         assert!(!text.contains("chaldea_cluster_node_cpu_utilization_ratio{node=\"spark-down\"}"));
-        // Stopped group only reports running=0 / serving=0.
-        assert!(text.contains(
-            "chaldea_cluster_group_running{group=\"stopped-g\",model=\"old-model\"} 0\n"
-        ));
-        assert!(text.contains(
-            "chaldea_cluster_group_serving{group=\"stopped-g\",model=\"old-model\"} 0\n"
-        ));
+        // Stopped group only reports running=0 / serving=0 (keyed solely by `group`).
+        assert!(text.contains("chaldea_cluster_group_running{group=\"stopped-g\"} 0\n"));
+        assert!(text.contains("chaldea_cluster_group_serving{group=\"stopped-g\"} 0\n"));
         assert!(
             !text
                 .contains("chaldea_cluster_group_generation_tokens_per_second{group=\"stopped-g\"")
