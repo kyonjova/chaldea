@@ -4033,6 +4033,7 @@ async fn ups_route_and_outage_actions_unload_resume_and_shutdown_cleanly() {
     crate::ups::execute_ups_action(
         &app,
         crate::ups::UpsAction::UnloadAndNotify {
+            announce: true,
             battery_charge: Some(90),
             runtime_secs: Some(900),
             load_pct: Some(45),

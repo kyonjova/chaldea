@@ -739,6 +739,11 @@ async fn dispatch_power(
     let (cancel_tx, cancel_rx) = watch::channel(None);
     let (job, peers, controller, audit_event, preempted) = {
         let mut inner = app.maint.inner.lock().unwrap();
+        // Deliberate safety trade-off (R3 M-1): even `ups_emergency` never kills an active
+        // `apt`/`fwupdmgr` OS or firmware upgrade mid-write, because interrupting a firmware
+        // flash or package transaction can brick a Spark. During a UPS outage, GPU workloads
+        // still unload immediately (minimizing battery draw) and `ups.rs` retries shutdown
+        // every 15 s until the active maintenance job reaches `awaiting_reboot` or finishes.
         if let Some(cur) = &inner.current
             && cur.state.is_active()
         {

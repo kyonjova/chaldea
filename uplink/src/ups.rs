@@ -339,6 +339,9 @@ pub async fn poll_nut_vars(host: &str, port: u16, ups_name: &str) -> NutPollOutc
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum UpsAction {
     UnloadAndNotify {
+        /// True only on the first attempt of an outage so `ntfy` and `ups_on_battery` audit
+        /// fire strictly once per outage even when unload retries every 15 s (R3 L-1).
+        announce: bool,
         battery_charge: Option<u8>,
         runtime_secs: Option<u64>,
         load_pct: Option<u8>,
@@ -366,6 +369,7 @@ pub struct UpsRuntimeState {
     pub last_reading: Option<UpsReading>,
     pub on_battery_since: Option<Instant>,
     pub on_battery_since_ms: Option<u64>,
+    pub outage_announced: bool,
     pub unloaded_for_outage: bool,
     pub unload_retry_after: Option<Instant>,
     pub shutdown_triggered: bool,
@@ -416,10 +420,13 @@ pub fn process_poll(
                     && st.unload_retry_after.is_none_or(|until| now >= until)
                     && elapsed >= cfg.debounce()
                 {
+                    let announce = !st.outage_announced;
+                    st.outage_announced = true;
                     st.unloaded_for_outage = true;
                     st.unload_retry_after = None;
                     st.last_event = Some("on battery: unloading workloads".to_owned());
                     actions.push(UpsAction::UnloadAndNotify {
+                        announce,
                         battery_charge: reading.battery_charge,
                         runtime_secs: reading.battery_runtime_secs,
                         load_pct: reading.load_pct,
@@ -469,6 +476,7 @@ pub fn process_poll(
                 let was_on_battery = st.on_battery_since.is_some();
                 st.on_battery_since = None;
                 st.on_battery_since_ms = None;
+                st.outage_announced = false;
                 st.unload_retry_after = None;
                 st.shutdown_triggered = false;
                 st.shutdown_retry_after = None;
@@ -695,48 +703,53 @@ pub async fn supervise(app: Arc<App>) {
 pub(crate) async fn execute_ups_action(app: &Arc<App>, action: UpsAction) {
     match action {
         UpsAction::UnloadAndNotify {
+            announce,
             battery_charge,
             runtime_secs,
             load_pct,
         } => {
-            let mut detail = format!(
-                "UPS {} is ON BATTERY (charge={}%, load={}%, runtime={}s).",
-                app.config.ups.ups_name,
-                battery_charge.map_or_else(|| "?".into(), |v| v.to_string()),
-                load_pct.map_or_else(|| "?".into(), |v| v.to_string()),
-                runtime_secs.map_or_else(|| "?".into(), |v| v.to_string()),
-            );
-            if app.config.ups.unload_on_battery {
-                detail.push_str(" Unloading running models & services to extend battery runtime.");
-            }
-            if app.config.ups.shutdown_after_seconds > 0 {
-                detail.push_str(&format!(
-                    " Auto-shutdown armed in {}s if outage persists.",
-                    app.config.ups.shutdown_after_seconds
-                ));
-            }
-            tracing::warn!(%detail, "UPS transitioned to on-battery");
-            app.record_audit(
-                "ups",
-                json!({
-                    "event": "ups_on_battery",
-                    "ups": app.config.ups.ups_name,
-                    "battery_charge": battery_charge,
-                    "runtime_secs": runtime_secs,
-                    "load_pct": load_pct,
-                    "unload_on_battery": app.config.ups.unload_on_battery,
-                }),
-            )
-            .await;
-            if app.config.notify.on_ups {
-                let _ = notify::send(
-                    &app.config.notify,
-                    "Chaldea: Sparks on UPS battery",
-                    "high",
-                    "battery,warning",
-                    &detail,
+            if announce {
+                let mut detail = format!(
+                    "UPS {} is ON BATTERY (charge={}%, load={}%, runtime={}s).",
+                    app.config.ups.ups_name,
+                    battery_charge.map_or_else(|| "?".into(), |v| v.to_string()),
+                    load_pct.map_or_else(|| "?".into(), |v| v.to_string()),
+                    runtime_secs.map_or_else(|| "?".into(), |v| v.to_string()),
+                );
+                if app.config.ups.unload_on_battery {
+                    detail.push_str(
+                        " Unloading running models & services to extend battery runtime.",
+                    );
+                }
+                if app.config.ups.shutdown_after_seconds > 0 {
+                    detail.push_str(&format!(
+                        " Auto-shutdown armed in {}s if outage persists.",
+                        app.config.ups.shutdown_after_seconds
+                    ));
+                }
+                tracing::warn!(%detail, "UPS transitioned to on-battery");
+                app.record_audit(
+                    "ups",
+                    json!({
+                        "event": "ups_on_battery",
+                        "ups": app.config.ups.ups_name,
+                        "battery_charge": battery_charge,
+                        "runtime_secs": runtime_secs,
+                        "load_pct": load_pct,
+                        "unload_on_battery": app.config.ups.unload_on_battery,
+                    }),
                 )
                 .await;
+                if app.config.notify.on_ups {
+                    let _ = notify::send(
+                        &app.config.notify,
+                        "Chaldea: Sparks on UPS battery",
+                        "high",
+                        "battery,warning",
+                        &detail,
+                    )
+                    .await;
+                }
             }
             if app.config.ups.unload_on_battery {
                 // Best-effort cancel competing jobs (including any long-running control op) so
@@ -745,23 +758,28 @@ pub(crate) async fn execute_ups_action(app: &Arc<App>, action: UpsAction) {
                 let _ = app.catalog.cancel_download("ups-monitor");
                 let _ = app.bench.cancel("ups-monitor");
                 let _ = app.flare_update.cancel("ups-monitor");
-                let (groups, services, had_errors) = quiet_hours::unload_for_ups(app).await;
-                app.ups.record_unloaded(groups.clone(), services.clone());
-                if had_errors {
+                let res = quiet_hours::unload_for_ups(app).await;
+                app.ups
+                    .record_unloaded(res.stopped_groups.clone(), res.stopped_services.clone());
+                if res.had_errors {
                     app.ups.schedule_unload_retry(
                         Instant::now() + SHUTDOWN_RETRY_COOLDOWN,
                         format!(
-                            "on battery: partial unload ({} group(s), {} service(s)); retrying in {}s",
-                            groups.len(),
-                            services.len(),
+                            "on battery: unload incomplete (stopped {} group(s), {} service(s)); retrying in {}s",
+                            res.stopped_groups.len(),
+                            res.stopped_services.len(),
                             SHUTDOWN_RETRY_COOLDOWN.as_secs()
                         ),
+                    );
+                } else if !res.had_active_workloads {
+                    app.ups.set_last_event(
+                        "on battery: cluster already idle (no active workloads)".to_owned(),
                     );
                 } else {
                     app.ups.set_last_event(format!(
                         "on battery: unloaded {} group(s), {} service(s)",
-                        groups.len(),
-                        services.len()
+                        res.stopped_groups.len(),
+                        res.stopped_services.len()
                     ));
                 }
             }
@@ -1242,5 +1260,138 @@ mod tests {
             retry.as_slice(),
             [UpsAction::ShutdownAndNotify { .. }]
         ));
+    }
+
+    #[test]
+    fn outage_announcement_fires_once_across_unload_retries_and_resets_on_restore() {
+        let cfg = UpsConfig {
+            enabled: true,
+            debounce_seconds: 0,
+            shutdown_after_seconds: 300,
+            ..UpsConfig::default()
+        };
+        let mgr = UpsManager::new(cfg);
+        let t0 = Instant::now();
+        let ob = reading_with("OB DISCHRG", 92);
+
+        // First on-battery poll announces AND attempts unload (`announce: true`).
+        let first = mgr.apply_poll(NutPollOutcome::Ok(ob.clone()), t0, 1000);
+        assert!(matches!(
+            first.as_slice(),
+            [UpsAction::UnloadAndNotify { announce: true, .. }]
+        ));
+
+        // Simulate failed/partial unload retry: re-arms unload, MUST NOT re-announce (`announce: false`).
+        mgr.schedule_unload_retry(t0 + Duration::from_secs(15), "partial unload".to_owned());
+        let retry = mgr.apply_poll(
+            NutPollOutcome::Ok(ob.clone()),
+            t0 + Duration::from_secs(16),
+            17_000,
+        );
+        assert!(matches!(
+            retry.as_slice(),
+            [UpsAction::UnloadAndNotify {
+                announce: false,
+                ..
+            }]
+        ));
+
+        // Mains restore resets `outage_announced` so a brand-new outage announces cleanly again.
+        let _ = mgr.apply_poll(
+            NutPollOutcome::Ok(reading_with("OL", 95)),
+            t0 + Duration::from_secs(30),
+            31_000,
+        );
+        let second_outage =
+            mgr.apply_poll(NutPollOutcome::Ok(ob), t0 + Duration::from_secs(60), 61_000);
+        assert!(matches!(
+            second_outage.as_slice(),
+            [UpsAction::UnloadAndNotify { announce: true, .. }]
+        ));
+    }
+
+    #[tokio::test]
+    async fn ups_unload_distinguishes_idle_cluster_from_probe_failure() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!("chaldea-ups-idle-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let fail_flag = dir.join("fail-ls");
+        let fake_flare = dir.join("fake-flare");
+        let idle_ls = serde_json::json!({
+            "cluster": "sparks",
+            "saved": [],
+            "nodes": [{"name": "spark-0", "reachable": true, "groups": []}]
+        });
+        std::fs::write(
+            &fake_flare,
+            format!(
+                "#!/bin/sh\nif [ \"$2\" = \"ls\" ]; then\n  if [ -f '{}' ]; then echo 'orbit down' >&2; exit 1; fi\n  cat <<'EOF'\n{idle_ls}\nEOF\n  exit 0\nfi\nexit 0\n",
+                fail_flag.display()
+            ),
+        )
+        .unwrap();
+        let mut perms = std::fs::metadata(&fake_flare).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&fake_flare, perms).unwrap();
+
+        let keys = crate::keys::Keys::open(&dir).unwrap();
+        let mut cfg = crate::config::Config::default();
+        cfg.ups.enabled = true;
+        cfg.ups.unload_on_battery = true;
+        let app = Arc::new(crate::api::App::new(
+            cfg,
+            crate::flare::Flare::cli(fake_flare, Some("sparks".into()), Vec::new()),
+            Arc::new(crate::metrics::Store::new()),
+            keys,
+            None,
+            dir.join("state"),
+        ));
+
+        // 1. Healthy idle cluster -> reports "cluster already idle", NOT "unloaded 0 group(s)" or retry.
+        execute_ups_action(
+            &app,
+            UpsAction::UnloadAndNotify {
+                announce: false,
+                battery_charge: Some(95),
+                runtime_secs: Some(900),
+                load_pct: Some(10),
+            },
+        )
+        .await;
+        let snap_idle = app.ups.snapshot();
+        assert!(
+            snap_idle["last_event"]
+                .as_str()
+                .unwrap_or("")
+                .contains("already idle"),
+            "idle cluster should report already idle: {snap_idle}"
+        );
+
+        // 2. Failing `ls` probe -> reports incomplete unload + retries instead of false success.
+        std::fs::write(&fail_flag, "1").unwrap();
+        app.invalidate().await;
+        execute_ups_action(
+            &app,
+            UpsAction::UnloadAndNotify {
+                announce: false,
+                battery_charge: Some(90),
+                runtime_secs: Some(800),
+                load_pct: Some(15),
+            },
+        )
+        .await;
+        let snap_fail = app.ups.snapshot();
+        assert!(
+            snap_fail["last_event"]
+                .as_str()
+                .unwrap_or("")
+                .contains("retrying"),
+            "probe failure must schedule retry rather than report unloaded 0: {snap_fail}"
+        );
+        assert_eq!(snap_fail["unloaded_for_outage"], false);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

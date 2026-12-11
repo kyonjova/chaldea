@@ -1296,12 +1296,18 @@ impl Drop for ResetBoolOnDrop {
     }
 }
 
+pub(crate) struct UpsUnloadResult {
+    pub stopped_groups: Vec<String>,
+    pub stopped_services: Vec<String>,
+    pub had_active_workloads: bool,
+    pub had_errors: bool,
+}
+
 /// Immediately unload all running Flare groups & controllable auxiliary services during a UPS
 /// power outage (runtime stop ONLY — never deletes weights, FLARE cores, or saved groups).
 /// Uses a short 10s drain with `force: true` so battery draw drops rapidly even if a request
-/// was mid-flight. Returns `(stopped_saved_groups, stopped_services, had_errors)` so the UPS
-/// state machine can retry if any workload failed to stop cleanly (C1).
-pub(crate) async fn unload_for_ups(app: &Arc<App>) -> (Vec<String>, Vec<String>, bool) {
+/// was mid-flight. Distinguishes idle-cluster success from probe/stop failures (C1 / R3 L-2).
+pub(crate) async fn unload_for_ups(app: &Arc<App>) -> UpsUnloadResult {
     let _guard = app.quiet_hours.run_lock.clone().lock_owned().await;
     app.quiet_hours.running_now.store(true, Ordering::Relaxed);
     let _reset = ResetBoolOnDrop(app.quiet_hours.running_now.clone());
@@ -1311,11 +1317,21 @@ pub(crate) async fn unload_for_ups(app: &Arc<App>) -> (Vec<String>, Vec<String>,
             Ok(v) => v,
             Err(err) => {
                 tracing::warn!(error = %err, "UPS outage unload probe failed");
-                return (Vec::new(), Vec::new(), true);
+                return UpsUnloadResult {
+                    stopped_groups: Vec::new(),
+                    stopped_services: Vec::new(),
+                    had_active_workloads: false,
+                    had_errors: true,
+                };
             }
         };
     if !any_active {
-        return (Vec::new(), Vec::new(), false);
+        return UpsUnloadResult {
+            stopped_groups: Vec::new(),
+            stopped_services: Vec::new(),
+            had_active_workloads: false,
+            had_errors: false,
+        };
     }
 
     // If an in-flight control operation was just cancelled for the UPS outage, give it up to 5 s
@@ -1352,7 +1368,14 @@ pub(crate) async fn unload_for_ups(app: &Arc<App>) -> (Vec<String>, Vec<String>,
     }
 
     let saved_set: BTreeSet<&str> = running_saved_groups.iter().map(String::as_str).collect();
-    let ls = app.ls().await.ok();
+    let ls = match app.ls().await {
+        Ok(l) => Some(l),
+        Err(err) => {
+            tracing::warn!(error = %err.0, "UPS outage group re-probe failed");
+            had_errors = true;
+            None
+        }
+    };
     let mut to_stop: Vec<String> = ls
         .map(|l| {
             l.nodes
@@ -1392,7 +1415,12 @@ pub(crate) async fn unload_for_ups(app: &Arc<App>) -> (Vec<String>, Vec<String>,
             }
         }
     }
-    (stopped_saved, stopped_services, had_errors)
+    UpsUnloadResult {
+        stopped_groups: stopped_saved,
+        stopped_services,
+        had_active_workloads: true,
+        had_errors,
+    }
 }
 
 /// Optionally resume saved group(s) & auxiliary service(s) after utility mains power has

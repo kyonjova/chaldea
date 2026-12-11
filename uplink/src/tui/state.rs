@@ -847,10 +847,10 @@ pub fn demo_state() -> ClusterState {
     );
 
     for (node_idx, node_name) in ["spark-0", "spark-1"].iter().enumerate() {
-        let wave: VecDeque<f32> = (0..64)
+        let wave: VecDeque<f32> = (0..160)
             .map(|i| {
                 let t = i as f32;
-                let ramp = (t / 12.0).min(1.0);
+                let ramp = (t / 14.0).min(1.0);
                 let phase = if node_idx == 0 { 0.0 } else { 0.8 };
                 let ripple = 5.5 * (t * 0.42 + phase).sin() + 3.0 * (t * 0.91).cos();
                 (22.0 + 70.0 * ramp + ripple).clamp(15.0, 99.0)
@@ -862,10 +862,10 @@ pub fn demo_state() -> ClusterState {
     }
     state.decode_hist.insert(
         "glm53f".into(),
-        (0..80)
+        (0..220)
             .map(|i| {
                 let t = i as f64;
-                let ramp = (t / 16.0).min(1.0);
+                let ramp = (t / 18.0).min(1.0);
                 let wave = 8.0 * (t * 0.31).sin() + 5.0 * (t * 0.77).cos();
                 (18.0 + 62.0 * ramp + wave).clamp(10.0, 89.2)
             })

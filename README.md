@@ -15,7 +15,7 @@ UPS battery events; and keep every node updated safely.
   steady-state RSS on a 2-worker Tokio runtime so unified memory stays free for
   KV cache) + **`chaldea top`** Corona-inspired terminal cockpit (4-Spark
   ultra-compact layout, `[v]` multi-node services modal, `[d]` graceful drain,
-  `!RDMA DOWN` and `OOM (137)` alerts). **Feature-complete (140 tests).**
+  `!RDMA DOWN` and `OOM (137)` alerts). **Feature-complete (150 tests).**
 - **`aurora/`** — Responsive desktop & mobile web dashboard (SvelteKit +
   Tailwind CSS v4 + uPlot, Docker Compose ready with `.env.example`) backed by
   Uplink's HTTP & SSE API with first-run single-admin auth and optional
@@ -111,6 +111,10 @@ chaldea top
 ```
 
 To try `chaldea top` without a cluster, run `chaldea top --demo`.
+
+<p align="center">
+  <img src="docs/images/chaldea-top.svg" alt="Chaldea top terminal cockpit (midnight theme)" width="100%" />
+</p>
 
 ---
 
