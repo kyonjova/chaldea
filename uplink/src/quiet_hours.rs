@@ -1297,7 +1297,10 @@ impl Drop for ResetBoolOnDrop {
 }
 
 pub(crate) struct UpsUnloadResult {
+    /// Saved groups stopped during this pass (eligible for `resume_last` on mains restore).
     pub stopped_groups: Vec<String>,
+    /// Total groups stopped (saved + unsaved ephemeral launches) for accurate operator reporting.
+    pub stopped_total_groups: usize,
     pub stopped_services: Vec<String>,
     pub had_active_workloads: bool,
     pub had_errors: bool,
@@ -1319,6 +1322,7 @@ pub(crate) async fn unload_for_ups(app: &Arc<App>) -> UpsUnloadResult {
                 tracing::warn!(error = %err, "UPS outage unload probe failed");
                 return UpsUnloadResult {
                     stopped_groups: Vec::new(),
+                    stopped_total_groups: 0,
                     stopped_services: Vec::new(),
                     had_active_workloads: false,
                     had_errors: true,
@@ -1328,6 +1332,7 @@ pub(crate) async fn unload_for_ups(app: &Arc<App>) -> UpsUnloadResult {
     if !any_active {
         return UpsUnloadResult {
             stopped_groups: Vec::new(),
+            stopped_total_groups: 0,
             stopped_services: Vec::new(),
             had_active_workloads: false,
             had_errors: false,
@@ -1395,12 +1400,14 @@ pub(crate) async fn unload_for_ups(app: &Arc<App>) -> UpsUnloadResult {
         drain_timeout_seconds: Some(10),
     };
     let mut stopped_saved = Vec::new();
+    let mut stopped_total_groups: usize = 0;
     for g in to_stop {
         match control::stop_for_ups(app, &g, opts).await {
             Ok(op) => {
                 if let Some(done) = wait_for_operation(app, op.id, DEFAULT_OP_WAIT_TIMEOUT).await
                     && done.state == OperationState::Succeeded
                 {
+                    stopped_total_groups += 1;
                     if saved_set.contains(g.as_str()) {
                         stopped_saved.push(g);
                     }
@@ -1417,6 +1424,7 @@ pub(crate) async fn unload_for_ups(app: &Arc<App>) -> UpsUnloadResult {
     }
     UpsUnloadResult {
         stopped_groups: stopped_saved,
+        stopped_total_groups,
         stopped_services,
         had_active_workloads: true,
         had_errors,

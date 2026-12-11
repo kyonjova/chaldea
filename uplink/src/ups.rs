@@ -347,6 +347,10 @@ pub enum UpsAction {
         load_pct: Option<u8>,
     },
     ShutdownAndNotify {
+        /// True only on the first shutdown trigger of an outage so urgent `ntfy` pages and
+        /// `ups_auto_shutdown` audit entries fire strictly once per outage even when shutdown
+        /// retries every 15 s while an OS/firmware upgrade finishes (B1.2.1).
+        announce: bool,
         reason: String,
         battery_charge: Option<u8>,
         runtime_secs: Option<u64>,
@@ -372,6 +376,7 @@ pub struct UpsRuntimeState {
     pub outage_announced: bool,
     pub unloaded_for_outage: bool,
     pub unload_retry_after: Option<Instant>,
+    pub shutdown_announced: bool,
     pub shutdown_triggered: bool,
     pub shutdown_retry_after: Option<Instant>,
     pub restored_at: Option<Instant>,
@@ -462,10 +467,13 @@ pub fn process_poll(
                         None
                     };
                     if let Some(reason) = reason {
+                        let announce = !st.shutdown_announced;
+                        st.shutdown_announced = true;
                         st.shutdown_triggered = true;
                         st.shutdown_retry_after = None;
                         st.last_event = Some(format!("auto-shutdown triggered: {reason}"));
                         actions.push(UpsAction::ShutdownAndNotify {
+                            announce,
                             reason,
                             battery_charge: reading.battery_charge,
                             runtime_secs: reading.battery_runtime_secs,
@@ -478,6 +486,7 @@ pub fn process_poll(
                 st.on_battery_since_ms = None;
                 st.outage_announced = false;
                 st.unload_retry_after = None;
+                st.shutdown_announced = false;
                 st.shutdown_triggered = false;
                 st.shutdown_retry_after = None;
 
@@ -766,7 +775,7 @@ pub(crate) async fn execute_ups_action(app: &Arc<App>, action: UpsAction) {
                         Instant::now() + SHUTDOWN_RETRY_COOLDOWN,
                         format!(
                             "on battery: unload incomplete (stopped {} group(s), {} service(s)); retrying in {}s",
-                            res.stopped_groups.len(),
+                            res.stopped_total_groups,
                             res.stopped_services.len(),
                             SHUTDOWN_RETRY_COOLDOWN.as_secs()
                         ),
@@ -778,43 +787,46 @@ pub(crate) async fn execute_ups_action(app: &Arc<App>, action: UpsAction) {
                 } else {
                     app.ups.set_last_event(format!(
                         "on battery: unloaded {} group(s), {} service(s)",
-                        res.stopped_groups.len(),
+                        res.stopped_total_groups,
                         res.stopped_services.len()
                     ));
                 }
             }
         }
         UpsAction::ShutdownAndNotify {
+            announce,
             reason,
             battery_charge,
             runtime_secs,
         } => {
-            let msg = format!(
-                "Shutting down Spark fleet (peers first, controller last): {reason} (charge={}%, runtime={}s).",
-                battery_charge.map_or_else(|| "?".into(), |v| v.to_string()),
-                runtime_secs.map_or_else(|| "?".into(), |v| v.to_string()),
-            );
-            tracing::error!(%msg, "UPS auto-shutdown triggered");
-            app.record_audit(
-                "ups",
-                json!({
-                    "event": "ups_auto_shutdown",
-                    "ups": app.config.ups.ups_name,
-                    "reason": reason,
-                    "battery_charge": battery_charge,
-                    "runtime_secs": runtime_secs,
-                }),
-            )
-            .await;
-            if app.config.notify.on_ups {
-                let _ = notify::send(
-                    &app.config.notify,
-                    "Chaldea: Shutting down Sparks (UPS battery)",
-                    "urgent",
-                    "electric_plug,rotating_light",
-                    &msg,
+            if announce {
+                let msg = format!(
+                    "Shutting down Spark fleet (peers first, controller last): {reason} (charge={}%, runtime={}s).",
+                    battery_charge.map_or_else(|| "?".into(), |v| v.to_string()),
+                    runtime_secs.map_or_else(|| "?".into(), |v| v.to_string()),
+                );
+                tracing::error!(%msg, "UPS auto-shutdown triggered");
+                app.record_audit(
+                    "ups",
+                    json!({
+                        "event": "ups_auto_shutdown",
+                        "ups": app.config.ups.ups_name,
+                        "reason": reason,
+                        "battery_charge": battery_charge,
+                        "runtime_secs": runtime_secs,
+                    }),
                 )
                 .await;
+                if app.config.notify.on_ups {
+                    let _ = notify::send(
+                        &app.config.notify,
+                        "Chaldea: Shutting down Sparks (UPS battery)",
+                        "urgent",
+                        "electric_plug,rotating_light",
+                        &msg,
+                    )
+                    .await;
+                }
             }
             // Best-effort cancel all competing jobs (including long control ops) right before
             // emergency shutdown, then dispatch via the internal UPS emergency path (C1 / H-1 / H-2).
@@ -1227,12 +1239,13 @@ mod tests {
             [UpsAction::ShutdownAndNotify { .. }]
         ));
 
-        // 2. Failed shutdown dispatch clears `shutdown_triggered` with retry cooldown and retries cleanly.
+        // 2. Failed shutdown dispatch clears `shutdown_triggered` with retry cooldown and retries
+        //    cleanly without re-announcing urgent ntfy/audit (B1.2.1).
         let mgr = UpsManager::new(cfg);
         let first = mgr.apply_poll(NutPollOutcome::Ok(reading_with("OB LB", 15)), t0, 1000);
         assert!(matches!(
             first.as_slice(),
-            [UpsAction::ShutdownAndNotify { .. }]
+            [UpsAction::ShutdownAndNotify { announce: true, .. }]
         ));
         mgr.schedule_shutdown_retry(
             t0 + Duration::from_secs(15),
@@ -1250,7 +1263,7 @@ mod tests {
                 .any(|a| matches!(a, UpsAction::ShutdownAndNotify { .. })),
             "must not retry shutdown before cooldown expires: {during_cooldown:?}"
         );
-        // After cooldown expires -> retries shutdown!
+        // After cooldown expires -> retries shutdown with `announce: false`!
         let retry = mgr.apply_poll(
             NutPollOutcome::Ok(reading_with("OB LB", 13)),
             t0 + Duration::from_secs(16),
@@ -1258,7 +1271,25 @@ mod tests {
         );
         assert!(matches!(
             retry.as_slice(),
-            [UpsAction::ShutdownAndNotify { .. }]
+            [UpsAction::ShutdownAndNotify {
+                announce: false,
+                ..
+            }]
+        ));
+        // Mains restore resets `shutdown_announced` so a future outage announces cleanly again.
+        let _ = mgr.apply_poll(
+            NutPollOutcome::Ok(reading_with("OL", 50)),
+            t0 + Duration::from_secs(30),
+            31_000,
+        );
+        let next_outage = mgr.apply_poll(
+            NutPollOutcome::Ok(reading_with("OB LB", 12)),
+            t0 + Duration::from_secs(60),
+            61_000,
+        );
+        assert!(matches!(
+            next_outage.as_slice(),
+            [UpsAction::ShutdownAndNotify { announce: true, .. }]
         ));
     }
 
@@ -1318,17 +1349,29 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let fail_flag = dir.join("fail-ls");
+        let eph_flag = dir.join("ephemeral-running");
         let fake_flare = dir.join("fake-flare");
         let idle_ls = serde_json::json!({
             "cluster": "sparks",
             "saved": [],
             "nodes": [{"name": "spark-0", "reachable": true, "groups": []}]
         });
+        let eph_ls = serde_json::json!({
+            "cluster": "sparks",
+            "saved": [],
+            "nodes": [{
+                "name": "spark-0",
+                "reachable": true,
+                "groups": [{"id": "g-eph", "name": "adhoc-run", "running": true, "rank": 0}]
+            }]
+        });
         std::fs::write(
             &fake_flare,
             format!(
-                "#!/bin/sh\nif [ \"$2\" = \"ls\" ]; then\n  if [ -f '{}' ]; then echo 'orbit down' >&2; exit 1; fi\n  cat <<'EOF'\n{idle_ls}\nEOF\n  exit 0\nfi\nexit 0\n",
-                fail_flag.display()
+                "#!/bin/sh\nif [ \"$2\" = \"ls\" ]; then\n  if [ -f '{}' ]; then echo 'orbit down' >&2; exit 1; fi\n  if [ -f '{}' ]; then\n    cat <<'EOF'\n{eph_ls}\nEOF\n    exit 0\n  fi\n  cat <<'EOF'\n{idle_ls}\nEOF\n  exit 0\nfi\nif [ \"$2\" = \"stop\" ]; then\n  rm -f '{}'\n  exit 0\nfi\nexit 0\n",
+                fail_flag.display(),
+                eph_flag.display(),
+                eph_flag.display(),
             ),
         )
         .unwrap();
@@ -1391,6 +1434,29 @@ mod tests {
             "probe failure must schedule retry rather than report unloaded 0: {snap_fail}"
         );
         assert_eq!(snap_fail["unloaded_for_outage"], false);
+
+        // 3. Unsaved/ephemeral running group -> reports "unloaded 1 group(s)" while keeping
+        //    `unloaded_groups` saved-only (`[]`) so `resume_last` never tries to start an unsaved group.
+        std::fs::remove_file(&fail_flag).unwrap();
+        std::fs::write(&eph_flag, "1").unwrap();
+        app.invalidate().await;
+        execute_ups_action(
+            &app,
+            UpsAction::UnloadAndNotify {
+                announce: false,
+                battery_charge: Some(88),
+                runtime_secs: Some(750),
+                load_pct: Some(20),
+            },
+        )
+        .await;
+        let snap_eph = app.ups.snapshot();
+        assert_eq!(
+            snap_eph["last_event"],
+            serde_json::json!("on battery: unloaded 1 group(s), 0 service(s)"),
+            "ephemeral unload should count stopped group in last_event: {snap_eph}"
+        );
+        assert_eq!(snap_eph["unloaded_groups"], serde_json::json!([]));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

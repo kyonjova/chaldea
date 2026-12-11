@@ -4077,6 +4077,7 @@ async fn ups_route_and_outage_actions_unload_resume_and_shutdown_cleanly() {
     crate::ups::execute_ups_action(
         &app,
         crate::ups::UpsAction::ShutdownAndNotify {
+            announce: true,
             reason: "on battery for 300s".to_owned(),
             battery_charge: Some(40),
             runtime_secs: Some(300),
