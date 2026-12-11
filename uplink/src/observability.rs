@@ -10,6 +10,7 @@
 //! unbounded memory growth.
 
 use std::collections::BTreeMap;
+use std::fmt::Write;
 use std::io::IsTerminal;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -320,7 +321,6 @@ pub fn escape_prom_label(raw: &str) -> String {
 impl SelfMetricsSnapshot {
     /// Render in Prometheus 0.0.4 text exposition format.
     pub fn to_prometheus(&self) -> String {
-        use std::fmt::Write;
         let mut out = String::with_capacity(4096);
 
         let _ = writeln!(
@@ -661,6 +661,720 @@ impl SelfMetricsSnapshot {
     }
 }
 
+struct PromFamily {
+    help: &'static str,
+    kind: &'static str,
+    /// Map from full sample key (`metric_name` or `metric_name{labels}`) to formatted value.
+    /// Guarantees contiguous grouping, strict deterministic ordering, and zero duplicate series.
+    samples: BTreeMap<String, String>,
+}
+
+#[derive(Default)]
+struct PromBuilder {
+    families: BTreeMap<&'static str, PromFamily>,
+}
+
+impl PromBuilder {
+    fn push(
+        &mut self,
+        name: &'static str,
+        help: &'static str,
+        kind: &'static str,
+        labels: &[(&str, &str)],
+        value: f64,
+    ) {
+        if !value.is_finite() {
+            return;
+        }
+        let fam = self.families.entry(name).or_insert_with(|| PromFamily {
+            help,
+            kind,
+            samples: BTreeMap::new(),
+        });
+        let mut key = String::from(name);
+        if !labels.is_empty() {
+            key.push('{');
+            for (idx, (k, v)) in labels.iter().enumerate() {
+                if idx > 0 {
+                    key.push(',');
+                }
+                key.push_str(k);
+                key.push_str("=\"");
+                key.push_str(&escape_prom_label(v));
+                key.push('"');
+            }
+            key.push('}');
+        }
+        let formatted = if value == 0.0 {
+            "0".to_owned()
+        } else if value.fract() == 0.0 && value.abs() < 9_007_199_254_740_992.0 {
+            format!("{}", value as i64)
+        } else {
+            format!("{value}")
+        };
+        fam.samples.insert(key, formatted);
+    }
+
+    fn gauge(&mut self, name: &'static str, help: &'static str, labels: &[(&str, &str)], val: f64) {
+        self.push(name, help, "gauge", labels, val);
+    }
+
+    fn counter(
+        &mut self,
+        name: &'static str,
+        help: &'static str,
+        labels: &[(&str, &str)],
+        val: f64,
+    ) {
+        if val < 0.0 {
+            return;
+        }
+        self.push(name, help, "counter", labels, val);
+    }
+
+    fn finish(self) -> String {
+        let mut out = String::with_capacity(8192);
+        for (name, fam) in self.families {
+            if fam.samples.is_empty() {
+                continue;
+            }
+            let _ = writeln!(out, "# HELP {name} {}", fam.help);
+            let _ = writeln!(out, "# TYPE {name} {}", fam.kind);
+            for (series, val) in fam.samples {
+                let _ = writeln!(out, "{series} {val}");
+            }
+        }
+        out
+    }
+}
+
+fn json_f64(v: &Value) -> Option<f64> {
+    v.as_f64().filter(|n| n.is_finite())
+}
+
+/// Render live cluster GPU, memory, host, RDMA (including hardware error counters), inference,
+/// KV cache, MTP, Engram, and UPS telemetry in Prometheus 0.0.4 text exposition format.
+///
+/// Uses the `chaldea_cluster_*` namespace (distinct from `/api/self-metrics`'s `chaldea_*`
+/// daemon self-metrics) so both endpoints can be scraped by the same Prometheus instance without
+/// metric-name collisions.
+pub fn render_cluster_prometheus(live: &Value, ups: Option<&Value>, stream_alive: bool) -> String {
+    let mut b = PromBuilder::default();
+
+    b.gauge(
+        "chaldea_cluster_metrics_stream_up",
+        "Whether Uplink's cluster metrics stream is currently receiving fresh samples (1=up, 0=down).",
+        &[],
+        if stream_alive { 1.0 } else { 0.0 },
+    );
+    if let Some(at_ms) = live.get("at").and_then(json_f64)
+        && at_ms > 0.0
+    {
+        b.gauge(
+            "chaldea_cluster_last_sample_timestamp_seconds",
+            "Unix timestamp in seconds of the most recent cluster telemetry sample ingested by Uplink.",
+            &[],
+            at_ms / 1000.0,
+        );
+    }
+
+    if let Some(nodes_obj) = live.get("nodes").and_then(Value::as_object) {
+        let mut node_names: Vec<&str> = nodes_obj.keys().map(String::as_str).collect();
+        node_names.sort_unstable();
+        let mut reachable_count = 0u64;
+
+        for node_name in &node_names {
+            let Some(node) = nodes_obj.get(*node_name) else {
+                continue;
+            };
+            let reachable = node
+                .get("reachable")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            if reachable {
+                reachable_count += 1;
+            }
+            let nlbl = [("node", *node_name)];
+            b.gauge(
+                "chaldea_cluster_node_reachable",
+                "Whether the cluster node is currently reachable (1=reachable, 0=unreachable).",
+                &nlbl,
+                if reachable { 1.0 } else { 0.0 },
+            );
+            // Skip per-node hardware gauges when unreachable so Prometheus observes a clean
+            // staleness gap instead of frozen pre-outage temperatures/utilization.
+            if !reachable {
+                continue;
+            }
+
+            if let Some(v) = node.get("memory_total").and_then(json_f64) {
+                b.gauge(
+                    "chaldea_cluster_node_memory_total_bytes",
+                    "Total memory reported for the cluster node in bytes.",
+                    &nlbl,
+                    v,
+                );
+            }
+            if let Some(v) = node.get("memory_free").and_then(json_f64) {
+                b.gauge(
+                    "chaldea_cluster_node_memory_free_bytes",
+                    "Free memory reported for the cluster node in bytes.",
+                    &nlbl,
+                    v,
+                );
+            }
+
+            if let Some(host) = node.get("host").and_then(Value::as_object) {
+                if let Some(cpu_pct) = host.get("cpu_pct").and_then(json_f64) {
+                    b.gauge(
+                        "chaldea_cluster_node_cpu_utilization_ratio",
+                        "Host CPU utilization ratio (0..1).",
+                        &nlbl,
+                        (cpu_pct / 100.0).clamp(0.0, 1.0),
+                    );
+                }
+                if let Some(v) = host.get("cpu_temp_c").and_then(json_f64) {
+                    b.gauge(
+                        "chaldea_cluster_node_cpu_temperature_celsius",
+                        "Host CPU/SoC temperature in Celsius.",
+                        &nlbl,
+                        v,
+                    );
+                }
+                if let Some(v) = host.get("host_power_w").and_then(json_f64) {
+                    b.gauge(
+                        "chaldea_cluster_node_host_power_watts",
+                        "Host socket/board power draw in watts.",
+                        &nlbl,
+                        v,
+                    );
+                }
+                for (field, metric, help) in [
+                    (
+                        "net_rx_bps",
+                        "chaldea_cluster_node_net_rx_bytes_per_second",
+                        "Physical NIC receive throughput in bytes per second.",
+                    ),
+                    (
+                        "net_tx_bps",
+                        "chaldea_cluster_node_net_tx_bytes_per_second",
+                        "Physical NIC transmit throughput in bytes per second.",
+                    ),
+                    (
+                        "rdma_rx_bps",
+                        "chaldea_cluster_node_rdma_rx_bytes_per_second",
+                        "ConnectX-7 RDMA/RoCE receive throughput in bytes per second.",
+                    ),
+                    (
+                        "rdma_tx_bps",
+                        "chaldea_cluster_node_rdma_tx_bytes_per_second",
+                        "ConnectX-7 RDMA/RoCE transmit throughput in bytes per second.",
+                    ),
+                    (
+                        "disk_read_bps",
+                        "chaldea_cluster_node_disk_read_bytes_per_second",
+                        "Physical block device read throughput in bytes per second.",
+                    ),
+                    (
+                        "disk_write_bps",
+                        "chaldea_cluster_node_disk_write_bytes_per_second",
+                        "Physical block device write throughput in bytes per second.",
+                    ),
+                ] {
+                    if let Some(v) = host.get(field).and_then(json_f64) {
+                        b.gauge(metric, help, &nlbl, v);
+                    }
+                }
+
+                if let Some(links) = host.get("rdma_links").and_then(Value::as_array) {
+                    for link in links {
+                        let Some(port) = link.get("port").and_then(Value::as_str) else {
+                            continue;
+                        };
+                        let state = link.get("state").and_then(Value::as_str).unwrap_or("");
+                        let active = crate::sys::is_rdma_link_active(
+                            link.get("active").and_then(Value::as_bool),
+                            state,
+                        );
+                        let plbl = [("node", *node_name), ("port", port)];
+                        b.gauge(
+                            "chaldea_cluster_rdma_link_up",
+                            "Whether the ConnectX-7 RDMA port link state is ACTIVE (1=active, 0=down/other).",
+                            &plbl,
+                            if active { 1.0 } else { 0.0 },
+                        );
+                        if let Some(rate) = link.get("rate_gbps").and_then(json_f64) {
+                            b.gauge(
+                                "chaldea_cluster_rdma_link_rate_gbps",
+                                "Negotiated ConnectX-7 RDMA link rate in Gb/s.",
+                                &plbl,
+                                rate,
+                            );
+                        }
+                        if let Some(errs) = link.get("errors").and_then(Value::as_object) {
+                            for counter_name in [
+                                "port_rcv_errors",
+                                "port_xmit_discards",
+                                "link_downed",
+                                "symbol_error",
+                                "local_link_integrity_errors",
+                                "out_of_sequence",
+                                "packet_seq_err",
+                                "roce_adp_retrans",
+                            ] {
+                                if let Some(val) = errs.get(counter_name).and_then(json_f64) {
+                                    b.counter(
+                                        "chaldea_cluster_rdma_errors_total",
+                                        "Cumulative ConnectX-7 RDMA/RoCE hardware error and retransmission counters.",
+                                        &[
+                                            ("node", *node_name),
+                                            ("port", port),
+                                            ("counter", counter_name),
+                                        ],
+                                        val,
+                                    );
+                                }
+                            }
+                        }
+                        if let Some(delta) = link.get("errors_delta").and_then(|v| {
+                            serde_json::from_value::<crate::sys::RdmaErrorCounters>(v.clone()).ok()
+                        }) {
+                            b.gauge(
+                                "chaldea_cluster_rdma_errors_delta_5m",
+                                "Trailing 5-minute ConnectX-7 RDMA error delta grouped by category (physical vs congestion).",
+                                &[
+                                    ("node", *node_name),
+                                    ("port", port),
+                                    ("category", "physical"),
+                                ],
+                                delta.physical_errors() as f64,
+                            );
+                            b.gauge(
+                                "chaldea_cluster_rdma_errors_delta_5m",
+                                "Trailing 5-minute ConnectX-7 RDMA error delta grouped by category (physical vs congestion).",
+                                &[
+                                    ("node", *node_name),
+                                    ("port", port),
+                                    ("category", "congestion"),
+                                ],
+                                delta.congestion_errors() as f64,
+                            );
+                        }
+                    }
+                }
+            }
+
+            if let Some(gpus) = node.get("gpus").and_then(Value::as_array) {
+                for (pos, gpu) in gpus.iter().enumerate() {
+                    let idx_num = gpu
+                        .get("index")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(pos as u64);
+                    let idx_str = idx_num.to_string();
+                    let glbl = [("node", *node_name), ("gpu", idx_str.as_str())];
+
+                    if let Some(util) = gpu.get("utilization").and_then(json_f64) {
+                        b.gauge(
+                            "chaldea_cluster_gpu_utilization_ratio",
+                            "GPU compute utilization ratio (0..1).",
+                            &glbl,
+                            (util / 100.0).clamp(0.0, 1.0),
+                        );
+                    }
+                    if let Some(v) = gpu.get("temperature").and_then(json_f64) {
+                        b.gauge(
+                            "chaldea_cluster_gpu_temperature_celsius",
+                            "GPU temperature in Celsius.",
+                            &glbl,
+                            v,
+                        );
+                    }
+                    if let Some(v) = gpu.get("power_w").and_then(json_f64) {
+                        b.gauge(
+                            "chaldea_cluster_gpu_power_watts",
+                            "GPU power draw in watts.",
+                            &glbl,
+                            v,
+                        );
+                    }
+                    if let Some(v) = gpu.get("power_limit_w").and_then(json_f64) {
+                        b.gauge(
+                            "chaldea_cluster_gpu_power_limit_watts",
+                            "GPU configured power limit in watts.",
+                            &glbl,
+                            v,
+                        );
+                    }
+                    if let Some(v) = gpu.get("sm_clock_mhz").and_then(json_f64) {
+                        b.gauge(
+                            "chaldea_cluster_gpu_clock_sm_mhz",
+                            "Current GPU SM clock frequency in MHz.",
+                            &glbl,
+                            v,
+                        );
+                    }
+                    if let Some(v) = gpu.get("memory_total").and_then(json_f64) {
+                        b.gauge(
+                            "chaldea_cluster_gpu_memory_total_bytes",
+                            "Total GPU memory in bytes.",
+                            &glbl,
+                            v,
+                        );
+                    }
+                    if let Some(v) = gpu.get("memory_free").and_then(json_f64) {
+                        b.gauge(
+                            "chaldea_cluster_gpu_memory_free_bytes",
+                            "Free GPU memory in bytes.",
+                            &glbl,
+                            v,
+                        );
+                    }
+                    if let Some(throttle) = gpu.get("throttle").and_then(Value::as_array) {
+                        let util = gpu.get("utilization").and_then(json_f64).unwrap_or(0.0);
+                        let active_throttle = throttle
+                            .iter()
+                            .filter_map(Value::as_str)
+                            .any(|t| !(util < 5.0 && t.to_ascii_lowercase().contains("idle")));
+                        b.gauge(
+                            "chaldea_cluster_gpu_throttled",
+                            "Whether the GPU has an active non-idle throttle reason (1=throttled, 0=normal).",
+                            &glbl,
+                            if active_throttle { 1.0 } else { 0.0 },
+                        );
+                    }
+                }
+            }
+        }
+
+        b.gauge(
+            "chaldea_cluster_nodes_total",
+            "Total number of cluster nodes tracked by Uplink.",
+            &[],
+            node_names.len() as f64,
+        );
+        b.gauge(
+            "chaldea_cluster_nodes_reachable",
+            "Number of currently reachable cluster nodes.",
+            &[],
+            reachable_count as f64,
+        );
+    }
+
+    if let Some(groups_obj) = live.get("groups").and_then(Value::as_object) {
+        let mut group_names: Vec<&str> = groups_obj.keys().map(String::as_str).collect();
+        group_names.sort_unstable();
+
+        for gname in group_names {
+            let Some(group) = groups_obj.get(gname) else {
+                continue;
+            };
+            let running = group
+                .get("running")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let serving = group
+                .get("serving")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let model = group
+                .get("detail")
+                .and_then(|d| d.get("model"))
+                .and_then(|m| m.get("id"))
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+                .or_else(|| {
+                    group
+                        .get("model")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.trim().is_empty())
+                })
+                .unwrap_or("");
+            let glbl = [("group", gname), ("model", model)];
+
+            b.gauge(
+                "chaldea_cluster_group_running",
+                "Whether the Flare serving group is running (1=running, 0=stopped).",
+                &glbl,
+                if running { 1.0 } else { 0.0 },
+            );
+            b.gauge(
+                "chaldea_cluster_group_serving",
+                "Whether the Flare serving group is ready and serving requests (1=serving, 0=not serving).",
+                &glbl,
+                if serving { 1.0 } else { 0.0 },
+            );
+            // Only emit runtime throughput, request, KV, and detail series while the group is
+            // running so stopped groups do not export frozen gauges from their previous launch.
+            if !running {
+                continue;
+            }
+            if let Some(up) = group.get("uptime_seconds").and_then(json_f64) {
+                b.gauge(
+                    "chaldea_cluster_group_uptime_seconds",
+                    "Serving group uptime in seconds.",
+                    &glbl,
+                    up,
+                );
+            }
+
+            if let Some(latest) = group.get("latest").and_then(Value::as_object) {
+                for (field, metric, help) in [
+                    (
+                        "prefill_tps",
+                        "chaldea_cluster_group_prefill_tokens_per_second",
+                        "Prompt prefill throughput in tokens per second.",
+                    ),
+                    (
+                        "generation_tps",
+                        "chaldea_cluster_group_generation_tokens_per_second",
+                        "Decode generation throughput in tokens per second.",
+                    ),
+                    (
+                        "reused_tps",
+                        "chaldea_cluster_group_reused_tokens_per_second",
+                        "Prefix-cache reused tokens per second.",
+                    ),
+                    (
+                        "active",
+                        "chaldea_cluster_group_active_requests",
+                        "In-flight active inference requests.",
+                    ),
+                    (
+                        "pending",
+                        "chaldea_cluster_group_pending_requests",
+                        "Queued pending inference requests.",
+                    ),
+                    (
+                        "first_response_median_seconds",
+                        "chaldea_cluster_group_ttft_median_seconds",
+                        "Median time to first token (TTFT) in seconds.",
+                    ),
+                    (
+                        "kv_total_tokens",
+                        "chaldea_cluster_group_kv_total_tokens",
+                        "Total KV cache capacity in tokens.",
+                    ),
+                    (
+                        "kv_free_tokens",
+                        "chaldea_cluster_group_kv_free_tokens",
+                        "Free KV cache capacity in tokens.",
+                    ),
+                    (
+                        "kv_cached_tokens",
+                        "chaldea_cluster_group_kv_cached_tokens",
+                        "Prefix-cached KV tokens retained.",
+                    ),
+                ] {
+                    if let Some(v) = latest.get(field).and_then(json_f64) {
+                        b.gauge(metric, help, &glbl, v);
+                    }
+                }
+                if let Some(v) = latest.get("completed").and_then(json_f64) {
+                    b.counter(
+                        "chaldea_cluster_group_completed_requests_total",
+                        "Total completed inference requests for the current launch.",
+                        &glbl,
+                        v,
+                    );
+                }
+                if let Some(v) = latest.get("failed").and_then(json_f64) {
+                    b.counter(
+                        "chaldea_cluster_group_failed_requests_total",
+                        "Total failed inference requests for the current launch.",
+                        &glbl,
+                        v,
+                    );
+                }
+            }
+
+            if let Some(v) = group
+                .get("detail")
+                .and_then(|d| d.get("mtp_accept_rate"))
+                .and_then(json_f64)
+                .or_else(|| {
+                    group
+                        .get("latest")
+                        .and_then(|l| l.get("acceptance"))
+                        .and_then(json_f64)
+                })
+            {
+                b.gauge(
+                    "chaldea_cluster_group_mtp_accept_ratio",
+                    "Speculative decoding (MTP) draft token acceptance ratio (0..1).",
+                    &glbl,
+                    v,
+                );
+            }
+
+            if let Some(detail) = group.get("detail").and_then(Value::as_object) {
+                if let Some(step_ms) = detail.get("step_ms").and_then(json_f64) {
+                    b.gauge(
+                        "chaldea_cluster_group_step_latency_seconds",
+                        "Current decode step latency in seconds.",
+                        &glbl,
+                        step_ms / 1000.0,
+                    );
+                }
+                if let Some(v) = detail.get("cache_hit_rate").and_then(json_f64) {
+                    b.gauge(
+                        "chaldea_cluster_group_prefix_cache_hit_ratio",
+                        "Prefix KV cache hit ratio (0..1).",
+                        &glbl,
+                        v,
+                    );
+                }
+                if let Some(v) = detail.get("mean_toks_per_step").and_then(json_f64) {
+                    b.gauge(
+                        "chaldea_cluster_group_mtp_tokens_per_step",
+                        "Mean emitted tokens per speculative decode step.",
+                        &glbl,
+                        v,
+                    );
+                }
+                if let Some(engram) = detail.get("engram").and_then(Value::as_object) {
+                    if let Some(v) = engram.get("row_cache_hit_rate").and_then(json_f64) {
+                        b.gauge(
+                            "chaldea_cluster_group_engram_hit_ratio",
+                            "Engram/PLE row-cache hit ratio (0..1).",
+                            &glbl,
+                            v,
+                        );
+                    }
+                    if let Some(v) = engram.get("gathers_per_sec").and_then(json_f64) {
+                        b.gauge(
+                            "chaldea_cluster_group_engram_gathers_per_second",
+                            "Engram/PLE table gathers per second.",
+                            &glbl,
+                            v,
+                        );
+                    }
+                    if let Some(v) = engram.get("disk_read_bps").and_then(json_f64) {
+                        b.gauge(
+                            "chaldea_cluster_group_engram_disk_read_bytes_per_second",
+                            "Engram/PLE NVMe direct-I/O read throughput in bytes per second.",
+                            &glbl,
+                            v,
+                        );
+                    }
+                }
+                if let Some(codec) = detail.get("kv_codec").and_then(Value::as_object)
+                    && let Some(v) = codec.get("compression_ratio").and_then(json_f64)
+                {
+                    b.gauge(
+                        "chaldea_cluster_group_kv_codec_compression_ratio",
+                        "Lossless KV-cache checkpoint compression ratio (original/stored).",
+                        &glbl,
+                        v,
+                    );
+                }
+            }
+        }
+    }
+
+    if let Some(ups) = ups.and_then(Value::as_object)
+        && ups.get("enabled").and_then(Value::as_bool) == Some(true)
+    {
+        let ups_name = ups.get("ups_name").and_then(Value::as_str).unwrap_or("ups");
+        let conn = ups
+            .get("connection_state")
+            .and_then(Value::as_str)
+            .unwrap_or("unknown");
+        let ulbl = [("ups", ups_name)];
+
+        b.gauge(
+            "chaldea_cluster_ups_reachable",
+            "Whether NUT upsd returned a fresh reading (1=ok, 0=stale/unreachable/starting).",
+            &ulbl,
+            if conn == "ok" { 1.0 } else { 0.0 },
+        );
+        b.gauge(
+            "chaldea_cluster_ups_data_stale",
+            "Whether NUT upsd reported ERR DATA-STALE (1=stale, 0=not stale).",
+            &ulbl,
+            if conn == "stale" { 1.0 } else { 0.0 },
+        );
+        // Only emit reading-derived UPS gauges when NUT returned a fresh `ok` reading; during
+        // `stale`/`unreachable`/`starting`, `ups.snapshot()` retains `last_reading` for UI
+        // context, which must not be re-exported as live online/charge gauges to Prometheus.
+        if conn == "ok" {
+            if let Some(v) = ups.get("on_line").and_then(Value::as_bool) {
+                b.gauge(
+                    "chaldea_cluster_ups_online",
+                    "Whether the UPS is on utility mains power (1=OL, 0=not OL).",
+                    &ulbl,
+                    if v { 1.0 } else { 0.0 },
+                );
+            }
+            if let Some(v) = ups.get("on_battery").and_then(Value::as_bool) {
+                b.gauge(
+                    "chaldea_cluster_ups_on_battery",
+                    "Whether the UPS is running on battery (1=OB, 0=not OB).",
+                    &ulbl,
+                    if v { 1.0 } else { 0.0 },
+                );
+            }
+            if let Some(v) = ups.get("low_battery").and_then(Value::as_bool) {
+                b.gauge(
+                    "chaldea_cluster_ups_low_battery",
+                    "Whether the UPS reports a low battery state (1=LB, 0=normal).",
+                    &ulbl,
+                    if v { 1.0 } else { 0.0 },
+                );
+            }
+            if let Some(v) = ups.get("battery_charge").and_then(json_f64) {
+                b.gauge(
+                    "chaldea_cluster_ups_battery_charge_ratio",
+                    "UPS battery charge level ratio (0..1).",
+                    &ulbl,
+                    (v / 100.0).clamp(0.0, 1.0),
+                );
+            }
+            if let Some(v) = ups.get("battery_runtime_secs").and_then(json_f64) {
+                b.gauge(
+                    "chaldea_cluster_ups_battery_runtime_seconds",
+                    "Estimated remaining UPS battery runtime in seconds.",
+                    &ulbl,
+                    v,
+                );
+            }
+            if let Some(v) = ups.get("load_pct").and_then(json_f64) {
+                b.gauge(
+                    "chaldea_cluster_ups_load_ratio",
+                    "UPS output load ratio (0..1).",
+                    &ulbl,
+                    (v / 100.0).clamp(0.0, 1.0),
+                );
+            }
+            if let Some(v) = ups.get("estimated_load_w").and_then(json_f64) {
+                b.gauge(
+                    "chaldea_cluster_ups_estimated_load_watts",
+                    "Estimated UPS active output load in watts.",
+                    &ulbl,
+                    v,
+                );
+            }
+            if let Some(v) = ups.get("input_voltage").and_then(json_f64) {
+                b.gauge(
+                    "chaldea_cluster_ups_input_voltage_volts",
+                    "UPS input line voltage in volts.",
+                    &ulbl,
+                    v,
+                );
+            }
+            if let Some(v) = ups.get("output_voltage").and_then(json_f64) {
+                b.gauge(
+                    "chaldea_cluster_ups_output_voltage_volts",
+                    "UPS output voltage in volts.",
+                    &ulbl,
+                    v,
+                );
+            }
+        }
+    }
+
+    b.finish()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -784,5 +1498,232 @@ mod tests {
             .map(|l| l.split_once(' ').unwrap().0)
             .collect();
         assert_eq!(unique_labels.len(), 4);
+    }
+
+    #[test]
+    fn renders_cluster_prometheus_with_contiguous_families_rdma_inference_and_ups() {
+        let live = json!({
+            "cluster": "sparks",
+            "at": 1_700_000_000_000u64,
+            "nodes": {
+                "spark-1": {
+                    "reachable": true,
+                    "memory_total": 128_000_000_000u64,
+                    "memory_free": 40_000_000_000u64,
+                    "host": {
+                        "cpu_pct": 25.0,
+                        "cpu_temp_c": 62.5,
+                        "host_power_w": 32.0,
+                        "rdma_rx_bps": 1000000.0,
+                        "rdma_tx_bps": 2000000.0,
+                        "rdma_links": [
+                            {
+                                "port": "rocep1s0f0:1",
+                                "state": "ACTIVE",
+                                "active": true,
+                                "rate_gbps": 200.0,
+                                "errors": { "port_rcv_errors": 4, "roce_adp_retrans": 12 },
+                                "errors_delta": { "port_rcv_errors": 2, "roce_adp_retrans": 5 }
+                            }
+                        ]
+                    },
+                    "gpus": [
+                        {
+                            "index": 0,
+                            "utilization": 80.0,
+                            "temperature": 71.0,
+                            "power_w": 68.5,
+                            "power_limit_w": 85.0,
+                            "sm_clock_mhz": 2340,
+                            "memory_total": 128_000_000_000u64,
+                            "memory_free": 40_000_000_000u64,
+                            "throttle": ["SW-THERM"]
+                        }
+                    ]
+                },
+                "spark-0": {
+                    "reachable": false,
+                    "memory_total": 128_000_000_000u64,
+                    "memory_free": 120_000_000_000u64,
+                    "gpus": []
+                }
+            },
+            "groups": {
+                "ds4": {
+                    "running": true,
+                    "serving": true,
+                    "uptime_seconds": 3600,
+                    "model": "DeepSeek-V4\"test",
+                    "latest": {
+                        "prefill_tps": 1200.0,
+                        "generation_tps": 123.5,
+                        "reused_tps": 45.0,
+                        "active": 2,
+                        "pending": 1,
+                        "completed": 500,
+                        "failed": 3,
+                        "kv_total_tokens": 6540000,
+                        "kv_free_tokens": 1720000,
+                        "kv_cached_tokens": 4610000,
+                        "first_response_median_seconds": 0.42
+                    },
+                    "detail": {
+                        "step_ms": 40.5,
+                        "cache_hit_rate": 0.984,
+                        "mtp_accept_rate": 0.554,
+                        "mean_toks_per_step": 3.02,
+                        "engram": {
+                            "row_cache_hit_rate": 0.736,
+                            "gathers_per_sec": 49.9,
+                            "disk_read_bps": 2097152.0
+                        },
+                        "kv_codec": {
+                            "compression_ratio": 2.5
+                        }
+                    }
+                }
+            }
+        });
+        let ups = json!({
+            "enabled": true,
+            "ups_name": "cyberpower",
+            "connection_state": "ok",
+            "on_line": true,
+            "on_battery": false,
+            "low_battery": false,
+            "battery_charge": 100,
+            "battery_runtime_secs": 3600,
+            "load_pct": 18,
+            "estimated_load_w": 180,
+            "input_voltage": 121.5,
+            "output_voltage": 121.5
+        });
+
+        let text = render_cluster_prometheus(&live, Some(&ups), true);
+        let mut seen_types = std::collections::HashSet::new();
+        for line in text.lines() {
+            if let Some(rest) = line.strip_prefix("# TYPE ") {
+                let fam = rest.split_whitespace().next().unwrap();
+                assert!(
+                    seen_types.insert(fam.to_owned()),
+                    "duplicate # TYPE for {fam}"
+                );
+            }
+        }
+        assert!(text.contains("chaldea_cluster_metrics_stream_up 1\n"));
+        assert!(text.contains("chaldea_cluster_last_sample_timestamp_seconds 1700000000\n"));
+        assert!(text.contains("chaldea_cluster_nodes_total 2\n"));
+        assert!(text.contains("chaldea_cluster_nodes_reachable 1\n"));
+        assert!(text.contains("chaldea_cluster_node_reachable{node=\"spark-0\"} 0\n"));
+        assert!(!text.contains("chaldea_cluster_node_memory_total_bytes{node=\"spark-0\"}"));
+        assert!(
+            text.contains("chaldea_cluster_node_cpu_utilization_ratio{node=\"spark-1\"} 0.25\n")
+        );
+        assert!(
+            text.contains(
+                "chaldea_cluster_gpu_utilization_ratio{node=\"spark-1\",gpu=\"0\"} 0.8\n"
+            )
+        );
+        assert!(text.contains("chaldea_cluster_gpu_throttled{node=\"spark-1\",gpu=\"0\"} 1\n"));
+        assert!(
+            text.contains(
+                "chaldea_cluster_rdma_link_up{node=\"spark-1\",port=\"rocep1s0f0:1\"} 1\n"
+            )
+        );
+        assert!(text.contains("chaldea_cluster_rdma_errors_total{node=\"spark-1\",port=\"rocep1s0f0:1\",counter=\"port_rcv_errors\"} 4\n"));
+        assert!(text.contains("chaldea_cluster_rdma_errors_delta_5m{node=\"spark-1\",port=\"rocep1s0f0:1\",category=\"physical\"} 2\n"));
+        assert!(text.contains("chaldea_cluster_rdma_errors_delta_5m{node=\"spark-1\",port=\"rocep1s0f0:1\",category=\"congestion\"} 5\n"));
+        assert!(text.contains("chaldea_cluster_group_generation_tokens_per_second{group=\"ds4\",model=\"DeepSeek-V4\\\"test\"} 123.5\n"));
+        assert!(text.contains("chaldea_cluster_group_mtp_tokens_per_step{group=\"ds4\",model=\"DeepSeek-V4\\\"test\"} 3.02\n"));
+        assert!(text.contains("chaldea_cluster_group_engram_hit_ratio{group=\"ds4\",model=\"DeepSeek-V4\\\"test\"} 0.736\n"));
+        assert!(text.contains("chaldea_cluster_group_kv_codec_compression_ratio{group=\"ds4\",model=\"DeepSeek-V4\\\"test\"} 2.5\n"));
+        assert!(text.contains("chaldea_cluster_ups_online{ups=\"cyberpower\"} 1\n"));
+        assert!(text.contains("chaldea_cluster_ups_battery_charge_ratio{ups=\"cyberpower\"} 1\n"));
+        assert!(
+            text.contains("chaldea_cluster_ups_estimated_load_watts{ups=\"cyberpower\"} 180\n")
+        );
+
+        let (scalars, labeled) = crate::prom::parse_prometheus(&text);
+        assert_eq!(scalars.get("chaldea_cluster_nodes_total"), Some(&2.0));
+        assert!(labeled.contains_key("chaldea_cluster_gpu_utilization_ratio"));
+        assert!(labeled.contains_key("chaldea_cluster_rdma_errors_total"));
+    }
+
+    #[test]
+    fn cluster_prometheus_omits_stale_series_for_offline_nodes_stopped_groups_and_stale_ups() {
+        let live = json!({
+            "at": 1_700_000_000_000u64,
+            "nodes": {
+                "spark-idle": {
+                    "reachable": true,
+                    "gpus": [
+                        { "utilization": 1.0, "throttle": ["GPU-IDLE"] },
+                        { "utilization": 42.0, "throttle": [] }
+                    ]
+                },
+                "spark-down": {
+                    "reachable": false,
+                    "memory_total": 128_000_000_000u64,
+                    "host": { "cpu_pct": 99.0 },
+                    "gpus": [{ "index": 0, "temperature": 88.0 }]
+                }
+            },
+            "groups": {
+                "stopped-g": {
+                    "running": false,
+                    "serving": false,
+                    "uptime_seconds": 999,
+                    "model": "old-model",
+                    "latest": { "generation_tps": 77.0, "completed": 42 },
+                    "detail": { "step_ms": 20.0 }
+                },
+                "active-no-detail": {
+                    "running": true,
+                    "serving": true,
+                    "model": "mtp-model",
+                    "latest": { "acceptance": 0.625, "completed": -5, "failed": 1 }
+                }
+            }
+        });
+        let stale_ups = json!({
+            "enabled": true,
+            "ups_name": "cyberpower",
+            "connection_state": "stale",
+            "on_line": true,
+            "battery_charge": 100
+        });
+
+        let text = render_cluster_prometheus(&live, Some(&stale_ups), false);
+        assert!(text.contains("chaldea_cluster_metrics_stream_up 0\n"));
+        // Idle-only GPU throttle at <5% util reports 0; missing GPU indices fall back to positional 0, 1.
+        assert!(text.contains("chaldea_cluster_gpu_throttled{node=\"spark-idle\",gpu=\"0\"} 0\n"));
+        assert!(text.contains(
+            "chaldea_cluster_gpu_utilization_ratio{node=\"spark-idle\",gpu=\"1\"} 0.42\n"
+        ));
+        // Offline node only reports reachable=0.
+        assert!(text.contains("chaldea_cluster_node_reachable{node=\"spark-down\"} 0\n"));
+        assert!(!text.contains("node=\"spark-down\",gpu="));
+        assert!(!text.contains("chaldea_cluster_node_cpu_utilization_ratio{node=\"spark-down\"}"));
+        // Stopped group only reports running=0 / serving=0.
+        assert!(text.contains(
+            "chaldea_cluster_group_running{group=\"stopped-g\",model=\"old-model\"} 0\n"
+        ));
+        assert!(text.contains(
+            "chaldea_cluster_group_serving{group=\"stopped-g\",model=\"old-model\"} 0\n"
+        ));
+        assert!(
+            !text
+                .contains("chaldea_cluster_group_generation_tokens_per_second{group=\"stopped-g\"")
+        );
+        assert!(!text.contains("chaldea_cluster_group_uptime_seconds{group=\"stopped-g\""));
+        // Running group without detail falls back to latest.acceptance and drops negative counters.
+        assert!(text.contains("chaldea_cluster_group_mtp_accept_ratio{group=\"active-no-detail\",model=\"mtp-model\"} 0.625\n"));
+        assert!(!text.contains("chaldea_cluster_group_completed_requests_total"));
+        assert!(text.contains("chaldea_cluster_group_failed_requests_total{group=\"active-no-detail\",model=\"mtp-model\"} 1\n"));
+        // Stale UPS reports reachable=0 and data_stale=1, omitting cached on_line / battery_charge.
+        assert!(text.contains("chaldea_cluster_ups_reachable{ups=\"cyberpower\"} 0\n"));
+        assert!(text.contains("chaldea_cluster_ups_data_stale{ups=\"cyberpower\"} 1\n"));
+        assert!(!text.contains("chaldea_cluster_ups_online"));
+        assert!(!text.contains("chaldea_cluster_ups_battery_charge_ratio"));
     }
 }

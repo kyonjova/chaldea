@@ -90,8 +90,32 @@ Only one cluster control operation runs at a time (`409` with the active
 | Route | Method | Description |
 |---|---|---|
 | `/api/metrics?window=600&group=NAME` | `GET` | Live cluster snapshot plus columnar time-series history (up to `3600` seconds) for nodes and serving groups, including peak rates and enriched Prometheus `detail` (step ms, per-depth MTP, CUDA graphs, prefix cache, dynamic `engram` & `kv_codec`). |
+| `/api/metrics/prometheus` | `GET` | **Auth-gated (`read` scope).** Prometheus `0.0.4` text exposition exporter (`chaldea_cluster_*` namespace, collision-free with `/api/self-metrics`) for Grafana/Prometheus scraping: stream liveness & sample timestamp, cluster reachability, per-node host/CPU/memory/I/O (omitted while unreachable), per-GPU utilization/temp/power/clocks/throttling, ConnectX-7 RDMA link state + cumulative `rdma_errors_total` + trailing 5m `rdma_errors_delta_5m`, running serving group throughput/TTFT/KV/MTP/Engram/KV-codec, and fresh NUT UPS telemetry. |
 | `/api/metrics/stream` | `GET` | **SSE (`sample`).** Emits the live view immediately and on every 1 Hz sample. |
 | `/api/self-metrics` | `GET` | **Auth-gated (`read` scope).** Uplink's own operational counters & gauges (HTTP requests/latency by matched route, auth failures, SSE subscribers, metrics stream health/restarts, supervised task restarts, operation outcomes, gateway hooks, OpenAI router, active keys). Returns Prometheus `0.0.4` text format by default, or JSON via `?format=json` / `Accept: application/json`. |
+
+Example `prometheus.yml` scrape configuration (create a least-privilege key with `chaldea key create prometheus --scope read`):
+
+```yaml
+scrape_configs:
+  - job_name: chaldea-cluster
+    scrape_interval: 15s
+    metrics_path: /api/metrics/prometheus
+    scheme: https
+    authorization:
+      credentials_file: /etc/prometheus/chaldea_read_token
+    static_configs:
+      - targets: ["192.0.2.10:8443"]
+
+  - job_name: chaldea-uplink
+    scrape_interval: 30s
+    metrics_path: /api/self-metrics
+    scheme: https
+    authorization:
+      credentials_file: /etc/prometheus/chaldea_read_token
+    static_configs:
+      - targets: ["192.0.2.10:8443"]
+```
 
 ---
 

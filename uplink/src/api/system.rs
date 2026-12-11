@@ -176,6 +176,23 @@ pub(super) async fn metrics(
     Json(app.store.history(window, query.group.as_deref()))
 }
 
+/// Prometheus 0.0.4 text exposition endpoint for live cluster GPU, host, RDMA, inference,
+/// KV/MTP/Engram, and UPS telemetry (`read` scope).
+pub(super) async fn cluster_prometheus(State(app): State<Arc<App>>) -> Response {
+    let live = app.store.live();
+    let ups = app.ups.snapshot();
+    let (stream_alive, _, _) = app.store.stream_counters();
+    let body = crate::observability::render_cluster_prometheus(&live, Some(&ups), stream_alive);
+    (
+        [(
+            header::CONTENT_TYPE,
+            "text/plain; version=0.0.4; charset=utf-8",
+        )],
+        body,
+    )
+        .into_response()
+}
+
 /// Server-sent events: one `sample` event per second with the live view of every group and
 /// node, the same object `GET /api/metrics` returns without the `series`.
 pub(super) async fn stream(

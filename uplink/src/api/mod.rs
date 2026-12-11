@@ -662,6 +662,7 @@ fn required_scope_explicit(method: &Method, path: &str) -> Option<KeyScope> {
         | (true, _, "/api/services/{id}")
         | (true, _, "/api/services/{id}/logs")
         | (true, _, "/api/metrics")
+        | (true, _, "/api/metrics/prometheus")
         | (true, _, "/api/metrics/stream")
         | (true, _, "/api/self-metrics")
         | (true, _, "/api/fleet/lease")
@@ -1152,6 +1153,7 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/api/full/stop", post(services::full_stop))
         .route("/api/full/restart", post(services::full_restart))
         .route("/api/metrics", get(system::metrics))
+        .route("/api/metrics/prometheus", get(system::cluster_prometheus))
         .route("/api/metrics/stream", get(system::stream))
         .route("/api/self-metrics", get(system::get_self_metrics))
         .route(

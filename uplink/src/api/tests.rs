@@ -3505,8 +3505,8 @@ fn every_registered_route_has_explicit_scope_classification() {
 
     assert_eq!(
         pairs.len(),
-        80,
-        "expected 80 protected (method, path) pairs in api::router(), got {}: {pairs:?}",
+        81,
+        "expected 81 protected (method, path) pairs in api::router(), got {}: {pairs:?}",
         pairs.len()
     );
     let (mut read_n, mut ctrl_n, mut admin_n) = (0usize, 0usize, 0usize);
@@ -3520,7 +3520,7 @@ fn every_registered_route_has_explicit_scope_classification() {
             KeyScope::Admin => admin_n += 1,
         }
     }
-    assert_eq!((read_n, ctrl_n, admin_n), (39, 20, 21));
+    assert_eq!((read_n, ctrl_n, admin_n), (40, 20, 21));
     // Unclassified routes fail closed to Admin.
     assert_eq!(
         required_scope_explicit(&Method::POST, "/api/future-unclassified"),
@@ -3701,6 +3701,76 @@ async fn self_metrics_exposes_prometheus_and_json_behind_read_auth() {
         .await
         .unwrap();
     assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn cluster_prometheus_exporter_requires_read_auth_and_emits_valid_metrics() {
+    let dir = std::env::temp_dir().join(format!("chaldea-cluster-prom-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let mut keys = Keys::open(&dir).unwrap();
+    let read_secret = keys
+        .create_with_options("grafana", KeyScope::Read, None)
+        .unwrap();
+    let flare = Flare::cli(
+        PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fake-flare")),
+        Some("sparks".into()),
+        Vec::new(),
+    );
+    let store = Arc::new(crate::metrics::tests::recorded());
+    let app = Arc::new(App::new(
+        Config::default(),
+        flare,
+        store,
+        keys,
+        Some("0.22.0".into()),
+        dir.clone(),
+    ));
+    let router = router(app);
+
+    // Unauthenticated request is rejected with 401.
+    let res = router
+        .clone()
+        .oneshot(
+            axum::http::Request::builder()
+                .uri("/api/metrics/prometheus")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+
+    // Read-scoped key receives Prometheus 0.0.4 cluster telemetry without leaking secrets.
+    let res = router
+        .oneshot(
+            axum::http::Request::builder()
+                .uri("/api/metrics/prometheus")
+                .header(header::AUTHORIZATION, format!("Bearer {read_secret}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    assert_eq!(
+        res.headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok()),
+        Some("text/plain; version=0.0.4; charset=utf-8")
+    );
+    let bytes = axum::body::to_bytes(res.into_body(), 2 * 1024 * 1024)
+        .await
+        .unwrap();
+    let text = String::from_utf8(bytes.to_vec()).unwrap();
+    assert!(text.contains("# TYPE chaldea_cluster_nodes_total gauge"));
+    assert!(text.contains("chaldea_cluster_nodes_total "));
+    assert!(text.contains("chaldea_cluster_group_running{"));
+    assert!(!text.contains(&read_secret));
+    assert!(!text.contains("grafana"));
 
     let _ = std::fs::remove_dir_all(&dir);
 }
