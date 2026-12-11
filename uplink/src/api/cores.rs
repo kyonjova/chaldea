@@ -474,6 +474,49 @@ struct RemoveCoreRequest {
     dry_run: bool,
 }
 
+fn target_node_label(target: Option<&str>) -> String {
+    target
+        .map(str::to_owned)
+        .unwrap_or_else(crate::sys::hostname_short)
+}
+
+/// Match a `MODEL@VERSION` spec against an Orbit core entry using token boundaries rather than
+/// loose substring containment so `M@v1` does not match `M@v10` or `M-updated@v1`.
+fn core_entry_matches_spec(c: &crate::flare::CoreEntry, spec: &str) -> bool {
+    let spec_lower = spec.to_ascii_lowercase();
+    let cname = c.name.to_ascii_lowercase();
+    if cname == spec_lower {
+        return true;
+    }
+    let (model_part, ver_part) = spec_lower.split_once('@').unwrap_or((&spec_lower, ""));
+    if model_part.is_empty() {
+        return false;
+    }
+    let has_token = |hay: &str, needle: &str| -> bool {
+        if needle.is_empty() {
+            return true;
+        }
+        let is_sep = |b: u8| matches!(b, b'@' | b'/' | b'-' | b'_' | b'.' | b':' | b' ');
+        let mut start = 0;
+        while let Some(rel) = hay[start..].find(needle) {
+            let idx = start + rel;
+            let end = idx + needle.len();
+            let left_ok = idx == 0 || is_sep(hay.as_bytes()[idx - 1]);
+            let right_ok = end == hay.len() || is_sep(hay.as_bytes()[end]);
+            if left_ok && right_ok {
+                return true;
+            }
+            start = idx + 1;
+        }
+        false
+    };
+    let mut candidates = vec![cname];
+    candidates.extend(c.files.iter().map(|f| f.name.to_ascii_lowercase()));
+    candidates
+        .iter()
+        .any(|hay| has_token(hay, model_part) && has_token(hay, ver_part))
+}
+
 fn default_true() -> bool {
     true
 }
@@ -560,14 +603,11 @@ pub(super) async fn remove_core(
         cmd_parts.extend(args.clone());
         let cmd_str = crate::maint::shell_join(&cmd_parts);
         let cores_doc = app.cores().await.ok();
-        let (model_part, ver_part) = spec.split_once('@').unwrap_or((spec, ""));
-        let model_lower = model_part.to_ascii_lowercase();
-        let ver_lower = ver_part.to_ascii_lowercase();
 
         let mut target_previews = Vec::with_capacity(targets.len());
         let mut total_bytes = 0u64;
         for target in &targets {
-            let label = target.clone().unwrap_or_else(crate::sys::hostname_short);
+            let label = target_node_label(target.as_deref());
             let mut matched = Vec::new();
             let mut node_bytes = 0u64;
             if let Some(doc) = &cores_doc
@@ -580,19 +620,7 @@ pub(super) async fn remove_core(
                 })
             {
                 for c in &cnode.cores {
-                    let hay = format!(
-                        "{} {}",
-                        c.name.to_ascii_lowercase(),
-                        c.files
-                            .iter()
-                            .map(|f| f.name.to_ascii_lowercase())
-                            .collect::<Vec<_>>()
-                            .join(" ")
-                    );
-                    if !model_lower.is_empty()
-                        && hay.contains(&model_lower)
-                        && (ver_lower.is_empty() || hay.contains(&ver_lower))
-                    {
+                    if core_entry_matches_spec(c, spec) {
                         node_bytes = node_bytes.saturating_add(c.bytes);
                         matched.push(json!({
                             "name": c.name,
@@ -607,10 +635,15 @@ pub(super) async fn remove_core(
                 "node": label,
                 "command": cmd_str,
                 "matched_cores": matched,
-                "estimated_free_bytes": node_bytes,
+                "estimated_free_bytes": cores_doc.as_ref().map(|_| node_bytes),
             }));
         }
         let mut warnings = Vec::new();
+        if cores_doc.is_none() {
+            warnings.push(
+                "could not query Orbit core cache inventory; byte estimate unavailable".to_owned(),
+            );
+        }
         if let Some(holder) = app.fleet_lease.current() {
             warnings.push(format!(
                 "fleet is currently busy: {} ({}); confirm will be blocked until it finishes",
@@ -623,14 +656,14 @@ pub(super) async fn remove_core(
             "spec": spec,
             "clear_default": req.clear_default,
             "targets": target_previews,
-            "would_free_bytes": total_bytes,
+            "would_free_bytes": cores_doc.as_ref().map(|_| total_bytes),
             "warnings": warnings,
         })));
     }
     let mut results = Vec::with_capacity(targets.len());
     let mut all_ok = true;
     for target in targets {
-        let label = target.clone().unwrap_or_else(crate::sys::hostname_short);
+        let label = target_node_label(target.as_deref());
         match run_flare_models_on_node(&app, target.as_deref(), &args, Duration::from_secs(60))
             .await
         {
@@ -758,7 +791,7 @@ pub(super) async fn gc_cores(
         let cores_doc = app.cores().await.ok();
         let mut target_previews = Vec::with_capacity(targets.len());
         for target in &targets {
-            let label = target.clone().unwrap_or_else(crate::sys::hostname_short);
+            let label = target_node_label(target.as_deref());
             let (cached_cores, cached_bytes, unverified_cores, free_bytes) = cores_doc
                 .as_ref()
                 .and_then(|doc| {
@@ -809,7 +842,7 @@ pub(super) async fn gc_cores(
     let mut results = Vec::with_capacity(targets.len());
     let mut all_ok = true;
     for target in targets {
-        let label = target.clone().unwrap_or_else(crate::sys::hostname_short);
+        let label = target_node_label(target.as_deref());
         match run_flare_models_on_node(&app, target.as_deref(), &args, Duration::from_secs(120))
             .await
         {

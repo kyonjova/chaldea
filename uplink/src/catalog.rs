@@ -480,6 +480,7 @@ pub struct DeleteModelRequest {
     /// `"models"` (default, deletes inside `catalog.models_dir`) or `"cores"` (`catalog.cores_dir`).
     #[serde(default)]
     pub target: Option<String>,
+    /// Explicit confirmation required before deleting files (not required when `dry_run: true`).
     #[serde(default)]
     pub confirm: bool,
     /// When true, validate all safety/running-group checks and return an exact preview of what
