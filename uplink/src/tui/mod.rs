@@ -1508,6 +1508,8 @@ mod tests {
                     rate: String::new(),
                     rate_gbps: None,
                     errors: None,
+                    errors_delta: None,
+                    last_error_at: None,
                 }],
                 ..st.nodes[0].host.clone().unwrap()
             }),
@@ -1524,8 +1526,15 @@ mod tests {
                     rate_gbps: Some(200.0),
                     errors: Some(crate::sys::RdmaErrorCounters {
                         port_rcv_errors: Some(3),
+                        roce_adp_retrans: Some(12),
                         ..Default::default()
                     }),
+                    errors_delta: Some(crate::sys::RdmaErrorCounters {
+                        port_rcv_errors: Some(3),
+                        roce_adp_retrans: Some(12),
+                        ..Default::default()
+                    }),
+                    last_error_at: Some(1000),
                 }],
                 ..st.nodes[0].host.clone().unwrap()
             }),
@@ -1542,6 +1551,11 @@ mod tests {
                     roce_adp_retrans: Some(7),
                     ..Default::default()
                 }),
+                errors_delta: Some(crate::sys::RdmaErrorCounters {
+                    roce_adp_retrans: Some(7),
+                    ..Default::default()
+                }),
+                last_error_at: Some(1000),
             }],
             ..st.nodes[0].host.clone().unwrap()
         });
@@ -1625,7 +1639,7 @@ mod tests {
             assert!(plain.contains("spark-2"));
             assert!(plain.contains("spark-3"));
             assert!(plain.contains("!RDMA DOWN"), "{plain}");
-            assert!(plain.contains("!RDMA ERR(3)"), "{plain}");
+            assert!(plain.contains("!RDMA ERR(3)/RETX(12)"), "{plain}");
             assert!(plain.contains("RDMA RETX(7)"), "{plain}");
             assert!(plain.contains("SVC 2/2"), "{plain}");
             assert!(plain.contains("comfy-0"), "{plain}");

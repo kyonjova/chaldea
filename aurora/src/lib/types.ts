@@ -18,6 +18,8 @@ export interface RdmaLink {
 	rate_gbps?: number | null;
 	rate_raw?: string | null;
 	errors?: RdmaErrorCounters | null;
+	errors_delta?: RdmaErrorCounters | null;
+	last_error_at?: number | null;
 }
 
 export interface HostSample {

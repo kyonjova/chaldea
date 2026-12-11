@@ -5,11 +5,22 @@
 //! Licensed under the Apache License, Version 2.0 (see `THIRD_PARTY_LICENSES/APACHE-2.0.txt`).
 //! Modified for `chaldea`: added serde serialization for Uplink API responses.
 
+use std::collections::{HashMap, VecDeque};
 use std::fs;
 use std::path::Path;
-use std::time::Instant;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
+
+/// Rolling window over which ConnectX-7 RDMA error deltas are accumulated for active alerts.
+pub const RDMA_ERROR_WINDOW: Duration = Duration::from_secs(300);
+const MAX_RDMA_HISTORY_SAMPLES: usize = 360;
+
+fn now_millis() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as u64)
+}
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct CpuTicks {
@@ -83,12 +94,11 @@ impl RdmaErrorCounters {
             && self.roce_adp_retrans.is_none()
     }
 
-    /// Physical / link-layer error sum (`port_rcv_errors`, `port_xmit_discards`, `link_downed`,
-    /// `symbol_error`, `local_link_integrity_errors`).
-    pub fn hard_errors(&self) -> u64 {
+    /// Physical / link-layer error sum (`port_rcv_errors`, `link_downed`, `symbol_error`,
+    /// `local_link_integrity_errors`). Excludes `port_xmit_discards` (congestion/backpressure).
+    pub fn physical_errors(&self) -> u64 {
         [
             self.port_rcv_errors,
-            self.port_xmit_discards,
             self.link_downed,
             self.symbol_error,
             self.local_link_integrity_errors,
@@ -98,10 +108,11 @@ impl RdmaErrorCounters {
         .fold(0u64, u64::saturating_add)
     }
 
-    /// ConnectX-7 RoCE retransmission / ordering error sum (`out_of_sequence`, `packet_seq_err`,
-    /// `roce_adp_retrans`).
-    pub fn roce_retrans_errors(&self) -> u64 {
+    /// Congestion & RoCE retransmission error sum (`port_xmit_discards`, `out_of_sequence`,
+    /// `packet_seq_err`, `roce_adp_retrans`).
+    pub fn congestion_errors(&self) -> u64 {
         [
+            self.port_xmit_discards,
             self.out_of_sequence,
             self.packet_seq_err,
             self.roce_adp_retrans,
@@ -112,19 +123,90 @@ impl RdmaErrorCounters {
     }
 
     /// Total hardware & RoCE error count across all exposed counters.
+    #[cfg(test)]
     pub fn total_errors(&self) -> u64 {
-        self.hard_errors()
-            .saturating_add(self.roce_retrans_errors())
+        self.physical_errors()
+            .saturating_add(self.congestion_errors())
     }
 
-    /// Compact `key=value` summary of every non-zero counter for warnings and tooltips.
-    pub fn non_zero_summary(&self) -> Vec<String> {
-        let pairs: [(&str, Option<u64>); 8] = [
+    /// Saturating per-counter delta (`self - baseline`) for every counter exposed in both samples.
+    pub fn delta_since(&self, baseline: &Self) -> Self {
+        let diff = |cur: Option<u64>, base: Option<u64>| match (cur, base) {
+            (Some(c), Some(b)) => Some(c.saturating_sub(b)),
+            (Some(_), None) => Some(0),
+            (None, _) => None,
+        };
+        Self {
+            port_rcv_errors: diff(self.port_rcv_errors, baseline.port_rcv_errors),
+            port_xmit_discards: diff(self.port_xmit_discards, baseline.port_xmit_discards),
+            link_downed: diff(self.link_downed, baseline.link_downed),
+            symbol_error: diff(self.symbol_error, baseline.symbol_error),
+            local_link_integrity_errors: diff(
+                self.local_link_integrity_errors,
+                baseline.local_link_integrity_errors,
+            ),
+            out_of_sequence: diff(self.out_of_sequence, baseline.out_of_sequence),
+            packet_seq_err: diff(self.packet_seq_err, baseline.packet_seq_err),
+            roce_adp_retrans: diff(self.roce_adp_retrans, baseline.roce_adp_retrans),
+        }
+    }
+
+    /// True if any counter decreased relative to `prev` (driver reload / counter reset).
+    fn reset_relative_to(&self, prev: &Self) -> bool {
+        let regressed =
+            |cur: Option<u64>, old: Option<u64>| matches!((cur, old), (Some(c), Some(o)) if c < o);
+        regressed(self.port_rcv_errors, prev.port_rcv_errors)
+            || regressed(self.port_xmit_discards, prev.port_xmit_discards)
+            || regressed(self.link_downed, prev.link_downed)
+            || regressed(self.symbol_error, prev.symbol_error)
+            || regressed(
+                self.local_link_integrity_errors,
+                prev.local_link_integrity_errors,
+            )
+            || regressed(self.out_of_sequence, prev.out_of_sequence)
+            || regressed(self.packet_seq_err, prev.packet_seq_err)
+            || regressed(self.roce_adp_retrans, prev.roce_adp_retrans)
+    }
+
+    /// True if any counter strictly increased relative to `prev`.
+    fn increased_relative_to(&self, prev: &Self) -> bool {
+        let grew =
+            |cur: Option<u64>, old: Option<u64>| matches!((cur, old), (Some(c), Some(o)) if c > o);
+        grew(self.port_rcv_errors, prev.port_rcv_errors)
+            || grew(self.port_xmit_discards, prev.port_xmit_discards)
+            || grew(self.link_downed, prev.link_downed)
+            || grew(self.symbol_error, prev.symbol_error)
+            || grew(
+                self.local_link_integrity_errors,
+                prev.local_link_integrity_errors,
+            )
+            || grew(self.out_of_sequence, prev.out_of_sequence)
+            || grew(self.packet_seq_err, prev.packet_seq_err)
+            || grew(self.roce_adp_retrans, prev.roce_adp_retrans)
+    }
+
+    /// Compact `key=value` summary of every non-zero physical/link counter:
+    /// `port_rcv_errors` -> `rcv_err`, `link_downed` -> `link_down`,
+    /// `symbol_error` -> `sym_err`, `local_link_integrity_errors` -> `link_integ`.
+    pub fn physical_summary(&self) -> Vec<String> {
+        let pairs: [(&str, Option<u64>); 4] = [
             ("rcv_err", self.port_rcv_errors),
-            ("xmit_disc", self.port_xmit_discards),
             ("link_down", self.link_downed),
             ("sym_err", self.symbol_error),
             ("link_integ", self.local_link_integrity_errors),
+        ];
+        pairs
+            .into_iter()
+            .filter_map(|(label, val)| val.filter(|&v| v > 0).map(|v| format!("{label}={v}")))
+            .collect()
+    }
+
+    /// Compact `key=value` summary of every non-zero congestion/RoCE counter:
+    /// `port_xmit_discards` -> `xmit_disc`, `out_of_sequence` -> `ooo`,
+    /// `packet_seq_err` -> `pkt_seq`, `roce_adp_retrans` -> `roce_retx`.
+    pub fn congestion_summary(&self) -> Vec<String> {
+        let pairs: [(&str, Option<u64>); 4] = [
+            ("xmit_disc", self.port_xmit_discards),
             ("ooo", self.out_of_sequence),
             ("pkt_seq", self.packet_seq_err),
             ("roce_retx", self.roce_adp_retrans),
@@ -133,6 +215,66 @@ impl RdmaErrorCounters {
             .into_iter()
             .filter_map(|(label, val)| val.filter(|&v| v > 0).map(|v| format!("{label}={v}")))
             .collect()
+    }
+
+    /// Compact `key=value` summary across all 8 counters (physical first, then congestion/RoCE).
+    #[cfg(test)]
+    pub fn non_zero_summary(&self) -> Vec<String> {
+        let mut out = self.physical_summary();
+        out.extend(self.congestion_summary());
+        out
+    }
+}
+
+/// Canonical active-link rule shared by Uplink and Aurora: explicit `active` boolean wins when
+/// present, falling back to `state.eq_ignore_ascii_case("ACTIVE")` when omitted.
+pub fn is_rdma_link_active(active: Option<bool>, state: &str) -> bool {
+    active.unwrap_or_else(|| state.eq_ignore_ascii_case("ACTIVE"))
+}
+
+#[derive(Default)]
+struct PortErrorHistory {
+    samples: VecDeque<(Instant, RdmaErrorCounters)>,
+    last_error_at: Option<u64>,
+}
+
+/// Per-node rolling 5-minute delta tracker for cumulative ConnectX-7 RDMA error counters.
+/// Keeps raw cumulative counts on `RdmaLink::errors` while populating `RdmaLink::errors_delta`
+/// (increments observed over the trailing 5-minute window, starting at 0 on first baseline poll
+/// so stale historical counts never trigger false alarms).
+#[derive(Default)]
+pub struct RdmaErrorTracker {
+    ports: HashMap<String, PortErrorHistory>,
+}
+
+impl RdmaErrorTracker {
+    pub fn apply(&mut self, links: &mut [RdmaLink], now: Instant, now_ms: u64) {
+        for link in links {
+            let Some(curr) = link.errors.as_ref() else {
+                link.errors_delta = None;
+                continue;
+            };
+            let hist = self.ports.entry(link.port.clone()).or_default();
+            if let Some((_, prev)) = hist.samples.back() {
+                if curr.reset_relative_to(prev) {
+                    hist.samples.clear();
+                } else if curr.increased_relative_to(prev) {
+                    hist.last_error_at = Some(now_ms);
+                }
+            }
+            hist.samples.push_back((now, curr.clone()));
+            while hist.samples.len() > 2
+                && now.saturating_duration_since(hist.samples[1].0) >= RDMA_ERROR_WINDOW
+            {
+                hist.samples.pop_front();
+            }
+            while hist.samples.len() > MAX_RDMA_HISTORY_SAMPLES {
+                hist.samples.pop_front();
+            }
+            let baseline = &hist.samples.front().expect("non-empty history").1;
+            link.errors_delta = Some(curr.delta_since(baseline));
+            link.last_error_at = hist.last_error_at;
+        }
     }
 }
 
@@ -148,9 +290,18 @@ pub struct RdmaLink {
     /// Parsed link speed in Gb/sec when present.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rate_gbps: Option<f64>,
-    /// ConnectX-7 / InfiniBand hardware error & RoCE retransmission counters when exposed by sysfs.
+    /// Cumulative lifetime ConnectX-7 / InfiniBand hardware counters exposed by sysfs.
+    /// `Some(...)` means the driver exposes counters (even when all values are `0`); use
+    /// `errors_delta` for active alerting so historical counters never latch permanent warnings.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub errors: Option<RdmaErrorCounters>,
+    /// Rolling 5-minute error counter increments observed by Uplink (starts at `0` on baseline
+    /// capture and self-clears 5 minutes after the last error increment).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub errors_delta: Option<RdmaErrorCounters>,
+    /// Epoch milliseconds when any RDMA error counter on this port last incremented.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_error_at: Option<u64>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
@@ -180,13 +331,19 @@ pub struct HostSample {
 pub struct HostReader {
     prev_ticks: Option<CpuTicks>,
     prev_io: Option<(Instant, IoCounters)>,
+    rdma_tracker: RdmaErrorTracker,
 }
 
 impl HostReader {
     pub fn new() -> Self {
+        let now = Instant::now();
+        let mut rdma_tracker = RdmaErrorTracker::default();
+        let mut init_links = read_rdma_links();
+        rdma_tracker.apply(&mut init_links, now, now_millis());
         Self {
             prev_ticks: read_proc_stat(),
-            prev_io: Some((Instant::now(), read_io_counters())),
+            prev_io: Some((now, read_io_counters())),
+            rdma_tracker,
         }
     }
 
@@ -213,7 +370,8 @@ impl HostReader {
 
         let (mem_used_bytes, mem_total_bytes) = read_meminfo();
         let (cpu_temp_c, host_power_w) = read_hwmon_sensors();
-        let rdma_links = read_rdma_links();
+        let mut rdma_links = read_rdma_links();
+        self.rdma_tracker.apply(&mut rdma_links, now, now_millis());
 
         HostSample {
             cpu_pct,
@@ -485,6 +643,8 @@ pub fn read_rdma_links_from(root: &Path) -> Vec<RdmaLink> {
                 rate: raw_rate,
                 rate_gbps,
                 errors,
+                errors_delta: None,
+                last_error_at: None,
             });
         }
     }
@@ -743,8 +903,8 @@ docker0: 500000     1    0    0    0     0          0         0   500000     1  
         assert_eq!(e1.out_of_sequence, Some(5));
         assert_eq!(e1.packet_seq_err, Some(0));
         assert_eq!(e1.roce_adp_retrans, Some(11));
-        assert_eq!(e1.hard_errors(), 6);
-        assert_eq!(e1.roce_retrans_errors(), 16);
+        assert_eq!(e1.physical_errors(), 6);
+        assert_eq!(e1.congestion_errors(), 16);
         assert_eq!(e1.total_errors(), 22);
         assert_eq!(
             e1.non_zero_summary(),
@@ -757,6 +917,48 @@ docker0: 500000     1    0    0    0     0          0         0   500000     1  
             ]
         );
         assert!(links[1].errors.is_none());
+
+        // Rolling 5-minute delta tracker starts at 0 on baseline (no stale historical alert),
+        // surfaces new increments immediately, and self-clears after RDMA_ERROR_WINDOW elapses.
+        let mut tracker = RdmaErrorTracker::default();
+        let t0 = Instant::now();
+        let mut tracked = links.clone();
+        tracker.apply(&mut tracked, t0, 1_000);
+        assert_eq!(
+            tracked[0].errors_delta.as_ref().unwrap().total_errors(),
+            0,
+            "baseline poll must report 0 delta even with historical counts"
+        );
+        assert_eq!(tracked[0].last_error_at, None);
+
+        // New physical + congestion errors appear in delta and update last_error_at.
+        let mut step1 = links.clone();
+        step1[0].errors.as_mut().unwrap().port_rcv_errors = Some(5); // +2
+        step1[0].errors.as_mut().unwrap().port_xmit_discards = Some(10); // +10
+        tracker.apply(&mut step1, t0 + Duration::from_secs(30), 31_000);
+        let d1 = step1[0].errors_delta.as_ref().unwrap();
+        assert_eq!(d1.physical_errors(), 2);
+        assert_eq!(d1.congestion_errors(), 10);
+        assert_eq!(step1[0].last_error_at, Some(31_000));
+
+        // After 5 minutes with no further increments, active delta self-clears to 0.
+        let mut step2 = step1.clone();
+        tracker.apply(&mut step2, t0 + Duration::from_secs(335), 336_000);
+        let d2 = step2[0].errors_delta.as_ref().unwrap();
+        assert_eq!(d2.total_errors(), 0);
+        assert_eq!(step2[0].last_error_at, Some(31_000));
+
+        // Counter reset (driver reload) resets baseline cleanly without underflow.
+        let mut step3 = step2.clone();
+        step3[0].errors.as_mut().unwrap().port_rcv_errors = Some(0);
+        tracker.apply(&mut step3, t0 + Duration::from_secs(340), 341_000);
+        assert_eq!(step3[0].errors_delta.as_ref().unwrap().total_errors(), 0);
+
+        // Unified active-link precedence: explicit `active` wins over `state`.
+        assert!(!is_rdma_link_active(Some(false), "ACTIVE"));
+        assert!(is_rdma_link_active(Some(true), "DOWN"));
+        assert!(is_rdma_link_active(None, "ACTIVE"));
+        assert!(!is_rdma_link_active(None, "DOWN"));
 
         let parsed = parse_rdma_error_counters(
             "port_rcv_errors=4,roce_adp_retrans=9,unknown=7,symbol_error=bad,link_downed=0",

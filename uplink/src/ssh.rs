@@ -29,8 +29,9 @@ use crate::config::SshConfig;
 use crate::metrics::Store;
 use crate::nvml::{GpuProcess, NvmlGpuExtra};
 use crate::sys::{
-    CpuTicks, HostSample, IoCounters, RdmaLink, compute_io_rates, hostname_short, is_physical_disk,
-    is_physical_net_iface, parse_rdma_error_counters, parse_rdma_rate_gbps, parse_rdma_state,
+    CpuTicks, HostSample, IoCounters, RdmaErrorTracker, RdmaLink, compute_io_rates, hostname_short,
+    is_physical_disk, is_physical_net_iface, parse_rdma_error_counters, parse_rdma_rate_gbps,
+    parse_rdma_state,
 };
 
 const PROBE_TIMEOUT: Duration = Duration::from_secs(4);
@@ -76,14 +77,14 @@ for d in /sys/class/infiniband/*/ports/*; do \
   [ -r \"$d/state\" ] || continue; \
   dev=$(basename \"$(dirname \"$(dirname \"$d\")\")\"); \
   pnum=$(basename \"$d\"); \
-  st=$(cat \"$d/state\" 2>/dev/null || true); \
-  rt=$(cat \"$d/rate\" 2>/dev/null || true); \
+  st=$(tr '\\r\\n' '  ' < \"$d/state\" 2>/dev/null || true); \
+  rt=$(tr '\\r\\n' '  ' < \"$d/rate\" 2>/dev/null || true); \
   ec=\"\"; \
   for c in port_rcv_errors port_xmit_discards link_downed symbol_error local_link_integrity_errors; do \
-    [ -r \"$d/counters/$c\" ] && v=$(cat \"$d/counters/$c\" 2>/dev/null || true) && [ -n \"$v\" ] && ec=\"${ec:+$ec,}$c=$v\"; \
+    [ -r \"$d/counters/$c\" ] && v=$(tr -d '[:space:]' < \"$d/counters/$c\" 2>/dev/null || true) && [ -n \"$v\" ] && ec=\"${ec:+$ec,}$c=$v\"; \
   done; \
   for c in out_of_sequence packet_seq_err roce_adp_retrans; do \
-    [ -r \"$d/hw_counters/$c\" ] && v=$(cat \"$d/hw_counters/$c\" 2>/dev/null || true) && [ -n \"$v\" ] && ec=\"${ec:+$ec,}$c=$v\"; \
+    [ -r \"$d/hw_counters/$c\" ] && v=$(tr -d '[:space:]' < \"$d/hw_counters/$c\" 2>/dev/null || true) && [ -n \"$v\" ] && ec=\"${ec:+$ec,}$c=$v\"; \
   done; \
   printf '%s:%s|%s|%s|%s\\n' \"$dev\" \"$pnum\" \"$st\" \"$rt\" \"$ec\"; \
 done; \
@@ -454,6 +455,8 @@ pub fn parse_remote_probe(
                             rate: raw_rate.to_owned(),
                             rate_gbps,
                             errors,
+                            errors_delta: None,
+                            last_error_at: None,
                         });
                     }
                 }
@@ -697,6 +700,7 @@ struct PeerState {
     pinned_target: Option<String>,
     prev_ticks: Option<CpuTicks>,
     prev_io: Option<(Instant, IoCounters)>,
+    rdma_tracker: RdmaErrorTracker,
     failed_at: Option<Instant>,
 }
 
@@ -753,12 +757,16 @@ pub async fn supervise(config: SshConfig, store: Arc<Store>) {
                 let dt_secs = peer
                     .prev_io
                     .map(|(at, _)| now.saturating_duration_since(at).as_secs_f64());
-                let (ticks, io, host, gpus) = parse_remote_probe(
+                let (ticks, io, mut host, gpus) = parse_remote_probe(
                     &stdout,
                     peer.prev_ticks,
                     peer.prev_io.map(|(_, c)| c),
                     dt_secs,
                 );
+                let now_ms = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(0, |d| d.as_millis() as u64);
+                peer.rdma_tracker.apply(&mut host.rdma_links, now, now_ms);
                 peer.prev_ticks = ticks;
                 peer.prev_io = Some((now, io));
                 store.set_node_telemetry(node_name, host, gpus);

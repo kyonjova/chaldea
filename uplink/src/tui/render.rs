@@ -580,7 +580,7 @@ fn node_rdma_badge(node: &NodeView, t: &Theme) -> Option<String> {
         .filter(|l| !l.is_empty())?;
     let active = links
         .iter()
-        .filter(|l| l.active || l.state.eq_ignore_ascii_case("ACTIVE"))
+        .filter(|l| crate::sys::is_rdma_link_active(Some(l.active), &l.state))
         .count();
     if active == 0 {
         return Some(format!("{}{}!RDMA DOWN{}", fg(t.crimson), BOLD, RESET));
@@ -594,23 +594,27 @@ fn node_rdma_badge(node: &NodeView, t: &Theme) -> Option<String> {
             RESET
         ));
     }
-    let hard: u64 = links
+    let phys: u64 = links
         .iter()
-        .filter_map(|l| l.errors.as_ref())
-        .map(crate::sys::RdmaErrorCounters::hard_errors)
+        .filter_map(|l| l.errors_delta.as_ref())
+        .map(crate::sys::RdmaErrorCounters::physical_errors)
         .fold(0u64, u64::saturating_add);
-    if hard > 0 {
-        return Some(format!("{}{}!RDMA ERR({hard}){}", fg(t.amber), BOLD, RESET));
-    }
-    let retx: u64 = links
+    let cong: u64 = links
         .iter()
-        .filter_map(|l| l.errors.as_ref())
-        .map(crate::sys::RdmaErrorCounters::roce_retrans_errors)
+        .filter_map(|l| l.errors_delta.as_ref())
+        .map(crate::sys::RdmaErrorCounters::congestion_errors)
         .fold(0u64, u64::saturating_add);
-    if retx > 0 {
-        return Some(format!("{}RDMA RETX({retx}){}", fg(t.amber), RESET));
+    match (phys > 0, cong > 0) {
+        (true, true) => Some(format!(
+            "{}{}!RDMA ERR({phys})/RETX({cong}){}",
+            fg(t.amber),
+            BOLD,
+            RESET
+        )),
+        (true, false) => Some(format!("{}{}!RDMA ERR({phys}){}", fg(t.amber), BOLD, RESET)),
+        (false, true) => Some(format!("{}RDMA RETX({cong}){}", fg(t.amber), RESET)),
+        (false, false) => None,
     }
-    None
 }
 
 fn node_services_badge(ctx: &RenderCtx<'_>, node_name: &str) -> Option<String> {

@@ -1288,22 +1288,28 @@ pub fn check_rdma_links_for_nodes(live: &Value, nodes: &[String]) -> Vec<String>
         };
         let mut active_count = 0usize;
         let mut down_ports = Vec::new();
-        let mut error_ports = Vec::new();
+        let mut physical_error_ports = Vec::new();
+        let mut congestion_error_ports = Vec::new();
         for link in links {
             let state = link["state"].as_str().unwrap_or("UNKNOWN");
             let port = link["port"].as_str().unwrap_or("rdma");
-            let is_active = link
-                .get("active")
-                .and_then(Value::as_bool)
-                .unwrap_or_else(|| state.eq_ignore_ascii_case("ACTIVE"));
+            let is_active =
+                crate::sys::is_rdma_link_active(link.get("active").and_then(Value::as_bool), state);
             if is_active {
                 active_count += 1;
-                if let Some(errs) = link.get("errors").and_then(|v| {
+                // Only warn on active trailing-window error deltas (`errors_delta`), never on
+                // stale cumulative power-on totals (`errors`) that cannot clear without a reboot.
+                if let Some(delta) = link.get("errors_delta").and_then(|v| {
                     serde_json::from_value::<crate::sys::RdmaErrorCounters>(v.clone()).ok()
-                }) && errs.total_errors() > 0
-                {
-                    let summary = errs.non_zero_summary().join(", ");
-                    error_ports.push(format!("{port} ({summary})"));
+                }) {
+                    if delta.physical_errors() > 0 {
+                        let summary = delta.physical_summary().join(", ");
+                        physical_error_ports.push(format!("{port} (+{summary})"));
+                    }
+                    if delta.congestion_errors() > 0 {
+                        let summary = delta.congestion_summary().join(", ");
+                        congestion_error_ports.push(format!("{port} (+{summary})"));
+                    }
                 }
             } else {
                 down_ports.push(format!("{port} ({state})"));
@@ -1326,10 +1332,16 @@ pub fn check_rdma_links_for_nodes(live: &Value, nodes: &[String]) -> Vec<String>
                 down_ports.join(", ")
             ));
         }
-        if !error_ports.is_empty() {
+        if !physical_error_ports.is_empty() {
             warnings.push(format!(
-                "{node_name}: ConnectX-7 RDMA hardware errors on {} — check QSFP cable/transceiver seating",
-                error_ports.join("; ")
+                "{node_name}: ConnectX-7 RDMA physical/link errors in last 5m on {} — check QSFP cable/transceiver seating",
+                physical_error_ports.join("; ")
+            ));
+        }
+        if !congestion_error_ports.is_empty() {
+            warnings.push(format!(
+                "{node_name}: ConnectX-7 RDMA congestion/retransmits in last 5m on {} — check RoCE PFC/ECN or fabric load",
+                congestion_error_ports.join("; ")
             ));
         }
     }
@@ -1352,12 +1364,10 @@ pub fn rdma_degraded_nodes(live: &Value) -> Vec<String> {
             continue;
         };
         if links.iter().any(|l| {
-            !l.get("active").and_then(Value::as_bool).unwrap_or_else(|| {
-                l["state"]
-                    .as_str()
-                    .unwrap_or("")
-                    .eq_ignore_ascii_case("ACTIVE")
-            })
+            !crate::sys::is_rdma_link_active(
+                l.get("active").and_then(Value::as_bool),
+                l["state"].as_str().unwrap_or(""),
+            )
         }) {
             degraded.push(name.clone());
         }
@@ -4136,8 +4146,8 @@ mod tests {
             vec!["spark-1".to_owned(), "spark-2".to_owned()]
         );
 
-        // Active ports with non-zero RDMA hardware error counters produce a cable/transceiver
-        // warning without false-triggering when all counters are 0.
+        // Stale cumulative errors with 0 delta must NOT warn; active physical and congestion
+        // deltas produce distinct, accurate diagnostics (xmit_disc is never blamed on cabling).
         let err_live = json!({
             "nodes": {
                 "spark-0": {
@@ -4150,7 +4160,8 @@ mod tests {
                                 "active": true,
                                 "rate": "200 Gb/sec",
                                 "rate_gbps": 200.0,
-                                "errors": { "port_rcv_errors": 0, "roce_adp_retrans": 0 }
+                                "errors": { "port_rcv_errors": 12, "link_downed": 2 },
+                                "errors_delta": { "port_rcv_errors": 0, "link_downed": 0 }
                             }
                         ]
                     }
@@ -4165,19 +4176,51 @@ mod tests {
                                 "active": true,
                                 "rate": "200 Gb/sec",
                                 "rate_gbps": 200.0,
-                                "errors": { "port_rcv_errors": 4, "roce_adp_retrans": 9 }
+                                "errors": { "port_rcv_errors": 4, "port_xmit_discards": 500, "roce_adp_retrans": 9 },
+                                "errors_delta": { "port_rcv_errors": 4, "port_xmit_discards": 500, "roce_adp_retrans": 9 }
+                            }
+                        ]
+                    }
+                },
+                "spark-2": {
+                    "reachable": true,
+                    "host": {
+                        "rdma_links": [
+                            {
+                                "port": "rocep1s0f0:1",
+                                "state": "ACTIVE",
+                                "active": true,
+                                "rate": "200 Gb/sec",
+                                "rate_gbps": 200.0,
+                                "errors": { "port_xmit_discards": 250 },
+                                "errors_delta": { "port_xmit_discards": 250 }
                             }
                         ]
                     }
                 }
             }
         });
-        let err_warns =
-            check_rdma_links_for_nodes(&err_live, &["spark-0".into(), "spark-1".into()]);
-        assert_eq!(err_warns.len(), 1, "{err_warns:?}");
-        assert!(err_warns[0].contains("spark-1"));
-        assert!(err_warns[0].contains("rcv_err=4"));
-        assert!(err_warns[0].contains("roce_retx=9"));
+        let err_warns = check_rdma_links_for_nodes(
+            &err_live,
+            &["spark-0".into(), "spark-1".into(), "spark-2".into()],
+        );
+        assert_eq!(err_warns.len(), 3, "{err_warns:?}");
+        assert!(err_warns.iter().all(|w| !w.contains("spark-0")));
+        assert!(
+            err_warns[0].contains("spark-1")
+                && err_warns[0].contains("rcv_err=4")
+                && err_warns[0].contains("QSFP")
+        );
+        assert!(
+            err_warns[1].contains("spark-1")
+                && err_warns[1].contains("xmit_disc=500")
+                && err_warns[1].contains("PFC/ECN")
+        );
+        assert!(
+            err_warns[2].contains("spark-2")
+                && err_warns[2].contains("xmit_disc=250")
+                && !err_warns[2].contains("QSFP")
+        );
 
         // Unreachable & low-memory detectors ignore unreachable nodes for low-RAM alerts.
         let down = detect_unreachable_nodes(&live);

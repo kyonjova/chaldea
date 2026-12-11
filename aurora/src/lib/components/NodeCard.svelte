@@ -1,6 +1,7 @@
 <script lang="ts">
 	import { AlertTriangle, HardDrive, Network } from '@lucide/svelte';
 	import { fmtBytes, fmtGib } from '$lib/format';
+	import { formatRdmaLinkTooltip, summarizeNodeRdma } from '$lib/rdma';
 	import { cluster } from '$lib/stores/cluster.svelte';
 	import { rampTemp, rampUsage } from '$lib/themes';
 	import type { NodeLive, ServiceStatus } from '$lib/types';
@@ -32,55 +33,7 @@
 	let gpuTemp = $derived(gpu?.temperature ?? node.temperature ?? null);
 	let cpuTemp = $derived(node.host?.cpu_temp_c ?? null);
 	let rdmaLinks = $derived(node.host?.rdma_links ?? []);
-	let rdmaActive = $derived(
-		rdmaLinks.filter((l) => l.active ?? l.state.toUpperCase() === 'ACTIVE').length
-	);
-	let rdmaDegraded = $derived(rdmaLinks.length > 0 && rdmaActive < rdmaLinks.length);
-	let rdmaHardErrors = $derived(
-		rdmaLinks.reduce((sum, l) => {
-			const e = l.errors;
-			if (!e) return sum;
-			return (
-				sum +
-				(e.port_rcv_errors ?? 0) +
-				(e.port_xmit_discards ?? 0) +
-				(e.link_downed ?? 0) +
-				(e.symbol_error ?? 0) +
-				(e.local_link_integrity_errors ?? 0)
-			);
-		}, 0)
-	);
-	let rdmaRetxErrors = $derived(
-		rdmaLinks.reduce((sum, l) => {
-			const e = l.errors;
-			if (!e) return sum;
-			return (
-				sum +
-				(e.out_of_sequence ?? 0) +
-				(e.packet_seq_err ?? 0) +
-				(e.roce_adp_retrans ?? 0)
-			);
-		}, 0)
-	);
-	let rdmaHasErrors = $derived(rdmaHardErrors > 0 || rdmaRetxErrors > 0);
-	let rdmaWarn = $derived(rdmaDegraded || rdmaHasErrors);
-
-	function formatRdmaLinkTooltip(l: (typeof rdmaLinks)[number]): string {
-		const label = l.device ? `${l.device}:${l.port}` : String(l.port);
-		const base = `${label} ${l.state} ${l.rate_gbps ?? '?'}G`;
-		const e = l.errors;
-		if (!e) return base;
-		const bits: string[] = [];
-		if (e.port_rcv_errors) bits.push(`rcv_err=${e.port_rcv_errors}`);
-		if (e.port_xmit_discards) bits.push(`xmit_disc=${e.port_xmit_discards}`);
-		if (e.link_downed) bits.push(`link_down=${e.link_downed}`);
-		if (e.symbol_error) bits.push(`sym_err=${e.symbol_error}`);
-		if (e.local_link_integrity_errors) bits.push(`link_integ=${e.local_link_integrity_errors}`);
-		if (e.out_of_sequence) bits.push(`ooo=${e.out_of_sequence}`);
-		if (e.packet_seq_err) bits.push(`pkt_seq=${e.packet_seq_err}`);
-		if (e.roce_adp_retrans) bits.push(`roce_retx=${e.roce_adp_retrans}`);
-		return bits.length > 0 ? `${base} · ${bits.join(', ')}` : base;
-	}
+	let rdma = $derived(summarizeNodeRdma(rdmaLinks));
 
 	let activeThrottle = $derived(
 		(gpu?.throttle ?? []).filter((t) => !(gpuPct < 5 && t.toLowerCase().includes('idle')))
@@ -93,7 +46,7 @@
 	class="cockpit-card flex min-w-0 flex-col gap-3 overflow-hidden p-3.5 sm:p-4"
 	style="border-color: {!node.reachable
 		? 'var(--c-crimson)'
-		: rdmaDegraded || rdmaHardErrors > 0
+		: rdma.warn
 			? 'var(--c-amber)'
 			: 'color-mix(in srgb, var(--c-border) 50%, transparent)'}"
 >
@@ -116,15 +69,15 @@
 				<span
 					class="inline-flex items-center gap-1 rounded-full px-2 py-0.5 tabular"
 					style="
-						background: {rdmaWarn
+						background: {rdma.warn
 						? 'color-mix(in srgb, var(--c-amber) 18%, transparent)'
 						: 'var(--c-surface-alt)'};
-						color: {rdmaWarn ? 'var(--c-amber)' : 'var(--c-ok)'};
+						color: {rdma.warn ? 'var(--c-amber)' : 'var(--c-ok)'};
 					"
 					title={rdmaLinks.map(formatRdmaLinkTooltip).join('\n')}
 				>
 					<Network class="h-3 w-3" />
-					{rdmaActive}/{rdmaLinks.length}×{rdmaLinks[0]?.rate_gbps ?? 200}G{#if !rdmaDegraded && rdmaHardErrors > 0} · {rdmaHardErrors} err{:else if !rdmaDegraded && rdmaRetxErrors > 0} · {rdmaRetxErrors} retx{/if}
+					{rdma.active}/{rdma.total}×{rdmaLinks[0]?.rate_gbps ?? 200}G{rdma.badgeSuffix}
 				</span>
 			{/if}
 			{#if gpu?.pstate}

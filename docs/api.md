@@ -52,7 +52,7 @@ Unix milliseconds; memory and disk sizes are bytes. Errors return
 
 | Route | Method | Description |
 |---|---|---|
-| `/api/cluster` | `GET` | Live per-node state: reachability, unified/discrete memory, GPU readings + NVML power/clocks/throttling/processes, core-cache `disk_free`, local + SSH `host` telemetry (CPU %, RAM, Grace socket power, net/disk/RDMA I/O, `rdma_links` state, Gb/s, and ConnectX-7 hardware error/retrans counters `errors.{port_rcv_errors,port_xmit_discards,link_downed,symbol_error,local_link_integrity_errors,out_of_sequence,packet_seq_err,roce_adp_retrans}`), plus `comfy` and `services` arrays when configured. |
+| `/api/cluster` | `GET` | Live per-node state: reachability, unified/discrete memory, GPU readings + NVML power/clocks/throttling/processes, core-cache `disk_free`, local + SSH `host` telemetry (CPU %, RAM, Grace socket power, net/disk/RDMA I/O, `rdma_links` state, Gb/s, lifetime `errors` counters, rolling 5-minute `errors_delta` for active alerting without stale false positives, and `last_error_at`), plus `comfy` and `services` arrays when configured. |
 | `/api/cluster/placements?tp=N` | `GET` | Computes all physically valid free node placements for `tp` ranks under `[topology]` (`ring`, `chain`, or `switched`), returning `free_nodes`, `busy_nodes`, `unreachable_nodes`, `rdma_degraded_nodes`, `used_ports`, and each valid option's `nodes`, `roce_flag` (`--roce-ring` / `--roce-chain` / `null`), `transport`, and `port_suggestion`. |
 | `/api/cluster/purge` | `POST` | Runs the configured `pre_start` cache-purge command on demand through the operation serializer (`202`, live SSE logs via `/api/operation/stream`, audited; `404` if `pre_start` is empty). |
 
