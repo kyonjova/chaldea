@@ -17,7 +17,7 @@ a Corona-inspired multi-node terminal cockpit over Uplink with interactive
 model switching, auxiliary services, benchmarks, theme picker, cancellation,
 and live log streaming.
 
-157 Rust unit/integration tests and 6 Aurora Node server tests pass on the
+160 Rust unit/integration tests and 6 Aurora Node server tests pass on the
 development machine (control tests against `uplink/tests/fake-flare` with
 `FAKE_FLARE_STATE`). Core Uplink routes,
 TLS, 4-node NVML/SSH/RDMA telemetry, 4-node passwordless cache purge, TP4

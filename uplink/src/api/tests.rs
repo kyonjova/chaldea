@@ -5801,3 +5801,146 @@ async fn post_reboot_verification_polls_boot_id_resumes_after_restart_and_times_
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn inventory_fingerprints_detect_duplicates_cold_hot_mirrors_incomplete_and_cross_node_mismatches()
+ {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = std::env::temp_dir().join(format!("chaldea-inv-fp-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let cold = dir.join("cold");
+    let local_cores = dir.join("cores");
+    std::fs::create_dir_all(&cold).unwrap();
+    std::fs::create_dir_all(&local_cores).unwrap();
+
+    // 1. Identical model present in both cold_storage and local_cores_dir -> redundant_local + cold_hot_mirror (no double-count!).
+    let cold_ds4 = cold.join("ds4-cold");
+    let local_ds4 = local_cores.join("ds4-staged");
+    for d in [&cold_ds4, &local_ds4] {
+        std::fs::create_dir_all(d).unwrap();
+        std::fs::write(d.join("config.json"), r#"{"model":"ds4"}"#).unwrap();
+        std::fs::write(d.join("ds4.safetensors"), vec![0u8; 4096]).unwrap();
+    }
+
+    // 2. Staged-only core in local_cores_dir that matches Orbit's verified hot cache -> staged_also_in_orbit.
+    let local_qwen = local_cores.join("qwen-staged");
+    std::fs::create_dir_all(&local_qwen).unwrap();
+    std::fs::write(local_qwen.join("config.json"), r#"{"model":"qwen"}"#).unwrap();
+    std::fs::write(local_qwen.join("qwen.safetensors"), vec![0u8; 2048]).unwrap();
+
+    // 3. Incomplete download in cold_storage.
+    let cold_broken = cold.join("broken-dl");
+    std::fs::create_dir_all(&cold_broken).unwrap();
+    std::fs::write(cold_broken.join("partial.safetensors"), vec![0u8; 1024]).unwrap();
+    std::fs::write(cold_broken.join("partial.safetensors.incomplete"), b"wip").unwrap();
+
+    // Fake flare CLI emitting:
+    // - `ds4-core`: consistent & verified on spark-0 and spark-1 (matches cold_ds4 & local_ds4)
+    // - `qwen-core`: consistent & verified on spark-0 and spark-1 (matches local_qwen)
+    // - `drift-core`: MISMATCH between spark-0 (4096B verified) and spark-1 (2048B unverified)
+    let fake_bin = dir.join("fake-flare-inv");
+    let script = r#"#!/bin/sh
+if [ "$1" = "orbit" ] && [ "$2" = "cores" ]; then
+  cat <<'EOF'
+{
+  "cluster": "sparks",
+  "nodes": [
+    {
+      "name": "spark-0",
+      "reachable": true,
+      "free_bytes": 1000000,
+      "cores": [
+        {"name": "ds4-core", "files": [{"name": "ds4.safetensors", "size": 4096}], "verified": true, "bytes": 4096},
+        {"name": "qwen-core", "files": [{"name": "qwen.safetensors", "size": 2048}], "verified": true, "bytes": 2048},
+        {"name": "drift-core", "files": [{"name": "drift.safetensors", "size": 4096}], "verified": true, "bytes": 4096}
+      ]
+    },
+    {
+      "name": "spark-1",
+      "reachable": true,
+      "free_bytes": 1000000,
+      "cores": [
+        {"name": "ds4-core", "files": [{"name": "ds4.safetensors", "size": 4096}], "verified": true, "bytes": 4096},
+        {"name": "qwen-core", "files": [{"name": "qwen.safetensors", "size": 2048}], "verified": true, "bytes": 2048},
+        {"name": "drift-core", "files": [{"name": "drift.safetensors", "size": 2048}], "verified": false, "bytes": 2048}
+      ]
+    }
+  ]
+}
+EOF
+  exit 0
+fi
+if [ "$1" = "orbit" ] && [ "$2" = "ls" ]; then
+  echo '{"cluster":"sparks","saved":[],"nodes":[]}'
+  exit 0
+fi
+exit 1
+"#;
+    std::fs::write(&fake_bin, script).unwrap();
+    let mut perms = std::fs::metadata(&fake_bin).unwrap().permissions();
+    perms.set_mode(0o755);
+    std::fs::set_permissions(&fake_bin, perms).unwrap();
+
+    let mut cfg = Config::default();
+    cfg.catalog.models_dir = cold.clone();
+    cfg.catalog.cores_dir = Some(local_cores.clone());
+
+    let mut keys = Keys::open(&dir).unwrap();
+    let read_secret = keys
+        .create_with_options("reader", KeyScope::Read, None)
+        .unwrap();
+    let flare = Flare::cli(fake_bin, Some("sparks".into()), Vec::new());
+    let app = Arc::new(App::new(
+        cfg,
+        flare,
+        Arc::new(Store::new()),
+        keys,
+        None,
+        dir.clone(),
+    ));
+    let r = router(app);
+
+    let (st, inv) = get_json(&r, "/api/catalog/inventory", Some(&read_secret)).await;
+    assert_eq!(st, StatusCode::OK, "{inv}");
+
+    let diag = &inv["diagnostics"];
+    // 1 cross-node mismatch (`drift-core`).
+    assert_eq!(diag["summary"]["cross_node_mismatches"], 1, "{diag}");
+    assert_eq!(diag["cross_node_mismatches"][0]["core"], "drift-core");
+
+    // 2 redundant duplicates (`ds4` cold+local AND `qwen` local+orbit) and 1 cold_hot_mirror (`ds4`).
+    assert_eq!(diag["summary"]["redundant_duplicates"], 2, "{diag}");
+    assert_eq!(diag["summary"]["cold_hot_mirrors"], 1, "{diag}");
+    // Reclaimable bytes = local_ds4 (4096 + config) + local_qwen (2048 + config), NOT double-counting local_ds4!
+    let expected_reclaim =
+        (4096 + r#"{"model":"ds4"}"#.len() as u64) + (2048 + r#"{"model":"qwen"}"#.len() as u64);
+    assert_eq!(
+        diag["reclaimable_bytes"].as_u64(),
+        Some(expected_reclaim),
+        "{diag}"
+    );
+
+    // 2 incomplete items: `broken-dl` in cold_storage AND unverified `drift-core` on spark-1.
+    assert_eq!(diag["summary"]["incomplete_items"], 2, "{diag}");
+    let incomplete = diag["incomplete"].as_array().unwrap();
+    assert!(
+        incomplete
+            .iter()
+            .any(|it| it["tier"] == "cold_storage" && it["dir_name"] == "broken-dl")
+    );
+    assert!(incomplete.iter().any(|it| it["tier"] == "orbit_cache"
+        && it["node"] == "spark-1"
+        && it["core"] == "drift-core"));
+
+    // `by_core` marks `ds4-core` consistent with consensus shard_fingerprint, and `drift-core` inconsistent.
+    let by_core = inv["by_core"].as_array().unwrap();
+    let ds4_row = by_core.iter().find(|c| c["name"] == "ds4-core").unwrap();
+    assert_eq!(ds4_row["consistent"], true);
+    assert!(ds4_row["shard_fingerprint"].as_str().is_some());
+    let drift_row = by_core.iter().find(|c| c["name"] == "drift-core").unwrap();
+    assert_eq!(drift_row["consistent"], false);
+    assert!(drift_row["shard_fingerprint"].is_null());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

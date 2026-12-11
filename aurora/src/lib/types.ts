@@ -654,6 +654,67 @@ export interface StorageInventoryItem {
 	repository?: string | null;
 	revision?: string | null;
 	promotable_core_path?: string | null;
+	fingerprint?: string | null;
+	shard_fingerprint?: string | null;
+	weight_files?: number;
+	metadata_files?: number;
+	incomplete?: boolean;
+	incomplete_reasons?: string[];
+	scan_truncated?: boolean;
+	downloading?: boolean;
+}
+
+export interface InventoryMismatch {
+	core: string;
+	display_name: string;
+	nodes: string[];
+	reasons: string[];
+}
+
+export interface InventoryDuplicateCopy {
+	tier: string;
+	dir_name?: string;
+	path?: string;
+	core?: string;
+	display_name?: string;
+	nodes?: string[];
+	bytes?: number;
+	verified?: boolean;
+}
+
+export interface InventoryDuplicate {
+	kind: 'redundant_local' | 'staged_also_in_orbit' | 'cold_hot_mirror' | string;
+	match_basis: string;
+	fingerprint?: string;
+	shard_fingerprint?: string;
+	reclaimable_bytes: number;
+	copies: InventoryDuplicateCopy[];
+}
+
+export interface InventoryIncomplete {
+	tier: string;
+	dir_name?: string;
+	path?: string;
+	node?: string;
+	core?: string;
+	display_name?: string;
+	bytes?: number;
+	downloading?: boolean;
+	reasons: string[];
+}
+
+export interface StorageInventoryDiagnostics {
+	cross_node_mismatches: InventoryMismatch[];
+	duplicates: InventoryDuplicate[];
+	incomplete: InventoryIncomplete[];
+	reclaimable_bytes: number;
+	summary: {
+		cross_node_mismatches: number;
+		redundant_duplicates: number;
+		cold_hot_mirrors: number;
+		incomplete_items: number;
+		reclaimable_bytes: number;
+	};
 }
 
 export interface StorageInventoryResponse {
@@ -671,7 +732,11 @@ export interface StorageInventoryResponse {
 		display_name: string;
 		nodes: string[];
 		saved_groups: string[];
+		consistent?: boolean;
+		mismatch_reasons?: string[];
+		shard_fingerprint?: string | null;
 	}[];
+	diagnostics?: StorageInventoryDiagnostics;
 }
 
 export interface BuiltOrbitRun {

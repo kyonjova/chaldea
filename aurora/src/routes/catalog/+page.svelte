@@ -55,6 +55,13 @@
 
 	let currentDl = $derived(downloadsData?.current ?? null);
 	let dlRunning = $derived(currentDl?.state === 'running');
+	let invDiag = $derived(inventoryData?.diagnostics ?? null);
+	let hasDiagFindings = $derived(
+		(invDiag?.summary?.cross_node_mismatches ?? 0) > 0 ||
+			(invDiag?.summary?.incomplete_items ?? 0) > 0 ||
+			(invDiag?.summary?.redundant_duplicates ?? 0) > 0 ||
+			(invDiag?.summary?.cold_hot_mirrors ?? 0) > 0
+	);
 
 	let filteredCores = $derived.by(() => {
 		const q = search.trim().toLowerCase();
@@ -780,6 +787,134 @@
 			</section>
 		</div>
 
+		<!-- Inventory Health & Content-Addressed Fingerprints -->
+		{#if invDiag && hasDiagFindings}
+			<section class="cockpit-card space-y-3 p-4">
+				<div class="flex flex-wrap items-center justify-between gap-2 text-xs">
+					<div class="flex items-center gap-2 font-bold uppercase" style="color: var(--c-text)">
+						{#if invDiag.summary.cross_node_mismatches > 0 || invDiag.summary.incomplete_items > 0}
+							<AlertTriangle class="h-3.5 w-3.5" style="color: var(--c-amber)" />
+						{:else}
+							<CheckCircle2 class="h-3.5 w-3.5" style="color: var(--c-ok)" />
+						{/if}
+						<span>Core Fingerprints &amp; Integrity Diagnostics</span>
+					</div>
+					<div class="flex flex-wrap items-center gap-2 font-mono text-[11px]">
+						{#if invDiag.summary.cross_node_mismatches > 0}
+							<span
+								class="cockpit-pill px-2 py-0.5 font-semibold"
+								style="background: color-mix(in srgb, var(--c-crimson) 18%, transparent); color: var(--c-crimson)"
+							>
+								{invDiag.summary.cross_node_mismatches} cross-Spark mismatch{invDiag.summary.cross_node_mismatches === 1 ? '' : 'es'}
+							</span>
+						{/if}
+						{#if invDiag.summary.incomplete_items > 0}
+							<span
+								class="cockpit-pill px-2 py-0.5 font-semibold"
+								style="background: color-mix(in srgb, var(--c-amber) 18%, transparent); color: var(--c-amber)"
+							>
+								{invDiag.summary.incomplete_items} incomplete
+							</span>
+						{/if}
+						{#if invDiag.summary.reclaimable_bytes > 0}
+							<span
+								class="cockpit-pill px-2 py-0.5 font-semibold"
+								style="background: color-mix(in srgb, var(--c-cyan) 16%, transparent); color: var(--c-cyan)"
+							>
+								{fmtBytes(invDiag.summary.reclaimable_bytes, 1)} reclaimable
+							</span>
+						{/if}
+						{#if invDiag.summary.cold_hot_mirrors > 0}
+							<span class="cockpit-pill px-2 py-0.5" style="color: var(--c-ok)">
+								{invDiag.summary.cold_hot_mirrors} backed up in cold
+							</span>
+						{/if}
+					</div>
+				</div>
+
+				{#if invDiag.cross_node_mismatches.length > 0}
+					<div class="space-y-1.5">
+						{#each invDiag.cross_node_mismatches as m (m.core)}
+							<div
+								class="rounded-xl border px-3 py-2 text-xs"
+								style="background: color-mix(in srgb, var(--c-crimson) 8%, var(--c-bg)); border-color: color-mix(in srgb, var(--c-crimson) 40%, transparent)"
+							>
+								<div class="flex flex-wrap items-center justify-between gap-2 font-mono font-semibold" style="color: var(--c-crimson)">
+									<span>Mismatch: {m.display_name}</span>
+									<span class="text-[11px]" style="color: var(--c-muted)">{m.nodes.join(', ')}</span>
+								</div>
+								<div class="mt-0.5 text-[11px]" style="color: var(--c-subtext)">
+									{m.reasons.join(' · ')}
+								</div>
+							</div>
+						{/each}
+					</div>
+				{/if}
+
+				{#if invDiag.incomplete.length > 0}
+					<div class="space-y-1.5">
+						{#each invDiag.incomplete as inc, idx (idx)}
+							<div
+								class="rounded-xl border px-3 py-2 text-xs"
+								style="background: color-mix(in srgb, var(--c-amber) 8%, var(--c-bg)); border-color: color-mix(in srgb, var(--c-amber) 40%, transparent)"
+							>
+								<div class="flex flex-wrap items-center justify-between gap-2 font-mono">
+									<span class="font-semibold" style="color: var(--c-amber)">
+										{inc.downloading ? 'Downloading:' : 'Incomplete:'}
+										{inc.dir_name ?? inc.display_name ?? inc.core}
+									</span>
+									<span class="text-[11px]" style="color: var(--c-muted)">
+										{inc.tier}{inc.node ? ` · ${inc.node}` : ''}
+									</span>
+								</div>
+								<div class="mt-0.5 text-[11px]" style="color: var(--c-subtext)">
+									{inc.reasons.join(' · ')}
+								</div>
+							</div>
+						{/each}
+					</div>
+				{/if}
+
+				{#if invDiag.duplicates.length > 0}
+					<div class="space-y-1.5">
+						{#each invDiag.duplicates as dup, idx (idx)}
+							<div
+								class="rounded-xl border px-3 py-2 text-xs"
+								style="background: var(--c-bg); border-color: color-mix(in srgb, var(--c-border) 40%, transparent)"
+							>
+								<div class="flex flex-wrap items-center justify-between gap-2">
+									<span
+										class="font-mono text-[11px] font-semibold"
+										style="color: {dup.kind === 'cold_hot_mirror' ? 'var(--c-ok)' : 'var(--c-cyan)'}"
+									>
+										{#if dup.kind === 'redundant_local'}
+											Duplicate local copy ({fmtBytes(dup.reclaimable_bytes, 1)} reclaimable)
+										{:else if dup.kind === 'staged_also_in_orbit'}
+											Staged copy already cached in Orbit ({fmtBytes(dup.reclaimable_bytes, 1)} reclaimable)
+										{:else}
+											Verified cold ↔ hot backup
+										{/if}
+									</span>
+									{#if dup.fingerprint || dup.shard_fingerprint}
+										<span class="font-mono text-[10px]" style="color: var(--c-muted)">
+											fp:{(dup.fingerprint ?? dup.shard_fingerprint ?? '').slice(0, 12)}
+										</span>
+									{/if}
+								</div>
+								<div class="mt-1 flex flex-wrap gap-1.5 font-mono text-[11px]" style="color: var(--c-subtext)">
+									{#each dup.copies as cp, cIdx (cIdx)}
+										<span class="cockpit-pill px-2 py-0.5">
+											{cp.tier}: {cp.dir_name ?? cp.display_name ?? cp.core}{#if cp.nodes?.length} ({cp.nodes.join(',')}){/if}
+										</span>
+									{/each}
+								</div>
+							</div>
+						{/each}
+					</div>
+				{/if}
+			</section>
+		{/if}
+
 		<!-- Controller Local NVMe Cores — Offload / Relocate to Peer Spark or Cold NFS -->
 		{#if (inventoryData?.local_cores_dir?.items?.length ?? 0) > 0}
 			<section class="cockpit-card space-y-3 p-4">
@@ -813,8 +948,23 @@
 							style="background: var(--c-bg); border-color: color-mix(in srgb, var(--c-border) 35%, transparent)"
 						>
 							<div class="min-w-0">
-								<div class="break-all font-mono font-semibold" style="color: var(--c-text)">
-									{item.dir_name}
+								<div class="flex flex-wrap items-center gap-2">
+									<span class="break-all font-mono font-semibold" style="color: var(--c-text)">
+										{item.dir_name}
+									</span>
+									{#if item.fingerprint}
+										<span class="cockpit-pill px-1.5 py-0.5 font-mono text-[10px]" style="color: var(--c-muted)">
+											fp:{item.fingerprint.slice(0, 10)}
+										</span>
+									{/if}
+									{#if item.incomplete}
+										<span
+											class="cockpit-pill px-1.5 py-0.5 font-mono text-[10px] font-semibold"
+											style="background: color-mix(in srgb, var(--c-amber) 18%, transparent); color: var(--c-amber)"
+										>
+											{item.downloading ? 'downloading' : 'incomplete'}
+										</span>
+									{/if}
 								</div>
 								<div class="font-mono text-[11px]" style="color: var(--c-muted)">
 									{item.bytes ? fmtBytes(item.bytes, 1) : '—'} · {item.path}
