@@ -347,19 +347,7 @@ impl PersistedOperation {
 }
 
 fn persist_operation_file(path: &std::path::Path, op: &Operation) {
-    let Some(parent) = path.parent() else {
-        return;
-    };
-    if std::fs::create_dir_all(parent).is_err() {
-        return;
-    }
-    let Ok(bytes) = serde_json::to_vec_pretty(op) else {
-        return;
-    };
-    let tmp = path.with_extension(format!("json.tmp.{}", std::process::id()));
-    if std::fs::write(&tmp, &bytes).is_ok() {
-        let _ = std::fs::rename(&tmp, path);
-    }
+    let _ = crate::config::write_atomic_json_0600(path, op);
 }
 
 /// The operation in progress, or the last one.
@@ -467,7 +455,7 @@ impl Control {
     /// retained log and outcome survive the restart (CR-8).
     pub fn mark_shutdown_interrupted(&self) {
         let updated = {
-            let mut state = self.state.lock().unwrap();
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
             let updated = state
                 .current
                 .as_mut()
@@ -501,7 +489,11 @@ impl Control {
         }
     }
     pub fn snapshot(&self) -> Option<Operation> {
-        self.state.lock().unwrap().current.clone()
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .current
+            .clone()
     }
 
     pub fn subscribe(&self) -> broadcast::Receiver<OperationEvent> {
@@ -539,6 +531,45 @@ impl Control {
     }
 
     #[allow(clippy::too_many_arguments)]
+    fn insert_running_operation(
+        &self,
+        state: &mut ControlState,
+        kind: OperationKind,
+        group: &str,
+        stops: Vec<String>,
+        initial_phase: OperationPhase,
+        warning: Option<String>,
+        key: &str,
+        lease: Option<crate::api::FleetLeaseGuard>,
+    ) -> (Operation, CancelRx) {
+        let id = self.next.fetch_add(1, Ordering::Relaxed) + 1;
+        let mut log = Vec::new();
+        if let Some(w) = &warning {
+            log.push(format!("warning: {w}"));
+        }
+        let operation = Operation {
+            id,
+            kind,
+            group: group.to_owned(),
+            phase: initial_phase,
+            stops,
+            state: OperationState::Running,
+            launch: None,
+            error: None,
+            warning,
+            started_at: now_millis(),
+            finished_at: None,
+            requested_by: key.to_owned(),
+            log,
+        };
+        let (tx, rx) = watch::channel(None);
+        state.current = Some(operation.clone());
+        state.cancel = Some((id, tx));
+        state.lease = lease;
+        (operation, rx)
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn begin_with_lease_inner(
         &self,
         app: &App,
@@ -550,7 +581,7 @@ impl Control {
         key: &str,
         preempt_lease: bool,
     ) -> Result<(Operation, CancelRx, Option<crate::api::FleetLeaseHolder>), Refusal> {
-        let mut state = self.state.lock().unwrap();
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(running) = state
             .current
             .as_ref()
@@ -579,30 +610,16 @@ impl Control {
                 })?;
             (guard, None)
         };
-        let id = self.next.fetch_add(1, Ordering::Relaxed) + 1;
-        let mut log = Vec::new();
-        if let Some(w) = &warning {
-            log.push(format!("warning: {w}"));
-        }
-        let operation = Operation {
-            id,
+        let (operation, rx) = self.insert_running_operation(
+            &mut state,
             kind,
-            group: group.to_owned(),
-            phase: initial_phase,
+            group,
             stops,
-            state: OperationState::Running,
-            launch: None,
-            error: None,
+            initial_phase,
             warning,
-            started_at: now_millis(),
-            finished_at: None,
-            requested_by: key.to_owned(),
-            log,
-        };
-        let (tx, rx) = watch::channel(None);
-        state.current = Some(operation.clone());
-        state.cancel = Some((id, tx));
-        state.lease = Some(lease);
+            key,
+            Some(lease),
+        );
         drop(state);
         self.persist_if_enabled(&operation);
         let _ = self
@@ -622,7 +639,7 @@ impl Control {
         warning: Option<String>,
         key: &str,
     ) -> Result<(Operation, CancelRx), Box<Operation>> {
-        let mut state = self.state.lock().unwrap();
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(running) = state
             .current
             .as_ref()
@@ -630,29 +647,16 @@ impl Control {
         {
             return Err(Box::new(running.clone()));
         }
-        let id = self.next.fetch_add(1, Ordering::Relaxed) + 1;
-        let mut log = Vec::new();
-        if let Some(w) = &warning {
-            log.push(format!("warning: {w}"));
-        }
-        let operation = Operation {
-            id,
+        let (operation, rx) = self.insert_running_operation(
+            &mut state,
             kind,
-            group: group.to_owned(),
-            phase: initial_phase,
+            group,
             stops,
-            state: OperationState::Running,
-            launch: None,
-            error: None,
+            initial_phase,
             warning,
-            started_at: now_millis(),
-            finished_at: None,
-            requested_by: key.to_owned(),
-            log,
-        };
-        let (tx, rx) = watch::channel(None);
-        state.current = Some(operation.clone());
-        state.cancel = Some((id, tx));
+            key,
+            None,
+        );
         drop(state);
         self.persist_if_enabled(&operation);
         let _ = self
@@ -663,7 +667,7 @@ impl Control {
 
     /// Request cancellation of the currently running operation.
     pub fn cancel(&self, key: &str) -> Result<Operation, String> {
-        let mut state = self.state.lock().unwrap();
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let ControlState {
             current, cancel, ..
         } = &mut *state;
@@ -701,7 +705,7 @@ impl Control {
     }
 
     fn clear_cancel(&self, id: u64) {
-        let mut state = self.state.lock().unwrap();
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if state.cancel.as_ref().is_some_and(|(cid, _)| *cid == id) {
             state.cancel = None;
         }
@@ -709,7 +713,7 @@ impl Control {
 
     /// Whether `group` is being (or was within the last 30 s) stopped by an operator operation.
     pub fn was_expected_stop(&self, group: &str) -> bool {
-        let state = self.state.lock().unwrap();
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let Some(op) = state.current.as_ref() else {
             return false;
         };
@@ -730,7 +734,7 @@ impl Control {
 
     fn update(&self, id: u64, change: impl FnOnce(&mut Operation)) {
         let updated = {
-            let mut state = self.state.lock().unwrap();
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
             let updated = state.current.as_mut().filter(|op| op.id == id).map(|op| {
                 change(op);
                 op.clone()
@@ -753,7 +757,7 @@ impl Control {
 
     fn log(&self, id: u64, line: String) {
         let appended = {
-            let mut state = self.state.lock().unwrap();
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(operation) = state.current.as_mut().filter(|op| op.id == id) {
                 if operation.log.len() == LOG_LINES {
                     operation.log.remove(0);
@@ -847,7 +851,7 @@ async fn forward(
     let mut reader = BufReader::new(stream).lines();
     while let Ok(Some(line)) = reader.next_line().await {
         app.control.log(id, line.clone());
-        let mut collected = lines.lock().unwrap();
+        let mut collected = lines.lock().unwrap_or_else(|e| e.into_inner());
         if collected.len() == LOG_LINES {
             collected.pop_front();
         }
@@ -961,7 +965,8 @@ async fn run_logged(
             reader.abort();
         }
     }
-    let lines: Vec<String> = std::mem::take(&mut *lines.lock().unwrap()).into();
+    let lines: Vec<String> =
+        std::mem::take(&mut *lines.lock().unwrap_or_else(|e| e.into_inner())).into();
     Ok((status, lines))
 }
 

@@ -470,12 +470,24 @@ fn proc_start_time(pid: i32) -> Option<u64> {
 }
 
 fn write_pid_file(state_dir: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+
+    config::ensure_private_dir_0700(state_dir)?;
     let pid = std::process::id() as i32;
     let content = match proc_start_time(pid) {
         Some(start) => format!("{pid} {start}\n"),
         None => format!("{pid}\n"),
     };
-    fs::File::create(pid_file(state_dir))?.write_all(content.as_bytes())
+    let path = pid_file(state_dir);
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(&path)?;
+    file.write_all(content.as_bytes())?;
+    let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o600));
+    Ok(())
 }
 
 fn parse_pid_file_contents(raw: &str) -> Option<(i32, Option<u64>)> {
@@ -922,7 +934,7 @@ fn detach(config_dir: Option<&Path>, state_dir: &Path, uplink: &Uplink) -> Resul
     if let Some(pid) = running_pid(state_dir) {
         return Err(format!("uplink is already running (pid {pid})").into());
     }
-    fs::create_dir_all(state_dir)?;
+    config::ensure_private_dir_0700(state_dir)?;
     let log_path = log_file(state_dir);
     let cfg = Config::load(&cfg_dir_owned).unwrap_or_default();
     let retention = cfg.retention.clone();
@@ -1183,7 +1195,7 @@ async fn serve(directory: PathBuf, state_dir: PathBuf, uplink: Uplink) -> Result
             "listening beyond loopback without TLS; configure [tls] (see `chaldea tls init`) or keep on a trusted network"
         );
     }
-    fs::create_dir_all(&state_dir)?;
+    config::ensure_private_dir_0700(&state_dir)?;
     write_pid_file(&state_dir)?;
 
     let self_metrics = Arc::new(observability::SelfMetrics::default());

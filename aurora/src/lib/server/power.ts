@@ -587,15 +587,27 @@ class PowerController {
 		};
 	}
 
-	private async executeTargetWake(target: PowerTargetConfig): Promise<void> {
+	private async executeTargetWake(target: PowerTargetConfig, timeoutMs = 30_000): Promise<void> {
 		if (target.driver === 'webhook') {
-			const res = await fetch(target.wakeUrl, {
-				method: target.method,
-				headers: target.headers,
-				body: target.body
-			});
-			if (!res.ok) {
-				throw new Error(`wake webhook returned HTTP ${res.status}`);
+			const ctrl = new AbortController();
+			const timer = setTimeout(() => ctrl.abort(), timeoutMs);
+			try {
+				const res = await fetch(target.wakeUrl, {
+					method: target.method,
+					headers: target.headers,
+					body: target.body,
+					signal: ctrl.signal
+				});
+				if (!res.ok) {
+					throw new Error(`wake webhook returned HTTP ${res.status}`);
+				}
+			} catch (err) {
+				if (err instanceof Error && err.name === 'AbortError') {
+					throw new Error(`wake webhook timed out after ${Math.round(timeoutMs / 1000)}s`);
+				}
+				throw err;
+			} finally {
+				clearTimeout(timer);
 			}
 			return;
 		}
@@ -871,6 +883,7 @@ class PowerController {
 						throw new Error(`Uplink unload refused (HTTP ${unloadRes.status})`);
 					}
 					const unloadDeadline = Date.now() + 180_000;
+					let unloaded = false;
 					while (Date.now() < unloadDeadline) {
 						await new Promise((r) => setTimeout(r, 2000));
 						const qRes = await uplinkFetch('quiet-hours', { method: 'GET' }, 3000);
@@ -878,9 +891,13 @@ class PowerController {
 							const q = (await qRes.json()) as { running?: boolean; last_error?: string | null };
 							if (!q.running) {
 								if (q.last_error) throw new Error(`Unload failed: ${q.last_error}`);
+								unloaded = true;
 								break;
 							}
 						}
+					}
+					if (!unloaded) {
+						throw new Error('Runtime unload did not finish within 180s; aborting graceful power-cycle for safety');
 					}
 					this.log('Runtime unload complete.');
 				}

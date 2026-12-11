@@ -481,26 +481,7 @@ fn now_millis() -> u64 {
 }
 
 fn persist_file(path: &Path, state: &QuietHoursPersisted) {
-    let Some(parent) = path.parent() else {
-        return;
-    };
-    if let Err(err) = std::fs::create_dir_all(parent) {
-        if tracing::dispatcher::has_been_set() {
-            tracing::warn!(path = %parent.display(), error = %err, "failed to create state dir for quiet-hours.json");
-        }
-        return;
-    }
-    let Ok(bytes) = serde_json::to_vec_pretty(state) else {
-        return;
-    };
-    let tmp = path.with_extension(format!("json.tmp.{}", std::process::id()));
-    if let Err(err) = std::fs::write(&tmp, &bytes) {
-        if tracing::dispatcher::has_been_set() {
-            tracing::warn!(path = %tmp.display(), error = %err, "failed to write quiet-hours temp file");
-        }
-        return;
-    }
-    if let Err(err) = std::fs::rename(&tmp, path)
+    if let Err(err) = crate::config::write_atomic_json_0600(path, state)
         && tracing::dispatcher::has_been_set()
     {
         tracing::warn!(path = %path.display(), error = %err, "failed to persist quiet-hours.json");
@@ -1306,12 +1287,30 @@ pub(crate) struct UpsUnloadResult {
     pub had_errors: bool,
 }
 
+/// Dedicated short wait budget per stop operation during a UPS battery outage so a wedged
+/// stop command cannot pin `run_lock` for 660 s (R-1).
+const UPS_OP_WAIT_TIMEOUT: Duration = Duration::from_secs(45);
+
 /// Immediately unload all running Flare groups & controllable auxiliary services during a UPS
 /// power outage (runtime stop ONLY — never deletes weights, FLARE cores, or saved groups).
 /// Uses a short 10s drain with `force: true` so battery draw drops rapidly even if a request
 /// was mid-flight. Distinguishes idle-cluster success from probe/stop failures (C1 / R3 L-2).
 pub(crate) async fn unload_for_ups(app: &Arc<App>) -> UpsUnloadResult {
-    let _guard = app.quiet_hours.run_lock.clone().lock_owned().await;
+    let Ok(_guard) = tokio::time::timeout(
+        Duration::from_secs(5),
+        app.quiet_hours.run_lock.clone().lock_owned(),
+    )
+    .await
+    else {
+        tracing::warn!("UPS outage unload timed out waiting for quiet_hours run_lock");
+        return UpsUnloadResult {
+            stopped_groups: Vec::new(),
+            stopped_total_groups: 0,
+            stopped_services: Vec::new(),
+            had_active_workloads: false,
+            had_errors: true,
+        };
+    };
     app.quiet_hours.running_now.store(true, Ordering::Relaxed);
     let _reset = ResetBoolOnDrop(app.quiet_hours.running_now.clone());
 
@@ -1356,7 +1355,7 @@ pub(crate) async fn unload_for_ups(app: &Arc<App>) -> UpsUnloadResult {
         };
         match res {
             Ok(op) => {
-                if let Some(done) = wait_for_operation(app, op.id, DEFAULT_OP_WAIT_TIMEOUT).await
+                if let Some(done) = wait_for_operation(app, op.id, UPS_OP_WAIT_TIMEOUT).await
                     && done.state == OperationState::Succeeded
                 {
                     stopped_services.push(svc_id.clone());
@@ -1404,7 +1403,7 @@ pub(crate) async fn unload_for_ups(app: &Arc<App>) -> UpsUnloadResult {
     for g in to_stop {
         match control::stop_for_ups(app, &g, opts).await {
             Ok(op) => {
-                if let Some(done) = wait_for_operation(app, op.id, DEFAULT_OP_WAIT_TIMEOUT).await
+                if let Some(done) = wait_for_operation(app, op.id, UPS_OP_WAIT_TIMEOUT).await
                     && done.state == OperationState::Succeeded
                 {
                     stopped_total_groups += 1;

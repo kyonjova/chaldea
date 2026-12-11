@@ -1047,12 +1047,23 @@ impl Config {
 
 static ATOMIC_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
+/// Ensure a private Chaldea state/config directory exists with owner-only `0700` permissions.
+pub(crate) fn ensure_private_dir_0700(dir: &Path) -> std::io::Result<()> {
+    fs::create_dir_all(dir)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
+    }
+    Ok(())
+}
+
 /// Atomically persist `value` as pretty JSON to `path` with mode `0600` (created with `0600`
 /// from the start using `O_EXCL` on a unique sibling temp file so there is no world-readable
 /// window and concurrent writers never collide).
 pub(crate) fn write_atomic_json_0600<T: Serialize>(path: &Path, value: &T) -> std::io::Result<()> {
     if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
+        ensure_private_dir_0700(parent)?;
     }
     let bytes = serde_json::to_vec_pretty(value)
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;

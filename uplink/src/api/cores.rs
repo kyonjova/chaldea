@@ -208,13 +208,7 @@ fn is_valid_core_spec(spec: &str) -> bool {
 }
 
 pub(crate) fn is_local_node_name(n: &str) -> bool {
-    let trimmed = n.trim();
-    if trimmed.eq_ignore_ascii_case("localhost") || trimmed == "127.0.0.1" || trimmed == "::1" {
-        return true;
-    }
-    let local_host = crate::sys::hostname_short();
-    let short = trimmed.split('.').next().unwrap_or(trimmed);
-    short.eq_ignore_ascii_case(&local_host)
+    crate::sys::is_local_node(n)
 }
 
 /// Allowlist check for remote node targets: must be the local host or appear in `orbit.toml`,
@@ -460,7 +454,7 @@ pub(super) async fn get_cores_local(
 struct RemoveCoreRequest {
     /// Prepared model version specifier (`MODEL@VERSION`), as shown by `GET /api/cores/local`.
     spec: String,
-    #[serde(default = "default_true")]
+    #[serde(default = "super::default_true")]
     clear_default: bool,
     /// Target nodes (empty runs on the controller only).
     #[serde(default)]
@@ -515,10 +509,6 @@ fn core_entry_matches_spec(c: &crate::flare::CoreEntry, spec: &str) -> bool {
     candidates
         .iter()
         .any(|hay| has_token(hay, model_part) && has_token(hay, ver_part))
-}
-
-fn default_true() -> bool {
-    true
 }
 
 /// Remove a cached FLARE model version via `flare models remove MODEL@VERSION [--clear-default]`.

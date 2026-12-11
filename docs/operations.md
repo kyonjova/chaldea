@@ -60,8 +60,9 @@ After upgrading to a version that adds new optional features (such as `[quiet_ho
 or `[ups]`), run:
 
 ```sh
-# Auto-detects existing uplink.toml and upgrades non-destructively (keeps all
-# secrets, custom settings, and mode 0600; writes a .bak backup first):
+# Auto-detects existing uplink.toml and upgrades in place (preserves all settings,
+# secrets, unknown sections, and mode 0600; writes uplink.toml.bak first with original
+# formatting and comments before re-rendering normalized TOML):
 chaldea init
 
 # Verifies config, keys, TLS, and helper parity (`--fix` syncs updated scripts
@@ -141,7 +142,7 @@ chmod 600 ~/.config/chaldea/keys.toml ~/.config/chaldea/tls/key.pem
 | `rdma` warning (`DOWN` port) | Inspect physical QSFP DACs, `ibdev2netdev`, and `ethtool <iface>` before running multi-node TP launches. |
 | `POST /api/groups/build-command` rejects nodes on a ring | Diagonal pairs (e.g. `spark-0,spark-2` on a 4-node ring) have no direct CX-7 cable; query `GET /api/cluster/placements?tp=2` for valid adjacent pairs. |
 | Remote HTTPS client rejects cert | Copy `~/.config/chaldea/tls/ca.pem` (not `cert.pem` or `key.pem`) to the client and pass `--ca-cert ca.pem` or `NODE_EXTRA_CA_CERTS=/path/to/ca.pem`. |
-| `chaldea doctor` reports `config_features` missing sections | Run `chaldea init` to upgrade `uplink.toml` non-destructively (existing settings & secrets are preserved). |
+| `chaldea doctor` reports `config_features` missing sections | Run `chaldea init` to upgrade `uplink.toml` in place (preserves settings, secrets, and unknown sections; saves original comments/formatting to `uplink.toml.bak`). |
 | `GET /api/ups` shows `connection_state: "stale"` | NUT `usbhid-ups` is reconnecting after a USB HID reset (`ERR DATA-STALE`); Chaldea treats stale readings as inert (never triggers spurious unload/shutdown). On the NUT server, verify `usbhid-ups` permissions/udev rules and `MAXAGE 25` in `upsd.conf`. |
 
 ---

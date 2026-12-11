@@ -6222,3 +6222,215 @@ exit 1
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn ups_supervise_dispatches_emergency_shutdown_without_waiting_on_slow_unload() {
+    use std::os::unix::fs::PermissionsExt;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    let dir = std::env::temp_dir().join(format!("chaldea-ups-r1-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let state_dir = dir.join("state");
+    std::fs::create_dir_all(&state_dir).unwrap();
+
+    // Mock NUT TCP server reporting `OB DISCHRG` on every poll.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let nut_port = listener.local_addr().unwrap().port();
+    let nut_srv = tokio::spawn(async move {
+        loop {
+            let Ok((stream, _)) = listener.accept().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                let (r, mut w) = stream.into_split();
+                let mut lines = BufReader::new(r).lines();
+                while let Ok(Some(line)) = lines.next_line().await {
+                    if line.starts_with("LIST VAR ") {
+                        let resp = concat!(
+                            "BEGIN LIST VAR cyberpower\n",
+                            "VAR cyberpower ups.status \"OB DISCHRG\"\n",
+                            "VAR cyberpower battery.charge \"50\"\n",
+                            "VAR cyberpower battery.runtime \"180\"\n",
+                            "VAR cyberpower ups.load \"40\"\n",
+                            "END LIST VAR cyberpower\n"
+                        );
+                        let _ = w.write_all(resp.as_bytes()).await;
+                    } else if line == "LOGOUT" {
+                        let _ = w.write_all(b"OK Goodbye\n").await;
+                        break;
+                    }
+                }
+            });
+        }
+    });
+
+    // Fake flare binary whose `orbit stop` blocks for 15 seconds to simulate a slow/wedged stop.
+    let fake_flare = dir.join("slow-flare");
+    let local_node = crate::sys::hostname_short();
+    let flare_script = format!(
+        r#"#!/bin/sh
+if [ "$1" = "orbit" ] && [ "$2" = "ls" ]; then
+  echo '{{"cluster":"sparks","saved":[{{"name":"slow-g","core":"/cores/s.safetensors","state":"running","model":"m","url":"http://127.0.0.1:7777","nodes":["{local_node}"],"gpus":[]}}],"nodes":[{{"name":"{local_node}","reachable":true,"groups":[{{"id":"l1","name":"slow-g","rank":0,"core":"/cores/s.safetensors","gpus":[],"running":true,"exit":null,"uptime_seconds":10,"model":"m"}}]}}]}}'
+  exit 0
+fi
+if [ "$1" = "orbit" ] && [ "$2" = "stop" ]; then
+  sleep 15
+  exit 0
+fi
+exit 0
+"#
+    );
+    std::fs::write(&fake_flare, flare_script).unwrap();
+    let mut perms = std::fs::metadata(&fake_flare).unwrap().permissions();
+    perms.set_mode(0o755);
+    std::fs::set_permissions(&fake_flare, perms).unwrap();
+
+    // Shutdown marker script (records immediate dispatch without shutting down the test host).
+    let sd_marker = dir.join("shutdown.dispatched");
+    let sd_cmd = dir.join("fake-shutdown");
+    std::fs::write(
+        &sd_cmd,
+        format!(
+            "#!/bin/sh\necho dispatched > \"{}\"\nexit 0\n",
+            sd_marker.display()
+        ),
+    )
+    .unwrap();
+    let mut sd_perms = std::fs::metadata(&sd_cmd).unwrap().permissions();
+    sd_perms.set_mode(0o755);
+    std::fs::set_permissions(&sd_cmd, sd_perms).unwrap();
+
+    let mut cfg = Config::default();
+    cfg.ups.enabled = true;
+    cfg.ups.host = "127.0.0.1".into();
+    cfg.ups.port = nut_port;
+    cfg.ups.ups_name = "cyberpower".into();
+    cfg.ups.poll_interval_seconds = 1;
+    cfg.ups.debounce_seconds = 0;
+    cfg.ups.unload_on_battery = true;
+    cfg.ups.shutdown_after_seconds = 2;
+    cfg.ups.low_battery_pct = 0;
+    cfg.maintenance.nodes = vec![local_node.clone()];
+    cfg.maintenance.shutdown_cmd = vec![sd_cmd.display().to_string()];
+
+    let keys = Keys::open(&state_dir).unwrap();
+    let flare = Flare::cli(fake_flare, Some("sparks".into()), Vec::new());
+    let app = Arc::new(App::new(
+        cfg,
+        flare,
+        Arc::new(Store::new()),
+        keys,
+        None,
+        state_dir.clone(),
+    ));
+
+    let started = Instant::now();
+    let sup = tokio::spawn(crate::ups::supervise(app.clone()));
+
+    let mut dispatched_in = None;
+    for _ in 0..80 {
+        if sd_marker.exists() {
+            dispatched_in = Some(started.elapsed());
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+
+    sup.abort();
+    nut_srv.abort();
+    let _ = app.control.cancel("test-cleanup");
+
+    let elapsed = dispatched_in.expect(
+        "R-1: UPS emergency shutdown must dispatch while a 15s unload stop is still blocked",
+    );
+    assert!(
+        elapsed < Duration::from_secs(7),
+        "UPS emergency shutdown took {:?} (must NOT wait for 15s unload stop)",
+        elapsed
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn state_directory_and_persisted_state_files_enforce_private_0700_0600_modes() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = std::env::temp_dir().join(format!("chaldea-state-perms-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let cfg_dir = dir.join("cfg");
+    let state_dir = cfg_dir.join("state");
+    std::fs::create_dir_all(&cfg_dir).unwrap();
+
+    let mut keys = Keys::open(&cfg_dir).unwrap();
+    let admin = keys
+        .create_with_options("admin", KeyScope::Admin, None)
+        .unwrap();
+    let flare = Flare::cli(
+        PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fake-flare")),
+        Some("sparks".into()),
+        Vec::new(),
+    );
+    let cfg = Config {
+        pre_start: vec!["true".into()],
+        ..Config::default()
+    };
+    let app = Arc::new(App::new(
+        cfg,
+        flare,
+        Arc::new(Store::new()),
+        keys,
+        None,
+        state_dir.clone(),
+    ));
+    let r = router(app.clone());
+
+    // Trigger writers for audit.jsonl, quiet-hours.json, last-operation.json, flare-update.json, and uplink.pid.
+    app.record_audit("test", json!({"event": "perm_check"}))
+        .await;
+    let (st, _) = post_json(
+        &r,
+        "/api/quiet-hours",
+        &admin,
+        r#"{"enabled":false,"days":["mon"],"start_time":"02:00","end_time":"06:00"}"#,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, _) = post_json(
+        &r,
+        "/api/flare-update/config",
+        &admin,
+        r#"{"enabled":true,"core_dir":"~/data/projects/hyperflare-inference","core_repo_url":"https://github.com/NVIDIA/hyperflare-inference.git","core_branch":"main","build_selene":true,"install_agent":true,"update_recipes":true,"recipes_nodes":"all","recipes_dir":"~/data/projects/hyperflare-recipes","recipes_repo_url":"https://github.com/local-inference-lab/hyperflare-recipes.git","recipes_branch":"main","build_timeout_seconds":1800}"#,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    // Exercise the real `control.rs` persistence writer (`last-operation.json`) via `/api/cluster/purge`.
+    let (st, _) = post_json(&r, "/api/cluster/purge", &admin, "{}").await;
+    assert_eq!(st, StatusCode::ACCEPTED);
+    crate::write_pid_file(&state_dir).unwrap();
+
+    // Verify state_dir is 0700 and every persisted state file has zero group/other bits (0600).
+    let dir_mode = std::fs::metadata(&state_dir).unwrap().permissions().mode() & 0o777;
+    assert_eq!(
+        dir_mode & 0o077,
+        0,
+        "state_dir must be owner-only (0700), got {dir_mode:o}"
+    );
+    for fname in [
+        "audit.jsonl",
+        "quiet-hours.json",
+        "flare-update.json",
+        "last-operation.json",
+        "uplink.pid",
+    ] {
+        let p = state_dir.join(fname);
+        let mode = std::fs::metadata(&p).unwrap().permissions().mode() & 0o777;
+        assert_eq!(
+            mode & 0o077,
+            0,
+            "{fname} must be owner-only (0600), got {mode:o}"
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -695,6 +695,19 @@ fn read_io_counters() -> IoCounters {
     }
 }
 
+pub fn is_local_node_with_host(node: &str, local_short: &str) -> bool {
+    let trimmed = node.trim().trim_end_matches('.');
+    if trimmed.eq_ignore_ascii_case("localhost") || trimmed == "127.0.0.1" || trimmed == "::1" {
+        return true;
+    }
+    let left = trimmed.split('.').next().unwrap_or(trimmed);
+    !left.is_empty() && !local_short.is_empty() && left.eq_ignore_ascii_case(local_short)
+}
+
+pub fn is_local_node(node: &str) -> bool {
+    is_local_node_with_host(node, &hostname_short())
+}
+
 pub fn hostname_short() -> String {
     if let Ok(s) = fs::read_to_string("/proc/sys/kernel/hostname") {
         let trimmed = s.trim();

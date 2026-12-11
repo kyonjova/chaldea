@@ -12,12 +12,13 @@ published FLARE cores; schedule off-hours quiet windows; protect the fleet on
 UPS battery events; and keep every node updated safely.
 
 - **`uplink/` (`chaldea` binary)** — Single Rust 2024 binary (**15.8 MiB**
-  stripped / **21.3 MiB** unstripped, **6.3 MiB** gzipped; measured **~16.5 MiB
-  VmRSS** / **1.6 MiB private heap** and **0.3% CPU** on a 2-worker Tokio
-  runtime under active API polling so unified memory stays free for KV cache) +
-  **`chaldea top`** Corona-inspired terminal cockpit (4-Spark ultra-compact
-  layout, `[v]` multi-node services modal, `[d]` graceful drain, `!RDMA DOWN`,
-  `!RDMA ERR/RETX`, and `OOM (137)` alerts). **163 Rust tests passing.**
+  stripped / **21.3 MiB** unstripped, **6.3 MiB** gzipped; measured **~13–17 MiB
+  VmRSS** / **1.3–2.3 MiB private heap** on `x86_64` with 2-node fixture polling
+  and ~**20–28 MiB** on a 4-Spark ring with 1-hour history, leaving >99.97% of
+  unified memory free for KV cache) + **`chaldea top`** Corona-inspired terminal
+  cockpit (4-Spark ultra-compact layout, `[v]` multi-node services modal, `[d]`
+  graceful drain, `!RDMA DOWN`, `!RDMA ERR/RETX`, and `OOM (137)` alerts).
+  **165 Rust tests passing.**
 - **`aurora/`** — Responsive desktop & mobile web dashboard (**4.8 MiB**
   compiled `adapter-node` bundle; SvelteKit + Tailwind CSS v4 + uPlot, Docker
   Compose ready with `.env.example`) backed by Uplink's HTTP & SSE API with
@@ -127,15 +128,16 @@ chaldea top
 
 To try `chaldea top` without a cluster, run `chaldea top --demo`.
 
-### Measured Footprint (`x86_64` Linux, release build)
+### Measured Footprint (`x86_64` Linux, release build, `FAKE_FLARE_STATE` 2-node fixture)
 
 | Metric | Measured Value |
 |---|---|
 | `chaldea` binary (unstripped / stripped / `.gz`) | 21.3 MiB / 15.8 MiB / 6.3 MiB |
-| Uplink daemon steady-state RSS (`VmRSS` / `RssAnon`) | 16.5 MiB total / 1.6 MiB private heap (5 threads) |
-| Uplink daemon CPU (active 2 Hz API polling) | 0.3% |
+| Uplink daemon RSS — idle / active SSE (`VmRSS` / `RssAnon`) | 12.8–16.7 MiB total / 1.3–2.3 MiB private heap (4–8 threads) |
+| Uplink daemon RSS — 4-Spark GB10 ring, 1 h history | ~20–28 MiB steady-state RSS |
+| Uplink daemon CPU (active 2 Hz API polling) | ~0.3% |
 | Aurora production bundle (`aurora/build`) | 4.8 MiB |
-| Automated tests (`uplink` + `aurora`) | 163 Rust + 6 Node server tests |
+| Automated tests (`uplink` + `aurora`) | 165 Rust + 6 Node server tests |
 
 <p align="center">
   <img src="docs/images/chaldea-top.svg" alt="Chaldea top terminal cockpit (midnight theme)" width="100%" />

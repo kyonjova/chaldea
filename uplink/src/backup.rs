@@ -521,6 +521,16 @@ fn parse_tar_bytes(raw: &[u8]) -> Result<BTreeMap<String, Vec<u8>>, Failure> {
     Ok(files)
 }
 
+fn resolve_gzip_bin() -> PathBuf {
+    for candidate in ["/usr/bin/gzip", "/bin/gzip"] {
+        let p = Path::new(candidate);
+        if p.is_file() {
+            return p.to_path_buf();
+        }
+    }
+    PathBuf::from("gzip")
+}
+
 fn gzip_compress_to_0600_file(tar_bytes: &[u8], dest: &Path, force: bool) -> Result<u64, Failure> {
     ensure_not_symlink(dest)?;
     if dest.exists() {
@@ -570,7 +580,7 @@ fn gzip_compress_to_0600_file(tar_bytes: &[u8], dest: &Path, force: bool) -> Res
     let (tmp_path, tmp_file) =
         tmp_pair.ok_or_else(|| format!("could not allocate temp file for {}", dest.display()))?;
 
-    let mut child = match Command::new("gzip")
+    let mut child = match Command::new(resolve_gzip_bin())
         .arg("-c")
         .stdin(Stdio::piped())
         .stdout(Stdio::from(tmp_file))
@@ -628,7 +638,7 @@ fn gzip_decompress_bounded(archive: &Path) -> Result<Vec<u8>, Failure> {
         return Err(format!("backup archive {} is not a regular file", archive.display()).into());
     }
     let file = fs::File::open(archive)?;
-    let mut child = Command::new("gzip")
+    let mut child = Command::new(resolve_gzip_bin())
         .arg("-dc")
         .stdin(Stdio::from(file))
         .stdout(Stdio::piped())

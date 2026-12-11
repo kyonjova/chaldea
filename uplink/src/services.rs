@@ -530,13 +530,7 @@ pub fn effective_node(cfg: &ServiceConfig) -> String {
 }
 
 pub fn is_local_node(node: &str) -> bool {
-    let trimmed = node.trim();
-    if trimmed.eq_ignore_ascii_case("localhost") || trimmed == "127.0.0.1" || trimmed == "::1" {
-        return true;
-    }
-    let local = crate::sys::hostname_short();
-    let short = trimmed.split('.').next().unwrap_or(trimmed);
-    short.eq_ignore_ascii_case(&local)
+    crate::sys::is_local_node(node)
 }
 
 fn default_status(cfg: &ServiceConfig, source: &str) -> ServiceStatus {

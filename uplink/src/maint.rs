@@ -570,12 +570,7 @@ fn is_valid_maint_node(s: &str) -> bool {
 }
 
 fn is_local_node(node: &str, local_short: &str) -> bool {
-    let trimmed = node.trim();
-    if trimmed.eq_ignore_ascii_case("localhost") || trimmed == "127.0.0.1" || trimmed == "::1" {
-        return true;
-    }
-    let left = trimmed.split('.').next().unwrap_or(trimmed);
-    !left.is_empty() && left.eq_ignore_ascii_case(local_short)
+    crate::sys::is_local_node_with_host(node, local_short)
 }
 
 /// Partition cluster nodes into `(peers_descending, optional_controller)` so updates follow

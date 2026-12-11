@@ -17,6 +17,7 @@
 //!   after `restore_settle_seconds` of continuous `OL` (`on_restore = "resume_last"`).
 
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -542,10 +543,20 @@ fn now_millis() -> u64 {
         .map_or(0, |d| d.as_millis() as u64)
 }
 
+struct ResetAtomicOnDrop(Arc<AtomicBool>);
+
+impl Drop for ResetAtomicOnDrop {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
 /// Shared runtime state for `GET /api/ups` and background NUT supervision.
 pub struct UpsManager {
     config: UpsConfig,
     state: Mutex<UpsRuntimeState>,
+    unload_in_flight: Arc<AtomicBool>,
+    shutdown_in_flight: Arc<AtomicBool>,
 }
 
 impl UpsManager {
@@ -561,7 +572,23 @@ impl UpsManager {
                 connection_state: initial_conn.to_owned(),
                 ..UpsRuntimeState::default()
             }),
+            unload_in_flight: Arc::new(AtomicBool::new(false)),
+            shutdown_in_flight: Arc::new(AtomicBool::new(false)),
         }
+    }
+
+    fn try_begin_unload(&self) -> Option<ResetAtomicOnDrop> {
+        self.unload_in_flight
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .ok()
+            .map(|_| ResetAtomicOnDrop(self.unload_in_flight.clone()))
+    }
+
+    fn try_begin_shutdown(&self) -> Option<ResetAtomicOnDrop> {
+        self.shutdown_in_flight
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .ok()
+            .map(|_| ResetAtomicOnDrop(self.shutdown_in_flight.clone()))
     }
 
     pub fn snapshot(&self) -> Value {
@@ -686,7 +713,12 @@ impl UpsManager {
     }
 }
 
-/// Long-lived supervised background task polling NUT and executing battery protection actions.
+/// Long-lived supervised background task polling NUT and dispatching battery protection actions.
+///
+/// The poll loop NEVER awaits slow unload, resume, or outbound notification work inline: every
+/// action is dispatched onto an independent task so NUT polling continues uninterrupted and
+/// emergency `LB` / `FSD` / `low_battery_pct` / timer shutdowns are evaluated on every tick
+/// regardless of whether a best-effort unload is still draining (R-1).
 pub async fn supervise(app: Arc<App>) {
     if !app.config.ups.enabled {
         // Sleep cleanly so `spawn_supervised` does not spin when `[ups]` is disabled.
@@ -703,9 +735,196 @@ pub async fn supervise(app: Arc<App>) {
         .await;
         let actions = app.ups.apply_poll(outcome, Instant::now(), now_millis());
         for action in actions {
-            execute_ups_action(&app, action).await;
+            dispatch_ups_action(&app, action);
         }
         tokio::time::sleep(interval).await;
+    }
+}
+
+/// Non-blocking dispatcher used by [`supervise`] so slow unload/notification/resume tasks never
+/// starve NUT polling or delay emergency shutdown evaluation.
+pub(crate) fn dispatch_ups_action(app: &Arc<App>, action: UpsAction) {
+    match action {
+        UpsAction::UnloadAndNotify {
+            announce,
+            battery_charge,
+            runtime_secs,
+            load_pct,
+        } => {
+            if announce {
+                let app_ann = app.clone();
+                tokio::spawn(async move {
+                    announce_on_battery(&app_ann, battery_charge, runtime_secs, load_pct).await;
+                });
+            }
+            if app.config.ups.unload_on_battery
+                && let Some(guard) = app.ups.try_begin_unload()
+            {
+                let app_unload = app.clone();
+                tokio::spawn(async move {
+                    let _guard = guard;
+                    run_ups_unload(&app_unload).await;
+                });
+            }
+        }
+        UpsAction::ShutdownAndNotify {
+            announce,
+            reason,
+            battery_charge,
+            runtime_secs,
+        } => {
+            if let Some(guard) = app.ups.try_begin_shutdown() {
+                let app_sd = app.clone();
+                tokio::spawn(async move {
+                    let _guard = guard;
+                    run_ups_shutdown(&app_sd, announce, reason, battery_charge, runtime_secs).await;
+                });
+            }
+        }
+        other => {
+            let app_bg = app.clone();
+            tokio::spawn(async move {
+                execute_ups_action(&app_bg, other).await;
+            });
+        }
+    }
+}
+
+async fn announce_on_battery(
+    app: &Arc<App>,
+    battery_charge: Option<u8>,
+    runtime_secs: Option<u64>,
+    load_pct: Option<u8>,
+) {
+    let mut detail = format!(
+        "UPS {} is ON BATTERY (charge={}%, load={}%, runtime={}s).",
+        app.config.ups.ups_name,
+        battery_charge.map_or_else(|| "?".into(), |v| v.to_string()),
+        load_pct.map_or_else(|| "?".into(), |v| v.to_string()),
+        runtime_secs.map_or_else(|| "?".into(), |v| v.to_string()),
+    );
+    if app.config.ups.unload_on_battery {
+        detail.push_str(" Unloading running models & services to extend battery runtime.");
+    }
+    if app.config.ups.shutdown_after_seconds > 0 {
+        detail.push_str(&format!(
+            " Auto-shutdown armed in {}s if outage persists.",
+            app.config.ups.shutdown_after_seconds
+        ));
+    }
+    tracing::warn!(%detail, "UPS transitioned to on-battery");
+    app.record_audit(
+        "ups",
+        json!({
+            "event": "ups_on_battery",
+            "ups": app.config.ups.ups_name,
+            "battery_charge": battery_charge,
+            "runtime_secs": runtime_secs,
+            "load_pct": load_pct,
+            "unload_on_battery": app.config.ups.unload_on_battery,
+        }),
+    )
+    .await;
+    if app.config.notify.on_ups {
+        let _ = notify::send(
+            &app.config.notify,
+            "Chaldea: Sparks on UPS battery",
+            "high",
+            "battery,warning",
+            &detail,
+        )
+        .await;
+    }
+}
+
+async fn run_ups_unload(app: &Arc<App>) {
+    // Best-effort cancel competing jobs (including any long-running control op) so
+    // battery draw drops immediately and emergency unload is never blocked (C1 / H-1).
+    let _ = app.control.cancel("ups-monitor");
+    let _ = app.catalog.cancel_download("ups-monitor");
+    let _ = app.bench.cancel("ups-monitor");
+    let _ = app.flare_update.cancel("ups-monitor");
+    let res = quiet_hours::unload_for_ups(app).await;
+    app.ups
+        .record_unloaded(res.stopped_groups.clone(), res.stopped_services.clone());
+    if res.had_errors {
+        app.ups.schedule_unload_retry(
+            Instant::now() + SHUTDOWN_RETRY_COOLDOWN,
+            format!(
+                "on battery: unload incomplete (stopped {} group(s), {} service(s)); retrying in {}s",
+                res.stopped_total_groups,
+                res.stopped_services.len(),
+                SHUTDOWN_RETRY_COOLDOWN.as_secs()
+            ),
+        );
+    } else if !res.had_active_workloads {
+        app.ups
+            .set_last_event("on battery: cluster already idle (no active workloads)".to_owned());
+    } else {
+        app.ups.set_last_event(format!(
+            "on battery: unloaded {} group(s), {} service(s)",
+            res.stopped_total_groups,
+            res.stopped_services.len()
+        ));
+    }
+}
+
+async fn run_ups_shutdown(
+    app: &Arc<App>,
+    announce: bool,
+    reason: String,
+    battery_charge: Option<u8>,
+    runtime_secs: Option<u64>,
+) {
+    if announce {
+        let msg = format!(
+            "Shutting down Spark fleet (peers first, controller last): {reason} (charge={}%, runtime={}s).",
+            battery_charge.map_or_else(|| "?".into(), |v| v.to_string()),
+            runtime_secs.map_or_else(|| "?".into(), |v| v.to_string()),
+        );
+        tracing::error!(%msg, "UPS auto-shutdown triggered");
+        app.record_audit(
+            "ups",
+            json!({
+                "event": "ups_auto_shutdown",
+                "ups": app.config.ups.ups_name,
+                "reason": reason,
+                "battery_charge": battery_charge,
+                "runtime_secs": runtime_secs,
+            }),
+        )
+        .await;
+        if app.config.notify.on_ups {
+            // Fire notification concurrently so an unreachable WAN/ntfy host during a blackout
+            // never delays emergency fleet shutdown dispatch.
+            let notify_cfg = app.config.notify.clone();
+            tokio::spawn(async move {
+                let _ = notify::send(
+                    &notify_cfg,
+                    "Chaldea: Shutting down Sparks (UPS battery)",
+                    "urgent",
+                    "electric_plug,rotating_light",
+                    &msg,
+                )
+                .await;
+            });
+        }
+    }
+    // Best-effort cancel all competing jobs (including long control ops) right before
+    // emergency shutdown, then dispatch via the internal UPS emergency path (C1 / H-1 / H-2).
+    let _ = app.control.cancel("ups-monitor");
+    let _ = app.catalog.cancel_download("ups-monitor");
+    let _ = app.bench.cancel("ups-monitor");
+    let _ = app.flare_update.cancel("ups-monitor");
+    if let Err(err) = maint::request_ups_emergency_shutdown(app).await {
+        tracing::error!(error = ?err, "UPS auto-shutdown dispatch failed; will retry");
+        app.ups.schedule_shutdown_retry(
+            Instant::now() + SHUTDOWN_RETRY_COOLDOWN,
+            format!(
+                "auto-shutdown dispatch failed (retrying in {}s): {err:?}",
+                SHUTDOWN_RETRY_COOLDOWN.as_secs()
+            ),
+        );
     }
 }
 
@@ -718,79 +937,10 @@ pub(crate) async fn execute_ups_action(app: &Arc<App>, action: UpsAction) {
             load_pct,
         } => {
             if announce {
-                let mut detail = format!(
-                    "UPS {} is ON BATTERY (charge={}%, load={}%, runtime={}s).",
-                    app.config.ups.ups_name,
-                    battery_charge.map_or_else(|| "?".into(), |v| v.to_string()),
-                    load_pct.map_or_else(|| "?".into(), |v| v.to_string()),
-                    runtime_secs.map_or_else(|| "?".into(), |v| v.to_string()),
-                );
-                if app.config.ups.unload_on_battery {
-                    detail.push_str(
-                        " Unloading running models & services to extend battery runtime.",
-                    );
-                }
-                if app.config.ups.shutdown_after_seconds > 0 {
-                    detail.push_str(&format!(
-                        " Auto-shutdown armed in {}s if outage persists.",
-                        app.config.ups.shutdown_after_seconds
-                    ));
-                }
-                tracing::warn!(%detail, "UPS transitioned to on-battery");
-                app.record_audit(
-                    "ups",
-                    json!({
-                        "event": "ups_on_battery",
-                        "ups": app.config.ups.ups_name,
-                        "battery_charge": battery_charge,
-                        "runtime_secs": runtime_secs,
-                        "load_pct": load_pct,
-                        "unload_on_battery": app.config.ups.unload_on_battery,
-                    }),
-                )
-                .await;
-                if app.config.notify.on_ups {
-                    let _ = notify::send(
-                        &app.config.notify,
-                        "Chaldea: Sparks on UPS battery",
-                        "high",
-                        "battery,warning",
-                        &detail,
-                    )
-                    .await;
-                }
+                announce_on_battery(app, battery_charge, runtime_secs, load_pct).await;
             }
             if app.config.ups.unload_on_battery {
-                // Best-effort cancel competing jobs (including any long-running control op) so
-                // battery draw drops immediately and emergency unload is never blocked (C1 / H-1).
-                let _ = app.control.cancel("ups-monitor");
-                let _ = app.catalog.cancel_download("ups-monitor");
-                let _ = app.bench.cancel("ups-monitor");
-                let _ = app.flare_update.cancel("ups-monitor");
-                let res = quiet_hours::unload_for_ups(app).await;
-                app.ups
-                    .record_unloaded(res.stopped_groups.clone(), res.stopped_services.clone());
-                if res.had_errors {
-                    app.ups.schedule_unload_retry(
-                        Instant::now() + SHUTDOWN_RETRY_COOLDOWN,
-                        format!(
-                            "on battery: unload incomplete (stopped {} group(s), {} service(s)); retrying in {}s",
-                            res.stopped_total_groups,
-                            res.stopped_services.len(),
-                            SHUTDOWN_RETRY_COOLDOWN.as_secs()
-                        ),
-                    );
-                } else if !res.had_active_workloads {
-                    app.ups.set_last_event(
-                        "on battery: cluster already idle (no active workloads)".to_owned(),
-                    );
-                } else {
-                    app.ups.set_last_event(format!(
-                        "on battery: unloaded {} group(s), {} service(s)",
-                        res.stopped_total_groups,
-                        res.stopped_services.len()
-                    ));
-                }
+                run_ups_unload(app).await;
             }
         }
         UpsAction::ShutdownAndNotify {
@@ -799,51 +949,7 @@ pub(crate) async fn execute_ups_action(app: &Arc<App>, action: UpsAction) {
             battery_charge,
             runtime_secs,
         } => {
-            if announce {
-                let msg = format!(
-                    "Shutting down Spark fleet (peers first, controller last): {reason} (charge={}%, runtime={}s).",
-                    battery_charge.map_or_else(|| "?".into(), |v| v.to_string()),
-                    runtime_secs.map_or_else(|| "?".into(), |v| v.to_string()),
-                );
-                tracing::error!(%msg, "UPS auto-shutdown triggered");
-                app.record_audit(
-                    "ups",
-                    json!({
-                        "event": "ups_auto_shutdown",
-                        "ups": app.config.ups.ups_name,
-                        "reason": reason,
-                        "battery_charge": battery_charge,
-                        "runtime_secs": runtime_secs,
-                    }),
-                )
-                .await;
-                if app.config.notify.on_ups {
-                    let _ = notify::send(
-                        &app.config.notify,
-                        "Chaldea: Shutting down Sparks (UPS battery)",
-                        "urgent",
-                        "electric_plug,rotating_light",
-                        &msg,
-                    )
-                    .await;
-                }
-            }
-            // Best-effort cancel all competing jobs (including long control ops) right before
-            // emergency shutdown, then dispatch via the internal UPS emergency path (C1 / H-1 / H-2).
-            let _ = app.control.cancel("ups-monitor");
-            let _ = app.catalog.cancel_download("ups-monitor");
-            let _ = app.bench.cancel("ups-monitor");
-            let _ = app.flare_update.cancel("ups-monitor");
-            if let Err(err) = maint::request_ups_emergency_shutdown(app).await {
-                tracing::error!(error = ?err, "UPS auto-shutdown dispatch failed; will retry");
-                app.ups.schedule_shutdown_retry(
-                    Instant::now() + SHUTDOWN_RETRY_COOLDOWN,
-                    format!(
-                        "auto-shutdown dispatch failed (retrying in {}s): {err:?}",
-                        SHUTDOWN_RETRY_COOLDOWN.as_secs()
-                    ),
-                );
-            }
+            run_ups_shutdown(app, announce, reason, battery_charge, runtime_secs).await;
         }
         UpsAction::NotifyRestored {
             will_resume,

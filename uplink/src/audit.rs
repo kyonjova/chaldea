@@ -109,17 +109,30 @@ impl AuditBus {
         let retention_days = retention.audit_retention_days;
         let written: std::io::Result<()> = async {
             let _guard = self.write_lock.lock().await;
-            tokio::fs::create_dir_all(state_directory).await?;
+            crate::config::ensure_private_dir_0700(state_directory)?;
             let rotate_path = path.clone();
             let _ = tokio::task::spawn_blocking(move || {
                 rotate_generations_sync(&rotate_path, max_bytes, keep_files, retention_days);
             })
             .await;
+            #[cfg(unix)]
+            let mut file = {
+                let mut opts = tokio::fs::OpenOptions::new();
+                opts.create(true).append(true).mode(0o600);
+                opts.open(&path).await?
+            };
+            #[cfg(not(unix))]
             let mut file = tokio::fs::OpenOptions::new()
                 .create(true)
                 .append(true)
                 .open(&path)
                 .await?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ =
+                    tokio::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).await;
+            }
             file.write_all(format!("{entry}\n").as_bytes()).await?;
             file.flush().await
         }

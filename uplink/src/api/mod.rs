@@ -1036,6 +1036,10 @@ pub(super) struct SwitchRequest {
     drain_timeout_seconds: Option<u64>,
 }
 
+pub(super) fn default_true() -> bool {
+    true
+}
+
 /// An absent body is the defaults; a present one must be the expected JSON object.
 pub(super) fn body<T: Default + serde::de::DeserializeOwned>(bytes: &[u8]) -> Result<T, ApiError> {
     if bytes.iter().all(u8::is_ascii_whitespace) {

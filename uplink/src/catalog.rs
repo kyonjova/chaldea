@@ -1426,25 +1426,10 @@ fn scan_dir_preview(root: &Path) -> DirPreviewStats {
     stats
 }
 
+/// Bounded directory byte total using the exact same non-symlink, depth/entry-capped walker as
+/// [`scan_dir_preview`] so dry-run previews and confirmed delete/inventory totals agree (C-6).
 fn dir_size_bytes(path: &Path) -> u64 {
-    let mut total = 0u64;
-    let mut stack = vec![path.to_path_buf()];
-    while let Some(dir) = stack.pop() {
-        let Ok(entries) = fs::read_dir(&dir) else {
-            continue;
-        };
-        for entry in entries.flatten() {
-            let Ok(meta) = entry.metadata() else {
-                continue;
-            };
-            if meta.is_file() {
-                total = total.saturating_add(meta.len());
-            } else if meta.is_dir() && !meta.file_type().is_symlink() {
-                stack.push(entry.path());
-            }
-        }
-    }
-    total
+    scan_dir_preview(path).bytes
 }
 
 fn file_sha256_hex(path: &Path) -> Option<String> {

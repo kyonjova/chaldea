@@ -26,7 +26,7 @@ chaldea uplink --detach
 
 | Command | What it does |
 |---|---|
-| `chaldea init [--yes] [--tls] [--install-systemd] [--install-purge] [--install-spark-update] [--install-comfy] [--comfy-nodes all\|N1,N2] [--models-dir DIR] [--cores-dir DIR] [--notify-url URL]` | Interactive (or `--yes`) first-run setup wizard — and when `uplink.toml` already exists, automatically offers a **non-destructive upgrade** that preserves existing settings/secrets and adds newly introduced optional sections (use `--force` to regenerate from scratch) |
+| `chaldea init [--yes] [--tls] [--install-systemd] [--install-purge] [--install-spark-update] [--install-comfy] [--comfy-nodes all\|N1,N2] [--models-dir DIR] [--cores-dir DIR] [--notify-url URL]` | Interactive (or `--yes`) first-run setup wizard — when `uplink.toml` already exists, automatically offers an in-place upgrade that preserves all settings, secrets, unknown sections, and mode `0600` while adding newly introduced optional sections (writes `uplink.toml.bak` first with original comments/formatting before re-rendering normalized TOML; use `--force` to regenerate from scratch) |
 | `chaldea config [show \| path \| set KEY VALUE]` | Interactive TUI menu (or scriptable `show`/`set`/`path`) for editing `uplink.toml` later — including `[notify]` (`ntfy` URL, Bearer token, alert trigger checkboxes, and live test-alert sender), storage paths, topology, SSH, and `astrolabe` |
 | `chaldea doctor [--json] [--fix]` | Checks config, API key/TLS permissions, `flare`, `orbit.toml`, peer SSH reachability, ConnectX-7 RDMA links, models storage, tools, services, and helper script parity (`--fix` / `--sync-helpers` updates `chaldea-drop-caches`, `chaldea-spark-update`, `comfy`, and sudoers locally + across peers) |
 | `chaldea update [--repo DIR] [--force] [--no-restart] [--allow-dirty]` | Auto-detects the `chaldea` git checkout, runs `git pull --ff-only`, builds the release binary, atomically installs it, restarts `chaldea-uplink.service` if active, prints `chaldea --version` + `uplink status`, and reminds you to run `chaldea init` / `chaldea doctor` |
@@ -53,10 +53,11 @@ Uplink refuses to serve until a key exists. The default listen address is
 self-signed cert with `chaldea tls init --san 192.0.2.11 --san spark-0`) or
 front loopback with Caddy / Tailscale — see [examples/deploy](examples/deploy/README.md).
 
-**Memory footprint:** `chaldea uplink` runs on a lean 2-worker Tokio pool and
-uses ~**20–28 MiB steady-state RSS** on a 4-node DGX Spark ring with a full hour
-of metrics history, avoiding any meaningful impact on Spark unified memory / KV
-cache.
+**Memory footprint:** `chaldea uplink` runs on a lean 2-worker Tokio pool
+(~13–17 MiB `VmRSS` on a 2-node fixture; ~20–28 MiB steady-state RSS on a
+4-node DGX Spark ring with a full hour of metrics history — see
+[Measured Footprint](../README.md#measured-footprint-x86_64-linux-release-build-fake_flare_state-2-node-fixture)),
+avoiding any meaningful impact on Spark unified memory / KV cache.
 
 ## Configuration
 

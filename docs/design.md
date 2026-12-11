@@ -200,9 +200,10 @@ roughly SIZE minus 96 GiB being smaller than free memory minus 102 GiB.
   `key.pem`) encrypts traffic end-to-end without needing a separate reverse
   proxy on the Sparks; Caddy and Tailscale proxy examples are also provided
   under `uplink/examples/deploy/`.
-- **Memory footprint:** Uplink uses a 2-worker Tokio pool and runs at
-  ~**20–28 MiB steady-state RSS** on a 4-node DGX Spark ring with a full hour
-  of metrics history, keeping negligible pressure on unified memory and KV cache.
+- **Memory footprint:** Uplink uses a 2-worker Tokio pool (~13–17 MiB `VmRSS`
+  on a 2-node fixture; ~**20–28 MiB steady-state RSS** on a 4-node DGX Spark
+  ring with a full hour of metrics history — see [README.md](../README.md)),
+  keeping negligible pressure on unified memory and KV cache.
 - Node public keys, fingerprints and file contents are not served by the API.
 
 ## Later

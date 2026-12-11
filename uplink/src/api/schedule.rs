@@ -35,7 +35,7 @@ pub(super) async fn update_quiet_hours(
         days: Vec<quiet_hours::Weekday>,
         start_time: String,
         end_time: String,
-        #[serde(default = "default_true")]
+        #[serde(default = "super::default_true")]
         stop_services: bool,
         #[serde(default)]
         purge_caches: bool,
@@ -49,9 +49,6 @@ pub(super) async fn update_quiet_hours(
         resume_groups: Vec<String>,
         #[serde(default)]
         resume_services: bool,
-    }
-    fn default_true() -> bool {
-        true
     }
     fn default_drain_timeout() -> u64 {
         120
