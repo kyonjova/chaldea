@@ -112,6 +112,22 @@ chmod 600 ~/.config/chaldea/keys.toml ~/.config/chaldea/tls/key.pem
   systemctl --user restart chaldea-uplink
   # Copy the new ~/.config/chaldea/tls/ca.pem to remote clients / Aurora host
   ```
+- **Offline backup & validated restore (mode `0600` `.tar.gz`):**
+  ```sh
+  # Back up ~/.config/chaldea/ (uplink.toml, keys.toml, top.key, tls/*.pem)
+  # plus persisted config-like state JSONs (services, quiet-hours, flare-update):
+  chaldea backup -o ~/chaldea-backup.tar.gz
+
+  # Include audit.jsonl* logs and saved Astrolabe benchmark reports:
+  chaldea backup -o ~/chaldea-full.tar.gz --include-history
+
+  # Verify manifest, SHA-256 digests, and conflicts without modifying disk:
+  chaldea restore ~/chaldea-backup.tar.gz --dry-run
+
+  # Restore on a fresh or existing controller (--force snapshots overwritten files to .bak-*):
+  chaldea restore ~/chaldea-backup.tar.gz --force
+  chaldea doctor
+  ```
 
 ---
 

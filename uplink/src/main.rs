@@ -6,6 +6,7 @@
 
 mod api;
 mod audit;
+mod backup;
 mod bench;
 mod catalog;
 mod comfy;
@@ -114,6 +115,36 @@ enum Command {
     },
     /// Pull latest git changes, rebuild release binary, reinstall, restart Uplink service, and print version.
     Update(UpdateArgs),
+    /// Create a mode-0600 .tar.gz backup of Chaldea config and persisted state.
+    Backup(BackupArgs),
+    /// Validate and restore a Chaldea backup archive (with automatic .bak snapshot on overwrite).
+    Restore(RestoreArgs),
+}
+
+#[derive(Args)]
+struct BackupArgs {
+    /// Output archive path [default: ./chaldea-backup-YYYYMMDD-HHMMSS.tar.gz].
+    #[arg(short = 'o', long, value_name = "PATH")]
+    output: Option<PathBuf>,
+    /// Also include audit.jsonl* logs and saved Astrolabe benchmark reports from state_dir.
+    #[arg(long)]
+    include_history: bool,
+    /// Overwrite the output file if it already exists.
+    #[arg(long)]
+    force: bool,
+}
+
+#[derive(Args)]
+struct RestoreArgs {
+    /// Path to a .tar.gz archive created by `chaldea backup`.
+    #[arg(value_name = "ARCHIVE")]
+    archive: PathBuf,
+    /// Overwrite existing config/state files (creating a .bak snapshot first) and allow restoring while Uplink is running.
+    #[arg(long)]
+    force: bool,
+    /// Verify archive integrity, manifest, and SHA-256 checksums without writing to disk.
+    #[arg(long)]
+    dry_run: bool,
 }
 
 #[derive(Args)]
@@ -1454,6 +1485,90 @@ fn run(cli: Cli) -> Result<ExitCode, Failure> {
             run_self_update(&directory, args)?;
             Ok(ExitCode::SUCCESS)
         }
+        Command::Backup(args) => {
+            let report = backup::run_backup(
+                &directory,
+                &state_dir,
+                backup::BackupOptions {
+                    output: args.output,
+                    include_history: args.include_history,
+                    force: args.force,
+                },
+            )?;
+            for w in &report.warnings {
+                eprintln!("warning: {w}");
+            }
+            println!(
+                "Backup written (mode 0600): {}",
+                report.output_path.display()
+            );
+            println!(
+                "  files: {} ({} bytes raw, {} bytes compressed, history={})",
+                report.file_count,
+                report.total_bytes,
+                report.compressed_bytes,
+                report.include_history
+            );
+            Ok(ExitCode::SUCCESS)
+        }
+        Command::Restore(args) => {
+            let pid = running_pid(&state_dir);
+            let report = backup::run_restore(
+                &directory,
+                &state_dir,
+                pid,
+                backup::RestoreOptions {
+                    archive: args.archive,
+                    force: args.force,
+                    dry_run: args.dry_run,
+                },
+            )?;
+            if report.dry_run {
+                println!(
+                    "Dry-run verified: {} v{} (created_at={}, host={}, {} files)",
+                    report.manifest.format,
+                    report.manifest.version,
+                    report.manifest.created_at,
+                    report.manifest.hostname,
+                    report.restored_files.len()
+                );
+                for f in &report.restored_files {
+                    println!("  + {f}");
+                }
+                if !report.existing_conflicts.is_empty() {
+                    println!(
+                        "  would overwrite {} existing file(s) (pass --force to apply; .bak snapshot created automatically):",
+                        report.existing_conflicts.len()
+                    );
+                    for f in &report.existing_conflicts {
+                        println!("    ! {f}");
+                    }
+                }
+                if let Some(p) = report.uplink_running_pid {
+                    println!(
+                        "  note: chaldea uplink is currently running (pid {p}); stop it first or pass --force"
+                    );
+                }
+            } else {
+                println!(
+                    "Restored {} file(s) from {} backup (created_at={}, host={})",
+                    report.restored_files.len(),
+                    report.manifest.format,
+                    report.manifest.created_at,
+                    report.manifest.hostname
+                );
+                if let Some(bak) = &report.backup_dir {
+                    println!("  previous files backed up to: {}", bak.display());
+                }
+                if let Some(p) = report.uplink_running_pid {
+                    println!(
+                        "  note: chaldea uplink is running (pid {p}); restart it so restored config/keys take effect"
+                    );
+                }
+                println!("  next: run `chaldea doctor` to verify cluster readiness.");
+            }
+            Ok(ExitCode::SUCCESS)
+        }
         Command::Top(top) => {
             tui::run(
                 &directory,
@@ -1796,6 +1911,34 @@ mod tests {
                     no_expiry: false,
                 }
             } if name == "monitor" && expires_in.as_deref() == Some("30d")
+        ));
+
+        let cli = Cli::try_parse_from([
+            "chaldea",
+            "backup",
+            "-o",
+            "/tmp/b.tar.gz",
+            "--include-history",
+            "--force",
+        ])
+        .unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::Backup(BackupArgs {
+                output: Some(ref p),
+                include_history: true,
+                force: true,
+            }) if p == Path::new("/tmp/b.tar.gz")
+        ));
+        let cli =
+            Cli::try_parse_from(["chaldea", "restore", "/tmp/b.tar.gz", "--dry-run"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::Restore(RestoreArgs {
+                ref archive,
+                force: false,
+                dry_run: true,
+            }) if archive == Path::new("/tmp/b.tar.gz")
         ));
         let cli =
             Cli::try_parse_from(["chaldea", "key", "reset", "aurora", "--no-expiry"]).unwrap();
