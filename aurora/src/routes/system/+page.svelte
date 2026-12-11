@@ -120,11 +120,12 @@
 	let auditEs: EventSource | null = null;
 
 	// Fleet HyperFlare Update state
+	const UPSTREAM_FLARE_REPO_URL = 'https://github.com/NVIDIA/hyperflare-inference.git';
 	let flareUpdateHelperInstalled = $state(true);
 	let flareUpdateDraft = $state<FlareUpdateSettings>({
 		enabled: false,
 		core_dir: '~/data/projects/hyperflare-inference',
-		core_repo_url: 'https://github.com/NVIDIA/hyperflare-inference.git',
+		core_repo_url: UPSTREAM_FLARE_REPO_URL,
 		core_branch: 'main',
 		build_selene: true,
 		install_agent: true,
@@ -141,10 +142,33 @@
 	let flareUpdateSaving = $state(false);
 	let flareUpdateBusy = $state(false);
 	let flareUpdateVerifying = $state(false);
+	let flareRepoUrlOverride = $state('');
 	let flareBranchOverride = $state('');
 	let flareCleanDirty = $state(false);
 	let flareForce = $state(false);
 	let flareActiveNodeTab = $state('');
+
+	let hasFlareOneRunOverride = $derived(
+		flareRepoUrlOverride.trim().length > 0 || flareBranchOverride.trim().length > 0
+	);
+
+	function applyUpstreamMainOneRun() {
+		flareRepoUrlOverride = UPSTREAM_FLARE_REPO_URL;
+		flareBranchOverride = 'main';
+	}
+
+	function clearFlareOneRunOverrides() {
+		flareRepoUrlOverride = '';
+		flareBranchOverride = '';
+	}
+
+	function applyUpstreamMainDefault() {
+		flareUpdateDraft = {
+			...flareUpdateDraft,
+			core_repo_url: UPSTREAM_FLARE_REPO_URL,
+			core_branch: 'main'
+		};
+	}
 
 	let flareUpdateActive = $derived(
 		Boolean(
@@ -626,10 +650,17 @@
 	async function runFleetFlareVerify() {
 		flareUpdateVerifying = true;
 		try {
+			const payload: Record<string, unknown> = { check_remote: true };
+			if (flareRepoUrlOverride.trim()) {
+				payload.core_repo_url = flareRepoUrlOverride.trim();
+			}
+			if (flareBranchOverride.trim()) {
+				payload.core_branch = flareBranchOverride.trim();
+			}
 			const res = await fetch('/api/flare-update/verify', {
 				method: 'POST',
 				headers: { 'Content-Type': 'application/json' },
-				body: JSON.stringify({})
+				body: JSON.stringify(payload)
 			});
 			const data = (await res.json().catch(() => ({}))) as {
 				parity?: FlareParityReport;
@@ -640,10 +671,13 @@
 				return;
 			}
 			if (data.parity) flareParity = data.parity;
+			const remoteUpdate = data.parity?.remote?.core_update_available === true;
 			cluster.pushToast(
-				data.parity?.parity_ok ? 'ok' : 'err',
+				data.parity?.parity_ok ? (remoteUpdate ? 'warn' : 'ok') : 'err',
 				data.parity?.parity_ok
-					? 'Fleet parity verified — all Sparks match'
+					? remoteUpdate
+						? `Fleet in parity — newer commit (${data.parity?.remote?.remote_core_sha}) available on ${data.parity?.remote?.core_branch}`
+						: 'Fleet parity verified — all Sparks match & up to date'
 					: `Parity mismatch: ${data.parity?.mismatches[0] ?? 'check table'}`
 			);
 		} finally {
@@ -658,6 +692,9 @@
 				clean_dirty: flareCleanDirty,
 				force: flareForce
 			};
+			if (flareRepoUrlOverride.trim()) {
+				payload.core_repo_url = flareRepoUrlOverride.trim();
+			}
 			if (flareBranchOverride.trim()) {
 				payload.core_branch = flareBranchOverride.trim();
 			}
@@ -1264,17 +1301,46 @@
 			</div>
 
 			<!-- Quick per-run options bar -->
-			<div class="flex flex-wrap items-center gap-3 text-xs" style="color: var(--c-muted)">
+			<div class="flex flex-wrap items-center gap-2.5 text-xs" style="color: var(--c-muted)">
 				<label class="flex items-center gap-1.5">
-					<span>One-run branch override:</span>
+					<span>One-run repo:</span>
+					<input
+						type="text"
+						placeholder={flareUpdateDraft.core_repo_url.replace(/^https:\/\/github\.com\//, '')}
+						bind:value={flareRepoUrlOverride}
+						class="w-60 rounded-lg border px-2 py-1 font-mono text-xs"
+						style="background: var(--c-bg); border-color: var(--c-border); color: var(--c-text)"
+					/>
+				</label>
+				<label class="flex items-center gap-1.5">
+					<span>Branch:</span>
 					<input
 						type="text"
 						placeholder={flareUpdateDraft.core_branch}
 						bind:value={flareBranchOverride}
-						class="w-36 rounded-lg border px-2 py-1 font-mono text-xs"
+						class="w-28 rounded-lg border px-2 py-1 font-mono text-xs"
 						style="background: var(--c-bg); border-color: var(--c-border); color: var(--c-text)"
 					/>
 				</label>
+				<button
+					type="button"
+					class="rounded-lg border px-2.5 py-1 font-mono text-[11px] font-medium transition hover:bg-white/5"
+					style="border-color: var(--c-cyan); color: var(--c-cyan)"
+					title="Fill one-run override with upstream NVIDIA/hyperflare-inference @ main"
+					onclick={applyUpstreamMainOneRun}
+				>
+					Preset: Upstream NVIDIA (main)
+				</button>
+				{#if hasFlareOneRunOverride}
+					<button
+						type="button"
+						class="rounded-lg border px-2 py-1 text-[11px] transition hover:bg-white/5"
+						style="border-color: var(--c-border); color: var(--c-subtext)"
+						onclick={clearFlareOneRunOverrides}
+					>
+						Clear override
+					</button>
+				{/if}
 				<label class="flex cursor-pointer items-center gap-1.5 select-none">
 					<input type="checkbox" bind:checked={flareCleanDirty} class="accent-[var(--c-amber)]" />
 					<span>Clean dirty trees</span>
@@ -1291,6 +1357,17 @@
 					class="space-y-3 rounded-xl border p-3.5 text-xs"
 					style="background: var(--c-bg); border-color: color-mix(in srgb, var(--c-border) 50%, transparent)"
 				>
+					<div class="flex flex-wrap items-center justify-between gap-2">
+						<span class="font-semibold" style="color: var(--c-subtext)">Default Fork &amp; Branch Configuration</span>
+						<button
+							type="button"
+							class="rounded-lg border px-2.5 py-1 font-mono text-[11px] font-medium transition hover:bg-white/5"
+							style="border-color: var(--c-cyan); color: var(--c-cyan)"
+							onclick={applyUpstreamMainDefault}
+						>
+							Switch default to Upstream NVIDIA (main)
+						</button>
+					</div>
 					<div class="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
 						<label class="space-y-1">
 							<span style="color: var(--c-muted)">Core Repo URL (NVIDIA or Fork)</span>
@@ -1415,6 +1492,59 @@
 
 			<!-- Fleet Parity Summary Table -->
 			{#if flareParity}
+				{#if flareParity.remote}
+					{@const rem = flareParity.remote}
+					<div
+						class="flex flex-wrap items-center gap-x-4 gap-y-1.5 rounded-xl border px-3 py-2 font-mono text-[11px]"
+						style="background: var(--c-bg); border-color: color-mix(in srgb, var(--c-border) 45%, transparent); color: var(--c-subtext)"
+					>
+						<div class="flex items-center gap-1.5">
+							<span style="color: var(--c-muted)">Target ({rem.core_repo_url.replace(/^https:\/\/github\.com\//, '')}@{rem.core_branch}):</span>
+							{#if rem.remote_core_sha}
+								<strong style="color: var(--c-text)">{rem.remote_core_sha}</strong>
+								{#if rem.core_update_available === false}
+									<span
+										class="rounded-full px-2 py-0.5 text-[10px] font-semibold uppercase"
+										style="background: color-mix(in srgb, var(--c-ok) 16%, var(--c-bg)); color: var(--c-ok)"
+									>
+										Up to date
+									</span>
+								{:else if rem.core_update_available === true}
+									<span
+										class="rounded-full px-2 py-0.5 text-[10px] font-semibold uppercase"
+										style="background: color-mix(in srgb, var(--c-amber) 18%, var(--c-bg)); color: var(--c-amber)"
+									>
+										Update available
+									</span>
+								{/if}
+							{:else if rem.core_remote_error}
+								<span style="color: var(--c-amber)" title={rem.core_remote_error}>remote unreachable</span>
+							{/if}
+						</div>
+						{#if rem.upstream_main_sha && !(rem.core_repo_url === rem.upstream_core_url && rem.core_branch === rem.upstream_core_branch)}
+							<div class="flex items-center gap-1.5">
+								<span style="color: var(--c-muted)">Upstream NVIDIA@main:</span>
+								<strong style="color: var(--c-text)">{rem.upstream_main_sha}</strong>
+								{#if rem.upstream_differs}
+									<span style="color: var(--c-cyan)">(differs from fleet)</span>
+								{:else}
+									<span style="color: var(--c-ok)">(matches fleet)</span>
+								{/if}
+							</div>
+						{/if}
+						{#if rem.remote_recipes_sha}
+							<div class="flex items-center gap-1.5">
+								<span style="color: var(--c-muted)">Recipes@{rem.recipes_branch}:</span>
+								<strong style="color: var(--c-text)">{rem.remote_recipes_sha}</strong>
+								{#if rem.recipes_update_available === false}
+									<span style="color: var(--c-ok)">up to date</span>
+								{:else if rem.recipes_update_available === true}
+									<span style="color: var(--c-amber)">update available</span>
+								{/if}
+							</div>
+						{/if}
+					</div>
+				{/if}
 				<div class="overflow-x-auto rounded-xl border" style="border-color: color-mix(in srgb, var(--c-border) 45%, transparent)">
 					<table class="w-full text-left font-mono text-[11px]">
 						<thead style="background: var(--c-surface-alt); color: var(--c-muted)">
@@ -1432,7 +1562,13 @@
 								{@const p = flareParity.nodes[nodeName]}
 								<tr style="background: var(--c-bg); color: var(--c-text)">
 									<td class="px-3 py-1.5 font-semibold">{nodeName}</td>
-									<td class="px-3 py-1.5">{p?.core_sha ?? '—'} {#if p?.core_branch}<span style="color: var(--c-muted)">({p.core_branch})</span>{/if}</td>
+									<td class="px-3 py-1.5">
+										{p?.core_sha ?? '—'}
+										{#if p?.core_branch}<span style="color: var(--c-muted)">({p.core_branch})</span>{/if}
+										{#if p?.built_core_sha && p?.core_sha && p.built_core_sha !== p.core_sha}
+											<span class="ml-1 rounded px-1.5 py-0.5 text-[10px]" style="background: color-mix(in srgb, var(--c-amber) 18%, var(--c-bg)); color: var(--c-amber)">built {p.built_core_sha} ≠ checkout</span>
+										{/if}
+									</td>
 									<td class="px-3 py-1.5">{p?.recipes_sha ?? '—'}</td>
 									<td class="px-3 py-1.5">{p?.flare_version ?? '—'}</td>
 									<td class="px-3 py-1.5" style="color: {p?.selene_status === 'installed' ? 'var(--c-ok)' : p?.selene_status === 'skipped' ? 'var(--c-muted)' : 'var(--c-crimson)'}">

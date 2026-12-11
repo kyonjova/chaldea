@@ -221,6 +221,17 @@ case "$phase" in
     mkdir -p "$HOME/.local/bin"
     echo "[flare-update] === Installing ~/.local/bin/flare ==="
     ln -sfn "$FLARE_BIN" "$HOME/.local/bin/flare"
+    if [ -d "$CORE_ABS/.git" ]; then
+      BUILT_SHA="$(git -C "$CORE_ABS" rev-parse --short HEAD 2>/dev/null || true)"
+      if [[ "$BUILT_SHA" =~ ^[0-9a-fA-F]{7,40}$ ]]; then
+        TMP_SHA="$(mktemp "$HOME/.local/bin/.chaldea-flare-built-sha.XXXXXX")"
+        if printf '%s\n' "$BUILT_SHA" > "$TMP_SHA"; then
+          mv -f "$TMP_SHA" "$HOME/.local/bin/.chaldea-flare-built-sha"
+        else
+          rm -f "$TMP_SHA"
+        fi
+      fi
+    fi
 
     if [ "$BUILD_SELENE" = "1" ]; then
       if [ -x "$SELENE_BIN" ]; then
@@ -247,6 +258,14 @@ case "$phase" in
     if [ -d "$CORE_ABS/.git" ]; then
       core_sha="$(git -C "$CORE_ABS" rev-parse --short HEAD 2>/dev/null || echo "-")"
       core_branch="$(git -C "$CORE_ABS" rev-parse --abbrev-ref HEAD 2>/dev/null || echo "-")"
+    fi
+
+    built_core_sha="-"
+    if [ -f "$HOME/.local/bin/.chaldea-flare-built-sha" ]; then
+      raw_built="$(head -n 1 "$HOME/.local/bin/.chaldea-flare-built-sha" 2>/dev/null | tr -d '[:space:]')"
+      if [[ "$raw_built" =~ ^[0-9a-fA-F]{7,40}$ ]]; then
+        built_core_sha="$raw_built"
+      fi
     fi
 
     recipes_sha="skipped"
@@ -289,6 +308,7 @@ case "$phase" in
     fi
 
     echo "CHALDEA_VERIFY_CORE_SHA=$core_sha"
+    echo "CHALDEA_VERIFY_BUILT_CORE_SHA=$built_core_sha"
     echo "CHALDEA_VERIFY_CORE_BRANCH=$core_branch"
     echo "CHALDEA_VERIFY_RECIPES_SHA=$recipes_sha"
     echo "CHALDEA_VERIFY_FLARE_VERSION=$flare_ver"

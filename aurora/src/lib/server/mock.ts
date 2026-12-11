@@ -2632,11 +2632,17 @@ class MockCluster {
 		}
 
 		if (subpath === 'flare-update/verify' && method === 'POST') {
+			const body = (await safeJson(event.request)) as {
+				check_remote?: boolean;
+				core_repo_url?: string;
+				core_branch?: string;
+			};
 			const order = ['spark-3', 'spark-2', 'spark-1', 'spark-0'];
 			const nodes: Record<string, FlareNodeParity> = {};
 			for (const n of order) {
 				nodes[n] = {
 					core_sha: 'a8f4c21',
+					built_core_sha: 'a8f4c21',
 					core_branch: this.flareUpdateConfig.core_branch,
 					recipes_sha:
 						this.flareUpdateConfig.update_recipes &&
@@ -2648,12 +2654,41 @@ class MockCluster {
 					agent_state: 'active'
 				};
 			}
+			const checkRemote = body.check_remote !== false;
+			const targetUrl = (body.core_repo_url || this.flareUpdateConfig.core_repo_url).trim();
+			const targetBranch = (body.core_branch || this.flareUpdateConfig.core_branch).trim();
+			const upstreamUrl = 'https://github.com/NVIDIA/hyperflare-inference.git';
+			const isUpstream = targetUrl === upstreamUrl && targetBranch === 'main';
+			const remoteCoreSha = isUpstream ? 'e91b304' : 'a8f4c21';
 			this.lastFlareParity = {
 				checked_at: Date.now(),
 				parity_ok: true,
 				mismatches: [],
 				order,
-				nodes
+				nodes,
+				remote: checkRemote
+					? {
+							core_repo_url: targetUrl,
+							core_branch: targetBranch,
+							remote_core_sha: remoteCoreSha,
+							core_update_available: remoteCoreSha !== 'a8f4c21',
+							core_remote_error: null,
+							upstream_core_url: upstreamUrl,
+							upstream_core_branch: 'main',
+							upstream_main_sha: 'e91b304',
+							upstream_differs: true,
+							upstream_error: null,
+							recipes_repo_url: this.flareUpdateConfig.update_recipes
+								? this.flareUpdateConfig.recipes_repo_url
+								: null,
+							recipes_branch: this.flareUpdateConfig.update_recipes
+								? this.flareUpdateConfig.recipes_branch
+								: null,
+							remote_recipes_sha: this.flareUpdateConfig.update_recipes ? '4b2e91d' : null,
+							recipes_update_available: this.flareUpdateConfig.update_recipes ? false : null,
+							recipes_remote_error: null
+						}
+					: null
 			};
 			return jsonRes({ parity: this.lastFlareParity });
 		}

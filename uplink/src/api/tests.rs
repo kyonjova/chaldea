@@ -4292,11 +4292,27 @@ async fn fleet_flare_update_routes_enforce_scopes_atomic_rollback_and_parity() {
     );
     assert_eq!(final_ok["nodes"][&local]["parity"]["agent_state"], "active");
 
-    // 5. Standalone parity verify succeeds at control scope.
+    // 5. Standalone parity verify succeeds at control scope and validates repo/branch overrides.
     let (st, ver) = post_json(&router, "/api/flare-update/verify", &ctrl_secret, "{}").await;
     assert_eq!(st, StatusCode::OK, "{ver}");
     assert_eq!(ver["parity"]["parity_ok"], true);
     assert_eq!(ver["parity"]["nodes"][&local]["core_sha"], "abc1234");
+    let (st, bad_ver) = post_json(
+        &router,
+        "/api/flare-update/verify",
+        &ctrl_secret,
+        r#"{"core_repo_url":"file:///etc/passwd"}"#,
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{bad_ver}");
+    let (st, bad_br) = post_json(
+        &router,
+        "/api/flare-update/verify",
+        &ctrl_secret,
+        r#"{"core_branch":"main;rm -rf /"}"#,
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{bad_br}");
 
     let _ = std::fs::remove_dir_all(&dir);
 }

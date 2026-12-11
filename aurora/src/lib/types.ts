@@ -1039,6 +1039,7 @@ export interface FlareUpdateSettings {
 
 export interface FlareNodeParity {
 	core_sha?: string | null;
+	built_core_sha?: string | null;
 	core_branch?: string | null;
 	recipes_sha?: string | null;
 	flare_version?: string | null;
@@ -1098,12 +1099,31 @@ export interface FlareUpdateJob {
 	nodes: Record<string, NodeFlareState>;
 }
 
+export interface FlareRemoteRevisionStatus {
+	core_repo_url: string;
+	core_branch: string;
+	remote_core_sha?: string | null;
+	core_update_available?: boolean | null;
+	core_remote_error?: string | null;
+	upstream_core_url: string;
+	upstream_core_branch: string;
+	upstream_main_sha?: string | null;
+	upstream_differs?: boolean | null;
+	upstream_error?: string | null;
+	recipes_repo_url?: string | null;
+	recipes_branch?: string | null;
+	remote_recipes_sha?: string | null;
+	recipes_update_available?: boolean | null;
+	recipes_remote_error?: string | null;
+}
+
 export interface FlareParityReport {
 	checked_at: number;
 	parity_ok: boolean;
 	mismatches: string[];
 	order: string[];
 	nodes: Record<string, FlareNodeParity>;
+	remote?: FlareRemoteRevisionStatus | null;
 }
 
 export interface FlareUpdateSnapshot {
