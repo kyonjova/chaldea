@@ -4273,8 +4273,10 @@ const FP_METADATA_FILES: &[&str] = &[
 
 /// Fast content-addressed fingerprint and on-disk completeness check for a local model/core dir.
 ///
-/// Never reads multi-GB weight payloads: hashes small metadata files (capped at 2 MiB each) plus
-/// the sorted manifest of weight shard names and byte sizes (`<10ms` even on 400 GB checkpoints).
+/// Never reads multi-GB weight payloads: hashes the whitelisted metadata files
+/// (`FP_METADATA_FILES`, capped at 2 MiB each) plus the sorted manifest of weight shard names and
+/// byte sizes (`<10ms` even on 400 GB checkpoints). Equality indicates identical whitelisted
+/// metadata and shard sizes (not arbitrary auxiliary files like READMEs).
 #[derive(Clone, Debug, Default, Serialize, PartialEq, Eq)]
 pub struct CoreFingerprint {
     /// Full 64-hex SHA-256 over metadata file contents + sorted weight shard `(rel_path, bytes)`.
@@ -4456,12 +4458,20 @@ pub fn compute_dir_fingerprint(dir: &Path) -> CoreFingerprint {
             };
 
             if meta.is_dir() {
-                if depth >= FP_MAX_DEPTH || name == ".git" {
+                if name == ".git" {
                     continue;
                 }
                 if name == ".cache" || in_cache {
+                    if depth >= FP_MAX_DEPTH {
+                        fp.scan_truncated = true;
+                        continue;
+                    }
                     stack.push((path, rel, depth + 1, true));
                 } else if !name.starts_with('.') {
+                    if depth >= FP_MAX_DEPTH {
+                        fp.scan_truncated = true;
+                        continue;
+                    }
                     stack.push((path, rel, depth + 1, false));
                 }
                 continue;
@@ -4556,7 +4566,12 @@ pub fn compute_dir_fingerprint(dir: &Path) -> CoreFingerprint {
                         }
                         let missing: Vec<&String> = referenced
                             .iter()
-                            .filter(|fname| top_level_sizes.get(*fname).copied().unwrap_or(0) == 0)
+                            .filter(|fname| {
+                                top_level_sizes.get(*fname).copied().unwrap_or(0) == 0
+                                    && !weight_shards
+                                        .iter()
+                                        .any(|(_, base, sz)| base == *fname && *sz > 0)
+                            })
                             .collect();
                         if !missing.is_empty() {
                             let sample: Vec<&str> =
@@ -5901,6 +5916,16 @@ flare run JMNI-Labs/Qwen3.8-Flash-Next-CSF-QAD-FLARE@gb10-tp2 \
         let fp_sym = compute_dir_fingerprint(&dir_symlink);
         assert_eq!(fp_sym.weight_files, 0);
         assert!(fp_sym.incomplete);
+
+        // 6. Depth cap sets scan_truncated=true and suppresses fingerprint instead of falsely
+        //    claiming complete with 0 weights (L-1).
+        let dir_deep = root.join("deep-nested");
+        let deep_leaf = dir_deep.join("l1/l2/l3/l4/l5");
+        fs::create_dir_all(&deep_leaf).unwrap();
+        fs::write(deep_leaf.join("deep.safetensors"), vec![1u8; 64]).unwrap();
+        let fp_deep = compute_dir_fingerprint(&dir_deep);
+        assert!(fp_deep.scan_truncated);
+        assert!(fp_deep.fingerprint.is_none());
 
         let _ = fs::remove_dir_all(&root);
     }

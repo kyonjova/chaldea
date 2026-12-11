@@ -956,6 +956,14 @@
 										<span class="cockpit-pill px-1.5 py-0.5 font-mono text-[10px]" style="color: var(--c-muted)">
 											fp:{item.fingerprint.slice(0, 10)}
 										</span>
+									{:else if item.scan_truncated}
+										<span
+											class="cockpit-pill px-1.5 py-0.5 font-mono text-[10px]"
+											style="color: var(--c-muted)"
+											title="Directory exceeded scan depth or entry cap; fingerprint omitted"
+										>
+											scan truncated
+										</span>
 									{/if}
 									{#if item.incomplete}
 										<span
