@@ -1296,6 +1296,15 @@ const UPS_OP_WAIT_TIMEOUT: Duration = Duration::from_secs(45);
 /// Uses a short 10s drain with `force: true` so battery draw drops rapidly even if a request
 /// was mid-flight. Distinguishes idle-cluster success from probe/stop failures (C1 / R3 L-2).
 pub(crate) async fn unload_for_ups(app: &Arc<App>) -> UpsUnloadResult {
+    if app.ups.is_shutdown_active() {
+        return UpsUnloadResult {
+            stopped_groups: Vec::new(),
+            stopped_total_groups: 0,
+            stopped_services: Vec::new(),
+            had_active_workloads: false,
+            had_errors: false,
+        };
+    }
     let Ok(_guard) = tokio::time::timeout(
         Duration::from_secs(5),
         app.quiet_hours.run_lock.clone().lock_owned(),
@@ -1308,7 +1317,7 @@ pub(crate) async fn unload_for_ups(app: &Arc<App>) -> UpsUnloadResult {
             stopped_total_groups: 0,
             stopped_services: Vec::new(),
             had_active_workloads: false,
-            had_errors: true,
+            had_errors: !app.ups.is_shutdown_active(),
         };
     };
     app.quiet_hours.running_now.store(true, Ordering::Relaxed);
@@ -1324,11 +1333,11 @@ pub(crate) async fn unload_for_ups(app: &Arc<App>) -> UpsUnloadResult {
                     stopped_total_groups: 0,
                     stopped_services: Vec::new(),
                     had_active_workloads: false,
-                    had_errors: true,
+                    had_errors: !app.ups.is_shutdown_active(),
                 };
             }
         };
-    if !any_active {
+    if !any_active || app.ups.is_shutdown_active() {
         return UpsUnloadResult {
             stopped_groups: Vec::new(),
             stopped_total_groups: 0,
@@ -1341,13 +1350,19 @@ pub(crate) async fn unload_for_ups(app: &Arc<App>) -> UpsUnloadResult {
     // If an in-flight control operation was just cancelled for the UPS outage, give it up to 5 s
     // to unwind before invoking `stop_for_ups` so the unload does not collide with it (H-1).
     let wait_deadline = Instant::now() + Duration::from_secs(5);
-    while app.control.running().is_some() && Instant::now() < wait_deadline {
+    while app.control.running().is_some()
+        && !app.ups.is_shutdown_active()
+        && Instant::now() < wait_deadline
+    {
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
 
     let mut had_errors = false;
     let mut stopped_services = Vec::new();
     for svc_id in &running_services {
+        if app.ups.is_shutdown_active() {
+            break;
+        }
         let res = if svc_id == "comfy" && app.config.comfy.is_some() {
             control::comfy_stop_for_ups(app).await
         } else {
@@ -1359,16 +1374,28 @@ pub(crate) async fn unload_for_ups(app: &Arc<App>) -> UpsUnloadResult {
                     && done.state == OperationState::Succeeded
                 {
                     stopped_services.push(svc_id.clone());
-                } else {
+                } else if !app.ups.is_shutdown_active() {
                     had_errors = true;
                 }
             }
             Err(control::Refusal::State(_) | control::Refusal::NotConfigured(_)) => {}
             Err(err) => {
-                tracing::warn!(service = %svc_id, error = ?err, "UPS service stop failed");
-                had_errors = true;
+                if !app.ups.is_shutdown_active() {
+                    tracing::warn!(service = %svc_id, error = ?err, "UPS service stop failed");
+                    had_errors = true;
+                }
             }
         }
+    }
+
+    if app.ups.is_shutdown_active() {
+        return UpsUnloadResult {
+            stopped_groups: Vec::new(),
+            stopped_total_groups: 0,
+            stopped_services,
+            had_active_workloads: true,
+            had_errors: false,
+        };
     }
 
     let saved_set: BTreeSet<&str> = running_saved_groups.iter().map(String::as_str).collect();
@@ -1401,6 +1428,9 @@ pub(crate) async fn unload_for_ups(app: &Arc<App>) -> UpsUnloadResult {
     let mut stopped_saved = Vec::new();
     let mut stopped_total_groups: usize = 0;
     for g in to_stop {
+        if app.ups.is_shutdown_active() {
+            break;
+        }
         match control::stop_for_ups(app, &g, opts).await {
             Ok(op) => {
                 if let Some(done) = wait_for_operation(app, op.id, UPS_OP_WAIT_TIMEOUT).await
@@ -1410,14 +1440,18 @@ pub(crate) async fn unload_for_ups(app: &Arc<App>) -> UpsUnloadResult {
                     if saved_set.contains(g.as_str()) {
                         stopped_saved.push(g);
                     }
-                } else {
+                } else if !app.ups.is_shutdown_active() {
                     had_errors = true;
                 }
             }
-            Err(control::Refusal::State(msg)) if msg.contains("is not running") => {}
+            Err(control::Refusal::State(msg))
+                if msg.contains("is not running")
+                    || msg.starts_with("fleet is busy: maintenance") => {}
             Err(err) => {
-                tracing::warn!(group = %g, error = ?err, "UPS group stop failed");
-                had_errors = true;
+                if !app.ups.is_shutdown_active() {
+                    tracing::warn!(group = %g, error = ?err, "UPS group stop failed");
+                    had_errors = true;
+                }
             }
         }
     }
@@ -1426,7 +1460,7 @@ pub(crate) async fn unload_for_ups(app: &Arc<App>) -> UpsUnloadResult {
         stopped_total_groups,
         stopped_services,
         had_active_workloads: true,
-        had_errors,
+        had_errors: had_errors && !app.ups.is_shutdown_active(),
     }
 }
 

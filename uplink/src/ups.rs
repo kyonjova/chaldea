@@ -375,6 +375,7 @@ pub struct UpsRuntimeState {
     pub on_battery_since: Option<Instant>,
     pub on_battery_since_ms: Option<u64>,
     pub outage_announced: bool,
+    pub unload_in_flight: bool,
     pub unloaded_for_outage: bool,
     pub unload_retry_after: Option<Instant>,
     pub shutdown_announced: bool,
@@ -423,6 +424,7 @@ pub fn process_poll(
                 let elapsed = now.saturating_duration_since(since);
 
                 if !st.unloaded_for_outage
+                    && !st.unload_in_flight
                     && st.unload_retry_after.is_none_or(|until| now >= until)
                     && elapsed >= cfg.debounce()
                 {
@@ -491,7 +493,12 @@ pub fn process_poll(
                 st.shutdown_triggered = false;
                 st.shutdown_retry_after = None;
 
-                if was_on_battery && st.unloaded_for_outage {
+                let had_unload_activity = st.unloaded_for_outage
+                    || st.unload_in_flight
+                    || !st.unloaded_groups.is_empty()
+                    || !st.unloaded_services.is_empty();
+
+                if was_on_battery && had_unload_activity {
                     let will_resume = cfg.on_restore == UpsRestoreMode::ResumeLast;
                     st.last_event = Some(if will_resume {
                         format!(
@@ -512,7 +519,8 @@ pub fn process_poll(
                         st.unloaded_groups.clear();
                         st.unloaded_services.clear();
                     }
-                } else if let Some(restored_at) = st.restored_at
+                } else if !st.unload_in_flight
+                    && let Some(restored_at) = st.restored_at
                     && now.saturating_duration_since(restored_at) >= cfg.restore_settle()
                 {
                     st.restored_at = None;
@@ -551,11 +559,19 @@ impl Drop for ResetAtomicOnDrop {
     }
 }
 
+struct UnloadInFlightGuard(Arc<Mutex<UpsRuntimeState>>);
+
+impl Drop for UnloadInFlightGuard {
+    fn drop(&mut self) {
+        let mut st = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        st.unload_in_flight = false;
+    }
+}
+
 /// Shared runtime state for `GET /api/ups` and background NUT supervision.
 pub struct UpsManager {
     config: UpsConfig,
-    state: Mutex<UpsRuntimeState>,
-    unload_in_flight: Arc<AtomicBool>,
+    state: Arc<Mutex<UpsRuntimeState>>,
     shutdown_in_flight: Arc<AtomicBool>,
 }
 
@@ -568,20 +584,38 @@ impl UpsManager {
         };
         Self {
             config,
-            state: Mutex::new(UpsRuntimeState {
+            state: Arc::new(Mutex::new(UpsRuntimeState {
                 connection_state: initial_conn.to_owned(),
                 ..UpsRuntimeState::default()
-            }),
-            unload_in_flight: Arc::new(AtomicBool::new(false)),
+            })),
             shutdown_in_flight: Arc::new(AtomicBool::new(false)),
         }
     }
 
-    fn try_begin_unload(&self) -> Option<ResetAtomicOnDrop> {
-        self.unload_in_flight
-            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-            .ok()
-            .map(|_| ResetAtomicOnDrop(self.unload_in_flight.clone()))
+    fn is_shutdown_active_locked(&self, st: &UpsRuntimeState) -> bool {
+        self.shutdown_in_flight.load(Ordering::Acquire)
+            || st.shutdown_triggered
+            || st.shutdown_retry_after.is_some()
+    }
+
+    /// True whenever an emergency UPS shutdown is triggered, in flight, or waiting to retry.
+    /// Used to enforce single-owner UPS lease semantics (r-1): best-effort unload never starts
+    /// or preempts `FleetLease` once shutdown owns the outage.
+    pub fn is_shutdown_active(&self) -> bool {
+        if self.shutdown_in_flight.load(Ordering::Acquire) {
+            return true;
+        }
+        let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.shutdown_triggered || st.shutdown_retry_after.is_some()
+    }
+
+    fn try_begin_unload(&self) -> Option<UnloadInFlightGuard> {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if st.unload_in_flight || self.is_shutdown_active_locked(&st) {
+            return None;
+        }
+        st.unload_in_flight = true;
+        Some(UnloadInFlightGuard(self.state.clone()))
     }
 
     fn try_begin_shutdown(&self) -> Option<ResetAtomicOnDrop> {
@@ -650,6 +684,7 @@ impl UpsManager {
             "shutdown_in_seconds": shutdown_in_seconds,
             "shutdown_retry_in_seconds": shutdown_retry_in_seconds,
             "restore_in_seconds": restore_in_seconds,
+            "unload_in_flight": s.unload_in_flight,
             "unloaded_for_outage": s.unloaded_for_outage,
             "shutdown_triggered": s.shutdown_triggered,
             "unloaded_groups": s.unloaded_groups,
@@ -674,22 +709,60 @@ impl UpsManager {
         process_poll(&mut st, &self.config, outcome, now, now_ms)
     }
 
-    pub fn record_unloaded(&self, groups: Vec<String>, services: Vec<String>) {
+    /// Atomically publish the result of an in-flight UPS unload and release `unload_in_flight`.
+    ///
+    /// - If utility mains already returned while the unload was running:
+    ///   - in `resume_last` mode (`restored_at.is_some()`), record what was stopped so the next
+    ///     poll emits `ResumeUnloaded` with the full list (r-3);
+    ///   - in `stay_idle` mode (`restored_at.is_none()`), discard the list so nothing is orphaned.
+    /// - If emergency shutdown took over during the unload, skip retry scheduling (r-1).
+    pub fn finish_unload(&self, res: quiet_hours::UpsUnloadResult, shutdown_aborted: bool) {
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        for g in groups {
-            if !st.unloaded_groups.contains(&g) {
-                st.unloaded_groups.push(g);
+        let stopped_services_count = res.stopped_services.len();
+        let mains_restored = st.on_battery_since.is_none()
+            && st
+                .last_reading
+                .as_ref()
+                .is_some_and(|r| r.on_line && !r.on_battery && !r.forced_shutdown);
+
+        if !mains_restored || st.restored_at.is_some() {
+            for g in res.stopped_groups {
+                if !st.unloaded_groups.contains(&g) {
+                    st.unloaded_groups.push(g);
+                }
+            }
+            for svc in res.stopped_services {
+                if !st.unloaded_services.contains(&svc) {
+                    st.unloaded_services.push(svc);
+                }
             }
         }
-        for svc in services {
-            if !st.unloaded_services.contains(&svc) {
-                st.unloaded_services.push(svc);
+
+        if !mains_restored && !shutdown_aborted && !self.is_shutdown_active_locked(&st) {
+            if res.had_errors {
+                st.unloaded_for_outage = false;
+                st.unload_retry_after = Some(Instant::now() + SHUTDOWN_RETRY_COOLDOWN);
+                st.last_event = Some(format!(
+                    "on battery: unload incomplete (stopped {} group(s), {} service(s)); retrying in {}s",
+                    res.stopped_total_groups,
+                    stopped_services_count,
+                    SHUTDOWN_RETRY_COOLDOWN.as_secs()
+                ));
+            } else if !res.had_active_workloads {
+                st.last_event =
+                    Some("on battery: cluster already idle (no active workloads)".to_owned());
+            } else {
+                st.last_event = Some(format!(
+                    "on battery: unloaded {} group(s), {} service(s)",
+                    res.stopped_total_groups, stopped_services_count
+                ));
             }
         }
+
+        st.unload_in_flight = false;
     }
 
-    /// Clear `unloaded_for_outage` after a partial or failed unload attempt and arm a short retry
-    /// cooldown so a transient failure never permanently suppresses unload for the outage (C1).
+    #[cfg(test)]
     pub fn schedule_unload_retry(&self, retry_after: Instant, event: String) {
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         st.unloaded_for_outage = false;
@@ -735,15 +808,20 @@ pub async fn supervise(app: Arc<App>) {
         .await;
         let actions = app.ups.apply_poll(outcome, Instant::now(), now_millis());
         for action in actions {
-            dispatch_ups_action(&app, action);
+            let _ = dispatch_ups_action(&app, action);
         }
         tokio::time::sleep(interval).await;
     }
 }
 
-/// Non-blocking dispatcher used by [`supervise`] so slow unload/notification/resume tasks never
-/// starve NUT polling or delay emergency shutdown evaluation.
-pub(crate) fn dispatch_ups_action(app: &Arc<App>, action: UpsAction) {
+/// Single non-blocking dispatcher for all [`UpsAction`] variants used by [`supervise`] (and
+/// tests via [`dispatch_and_wait`]). Spawns every slow unload/shutdown/notification/resume task
+/// independently so NUT polling never stalls and emergency shutdowns are never delayed (R-1 / r-6).
+pub(crate) fn dispatch_ups_action(
+    app: &Arc<App>,
+    action: UpsAction,
+) -> Vec<tokio::task::JoinHandle<()>> {
+    let mut handles = Vec::new();
     match action {
         UpsAction::UnloadAndNotify {
             announce,
@@ -753,18 +831,18 @@ pub(crate) fn dispatch_ups_action(app: &Arc<App>, action: UpsAction) {
         } => {
             if announce {
                 let app_ann = app.clone();
-                tokio::spawn(async move {
+                handles.push(tokio::spawn(async move {
                     announce_on_battery(&app_ann, battery_charge, runtime_secs, load_pct).await;
-                });
+                }));
             }
             if app.config.ups.unload_on_battery
                 && let Some(guard) = app.ups.try_begin_unload()
             {
                 let app_unload = app.clone();
-                tokio::spawn(async move {
+                handles.push(tokio::spawn(async move {
                     let _guard = guard;
                     run_ups_unload(&app_unload).await;
-                });
+                }));
             }
         }
         UpsAction::ShutdownAndNotify {
@@ -775,18 +853,35 @@ pub(crate) fn dispatch_ups_action(app: &Arc<App>, action: UpsAction) {
         } => {
             if let Some(guard) = app.ups.try_begin_shutdown() {
                 let app_sd = app.clone();
-                tokio::spawn(async move {
+                handles.push(tokio::spawn(async move {
                     let _guard = guard;
                     run_ups_shutdown(&app_sd, announce, reason, battery_charge, runtime_secs).await;
-                });
+                }));
             }
         }
-        other => {
+        UpsAction::NotifyRestored {
+            will_resume,
+            settle_secs,
+        } => {
             let app_bg = app.clone();
-            tokio::spawn(async move {
-                execute_ups_action(&app_bg, other).await;
-            });
+            handles.push(tokio::spawn(async move {
+                notify_mains_restored(&app_bg, will_resume, settle_secs).await;
+            }));
         }
+        UpsAction::ResumeUnloaded { groups, services } => {
+            let app_bg = app.clone();
+            handles.push(tokio::spawn(async move {
+                run_ups_resume(&app_bg, groups, services).await;
+            }));
+        }
+    }
+    handles
+}
+
+#[cfg(test)]
+pub(crate) async fn dispatch_and_wait(app: &Arc<App>, action: UpsAction) {
+    for h in dispatch_ups_action(app, action) {
+        let _ = h.await;
     }
 }
 
@@ -838,6 +933,9 @@ async fn announce_on_battery(
 }
 
 async fn run_ups_unload(app: &Arc<App>) {
+    if app.ups.is_shutdown_active() {
+        return;
+    }
     // Best-effort cancel competing jobs (including any long-running control op) so
     // battery draw drops immediately and emergency unload is never blocked (C1 / H-1).
     let _ = app.control.cancel("ups-monitor");
@@ -845,28 +943,8 @@ async fn run_ups_unload(app: &Arc<App>) {
     let _ = app.bench.cancel("ups-monitor");
     let _ = app.flare_update.cancel("ups-monitor");
     let res = quiet_hours::unload_for_ups(app).await;
-    app.ups
-        .record_unloaded(res.stopped_groups.clone(), res.stopped_services.clone());
-    if res.had_errors {
-        app.ups.schedule_unload_retry(
-            Instant::now() + SHUTDOWN_RETRY_COOLDOWN,
-            format!(
-                "on battery: unload incomplete (stopped {} group(s), {} service(s)); retrying in {}s",
-                res.stopped_total_groups,
-                res.stopped_services.len(),
-                SHUTDOWN_RETRY_COOLDOWN.as_secs()
-            ),
-        );
-    } else if !res.had_active_workloads {
-        app.ups
-            .set_last_event("on battery: cluster already idle (no active workloads)".to_owned());
-    } else {
-        app.ups.set_last_event(format!(
-            "on battery: unloaded {} group(s), {} service(s)",
-            res.stopped_total_groups,
-            res.stopped_services.len()
-        ));
-    }
+    let shutdown_aborted = app.ups.is_shutdown_active();
+    app.ups.finish_unload(res, shutdown_aborted);
 }
 
 async fn run_ups_shutdown(
@@ -928,90 +1006,63 @@ async fn run_ups_shutdown(
     }
 }
 
-pub(crate) async fn execute_ups_action(app: &Arc<App>, action: UpsAction) {
-    match action {
-        UpsAction::UnloadAndNotify {
-            announce,
-            battery_charge,
-            runtime_secs,
-            load_pct,
-        } => {
-            if announce {
-                announce_on_battery(app, battery_charge, runtime_secs, load_pct).await;
-            }
-            if app.config.ups.unload_on_battery {
-                run_ups_unload(app).await;
-            }
-        }
-        UpsAction::ShutdownAndNotify {
-            announce,
-            reason,
-            battery_charge,
-            runtime_secs,
-        } => {
-            run_ups_shutdown(app, announce, reason, battery_charge, runtime_secs).await;
-        }
-        UpsAction::NotifyRestored {
-            will_resume,
-            settle_secs,
-        } => {
-            let msg = if will_resume {
-                format!(
-                    "Utility mains power restored on UPS {}. Shutdown cancelled; resuming unloaded workloads after {}s of stable power.",
-                    app.config.ups.ups_name, settle_secs
-                )
-            } else {
-                format!(
-                    "Utility mains power restored on UPS {}. Shutdown cancelled; cluster remains idle.",
-                    app.config.ups.ups_name
-                )
-            };
-            tracing::info!(%msg, "UPS mains power restored");
-            app.record_audit(
-                "ups",
-                json!({
-                    "event": "ups_mains_restored",
-                    "ups": app.config.ups.ups_name,
-                    "will_resume": will_resume,
-                }),
-            )
-            .await;
-            if app.config.notify.on_ups {
-                let _ = notify::send(
-                    &app.config.notify,
-                    "Chaldea: UPS mains power restored",
-                    "default",
-                    "zap",
-                    &msg,
-                )
-                .await;
-            }
-        }
-        UpsAction::ResumeUnloaded { groups, services } => {
-            let summary = quiet_hours::resume_for_ups(app, &groups, &services).await;
-            app.ups.set_last_event(summary.clone());
-            app.record_audit(
-                "ups",
-                json!({
-                    "event": "ups_workloads_resumed",
-                    "ups": app.config.ups.ups_name,
-                    "groups": groups,
-                    "services": services,
-                    "summary": summary,
-                }),
-            )
-            .await;
-            if app.config.notify.on_ups {
-                let _ = notify::send(
-                    &app.config.notify,
-                    "Chaldea: Resumed workloads after UPS restore",
-                    "low",
-                    "sunrise",
-                    &summary,
-                )
-                .await;
-            }
-        }
+async fn notify_mains_restored(app: &Arc<App>, will_resume: bool, settle_secs: u64) {
+    let msg = if will_resume {
+        format!(
+            "Utility mains power restored on UPS {}. Shutdown cancelled; resuming unloaded workloads after {}s of stable power.",
+            app.config.ups.ups_name, settle_secs
+        )
+    } else {
+        format!(
+            "Utility mains power restored on UPS {}. Shutdown cancelled; cluster remains idle.",
+            app.config.ups.ups_name
+        )
+    };
+    tracing::info!(%msg, "UPS mains power restored");
+    app.record_audit(
+        "ups",
+        json!({
+            "event": "ups_mains_restored",
+            "ups": app.config.ups.ups_name,
+            "will_resume": will_resume,
+        }),
+    )
+    .await;
+    if app.config.notify.on_ups {
+        let _ = notify::send(
+            &app.config.notify,
+            "Chaldea: UPS mains power restored",
+            "default",
+            "zap",
+            &msg,
+        )
+        .await;
+    }
+}
+
+async fn run_ups_resume(app: &Arc<App>, groups: Vec<String>, services: Vec<String>) {
+    let summary = quiet_hours::resume_for_ups(app, &groups, &services).await;
+    app.ups.set_last_event(summary.clone());
+    app.record_audit(
+        "ups",
+        json!({
+            "event": "ups_workloads_resumed",
+            "ups": app.config.ups.ups_name,
+            "groups": groups,
+            "services": services,
+            "summary": summary,
+        }),
+    )
+    .await;
+    if app.config.notify.on_ups {
+        let _ = notify::send(
+            &app.config.notify,
+            "Chaldea: Resumed workloads after UPS restore",
+            "low",
+            "sunrise",
+            &summary,
+        )
+        .await;
     }
 }
 
@@ -1499,7 +1550,7 @@ mod tests {
         ));
 
         // 1. Healthy idle cluster -> reports "cluster already idle", NOT "unloaded 0 group(s)" or retry.
-        execute_ups_action(
+        dispatch_and_wait(
             &app,
             UpsAction::UnloadAndNotify {
                 announce: false,
@@ -1521,7 +1572,7 @@ mod tests {
         // 2. Failing `ls` probe -> reports incomplete unload + retries instead of false success.
         std::fs::write(&fail_flag, "1").unwrap();
         app.invalidate().await;
-        execute_ups_action(
+        dispatch_and_wait(
             &app,
             UpsAction::UnloadAndNotify {
                 announce: false,
@@ -1546,7 +1597,7 @@ mod tests {
         std::fs::remove_file(&fail_flag).unwrap();
         std::fs::write(&eph_flag, "1").unwrap();
         app.invalidate().await;
-        execute_ups_action(
+        dispatch_and_wait(
             &app,
             UpsAction::UnloadAndNotify {
                 announce: false,
@@ -1565,5 +1616,122 @@ mod tests {
         assert_eq!(snap_eph["unloaded_groups"], serde_json::json!([]));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn restore_waits_for_in_flight_unload_before_emitting_resume_and_discards_in_stay_idle() {
+        // 1. `resume_last`: mains returns while unload is still in flight; settle elapses while
+        //    still in flight -> MUST wait until `finish_unload` records `["g1"]`, then emit
+        //    `ResumeUnloaded { groups: ["g1"] }` without stranding `g1` (r-3).
+        let cfg_resume = UpsConfig {
+            enabled: true,
+            debounce_seconds: 0,
+            shutdown_after_seconds: 300,
+            low_battery_pct: 20,
+            on_restore: UpsRestoreMode::ResumeLast,
+            restore_settle_seconds: 5,
+            ..UpsConfig::default()
+        };
+        let mgr = UpsManager::new(cfg_resume);
+        let t0 = Instant::now();
+
+        let acts_ob = mgr.apply_poll(NutPollOutcome::Ok(reading_with("OB DISCHRG", 90)), t0, 1000);
+        assert!(matches!(
+            acts_ob.as_slice(),
+            [UpsAction::UnloadAndNotify { .. }]
+        ));
+        let guard = mgr
+            .try_begin_unload()
+            .expect("unload guard acquired for in-flight unload");
+
+        // Mains returns at t+4s while unload is still stopping `g1`.
+        let acts_ol1 = mgr.apply_poll(
+            NutPollOutcome::Ok(reading_with("OL CHRG", 88)),
+            t0 + Duration::from_secs(4),
+            5000,
+        );
+        assert!(matches!(
+            acts_ol1.as_slice(),
+            [UpsAction::NotifyRestored {
+                will_resume: true,
+                settle_secs: 5
+            }]
+        ));
+
+        // Past settle (t+15s), unload is STILL in flight -> must NOT consume empty list yet!
+        let acts_wait = mgr.apply_poll(
+            NutPollOutcome::Ok(reading_with("OL CHRG", 90)),
+            t0 + Duration::from_secs(15),
+            16_000,
+        );
+        assert!(
+            acts_wait.is_empty(),
+            "restore must wait while unload is in flight: {acts_wait:?}"
+        );
+
+        // Unload finishes stopping `g1` and releases the guard.
+        mgr.finish_unload(
+            quiet_hours::UpsUnloadResult {
+                stopped_groups: vec!["g1".to_owned()],
+                stopped_total_groups: 1,
+                stopped_services: vec![],
+                had_active_workloads: true,
+                had_errors: false,
+            },
+            false,
+        );
+        drop(guard);
+
+        // Next OL poll sees `!unload_in_flight` and emits `ResumeUnloaded(["g1"])`.
+        let acts_resume = mgr.apply_poll(
+            NutPollOutcome::Ok(reading_with("OL CHRG", 92)),
+            t0 + Duration::from_secs(20),
+            21_000,
+        );
+        assert_eq!(
+            acts_resume,
+            vec![UpsAction::ResumeUnloaded {
+                groups: vec!["g1".to_owned()],
+                services: vec![],
+            }]
+        );
+        let snap = mgr.snapshot();
+        assert_eq!(snap["unloaded_for_outage"], false);
+        assert_eq!(snap["unloaded_groups"], serde_json::json!([]));
+        assert_eq!(snap["unload_in_flight"], false);
+
+        // 2. `stay_idle`: mains returns while unload is in flight -> when unload finishes later,
+        //    stopped groups must NOT be stranded in `unloaded_groups`.
+        let cfg_idle = UpsConfig {
+            enabled: true,
+            debounce_seconds: 0,
+            shutdown_after_seconds: 300,
+            low_battery_pct: 20,
+            on_restore: UpsRestoreMode::StayIdle,
+            restore_settle_seconds: 5,
+            ..UpsConfig::default()
+        };
+        let mgr_idle = UpsManager::new(cfg_idle);
+        let _ = mgr_idle.apply_poll(NutPollOutcome::Ok(reading_with("OB DISCHRG", 90)), t0, 1000);
+        let guard_idle = mgr_idle.try_begin_unload().expect("stay_idle guard");
+        let _ = mgr_idle.apply_poll(
+            NutPollOutcome::Ok(reading_with("OL CHRG", 90)),
+            t0 + Duration::from_secs(4),
+            5000,
+        );
+        mgr_idle.finish_unload(
+            quiet_hours::UpsUnloadResult {
+                stopped_groups: vec!["g1".to_owned()],
+                stopped_total_groups: 1,
+                stopped_services: vec![],
+                had_active_workloads: true,
+                had_errors: false,
+            },
+            false,
+        );
+        drop(guard_idle);
+        let snap_idle = mgr_idle.snapshot();
+        assert_eq!(snap_idle["unloaded_groups"], serde_json::json!([]));
+        assert_eq!(snap_idle["unloaded_for_outage"], false);
     }
 }

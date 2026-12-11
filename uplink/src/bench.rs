@@ -725,7 +725,7 @@ pub enum BenchError {
 
 impl Bench {
     pub fn snapshot(&self) -> (Option<BenchmarkRun>, Vec<BenchmarkSummary>) {
-        let state = self.state.lock().unwrap();
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         (
             state.current.clone(),
             state.history.iter().cloned().collect(),
@@ -741,7 +741,7 @@ impl Bench {
     }
 
     pub fn cancel(&self, key: &str) -> Result<BenchmarkRun, String> {
-        let mut state = self.state.lock().unwrap();
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let BenchState {
             current, cancel, ..
         } = &mut *state;
@@ -780,7 +780,7 @@ impl Bench {
 
     fn log(&self, id: u64, line: String) {
         let appended = {
-            let mut state = self.state.lock().unwrap();
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(run) = state.current.as_mut().filter(|r| r.id == id) {
                 if run.log.len() == LOG_LINES {
                     run.log.remove(0);
@@ -806,7 +806,7 @@ impl Bench {
         discord_card: Option<String>,
     ) -> Option<BenchmarkRun> {
         let finished = {
-            let mut state = self.state.lock().unwrap();
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
             if state.cancel.as_ref().is_some_and(|(cid, _)| *cid == id) {
                 state.cancel = None;
             }
@@ -1972,7 +1972,7 @@ pub async fn start(
                 "a cluster operation is currently running; wait for it to finish".into(),
             ));
         }
-        let mut state = app.bench.state.lock().unwrap();
+        let mut state = app.bench.state.lock().unwrap_or_else(|e| e.into_inner());
         if state
             .current
             .as_ref()

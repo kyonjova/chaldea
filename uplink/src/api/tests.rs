@@ -4102,7 +4102,7 @@ async fn ups_route_and_outage_actions_unload_resume_and_shutdown_cleanly() {
     assert_eq!(status, StatusCode::ACCEPTED);
     assert_eq!(finished(&router, &ctrl_secret).await["state"], "succeeded");
 
-    crate::ups::execute_ups_action(
+    crate::ups::dispatch_and_wait(
         &app,
         crate::ups::UpsAction::UnloadAndNotify {
             announce: true,
@@ -4128,7 +4128,7 @@ async fn ups_route_and_outage_actions_unload_resume_and_shutdown_cleanly() {
     assert_eq!(glm["state"], "stopped");
 
     // 3. Simulate UPS ResumeUnloaded -> restarts `glm53f` cleanly.
-    crate::ups::execute_ups_action(
+    crate::ups::dispatch_and_wait(
         &app,
         crate::ups::UpsAction::ResumeUnloaded {
             groups: vec!["glm53f".to_owned()],
@@ -4146,7 +4146,7 @@ async fn ups_route_and_outage_actions_unload_resume_and_shutdown_cleanly() {
     assert_eq!(glm_resumed["state"], "running");
 
     // 4. Simulate UPS ShutdownAndNotify -> dispatches fleet shutdown helper.
-    crate::ups::execute_ups_action(
+    crate::ups::dispatch_and_wait(
         &app,
         crate::ups::UpsAction::ShutdownAndNotify {
             announce: true,
@@ -6264,8 +6264,11 @@ async fn ups_supervise_dispatches_emergency_shutdown_without_waiting_on_slow_unl
         }
     });
 
-    // Fake flare binary whose `orbit stop` blocks for 15 seconds to simulate a slow/wedged stop.
+    // Fake flare binary whose `orbit stop` blocks for 15 seconds to simulate a slow/wedged stop,
+    // writing `stop.done` only after the sleep finishes so the test asserts the ordering invariant
+    // directly (`shutdown.dispatched` exists while `stop.done` does NOT yet exist — r-7).
     let fake_flare = dir.join("slow-flare");
+    let stop_done_marker = dir.join("stop.done");
     let local_node = crate::sys::hostname_short();
     let flare_script = format!(
         r#"#!/bin/sh
@@ -6275,10 +6278,12 @@ if [ "$1" = "orbit" ] && [ "$2" = "ls" ]; then
 fi
 if [ "$1" = "orbit" ] && [ "$2" = "stop" ]; then
   sleep 15
+  echo done > "{stop_done}"
   exit 0
 fi
 exit 0
-"#
+"#,
+        stop_done = stop_done_marker.display()
     );
     std::fs::write(&fake_flare, flare_script).unwrap();
     let mut perms = std::fs::metadata(&fake_flare).unwrap().permissions();
@@ -6327,10 +6332,10 @@ exit 0
     let started = Instant::now();
     let sup = tokio::spawn(crate::ups::supervise(app.clone()));
 
-    let mut dispatched_in = None;
+    let mut dispatched_while_stop_blocked = None;
     for _ in 0..80 {
         if sd_marker.exists() {
-            dispatched_in = Some(started.elapsed());
+            dispatched_while_stop_blocked = Some((started.elapsed(), !stop_done_marker.exists()));
             break;
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
@@ -6340,11 +6345,15 @@ exit 0
     nut_srv.abort();
     let _ = app.control.cancel("test-cleanup");
 
-    let elapsed = dispatched_in.expect(
+    let (elapsed, stop_still_in_flight) = dispatched_while_stop_blocked.expect(
         "R-1: UPS emergency shutdown must dispatch while a 15s unload stop is still blocked",
     );
     assert!(
-        elapsed < Duration::from_secs(7),
+        stop_still_in_flight,
+        "r-7: shutdown.dispatched must appear before stop.done (elapsed={elapsed:?})"
+    );
+    assert!(
+        elapsed < Duration::from_secs(10),
         "UPS emergency shutdown took {:?} (must NOT wait for 15s unload stop)",
         elapsed
     );
@@ -6431,6 +6440,272 @@ async fn state_directory_and_persisted_state_files_enforce_private_0700_0600_mod
             "{fname} must be owner-only (0600), got {mode:o}"
         );
     }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn ups_unload_never_preempts_or_clears_emergency_shutdown_fleet_lease() {
+    use std::os::unix::fs::PermissionsExt;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    let dir = std::env::temp_dir().join(format!("chaldea-ups-r1-lease-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let state_dir = dir.join("state");
+    let models_dir = dir.join("models");
+    let keep_dir = models_dir.join("keepme");
+    std::fs::create_dir_all(&state_dir).unwrap();
+    std::fs::create_dir_all(&keep_dir).unwrap();
+    std::fs::write(keep_dir.join("weights.bin"), vec![7u8; 4096]).unwrap();
+
+    // Mock NUT reporting `OB DISCHRG` continuously.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let nut_port = listener.local_addr().unwrap().port();
+    let nut_srv = tokio::spawn(async move {
+        loop {
+            let Ok((stream, _)) = listener.accept().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                let (r, mut w) = stream.into_split();
+                let mut lines = BufReader::new(r).lines();
+                while let Ok(Some(line)) = lines.next_line().await {
+                    if line.starts_with("LIST VAR ") {
+                        let resp = concat!(
+                            "BEGIN LIST VAR cyberpower\n",
+                            "VAR cyberpower ups.status \"OB DISCHRG\"\n",
+                            "VAR cyberpower battery.charge \"50\"\n",
+                            "VAR cyberpower battery.runtime \"180\"\n",
+                            "VAR cyberpower ups.load \"40\"\n",
+                            "END LIST VAR cyberpower\n"
+                        );
+                        let _ = w.write_all(resp.as_bytes()).await;
+                    } else if line == "LOGOUT" {
+                        let _ = w.write_all(b"OK Goodbye\n").await;
+                        break;
+                    }
+                }
+            });
+        }
+    });
+
+    // Two groups (`g1` running, `g2` running): `orbit stop` takes 1 s so unload is mid-flight
+    // when emergency shutdown dispatches at t=1s, and cannot preempt or clear the shutdown lease.
+    let fake_flare = dir.join("fake-flare");
+    let local_node = crate::sys::hostname_short();
+    let ls_json = serde_json::json!({
+        "cluster": "sparks",
+        "saved": [
+            {"name": "g1", "core": "/cores/a.safetensors", "state": "running", "model": "m1", "url": "http://127.0.0.1:7777", "nodes": [local_node], "gpus": []},
+            {"name": "g2", "core": "/cores/b.safetensors", "state": "stopped", "model": "m2", "url": "http://127.0.0.1:7778", "nodes": [local_node], "gpus": []}
+        ],
+        "nodes": [{
+            "name": local_node,
+            "reachable": true,
+            "groups": [
+                {"id": "l1", "name": "g1", "rank": 0, "core": "/cores/a.safetensors", "gpus": [], "running": true, "exit": null, "uptime_seconds": 10, "model": "m1"},
+                {"id": "l2", "name": "g2", "rank": 0, "core": "/cores/b.safetensors", "gpus": [], "running": true, "exit": null, "uptime_seconds": 10, "model": "m2"}
+            ]
+        }]
+    });
+    let flare_script = format!(
+        "#!/bin/sh\nif [ \"$1\" = \"orbit\" ] && [ \"$2\" = \"ls\" ]; then\n  cat <<'EOF'\n{ls_json}\nEOF\n  exit 0\nfi\nif [ \"$1\" = \"orbit\" ] && [ \"$2\" = \"stop\" ]; then\n  sleep 1\n  exit 0\nfi\nexit 0\n"
+    );
+    std::fs::write(&fake_flare, flare_script).unwrap();
+    let mut perms = std::fs::metadata(&fake_flare).unwrap().permissions();
+    perms.set_mode(0o755);
+    std::fs::set_permissions(&fake_flare, perms).unwrap();
+
+    // Shutdown command stays alive for 3.5 s so we verify FleetLease stays owned by `maintenance`
+    // long after the 1 s `orbit stop` finishes and even if `stop_for_ups` is called directly.
+    let sd_started = dir.join("shutdown.started");
+    let sd_done = dir.join("shutdown.done");
+    let sd_cmd = dir.join("slow-shutdown");
+    std::fs::write(
+        &sd_cmd,
+        format!(
+            "#!/bin/sh\necho started > \"{}\"\nsleep 3.5\necho done > \"{}\"\nexit 0\n",
+            sd_started.display(),
+            sd_done.display(),
+        ),
+    )
+    .unwrap();
+    let mut sd_perms = std::fs::metadata(&sd_cmd).unwrap().permissions();
+    sd_perms.set_mode(0o755);
+    std::fs::set_permissions(&sd_cmd, sd_perms).unwrap();
+
+    let mut cfg = Config::default();
+    cfg.ups.enabled = true;
+    cfg.ups.host = "127.0.0.1".into();
+    cfg.ups.port = nut_port;
+    cfg.ups.ups_name = "cyberpower".into();
+    cfg.ups.poll_interval_seconds = 1;
+    cfg.ups.debounce_seconds = 0;
+    cfg.ups.unload_on_battery = true;
+    cfg.ups.shutdown_after_seconds = 1;
+    cfg.ups.low_battery_pct = 0;
+    cfg.catalog.models_dir = models_dir.clone();
+    cfg.maintenance.nodes = vec![local_node.clone()];
+    cfg.maintenance.shutdown_cmd = vec![sd_cmd.display().to_string()];
+
+    let mut keys = Keys::open(&state_dir).unwrap();
+    let admin_key = keys
+        .create_with_options("admin", KeyScope::Admin, None)
+        .unwrap();
+    let flare = Flare::cli(fake_flare, Some("sparks".into()), Vec::new());
+    let app = Arc::new(App::new(
+        cfg,
+        flare,
+        Arc::new(Store::new()),
+        keys,
+        None,
+        state_dir.clone(),
+    ));
+    let router = router(app.clone());
+
+    let sup = tokio::spawn(crate::ups::supervise(app.clone()));
+
+    // Wait for emergency shutdown command to start running.
+    for _ in 0..80 {
+        if sd_started.exists() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(sd_started.exists(), "emergency shutdown must start");
+
+    // Even if a retrying unload stop fires right now, it MUST refuse rather than preempting
+    // `maintenance`, and `FleetLease` MUST stay owned by `maintenance` across the 1s stop window.
+    let late_stop = crate::control::stop_for_ups(
+        &app,
+        "g2",
+        crate::control::StopDrain {
+            force: true,
+            drain: false,
+            drain_timeout_seconds: None,
+        },
+    )
+    .await;
+    assert!(
+        late_stop.is_err(),
+        "r-1: stop_for_ups must refuse while UPS emergency shutdown holds maintenance lease"
+    );
+
+    // Wait past the 1 s `orbit stop` completion while shutdown (3.5 s) is still running.
+    for _ in 0..15 {
+        if sd_done.exists() {
+            break;
+        }
+        let (st, lease_body) = get_json(&router, "/api/fleet/lease", Some(&admin_key)).await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(
+            lease_body["lease"]["owner"], "maintenance",
+            "r-1: maintenance lease must remain held throughout shutdown: {lease_body}"
+        );
+        tokio::time::sleep(Duration::from_millis(120)).await;
+    }
+    assert!(
+        !sd_done.exists(),
+        "shutdown should still be running during destructive probe"
+    );
+
+    // Destructive model delete MUST be rejected with 409 Conflict and keep `keepme` intact.
+    let (del_st, del_body) = post_json(
+        &router,
+        "/api/models/delete",
+        &admin_key,
+        r#"{"dir_name":"keepme","confirm":true}"#,
+    )
+    .await;
+    assert_eq!(
+        del_st,
+        StatusCode::CONFLICT,
+        "r-1: models/delete must be refused while emergency shutdown runs: {del_body}"
+    );
+    assert!(
+        keep_dir.exists(),
+        "r-1: model directory must remain untouched during emergency shutdown"
+    );
+
+    sup.abort();
+    nut_srv.abort();
+    let _ = app.control.cancel("test-cleanup");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn models_delete_reports_exact_freed_bytes_past_preview_depth_cap() {
+    let dir = std::env::temp_dir().join(format!("chaldea-r2-exact-bytes-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let models_dir = dir.join("models");
+    let state_dir = dir.join("state");
+    std::fs::create_dir_all(&models_dir).unwrap();
+    std::fs::create_dir_all(&state_dir).unwrap();
+
+    // Create a 12-level nested directory with 10,000 bytes at each level (120,000 bytes total).
+    // Preview caps at depth 8 (< 120,000 + truncated=true), whereas confirm delete must
+    // report the exact 120,000 bytes with truncated=false in both HTTP response and audit.jsonl.
+    let mut cur = models_dir.join("deeponly");
+    for level in 0..12 {
+        std::fs::create_dir_all(&cur).unwrap();
+        std::fs::write(cur.join(format!("f{level}.bin")), vec![1u8; 10_000]).unwrap();
+        cur = cur.join(format!("d{level}"));
+    }
+
+    let mut cfg = Config::default();
+    cfg.catalog.models_dir = models_dir.clone();
+    let mut keys = Keys::open(&state_dir).unwrap();
+    let admin_key = keys
+        .create_with_options("admin", KeyScope::Admin, None)
+        .unwrap();
+    let flare = Flare::cli(
+        PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fake-flare")),
+        Some("sparks".into()),
+        Vec::new(),
+    );
+    let app = Arc::new(App::new(
+        cfg,
+        flare,
+        Arc::new(Store::new()),
+        keys,
+        None,
+        state_dir.clone(),
+    ));
+    let router = router(app.clone());
+
+    let (dry_st, dry_body) = post_json(
+        &router,
+        "/api/models/delete",
+        &admin_key,
+        r#"{"dir_name":"deeponly","dry_run":true}"#,
+    )
+    .await;
+    assert_eq!(dry_st, StatusCode::OK, "{dry_body}");
+    assert_eq!(dry_body["truncated"], true);
+    assert!(
+        dry_body["would_free_bytes"].as_u64().unwrap_or(0) < 120_000,
+        "preview should be depth-capped lower bound: {dry_body}"
+    );
+
+    let (del_st, del_body) = post_json(
+        &router,
+        "/api/models/delete",
+        &admin_key,
+        r#"{"dir_name":"deeponly","confirm":true}"#,
+    )
+    .await;
+    assert_eq!(del_st, StatusCode::OK, "{del_body}");
+    assert_eq!(
+        del_body["freed_bytes"], 120_000,
+        "r-2: confirm delete must report exact freed_bytes: {del_body}"
+    );
+    assert_eq!(del_body["truncated"], false);
+
+    let audit_text = std::fs::read_to_string(state_dir.join("audit.jsonl")).unwrap();
+    assert!(
+        audit_text.contains("\"freed_bytes\":120000"),
+        "r-2: audit.jsonl must record exact freed_bytes: {audit_text}"
+    );
 
     let _ = std::fs::remove_dir_all(&dir);
 }

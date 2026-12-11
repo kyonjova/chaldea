@@ -1361,18 +1361,39 @@ pub fn looks_like_flare_core_repo(repository: &str, revision: &str) -> bool {
 
 const PREVIEW_MAX_DEPTH: usize = 8;
 const PREVIEW_MAX_ENTRIES: usize = 16_384;
+/// Generous safety depth cap for exact destructive-delete accounting: prevents stack/path
+/// pathology on malformed trees (symlinks are already skipped) while covering every realistic
+/// model or core directory tree (r-2).
+const EXACT_MAX_DEPTH: usize = 64;
 const PREVIEW_SAMPLE_LIMIT: usize = 8;
 
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum DirWalkCap {
+    /// Fast bounded walk for UI previews (`dry_run`) and catalog summaries.
+    Preview,
+    /// Unbounded-entry non-symlink walk (safety depth cap 64) for exact `freed_bytes`
+    /// accounting on confirmed deletions and audit records (r-2).
+    Exact,
+}
+
 #[derive(Default)]
-struct DirPreviewStats {
+struct DirWalkStats {
     bytes: u64,
     file_count: usize,
     sample_files: Vec<String>,
     truncated: bool,
 }
 
-fn scan_dir_preview(root: &Path) -> DirPreviewStats {
-    let mut stats = DirPreviewStats::default();
+fn scan_dir_stats(root: &Path, cap: DirWalkCap) -> DirWalkStats {
+    let max_depth = match cap {
+        DirWalkCap::Preview => PREVIEW_MAX_DEPTH,
+        DirWalkCap::Exact => EXACT_MAX_DEPTH,
+    };
+    let max_entries = match cap {
+        DirWalkCap::Preview => Some(PREVIEW_MAX_ENTRIES),
+        DirWalkCap::Exact => None,
+    };
+    let mut stats = DirWalkStats::default();
     let mut visited = 0usize;
     let mut all_samples: Vec<String> = Vec::new();
     let mut stack: Vec<(PathBuf, String, usize)> = vec![(root.to_path_buf(), String::new(), 0)];
@@ -1383,7 +1404,9 @@ fn scan_dir_preview(root: &Path) -> DirPreviewStats {
         };
         for entry in entries.flatten() {
             visited += 1;
-            if visited > PREVIEW_MAX_ENTRIES {
+            if let Some(limit) = max_entries
+                && visited > limit
+            {
                 stats.truncated = true;
                 break;
             }
@@ -1405,31 +1428,27 @@ fn scan_dir_preview(root: &Path) -> DirPreviewStats {
             if meta.is_file() {
                 stats.file_count += 1;
                 stats.bytes = stats.bytes.saturating_add(meta.len());
-                if all_samples.len() < 64 {
+                if cap == DirWalkCap::Preview && all_samples.len() < 64 {
                     all_samples.push(rel);
                 }
             } else if meta.is_dir() {
-                if depth >= PREVIEW_MAX_DEPTH {
+                if depth >= max_depth {
                     stats.truncated = true;
                 } else {
                     stack.push((path, rel, depth + 1));
                 }
             }
         }
-        if stats.truncated {
+        if stats.truncated && max_entries.is_some() {
             break;
         }
     }
-    all_samples.sort();
-    all_samples.truncate(PREVIEW_SAMPLE_LIMIT);
-    stats.sample_files = all_samples;
+    if cap == DirWalkCap::Preview {
+        all_samples.sort();
+        all_samples.truncate(PREVIEW_SAMPLE_LIMIT);
+        stats.sample_files = all_samples;
+    }
     stats
-}
-
-/// Bounded directory byte total using the exact same non-symlink, depth/entry-capped walker as
-/// [`scan_dir_preview`] so dry-run previews and confirmed delete/inventory totals agree (C-6).
-fn dir_size_bytes(path: &Path) -> u64 {
-    scan_dir_preview(path).bytes
 }
 
 fn file_sha256_hex(path: &Path) -> Option<String> {
@@ -1474,7 +1493,7 @@ fn scan_local_dirs(models_dir: &Path) -> Vec<LocalModelDir> {
         let sidecar = read_sidecar(&path);
         out.push(LocalModelDir {
             dir_name: name.to_owned(),
-            bytes: dir_size_bytes(&path),
+            bytes: scan_dir_stats(&path, DirWalkCap::Preview).bytes,
             path,
             repository: sidecar.as_ref().map(|s| s.repository.clone()),
             revision: sidecar.as_ref().map(|s| s.revision.clone()),
@@ -1541,7 +1560,7 @@ fn materialize_catalog(cfg: &CatalogConfig, fetched: &CachedFetch) -> CatalogRes
                             .ok()
                             .is_some_and(|cr| ct.starts_with(&cr))
                 });
-                in_managed_root.then(|| dir_size_bytes(&target_dir))
+                in_managed_root.then(|| scan_dir_stats(&target_dir, DirWalkCap::Preview).bytes)
             } else {
                 None
             };
@@ -1855,7 +1874,7 @@ impl CatalogState {
     }
 
     pub fn download_snapshot(&self) -> (Option<DownloadJob>, Vec<DownloadJob>) {
-        let inner = self.downloads.lock().unwrap();
+        let inner = self.downloads.lock().unwrap_or_else(|e| e.into_inner());
         (inner.current.clone(), inner.history.clone())
     }
 
@@ -1868,7 +1887,7 @@ impl CatalogState {
     }
 
     pub fn cancel_download(&self, key: &str) -> Result<DownloadJob, CatalogError> {
-        let inner = self.downloads.lock().unwrap();
+        let inner = self.downloads.lock().unwrap_or_else(|e| e.into_inner());
         let Some(job) = inner
             .current
             .as_ref()
@@ -1887,7 +1906,7 @@ impl CatalogState {
 
     fn push_download_line(&self, id: u64, line: String) {
         {
-            let mut inner = self.downloads.lock().unwrap();
+            let mut inner = self.downloads.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(job) = inner.current.as_mut().filter(|j| j.id == id) {
                 if job.log.len() >= MAX_DOWNLOAD_LOG_LINES {
                     job.log.remove(0);
@@ -1905,7 +1924,7 @@ impl CatalogState {
         error: Option<String>,
     ) -> Option<DownloadJob> {
         let snap = {
-            let mut inner = self.downloads.lock().unwrap();
+            let mut inner = self.downloads.lock().unwrap_or_else(|e| e.into_inner());
             let job = inner.current.as_mut().filter(|j| j.id == id)?;
             job.state = state;
             job.finished_at = Some(now_millis());
@@ -2038,7 +2057,11 @@ pub async fn start_download(
     };
     let (cancel_tx, cancel_rx) = watch::channel(None);
     let job = {
-        let mut inner = app.catalog.downloads.lock().unwrap();
+        let mut inner = app
+            .catalog
+            .downloads
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         if let Some(cur) = inner
             .current
             .as_ref()
@@ -2185,7 +2208,11 @@ pub async fn start_core_push(
         .map(|w| format!("[chaldea warning] {w}"))
         .collect();
     let job = {
-        let mut inner = app.catalog.downloads.lock().unwrap();
+        let mut inner = app
+            .catalog
+            .downloads
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         if let Some(cur) = inner
             .current
             .as_ref()
@@ -2585,7 +2612,7 @@ pub async fn delete_local_model(
     if req.dry_run {
         let path_for_scan = canon_target.clone();
         let (preview, fp) = tokio::task::spawn_blocking(move || {
-            let preview = scan_dir_preview(&path_for_scan);
+            let preview = scan_dir_stats(&path_for_scan, DirWalkCap::Preview);
             let fp = compute_dir_fingerprint(&path_for_scan);
             (preview, fp)
         })
@@ -2627,9 +2654,11 @@ pub async fn delete_local_model(
     }
 
     let path_for_size = canon_target.clone();
-    let bytes = tokio::task::spawn_blocking(move || dir_size_bytes(&path_for_size))
-        .await
-        .unwrap_or(0);
+    let stats =
+        tokio::task::spawn_blocking(move || scan_dir_stats(&path_for_size, DirWalkCap::Exact))
+            .await
+            .map_err(|e| CatalogError::Internal(format!("directory size scan failed: {e}")))?;
+    let bytes = stats.bytes;
 
     if !req.confirm {
         return Err(CatalogError::BadRequest(format!(
@@ -2653,6 +2682,7 @@ pub async fn delete_local_model(
             "dir_name": req.dir_name,
             "path": canon_target,
             "freed_bytes": bytes,
+            "truncated": stats.truncated,
             "key": key,
         }),
     )
@@ -2663,6 +2693,7 @@ pub async fn delete_local_model(
         "target": target_kind,
         "path": canon_target,
         "freed_bytes": bytes,
+        "truncated": stats.truncated,
     }))
 }
 
@@ -3786,12 +3817,12 @@ async fn relocate_local_core_with_bins(
                 let scan_src = canon_src.clone();
                 let scan_dest_root = dest_root.clone();
                 let (preview, dest_free) = tokio::task::spawn_blocking(move || {
-                    let preview = scan_dir_preview(&scan_src);
+                    let preview = scan_dir_stats(&scan_src, DirWalkCap::Preview);
                     let (_, free) = statvfs_bytes(&scan_dest_root);
                     (preview, free)
                 })
                 .await
-                .unwrap_or_else(|_| (DirPreviewStats::default(), None));
+                .unwrap_or_else(|_| (DirWalkStats::default(), None));
                 let mut warnings = Vec::new();
                 if let Some(holder) = app.fleet_lease.current() {
                     warnings.push(format!(
@@ -3946,9 +3977,11 @@ async fn relocate_local_core_with_bins(
             let mkdir_cmd = build_remote_mkdir_cmd(&remote_parent);
             if req.dry_run {
                 let scan_src = canon_src.clone();
-                let preview = tokio::task::spawn_blocking(move || scan_dir_preview(&scan_src))
-                    .await
-                    .unwrap_or_default();
+                let preview = tokio::task::spawn_blocking(move || {
+                    scan_dir_stats(&scan_src, DirWalkCap::Preview)
+                })
+                .await
+                .unwrap_or_default();
                 let mut warnings = Vec::new();
                 if let Some(holder) = app.fleet_lease.current() {
                     warnings.push(format!(

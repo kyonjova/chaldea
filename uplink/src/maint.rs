@@ -441,7 +441,11 @@ impl Maintenance {
     }
 
     pub fn snapshot(&self) -> Option<MaintenanceJob> {
-        self.inner.lock().unwrap().current.clone()
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .current
+            .clone()
     }
 
     pub fn is_active(&self) -> bool {
@@ -467,7 +471,7 @@ impl Maintenance {
 
     fn update_job(&self, id: u64, f: impl FnOnce(&mut MaintenanceJob)) -> Option<MaintenanceJob> {
         let snap = {
-            let mut inner = self.inner.lock().unwrap();
+            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             let job = inner.current.as_mut().filter(|j| j.id == id)?;
             f(job);
             job.any_needs_reboot = job.nodes.values().any(|n| n.needs_reboot);
@@ -492,7 +496,7 @@ impl Maintenance {
                 .to_ascii_lowercase()
                 .contains("system restart required");
         {
-            let mut inner = self.inner.lock().unwrap();
+            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(job) = inner.current.as_mut().filter(|j| j.id == id)
                 && let Some(ns) = job.nodes.get_mut(node)
             {
@@ -514,7 +518,7 @@ impl Maintenance {
     }
 
     pub fn cancel(&self, key: &str) -> Result<MaintenanceJob, MaintError> {
-        let inner = self.inner.lock().unwrap();
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let Some(job) = inner.current.as_ref().filter(|j| j.state.is_active()) else {
             return Err(MaintError::Conflict(
                 "no maintenance operation is currently running".into(),
@@ -529,7 +533,7 @@ impl Maintenance {
 
     pub fn dismiss(&self) -> Result<MaintenanceJob, MaintError> {
         let snap = {
-            let mut inner = self.inner.lock().unwrap();
+            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             let Some(job) = inner.current.as_mut() else {
                 return Err(MaintError::Conflict(
                     "no maintenance job awaiting reboot".into(),
@@ -813,7 +817,7 @@ pub async fn start_update(
     };
     let (cancel_tx, cancel_rx) = watch::channel(None);
     let job = {
-        let mut inner = app.maint.inner.lock().unwrap();
+        let mut inner = app.maint.inner.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(cur) = &inner.current {
             if cur.state.is_active() {
                 return Err(MaintError::Conflict(format!(
@@ -941,7 +945,7 @@ async fn dispatch_power(
     let local_short = hostname_short();
     let (cancel_tx, cancel_rx) = watch::channel(None);
     let (job, peers, controller, audit_event, preempted, cancelled_verify) = {
-        let mut inner = app.maint.inner.lock().unwrap();
+        let mut inner = app.maint.inner.lock().unwrap_or_else(|e| e.into_inner());
         // Deliberate safety trade-off (R3 M-1): even `ups_emergency` never kills an active
         // `apt`/`fwupdmgr` OS or firmware upgrade mid-write, because interrupting a firmware
         // flash or package transaction can brick a Spark. During a UPS outage, GPU workloads

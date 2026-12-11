@@ -508,7 +508,7 @@ impl Control {
     pub fn running(&self) -> Option<Operation> {
         self.state
             .lock()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .current
             .as_ref()
             .filter(|op| op.state == OperationState::Running)
@@ -590,9 +590,17 @@ impl Control {
             return Err(Refusal::Busy(Box::new(running.clone())));
         }
         let (lease, preempted) = if preempt_lease {
+            if app.ups.is_shutdown_active() {
+                return Err(Refusal::State(
+                    "fleet is busy: maintenance (UPS emergency shutdown in progress)".into(),
+                ));
+            }
             let (guard, prev) = app
                 .fleet_lease
-                .preempt("control", format!("{kind} {group} (UPS)"));
+                .preempt_unless_owner("maintenance", "control", format!("{kind} {group} (UPS)"))
+                .map_err(|h| {
+                    Refusal::State(format!("fleet is busy: {} ({})", h.owner, h.reason))
+                })?;
             if let Some(ref prev) = prev {
                 tracing::warn!(
                     prev_owner = prev.owner,

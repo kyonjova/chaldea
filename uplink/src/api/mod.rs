@@ -166,6 +166,44 @@ impl FleetLease {
         )
     }
 
+    /// Preempt any existing holder UNLESS the current holder is `protected_owner` (e.g. an active
+    /// UPS emergency unload may preempt normal work, but must NEVER preempt or clear an in-flight
+    /// `"maintenance"` lease such as an OS upgrade or UPS emergency fleet shutdown — r-1).
+    pub fn preempt_unless_owner(
+        self: &Arc<Self>,
+        protected_owner: &'static str,
+        owner: &'static str,
+        reason: impl Into<String>,
+    ) -> Result<(FleetLeaseGuard, Option<FleetLeaseHolder>), FleetLeaseHolder> {
+        let mut g = self.holder.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(existing) = g.as_ref()
+            && existing.owner == protected_owner
+        {
+            return Err(existing.clone());
+        }
+        let prev = g.take();
+        let token = self
+            .next_token
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            + 1;
+        let acquired_at = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_millis() as u64);
+        *g = Some(FleetLeaseHolder {
+            owner,
+            reason: reason.into(),
+            acquired_at,
+            token,
+        });
+        Ok((
+            FleetLeaseGuard {
+                lease: self.clone(),
+                token,
+            },
+            prev,
+        ))
+    }
+
     /// Explicitly clear the current lease (operator escape hatch behind admin auth, H-1).
     pub fn force_break(&self) -> Option<FleetLeaseHolder> {
         self.holder.lock().unwrap_or_else(|e| e.into_inner()).take()

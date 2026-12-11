@@ -752,7 +752,7 @@ impl Store {
     fn ingest_with_source(&self, sample: &Sample, from_stream: bool) {
         let has_listeners = self.ticks.receiver_count() > 0;
         let (live, exits) = {
-            let mut inner = self.inner.lock().unwrap();
+            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             let exits = inner.ingest(sample, from_stream);
             let live = has_listeners.then(|| inner.live().to_string());
             (live, exits)
@@ -771,23 +771,37 @@ impl Store {
     }
 
     pub fn record_crash(&self, event: GroupExit) {
-        self.inner.lock().unwrap().last_crash = Some(event);
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .last_crash = Some(event);
     }
 
     pub fn last_crash(&self) -> Option<GroupExit> {
-        self.inner.lock().unwrap().last_crash.clone()
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .last_crash
+            .clone()
     }
 
     pub fn set_comfy(&self, state: ComfyState) {
-        self.inner.lock().unwrap().comfy = Some(state);
+        self.inner.lock().unwrap_or_else(|e| e.into_inner()).comfy = Some(state);
     }
 
     pub fn comfy(&self) -> Option<ComfyState> {
-        self.inner.lock().unwrap().comfy.clone()
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .comfy
+            .clone()
     }
 
     pub fn set_services(&self, list: Vec<ServiceStatus>) {
-        self.inner.lock().unwrap().services = list;
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .services = list;
     }
 
     /// The live view as JSON text, once per ingested sample.
@@ -801,7 +815,7 @@ impl Store {
 
     /// Snapshot `(alive, samples, restarts)` for self-metrics.
     pub fn stream_counters(&self) -> (bool, u64, u64) {
-        let inner = self.inner.lock().unwrap();
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         (
             inner
                 .received
@@ -813,12 +827,15 @@ impl Store {
 
     /// State of the watch child for the health route.
     pub fn stream(&self) -> Value {
-        self.inner.lock().unwrap().stream()
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .stream()
     }
 
     /// The latest reading of every group and node.
     pub fn live(&self) -> Value {
-        self.inner.lock().unwrap().live()
+        self.inner.lock().unwrap_or_else(|e| e.into_inner()).live()
     }
 
     /// The live view plus the columns of the last `window` seconds, for one group or for all.
@@ -828,7 +845,7 @@ impl Store {
     /// 1 Hz ingestion, control-plane busy checks, or OpenAI router lookups (CR-5).
     pub fn history(&self, window: u64, group: Option<&str>) -> Value {
         let (cluster, at, group_snaps, node_snaps) = {
-            let inner = self.inner.lock().unwrap();
+            let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             let since = inner.at.saturating_sub(window.saturating_mul(1000));
             let mut g_snaps = Vec::with_capacity(inner.groups.len());
             for (name, history) in &inner.groups {
@@ -877,7 +894,7 @@ impl Store {
 
     /// Whether the launch `id` of group `name` is running with rank zero serving.
     pub fn serving(&self, name: &str, id: &str) -> bool {
-        let inner = self.inner.lock().unwrap();
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         inner
             .groups
             .get(name)
@@ -887,7 +904,7 @@ impl Store {
     /// Requests the running launch of group `name` is working on and holding in its queue, as
     /// rank zero last reported; None when the group does not serve.
     pub fn activity(&self, name: &str) -> Option<(u64, u64)> {
-        let inner = self.inner.lock().unwrap();
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let group = inner
             .groups
             .get(name)
@@ -898,12 +915,17 @@ impl Store {
 
     /// The launch `id` as the latest sample shows it; None when no sample lists it.
     pub fn launch(&self, id: &str) -> Option<Launch> {
-        self.inner.lock().unwrap().launches.get(id).copied()
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .launches
+            .get(id)
+            .copied()
     }
 
     /// Whether the watch child delivered a sample recently.
     pub fn alive(&self) -> bool {
-        let inner = self.inner.lock().unwrap();
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         inner
             .received
             .is_some_and(|received| received.elapsed() < STALE)
@@ -911,7 +933,7 @@ impl Store {
 
     /// `(group_name, launch_id)` for every group currently running and serving.
     pub fn serving_launches(&self) -> Vec<(String, String)> {
-        let inner = self.inner.lock().unwrap();
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         inner
             .groups
             .iter()
@@ -923,7 +945,7 @@ impl Store {
     /// Snapshot of all currently serving groups with their resolved model IDs and rank-0 URLs,
     /// sorted deterministically by `(model, group)`.
     pub fn active_model_endpoints(&self) -> Vec<ActiveModelEndpoint> {
-        let inner = self.inner.lock().unwrap();
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let mut out: Vec<ActiveModelEndpoint> = inner
             .groups
             .iter()
@@ -978,12 +1000,12 @@ impl Store {
 
     /// Whether the metrics stream has delivered at least one sample since startup.
     pub fn has_samples(&self) -> bool {
-        self.inner.lock().unwrap().samples > 0
+        self.inner.lock().unwrap_or_else(|e| e.into_inner()).samples > 0
     }
 
     /// Attach enriched Flare Prometheus telemetry to `name` when `launch` is still active.
     pub fn set_group_detail(&self, name: &str, launch: &str, detail: FlareDetail) {
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(group) = inner
             .groups
             .get_mut(name)
@@ -995,19 +1017,38 @@ impl Store {
 
     /// Names of all cluster nodes currently known from the metrics stream.
     pub fn node_names(&self) -> Vec<String> {
-        self.inner.lock().unwrap().nodes.keys().cloned().collect()
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .nodes
+            .keys()
+            .cloned()
+            .collect()
     }
 
     pub fn set_group_url_hint(&self, group: String, url: String) {
-        self.inner.lock().unwrap().url_hints.insert(group, url);
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .url_hints
+            .insert(group, url);
     }
 
     pub fn group_url_hint(&self, group: &str) -> Option<String> {
-        self.inner.lock().unwrap().url_hints.get(group).cloned()
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .url_hints
+            .get(group)
+            .cloned()
     }
 
     pub fn all_url_hints(&self) -> BTreeMap<String, String> {
-        self.inner.lock().unwrap().url_hints.clone()
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .url_hints
+            .clone()
     }
 
     /// Record host and extra NVML telemetry for `node_name` (used by both the local controller
@@ -1015,13 +1056,13 @@ impl Store {
     pub fn set_node_telemetry(&self, node_name: String, host: HostSample, nvml: Vec<NvmlGpuExtra>) {
         self.inner
             .lock()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .node_extras
             .insert(node_name, (host, nvml));
     }
 
     fn stopped(&self, reason: String) {
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         inner.restarts += 1;
         inner.last_error = Some(reason);
     }

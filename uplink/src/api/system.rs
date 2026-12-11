@@ -312,7 +312,7 @@ pub(super) async fn get_doctor(
 ) -> Result<Json, ApiError> {
     let check_ssh = matches!(query.ssh.as_deref(), Some("1" | "true" | "yes"));
     let config_dir = {
-        let keys = app.keys.lock().unwrap();
+        let keys = app.keys.lock().unwrap_or_else(|e| e.into_inner());
         keys.path()
             .parent()
             .map(PathBuf::from)
