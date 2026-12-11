@@ -1353,6 +1353,7 @@ async fn maintenance_pauses_at_reboot_gate_and_reboots_only_after_confirm() {
     let mut config = Config::default();
     config.maintenance.upgrade_cmd = vec![fake_helper.display().to_string(), "upgrade".into()];
     config.maintenance.reboot_cmd = vec![fake_helper.display().to_string(), "reboot".into()];
+    config.maintenance.verify_reboot_timeout_seconds = 0;
     config.maintenance.nodes = vec![local_node.clone()];
 
     // Store with a serving model verifies busy refusal unless `force=true`.
@@ -1489,6 +1490,7 @@ async fn standalone_reboot_and_shutdown_enforce_scopes_busy_guard_and_post_upgra
     config.maintenance.upgrade_cmd = vec![fake_helper.display().to_string(), "upgrade".into()];
     config.maintenance.reboot_cmd = vec![fake_helper.display().to_string(), "reboot".into()];
     config.maintenance.shutdown_cmd = vec![fake_helper.display().to_string(), "shutdown".into()];
+    config.maintenance.verify_reboot_timeout_seconds = 0;
     config.maintenance.nodes = vec![local_node.clone()];
 
     // Recorded store has an active serving model to verify busy guards.
@@ -5195,6 +5197,431 @@ async fn audit_hardening_round2_ups_preemption_bench_drain_m1_m2_and_lease_break
         app_arc.fleet_lease.current().is_none(),
         "FleetLease must be released after benchmark finishes"
     );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn durable_job_state_reconciles_interrupted_jobs_and_preserves_awaiting_reboot() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = std::env::temp_dir().join(format!("chaldea-durable-jobs-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let state_dir = dir.join("state");
+    std::fs::create_dir_all(&state_dir).unwrap();
+    let local_node = crate::sys::hostname_short();
+
+    // 1. Seed active jobs in all three state files (simulating crash/restart mid-job).
+    let active_maint = serde_json::json!({
+        "id": 7,
+        "kind": "upgrade",
+        "state": "upgrading_peers",
+        "requested_by": "ops",
+        "started_at": 1000,
+        "finished_at": null,
+        "any_needs_reboot": false,
+        "any_failed": false,
+        "error": null,
+        "order": [local_node],
+        "nodes": {
+            local_node.clone(): {
+                "name": local_node,
+                "role": "controller",
+                "order": 0,
+                "status": "upgrading",
+                "exit_code": null,
+                "needs_reboot": false,
+                "error": null,
+                "log": ["apt-get dist-upgrade..."]
+            }
+        }
+    });
+    crate::config::write_atomic_json_0600(&state_dir.join("maintenance.json"), &active_maint)
+        .unwrap();
+
+    let active_flare = serde_json::json!({
+        "next_id": 5,
+        "job": {
+            "id": 4,
+            "state": "building",
+            "requested_by": "ops",
+            "started_at": 2000,
+            "finished_at": null,
+            "target": {
+                "core_dir": "~/data/projects/hyperflare-inference",
+                "core_repo_url": "https://github.com/NVIDIA/hyperflare-inference.git",
+                "core_branch": "main",
+                "pinned_core_sha": "abc1234",
+                "build_selene": true,
+                "install_agent": true,
+                "update_recipes": false,
+                "recipes_nodes": "all",
+                "recipes_dir": "~/data/projects/hyperflare-recipes",
+                "recipes_repo_url": "https://github.com/local-inference-lab/hyperflare-recipes.git",
+                "recipes_branch": "main",
+                "pinned_recipes_sha": null,
+                "clean_dirty": false
+            },
+            "agents_untouched": true,
+            "parity_ok": null,
+            "parity_mismatches": [],
+            "any_failed": false,
+            "error": null,
+            "order": [local_node],
+            "nodes": {
+                local_node.clone(): {
+                    "name": local_node,
+                    "role": "controller",
+                    "order": 0,
+                    "status": "building",
+                    "exit_code": null,
+                    "error": null,
+                    "parity": {},
+                    "log": ["cargo build..."]
+                }
+            }
+        },
+        "last_parity": null
+    });
+    crate::config::write_atomic_json_0600(&state_dir.join("flare-update-job.json"), &active_flare)
+        .unwrap();
+
+    let active_dl = serde_json::json!({
+        "next_id": 9,
+        "current": {
+            "id": 9,
+            "state": "running",
+            "mode": "hf",
+            "target": "models",
+            "repository": "nvidia/example-model",
+            "revision": "main",
+            "dir_name": "example-model",
+            "target_dir": "/tmp/models/example-model",
+            "requested_by": "ops",
+            "started_at": 3000,
+            "finished_at": null,
+            "error": null,
+            "log": ["downloading shard 1..."]
+        },
+        "history": []
+    });
+    crate::config::write_atomic_json_0600(&state_dir.join("download-job.json"), &active_dl)
+        .unwrap();
+
+    // Verify 0600 mode on persisted job files.
+    for file in [
+        "maintenance.json",
+        "flare-update-job.json",
+        "download-job.json",
+    ] {
+        let mode = std::fs::metadata(state_dir.join(file))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600, "{file} must be mode 0600");
+    }
+
+    // 2. Opening managers reconciles all three running jobs cleanly to failed/interrupted.
+    let maint = crate::maint::Maintenance::open(&state_dir);
+    let mjob = maint.snapshot().expect("reconciled maint job");
+    assert_eq!(mjob.id, 7);
+    assert_eq!(mjob.state, crate::maint::MaintState::Failed);
+    assert!(mjob.error.as_deref().unwrap_or("").contains("interrupted"));
+    assert_eq!(
+        mjob.nodes[&local_node].status,
+        crate::maint::MaintNodeStatus::Failed
+    );
+
+    let flare_mgr = crate::flare_update::FlareUpdateManager::open(
+        &crate::flare_update::FlareUpdateConfig::default(),
+        state_dir.clone(),
+    );
+    let (_, fjob, _) = flare_mgr.snapshot();
+    let fjob = fjob.expect("reconciled flare job");
+    assert_eq!(fjob.id, 4);
+    assert_eq!(fjob.state, crate::flare_update::FlareUpdateState::Failed);
+    assert!(fjob.error.as_deref().unwrap_or("").contains("interrupted"));
+    assert_eq!(
+        fjob.nodes[&local_node].status,
+        crate::flare_update::FlareNodeStatus::Failed
+    );
+
+    let cat = crate::catalog::CatalogState::open(&state_dir);
+    let (dcur, dhist) = cat.download_snapshot();
+    let dcur = dcur.expect("reconciled download job");
+    assert_eq!(dcur.id, 9);
+    assert_eq!(dcur.state, crate::catalog::DownloadState::Failed);
+    assert!(dcur.error.as_deref().unwrap_or("").contains("interrupted"));
+    assert_eq!(dhist.len(), 1);
+    assert_eq!(dhist[0].id, 9);
+
+    // 3. `awaiting_reboot` is preserved intact across restart and can still be dismissed.
+    let awaiting = serde_json::json!({
+        "id": 12,
+        "kind": "upgrade",
+        "state": "awaiting_reboot",
+        "requested_by": "ops",
+        "started_at": 4000,
+        "finished_at": null,
+        "any_needs_reboot": true,
+        "any_failed": false,
+        "error": null,
+        "order": [local_node],
+        "nodes": {
+            local_node.clone(): {
+                "name": local_node,
+                "role": "controller",
+                "order": 0,
+                "status": "upgraded",
+                "exit_code": 0,
+                "needs_reboot": true,
+                "error": null,
+                "log": ["REBOOT_REQUIRED=1"]
+            }
+        }
+    });
+    crate::config::write_atomic_json_0600(&state_dir.join("maintenance.json"), &awaiting).unwrap();
+    let maint2 = crate::maint::Maintenance::open(&state_dir);
+    assert_eq!(
+        maint2.snapshot().unwrap().state,
+        crate::maint::MaintState::AwaitingReboot
+    );
+    let dismissed = maint2.dismiss().unwrap();
+    assert_eq!(dismissed.state, crate::maint::MaintState::CompletedNoReboot);
+
+    // 4. `shutting_down_controller` reconciles to `succeeded` on next boot.
+    let shutting = serde_json::json!({
+        "id": 15,
+        "kind": "shutdown",
+        "state": "shutting_down_controller",
+        "requested_by": "ups-monitor",
+        "started_at": 5000,
+        "finished_at": null,
+        "any_needs_reboot": false,
+        "any_failed": false,
+        "error": null,
+        "order": [local_node],
+        "nodes": {
+            local_node.clone(): {
+                "name": local_node,
+                "role": "controller",
+                "order": 0,
+                "status": "shutting_down",
+                "exit_code": null,
+                "needs_reboot": false,
+                "error": null,
+                "log": []
+            }
+        }
+    });
+    crate::config::write_atomic_json_0600(&state_dir.join("maintenance.json"), &shutting).unwrap();
+    let maint3 = crate::maint::Maintenance::open(&state_dir);
+    let sjob = maint3.snapshot().unwrap();
+    assert_eq!(sjob.state, crate::maint::MaintState::Succeeded);
+    assert_eq!(
+        sjob.nodes[&local_node].status,
+        crate::maint::MaintNodeStatus::Shutdown
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn post_reboot_verification_polls_boot_id_resumes_after_restart_and_times_out_cleanly() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = std::env::temp_dir().join(format!("chaldea-reboot-verify-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let state_dir = dir.join("state");
+    std::fs::create_dir_all(&state_dir).unwrap();
+    let local_node = crate::sys::hostname_short();
+
+    // Stateful boot probe script: reads boot ID from a file so tests can simulate a fresh boot.
+    let boot_id_file = dir.join("boot_id.txt");
+    let probe_count_file = dir.join("probe_count.txt");
+    let probe_script = dir.join("fake-boot-probe");
+    std::fs::write(&boot_id_file, "boot-uuid-1\n").unwrap();
+    std::fs::write(
+        &probe_script,
+        format!(
+            "#!/bin/sh\n\
+             c=0\n\
+             if [ -f \"{cnt}\" ]; then c=$(cat \"{cnt}\"); fi\n\
+             c=$((c + 1))\n\
+             echo \"$c\" > \"{cnt}\"\n\
+             # Flip boot_id on 3rd probe when auto-flip file exists\n\
+             if [ -f \"{dir}/autoflip\" ] && [ \"$c\" -ge 3 ]; then\n\
+               echo \"boot-uuid-2\" > \"{bid}\"\n\
+             fi\n\
+             cat \"{bid}\"\n\
+             echo \"12.5\"\n",
+            cnt = probe_count_file.display(),
+            dir = dir.display(),
+            bid = boot_id_file.display(),
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&probe_script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let reboot_script = dir.join("fake-reboot");
+    std::fs::write(&reboot_script, "#!/bin/sh\necho 'reboot scheduled'\n").unwrap();
+    std::fs::set_permissions(&reboot_script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let shutdown_script = dir.join("fake-shutdown");
+    std::fs::write(&shutdown_script, "#!/bin/sh\necho 'shutdown scheduled'\n").unwrap();
+    std::fs::set_permissions(&shutdown_script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    // 1. Live in-process reboot -> verifying_reboot -> fresh boot ID -> succeeded + verified.
+    std::fs::write(dir.join("autoflip"), "1").unwrap();
+    let mut keys = Keys::open(&dir).unwrap();
+    let secret = keys.create("admin").unwrap();
+    let flare = Flare::cli(
+        PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fake-flare")),
+        Some("sparks".into()),
+        Vec::new(),
+    );
+    let mut config = Config::default();
+    config.maintenance.reboot_cmd = vec![reboot_script.display().to_string()];
+    config.maintenance.shutdown_cmd = vec![shutdown_script.display().to_string()];
+    config.maintenance.verify_boot_cmd = vec![probe_script.display().to_string()];
+    config.maintenance.verify_reboot_timeout_seconds = 10;
+    config.maintenance.verify_reboot_poll_seconds = 1;
+    config.maintenance.nodes = vec![local_node.clone()];
+
+    let app = Arc::new(App::new(
+        config.clone(),
+        flare.clone(),
+        Arc::new(Store::new()),
+        keys,
+        None,
+        state_dir.clone(),
+    ));
+    let r = router(app.clone());
+    let (st, started) = post_json(&r, "/api/maintenance/reboot", &secret, "{}").await;
+    assert_eq!(st, StatusCode::ACCEPTED, "{started}");
+
+    let mut done_job = Value::Null;
+    for _ in 0..80 {
+        let (_, body) = get_json(&r, "/api/maintenance", Some(&secret)).await;
+        if body["job"]["state"] == "succeeded" || body["job"]["state"] == "failed" {
+            done_job = body["job"].clone();
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert_eq!(done_job["state"], "succeeded", "{done_job}");
+    assert_eq!(done_job["nodes"][&local_node]["status"], "verified");
+    assert_eq!(done_job["nodes"][&local_node]["pre_boot_id"], "boot-uuid-1");
+    assert_eq!(
+        done_job["nodes"][&local_node]["verified_boot_id"],
+        "boot-uuid-2"
+    );
+    assert!(app.fleet_lease.current().is_none());
+
+    // 2. Simulated controller restart while persisted state is `rebooting_controller` ->
+    //    automatically resumes in `verifying_reboot` and completes once fresh boot ID is observed.
+    let _ = std::fs::remove_file(dir.join("autoflip"));
+    std::fs::write(&boot_id_file, "boot-uuid-3\n").unwrap();
+    let rebooting_snap = serde_json::json!({
+        "id": 20,
+        "kind": "reboot",
+        "state": "rebooting_controller",
+        "requested_by": "admin",
+        "started_at": 6000,
+        "finished_at": null,
+        "any_needs_reboot": false,
+        "any_failed": false,
+        "error": null,
+        "order": [local_node],
+        "nodes": {
+            local_node.clone(): {
+                "name": local_node,
+                "role": "controller",
+                "order": 0,
+                "status": "rebooting",
+                "exit_code": null,
+                "needs_reboot": false,
+                "error": null,
+                "pre_boot_id": "boot-uuid-2",
+                "log": ["[spark-update] reboot scheduled"]
+            }
+        }
+    });
+    crate::config::write_atomic_json_0600(&state_dir.join("maintenance.json"), &rebooting_snap)
+        .unwrap();
+
+    let keys2 = Keys::open(&dir).unwrap();
+    let app2 = Arc::new(App::new(
+        config.clone(),
+        flare.clone(),
+        Arc::new(Store::new()),
+        keys2,
+        None,
+        state_dir.clone(),
+    ));
+    assert_eq!(
+        app2.maint.snapshot().unwrap().state,
+        crate::maint::MaintState::VerifyingReboot
+    );
+    crate::maint::resume_pending_verification(app2.clone());
+    let mut resumed = None;
+    for _ in 0..60 {
+        let snap = app2.maint.snapshot().unwrap();
+        if !snap.state.is_active() {
+            resumed = Some(snap);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let resumed = resumed.expect("resumed verification must finish");
+    assert_eq!(resumed.state, crate::maint::MaintState::Succeeded);
+    assert_eq!(
+        resumed.nodes[&local_node].status,
+        crate::maint::MaintNodeStatus::Verified
+    );
+    assert_eq!(
+        resumed.nodes[&local_node].verified_boot_id.as_deref(),
+        Some("boot-uuid-3")
+    );
+    assert!(app2.fleet_lease.current().is_none());
+
+    // 3. Timeout path when boot ID never changes.
+    std::fs::write(&boot_id_file, "boot-stuck\n").unwrap();
+    let mut cfg_timeout = config.clone();
+    cfg_timeout.maintenance.verify_reboot_timeout_seconds = 1;
+    cfg_timeout.maintenance.verify_reboot_poll_seconds = 1;
+    let keys3 = Keys::open(&dir).unwrap();
+    let app3 = Arc::new(App::new(
+        cfg_timeout,
+        flare,
+        Arc::new(Store::new()),
+        keys3,
+        None,
+        dir.join("state-timeout"),
+    ));
+    let r3 = router(app3.clone());
+    let (st, _) = post_json(&r3, "/api/maintenance/reboot", &secret, "{}").await;
+    assert_eq!(st, StatusCode::ACCEPTED);
+    let mut timed_out = Value::Null;
+    for _ in 0..60 {
+        let (_, body) = get_json(&r3, "/api/maintenance", Some(&secret)).await;
+        if body["job"]["state"] == "failed" || body["job"]["state"] == "succeeded" {
+            timed_out = body["job"].clone();
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert_eq!(timed_out["state"], "failed", "{timed_out}");
+    assert_eq!(timed_out["nodes"][&local_node]["status"], "failed");
+    assert!(
+        timed_out["nodes"][&local_node]["error"]
+            .as_str()
+            .unwrap_or("")
+            .contains("timed out"),
+        "{timed_out}"
+    );
+    assert!(app3.fleet_lease.current().is_none());
 
     let _ = std::fs::remove_dir_all(&dir);
 }

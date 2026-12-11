@@ -1415,7 +1415,7 @@ pub(crate) async fn unload_for_ups(app: &Arc<App>) -> UpsUnloadResult {
                     had_errors = true;
                 }
             }
-            Err(control::Refusal::State(_)) => {}
+            Err(control::Refusal::State(msg)) if msg.contains("is not running") => {}
             Err(err) => {
                 tracing::warn!(group = %g, error = ?err, "UPS group stop failed");
                 had_errors = true;

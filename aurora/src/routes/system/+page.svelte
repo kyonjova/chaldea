@@ -258,6 +258,7 @@
 					'upgrading_controller',
 					'rebooting_peers',
 					'rebooting_controller',
+					'verifying_reboot',
 					'shutting_down_peers',
 					'shutting_down_controller'
 				].includes(maintJob.state)
@@ -1154,6 +1155,24 @@
 					{/if}
 				</div>
 			</div>
+
+			<!-- Post-Reboot Readiness Verification Banner -->
+			{#if maintJob?.state === 'verifying_reboot'}
+				<div
+					class="flex items-start gap-2.5 rounded-xl border p-3.5 text-xs"
+					style="background: color-mix(in srgb, var(--c-cyan) 10%, var(--c-bg)); border-color: var(--c-cyan)"
+				>
+					<RefreshCw class="mt-0.5 h-4 w-4 shrink-0 animate-spin" style="color: var(--c-cyan)" />
+					<div>
+						<div class="font-bold" style="color: var(--c-text)">
+							Verifying post-reboot readiness…
+						</div>
+						<p class="mt-0.5" style="color: var(--c-subtext)">
+							Polling rebooted Sparks for fresh kernel boot IDs (persisted across controller restart).
+						</p>
+					</div>
+				</div>
+			{/if}
 
 			<!-- Gated "Reboot or Shutdown Now?" Confirmation Prompt -->
 			{#if maintJob?.state === 'awaiting_reboot'}

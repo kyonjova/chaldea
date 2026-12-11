@@ -15,7 +15,6 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::{Arc, Mutex};
@@ -28,6 +27,7 @@ use tokio::process::Command;
 use tokio::sync::{Semaphore, broadcast, watch};
 
 use crate::api::App;
+use crate::config::write_atomic_json_0600;
 use crate::maint::{MaintError, MaintRole, check_cluster_idle, resolve_target_nodes, shell_join};
 use crate::ssh::{candidate_targets, load_orbit_addresses};
 use crate::sys::hostname_short;
@@ -387,7 +387,7 @@ pub struct FlareNodeParity {
     pub agent_state: Option<String>,
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct NodeFlareState {
     pub name: String,
     pub role: MaintRole,
@@ -395,11 +395,13 @@ pub struct NodeFlareState {
     pub status: FlareNodeStatus,
     pub exit_code: Option<i32>,
     pub error: Option<String>,
+    #[serde(default)]
     pub parity: FlareNodeParity,
+    #[serde(default)]
     pub log: Vec<String>,
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct FlareUpdateTarget {
     pub core_dir: String,
     pub core_repo_url: String,
@@ -416,7 +418,7 @@ pub struct FlareUpdateTarget {
     pub clean_dirty: bool,
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct FlareUpdateJob {
     pub id: u64,
     pub state: FlareUpdateState,
@@ -426,6 +428,7 @@ pub struct FlareUpdateJob {
     pub target: FlareUpdateTarget,
     pub agents_untouched: bool,
     pub parity_ok: Option<bool>,
+    #[serde(default)]
     pub parity_mismatches: Vec<String>,
     pub any_failed: bool,
     pub error: Option<String>,
@@ -433,7 +436,7 @@ pub struct FlareUpdateJob {
     pub nodes: BTreeMap<String, NodeFlareState>,
 }
 
-#[derive(Clone, Debug, Default, Serialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct RemoteRevisionStatus {
     pub core_repo_url: String,
     pub core_branch: String,
@@ -445,6 +448,7 @@ pub struct RemoteRevisionStatus {
     pub upstream_main_sha: Option<String>,
     pub upstream_differs: Option<bool>,
     pub upstream_error: Option<String>,
+    #[serde(default)]
     pub recipes_checked: bool,
     pub recipes_repo_url: Option<String>,
     pub recipes_branch: Option<String>,
@@ -453,7 +457,7 @@ pub struct RemoteRevisionStatus {
     pub recipes_remote_error: Option<String>,
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ParityReport {
     pub checked_at: u64,
     pub parity_ok: bool,
@@ -462,6 +466,16 @@ pub struct ParityReport {
     pub nodes: BTreeMap<String, FlareNodeParity>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub remote: Option<RemoteRevisionStatus>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+struct PersistedFlareState {
+    #[serde(default)]
+    next_id: u64,
+    #[serde(default)]
+    job: Option<FlareUpdateJob>,
+    #[serde(default)]
+    last_parity: Option<ParityReport>,
 }
 
 #[derive(Clone, Debug)]
@@ -574,6 +588,7 @@ pub struct FlareUpdateManager {
     inner: Mutex<Inner>,
     events: broadcast::Sender<FlareUpdateEvent>,
     verify_slots: Arc<Semaphore>,
+    persist_lock: Mutex<()>,
 }
 
 struct Inner {
@@ -601,6 +616,63 @@ impl FlareUpdateManager {
                 }
             }
         }
+        let job_path = state_dir.join("flare-update-job.json");
+        let mut next_id = 1u64;
+        let mut job = None;
+        let mut last_parity = None;
+        if let Ok(raw) = fs::read_to_string(&job_path) {
+            match serde_json::from_str::<PersistedFlareState>(&raw) {
+                Ok(mut persisted) => {
+                    next_id = persisted.next_id.max(1);
+                    if let Some(mut loaded_job) = persisted.job.take() {
+                        next_id = next_id.max(loaded_job.id.saturating_add(1));
+                        if loaded_job.state.is_active() {
+                            loaded_job.state = FlareUpdateState::Failed;
+                            loaded_job.finished_at = Some(now_millis());
+                            loaded_job.any_failed = true;
+                            loaded_job.error =
+                                Some("interrupted by Uplink restart before completion".to_owned());
+                            for ns in loaded_job.nodes.values_mut() {
+                                if matches!(
+                                    ns.status,
+                                    FlareNodeStatus::Building
+                                        | FlareNodeStatus::Installing
+                                        | FlareNodeStatus::Verifying
+                                ) {
+                                    ns.status = FlareNodeStatus::Failed;
+                                    ns.error = Some("interrupted by Uplink restart".to_owned());
+                                }
+                            }
+                            let updated = PersistedFlareState {
+                                next_id,
+                                job: Some(loaded_job.clone()),
+                                last_parity: persisted.last_parity.clone(),
+                            };
+                            if let Err(err) = write_atomic_json_0600(&job_path, &updated) {
+                                tracing::warn!(path = %job_path.display(), error = %err, "failed to persist reconciled flare-update-job.json");
+                            }
+                        }
+                        job = Some(loaded_job);
+                    }
+                    last_parity = persisted.last_parity;
+                }
+                Err(err) => {
+                    tracing::warn!(path = %job_path.display(), error = %err, "could not parse persisted flare-update-job.json");
+                    if let Ok(val) = serde_json::from_str::<Value>(&raw) {
+                        if let Some(n) = val.get("next_id").and_then(Value::as_u64) {
+                            next_id = next_id.max(n);
+                        }
+                        if let Some(id) = val
+                            .get("job")
+                            .and_then(|j| j.get("id"))
+                            .and_then(Value::as_u64)
+                        {
+                            next_id = next_id.max(id.saturating_add(1));
+                        }
+                    }
+                }
+            }
+        }
         let (events, _) = broadcast::channel(512);
         Self {
             state_dir,
@@ -608,14 +680,62 @@ impl FlareUpdateManager {
             skip_ls_remote: config.skip_ls_remote,
             settings: Mutex::new(settings),
             inner: Mutex::new(Inner {
-                next_id: 1,
-                job: None,
-                last_parity: None,
+                next_id,
+                job,
+                last_parity,
                 cancel_tx: None,
                 lease: None,
             }),
             events,
             verify_slots: Arc::new(Semaphore::new(MAX_CONCURRENT_VERIFIES)),
+            persist_lock: Mutex::new(()),
+        }
+    }
+
+    fn persist_latest(&self) {
+        let _io = self.persist_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let state = {
+            let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            PersistedFlareState {
+                next_id: guard.next_id,
+                job: guard.job.clone(),
+                last_parity: guard.last_parity.clone(),
+            }
+        };
+        let path = self.state_dir.join("flare-update-job.json");
+        if let Err(err) = write_atomic_json_0600(&path, &state) {
+            tracing::warn!(path = %path.display(), error = %err, "failed to persist flare-update-job.json");
+        }
+    }
+
+    /// Reconcile any active Fleet HyperFlare update as interrupted right before Uplink shuts down.
+    pub fn mark_shutdown_interrupted(&self) {
+        let updated = {
+            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(job) = guard.job.as_mut().filter(|j| j.state.is_active()) else {
+                return;
+            };
+            job.state = FlareUpdateState::Failed;
+            job.finished_at = Some(now_millis());
+            job.any_failed = true;
+            job.error = Some("interrupted by Uplink shutdown".to_owned());
+            for ns in job.nodes.values_mut() {
+                if matches!(
+                    ns.status,
+                    FlareNodeStatus::Building
+                        | FlareNodeStatus::Installing
+                        | FlareNodeStatus::Verifying
+                ) {
+                    ns.status = FlareNodeStatus::Failed;
+                    ns.error = Some("interrupted by Uplink shutdown".to_owned());
+                }
+            }
+            guard.lease = None;
+            guard.cancel_tx = None;
+            true
+        };
+        if updated {
+            self.persist_latest();
         }
     }
 
@@ -631,16 +751,9 @@ impl FlareUpdateManager {
         next: FlareUpdateSettings,
     ) -> Result<FlareUpdateSettings, String> {
         let valid = validate_settings(&next)?;
-        fs::create_dir_all(&self.state_dir).map_err(|e| format!("cannot create state dir: {e}"))?;
         let path = self.state_dir.join("flare-update.json");
-        let tmp = self.state_dir.join("flare-update.json.tmp");
-        let serialized = serde_json::to_string_pretty(&valid)
-            .map_err(|e| format!("cannot serialize flare-update config: {e}"))?;
-        fs::write(&tmp, serialized.as_bytes())
-            .map_err(|e| format!("cannot write {}: {e}", tmp.display()))?;
-        let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
-        fs::rename(&tmp, &path).map_err(|e| format!("cannot save {}: {e}", path.display()))?;
-        let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o600));
+        write_atomic_json_0600(&path, &valid)
+            .map_err(|e| format!("cannot save {}: {e}", path.display()))?;
         *self.settings.lock().unwrap_or_else(|e| e.into_inner()) = valid.clone();
         Ok(valid)
     }
@@ -693,6 +806,7 @@ impl FlareUpdateManager {
             }
             snap
         };
+        self.persist_latest();
         self.emit_state(&snap);
         Some(snap)
     }
@@ -1598,6 +1712,7 @@ pub async fn start_update(
         guard.lease = Some(lease);
         job
     };
+    app.flare_update.persist_latest();
     app.flare_update.emit_state(&job);
     audit_flare_update(app, &job, "flare_update_started").await;
 
@@ -1965,6 +2080,7 @@ async fn run_fleet_flare_update(
             .unwrap_or_else(|e| e.into_inner());
         guard.last_parity = Some(report);
     }
+    app.flare_update.persist_latest();
 
     if !install_failed.is_empty() || !parity_ok {
         let mut reasons = install_failed;
@@ -2269,6 +2385,7 @@ pub async fn verify_fleet_parity(
             .unwrap_or_else(|e| e.into_inner());
         guard.last_parity = Some(report.clone());
     }
+    app.flare_update.persist_latest();
     Ok(report)
 }
 

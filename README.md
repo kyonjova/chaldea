@@ -15,7 +15,7 @@ UPS battery events; and keep every node updated safely.
   steady-state RSS on a 2-worker Tokio runtime so unified memory stays free for
   KV cache) + **`chaldea top`** Corona-inspired terminal cockpit (4-Spark
   ultra-compact layout, `[v]` multi-node services modal, `[d]` graceful drain,
-  `!RDMA DOWN` and `OOM (137)` alerts). **Feature-complete (151 tests).**
+  `!RDMA DOWN` and `OOM (137)` alerts). **Feature-complete (153 tests).**
 - **`aurora/`** — Responsive desktop & mobile web dashboard (SvelteKit +
   Tailwind CSS v4 + uPlot, Docker Compose ready with `.env.example`) backed by
   Uplink's HTTP & SSE API with first-run single-admin auth and optional

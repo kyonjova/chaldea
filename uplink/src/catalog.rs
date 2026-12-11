@@ -322,7 +322,7 @@ impl std::fmt::Display for DownloadTarget {
     }
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct DownloadJob {
     pub id: u64,
     pub state: DownloadState,
@@ -340,13 +340,13 @@ pub struct DownloadJob {
     /// Ordered target Spark nodes when `mode == DownloadMode::OrbitPush`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub target_nodes: Vec<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub roce_flag: Option<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub roce_proxy: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub transfer_streams: Option<u8>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<String>,
@@ -354,7 +354,18 @@ pub struct DownloadJob {
     pub started_at: u64,
     pub finished_at: Option<u64>,
     pub error: Option<String>,
+    #[serde(default)]
     pub log: Vec<String>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+struct PersistedDownloads {
+    #[serde(default)]
+    next_id: u64,
+    #[serde(default)]
+    current: Option<DownloadJob>,
+    #[serde(default)]
+    history: Vec<DownloadJob>,
 }
 
 #[derive(Clone, Debug)]
@@ -377,6 +388,8 @@ pub struct CatalogState {
     core_cache: tokio::sync::Mutex<Option<CachedCoreCatalog>>,
     downloads: Mutex<DownloadInner>,
     events: broadcast::Sender<DownloadEvent>,
+    persist_path: Option<PathBuf>,
+    persist_lock: Mutex<()>,
 }
 
 impl Default for CatalogState {
@@ -386,6 +399,8 @@ impl Default for CatalogState {
             core_cache: tokio::sync::Mutex::new(None),
             downloads: Mutex::new(DownloadInner::default()),
             events: broadcast::channel(256).0,
+            persist_path: None,
+            persist_lock: Mutex::new(()),
         }
     }
 }
@@ -1654,6 +1669,139 @@ fn is_valid_dir_name(name: &str) -> bool {
 }
 
 impl CatalogState {
+    /// Load any persisted download/staging job snapshot from `state_directory/download-job.json`.
+    /// Any job that was `"running"` when Uplink exited is reconciled to `"failed"`
+    /// (`"interrupted by Uplink restart before completion"`) and recorded in history.
+    pub fn open(state_directory: &Path) -> Self {
+        let persist_path = state_directory.join("download-job.json");
+        let mut inner = DownloadInner::default();
+
+        if let Ok(raw) = fs::read_to_string(&persist_path) {
+            match serde_json::from_str::<PersistedDownloads>(&raw) {
+                Ok(mut persisted) => {
+                    let mut next_id = persisted.next_id;
+                    if let Some(cur) = &persisted.current {
+                        next_id = next_id.max(cur.id);
+                    }
+                    for h in &persisted.history {
+                        next_id = next_id.max(h.id);
+                    }
+                    persisted.history.truncate(MAX_HISTORY);
+                    let mut changed = false;
+                    if let Some(cur) = persisted.current.as_mut()
+                        && cur.state == DownloadState::Running
+                    {
+                        cur.state = DownloadState::Failed;
+                        cur.finished_at = Some(now_millis());
+                        cur.error =
+                            Some("interrupted by Uplink restart before completion".to_owned());
+                        if cur.log.len() >= MAX_DOWNLOAD_LOG_LINES {
+                            cur.log.remove(0);
+                        }
+                        cur.log.push(
+                            "[chaldea] interrupted: Uplink restarted before download completed"
+                                .to_owned(),
+                        );
+                        persisted.history.insert(0, cur.clone());
+                        persisted.history.truncate(MAX_HISTORY);
+                        changed = true;
+                    }
+                    inner.next_id = next_id;
+                    inner.current = persisted.current;
+                    inner.history = persisted.history;
+                    if changed {
+                        let snap = PersistedDownloads {
+                            next_id: inner.next_id,
+                            current: inner.current.clone(),
+                            history: inner.history.clone(),
+                        };
+                        if let Err(err) =
+                            crate::config::write_atomic_json_0600(&persist_path, &snap)
+                        {
+                            tracing::warn!(
+                                path = %persist_path.display(),
+                                error = %err,
+                                "failed to persist reconciled download-job.json"
+                            );
+                        }
+                    }
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        path = %persist_path.display(),
+                        error = %err,
+                        "could not parse persisted download-job.json"
+                    );
+                    if let Ok(val) = serde_json::from_str::<Value>(&raw) {
+                        if let Some(n) = val.get("next_id").and_then(Value::as_u64) {
+                            inner.next_id = inner.next_id.max(n);
+                        }
+                        if let Some(id) = val
+                            .get("current")
+                            .and_then(|c| c.get("id"))
+                            .and_then(Value::as_u64)
+                        {
+                            inner.next_id = inner.next_id.max(id);
+                        }
+                    }
+                }
+            }
+        }
+
+        Self {
+            cache: tokio::sync::Mutex::new(None),
+            core_cache: tokio::sync::Mutex::new(None),
+            downloads: Mutex::new(inner),
+            events: broadcast::channel(256).0,
+            persist_path: Some(persist_path),
+            persist_lock: Mutex::new(()),
+        }
+    }
+
+    fn persist_latest(&self) {
+        let Some(path) = &self.persist_path else {
+            return;
+        };
+        let _io = self.persist_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let persisted = {
+            let inner = self.downloads.lock().unwrap_or_else(|e| e.into_inner());
+            PersistedDownloads {
+                next_id: inner.next_id,
+                current: inner.current.clone(),
+                history: inner.history.clone(),
+            }
+        };
+        if let Err(err) = crate::config::write_atomic_json_0600(path, &persisted) {
+            tracing::warn!(path = %path.display(), error = %err, "failed to persist download-job.json");
+        }
+    }
+
+    /// Reconcile any active download job as interrupted right before Uplink shuts down.
+    pub fn mark_shutdown_interrupted(&self) {
+        let updated = {
+            let mut inner = self.downloads.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(job) = inner
+                .current
+                .as_mut()
+                .filter(|j| j.state == DownloadState::Running)
+            else {
+                return;
+            };
+            job.state = DownloadState::Failed;
+            job.finished_at = Some(now_millis());
+            job.error = Some("interrupted by Uplink shutdown".to_owned());
+            let done = job.clone();
+            inner.history.insert(0, done);
+            inner.history.truncate(MAX_HISTORY);
+            inner.cancel_tx = None;
+            inner.lease = None;
+            true
+        };
+        if updated {
+            self.persist_latest();
+        }
+    }
+
     pub fn download_snapshot(&self) -> (Option<DownloadJob>, Vec<DownloadJob>) {
         let inner = self.downloads.lock().unwrap();
         (inner.current.clone(), inner.history.clone())
@@ -1717,6 +1865,7 @@ impl CatalogState {
             inner.lease = None;
             done
         };
+        self.persist_latest();
         let _ = self
             .events
             .send(DownloadEvent::State(Box::new(snap.clone())));
@@ -1882,6 +2031,7 @@ pub async fn start_download(
         inner.lease = Some(lease);
         job
     };
+    app.catalog.persist_latest();
     let _ = app
         .catalog
         .events
@@ -2028,6 +2178,7 @@ pub async fn start_core_push(
         inner.lease = Some(lease);
         job
     };
+    app.catalog.persist_latest();
     let _ = app
         .catalog
         .events

@@ -798,6 +798,8 @@ export interface NodeMaintState {
 		| 'upgraded'
 		| 'rebooting'
 		| 'rebooted'
+		| 'verifying'
+		| 'verified'
 		| 'shutting_down'
 		| 'shutdown'
 		| 'failed'
@@ -806,6 +808,8 @@ export interface NodeMaintState {
 	exit_code?: number | null;
 	needs_reboot: boolean;
 	error?: string | null;
+	pre_boot_id?: string | null;
+	verified_boot_id?: string | null;
 	log: string[];
 }
 
@@ -818,6 +822,7 @@ export interface MaintenanceJob {
 		| 'awaiting_reboot'
 		| 'rebooting_peers'
 		| 'rebooting_controller'
+		| 'verifying_reboot'
 		| 'shutting_down_peers'
 		| 'shutting_down_controller'
 		| 'succeeded'

@@ -7,21 +7,24 @@
 //! `POST /api/maintenance/dismiss` to skip rebooting).
 
 use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use tokio::io::{AsyncBufReadExt, AsyncRead, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, BufReader};
 use tokio::process::Command;
 use tokio::sync::{broadcast, watch};
 
 use crate::api::App;
+use crate::config::write_atomic_json_0600;
 use crate::ssh::{candidate_targets, load_orbit_addresses};
 use crate::sys::hostname_short;
 
 const MAX_NODE_LOG_LINES: usize = 2000;
+const BOOT_PROBE_TIMEOUT: Duration = Duration::from_secs(8);
 
 fn now_millis() -> u64 {
     SystemTime::now()
@@ -77,6 +80,8 @@ pub enum MaintNodeStatus {
     Upgraded,
     Rebooting,
     Rebooted,
+    Verifying,
+    Verified,
     ShuttingDown,
     Shutdown,
     Failed,
@@ -91,11 +96,20 @@ impl MaintNodeStatus {
             Self::Upgraded => "upgraded",
             Self::Rebooting => "rebooting",
             Self::Rebooted => "rebooted",
+            Self::Verifying => "verifying",
+            Self::Verified => "verified",
             Self::ShuttingDown => "shutting_down",
             Self::Shutdown => "shutdown",
             Self::Failed => "failed",
             Self::Skipped => "skipped",
         }
+    }
+
+    fn is_in_progress(self) -> bool {
+        matches!(
+            self,
+            Self::Upgrading | Self::Rebooting | Self::Verifying | Self::ShuttingDown
+        )
     }
 }
 
@@ -113,6 +127,7 @@ pub enum MaintState {
     AwaitingReboot,
     RebootingPeers,
     RebootingController,
+    VerifyingReboot,
     ShuttingDownPeers,
     ShuttingDownController,
     Succeeded,
@@ -129,6 +144,7 @@ impl MaintState {
             Self::AwaitingReboot => "awaiting_reboot",
             Self::RebootingPeers => "rebooting_peers",
             Self::RebootingController => "rebooting_controller",
+            Self::VerifyingReboot => "verifying_reboot",
             Self::ShuttingDownPeers => "shutting_down_peers",
             Self::ShuttingDownController => "shutting_down_controller",
             Self::Succeeded => "succeeded",
@@ -145,6 +161,7 @@ impl MaintState {
                 | Self::UpgradingController
                 | Self::RebootingPeers
                 | Self::RebootingController
+                | Self::VerifyingReboot
                 | Self::ShuttingDownPeers
                 | Self::ShuttingDownController
         )
@@ -157,7 +174,7 @@ impl std::fmt::Display for MaintState {
     }
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct NodeMaintState {
     pub name: String,
     pub role: MaintRole,
@@ -166,10 +183,15 @@ pub struct NodeMaintState {
     pub exit_code: Option<i32>,
     pub needs_reboot: bool,
     pub error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pre_boot_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verified_boot_id: Option<String>,
+    #[serde(default)]
     pub log: Vec<String>,
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct MaintenanceJob {
     pub id: u64,
     pub kind: MaintJobKind,
@@ -201,11 +223,14 @@ struct Inner {
     current: Option<MaintenanceJob>,
     cancel_tx: Option<watch::Sender<Option<String>>>,
     lease: Option<crate::api::FleetLeaseGuard>,
+    pending_verify: Option<u64>,
 }
 
 pub struct Maintenance {
     inner: Mutex<Inner>,
     events: broadcast::Sender<MaintEvent>,
+    persist_path: Option<PathBuf>,
+    persist_lock: Mutex<()>,
 }
 
 impl Default for Maintenance {
@@ -213,6 +238,8 @@ impl Default for Maintenance {
         Self {
             inner: Mutex::new(Inner::default()),
             events: broadcast::channel(256).0,
+            persist_path: None,
+            persist_lock: Mutex::new(()),
         }
     }
 }
@@ -246,6 +273,164 @@ pub struct PowerRequest {
 pub type RebootRequest = PowerRequest;
 
 impl Maintenance {
+    /// Load any persisted maintenance job from `state_directory/maintenance.json` and reconcile
+    /// active states across an Uplink restart:
+    /// - `rebooting_controller` / `verifying_reboot` transition into `verifying_reboot` so
+    ///   `resume_pending_verification` polls every rebooted Spark for a fresh boot ID.
+    /// - `shutting_down_controller` reconciles cleanly to `succeeded` on next boot.
+    /// - `awaiting_reboot` is preserved intact so the operator can still inspect logs and confirm
+    ///   reboot, shutdown, or dismiss.
+    /// - Any other in-progress state (`upgrading_*`, `rebooting_peers`, `shutting_down_peers`)
+    ///   reconciles to `failed` ("interrupted by Uplink restart before completion").
+    pub fn open(state_directory: &Path) -> Self {
+        let persist_path = state_directory.join("maintenance.json");
+        let mut inner = Inner::default();
+
+        if let Ok(text) = std::fs::read_to_string(&persist_path) {
+            match serde_json::from_str::<MaintenanceJob>(&text) {
+                Ok(mut job) => {
+                    inner.next_id = job.id;
+                    let mut changed = false;
+                    match job.state {
+                        MaintState::RebootingController | MaintState::VerifyingReboot => {
+                            job.state = MaintState::VerifyingReboot;
+                            job.finished_at = None;
+                            job.error = None;
+                            for ns in job.nodes.values_mut() {
+                                if matches!(
+                                    ns.status,
+                                    MaintNodeStatus::Rebooting | MaintNodeStatus::Rebooted
+                                ) || (ns.role == MaintRole::Controller
+                                    && ns.status == MaintNodeStatus::Pending)
+                                {
+                                    ns.status = MaintNodeStatus::Verifying;
+                                }
+                            }
+                            inner.pending_verify = Some(job.id);
+                            changed = true;
+                        }
+                        MaintState::ShuttingDownController => {
+                            job.state = MaintState::Succeeded;
+                            job.finished_at = Some(now_millis());
+                            for ns in job.nodes.values_mut() {
+                                if ns.status == MaintNodeStatus::ShuttingDown {
+                                    ns.status = MaintNodeStatus::Shutdown;
+                                    if ns.log.len() >= MAX_NODE_LOG_LINES {
+                                        ns.log.remove(0);
+                                    }
+                                    ns.log.push(
+                                        "[chaldea] controller shutdown completed; Uplink restarted on next boot"
+                                            .to_owned(),
+                                    );
+                                }
+                            }
+                            changed = true;
+                        }
+                        MaintState::AwaitingReboot => {}
+                        state if state.is_active() => {
+                            job.state = MaintState::Failed;
+                            job.finished_at = Some(now_millis());
+                            job.any_failed = true;
+                            job.error =
+                                Some("interrupted by Uplink restart before completion".to_owned());
+                            for ns in job.nodes.values_mut() {
+                                if ns.status.is_in_progress() {
+                                    ns.status = MaintNodeStatus::Failed;
+                                    ns.error = Some("interrupted by Uplink restart".to_owned());
+                                    if ns.log.len() >= MAX_NODE_LOG_LINES {
+                                        ns.log.remove(0);
+                                    }
+                                    ns.log.push(
+                                        "[chaldea] interrupted: Uplink restarted before completion"
+                                            .to_owned(),
+                                    );
+                                }
+                            }
+                            changed = true;
+                        }
+                        _ => {}
+                    }
+                    if changed {
+                        persist_maint_file(&persist_path, &job);
+                    }
+                    inner.current = Some(job);
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        path = %persist_path.display(),
+                        error = %err,
+                        "could not parse persisted maintenance.json"
+                    );
+                    if let Ok(val) = serde_json::from_str::<Value>(&text)
+                        && let Some(id) = val.get("id").and_then(Value::as_u64)
+                    {
+                        inner.next_id = id;
+                    }
+                }
+            }
+        }
+
+        Self {
+            inner: Mutex::new(inner),
+            events: broadcast::channel(256).0,
+            persist_path: Some(persist_path),
+            persist_lock: Mutex::new(()),
+        }
+    }
+
+    fn persist_latest(&self) {
+        let Some(path) = &self.persist_path else {
+            return;
+        };
+        let _io = self.persist_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let snap = {
+            let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            inner.current.clone()
+        };
+        if let Some(job) = snap {
+            persist_maint_file(path, &job);
+        }
+    }
+
+    /// Persist or reconcile any active maintenance job right before Uplink shuts down gracefully.
+    /// `rebooting_controller`, `verifying_reboot`, `shutting_down_controller`, and
+    /// `awaiting_reboot` are preserved intact so the post-reboot/post-shutdown lifecycle completes
+    /// automatically on the next boot.
+    pub fn mark_shutdown_interrupted(&self) {
+        let snap = {
+            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(job) = inner.current.as_mut() else {
+                return;
+            };
+            match job.state {
+                MaintState::RebootingController
+                | MaintState::VerifyingReboot
+                | MaintState::ShuttingDownController
+                | MaintState::AwaitingReboot => Some(job.clone()),
+                state if state.is_active() => {
+                    job.state = MaintState::Failed;
+                    job.finished_at = Some(now_millis());
+                    job.any_failed = true;
+                    job.error = Some("interrupted by Uplink shutdown".to_owned());
+                    for ns in job.nodes.values_mut() {
+                        if ns.status.is_in_progress() {
+                            ns.status = MaintNodeStatus::Failed;
+                            ns.error = Some("interrupted by Uplink shutdown".to_owned());
+                        }
+                    }
+                    let snap = job.clone();
+                    inner.lease = None;
+                    inner.cancel_tx = None;
+                    Some(snap)
+                }
+                _ => None,
+            }
+        };
+        if snap.is_some() {
+            self.persist_latest();
+        }
+    }
+
     pub fn snapshot(&self) -> Option<MaintenanceJob> {
         self.inner.lock().unwrap().current.clone()
     }
@@ -287,6 +472,7 @@ impl Maintenance {
             }
             snap
         };
+        self.persist_latest();
         self.emit_state(&snap);
         Some(snap)
     }
@@ -353,8 +539,15 @@ impl Maintenance {
             inner.cancel_tx = None;
             snap
         };
+        self.persist_latest();
         self.emit_state(&snap);
         Ok(snap)
+    }
+}
+
+fn persist_maint_file(path: &Path, job: &MaintenanceJob) {
+    if let Err(err) = write_atomic_json_0600(path, job) {
+        tracing::warn!(path = %path.display(), error = %err, "failed to persist maintenance.json");
     }
 }
 
@@ -563,6 +756,8 @@ fn build_node_states(
                 exit_code: None,
                 needs_reboot: false,
                 error: None,
+                pre_boot_id: None,
+                verified_boot_id: None,
                 log: Vec::new(),
             },
         );
@@ -580,6 +775,8 @@ fn build_node_states(
                 exit_code: None,
                 needs_reboot: false,
                 error: None,
+                pre_boot_id: None,
+                verified_boot_id: None,
                 log: Vec::new(),
             },
         );
@@ -653,6 +850,7 @@ pub async fn start_update(
         inner.lease = Some(lease);
         job
     };
+    app.maint.persist_latest();
     app.maint.emit_state(&job);
     audit_maint(app, &job, "maintenance_update_requested").await;
 
@@ -748,10 +946,18 @@ async fn dispatch_power(
         if let Some(cur) = &inner.current
             && cur.state.is_active()
         {
-            return Err(MaintError::Conflict(format!(
-                "maintenance job {} is already running ({})",
-                cur.id, cur.state
-            )));
+            // Post-reboot readiness verification only polls SSH/boot_id (no firmware or package
+            // writes in flight), so an emergency UPS shutdown can cancel it immediately.
+            if ups_emergency && cur.state == MaintState::VerifyingReboot {
+                if let Some(tx) = &inner.cancel_tx {
+                    let _ = tx.send(Some("ups-monitor".to_owned()));
+                }
+            } else {
+                return Err(MaintError::Conflict(format!(
+                    "maintenance job {} is already running ({})",
+                    cur.id, cur.state
+                )));
+            }
         }
 
         if let Some(job) = inner
@@ -919,6 +1125,7 @@ async fn dispatch_power(
         )
         .await;
     }
+    app.maint.persist_latest();
     app.maint.emit_state(&job);
     audit_maint(app, &job, audit_event).await;
 
@@ -1078,6 +1285,403 @@ async fn run_upgrade_pipeline(
     }
 }
 
+#[derive(Clone, Debug)]
+struct BootProbe {
+    boot_id: String,
+    uptime_secs: Option<f64>,
+}
+
+fn parse_boot_probe_output(stdout: &str) -> Option<BootProbe> {
+    let mut lines = stdout.lines().map(str::trim).filter(|l| !l.is_empty());
+    let boot_id = lines.next()?.to_owned();
+    let uptime_secs = lines
+        .next()
+        .and_then(|l| l.split_whitespace().next())
+        .and_then(|w| w.parse::<f64>().ok())
+        .filter(|v| v.is_finite() && *v >= 0.0);
+    Some(BootProbe {
+        boot_id,
+        uptime_secs,
+    })
+}
+
+async fn run_bounded_probe_command(mut cmd: Command, timeout: Duration) -> Option<String> {
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
+    #[cfg(unix)]
+    #[allow(unsafe_code)]
+    unsafe {
+        cmd.pre_exec(|| {
+            if libc::setpgid(0, 0) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let mut child = cmd.spawn().ok()?;
+    let mut stdout = child.stdout.take()?;
+    let result = tokio::time::timeout(timeout, async {
+        let mut out = Vec::new();
+        let (status, _) = tokio::try_join!(child.wait(), stdout.read_to_end(&mut out))?;
+        Ok::<_, std::io::Error>((status, out))
+    })
+    .await;
+    match result {
+        Ok(Ok((status, out))) if status.success() => {
+            Some(String::from_utf8_lossy(&out).into_owned())
+        }
+        Ok(_) => None,
+        Err(_) => {
+            #[cfg(unix)]
+            if let Some(pid) = child.id() {
+                #[allow(unsafe_code)]
+                unsafe {
+                    let _ = libc::kill(-(pid as libc::pid_t), libc::SIGKILL);
+                }
+            }
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            None
+        }
+    }
+}
+
+async fn probe_node_boot_id(app: &App, node: &str, role: MaintRole) -> Option<BootProbe> {
+    if !app.config.maintenance.verify_boot_cmd.is_empty() {
+        let words = &app.config.maintenance.verify_boot_cmd;
+        let mut cmd = Command::new(&words[0]);
+        cmd.args(&words[1..]).arg(node);
+        let out = run_bounded_probe_command(cmd, BOOT_PROBE_TIMEOUT).await?;
+        return parse_boot_probe_output(&out);
+    }
+
+    if role == MaintRole::Controller {
+        let boot_id = std::fs::read_to_string("/proc/sys/kernel/random/boot_id")
+            .ok()?
+            .trim()
+            .to_owned();
+        if boot_id.is_empty() {
+            return None;
+        }
+        let uptime_secs = std::fs::read_to_string("/proc/uptime")
+            .ok()
+            .and_then(|s| {
+                s.split_whitespace()
+                    .next()
+                    .and_then(|w| w.parse::<f64>().ok())
+            })
+            .filter(|v| v.is_finite() && *v >= 0.0);
+        return Some(BootProbe {
+            boot_id,
+            uptime_secs,
+        });
+    }
+
+    let orbit_addrs = load_orbit_addresses(
+        app.config
+            .ssh
+            .orbit_config
+            .as_deref()
+            .or(app.config.orbit_config.as_deref()),
+    );
+    let candidates = candidate_targets(node, &app.config.ssh, &orbit_addrs);
+    for target in candidates {
+        let mut cmd = Command::new("ssh");
+        cmd.args([
+            "-n",
+            "-o",
+            "BatchMode=yes",
+            "-o",
+            "ConnectTimeout=5",
+            "-o",
+            "ServerAliveInterval=5",
+            "-o",
+            "ServerAliveCountMax=1",
+            "-o",
+            "StrictHostKeyChecking=accept-new",
+            "-o",
+            "LogLevel=ERROR",
+            "--",
+            &target,
+            "cat /proc/sys/kernel/random/boot_id && cut -d' ' -f1 /proc/uptime",
+        ]);
+        if let Some(out) = run_bounded_probe_command(cmd, BOOT_PROBE_TIMEOUT).await
+            && let Some(probe) = parse_boot_probe_output(&out)
+        {
+            return Some(probe);
+        }
+    }
+    None
+}
+
+async fn capture_pre_boot_ids(app: &Arc<App>, id: u64, peers: &[String], controller: Option<&str>) {
+    let mut targets: Vec<(String, MaintRole)> =
+        peers.iter().map(|n| (n.clone(), MaintRole::Peer)).collect();
+    if let Some(ctrl) = controller {
+        targets.push((ctrl.to_owned(), MaintRole::Controller));
+    }
+    let mut handles = Vec::with_capacity(targets.len());
+    for (node, role) in targets {
+        let app2 = app.clone();
+        handles.push(tokio::spawn(async move {
+            let probe = probe_node_boot_id(&app2, &node, role).await;
+            (node, probe)
+        }));
+    }
+    let mut captured = Vec::new();
+    for h in handles {
+        if let Ok((node, Some(probe))) = h.await {
+            captured.push((node, probe.boot_id));
+        }
+    }
+    if !captured.is_empty() {
+        app.maint.update_job(id, |j| {
+            for (node, boot_id) in captured {
+                if let Some(ns) = j.nodes.get_mut(&node) {
+                    ns.pre_boot_id = Some(boot_id);
+                }
+            }
+        });
+    }
+}
+
+/// Resume post-reboot readiness verification if Uplink restarted while a fleet/controller reboot
+/// was in flight (`rebooting_controller` or `verifying_reboot` in `state_dir/maintenance.json`).
+/// Idempotent — safe to call once at startup (or in tests).
+pub fn resume_pending_verification(app: Arc<App>) {
+    let pending_id = {
+        let mut inner = app.maint.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.pending_verify.take()
+    };
+    let Some(id) = pending_id else {
+        return;
+    };
+
+    if app.config.maintenance.verify_reboot_timeout_seconds == 0 {
+        let _ = app.maint.update_job(id, |j| {
+            for ns in j.nodes.values_mut() {
+                if ns.status == MaintNodeStatus::Verifying {
+                    ns.status = MaintNodeStatus::Rebooted;
+                }
+            }
+            j.finished_at = Some(now_millis());
+            j.state = if j.any_failed {
+                MaintState::Failed
+            } else {
+                MaintState::Succeeded
+            };
+        });
+        return;
+    }
+
+    let (cancel_tx, cancel_rx) = watch::channel(None);
+    {
+        let mut inner = app.maint.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.cancel_tx = Some(cancel_tx);
+        if inner.lease.is_none() {
+            inner.lease = app
+                .fleet_lease
+                .try_acquire("maintenance", "verifying fleet reboot")
+                .ok();
+        }
+    }
+    tokio::spawn(run_reboot_verification(app, id, cancel_rx));
+}
+
+async fn run_reboot_verification(
+    app: Arc<App>,
+    id: u64,
+    mut cancel_rx: watch::Receiver<Option<String>>,
+) {
+    let timeout_secs = app.config.maintenance.verify_reboot_timeout_seconds.max(1);
+    let poll_secs = app.config.maintenance.verify_reboot_poll_seconds.max(1);
+    let started = Instant::now();
+    let deadline = started + Duration::from_secs(timeout_secs);
+    let poll_interval = Duration::from_secs(poll_secs);
+
+    loop {
+        let cancelled = cancel_rx.borrow().clone();
+        if let Some(by) = cancelled {
+            finish_cancelled(&app, id, &by).await;
+            return;
+        }
+
+        // Gather nodes still awaiting post-reboot verification.
+        let pending: Vec<(String, MaintRole, Option<String>)> = {
+            let Some(job) = app.maint.snapshot().filter(|j| j.id == id) else {
+                return;
+            };
+            job.order
+                .iter()
+                .filter_map(|name| job.nodes.get(name))
+                .filter(|ns| {
+                    matches!(
+                        ns.status,
+                        MaintNodeStatus::Verifying
+                            | MaintNodeStatus::Rebooted
+                            | MaintNodeStatus::Rebooting
+                    )
+                })
+                .map(|ns| (ns.name.clone(), ns.role, ns.pre_boot_id.clone()))
+                .collect()
+        };
+
+        if pending.is_empty() {
+            break;
+        }
+
+        let elapsed_secs = started.elapsed().as_secs_f64();
+        let mut handles = Vec::with_capacity(pending.len());
+        for (node, role, pre_boot_id) in pending {
+            let app2 = app.clone();
+            handles.push(tokio::spawn(async move {
+                let probe = probe_node_boot_id(&app2, &node, role).await;
+                (node, pre_boot_id, probe)
+            }));
+        }
+
+        let mut verified_nodes: Vec<(String, BootProbe)> = Vec::new();
+        for h in handles {
+            if let Ok((node, pre_boot_id, Some(probe))) = h.await {
+                let is_fresh = match pre_boot_id.as_deref() {
+                    Some(old) => !probe.boot_id.is_empty() && probe.boot_id != old,
+                    None => match probe.uptime_secs {
+                        Some(u) => u <= elapsed_secs + 120.0,
+                        None => elapsed_secs >= poll_secs as f64,
+                    },
+                };
+                if is_fresh {
+                    verified_nodes.push((node, probe));
+                }
+            }
+        }
+
+        if !verified_nodes.is_empty() {
+            let log_lines: Vec<(String, String)> = verified_nodes
+                .iter()
+                .map(|(node, probe)| {
+                    let up = probe
+                        .uptime_secs
+                        .map(|u| format!(", uptime={u:.0}s"))
+                        .unwrap_or_default();
+                    (
+                        node.clone(),
+                        format!(
+                            "[chaldea] node back online after reboot (boot_id={}{up})",
+                            probe.boot_id
+                        ),
+                    )
+                })
+                .collect();
+            for (node, line) in log_lines {
+                app.maint.push_line(id, &node, line);
+            }
+            app.maint.update_job(id, |j| {
+                for (node, probe) in &verified_nodes {
+                    if let Some(ns) = j.nodes.get_mut(node) {
+                        ns.status = MaintNodeStatus::Verified;
+                        ns.verified_boot_id = Some(probe.boot_id.clone());
+                        ns.error = None;
+                    }
+                }
+            });
+        }
+
+        // Check if any nodes remain unverified.
+        let any_left = app.maint.snapshot().is_some_and(|j| {
+            j.id == id
+                && j.nodes.values().any(|ns| {
+                    matches!(
+                        ns.status,
+                        MaintNodeStatus::Verifying
+                            | MaintNodeStatus::Rebooted
+                            | MaintNodeStatus::Rebooting
+                    )
+                })
+        });
+        if !any_left {
+            break;
+        }
+
+        let now = Instant::now();
+        if now >= deadline {
+            app.maint.update_job(id, |j| {
+                for ns in j.nodes.values_mut() {
+                    if matches!(
+                        ns.status,
+                        MaintNodeStatus::Verifying
+                            | MaintNodeStatus::Rebooted
+                            | MaintNodeStatus::Rebooting
+                    ) {
+                        ns.status = MaintNodeStatus::Failed;
+                        ns.error = Some(format!(
+                            "reboot verification timed out after {timeout_secs}s (node did not return with a fresh boot)"
+                        ));
+                    }
+                }
+            });
+            break;
+        }
+
+        let wait_for = poll_interval.min(deadline.saturating_duration_since(now));
+        tokio::select! {
+            _ = tokio::time::sleep(wait_for) => {}
+            _ = async { let _ = cancel_rx.wait_for(|v| v.is_some()).await; } => {
+                let cancelled = cancel_rx.borrow().clone();
+                if let Some(by) = cancelled {
+                    finish_cancelled(&app, id, &by).await;
+                    return;
+                }
+            }
+        }
+    }
+
+    if let Some(snap) = app.maint.update_job(id, |j| {
+        j.finished_at = Some(now_millis());
+        if j.any_failed {
+            j.state = MaintState::Failed;
+            if j.error.is_none() {
+                j.error =
+                    Some("one or more Sparks failed post-reboot readiness verification".to_owned());
+            }
+        } else {
+            j.state = MaintState::Succeeded;
+        }
+    }) {
+        let ev = if snap.state == MaintState::Succeeded {
+            "maintenance_reboot_verified"
+        } else {
+            "maintenance_reboot_verify_timeout"
+        };
+        audit_maint(&app, &snap, ev).await;
+        if app.config.notify.on_maintenance_ready {
+            let (title, priority, tags, body) = if snap.state == MaintState::Succeeded {
+                (
+                    "Chaldea: Fleet reboot verified — all Sparks back online",
+                    "default",
+                    "white_check_mark",
+                    format!(
+                        "Verified fresh boot across {} Spark node(s).",
+                        snap.order.len()
+                    ),
+                )
+            } else {
+                (
+                    "Chaldea: Fleet reboot verification timed out",
+                    "high",
+                    "warning,rotating_light",
+                    snap.error
+                        .clone()
+                        .unwrap_or_else(|| "one or more Sparks did not return after reboot".into()),
+                )
+            };
+            let _ = crate::notify::send(&app.config.notify, title, priority, tags, &body).await;
+        }
+    }
+}
+
 async fn run_power_pipeline(
     app: Arc<App>,
     id: u64,
@@ -1091,6 +1695,19 @@ async fn run_power_pipeline(
         PowerAction::Shutdown => app.config.maintenance.shutdown_cmd.clone(),
     };
     let timeout = Duration::from_secs(60);
+    let verify_after_reboot =
+        action == PowerAction::Reboot && app.config.maintenance.verify_reboot_timeout_seconds > 0;
+
+    // 0. For reboots with verification enabled, snapshot pre-reboot boot IDs before dispatching.
+    if verify_after_reboot {
+        capture_pre_boot_ids(&app, id, &peers, controller.as_deref()).await;
+    }
+
+    let cancelled = cancel_rx.borrow().clone();
+    if let Some(by) = cancelled {
+        finish_cancelled(&app, id, &by).await;
+        return;
+    }
 
     // 1. Dispatch power action to all peers first (`3, 2, 1`).
     if !peers.is_empty() {
@@ -1147,6 +1764,33 @@ async fn run_power_pipeline(
     if let Some(by) = cancelled {
         finish_cancelled(&app, id, &by).await;
         return;
+    }
+
+    // 3. For reboots with verification enabled (and at least one node dispatched), transition to
+    //    `verifying_reboot` and poll until every rebooted Spark confirms a fresh boot ID (survives
+    //    controller restart via `state_dir/maintenance.json`).
+    if verify_after_reboot {
+        let entering_verify = app.maint.update_job(id, |j| {
+            let any_rebooted = j
+                .nodes
+                .values()
+                .any(|n| n.status == MaintNodeStatus::Rebooted);
+            if any_rebooted {
+                j.state = MaintState::VerifyingReboot;
+                for ns in j.nodes.values_mut() {
+                    if ns.status == MaintNodeStatus::Rebooted {
+                        ns.status = MaintNodeStatus::Verifying;
+                    }
+                }
+            }
+        });
+        if let Some(snap) = entering_verify
+            && snap.state == MaintState::VerifyingReboot
+        {
+            audit_maint(&app, &snap, "maintenance_reboot_dispatched").await;
+            run_reboot_verification(app, id, cancel_rx).await;
+            return;
+        }
     }
 
     if let Some(snap) = app.maint.update_job(id, |j| {

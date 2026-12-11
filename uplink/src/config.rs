@@ -2,9 +2,11 @@
 
 use std::collections::BTreeMap;
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use crate::Failure;
 
@@ -471,6 +473,15 @@ pub struct MaintenanceConfig {
     pub shutdown_cmd: Vec<String>,
     /// Maximum seconds one node's upgrade step may take.
     pub timeout_seconds: u64,
+    /// Maximum seconds to poll rebooted Sparks for a fresh boot ID (`0` disables post-reboot
+    /// readiness verification) [default: `300`].
+    pub verify_reboot_timeout_seconds: u64,
+    /// Seconds between post-reboot readiness poll attempts (clamped `>= 1`) [default: `5`].
+    pub verify_reboot_poll_seconds: u64,
+    /// Optional custom boot-ID probe command (`[prog, arg..., <node>]` returning line 1 = boot ID,
+    /// optional line 2 = uptime seconds). Empty uses `/proc/sys/kernel/random/boot_id` locally and
+    /// over SSH on peers.
+    pub verify_boot_cmd: Vec<String>,
     /// Optional explicit list of nodes to update; empty auto-discovers all Orbit nodes.
     pub nodes: Vec<String>,
 }
@@ -497,6 +508,9 @@ impl Default for MaintenanceConfig {
                 "shutdown".into(),
             ],
             timeout_seconds: 1800,
+            verify_reboot_timeout_seconds: 300,
+            verify_reboot_poll_seconds: 5,
+            verify_boot_cmd: Vec::new(),
             nodes: Vec::new(),
         }
     }
@@ -1026,6 +1040,57 @@ impl Config {
         }
         Ok(report.config)
     }
+}
+
+static ATOMIC_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+/// Atomically persist `value` as pretty JSON to `path` with mode `0600` (created with `0600`
+/// from the start using `O_EXCL` on a unique sibling temp file so there is no world-readable
+/// window and concurrent writers never collide).
+pub(crate) fn write_atomic_json_0600<T: Serialize>(path: &Path, value: &T) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let bytes = serde_json::to_vec_pretty(value)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("state.json");
+    let seq = ATOMIC_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = path.with_file_name(format!(".{file_name}.tmp.{}.{seq}", std::process::id()));
+
+    #[cfg(unix)]
+    let mut file = {
+        use std::os::unix::fs::OpenOptionsExt;
+        fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&tmp)?
+    };
+    #[cfg(not(unix))]
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&tmp)?;
+
+    let write_res = file.write_all(&bytes).and_then(|()| file.sync_all());
+    drop(file);
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp);
+        return Err(err);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
+    }
+    if let Err(err) = fs::rename(&tmp, path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(err);
+    }
+    Ok(())
 }
 
 #[cfg(test)]

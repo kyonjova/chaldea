@@ -2440,6 +2440,7 @@ class MockCluster {
 				'upgrading_controller',
 				'rebooting_peers',
 				'rebooting_controller',
+				'verifying_reboot',
 				'shutting_down_peers',
 				'shutting_down_controller'
 			];
@@ -2547,12 +2548,28 @@ class MockCluster {
 							: '[spark-update] spark-0 back online · Uplink reconnected'
 					);
 				}
+				if (action === 'reboot') {
+					job.state = 'verifying_reboot';
+					for (const n of targetOrder) {
+						job.nodes[n].status = 'verifying';
+					}
+					this.emitMaint('state', job);
+					await new Promise((r) => setTimeout(r, 900));
+					for (const n of targetOrder) {
+						job.nodes[n].status = 'verified';
+						job.nodes[n].verified_boot_id = `mock-boot-${Date.now().toString(16)}`;
+						this.appendMaintLog(
+							n,
+							`[chaldea] node back online after reboot (boot_id=${job.nodes[n].verified_boot_id}, uptime=14s)`
+						);
+					}
+				}
 				job.state = 'succeeded';
 				job.finished_at = Date.now();
 				this.emitMaint('state', job);
 				this.pushAudit({
 					category: 'maintenance',
-					event: action === 'shutdown' ? 'maintenance_shutdown_dispatched' : 'maintenance_reboot_dispatched',
+					event: action === 'shutdown' ? 'maintenance_shutdown_dispatched' : 'maintenance_reboot_verified',
 					key: 'operator'
 				});
 			})();

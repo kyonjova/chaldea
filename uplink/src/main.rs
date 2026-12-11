@@ -1213,6 +1213,7 @@ async fn serve(directory: PathBuf, state_dir: PathBuf, uplink: Uplink) -> Result
         .with_self_metrics(self_metrics.clone())
         .with_config_warnings(config_warnings),
     );
+    maint::resume_pending_verification(app.clone());
     {
         let services = app.services.clone();
         let orbit_cfg = orbit_config.clone();
@@ -1367,6 +1368,9 @@ async fn serve(directory: PathBuf, state_dir: PathBuf, uplink: Uplink) -> Result
     };
     tokio::join!(op_drain, openai_drain);
     app_shutdown.control.mark_shutdown_interrupted();
+    app_shutdown.maint.mark_shutdown_interrupted();
+    app_shutdown.flare_update.mark_shutdown_interrupted();
+    app_shutdown.catalog.mark_shutdown_interrupted();
     for task in supervised_tasks {
         task.abort();
     }
