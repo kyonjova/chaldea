@@ -217,6 +217,8 @@ Two-stage atomic rollout (`resolving` → `building` all Sparks in parallel → 
 | `/api/flare-update/cancel` | `POST` | `admin` | Cancels an active fleet HyperFlare update job (`202 Accepted`). |
 | `/api/flare-update/stream` | `GET` | `read` | **SSE (`state`, `line`).** Streams live job state transitions and per-node build/install/verify log lines. |
 
+> **Operator notes:** `git@` remote URLs run with `StrictHostKeyChecking=yes` (`BatchMode=yes`), so target SSH hosts must be pre-seeded in `~/.ssh/known_hosts` on the controller. `~/.local/bin/.chaldea-flare-built-sha` records both the built commit SHA and binary SHA-256; hand-rebuilding `flare` outside Chaldea will report `binary-modified` until `chaldea-flare-update install` (or a Fleet Flare Update) refreshes the marker.
+
 ---
 
 ## 10. Activity & Audit Timeline

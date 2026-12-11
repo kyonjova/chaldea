@@ -802,9 +802,15 @@ pub fn compute_fleet_parity(
                     && !built.is_empty()
                     && !shas_match(built, sha)
                 {
-                    mismatches.push(format!(
-                        "{name}: installed flare binary ({built}) differs from checked-out repo ({sha}) — rebuild needed"
-                    ));
+                    if built == "binary-modified" {
+                        mismatches.push(format!(
+                            "{name}: installed flare binary changed outside Chaldea (binary-modified; repo at {sha}) — re-run `chaldea-flare-update install` or trigger a Fleet Flare Update to refresh"
+                        ));
+                    } else {
+                        mismatches.push(format!(
+                            "{name}: installed flare binary ({built}) differs from checked-out repo ({sha}) — rebuild needed"
+                        ));
+                    }
                 }
             }
             _ => mismatches.push(format!("{name}: missing core git SHA")),
