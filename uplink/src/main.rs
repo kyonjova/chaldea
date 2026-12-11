@@ -1513,6 +1513,7 @@ fn run(cli: Cli) -> Result<ExitCode, Failure> {
         }
         Command::Restore(args) => {
             let pid = running_pid(&state_dir);
+            let archive_display = args.archive.display().to_string();
             let report = backup::run_restore(
                 &directory,
                 &state_dir,
@@ -1525,7 +1526,8 @@ fn run(cli: Cli) -> Result<ExitCode, Failure> {
             )?;
             if report.dry_run {
                 println!(
-                    "Dry-run verified: {} v{} (created_at={}, host={}, {} files)",
+                    "Dry-run verified: {} ({} v{}, created_at={}, host={}, {} files)",
+                    archive_display,
                     report.manifest.format,
                     report.manifest.version,
                     report.manifest.created_at,
@@ -1551,8 +1553,9 @@ fn run(cli: Cli) -> Result<ExitCode, Failure> {
                 }
             } else {
                 println!(
-                    "Restored {} file(s) from {} backup (created_at={}, host={})",
+                    "Restored {} file(s) from {} ({} backup, created_at={}, host={})",
                     report.restored_files.len(),
+                    archive_display,
                     report.manifest.format,
                     report.manifest.created_at,
                     report.manifest.hostname

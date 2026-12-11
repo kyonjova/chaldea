@@ -52,6 +52,8 @@ pub struct ManifestFile {
     pub archive_path: String,
     pub sha256: String,
     pub size: u64,
+    /// Informational POSIX mode recorded at backup time; `run_restore` deliberately ignores this
+    /// field and enforces the strict allowlist modes (`0600` secrets, `0644` public certs).
     pub mode: u32,
 }
 
@@ -401,6 +403,9 @@ fn append_tar_file(
     Ok(())
 }
 
+/// Parse a POSIX USTAR octal header field. Intentionally lenient with leading/trailing ASCII
+/// whitespace (real `tar` implementations space-pad octal fields) while still rejecting any
+/// non-octal characters.
 fn parse_octal(field: &[u8]) -> Result<u64, Failure> {
     let end = field.iter().position(|&b| b == 0).unwrap_or(field.len());
     let s = std::str::from_utf8(&field[..end])
@@ -616,7 +621,8 @@ fn gzip_compress_to_0600_file(tar_bytes: &[u8], dest: &Path, force: bool) -> Res
 }
 
 fn gzip_decompress_bounded(archive: &Path) -> Result<Vec<u8>, Failure> {
-    let meta = fs::metadata(archive)
+    ensure_not_symlink(archive)?;
+    let meta = fs::symlink_metadata(archive)
         .map_err(|e| format!("cannot read backup archive {}: {e}", archive.display()))?;
     if !meta.is_file() {
         return Err(format!("backup archive {} is not a regular file", archive.display()).into());
@@ -1080,6 +1086,7 @@ pub fn run_restore(
     let mut backup_dir: Option<PathBuf> = None;
     if !existing_conflicts.is_empty() {
         let bak_root = allocate_bak_dir(config_dir, now_unix_secs())?;
+        let mut snapshotted = 0usize;
         for (_, root, rel, dest_path, _, _) in &plan {
             if !dest_path.exists() {
                 continue;
@@ -1088,15 +1095,53 @@ pub fn run_restore(
                 DestRoot::Config => bak_root.join("config").join(rel),
                 DestRoot::State => bak_root.join("state").join(rel),
             };
-            let existing_bytes = fs::read(dest_path)?;
-            write_atomic_bytes(&sub, &existing_bytes, 0o600)?;
+            let existing_bytes = match fs::read(dest_path) {
+                Ok(b) => b,
+                Err(e) => {
+                    if snapshotted == 0 {
+                        let _ = fs::remove_dir_all(&bak_root);
+                    }
+                    return Err(format!(
+                        "failed reading {} for pre-restore snapshot: {e}",
+                        dest_path.display()
+                    )
+                    .into());
+                }
+            };
+            if let Err(e) = write_atomic_bytes(&sub, &existing_bytes, 0o600) {
+                if snapshotted == 0 {
+                    let _ = fs::remove_dir_all(&bak_root);
+                }
+                return Err(format!(
+                    "failed writing pre-restore snapshot to {}: {e}",
+                    sub.display()
+                )
+                .into());
+            }
+            snapshotted += 1;
         }
         backup_dir = Some(bak_root);
     }
 
-    // Atomically write every verified file with strict permissions.
-    for (_, _, _, dest_path, mode, data) in &plan {
-        write_atomic_bytes(dest_path, data, *mode)?;
+    // Atomically write every verified file with strict permissions; on partial failure report
+    // exactly which files were already written and where the `.bak` snapshot lives.
+    let mut written: Vec<&str> = Vec::with_capacity(plan.len());
+    for (archive_path, _, _, dest_path, mode, data) in &plan {
+        if let Err(e) = write_atomic_bytes(dest_path, data, *mode) {
+            let mut detail = format!("{e}");
+            if !written.is_empty() {
+                detail.push_str(&format!(
+                    "; {} file(s) already restored ({})",
+                    written.len(),
+                    written.join(", ")
+                ));
+            }
+            if let Some(bak) = &backup_dir {
+                detail.push_str(&format!("; originals preserved in {}", bak.display()));
+            }
+            return Err(detail.into());
+        }
+        written.push(archive_path.as_str());
     }
 
     Ok(RestoreReport {
@@ -1523,7 +1568,7 @@ mod tests {
             &target_state,
             None,
             RestoreOptions {
-                archive: valid_archive,
+                archive: valid_archive.clone(),
                 force: true,
                 dry_run: false,
             },
@@ -1532,6 +1577,23 @@ mod tests {
         .to_string();
         assert!(err.contains("symlink"), "{err}");
         assert_eq!(fs::read_to_string(&outside).unwrap(), "DO NOT OVERWRITE");
+
+        // 7. Symlinked archive input is refused symmetrically with output symlinks (M-1).
+        let link_archive = root.join("link-valid.tar.gz");
+        std::os::unix::fs::symlink(&valid_archive, &link_archive).unwrap();
+        let err = run_restore(
+            &root.join("fresh-sym-cfg"),
+            &root.join("fresh-sym-state"),
+            None,
+            RestoreOptions {
+                archive: link_archive,
+                force: false,
+                dry_run: true,
+            },
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("symlink"), "{err}");
 
         let _ = fs::remove_dir_all(&root);
     }
