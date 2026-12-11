@@ -420,7 +420,7 @@ Response (`201 Created`):
 
 ### Server-Sent Events (SSE) Formats
 
-- **`GET /api/metrics/stream`**: `event: sample` — JSON live snapshot (`cluster`, `at`, `groups`, `nodes`, optional `comfy`, `services`, and `ups: { live }`, matching `GET /api/metrics` without `series`).
+- **`GET /api/metrics/stream`**: `event: sample` — JSON live snapshot (`cluster`, `at`, `groups`, `nodes`, optional `comfy`, `services`, and `ups: { live }`, matching `GET /api/metrics` without `series`; `ups.live` is sent on the initial frame and refreshed on each 1 Hz Flare metrics tick).
 - **`GET /api/operation/stream`** & **`GET /api/benchmark/stream`**:
   ```text
   event: state

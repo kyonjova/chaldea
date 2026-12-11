@@ -1828,12 +1828,15 @@ mod tests {
             "disabled UPS must omit header wattage: {plain_no_ups}"
         );
 
-        // R2: standard node card still displays disk free even when GPU memory_total is 0.
+        // R2 / D1: standard node card still displays a dedicated `DISK … free` row on one line
+        // even when GPU memory_total is 0 (distinct from the host I/O strip and KV min-free row).
         st.nodes[0].gpus[0].memory_total = 0;
         let plain_zero_mem = render_plain(&st);
         assert!(
-            plain_zero_mem.contains("DISK") && plain_zero_mem.contains("free"),
-            "R2: disk free must render even when memory_total == 0: {plain_zero_mem}"
+            plain_zero_mem
+                .lines()
+                .any(|l| l.contains("DISK") && l.contains("free")),
+            "R2: disk free must render on a single DISK row when memory_total == 0: {plain_zero_mem}"
         );
     }
 }

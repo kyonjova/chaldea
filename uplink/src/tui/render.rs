@@ -829,6 +829,14 @@ fn render_node_card(
                 ts,
                 RESET
             ));
+        } else if let Some(disk) = node.disk_free {
+            body.push(format!(
+                "{}{}DISK{} {} free",
+                fg(t.subtext),
+                BOLD,
+                RESET,
+                fmt_bytes_gib(disk),
+            ));
         }
 
         let wave_w = inner_w.saturating_sub(6).max(10);

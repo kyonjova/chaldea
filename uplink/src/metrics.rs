@@ -942,7 +942,8 @@ impl Store {
             }
             // Anchor the UPS history window to the latest available clock (max of the newest UPS
             // poll and the newest Flare watch sample) so `/api/metrics` works even before the first
-            // Flare tick arrives (`inner.at == 0`).
+            // Flare tick arrives (`inner.at == 0`); when `inner.at == 0` a stalled UPS returns its
+            // last recorded window relative to its final poll timestamp.
             let ups_now = inner
                 .ups_points
                 .back()
