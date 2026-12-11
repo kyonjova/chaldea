@@ -11,15 +11,18 @@ fabric-topology awareness; manage auxiliary GPU services; browse recipes &
 published FLARE cores; schedule off-hours quiet windows; protect the fleet on
 UPS battery events; and keep every node updated safely.
 
-- **`uplink/` (`chaldea` binary)** — Rust 2024 backend daemon (~20–28 MiB
-  steady-state RSS on a 2-worker Tokio runtime so unified memory stays free for
-  KV cache) + **`chaldea top`** Corona-inspired terminal cockpit (4-Spark
-  ultra-compact layout, `[v]` multi-node services modal, `[d]` graceful drain,
-  `!RDMA DOWN` and `OOM (137)` alerts). **Feature-complete (163 tests).**
-- **`aurora/`** — Responsive desktop & mobile web dashboard (SvelteKit +
-  Tailwind CSS v4 + uPlot, Docker Compose ready with `.env.example`) backed by
-  Uplink's HTTP & SSE API with first-run single-admin auth and optional
-  server-side NUT UPS power controls. **Implemented.**
+- **`uplink/` (`chaldea` binary)** — Single Rust 2024 binary (**15.8 MiB**
+  stripped / **21.3 MiB** unstripped, **6.3 MiB** gzipped; measured **~16.5 MiB
+  VmRSS** / **1.6 MiB private heap** and **0.3% CPU** on a 2-worker Tokio
+  runtime under active API polling so unified memory stays free for KV cache) +
+  **`chaldea top`** Corona-inspired terminal cockpit (4-Spark ultra-compact
+  layout, `[v]` multi-node services modal, `[d]` graceful drain, `!RDMA DOWN`,
+  `!RDMA ERR/RETX`, and `OOM (137)` alerts). **163 Rust tests passing.**
+- **`aurora/`** — Responsive desktop & mobile web dashboard (**4.8 MiB**
+  compiled `adapter-node` bundle; SvelteKit + Tailwind CSS v4 + uPlot, Docker
+  Compose ready with `.env.example`) backed by Uplink's HTTP & SSE API with
+  first-run single-admin auth, dry-run confirmation previews, and optional
+  server-side NUT UPS power controls. **6 Aurora server tests passing.**
 
 ---
 
@@ -30,11 +33,14 @@ UPS battery events; and keep every node updated safely.
   wire protocol (v7/v6) using `~/.config/flare/orbit.toml` and `controller.key`
   (`orbit_backend = "auto"`). Never edits `orbit.toml` directly (`--persistent`
   and `flare orbit rm` delegate ownership to Flare).
-- **Deep Inference & Hardware Telemetry:** Direct rank-0 `/v1/models` and
-  Prometheus `/metrics` scraping (step latency, per-depth MTP acceptance, CUDA
-  graphs, prefix cache, dynamically detected **Engram/PLE** & **lossless KV
-  codec** metrics), local `/proc` + `hwmon` + runtime `dlopen` NVML, ConnectX-7
-  RDMA throughput + link state/speed, and multiplexed SSH peer-node telemetry.
+- **Deep Inference, RDMA & Prometheus Telemetry:** Direct rank-0 `/v1/models`
+  and Prometheus `/metrics` scraping (step latency, per-depth MTP acceptance,
+  CUDA graphs, prefix cache, dynamically detected **Engram/PLE** & **lossless
+  KV codec** metrics), local `/proc` + `hwmon` + runtime `dlopen` NVML,
+  ConnectX-7 RDMA throughput + link state/speed + **hardware error & RoCE
+  congestion counters** with rolling 5-minute delta tracking, multiplexed SSH
+  peer-node telemetry, and an authenticated **`GET /api/metrics/prometheus`**
+  (`chaldea_cluster_*`) exporter ready for Prometheus & Grafana.
 - **Topology-Aware Multi-Model Placement (`[topology]`):** Computes physically
   valid free slices for `ring`, `chain`, and `switched` fabrics across any
   number of Sparks—automatically selecting direct TP2 pairs, `--roce-chain` for
@@ -44,27 +50,36 @@ UPS battery events; and keep every node updated safely.
   GPU microservices (vLLM pooling for NVFP4 embeddings/reranking, TEI, Speaches
   STT/TTS, Docling OCR, etc.) across any Spark via `docker`, `systemd`,
   `command`, or `monitor` drivers with live SSE logs and node-scoped KV warnings.
-- **Catalog, Two-Tier Storage & Cache Hygiene:** Static safe parser for
-  `hyperflare-recipes` + community forks (`main` vs fork diff badges), HF FLARE
-  core link inspector with README run-flag extraction & pre-download reports,
-  two-tier storage (`models_dir` cold NFS for Ignition vs local NVMe `cores_dir`
-  and per-Spark Orbit caches via `POST /api/cores/push`), unified
-  `GET /api/catalog/inventory`, allowlisted `hf download` / `flare download` /
-  `flare orbit push` with SSE progress, safe local deletion, and official
-  `flare models list|remove|gc` cleanup.
-- **Safe Fleet Maintenance, HyperFlare Updates, Power Controls & Observability:**
+- **Catalog, Two-Tier Storage, Fingerprinting & Dry-Run Hygiene:** Static safe
+  parser for `hyperflare-recipes` + community forks (`main` vs fork diff
+  badges), HF FLARE core link inspector with README run-flag extraction &
+  pre-download reports, two-tier storage (`models_dir` cold NFS for Ignition vs
+  local NVMe `cores_dir` and per-Spark Orbit caches via `POST /api/cores/push`),
+  unified `GET /api/catalog/inventory` with **fast content-addressed core
+  fingerprinting** (flags cross-Spark mismatches, reclaimable duplicates,
+  cold-vs-hot mirrors, and incomplete downloads without reading multi-GB
+  weights), **`dry_run: true` previews** on all destructive storage endpoints
+  (`models/delete`, `cores/relocate`, `cores/remove`, `cores/gc`) + Aurora
+  confirmation previews, allowlisted `hf download` / `flare download` /
+  `flare orbit push` with SSE progress, and official `flare models list|remove|gc`
+  cleanup.
+- **Safe Fleet Maintenance, HyperFlare Updates, Backup & Observability:**
   Parallel peer (`N..1`) then controller (`0`) OS/firmware updates (`apt` +
   `fwupdmgr`) streaming per-node SSE logs and pausing at an explicit
-  post-upgrade gate; **two-stage atomic Fleet HyperFlare Updates**
-  (`[flare_update]` — pins one commit SHA, builds `flare` + `selene` +
-  `hyperflare-recipes`/`heliopause`/`ignition` in parallel across all Sparks,
-  installs `flare-agent` only when all builds pass, and verifies fleet-wide
-  SHA/binary parity); decoupled standalone or post-upgrade fleet/node **Reboot**
-  and **Shutdown** (peers-first, controller-last); scoped & expiring API keys
-  (`read < control < admin`); structured `tracing` logs + `/api/self-metrics`;
-  auto-upgrading `chaldea init` & `chaldea doctor`; native `tokio-rustls` TLS
-  (`chaldea tls init`); `astrolabe` benchmarks; `ntfy` alerts; and live
-  categorized audit trail (`GET /api/audit/stream`).
+  post-upgrade gate with **post-reboot `boot_id` readiness verification** and
+  **durable `0600` job state** across restarts; **two-stage atomic Fleet
+  HyperFlare Updates** (`[flare_update]` — pins one commit SHA, builds `flare` +
+  `selene` + `hyperflare-recipes`/`heliopause`/`ignition` in parallel across all
+  Sparks, installs `flare-agent` only when all builds pass, tracks built-SHA
+  parity against upstream `main` with 1-click Aurora presets); decoupled
+  standalone or post-upgrade fleet/node **Reboot** and **Shutdown** (peers-first,
+  controller-last); offline mode-`0600` **`chaldea backup`** & validated
+  **`chaldea restore`** (SHA-256 manifest verification + automatic `.bak`
+  snapshots); scoped & expiring API keys (`read < control < admin`); structured
+  `tracing` logs + `/api/self-metrics`; auto-upgrading `chaldea init` &
+  `chaldea doctor`; native `tokio-rustls` TLS (`chaldea tls init`); `astrolabe`
+  benchmarks; `ntfy` alerts; and live categorized audit trail
+  (`GET /api/audit/stream`).
 - **Scheduled Quiet Hours (`[quiet_hours]`):** Runtime-only off-hours unload of
   running Flare groups and controllable AI services (plus optional page-cache
   drop) on user-selected days/hours to reclaim unified RAM and reduce idle draw
@@ -111,6 +126,16 @@ chaldea top
 ```
 
 To try `chaldea top` without a cluster, run `chaldea top --demo`.
+
+### Measured Footprint (`x86_64` Linux, release build)
+
+| Metric | Measured Value |
+|---|---|
+| `chaldea` binary (unstripped / stripped / `.gz`) | 21.3 MiB / 15.8 MiB / 6.3 MiB |
+| Uplink daemon steady-state RSS (`VmRSS` / `RssAnon`) | 16.5 MiB total / 1.6 MiB private heap (5 threads) |
+| Uplink daemon CPU (active 2 Hz API polling) | 0.3% |
+| Aurora production bundle (`aurora/build`) | 4.8 MiB |
+| Automated tests (`uplink` + `aurora`) | 163 Rust + 6 Node server tests |
 
 <p align="center">
   <img src="docs/images/chaldea-top.svg" alt="Chaldea top terminal cockpit (midnight theme)" width="100%" />
