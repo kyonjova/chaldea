@@ -25,7 +25,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, BufReader};
 use tokio::process::Command;
-use tokio::sync::{broadcast, watch};
+use tokio::sync::{Semaphore, broadcast, watch};
 
 use crate::api::App;
 use crate::maint::{MaintError, MaintRole, check_cluster_idle, resolve_target_nodes, shell_join};
@@ -368,9 +368,11 @@ pub enum FlareNodeStatus {
 pub const UPSTREAM_CORE_REPO_URL: &str = "https://github.com/NVIDIA/hyperflare-inference.git";
 pub const UPSTREAM_CORE_BRANCH: &str = "main";
 const REMOTE_CHECK_TIMEOUT: Duration = Duration::from_secs(10);
+const MAX_CONCURRENT_VERIFIES: usize = 2;
+const DEFAULT_CHECK_REMOTE: bool = true;
 
-fn default_true() -> bool {
-    true
+fn default_check_remote() -> bool {
+    DEFAULT_CHECK_REMOTE
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -443,6 +445,7 @@ pub struct RemoteRevisionStatus {
     pub upstream_main_sha: Option<String>,
     pub upstream_differs: Option<bool>,
     pub upstream_error: Option<String>,
+    pub recipes_checked: bool,
     pub recipes_repo_url: Option<String>,
     pub recipes_branch: Option<String>,
     pub remote_recipes_sha: Option<String>,
@@ -528,21 +531,37 @@ pub struct StartFlareUpdateRequest {
 pub struct VerifyFlareRequest {
     #[serde(default)]
     pub nodes: Vec<String>,
-    #[serde(default = "default_true")]
+    #[serde(default = "default_check_remote")]
     pub check_remote: bool,
     #[serde(default)]
     pub core_repo_url: Option<String>,
     #[serde(default)]
     pub core_branch: Option<String>,
+    #[serde(default)]
+    pub recipes_repo_url: Option<String>,
+    #[serde(default)]
+    pub recipes_branch: Option<String>,
+}
+
+impl VerifyFlareRequest {
+    /// Returns true if the caller supplied any remote target override (admin-only).
+    pub fn has_remote_override(&self) -> bool {
+        self.core_repo_url.is_some()
+            || self.core_branch.is_some()
+            || self.recipes_repo_url.is_some()
+            || self.recipes_branch.is_some()
+    }
 }
 
 impl Default for VerifyFlareRequest {
     fn default() -> Self {
         Self {
             nodes: Vec::new(),
-            check_remote: true,
+            check_remote: DEFAULT_CHECK_REMOTE,
             core_repo_url: None,
             core_branch: None,
+            recipes_repo_url: None,
+            recipes_branch: None,
         }
     }
 }
@@ -554,6 +573,7 @@ pub struct FlareUpdateManager {
     settings: Mutex<FlareUpdateSettings>,
     inner: Mutex<Inner>,
     events: broadcast::Sender<FlareUpdateEvent>,
+    verify_slots: Arc<Semaphore>,
 }
 
 struct Inner {
@@ -595,6 +615,7 @@ impl FlareUpdateManager {
                 lease: None,
             }),
             events,
+            verify_slots: Arc::new(Semaphore::new(MAX_CONCURRENT_VERIFIES)),
         }
     }
 
@@ -877,12 +898,11 @@ pub fn compute_fleet_parity(
 }
 
 fn short_sha(sha: &str) -> String {
-    let trimmed = sha.trim();
-    if trimmed.len() >= 7 {
-        trimmed[..7].to_ascii_lowercase()
-    } else {
-        trimmed.to_ascii_lowercase()
-    }
+    sha.trim()
+        .chars()
+        .take(7)
+        .collect::<String>()
+        .to_ascii_lowercase()
 }
 
 /// Prefix-safe, case-insensitive git SHA match (requires at least 7 hex chars on both sides).
@@ -955,6 +975,7 @@ pub fn build_remote_revision_status(
     }
 
     if let Some((rec_url, rec_branch, rec_scope, rec_res)) = recipes_target {
+        st.recipes_checked = true;
         st.recipes_repo_url = Some(rec_url.to_owned());
         st.recipes_branch = Some(rec_branch.to_owned());
         match rec_res {
@@ -997,6 +1018,11 @@ async fn resolve_remote_sha_with_timeout(
     let mut cmd = Command::new("git");
     cmd.args(["ls-remote", "--heads", "--", url, &ref_spec])
         .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_ASKPASS", "true")
+        .env(
+            "GIT_SSH_COMMAND",
+            "ssh -o BatchMode=yes -o ConnectTimeout=5 -o StrictHostKeyChecking=yes",
+        )
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -2031,6 +2057,17 @@ pub async fn verify_fleet_parity(
     app: &Arc<App>,
     req: VerifyFlareRequest,
 ) -> Result<ParityReport, MaintError> {
+    let _verify_permit = app
+        .flare_update
+        .verify_slots
+        .clone()
+        .try_acquire_owned()
+        .map_err(|_| {
+            MaintError::TooManyRequests(
+                "too many concurrent fleet parity checks in progress; retry shortly".to_owned(),
+            )
+        })?;
+
     let settings = app.flare_update.settings();
     let core_repo_url = match req
         .core_repo_url
@@ -2056,6 +2093,30 @@ pub async fn verify_fleet_parity(
         }
         None => settings.core_branch.clone(),
     };
+    let recipes_repo_url = match req
+        .recipes_repo_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(url) => {
+            validate_repo_url("recipes_repo_url", url).map_err(MaintError::BadRequest)?;
+            url.to_owned()
+        }
+        None => settings.recipes_repo_url.clone(),
+    };
+    let recipes_branch = match req
+        .recipes_branch
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(br) => {
+            validate_branch_name("recipes_branch", br).map_err(MaintError::BadRequest)?;
+            br.to_owned()
+        }
+        None => settings.recipes_branch.clone(),
+    };
 
     let local_short = hostname_short();
     let (peers, controller) = resolve_target_nodes(app, &req.nodes, &local_short)?;
@@ -2075,12 +2136,9 @@ pub async fn verify_fleet_parity(
     let remote_task = if do_remote {
         let core_u = core_repo_url.clone();
         let core_b = core_branch.clone();
-        let rec_info = settings.update_recipes.then(|| {
-            (
-                settings.recipes_repo_url.clone(),
-                settings.recipes_branch.clone(),
-            )
-        });
+        let rec_info = settings
+            .update_recipes
+            .then(|| (recipes_repo_url.clone(), recipes_branch.clone()));
         Some(tokio::spawn(async move {
             let core_fut = resolve_remote_sha_with_timeout(&core_u, &core_b, REMOTE_CHECK_TIMEOUT);
             let upstream_fut = async {
@@ -2168,8 +2226,8 @@ pub async fn verify_fleet_parity(
             Ok((core_res, up_res, rec_opt)) => {
                 let rec_target = rec_opt.map(|res| {
                     (
-                        settings.recipes_repo_url.as_str(),
-                        settings.recipes_branch.as_str(),
+                        recipes_repo_url.as_str(),
+                        recipes_branch.as_str(),
                         settings.recipes_nodes,
                         res,
                     )
@@ -2361,6 +2419,7 @@ mod tests {
         assert_eq!(st_stale.upstream_main_sha.as_deref(), Some("ccccccc"));
         assert_eq!(st_stale.upstream_differs, Some(true));
         assert_eq!(st_stale.remote_recipes_sha.as_deref(), Some("1111111"));
+        assert!(st_stale.recipes_checked);
         assert_eq!(st_stale.recipes_update_available, Some(false));
 
         // 3. Matching built SHA reports up-to-date and handles offline remote errors gracefully.
@@ -2378,7 +2437,27 @@ mod tests {
             None,
         );
         assert_eq!(st_ok.core_update_available, Some(false));
+        assert!(!st_ok.recipes_checked);
         assert_eq!(st_ok.upstream_main_sha, None);
         assert_eq!(st_ok.upstream_error.as_deref(), Some("offline"));
+
+        // 4. `short_sha` is char-boundary-safe on arbitrary non-ASCII inputs.
+        assert_eq!(short_sha("éééé"), "éééé");
+        assert_eq!(short_sha("abcdef😀"), "abcdef😀");
+        assert_eq!(short_sha("ABCDEF012345"), "abcdef0");
+
+        // 5. Swapped binary sentinel (`binary-modified`) flags parity drift.
+        let swapped = vec![(
+            "spark-0".into(),
+            MaintRole::Controller,
+            node("bbbbbbb", Some("binary-modified"), "1111111"),
+        )];
+        let (ok_swapped, mm_swapped) =
+            compute_fleet_parity(&swapped, true, RecipesNodeScope::All, true, true);
+        assert!(!ok_swapped);
+        assert!(
+            mm_swapped.iter().any(|m| m.contains("binary-modified")),
+            "{mm_swapped:?}"
+        );
     }
 }

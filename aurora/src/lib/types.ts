@@ -1110,6 +1110,7 @@ export interface FlareRemoteRevisionStatus {
 	upstream_main_sha?: string | null;
 	upstream_differs?: boolean | null;
 	upstream_error?: string | null;
+	recipes_checked: boolean;
 	recipes_repo_url?: string | null;
 	recipes_branch?: string | null;
 	remote_recipes_sha?: string | null;

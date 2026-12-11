@@ -151,6 +151,28 @@
 	let hasFlareOneRunOverride = $derived(
 		flareRepoUrlOverride.trim().length > 0 || flareBranchOverride.trim().length > 0
 	);
+	let effectiveFlareCoreRepo = $derived(
+		flareRepoUrlOverride.trim() || flareUpdateDraft.core_repo_url.trim()
+	);
+	let effectiveFlareCoreBranch = $derived(
+		flareBranchOverride.trim() || flareUpdateDraft.core_branch.trim()
+	);
+	let flareRemoteMatchesTarget = $derived(
+		Boolean(
+			flareParity?.remote &&
+				flareParity.remote.core_repo_url === effectiveFlareCoreRepo &&
+				flareParity.remote.core_branch === effectiveFlareCoreBranch
+		)
+	);
+
+	function shasMatch(a?: string | null, b?: string | null): boolean {
+		const x = a?.trim() ?? '';
+		const y = b?.trim() ?? '';
+		if (x.length < 7 || y.length < 7) return false;
+		if (!/^[0-9a-fA-F]+$/.test(x) || !/^[0-9a-fA-F]+$/.test(y)) return false;
+		const len = Math.min(x.length, y.length);
+		return x.slice(0, len).toLowerCase() === y.slice(0, len).toLowerCase();
+	}
 
 	function applyUpstreamMainOneRun() {
 		flareRepoUrlOverride = UPSTREAM_FLARE_REPO_URL;
@@ -1306,9 +1328,9 @@
 					<span>One-run repo:</span>
 					<input
 						type="text"
-						placeholder={flareUpdateDraft.core_repo_url.replace(/^https:\/\/github\.com\//, '')}
+						placeholder={flareUpdateDraft.core_repo_url}
 						bind:value={flareRepoUrlOverride}
-						class="w-60 rounded-lg border px-2 py-1 font-mono text-xs"
+						class="w-72 rounded-lg border px-2 py-1 font-mono text-xs"
 						style="background: var(--c-bg); border-color: var(--c-border); color: var(--c-text)"
 					/>
 				</label>
@@ -1492,7 +1514,7 @@
 
 			<!-- Fleet Parity Summary Table -->
 			{#if flareParity}
-				{#if flareParity.remote}
+				{#if flareParity.remote && flareRemoteMatchesTarget}
 					{@const rem = flareParity.remote}
 					<div
 						class="flex flex-wrap items-center gap-x-4 gap-y-1.5 rounded-xl border px-3 py-2 font-mono text-[11px]"
@@ -1516,6 +1538,14 @@
 									>
 										Update available
 									</span>
+								{:else}
+									<span
+										class="rounded-full px-2 py-0.5 text-[10px] font-semibold uppercase"
+										style="background: color-mix(in srgb, var(--c-border) 25%, var(--c-bg)); color: var(--c-muted)"
+										title="One or more Sparks did not report a core SHA — see mismatches below"
+									>
+										Partial fleet data
+									</span>
 								{/if}
 							{:else if rem.core_remote_error}
 								<span style="color: var(--c-amber)" title={rem.core_remote_error}>remote unreachable</span>
@@ -1525,24 +1555,41 @@
 							<div class="flex items-center gap-1.5">
 								<span style="color: var(--c-muted)">Upstream NVIDIA@main:</span>
 								<strong style="color: var(--c-text)">{rem.upstream_main_sha}</strong>
-								{#if rem.upstream_differs}
+								{#if rem.upstream_differs === true}
 									<span style="color: var(--c-cyan)">(differs from fleet)</span>
-								{:else}
+								{:else if rem.upstream_differs === false}
 									<span style="color: var(--c-ok)">(matches fleet)</span>
+								{:else}
+									<span style="color: var(--c-muted)">(partial fleet data)</span>
 								{/if}
 							</div>
 						{/if}
-						{#if rem.remote_recipes_sha}
+						{#if rem.recipes_checked}
 							<div class="flex items-center gap-1.5">
 								<span style="color: var(--c-muted)">Recipes@{rem.recipes_branch}:</span>
-								<strong style="color: var(--c-text)">{rem.remote_recipes_sha}</strong>
-								{#if rem.recipes_update_available === false}
-									<span style="color: var(--c-ok)">up to date</span>
-								{:else if rem.recipes_update_available === true}
-									<span style="color: var(--c-amber)">update available</span>
+								{#if rem.remote_recipes_sha}
+									<strong style="color: var(--c-text)">{rem.remote_recipes_sha}</strong>
+									{#if rem.recipes_update_available === false}
+										<span style="color: var(--c-ok)">up to date</span>
+									{:else if rem.recipes_update_available === true}
+										<span style="color: var(--c-amber)">update available</span>
+									{:else}
+										<span style="color: var(--c-muted)">partial fleet data</span>
+									{/if}
+								{:else if rem.recipes_remote_error}
+									<span style="color: var(--c-amber)" title={rem.recipes_remote_error}>remote unreachable</span>
 								{/if}
 							</div>
 						{/if}
+					</div>
+				{:else if flareParity.remote}
+					<div
+						class="flex flex-wrap items-center justify-between gap-2 rounded-xl border px-3 py-2 font-mono text-[11px]"
+						style="background: var(--c-bg); border-color: color-mix(in srgb, var(--c-amber) 45%, transparent); color: var(--c-subtext)"
+					>
+						<span>
+							Target changed to <strong style="color: var(--c-text)">{effectiveFlareCoreRepo.replace(/^https:\/\/github\.com\//, '')}@{effectiveFlareCoreBranch}</strong> — click <strong>Verify Parity</strong> to compare against the new remote.
+						</span>
 					</div>
 				{/if}
 				<div class="overflow-x-auto rounded-xl border" style="border-color: color-mix(in srgb, var(--c-border) 45%, transparent)">
@@ -1565,7 +1612,7 @@
 									<td class="px-3 py-1.5">
 										{p?.core_sha ?? '—'}
 										{#if p?.core_branch}<span style="color: var(--c-muted)">({p.core_branch})</span>{/if}
-										{#if p?.built_core_sha && p?.core_sha && p.built_core_sha !== p.core_sha}
+										{#if p?.built_core_sha && p?.core_sha && !shasMatch(p.built_core_sha, p.core_sha)}
 											<span class="ml-1 rounded px-1.5 py-0.5 text-[10px]" style="background: color-mix(in srgb, var(--c-amber) 18%, var(--c-bg)); color: var(--c-amber)">built {p.built_core_sha} ≠ checkout</span>
 										{/if}
 									</td>

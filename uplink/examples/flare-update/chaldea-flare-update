@@ -61,9 +61,27 @@ validate_branch() {
   esac
 }
 
+is_hex_sha() {
+  local s="$1"
+  [ "${#s}" -ge 7 ] && [ "${#s}" -le 40 ] || return 1
+  case "$s" in
+    *[!0-9a-fA-F]*) return 1 ;;
+    *) return 0 ;;
+  esac
+}
+
+file_sha256() {
+  local path="$1"
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum "$path" 2>/dev/null | awk '{print $1}'
+  elif command -v shasum >/dev/null 2>&1; then
+    shasum -a 256 "$path" 2>/dev/null | awk '{print $1}'
+  fi
+}
+
 validate_sha() {
   local label="$1" sha="$2"
-  if [ -n "$sha" ] && ! printf '%s' "$sha" | grep -Eq '^[0-9a-fA-F]{7,40}$'; then
+  if [ -n "$sha" ] && ! is_hex_sha "$sha"; then
     echo "[flare-update] error: invalid $label commit SHA: $sha" >&2
     exit 2
   fi
@@ -71,7 +89,7 @@ validate_sha() {
 
 sync_git_repo() {
   local label="$1" dir="$2" url="$3" branch="$4" pinned_sha="$5" clean_dirty="$6"
-  if [ ! -d "$dir/.git" ]; then
+  if ! git -C "$dir" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
     echo "[flare-update] error: $label repo not found at $dir" >&2
     exit 1
   fi
@@ -221,11 +239,18 @@ case "$phase" in
     mkdir -p "$HOME/.local/bin"
     echo "[flare-update] === Installing ~/.local/bin/flare ==="
     ln -sfn "$FLARE_BIN" "$HOME/.local/bin/flare"
-    if [ -d "$CORE_ABS/.git" ]; then
+    rm -f "$HOME/.local/bin/.chaldea-flare-built-sha"
+    if git -C "$CORE_ABS" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
       BUILT_SHA="$(git -C "$CORE_ABS" rev-parse --short HEAD 2>/dev/null || true)"
-      if [[ "$BUILT_SHA" =~ ^[0-9a-fA-F]{7,40}$ ]]; then
+      if is_hex_sha "$BUILT_SHA"; then
+        BIN_HASH="$(file_sha256 "$HOME/.local/bin/flare" || true)"
         TMP_SHA="$(mktemp "$HOME/.local/bin/.chaldea-flare-built-sha.XXXXXX")"
-        if printf '%s\n' "$BUILT_SHA" > "$TMP_SHA"; then
+        if [ -n "$BIN_HASH" ]; then
+          marker_line="$BUILT_SHA $BIN_HASH"
+        else
+          marker_line="$BUILT_SHA"
+        fi
+        if printf '%s\n' "$marker_line" > "$TMP_SHA"; then
           mv -f "$TMP_SHA" "$HOME/.local/bin/.chaldea-flare-built-sha"
         else
           rm -f "$TMP_SHA"
@@ -255,16 +280,34 @@ case "$phase" in
 
     core_sha="-"
     core_branch="-"
-    if [ -d "$CORE_ABS/.git" ]; then
+    if git -C "$CORE_ABS" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
       core_sha="$(git -C "$CORE_ABS" rev-parse --short HEAD 2>/dev/null || echo "-")"
       core_branch="$(git -C "$CORE_ABS" rev-parse --abbrev-ref HEAD 2>/dev/null || echo "-")"
     fi
 
     built_core_sha="-"
     if [ -f "$HOME/.local/bin/.chaldea-flare-built-sha" ]; then
-      raw_built="$(head -n 1 "$HOME/.local/bin/.chaldea-flare-built-sha" 2>/dev/null | tr -d '[:space:]')"
-      if [[ "$raw_built" =~ ^[0-9a-fA-F]{7,40}$ ]]; then
-        built_core_sha="$raw_built"
+      raw_line="$(head -n 1 "$HOME/.local/bin/.chaldea-flare-built-sha" 2>/dev/null | tr -d '\r')"
+      raw_sha=""
+      raw_hash=""
+      read -r raw_sha raw_hash _ <<EOF
+$raw_line
+EOF
+      if is_hex_sha "$raw_sha"; then
+        if [ -n "$raw_hash" ]; then
+          if [ ! -f "$HOME/.local/bin/flare" ]; then
+            built_core_sha="-"
+          else
+            cur_hash="$(file_sha256 "$HOME/.local/bin/flare" || true)"
+            if [ -n "$cur_hash" ] && [ "$cur_hash" != "$raw_hash" ]; then
+              built_core_sha="binary-modified"
+            else
+              built_core_sha="$raw_sha"
+            fi
+          fi
+        else
+          built_core_sha="$raw_sha"
+        fi
       fi
     fi
 
@@ -272,7 +315,7 @@ case "$phase" in
     if [ "$UPDATE_RECIPES" = "1" ]; then
       validate_safe_dir "recipes_dir" "$RECIPES_DIR"
       RECIPES_ABS="$(expand_home "$RECIPES_DIR")"
-      if [ -d "$RECIPES_ABS/.git" ]; then
+      if git -C "$RECIPES_ABS" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
         recipes_sha="$(git -C "$RECIPES_ABS" rev-parse --short HEAD 2>/dev/null || echo "-")"
       else
         recipes_sha="missing"

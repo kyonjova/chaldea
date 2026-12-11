@@ -221,6 +221,7 @@ impl Default for Maintenance {
 pub enum MaintError {
     BadRequest(String),
     Conflict(String),
+    TooManyRequests(String),
 }
 
 #[derive(Default, Deserialize)]

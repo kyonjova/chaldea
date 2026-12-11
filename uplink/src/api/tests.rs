@@ -4292,15 +4292,43 @@ async fn fleet_flare_update_routes_enforce_scopes_atomic_rollback_and_parity() {
     );
     assert_eq!(final_ok["nodes"][&local]["parity"]["agent_state"], "active");
 
-    // 5. Standalone parity verify succeeds at control scope and validates repo/branch overrides.
+    // 5. Standalone parity verify succeeds at control scope (settings-only), rejects remote
+    //    overrides at control scope (403 Forbidden), and validates overrides at admin scope.
     let (st, ver) = post_json(&router, "/api/flare-update/verify", &ctrl_secret, "{}").await;
     assert_eq!(st, StatusCode::OK, "{ver}");
     assert_eq!(ver["parity"]["parity_ok"], true);
     assert_eq!(ver["parity"]["nodes"][&local]["core_sha"], "abc1234");
+    for override_body in [
+        r#"{"core_repo_url":"https://github.com/NVIDIA/hyperflare-inference.git"}"#,
+        r#"{"core_branch":"main"}"#,
+        r#"{"recipes_repo_url":"https://github.com/local-inference-lab/hyperflare-recipes.git"}"#,
+        r#"{"recipes_branch":"main"}"#,
+    ] {
+        let (st, denied) = post_json(
+            &router,
+            "/api/flare-update/verify",
+            &ctrl_secret,
+            override_body,
+        )
+        .await;
+        assert_eq!(
+            st,
+            StatusCode::FORBIDDEN,
+            "control key must not override verify target ({override_body}): {denied}"
+        );
+    }
+    let (st, admin_ok) = post_json(
+        &router,
+        "/api/flare-update/verify",
+        &admin_secret,
+        r#"{"core_repo_url":"https://github.com/NVIDIA/hyperflare-inference.git","core_branch":"main","recipes_branch":"main"}"#,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{admin_ok}");
     let (st, bad_ver) = post_json(
         &router,
         "/api/flare-update/verify",
-        &ctrl_secret,
+        &admin_secret,
         r#"{"core_repo_url":"file:///etc/passwd"}"#,
     )
     .await;
@@ -4308,11 +4336,19 @@ async fn fleet_flare_update_routes_enforce_scopes_atomic_rollback_and_parity() {
     let (st, bad_br) = post_json(
         &router,
         "/api/flare-update/verify",
-        &ctrl_secret,
+        &admin_secret,
         r#"{"core_branch":"main;rm -rf /"}"#,
     )
     .await;
     assert_eq!(st, StatusCode::BAD_REQUEST, "{bad_br}");
+    let (st, bad_rec) = post_json(
+        &router,
+        "/api/flare-update/verify",
+        &admin_secret,
+        r#"{"recipes_repo_url":"file:///etc/passwd"}"#,
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{bad_rec}");
 
     let _ = std::fs::remove_dir_all(&dir);
 }

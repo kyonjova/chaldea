@@ -91,6 +91,7 @@ impl From<MaintError> for ApiError {
         match err {
             MaintError::BadRequest(msg) => Self(StatusCode::BAD_REQUEST, msg),
             MaintError::Conflict(msg) => Self(StatusCode::CONFLICT, msg),
+            MaintError::TooManyRequests(msg) => Self(StatusCode::TOO_MANY_REQUESTS, msg),
         }
     }
 }
@@ -228,6 +229,7 @@ pub(super) async fn start_flare_update(
 
 pub(super) async fn verify_flare_update(
     State(app): State<Arc<App>>,
+    Extension(scope): Extension<KeyScope>,
     bytes: axum::body::Bytes,
 ) -> Result<Json, ApiError> {
     let req: VerifyFlareRequest = if bytes.is_empty() {
@@ -235,6 +237,13 @@ pub(super) async fn verify_flare_update(
     } else {
         body(&bytes)?
     };
+    if req.has_remote_override() && scope != KeyScope::Admin {
+        return Err(ApiError(
+            StatusCode::FORBIDDEN,
+            "overriding remote repo or branch on verify requires an admin-scoped API key"
+                .to_owned(),
+        ));
+    }
     let parity = flare_update::verify_fleet_parity(&app, req).await?;
     Ok(Json(json!({ "parity": parity })))
 }

@@ -2636,6 +2636,8 @@ class MockCluster {
 				check_remote?: boolean;
 				core_repo_url?: string;
 				core_branch?: string;
+				recipes_repo_url?: string;
+				recipes_branch?: string;
 			};
 			const order = ['spark-3', 'spark-2', 'spark-1', 'spark-0'];
 			const nodes: Record<string, FlareNodeParity> = {};
@@ -2657,6 +2659,8 @@ class MockCluster {
 			const checkRemote = body.check_remote !== false;
 			const targetUrl = (body.core_repo_url || this.flareUpdateConfig.core_repo_url).trim();
 			const targetBranch = (body.core_branch || this.flareUpdateConfig.core_branch).trim();
+			const recipesUrl = (body.recipes_repo_url || this.flareUpdateConfig.recipes_repo_url).trim();
+			const recipesBranch = (body.recipes_branch || this.flareUpdateConfig.recipes_branch).trim();
 			const upstreamUrl = 'https://github.com/NVIDIA/hyperflare-inference.git';
 			const isUpstream = targetUrl === upstreamUrl && targetBranch === 'main';
 			const remoteCoreSha = isUpstream ? 'e91b304' : 'a8f4c21';
@@ -2678,12 +2682,9 @@ class MockCluster {
 							upstream_main_sha: 'e91b304',
 							upstream_differs: true,
 							upstream_error: null,
-							recipes_repo_url: this.flareUpdateConfig.update_recipes
-								? this.flareUpdateConfig.recipes_repo_url
-								: null,
-							recipes_branch: this.flareUpdateConfig.update_recipes
-								? this.flareUpdateConfig.recipes_branch
-								: null,
+							recipes_checked: this.flareUpdateConfig.update_recipes,
+							recipes_repo_url: this.flareUpdateConfig.update_recipes ? recipesUrl : null,
+							recipes_branch: this.flareUpdateConfig.update_recipes ? recipesBranch : null,
 							remote_recipes_sha: this.flareUpdateConfig.update_recipes ? '4b2e91d' : null,
 							recipes_update_available: this.flareUpdateConfig.update_recipes ? false : null,
 							recipes_remote_error: null
