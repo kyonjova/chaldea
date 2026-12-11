@@ -5,7 +5,7 @@ import type { RdmaErrorCounters, RdmaLink } from './types';
  * explicit `active` boolean wins when present, falling back to `state === 'ACTIVE'`.
  */
 export function isRdmaLinkActive(link: RdmaLink): boolean {
-	return link.active ?? link.state.toUpperCase() === 'ACTIVE';
+	return link.active ?? (link.state.toUpperCase() === 'ACTIVE');
 }
 
 /**

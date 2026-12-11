@@ -151,21 +151,32 @@ impl RdmaErrorCounters {
         }
     }
 
-    /// True if any counter decreased relative to `prev` (driver reload / counter reset).
-    fn reset_relative_to(&self, prev: &Self) -> bool {
-        let regressed =
-            |cur: Option<u64>, old: Option<u64>| matches!((cur, old), (Some(c), Some(o)) if c < o);
-        regressed(self.port_rcv_errors, prev.port_rcv_errors)
-            || regressed(self.port_xmit_discards, prev.port_xmit_discards)
-            || regressed(self.link_downed, prev.link_downed)
-            || regressed(self.symbol_error, prev.symbol_error)
-            || regressed(
-                self.local_link_integrity_errors,
-                prev.local_link_integrity_errors,
-            )
-            || regressed(self.out_of_sequence, prev.out_of_sequence)
-            || regressed(self.packet_seq_err, prev.packet_seq_err)
-            || regressed(self.roce_adp_retrans, prev.roce_adp_retrans)
+    /// Clamp historical samples for any individual counter that regressed relative to `prev`
+    /// (driver reload / counter wrap) without discarding simultaneous increments on other counters.
+    fn clamp_regressed_history(
+        &self,
+        prev: &Self,
+        samples: &mut VecDeque<(Instant, RdmaErrorCounters)>,
+    ) {
+        macro_rules! clamp_field {
+            ($field:ident) => {
+                if let (Some(cur), Some(old)) = (self.$field, prev.$field)
+                    && cur < old
+                {
+                    for (_, s) in samples.iter_mut() {
+                        s.$field = Some(cur);
+                    }
+                }
+            };
+        }
+        clamp_field!(port_rcv_errors);
+        clamp_field!(port_xmit_discards);
+        clamp_field!(link_downed);
+        clamp_field!(symbol_error);
+        clamp_field!(local_link_integrity_errors);
+        clamp_field!(out_of_sequence);
+        clamp_field!(packet_seq_err);
+        clamp_field!(roce_adp_retrans);
     }
 
     /// True if any counter strictly increased relative to `prev`.
@@ -255,11 +266,18 @@ impl RdmaErrorTracker {
                 continue;
             };
             let hist = self.ports.entry(link.port.clone()).or_default();
-            if let Some((_, prev)) = hist.samples.back() {
-                if curr.reset_relative_to(prev) {
+            if let Some((last_at, prev)) = hist.samples.back().cloned() {
+                if now.saturating_duration_since(last_at) >= RDMA_ERROR_WINDOW {
+                    // Re-baseline after a telemetry gap >= window so stale outage counts are
+                    // never misattributed to the trailing 5-minute window (L-1).
                     hist.samples.clear();
-                } else if curr.increased_relative_to(prev) {
-                    hist.last_error_at = Some(now_ms);
+                } else {
+                    // Apply counter resets per-counter so a simultaneous spike on another counter
+                    // is never masked (L-2).
+                    curr.clamp_regressed_history(&prev, &mut hist.samples);
+                    if curr.increased_relative_to(&prev) {
+                        hist.last_error_at = Some(now_ms);
+                    }
                 }
             }
             hist.samples.push_back((now, curr.clone()));
@@ -275,6 +293,13 @@ impl RdmaErrorTracker {
             link.errors_delta = Some(curr.delta_since(baseline));
             link.last_error_at = hist.last_error_at;
         }
+        // Evict stale/renamed port keys that have not been seen for > 2x the rolling window.
+        let evict_after = RDMA_ERROR_WINDOW.saturating_mul(2);
+        self.ports.retain(|_, h| {
+            h.samples
+                .back()
+                .is_some_and(|(at, _)| now.saturating_duration_since(*at) < evict_after)
+        });
     }
 }
 
@@ -948,11 +973,27 @@ docker0: 500000     1    0    0    0     0          0         0   500000     1  
         assert_eq!(d2.total_errors(), 0);
         assert_eq!(step2[0].last_error_at, Some(31_000));
 
-        // Counter reset (driver reload) resets baseline cleanly without underflow.
+        // L-2: Counter reset on one counter (port_rcv_errors) must NOT mask a simultaneous
+        // genuine increment on another counter (link_downed).
         let mut step3 = step2.clone();
-        step3[0].errors.as_mut().unwrap().port_rcv_errors = Some(0);
+        step3[0].errors.as_mut().unwrap().port_rcv_errors = Some(0); // reset
+        step3[0].errors.as_mut().unwrap().link_downed = Some(51); // +50 real flaps
         tracker.apply(&mut step3, t0 + Duration::from_secs(340), 341_000);
-        assert_eq!(step3[0].errors_delta.as_ref().unwrap().total_errors(), 0);
+        let d3 = step3[0].errors_delta.as_ref().unwrap();
+        assert_eq!(d3.port_rcv_errors, Some(0));
+        assert_eq!(d3.link_downed, Some(50));
+        assert_eq!(step3[0].last_error_at, Some(341_000));
+
+        // L-1: Telemetry gap >= RDMA_ERROR_WINDOW re-baselines cleanly so outage-spanning errors
+        // are not mislabelled as occurring in the last 5 minutes.
+        let mut step4 = step3.clone();
+        step4[0].errors.as_mut().unwrap().port_rcv_errors = Some(40);
+        tracker.apply(&mut step4, t0 + Duration::from_secs(4000), 4_001_000);
+        assert_eq!(
+            step4[0].errors_delta.as_ref().unwrap().total_errors(),
+            0,
+            "telemetry gap >= 5m must re-baseline cleanly"
+        );
 
         // Unified active-link precedence: explicit `active` wins over `state`.
         assert!(!is_rdma_link_active(Some(false), "ACTIVE"));
