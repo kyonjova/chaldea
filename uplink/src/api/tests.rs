@@ -6996,20 +6996,46 @@ async fn ups_supervise_populates_metrics_ups_live_and_history_series() {
     nut_srv.abort();
 
     assert_eq!(
-        metrics_body["ups"]["live"]["enabled"], true,
+        metrics_body["ups"]["live"]["model"], "CP1500PFCLCDa",
         "{metrics_body}"
     );
-    assert_eq!(metrics_body["ups"]["live"]["model"], "CP1500PFCLCDa");
     assert_eq!(metrics_body["ups"]["live"]["load_pct"], 42);
     assert_eq!(metrics_body["ups"]["live"]["estimated_load_w"], 420.0);
     assert_eq!(metrics_body["ups"]["series"]["load_w"][0], 420.0);
     assert_eq!(metrics_body["ups"]["series"]["load_pct"][0], 42);
     assert_eq!(metrics_body["ups"]["series"]["on_battery"][0], false);
 
-    // Live SSE snapshot payload (`app.store.live()`) also exposes the compact `ups` summary.
-    let live = app.store.live();
-    assert_eq!(live["ups"]["estimated_load_w"], 420.0);
-    assert_eq!(live["ups"]["connection_state"], "ok");
+    // R3 / N12: Live SSE `/api/metrics/stream` emits the identical `ups: { live }` envelope on its
+    // initial `event: sample` frame (without `series`), so no client needs shape sniffing.
+    let sse_resp = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/metrics/stream")
+                .header(header::AUTHORIZATION, format!("Bearer {read_key}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(sse_resp.status(), StatusCode::OK);
+    let mut sse_body = sse_resp.into_body();
+    let frame = tokio::time::timeout(Duration::from_secs(2), sse_body.frame())
+        .await
+        .expect("initial SSE frame arrives promptly")
+        .expect("stream yields frame")
+        .expect("frame ok")
+        .into_data()
+        .unwrap();
+    let frame_text = String::from_utf8(frame.to_vec()).unwrap();
+    let data_line = frame_text
+        .lines()
+        .find_map(|l| l.strip_prefix("data: "))
+        .expect("SSE sample data line");
+    let sse_json: Value = serde_json::from_str(data_line).unwrap();
+    assert_eq!(sse_json["ups"]["live"]["estimated_load_w"], 420.0);
+    assert_eq!(sse_json["ups"]["live"]["connection_state"], "ok");
+    assert!(sse_json["ups"].get("series").is_none());
 
     let _ = std::fs::remove_dir_all(&dir);
 }

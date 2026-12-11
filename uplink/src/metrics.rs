@@ -229,23 +229,21 @@ pub struct UpsPoint {
     pub on_battery: bool,
 }
 
-/// Compact live UPS summary mirrored into `/api/metrics/stream` SSE ticks and `/api/metrics`
-/// so Aurora Overview and `chaldea top` display real fleet wall draw without extra polling.
+/// Compact live UPS summary mirrored into `/api/metrics/stream` SSE ticks (`ups.live`) and
+/// `/api/metrics` (`ups.live` + `ups.series`) so Aurora Overview and `chaldea top` display real
+/// fleet wall draw without extra polling. Present only when `[ups]` is enabled.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct UpsLiveSummary {
-    pub enabled: bool,
     pub connection_state: String,
     pub status_label: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
-    pub on_line: Option<bool>,
     pub on_battery: Option<bool>,
     pub low_battery: Option<bool>,
     pub load_pct: Option<u8>,
     pub realpower_nominal_w: Option<u32>,
     pub estimated_load_w: Option<f64>,
     pub battery_charge: Option<u8>,
-    pub battery_runtime_secs: Option<u64>,
     pub last_poll_at: Option<u64>,
 }
 
@@ -784,7 +782,9 @@ impl Inner {
             obj["services"] = json!(self.services);
         }
         if let Some(ups) = &self.ups_live {
-            obj["ups"] = json!(ups);
+            // Same top-level `ups: { live }` envelope as `GET /api/metrics` (without `series`),
+            // so SSE and history consumers parse one uniform shape (R3).
+            obj["ups"] = json!({ "live": ups });
         }
         obj
     }
@@ -940,6 +940,9 @@ impl Store {
                     .collect();
                 n_snaps.push((name.clone(), inner.node_live(name, history), pts));
             }
+            // Anchor the UPS history window to the latest available clock (max of the newest UPS
+            // poll and the newest Flare watch sample) so `/api/metrics` works even before the first
+            // Flare tick arrives (`inner.at == 0`).
             let ups_now = inner
                 .ups_points
                 .back()
@@ -1637,7 +1640,6 @@ pub(crate) mod tests {
         assert!(store.history(300, None).get("ups").is_none());
 
         let live_summary = |at: u64, load_w: f64, load_pct: u8, on_battery: bool| UpsLiveSummary {
-            enabled: true,
             connection_state: "ok".into(),
             status_label: if on_battery {
                 "On Battery (OB)".into()
@@ -1645,14 +1647,12 @@ pub(crate) mod tests {
                 "On Mains (OL)".into()
             },
             model: Some("CP1500PFCLCDa".into()),
-            on_line: Some(!on_battery),
             on_battery: Some(on_battery),
             low_battery: Some(false),
             load_pct: Some(load_pct),
             realpower_nominal_w: Some(1000),
             estimated_load_w: Some(load_w),
             battery_charge: Some(100),
-            battery_runtime_secs: Some(3600),
             last_poll_at: Some(at),
         };
 
@@ -1694,8 +1694,8 @@ pub(crate) mod tests {
         store.record_ups_sample(stale, None);
 
         let live = store.live();
-        assert_eq!(live["ups"]["connection_state"], "stale");
-        assert_eq!(live["ups"]["estimated_load_w"], 450.0);
+        assert_eq!(live["ups"]["live"]["connection_state"], "stale");
+        assert_eq!(live["ups"]["live"]["estimated_load_w"], 450.0);
 
         // 300s window from t=600s includes only t=500s and t=600s (excludes t=100s).
         let hist_5m = store.history(300, None);

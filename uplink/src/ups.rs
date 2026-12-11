@@ -711,11 +711,9 @@ impl UpsManager {
     pub fn live_summary(&self) -> crate::metrics::UpsLiveSummary {
         let s = self.state.lock().unwrap_or_else(|e| e.into_inner()).clone();
         crate::metrics::UpsLiveSummary {
-            enabled: self.config.enabled,
             connection_state: s.connection_state.clone(),
             status_label: Self::status_label_for(&s),
             model: s.last_reading.as_ref().and_then(|r| r.model.clone()),
-            on_line: s.last_reading.as_ref().map(|r| r.on_line),
             on_battery: s.last_reading.as_ref().map(|r| r.on_battery),
             low_battery: s.last_reading.as_ref().map(|r| r.low_battery),
             load_pct: s.last_reading.as_ref().and_then(|r| r.load_pct),
@@ -725,7 +723,6 @@ impl UpsManager {
                 .as_ref()
                 .and_then(|r| r.estimated_load_w.map(f64::from)),
             battery_charge: s.last_reading.as_ref().and_then(|r| r.battery_charge),
-            battery_runtime_secs: s.last_reading.as_ref().and_then(|r| r.battery_runtime_secs),
             last_poll_at: s.last_poll_at,
         }
     }

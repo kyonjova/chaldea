@@ -18,7 +18,7 @@
 	let theme = $derived(cluster.activeTheme);
 	let nodes = $derived(cluster.sortedNodes);
 	let services = $derived(cluster.sample?.services ?? []);
-	let ups = $derived(cluster.sample?.ups ?? null);
+	let ups = $derived(cluster.sample?.ups?.live ?? null);
 
 	// Recompute uPlot arrays whenever historyVersion bumps
 	let activeGroupSeries = $derived.by(() => {
@@ -41,9 +41,8 @@
 	});
 
 	let upsPillColor = $derived.by(() => {
-		if (!ups) return 'var(--c-muted)';
-		if (ups.on_battery || ups.low_battery) return 'var(--c-crimson)';
-		if (ups.connection_state !== 'ok') return 'var(--c-muted)';
+		if (ups?.on_battery === true || ups?.low_battery === true) return 'var(--c-crimson)';
+		if (ups?.connection_state !== 'ok') return 'var(--c-muted)';
 		if ((ups.load_pct ?? 0) >= 80) return 'var(--c-coral)';
 		return 'var(--c-amber)';
 	});
@@ -97,13 +96,13 @@
 		</div>
 
 		<div class="flex flex-wrap items-center gap-2">
-			{#if ups?.enabled}
+			{#if ups}
 				<a
 					href="/system"
 					class="inline-flex min-h-9 items-center gap-1.5 rounded-xl border px-3 font-mono text-xs font-medium tabular transition hover:bg-white/5"
 					style="
-						border-color: {ups.on_battery ? 'var(--c-crimson)' : 'var(--c-border)'};
-						background: {ups.on_battery
+						border-color: {ups.on_battery === true ? 'var(--c-crimson)' : 'var(--c-border)'};
+						background: {ups.on_battery === true
 						? 'color-mix(in srgb, var(--c-crimson) 14%, transparent)'
 						: 'var(--c-surface)'};
 						color: {upsPillColor};
@@ -120,7 +119,7 @@
 							{/if}
 						</span>
 						<span class="hidden sm:inline" style="color: var(--c-muted)">
-							· {ups.on_battery ? `OB ${ups.battery_charge ?? '?'}%` : 'OL'}
+							· {ups.on_battery === true ? `OB ${ups.battery_charge ?? '?'}%` : 'OL'}
 						</span>
 					{:else}
 						<span>UPS: {ups.status_label}</span>
@@ -270,7 +269,7 @@
 			/>
 		</div>
 
-		{#if ups?.enabled && upsChartData}
+		{#if ups && upsChartData}
 			<UPlotChart
 				title="Fleet Wall Power (UPS)"
 				subtitle={[
@@ -290,8 +289,8 @@
 				specs={[
 					{
 						label: upsChartData.hasWatts ? 'Wall Power' : 'UPS Load',
-						color: ups.on_battery ? theme.crimson : theme.amber,
-						fill: `${ups.on_battery ? theme.crimson : theme.amber}22`,
+						color: ups.on_battery === true ? theme.crimson : theme.amber,
+						fill: `${ups.on_battery === true ? theme.crimson : theme.amber}22`,
 						unit: upsChartData.hasWatts ? ' W' : '%',
 						width: 2
 					}

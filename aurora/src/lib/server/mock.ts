@@ -686,18 +686,15 @@ class MockCluster {
 		const latestUpsW = this.historyUps.load_w.at(-1) ?? 420;
 		const latestUpsPct = this.historyUps.load_pct.at(-1) ?? 42;
 		const upsLive = {
-			enabled: true,
 			connection_state: 'ok',
 			status_label: 'On Mains (OL)',
 			model: 'CP1500PFCLCDa',
-			on_line: true,
 			on_battery: false,
 			low_battery: false,
 			load_pct: latestUpsPct,
 			realpower_nominal_w: 1000,
 			estimated_load_w: latestUpsW,
 			battery_charge: 100,
-			battery_runtime_secs: 2820,
 			last_poll_at: at
 		};
 
@@ -714,7 +711,7 @@ class MockCluster {
 				url: this.services[0].url
 			},
 			services: this.services,
-			ups: upsLive
+			ups: { live: upsLive }
 		};
 	}
 
@@ -773,7 +770,7 @@ class MockCluster {
 			groups,
 			nodes,
 			ups: {
-				live: live.ups,
+				live: live.ups?.live ?? null,
 				series: {
 					at: this.historyUps.at.slice(upsStart),
 					load_w: this.historyUps.load_w.slice(upsStart),

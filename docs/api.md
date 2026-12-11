@@ -420,7 +420,7 @@ Response (`201 Created`):
 
 ### Server-Sent Events (SSE) Formats
 
-- **`GET /api/metrics/stream`**: `event: sample` — JSON live snapshot (`cluster`, `at`, `groups`, `nodes`, optional `comfy`, `services`, and `ups`).
+- **`GET /api/metrics/stream`**: `event: sample` — JSON live snapshot (`cluster`, `at`, `groups`, `nodes`, optional `comfy`, `services`, and `ups: { live }`, matching `GET /api/metrics` without `series`).
 - **`GET /api/operation/stream`** & **`GET /api/benchmark/stream`**:
   ```text
   event: state

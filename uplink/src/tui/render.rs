@@ -346,13 +346,20 @@ fn render_header(ctx: &RenderCtx<'_>, cols: usize) -> String {
             RESET
         ));
     }
-    if let Some(ups) = st.ups.as_ref().filter(|u| u.enabled) {
+    if let Some(ups) = &st.ups {
         let on_batt = ups.on_battery == Some(true);
-        let pct = ups.load_pct;
-        if ups.connection_state == "ok" && (ups.estimated_load_w.is_some() || pct.is_some()) {
+        let wall_label = match (ups.estimated_load_w, ups.load_pct) {
+            (Some(w), Some(p)) => Some(format!("{} UPS ({p}%)", fmt_watts(w as f32))),
+            (Some(w), None) => Some(format!("{} UPS", fmt_watts(w as f32))),
+            (None, Some(p)) => Some(format!("{p}% UPS")),
+            (None, None) => None,
+        };
+        if ups.connection_state == "ok"
+            && let Some(label) = wall_label
+        {
             let base_p = if on_batt || ups.low_battery == Some(true) {
                 t.crimson
-            } else if pct.is_some_and(|p| p >= 80) {
+            } else if ups.load_pct.is_some_and(|p| p >= 80) {
                 t.coral
             } else {
                 t.amber
@@ -365,12 +372,6 @@ fn render_header(ctx: &RenderCtx<'_>, cols: usize) -> String {
                 )
             } else {
                 base_p
-            };
-            let label = match (ups.estimated_load_w, pct) {
-                (Some(w), Some(p)) => format!("{} UPS ({p}%)", fmt_watts(w as f32)),
-                (Some(w), None) => format!("{} UPS", fmt_watts(w as f32)),
-                (None, Some(p)) => format!("{p}% UPS"),
-                (None, None) => unreachable!(),
             };
             let batt_tag = if on_batt {
                 ups.battery_charge
@@ -1022,6 +1023,14 @@ fn render_node_card(
             }
         }
         body.push(row);
+    } else if let Some(disk) = node.disk_free {
+        body.push(format!(
+            "{}{}DISK{} {} free",
+            fg(t.subtext),
+            BOLD,
+            RESET,
+            fmt_bytes_gib(disk),
+        ));
     }
 
     // 5. Scrolling SM utilization waveform

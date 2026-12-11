@@ -221,18 +221,15 @@ export interface ServiceStatus {
 }
 
 export interface UpsLiveSummary {
-	enabled: boolean;
 	connection_state: string;
 	status_label: string;
 	model?: string | null;
-	on_line?: boolean | null;
 	on_battery?: boolean | null;
 	low_battery?: boolean | null;
 	load_pct?: number | null;
 	realpower_nominal_w?: number | null;
 	estimated_load_w?: number | null;
 	battery_charge?: number | null;
-	battery_runtime_secs?: number | null;
 	last_poll_at?: number | null;
 }
 
@@ -244,7 +241,7 @@ export interface UpsSeries {
 	on_battery: boolean[];
 }
 
-export interface UpsMetricsHistory {
+export interface UpsMetricsEnvelope {
 	live?: UpsLiveSummary | null;
 	series?: UpsSeries | null;
 }
@@ -256,12 +253,11 @@ export interface LiveSample {
 	nodes: Record<string, NodeLive>;
 	comfy?: ComfyState | null;
 	services?: ServiceStatus[];
-	ups?: UpsLiveSummary | null;
+	ups?: UpsMetricsEnvelope | null;
 }
 
-export interface MetricsHistoryResponse extends Omit<LiveSample, 'ups'> {
+export interface MetricsHistoryResponse extends LiveSample {
 	window_seconds: number;
-	ups?: UpsMetricsHistory | null;
 }
 
 export interface SavedGroupLaunch {

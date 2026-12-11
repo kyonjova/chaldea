@@ -260,7 +260,7 @@ class ClusterStore {
 				nodes: data.nodes ?? {},
 				comfy: data.comfy,
 				services: data.services,
-				ups: data.ups?.live ?? null
+				ups: data.ups?.live ? { live: data.ups.live } : null
 			};
 			this.groupSeries.clear();
 			for (const [name, g] of Object.entries(data.groups ?? {})) {
@@ -347,17 +347,18 @@ class ClusterStore {
 			}
 		}
 
-		if (s.ups?.enabled && s.ups.connection_state === 'ok') {
-			const ts = s.ups.last_poll_at ?? s.at;
+		const upsLive = s.ups?.live ?? null;
+		if (upsLive && upsLive.connection_state === 'ok' && upsLive.last_poll_at != null) {
+			const ts = upsLive.last_poll_at;
 			if (!this.upsSeries) {
 				this.upsSeries = { at: [], load_w: [], load_pct: [], battery_charge: [], on_battery: [] };
 			}
 			if (this.upsSeries.at.length === 0 || this.upsSeries.at[this.upsSeries.at.length - 1] < ts) {
 				this.upsSeries.at.push(ts);
-				this.upsSeries.load_w.push(s.ups.estimated_load_w ?? null);
-				this.upsSeries.load_pct.push(s.ups.load_pct ?? null);
-				this.upsSeries.battery_charge.push(s.ups.battery_charge ?? null);
-				this.upsSeries.on_battery.push(s.ups.on_battery === true);
+				this.upsSeries.load_w.push(upsLive.estimated_load_w ?? null);
+				this.upsSeries.load_pct.push(upsLive.load_pct ?? null);
+				this.upsSeries.battery_charge.push(upsLive.battery_charge ?? null);
+				this.upsSeries.on_battery.push(upsLive.on_battery === true);
 				if (this.upsSeries.at.length > MAX_POINTS) {
 					this.upsSeries.at.shift();
 					this.upsSeries.load_w.shift();

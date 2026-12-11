@@ -423,11 +423,10 @@ impl ClusterState {
         {
             self.services = svcs;
         }
-        if let Some(ups_val) = value.get("ups") {
-            let live_val = ups_val.get("live").unwrap_or(ups_val);
-            if let Ok(ups) = serde_json::from_value::<UpsLiveSummary>(live_val.clone()) {
-                self.ups = Some(ups);
-            }
+        if let Some(live_val) = value.get("ups").and_then(|u| u.get("live"))
+            && let Ok(ups) = serde_json::from_value::<UpsLiveSummary>(live_val.clone())
+        {
+            self.ups = Some(ups);
         }
 
         if let Some(nodes_obj) = value.get("nodes").and_then(Value::as_object) {
@@ -510,12 +509,6 @@ impl ClusterState {
             .and_then(|s| serde_json::from_value::<Vec<ServiceStatus>>(s.clone()).ok())
         {
             self.services = svcs;
-        }
-        if let Some(ups_val) = value.get("ups") {
-            let live_val = ups_val.get("live").unwrap_or(ups_val);
-            if let Ok(ups) = serde_json::from_value::<UpsLiveSummary>(live_val.clone()) {
-                self.ups = Some(ups);
-            }
         }
         if let Some(nodes) = value.get("nodes").and_then(Value::as_array) {
             for node in nodes {
@@ -766,18 +759,15 @@ pub fn demo_state() -> ClusterState {
         comfy: None,
         services: Vec::new(),
         ups: Some(UpsLiveSummary {
-            enabled: true,
             connection_state: "ok".into(),
             status_label: "On Mains (OL)".into(),
             model: Some("CP1500PFCLCDa".into()),
-            on_line: Some(true),
             on_battery: Some(false),
             low_battery: Some(false),
             load_pct: Some(42),
             realpower_nominal_w: Some(1000),
             estimated_load_w: Some(420.0),
             battery_charge: Some(100),
-            battery_runtime_secs: Some(2820),
             last_poll_at: Some(1_764_800_000_000),
         }),
         gpu_util_hist: HashMap::new(),
