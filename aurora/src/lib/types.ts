@@ -1,9 +1,23 @@
+export interface RdmaErrorCounters {
+	port_rcv_errors?: number | null;
+	port_xmit_discards?: number | null;
+	link_downed?: number | null;
+	symbol_error?: number | null;
+	local_link_integrity_errors?: number | null;
+	out_of_sequence?: number | null;
+	packet_seq_err?: number | null;
+	roce_adp_retrans?: number | null;
+}
+
 export interface RdmaLink {
-	device: string;
-	port: number;
+	device?: string;
+	port: string | number;
 	state: string;
+	active?: boolean;
+	rate?: string;
 	rate_gbps?: number | null;
 	rate_raw?: string | null;
+	errors?: RdmaErrorCounters | null;
 }
 
 export interface HostSample {

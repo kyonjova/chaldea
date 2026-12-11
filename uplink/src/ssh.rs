@@ -30,7 +30,7 @@ use crate::metrics::Store;
 use crate::nvml::{GpuProcess, NvmlGpuExtra};
 use crate::sys::{
     CpuTicks, HostSample, IoCounters, RdmaLink, compute_io_rates, hostname_short, is_physical_disk,
-    is_physical_net_iface, parse_rdma_rate_gbps, parse_rdma_state,
+    is_physical_net_iface, parse_rdma_error_counters, parse_rdma_rate_gbps, parse_rdma_state,
 };
 
 const PROBE_TIMEOUT: Duration = Duration::from_secs(4);
@@ -78,7 +78,14 @@ for d in /sys/class/infiniband/*/ports/*; do \
   pnum=$(basename \"$d\"); \
   st=$(cat \"$d/state\" 2>/dev/null || true); \
   rt=$(cat \"$d/rate\" 2>/dev/null || true); \
-  printf '%s:%s|%s|%s\\n' \"$dev\" \"$pnum\" \"$st\" \"$rt\"; \
+  ec=\"\"; \
+  for c in port_rcv_errors port_xmit_discards link_downed symbol_error local_link_integrity_errors; do \
+    [ -r \"$d/counters/$c\" ] && v=$(cat \"$d/counters/$c\" 2>/dev/null || true) && [ -n \"$v\" ] && ec=\"${ec:+$ec,}$c=$v\"; \
+  done; \
+  for c in out_of_sequence packet_seq_err roce_adp_retrans; do \
+    [ -r \"$d/hw_counters/$c\" ] && v=$(cat \"$d/hw_counters/$c\" 2>/dev/null || true) && [ -n \"$v\" ] && ec=\"${ec:+$ec,}$c=$v\"; \
+  done; \
+  printf '%s:%s|%s|%s|%s\\n' \"$dev\" \"$pnum\" \"$st\" \"$rt\" \"$ec\"; \
 done; \
 echo '---DISK---'; \
 cat /proc/diskstats 2>/dev/null || true";
@@ -430,20 +437,23 @@ pub fn parse_remote_probe(
                 }
             }
             "---RDMA-LINKS---" => {
-                let cols: Vec<&str> = line.splitn(3, '|').collect();
+                let cols: Vec<&str> = line.splitn(4, '|').collect();
                 if cols.len() >= 2 {
                     let port = cols[0].trim();
                     let raw_state = cols[1].trim();
                     let raw_rate = cols.get(2).copied().unwrap_or("").trim();
+                    let raw_errs = cols.get(3).copied().unwrap_or("").trim();
                     if !port.is_empty() {
                         let (state, active) = parse_rdma_state(raw_state);
                         let rate_gbps = parse_rdma_rate_gbps(raw_rate);
+                        let errors = parse_rdma_error_counters(raw_errs);
                         rdma_links.push(RdmaLink {
                             port: port.to_owned(),
                             state,
                             active,
                             rate: raw_rate.to_owned(),
                             rate_gbps,
+                            errors,
                         });
                     }
                 }
@@ -844,7 +854,7 @@ GPU-7d63b1d9, 4202, /home/operator/.venv/bin/python, 86400
 ---RDMA---
 25000000 50000000
 ---RDMA-LINKS---
-rocep1s0f0:1|4: ACTIVE|200 Gb/sec (4X NDR)
+rocep1s0f0:1|4: ACTIVE|200 Gb/sec (4X NDR)|port_rcv_errors=2,link_downed=1,roce_adp_retrans=7
 rocep1s0f1:1|1: DOWN|0 Gb/sec
 ---DISK---
  259 0 nvme0n1 100 0 6000 10 50 0 2000 5 0 0 0
@@ -881,9 +891,18 @@ rocep1s0f1:1|1: DOWN|0 Gb/sec
         assert!(host.rdma_links[0].active);
         assert_eq!(host.rdma_links[0].state, "ACTIVE");
         assert_eq!(host.rdma_links[0].rate_gbps, Some(200.0));
+        let e0 = host.rdma_links[0]
+            .errors
+            .as_ref()
+            .expect("4th column RDMA error counters parsed");
+        assert_eq!(e0.port_rcv_errors, Some(2));
+        assert_eq!(e0.link_downed, Some(1));
+        assert_eq!(e0.roce_adp_retrans, Some(7));
+        assert_eq!(e0.total_errors(), 10);
         assert_eq!(host.rdma_links[1].port, "rocep1s0f1:1");
         assert!(!host.rdma_links[1].active);
         assert_eq!(host.rdma_links[1].state, "DOWN");
+        assert!(host.rdma_links[1].errors.is_none());
         assert_eq!(gpus.len(), 1);
         assert_eq!(gpus[0].index, 0);
         assert_eq!(gpus[0].power_w, Some(89.4));

@@ -1507,6 +1507,7 @@ mod tests {
                     active: false,
                     rate: String::new(),
                     rate_gbps: None,
+                    errors: None,
                 }],
                 ..st.nodes[0].host.clone().unwrap()
             }),
@@ -1514,8 +1515,36 @@ mod tests {
         };
         let node3 = state::NodeView {
             name: "spark-3".into(),
+            host: Some(crate::sys::HostSample {
+                rdma_links: vec![crate::sys::RdmaLink {
+                    port: "rocep1s0f0:1".into(),
+                    state: "ACTIVE".into(),
+                    active: true,
+                    rate: "200 Gb/sec".into(),
+                    rate_gbps: Some(200.0),
+                    errors: Some(crate::sys::RdmaErrorCounters {
+                        port_rcv_errors: Some(3),
+                        ..Default::default()
+                    }),
+                }],
+                ..st.nodes[0].host.clone().unwrap()
+            }),
             ..st.nodes[1].clone()
         };
+        st.nodes[1].host = Some(crate::sys::HostSample {
+            rdma_links: vec![crate::sys::RdmaLink {
+                port: "rocep1s0f0:1".into(),
+                state: "ACTIVE".into(),
+                active: true,
+                rate: "200 Gb/sec".into(),
+                rate_gbps: Some(200.0),
+                errors: Some(crate::sys::RdmaErrorCounters {
+                    roce_adp_retrans: Some(7),
+                    ..Default::default()
+                }),
+            }],
+            ..st.nodes[0].host.clone().unwrap()
+        });
         st.nodes.push(node2);
         st.nodes.push(node3);
         st.services = vec![
@@ -1596,6 +1625,8 @@ mod tests {
             assert!(plain.contains("spark-2"));
             assert!(plain.contains("spark-3"));
             assert!(plain.contains("!RDMA DOWN"), "{plain}");
+            assert!(plain.contains("!RDMA ERR(3)"), "{plain}");
+            assert!(plain.contains("RDMA RETX(7)"), "{plain}");
             assert!(plain.contains("SVC 2/2"), "{plain}");
             assert!(plain.contains("comfy-0"), "{plain}");
             assert!(plain.contains("GLM-5.3-Flash"), "{plain}");

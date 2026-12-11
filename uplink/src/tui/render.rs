@@ -582,20 +582,35 @@ fn node_rdma_badge(node: &NodeView, t: &Theme) -> Option<String> {
         .iter()
         .filter(|l| l.active || l.state.eq_ignore_ascii_case("ACTIVE"))
         .count();
-    if active == links.len() {
-        return None;
-    }
     if active == 0 {
-        Some(format!("{}{}!RDMA DOWN{}", fg(t.crimson), BOLD, RESET))
-    } else {
-        Some(format!(
+        return Some(format!("{}{}!RDMA DOWN{}", fg(t.crimson), BOLD, RESET));
+    }
+    if active < links.len() {
+        return Some(format!(
             "{}{}!RDMA {active}/{}{}",
             fg(t.coral),
             BOLD,
             links.len(),
             RESET
-        ))
+        ));
     }
+    let hard: u64 = links
+        .iter()
+        .filter_map(|l| l.errors.as_ref())
+        .map(crate::sys::RdmaErrorCounters::hard_errors)
+        .fold(0u64, u64::saturating_add);
+    if hard > 0 {
+        return Some(format!("{}{}!RDMA ERR({hard}){}", fg(t.amber), BOLD, RESET));
+    }
+    let retx: u64 = links
+        .iter()
+        .filter_map(|l| l.errors.as_ref())
+        .map(crate::sys::RdmaErrorCounters::roce_retrans_errors)
+        .fold(0u64, u64::saturating_add);
+    if retx > 0 {
+        return Some(format!("{}RDMA RETX({retx}){}", fg(t.amber), RESET));
+    }
+    None
 }
 
 fn node_services_badge(ctx: &RenderCtx<'_>, node_name: &str) -> Option<String> {

@@ -1288,16 +1288,24 @@ pub fn check_rdma_links_for_nodes(live: &Value, nodes: &[String]) -> Vec<String>
         };
         let mut active_count = 0usize;
         let mut down_ports = Vec::new();
+        let mut error_ports = Vec::new();
         for link in links {
             let state = link["state"].as_str().unwrap_or("UNKNOWN");
+            let port = link["port"].as_str().unwrap_or("rdma");
             let is_active = link
                 .get("active")
                 .and_then(Value::as_bool)
                 .unwrap_or_else(|| state.eq_ignore_ascii_case("ACTIVE"));
             if is_active {
                 active_count += 1;
+                if let Some(errs) = link.get("errors").and_then(|v| {
+                    serde_json::from_value::<crate::sys::RdmaErrorCounters>(v.clone()).ok()
+                }) && errs.total_errors() > 0
+                {
+                    let summary = errs.non_zero_summary().join(", ");
+                    error_ports.push(format!("{port} ({summary})"));
+                }
             } else {
-                let port = link["port"].as_str().unwrap_or("rdma");
                 down_ports.push(format!("{port} ({state})"));
             }
         }
@@ -1316,6 +1324,12 @@ pub fn check_rdma_links_for_nodes(live: &Value, nodes: &[String]) -> Vec<String>
             warnings.push(format!(
                 "{node_name}: ConnectX-7 RDMA port down ({}); verify active cable matches target peer",
                 down_ports.join(", ")
+            ));
+        }
+        if !error_ports.is_empty() {
+            warnings.push(format!(
+                "{node_name}: ConnectX-7 RDMA hardware errors on {} — check QSFP cable/transceiver seating",
+                error_ports.join("; ")
             ));
         }
     }
@@ -4121,6 +4135,49 @@ mod tests {
             rdma_degraded_nodes(&live),
             vec!["spark-1".to_owned(), "spark-2".to_owned()]
         );
+
+        // Active ports with non-zero RDMA hardware error counters produce a cable/transceiver
+        // warning without false-triggering when all counters are 0.
+        let err_live = json!({
+            "nodes": {
+                "spark-0": {
+                    "reachable": true,
+                    "host": {
+                        "rdma_links": [
+                            {
+                                "port": "rocep1s0f0:1",
+                                "state": "ACTIVE",
+                                "active": true,
+                                "rate": "200 Gb/sec",
+                                "rate_gbps": 200.0,
+                                "errors": { "port_rcv_errors": 0, "roce_adp_retrans": 0 }
+                            }
+                        ]
+                    }
+                },
+                "spark-1": {
+                    "reachable": true,
+                    "host": {
+                        "rdma_links": [
+                            {
+                                "port": "rocep1s0f0:1",
+                                "state": "ACTIVE",
+                                "active": true,
+                                "rate": "200 Gb/sec",
+                                "rate_gbps": 200.0,
+                                "errors": { "port_rcv_errors": 4, "roce_adp_retrans": 9 }
+                            }
+                        ]
+                    }
+                }
+            }
+        });
+        let err_warns =
+            check_rdma_links_for_nodes(&err_live, &["spark-0".into(), "spark-1".into()]);
+        assert_eq!(err_warns.len(), 1, "{err_warns:?}");
+        assert!(err_warns[0].contains("spark-1"));
+        assert!(err_warns[0].contains("rcv_err=4"));
+        assert!(err_warns[0].contains("roce_retx=9"));
 
         // Unreachable & low-memory detectors ignore unreachable nodes for low-RAM alerts.
         let down = detect_unreachable_nodes(&live);

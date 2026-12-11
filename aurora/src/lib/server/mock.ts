@@ -598,10 +598,74 @@ class MockCluster {
 					disk_read_bps: active ? 165 * 1024 * 1024 : 0,
 					disk_write_bps: 4 * 1024 * 1024,
 					rdma_links: [
-						{ device: 'roceP2p1s0f0', port: 1, state: 'ACTIVE', rate_gbps: 200 },
-						{ device: 'roceP2p1s0f1', port: 1, state: 'ACTIVE', rate_gbps: 200 },
-						{ device: 'rocep1s0f0', port: 1, state: 'ACTIVE', rate_gbps: 200 },
-						{ device: 'rocep1s0f1', port: 1, state: 'ACTIVE', rate_gbps: 200 }
+						{
+							port: 'roceP2p1s0f0:1',
+							state: 'ACTIVE',
+							active: true,
+							rate: '200 Gb/sec (4X NDR)',
+							rate_gbps: 200,
+							errors: {
+								port_rcv_errors: 0,
+								port_xmit_discards: 0,
+								link_downed: 0,
+								symbol_error: 0,
+								local_link_integrity_errors: 0,
+								out_of_sequence: 0,
+								packet_seq_err: 0,
+								roce_adp_retrans: 0
+							}
+						},
+						{
+							port: 'roceP2p1s0f1:1',
+							state: 'ACTIVE',
+							active: true,
+							rate: '200 Gb/sec (4X NDR)',
+							rate_gbps: 200,
+							errors: {
+								port_rcv_errors: 0,
+								port_xmit_discards: 0,
+								link_downed: 0,
+								symbol_error: 0,
+								local_link_integrity_errors: 0,
+								out_of_sequence: 0,
+								packet_seq_err: 0,
+								roce_adp_retrans: 0
+							}
+						},
+						{
+							port: 'rocep1s0f0:1',
+							state: 'ACTIVE',
+							active: true,
+							rate: '200 Gb/sec (4X NDR)',
+							rate_gbps: 200,
+							errors: {
+								port_rcv_errors: 0,
+								port_xmit_discards: 0,
+								link_downed: 0,
+								symbol_error: 0,
+								local_link_integrity_errors: 0,
+								out_of_sequence: 0,
+								packet_seq_err: 0,
+								roce_adp_retrans: 0
+							}
+						},
+						{
+							port: 'rocep1s0f1:1',
+							state: 'ACTIVE',
+							active: true,
+							rate: '200 Gb/sec (4X NDR)',
+							rate_gbps: 200,
+							errors: {
+								port_rcv_errors: 0,
+								port_xmit_discards: 0,
+								link_downed: 0,
+								symbol_error: 0,
+								local_link_integrity_errors: 0,
+								out_of_sequence: 0,
+								packet_seq_err: 0,
+								roce_adp_retrans: 0
+							}
+						}
 					]
 				},
 				gpus: [

@@ -37,6 +37,105 @@ pub struct IoRates {
     pub disk_write_bps: Option<f64>,
 }
 
+/// Hardware error & RoCE retransmission counters for an InfiniBand / ConnectX-7 RDMA port.
+///
+/// Read from `/sys/class/infiniband/<dev>/ports/<n>/counters/` (standard IB port error counters)
+/// and `/sys/class/infiniband/<dev>/ports/<n>/hw_counters/` (ConnectX-7 / mlx5 RoCE counters).
+/// Only counters actually exposed by the driver are populated (`None` when absent on that NIC).
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RdmaErrorCounters {
+    /// Standard IB `counters/port_rcv_errors` (corrupted / malformed incoming packets).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub port_rcv_errors: Option<u64>,
+    /// Standard IB `counters/port_xmit_discards` (outbound packets dropped due to congestion/link).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub port_xmit_discards: Option<u64>,
+    /// Standard IB `counters/link_downed` (number of times the port dropped out of ACTIVE).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub link_downed: Option<u64>,
+    /// Standard IB `counters/symbol_error` (physical-layer symbol/cable errors).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub symbol_error: Option<u64>,
+    /// Standard IB `counters/local_link_integrity_errors` (local physical link integrity faults).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_link_integrity_errors: Option<u64>,
+    /// ConnectX-7 `hw_counters/out_of_sequence` (RoCE out-of-order packets received).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub out_of_sequence: Option<u64>,
+    /// ConnectX-7 `hw_counters/packet_seq_err` (RoCE responder/requester sequence errors).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub packet_seq_err: Option<u64>,
+    /// ConnectX-7 `hw_counters/roce_adp_retrans` (RoCE adaptive retransmissions).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub roce_adp_retrans: Option<u64>,
+}
+
+impl RdmaErrorCounters {
+    /// True when none of the tracked counters were exposed by the driver.
+    pub fn is_empty(&self) -> bool {
+        self.port_rcv_errors.is_none()
+            && self.port_xmit_discards.is_none()
+            && self.link_downed.is_none()
+            && self.symbol_error.is_none()
+            && self.local_link_integrity_errors.is_none()
+            && self.out_of_sequence.is_none()
+            && self.packet_seq_err.is_none()
+            && self.roce_adp_retrans.is_none()
+    }
+
+    /// Physical / link-layer error sum (`port_rcv_errors`, `port_xmit_discards`, `link_downed`,
+    /// `symbol_error`, `local_link_integrity_errors`).
+    pub fn hard_errors(&self) -> u64 {
+        [
+            self.port_rcv_errors,
+            self.port_xmit_discards,
+            self.link_downed,
+            self.symbol_error,
+            self.local_link_integrity_errors,
+        ]
+        .into_iter()
+        .flatten()
+        .fold(0u64, u64::saturating_add)
+    }
+
+    /// ConnectX-7 RoCE retransmission / ordering error sum (`out_of_sequence`, `packet_seq_err`,
+    /// `roce_adp_retrans`).
+    pub fn roce_retrans_errors(&self) -> u64 {
+        [
+            self.out_of_sequence,
+            self.packet_seq_err,
+            self.roce_adp_retrans,
+        ]
+        .into_iter()
+        .flatten()
+        .fold(0u64, u64::saturating_add)
+    }
+
+    /// Total hardware & RoCE error count across all exposed counters.
+    pub fn total_errors(&self) -> u64 {
+        self.hard_errors()
+            .saturating_add(self.roce_retrans_errors())
+    }
+
+    /// Compact `key=value` summary of every non-zero counter for warnings and tooltips.
+    pub fn non_zero_summary(&self) -> Vec<String> {
+        let pairs: [(&str, Option<u64>); 8] = [
+            ("rcv_err", self.port_rcv_errors),
+            ("xmit_disc", self.port_xmit_discards),
+            ("link_down", self.link_downed),
+            ("sym_err", self.symbol_error),
+            ("link_integ", self.local_link_integrity_errors),
+            ("ooo", self.out_of_sequence),
+            ("pkt_seq", self.packet_seq_err),
+            ("roce_retx", self.roce_adp_retrans),
+        ];
+        pairs
+            .into_iter()
+            .filter_map(|(label, val)| val.filter(|&v| v > 0).map(|v| format!("{label}={v}")))
+            .collect()
+    }
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
 pub struct RdmaLink {
     /// Device and port identifier, e.g. `"rocep1s0f0:1"`.
@@ -49,6 +148,9 @@ pub struct RdmaLink {
     /// Parsed link speed in Gb/sec when present.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rate_gbps: Option<f64>,
+    /// ConnectX-7 / InfiniBand hardware error & RoCE retransmission counters when exposed by sysfs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub errors: Option<RdmaErrorCounters>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
@@ -301,9 +403,61 @@ pub fn parse_rdma_rate_gbps(raw: &str) -> Option<f64> {
     (val.is_finite() && val >= 0.0).then_some(val)
 }
 
-/// Read RDMA/RoCE port link state and negotiated speed from `/sys/class/infiniband/*/ports/*`.
+fn read_u64_counter(path: &Path) -> Option<u64> {
+    read_trimmed(path).and_then(|s| s.parse::<u64>().ok())
+}
+
+fn read_rdma_port_errors(port_dir: &Path) -> Option<RdmaErrorCounters> {
+    let counters = port_dir.join("counters");
+    let hw = port_dir.join("hw_counters");
+    let errs = RdmaErrorCounters {
+        port_rcv_errors: read_u64_counter(&counters.join("port_rcv_errors")),
+        port_xmit_discards: read_u64_counter(&counters.join("port_xmit_discards")),
+        link_downed: read_u64_counter(&counters.join("link_downed")),
+        symbol_error: read_u64_counter(&counters.join("symbol_error")),
+        local_link_integrity_errors: read_u64_counter(
+            &counters.join("local_link_integrity_errors"),
+        ),
+        out_of_sequence: read_u64_counter(&hw.join("out_of_sequence")),
+        packet_seq_err: read_u64_counter(&hw.join("packet_seq_err")),
+        roce_adp_retrans: read_u64_counter(&hw.join("roce_adp_retrans")),
+    };
+    (!errs.is_empty()).then_some(errs)
+}
+
+/// Parse comma-separated `key=value` RDMA error counters emitted by the remote SSH probe.
+pub fn parse_rdma_error_counters(raw: &str) -> Option<RdmaErrorCounters> {
+    let mut errs = RdmaErrorCounters::default();
+    for part in raw.split(',') {
+        let Some((k, v)) = part.split_once('=') else {
+            continue;
+        };
+        let Ok(val) = v.trim().parse::<u64>() else {
+            continue;
+        };
+        match k.trim() {
+            "port_rcv_errors" => errs.port_rcv_errors = Some(val),
+            "port_xmit_discards" => errs.port_xmit_discards = Some(val),
+            "link_downed" => errs.link_downed = Some(val),
+            "symbol_error" => errs.symbol_error = Some(val),
+            "local_link_integrity_errors" => errs.local_link_integrity_errors = Some(val),
+            "out_of_sequence" => errs.out_of_sequence = Some(val),
+            "packet_seq_err" => errs.packet_seq_err = Some(val),
+            "roce_adp_retrans" => errs.roce_adp_retrans = Some(val),
+            _ => {}
+        }
+    }
+    (!errs.is_empty()).then_some(errs)
+}
+
+/// Read RDMA/RoCE port link state, negotiated speed, and hardware error counters from
+/// `/sys/class/infiniband/*/ports/*`.
 pub fn read_rdma_links() -> Vec<RdmaLink> {
-    let root = Path::new("/sys/class/infiniband");
+    read_rdma_links_from(Path::new("/sys/class/infiniband"))
+}
+
+/// Testable sysfs reader for RDMA/RoCE port state and hardware error counters.
+pub fn read_rdma_links_from(root: &Path) -> Vec<RdmaLink> {
     let Ok(entries) = fs::read_dir(root) else {
         return Vec::new();
     };
@@ -323,12 +477,14 @@ pub fn read_rdma_links() -> Vec<RdmaLink> {
             }
             let (state, active) = parse_rdma_state(&raw_state);
             let rate_gbps = parse_rdma_rate_gbps(&raw_rate);
+            let errors = read_rdma_port_errors(&port.path());
             links.push(RdmaLink {
                 port: format!("{dev_name}:{port_num}"),
                 state,
                 active,
                 rate: raw_rate,
                 rate_gbps,
+                errors,
             });
         }
     }
@@ -549,5 +705,71 @@ docker0: 500000     1    0    0    0     0          0         0   500000     1  
         assert_eq!(parse_rdma_state("1: DOWN"), ("DOWN".into(), false));
         assert_eq!(parse_rdma_rate_gbps("200 Gb/sec (4X NDR)"), Some(200.0));
         assert_eq!(parse_rdma_rate_gbps("100 Gb/sec (4X EDR)"), Some(100.0));
+    }
+
+    #[test]
+    fn reads_rdma_hardware_error_counters_from_sysfs_and_parses_kv_format() {
+        let dir = std::env::temp_dir().join(format!("chaldea-sys-rdma-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let p1 = dir.join("rocep1s0f0/ports/1");
+        let p2 = dir.join("rocep1s0f1/ports/1");
+        fs::create_dir_all(p1.join("counters")).unwrap();
+        fs::create_dir_all(p1.join("hw_counters")).unwrap();
+        fs::create_dir_all(&p2).unwrap();
+
+        fs::write(p1.join("state"), "4: ACTIVE\n").unwrap();
+        fs::write(p1.join("rate"), "200 Gb/sec (4X NDR)\n").unwrap();
+        fs::write(p1.join("counters/port_rcv_errors"), "3\n").unwrap();
+        fs::write(p1.join("counters/port_xmit_discards"), "0\n").unwrap();
+        fs::write(p1.join("counters/link_downed"), "1\n").unwrap();
+        fs::write(p1.join("counters/symbol_error"), "not-a-number\n").unwrap();
+        fs::write(p1.join("counters/local_link_integrity_errors"), "2\n").unwrap();
+        fs::write(p1.join("hw_counters/out_of_sequence"), "5\n").unwrap();
+        fs::write(p1.join("hw_counters/packet_seq_err"), "0\n").unwrap();
+        fs::write(p1.join("hw_counters/roce_adp_retrans"), "11\n").unwrap();
+
+        // Port without counters directories keeps `errors: None`.
+        fs::write(p2.join("state"), "4: ACTIVE\n").unwrap();
+        fs::write(p2.join("rate"), "200 Gb/sec (4X NDR)\n").unwrap();
+
+        let links = read_rdma_links_from(&dir);
+        assert_eq!(links.len(), 2);
+        let e1 = links[0].errors.as_ref().expect("p1 counters present");
+        assert_eq!(e1.port_rcv_errors, Some(3));
+        assert_eq!(e1.port_xmit_discards, Some(0));
+        assert_eq!(e1.link_downed, Some(1));
+        assert_eq!(e1.symbol_error, None);
+        assert_eq!(e1.local_link_integrity_errors, Some(2));
+        assert_eq!(e1.out_of_sequence, Some(5));
+        assert_eq!(e1.packet_seq_err, Some(0));
+        assert_eq!(e1.roce_adp_retrans, Some(11));
+        assert_eq!(e1.hard_errors(), 6);
+        assert_eq!(e1.roce_retrans_errors(), 16);
+        assert_eq!(e1.total_errors(), 22);
+        assert_eq!(
+            e1.non_zero_summary(),
+            vec![
+                "rcv_err=3",
+                "link_down=1",
+                "link_integ=2",
+                "ooo=5",
+                "roce_retx=11",
+            ]
+        );
+        assert!(links[1].errors.is_none());
+
+        let parsed = parse_rdma_error_counters(
+            "port_rcv_errors=4,roce_adp_retrans=9,unknown=7,symbol_error=bad,link_downed=0",
+        )
+        .unwrap();
+        assert_eq!(parsed.port_rcv_errors, Some(4));
+        assert_eq!(parsed.roce_adp_retrans, Some(9));
+        assert_eq!(parsed.link_downed, Some(0));
+        assert_eq!(parsed.symbol_error, None);
+        assert_eq!(parsed.total_errors(), 13);
+        assert!(parse_rdma_error_counters("").is_none());
+        assert!(parse_rdma_error_counters("garbage=abc").is_none());
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
