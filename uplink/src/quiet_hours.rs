@@ -1318,13 +1318,20 @@ pub(crate) async fn unload_for_ups(app: &Arc<App>) -> (Vec<String>, Vec<String>,
         return (Vec::new(), Vec::new(), false);
     }
 
+    // If an in-flight control operation was just cancelled for the UPS outage, give it up to 5 s
+    // to unwind before invoking `stop_for_ups` so the unload does not collide with it (H-1).
+    let wait_deadline = Instant::now() + Duration::from_secs(5);
+    while app.control.running().is_some() && Instant::now() < wait_deadline {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
     let mut had_errors = false;
     let mut stopped_services = Vec::new();
     for svc_id in &running_services {
         let res = if svc_id == "comfy" && app.config.comfy.is_some() {
-            control::comfy_stop(app, "ups-monitor", true).await
+            control::comfy_stop_for_ups(app).await
         } else {
-            control::service_stop(app, svc_id, "ups-monitor", true).await
+            control::service_stop_for_ups(app, svc_id).await
         };
         match res {
             Ok(op) => {
@@ -1366,7 +1373,7 @@ pub(crate) async fn unload_for_ups(app: &Arc<App>) -> (Vec<String>, Vec<String>,
     };
     let mut stopped_saved = Vec::new();
     for g in to_stop {
-        match control::stop(app, &g, "ups-monitor", opts).await {
+        match control::stop_for_ups(app, &g, opts).await {
             Ok(op) => {
                 if let Some(done) = wait_for_operation(app, op.id, DEFAULT_OP_WAIT_TIMEOUT).await
                     && done.state == OperationState::Succeeded

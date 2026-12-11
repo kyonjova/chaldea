@@ -4816,8 +4816,11 @@ async fn audit_hardening_round2_ups_preemption_bench_drain_m1_m2_and_lease_break
     std::fs::write(live_core.join("model.safetensors"), "live").unwrap();
     std::fs::write(saved_core.join("model.safetensors"), "saved").unwrap();
 
-    // Fake flare: stopped saved group `glm53f` -> `saved-core`, while `spark-0` reports a LIVE
-    // group named `glm53f` (M-1 name-shadowing repro!). Also handles `models remove`/`gc`.
+    // Fake flare: stopped saved group `glm53f` -> `saved-core`, while local host reports a LIVE
+    // group named `glm53f` (M-1 name-shadowing repro!). Also handles `models remove`/`gc` and
+    // an optional `fail-ls` flag file so we can verify fail-closed behavior when Orbit is unreachable.
+    let local_host = crate::sys::hostname_short();
+    let fail_ls_flag = dir.join("fail-ls");
     let fake_flare = dir.join("fake-flare");
     let ls_json = json!({
         "cluster": "sparks",
@@ -4826,14 +4829,14 @@ async fn audit_hardening_round2_ups_preemption_bench_drain_m1_m2_and_lease_break
                 "name": "glm53f",
                 "state": "stopped",
                 "model": "GLM",
-                "url": "http://spark-0:7777",
+                "url": format!("http://{local_host}:7777"),
                 "core": saved_core.join("model.safetensors").display().to_string(),
-                "nodes": ["spark-0"]
+                "nodes": [local_host]
             }
         ],
         "nodes": [
             {
-                "name": "spark-0",
+                "name": local_host,
                 "reachable": true,
                 "groups": [{"id": "g-live", "name": "glm53f", "running": true, "rank": 0}]
             }
@@ -4842,7 +4845,8 @@ async fn audit_hardening_round2_ups_preemption_bench_drain_m1_m2_and_lease_break
     std::fs::write(
         &fake_flare,
         format!(
-            "#!/bin/sh\nif [ \"$2\" = \"ls\" ]; then\n  cat <<'EOF'\n{ls_json}\nEOF\n  exit 0\nfi\nexit 0\n"
+            "#!/bin/sh\nif [ \"$2\" = \"ls\" ]; then\n  if [ -f '{}' ]; then echo 'orbit unreachable' >&2; exit 1; fi\n  cat <<'EOF'\n{ls_json}\nEOF\n  exit 0\nfi\nexit 0\n",
+            fail_ls_flag.display()
         ),
     )
     .unwrap();
@@ -4872,6 +4876,11 @@ async fn audit_hardening_round2_ups_preemption_bench_drain_m1_m2_and_lease_break
     let mut keys = Keys::open(&dir).unwrap();
     let read_secret = keys
         .create_with_options("viewer", KeyScope::Read, None)
+        .unwrap();
+    // Round 2 H-2: an operator-minted control key literally named `ups-monitor` MUST NOT
+    // gain UPS emergency preemption privileges over HTTP!
+    let spoof_ups_secret = keys
+        .create_with_options("ups-monitor", KeyScope::Control, None)
         .unwrap();
     let admin_secret = keys
         .create_with_options("admin", KeyScope::Admin, None)
@@ -4933,6 +4942,25 @@ async fn audit_hardening_round2_ups_preemption_bench_drain_m1_m2_and_lease_break
         "M-2 cores/gc while leased: {body}"
     );
 
+    // 2b. Round 2 H-2: a control-scope key literally named `ups-monitor` CANNOT preempt FleetLease!
+    let (st, spoof_body) = post_json(
+        &r,
+        "/api/groups/glm53f/stop",
+        &spoof_ups_secret,
+        r#"{"force":true}"#,
+    )
+    .await;
+    assert_eq!(
+        st,
+        StatusCode::CONFLICT,
+        "H-2: key named 'ups-monitor' must NOT preempt FleetLease: {spoof_body}"
+    );
+    assert_eq!(
+        app_arc.fleet_lease.current().unwrap().owner,
+        "download",
+        "spoofed ups-monitor key must leave active download lease untouched"
+    );
+
     // 3. H-1: GET /api/fleet/lease (read) inspects holder; POST /api/fleet/lease/break (admin) clears & audits.
     let (st, lease_snap) = get_json(&r, "/api/fleet/lease", Some(&read_secret)).await;
     assert_eq!(st, StatusCode::OK, "{lease_snap}");
@@ -4967,31 +4995,59 @@ async fn audit_hardening_round2_ups_preemption_bench_drain_m1_m2_and_lease_break
     );
     drop(ups_guard);
 
-    // Live UPS shutdown dispatch while a download holds FleetLease succeeds instead of 409!
+    // Live internal UPS emergency shutdown dispatch while a download holds FleetLease succeeds
+    // via `request_ups_emergency_shutdown` (never reachable via HTTP key names — H-1 / H-2)!
     let dl_lease3 = app_arc
         .fleet_lease
         .try_acquire("download", "long 4h download")
         .unwrap();
-    let job = crate::maint::request_shutdown(
-        &app_arc,
-        "ups-monitor",
-        crate::maint::PowerRequest {
-            nodes: Vec::new(),
-            force: true,
-        },
-    )
-    .await
-    .expect("C1: UPS emergency shutdown must preempt active download lease");
+    let job = crate::maint::request_ups_emergency_shutdown(&app_arc)
+        .await
+        .expect("C1/H-1: internal UPS emergency shutdown must preempt active download lease");
     assert_eq!(job.kind, crate::maint::MaintJobKind::Shutdown);
     drop(dl_lease3);
-    // Wait briefly for stub shutdown job to finish and release lease.
-    for _ in 0..40 {
-        if app_arc.fleet_lease.current().is_none() {
+    // Wait on the maintenance job reaching a terminal state (runs locally on `local_host` in ms).
+    let mut maint_done = false;
+    for _ in 0..200 {
+        if app_arc
+            .maint
+            .snapshot()
+            .is_some_and(|j| j.id == job.id && !j.state.is_active())
+            && app_arc.fleet_lease.current().is_none()
+        {
+            maint_done = true;
             break;
         }
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
-    assert!(app_arc.fleet_lease.current().is_none());
+    assert!(
+        maint_done,
+        "local stub shutdown job did not reach terminal state and release lease"
+    );
+
+    // 4b. Round 2 M-1: cores/remove and cores/gc (prune) fail CLOSED with 409 when Orbit `ls` fails!
+    std::fs::write(&fail_ls_flag, "1").unwrap();
+    app_arc.invalidate().await;
+    let (st, rm_fail) = post_json(
+        &r,
+        "/api/cores/remove",
+        &admin_secret,
+        r#"{"spec":"Qwen3.8@gb10-tp2","confirm":true}"#,
+    )
+    .await;
+    assert_eq!(
+        st,
+        StatusCode::CONFLICT,
+        "M-1: cores/remove must fail closed when Orbit ls fails: {rm_fail}"
+    );
+    let (st, gc_fail) = post_json(&r, "/api/cores/gc", &admin_secret, r#"{"prune":true}"#).await;
+    assert_eq!(
+        st,
+        StatusCode::CONFLICT,
+        "M-1: cores/gc --prune must fail closed when Orbit ls fails: {gc_fail}"
+    );
+    std::fs::remove_file(&fail_ls_flag).unwrap();
+    app_arc.invalidate().await;
 
     // C1 second-order latch check: schedule_unload_retry clears unloaded_for_outage so unload retries.
     let mut ups_st = crate::ups::UpsRuntimeState::default();

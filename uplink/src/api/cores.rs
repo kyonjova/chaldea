@@ -508,25 +508,33 @@ pub(super) async fn remove_core(
                 format!("fleet is busy: {} ({})", h.owner, h.reason),
             )
         })?;
-    if let Ok(ls) = app.ls().await {
-        let mut active: Vec<String> = ls
-            .nodes
-            .iter()
-            .flat_map(|n| &n.groups)
-            .filter(|g| g.running)
-            .map(|g| g.name.clone())
-            .collect();
-        active.sort();
-        active.dedup();
-        if !active.is_empty() {
-            return Err(ApiError(
-                StatusCode::CONFLICT,
-                format!(
-                    "cannot remove cached core '{spec}' while group(s) are running: {}",
-                    active.join(", ")
-                ),
-            ));
-        }
+    // Fail closed if Orbit cannot be queried (matches `models/delete`, M-1).
+    let ls = app.ls().await.map_err(|e| {
+        ApiError(
+            StatusCode::CONFLICT,
+            format!(
+                "cannot verify running groups before removing cached core '{spec}': {}",
+                e.0
+            ),
+        )
+    })?;
+    let mut active: Vec<String> = ls
+        .nodes
+        .iter()
+        .flat_map(|n| &n.groups)
+        .filter(|g| g.running)
+        .map(|g| g.name.clone())
+        .collect();
+    active.sort();
+    active.dedup();
+    if !active.is_empty() {
+        return Err(ApiError(
+            StatusCode::CONFLICT,
+            format!(
+                "cannot remove cached core '{spec}' while group(s) are running: {}",
+                active.join(", ")
+            ),
+        ));
     }
     let mut args = vec!["models".into(), "remove".into(), spec.to_owned()];
     if req.clear_default {
@@ -611,9 +619,17 @@ pub(super) async fn gc_cores(
                 format!("fleet is busy: {} ({})", h.owner, h.reason),
             )
         })?;
-    if (req.prune || req.downloads)
-        && let Ok(ls) = app.ls().await
-    {
+    if req.prune || req.downloads {
+        // Fail closed if Orbit cannot be queried when destructive flags are set (M-1).
+        let ls = app.ls().await.map_err(|e| {
+            ApiError(
+                StatusCode::CONFLICT,
+                format!(
+                    "cannot verify running groups before pruning core cache: {}",
+                    e.0
+                ),
+            )
+        })?;
         let mut active: Vec<String> = ls
             .nodes
             .iter()

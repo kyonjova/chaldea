@@ -168,11 +168,26 @@ async function readAuthFile(): Promise<StoredAuth | null> {
 }
 
 let warnedShortXffDepth = false;
+const MISSING_HEADER_AUDIT_WINDOW_MS = 60_000;
+const MISSING_HEADER_AUDIT_MAX_PER_WINDOW = 10;
+let missingHeaderAuditTimes: number[] = [];
+
+export function shouldAuditMissingAddressHeader(now = Date.now()): boolean {
+	missingHeaderAuditTimes = missingHeaderAuditTimes.filter(
+		(t) => now - t < MISSING_HEADER_AUDIT_WINDOW_MS
+	);
+	if (missingHeaderAuditTimes.length >= MISSING_HEADER_AUDIT_MAX_PER_WINDOW) {
+		return false;
+	}
+	missingHeaderAuditTimes.push(now);
+	return true;
+}
 
 export function parseXffDepth(): number | null {
-	const raw = process.env.XFF_DEPTH?.trim();
-	if (!raw) return 1;
-	if (!/^\d+$/.test(raw)) return null;
+	const raw = process.env.XFF_DEPTH;
+	if (raw === undefined || raw === '') return 1;
+	// Reject leading zeros, whitespace padding, signs, or non-digits (L-2).
+	if (!/^[1-9]\d*$/.test(raw)) return null;
 	const parsed = Number.parseInt(raw, 10);
 	return parsed >= 1 && parsed <= 32 ? parsed : null;
 }
@@ -357,6 +372,7 @@ export function resetAuthStateForTests(): void {
 	ipBuckets.clear();
 	globalAttempts = [];
 	unknownAttempts = [];
+	missingHeaderAuditTimes = [];
 	cachedSource = 'none';
 	cachedFileStamp = '';
 	cachedEnvHash = '';

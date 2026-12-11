@@ -7,6 +7,7 @@ import {
 	recordAuthFailure,
 	recordAuthSuccess,
 	setSessionCookie,
+	shouldAuditMissingAddressHeader,
 	verifyLogin
 } from '$lib/server/auth';
 
@@ -14,12 +15,15 @@ export const POST: RequestHandler = async (event) => {
 	const ip = getClientIp(event);
 	const limit = checkAuthRateLimit(ip);
 	if (!limit.allowed) {
-		await recordAuthAuditEvent({
-			event: 'login_rate_limited',
-			ip,
-			reason: limit.reason ?? 'rate_limited'
-		});
-		if (limit.reason === 'missing_address_header') {
+		const isMissingHeader = limit.reason === 'missing_address_header';
+		if (!isMissingHeader || shouldAuditMissingAddressHeader()) {
+			await recordAuthAuditEvent({
+				event: 'login_rate_limited',
+				ip,
+				reason: limit.reason ?? 'rate_limited'
+			});
+		}
+		if (isMissingHeader) {
 			return json(
 				{
 					error:

@@ -198,7 +198,7 @@ Read-only anonymous NUT `upsd` monitor (`[ups]` in `uplink.toml`) for automatic 
 
 | Route | Method | Scope | Description |
 |---|---|---|---|
-| `/api/ups` | `GET` | `read` | Live read-only NUT UPS telemetry (`status_label`, `on_line`/`on_battery`/`low_battery`, `battery_charge`, `battery_runtime_secs`, `load_pct`, `estimated_load_w`, `DATA-STALE` handling) and two-stage battery-protection state (`on_battery_seconds`, `shutdown_in_seconds`, `shutdown_retry_in_seconds`, `restore_in_seconds`, `unload_on_battery` → `shutdown_after_seconds` → configurable `on_restore`: `"stay_idle" \| "resume_last"`). |
+| `/api/ups` | `GET` | `read` | Live read-only NUT UPS telemetry (`status_label`, `on_line`/`on_battery`/`low_battery`/`charging`/`discharging`, `battery_charge`, `battery_runtime_secs`, `load_pct`, `estimated_load_w`, `DATA-STALE` handling) and two-stage battery-protection state (`on_battery_seconds`, `shutdown_in_seconds`, `shutdown_retry_in_seconds`, `restore_in_seconds`, cumulative `unloaded_groups`/`unloaded_services` for the active outage, `unload_on_battery` → `shutdown_after_seconds` → configurable `on_restore`: `"stay_idle" \| "resume_last"`). |
 
 > **Aurora server-side power endpoints** (served directly by Aurora behind Aurora's session auth, never proxied to Uplink): `GET /api/aurora/power` (live NUT telemetry even when Uplink is offline + job progress), `POST /api/aurora/power/wake` (guarded UPS wake when Uplink is offline and UPS is `OL`), and `POST /api/aurora/power/cycle` (active-workload `409` gate → Uplink fleet shutdown → settle wait → UPS `OL` re-check → outlet cycle → boot confirmation).
 

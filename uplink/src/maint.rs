@@ -717,6 +717,7 @@ async fn dispatch_power(
     key: &str,
     req: PowerRequest,
     action: PowerAction,
+    ups_emergency: bool,
 ) -> Result<MaintenanceJob, MaintError> {
     let cmd = match action {
         PowerAction::Reboot => &app.config.maintenance.reboot_cmd,
@@ -728,11 +729,15 @@ async fn dispatch_power(
             action.label()
         )));
     }
-    check_cluster_idle(app, req.force, action.label())?;
+    // Safety-critical UPS emergency shutdown bypasses idle checks completely (H-1) — never
+    // reachable from HTTP routes or operator-chosen key names (H-2).
+    if !ups_emergency {
+        check_cluster_idle(app, req.force, action.label())?;
+    }
 
     let local_short = hostname_short();
     let (cancel_tx, cancel_rx) = watch::channel(None);
-    let (job, peers, controller, audit_event) = {
+    let (job, peers, controller, audit_event, preempted) = {
         let mut inner = app.maint.inner.lock().unwrap();
         if let Some(cur) = &inner.current
             && cur.state.is_active()
@@ -804,24 +809,26 @@ async fn dispatch_power(
             }
 
             let (peers, controller) = plan_node_order(&selected, &local_short);
-            let lease = if key == "ups-monitor" {
+            let (lease, preempted) = if ups_emergency {
                 let (guard, prev) = app
                     .fleet_lease
                     .preempt("maintenance", format!("fleet {} (UPS)", action.label()));
-                if let Some(prev) = prev {
+                if let Some(ref prev) = prev {
                     tracing::warn!(
                         prev_owner = prev.owner,
                         prev_reason = %prev.reason,
                         "UPS emergency shutdown preempted active fleet lease"
                     );
                 }
-                guard
+                (guard, prev)
             } else {
-                app.fleet_lease
+                let guard = app
+                    .fleet_lease
                     .try_acquire("maintenance", format!("fleet {}", action.label()))
                     .map_err(|h| {
                         MaintError::Conflict(format!("fleet is busy: {} ({})", h.owner, h.reason))
-                    })?
+                    })?;
+                (guard, None)
             };
             job.kind = action.job_kind();
             job.requested_by = key.to_owned();
@@ -837,28 +844,30 @@ async fn dispatch_power(
                 PowerAction::Reboot => "maintenance_reboot_confirmed",
                 PowerAction::Shutdown => "maintenance_shutdown_confirmed",
             };
-            (snap, peers, controller, ev)
+            (snap, peers, controller, ev, preempted)
         } else {
             // Standalone fleet or per-node reboot/shutdown (decoupled from OS upgrade).
             let (peers, controller) = resolve_target_nodes(app, &req.nodes, &local_short)?;
-            let lease = if key == "ups-monitor" {
+            let (lease, preempted) = if ups_emergency {
                 let (guard, prev) = app
                     .fleet_lease
                     .preempt("maintenance", format!("fleet {} (UPS)", action.label()));
-                if let Some(prev) = prev {
+                if let Some(ref prev) = prev {
                     tracing::warn!(
                         prev_owner = prev.owner,
                         prev_reason = %prev.reason,
                         "UPS emergency shutdown preempted active fleet lease"
                     );
                 }
-                guard
+                (guard, prev)
             } else {
-                app.fleet_lease
+                let guard = app
+                    .fleet_lease
                     .try_acquire("maintenance", format!("fleet {}", action.label()))
                     .map_err(|h| {
                         MaintError::Conflict(format!("fleet is busy: {} ({})", h.owner, h.reason))
-                    })?
+                    })?;
+                (guard, None)
             };
             let (order, nodes) = build_node_states(&peers, controller.as_ref());
             inner.next_id += 1;
@@ -888,10 +897,22 @@ async fn dispatch_power(
                 PowerAction::Reboot => "maintenance_reboot_requested",
                 PowerAction::Shutdown => "maintenance_shutdown_requested",
             };
-            (job, peers, controller, ev)
+            (job, peers, controller, ev, preempted)
         }
     };
 
+    if let Some(prev) = preempted {
+        app.record_audit(
+            "ups",
+            json!({
+                "event": "ups_emergency_preempted",
+                "action": format!("fleet {}", action.label()),
+                "previous_owner": prev.owner,
+                "previous_reason": prev.reason,
+            }),
+        )
+        .await;
+    }
     app.maint.emit_state(&job);
     audit_maint(app, &job, audit_event).await;
 
@@ -909,7 +930,7 @@ pub async fn confirm_reboot(
     key: &str,
     req: PowerRequest,
 ) -> Result<MaintenanceJob, MaintError> {
-    dispatch_power(app, key, req, PowerAction::Reboot).await
+    dispatch_power(app, key, req, PowerAction::Reboot, false).await
 }
 
 /// Power off nodes after an upgrade (`awaiting_reboot` gate) OR standalone (fleet or selected nodes).
@@ -920,7 +941,25 @@ pub async fn request_shutdown(
     key: &str,
     req: PowerRequest,
 ) -> Result<MaintenanceJob, MaintError> {
-    dispatch_power(app, key, req, PowerAction::Shutdown).await
+    dispatch_power(app, key, req, PowerAction::Shutdown, false).await
+}
+
+/// Internal UPS emergency shutdown entry point: bypasses idle checks and preempts `FleetLease`
+/// (never exposed to HTTP routes or operator-chosen API key names — H-1 / H-2).
+pub(crate) async fn request_ups_emergency_shutdown(
+    app: &Arc<App>,
+) -> Result<MaintenanceJob, MaintError> {
+    dispatch_power(
+        app,
+        "ups-monitor",
+        PowerRequest {
+            nodes: Vec::new(),
+            force: true,
+        },
+        PowerAction::Shutdown,
+        true,
+    )
+    .await
 }
 
 async fn run_upgrade_pipeline(

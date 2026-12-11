@@ -534,6 +534,22 @@ impl Control {
         warning: Option<String>,
         key: &str,
     ) -> Result<(Operation, CancelRx), Refusal> {
+        self.begin_with_lease_inner(app, kind, group, stops, initial_phase, warning, key, false)
+            .map(|(op, rx, _)| (op, rx))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn begin_with_lease_inner(
+        &self,
+        app: &App,
+        kind: OperationKind,
+        group: &str,
+        stops: Vec<String>,
+        initial_phase: OperationPhase,
+        warning: Option<String>,
+        key: &str,
+        preempt_lease: bool,
+    ) -> Result<(Operation, CancelRx, Option<crate::api::FleetLeaseHolder>), Refusal> {
         let mut state = self.state.lock().unwrap();
         if let Some(running) = state
             .current
@@ -542,27 +558,26 @@ impl Control {
         {
             return Err(Refusal::Busy(Box::new(running.clone())));
         }
-        let is_ups_emergency_stop = key == "ups-monitor"
-            && matches!(
-                kind,
-                OperationKind::Stop | OperationKind::ComfyStop | OperationKind::ServiceStop
-            );
-        let lease = if is_ups_emergency_stop {
+        let (lease, preempted) = if preempt_lease {
             let (guard, prev) = app
                 .fleet_lease
                 .preempt("control", format!("{kind} {group} (UPS)"));
-            if let Some(prev) = prev {
+            if let Some(ref prev) = prev {
                 tracing::warn!(
                     prev_owner = prev.owner,
                     prev_reason = %prev.reason,
                     "UPS emergency unload preempted active fleet lease"
                 );
             }
-            guard
+            (guard, prev)
         } else {
-            app.fleet_lease
+            let guard = app
+                .fleet_lease
                 .try_acquire("control", format!("{kind} {group}"))
-                .map_err(|h| Refusal::State(format!("fleet is busy: {} ({})", h.owner, h.reason)))?
+                .map_err(|h| {
+                    Refusal::State(format!("fleet is busy: {} ({})", h.owner, h.reason))
+                })?;
+            (guard, None)
         };
         let id = self.next.fetch_add(1, Ordering::Relaxed) + 1;
         let mut log = Vec::new();
@@ -593,7 +608,7 @@ impl Control {
         let _ = self
             .events
             .send(OperationEvent::State(Box::new(operation.clone())));
-        Ok((operation, rx))
+        Ok((operation, rx, preempted))
     }
 
     /// Record a new operation, unless one is running; that one is returned instead.
@@ -2118,7 +2133,17 @@ pub async fn stop(
     key: &str,
     opts: StopDrain,
 ) -> Result<Operation, Refusal> {
-    request(app, OperationKind::Stop, name, key, opts).await
+    request_inner(app, OperationKind::Stop, name, key, opts, false).await
+}
+
+/// Internal UPS emergency stop entry point: preempts `FleetLease` regardless of API key name
+/// (never exposed to HTTP routes, preventing key-name impersonation — H-2).
+pub(crate) async fn stop_for_ups(
+    app: &Arc<App>,
+    name: &str,
+    opts: StopDrain,
+) -> Result<Operation, Refusal> {
+    request_inner(app, OperationKind::Stop, name, "ups-monitor", opts, true).await
 }
 
 /// The first of `groups` that is working on or queueing requests.
@@ -2330,6 +2355,20 @@ pub async fn service_stop(
     key: &str,
     force: bool,
 ) -> Result<Operation, Refusal> {
+    service_stop_inner(app, id, key, force, false).await
+}
+
+pub(crate) async fn service_stop_for_ups(app: &Arc<App>, id: &str) -> Result<Operation, Refusal> {
+    service_stop_inner(app, id, "ups-monitor", true, true).await
+}
+
+async fn service_stop_inner(
+    app: &Arc<App>,
+    id: &str,
+    key: &str,
+    force: bool,
+    preempt_lease: bool,
+) -> Result<Operation, Refusal> {
     if let Some(running) = app.control.running() {
         return Err(Refusal::Busy(Box::new(running)));
     }
@@ -2359,7 +2398,7 @@ pub async fn service_stop(
             pending: st.pending,
         });
     }
-    let (operation, cancel_rx) = app.control.begin_with_lease(
+    let (operation, cancel_rx, preempted) = app.control.begin_with_lease_inner(
         app,
         OperationKind::ServiceStop,
         id,
@@ -2367,7 +2406,20 @@ pub async fn service_stop(
         OperationPhase::StoppingService,
         None,
         key,
+        preempt_lease,
     )?;
+    if let Some(prev) = preempted {
+        app.record_audit(
+            "ups",
+            json!({
+                "event": "ups_emergency_preempted",
+                "action": format!("service_stop {id}"),
+                "previous_owner": prev.owner,
+                "previous_reason": prev.reason,
+            }),
+        )
+        .await;
+    }
     let plan = Plan {
         service_stop: Some(svc),
         ..Plan::default()
@@ -2424,6 +2476,17 @@ async fn request(
     name: &str,
     key: &str,
     opts: StopDrain,
+) -> Result<Operation, Refusal> {
+    request_inner(app, kind, name, key, opts, false).await
+}
+
+async fn request_inner(
+    app: &Arc<App>,
+    kind: OperationKind,
+    name: &str,
+    key: &str,
+    opts: StopDrain,
+    preempt_lease: bool,
 ) -> Result<Operation, Refusal> {
     // Reject at once while another operation runs, avoiding an unnecessary `flare orbit ls`.
     if let Some(running) = app.control.running() {
@@ -2484,9 +2547,28 @@ async fn request(
     } else {
         OperationPhase::Stopping
     };
-    let (operation, cancel_rx) =
-        app.control
-            .begin_with_lease(app, kind, name, stops, initial_phase, warning, key)?;
+    let (operation, cancel_rx, preempted) = app.control.begin_with_lease_inner(
+        app,
+        kind,
+        name,
+        stops,
+        initial_phase,
+        warning,
+        key,
+        preempt_lease,
+    )?;
+    if let Some(prev) = preempted {
+        app.record_audit(
+            "ups",
+            json!({
+                "event": "ups_emergency_preempted",
+                "action": format!("{kind} {name}"),
+                "previous_owner": prev.owner,
+                "previous_reason": prev.reason,
+            }),
+        )
+        .await;
+    }
     let plan = Plan {
         nodes,
         start_flare: kind != OperationKind::Stop,
@@ -2536,6 +2618,19 @@ pub async fn comfy_start(app: &Arc<App>, key: &str) -> Result<Operation, Refusal
 
 /// Stop ComfyUI alone via `[comfy].stop`. Refused while workflows run/queue unless `force`.
 pub async fn comfy_stop(app: &Arc<App>, key: &str, force: bool) -> Result<Operation, Refusal> {
+    comfy_stop_inner(app, key, force, false).await
+}
+
+pub(crate) async fn comfy_stop_for_ups(app: &Arc<App>) -> Result<Operation, Refusal> {
+    comfy_stop_inner(app, "ups-monitor", true, true).await
+}
+
+async fn comfy_stop_inner(
+    app: &Arc<App>,
+    key: &str,
+    force: bool,
+    preempt_lease: bool,
+) -> Result<Operation, Refusal> {
     if let Some(running) = app.control.running() {
         return Err(Refusal::Busy(Box::new(running)));
     }
@@ -2551,7 +2646,7 @@ pub async fn comfy_stop(app: &Arc<App>, key: &str, force: bool) -> Result<Operat
             pending: st.pending,
         });
     }
-    let (operation, cancel_rx) = app.control.begin_with_lease(
+    let (operation, cancel_rx, preempted) = app.control.begin_with_lease_inner(
         app,
         OperationKind::ComfyStop,
         "comfy",
@@ -2559,7 +2654,20 @@ pub async fn comfy_stop(app: &Arc<App>, key: &str, force: bool) -> Result<Operat
         OperationPhase::StoppingComfy,
         None,
         key,
+        preempt_lease,
     )?;
+    if let Some(prev) = preempted {
+        app.record_audit(
+            "ups",
+            json!({
+                "event": "ups_emergency_preempted",
+                "action": "comfy_stop",
+                "previous_owner": prev.owner,
+                "previous_reason": prev.reason,
+            }),
+        )
+        .await;
+    }
     let plan = Plan {
         stop_comfy_first: true,
         ..Plan::default()

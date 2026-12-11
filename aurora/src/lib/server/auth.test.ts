@@ -13,6 +13,7 @@ import {
 	recordAuthSuccess,
 	registerFirstAdmin,
 	resetAuthStateForTests,
+	shouldAuditMissingAddressHeader,
 	verifyLogin
 } from './auth.ts';
 
@@ -218,12 +219,22 @@ test('H2: short X-Forwarded-For fails closed when fewer entries than XFF_DEPTH',
 			})
 		} as unknown as Parameters<typeof getClientIp>[0];
 		assert.equal(getClientIp(withAdapterAddr), MISSING_ADDRESS_HEADER_IP);
-		// Invalid XFF_DEPTH fails closed rather than silently defaulting to 1.
-		process.env.XFF_DEPTH = '0';
-		assert.equal(getClientIp(mkEvent('203.0.113.5, 192.0.2.1')), MISSING_ADDRESS_HEADER_IP);
-		process.env.XFF_DEPTH = 'bad';
-		assert.equal(getClientIp(mkEvent('203.0.113.5, 192.0.2.1')), MISSING_ADDRESS_HEADER_IP);
+		// Invalid XFF_DEPTH (including leading zeros and whitespace padding, L-2) fails closed.
+		for (const bad of ['0', 'bad', '0032', ' 1 ', '-1', '99']) {
+			process.env.XFF_DEPTH = bad;
+			assert.equal(getClientIp(mkEvent('203.0.113.5, 192.0.2.1')), MISSING_ADDRESS_HEADER_IP);
+		}
 		process.env.XFF_DEPTH = '2';
+
+		// L-1: missing-address-header audit writes are capped per 60s window so bursts cannot rotate out real events.
+		resetAuthStateForTests();
+		let admitted = 0;
+		for (let i = 0; i < 50; i++) {
+			if (shouldAuditMissingAddressHeader(1_900_000_000_000 + i * 100)) admitted++;
+		}
+		assert.equal(admitted, 10);
+		// Next window resets cleanly.
+		assert.equal(shouldAuditMissingAddressHeader(1_900_000_061_000), true);
 		// Exact depth picks the trusted hop at parts.length - depth.
 		assert.equal(getClientIp(mkEvent('203.0.113.5, 192.0.2.1')), '203.0.113.5');
 		// Extra spoofed prefix hops are ignored; trusted hop is still parts.length - depth.

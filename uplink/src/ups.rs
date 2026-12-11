@@ -26,7 +26,7 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
 
 use crate::api::App;
-use crate::maint::{self, PowerRequest};
+use crate::maint;
 use crate::notify;
 use crate::quiet_hours;
 
@@ -739,8 +739,9 @@ pub(crate) async fn execute_ups_action(app: &Arc<App>, action: UpsAction) {
                 .await;
             }
             if app.config.ups.unload_on_battery {
-                // Best-effort cancel non-critical background jobs so battery draw drops immediately
-                // and they cannot fight emergency unload (C1).
+                // Best-effort cancel competing jobs (including any long-running control op) so
+                // battery draw drops immediately and emergency unload is never blocked (C1 / H-1).
+                let _ = app.control.cancel("ups-monitor");
                 let _ = app.catalog.cancel_download("ups-monitor");
                 let _ = app.bench.cancel("ups-monitor");
                 let _ = app.flare_update.cancel("ups-monitor");
@@ -797,20 +798,13 @@ pub(crate) async fn execute_ups_action(app: &Arc<App>, action: UpsAction) {
                 )
                 .await;
             }
-            // Best-effort cancel competing background jobs right before emergency shutdown (C1).
+            // Best-effort cancel all competing jobs (including long control ops) right before
+            // emergency shutdown, then dispatch via the internal UPS emergency path (C1 / H-1 / H-2).
+            let _ = app.control.cancel("ups-monitor");
             let _ = app.catalog.cancel_download("ups-monitor");
             let _ = app.bench.cancel("ups-monitor");
             let _ = app.flare_update.cancel("ups-monitor");
-            if let Err(err) = maint::request_shutdown(
-                app,
-                "ups-monitor",
-                PowerRequest {
-                    nodes: Vec::new(),
-                    force: true,
-                },
-            )
-            .await
-            {
+            if let Err(err) = maint::request_ups_emergency_shutdown(app).await {
                 tracing::error!(error = ?err, "UPS auto-shutdown dispatch failed; will retry");
                 app.ups.schedule_shutdown_retry(
                     Instant::now() + SHUTDOWN_RETRY_COOLDOWN,
