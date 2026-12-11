@@ -56,7 +56,7 @@ front loopback with Caddy / Tailscale — see [examples/deploy](examples/deploy/
 **Memory footprint:** `chaldea uplink` runs on a lean 2-worker Tokio pool
 (~13–17 MiB `VmRSS` on a 2-node fixture; ~20–28 MiB steady-state RSS on a
 4-node DGX Spark ring with a full hour of metrics history — see
-[Measured Footprint](../README.md#measured-footprint-x86_64-linux-release-build-fake_flare_state-2-node-fixture)),
+[Measured Footprint](../README.md#measured-footprint)),
 avoiding any meaningful impact on Spark unified memory / KV cache.
 
 ## Configuration

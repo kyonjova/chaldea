@@ -6709,3 +6709,202 @@ async fn models_delete_reports_exact_freed_bytes_past_preview_depth_cap() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn ups_unload_retries_after_non_shutdown_maintenance_lease_releases() {
+    let dir = std::env::temp_dir().join(format!("chaldea-u1-retry-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let state_dir = dir.join("state");
+    let flare_state = dir.join("flare-state");
+    std::fs::create_dir_all(&state_dir).unwrap();
+    std::fs::create_dir_all(&flare_state).unwrap();
+
+    let mut cfg = Config::default();
+    cfg.ups.enabled = true;
+    cfg.ups.unload_on_battery = true;
+    cfg.ups.debounce_seconds = 0;
+    cfg.ups.shutdown_after_seconds = 0;
+    cfg.ups.low_battery_pct = 0;
+
+    let mut keys = Keys::open(&state_dir).unwrap();
+    let admin = keys
+        .create_with_options("admin", KeyScope::Admin, None)
+        .unwrap();
+    let flare = Flare::cli(
+        PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fake-flare")),
+        Some("sparks".into()),
+        vec![("FAKE_FLARE_STATE".into(), flare_state.display().to_string())],
+    );
+    let app = Arc::new(App::new(
+        cfg,
+        flare,
+        Arc::new(Store::new()),
+        keys,
+        None,
+        state_dir.clone(),
+    ));
+    let router = router(app.clone());
+
+    // Start `glm53f` so there is a live GPU workload to unload.
+    let (st, _) = post_json(&router, "/api/groups/glm53f/start", &admin, "").await;
+    assert_eq!(st, StatusCode::ACCEPTED);
+    assert_eq!(finished(&router, &admin).await["state"], "succeeded");
+
+    // Simulate an in-progress OS upgrade holding the `maintenance` lease AND a pending
+    // shutdown retry cooldown (not an executing shutdown!).
+    let maint_guard = app
+        .fleet_lease
+        .try_acquire("maintenance", "fleet upgrade")
+        .expect("acquire maintenance upgrade lease");
+    let t0 = Instant::now();
+    app.ups.schedule_shutdown_retry(
+        t0 + Duration::from_secs(60),
+        "upgrade still running".to_owned(),
+    );
+
+    let mut vars = std::collections::BTreeMap::new();
+    vars.insert("ups.status".to_owned(), "OB DISCHRG".to_owned());
+    vars.insert("battery.charge".to_owned(), "80".to_owned());
+    vars.insert("battery.runtime".to_owned(), "900".to_owned());
+    vars.insert("ups.load".to_owned(), "40".to_owned());
+    let ob = crate::ups::UpsReading::from_vars(&vars);
+
+    // 1. Outage poll while upgrade holds `maintenance`: unload MUST NOT preempt maintenance,
+    //    and MUST schedule a retry rather than suppressing unload for the whole outage (u-1).
+    let acts = app
+        .ups
+        .apply_poll(crate::ups::NutPollOutcome::Ok(ob.clone()), t0, 1000);
+    assert_eq!(acts.len(), 1);
+    for a in acts {
+        crate::ups::dispatch_and_wait(&app, a).await;
+    }
+    assert_eq!(
+        app.fleet_lease.current().map(|h| h.owner),
+        Some("maintenance"),
+        "u-1: unload must not preempt active maintenance upgrade lease"
+    );
+    let snap1 = app.ups.snapshot();
+    assert_eq!(
+        snap1["unloaded_for_outage"], false,
+        "u-1: deferred unload must clear unloaded_for_outage so it retries: {snap1}"
+    );
+    assert!(
+        snap1["last_event"]
+            .as_str()
+            .unwrap_or("")
+            .contains("retrying"),
+        "u-1: deferred unload must report retrying: {snap1}"
+    );
+
+    // 2. Release the upgrade lease and advance past the 15 s retry cooldown -> second poll
+    //    emits UnloadAndNotify even though `shutdown_retry_after` is still armed, and stops `glm53f`.
+    drop(maint_guard);
+    let acts_retry = app.ups.apply_poll(
+        crate::ups::NutPollOutcome::Ok(ob),
+        t0 + Duration::from_secs(20),
+        21_000,
+    );
+    assert!(
+        matches!(
+            acts_retry.as_slice(),
+            [crate::ups::UpsAction::UnloadAndNotify {
+                announce: false,
+                ..
+            }]
+        ),
+        "u-1: unload must re-trigger once maintenance lease releases: {acts_retry:?}"
+    );
+    for a in acts_retry {
+        crate::ups::dispatch_and_wait(&app, a).await;
+    }
+    let snap2 = app.ups.snapshot();
+    assert_eq!(snap2["unloaded_for_outage"], true, "{snap2}");
+    assert_eq!(
+        snap2["unloaded_groups"],
+        serde_json::json!(["glm53f"]),
+        "{snap2}"
+    );
+    let (_, groups_after) = get_json(&router, "/api/groups", Some(&admin)).await;
+    let glm = groups_after["groups"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|g| g["name"] == "glm53f")
+        .unwrap();
+    assert_eq!(glm["state"], "stopped");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn catalog_local_dirs_and_inventory_report_exact_bytes_past_preview_cap() {
+    let dir = std::env::temp_dir().join(format!("chaldea-u2-catalog-bytes-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let models_dir = dir.join("models");
+    let cores_dir = dir.join("cores");
+    let state_dir = dir.join("state");
+    std::fs::create_dir_all(&models_dir).unwrap();
+    std::fs::create_dir_all(&cores_dir).unwrap();
+    std::fs::create_dir_all(&state_dir).unwrap();
+
+    // Create a visible core directory whose bytes live across 12 nested levels (past preview
+    // depth cap 8) inside a `.git` subtree (which fingerprint walker skips). Both
+    // `/api/catalog/cores` local_dirs[].bytes and `/api/catalog/inventory` bytes must report
+    // the exact 120,000 bytes (u-2).
+    let mut cur = cores_dir.join("vis").join(".git");
+    for level in 0..12 {
+        std::fs::create_dir_all(&cur).unwrap();
+        std::fs::write(cur.join(format!("obj{level}.bin")), vec![2u8; 10_000]).unwrap();
+        cur = cur.join(format!("d{level}"));
+    }
+
+    let mut cfg = Config::default();
+    cfg.catalog.models_dir = models_dir.clone();
+    cfg.catalog.cores_dir = Some(cores_dir.clone());
+    let mut keys = Keys::open(&state_dir).unwrap();
+    let admin = keys
+        .create_with_options("admin", KeyScope::Admin, None)
+        .unwrap();
+    let flare = Flare::cli(
+        PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fake-flare")),
+        Some("sparks".into()),
+        Vec::new(),
+    );
+    let app = Arc::new(App::new(
+        cfg,
+        flare,
+        Arc::new(Store::new()),
+        keys,
+        None,
+        state_dir.clone(),
+    ));
+    let router = router(app.clone());
+
+    let (cores_st, cores_body) = get_json(&router, "/api/catalog/cores", Some(&admin)).await;
+    assert_eq!(cores_st, StatusCode::OK, "{cores_body}");
+    let vis_local = cores_body["local_dirs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|d| d["dir_name"] == "vis")
+        .expect("vis listed in local_dirs");
+    assert_eq!(
+        vis_local["bytes"], 120_000,
+        "u-2: local_dirs[].bytes must be exact past preview depth cap: {vis_local}"
+    );
+
+    let (inv_st, inv_body) = get_json(&router, "/api/catalog/inventory", Some(&admin)).await;
+    assert_eq!(inv_st, StatusCode::OK, "{inv_body}");
+    let vis_inv = inv_body["local_cores_dir"]["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|d| d["dir_name"] == "vis")
+        .expect("vis listed in inventory local_cores_dir");
+    assert_eq!(
+        vis_inv["bytes"], 120_000,
+        "u-2: inventory bytes must be exact past preview depth cap: {vis_inv}"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

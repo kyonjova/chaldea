@@ -592,26 +592,25 @@ impl UpsManager {
         }
     }
 
-    fn is_shutdown_active_locked(&self, st: &UpsRuntimeState) -> bool {
-        self.shutdown_in_flight.load(Ordering::Acquire)
-            || st.shutdown_triggered
-            || st.shutdown_retry_after.is_some()
+    fn is_shutdown_executing_locked(&self, st: &UpsRuntimeState) -> bool {
+        self.shutdown_in_flight.load(Ordering::Acquire) || st.shutdown_triggered
     }
 
-    /// True whenever an emergency UPS shutdown is triggered, in flight, or waiting to retry.
-    /// Used to enforce single-owner UPS lease semantics (r-1): best-effort unload never starts
-    /// or preempts `FleetLease` once shutdown owns the outage.
-    pub fn is_shutdown_active(&self) -> bool {
+    /// True ONLY when an emergency UPS shutdown is actively dispatching or executing (NOT while
+    /// a shutdown failed to start and is waiting for a retry cooldown — u-1).
+    /// Used to enforce single-owner UPS lease semantics (r-1) without suppressing best-effort
+    /// unloads while a maintenance upgrade is finishing.
+    pub fn is_shutdown_executing(&self) -> bool {
         if self.shutdown_in_flight.load(Ordering::Acquire) {
             return true;
         }
         let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        st.shutdown_triggered || st.shutdown_retry_after.is_some()
+        st.shutdown_triggered
     }
 
     fn try_begin_unload(&self) -> Option<UnloadInFlightGuard> {
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        if st.unload_in_flight || self.is_shutdown_active_locked(&st) {
+        if st.unload_in_flight || self.is_shutdown_executing_locked(&st) {
             return None;
         }
         st.unload_in_flight = true;
@@ -685,7 +684,7 @@ impl UpsManager {
             "shutdown_retry_in_seconds": shutdown_retry_in_seconds,
             "restore_in_seconds": restore_in_seconds,
             "unload_in_flight": s.unload_in_flight,
-            "unloaded_for_outage": s.unloaded_for_outage,
+            "unloaded_for_outage": s.unloaded_for_outage && !s.unload_in_flight,
             "shutdown_triggered": s.shutdown_triggered,
             "unloaded_groups": s.unloaded_groups,
             "unloaded_services": s.unloaded_services,
@@ -738,7 +737,11 @@ impl UpsManager {
             }
         }
 
-        if !mains_restored && !shutdown_aborted && !self.is_shutdown_active_locked(&st) {
+        if shutdown_aborted || self.is_shutdown_executing_locked(&st) {
+            if st.unloaded_groups.is_empty() && st.unloaded_services.is_empty() {
+                st.unloaded_for_outage = false;
+            }
+        } else if !mains_restored {
             if res.had_errors {
                 st.unloaded_for_outage = false;
                 st.unload_retry_after = Some(Instant::now() + SHUTDOWN_RETRY_COOLDOWN);
@@ -933,7 +936,7 @@ async fn announce_on_battery(
 }
 
 async fn run_ups_unload(app: &Arc<App>) {
-    if app.ups.is_shutdown_active() {
+    if app.ups.is_shutdown_executing() {
         return;
     }
     // Best-effort cancel competing jobs (including any long-running control op) so
@@ -943,7 +946,7 @@ async fn run_ups_unload(app: &Arc<App>) {
     let _ = app.bench.cancel("ups-monitor");
     let _ = app.flare_update.cancel("ups-monitor");
     let res = quiet_hours::unload_for_ups(app).await;
-    let shutdown_aborted = app.ups.is_shutdown_active();
+    let shutdown_aborted = app.ups.is_shutdown_executing();
     app.ups.finish_unload(res, shutdown_aborted);
 }
 

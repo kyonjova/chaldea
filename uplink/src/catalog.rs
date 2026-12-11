@@ -1493,7 +1493,7 @@ fn scan_local_dirs(models_dir: &Path) -> Vec<LocalModelDir> {
         let sidecar = read_sidecar(&path);
         out.push(LocalModelDir {
             dir_name: name.to_owned(),
-            bytes: scan_dir_stats(&path, DirWalkCap::Preview).bytes,
+            bytes: scan_dir_stats(&path, DirWalkCap::Exact).bytes,
             path,
             repository: sidecar.as_ref().map(|s| s.repository.clone()),
             revision: sidecar.as_ref().map(|s| s.revision.clone()),
@@ -1560,7 +1560,7 @@ fn materialize_catalog(cfg: &CatalogConfig, fetched: &CachedFetch) -> CatalogRes
                             .ok()
                             .is_some_and(|cr| ct.starts_with(&cr))
                 });
-                in_managed_root.then(|| scan_dir_stats(&target_dir, DirWalkCap::Preview).bytes)
+                in_managed_root.then(|| scan_dir_stats(&target_dir, DirWalkCap::Exact).bytes)
             } else {
                 None
             };

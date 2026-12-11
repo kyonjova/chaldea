@@ -1296,7 +1296,7 @@ const UPS_OP_WAIT_TIMEOUT: Duration = Duration::from_secs(45);
 /// Uses a short 10s drain with `force: true` so battery draw drops rapidly even if a request
 /// was mid-flight. Distinguishes idle-cluster success from probe/stop failures (C1 / R3 L-2).
 pub(crate) async fn unload_for_ups(app: &Arc<App>) -> UpsUnloadResult {
-    if app.ups.is_shutdown_active() {
+    if app.ups.is_shutdown_executing() {
         return UpsUnloadResult {
             stopped_groups: Vec::new(),
             stopped_total_groups: 0,
@@ -1317,7 +1317,7 @@ pub(crate) async fn unload_for_ups(app: &Arc<App>) -> UpsUnloadResult {
             stopped_total_groups: 0,
             stopped_services: Vec::new(),
             had_active_workloads: false,
-            had_errors: !app.ups.is_shutdown_active(),
+            had_errors: !app.ups.is_shutdown_executing(),
         };
     };
     app.quiet_hours.running_now.store(true, Ordering::Relaxed);
@@ -1333,11 +1333,11 @@ pub(crate) async fn unload_for_ups(app: &Arc<App>) -> UpsUnloadResult {
                     stopped_total_groups: 0,
                     stopped_services: Vec::new(),
                     had_active_workloads: false,
-                    had_errors: !app.ups.is_shutdown_active(),
+                    had_errors: !app.ups.is_shutdown_executing(),
                 };
             }
         };
-    if !any_active || app.ups.is_shutdown_active() {
+    if !any_active || app.ups.is_shutdown_executing() {
         return UpsUnloadResult {
             stopped_groups: Vec::new(),
             stopped_total_groups: 0,
@@ -1351,7 +1351,7 @@ pub(crate) async fn unload_for_ups(app: &Arc<App>) -> UpsUnloadResult {
     // to unwind before invoking `stop_for_ups` so the unload does not collide with it (H-1).
     let wait_deadline = Instant::now() + Duration::from_secs(5);
     while app.control.running().is_some()
-        && !app.ups.is_shutdown_active()
+        && !app.ups.is_shutdown_executing()
         && Instant::now() < wait_deadline
     {
         tokio::time::sleep(Duration::from_millis(50)).await;
@@ -1360,7 +1360,7 @@ pub(crate) async fn unload_for_ups(app: &Arc<App>) -> UpsUnloadResult {
     let mut had_errors = false;
     let mut stopped_services = Vec::new();
     for svc_id in &running_services {
-        if app.ups.is_shutdown_active() {
+        if app.ups.is_shutdown_executing() {
             break;
         }
         let res = if svc_id == "comfy" && app.config.comfy.is_some() {
@@ -1374,13 +1374,21 @@ pub(crate) async fn unload_for_ups(app: &Arc<App>) -> UpsUnloadResult {
                     && done.state == OperationState::Succeeded
                 {
                     stopped_services.push(svc_id.clone());
-                } else if !app.ups.is_shutdown_active() {
+                } else if !app.ups.is_shutdown_executing() {
+                    had_errors = true;
+                }
+            }
+            Err(control::Refusal::State(msg)) if msg.starts_with("fleet is busy:") => {
+                // Yield to an active non-shutdown maintenance lease (e.g. OS upgrade) without
+                // preempting it, but mark incomplete so the unload retries once released (u-1).
+                if !app.ups.is_shutdown_executing() {
+                    tracing::warn!(service = %svc_id, reason = %msg, "UPS service stop deferred while fleet lease is held");
                     had_errors = true;
                 }
             }
             Err(control::Refusal::State(_) | control::Refusal::NotConfigured(_)) => {}
             Err(err) => {
-                if !app.ups.is_shutdown_active() {
+                if !app.ups.is_shutdown_executing() {
                     tracing::warn!(service = %svc_id, error = ?err, "UPS service stop failed");
                     had_errors = true;
                 }
@@ -1388,7 +1396,7 @@ pub(crate) async fn unload_for_ups(app: &Arc<App>) -> UpsUnloadResult {
         }
     }
 
-    if app.ups.is_shutdown_active() {
+    if app.ups.is_shutdown_executing() {
         return UpsUnloadResult {
             stopped_groups: Vec::new(),
             stopped_total_groups: 0,
@@ -1428,7 +1436,7 @@ pub(crate) async fn unload_for_ups(app: &Arc<App>) -> UpsUnloadResult {
     let mut stopped_saved = Vec::new();
     let mut stopped_total_groups: usize = 0;
     for g in to_stop {
-        if app.ups.is_shutdown_active() {
+        if app.ups.is_shutdown_executing() {
             break;
         }
         match control::stop_for_ups(app, &g, opts).await {
@@ -1440,15 +1448,19 @@ pub(crate) async fn unload_for_ups(app: &Arc<App>) -> UpsUnloadResult {
                     if saved_set.contains(g.as_str()) {
                         stopped_saved.push(g);
                     }
-                } else if !app.ups.is_shutdown_active() {
+                } else if !app.ups.is_shutdown_executing() {
                     had_errors = true;
                 }
             }
-            Err(control::Refusal::State(msg))
-                if msg.contains("is not running")
-                    || msg.starts_with("fleet is busy: maintenance") => {}
+            Err(control::Refusal::State(msg)) if msg.contains("is not running") => {}
+            Err(control::Refusal::State(msg)) if msg.starts_with("fleet is busy:") => {
+                if !app.ups.is_shutdown_executing() {
+                    tracing::warn!(group = %g, reason = %msg, "UPS group stop deferred while fleet lease is held");
+                    had_errors = true;
+                }
+            }
             Err(err) => {
-                if !app.ups.is_shutdown_active() {
+                if !app.ups.is_shutdown_executing() {
                     tracing::warn!(group = %g, error = ?err, "UPS group stop failed");
                     had_errors = true;
                 }
@@ -1460,7 +1472,7 @@ pub(crate) async fn unload_for_ups(app: &Arc<App>) -> UpsUnloadResult {
         stopped_total_groups,
         stopped_services,
         had_active_workloads: true,
-        had_errors: had_errors && !app.ups.is_shutdown_active(),
+        had_errors: had_errors && !app.ups.is_shutdown_executing(),
     }
 }
 

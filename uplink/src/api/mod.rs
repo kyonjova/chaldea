@@ -98,90 +98,37 @@ impl Drop for FleetLeaseGuard {
     }
 }
 
+enum LeaseAcquireMode {
+    Exclusive,
+    PreemptAny,
+    PreemptUnless(&'static str),
+}
+
 impl FleetLease {
-    pub fn try_acquire(
+    fn install(
         self: &Arc<Self>,
-        owner: &'static str,
-        reason: impl Into<String>,
-    ) -> Result<FleetLeaseGuard, FleetLeaseHolder> {
-        let mut g = self.holder.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(existing) = g.as_ref() {
-            return Err(existing.clone());
-        }
-        let token = self
-            .next_token
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-            + 1;
-        let acquired_at = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_or(0, |d| d.as_millis() as u64);
-        *g = Some(FleetLeaseHolder {
-            owner,
-            reason: reason.into(),
-            acquired_at,
-            token,
-        });
-        Ok(FleetLeaseGuard {
-            lease: self.clone(),
-            token,
-        })
-    }
-
-    pub fn current(&self) -> Option<FleetLeaseHolder> {
-        self.holder
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone()
-    }
-
-    /// Preempt any existing holder for safety-critical operations (e.g. UPS battery emergency
-    /// unload/shutdown). The new monotonic token ensures the preempted holder's old `Drop` guard
-    /// will NOT clear the preemptor's lease when the preempted job later unwinds (C1).
-    pub fn preempt(
-        self: &Arc<Self>,
-        owner: &'static str,
-        reason: impl Into<String>,
-    ) -> (FleetLeaseGuard, Option<FleetLeaseHolder>) {
-        let mut g = self.holder.lock().unwrap_or_else(|e| e.into_inner());
-        let prev = g.take();
-        let token = self
-            .next_token
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-            + 1;
-        let acquired_at = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_or(0, |d| d.as_millis() as u64);
-        *g = Some(FleetLeaseHolder {
-            owner,
-            reason: reason.into(),
-            acquired_at,
-            token,
-        });
-        (
-            FleetLeaseGuard {
-                lease: self.clone(),
-                token,
-            },
-            prev,
-        )
-    }
-
-    /// Preempt any existing holder UNLESS the current holder is `protected_owner` (e.g. an active
-    /// UPS emergency unload may preempt normal work, but must NEVER preempt or clear an in-flight
-    /// `"maintenance"` lease such as an OS upgrade or UPS emergency fleet shutdown — r-1).
-    pub fn preempt_unless_owner(
-        self: &Arc<Self>,
-        protected_owner: &'static str,
+        mode: LeaseAcquireMode,
         owner: &'static str,
         reason: impl Into<String>,
     ) -> Result<(FleetLeaseGuard, Option<FleetLeaseHolder>), FleetLeaseHolder> {
         let mut g = self.holder.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(existing) = g.as_ref()
-            && existing.owner == protected_owner
-        {
-            return Err(existing.clone());
-        }
-        let prev = g.take();
+        let prev = match mode {
+            LeaseAcquireMode::Exclusive => {
+                if let Some(existing) = g.as_ref() {
+                    return Err(existing.clone());
+                }
+                None
+            }
+            LeaseAcquireMode::PreemptAny => g.take(),
+            LeaseAcquireMode::PreemptUnless(protected_owner) => {
+                if let Some(existing) = g.as_ref()
+                    && existing.owner == protected_owner
+                {
+                    return Err(existing.clone());
+                }
+                g.take()
+            }
+        };
         let token = self
             .next_token
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
@@ -202,6 +149,50 @@ impl FleetLease {
             },
             prev,
         ))
+    }
+
+    pub fn try_acquire(
+        self: &Arc<Self>,
+        owner: &'static str,
+        reason: impl Into<String>,
+    ) -> Result<FleetLeaseGuard, FleetLeaseHolder> {
+        self.install(LeaseAcquireMode::Exclusive, owner, reason)
+            .map(|(guard, _)| guard)
+    }
+
+    pub fn current(&self) -> Option<FleetLeaseHolder> {
+        self.holder
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// Preempt any existing holder for safety-critical operations (e.g. UPS battery emergency
+    /// shutdown). The new monotonic token ensures the preempted holder's old `Drop` guard
+    /// will NOT clear the preemptor's lease when the preempted job later unwinds (C1).
+    pub fn preempt(
+        self: &Arc<Self>,
+        owner: &'static str,
+        reason: impl Into<String>,
+    ) -> (FleetLeaseGuard, Option<FleetLeaseHolder>) {
+        self.install(LeaseAcquireMode::PreemptAny, owner, reason)
+            .expect("PreemptAny never fails")
+    }
+
+    /// Preempt any existing holder UNLESS the current holder is `protected_owner` (e.g. an active
+    /// UPS emergency unload may preempt normal work, but must NEVER preempt or clear an in-flight
+    /// `"maintenance"` lease such as an OS upgrade or UPS emergency fleet shutdown — r-1).
+    pub fn preempt_unless_owner(
+        self: &Arc<Self>,
+        protected_owner: &'static str,
+        owner: &'static str,
+        reason: impl Into<String>,
+    ) -> Result<(FleetLeaseGuard, Option<FleetLeaseHolder>), FleetLeaseHolder> {
+        self.install(
+            LeaseAcquireMode::PreemptUnless(protected_owner),
+            owner,
+            reason,
+        )
     }
 
     /// Explicitly clear the current lease (operator escape hatch behind admin auth, H-1).

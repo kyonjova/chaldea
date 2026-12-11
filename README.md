@@ -19,7 +19,7 @@ UPS battery events; and keep every node updated safely.
   hardware — leaving >99.97% of unified memory free for KV cache) +
   **`chaldea top`** Corona-inspired terminal cockpit (4-Spark ultra-compact
   layout, `[v]` multi-node services modal, `[d]` graceful drain, `!RDMA DOWN`,
-  `!RDMA ERR/RETX`, and `OOM (137)` alerts). **168 Rust tests passing.**
+  `!RDMA ERR/RETX`, and `OOM (137)` alerts). **170 Rust tests passing.**
 - **`aurora/`** — Responsive desktop & mobile web dashboard (**4.8 MiB**
   compiled `adapter-node` bundle; SvelteKit + Tailwind CSS v4 + uPlot, Docker
   Compose ready with `.env.example`) backed by Uplink's HTTP & SSE API with
@@ -129,7 +129,9 @@ chaldea top
 
 To try `chaldea top` without a cluster, run `chaldea top --demo`.
 
-### Measured Footprint (`x86_64` Linux, default `cargo build --release`, `FAKE_FLARE_STATE` 2-node fixture, `0.5 s` metrics period)
+### Measured Footprint
+
+*Single-run measurements on `x86_64` Linux, default `cargo build --release`, `FAKE_FLARE_STATE` 2-node fixture, `0.5 s` metrics period.*
 
 | Metric | Value | Conditions |
 |---|---|---|
@@ -138,7 +140,7 @@ To try `chaldea top` without a cluster, run `chaldea top --demo`.
 | Uplink daemon RSS — active (`VmRSS` / `RssAnon`) | 16.3 MiB / 1.8 MiB (7 threads) | Measured single run, 2 SSE subscribers + 2 Hz API polling (~0.3% CPU) |
 | Uplink daemon RSS — 4-Spark GB10 ring, 1 h history | ~20–28 MiB steady-state RSS | Estimated from 1 h ring capacity + `RssFile` (**unmeasured on Spark hardware**) |
 | Aurora production bundle (`aurora/build`) | 4.8 MiB | Measured `npm run build` (`adapter-node`) |
-| Automated tests (`uplink` + `aurora`) | 168 Rust + 6 Node server tests | Measured via `cargo test` & `npm --prefix aurora test` |
+| Automated tests (`uplink` + `aurora`) | 170 Rust + 6 Node server tests | Measured via `cargo test` & `npm --prefix aurora test` |
 
 <p align="center">
   <img src="docs/images/chaldea-top.svg" alt="Chaldea top terminal cockpit (midnight theme)" width="100%" />

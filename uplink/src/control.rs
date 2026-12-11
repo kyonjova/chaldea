@@ -590,7 +590,7 @@ impl Control {
             return Err(Refusal::Busy(Box::new(running.clone())));
         }
         let (lease, preempted) = if preempt_lease {
-            if app.ups.is_shutdown_active() {
+            if app.ups.is_shutdown_executing() {
                 return Err(Refusal::State(
                     "fleet is busy: maintenance (UPS emergency shutdown in progress)".into(),
                 ));
