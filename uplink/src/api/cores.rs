@@ -465,8 +465,13 @@ struct RemoveCoreRequest {
     /// Target nodes (empty runs on the controller only).
     #[serde(default)]
     nodes: Vec<String>,
-    /// Explicit confirmation required before deleting cached core files.
+    /// Explicit confirmation required before deleting cached core files (not required when `dry_run: true`).
+    #[serde(default)]
     confirm: bool,
+    /// When true, validate all guards and return the exact planned per-node commands and estimated
+    /// bytes without acquiring the fleet lease, mutating disk, or auditing.
+    #[serde(default)]
+    dry_run: bool,
 }
 
 fn default_true() -> bool {
@@ -485,7 +490,7 @@ pub(super) async fn remove_core(
             format!("invalid request body: {e}"),
         )
     })?;
-    if !req.confirm {
+    if !req.dry_run && !req.confirm {
         return Err(ApiError(
             StatusCode::BAD_REQUEST,
             "confirm=true is required to remove a cached FLARE core".into(),
@@ -499,15 +504,20 @@ pub(super) async fn remove_core(
         ));
     }
     let valid_nodes = validate_and_dedup_nodes(&app, &req.nodes)?;
-    let _lease = app
-        .fleet_lease
-        .try_acquire("cores", format!("remove core {spec}"))
-        .map_err(|h| {
-            ApiError(
-                StatusCode::CONFLICT,
-                format!("fleet is busy: {} ({})", h.owner, h.reason),
-            )
-        })?;
+    let _lease = if req.dry_run {
+        None
+    } else {
+        Some(
+            app.fleet_lease
+                .try_acquire("cores", format!("remove core {spec}"))
+                .map_err(|h| {
+                    ApiError(
+                        StatusCode::CONFLICT,
+                        format!("fleet is busy: {} ({})", h.owner, h.reason),
+                    )
+                })?,
+        )
+    };
     // Fail closed if Orbit cannot be queried (matches `models/delete`, M-1).
     let ls = app.ls().await.map_err(|e| {
         ApiError(
@@ -545,6 +555,78 @@ pub(super) async fn remove_core(
     } else {
         valid_nodes.into_iter().map(Some).collect()
     };
+    if req.dry_run {
+        let mut cmd_parts = vec!["flare".to_owned()];
+        cmd_parts.extend(args.clone());
+        let cmd_str = crate::maint::shell_join(&cmd_parts);
+        let cores_doc = app.cores().await.ok();
+        let (model_part, ver_part) = spec.split_once('@').unwrap_or((spec, ""));
+        let model_lower = model_part.to_ascii_lowercase();
+        let ver_lower = ver_part.to_ascii_lowercase();
+
+        let mut target_previews = Vec::with_capacity(targets.len());
+        let mut total_bytes = 0u64;
+        for target in &targets {
+            let label = target.clone().unwrap_or_else(crate::sys::hostname_short);
+            let mut matched = Vec::new();
+            let mut node_bytes = 0u64;
+            if let Some(doc) = &cores_doc
+                && let Some(cnode) = doc.nodes.iter().find(|n| {
+                    if target.is_some() {
+                        n.name == label
+                    } else {
+                        n.name == label || super::is_local_node_name(&n.name)
+                    }
+                })
+            {
+                for c in &cnode.cores {
+                    let hay = format!(
+                        "{} {}",
+                        c.name.to_ascii_lowercase(),
+                        c.files
+                            .iter()
+                            .map(|f| f.name.to_ascii_lowercase())
+                            .collect::<Vec<_>>()
+                            .join(" ")
+                    );
+                    if !model_lower.is_empty()
+                        && hay.contains(&model_lower)
+                        && (ver_lower.is_empty() || hay.contains(&ver_lower))
+                    {
+                        node_bytes = node_bytes.saturating_add(c.bytes);
+                        matched.push(json!({
+                            "name": c.name,
+                            "bytes": c.bytes,
+                            "verified": c.verified,
+                        }));
+                    }
+                }
+            }
+            total_bytes = total_bytes.saturating_add(node_bytes);
+            target_previews.push(json!({
+                "node": label,
+                "command": cmd_str,
+                "matched_cores": matched,
+                "estimated_free_bytes": node_bytes,
+            }));
+        }
+        let mut warnings = Vec::new();
+        if let Some(holder) = app.fleet_lease.current() {
+            warnings.push(format!(
+                "fleet is currently busy: {} ({}); confirm will be blocked until it finishes",
+                holder.owner, holder.reason
+            ));
+        }
+        return Ok(Json(json!({
+            "dry_run": true,
+            "action": "cores_remove",
+            "spec": spec,
+            "clear_default": req.clear_default,
+            "targets": target_previews,
+            "would_free_bytes": total_bytes,
+            "warnings": warnings,
+        })));
+    }
     let mut results = Vec::with_capacity(targets.len());
     let mut all_ok = true;
     for target in targets {
@@ -600,6 +682,9 @@ struct CoreGcRequest {
     downloads: bool,
     /// Target nodes (empty runs on the controller only).
     nodes: Vec<String>,
+    /// When true, validate all guards and return the planned per-node commands and current cache
+    /// totals without acquiring the fleet lease, invoking `flare models gc`, or auditing.
+    dry_run: bool,
 }
 
 /// Reclaim unused FLARE core storage via `flare models gc [--prune] [--downloads] --json`.
@@ -610,15 +695,20 @@ pub(super) async fn gc_cores(
 ) -> Result<Json, ApiError> {
     let req: CoreGcRequest = body(&bytes)?;
     let valid_nodes = validate_and_dedup_nodes(&app, &req.nodes)?;
-    let _lease = app
-        .fleet_lease
-        .try_acquire("cores", "core cache gc")
-        .map_err(|h| {
-            ApiError(
-                StatusCode::CONFLICT,
-                format!("fleet is busy: {} ({})", h.owner, h.reason),
-            )
-        })?;
+    let _lease = if req.dry_run {
+        None
+    } else {
+        Some(
+            app.fleet_lease
+                .try_acquire("cores", "core cache gc")
+                .map_err(|h| {
+                    ApiError(
+                        StatusCode::CONFLICT,
+                        format!("fleet is busy: {} ({})", h.owner, h.reason),
+                    )
+                })?,
+        )
+    };
     if req.prune || req.downloads {
         // Fail closed if Orbit cannot be queried when destructive flags are set (M-1).
         let ls = app.ls().await.map_err(|e| {
@@ -661,6 +751,61 @@ pub(super) async fn gc_cores(
     } else {
         valid_nodes.into_iter().map(Some).collect()
     };
+    if req.dry_run {
+        let mut cmd_parts = vec!["flare".to_owned()];
+        cmd_parts.extend(args.clone());
+        let cmd_str = crate::maint::shell_join(&cmd_parts);
+        let cores_doc = app.cores().await.ok();
+        let mut target_previews = Vec::with_capacity(targets.len());
+        for target in &targets {
+            let label = target.clone().unwrap_or_else(crate::sys::hostname_short);
+            let (cached_cores, cached_bytes, unverified_cores, free_bytes) = cores_doc
+                .as_ref()
+                .and_then(|doc| {
+                    doc.nodes.iter().find(|n| {
+                        if target.is_some() {
+                            n.name == label
+                        } else {
+                            n.name == label || super::is_local_node_name(&n.name)
+                        }
+                    })
+                })
+                .map(|n| {
+                    let bytes: u64 = n.cores.iter().map(|c| c.bytes).sum();
+                    let unverified = n.cores.iter().filter(|c| !c.verified).count();
+                    (
+                        Some(n.cores.len()),
+                        Some(bytes),
+                        Some(unverified),
+                        n.free_bytes,
+                    )
+                })
+                .unwrap_or((None, None, None, None));
+            target_previews.push(json!({
+                "node": label,
+                "command": cmd_str,
+                "cached_cores": cached_cores,
+                "cached_bytes": cached_bytes,
+                "unverified_cores": unverified_cores,
+                "free_bytes": free_bytes,
+            }));
+        }
+        let mut warnings = Vec::new();
+        if let Some(holder) = app.fleet_lease.current() {
+            warnings.push(format!(
+                "fleet is currently busy: {} ({}); confirm will be blocked until it finishes",
+                holder.owner, holder.reason
+            ));
+        }
+        return Ok(Json(json!({
+            "dry_run": true,
+            "action": "cores_gc",
+            "prune": req.prune,
+            "downloads": req.downloads,
+            "targets": target_previews,
+            "warnings": warnings,
+        })));
+    }
     let mut results = Vec::with_capacity(targets.len());
     let mut all_ok = true;
     for target in targets {

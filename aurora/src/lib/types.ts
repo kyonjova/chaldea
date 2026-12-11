@@ -739,6 +739,42 @@ export interface StorageInventoryResponse {
 	diagnostics?: StorageInventoryDiagnostics;
 }
 
+export interface DeleteDryRunPreview {
+	dry_run: true;
+	action: 'models_delete';
+	dir_name: string;
+	target: string;
+	path: string;
+	would_free_bytes: number;
+	file_count: number;
+	weight_files: number;
+	sample_files: string[];
+	fingerprint?: string | null;
+	truncated?: boolean;
+	warnings: string[];
+}
+
+export interface RelocateDryRunPreview {
+	dry_run: true;
+	action: 'cores_relocate';
+	dir_name: string;
+	destination: 'cold_storage' | 'node' | string;
+	source_path: string;
+	dest_path?: string | null;
+	target_node?: string | null;
+	new_core_ref?: string | null;
+	ssh_candidates?: string[];
+	transfer_bytes: number;
+	file_count: number;
+	sample_files: string[];
+	delete_source: boolean;
+	would_free_source_bytes: number;
+	dest_free_bytes?: number | null;
+	commands: string[];
+	truncated?: boolean;
+	warnings: string[];
+}
+
 export interface BuiltOrbitRun {
 	args: string[];
 	command: string;

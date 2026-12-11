@@ -5944,3 +5944,281 @@ exit 1
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn storage_dry_run_previews_enforce_guards_without_mutating_disk_or_holding_lease() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = std::env::temp_dir().join(format!("chaldea-dry-run-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let cold = dir.join("cold");
+    let local_cores = dir.join("cores");
+    let state_dir = dir.join("state");
+    let exec_marker = dir.join("mutated.marker");
+    std::fs::create_dir_all(&cold).unwrap();
+    std::fs::create_dir_all(&local_cores).unwrap();
+    std::fs::create_dir_all(&state_dir).unwrap();
+
+    // Seed a cold model directory and a local core directory.
+    let cold_model = cold.join("alpha-model");
+    std::fs::create_dir_all(&cold_model).unwrap();
+    std::fs::write(cold_model.join("config.json"), r#"{"arch":"test"}"#).unwrap();
+    std::fs::write(cold_model.join("model.safetensors"), vec![7u8; 4096]).unwrap();
+
+    let local_core = local_cores.join("beta-core");
+    std::fs::create_dir_all(&local_core).unwrap();
+    std::fs::write(local_core.join("config.json"), r#"{"arch":"beta"}"#).unwrap();
+    std::fs::write(local_core.join("beta.safetensors"), vec![9u8; 2048]).unwrap();
+
+    // Fake flare CLI that writes `mutated.marker` if `models remove` or `models gc` is ever executed!
+    let fake_bin = dir.join("fake-flare-dry");
+    let running_flag = dir.join("running.flag");
+    let script = format!(
+        r#"#!/bin/sh
+if [ "$1" = "orbit" ] && [ "$2" = "ls" ]; then
+  if [ -f "{running_flag}" ]; then
+    echo '{{"cluster":"sparks","saved":[],"nodes":[{{"name":"spark-0","reachable":true,"groups":[{{"id":"g1","name":"ds4","rank":0,"core":"{cold_core}","gpus":[],"running":true,"exit":null,"uptime_seconds":10,"model":"ds4"}}]}}]}}'
+  else
+    echo '{{"cluster":"sparks","saved":[],"nodes":[{{"name":"spark-0","reachable":true,"groups":[]}},{{"name":"spark-1","reachable":true,"groups":[]}}]}}'
+  fi
+  exit 0
+fi
+if [ "$1" = "orbit" ] && [ "$2" = "cores" ]; then
+  echo '{{"cluster":"sparks","nodes":[{{"name":"spark-0","reachable":true,"free_bytes":900000,"cores":[{{"name":"Qwen3.8-gb10-tp2","files":[{{"name":"qwen.safetensors","size":8192}}],"verified":true,"bytes":8192}}]}},{{"name":"spark-1","reachable":true,"free_bytes":800000,"cores":[{{"name":"Qwen3.8-gb10-tp2","files":[{{"name":"qwen.safetensors","size":8192}}],"verified":false,"bytes":8192}}]}}]}}'
+  exit 0
+fi
+if [ "$1" = "models" ] && ( [ "$2" = "remove" ] || [ "$2" = "gc" ] ); then
+  echo "CALLED:$*" > "{exec_marker}"
+  exit 0
+fi
+exit 1
+"#,
+        running_flag = running_flag.display(),
+        cold_core = cold_model.join("model.safetensors").display(),
+        exec_marker = exec_marker.display(),
+    );
+    std::fs::write(&fake_bin, script).unwrap();
+    let mut perms = std::fs::metadata(&fake_bin).unwrap().permissions();
+    perms.set_mode(0o755);
+    std::fs::set_permissions(&fake_bin, perms).unwrap();
+
+    let mut cfg = Config::default();
+    cfg.catalog.models_dir = cold.clone();
+    cfg.catalog.cores_dir = Some(local_cores.clone());
+    cfg.topology.nodes = vec!["spark-0".into(), "spark-1".into()];
+    cfg.ssh.nodes.insert("spark-1".into(), "192.0.2.11".into());
+
+    let mut keys = Keys::open(&state_dir).unwrap();
+    let read_secret = keys
+        .create_with_options("reader", KeyScope::Read, None)
+        .unwrap();
+    let admin_secret = keys
+        .create_with_options("admin", KeyScope::Admin, None)
+        .unwrap();
+
+    let store = Arc::new(Store::new());
+    store.ingest(&crate::flare::Sample {
+        cluster: "sparks".into(),
+        at: 1000,
+        nodes: vec![
+            crate::flare::SampleNode {
+                name: "spark-0".into(),
+                reachable: true,
+                error: None,
+                gpus: Vec::new(),
+                groups: Vec::new(),
+            },
+            crate::flare::SampleNode {
+                name: "spark-1".into(),
+                reachable: true,
+                error: None,
+                gpus: Vec::new(),
+                groups: Vec::new(),
+            },
+        ],
+    });
+    let flare = Flare::cli(fake_bin, Some("sparks".into()), Vec::new());
+    let app = Arc::new(App::new(cfg, flare, store, keys, None, state_dir.clone()));
+    let r = router(app.clone());
+
+    // 1. Auth scope stays Admin even with `dry_run: true`.
+    let (st, _) = post_json(
+        &r,
+        "/api/models/delete",
+        &read_secret,
+        r#"{"dir_name":"alpha-model","dry_run":true}"#,
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+
+    // 2. Hold a FleetLease externally: dry-run previews MUST succeed with a fleet-busy warning
+    //    (without taking/stealing the lease or failing 409).
+    let held_lease = app.fleet_lease.try_acquire("test", "external op").unwrap();
+
+    // 2a. POST /api/models/delete dry_run: succeeds without confirm=true, preserves directory, no audit.
+    let (st, del_prev) = post_json(
+        &r,
+        "/api/models/delete",
+        &admin_secret,
+        r#"{"dir_name":"alpha-model","target":"models","dry_run":true}"#,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{del_prev}");
+    assert_eq!(del_prev["dry_run"], true);
+    assert_eq!(del_prev["action"], "models_delete");
+    assert_eq!(del_prev["file_count"], 2);
+    assert_eq!(del_prev["weight_files"], 1);
+    assert_eq!(
+        del_prev["would_free_bytes"],
+        4096 + r#"{"arch":"test"}"#.len() as u64
+    );
+    assert!(del_prev["fingerprint"].as_str().is_some());
+    assert!(
+        del_prev["warnings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|w| w.as_str().unwrap_or("").contains("fleet is currently busy"))
+    );
+    assert!(cold_model.exists(), "dry_run delete must not remove files");
+
+    // 2b. POST /api/cores/relocate dry_run (cold_storage & node): previews commands without copying/deleting.
+    let (st, rel_cold) = post_json(
+        &r,
+        "/api/cores/relocate",
+        &admin_secret,
+        r#"{"dir_name":"beta-core","destination":"cold_storage","delete_source":true,"dry_run":true}"#,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{rel_cold}");
+    assert_eq!(rel_cold["dry_run"], true);
+    assert_eq!(rel_cold["action"], "cores_relocate");
+    assert_eq!(rel_cold["destination"], "cold_storage");
+    assert_eq!(
+        rel_cold["would_free_source_bytes"],
+        2048 + r#"{"arch":"beta"}"#.len() as u64
+    );
+    assert_eq!(rel_cold["commands"].as_array().unwrap().len(), 2);
+    assert!(
+        !cold.join("beta-core").exists(),
+        "dry_run relocate must not copy"
+    );
+    assert!(
+        local_core.exists(),
+        "dry_run relocate must not delete source"
+    );
+
+    let (st, rel_node) = post_json(
+        &r,
+        "/api/cores/relocate",
+        &admin_secret,
+        r#"{"dir_name":"beta-core","destination":"node","target_node":"spark-1","delete_source":false,"dry_run":true}"#,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{rel_node}");
+    assert_eq!(rel_node["dry_run"], true);
+    assert_eq!(rel_node["target_node"], "spark-1");
+    assert_eq!(rel_node["would_free_source_bytes"], 0);
+    assert!(
+        rel_node["commands"].as_array().unwrap()[1]
+            .as_str()
+            .unwrap()
+            .contains("rsync")
+    );
+
+    // 2c. POST /api/cores/remove dry_run: succeeds without confirm=true, does not invoke flare CLI.
+    let (st, rm_prev) = post_json(
+        &r,
+        "/api/cores/remove",
+        &admin_secret,
+        r#"{"spec":"Qwen3.8@gb10-tp2","nodes":["spark-0","spark-1"],"dry_run":true}"#,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{rm_prev}");
+    assert_eq!(rm_prev["dry_run"], true);
+    assert_eq!(rm_prev["action"], "cores_remove");
+    assert_eq!(rm_prev["would_free_bytes"], 16384);
+    assert_eq!(rm_prev["targets"].as_array().unwrap().len(), 2);
+
+    // 2d. POST /api/cores/gc dry_run: does not invoke flare CLI, reports per-node cache summary.
+    let (st, gc_prev) = post_json(
+        &r,
+        "/api/cores/gc",
+        &admin_secret,
+        r#"{"prune":true,"downloads":true,"nodes":["spark-0","spark-1"],"dry_run":true}"#,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{gc_prev}");
+    assert_eq!(gc_prev["dry_run"], true);
+    assert_eq!(gc_prev["action"], "cores_gc");
+    assert_eq!(gc_prev["targets"][0]["cached_bytes"], 8192);
+    assert_eq!(gc_prev["targets"][1]["unverified_cores"], 1);
+    assert!(
+        gc_prev["targets"][0]["command"]
+            .as_str()
+            .unwrap()
+            .contains("--prune")
+    );
+
+    assert!(
+        !exec_marker.exists(),
+        "dry_run must NEVER invoke flare models remove/gc"
+    );
+    let audit_text = std::fs::read_to_string(state_dir.join("audit.jsonl")).unwrap_or_default();
+    for forbidden in [
+        "model_deleted",
+        "core_relocated",
+        "cores_removed",
+        "cores_gc",
+    ] {
+        assert!(
+            !audit_text.contains(forbidden),
+            "dry_run must not write destructive audit event '{forbidden}': {audit_text}"
+        );
+    }
+
+    drop(held_lease);
+
+    // 3. Safety guards STILL reject on `dry_run: true`:
+    // 3a. Existing cold-storage destination rejects with 409.
+    std::fs::create_dir_all(cold.join("beta-core")).unwrap();
+    let (st, _) = post_json(
+        &r,
+        "/api/cores/relocate",
+        &admin_secret,
+        r#"{"dir_name":"beta-core","destination":"cold_storage","dry_run":true}"#,
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT);
+    let _ = std::fs::remove_dir_all(cold.join("beta-core"));
+
+    // 3b. Running group using the model/fleet rejects delete, remove, and gc --prune with 409!
+    std::fs::write(&running_flag, "1").unwrap();
+    app.invalidate().await;
+    let (st, _) = post_json(
+        &r,
+        "/api/models/delete",
+        &admin_secret,
+        r#"{"dir_name":"alpha-model","target":"models","dry_run":true}"#,
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT);
+    let (st, _) = post_json(
+        &r,
+        "/api/cores/remove",
+        &admin_secret,
+        r#"{"spec":"Qwen3.8@gb10-tp2","dry_run":true}"#,
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT);
+    let (st, _) = post_json(
+        &r,
+        "/api/cores/gc",
+        &admin_secret,
+        r#"{"prune":true,"dry_run":true}"#,
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

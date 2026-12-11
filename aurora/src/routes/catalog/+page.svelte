@@ -22,10 +22,12 @@
 	import type {
 		CoreCatalogResponse,
 		CoreInspectResponse,
+		DeleteDryRunPreview,
 		DownloadJob,
 		DownloadsResponse,
 		RecipeCatalogItem,
 		RecipeCatalogResponse,
+		RelocateDryRunPreview,
 		StorageInventoryResponse
 	} from '$lib/types';
 
@@ -46,9 +48,25 @@
 	let inspectResult = $state<CoreInspectResponse | null>(null);
 	let inspectError = $state<string | null>(null);
 
-	// Confirm delete modal
+	// Confirm delete modal (with live dry-run preview)
 	let deleteTarget = $state<{ dir_name: string; target: 'models' | 'cores'; label: string } | null>(null);
+	let deletePreview = $state<DeleteDryRunPreview | null>(null);
+	let deletePreviewError = $state<string | null>(null);
+	let deletePreviewLoading = $state(false);
+	let deletePreviewSeq = 0;
 	let deleting = $state(false);
+
+	// Confirm relocate modal (with live dry-run preview)
+	let relocateTarget = $state<{
+		dir_name: string;
+		destination: 'node' | 'cold_storage';
+		target_node?: string;
+		delete_source: boolean;
+	} | null>(null);
+	let relocatePreview = $state<RelocateDryRunPreview | null>(null);
+	let relocatePreviewError = $state<string | null>(null);
+	let relocatePreviewLoading = $state(false);
+	let relocatePreviewSeq = 0;
 
 	let dlEs: EventSource | null = null;
 	let dlLogEl = $state<HTMLDivElement | null>(null);
@@ -125,17 +143,64 @@
 		}
 	}
 
-	async function relocateCore(dirName: string, destination: 'node' | 'cold_storage') {
-		relocatingDir = dirName;
+	async function openRelocateModal(dirName: string, destination: 'node' | 'cold_storage') {
+		const target = {
+			dir_name: dirName,
+			destination,
+			target_node: destination === 'node' ? relocateNode : undefined,
+			delete_source: relocateDeleteSrc
+		};
+		relocateTarget = target;
+		relocatePreview = null;
+		relocatePreviewError = null;
+		relocatePreviewLoading = true;
+		const seq = ++relocatePreviewSeq;
 		try {
 			const res = await fetch('/api/cores/relocate', {
 				method: 'POST',
 				headers: { 'Content-Type': 'application/json' },
 				body: JSON.stringify({
-					dir_name: dirName,
-					destination,
-					target_node: destination === 'node' ? relocateNode : undefined,
-					delete_source: relocateDeleteSrc
+					...target,
+					dry_run: true
+				})
+			});
+			const data = (await res.json().catch(() => ({}))) as RelocateDryRunPreview & { error?: string };
+			if (seq !== relocatePreviewSeq) return;
+			if (!res.ok) {
+				relocatePreviewError = data.error || `Preview failed (${res.status})`;
+				return;
+			}
+			relocatePreview = data;
+		} catch (e) {
+			if (seq === relocatePreviewSeq) {
+				relocatePreviewError = e instanceof Error ? e.message : 'Preview request failed';
+			}
+		} finally {
+			if (seq === relocatePreviewSeq) relocatePreviewLoading = false;
+		}
+	}
+
+	function closeRelocateModal() {
+		relocatePreviewSeq++;
+		relocateTarget = null;
+		relocatePreview = null;
+		relocatePreviewError = null;
+		relocatePreviewLoading = false;
+	}
+
+	async function confirmRelocate() {
+		if (!relocateTarget) return;
+		const req = relocateTarget;
+		relocatingDir = req.dir_name;
+		try {
+			const res = await fetch('/api/cores/relocate', {
+				method: 'POST',
+				headers: { 'Content-Type': 'application/json' },
+				body: JSON.stringify({
+					dir_name: req.dir_name,
+					destination: req.destination,
+					target_node: req.target_node,
+					delete_source: req.delete_source
 				})
 			});
 			const data = (await res.json().catch(() => ({}))) as { error?: string; new_core_ref?: string; new_path?: string };
@@ -145,8 +210,9 @@
 			}
 			cluster.pushToast(
 				'ok',
-				`Moved ${dirName} → ${data.new_core_ref || data.new_path || destination}`
+				`Moved ${req.dir_name} → ${data.new_core_ref || data.new_path || req.destination}`
 			);
+			closeRelocateModal();
 			await loadAll(false);
 		} finally {
 			relocatingDir = null;
@@ -247,16 +313,57 @@
 		if (res.ok) cluster.pushToast('warn', 'Download cancel requested');
 	}
 
+	async function openDeleteModal(target: { dir_name: string; target: 'models' | 'cores'; label: string }) {
+		deleteTarget = target;
+		deletePreview = null;
+		deletePreviewError = null;
+		deletePreviewLoading = true;
+		const seq = ++deletePreviewSeq;
+		try {
+			const res = await fetch('/api/models/delete', {
+				method: 'POST',
+				headers: { 'Content-Type': 'application/json' },
+				body: JSON.stringify({
+					dir_name: target.dir_name,
+					target: target.target,
+					dry_run: true
+				})
+			});
+			const data = (await res.json().catch(() => ({}))) as DeleteDryRunPreview & { error?: string };
+			if (seq !== deletePreviewSeq) return;
+			if (!res.ok) {
+				deletePreviewError = data.error || `Preview failed (${res.status})`;
+				return;
+			}
+			deletePreview = data;
+		} catch (e) {
+			if (seq === deletePreviewSeq) {
+				deletePreviewError = e instanceof Error ? e.message : 'Preview request failed';
+			}
+		} finally {
+			if (seq === deletePreviewSeq) deletePreviewLoading = false;
+		}
+	}
+
+	function closeDeleteModal() {
+		deletePreviewSeq++;
+		deleteTarget = null;
+		deletePreview = null;
+		deletePreviewError = null;
+		deletePreviewLoading = false;
+	}
+
 	async function confirmDelete() {
 		if (!deleteTarget) return;
+		const target = deleteTarget;
 		deleting = true;
 		try {
 			const res = await fetch('/api/models/delete', {
 				method: 'POST',
 				headers: { 'Content-Type': 'application/json' },
 				body: JSON.stringify({
-					dir_name: deleteTarget.dir_name,
-					target: deleteTarget.target,
+					dir_name: target.dir_name,
+					target: target.target,
 					confirm: true
 				})
 			});
@@ -265,8 +372,8 @@
 				cluster.pushToast('err', data.error || `Delete failed (${res.status})`);
 				return;
 			}
-			cluster.pushToast('ok', `Deleted ${deleteTarget.dir_name}`);
-			deleteTarget = null;
+			cluster.pushToast('ok', `Deleted ${target.dir_name}`);
+			closeDeleteModal();
 			await loadAll(false);
 		} finally {
 			deleting = false;
@@ -643,7 +750,7 @@
 											class="inline-flex min-h-8 items-center gap-1 rounded-lg border px-2.5 text-[11px] transition hover:bg-white/5"
 											style="border-color: color-mix(in srgb, var(--c-crimson) 55%, transparent); color: var(--c-crimson)"
 											onclick={() =>
-												(deleteTarget = {
+												openDeleteModal({
 													dir_name: v.dir_name,
 													target: 'cores',
 													label: `${repo.repository} (${v.revision})`
@@ -723,7 +830,7 @@
 								class="inline-flex min-h-9 items-center gap-1 rounded-xl border px-3 text-xs transition hover:bg-white/5"
 								style="border-color: color-mix(in srgb, var(--c-crimson) 55%, transparent); color: var(--c-crimson)"
 								onclick={() =>
-									(deleteTarget = {
+									openDeleteModal({
 										dir_name: r.dir_name,
 										target: 'models',
 										label: r.served_model_name
@@ -984,7 +1091,7 @@
 									disabled={relocatingDir === item.dir_name || !relocateNode}
 									class="inline-flex min-h-8 items-center gap-1 rounded-lg border px-2.5 text-[11px] font-medium transition hover:bg-white/5 disabled:opacity-45"
 									style="border-color: var(--c-cyan); color: var(--c-cyan)"
-									onclick={() => relocateCore(item.dir_name, 'node')}
+									onclick={() => openRelocateModal(item.dir_name, 'node')}
 								>
 									Move to {relocateNode || 'peer'}
 								</button>
@@ -993,7 +1100,7 @@
 									disabled={relocatingDir === item.dir_name}
 									class="inline-flex min-h-8 items-center gap-1 rounded-lg border px-2.5 text-[11px] font-medium transition hover:bg-white/5 disabled:opacity-45"
 									style="border-color: var(--c-border); color: var(--c-subtext)"
-									onclick={() => relocateCore(item.dir_name, 'cold_storage')}
+									onclick={() => openRelocateModal(item.dir_name, 'cold_storage')}
 								>
 									Archive to NFS
 								</button>
@@ -1050,38 +1157,187 @@
 	{/if}
 </div>
 
-<!-- Confirm Delete Modal -->
+<!-- Confirm Delete Modal (with dry-run preview) -->
 {#if deleteTarget}
 	<div
 		class="fixed inset-0 z-50 flex items-end justify-center bg-black/70 p-0 backdrop-blur-[2px] sm:items-center sm:p-4"
 		role="dialog"
 		aria-modal="true"
 	>
-		<button type="button" class="fixed inset-0 cursor-default" aria-label="Close" onclick={() => (deleteTarget = null)}></button>
-		<div class="cockpit-card relative z-10 w-full rounded-t-2xl p-5 sm:max-w-md sm:rounded-xl">
+		<button type="button" class="fixed inset-0 cursor-default" aria-label="Close" onclick={closeDeleteModal}></button>
+		<div class="cockpit-card relative z-10 w-full rounded-t-2xl p-5 sm:max-w-lg sm:rounded-xl">
 			<h2 class="text-base font-bold" style="color: var(--c-text)">Delete {deleteTarget.label}?</h2>
 			<p class="mt-2 text-xs leading-relaxed" style="color: var(--c-subtext)">
 				This permanently removes <code class="font-mono">{deleteTarget.dir_name}</code> from
 				<code class="font-mono">{deleteTarget.target === 'cores' ? 'cores_dir' : 'models_dir'}</code>.
-				Active downloads and serving groups are protected.
 			</p>
+
+			{#if deletePreviewLoading}
+				<div class="mt-3 rounded-xl border p-3 font-mono text-[11px]" style="background: var(--c-bg); border-color: var(--c-border); color: var(--c-muted)">
+					Running dry-run preview…
+				</div>
+			{:else if deletePreviewError}
+				<div
+					class="mt-3 rounded-xl border p-3 text-xs"
+					style="background: color-mix(in srgb, var(--c-crimson) 10%, var(--c-bg)); border-color: color-mix(in srgb, var(--c-crimson) 45%, transparent); color: var(--c-crimson)"
+				>
+					Blocked: {deletePreviewError}
+				</div>
+			{:else if deletePreview}
+				<div
+					class="mt-3 space-y-2 rounded-xl border p-3 font-mono text-[11px]"
+					style="background: var(--c-bg); border-color: color-mix(in srgb, var(--c-border) 50%, transparent)"
+				>
+					<div class="flex flex-wrap items-center justify-between gap-2">
+						<span style="color: var(--c-muted)">Dry-run preview</span>
+						<span class="font-semibold" style="color: var(--c-ok)">
+							Frees {fmtBytes(deletePreview.would_free_bytes, 1)} ({deletePreview.file_count} file{deletePreview.file_count === 1 ? '' : 's'})
+						</span>
+					</div>
+					<div class="break-all" style="color: var(--c-text)">{deletePreview.path}</div>
+					{#if deletePreview.fingerprint}
+						<div style="color: var(--c-muted)">fp:{deletePreview.fingerprint.slice(0, 16)}</div>
+					{/if}
+					{#if deletePreview.sample_files.length > 0}
+						<div class="flex flex-wrap gap-1 pt-0.5">
+							{#each deletePreview.sample_files as f (f)}
+								<span class="cockpit-pill px-1.5 py-0.5 text-[10px]" style="color: var(--c-subtext)">{f}</span>
+							{/each}
+						</div>
+					{/if}
+					{#if deletePreview.warnings.length > 0}
+						<div
+							class="rounded-lg border px-2.5 py-1.5 font-sans text-[11px]"
+							style="background: color-mix(in srgb, var(--c-amber) 10%, transparent); border-color: color-mix(in srgb, var(--c-amber) 40%, transparent); color: var(--c-amber)"
+						>
+							{deletePreview.warnings.join(' · ')}
+						</div>
+					{/if}
+				</div>
+			{/if}
+
 			<div class="pb-safe mt-5 flex justify-end gap-2">
 				<button
 					type="button"
 					class="min-h-10 rounded-xl border px-4 text-xs font-medium"
 					style="border-color: var(--c-border); color: var(--c-subtext)"
-					onclick={() => (deleteTarget = null)}
+					onclick={closeDeleteModal}
 				>
 					Cancel
 				</button>
 				<button
 					type="button"
-					disabled={deleting}
-					class="min-h-10 rounded-xl px-4 text-xs font-semibold"
+					disabled={deleting || deletePreviewLoading || Boolean(deletePreviewError)}
+					class="min-h-10 rounded-xl px-4 text-xs font-semibold disabled:opacity-45"
 					style="background: var(--c-crimson); color: #fff"
 					onclick={confirmDelete}
 				>
 					{deleting ? 'Deleting…' : 'Confirm Delete'}
+				</button>
+			</div>
+		</div>
+	</div>
+{/if}
+
+<!-- Confirm Relocate Modal (with dry-run preview) -->
+{#if relocateTarget}
+	<div
+		class="fixed inset-0 z-50 flex items-end justify-center bg-black/70 p-0 backdrop-blur-[2px] sm:items-center sm:p-4"
+		role="dialog"
+		aria-modal="true"
+	>
+		<button type="button" class="fixed inset-0 cursor-default" aria-label="Close" onclick={closeRelocateModal}></button>
+		<div class="cockpit-card relative z-10 w-full rounded-t-2xl p-5 sm:max-w-lg sm:rounded-xl">
+			<h2 class="text-base font-bold" style="color: var(--c-text)">
+				{relocateTarget.destination === 'cold_storage'
+					? `Archive ${relocateTarget.dir_name} to NFS?`
+					: `Move ${relocateTarget.dir_name} to ${relocateTarget.target_node}?`}
+			</h2>
+			<p class="mt-2 text-xs leading-relaxed" style="color: var(--c-subtext)">
+				{relocateTarget.delete_source
+					? 'Transfers the core directory and removes the rank-0 source copy after verification.'
+					: 'Copies the core directory while keeping the rank-0 source copy intact.'}
+			</p>
+
+			{#if relocatePreviewLoading}
+				<div class="mt-3 rounded-xl border p-3 font-mono text-[11px]" style="background: var(--c-bg); border-color: var(--c-border); color: var(--c-muted)">
+					Running dry-run preview…
+				</div>
+			{:else if relocatePreviewError}
+				<div
+					class="mt-3 rounded-xl border p-3 text-xs"
+					style="background: color-mix(in srgb, var(--c-crimson) 10%, var(--c-bg)); border-color: color-mix(in srgb, var(--c-crimson) 45%, transparent); color: var(--c-crimson)"
+				>
+					Blocked: {relocatePreviewError}
+				</div>
+			{:else if relocatePreview}
+				<div
+					class="mt-3 space-y-2 rounded-xl border p-3 font-mono text-[11px]"
+					style="background: var(--c-bg); border-color: color-mix(in srgb, var(--c-border) 50%, transparent)"
+				>
+					<div class="flex flex-wrap items-center justify-between gap-2">
+						<span style="color: var(--c-muted)">Dry-run preview</span>
+						<span class="font-semibold" style="color: var(--c-cyan)">
+							Transfer {fmtBytes(relocatePreview.transfer_bytes, 1)} ({relocatePreview.file_count} file{relocatePreview.file_count === 1 ? '' : 's'})
+						</span>
+					</div>
+					<div class="break-all" style="color: var(--c-subtext)">
+						From: <span style="color: var(--c-text)">{relocatePreview.source_path}</span>
+					</div>
+					<div class="break-all" style="color: var(--c-subtext)">
+						To: <span style="color: var(--c-text)">{relocatePreview.dest_path ?? relocatePreview.new_core_ref}</span>
+					</div>
+					{#if relocatePreview.would_free_source_bytes > 0}
+						<div style="color: var(--c-ok)">
+							Frees on rank-0: {fmtBytes(relocatePreview.would_free_source_bytes, 1)}
+						</div>
+					{/if}
+					{#if relocatePreview.dest_free_bytes != null}
+						<div style="color: var(--c-muted)">
+							Destination free space: {fmtBytes(relocatePreview.dest_free_bytes, 1)}
+						</div>
+					{/if}
+					{#if relocatePreview.commands.length > 0}
+						<div class="space-y-1 pt-1">
+							{#each relocatePreview.commands as cmd, i (i)}
+								<div class="rounded-lg px-2 py-1 text-[10px] break-all" style="background: var(--c-surface-alt); color: var(--c-subtext)">
+									$ {cmd}
+								</div>
+							{/each}
+						</div>
+					{/if}
+					{#if relocatePreview.warnings.length > 0}
+						<div
+							class="rounded-lg border px-2.5 py-1.5 font-sans text-[11px]"
+							style="background: color-mix(in srgb, var(--c-amber) 10%, transparent); border-color: color-mix(in srgb, var(--c-amber) 40%, transparent); color: var(--c-amber)"
+						>
+							{relocatePreview.warnings.join(' · ')}
+						</div>
+					{/if}
+				</div>
+			{/if}
+
+			<div class="pb-safe mt-5 flex justify-end gap-2">
+				<button
+					type="button"
+					class="min-h-10 rounded-xl border px-4 text-xs font-medium"
+					style="border-color: var(--c-border); color: var(--c-subtext)"
+					onclick={closeRelocateModal}
+				>
+					Cancel
+				</button>
+				<button
+					type="button"
+					disabled={relocatingDir !== null || relocatePreviewLoading || Boolean(relocatePreviewError)}
+					class="min-h-10 rounded-xl px-4 text-xs font-semibold disabled:opacity-45"
+					style="background: var(--c-accent); color: var(--c-bg)"
+					onclick={confirmRelocate}
+				>
+					{relocatingDir !== null
+						? 'Transferring…'
+						: relocateTarget.destination === 'cold_storage'
+							? 'Confirm Archive'
+							: 'Confirm Move'}
 				</button>
 			</div>
 		</div>

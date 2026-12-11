@@ -482,6 +482,10 @@ pub struct DeleteModelRequest {
     pub target: Option<String>,
     #[serde(default)]
     pub confirm: bool,
+    /// When true, validate all safety/running-group checks and return an exact preview of what
+    /// would be deleted without acquiring the fleet lease, mutating disk, or auditing.
+    #[serde(default)]
+    pub dry_run: bool,
 }
 
 // ---- Safe static Python recipe parser ----------------------------------------------------------
@@ -1352,6 +1356,73 @@ pub fn looks_like_flare_core_repo(repository: &str, revision: &str) -> bool {
     repo_name.ends_with("-flare")
         || repo_name.ends_with("_flare")
         || classify_core_branch(revision).is_some()
+}
+
+const PREVIEW_MAX_DEPTH: usize = 8;
+const PREVIEW_MAX_ENTRIES: usize = 16_384;
+const PREVIEW_SAMPLE_LIMIT: usize = 8;
+
+#[derive(Default)]
+struct DirPreviewStats {
+    bytes: u64,
+    file_count: usize,
+    sample_files: Vec<String>,
+    truncated: bool,
+}
+
+fn scan_dir_preview(root: &Path) -> DirPreviewStats {
+    let mut stats = DirPreviewStats::default();
+    let mut visited = 0usize;
+    let mut all_samples: Vec<String> = Vec::new();
+    let mut stack: Vec<(PathBuf, String, usize)> = vec![(root.to_path_buf(), String::new(), 0)];
+
+    while let Some((dir, prefix, depth)) = stack.pop() {
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            visited += 1;
+            if visited > PREVIEW_MAX_ENTRIES {
+                stats.truncated = true;
+                break;
+            }
+            let path = entry.path();
+            let Ok(meta) = fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if meta.file_type().is_symlink() {
+                continue;
+            }
+            let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            let rel = if prefix.is_empty() {
+                name.to_owned()
+            } else {
+                format!("{prefix}/{name}")
+            };
+            if meta.is_file() {
+                stats.file_count += 1;
+                stats.bytes = stats.bytes.saturating_add(meta.len());
+                if all_samples.len() < 64 {
+                    all_samples.push(rel);
+                }
+            } else if meta.is_dir() {
+                if depth >= PREVIEW_MAX_DEPTH {
+                    stats.truncated = true;
+                } else {
+                    stack.push((path, rel, depth + 1));
+                }
+            }
+        }
+        if stats.truncated {
+            break;
+        }
+    }
+    all_samples.sort();
+    all_samples.truncate(PREVIEW_SAMPLE_LIMIT);
+    stats.sample_files = all_samples;
+    stats
 }
 
 fn dir_size_bytes(path: &Path) -> u64 {
@@ -2497,12 +2568,18 @@ pub async fn delete_local_model(
 
     // Refuse if a currently running Flare group (saved OR unsaved/ephemeral) uses this directory (H4).
     // Fail closed if Orbit cannot be queried so we never delete an active model blind.
-    let _lease = app
-        .fleet_lease
-        .try_acquire("delete", format!("delete {}", req.dir_name))
-        .map_err(|h| {
-            CatalogError::Conflict(format!("fleet is busy: {} ({})", h.owner, h.reason))
-        })?;
+    // On `dry_run: true`, run every safety check without acquiring the mutating fleet lease.
+    let _lease = if req.dry_run {
+        None
+    } else {
+        Some(
+            app.fleet_lease
+                .try_acquire("delete", format!("delete {}", req.dir_name))
+                .map_err(|h| {
+                    CatalogError::Conflict(format!("fleet is busy: {} ({})", h.owner, h.reason))
+                })?,
+        )
+    };
     let ls = app.ls().await.map_err(|e| {
         CatalogError::Conflict(format!(
             "cannot verify running groups before deleting '{}': {}",
@@ -2518,6 +2595,50 @@ pub async fn delete_local_model(
         "delete",
     )
     .await?;
+
+    if req.dry_run {
+        let path_for_scan = canon_target.clone();
+        let (preview, fp) = tokio::task::spawn_blocking(move || {
+            let preview = scan_dir_preview(&path_for_scan);
+            let fp = compute_dir_fingerprint(&path_for_scan);
+            (preview, fp)
+        })
+        .await
+        .unwrap_or_default();
+        let mut warnings = Vec::new();
+        if let Some(holder) = app.fleet_lease.current() {
+            warnings.push(format!(
+                "fleet is currently busy: {} ({}); confirm will be blocked until it finishes",
+                holder.owner, holder.reason
+            ));
+        }
+        if preview.truncated {
+            warnings.push(
+                "directory walk hit preview entry/depth cap; byte total is a lower bound"
+                    .to_owned(),
+            );
+        }
+        if fp.incomplete {
+            warnings.push(format!(
+                "directory appears incomplete: {}",
+                fp.incomplete_reasons.join("; ")
+            ));
+        }
+        return Ok(json!({
+            "dry_run": true,
+            "action": "models_delete",
+            "dir_name": req.dir_name,
+            "target": target_kind,
+            "path": canon_target,
+            "would_free_bytes": preview.bytes,
+            "file_count": preview.file_count,
+            "weight_files": fp.weight_files,
+            "sample_files": preview.sample_files,
+            "fingerprint": fp.fingerprint,
+            "truncated": preview.truncated,
+            "warnings": warnings,
+        }));
+    }
 
     let path_for_size = canon_target.clone();
     let bytes = tokio::task::spawn_blocking(move || dir_size_bytes(&path_for_size))
@@ -3555,6 +3676,10 @@ pub struct RelocateCoreRequest {
     /// Remove the controller's `cores_dir/<dir_name>` copy after verified transfer.
     #[serde(default)]
     pub delete_source: bool,
+    /// When true, validate all destination/allowlist/running-group checks and return an exact
+    /// transfer preview without acquiring the fleet lease, running cp/ssh/rsync, or mutating disk.
+    #[serde(default)]
+    pub dry_run: bool,
 }
 
 fn build_remote_mkdir_cmd(remote_parent: &str) -> String {
@@ -3603,15 +3728,28 @@ async fn relocate_local_core_with_bins(
             "source must be a real directory inside cores_dir".into(),
         ));
     }
+    let canon_cores_dir = tokio::fs::canonicalize(&cores_dir)
+        .await
+        .map_err(|e| CatalogError::Internal(format!("cannot canonicalize cores_dir: {e}")))?;
     let canon_src = tokio::fs::canonicalize(&src)
         .await
         .map_err(|e| CatalogError::Internal(format!("cannot canonicalize source core dir: {e}")))?;
-    let _lease = app
-        .fleet_lease
-        .try_acquire("relocate", format!("relocate {}", req.dir_name))
-        .map_err(|h| {
-            CatalogError::Conflict(format!("fleet is busy: {} ({})", h.owner, h.reason))
-        })?;
+    if canon_src.parent() != Some(canon_cores_dir.as_path()) {
+        return Err(CatalogError::BadRequest(
+            "refusing to relocate path outside cores_dir".into(),
+        ));
+    }
+    let _lease = if req.dry_run {
+        None
+    } else {
+        Some(
+            app.fleet_lease
+                .try_acquire("relocate", format!("relocate {}", req.dir_name))
+                .map_err(|h| {
+                    CatalogError::Conflict(format!("fleet is busy: {} ({})", h.owner, h.reason))
+                })?,
+        )
+    };
 
     // Refuse if currently in use by ANY running group (saved OR ephemeral) (H4); fail closed when
     // `delete_source = true` and Orbit cannot be queried so weights are never deleted live.
@@ -3639,7 +3777,12 @@ async fn relocate_local_core_with_bins(
     match req.destination.as_str() {
         "cold_storage" => {
             let dest_root = app.config.catalog.models_dir.clone();
-            if dest_root == cores_dir {
+            let same_dir = dest_root == cores_dir
+                || tokio::fs::canonicalize(&dest_root)
+                    .await
+                    .ok()
+                    .is_some_and(|d| d == canon_cores_dir);
+            if same_dir {
                 return Err(CatalogError::BadRequest(
                     "models_dir and cores_dir are identical".into(),
                 ));
@@ -3652,6 +3795,70 @@ async fn relocate_local_core_with_bins(
                     "cold-storage destination '{}' already exists; remove it first to avoid nested directories",
                     dest.display()
                 )));
+            }
+            if req.dry_run {
+                let scan_src = canon_src.clone();
+                let scan_dest_root = dest_root.clone();
+                let (preview, dest_free) = tokio::task::spawn_blocking(move || {
+                    let preview = scan_dir_preview(&scan_src);
+                    let (_, free) = statvfs_bytes(&scan_dest_root);
+                    (preview, free)
+                })
+                .await
+                .unwrap_or_else(|_| (DirPreviewStats::default(), None));
+                let mut warnings = Vec::new();
+                if let Some(holder) = app.fleet_lease.current() {
+                    warnings.push(format!(
+                        "fleet is currently busy: {} ({}); confirm will be blocked until it finishes",
+                        holder.owner, holder.reason
+                    ));
+                }
+                if let Some(free) = dest_free
+                    && free < preview.bytes
+                {
+                    warnings.push(format!(
+                        "cold storage free space ({:.2} GiB) is less than transfer size ({:.2} GiB)",
+                        free as f64 / (1024.0 * 1024.0 * 1024.0),
+                        preview.bytes as f64 / (1024.0 * 1024.0 * 1024.0)
+                    ));
+                }
+                if preview.truncated {
+                    warnings.push("directory walk hit preview entry/depth cap; transfer size is a lower bound".to_owned());
+                }
+                let mut commands = vec![crate::maint::shell_join(&[
+                    "cp".to_owned(),
+                    "-a".to_owned(),
+                    "--".to_owned(),
+                    src.display().to_string(),
+                    dest.display().to_string(),
+                ])];
+                if req.delete_source {
+                    commands.push(crate::maint::shell_join(&[
+                        "rm".to_owned(),
+                        "-rf".to_owned(),
+                        "--".to_owned(),
+                        src.display().to_string(),
+                    ]));
+                }
+                return Ok(json!({
+                    "dry_run": true,
+                    "action": "cores_relocate",
+                    "dir_name": req.dir_name,
+                    "destination": "cold_storage",
+                    "source_path": canon_src,
+                    "dest_path": dest,
+                    "target_node": Value::Null,
+                    "new_core_ref": Value::Null,
+                    "transfer_bytes": preview.bytes,
+                    "file_count": preview.file_count,
+                    "sample_files": preview.sample_files,
+                    "delete_source": req.delete_source,
+                    "would_free_source_bytes": if req.delete_source { preview.bytes } else { 0 },
+                    "dest_free_bytes": dest_free,
+                    "commands": commands,
+                    "truncated": preview.truncated,
+                    "warnings": warnings,
+                }));
             }
             let status = Command::new("cp")
                 .args(["-a", "--"])
@@ -3751,6 +3958,75 @@ async fn relocate_local_core_with_bins(
             }
             let remote_parent = cores_dir.display().to_string();
             let mkdir_cmd = build_remote_mkdir_cmd(&remote_parent);
+            if req.dry_run {
+                let scan_src = canon_src.clone();
+                let preview = tokio::task::spawn_blocking(move || scan_dir_preview(&scan_src))
+                    .await
+                    .unwrap_or_default();
+                let mut warnings = Vec::new();
+                if let Some(holder) = app.fleet_lease.current() {
+                    warnings.push(format!(
+                        "fleet is currently busy: {} ({}); confirm will be blocked until it finishes",
+                        holder.owner, holder.reason
+                    ));
+                }
+                if preview.truncated {
+                    warnings.push("directory walk hit preview entry/depth cap; transfer size is a lower bound".to_owned());
+                }
+                let primary_host = candidates[0].clone();
+                let remote_dest = format!("{primary_host}:{remote_parent}/");
+                let mut commands = vec![
+                    crate::maint::shell_join(&[
+                        "ssh".to_owned(),
+                        "-o".to_owned(),
+                        "BatchMode=yes".to_owned(),
+                        "-o".to_owned(),
+                        "ConnectTimeout=10".to_owned(),
+                        "--".to_owned(),
+                        primary_host,
+                        mkdir_cmd,
+                    ]),
+                    crate::maint::shell_join(&[
+                        "rsync".to_owned(),
+                        "-a".to_owned(),
+                        "-s".to_owned(),
+                        "-e".to_owned(),
+                        "ssh -o BatchMode=yes -o ConnectTimeout=10".to_owned(),
+                        "--".to_owned(),
+                        src.display().to_string(),
+                        remote_dest,
+                    ]),
+                ];
+                if req.delete_source {
+                    commands.push(crate::maint::shell_join(&[
+                        "rm".to_owned(),
+                        "-rf".to_owned(),
+                        "--".to_owned(),
+                        src.display().to_string(),
+                    ]));
+                }
+                let new_core_ref = format!("{target_node}:{remote_parent}/{}", req.dir_name);
+                return Ok(json!({
+                    "dry_run": true,
+                    "action": "cores_relocate",
+                    "dir_name": req.dir_name,
+                    "destination": "node",
+                    "source_path": canon_src,
+                    "dest_path": Value::Null,
+                    "target_node": target_node,
+                    "new_core_ref": new_core_ref,
+                    "ssh_candidates": candidates,
+                    "transfer_bytes": preview.bytes,
+                    "file_count": preview.file_count,
+                    "sample_files": preview.sample_files,
+                    "delete_source": req.delete_source,
+                    "would_free_source_bytes": if req.delete_source { preview.bytes } else { 0 },
+                    "dest_free_bytes": Value::Null,
+                    "commands": commands,
+                    "truncated": preview.truncated,
+                    "warnings": warnings,
+                }));
+            }
             let mut chosen_host: Option<String> = None;
             let mut last_err = String::new();
             for candidate in &candidates {
@@ -5517,6 +5793,7 @@ flare run JMNI-Labs/Qwen3.8-Flash-Next-CSF-QAD-FLARE@gb10-tp2 \
                 destination: "node".into(),
                 target_node: Some("evil-host.example.com".into()),
                 delete_source: false,
+                dry_run: false,
             },
         )
         .await
@@ -5535,6 +5812,7 @@ flare run JMNI-Labs/Qwen3.8-Flash-Next-CSF-QAD-FLARE@gb10-tp2 \
                 destination: "node".into(),
                 target_node: Some("localhost".into()),
                 delete_source: true,
+                dry_run: false,
             },
         )
         .await
@@ -5553,6 +5831,7 @@ flare run JMNI-Labs/Qwen3.8-Flash-Next-CSF-QAD-FLARE@gb10-tp2 \
                 destination: "cold_storage".into(),
                 target_node: None,
                 delete_source: true,
+                dry_run: false,
             },
         )
         .await
@@ -5631,6 +5910,7 @@ flare run JMNI-Labs/Qwen3.8-Flash-Next-CSF-QAD-FLARE@gb10-tp2 \
                 destination: "node".into(),
                 target_node: Some("spark-1".into()),
                 delete_source: true,
+                dry_run: false,
             },
             &fake_ssh,
             &fake_rsync,
@@ -5688,6 +5968,7 @@ flare run JMNI-Labs/Qwen3.8-Flash-Next-CSF-QAD-FLARE@gb10-tp2 \
                 destination: "cold_storage".into(),
                 target_node: None,
                 delete_source: true,
+                dry_run: false,
             },
         )
         .await
