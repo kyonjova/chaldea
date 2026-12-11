@@ -192,7 +192,7 @@ pub struct ActiveModelEndpoint {
     pub rank0_node: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub max_model_len: Option<u64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing)]
     pub model_meta: Option<crate::prom::ModelMetadata>,
     pub active_requests: u64,
     pub pending_requests: u64,

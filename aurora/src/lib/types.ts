@@ -682,6 +682,14 @@ export interface OrbitRunSpec {
 	extra_args?: string[];
 }
 
+export interface CoreModalityInfo {
+	modality: 'diffusion' | 'omni' | 'text' | string;
+	source: string;
+	zero_kv: boolean;
+	image_editing: boolean;
+	resolutions?: string[];
+}
+
 export interface CoreTrustInfo {
 	core: string;
 	has_publisher_json: boolean;
@@ -693,6 +701,7 @@ export interface CoreTrustInfo {
 	license?: string | null;
 	trusted: boolean;
 	needs_approval: boolean;
+	capabilities?: CoreModalityInfo | null;
 }
 
 export interface StorageInventoryItem {

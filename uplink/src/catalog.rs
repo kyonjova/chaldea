@@ -3582,6 +3582,9 @@ async fn check_dir_unused_by_running_groups(
 pub struct CoreModalityInfo {
     /// `"diffusion"`, `"omni"`, or `"text"`.
     pub modality: &'static str,
+    /// Metadata file that provided this capability classification
+    /// (`"manifest.json"`, `"rank0/manifest.json"`, or `"model_index.json"`).
+    pub source: &'static str,
     pub zero_kv: bool,
     pub image_editing: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -3590,20 +3593,20 @@ pub struct CoreModalityInfo {
 
 fn read_small_json_file(path: &Path) -> Option<Value> {
     const MAX_JSON_BYTES: u64 = 2 * 1024 * 1024;
-    let meta = fs::metadata(path).ok()?;
+    let file = fs::File::open(path).ok()?;
+    let meta = file.metadata().ok()?;
     if !meta.is_file() || meta.len() > MAX_JSON_BYTES {
         return None;
     }
     let mut raw = String::new();
-    let file = fs::File::open(path).ok()?;
     file.take(MAX_JSON_BYTES).read_to_string(&mut raw).ok()?;
     serde_json::from_str(&raw).ok()
 }
 
-fn parse_manifest_capabilities(v: &Value) -> Option<CoreModalityInfo> {
+fn parse_manifest_capabilities(v: &Value, source: &'static str) -> Option<CoreModalityInfo> {
     let mut has_diffusion = false;
     let mut has_text = false;
-    let mut zero_kv = false;
+    let mut explicit_zero_kv: Option<bool> = None;
     let mut image_editing = false;
     let mut resolutions: Vec<String> = Vec::new();
 
@@ -3678,13 +3681,14 @@ fn parse_manifest_capabilities(v: &Value) -> Option<CoreModalityInfo> {
         }
     }
 
-    if v.get("zero_kv").and_then(Value::as_bool) == Some(true)
-        || v.get("kv_cache")
-            .and_then(|kv| kv.get("layers").or_else(|| kv.get("blocks")))
-            .and_then(Value::as_u64)
-            == Some(0)
+    if let Some(flag) = v.get("zero_kv").and_then(Value::as_bool) {
+        explicit_zero_kv = Some(flag);
+    } else if let Some(count) = v
+        .get("kv_cache")
+        .and_then(|kv| kv.get("layers").or_else(|| kv.get("blocks")))
+        .and_then(Value::as_u64)
     {
-        zero_kv = true;
+        explicit_zero_kv = Some(count == 0);
     }
 
     if v.get("image_editing").and_then(Value::as_bool) == Some(true)
@@ -3699,7 +3703,10 @@ fn parse_manifest_capabilities(v: &Value) -> Option<CoreModalityInfo> {
     if let Some(arr) = v.get("resolutions").and_then(Value::as_array) {
         for item in arr {
             if let Some(s) = item.as_str().map(str::trim).filter(|s| !s.is_empty()) {
-                resolutions.push(s.to_owned());
+                let owned = s.to_owned();
+                if !resolutions.contains(&owned) {
+                    resolutions.push(owned);
+                }
             }
         }
     }
@@ -3726,22 +3733,25 @@ fn parse_manifest_capabilities(v: &Value) -> Option<CoreModalityInfo> {
     if has_diffusion && has_text {
         Some(CoreModalityInfo {
             modality: "omni",
-            zero_kv: false,
+            source,
+            zero_kv: explicit_zero_kv.unwrap_or(false),
             image_editing,
             resolutions,
         })
     } else if has_diffusion {
         Some(CoreModalityInfo {
             modality: "diffusion",
-            zero_kv: true,
+            source,
+            zero_kv: explicit_zero_kv.unwrap_or(true),
             image_editing,
             resolutions,
         })
     } else if has_text {
         Some(CoreModalityInfo {
             modality: "text",
-            zero_kv,
-            image_editing: false,
+            source,
+            zero_kv: explicit_zero_kv.unwrap_or(false),
+            image_editing,
             resolutions: Vec::new(),
         })
     } else {
@@ -3753,21 +3763,36 @@ fn parse_manifest_capabilities(v: &Value) -> Option<CoreModalityInfo> {
 pub fn inspect_core_manifest_capabilities(dir: &Path) -> Option<CoreModalityInfo> {
     for rel in ["manifest.json", "rank0/manifest.json"] {
         if let Some(val) = read_small_json_file(&dir.join(rel))
-            && let Some(info) = parse_manifest_capabilities(&val)
+            && let Some(info) = parse_manifest_capabilities(&val, rel)
         {
             return Some(info);
         }
     }
     if let Some(val) = read_small_json_file(&dir.join("model_index.json"))
         && let Some(class_name) = val.get("_class_name").and_then(Value::as_str)
-        && class_name.to_ascii_lowercase().contains("pipeline")
     {
-        return Some(CoreModalityInfo {
-            modality: "diffusion",
-            zero_kv: true,
-            image_editing: false,
-            resolutions: Vec::new(),
-        });
+        let lower = class_name.to_ascii_lowercase();
+        let has_diffusers_layout = dir.join("scheduler").is_dir() || dir.join("vae").is_dir();
+        let is_known_image_pipeline = [
+            "diffusion",
+            "flux",
+            "zimage",
+            "qwenimage",
+            "cosmos",
+            "sdxl",
+            "sd3",
+        ]
+        .iter()
+        .any(|kw| lower.contains(kw));
+        if lower.contains("pipeline") && (has_diffusers_layout || is_known_image_pipeline) {
+            return Some(CoreModalityInfo {
+                modality: "diffusion",
+                source: "model_index.json",
+                zero_kv: true,
+                image_editing: false,
+                resolutions: Vec::new(),
+            });
+        }
     }
     None
 }
@@ -6529,9 +6554,22 @@ flare run JMNI-Labs/Qwen3.8-Flash-Next-CSF-QAD-FLARE@gb10-tp2 \
         .unwrap();
         let diff = inspect_core_manifest_capabilities(&diff_dir).expect("diffusion caps");
         assert_eq!(diff.modality, "diffusion");
+        assert_eq!(diff.source, "manifest.json");
         assert!(diff.zero_kv);
         assert!(diff.image_editing);
         assert_eq!(diff.resolutions, vec!["1024x1024", "1280x720"]);
+
+        // M1: explicit kv_cache.layers > 0 on a diffusion core is respected, not overridden.
+        let kv_diff_dir = root.join("kv-diff-core");
+        fs::create_dir_all(&kv_diff_dir).unwrap();
+        fs::write(
+            kv_diff_dir.join("manifest.json"),
+            r#"{"kv_cache": {"layers": 32}, "graphs": [{"operation": "DIFFUSION_DECODE"}]}"#,
+        )
+        .unwrap();
+        let kv_diff = inspect_core_manifest_capabilities(&kv_diff_dir).expect("kv diff caps");
+        assert_eq!(kv_diff.modality, "diffusion");
+        assert!(!kv_diff.zero_kv);
 
         // 2. Omni core manifest (text + diffusion graphs in rank0/manifest.json).
         let omni_dir = root.join("omni-core");
@@ -6549,10 +6587,11 @@ flare run JMNI-Labs/Qwen3.8-Flash-Next-CSF-QAD-FLARE@gb10-tp2 \
         .unwrap();
         let omni = inspect_core_manifest_capabilities(&omni_dir).expect("omni caps");
         assert_eq!(omni.modality, "omni");
+        assert_eq!(omni.source, "rank0/manifest.json");
         assert!(!omni.zero_kv);
         assert_eq!(omni.resolutions, vec!["1024x1024"]);
 
-        // 3. Diffusers pipeline checkpoint (model_index.json).
+        // 3. Diffusers pipeline checkpoint (model_index.json) distinguishes image pipelines from generic text pipelines.
         let diffusers_dir = root.join("z-image");
         fs::create_dir_all(&diffusers_dir).unwrap();
         fs::write(
@@ -6562,7 +6601,17 @@ flare run JMNI-Labs/Qwen3.8-Flash-Next-CSF-QAD-FLARE@gb10-tp2 \
         .unwrap();
         let diffusers = inspect_core_manifest_capabilities(&diffusers_dir).expect("diffusers caps");
         assert_eq!(diffusers.modality, "diffusion");
+        assert_eq!(diffusers.source, "model_index.json");
         assert!(diffusers.zero_kv);
+
+        let text_pipe_dir = root.join("text-pipe");
+        fs::create_dir_all(&text_pipe_dir).unwrap();
+        fs::write(
+            text_pipe_dir.join("model_index.json"),
+            r#"{"_class_name": "TextPipeline"}"#,
+        )
+        .unwrap();
+        assert!(inspect_core_manifest_capabilities(&text_pipe_dir).is_none());
 
         // 4. Plain text checkpoint without manifest returns None.
         let plain_dir = root.join("plain");

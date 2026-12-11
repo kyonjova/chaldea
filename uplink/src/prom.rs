@@ -60,21 +60,76 @@ pub struct ModelMetadata {
     pub steps: Option<DiffusionSteps>,
 }
 
+fn split_modality_arrow(arrow: &str) -> Option<(Vec<String>, Vec<String>)> {
+    let (lhs, rhs) = arrow.split_once("->")?;
+    let parse_side = |s: &str| -> Vec<String> {
+        let mut out = Vec::new();
+        for tok in s.split('+') {
+            let clean = tok.trim().to_ascii_lowercase();
+            if !clean.is_empty() && !out.contains(&clean) {
+                out.push(clean);
+            }
+        }
+        out
+    };
+    let inputs = parse_side(lhs);
+    let outputs = parse_side(rhs);
+    if inputs.is_empty() && outputs.is_empty() {
+        None
+    } else {
+        Some((inputs, outputs))
+    }
+}
+
 impl ModelMetadata {
+    fn effective_inputs(&self) -> Vec<String> {
+        if !self.input_modalities.is_empty() {
+            return self
+                .input_modalities
+                .iter()
+                .map(|m| m.trim().to_ascii_lowercase())
+                .filter(|m| !m.is_empty())
+                .collect();
+        }
+        self.modality
+            .as_deref()
+            .and_then(split_modality_arrow)
+            .map(|(i, _)| i)
+            .unwrap_or_default()
+    }
+
+    fn effective_outputs(&self) -> Vec<String> {
+        if !self.output_modalities.is_empty() {
+            return self
+                .output_modalities
+                .iter()
+                .map(|m| m.trim().to_ascii_lowercase())
+                .filter(|m| !m.is_empty())
+                .collect();
+        }
+        self.modality
+            .as_deref()
+            .and_then(split_modality_arrow)
+            .map(|(_, o)| o)
+            .unwrap_or_default()
+    }
+
     /// True when the core serves text generation. Legacy LLM cores predating HyperFlare `#952`
-    /// omit `output_modalities`, so empty defaults to text-producing.
+    /// omit both `output_modalities` and `architecture.modality`, so genuinely empty defaults to
+    /// text-producing without misclassifying arrow-only diffusion/video cores.
     pub fn produces_text(&self) -> bool {
-        self.output_modalities.is_empty() || self.output_modalities.iter().any(|m| m == "text")
+        let outputs = self.effective_outputs();
+        outputs.is_empty() || outputs.iter().any(|m| m == "text")
     }
 
     /// True when the core produces images (`DiffusionRuntime` or `OmniDiffusion`).
     pub fn produces_image(&self) -> bool {
-        self.output_modalities.iter().any(|m| m == "image")
+        self.effective_outputs().iter().any(|m| m == "image")
     }
 
     /// True when the core accepts vision/image inputs.
     pub fn accepts_image(&self) -> bool {
-        self.input_modalities.iter().any(|m| m == "image")
+        self.effective_inputs().iter().any(|m| m == "image")
     }
 
     /// Pure-diffusion core (zero-KV `ServingRuntime::Diffusion`): produces images without text.
@@ -89,11 +144,12 @@ impl ModelMetadata {
 
     /// LiteLLM-compatible `mode` string matching Helios `/v1/model/info`.
     pub fn litellm_mode(&self) -> &'static str {
-        if self.produces_text() {
+        let outputs = self.effective_outputs();
+        if outputs.is_empty() || outputs.iter().any(|m| m == "text") {
             "chat"
-        } else if self.produces_image() {
+        } else if outputs.iter().any(|m| m == "image") {
             "image_generation"
-        } else if self.output_modalities.iter().any(|m| m == "video") {
+        } else if outputs.iter().any(|m| m == "video") {
             "video_generation"
         } else {
             "chat"
@@ -305,16 +361,18 @@ async fn http_get(host: &str, port: u16, path: &str, timeout: Duration) -> Optio
 }
 
 fn parse_string_list(val: Option<&Value>) -> Vec<String> {
-    val.and_then(Value::as_array)
-        .map(|arr| {
-            arr.iter()
-                .filter_map(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_owned)
-                .collect()
-        })
-        .unwrap_or_default()
+    let mut out = Vec::new();
+    if let Some(arr) = val.and_then(Value::as_array) {
+        for item in arr {
+            if let Some(s) = item.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                let owned = s.to_owned();
+                if !out.contains(&owned) {
+                    out.push(owned);
+                }
+            }
+        }
+    }
+    out
 }
 
 pub fn parse_models_json(body: &str) -> ModelMetadata {
@@ -328,12 +386,27 @@ pub fn parse_models_json(body: &str) -> ModelMetadata {
         .unwrap_or(&val);
     let flare = item.get("flare");
     let arch = item.get("architecture");
+    let raw_modality = arch
+        .and_then(|a| a.get("modality"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let arrow_parts = raw_modality.as_deref().and_then(split_modality_arrow);
     let input_modalities = {
         let from_arch = parse_string_list(arch.and_then(|a| a.get("input_modalities")));
         if !from_arch.is_empty() {
             from_arch
         } else {
-            parse_string_list(flare.and_then(|f| f.get("input_modalities")))
+            let from_flare = parse_string_list(flare.and_then(|f| f.get("input_modalities")));
+            if !from_flare.is_empty() {
+                from_flare
+            } else {
+                arrow_parts
+                    .as_ref()
+                    .map(|(i, _)| i.clone())
+                    .unwrap_or_default()
+            }
         }
     };
     let output_modalities = {
@@ -341,24 +414,26 @@ pub fn parse_models_json(body: &str) -> ModelMetadata {
         if !from_arch.is_empty() {
             from_arch
         } else {
-            parse_string_list(flare.and_then(|f| f.get("output_modalities")))
+            let from_flare = parse_string_list(flare.and_then(|f| f.get("output_modalities")));
+            if !from_flare.is_empty() {
+                from_flare
+            } else {
+                arrow_parts
+                    .as_ref()
+                    .map(|(_, o)| o.clone())
+                    .unwrap_or_default()
+            }
         }
     };
-    let modality = arch
-        .and_then(|a| a.get("modality"))
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned)
-        .or_else(|| {
-            (!input_modalities.is_empty() && !output_modalities.is_empty()).then(|| {
-                format!(
-                    "{}->{}",
-                    input_modalities.join("+"),
-                    output_modalities.join("+")
-                )
-            })
-        });
+    let modality = raw_modality.or_else(|| {
+        (!input_modalities.is_empty() && !output_modalities.is_empty()).then(|| {
+            format!(
+                "{}->{}",
+                input_modalities.join("+"),
+                output_modalities.join("+")
+            )
+        })
+    });
     let resolutions = parse_string_list(flare.and_then(|f| f.get("resolutions")));
     let default_resolution = flare
         .and_then(|f| f.get("default_resolution"))
@@ -372,9 +447,9 @@ pub fn parse_models_json(body: &str) -> ModelMetadata {
         .unwrap_or(false);
     let steps = flare.and_then(|f| f.get("steps")).and_then(|s| {
         Some(DiffusionSteps {
-            default: s.get("default")?.as_u64()? as u32,
-            min: s.get("min")?.as_u64()? as u32,
-            max: s.get("max")?.as_u64()? as u32,
+            default: u32::try_from(s.get("default")?.as_u64()?).ok()?,
+            min: u32::try_from(s.get("min")?.as_u64()?).ok()?,
+            max: u32::try_from(s.get("max")?.as_u64()?).ok()?,
         })
     });
     ModelMetadata {
@@ -1352,5 +1427,28 @@ flare_engram_disk_reads_total 0
         assert_eq!(omni.litellm_mode(), "chat");
         assert!(omni.supported_endpoints().contains(&"/v1/chat/completions"));
         assert!(omni.supported_endpoints().contains(&"/v1/images/edits"));
+
+        // H3: arrow-only modality without arrays still classifies pure diffusion & video cores.
+        let arrow_only = parse_models_json(
+            r#"{"id":"FLUX.2-dev","architecture":{"modality":"text->image"},"flare":{"resolutions":["1024x1024","1024x1024","1280x720"],"steps":{"default":8,"min":1,"max":4294967296}}}"#,
+        );
+        assert!(arrow_only.is_pure_diffusion());
+        assert!(!arrow_only.produces_text());
+        assert_eq!(arrow_only.litellm_mode(), "image_generation");
+        assert_eq!(
+            arrow_only.supported_endpoints(),
+            vec!["/v1/images/generations"]
+        );
+        // H4: duplicate resolutions are deduplicated preserving order.
+        assert_eq!(arrow_only.resolutions, vec!["1024x1024", "1280x720"]);
+        // L3: overflowing u32 step bound safely yields None instead of truncating to 0.
+        assert!(arrow_only.steps.is_none());
+
+        let video_only =
+            parse_models_json(r#"{"id":"Wan-Video","architecture":{"modality":"text->video"}}"#);
+        assert!(!video_only.produces_text());
+        assert!(!video_only.produces_image());
+        assert_eq!(video_only.litellm_mode(), "video_generation");
+        assert!(video_only.supported_endpoints().is_empty());
     }
 }

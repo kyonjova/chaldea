@@ -479,6 +479,31 @@
 						</div>
 					{/if}
 
+					{#if trustInfo?.capabilities}
+						{@const caps = trustInfo.capabilities}
+						<div class="flex flex-wrap items-center gap-1.5 font-mono text-[11px]" style="color: var(--c-subtext)">
+							<span
+								class="rounded-full px-2 py-0.5 text-[10px] font-semibold uppercase"
+								style="
+									background: color-mix(in srgb, {caps.modality === 'diffusion' ? 'var(--c-violet)' : caps.modality === 'omni' ? 'var(--c-cyan)' : 'var(--c-ok)'} 16%, transparent);
+									color: {caps.modality === 'diffusion' ? 'var(--c-violet)' : caps.modality === 'omni' ? 'var(--c-cyan)' : 'var(--c-ok)'};
+								"
+							>
+								{caps.modality}
+							</span>
+							{#if caps.zero_kv}
+								<span class="cockpit-pill px-2 py-0.5 text-[10px]">zero-KV</span>
+							{/if}
+							{#if caps.image_editing}
+								<span class="cockpit-pill px-2 py-0.5 text-[10px]" style="color: var(--c-ok)">image editing</span>
+							{/if}
+							{#if caps.resolutions && caps.resolutions.length > 0}
+								<span style="color: var(--c-muted)">{caps.resolutions.slice(0, 3).join(', ')}</span>
+							{/if}
+							<span style="color: var(--c-muted)">({caps.source})</span>
+						</div>
+					{/if}
+
 					{#if trustInfo?.needs_approval}
 						<div
 							class="space-y-2 rounded-xl border p-3 text-[11px]"

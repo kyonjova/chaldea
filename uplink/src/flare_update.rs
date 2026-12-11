@@ -1592,6 +1592,21 @@ pub async fn start_update(
                 .into(),
         ));
     }
+    let effective_update_recipes = req.update_recipes.unwrap_or(saved.update_recipes);
+    if !effective_update_recipes
+        && (req
+            .recipes_repo_url
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty())
+            || req
+                .recipes_branch
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty()))
+    {
+        return Err(MaintError::BadRequest(
+            "recipes_repo_url/recipes_branch overrides require update_recipes = true".into(),
+        ));
+    }
     let merged = FlareUpdateSettings {
         enabled: saved.enabled,
         core_dir: req.core_dir.unwrap_or(saved.core_dir),
@@ -1599,7 +1614,7 @@ pub async fn start_update(
         core_branch: req.core_branch.unwrap_or(saved.core_branch),
         build_selene: req.build_selene.unwrap_or(saved.build_selene),
         install_agent: req.install_agent.unwrap_or(saved.install_agent),
-        update_recipes: req.update_recipes.unwrap_or(saved.update_recipes),
+        update_recipes: effective_update_recipes,
         recipes_nodes: req.recipes_nodes.unwrap_or(saved.recipes_nodes),
         recipes_dir: req.recipes_dir.unwrap_or(saved.recipes_dir),
         recipes_repo_url: req.recipes_repo_url.unwrap_or(saved.recipes_repo_url),
@@ -2221,6 +2236,20 @@ pub async fn verify_fleet_parity(
         }
         None => settings.recipes_repo_url.clone(),
     };
+    if !settings.update_recipes
+        && (req
+            .recipes_repo_url
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty())
+            || req
+                .recipes_branch
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty()))
+    {
+        return Err(MaintError::BadRequest(
+            "recipes_repo_url/recipes_branch overrides require update_recipes = true".into(),
+        ));
+    }
     let recipes_branch = match req
         .recipes_branch
         .as_deref()

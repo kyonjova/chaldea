@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 
 use axum::Router;
 use axum::body::{Body, Bytes};
-use axum::extract::rejection::BytesRejection;
+use axum::extract::rejection::{BytesRejection, PathRejection};
 use axum::extract::{DefaultBodyLimit, Path as AxumPath, Request, State};
 use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, header};
 use axum::middleware::{self, Next};
@@ -380,16 +380,39 @@ async fn health(State(app): State<Arc<App>>) -> Response {
         .into_response()
 }
 
+/// Pick the most informative `ModelMetadata` across replicas deterministically so rolling updates
+/// or replica group-name ordering never flip advertised capabilities (M3).
+fn select_canonical_meta<'a>(list: &[&'a RouteTarget]) -> Option<&'a ModelMetadata> {
+    list.iter()
+        .filter_map(|t| t.model_meta.as_ref())
+        .max_by_key(|m| {
+            let has_explicit_mod = usize::from(
+                m.modality.is_some()
+                    || !m.input_modalities.is_empty()
+                    || !m.output_modalities.is_empty(),
+            );
+            (
+                has_explicit_mod,
+                usize::from(m.produces_image()),
+                m.supported_endpoints().len(),
+                m.resolutions.len(),
+                usize::from(m.image_editing),
+                usize::from(m.steps.is_some()),
+                usize::from(m.max_model_len.is_some()),
+            )
+        })
+}
+
 fn build_model_object(id: &str, list: &[&RouteTarget]) -> Value {
     let mut obj = json!({
         "id": id,
         "object": "model",
         "owned_by": "chaldea",
     });
-    if let Some(max_len) = list.iter().find_map(|t| t.max_model_len) {
+    if let Some(max_len) = list.iter().filter_map(|t| t.max_model_len).max() {
         obj["max_model_len"] = json!(max_len);
     }
-    if let Some(meta) = list.iter().find_map(|t| t.model_meta.as_ref()) {
+    if let Some(meta) = select_canonical_meta(list) {
         let has_modality = meta.modality.is_some()
             || !meta.input_modalities.is_empty()
             || !meta.output_modalities.is_empty();
@@ -444,7 +467,7 @@ fn build_model_object(id: &str, list: &[&RouteTarget]) -> Value {
 }
 
 fn build_model_info_object(id: &str, list: &[&RouteTarget]) -> Value {
-    let meta = list.iter().find_map(|t| t.model_meta.as_ref());
+    let meta = select_canonical_meta(list);
     let mode = meta.map_or("chat", ModelMetadata::litellm_mode);
     let supported_endpoints: Vec<&'static str> = match meta {
         Some(m) => m.supported_endpoints(),
@@ -460,7 +483,9 @@ fn build_model_info_object(id: &str, list: &[&RouteTarget]) -> Value {
     info.insert("mode".into(), json!(mode));
     info.insert("supported_endpoints".into(), json!(supported_endpoints));
     info.insert("supports_vision".into(), json!(supports_vision));
-    if let Some(max_len) = list.iter().find_map(|t| t.max_model_len) {
+    if meta.is_none_or(ModelMetadata::produces_text)
+        && let Some(max_len) = list.iter().filter_map(|t| t.max_model_len).max()
+    {
         info.insert("max_input_tokens".into(), json!(max_len));
     }
     if let Some(m) = meta
@@ -521,8 +546,19 @@ async fn list_models(State(app): State<Arc<App>>) -> Response {
 
 async fn retrieve_model(
     State(app): State<Arc<App>>,
-    AxumPath(model_id): AxumPath<String>,
+    path_res: Result<AxumPath<String>, PathRejection>,
 ) -> Response {
+    let AxumPath(model_id) = match path_res {
+        Ok(p) => p,
+        Err(rej) => {
+            return openai_error(
+                StatusCode::BAD_REQUEST,
+                "invalid_request_error",
+                "invalid_path",
+                rej.body_text(),
+            );
+        }
+    };
     let targets = collect_targets(&app);
     let mut matches: Vec<&RouteTarget> = targets.iter().filter(|t| t.model == model_id).collect();
     if matches.is_empty() {
@@ -697,14 +733,109 @@ fn find_bytes(haystack: &[u8], needle: &[u8], start: usize) -> Option<usize> {
         .map(|off| start + off)
 }
 
-fn is_valid_boundary_suffix(body: &[u8], after_delim: usize) -> bool {
+enum BoundaryKind {
+    Part { headers_start: usize },
+    Closing,
+}
+
+fn is_header_token_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric()
+        || matches!(
+            b,
+            b'!' | b'#'
+                | b'$'
+                | b'%'
+                | b'&'
+                | b'\''
+                | b'*'
+                | b'+'
+                | b'-'
+                | b'.'
+                | b'^'
+                | b'_'
+                | b'`'
+                | b'|'
+                | b'~'
+        )
+}
+
+fn locate_part_headers(body: &[u8], pos: usize) -> Option<(usize, usize)> {
+    const MAX_PART_HEADER_BYTES: usize = 16 * 1024;
+    if body[pos..].starts_with(b"\r\n") {
+        return Some((pos, pos + 2));
+    }
+    if body[pos..].starts_with(b"\n") {
+        return Some((pos, pos + 1));
+    }
+    let search_end = (pos + MAX_PART_HEADER_BYTES).min(body.len());
+    let slice = &body[..search_end];
+    let crlf = find_bytes(slice, b"\r\n\r\n", pos).map(|p| (p, p + 4));
+    let lf = find_bytes(slice, b"\n\n", pos).map(|p| (p, p + 2));
+    let (headers_end, body_start) = match (crlf, lf) {
+        (Some(a), Some(b)) => {
+            if a.0 <= b.0 {
+                a
+            } else {
+                b
+            }
+        }
+        (Some(a), None) => a,
+        (None, Some(b)) => b,
+        (None, None) => return None,
+    };
+    // Validate that every header line inside this candidate block is plausible MIME header syntax,
+    // preventing random binary image bytes following a `--boundary` lookalike from spoofing a part.
+    let header_block = &body[pos..headers_end];
+    let mut saw_header = false;
+    for raw_line in header_block.split(|&b| b == b'\n') {
+        let line = raw_line.strip_suffix(b"\r").unwrap_or(raw_line);
+        if line.is_empty() {
+            return None;
+        }
+        if matches!(line[0], b' ' | b'\t') {
+            if !saw_header {
+                return None;
+            }
+            continue;
+        }
+        let colon = line.iter().position(|&b| b == b':')?;
+        if colon == 0 || !line[..colon].iter().all(|&b| is_header_token_byte(b)) {
+            return None;
+        }
+        if line[colon + 1..].contains(&0) {
+            return None;
+        }
+        saw_header = true;
+    }
+    saw_header.then_some((headers_end, body_start))
+}
+
+fn classify_boundary_after(body: &[u8], after_delim: usize) -> Option<BoundaryKind> {
     let rest = &body[after_delim..];
-    rest.is_empty()
-        || rest.starts_with(b"--")
-        || rest.starts_with(b"\r\n")
-        || rest.starts_with(b"\n")
-        || rest.starts_with(b" ")
-        || rest.starts_with(b"\t")
+    if let Some(after_close) = rest.strip_prefix(b"--") {
+        let mut i = 0;
+        while i < after_close.len() && matches!(after_close[i], b' ' | b'\t') {
+            i += 1;
+        }
+        let tail = &after_close[i..];
+        if tail.is_empty() || tail.starts_with(b"\r\n") || tail.starts_with(b"\n") {
+            return Some(BoundaryKind::Closing);
+        }
+        return None;
+    }
+    let mut pos = after_delim;
+    while pos < body.len() && matches!(body[pos], b' ' | b'\t') {
+        pos += 1;
+    }
+    if body[pos..].starts_with(b"\r\n") {
+        pos += 2;
+    } else if body[pos..].starts_with(b"\n") {
+        pos += 1;
+    } else {
+        return None;
+    }
+    locate_part_headers(body, pos)?;
+    Some(BoundaryKind::Part { headers_start: pos })
 }
 
 fn parse_disposition_field_name(headers_bytes: &[u8]) -> Option<String> {
@@ -717,7 +848,7 @@ fn parse_disposition_field_name(headers_bytes: &[u8]) -> Option<String> {
             continue;
         }
         let mut field_name: Option<String> = None;
-        let mut has_filename = false;
+        let mut has_nonempty_filename = false;
         for param in v.split(';').skip(1) {
             let Some((pk, pv)) = param.split_once('=') else {
                 continue;
@@ -729,114 +860,133 @@ fn parse_disposition_field_name(headers_bytes: &[u8]) -> Option<String> {
             }
             if pk.eq_ignore_ascii_case("name") {
                 field_name = Some(pv.to_owned());
-            } else if pk.eq_ignore_ascii_case("filename") || pk.eq_ignore_ascii_case("filename*") {
-                has_filename = true;
+            } else if (pk.eq_ignore_ascii_case("filename") || pk.eq_ignore_ascii_case("filename*"))
+                && !pv.trim().is_empty()
+            {
+                has_nonempty_filename = true;
             }
         }
-        if !has_filename {
+        if !has_nonempty_filename {
             return field_name;
         }
     }
     None
 }
 
-/// Byte-safe zero-copy scanner for the `"model"` form field in a `multipart/form-data` body.
+struct MultipartScan {
+    model: Option<String>,
+    model_ranges: Vec<std::ops::Range<usize>>,
+    first_boundary_offset: Option<usize>,
+}
+
+/// Byte-safe zero-copy scanner for `"model"` form fields in a `multipart/form-data` body.
 ///
-/// Scans raw bytes without UTF-8 validating binary image parts (`image`, `image[]`, `mask`) and
-/// returns `(trimmed_model_value, raw_value_byte_range)` so group-alias rewrites can splice only
-/// the `"model"` part while preserving every uploaded image byte bit-for-bit.
-fn find_multipart_model_field(
-    body: &[u8],
-    boundary: &str,
-) -> Option<(String, std::ops::Range<usize>)> {
+/// Scans raw bytes without UTF-8 validating binary image parts (`image`, `image[]`, `mask`),
+/// ignores `--<boundary>` lookalikes embedded inside image payloads (H2), treats `filename=""`
+/// as absent (M4), errors explicitly on non-UTF-8 or conflicting duplicate `"model"` fields
+/// (M4/L2), and returns all `"model"` value byte ranges plus the first boundary offset so both
+/// alias rewrites and omitted-model injections preserve every uploaded image byte bit-for-bit.
+fn scan_multipart_model_fields(body: &[u8], boundary: &str) -> Result<MultipartScan, &'static str> {
     let delim = format!("--{boundary}");
     let delim_bytes = delim.as_bytes();
 
-    // Locate the first boundary delimiter at start of body or immediately after a line break.
-    let mut pos =
-        if body.starts_with(delim_bytes) && is_valid_boundary_suffix(body, delim_bytes.len()) {
-            delim_bytes.len()
-        } else {
-            let mut scan = 0usize;
-            loop {
-                let idx = find_bytes(body, delim_bytes, scan)?;
-                let after = idx + delim_bytes.len();
-                if idx > 0 && body[idx - 1] == b'\n' && is_valid_boundary_suffix(body, after) {
-                    break after;
-                }
-                scan = idx + 1;
+    // Locate the first valid boundary delimiter at start of body or after a line break.
+    let first_match = if body.starts_with(delim_bytes) {
+        classify_boundary_after(body, delim_bytes.len()).map(|kind| (0usize, kind))
+    } else {
+        None
+    }
+    .or_else(|| {
+        let mut scan = 0usize;
+        while let Some(idx) = find_bytes(body, delim_bytes, scan) {
+            let after = idx + delim_bytes.len();
+            if idx > 0
+                && body[idx - 1] == b'\n'
+                && let Some(kind) = classify_boundary_after(body, after)
+            {
+                return Some((idx, kind));
             }
-        };
+            scan = idx + 1;
+        }
+        None
+    });
+
+    let Some((first_boundary_offset, mut current_kind)) = first_match else {
+        return Ok(MultipartScan {
+            model: None,
+            model_ranges: Vec::new(),
+            first_boundary_offset: None,
+        });
+    };
+
+    let mut resolved_model: Option<String> = None;
+    let mut model_ranges: Vec<std::ops::Range<usize>> = Vec::new();
 
     loop {
-        if body[pos..].starts_with(b"--") {
-            return None;
-        }
-        while pos < body.len() && matches!(body[pos], b' ' | b'\t') {
-            pos += 1;
-        }
-        if body[pos..].starts_with(b"\r\n") {
-            pos += 2;
-        } else if body[pos..].starts_with(b"\n") {
-            pos += 1;
-        } else {
-            return None;
-        }
-
-        let headers_start = pos;
-        let (headers_end, body_start) = if body[pos..].starts_with(b"\r\n") {
-            (pos, pos + 2)
-        } else if body[pos..].starts_with(b"\n") {
-            (pos, pos + 1)
-        } else {
-            let crlf = find_bytes(body, b"\r\n\r\n", pos).map(|p| (p, p + 4));
-            let lf = find_bytes(body, b"\n\n", pos).map(|p| (p, p + 2));
-            match (crlf, lf) {
-                (Some(a), Some(b)) => {
-                    if a.0 <= b.0 {
-                        a
-                    } else {
-                        b
-                    }
-                }
-                (Some(a), None) => a,
-                (None, Some(b)) => b,
-                (None, None) => return None,
-            }
+        let headers_start = match current_kind {
+            BoundaryKind::Closing => break,
+            BoundaryKind::Part { headers_start } => headers_start,
+        };
+        let Some((headers_end, body_start)) = locate_part_headers(body, headers_start) else {
+            break;
         };
 
-        // Find the next valid boundary delimiter framing the end of this part.
+        // Find the next valid boundary delimiter framing the end of this part,
+        // skipping any `--<boundary>` lookalikes inside binary image payloads.
         let mut scan = body_start;
-        let (body_end, next_pos) = loop {
-            let idx = find_bytes(body, delim_bytes, scan)?;
+        let next_boundary = loop {
+            let Some(idx) = find_bytes(body, delim_bytes, scan) else {
+                break None;
+            };
             let after = idx + delim_bytes.len();
             let preceded_by_crlf = idx >= body_start + 2 && &body[idx - 2..idx] == b"\r\n";
             let preceded_by_lf = idx > body_start && body[idx - 1] == b'\n';
-            if (preceded_by_crlf || preceded_by_lf) && is_valid_boundary_suffix(body, after) {
+            if (preceded_by_crlf || preceded_by_lf)
+                && let Some(next_kind) = classify_boundary_after(body, after)
+            {
                 let end = if preceded_by_crlf { idx - 2 } else { idx - 1 };
-                break (end, after);
+                break Some((end, next_kind));
             }
             scan = idx + 1;
         };
 
+        let Some((body_end, next_kind)) = next_boundary else {
+            break;
+        };
+
         let headers_bytes = &body[headers_start..headers_end];
         if parse_disposition_field_name(headers_bytes).as_deref() == Some("model") {
-            let raw_val = std::str::from_utf8(&body[body_start..body_end]).ok()?;
+            let raw_val = std::str::from_utf8(&body[body_start..body_end])
+                .map_err(|_| "Multipart 'model' field must be valid UTF-8")?;
             let trimmed = raw_val.trim();
             if !trimmed.is_empty() {
-                return Some((trimmed.to_owned(), body_start..body_end));
+                if let Some(prev) = &resolved_model {
+                    if prev != trimmed {
+                        return Err("Multipart body contains conflicting 'model' fields");
+                    }
+                } else {
+                    resolved_model = Some(trimmed.to_owned());
+                }
+                model_ranges.push(body_start..body_end);
             }
-            return None;
         }
 
-        pos = next_pos;
+        current_kind = next_kind;
     }
+
+    Ok(MultipartScan {
+        model: resolved_model,
+        model_ranges,
+        first_boundary_offset: Some(first_boundary_offset),
+    })
 }
 
 enum ParsedRequestBody {
     Json(Value),
     Multipart {
-        model_range: Option<std::ops::Range<usize>>,
+        boundary: String,
+        model_ranges: Vec<std::ops::Range<usize>>,
+        first_boundary_offset: Option<usize>,
     },
 }
 
@@ -877,10 +1027,27 @@ async fn proxy_v1_post(
                     "multipart/form-data Content-Type must include a valid boundary parameter",
                 );
             };
-            let found = find_multipart_model_field(&body, &boundary);
-            let model = found.as_ref().map(|(m, _)| m.clone());
-            let range = found.map(|(_, r)| r);
-            (ParsedRequestBody::Multipart { model_range: range }, model)
+            let scan = match scan_multipart_model_fields(&body, &boundary) {
+                Ok(s) => s,
+                Err(msg) => {
+                    app.openai.errors_total.fetch_add(1, Ordering::Relaxed);
+                    return openai_error(
+                        StatusCode::BAD_REQUEST,
+                        "invalid_request_error",
+                        "invalid_multipart",
+                        msg,
+                    );
+                }
+            };
+            let model = scan.model;
+            (
+                ParsedRequestBody::Multipart {
+                    boundary,
+                    model_ranges: scan.model_ranges,
+                    first_boundary_offset: scan.first_boundary_offset,
+                },
+                model,
+            )
         } else {
             let parsed: Value = match serde_json::from_slice(&body) {
                 Ok(v) => v,
@@ -1033,25 +1200,45 @@ async fn proxy_v1_post(
     };
     let _ = stream.set_nodelay(true);
 
-    // If routed via group-name fallback (e.g. "dsv4f" -> "Deepseek-V4.1-Flash-1017"),
-    // rewrite `"model"` in the forwarded JSON or multipart body so strict OpenAI upstreams accept it.
-    let forward_body: Bytes = if model_was_explicit && requested_model != target.model {
+    // Rewrite `"model"` when routed via group-name alias OR when omitted on `/v1/images/*`
+    // and auto-routed to the sole active image model (H1), so strict OpenAI/Helios upstreams
+    // always receive the exact served model ID.
+    let needs_model_write = !model_was_explicit || requested_model != target.model;
+    let forward_body: Bytes = if needs_model_write {
         match parsed_body {
             ParsedRequestBody::Json(mut parsed) => {
                 parsed["model"] = json!(target.model);
                 Bytes::from(parsed.to_string())
             }
             ParsedRequestBody::Multipart {
-                model_range: Some(range),
+                boundary,
+                model_ranges,
+                first_boundary_offset,
             } => {
-                let mut rebuilt =
-                    Vec::with_capacity(body.len() - (range.end - range.start) + target.model.len());
-                rebuilt.extend_from_slice(&body[..range.start]);
-                rebuilt.extend_from_slice(target.model.as_bytes());
-                rebuilt.extend_from_slice(&body[range.end..]);
-                Bytes::from(rebuilt)
+                if !model_ranges.is_empty() {
+                    let mut rebuilt = Vec::with_capacity(body.len() + target.model.len());
+                    let mut cursor = 0usize;
+                    for range in model_ranges {
+                        rebuilt.extend_from_slice(&body[cursor..range.start]);
+                        rebuilt.extend_from_slice(target.model.as_bytes());
+                        cursor = range.end;
+                    }
+                    rebuilt.extend_from_slice(&body[cursor..]);
+                    Bytes::from(rebuilt)
+                } else if let Some(offset) = first_boundary_offset {
+                    let injected = format!(
+                        "--{boundary}\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\n{}\r\n",
+                        target.model
+                    );
+                    let mut rebuilt = Vec::with_capacity(body.len() + injected.len());
+                    rebuilt.extend_from_slice(&body[..offset]);
+                    rebuilt.extend_from_slice(injected.as_bytes());
+                    rebuilt.extend_from_slice(&body[offset..]);
+                    Bytes::from(rebuilt)
+                } else {
+                    body
+                }
             }
-            ParsedRequestBody::Multipart { model_range: None } => body,
         }
     } else {
         body
@@ -1436,9 +1623,11 @@ pub fn router(app: Arc<App>) -> Router {
     let max_body = app.config.openai.max_body_bytes.max(64 * 1024);
     let protected = Router::new()
         .route("/v1/models", get(list_models))
+        .route("/v1/models/", get(list_models))
         .route("/v1/models/{*id}", get(retrieve_model))
         .route("/v1/model/info", get(list_model_info))
         .route("/models", get(list_models))
+        .route("/models/", get(list_models))
         .route("/models/{*id}", get(retrieve_model))
         .route("/model/info", get(list_model_info))
         .route("/v1/chat/completions", post(proxy_v1_post))
@@ -2364,6 +2553,8 @@ mod tests {
         assert_eq!(flux_info["model_info"]["mode"], "image_generation");
         assert_eq!(flux_info["model_info"]["supports_vision"], true);
         assert_eq!(flux_info["model_info"]["default_size"], "1024x1024");
+        // L5: pure-diffusion cores omit max_input_tokens instead of reporting diffusion prompt length.
+        assert!(flux_info["model_info"].get("max_input_tokens").is_none());
         assert_eq!(
             flux_info["model_info"]["supported_endpoints"],
             json!(["/v1/images/generations", "/v1/images/edits"])
@@ -2373,6 +2564,34 @@ mod tests {
             .find(|e| e["model_name"] == "Qwen-Omni-2.5")
             .unwrap();
         assert_eq!(omni_info["model_info"]["mode"], "chat");
+        assert_eq!(omni_info["model_info"]["max_input_tokens"], 65_536);
+
+        // L1: trailing slash on /v1/models/ works and malformed percent-encoding returns OpenAI JSON 400.
+        let resp = r
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/v1/models/")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let resp = r
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/v1/models/%FF")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        let bad_path: Value =
+            serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        assert_eq!(bad_path["error"]["code"], "invalid_path");
         assert!(
             omni_info["model_info"]["supported_endpoints"]
                 .as_array()
@@ -2477,7 +2696,8 @@ mod tests {
             "multipart group alias must be rewritten to served model ID"
         );
 
-        // 6. When strictly one image-producing model is active, omitted model auto-routes cleanly.
+        // 6. H1: when strictly one image-producing model is active, omitted model auto-routes AND
+        //    injects the resolved served model ID into both JSON and multipart bodies.
         let mut stopped_omni = make_sample_group("omni-chat", "omni-chat-1", "Qwen-Omni-2.5", 0, 0);
         stopped_omni.running = false;
         let single_sample = Sample {
@@ -2508,6 +2728,7 @@ mod tests {
         };
         app.store.ingest(&single_sample);
         let resp = r
+            .clone()
             .oneshot(
                 Request::builder()
                     .method(Method::POST)
@@ -2519,7 +2740,136 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(resp.status(), StatusCode::OK);
-        assert_eq!(seen_gen_model.lock().unwrap().as_deref(), Some("(omitted)"));
+        assert_eq!(
+            seen_gen_model.lock().unwrap().as_deref(),
+            Some("black-forest-labs/FLUX.2-klein")
+        );
+
+        // Multipart omitted-model auto-route injects a valid model part while preserving image bytes.
+        let mut mp_no_model = Vec::new();
+        mp_no_model.extend_from_slice(format!("--{boundary}\r\n").as_bytes());
+        mp_no_model.extend_from_slice(
+            b"Content-Disposition: form-data; name=\"image\"; filename=\"in.png\"\r\n\r\n",
+        );
+        mp_no_model.extend_from_slice(&fake_png);
+        mp_no_model.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+        let resp = r
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/v1/images/edits")
+                    .header(
+                        header::CONTENT_TYPE,
+                        format!("multipart/form-data; boundary={boundary}"),
+                    )
+                    .body(Body::from(mp_no_model))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let forwarded_injected = seen_multipart.lock().unwrap().clone();
+        let injected_scan = scan_multipart_model_fields(&forwarded_injected, boundary).unwrap();
+        assert_eq!(
+            injected_scan.model.as_deref(),
+            Some("black-forest-labs/FLUX.2-klein")
+        );
+        assert!(
+            forwarded_injected
+                .windows(fake_png.len())
+                .any(|w| w == fake_png.as_slice())
+        );
+
+        // 7. H2 + M4 + L2: adversarial multipart lookalikes, filename="", duplicates, and non-UTF-8.
+        let b = "XYZ";
+        let mut adversarial = Vec::new();
+        adversarial.extend_from_slice(
+            b"--XYZ\r\nContent-Disposition: form-data; name=\"image\"; filename=\"a.png\"\r\n\r\n",
+        );
+        adversarial.extend_from_slice(b"\x89PNG\r\n--XYZ is part of the pixels\r\n--XYZ--\x00\r\n--XYZ\tpixels\r\n--XYZ\r\n\x89not-a-header\x00");
+        adversarial.extend_from_slice(b"\r\n--XYZ\r\nContent-Disposition: form-data; name=\"model\"; filename=\"\"\r\n\r\nflux-img");
+        adversarial.extend_from_slice(b"\r\n--XYZ\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\nflux-img\r\n--XYZ--\r\n");
+        let scan = scan_multipart_model_fields(&adversarial, b).unwrap();
+        assert_eq!(scan.model.as_deref(), Some("flux-img"));
+        assert_eq!(
+            scan.model_ranges.len(),
+            2,
+            "both identical model fields must be tracked for rewrite"
+        );
+
+        let resp = r
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/v1/images/edits")
+                    .header(header::CONTENT_TYPE, "multipart/form-data; boundary=XYZ")
+                    .body(Body::from(adversarial))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let forwarded_adv = seen_multipart.lock().unwrap().clone();
+        let rescan = scan_multipart_model_fields(&forwarded_adv, b).unwrap();
+        assert_eq!(
+            rescan.model.as_deref(),
+            Some("black-forest-labs/FLUX.2-klein")
+        );
+        assert_eq!(rescan.model_ranges.len(), 2);
+
+        // Conflicting duplicate model parts -> 400 invalid_multipart.
+        let conflict = b"--XYZ\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\nflux-img\r\n--XYZ\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\nother-model\r\n--XYZ--\r\n";
+        assert!(scan_multipart_model_fields(conflict, b).is_err());
+
+        // Non-UTF-8 model field -> 400 invalid_multipart (L2).
+        let bad_utf8 = b"--XYZ\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\n\xFF\xFE\r\n--XYZ--\r\n";
+        let resp = r
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/v1/images/edits")
+                    .header(header::CONTENT_TYPE, "multipart/form-data; boundary=XYZ")
+                    .body(Body::from(bad_utf8.as_slice()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        let bad_mp: Value =
+            serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        assert_eq!(bad_mp["error"]["code"], "invalid_multipart");
+
+        // 8. M3: canonical metadata selection prefers richer replica regardless of replica order.
+        let bare = RouteTarget {
+            model: "FLUX.2-klein".into(),
+            group: "a-replica".into(),
+            url: "http://127.0.0.1:7777".into(),
+            max_model_len: None,
+            model_meta: None,
+            load: 0,
+            source: "flare",
+        };
+        let rich = RouteTarget {
+            model: "FLUX.2-klein".into(),
+            group: "z-replica".into(),
+            url: "http://127.0.0.1:7778".into(),
+            max_model_len: Some(512),
+            model_meta: Some(ModelMetadata {
+                id: "FLUX.2-klein".into(),
+                modality: Some("text->image".into()),
+                output_modalities: vec!["image".into()],
+                resolutions: vec!["1024x1024".into()],
+                ..ModelMetadata::default()
+            }),
+            load: 0,
+            source: "flare",
+        };
+        let info_ab = build_model_info_object("FLUX.2-klein", &[&bare, &rich]);
+        let info_ba = build_model_info_object("FLUX.2-klein", &[&rich, &bare]);
+        assert_eq!(info_ab["model_info"]["mode"], "image_generation");
+        assert_eq!(info_ab, info_ba);
 
         srv.abort();
         let _ = std::fs::remove_dir_all(&dir);

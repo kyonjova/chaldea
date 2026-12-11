@@ -153,8 +153,9 @@
 	let hasFlareOneRunOverride = $derived(
 		flareRepoUrlOverride.trim().length > 0 ||
 			flareBranchOverride.trim().length > 0 ||
-			flareRecipesRepoUrlOverride.trim().length > 0 ||
-			flareRecipesBranchOverride.trim().length > 0
+			(flareUpdateDraft.update_recipes &&
+				(flareRecipesRepoUrlOverride.trim().length > 0 ||
+					flareRecipesBranchOverride.trim().length > 0))
 	);
 	let effectiveFlareCoreRepo = $derived(
 		flareRepoUrlOverride.trim() || flareUpdateDraft.core_repo_url.trim()
@@ -163,21 +164,29 @@
 		flareBranchOverride.trim() || flareUpdateDraft.core_branch.trim()
 	);
 	let effectiveFlareRecipesRepo = $derived(
-		flareRecipesRepoUrlOverride.trim() || flareUpdateDraft.recipes_repo_url.trim()
+		(flareUpdateDraft.update_recipes ? flareRecipesRepoUrlOverride.trim() : '') ||
+			flareUpdateDraft.recipes_repo_url.trim()
 	);
 	let effectiveFlareRecipesBranch = $derived(
-		flareRecipesBranchOverride.trim() || flareUpdateDraft.recipes_branch.trim()
+		(flareUpdateDraft.update_recipes ? flareRecipesBranchOverride.trim() : '') ||
+			flareUpdateDraft.recipes_branch.trim()
 	);
-	let flareRemoteMatchesTarget = $derived(
+	let flareCoreTargetMatches = $derived(
 		Boolean(
 			flareParity?.remote &&
 				flareParity.remote.core_repo_url === effectiveFlareCoreRepo &&
-				flareParity.remote.core_branch === effectiveFlareCoreBranch &&
-				(!flareParity.remote.recipes_checked ||
-					((flareParity.remote.recipes_repo_url ?? '') === effectiveFlareRecipesRepo &&
-						(flareParity.remote.recipes_branch ?? '') === effectiveFlareRecipesBranch))
+				flareParity.remote.core_branch === effectiveFlareCoreBranch
 		)
 	);
+	let flareRecipesTargetMatches = $derived(
+		Boolean(
+			!flareParity?.remote?.recipes_checked ||
+				!flareUpdateDraft.update_recipes ||
+				((flareParity.remote.recipes_repo_url ?? '') === effectiveFlareRecipesRepo &&
+					(flareParity.remote.recipes_branch ?? '') === effectiveFlareRecipesBranch)
+		)
+	);
+	let flareRemoteMatchesTarget = $derived(flareCoreTargetMatches && flareRecipesTargetMatches);
 
 	function shasMatch(a?: string | null, b?: string | null): boolean {
 		const x = a?.trim() ?? '';
@@ -696,10 +705,10 @@
 			if (flareBranchOverride.trim()) {
 				payload.core_branch = flareBranchOverride.trim();
 			}
-			if (flareRecipesRepoUrlOverride.trim()) {
+			if (flareUpdateDraft.update_recipes && flareRecipesRepoUrlOverride.trim()) {
 				payload.recipes_repo_url = flareRecipesRepoUrlOverride.trim();
 			}
-			if (flareRecipesBranchOverride.trim()) {
+			if (flareUpdateDraft.update_recipes && flareRecipesBranchOverride.trim()) {
 				payload.recipes_branch = flareRecipesBranchOverride.trim();
 			}
 			const res = await fetch('/api/flare-update/verify', {
@@ -743,10 +752,10 @@
 			if (flareBranchOverride.trim()) {
 				payload.core_branch = flareBranchOverride.trim();
 			}
-			if (flareRecipesRepoUrlOverride.trim()) {
+			if (flareUpdateDraft.update_recipes && flareRecipesRepoUrlOverride.trim()) {
 				payload.recipes_repo_url = flareRecipesRepoUrlOverride.trim();
 			}
-			if (flareRecipesBranchOverride.trim()) {
+			if (flareUpdateDraft.update_recipes && flareRecipesBranchOverride.trim()) {
 				payload.recipes_branch = flareRecipesBranchOverride.trim();
 			}
 			const res = await fetch('/api/flare-update/start', {
@@ -1413,23 +1422,35 @@
 					{/if}
 				</div>
 				<div class="flex flex-wrap items-center gap-2.5">
-					<label class="flex items-center gap-1.5">
+					<label
+						class="flex items-center gap-1.5"
+						title={flareUpdateDraft.update_recipes
+							? 'Override hyperflare-recipes repository for this run only'
+							: 'Enable "Update hyperflare-recipes" in Fork & Branch Settings to override recipes'}
+					>
 						<span>One-run recipes:</span>
 						<input
 							type="text"
 							placeholder={flareUpdateDraft.recipes_repo_url}
 							bind:value={flareRecipesRepoUrlOverride}
-							class="w-72 rounded-lg border px-2 py-1 font-mono text-xs"
+							disabled={!flareUpdateDraft.update_recipes}
+							class="w-72 rounded-lg border px-2 py-1 font-mono text-xs disabled:opacity-45"
 							style="background: var(--c-bg); border-color: var(--c-border); color: var(--c-text)"
 						/>
 					</label>
-					<label class="flex items-center gap-1.5">
+					<label
+						class="flex items-center gap-1.5"
+						title={flareUpdateDraft.update_recipes
+							? 'Override hyperflare-recipes branch for this run only'
+							: 'Enable "Update hyperflare-recipes" in Fork & Branch Settings to override recipes'}
+					>
 						<span>Branch:</span>
 						<input
 							type="text"
 							placeholder={flareUpdateDraft.recipes_branch}
 							bind:value={flareRecipesBranchOverride}
-							class="w-28 rounded-lg border px-2 py-1 font-mono text-xs"
+							disabled={!flareUpdateDraft.update_recipes}
+							class="w-28 rounded-lg border px-2 py-1 font-mono text-xs disabled:opacity-45"
 							style="background: var(--c-bg); border-color: var(--c-border); color: var(--c-text)"
 						/>
 					</label>
@@ -1659,7 +1680,15 @@
 						style="background: var(--c-bg); border-color: color-mix(in srgb, var(--c-amber) 45%, transparent); color: var(--c-subtext)"
 					>
 						<span>
-							Target changed to <strong style="color: var(--c-text)">{effectiveFlareCoreRepo.replace(/^https:\/\/github\.com\//, '')}@{effectiveFlareCoreBranch}</strong> — click <strong>Verify Parity</strong> to compare against the new remote.
+							Target changed to
+							{#if !flareCoreTargetMatches}
+								core <strong style="color: var(--c-text)">{effectiveFlareCoreRepo.replace(/^https:\/\/github\.com\//, '')}@{effectiveFlareCoreBranch}</strong>
+							{/if}
+							{#if !flareCoreTargetMatches && !flareRecipesTargetMatches} and {/if}
+							{#if !flareRecipesTargetMatches}
+								recipes <strong style="color: var(--c-text)">{effectiveFlareRecipesRepo.replace(/^https:\/\/github\.com\//, '')}@{effectiveFlareRecipesBranch}</strong>
+							{/if}
+							— click <strong>Check Parity</strong> to compare against the new remote.
 						</span>
 					</div>
 				{/if}

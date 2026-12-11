@@ -1744,7 +1744,7 @@ fn render_active_flare_card(
 
     // 3b. Diffusion / Omni capability & graph launch row (`#952`)
     if let Some(d) = detail
-        && (d.model.produces_image() || d.diffusion.is_some())
+        && (is_pure_diffusion || is_omni)
     {
         let tag = if is_pure_diffusion { "DIFF" } else { "OMNI" };
         let tag_col = if is_pure_diffusion { t.violet } else { t.aqua };

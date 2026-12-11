@@ -12,7 +12,18 @@
 	let group = $derived(cluster.activeGroupMetrics);
 	let latest = $derived(group?.latest ?? null);
 	let detail = $derived(group?.detail ?? null);
-	let outputModalities = $derived(detail?.model?.output_modalities ?? []);
+	let outputModalities = $derived.by(() => {
+		const raw = detail?.model?.output_modalities ?? [];
+		if (raw.length > 0) return raw.map((m) => m.trim().toLowerCase()).filter(Boolean);
+		const arrow = detail?.model?.modality ?? '';
+		const arrowIdx = arrow.indexOf('->');
+		if (arrowIdx < 0) return [];
+		return arrow
+			.slice(arrowIdx + 2)
+			.split('+')
+			.map((m) => m.trim().toLowerCase())
+			.filter(Boolean);
+	});
 	let producesImage = $derived(outputModalities.includes('image'));
 	let producesText = $derived(
 		outputModalities.length === 0 || outputModalities.includes('text')
@@ -250,7 +261,7 @@
 
 			<div class="rounded-xl p-3" style="background: var(--c-bg)">
 				<div class="text-[11px] font-medium uppercase" style="color: var(--c-muted)">
-					{isPureDiffusion ? 'Denoise Step' : 'Latency / MTP'}
+					{isPureDiffusion ? 'Step Latency' : 'Latency / MTP'}
 				</div>
 				<div class="tabular mt-1 flex items-baseline gap-1.5 font-mono text-xl font-bold" style="color: var(--c-violet)">
 					{detail?.step_ms != null ? `${detail.step_ms.toFixed(1)}` : '—'}
@@ -291,7 +302,7 @@
 				<div class="mt-2.5 flex flex-wrap items-center gap-2 font-mono text-[11px]">
 					{#if detail?.model?.resolutions && detail.model.resolutions.length > 0}
 						<span style="color: var(--c-muted)">Resolutions:</span>
-						{#each detail.model.resolutions as res (res)}
+						{#each detail.model.resolutions as res, i (i)}
 							<span
 								class="rounded-md border px-2 py-0.5"
 								style="

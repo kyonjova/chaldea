@@ -215,7 +215,11 @@ case "$phase" in
         if [ -f "uv.lock" ]; then
           BUILD_NVEP=0 FLASHINFER_BUILD_NO_PIP=1 uv sync --locked --extra test
         else
+          echo "[flare-update] note: recipes repo has no committed uv.lock; syncing unlocked and cleaning generated lockfile"
           BUILD_NVEP=0 FLASHINFER_BUILD_NO_PIP=1 uv sync --extra test
+          if ! git ls-files --error-unmatch uv.lock >/dev/null 2>&1; then
+            rm -f uv.lock
+          fi
         fi
         if [ -d "$CORE_ABS/heliopause" ]; then
           uv pip install --python .venv/bin/python --no-deps "$CORE_ABS/heliopause"

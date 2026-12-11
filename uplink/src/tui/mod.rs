@@ -1863,11 +1863,15 @@ mod tests {
             )
         };
 
-        // 1. Pure-diffusion core: shows [DIFFUSION], IMG pill, DIFF row, and suppresses TOK/S & KV.
+        // 1. Pure-diffusion core: shows [DIFFUSION], IMG pill, DIFF row, and suppresses TOK/S & KV
+        //    even when non-zero KV and decode counters are present (M6: isolates !is_pure_diffusion).
         let mut st = demo_state();
         let grp = st.groups.values_mut().next().unwrap();
         grp.model = Some("FLUX.2-klein".into());
-        grp.latest.as_mut().unwrap().kv_total_tokens = 0;
+        grp.latest.as_mut().unwrap().kv_total_tokens = 1_000_000;
+        grp.latest.as_mut().unwrap().kv_free_tokens = 800_000;
+        grp.latest.as_mut().unwrap().kv_cached_tokens = 100_000;
+        grp.latest.as_mut().unwrap().generation_tps = 123.4;
         grp.detail = Some(FlareDetail {
             url: "http://192.0.2.10:7777".into(),
             model: ModelMetadata {
