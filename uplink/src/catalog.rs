@@ -1732,17 +1732,11 @@ impl CatalogState {
                         error = %err,
                         "could not parse persisted download-job.json"
                     );
-                    if let Ok(val) = serde_json::from_str::<Value>(&raw) {
-                        if let Some(n) = val.get("next_id").and_then(Value::as_u64) {
-                            inner.next_id = inner.next_id.max(n);
-                        }
-                        if let Some(id) = val
-                            .get("current")
-                            .and_then(|c| c.get("id"))
-                            .and_then(Value::as_u64)
-                        {
-                            inner.next_id = inner.next_id.max(id);
-                        }
+                    if let Some(n) = crate::config::salvage_json_u64_field(&raw, "next_id") {
+                        inner.next_id = inner.next_id.max(n);
+                    }
+                    if let Some(id) = crate::config::salvage_json_u64_field(&raw, "id") {
+                        inner.next_id = inner.next_id.max(id);
                     }
                 }
             }

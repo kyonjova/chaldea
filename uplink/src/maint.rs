@@ -19,7 +19,7 @@ use tokio::process::Command;
 use tokio::sync::{broadcast, watch};
 
 use crate::api::App;
-use crate::config::write_atomic_json_0600;
+use crate::config::{salvage_json_u64_field, write_atomic_json_0600};
 use crate::ssh::{candidate_targets, load_orbit_addresses};
 use crate::sys::hostname_short;
 
@@ -105,6 +105,9 @@ impl MaintNodeStatus {
         }
     }
 
+    /// Node-level counterpart to [`MaintState::is_active`]: true for every transient per-node
+    /// phase (`Upgrading`, `Rebooting`, `Verifying`, `ShuttingDown`) that must be reconciled on an
+    /// unexpected restart or shutdown.
     fn is_in_progress(self) -> bool {
         matches!(
             self,
@@ -305,6 +308,14 @@ impl Maintenance {
                                 {
                                     ns.status = MaintNodeStatus::Verifying;
                                 }
+                                if ns.status == MaintNodeStatus::Verifying
+                                    && ns.pre_boot_id.is_none()
+                                {
+                                    ns.error = Some(
+                                        "no pre-reboot boot_id baseline; waiting for fresh uptime"
+                                            .to_owned(),
+                                    );
+                                }
                             }
                             inner.pending_verify = Some(job.id);
                             changed = true;
@@ -361,10 +372,8 @@ impl Maintenance {
                         error = %err,
                         "could not parse persisted maintenance.json"
                     );
-                    if let Ok(val) = serde_json::from_str::<Value>(&text)
-                        && let Some(id) = val.get("id").and_then(Value::as_u64)
-                    {
-                        inner.next_id = id;
+                    if let Some(id) = salvage_json_u64_field(&text, "id") {
+                        inner.next_id = inner.next_id.max(id);
                     }
                 }
             }
@@ -936,22 +945,29 @@ async fn dispatch_power(
 
     let local_short = hostname_short();
     let (cancel_tx, cancel_rx) = watch::channel(None);
-    let (job, peers, controller, audit_event, preempted) = {
+    let (job, peers, controller, audit_event, preempted, cancelled_verify) = {
         let mut inner = app.maint.inner.lock().unwrap();
         // Deliberate safety trade-off (R3 M-1): even `ups_emergency` never kills an active
         // `apt`/`fwupdmgr` OS or firmware upgrade mid-write, because interrupting a firmware
         // flash or package transaction can brick a Spark. During a UPS outage, GPU workloads
         // still unload immediately (minimizing battery draw) and `ups.rs` retries shutdown
         // every 15 s until the active maintenance job reaches `awaiting_reboot` or finishes.
-        if let Some(cur) = &inner.current
+        let mut cancelled_verify: Option<MaintenanceJob> = None;
+        if let Some(cur) = inner.current.as_mut()
             && cur.state.is_active()
         {
             // Post-reboot readiness verification only polls SSH/boot_id (no firmware or package
-            // writes in flight), so an emergency UPS shutdown can cancel it immediately.
+            // writes in flight), so an emergency UPS shutdown can cancel it synchronously and
+            // record its terminal Cancelled state before replacing `inner.current`.
             if ups_emergency && cur.state == MaintState::VerifyingReboot {
-                if let Some(tx) = &inner.cancel_tx {
+                cur.state = MaintState::Cancelled;
+                cur.finished_at = Some(now_millis());
+                cur.error = Some("preempted by ups-monitor emergency shutdown".to_owned());
+                cancelled_verify = Some(cur.clone());
+                if let Some(tx) = inner.cancel_tx.take() {
                     let _ = tx.send(Some("ups-monitor".to_owned()));
                 }
+                inner.lease = None;
             } else {
                 return Err(MaintError::Conflict(format!(
                     "maintenance job {} is already running ({})",
@@ -1056,7 +1072,7 @@ async fn dispatch_power(
                 PowerAction::Reboot => "maintenance_reboot_confirmed",
                 PowerAction::Shutdown => "maintenance_shutdown_confirmed",
             };
-            (snap, peers, controller, ev, preempted)
+            (snap, peers, controller, ev, preempted, cancelled_verify)
         } else {
             // Standalone fleet or per-node reboot/shutdown (decoupled from OS upgrade).
             let (peers, controller) = resolve_target_nodes(app, &req.nodes, &local_short)?;
@@ -1109,10 +1125,14 @@ async fn dispatch_power(
                 PowerAction::Reboot => "maintenance_reboot_requested",
                 PowerAction::Shutdown => "maintenance_shutdown_requested",
             };
-            (job, peers, controller, ev, preempted)
+            (job, peers, controller, ev, preempted, cancelled_verify)
         }
     };
 
+    if let Some(prev_verify) = cancelled_verify {
+        app.maint.emit_state(&prev_verify);
+        audit_maint(app, &prev_verify, "maintenance_cancelled").await;
+    }
     if let Some(prev) = preempted {
         app.record_audit(
             "ups",
@@ -1431,16 +1451,34 @@ async fn capture_pre_boot_ids(app: &Arc<App>, id: u64, peers: &[String], control
         }));
     }
     let mut captured = Vec::new();
+    let mut missing = Vec::new();
     for h in handles {
-        if let Ok((node, Some(probe))) = h.await {
-            captured.push((node, probe.boot_id));
+        if let Ok((node, probe)) = h.await {
+            if let Some(probe) = probe {
+                captured.push((node, probe.boot_id));
+            } else {
+                missing.push(node);
+            }
         }
     }
-    if !captured.is_empty() {
+    for node in &missing {
+        app.maint.push_line(
+            id,
+            node,
+            "[chaldea warning] could not capture pre-reboot boot_id baseline; will require bounded post-reboot uptime to verify"
+                .to_owned(),
+        );
+    }
+    if !captured.is_empty() || !missing.is_empty() {
         app.maint.update_job(id, |j| {
             for (node, boot_id) in captured {
                 if let Some(ns) = j.nodes.get_mut(&node) {
                     ns.pre_boot_id = Some(boot_id);
+                }
+            }
+            for node in &missing {
+                if let Some(ns) = j.nodes.get_mut(node) {
+                    ns.error = Some("no pre-reboot boot_id baseline captured".to_owned());
                 }
             }
         });
@@ -1496,7 +1534,11 @@ async fn run_reboot_verification(
     mut cancel_rx: watch::Receiver<Option<String>>,
 ) {
     let timeout_secs = app.config.maintenance.verify_reboot_timeout_seconds.max(1);
-    let poll_secs = app.config.maintenance.verify_reboot_poll_seconds.max(1);
+    let poll_secs = app
+        .config
+        .maintenance
+        .verify_reboot_poll_seconds
+        .clamp(1, timeout_secs.min(60));
     let started = Instant::now();
     let deadline = started + Duration::from_secs(timeout_secs);
     let poll_interval = Duration::from_secs(poll_secs);
@@ -1547,10 +1589,9 @@ async fn run_reboot_verification(
             if let Ok((node, pre_boot_id, Some(probe))) = h.await {
                 let is_fresh = match pre_boot_id.as_deref() {
                     Some(old) => !probe.boot_id.is_empty() && probe.boot_id != old,
-                    None => match probe.uptime_secs {
-                        Some(u) => u <= elapsed_secs + 120.0,
-                        None => elapsed_secs >= poll_secs as f64,
-                    },
+                    // Without a pre-reboot boot_id baseline, require positive bounded-uptime
+                    // evidence rather than claiming success on reachability alone.
+                    None => probe.uptime_secs.is_some_and(|u| u <= elapsed_secs + 120.0),
                 };
                 if is_fresh {
                     verified_nodes.push((node, probe));
@@ -1616,9 +1657,15 @@ async fn run_reboot_verification(
                             | MaintNodeStatus::Rebooting
                     ) {
                         ns.status = MaintNodeStatus::Failed;
-                        ns.error = Some(format!(
-                            "reboot verification timed out after {timeout_secs}s (node did not return with a fresh boot)"
-                        ));
+                        ns.error = Some(if ns.pre_boot_id.is_none() {
+                            format!(
+                                "reboot verification timed out after {timeout_secs}s (no pre-reboot boot_id baseline and no fresh uptime observed)"
+                            )
+                        } else {
+                            format!(
+                                "reboot verification timed out after {timeout_secs}s (node did not return with a fresh boot)"
+                            )
+                        });
                     }
                 }
             });
@@ -1780,6 +1827,12 @@ async fn run_power_pipeline(
                 for ns in j.nodes.values_mut() {
                     if ns.status == MaintNodeStatus::Rebooted {
                         ns.status = MaintNodeStatus::Verifying;
+                        if ns.pre_boot_id.is_none() {
+                            ns.error = Some(
+                                "no pre-reboot boot_id baseline; waiting for fresh uptime"
+                                    .to_owned(),
+                            );
+                        }
                     }
                 }
             }

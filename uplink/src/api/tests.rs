@@ -5593,8 +5593,8 @@ async fn post_reboot_verification_polls_boot_id_resumes_after_restart_and_times_
     cfg_timeout.maintenance.verify_reboot_poll_seconds = 1;
     let keys3 = Keys::open(&dir).unwrap();
     let app3 = Arc::new(App::new(
-        cfg_timeout,
-        flare,
+        cfg_timeout.clone(),
+        flare.clone(),
         Arc::new(Store::new()),
         keys3,
         None,
@@ -5622,6 +5622,112 @@ async fn post_reboot_verification_polls_boot_id_resumes_after_restart_and_times_
         "{timed_out}"
     );
     assert!(app3.fleet_lease.current().is_none());
+
+    // 4. H-1 / M-2 regression: missing `pre_boot_id` + probe emitting NO uptime MUST fail closed
+    //    (never false-positive `succeeded`) and surface the missing-baseline diagnostic.
+    let one_line_probe = dir.join("one-line-probe");
+    std::fs::write(&one_line_probe, "#!/bin/sh\necho 'some-boot-id-only'\n").unwrap();
+    std::fs::set_permissions(&one_line_probe, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let state_no_ev = dir.join("state-no-evidence");
+    std::fs::create_dir_all(&state_no_ev).unwrap();
+    let no_baseline_snap = serde_json::json!({
+        "id": 30,
+        "kind": "reboot",
+        "state": "verifying_reboot",
+        "requested_by": "admin",
+        "started_at": 7000,
+        "finished_at": null,
+        "any_needs_reboot": false,
+        "any_failed": false,
+        "error": null,
+        "order": [local_node],
+        "nodes": {
+            local_node.clone(): {
+                "name": local_node,
+                "role": "controller",
+                "order": 0,
+                "status": "verifying",
+                "exit_code": 0,
+                "needs_reboot": false,
+                "error": null,
+                "log": []
+            }
+        }
+    });
+    crate::config::write_atomic_json_0600(&state_no_ev.join("maintenance.json"), &no_baseline_snap)
+        .unwrap();
+    let mut cfg_no_ev = cfg_timeout.clone();
+    cfg_no_ev.maintenance.verify_boot_cmd = vec![one_line_probe.display().to_string()];
+    let keys4 = Keys::open(&dir).unwrap();
+    let app4 = Arc::new(App::new(
+        cfg_no_ev,
+        flare.clone(),
+        Arc::new(Store::new()),
+        keys4,
+        None,
+        state_no_ev,
+    ));
+    let pre_snap = app4.maint.snapshot().unwrap();
+    assert!(
+        pre_snap.nodes[&local_node]
+            .error
+            .as_deref()
+            .unwrap_or("")
+            .contains("no pre-reboot boot_id baseline"),
+        "missing baseline must be surfaced to operator: {pre_snap:?}"
+    );
+    crate::maint::resume_pending_verification(app4.clone());
+    let mut no_ev_final = None;
+    for _ in 0..60 {
+        let snap = app4.maint.snapshot().unwrap();
+        if !snap.state.is_active() {
+            no_ev_final = Some(snap);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let no_ev_final = no_ev_final.expect("no-evidence verification must finish");
+    assert_eq!(
+        no_ev_final.state,
+        crate::maint::MaintState::Failed,
+        "must NEVER claim succeeded without boot_id change or bounded uptime: {no_ev_final:?}"
+    );
+    assert!(
+        no_ev_final.nodes[&local_node]
+            .error
+            .as_deref()
+            .unwrap_or("")
+            .contains("no pre-reboot boot_id baseline"),
+        "{no_ev_final:?}"
+    );
+
+    // 5. M-1 regression: truncated corrupt maintenance.json (`{"id": 42, ...`) still salvages
+    //    monotonicity so the next issued maintenance job gets id 43.
+    let state_corrupt = dir.join("state-corrupt");
+    std::fs::create_dir_all(&state_corrupt).unwrap();
+    std::fs::write(
+        state_corrupt.join("maintenance.json"),
+        r#"{"id": 42, "kind": "upgrade", "br"#,
+    )
+    .unwrap();
+    let mut cfg_corrupt = cfg_timeout;
+    cfg_corrupt.maintenance.verify_reboot_timeout_seconds = 0;
+    let keys5 = Keys::open(&dir).unwrap();
+    let app5 = Arc::new(App::new(
+        cfg_corrupt,
+        flare,
+        Arc::new(Store::new()),
+        keys5,
+        None,
+        state_corrupt,
+    ));
+    let r5 = router(app5);
+    let (st, next_job) = post_json(&r5, "/api/maintenance/reboot", &secret, "{}").await;
+    assert_eq!(st, StatusCode::ACCEPTED, "{next_job}");
+    assert_eq!(
+        next_job["job"]["id"], 43,
+        "truncated maintenance.json with id 42 must issue id 43 next: {next_job}"
+    );
 
     let _ = std::fs::remove_dir_all(&dir);
 }

@@ -476,11 +476,14 @@ pub struct MaintenanceConfig {
     /// Maximum seconds to poll rebooted Sparks for a fresh boot ID (`0` disables post-reboot
     /// readiness verification) [default: `300`].
     pub verify_reboot_timeout_seconds: u64,
-    /// Seconds between post-reboot readiness poll attempts (clamped `>= 1`) [default: `5`].
+    /// Seconds between post-reboot readiness poll attempts (clamped to `1..=min(timeout, 60)`)
+    /// [default: `5`].
     pub verify_reboot_poll_seconds: u64,
     /// Optional custom boot-ID probe command (`[prog, arg..., <node>]` returning line 1 = boot ID,
-    /// optional line 2 = uptime seconds). Empty uses `/proc/sys/kernel/random/boot_id` locally and
-    /// over SSH on peers.
+    /// line 2 = uptime seconds in decimal). Line 2 uptime is used as fallback evidence when no
+    /// pre-reboot `boot_id` baseline was captured; without either a changed `boot_id` or bounded
+    /// uptime, verification will fail rather than false-positive. Empty uses
+    /// `/proc/sys/kernel/random/boot_id` + `/proc/uptime` locally and over SSH on peers.
     pub verify_boot_cmd: Vec<String>,
     /// Optional explicit list of nodes to update; empty auto-discovers all Orbit nodes.
     pub nodes: Vec<String>,
@@ -1090,7 +1093,43 @@ pub(crate) fn write_atomic_json_0600<T: Serialize>(path: &Path, value: &T) -> st
         let _ = fs::remove_file(&tmp);
         return Err(err);
     }
+    #[cfg(unix)]
+    if let Some(parent) = path.parent()
+        && let Ok(dir) = fs::File::open(parent)
+    {
+        let _ = dir.sync_all();
+    }
     Ok(())
+}
+
+/// Salvage an integer JSON field (e.g. `"id"` or `"next_id"`) from valid OR truncated/corrupt
+/// JSON text so job-ID monotonicity survives partial writes or schema drift.
+pub(crate) fn salvage_json_u64_field(text: &str, field: &str) -> Option<u64> {
+    if let Ok(val) = serde_json::from_str::<serde_json::Value>(text)
+        && let Some(n) = val.get(field).and_then(serde_json::Value::as_u64)
+    {
+        return Some(n);
+    }
+    let needle = format!("\"{field}\"");
+    let mut rest = text;
+    while let Some(idx) = rest.find(&needle) {
+        let after = &rest[idx + needle.len()..];
+        let trimmed = after.trim_start();
+        if let Some(after_colon) = trimmed.strip_prefix(':') {
+            let digits: String = after_colon
+                .trim_start()
+                .chars()
+                .take_while(|c| c.is_ascii_digit())
+                .collect();
+            if !digits.is_empty()
+                && let Ok(n) = digits.parse::<u64>()
+            {
+                return Some(n);
+            }
+        }
+        rest = after;
+    }
+    None
 }
 
 #[cfg(test)]

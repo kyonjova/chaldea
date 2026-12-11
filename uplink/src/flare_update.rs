@@ -658,17 +658,11 @@ impl FlareUpdateManager {
                 }
                 Err(err) => {
                     tracing::warn!(path = %job_path.display(), error = %err, "could not parse persisted flare-update-job.json");
-                    if let Ok(val) = serde_json::from_str::<Value>(&raw) {
-                        if let Some(n) = val.get("next_id").and_then(Value::as_u64) {
-                            next_id = next_id.max(n);
-                        }
-                        if let Some(id) = val
-                            .get("job")
-                            .and_then(|j| j.get("id"))
-                            .and_then(Value::as_u64)
-                        {
-                            next_id = next_id.max(id.saturating_add(1));
-                        }
+                    if let Some(n) = crate::config::salvage_json_u64_field(&raw, "next_id") {
+                        next_id = next_id.max(n);
+                    }
+                    if let Some(id) = crate::config::salvage_json_u64_field(&raw, "id") {
+                        next_id = next_id.max(id.saturating_add(1));
                     }
                 }
             }
