@@ -1774,4 +1774,58 @@ mod tests {
         );
         assert_eq!(st.decode_hist.get("glm").unwrap().len(), 221);
     }
+
+    #[test]
+    fn header_displays_ups_wall_power_and_node_cards_omit_pwr_bars() {
+        let theme = find_theme("obsidian").unwrap();
+        let render_plain = |state: &ClusterState| {
+            let ctx = RenderCtx {
+                theme,
+                caps: CapStyle::Round,
+                state,
+                logs: None,
+                modal: None,
+                toast: None,
+                paused: false,
+                now_s: 10.0,
+            };
+            strip_ansi(
+                &render_frame(&ctx, 140, 36)
+                    .replace("\x1b[H", "")
+                    .replace("\x1b[J", ""),
+            )
+        };
+
+        let mut st = demo_state();
+        let plain = render_plain(&st);
+        assert!(
+            plain.contains("420W UPS (42%)"),
+            "header should show live UPS wall draw: {plain}"
+        );
+        assert!(
+            !plain.contains("PWR "),
+            "node cards must omit misleading per-node PWR gauge bar: {plain}"
+        );
+        assert!(
+            plain.contains("disk "),
+            "node cards must still show disk free space: {plain}"
+        );
+
+        // On battery -> header appends OB + battery %.
+        st.ups.as_mut().unwrap().on_battery = Some(true);
+        st.ups.as_mut().unwrap().battery_charge = Some(85);
+        let plain_ob = render_plain(&st);
+        assert!(
+            plain_ob.contains("OB 85%"),
+            "on-battery UPS header should show OB charge: {plain_ob}"
+        );
+
+        // UPS disabled -> header omits UPS/wattage completely.
+        st.ups = None;
+        let plain_no_ups = render_plain(&st);
+        assert!(
+            !plain_no_ups.contains("UPS") && !plain_no_ups.contains("↯"),
+            "disabled UPS must omit header wattage: {plain_no_ups}"
+        );
+    }
 }

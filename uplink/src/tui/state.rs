@@ -5,6 +5,7 @@ use std::collections::{BTreeMap, HashMap, VecDeque};
 use serde::Deserialize;
 use serde_json::Value;
 
+use crate::metrics::UpsLiveSummary;
 use crate::nvml::{GpuProcess, short_gpu_name};
 use crate::prom::{FlareDetail, ModelMetadata, MtpDepthStat};
 use crate::services::ServiceStatus;
@@ -28,6 +29,8 @@ pub struct ClusterState {
     pub benchmark: Option<BenchmarkView>,
     pub comfy: Option<ComfyView>,
     pub services: Vec<ServiceStatus>,
+    /// Live UPS wall-power / battery summary when `[ups]` is enabled on Uplink.
+    pub ups: Option<UpsLiveSummary>,
     /// Keyed by `(node_name, gpu_index)`.
     pub gpu_util_hist: HashMap<(String, u32), VecDeque<f32>>,
     /// Keyed by group name.
@@ -72,10 +75,6 @@ pub struct GpuView {
     pub clock_mhz: Option<u32>,
     #[serde(default)]
     pub group: Option<String>,
-    #[serde(default)]
-    pub power_w: Option<f32>,
-    #[serde(default)]
-    pub power_limit_w: Option<f32>,
     #[serde(default)]
     pub sm_max_mhz: Option<u32>,
     #[serde(default)]
@@ -424,6 +423,12 @@ impl ClusterState {
         {
             self.services = svcs;
         }
+        if let Some(ups_val) = value.get("ups") {
+            let live_val = ups_val.get("live").unwrap_or(ups_val);
+            if let Ok(ups) = serde_json::from_value::<UpsLiveSummary>(live_val.clone()) {
+                self.ups = Some(ups);
+            }
+        }
 
         if let Some(nodes_obj) = value.get("nodes").and_then(Value::as_object) {
             let mut nodes = Vec::with_capacity(nodes_obj.len());
@@ -505,6 +510,12 @@ impl ClusterState {
             .and_then(|s| serde_json::from_value::<Vec<ServiceStatus>>(s.clone()).ok())
         {
             self.services = svcs;
+        }
+        if let Some(ups_val) = value.get("ups") {
+            let live_val = ups_val.get("live").unwrap_or(ups_val);
+            if let Ok(ups) = serde_json::from_value::<UpsLiveSummary>(live_val.clone()) {
+                self.ups = Some(ups);
+            }
         }
         if let Some(nodes) = value.get("nodes").and_then(Value::as_array) {
             for node in nodes {
@@ -675,8 +686,6 @@ pub fn demo_state() -> ClusterState {
                     temperature: Some(61),
                     clock_mhz: Some(2340),
                     group: Some("glm53f".into()),
-                    power_w: Some(92.0),
-                    power_limit_w: Some(140.0),
                     sm_max_mhz: Some(2415),
                     mem_clk_mhz: Some(4266),
                     mem_max_mhz: Some(4266),
@@ -756,6 +765,21 @@ pub fn demo_state() -> ClusterState {
         benchmark: None,
         comfy: None,
         services: Vec::new(),
+        ups: Some(UpsLiveSummary {
+            enabled: true,
+            connection_state: "ok".into(),
+            status_label: "On Mains (OL)".into(),
+            model: Some("CP1500PFCLCDa".into()),
+            on_line: Some(true),
+            on_battery: Some(false),
+            low_battery: Some(false),
+            load_pct: Some(42),
+            realpower_nominal_w: Some(1000),
+            estimated_load_w: Some(420.0),
+            battery_charge: Some(100),
+            battery_runtime_secs: Some(2820),
+            last_poll_at: Some(1_764_800_000_000),
+        }),
         gpu_util_hist: HashMap::new(),
         decode_hist: HashMap::new(),
         disk_free: HashMap::new(),

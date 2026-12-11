@@ -646,16 +646,7 @@ impl UpsManager {
                 .as_secs()
                 .saturating_sub(now.saturating_duration_since(t).as_secs())
         });
-        let status_label = match s.connection_state.as_str() {
-            "disabled" => "Disabled".to_owned(),
-            "stale" => "Reconnecting (Data Stale)".to_owned(),
-            "unreachable" => "Unreachable".to_owned(),
-            "starting" => "Connecting…".to_owned(),
-            _ => s
-                .last_reading
-                .as_ref()
-                .map_or_else(|| "Unknown".to_owned(), |r| r.status_label.clone()),
-        };
+        let status_label = Self::status_label_for(&s);
 
         json!({
             "enabled": self.config.enabled,
@@ -701,6 +692,42 @@ impl UpsManager {
                 "restore_settle_seconds": self.config.restore_settle().as_secs(),
             }
         })
+    }
+
+    fn status_label_for(s: &UpsRuntimeState) -> String {
+        match s.connection_state.as_str() {
+            "disabled" => "Disabled".to_owned(),
+            "stale" => "Reconnecting (Data Stale)".to_owned(),
+            "unreachable" => "Unreachable".to_owned(),
+            "starting" => "Connecting…".to_owned(),
+            _ => s
+                .last_reading
+                .as_ref()
+                .map_or_else(|| "Unknown".to_owned(), |r| r.status_label.clone()),
+        }
+    }
+
+    /// Compact live summary mirrored into `metrics::Store` for SSE ticks and Overview KPIs.
+    pub fn live_summary(&self) -> crate::metrics::UpsLiveSummary {
+        let s = self.state.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        crate::metrics::UpsLiveSummary {
+            enabled: self.config.enabled,
+            connection_state: s.connection_state.clone(),
+            status_label: Self::status_label_for(&s),
+            model: s.last_reading.as_ref().and_then(|r| r.model.clone()),
+            on_line: s.last_reading.as_ref().map(|r| r.on_line),
+            on_battery: s.last_reading.as_ref().map(|r| r.on_battery),
+            low_battery: s.last_reading.as_ref().map(|r| r.low_battery),
+            load_pct: s.last_reading.as_ref().and_then(|r| r.load_pct),
+            realpower_nominal_w: s.last_reading.as_ref().and_then(|r| r.realpower_nominal_w),
+            estimated_load_w: s
+                .last_reading
+                .as_ref()
+                .and_then(|r| r.estimated_load_w.map(f64::from)),
+            battery_charge: s.last_reading.as_ref().and_then(|r| r.battery_charge),
+            battery_runtime_secs: s.last_reading.as_ref().and_then(|r| r.battery_runtime_secs),
+            last_poll_at: s.last_poll_at,
+        }
     }
 
     pub fn apply_poll(&self, outcome: NutPollOutcome, now: Instant, now_ms: u64) -> Vec<UpsAction> {
@@ -809,7 +836,19 @@ pub async fn supervise(app: Arc<App>) {
             &app.config.ups.ups_name,
         )
         .await;
-        let actions = app.ups.apply_poll(outcome, Instant::now(), now_millis());
+        let poll_ms = now_millis();
+        let point = match &outcome {
+            NutPollOutcome::Ok(r) => Some(crate::metrics::UpsPoint {
+                at: poll_ms,
+                load_w: r.estimated_load_w.map(f64::from),
+                load_pct: r.load_pct,
+                battery_charge: r.battery_charge,
+                on_battery: r.on_battery,
+            }),
+            _ => None,
+        };
+        let actions = app.ups.apply_poll(outcome, Instant::now(), poll_ms);
+        app.store.record_ups_sample(app.ups.live_summary(), point);
         for action in actions {
             let _ = dispatch_ups_action(&app, action);
         }

@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::sync::broadcast;
@@ -214,6 +214,41 @@ pub struct GroupExit {
     pub at: u64,
 }
 
+/// One UPS wall-power & battery sample recorded by the NUT supervisor.
+#[derive(Clone, Debug, Serialize, PartialEq)]
+pub struct UpsPoint {
+    /// Controller clock when the NUT poll completed, Unix milliseconds.
+    pub at: u64,
+    /// Estimated AC wall load in watts (`ups.load % * ups.realpower.nominal`), if available.
+    pub load_w: Option<f64>,
+    /// UPS load percentage (`0..=100`), if reported.
+    pub load_pct: Option<u8>,
+    /// Battery charge percentage (`0..=100`), if reported.
+    pub battery_charge: Option<u8>,
+    /// True while UPS is discharging on battery (`OB`).
+    pub on_battery: bool,
+}
+
+/// Compact live UPS summary mirrored into `/api/metrics/stream` SSE ticks and `/api/metrics`
+/// so Aurora Overview and `chaldea top` display real fleet wall draw without extra polling.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct UpsLiveSummary {
+    pub enabled: bool,
+    pub connection_state: String,
+    pub status_label: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    pub on_line: Option<bool>,
+    pub on_battery: Option<bool>,
+    pub low_battery: Option<bool>,
+    pub load_pct: Option<u8>,
+    pub realpower_nominal_w: Option<u32>,
+    pub estimated_load_w: Option<f64>,
+    pub battery_charge: Option<u8>,
+    pub battery_runtime_secs: Option<u64>,
+    pub last_poll_at: Option<u64>,
+}
+
 #[derive(Default)]
 struct Inner {
     cluster: String,
@@ -238,6 +273,10 @@ struct Inner {
     /// Rank-zero HTTP URL hints recorded for ephemeral `launch_custom` groups so `prom.rs`,
     /// `bench.rs`, and `/ping` can reach them even when not saved in `orbit.toml`.
     url_hints: BTreeMap<String, String>,
+    /// Compact live UPS status mirrored from `UpsManager` when `[ups]` is enabled.
+    ups_live: Option<UpsLiveSummary>,
+    /// Bounded 1-hour ring buffer of UPS wall-power & battery samples (`HISTORY_POINTS = 3600`).
+    ups_points: VecDeque<UpsPoint>,
 }
 
 /// One launch as the latest sample shows it.
@@ -441,6 +480,24 @@ fn node_series(points: &[NodePoint]) -> Value {
         "memory_free": column!(memory_free),
         "utilization": column!(utilization),
         "temperature": column!(temperature),
+    })
+}
+
+fn ups_series(points: &[UpsPoint]) -> Value {
+    macro_rules! column {
+        ($field:ident) => {
+            points
+                .iter()
+                .map(|point| json!(point.$field))
+                .collect::<Vec<Value>>()
+        };
+    }
+    json!({
+        "at": column!(at),
+        "load_w": column!(load_w),
+        "load_pct": column!(load_pct),
+        "battery_charge": column!(battery_charge),
+        "on_battery": column!(on_battery),
     })
 }
 
@@ -726,6 +783,9 @@ impl Inner {
         if !self.services.is_empty() {
             obj["services"] = json!(self.services);
         }
+        if let Some(ups) = &self.ups_live {
+            obj["ups"] = json!(ups);
+        }
         obj
     }
 }
@@ -804,6 +864,16 @@ impl Store {
             .services = list;
     }
 
+    /// Record the latest live UPS summary and, when a healthy NUT poll returned a reading,
+    /// append one point to the 1-hour wall-power ring buffer.
+    pub fn record_ups_sample(&self, live: UpsLiveSummary, point: Option<UpsPoint>) {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.ups_live = Some(live);
+        if let Some(pt) = point {
+            push(&mut inner.ups_points, pt);
+        }
+    }
+
     /// The live view as JSON text, once per ingested sample.
     pub fn subscribe(&self) -> broadcast::Receiver<Arc<String>> {
         self.ticks.subscribe()
@@ -844,7 +914,7 @@ impl Store {
     /// the columnar JSON outside the critical section so `/api/metrics` refreshes never stall
     /// 1 Hz ingestion, control-plane busy checks, or OpenAI router lookups (CR-5).
     pub fn history(&self, window: u64, group: Option<&str>) -> Value {
-        let (cluster, at, group_snaps, node_snaps) = {
+        let (cluster, at, group_snaps, node_snaps, ups_live, ups_pts) = {
             let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             let since = inner.at.saturating_sub(window.saturating_mul(1000));
             let mut g_snaps = Vec::with_capacity(inner.groups.len());
@@ -870,7 +940,25 @@ impl Store {
                     .collect();
                 n_snaps.push((name.clone(), inner.node_live(name, history), pts));
             }
-            (inner.cluster.clone(), inner.at, g_snaps, n_snaps)
+            let ups_now = inner
+                .ups_points
+                .back()
+                .map_or(inner.at, |p| p.at.max(inner.at));
+            let ups_since = ups_now.saturating_sub(window.saturating_mul(1000));
+            let ups_pts: Vec<UpsPoint> = inner
+                .ups_points
+                .iter()
+                .filter(|p| p.at >= ups_since)
+                .cloned()
+                .collect();
+            (
+                inner.cluster.clone(),
+                inner.at,
+                g_snaps,
+                n_snaps,
+                inner.ups_live.clone(),
+                ups_pts,
+            )
         };
 
         let mut groups = serde_json::Map::with_capacity(group_snaps.len());
@@ -883,13 +971,20 @@ impl Store {
             value["series"] = node_series(&pts);
             nodes.insert(name, value);
         }
-        json!({
+        let mut obj = json!({
             "cluster": cluster,
             "at": at,
             "window_seconds": window,
             "groups": groups,
             "nodes": nodes,
-        })
+        });
+        if ups_live.is_some() || !ups_pts.is_empty() {
+            obj["ups"] = json!({
+                "live": ups_live,
+                "series": ups_series(&ups_pts),
+            });
+        }
+        obj
     }
 
     /// Whether the launch `id` of group `name` is running with rank zero serving.
@@ -1531,6 +1626,89 @@ pub(crate) mod tests {
                 "glm53f".to_owned(),
                 "glm53f-20261118T044715Z-6014".to_owned()
             )]
+        );
+    }
+
+    #[test]
+    fn ups_power_history_records_filters_window_and_exposes_live_summary() {
+        let store = Store::new();
+        // Disabled / no samples -> `ups` key omitted from live and history.
+        assert!(store.live().get("ups").is_none());
+        assert!(store.history(300, None).get("ups").is_none());
+
+        let live_summary = |at: u64, load_w: f64, load_pct: u8, on_battery: bool| UpsLiveSummary {
+            enabled: true,
+            connection_state: "ok".into(),
+            status_label: if on_battery {
+                "On Battery (OB)".into()
+            } else {
+                "On Mains (OL)".into()
+            },
+            model: Some("CP1500PFCLCDa".into()),
+            on_line: Some(!on_battery),
+            on_battery: Some(on_battery),
+            low_battery: Some(false),
+            load_pct: Some(load_pct),
+            realpower_nominal_w: Some(1000),
+            estimated_load_w: Some(load_w),
+            battery_charge: Some(100),
+            battery_runtime_secs: Some(3600),
+            last_poll_at: Some(at),
+        };
+
+        // Record points at t=100s, t=500s, t=600s, plus a stale poll (no point pushed).
+        store.record_ups_sample(
+            live_summary(100_000, 120.0, 12, false),
+            Some(UpsPoint {
+                at: 100_000,
+                load_w: Some(120.0),
+                load_pct: Some(12),
+                battery_charge: Some(100),
+                on_battery: false,
+            }),
+        );
+        store.record_ups_sample(
+            live_summary(500_000, 420.0, 42, false),
+            Some(UpsPoint {
+                at: 500_000,
+                load_w: Some(420.0),
+                load_pct: Some(42),
+                battery_charge: Some(100),
+                on_battery: false,
+            }),
+        );
+        store.record_ups_sample(
+            live_summary(600_000, 450.0, 45, true),
+            Some(UpsPoint {
+                at: 600_000,
+                load_w: Some(450.0),
+                load_pct: Some(45),
+                battery_charge: Some(98),
+                on_battery: true,
+            }),
+        );
+        // Stale blip updates live summary status without appending a bogus point.
+        let mut stale = live_summary(602_000, 450.0, 45, true);
+        stale.connection_state = "stale".into();
+        stale.status_label = "Reconnecting (Data Stale)".into();
+        store.record_ups_sample(stale, None);
+
+        let live = store.live();
+        assert_eq!(live["ups"]["connection_state"], "stale");
+        assert_eq!(live["ups"]["estimated_load_w"], 450.0);
+
+        // 300s window from t=600s includes only t=500s and t=600s (excludes t=100s).
+        let hist_5m = store.history(300, None);
+        assert_eq!(hist_5m["ups"]["series"]["at"], json!([500_000, 600_000]));
+        assert_eq!(hist_5m["ups"]["series"]["load_w"], json!([420.0, 450.0]));
+        assert_eq!(hist_5m["ups"]["series"]["load_pct"], json!([42, 45]));
+        assert_eq!(hist_5m["ups"]["series"]["on_battery"], json!([false, true]));
+
+        // 3600s window includes all three healthy samples.
+        let hist_1h = store.history(3600, None);
+        assert_eq!(
+            hist_1h["ups"]["series"]["at"],
+            json!([100_000, 500_000, 600_000])
         );
     }
 }

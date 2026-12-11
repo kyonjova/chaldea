@@ -1,5 +1,5 @@
 <script lang="ts">
-	import { Flame, RefreshCw, Trash2 } from '@lucide/svelte';
+	import { Flame, RefreshCw, Trash2, Zap } from '@lucide/svelte';
 	import { page } from '$app/state';
 	import FlareHeroCard from '$lib/components/FlareHeroCard.svelte';
 	import NodeCard from '$lib/components/NodeCard.svelte';
@@ -18,6 +18,7 @@
 	let theme = $derived(cluster.activeTheme);
 	let nodes = $derived(cluster.sortedNodes);
 	let services = $derived(cluster.sample?.services ?? []);
+	let ups = $derived(cluster.sample?.ups ?? null);
 
 	// Recompute uPlot arrays whenever historyVersion bumps
 	let activeGroupSeries = $derived.by(() => {
@@ -25,6 +26,26 @@
 		const name = cluster.activeGroupName;
 		if (!name || _v < 0) return null;
 		return cluster.groupSeries.get(name) ?? null;
+	});
+
+	let upsChartData = $derived.by(() => {
+		const _v = cluster.historyVersion;
+		if (_v < 0 || !cluster.upsSeries || cluster.upsSeries.at.length === 0) return null;
+		const s = cluster.upsSeries;
+		const hasWatts = s.load_w.some((v) => v != null);
+		return {
+			timestamps: s.at,
+			hasWatts,
+			values: hasWatts ? s.load_w : s.load_pct
+		};
+	});
+
+	let upsPillColor = $derived.by(() => {
+		if (!ups) return 'var(--c-muted)';
+		if (ups.on_battery || ups.low_battery) return 'var(--c-crimson)';
+		if (ups.connection_state !== 'ok') return 'var(--c-muted)';
+		if ((ups.load_pct ?? 0) >= 80) return 'var(--c-coral)';
+		return 'var(--c-amber)';
 	});
 
 	let nodeChartData = $derived.by(() => {
@@ -76,6 +97,37 @@
 		</div>
 
 		<div class="flex flex-wrap items-center gap-2">
+			{#if ups?.enabled}
+				<a
+					href="/system"
+					class="inline-flex min-h-9 items-center gap-1.5 rounded-xl border px-3 font-mono text-xs font-medium tabular transition hover:bg-white/5"
+					style="
+						border-color: {ups.on_battery ? 'var(--c-crimson)' : 'var(--c-border)'};
+						background: {ups.on_battery
+						? 'color-mix(in srgb, var(--c-crimson) 14%, transparent)'
+						: 'var(--c-surface)'};
+						color: {upsPillColor};
+					"
+					title={`Fleet Wall Power (UPS${ups.model ? ` · ${ups.model}` : ''}) — ${ups.status_label}${ups.battery_charge != null ? ` · Battery ${ups.battery_charge}%` : ''}`}
+				>
+					<Zap class="h-3.5 w-3.5 shrink-0" />
+					{#if ups.connection_state === 'ok' && (ups.estimated_load_w != null || ups.load_pct != null)}
+						<span>
+							{#if ups.estimated_load_w != null}
+								{Math.round(ups.estimated_load_w)} W{#if ups.load_pct != null} ({ups.load_pct}%){/if}
+							{:else}
+								{ups.load_pct}% UPS
+							{/if}
+						</span>
+						<span class="hidden sm:inline" style="color: var(--c-muted)">
+							· {ups.on_battery ? `OB ${ups.battery_charge ?? '?'}%` : 'OL'}
+						</span>
+					{:else}
+						<span>UPS: {ups.status_label}</span>
+					{/if}
+				</a>
+			{/if}
+
 			{#if page.data.mockMode}
 				<button
 					type="button"
@@ -217,5 +269,36 @@
 				yMax={nodeChartMetric === 'utilization' ? 100 : 95}
 			/>
 		</div>
+
+		{#if ups?.enabled && upsChartData}
+			<UPlotChart
+				title="Fleet Wall Power (UPS)"
+				subtitle={[
+					ups.model ?? 'UPS',
+					ups.estimated_load_w != null
+						? `${Math.round(ups.estimated_load_w)} W${ups.realpower_nominal_w ? ` / ${ups.realpower_nominal_w} W rated` : ''}`
+						: ups.load_pct != null
+							? `${ups.load_pct}% load`
+							: null,
+					ups.status_label,
+					ups.battery_charge != null ? `Batt ${ups.battery_charge}%` : null
+				]
+					.filter(Boolean)
+					.join(' · ')}
+				timestamps={upsChartData.timestamps}
+				seriesData={[upsChartData.values]}
+				specs={[
+					{
+						label: upsChartData.hasWatts ? 'Wall Power' : 'UPS Load',
+						color: ups.on_battery ? theme.crimson : theme.amber,
+						fill: `${ups.on_battery ? theme.crimson : theme.amber}22`,
+						unit: upsChartData.hasWatts ? ' W' : '%',
+						width: 2
+					}
+				]}
+				yMin={upsChartData.hasWatts ? undefined : 0}
+				yMax={upsChartData.hasWatts ? undefined : 100}
+			/>
+		{/if}
 	</div>
 </div>

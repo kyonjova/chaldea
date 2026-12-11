@@ -6908,3 +6908,108 @@ async fn catalog_local_dirs_and_inventory_report_exact_bytes_past_preview_cap() 
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn ups_supervise_populates_metrics_ups_live_and_history_series() {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    let dir = std::env::temp_dir().join(format!("chaldea-ups-metrics-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let state_dir = dir.join("state");
+    std::fs::create_dir_all(&state_dir).unwrap();
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let nut_port = listener.local_addr().unwrap().port();
+    let nut_srv = tokio::spawn(async move {
+        loop {
+            let Ok((stream, _)) = listener.accept().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                let (r, mut w) = stream.into_split();
+                let mut lines = BufReader::new(r).lines();
+                while let Ok(Some(line)) = lines.next_line().await {
+                    if line.starts_with("LIST VAR ") {
+                        let resp = concat!(
+                            "BEGIN LIST VAR cyberpower\n",
+                            "VAR cyberpower ups.status \"OL\"\n",
+                            "VAR cyberpower ups.model \"CP1500PFCLCDa\"\n",
+                            "VAR cyberpower battery.charge \"100\"\n",
+                            "VAR cyberpower battery.runtime \"2800\"\n",
+                            "VAR cyberpower ups.load \"42\"\n",
+                            "VAR cyberpower ups.realpower.nominal \"1000\"\n",
+                            "END LIST VAR cyberpower\n"
+                        );
+                        let _ = w.write_all(resp.as_bytes()).await;
+                    } else if line == "LOGOUT" {
+                        let _ = w.write_all(b"OK Goodbye\n").await;
+                        break;
+                    }
+                }
+            });
+        }
+    });
+
+    let mut cfg = Config::default();
+    cfg.ups.enabled = true;
+    cfg.ups.host = "127.0.0.1".into();
+    cfg.ups.port = nut_port;
+    cfg.ups.ups_name = "cyberpower".into();
+    cfg.ups.poll_interval_seconds = 1;
+
+    let mut keys = Keys::open(&state_dir).unwrap();
+    let read_key = keys
+        .create_with_options("read", KeyScope::Read, None)
+        .unwrap();
+    let flare = Flare::cli(
+        PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fake-flare")),
+        Some("sparks".into()),
+        Vec::new(),
+    );
+    let app = Arc::new(App::new(
+        cfg,
+        flare,
+        Arc::new(Store::new()),
+        keys,
+        None,
+        state_dir.clone(),
+    ));
+    let router = router(app.clone());
+
+    let sup = tokio::spawn(crate::ups::supervise(app.clone()));
+    let mut metrics_body = Value::Null;
+    for _ in 0..40 {
+        let (st, body) = get_json(&router, "/api/metrics?window=300", Some(&read_key)).await;
+        assert_eq!(st, StatusCode::OK);
+        if body
+            .pointer("/ups/series/at")
+            .and_then(Value::as_array)
+            .is_some_and(|a| !a.is_empty())
+        {
+            metrics_body = body;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    sup.abort();
+    nut_srv.abort();
+
+    assert_eq!(
+        metrics_body["ups"]["live"]["enabled"], true,
+        "{metrics_body}"
+    );
+    assert_eq!(metrics_body["ups"]["live"]["model"], "CP1500PFCLCDa");
+    assert_eq!(metrics_body["ups"]["live"]["load_pct"], 42);
+    assert_eq!(metrics_body["ups"]["live"]["estimated_load_w"], 420.0);
+    assert_eq!(metrics_body["ups"]["series"]["load_w"][0], 420.0);
+    assert_eq!(metrics_body["ups"]["series"]["load_pct"][0], 42);
+    assert_eq!(metrics_body["ups"]["series"]["on_battery"][0], false);
+
+    // Live SSE snapshot payload (`app.store.live()`) also exposes the compact `ups` summary.
+    let live = app.store.live();
+    assert_eq!(live["ups"]["estimated_load_w"], 420.0);
+    assert_eq!(live["ups"]["connection_state"], "ok");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

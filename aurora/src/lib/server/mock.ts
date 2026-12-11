@@ -128,6 +128,13 @@ class MockCluster {
 		{ at: number[]; memory_free: number[]; utilization: number[]; temperature: number[] }
 	>();
 	private historyGroup = new Map<string, GroupPoint[]>();
+	private historyUps: {
+		at: number[];
+		load_w: (number | null)[];
+		load_pct: (number | null)[];
+		battery_charge: (number | null)[];
+		on_battery: boolean[];
+	} = { at: [], load_w: [], load_pct: [], battery_charge: [], on_battery: [] };
 	private opSeq = 1;
 	private currentOp: Operation | null = null;
 	private opCancelRequested = false;
@@ -479,6 +486,30 @@ class MockCluster {
 			}
 		}
 
+		// Record realistic 4-Spark UPS wall draw (idle ~90 W -> active TP4 inference ~420 W on 1000 W UPS)
+		const anyActive = [...this.running.keys()].some(
+			(name) => (this.historyGroup.get(name)?.at(-1)?.active ?? 0) > 0
+		);
+		const anyLoaded = this.running.size > 0;
+		const loadPct = anyActive
+			? Math.min(85, Math.max(36, Math.round(42 + Math.sin(step / 9) * 3)))
+			: anyLoaded
+				? 15
+				: 9;
+		const loadW = loadPct * 10;
+		this.historyUps.at.push(at);
+		this.historyUps.load_w.push(loadW);
+		this.historyUps.load_pct.push(loadPct);
+		this.historyUps.battery_charge.push(100);
+		this.historyUps.on_battery.push(false);
+		if (this.historyUps.at.length > 3600) {
+			this.historyUps.at.shift();
+			this.historyUps.load_w.shift();
+			this.historyUps.load_pct.shift();
+			this.historyUps.battery_charge.shift();
+			this.historyUps.on_battery.shift();
+		}
+
 		return this.buildLiveSample(at);
 	}
 
@@ -652,6 +683,24 @@ class MockCluster {
 			};
 		}
 
+		const latestUpsW = this.historyUps.load_w.at(-1) ?? 420;
+		const latestUpsPct = this.historyUps.load_pct.at(-1) ?? 42;
+		const upsLive = {
+			enabled: true,
+			connection_state: 'ok',
+			status_label: 'On Mains (OL)',
+			model: 'CP1500PFCLCDa',
+			on_line: true,
+			on_battery: false,
+			low_battery: false,
+			load_pct: latestUpsPct,
+			realpower_nominal_w: 1000,
+			estimated_load_w: latestUpsW,
+			battery_charge: 100,
+			battery_runtime_secs: 2820,
+			last_poll_at: at
+		};
+
 		return {
 			cluster: 'sparks-demo',
 			at,
@@ -664,7 +713,8 @@ class MockCluster {
 				pending: 0,
 				url: this.services[0].url
 			},
-			services: this.services
+			services: this.services,
+			ups: upsLive
 		};
 	}
 
@@ -711,12 +761,27 @@ class MockCluster {
 			};
 		}
 
+		let upsStart = 0;
+		while (upsStart < this.historyUps.at.length && this.historyUps.at[upsStart] < since) {
+			upsStart++;
+		}
+
 		return {
 			cluster: live.cluster,
 			at: live.at,
 			window_seconds: windowSec,
 			groups,
-			nodes
+			nodes,
+			ups: {
+				live: live.ups,
+				series: {
+					at: this.historyUps.at.slice(upsStart),
+					load_w: this.historyUps.load_w.slice(upsStart),
+					load_pct: this.historyUps.load_pct.slice(upsStart),
+					battery_charge: this.historyUps.battery_charge.slice(upsStart),
+					on_battery: this.historyUps.on_battery.slice(upsStart)
+				}
+			}
 		};
 	}
 

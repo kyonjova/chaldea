@@ -11,7 +11,8 @@ import type {
 	NodeLive,
 	NodeSeries,
 	Operation,
-	SavedGroup
+	SavedGroup,
+	UpsSeries
 } from '$lib/types';
 
 const MAX_POINTS = 3600;
@@ -54,6 +55,7 @@ class ClusterStore {
 	// Non-reactive high-frequency time-series buffers (bumped via historyVersion for uPlot)
 	groupSeries = new Map<string, GroupSeries>();
 	nodeSeries = new Map<string, NodeSeries>();
+	upsSeries: UpsSeries | null = null;
 
 	// Theme state
 	themeName = $state<string>(DEFAULT_THEME);
@@ -257,7 +259,8 @@ class ClusterStore {
 				groups: data.groups ?? {},
 				nodes: data.nodes ?? {},
 				comfy: data.comfy,
-				services: data.services
+				services: data.services,
+				ups: data.ups?.live ?? null
 			};
 			this.groupSeries.clear();
 			for (const [name, g] of Object.entries(data.groups ?? {})) {
@@ -267,6 +270,7 @@ class ClusterStore {
 			for (const [name, n] of Object.entries(data.nodes ?? {})) {
 				if (n.series) this.nodeSeries.set(name, n.series);
 			}
+			this.upsSeries = data.ups?.series ?? null;
 			this.historyVersion++;
 		} catch {
 			// Ignore
@@ -340,6 +344,27 @@ class ClusterStore {
 				ser.memory_free.shift();
 				ser.utilization.shift();
 				ser.temperature.shift();
+			}
+		}
+
+		if (s.ups?.enabled && s.ups.connection_state === 'ok') {
+			const ts = s.ups.last_poll_at ?? s.at;
+			if (!this.upsSeries) {
+				this.upsSeries = { at: [], load_w: [], load_pct: [], battery_charge: [], on_battery: [] };
+			}
+			if (this.upsSeries.at.length === 0 || this.upsSeries.at[this.upsSeries.at.length - 1] < ts) {
+				this.upsSeries.at.push(ts);
+				this.upsSeries.load_w.push(s.ups.estimated_load_w ?? null);
+				this.upsSeries.load_pct.push(s.ups.load_pct ?? null);
+				this.upsSeries.battery_charge.push(s.ups.battery_charge ?? null);
+				this.upsSeries.on_battery.push(s.ups.on_battery === true);
+				if (this.upsSeries.at.length > MAX_POINTS) {
+					this.upsSeries.at.shift();
+					this.upsSeries.load_w.shift();
+					this.upsSeries.load_pct.shift();
+					this.upsSeries.battery_charge.shift();
+					this.upsSeries.on_battery.shift();
+				}
 			}
 		}
 

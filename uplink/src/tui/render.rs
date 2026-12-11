@@ -346,36 +346,53 @@ fn render_header(ctx: &RenderCtx<'_>, cols: usize) -> String {
             RESET
         ));
     }
-    let gpu_pwr: f32 = st
-        .nodes
-        .iter()
-        .flat_map(|n| &n.gpus)
-        .filter_map(|g| g.power_w)
-        .sum();
-    let host_pwr: f32 = st
-        .nodes
-        .iter()
-        .filter_map(|n| n.host.as_ref().and_then(|h| h.host_power_w))
-        .sum();
-    let tot_pwr = gpu_pwr + host_pwr;
-    if tot_pwr > 0.0 {
-        let base_p = if tot_pwr >= 900.0 { t.coral } else { t.amber };
-        let bolt_col = if alive {
-            lerp_rgb(
-                base_p,
-                t.specular,
-                0.35 + 0.35 * ((ctx.now_s * 4.8) as f32).sin(),
-            )
-        } else {
-            base_p
-        };
-        sys_parts.push(format!(
-            "{}{}↯ {}{}",
-            fg(bolt_col),
-            BOLD,
-            fmt_watts(tot_pwr),
-            RESET
-        ));
+    if let Some(ups) = st.ups.as_ref().filter(|u| u.enabled) {
+        let on_batt = ups.on_battery == Some(true);
+        let pct = ups.load_pct;
+        if ups.connection_state == "ok" && (ups.estimated_load_w.is_some() || pct.is_some()) {
+            let base_p = if on_batt || ups.low_battery == Some(true) {
+                t.crimson
+            } else if pct.is_some_and(|p| p >= 80) {
+                t.coral
+            } else {
+                t.amber
+            };
+            let bolt_col = if alive {
+                lerp_rgb(
+                    base_p,
+                    t.specular,
+                    0.35 + 0.35 * ((ctx.now_s * 4.8) as f32).sin(),
+                )
+            } else {
+                base_p
+            };
+            let label = match (ups.estimated_load_w, pct) {
+                (Some(w), Some(p)) => format!("{} UPS ({p}%)", fmt_watts(w as f32)),
+                (Some(w), None) => format!("{} UPS", fmt_watts(w as f32)),
+                (None, Some(p)) => format!("{p}% UPS"),
+                (None, None) => unreachable!(),
+            };
+            let batt_tag = if on_batt {
+                ups.battery_charge
+                    .map(|c| format!(" OB {c}%"))
+                    .unwrap_or_else(|| " OB".to_owned())
+            } else {
+                String::new()
+            };
+            sys_parts.push(format!(
+                "{}{}↯ {label}{batt_tag}{}",
+                fg(bolt_col),
+                BOLD,
+                RESET
+            ));
+        } else if matches!(ups.connection_state.as_str(), "stale" | "unreachable") {
+            sys_parts.push(format!(
+                "{}UPS {}{}",
+                fg(t.muted),
+                ups.connection_state,
+                RESET
+            ));
+        }
     }
     let sep = format!(" {}·{} ", fg(t.sep), RESET);
     let sys_pill = if sys_parts.is_empty() {
@@ -766,12 +783,8 @@ fn render_node_card(
             .temperature
             .map(|tc| format!(" {}{}{tc}°C{}", fg(temp_color(t, tc as f32)), BOLD, RESET))
             .unwrap_or_default();
-        let pwr_part = g
-            .power_w
-            .map(|p| format!(" {}{}W{}", fg(t.muted), p.round() as u32, RESET))
-            .unwrap_or_default();
         body.push(format!(
-            "{}{}GPU {} {} {}{}{:>3.0}%{}{temp_part}{pwr_part}",
+            "{}{}GPU {} {} {}{}{:>3.0}%{}{temp_part}",
             fg(t.subtext),
             BOLD,
             RESET,
@@ -924,14 +937,6 @@ fn render_node_card(
                 RESET
             ));
         }
-        if let Some(hp) = host.host_power_w {
-            cpu_meta.push(format!(
-                "{}SoC {}W{}",
-                fg(t.muted),
-                hp.round() as u32,
-                RESET
-            ));
-        }
         let meta_str = if cpu_meta.is_empty() {
             String::new()
         } else {
@@ -980,7 +985,7 @@ fn render_node_card(
         let vr_bar = render_gauge(t, mf, bar_w, shimmer);
         let vr_col = sample_gradient(&t.usage, mf);
         let (us, ts) = fmt_gib_pair(used, g.memory_total);
-        body.push(format!(
+        let mut row = format!(
             "{}{}{mem_lbl}{} {} {}{}{:>3.0}%{}  {}{}{}{}/{}{}{}",
             fg(t.subtext),
             BOLD,
@@ -997,43 +1002,11 @@ fn render_node_card(
             fg(t.muted),
             ts,
             RESET
-        ));
-    }
-
-    // 4. Power + Disk free (GPU temperature is shown on the GPU row above)
-    if let Some(pwr) = g.power_w {
-        let pwr_lim = g.power_limit_w.unwrap_or(0.0);
-        // GB10 NVML reports N/A for power_limit_w; scale the visual bar against an 85 W nominal
-        // GPU-domain ceiling while still displaying the exact watt reading with no invented cap.
-        let pwr_f = if pwr_lim > 0.0 {
-            (pwr / pwr_lim).clamp(0.0, 1.0)
-        } else if node.memory_kind == "unified" {
-            (pwr / 85.0).clamp(0.0, 1.0)
-        } else {
-            0.0
-        };
-        let pw_bar = render_gauge(t, pwr_f, bar_w, None);
-        let pw_col = sample_gradient(&t.usage, pwr_f);
-        let lim_str = if pwr_lim > 0.0 {
-            format!("/{}W", pwr_lim.round() as u32)
-        } else {
-            "W".to_owned()
-        };
-        let mut row = format!(
-            "{}{}PWR {} {} {}{}{:>4}{}{}{}{}",
-            fg(t.subtext),
-            BOLD,
-            RESET,
-            pw_bar,
-            fg(pw_col),
-            BOLD,
-            pwr.round() as u32,
-            RESET,
-            fg(t.muted),
-            lim_str,
-            RESET
         );
         let mut extras = Vec::new();
+        if let Some(disk) = node.disk_free {
+            extras.push(format!("disk {}", fmt_bytes_gib(disk)));
+        }
         if let Some(fan) = g.fan_pct {
             extras.push(format!("fan {fan}%"));
         }
@@ -1042,35 +1015,11 @@ fn render_node_card(
         if tx_mb >= 5.0 || rx_mb >= 5.0 {
             extras.push(format!("PCIe ↑{tx_mb:.0} ↓{rx_mb:.0}M"));
         }
-        if let Some(disk) = node.disk_free {
-            extras.push(format!("disk {}", fmt_bytes_gib(disk)));
-        }
         for bit in extras {
             let cand = format!("{row}  {}{bit}{}", fg(t.muted), RESET);
             if visible_len(&cand) <= inner_w {
                 row = cand;
             }
-        }
-        body.push(row);
-    } else {
-        let tc = g.temperature.unwrap_or(0) as f32;
-        let tf = ((tc - 25.0) / 65.0).clamp(0.0, 1.0);
-        let t_bar = render_gauge(t, tf, bar_w, None);
-        let mut row = format!(
-            "{}{}TEMP{} {} {}",
-            fg(t.subtext),
-            BOLD,
-            RESET,
-            t_bar,
-            temp_str.unwrap_or_else(|| format!("{}--{}", fg(t.muted), RESET))
-        );
-        if let Some(disk) = node.disk_free {
-            row.push_str(&format!(
-                "  {}disk {} free{}",
-                fg(t.muted),
-                fmt_bytes_gib(disk),
-                RESET
-            ));
         }
         body.push(row);
     }

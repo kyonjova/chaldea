@@ -24,12 +24,6 @@
 	let memUsed = $derived(Math.max(0, memTotal - memFree));
 	let memPct = $derived(memTotal > 0 ? Math.round((memUsed / memTotal) * 100) : 0);
 
-	let powerW = $derived(gpu?.power_w ?? null);
-	let powerScale = $derived(gpu?.power_limit_w ?? 85);
-	let powerPct = $derived(
-		powerW != null && powerScale > 0 ? Math.min(100, Math.round((powerW / powerScale) * 100)) : 0
-	);
-
 	let gpuTemp = $derived(gpu?.temperature ?? node.temperature ?? null);
 	let cpuTemp = $derived(node.host?.cpu_temp_c ?? null);
 	let rdmaLinks = $derived(node.host?.rdma_links ?? []);
@@ -166,31 +160,9 @@
 				</span>
 			</div>
 		</div>
-
-		<!-- PWR + Disk Row -->
-		<div class="grid grid-cols-[2.4rem_1fr_auto] items-center gap-2.5">
-			<span class="font-mono font-semibold" style="color: var(--c-subtext)">PWR</span>
-			<div class="cockpit-track h-2.5 overflow-hidden rounded-full">
-				<div
-					class="h-full rounded-full transition-[width] duration-300"
-					style="width: {powerPct}%; background: {rampUsage(theme, powerPct)}"
-				></div>
-			</div>
-			<div class="tabular flex items-center gap-2.5 font-mono text-[11.5px]">
-				<span style="color: var(--c-text)">
-					{powerW != null ? `${Math.round(powerW)}W` : '—'}
-				</span>
-				{#if node.disk_free != null}
-					<span class="inline-flex items-center gap-1" style="color: var(--c-muted)">
-						<HardDrive class="h-3 w-3" />
-						{fmtBytes(node.disk_free, 1)}
-					</span>
-				{/if}
-			</div>
-		</div>
 	</div>
 
-	<!-- Footer: Processes, Services & Throttle warnings -->
+	<!-- Footer: Processes, Services, Disk Free & Throttle warnings -->
 	<div
 		class="flex flex-wrap items-center justify-between gap-2 border-t pt-2 font-mono text-[11px]"
 		style="border-color: color-mix(in srgb, var(--c-border) 30%, transparent)"
@@ -222,13 +194,25 @@
 			{/each}
 		</div>
 
-		{#if activeThrottle.length > 0}
-			<span
-				class="rounded px-1.5 py-0.5 text-[10px] font-semibold uppercase"
-				style="background: color-mix(in srgb, var(--c-amber) 18%, transparent); color: var(--c-amber)"
-			>
-				!{activeThrottle[0]}
-			</span>
-		{/if}
+		<div class="flex items-center gap-2">
+			{#if node.disk_free != null}
+				<span
+					class="inline-flex items-center gap-1 tabular"
+					style="color: var(--c-muted)"
+					title="Free disk space"
+				>
+					<HardDrive class="h-3 w-3" />
+					{fmtBytes(node.disk_free, 1)}
+				</span>
+			{/if}
+			{#if activeThrottle.length > 0}
+				<span
+					class="rounded px-1.5 py-0.5 text-[10px] font-semibold uppercase"
+					style="background: color-mix(in srgb, var(--c-amber) 18%, transparent); color: var(--c-amber)"
+				>
+					!{activeThrottle[0]}
+				</span>
+			{/if}
+		</div>
 	</div>
 </section>
