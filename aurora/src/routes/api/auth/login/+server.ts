@@ -20,7 +20,13 @@ export const POST: RequestHandler = async (event) => {
 			reason: limit.reason ?? 'rate_limited'
 		});
 		if (limit.reason === 'missing_address_header') {
-			return json({ error: 'Reverse proxy address header is missing' }, { status: 400 });
+			return json(
+				{
+					error:
+						'Reverse proxy address header is missing or has fewer hops than configured XFF_DEPTH'
+				},
+				{ status: 400 }
+			);
 		}
 		return json(
 			{ error: `Too many login attempts. Retry in ${limit.retryAfterSeconds ?? 60}s.` },

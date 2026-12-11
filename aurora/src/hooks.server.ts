@@ -57,17 +57,24 @@ function applySecurityHeaders(response: Response, https: boolean): Response {
 	}
 }
 
-let warnedMissingAddressHeader = false;
+let warnedProxyConfig = false;
 function warnProxyMisconfigurationOnce(): void {
-	if (warnedMissingAddressHeader || isAuthDisabled()) return;
+	if (warnedProxyConfig || isAuthDisabled()) return;
+	warnedProxyConfig = true;
 	const origin = process.env.ORIGIN?.trim().toLowerCase() ?? '';
 	const protoHeader = process.env.PROTOCOL_HEADER?.trim() ?? '';
 	const addrHeader = process.env.ADDRESS_HEADER?.trim() ?? '';
+	const xffDepth = process.env.XFF_DEPTH?.trim() ?? '';
 	if ((origin.startsWith('https://') || protoHeader.length > 0) && addrHeader.length === 0) {
-		warnedMissingAddressHeader = true;
 		console.warn(
 			'[aurora] Reverse-proxy HTTPS detected (ORIGIN/PROTOCOL_HEADER set) without ADDRESS_HEADER. ' +
-				'Set ADDRESS_HEADER=x-forwarded-for (and XFF_DEPTH) so login rate-limiting isolates real client IPs.'
+				'Set ADDRESS_HEADER=x-forwarded-for (and explicit XFF_DEPTH matching your proxy hop count) ' +
+				'and isolate Aurora port 3000 behind your proxy so login rate-limiting tracks real client IPs.'
+		);
+	} else if (addrHeader.length > 0 && xffDepth.length === 0) {
+		console.warn(
+			`[aurora] ADDRESS_HEADER=${addrHeader} is set without explicit XFF_DEPTH (defaulting to 1). ` +
+				'Set XFF_DEPTH to the exact number of trusted reverse proxies in front of Aurora and ensure port 3000 is not directly reachable.'
 		);
 	}
 }

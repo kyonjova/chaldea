@@ -10,7 +10,9 @@ use crate::prom::{FlareDetail, ModelMetadata, MtpDepthStat};
 use crate::services::ServiceStatus;
 use crate::sys::HostSample;
 
-pub const WAVE_HISTORY: usize = 80;
+/// Sparkline ring-buffer capacity (columns). Sized at 512 so ultrawide terminals (200-500 cols)
+/// fill both per-node `HIST` and full-width `TOK/S` sparklines edge-to-edge without stopping early.
+pub const WAVE_HISTORY: usize = 512;
 
 #[derive(Clone, Debug, Default)]
 pub struct ClusterState {
@@ -333,6 +335,77 @@ impl ClusterState {
             })
             .collect()
     }
+    /// Hydrate sparkline history buffers from a `/api/metrics?window=N` response (`series`),
+    /// then apply the latest snapshot so `HIST` and `TOK/S` fill edge-to-edge immediately on open.
+    pub fn apply_history(&mut self, value: &Value) {
+        if let Some(nodes_obj) = value.get("nodes").and_then(Value::as_object) {
+            for (name, v) in nodes_obj {
+                let Some(utils) = v
+                    .get("series")
+                    .and_then(|s| s.get("utilization"))
+                    .and_then(Value::as_array)
+                else {
+                    continue;
+                };
+                let gpus: Vec<u32> = v
+                    .get("gpus")
+                    .and_then(Value::as_array)
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|g| g.get("index").and_then(Value::as_u64))
+                            .map(|i| i as u32)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let indices = if gpus.is_empty() { vec![0u32] } else { gpus };
+                let skip = utils.len().saturating_sub(WAVE_HISTORY);
+                for idx in indices {
+                    let hist = self
+                        .gpu_util_hist
+                        .entry((name.clone(), idx))
+                        .or_insert_with(|| VecDeque::with_capacity(WAVE_HISTORY));
+                    if hist.is_empty() {
+                        for pt in &utils[skip..] {
+                            if let Some(u) = pt.as_f64() {
+                                if hist.len() >= WAVE_HISTORY {
+                                    hist.pop_front();
+                                }
+                                hist.push_back(u as f32);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(groups_obj) = value.get("groups").and_then(Value::as_object) {
+            for (name, v) in groups_obj {
+                let Some(tps_arr) = v
+                    .get("series")
+                    .and_then(|s| s.get("generation_tps"))
+                    .and_then(Value::as_array)
+                else {
+                    continue;
+                };
+                let skip = tps_arr.len().saturating_sub(WAVE_HISTORY);
+                let hist = self
+                    .decode_hist
+                    .entry(name.clone())
+                    .or_insert_with(|| VecDeque::with_capacity(WAVE_HISTORY));
+                if hist.is_empty() {
+                    for pt in &tps_arr[skip..] {
+                        if let Some(tps) = pt.as_f64() {
+                            if hist.len() >= WAVE_HISTORY {
+                                hist.pop_front();
+                            }
+                            hist.push_back(tps);
+                        }
+                    }
+                }
+            }
+        }
+        self.apply_live(value);
+    }
+
     /// Merge a live sample payload (from `/api/metrics/stream` or `/api/metrics`).
     pub fn apply_live(&mut self, value: &Value) {
         if let Some(cluster) = value.get("cluster").and_then(Value::as_str)

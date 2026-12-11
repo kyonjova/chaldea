@@ -172,8 +172,8 @@ pub fn run(config_dir: &Path, opts: TopOptions) -> Result<(), Failure> {
     if opts.once || !is_tty() {
         let mut st = ClusterState::default();
         let fetch_err: Option<String> = rt.block_on(async {
-            match client.get_json("/api/metrics?window=60").await {
-                Ok(metrics) => st.apply_live(&metrics),
+            match client.get_json("/api/metrics?window=600").await {
+                Ok(metrics) => st.apply_history(&metrics),
                 Err(err) => return Some(format!("cannot reach {url}/api/metrics: {err}")),
             }
             if let Ok(cluster) = client.get_json("/api/cluster").await {
@@ -212,11 +212,14 @@ pub fn run(config_dir: &Path, opts: TopOptions) -> Result<(), Failure> {
     let (action_tx, mut action_rx) = mpsc::channel::<ActionReq>(16);
     let (action_res_tx, mut action_res_rx) = mpsc::channel::<ActionResult>(16);
 
-    // Background SSE metrics stream with auto-reconnect.
+    // Background SSE metrics stream with auto-reconnect (backfilling initial sparkline history).
     {
         let c = client.clone();
         let tx = ev_tx.clone();
         rt.spawn(async move {
+            if let Ok(hist) = c.get_json("/api/metrics?window=600").await {
+                let _ = tx.send(ClientEvent::History(hist)).await;
+            }
             loop {
                 match c.stream_metrics(&tx).await {
                     Ok(()) => {
@@ -586,6 +589,8 @@ impl UiLoop {
 
     fn apply_event(&mut self, ev: ClientEvent) {
         match ev {
+            ClientEvent::History(val) if !self.paused => self.state.apply_history(&val),
+            ClientEvent::History(_) => {}
             ClientEvent::Live(val) if !self.paused => self.state.apply_live(&val),
             ClientEvent::Live(_) => {}
             ClientEvent::Cluster(val) => self.state.apply_cluster(&val),
@@ -1691,5 +1696,37 @@ mod tests {
         sse_task.abort();
         server.abort();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sparkline_history_supports_ultrawide_terminals_and_backfills_from_series() {
+        const { assert!(state::WAVE_HISTORY >= 256) };
+        let mut st = ClusterState::default();
+        let utils: Vec<u64> = (0..220).map(|i| (i % 100) as u64).collect();
+        let tps: Vec<f64> = (0..220).map(|i| 100.0 + (i % 50) as f64).collect();
+        let payload = json!({
+            "cluster": "sparks",
+            "nodes": {
+                "spark-0": {
+                    "reachable": true,
+                    "gpus": [{"index": 0, "utilization": 95}],
+                    "series": { "utilization": utils }
+                }
+            },
+            "groups": {
+                "glm": {
+                    "running": true,
+                    "launch": "glm-1",
+                    "latest": { "generation_tps": 142.5, "prefill_tps": 0.0, "active": 1, "pending": 0 },
+                    "series": { "generation_tps": tps }
+                }
+            }
+        });
+        st.apply_history(&payload);
+        assert_eq!(
+            st.gpu_util_hist.get(&("spark-0".into(), 0)).unwrap().len(),
+            221
+        );
+        assert_eq!(st.decode_hist.get("glm").unwrap().len(), 221);
     }
 }

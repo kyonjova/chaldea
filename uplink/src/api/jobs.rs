@@ -3,6 +3,8 @@
 use std::convert::Infallible;
 use std::sync::Arc;
 
+use crate::keys::KeyScope;
+
 use axum::extract::{Extension, State};
 use axum::http::StatusCode;
 use axum::response::sse::{Event, KeepAlive, Sse};
@@ -62,8 +64,10 @@ pub(super) async fn cancel_benchmark(
 /// Server-sent `state` and `line` events for active/recent `astrolabe` benchmarks.
 pub(super) async fn stream_benchmark(
     State(app): State<Arc<App>>,
+    Extension(KeyName(key)): Extension<KeyName>,
+    Extension(scope): Extension<KeyScope>,
 ) -> Result<Sse<impl Stream<Item = Result<Event, Infallible>>>, ApiError> {
-    let slot = app.acquire_sse_slot()?;
+    let slot = app.acquire_sse_slot(&key, scope == KeyScope::Admin)?;
     let rx = app.bench.subscribe();
     let (current, _) = app.bench.snapshot();
     let initial = current.map(|run| ("state", json!(run).to_string()));
@@ -152,8 +156,10 @@ pub(super) async fn cancel_maintenance(
 
 pub(super) async fn stream_maintenance(
     State(app): State<Arc<App>>,
+    Extension(KeyName(key)): Extension<KeyName>,
+    Extension(scope): Extension<KeyScope>,
 ) -> Result<Sse<impl Stream<Item = Result<Event, Infallible>>>, ApiError> {
-    let slot = app.acquire_sse_slot()?;
+    let slot = app.acquire_sse_slot(&key, scope == KeyScope::Admin)?;
     let rx = app.maint.subscribe();
     let initial = app
         .maint
@@ -243,8 +249,10 @@ pub(super) async fn cancel_flare_update(
 
 pub(super) async fn stream_flare_update(
     State(app): State<Arc<App>>,
+    Extension(KeyName(key)): Extension<KeyName>,
+    Extension(scope): Extension<KeyScope>,
 ) -> Result<Sse<impl Stream<Item = Result<Event, Infallible>>>, ApiError> {
-    let slot = app.acquire_sse_slot()?;
+    let slot = app.acquire_sse_slot(&key, scope == KeyScope::Admin)?;
     let rx = app.flare_update.subscribe();
     let (_, cur_job, _) = app.flare_update.snapshot();
     let initial = cur_job.map(|job| ("state", json!(job).to_string()));

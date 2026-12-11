@@ -882,6 +882,14 @@ fn spawn_helper_command(
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
+        #[cfg(unix)]
+        #[allow(unsafe_code)]
+        unsafe {
+            cmd.pre_exec(|| {
+                libc::setpgid(0, 0);
+                Ok(())
+            });
+        }
         return cmd
             .spawn()
             .map_err(|e| format!("failed to spawn {prog}: {e}"));
@@ -918,6 +926,14 @@ fn spawn_helper_command(
     .stdout(Stdio::piped())
     .stderr(Stdio::piped())
     .kill_on_drop(true);
+    #[cfg(unix)]
+    #[allow(unsafe_code)]
+    unsafe {
+        cmd.pre_exec(|| {
+            libc::setpgid(0, 0);
+            Ok(())
+        });
+    }
     cmd.spawn()
         .map_err(|e| format!("failed to spawn ssh to {target}: {e}"))
 }
@@ -994,6 +1010,8 @@ async fn run_node_phase(
                 continue;
             }
         };
+        #[cfg(unix)]
+        let child_pgid = child.id().and_then(|p| i32::try_from(p).ok());
         let collected = Arc::new(Mutex::new(Vec::<String>::new()));
         let out_task = child.stdout.take().map(|r| {
             tokio::spawn(pump_lines(
@@ -1023,6 +1041,13 @@ async fn run_node_phase(
                     Ok(Ok(s)) => Ok(s),
                     Ok(Err(e)) => Err(format!("wait failed: {e}")),
                     Err(_) => {
+                        #[cfg(unix)]
+                        if let Some(pgid) = child_pgid {
+                            #[allow(unsafe_code)]
+                            unsafe {
+                                libc::kill(-pgid, libc::SIGKILL);
+                            }
+                        }
                         let _ = child.kill().await;
                         Err(format!("timed out after {}s", timeout.as_secs()))
                     }
@@ -1035,16 +1060,33 @@ async fn run_node_phase(
                     std::future::pending::<()>().await;
                 }
             } => {
+                #[cfg(unix)]
+                if let Some(pgid) = child_pgid {
+                    #[allow(unsafe_code)]
+                    unsafe {
+                        libc::kill(-pgid, libc::SIGKILL);
+                    }
+                }
                 let _ = child.kill().await;
                 Err("cancelled".into())
             }
         };
 
-        if let Some(t) = out_task {
-            let _ = t.await;
+        const READER_DRAIN_GRACE: Duration = Duration::from_secs(2);
+        let drain_deadline = tokio::time::Instant::now() + READER_DRAIN_GRACE;
+        if let Some(mut t) = out_task
+            && tokio::time::timeout_at(drain_deadline, &mut t)
+                .await
+                .is_err()
+        {
+            t.abort();
         }
-        if let Some(t) = err_task {
-            let _ = t.await;
+        if let Some(mut t) = err_task
+            && tokio::time::timeout_at(drain_deadline, &mut t)
+                .await
+                .is_err()
+        {
+            t.abort();
         }
         let lines = collected.lock().map(|g| g.clone()).unwrap_or_default();
 

@@ -4,6 +4,8 @@ use std::convert::Infallible;
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use crate::keys::KeyScope;
+
 use axum::extract::{Extension, Query, State};
 use axum::http::{StatusCode, header};
 use axum::response::sse::{Event, KeepAlive, Sse};
@@ -178,8 +180,10 @@ pub(super) async fn metrics(
 /// node, the same object `GET /api/metrics` returns without the `series`.
 pub(super) async fn stream(
     State(app): State<Arc<App>>,
+    Extension(KeyName(key)): Extension<KeyName>,
+    Extension(scope): Extension<KeyScope>,
 ) -> Result<Sse<impl Stream<Item = Result<Event, Infallible>>>, ApiError> {
-    let slot = app.acquire_sse_slot()?;
+    let slot = app.acquire_sse_slot(&key, scope == KeyScope::Admin)?;
     let rx = app.store.subscribe();
     let first = app.store.live().to_string();
     let later = BroadcastStream::new(rx)
@@ -254,9 +258,11 @@ pub(super) async fn get_audit(
 /// `category` and `event` filters.
 pub(super) async fn stream_audit(
     State(app): State<Arc<App>>,
+    Extension(KeyName(key)): Extension<KeyName>,
+    Extension(scope): Extension<KeyScope>,
     Query(query): Query<AuditQuery>,
 ) -> Result<Sse<impl Stream<Item = Result<Event, Infallible>>>, ApiError> {
-    let slot = app.acquire_sse_slot()?;
+    let slot = app.acquire_sse_slot(&key, scope == KeyScope::Admin)?;
     let category = query.category;
     let event = query.event;
     let events = BroadcastStream::new(app.audit.subscribe())
@@ -644,4 +650,43 @@ pub(super) async fn test_notify(
             format!("ntfy test failed: {err}"),
         )),
     }
+}
+
+/// Inspect the current fleet-wide exclusion lease holder, if any (`read` scope, H-1).
+pub(super) async fn get_fleet_lease(State(app): State<Arc<App>>) -> Json {
+    Json(json!({
+        "lease": app.fleet_lease.current(),
+    }))
+}
+
+/// Admin escape hatch to forcibly release a wedged fleet-wide exclusion lease (`admin` scope, H-1).
+/// Always writes an audit entry naming the operator key and previous holder.
+pub(super) async fn break_fleet_lease(
+    State(app): State<Arc<App>>,
+    Extension(KeyName(key)): Extension<KeyName>,
+) -> Json {
+    let previous = app.fleet_lease.force_break();
+    if let Some(ref prev) = previous {
+        tracing::warn!(
+            key = %key,
+            prev_owner = prev.owner,
+            prev_reason = %prev.reason,
+            "operator forcibly broke fleet lease"
+        );
+        app.record_audit(
+            "control",
+            json!({
+                "event": "fleet_lease_broken",
+                "key": key,
+                "previous_owner": prev.owner,
+                "previous_reason": prev.reason,
+                "previous_acquired_at": prev.acquired_at,
+            }),
+        )
+        .await;
+    }
+    Json(json!({
+        "broken": previous.is_some(),
+        "previous": previous,
+    }))
 }

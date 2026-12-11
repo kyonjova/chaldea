@@ -4,6 +4,8 @@ use std::convert::Infallible;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use crate::keys::KeyScope;
+
 use axum::extract::{Extension, Path, Query, State};
 use axum::http::StatusCode;
 use axum::response::sse::{Event, KeepAlive, Sse};
@@ -350,8 +352,10 @@ pub(super) async fn operation(State(app): State<Arc<App>>) -> Json {
 /// Server-sent `state` and `line` events for active/recent control operations.
 pub(super) async fn stream_operation(
     State(app): State<Arc<App>>,
+    Extension(KeyName(key)): Extension<KeyName>,
+    Extension(scope): Extension<KeyScope>,
 ) -> Result<Sse<impl Stream<Item = Result<Event, Infallible>>>, ApiError> {
-    let slot = app.acquire_sse_slot()?;
+    let slot = app.acquire_sse_slot(&key, scope == KeyScope::Admin)?;
     let rx = app.control.subscribe();
     let initial = app
         .control
@@ -449,6 +453,8 @@ pub(super) struct LogsQuery {
 /// `flare orbit attach LAUNCH`, retained output first, then `end` when the stream closes.
 pub(super) async fn logs(
     State(app): State<Arc<App>>,
+    Extension(KeyName(key)): Extension<KeyName>,
+    Extension(scope): Extension<KeyScope>,
     Path(name): Path<String>,
     Query(query): Query<LogsQuery>,
 ) -> Result<Sse<impl Stream<Item = Result<Event, Infallible>>>, ApiError> {
@@ -475,8 +481,9 @@ pub(super) async fn logs(
                 },
             )
         })?;
-    let sse_slot = app.acquire_sse_slot()?;
-    let attach_slot = app.acquire_attach_slot()?;
+    let is_admin = scope == KeyScope::Admin;
+    let sse_slot = app.acquire_sse_slot(&key, is_admin)?;
+    let attach_slot = app.acquire_attach_slot(&key, is_admin)?;
     let child = app.flare.attach(&launch).spawn().map_err(|error| {
         ApiError(
             StatusCode::BAD_GATEWAY,

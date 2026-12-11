@@ -42,8 +42,10 @@ open registration locks permanently.
      downloads, benchmarks, and fleet maintenance stream without proxy buffering.
    - Ensure `ORIGIN` in `.env` matches your external HTTPS URL so SvelteKit CSRF and
      `Secure` session cookies work cleanly.
-   - Set `ADDRESS_HEADER=x-forwarded-for` and `XFF_DEPTH=1` in `.env` so login rate limiting
-     keys on real client IPs behind your proxy.
+   - Set `ADDRESS_HEADER=x-forwarded-for` and `XFF_DEPTH` to the **exact** number of trusted
+     reverse-proxy hops (e.g. `1` for NPM/Caddy, `2` for Cloudflare → NPM) **only** when Aurora's
+     port `3000` is isolated behind that proxy (e.g. `AURORA_BIND=127.0.0.1` or an internal
+     Docker network) so clients cannot bypass the proxy and spoof `X-Forwarded-For`.
 
 ## Environment Variables
 

@@ -3235,12 +3235,14 @@ async fn check_dir_unused_by_running_groups(
             || core_canon.is_some_and(|p| p.starts_with(canon_target))
     };
 
-    let mut saved_names = std::collections::HashSet::new();
+    // Only record names of *running* saved groups so a stopped saved group never masks a
+    // live ephemeral group launched under the same name (M-1).
+    let mut running_saved_names = std::collections::HashSet::new();
     for saved in &ls.saved {
-        saved_names.insert(saved.name.as_str());
         if saved.state != "running" {
             continue;
         }
+        running_saved_names.insert(saved.name.as_str());
         let path_str = saved
             .core
             .split_once(':')
@@ -3255,10 +3257,11 @@ async fn check_dir_unused_by_running_groups(
         }
     }
 
-    // Also inspect unsaved (ephemeral `persistent: false`) running groups on every node (H4).
+    // Also inspect all live groups reported on every node (catching ephemeral `persistent: false`
+    // launches even when they share a name with a stopped saved group, H4 / M-1).
     for node in &ls.nodes {
         for run in &node.groups {
-            if !run.running || saved_names.contains(run.name.as_str()) {
+            if !run.running {
                 continue;
             }
             if let Some(tracked_core) = app.ephemeral_core_for(&run.name) {
@@ -3273,14 +3276,17 @@ async fn check_dir_unused_by_running_groups(
                         run.name
                     )));
                 }
-            } else {
-                // Externally launched ephemeral group whose core path Orbit `ls` does not expose:
-                // fail closed so weights are never removed out from under a live model.
-                return Err(CatalogError::Conflict(format!(
-                    "cannot {verb} '{dir_name}': unsaved running group '{}' is active with an unverified core path (stop it first)",
-                    run.name
-                )));
+                continue;
             }
+            if running_saved_names.contains(run.name.as_str()) {
+                continue;
+            }
+            // Externally launched (or name-shadowed) running group whose core path Orbit `ls`
+            // does not expose: fail closed so weights are never removed out from under a live model.
+            return Err(CatalogError::Conflict(format!(
+                "cannot {verb} '{dir_name}': running group '{}' is active with an unverified core path (stop it first)",
+                run.name
+            )));
         }
     }
     Ok(())

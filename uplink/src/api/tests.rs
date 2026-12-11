@@ -3503,8 +3503,8 @@ fn every_registered_route_has_explicit_scope_classification() {
 
     assert_eq!(
         pairs.len(),
-        78,
-        "expected 78 protected (method, path) pairs in api::router(), got {}: {pairs:?}",
+        80,
+        "expected 80 protected (method, path) pairs in api::router(), got {}: {pairs:?}",
         pairs.len()
     );
     let (mut read_n, mut ctrl_n, mut admin_n) = (0usize, 0usize, 0usize);
@@ -3518,7 +3518,7 @@ fn every_registered_route_has_explicit_scope_classification() {
             KeyScope::Admin => admin_n += 1,
         }
     }
-    assert_eq!((read_n, ctrl_n, admin_n), (38, 20, 20));
+    assert_eq!((read_n, ctrl_n, admin_n), (39, 20, 21));
     // Unclassified routes fail closed to Admin.
     assert_eq!(
         required_scope_explicit(&Method::POST, "/api/future-unclassified"),
@@ -4715,10 +4715,34 @@ async fn audit_hardening_health_redaction_401_audit_and_stream_caps() {
         "{fp}"
     );
 
-    // M5: holding MAX_SSE_STREAMS slots forces 429 Too Many Requests on SSE endpoints.
+    // M5 + M-3: non-admin keys hit per-key cap AND cannot exhaust the admin SSE reserve!
+    let mut non_admin_guards = Vec::new();
+    for _ in 0..MAX_SSE_STREAMS_PER_KEY {
+        non_admin_guards.push(app_arc.acquire_sse_slot("viewer-a", false).unwrap());
+    }
+    // viewer-a is now capped at MAX_SSE_STREAMS_PER_KEY (12).
+    assert!(app_arc.acquire_sse_slot("viewer-a", false).is_err());
+    // Fill remaining non-admin pool (24 total) using a second viewer key.
+    for _ in 0..(MAX_SSE_STREAMS - ADMIN_SSE_RESERVE - MAX_SSE_STREAMS_PER_KEY) {
+        non_admin_guards.push(app_arc.acquire_sse_slot("viewer-b", false).unwrap());
+    }
+    // Non-admin pool is full, so viewer-c is rejected...
+    assert!(app_arc.acquire_sse_slot("viewer-c", false).is_err());
+    // ...while an admin key STILL opens /api/metrics/stream cleanly via ADMIN_SSE_RESERVE!
+    let req_admin_ok = axum::http::Request::builder()
+        .uri("/api/metrics/stream")
+        .header("authorization", format!("Bearer {secret}"))
+        .body(Body::empty())
+        .unwrap();
+    let resp_admin_ok = r.clone().oneshot(req_admin_ok).await.unwrap();
+    assert_eq!(resp_admin_ok.status(), StatusCode::OK);
+    drop(resp_admin_ok);
+    drop(non_admin_guards);
+
+    // Holding all MAX_SSE_STREAMS slots forces 429 Too Many Requests + Retry-After on SSE endpoints.
     let mut sse_guards = Vec::new();
     for _ in 0..MAX_SSE_STREAMS {
-        sse_guards.push(app_arc.acquire_sse_slot().unwrap());
+        sse_guards.push(app_arc.acquire_sse_slot("admin", true).unwrap());
     }
     let req = axum::http::Request::builder()
         .uri("/api/metrics/stream")
@@ -4739,14 +4763,328 @@ async fn audit_hardening_health_redaction_401_audit_and_stream_caps() {
     let resp_ok = r.clone().oneshot(req_ok).await.unwrap();
     assert_eq!(resp_ok.status(), StatusCode::OK);
 
-    // M5: holding MAX_ATTACH_STREAMS slots forces 429 on log-attach command streams.
+    // M5 + M-3: attach stream cap protects ADMIN_ATTACH_RESERVE from non-admin keys too.
     let mut attach_guards = Vec::new();
-    for _ in 0..MAX_ATTACH_STREAMS {
-        attach_guards.push(app_arc.acquire_attach_slot().unwrap());
+    for _ in 0..MAX_ATTACH_STREAMS_PER_KEY {
+        attach_guards.push(app_arc.acquire_attach_slot("viewer-a", false).unwrap());
     }
-    assert!(app_arc.acquire_attach_slot().is_err());
+    assert!(app_arc.acquire_attach_slot("viewer-a", false).is_err());
+    for _ in 0..(MAX_ATTACH_STREAMS - ADMIN_ATTACH_RESERVE - MAX_ATTACH_STREAMS_PER_KEY) {
+        attach_guards.push(app_arc.acquire_attach_slot("viewer-b", false).unwrap());
+    }
+    assert!(app_arc.acquire_attach_slot("viewer-c", false).is_err());
+    // Admin still gets reserved attach slots.
+    let admin_attach = app_arc.acquire_attach_slot("admin", true).unwrap();
+    drop(admin_attach);
     drop(attach_guards);
-    assert!(app_arc.acquire_attach_slot().is_ok());
+
+    // L-1: rotating invalid Bearer tokens are capped globally per 60 s window so audit.jsonl cannot flood.
+    for i in 0..75 {
+        let tok = format!("rotating-bad-secret-{i}");
+        let (st, _) = get_json(&r, "/api/cluster", Some(&tok)).await;
+        assert_eq!(st, StatusCode::UNAUTHORIZED);
+    }
+    let (st, audit_after) = get_json(&r, "/api/audit?category=auth&limit=200", Some(&secret)).await;
+    assert_eq!(st, StatusCode::OK);
+    let unauth_count = audit_after["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|e| e["event"] == "auth_unauthorized")
+        .count();
+    assert!(
+        unauth_count <= AUTH_UNAUTH_GLOBAL_MAX_PER_MIN,
+        "rotating 401 audit flood must be capped at {AUTH_UNAUTH_GLOBAL_MAX_PER_MIN}, got {unauth_count}"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn audit_hardening_round2_ups_preemption_bench_drain_m1_m2_and_lease_break() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = std::env::temp_dir().join(format!("chaldea-api-r2-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let cores_dir = dir.join("cores");
+    let models_dir = dir.join("models");
+    let live_core = cores_dir.join("live-core");
+    let saved_core = cores_dir.join("saved-core");
+    std::fs::create_dir_all(&live_core).unwrap();
+    std::fs::create_dir_all(&saved_core).unwrap();
+    std::fs::create_dir_all(&models_dir).unwrap();
+    std::fs::write(live_core.join("model.safetensors"), "live").unwrap();
+    std::fs::write(saved_core.join("model.safetensors"), "saved").unwrap();
+
+    // Fake flare: stopped saved group `glm53f` -> `saved-core`, while `spark-0` reports a LIVE
+    // group named `glm53f` (M-1 name-shadowing repro!). Also handles `models remove`/`gc`.
+    let fake_flare = dir.join("fake-flare");
+    let ls_json = json!({
+        "cluster": "sparks",
+        "saved": [
+            {
+                "name": "glm53f",
+                "state": "stopped",
+                "model": "GLM",
+                "url": "http://spark-0:7777",
+                "core": saved_core.join("model.safetensors").display().to_string(),
+                "nodes": ["spark-0"]
+            }
+        ],
+        "nodes": [
+            {
+                "name": "spark-0",
+                "reachable": true,
+                "groups": [{"id": "g-live", "name": "glm53f", "running": true, "rank": 0}]
+            }
+        ]
+    });
+    std::fs::write(
+        &fake_flare,
+        format!(
+            "#!/bin/sh\nif [ \"$2\" = \"ls\" ]; then\n  cat <<'EOF'\n{ls_json}\nEOF\n  exit 0\nfi\nexit 0\n"
+        ),
+    )
+    .unwrap();
+    let mut perms = std::fs::metadata(&fake_flare).unwrap().permissions();
+    perms.set_mode(0o755);
+    std::fs::set_permissions(&fake_flare, perms).unwrap();
+
+    // Stub astrolabe that answers `--version` fast, then on real runs spawns a detached child
+    // holding stdout open for 20s and exits 0 immediately (H-1).
+    let fake_astrolabe = dir.join("fake-astrolabe");
+    std::fs::write(
+        &fake_astrolabe,
+        "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo \"astrolabe 0.1.6\"; exit 0; fi\necho bench-start\n(sleep 20) &\necho bench-done\nexit 0\n",
+    )
+    .unwrap();
+    let mut perms = std::fs::metadata(&fake_astrolabe).unwrap().permissions();
+    perms.set_mode(0o755);
+    std::fs::set_permissions(&fake_astrolabe, perms).unwrap();
+
+    // Stub shutdown helper that succeeds immediately.
+    let fake_maint = dir.join("fake-maint");
+    std::fs::write(&fake_maint, "#!/bin/sh\necho ok\nexit 0\n").unwrap();
+    let mut perms = std::fs::metadata(&fake_maint).unwrap().permissions();
+    perms.set_mode(0o755);
+    std::fs::set_permissions(&fake_maint, perms).unwrap();
+
+    let mut keys = Keys::open(&dir).unwrap();
+    let read_secret = keys
+        .create_with_options("viewer", KeyScope::Read, None)
+        .unwrap();
+    let admin_secret = keys
+        .create_with_options("admin", KeyScope::Admin, None)
+        .unwrap();
+
+    let mut config = Config::default();
+    config.catalog.cores_dir = Some(cores_dir.clone());
+    config.catalog.models_dir = models_dir.clone();
+    config.astrolabe.program = fake_astrolabe;
+    config.maintenance.shutdown_cmd = vec![fake_maint.display().to_string()];
+
+    let store = Arc::new(crate::metrics::tests::recorded());
+    let app_arc = Arc::new(App::new(
+        config,
+        Flare::cli(fake_flare, Some("sparks".into()), Vec::new()),
+        store,
+        keys,
+        Some("flare fake".into()),
+        dir.join("state"),
+    ));
+    let r = router(app_arc.clone());
+
+    // 1. M-1: stopped saved group `glm53f` must NOT mask live running `glm53f`; deleting `live-core` returns 409!
+    let (st, body) = post_json(
+        &r,
+        "/api/models/delete",
+        &admin_secret,
+        r#"{"dir_name":"live-core","target":"cores","confirm":true}"#,
+    )
+    .await;
+    assert_eq!(
+        st,
+        StatusCode::CONFLICT,
+        "M-1 name-shadowed live core must fail closed: {body}"
+    );
+    assert!(live_core.exists());
+
+    // 2. M-2: holding FleetLease blocks POST /api/cores/remove and POST /api/cores/gc with 409.
+    let dl_lease = app_arc
+        .fleet_lease
+        .try_acquire("download", "download org/big")
+        .unwrap();
+    let (st, body) = post_json(
+        &r,
+        "/api/cores/remove",
+        &admin_secret,
+        r#"{"spec":"Qwen3.8@gb10-tp2","confirm":true}"#,
+    )
+    .await;
+    assert_eq!(
+        st,
+        StatusCode::CONFLICT,
+        "M-2 cores/remove while leased: {body}"
+    );
+    let (st, body) = post_json(&r, "/api/cores/gc", &admin_secret, r#"{"prune":true}"#).await;
+    assert_eq!(
+        st,
+        StatusCode::CONFLICT,
+        "M-2 cores/gc while leased: {body}"
+    );
+
+    // 3. H-1: GET /api/fleet/lease (read) inspects holder; POST /api/fleet/lease/break (admin) clears & audits.
+    let (st, lease_snap) = get_json(&r, "/api/fleet/lease", Some(&read_secret)).await;
+    assert_eq!(st, StatusCode::OK, "{lease_snap}");
+    assert_eq!(lease_snap["lease"]["owner"], "download");
+    let (st, _) = post_json(&r, "/api/fleet/lease/break", &read_secret, "{}").await;
+    assert_eq!(
+        st,
+        StatusCode::FORBIDDEN,
+        "read key cannot break fleet lease"
+    );
+    let (st, broken) = post_json(&r, "/api/fleet/lease/break", &admin_secret, "{}").await;
+    assert_eq!(st, StatusCode::OK, "{broken}");
+    assert_eq!(broken["broken"], true);
+    assert_eq!(broken["previous"]["owner"], "download");
+    assert!(app_arc.fleet_lease.current().is_none());
+    drop(dl_lease);
+
+    // 4. C1: UPS emergency shutdown preempts an active download lease AND old guard drop does NOT clear UPS lease!
+    let dl_lease2 = app_arc
+        .fleet_lease
+        .try_acquire("download", "long 4h download")
+        .unwrap();
+    let (ups_guard, prev) = app_arc
+        .fleet_lease
+        .preempt("maintenance", "fleet shutdown (UPS)");
+    assert_eq!(prev.unwrap().owner, "download");
+    drop(dl_lease2);
+    assert_eq!(
+        app_arc.fleet_lease.current().unwrap().owner,
+        "maintenance",
+        "dropping preempted guard must NOT release preemptor's lease"
+    );
+    drop(ups_guard);
+
+    // Live UPS shutdown dispatch while a download holds FleetLease succeeds instead of 409!
+    let dl_lease3 = app_arc
+        .fleet_lease
+        .try_acquire("download", "long 4h download")
+        .unwrap();
+    let job = crate::maint::request_shutdown(
+        &app_arc,
+        "ups-monitor",
+        crate::maint::PowerRequest {
+            nodes: Vec::new(),
+            force: true,
+        },
+    )
+    .await
+    .expect("C1: UPS emergency shutdown must preempt active download lease");
+    assert_eq!(job.kind, crate::maint::MaintJobKind::Shutdown);
+    drop(dl_lease3);
+    // Wait briefly for stub shutdown job to finish and release lease.
+    for _ in 0..40 {
+        if app_arc.fleet_lease.current().is_none() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(app_arc.fleet_lease.current().is_none());
+
+    // C1 second-order latch check: schedule_unload_retry clears unloaded_for_outage so unload retries.
+    let mut ups_st = crate::ups::UpsRuntimeState::default();
+    let ups_cfg = crate::ups::UpsConfig {
+        enabled: true,
+        debounce_seconds: 0,
+        ..crate::ups::UpsConfig::default()
+    };
+    let t0 = Instant::now();
+    let ob_reading = crate::ups::UpsReading {
+        raw_status: "OB DISCHRG".into(),
+        status_label: "On Battery".into(),
+        on_line: false,
+        on_battery: true,
+        low_battery: false,
+        forced_shutdown: false,
+        charging: false,
+        discharging: true,
+        battery_charge: Some(90),
+        battery_runtime_secs: Some(600),
+        load_pct: Some(25),
+        realpower_nominal_w: Some(1000),
+        estimated_load_w: Some(250),
+        input_voltage: Some(0.0),
+        output_voltage: Some(120.0),
+        model: Some("CP1500".into()),
+    };
+    let acts1 = crate::ups::process_poll(
+        &mut ups_st,
+        &ups_cfg,
+        crate::ups::NutPollOutcome::Ok(ob_reading.clone()),
+        t0,
+        1000,
+    );
+    assert!(
+        acts1
+            .iter()
+            .any(|a| matches!(a, crate::ups::UpsAction::UnloadAndNotify { .. }))
+    );
+    // Simulate failed unload -> resets latch with 15s cooldown.
+    ups_st.unloaded_for_outage = false;
+    ups_st.unload_retry_after = Some(t0 + Duration::from_secs(15));
+    let acts_early = crate::ups::process_poll(
+        &mut ups_st,
+        &ups_cfg,
+        crate::ups::NutPollOutcome::Ok(ob_reading.clone()),
+        t0 + Duration::from_secs(5),
+        6000,
+    );
+    assert!(acts_early.is_empty(), "must respect unload retry cooldown");
+    let acts_retry = crate::ups::process_poll(
+        &mut ups_st,
+        &ups_cfg,
+        crate::ups::NutPollOutcome::Ok(ob_reading),
+        t0 + Duration::from_secs(16),
+        17000,
+    );
+    assert!(
+        acts_retry
+            .iter()
+            .any(|a| matches!(a, crate::ups::UpsAction::UnloadAndNotify { .. })),
+        "must retry unload after cooldown expires"
+    );
+
+    // 5. H-1: Astrolabe stub spawning detached stdout holder must finish within ~3s and release FleetLease!
+    let bench_started = std::time::Instant::now();
+    let (st, bstart) = post_json(
+        &r,
+        "/api/benchmark",
+        &admin_secret,
+        r#"{"profile":"quick","suites":["smoke"]}"#,
+    )
+    .await;
+    assert_eq!(st, StatusCode::ACCEPTED, "{bstart}");
+    let mut bench_done = false;
+    for _ in 0..120 {
+        let (_, bsnap) = get_json(&r, "/api/benchmark", Some(&read_secret)).await;
+        if bsnap["current"]["state"] != "running" {
+            bench_done = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(bench_done, "benchmark wedged on detached stdout descendant");
+    assert!(
+        bench_started.elapsed() < Duration::from_secs(6),
+        "benchmark took too long ({:?})",
+        bench_started.elapsed()
+    );
+    assert!(
+        app_arc.fleet_lease.current().is_none(),
+        "FleetLease must be released after benchmark finishes"
+    );
 
     let _ = std::fs::remove_dir_all(&dir);
 }

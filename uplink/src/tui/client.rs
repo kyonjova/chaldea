@@ -96,6 +96,7 @@ pub struct HttpResponse {
 
 #[derive(Debug)]
 pub enum ClientEvent {
+    History(Value),
     Live(Value),
     Cluster(Value),
     Groups(Value),

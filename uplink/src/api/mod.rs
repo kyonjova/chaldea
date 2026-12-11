@@ -15,7 +15,6 @@ mod tests;
 
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -36,7 +35,8 @@ use crate::config::Config;
 use crate::control::{Control, Operation, Refusal, StopDrain};
 use crate::flare::{Cores, Flare, FlareError, Ls, Status};
 use crate::gateway::GatewayState;
-use crate::keys::{KeyScope, Keys};
+pub(super) use crate::keys::KeyScope;
+use crate::keys::Keys;
 use crate::maint::Maintenance;
 use crate::metrics::Store;
 use crate::observability::SelfMetrics;
@@ -58,8 +58,13 @@ const FLARE_VERSION_REPROBE_COOLDOWN: Duration = Duration::from_secs(15);
 /// cannot flood `audit.jsonl` (even via distinct HTTP extension methods) and rotate out history.
 const AUTH_FORBIDDEN_DEDUPE_WINDOW: Duration = Duration::from_secs(60);
 const AUTH_FORBIDDEN_DEDUPE_CAP: usize = 512;
+const AUTH_UNAUTH_GLOBAL_MAX_PER_MIN: usize = 60;
 pub(crate) const MAX_SSE_STREAMS: usize = 32;
+pub(crate) const MAX_SSE_STREAMS_PER_KEY: usize = 12;
+pub(crate) const ADMIN_SSE_RESERVE: usize = 8;
 pub(crate) const MAX_ATTACH_STREAMS: usize = 8;
+pub(crate) const MAX_ATTACH_STREAMS_PER_KEY: usize = 4;
+pub(crate) const ADMIN_ATTACH_RESERVE: usize = 2;
 
 /// Single authoritative fleet-wide exclusion lease shared across all mutating subsystems
 /// (`control`, `maintenance`, `flare_update`, `benchmark`, `download`, `relocate`, `delete`)
@@ -128,35 +133,117 @@ impl FleetLease {
             .unwrap_or_else(|e| e.into_inner())
             .clone()
     }
+
+    /// Preempt any existing holder for safety-critical operations (e.g. UPS battery emergency
+    /// unload/shutdown). The new monotonic token ensures the preempted holder's old `Drop` guard
+    /// will NOT clear the preemptor's lease when the preempted job later unwinds (C1).
+    pub fn preempt(
+        self: &Arc<Self>,
+        owner: &'static str,
+        reason: impl Into<String>,
+    ) -> (FleetLeaseGuard, Option<FleetLeaseHolder>) {
+        let mut g = self.holder.lock().unwrap_or_else(|e| e.into_inner());
+        let prev = g.take();
+        let token = self
+            .next_token
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            + 1;
+        let acquired_at = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_millis() as u64);
+        *g = Some(FleetLeaseHolder {
+            owner,
+            reason: reason.into(),
+            acquired_at,
+            token,
+        });
+        (
+            FleetLeaseGuard {
+                lease: self.clone(),
+                token,
+            },
+            prev,
+        )
+    }
+
+    /// Explicitly clear the current lease (operator escape hatch behind admin auth, H-1).
+    pub fn force_break(&self) -> Option<FleetLeaseHolder> {
+        self.holder.lock().unwrap_or_else(|e| e.into_inner()).take()
+    }
+}
+
+#[derive(Default)]
+struct StreamLimiterState {
+    total: usize,
+    per_key: HashMap<String, usize>,
+}
+
+/// Global + per-key + admin-reserved concurrency limiter for SSE and log-attach streams (M5 / M-3).
+pub(crate) struct StreamLimiter {
+    global_cap: usize,
+    per_key_cap: usize,
+    admin_reserve: usize,
+    state: Mutex<StreamLimiterState>,
+}
+
+impl StreamLimiter {
+    fn new(global_cap: usize, per_key_cap: usize, admin_reserve: usize) -> Self {
+        Self {
+            global_cap,
+            per_key_cap,
+            admin_reserve,
+            state: Mutex::new(StreamLimiterState::default()),
+        }
+    }
+
+    fn try_acquire(
+        self: &Arc<Self>,
+        key: &str,
+        is_admin: bool,
+    ) -> Result<StreamSlotGuard, (usize, usize, &'static str)> {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let effective_global = if is_admin {
+            self.global_cap
+        } else {
+            self.global_cap.saturating_sub(self.admin_reserve)
+        };
+        if st.total >= effective_global {
+            let reason = if is_admin {
+                "global"
+            } else {
+                "non-admin pool (admin reserve protected)"
+            };
+            return Err((st.total, effective_global, reason));
+        }
+        let key_cur = st.per_key.get(key).copied().unwrap_or(0);
+        if !is_admin && key_cur >= self.per_key_cap {
+            return Err((key_cur, self.per_key_cap, "per-key"));
+        }
+        st.total += 1;
+        *st.per_key.entry(key.to_owned()).or_insert(0) += 1;
+        Ok(StreamSlotGuard {
+            limiter: self.clone(),
+            key: key.to_owned(),
+        })
+    }
 }
 
 /// Bounded concurrency guard for SSE subscriptions and `flare orbit attach` log streams (M5).
 pub(crate) struct StreamSlotGuard {
-    counter: Arc<AtomicUsize>,
+    limiter: Arc<StreamLimiter>,
+    key: String,
 }
 
 impl Drop for StreamSlotGuard {
     fn drop(&mut self) {
-        self.counter.fetch_sub(1, Ordering::AcqRel);
-    }
-}
-
-pub(crate) fn try_acquire_stream_slot(
-    counter: &Arc<AtomicUsize>,
-    cap: usize,
-) -> Option<StreamSlotGuard> {
-    let mut cur = counter.load(Ordering::Acquire);
-    loop {
-        if cur >= cap {
-            return None;
-        }
-        match counter.compare_exchange_weak(cur, cur + 1, Ordering::AcqRel, Ordering::Acquire) {
-            Ok(_) => {
-                return Some(StreamSlotGuard {
-                    counter: counter.clone(),
-                });
+        let mut st = self.limiter.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.total = st.total.saturating_sub(1);
+        if let Some(count) = st.per_key.get_mut(&self.key) {
+            if *count <= 1 {
+                st.per_key.remove(&self.key);
+            } else {
+                *count -= 1;
             }
-            Err(next) => cur = next,
         }
     }
 }
@@ -173,9 +260,10 @@ pub struct App {
     flare_version: tokio::sync::Mutex<(Option<String>, Option<Instant>)>,
     auth_forbidden_dedupe: Mutex<HashMap<ForbiddenDedupeKey, (Instant, u64)>>,
     auth_unauthorized_dedupe: Mutex<HashMap<ForbiddenDedupeKey, (Instant, u64)>>,
+    auth_unauthorized_global: Mutex<(Instant, usize, u64)>,
     pub fleet_lease: Arc<FleetLease>,
-    pub(crate) active_sse_streams: Arc<AtomicUsize>,
-    pub(crate) active_attach_streams: Arc<AtomicUsize>,
+    pub(crate) sse_limiter: Arc<StreamLimiter>,
+    pub(crate) attach_limiter: Arc<StreamLimiter>,
     /// Tracks `core` path for unsaved (`persistent: false`) groups launched through Chaldea (H4).
     ephemeral_cores: Mutex<HashMap<String, String>>,
     pub control: Control,
@@ -228,9 +316,18 @@ impl App {
             flare_version: tokio::sync::Mutex::new((flare_version, None)),
             auth_forbidden_dedupe: Mutex::new(HashMap::new()),
             auth_unauthorized_dedupe: Mutex::new(HashMap::new()),
+            auth_unauthorized_global: Mutex::new((Instant::now(), 0, 0)),
             fleet_lease: Arc::new(FleetLease::default()),
-            active_sse_streams: Arc::new(AtomicUsize::new(0)),
-            active_attach_streams: Arc::new(AtomicUsize::new(0)),
+            sse_limiter: Arc::new(StreamLimiter::new(
+                MAX_SSE_STREAMS,
+                MAX_SSE_STREAMS_PER_KEY,
+                ADMIN_SSE_RESERVE,
+            )),
+            attach_limiter: Arc::new(StreamLimiter::new(
+                MAX_ATTACH_STREAMS,
+                MAX_ATTACH_STREAMS_PER_KEY,
+                ADMIN_ATTACH_RESERVE,
+            )),
             ephemeral_cores: Mutex::new(HashMap::new()),
             control: Control::open(&state_directory),
             bench: Bench::default(),
@@ -282,22 +379,38 @@ impl App {
             .cloned()
     }
 
-    pub(crate) fn acquire_sse_slot(&self) -> Result<StreamSlotGuard, ApiError> {
-        try_acquire_stream_slot(&self.active_sse_streams, MAX_SSE_STREAMS).ok_or_else(|| {
-            ApiError(
-                StatusCode::TOO_MANY_REQUESTS,
-                format!("too many concurrent SSE streams (limit {MAX_SSE_STREAMS})"),
-            )
-        })
+    pub(crate) fn acquire_sse_slot(
+        &self,
+        key: &str,
+        is_admin: bool,
+    ) -> Result<StreamSlotGuard, ApiError> {
+        self.sse_limiter
+            .try_acquire(key, is_admin)
+            .map_err(|(active, limit, pool)| {
+                ApiError(
+                    StatusCode::TOO_MANY_REQUESTS,
+                    format!(
+                        "too many concurrent SSE streams (active {active}/{limit}, {pool} cap)"
+                    ),
+                )
+            })
     }
 
-    pub(crate) fn acquire_attach_slot(&self) -> Result<StreamSlotGuard, ApiError> {
-        try_acquire_stream_slot(&self.active_attach_streams, MAX_ATTACH_STREAMS).ok_or_else(|| {
-            ApiError(
-                StatusCode::TOO_MANY_REQUESTS,
-                format!("too many concurrent launch log streams (limit {MAX_ATTACH_STREAMS})"),
-            )
-        })
+    pub(crate) fn acquire_attach_slot(
+        &self,
+        key: &str,
+        is_admin: bool,
+    ) -> Result<StreamSlotGuard, ApiError> {
+        self.attach_limiter
+            .try_acquire(key, is_admin)
+            .map_err(|(active, limit, pool)| {
+                ApiError(
+                    StatusCode::TOO_MANY_REQUESTS,
+                    format!(
+                        "too many concurrent launch log streams (active {active}/{limit}, {pool} cap)"
+                    ),
+                )
+            })
     }
 
     fn dedupe_auth_event(
@@ -341,9 +454,26 @@ impl App {
     }
 
     /// Dedupe `auth_unauthorized` audit writes per `(key_fingerprint, matched_route)` within a
-    /// 60 s window (M4) so failed Bearer guesses are visible in `audit.jsonl` without flooding.
+    /// 60 s window (M4) AND cap global 401 audit writes across rotating invalid tokens to
+    /// `AUTH_UNAUTH_GLOBAL_MAX_PER_MIN` per 60 s (L-1) so rotating guesses cannot flood `audit.jsonl`.
     fn should_audit_unauthorized(&self, fingerprint: &str, path: &str) -> Option<u64> {
-        Self::dedupe_auth_event(&self.auth_unauthorized_dedupe, fingerprint, path)
+        let per_fp = Self::dedupe_auth_event(&self.auth_unauthorized_dedupe, fingerprint, path)?;
+        let now = Instant::now();
+        let mut global = self
+            .auth_unauthorized_global
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if now.duration_since(global.0) >= AUTH_FORBIDDEN_DEDUPE_WINDOW {
+            let prev_suppressed = global.2;
+            *global = (now, 1, 0);
+            return Some(per_fp.saturating_add(prev_suppressed));
+        }
+        if global.1 >= AUTH_UNAUTH_GLOBAL_MAX_PER_MIN {
+            global.2 = global.2.saturating_add(1);
+            return None;
+        }
+        global.1 += 1;
+        Some(per_fp)
     }
 
     /// Return cached `flare --version`, re-probing with a cooldown when `None` so a transient
@@ -534,6 +664,7 @@ fn required_scope_explicit(method: &Method, path: &str) -> Option<KeyScope> {
         | (true, _, "/api/metrics")
         | (true, _, "/api/metrics/stream")
         | (true, _, "/api/self-metrics")
+        | (true, _, "/api/fleet/lease")
         | (true, _, "/api/quiet-hours")
         | (true, _, "/api/ups")
         // Pure dry-run preview builder (zero side effects).
@@ -581,6 +712,7 @@ fn required_scope_explicit(method: &Method, path: &str) -> Option<KeyScope> {
         | (false, &Method::POST, "/api/models/delete")
         | (false, &Method::POST, "/api/services")
         | (false, &Method::DELETE, "/api/services/{id}")
+        | (false, &Method::POST, "/api/fleet/lease/break")
         | (false, &Method::POST, "/api/quiet-hours") => Some(KeyScope::Admin),
 
         _ => None,
@@ -708,6 +840,7 @@ async fn authorize(State(app): State<Arc<App>>, mut request: Request, next: Next
 
     let key_name = verified.name.clone();
     request.extensions_mut().insert(KeyName(verified.name));
+    request.extensions_mut().insert(verified.scope);
     let mut response = next.run(request).await;
     response.extensions_mut().insert(LogKeyName(key_name));
     response
@@ -945,6 +1078,8 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/api/audit/stream", get(system::stream_audit))
         .route("/api/config", get(system::get_config))
         .route("/api/doctor", get(system::get_doctor))
+        .route("/api/fleet/lease", get(system::get_fleet_lease))
+        .route("/api/fleet/lease/break", post(system::break_fleet_lease))
         .route("/api/switch", post(groups::switch_group))
         .route("/api/operation", get(groups::operation))
         .route("/api/operation/stream", get(groups::stream_operation))

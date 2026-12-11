@@ -5,7 +5,9 @@ services:
     container_name: chaldea-aurora
     restart: unless-stopped
     ports:
-      - "${AURORA_PORT:-3000}:3000"
+      # Set AURORA_BIND=127.0.0.1 in .env when running behind a local reverse proxy
+      # so clients cannot bypass the proxy and forge ADDRESS_HEADER.
+      - "${AURORA_BIND:-0.0.0.0}:${AURORA_PORT:-3000}:3000"
     environment:
       # Uplink endpoint on your Orbit controller host (HTTPS recommended over LAN)
       UPLINK_URL: "${UPLINK_URL:-https://192.0.2.10:7575}"

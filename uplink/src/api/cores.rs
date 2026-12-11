@@ -4,6 +4,8 @@ use std::convert::Infallible;
 use std::sync::Arc;
 use std::time::Duration;
 
+use crate::keys::KeyScope;
+
 use axum::extract::{Extension, Query, State};
 use axum::http::StatusCode;
 use axum::response::sse::{Event, KeepAlive, Sse};
@@ -119,8 +121,10 @@ pub(super) async fn cancel_download(
 
 pub(super) async fn stream_downloads(
     State(app): State<Arc<App>>,
+    Extension(KeyName(key)): Extension<KeyName>,
+    Extension(scope): Extension<KeyScope>,
 ) -> Result<Sse<impl Stream<Item = Result<Event, Infallible>>>, ApiError> {
-    let slot = app.acquire_sse_slot()?;
+    let slot = app.acquire_sse_slot(&key, scope == KeyScope::Admin)?;
     let rx = app.catalog.subscribe_downloads();
     let (current, _) = app.catalog.download_snapshot();
     let initial = current.map(|job| ("state", json!(job).to_string()));
@@ -495,6 +499,35 @@ pub(super) async fn remove_core(
         ));
     }
     let valid_nodes = validate_and_dedup_nodes(&app, &req.nodes)?;
+    let _lease = app
+        .fleet_lease
+        .try_acquire("cores", format!("remove core {spec}"))
+        .map_err(|h| {
+            ApiError(
+                StatusCode::CONFLICT,
+                format!("fleet is busy: {} ({})", h.owner, h.reason),
+            )
+        })?;
+    if let Ok(ls) = app.ls().await {
+        let mut active: Vec<String> = ls
+            .nodes
+            .iter()
+            .flat_map(|n| &n.groups)
+            .filter(|g| g.running)
+            .map(|g| g.name.clone())
+            .collect();
+        active.sort();
+        active.dedup();
+        if !active.is_empty() {
+            return Err(ApiError(
+                StatusCode::CONFLICT,
+                format!(
+                    "cannot remove cached core '{spec}' while group(s) are running: {}",
+                    active.join(", ")
+                ),
+            ));
+        }
+    }
     let mut args = vec!["models".into(), "remove".into(), spec.to_owned()];
     if req.clear_default {
         args.push("--clear-default".into());
@@ -569,6 +602,37 @@ pub(super) async fn gc_cores(
 ) -> Result<Json, ApiError> {
     let req: CoreGcRequest = body(&bytes)?;
     let valid_nodes = validate_and_dedup_nodes(&app, &req.nodes)?;
+    let _lease = app
+        .fleet_lease
+        .try_acquire("cores", "core cache gc")
+        .map_err(|h| {
+            ApiError(
+                StatusCode::CONFLICT,
+                format!("fleet is busy: {} ({})", h.owner, h.reason),
+            )
+        })?;
+    if (req.prune || req.downloads)
+        && let Ok(ls) = app.ls().await
+    {
+        let mut active: Vec<String> = ls
+            .nodes
+            .iter()
+            .flat_map(|n| &n.groups)
+            .filter(|g| g.running)
+            .map(|g| g.name.clone())
+            .collect();
+        active.sort();
+        active.dedup();
+        if !active.is_empty() {
+            return Err(ApiError(
+                StatusCode::CONFLICT,
+                format!(
+                    "cannot prune core cache while group(s) are running: {}",
+                    active.join(", ")
+                ),
+            ));
+        }
+    }
     let mut args = vec!["models".into(), "gc".into(), "--json".into()];
     if req.prune {
         args.push("--prune".into());

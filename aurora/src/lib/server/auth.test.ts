@@ -208,10 +208,39 @@ test('H2: short X-Forwarded-For fails closed when fewer entries than XFF_DEPTH',
 
 		// Single spoofed hop with XFF_DEPTH=2 MUST fail closed instead of trusting parts[0].
 		assert.equal(getClientIp(mkEvent('198.51.100.77')), MISSING_ADDRESS_HEADER_IP);
+		// Even if getClientAddress() returns a value, ADDRESS_HEADER + XFF_DEPTH validation still runs first.
+		const withAdapterAddr = {
+			getClientAddress() {
+				return '198.51.100.77';
+			},
+			request: new Request('http://aurora.local/api/auth/login', {
+				headers: { 'x-forwarded-for': '198.51.100.77' }
+			})
+		} as unknown as Parameters<typeof getClientIp>[0];
+		assert.equal(getClientIp(withAdapterAddr), MISSING_ADDRESS_HEADER_IP);
+		// Invalid XFF_DEPTH fails closed rather than silently defaulting to 1.
+		process.env.XFF_DEPTH = '0';
+		assert.equal(getClientIp(mkEvent('203.0.113.5, 192.0.2.1')), MISSING_ADDRESS_HEADER_IP);
+		process.env.XFF_DEPTH = 'bad';
+		assert.equal(getClientIp(mkEvent('203.0.113.5, 192.0.2.1')), MISSING_ADDRESS_HEADER_IP);
+		process.env.XFF_DEPTH = '2';
 		// Exact depth picks the trusted hop at parts.length - depth.
 		assert.equal(getClientIp(mkEvent('203.0.113.5, 192.0.2.1')), '203.0.113.5');
 		// Extra spoofed prefix hops are ignored; trusted hop is still parts.length - depth.
 		assert.equal(getClientIp(mkEvent('198.51.100.1, 203.0.113.9, 192.0.2.1')), '203.0.113.9');
+		// Direct mode (ADDRESS_HEADER unset) ignores X-Forwarded-For completely.
+		delete process.env.ADDRESS_HEADER;
+		assert.equal(
+			getClientIp({
+				getClientAddress() {
+					return '192.0.2.55';
+				},
+				request: new Request('http://aurora.local/api/auth/login', {
+					headers: { 'x-forwarded-for': '198.51.100.1' }
+				})
+			} as unknown as Parameters<typeof getClientIp>[0]),
+			'192.0.2.55'
+		);
 	} finally {
 		if (prevAddrHeader === undefined) delete process.env.ADDRESS_HEADER;
 		else process.env.ADDRESS_HEADER = prevAddrHeader;

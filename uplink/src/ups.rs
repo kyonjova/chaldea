@@ -367,6 +367,7 @@ pub struct UpsRuntimeState {
     pub on_battery_since: Option<Instant>,
     pub on_battery_since_ms: Option<u64>,
     pub unloaded_for_outage: bool,
+    pub unload_retry_after: Option<Instant>,
     pub shutdown_triggered: bool,
     pub shutdown_retry_after: Option<Instant>,
     pub restored_at: Option<Instant>,
@@ -411,8 +412,12 @@ pub fn process_poll(
                 }
                 let elapsed = now.saturating_duration_since(since);
 
-                if !st.unloaded_for_outage && elapsed >= cfg.debounce() {
+                if !st.unloaded_for_outage
+                    && st.unload_retry_after.is_none_or(|until| now >= until)
+                    && elapsed >= cfg.debounce()
+                {
                     st.unloaded_for_outage = true;
+                    st.unload_retry_after = None;
                     st.last_event = Some("on battery: unloading workloads".to_owned());
                     actions.push(UpsAction::UnloadAndNotify {
                         battery_charge: reading.battery_charge,
@@ -464,6 +469,7 @@ pub fn process_poll(
                 let was_on_battery = st.on_battery_since.is_some();
                 st.on_battery_since = None;
                 st.on_battery_since_ms = None;
+                st.unload_retry_after = None;
                 st.shutdown_triggered = false;
                 st.shutdown_retry_after = None;
 
@@ -626,8 +632,25 @@ impl UpsManager {
 
     pub fn record_unloaded(&self, groups: Vec<String>, services: Vec<String>) {
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        st.unloaded_groups = groups;
-        st.unloaded_services = services;
+        for g in groups {
+            if !st.unloaded_groups.contains(&g) {
+                st.unloaded_groups.push(g);
+            }
+        }
+        for svc in services {
+            if !st.unloaded_services.contains(&svc) {
+                st.unloaded_services.push(svc);
+            }
+        }
+    }
+
+    /// Clear `unloaded_for_outage` after a partial or failed unload attempt and arm a short retry
+    /// cooldown so a transient failure never permanently suppresses unload for the outage (C1).
+    pub fn schedule_unload_retry(&self, retry_after: Instant, event: String) {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.unloaded_for_outage = false;
+        st.unload_retry_after = Some(retry_after);
+        st.last_event = Some(event);
     }
 
     pub fn set_last_event(&self, event: String) {
@@ -716,13 +739,30 @@ pub(crate) async fn execute_ups_action(app: &Arc<App>, action: UpsAction) {
                 .await;
             }
             if app.config.ups.unload_on_battery {
-                let (groups, services) = quiet_hours::unload_for_ups(app).await;
+                // Best-effort cancel non-critical background jobs so battery draw drops immediately
+                // and they cannot fight emergency unload (C1).
+                let _ = app.catalog.cancel_download("ups-monitor");
+                let _ = app.bench.cancel("ups-monitor");
+                let _ = app.flare_update.cancel("ups-monitor");
+                let (groups, services, had_errors) = quiet_hours::unload_for_ups(app).await;
                 app.ups.record_unloaded(groups.clone(), services.clone());
-                app.ups.set_last_event(format!(
-                    "on battery: unloaded {} group(s), {} service(s)",
-                    groups.len(),
-                    services.len()
-                ));
+                if had_errors {
+                    app.ups.schedule_unload_retry(
+                        Instant::now() + SHUTDOWN_RETRY_COOLDOWN,
+                        format!(
+                            "on battery: partial unload ({} group(s), {} service(s)); retrying in {}s",
+                            groups.len(),
+                            services.len(),
+                            SHUTDOWN_RETRY_COOLDOWN.as_secs()
+                        ),
+                    );
+                } else {
+                    app.ups.set_last_event(format!(
+                        "on battery: unloaded {} group(s), {} service(s)",
+                        groups.len(),
+                        services.len()
+                    ));
+                }
             }
         }
         UpsAction::ShutdownAndNotify {
@@ -757,6 +797,10 @@ pub(crate) async fn execute_ups_action(app: &Arc<App>, action: UpsAction) {
                 )
                 .await;
             }
+            // Best-effort cancel competing background jobs right before emergency shutdown (C1).
+            let _ = app.catalog.cancel_download("ups-monitor");
+            let _ = app.bench.cancel("ups-monitor");
+            let _ = app.flare_update.cancel("ups-monitor");
             if let Err(err) = maint::request_shutdown(
                 app,
                 "ups-monitor",

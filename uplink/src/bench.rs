@@ -2140,6 +2140,16 @@ async fn execute(app: Arc<App>, run: BenchmarkRun, mut cancel: watch::Receiver<O
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
+    // Isolate Astrolabe in its own process group so timeout/cancel can SIGKILL descendants
+    // without leaving runaway workers or wedging the FleetLease (H-1 / L-3).
+    #[cfg(unix)]
+    #[allow(unsafe_code)]
+    unsafe {
+        cmd.pre_exec(|| {
+            libc::setpgid(0, 0);
+            Ok(())
+        });
+    }
     let mut child = match cmd.spawn() {
         Ok(c) => c,
         Err(err) => {
@@ -2156,6 +2166,8 @@ async fn execute(app: Arc<App>, run: BenchmarkRun, mut cancel: watch::Receiver<O
             return;
         }
     };
+    #[cfg(unix)]
+    let child_pgid = child.id().and_then(|p| i32::try_from(p).ok());
 
     let readers = [
         tokio::spawn(forward(
@@ -2190,8 +2202,16 @@ async fn execute(app: Arc<App>, run: BenchmarkRun, mut cancel: watch::Receiver<O
         }
     };
 
+    const READER_DRAIN_GRACE: Duration = Duration::from_secs(2);
     match outcome {
         Outcome::Cancelled(by) => {
+            #[cfg(unix)]
+            if let Some(pgid) = child_pgid {
+                #[allow(unsafe_code)]
+                unsafe {
+                    libc::kill(-pgid, libc::SIGKILL);
+                }
+            }
             let _ = child.start_kill();
             let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
             for r in &readers {
@@ -2209,6 +2229,13 @@ async fn execute(app: Arc<App>, run: BenchmarkRun, mut cancel: watch::Receiver<O
             }
         }
         Outcome::TimedOut => {
+            #[cfg(unix)]
+            if let Some(pgid) = child_pgid {
+                #[allow(unsafe_code)]
+                unsafe {
+                    libc::kill(-pgid, libc::SIGKILL);
+                }
+            }
             let _ = child.start_kill();
             let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
             for r in &readers {
@@ -2229,8 +2256,13 @@ async fn execute(app: Arc<App>, run: BenchmarkRun, mut cancel: watch::Receiver<O
             }
         }
         Outcome::Exited(res) => {
-            for r in readers {
-                let _ = r.await;
+            // Bound post-exit pipe drain so a detached descendant inheriting stdout/stderr
+            // cannot wedge bench::finish or hold FleetLease indefinitely (H-1 / L-3).
+            let deadline = tokio::time::Instant::now() + READER_DRAIN_GRACE;
+            for mut r in readers {
+                if tokio::time::timeout_at(deadline, &mut r).await.is_err() {
+                    r.abort();
+                }
             }
             match res {
                 Ok(status) if status.success() => {

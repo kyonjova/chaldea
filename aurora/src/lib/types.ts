@@ -271,11 +271,12 @@ export interface GroupsResponse {
 
 export interface HealthResponse {
 	status: string;
+	healthy?: boolean;
+	degraded_reasons?: string[];
 	version: string;
 	tls: boolean;
 	flare: {
-		program: string;
-		version: string;
+		version: string | null;
 		orbit_backend: string;
 		orbit_wire_available: boolean;
 	};
@@ -284,7 +285,6 @@ export interface HealthResponse {
 		last_sample_at?: number | null;
 		samples: number;
 		restarts: number;
-		last_error?: string | null;
 	};
 }
 

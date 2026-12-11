@@ -5,6 +5,8 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
+use crate::keys::KeyScope;
+
 use axum::extract::{Extension, Path, Query, State};
 use axum::http::StatusCode;
 use axum::response::sse::{Event, KeepAlive, Sse};
@@ -258,6 +260,8 @@ pub(super) fn spawn_child_logs_sse(
 /// Server-sent `line` events following `[comfy].log`, emitting the last 200 lines first.
 pub(super) async fn comfy_logs(
     State(app): State<Arc<App>>,
+    Extension(KeyName(key)): Extension<KeyName>,
+    Extension(scope): Extension<KeyScope>,
 ) -> Result<Sse<impl Stream<Item = Result<Event, Infallible>>>, ApiError> {
     let Some(cfg) = app.config.comfy.as_ref() else {
         return Err(ApiError(
@@ -277,7 +281,7 @@ pub(super) async fn comfy_logs(
             format!("ComfyUI log file {} does not exist", log_path.display()),
         ));
     }
-    let sse_slot = app.acquire_sse_slot()?;
+    let sse_slot = app.acquire_sse_slot(&key, scope == KeyScope::Admin)?;
     let (sender, receiver) = tokio::sync::mpsc::channel::<Event>(64);
     spawn_file_tail_sse(log_path, sender);
     let events = tokio_stream::wrappers::ReceiverStream::new(receiver).map(move |ev| {
@@ -506,6 +510,8 @@ pub(super) async fn stop_service(
 /// `docker logs -f`, `journalctl -f`, or SSH remote log follower).
 pub(super) async fn service_logs(
     State(app): State<Arc<App>>,
+    Extension(KeyName(key)): Extension<KeyName>,
+    Extension(scope): Extension<KeyScope>,
     Path(id): Path<String>,
 ) -> Result<Sse<impl Stream<Item = Result<Event, Infallible>>>, ApiError> {
     let Some(svc) = app.services.get(&id) else {
@@ -524,7 +530,8 @@ pub(super) async fn service_logs(
     let source = services::build_log_source(&svc.config, &app.config.ssh, &orbit_addrs)
         .map_err(|e| ApiError(StatusCode::NOT_FOUND, e))?;
 
-    let sse_slot = app.acquire_sse_slot()?;
+    let is_admin = scope == KeyScope::Admin;
+    let sse_slot = app.acquire_sse_slot(&key, is_admin)?;
     let mut attach_slot = None;
     let (sender, receiver) = tokio::sync::mpsc::channel::<Event>(64);
     match source {
@@ -532,7 +539,7 @@ pub(super) async fn service_logs(
             spawn_file_tail_sse(log_path, sender);
         }
         LogSource::Command(mut cmd) => {
-            attach_slot = Some(app.acquire_attach_slot()?);
+            attach_slot = Some(app.acquire_attach_slot(&key, is_admin)?);
             let child = cmd.spawn().map_err(|e| {
                 ApiError(
                     StatusCode::BAD_GATEWAY,

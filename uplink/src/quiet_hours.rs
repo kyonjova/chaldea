@@ -763,8 +763,9 @@ fn cluster_busy_reason(app: &App) -> Option<&'static str> {
     {
         return Some("download running");
     }
+    // Catches synchronous leased mutations (e.g. model delete, core relocate, cores remove/gc).
     if app.fleet_lease.current().is_some() {
-        return Some("cluster operation active");
+        return Some("storage or cluster mutation active");
     }
     None
 }
@@ -1298,8 +1299,9 @@ impl Drop for ResetBoolOnDrop {
 /// Immediately unload all running Flare groups & controllable auxiliary services during a UPS
 /// power outage (runtime stop ONLY — never deletes weights, FLARE cores, or saved groups).
 /// Uses a short 10s drain with `force: true` so battery draw drops rapidly even if a request
-/// was mid-flight. Returns `(stopped_saved_groups, stopped_services)`.
-pub(crate) async fn unload_for_ups(app: &Arc<App>) -> (Vec<String>, Vec<String>) {
+/// was mid-flight. Returns `(stopped_saved_groups, stopped_services, had_errors)` so the UPS
+/// state machine can retry if any workload failed to stop cleanly (C1).
+pub(crate) async fn unload_for_ups(app: &Arc<App>) -> (Vec<String>, Vec<String>, bool) {
     let _guard = app.quiet_hours.run_lock.clone().lock_owned().await;
     app.quiet_hours.running_now.store(true, Ordering::Relaxed);
     let _reset = ResetBoolOnDrop(app.quiet_hours.running_now.clone());
@@ -1309,13 +1311,14 @@ pub(crate) async fn unload_for_ups(app: &Arc<App>) -> (Vec<String>, Vec<String>)
             Ok(v) => v,
             Err(err) => {
                 tracing::warn!(error = %err, "UPS outage unload probe failed");
-                return (Vec::new(), Vec::new());
+                return (Vec::new(), Vec::new(), true);
             }
         };
     if !any_active {
-        return (Vec::new(), Vec::new());
+        return (Vec::new(), Vec::new(), false);
     }
 
+    let mut had_errors = false;
     let mut stopped_services = Vec::new();
     for svc_id in &running_services {
         let res = if svc_id == "comfy" && app.config.comfy.is_some() {
@@ -1323,11 +1326,21 @@ pub(crate) async fn unload_for_ups(app: &Arc<App>) -> (Vec<String>, Vec<String>)
         } else {
             control::service_stop(app, svc_id, "ups-monitor", true).await
         };
-        if let Ok(op) = res
-            && let Some(done) = wait_for_operation(app, op.id, DEFAULT_OP_WAIT_TIMEOUT).await
-            && done.state == OperationState::Succeeded
-        {
-            stopped_services.push(svc_id.clone());
+        match res {
+            Ok(op) => {
+                if let Some(done) = wait_for_operation(app, op.id, DEFAULT_OP_WAIT_TIMEOUT).await
+                    && done.state == OperationState::Succeeded
+                {
+                    stopped_services.push(svc_id.clone());
+                } else {
+                    had_errors = true;
+                }
+            }
+            Err(control::Refusal::State(_) | control::Refusal::NotConfigured(_)) => {}
+            Err(err) => {
+                tracing::warn!(service = %svc_id, error = ?err, "UPS service stop failed");
+                had_errors = true;
+            }
         }
     }
 
@@ -1353,15 +1366,26 @@ pub(crate) async fn unload_for_ups(app: &Arc<App>) -> (Vec<String>, Vec<String>)
     };
     let mut stopped_saved = Vec::new();
     for g in to_stop {
-        if let Ok(op) = control::stop(app, &g, "ups-monitor", opts).await
-            && let Some(done) = wait_for_operation(app, op.id, DEFAULT_OP_WAIT_TIMEOUT).await
-            && done.state == OperationState::Succeeded
-            && saved_set.contains(g.as_str())
-        {
-            stopped_saved.push(g);
+        match control::stop(app, &g, "ups-monitor", opts).await {
+            Ok(op) => {
+                if let Some(done) = wait_for_operation(app, op.id, DEFAULT_OP_WAIT_TIMEOUT).await
+                    && done.state == OperationState::Succeeded
+                {
+                    if saved_set.contains(g.as_str()) {
+                        stopped_saved.push(g);
+                    }
+                } else {
+                    had_errors = true;
+                }
+            }
+            Err(control::Refusal::State(_)) => {}
+            Err(err) => {
+                tracing::warn!(group = %g, error = ?err, "UPS group stop failed");
+                had_errors = true;
+            }
         }
     }
-    (stopped_saved, stopped_services)
+    (stopped_saved, stopped_services, had_errors)
 }
 
 /// Optionally resume saved group(s) & auxiliary service(s) after utility mains power has

@@ -167,35 +167,55 @@ async function readAuthFile(): Promise<StoredAuth | null> {
 	return null;
 }
 
+let warnedShortXffDepth = false;
+
+export function parseXffDepth(): number | null {
+	const raw = process.env.XFF_DEPTH?.trim();
+	if (!raw) return 1;
+	if (!/^\d+$/.test(raw)) return null;
+	const parsed = Number.parseInt(raw, 10);
+	return parsed >= 1 && parsed <= 32 ? parsed : null;
+}
+
 export function getClientIp(event: RequestEvent): string {
-	try {
-		const addr = event.getClientAddress();
-		if (addr) return addr;
-	} catch {
-		// Adapter may not expose getClientAddress in unit tests
-	}
-	// Only consult X-Forwarded-For when ADDRESS_HEADER is explicitly configured for a
-	// reverse-proxy deployment (P-5); never trust client-supplied headers on direct exposure.
+	// Only consult ADDRESS_HEADER when explicitly configured for a non-bypassable reverse-proxy
+	// deployment (P-5); never trust client-supplied headers on direct exposure.
+	// Validate ADDRESS_HEADER + XFF_DEPTH directly BEFORE falling back to getClientAddress() so
+	// short-hop headers and invalid XFF_DEPTH values fail closed consistently (H-2 / L-2).
 	const addrHeader = process.env.ADDRESS_HEADER?.trim().toLowerCase();
 	if (addrHeader) {
+		const depth = parseXffDepth();
+		if (depth === null) {
+			return MISSING_ADDRESS_HEADER_IP;
+		}
 		const raw = event.request.headers.get(addrHeader);
 		if (raw) {
 			const parts = raw
 				.split(',')
 				.map((s) => s.trim())
 				.filter(Boolean);
-			const depth = Math.max(1, Number.parseInt(process.env.XFF_DEPTH ?? '1', 10) || 1);
 			if (parts.length >= depth) {
 				const picked = parts[parts.length - depth];
 				if (picked) return picked;
 			}
-			// Fewer entries than configured XFF_DEPTH (cannot trust leftmost client-controlled hop):
-			// fail closed into the missing-header bucket rather than trusting parts[0].
+			if (!warnedShortXffDepth) {
+				warnedShortXffDepth = true;
+				console.warn(
+					`[aurora] ${addrHeader} had ${parts.length} hop(s) but XFF_DEPTH=${depth}; failing closed. ` +
+						'Ensure XFF_DEPTH matches your exact reverse-proxy hop count and Aurora port 3000 is not directly reachable.'
+				);
+			}
 			return MISSING_ADDRESS_HEADER_IP;
 		}
 		// ADDRESS_HEADER is configured for a reverse proxy but the header is absent: fail closed
 		// instead of sharing the `'unknown'` bucket (S-3).
 		return MISSING_ADDRESS_HEADER_IP;
+	}
+	try {
+		const addr = event.getClientAddress();
+		if (addr) return addr;
+	} catch {
+		// Adapter may not expose getClientAddress in unit tests
 	}
 	return 'unknown';
 }

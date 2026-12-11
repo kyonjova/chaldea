@@ -542,10 +542,28 @@ impl Control {
         {
             return Err(Refusal::Busy(Box::new(running.clone())));
         }
-        let lease = app
-            .fleet_lease
-            .try_acquire("control", format!("{kind} {group}"))
-            .map_err(|h| Refusal::State(format!("fleet is busy: {} ({})", h.owner, h.reason)))?;
+        let is_ups_emergency_stop = key == "ups-monitor"
+            && matches!(
+                kind,
+                OperationKind::Stop | OperationKind::ComfyStop | OperationKind::ServiceStop
+            );
+        let lease = if is_ups_emergency_stop {
+            let (guard, prev) = app
+                .fleet_lease
+                .preempt("control", format!("{kind} {group} (UPS)"));
+            if let Some(prev) = prev {
+                tracing::warn!(
+                    prev_owner = prev.owner,
+                    prev_reason = %prev.reason,
+                    "UPS emergency unload preempted active fleet lease"
+                );
+            }
+            guard
+        } else {
+            app.fleet_lease
+                .try_acquire("control", format!("{kind} {group}"))
+                .map_err(|h| Refusal::State(format!("fleet is busy: {} ({})", h.owner, h.reason)))?
+        };
         let id = self.next.fetch_add(1, Ordering::Relaxed) + 1;
         let mut log = Vec::new();
         if let Some(w) = &warning {
