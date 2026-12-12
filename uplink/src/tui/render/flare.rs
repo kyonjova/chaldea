@@ -1,0 +1,943 @@
+use super::*;
+
+pub(super) fn render_flare_panel(
+    ctx: &RenderCtx<'_>,
+    width: usize,
+    max_rows: usize,
+) -> Vec<String> {
+    let t = ctx.theme;
+    let st = ctx.state;
+    let inner_w = width.saturating_sub(4).max(30);
+
+    let Some((group_name, grp)) = st.featured_group() else {
+        let mut body = Vec::new();
+        if let Some(op) = st.operation.as_ref().filter(|o| o.state == "running") {
+            body.push(format!(
+                "{}{}▸ {} {}{} — phase: {}{}{}  {}[x] cancel  [l] logs{}",
+                fg(t.amber),
+                BOLD,
+                op.kind,
+                op.group,
+                RESET,
+                fg(t.aqua),
+                op.phase,
+                RESET,
+                fg(t.muted),
+                RESET
+            ));
+            let skip = op.log.len().saturating_sub(3);
+            for ln in op.log.iter().skip(skip) {
+                body.push(format!(
+                    "  {}{}{}",
+                    fg(t.muted),
+                    clip_plain(ln, inner_w.saturating_sub(2)),
+                    RESET
+                ));
+            }
+        } else {
+            let saved_names: Vec<&str> = st.saved_groups.iter().map(|g| g.name.as_str()).collect();
+            let list = if saved_names.is_empty() {
+                "no saved groups loaded yet".to_owned()
+            } else {
+                format!("saved groups: {}", saved_names.join(" · "))
+            };
+            body.push(format!(
+                "{}No model group is currently serving on this cluster.{}",
+                fg(t.subtext),
+                RESET
+            ));
+            body.push(format!(
+                "{}{list} — press {}[m]{} to start a model{}",
+                fg(t.muted),
+                fg(t.aqua),
+                fg(t.muted),
+                RESET
+            ));
+            if let Some(crash) = &st.last_crash {
+                let detail = if crash.likely_oom {
+                    "OOM (exit 137)".to_owned()
+                } else if let Some(reason) = &crash.reason {
+                    reason.clone()
+                } else {
+                    crash
+                        .exit
+                        .map(|c| format!("exit {c}"))
+                        .unwrap_or_else(|| "unexpected exit".to_owned())
+                };
+                body.push(format!(
+                    "{}{}⚠ last crash:{} {} ({detail}){}",
+                    fg(t.crimson),
+                    BOLD,
+                    RESET,
+                    crash.group,
+                    RESET
+                ));
+            }
+        }
+        return draw_card(
+            &format!(" {}◇ FLARE ENGINE{} ", fg(t.muted), RESET),
+            "",
+            &body,
+            width,
+            t.border,
+        );
+    };
+
+    render_active_flare_card(ctx, group_name, grp, width, max_rows, inner_w)
+}
+
+fn render_active_flare_card(
+    ctx: &RenderCtx<'_>,
+    group_name: &str,
+    grp: &LiveGroupView,
+    width: usize,
+    max_rows: usize,
+    inner_w: usize,
+) -> Vec<String> {
+    let t = ctx.theme;
+    let latest = grp.latest.as_ref();
+    let detail = grp.detail.as_ref();
+
+    let model_id = detail
+        .map(|d| d.model.id.as_str())
+        .filter(|s| !s.is_empty())
+        .or(grp.model.as_deref())
+        .unwrap_or(group_name);
+
+    let dec_val = latest.map(|p| p.generation_tps).unwrap_or(0.0);
+    let pre_val = latest.map(|p| p.prefill_tps).unwrap_or(0.0);
+    let active_reqs = latest.map(|p| p.active).unwrap_or(0);
+    let is_busy = active_reqs > 0 || dec_val > 1.0 || pre_val > 1.0;
+
+    let pulse = 0.5 + 0.5 * ((ctx.now_s * 4.5) as f32).sin();
+    let dot_col = if !grp.serving {
+        t.amber
+    } else if is_busy {
+        lerp_rgb(t.aqua, t.specular, pulse * 0.6)
+    } else {
+        t.ok
+    };
+    let clipped_model = clip_plain(model_id, inner_w.saturating_sub(44).max(16));
+    let model_text = if is_busy && !ctx.paused {
+        animated_gradient_text(&clipped_model, &t.brand, t.specular, ctx.now_s, 0.45, true)
+    } else {
+        gradient_text(&clipped_model, &t.brand, true)
+    };
+    let arrows = if is_busy && !ctx.paused {
+        format!(" {}", render_arrow_stream(t, t.aqua, ctx.now_s, 3))
+    } else {
+        String::new()
+    };
+    let is_pure_diffusion = detail.is_some_and(|d| d.model.is_pure_diffusion());
+    let is_omni = detail.is_some_and(|d| d.model.is_omni());
+    let modality_badge = if is_pure_diffusion {
+        format!(" {}[DIFFUSION]{}", fg(t.violet), RESET)
+    } else if is_omni {
+        format!(" {}[OMNI]{}", fg(t.aqua), RESET)
+    } else {
+        String::new()
+    };
+
+    let active_groups = ctx.state.active_groups();
+    let multi_badge = if active_groups.len() > 1 {
+        let idx = ctx
+            .state
+            .selected_group
+            .as_deref()
+            .and_then(|sel| active_groups.iter().position(|(n, _)| *n == sel))
+            .unwrap_or(0)
+            + 1;
+        format!(
+            " {}[{}/{} Tab]{}",
+            fg(t.subtext),
+            idx,
+            active_groups.len(),
+            RESET
+        )
+    } else {
+        String::new()
+    };
+    let title = format!(
+        " {}{}✦{} {}{}{}{} ",
+        fg(dot_col),
+        BOLD,
+        RESET,
+        model_text,
+        modality_badge,
+        arrows,
+        multi_badge
+    );
+
+    let mut meta = Vec::new();
+    if let Some(d) = detail {
+        if let Some(res) = d.model.default_resolution.as_deref() {
+            meta.push(res.to_owned());
+        }
+        if !is_pure_diffusion && let Some(ctx_len) = d.model.max_model_len {
+            meta.push(format!("ctx {}", fmt_compact_int(ctx_len as f64)));
+        }
+        if !is_pure_diffusion && let Some(chunk) = d.model.prefill_chunk_size {
+            meta.push(format!("chunk {}", fmt_compact_int(chunk as f64)));
+        }
+    }
+    if let Some(url) = ctx.state.group_urls.get(group_name) {
+        meta.push(url.trim_start_matches("http://").to_owned());
+    }
+    if !grp.ranks.is_empty() {
+        let ranks: Vec<String> = grp
+            .ranks
+            .iter()
+            .map(|r| format!("r{}:{}", r.rank, r.node))
+            .collect();
+        meta.push(ranks.join(" "));
+    }
+    let rtag = format!(" {}{}{} ", fg(t.muted), meta.join(" · "), RESET);
+
+    let mut body = Vec::new();
+
+    if !grp.serving {
+        body.push(format!(
+            "{}{}◐ loading {group_name}{} {}({}) — press {}[l]{} logs  {}[x]{} cancel{}",
+            fg(t.amber),
+            BOLD,
+            RESET,
+            fg(t.muted),
+            grp.launch,
+            fg(t.aqua),
+            fg(t.muted),
+            fg(t.aqua),
+            fg(t.muted),
+            RESET
+        ));
+        if let Some(op) = ctx
+            .state
+            .operation
+            .as_ref()
+            .filter(|o| o.state == "running")
+        {
+            let skip = op.log.len().saturating_sub(3);
+            for ln in op.log.iter().skip(skip) {
+                body.push(format!(
+                    "  {}{}{}",
+                    fg(t.muted),
+                    clip_plain(ln, inner_w.saturating_sub(2)),
+                    RESET
+                ));
+            }
+        }
+        return draw_card(&title, &rtag, &body, width, t.amber);
+    }
+
+    // 1. KPI pills
+    let dec_col = if dec_val > 1.0 { t.aqua } else { t.muted };
+    let per_req = if active_reqs > 0 && dec_val > 0.0 {
+        format!(" ({:.1}/req)", dec_val / active_reqs as f64)
+    } else {
+        String::new()
+    };
+    let dec_tail = if let Some(pk) = grp.peaks.generation_tps {
+        format!(" · pk {}", fmt_num(pk.value))
+    } else if let Some(d) = detail {
+        format!(" · 1m {}", fmt_num(d.tps_1m))
+    } else {
+        String::new()
+    };
+    let p_dec = render_pill(
+        &format!(
+            "{}DEC{} {}{}{} tok/s{}{}{per_req}{dec_tail}{}",
+            fg(t.subtext),
+            RESET,
+            fg(dec_col),
+            BOLD,
+            fmt_num(dec_val),
+            RESET,
+            fg(t.muted),
+            RESET,
+        ),
+        if is_busy { t.hero_bg } else { t.pill_bg },
+        ctx.caps,
+        false,
+    );
+
+    let pre_col = if pre_val > 10.0 { t.amber } else { t.subtext };
+    let pre_tail = grp
+        .peaks
+        .prefill_tps
+        .map(|pk| format!(" pk {}", fmt_num(pk.value)))
+        .unwrap_or_default();
+    let p_pre = render_pill(
+        &format!(
+            "{}PRE{} {}{}{} tok/s{}{}{pre_tail}{}",
+            fg(t.subtext),
+            RESET,
+            fg(pre_col),
+            BOLD,
+            fmt_num(pre_val),
+            RESET,
+            fg(t.muted),
+            RESET,
+        ),
+        t.pill_bg,
+        ctx.caps,
+        false,
+    );
+
+    let verify_sps = latest.map(|p| p.verify_per_second).unwrap_or(0.0);
+    let step_txt = match (detail.and_then(|d| d.step_ms), verify_sps > 0.05) {
+        (Some(ms), true) => format!("{ms:.1}ms ({}/s)", fmt_num(verify_sps)),
+        (Some(ms), false) => format!("{ms:.1}ms"),
+        (None, true) => format!("{}/s", fmt_num(verify_sps)),
+        (None, false) => "--".to_owned(),
+    };
+    let ttft_txt = match latest.and_then(|p| p.first_response_median_seconds) {
+        Some(s) if s < 1.0 => format!("{:.0}ms", s * 1000.0),
+        Some(s) => format!("{s:.2}s"),
+        None => "--".to_owned(),
+    };
+    let p_lat = render_pill(
+        &format!(
+            "{}STEP{} {}{}{}{} {}·{} {}TTFT{} {}{}{}{}",
+            fg(t.subtext),
+            RESET,
+            fg(t.text),
+            BOLD,
+            step_txt,
+            RESET,
+            fg(t.sep),
+            RESET,
+            fg(t.subtext),
+            RESET,
+            fg(t.ok),
+            BOLD,
+            ttft_txt,
+            RESET
+        ),
+        t.pill_bg,
+        ctx.caps,
+        false,
+    );
+
+    let max_conc = detail.and_then(|d| d.max_concurrency);
+    let pending = latest.map(|p| p.pending).unwrap_or(0);
+    let completed = latest.map(|p| p.completed).unwrap_or(0);
+    let failed = latest.map(|p| p.failed).unwrap_or(0);
+    let conc_col = if active_reqs > 0 {
+        let f = max_conc
+            .filter(|&m| m > 0)
+            .map(|m| active_reqs as f32 / m as f32)
+            .unwrap_or(0.5);
+        sample_gradient(&t.usage, f)
+    } else {
+        t.muted
+    };
+    let conc_txt = match max_conc {
+        Some(m) => format!("{active_reqs}/{m}"),
+        None => format!("{active_reqs}"),
+    };
+    let pend = if pending > 0 {
+        format!(" {}+{pending}q{}", fg(t.amber), RESET)
+    } else {
+        String::new()
+    };
+    let p_req = render_pill(
+        &format!(
+            "{}REQ{} {}{}{conc_txt}{}{} {}✓{completed} ✕{failed}{}",
+            fg(t.subtext),
+            RESET,
+            fg(conc_col),
+            BOLD,
+            RESET,
+            pend,
+            fg(t.muted),
+            RESET
+        ),
+        t.pill_bg,
+        ctx.caps,
+        false,
+    );
+
+    if is_pure_diffusion {
+        let diff = detail.and_then(|d| d.diffusion.as_ref());
+        let gen_total = diff.map_or(0, |df| df.images_generations_total);
+        let edit_total = diff.map_or(0, |df| df.images_edits_total);
+        let p_img = render_pill(
+            &format!(
+                "{}IMG{} {}{}{gen_total}{} gen {}·{} {}{}{edit_total}{} edit",
+                fg(t.subtext),
+                RESET,
+                fg(t.violet),
+                BOLD,
+                RESET,
+                fg(t.sep),
+                RESET,
+                fg(t.aqua),
+                BOLD,
+                RESET,
+            ),
+            if is_busy { t.hero_bg } else { t.pill_bg },
+            ctx.caps,
+            false,
+        );
+        let kpi_row = format!("{p_img} {p_lat} {p_req}");
+        if visible_len(&kpi_row) <= inner_w {
+            body.push(kpi_row);
+        } else {
+            body.push(format!("{p_img} {p_req}"));
+            body.push(p_lat);
+        }
+    } else {
+        let kpi_row = format!("{p_dec} {p_pre} {p_lat} {p_req}");
+        if visible_len(&kpi_row) <= inner_w {
+            body.push(kpi_row);
+        } else {
+            body.push(format!("{p_dec} {p_pre}"));
+            body.push(format!("{p_lat} {p_req}"));
+        }
+
+        // 2. Live decode tok/s waveform
+        let dec_hist: Vec<f32> = ctx
+            .state
+            .decode_hist
+            .get(group_name)
+            .map(|d| d.iter().map(|&v| v as f32).collect())
+            .unwrap_or_default();
+        let peak_obs = grp
+            .peaks
+            .generation_tps
+            .map(|p| p.value as f32)
+            .unwrap_or(0.0)
+            .max(dec_hist.iter().copied().fold(dec_val as f32, f32::max));
+        let scale = peak_obs.max(50.0);
+        let wf_rows = if max_rows >= 11 { 2 } else { 1 };
+        let wf_w = inner_w.saturating_sub(20).max(14);
+        let wave_data = if dec_hist.is_empty() {
+            vec![dec_val as f32]
+        } else {
+            dec_hist
+        };
+        for (ri, wl) in render_waveform(t, &wave_data, wf_w, scale, wf_rows)
+            .into_iter()
+            .enumerate()
+        {
+            let lbl = if ri == 0 {
+                format!(
+                    "{}{}TOK/S{} {}pk {:>6}{} ",
+                    fg(t.subtext),
+                    BOLD,
+                    RESET,
+                    fg(t.muted),
+                    fmt_num(peak_obs as f64),
+                    RESET
+                )
+            } else {
+                format!(
+                    "{}REUSE {:>7}/s{} ",
+                    fg(t.muted),
+                    fmt_num(latest.map(|p| p.reused_tps).unwrap_or(0.0)),
+                    RESET
+                )
+            };
+            body.push(format!("{lbl}{wl}"));
+        }
+    }
+
+    // 3. Stacked KV cache bar (suppressed for zero-KV pure-diffusion cores)
+    if !is_pure_diffusion
+        && let Some(p) = latest
+        && p.kv_total_tokens > 0
+    {
+        let total = p.kv_total_tokens as f64;
+        let cached = p.kv_cached_tokens as f64;
+        let active = p
+            .kv_total_tokens
+            .saturating_sub(p.kv_free_tokens)
+            .saturating_sub(p.kv_cached_tokens) as f64;
+        let a_f = (active / total) as f32;
+        let c_f = (cached / total) as f32;
+        let kv_bar_w = inner_w.saturating_sub(56).clamp(12, 32);
+        let kv_bar = render_stacked_kv_bar(t, a_f, c_f, kv_bar_w);
+        let hit_tail = if let Some(d) = detail {
+            let hit_s = d
+                .cache_hit_rate
+                .map(|r| format!("{:.1}%", r * 100.0))
+                .unwrap_or_else(|| "--".to_owned());
+            let hit_col = if d.cache_hit_rate.unwrap_or(0.0) >= 0.5 {
+                t.ok
+            } else {
+                t.subtext
+            };
+            format!(
+                " · hit {}{}{hit_s}{} {}({} ckpt){}",
+                fg(hit_col),
+                BOLD,
+                RESET,
+                fg(t.muted),
+                d.checkpoints,
+                RESET
+            )
+        } else {
+            String::new()
+        };
+        let mut kv_row = format!(
+            "{}{}KV   {} {} {}{}█{}{} {}{}▓{}{}/{}{}{}{hit_tail}",
+            fg(t.subtext),
+            BOLD,
+            RESET,
+            kv_bar,
+            fg(t.amber),
+            BOLD,
+            fmt_compact_int(active),
+            RESET,
+            fg(t.ok),
+            BOLD,
+            fmt_compact_int(cached),
+            RESET,
+            fg(t.muted),
+            fmt_compact_int(total),
+            RESET
+        );
+        // Optional lossless KV-cache codec badge (only when enabled in Flare).
+        if let Some(codec) = detail.and_then(|d| d.kv_codec.as_ref()) {
+            let tag = match codec.placement.as_str() {
+                "gpu" => "rANS",
+                "cpu" => "Zstd",
+                other => other,
+            };
+            let ratio = codec
+                .compression_ratio
+                .map(|r| format!(" {r:.2}x"))
+                .unwrap_or_default();
+            let err_mark = if codec.verification_failures > 0 || codec.failed_windows > 0 {
+                format!("{}{}!{}", fg(t.crimson), BOLD, RESET)
+            } else {
+                String::new()
+            };
+            let cand = format!(
+                "{kv_row}  {}· {}{}{tag}{ratio}{}{err_mark}",
+                fg(t.sep),
+                fg(t.violet),
+                BOLD,
+                RESET
+            );
+            if visible_len(&cand) <= inner_w {
+                kv_row = cand;
+            }
+        }
+        // Highlight the tightest node's free memory across this group's ranks (Flare sizes KV from
+        // the tightest rank in the group).
+        let rank_nodes: Vec<&str> = grp.ranks.iter().map(|r| r.node.as_str()).collect();
+        let relevant_min = ctx
+            .state
+            .nodes
+            .iter()
+            .filter(|n| {
+                n.reachable && (rank_nodes.is_empty() || rank_nodes.contains(&n.name.as_str()))
+            })
+            .filter_map(|n| n.memory_free.map(|f| (n.name.as_str(), f)))
+            .min_by_key(|&(_, f)| f);
+        let relevant_count = ctx
+            .state
+            .nodes
+            .iter()
+            .filter(|n| {
+                n.reachable && (rank_nodes.is_empty() || rank_nodes.contains(&n.name.as_str()))
+            })
+            .count();
+        if relevant_count >= 2
+            && let Some((min_name, min_free)) = relevant_min
+        {
+            let warn_col = if min_free < (8u64 << 30) {
+                t.coral
+            } else {
+                t.muted
+            };
+            let cand = format!(
+                "{kv_row}  {}· min free {}{}{} @ {min_name}{}",
+                fg(t.sep),
+                fg(warn_col),
+                fmt_bytes_gib(min_free),
+                fg(t.muted),
+                RESET
+            );
+            if visible_len(&cand) <= inner_w {
+                kv_row = cand;
+            }
+        }
+        body.push(kv_row);
+    }
+
+    // 3b. Diffusion / Omni capability & graph launch row (`#952`)
+    if let Some(d) = detail
+        && (is_pure_diffusion || is_omni)
+    {
+        let tag = if is_pure_diffusion { "DIFF" } else { "OMNI" };
+        let tag_col = if is_pure_diffusion { t.violet } else { t.aqua };
+        let mut row = format!("{}{}{tag:<4}{} ", fg(t.subtext), BOLD, RESET,);
+        let sep = format!(" {}·{} ", fg(t.sep), RESET);
+        let mut parts: Vec<String> = Vec::new();
+        if let Some(mod_str) = d.model.modality.as_deref() {
+            parts.push(format!("{}{}{mod_str}{}", fg(tag_col), BOLD, RESET));
+        }
+        if !d.model.resolutions.is_empty() {
+            let shown: Vec<&str> = d
+                .model
+                .resolutions
+                .iter()
+                .take(3)
+                .map(String::as_str)
+                .collect();
+            let extra = if d.model.resolutions.len() > 3 {
+                format!(" +{}", d.model.resolutions.len() - 3)
+            } else {
+                String::new()
+            };
+            parts.push(format!("{}{}{extra}{}", fg(t.text), shown.join(","), RESET));
+        }
+        if d.model.image_editing {
+            parts.push(format!("{}{}edit{}", fg(t.ok), BOLD, RESET));
+        }
+        if let Some(steps) = &d.model.steps {
+            parts.push(format!(
+                "{}steps {} ({}-{}){}",
+                fg(t.muted),
+                steps.default,
+                steps.min,
+                steps.max,
+                RESET
+            ));
+        }
+        if let Some(df) = &d.diffusion {
+            if !is_pure_diffusion && (df.images_generations_total > 0 || df.images_edits_total > 0)
+            {
+                parts.push(format!(
+                    "{}img gen:{} edit:{}{}",
+                    fg(t.aqua),
+                    df.images_generations_total,
+                    df.images_edits_total,
+                    RESET
+                ));
+            }
+            if df.encode_launches > 0 || df.denoise_launches > 0 || df.decode_launches > 0 {
+                parts.push(format!(
+                    "{}graphs enc:{} den:{} dec:{}{}",
+                    fg(t.muted),
+                    fmt_compact_int(df.encode_launches as f64),
+                    fmt_compact_int(df.denoise_launches as f64),
+                    fmt_compact_int(df.decode_launches as f64),
+                    RESET
+                ));
+            }
+        }
+        let mut first = true;
+        for bit in parts {
+            let cand = if first {
+                format!("{row}{bit}")
+            } else {
+                format!("{row}{sep}{bit}")
+            };
+            if first || visible_len(&cand) <= inner_w {
+                row = cand;
+                first = false;
+            }
+        }
+        body.push(row);
+    }
+
+    // 4. Optional DRAM/NVMe host cache row (from Prometheus detail)
+    if let Some(d) = detail
+        && (d.host_cache_mem_bytes > 0
+            || d.host_cache_disk_bytes > 0
+            || d.host_cache_in_bps > 0.0
+            || d.host_cache_out_bps > 0.0)
+    {
+        let in_mb = d.host_cache_in_bps / (1024.0 * 1024.0);
+        let out_mb = d.host_cache_out_bps / (1024.0 * 1024.0);
+        body.push(format!(
+            "{}{}HOST {} {}DRAM {}{} · {}NVMe {}{} · {}↓{in_mb:.0} MB/s ↑{out_mb:.0} MB/s{}",
+            fg(t.subtext),
+            BOLD,
+            RESET,
+            fg(t.aqua),
+            fmt_bytes_gib(d.host_cache_mem_bytes),
+            RESET,
+            fg(t.blue),
+            fmt_bytes_gib(d.host_cache_disk_bytes),
+            RESET,
+            fg(t.muted),
+            RESET
+        ));
+    }
+
+    // 4b. Dynamic Engram / PLE embedding table telemetry (only shown for models with Engram/PLE tables)
+    if let Some(eg) = detail.and_then(|d| d.engram.as_ref()) {
+        let mode_lbl = match (eg.storage.as_str(), eg.resident_scales) {
+            ("disk", true) => "DISK+SCALES",
+            ("disk", false) => "DISK",
+            _ => "RAM",
+        };
+        let mode_col = if eg.storage == "disk" { t.amber } else { t.ok };
+        let mut row = format!(
+            "{}{}ENGR {} {}{}{mode_lbl}{}",
+            fg(t.subtext),
+            BOLD,
+            RESET,
+            fg(mode_col),
+            BOLD,
+            RESET
+        );
+        let sep = format!(" {}·{} ", fg(t.sep), RESET);
+        let mut parts: Vec<String> = Vec::new();
+        if eg.storage == "disk" {
+            let hit = eg.row_cache_live_hit_rate.or(eg.row_cache_hit_rate);
+            if let Some(hr) = hit {
+                let hc = if hr >= 0.65 {
+                    t.ok
+                } else if hr >= 0.40 {
+                    t.amber
+                } else {
+                    t.coral
+                };
+                let fill = if eg.row_cache_capacity_rows > 0 {
+                    let f = eg.row_cache_resident_rows as f32 / eg.row_cache_capacity_rows as f32;
+                    format!("{} ", render_gauge(t, f, 8, None))
+                } else {
+                    String::new()
+                };
+                parts.push(format!(
+                    "{fill}{}{}{:.1}%{} {}hit{}",
+                    fg(hc),
+                    BOLD,
+                    hr * 100.0,
+                    RESET,
+                    fg(t.muted),
+                    RESET
+                ));
+            }
+            if let Some(ms) = eg.avg_gather_ms {
+                let g_rate = if eg.gathers_per_sec >= 0.5 {
+                    format!(" ({}/s)", fmt_num(eg.gathers_per_sec))
+                } else {
+                    String::new()
+                };
+                parts.push(format!(
+                    "{}{}{ms:.2}ms/g{}{}{g_rate}{}",
+                    fg(t.text),
+                    BOLD,
+                    RESET,
+                    fg(t.muted),
+                    RESET
+                ));
+            }
+            if eg.disk_read_bps > 0.0 || eg.disk_read_iops > 0.0 {
+                let wait = eg
+                    .disk_wait_ms
+                    .map(|w| format!(" w:{w:.2}ms"))
+                    .unwrap_or_default();
+                parts.push(format!(
+                    "{}NVMe {}/s{} {}({:.0} IOPS{wait}){}",
+                    fg(t.aqua),
+                    fmt_bps(eg.disk_read_bps),
+                    RESET,
+                    fg(t.muted),
+                    eg.disk_read_iops,
+                    RESET
+                ));
+            }
+            if eg.row_cache_bytes > 0 || eg.resident_scale_bytes > 0 {
+                let mem = if eg.resident_scale_bytes > 0 {
+                    format!(
+                        "{}+{} sc",
+                        fmt_bytes_gib(eg.row_cache_bytes),
+                        fmt_bytes_gib(eg.resident_scale_bytes)
+                    )
+                } else {
+                    fmt_bytes_gib(eg.row_cache_bytes)
+                };
+                parts.push(format!("{}cache {mem}{}", fg(t.muted), RESET));
+            }
+            if eg.prefetch_rows_loaded_total > 0 || eg.prefetch_errors_total > 0 {
+                let err_s = if eg.prefetch_errors_total > 0 {
+                    format!(
+                        " {}{}err:{}{}",
+                        fg(t.crimson),
+                        BOLD,
+                        eg.prefetch_errors_total,
+                        RESET
+                    )
+                } else {
+                    String::new()
+                };
+                parts.push(format!(
+                    "{}pre {}/s{}{err_s}",
+                    fg(t.muted),
+                    fmt_num(eg.prefetch_rows_per_sec),
+                    RESET
+                ));
+            }
+        } else {
+            if let Some(ms) = eg.avg_gather_ms {
+                parts.push(format!("{}{}{ms:.2}ms/g{}", fg(t.text), BOLD, RESET));
+            }
+            parts.push(format!(
+                "{}{}/s ({} gathers){}",
+                fg(t.muted),
+                fmt_num(eg.gathers_per_sec),
+                fmt_compact_int(eg.gathers_total as f64),
+                RESET
+            ));
+        }
+        for bit in parts {
+            let cand = format!("{row}{sep}{bit}");
+            if visible_len(&cand) <= inner_w {
+                row = cand;
+            }
+        }
+        body.push(row);
+    }
+
+    // 5. MTP speculative decoding & CUDA graphs (rich Prometheus detail, fallback to Orbit rates)
+    if let Some(d) = detail
+        && (d.draft_rounds > 0 || !d.mtp_depths.is_empty())
+    {
+        let tps_s = d
+            .mean_toks_per_step
+            .map(|v| format!("{v:.2} tok/step"))
+            .unwrap_or_else(|| "--".to_owned());
+        let acc_s = d
+            .mtp_accept_rate
+            .map(|v| format!("{:.1}% accept", v * 100.0))
+            .unwrap_or_else(|| "--".to_owned());
+        let g_str = if d.graphs.is_empty() {
+            String::new()
+        } else {
+            let bits: Vec<String> = d
+                .graphs
+                .iter()
+                .take(4)
+                .map(|(k, v)| format!("{k}:{}", fmt_compact_int(*v as f64)))
+                .collect();
+            format!("  {}graphs {}{}", fg(t.muted), bits.join(" · "), RESET)
+        };
+        body.push(format!(
+            "{}{}MTP  {} {}{}{tps_s}{} {}·{} {}{}{acc_s}{} {}({} rounds){}{g_str}",
+            fg(t.subtext),
+            BOLD,
+            RESET,
+            fg(t.violet),
+            BOLD,
+            RESET,
+            fg(t.sep),
+            RESET,
+            fg(t.ok),
+            BOLD,
+            RESET,
+            fg(t.muted),
+            fmt_compact_int(d.draft_rounds as f64),
+            RESET
+        ));
+        if !d.mtp_depths.is_empty() {
+            let cells: Vec<String> = d
+                .mtp_depths
+                .iter()
+                .map(|dp| {
+                    let col = if dp.rate >= 0.55 {
+                        t.ok
+                    } else if dp.rate >= 0.35 {
+                        t.aqua
+                    } else if dp.rate >= 0.20 {
+                        t.amber
+                    } else {
+                        t.muted
+                    };
+                    let idx = ((dp.rate * 7.0).round() as usize).min(7);
+                    let live = if dp.live {
+                        format!("{}·{}", fg(t.specular), RESET)
+                    } else {
+                        String::new()
+                    };
+                    format!(
+                        "{}d{}{}{}{}{}{}{}{}{:>2}%{}{live}",
+                        fg(t.muted),
+                        dp.depth,
+                        RESET,
+                        bg(t.track_bg),
+                        fg(col),
+                        SPARKS[idx],
+                        RESET,
+                        fg(col),
+                        BOLD,
+                        (dp.rate * 100.0).round() as u32,
+                        RESET
+                    )
+                })
+                .collect();
+            body.push(format!(
+                "{}DEPTH{} {}",
+                fg(t.muted),
+                RESET,
+                cells.join("  ")
+            ));
+        }
+    } else if let Some(p) = latest
+        && (p.acceptance.is_some() || p.depth.is_some())
+    {
+        let acc = p
+            .acceptance
+            .map(|v| format!("{v:.2} acc/rnd"))
+            .unwrap_or_else(|| "--".to_owned());
+        let depth = p
+            .depth
+            .map(|v| format!("{v:.2} depth"))
+            .unwrap_or_else(|| "--".to_owned());
+        body.push(format!(
+            "{}{}MTP  {} {}{}{acc}{} {}·{} {}{}{depth}{}",
+            fg(t.subtext),
+            BOLD,
+            RESET,
+            fg(t.ok),
+            BOLD,
+            RESET,
+            fg(t.sep),
+            RESET,
+            fg(t.violet),
+            BOLD,
+            RESET
+        ));
+    }
+
+    if let Some(op) = ctx
+        .state
+        .operation
+        .as_ref()
+        .filter(|o| o.state == "running")
+    {
+        body.push(format!(
+            "{}{}▸ {} {}{} ({}) — {}[x] cancel  [l] logs{}",
+            fg(t.amber),
+            BOLD,
+            op.kind,
+            op.group,
+            RESET,
+            op.phase,
+            fg(t.muted),
+            RESET
+        ));
+        let skip = op.log.len().saturating_sub(2);
+        for ln in op.log.iter().skip(skip) {
+            body.push(format!(
+                "  {}{}{}",
+                fg(t.muted),
+                clip_plain(ln, inner_w.saturating_sub(2)),
+                RESET
+            ));
+        }
+    }
+
+    let bcol = if is_busy {
+        let breathe = 0.35 + 0.28 * ((ctx.now_s * 3.2) as f32).sin().abs();
+        lerp_rgb(t.border, t.aqua, breathe)
+    } else {
+        t.border
+    };
+    draw_card(&title, &rtag, &body, width, bcol)
+}
