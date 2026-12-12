@@ -1522,25 +1522,35 @@ async fn drain_group_step(
     }
 }
 
-/// Wait for ComfyUI's running + pending queue to empty before stopping ComfyUI.
-async fn drain_comfy_step(
+struct QueueProbe {
+    stopped: bool,
+    busy: bool,
+    running: u64,
+    pending: u64,
+}
+
+async fn drain_queue_until_idle<F, Fut>(
     app: &Arc<App>,
     id: u64,
-    cfg: &ComfyConfig,
+    label: &str,
     timeout: Duration,
     force_on_timeout: bool,
     cancel: &mut CancelRx,
-) -> Result<(), StepError> {
-    let initial = comfy::probe_once(cfg).await;
-    app.store.set_comfy(initial.clone());
-    if !initial.busy {
+    mut probe: F,
+) -> Result<(), StepError>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = QueueProbe>,
+{
+    let initial = probe().await;
+    if !initial.busy || initial.stopped {
         return Ok(());
     }
     app.control.phase(id, OperationPhase::Draining);
     app.control.log(
         id,
         format!(
-            "draining ComfyUI: {} running, {} pending (timeout {} s)",
+            "draining {label}: {} running, {} pending (timeout {} s)",
             initial.running,
             initial.pending,
             timeout.as_secs()
@@ -1553,12 +1563,11 @@ async fn drain_comfy_step(
         if let Some(by) = cancelled_by(cancel) {
             return Err(StepError::Cancelled(by));
         }
-        let st = comfy::probe_once(cfg).await;
-        app.store.set_comfy(st.clone());
-        if !st.busy || st.state == "stopped" {
+        let st = probe().await;
+        if !st.busy || st.stopped {
             app.control.log(
                 id,
-                format!("drained ComfyUI in {} s", started.elapsed().as_secs()),
+                format!("drained {label} in {} s", started.elapsed().as_secs()),
             );
             return Ok(());
         }
@@ -1567,7 +1576,7 @@ async fn drain_comfy_step(
                 app.control.log(
                     id,
                     format!(
-                        "ComfyUI drain timed out after {} s ({} running, {} pending); forcing stop",
+                        "{label} drain timed out after {} s ({} running, {} pending); forcing stop",
                         timeout.as_secs(),
                         st.running,
                         st.pending
@@ -1576,7 +1585,7 @@ async fn drain_comfy_step(
                 return Ok(());
             }
             return Err(StepError::DrainTimeout(format!(
-                "ComfyUI drain timed out after {} s with {} running and {} pending job(s)",
+                "{label} drain timed out after {} s with {} running and {} pending job(s)",
                 timeout.as_secs(),
                 st.running,
                 st.pending
@@ -1586,7 +1595,7 @@ async fn drain_comfy_step(
             app.control.log(
                 id,
                 format!(
-                    "draining ComfyUI: {} running, {} pending ({}s / {}s)",
+                    "draining {label}: {} running, {} pending ({}s / {}s)",
                     st.running,
                     st.pending,
                     started.elapsed().as_secs(),
@@ -1608,6 +1617,36 @@ async fn drain_comfy_step(
     }
 }
 
+/// Wait for ComfyUI's running + pending queue to empty before stopping ComfyUI.
+async fn drain_comfy_step(
+    app: &Arc<App>,
+    id: u64,
+    cfg: &ComfyConfig,
+    timeout: Duration,
+    force_on_timeout: bool,
+    cancel: &mut CancelRx,
+) -> Result<(), StepError> {
+    drain_queue_until_idle(
+        app,
+        id,
+        "ComfyUI",
+        timeout,
+        force_on_timeout,
+        cancel,
+        || async {
+            let st = comfy::probe_once(cfg).await;
+            app.store.set_comfy(st.clone());
+            QueueProbe {
+                stopped: st.state == "stopped",
+                busy: st.busy,
+                running: st.running,
+                pending: st.pending,
+            }
+        },
+    )
+    .await
+}
+
 /// Wait for a registered `ServiceKind::Comfy` peer/local service's queue to empty before stop.
 async fn drain_comfy_service_step(
     app: &Arc<App>,
@@ -1624,64 +1663,26 @@ async fn drain_comfy_service_step(
         tokio::task::spawn_blocking(move || crate::ssh::load_orbit_addresses(cfg_path.as_deref()))
             .await
             .unwrap_or_default();
-    let initial = services::probe_once(svc, &orbit_addrs).await;
-    app.services.set_status(initial.clone());
-    if !initial.busy || initial.state == "stopped" {
-        return Ok(());
-    }
-    app.control.phase(id, OperationPhase::Draining);
-    app.control.log(
+    let label = format!("service '{}'", svc.config.id);
+    drain_queue_until_idle(
+        app,
         id,
-        format!(
-            "draining service '{}': {} running, {} pending (timeout {} s)",
-            svc.config.id,
-            initial.running,
-            initial.pending,
-            drain.timeout.as_secs()
-        ),
-    );
-    let started = Instant::now();
-    let deadline = started + drain.timeout;
-    loop {
-        if let Some(by) = cancelled_by(cancel) {
-            return Err(StepError::Cancelled(by));
-        }
-        let st = services::probe_once(svc, &orbit_addrs).await;
-        app.services.set_status(st.clone());
-        if !st.busy || st.state == "stopped" {
-            return Ok(());
-        }
-        if Instant::now() >= deadline {
-            if drain.force_after_drain {
-                app.control.log(
-                    id,
-                    format!(
-                        "service '{}' drain timed out after {} s; forcing stop",
-                        svc.config.id,
-                        drain.timeout.as_secs()
-                    ),
-                );
-                return Ok(());
+        &label,
+        drain.timeout,
+        drain.force_after_drain,
+        cancel,
+        || async {
+            let st = services::probe_once(svc, &orbit_addrs).await;
+            app.services.set_status(st.clone());
+            QueueProbe {
+                stopped: st.state == "stopped",
+                busy: st.busy,
+                running: st.running,
+                pending: st.pending,
             }
-            return Err(StepError::DrainTimeout(format!(
-                "service '{}' drain timed out after {} s with {} running and {} pending job(s)",
-                svc.config.id,
-                drain.timeout.as_secs(),
-                st.running,
-                st.pending
-            )));
-        }
-        tokio::select! {
-            _ = tokio::time::sleep(Duration::from_secs(1)) => {}
-            val = cancel.wait_for(Option::is_some) => {
-                let by = val
-                    .ok()
-                    .and_then(|v| v.clone())
-                    .unwrap_or_else(|| "operator".to_owned());
-                return Err(StepError::Cancelled(by));
-            }
-        }
-    }
+        },
+    )
+    .await
 }
 
 #[derive(Clone, Copy, Debug)]

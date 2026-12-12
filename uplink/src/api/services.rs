@@ -369,13 +369,7 @@ pub(super) async fn list_services(
 ) -> Json {
     let refresh = matches!(query.refresh.as_deref(), Some("1" | "true" | "yes"));
     if refresh {
-        let orbit_addrs = crate::ssh::load_orbit_addresses(
-            app.config
-                .ssh
-                .orbit_config
-                .as_deref()
-                .or(app.config.orbit_config.as_deref()),
-        );
+        let orbit_addrs = crate::ssh::load_orbit_addresses(app.config.effective_orbit_config());
         for svc in app.services.list_configs() {
             let st = services::probe_once(&svc, &orbit_addrs).await;
             app.services.set_status(st);
@@ -400,13 +394,7 @@ pub(super) async fn get_service(
     let status = match app.services.status(&id) {
         Some(st) => st,
         None => {
-            let orbit_addrs = crate::ssh::load_orbit_addresses(
-                app.config
-                    .ssh
-                    .orbit_config
-                    .as_deref()
-                    .or(app.config.orbit_config.as_deref()),
-            );
+            let orbit_addrs = crate::ssh::load_orbit_addresses(app.config.effective_orbit_config());
             let st = services::probe_once(&svc, &orbit_addrs).await;
             app.services.set_status(st.clone());
             app.store.set_services(app.services.all_statuses());
@@ -441,13 +429,7 @@ pub(super) async fn register_service(
     }
     // HTTP API allows docker, systemd (user units only), and monitor drivers only.
     let registered = app.services.register_dynamic(cfg, false)?;
-    let orbit_addrs = crate::ssh::load_orbit_addresses(
-        app.config
-            .ssh
-            .orbit_config
-            .as_deref()
-            .or(app.config.orbit_config.as_deref()),
-    );
+    let orbit_addrs = crate::ssh::load_orbit_addresses(app.config.effective_orbit_config());
     let st = services::probe_once(&registered, &orbit_addrs).await;
     app.services.set_status(st.clone());
     app.store.set_services(app.services.all_statuses());
@@ -530,13 +512,7 @@ pub(super) async fn service_logs(
             format!("no service named '{id}'"),
         ));
     };
-    let orbit_addrs = crate::ssh::load_orbit_addresses(
-        app.config
-            .ssh
-            .orbit_config
-            .as_deref()
-            .or(app.config.orbit_config.as_deref()),
-    );
+    let orbit_addrs = crate::ssh::load_orbit_addresses(app.config.effective_orbit_config());
     let source = services::build_log_source(&svc.config, &app.config.ssh, &orbit_addrs)
         .map_err(|e| ApiError(StatusCode::NOT_FOUND, e))?;
 

@@ -1089,8 +1089,9 @@ async fn serve(directory: PathBuf, state_dir: PathBuf, uplink: Uplink) -> Result
     {
         return Err(format!("uplink is already running (pid {pid})").into());
     }
+    let orbit_config = config.effective_orbit_config().map(Path::to_path_buf);
     let wire = orbit::OrbitWire {
-        orbit_config: config.orbit_config.clone(),
+        orbit_config: orbit_config.clone(),
         controller_key: config.orbit_key.clone(),
         cluster: config.cluster.clone(),
         protocol_version: config.orbit_protocol_version,
@@ -1135,7 +1136,6 @@ async fn serve(directory: PathBuf, state_dir: PathBuf, uplink: Uplink) -> Result
             move || metrics::supervise(flare.clone(), store.clone()),
         ));
     }
-    let orbit_config = config.effective_orbit_config().map(Path::to_path_buf);
     {
         let flare = flare.clone();
         let store = store.clone();
@@ -1154,14 +1154,13 @@ async fn serve(directory: PathBuf, state_dir: PathBuf, uplink: Uplink) -> Result
     let local_sampler = metrics::spawn_local_sampler(store.clone(), local_stop.clone());
     if config.ssh.enabled {
         let mut ssh_cfg = config.ssh.clone();
-        if ssh_cfg.orbit_config.is_none() {
-            ssh_cfg.orbit_config = orbit_config.clone();
-        }
+        ssh_cfg.orbit_config = orbit_config.clone();
         let store = store.clone();
         supervised_tasks.push(spawn_supervised("ssh", self_metrics.clone(), move || {
             ssh::supervise(ssh_cfg.clone(), store.clone())
         }));
     }
+    let has_legacy_comfy = config.comfy.is_some();
     // Legacy `[comfy]` is synthesized into `ServiceRegistry` (`id = "comfy"`) and polled by
     // `services::supervise`, which also mirrors its status into `Store::comfy()` — avoiding a
     // second parallel 2 s HTTP poller.
@@ -1185,7 +1184,14 @@ async fn serve(directory: PathBuf, state_dir: PathBuf, uplink: Uplink) -> Result
         supervised_tasks.push(spawn_supervised(
             "services",
             self_metrics.clone(),
-            move || services::supervise(services.clone(), orbit_cfg.clone(), store.clone()),
+            move || {
+                services::supervise(
+                    services.clone(),
+                    orbit_cfg.clone(),
+                    store.clone(),
+                    has_legacy_comfy,
+                )
+            },
         ));
     }
     {

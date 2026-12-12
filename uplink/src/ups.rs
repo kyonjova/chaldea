@@ -350,7 +350,7 @@ pub enum UpsAction {
     ShutdownAndNotify {
         /// True only on the first shutdown trigger of an outage so urgent `ntfy` pages and
         /// `ups_auto_shutdown` audit entries fire strictly once per outage even when shutdown
-        /// retries every 15 s while an OS/firmware upgrade finishes (B1.2.1).
+        /// retries every 15 s while an OS/firmware upgrade finishes.
         announce: bool,
         reason: String,
         battery_charge: Option<u8>,
@@ -569,8 +569,6 @@ pub struct UpsManager {
     config: UpsConfig,
     state: Arc<Mutex<UpsRuntimeState>>,
     shutdown_in_flight: Arc<AtomicBool>,
-    /// Dedicated lock serializing UPS unload/resume passes without touching `quiet_hours.running_now`.
-    pub(crate) unload_lock: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl UpsManager {
@@ -587,7 +585,6 @@ impl UpsManager {
                 ..UpsRuntimeState::default()
             })),
             shutdown_in_flight: Arc::new(AtomicBool::new(false)),
-            unload_lock: Arc::new(tokio::sync::Mutex::new(())),
         }
     }
 
@@ -596,7 +593,7 @@ impl UpsManager {
     }
 
     /// True ONLY when an emergency UPS shutdown is actively dispatching or executing (NOT while
-    /// a shutdown failed to start and is waiting for a retry cooldown — u-1).
+    /// a shutdown failed to start and is waiting for a retry cooldown).
     /// Used to enforce single-owner UPS lease semantics without suppressing best-effort
     /// unloads while a maintenance upgrade is finishing.
     pub fn is_shutdown_executing(&self) -> bool {
@@ -882,7 +879,7 @@ pub async fn supervise(app: Arc<App>) {
 
 /// Single non-blocking dispatcher for all [`UpsAction`] variants used by [`supervise`] (and
 /// tests via [`dispatch_and_wait`]). Spawns every slow unload/shutdown/notification/resume task
-/// independently so NUT polling never stalls and emergency shutdowns are never delayed (R-1 / r-6).
+/// independently so NUT polling never stalls and emergency shutdowns are never delayed.
 pub(crate) fn dispatch_ups_action(
     app: &Arc<App>,
     action: UpsAction,
@@ -1003,7 +1000,7 @@ async fn run_ups_unload(app: &Arc<App>) {
         return;
     }
     // Best-effort cancel competing jobs (including any long-running control op) so
-    // battery draw drops immediately and emergency unload is never blocked (C1 / H-1).
+    // battery draw drops immediately and emergency unload is never blocked.
     let _ = app.control.cancel("ups-monitor");
     let _ = app.catalog.cancel_download("ups-monitor");
     let _ = app.bench.cancel("ups-monitor");

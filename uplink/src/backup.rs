@@ -1588,7 +1588,7 @@ mod tests {
         assert!(err.contains("symlink"), "{err}");
         assert_eq!(fs::read_to_string(&outside).unwrap(), "DO NOT OVERWRITE");
 
-        // 7. Symlinked archive input is refused symmetrically with output symlinks (M-1).
+        // 7. Symlinked archive input is refused symmetrically with output symlinks.
         let link_archive = root.join("link-valid.tar.gz");
         std::os::unix::fs::symlink(&valid_archive, &link_archive).unwrap();
         let err = run_restore(

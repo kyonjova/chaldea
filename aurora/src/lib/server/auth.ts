@@ -9,7 +9,7 @@ export const MISSING_ADDRESS_HEADER_IP = 'missing_address_header';
 const SESSION_TTL_MS = 30 * 24 * 60 * 60 * 1000; // 30 days
 const SCRYPT_OPTIONS: crypto.ScryptOptions = { N: 16384, r: 8, p: 1 };
 
-// Per-IP & global auth rate-limiting limits (CR-2)
+// Per-IP & global auth rate-limiting limits
 const IP_WINDOW_MS = 5 * 60 * 1000; // 5 minutes
 const IP_MAX_ATTEMPTS = 10;
 const LOCKOUT_THRESHOLD = 5;
@@ -186,7 +186,7 @@ export function shouldAuditMissingAddressHeader(now = Date.now()): boolean {
 export function parseXffDepth(): number | null {
 	const raw = process.env.XFF_DEPTH;
 	if (raw === undefined || raw === '') return 1;
-	// Reject leading zeros, whitespace padding, signs, or non-digits (L-2).
+	// Reject leading zeros, whitespace padding, signs, or non-digits.
 	if (!/^[1-9]\d*$/.test(raw)) return null;
 	const parsed = Number.parseInt(raw, 10);
 	return parsed >= 1 && parsed <= 32 ? parsed : null;
@@ -223,7 +223,7 @@ export function getClientIp(event: RequestEvent): string {
 			return MISSING_ADDRESS_HEADER_IP;
 		}
 		// ADDRESS_HEADER is configured for a reverse proxy but the header is absent: fail closed
-		// instead of sharing the `'unknown'` bucket (S-3).
+		// instead of sharing the `'unknown'` bucket.
 		return MISSING_ADDRESS_HEADER_IP;
 	}
 	try {
@@ -253,7 +253,7 @@ export function checkAuthRateLimit(ip: string, now = Date.now()): RateLimitDecis
 	pruneBuckets(now);
 
 	const cleanIp = ip.trim();
-	// 0. Fail closed when ADDRESS_HEADER is configured but absent on the request (S-3):
+	// 0. Fail closed when ADDRESS_HEADER is configured but absent on the request:
 	// never consume global or unknown budget slots for a misrouted/bypassed proxy request.
 	if (cleanIp === MISSING_ADDRESS_HEADER_IP) {
 		return {

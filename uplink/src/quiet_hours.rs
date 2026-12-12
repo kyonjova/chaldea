@@ -735,6 +735,9 @@ impl QuietHoursManager {
 }
 
 fn cluster_busy_reason(app: &App) -> Option<&'static str> {
+    if app.ups.is_outage_blocking() {
+        return Some("UPS battery outage active");
+    }
     if app.control.running().is_some() {
         return Some("control operation running");
     }
@@ -920,6 +923,19 @@ async fn execute_unload_locked(
     // 1. Stop auxiliary GPU services (and legacy ComfyUI) first when `stop_services` is enabled.
     if cfg.stop_services {
         for svc_id in &running_services {
+            if app.ups.is_outage_blocking() {
+                if let Some(wid) = window_id {
+                    app.quiet_hours.record_pending_deferral(
+                        wid,
+                        window_end_unix_secs,
+                        &stopped_saved_groups,
+                        &stopped_services,
+                    );
+                }
+                app.quiet_hours.mark_deferred("UPS battery outage active");
+                tracing::info!("yielding quiet hours unload to active UPS outage");
+                return;
+            }
             let res = if svc_id == "comfy" && app.config.comfy.is_some() {
                 control::comfy_stop(&app, key, cfg.force_after_drain).await
             } else {
@@ -970,6 +986,19 @@ async fn execute_unload_locked(
     to_stop.sort();
     to_stop.dedup();
     for g in to_stop {
+        if app.ups.is_outage_blocking() {
+            if let Some(wid) = window_id {
+                app.quiet_hours.record_pending_deferral(
+                    wid,
+                    window_end_unix_secs,
+                    &stopped_saved_groups,
+                    &stopped_services,
+                );
+            }
+            app.quiet_hours.mark_deferred("UPS battery outage active");
+            tracing::info!("yielding quiet hours unload to active UPS outage");
+            return;
+        }
         match control::stop(&app, &g, key, opts).await {
             Ok(op) => {
                 if let Some(done) = wait_for_operation(&app, op.id, stop_wait).await {
@@ -1156,6 +1185,11 @@ pub(crate) async fn execute_resume(app: Arc<App>, window_id: String) {
     let mut errors = Vec::new();
 
     for group in &target_groups {
+        if app.ups.is_outage_blocking() {
+            app.quiet_hours.mark_deferred("UPS battery outage active");
+            tracing::info!("aborting quiet hours auto-resume: UPS battery outage active");
+            return;
+        }
         app.invalidate().await;
         match control::start(&app, group, "quiet-hours").await {
             Ok(op) => {
@@ -1296,13 +1330,15 @@ pub(crate) async fn unload_for_ups(app: &Arc<App>) -> UpsUnloadResult {
             had_errors: false,
         };
     }
+    // Serialize UPS unloads against Quiet Hours on the shared `run_lock` without setting
+    // `quiet_hours.running_now`, so UPS outages never race Quiet Hours or pollute its UI badge.
     let Ok(_guard) = tokio::time::timeout(
         Duration::from_secs(5),
-        app.ups.unload_lock.clone().lock_owned(),
+        app.quiet_hours.run_lock.clone().lock_owned(),
     )
     .await
     else {
-        tracing::warn!("UPS outage unload timed out waiting for ups.unload_lock");
+        tracing::warn!("UPS outage unload timed out waiting for shared unload run_lock");
         return UpsUnloadResult {
             stopped_groups: Vec::new(),
             stopped_total_groups: 0,
@@ -1337,7 +1373,7 @@ pub(crate) async fn unload_for_ups(app: &Arc<App>) -> UpsUnloadResult {
     }
 
     // If an in-flight control operation was just cancelled for the UPS outage, give it up to 5 s
-    // to unwind before invoking `stop_for_ups` so the unload does not collide with it (H-1).
+    // to unwind before invoking `stop_for_ups` so the unload does not collide with it.
     let wait_deadline = Instant::now() + Duration::from_secs(5);
     while app.control.running().is_some()
         && !app.ups.is_shutdown_executing()
@@ -1472,7 +1508,42 @@ pub(crate) async fn resume_for_ups(
     groups: &[String],
     services: &[String],
 ) -> String {
-    let _guard = app.ups.unload_lock.clone().lock_owned().await;
+    let _guard = app.quiet_hours.run_lock.clone().lock_owned().await;
+
+    // Never wake GPUs into an active Quiet Hours window; hand the workloads over to Quiet Hours
+    // so they wake cleanly when the quiet window ends.
+    if app.quiet_hours.is_blocking_launches() {
+        let now = local_clock_now();
+        app.quiet_hours.mutate_and_persist(|s| {
+            let eval = evaluate_window(&s.config, &now);
+            if eval.in_window
+                && let Some(wid) = eval.active_window_id
+            {
+                s.last_unloaded_window_id = Some(wid);
+                s.last_window_end_unix_secs = eval.active_window_end_unix_secs;
+            }
+            for g in groups {
+                if !s.last_unloaded_groups.contains(g) {
+                    s.last_unloaded_groups.push(g.clone());
+                }
+            }
+            for svc in services {
+                if !s.last_unloaded_services.contains(svc) {
+                    s.last_unloaded_services.push(svc.clone());
+                }
+            }
+            s.last_event = Some(format!(
+                "deferred UPS restore ({} group(s), {} service(s)) until Quiet Hours end",
+                groups.len(),
+                services.len()
+            ));
+        });
+        return format!(
+            "deferred {} group(s), {} service(s) to active Quiet Hours window",
+            groups.len(),
+            services.len()
+        );
+    }
 
     let mut started_groups = Vec::new();
     let mut skipped_groups = Vec::new();
@@ -1480,6 +1551,9 @@ pub(crate) async fn resume_for_ups(
     let mut errors = Vec::new();
 
     for group in groups {
+        if app.ups.is_outage_blocking() || app.quiet_hours.is_blocking_launches() {
+            break;
+        }
         app.invalidate().await;
         match control::start(app, group, "ups-monitor").await {
             Ok(op) => {
@@ -1874,6 +1948,110 @@ mod tests {
         let snap = reopened.snapshot_at(&clock(2026, 12, 9, Weekday::Wed, 3, 0, 1_000_000));
         assert_eq!(snap["snoozed"], true);
         assert_eq!(snap["snoozed_window_id"], "2026-12-09@02:00-08:00");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn ups_outage_blocks_quiet_hours_and_quiet_hours_defers_ups_resume() {
+        let dir = std::env::temp_dir().join(format!("chaldea-qh-ups-fence-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let now = local_clock_now();
+        let now_min = (now.hour * 60 + now.minute) as i32;
+        let start_min = (now_min + 1440 - 60) % 1440;
+        let end_min = (now_min + 60) % 1440;
+
+        let mut cfg = crate::config::Config::default();
+        cfg.ups.enabled = true;
+        cfg.quiet_hours = QuietHoursConfig {
+            enabled: true,
+            days: vec![
+                Weekday::Mon,
+                Weekday::Tue,
+                Weekday::Wed,
+                Weekday::Thu,
+                Weekday::Fri,
+                Weekday::Sat,
+                Weekday::Sun,
+            ],
+            start_time: format!("{:02}:{:02}", start_min / 60, start_min % 60),
+            end_time: format!("{:02}:{:02}", end_min / 60, end_min % 60),
+            resume_mode: ResumeMode::LastRunning,
+            ..QuietHoursConfig::default()
+        };
+
+        let mut keys = crate::keys::Keys::open(&dir).unwrap();
+        let _ = keys.create("ops").unwrap();
+        let flare = crate::flare::Flare::cli(cfg.flare.clone(), None, Vec::new());
+        let app = Arc::new(App::new(
+            cfg,
+            flare,
+            Arc::new(crate::metrics::Store::new()),
+            keys,
+            None,
+            dir.join("state"),
+        ));
+
+        // 1. Active UPS battery outage blocks Quiet Hours actions.
+        app.ups.set_reading_for_test(crate::ups::UpsReading {
+            raw_status: "OB DISCHRG".into(),
+            status_label: "On Battery".into(),
+            on_line: false,
+            on_battery: true,
+            low_battery: false,
+            charging: false,
+            discharging: true,
+            forced_shutdown: false,
+            battery_charge: Some(85),
+            battery_runtime_secs: Some(1800),
+            load_pct: Some(30),
+            realpower_nominal_w: Some(1000),
+            estimated_load_w: Some(300),
+            input_voltage: Some(0.0),
+            output_voltage: Some(120.0),
+            model: Some("TestUPS".into()),
+        });
+        assert_eq!(cluster_busy_reason(&app), Some("UPS battery outage active"));
+        let err = trigger_unload_now(app.clone(), "ops".into()).unwrap_err();
+        assert_eq!(err.0, axum::http::StatusCode::CONFLICT);
+        assert!(err.1.contains("UPS battery outage active"));
+
+        // 2. When mains returns during an active Quiet Hours window, UPS restore defers resume
+        //    into Quiet Hours state instead of waking GPUs inside Quiet Hours.
+        app.ups.set_reading_for_test(crate::ups::UpsReading {
+            raw_status: "OL".into(),
+            status_label: "On Mains".into(),
+            on_line: true,
+            on_battery: false,
+            low_battery: false,
+            charging: false,
+            discharging: false,
+            forced_shutdown: false,
+            battery_charge: Some(100),
+            battery_runtime_secs: Some(3600),
+            load_pct: Some(10),
+            realpower_nominal_w: Some(1000),
+            estimated_load_w: Some(100),
+            input_voltage: Some(120.0),
+            output_voltage: Some(120.0),
+            model: Some("TestUPS".into()),
+        });
+        assert!(app.quiet_hours.is_blocking_launches());
+        let msg = resume_for_ups(&app, &["glm53f".into()], &["comfy".into()]).await;
+        assert!(
+            msg.contains("Quiet Hours"),
+            "expected Quiet Hours deferral message, got: {msg}"
+        );
+        let qh_state = app.quiet_hours.current_state();
+        assert!(qh_state.last_unloaded_groups.contains(&"glm53f".to_owned()));
+        assert!(
+            qh_state
+                .last_unloaded_services
+                .contains(&"comfy".to_owned())
+        );
+        assert!(qh_state.last_unloaded_window_id.is_some());
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -265,11 +265,11 @@ impl RdmaErrorTracker {
             if let Some((last_at, prev)) = hist.samples.back().cloned() {
                 if now.saturating_duration_since(last_at) >= RDMA_ERROR_WINDOW {
                     // Re-baseline after a telemetry gap >= window so stale outage counts are
-                    // never misattributed to the trailing 5-minute window (L-1).
+                    // never misattributed to the trailing 5-minute window.
                     hist.samples.clear();
                 } else {
                     // Apply counter resets per-counter so a simultaneous spike on another counter
-                    // is never masked (L-2).
+                    // is never masked.
                     curr.clamp_regressed_history(&prev, &mut hist.samples);
                     if curr.increased_relative_to(&prev) {
                         hist.last_error_at = Some(now_ms);

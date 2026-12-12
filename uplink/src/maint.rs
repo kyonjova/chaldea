@@ -915,8 +915,8 @@ async fn dispatch_power(
             action.label()
         )));
     }
-    // Safety-critical UPS emergency shutdown bypasses idle checks completely (H-1) — never
-    // reachable from HTTP routes or operator-chosen key names (H-2).
+    // Safety-critical UPS emergency shutdown bypasses idle checks completely — never
+    // reachable from HTTP routes or operator-chosen key names.
     if !ups_emergency {
         check_cluster_idle(app, req.force, action.label())?;
     }
@@ -1377,34 +1377,15 @@ async fn probe_node_boot_id(app: &App, node: &str, role: MaintRole) -> Option<Bo
         });
     }
 
-    let orbit_addrs = load_orbit_addresses(
-        app.config
-            .ssh
-            .orbit_config
-            .as_deref()
-            .or(app.config.orbit_config.as_deref()),
-    );
+    let orbit_addrs = load_orbit_addresses(app.config.effective_orbit_config());
     let candidates = candidate_targets(node, &app.config.ssh, &orbit_addrs);
     for target in candidates {
-        let mut cmd = Command::new("ssh");
-        cmd.args([
-            "-n",
-            "-o",
-            "BatchMode=yes",
-            "-o",
-            "ConnectTimeout=5",
-            "-o",
-            "ServerAliveInterval=5",
-            "-o",
-            "ServerAliveCountMax=1",
-            "-o",
-            "StrictHostKeyChecking=accept-new",
-            "-o",
-            "LogLevel=ERROR",
-            "--",
+        let cmd = crate::ssh::build_peer_ssh_command(
             &target,
             "cat /proc/sys/kernel/random/boot_id && cut -d' ' -f1 /proc/uptime",
-        ]);
+            5,
+            false,
+        );
         if let Some(out) = run_bounded_probe_command(cmd, BOOT_PROBE_TIMEOUT).await
             && let Some(probe) = parse_boot_probe_output(&out)
         {

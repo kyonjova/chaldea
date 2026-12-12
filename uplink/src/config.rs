@@ -1277,7 +1277,10 @@ pub(crate) fn write_atomic_bytes_0600(path: &Path, bytes: &[u8]) -> std::io::Res
 }
 
 /// Atomically persist `value` as pretty JSON to `path` with mode `0600`.
-pub(crate) fn write_atomic_json_0600<T: Serialize>(path: &Path, value: &T) -> std::io::Result<()> {
+pub(crate) fn write_atomic_json_0600<T: Serialize + ?Sized>(
+    path: &Path,
+    value: &T,
+) -> std::io::Result<()> {
     let bytes = serde_json::to_vec_pretty(value)
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
     write_atomic_bytes_0600(path, &bytes)

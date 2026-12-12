@@ -326,10 +326,8 @@ impl OpenAiRouterState {
         }
         let orbit_cfg = app
             .config
-            .ssh
-            .orbit_config
-            .clone()
-            .or_else(|| app.config.orbit_config.clone());
+            .effective_orbit_config()
+            .map(std::path::Path::to_path_buf);
         let fresh = tokio::task::spawn_blocking(move || {
             crate::ssh::load_orbit_addresses(orbit_cfg.as_deref())
         })
@@ -1349,8 +1347,8 @@ struct MultipartScan {
 ///
 /// Scans raw bytes without UTF-8 validating binary image parts (`image`, `image[]`, `mask`),
 /// ignores `--<boundary>` lookalikes embedded inside image payloads, treats `filename=""`
-/// and `filename*=UTF-8''` as absent (M4/L1), caps part count to bound scan work, errors
-/// explicitly on non-UTF-8 or conflicting duplicate `"model"` fields (M4/L2), and returns all
+/// and `filename*=UTF-8''` as absent, caps part count to bound scan work, errors
+/// explicitly on non-UTF-8 or conflicting duplicate `"model"` fields, and returns all
 /// `"model"` value byte ranges plus the first boundary offset so both alias rewrites and
 /// omitted-model injections preserve every uploaded image byte bit-for-bit.
 /// Per RFC 2046, a client is responsible for choosing a boundary absent from its payload; a

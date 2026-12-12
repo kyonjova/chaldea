@@ -1,6 +1,6 @@
 <script lang="ts">
 	import '../app.css';
-	import { onMount } from 'svelte';
+	import { onMount, untrack } from 'svelte';
 	import { goto } from '$app/navigation';
 	import { page } from '$app/state';
 	import {
@@ -62,8 +62,8 @@
 
 	$effect(() => {
 		if (!isStandalonePage) {
-			cluster.start();
-			return () => cluster.stop();
+			untrack(() => cluster.start());
+			return () => untrack(() => cluster.stop());
 		}
 	});
 

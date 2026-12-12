@@ -240,13 +240,7 @@ pub(crate) fn is_known_cluster_node(app: &App, node: &str) -> bool {
     if is_local_node_name(node) {
         return true;
     }
-    let orbit_addrs = crate::ssh::load_orbit_addresses(
-        app.config
-            .ssh
-            .orbit_config
-            .as_deref()
-            .or(app.config.orbit_config.as_deref()),
-    );
+    let orbit_addrs = crate::ssh::load_orbit_addresses(app.config.effective_orbit_config());
     if orbit_addrs.keys().any(|k| k.eq_ignore_ascii_case(node)) {
         return true;
     }
@@ -335,13 +329,7 @@ async fn run_flare_models_on_node(
     if !is_valid_node_name(node_name) {
         return Err(format!("invalid node name '{node_name}'"));
     }
-    let orbit_addrs = crate::ssh::load_orbit_addresses(
-        app.config
-            .ssh
-            .orbit_config
-            .as_deref()
-            .or(app.config.orbit_config.as_deref()),
-    );
+    let orbit_addrs = crate::ssh::load_orbit_addresses(app.config.effective_orbit_config());
     let candidates = crate::ssh::candidate_targets(node_name, &app.config.ssh, &orbit_addrs);
     let mut remote_words = Vec::with_capacity(args.len() + 1);
     remote_words.push(app.flare.program.display().to_string());
@@ -744,7 +732,7 @@ pub(super) async fn gc_cores(
         )
     };
     if req.prune || req.downloads {
-        // Fail closed if Orbit cannot be queried when destructive flags are set (M-1).
+        // Fail closed if Orbit cannot be queried when destructive flags are set.
         let ls = app.ls().await.map_err(|e| {
             ApiError(
                 StatusCode::CONFLICT,

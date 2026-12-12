@@ -2058,17 +2058,84 @@ class MockCluster {
 				destination?: string;
 				target_node?: string;
 				delete_source?: boolean;
+				dry_run?: boolean;
 			};
 			if (!body.dir_name) return jsonRes({ error: 'dir_name is required' }, 400);
-			const dest = body.destination === 'node' ? `${body.target_node || 'spark-2'}:/home/operator/flare-cores/${body.dir_name}` : `/mnt/models/${body.dir_name}`;
-			this.pushAudit({ category: 'cores', event: 'core_relocated', dir_name: body.dir_name, destination: body.destination, key: 'operator' });
-			return jsonRes({
-				ok: true,
-				destination: body.destination,
-				target_node: body.target_node ?? null,
-				new_core_ref: dest,
-				deleted_source: Boolean(body.delete_source)
+			const destination = body.destination === 'node' ? 'node' : 'cold_storage';
+			const targetNode = body.target_node || 'spark-2';
+			const deleteSource = Boolean(body.delete_source);
+			const srcPath = `/home/operator/flare-cores/${body.dir_name}`;
+			const dest =
+				destination === 'node'
+					? `${targetNode}:/home/operator/flare-cores/${body.dir_name}`
+					: `/mnt/models/${body.dir_name}`;
+			if (body.dry_run) {
+				const bytes = Math.round(112 * GIB);
+				return jsonRes({
+					dry_run: true,
+					action: 'cores_relocate',
+					dir_name: body.dir_name,
+					destination,
+					source_path: srcPath,
+					dest_path: destination === 'cold_storage' ? dest : null,
+					target_node: destination === 'node' ? targetNode : null,
+					new_core_ref: dest,
+					ssh_candidates: destination === 'node' ? [targetNode] : [],
+					transfer_bytes: bytes,
+					file_count: 6,
+					sample_files: ['config.json', 'model-00001-of-00004.safetensors'],
+					delete_source: deleteSource,
+					would_free_source_bytes: deleteSource ? bytes : 0,
+					dest_free_bytes: Math.round(1800 * GIB),
+					commands:
+						destination === 'node'
+							? [
+									`ssh -- ${targetNode} mkdir -p /home/operator/flare-cores`,
+									`rsync -a --info=progress2 -- ${srcPath} ${targetNode}:/home/operator/flare-cores/`
+								]
+							: [`cp -a -- ${srcPath} ${dest}`],
+					truncated: false,
+					warnings: []
+				});
+			}
+			if (this.currentDl && this.currentDl.state === 'running') {
+				return jsonRes({ error: 'another download or relocate job is already running' }, 409);
+			}
+			const job: DownloadJob = {
+				id: this.dlSeq++,
+				state: 'running',
+				mode: 'relocate',
+				target: destination === 'node' ? targetNode : 'cold_storage',
+				repository: body.dir_name,
+				revision: deleteSource ? 'move' : 'copy',
+				dir_name: body.dir_name,
+				target_dir: dest,
+				target_nodes: destination === 'node' ? [targetNode] : [],
+				started_at: Date.now(),
+				log: []
+			};
+			this.currentDl = job;
+			this.dlCancelRequested = false;
+			this.emitDl('state', job);
+			void this.simulateDownload(job);
+			this.pushAudit({
+				category: 'cores',
+				event: 'core_relocated',
+				dir_name: body.dir_name,
+				destination,
+				key: 'operator'
 			});
+			return jsonRes(
+				{
+					ok: true,
+					job,
+					destination,
+					target_node: destination === 'node' ? targetNode : null,
+					new_core_ref: dest,
+					deleted_source: deleteSource
+				},
+				202
+			);
 		}
 
 		if (subpath === 'catalog/inventory' && method === 'GET') {

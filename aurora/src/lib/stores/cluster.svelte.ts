@@ -378,7 +378,7 @@ class ClusterStore {
 		return Math.round(base * jitter);
 	}
 
-	/** Probe `/api/auth/status` when an EventSource errors to detect expired sessions (CR-22). */
+	/** Probe `/api/auth/status` when an EventSource errors to detect expired sessions. */
 	private async checkSessionTerminated(): Promise<boolean> {
 		try {
 			const res = await fetch('/api/auth/status', { cache: 'no-store' });

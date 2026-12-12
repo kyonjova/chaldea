@@ -3582,15 +3582,28 @@ fn parse_publisher_json(raw: &str, branch: &str) -> Option<Value> {
 
 fn normalize_sha256_fingerprint(raw: &str) -> Option<String> {
     let trimmed = raw.trim();
-    let hex = trimmed
-        .strip_prefix("sha256:")
-        .or_else(|| trimmed.strip_prefix("SHA256:"))
-        .unwrap_or(trimmed);
+    let hex = if trimmed.len() >= 7 && trimmed[..7].eq_ignore_ascii_case("sha256:") {
+        &trimmed[7..]
+    } else {
+        trimmed
+    };
     if hex.len() == 64 && hex.bytes().all(|b| b.is_ascii_hexdigit()) {
         Some(hex.to_ascii_lowercase())
     } else {
         None
     }
+}
+
+fn is_revoked_or_untrusted_table(tbl: &toml::map::Map<String, toml::Value>) -> bool {
+    tbl.get("revoked").and_then(toml::Value::as_bool) == Some(true)
+        || tbl.get("trusted").and_then(toml::Value::as_bool) == Some(false)
+}
+
+fn is_denylist_key(key_lower: &str) -> bool {
+    key_lower.contains("revoked")
+        || key_lower.contains("blocked")
+        || key_lower.contains("untrusted")
+        || key_lower.contains("denied")
 }
 
 fn collect_trust_toml_entries(
@@ -3620,10 +3633,24 @@ fn collect_trust_toml_entries(
             }
         }
         toml::Value::Table(tbl) => {
+            if is_revoked_or_untrusted_table(tbl) {
+                return;
+            }
             for (k, v) in tbl {
                 let key_lower = k.to_ascii_lowercase();
-                if matches!(parent_key, Some("publishers" | "namespaces")) && v.is_table() {
-                    namespaces.insert(k.clone());
+                if is_denylist_key(&key_lower) {
+                    continue;
+                }
+                if matches!(parent_key, Some("publishers" | "namespaces"))
+                    && let toml::Value::Table(sub) = v
+                {
+                    if is_revoked_or_untrusted_table(sub) {
+                        continue;
+                    }
+                    let has_explicit_ns = sub.keys().any(|sk| sk.eq_ignore_ascii_case("namespace"));
+                    if !has_explicit_ns {
+                        namespaces.insert(k.clone());
+                    }
                 }
                 collect_trust_toml_entries(v, Some(key_lower.as_str()), namespaces, fingerprints);
             }
@@ -3634,6 +3661,10 @@ fn collect_trust_toml_entries(
 
 /// Parse `~/.config/flare/trust.toml` with `toml::Value` and match exact 64-hex SHA-256
 /// fingerprints or exact namespace entries (never raw substring matching or comment hits).
+///
+/// When `fingerprint` is `Some(...)`, it must normalize to a valid 64-hex SHA-256 fingerprint
+/// present in `trust.toml` (and if `namespace` is also `Some(...)` and `trust.toml` defines
+/// namespaces, the namespace must also match) — never falling back to a namespace-only match.
 fn trust_toml_mentions(
     trust_raw: &str,
     namespace: Option<&str>,
@@ -3646,12 +3677,23 @@ fn trust_toml_mentions(
     let mut fingerprints = std::collections::HashSet::new();
     collect_trust_toml_entries(&parsed, None, &mut namespaces, &mut fingerprints);
 
-    if let Some(fp) = fingerprint.and_then(normalize_sha256_fingerprint)
-        && fingerprints.contains(&fp)
-    {
+    let ns_opt = namespace.map(str::trim).filter(|s| !s.is_empty());
+    if let Some(raw_fp) = fingerprint {
+        let Some(fp) = normalize_sha256_fingerprint(raw_fp) else {
+            return false;
+        };
+        if !fingerprints.contains(&fp) {
+            return false;
+        }
+        if let Some(ns) = ns_opt
+            && !namespaces.is_empty()
+            && !namespaces.contains(ns)
+        {
+            return false;
+        }
         return true;
     }
-    if let Some(ns) = namespace.map(str::trim).filter(|s| !s.is_empty())
+    if let Some(ns) = ns_opt
         && namespaces.contains(ns)
     {
         return true;
@@ -3681,7 +3723,7 @@ async fn check_dir_unused_by_running_groups(
     };
 
     // Only record names of *running* saved groups so a stopped saved group never masks a
-    // live ephemeral group launched under the same name (M-1).
+    // live ephemeral group launched under the same name.
     let mut running_saved_names = std::collections::HashSet::new();
     for saved in &ls.saved {
         if saved.state != "running" {
@@ -4168,14 +4210,21 @@ async fn run_relocate_job(
             dir_name,
             delete_source,
         } => {
+            let staging = dest
+                .parent()
+                .unwrap_or_else(|| Path::new("."))
+                .join(format!(".{dir_name}.chaldea-relocate-{job_id}.tmp"));
+            let _ = tokio::fs::remove_dir_all(&staging).await;
             let mut cmd = Command::new("cp");
-            cmd.args(["-a", "--"]).arg(&src).arg(&dest);
+            cmd.args(["-a", "--"]).arg(&src).arg(&staging);
             app.catalog.push_download_line(
                 job_id,
                 format!(
-                    "[chaldea] $ cp -a -- {} {}",
+                    "[chaldea] $ cp -a -- {} {} && mv -- {} {}",
                     crate::util::shell_quote(&src.display().to_string()),
-                    crate::util::shell_quote(&dest.display().to_string())
+                    crate::util::shell_quote(&staging.display().to_string()),
+                    crate::util::shell_quote(&staging.display().to_string()),
+                    crate::util::shell_quote(&dest.display().to_string()),
                 ),
             );
             let app_log = app.clone();
@@ -4188,21 +4237,43 @@ async fn run_relocate_job(
             .await
             {
                 Ok(crate::proc_runner::RunOutcome::Exited(st)) if st.success() => {
-                    let dest_ok = tokio::fs::metadata(&dest).await.is_ok_and(|m| m.is_dir())
-                        && tokio::fs::symlink_metadata(&dest.join(&dir_name))
+                    let staging_ok = tokio::fs::metadata(&staging)
+                        .await
+                        .is_ok_and(|m| m.is_dir())
+                        && tokio::fs::symlink_metadata(&staging.join(&dir_name))
                             .await
                             .is_err();
-                    if !dest_ok {
+                    if !staging_ok {
+                        let _ = tokio::fs::remove_dir_all(&staging).await;
                         (
                             DownloadState::Failed,
                             Some(format!(
                                 "post-copy layout verification failed at '{}' (source preserved)",
+                                staging.display()
+                            )),
+                        )
+                    } else if tokio::fs::symlink_metadata(&dest).await.is_ok() {
+                        let _ = tokio::fs::remove_dir_all(&staging).await;
+                        (
+                            DownloadState::Failed,
+                            Some(format!(
+                                "destination '{}' appeared while copying (source preserved)",
+                                dest.display()
+                            )),
+                        )
+                    } else if let Err(e) = tokio::fs::rename(&staging, &dest).await {
+                        let _ = tokio::fs::remove_dir_all(&staging).await;
+                        (
+                            DownloadState::Failed,
+                            Some(format!(
+                                "failed to commit relocated directory to '{}': {e} (source preserved)",
                                 dest.display()
                             )),
                         )
                     } else if delete_source {
                         match tokio::fs::remove_dir_all(&src).await {
                             Ok(()) => {
+                                app.invalidate_cores().await;
                                 audit_catalog(
                                     &app,
                                     "core_relocated",
@@ -4217,12 +4288,16 @@ async fn run_relocate_job(
                                 .await;
                                 (DownloadState::Succeeded, None)
                             }
-                            Err(e) => (
-                                DownloadState::Failed,
-                                Some(format!("copied ok but failed removing source: {e}")),
-                            ),
+                            Err(e) => {
+                                app.invalidate_cores().await;
+                                (
+                                    DownloadState::Failed,
+                                    Some(format!("copied ok but failed removing source: {e}")),
+                                )
+                            }
                         }
                     } else {
+                        app.invalidate_cores().await;
                         audit_catalog(
                             &app,
                             "core_relocated",
@@ -4238,22 +4313,32 @@ async fn run_relocate_job(
                         (DownloadState::Succeeded, None)
                     }
                 }
-                Ok(crate::proc_runner::RunOutcome::Exited(st)) => (
-                    DownloadState::Failed,
-                    Some(format!(
-                        "failed to copy '{}' to cold storage ({}): exited with {st}",
-                        dir_name,
-                        dest.display()
-                    )),
-                ),
-                Ok(crate::proc_runner::RunOutcome::TimedOut) => (
-                    DownloadState::Failed,
-                    Some(format!("relocate timed out after {} s", timeout.as_secs())),
-                ),
+                Ok(crate::proc_runner::RunOutcome::Exited(st)) => {
+                    let _ = tokio::fs::remove_dir_all(&staging).await;
+                    (
+                        DownloadState::Failed,
+                        Some(format!(
+                            "failed to copy '{}' to cold storage ({}): exited with {st}",
+                            dir_name,
+                            dest.display()
+                        )),
+                    )
+                }
+                Ok(crate::proc_runner::RunOutcome::TimedOut) => {
+                    let _ = tokio::fs::remove_dir_all(&staging).await;
+                    (
+                        DownloadState::Failed,
+                        Some(format!("relocate timed out after {} s", timeout.as_secs())),
+                    )
+                }
                 Ok(crate::proc_runner::RunOutcome::Cancelled(by)) => {
+                    let _ = tokio::fs::remove_dir_all(&staging).await;
                     (DownloadState::Cancelled, Some(format!("cancelled by {by}")))
                 }
-                Err(e) => (DownloadState::Failed, Some(format!("cp failed: {e}"))),
+                Err(e) => {
+                    let _ = tokio::fs::remove_dir_all(&staging).await;
+                    (DownloadState::Failed, Some(format!("cp failed: {e}")))
+                }
             }
         }
         RelocateTaskPlan::Node {
@@ -4275,23 +4360,9 @@ async fn run_relocate_job(
                     cancelled_by = Some(by);
                     break;
                 }
-                let mut cmd = Command::new(&ssh_bin);
-                cmd.args([
-                    "-n",
-                    "-o",
-                    "BatchMode=yes",
-                    "-o",
-                    "StrictHostKeyChecking=accept-new",
-                    "-o",
-                    "ConnectTimeout=10",
-                    "-o",
-                    "ServerAliveInterval=15",
-                    "-o",
-                    "ServerAliveCountMax=3",
-                    "--",
-                    candidate,
-                    &mkdir_cmd,
-                ]);
+                let cmd = crate::ssh::build_peer_ssh_command_with_bin(
+                    &ssh_bin, candidate, &mkdir_cmd, 10, false,
+                );
                 let app_log = app.clone();
                 match crate::proc_runner::run_streaming(
                     cmd,
@@ -6978,7 +7049,7 @@ flare run JMNI-Labs/Qwen3.8-Flash-Next-CSF-QAD-FLARE@gb10-tp2 \
         assert!(fp_sym.incomplete);
 
         // 6. Depth cap sets scan_truncated=true and suppresses fingerprint instead of falsely
-        //    claiming complete with 0 weights (L-1).
+        //    claiming complete with 0 weights.
         let dir_deep = root.join("deep-nested");
         let deep_leaf = dir_deep.join("l1/l2/l3/l4/l5");
         fs::create_dir_all(&deep_leaf).unwrap();
@@ -7373,20 +7444,63 @@ RECIPE = Recipe(
     #[tokio::test]
     async fn trust_toml_enforces_exact_64hex_and_fails_closed_on_malformed_publisher_json() {
         let fp = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let other_fp = "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff";
+        let revoked_fp = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
         let trust_toml = format!(
-            "# namespace = \"revoked-lab\"\n[publishers.trusted_lab]\nnamespace = \"trusted-lab\"\nfingerprints = [\"sha256:{fp}\"]\n"
+            "# namespace = \"revoked-lab\"\n\
+             revoked_fingerprints = [\"sha256:{revoked_fp}\"]\n\
+             [publishers.trusted_lab]\n\
+             namespace = \"trusted-lab\"\n\
+             fingerprints = [\"sha256:{fp}\"]\n\
+             [publishers.revoked_pub]\n\
+             namespace = \"revoked-pub\"\n\
+             revoked = true\n\
+             fingerprints = [\"sha256:{other_fp}\"]\n\
+             [publishers.untrusted_pub]\n\
+             namespace = \"untrusted-pub\"\n\
+             trusted = false\n\
+             fingerprints = [\"sha256:{other_fp}\"]\n"
         );
         // Short / 1-char fingerprint and commented namespace must never match.
         assert!(!trust_toml_mentions(&trust_toml, None, Some("a")));
         assert!(!trust_toml_mentions(&trust_toml, None, Some("01234567")));
         assert!(!trust_toml_mentions(&trust_toml, Some("revoked-lab"), None));
         assert!(!trust_toml_mentions(&trust_toml, Some("trusted"), None));
-        // Exact 64-hex fingerprint (with or without sha256: prefix) and exact namespace match.
+        // Explicit `namespace = "trusted-lab"` must suppress the table slug `"trusted_lab"`.
+        assert!(!trust_toml_mentions(&trust_toml, Some("trusted_lab"), None));
+        // Revoked / untrusted tables and denylisted keys must never match.
+        assert!(!trust_toml_mentions(&trust_toml, None, Some(revoked_fp)));
+        assert!(!trust_toml_mentions(&trust_toml, Some("revoked-pub"), None));
+        assert!(!trust_toml_mentions(
+            &trust_toml,
+            Some("untrusted-pub"),
+            None
+        ));
+        assert!(!trust_toml_mentions(&trust_toml, None, Some(other_fp)));
+        // Trusted namespace paired with an untrusted or malformed fingerprint MUST fail closed
+        // (never fall back to namespace-only matching when a fingerprint is present).
+        assert!(!trust_toml_mentions(
+            &trust_toml,
+            Some("trusted-lab"),
+            Some(&format!("sha256:{other_fp}"))
+        ));
+        assert!(!trust_toml_mentions(
+            &trust_toml,
+            Some("trusted-lab"),
+            Some("malformed-fp")
+        ));
+        assert!(!trust_toml_mentions(
+            &trust_toml,
+            Some("other-lab"),
+            Some(fp)
+        ));
+        // Exact 64-hex fingerprint (with or without case-insensitive sha256: prefix) and
+        // exact namespace match.
         assert!(trust_toml_mentions(&trust_toml, None, Some(fp)));
         assert!(trust_toml_mentions(
             &trust_toml,
-            None,
-            Some(&format!("SHA256:{}", fp.to_ascii_uppercase()))
+            Some("trusted-lab"),
+            Some(&format!("Sha256:{}", fp.to_ascii_uppercase()))
         ));
         assert!(trust_toml_mentions(&trust_toml, Some("trusted-lab"), None));
 
@@ -7419,5 +7533,125 @@ RECIPE = Recipe(
         assert_eq!(res["needs_approval"], true);
         assert!(res["warning"].as_str().is_some_and(|w| !w.is_empty()));
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn relocate_cold_storage_stages_atomically_and_cleans_up_on_cancel() {
+        let root = std::env::temp_dir().join(format!(
+            "chaldea-relocate-cold-stage-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let cores_dir = root.join("cores");
+        let models_dir = root.join("models");
+        let core_dir = cores_dir.join("sample-core");
+        fs::create_dir_all(&core_dir).unwrap();
+        fs::create_dir_all(&models_dir).unwrap();
+        fs::write(core_dir.join("weights.bin"), b"fake-core-bytes").unwrap();
+
+        let mut cfg = crate::config::Config::default();
+        cfg.catalog.cores_dir = Some(cores_dir.clone());
+        cfg.catalog.models_dir = models_dir.clone();
+        let mut keys = crate::keys::Keys::open(&root).unwrap();
+        let _ = keys.create("ops").unwrap();
+        let flare = crate::flare::Flare::cli(cfg.flare.clone(), None, Vec::new());
+        let app = Arc::new(App::new(
+            cfg,
+            flare,
+            Arc::new(Store::new()),
+            keys,
+            None,
+            root.join("state"),
+        ));
+
+        // 1. Pre-cancelled cold-storage relocate must clean up its `.tmp` staging dir and leave
+        //    no partial `models_dir/sample-core` behind so a subsequent retry succeeds.
+        let job = {
+            let mut inner = app.catalog.downloads.lock().unwrap();
+            inner.next_id += 1;
+            let job = DownloadJob {
+                id: inner.next_id,
+                state: DownloadState::Running,
+                mode: DownloadMode::Relocate,
+                target: DownloadTarget::Models,
+                repository: "sample-core".into(),
+                revision: "cold_storage".into(),
+                dir_name: "sample-core".into(),
+                target_dir: models_dir.join("sample-core"),
+                target_nodes: Vec::new(),
+                roce_flag: None,
+                roce_proxy: false,
+                transfer_streams: None,
+                source: Some("relocate".into()),
+                warnings: Vec::new(),
+                requested_by: "ops".into(),
+                started_at: now_millis(),
+                finished_at: None,
+                error: None,
+                log: Vec::new(),
+            };
+            inner.current = Some(job.clone());
+            job
+        };
+        let (_tx, pre_cancelled_rx) = tokio::sync::watch::channel(Some("ops".to_owned()));
+        run_relocate_job(
+            app.clone(),
+            job.clone(),
+            RelocateTaskPlan::ColdStorage {
+                src: core_dir.clone(),
+                dest: models_dir.join("sample-core"),
+                dir_name: "sample-core".into(),
+                delete_source: false,
+            },
+            pre_cancelled_rx,
+        )
+        .await;
+        let (cur, _) = app.catalog.download_snapshot();
+        assert_eq!(cur.unwrap().state, DownloadState::Cancelled);
+        assert!(!models_dir.join("sample-core").exists());
+        assert!(
+            fs::read_dir(&models_dir).unwrap().next().is_none(),
+            "staging dir must be removed after cancellation"
+        );
+
+        // 2. Retry succeeds atomically with zero leftover `.tmp` entries.
+        let outcome = relocate_local_core(
+            &app,
+            "ops",
+            RelocateCoreRequest {
+                dir_name: "sample-core".into(),
+                destination: "cold_storage".into(),
+                target_node: None,
+                delete_source: false,
+                dry_run: false,
+            },
+        )
+        .await
+        .unwrap();
+        let job_id = match outcome {
+            RelocateOutcome::Started { job, .. } => job.id,
+            other => panic!("expected Started outcome, got {other:?}"),
+        };
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let (cur, _) = app.catalog.download_snapshot();
+            if let Some(j) = cur
+                && j.id == job_id
+                && j.state != DownloadState::Running
+            {
+                assert_eq!(j.state, DownloadState::Succeeded, "err: {:?}", j.error);
+                break;
+            }
+            assert!(tokio::time::Instant::now() < deadline, "relocate timed out");
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(models_dir.join("sample-core/weights.bin").is_file());
+        let entries: Vec<String> = fs::read_dir(&models_dir)
+            .unwrap()
+            .filter_map(|e| e.ok().and_then(|e| e.file_name().into_string().ok()))
+            .collect();
+        assert_eq!(entries, vec!["sample-core"]);
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

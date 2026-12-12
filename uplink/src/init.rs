@@ -2906,13 +2906,7 @@ pub fn collect_doctor_report(config_dir: &Path, state_dir: &Path, check_ssh: boo
     }
 
     // 7. Peer SSH reachability
-    let orbit_addrs = crate::ssh::load_orbit_addresses(
-        config
-            .ssh
-            .orbit_config
-            .as_deref()
-            .or(config.orbit_config.as_deref()),
-    );
+    let orbit_addrs = crate::ssh::load_orbit_addresses(config.effective_orbit_config());
     let peer_nodes: Vec<String> = disc
         .nodes
         .iter()

@@ -630,7 +630,24 @@ pub(crate) fn build_peer_ssh_command(
     connect_timeout_secs: u64,
     allocate_pty: bool,
 ) -> Command {
-    let mut cmd = Command::new("ssh");
+    build_peer_ssh_command_with_bin(
+        "ssh",
+        target,
+        remote_cmd,
+        connect_timeout_secs,
+        allocate_pty,
+    )
+}
+
+/// Same as [`build_peer_ssh_command`], parameterized by `ssh_bin` so tests can inject a stub.
+pub(crate) fn build_peer_ssh_command_with_bin(
+    ssh_bin: impl AsRef<std::ffi::OsStr>,
+    target: &str,
+    remote_cmd: &str,
+    connect_timeout_secs: u64,
+    allocate_pty: bool,
+) -> Command {
+    let mut cmd = Command::new(ssh_bin);
     if allocate_pty {
         cmd.arg("-tt");
     } else {

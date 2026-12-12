@@ -23,23 +23,55 @@ pub(crate) enum RunOutcome {
     Cancelled(String),
 }
 
+const MAX_LINE_BYTES: usize = 64 * 1024;
+
+/// Stream lines split on either `\n` or `\r` (handling `\r\n` without emitting empty lines and
+/// forwarding `\r`-delimited `rsync --info=progress2` / `hf` progress updates live) while capping
+/// per-line memory at `MAX_LINE_BYTES` *during* reading.
 async fn pump_lines<R: AsyncRead + Unpin>(reader: R, on_line: Arc<dyn Fn(String) + Send + Sync>) {
     let mut reader = BufReader::new(reader);
     let mut buf = Vec::with_capacity(512);
+    let mut skip_lf = false;
+
     loop {
-        buf.clear();
-        match reader.read_until(b'\n', &mut buf).await {
-            Ok(0) | Err(_) => break,
-            Ok(_) => {
-                if buf.len() > 64 * 1024 {
-                    buf.truncate(64 * 1024);
+        let chunk = match reader.fill_buf().await {
+            Ok([]) => break,
+            Ok(c) => c,
+            Err(_) => break,
+        };
+
+        let mut consumed = 0usize;
+        while consumed < chunk.len() {
+            if skip_lf {
+                skip_lf = false;
+                if chunk[consumed] == b'\n' {
+                    consumed += 1;
+                    continue;
                 }
-                while matches!(buf.last(), Some(b'\n' | b'\r')) {
-                    buf.pop();
+            }
+            let slice = &chunk[consumed..];
+            if let Some(pos) = slice.iter().position(|&b| b == b'\n' || b == b'\r') {
+                let take = pos.min(MAX_LINE_BYTES.saturating_sub(buf.len()));
+                buf.extend_from_slice(&slice[..take]);
+                let delim = slice[pos];
+                consumed += pos + 1;
+                if delim == b'\r' {
+                    skip_lf = true;
                 }
-                on_line(String::from_utf8_lossy(&buf).into_owned());
+                let line = String::from_utf8_lossy(&buf).into_owned();
+                buf.clear();
+                on_line(line);
+            } else {
+                let take = slice.len().min(MAX_LINE_BYTES.saturating_sub(buf.len()));
+                buf.extend_from_slice(&slice[..take]);
+                consumed += slice.len();
             }
         }
+        reader.consume(consumed);
+    }
+
+    if !buf.is_empty() {
+        on_line(String::from_utf8_lossy(&buf).into_owned());
     }
 }
 
@@ -70,7 +102,9 @@ where
     // SAFETY: `setpgid(0, 0)` is async-signal-safe and runs between fork and exec.
     unsafe {
         command.pre_exec(|| {
-            let _ = libc::setpgid(0, 0);
+            if libc::setpgid(0, 0) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
             Ok(())
         });
     }
@@ -150,4 +184,34 @@ where
     }
 
     outcome
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn pump_lines_splits_carriage_return_progress_frames_and_caps_line_length() {
+        let mut payload = Vec::new();
+        payload.extend_from_slice(b"  10%   12.3MB/s\r  50%   45.6MB/s\r\n 100%   99.9MB/s\n");
+        payload.extend(std::iter::repeat_n(b'x', MAX_LINE_BYTES + 4096));
+
+        let lines = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let sink = lines.clone();
+        pump_lines(
+            &payload[..],
+            Arc::new(move |line| {
+                sink.lock().unwrap().push(line);
+            }),
+        )
+        .await;
+
+        let captured = lines.lock().unwrap().clone();
+        assert_eq!(captured.len(), 4);
+        assert_eq!(captured[0], "  10%   12.3MB/s");
+        assert_eq!(captured[1], "  50%   45.6MB/s");
+        assert_eq!(captured[2], " 100%   99.9MB/s");
+        assert_eq!(captured[3].len(), MAX_LINE_BYTES);
+        assert!(captured[3].bytes().all(|b| b == b'x'));
+    }
 }

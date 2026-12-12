@@ -207,7 +207,7 @@ struct StreamLimiterState {
     per_key: HashMap<String, usize>,
 }
 
-/// Global + per-key + admin-reserved concurrency limiter for SSE and log-attach streams (M5 / M-3).
+/// Global + per-key + admin-reserved concurrency limiter for SSE and log-attach streams.
 pub(crate) struct StreamLimiter {
     global_cap: usize,
     per_key_cap: usize,
@@ -484,7 +484,7 @@ impl App {
 
     /// Dedupe `auth_unauthorized` audit writes per `(key_fingerprint, matched_route)` within a
     /// 60 s window AND cap global 401 audit writes across rotating invalid tokens to
-    /// `AUTH_UNAUTH_GLOBAL_MAX_PER_MIN` per 60 s (L-1) so rotating guesses cannot flood `audit.jsonl`.
+    /// `AUTH_UNAUTH_GLOBAL_MAX_PER_MIN` per 60 s so rotating guesses cannot flood `audit.jsonl`.
     fn should_audit_unauthorized(&self, fingerprint: &str, path: &str) -> Option<u64> {
         let per_fp = Self::dedupe_auth_event(&self.auth_unauthorized_dedupe, fingerprint, path)?;
         let now = Instant::now();
@@ -508,7 +508,7 @@ impl App {
     /// Return cached `flare --version`, re-probing with a cooldown when `None` so a transient
     /// startup failure never pins `/api/health` and `/api/ready` to `degraded` forever.
     /// Releases the mutex before awaiting the subprocess so concurrent health/ready probes
-    /// fail fast instead of queuing behind an in-flight probe (S-1).
+    /// fail fast instead of queuing behind an in-flight probe.
     pub async fn resolve_flare_version(&self) -> Option<String> {
         {
             let mut guard = self.flare_version.lock().await;

@@ -115,77 +115,7 @@ pub(crate) fn snapshot_cached(app: &App) -> RunningWorkloads {
     }
     snap.groups.sort_by(|a, b| a.name.cmp(&b.name));
 
-    let statuses: std::collections::HashMap<String, services::ServiceStatus> = app
-        .services
-        .all_statuses()
-        .into_iter()
-        .map(|st| (st.id.clone(), st))
-        .collect();
-    let legacy_comfy_stoppable = app
-        .config
-        .comfy
-        .as_ref()
-        .is_some_and(|c| !c.stop.is_empty());
-
-    let mut saw_comfy_in_registry = false;
-    for svc in app.services.list_configs() {
-        let is_legacy_comfy = svc.config.id == "comfy" && legacy_comfy_stoppable;
-        if svc.config.id == "comfy" {
-            saw_comfy_in_registry = true;
-        }
-        let (is_running, busy, running_jobs, pending_jobs) = if is_legacy_comfy {
-            match app.store.comfy().as_ref() {
-                Some(c) => (c.state != "stopped", c.busy, c.running, c.pending),
-                None => statuses
-                    .get(&svc.config.id)
-                    .map_or((false, false, 0, 0), |s| {
-                        (s.state != "stopped", s.busy, s.running, s.pending)
-                    }),
-            }
-        } else {
-            statuses
-                .get(&svc.config.id)
-                .map_or((false, false, 0, 0), |s| {
-                    (s.state != "stopped", s.busy, s.running, s.pending)
-                })
-        };
-        if !is_running {
-            continue;
-        }
-        if !services::is_stoppable(&svc.config) {
-            snap.unmanageable_services.push(svc.config.id.clone());
-            continue;
-        }
-        if is_legacy_comfy {
-            snap.comfy_running = true;
-            if busy {
-                snap.busy_services.push(format!(
-                    "ComfyUI ({running_jobs} running, {pending_jobs} queued)"
-                ));
-            }
-        } else {
-            if busy {
-                snap.busy_services.push(format!(
-                    "service '{}' ({running_jobs} running, {pending_jobs} queued)",
-                    svc.config.id
-                ));
-            }
-            snap.stoppable_services.push(svc);
-        }
-    }
-    if !saw_comfy_in_registry
-        && legacy_comfy_stoppable
-        && let Some(c) = app.store.comfy()
-        && c.state != "stopped"
-    {
-        snap.comfy_running = true;
-        if c.busy {
-            snap.busy_services.push(format!(
-                "ComfyUI ({} running, {} queued)",
-                c.running, c.pending
-            ));
-        }
-    }
+    collect_cached_services(app, &mut snap);
 
     let (inflight, swap) = app.openai.in_flight_activity();
     snap.openai_inflight_requests = inflight;
@@ -279,48 +209,7 @@ pub(crate) async fn snapshot_live(
         }
         app.store.set_services(app.services.all_statuses());
     } else {
-        let statuses: std::collections::HashMap<String, services::ServiceStatus> = app
-            .services
-            .all_statuses()
-            .into_iter()
-            .map(|st| (st.id.clone(), st))
-            .collect();
-        let mut saw_comfy = false;
-        for svc in app.services.list_configs() {
-            let is_legacy_comfy = svc.config.id == "comfy" && legacy_comfy.is_some();
-            if svc.config.id == "comfy" {
-                saw_comfy = true;
-            }
-            let is_running = if is_legacy_comfy {
-                app.store
-                    .comfy()
-                    .map(|c| c.state != "stopped")
-                    .or_else(|| statuses.get(&svc.config.id).map(|s| s.state != "stopped"))
-                    .unwrap_or(false)
-            } else {
-                statuses
-                    .get(&svc.config.id)
-                    .is_some_and(|s| s.state != "stopped")
-            };
-            if !is_running {
-                continue;
-            }
-            if !services::is_stoppable(&svc.config) {
-                snap.unmanageable_services.push(svc.config.id.clone());
-                continue;
-            }
-            if is_legacy_comfy {
-                snap.comfy_running = true;
-            } else {
-                snap.stoppable_services.push(svc);
-            }
-        }
-        if !saw_comfy
-            && legacy_comfy.is_some()
-            && app.store.comfy().is_some_and(|c| c.state != "stopped")
-        {
-            snap.comfy_running = true;
-        }
+        collect_cached_services(app, &mut snap);
     }
 
     // Read Flare group and OpenAI router activity after service probes finish so requests that
@@ -346,4 +235,80 @@ pub(crate) async fn snapshot_live(
         cur_dl.is_some_and(|d| d.state == crate::catalog::DownloadState::Running);
 
     Ok(snap)
+}
+
+/// Populate `snap`'s running/busy/unmanageable service fields from the cached `ServiceRegistry`
+/// and `Store::comfy()` status without issuing fresh HTTP probes.
+fn collect_cached_services(app: &App, snap: &mut RunningWorkloads) {
+    let statuses: std::collections::HashMap<String, services::ServiceStatus> = app
+        .services
+        .all_statuses()
+        .into_iter()
+        .map(|st| (st.id.clone(), st))
+        .collect();
+    let legacy_comfy_stoppable = app
+        .config
+        .comfy
+        .as_ref()
+        .is_some_and(|c| !c.stop.is_empty());
+
+    let mut saw_comfy_in_registry = false;
+    for svc in app.services.list_configs() {
+        let is_legacy_comfy = svc.config.id == "comfy" && legacy_comfy_stoppable;
+        if svc.config.id == "comfy" {
+            saw_comfy_in_registry = true;
+        }
+        let (is_running, busy, running_jobs, pending_jobs) = if is_legacy_comfy {
+            match app.store.comfy().as_ref() {
+                Some(c) => (c.state != "stopped", c.busy, c.running, c.pending),
+                None => statuses
+                    .get(&svc.config.id)
+                    .map_or((false, false, 0, 0), |s| {
+                        (s.state != "stopped", s.busy, s.running, s.pending)
+                    }),
+            }
+        } else {
+            statuses
+                .get(&svc.config.id)
+                .map_or((false, false, 0, 0), |s| {
+                    (s.state != "stopped", s.busy, s.running, s.pending)
+                })
+        };
+        if !is_running {
+            continue;
+        }
+        if !services::is_stoppable(&svc.config) {
+            snap.unmanageable_services.push(svc.config.id.clone());
+            continue;
+        }
+        if is_legacy_comfy {
+            snap.comfy_running = true;
+            if busy {
+                snap.busy_services.push(format!(
+                    "ComfyUI ({running_jobs} running, {pending_jobs} queued)"
+                ));
+            }
+        } else {
+            if busy {
+                snap.busy_services.push(format!(
+                    "service '{}' ({running_jobs} running, {pending_jobs} queued)",
+                    svc.config.id
+                ));
+            }
+            snap.stoppable_services.push(svc);
+        }
+    }
+    if !saw_comfy_in_registry
+        && legacy_comfy_stoppable
+        && let Some(c) = app.store.comfy()
+        && c.state != "stopped"
+    {
+        snap.comfy_running = true;
+        if c.busy {
+            snap.busy_services.push(format!(
+                "ComfyUI ({} running, {} queued)",
+                c.running, c.pending
+            ));
+        }
+    }
 }

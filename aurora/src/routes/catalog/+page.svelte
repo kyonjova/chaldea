@@ -255,9 +255,10 @@
 				};
 				if (prev === 'running' && job.state !== 'running') {
 					void loadAll(false);
+					const verb = job.mode === 'relocate' ? 'Relocate' : 'Download';
 					cluster.pushToast(
 						job.state === 'succeeded' ? 'ok' : job.state === 'cancelled' ? 'warn' : 'err',
-						`Download ${job.repository} ${job.state}`
+						`${verb} ${job.repository} ${job.state}`
 					);
 				}
 			} catch {
@@ -1416,21 +1417,21 @@
 							Destination free space: {fmtBytes(relocatePreview.dest_free_bytes, 1)}
 						</div>
 					{/if}
-					{#if relocatePreview.commands.length > 0}
+					{#if (relocatePreview.commands?.length ?? 0) > 0}
 						<div class="space-y-1 pt-1">
-							{#each relocatePreview.commands as cmd, i (i)}
+							{#each relocatePreview.commands ?? [] as cmd, i (i)}
 								<div class="rounded-lg px-2 py-1 text-[10px] break-all" style="background: var(--c-surface-alt); color: var(--c-subtext)">
 									$ {cmd}
 								</div>
 							{/each}
 						</div>
 					{/if}
-					{#if relocatePreview.warnings.length > 0}
+					{#if (relocatePreview.warnings?.length ?? 0) > 0}
 						<div
 							class="rounded-lg border px-2.5 py-1.5 font-sans text-[11px]"
 							style="background: color-mix(in srgb, var(--c-amber) 10%, transparent); border-color: color-mix(in srgb, var(--c-amber) 40%, transparent); color: var(--c-amber)"
 						>
-							{relocatePreview.warnings.join(' · ')}
+							{(relocatePreview.warnings ?? []).join(' · ')}
 						</div>
 					{/if}
 				</div>

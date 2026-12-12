@@ -449,9 +449,17 @@
 
 	function selectTab(next: 'maintenance' | 'quiet-hours' | 'doctor' | 'audit') {
 		tab = next;
-		if (next === 'maintenance') {
+		if (next !== 'maintenance') {
+			maintEs?.close();
+			maintEs = null;
+			flareUpdateEs?.close();
+			flareUpdateEs = null;
+		}
+		if (next !== 'audit') {
 			auditEs?.close();
 			auditEs = null;
+		}
+		if (next === 'maintenance') {
 			if (!loadedTabs.maintenance) {
 				loadedTabs.maintenance = true;
 				void loadMaintenance();
@@ -461,13 +469,9 @@
 			if (!maintEs) connectMaintStream();
 			if (!flareUpdateEs) connectFlareUpdateStream();
 		} else if (next === 'quiet-hours') {
-			auditEs?.close();
-			auditEs = null;
 			loadedTabs['quiet-hours'] = true;
 			void loadQuietHours(!qhDirty);
 		} else if (next === 'doctor') {
-			auditEs?.close();
-			auditEs = null;
 			if (!loadedTabs.doctor) {
 				loadedTabs.doctor = true;
 				void loadDoctorAndTools(false, false);
@@ -483,6 +487,7 @@
 
 	onMount(() => {
 		selectTab(tab);
+		void loadQuietHours(true);
 	});
 
 	onDestroy(() => {

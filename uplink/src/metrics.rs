@@ -802,7 +802,7 @@ impl Inner {
         }
         if let Some(ups) = &self.ups_live {
             // Same top-level `ups: { live }` envelope as `GET /api/metrics` (without `series`),
-            // so SSE and history consumers parse one uniform shape (R3).
+            // so SSE and history consumers parse one uniform shape.
             obj["ups"] = json!({ "live": ups });
         }
         obj

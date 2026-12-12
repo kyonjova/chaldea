@@ -59,6 +59,10 @@ pub struct ServiceStatus {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub vram_free: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub torch_vram_total: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub torch_vram_free: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub last_error: Option<String>,
     pub checked_at: u64,
 }
@@ -257,36 +261,9 @@ fn dynamic_file_stamp(state_dir: &Path) -> Option<crate::keys::FileStamp> {
 }
 
 pub fn save_dynamic_file(state_dir: &Path, list: &[ServiceConfig]) -> Result<(), String> {
-    use std::io::Write;
-    use std::os::unix::fs::OpenOptionsExt;
-
-    std::fs::create_dir_all(state_dir)
-        .map_err(|e| format!("cannot create {}: {e}", state_dir.display()))?;
     let path = state_dir.join(DYNAMIC_FILE);
-    let mut nonce = [0u8; 8];
-    let _ = getrandom::fill(&mut nonce);
-    let hex_nonce: String = nonce.iter().map(|b| format!("{b:02x}")).collect();
-    let tmp = state_dir.join(format!(
-        "{DYNAMIC_FILE}.{}.{hex_nonce}.tmp",
-        std::process::id()
-    ));
-    let body = serde_json::to_string_pretty(list)
-        .map_err(|e| format!("cannot serialize services: {e}"))?;
-    let mut file = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(&tmp)
-        .map_err(|e| format!("cannot create {}: {e}", tmp.display()))?;
-    if let Err(e) = file
-        .write_all(format!("{body}\n").as_bytes())
-        .and_then(|()| file.sync_all())
-        .and_then(|()| std::fs::rename(&tmp, &path))
-    {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(format!("cannot replace {}: {e}", path.display()));
-    }
-    Ok(())
+    crate::config::write_atomic_json_0600(&path, list)
+        .map_err(|e| format!("cannot replace {}: {e}", path.display()))
 }
 
 impl RegistryInner {
@@ -552,6 +529,8 @@ fn default_status(cfg: &ServiceConfig, source: &str) -> ServiceStatus {
         ram_free: None,
         vram_total: None,
         vram_free: None,
+        torch_vram_total: None,
+        torch_vram_free: None,
         last_error: None,
         checked_at: 0,
     }
@@ -636,6 +615,8 @@ pub async fn probe_once(
                         let dev0 = &stats["devices"][0];
                         status.vram_total = dev0["vram_total"].as_u64();
                         status.vram_free = dev0["vram_free"].as_u64();
+                        status.torch_vram_total = dev0["torch_vram_total"].as_u64();
+                        status.torch_vram_free = dev0["torch_vram_free"].as_u64();
                     }
                     if let Ok((200, q_body, _)) =
                         http_or_https_get(use_https, &host, port, "/queue").await
@@ -929,8 +910,8 @@ impl ServiceStatus {
             ram_free: self.ram_free,
             vram_total: self.vram_total,
             vram_free: self.vram_free,
-            torch_vram_total: None,
-            torch_vram_free: None,
+            torch_vram_total: self.torch_vram_total,
+            torch_vram_free: self.torch_vram_free,
             checked_at: self.checked_at,
         }
     }
@@ -941,6 +922,7 @@ pub async fn supervise(
     registry: Arc<ServiceRegistry>,
     orbit_config: Option<PathBuf>,
     store: Arc<Store>,
+    has_legacy_comfy: bool,
 ) {
     loop {
         let list = registry.list_configs();
@@ -949,7 +931,11 @@ pub async fn supervise(
             let mut latest = Vec::with_capacity(list.len());
             for svc in &list {
                 let st = probe_once(svc, &orbit_addrs).await;
-                if svc.config.id == "comfy" && svc.config.kind == ServiceKind::Comfy {
+                if has_legacy_comfy
+                    && svc.source == "config"
+                    && svc.config.id == "comfy"
+                    && svc.config.kind == ServiceKind::Comfy
+                {
                     store.set_comfy(st.to_comfy_state());
                 }
                 registry.set_status(st.clone());
@@ -1056,6 +1042,50 @@ mod tests {
         assert_eq!(st.http_status, Some(200));
         assert_eq!(st.models, vec!["nvidia/Nemotron-3.5-Embed-8B-NVFP4"]);
         assert!(st.latency_ms.is_some());
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn probes_comfy_service_and_preserves_torch_vram_in_comfy_state() {
+        let app = Router::new()
+            .route(
+                "/system_stats",
+                get(|| async {
+                    r#"{"system":{"comfyui_version":"0.3.20","ram_total":128000,"ram_free":64000},"devices":[{"vram_total":96000,"vram_free":48000,"torch_vram_total":32000,"torch_vram_free":16000}]}"#
+                }),
+            )
+            .route(
+                "/queue",
+                get(|| async { r#"{"queue_running":[["id1"]],"queue_pending":[]}"# }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let task = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let svc = RegisteredService {
+            config: ServiceConfig {
+                id: "comfy".into(),
+                name: Some("ComfyUI".into()),
+                kind: ServiceKind::Comfy,
+                driver: ServiceDriver::Command,
+                url: format!("http://127.0.0.1:{}", addr.port()),
+                ..ServiceConfig::default()
+            },
+            source: "config",
+        };
+        let st = probe_once(&svc, &HashMap::new()).await;
+        assert_eq!(st.state, "ready");
+        assert_eq!(st.torch_vram_total, Some(32000));
+        assert_eq!(st.torch_vram_free, Some(16000));
+        assert!(st.busy);
+        let legacy = st.to_comfy_state();
+        assert_eq!(legacy.vram_total, Some(96000));
+        assert_eq!(legacy.vram_free, Some(48000));
+        assert_eq!(legacy.torch_vram_total, Some(32000));
+        assert_eq!(legacy.torch_vram_free, Some(16000));
+        assert_eq!(legacy.running, 1);
         task.abort();
     }
 }
