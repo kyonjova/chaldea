@@ -637,6 +637,26 @@ impl UpsManager {
                 .is_some_and(|r| r.on_battery || r.low_battery)
     }
 
+    /// Re-queue unstarted groups/services onto `UpsRuntimeState` when a `resume_for_ups` run is
+    /// interrupted by a new power outage so they are not lost after `process_poll` drained them.
+    pub(crate) fn requeue_unresumed(&self, groups: &[String], services: &[String]) {
+        if groups.is_empty() && services.is_empty() {
+            return;
+        }
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        for g in groups {
+            if !st.unloaded_groups.contains(g) {
+                st.unloaded_groups.push(g.clone());
+            }
+        }
+        for s in services {
+            if !st.unloaded_services.contains(s) {
+                st.unloaded_services.push(s.clone());
+            }
+        }
+        st.unloaded_for_outage = true;
+    }
+
     #[cfg(test)]
     pub(crate) fn set_reading_for_test(&self, reading: UpsReading) {
         let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());

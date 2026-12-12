@@ -545,6 +545,11 @@ impl App {
         *self.cores.lock().await = None;
     }
 
+    #[cfg(test)]
+    pub(crate) async fn cores_cache_is_populated(&self) -> bool {
+        self.cores.lock().await.is_some()
+    }
+
     /// Append an entry to `audit.jsonl` (rotating per `[retention]`) and broadcast to live SSE clients.
     pub async fn record_audit(&self, category: &str, entry: Value) {
         self.audit

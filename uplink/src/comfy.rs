@@ -1,17 +1,14 @@
 //! ComfyUI HTTP state poller (`/system_stats`, `/queue`, and optional pid file).
 //!
 //! Runs only when `[comfy]` is configured in `uplink.toml`. Uplink drives the operator's `comfy`
-//! script for start/stop and reads live state directly from ComfyUI's own HTTP API.
+//! script for start/stop and delegates live HTTP probing to [`crate::services::probe_once`] so
+//! `ComfyState` and `ServiceStatus` can never drift.
 
-use std::time::Duration;
+use std::collections::HashMap;
 
 use serde::Serialize;
-use serde_json::Value;
 
 use crate::config::ComfyConfig;
-
-const PROBE_TIMEOUT: Duration = Duration::from_millis(1500);
-const MAX_COMFY_PROBE_BYTES: usize = 1024 * 1024;
 
 #[derive(Clone, Debug, Serialize, PartialEq, Eq)]
 pub struct ComfyState {
@@ -32,112 +29,15 @@ pub struct ComfyState {
     pub checked_at: u64,
 }
 
-use crate::util::now_millis;
-
-async fn http_get_json(url: &str, path: &str) -> Option<Value> {
-    let base = url.trim().trim_end_matches('/');
-    if !base.starts_with("http://") && !base.starts_with("https://") {
-        return None;
-    }
-    let full = format!("{base}{path}");
-    tokio::time::timeout(PROBE_TIMEOUT, async {
-        let resp = crate::http::no_redirect_client()
-            .get(&full)
-            .timeout(PROBE_TIMEOUT)
-            .header(reqwest::header::ACCEPT, "application/json")
-            .send()
-            .await
-            .ok()?;
-        if resp.status() != reqwest::StatusCode::OK {
-            return None;
-        }
-        let text = crate::http::read_bounded_text(resp, &full, MAX_COMFY_PROBE_BYTES, true)
-            .await
-            .ok()?;
-        serde_json::from_str(&text).ok()
-    })
-    .await
-    .ok()
-    .flatten()
-}
-
-use crate::util::pid_file_alive as pid_alive;
-
 /// Probe ComfyUI once (`/system_stats`, `/queue`, and optional `pid_file`).
 pub async fn probe_once(config: &ComfyConfig) -> ComfyState {
-    let display_url = config
-        .public_url
-        .clone()
-        .unwrap_or_else(|| config.url.clone());
-    let checked_at = now_millis();
-
-    let Some(stats) = http_get_json(&config.url, "/system_stats").await else {
-        let starting = config.pid_file.as_deref().is_some_and(pid_alive);
-        return ComfyState {
-            state: if starting { "starting" } else { "stopped" },
-            url: display_url,
-            version: None,
-            running: 0,
-            pending: 0,
-            busy: false,
-            ram_total: None,
-            ram_free: None,
-            vram_total: None,
-            vram_free: None,
-            torch_vram_total: None,
-            torch_vram_free: None,
-            checked_at,
-        };
+    let svc = crate::services::RegisteredService {
+        config: crate::services::from_legacy_comfy(config),
+        source: "config",
     };
-
-    let queue = http_get_json(&config.url, "/queue").await;
-    let running = queue
-        .as_ref()
-        .and_then(|q| q.get("queue_running"))
-        .and_then(Value::as_array)
-        .map_or(0, |a| a.len() as u64);
-    let pending = queue
-        .as_ref()
-        .and_then(|q| q.get("queue_pending"))
-        .and_then(Value::as_array)
-        .map_or(0, |a| a.len() as u64);
-
-    let system = stats.get("system");
-    let device = stats
-        .get("devices")
-        .and_then(Value::as_array)
-        .and_then(|a| a.first());
-
-    ComfyState {
-        state: "ready",
-        url: display_url,
-        version: system
-            .and_then(|s| s.get("comfyui_version"))
-            .and_then(Value::as_str)
-            .map(str::to_owned),
-        running,
-        pending,
-        busy: running + pending > 0,
-        ram_total: system
-            .and_then(|s| s.get("ram_total"))
-            .and_then(Value::as_u64),
-        ram_free: system
-            .and_then(|s| s.get("ram_free"))
-            .and_then(Value::as_u64),
-        vram_total: device
-            .and_then(|d| d.get("vram_total"))
-            .and_then(Value::as_u64),
-        vram_free: device
-            .and_then(|d| d.get("vram_free"))
-            .and_then(Value::as_u64),
-        torch_vram_total: device
-            .and_then(|d| d.get("torch_vram_total"))
-            .and_then(Value::as_u64),
-        torch_vram_free: device
-            .and_then(|d| d.get("torch_vram_free"))
-            .and_then(Value::as_u64),
-        checked_at,
-    }
+    crate::services::probe_once(&svc, &HashMap::new())
+        .await
+        .to_comfy_state()
 }
 
 #[cfg(test)]

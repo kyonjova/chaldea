@@ -920,20 +920,29 @@ async fn execute_unload_locked(
     let mut stopped_saved_groups: Vec<String> = Vec::new();
     let mut stopped_total_groups: usize = 0;
 
+    let yield_unload_to_ups =
+        |wid: Option<&str>, stopped_groups: &[String], stopped_svcs: &[String]| {
+            if let Some(w) = wid {
+                app.quiet_hours.record_pending_deferral(
+                    w.to_owned(),
+                    window_end_unix_secs,
+                    stopped_groups,
+                    stopped_svcs,
+                );
+            }
+            app.quiet_hours.mark_deferred("UPS battery outage active");
+            tracing::info!("yielding quiet hours unload to active UPS outage");
+        };
+
     // 1. Stop auxiliary GPU services (and legacy ComfyUI) first when `stop_services` is enabled.
     if cfg.stop_services {
         for svc_id in &running_services {
             if app.ups.is_outage_blocking() {
-                if let Some(wid) = window_id {
-                    app.quiet_hours.record_pending_deferral(
-                        wid,
-                        window_end_unix_secs,
-                        &stopped_saved_groups,
-                        &stopped_services,
-                    );
-                }
-                app.quiet_hours.mark_deferred("UPS battery outage active");
-                tracing::info!("yielding quiet hours unload to active UPS outage");
+                yield_unload_to_ups(
+                    window_id.as_deref(),
+                    &stopped_saved_groups,
+                    &stopped_services,
+                );
                 return;
             }
             let res = if svc_id == "comfy" && app.config.comfy.is_some() {
@@ -987,16 +996,11 @@ async fn execute_unload_locked(
     to_stop.dedup();
     for g in to_stop {
         if app.ups.is_outage_blocking() {
-            if let Some(wid) = window_id {
-                app.quiet_hours.record_pending_deferral(
-                    wid,
-                    window_end_unix_secs,
-                    &stopped_saved_groups,
-                    &stopped_services,
-                );
-            }
-            app.quiet_hours.mark_deferred("UPS battery outage active");
-            tracing::info!("yielding quiet hours unload to active UPS outage");
+            yield_unload_to_ups(
+                window_id.as_deref(),
+                &stopped_saved_groups,
+                &stopped_services,
+            );
             return;
         }
         match control::stop(&app, &g, key, opts).await {
@@ -1026,6 +1030,18 @@ async fn execute_unload_locked(
             Err(control::Refusal::State(_)) => {}
             Err(err) => errors.push(format!("stop {g}: {err:?}")),
         }
+    }
+
+    // Post-loop UPS fence: if an outage cancelled the final group drain or arrived just as
+    // `to_stop` finished, save any already-stopped workloads and yield `run_lock` before
+    // `purge_cluster` or committing `last_unloaded_window_id`.
+    if app.ups.is_outage_blocking() {
+        yield_unload_to_ups(
+            window_id.as_deref(),
+            &stopped_saved_groups,
+            &stopped_services,
+        );
+        return;
     }
 
     if deferred_busy && errors.is_empty() {
@@ -1220,6 +1236,11 @@ pub(crate) async fn execute_resume(app: Arc<App>, window_id: String) {
     }
 
     for svc_id in &target_services {
+        if app.ups.is_outage_blocking() {
+            app.quiet_hours.mark_deferred("UPS battery outage active");
+            tracing::info!("aborting quiet hours service auto-resume: UPS battery outage active");
+            return;
+        }
         let res = if svc_id == "comfy" && app.config.comfy.is_some() {
             control::comfy_start(&app, "quiet-hours").await
         } else {
@@ -1241,6 +1262,14 @@ pub(crate) async fn execute_resume(app: Arc<App>, window_id: String) {
             Err(control::Refusal::State(_)) => {}
             Err(err) => errors.push(format!("start service {svc_id}: {err:?}")),
         }
+    }
+
+    // Post-loop UPS fence: never mark `window_id` as resumed if an outage aborted the last
+    // group or service start.
+    if app.ups.is_outage_blocking() {
+        app.quiet_hours.mark_deferred("UPS battery outage active");
+        tracing::info!("deferring quiet hours resume completion: UPS battery outage active");
+        return;
     }
 
     let summary = if errors.is_empty() {
@@ -1501,6 +1530,43 @@ pub(crate) async fn unload_for_ups(app: &Arc<App>) -> UpsUnloadResult {
     }
 }
 
+fn defer_ups_restore_to_quiet_hours(
+    app: &Arc<App>,
+    groups: &[String],
+    services: &[String],
+) -> String {
+    let now = local_clock_now();
+    app.quiet_hours.mutate_and_persist(|s| {
+        let eval = evaluate_window(&s.config, &now);
+        if eval.in_window
+            && let Some(wid) = eval.active_window_id
+        {
+            s.last_unloaded_window_id = Some(wid);
+            s.last_window_end_unix_secs = eval.active_window_end_unix_secs;
+        }
+        for g in groups {
+            if !s.last_unloaded_groups.contains(g) {
+                s.last_unloaded_groups.push(g.clone());
+            }
+        }
+        for svc in services {
+            if !s.last_unloaded_services.contains(svc) {
+                s.last_unloaded_services.push(svc.clone());
+            }
+        }
+        s.last_event = Some(format!(
+            "deferred UPS restore ({} group(s), {} service(s)) until Quiet Hours end",
+            groups.len(),
+            services.len()
+        ));
+    });
+    format!(
+        "deferred {} group(s), {} service(s) to active Quiet Hours window",
+        groups.len(),
+        services.len()
+    )
+}
+
 /// Optionally resume saved group(s) & auxiliary service(s) after utility mains power has
 /// stabilized (`[ups].on_restore = "resume_last"`), skipping any group whose nodes are occupied.
 pub(crate) async fn resume_for_ups(
@@ -1510,39 +1576,19 @@ pub(crate) async fn resume_for_ups(
 ) -> String {
     let _guard = app.quiet_hours.run_lock.clone().lock_owned().await;
 
-    // Never wake GPUs into an active Quiet Hours window; hand the workloads over to Quiet Hours
-    // so they wake cleanly when the quiet window ends.
-    if app.quiet_hours.is_blocking_launches() {
-        let now = local_clock_now();
-        app.quiet_hours.mutate_and_persist(|s| {
-            let eval = evaluate_window(&s.config, &now);
-            if eval.in_window
-                && let Some(wid) = eval.active_window_id
-            {
-                s.last_unloaded_window_id = Some(wid);
-                s.last_window_end_unix_secs = eval.active_window_end_unix_secs;
-            }
-            for g in groups {
-                if !s.last_unloaded_groups.contains(g) {
-                    s.last_unloaded_groups.push(g.clone());
-                }
-            }
-            for svc in services {
-                if !s.last_unloaded_services.contains(svc) {
-                    s.last_unloaded_services.push(svc.clone());
-                }
-            }
-            s.last_event = Some(format!(
-                "deferred UPS restore ({} group(s), {} service(s)) until Quiet Hours end",
-                groups.len(),
-                services.len()
-            ));
-        });
+    if app.ups.is_outage_blocking() {
+        app.ups.requeue_unresumed(groups, services);
         return format!(
-            "deferred {} group(s), {} service(s) to active Quiet Hours window",
+            "aborted UPS restore (new outage active); re-queued {} group(s), {} service(s)",
             groups.len(),
             services.len()
         );
+    }
+
+    // Never wake GPUs into an active Quiet Hours window; hand the workloads over to Quiet Hours
+    // so they wake cleanly when the quiet window ends.
+    if app.quiet_hours.is_blocking_launches() {
+        return defer_ups_restore_to_quiet_hours(app, groups, services);
     }
 
     let mut started_groups = Vec::new();
@@ -1550,15 +1596,25 @@ pub(crate) async fn resume_for_ups(
     let mut started_services = Vec::new();
     let mut errors = Vec::new();
 
-    for group in groups {
-        if app.ups.is_outage_blocking() || app.quiet_hours.is_blocking_launches() {
-            break;
+    for (idx, group) in groups.iter().enumerate() {
+        if app.ups.is_outage_blocking() {
+            app.ups.requeue_unresumed(&groups[idx..], services);
+            return format!(
+                "aborted UPS restore mid-resume (new outage active); re-queued {} group(s), {} service(s)",
+                groups.len() - idx,
+                services.len()
+            );
+        }
+        if app.quiet_hours.is_blocking_launches() {
+            return defer_ups_restore_to_quiet_hours(app, &groups[idx..], services);
         }
         app.invalidate().await;
+        let mut group_started = false;
         match control::start(app, group, "ups-monitor").await {
             Ok(op) => {
                 if let Some(done) = wait_for_operation(app, op.id, DEFAULT_OP_WAIT_TIMEOUT).await {
                     if done.state == OperationState::Succeeded {
+                        group_started = true;
                         started_groups.push(group.clone());
                     } else {
                         errors.push(format!(
@@ -1573,23 +1629,59 @@ pub(crate) async fn resume_for_ups(
                 | control::Refusal::AlreadyRunning(_)
                 | control::Refusal::State(_),
             ) => {
+                group_started = true;
                 skipped_groups.push(group.clone());
             }
             Err(err) => errors.push(format!("start {group}: {err:?}")),
         }
+        let next_idx = if group_started { idx + 1 } else { idx };
+        if app.ups.is_outage_blocking() {
+            app.ups.requeue_unresumed(&groups[next_idx..], services);
+            return format!(
+                "aborted UPS restore mid-resume (new outage active); re-queued {} group(s), {} service(s)",
+                groups.len() - next_idx,
+                services.len()
+            );
+        }
+        if app.quiet_hours.is_blocking_launches() {
+            return defer_ups_restore_to_quiet_hours(app, &groups[next_idx..], services);
+        }
     }
 
-    for svc_id in services {
+    for (s_idx, svc_id) in services.iter().enumerate() {
+        if app.ups.is_outage_blocking() {
+            app.ups.requeue_unresumed(&[], &services[s_idx..]);
+            return format!(
+                "aborted UPS service restore (new outage active); re-queued {} service(s)",
+                services.len() - s_idx
+            );
+        }
+        if app.quiet_hours.is_blocking_launches() {
+            return defer_ups_restore_to_quiet_hours(app, &[], &services[s_idx..]);
+        }
         let res = if svc_id == "comfy" && app.config.comfy.is_some() {
             control::comfy_start(app, "ups-monitor").await
         } else {
             control::service_start(app, svc_id, "ups-monitor").await
         };
+        let mut svc_started = false;
         if let Ok(op) = res
             && let Some(done) = wait_for_operation(app, op.id, DEFAULT_OP_WAIT_TIMEOUT).await
             && done.state == OperationState::Succeeded
         {
+            svc_started = true;
             started_services.push(svc_id.clone());
+        }
+        let next_s_idx = if svc_started { s_idx + 1 } else { s_idx };
+        if app.ups.is_outage_blocking() {
+            app.ups.requeue_unresumed(&[], &services[next_s_idx..]);
+            return format!(
+                "aborted UPS service restore (new outage active); re-queued {} service(s)",
+                services.len() - next_s_idx
+            );
+        }
+        if app.quiet_hours.is_blocking_launches() {
+            return defer_ups_restore_to_quiet_hours(app, &[], &services[next_s_idx..]);
         }
     }
 
@@ -2016,6 +2108,18 @@ mod tests {
         let err = trigger_unload_now(app.clone(), "ops".into()).unwrap_err();
         assert_eq!(err.0, axum::http::StatusCode::CONFLICT);
         assert!(err.1.contains("UPS battery outage active"));
+
+        // 1b. If a new UPS outage hits before `resume_for_ups` starts workloads, `resume_for_ups`
+        //     must abort immediately and re-queue both groups and services on `UpsManager` instead
+        //     of dropping them or starting services onto battery power.
+        let abort_msg = resume_for_ups(&app, &["glm53f".into()], &["comfy".into()]).await;
+        assert!(
+            abort_msg.contains("re-queued"),
+            "expected re-queue message on active outage, got: {abort_msg}"
+        );
+        let ups_snap = app.ups.snapshot();
+        assert_eq!(ups_snap["unloaded_groups"], json!(["glm53f"]));
+        assert_eq!(ups_snap["unloaded_services"], json!(["comfy"]));
 
         // 2. When mains returns during an active Quiet Hours window, UPS restore defers resume
         //    into Quiet Hours state instead of waking GPUs inside Quiet Hours.

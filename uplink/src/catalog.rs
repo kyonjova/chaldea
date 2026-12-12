@@ -3582,7 +3582,11 @@ fn parse_publisher_json(raw: &str, branch: &str) -> Option<Value> {
 
 fn normalize_sha256_fingerprint(raw: &str) -> Option<String> {
     let trimmed = raw.trim();
-    let hex = if trimmed.len() >= 7 && trimmed[..7].eq_ignore_ascii_case("sha256:") {
+    let hex = if trimmed
+        .as_bytes()
+        .get(..7)
+        .is_some_and(|p| p.eq_ignore_ascii_case(b"sha256:"))
+    {
         &trimmed[7..]
     } else {
         trimmed
@@ -3606,30 +3610,148 @@ fn is_denylist_key(key_lower: &str) -> bool {
         || key_lower.contains("denied")
 }
 
-fn collect_trust_toml_entries(
+fn is_fingerprint_key(key_lower: &str) -> bool {
+    matches!(
+        key_lower,
+        "fingerprint"
+            | "fingerprints"
+            | "key"
+            | "keys"
+            | "sha256"
+            | "trusted_keys"
+            | "approved_keys"
+    )
+}
+
+#[derive(Default)]
+struct TrustManifest {
+    /// Publisher namespace -> pinned 64-hex signing key fingerprints.
+    /// An empty set means the namespace was explicitly trusted without key pinning.
+    by_namespace: HashMap<String, std::collections::HashSet<String>>,
+    /// Top-level fingerprints not scoped to a publisher namespace table.
+    unscoped_fingerprints: std::collections::HashSet<String>,
+}
+
+fn collect_fingerprints_in(
     val: &toml::Value,
     parent_key: Option<&str>,
-    namespaces: &mut std::collections::HashSet<String>,
-    fingerprints: &mut std::collections::HashSet<String>,
+    out: &mut std::collections::HashSet<String>,
 ) {
     match val {
         toml::Value::String(s) => {
-            if let Some(fp) = normalize_sha256_fingerprint(s) {
-                fingerprints.insert(fp);
+            if parent_key.is_some_and(is_fingerprint_key)
+                && let Some(fp) = normalize_sha256_fingerprint(s)
+            {
+                out.insert(fp);
             }
-            if matches!(
+        }
+        toml::Value::Array(arr) => {
+            for item in arr {
+                collect_fingerprints_in(item, parent_key, out);
+            }
+        }
+        toml::Value::Table(tbl) => {
+            if is_revoked_or_untrusted_table(tbl) {
+                return;
+            }
+            for (k, v) in tbl {
+                let key_lower = k.to_ascii_lowercase();
+                if is_denylist_key(&key_lower) {
+                    continue;
+                }
+                collect_fingerprints_in(v, Some(key_lower.as_str()), out);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn collect_table_namespaces(tbl: &toml::map::Map<String, toml::Value>) -> Vec<String> {
+    let mut out = Vec::new();
+    for (k, v) in tbl {
+        let key_lower = k.to_ascii_lowercase();
+        if !matches!(key_lower.as_str(), "namespace" | "namespaces" | "publisher") {
+            continue;
+        }
+        match v {
+            toml::Value::String(s) => {
+                let ns = s.trim();
+                if !ns.is_empty() {
+                    out.push(ns.to_owned());
+                }
+            }
+            toml::Value::Array(arr) => {
+                for item in arr {
+                    if let Some(s) = item.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                        out.push(s.to_owned());
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+fn collect_publisher_table(
+    slug: Option<&str>,
+    tbl: &toml::map::Map<String, toml::Value>,
+    manifest: &mut TrustManifest,
+) {
+    if is_revoked_or_untrusted_table(tbl) {
+        return;
+    }
+    let mut nss = collect_table_namespaces(tbl);
+    if nss.is_empty()
+        && let Some(s) = slug.map(str::trim).filter(|s| !s.is_empty())
+    {
+        nss.push(s.to_owned());
+    }
+    let mut fps = std::collections::HashSet::new();
+    collect_fingerprints_in(&toml::Value::Table(tbl.clone()), None, &mut fps);
+    if nss.is_empty() {
+        manifest.unscoped_fingerprints.extend(fps);
+    } else {
+        for ns in nss {
+            manifest
+                .by_namespace
+                .entry(ns)
+                .or_default()
+                .extend(fps.iter().cloned());
+        }
+    }
+}
+
+fn collect_trust_manifest(
+    val: &toml::Value,
+    parent_key: Option<&str>,
+    manifest: &mut TrustManifest,
+) {
+    match val {
+        toml::Value::String(s) => {
+            if parent_key.is_some_and(is_fingerprint_key)
+                && let Some(fp) = normalize_sha256_fingerprint(s)
+            {
+                manifest.unscoped_fingerprints.insert(fp);
+            } else if matches!(
                 parent_key,
                 Some("namespace" | "namespaces" | "publisher" | "publishers")
             ) {
                 let ns = s.trim();
                 if !ns.is_empty() {
-                    namespaces.insert(ns.to_owned());
+                    manifest.by_namespace.entry(ns.to_owned()).or_default();
                 }
             }
         }
         toml::Value::Array(arr) => {
             for item in arr {
-                collect_trust_toml_entries(item, parent_key, namespaces, fingerprints);
+                if matches!(parent_key, Some("publishers" | "publisher" | "namespaces"))
+                    && let toml::Value::Table(sub) = item
+                {
+                    collect_publisher_table(None, sub, manifest);
+                } else {
+                    collect_trust_manifest(item, parent_key, manifest);
+                }
             }
         }
         toml::Value::Table(tbl) => {
@@ -3644,15 +3766,10 @@ fn collect_trust_toml_entries(
                 if matches!(parent_key, Some("publishers" | "namespaces"))
                     && let toml::Value::Table(sub) = v
                 {
-                    if is_revoked_or_untrusted_table(sub) {
-                        continue;
-                    }
-                    let has_explicit_ns = sub.keys().any(|sk| sk.eq_ignore_ascii_case("namespace"));
-                    if !has_explicit_ns {
-                        namespaces.insert(k.clone());
-                    }
+                    collect_publisher_table(Some(k), sub, manifest);
+                } else {
+                    collect_trust_manifest(v, Some(key_lower.as_str()), manifest);
                 }
-                collect_trust_toml_entries(v, Some(key_lower.as_str()), namespaces, fingerprints);
             }
         }
         _ => {}
@@ -3660,11 +3777,8 @@ fn collect_trust_toml_entries(
 }
 
 /// Parse `~/.config/flare/trust.toml` with `toml::Value` and match exact 64-hex SHA-256
-/// fingerprints or exact namespace entries (never raw substring matching or comment hits).
-///
-/// When `fingerprint` is `Some(...)`, it must normalize to a valid 64-hex SHA-256 fingerprint
-/// present in `trust.toml` (and if `namespace` is also `Some(...)` and `trust.toml` defines
-/// namespaces, the namespace must also match) — never falling back to a namespace-only match.
+/// fingerprints bound per publisher namespace (never raw substring matching, comment hits,
+/// cross-publisher spoofing, or key-pinning bypass by omitting `"fingerprint"`).
 fn trust_toml_mentions(
     trust_raw: &str,
     namespace: Option<&str>,
@@ -3673,30 +3787,30 @@ fn trust_toml_mentions(
     let Ok(parsed) = toml::from_str::<toml::Value>(trust_raw) else {
         return false;
     };
-    let mut namespaces = std::collections::HashSet::new();
-    let mut fingerprints = std::collections::HashSet::new();
-    collect_trust_toml_entries(&parsed, None, &mut namespaces, &mut fingerprints);
+    let mut manifest = TrustManifest::default();
+    collect_trust_manifest(&parsed, None, &mut manifest);
 
     let ns_opt = namespace.map(str::trim).filter(|s| !s.is_empty());
     if let Some(raw_fp) = fingerprint {
         let Some(fp) = normalize_sha256_fingerprint(raw_fp) else {
             return false;
         };
-        if !fingerprints.contains(&fp) {
-            return false;
+        if let Some(ns) = ns_opt {
+            return manifest
+                .by_namespace
+                .get(ns)
+                .is_some_and(|fps| fps.contains(&fp))
+                || (manifest.by_namespace.is_empty()
+                    && manifest.unscoped_fingerprints.contains(&fp));
         }
-        if let Some(ns) = ns_opt
-            && !namespaces.is_empty()
-            && !namespaces.contains(ns)
-        {
-            return false;
-        }
-        return true;
+        return manifest.unscoped_fingerprints.contains(&fp)
+            || manifest.by_namespace.values().any(|fps| fps.contains(&fp));
     }
-    if let Some(ns) = ns_opt
-        && namespaces.contains(ns)
-    {
-        return true;
+    if let Some(ns) = ns_opt {
+        return manifest
+            .by_namespace
+            .get(ns)
+            .is_some_and(std::collections::HashSet::is_empty);
     }
     false
 }
@@ -4177,6 +4291,7 @@ enum RelocateTaskPlan {
         dest: PathBuf,
         dir_name: String,
         delete_source: bool,
+        cp_bin: PathBuf,
     },
     Node {
         src: PathBuf,
@@ -4209,13 +4324,14 @@ async fn run_relocate_job(
             dest,
             dir_name,
             delete_source,
+            cp_bin,
         } => {
             let staging = dest
                 .parent()
                 .unwrap_or_else(|| Path::new("."))
                 .join(format!(".{dir_name}.chaldea-relocate-{job_id}.tmp"));
             let _ = tokio::fs::remove_dir_all(&staging).await;
-            let mut cmd = Command::new("cp");
+            let mut cmd = Command::new(&cp_bin);
             cmd.args(["-a", "--"]).arg(&src).arg(&staging);
             app.catalog.push_download_line(
                 job_id,
@@ -4442,10 +4558,15 @@ async fn run_relocate_job(
                                     .await;
                                     (DownloadState::Succeeded, None)
                                 }
-                                Err(e) => (
-                                    DownloadState::Failed,
-                                    Some(format!("transferred ok but failed removing source: {e}")),
-                                ),
+                                Err(e) => {
+                                    app.invalidate_cores().await;
+                                    (
+                                        DownloadState::Failed,
+                                        Some(format!(
+                                            "transferred ok but failed removing source: {e}"
+                                        )),
+                                    )
+                                }
                             }
                         } else {
                             app.invalidate_cores().await;
@@ -4679,6 +4800,7 @@ async fn relocate_local_core_with_bins(
                         dest: dest.clone(),
                         dir_name: req.dir_name.clone(),
                         delete_source: req.delete_source,
+                        cp_bin: PathBuf::from("cp"),
                     },
                     DownloadTarget::Models,
                     dest.clone(),
@@ -7444,14 +7566,23 @@ RECIPE = Recipe(
     #[tokio::test]
     async fn trust_toml_enforces_exact_64hex_and_fails_closed_on_malformed_publisher_json() {
         let fp = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let fp2 = "1111111111111111111111111111111111111111111111111111111111111111";
         let other_fp = "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff";
         let revoked_fp = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let commit_sha = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
         let trust_toml = format!(
             "# namespace = \"revoked-lab\"\n\
              revoked_fingerprints = [\"sha256:{revoked_fp}\"]\n\
              [publishers.trusted_lab]\n\
+             name = \"Studio\u{2014}Labs\"\n\
+             commit_sha = \"{commit_sha}\"\n\
              namespace = \"trusted-lab\"\n\
              fingerprints = [\"sha256:{fp}\"]\n\
+             [publishers.community_dev]\n\
+             namespace = \"community-dev\"\n\
+             fingerprints = [\"sha256:{fp2}\"]\n\
+             [publishers.ns_only]\n\
+             namespace = \"ns-only\"\n\
              [publishers.revoked_pub]\n\
              namespace = \"revoked-pub\"\n\
              revoked = true\n\
@@ -7461,9 +7592,17 @@ RECIPE = Recipe(
              trusted = false\n\
              fingerprints = [\"sha256:{other_fp}\"]\n"
         );
-        // Short / 1-char fingerprint and commented namespace must never match.
+        // Multi-byte UTF-8 at byte index 7 must never panic (both in trust.toml and publisher.json).
+        assert!(normalize_sha256_fingerprint("abcdef\u{2014}").is_none());
+        assert!(!trust_toml_mentions(
+            &trust_toml,
+            Some("trusted-lab"),
+            Some("abcdef\u{2014}")
+        ));
+        // Short / 1-char fingerprint, incidental 64-hex non-key fields, and commented namespace must never match.
         assert!(!trust_toml_mentions(&trust_toml, None, Some("a")));
         assert!(!trust_toml_mentions(&trust_toml, None, Some("01234567")));
+        assert!(!trust_toml_mentions(&trust_toml, None, Some(commit_sha)));
         assert!(!trust_toml_mentions(&trust_toml, Some("revoked-lab"), None));
         assert!(!trust_toml_mentions(&trust_toml, Some("trusted"), None));
         // Explicit `namespace = "trusted-lab"` must suppress the table slug `"trusted_lab"`.
@@ -7477,12 +7616,21 @@ RECIPE = Recipe(
             None
         ));
         assert!(!trust_toml_mentions(&trust_toml, None, Some(other_fp)));
-        // Trusted namespace paired with an untrusted or malformed fingerprint MUST fail closed
-        // (never fall back to namespace-only matching when a fingerprint is present).
+        // Trusted namespace paired with an untrusted, malformed, or ANOTHER publisher's fingerprint MUST fail closed.
         assert!(!trust_toml_mentions(
             &trust_toml,
             Some("trusted-lab"),
             Some(&format!("sha256:{other_fp}"))
+        ));
+        assert!(!trust_toml_mentions(
+            &trust_toml,
+            Some("trusted-lab"),
+            Some(&format!("sha256:{fp2}"))
+        ));
+        assert!(!trust_toml_mentions(
+            &trust_toml,
+            Some("community-dev"),
+            Some(&format!("sha256:{fp}"))
         ));
         assert!(!trust_toml_mentions(
             &trust_toml,
@@ -7494,15 +7642,32 @@ RECIPE = Recipe(
             Some("other-lab"),
             Some(fp)
         ));
-        // Exact 64-hex fingerprint (with or without case-insensitive sha256: prefix) and
-        // exact namespace match.
+        // Omitting `"fingerprint"` must NOT bypass key pinning for a publisher with pinned keys.
+        assert!(!trust_toml_mentions(&trust_toml, Some("trusted-lab"), None));
+        assert!(!trust_toml_mentions(
+            &trust_toml,
+            Some("community-dev"),
+            None
+        ));
+        // Explicit namespace-only publisher (zero pinned keys) matches only when fingerprint is absent.
+        assert!(trust_toml_mentions(&trust_toml, Some("ns-only"), None));
+        assert!(!trust_toml_mentions(
+            &trust_toml,
+            Some("ns-only"),
+            Some(other_fp)
+        ));
+        // Exact 64-hex fingerprint (with or without case-insensitive sha256: prefix) bound to its namespace.
         assert!(trust_toml_mentions(&trust_toml, None, Some(fp)));
         assert!(trust_toml_mentions(
             &trust_toml,
             Some("trusted-lab"),
             Some(&format!("Sha256:{}", fp.to_ascii_uppercase()))
         ));
-        assert!(trust_toml_mentions(&trust_toml, Some("trusted-lab"), None));
+        assert!(trust_toml_mentions(
+            &trust_toml,
+            Some("community-dev"),
+            Some(fp2)
+        ));
 
         // Malformed publisher.json on disk must fail closed (`trusted: false, needs_approval: true`).
         let dir =
@@ -7537,6 +7702,8 @@ RECIPE = Recipe(
 
     #[tokio::test]
     async fn relocate_cold_storage_stages_atomically_and_cleans_up_on_cancel() {
+        use std::os::unix::fs::PermissionsExt;
+
         let root = std::env::temp_dir().join(format!(
             "chaldea-relocate-cold-stage-{}",
             std::process::id()
@@ -7549,7 +7716,20 @@ RECIPE = Recipe(
         fs::create_dir_all(&models_dir).unwrap();
         fs::write(core_dir.join("weights.bin"), b"fake-core-bytes").unwrap();
 
-        let mut cfg = crate::config::Config::default();
+        // Stub `cp` that creates the target staging dir, writes partial data, announces readiness,
+        // and blocks so we exercise real mid-copy SIGKILL cancellation + staging cleanup.
+        let stub_cp = root.join("stub-cp.sh");
+        fs::write(
+            &stub_cp,
+            "#!/usr/bin/env bash\nset -e\nmkdir -p \"$4\"\nprintf partial > \"$4/weights.bin\"\necho stub-cp-ready\nsleep 30\n",
+        )
+        .unwrap();
+        fs::set_permissions(&stub_cp, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let mut cfg = crate::config::Config {
+            flare: PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fake-flare"),
+            ..crate::config::Config::default()
+        };
         cfg.catalog.cores_dir = Some(cores_dir.clone());
         cfg.catalog.models_dir = models_dir.clone();
         let mut keys = crate::keys::Keys::open(&root).unwrap();
@@ -7564,8 +7744,9 @@ RECIPE = Recipe(
             root.join("state"),
         ));
 
-        // 1. Pre-cancelled cold-storage relocate must clean up its `.tmp` staging dir and leave
-        //    no partial `models_dir/sample-core` behind so a subsequent retry succeeds.
+        // 1. Mid-copy cancellation of a real spawned stub `cp` must write only into the hidden
+        //    `.tmp` staging dir (never `models_dir/sample-core`) and remove that staging dir on
+        //    cancel so a subsequent retry succeeds cleanly.
         let job = {
             let mut inner = app.catalog.downloads.lock().unwrap();
             inner.next_id += 1;
@@ -7593,8 +7774,9 @@ RECIPE = Recipe(
             inner.current = Some(job.clone());
             job
         };
-        let (_tx, pre_cancelled_rx) = tokio::sync::watch::channel(Some("ops".to_owned()));
-        run_relocate_job(
+        let staging_dir = models_dir.join(format!(".sample-core.chaldea-relocate-{}.tmp", job.id));
+        let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(None);
+        let task = tokio::spawn(run_relocate_job(
             app.clone(),
             job.clone(),
             RelocateTaskPlan::ColdStorage {
@@ -7602,19 +7784,46 @@ RECIPE = Recipe(
                 dest: models_dir.join("sample-core"),
                 dir_name: "sample-core".into(),
                 delete_source: false,
+                cp_bin: stub_cp.clone(),
             },
-            pre_cancelled_rx,
-        )
-        .await;
+            cancel_rx,
+        ));
+        let ready_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let (cur, _) = app.catalog.download_snapshot();
+            if cur
+                .as_ref()
+                .is_some_and(|j| j.log.iter().any(|l| l.contains("stub-cp-ready")))
+            {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < ready_deadline,
+                "stub cp never signaled readiness"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        // While cp is in flight: staging dir exists with partial data, final dest does NOT.
+        assert!(staging_dir.join("weights.bin").is_file());
+        assert!(!models_dir.join("sample-core").exists());
+
+        cancel_tx.send(Some("ops".to_owned())).unwrap();
+        task.await.unwrap();
+
         let (cur, _) = app.catalog.download_snapshot();
         assert_eq!(cur.unwrap().state, DownloadState::Cancelled);
         assert!(!models_dir.join("sample-core").exists());
         assert!(
             fs::read_dir(&models_dir).unwrap().next().is_none(),
-            "staging dir must be removed after cancellation"
+            "staging dir must be removed after mid-copy cancellation"
         );
 
-        // 2. Retry succeeds atomically with zero leftover `.tmp` entries.
+        // 2. Prime `app.cores()` cache, then run a real cold-storage relocate (`delete_source: true`)
+        //    and verify atomic commit, source removal, zero leftover `.tmp` entries, and core-cache
+        //    invalidation.
+        let _ = app.cores().await.unwrap();
+        assert!(app.cores_cache_is_populated().await);
+
         let outcome = relocate_local_core(
             &app,
             "ops",
@@ -7622,7 +7831,7 @@ RECIPE = Recipe(
                 dir_name: "sample-core".into(),
                 destination: "cold_storage".into(),
                 target_node: None,
-                delete_source: false,
+                delete_source: true,
                 dry_run: false,
             },
         )
@@ -7646,6 +7855,11 @@ RECIPE = Recipe(
             tokio::time::sleep(Duration::from_millis(25)).await;
         }
         assert!(models_dir.join("sample-core/weights.bin").is_file());
+        assert!(!core_dir.exists(), "source dir should be deleted");
+        assert!(
+            !app.cores_cache_is_populated().await,
+            "app.cores cache must be invalidated after cold-storage relocate"
+        );
         let entries: Vec<String> = fs::read_dir(&models_dir)
             .unwrap()
             .filter_map(|e| e.ok().and_then(|e| e.file_name().into_string().ok()))
