@@ -1,0 +1,1363 @@
+use super::*;
+
+#[tokio::test(flavor = "multi_thread")]
+async fn catalog_diffs_forks_tracks_local_revisions_downloads_and_deletes_safely() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = std::env::temp_dir().join(format!("chaldea-catalog-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let models_dir = dir.join("models");
+    let main_repo = dir.join("recipes-main");
+    let fork_repo = dir.join("recipes-fork");
+    std::fs::create_dir_all(&models_dir).unwrap();
+    std::fs::create_dir_all(main_repo.join("hyperflare_recipes/recipes/glm53")).unwrap();
+    std::fs::create_dir_all(fork_repo.join("hyperflare_recipes/recipes/glm53")).unwrap();
+    std::fs::create_dir_all(fork_repo.join("hyperflare_recipes/recipes/custom_exp")).unwrap();
+
+    std::fs::write(
+        main_repo.join("hyperflare_recipes/recipes/glm53/recipe.py"),
+        r#"
+RECIPE = Recipe(
+    name="glm53",
+    served_model_name="GLM-5.3-Flash",
+    checkpoints=(
+        Checkpoint(
+            alias="glm-5.3-flash",
+            repository="nvidia/GLM-5.3-Flash-FP4-Local",
+            revision="1111111111111111111111111111111111111111",
+            stored_bytes=1024,
+            device_bytes=1024,
+        ),
+    ),
+    context=1048576,
+    ranks={1: _c(), 2: _c(), 4: _c()},
+)
+"#,
+    )
+    .unwrap();
+    // Fork overrides glm53 revision AND adds a brand-new recipe.
+    std::fs::write(
+        fork_repo.join("hyperflare_recipes/recipes/glm53/recipe.py"),
+        r#"
+RECIPE = Recipe(
+    name="glm53",
+    served_model_name="GLM-5.3-Flash",
+    checkpoints=(
+        Checkpoint(
+            alias="glm-5.3-flash",
+            repository="nvidia/GLM-5.3-Flash-FP4-Local",
+            revision="2222222222222222222222222222222222222222",
+            stored_bytes=1024,
+            device_bytes=1024,
+        ),
+    ),
+    context=1048576,
+    ranks={2: _c(), 4: _c()},
+)
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        fork_repo.join("hyperflare_recipes/recipes/custom_exp/recipe.py"),
+        r#"
+RECIPE = Recipe(
+    name="custom_exp",
+    served_model_name="Custom-Exp",
+    checkpoints=(
+        Checkpoint(
+            alias="custom-exp",
+            repository="myorg/Custom-Exp-NVFP4",
+            revision="3333333333333333333333333333333333333333",
+            stored_bytes=2048,
+            device_bytes=2048,
+        ),
+    ),
+    context=262144,
+    ranks={1: _c(), 2: _c()},
+)
+"#,
+    )
+    .unwrap();
+
+    // Fake `hf` CLI that writes a dummy file into `--local-dir`.
+    let fake_hf = dir.join("fake-hf");
+    std::fs::write(
+        &fake_hf,
+        "#!/bin/sh\n\
+             # hf download REPO --revision REV --local-dir DIR\n\
+             echo \"downloading $2 @ $4 into $6\"\n\
+             mkdir -p \"$6\"\n\
+             echo '{\"arch\":\"glm\"}' > \"$6/config.json\"\n\
+             exit 0\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&fake_hf, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let mut keys = Keys::open(&dir).unwrap();
+    let secret = keys.create("aurora").unwrap();
+    let flare = Flare::cli(
+        PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fake-flare")),
+        Some("sparks".into()),
+        Vec::new(),
+    );
+    let mut config = Config::default();
+    let cores_dir = dir.join("local-cores");
+    std::fs::create_dir_all(&cores_dir).unwrap();
+    config.catalog.models_dir = models_dir.clone();
+    config.catalog.cores_dir = Some(cores_dir.clone());
+    config.catalog.hf_program = fake_hf;
+    config.catalog.recipes = vec![
+        crate::config::RecipeSourceConfig {
+            name: "main".into(),
+            repo: None,
+            branch: "main".into(),
+            local_path: Some(main_repo),
+            baseline: Some(true),
+        },
+        crate::config::RecipeSourceConfig {
+            name: "my-fork".into(),
+            repo: None,
+            branch: "main".into(),
+            local_path: Some(fork_repo),
+            baseline: None,
+        },
+    ];
+
+    let app = Arc::new(App::new(
+        config,
+        flare,
+        Arc::new(Store::new()),
+        keys,
+        None,
+        dir.join("state"),
+    ));
+    let router = router(app);
+
+    let (status, cat) = get_json(&router, "/api/catalog/recipes?refresh=1", Some(&secret)).await;
+    assert_eq!(status, StatusCode::OK);
+    let recipes = cat["recipes"].as_array().unwrap();
+    assert_eq!(recipes.len(), 3, "{cat}");
+    let main_glm = recipes
+        .iter()
+        .find(|r| r["source_kind"] == "main" && r["alias"] == "glm-5.3-flash")
+        .unwrap();
+    assert_eq!(main_glm["local_status"], "not_downloaded");
+    assert!(
+            main_glm["hf_command"]
+                .as_str()
+                .unwrap()
+                .contains("hf download nvidia/GLM-5.3-Flash-FP4-Local --revision 1111111111111111111111111111111111111111 --local-dir")
+        );
+    let fork_glm = recipes
+        .iter()
+        .find(|r| r["source_kind"] == "fork_override" && r["alias"] == "glm-5.3-flash")
+        .unwrap();
+    assert_eq!(fork_glm["source_name"], "my-fork");
+    assert_eq!(
+        fork_glm["overrides_revision"],
+        "1111111111111111111111111111111111111111"
+    );
+    let fork_custom = recipes
+        .iter()
+        .find(|r| r["source_kind"] == "fork_new" && r["alias"] == "custom-exp")
+        .unwrap();
+    assert_eq!(fork_custom["source_name"], "my-fork");
+
+    // Download the main revision via POST /api/downloads.
+    let (status, dl) = post_json(
+            &router,
+            "/api/downloads",
+            &secret,
+            r#"{"repository":"nvidia/GLM-5.3-Flash-FP4-Local","revision":"1111111111111111111111111111111111111111","source":"main"}"#,
+        )
+        .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{dl}");
+
+    for _ in 0..80 {
+        let (_, st) = get_json(&router, "/api/downloads", Some(&secret)).await;
+        if st["current"]["state"] == "succeeded" {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    // Catalog now sees main as `up_to_date` and fork_override as `update_available`!
+    let (_, cat2) = get_json(&router, "/api/catalog/recipes", Some(&secret)).await;
+    let r2 = cat2["recipes"].as_array().unwrap();
+    let main2 = r2
+        .iter()
+        .find(|r| r["source_kind"] == "main" && r["alias"] == "glm-5.3-flash")
+        .unwrap();
+    let fork2 = r2
+        .iter()
+        .find(|r| r["source_kind"] == "fork_override" && r["alias"] == "glm-5.3-flash")
+        .unwrap();
+    assert_eq!(main2["local_status"], "up_to_date", "{cat2}");
+    assert_eq!(fork2["local_status"], "update_available", "{cat2}");
+    assert_eq!(cat2["local_dirs"].as_array().unwrap().len(), 1);
+
+    // Path traversal is rejected; missing confirm is rejected; confirm=true deletes cleanly.
+    let (status, _) = post_json(
+        &router,
+        "/api/models/delete",
+        &secret,
+        r#"{"dir_name":"../escape","confirm":true}"#,
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    let (status, _) = post_json(
+        &router,
+        "/api/models/delete",
+        &secret,
+        r#"{"dir_name":"GLM-5.3-Flash-FP4-Local","confirm":false}"#,
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    let (status, del) = post_json(
+        &router,
+        "/api/models/delete",
+        &secret,
+        r#"{"dir_name":"GLM-5.3-Flash-FP4-Local","confirm":true}"#,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{del}");
+    assert_eq!(del["deleted"], "GLM-5.3-Flash-FP4-Local");
+    assert_eq!(del["target"], "models");
+    assert!(!models_dir.join("GLM-5.3-Flash-FP4-Local").exists());
+
+    // HF download of a FLARE core repo auto-routes to local `cores_dir` (never NFS `models_dir`)
+    // and `POST /api/models/delete` with `target: "cores"` safely removes it.
+    let (status, core_dl) = post_json(
+            &router,
+            "/api/downloads",
+            &secret,
+            r#"{"repository":"JMNI-Labs/Qwen3.8-Flash-Next-CSF-QAD-FLARE","revision":"gb10-tp2","mode":"hf"}"#,
+        )
+        .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{core_dl}");
+    assert_eq!(core_dl["job"]["target"], "cores");
+    assert_eq!(
+        core_dl["job"]["dir_name"],
+        "Qwen3.8-Flash-Next-CSF-QAD-FLARE-gb10-tp2"
+    );
+    for _ in 0..80 {
+        let (_, st) = get_json(&router, "/api/downloads", Some(&secret)).await;
+        if st["current"]["state"] != "running" {
+            assert_eq!(st["current"]["state"], "succeeded", "{st}");
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(
+        cores_dir
+            .join("Qwen3.8-Flash-Next-CSF-QAD-FLARE-gb10-tp2")
+            .is_dir()
+    );
+    assert!(
+        !models_dir
+            .join("Qwen3.8-Flash-Next-CSF-QAD-FLARE-gb10-tp2")
+            .exists()
+    );
+
+    let (status, del_core) = post_json(
+            &router,
+            "/api/models/delete",
+            &secret,
+            r#"{"dir_name":"Qwen3.8-Flash-Next-CSF-QAD-FLARE-gb10-tp2","target":"cores","confirm":true}"#,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{del_core}");
+    assert_eq!(del_core["target"], "cores");
+    assert!(
+        !cores_dir
+            .join("Qwen3.8-Flash-Next-CSF-QAD-FLARE-gb10-tp2")
+            .exists()
+    );
+
+    // Inspect rejects invalid HF links with 400.
+    let (status, _) = get_json(
+        &router,
+        "/api/catalog/cores/inspect?url=not-a-repo",
+        Some(&secret),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    // Download mode "flare" runs `flare download <repo> --revision <rev>` cleanly.
+    let fake_flare_dl = dir.join("fake-flare-dl");
+    std::fs::write(
+        &fake_flare_dl,
+        "#!/bin/sh\n\
+             if [ \"$1\" = \"download\" ]; then\n\
+               echo \"downloading core $2 @ $4\" >&2\n\
+               echo \"/cache/cores/$2-$4\"\n\
+               exit 0\n\
+             fi\n\
+             exit 1\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&fake_flare_dl, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let mut keys2 = Keys::open(&dir.join("k2")).unwrap();
+    let secret2 = keys2.create("aurora").unwrap();
+    let flare2 = Flare::cli(fake_flare_dl, Some("sparks".into()), Vec::new());
+    let app2 = Arc::new(App::new(
+        Config::default(),
+        flare2,
+        Arc::new(Store::new()),
+        keys2,
+        None,
+        dir.join("state2"),
+    ));
+    let router2 = super::router(app2);
+    let (status, dl2) = post_json(
+            &router2,
+            "/api/downloads",
+            &secret2,
+            r#"{"repository":"JMNI-Labs/Qwen3.8-Flash-Next-CSF-QAD-FLARE","revision":"gb10-tp2","mode":"flare"}"#,
+        )
+        .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{dl2}");
+    assert_eq!(dl2["job"]["mode"], "flare");
+    assert_eq!(dl2["job"]["target"], "flare_cache");
+    let mut finished_dl = Value::Null;
+    for _ in 0..80 {
+        let (_, st) = get_json(&router2, "/api/downloads", Some(&secret2)).await;
+        if st["current"]["state"] != "running" {
+            finished_dl = st["current"].clone();
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert_eq!(finished_dl["state"], "succeeded", "{finished_dl}");
+    assert!(
+        finished_dl["log"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|l| l.as_str().is_some_and(|s| s.contains("/cache/cores/")))
+    );
+
+    // `POST /api/cores/push` stages cores directly onto target Sparks' local NVMe caches
+    // via `flare orbit push`, validating ring topology (rejects diagonal, auto-adds --roce-chain).
+    let fake_push = dir.join("fake-flare-push");
+    std::fs::write(
+        &fake_push,
+        "#!/bin/sh\n\
+             if [ \"$1\" = \"orbit\" ] && [ \"$2\" = \"push\" ]; then\n\
+               echo \"PUSH_ARGS: $*\"\n\
+               exit 0\n\
+             fi\n\
+             if [ \"$1\" = \"orbit\" ] && [ \"$2\" = \"cores\" ]; then\n\
+               cat \"$(dirname \"$0\")/cores.json\"\n\
+               exit 0\n\
+             fi\n\
+             exit 1\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&fake_push, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::write(
+            dir.join("cores.json"),
+            r#"{"cluster":"sparks","nodes":[{"name":"spark-0","reachable":true,"free_bytes":1000,"cores":[]},{"name":"spark-2","reachable":true,"free_bytes":2000,"cores":[{"name":"qwen38-gb10-tp2","files":[{"name":"qwen38-gb10-tp2.safetensors","size":500}],"verified":true,"bytes":500}]},{"name":"spark-3","reachable":true,"free_bytes":2000,"cores":[{"name":"qwen38-gb10-tp2","files":[{"name":"qwen38-gb10-tp2.safetensors","size":250}],"verified":true,"bytes":250}]}]}"#,
+        )
+        .unwrap();
+    let cold_dir = dir.join("cold-nfs");
+    let cold_ckpt = cold_dir.join("Qwen3-32B-Source");
+    let cold_core = cold_dir.join("Qwen3-32B-FLARE");
+    std::fs::create_dir_all(&cold_ckpt).unwrap();
+    std::fs::create_dir_all(&cold_core).unwrap();
+    std::fs::write(cold_ckpt.join("config.json"), "{}").unwrap();
+    std::fs::write(cold_core.join("model.safetensors"), "fake-core").unwrap();
+    std::fs::write(cold_core.join("publisher.json"), "{}").unwrap();
+
+    let mut cfg3 = Config::default();
+    cfg3.catalog.models_dir = cold_dir.clone();
+    cfg3.catalog.cores_dir = Some(dir.join("hot-cores"));
+    cfg3.topology.kind = crate::config::TopologyKind::Ring;
+    cfg3.topology.nodes = vec![
+        "spark-0".into(),
+        "spark-1".into(),
+        "spark-2".into(),
+        "spark-3".into(),
+    ];
+    let mut keys3 = Keys::open(&dir.join("k3")).unwrap();
+    let secret3 = keys3.create("aurora").unwrap();
+    let flare3 = Flare::cli(fake_push, Some("sparks".into()), Vec::new());
+    let app3 = Arc::new(App::new(
+        cfg3,
+        flare3,
+        Arc::new(Store::new()),
+        keys3,
+        None,
+        dir.join("state3"),
+    ));
+    let router3 = super::router(app3);
+
+    // Diagonal TP2 push on ring is rejected.
+    let (status, _) = post_json(
+        &router3,
+        "/api/cores/push",
+        &secret3,
+        r#"{"core":"JMNI-Labs/Qwen3.8-FLARE","nodes":["spark-0","spark-2"],"revision":"gb10-tp2"}"#,
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    // Valid TP2 push onto spark-2,spark-3 runs `flare orbit push` cleanly.
+    let (status, pushed) = post_json(
+            &router3,
+            "/api/cores/push",
+            &secret3,
+            r#"{"core":"JMNI-Labs/Qwen3.8-FLARE","nodes":["spark-2","spark-3"],"revision":"gb10-tp2","transfer_streams":8}"#,
+        )
+        .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{pushed}");
+    assert_eq!(pushed["job"]["mode"], "orbit_push");
+    assert_eq!(pushed["job"]["target"], "orbit_nodes");
+    assert_eq!(pushed["job"]["target_nodes"], json!(["spark-2", "spark-3"]));
+    let mut finished_push = Value::Null;
+    for _ in 0..80 {
+        let (_, st) = get_json(&router3, "/api/downloads", Some(&secret3)).await;
+        if st["current"]["state"] != "running" {
+            finished_push = st["current"].clone();
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert_eq!(finished_push["state"], "succeeded", "{finished_push}");
+    let log_joined: String = finished_push["log"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+            log_joined.contains("orbit push JMNI-Labs/Qwen3.8-FLARE --to spark-2,spark-3 --transfer-streams 8 --revision gb10-tp2"),
+            "{log_joined}"
+        );
+
+    // `GET /api/catalog/inventory` returns cold storage classification + per-node NVMe caches + `by_core` matrix.
+    let (status, inv) = get_json(&router3, "/api/catalog/inventory", Some(&secret3)).await;
+    assert_eq!(status, StatusCode::OK, "{inv}");
+    let cold_items = inv["cold_storage"]["items"].as_array().unwrap();
+    assert_eq!(cold_items.len(), 2);
+    let ckpt_item = cold_items
+        .iter()
+        .find(|i| i["dir_name"] == "Qwen3-32B-Source")
+        .unwrap();
+    assert_eq!(ckpt_item["kind"], "ignition_checkpoint");
+    let core_item = cold_items
+        .iter()
+        .find(|i| i["dir_name"] == "Qwen3-32B-FLARE")
+        .unwrap();
+    assert_eq!(core_item["kind"], "flare_core");
+    assert!(
+        core_item["promotable_core_path"]
+            .as_str()
+            .unwrap()
+            .ends_with("Qwen3-32B-FLARE/model.safetensors")
+    );
+    assert_eq!(inv["nodes"].as_array().unwrap().len(), 3);
+    let by_core = inv["by_core"].as_array().unwrap();
+    assert_eq!(by_core.len(), 1);
+    assert_eq!(by_core[0]["name"], "qwen38-gb10-tp2");
+    assert_eq!(by_core[0]["display_name"], "qwen38-gb10-tp2.safetensors");
+    assert_eq!(by_core[0]["nodes"], json!(["spark-2", "spark-3"]));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn audit_hardening_ephemeral_running_group_blocks_delete_and_relocate() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = std::env::temp_dir().join(format!("chaldea-api-h4-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let cores_dir = dir.join("cores");
+    let models_dir = dir.join("models");
+    let core_path = cores_dir.join("ephemeral-model");
+    std::fs::create_dir_all(&core_path).unwrap();
+    std::fs::create_dir_all(&models_dir).unwrap();
+    std::fs::write(core_path.join("model.safetensors"), "weights").unwrap();
+
+    // Fake flare reporting an UNSAVED (ephemeral) running group `adhoc-run` on spark-0.
+    let fake_flare = dir.join("fake-flare");
+    let ls_json = json!({
+        "cluster": "sparks",
+        "saved": [],
+        "nodes": [
+            {
+                "name": "spark-0",
+                "reachable": true,
+                "groups": [{"id": "g-eph", "name": "adhoc-run", "running": true, "rank": 0}]
+            }
+        ]
+    });
+    std::fs::write(
+        &fake_flare,
+        format!("#!/bin/sh\nif [ \"$2\" = \"ls\" ]; then\n  cat <<'EOF'\n{ls_json}\nEOF\n  exit 0\nfi\nexit 0\n"),
+    )
+    .unwrap();
+    let mut perms = std::fs::metadata(&fake_flare).unwrap().permissions();
+    perms.set_mode(0o755);
+    std::fs::set_permissions(&fake_flare, perms).unwrap();
+
+    let mut keys = Keys::open(&dir).unwrap();
+    let secret = keys.create("admin").unwrap();
+    let mut config = Config::default();
+    config.catalog.cores_dir = Some(cores_dir.clone());
+    config.catalog.models_dir = models_dir.clone();
+    let app_arc = Arc::new(App::new(
+        config,
+        Flare::cli(fake_flare, Some("sparks".into()), Vec::new()),
+        Arc::new(Store::new()),
+        keys,
+        None,
+        dir.join("state"),
+    ));
+    let r = router(app_arc.clone());
+
+    // Case 1: externally launched unsaved group (unknown core path) -> fails closed with 409!
+    let (st, body) = post_json(
+        &r,
+        "/api/models/delete",
+        &secret,
+        r#"{"dir_name":"ephemeral-model","target":"cores","confirm":true}"#,
+    )
+    .await;
+    assert_eq!(
+        st,
+        StatusCode::CONFLICT,
+        "external unsaved group must fail closed: {body}"
+    );
+    assert!(core_path.exists());
+
+    // Case 2: tracked ephemeral launch pointing at this exact core -> also blocked with 409.
+    app_arc.record_ephemeral_core(
+        "adhoc-run",
+        &core_path.join("model.safetensors").display().to_string(),
+    );
+    let (st, body) = post_json(
+        &r,
+        "/api/cores/relocate",
+        &secret,
+        r#"{"dir_name":"ephemeral-model","destination":"cold_storage","delete_source":true}"#,
+    )
+    .await;
+    assert_eq!(
+        st,
+        StatusCode::CONFLICT,
+        "tracked ephemeral core must block relocate: {body}"
+    );
+    assert!(core_path.exists());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn audit_hardening_inspect_trust_containment_and_relocate_existing_dest_guard() {
+    let dir = std::env::temp_dir().join(format!("chaldea-api-m1m2-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let cores_dir = dir.join("cores");
+    let models_dir = dir.join("models");
+    let outside_dir = dir.join("outside");
+    let src_core = cores_dir.join("qwen-core");
+    let existing_dest = models_dir.join("qwen-core");
+    std::fs::create_dir_all(&src_core).unwrap();
+    std::fs::create_dir_all(&existing_dest).unwrap();
+    std::fs::create_dir_all(&outside_dir).unwrap();
+    std::fs::write(src_core.join("model.safetensors"), "hot-copy").unwrap();
+    std::fs::write(
+        src_core.join("publisher.json"),
+        r#"{"publisher":"lab","signature_status":"verified"}"#,
+    )
+    .unwrap();
+    std::fs::write(src_core.join("publisher.keys.json"), r#"{"keys":[]}"#).unwrap();
+    std::fs::write(existing_dest.join("marker.txt"), "pre-existing-cold-copy").unwrap();
+    std::fs::write(outside_dir.join("secret.txt"), "top-secret").unwrap();
+
+    let mut keys = Keys::open(&dir).unwrap();
+    let secret = keys.create("admin").unwrap();
+    let flare = Flare::cli(
+        PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fake-flare")),
+        Some("sparks".into()),
+        vec![(
+            "FAKE_FLARE_STATE".to_owned(),
+            dir.join("cluster").display().to_string(),
+        )],
+    );
+    let mut config = Config::default();
+    config.catalog.cores_dir = Some(cores_dir.clone());
+    config.catalog.models_dir = models_dir.clone();
+    let app_arc = Arc::new(App::new(
+        config,
+        flare,
+        Arc::new(Store::new()),
+        keys,
+        None,
+        dir.join("state"),
+    ));
+    let r = router(app_arc);
+
+    // M1: paths outside configured storage roots (and `..` traversal) are rejected with 400.
+    let outside_q = format!(
+        "/api/cores/inspect-trust?core={}",
+        outside_dir.join("secret.txt").display()
+    );
+    let (st, body) = get_json(&r, &outside_q, Some(&secret)).await;
+    assert_eq!(
+        st,
+        StatusCode::BAD_REQUEST,
+        "outside path must be rejected: {body}"
+    );
+
+    let (st, body) = get_json(
+        &r,
+        "/api/cores/inspect-trust?core=/etc/passwd",
+        Some(&secret),
+    )
+    .await;
+    assert_eq!(
+        st,
+        StatusCode::BAD_REQUEST,
+        "/etc/passwd must be rejected: {body}"
+    );
+
+    let trav_q = format!(
+        "/api/cores/inspect-trust?core={}/../outside/secret.txt",
+        cores_dir.display()
+    );
+    let (st, body) = get_json(&r, &trav_q, Some(&secret)).await;
+    assert_eq!(
+        st,
+        StatusCode::BAD_REQUEST,
+        "traversal must be rejected: {body}"
+    );
+
+    // M1: legitimate in-root core succeeds and exposes its publisher_keys_path for CommandBuilderModal.
+    let valid_q = format!(
+        "/api/cores/inspect-trust?core={}",
+        src_core.join("model.safetensors").display()
+    );
+    let (st, body) = get_json(&r, &valid_q, Some(&secret)).await;
+    assert_eq!(st, StatusCode::OK, "in-root core should succeed: {body}");
+    assert!(
+        body["publisher_keys_path"]
+            .as_str()
+            .unwrap_or("")
+            .ends_with("publisher.json"),
+        "expected publisher.json path: {body}"
+    );
+
+    // M2: relocate to an already-existing cold-storage destination refuses with 409 and deletes nothing.
+    let (st, body) = post_json(
+        &r,
+        "/api/cores/relocate",
+        &secret,
+        r#"{"dir_name":"qwen-core","destination":"cold_storage","delete_source":true}"#,
+    )
+    .await;
+    assert_eq!(
+        st,
+        StatusCode::CONFLICT,
+        "existing dest must refuse with 409: {body}"
+    );
+    assert!(
+        src_core.join("model.safetensors").exists(),
+        "source must remain untouched"
+    );
+    assert!(
+        !existing_dest.join("qwen-core").exists(),
+        "must not nest qwen-core inside existing dest"
+    );
+    assert_eq!(
+        std::fs::read_to_string(existing_dest.join("marker.txt")).unwrap(),
+        "pre-existing-cold-copy"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn inventory_fingerprints_detect_duplicates_cold_hot_mirrors_incomplete_and_cross_node_mismatches()
+ {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = std::env::temp_dir().join(format!("chaldea-inv-fp-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let cold = dir.join("cold");
+    let local_cores = dir.join("cores");
+    std::fs::create_dir_all(&cold).unwrap();
+    std::fs::create_dir_all(&local_cores).unwrap();
+
+    // 1. Identical model present in both cold_storage and local_cores_dir -> redundant_local + cold_hot_mirror (no double-count!).
+    let cold_ds4 = cold.join("ds4-cold");
+    let local_ds4 = local_cores.join("ds4-staged");
+    for d in [&cold_ds4, &local_ds4] {
+        std::fs::create_dir_all(d).unwrap();
+        std::fs::write(d.join("config.json"), r#"{"model":"ds4"}"#).unwrap();
+        std::fs::write(d.join("ds4.safetensors"), vec![0u8; 4096]).unwrap();
+    }
+
+    // 2. Staged-only core in local_cores_dir that matches Orbit's verified hot cache -> staged_also_in_orbit.
+    let local_qwen = local_cores.join("qwen-staged");
+    std::fs::create_dir_all(&local_qwen).unwrap();
+    std::fs::write(local_qwen.join("config.json"), r#"{"model":"qwen"}"#).unwrap();
+    std::fs::write(local_qwen.join("qwen.safetensors"), vec![0u8; 2048]).unwrap();
+
+    // 3. Incomplete download in cold_storage.
+    let cold_broken = cold.join("broken-dl");
+    std::fs::create_dir_all(&cold_broken).unwrap();
+    std::fs::write(cold_broken.join("partial.safetensors"), vec![0u8; 1024]).unwrap();
+    std::fs::write(cold_broken.join("partial.safetensors.incomplete"), b"wip").unwrap();
+
+    // Fake flare CLI emitting:
+    // - `ds4-core`: consistent & verified on spark-0 and spark-1 (matches cold_ds4 & local_ds4)
+    // - `qwen-core`: consistent & verified on spark-0 and spark-1 (matches local_qwen)
+    // - `drift-core`: MISMATCH between spark-0 (4096B verified) and spark-1 (2048B unverified)
+    let fake_bin = dir.join("fake-flare-inv");
+    let script = r#"#!/bin/sh
+if [ "$1" = "orbit" ] && [ "$2" = "cores" ]; then
+  cat <<'EOF'
+{
+  "cluster": "sparks",
+  "nodes": [
+    {
+      "name": "spark-0",
+      "reachable": true,
+      "free_bytes": 1000000,
+      "cores": [
+        {"name": "ds4-core", "files": [{"name": "ds4.safetensors", "size": 4096}], "verified": true, "bytes": 4096},
+        {"name": "qwen-core", "files": [{"name": "qwen.safetensors", "size": 2048}], "verified": true, "bytes": 2048},
+        {"name": "drift-core", "files": [{"name": "drift.safetensors", "size": 4096}], "verified": true, "bytes": 4096}
+      ]
+    },
+    {
+      "name": "spark-1",
+      "reachable": true,
+      "free_bytes": 1000000,
+      "cores": [
+        {"name": "ds4-core", "files": [{"name": "ds4.safetensors", "size": 4096}], "verified": true, "bytes": 4096},
+        {"name": "qwen-core", "files": [{"name": "qwen.safetensors", "size": 2048}], "verified": true, "bytes": 2048},
+        {"name": "drift-core", "files": [{"name": "drift.safetensors", "size": 2048}], "verified": false, "bytes": 2048}
+      ]
+    }
+  ]
+}
+EOF
+  exit 0
+fi
+if [ "$1" = "orbit" ] && [ "$2" = "ls" ]; then
+  echo '{"cluster":"sparks","saved":[],"nodes":[]}'
+  exit 0
+fi
+exit 1
+"#;
+    std::fs::write(&fake_bin, script).unwrap();
+    let mut perms = std::fs::metadata(&fake_bin).unwrap().permissions();
+    perms.set_mode(0o755);
+    std::fs::set_permissions(&fake_bin, perms).unwrap();
+
+    let mut cfg = Config::default();
+    cfg.catalog.models_dir = cold.clone();
+    cfg.catalog.cores_dir = Some(local_cores.clone());
+
+    let mut keys = Keys::open(&dir).unwrap();
+    let read_secret = keys
+        .create_with_options("reader", KeyScope::Read, None)
+        .unwrap();
+    let flare = Flare::cli(fake_bin, Some("sparks".into()), Vec::new());
+    let app = Arc::new(App::new(
+        cfg,
+        flare,
+        Arc::new(Store::new()),
+        keys,
+        None,
+        dir.clone(),
+    ));
+    let r = router(app);
+
+    let (st, inv) = get_json(&r, "/api/catalog/inventory", Some(&read_secret)).await;
+    assert_eq!(st, StatusCode::OK, "{inv}");
+
+    let diag = &inv["diagnostics"];
+    // 1 cross-node mismatch (`drift-core`).
+    assert_eq!(diag["summary"]["cross_node_mismatches"], 1, "{diag}");
+    assert_eq!(diag["cross_node_mismatches"][0]["core"], "drift-core");
+
+    // 2 redundant duplicates (`ds4` cold+local AND `qwen` local+orbit) and 1 cold_hot_mirror (`ds4`).
+    assert_eq!(diag["summary"]["redundant_duplicates"], 2, "{diag}");
+    assert_eq!(diag["summary"]["cold_hot_mirrors"], 1, "{diag}");
+    // Reclaimable bytes = local_ds4 (4096 + config) + local_qwen (2048 + config), NOT double-counting local_ds4!
+    let expected_reclaim =
+        (4096 + r#"{"model":"ds4"}"#.len() as u64) + (2048 + r#"{"model":"qwen"}"#.len() as u64);
+    assert_eq!(
+        diag["reclaimable_bytes"].as_u64(),
+        Some(expected_reclaim),
+        "{diag}"
+    );
+
+    // 2 incomplete items: `broken-dl` in cold_storage AND unverified `drift-core` on spark-1.
+    assert_eq!(diag["summary"]["incomplete_items"], 2, "{diag}");
+    let incomplete = diag["incomplete"].as_array().unwrap();
+    assert!(
+        incomplete
+            .iter()
+            .any(|it| it["tier"] == "cold_storage" && it["dir_name"] == "broken-dl")
+    );
+    assert!(incomplete.iter().any(|it| it["tier"] == "orbit_cache"
+        && it["node"] == "spark-1"
+        && it["core"] == "drift-core"));
+
+    // `by_core` marks `ds4-core` consistent with consensus shard_fingerprint, and `drift-core` inconsistent.
+    let by_core = inv["by_core"].as_array().unwrap();
+    let ds4_row = by_core.iter().find(|c| c["name"] == "ds4-core").unwrap();
+    assert_eq!(ds4_row["consistent"], true);
+    assert!(ds4_row["shard_fingerprint"].as_str().is_some());
+    let drift_row = by_core.iter().find(|c| c["name"] == "drift-core").unwrap();
+    assert_eq!(drift_row["consistent"], false);
+    assert!(drift_row["shard_fingerprint"].is_null());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn storage_dry_run_previews_enforce_guards_without_mutating_disk_or_holding_lease() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = std::env::temp_dir().join(format!("chaldea-dry-run-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let cold = dir.join("cold");
+    let local_cores = dir.join("cores");
+    let state_dir = dir.join("state");
+    let exec_marker = dir.join("mutated.marker");
+    std::fs::create_dir_all(&cold).unwrap();
+    std::fs::create_dir_all(&local_cores).unwrap();
+    std::fs::create_dir_all(&state_dir).unwrap();
+
+    // Seed a cold model directory and a local core directory.
+    let cold_model = cold.join("alpha-model");
+    std::fs::create_dir_all(&cold_model).unwrap();
+    std::fs::write(cold_model.join("config.json"), r#"{"arch":"test"}"#).unwrap();
+    std::fs::write(cold_model.join("model.safetensors"), vec![7u8; 4096]).unwrap();
+
+    let local_core = local_cores.join("beta-core");
+    std::fs::create_dir_all(&local_core).unwrap();
+    std::fs::write(local_core.join("config.json"), r#"{"arch":"beta"}"#).unwrap();
+    std::fs::write(local_core.join("beta.safetensors"), vec![9u8; 2048]).unwrap();
+
+    // Fake flare CLI that writes `mutated.marker` if `models remove` or `models gc` is ever executed!
+    let fake_bin = dir.join("fake-flare-dry");
+    let running_flag = dir.join("running.flag");
+    let script = format!(
+        r#"#!/bin/sh
+if [ "$1" = "orbit" ] && [ "$2" = "ls" ]; then
+  if [ -f "{running_flag}" ]; then
+    echo '{{"cluster":"sparks","saved":[],"nodes":[{{"name":"spark-0","reachable":true,"groups":[{{"id":"g1","name":"ds4","rank":0,"core":"{cold_core}","gpus":[],"running":true,"exit":null,"uptime_seconds":10,"model":"ds4"}}]}}]}}'
+  else
+    echo '{{"cluster":"sparks","saved":[],"nodes":[{{"name":"spark-0","reachable":true,"groups":[]}},{{"name":"spark-1","reachable":true,"groups":[]}}]}}'
+  fi
+  exit 0
+fi
+if [ "$1" = "orbit" ] && [ "$2" = "cores" ]; then
+  echo '{{"cluster":"sparks","nodes":[{{"name":"spark-0","reachable":true,"free_bytes":900000,"cores":[{{"name":"Qwen3.8-gb10-tp2","files":[{{"name":"qwen.safetensors","size":8192}}],"verified":true,"bytes":8192}}]}},{{"name":"spark-1","reachable":true,"free_bytes":800000,"cores":[{{"name":"Qwen3.8-gb10-tp2","files":[{{"name":"qwen.safetensors","size":8192}}],"verified":false,"bytes":8192}}]}}]}}'
+  exit 0
+fi
+if [ "$1" = "models" ] && ( [ "$2" = "remove" ] || [ "$2" = "gc" ] ); then
+  echo "CALLED:$*" > "{exec_marker}"
+  exit 0
+fi
+exit 1
+"#,
+        running_flag = running_flag.display(),
+        cold_core = cold_model.join("model.safetensors").display(),
+        exec_marker = exec_marker.display(),
+    );
+    std::fs::write(&fake_bin, script).unwrap();
+    let mut perms = std::fs::metadata(&fake_bin).unwrap().permissions();
+    perms.set_mode(0o755);
+    std::fs::set_permissions(&fake_bin, perms).unwrap();
+
+    let mut cfg = Config::default();
+    cfg.catalog.models_dir = cold.clone();
+    cfg.catalog.cores_dir = Some(local_cores.clone());
+    cfg.topology.nodes = vec!["spark-0".into(), "spark-1".into()];
+    cfg.ssh.nodes.insert("spark-1".into(), "192.0.2.11".into());
+
+    let mut keys = Keys::open(&state_dir).unwrap();
+    let read_secret = keys
+        .create_with_options("reader", KeyScope::Read, None)
+        .unwrap();
+    let admin_secret = keys
+        .create_with_options("admin", KeyScope::Admin, None)
+        .unwrap();
+
+    let store = Arc::new(Store::new());
+    store.ingest(&crate::flare::Sample {
+        cluster: "sparks".into(),
+        at: 1000,
+        nodes: vec![
+            crate::flare::SampleNode {
+                name: "spark-0".into(),
+                reachable: true,
+                error: None,
+                gpus: Vec::new(),
+                groups: Vec::new(),
+            },
+            crate::flare::SampleNode {
+                name: "spark-1".into(),
+                reachable: true,
+                error: None,
+                gpus: Vec::new(),
+                groups: Vec::new(),
+            },
+        ],
+    });
+    let flare = Flare::cli(fake_bin, Some("sparks".into()), Vec::new());
+    let app = Arc::new(App::new(cfg, flare, store, keys, None, state_dir.clone()));
+    let r = router(app.clone());
+
+    // 1. Auth scope stays Admin even with `dry_run: true`.
+    let (st, _) = post_json(
+        &r,
+        "/api/models/delete",
+        &read_secret,
+        r#"{"dir_name":"alpha-model","dry_run":true}"#,
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+
+    // 2. Hold a FleetLease externally: dry-run previews MUST succeed with a fleet-busy warning
+    //    (without taking/stealing the lease or failing 409).
+    let held_lease = app.fleet_lease.try_acquire("test", "external op").unwrap();
+
+    // 2a. POST /api/models/delete dry_run: succeeds without confirm=true, preserves directory, no audit.
+    let (st, del_prev) = post_json(
+        &r,
+        "/api/models/delete",
+        &admin_secret,
+        r#"{"dir_name":"alpha-model","target":"models","dry_run":true}"#,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{del_prev}");
+    assert_eq!(del_prev["dry_run"], true);
+    assert_eq!(del_prev["action"], "models_delete");
+    assert_eq!(del_prev["file_count"], 2);
+    assert_eq!(del_prev["weight_files"], 1);
+    assert_eq!(
+        del_prev["would_free_bytes"],
+        4096 + r#"{"arch":"test"}"#.len() as u64
+    );
+    assert!(del_prev["fingerprint"].as_str().is_some());
+    assert!(
+        del_prev["warnings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|w| w.as_str().unwrap_or("").contains("fleet is currently busy"))
+    );
+    assert!(cold_model.exists(), "dry_run delete must not remove files");
+
+    // 2b. POST /api/cores/relocate dry_run (cold_storage & node): previews commands without copying/deleting.
+    let (st, rel_cold) = post_json(
+        &r,
+        "/api/cores/relocate",
+        &admin_secret,
+        r#"{"dir_name":"beta-core","destination":"cold_storage","delete_source":true,"dry_run":true}"#,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{rel_cold}");
+    assert_eq!(rel_cold["dry_run"], true);
+    assert_eq!(rel_cold["action"], "cores_relocate");
+    assert_eq!(rel_cold["destination"], "cold_storage");
+    assert_eq!(
+        rel_cold["would_free_source_bytes"],
+        2048 + r#"{"arch":"beta"}"#.len() as u64
+    );
+    assert_eq!(rel_cold["commands"].as_array().unwrap().len(), 2);
+    assert!(
+        !cold.join("beta-core").exists(),
+        "dry_run relocate must not copy"
+    );
+    assert!(
+        local_core.exists(),
+        "dry_run relocate must not delete source"
+    );
+
+    let (st, rel_node) = post_json(
+        &r,
+        "/api/cores/relocate",
+        &admin_secret,
+        r#"{"dir_name":"beta-core","destination":"node","target_node":"spark-1","delete_source":false,"dry_run":true}"#,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{rel_node}");
+    assert_eq!(rel_node["dry_run"], true);
+    assert_eq!(rel_node["target_node"], "spark-1");
+    assert_eq!(rel_node["would_free_source_bytes"], 0);
+    assert!(
+        rel_node["commands"].as_array().unwrap()[1]
+            .as_str()
+            .unwrap()
+            .contains("rsync")
+    );
+
+    // 2c. POST /api/cores/remove dry_run: succeeds without confirm=true, does not invoke flare CLI.
+    let (st, rm_prev) = post_json(
+        &r,
+        "/api/cores/remove",
+        &admin_secret,
+        r#"{"spec":"Qwen3.8@gb10-tp2","nodes":["spark-0","spark-1"],"dry_run":true}"#,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{rm_prev}");
+    assert_eq!(rm_prev["dry_run"], true);
+    assert_eq!(rm_prev["action"], "cores_remove");
+    assert_eq!(rm_prev["would_free_bytes"], 16384);
+    assert_eq!(rm_prev["targets"].as_array().unwrap().len(), 2);
+
+    // 2d. POST /api/cores/gc dry_run: does not invoke flare CLI, reports per-node cache summary.
+    let (st, gc_prev) = post_json(
+        &r,
+        "/api/cores/gc",
+        &admin_secret,
+        r#"{"prune":true,"downloads":true,"nodes":["spark-0","spark-1"],"dry_run":true}"#,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{gc_prev}");
+    assert_eq!(gc_prev["dry_run"], true);
+    assert_eq!(gc_prev["action"], "cores_gc");
+    assert_eq!(gc_prev["targets"][0]["cached_bytes"], 8192);
+    assert_eq!(gc_prev["targets"][1]["unverified_cores"], 1);
+    assert!(
+        gc_prev["targets"][0]["command"]
+            .as_str()
+            .unwrap()
+            .contains("--prune")
+    );
+
+    assert!(
+        !exec_marker.exists(),
+        "dry_run must NEVER invoke flare models remove/gc"
+    );
+    let audit_text = std::fs::read_to_string(state_dir.join("audit.jsonl")).unwrap_or_default();
+    for forbidden in [
+        "model_deleted",
+        "core_relocated",
+        "cores_removed",
+        "cores_gc",
+    ] {
+        assert!(
+            !audit_text.contains(forbidden),
+            "dry_run must not write destructive audit event '{forbidden}': {audit_text}"
+        );
+    }
+
+    drop(held_lease);
+
+    // 3. Safety guards STILL reject on `dry_run: true`:
+    // 3a. Existing cold-storage destination rejects with 409.
+    std::fs::create_dir_all(cold.join("beta-core")).unwrap();
+    let (st, _) = post_json(
+        &r,
+        "/api/cores/relocate",
+        &admin_secret,
+        r#"{"dir_name":"beta-core","destination":"cold_storage","dry_run":true}"#,
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT);
+    let _ = std::fs::remove_dir_all(cold.join("beta-core"));
+
+    // 3b. Running group using the model/fleet rejects delete, remove, and gc --prune with 409!
+    std::fs::write(&running_flag, "1").unwrap();
+    app.invalidate().await;
+    let (st, _) = post_json(
+        &r,
+        "/api/models/delete",
+        &admin_secret,
+        r#"{"dir_name":"alpha-model","target":"models","dry_run":true}"#,
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT);
+    let (st, _) = post_json(
+        &r,
+        "/api/cores/remove",
+        &admin_secret,
+        r#"{"spec":"Qwen3.8@gb10-tp2","dry_run":true}"#,
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT);
+    let (st, _) = post_json(
+        &r,
+        "/api/cores/gc",
+        &admin_secret,
+        r#"{"prune":true,"dry_run":true}"#,
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn models_delete_reports_exact_freed_bytes_past_preview_depth_cap() {
+    let dir = std::env::temp_dir().join(format!("chaldea-r2-exact-bytes-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let models_dir = dir.join("models");
+    let state_dir = dir.join("state");
+    std::fs::create_dir_all(&models_dir).unwrap();
+    std::fs::create_dir_all(&state_dir).unwrap();
+
+    // Create a 12-level nested directory with 10,000 bytes at each level (120,000 bytes total).
+    // Preview caps at depth 8 (< 120,000 + truncated=true), whereas confirm delete must
+    // report the exact 120,000 bytes with truncated=false in both HTTP response and audit.jsonl.
+    let mut cur = models_dir.join("deeponly");
+    for level in 0..12 {
+        std::fs::create_dir_all(&cur).unwrap();
+        std::fs::write(cur.join(format!("f{level}.bin")), vec![1u8; 10_000]).unwrap();
+        cur = cur.join(format!("d{level}"));
+    }
+
+    let mut cfg = Config::default();
+    cfg.catalog.models_dir = models_dir.clone();
+    let mut keys = Keys::open(&state_dir).unwrap();
+    let admin_key = keys
+        .create_with_options("admin", KeyScope::Admin, None)
+        .unwrap();
+    let flare = Flare::cli(
+        PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fake-flare")),
+        Some("sparks".into()),
+        Vec::new(),
+    );
+    let app = Arc::new(App::new(
+        cfg,
+        flare,
+        Arc::new(Store::new()),
+        keys,
+        None,
+        state_dir.clone(),
+    ));
+    let router = router(app.clone());
+
+    let (dry_st, dry_body) = post_json(
+        &router,
+        "/api/models/delete",
+        &admin_key,
+        r#"{"dir_name":"deeponly","dry_run":true}"#,
+    )
+    .await;
+    assert_eq!(dry_st, StatusCode::OK, "{dry_body}");
+    assert_eq!(dry_body["truncated"], true);
+    assert!(
+        dry_body["would_free_bytes"].as_u64().unwrap_or(0) < 120_000,
+        "preview should be depth-capped lower bound: {dry_body}"
+    );
+
+    let (del_st, del_body) = post_json(
+        &router,
+        "/api/models/delete",
+        &admin_key,
+        r#"{"dir_name":"deeponly","confirm":true}"#,
+    )
+    .await;
+    assert_eq!(del_st, StatusCode::OK, "{del_body}");
+    assert_eq!(
+        del_body["freed_bytes"], 120_000,
+        "r-2: confirm delete must report exact freed_bytes: {del_body}"
+    );
+    assert_eq!(del_body["truncated"], false);
+
+    let audit_text = std::fs::read_to_string(state_dir.join("audit.jsonl")).unwrap();
+    assert!(
+        audit_text.contains("\"freed_bytes\":120000"),
+        "r-2: audit.jsonl must record exact freed_bytes: {audit_text}"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn catalog_local_dirs_and_inventory_report_exact_bytes_past_preview_cap() {
+    let dir = std::env::temp_dir().join(format!("chaldea-u2-catalog-bytes-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let models_dir = dir.join("models");
+    let cores_dir = dir.join("cores");
+    let state_dir = dir.join("state");
+    std::fs::create_dir_all(&models_dir).unwrap();
+    std::fs::create_dir_all(&cores_dir).unwrap();
+    std::fs::create_dir_all(&state_dir).unwrap();
+
+    // Create a visible core directory whose bytes live across 12 nested levels (past preview
+    // depth cap 8) inside a `.git` subtree (which fingerprint walker skips). Both
+    // `/api/catalog/cores` local_dirs[].bytes and `/api/catalog/inventory` bytes must report
+    // the exact 120,000 bytes (u-2).
+    let mut cur = cores_dir.join("vis").join(".git");
+    for level in 0..12 {
+        std::fs::create_dir_all(&cur).unwrap();
+        std::fs::write(cur.join(format!("obj{level}.bin")), vec![2u8; 10_000]).unwrap();
+        cur = cur.join(format!("d{level}"));
+    }
+
+    let mut cfg = Config::default();
+    cfg.catalog.models_dir = models_dir.clone();
+    cfg.catalog.cores_dir = Some(cores_dir.clone());
+    let mut keys = Keys::open(&state_dir).unwrap();
+    let admin = keys
+        .create_with_options("admin", KeyScope::Admin, None)
+        .unwrap();
+    let flare = Flare::cli(
+        PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fake-flare")),
+        Some("sparks".into()),
+        Vec::new(),
+    );
+    let app = Arc::new(App::new(
+        cfg,
+        flare,
+        Arc::new(Store::new()),
+        keys,
+        None,
+        state_dir.clone(),
+    ));
+    let router = router(app.clone());
+
+    let (cores_st, cores_body) = get_json(&router, "/api/catalog/cores", Some(&admin)).await;
+    assert_eq!(cores_st, StatusCode::OK, "{cores_body}");
+    let vis_local = cores_body["local_dirs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|d| d["dir_name"] == "vis")
+        .expect("vis listed in local_dirs");
+    assert_eq!(
+        vis_local["bytes"], 120_000,
+        "u-2: local_dirs[].bytes must be exact past preview depth cap: {vis_local}"
+    );
+
+    let (inv_st, inv_body) = get_json(&router, "/api/catalog/inventory", Some(&admin)).await;
+    assert_eq!(inv_st, StatusCode::OK, "{inv_body}");
+    let vis_inv = inv_body["local_cores_dir"]["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|d| d["dir_name"] == "vis")
+        .expect("vis listed in inventory local_cores_dir");
+    assert_eq!(
+        vis_inv["bytes"], 120_000,
+        "u-2: inventory bytes must be exact past preview depth cap: {vis_inv}"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn phase35_start_only_service_does_not_block_maintenance_and_relocate_returns_202_job() {
+    let dir = std::env::temp_dir().join(format!("chaldea-phase35-reg-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let cores_dir = dir.join("cores");
+    let cold_dir = dir.join("cold");
+    std::fs::create_dir_all(cores_dir.join("demo-core")).unwrap();
+    std::fs::write(cores_dir.join("demo-core/weights.bin"), b"weights").unwrap();
+    std::fs::create_dir_all(&cold_dir).unwrap();
+
+    let svc_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let svc_addr = svc_listener.local_addr().unwrap();
+    let svc_router = axum::Router::new().route(
+        "/health",
+        axum::routing::get(|| async { (StatusCode::OK, "ok") }),
+    );
+    let svc_srv = tokio::spawn(async move {
+        let _ = axum::serve(svc_listener, svc_router).await;
+    });
+
+    let mut cfg = Config {
+        flare: PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fake-flare")),
+        orbit_backend: crate::config::OrbitBackend::Cli,
+        ..Config::default()
+    };
+    cfg.ups.enabled = false;
+    cfg.catalog.cores_dir = Some(cores_dir.clone());
+    cfg.catalog.models_dir = cold_dir.clone();
+    cfg.services = vec![ServiceConfig {
+        id: "start-only-svc".into(),
+        name: Some("Start Only".into()),
+        kind: crate::config::ServiceKind::Http,
+        driver: crate::config::ServiceDriver::Command,
+        node: Some("localhost".into()),
+        url: format!("http://{svc_addr}"),
+        health_path: Some("/health".into()),
+        start: vec!["true".into()],
+        stop: vec![],
+        ..ServiceConfig::default()
+    }];
+
+    let flare = Flare::cli(
+        cfg.flare.clone(),
+        Some("sparks".into()),
+        vec![(
+            "FAKE_FLARE_STATE".into(),
+            dir.join("cluster").display().to_string(),
+        )],
+    );
+    std::fs::create_dir_all(dir.join("cluster")).unwrap();
+    let mut keys = Keys::open(&dir).unwrap();
+    let admin_key = keys.create("admin").unwrap();
+    let app = Arc::new(App::new(
+        cfg,
+        flare,
+        Arc::new(Store::new()),
+        keys,
+        None,
+        dir.join("state"),
+    ));
+
+    // Probe the start-only command service so its status is `ready`.
+    let svc = app.services.list_configs().into_iter().next().unwrap();
+    let st = crate::services::probe_once(&svc, &std::collections::HashMap::new()).await;
+    assert_eq!(st.state, "ready");
+    app.services.set_status(st);
+
+    // 1. Unified workload walker classifies start-only service as unmanageable, NOT stoppable,
+    //    so maintenance idle check succeeds rather than telling the operator to stop it.
+    let cached = crate::workload::snapshot_cached(&app);
+    assert!(cached.stoppable_services.is_empty());
+    assert_eq!(cached.unmanageable_services, vec!["start-only-svc"]);
+    assert!(
+        crate::maint::check_cluster_idle(&app, false, "running OS/firmware maintenance").is_ok()
+    );
+
+    // 2. POST /api/cores/relocate (dry_run: false) returns 202 Accepted with an async DownloadJob.
+    let r = super::router(app.clone());
+    let (status, body) = post_json(
+        &r,
+        "/api/cores/relocate",
+        &admin_key,
+        r#"{"dir_name":"demo-core","destination":"cold_storage","delete_source":true,"dry_run":false}"#,
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    assert_eq!(body["ok"], true);
+    assert_eq!(body["job"]["mode"], "relocate");
+    let job_id = body["job"]["id"].as_u64().unwrap();
+    for _ in 0..100 {
+        let (cur, _) = app.catalog.download_snapshot();
+        if let Some(j) = cur
+            && j.id == job_id
+            && j.state != crate::catalog::DownloadState::Running
+        {
+            assert_eq!(j.state, crate::catalog::DownloadState::Succeeded, "{j:?}");
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(app.fleet_lease.current().is_none());
+    assert!(!cores_dir.join("demo-core").exists());
+    assert_eq!(
+        std::fs::read(cold_dir.join("demo-core/weights.bin")).unwrap(),
+        b"weights"
+    );
+
+    svc_srv.abort();
+    let _ = std::fs::remove_dir_all(&dir);
+}
