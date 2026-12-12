@@ -1,0 +1,623 @@
+use super::*;
+
+#[test]
+fn the_launch_is_read_from_the_started_line() {
+    let lines: Vec<String> = [
+        "placement of glm53f (gb10, 2 hosts):",
+        "group glm53f-20261119T035303Z-f95d: 2 ranks, rendezvous 198.51.100.10:29800",
+        "group glm53f-20261119T035303Z-f95d started; once loaded, rank zero on spark-0 serves http://spark-0:7777",
+    ]
+    .iter()
+    .map(|line| (*line).to_owned())
+    .collect();
+    assert_eq!(
+        started_launch(&lines).as_deref(),
+        Some("glm53f-20261119T035303Z-f95d")
+    );
+    assert_eq!(started_url(&lines).as_deref(), Some("http://spark-0:7777"));
+    assert_eq!(
+        started_url(&[
+            "group x-1 started; once loaded, rank zero on spark-0 serves spark-0:7777".into()
+        ]),
+        None,
+        "bare host:port without http:// scheme must be rejected"
+    );
+    assert_eq!(started_launch(&lines[..2]), None);
+    assert_eq!(
+        last_error(&lines[..1]),
+        "placement of glm53f (gb10, 2 hosts):"
+    );
+}
+
+#[test]
+fn holders_are_the_running_groups_on_the_targets_nodes() {
+    let ls: Ls = serde_json::from_str(include_str!(
+        "../../tests/fixtures/captures/flare-20261119T035209Z/ls.json"
+    ))
+    .unwrap();
+    assert_eq!(holders(&ls, &[]), ["glm53f"]);
+    assert_eq!(holders(&ls, &["spark-1".to_owned()]), ["glm53f"]);
+    assert!(holders(&ls, &["elsewhere".to_owned()]).is_empty());
+    assert!(running(&ls, "glm53f"));
+    assert!(!running(&ls, "mimo26f"));
+    let stopped: Ls = serde_json::from_str(include_str!(
+        "../../tests/fixtures/captures/flare-20261119T035209Z/ls-stopped.json"
+    ))
+    .unwrap();
+    assert!(holders(&stopped, &[]).is_empty());
+}
+
+#[test]
+fn one_operation_runs_at_a_time() {
+    let control = Control::default();
+    let (first, _rx) = control
+        .begin(
+            OperationKind::Switch,
+            "mimo26f",
+            vec!["glm53f".into()],
+            OperationPhase::Stopping,
+            None,
+            "aurora",
+        )
+        .unwrap();
+    assert_eq!(
+        (first.id, first.state, first.phase),
+        (1, OperationState::Running, OperationPhase::Stopping)
+    );
+    let busy = control
+        .begin(
+            OperationKind::Stop,
+            "glm53f",
+            Vec::new(),
+            OperationPhase::Stopping,
+            None,
+            "aurora",
+        )
+        .unwrap_err();
+    assert_eq!(busy.id, 1);
+    control.update(1, |operation| operation.state = OperationState::Failed);
+    let (second, _rx2) = control
+        .begin(
+            OperationKind::Start,
+            "glm53f",
+            Vec::new(),
+            OperationPhase::Preparing,
+            None,
+            "aurora",
+        )
+        .unwrap();
+    assert_eq!((second.id, second.phase), (2, OperationPhase::Preparing));
+    for n in 0..LOG_LINES + 5 {
+        control.log(2, format!("line {n}"));
+    }
+    let log = control.snapshot().unwrap().log;
+    assert_eq!(log.len(), LOG_LINES);
+    assert_eq!(log[0], "line 5");
+}
+
+#[test]
+fn builds_validated_flare_orbit_run_commands_with_nodes_and_persistence() {
+    let spec = OrbitRunSpec {
+        core: "JMNI-Labs/Qwen3.8-Flash-Next-CSF-QAD-FLARE@gb10-tp2".into(),
+        nodes: vec!["spark-2".into(), "spark-3".into()],
+        name: Some("qwen38".into()),
+        persistent: true,
+        port: Some(7778),
+        served_model_name: Some("Qwen3.8-Flash-Next".into()),
+        embedding_table_storage: Some("ram".into()),
+        mtp_draft_tokens: Some(7),
+        mtp_adaptive_verification: Some(true),
+        mtp_adaptive_verification_alpha: Some(0.5),
+        lossless_kv_compression: Some("gpu".into()),
+        ..OrbitRunSpec::default()
+    };
+    let built = build_orbit_run(&spec, Some("sparks"), &TopologyConfig::default()).unwrap();
+    assert!(built.command.contains("--nodes spark-2,spark-3"));
+    assert!(!built.command.contains("--cluster"));
+    assert!(
+        built
+            .command
+            .contains("--name qwen38 --persistent --detach")
+    );
+    assert!(built.command.contains("--embedding-table-storage ram"));
+    assert!(built.command.contains("--mtp-draft-tokens 7"));
+    assert!(built.command.contains("--lossless-kv-compression gpu"));
+    assert!(built.warnings.is_empty());
+
+    // `persistent = true` requires a group name.
+    let bad = OrbitRunSpec {
+        core: "org/model@gb10".into(),
+        persistent: true,
+        ..OrbitRunSpec::default()
+    };
+    assert!(build_orbit_run(&bad, None, &TopologyConfig::default()).is_err());
+
+    // Rejects shell injection in core/node names.
+    let inject = OrbitRunSpec {
+        core: "org/model;rm -rf /".into(),
+        ..OrbitRunSpec::default()
+    };
+    assert!(build_orbit_run(&inject, None, &TopologyConfig::default()).is_err());
+
+    // Closed 4-Spark ring topology (`0 - 1 - 2 - 3 - 0`) + shared `/mnt/models` mount.
+    let ring = TopologyConfig {
+        kind: TopologyKind::Ring,
+        nodes: vec![
+            "spark-0".into(),
+            "spark-1".into(),
+            "spark-2".into(),
+            "spark-3".into(),
+        ],
+        shared_models_mount: Some(std::path::PathBuf::from("/mnt/models")),
+    };
+    // TP2 adjacent pair (including wrap-around 3 -> 0) uses direct mode;
+    // default `read_in_place = false` keeps the path unprefixed so Orbit stages to local NVMe,
+    // while `read_in_place = true` prefixes `<rank0>:`.
+    let tp2_stage = build_orbit_run(
+        &OrbitRunSpec {
+            core: "/mnt/models/qwen/model.safetensors".into(),
+            nodes: vec!["spark-3".into(), "spark-0".into()],
+            ..OrbitRunSpec::default()
+        },
+        None,
+        &ring,
+    )
+    .unwrap();
+    assert_eq!(tp2_stage.roce_flag, None);
+    assert_eq!(tp2_stage.transport, "direct");
+    assert_eq!(tp2_stage.args[0], "/mnt/models/qwen/model.safetensors");
+    assert!(
+        tp2_stage
+            .warnings
+            .iter()
+            .any(|w| w.contains("cold storage"))
+    );
+
+    let tp2 = build_orbit_run(
+        &OrbitRunSpec {
+            core: "/mnt/models/qwen/model.safetensors".into(),
+            nodes: vec!["spark-3".into(), "spark-0".into()],
+            read_in_place: true,
+            ..OrbitRunSpec::default()
+        },
+        None,
+        &ring,
+    )
+    .unwrap();
+    assert_eq!(tp2.roce_flag, None);
+    assert_eq!(tp2.transport, "direct");
+    assert_eq!(tp2.args[0], "spark-3:/mnt/models/qwen/model.safetensors");
+
+    // Diagonal pair (0 <-> 2) has no direct CX-7 cable and is rejected in auto mode.
+    assert!(
+        build_orbit_run(
+            &OrbitRunSpec {
+                core: "org/model@gb10-tp2".into(),
+                nodes: vec!["spark-0".into(), "spark-2".into()],
+                ..OrbitRunSpec::default()
+            },
+            None,
+            &ring,
+        )
+        .is_err()
+    );
+
+    // TP3 contiguous arc (3 -> 0 -> 1) on a 4-node ring selects `--roce-chain` automatically
+    // and rejects explicit `--roce-ring`.
+    let tp3 = build_orbit_run(
+        &OrbitRunSpec {
+            core: "org/model@gb10-tp3".into(),
+            nodes: vec!["spark-3".into(), "spark-0".into(), "spark-1".into()],
+            ..OrbitRunSpec::default()
+        },
+        None,
+        &ring,
+    )
+    .unwrap();
+    assert_eq!(tp3.roce_flag.as_deref(), Some("--roce-chain"));
+    assert!(tp3.command.contains("--roce-chain"));
+    assert!(
+        build_orbit_run(
+            &OrbitRunSpec {
+                core: "org/model@gb10-tp3".into(),
+                nodes: vec!["spark-0".into(), "spark-1".into(), "spark-2".into()],
+                roce_topology: Some("ring".into()),
+                ..OrbitRunSpec::default()
+            },
+            None,
+            &ring,
+        )
+        .is_err()
+    );
+
+    // Full TP4 ring selects `--roce-ring` automatically.
+    let tp4 = build_orbit_run(
+        &OrbitRunSpec {
+            core: "org/model@gb10-tp4".into(),
+            nodes: ring.nodes.clone(),
+            ..OrbitRunSpec::default()
+        },
+        None,
+        &ring,
+    )
+    .unwrap();
+    assert_eq!(tp4.roce_flag.as_deref(), Some("--roce-ring"));
+    assert!(tp4.command.contains("--roce-ring"));
+
+    // Placement solver: with spark-0 & spark-1 busy, only `spark-2, spark-3` is a valid TP2 slice;
+    // with only spark-3 busy, `spark-0-spark-1-spark-2` is the sole valid TP3 chain slice.
+    let tp2_free = compute_placements(
+        &ring,
+        &ring.nodes,
+        &["spark-0".into(), "spark-1".into()],
+        2,
+        &[7777],
+    );
+    assert_eq!(tp2_free.len(), 1);
+    assert_eq!(tp2_free[0].nodes, vec!["spark-2", "spark-3"]);
+    assert_eq!(tp2_free[0].port_suggestion, 7778);
+
+    let tp3_free = compute_placements(&ring, &ring.nodes, &["spark-3".into()], 3, &[]);
+    assert_eq!(tp3_free.len(), 1);
+    assert_eq!(tp3_free[0].nodes, vec!["spark-0", "spark-1", "spark-2"]);
+    assert_eq!(tp3_free[0].roce_flag.as_deref(), Some("--roce-chain"));
+
+    // Thermal throttle detection picks up HW-THERM/SW-THERM and ignores PWR-CAP.
+    let live = json!({
+        "nodes": {
+            "spark-0": {
+                "gpus": [
+                    {"index": 0, "temperature": 84, "throttle_reasons": ["PWR-CAP", "HW-THERM"]}
+                ]
+            },
+            "spark-1": {
+                "gpus": [
+                    {"index": 0, "temperature": 62, "throttle_reasons": ["PWR-CAP"]}
+                ]
+            }
+        }
+    });
+    let throttles = detect_thermal_throttles(&live);
+    assert_eq!(throttles.len(), 1);
+    assert_eq!(throttles[0].0, "spark-0");
+    assert_eq!(throttles[0].2, Some(84));
+    assert_eq!(throttles[0].3, vec!["HW-THERM"]);
+}
+
+#[test]
+fn rdma_preflight_and_cluster_health_detectors_work() {
+    let gib = 1024u64 * 1024 * 1024;
+    let live = json!({
+        "nodes": {
+            "spark-0": {
+                "reachable": true,
+                "memory_kind": "unified",
+                "memory_total": 122 * gib,
+                "memory_free": 4 * gib,
+                "host": {
+                    "rdma_links": [
+                        {"port": "rocep1s0f0:1", "state": "ACTIVE", "active": true, "rate": "200 Gb/sec", "rate_gbps": 200.0},
+                        {"port": "rocep1s0f1:1", "state": "ACTIVE", "active": true, "rate": "200 Gb/sec", "rate_gbps": 200.0}
+                    ]
+                }
+            },
+            "spark-1": {
+                "reachable": true,
+                "memory_kind": "unified",
+                "memory_total": 122 * gib,
+                "memory_free": 20 * gib,
+                "host": {
+                    "rdma_links": [
+                        {"port": "rocep1s0f0:1", "state": "ACTIVE", "active": true, "rate": "200 Gb/sec", "rate_gbps": 200.0},
+                        {"port": "rocep1s0f1:1", "state": "DOWN", "active": false, "rate": "", "rate_gbps": 0.0}
+                    ]
+                }
+            },
+            "spark-2": {
+                "reachable": false,
+                "error": "connection refused",
+                "memory_kind": "unified",
+                "memory_total": 122 * gib,
+                "memory_free": gib,
+                "host": {
+                    "rdma_links": [
+                        {"port": "rocep1s0f0:1", "state": "DOWN", "active": false, "rate": "", "rate_gbps": 0.0}
+                    ]
+                }
+            }
+        }
+    });
+
+    // Single-node launch skips RDMA link warnings.
+    assert!(check_rdma_links_for_nodes(&live, &["spark-2".into()]).is_empty());
+    // Multi-node ring flags both partial (1/2) and all-down links.
+    let warns = check_rdma_links_for_nodes(
+        &live,
+        &["spark-0".into(), "spark-1".into(), "spark-2".into()],
+    );
+    assert_eq!(warns.len(), 2, "{warns:?}");
+    assert!(warns[0].contains("spark-1") && warns[0].contains("degraded"));
+    assert!(
+        warns[1].contains("spark-2") && warns[1].contains("all ConnectX-7 RDMA ports are down")
+    );
+    assert_eq!(
+        rdma_degraded_nodes(&live),
+        vec!["spark-1".to_owned(), "spark-2".to_owned()]
+    );
+
+    // Stale cumulative errors with 0 delta must NOT warn; active physical and congestion
+    // deltas produce distinct, accurate diagnostics (xmit_disc is never blamed on cabling).
+    let err_live = json!({
+        "nodes": {
+            "spark-0": {
+                "reachable": true,
+                "host": {
+                    "rdma_links": [
+                        {
+                            "port": "rocep1s0f0:1",
+                            "state": "ACTIVE",
+                            "active": true,
+                            "rate": "200 Gb/sec",
+                            "rate_gbps": 200.0,
+                            "errors": { "port_rcv_errors": 12, "link_downed": 2 },
+                            "errors_delta": { "port_rcv_errors": 0, "link_downed": 0 }
+                        }
+                    ]
+                }
+            },
+            "spark-1": {
+                "reachable": true,
+                "host": {
+                    "rdma_links": [
+                        {
+                            "port": "rocep1s0f0:1",
+                            "state": "ACTIVE",
+                            "active": true,
+                            "rate": "200 Gb/sec",
+                            "rate_gbps": 200.0,
+                            "errors": { "port_rcv_errors": 4, "port_xmit_discards": 500, "roce_adp_retrans": 9 },
+                            "errors_delta": { "port_rcv_errors": 4, "port_xmit_discards": 500, "roce_adp_retrans": 9 }
+                        }
+                    ]
+                }
+            },
+            "spark-2": {
+                "reachable": true,
+                "host": {
+                    "rdma_links": [
+                        {
+                            "port": "rocep1s0f0:1",
+                            "state": "ACTIVE",
+                            "active": true,
+                            "rate": "200 Gb/sec",
+                            "rate_gbps": 200.0,
+                            "errors": { "port_xmit_discards": 250 },
+                            "errors_delta": { "port_xmit_discards": 250 }
+                        }
+                    ]
+                }
+            }
+        }
+    });
+    let err_warns = check_rdma_links_for_nodes(
+        &err_live,
+        &["spark-0".into(), "spark-1".into(), "spark-2".into()],
+    );
+    assert_eq!(err_warns.len(), 3, "{err_warns:?}");
+    assert!(err_warns.iter().all(|w| !w.contains("spark-0")));
+    assert!(
+        err_warns[0].contains("spark-1")
+            && err_warns[0].contains("rcv_err=4")
+            && err_warns[0].contains("QSFP")
+    );
+    assert!(
+        err_warns[1].contains("spark-1")
+            && err_warns[1].contains("xmit_disc=500")
+            && err_warns[1].contains("PFC/ECN")
+    );
+    assert!(
+        err_warns[2].contains("spark-2")
+            && err_warns[2].contains("xmit_disc=250")
+            && !err_warns[2].contains("QSFP")
+    );
+
+    // Unreachable & low-memory detectors ignore unreachable nodes for low-RAM alerts.
+    let down = detect_unreachable_nodes(&live);
+    assert_eq!(down.len(), 1);
+    assert_eq!(down[0].0, "spark-2");
+    let low = detect_low_memory_nodes(&live, 6 * gib);
+    assert_eq!(low.len(), 1);
+    assert_eq!(low[0].0, "spark-0");
+    assert_eq!(low[0].1, 4 * gib);
+}
+
+#[test]
+fn persisted_running_operation_reconciles_to_interrupted_on_restart() {
+    let dir = std::env::temp_dir().join(format!("chaldea-ctrl-rec-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let ctrl = Control::open(&dir);
+    let (op, _rx) = ctrl
+        .begin(
+            OperationKind::Stop,
+            "glm53f",
+            vec![],
+            OperationPhase::Stopping,
+            None,
+            "ops",
+        )
+        .unwrap();
+    assert_eq!(op.id, 1);
+    assert_eq!(op.state, OperationState::Running);
+
+    // Simulate crash/restart before finish: reopening reconciles running -> failed/interrupted
+    // while keeping `was_expected_stop` intact for 30s and preserving the operation ID counter.
+    let reloaded = Control::open(&dir);
+    let snap = reloaded.snapshot().unwrap();
+    assert_eq!(snap.id, 1);
+    assert_eq!(snap.state, OperationState::Failed);
+    assert_eq!(snap.phase, OperationPhase::Interrupted);
+    assert!(snap.error.as_deref().unwrap_or("").contains("restart"));
+    assert!(reloaded.was_expected_stop("glm53f"));
+
+    let (op2, _rx2) = reloaded
+        .begin(
+            OperationKind::Start,
+            "dsv4f",
+            vec![],
+            OperationPhase::Preparing,
+            None,
+            "ops",
+        )
+        .unwrap();
+    assert_eq!(op2.id, 2);
+    reloaded.mark_shutdown_interrupted();
+    let snap2 = reloaded.snapshot().unwrap();
+    assert_eq!(snap2.state, OperationState::Failed);
+    assert_eq!(snap2.phase, OperationPhase::Interrupted);
+
+    // Legacy pre-CR-16 fallback strings ("operation", "unknown", "cancelled", "failed") in
+    // last-operation.json are recovered intact with their logs rather than silently discarded.
+    std::fs::write(
+        dir.join("last-operation.json"),
+        r#"{"id":42,"kind":"operation","group":"g","state":"failed","phase":"unknown","started_at":1,"requested_by":"ops","log":["line 1","line 2"]}"#,
+    )
+    .unwrap();
+    let recovered = Control::open(&dir);
+    let rec_snap = recovered
+        .snapshot()
+        .expect("legacy persisted record should be recovered");
+    assert_eq!(rec_snap.id, 42);
+    assert_eq!(rec_snap.kind, OperationKind::Launch);
+    assert_eq!(rec_snap.state, OperationState::Failed);
+    assert_eq!(rec_snap.phase, OperationPhase::Interrupted);
+    assert_eq!(rec_snap.log, vec!["line 1", "line 2"]);
+    let (op43, _rx43) = recovered
+        .begin(
+            OperationKind::Start,
+            "g",
+            vec![],
+            OperationPhase::Preparing,
+            None,
+            "ops",
+        )
+        .unwrap();
+    assert_eq!(op43.id, 43);
+
+    // Legacy cluster purge ("kind": "operation", "group": "cluster") and legacy "cancelled"/
+    // "failed" phases also recover cleanly without dropping logs.
+    std::fs::write(
+        dir.join("last-operation.json"),
+        r#"{"id":50,"kind":"operation","group":"cluster","state":"cancelled","phase":"cancelled","started_at":1,"requested_by":"ops","log":["purging"]}"#,
+    )
+    .unwrap();
+    let rec_purge = Control::open(&dir).snapshot().unwrap();
+    assert_eq!(rec_purge.id, 50);
+    assert_eq!(rec_purge.kind, OperationKind::Purge);
+    assert_eq!(rec_purge.state, OperationState::Cancelled);
+    assert_eq!(rec_purge.phase, OperationPhase::Interrupted);
+    assert_eq!(rec_purge.log, vec!["purging"]);
+
+    // Structurally unreadable records still salvage monotonic IDs when present.
+    std::fs::write(dir.join("last-operation.json"), r#"{"id":99}"#).unwrap();
+    let salvaged = Control::open(&dir);
+    assert!(salvaged.snapshot().is_none());
+    let (op100, _rx100) = salvaged
+        .begin(
+            OperationKind::Start,
+            "g",
+            vec![],
+            OperationPhase::Preparing,
+            None,
+            "ops",
+        )
+        .unwrap();
+    assert_eq!(op100.id, 100);
+
+    // Pin exact `on_start_failure` notification policy across all 13 OperationKind variants.
+    for (kind, notifies) in [
+        (OperationKind::Start, true),
+        (OperationKind::Switch, true),
+        (OperationKind::ComfyStart, true),
+        (OperationKind::FullStart, true),
+        (OperationKind::FullRestart, true),
+        (OperationKind::Stop, false),
+        (OperationKind::Launch, false),
+        (OperationKind::Remove, false),
+        (OperationKind::Purge, false),
+        (OperationKind::ComfyStop, false),
+        (OperationKind::ServiceStart, false),
+        (OperationKind::ServiceStop, false),
+        (OperationKind::FullStop, false),
+    ] {
+        assert_eq!(
+            kind.triggers_start_failure_notify(),
+            notifies,
+            "unexpected notify policy for {kind}"
+        );
+    }
+
+    // Wire-format serialization round-trip pins every closed enum string.
+    for (kind, expected) in [
+        (OperationKind::Start, "\"start\""),
+        (OperationKind::Stop, "\"stop\""),
+        (OperationKind::Switch, "\"switch\""),
+        (OperationKind::Launch, "\"launch\""),
+        (OperationKind::Remove, "\"remove\""),
+        (OperationKind::Purge, "\"purge\""),
+        (OperationKind::ComfyStart, "\"comfy_start\""),
+        (OperationKind::ComfyStop, "\"comfy_stop\""),
+        (OperationKind::ServiceStart, "\"service_start\""),
+        (OperationKind::ServiceStop, "\"service_stop\""),
+        (OperationKind::FullStart, "\"full_start\""),
+        (OperationKind::FullStop, "\"full_stop\""),
+        (OperationKind::FullRestart, "\"full_restart\""),
+    ] {
+        assert_eq!(serde_json::to_string(&kind).unwrap(), expected);
+        assert_eq!(format!("\"{kind}\""), expected);
+        assert_eq!(
+            serde_json::from_str::<OperationKind>(expected).unwrap(),
+            kind
+        );
+    }
+    for (state, expected) in [
+        (OperationState::Running, "\"running\""),
+        (OperationState::Succeeded, "\"succeeded\""),
+        (OperationState::Failed, "\"failed\""),
+        (OperationState::Cancelled, "\"cancelled\""),
+    ] {
+        assert_eq!(serde_json::to_string(&state).unwrap(), expected);
+        assert_eq!(format!("\"{state}\""), expected);
+        assert_eq!(
+            serde_json::from_str::<OperationState>(expected).unwrap(),
+            state
+        );
+    }
+    for (phase, expected) in [
+        (OperationPhase::Draining, "\"draining\""),
+        (OperationPhase::StoppingComfy, "\"stopping_comfy\""),
+        (OperationPhase::StoppingService, "\"stopping_service\""),
+        (OperationPhase::Stopping, "\"stopping\""),
+        (OperationPhase::Preparing, "\"preparing\""),
+        (OperationPhase::Starting, "\"starting\""),
+        (OperationPhase::Loading, "\"loading\""),
+        (OperationPhase::StartingComfy, "\"starting_comfy\""),
+        (OperationPhase::StartingService, "\"starting_service\""),
+        (OperationPhase::Serving, "\"serving\""),
+        (OperationPhase::Ready, "\"ready\""),
+        (OperationPhase::Stopped, "\"stopped\""),
+        (OperationPhase::Removed, "\"removed\""),
+        (OperationPhase::Purged, "\"purged\""),
+        (OperationPhase::Interrupted, "\"interrupted\""),
+    ] {
+        assert_eq!(serde_json::to_string(&phase).unwrap(), expected);
+        assert_eq!(format!("\"{phase}\""), expected);
+        assert_eq!(
+            serde_json::from_str::<OperationPhase>(expected).unwrap(),
+            phase
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
