@@ -649,6 +649,45 @@ impl Control {
         Ok((operation, rx, preempted))
     }
 
+    /// Record a new operation while taking ownership of an already-acquired `FleetLeaseGuard`
+    /// (e.g. `fleet_down` holds the lease across its probes before committing to stop).
+    #[allow(clippy::too_many_arguments)]
+    fn begin_with_held_lease(
+        &self,
+        kind: OperationKind,
+        group: &str,
+        stops: Vec<String>,
+        initial_phase: OperationPhase,
+        warning: Option<String>,
+        key: &str,
+        lease: crate::api::FleetLeaseGuard,
+    ) -> Result<(Operation, CancelRx), Refusal> {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(running) = state
+            .current
+            .as_ref()
+            .filter(|op| op.state == OperationState::Running)
+        {
+            return Err(Refusal::Busy(Box::new(running.clone())));
+        }
+        let (operation, rx) = self.insert_running_operation(
+            &mut state,
+            kind,
+            group,
+            stops,
+            initial_phase,
+            warning,
+            key,
+            Some(lease),
+        );
+        drop(state);
+        self.persist_if_enabled(&operation);
+        let _ = self
+            .events
+            .send(OperationEvent::State(Box::new(operation.clone())));
+        Ok((operation, rx))
+    }
+
     /// Record a new operation, unless one is running; that one is returned instead.
     #[cfg(test)]
     fn begin(
@@ -810,7 +849,7 @@ pub enum Refusal {
     AlreadyRunning(String),
     /// The fleet lease is currently held by another subsystem (maintenance, benchmark, etc.).
     FleetBusy { owner: String, reason: String },
-    /// One or more Flare groups, services, or router streams are actively serving requests.
+    /// One or more Flare groups, services, or in-flight OpenAI router requests/hotswaps are active.
     FleetActive(Vec<String>),
     /// Other running groups hold the target's nodes; a start does not stop them.
     Held { group: String, holders: Vec<String> },
@@ -1677,13 +1716,12 @@ async fn drain_comfy_step(
 struct Plan {
     nodes: Vec<String>,
     stop_comfy_first: bool,
-    stop_services_first: Vec<RegisteredService>,
+    stop_services: Vec<RegisteredService>,
     start_flare: bool,
     custom_run_args: Option<Vec<String>>,
     start_comfy_after: bool,
     purge_only: bool,
     service_start: Option<RegisteredService>,
-    service_stop: Option<RegisteredService>,
     drain: bool,
     drain_timeout: Duration,
     force_after_drain: bool,
@@ -1710,7 +1748,7 @@ async fn carry(app: Arc<App>, operation: Operation, plan: Plan, mut cancel: Canc
             }
             stop_comfy_step(&app, id, cfg, &mut cancel).await?;
         }
-        for svc in &plan.stop_services_first {
+        for svc in &plan.stop_services {
             stop_service_step(&app, id, svc, &mut cancel).await?;
         }
         for name in &operation.stops {
@@ -1743,10 +1781,6 @@ async fn carry(app: Arc<App>, operation: Operation, plan: Plan, mut cancel: Canc
         }
         if let Some(svc) = &plan.service_start {
             start_service_step(&app, id, svc, &mut cancel).await?;
-            return Ok(());
-        }
-        if let Some(svc) = &plan.service_stop {
-            stop_service_step(&app, id, svc, &mut cancel).await?;
             return Ok(());
         }
         if plan.purge_only {
@@ -2511,7 +2545,7 @@ async fn service_stop_inner(
         .await;
     }
     let plan = Plan {
-        service_stop: Some(svc),
+        stop_services: vec![svc],
         ..Plan::default()
     };
     tokio::spawn(carry(app.clone(), operation.clone(), plan, cancel_rx));
@@ -2862,23 +2896,40 @@ pub enum FleetDownOutcome {
 }
 
 /// Gracefully stop all idle Flare groups and controllable services across the fleet (e.g. before
-/// an OS or HyperFlare upgrade). Refuses without stopping anything if any workload has active or
-/// queued requests, listing every active workload for the operator.
+/// an OS or HyperFlare upgrade). Holds `FleetLease` across probing and stopping so concurrent
+/// maintenance/benchmark/hotswap jobs cannot race the idle check. Refuses without stopping
+/// anything if any node is unreachable or if any workload / OpenAI request is active.
 pub async fn fleet_down(app: &Arc<App>, key: &str) -> Result<FleetDownOutcome, Refusal> {
     if let Some(running) = app.control.running() {
         return Err(Refusal::Busy(Box::new(running)));
     }
-    if let Some(holder) = app.fleet_lease.current() {
-        return Err(Refusal::FleetBusy {
-            owner: holder.owner.to_owned(),
-            reason: holder.reason,
-        });
-    }
+    // Acquire the fleet exclusion lease BEFORE probing so no competing control/hotswap/maintenance
+    // operation can start between the idle checks and `begin_with_held_lease`.
+    let lease = app
+        .fleet_lease
+        .try_acquire("control", "fleet_down")
+        .map_err(|h| Refusal::FleetBusy {
+            owner: h.owner.to_owned(),
+            reason: h.reason,
+        })?;
+
     app.invalidate().await;
     let ls = app
         .ls()
         .await
         .map_err(|error| Refusal::State(format!("cannot list the groups: {error}")))?;
+    let unreachable: Vec<String> = ls
+        .nodes
+        .iter()
+        .filter(|n| !n.reachable)
+        .map(|n| n.name.clone())
+        .collect();
+    if !unreachable.is_empty() {
+        return Err(Refusal::State(format!(
+            "cannot verify idle state while node(s) are unreachable: {}",
+            unreachable.join(", ")
+        )));
+    }
     let running_groups = holders(&ls, &[]);
 
     let mut active_workloads: Vec<String> = Vec::new();
@@ -2889,29 +2940,15 @@ pub async fn fleet_down(app: &Arc<App>, key: &str) -> Result<FleetDownOutcome, R
             active_workloads.push(format!("Flare '{group}' ({act} active, {pend} queued)"));
         }
     }
-    let active_streams = app.openai.counters().0;
-    if active_streams > 0 {
+    let (inflight_reqs, swap_in_flight) = app.openai.in_flight_activity();
+    if inflight_reqs > 0 {
         active_workloads.push(format!(
-            "OpenAI router ({active_streams} active stream{})",
-            if active_streams == 1 { "" } else { "s" }
+            "OpenAI router ({inflight_reqs} in-flight request{})",
+            if inflight_reqs == 1 { "" } else { "s" }
         ));
     }
-
-    let mut comfy_running = false;
-    let mut stopping_services: Vec<String> = Vec::new();
-    if let Some(cfg) = app.config.comfy.as_ref() {
-        let st = comfy::probe_once(cfg).await;
-        app.store.set_comfy(st.clone());
-        if st.busy {
-            active_workloads.push(format!(
-                "ComfyUI ({} running, {} queued)",
-                st.running, st.pending
-            ));
-        }
-        if st.state != "stopped" {
-            comfy_running = true;
-            stopping_services.push("comfy".to_owned());
-        }
+    if swap_in_flight {
+        active_workloads.push("OpenAI router (hotswap in progress)".to_owned());
     }
 
     let cfg_path = app.config.orbit_config.clone();
@@ -2919,12 +2956,32 @@ pub async fn fleet_down(app: &Arc<App>, key: &str) -> Result<FleetDownOutcome, R
         tokio::task::spawn_blocking(move || crate::ssh::load_orbit_addresses(cfg_path.as_deref()))
             .await
             .unwrap_or_default();
-    let mut stop_services_first: Vec<RegisteredService> = Vec::new();
+
+    let mut comfy_running = false;
+    let mut stopping_services: Vec<String> = Vec::new();
+    let mut stop_services: Vec<RegisteredService> = Vec::new();
     for svc in app.services.list_configs() {
         if svc.config.driver == crate::config::ServiceDriver::Monitor {
             continue;
         }
-        if svc.config.id == "comfy" && app.config.comfy.is_some() {
+        // Legacy `[comfy]` with a configured `stop` command uses `stop_comfy_step` (with drain).
+        // Monitor-only `[comfy]` (empty `stop`) is registered as `ServiceDriver::Monitor` and
+        // skipped above so we never schedule an un-stoppable service.
+        if svc.config.id == "comfy"
+            && let Some(cfg) = app.config.comfy.as_ref().filter(|c| !c.stop.is_empty())
+        {
+            let st = comfy::probe_once(cfg).await;
+            app.store.set_comfy(st.clone());
+            if st.busy {
+                active_workloads.push(format!(
+                    "ComfyUI ({} running, {} queued)",
+                    st.running, st.pending
+                ));
+            }
+            if st.state != "stopped" {
+                comfy_running = true;
+                stopping_services.push("comfy".to_owned());
+            }
             continue;
         }
         let st = services::probe_once(&svc, &orbit_addrs).await;
@@ -2935,39 +2992,67 @@ pub async fn fleet_down(app: &Arc<App>, key: &str) -> Result<FleetDownOutcome, R
                 svc.config.id, st.running, st.pending
             ));
         }
-        if st.state != "stopped" && st.state != "unknown" {
+        if st.state != "stopped" {
             stopping_services.push(svc.config.id.clone());
-            stop_services_first.push(svc);
+            stop_services.push(svc);
         }
     }
     app.store.set_services(app.services.all_statuses());
 
+    // Re-check Flare and OpenAI router activity right after service probes finish so any request
+    // that arrived during HTTP probing is caught before committing to stop.
+    for group in &running_groups {
+        if let Some((act, pend)) = app.store.activity(group)
+            && act + pend > 0
+            && !active_workloads
+                .iter()
+                .any(|w| w.starts_with(&format!("Flare '{group}'")))
+        {
+            active_workloads.push(format!("Flare '{group}' ({act} active, {pend} queued)"));
+        }
+    }
+    let (post_reqs, post_swap) = app.openai.in_flight_activity();
+    if post_reqs > 0 && inflight_reqs == 0 {
+        active_workloads.push(format!(
+            "OpenAI router ({post_reqs} in-flight request{})",
+            if post_reqs == 1 { "" } else { "s" }
+        ));
+    }
+    if post_swap && !swap_in_flight {
+        active_workloads.push("OpenAI router (hotswap in progress)".to_owned());
+    }
+
     if !active_workloads.is_empty() {
         return Err(Refusal::FleetActive(active_workloads));
     }
-    if running_groups.is_empty() && !comfy_running && stop_services_first.is_empty() {
+    if running_groups.is_empty() && !comfy_running && stop_services.is_empty() {
         return Ok(FleetDownOutcome::AlreadyIdle);
     }
 
     let initial_phase = if comfy_running {
         OperationPhase::StoppingComfy
-    } else if !stop_services_first.is_empty() {
+    } else if !stop_services.is_empty() {
         OperationPhase::StoppingService
     } else {
         OperationPhase::Stopping
     };
-    let (operation, cancel_rx) = app.control.begin_with_lease(
-        app,
+    let (operation, cancel_rx) = app.control.begin_with_held_lease(
         OperationKind::FullStop,
         "fleet",
         running_groups.clone(),
         initial_phase,
         None,
         key,
+        lease,
     )?;
+    // Use a short non-forced graceful drain as defense-in-depth in case a direct `:7777` request
+    // lands between the final idle check and `stop_group`.
     let plan = Plan {
         stop_comfy_first: comfy_running,
-        stop_services_first,
+        stop_services,
+        drain: true,
+        drain_timeout: Duration::from_secs(5),
+        force_after_drain: false,
         ..Plan::default()
     };
     tokio::spawn(carry(app.clone(), operation.clone(), plan, cancel_rx));

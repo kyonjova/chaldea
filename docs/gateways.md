@@ -14,9 +14,11 @@ public_url = "http://192.0.2.10:7979/v1" # operator-facing URL shown in Aurora &
 require_auth = true
 api_key_env = "CHALDEA_OPENAI_API_KEY"   # or static api_keys = ["sk-..."]
 include_http_services = false            # set true to also route kind="http" aux services
+# max_body_bytes = 33554432              # 32 MiB request limit (413 payload_too_large above)
+# connect_timeout_seconds = 10           # 1..=60s upstream rank-0 TCP connect budget
 ```
 
-Keep inference bearer keys separate from Uplink's admin keys (`keys.toml`). Listener `:7979` serves only `/health`, `/v1/models`, `/v1/model/info`, and `/v1/*` inference routes — zero `/api/*` cluster-control endpoints exist on this port.
+Keep inference bearer keys separate from Uplink's admin keys (`keys.toml`). Listener `:7979` serves only `/health`, `/v1/models`, `/v1/model/info`, and `/v1/*` inference routes (plus their un-versioned `/models`, `/models/{*id}`, and `/model/info` aliases) — zero `/api/*` cluster-control endpoints exist on this port.
 
 ### Optional: On-Demand Model Hotswap (`[openai.hotswap]`)
 
@@ -52,7 +54,7 @@ If you already route traffic through **Bifrost** pointed directly at a Flare ran
 2. Change **Base URL** from `http://<spark-0-ip>:7777/v1` (or `:7777`) to `http://<spark-0-ip>:7979/v1`.
 3. Set the provider **API Key** to the inference key configured in `[openai].api_keys` / `CHALDEA_OPENAI_API_KEY` (if `require_auth = false` on a private LAN, any non-empty placeholder string satisfies OpenAI SDKs).
 4. Refresh or re-sync the provider's model list so Bifrost discovers the models currently advertised by `GET /v1/models` (plus any dormant `[openai.hotswap]` aliases).
-5. Send a test chat completion through Bifrost and confirm the request counter increments in Aurora (`/models` → Unified Endpoint bar) or `GET /api/gateway`.
+5. Send a test chat completion through Bifrost and confirm the request counter increments in Aurora (`/models` → **Unified OpenAI Router** bar) or `GET /api/gateway`.
 
 ### Automatic Sync Webhook (`[[gateway_hook]]`)
 
@@ -65,9 +67,11 @@ enabled = true
 kind = "webhook"
 url = "http://192.0.2.20:8080/api/providers/spark/sync" # replace with your gateway's sync endpoint
 method = "POST"
-payload = "chaldea"      # sends event, at, active_models, added, removed, active, openai_url
+payload = "chaldea"      # sends event, at, active_models, added, removed, active (+ openai_url when [openai].public_url is set)
 token_env = "BIFROST_SYNC_TOKEN"
 timeout_seconds = 10
+# [gateway_hook.headers] # optional extra headers (redacted in GET /api/config)
+# X-Gateway-Key = "custom-value"
 ```
 
 Set `payload = "empty"` for endpoints that reject unexpected JSON bodies. You can inspect delivery health and trigger a manual sync from Aurora (`/models` → **Sync Gateways**) or the API:
@@ -102,7 +106,7 @@ Uplink passes five environment variables to the command:
 | `CHALDEA_ACTIVE_MODELS` | Comma-separated active model IDs |
 | `CHALDEA_ADDED_MODELS` | Comma-separated newly serving model IDs |
 | `CHALDEA_REMOVED_MODELS` | Comma-separated stopped model IDs |
-| `CHALDEA_MODELS_JSON` | Full JSON payload (`event`, `at`, `active_models`, `added`, `removed`, `active`, `openai_url`) |
+| `CHALDEA_MODELS_JSON` | Full JSON payload (`event`, `at`, `active_models`, `added`, `removed`, `active`, plus `openai_url` when `[openai]` is enabled with `public_url`) |
 
 If `dsh` already points at Bifrost (and Bifrost points at `:7979/v1`), updating Bifrost's model catalog is often the only sync needed.
 
@@ -115,4 +119,4 @@ If `dsh` already points at Bifrost (and Bifrost points at `:7979/v1`), updating 
 - **`401 invalid_api_key` on `:7979`:** Confirm the client sends the inference key from `[openai].api_keys` / `api_key_env`, not an Uplink `/api/*` admin key.
 - **`503 openai_auth_unconfigured`:** `require_auth = true` is set, but both `api_keys` and `api_key_env` resolved empty.
 - **`404 model_not_found` for a dormant model:** Verify `[openai.hotswap].enabled = true` and the target saved Orbit group is listed in `allowed_groups` (empty `allowed_groups` fails closed).
-- **`503 hotswap_busy` / `hotswap_cooldown` / `hotswap_quiet_hours` / `hotswap_ups_outage`:** Inspect the `Retry-After` header and `GET /api/gateway` (`openai.hotswap`) for the active guard or in-flight swap.
+- **`503 hotswap_busy` / `hotswap_cooldown` / `hotswap_quiet_hours` / `hotswap_ups_outage`:** Inspect the `Retry-After` header and `GET /api/gateway` (`openai.hotswap`) for the active guard or in-flight swap. On slow cold starts, raise `swap_timeout_seconds` (for load time) and/or `connect_timeout_seconds` (if rank-0 accept lags immediately after serving begins).

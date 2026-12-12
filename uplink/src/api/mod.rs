@@ -1036,6 +1036,33 @@ impl From<Refusal> for Response {
     }
 }
 
+impl From<crate::control::FleetDownOutcome> for Response {
+    fn from(outcome: crate::control::FleetDownOutcome) -> Self {
+        match outcome {
+            crate::control::FleetDownOutcome::AlreadyIdle => (
+                StatusCode::OK,
+                Json(json!({
+                    "already_idle": true,
+                    "message": "Fleet is already idle — no Flare groups or controllable services are running.",
+                    "stopping_groups": [],
+                    "stopping_services": [],
+                })),
+            )
+                .into_response(),
+            crate::control::FleetDownOutcome::Started(plan) => (
+                StatusCode::ACCEPTED,
+                Json(json!({
+                    "already_idle": false,
+                    "operation": plan.operation,
+                    "stopping_groups": plan.stopping_groups,
+                    "stopping_services": plan.stopping_services,
+                })),
+            )
+                .into_response(),
+        }
+    }
+}
+
 pub(super) fn accepted(result: Result<Operation, Refusal>) -> Response {
     match result {
         Ok(operation) => {

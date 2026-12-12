@@ -309,10 +309,27 @@ start/stop script.
       Spark fleet shutdown at window start + scheduled UPS/WOL power-on at
       window end) for setups whose UPS/PSU tolerates daily power-cycling.
 - [ ] *(Low priority)* Fleet HyperFlare parity drift summary showing exact
-      missing/skipped diffusion-recipe checkout counts per node (Phase 2b N-6).
-- [ ] *(Low priority)* Allowlisted Ignition job runner with live SSE logs to
-      compile/quantize FLARE cores directly from `/mnt/models` checkpoints +
-      recipes (closing the loop between Phase 1 recipes and Phase 2 cores).
+      per-node missing/skipped diffusion-recipe checkout counts.
+- [ ] **HyperFlare Video Generation (`/v1/videos`, `NVIDIA/hyperflare-inference#1019`):**
+      Support NVENC H.264 + co-emitted FLAC audio MP4 generation once upstream
+      lands: parse video/audio output modalities and resolution/frame/FPS
+      capabilities in `prom.rs`; proxy async `/v1/videos`, `/v1/videos/{id}`,
+      and `/v1/videos/{id}/content` in `openai.rs` with **sticky routing** back
+      to the rank-0 group that created job `{id}` and `[openai.hotswap]`
+      eviction protection while jobs are encoding or unfetched; surface video
+      modality badges and job status in `chaldea top` and Aurora.
+- [ ] **Ignition Core Builder Pipeline (Validate → Estimate → Ignite):**
+      1. *Compatibility validator:* check any HF model ID + commit SHA (or local
+         `/mnt/models` checkpoint) against `hyperflare-recipes` and
+         `hyperflare-diffusion-recipes` across `main` and configured forks to
+         verify whether a matching `gb10`/SM121 recipe exists.
+      2. *VRAM & placement estimator:* estimate unified-memory footprint
+         (weights, quantization, KV/activation/NVENC headroom) and map onto the
+         live Spark ring topology (`[topology]` TP1/TP2/TP3/TP4 advisor) before
+         compiling.
+      3. *Allowlisted Ignition job runner:* `FleetLease`-protected build jobs
+         with live SSE logs, cancellation, and automatic registration into
+         `cores_dir`.
 - [ ] *(Future)* Multi-user Aurora accounts & scoped roles (viewer / operator /
       admin sessions mapped to Uplink's `read` / `control` / `admin` API key
       scopes, replacing the single-admin `/data/auth.json` model).

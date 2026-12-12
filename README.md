@@ -30,11 +30,12 @@ UPS battery events; and keep every node updated safely.
 
 ## Highlights
 
-- **Zero-patch upstream HyperFlare compatibility:** Works out of the box against
-  stock upstream `NVIDIA/hyperflare-inference` via Uplink's native encrypted
-  Orbit wire protocol (v7/v6) using `~/.config/flare/orbit.toml` and
-  `controller.key` (`orbit_backend = "auto"`), while also supporting `--json`
-  CLI output when present. Never edits `orbit.toml` directly (`--persistent` and
+- **Zero-patch upstream HyperFlare compatibility:** By default
+  (`orbit_backend = "auto"`), Uplink tries `flare orbit ... --json` first and
+  automatically falls back to HyperFlare's native encrypted Orbit wire protocol
+  (v7/v6) using `~/.config/flare/orbit.toml` and `controller.key` against stock
+  upstream `NVIDIA/hyperflare-inference` (`orbit_backend = "wire"` skips the
+  CLI attempt). Never edits `orbit.toml` directly (`--persistent` and
   `flare orbit rm` delegate ownership to Flare).
 - **Deep Inference, RDMA & Prometheus Telemetry:** Direct rank-0 `/v1/models`
   and Prometheus `/metrics` scraping (step latency, per-depth MTP acceptance,

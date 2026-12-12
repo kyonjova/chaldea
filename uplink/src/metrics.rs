@@ -933,7 +933,7 @@ impl Store {
     /// the columnar JSON outside the critical section so `/api/metrics` refreshes never stall
     /// 1 Hz ingestion, control-plane busy checks, or OpenAI router lookups (CR-5).
     pub fn history(&self, window: u64, group: Option<&str>) -> Value {
-        let (cluster, at, group_snaps, node_snaps, ups_live, ups_pts) = {
+        let (cluster, at, group_snaps, node_snaps, comfy, services, ups_live, ups_pts) = {
             let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             let since = inner.at.saturating_sub(window.saturating_mul(1000));
             let mut g_snaps = Vec::with_capacity(inner.groups.len());
@@ -979,6 +979,8 @@ impl Store {
                 inner.at,
                 g_snaps,
                 n_snaps,
+                inner.comfy.clone(),
+                inner.services.clone(),
                 inner.ups_live.clone(),
                 ups_pts,
             )
@@ -1001,6 +1003,12 @@ impl Store {
             "groups": groups,
             "nodes": nodes,
         });
+        if let Some(c) = comfy {
+            obj["comfy"] = json!(c);
+        }
+        if !services.is_empty() {
+            obj["services"] = json!(services);
+        }
         if ups_live.is_some() || !ups_pts.is_empty() {
             obj["ups"] = json!({
                 "live": ups_live,

@@ -768,14 +768,12 @@ class ClusterStore {
 		this.pushToast('warn', 'Cancellation requested');
 	}
 
-	async copyText(text: string, label: string): Promise<boolean> {
+	async copyText(text: string, label: string): Promise<void> {
 		try {
 			await navigator.clipboard.writeText(text);
 			this.pushToast('ok', label);
-			return true;
 		} catch {
 			this.pushToast('err', 'Clipboard copy failed');
-			return false;
 		}
 	}
 

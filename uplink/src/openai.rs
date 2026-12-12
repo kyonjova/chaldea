@@ -164,6 +164,26 @@ impl OpenAiRouterState {
         }
     }
 
+    /// Snapshot `(in_flight_requests, swap_in_flight)` across both pre-header per-group counters,
+    /// active streaming responses, and any in-flight hotswap. Used by `fleet_down` to refuse
+    /// unloading while proxied requests or queued hotswap waiters are active.
+    pub fn in_flight_activity(&self) -> (u64, bool) {
+        let streams = self.active_streams.load(Ordering::Relaxed);
+        let per_group: u64 = self
+            .inflight_by_group
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .values()
+            .map(|c| c.load(Ordering::Relaxed))
+            .sum();
+        let swap_active = self
+            .in_flight_swap
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_some();
+        (per_group.max(streams), swap_active)
+    }
+
     fn touch_activity(&self) {
         self.last_activity_ms.store(now_millis(), Ordering::Relaxed);
     }
@@ -2682,16 +2702,9 @@ async fn run_hotswap_task_with_grace(
                     },
                     "busy",
                 ),
-                Refusal::FleetActive(workloads) => (
-                    SwapOutcome::Busy {
-                        message: format!(
-                            "Cannot hotswap to '{target_group}' while workloads are active: {}",
-                            workloads.join("; ")
-                        ),
-                        retry_after: 15,
-                    },
-                    "busy",
-                ),
+                Refusal::FleetActive(_) => {
+                    unreachable!("fleet_down is not called from the OpenAI router")
+                }
                 Refusal::AlreadyRunning(_) => unreachable!("handled above"),
                 Refusal::Unknown(msg)
                 | Refusal::State(msg)

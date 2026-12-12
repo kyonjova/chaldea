@@ -4273,7 +4273,7 @@ async fn fleet_flare_update_routes_enforce_scopes_atomic_rollback_and_parity() {
     let (st, _) = post_json(&router, "/api/flare-update/verify", &read_secret, "{}").await;
     assert_eq!(st, StatusCode::FORBIDDEN);
 
-    // 2. Config validation rejects helper_cmd injection (deny_unknown_fields) and file:// URLs.
+    // 2. Config validation rejects helper_cmd injection (strict unknown-field rejection) and file:// URLs.
     let (st, _) = post_json(
         &router,
         "/api/flare-update/config",
@@ -7141,7 +7141,67 @@ async fn fleet_down_enforces_scope_reports_active_workloads_and_unloads_idle_fle
         "{busy_body}"
     );
 
-    // 5. Clear active requests -> `POST /api/fleet/down` returns 202 and stops `glm53f`.
+    // 5. Register one controllable `command` service (mock `/health` = 200, stop touches marker)
+    //    and one `monitor` service (mock `/health` = 200): `POST /api/fleet/down` stops ONLY the
+    //    controllable service + idle `glm53f`, ignoring the monitor service, and `GET /api/metrics`
+    //    includes `services` so Aurora never clobbers the Down Fleet bar (#3, #4, #5).
+    let svc_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let svc_addr = svc_listener.local_addr().unwrap();
+    let svc_router = axum::Router::new().route(
+        "/health",
+        axum::routing::get(|| async { (StatusCode::OK, "ok") }),
+    );
+    let svc_srv = tokio::spawn(async move {
+        let _ = axum::serve(svc_listener, svc_router).await;
+    });
+    let stop_marker = dir.join("svc-stopped");
+    let mut cfg_svc = app.config.clone();
+    cfg_svc.services = vec![
+        ServiceConfig {
+            id: "embed-svc".into(),
+            name: Some("Embedder".into()),
+            kind: crate::config::ServiceKind::Http,
+            driver: crate::config::ServiceDriver::Command,
+            node: Some("localhost".into()),
+            url: format!("http://{svc_addr}"),
+            health_path: Some("/health".into()),
+            start: vec!["true".into()],
+            stop: vec!["touch".into(), stop_marker.display().to_string()],
+            ..ServiceConfig::default()
+        },
+        ServiceConfig {
+            id: "obs-mon".into(),
+            name: Some("Observer".into()),
+            kind: crate::config::ServiceKind::Http,
+            driver: crate::config::ServiceDriver::Monitor,
+            node: Some("localhost".into()),
+            url: format!("http://{svc_addr}"),
+            health_path: Some("/health".into()),
+            ..ServiceConfig::default()
+        },
+    ];
+    let flare2 = Flare::cli(
+        cfg_svc.flare.clone(),
+        Some("sparks".into()),
+        vec![
+            ("FAKE_FLARE_STATE".into(), state.display().to_string()),
+            ("FAKE_FLARE_LOAD".into(), "0.1".into()),
+            ("FAKE_FLARE_PERIOD".into(), "0.05".into()),
+        ],
+    );
+    let keys2 = Keys::open(&dir).unwrap();
+    let app2 = Arc::new(App::new(
+        cfg_svc,
+        flare2,
+        store.clone(),
+        keys2,
+        None,
+        dir.join("uplink-state-2"),
+    ));
+    let router2 = super::router(app2.clone());
+
+    // Clear active requests on `glm53f` -> `POST /api/fleet/down` returns 202 and stops both
+    // `embed-svc` and `glm53f` while leaving `obs-mon` untouched.
     store.ingest(&crate::flare::Sample {
         cluster: "sparks".into(),
         at: 1_900_000_005_000,
@@ -7169,12 +7229,106 @@ async fn fleet_down_enforces_scope_reports_active_workloads_and_unloads_idle_fle
             }],
         }],
     });
-    let (st, down_body) = post_json(&router, "/api/fleet/down", &ctrl_key, "{}").await;
+    let (st, down_body) = post_json(&router2, "/api/fleet/down", &ctrl_key, "{}").await;
     assert_eq!(st, StatusCode::ACCEPTED, "{down_body}");
     assert_eq!(down_body["already_idle"], false);
     assert_eq!(down_body["stopping_groups"], json!(["glm53f"]));
-    let done = finished(&router, &ctrl_key).await;
+    assert_eq!(down_body["stopping_services"], json!(["embed-svc"]));
+    let done = finished(&router2, &ctrl_key).await;
     assert_eq!(done["state"], "succeeded", "{done}");
+    assert!(
+        stop_marker.exists(),
+        "controllable service stop command must have executed"
+    );
+
+    // `GET /api/metrics` includes `services` so Aurora history refresh never clobbers service state.
+    let (st, metrics_body) = get_json(&router2, "/api/metrics?window=60", Some(&read_key)).await;
+    assert_eq!(st, StatusCode::OK, "{metrics_body}");
+    assert!(
+        metrics_body["services"]
+            .as_array()
+            .is_some_and(|arr| arr.iter().any(|s| s["id"] == "embed-svc")),
+        "{metrics_body}"
+    );
+
+    // 5b. A controllable service whose `stop` command exits non-zero marks the operation `failed` (#5).
+    let mut cfg_fail = app.config.clone();
+    cfg_fail.services = vec![ServiceConfig {
+        id: "broken-svc".into(),
+        name: Some("Broken".into()),
+        kind: crate::config::ServiceKind::Http,
+        driver: crate::config::ServiceDriver::Command,
+        node: Some("localhost".into()),
+        url: format!("http://{svc_addr}"),
+        health_path: Some("/health".into()),
+        start: vec!["true".into()],
+        stop: vec!["false".into()],
+        ..ServiceConfig::default()
+    }];
+    let flare_fail = Flare::cli(
+        cfg_fail.flare.clone(),
+        Some("sparks".into()),
+        vec![("FAKE_FLARE_STATE".into(), state.display().to_string())],
+    );
+    let keys_fail = Keys::open(&dir).unwrap();
+    let app_fail = Arc::new(App::new(
+        cfg_fail,
+        flare_fail,
+        Arc::new(Store::new()),
+        keys_fail,
+        None,
+        dir.join("uplink-state-fail"),
+    ));
+    let router_fail = super::router(app_fail);
+    let (st, fail_body) = post_json(&router_fail, "/api/fleet/down", &ctrl_key, "{}").await;
+    assert_eq!(st, StatusCode::ACCEPTED, "{fail_body}");
+    assert_eq!(fail_body["stopping_services"], json!(["broken-svc"]));
+    let failed_done = finished(&router_fail, &ctrl_key).await;
+    assert_eq!(failed_done["state"], "failed", "{failed_done}");
+    svc_srv.abort();
+
+    // 6. Unreachable node in `flare orbit ls` must refuse with 409 rather than claim `already_idle` (#1).
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let bad_flare = dir.join("fake-flare-unreach.sh");
+        let unreach_ls = json!({
+            "cluster": "sparks",
+            "saved": [],
+            "nodes": [
+                {"name": "spark-0", "reachable": true, "groups": []},
+                {"name": "spark-3", "reachable": false, "groups": []}
+            ]
+        })
+        .to_string();
+        std::fs::write(
+            &bad_flare,
+            format!("#!/usr/bin/env bash\ncat <<'JSON'\n{unreach_ls}\nJSON\n"),
+        )
+        .unwrap();
+        let mut perms = std::fs::metadata(&bad_flare).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&bad_flare, perms).unwrap();
+        let mut cfg_unreach = app.config.clone();
+        cfg_unreach.flare = bad_flare;
+        let flare_u = Flare::cli(cfg_unreach.flare.clone(), Some("sparks".into()), Vec::new());
+        let keys_u = Keys::open(&dir).unwrap();
+        let app_u = Arc::new(App::new(
+            cfg_unreach,
+            flare_u,
+            Arc::new(Store::new()),
+            keys_u,
+            None,
+            dir.join("uplink-state-u"),
+        ));
+        let router_u = super::router(app_u);
+        let (st, u_body) = post_json(&router_u, "/api/fleet/down", &ctrl_key, "{}").await;
+        assert_eq!(st, StatusCode::CONFLICT, "{u_body}");
+        assert!(
+            u_body["error"].as_str().unwrap_or("").contains("spark-3"),
+            "{u_body}"
+        );
+    }
 
     let _ = std::fs::remove_dir_all(&dir);
 }

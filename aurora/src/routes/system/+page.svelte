@@ -318,8 +318,9 @@
 		return maintJob.order.find((n) => maintJob!.nodes[n]?.role === 'controller') ?? null;
 	});
 
-	// Down Fleet state (one-click unload of idle Flare groups & controllable services)
+	// Down Fleet state (two-click armed unload of idle Flare groups & controllable services)
 	let fleetDownBusy = $state(false);
+	let fleetDownConfirm = $state(false);
 	let fleetDownActiveNotice = $state<string[]>([]);
 
 	let runningFlareNames = $derived.by(() => {
@@ -335,7 +336,7 @@
 		for (const svc of cluster.sample?.services ?? []) {
 			if (svc.driver === 'monitor') continue;
 			if (svc.id === 'comfy' && comfyRunning) continue;
-			if (svc.state !== 'stopped' && svc.state !== 'unknown') out.push(svc.id);
+			if (svc.state !== 'stopped') out.push(svc.id);
 		}
 		return out;
 	});
@@ -344,6 +345,7 @@
 	);
 
 	async function downFleet() {
+		fleetDownConfirm = false;
 		fleetDownBusy = true;
 		fleetDownActiveNotice = [];
 		try {
@@ -1310,17 +1312,43 @@
 						{/if}
 					</span>
 				</div>
-				<button
-					type="button"
-					class="inline-flex min-h-9 shrink-0 items-center gap-1.5 rounded-xl border px-3.5 text-xs font-semibold transition hover:bg-white/5 disabled:opacity-45"
-					style="border-color: var(--c-amber); color: var(--c-amber)"
-					disabled={fleetDownBusy || !fleetHasWorkloads}
-					title="Gracefully unload all idle Flare models and controllable services (refuses if any workload is actively serving)"
-					onclick={downFleet}
-				>
-					<Square class="h-3.5 w-3.5" />
-					{fleetDownBusy ? 'Checking…' : 'Down Fleet'}
-				</button>
+				{#if fleetDownConfirm && fleetHasWorkloads}
+					<div class="flex shrink-0 flex-wrap items-center gap-2">
+						<button
+							type="button"
+							class="inline-flex min-h-9 items-center gap-1.5 rounded-xl px-3.5 text-xs font-semibold transition hover:brightness-110 disabled:opacity-45"
+							style="background: var(--c-amber); color: var(--c-bg)"
+							disabled={fleetDownBusy}
+							onclick={downFleet}
+						>
+							<Square class="h-3.5 w-3.5" />
+							{fleetDownBusy
+								? 'Unloading…'
+								: `Confirm Down (${[...runningFlareNames, ...runningControllableServices].join(', ')})`}
+						</button>
+						<button
+							type="button"
+							class="min-h-9 rounded-xl border px-3 text-xs font-medium"
+							style="border-color: var(--c-border); color: var(--c-muted)"
+							disabled={fleetDownBusy}
+							onclick={() => (fleetDownConfirm = false)}
+						>
+							Cancel
+						</button>
+					</div>
+				{:else}
+					<button
+						type="button"
+						class="inline-flex min-h-9 shrink-0 items-center gap-1.5 rounded-xl border px-3.5 text-xs font-semibold transition hover:bg-white/5 disabled:opacity-45"
+						style="border-color: var(--c-amber); color: var(--c-amber)"
+						disabled={fleetDownBusy || !fleetHasWorkloads}
+						title="Gracefully unload all idle Flare models and controllable services (refuses if any workload is actively serving)"
+						onclick={() => (fleetDownConfirm = true)}
+					>
+						<Square class="h-3.5 w-3.5" />
+						{fleetDownBusy ? 'Checking…' : 'Down Fleet'}
+					</button>
+				{/if}
 			</div>
 			{#if fleetDownActiveNotice.length > 0}
 				<div

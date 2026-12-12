@@ -170,9 +170,9 @@ impl Default for FlareUpdateConfig {
 /// Public HTTP-safe view of `FlareUpdateConfig` (never exposes or accepts `helper_cmd`).
 ///
 /// Persisted to `state_dir/flare-update.json`. Intentionally omits `#[serde(deny_unknown_fields)]`
-/// so builds from this release onward tolerate extra keys added by later versions on downgrade.
-/// Strict request parsing for `POST /api/flare-update/config` uses [`Self::from_strict_json`]
-/// via `serde_ignored` without duplicating the struct definition.
+/// so settings written by a later version remain readable after a downgrade. Strict request
+/// parsing for `POST /api/flare-update/config` uses [`Self::from_strict_json`] via
+/// `serde_ignored` without duplicating the struct definition.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FlareUpdateSettings {
     pub enabled: bool,
@@ -201,13 +201,14 @@ impl FlareUpdateSettings {
     /// Parse an HTTP `POST /api/flare-update/config` JSON payload while rejecting unknown fields
     /// (keeping on-disk `flare-update.json` deserialization downgrade-tolerant).
     pub fn from_strict_json(bytes: &[u8]) -> Result<Self, String> {
+        let invalid = |e: serde_json::Error| format!("invalid JSON: {e}");
         let mut de = serde_json::Deserializer::from_slice(bytes);
         let mut unknown = Vec::new();
         let parsed: Self = serde_ignored::deserialize(&mut de, |path| {
             unknown.push(path.to_string());
         })
-        .map_err(|e| format!("invalid JSON: {e}"))?;
-        de.end().map_err(|e| format!("invalid JSON: {e}"))?;
+        .map_err(invalid)?;
+        de.end().map_err(invalid)?;
         if !unknown.is_empty() {
             return Err(format!("unknown field(s): {}", unknown.join(", ")));
         }
