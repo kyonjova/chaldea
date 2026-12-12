@@ -128,6 +128,27 @@ sync_git_repo() {
   fi
 }
 
+refresh_uv_recipes_env() {
+  local label="$1" dir="$2" core_abs="$3"
+  echo "[flare-update] === Refreshing $label uv env + heliopause & ignition ==="
+  (
+    cd "$dir"
+    if [ -f "uv.lock" ]; then
+      BUILD_NVEP=0 FLASHINFER_BUILD_NO_PIP=1 uv sync --locked --extra test
+    else
+      echo "[flare-update] note: $label repo has no committed uv.lock; syncing unlocked and cleaning generated lockfile"
+      BUILD_NVEP=0 FLASHINFER_BUILD_NO_PIP=1 uv sync --extra test
+      if ! git ls-files --error-unmatch uv.lock >/dev/null 2>&1; then
+        rm -f uv.lock
+      fi
+    fi
+    if [ -d "$core_abs/heliopause" ]; then
+      uv pip install --python .venv/bin/python --no-deps "$core_abs/heliopause"
+    fi
+    uv pip install --python .venv/bin/python --no-deps -e "$core_abs"
+  )
+}
+
 phase="${1:-}"
 shift || true
 
@@ -142,6 +163,11 @@ RECIPES_DIR="~/data/projects/hyperflare-recipes"
 RECIPES_URL="https://github.com/local-inference-lab/hyperflare-recipes.git"
 RECIPES_BRANCH="main"
 RECIPES_SHA=""
+UPDATE_DIFFUSION_RECIPES="0"
+DIFFUSION_RECIPES_DIR="~/data/projects/hyperflare-diffusion-recipes"
+DIFFUSION_RECIPES_URL="https://github.com/local-inference-lab/hyperflare-diffusion-recipes.git"
+DIFFUSION_RECIPES_BRANCH="main"
+DIFFUSION_RECIPES_SHA=""
 CLEAN_DIRTY="0"
 
 require_arg() {
@@ -164,6 +190,11 @@ while [ "$#" -gt 0 ]; do
     --recipes-url) require_arg "$@"; RECIPES_URL="$2"; shift 2 ;;
     --recipes-branch) require_arg "$@"; RECIPES_BRANCH="$2"; shift 2 ;;
     --recipes-sha) require_arg "$@"; RECIPES_SHA="$2"; shift 2 ;;
+    --update-diffusion-recipes) require_arg "$@"; UPDATE_DIFFUSION_RECIPES="$2"; shift 2 ;;
+    --diffusion-recipes-dir) require_arg "$@"; DIFFUSION_RECIPES_DIR="$2"; shift 2 ;;
+    --diffusion-recipes-url) require_arg "$@"; DIFFUSION_RECIPES_URL="$2"; shift 2 ;;
+    --diffusion-recipes-branch) require_arg "$@"; DIFFUSION_RECIPES_BRANCH="$2"; shift 2 ;;
+    --diffusion-recipes-sha) require_arg "$@"; DIFFUSION_RECIPES_SHA="$2"; shift 2 ;;
     --clean-dirty) require_arg "$@"; CLEAN_DIRTY="$2"; shift 2 ;;
     *)
       echo "[flare-update] unknown flag: $1" >&2
@@ -195,6 +226,18 @@ case "$phase" in
       BUILT_RECIPES_SHA="skipped"
     fi
 
+    if [ "$UPDATE_DIFFUSION_RECIPES" = "1" ]; then
+      validate_safe_dir "diffusion_recipes_dir" "$DIFFUSION_RECIPES_DIR"
+      validate_url "diffusion_recipes_url" "$DIFFUSION_RECIPES_URL"
+      validate_branch "diffusion_recipes_branch" "$DIFFUSION_RECIPES_BRANCH"
+      validate_sha "diffusion_recipes_sha" "$DIFFUSION_RECIPES_SHA"
+      DIFFUSION_RECIPES_ABS="$(expand_home "$DIFFUSION_RECIPES_DIR")"
+      sync_git_repo "diffusion_recipes" "$DIFFUSION_RECIPES_ABS" "$DIFFUSION_RECIPES_URL" "$DIFFUSION_RECIPES_BRANCH" "$DIFFUSION_RECIPES_SHA" "$CLEAN_DIRTY"
+      BUILT_DIFFUSION_RECIPES_SHA="$(git -C "$DIFFUSION_RECIPES_ABS" rev-parse --short HEAD)"
+    else
+      BUILT_DIFFUSION_RECIPES_SHA="skipped"
+    fi
+
     echo "[flare-update] === Building flare (helios + flare-cli) ==="
     cargo build --locked --release --manifest-path "$CORE_ABS/flare-cli/Cargo.toml"
 
@@ -209,28 +252,17 @@ case "$phase" in
     fi
 
     if [ "$UPDATE_RECIPES" = "1" ]; then
-      echo "[flare-update] === Refreshing hyperflare-recipes uv env + heliopause & ignition ==="
-      (
-        cd "$RECIPES_ABS"
-        if [ -f "uv.lock" ]; then
-          BUILD_NVEP=0 FLASHINFER_BUILD_NO_PIP=1 uv sync --locked --extra test
-        else
-          echo "[flare-update] note: recipes repo has no committed uv.lock; syncing unlocked and cleaning generated lockfile"
-          BUILD_NVEP=0 FLASHINFER_BUILD_NO_PIP=1 uv sync --extra test
-          if ! git ls-files --error-unmatch uv.lock >/dev/null 2>&1; then
-            rm -f uv.lock
-          fi
-        fi
-        if [ -d "$CORE_ABS/heliopause" ]; then
-          uv pip install --python .venv/bin/python --no-deps "$CORE_ABS/heliopause"
-        fi
-        uv pip install --python .venv/bin/python --no-deps -e "$CORE_ABS"
-      )
+      refresh_uv_recipes_env "hyperflare-recipes" "$RECIPES_ABS" "$CORE_ABS"
+    fi
+
+    if [ "$UPDATE_DIFFUSION_RECIPES" = "1" ]; then
+      refresh_uv_recipes_env "hyperflare-diffusion-recipes" "$DIFFUSION_RECIPES_ABS" "$CORE_ABS"
     fi
 
     echo "CHALDEA_FLARE_BUILD_CORE_SHA=$BUILT_CORE_SHA"
     echo "CHALDEA_FLARE_BUILD_RECIPES_SHA=$BUILT_RECIPES_SHA"
-    echo "[flare-update] build stage complete (core=$BUILT_CORE_SHA recipes=$BUILT_RECIPES_SHA)"
+    echo "CHALDEA_FLARE_BUILD_DIFFUSION_RECIPES_SHA=$BUILT_DIFFUSION_RECIPES_SHA"
+    echo "[flare-update] build stage complete (core=$BUILT_CORE_SHA recipes=$BUILT_RECIPES_SHA diffusion_recipes=$BUILT_DIFFUSION_RECIPES_SHA)"
     ;;
 
   install)
@@ -272,6 +304,18 @@ case "$phase" in
         ln -sfn "$SELENE_BIN" "$HOME/.local/bin/selene"
       else
         echo "[flare-update] warning: selene binary not found at $SELENE_BIN; skipping symlink"
+      fi
+    fi
+
+    if [ "$UPDATE_DIFFUSION_RECIPES" = "1" ]; then
+      validate_safe_dir "diffusion_recipes_dir" "$DIFFUSION_RECIPES_DIR"
+      DIFFUSION_RECIPES_ABS="$(expand_home "$DIFFUSION_RECIPES_DIR")"
+      IGNITION_DIFF_BIN="$DIFFUSION_RECIPES_ABS/.venv/bin/ignition-diffusion"
+      if [ -x "$IGNITION_DIFF_BIN" ]; then
+        echo "[flare-update] === Installing ~/.local/bin/ignition-diffusion ==="
+        ln -sfn "$IGNITION_DIFF_BIN" "$HOME/.local/bin/ignition-diffusion"
+      else
+        echo "[flare-update] warning: ignition-diffusion not found at $IGNITION_DIFF_BIN; skipping symlink"
       fi
     fi
 
@@ -330,6 +374,17 @@ EOF
       fi
     fi
 
+    diffusion_recipes_sha="skipped"
+    if [ "$UPDATE_DIFFUSION_RECIPES" = "1" ]; then
+      validate_safe_dir "diffusion_recipes_dir" "$DIFFUSION_RECIPES_DIR"
+      DIFFUSION_RECIPES_ABS="$(expand_home "$DIFFUSION_RECIPES_DIR")"
+      if git -C "$DIFFUSION_RECIPES_ABS" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+        diffusion_recipes_sha="$(git -C "$DIFFUSION_RECIPES_ABS" rev-parse --short HEAD 2>/dev/null || echo "-")"
+      else
+        diffusion_recipes_sha="missing"
+      fi
+    fi
+
     flare_ver="-"
     if [ -x "$HOME/.local/bin/flare" ]; then
       flare_ver="$("$HOME/.local/bin/flare" --version 2>/dev/null | head -n 1 | tr '\r\n' ' ' | sed 's/ *$//' || echo "-")"
@@ -362,6 +417,7 @@ EOF
     echo "CHALDEA_VERIFY_BUILT_CORE_SHA=$built_core_sha"
     echo "CHALDEA_VERIFY_CORE_BRANCH=$core_branch"
     echo "CHALDEA_VERIFY_RECIPES_SHA=$recipes_sha"
+    echo "CHALDEA_VERIFY_DIFFUSION_RECIPES_SHA=$diffusion_recipes_sha"
     echo "CHALDEA_VERIFY_FLARE_VERSION=$flare_ver"
     echo "CHALDEA_VERIFY_SELENE=$selene_state"
     echo "CHALDEA_VERIFY_AGENT_STATE=$agent_state"

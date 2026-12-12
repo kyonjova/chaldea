@@ -44,7 +44,21 @@ pub const DEFAULT_RECIPES_DIR: &str = "~/data/projects/hyperflare-recipes";
 pub const DEFAULT_RECIPES_REPO_URL: &str =
     "https://github.com/local-inference-lab/hyperflare-recipes.git";
 pub const DEFAULT_RECIPES_BRANCH: &str = "main";
+pub const DEFAULT_DIFFUSION_RECIPES_DIR: &str = "~/data/projects/hyperflare-diffusion-recipes";
+pub const DEFAULT_DIFFUSION_RECIPES_REPO_URL: &str =
+    "https://github.com/local-inference-lab/hyperflare-diffusion-recipes.git";
+pub const DEFAULT_DIFFUSION_RECIPES_BRANCH: &str = "main";
 pub const DEFAULT_BUILD_TIMEOUT_SECS: u64 = 1800;
+
+fn default_diffusion_recipes_dir() -> String {
+    DEFAULT_DIFFUSION_RECIPES_DIR.to_owned()
+}
+fn default_diffusion_recipes_repo_url() -> String {
+    DEFAULT_DIFFUSION_RECIPES_REPO_URL.to_owned()
+}
+fn default_diffusion_recipes_branch() -> String {
+    DEFAULT_DIFFUSION_RECIPES_BRANCH.to_owned()
+}
 
 fn now_millis() -> u64 {
     SystemTime::now()
@@ -112,6 +126,15 @@ pub struct FlareUpdateConfig {
     pub recipes_repo_url: String,
     /// Default git branch for `hyperflare-recipes`.
     pub recipes_branch: String,
+    /// Also update `hyperflare-diffusion-recipes` + `uv sync` + local `heliopause`/`ignition` overlay
+    /// and symlink `~/.local/bin/ignition-diffusion`. Opt-in (`false` by default).
+    pub update_diffusion_recipes: bool,
+    /// Checkout directory for `hyperflare-diffusion-recipes` (absolute or `~/`).
+    pub diffusion_recipes_dir: String,
+    /// Git remote URL (`https://...` or `git@...`) for `hyperflare-diffusion-recipes` or fork.
+    pub diffusion_recipes_repo_url: String,
+    /// Default git branch for `hyperflare-diffusion-recipes`.
+    pub diffusion_recipes_branch: String,
     /// Per-node build stage timeout in seconds (`60..=7200`, default `1800`).
     pub build_timeout_seconds: u64,
     /// Internal test hook to skip network `git ls-remote` in offline unit tests.
@@ -134,6 +157,10 @@ impl Default for FlareUpdateConfig {
             recipes_dir: DEFAULT_RECIPES_DIR.to_owned(),
             recipes_repo_url: DEFAULT_RECIPES_REPO_URL.to_owned(),
             recipes_branch: DEFAULT_RECIPES_BRANCH.to_owned(),
+            update_diffusion_recipes: false,
+            diffusion_recipes_dir: DEFAULT_DIFFUSION_RECIPES_DIR.to_owned(),
+            diffusion_recipes_repo_url: DEFAULT_DIFFUSION_RECIPES_REPO_URL.to_owned(),
+            diffusion_recipes_branch: DEFAULT_DIFFUSION_RECIPES_BRANCH.to_owned(),
             build_timeout_seconds: DEFAULT_BUILD_TIMEOUT_SECS,
             skip_ls_remote: false,
         }
@@ -155,6 +182,14 @@ pub struct FlareUpdateSettings {
     pub recipes_dir: String,
     pub recipes_repo_url: String,
     pub recipes_branch: String,
+    #[serde(default)]
+    pub update_diffusion_recipes: bool,
+    #[serde(default = "default_diffusion_recipes_dir")]
+    pub diffusion_recipes_dir: String,
+    #[serde(default = "default_diffusion_recipes_repo_url")]
+    pub diffusion_recipes_repo_url: String,
+    #[serde(default = "default_diffusion_recipes_branch")]
+    pub diffusion_recipes_branch: String,
     pub build_timeout_seconds: u64,
 }
 
@@ -178,6 +213,10 @@ impl From<&FlareUpdateConfig> for FlareUpdateSettings {
             recipes_dir: c.recipes_dir.clone(),
             recipes_repo_url: c.recipes_repo_url.clone(),
             recipes_branch: c.recipes_branch.clone(),
+            update_diffusion_recipes: c.update_diffusion_recipes,
+            diffusion_recipes_dir: c.diffusion_recipes_dir.clone(),
+            diffusion_recipes_repo_url: c.diffusion_recipes_repo_url.clone(),
+            diffusion_recipes_branch: c.diffusion_recipes_branch.clone(),
             build_timeout_seconds: c.build_timeout_seconds,
         }
     }
@@ -293,6 +332,12 @@ pub fn validate_settings(s: &FlareUpdateSettings) -> Result<FlareUpdateSettings,
     let recipes_dir = validate_safe_dir("recipes_dir", &s.recipes_dir)?;
     let recipes_repo_url = validate_repo_url("recipes_repo_url", &s.recipes_repo_url)?;
     let recipes_branch = validate_branch_name("recipes_branch", &s.recipes_branch)?;
+    let diffusion_recipes_dir =
+        validate_safe_dir("diffusion_recipes_dir", &s.diffusion_recipes_dir)?;
+    let diffusion_recipes_repo_url =
+        validate_repo_url("diffusion_recipes_repo_url", &s.diffusion_recipes_repo_url)?;
+    let diffusion_recipes_branch =
+        validate_branch_name("diffusion_recipes_branch", &s.diffusion_recipes_branch)?;
     if !(60..=7200).contains(&s.build_timeout_seconds) {
         return Err("build_timeout_seconds must be between 60 and 7200".into());
     }
@@ -308,6 +353,10 @@ pub fn validate_settings(s: &FlareUpdateSettings) -> Result<FlareUpdateSettings,
         recipes_dir,
         recipes_repo_url,
         recipes_branch,
+        update_diffusion_recipes: s.update_diffusion_recipes,
+        diffusion_recipes_dir,
+        diffusion_recipes_repo_url,
+        diffusion_recipes_branch,
         build_timeout_seconds: s.build_timeout_seconds,
     })
 }
@@ -382,6 +431,8 @@ pub struct FlareNodeParity {
     pub built_core_sha: Option<String>,
     pub core_branch: Option<String>,
     pub recipes_sha: Option<String>,
+    #[serde(default)]
+    pub diffusion_recipes_sha: Option<String>,
     pub flare_version: Option<String>,
     pub selene_status: Option<String>,
     pub agent_state: Option<String>,
@@ -415,6 +466,16 @@ pub struct FlareUpdateTarget {
     pub recipes_repo_url: String,
     pub recipes_branch: String,
     pub pinned_recipes_sha: Option<String>,
+    #[serde(default)]
+    pub update_diffusion_recipes: bool,
+    #[serde(default = "default_diffusion_recipes_dir")]
+    pub diffusion_recipes_dir: String,
+    #[serde(default = "default_diffusion_recipes_repo_url")]
+    pub diffusion_recipes_repo_url: String,
+    #[serde(default = "default_diffusion_recipes_branch")]
+    pub diffusion_recipes_branch: String,
+    #[serde(default)]
+    pub pinned_diffusion_recipes_sha: Option<String>,
     pub clean_dirty: bool,
 }
 
@@ -455,6 +516,18 @@ pub struct RemoteRevisionStatus {
     pub remote_recipes_sha: Option<String>,
     pub recipes_update_available: Option<bool>,
     pub recipes_remote_error: Option<String>,
+    #[serde(default)]
+    pub diffusion_recipes_checked: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diffusion_recipes_repo_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diffusion_recipes_branch: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_diffusion_recipes_sha: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diffusion_recipes_update_available: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diffusion_recipes_remote_error: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -529,6 +602,14 @@ pub struct StartFlareUpdateRequest {
     #[serde(default)]
     pub recipes_dir: Option<String>,
     #[serde(default)]
+    pub update_diffusion_recipes: Option<bool>,
+    #[serde(default)]
+    pub diffusion_recipes_repo_url: Option<String>,
+    #[serde(default)]
+    pub diffusion_recipes_branch: Option<String>,
+    #[serde(default)]
+    pub diffusion_recipes_dir: Option<String>,
+    #[serde(default)]
     pub build_selene: Option<bool>,
     #[serde(default)]
     pub install_agent: Option<bool>,
@@ -555,6 +636,10 @@ pub struct VerifyFlareRequest {
     pub recipes_repo_url: Option<String>,
     #[serde(default)]
     pub recipes_branch: Option<String>,
+    #[serde(default)]
+    pub diffusion_recipes_repo_url: Option<String>,
+    #[serde(default)]
+    pub diffusion_recipes_branch: Option<String>,
 }
 
 impl VerifyFlareRequest {
@@ -564,6 +649,8 @@ impl VerifyFlareRequest {
             || self.core_branch.is_some()
             || self.recipes_repo_url.is_some()
             || self.recipes_branch.is_some()
+            || self.diffusion_recipes_repo_url.is_some()
+            || self.diffusion_recipes_branch.is_some()
     }
 }
 
@@ -576,6 +663,8 @@ impl Default for VerifyFlareRequest {
             core_branch: None,
             recipes_repo_url: None,
             recipes_branch: None,
+            diffusion_recipes_repo_url: None,
+            diffusion_recipes_branch: None,
         }
     }
 }
@@ -875,6 +964,7 @@ pub fn parse_verify_output(lines: &[String]) -> FlareNodeParity {
             "CHALDEA_VERIFY_BUILT_CORE_SHA" => p.built_core_sha = opt,
             "CHALDEA_VERIFY_CORE_BRANCH" => p.core_branch = opt,
             "CHALDEA_VERIFY_RECIPES_SHA" => p.recipes_sha = opt,
+            "CHALDEA_VERIFY_DIFFUSION_RECIPES_SHA" => p.diffusion_recipes_sha = opt,
             "CHALDEA_VERIFY_FLARE_VERSION" => p.flare_version = opt,
             "CHALDEA_VERIFY_SELENE" => p.selene_status = opt,
             "CHALDEA_VERIFY_AGENT_STATE" => p.agent_state = opt,
@@ -888,6 +978,7 @@ pub fn parse_verify_output(lines: &[String]) -> FlareNodeParity {
 pub fn compute_fleet_parity(
     nodes: &[(String, MaintRole, FlareNodeParity)],
     update_recipes: bool,
+    update_diffusion_recipes: bool,
     recipes_nodes: RecipesNodeScope,
     build_selene: bool,
     install_agent: bool,
@@ -984,6 +1075,37 @@ pub fn compute_fleet_parity(
         }
     }
 
+    // 3b. Diffusion recipes SHA parity (when enabled)
+    if update_diffusion_recipes {
+        let mut diff_shas: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        for (name, role, p) in nodes {
+            if recipes_nodes == RecipesNodeScope::Controller && *role != MaintRole::Controller {
+                continue;
+            }
+            match p.diffusion_recipes_sha.as_deref() {
+                Some(sha) if !sha.is_empty() && sha != "missing" && sha != "skipped" => {
+                    diff_shas
+                        .entry(sha.to_owned())
+                        .or_default()
+                        .push(name.clone());
+                }
+                _ => mismatches.push(format!(
+                    "{name}: missing hyperflare-diffusion-recipes git SHA"
+                )),
+            }
+        }
+        if diff_shas.len() > 1 {
+            let detail = diff_shas
+                .iter()
+                .map(|(sha, ns)| format!("{sha} ({})", ns.join(",")))
+                .collect::<Vec<_>>()
+                .join(" vs ");
+            mismatches.push(format!(
+                "diffusion recipes SHA mismatch across fleet: {detail}"
+            ));
+        }
+    }
+
     // 4. Selene binary presence (when enabled)
     if build_selene {
         for (name, _, p) in nodes {
@@ -1033,6 +1155,8 @@ pub fn shas_match(a: &str, b: &str) -> bool {
     a[..min_len].eq_ignore_ascii_case(&b[..min_len])
 }
 
+pub type RemoteRepoProbe<'a> = (&'a str, &'a str, RecipesNodeScope, Result<String, String>);
+
 /// Compare per-node installed/checked-out SHAs against remote branch heads and upstream NVIDIA `main`.
 pub fn build_remote_revision_status(
     nodes: &[(String, MaintRole, FlareNodeParity)],
@@ -1040,7 +1164,8 @@ pub fn build_remote_revision_status(
     core_branch: &str,
     remote_core: Result<String, String>,
     upstream_main: Result<String, String>,
-    recipes_target: Option<(&str, &str, RecipesNodeScope, Result<String, String>)>,
+    recipes_target: Option<RemoteRepoProbe<'_>>,
+    diffusion_recipes_target: Option<RemoteRepoProbe<'_>>,
 ) -> RemoteRevisionStatus {
     let mut st = RemoteRevisionStatus {
         core_repo_url: core_repo_url.to_owned(),
@@ -1116,6 +1241,38 @@ pub fn build_remote_revision_status(
             }
             Err(err) => {
                 st.recipes_remote_error = Some(err);
+            }
+        }
+    }
+
+    if let Some((diff_url, diff_branch, diff_scope, diff_res)) = diffusion_recipes_target {
+        st.diffusion_recipes_checked = true;
+        st.diffusion_recipes_repo_url = Some(diff_url.to_owned());
+        st.diffusion_recipes_branch = Some(diff_branch.to_owned());
+        match diff_res {
+            Ok(full_sha) => {
+                let short = short_sha(&full_sha);
+                let relevant: Vec<Option<&str>> = nodes
+                    .iter()
+                    .filter(|(_, role, _)| {
+                        diff_scope == RecipesNodeScope::All || *role == MaintRole::Controller
+                    })
+                    .map(|(_, _, p)| {
+                        p.diffusion_recipes_sha
+                            .as_deref()
+                            .filter(|s| *s != "skipped" && *s != "missing")
+                    })
+                    .collect();
+                if !relevant.is_empty() && relevant.iter().all(|s| s.is_some()) {
+                    let all_match = relevant
+                        .iter()
+                        .all(|s| s.is_some_and(|local| shas_match(local, &full_sha)));
+                    st.diffusion_recipes_update_available = Some(!all_match);
+                }
+                st.remote_diffusion_recipes_sha = Some(short);
+            }
+            Err(err) => {
+                st.diffusion_recipes_remote_error = Some(err);
             }
         }
     }
@@ -1475,6 +1632,8 @@ async fn run_node_phase(
 fn build_phase_args(target: &FlareUpdateTarget, role: MaintRole) -> Vec<String> {
     let node_updates_recipes = target.update_recipes
         && (target.recipes_nodes == RecipesNodeScope::All || role == MaintRole::Controller);
+    let node_updates_diffusion = target.update_diffusion_recipes
+        && (target.recipes_nodes == RecipesNodeScope::All || role == MaintRole::Controller);
     let mut args = vec![
         "build".to_owned(),
         "--core-dir".to_owned(),
@@ -1487,6 +1646,8 @@ fn build_phase_args(target: &FlareUpdateTarget, role: MaintRole) -> Vec<String> 
         if target.build_selene { "1" } else { "0" }.to_owned(),
         "--update-recipes".to_owned(),
         if node_updates_recipes { "1" } else { "0" }.to_owned(),
+        "--update-diffusion-recipes".to_owned(),
+        if node_updates_diffusion { "1" } else { "0" }.to_owned(),
         "--clean-dirty".to_owned(),
         if target.clean_dirty { "1" } else { "0" }.to_owned(),
     ];
@@ -1506,11 +1667,25 @@ fn build_phase_args(target: &FlareUpdateTarget, role: MaintRole) -> Vec<String> 
             args.push(sha.clone());
         }
     }
+    if node_updates_diffusion {
+        args.push("--diffusion-recipes-dir".to_owned());
+        args.push(target.diffusion_recipes_dir.clone());
+        args.push("--diffusion-recipes-url".to_owned());
+        args.push(target.diffusion_recipes_repo_url.clone());
+        args.push("--diffusion-recipes-branch".to_owned());
+        args.push(target.diffusion_recipes_branch.clone());
+        if let Some(ref sha) = target.pinned_diffusion_recipes_sha {
+            args.push("--diffusion-recipes-sha".to_owned());
+            args.push(sha.clone());
+        }
+    }
     args
 }
 
-fn install_phase_args(target: &FlareUpdateTarget) -> Vec<String> {
-    vec![
+fn install_phase_args(target: &FlareUpdateTarget, role: MaintRole) -> Vec<String> {
+    let node_updates_diffusion = target.update_diffusion_recipes
+        && (target.recipes_nodes == RecipesNodeScope::All || role == MaintRole::Controller);
+    let mut args = vec![
         "install".to_owned(),
         "--core-dir".to_owned(),
         target.core_dir.clone(),
@@ -1518,29 +1693,45 @@ fn install_phase_args(target: &FlareUpdateTarget) -> Vec<String> {
         if target.build_selene { "1" } else { "0" }.to_owned(),
         "--install-agent".to_owned(),
         if target.install_agent { "1" } else { "0" }.to_owned(),
-    ]
+        "--update-diffusion-recipes".to_owned(),
+        if node_updates_diffusion { "1" } else { "0" }.to_owned(),
+    ];
+    if node_updates_diffusion {
+        args.push("--diffusion-recipes-dir".to_owned());
+        args.push(target.diffusion_recipes_dir.clone());
+    }
+    args
 }
 
-fn verify_phase_args(
-    core_dir: &str,
-    recipes_dir: &str,
+struct VerifyPhaseSpec<'a> {
+    core_dir: &'a str,
+    recipes_dir: &'a str,
+    diffusion_recipes_dir: &'a str,
     update_recipes: bool,
+    update_diffusion_recipes: bool,
     recipes_nodes: RecipesNodeScope,
     build_selene: bool,
-    role: MaintRole,
-) -> Vec<String> {
-    let node_updates_recipes =
-        update_recipes && (recipes_nodes == RecipesNodeScope::All || role == MaintRole::Controller);
+}
+
+fn verify_phase_args(spec: &VerifyPhaseSpec<'_>, role: MaintRole) -> Vec<String> {
+    let node_updates_recipes = spec.update_recipes
+        && (spec.recipes_nodes == RecipesNodeScope::All || role == MaintRole::Controller);
+    let node_updates_diffusion = spec.update_diffusion_recipes
+        && (spec.recipes_nodes == RecipesNodeScope::All || role == MaintRole::Controller);
     vec![
         "verify".to_owned(),
         "--core-dir".to_owned(),
-        core_dir.to_owned(),
+        spec.core_dir.to_owned(),
         "--recipes-dir".to_owned(),
-        recipes_dir.to_owned(),
+        spec.recipes_dir.to_owned(),
         "--update-recipes".to_owned(),
         if node_updates_recipes { "1" } else { "0" }.to_owned(),
+        "--diffusion-recipes-dir".to_owned(),
+        spec.diffusion_recipes_dir.to_owned(),
+        "--update-diffusion-recipes".to_owned(),
+        if node_updates_diffusion { "1" } else { "0" }.to_owned(),
         "--build-selene".to_owned(),
-        if build_selene { "1" } else { "0" }.to_owned(),
+        if spec.build_selene { "1" } else { "0" }.to_owned(),
     ]
 }
 
@@ -1559,6 +1750,9 @@ async fn audit_flare_update(app: &App, job: &FlareUpdateJob, event: &str) {
             "pinned_core_sha": job.target.pinned_core_sha,
             "recipes_branch": job.target.recipes_branch,
             "pinned_recipes_sha": job.target.pinned_recipes_sha,
+            "update_diffusion_recipes": job.target.update_diffusion_recipes,
+            "diffusion_recipes_branch": job.target.diffusion_recipes_branch,
+            "pinned_diffusion_recipes_sha": job.target.pinned_diffusion_recipes_sha,
             "agents_untouched": job.agents_untouched,
             "parity_ok": job.parity_ok,
             "error": job.error,
@@ -1607,6 +1801,24 @@ pub async fn start_update(
             "recipes_repo_url/recipes_branch overrides require update_recipes = true".into(),
         ));
     }
+    let effective_update_diffusion = req
+        .update_diffusion_recipes
+        .unwrap_or(saved.update_diffusion_recipes);
+    if !effective_update_diffusion
+        && (req
+            .diffusion_recipes_repo_url
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty())
+            || req
+                .diffusion_recipes_branch
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty()))
+    {
+        return Err(MaintError::BadRequest(
+            "diffusion_recipes_repo_url/diffusion_recipes_branch overrides require update_diffusion_recipes = true"
+                .into(),
+        ));
+    }
     let merged = FlareUpdateSettings {
         enabled: saved.enabled,
         core_dir: req.core_dir.unwrap_or(saved.core_dir),
@@ -1619,6 +1831,16 @@ pub async fn start_update(
         recipes_dir: req.recipes_dir.unwrap_or(saved.recipes_dir),
         recipes_repo_url: req.recipes_repo_url.unwrap_or(saved.recipes_repo_url),
         recipes_branch: req.recipes_branch.unwrap_or(saved.recipes_branch),
+        update_diffusion_recipes: effective_update_diffusion,
+        diffusion_recipes_dir: req
+            .diffusion_recipes_dir
+            .unwrap_or(saved.diffusion_recipes_dir),
+        diffusion_recipes_repo_url: req
+            .diffusion_recipes_repo_url
+            .unwrap_or(saved.diffusion_recipes_repo_url),
+        diffusion_recipes_branch: req
+            .diffusion_recipes_branch
+            .unwrap_or(saved.diffusion_recipes_branch),
         build_timeout_seconds: saved.build_timeout_seconds,
     };
     let valid = validate_settings(&merged).map_err(MaintError::BadRequest)?;
@@ -1675,6 +1897,11 @@ pub async fn start_update(
         recipes_repo_url: valid.recipes_repo_url.clone(),
         recipes_branch: valid.recipes_branch.clone(),
         pinned_recipes_sha: None,
+        update_diffusion_recipes: valid.update_diffusion_recipes,
+        diffusion_recipes_dir: valid.diffusion_recipes_dir.clone(),
+        diffusion_recipes_repo_url: valid.diffusion_recipes_repo_url.clone(),
+        diffusion_recipes_branch: valid.diffusion_recipes_branch.clone(),
+        pinned_diffusion_recipes_sha: None,
         clean_dirty: req.clean_dirty,
     };
 
@@ -1786,6 +2013,30 @@ async fn run_fleet_flare_update(
                 }
             }
         }
+        if target.update_diffusion_recipes {
+            match resolve_remote_sha(
+                &target.diffusion_recipes_repo_url,
+                &target.diffusion_recipes_branch,
+            )
+            .await
+            {
+                Ok(sha) => {
+                    target.pinned_diffusion_recipes_sha = Some(sha.clone());
+                    app.flare_update.update_job(job_id, |j| {
+                        j.target.pinned_diffusion_recipes_sha = Some(sha);
+                    });
+                }
+                Err(err) => {
+                    finish_failed(
+                        &app,
+                        job_id,
+                        format!("failed to resolve diffusion recipes SHA: {err}"),
+                    )
+                    .await;
+                    return;
+                }
+            }
+        }
     }
 
     if *cancel_rx.borrow() {
@@ -1882,7 +2133,8 @@ async fn run_fleet_flare_update(
         j.agents_untouched = false;
     });
 
-    let install_args = install_phase_args(&target);
+    let peer_install_args = install_phase_args(&target, MaintRole::Peer);
+    let ctrl_install_args = install_phase_args(&target, MaintRole::Controller);
     let mut install_failed = Vec::new();
     if !peers.is_empty() {
         app.flare_update.update_job(job_id, |j| {
@@ -1896,7 +2148,7 @@ async fn run_fleet_flare_update(
         for peer in &peers {
             let app_c = app.clone();
             let node_c = peer.clone();
-            let args_c = install_args.clone();
+            let args_c = peer_install_args.clone();
             let cancel_c = cancel_rx.clone();
             let orbit_c = orbit_addrs.clone();
             handles.push(tokio::spawn(async move {
@@ -1957,7 +2209,7 @@ async fn run_fleet_flare_update(
             Some(job_id),
             ctrl,
             MaintRole::Controller,
-            &install_args,
+            &ctrl_install_args,
             INSTALL_TIMEOUT,
             Some(cancel_rx.clone()),
             &orbit_addrs,
@@ -1997,19 +2249,21 @@ async fn run_fleet_flare_update(
         }
     });
 
+    let verify_spec = VerifyPhaseSpec {
+        core_dir: &target.core_dir,
+        recipes_dir: &target.recipes_dir,
+        diffusion_recipes_dir: &target.diffusion_recipes_dir,
+        update_recipes: target.update_recipes,
+        update_diffusion_recipes: target.update_diffusion_recipes,
+        recipes_nodes: target.recipes_nodes,
+        build_selene: target.build_selene,
+    };
     let mut verify_handles = Vec::with_capacity(all_nodes.len());
     for (node, role) in &all_nodes {
         let app_c = app.clone();
         let node_c = node.clone();
         let role_c = *role;
-        let args = verify_phase_args(
-            &target.core_dir,
-            &target.recipes_dir,
-            target.update_recipes,
-            target.recipes_nodes,
-            target.build_selene,
-            role_c,
-        );
+        let args = verify_phase_args(&verify_spec, role_c);
         let orbit_c = orbit_addrs.clone();
         verify_handles.push(tokio::spawn(async move {
             let res = run_node_phase(
@@ -2069,6 +2323,7 @@ async fn run_fleet_flare_update(
     let (parity_ok, mismatches) = compute_fleet_parity(
         &parity_inputs,
         target.update_recipes,
+        target.update_diffusion_recipes,
         target.recipes_nodes,
         target.build_selene,
         target.install_agent,
@@ -2262,6 +2517,45 @@ pub async fn verify_fleet_parity(
         }
         None => settings.recipes_branch.clone(),
     };
+    if !settings.update_diffusion_recipes
+        && (req
+            .diffusion_recipes_repo_url
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty())
+            || req
+                .diffusion_recipes_branch
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty()))
+    {
+        return Err(MaintError::BadRequest(
+            "diffusion_recipes_repo_url/diffusion_recipes_branch overrides require update_diffusion_recipes = true"
+                .into(),
+        ));
+    }
+    let diffusion_recipes_repo_url = match req
+        .diffusion_recipes_repo_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(url) => {
+            validate_repo_url("diffusion_recipes_repo_url", url).map_err(MaintError::BadRequest)?;
+            url.to_owned()
+        }
+        None => settings.diffusion_recipes_repo_url.clone(),
+    };
+    let diffusion_recipes_branch = match req
+        .diffusion_recipes_branch
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(br) => {
+            validate_branch_name("diffusion_recipes_branch", br).map_err(MaintError::BadRequest)?;
+            br.to_owned()
+        }
+        None => settings.diffusion_recipes_branch.clone(),
+    };
 
     let local_short = hostname_short();
     let (peers, controller) = resolve_target_nodes(app, &req.nodes, &local_short)?;
@@ -2284,6 +2578,12 @@ pub async fn verify_fleet_parity(
         let rec_info = settings
             .update_recipes
             .then(|| (recipes_repo_url.clone(), recipes_branch.clone()));
+        let diff_info = settings.update_diffusion_recipes.then(|| {
+            (
+                diffusion_recipes_repo_url.clone(),
+                diffusion_recipes_branch.clone(),
+            )
+        });
         Some(tokio::spawn(async move {
             let core_fut = resolve_remote_sha_with_timeout(&core_u, &core_b, REMOTE_CHECK_TIMEOUT);
             let upstream_fut = async {
@@ -2307,27 +2607,37 @@ pub async fn verify_fleet_parity(
                     None
                 }
             };
-            let (core_res, up_opt, rec_opt) = tokio::join!(core_fut, upstream_fut, recipes_fut);
+            let diff_recipes_fut = async {
+                if let Some((du, db)) = diff_info {
+                    Some(resolve_remote_sha_with_timeout(&du, &db, REMOTE_CHECK_TIMEOUT).await)
+                } else {
+                    None
+                }
+            };
+            let (core_res, up_opt, rec_opt, diff_opt) =
+                tokio::join!(core_fut, upstream_fut, recipes_fut, diff_recipes_fut);
             let up_res = up_opt.unwrap_or_else(|| core_res.clone());
-            (core_res, up_res, rec_opt)
+            (core_res, up_res, rec_opt, diff_opt)
         }))
     } else {
         None
     };
 
+    let verify_spec = VerifyPhaseSpec {
+        core_dir: &settings.core_dir,
+        recipes_dir: &settings.recipes_dir,
+        diffusion_recipes_dir: &settings.diffusion_recipes_dir,
+        update_recipes: settings.update_recipes,
+        update_diffusion_recipes: settings.update_diffusion_recipes,
+        recipes_nodes: settings.recipes_nodes,
+        build_selene: settings.build_selene,
+    };
     let mut handles = Vec::with_capacity(all_nodes.len());
     for (node, role) in &all_nodes {
         let app_c = app.clone();
         let node_c = node.clone();
         let role_c = *role;
-        let args = verify_phase_args(
-            &settings.core_dir,
-            &settings.recipes_dir,
-            settings.update_recipes,
-            settings.recipes_nodes,
-            settings.build_selene,
-            role_c,
-        );
+        let args = verify_phase_args(&verify_spec, role_c);
         let orbit_c = orbit_addrs.clone();
         handles.push(tokio::spawn(async move {
             let res = run_node_phase(
@@ -2361,6 +2671,7 @@ pub async fn verify_fleet_parity(
     let (parity_ok, mismatches) = compute_fleet_parity(
         &inputs,
         settings.update_recipes,
+        settings.update_diffusion_recipes,
         settings.recipes_nodes,
         settings.build_selene,
         settings.install_agent,
@@ -2368,11 +2679,19 @@ pub async fn verify_fleet_parity(
 
     let remote = if let Some(rt) = remote_task {
         match rt.await {
-            Ok((core_res, up_res, rec_opt)) => {
+            Ok((core_res, up_res, rec_opt, diff_opt)) => {
                 let rec_target = rec_opt.map(|res| {
                     (
                         recipes_repo_url.as_str(),
                         recipes_branch.as_str(),
+                        settings.recipes_nodes,
+                        res,
+                    )
+                });
+                let diff_target = diff_opt.map(|res| {
+                    (
+                        diffusion_recipes_repo_url.as_str(),
+                        diffusion_recipes_branch.as_str(),
                         settings.recipes_nodes,
                         res,
                     )
@@ -2384,6 +2703,7 @@ pub async fn verify_fleet_parity(
                     core_res,
                     up_res,
                     rec_target,
+                    diff_target,
                 ))
             }
             Err(_) => None,
@@ -2451,11 +2771,12 @@ mod tests {
 
     #[test]
     fn compute_fleet_parity_detects_matching_and_drifted_nodes() {
-        let ok_node = |sha: &str, rec: &str| FlareNodeParity {
+        let ok_node = |sha: &str, rec: &str, diff: &str| FlareNodeParity {
             core_sha: Some(sha.into()),
             built_core_sha: None,
             core_branch: Some("develop".into()),
             recipes_sha: Some(rec.into()),
+            diffusion_recipes_sha: Some(diff.into()),
             flare_version: Some("flare 0.2.0 (abc1234)".into()),
             selene_status: Some("installed".into()),
             agent_state: Some("active".into()),
@@ -2465,36 +2786,49 @@ mod tests {
             (
                 "spark-1".into(),
                 MaintRole::Peer,
-                ok_node("abc1234", "def5678"),
+                ok_node("abc1234", "def5678", "7778889"),
             ),
             (
                 "spark-0".into(),
                 MaintRole::Controller,
-                ok_node("abc1234", "def5678"),
+                ok_node("abc1234", "def5678", "7778889"),
             ),
         ];
         let (ok, mismatches) =
-            compute_fleet_parity(&matching, true, RecipesNodeScope::All, true, true);
+            compute_fleet_parity(&matching, true, true, RecipesNodeScope::All, true, true);
         assert!(ok, "expected parity match: {mismatches:?}");
 
         let mut drifted = matching.clone();
         drifted[0].2.core_sha = Some("9999999".into());
+        drifted[0].2.diffusion_recipes_sha = Some("1112223".into());
         drifted[1].2.agent_state = Some("inactive".into());
         let (ok2, mismatches2) =
-            compute_fleet_parity(&drifted, true, RecipesNodeScope::All, true, true);
+            compute_fleet_parity(&drifted, true, true, RecipesNodeScope::All, true, true);
         assert!(!ok2);
         assert!(mismatches2.iter().any(|m| m.contains("core SHA mismatch")));
+        assert!(
+            mismatches2
+                .iter()
+                .any(|m| m.contains("diffusion recipes SHA mismatch"))
+        );
         assert!(
             mismatches2
                 .iter()
                 .any(|m| m.contains("flare-agent is inactive"))
         );
 
-        // Controller-only recipes scope ignores skipped peer recipes.
+        // Controller-only recipes scope ignores skipped peer recipes and diffusion recipes.
         let mut ctrl_only = matching;
         ctrl_only[0].2.recipes_sha = Some("skipped".into());
-        let (ok3, mismatches3) =
-            compute_fleet_parity(&ctrl_only, true, RecipesNodeScope::Controller, true, true);
+        ctrl_only[0].2.diffusion_recipes_sha = Some("skipped".into());
+        let (ok3, mismatches3) = compute_fleet_parity(
+            &ctrl_only,
+            true,
+            true,
+            RecipesNodeScope::Controller,
+            true,
+            true,
+        );
         assert!(ok3, "controller-only recipes should pass: {mismatches3:?}");
     }
 
@@ -2505,6 +2839,7 @@ mod tests {
             "CHALDEA_VERIFY_BUILT_CORE_SHA=a1b2c3d".to_owned(),
             "CHALDEA_VERIFY_CORE_BRANCH=develop".to_owned(),
             "CHALDEA_VERIFY_RECIPES_SHA=9f8e7d6".to_owned(),
+            "CHALDEA_VERIFY_DIFFUSION_RECIPES_SHA=4c5d6e7".to_owned(),
             "CHALDEA_VERIFY_FLARE_VERSION=flare 0.3.1 (a1b2c3d)".to_owned(),
             "CHALDEA_VERIFY_SELENE=installed".to_owned(),
             "CHALDEA_VERIFY_AGENT_STATE=active".to_owned(),
@@ -2514,6 +2849,7 @@ mod tests {
         assert_eq!(p.built_core_sha.as_deref(), Some("a1b2c3d"));
         assert_eq!(p.core_branch.as_deref(), Some("develop"));
         assert_eq!(p.recipes_sha.as_deref(), Some("9f8e7d6"));
+        assert_eq!(p.diffusion_recipes_sha.as_deref(), Some("4c5d6e7"));
         assert_eq!(p.flare_version.as_deref(), Some("flare 0.3.1 (a1b2c3d)"));
         assert_eq!(p.selene_status.as_deref(), Some("installed"));
         assert_eq!(p.agent_state.as_deref(), Some("active"));
@@ -2526,6 +2862,7 @@ mod tests {
             built_core_sha: built.map(str::to_owned),
             core_branch: Some("develop".into()),
             recipes_sha: Some(recipes.into()),
+            diffusion_recipes_sha: Some("2222222".into()),
             flare_version: Some("flare 0.4.0".into()),
             selene_status: Some("installed".into()),
             agent_state: Some("active".into()),
@@ -2538,7 +2875,7 @@ mod tests {
             node("bbbbbbb", Some("aaaaaaa"), "1111111"),
         )];
         let (ok_unbuilt, mm_unbuilt) =
-            compute_fleet_parity(&unbuilt, true, RecipesNodeScope::All, true, true);
+            compute_fleet_parity(&unbuilt, true, false, RecipesNodeScope::All, true, true);
         assert!(!ok_unbuilt);
         assert!(
             mm_unbuilt.iter().any(|m| m.contains("rebuild needed")),
@@ -2559,6 +2896,12 @@ mod tests {
                 RecipesNodeScope::All,
                 Ok("1111111000000000000000000000000000000000".into()),
             )),
+            Some((
+                "https://github.com/kyonjova/hyperflare-diffusion-recipes.git",
+                "main",
+                RecipesNodeScope::All,
+                Ok("3333333000000000000000000000000000000000".into()),
+            )),
         );
         assert_eq!(st_stale.remote_core_sha.as_deref(), Some("bbbbbbb"));
         assert_eq!(st_stale.core_update_available, Some(true));
@@ -2567,6 +2910,12 @@ mod tests {
         assert_eq!(st_stale.remote_recipes_sha.as_deref(), Some("1111111"));
         assert!(st_stale.recipes_checked);
         assert_eq!(st_stale.recipes_update_available, Some(false));
+        assert!(st_stale.diffusion_recipes_checked);
+        assert_eq!(
+            st_stale.remote_diffusion_recipes_sha.as_deref(),
+            Some("3333333")
+        );
+        assert_eq!(st_stale.diffusion_recipes_update_available, Some(true));
 
         // 3. Matching built SHA reports up-to-date and handles offline remote errors gracefully.
         let fresh = vec![(
@@ -2581,9 +2930,11 @@ mod tests {
             Ok("bbbbbbb999999999999999999999999999999999".into()),
             Err("offline".into()),
             None,
+            None,
         );
         assert_eq!(st_ok.core_update_available, Some(false));
         assert!(!st_ok.recipes_checked);
+        assert!(!st_ok.diffusion_recipes_checked);
         assert_eq!(st_ok.upstream_main_sha, None);
         assert_eq!(st_ok.upstream_error.as_deref(), Some("offline"));
 
@@ -2599,7 +2950,7 @@ mod tests {
             node("bbbbbbb", Some("binary-modified"), "1111111"),
         )];
         let (ok_swapped, mm_swapped) =
-            compute_fleet_parity(&swapped, true, RecipesNodeScope::All, true, true);
+            compute_fleet_parity(&swapped, true, false, RecipesNodeScope::All, true, true);
         assert!(!ok_swapped);
         assert!(
             mm_swapped.iter().any(|m| m.contains("binary-modified")),

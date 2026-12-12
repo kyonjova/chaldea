@@ -174,6 +174,11 @@ class MockCluster {
 		recipes_dir: '~/data/projects/hyperflare-recipes',
 		recipes_repo_url: 'https://github.com/local-inference-lab/hyperflare-recipes.git',
 		recipes_branch: 'main',
+		update_diffusion_recipes: false,
+		diffusion_recipes_dir: '~/data/projects/hyperflare-diffusion-recipes',
+		diffusion_recipes_repo_url:
+			'https://github.com/local-inference-lab/hyperflare-diffusion-recipes.git',
+		diffusion_recipes_branch: 'main',
 		build_timeout_seconds: 1800
 	};
 	private currentFlareUpdate: FlareUpdateJob | null = null;
@@ -2707,6 +2712,18 @@ class MockCluster {
 				recipes_dir: String(body.recipes_dir ?? this.flareUpdateConfig.recipes_dir).trim(),
 				recipes_repo_url: String(body.recipes_repo_url ?? this.flareUpdateConfig.recipes_repo_url).trim(),
 				recipes_branch: String(body.recipes_branch ?? this.flareUpdateConfig.recipes_branch).trim(),
+				update_diffusion_recipes: Boolean(
+					body.update_diffusion_recipes ?? this.flareUpdateConfig.update_diffusion_recipes
+				),
+				diffusion_recipes_dir: String(
+					body.diffusion_recipes_dir ?? this.flareUpdateConfig.diffusion_recipes_dir
+				).trim(),
+				diffusion_recipes_repo_url: String(
+					body.diffusion_recipes_repo_url ?? this.flareUpdateConfig.diffusion_recipes_repo_url
+				).trim(),
+				diffusion_recipes_branch: String(
+					body.diffusion_recipes_branch ?? this.flareUpdateConfig.diffusion_recipes_branch
+				).trim(),
 				build_timeout_seconds: Math.max(
 					60,
 					Math.min(7200, Math.round(Number(body.build_timeout_seconds ?? this.flareUpdateConfig.build_timeout_seconds)))

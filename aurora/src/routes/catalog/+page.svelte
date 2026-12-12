@@ -5,6 +5,7 @@
 		AlertTriangle,
 		ArrowRightLeft,
 		CheckCircle2,
+		Copy,
 		Database,
 		Download,
 		GitBranch,
@@ -47,6 +48,9 @@
 	let inspecting = $state(false);
 	let inspectResult = $state<CoreInspectResponse | null>(null);
 	let inspectError = $state<string | null>(null);
+	let inspectStageNodes = $state<string[]>([]);
+
+	let allClusterNodes = $derived(Object.keys(cluster.sample?.nodes ?? {}).sort());
 
 	// Confirm delete modal (with live dry-run preview)
 	let deleteTarget = $state<{ dir_name: string; target: 'models' | 'cores'; label: string } | null>(null);
@@ -274,8 +278,41 @@
 				return;
 			}
 			inspectResult = data;
+			const suggested = data.report.suggested_nodes ?? [];
+			if (data.report.suggested_tp === 1 && suggested.length > 0) {
+				inspectStageNodes = [suggested[0]];
+			} else if (suggested.length > 0) {
+				inspectStageNodes = [...suggested];
+			} else if (allClusterNodes.length > 0) {
+				inspectStageNodes = [allClusterNodes[0]];
+			} else {
+				inspectStageNodes = [];
+			}
 		} finally {
 			inspecting = false;
+		}
+	}
+
+	function toggleInspectStageNode(nodeName: string, singleNodePreferred: boolean) {
+		if (singleNodePreferred) {
+			inspectStageNodes = [nodeName];
+			return;
+		}
+		if (inspectStageNodes.includes(nodeName)) {
+			if (inspectStageNodes.length > 1) {
+				inspectStageNodes = inspectStageNodes.filter((n) => n !== nodeName);
+			}
+		} else {
+			inspectStageNodes = [...inspectStageNodes, nodeName];
+		}
+	}
+
+	async function copyCommand(cmd: string) {
+		try {
+			await navigator.clipboard.writeText(cmd);
+			cluster.pushToast('ok', 'Copied command to clipboard');
+		} catch {
+			cluster.pushToast('err', 'Clipboard write blocked');
 		}
 	}
 
@@ -473,8 +510,17 @@
 			>
 				<div class="flex flex-wrap items-start justify-between gap-2">
 					<div>
-						<div class="font-mono text-sm font-bold" style="color: var(--c-text)">
-							{ins.repo.repository}
+						<div class="flex flex-wrap items-center gap-1.5 font-mono text-sm font-bold" style="color: var(--c-text)">
+							<span>{ins.repo.repository}</span>
+							{#if ins.repo.modality === 'diffusion'}
+								<span class="rounded-full px-2 py-0.5 text-[10px] font-semibold uppercase" style="background: color-mix(in srgb, var(--c-violet) 18%, transparent); color: var(--c-violet)">
+									Diffusion
+								</span>
+							{:else if ins.repo.modality === 'omni'}
+								<span class="rounded-full px-2 py-0.5 text-[10px] font-semibold uppercase" style="background: color-mix(in srgb, var(--c-cyan) 18%, transparent); color: var(--c-cyan)">
+									Omni
+								</span>
+							{/if}
 						</div>
 						<div class="mt-0.5 flex flex-wrap gap-2" style="color: var(--c-muted)">
 							{#if rep.recommended_revision}
@@ -500,14 +546,34 @@
 					{/if}
 				</div>
 
-				<!-- Memory-aware Suggested Placement -->
+				<!-- Memory-aware Suggested Placement & Target Node Picker -->
 				<div class="flex flex-wrap items-center gap-2 font-mono text-[11px]">
 					{#if rep.suggested_tp}
 						<span class="cockpit-pill px-2.5 py-0.5 font-semibold" style="color: var(--c-accent)">
 							Suggested TP{rep.suggested_tp}
 						</span>
 					{/if}
-					{#if rep.suggested_nodes && rep.suggested_nodes.length > 0}
+					{#if allClusterNodes.length > 0}
+						{@const isSingleGpu = rep.suggested_tp === 1}
+						<span style="color: var(--c-muted)">
+							{isSingleGpu ? 'Target Spark (1-GPU):' : 'Target Sparks:'}
+						</span>
+						{#each allClusterNodes as n (n)}
+							{@const selected = inspectStageNodes.includes(n)}
+							<button
+								type="button"
+								class="rounded-md border px-2 py-0.5 transition"
+								style="
+									background: {selected ? 'color-mix(in srgb, var(--c-accent) 18%, var(--c-surface))' : 'var(--c-surface)'};
+									border-color: {selected ? 'var(--c-accent)' : 'var(--c-border)'};
+									color: {selected ? 'var(--c-accent)' : 'var(--c-subtext)'};
+								"
+								onclick={() => toggleInspectStageNode(n, isSingleGpu)}
+							>
+								{n}
+							</button>
+						{/each}
+					{:else if rep.suggested_nodes && rep.suggested_nodes.length > 0}
 						<span class="rounded-md px-2 py-0.5" style="background: var(--c-surface); color: var(--c-text)">
 							Nodes: {rep.suggested_nodes.join(', ')}
 						</span>
@@ -558,11 +624,11 @@
 								repository: ins.repo.repository,
 								revision: rep.recommended_revision || recVar?.revision || 'gb10',
 								mode: 'flare',
-								nodes: rep.suggested_nodes
+								nodes: inspectStageNodes.length > 0 ? inspectStageNodes : rep.suggested_nodes
 							})}
 					>
 						<Download class="h-3.5 w-3.5" />
-						Stage to Suggested Sparks
+						Stage to {inspectStageNodes.length === 1 ? inspectStageNodes[0] : 'Selected Sparks'}
 					</button>
 
 					<button
@@ -663,6 +729,15 @@
 								<span class="cockpit-pill shrink-0 px-2 py-0.5 text-[10px]" style="color: var(--c-muted)">
 									{repo.source_name}
 								</span>
+								{#if repo.modality === 'diffusion'}
+									<span class="shrink-0 rounded-full px-2 py-0.5 text-[10px] font-semibold uppercase" style="background: color-mix(in srgb, var(--c-violet) 18%, transparent); color: var(--c-violet)">
+										Diffusion
+									</span>
+								{:else if repo.modality === 'omni'}
+									<span class="shrink-0 rounded-full px-2 py-0.5 text-[10px] font-semibold uppercase" style="background: color-mix(in srgb, var(--c-cyan) 18%, transparent); color: var(--c-cyan)">
+										Omni
+									</span>
+								{/if}
 								{#if repo.gated}
 									<span class="shrink-0 rounded px-1.5 py-0.5 text-[10px] font-semibold" style="background: color-mix(in srgb, var(--c-amber) 18%, transparent); color: var(--c-amber)">
 										GATED
@@ -770,12 +845,21 @@
 	{:else if tab === 'recipes'}
 		<!-- TAB 2: Ignition Recipes -->
 		<div class="grid min-w-0 gap-3">
-			{#each filteredRecipes as r (r.recipe)}
+			{#each filteredRecipes as r (`${r.source_name}:${r.recipe}:${r.alias}`)}
 				<article class="cockpit-card flex min-w-0 flex-col justify-between gap-3 overflow-hidden p-3.5 sm:flex-row sm:items-center sm:p-4">
 					<div class="min-w-0 space-y-1">
 						<div class="flex flex-wrap items-center gap-2">
 							<h2 class="text-sm font-bold" style="color: var(--c-text)">{r.served_model_name}</h2>
 							<span class="font-mono text-xs" style="color: var(--c-muted)">({r.alias})</span>
+							{#if r.modality === 'diffusion'}
+								<span class="rounded-full px-2 py-0.5 text-[10px] font-semibold uppercase" style="background: color-mix(in srgb, var(--c-violet) 18%, transparent); color: var(--c-violet)">
+									Diffusion
+								</span>
+							{:else if r.modality === 'omni'}
+								<span class="rounded-full px-2 py-0.5 text-[10px] font-semibold uppercase" style="background: color-mix(in srgb, var(--c-cyan) 18%, transparent); color: var(--c-cyan)">
+									Omni
+								</span>
+							{/if}
 							<span class="inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[10px] font-semibold uppercase" style={sourceBadgeStyle(r.source_kind)}>
 								<GitBranch class="h-3 w-3" />
 								{r.source_kind}
@@ -804,6 +888,19 @@
 							{#if r.tp_sizes.length > 0}<span>TP {r.tp_sizes.join('/')}</span>{/if}
 							{#if r.has_engram}<span style="color: var(--c-violet)">Engram</span>{/if}
 						</div>
+						{#if r.export_command}
+							<div class="flex flex-wrap items-center gap-1.5 pt-0.5 font-mono text-[11px]" style="color: var(--c-subtext)">
+								<code class="rounded px-1.5 py-0.5" style="background: var(--c-bg); color: var(--c-cyan)">{r.export_command}</code>
+								<button
+									type="button"
+									class="inline-flex items-center gap-1 rounded border px-1.5 py-0.5 text-[10px] transition hover:bg-white/5"
+									style="border-color: var(--c-border); color: var(--c-muted)"
+									onclick={() => copyCommand(r.export_command ?? '')}
+								>
+									<Copy class="h-3 w-3" /> Copy export
+								</button>
+							</div>
+						{/if}
 					</div>
 
 					<div class="flex shrink-0 flex-wrap items-center gap-2">

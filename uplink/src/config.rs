@@ -392,12 +392,20 @@ impl Default for CatalogConfig {
             hf_program: PathBuf::from("hf"),
             cache_ttl_seconds: 1800,
             timeout_seconds: 14400,
-            recipes: vec![RecipeSourceConfig {
-                name: "main".into(),
-                repo: Some("local-inference-lab/hyperflare-recipes".into()),
-                branch: "main".into(),
-                local_path: None,
-            }],
+            recipes: vec![
+                RecipeSourceConfig {
+                    name: "main".into(),
+                    repo: Some("local-inference-lab/hyperflare-recipes".into()),
+                    branch: "main".into(),
+                    local_path: None,
+                },
+                RecipeSourceConfig {
+                    name: "diffusion".into(),
+                    repo: Some("local-inference-lab/hyperflare-diffusion-recipes".into()),
+                    branch: "main".into(),
+                    local_path: None,
+                },
+            ],
             cores: vec![
                 CoreSourceConfig {
                     name: "local-inference-lab".into(),

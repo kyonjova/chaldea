@@ -134,6 +134,11 @@
 		recipes_dir: '~/data/projects/hyperflare-recipes',
 		recipes_repo_url: 'https://github.com/local-inference-lab/hyperflare-recipes.git',
 		recipes_branch: 'main',
+		update_diffusion_recipes: false,
+		diffusion_recipes_dir: '~/data/projects/hyperflare-diffusion-recipes',
+		diffusion_recipes_repo_url:
+			'https://github.com/local-inference-lab/hyperflare-diffusion-recipes.git',
+		diffusion_recipes_branch: 'main',
 		build_timeout_seconds: 1800
 	});
 	let flareUpdateJob = $state<FlareUpdateJob | null>(null);
@@ -146,6 +151,8 @@
 	let flareBranchOverride = $state('');
 	let flareRecipesRepoUrlOverride = $state('');
 	let flareRecipesBranchOverride = $state('');
+	let flareDiffusionRepoUrlOverride = $state('');
+	let flareDiffusionBranchOverride = $state('');
 	let flareCleanDirty = $state(false);
 	let flareForce = $state(false);
 	let flareActiveNodeTab = $state('');
@@ -155,7 +162,10 @@
 			flareBranchOverride.trim().length > 0 ||
 			(flareUpdateDraft.update_recipes &&
 				(flareRecipesRepoUrlOverride.trim().length > 0 ||
-					flareRecipesBranchOverride.trim().length > 0))
+					flareRecipesBranchOverride.trim().length > 0)) ||
+			(flareUpdateDraft.update_diffusion_recipes &&
+				(flareDiffusionRepoUrlOverride.trim().length > 0 ||
+					flareDiffusionBranchOverride.trim().length > 0))
 	);
 	let effectiveFlareCoreRepo = $derived(
 		flareRepoUrlOverride.trim() || flareUpdateDraft.core_repo_url.trim()
@@ -170,6 +180,14 @@
 	let effectiveFlareRecipesBranch = $derived(
 		(flareUpdateDraft.update_recipes ? flareRecipesBranchOverride.trim() : '') ||
 			flareUpdateDraft.recipes_branch.trim()
+	);
+	let effectiveFlareDiffusionRepo = $derived(
+		(flareUpdateDraft.update_diffusion_recipes ? flareDiffusionRepoUrlOverride.trim() : '') ||
+			flareUpdateDraft.diffusion_recipes_repo_url.trim()
+	);
+	let effectiveFlareDiffusionBranch = $derived(
+		(flareUpdateDraft.update_diffusion_recipes ? flareDiffusionBranchOverride.trim() : '') ||
+			flareUpdateDraft.diffusion_recipes_branch.trim()
 	);
 	let flareCoreTargetMatches = $derived(
 		Boolean(
@@ -186,7 +204,17 @@
 					(flareParity.remote.recipes_branch ?? '') === effectiveFlareRecipesBranch)
 		)
 	);
-	let flareRemoteMatchesTarget = $derived(flareCoreTargetMatches && flareRecipesTargetMatches);
+	let flareDiffusionTargetMatches = $derived(
+		Boolean(
+			!flareParity?.remote?.diffusion_recipes_checked ||
+				!flareUpdateDraft.update_diffusion_recipes ||
+				((flareParity.remote.diffusion_recipes_repo_url ?? '') === effectiveFlareDiffusionRepo &&
+					(flareParity.remote.diffusion_recipes_branch ?? '') === effectiveFlareDiffusionBranch)
+		)
+	);
+	let flareRemoteMatchesTarget = $derived(
+		flareCoreTargetMatches && flareRecipesTargetMatches && flareDiffusionTargetMatches
+	);
 
 	function shasMatch(a?: string | null, b?: string | null): boolean {
 		const x = a?.trim() ?? '';
@@ -207,6 +235,8 @@
 		flareBranchOverride = '';
 		flareRecipesRepoUrlOverride = '';
 		flareRecipesBranchOverride = '';
+		flareDiffusionRepoUrlOverride = '';
+		flareDiffusionBranchOverride = '';
 	}
 
 	function applyUpstreamMainDefault() {
@@ -711,6 +741,12 @@
 			if (flareUpdateDraft.update_recipes && flareRecipesBranchOverride.trim()) {
 				payload.recipes_branch = flareRecipesBranchOverride.trim();
 			}
+			if (flareUpdateDraft.update_diffusion_recipes && flareDiffusionRepoUrlOverride.trim()) {
+				payload.diffusion_recipes_repo_url = flareDiffusionRepoUrlOverride.trim();
+			}
+			if (flareUpdateDraft.update_diffusion_recipes && flareDiffusionBranchOverride.trim()) {
+				payload.diffusion_recipes_branch = flareDiffusionBranchOverride.trim();
+			}
 			const res = await fetch('/api/flare-update/verify', {
 				method: 'POST',
 				headers: { 'Content-Type': 'application/json' },
@@ -757,6 +793,12 @@
 			}
 			if (flareUpdateDraft.update_recipes && flareRecipesBranchOverride.trim()) {
 				payload.recipes_branch = flareRecipesBranchOverride.trim();
+			}
+			if (flareUpdateDraft.update_diffusion_recipes && flareDiffusionRepoUrlOverride.trim()) {
+				payload.diffusion_recipes_repo_url = flareDiffusionRepoUrlOverride.trim();
+			}
+			if (flareUpdateDraft.update_diffusion_recipes && flareDiffusionBranchOverride.trim()) {
+				payload.diffusion_recipes_branch = flareDiffusionBranchOverride.trim();
 			}
 			const res = await fetch('/api/flare-update/start', {
 				method: 'POST',
@@ -1315,12 +1357,16 @@
 						Pins one commit SHA across all Sparks, compiles <code class="font-mono">flare</code>
 						{#if flareUpdateDraft.build_selene}+ <code class="font-mono">selene</code>{/if}
 						{#if flareUpdateDraft.update_recipes}+ <code class="font-mono">hyperflare-recipes</code> ({flareUpdateDraft.recipes_nodes}){/if}
+						{#if flareUpdateDraft.update_diffusion_recipes}+ <code class="font-mono">hyperflare-diffusion-recipes</code> ({flareUpdateDraft.recipes_nodes}){/if}
 						in parallel, and installs <code class="font-mono">flare-agent</code> only if every Spark compiles cleanly.
 					</p>
 					<div class="flex flex-wrap items-center gap-x-3 gap-y-1 font-mono text-[11px]" style="color: var(--c-subtext)">
 						<span>Core: {flareUpdateDraft.core_repo_url.replace(/^https:\/\/github\.com\//, '')} @ <strong>{flareUpdateDraft.core_branch}</strong></span>
 						{#if flareUpdateDraft.update_recipes}
 							<span>Recipes: {flareUpdateDraft.recipes_repo_url.replace(/^https:\/\/github\.com\//, '')} @ <strong>{flareUpdateDraft.recipes_branch}</strong></span>
+						{/if}
+						{#if flareUpdateDraft.update_diffusion_recipes}
+							<span>Diffusion: {flareUpdateDraft.diffusion_recipes_repo_url.replace(/^https:\/\/github\.com\//, '')} @ <strong>{flareUpdateDraft.diffusion_recipes_branch}</strong></span>
 						{/if}
 					</div>
 					{#if !flareUpdateDraft.enabled}
@@ -1463,6 +1509,30 @@
 						<span>Force while serving</span>
 					</label>
 				</div>
+				{#if flareUpdateDraft.update_diffusion_recipes}
+					<div class="flex flex-wrap items-center gap-2.5">
+						<label class="flex items-center gap-1.5" title="Override hyperflare-diffusion-recipes repository for this run only">
+							<span>One-run diffusion:</span>
+							<input
+								type="text"
+								placeholder={flareUpdateDraft.diffusion_recipes_repo_url}
+								bind:value={flareDiffusionRepoUrlOverride}
+								class="w-72 rounded-lg border px-2 py-1 font-mono text-xs"
+								style="background: var(--c-bg); border-color: var(--c-border); color: var(--c-text)"
+							/>
+						</label>
+						<label class="flex items-center gap-1.5" title="Override hyperflare-diffusion-recipes branch for this run only">
+							<span>Branch:</span>
+							<input
+								type="text"
+								placeholder={flareUpdateDraft.diffusion_recipes_branch}
+								bind:value={flareDiffusionBranchOverride}
+								class="w-28 rounded-lg border px-2 py-1 font-mono text-xs"
+								style="background: var(--c-bg); border-color: var(--c-border); color: var(--c-text)"
+							/>
+						</label>
+					</div>
+				{/if}
 			</div>
 
 			<!-- Collapsible Default Fork & Branch Settings -->
@@ -1540,6 +1610,36 @@
 								style="background: var(--c-surface); border-color: var(--c-border); color: var(--c-text)"
 							/>
 						</label>
+						<label class="space-y-1">
+							<span style="color: var(--c-muted)">Diffusion Recipes Repo URL</span>
+							<input
+								type="text"
+								bind:value={flareUpdateDraft.diffusion_recipes_repo_url}
+								disabled={!flareUpdateDraft.update_diffusion_recipes}
+								class="w-full rounded-lg border px-2.5 py-1.5 font-mono text-xs disabled:opacity-45"
+								style="background: var(--c-surface); border-color: var(--c-border); color: var(--c-text)"
+							/>
+						</label>
+						<label class="space-y-1">
+							<span style="color: var(--c-muted)">Diffusion Recipes Branch</span>
+							<input
+								type="text"
+								bind:value={flareUpdateDraft.diffusion_recipes_branch}
+								disabled={!flareUpdateDraft.update_diffusion_recipes}
+								class="w-full rounded-lg border px-2.5 py-1.5 font-mono text-xs disabled:opacity-45"
+								style="background: var(--c-surface); border-color: var(--c-border); color: var(--c-text)"
+							/>
+						</label>
+						<label class="space-y-1">
+							<span style="color: var(--c-muted)">Diffusion Recipes Dir</span>
+							<input
+								type="text"
+								bind:value={flareUpdateDraft.diffusion_recipes_dir}
+								disabled={!flareUpdateDraft.update_diffusion_recipes}
+								class="w-full rounded-lg border px-2.5 py-1.5 font-mono text-xs disabled:opacity-45"
+								style="background: var(--c-surface); border-color: var(--c-border); color: var(--c-text)"
+							/>
+						</label>
 					</div>
 
 					<div class="flex flex-wrap items-center justify-between gap-3 pt-1">
@@ -1560,7 +1660,11 @@
 								<input type="checkbox" bind:checked={flareUpdateDraft.update_recipes} class="accent-[var(--c-cyan)]" />
 								<span>Update recipes + uv sync</span>
 							</label>
-							{#if flareUpdateDraft.update_recipes}
+							<label class="flex cursor-pointer items-center gap-1.5 select-none">
+								<input type="checkbox" bind:checked={flareUpdateDraft.update_diffusion_recipes} class="accent-[var(--c-violet)]" />
+								<span>Update diffusion recipes + uv sync</span>
+							</label>
+							{#if flareUpdateDraft.update_recipes || flareUpdateDraft.update_diffusion_recipes}
 								<label class="flex items-center gap-1.5">
 									<span style="color: var(--c-muted)">Recipes scope:</span>
 									<select
@@ -1673,6 +1777,23 @@
 								{/if}
 							</div>
 						{/if}
+						{#if rem.diffusion_recipes_checked}
+							<div class="flex items-center gap-1.5">
+								<span style="color: var(--c-muted)">Diffusion@{rem.diffusion_recipes_branch}:</span>
+								{#if rem.remote_diffusion_recipes_sha}
+									<strong style="color: var(--c-text)">{rem.remote_diffusion_recipes_sha}</strong>
+									{#if rem.diffusion_recipes_update_available === false}
+										<span style="color: var(--c-ok)">up to date</span>
+									{:else if rem.diffusion_recipes_update_available === true}
+										<span style="color: var(--c-amber)">update available</span>
+									{:else}
+										<span style="color: var(--c-muted)">partial fleet data</span>
+									{/if}
+								{:else if rem.diffusion_recipes_remote_error}
+									<span style="color: var(--c-amber)" title={rem.diffusion_recipes_remote_error}>remote unreachable</span>
+								{/if}
+							</div>
+						{/if}
 					</div>
 				{:else if flareParity.remote}
 					<div
@@ -1680,18 +1801,27 @@
 						style="background: var(--c-bg); border-color: color-mix(in srgb, var(--c-amber) 45%, transparent); color: var(--c-subtext)"
 					>
 						<span>
-							Target changed to
-							{#if !flareCoreTargetMatches}
-								core <strong style="color: var(--c-text)">{effectiveFlareCoreRepo.replace(/^https:\/\/github\.com\//, '')}@{effectiveFlareCoreBranch}</strong>
-							{/if}
-							{#if !flareCoreTargetMatches && !flareRecipesTargetMatches} and {/if}
-							{#if !flareRecipesTargetMatches}
-								recipes <strong style="color: var(--c-text)">{effectiveFlareRecipesRepo.replace(/^https:\/\/github\.com\//, '')}@{effectiveFlareRecipesBranch}</strong>
-							{/if}
-							— click <strong>Check Parity</strong> to compare against the new remote.
+							Target changed ({[
+								!flareCoreTargetMatches
+									? `core ${effectiveFlareCoreRepo.replace(/^https:\/\/github\.com\//, '')}@${effectiveFlareCoreBranch}`
+									: null,
+								!flareRecipesTargetMatches
+									? `recipes ${effectiveFlareRecipesRepo.replace(/^https:\/\/github\.com\//, '')}@${effectiveFlareRecipesBranch}`
+									: null,
+								!flareDiffusionTargetMatches
+									? `diffusion ${effectiveFlareDiffusionRepo.replace(/^https:\/\/github\.com\//, '')}@${effectiveFlareDiffusionBranch}`
+									: null
+							]
+								.filter(Boolean)
+								.join(' · ')}) — click <strong>Check Parity</strong> to compare against the new remote.
 						</span>
 					</div>
 				{/if}
+				{@const showDiffCol =
+					flareUpdateDraft.update_diffusion_recipes ||
+					Object.values(flareParity.nodes).some(
+						(n) => n?.diffusion_recipes_sha && n.diffusion_recipes_sha !== 'skipped'
+					)}
 				<div class="overflow-x-auto rounded-xl border" style="border-color: color-mix(in srgb, var(--c-border) 45%, transparent)">
 					<table class="w-full text-left font-mono text-[11px]">
 						<thead style="background: var(--c-surface-alt); color: var(--c-muted)">
@@ -1699,6 +1829,9 @@
 								<th class="px-3 py-2">Node</th>
 								<th class="px-3 py-2">Core SHA</th>
 								<th class="px-3 py-2">Recipes SHA</th>
+								{#if showDiffCol}
+									<th class="px-3 py-2">Diffusion SHA</th>
+								{/if}
 								<th class="px-3 py-2">flare --version</th>
 								<th class="px-3 py-2">selene</th>
 								<th class="px-3 py-2">flare-agent</th>
@@ -1717,6 +1850,9 @@
 										{/if}
 									</td>
 									<td class="px-3 py-1.5">{p?.recipes_sha ?? '—'}</td>
+									{#if showDiffCol}
+										<td class="px-3 py-1.5">{p?.diffusion_recipes_sha ?? '—'}</td>
+									{/if}
 									<td class="px-3 py-1.5">{p?.flare_version ?? '—'}</td>
 									<td class="px-3 py-1.5" style="color: {p?.selene_status === 'installed' ? 'var(--c-ok)' : p?.selene_status === 'skipped' ? 'var(--c-muted)' : 'var(--c-crimson)'}">
 										{p?.selene_status ?? '—'}

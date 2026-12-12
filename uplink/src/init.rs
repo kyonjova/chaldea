@@ -1783,6 +1783,7 @@ fn run_init_upgrade(
                             recipes_repo_url: recipes_url,
                             recipes_branch,
                             build_timeout_seconds: crate::flare_update::DEFAULT_BUILD_TIMEOUT_SECS,
+                            ..crate::flare_update::FlareUpdateSettings::default()
                         },
                     )?;
                     let val = toml::Value::try_from(&settings)

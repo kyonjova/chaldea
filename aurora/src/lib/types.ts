@@ -855,6 +855,8 @@ export interface RecipeCatalogItem {
 	stored_bytes?: number | null;
 	tp_sizes: number[];
 	has_engram: boolean;
+	modality?: string | null;
+	export_command?: string | null;
 	source_kind: 'main' | 'fork_new' | 'fork_override' | string;
 	source_name: string;
 	dir_name: string;
@@ -894,6 +896,7 @@ export interface CoreRepoEntry {
 	license?: string | null;
 	likes: number;
 	gated: boolean;
+	modality?: string | null;
 	platforms: string[];
 	variants: CoreBranchVariant[];
 }
@@ -1214,6 +1217,10 @@ export interface FlareUpdateSettings {
 	recipes_dir: string;
 	recipes_repo_url: string;
 	recipes_branch: string;
+	update_diffusion_recipes: boolean;
+	diffusion_recipes_dir: string;
+	diffusion_recipes_repo_url: string;
+	diffusion_recipes_branch: string;
 	build_timeout_seconds: number;
 }
 
@@ -1222,6 +1229,7 @@ export interface FlareNodeParity {
 	built_core_sha?: string | null;
 	core_branch?: string | null;
 	recipes_sha?: string | null;
+	diffusion_recipes_sha?: string | null;
 	flare_version?: string | null;
 	selene_status?: string | null;
 	agent_state?: string | null;
@@ -1260,6 +1268,11 @@ export interface FlareUpdateTarget {
 	recipes_repo_url: string;
 	recipes_branch: string;
 	pinned_recipes_sha?: string | null;
+	update_diffusion_recipes?: boolean;
+	diffusion_recipes_dir?: string;
+	diffusion_recipes_repo_url?: string;
+	diffusion_recipes_branch?: string;
+	pinned_diffusion_recipes_sha?: string | null;
 	clean_dirty: boolean;
 }
 
@@ -1296,6 +1309,12 @@ export interface FlareRemoteRevisionStatus {
 	remote_recipes_sha?: string | null;
 	recipes_update_available?: boolean | null;
 	recipes_remote_error?: string | null;
+	diffusion_recipes_checked?: boolean;
+	diffusion_recipes_repo_url?: string | null;
+	diffusion_recipes_branch?: string | null;
+	remote_diffusion_recipes_sha?: string | null;
+	diffusion_recipes_update_available?: boolean | null;
+	diffusion_recipes_remote_error?: string | null;
 }
 
 export interface FlareParityReport {
