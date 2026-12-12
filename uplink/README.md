@@ -6,8 +6,9 @@ controller host as the user who owns `~/.config/flare/`. By default
 automatically falls back to speaking HyperFlare's native encrypted Orbit wire
 protocol (v7 with v6 fallback) directly to the agents in
 `~/.config/flare/orbit.toml` when the CLI does not support `--json`
-(`orbit_backend = "wire"` skips the CLI attempt; control commands `run --name
---detach`, `stop`, and `attach` use stock `flare orbit`).
+(`orbit_backend = "wire"` skips the per-query failed CLI subprocess attempt on
+stock upstream; control commands `run --name --detach`, `stop`, and `attach` use
+stock `flare orbit`).
 
 It reads the cluster's state and metrics, starts, stops and switches saved
 groups, and streams a launch's log. Remaining work is in

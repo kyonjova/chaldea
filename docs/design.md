@@ -45,8 +45,9 @@ on `spark-0` by the operator.
    By default (`orbit_backend = "auto"`), Uplink attempts `flare orbit ... --json`
    first and automatically falls back to HyperFlare's native encrypted Orbit wire
    protocol (v7 with v6 fallback) when the CLI does not support `--json`
-   (`orbit_backend = "wire"` skips the CLI attempt entirely). No custom
-   HyperFlare fork or upstream `--json` patch is required.
+   (`orbit_backend = "wire"` skips the per-query failed CLI subprocess attempt
+   on stock upstream). No custom HyperFlare fork or upstream `--json` patch is
+   required.
 3. **It runs as the operator's user on the controller host.** Saved group
    definitions and the controller key live in `~/.config/flare/`. Uplink never
    edits `orbit.toml` directly (`--persistent` and `flare orbit rm` delegate

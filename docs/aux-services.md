@@ -18,10 +18,10 @@ HyperFlare (`NVIDIA/hyperflare-inference`) focuses on high-throughput
 **autoregressive LLM, diffusion, and omni-modal serving** (Rust/Helios +
 PyTorch/Ignition CUDA-graph compiler) for NVIDIA SM103/SM120/SM121 GPUs:
 
-- **Diffusion & Omni Models:** Upstream HyperFlare (since `#952`, commits
-  `7169a5e` / `91565ad`) serves FLARE diffusion and omni cores (`text->image`,
-  `image+text->image`, and omni generation via `/v1/images/generations` and
-  `/v1/images/edits`). Chaldea's `:7979` OpenAI router forwards those routes
+- **Diffusion & Omni Models:** Upstream HyperFlare (since `#952`, merged as
+  `7169a5e`, building on the `#950` / `91565ad` export pipeline) serves FLARE
+  diffusion and omni cores (`text->image`, `image+text->image`, and omni
+  generation via `/v1/images/generations` and `/v1/images/edits`). Chaldea's `:7979` OpenAI router forwards those routes
   and synthesizes LiteLLM-compatible `/v1/model/info` capability metadata from
   rank-0 `/v1/models`. Keep ComfyUI as an auxiliary service when you need custom
   node graphs, ControlNet/LoRA pipelines, or raw `.safetensors` checkpoints

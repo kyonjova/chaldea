@@ -539,10 +539,12 @@ impl Control {
             .map(|(op, rx, _)| (op, rx))
     }
 
+    /// Insert a new `Running` operation into `state`, release the mutex, persist to disk, and
+    /// broadcast the state transition to subscribers.
     #[allow(clippy::too_many_arguments)]
-    fn insert_running_operation(
+    fn insert_and_publish(
         &self,
-        state: &mut ControlState,
+        mut state: std::sync::MutexGuard<'_, ControlState>,
         kind: OperationKind,
         group: &str,
         stops: Vec<String>,
@@ -576,7 +578,43 @@ impl Control {
         state.current = Some(operation.clone());
         state.cancel = Some((id, tx));
         state.lease = lease;
+        drop(state);
+        self.persist_if_enabled(&operation);
+        let _ = self
+            .events
+            .send(OperationEvent::State(Box::new(operation.clone())));
         (operation, rx)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn begin_with_optional_lease(
+        &self,
+        kind: OperationKind,
+        group: &str,
+        stops: Vec<String>,
+        initial_phase: OperationPhase,
+        warning: Option<String>,
+        key: &str,
+        lease: Option<crate::api::FleetLeaseGuard>,
+    ) -> Result<(Operation, CancelRx), Box<Operation>> {
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(running) = state
+            .current
+            .as_ref()
+            .filter(|op| op.state == OperationState::Running)
+        {
+            return Err(Box::new(running.clone()));
+        }
+        Ok(self.insert_and_publish(
+            state,
+            kind,
+            group,
+            stops,
+            initial_phase,
+            warning,
+            key,
+            lease,
+        ))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -591,7 +629,7 @@ impl Control {
         key: &str,
         preempt_lease: bool,
     ) -> Result<(Operation, CancelRx, Option<crate::api::FleetLeaseHolder>), Refusal> {
-        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(running) = state
             .current
             .as_ref()
@@ -631,8 +669,8 @@ impl Control {
                 })?;
             (guard, None)
         };
-        let (operation, rx) = self.insert_running_operation(
-            &mut state,
+        let (operation, rx) = self.insert_and_publish(
+            state,
             kind,
             group,
             stops,
@@ -641,11 +679,6 @@ impl Control {
             key,
             Some(lease),
         );
-        drop(state);
-        self.persist_if_enabled(&operation);
-        let _ = self
-            .events
-            .send(OperationEvent::State(Box::new(operation.clone())));
         Ok((operation, rx, preempted))
     }
 
@@ -662,30 +695,8 @@ impl Control {
         key: &str,
         lease: crate::api::FleetLeaseGuard,
     ) -> Result<(Operation, CancelRx), Refusal> {
-        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(running) = state
-            .current
-            .as_ref()
-            .filter(|op| op.state == OperationState::Running)
-        {
-            return Err(Refusal::Busy(Box::new(running.clone())));
-        }
-        let (operation, rx) = self.insert_running_operation(
-            &mut state,
-            kind,
-            group,
-            stops,
-            initial_phase,
-            warning,
-            key,
-            Some(lease),
-        );
-        drop(state);
-        self.persist_if_enabled(&operation);
-        let _ = self
-            .events
-            .send(OperationEvent::State(Box::new(operation.clone())));
-        Ok((operation, rx))
+        self.begin_with_optional_lease(kind, group, stops, initial_phase, warning, key, Some(lease))
+            .map_err(Refusal::Busy)
     }
 
     /// Record a new operation, unless one is running; that one is returned instead.
@@ -699,30 +710,7 @@ impl Control {
         warning: Option<String>,
         key: &str,
     ) -> Result<(Operation, CancelRx), Box<Operation>> {
-        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(running) = state
-            .current
-            .as_ref()
-            .filter(|op| op.state == OperationState::Running)
-        {
-            return Err(Box::new(running.clone()));
-        }
-        let (operation, rx) = self.insert_running_operation(
-            &mut state,
-            kind,
-            group,
-            stops,
-            initial_phase,
-            warning,
-            key,
-            None,
-        );
-        drop(state);
-        self.persist_if_enabled(&operation);
-        let _ = self
-            .events
-            .send(OperationEvent::State(Box::new(operation.clone())));
-        Ok((operation, rx))
+        self.begin_with_optional_lease(kind, group, stops, initial_phase, warning, key, None)
     }
 
     /// Request cancellation of the currently running operation.
@@ -2931,25 +2919,7 @@ pub async fn fleet_down(app: &Arc<App>, key: &str) -> Result<FleetDownOutcome, R
         )));
     }
     let running_groups = holders(&ls, &[]);
-
     let mut active_workloads: Vec<String> = Vec::new();
-    for group in &running_groups {
-        if let Some((act, pend)) = app.store.activity(group)
-            && act + pend > 0
-        {
-            active_workloads.push(format!("Flare '{group}' ({act} active, {pend} queued)"));
-        }
-    }
-    let (inflight_reqs, swap_in_flight) = app.openai.in_flight_activity();
-    if inflight_reqs > 0 {
-        active_workloads.push(format!(
-            "OpenAI router ({inflight_reqs} in-flight request{})",
-            if inflight_reqs == 1 { "" } else { "s" }
-        ));
-    }
-    if swap_in_flight {
-        active_workloads.push("OpenAI router (hotswap in progress)".to_owned());
-    }
 
     let cfg_path = app.config.orbit_config.clone();
     let orbit_addrs =
@@ -2961,12 +2931,18 @@ pub async fn fleet_down(app: &Arc<App>, key: &str) -> Result<FleetDownOutcome, R
     let mut stopping_services: Vec<String> = Vec::new();
     let mut stop_services: Vec<RegisteredService> = Vec::new();
     for svc in app.services.list_configs() {
-        if svc.config.driver == crate::config::ServiceDriver::Monitor {
+        // Gate stop planning on the exact predicate `stop_service_step` executes so monitor-only
+        // services and start-only configs (such as `[comfy]` with `start` but no `stop`) are
+        // never queued for an un-stoppable step.
+        if services::lifecycle_words(&svc.config, false).is_err() {
+            tracing::debug!(
+                service = %svc.config.id,
+                "skipping un-stoppable service during fleet_down"
+            );
             continue;
         }
-        // Legacy `[comfy]` with a configured `stop` command uses `stop_comfy_step` (with drain).
-        // Monitor-only `[comfy]` (empty `stop`) is registered as `ServiceDriver::Monitor` and
-        // skipped above so we never schedule an un-stoppable service.
+        // Legacy `[comfy]` uses `stop_comfy_step` (with queue drain); `lifecycle_words` above
+        // already verified that a `stop` command is configured.
         if svc.config.id == "comfy"
             && let Some(cfg) = app.config.comfy.as_ref().filter(|c| !c.stop.is_empty())
         {
@@ -2999,26 +2975,23 @@ pub async fn fleet_down(app: &Arc<App>, key: &str) -> Result<FleetDownOutcome, R
     }
     app.store.set_services(app.services.all_statuses());
 
-    // Re-check Flare and OpenAI router activity right after service probes finish so any request
-    // that arrived during HTTP probing is caught before committing to stop.
+    // Snapshot Flare group and OpenAI router activity once after service probes finish so any
+    // request that arrived during HTTP probing is caught before committing to stop.
     for group in &running_groups {
         if let Some((act, pend)) = app.store.activity(group)
             && act + pend > 0
-            && !active_workloads
-                .iter()
-                .any(|w| w.starts_with(&format!("Flare '{group}'")))
         {
             active_workloads.push(format!("Flare '{group}' ({act} active, {pend} queued)"));
         }
     }
-    let (post_reqs, post_swap) = app.openai.in_flight_activity();
-    if post_reqs > 0 && inflight_reqs == 0 {
+    let (inflight_reqs, swap_in_flight) = app.openai.in_flight_activity();
+    if inflight_reqs > 0 {
         active_workloads.push(format!(
-            "OpenAI router ({post_reqs} in-flight request{})",
-            if post_reqs == 1 { "" } else { "s" }
+            "OpenAI router ({inflight_reqs} in-flight request{})",
+            if inflight_reqs == 1 { "" } else { "s" }
         ));
     }
-    if post_swap && !swap_in_flight {
+    if swap_in_flight {
         active_workloads.push("OpenAI router (hotswap in progress)".to_owned());
     }
 

@@ -14,7 +14,7 @@ public_url = "http://192.0.2.10:7979/v1" # operator-facing URL shown in Aurora &
 require_auth = true
 api_key_env = "CHALDEA_OPENAI_API_KEY"   # or static api_keys = ["sk-..."]
 include_http_services = false            # set true to also route kind="http" aux services
-# max_body_bytes = 33554432              # 32 MiB request limit (413 payload_too_large above)
+# max_body_bytes = 33554432              # 32 MiB request limit (larger bodies return 413 payload_too_large)
 # connect_timeout_seconds = 10           # 1..=60s upstream rank-0 TCP connect budget
 ```
 

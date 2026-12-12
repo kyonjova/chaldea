@@ -1545,9 +1545,8 @@ fn scan_local_dirs(models_dir: &Path) -> Vec<LocalModelDir> {
     out
 }
 
-/// Quote via `shell_join` because `target` comes from configured `models_dir`/`cores_dir` and may
-/// contain spaces or shell metacharacters (unlike `format_flare_download_cmd`, which embeds only
-/// charset-validated repo/branch tokens).
+/// Quote via `shell_join` because `target` is joined with configured `models_dir`/`cores_dir` and
+/// may contain spaces or shell metacharacters.
 fn format_hf_command(repo: &str, rev: &str, target: &Path) -> String {
     crate::maint::shell_join(&[
         "hf".to_owned(),

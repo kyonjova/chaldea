@@ -7088,10 +7088,38 @@ async fn fleet_down_enforces_scope_reports_active_workloads_and_unloads_idle_fle
     let (st, _) = post_json(&router, "/api/fleet/down", &read_key, "{}").await;
     assert_eq!(st, StatusCode::FORBIDDEN);
 
-    // 2. Idle cluster returns 200 with `already_idle: true`.
+    // 2. Idle cluster returns 200 with `already_idle: true` and releases its pre-acquired lease.
     let (st, body) = post_json(&router, "/api/fleet/down", &ctrl_key, "{}").await;
     assert_eq!(st, StatusCode::OK, "{body}");
     assert_eq!(body["already_idle"], true);
+    assert!(
+        app.fleet_lease.current().is_none(),
+        "already_idle must release FleetLease"
+    );
+
+    // 2b. External FleetLease holder blocks `fleet_down` with 409 `fleet is busy` BEFORE probing,
+    //     and dropping the external holder leaves no wedged lease behind (C-2).
+    {
+        let held = app
+            .fleet_lease
+            .try_acquire("maintenance", "test-upgrade")
+            .unwrap();
+        let (st, busy_lease) = post_json(&router, "/api/fleet/down", &ctrl_key, "{}").await;
+        assert_eq!(st, StatusCode::CONFLICT, "{busy_lease}");
+        assert!(
+            busy_lease["error"]
+                .as_str()
+                .unwrap_or("")
+                .contains("fleet is busy"),
+            "{busy_lease}"
+        );
+        drop(held);
+    }
+    assert!(app.fleet_lease.current().is_none());
+    let (st, after_drop) = post_json(&router, "/api/fleet/down", &ctrl_key, "{}").await;
+    assert_eq!(st, StatusCode::OK, "{after_drop}");
+    assert_eq!(after_drop["already_idle"], true);
+    assert!(app.fleet_lease.current().is_none());
 
     // 3. Start a group so the fleet has a running workload.
     let (st, start_body) = post_json(&router, "/api/groups/glm53f/start", &ctrl_key, "{}").await;
@@ -7140,22 +7168,63 @@ async fn fleet_down_enforces_scope_reports_active_workloads_and_unloads_idle_fle
             .any(|v| v.as_str().unwrap_or("").contains("glm53f")),
         "{busy_body}"
     );
+    assert!(
+        app.fleet_lease.current().is_none(),
+        "409 FleetActive must release FleetLease"
+    );
 
-    // 5. Register one controllable `command` service (mock `/health` = 200, stop touches marker)
-    //    and one `monitor` service (mock `/health` = 200): `POST /api/fleet/down` stops ONLY the
-    //    controllable service + idle `glm53f`, ignoring the monitor service, and `GET /api/metrics`
+    // 4b. Pre-header in-flight OpenAI router request blocks `fleet_down` with 409 naming
+    //     `OpenAI router`, and releases FleetLease on refusal (C-2).
+    {
+        let _inflight = app.openai.acquire_inflight("glm53f");
+        let (st, oai_busy) = post_json(&router, "/api/fleet/down", &ctrl_key, "{}").await;
+        assert_eq!(st, StatusCode::CONFLICT, "{oai_busy}");
+        assert!(
+            oai_busy["active_workloads"]
+                .as_array()
+                .is_some_and(|arr| arr
+                    .iter()
+                    .any(|v| v.as_str().unwrap_or("").contains("OpenAI router"))),
+            "{oai_busy}"
+        );
+    }
+    assert!(app.fleet_lease.current().is_none());
+
+    // 5. Register:
+    //    - one controllable `command` service (mock `/health` = 200, stop sleeps briefly & touches marker),
+    //    - one `monitor` service (mock `/health` = 200), and
+    //    - a start-only legacy `[comfy]` (non-empty `start`, empty `stop`, mock endpoints = 200).
+    //    `POST /api/fleet/down` stops ONLY `embed-svc` + idle `glm53f`, holds FleetLease while
+    //    Running, ignores both `obs-mon` and start-only `comfy` (C-1, C-2), and `GET /api/metrics`
     //    includes `services` so Aurora never clobbers the Down Fleet bar (#3, #4, #5).
     let svc_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let svc_addr = svc_listener.local_addr().unwrap();
-    let svc_router = axum::Router::new().route(
-        "/health",
-        axum::routing::get(|| async { (StatusCode::OK, "ok") }),
-    );
+    let svc_router = axum::Router::new()
+        .route(
+            "/health",
+            axum::routing::get(|| async { (StatusCode::OK, "ok") }),
+        )
+        .route(
+            "/system_stats",
+            axum::routing::get(|| async { (StatusCode::OK, r#"{"devices":[]}"#) }),
+        )
+        .route(
+            "/queue",
+            axum::routing::get(|| async {
+                (StatusCode::OK, r#"{"queue_running":[],"queue_pending":[]}"#)
+            }),
+        );
     let svc_srv = tokio::spawn(async move {
         let _ = axum::serve(svc_listener, svc_router).await;
     });
     let stop_marker = dir.join("svc-stopped");
     let mut cfg_svc = app.config.clone();
+    cfg_svc.comfy = Some(crate::config::ComfyConfig {
+        url: format!("http://{svc_addr}"),
+        start: vec!["true".into()],
+        stop: vec![],
+        ..crate::config::ComfyConfig::default()
+    });
     cfg_svc.services = vec![
         ServiceConfig {
             id: "embed-svc".into(),
@@ -7166,7 +7235,11 @@ async fn fleet_down_enforces_scope_reports_active_workloads_and_unloads_idle_fle
             url: format!("http://{svc_addr}"),
             health_path: Some("/health".into()),
             start: vec!["true".into()],
-            stop: vec!["touch".into(), stop_marker.display().to_string()],
+            stop: vec![
+                "sh".into(),
+                "-c".into(),
+                format!("sleep 0.25 && touch '{}'", stop_marker.display()),
+            ],
             ..ServiceConfig::default()
         },
         ServiceConfig {
@@ -7234,8 +7307,17 @@ async fn fleet_down_enforces_scope_reports_active_workloads_and_unloads_idle_fle
     assert_eq!(down_body["already_idle"], false);
     assert_eq!(down_body["stopping_groups"], json!(["glm53f"]));
     assert_eq!(down_body["stopping_services"], json!(["embed-svc"]));
+    assert_eq!(
+        app2.fleet_lease.current().map(|h| h.owner),
+        Some("control"),
+        "FleetLease must remain held by control while the Down Fleet operation is Running"
+    );
     let done = finished(&router2, &ctrl_key).await;
     assert_eq!(done["state"], "succeeded", "{done}");
+    assert!(
+        app2.fleet_lease.current().is_none(),
+        "FleetLease must release once Down Fleet finishes"
+    );
     assert!(
         stop_marker.exists(),
         "controllable service stop command must have executed"

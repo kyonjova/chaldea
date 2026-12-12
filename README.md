@@ -34,8 +34,8 @@ UPS battery events; and keep every node updated safely.
   (`orbit_backend = "auto"`), Uplink tries `flare orbit ... --json` first and
   automatically falls back to HyperFlare's native encrypted Orbit wire protocol
   (v7/v6) using `~/.config/flare/orbit.toml` and `controller.key` against stock
-  upstream `NVIDIA/hyperflare-inference` (`orbit_backend = "wire"` skips the
-  CLI attempt). Never edits `orbit.toml` directly (`--persistent` and
+  upstream `NVIDIA/hyperflare-inference` (set `orbit_backend = "wire"` on stock
+  upstream to skip the per-query failed CLI subprocess attempt). Never edits `orbit.toml` directly (`--persistent` and
   `flare orbit rm` delegate ownership to Flare).
 - **Deep Inference, RDMA & Prometheus Telemetry:** Direct rank-0 `/v1/models`
   and Prometheus `/metrics` scraping (step latency, per-depth MTP acceptance,

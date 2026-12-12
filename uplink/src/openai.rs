@@ -164,9 +164,11 @@ impl OpenAiRouterState {
         }
     }
 
-    /// Snapshot `(in_flight_requests, swap_in_flight)` across both pre-header per-group counters,
-    /// active streaming responses, and any in-flight hotswap. Used by `fleet_down` to refuse
-    /// unloading while proxied requests or queued hotswap waiters are active.
+    /// Snapshot `(in_flight_requests, swap_in_flight)` across pre-header per-group counters,
+    /// active streaming responses, and any in-flight hotswap. Uses `per_group.max(streams)` rather
+    /// than a sum because a streaming request holds its `InflightGuard` across the entire body and
+    /// is therefore counted in both counters, whereas pre-header/non-streaming requests appear in
+    /// only one. Used by `fleet_down` to refuse unloading while proxied requests or hotswaps run.
     pub fn in_flight_activity(&self) -> (u64, bool) {
         let streams = self.active_streams.load(Ordering::Relaxed);
         let per_group: u64 = self
@@ -232,7 +234,7 @@ impl Drop for InFlightSwapGuard {
     }
 }
 
-struct InflightGuard(Arc<AtomicU64>);
+pub(crate) struct InflightGuard(Arc<AtomicU64>);
 impl Drop for InflightGuard {
     fn drop(&mut self) {
         self.0.fetch_sub(1, Ordering::Relaxed);
@@ -302,7 +304,7 @@ impl OpenAiRouterState {
             .map_or(0, |c| c.load(Ordering::Relaxed))
     }
 
-    fn acquire_inflight(&self, group: &str) -> InflightGuard {
+    pub(crate) fn acquire_inflight(&self, group: &str) -> InflightGuard {
         let counter = {
             let mut map = self
                 .inflight_by_group
@@ -2702,9 +2704,16 @@ async fn run_hotswap_task_with_grace(
                     },
                     "busy",
                 ),
-                Refusal::FleetActive(_) => {
-                    unreachable!("fleet_down is not called from the OpenAI router")
-                }
+                Refusal::FleetActive(active) => (
+                    SwapOutcome::Busy {
+                        message: format!(
+                            "Cannot hotswap to '{target_group}': active workloads: {}",
+                            active.join(", ")
+                        ),
+                        retry_after: 15,
+                    },
+                    "busy",
+                ),
                 Refusal::AlreadyRunning(_) => unreachable!("handled above"),
                 Refusal::Unknown(msg)
                 | Refusal::State(msg)

@@ -929,9 +929,10 @@ impl Store {
 
     /// The live view plus the columns of the last `window` seconds, for one group or for all.
     ///
-    /// Holds the ingest mutex only long enough to snapshot the filtered point vectors, then builds
-    /// the columnar JSON outside the critical section so `/api/metrics` refreshes never stall
-    /// 1 Hz ingestion, control-plane busy checks, or OpenAI router lookups (CR-5).
+    /// Holds the ingest mutex only long enough to snapshot the filtered point vectors plus the
+    /// small `comfy`/`services` status snapshots, then builds the columnar JSON outside the
+    /// critical section so `/api/metrics` refreshes never stall 1 Hz ingestion, control-plane busy
+    /// checks, or OpenAI router lookups (CR-5).
     pub fn history(&self, window: u64, group: Option<&str>) -> Value {
         let (cluster, at, group_snaps, node_snaps, comfy, services, ups_live, ups_pts) = {
             let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
