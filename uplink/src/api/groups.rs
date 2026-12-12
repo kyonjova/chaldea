@@ -226,9 +226,9 @@ fn load_saved_group_commands(
 /// Saved groups with their state, and the retained runs that are no longer running.
 pub(super) async fn groups(State(app): State<Arc<App>>) -> Result<Json, ApiError> {
     let ls = app.ls().await?;
-    let orbit_addrs = crate::ssh::load_orbit_addresses(app.config.orbit_config.as_deref());
+    let orbit_addrs = crate::ssh::load_orbit_addresses(app.config.effective_orbit_config());
     let saved_cmds =
-        load_saved_group_commands(app.config.orbit_config.as_deref(), &app.flare.program);
+        load_saved_group_commands(app.config.effective_orbit_config(), &app.flare.program);
     let controller_node = infer_controller_node(&app, &ls);
     let live = app.store.live();
     let url = |raw: &Option<String>, rank0: Option<&str>| {
@@ -734,19 +734,14 @@ pub(super) async fn ping_group(
     }
 
     let saved = ls.saved.iter().find(|s| s.name == name);
-    let raw_url = app
-        .config
-        .flare_metrics_url
-        .clone()
-        .or_else(|| {
-            live_group
-                .and_then(|g| g.get("detail"))
-                .and_then(|d| d.get("url"))
-                .and_then(Value::as_str)
-                .map(str::to_owned)
-        })
+    let raw_url = live_group
+        .and_then(|g| g.get("detail"))
+        .and_then(|d| d.get("url"))
+        .and_then(Value::as_str)
+        .map(str::to_owned)
         .or_else(|| saved.and_then(|s| s.url.clone()))
         .or_else(|| app.store.group_url_hint(&name))
+        .or_else(|| app.config.flare_metrics_url.clone())
         .ok_or_else(|| {
             ApiError(
                 StatusCode::CONFLICT,
@@ -760,7 +755,7 @@ pub(super) async fn ping_group(
             format!("cannot parse group serving URL '{raw_url}'"),
         )
     })?;
-    let addrs = crate::ssh::load_orbit_addresses(app.config.orbit_config.as_deref());
+    let addrs = crate::ssh::load_orbit_addresses(app.config.effective_orbit_config());
     let controller_node = infer_controller_node(&app, &ls);
     let rank0 = ls
         .saved

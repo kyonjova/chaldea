@@ -18,7 +18,7 @@ use std::fs;
 use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -60,15 +60,7 @@ fn default_diffusion_recipes_branch() -> String {
     DEFAULT_DIFFUSION_RECIPES_BRANCH.to_owned()
 }
 
-fn now_millis() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_millis() as u64)
-}
-
-fn home_dir() -> PathBuf {
-    std::env::var_os("HOME").map_or_else(|| PathBuf::from("."), PathBuf::from)
-}
+use crate::util::{home_dir, now_millis};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -907,6 +899,10 @@ impl FlareUpdateManager {
         self.events.subscribe()
     }
 
+    pub fn subscriber_count(&self) -> usize {
+        self.events.receiver_count()
+    }
+
     fn emit_state(&self, job: &FlareUpdateJob) {
         let _ = self
             .events
@@ -1471,26 +1467,12 @@ fn spawn_helper_command(
         full.extend(phase_args.iter().cloned());
         shell_join(&full)
     };
-    let mut cmd = Command::new("ssh");
-    cmd.args([
-        "-o",
-        "BatchMode=yes",
-        "-o",
-        "ConnectTimeout=10",
-        "-o",
-        "ServerAliveInterval=15",
-        "-o",
-        "ServerAliveCountMax=3",
-        "--",
-        target,
-        "bash",
-        "-lc",
-        &remote_script,
-    ])
-    .stdin(Stdio::null())
-    .stdout(Stdio::piped())
-    .stderr(Stdio::piped())
-    .kill_on_drop(true);
+    let remote_cmdline = format!("bash -lc {}", crate::util::shell_quote(&remote_script));
+    let mut cmd = crate::ssh::build_peer_ssh_command(target, &remote_cmdline, 10, false);
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
     #[cfg(unix)]
     #[allow(unsafe_code)]
     unsafe {
@@ -2075,7 +2057,7 @@ async fn run_fleet_flare_update(
     build_timeout: Duration,
     cancel_rx: watch::Receiver<bool>,
 ) {
-    let orbit_addrs = load_orbit_addresses(app.config.ssh.orbit_config.as_deref());
+    let orbit_addrs = load_orbit_addresses(app.config.effective_orbit_config());
     let mut target = match app.flare_update.snapshot().1 {
         Some(j) if j.id == job_id => j.target,
         _ => return,
@@ -2656,7 +2638,7 @@ pub async fn verify_fleet_parity(
 
     let local_short = hostname_short();
     let (peers, controller) = resolve_target_nodes(app, &req.nodes, &local_short)?;
-    let orbit_addrs = load_orbit_addresses(app.config.ssh.orbit_config.as_deref());
+    let orbit_addrs = load_orbit_addresses(app.config.effective_orbit_config());
 
     let mut all_nodes: Vec<(String, MaintRole)> =
         peers.into_iter().map(|n| (n, MaintRole::Peer)).collect();

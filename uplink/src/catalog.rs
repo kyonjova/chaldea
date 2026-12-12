@@ -11,14 +11,12 @@ use std::fs;
 use std::io::Read;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use tokio::io::{AsyncBufReadExt, AsyncRead, BufReader};
 use tokio::process::Command;
 use tokio::sync::{Semaphore, broadcast, watch};
 
@@ -31,11 +29,7 @@ const MAX_DOWNLOAD_LOG_LINES: usize = 500;
 const MAX_HISTORY: usize = 10;
 const SIDECAR_FILE: &str = ".chaldea-source.json";
 
-fn now_millis() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_millis() as u64)
-}
+use crate::util::now_millis;
 
 // ---- Data structures ---------------------------------------------------------------------------
 
@@ -288,6 +282,7 @@ pub enum DownloadMode {
     Hf,
     Flare,
     OrbitPush,
+    Relocate,
 }
 
 impl DownloadMode {
@@ -296,6 +291,7 @@ impl DownloadMode {
             Self::Hf => "hf",
             Self::Flare => "flare",
             Self::OrbitPush => "orbit_push",
+            Self::Relocate => "relocate",
         }
     }
 }
@@ -1404,7 +1400,7 @@ const PREVIEW_MAX_DEPTH: usize = 8;
 const PREVIEW_MAX_ENTRIES: usize = 16_384;
 /// Generous safety depth cap for exact destructive-delete accounting: prevents stack/path
 /// pathology on malformed trees (symlinks are already skipped) while covering every realistic
-/// model or core directory tree (r-2).
+/// model or core directory tree.
 const EXACT_MAX_DEPTH: usize = 64;
 const PREVIEW_SAMPLE_LIMIT: usize = 8;
 
@@ -1413,7 +1409,7 @@ enum DirWalkCap {
     /// Fast bounded walk for UI previews (`dry_run`) and catalog summaries.
     Preview,
     /// Unbounded-entry non-symlink walk (safety depth cap 64) for exact `freed_bytes`
-    /// accounting on confirmed deletions and audit records (r-2).
+    /// accounting on confirmed deletions and audit records.
     Exact,
 }
 
@@ -2354,33 +2350,12 @@ pub async fn start_core_push(
     Ok(job)
 }
 
-async fn forward_dl_stream(app: Arc<App>, id: u64, stream: impl AsyncRead + Unpin) {
-    let mut reader = BufReader::new(stream);
-    let mut buf = Vec::with_capacity(512);
-    loop {
-        buf.clear();
-        match reader.read_until(b'\n', &mut buf).await {
-            Ok(0) | Err(_) => break,
-            Ok(_) => {
-                if buf.len() > 64 * 1024 {
-                    buf.truncate(64 * 1024);
-                }
-                while matches!(buf.last(), Some(b'\n' | b'\r')) {
-                    buf.pop();
-                }
-                let line = String::from_utf8_lossy(&buf).into_owned();
-                app.catalog.push_download_line(id, line);
-            }
-        }
-    }
-}
-
 async fn run_download_job(
     app: Arc<App>,
     job: DownloadJob,
     mut cancel_rx: watch::Receiver<Option<String>>,
 ) {
-    let (program_display, mut cmd) = match job.mode {
+    let (program_display, cmd) = match job.mode {
         DownloadMode::OrbitPush => {
             let mut c = Command::new(&app.flare.program);
             c.args([
@@ -2411,6 +2386,9 @@ async fn run_download_job(
             c.envs(app.flare.environment.iter().cloned());
             (app.flare.program.display().to_string(), c)
         }
+        DownloadMode::Relocate => {
+            unreachable!("relocate jobs execute through run_relocate_job")
+        }
         DownloadMode::Hf => {
             if let Err(e) = tokio::fs::create_dir_all(&job.target_dir).await {
                 let err = format!("cannot create {}: {e}", job.target_dir.display());
@@ -2435,69 +2413,34 @@ async fn run_download_job(
         }
     };
 
-    cmd.stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true);
-
-    let mut child = match cmd.spawn() {
-        Ok(c) => c,
-        Err(e) => {
-            let err = format!("cannot run {program_display}: {e}");
-            if let Some(done) =
-                app.catalog
-                    .finish_download(job.id, DownloadState::Failed, Some(err))
-            {
-                audit_catalog(&app, "download_finished", json!(done)).await;
-            }
-            return;
-        }
-    };
-
-    let out_task = tokio::spawn(forward_dl_stream(
-        app.clone(),
-        job.id,
-        child.stdout.take().expect("piped stdout"),
-    ));
-    let err_task = tokio::spawn(forward_dl_stream(
-        app.clone(),
-        job.id,
-        child.stderr.take().expect("piped stderr"),
-    ));
-
     let timeout = Duration::from_secs(app.config.catalog.timeout_seconds.max(60));
-    let sleep = tokio::time::sleep(timeout);
-    tokio::pin!(sleep);
-
-    let (normal_exit, state, error) = tokio::select! {
-        res = child.wait() => match res {
-            Ok(st) if st.success() => (true, DownloadState::Succeeded, None),
-            Ok(st) => (true, DownloadState::Failed, Some(format!("{} download exited with {st}", job.mode))),
-            Err(e) => (false, DownloadState::Failed, Some(format!("wait failed: {e}"))),
-        },
-        _ = &mut sleep => {
-            let _ = child.start_kill();
-            let _ = child.wait().await;
-            (false, DownloadState::Failed, Some(format!("download timed out after {} s", timeout.as_secs())))
-        }
-        _ = async { let _ = cancel_rx.wait_for(|v| v.is_some()).await; } => {
-            let _ = child.start_kill();
-            let _ = child.wait().await;
-            let by = cancel_rx.borrow().clone().unwrap_or_else(|| "operator".into());
-            (false, DownloadState::Cancelled, Some(format!("cancelled by {by}")))
-        }
-    };
-
-    if normal_exit {
-        let _ = tokio::time::timeout(Duration::from_secs(2), async {
-            let _ = out_task.await;
-            let _ = err_task.await;
+    let app_log = app.clone();
+    let job_id = job.id;
+    let (state, error) =
+        match crate::proc_runner::run_streaming(cmd, timeout, Some(&mut cancel_rx), move |line| {
+            app_log.catalog.push_download_line(job_id, line)
         })
-        .await;
-    } else {
-        out_task.abort();
-        err_task.abort();
-    }
+        .await
+        {
+            Ok(crate::proc_runner::RunOutcome::Exited(st)) if st.success() => {
+                (DownloadState::Succeeded, None)
+            }
+            Ok(crate::proc_runner::RunOutcome::Exited(st)) => (
+                DownloadState::Failed,
+                Some(format!("{} download exited with {st}", job.mode)),
+            ),
+            Ok(crate::proc_runner::RunOutcome::TimedOut) => (
+                DownloadState::Failed,
+                Some(format!("download timed out after {} s", timeout.as_secs())),
+            ),
+            Ok(crate::proc_runner::RunOutcome::Cancelled(by)) => {
+                (DownloadState::Cancelled, Some(format!("cancelled by {by}")))
+            }
+            Err(e) => (
+                DownloadState::Failed,
+                Some(format!("cannot run {program_display}: {e}")),
+            ),
+        };
 
     if state == DownloadState::Succeeded
         && matches!(job.mode, DownloadMode::Flare | DownloadMode::OrbitPush)
@@ -2650,7 +2593,7 @@ pub async fn delete_local_model(
         }
     }
 
-    // Refuse if a currently running Flare group (saved OR unsaved/ephemeral) uses this directory (H4).
+    // Refuse if a currently running Flare group (saved OR unsaved/ephemeral) uses this directory.
     // Fail closed if Orbit cannot be queried so we never delete an active model blind.
     // On `dry_run: true`, run every safety check without acquiring the mutating fleet lease.
     let _lease = if req.dry_run {
@@ -3637,20 +3580,79 @@ fn parse_publisher_json(raw: &str, branch: &str) -> Option<Value> {
     }))
 }
 
+fn normalize_sha256_fingerprint(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    let hex = trimmed
+        .strip_prefix("sha256:")
+        .or_else(|| trimmed.strip_prefix("SHA256:"))
+        .unwrap_or(trimmed);
+    if hex.len() == 64 && hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        Some(hex.to_ascii_lowercase())
+    } else {
+        None
+    }
+}
+
+fn collect_trust_toml_entries(
+    val: &toml::Value,
+    parent_key: Option<&str>,
+    namespaces: &mut std::collections::HashSet<String>,
+    fingerprints: &mut std::collections::HashSet<String>,
+) {
+    match val {
+        toml::Value::String(s) => {
+            if let Some(fp) = normalize_sha256_fingerprint(s) {
+                fingerprints.insert(fp);
+            }
+            if matches!(
+                parent_key,
+                Some("namespace" | "namespaces" | "publisher" | "publishers")
+            ) {
+                let ns = s.trim();
+                if !ns.is_empty() {
+                    namespaces.insert(ns.to_owned());
+                }
+            }
+        }
+        toml::Value::Array(arr) => {
+            for item in arr {
+                collect_trust_toml_entries(item, parent_key, namespaces, fingerprints);
+            }
+        }
+        toml::Value::Table(tbl) => {
+            for (k, v) in tbl {
+                let key_lower = k.to_ascii_lowercase();
+                if matches!(parent_key, Some("publishers" | "namespaces")) && v.is_table() {
+                    namespaces.insert(k.clone());
+                }
+                collect_trust_toml_entries(v, Some(key_lower.as_str()), namespaces, fingerprints);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Parse `~/.config/flare/trust.toml` with `toml::Value` and match exact 64-hex SHA-256
+/// fingerprints or exact namespace entries (never raw substring matching or comment hits).
 fn trust_toml_mentions(
     trust_raw: &str,
     namespace: Option<&str>,
     fingerprint: Option<&str>,
 ) -> bool {
-    if let Some(fp) = fingerprint {
-        let clean = fp.strip_prefix("sha256:").unwrap_or(fp);
-        if !clean.is_empty() && trust_raw.contains(clean) {
-            return true;
-        }
+    let Ok(parsed) = toml::from_str::<toml::Value>(trust_raw) else {
+        return false;
+    };
+    let mut namespaces = std::collections::HashSet::new();
+    let mut fingerprints = std::collections::HashSet::new();
+    collect_trust_toml_entries(&parsed, None, &mut namespaces, &mut fingerprints);
+
+    if let Some(fp) = fingerprint.and_then(normalize_sha256_fingerprint)
+        && fingerprints.contains(&fp)
+    {
+        return true;
     }
-    if let Some(ns) = namespace
-        && !ns.is_empty()
-        && trust_raw.contains(&format!("\"{ns}\""))
+    if let Some(ns) = namespace.map(str::trim).filter(|s| !s.is_empty())
+        && namespaces.contains(ns)
     {
         return true;
     }
@@ -3658,7 +3660,7 @@ fn trust_toml_mentions(
 }
 
 /// Check whether `dir_name` / `canon_target` is in use by ANY running Orbit group —
-/// both saved groups (`ls.saved`) AND unsaved/ephemeral launches (`ls.nodes[*].groups`) (H4).
+/// both saved groups (`ls.saved`) AND unsaved/ephemeral launches (`ls.nodes[*].groups`).
 async fn check_dir_unused_by_running_groups(
     app: &App,
     ls: &crate::flare::Ls,
@@ -3961,7 +3963,7 @@ pub fn inspect_core_manifest_capabilities(dir: &Path) -> Option<CoreModalityInfo
 ///
 /// Restricted strictly to canonical paths inside configured storage roots (`cores_dir`,
 /// `models_dir`, or Flare's local core cache) so `read`-scope keys cannot probe arbitrary
-/// filesystem locations (M1).
+/// filesystem locations.
 pub async fn inspect_core_trust(app: &App, raw_core: &str) -> Result<Value, CatalogError> {
     let trimmed = raw_core.trim();
     if trimmed.is_empty() {
@@ -4042,10 +4044,18 @@ pub async fn inspect_core_trust(app: &App, raw_core: &str) -> Result<Value, Cata
     };
     let namespace = profile.as_ref().and_then(|p| p["namespace"].as_str());
     let fingerprint = profile.as_ref().and_then(|p| p["fingerprint"].as_str());
-    let trusted = if profile.is_some() {
-        trust_toml_mentions(&trust_raw, namespace, fingerprint)
-    } else {
-        true
+    // Fail closed when `publisher.json` is present on disk but fails to parse, rather than
+    // implicitly treating malformed trust metadata as trusted.
+    let (trusted, trust_warning) = match (pub_exists, &profile) {
+        (false, _) => (true, None),
+        (true, Some(_)) => (
+            trust_toml_mentions(&trust_raw, namespace, fingerprint),
+            None,
+        ),
+        (true, None) => (
+            false,
+            Some("publisher.json exists but could not be parsed; explicit trust approval required"),
+        ),
     };
 
     let capabilities = tokio::task::spawn_blocking({
@@ -4068,6 +4078,9 @@ pub async fn inspect_core_trust(app: &App, raw_core: &str) -> Result<Value, Cata
         "trusted": trusted,
         "needs_approval": pub_exists && !trusted,
     });
+    if let Some(w) = trust_warning {
+        out["warning"] = json!(w);
+    }
     if let Some(caps) = capabilities {
         out["capabilities"] = json!(caps);
     }
@@ -4100,13 +4113,333 @@ fn build_remote_mkdir_cmd(remote_parent: &str) -> String {
     ])
 }
 
+/// Outcome of `POST /api/cores/relocate`: synchronous `200 OK` preview when `dry_run: true`,
+/// or `202 Accepted` async cancellable `DownloadJob` (streaming on `/api/downloads/stream` and
+/// holding `FleetLease` until completion/cancellation) when `dry_run: false`.
+#[derive(Debug)]
+pub enum RelocateOutcome {
+    Preview(Value),
+    Started {
+        job: Box<DownloadJob>,
+        destination: String,
+        target_node: Option<String>,
+        new_path: Option<PathBuf>,
+        new_core_ref: Option<String>,
+        delete_source: bool,
+    },
+}
+
+enum RelocateTaskPlan {
+    ColdStorage {
+        src: PathBuf,
+        dest: PathBuf,
+        dir_name: String,
+        delete_source: bool,
+    },
+    Node {
+        src: PathBuf,
+        dir_name: String,
+        target_node: String,
+        remote_parent: String,
+        candidates: Vec<String>,
+        mkdir_cmd: String,
+        delete_source: bool,
+        ssh_bin: PathBuf,
+        rsync_bin: PathBuf,
+    },
+}
+
+const RELOCATE_SSH_RSH: &str = "ssh -o BatchMode=yes -o StrictHostKeyChecking=accept-new -o ConnectTimeout=10 -o ServerAliveInterval=15 -o ServerAliveCountMax=3";
+
+async fn run_relocate_job(
+    app: Arc<App>,
+    job: DownloadJob,
+    plan: RelocateTaskPlan,
+    mut cancel_rx: watch::Receiver<Option<String>>,
+) {
+    let timeout = Duration::from_secs(app.config.catalog.timeout_seconds.max(60));
+    let job_id = job.id;
+    let key = job.requested_by.clone();
+
+    let (state, error) = match plan {
+        RelocateTaskPlan::ColdStorage {
+            src,
+            dest,
+            dir_name,
+            delete_source,
+        } => {
+            let mut cmd = Command::new("cp");
+            cmd.args(["-a", "--"]).arg(&src).arg(&dest);
+            app.catalog.push_download_line(
+                job_id,
+                format!(
+                    "[chaldea] $ cp -a -- {} {}",
+                    crate::util::shell_quote(&src.display().to_string()),
+                    crate::util::shell_quote(&dest.display().to_string())
+                ),
+            );
+            let app_log = app.clone();
+            match crate::proc_runner::run_streaming(
+                cmd,
+                timeout,
+                Some(&mut cancel_rx),
+                move |line| app_log.catalog.push_download_line(job_id, line),
+            )
+            .await
+            {
+                Ok(crate::proc_runner::RunOutcome::Exited(st)) if st.success() => {
+                    let dest_ok = tokio::fs::metadata(&dest).await.is_ok_and(|m| m.is_dir())
+                        && tokio::fs::symlink_metadata(&dest.join(&dir_name))
+                            .await
+                            .is_err();
+                    if !dest_ok {
+                        (
+                            DownloadState::Failed,
+                            Some(format!(
+                                "post-copy layout verification failed at '{}' (source preserved)",
+                                dest.display()
+                            )),
+                        )
+                    } else if delete_source {
+                        match tokio::fs::remove_dir_all(&src).await {
+                            Ok(()) => {
+                                audit_catalog(
+                                    &app,
+                                    "core_relocated",
+                                    json!({
+                                        "dir_name": dir_name,
+                                        "destination": "cold_storage",
+                                        "dest_path": dest,
+                                        "deleted_source": true,
+                                        "key": key,
+                                    }),
+                                )
+                                .await;
+                                (DownloadState::Succeeded, None)
+                            }
+                            Err(e) => (
+                                DownloadState::Failed,
+                                Some(format!("copied ok but failed removing source: {e}")),
+                            ),
+                        }
+                    } else {
+                        audit_catalog(
+                            &app,
+                            "core_relocated",
+                            json!({
+                                "dir_name": dir_name,
+                                "destination": "cold_storage",
+                                "dest_path": dest,
+                                "deleted_source": false,
+                                "key": key,
+                            }),
+                        )
+                        .await;
+                        (DownloadState::Succeeded, None)
+                    }
+                }
+                Ok(crate::proc_runner::RunOutcome::Exited(st)) => (
+                    DownloadState::Failed,
+                    Some(format!(
+                        "failed to copy '{}' to cold storage ({}): exited with {st}",
+                        dir_name,
+                        dest.display()
+                    )),
+                ),
+                Ok(crate::proc_runner::RunOutcome::TimedOut) => (
+                    DownloadState::Failed,
+                    Some(format!("relocate timed out after {} s", timeout.as_secs())),
+                ),
+                Ok(crate::proc_runner::RunOutcome::Cancelled(by)) => {
+                    (DownloadState::Cancelled, Some(format!("cancelled by {by}")))
+                }
+                Err(e) => (DownloadState::Failed, Some(format!("cp failed: {e}"))),
+            }
+        }
+        RelocateTaskPlan::Node {
+            src,
+            dir_name,
+            target_node,
+            remote_parent,
+            candidates,
+            mkdir_cmd,
+            delete_source,
+            ssh_bin,
+            rsync_bin,
+        } => {
+            let mut chosen_host: Option<String> = None;
+            let mut last_err = String::new();
+            let mut cancelled_by: Option<String> = None;
+            for candidate in &candidates {
+                if let Some(by) = cancel_rx.borrow().clone() {
+                    cancelled_by = Some(by);
+                    break;
+                }
+                let mut cmd = Command::new(&ssh_bin);
+                cmd.args([
+                    "-n",
+                    "-o",
+                    "BatchMode=yes",
+                    "-o",
+                    "StrictHostKeyChecking=accept-new",
+                    "-o",
+                    "ConnectTimeout=10",
+                    "-o",
+                    "ServerAliveInterval=15",
+                    "-o",
+                    "ServerAliveCountMax=3",
+                    "--",
+                    candidate,
+                    &mkdir_cmd,
+                ]);
+                let app_log = app.clone();
+                match crate::proc_runner::run_streaming(
+                    cmd,
+                    Duration::from_secs(30),
+                    Some(&mut cancel_rx),
+                    move |line| app_log.catalog.push_download_line(job_id, line),
+                )
+                .await
+                {
+                    Ok(crate::proc_runner::RunOutcome::Exited(status)) if status.success() => {
+                        chosen_host = Some(candidate.clone());
+                        break;
+                    }
+                    Ok(crate::proc_runner::RunOutcome::Exited(status))
+                        if status.code() == Some(255) =>
+                    {
+                        last_err = format!("ssh {candidate} transport failed (exit 255)");
+                    }
+                    Ok(crate::proc_runner::RunOutcome::Exited(status)) => {
+                        // Non-255 exit came from the remote mkdir itself (e.g. permission denied);
+                        // do not retry remaining SSH aliases.
+                        last_err = format!("ssh {candidate} mkdir exited with {status}");
+                        break;
+                    }
+                    Ok(crate::proc_runner::RunOutcome::TimedOut) => {
+                        last_err = format!("ssh {candidate} mkdir timed out after 30s");
+                    }
+                    Ok(crate::proc_runner::RunOutcome::Cancelled(by)) => {
+                        cancelled_by = Some(by);
+                        break;
+                    }
+                    Err(e) => {
+                        last_err = format!("ssh {candidate} mkdir failed: {e}");
+                        break;
+                    }
+                }
+            }
+            if let Some(by) = cancelled_by {
+                (DownloadState::Cancelled, Some(format!("cancelled by {by}")))
+            } else if let Some(ssh_host) = chosen_host {
+                let remote_dest = format!("{ssh_host}:{remote_parent}/");
+                let mut cmd = Command::new(&rsync_bin);
+                cmd.args(["-a", "-s", "--info=progress2", "-e", RELOCATE_SSH_RSH, "--"])
+                    .arg(&src)
+                    .arg(&remote_dest);
+                app.catalog.push_download_line(
+                    job_id,
+                    format!("[chaldea] rsync {} -> {}", src.display(), remote_dest),
+                );
+                let app_log = app.clone();
+                match crate::proc_runner::run_streaming(
+                    cmd,
+                    timeout,
+                    Some(&mut cancel_rx),
+                    move |line| app_log.catalog.push_download_line(job_id, line),
+                )
+                .await
+                {
+                    Ok(crate::proc_runner::RunOutcome::Exited(st)) if st.success() => {
+                        let new_core_ref = format!("{target_node}:{remote_parent}/{dir_name}");
+                        if delete_source {
+                            match tokio::fs::remove_dir_all(&src).await {
+                                Ok(()) => {
+                                    app.invalidate_cores().await;
+                                    audit_catalog(
+                                        &app,
+                                        "core_relocated",
+                                        json!({
+                                            "dir_name": dir_name,
+                                            "destination": "node",
+                                            "target_node": target_node,
+                                            "new_core_ref": new_core_ref,
+                                            "deleted_source": true,
+                                            "key": key,
+                                        }),
+                                    )
+                                    .await;
+                                    (DownloadState::Succeeded, None)
+                                }
+                                Err(e) => (
+                                    DownloadState::Failed,
+                                    Some(format!("transferred ok but failed removing source: {e}")),
+                                ),
+                            }
+                        } else {
+                            app.invalidate_cores().await;
+                            audit_catalog(
+                                &app,
+                                "core_relocated",
+                                json!({
+                                    "dir_name": dir_name,
+                                    "destination": "node",
+                                    "target_node": target_node,
+                                    "new_core_ref": new_core_ref,
+                                    "deleted_source": false,
+                                    "key": key,
+                                }),
+                            )
+                            .await;
+                            (DownloadState::Succeeded, None)
+                        }
+                    }
+                    Ok(crate::proc_runner::RunOutcome::Exited(st)) => (
+                        DownloadState::Failed,
+                        Some(format!(
+                            "rsync to '{}' failed with exit {:?}",
+                            target_node,
+                            st.code()
+                        )),
+                    ),
+                    Ok(crate::proc_runner::RunOutcome::TimedOut) => (
+                        DownloadState::Failed,
+                        Some(format!(
+                            "rsync to '{target_node}' timed out after {} s",
+                            timeout.as_secs()
+                        )),
+                    ),
+                    Ok(crate::proc_runner::RunOutcome::Cancelled(by)) => {
+                        (DownloadState::Cancelled, Some(format!("cancelled by {by}")))
+                    }
+                    Err(e) => (
+                        DownloadState::Failed,
+                        Some(format!("rsync failed (is rsync installed?): {e}")),
+                    ),
+                }
+            } else {
+                (
+                    DownloadState::Failed,
+                    Some(format!(
+                        "failed creating {remote_parent} on peer '{target_node}': {last_err}"
+                    )),
+                )
+            }
+        }
+    };
+
+    if let Some(done) = app.catalog.finish_download(job_id, state, error) {
+        audit_catalog(&app, "download_finished", json!(done)).await;
+    }
+}
+
 /// Offload a core directory from the controller's `cores_dir` to cold NFS storage (`models_dir`)
 /// or directly to a peer Spark's `cores_dir` over SSH so rank-0 NVMe does not fill up.
 pub async fn relocate_local_core(
     app: &Arc<App>,
     key: &str,
     req: RelocateCoreRequest,
-) -> Result<Value, CatalogError> {
+) -> Result<RelocateOutcome, CatalogError> {
     relocate_local_core_with_bins(app, key, req, Path::new("ssh"), Path::new("rsync")).await
 }
 
@@ -4116,7 +4449,7 @@ async fn relocate_local_core_with_bins(
     req: RelocateCoreRequest,
     ssh_bin: &Path,
     rsync_bin: &Path,
-) -> Result<Value, CatalogError> {
+) -> Result<RelocateOutcome, CatalogError> {
     if !is_valid_dir_name(&req.dir_name) {
         return Err(CatalogError::BadRequest(format!(
             "invalid core directory name '{}'",
@@ -4148,19 +4481,18 @@ async fn relocate_local_core_with_bins(
             "refusing to relocate path outside cores_dir".into(),
         ));
     }
-    let _lease = if req.dry_run {
-        None
-    } else {
-        Some(
-            app.fleet_lease
-                .try_acquire("relocate", format!("relocate {}", req.dir_name))
-                .map_err(|h| {
-                    CatalogError::Conflict(format!("fleet is busy: {} ({})", h.owner, h.reason))
-                })?,
-        )
-    };
+    // Pre-check FleetLease before running Orbit `ls` when confirming (final atomic acquisition
+    // happens under `CatalogState.downloads` mutex right before spawning the background task).
+    if !req.dry_run
+        && let Some(holder) = app.fleet_lease.current()
+    {
+        return Err(CatalogError::Conflict(format!(
+            "fleet is busy: {} ({})",
+            holder.owner, holder.reason
+        )));
+    }
 
-    // Refuse if currently in use by ANY running group (saved OR ephemeral) (H4); fail closed when
+    // Refuse if currently in use by ANY running group (saved OR ephemeral); fail closed when
     // `delete_source = true` and Orbit cannot be queried so weights are never deleted live.
     match app.ls().await {
         Ok(ls) => {
@@ -4183,356 +4515,342 @@ async fn relocate_local_core_with_bins(
         Err(_) => {}
     }
 
-    match req.destination.as_str() {
-        "cold_storage" => {
-            let dest_root = app.config.catalog.models_dir.clone();
-            let same_dir = dest_root == cores_dir
-                || tokio::fs::canonicalize(&dest_root)
+    let (task_plan, target_kind, target_dir, target_nodes, new_path, new_core_ref, target_node_out) =
+        match req.destination.as_str() {
+            "cold_storage" => {
+                let dest_root = app.config.catalog.models_dir.clone();
+                let same_dir = dest_root == cores_dir
+                    || tokio::fs::canonicalize(&dest_root)
+                        .await
+                        .ok()
+                        .is_some_and(|d| d == canon_cores_dir);
+                if same_dir {
+                    return Err(CatalogError::BadRequest(
+                        "models_dir and cores_dir are identical".into(),
+                    ));
+                }
+                let dest = dest_root.join(&req.dir_name);
+                // Refuse an already-existing destination so `cp -a src dest` can never silently nest
+                // `dest/<dir_name>` and then delete the original source.
+                if tokio::fs::symlink_metadata(&dest).await.is_ok() {
+                    return Err(CatalogError::Conflict(format!(
+                        "cold-storage destination '{}' already exists; remove it first to avoid nested directories",
+                        dest.display()
+                    )));
+                }
+                if req.dry_run {
+                    let scan_src = canon_src.clone();
+                    let scan_dest_root = dest_root.clone();
+                    let (preview, dest_free) = tokio::task::spawn_blocking(move || {
+                        let preview = scan_dir_stats(&scan_src, DirWalkCap::Preview);
+                        let (_, free) = statvfs_bytes(&scan_dest_root);
+                        (preview, free)
+                    })
                     .await
-                    .ok()
-                    .is_some_and(|d| d == canon_cores_dir);
-            if same_dir {
-                return Err(CatalogError::BadRequest(
-                    "models_dir and cores_dir are identical".into(),
-                ));
-            }
-            let dest = dest_root.join(&req.dir_name);
-            // Refuse an already-existing destination so `cp -a src dest` can never silently nest
-            // `dest/<dir_name>` and then delete the original source (M2).
-            if tokio::fs::symlink_metadata(&dest).await.is_ok() {
-                return Err(CatalogError::Conflict(format!(
-                    "cold-storage destination '{}' already exists; remove it first to avoid nested directories",
-                    dest.display()
-                )));
-            }
-            if req.dry_run {
-                let scan_src = canon_src.clone();
-                let scan_dest_root = dest_root.clone();
-                let (preview, dest_free) = tokio::task::spawn_blocking(move || {
-                    let preview = scan_dir_stats(&scan_src, DirWalkCap::Preview);
-                    let (_, free) = statvfs_bytes(&scan_dest_root);
-                    (preview, free)
-                })
-                .await
-                .unwrap_or_else(|_| (DirWalkStats::default(), None));
-                let mut warnings = Vec::new();
-                if let Some(holder) = app.fleet_lease.current() {
-                    warnings.push(format!(
-                        "fleet is currently busy: {} ({}); confirm will be blocked until it finishes",
-                        holder.owner, holder.reason
-                    ));
-                }
-                if let Some(free) = dest_free
-                    && free < preview.bytes
-                {
-                    warnings.push(format!(
-                        "cold storage free space ({:.2} GiB) is less than transfer size ({:.2} GiB)",
-                        free as f64 / (1024.0 * 1024.0 * 1024.0),
-                        preview.bytes as f64 / (1024.0 * 1024.0 * 1024.0)
-                    ));
-                }
-                if preview.truncated {
-                    warnings.push("directory walk hit preview entry/depth cap; transfer size is a lower bound".to_owned());
-                }
-                let mut commands = vec![crate::maint::shell_join(&[
-                    "cp".to_owned(),
-                    "-a".to_owned(),
-                    "--".to_owned(),
-                    src.display().to_string(),
-                    dest.display().to_string(),
-                ])];
-                if req.delete_source {
-                    commands.push(crate::maint::shell_join(&[
-                        "rm".to_owned(),
-                        "-rf".to_owned(),
+                    .unwrap_or_else(|_| (DirWalkStats::default(), None));
+                    let mut warnings = Vec::new();
+                    if let Some(holder) = app.fleet_lease.current() {
+                        warnings.push(format!(
+                            "fleet is currently busy: {} ({}); confirm will be blocked until it finishes",
+                            holder.owner, holder.reason
+                        ));
+                    }
+                    if let Some(free) = dest_free
+                        && free < preview.bytes
+                    {
+                        warnings.push(format!(
+                            "cold storage free space ({:.2} GiB) is less than transfer size ({:.2} GiB)",
+                            free as f64 / (1024.0 * 1024.0 * 1024.0),
+                            preview.bytes as f64 / (1024.0 * 1024.0 * 1024.0)
+                        ));
+                    }
+                    if preview.truncated {
+                        warnings.push("directory walk hit preview entry/depth cap; transfer size is a lower bound".to_owned());
+                    }
+                    let mut commands = vec![crate::maint::shell_join(&[
+                        "cp".to_owned(),
+                        "-a".to_owned(),
                         "--".to_owned(),
                         src.display().to_string(),
-                    ]));
+                        dest.display().to_string(),
+                    ])];
+                    if req.delete_source {
+                        commands.push(crate::maint::shell_join(&[
+                            "rm".to_owned(),
+                            "-rf".to_owned(),
+                            "--".to_owned(),
+                            src.display().to_string(),
+                        ]));
+                    }
+                    return Ok(RelocateOutcome::Preview(json!({
+                        "dry_run": true,
+                        "action": "cores_relocate",
+                        "dir_name": req.dir_name,
+                        "destination": "cold_storage",
+                        "source_path": canon_src,
+                        "dest_path": dest,
+                        "target_node": Value::Null,
+                        "new_core_ref": Value::Null,
+                        "transfer_bytes": preview.bytes,
+                        "file_count": preview.file_count,
+                        "sample_files": preview.sample_files,
+                        "delete_source": req.delete_source,
+                        "would_free_source_bytes": if req.delete_source { preview.bytes } else { 0 },
+                        "dest_free_bytes": dest_free,
+                        "commands": commands,
+                        "truncated": preview.truncated,
+                        "warnings": warnings,
+                    })));
                 }
-                return Ok(json!({
-                    "dry_run": true,
-                    "action": "cores_relocate",
-                    "dir_name": req.dir_name,
-                    "destination": "cold_storage",
-                    "source_path": canon_src,
-                    "dest_path": dest,
-                    "target_node": Value::Null,
-                    "new_core_ref": Value::Null,
-                    "transfer_bytes": preview.bytes,
-                    "file_count": preview.file_count,
-                    "sample_files": preview.sample_files,
-                    "delete_source": req.delete_source,
-                    "would_free_source_bytes": if req.delete_source { preview.bytes } else { 0 },
-                    "dest_free_bytes": dest_free,
-                    "commands": commands,
-                    "truncated": preview.truncated,
-                    "warnings": warnings,
-                }));
+                (
+                    RelocateTaskPlan::ColdStorage {
+                        src: src.clone(),
+                        dest: dest.clone(),
+                        dir_name: req.dir_name.clone(),
+                        delete_source: req.delete_source,
+                    },
+                    DownloadTarget::Models,
+                    dest.clone(),
+                    Vec::new(),
+                    Some(dest),
+                    None,
+                    None,
+                )
             }
-            let status = Command::new("cp")
-                .args(["-a", "--"])
-                .arg(&src)
-                .arg(&dest)
-                .stdin(Stdio::null())
-                .kill_on_drop(true)
-                .status()
-                .await
-                .map_err(|e| CatalogError::Internal(format!("cp failed: {e}")))?;
-            if !status.success() {
-                return Err(CatalogError::Internal(format!(
-                    "failed to copy '{}' to cold storage ({})",
-                    req.dir_name,
-                    dest.display()
-                )));
-            }
-            let dest_ok = tokio::fs::metadata(&dest).await.is_ok_and(|m| m.is_dir())
-                && tokio::fs::symlink_metadata(&dest.join(&req.dir_name))
-                    .await
-                    .is_err();
-            if !dest_ok {
-                return Err(CatalogError::Internal(format!(
-                    "post-copy layout verification failed at '{}' (source preserved)",
-                    dest.display()
-                )));
-            }
-            if req.delete_source {
-                tokio::fs::remove_dir_all(&src).await.map_err(|e| {
-                    CatalogError::Internal(format!("copied ok but failed removing source: {e}"))
-                })?;
-            }
-            audit_catalog(
-                app,
-                "core_relocated",
-                json!({
-                    "dir_name": req.dir_name,
-                    "destination": "cold_storage",
-                    "dest_path": dest,
-                    "deleted_source": req.delete_source,
-                    "key": key,
-                }),
-            )
-            .await;
-            Ok(json!({
-                "ok": true,
-                "destination": "cold_storage",
-                "new_path": dest,
-                "deleted_source": req.delete_source,
-            }))
-        }
-        "node" => {
-            let target_node = req
-                .target_node
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .ok_or_else(|| {
-                    CatalogError::BadRequest(
-                        "target_node is required when destination='node'".into(),
-                    )
-                })?;
-            if !target_node
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
-            {
-                return Err(CatalogError::BadRequest(format!(
-                    "invalid target_node '{target_node}'"
-                )));
-            }
-            if !crate::api::is_known_cluster_node(app, target_node) {
-                return Err(CatalogError::BadRequest(format!(
-                    "unknown cluster node '{target_node}'"
-                )));
-            }
-            if crate::api::is_local_node_name(target_node) {
-                return Err(CatalogError::BadRequest(format!(
-                    "target_node '{target_node}' is the local controller (already in cores_dir)"
-                )));
-            }
-            let orbit_cfg = app
-                .config
-                .ssh
-                .orbit_config
-                .clone()
-                .or_else(|| app.config.orbit_config.clone());
-            let addrs = tokio::task::spawn_blocking(move || {
-                crate::ssh::load_orbit_addresses(orbit_cfg.as_deref())
-            })
-            .await
-            .unwrap_or_default();
-            let candidates = crate::ssh::candidate_targets(target_node, &app.config.ssh, &addrs);
-            if candidates.is_empty() {
-                return Err(CatalogError::BadRequest(format!(
-                    "no SSH target candidates resolved for '{target_node}'"
-                )));
-            }
-            let remote_parent = cores_dir.display().to_string();
-            let mkdir_cmd = build_remote_mkdir_cmd(&remote_parent);
-            if req.dry_run {
-                let scan_src = canon_src.clone();
-                let preview = tokio::task::spawn_blocking(move || {
-                    scan_dir_stats(&scan_src, DirWalkCap::Preview)
+            "node" => {
+                let target_node = req
+                    .target_node
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| {
+                        CatalogError::BadRequest(
+                            "target_node is required when destination='node'".into(),
+                        )
+                    })?;
+                if !target_node
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
+                {
+                    return Err(CatalogError::BadRequest(format!(
+                        "invalid target_node '{target_node}'"
+                    )));
+                }
+                if !crate::api::is_known_cluster_node(app, target_node) {
+                    return Err(CatalogError::BadRequest(format!(
+                        "unknown cluster node '{target_node}'"
+                    )));
+                }
+                if crate::api::is_local_node_name(target_node) {
+                    return Err(CatalogError::BadRequest(format!(
+                        "target_node '{target_node}' is the local controller (already in cores_dir)"
+                    )));
+                }
+                let orbit_cfg = app.config.effective_orbit_config().map(Path::to_path_buf);
+                let addrs = tokio::task::spawn_blocking(move || {
+                    crate::ssh::load_orbit_addresses(orbit_cfg.as_deref())
                 })
                 .await
                 .unwrap_or_default();
-                let mut warnings = Vec::new();
-                if let Some(holder) = app.fleet_lease.current() {
-                    warnings.push(format!(
-                        "fleet is currently busy: {} ({}); confirm will be blocked until it finishes",
-                        holder.owner, holder.reason
-                    ));
+                let candidates =
+                    crate::ssh::candidate_targets(target_node, &app.config.ssh, &addrs);
+                if candidates.is_empty() {
+                    return Err(CatalogError::BadRequest(format!(
+                        "no SSH target candidates resolved for '{target_node}'"
+                    )));
                 }
-                if preview.truncated {
-                    warnings.push("directory walk hit preview entry/depth cap; transfer size is a lower bound".to_owned());
-                }
-                let primary_host = candidates[0].clone();
-                let remote_dest = format!("{primary_host}:{remote_parent}/");
-                let mut commands = vec![
-                    crate::maint::shell_join(&[
-                        "ssh".to_owned(),
-                        "-o".to_owned(),
-                        "BatchMode=yes".to_owned(),
-                        "-o".to_owned(),
-                        "ConnectTimeout=10".to_owned(),
-                        "--".to_owned(),
-                        primary_host,
-                        mkdir_cmd,
-                    ]),
-                    crate::maint::shell_join(&[
-                        "rsync".to_owned(),
-                        "-a".to_owned(),
-                        "-s".to_owned(),
-                        "-e".to_owned(),
-                        "ssh -o BatchMode=yes -o ConnectTimeout=10".to_owned(),
-                        "--".to_owned(),
-                        src.display().to_string(),
-                        remote_dest,
-                    ]),
-                ];
-                if req.delete_source {
-                    commands.push(crate::maint::shell_join(&[
-                        "rm".to_owned(),
-                        "-rf".to_owned(),
-                        "--".to_owned(),
-                        src.display().to_string(),
-                    ]));
-                }
+                let remote_parent = cores_dir.display().to_string();
+                let mkdir_cmd = build_remote_mkdir_cmd(&remote_parent);
                 let new_core_ref = format!("{target_node}:{remote_parent}/{}", req.dir_name);
-                return Ok(json!({
-                    "dry_run": true,
-                    "action": "cores_relocate",
-                    "dir_name": req.dir_name,
-                    "destination": "node",
-                    "source_path": canon_src,
-                    "dest_path": Value::Null,
-                    "target_node": target_node,
-                    "new_core_ref": new_core_ref,
-                    "ssh_candidates": candidates,
-                    "transfer_bytes": preview.bytes,
-                    "file_count": preview.file_count,
-                    "sample_files": preview.sample_files,
-                    "delete_source": req.delete_source,
-                    "would_free_source_bytes": if req.delete_source { preview.bytes } else { 0 },
-                    "dest_free_bytes": Value::Null,
-                    "commands": commands,
-                    "truncated": preview.truncated,
-                    "warnings": warnings,
-                }));
-            }
-            let mut chosen_host: Option<String> = None;
-            let mut last_err = String::new();
-            for candidate in &candidates {
-                let mut cmd = Command::new(ssh_bin);
-                cmd.args([
-                    "-o",
-                    "BatchMode=yes",
-                    "-o",
-                    "ConnectTimeout=10",
-                    "--",
-                    candidate,
-                    &mkdir_cmd,
-                ])
-                .stdin(Stdio::null())
-                .kill_on_drop(true);
-                match tokio::time::timeout(Duration::from_secs(30), cmd.status()).await {
-                    Ok(Ok(status)) if status.success() => {
-                        chosen_host = Some(candidate.clone());
-                        break;
+                if req.dry_run {
+                    let scan_src = canon_src.clone();
+                    let preview = tokio::task::spawn_blocking(move || {
+                        scan_dir_stats(&scan_src, DirWalkCap::Preview)
+                    })
+                    .await
+                    .unwrap_or_default();
+                    let mut warnings = Vec::new();
+                    if let Some(holder) = app.fleet_lease.current() {
+                        warnings.push(format!(
+                            "fleet is currently busy: {} ({}); confirm will be blocked until it finishes",
+                            holder.owner, holder.reason
+                        ));
                     }
-                    Ok(Ok(status)) => {
-                        last_err = format!("ssh {candidate} mkdir exited with {status}");
+                    if preview.truncated {
+                        warnings.push("directory walk hit preview entry/depth cap; transfer size is a lower bound".to_owned());
                     }
-                    Ok(Err(e)) => {
-                        last_err = format!("ssh {candidate} mkdir failed: {e}");
+                    let primary_host = candidates[0].clone();
+                    let remote_dest = format!("{primary_host}:{remote_parent}/");
+                    let mut commands = vec![
+                        crate::maint::shell_join(&[
+                            "ssh".to_owned(),
+                            "-n".to_owned(),
+                            "-o".to_owned(),
+                            "BatchMode=yes".to_owned(),
+                            "-o".to_owned(),
+                            "StrictHostKeyChecking=accept-new".to_owned(),
+                            "-o".to_owned(),
+                            "ConnectTimeout=10".to_owned(),
+                            "-o".to_owned(),
+                            "ServerAliveInterval=15".to_owned(),
+                            "-o".to_owned(),
+                            "ServerAliveCountMax=3".to_owned(),
+                            "--".to_owned(),
+                            primary_host,
+                            mkdir_cmd,
+                        ]),
+                        crate::maint::shell_join(&[
+                            "rsync".to_owned(),
+                            "-a".to_owned(),
+                            "-s".to_owned(),
+                            "--info=progress2".to_owned(),
+                            "-e".to_owned(),
+                            RELOCATE_SSH_RSH.to_owned(),
+                            "--".to_owned(),
+                            src.display().to_string(),
+                            remote_dest,
+                        ]),
+                    ];
+                    if req.delete_source {
+                        commands.push(crate::maint::shell_join(&[
+                            "rm".to_owned(),
+                            "-rf".to_owned(),
+                            "--".to_owned(),
+                            src.display().to_string(),
+                        ]));
                     }
-                    Err(_) => {
-                        last_err = format!("ssh {candidate} mkdir timed out after 30s");
-                    }
+                    return Ok(RelocateOutcome::Preview(json!({
+                        "dry_run": true,
+                        "action": "cores_relocate",
+                        "dir_name": req.dir_name,
+                        "destination": "node",
+                        "source_path": canon_src,
+                        "dest_path": Value::Null,
+                        "target_node": target_node,
+                        "new_core_ref": new_core_ref,
+                        "ssh_candidates": candidates,
+                        "transfer_bytes": preview.bytes,
+                        "file_count": preview.file_count,
+                        "sample_files": preview.sample_files,
+                        "delete_source": req.delete_source,
+                        "would_free_source_bytes": if req.delete_source { preview.bytes } else { 0 },
+                        "dest_free_bytes": Value::Null,
+                        "commands": commands,
+                        "truncated": preview.truncated,
+                        "warnings": warnings,
+                    })));
                 }
+                (
+                    RelocateTaskPlan::Node {
+                        src: src.clone(),
+                        dir_name: req.dir_name.clone(),
+                        target_node: target_node.to_owned(),
+                        remote_parent: remote_parent.clone(),
+                        candidates,
+                        mkdir_cmd,
+                        delete_source: req.delete_source,
+                        ssh_bin: ssh_bin.to_path_buf(),
+                        rsync_bin: rsync_bin.to_path_buf(),
+                    },
+                    DownloadTarget::OrbitNodes,
+                    PathBuf::from(&new_core_ref),
+                    vec![target_node.to_owned()],
+                    None,
+                    Some(new_core_ref),
+                    Some(target_node.to_owned()),
+                )
             }
-            let Some(ssh_host) = chosen_host else {
-                return Err(CatalogError::Internal(format!(
-                    "failed creating {} on peer '{}': {last_err}",
-                    remote_parent, target_node
-                )));
-            };
-            let remote_dest = format!("{ssh_host}:{remote_parent}/");
-            let copy_status = Command::new(rsync_bin)
-                .args([
-                    "-a",
-                    "-s",
-                    "-e",
-                    "ssh -o BatchMode=yes -o ConnectTimeout=10",
-                    "--",
-                ])
-                .arg(&src)
-                .arg(&remote_dest)
-                .stdin(Stdio::null())
-                .kill_on_drop(true)
-                .status()
-                .await
-                .map_err(|e| {
-                    CatalogError::Internal(format!("rsync failed (is rsync installed?): {e}"))
-                })?;
-            if !copy_status.success() {
-                return Err(CatalogError::Internal(format!(
-                    "rsync to '{}' failed with exit {:?}",
-                    target_node,
-                    copy_status.code()
+            other => {
+                return Err(CatalogError::BadRequest(format!(
+                    "invalid destination '{other}' (expected 'cold_storage' or 'node')"
                 )));
             }
-            if req.delete_source {
-                tokio::fs::remove_dir_all(&src).await.map_err(|e| {
-                    CatalogError::Internal(format!(
-                        "transferred ok but failed removing source: {e}"
-                    ))
-                })?;
-            }
-            let new_core_ref = format!("{target_node}:{}/{}", remote_parent, req.dir_name);
-            audit_catalog(
-                app,
-                "core_relocated",
-                json!({
-                    "dir_name": req.dir_name,
-                    "destination": "node",
-                    "target_node": target_node,
-                    "new_core_ref": new_core_ref,
-                    "deleted_source": req.delete_source,
-                    "key": key,
-                }),
-            )
-            .await;
-            Ok(json!({
-                "ok": true,
-                "destination": "node",
-                "target_node": target_node,
-                "new_core_ref": new_core_ref,
-                "deleted_source": req.delete_source,
-            }))
+        };
+
+    let (cancel_tx, cancel_rx) = watch::channel(None);
+    let job = {
+        let mut inner = app
+            .catalog
+            .downloads
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(cur) = inner
+            .current
+            .as_ref()
+            .filter(|j| j.state == DownloadState::Running)
+        {
+            return Err(CatalogError::Conflict(format!(
+                "download/stage job {} ({}) is already running",
+                cur.id, cur.repository
+            )));
         }
-        other => Err(CatalogError::BadRequest(format!(
-            "invalid destination '{other}' (expected 'cold_storage' or 'node')"
-        ))),
-    }
+        let lease = app
+            .fleet_lease
+            .try_acquire("relocate", format!("relocate {}", req.dir_name))
+            .map_err(|h| {
+                CatalogError::Conflict(format!("fleet is busy: {} ({})", h.owner, h.reason))
+            })?;
+        inner.next_id += 1;
+        let id = inner.next_id;
+        let job = DownloadJob {
+            id,
+            state: DownloadState::Running,
+            mode: DownloadMode::Relocate,
+            target: target_kind,
+            repository: req.dir_name.clone(),
+            revision: req.destination.clone(),
+            dir_name: req.dir_name.clone(),
+            target_dir,
+            target_nodes,
+            roce_flag: None,
+            roce_proxy: false,
+            transfer_streams: None,
+            source: Some("relocate".into()),
+            warnings: Vec::new(),
+            requested_by: key.to_owned(),
+            started_at: now_millis(),
+            finished_at: None,
+            error: None,
+            log: Vec::new(),
+        };
+        inner.current = Some(job.clone());
+        inner.cancel_tx = Some(cancel_tx);
+        inner.lease = Some(lease);
+        job
+    };
+    app.catalog.persist_latest();
+    let _ = app
+        .catalog
+        .events
+        .send(DownloadEvent::State(Box::new(job.clone())));
+    audit_catalog(
+        app,
+        "core_relocate_requested",
+        json!({
+            "job": job.id,
+            "dir_name": req.dir_name,
+            "destination": req.destination,
+            "target_node": target_node_out,
+            "delete_source": req.delete_source,
+            "key": key,
+        }),
+    )
+    .await;
+
+    tokio::spawn(run_relocate_job(
+        app.clone(),
+        job.clone(),
+        task_plan,
+        cancel_rx,
+    ));
+    Ok(RelocateOutcome::Started {
+        job: Box::new(job),
+        destination: req.destination,
+        target_node: target_node_out,
+        new_path,
+        new_core_ref,
+        delete_source: req.delete_source,
+    })
 }
 
 fn extract_per_node_mem_bytes(live: &Value) -> Option<u64> {
@@ -6244,8 +6562,8 @@ flare run JMNI-Labs/Qwen3.8-Flash-Next-CSF-QAD-FLARE@gb10-tp2 \
             "expected local controller error, got {err:?}"
         );
 
-        // 4. Cold storage relocation copies directory and removes source when requested.
-        let res = relocate_local_core(
+        // 4. Cold storage relocation runs as an async cancellable job and removes source when requested.
+        let outcome = relocate_local_core(
             &app,
             "ops",
             RelocateCoreRequest {
@@ -6258,7 +6576,24 @@ flare run JMNI-Labs/Qwen3.8-Flash-Next-CSF-QAD-FLARE@gb10-tp2 \
         )
         .await
         .unwrap();
-        assert_eq!(res["ok"], true);
+        let job_id = match outcome {
+            RelocateOutcome::Started { job, .. } => job.id,
+            RelocateOutcome::Preview(_) => panic!("expected Started outcome"),
+        };
+        let mut finished_job = None;
+        for _ in 0..100 {
+            let (cur, _) = app.catalog.download_snapshot();
+            if let Some(j) = cur
+                && j.id == job_id
+                && j.state != DownloadState::Running
+            {
+                finished_job = Some(j);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        let done = finished_job.expect("relocate job should finish");
+        assert_eq!(done.state, DownloadState::Succeeded, "{done:?}");
         assert!(!cores_dir.join("demo-core").exists());
         assert_eq!(
             fs::read(models_dir.join("demo-core/weights.bin")).unwrap(),
@@ -6324,7 +6659,7 @@ flare run JMNI-Labs/Qwen3.8-Flash-Next-CSF-QAD-FLARE@gb10-tp2 \
         let flare = crate::flare::Flare::cli(cfg.flare.clone(), None, Vec::new());
         let app = Arc::new(App::new(cfg, flare, store, keys, None, state_dir));
 
-        let res = relocate_local_core_with_bins(
+        let outcome = relocate_local_core_with_bins(
             &app,
             "ops",
             RelocateCoreRequest {
@@ -6339,8 +6674,27 @@ flare run JMNI-Labs/Qwen3.8-Flash-Next-CSF-QAD-FLARE@gb10-tp2 \
         )
         .await
         .unwrap();
-        assert_eq!(res["ok"], true);
-        assert_eq!(res["target_node"], "spark-1");
+        let (job_id, target_node) = match outcome {
+            RelocateOutcome::Started {
+                job, target_node, ..
+            } => (job.id, target_node),
+            RelocateOutcome::Preview(_) => panic!("expected Started outcome"),
+        };
+        assert_eq!(target_node.as_deref(), Some("spark-1"));
+        let mut finished_job = None;
+        for _ in 0..100 {
+            let (cur, _) = app.catalog.download_snapshot();
+            if let Some(j) = cur
+                && j.id == job_id
+                && j.state != DownloadState::Running
+            {
+                finished_job = Some(j);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        let done = finished_job.expect("relocate node job should finish");
+        assert_eq!(done.state, DownloadState::Succeeded, "{done:?}");
         assert!(!cores_dir.join("demo-core").exists());
 
         let ssh_calls = fs::read_to_string(&ssh_log).unwrap();
@@ -6361,7 +6715,10 @@ flare run JMNI-Labs/Qwen3.8-Flash-Next-CSF-QAD-FLARE@gb10-tp2 \
         );
 
         let rsync_call = fs::read_to_string(&rsync_log).unwrap();
-        assert!(rsync_call.contains("-a -s -e ssh -o BatchMode=yes -o ConnectTimeout=10 --"));
+        assert!(
+            rsync_call.contains("-a -s --info=progress2 -e ssh -o BatchMode=yes -o StrictHostKeyChecking=accept-new -o ConnectTimeout=10 -o ServerAliveInterval=15 -o ServerAliveCountMax=3 --"),
+            "unexpected rsync args: {rsync_call}"
+        );
         assert!(rsync_call.contains(&format!("spark-1:{}/", cores_dir.display())));
 
         // Verify fail-closed when delete_source = true and Orbit (`flare ls`) is unavailable.
@@ -6444,7 +6801,7 @@ flare run JMNI-Labs/Qwen3.8-Flash-Next-CSF-QAD-FLARE@gb10-tp2 \
         // Sanity check valid expression with constants.
         assert_eq!(eval_py_int("BASE * 4 + 16", &consts), Some(4112));
 
-        // Wire-format serialization round-trip pins every DownloadJob enum string (CR-16).
+        // Wire-format serialization round-trip pins every DownloadJob enum string.
         for (state, expected) in [
             (DownloadState::Running, "\"running\""),
             (DownloadState::Succeeded, "\"succeeded\""),
@@ -7011,5 +7368,56 @@ RECIPE = Recipe(
         assert_eq!(core_unmatched.modality.as_deref(), Some("diffusion"));
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn trust_toml_enforces_exact_64hex_and_fails_closed_on_malformed_publisher_json() {
+        let fp = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let trust_toml = format!(
+            "# namespace = \"revoked-lab\"\n[publishers.trusted_lab]\nnamespace = \"trusted-lab\"\nfingerprints = [\"sha256:{fp}\"]\n"
+        );
+        // Short / 1-char fingerprint and commented namespace must never match.
+        assert!(!trust_toml_mentions(&trust_toml, None, Some("a")));
+        assert!(!trust_toml_mentions(&trust_toml, None, Some("01234567")));
+        assert!(!trust_toml_mentions(&trust_toml, Some("revoked-lab"), None));
+        assert!(!trust_toml_mentions(&trust_toml, Some("trusted"), None));
+        // Exact 64-hex fingerprint (with or without sha256: prefix) and exact namespace match.
+        assert!(trust_toml_mentions(&trust_toml, None, Some(fp)));
+        assert!(trust_toml_mentions(
+            &trust_toml,
+            None,
+            Some(&format!("SHA256:{}", fp.to_ascii_uppercase()))
+        ));
+        assert!(trust_toml_mentions(&trust_toml, Some("trusted-lab"), None));
+
+        // Malformed publisher.json on disk must fail closed (`trusted: false, needs_approval: true`).
+        let dir =
+            std::env::temp_dir().join(format!("chaldea-trust-failclosed-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let cores_dir = dir.join("cores");
+        let core_dir = cores_dir.join("corrupt-core");
+        fs::create_dir_all(&core_dir).unwrap();
+        fs::write(core_dir.join("publisher.json"), "{not valid json").unwrap();
+        let mut keys = crate::keys::Keys::open(&dir).unwrap();
+        let _ = keys.create("ops").unwrap();
+        let mut cfg = crate::config::Config::default();
+        cfg.catalog.cores_dir = Some(cores_dir.clone());
+        let flare = crate::flare::Flare::cli(cfg.flare.clone(), None, Vec::new());
+        let app = Arc::new(App::new(
+            cfg,
+            flare,
+            Arc::new(Store::new()),
+            keys,
+            None,
+            dir.join("state"),
+        ));
+        let res = inspect_core_trust(&app, &core_dir.display().to_string())
+            .await
+            .unwrap();
+        assert_eq!(res["has_publisher_json"], true);
+        assert_eq!(res["trusted"], false);
+        assert_eq!(res["needs_approval"], true);
+        assert!(res["warning"].as_str().is_some_and(|w| !w.is_empty()));
+        let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -9,6 +9,7 @@ use crate::keys::KeyScope;
 use axum::extract::{Extension, Query, State};
 use axum::http::StatusCode;
 use axum::response::sse::{Event, KeepAlive, Sse};
+use axum::response::{IntoResponse, Response};
 use futures_util::{Stream, StreamExt};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -159,14 +160,36 @@ pub(super) async fn relocate_core(
     State(app): State<Arc<App>>,
     Extension(KeyName(key)): Extension<KeyName>,
     bytes: axum::body::Bytes,
-) -> Result<Json, ApiError> {
+) -> Result<Response, ApiError> {
     let req: catalog::RelocateCoreRequest = serde_json::from_slice(&bytes).map_err(|e| {
         ApiError(
             StatusCode::BAD_REQUEST,
             format!("invalid request body: {e}"),
         )
     })?;
-    Ok(Json(catalog::relocate_local_core(&app, &key, req).await?))
+    match catalog::relocate_local_core(&app, &key, req).await? {
+        catalog::RelocateOutcome::Preview(v) => Ok((StatusCode::OK, Json(v)).into_response()),
+        catalog::RelocateOutcome::Started {
+            job,
+            destination,
+            target_node,
+            new_path,
+            new_core_ref,
+            delete_source,
+        } => Ok((
+            StatusCode::ACCEPTED,
+            Json(json!({
+                "ok": true,
+                "job": job,
+                "destination": destination,
+                "target_node": target_node,
+                "new_path": new_path,
+                "new_core_ref": new_core_ref,
+                "deleted_source": delete_source,
+            })),
+        )
+            .into_response()),
+    }
 }
 
 pub(super) async fn delete_model(
@@ -327,20 +350,8 @@ async fn run_flare_models_on_node(
 
     let mut last_err = format!("no SSH candidates for node {node_name}");
     for target in candidates {
-        let mut cmd = tokio::process::Command::new("ssh");
-        cmd.args([
-            "-o",
-            "BatchMode=yes",
-            "-o",
-            "ConnectTimeout=5",
-            "-o",
-            "StrictHostKeyChecking=accept-new",
-            "--",
-            &target,
-            &remote_cmd,
-        ])
-        .stdin(std::process::Stdio::null())
-        .kill_on_drop(true);
+        let mut cmd = crate::ssh::build_peer_ssh_command(&target, &remote_cmd, 5, false);
+        cmd.stdin(std::process::Stdio::null()).kill_on_drop(true);
         match tokio::time::timeout(timeout, cmd.output()).await {
             Ok(Ok(out)) => {
                 if out.status.code() == Some(255) {

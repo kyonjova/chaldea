@@ -10,7 +10,7 @@
 //! the metrics stream). A switch stops the groups holding the target's nodes first.
 
 use std::collections::VecDeque;
-use std::process::{ExitStatus, Stdio};
+use std::process::ExitStatus;
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -18,7 +18,6 @@ use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use tokio::io::{AsyncBufReadExt, AsyncRead, BufReader};
 use tokio::process::Command;
 use tokio::sync::{broadcast, watch};
 
@@ -379,16 +378,12 @@ impl Default for Control {
     }
 }
 
-fn now_millis() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_millis() as u64)
-}
+use crate::util::now_millis;
 
 impl Control {
     /// Load any persisted last operation from `state_directory/last-operation.json`.
     /// If Uplink restarted while an operation was `"running"`, reconcile it to `"failed"` /
-    /// `"interrupted"` so its log and outcome are never silently lost (CR-8).
+    /// `"interrupted"` so its log and outcome are never silently lost.
     /// Legacy fallback strings written by pre-CR-16 Uplink (`kind: "operation"`, `phase: "unknown"`,
     /// `"cancelled"`, `"failed"`) are recovered with a warning rather than discarded; if the file
     /// is structurally unreadable, a warning is logged and any top-level `id` is still salvaged to
@@ -461,7 +456,7 @@ impl Control {
     }
 
     /// Mark any still-running operation as interrupted right before Uplink exits so its
-    /// retained log and outcome survive the restart (CR-8).
+    /// retained log and outcome survive the restart.
     pub fn mark_shutdown_interrupted(&self) {
         let updated = {
             let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -896,23 +891,6 @@ async fn audit(app: &App, operation: &Operation, event: &str) {
     app.record_audit("control", line).await;
 }
 
-async fn forward(
-    app: Arc<App>,
-    id: u64,
-    stream: impl AsyncRead + Unpin,
-    lines: Arc<Mutex<VecDeque<String>>>,
-) {
-    let mut reader = BufReader::new(stream).lines();
-    while let Ok(Some(line)) = reader.next_line().await {
-        app.control.log(id, line.clone());
-        let mut collected = lines.lock().unwrap_or_else(|e| e.into_inner());
-        if collected.len() == LOG_LINES {
-            collected.pop_front();
-        }
-        collected.push_back(line);
-    }
-}
-
 fn cancelled_by(cancel: &CancelRx) -> Option<String> {
     cancel.borrow().clone()
 }
@@ -922,106 +900,37 @@ fn cancelled_by(cancel: &CancelRx) -> Option<String> {
 async fn run_logged(
     app: &Arc<App>,
     id: u64,
-    mut command: Command,
+    command: Command,
     what: &str,
     timeout: Duration,
     cancel: Option<&mut CancelRx>,
 ) -> Result<(ExitStatus, Vec<String>), StepError> {
-    if let Some(rx) = cancel.as_deref()
-        && let Some(by) = cancelled_by(rx)
-    {
-        return Err(StepError::Cancelled(by));
-    }
-    command
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true);
-    // Isolate child in its own process group so timeout/cancellation can kill descendant processes
-    // cleanly without affecting Uplink (H3). On normal exit we keep detached daemons (e.g. ComfyUI)
-    // running and instead bound stdout/stderr reader draining below.
-    // SAFETY: `setpgid(0, 0)` is async-signal-safe and runs between fork and exec.
-    unsafe {
-        command.pre_exec(|| {
-            let _ = libc::setpgid(0, 0);
-            Ok(())
-        });
-    }
-    let mut child = command
-        .spawn()
-        .map_err(|error| StepError::Failed(format!("cannot run {what}: {error}")))?;
-    let child_pgid = child.id().and_then(|pid| i32::try_from(pid).ok());
     let lines = Arc::new(Mutex::new(VecDeque::new()));
-    let readers = [
-        tokio::spawn(forward(
-            app.clone(),
-            id,
-            child.stdout.take().expect("piped"),
-            lines.clone(),
-        )),
-        tokio::spawn(forward(
-            app.clone(),
-            id,
-            child.stderr.take().expect("piped"),
-            lines.clone(),
-        )),
-    ];
-    let wait_outcome: Result<std::io::Result<ExitStatus>, StepError> = match cancel {
-        Some(rx) => tokio::select! {
-            res = tokio::time::timeout(timeout, child.wait()) => match res {
-                Ok(status) => Ok(status),
-                Err(_) => Err(StepError::Failed(format!(
-                    "{what} did not finish within {} s",
-                    timeout.as_secs()
-                ))),
-            },
-            val = rx.wait_for(Option::is_some) => {
-                let by = val
-                    .ok()
-                    .and_then(|v| v.clone())
-                    .unwrap_or_else(|| "operator".to_owned());
-                Err(StepError::Cancelled(by))
-            }
-        },
-        None => match tokio::time::timeout(timeout, child.wait()).await {
-            Ok(status) => Ok(status),
-            Err(_) => Err(StepError::Failed(format!(
-                "{what} did not finish within {} s",
-                timeout.as_secs()
-            ))),
-        },
-    };
-    let status = match wait_outcome {
-        Ok(status) => status.map_err(|error| StepError::Failed(format!("{what}: {error}")))?,
-        Err(err) => {
-            if let Some(pgid) = child_pgid {
-                // SAFETY: signals the isolated process group created via `setpgid(0, 0)`.
-                unsafe {
-                    let _ = libc::kill(-pgid, libc::SIGKILL);
-                }
-            }
-            let _ = child.start_kill();
-            let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
-            for reader in &readers {
-                reader.abort();
-            }
-            return Err(err);
+    let app_log = app.clone();
+    let lines_log = lines.clone();
+    let outcome = crate::proc_runner::run_streaming(command, timeout, cancel, move |line| {
+        app_log.control.log(id, line.clone());
+        let mut collected = lines_log.lock().unwrap_or_else(|e| e.into_inner());
+        if collected.len() == LOG_LINES {
+            collected.pop_front();
         }
-    };
-    // Bound post-exit reader draining so a detached descendant that inherited stdout/stderr cannot
-    // wedge the Control serializer forever (H3).
-    const READER_DRAIN_GRACE: Duration = Duration::from_secs(2);
-    for mut reader in readers {
-        if tokio::time::timeout(READER_DRAIN_GRACE, &mut reader)
-            .await
-            .is_err()
-        {
-            reader.abort();
+        collected.push_back(line);
+    })
+    .await
+    .map_err(|error| StepError::Failed(format!("{what}: {error}")))?;
+
+    match outcome {
+        crate::proc_runner::RunOutcome::Exited(status) => {
+            let collected: Vec<String> =
+                std::mem::take(&mut *lines.lock().unwrap_or_else(|e| e.into_inner())).into();
+            Ok((status, collected))
         }
+        crate::proc_runner::RunOutcome::TimedOut => Err(StepError::Failed(format!(
+            "{what} did not finish within {} s",
+            timeout.as_secs()
+        ))),
+        crate::proc_runner::RunOutcome::Cancelled(by) => Err(StepError::Cancelled(by)),
     }
-    let lines: Vec<String> =
-        std::mem::take(&mut *lines.lock().unwrap_or_else(|e| e.into_inner())).into();
-    Ok((status, lines))
 }
 
 fn last_error(lines: &[String]) -> &str {
@@ -1666,7 +1575,7 @@ async fn drain_comfy_step(
                 );
                 return Ok(());
             }
-            return Err(StepError::Failed(format!(
+            return Err(StepError::DrainTimeout(format!(
                 "ComfyUI drain timed out after {} s with {} running and {} pending job(s)",
                 timeout.as_secs(),
                 st.running,
@@ -1699,20 +1608,201 @@ async fn drain_comfy_step(
     }
 }
 
-/// Plan of steps executed by `carry`.
-#[derive(Default)]
-struct Plan {
+/// Wait for a registered `ServiceKind::Comfy` peer/local service's queue to empty before stop.
+async fn drain_comfy_service_step(
+    app: &Arc<App>,
+    id: u64,
+    svc: &RegisteredService,
+    drain: DrainPolicy,
+    cancel: &mut CancelRx,
+) -> Result<(), StepError> {
+    let cfg_path = app
+        .config
+        .effective_orbit_config()
+        .map(std::path::Path::to_path_buf);
+    let orbit_addrs =
+        tokio::task::spawn_blocking(move || crate::ssh::load_orbit_addresses(cfg_path.as_deref()))
+            .await
+            .unwrap_or_default();
+    let initial = services::probe_once(svc, &orbit_addrs).await;
+    app.services.set_status(initial.clone());
+    if !initial.busy || initial.state == "stopped" {
+        return Ok(());
+    }
+    app.control.phase(id, OperationPhase::Draining);
+    app.control.log(
+        id,
+        format!(
+            "draining service '{}': {} running, {} pending (timeout {} s)",
+            svc.config.id,
+            initial.running,
+            initial.pending,
+            drain.timeout.as_secs()
+        ),
+    );
+    let started = Instant::now();
+    let deadline = started + drain.timeout;
+    loop {
+        if let Some(by) = cancelled_by(cancel) {
+            return Err(StepError::Cancelled(by));
+        }
+        let st = services::probe_once(svc, &orbit_addrs).await;
+        app.services.set_status(st.clone());
+        if !st.busy || st.state == "stopped" {
+            return Ok(());
+        }
+        if Instant::now() >= deadline {
+            if drain.force_after_drain {
+                app.control.log(
+                    id,
+                    format!(
+                        "service '{}' drain timed out after {} s; forcing stop",
+                        svc.config.id,
+                        drain.timeout.as_secs()
+                    ),
+                );
+                return Ok(());
+            }
+            return Err(StepError::DrainTimeout(format!(
+                "service '{}' drain timed out after {} s with {} running and {} pending job(s)",
+                svc.config.id,
+                drain.timeout.as_secs(),
+                st.running,
+                st.pending
+            )));
+        }
+        tokio::select! {
+            _ = tokio::time::sleep(Duration::from_secs(1)) => {}
+            val = cancel.wait_for(Option::is_some) => {
+                let by = val
+                    .ok()
+                    .and_then(|v| v.clone())
+                    .unwrap_or_else(|| "operator".to_owned());
+                return Err(StepError::Cancelled(by));
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct DrainPolicy {
+    timeout: Duration,
+    force_after_drain: bool,
+}
+
+impl DrainPolicy {
+    fn from_opts(opts: StopDrain) -> Option<Self> {
+        opts.drain.then(|| Self {
+            timeout: opts.timeout(),
+            force_after_drain: opts.force,
+        })
+    }
+}
+
+/// Ordered stop half of an operation (ComfyUI + services first, Flare groups second).
+#[derive(Clone, Debug, Default)]
+struct PlannedStop {
+    groups: Vec<String>,
+    services: Vec<RegisteredService>,
+    comfy: bool,
+    drain: Option<DrainPolicy>,
+}
+
+impl PlannedStop {
+    fn service_ids(&self) -> Vec<String> {
+        let mut ids = Vec::with_capacity(self.services.len() + usize::from(self.comfy));
+        if self.comfy {
+            ids.push("comfy".to_owned());
+        }
+        for svc in &self.services {
+            ids.push(svc.config.id.clone());
+        }
+        ids
+    }
+}
+
+#[derive(Clone, Debug)]
+struct StartSpec {
     nodes: Vec<String>,
-    stop_comfy_first: bool,
-    stop_services: Vec<RegisteredService>,
     start_flare: bool,
     custom_run_args: Option<Vec<String>>,
     start_comfy_after: bool,
-    purge_only: bool,
-    service_start: Option<RegisteredService>,
-    drain: bool,
-    drain_timeout: Duration,
-    force_after_drain: bool,
+}
+
+/// Sum-type plan of steps executed by `carry`, making invalid flag combinations unrepresentable.
+#[derive(Clone, Debug)]
+enum Plan {
+    Stop(PlannedStop),
+    Start(StartSpec),
+    Full { stop: PlannedStop, start: StartSpec },
+    ServiceStart { service: Box<RegisteredService> },
+    ComfyStart,
+    Purge { nodes: Vec<String> },
+}
+
+async fn run_planned_stop(
+    app: &Arc<App>,
+    id: u64,
+    stop: &PlannedStop,
+    cancel: &mut CancelRx,
+) -> Result<(), StepError> {
+    if stop.comfy
+        && let Some(cfg) = app.config.comfy.as_ref()
+    {
+        if let Some(drain) = stop.drain {
+            drain_comfy_step(app, id, cfg, drain.timeout, drain.force_after_drain, cancel).await?;
+        }
+        stop_comfy_step(app, id, cfg, cancel).await?;
+    }
+    for svc in &stop.services {
+        if svc.config.kind == crate::config::ServiceKind::Comfy
+            && let Some(drain) = stop.drain
+        {
+            drain_comfy_service_step(app, id, svc, drain, cancel).await?;
+        }
+        stop_service_step(app, id, svc, cancel).await?;
+    }
+    for name in &stop.groups {
+        if let Some(drain) = stop.drain {
+            drain_group_step(
+                app,
+                id,
+                name,
+                drain.timeout,
+                drain.force_after_drain,
+                cancel,
+            )
+            .await?;
+        }
+        stop_group(app, id, name, cancel).await?;
+    }
+    Ok(())
+}
+
+async fn run_start_spec(
+    app: &Arc<App>,
+    id: u64,
+    group: &str,
+    start: &StartSpec,
+    cancel: &mut CancelRx,
+) -> Result<(), StepError> {
+    if start.start_flare {
+        start_group(
+            app,
+            id,
+            group,
+            &start.nodes,
+            start.custom_run_args.as_deref(),
+            cancel,
+        )
+        .await?;
+    }
+    if start.start_comfy_after
+        && let Some(cfg) = app.config.comfy.as_ref()
+    {
+        start_comfy_step(app, id, cfg, cancel).await?;
+    }
+    Ok(())
 }
 
 /// Carry an operation to its end and record the result.
@@ -1720,102 +1810,52 @@ async fn carry(app: Arc<App>, operation: Operation, plan: Plan, mut cancel: Canc
     let id = operation.id;
     audit(&app, &operation, "requested").await;
     let result = async {
-        if plan.stop_comfy_first
-            && let Some(cfg) = app.config.comfy.as_ref()
-        {
-            if plan.drain {
-                drain_comfy_step(
+        match &plan {
+            Plan::Stop(stop) => run_planned_stop(&app, id, stop, &mut cancel).await?,
+            Plan::Start(start) => {
+                run_start_spec(&app, id, &operation.group, start, &mut cancel).await?;
+            }
+            Plan::Full { stop, start } => {
+                run_planned_stop(&app, id, stop, &mut cancel).await?;
+                run_start_spec(&app, id, &operation.group, start, &mut cancel).await?;
+            }
+            Plan::ServiceStart { service } => {
+                start_service_step(&app, id, service, &mut cancel).await?;
+            }
+            Plan::ComfyStart => {
+                if let Some(cfg) = app.config.comfy.as_ref() {
+                    start_comfy_step(&app, id, cfg, &mut cancel).await?;
+                }
+            }
+            Plan::Purge { nodes } => {
+                let (program, arguments) = app.config.pre_start.split_first().ok_or_else(|| {
+                    StepError::Failed("pre_start is not configured in uplink.toml".into())
+                })?;
+                app.control.phase(id, OperationPhase::Preparing);
+                app.control
+                    .log(id, format!("$ {}", app.config.pre_start.join(" ")));
+                let mut command = Command::new(program);
+                command
+                    .args(arguments)
+                    .env("CHALDEA_GROUP", &operation.group)
+                    .env("CHALDEA_NODES", nodes.join(" "));
+                let timeout = Duration::from_secs(app.config.pre_start_timeout_seconds);
+                let (status, lines) = run_logged(
                     &app,
                     id,
-                    cfg,
-                    plan.drain_timeout,
-                    plan.force_after_drain,
-                    &mut cancel,
+                    command,
+                    "cluster cache purge",
+                    timeout,
+                    Some(&mut cancel),
                 )
                 .await?;
+                if !status.success() {
+                    return Err(StepError::Failed(format!(
+                        "cluster cache purge failed ({status}): {}",
+                        last_error(&lines)
+                    )));
+                }
             }
-            stop_comfy_step(&app, id, cfg, &mut cancel).await?;
-        }
-        for svc in &plan.stop_services {
-            stop_service_step(&app, id, svc, &mut cancel).await?;
-        }
-        for name in &operation.stops {
-            if plan.drain {
-                drain_group_step(
-                    &app,
-                    id,
-                    name,
-                    plan.drain_timeout,
-                    plan.force_after_drain,
-                    &mut cancel,
-                )
-                .await?;
-            }
-            stop_group(&app, id, name, &mut cancel).await?;
-        }
-        if operation.kind == OperationKind::Stop {
-            if plan.drain {
-                drain_group_step(
-                    &app,
-                    id,
-                    &operation.group,
-                    plan.drain_timeout,
-                    plan.force_after_drain,
-                    &mut cancel,
-                )
-                .await?;
-            }
-            stop_group(&app, id, &operation.group, &mut cancel).await?;
-        }
-        if let Some(svc) = &plan.service_start {
-            start_service_step(&app, id, svc, &mut cancel).await?;
-            return Ok(());
-        }
-        if plan.purge_only {
-            let (program, arguments) = app.config.pre_start.split_first().ok_or_else(|| {
-                StepError::Failed("pre_start is not configured in uplink.toml".into())
-            })?;
-            app.control.phase(id, OperationPhase::Preparing);
-            app.control
-                .log(id, format!("$ {}", app.config.pre_start.join(" ")));
-            let mut command = Command::new(program);
-            command
-                .args(arguments)
-                .env("CHALDEA_GROUP", &operation.group)
-                .env("CHALDEA_NODES", plan.nodes.join(" "));
-            let timeout = Duration::from_secs(app.config.pre_start_timeout_seconds);
-            let (status, lines) = run_logged(
-                &app,
-                id,
-                command,
-                "cluster cache purge",
-                timeout,
-                Some(&mut cancel),
-            )
-            .await?;
-            if !status.success() {
-                return Err(StepError::Failed(format!(
-                    "cluster cache purge failed ({status}): {}",
-                    last_error(&lines)
-                )));
-            }
-            return Ok(());
-        }
-        if plan.start_flare {
-            start_group(
-                &app,
-                id,
-                &operation.group,
-                &plan.nodes,
-                plan.custom_run_args.as_deref(),
-                &mut cancel,
-            )
-            .await?;
-        }
-        if plan.start_comfy_after
-            && let Some(cfg) = app.config.comfy.as_ref()
-        {
-            start_comfy_step(&app, id, cfg, &mut cancel).await?;
         }
         Ok(())
     }
@@ -2278,13 +2318,7 @@ async fn start_service_step(
 ) -> Result<(), StepError> {
     let cfg: &ServiceConfig = &svc.config;
     let words = services::lifecycle_words(cfg, true).map_err(StepError::Failed)?;
-    let orbit_addrs = crate::ssh::load_orbit_addresses(
-        app.config
-            .ssh
-            .orbit_config
-            .as_deref()
-            .or(app.config.orbit_config.as_deref()),
-    );
+    let orbit_addrs = crate::ssh::load_orbit_addresses(app.config.effective_orbit_config());
     let node = services::effective_node(cfg);
     let candidates =
         services::wrap_for_node_candidates(&node, &words, &app.config.ssh, &orbit_addrs)
@@ -2365,13 +2399,7 @@ async fn stop_service_step(
 ) -> Result<(), StepError> {
     let cfg: &ServiceConfig = &svc.config;
     let words = services::lifecycle_words(cfg, false).map_err(StepError::Failed)?;
-    let orbit_addrs = crate::ssh::load_orbit_addresses(
-        app.config
-            .ssh
-            .orbit_config
-            .as_deref()
-            .or(app.config.orbit_config.as_deref()),
-    );
+    let orbit_addrs = crate::ssh::load_orbit_addresses(app.config.effective_orbit_config());
     let node = services::effective_node(cfg);
     let candidates =
         services::wrap_for_node_candidates(&node, &words, &app.config.ssh, &orbit_addrs)
@@ -2429,13 +2457,7 @@ pub async fn service_start(app: &Arc<App>, id: &str, key: &str) -> Result<Operat
     if let Err(err) = services::lifecycle_words(&svc.config, true) {
         return Err(Refusal::BadRequest(err));
     }
-    let orbit_addrs = crate::ssh::load_orbit_addresses(
-        app.config
-            .ssh
-            .orbit_config
-            .as_deref()
-            .or(app.config.orbit_config.as_deref()),
-    );
+    let orbit_addrs = crate::ssh::load_orbit_addresses(app.config.effective_orbit_config());
     let st = services::probe_once(&svc, &orbit_addrs).await;
     app.services.set_status(st.clone());
     app.store.set_services(app.services.all_statuses());
@@ -2451,9 +2473,8 @@ pub async fn service_start(app: &Arc<App>, id: &str, key: &str) -> Result<Operat
         None,
         key,
     )?;
-    let plan = Plan {
-        service_start: Some(svc),
-        ..Plan::default()
+    let plan = Plan::ServiceStart {
+        service: Box::new(svc),
     };
     tokio::spawn(carry(app.clone(), operation.clone(), plan, cancel_rx));
     Ok(operation)
@@ -2490,13 +2511,7 @@ async fn service_stop_inner(
     if let Err(err) = services::lifecycle_words(&svc.config, false) {
         return Err(Refusal::BadRequest(err));
     }
-    let orbit_addrs = crate::ssh::load_orbit_addresses(
-        app.config
-            .ssh
-            .orbit_config
-            .as_deref()
-            .or(app.config.orbit_config.as_deref()),
-    );
+    let orbit_addrs = crate::ssh::load_orbit_addresses(app.config.effective_orbit_config());
     let st = services::probe_once(&svc, &orbit_addrs).await;
     app.services.set_status(st.clone());
     app.store.set_services(app.services.all_statuses());
@@ -2532,10 +2547,10 @@ async fn service_stop_inner(
         )
         .await;
     }
-    let plan = Plan {
-        stop_services: vec![svc],
-        ..Plan::default()
-    };
+    let plan = Plan::Stop(PlannedStop {
+        services: vec![svc],
+        ..PlannedStop::default()
+    });
     tokio::spawn(carry(app.clone(), operation.clone(), plan, cancel_rx));
     Ok(operation)
 }
@@ -2688,13 +2703,34 @@ async fn request_inner(
         )
         .await;
     }
-    let plan = Plan {
-        nodes,
-        start_flare: kind != OperationKind::Stop,
-        drain: opts.drain,
-        drain_timeout: opts.timeout(),
-        force_after_drain: opts.force,
-        ..Plan::default()
+    let drain = DrainPolicy::from_opts(opts);
+    let plan = if kind == OperationKind::Stop {
+        Plan::Stop(PlannedStop {
+            groups: vec![operation.group.clone()],
+            drain,
+            ..PlannedStop::default()
+        })
+    } else if operation.stops.is_empty() {
+        Plan::Start(StartSpec {
+            nodes,
+            start_flare: true,
+            custom_run_args: None,
+            start_comfy_after: false,
+        })
+    } else {
+        Plan::Full {
+            stop: PlannedStop {
+                groups: operation.stops.clone(),
+                drain,
+                ..PlannedStop::default()
+            },
+            start: StartSpec {
+                nodes,
+                start_flare: true,
+                custom_run_args: None,
+                start_comfy_after: false,
+            },
+        }
     };
     tokio::spawn(carry(app.clone(), operation.clone(), plan, cancel_rx));
     Ok(operation)
@@ -2727,10 +2763,7 @@ pub async fn comfy_start(app: &Arc<App>, key: &str) -> Result<Operation, Refusal
         None,
         key,
     )?;
-    let plan = Plan {
-        start_comfy_after: true,
-        ..Plan::default()
-    };
+    let plan = Plan::ComfyStart;
     tokio::spawn(carry(app.clone(), operation.clone(), plan, cancel_rx));
     Ok(operation)
 }
@@ -2787,10 +2820,10 @@ async fn comfy_stop_inner(
         )
         .await;
     }
-    let plan = Plan {
-        stop_comfy_first: true,
-        ..Plan::default()
-    };
+    let plan = Plan::Stop(PlannedStop {
+        comfy: true,
+        ..PlannedStop::default()
+    });
     tokio::spawn(carry(app.clone(), operation.clone(), plan, cancel_rx));
     Ok(operation)
 }
@@ -2861,12 +2894,12 @@ pub async fn full_start(
         warning,
         key,
     )?;
-    let plan = Plan {
+    let plan = Plan::Start(StartSpec {
         nodes: saved.nodes.clone(),
         start_flare: !flare_running,
+        custom_run_args: None,
         start_comfy_after: !comfy_ready,
-        ..Plan::default()
-    };
+    });
     tokio::spawn(carry(app.clone(), operation.clone(), plan, cancel_rx));
     Ok(operation)
 }
@@ -2901,110 +2934,39 @@ pub async fn fleet_down(app: &Arc<App>, key: &str) -> Result<FleetDownOutcome, R
             reason: h.reason,
         })?;
 
-    app.invalidate().await;
-    let ls = app
-        .ls()
+    let snap = crate::workload::snapshot_live(app, true)
         .await
         .map_err(|error| Refusal::State(format!("cannot list the groups: {error}")))?;
-    let unreachable: Vec<String> = ls
-        .nodes
-        .iter()
-        .filter(|n| !n.reachable)
-        .map(|n| n.name.clone())
-        .collect();
-    if !unreachable.is_empty() {
+    if !snap.unreachable_nodes.is_empty() {
         return Err(Refusal::State(format!(
             "cannot verify idle state while node(s) are unreachable: {}",
-            unreachable.join(", ")
+            snap.unreachable_nodes.join(", ")
         )));
     }
-    let running_groups = holders(&ls, &[]);
-    let mut active_workloads: Vec<String> = Vec::new();
-
-    let cfg_path = app.config.orbit_config.clone();
-    let orbit_addrs =
-        tokio::task::spawn_blocking(move || crate::ssh::load_orbit_addresses(cfg_path.as_deref()))
-            .await
-            .unwrap_or_default();
-
-    let mut comfy_running = false;
-    let mut stopping_services: Vec<String> = Vec::new();
-    let mut stop_services: Vec<RegisteredService> = Vec::new();
-    for svc in app.services.list_configs() {
-        // Gate stop planning on the exact predicate `stop_service_step` executes so monitor-only
-        // services and start-only configs (such as `[comfy]` with `start` but no `stop`) are
-        // never queued for an un-stoppable step.
-        if services::lifecycle_words(&svc.config, false).is_err() {
-            tracing::debug!(
-                service = %svc.config.id,
-                "skipping un-stoppable service during fleet_down"
-            );
-            continue;
-        }
-        // Legacy `[comfy]` uses `stop_comfy_step` (with queue drain); `lifecycle_words` above
-        // already verified that a `stop` command is configured.
-        if svc.config.id == "comfy"
-            && let Some(cfg) = app.config.comfy.as_ref().filter(|c| !c.stop.is_empty())
-        {
-            let st = comfy::probe_once(cfg).await;
-            app.store.set_comfy(st.clone());
-            if st.busy {
-                active_workloads.push(format!(
-                    "ComfyUI ({} running, {} queued)",
-                    st.running, st.pending
-                ));
-            }
-            if st.state != "stopped" {
-                comfy_running = true;
-                stopping_services.push("comfy".to_owned());
-            }
-            continue;
-        }
-        let st = services::probe_once(&svc, &orbit_addrs).await;
-        app.services.set_status(st.clone());
-        if st.busy {
-            active_workloads.push(format!(
-                "service '{}' ({} running, {} queued)",
-                svc.config.id, st.running, st.pending
-            ));
-        }
-        if st.state != "stopped" {
-            stopping_services.push(svc.config.id.clone());
-            stop_services.push(svc);
-        }
-    }
-    app.store.set_services(app.services.all_statuses());
-
-    // Snapshot Flare group and OpenAI router activity once after service probes finish so any
-    // request that arrived during HTTP probing is caught before committing to stop.
-    for group in &running_groups {
-        if let Some((act, pend)) = app.store.activity(group)
-            && act + pend > 0
-        {
-            active_workloads.push(format!("Flare '{group}' ({act} active, {pend} queued)"));
-        }
-    }
-    let (inflight_reqs, swap_in_flight) = app.openai.in_flight_activity();
-    if inflight_reqs > 0 {
-        active_workloads.push(format!(
-            "OpenAI router ({inflight_reqs} in-flight request{})",
-            if inflight_reqs == 1 { "" } else { "s" }
-        ));
-    }
-    if swap_in_flight {
-        active_workloads.push("OpenAI router (hotswap in progress)".to_owned());
-    }
-
+    let active_workloads = snap.active_traffic_reasons();
     if !active_workloads.is_empty() {
         return Err(Refusal::FleetActive(active_workloads));
     }
-    if running_groups.is_empty() && !comfy_running && stop_services.is_empty() {
+    if !snap.has_any_stoppable_or_group() {
         return Ok(FleetDownOutcome::AlreadyIdle);
     }
 
-    let initial_phase = if comfy_running {
+    let running_groups = snap.all_group_names();
+    // Use a short non-forced graceful drain as defense-in-depth in case a direct `:7777` request
+    // lands between the final idle check and `stop_group`.
+    let planned_stop = PlannedStop {
+        groups: running_groups.clone(),
+        services: snap.stoppable_services,
+        comfy: snap.comfy_running,
+        drain: Some(DrainPolicy {
+            timeout: Duration::from_secs(5),
+            force_after_drain: false,
+        }),
+    };
+    let stopping_services = planned_stop.service_ids();
+    let initial_phase = if planned_stop.comfy {
         OperationPhase::StoppingComfy
-    } else if !stop_services.is_empty() {
+    } else if !planned_stop.services.is_empty() {
         OperationPhase::StoppingService
     } else {
         OperationPhase::Stopping
@@ -3018,17 +2980,12 @@ pub async fn fleet_down(app: &Arc<App>, key: &str) -> Result<FleetDownOutcome, R
         key,
         lease,
     )?;
-    // Use a short non-forced graceful drain as defense-in-depth in case a direct `:7777` request
-    // lands between the final idle check and `stop_group`.
-    let plan = Plan {
-        stop_comfy_first: comfy_running,
-        stop_services,
-        drain: true,
-        drain_timeout: Duration::from_secs(5),
-        force_after_drain: false,
-        ..Plan::default()
-    };
-    tokio::spawn(carry(app.clone(), operation.clone(), plan, cancel_rx));
+    tokio::spawn(carry(
+        app.clone(),
+        operation.clone(),
+        Plan::Stop(planned_stop),
+        cancel_rx,
+    ));
     Ok(FleetDownOutcome::Started(Box::new(FleetDownPlan {
         operation,
         stopping_groups: running_groups,
@@ -3087,13 +3044,12 @@ pub async fn full_stop(app: &Arc<App>, key: &str, opts: StopDrain) -> Result<Ope
         None,
         key,
     )?;
-    let plan = Plan {
-        stop_comfy_first: comfy_running,
-        drain: opts.drain,
-        drain_timeout: opts.timeout(),
-        force_after_drain: opts.force,
-        ..Plan::default()
-    };
+    let plan = Plan::Stop(PlannedStop {
+        groups: operation.stops.clone(),
+        comfy: comfy_running,
+        drain: DrainPolicy::from_opts(opts),
+        ..PlannedStop::default()
+    });
     tokio::spawn(carry(app.clone(), operation.clone(), plan, cancel_rx));
     Ok(operation)
 }
@@ -3163,15 +3119,19 @@ pub async fn full_restart(
         warning,
         key,
     )?;
-    let plan = Plan {
-        nodes: saved.nodes.clone(),
-        stop_comfy_first: comfy_running,
-        start_flare: true,
-        start_comfy_after: true,
-        drain: opts.drain,
-        drain_timeout: opts.timeout(),
-        force_after_drain: opts.force,
-        ..Plan::default()
+    let plan = Plan::Full {
+        stop: PlannedStop {
+            groups: operation.stops.clone(),
+            comfy: comfy_running,
+            drain: DrainPolicy::from_opts(opts),
+            ..PlannedStop::default()
+        },
+        start: StartSpec {
+            nodes: saved.nodes.clone(),
+            start_flare: true,
+            custom_run_args: None,
+            start_comfy_after: true,
+        },
     };
     tokio::spawn(carry(app.clone(), operation.clone(), plan, cancel_rx));
     Ok(operation)
@@ -3949,12 +3909,12 @@ pub async fn launch_custom(
         app.store
             .set_group_url_hint(name.to_owned(), format!("http://{rank0}:{port}"));
     }
-    let plan = Plan {
+    let plan = Plan::Start(StartSpec {
         nodes: built.nodes,
         start_flare: true,
         custom_run_args: Some(built.args),
-        ..Plan::default()
-    };
+        start_comfy_after: false,
+    });
     tokio::spawn(carry(app.clone(), operation.clone(), plan, cancel_rx));
     Ok(LaunchResult::Started(Box::new(operation)))
 }
@@ -3990,11 +3950,7 @@ pub async fn purge_cluster(app: &Arc<App>, key: &str) -> Result<Operation, Refus
         None,
         key,
     )?;
-    let plan = Plan {
-        nodes,
-        purge_only: true,
-        ..Plan::default()
-    };
+    let plan = Plan::Purge { nodes };
     tokio::spawn(carry(app.clone(), operation.clone(), plan, cancel_rx));
     Ok(operation)
 }
@@ -4090,7 +4046,7 @@ mod tests {
                 "group x-1 started; once loaded, rank zero on spark-0 serves spark-0:7777".into()
             ]),
             None,
-            "bare host:port without http:// scheme must be rejected (N-12)"
+            "bare host:port without http:// scheme must be rejected"
         );
         assert_eq!(started_launch(&lines[..2]), None);
         assert_eq!(
@@ -4628,7 +4584,7 @@ mod tests {
             );
         }
 
-        // Wire-format serialization round-trip pins every closed enum string (CR-16).
+        // Wire-format serialization round-trip pins every closed enum string.
         for (kind, expected) in [
             (OperationKind::Start, "\"start\""),
             (OperationKind::Stop, "\"stop\""),

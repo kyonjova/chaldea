@@ -140,11 +140,7 @@ fn canonicalize_suite(raw: &str) -> Option<&'static str> {
     None
 }
 
-fn now_millis() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_millis() as u64)
-}
+use crate::util::now_millis;
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct BenchmarkEvalOptions {
@@ -1960,7 +1956,7 @@ pub async fn start(
         && host != "127.0.0.1"
         && host != "localhost"
     {
-        let addrs = crate::ssh::load_orbit_addresses(app.config.orbit_config.as_deref());
+        let addrs = crate::ssh::load_orbit_addresses(app.config.effective_orbit_config());
         if let Some(ip) = addrs.get(&host) {
             url = format!("http://{ip}:{port}");
         }

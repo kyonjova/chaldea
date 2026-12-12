@@ -13,6 +13,7 @@ mod comfy;
 mod config;
 mod config_tui;
 mod control;
+mod daemon;
 mod flare;
 mod flare_update;
 mod gateway;
@@ -26,6 +27,7 @@ mod nvml;
 mod observability;
 mod openai;
 mod orbit;
+mod proc_runner;
 mod prom;
 mod prompt;
 mod quiet_hours;
@@ -36,9 +38,10 @@ mod tls;
 mod tools;
 mod tui;
 mod ups;
+mod util;
+mod workload;
 
 use std::fs;
-use std::io::Write;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -448,90 +451,12 @@ enum KeyCommand {
     Revoke { name: String },
 }
 
-fn pid_file(state_dir: &Path) -> PathBuf {
-    state_dir.join("uplink.pid")
-}
-
-fn log_file(state_dir: &Path) -> PathBuf {
-    state_dir.join("uplink.log")
-}
-
-/// Extract Linux `/proc/<pid>/stat` field 22 (`starttime` in clock ticks since boot),
-/// handling process names (`comm`) that contain spaces or parentheses (CR-7).
-fn parse_proc_stat_starttime(stat: &str) -> Option<u64> {
-    let (_, rest) = stat.rsplit_once(')')?;
-    // Field 3 (`state`) is index 0 in `rest.split_whitespace()`, so field 22 is index 19.
-    rest.split_whitespace().nth(19)?.parse::<u64>().ok()
-}
-
-fn proc_start_time(pid: i32) -> Option<u64> {
-    let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
-    parse_proc_stat_starttime(&stat)
-}
-
-fn write_pid_file(state_dir: &Path) -> std::io::Result<()> {
-    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-
-    config::ensure_private_dir_0700(state_dir)?;
-    let pid = std::process::id() as i32;
-    let content = match proc_start_time(pid) {
-        Some(start) => format!("{pid} {start}\n"),
-        None => format!("{pid}\n"),
-    };
-    let path = pid_file(state_dir);
-    let mut file = fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .mode(0o600)
-        .open(&path)?;
-    file.write_all(content.as_bytes())?;
-    let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o600));
-    Ok(())
-}
-
-fn parse_pid_file_contents(raw: &str) -> Option<(i32, Option<u64>)> {
-    let mut parts = raw.split_whitespace();
-    let pid = parts.next()?.parse::<i32>().ok()?;
-    let start = parts.next().and_then(|s| s.parse::<u64>().ok());
-    Some((pid, start))
-}
-
-fn proc_matches_chaldea_uplink(pid: i32, expected_start: Option<u64>) -> bool {
-    let Ok(name) = fs::read_to_string(format!("/proc/{pid}/comm")) else {
-        return false;
-    };
-    if name.trim() != "chaldea" {
-        return false;
-    }
-    if let Some(expected) = expected_start
-        && proc_start_time(pid) != Some(expected)
-    {
-        return false;
-    }
-    // Note: intentionally do NOT compare `/proc/<pid>/exe` against `std::env::current_exe()`
-    // of the calling CLI (Q-1): operators routinely run `uplink status`/`stop` from a build
-    // tree binary while the daemon runs from `~/.local/bin/chaldea`. Checking `/proc/<pid>/comm`
-    // plus the 64-bit boot-relative `starttime` already defeats PID reuse.
-    // For legacy plain-PID files without a recorded start time, also confirm `uplink` in cmdline
-    // so `chaldea top` or `chaldea doctor` can never be signalled on PID reuse.
-    if expected_start.is_none()
-        && let Ok(cmdline) = fs::read(format!("/proc/{pid}/cmdline"))
-    {
-        let has_uplink = cmdline.split(|&b| b == 0).any(|arg| arg == b"uplink");
-        if !has_uplink {
-            return false;
-        }
-    }
-    true
-}
-
-/// The process the pid file names, when it is verified to be the live `chaldea uplink` daemon (CR-7).
-fn running_pid(state_dir: &Path) -> Option<i32> {
-    let raw = fs::read_to_string(pid_file(state_dir)).ok()?;
-    let (pid, expected_start) = parse_pid_file_contents(&raw)?;
-    proc_matches_chaldea_uplink(pid, expected_start).then_some(pid)
-}
+use daemon::{log_file, pid_file, running_pid, write_pid_file};
+#[cfg(test)]
+use daemon::{
+    parse_pid_file_contents, parse_proc_stat_starttime, proc_matches_chaldea_uplink,
+    proc_start_time,
+};
 
 fn key(directory: &Path, command: KeyCommand) -> Result<(), Failure> {
     let mut keys = Keys::open(directory)?;
@@ -989,7 +914,7 @@ fn detach(config_dir: Option<&Path>, state_dir: &Path, uplink: &Uplink) -> Resul
         .map(|p| format!("127.0.0.1:{p}"))
         .or_else(|| listen.strip_prefix("[::]:").map(|p| format!("[::1]:{p}")))
         .unwrap_or_else(|| listen.clone());
-    // Poll PID registration + listening socket up to 10s instead of sleeping a fixed 800ms (CR-6):
+    // Poll PID registration + listening socket up to 10s instead of sleeping a fixed 800ms:
     // fast startups return in ~100–200ms while slow `flare --version` + bind failures are caught.
     let deadline = std::time::Instant::now() + Duration::from_secs(10);
     let mut ready = false;
@@ -1044,7 +969,7 @@ fn detach(config_dir: Option<&Path>, state_dir: &Path, uplink: &Uplink) -> Resul
 
 /// Supervise a long-lived background task: catches panics and unexpected exits, logs them,
 /// and restarts with bounded exponential backoff (1s..30s) so no telemetry/watcher loop can
-/// die silently (CR-15). Dropping or aborting the returned handle aborts the active child task.
+/// die silently. Dropping or aborting the returned handle aborts the active child task.
 fn spawn_supervised<F, Fut>(
     name: &'static str,
     self_metrics: Arc<observability::SelfMetrics>,
@@ -1210,11 +1135,12 @@ async fn serve(directory: PathBuf, state_dir: PathBuf, uplink: Uplink) -> Result
             move || metrics::supervise(flare.clone(), store.clone()),
         ));
     }
+    let orbit_config = config.effective_orbit_config().map(Path::to_path_buf);
     {
         let flare = flare.clone();
         let store = store.clone();
         let prom_url = config.flare_metrics_url.clone();
-        let orbit_cfg = config.orbit_config.clone();
+        let orbit_cfg = orbit_config.clone();
         supervised_tasks.push(spawn_supervised("prom", self_metrics.clone(), move || {
             prom::supervise(
                 flare.clone(),
@@ -1227,23 +1153,18 @@ async fn serve(directory: PathBuf, state_dir: PathBuf, uplink: Uplink) -> Result
     let local_stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let local_sampler = metrics::spawn_local_sampler(store.clone(), local_stop.clone());
     if config.ssh.enabled {
-        let ssh_cfg = config.ssh.clone();
+        let mut ssh_cfg = config.ssh.clone();
+        if ssh_cfg.orbit_config.is_none() {
+            ssh_cfg.orbit_config = orbit_config.clone();
+        }
         let store = store.clone();
         supervised_tasks.push(spawn_supervised("ssh", self_metrics.clone(), move || {
             ssh::supervise(ssh_cfg.clone(), store.clone())
         }));
     }
-    if let Some(comfy_cfg) = config.comfy.clone() {
-        let store = store.clone();
-        supervised_tasks.push(spawn_supervised("comfy", self_metrics.clone(), move || {
-            comfy::supervise(comfy_cfg.clone(), store.clone())
-        }));
-    }
-    let orbit_config = config
-        .ssh
-        .orbit_config
-        .clone()
-        .or_else(|| config.orbit_config.clone());
+    // Legacy `[comfy]` is synthesized into `ServiceRegistry` (`id = "comfy"`) and polled by
+    // `services::supervise`, which also mirrors its status into `Store::comfy()` — avoiding a
+    // second parallel 2 s HTTP poller.
     let app = Arc::new(
         api::App::new(
             config,

@@ -1,6 +1,5 @@
 import type { RequestEvent } from '@sveltejs/kit';
 import { isMockMode } from './auth';
-import { handleMockApi } from './mock';
 
 function uplinkBaseUrl(): string {
 	return (process.env.UPLINK_URL?.trim() || 'http://127.0.0.1:7575').replace(/\/+$/, '');
@@ -16,6 +15,7 @@ function uplinkApiKey(): string {
  */
 export async function proxyToUplink(event: RequestEvent, subpath: string): Promise<Response> {
 	if (isMockMode()) {
+		const { handleMockApi } = await import('./mock');
 		return handleMockApi(event, subpath);
 	}
 

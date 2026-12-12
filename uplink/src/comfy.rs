@@ -3,18 +3,14 @@
 //! Runs only when `[comfy]` is configured in `uplink.toml`. Uplink drives the operator's `comfy`
 //! script for start/stop and reads live state directly from ComfyUI's own HTTP API.
 
-use std::path::Path;
-use std::sync::Arc;
 use std::time::Duration;
 
 use serde::Serialize;
 use serde_json::Value;
 
 use crate::config::ComfyConfig;
-use crate::metrics::Store;
 
 const PROBE_TIMEOUT: Duration = Duration::from_millis(1500);
-const POLL_INTERVAL: Duration = Duration::from_secs(2);
 const MAX_COMFY_PROBE_BYTES: usize = 1024 * 1024;
 
 #[derive(Clone, Debug, Serialize, PartialEq, Eq)]
@@ -36,11 +32,7 @@ pub struct ComfyState {
     pub checked_at: u64,
 }
 
-fn now_millis() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_millis() as u64)
-}
+use crate::util::now_millis;
 
 async fn http_get_json(url: &str, path: &str) -> Option<Value> {
     let base = url.trim().trim_end_matches('/');
@@ -69,21 +61,7 @@ async fn http_get_json(url: &str, path: &str) -> Option<Value> {
     .flatten()
 }
 
-fn pid_alive(pid_file: &Path) -> bool {
-    let Ok(text) = std::fs::read_to_string(pid_file) else {
-        return false;
-    };
-    let Ok(pid) = text.trim().parse::<u32>() else {
-        return false;
-    };
-    if pid == 0 {
-        return false;
-    }
-    match std::fs::read(format!("/proc/{pid}/cmdline")) {
-        Ok(cmdline) => !cmdline.is_empty(),
-        Err(_) => false,
-    }
-}
+use crate::util::pid_file_alive as pid_alive;
 
 /// Probe ComfyUI once (`/system_stats`, `/queue`, and optional `pid_file`).
 pub async fn probe_once(config: &ComfyConfig) -> ComfyState {
@@ -159,15 +137,6 @@ pub async fn probe_once(config: &ComfyConfig) -> ComfyState {
             .and_then(|d| d.get("torch_vram_free"))
             .and_then(Value::as_u64),
         checked_at,
-    }
-}
-
-/// Background poller updating `Store` with ComfyUI's state every two seconds.
-pub async fn supervise(config: ComfyConfig, store: Arc<Store>) {
-    loop {
-        let state = probe_once(&config).await;
-        store.set_comfy(state);
-        tokio::time::sleep(POLL_INTERVAL).await;
     }
 }
 

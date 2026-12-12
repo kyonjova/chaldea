@@ -7414,3 +7414,114 @@ async fn fleet_down_enforces_scope_reports_active_workloads_and_unloads_idle_fle
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn phase35_start_only_service_does_not_block_maintenance_and_relocate_returns_202_job() {
+    let dir = std::env::temp_dir().join(format!("chaldea-phase35-reg-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let cores_dir = dir.join("cores");
+    let cold_dir = dir.join("cold");
+    std::fs::create_dir_all(cores_dir.join("demo-core")).unwrap();
+    std::fs::write(cores_dir.join("demo-core/weights.bin"), b"weights").unwrap();
+    std::fs::create_dir_all(&cold_dir).unwrap();
+
+    let svc_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let svc_addr = svc_listener.local_addr().unwrap();
+    let svc_router = axum::Router::new().route(
+        "/health",
+        axum::routing::get(|| async { (StatusCode::OK, "ok") }),
+    );
+    let svc_srv = tokio::spawn(async move {
+        let _ = axum::serve(svc_listener, svc_router).await;
+    });
+
+    let mut cfg = Config {
+        flare: PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fake-flare")),
+        orbit_backend: crate::config::OrbitBackend::Cli,
+        ..Config::default()
+    };
+    cfg.ups.enabled = false;
+    cfg.catalog.cores_dir = Some(cores_dir.clone());
+    cfg.catalog.models_dir = cold_dir.clone();
+    cfg.services = vec![ServiceConfig {
+        id: "start-only-svc".into(),
+        name: Some("Start Only".into()),
+        kind: crate::config::ServiceKind::Http,
+        driver: crate::config::ServiceDriver::Command,
+        node: Some("localhost".into()),
+        url: format!("http://{svc_addr}"),
+        health_path: Some("/health".into()),
+        start: vec!["true".into()],
+        stop: vec![],
+        ..ServiceConfig::default()
+    }];
+
+    let flare = Flare::cli(
+        cfg.flare.clone(),
+        Some("sparks".into()),
+        vec![(
+            "FAKE_FLARE_STATE".into(),
+            dir.join("cluster").display().to_string(),
+        )],
+    );
+    std::fs::create_dir_all(dir.join("cluster")).unwrap();
+    let mut keys = Keys::open(&dir).unwrap();
+    let admin_key = keys.create("admin").unwrap();
+    let app = Arc::new(App::new(
+        cfg,
+        flare,
+        Arc::new(Store::new()),
+        keys,
+        None,
+        dir.join("state"),
+    ));
+
+    // Probe the start-only command service so its status is `ready`.
+    let svc = app.services.list_configs().into_iter().next().unwrap();
+    let st = crate::services::probe_once(&svc, &std::collections::HashMap::new()).await;
+    assert_eq!(st.state, "ready");
+    app.services.set_status(st);
+
+    // 1. Unified workload walker classifies start-only service as unmanageable, NOT stoppable,
+    //    so maintenance idle check succeeds rather than telling the operator to stop it.
+    let cached = crate::workload::snapshot_cached(&app);
+    assert!(cached.stoppable_services.is_empty());
+    assert_eq!(cached.unmanageable_services, vec!["start-only-svc"]);
+    assert!(
+        crate::maint::check_cluster_idle(&app, false, "running OS/firmware maintenance").is_ok()
+    );
+
+    // 2. POST /api/cores/relocate (dry_run: false) returns 202 Accepted with an async DownloadJob.
+    let r = super::router(app.clone());
+    let (status, body) = post_json(
+        &r,
+        "/api/cores/relocate",
+        &admin_key,
+        r#"{"dir_name":"demo-core","destination":"cold_storage","delete_source":true,"dry_run":false}"#,
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    assert_eq!(body["ok"], true);
+    assert_eq!(body["job"]["mode"], "relocate");
+    let job_id = body["job"]["id"].as_u64().unwrap();
+    for _ in 0..100 {
+        let (cur, _) = app.catalog.download_snapshot();
+        if let Some(j) = cur
+            && j.id == job_id
+            && j.state != crate::catalog::DownloadState::Running
+        {
+            assert_eq!(j.state, crate::catalog::DownloadState::Succeeded, "{j:?}");
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(app.fleet_lease.current().is_none());
+    assert!(!cores_dir.join("demo-core").exists());
+    assert_eq!(
+        std::fs::read(cold_dir.join("demo-core/weights.bin")).unwrap(),
+        b"weights"
+    );
+
+    svc_srv.abort();
+    let _ = std::fs::remove_dir_all(&dir);
+}

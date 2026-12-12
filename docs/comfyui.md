@@ -11,8 +11,8 @@ ComfyUI runs on `spark-0` beside rank 0 of whichever Flare group serves.
 A Spark's GPU shares the host's memory, so the two compete for it: Flare sizes
 its KV cache from the memory available when it launches, and ComfyUI takes
 memory later, when a workflow loads its models. Whoever starts and stops one
-should see the other. Today ComfyUI is managed separately, by the `comfy`
-shell script.
+should see the other, so Uplink drives the `comfy` shell script directly and
+tracks both Flare and ComfyUI memory/busy queues together.
 
 ## What exists
 
@@ -131,13 +131,13 @@ group definition (`--memory-limit` with a cap that binds, see
 only show the numbers: memory free after both started, and ComfyUI's own
 figure from `/system_stats`.
 
-### 6. Aurora (Planned)
+### 6. Aurora
 
-A ComfyUI tile (or multi-node service cards from `GET /api/services`) beside
-the serving models: state, idle or active with job counts, start and stop,
-live log drawer, and a link to its web page, plus the three combined
-controller buttons. The same busy-force confirmation applies when a running
-generation would be interrupted.
+Aurora's `/services` page renders ComfyUI (and multi-node `[[service]]` cards
+from `GET /api/services`) with live state, active/queued workflow counts, start
+and stop controls, live log streaming, web UI links, and combined full-stack
+controls, enforcing the same busy-drain/force confirmation when a workflow is
+active.
 
 ## Out of Scope (Use `comfy` CLI Directly)
 

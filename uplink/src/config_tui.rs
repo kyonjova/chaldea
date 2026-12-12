@@ -83,20 +83,11 @@ impl ConfigDoc {
         let existing_private = fs::metadata(&self.path)
             .ok()
             .is_some_and(|m| (m.permissions().mode() & 0o077) == 0);
-        let mode = if has_secret || existing_private {
-            0o600
-        } else {
-            0o644
-        };
-
-        let tmp = self
-            .path
-            .with_extension(format!("toml.tmp.{}", std::process::id()));
-        fs::write(&tmp, rendered.as_bytes())
-            .map_err(|e| format!("cannot write {}: {e}", tmp.display()))?;
-        let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(mode));
-        fs::rename(&tmp, &self.path)
-            .map_err(|e| format!("cannot replace {}: {e}", self.path.display()))?;
+        // Always persist `uplink.toml` atomically with `0600` from creation so secrets never
+        // have a world-readable temp-file window.
+        let _ = (has_secret, existing_private);
+        crate::config::write_atomic_bytes_0600(&self.path, rendered.as_bytes())
+            .map_err(|e| format!("cannot write {}: {e}", self.path.display()))?;
         self.dirty = false;
         Ok(())
     }
@@ -229,7 +220,9 @@ pub fn set_config_key(table: &mut toml::Table, key: &str, raw_value: &str) -> Re
         | "notify.on_maintenance_ready"
         | "notify.on_thermal_throttle"
         | "notify.on_node_unreachable"
-        | "notify.on_low_memory" => {
+        | "notify.on_low_memory"
+        | "notify.on_quiet_hours"
+        | "notify.on_ups" => {
             let field = key.strip_prefix("notify.").unwrap();
             let b = parse_bool(trimmed)?;
             ensure_subtable(table, "notify")?.insert(field.into(), toml::Value::Boolean(b));
@@ -522,6 +515,11 @@ pub fn run_show(config_dir: &Path) -> Result<(), Failure> {
         "  notify.low_memory_gib      = {}",
         cfg.notify.low_memory_gib
     );
+    println!(
+        "  notify.on_quiet_hours      = {}",
+        cfg.notify.on_quiet_hours
+    );
+    println!("  notify.on_ups              = {}", cfg.notify.on_ups);
 
     println!("\n[ssh]");
     println!("  ssh.enabled                = {}", cfg.ssh.enabled);
@@ -757,6 +755,8 @@ pub fn run_interactive(config_dir: &Path) -> Result<(), Failure> {
             cfg.notify.on_thermal_throttle,
             cfg.notify.on_node_unreachable,
             cfg.notify.on_low_memory,
+            cfg.notify.on_quiet_hours,
+            cfg.notify.on_ups,
         ]
         .into_iter()
         .filter(|&b| b)
@@ -768,7 +768,7 @@ pub fn run_interactive(config_dir: &Path) -> Result<(), Failure> {
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
-            Some(url) => format!("{url} ({notify_enabled_count}/7 alerts on)"),
+            Some(url) => format!("{url} ({notify_enabled_count}/9 alerts on)"),
             None => "disabled (set ntfy URL + test)".to_owned(),
         };
         let storage_summary = format!(
@@ -897,6 +897,8 @@ fn edit_notify_menu(doc: &mut ConfigDoc) -> Result<(), Failure> {
             n.on_thermal_throttle,
             n.on_node_unreachable,
             n.on_low_memory,
+            n.on_quiet_hours,
+            n.on_ups,
         ]
         .into_iter()
         .filter(|&b| b)
@@ -970,7 +972,7 @@ fn edit_notify_menu(doc: &mut ConfigDoc) -> Result<(), Failure> {
             Some(2) => {
                 cursor = 2;
                 println!();
-                let toggles: [(&str, &str, bool); 7] = [
+                let toggles: [(&str, &str, bool); 9] = [
                     (
                         "notify.on_start_failure",
                         "model start / switch failures",
@@ -1005,6 +1007,16 @@ fn edit_notify_menu(doc: &mut ConfigDoc) -> Result<(), Failure> {
                         "notify.on_low_memory",
                         "unified RAM below low_memory_gib",
                         n.on_low_memory,
+                    ),
+                    (
+                        "notify.on_quiet_hours",
+                        "scheduled quiet-hours unload / resume",
+                        n.on_quiet_hours,
+                    ),
+                    (
+                        "notify.on_ups",
+                        "UPS mains outage / battery shutdown / restore",
+                        n.on_ups,
                     ),
                 ];
                 let box_items: Vec<(String, String, bool)> = toggles
@@ -1506,6 +1518,8 @@ url = "http://127.0.0.1:7676"
         .unwrap();
         set_config_key(&mut doc.table, "notify.token", "tk_secret").unwrap();
         set_config_key(&mut doc.table, "notify.on_low_memory", "false").unwrap();
+        set_config_key(&mut doc.table, "notify.on_quiet_hours", "false").unwrap();
+        set_config_key(&mut doc.table, "notify.on_ups", "false").unwrap();
         set_config_key(&mut doc.table, "notify.low_memory_gib", "8").unwrap();
         set_config_key(&mut doc.table, "catalog.cores_dir", "/var/lib/flare-cores").unwrap();
         set_config_key(&mut doc.table, "topology.kind", "ring").unwrap();
@@ -1519,6 +1533,8 @@ url = "http://127.0.0.1:7676"
         );
         assert_eq!(reloaded.notify.token.as_deref(), Some("tk_secret"));
         assert!(!reloaded.notify.on_low_memory);
+        assert!(!reloaded.notify.on_quiet_hours);
+        assert!(!reloaded.notify.on_ups);
         assert_eq!(reloaded.notify.low_memory_gib, 8);
         assert_eq!(
             reloaded.catalog.cores_dir.as_deref(),

@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use crate::Failure;
 
 pub const DEFAULT_LISTEN: &str = "127.0.0.1:7575";
-/// Current `uplink.toml` configuration schema version (CR-23).
+/// Current `uplink.toml` configuration schema version.
 pub const CURRENT_SCHEMA_VERSION: u32 = 1;
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
@@ -1081,7 +1081,7 @@ pub fn state_directory_for(config_dir: Option<&Path>) -> PathBuf {
     }
 }
 
-/// Parsed `uplink.toml` alongside forward-compatibility diagnostics (CR-23).
+/// Parsed `uplink.toml` alongside forward-compatibility diagnostics.
 #[derive(Clone, Debug)]
 pub struct ConfigLoadReport {
     pub config: Config,
@@ -1200,6 +1200,14 @@ impl Config {
         }
         Ok(report.config)
     }
+
+    /// Resolve the effective `orbit.toml` override path, preferring top-level `orbit_config` and
+    /// falling back to legacy `[ssh].orbit_config` so every subsystem uses the same path.
+    pub fn effective_orbit_config(&self) -> Option<&Path> {
+        self.orbit_config
+            .as_deref()
+            .or(self.ssh.orbit_config.as_deref())
+    }
 }
 
 static ATOMIC_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -1215,19 +1223,17 @@ pub(crate) fn ensure_private_dir_0700(dir: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
-/// Atomically persist `value` as pretty JSON to `path` with mode `0600` (created with `0600`
-/// from the start using `O_EXCL` on a unique sibling temp file so there is no world-readable
-/// window and concurrent writers never collide).
-pub(crate) fn write_atomic_json_0600<T: Serialize>(path: &Path, value: &T) -> std::io::Result<()> {
+/// Atomically persist raw `bytes` to `path` with owner-only `0600` permissions (created with
+/// `0600` from the start using `O_EXCL` on a unique sibling temp file so there is no
+/// world-readable window and concurrent writers never collide).
+pub(crate) fn write_atomic_bytes_0600(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     if let Some(parent) = path.parent() {
         ensure_private_dir_0700(parent)?;
     }
-    let bytes = serde_json::to_vec_pretty(value)
-        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
     let file_name = path
         .file_name()
         .and_then(|n| n.to_str())
-        .unwrap_or("state.json");
+        .unwrap_or("state.tmp");
     let seq = ATOMIC_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let tmp = path.with_file_name(format!(".{file_name}.tmp.{}.{seq}", std::process::id()));
 
@@ -1246,7 +1252,7 @@ pub(crate) fn write_atomic_json_0600<T: Serialize>(path: &Path, value: &T) -> st
         .create_new(true)
         .open(&tmp)?;
 
-    let write_res = file.write_all(&bytes).and_then(|()| file.sync_all());
+    let write_res = file.write_all(bytes).and_then(|()| file.sync_all());
     drop(file);
     if let Err(err) = write_res {
         let _ = fs::remove_file(&tmp);
@@ -1268,6 +1274,13 @@ pub(crate) fn write_atomic_json_0600<T: Serialize>(path: &Path, value: &T) -> st
         let _ = dir.sync_all();
     }
     Ok(())
+}
+
+/// Atomically persist `value` as pretty JSON to `path` with mode `0600`.
+pub(crate) fn write_atomic_json_0600<T: Serialize>(path: &Path, value: &T) -> std::io::Result<()> {
+    let bytes = serde_json::to_vec_pretty(value)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+    write_atomic_bytes_0600(path, &bytes)
 }
 
 /// Salvage an integer JSON field (e.g. `"id"` or `"next_id"`) from valid OR truncated/corrupt

@@ -108,9 +108,9 @@
 				<span class="w-8 text-right font-semibold" style="color: {rampUsage(theme, gpuPct)}">
 					{gpuPct}%
 				</span>
-				{#if gpu?.sm_clock_mhz != null}
+				{#if gpu?.clock_mhz != null}
 					<span class="hidden sm:inline" style="color: var(--c-muted)">
-						{gpu.sm_clock_mhz}{#if gpu.sm_max_mhz}/{gpu.sm_max_mhz}{/if} MHz
+						{gpu.clock_mhz}{#if gpu.sm_max_mhz}/{gpu.sm_max_mhz}{/if} MHz
 					</span>
 				{/if}
 				{#if gpuTemp != null}

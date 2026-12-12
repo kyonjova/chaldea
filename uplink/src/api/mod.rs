@@ -52,7 +52,7 @@ pub(crate) use system::resolve_active_endpoints;
 const LS_TTL: Duration = Duration::from_secs(2);
 const STATUS_TTL: Duration = Duration::from_secs(10);
 const CORES_TTL: Duration = Duration::from_secs(10);
-/// Minimum interval between `flare --version` re-probes when startup probing returned `None` (Q-3).
+/// Minimum interval between `flare --version` re-probes when startup probing returned `None`.
 const FLARE_VERSION_REPROBE_COOLDOWN: Duration = Duration::from_secs(15);
 /// Per-(key, matched_route) dedupe window for `auth_forbidden` audit writes so a `read` key
 /// cannot flood `audit.jsonl` (even via distinct HTTP extension methods) and rotate out history.
@@ -169,7 +169,7 @@ impl FleetLease {
 
     /// Preempt any existing holder for safety-critical operations (e.g. UPS battery emergency
     /// shutdown). The new monotonic token ensures the preempted holder's old `Drop` guard
-    /// will NOT clear the preemptor's lease when the preempted job later unwinds (C1).
+    /// will NOT clear the preemptor's lease when the preempted job later unwinds.
     pub fn preempt(
         self: &Arc<Self>,
         owner: &'static str,
@@ -257,7 +257,7 @@ impl StreamLimiter {
     }
 }
 
-/// Bounded concurrency guard for SSE subscriptions and `flare orbit attach` log streams (M5).
+/// Bounded concurrency guard for SSE subscriptions and `flare orbit attach` log streams.
 pub(crate) struct StreamSlotGuard {
     limiter: Arc<StreamLimiter>,
     key: String,
@@ -293,7 +293,7 @@ pub struct App {
     pub fleet_lease: Arc<FleetLease>,
     pub(crate) sse_limiter: Arc<StreamLimiter>,
     pub(crate) attach_limiter: Arc<StreamLimiter>,
-    /// Tracks `core` path for unsaved (`persistent: false`) groups launched through Chaldea (H4).
+    /// Tracks `core` path for unsaved (`persistent: false`) groups launched through Chaldea.
     ephemeral_cores: Mutex<HashMap<String, String>>,
     pub control: Control,
     pub bench: Bench,
@@ -483,7 +483,7 @@ impl App {
     }
 
     /// Dedupe `auth_unauthorized` audit writes per `(key_fingerprint, matched_route)` within a
-    /// 60 s window (M4) AND cap global 401 audit writes across rotating invalid tokens to
+    /// 60 s window AND cap global 401 audit writes across rotating invalid tokens to
     /// `AUTH_UNAUTH_GLOBAL_MAX_PER_MIN` per 60 s (L-1) so rotating guesses cannot flood `audit.jsonl`.
     fn should_audit_unauthorized(&self, fingerprint: &str, path: &str) -> Option<u64> {
         let per_fp = Self::dedupe_auth_event(&self.auth_unauthorized_dedupe, fingerprint, path)?;
@@ -506,7 +506,7 @@ impl App {
     }
 
     /// Return cached `flare --version`, re-probing with a cooldown when `None` so a transient
-    /// startup failure never pins `/api/health` and `/api/ready` to `degraded` forever (Q-3).
+    /// startup failure never pins `/api/health` and `/api/ready` to `degraded` forever.
     /// Releases the mutex before awaiting the subprocess so concurrent health/ready probes
     /// fail fast instead of queuing behind an in-flight probe (S-1).
     pub async fn resolve_flare_version(&self) -> Option<String> {
@@ -534,12 +534,13 @@ impl App {
         self.flare_version.lock().await.1 = None;
     }
 
-    /// Forget the cached listing, so the next read shows what an operation changed.
+    /// Forget cached `ls` and `status` listings so the next read reflects completed operations.
     pub async fn invalidate(&self) {
         *self.ls.lock().await = None;
+        *self.status.lock().await = None;
     }
 
-    /// Forget cached core listings after a remove or GC operation.
+    /// Forget cached core listings after a remove, relocate, or GC operation.
     pub async fn invalidate_cores(&self) {
         *self.cores.lock().await = None;
     }
@@ -556,6 +557,9 @@ impl App {
             .await;
     }
 
+    /// Cached `flare orbit ls` (`LS_TTL = 2 s`). Intentionally holds `self.ls` across
+    /// `self.flare.ls().await` (bounded by `QUERY_TIMEOUT = 20 s`) to coalesce concurrent
+    /// dashboard/API requests into one probe per window.
     pub async fn ls(&self) -> Result<Arc<Ls>, FlareError> {
         let mut cached = self.ls.lock().await;
         if let Some((at, ls)) = cached.as_ref()
@@ -651,7 +655,7 @@ async fn refresh_keys(app: &App) {
     keys.apply_text(text.as_deref(), stamp);
 }
 
-/// Explicit scope classification for every protected Uplink API `(method, path)` pair (CR-11).
+/// Explicit scope classification for every protected Uplink API `(method, path)` pair.
 /// Returns `None` for any unregistered/unclassified route so tests can verify 1-to-1 parity
 /// with `api::router()` while [`required_scope`] fails closed to [`KeyScope::Admin`].
 fn required_scope_explicit(method: &Method, path: &str) -> Option<KeyScope> {
@@ -750,7 +754,7 @@ fn required_scope_explicit(method: &Method, path: &str) -> Option<KeyScope> {
     }
 }
 
-/// Required privilege tier for every protected Uplink API route (CR-11).
+/// Required privilege tier for every protected Uplink API route.
 ///
 /// Fails closed: any unrecognized method/path defaults to [`KeyScope::Admin`].
 fn required_scope(method: &Method, path: &str) -> KeyScope {

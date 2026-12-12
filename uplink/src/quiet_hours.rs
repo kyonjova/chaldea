@@ -474,11 +474,7 @@ pub struct QuietHoursPersisted {
     pub last_error: Option<String>,
 }
 
-fn now_millis() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_millis() as u64)
-}
+use crate::util::now_millis;
 
 fn persist_file(path: &Path, state: &QuietHoursPersisted) {
     if let Err(err) = crate::config::write_atomic_json_0600(path, state)
@@ -813,49 +809,20 @@ async fn snapshot_running_workloads(
     app: &Arc<App>,
     include_services: bool,
 ) -> Result<(Vec<String>, Vec<String>, bool), String> {
-    app.invalidate().await;
-    let ls = app.ls().await.map_err(|e| e.0)?;
-    let saved_names: BTreeSet<&str> = ls.saved.iter().map(|s| s.name.as_str()).collect();
-    let mut running_groups: Vec<String> = ls
-        .nodes
-        .iter()
-        .flat_map(|n| &n.groups)
-        .filter(|g| g.running && saved_names.contains(g.name.as_str()))
-        .map(|g| g.name.clone())
-        .collect();
-    // Also detect any running non-saved launch groups so unload stops them too (never saved in resume list).
-    let mut all_running_groups: Vec<String> = ls
-        .nodes
-        .iter()
-        .flat_map(|n| &n.groups)
-        .filter(|g| g.running)
-        .map(|g| g.name.clone())
-        .collect();
-    running_groups.sort();
-    running_groups.dedup();
-    all_running_groups.sort();
-    all_running_groups.dedup();
-
-    let mut running_services = Vec::new();
-    let mut comfy_running = false;
-    if include_services {
-        if app.config.comfy.is_some() && app.store.comfy().is_some_and(|c| c.state != "stopped") {
-            comfy_running = true;
-            running_services.push("comfy".to_owned());
-        }
-        for svc in app.services.all_statuses() {
-            if svc.state != "stopped"
-                && svc.driver != "monitor"
-                && !(svc.id == "comfy" && comfy_running)
-            {
-                running_services.push(svc.id);
-            }
-        }
+    let snap = crate::workload::snapshot_live(app, false).await?;
+    if !snap.unmanageable_services.is_empty() {
+        tracing::info!(
+            services = ?snap.unmanageable_services,
+            "skipping un-stoppable service(s) during unload snapshot"
+        );
     }
-    running_services.sort();
-    running_services.dedup();
-
-    let any_active = !all_running_groups.is_empty() || !running_services.is_empty();
+    let running_groups = snap.saved_group_names();
+    let running_services = if include_services {
+        snap.stoppable_service_ids()
+    } else {
+        Vec::new()
+    };
+    let any_active = !snap.groups.is_empty() || !running_services.is_empty();
     Ok((running_groups, running_services, any_active))
 }
 
@@ -1312,13 +1279,13 @@ pub(crate) struct UpsUnloadResult {
 }
 
 /// Dedicated short wait budget per stop operation during a UPS battery outage so a wedged
-/// stop command cannot pin `run_lock` for 660 s (R-1).
+/// stop command cannot pin `run_lock` for 660 s.
 const UPS_OP_WAIT_TIMEOUT: Duration = Duration::from_secs(45);
 
 /// Immediately unload all running Flare groups & controllable auxiliary services during a UPS
 /// power outage (runtime stop ONLY — never deletes weights, FLARE cores, or saved groups).
 /// Uses a short 10s drain with `force: true` so battery draw drops rapidly even if a request
-/// was mid-flight. Distinguishes idle-cluster success from probe/stop failures (C1 / R3 L-2).
+/// was mid-flight. Distinguishes idle-cluster success from probe/stop failures.
 pub(crate) async fn unload_for_ups(app: &Arc<App>) -> UpsUnloadResult {
     if app.ups.is_shutdown_executing() {
         return UpsUnloadResult {
@@ -1331,11 +1298,11 @@ pub(crate) async fn unload_for_ups(app: &Arc<App>) -> UpsUnloadResult {
     }
     let Ok(_guard) = tokio::time::timeout(
         Duration::from_secs(5),
-        app.quiet_hours.run_lock.clone().lock_owned(),
+        app.ups.unload_lock.clone().lock_owned(),
     )
     .await
     else {
-        tracing::warn!("UPS outage unload timed out waiting for quiet_hours run_lock");
+        tracing::warn!("UPS outage unload timed out waiting for ups.unload_lock");
         return UpsUnloadResult {
             stopped_groups: Vec::new(),
             stopped_total_groups: 0,
@@ -1344,8 +1311,6 @@ pub(crate) async fn unload_for_ups(app: &Arc<App>) -> UpsUnloadResult {
             had_errors: !app.ups.is_shutdown_executing(),
         };
     };
-    app.quiet_hours.running_now.store(true, Ordering::Relaxed);
-    let _reset = ResetBoolOnDrop(app.quiet_hours.running_now.clone());
 
     let (running_saved_groups, running_services, any_active) =
         match snapshot_running_workloads(app, true).await {
@@ -1404,7 +1369,7 @@ pub(crate) async fn unload_for_ups(app: &Arc<App>) -> UpsUnloadResult {
             }
             Err(control::Refusal::FleetBusy { owner, reason }) => {
                 // Yield to an active non-shutdown maintenance lease (e.g. OS upgrade) without
-                // preempting it, but mark incomplete so the unload retries once released (u-1).
+                // preempting it, but mark incomplete so the unload retries once released.
                 if !app.ups.is_shutdown_executing() {
                     tracing::warn!(service = %svc_id, owner = %owner, reason = %reason, "UPS service stop deferred while fleet lease is held");
                     had_errors = true;
@@ -1507,9 +1472,7 @@ pub(crate) async fn resume_for_ups(
     groups: &[String],
     services: &[String],
 ) -> String {
-    let _guard = app.quiet_hours.run_lock.clone().lock_owned().await;
-    app.quiet_hours.running_now.store(true, Ordering::Relaxed);
-    let _reset = ResetBoolOnDrop(app.quiet_hours.running_now.clone());
+    let _guard = app.ups.unload_lock.clone().lock_owned().await;
 
     let mut started_groups = Vec::new();
     let mut skipped_groups = Vec::new();

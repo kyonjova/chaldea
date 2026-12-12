@@ -19,7 +19,7 @@
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -341,7 +341,7 @@ pub async fn poll_nut_vars(host: &str, port: u16, ups_name: &str) -> NutPollOutc
 pub enum UpsAction {
     UnloadAndNotify {
         /// True only on the first attempt of an outage so `ntfy` and `ups_on_battery` audit
-        /// fire strictly once per outage even when unload retries every 15 s (R3 L-1).
+        /// fire strictly once per outage even when unload retries every 15 s.
         announce: bool,
         battery_charge: Option<u8>,
         runtime_secs: Option<u64>,
@@ -545,11 +545,7 @@ pub fn process_poll(
     actions
 }
 
-fn now_millis() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_millis() as u64)
-}
+use crate::util::now_millis;
 
 struct ResetAtomicOnDrop(Arc<AtomicBool>);
 
@@ -573,6 +569,8 @@ pub struct UpsManager {
     config: UpsConfig,
     state: Arc<Mutex<UpsRuntimeState>>,
     shutdown_in_flight: Arc<AtomicBool>,
+    /// Dedicated lock serializing UPS unload/resume passes without touching `quiet_hours.running_now`.
+    pub(crate) unload_lock: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl UpsManager {
@@ -589,6 +587,7 @@ impl UpsManager {
                 ..UpsRuntimeState::default()
             })),
             shutdown_in_flight: Arc::new(AtomicBool::new(false)),
+            unload_lock: Arc::new(tokio::sync::Mutex::new(())),
         }
     }
 
@@ -598,7 +597,7 @@ impl UpsManager {
 
     /// True ONLY when an emergency UPS shutdown is actively dispatching or executing (NOT while
     /// a shutdown failed to start and is waiting for a retry cooldown — u-1).
-    /// Used to enforce single-owner UPS lease semantics (r-1) without suppressing best-effort
+    /// Used to enforce single-owner UPS lease semantics without suppressing best-effort
     /// unloads while a maintenance upgrade is finishing.
     pub fn is_shutdown_executing(&self) -> bool {
         if self.shutdown_in_flight.load(Ordering::Acquire) {
@@ -764,9 +763,9 @@ impl UpsManager {
     ///
     /// - If utility mains already returned while the unload was running:
     ///   - in `resume_last` mode (`restored_at.is_some()`), record what was stopped so the next
-    ///     poll emits `ResumeUnloaded` with the full list (r-3);
+    ///     poll emits `ResumeUnloaded` with the full list;
     ///   - in `stay_idle` mode (`restored_at.is_none()`), discard the list so nothing is orphaned.
-    /// - If emergency shutdown took over during the unload, skip retry scheduling (r-1).
+    /// - If emergency shutdown took over during the unload, skip retry scheduling.
     pub fn finish_unload(&self, res: quiet_hours::UpsUnloadResult, shutdown_aborted: bool) {
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let stopped_services_count = res.stopped_services.len();
@@ -846,7 +845,7 @@ impl UpsManager {
 /// The poll loop NEVER awaits slow unload, resume, or outbound notification work inline: every
 /// action is dispatched onto an independent task so NUT polling continues uninterrupted and
 /// emergency `LB` / `FSD` / `low_battery_pct` / timer shutdowns are evaluated on every tick
-/// regardless of whether a best-effort unload is still draining (R-1).
+/// regardless of whether a best-effort unload is still draining.
 pub async fn supervise(app: Arc<App>) {
     if !app.config.ups.enabled {
         // Sleep cleanly so `spawn_supervised` does not spin when `[ups]` is disabled.
@@ -1689,7 +1688,7 @@ mod tests {
     fn restore_waits_for_in_flight_unload_before_emitting_resume_and_discards_in_stay_idle() {
         // 1. `resume_last`: mains returns while unload is still in flight; settle elapses while
         //    still in flight -> MUST wait until `finish_unload` records `["g1"]`, then emit
-        //    `ResumeUnloaded { groups: ["g1"] }` without stranding `g1` (r-3).
+        //    `ResumeUnloaded { groups: ["g1"] }` without stranding `g1`.
         let cfg_resume = UpsConfig {
             enabled: true,
             debounce_seconds: 0,

@@ -2,7 +2,7 @@
 //! category classification, seamless cross-file reading, and live SSE broadcast.
 
 use std::path::{Path, PathBuf};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime};
 
 use serde_json::Value;
 use tokio::io::AsyncWriteExt;
@@ -149,9 +149,9 @@ impl AuditBus {
 ///
 /// When `include_total` is `false` (default for `/api/audit`), stops reading older lines and
 /// rotated archive files as soon as `limit` entries are collected (plus 1 lookahead to set
-/// `truncated`), avoiding full-archive scans on every UI visit (CR-10).
+/// `truncated`), avoiding full-archive scans on every UI visit.
 /// Returns `(entries, total, truncated)` where `total` is `None` (`null` in JSON) when
-/// `truncated && !include_total` so callers never mistake a scanned floor for an exact count (Q-4).
+/// `truncated && !include_total` so callers never mistake a scanned floor for an exact count.
 pub async fn read_entries(
     state_directory: &Path,
     keep_files: usize,
@@ -260,11 +260,7 @@ pub fn matches_filters(entry: &Value, category: Option<&str>, event: Option<&str
     true
 }
 
-fn now_millis() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_millis() as u64)
-}
+use crate::util::now_millis;
 
 #[cfg(test)]
 mod tests {

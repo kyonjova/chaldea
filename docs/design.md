@@ -6,10 +6,6 @@ serving, without typing `flare orbit` commands. Both Uplink and Aurora are
 implemented; see [TODO.md](../TODO.md) for current status and
 [docs/api.md](api.md) for the full HTTP/SSE API surface.
 
-Decisions below were taken between 2026-11-06 and 2026-11-18. The earlier
-working name of the project was Satellite; older scratch notes under
-`~/projects/satellite/` use it.
-
 ## Parts
 
 | Part | Directory | What it is |
@@ -78,11 +74,12 @@ on `spark-0` by the operator.
    switch nor a group that crashes.
    - One operation at a time, carried by a background task; clients read its
      progress from `GET /api/operation`.
-   - **Stopping a busy group needs `force`.** Uplink knows the running
+   - **Stopping a busy group drains or needs `force`.** Uplink knows the running
      launch's requests in progress and queued from its metrics. `stop` and
-     `switch` are refused with those counts while they are not zero, unless
-     the request carries `"force": true`. Aurora turns the refusal into its
-     "are you sure" question.
+     `switch` are refused with those counts while they are not zero unless the
+     request passes `"drain": true` (waiting up to `"drain_timeout_seconds"` in
+     phase `"draining"` before stopping) or `"force": true`. Aurora turns the
+     refusal into its drain/force confirmation modal.
    - **A configured command runs before every start** (`pre_start`), after
      the previous group stopped. It is the operator's hook for preparing the
      nodes, such as dropping the file cache; clients cannot set or change it.
@@ -178,9 +175,16 @@ roughly SIZE minus 96 GiB being smaller than free memory minus 102 GiB.
 3. **Starting a model while another runs asks first.** The start button opens
    a confirmation along the lines of "Stop the current model to run this
    one?" and then calls Uplink's switch.
-4. **Views:** overview (the running model, rates, requests, KV use; per node
-   memory, GPU utilization, temperature), models (saved groups, start, stop,
-   switch, live log during startup), metrics (the hour of history as plots).
+4. **Views:** Overview (`/`: running model rates/requests/KV/MTP/Engram, UPS
+   wall power, per-node GPU/RDMA telemetry, and 1-hour uPlot history), Models
+   (`/models`: saved groups, unified `:7979` OpenAI router & hotswap status,
+   structured command builder, start/stop/switch, live logs), Services
+   (`/services`: multi-node ComfyUI & auxiliary GPU containers), Benchmarks
+   (`/benchmarks`: Astrolabe suite runner & history), Catalog (`/catalog`:
+   Ignition recipes, FLARE core inspector, storage inventory, downloads &
+   relocations), and System (`/system`: Down Fleet, OS/firmware & HyperFlare
+   fleet updaters, UPS power controls, Quiet Hours, Doctor, Tools, Audit &
+   redacted Config).
 5. **Stack:** Implemented with SvelteKit (`@sveltejs/adapter-node`), Tailwind
    CSS v4, and uPlot under `aurora/`, with `Dockerfile` and `docker-compose.yml`.
 

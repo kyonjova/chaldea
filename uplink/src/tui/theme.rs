@@ -8,7 +8,6 @@
 
 use std::env;
 use std::fs;
-use std::path::PathBuf;
 
 pub type Rgb = (u8, u8, u8);
 
@@ -517,9 +516,7 @@ pub fn temp_color(theme: &Theme, temp_c: f32) -> Rgb {
     sample_gradient(&theme.temp, t)
 }
 
-fn home_dir() -> Option<PathBuf> {
-    env::var_os("HOME").map(PathBuf::from)
-}
+use crate::util::home_dir_opt as home_dir;
 
 fn read_pref(key: &str) -> Option<String> {
     let home = home_dir()?;

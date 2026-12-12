@@ -1,4 +1,4 @@
-//! Shared async HTTP/HTTPS client layer for Uplink outbound requests (CR-13).
+//! Shared async HTTP/HTTPS client layer for Uplink outbound requests.
 //!
 //! Centralizes outbound HTTP(S) transport over `reqwest` + `rustls` (reusing the `ring`
 //! crypto provider and both WebPKI + host native roots) with:

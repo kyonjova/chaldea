@@ -43,6 +43,8 @@ chaldea uplink --detach
 | `chaldea key expire NAME <--expires-in DUR \| --no-expiry>` | Updates or clears an existing key's expiry without rotating its secret |
 | `chaldea key list`, `chaldea key revoke NAME` | Lists (with scope & expiry status) and removes keys |
 | `chaldea tls init [--san HOST_OR_IP]...` | Generates a local CA + signed server TLS cert & `0600` key in `<config-dir>/tls/` |
+| `chaldea backup [--output PATH] [--include-history]` | Creates a verified `0600` `.tar.gz` backup of config, keys, TLS, and state with SHA-256 manifest (see [../docs/operations.md](../docs/operations.md)) |
+| `chaldea restore ARCHIVE [--dry-run] [--force]` | Verifies manifest integrity and restores a Chaldea backup (creating a `.bak` snapshot first) |
 
 A running server follows `keys.toml`, so `new`, `reset`, `scope`, `expire`, and
 `revoke` take effect without a restart. A secret cannot be shown again; a lost
@@ -221,91 +223,45 @@ avoiding any meaningful impact on Spark unified memory / KV cache.
   # log_keep_files = 3
   ```
 
+  - Unified `:7979` OpenAI router (`[openai]`, `[openai.hotswap]`) and outbound gateway sync (`[[gateway_hook]]`): see [../docs/gateways.md](../docs/gateways.md).
+  - Fleet HyperFlare updater (`[flare_update]`, including `update_diffusion_recipes` and fork/branch overrides) and post-reboot verification (`[maintenance].verify_reboot_*`): see [../docs/api.md](../docs/api.md).
+
 - `keys.toml`, written by `chaldea key`: key names and SHA-256 digests.
 
 Command-line options override `uplink.toml`.
 
 ## API
 
-Full request/response payloads and SSE event formats are documented in
-[../docs/api.md](../docs/api.md). Every route but health needs
-`Authorization: Bearer KEY`. Errors are `{"error": "..."}`. Times are Unix
-milliseconds, sizes are bytes.
+The complete, authoritative HTTP and SSE contract — including every route,
+privilege scope (`read` / `control` / `admin`), request/response schema, and
+error code — lives in **[../docs/api.md](../docs/api.md)**.
 
-| Route | Returns |
-|---|---|
-| `GET /api/health` | Uplink's version, the `flare` version, and the state of the metrics stream |
-| `GET /api/cluster` | Per node: reachable, memory total and free, mean GPU utilization, hottest GPU, free disk of the core cache, local + SSH host/NVML extras (including ConnectX-7 RDMA link state & speed), and each GPU with the group holding it |
-| `GET /api/cluster/placements?tp=N` | Computes all physically valid free node placements for `tp` ranks under `[topology]` (`ring`, `chain`, `switched`), returning the required RoCE flag (`--roce-ring` / `--roce-chain` / direct) and next free serving port |
-| `POST /api/cluster/purge` | Runs the configured `pre_start` cache purge command on demand across cluster nodes (202 operation, live SSE logs, audited) |
-| `GET /api/cores` | Per node: cached model cores, total cache bytes, and free disk space (`flare orbit cores --json`) |
-| `GET /api/cores/local?node=NAME` | Lists cached prepared FLARE models via `flare models list --json --offline` (controller or named peer over SSH) |
-| `POST /api/cores/push` | Stages a HF FLARE core (`ORG/REPO`) or cold-storage core (`/mnt/models/.../model.safetensors`) directly into target Sparks' local NVMe caches over CX-7 via `flare orbit push --to N1,N2` (202 job, live SSE on `/api/downloads/stream`) |
-| `POST /api/cores/remove` | Safely removes a cached FLARE model version via `flare models remove MODEL@VERSION [--clear-default]` (`confirm: true` required; supports controller or peer `nodes`) |
-| `POST /api/cores/gc` | Runs `flare models gc [--prune] [--downloads] --json` on the controller or named peer `nodes` to reclaim unused core cache storage |
-| `GET /api/groups` | Saved groups with state, served model name, URL, and the running launch with its ranks and whether rank zero serves; retained runs that exited; unreachable nodes |
-| `GET /api/metrics?window=SECONDS&group=NAME` | The live view plus columns of history (default 600 s, at most 3600 s) for groups and nodes |
-| `GET /api/metrics/stream` | Server-sent `sample` events, one per second, with the live view |
-| `GET /api/self-metrics[?format=prometheus\|json]` | Auth-gated (`read` scope) Uplink operational self-metrics in Prometheus `0.0.4` text format (default) or JSON |
-| `POST /api/groups/NAME/start` | Starts a saved group. 409 with `holders` when other groups hold its nodes |
-| `POST /api/groups/NAME/stop` | Stops a running group. Accepts `{"drain": true, "drain_timeout_seconds": 120}` to wait in phase `"draining"` until requests finish, or `{"force": true}` to stop immediately |
-| `POST /api/groups/build-command` | Validates a structured `OrbitRunSpec` and returns the exact allowlisted `flare orbit run` command/args (supporting dynamic `--nodes`, `--name`, `--persistent`, Engram/MTP/KV-codec flags, CX-7 RDMA link-down warnings, and `--dry-run`) without editing `orbit.toml` |
-| `POST /api/groups/launch` | Runs a structured `flare orbit run` — returns `200` placement output when `dry_run: true`, or `202` async operation (respecting node-scoped `holders`, `--persistent` lets Flare itself save to `orbit.toml`) |
-| `DELETE /api/groups/NAME` | Removes a stopped saved group via `flare orbit rm NAME` (refuses running groups with `409`; never edits `orbit.toml` directly) |
-| `POST /api/groups/NAME/ping` | Live end-to-end OpenAI inference ping (`GET /v1/models` + `POST /v1/chat/completions` with `max_tokens: 1`) returning HTTP status, model ID, latency (`ms`), and reply snippet |
-| `POST /api/switch` | Body `{"to": "NAME"}`, optionally `"drain": true` / `"drain_timeout_seconds"` or `"force": true`: stops the groups holding NAME's nodes, then starts it |
-| `GET /api/audit?limit=100&category=...&event=...` | Recent operator actions from `audit.jsonl`, newest first (up to 500 entries), filterable by `category` (`auth`, `control`, `schedule`, `gateway`, `maintenance`, `downloads`, `benchmarks`, `cores`, `services`, `notify`) and `event` |
-| `GET /api/audit/stream?category=...` | Server-sent `entry` events streaming operator actions in real time |
-| `GET /api/config` | Active Uplink configuration with `schema_version`, forward-compatibility `warnings`, and all secrets redacted (`notify.token` -> `has_token`, TLS private key omitted) |
-| `GET /api/doctor?ssh=1` | Preflight diagnostic report over HTTP (same checks as `chaldea doctor`) |
-| `POST /api/notify/test` | Sends a test `ntfy` alert using `[notify]` (`404` when unconfigured; audited under `notify`) |
-| `GET /api/operation` | The operation in progress or the last one, with its phase, result and log |
-| `GET /api/operation/stream` | Server-sent `state` and `line` events for live operation phases and command logs |
-| `POST /api/operation/cancel` | Cancels the operation currently in progress (409 when idle) |
-| `GET /api/benchmark` | Whether `astrolabe` is available, the active/last benchmark run (JSON report + Discord card), and recent history |
-| `GET /api/benchmark/stream` | Server-sent `state` and `line` events for live `astrolabe` benchmark logs and completion |
-| `POST /api/benchmark` | Body `{"group":"NAME","profile":"quick","suites":["smoke"],"thinking":"auto64"}` (all optional; `group` required only when 2+ groups serve concurrently): runs `astrolabe` against the target serving group |
-| `POST /api/benchmark/cancel` | Cancels the running benchmark |
-| `GET /api/tools?check_updates=1` | Companion tool diagnostics (`flare`, `astrolabe`, `hf`, `corona`, plus custom `[[tools]]`), with optional cached upstream update checks |
-| `GET /api/maintenance` | Current/last Spark OS & firmware update job (`upgrading_peers`, `upgrading_controller`, `awaiting_reboot`, `rebooting_*`, `succeeded`) |
-| `POST /api/maintenance/update` | Runs non-rebooting `apt` + `fwupdmgr` upgrades on peer Sparks (`3, 2, 1`) in parallel then controller (`0`), pausing in `awaiting_reboot` |
-| `POST /api/maintenance/reboot` | Reboots the fleet or selected `nodes` (`admin` scope), either after an upgrade (`awaiting_reboot`) or standalone (peers first, controller last) |
-| `POST /api/maintenance/shutdown` | Cleanly powers off the fleet or selected `nodes` (`admin` scope), either after an upgrade (`awaiting_reboot`) or standalone (peers first, controller last) |
-| `POST /api/maintenance/dismiss`, `cancel` | Dismisses the reboot prompt without rebooting, or cancels an active upgrade |
-| `GET /api/maintenance/stream` | Server-sent `state` and per-node `line` events for live multi-pane update logs |
-| `GET /api/quiet-hours`, `POST /api/quiet-hours` | Read (`read`) or update (`admin`) the Scheduled Quiet Hours off-hours unload & optional auto-resume schedule (`state_dir/quiet-hours.json`; runtime unload only, never deletes disk weights/cores) |
-| `POST /api/quiet-hours/snooze`, `POST /api/quiet-hours/run-now` | Skip/clear the next quiet window or trigger an immediate runtime unload pass (`control` scope) |
-| `GET /api/ups` | Live read-only NUT UPS status, battery/load telemetry, and automatic on-battery unload/shutdown countdown (`read` scope) |
-| `GET /api/catalog/recipes?refresh=1` | Statically parsed Ignition recipes from `main` + configured forks (`main`/`fork_new`/`fork_override` badges), local `/mnt/models` revision/`CONFIG_SHA256` status, disk free space, and formatted `hf download` commands |
-| `GET /api/catalog/cores?refresh=1` | Published `*-FLARE` core repos from configured HF orgs/repos (`local-inference-lab`, `JMNI-Labs`, etc.) with hardware branch detection (`gb10`, `gb202`, `gb300`, `-tpN`), `cached_on_nodes` badges, and automatic cluster compatibility matching |
-| `GET /api/catalog/cores/inspect?url=...` | Dynamically inspects any pasted Hugging Face FLARE core URL or `owner/repo[@rev]` and returns a pre-download confirmation report: supported hardware branches, `cached_on_nodes`, sizes, disk free-space check (`cores_dir`), Engram files, README-extracted recommended `gb10` run flags, suggested free cluster nodes (`tp_size`), and `flare download` / `hf download` commands |
-| `GET /api/catalog/inventory` | Unified storage & model inventory across cold storage (`models_dir`), controller `cores_dir`, per-Spark hot NVMe Orbit caches (`nodes[]`), and a cross-node `by_core` matrix |
-| `GET /api/downloads`, `POST /api/downloads`, `POST /api/downloads/cancel`, `GET /api/downloads/stream` | Allowlisted `hf download` (`mode: "hf"` -> `models_dir` or `cores_dir`), `flare download` (`mode: "flare"`), or `flare orbit push` (`mode: "flare"` + `nodes: [...]`) runner with disk-space precheck, live SSE progress, `.chaldea-source.json` revision tracking, and cancellation |
-| `POST /api/models/delete` | Safely deletes a model directory inside `catalog.models_dir` (default) or `catalog.cores_dir` (`{"dir_name":"...","target":"models"|"cores","confirm":true}`), rejecting traversal/symlinks/in-use models |
-| `GET /api/comfy` | ComfyUI state (`stopped`/`starting`/`ready`), version, memory, running/pending queue counts (404 when `[comfy]` is absent) |
-| `POST /api/comfy/start`, `POST /api/comfy/stop` | Start or stop ComfyUI via the configured `comfy` script (`{"force": true}` needed while jobs run/queue) |
-| `GET /api/comfy/logs` | Server-sent `line` events tailing `[comfy].log` |
-| `GET /api/services?refresh=1`, `GET /api/services/ID` | Multi-node auxiliary GPU service registry (`[[service]]` + `services.json`, legacy `[comfy]` included automatically) with live HTTP/ComfyUI status, latency, busy queue counts, and loaded model IDs |
-| `POST /api/services`, `DELETE /api/services/ID` | Dynamically register or deregister auxiliary services (`docker`, `systemd`, or `monitor` drivers over HTTP; `command` driver via `uplink.toml` or `chaldea service add`) |
-| `POST /api/services/ID/start`, `POST /api/services/ID/stop` | Start or stop any registered service locally or over SSH on its Spark `node` (busy-aware stop refusal on ComfyUI services unless `{"force": true}`) |
-| `GET /api/services/ID/logs` | Server-sent `line` events streaming `docker logs -f`, `journalctl -f`, or log file `tail -F` (locally or over SSH) |
-| `POST /api/full/start`, `POST /api/full/stop`, `POST /api/full/restart` | Combined Flare + ComfyUI lifecycle operations (Flare starts first; ComfyUI stops first; busy checks cover both) |
-| `GET /api/groups/NAME/logs?launch=ID` | Server-sent `line` events with one launch's output (the running launch by default), then `end` |
+Every route except `GET /api/health` and `GET /api/ready` requires
+`Authorization: Bearer KEY`. Errors return `{"error": "..."}`. Times are Unix
+milliseconds and sizes are bytes.
+
+Capability groups exposed under `/api/*`:
+- **Health, Config & Fleet Lease:** `/api/health`, `/api/ready`, `/api/config`, `/api/fleet/lease`, `/api/fleet/lease/break`, `/api/fleet/down`, `/api/doctor`, `/api/tools`, `/api/notify/test`, `/api/gateway`, `/api/gateway/sync`
+- **Cluster, Placements & Groups:** `/api/cluster`, `/api/cluster/placements`, `/api/cluster/purge`, `/api/groups`, `/api/groups/{name}/{start,stop,ping,logs}`, `/api/groups/{build-command,launch}`, `/api/switch`, `/api/operation`, `/api/operation/{stream,cancel}`
+- **Metrics & Observability:** `/api/metrics`, `/api/metrics/stream`, `/api/metrics/prometheus`, `/api/self-metrics`
+- **Catalog, Cores & Storage:** `/api/cores*` (`local`, `inspect-trust`, `push`, `relocate`, `remove`, `gc`), `/api/catalog/{recipes,cores,cores/inspect,inventory}`, `/api/downloads*`, `/api/models/delete`
+- **Services, Benchmarks & Fleet Ops:** `/api/services*`, `/api/comfy*`, `/api/full/*`, `/api/benchmark*`, `/api/maintenance*`, `/api/flare-update*`, `/api/quiet-hours*`, `/api/ups`, `/api/audit*`
 
 ### Starting, stopping, switching
 
-The three `POST` routes answer at once with `202` and
+The control `POST` routes answer at once with `202` and
 `{"operation": {...}}`; the work continues in the background and
 `GET /api/operation` follows it. One operation runs at a time: a request
 during another gets `409` with the running operation.
 
-An operation has a `state` (`running`, `succeeded`, `failed`), a `phase`
-(`stopping`, `preparing`, `starting`, `loading`, then `serving` or
-`stopped`), the `launch` a start created, an `error` when it failed, and a
-`log` with the output of every command it ran. A start has succeeded when
-rank zero of the new launch answers its metrics. When a launch exits before
-that, the operation fails and its log ends with the launch's own output.
-Nothing is restarted or rolled back.
+An operation has a `state` (`running`, `succeeded`, `failed`, `cancelled`), a
+`phase` (`draining`, `stopping`, `stopping_comfy`, `stopping_service`,
+`preparing`, `starting`, `loading`, `starting_comfy`, `starting_service`, then
+`serving`, `ready`, `purged`, `removed`, or `stopped`), the `launch` a start
+created, an `error` when it failed, and a `log` with the output of every command
+it ran. A start has succeeded when rank zero of the new launch answers its
+metrics. When a launch exits before that, the operation fails and its log ends
+with the launch's own output. Nothing is restarted or rolled back.
 
 A request is refused with `409` and an explanation instead of being started
 when the group is already in the requested state, when a plain start would

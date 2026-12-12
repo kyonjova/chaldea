@@ -67,7 +67,7 @@ pub(super) async fn health(State(app): State<Arc<App>>) -> Json {
 }
 
 /// Readiness probe: returns `200 OK` when metrics stream and Flare/Orbit backend are healthy,
-/// or `503 Service Unavailable` when degraded (CR-1).
+/// or `503 Service Unavailable` when degraded.
 pub(super) async fn ready(State(app): State<Arc<App>>) -> Response {
     let (healthy, body) = build_health_document(&app).await;
     let code = if healthy {
@@ -85,7 +85,7 @@ pub(super) struct SelfMetricsQuery {
 
 /// Auth-gated (`read` scope) self-metrics endpoint exposing Uplink's own operational counters
 /// and gauges in Prometheus 0.0.4 text format (default) or JSON (`?format=json` /
-/// `Accept: application/json`) (CR-12).
+/// `Accept: application/json`).
 pub(super) async fn get_self_metrics(
     State(app): State<Arc<App>>,
     Query(query): Query<SelfMetricsQuery>,
@@ -128,6 +128,7 @@ pub(super) async fn get_self_metrics(
     sse_subscribers.insert("audit", app.audit.subscriber_count());
     sse_subscribers.insert("benchmark", app.bench.subscriber_count());
     sse_subscribers.insert("maintenance", app.maint.subscriber_count());
+    sse_subscribers.insert("flare_update", app.flare_update.subscriber_count());
     sse_subscribers.insert("downloads", app.catalog.subscriber_count());
 
     let snapshot = app.self_metrics.snapshot(LiveSelfMetrics {

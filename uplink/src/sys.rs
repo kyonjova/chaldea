@@ -8,7 +8,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::fs;
 use std::path::Path;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
@@ -16,11 +16,7 @@ use serde::{Deserialize, Serialize};
 pub const RDMA_ERROR_WINDOW: Duration = Duration::from_secs(300);
 const MAX_RDMA_HISTORY_SAMPLES: usize = 360;
 
-fn now_millis() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_millis() as u64)
-}
+use crate::util::now_millis;
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct CpuTicks {
@@ -725,9 +721,7 @@ pub fn hostname_short() -> String {
     "localhost".to_string()
 }
 
-pub fn read_proc_stat() -> Option<CpuTicks> {
-    let text = fs::read_to_string("/proc/stat").ok()?;
-    let line = text.lines().next()?;
+pub(crate) fn parse_cpu_stat_line(line: &str) -> Option<CpuTicks> {
     if !line.starts_with("cpu ") {
         return None;
     }
@@ -744,10 +738,12 @@ pub fn read_proc_stat() -> Option<CpuTicks> {
     Some(CpuTicks { idle, total })
 }
 
-fn read_meminfo() -> (u64, u64) {
-    let Ok(text) = fs::read_to_string("/proc/meminfo") else {
-        return (0, 0);
-    };
+pub fn read_proc_stat() -> Option<CpuTicks> {
+    let text = fs::read_to_string("/proc/stat").ok()?;
+    parse_cpu_stat_line(text.lines().next()?)
+}
+
+pub(crate) fn parse_meminfo_text(text: &str) -> (u64, u64) {
     let mut total = 0u64;
     let mut avail: Option<u64> = None;
     let mut free = 0u64;
@@ -777,41 +773,47 @@ fn read_meminfo() -> (u64, u64) {
     (total.saturating_sub(available), total)
 }
 
+fn read_meminfo() -> (u64, u64) {
+    let Ok(text) = fs::read_to_string("/proc/meminfo") else {
+        return (0, 0);
+    };
+    parse_meminfo_text(&text)
+}
+
 fn read_trimmed(path: &Path) -> Option<String> {
     fs::read_to_string(path).ok().map(|s| s.trim().to_string())
 }
 
-fn read_hwmon_sensors() -> (Option<f32>, Option<f32>) {
-    let root = Path::new("/sys/class/hwmon");
-    let Ok(entries) = fs::read_dir(root) else {
-        return (None, None);
-    };
+/// Priority-aware `hwmon` thermal and host-power accumulator shared by local `/sys/class/hwmon`
+/// and remote SSH probes so sibling CPU/SoC sensors consistently report the maximum temperature
+/// within the highest available driver tier.
+#[derive(Default)]
+pub(crate) struct HwmonAccumulator {
+    preferred_temp: Option<(u8, f32)>,
+    acpi_max_temp: Option<f32>,
+    grace_socket_w: Option<f32>,
+    cpu_io_w: f32,
+    saw_cpu_io: bool,
+}
 
-    let mut preferred_temp: Option<(u8, f32)> = None;
-    let mut acpi_max_temp: Option<f32> = None;
-    let mut grace_socket_w: Option<f32> = None;
-    let mut cpu_io_w = 0.0f32;
-    let mut saw_cpu_io = false;
-
-    for entry in entries.flatten() {
-        let dir = entry.path();
-        let Some(drv) = read_trimmed(&dir.join("name")).map(|s| s.to_ascii_lowercase()) else {
-            continue;
-        };
-
+impl HwmonAccumulator {
+    pub(crate) fn ingest(
+        &mut self,
+        driver: &str,
+        temp_millic: Option<i64>,
+        power_microw: Option<u64>,
+        power_oem: &str,
+    ) {
+        let drv = driver.trim().to_ascii_lowercase();
         let prio = match drv.as_str() {
             "coretemp" | "k10temp" | "zenpower" => Some(3),
             "cpu_thermal" | "soc_thermal" => Some(2),
             _ => None,
         };
-
         if let Some(p) = prio {
-            if let Some(mc) = read_trimmed(&dir.join("temp1_input"))
-                .and_then(|s| s.parse::<i64>().ok())
-                .filter(|&v| v > 0 && v < 150_000)
-            {
+            if let Some(mc) = temp_millic.filter(|&v| v > 0 && v < 150_000) {
                 let c = mc as f32 / 1000.0;
-                preferred_temp = match preferred_temp {
+                self.preferred_temp = match self.preferred_temp {
                     None => Some((p, c)),
                     Some((bp, _)) if p > bp => Some((p, c)),
                     Some((bp, prev)) if p == bp => Some((bp, prev.max(c))),
@@ -819,35 +821,55 @@ fn read_hwmon_sensors() -> (Option<f32>, Option<f32>) {
                 };
             }
         } else if drv.starts_with("acpitz") {
-            if let Some(mc) = read_trimmed(&dir.join("temp1_input"))
-                .and_then(|s| s.parse::<i64>().ok())
-                .filter(|&v| v > 0 && v < 150_000)
-            {
+            if let Some(mc) = temp_millic.filter(|&v| v > 0 && v < 150_000) {
                 let c = mc as f32 / 1000.0;
-                acpi_max_temp = Some(acpi_max_temp.map_or(c, |m| m.max(c)));
+                self.acpi_max_temp = Some(self.acpi_max_temp.map_or(c, |m| m.max(c)));
             }
         } else if drv == "power_meter"
-            && let Some(uw) =
-                read_trimmed(&dir.join("power1_average")).and_then(|s| s.parse::<u64>().ok())
+            && let Some(uw) = power_microw
         {
             let watts = uw as f32 / 1_000_000.0;
-            let oem = read_trimmed(&dir.join("power1_oem_info"))
-                .map(|s| s.to_ascii_lowercase())
-                .unwrap_or_default();
+            let oem = power_oem.trim().to_ascii_lowercase();
             if oem.contains("grace")
                 || (oem.contains("socket") && !oem.contains("cpu") && !oem.contains("sysio"))
             {
-                grace_socket_w = Some(grace_socket_w.unwrap_or(0.0) + watts);
+                self.grace_socket_w = Some(self.grace_socket_w.unwrap_or(0.0) + watts);
             } else if oem.contains("cpu") || oem.contains("sysio") {
-                cpu_io_w += watts;
-                saw_cpu_io = true;
+                self.cpu_io_w += watts;
+                self.saw_cpu_io = true;
             }
         }
     }
 
-    let cpu_temp = preferred_temp.map(|(_, c)| c).or(acpi_max_temp);
-    let host_power = grace_socket_w.or(if saw_cpu_io { Some(cpu_io_w) } else { None });
-    (cpu_temp, host_power)
+    pub(crate) fn finish(self) -> (Option<f32>, Option<f32>) {
+        let cpu_temp = self.preferred_temp.map(|(_, c)| c).or(self.acpi_max_temp);
+        let host_power = self.grace_socket_w.or(if self.saw_cpu_io {
+            Some(self.cpu_io_w)
+        } else {
+            None
+        });
+        (cpu_temp, host_power)
+    }
+}
+
+fn read_hwmon_sensors() -> (Option<f32>, Option<f32>) {
+    let root = Path::new("/sys/class/hwmon");
+    let Ok(entries) = fs::read_dir(root) else {
+        return (None, None);
+    };
+    let mut acc = HwmonAccumulator::default();
+    for entry in entries.flatten() {
+        let dir = entry.path();
+        let Some(drv) = read_trimmed(&dir.join("name")) else {
+            continue;
+        };
+        let temp_mc = read_trimmed(&dir.join("temp1_input")).and_then(|s| s.parse::<i64>().ok());
+        let power_uw =
+            read_trimmed(&dir.join("power1_average")).and_then(|s| s.parse::<u64>().ok());
+        let oem = read_trimmed(&dir.join("power1_oem_info")).unwrap_or_default();
+        acc.ingest(&drv, temp_mc, power_uw, &oem);
+    }
+    acc.finish()
 }
 
 #[cfg(test)]

@@ -1,21 +1,24 @@
 # Chaldea TODO
 
 Design and the reasons behind it: [docs/design.md](docs/design.md). Uplink
-usage: [uplink/README.md](uplink/README.md). Updated 2026-12-10.
+usage: [uplink/README.md](uplink/README.md). Updated 2026-12-12.
 
 ## State
 
-Uplink reads the cluster and controls it: health, cluster, cores, groups,
-metrics (including direct rank-0 Flare `/v1/models` + Prometheus `/metrics`
-enrichment, local controller host/NVML readings, optional SSH peer-node
-telemetry, and native encrypted Orbit v7/v6 wire-protocol fallback for stock
-upstream HyperFlare), the event stream, start, stop, switch, operation
+Uplink reads the cluster and controls it: health/ready, cluster, cores (with
+async cancellable relocation & trust inspection), groups, metrics (including
+direct rank-0 Flare `/v1/models` + Prometheus `/metrics` enrichment, local
+controller host/NVML readings, optional SSH peer-node telemetry, NUT UPS wall
+power & emergency unload/shutdown protection, and native encrypted Orbit v7/v6
+wire-protocol fallback for stock upstream HyperFlare), the unified `:7979`
+OpenAI router (LLM + diffusion/omni + on-demand dormant model hotswap +
+gateway webhooks), the event stream, start/stop/switch/fleet-down, operation
 status/cancellation, ComfyUI/auxiliary services and full-stack control,
 `astrolabe` benchmarks (including NVIDIA SPEED-Bench), recipe/core catalog +
-downloads, fleet maintenance, and a launch's log stream. `chaldea top` provides
-a Corona-inspired multi-node terminal cockpit over Uplink with interactive
-model switching, auxiliary services, benchmarks, theme picker, cancellation,
-and live log streaming.
+downloads, fleet OS & HyperFlare maintenance, Quiet Hours, and a launch's log
+stream. `chaldea top` provides a Corona-inspired multi-node terminal cockpit
+over Uplink with interactive model switching, auxiliary services, benchmarks,
+theme picker, cancellation, and live log streaming.
 
 187 Rust unit/integration tests and 6 Aurora Node server tests pass on the
 development machine (control tests against `uplink/tests/fake-flare` with

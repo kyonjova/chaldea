@@ -125,9 +125,7 @@ fn read_decoded_key(decoder: &mut KeyDecoder) -> io::Result<Option<Key>> {
 }
 
 fn home_dir() -> PathBuf {
-    std::env::var_os("HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("/root"))
+    crate::util::home_dir_opt().unwrap_or_else(|| PathBuf::from("/root"))
 }
 
 fn expand_tilde(input: &str) -> String {

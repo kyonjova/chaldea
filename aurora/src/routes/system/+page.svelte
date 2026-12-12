@@ -1,5 +1,6 @@
 <script lang="ts">
 	import { onDestroy, onMount } from 'svelte';
+	import { subscribeNodeLogs } from '$lib/sse';
 	import {
 		AlertTriangle,
 		BatteryCharging,
@@ -444,16 +445,44 @@
 		}
 	});
 
+	let loadedTabs = $state<Record<string, boolean>>({});
+
+	function selectTab(next: 'maintenance' | 'quiet-hours' | 'doctor' | 'audit') {
+		tab = next;
+		if (next === 'maintenance') {
+			auditEs?.close();
+			auditEs = null;
+			if (!loadedTabs.maintenance) {
+				loadedTabs.maintenance = true;
+				void loadMaintenance();
+				void loadFlareUpdate();
+				void loadUpsAndPower();
+			}
+			if (!maintEs) connectMaintStream();
+			if (!flareUpdateEs) connectFlareUpdateStream();
+		} else if (next === 'quiet-hours') {
+			auditEs?.close();
+			auditEs = null;
+			loadedTabs['quiet-hours'] = true;
+			void loadQuietHours(!qhDirty);
+		} else if (next === 'doctor') {
+			auditEs?.close();
+			auditEs = null;
+			if (!loadedTabs.doctor) {
+				loadedTabs.doctor = true;
+				void loadDoctorAndTools(false, false);
+			}
+		} else if (next === 'audit') {
+			if (!loadedTabs.audit) {
+				loadedTabs.audit = true;
+				void loadAuditAndConfig();
+			}
+			if (!auditEs) connectAuditStream();
+		}
+	}
+
 	onMount(() => {
-		void loadMaintenance();
-		void loadFlareUpdate();
-		void loadQuietHours();
-		void loadUpsAndPower();
-		void loadDoctorAndTools(false);
-		void loadAuditAndConfig();
-		connectMaintStream();
-		connectFlareUpdateStream();
-		connectAuditStream();
+		selectTab(tab);
 	});
 
 	onDestroy(() => {
@@ -742,43 +771,21 @@
 
 	function connectFlareUpdateStream() {
 		flareUpdateEs?.close();
-		const src = new EventSource('/api/flare-update/stream');
-		flareUpdateEs = src;
-		src.addEventListener('state', (ev) => {
-			try {
-				const job = JSON.parse((ev as MessageEvent).data) as FlareUpdateJob;
-				flareUpdateJob = job;
+		flareUpdateEs = subscribeNodeLogs(
+			'/api/flare-update/stream',
+			() => flareUpdateJob,
+			(next) => {
+				flareUpdateJob = next;
+			},
+			(job) => {
 				if (!flareActiveNodeTab && job.order.length > 0) {
 					flareActiveNodeTab = job.order[0];
 				}
 				if (job.state === 'succeeded' || job.state === 'failed') {
 					void loadFlareUpdate(false);
 				}
-			} catch {
-				// Ignore
 			}
-		});
-		src.addEventListener('line', (ev) => {
-			try {
-				const payload = JSON.parse((ev as MessageEvent).data) as {
-					job: number;
-					node: string;
-					line: string;
-				};
-				if (flareUpdateJob && flareUpdateJob.id === payload.job && flareUpdateJob.nodes[payload.node]) {
-					const prev = flareUpdateJob.nodes[payload.node];
-					flareUpdateJob = {
-						...flareUpdateJob,
-						nodes: {
-							...flareUpdateJob.nodes,
-							[payload.node]: { ...prev, log: [...prev.log.slice(-1500), payload.line] }
-						}
-					};
-				}
-			} catch {
-				// Ignore
-			}
-		});
+		);
 	}
 
 	async function saveFlareUpdateConfig() {
@@ -927,40 +934,18 @@
 
 	function connectMaintStream() {
 		maintEs?.close();
-		const src = new EventSource('/api/maintenance/stream');
-		maintEs = src;
-		src.addEventListener('state', (ev) => {
-			try {
-				const job = JSON.parse((ev as MessageEvent).data) as MaintenanceJob;
-				maintJob = job;
+		maintEs = subscribeNodeLogs(
+			'/api/maintenance/stream',
+			() => maintJob,
+			(next) => {
+				maintJob = next;
+			},
+			(job) => {
 				if (job.state === 'upgrading_controller' && controllerName) {
 					mobileMaintNode = controllerName;
 				}
-			} catch {
-				// Ignore
 			}
-		});
-		src.addEventListener('line', (ev) => {
-			try {
-				const payload = JSON.parse((ev as MessageEvent).data) as {
-					job: number;
-					node: string;
-					line: string;
-				};
-				if (maintJob && maintJob.id === payload.job && maintJob.nodes[payload.node]) {
-					const prev = maintJob.nodes[payload.node];
-					maintJob = {
-						...maintJob,
-						nodes: {
-							...maintJob.nodes,
-							[payload.node]: { ...prev, log: [...prev.log.slice(-1500), payload.line] }
-						}
-					};
-				}
-			} catch {
-				// Ignore
-			}
-		});
+		);
 	}
 
 	function handleSyncSlider(val: number) {
@@ -1126,12 +1111,12 @@
 		cluster.pushToast('warn', 'Maintenance cancellation requested');
 	}
 
-	async function loadDoctorAndTools(checkUpdates: boolean) {
+	async function loadDoctorAndTools(checkUpdates: boolean, probeSsh = false) {
 		loadingDoctor = true;
 		if (checkUpdates) checkingUpdates = true;
 		try {
 			const [dRes, tRes] = await Promise.all([
-				fetch('/api/doctor?ssh=1'),
+				fetch(`/api/doctor${probeSsh ? '?ssh=1' : ''}`),
 				fetch(`/api/tools${checkUpdates ? '?check_updates=1' : ''}`)
 			]);
 			if (dRes.ok) doctor = (await dRes.json()) as DoctorReport;
@@ -1231,7 +1216,7 @@
 					background: {tab === 'maintenance' ? 'var(--c-surface-alt)' : 'transparent'};
 					color: {tab === 'maintenance' ? 'var(--c-accent)' : 'var(--c-muted)'};
 				"
-				onclick={() => (tab = 'maintenance')}
+				onclick={() => selectTab('maintenance')}
 			>
 				Fleet Update
 			</button>
@@ -1242,10 +1227,7 @@
 					background: {tab === 'quiet-hours' ? 'var(--c-surface-alt)' : 'transparent'};
 					color: {tab === 'quiet-hours' ? 'var(--c-accent)' : 'var(--c-muted)'};
 				"
-				onclick={() => {
-					tab = 'quiet-hours';
-					void loadQuietHours(!qhDirty);
-				}}
+				onclick={() => selectTab('quiet-hours')}
 			>
 				<Moon class="h-3.5 w-3.5" />
 				Quiet Hours
@@ -1263,7 +1245,7 @@
 					background: {tab === 'doctor' ? 'var(--c-surface-alt)' : 'transparent'};
 					color: {tab === 'doctor' ? 'var(--c-accent)' : 'var(--c-muted)'};
 				"
-				onclick={() => (tab = 'doctor')}
+				onclick={() => selectTab('doctor')}
 			>
 				Doctor &amp; Tools
 			</button>
@@ -1274,7 +1256,7 @@
 					background: {tab === 'audit' ? 'var(--c-surface-alt)' : 'transparent'};
 					color: {tab === 'audit' ? 'var(--c-accent)' : 'var(--c-muted)'};
 				"
-				onclick={() => (tab = 'audit')}
+				onclick={() => selectTab('audit')}
 			>
 				Audit &amp; Config
 			</button>
@@ -3143,16 +3125,27 @@
 						<ShieldCheck class="h-4 w-4" />
 						Chaldea Doctor ({doctor?.host ?? 'controller'})
 					</div>
-					<button
-						type="button"
-						class="inline-flex min-h-8 items-center gap-1 rounded-lg border px-2.5 text-xs transition hover:bg-white/5"
-						style="border-color: var(--c-border); color: var(--c-subtext)"
-						disabled={loadingDoctor}
-						onclick={() => loadDoctorAndTools(false)}
-					>
-						<RefreshCw class="h-3 w-3 {loadingDoctor ? 'animate-spin' : ''}" />
-						Re-run
-					</button>
+					<div class="flex items-center gap-1.5">
+						<button
+							type="button"
+							class="inline-flex min-h-8 items-center gap-1 rounded-lg border px-2.5 text-xs transition hover:bg-white/5"
+							style="border-color: var(--c-border); color: var(--c-subtext)"
+							disabled={loadingDoctor}
+							onclick={() => loadDoctorAndTools(false, false)}
+						>
+							<RefreshCw class="h-3 w-3 {loadingDoctor ? 'animate-spin' : ''}" />
+							Re-run
+						</button>
+						<button
+							type="button"
+							class="inline-flex min-h-8 items-center gap-1 rounded-lg border px-2.5 text-xs transition hover:bg-white/5"
+							style="border-color: var(--c-border); color: var(--c-accent)"
+							disabled={loadingDoctor}
+							onclick={() => loadDoctorAndTools(false, true)}
+						>
+							Probe SSH Peers
+						</button>
+					</div>
 				</div>
 
 				<div class="space-y-2">

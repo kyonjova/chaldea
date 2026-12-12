@@ -207,17 +207,34 @@
 					delete_source: req.delete_source
 				})
 			});
-			const data = (await res.json().catch(() => ({}))) as { error?: string; new_core_ref?: string; new_path?: string };
+			const data = (await res.json().catch(() => ({}))) as {
+				error?: string;
+				job?: DownloadJob;
+				new_core_ref?: string;
+				new_path?: string;
+			};
 			if (!res.ok) {
 				cluster.pushToast('err', data.error || `Relocate failed (${res.status})`);
 				return;
 			}
-			cluster.pushToast(
-				'ok',
-				`Moved ${req.dir_name} → ${data.new_core_ref || data.new_path || req.destination}`
-			);
+			if (data.job) {
+				downloadsData = {
+					models_dir: downloadsData?.models_dir ?? '/mnt/models',
+					current: data.job,
+					history: downloadsData?.history ?? []
+				};
+				cluster.pushToast(
+					'ok',
+					`Relocate started (job #${data.job.id}) → ${data.new_core_ref || data.new_path || req.destination}`
+				);
+			} else {
+				cluster.pushToast(
+					'ok',
+					`Moved ${req.dir_name} → ${data.new_core_ref || data.new_path || req.destination}`
+				);
+				await loadAll(false);
+			}
 			closeRelocateModal();
-			await loadAll(false);
 		} finally {
 			relocatingDir = null;
 		}

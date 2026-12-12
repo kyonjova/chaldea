@@ -58,15 +58,12 @@
 
 	onMount(() => {
 		cluster.initTheme();
-		if (!isStandalonePage) {
-			cluster.start();
-			return () => cluster.stop();
-		}
 	});
 
 	$effect(() => {
 		if (!isStandalonePage) {
 			cluster.start();
+			return () => cluster.stop();
 		}
 	});
 

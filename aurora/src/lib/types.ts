@@ -53,7 +53,7 @@ export interface GpuReading {
 	memory_free: number;
 	utilization?: number | null;
 	temperature?: number | null;
-	sm_clock_mhz?: number | null;
+	clock_mhz?: number | null;
 	sm_max_mhz?: number | null;
 	mem_clk_mhz?: number | null;
 	mem_max_mhz?: number | null;

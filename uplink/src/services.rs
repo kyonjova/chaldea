@@ -8,7 +8,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -89,11 +89,7 @@ pub struct ServiceRegistry {
     inner: Mutex<RegistryInner>,
 }
 
-fn now_millis() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_millis() as u64)
-}
+use crate::util::now_millis;
 
 pub fn is_valid_service_id(id: &str) -> bool {
     !id.is_empty()
@@ -587,21 +583,7 @@ async fn http_or_https_get(
     .map_err(|_| "probe timed out".to_owned())?
 }
 
-fn pid_alive(path: &Path) -> bool {
-    let Ok(text) = std::fs::read_to_string(path) else {
-        return false;
-    };
-    let Ok(pid) = text.trim().parse::<u32>() else {
-        return false;
-    };
-    if pid == 0 {
-        return false;
-    }
-    match std::fs::read(format!("/proc/{pid}/cmdline")) {
-        Ok(cmdline) => !cmdline.is_empty(),
-        Err(_) => false,
-    }
-}
+use crate::util::pid_file_alive as pid_alive;
 
 fn extract_models_from_json(text: &str) -> Vec<String> {
     let Ok(val) = serde_json::from_str::<Value>(text) else {
@@ -773,27 +755,8 @@ pub fn lifecycle_words(cfg: &ServiceConfig, start: bool) -> Result<Vec<String>, 
 }
 
 fn build_ssh_command(target: &str, remote: &str, allocate_pty: bool) -> Command {
-    let mut cmd = Command::new("ssh");
-    if allocate_pty {
-        cmd.arg("-tt");
-    }
-    cmd.args([
-        "-o",
-        "BatchMode=yes",
-        "-o",
-        "ConnectTimeout=5",
-        "-o",
-        "ServerAliveInterval=5",
-        "-o",
-        "ServerAliveCountMax=2",
-        "-o",
-        "StrictHostKeyChecking=accept-new",
-        "--",
-        target,
-        remote,
-    ])
-    .stdin(Stdio::null())
-    .kill_on_drop(true);
+    let mut cmd = crate::ssh::build_peer_ssh_command(target, remote, 5, allocate_pty);
+    cmd.stdin(Stdio::null()).kill_on_drop(true);
     cmd
 }
 
@@ -941,6 +904,38 @@ pub fn build_log_source(
     }
 }
 
+/// Single stop-eligibility predicate shared across `control`, `maint`, `quiet_hours`, `ups`, and
+/// `workload`: returns `true` iff Chaldea has a valid executable stop command for `cfg`.
+pub(crate) fn is_stoppable(cfg: &ServiceConfig) -> bool {
+    lifecycle_words(cfg, false).is_ok()
+}
+
+/// Project a `ServiceKind::Comfy` status into the legacy `ComfyState` wire shape for `Store::comfy()`.
+impl ServiceStatus {
+    pub(crate) fn to_comfy_state(&self) -> crate::comfy::ComfyState {
+        let state: &'static str = match self.state.as_str() {
+            "ready" => "ready",
+            "starting" => "starting",
+            _ => "stopped",
+        };
+        crate::comfy::ComfyState {
+            state,
+            url: self.url.clone(),
+            version: self.version.clone(),
+            running: self.running,
+            pending: self.pending,
+            busy: self.busy,
+            ram_total: self.ram_total,
+            ram_free: self.ram_free,
+            vram_total: self.vram_total,
+            vram_free: self.vram_free,
+            torch_vram_total: None,
+            torch_vram_free: None,
+            checked_at: self.checked_at,
+        }
+    }
+}
+
 /// Background 2 s poller probing every registered service and publishing into [`Store`].
 pub async fn supervise(
     registry: Arc<ServiceRegistry>,
@@ -954,6 +949,9 @@ pub async fn supervise(
             let mut latest = Vec::with_capacity(list.len());
             for svc in &list {
                 let st = probe_once(svc, &orbit_addrs).await;
+                if svc.config.id == "comfy" && svc.config.kind == ServiceKind::Comfy {
+                    store.set_comfy(st.to_comfy_state());
+                }
                 registry.set_status(st.clone());
                 latest.push(st);
             }

@@ -667,7 +667,7 @@ class MockCluster {
 						memory_free: memFree,
 						utilization: util,
 						temperature: temp,
-						sm_clock_mhz: active ? 2340 - i * 8 : 310,
+						clock_mhz: active ? 2340 - i * 8 : 310,
 						sm_max_mhz: 3003,
 						power_w: powerW,
 						power_limit_w: 85,
@@ -679,7 +679,7 @@ class MockCluster {
 									{
 										pid: 1635790 + i * 107,
 										name: 'flare',
-										mem_bytes: Math.round((memTotal - memFree) * 0.78)
+										used_bytes: Math.round((memTotal - memFree) * 0.78)
 									}
 								]
 							: []

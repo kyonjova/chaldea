@@ -641,7 +641,7 @@ impl Inner {
             }
         }
         // A node that did not answer leaves the previous picture of its launches in place,
-        // bounded so a flapping unreachable node cannot grow the launch map unboundedly (L5).
+        // bounded so a flapping unreachable node cannot grow the launch map unboundedly.
         if complete {
             self.launches = launches;
         } else {
@@ -932,7 +932,7 @@ impl Store {
     /// Holds the ingest mutex only long enough to snapshot the filtered point vectors plus the
     /// small `comfy`/`services` status snapshots, then builds the columnar JSON outside the
     /// critical section so `/api/metrics` refreshes never stall 1 Hz ingestion, control-plane busy
-    /// checks, or OpenAI router lookups (CR-5).
+    /// checks, or OpenAI router lookups.
     pub fn history(&self, window: u64, group: Option<&str>) -> Value {
         let (cluster, at, group_snaps, node_snaps, comfy, services, ups_live, ups_pts) = {
             let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
@@ -1066,6 +1066,17 @@ impl Store {
             .iter()
             .filter(|(_, group)| group.running && group.serving)
             .map(|(name, group)| (name.clone(), group.launch.clone()))
+            .collect()
+    }
+
+    /// `(group_name, launch_id, serving)` for every group currently running (both loading and serving).
+    pub fn running_launches(&self) -> Vec<(String, String, bool)> {
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner
+            .groups
+            .iter()
+            .filter(|(_, group)| group.running)
+            .map(|(name, group)| (name.clone(), group.launch.clone(), group.serving))
             .collect()
     }
 

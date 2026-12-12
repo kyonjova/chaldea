@@ -13,7 +13,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::process::Stdio;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use reqwest::Method as HttpMethod;
 use reqwest::header::{AUTHORIZATION, CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue};
@@ -32,11 +32,7 @@ const ENRICH_GRACE: Duration = Duration::from_millis(2500);
 const MAX_RESPONSE_BYTES: usize = 64 * 1024;
 const MAX_ERROR_SNIPPET: usize = 240;
 
-fn now_millis() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_millis() as u64)
-}
+use crate::util::now_millis;
 
 fn sanitize_header(s: &str) -> String {
     s.chars().filter(|&c| c != '\r' && c != '\n').collect()
@@ -1127,7 +1123,7 @@ mod tests {
         );
         assert!(warns.iter().any(|w| w.contains("empty 'command'")));
 
-        // 2b. Per-hook locks (R-4): a slow hook must not block an unrelated fast hook.
+        // 2b. Per-hook locks: a slow hook must not block an unrelated fast hook.
         let slow_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let slow_addr = slow_listener.local_addr().unwrap();
         let slow_srv = tokio::spawn(async move {

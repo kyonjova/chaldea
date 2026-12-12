@@ -10,11 +10,11 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, BufReader};
+use tokio::io::AsyncReadExt;
 use tokio::process::Command;
 use tokio::sync::{broadcast, watch};
 
@@ -26,11 +26,7 @@ use crate::sys::hostname_short;
 const MAX_NODE_LOG_LINES: usize = 2000;
 const BOOT_PROBE_TIMEOUT: Duration = Duration::from_secs(8);
 
-fn now_millis() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_millis() as u64)
-}
+use crate::util::now_millis;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -601,25 +597,9 @@ pub fn plan_node_order(all_nodes: &[String], local_short: &str) -> (Vec<String>,
     (peers, controller)
 }
 
-fn shell_quote(word: &str) -> String {
-    if !word.is_empty()
-        && word
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b"@%_+=:,./-".contains(&b))
-    {
-        word.to_owned()
-    } else {
-        format!("'{}'", word.replace('\'', "'\\''"))
-    }
-}
-
-pub(crate) fn shell_join(words: &[String]) -> String {
-    words
-        .iter()
-        .map(|w| shell_quote(w))
-        .collect::<Vec<_>>()
-        .join(" ")
-}
+pub(crate) use crate::util::shell_join;
+#[cfg(test)]
+use crate::util::shell_quote;
 
 async fn audit_maint(app: &App, job: &MaintenanceJob, event: &str) {
     let line = json!({
@@ -655,42 +635,41 @@ pub(crate) fn check_cluster_idle(app: &App, force: bool, action: &str) -> Result
     if force {
         return Ok(());
     }
-    let serving = app.store.serving_launches();
-    if !serving.is_empty() {
-        let names: Vec<&str> = serving.iter().map(|(n, _)| n.as_str()).collect();
+    let snap = crate::workload::snapshot_cached(app);
+    if !snap.groups.is_empty() {
+        let names: Vec<&str> = snap.groups.iter().map(|g| g.name.as_str()).collect();
         return Err(MaintError::Conflict(format!(
-            "stop serving model(s) ({}) before {action}, or pass force=true",
+            "stop running model(s) ({}) before {action}, or pass force=true",
             names.join(", ")
         )));
     }
-    if let Some(comfy) = app.store.comfy()
-        && comfy.state != "stopped"
-    {
+    if snap.comfy_running {
         return Err(MaintError::Conflict(format!(
             "stop ComfyUI before {action}, or pass force=true"
         )));
     }
-    let active_services: Vec<String> = app
-        .services
-        .all_statuses()
-        .into_iter()
-        .filter(|s| s.state != "stopped" && s.driver != "monitor")
-        .map(|s| s.id)
-        .collect();
-    if !active_services.is_empty() {
+    if !snap.stoppable_services.is_empty() {
+        let names: Vec<&str> = snap
+            .stoppable_services
+            .iter()
+            .map(|s| s.config.id.as_str())
+            .collect();
         return Err(MaintError::Conflict(format!(
             "stop running service(s) ({}) before {action}, or pass force=true",
-            active_services.join(", ")
+            names.join(", ")
         )));
     }
-    let (cur_bench, _) = app.bench.snapshot();
-    if cur_bench.is_some_and(|b| b.state == crate::bench::BenchmarkState::Running) {
+    if snap.openai_inflight_requests > 0 || snap.openai_swap_in_flight {
+        return Err(MaintError::Conflict(format!(
+            "wait for active OpenAI router requests/hotswaps to finish before {action}, or pass force=true"
+        )));
+    }
+    if snap.benchmark_running {
         return Err(MaintError::Conflict(format!(
             "a benchmark is currently running; wait or cancel it before {action}, or pass force=true"
         )));
     }
-    let (cur_dl, _) = app.catalog.download_snapshot();
-    if cur_dl.is_some_and(|d| d.state == crate::catalog::DownloadState::Running) {
+    if snap.download_running {
         return Err(MaintError::Conflict(format!(
             "a download or core push is currently running; wait or cancel it before {action}, or pass force=true"
         )));
@@ -946,7 +925,7 @@ async fn dispatch_power(
     let (cancel_tx, cancel_rx) = watch::channel(None);
     let (job, peers, controller, audit_event, preempted, cancelled_verify) = {
         let mut inner = app.maint.inner.lock().unwrap_or_else(|e| e.into_inner());
-        // Deliberate safety trade-off (R3 M-1): even `ups_emergency` never kills an active
+        // Deliberate safety trade-off: even `ups_emergency` never kills an active
         // `apt`/`fwupdmgr` OS or firmware upgrade mid-write, because interrupting a firmware
         // flash or package transaction can brick a Spark. During a UPS outage, GPU workloads
         // still unload immediately (minimizing battery draw) and `ups.rs` retries shutdown
@@ -1871,27 +1850,6 @@ async fn finish_cancelled(app: &App, id: u64, by: &str) {
     }
 }
 
-async fn forward_stream(app: Arc<App>, id: u64, node: String, stream: impl AsyncRead + Unpin) {
-    let mut reader = BufReader::new(stream);
-    let mut buf = Vec::with_capacity(512);
-    loop {
-        buf.clear();
-        match reader.read_until(b'\n', &mut buf).await {
-            Ok(0) | Err(_) => break,
-            Ok(_) => {
-                if buf.len() > 64 * 1024 {
-                    buf.truncate(64 * 1024);
-                }
-                while matches!(buf.last(), Some(b'\n' | b'\r')) {
-                    buf.pop();
-                }
-                let line = String::from_utf8_lossy(&buf).into_owned();
-                app.maint.push_line(id, &node, line);
-            }
-        }
-    }
-}
-
 #[allow(clippy::too_many_arguments)]
 async fn run_node_command(
     app: &Arc<App>,
@@ -1916,13 +1874,7 @@ async fn run_node_command(
         c.args(&words[1..]);
         vec![(c, None)]
     } else {
-        let orbit_addrs = load_orbit_addresses(
-            app.config
-                .ssh
-                .orbit_config
-                .as_deref()
-                .or(app.config.orbit_config.as_deref()),
-        );
+        let orbit_addrs = load_orbit_addresses(app.config.effective_orbit_config());
         let candidates = candidate_targets(node, &app.config.ssh, &orbit_addrs);
         if candidates.is_empty() {
             app.maint.update_job(id, |j| {
@@ -1937,25 +1889,7 @@ async fn run_node_command(
         candidates
             .into_iter()
             .map(|target| {
-                let mut c = Command::new("ssh");
-                c.args([
-                    "-n",
-                    "-o",
-                    "BatchMode=yes",
-                    "-o",
-                    "ConnectTimeout=5",
-                    "-o",
-                    "ServerAliveInterval=5",
-                    "-o",
-                    "ServerAliveCountMax=2",
-                    "-o",
-                    "StrictHostKeyChecking=accept-new",
-                    "-o",
-                    "LogLevel=ERROR",
-                    "--",
-                    &target,
-                    &remote,
-                ]);
+                let c = crate::ssh::build_peer_ssh_command(&target, &remote, 5, false);
                 let banner = format!("[chaldea] ssh -- {target} {remote}");
                 (c, Some(banner))
             })
@@ -1964,64 +1898,30 @@ async fn run_node_command(
 
     let mut final_outcome: Result<std::process::ExitStatus, String> =
         Err("no command attempts".into());
-    for (idx, (mut command, banner)) in attempts.into_iter().enumerate() {
+    for (idx, (command, banner)) in attempts.into_iter().enumerate() {
         if let Some(line) = banner {
             app.maint.push_line(id, node, line);
         }
-        command
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true);
-
-        let mut child = match command.spawn() {
-            Ok(c) => c,
+        let app_log = app.clone();
+        let node_log = node.to_owned();
+        let outcome = match crate::proc_runner::run_streaming(
+            command,
+            timeout,
+            Some(&mut cancel_rx),
+            move |line| app_log.maint.push_line(id, &node_log, line),
+        )
+        .await
+        {
+            Ok(crate::proc_runner::RunOutcome::Exited(status)) => Ok(status),
+            Ok(crate::proc_runner::RunOutcome::TimedOut) => {
+                Err(format!("timed out after {} s", timeout.as_secs()))
+            }
+            Ok(crate::proc_runner::RunOutcome::Cancelled(_)) => Err("cancelled".to_owned()),
             Err(e) => {
-                final_outcome = Err(format!("cannot start command: {e}"));
+                final_outcome = Err(e);
                 break;
             }
         };
-
-        let out_task = tokio::spawn(forward_stream(
-            app.clone(),
-            id,
-            node.to_owned(),
-            child.stdout.take().expect("piped stdout"),
-        ));
-        let err_task = tokio::spawn(forward_stream(
-            app.clone(),
-            id,
-            node.to_owned(),
-            child.stderr.take().expect("piped stderr"),
-        ));
-
-        let sleep = tokio::time::sleep(timeout);
-        tokio::pin!(sleep);
-        let outcome = tokio::select! {
-            res = child.wait() => res.map_err(|e| format!("wait failed: {e}")),
-            _ = &mut sleep => {
-                let _ = child.start_kill();
-                let _ = child.wait().await;
-                Err(format!("timed out after {} s", timeout.as_secs()))
-            }
-            _ = async { let _ = cancel_rx.wait_for(|v| v.is_some()).await; } => {
-                let _ = child.start_kill();
-                let _ = child.wait().await;
-                Err("cancelled".to_owned())
-            }
-        };
-
-        if outcome.is_ok() {
-            // Drain final stdout/stderr lines (e.g. `[spark-update] REBOOT_REQUIRED=1`) cleanly.
-            let _ = tokio::time::timeout(Duration::from_secs(2), async {
-                let _ = out_task.await;
-                let _ = err_task.await;
-            })
-            .await;
-        } else {
-            out_task.abort();
-            err_task.abort();
-        }
 
         let ssh_unreachable = !local
             && outcome

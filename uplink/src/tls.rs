@@ -167,7 +167,7 @@ impl Listener for TlsListener {
             Some(pair) => pair,
             None => {
                 // Trigger graceful shutdown if the accept pump ever terminates so the daemon
-                // exits cleanly rather than hanging silently on a bound port (CR-9).
+                // exits cleanly rather than hanging silently on a bound port.
                 tracing::error!("TLS accept pump closed unexpectedly; initiating shutdown");
                 if let Some(tx) = &self.shutdown_tx {
                     let _ = tx.send(true);

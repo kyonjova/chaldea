@@ -1,4 +1,4 @@
-//! Structured logging (`tracing`) and bounded-cardinality self-metrics for Uplink (CR-12).
+//! Structured logging (`tracing`) and bounded-cardinality self-metrics for Uplink.
 //!
 //! Logs are emitted to `stderr` (which feeds `state_dir/uplink.log` when detached) in either
 //! compact human-readable `text` format or newline-delimited `json`.
@@ -302,8 +302,6 @@ pub struct SelfMetricsSnapshot {
     pub live: LiveSelfMetrics,
 }
 
-/// Escape a Prometheus label value per the 0.0.4 text exposition format (`\`, `"`, `\n`).
-/// Strips other Unicode/ASCII control characters (including NUL, TAB, CR, ESC) so config-provided
 /// Escape a Prometheus label value per the 0.0.4 text exposition format (`\`, `"`, `\n`).
 ///
 /// Other ASCII/Unicode control characters are deliberately stripped so malformed inputs cannot
@@ -1054,7 +1052,7 @@ pub fn render_cluster_prometheus(live: &Value, ups: Option<&Value>, stream_alive
                             v,
                         );
                     }
-                    if let Some(v) = gpu.get("sm_clock_mhz").and_then(json_f64) {
+                    if let Some(v) = gpu.get("clock_mhz").and_then(json_f64) {
                         b.gauge(
                             "chaldea_cluster_gpu_clock_sm_mhz",
                             "Current GPU SM clock frequency in MHz.",
@@ -1602,7 +1600,7 @@ mod tests {
                             "temperature": 71.0,
                             "power_w": 68.5,
                             "power_limit_w": 85.0,
-                            "sm_clock_mhz": 2340,
+                            "clock_mhz": 2340,
                             "memory_total": 128_000_000_000u64,
                             "memory_free": 40_000_000_000u64,
                             "throttle": ["SW-THERM"]
@@ -1794,5 +1792,38 @@ mod tests {
         assert!(text.contains("chaldea_cluster_ups_data_stale{ups=\"cyberpower\"} 1\n"));
         assert!(!text.contains("chaldea_cluster_ups_online"));
         assert!(!text.contains("chaldea_cluster_ups_battery_charge_ratio"));
+    }
+
+    #[test]
+    fn cluster_prometheus_reads_real_store_gpu_clock_mhz() {
+        let store = crate::metrics::Store::new();
+        store.ingest(&crate::flare::Sample {
+            cluster: "sparks".into(),
+            at: 1_900_000_000_000,
+            nodes: vec![crate::flare::SampleNode {
+                name: "spark-0".into(),
+                reachable: true,
+                error: None,
+                gpus: vec![crate::flare::Gpu {
+                    index: 0,
+                    name: "NVIDIA GB10".into(),
+                    revision: "gb10".into(),
+                    memory_total: 128_000_000_000,
+                    memory_free: 64_000_000_000,
+                    utilization: Some(50),
+                    memory_utilization: Some(40),
+                    temperature: Some(62),
+                    clock_mhz: Some(2415),
+                    group: None,
+                    integrated: Some(true),
+                }],
+                groups: vec![],
+            }],
+        });
+        let text = render_cluster_prometheus(&store.live(), None, true);
+        assert!(
+            text.contains("chaldea_cluster_gpu_clock_sm_mhz{node=\"spark-0\",gpu=\"0\"} 2415\n"),
+            "expected real Store GpuReading.clock_mhz to render in Prometheus:\n{text}"
+        );
     }
 }

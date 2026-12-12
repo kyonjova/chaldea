@@ -11,7 +11,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use axum::Router;
 use axum::body::{Body, Bytes};
@@ -44,11 +44,7 @@ const IDLE_WATCHDOG_TICK: Duration = Duration::from_secs(15);
 const MODEL_STATUS_ACTIVE: &str = "active";
 const MODEL_STATUS_DORMANT: &str = "dormant";
 
-fn now_millis() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_millis() as u64)
-}
+use crate::util::now_millis;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum SwapOutcome {
@@ -701,7 +697,7 @@ async fn health(State(app): State<Arc<App>>) -> Response {
 }
 
 /// Pick the most informative `ModelMetadata` across replicas deterministically so rolling updates
-/// or replica group-name ordering never flip advertised capabilities (M3).
+/// or replica group-name ordering never flip advertised capabilities.
 fn select_canonical_meta<'a>(list: &[&'a RouteTarget]) -> Option<&'a ModelMetadata> {
     list.iter()
         .filter_map(|t| t.model_meta.as_ref())
@@ -1352,8 +1348,8 @@ struct MultipartScan {
 /// Byte-safe zero-copy scanner for `"model"` form fields in a `multipart/form-data` body.
 ///
 /// Scans raw bytes without UTF-8 validating binary image parts (`image`, `image[]`, `mask`),
-/// ignores `--<boundary>` lookalikes embedded inside image payloads (H2), treats `filename=""`
-/// and `filename*=UTF-8''` as absent (M4/L1), caps part count to bound scan work (M1), errors
+/// ignores `--<boundary>` lookalikes embedded inside image payloads, treats `filename=""`
+/// and `filename*=UTF-8''` as absent (M4/L1), caps part count to bound scan work, errors
 /// explicitly on non-UTF-8 or conflicting duplicate `"model"` fields (M4/L2), and returns all
 /// `"model"` value byte ranges plus the first boundary offset so both alias rewrites and
 /// omitted-model injections preserve every uploaded image byte bit-for-bit.
@@ -1759,7 +1755,7 @@ async fn proxy_v1_post(
     let _ = stream.set_nodelay(true);
 
     // Rewrite `"model"` when routed via group-name alias OR when omitted on `/v1/images/*`
-    // and auto-routed to the sole active image model (H1), so strict OpenAI/Helios upstreams
+    // and auto-routed to the sole active image model, so strict OpenAI/Helios upstreams
     // always receive the exact served model ID.
     let needs_model_write = !model_was_explicit || requested_model != target.model;
     let forward_body: Bytes = if needs_model_write {
@@ -4163,7 +4159,7 @@ mod tests {
         let conflict = b"--XYZ\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\nflux-img\r\n--XYZ\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\nother-model\r\n--XYZ--\r\n";
         assert!(scan_multipart_model_fields(conflict, b).is_err());
 
-        // Non-UTF-8 model field -> 400 invalid_multipart (L2).
+        // Non-UTF-8 model field -> 400 invalid_multipart.
         let bad_utf8 = b"--XYZ\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\n\xFF\xFE\r\n--XYZ--\r\n";
         let resp = r
             .oneshot(
@@ -4990,7 +4986,7 @@ z-image = "z-image-grp"
         );
 
         // 2. When `[openai.hotswap].enabled = false`, `/v1/models` and `/v1/model/info` omit
-        //    hotswap status fields so disabled deployments keep their exact prior shape (N-6).
+        //    hotswap status fields so disabled deployments keep their exact prior shape.
         let (disabled_app, disabled_dir) = make_test_app(
             "hotswap-disabled-shape",
             OpenAiRouterConfig {

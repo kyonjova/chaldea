@@ -154,7 +154,7 @@ To try `chaldea top` without a cluster, run `chaldea top --demo`.
 
 | Document | Contents |
 |---|---|
-| [uplink/README.md](uplink/README.md) | CLI commands, full `uplink.toml` configuration reference, and development without a cluster |
+| [uplink/README.md](uplink/README.md) | CLI commands, core `uplink.toml` configuration reference (see [docs/gateways.md](docs/gateways.md) for `[openai]`/`[[gateway_hook]]`), and development without a cluster |
 | [docs/api.md](docs/api.md) | Complete HTTP & SSE API specification with payload examples (the backend contract for Aurora) |
 | [docs/gateways.md](docs/gateways.md) | Unified OpenAI router (`:7979/v1`), on-demand hotswap, Bifrost migration (`:7777` → `:7979`), and DSH syncing |
 | [docs/operations.md](docs/operations.md) | Day-2 install, upgrade, backup, key/TLS rotation, troubleshooting, and `chaldea uninstall` |

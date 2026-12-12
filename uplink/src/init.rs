@@ -93,9 +93,7 @@ pub struct EnvironmentDiscovery {
     pub rdma_links: Vec<RdmaLink>,
 }
 
-fn home_dir() -> PathBuf {
-    std::env::var_os("HOME").map_or_else(|| PathBuf::from("."), PathBuf::from)
-}
+use crate::util::{home_dir, shell_quote as shell_single_quote};
 
 fn find_executable(name: &str) -> Option<PathBuf> {
     if let Some(path_var) = std::env::var_os("PATH") {
@@ -935,10 +933,6 @@ fn orbit_host_for_node(nodes: &[(String, String)], node: &str) -> String {
         }
     }
     node.to_owned()
-}
-
-fn shell_single_quote(s: &str) -> String {
-    format!("'{}'", s.replace('\'', "'\\''"))
 }
 
 fn install_comfy_on_peer(
@@ -2815,7 +2809,7 @@ pub fn collect_doctor_report(config_dir: &Path, state_dir: &Path, check_ssh: boo
         });
     }
 
-    let disc = discover_environment(config.orbit_config.as_deref(), config.orbit_key.as_deref());
+    let disc = discover_environment(config.effective_orbit_config(), config.orbit_key.as_deref());
 
     // 4. Flare binary
     let flare_ver =
@@ -3339,7 +3333,7 @@ fn sync_comfy_cli_peers(peers: &[String], orbit_nodes: &[(String, String)]) {
 
 fn run_doctor_fix(config_dir: &Path) -> Result<(), Failure> {
     let cfg = Config::load(config_dir).unwrap_or_default();
-    let disc = discover_environment(cfg.orbit_config.as_deref(), cfg.orbit_key.as_deref());
+    let disc = discover_environment(cfg.effective_orbit_config(), cfg.orbit_key.as_deref());
     let drift = detect_helper_drift();
     let peers: Vec<String> = disc
         .nodes
@@ -3466,36 +3460,7 @@ pub struct UninstallOptions {
 }
 
 fn stop_running_uplink(state_dir: &Path) -> bool {
-    let pid_path = state_dir.join("uplink.pid");
-    let Ok(text) = fs::read_to_string(&pid_path) else {
-        return false;
-    };
-    let Ok(pid) = text.trim().parse::<i32>() else {
-        return false;
-    };
-    if pid <= 0 || pid == std::process::id() as i32 {
-        return false;
-    }
-    let Ok(comm) = fs::read_to_string(format!("/proc/{pid}/comm")) else {
-        return false;
-    };
-    if comm.trim() != "chaldea" {
-        return false;
-    }
-    // SAFETY: sends SIGTERM only to the verified `chaldea` PID recorded in `uplink.pid`.
-    if unsafe { libc::kill(pid, libc::SIGTERM) } == 0 {
-        for _ in 0..30 {
-            if fs::read_to_string(format!("/proc/{pid}/comm"))
-                .map(|s| s.trim() != "chaldea")
-                .unwrap_or(true)
-            {
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(100));
-        }
-        return true;
-    }
-    false
+    crate::daemon::stop_running_daemon(state_dir, std::time::Duration::from_secs(5))
 }
 
 /// Stop Uplink, disable/remove the user systemd unit (if installed), remove runtime state,

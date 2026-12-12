@@ -221,16 +221,8 @@ pub fn parse_remote_probe(
 ) -> (Option<CpuTicks>, IoCounters, HostSample, Vec<NvmlGpuExtra>) {
     let mut section = "";
     let mut now_ticks = None;
-    let mut mem_total = 0u64;
-    let mut mem_avail = None;
-    let mut mem_free = 0u64;
-    let mut buffers = 0u64;
-    let mut cached = 0u64;
-    let mut preferred_temp: Option<(u8, f32)> = None;
-    let mut acpi_temp: Option<f32> = None;
-    let mut grace_w: Option<f32> = None;
-    let mut cpu_io_w = 0.0f32;
-    let mut saw_cpu_io = false;
+    let mut mem_text = String::new();
+    let mut hwmon = crate::sys::HwmonAccumulator::default();
     let mut gpus: Vec<(String, NvmlGpuExtra)> = Vec::new();
     let mut proc_meta: std::collections::BTreeMap<u32, (String, Vec<String>)> =
         std::collections::BTreeMap::new();
@@ -254,81 +246,25 @@ pub fn parse_remote_probe(
         }
         match section {
             "---STAT---" => {
-                if line.starts_with("cpu ") {
-                    let nums: Vec<u64> = line
-                        .split_whitespace()
-                        .skip(1)
-                        .filter_map(|s| s.parse::<u64>().ok())
-                        .collect();
-                    if nums.len() >= 4 {
-                        let idle = nums[3] + nums.get(4).copied().unwrap_or(0);
-                        let total = nums.iter().copied().sum();
-                        now_ticks = Some(CpuTicks { idle, total });
-                    }
+                if let Some(ticks) = crate::sys::parse_cpu_stat_line(line) {
+                    now_ticks = Some(ticks);
                 }
             }
             "---MEM---" => {
-                let mut parts = line.split_whitespace();
-                if let (Some(k), Some(v)) = (
-                    parts.next(),
-                    parts.next().and_then(|s| s.parse::<u64>().ok()),
-                ) {
-                    let bytes = v.saturating_mul(1024);
-                    match k {
-                        "MemTotal:" => mem_total = bytes,
-                        "MemAvailable:" => mem_avail = Some(bytes),
-                        "MemFree:" => mem_free = bytes,
-                        "Buffers:" => buffers = bytes,
-                        "Cached:" => cached = bytes,
-                        _ => {}
-                    }
-                }
+                mem_text.push_str(line);
+                mem_text.push('\n');
             }
             "---HWMON---" => {
                 let parts: Vec<&str> = line.split('|').collect();
                 if parts.len() < 4 {
                     continue;
                 }
-                let drv = parts[0].trim().to_ascii_lowercase();
-                let prio = match drv.as_str() {
-                    "coretemp" | "k10temp" | "zenpower" => Some(3),
-                    "cpu_thermal" | "soc_thermal" => Some(2),
-                    _ => None,
-                };
-                if let Some(p) = prio {
-                    if let Ok(mc) = parts[1].trim().parse::<i64>()
-                        && mc > 0
-                        && mc < 150_000
-                    {
-                        let c = mc as f32 / 1000.0;
-                        if preferred_temp.is_none_or(|(bp, _)| p > bp) {
-                            preferred_temp = Some((p, c));
-                        }
-                    }
-                } else if drv.starts_with("acpitz") {
-                    if let Ok(mc) = parts[1].trim().parse::<i64>()
-                        && mc > 0
-                        && mc < 150_000
-                    {
-                        let c = mc as f32 / 1000.0;
-                        acpi_temp = Some(acpi_temp.map_or(c, |m| m.max(c)));
-                    }
-                } else if drv == "power_meter"
-                    && let Ok(uw) = parts[2].trim().parse::<u64>()
-                {
-                    let watts = uw as f32 / 1_000_000.0;
-                    let oem = parts[3].trim().to_ascii_lowercase();
-                    if oem.contains("grace")
-                        || (oem.contains("socket")
-                            && !oem.contains("cpu")
-                            && !oem.contains("sysio"))
-                    {
-                        grace_w = Some(grace_w.unwrap_or(0.0) + watts);
-                    } else if oem.contains("cpu") || oem.contains("sysio") {
-                        cpu_io_w += watts;
-                        saw_cpu_io = true;
-                    }
-                }
+                hwmon.ingest(
+                    parts[0],
+                    parts[1].trim().parse::<i64>().ok(),
+                    parts[2].trim().parse::<u64>().ok(),
+                    parts[3],
+                );
             }
             "---GPU---" => {
                 let cols: Vec<&str> = line.split(',').collect();
@@ -499,13 +435,8 @@ pub fn parse_remote_probe(
         }
     }
 
-    let mem_used_bytes = if mem_total > 0 {
-        let avail =
-            mem_avail.unwrap_or_else(|| mem_free.saturating_add(buffers).saturating_add(cached));
-        mem_total.saturating_sub(avail)
-    } else {
-        0
-    };
+    let (mem_used_bytes, mem_total) = crate::sys::parse_meminfo_text(&mem_text);
+    let (cpu_temp_c, host_power_w) = hwmon.finish();
     let curr_io = IoCounters {
         net_rx_bytes,
         net_tx_bytes,
@@ -520,8 +451,8 @@ pub fn parse_remote_probe(
         cpu_pct,
         mem_used_bytes,
         mem_total_bytes: mem_total,
-        cpu_temp_c: preferred_temp.map(|(_, c)| c).or(acpi_temp),
-        host_power_w: grace_w.or(if saw_cpu_io { Some(cpu_io_w) } else { None }),
+        cpu_temp_c,
+        host_power_w,
         net_rx_bps: rates.net_rx_bps,
         net_tx_bps: rates.net_tx_bps,
         rdma_rx_bps: rates.rdma_rx_bps,
@@ -690,9 +621,41 @@ async fn run_probe(target: &str) -> Option<String> {
     }
 }
 
+/// Build a standardized non-interactive peer `ssh` command enforcing `BatchMode`,
+/// `StrictHostKeyChecking=accept-new`, bounded connect timeout, and keepalives so hung peers
+/// fail promptly across maintenance, services, flare-update, and catalog operations.
+pub(crate) fn build_peer_ssh_command(
+    target: &str,
+    remote_cmd: &str,
+    connect_timeout_secs: u64,
+    allocate_pty: bool,
+) -> Command {
+    let mut cmd = Command::new("ssh");
+    if allocate_pty {
+        cmd.arg("-tt");
+    } else {
+        cmd.arg("-n");
+    }
+    cmd.args([
+        "-o",
+        "BatchMode=yes",
+        "-o",
+        &format!("ConnectTimeout={}", connect_timeout_secs.max(1)),
+        "-o",
+        "StrictHostKeyChecking=accept-new",
+        "-o",
+        "ServerAliveInterval=15",
+        "-o",
+        "ServerAliveCountMax=3",
+        "--",
+        target,
+        remote_cmd,
+    ]);
+    cmd
+}
+
 fn is_local(node_name: &str, local_short: &str) -> bool {
-    let left = node_name.split('.').next().unwrap_or(node_name);
-    !left.is_empty() && left.eq_ignore_ascii_case(local_short)
+    crate::sys::is_local_node_with_host(node_name, local_short)
 }
 
 #[derive(Default)]
@@ -763,9 +726,7 @@ pub async fn supervise(config: SshConfig, store: Arc<Store>) {
                     peer.prev_io.map(|(_, c)| c),
                     dt_secs,
                 );
-                let now_ms = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map_or(0, |d| d.as_millis() as u64);
+                let now_ms = crate::util::now_millis();
                 peer.rdma_tracker.apply(&mut host.rdma_links, now, now_ms);
                 peer.prev_ticks = ticks;
                 peer.prev_io = Some((now, io));
@@ -930,5 +891,17 @@ rocep1s0f1:1|1: DOWN|0 Gb/sec
             .status()
             .unwrap();
         assert!(st.success(), "REMOTE_PROBE_CMD failed bash -n syntax check");
+    }
+
+    #[test]
+    fn parse_remote_probe_takes_max_across_equal_priority_thermal_zones() {
+        let probe = "\
+---HWMON---
+cpu_thermal|48000||
+soc_thermal|73500||
+cpu_thermal|61000||
+";
+        let (_, _, host, _) = parse_remote_probe(probe, None, None, None);
+        assert_eq!(host.cpu_temp_c, Some(73.5));
     }
 }

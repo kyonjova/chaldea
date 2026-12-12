@@ -128,7 +128,7 @@ pub struct Entry {
     /// Unix seconds.
     pub created: u64,
     /// Privilege scope (`read`, `control`, `admin`). Legacy entries without `scope` default
-    /// to `admin` for backwards compatibility (CR-11).
+    /// to `admin` for backwards compatibility.
     pub scope: KeyScope,
     /// Optional expiry timestamp in Unix seconds. `None` means never expires.
     pub expires_at: Option<u64>,
