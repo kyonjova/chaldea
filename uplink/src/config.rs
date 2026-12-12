@@ -904,6 +904,40 @@ impl OpenAiHotswapConfig {
             .any(|g| g.trim() == target)
             .then_some(target)
     }
+
+    /// JSON policy summary shared by `GET /api/gateway` so operator-facing surfaces always reflect
+    /// the exact fail-closed policy enforced by the router and watchdog (`effective_idle_return_group`).
+    pub fn policy_snapshot(&self) -> serde_json::Map<String, serde_json::Value> {
+        let mut map = serde_json::Map::new();
+        map.insert("enabled".into(), serde_json::json!(self.enabled));
+        map.insert(
+            "allowed_groups".into(),
+            serde_json::json!(self.allowed_groups),
+        );
+        map.insert("model_map".into(), serde_json::json!(self.model_map));
+        map.insert(
+            "min_dwell_seconds".into(),
+            serde_json::json!(self.min_dwell_seconds),
+        );
+        map.insert(
+            "drain_timeout_seconds".into(),
+            serde_json::json!(self.drain_timeout_seconds),
+        );
+        map.insert(
+            "swap_timeout_seconds".into(),
+            serde_json::json!(self.swap_timeout_seconds),
+        );
+        map.insert("max_waiters".into(), serde_json::json!(self.max_waiters));
+        map.insert(
+            "idle_return_group".into(),
+            serde_json::json!(self.effective_idle_return_group()),
+        );
+        map.insert(
+            "idle_return_seconds".into(),
+            serde_json::json!(self.idle_return_seconds),
+        );
+        map
+    }
 }
 
 impl Default for OpenAiHotswapConfig {

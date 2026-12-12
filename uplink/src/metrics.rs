@@ -273,9 +273,10 @@ struct Inner {
     comfy: Option<ComfyState>,
     /// Latest live statuses of all registered auxiliary services (`[[service]]` + `services.json`).
     services: Vec<ServiceStatus>,
-    /// Rank-zero HTTP URL hints recorded for ephemeral `launch_custom` groups so `prom.rs`,
-    /// `bench.rs`, and `/ping` can reach them even when not saved in `orbit.toml`.
-    url_hints: BTreeMap<String, String>,
+    /// Rank-zero HTTP URL hints (`group -> (Option<launch_id>, url)`) recorded for ephemeral
+    /// `launch_custom` groups (`None`) or parsed from `flare orbit run` output (`Some(launch)`).
+    /// Launch-scoped hints are ignored by any subsequent launch of the same group name.
+    url_hints: BTreeMap<String, (Option<String>, String)>,
     /// Compact live UPS status mirrored from `UpsManager` when `[ups]` is enabled.
     ups_live: Option<UpsLiveSummary>,
     /// Bounded 1-hour ring buffer of UPS wall-power & battery samples (`HISTORY_POINTS = 3600`).
@@ -586,6 +587,18 @@ impl Inner {
                 history.window.clear();
                 history.peaks = Peaks::default();
                 history.detail = None;
+                let incoming_model = rank_zero
+                    .and_then(|rz| rz.model.as_deref())
+                    .or(any.model.as_deref())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                if let (Some(new_model), Some(prev_meta)) =
+                    (incoming_model, history.last_model_meta.as_ref())
+                    && !prev_meta.id.trim().is_empty()
+                    && prev_meta.id.trim() != new_model
+                {
+                    history.last_model_meta = None;
+                }
             }
             ranks.sort_by_key(|rank| rank.rank);
             history.running = true;
@@ -1076,7 +1089,13 @@ impl Store {
                     .map(|d| d.url.trim())
                     .filter(|s| !s.is_empty())
                     .map(str::to_owned)
-                    .or_else(|| inner.url_hints.get(name).cloned());
+                    .or_else(|| {
+                        inner.url_hints.get(name).and_then(|(hint_launch, url)| {
+                            (hint_launch.is_none()
+                                || hint_launch.as_deref() == Some(group.launch.as_str()))
+                            .then(|| url.clone())
+                        })
+                    });
                 let rank0_node = group
                     .ranks
                     .iter()
@@ -1112,9 +1131,6 @@ impl Store {
         &self,
         allowed: &std::collections::BTreeSet<String>,
     ) -> HashMap<String, (String, Option<crate::prom::ModelMetadata>)> {
-        if allowed.is_empty() {
-            return HashMap::new();
-        }
         let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let mut out = HashMap::new();
         for name in allowed {
@@ -1192,24 +1208,55 @@ impl Store {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .url_hints
-            .insert(group, url);
+            .insert(group, (None, url));
+    }
+
+    /// Record a rank-zero HTTP URL hint bound strictly to `launch` so a later launch of `group`
+    /// never inherits a stale port.
+    pub fn set_launch_url_hint(&self, group: String, launch: String, url: String) {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .url_hints
+            .insert(group, (Some(launch), url));
     }
 
     pub fn group_url_hint(&self, group: &str) -> Option<String> {
-        self.inner
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .url_hints
-            .get(group)
-            .cloned()
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let (hint_launch, url) = inner.url_hints.get(group)?;
+        if let Some(hl) = hint_launch
+            && let Some(g) = inner.groups.get(group)
+            && g.running
+            && g.launch != *hl
+        {
+            return None;
+        }
+        Some(url.clone())
+    }
+
+    /// Return the URL hint for `(group, launch)` when present and matching `launch` (or unscoped).
+    pub fn url_hint_for_launch(&self, group: &str, launch: &str) -> Option<String> {
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let (hint_launch, url) = inner.url_hints.get(group)?;
+        (hint_launch.is_none() || hint_launch.as_deref() == Some(launch)).then(|| url.clone())
     }
 
     pub fn all_url_hints(&self) -> BTreeMap<String, String> {
-        self.inner
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner
             .url_hints
-            .clone()
+            .iter()
+            .filter_map(|(name, (hint_launch, url))| {
+                if let Some(hl) = hint_launch
+                    && let Some(g) = inner.groups.get(name)
+                    && g.running
+                    && g.launch != *hl
+                {
+                    return None;
+                }
+                Some((name.clone(), url.clone()))
+            })
+            .collect()
     }
 
     /// Record host and extra NVML telemetry for `node_name` (used by both the local controller

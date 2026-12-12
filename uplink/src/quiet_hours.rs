@@ -552,6 +552,10 @@ impl QuietHoursManager {
         }
     }
 
+    fn window_is_snoozed(snoozed_window_id: Option<&str>, window_id: Option<&str>) -> bool {
+        window_id.is_some_and(|w| snoozed_window_id == Some(w))
+    }
+
     /// True when Quiet Hours is enabled, currently inside an active window, and not snoozed.
     /// Used by on-demand hotswap so idle/off-hours unloads are not silently overridden.
     pub fn is_blocking_launches(&self) -> bool {
@@ -561,14 +565,11 @@ impl QuietHoursManager {
             return false;
         }
         let eval = evaluate_window(&s.config, &now);
-        if !eval.in_window {
-            return false;
-        }
-        let snoozed = eval
-            .active_window_id
-            .as_deref()
-            .is_some_and(|w| s.snoozed_window_id.as_deref() == Some(w));
-        !snoozed
+        eval.in_window
+            && !Self::window_is_snoozed(
+                s.snoozed_window_id.as_deref(),
+                eval.active_window_id.as_deref(),
+            )
     }
 
     pub fn snapshot(&self) -> Value {
@@ -583,7 +584,7 @@ impl QuietHoursManager {
             .active_window_id
             .as_deref()
             .or(eval.next_window_id.as_deref());
-        let snoozed = target_window.is_some_and(|w| s.snoozed_window_id.as_deref() == Some(w));
+        let snoozed = Self::window_is_snoozed(s.snoozed_window_id.as_deref(), target_window);
         json!({
             "config": s.config,
             "timezone": now.tz_name,
@@ -1203,7 +1204,11 @@ pub(crate) async fn execute_resume(app: Arc<App>, window_id: String) {
                 }
             }
             // Never clobber an already-running or manually-started model holding the nodes!
-            Err(control::Refusal::Held { .. } | control::Refusal::State(_)) => {
+            Err(
+                control::Refusal::Held { .. }
+                | control::Refusal::AlreadyRunning(_)
+                | control::Refusal::State(_),
+            ) => {
                 skipped_groups.push(group.clone());
             }
             Err(control::Refusal::Unknown(_)) => {
@@ -1397,11 +1402,11 @@ pub(crate) async fn unload_for_ups(app: &Arc<App>) -> UpsUnloadResult {
                     had_errors = true;
                 }
             }
-            Err(control::Refusal::State(msg)) if msg.starts_with("fleet is busy:") => {
+            Err(control::Refusal::FleetBusy { owner, reason }) => {
                 // Yield to an active non-shutdown maintenance lease (e.g. OS upgrade) without
                 // preempting it, but mark incomplete so the unload retries once released (u-1).
                 if !app.ups.is_shutdown_executing() {
-                    tracing::warn!(service = %svc_id, reason = %msg, "UPS service stop deferred while fleet lease is held");
+                    tracing::warn!(service = %svc_id, owner = %owner, reason = %reason, "UPS service stop deferred while fleet lease is held");
                     had_errors = true;
                 }
             }
@@ -1472,9 +1477,9 @@ pub(crate) async fn unload_for_ups(app: &Arc<App>) -> UpsUnloadResult {
                 }
             }
             Err(control::Refusal::State(msg)) if msg.contains("is not running") => {}
-            Err(control::Refusal::State(msg)) if msg.starts_with("fleet is busy:") => {
+            Err(control::Refusal::FleetBusy { owner, reason }) => {
                 if !app.ups.is_shutdown_executing() {
-                    tracing::warn!(group = %g, reason = %msg, "UPS group stop deferred while fleet lease is held");
+                    tracing::warn!(group = %g, owner = %owner, reason = %reason, "UPS group stop deferred while fleet lease is held");
                     had_errors = true;
                 }
             }
@@ -1526,7 +1531,11 @@ pub(crate) async fn resume_for_ups(
                     }
                 }
             }
-            Err(control::Refusal::Held { .. } | control::Refusal::State(_)) => {
+            Err(
+                control::Refusal::Held { .. }
+                | control::Refusal::AlreadyRunning(_)
+                | control::Refusal::State(_),
+            ) => {
                 skipped_groups.push(group.clone());
             }
             Err(err) => errors.push(format!("start {group}: {err:?}")),
@@ -1607,7 +1616,10 @@ pub(crate) async fn supervise_tick(app: &Arc<App>, now: &LocalClock) {
     if eval.in_window
         && let Some(wid) = eval.active_window_id
     {
-        if snap.snoozed_window_id.as_deref() == Some(wid.as_str()) {
+        if QuietHoursManager::window_is_snoozed(
+            snap.snoozed_window_id.as_deref(),
+            Some(wid.as_str()),
+        ) {
             return;
         }
         if snap.last_unloaded_window_id.as_deref() == Some(wid.as_str()) {

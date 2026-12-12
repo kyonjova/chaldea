@@ -427,6 +427,8 @@ export interface OpenAiHotswapStatus {
 		failed: number;
 		rejected: number;
 		coalesced: number;
+		timed_out?: number;
+		late_succeeded?: number;
 		idle_returns: number;
 	};
 }

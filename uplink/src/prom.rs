@@ -1023,6 +1023,7 @@ pub async fn supervise(
         let serving = store.serving_launches();
         if serving.is_empty() {
             scrapers.clear();
+            urls.clear();
             known_launches.clear();
             tokio::time::sleep(POLL_INTERVAL).await;
             continue;
@@ -1040,10 +1041,13 @@ pub async fn supervise(
             known_launches.insert(name.clone(), launch.clone());
         }
 
-        // Pull any ephemeral launch URL hints recorded by `control::launch_custom`.
-        let hints = store.all_url_hints();
-        for (name, url) in hints {
-            urls.entry(name).or_insert(url);
+        // Pull launch-matching URL hints recorded by `control::start_group` / `launch_custom`.
+        for (name, launch) in &serving {
+            if !urls.contains_key(name)
+                && let Some(url) = store.url_hint_for_launch(name, launch)
+            {
+                urls.insert(name.clone(), url);
+            }
         }
 
         let need_url =

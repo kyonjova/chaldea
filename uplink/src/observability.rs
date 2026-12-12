@@ -570,6 +570,8 @@ impl SelfMetricsSnapshot {
             ("failed", hc.failed),
             ("rejected", hc.rejected),
             ("coalesced", hc.coalesced),
+            ("timed_out", hc.timed_out),
+            ("late_succeeded", hc.late_succeeded),
             ("idle_return", hc.idle_returns),
         ] {
             let _ = writeln!(
@@ -681,6 +683,8 @@ impl SelfMetricsSnapshot {
                     "failed": self.live.openai_hotswaps.failed,
                     "rejected": self.live.openai_hotswaps.rejected,
                     "coalesced": self.live.openai_hotswaps.coalesced,
+                    "timed_out": self.live.openai_hotswaps.timed_out,
+                    "late_succeeded": self.live.openai_hotswaps.late_succeeded,
                     "idle_returns": self.live.openai_hotswaps.idle_returns,
                 },
             },
@@ -1472,6 +1476,8 @@ mod tests {
                 failed: 1,
                 rejected: 2,
                 coalesced: 3,
+                timed_out: 1,
+                late_succeeded: 1,
                 idle_returns: 1,
             },
             api_keys_configured: 4,

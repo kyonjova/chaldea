@@ -958,6 +958,14 @@ impl From<Refusal> for Response {
                 json!({"error": format!("no saved group named {name}")}),
             ),
             Refusal::State(error) => (StatusCode::CONFLICT, json!({"error": error})),
+            Refusal::AlreadyRunning(name) => (
+                StatusCode::CONFLICT,
+                json!({"error": format!("group {name} is already running")}),
+            ),
+            Refusal::FleetBusy { owner, reason } => (
+                StatusCode::CONFLICT,
+                json!({"error": format!("fleet is busy: {owner} ({reason})")}),
+            ),
             Refusal::Held { group, holders } => (
                 StatusCode::CONFLICT,
                 json!({

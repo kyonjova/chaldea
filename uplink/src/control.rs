@@ -44,7 +44,12 @@ type CancelRx = watch::Receiver<Option<String>>;
 
 enum StepError {
     Failed(String),
+    DrainTimeout(String),
     Cancelled(String),
+}
+
+fn is_false(b: &bool) -> bool {
+    !*b
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -197,6 +202,9 @@ pub struct Operation {
     /// The launch a start created.
     pub launch: Option<String>,
     pub error: Option<String>,
+    /// True when the operation failed specifically because a non-forced graceful drain timed out.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub drain_timed_out: bool,
     /// Optional non-blocking warning (e.g. starting Flare while ComfyUI is running).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub warning: Option<String>,
@@ -337,6 +345,7 @@ impl PersistedOperation {
             phase,
             launch: self.launch,
             error: self.error,
+            drain_timed_out: false,
             warning: self.warning,
             started_at: self.started_at,
             finished_at: self.finished_at,
@@ -556,6 +565,7 @@ impl Control {
             state: OperationState::Running,
             launch: None,
             error: None,
+            drain_timed_out: false,
             warning,
             started_at: now_millis(),
             finished_at: None,
@@ -591,15 +601,17 @@ impl Control {
         }
         let (lease, preempted) = if preempt_lease {
             if app.ups.is_shutdown_executing() {
-                return Err(Refusal::State(
-                    "fleet is busy: maintenance (UPS emergency shutdown in progress)".into(),
-                ));
+                return Err(Refusal::FleetBusy {
+                    owner: "maintenance".into(),
+                    reason: "UPS emergency shutdown in progress".into(),
+                });
             }
             let (guard, prev) = app
                 .fleet_lease
                 .preempt_unless_owner("maintenance", "control", format!("{kind} {group} (UPS)"))
-                .map_err(|h| {
-                    Refusal::State(format!("fleet is busy: {} ({})", h.owner, h.reason))
+                .map_err(|h| Refusal::FleetBusy {
+                    owner: h.owner.to_owned(),
+                    reason: h.reason,
                 })?;
             if let Some(ref prev) = prev {
                 tracing::warn!(
@@ -613,8 +625,9 @@ impl Control {
             let guard = app
                 .fleet_lease
                 .try_acquire("control", format!("{kind} {group}"))
-                .map_err(|h| {
-                    Refusal::State(format!("fleet is busy: {} ({})", h.owner, h.reason))
+                .map_err(|h| Refusal::FleetBusy {
+                    owner: h.owner.to_owned(),
+                    reason: h.reason,
                 })?;
             (guard, None)
         };
@@ -793,6 +806,10 @@ pub enum Refusal {
     Unknown(String),
     /// The group already runs (start, switch) or does not run (stop).
     State(String),
+    /// The target group is already running when a start or switch was requested.
+    AlreadyRunning(String),
+    /// The fleet lease is currently held by another subsystem (maintenance, benchmark, etc.).
+    FleetBusy { owner: String, reason: String },
     /// Other running groups hold the target's nodes; a start does not stop them.
     Held { group: String, holders: Vec<String> },
     /// A group that would be stopped is working on requests, and the request did not force it.
@@ -1048,7 +1065,7 @@ async fn prepare(
     {
         Ok((status, _)) if status.success() => return Ok(()),
         Ok((status, _)) => format!("the pre-start command failed ({status})"),
-        Err(StepError::Failed(error)) => error,
+        Err(StepError::Failed(error) | StepError::DrainTimeout(error)) => error,
         Err(StepError::Cancelled(by)) => return Err(StepError::Cancelled(by)),
     };
     app.control.log(id, format!("{outcome}; starting anyway"));
@@ -1074,6 +1091,9 @@ fn started_url(lines: &[String]) -> Option<String> {
             .split_whitespace()
             .next()?
             .trim_end_matches(['.', ',', ';']);
+        if raw.len() <= 7 || !raw[..7].eq_ignore_ascii_case("http://") {
+            return None;
+        }
         crate::prom::parse_http_url(raw)?;
         Some(raw.to_owned())
     })
@@ -1120,9 +1140,7 @@ async fn start_group(
     }
     let launch = started_launch(&lines)
         .ok_or_else(|| StepError::Failed(format!("{what} did not name the launch it started")))?;
-    if let Some(url) = started_url(&lines) {
-        app.store.set_group_url_hint(name.to_owned(), url);
-    }
+    let parsed_url = started_url(&lines);
     // Forget the pre-start listing before exposing the launch id, so clients opening
     // `/api/groups/{name}/logs` immediately during `loading` see the new launch.
     app.invalidate().await;
@@ -1140,7 +1158,13 @@ async fn start_group(
             return Err(StepError::Cancelled(by));
         }
         match app.store.launch(&launch) {
-            Some(state) if state.serving => return Ok(()),
+            Some(state) if state.serving => {
+                if let Some(url) = parsed_url {
+                    app.store
+                        .set_launch_url_hint(name.to_owned(), launch.clone(), url);
+                }
+                return Ok(());
+            }
             Some(state) if !state.running => {
                 tail(app, id, &launch).await;
                 return Err(StepError::Failed(format!(
@@ -1531,7 +1555,7 @@ async fn drain_group_step(
                 );
                 return Ok(());
             }
-            return Err(StepError::Failed(format!(
+            return Err(StepError::DrainTimeout(format!(
                 "drain of {name} timed out after {} s with {act} active and {pend} queued request(s)",
                 timeout.as_secs()
             )));
@@ -1798,6 +1822,11 @@ async fn carry(app: Arc<App>, operation: Operation, plan: Plan, mut cancel: Canc
             }
             Err(StepError::Failed(error)) => {
                 operation.state = OperationState::Failed;
+                operation.error = Some(error.clone());
+            }
+            Err(StepError::DrainTimeout(error)) => {
+                operation.state = OperationState::Failed;
+                operation.drain_timed_out = true;
                 operation.error = Some(error.clone());
             }
             Err(StepError::Cancelled(by)) => {
@@ -2543,9 +2572,16 @@ async fn request_inner(
     opts: StopDrain,
     preempt_lease: bool,
 ) -> Result<Operation, Refusal> {
-    // Reject at once while another operation runs, avoiding an unnecessary `flare orbit ls`.
+    // Reject at once while another operation or non-preemptible fleet lease is active, avoiding
+    // an unnecessary `flare orbit ls` round-trip.
     if let Some(running) = app.control.running() {
         return Err(Refusal::Busy(Box::new(running)));
+    }
+    if !preempt_lease && let Some(holder) = app.fleet_lease.current() {
+        return Err(Refusal::FleetBusy {
+            owner: holder.owner.to_owned(),
+            reason: holder.reason,
+        });
     }
     // Decide on a fresh listing, not a cached one.
     app.invalidate().await;
@@ -2571,7 +2607,7 @@ async fn request_inner(
             .find(|saved| saved.name == name)
             .ok_or_else(|| Refusal::Unknown(name.to_owned()))?;
         if running(&ls, name) {
-            return Err(Refusal::State(format!("group {name} is already running")));
+            return Err(Refusal::AlreadyRunning(name.to_owned()));
         }
         let holders = holders(&ls, &saved.nodes);
         if kind == OperationKind::Start && !holders.is_empty() {
@@ -3818,6 +3854,7 @@ pub async fn remove_group(app: &Arc<App>, name: &str, key: &str) -> Result<Value
         phase: OperationPhase::Removed,
         launch: None,
         error: None,
+        drain_timed_out: false,
         warning: None,
         requested_by: key.to_owned(),
         started_at: now_millis(),
@@ -3853,6 +3890,14 @@ mod tests {
         assert_eq!(
             started_launch(&lines).as_deref(),
             Some("glm53f-20261119T035303Z-f95d")
+        );
+        assert_eq!(started_url(&lines).as_deref(), Some("http://spark-0:7777"));
+        assert_eq!(
+            started_url(&[
+                "group x-1 started; once loaded, rank zero on spark-0 serves spark-0:7777".into()
+            ]),
+            None,
+            "bare host:port without http:// scheme must be rejected (N-12)"
         );
         assert_eq!(started_launch(&lines[..2]), None);
         assert_eq!(
