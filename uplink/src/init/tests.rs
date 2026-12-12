@@ -1,3 +1,12 @@
+use super::discover::{
+    RenderedComfyParams, RenderedConfigParams, RenderedServiceParams, render_uplink_toml,
+};
+use super::doctor::check_mode_0600;
+use super::helpers::{
+    encode_base64, orbit_host_for_node, parse_node_selection, render_drop_caches_sudoers,
+    render_spark_update_sudoers,
+};
+use super::wizard::inspect_config_upgrade;
 use super::*;
 
 #[test]

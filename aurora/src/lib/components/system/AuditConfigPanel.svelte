@@ -1,11 +1,13 @@
 <script lang="ts">
-	import { onDestroy, onMount } from 'svelte';
+	import { onMount, untrack } from 'svelte';
 	import {
 		FileCode2,
 		History
 	} from '@lucide/svelte';
 	import type { AuditEntry } from '$lib/types';
 	import { fmtTs } from './helpers';
+
+	let { active = true }: { active?: boolean } = $props();
 
 	// Audit & Config state
 	let auditEntries = $state<AuditEntry[]>([]);
@@ -61,12 +63,15 @@
 
 	onMount(() => {
 		void loadAuditAndConfig();
-		connectAuditStream();
 	});
 
-	onDestroy(() => {
-		auditEs?.close();
-		auditEs = null;
+	$effect(() => {
+		if (!active) return;
+		untrack(() => connectAuditStream());
+		return () => {
+			auditEs?.close();
+			auditEs = null;
+		};
 	});
 </script>
 

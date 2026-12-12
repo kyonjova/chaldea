@@ -10,15 +10,22 @@
 	import AuditConfigPanel from '$lib/components/system/AuditConfigPanel.svelte';
 
 	let tab = $state<'maintenance' | 'quiet-hours' | 'doctor' | 'audit'>('maintenance');
+	let visited = $state({
+		maintenance: true,
+		'quiet-hours': false,
+		doctor: false,
+		audit: false
+	});
 	let qhStatus = $state<QuietHoursStatus | null>(null);
 
 	function selectTab(next: 'maintenance' | 'quiet-hours' | 'doctor' | 'audit') {
 		tab = next;
+		visited[next] = true;
 	}
 
 	onMount(async () => {
 		const res = await fetch('/api/quiet-hours').catch(() => null);
-		if (res?.ok) {
+		if (res?.ok && !qhStatus) {
 			qhStatus = (await res.json()) as QuietHoursStatus;
 		}
 	});
@@ -92,13 +99,24 @@
 	</div>
 
 
-	{#if tab === 'maintenance'}
-		<FleetMaintTab />
-	{:else if tab === 'quiet-hours'}
-		<QuietHoursPanel initialStatus={qhStatus} onStatus={(s) => (qhStatus = s)} />
-	{:else if tab === 'doctor'}
-		<DoctorToolsPanel />
-	{:else}
-		<AuditConfigPanel />
+	{#if visited.maintenance}
+		<div class={tab === 'maintenance' ? 'space-y-4 sm:space-y-5' : 'hidden'}>
+			<FleetMaintTab active={tab === 'maintenance'} />
+		</div>
+	{/if}
+	{#if visited['quiet-hours']}
+		<div class={tab === 'quiet-hours' ? 'space-y-4 sm:space-y-5' : 'hidden'}>
+			<QuietHoursPanel bind:qhStatus active={tab === 'quiet-hours'} />
+		</div>
+	{/if}
+	{#if visited.doctor}
+		<div class={tab === 'doctor' ? 'space-y-4 sm:space-y-5' : 'hidden'}>
+			<DoctorToolsPanel />
+		</div>
+	{/if}
+	{#if visited.audit}
+		<div class={tab === 'audit' ? 'space-y-4 sm:space-y-5' : 'hidden'}>
+			<AuditConfigPanel active={tab === 'audit'} />
+		</div>
 	{/if}
 </div>

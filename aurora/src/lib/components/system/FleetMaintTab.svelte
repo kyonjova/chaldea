@@ -1,5 +1,5 @@
 <script lang="ts">
-	import { onDestroy, onMount } from 'svelte';
+	import { onMount, untrack } from 'svelte';
 	import { subscribeNodeLogs } from '$lib/sse';
 	import {
 		AlertTriangle,
@@ -15,6 +15,8 @@
 	import { statusColor } from './helpers';
 	import FlareUpdatePanel from './FlareUpdatePanel.svelte';
 	import PowerUpsPanel from './PowerUpsPanel.svelte';
+
+	let { active = true }: { active?: boolean } = $props();
 
 	// Maintenance & Fleet Power state
 	let maintJob = $state<MaintenanceJob | null>(null);
@@ -354,12 +356,15 @@
 
 	onMount(() => {
 		void loadMaintenance();
-		connectMaintStream();
 	});
 
-	onDestroy(() => {
-		maintEs?.close();
-		maintEs = null;
+	$effect(() => {
+		if (!active) return;
+		untrack(() => connectMaintStream());
+		return () => {
+			maintEs?.close();
+			maintEs = null;
+		};
 	});
 </script>
 
@@ -602,7 +607,7 @@
 			{/if}
 		</section>
 
-	<FlareUpdatePanel {maintActive} />
+	<FlareUpdatePanel {maintActive} {active} />
 
 		<!-- Decoupled Standalone Fleet & Node Power Controls -->
 		<section class="cockpit-card space-y-3 p-4">

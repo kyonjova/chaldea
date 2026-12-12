@@ -1,3 +1,6 @@
+use super::discover::{
+    EnvironmentDiscovery, RenderedComfyParams, RenderedServiceParams, find_executable,
+};
 use super::*;
 
 pub(super) fn valid_unix_user(user: &str) -> bool {

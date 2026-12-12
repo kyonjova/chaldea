@@ -1,3 +1,8 @@
+use super::discover::{discover_environment, probe_version};
+use super::helpers::{
+    encode_base64, install_root_helpers_batch, peer_ssh_candidates, prompt_yes_no, write_executable,
+};
+use super::wizard::inspect_config_upgrade;
 use super::*;
 
 #[derive(Clone, Debug, Serialize)]

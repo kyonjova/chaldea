@@ -1,3 +1,13 @@
+use super::discover::{
+    EnvironmentDiscovery, RenderedComfyParams, RenderedConfigParams, RenderedServiceParams,
+    discover_environment, render_uplink_toml,
+};
+use super::doctor::sync_flare_update_peers;
+use super::helpers::{
+    detect_comfy_defaults, install_comfy_on_peer, install_comfy_stack, install_root_helpers_batch,
+    install_systemd_user_unit, offer_install_missing_tools, orbit_host_for_node,
+    parse_node_selection, prompt_line, prompt_yes_no, write_executable,
+};
 use super::*;
 
 /// Optional feature sections that can be added non-destructively when upgrading an existing `uplink.toml`.
@@ -60,7 +70,7 @@ impl ConfigUpgradeReport {
 
 /// Inspect an existing parsed `uplink.toml` table to determine whether `schema_version` should be
 /// bumped and which optional feature blocks are not yet configured.
-pub fn inspect_config_upgrade(table: &toml::Table) -> ConfigUpgradeReport {
+pub(super) fn inspect_config_upgrade(table: &toml::Table) -> ConfigUpgradeReport {
     let existing_schema_version = table
         .get("schema_version")
         .and_then(toml::Value::as_integer)

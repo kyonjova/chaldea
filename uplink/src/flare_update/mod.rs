@@ -38,15 +38,15 @@ mod state;
 #[cfg(test)]
 mod tests;
 
-pub use self::parity::{
-    RemoteRepoProbe, build_remote_revision_status, compute_fleet_parity, parse_verify_output,
-};
 pub use self::runner::{start_update, verify_fleet_parity};
 pub use self::state::FlareUpdateManager;
 
 #[cfg(test)]
 use self::parity::short_sha;
-use self::parity::{resolve_remote_sha, resolve_remote_sha_with_timeout};
+use self::parity::{
+    RemoteRepoProbe, build_remote_revision_status, compute_fleet_parity, parse_verify_output,
+    resolve_remote_sha, resolve_remote_sha_with_timeout,
+};
 #[cfg(test)]
 use self::runner::{VerifyPhaseSpec, build_phase_args, install_phase_args, verify_phase_args};
 

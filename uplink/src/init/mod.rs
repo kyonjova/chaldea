@@ -57,22 +57,6 @@ mod helpers;
 mod tests;
 mod wizard;
 
-pub use self::discover::{
-    EnvironmentDiscovery, RenderedComfyParams, RenderedConfigParams, RenderedServiceParams,
-    detect_lan_ip, discover_environment, render_uplink_toml,
-};
+pub use self::discover::detect_lan_ip;
 pub use self::doctor::{UninstallOptions, collect_doctor_report, run_doctor, run_uninstall};
-pub use self::wizard::{inspect_config_upgrade, run_init};
-
-use self::discover::{find_executable, probe_version};
-#[cfg(test)]
-use self::doctor::check_mode_0600;
-use self::doctor::sync_flare_update_peers;
-use self::helpers::{
-    detect_comfy_defaults, encode_base64, install_comfy_on_peer, install_comfy_stack,
-    install_root_helpers_batch, install_systemd_user_unit, offer_install_missing_tools,
-    orbit_host_for_node, parse_node_selection, peer_ssh_candidates, prompt_line, prompt_yes_no,
-    write_executable,
-};
-#[cfg(test)]
-use self::helpers::{render_drop_caches_sudoers, render_spark_update_sudoers};
+pub use self::wizard::run_init;

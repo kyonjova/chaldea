@@ -1,5 +1,5 @@
 <script lang="ts">
-	import { onDestroy, onMount } from 'svelte';
+	import { onMount, untrack } from 'svelte';
 	import { subscribeNodeLogs } from '$lib/sse';
 	import {
 		Package,
@@ -17,7 +17,10 @@
 		FlareUpdateSnapshot
 	} from '$lib/types';
 
-	let { maintActive = false }: { maintActive?: boolean } = $props();
+	let {
+		maintActive = false,
+		active = true
+	}: { maintActive?: boolean; active?: boolean } = $props();
 
 	let flareUpdateEs: EventSource | null = null;
 
@@ -356,12 +359,15 @@
 
 	onMount(() => {
 		void loadFlareUpdate(true);
-		connectFlareUpdateStream();
 	});
 
-	onDestroy(() => {
-		flareUpdateEs?.close();
-		flareUpdateEs = null;
+	$effect(() => {
+		if (!active) return;
+		untrack(() => connectFlareUpdateStream());
+		return () => {
+			flareUpdateEs?.close();
+			flareUpdateEs = null;
+		};
 	});
 </script>
 

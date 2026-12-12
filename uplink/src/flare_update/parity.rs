@@ -1,7 +1,7 @@
 use super::*;
 
 /// Parse `CHALDEA_VERIFY_*=value` markers emitted by `chaldea-flare-update verify`.
-pub fn parse_verify_output(lines: &[String]) -> FlareNodeParity {
+pub(super) fn parse_verify_output(lines: &[String]) -> FlareNodeParity {
     let mut p = FlareNodeParity::default();
     for line in lines {
         let trimmed = line.trim();
@@ -26,7 +26,7 @@ pub fn parse_verify_output(lines: &[String]) -> FlareNodeParity {
 }
 
 /// Evaluate fleet-wide revision & binary parity across all participating Sparks.
-pub fn compute_fleet_parity(
+pub(super) fn compute_fleet_parity(
     nodes: &[(String, MaintRole, FlareNodeParity)],
     update_recipes: bool,
     update_diffusion_recipes: bool,
@@ -202,7 +202,7 @@ pub fn shas_match(a: &str, b: &str) -> bool {
     a[..min_len].eq_ignore_ascii_case(&b[..min_len])
 }
 
-pub struct RemoteRepoProbe<'a> {
+pub(super) struct RemoteRepoProbe<'a> {
     pub url: &'a str,
     pub branch: &'a str,
     pub scope: RecipesNodeScope,
@@ -264,7 +264,7 @@ impl RemoteRepoProbe<'_> {
 }
 
 /// Compare per-node installed/checked-out SHAs against remote branch heads and upstream NVIDIA `main`.
-pub fn build_remote_revision_status(
+pub(super) fn build_remote_revision_status(
     nodes: &[(String, MaintRole, FlareNodeParity)],
     core_repo_url: &str,
     core_branch: &str,

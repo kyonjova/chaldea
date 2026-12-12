@@ -1,5 +1,5 @@
 <script lang="ts">
-	import { onDestroy, onMount } from 'svelte';
+	import { onDestroy, untrack } from 'svelte';
 	import {
 		Clock,
 		Moon,
@@ -19,11 +19,11 @@
 	} from '$lib/types';
 
 	let {
-		initialStatus = null,
-		onStatus
+		qhStatus = $bindable<QuietHoursStatus | null>(null),
+		active = true
 	}: {
-		initialStatus?: QuietHoursStatus | null;
-		onStatus?: (status: QuietHoursStatus) => void;
+		qhStatus?: QuietHoursStatus | null;
+		active?: boolean;
 	} = $props();
 
 	// Quiet Hours state
@@ -36,7 +36,8 @@
 		{ id: 'sat', label: 'Sat' },
 		{ id: 'sun', label: 'Sun' }
 	];
-	let qhStatus = $state<QuietHoursStatus | null>(null);
+	let qhSeeded = false;
+	let qhMutationSeq = 0;
 	let qhDraft = $state<QuietHoursConfig>({
 		enabled: false,
 		days: ['mon', 'tue', 'wed', 'thu', 'fri', 'sat', 'sun'],
@@ -76,24 +77,24 @@
 
 	function syncQhDraft(status: QuietHoursStatus) {
 		qhStatus = status;
-		onStatus?.(status);
 		qhDraft = {
 			...status.config,
 			days: [...status.config.days],
 			resume_groups: [...status.config.resume_groups]
 		};
+		qhSeeded = true;
 	}
 
-	async function loadQuietHours(syncDraft = true) {
-		const res = await fetch('/api/quiet-hours');
-		if (res.ok) {
-			const data = (await res.json()) as QuietHoursStatus;
-			if (syncDraft) {
-				syncQhDraft(data);
-			} else {
-				qhStatus = data;
-				onStatus?.(data);
-			}
+	async function loadQuietHours(allowDraftSync = true) {
+		const seq = qhMutationSeq;
+		const res = await fetch('/api/quiet-hours').catch(() => null);
+		if (!res?.ok) return;
+		const data = (await res.json()) as QuietHoursStatus;
+		if (seq !== qhMutationSeq) return;
+		if (allowDraftSync && (!qhSeeded || !qhDirty)) {
+			syncQhDraft(data);
+		} else {
+			qhStatus = data;
 		}
 	}
 
@@ -143,6 +144,7 @@
 				cluster.pushToast('err', data.error || `Failed to save Quiet Hours (${res.status})`);
 				return;
 			}
+			qhMutationSeq += 1;
 			syncQhDraft(data as QuietHoursStatus);
 			cluster.pushToast(
 				'ok',
@@ -172,8 +174,8 @@
 				cluster.pushToast('err', data.error || `Snooze failed (${res.status})`);
 				return;
 			}
+			qhMutationSeq += 1;
 			qhStatus = data as QuietHoursStatus;
-			onStatus?.(qhStatus);
 			cluster.pushToast(
 				'ok',
 				action === 'clear'
@@ -214,9 +216,12 @@
 		}
 	}
 
-	onMount(() => {
-		if (initialStatus) syncQhDraft(initialStatus);
-		void loadQuietHours(!qhDirty);
+	$effect(() => {
+		if (!active) return;
+		untrack(() => {
+			if (qhStatus && !qhSeeded) syncQhDraft(qhStatus);
+			void loadQuietHours(true);
+		});
 	});
 
 	onDestroy(() => {
