@@ -141,11 +141,16 @@
 		diffusion_recipes_branch: 'main',
 		build_timeout_seconds: 1800
 	});
+	function flareSettingsKey(s: FlareUpdateSettings): string {
+		return JSON.stringify(
+			Object.fromEntries(Object.entries(s).sort(([a], [b]) => a.localeCompare(b)))
+		);
+	}
 	let flareUpdateSaved = $state<FlareUpdateSettings | null>(null);
 	let flareUpdateActiveSettings = $derived(flareUpdateSaved ?? flareUpdateDraft);
 	let flareUpdateDirty = $derived(
 		flareUpdateSaved !== null &&
-			JSON.stringify(flareUpdateDraft) !== JSON.stringify(flareUpdateSaved)
+			flareSettingsKey(flareUpdateDraft) !== flareSettingsKey(flareUpdateSaved)
 	);
 	let flareUpdateJob = $state<FlareUpdateJob | null>(null);
 	let flareParity = $state<FlareParityReport | null>(null);
@@ -1860,10 +1865,7 @@
 				{/if}
 				{@const showDiffCol =
 					flareUpdateActiveSettings.update_diffusion_recipes ||
-					Boolean(flareParity.remote?.diffusion_recipes_checked) ||
-					Object.values(flareParity.nodes).some(
-						(n) => n?.diffusion_recipes_sha && n.diffusion_recipes_sha !== 'skipped'
-					)}
+					Boolean(flareParity.remote?.diffusion_recipes_checked)}
 				<div class="overflow-x-auto rounded-xl border" style="border-color: color-mix(in srgb, var(--c-border) 45%, transparent)">
 					<table class="w-full text-left font-mono text-[11px]">
 						<thead style="background: var(--c-surface-alt); color: var(--c-muted)">

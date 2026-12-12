@@ -2751,18 +2751,23 @@ class MockCluster {
 				core_branch?: string;
 				recipes_repo_url?: string;
 				recipes_branch?: string;
+				diffusion_recipes_repo_url?: string;
+				diffusion_recipes_branch?: string;
 			};
 			const order = ['spark-3', 'spark-2', 'spark-1', 'spark-0'];
 			const nodes: Record<string, FlareNodeParity> = {};
 			for (const n of order) {
+				const inScope =
+					this.flareUpdateConfig.recipes_nodes === 'all' || n === 'spark-0';
 				nodes[n] = {
 					core_sha: 'a8f4c21',
 					built_core_sha: 'a8f4c21',
 					core_branch: this.flareUpdateConfig.core_branch,
 					recipes_sha:
-						this.flareUpdateConfig.update_recipes &&
-						(this.flareUpdateConfig.recipes_nodes === 'all' || n === 'spark-0')
-							? '4b2e91d'
+						this.flareUpdateConfig.update_recipes && inScope ? '4b2e91d' : 'skipped',
+					diffusion_recipes_sha:
+						this.flareUpdateConfig.update_diffusion_recipes && inScope
+							? '84dc2b0'
 							: 'skipped',
 					flare_version: 'flare 0.4.0 (a8f4c21)',
 					selene_status: this.flareUpdateConfig.build_selene ? 'installed' : 'skipped',
@@ -2774,9 +2779,16 @@ class MockCluster {
 			const targetBranch = (body.core_branch || this.flareUpdateConfig.core_branch).trim();
 			const recipesUrl = (body.recipes_repo_url || this.flareUpdateConfig.recipes_repo_url).trim();
 			const recipesBranch = (body.recipes_branch || this.flareUpdateConfig.recipes_branch).trim();
+			const diffUrl = (
+				body.diffusion_recipes_repo_url || this.flareUpdateConfig.diffusion_recipes_repo_url
+			).trim();
+			const diffBranch = (
+				body.diffusion_recipes_branch || this.flareUpdateConfig.diffusion_recipes_branch
+			).trim();
 			const upstreamUrl = 'https://github.com/NVIDIA/hyperflare-inference.git';
 			const isUpstream = targetUrl === upstreamUrl && targetBranch === 'main';
 			const remoteCoreSha = isUpstream ? 'e91b304' : 'a8f4c21';
+			const diffEnabled = this.flareUpdateConfig.update_diffusion_recipes;
 			this.lastFlareParity = {
 				checked_at: Date.now(),
 				parity_ok: true,
@@ -2800,7 +2812,13 @@ class MockCluster {
 							recipes_branch: this.flareUpdateConfig.update_recipes ? recipesBranch : null,
 							remote_recipes_sha: this.flareUpdateConfig.update_recipes ? '4b2e91d' : null,
 							recipes_update_available: this.flareUpdateConfig.update_recipes ? false : null,
-							recipes_remote_error: null
+							recipes_remote_error: null,
+							diffusion_recipes_checked: diffEnabled,
+							diffusion_recipes_repo_url: diffEnabled ? diffUrl : null,
+							diffusion_recipes_branch: diffEnabled ? diffBranch : null,
+							remote_diffusion_recipes_sha: diffEnabled ? '84dc2b0' : null,
+							diffusion_recipes_update_available: diffEnabled ? false : null,
+							diffusion_recipes_remote_error: null
 						}
 					: null
 			};

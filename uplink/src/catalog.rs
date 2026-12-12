@@ -5,7 +5,7 @@
 //! All recipe files are parsed statically in Rust — untrusted Python code from third-party
 //! forks is never executed.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ffi::CString;
 use std::fs;
 use std::io::Read;
@@ -1105,7 +1105,7 @@ fn load_source_local(base: &Path) -> Result<Vec<RawRecipeEntry>, String> {
         ));
     }
     let mut entries = Vec::new();
-    let mut seen: std::collections::HashSet<(String, String)> = std::collections::HashSet::new();
+    let mut seen: HashSet<(String, String)> = HashSet::new();
     for root in roots {
         let mut dirs: Vec<PathBuf> = fs::read_dir(&root)
             .map_err(|e| format!("cannot read {}: {e}", root.display()))?
@@ -1673,21 +1673,15 @@ fn materialize_catalog(cfg: &CatalogConfig, fetched: &CachedFetch) -> CatalogRes
     }
 }
 
-/// Fetch (or reuse cached) Ignition recipes across all configured sources and join with local
-/// `/mnt/models` state.
-pub async fn get_recipe_catalog(app: &App, force_refresh: bool) -> CatalogResponse {
+/// Fetch (or reuse TTL-cached) parsed recipes without performing blocking local disk scans.
+async fn fetch_or_cached_recipes(app: &App, force_refresh: bool) -> CachedFetch {
     let ttl = Duration::from_secs(app.config.catalog.cache_ttl_seconds.max(60));
     if !force_refresh {
         let guard = app.catalog.cache.lock().await;
         if let Some(cached) = guard.as_ref()
             && cached.at.elapsed() < ttl
         {
-            let cloned = cached.clone();
-            drop(guard);
-            let cfg = app.config.catalog.clone();
-            return tokio::task::spawn_blocking(move || materialize_catalog(&cfg, &cloned))
-                .await
-                .unwrap_or_else(|_| materialize_catalog(&app.config.catalog, cached_empty()));
+            return cached.clone();
         }
     }
 
@@ -1731,7 +1725,32 @@ pub async fn get_recipe_catalog(app: &App, force_refresh: bool) -> CatalogRespon
     if any_ok {
         *app.catalog.cache.lock().await = Some(fetched.clone());
     }
+    fetched
+}
 
+/// Build a lowercased `repository -> modality` lookup from the TTL-cached recipe catalog,
+/// warming or refreshing the recipe cache when needed so Cores never race Recipes.
+async fn recipe_modality_index(app: &App, force_refresh: bool) -> HashMap<String, String> {
+    let fetched = fetch_or_cached_recipes(app, force_refresh).await;
+    build_recipe_modality_index(&fetched.diffed)
+}
+
+fn build_recipe_modality_index(diffed: &[DiffedEntry]) -> HashMap<String, String> {
+    let mut index = HashMap::new();
+    for d in diffed {
+        if let Some(ref modality) = d.entry.modality {
+            index
+                .entry(d.entry.repository.to_ascii_lowercase())
+                .or_insert_with(|| modality.clone());
+        }
+    }
+    index
+}
+
+/// Fetch (or reuse cached) Ignition recipes across all configured sources and join with local
+/// `/mnt/models` state.
+pub async fn get_recipe_catalog(app: &App, force_refresh: bool) -> CatalogResponse {
+    let fetched = fetch_or_cached_recipes(app, force_refresh).await;
     let cfg = app.config.catalog.clone();
     tokio::task::spawn_blocking(move || materialize_catalog(&cfg, &fetched))
         .await
@@ -3161,25 +3180,20 @@ fn format_diffusion_export_command(e: &RawRecipeEntry) -> Option<String> {
     ]))
 }
 
-/// Prefer the cached recipe catalog's modality when a FLARE core repo matches a known recipe's
-/// source `repository` (case-insensitive), keeping Recipes and Cores badges consistent.
-fn apply_recipe_modality(entry: &mut CoreRepoEntry, cached: Option<&CachedFetch>) {
-    let Some(fetched) = cached else {
+/// Prefer the recipe catalog's modality when a FLARE core repo (or its `base_model`) matches a
+/// known recipe's source `repository` (case-insensitive), keeping Recipes and Cores consistent.
+fn apply_recipe_modality(entry: &mut CoreRepoEntry, index: &HashMap<String, String>) {
+    if index.is_empty() {
         return;
-    };
-    let mut keys: Vec<String> = vec![entry.repository.to_ascii_lowercase()];
-    if let Some(bm) = &entry.base_model {
-        keys.push(bm.to_ascii_lowercase());
     }
-    for d in &fetched.diffed {
-        let Some(ref modality) = d.entry.modality else {
-            continue;
-        };
-        let rec_repo = d.entry.repository.to_ascii_lowercase();
-        if keys.iter().any(|k| k == &rec_repo) {
-            entry.modality = Some(modality.clone());
-            return;
-        }
+    if let Some(m) = index.get(&entry.repository.to_ascii_lowercase()) {
+        entry.modality = Some(m.clone());
+        return;
+    }
+    if let Some(bm) = &entry.base_model
+        && let Some(m) = index.get(&bm.to_ascii_lowercase())
+    {
+        entry.modality = Some(m.clone());
     }
 }
 
@@ -3415,8 +3429,8 @@ pub async fn inspect_hf_core_repo(app: &App, raw_url: &str) -> Result<Value, Cat
     .await
     .map_err(CatalogError::Internal)?;
 
-    let cached_recipes = app.catalog.cache.lock().await.clone();
-    apply_recipe_modality(&mut entry, cached_recipes.as_ref());
+    let modality_index = recipe_modality_index(app, false).await;
+    apply_recipe_modality(&mut entry, &modality_index);
 
     let orbit_cores = app.cores().await.ok();
     let orbit_ls = app.ls().await.ok();
@@ -4619,7 +4633,7 @@ pub async fn get_core_catalog(app: &App, force_refresh: bool) -> CoreCatalogResp
             .unwrap_or_default()
     };
     let ttl = Duration::from_secs(app.config.catalog.cache_ttl_seconds.max(60));
-    let cached_recipes = app.catalog.cache.lock().await.clone();
+    let modality_index = recipe_modality_index(app, force_refresh).await;
 
     let orbit_cores = app.cores().await.ok();
     let orbit_ls = app.ls().await.ok();
@@ -4659,7 +4673,7 @@ pub async fn get_core_catalog(app: &App, force_refresh: bool) -> CoreCatalogResp
             .await
             .unwrap_or_default();
             for entry in &mut repos {
-                apply_recipe_modality(entry, cached_recipes.as_ref());
+                apply_recipe_modality(entry, &modality_index);
                 annotate_cached_nodes(entry, orbit_cores.as_deref(), orbit_ls.as_deref());
             }
             return CoreCatalogResponse {
@@ -4792,9 +4806,8 @@ pub async fn get_core_catalog(app: &App, force_refresh: bool) -> CoreCatalogResp
         *app.catalog.core_cache.lock().await = Some(cached);
     }
 
-    let cached_recipes = app.catalog.cache.lock().await.clone();
     for entry in &mut repos {
-        apply_recipe_modality(entry, cached_recipes.as_ref());
+        apply_recipe_modality(entry, &modality_index);
         annotate_cached_nodes(entry, orbit_cores.as_deref(), orbit_ls.as_deref());
     }
 
@@ -6947,6 +6960,48 @@ RECIPE = Recipe(
             ),
             None
         );
+
+        // Recipe-catalog modality join: matching `base_model` overrides tag heuristic, while
+        // unrelated cores retain their heuristic modality.
+        let modality_index = build_recipe_modality_index(&[
+            DiffedEntry {
+                entry: c.clone(),
+                source_name: "diffusion".into(),
+                source_kind: "main",
+                overrides_repository: None,
+                overrides_revision: None,
+            },
+            DiffedEntry {
+                entry: z.clone(),
+                source_name: "diffusion".into(),
+                source_kind: "main",
+                overrides_repository: None,
+                overrides_revision: None,
+            },
+        ]);
+        let mut core_by_base = CoreRepoEntry {
+            repository: "local-inference-lab/Mystery-Core-FLARE".into(),
+            source_name: "local-inference-lab".into(),
+            requested_revision: None,
+            base_model: Some("NVIDIA/cosmos3-super".into()),
+            license: None,
+            last_modified: None,
+            likes: 0,
+            gated: false,
+            tags: vec!["text-to-image".into()],
+            modality: Some("diffusion".into()),
+            platforms: Vec::new(),
+            variants: Vec::new(),
+        };
+        apply_recipe_modality(&mut core_by_base, &modality_index);
+        assert_eq!(core_by_base.modality.as_deref(), Some("omni"));
+
+        let mut core_unmatched = core_by_base.clone();
+        core_unmatched.repository = "org/Unrelated-T2I-FLARE".into();
+        core_unmatched.base_model = Some("org/Unrelated-T2I".into());
+        core_unmatched.modality = Some("diffusion".into());
+        apply_recipe_modality(&mut core_unmatched, &modality_index);
+        assert_eq!(core_unmatched.modality.as_deref(), Some("diffusion"));
 
         let _ = fs::remove_dir_all(&root);
     }

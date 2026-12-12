@@ -169,10 +169,10 @@ impl Default for FlareUpdateConfig {
 
 /// Public HTTP-safe view of `FlareUpdateConfig` (never exposes or accepts `helper_cmd`).
 ///
-/// Intentionally omits `#[serde(deny_unknown_fields)]` because this type is persisted to
-/// `state_dir/flare-update.json`: adding new settings in future releases must remain
-/// downgrade-safe instead of causing older binaries to drop all saved fleet settings.
-/// Strict request parsing for `POST /api/flare-update/config` lives on
+/// Persisted to `state_dir/flare-update.json`. Intentionally omits `#[serde(deny_unknown_fields)]`
+/// so builds from this release onward tolerate extra keys added by later versions on downgrade
+/// (earlier binaries that carried `deny_unknown_fields` still reject newer keys and fall back to
+/// `uplink.toml`). Strict request parsing for `POST /api/flare-update/config` lives on
 /// [`FlareUpdateSettingsRequest`].
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FlareUpdateSettings {
@@ -1885,10 +1885,15 @@ pub async fn start_update(
             || req
                 .recipes_branch
                 .as_deref()
+                .is_some_and(|s| !s.trim().is_empty())
+            || req
+                .recipes_dir
+                .as_deref()
                 .is_some_and(|s| !s.trim().is_empty()))
     {
         return Err(MaintError::BadRequest(
-            "recipes_repo_url/recipes_branch overrides require update_recipes = true".into(),
+            "recipes_repo_url/recipes_branch/recipes_dir overrides require update_recipes = true"
+                .into(),
         ));
     }
     let effective_update_diffusion = req
@@ -1902,10 +1907,14 @@ pub async fn start_update(
             || req
                 .diffusion_recipes_branch
                 .as_deref()
+                .is_some_and(|s| !s.trim().is_empty())
+            || req
+                .diffusion_recipes_dir
+                .as_deref()
                 .is_some_and(|s| !s.trim().is_empty()))
     {
         return Err(MaintError::BadRequest(
-            "diffusion_recipes_repo_url/diffusion_recipes_branch overrides require update_diffusion_recipes = true"
+            "diffusion_recipes_repo_url/diffusion_recipes_branch/diffusion_recipes_dir overrides require update_diffusion_recipes = true"
                 .into(),
         ));
     }
