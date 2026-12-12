@@ -310,6 +310,10 @@ pub struct RecipeSourceConfig {
     /// Optional local checkout path (skips GitHub fetch when set).
     #[serde(default)]
     pub local_path: Option<PathBuf>,
+    /// Whether this source acts as an authoritative official baseline in catalog diffing.
+    /// Defaults to `true` for the first source or a source named `"main"`, and `false` for forks.
+    #[serde(default)]
+    pub baseline: Option<bool>,
 }
 
 fn default_branch() -> String {
@@ -398,12 +402,14 @@ impl Default for CatalogConfig {
                     repo: Some("local-inference-lab/hyperflare-recipes".into()),
                     branch: "main".into(),
                     local_path: None,
+                    baseline: Some(true),
                 },
                 RecipeSourceConfig {
                     name: "diffusion".into(),
                     repo: Some("local-inference-lab/hyperflare-diffusion-recipes".into()),
                     branch: "main".into(),
                     local_path: None,
+                    baseline: Some(true),
                 },
             ],
             cores: vec![

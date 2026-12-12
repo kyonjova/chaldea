@@ -2812,6 +2812,9 @@ class MockCluster {
 				core_repo_url?: string;
 				core_branch?: string;
 				recipes_branch?: string;
+				update_diffusion_recipes?: boolean;
+				diffusion_recipes_repo_url?: string;
+				diffusion_recipes_branch?: string;
 				clean_dirty?: boolean;
 				force?: boolean;
 			};
@@ -2873,6 +2876,22 @@ class MockCluster {
 					recipes_repo_url: cfg.recipes_repo_url,
 					recipes_branch: recipesBranch,
 					pinned_recipes_sha: null,
+					update_diffusion_recipes:
+						typeof body.update_diffusion_recipes === 'boolean'
+							? body.update_diffusion_recipes
+							: cfg.update_diffusion_recipes,
+					diffusion_recipes_dir: cfg.diffusion_recipes_dir,
+					diffusion_recipes_repo_url:
+						typeof body.diffusion_recipes_repo_url === 'string' &&
+						body.diffusion_recipes_repo_url.trim()
+							? body.diffusion_recipes_repo_url.trim()
+							: cfg.diffusion_recipes_repo_url,
+					diffusion_recipes_branch:
+						typeof body.diffusion_recipes_branch === 'string' &&
+						body.diffusion_recipes_branch.trim()
+							? body.diffusion_recipes_branch.trim()
+							: cfg.diffusion_recipes_branch,
+					pinned_diffusion_recipes_sha: null,
 					clean_dirty: Boolean(body.clean_dirty)
 				},
 				agents_untouched: true,
@@ -3436,16 +3455,17 @@ class MockCluster {
 		for (const n of job.order) job.nodes[n].status = 'verifying';
 		this.emitFlareUpdate('state', job);
 
+		const diffSha = '84dc2b0';
 		const parityNodes: Record<string, FlareNodeParity> = {};
 		for (const n of job.order) {
+			const inScope =
+				job.target.recipes_nodes === 'all' || job.nodes[n].role === 'controller';
 			const p: FlareNodeParity = {
 				core_sha: coreSha,
 				core_branch: job.target.core_branch,
-				recipes_sha:
-					job.target.update_recipes &&
-					(job.target.recipes_nodes === 'all' || job.nodes[n].role === 'controller')
-						? recSha
-						: 'skipped',
+				recipes_sha: job.target.update_recipes && inScope ? recSha : 'skipped',
+				diffusion_recipes_sha:
+					job.target.update_diffusion_recipes && inScope ? diffSha : 'skipped',
 				flare_version: `flare 0.4.0 (${coreSha})`,
 				selene_status: job.target.build_selene ? 'installed' : 'skipped',
 				agent_state: 'active'

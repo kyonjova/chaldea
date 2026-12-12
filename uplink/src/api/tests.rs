@@ -1717,12 +1717,14 @@ RECIPE = Recipe(
             repo: None,
             branch: "main".into(),
             local_path: Some(main_repo),
+            baseline: Some(true),
         },
         crate::config::RecipeSourceConfig {
             name: "my-fork".into(),
             repo: None,
             branch: "main".into(),
             local_path: Some(fork_repo),
+            baseline: None,
         },
     ];
 

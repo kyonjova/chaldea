@@ -421,8 +421,10 @@
 		const rev = ins.report.recommended_revision;
 		const coreSpec = rev ? `${ins.repo.repository}@${rev}` : ins.repo.repository;
 		const params = new URLSearchParams({ core: coreSpec });
-		if (ins.report.suggested_nodes && ins.report.suggested_nodes.length > 0) {
-			params.set('nodes', ins.report.suggested_nodes.join(','));
+		const targetNodes =
+			inspectStageNodes.length > 0 ? inspectStageNodes : (ins.report.suggested_nodes ?? []);
+		if (targetNodes.length > 0) {
+			params.set('nodes', targetNodes.join(','));
 		}
 		const flags = ins.report.recommended_flags ?? {};
 		if (flags.embedding_table_storage) params.set('engram', '1');
@@ -573,6 +575,14 @@
 								{n}
 							</button>
 						{/each}
+						{#if rep.suggested_tp && inspectStageNodes.length !== rep.suggested_tp}
+							<span
+								class="rounded-md px-2 py-0.5 text-[10px]"
+								style="background: color-mix(in srgb, var(--c-amber) 14%, var(--c-surface)); color: var(--c-amber)"
+							>
+								Selected {inspectStageNodes.length} Spark{inspectStageNodes.length === 1 ? '' : 's'} (core expects TP{rep.suggested_tp})
+							</span>
+						{/if}
 					{:else if rep.suggested_nodes && rep.suggested_nodes.length > 0}
 						<span class="rounded-md px-2 py-0.5" style="background: var(--c-surface); color: var(--c-text)">
 							Nodes: {rep.suggested_nodes.join(', ')}
@@ -862,7 +872,7 @@
 							{/if}
 							<span class="inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[10px] font-semibold uppercase" style={sourceBadgeStyle(r.source_kind)}>
 								<GitBranch class="h-3 w-3" />
-								{r.source_kind}
+								{r.source_kind === 'main' && r.source_name !== 'main' ? r.source_name : r.source_kind}
 							</span>
 							<span
 								class="rounded-full px-2 py-0.5 text-[10px] font-semibold uppercase"
