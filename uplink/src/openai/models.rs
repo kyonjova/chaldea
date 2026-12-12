@@ -1,0 +1,469 @@
+use super::*;
+
+fn configured_keys(cfg: &OpenAiRouterConfig) -> Vec<String> {
+    let mut keys: Vec<String> = cfg
+        .api_keys
+        .iter()
+        .map(|k| k.trim())
+        .filter(|k| !k.is_empty())
+        .map(str::to_owned)
+        .collect();
+    if let Some(var) = cfg
+        .api_key_env
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        && let Ok(val) = std::env::var(var)
+    {
+        let trimmed = val.trim();
+        if !trimmed.is_empty() && !keys.iter().any(|k| k == trimmed) {
+            keys.push(trimmed.to_owned());
+        }
+    }
+    keys
+}
+
+pub fn configured_key_count(cfg: &OpenAiRouterConfig) -> usize {
+    configured_keys(cfg).len()
+}
+
+fn constant_time_key_matches(presented: &str, valid_keys: &[String]) -> bool {
+    let presented_digest = Sha256::digest(presented.as_bytes());
+    let mut matched = false;
+    for candidate in valid_keys {
+        let cand_digest = Sha256::digest(candidate.as_bytes());
+        let mut diff = 0u8;
+        for (a, b) in presented_digest.iter().zip(cand_digest.iter()) {
+            diff |= a ^ b;
+        }
+        if diff == 0 {
+            matched = true;
+        }
+    }
+    matched
+}
+
+pub(super) fn openai_error(
+    status: StatusCode,
+    err_type: &str,
+    code: &str,
+    message: impl Into<String>,
+) -> Response {
+    let body = json!({
+        "error": {
+            "message": message.into(),
+            "type": err_type,
+            "code": code,
+        }
+    })
+    .to_string();
+    (status, [(header::CONTENT_TYPE, "application/json")], body).into_response()
+}
+
+pub(super) async fn authorize_openai(
+    State(app): State<Arc<App>>,
+    request: Request,
+    next: Next,
+) -> Response {
+    let cfg = &app.config.openai;
+    if !cfg.require_auth {
+        return next.run(request).await;
+    }
+    let valid_keys = configured_keys(cfg);
+    if valid_keys.is_empty() {
+        return openai_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "server_error",
+            "openai_auth_unconfigured",
+            "OpenAI router requires authentication ([openai].require_auth = true) but no api_keys or api_key_env is configured",
+        );
+    }
+    let presented = request
+        .headers()
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| {
+            let (scheme, token) = v.trim().split_once(|c: char| c.is_ascii_whitespace())?;
+            scheme
+                .eq_ignore_ascii_case("bearer")
+                .then_some(token.trim())
+                .filter(|t| !t.is_empty())
+        })
+        .or_else(|| {
+            request
+                .headers()
+                .get("x-api-key")
+                .and_then(|v| v.to_str().ok())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        });
+    if let Some(tok) = presented
+        && constant_time_key_matches(tok, &valid_keys)
+    {
+        return next.run(request).await;
+    }
+    let mut resp = openai_error(
+        StatusCode::UNAUTHORIZED,
+        "authentication_error",
+        "invalid_api_key",
+        "Invalid or missing API key for Chaldea OpenAI router",
+    );
+    resp.headers_mut()
+        .insert(header::WWW_AUTHENTICATE, HeaderValue::from_static("Bearer"));
+    resp
+}
+
+pub(super) async fn health(State(app): State<Arc<App>>) -> Response {
+    let targets = collect_targets(&app);
+    let unique_models: std::collections::BTreeSet<&str> =
+        targets.iter().map(|t| t.model.as_str()).collect();
+    let body = json!({
+        "status": "ok",
+        "models": unique_models.len(),
+        "endpoints": targets.len(),
+    })
+    .to_string();
+    (
+        StatusCode::OK,
+        [(header::CONTENT_TYPE, "application/json")],
+        body,
+    )
+        .into_response()
+}
+
+/// Pick the most informative `ModelMetadata` across replicas deterministically so rolling updates
+/// or replica group-name ordering never flip advertised capabilities.
+fn select_canonical_meta<'a>(list: &[&'a RouteTarget]) -> Option<&'a ModelMetadata> {
+    list.iter()
+        .filter_map(|t| t.model_meta.as_ref())
+        .max_by_key(|m| {
+            let has_explicit_mod = usize::from(
+                m.modality.is_some()
+                    || !m.input_modalities.is_empty()
+                    || !m.output_modalities.is_empty(),
+            );
+            (
+                has_explicit_mod,
+                usize::from(m.produces_image()),
+                m.supported_endpoints().len(),
+                m.resolutions.len(),
+                usize::from(m.image_editing),
+                usize::from(m.steps.is_some()),
+                usize::from(m.max_model_len.is_some()),
+            )
+        })
+}
+
+fn attach_meta_fields(obj: &mut Value, meta: &ModelMetadata) {
+    let has_modality = meta.modality.is_some()
+        || !meta.input_modalities.is_empty()
+        || !meta.output_modalities.is_empty();
+    if has_modality {
+        let modality_str = meta.modality.clone().unwrap_or_else(|| {
+            format!(
+                "{}->{}",
+                meta.input_modalities.join("+"),
+                meta.output_modalities.join("+")
+            )
+        });
+        obj["architecture"] = json!({
+            "modality": modality_str,
+            "input_modalities": meta.input_modalities,
+            "output_modalities": meta.output_modalities,
+        });
+    }
+    if has_modality || meta.produces_image() {
+        let mut flare = serde_json::Map::new();
+        if !meta.input_modalities.is_empty() {
+            flare.insert("input_modalities".into(), json!(meta.input_modalities));
+        }
+        if !meta.output_modalities.is_empty() {
+            flare.insert("output_modalities".into(), json!(meta.output_modalities));
+        }
+        if meta.produces_image() {
+            flare.insert("resolutions".into(), json!(meta.resolutions));
+            if let Some(ref def_res) = meta.default_resolution {
+                flare.insert("default_resolution".into(), json!(def_res));
+            }
+            flare.insert("image_editing".into(), json!(meta.image_editing));
+        }
+        if let Some(ref steps) = meta.steps {
+            flare.insert(
+                "steps".into(),
+                json!({
+                    "default": steps.default,
+                    "min": steps.min,
+                    "max": steps.max,
+                }),
+            );
+        }
+        obj["flare"] = Value::Object(flare);
+    }
+}
+
+fn build_model_object(id: &str, list: &[&RouteTarget], hotswap_enabled: bool) -> Value {
+    let mut obj = json!({
+        "id": id,
+        "object": "model",
+        "owned_by": "chaldea",
+    });
+    if let Some(max_len) = list.iter().filter_map(|t| t.max_model_len).max() {
+        obj["max_model_len"] = json!(max_len);
+    }
+    if let Some(meta) = select_canonical_meta(list) {
+        attach_meta_fields(&mut obj, meta);
+    }
+    let mut chaldea = serde_json::Map::new();
+    chaldea.insert("replicas".into(), json!(list.len()));
+    chaldea.insert(
+        "groups".into(),
+        json!(list.iter().map(|t| t.group.as_str()).collect::<Vec<_>>()),
+    );
+    chaldea.insert("source".into(), json!(list[0].source));
+    if hotswap_enabled {
+        chaldea.insert("status".into(), json!(MODEL_STATUS_ACTIVE));
+    }
+    obj["chaldea"] = Value::Object(chaldea);
+    obj
+}
+
+fn build_dormant_model_object(entry: &DormantHotswapEntry) -> Value {
+    let mut obj = json!({
+        "id": entry.id,
+        "object": "model",
+        "owned_by": "chaldea",
+    });
+    if let Some(ref meta) = entry.model_meta {
+        if let Some(max_len) = meta.max_model_len {
+            obj["max_model_len"] = json!(max_len);
+        }
+        attach_meta_fields(&mut obj, meta);
+    }
+    obj["chaldea"] = json!({
+        "replicas": 0,
+        "groups": [entry.group],
+        "source": "hotswap",
+        "status": MODEL_STATUS_DORMANT,
+        "hotswap": true,
+    });
+    obj
+}
+
+fn build_model_info_from_meta(
+    id: &str,
+    meta: Option<&ModelMetadata>,
+    max_input_tokens: Option<u64>,
+    status: Option<&'static str>,
+) -> Value {
+    let mode = meta.map_or("chat", ModelMetadata::litellm_mode);
+    let supported_endpoints: Vec<&'static str> = match meta {
+        Some(m) => m.supported_endpoints(),
+        None => vec![
+            "/v1/chat/completions",
+            "/v1/responses",
+            "/v1/messages",
+            "/v1/completions",
+        ],
+    };
+    let supports_vision = meta.is_some_and(ModelMetadata::accepts_image);
+    let mut info = serde_json::Map::new();
+    info.insert("mode".into(), json!(mode));
+    info.insert("supported_endpoints".into(), json!(supported_endpoints));
+    info.insert("supports_vision".into(), json!(supports_vision));
+    if let Some(st) = status {
+        info.insert("chaldea_status".into(), json!(st));
+    }
+    if meta.is_none_or(ModelMetadata::produces_text)
+        && let Some(max_len) = max_input_tokens
+    {
+        info.insert("max_input_tokens".into(), json!(max_len));
+    }
+    if let Some(m) = meta
+        && m.produces_image()
+    {
+        info.insert("supported_sizes".into(), json!(m.resolutions));
+        if let Some(ref def_res) = m.default_resolution {
+            info.insert("default_size".into(), json!(def_res));
+        }
+    }
+    json!({
+        "model_name": id,
+        "model_info": Value::Object(info),
+    })
+}
+
+pub(super) fn build_model_info_object(
+    id: &str,
+    list: &[&RouteTarget],
+    hotswap_enabled: bool,
+) -> Value {
+    let meta = select_canonical_meta(list);
+    let max_len = list.iter().filter_map(|t| t.max_model_len).max();
+    build_model_info_from_meta(
+        id,
+        meta,
+        max_len,
+        hotswap_enabled.then_some(MODEL_STATUS_ACTIVE),
+    )
+}
+
+/// Include active `model_map` aliases pointing to currently live groups so `/v1/models` stays
+/// stable across swaps even when the alias differs from the upstream served model ID.
+fn collect_active_alias_targets<'a>(
+    policy: &HotswapPolicy,
+    targets: &'a [RouteTarget],
+    by_model: &BTreeMap<String, Vec<&'a RouteTarget>>,
+) -> BTreeMap<String, Vec<&'a RouteTarget>> {
+    let mut extra = BTreeMap::new();
+    for (alias, group) in &policy.model_map {
+        if by_model.contains_key(alias) {
+            continue;
+        }
+        let matching: Vec<&'a RouteTarget> = targets.iter().filter(|t| t.group == *group).collect();
+        if !matching.is_empty() {
+            extra.insert(alias.clone(), matching);
+        }
+    }
+    extra
+}
+
+pub(super) async fn list_model_info(State(app): State<Arc<App>>) -> Response {
+    let targets = collect_targets(&app);
+    let hotswap_enabled = app.config.openai.hotswap.enabled;
+    let policy = HotswapPolicy::resolve(&app.config.openai.hotswap);
+    let mut by_model: BTreeMap<String, Vec<&RouteTarget>> = BTreeMap::new();
+    for t in &targets {
+        by_model.entry(t.model.clone()).or_default().push(t);
+    }
+    if let Some(ref policy) = policy {
+        for (alias, list) in collect_active_alias_targets(policy, &targets, &by_model) {
+            by_model.insert(alias, list);
+        }
+    }
+    let live_ids: BTreeSet<String> = by_model.keys().cloned().collect();
+    let mut data: Vec<Value> = by_model
+        .into_iter()
+        .map(|(id, list)| build_model_info_object(&id, &list, hotswap_enabled))
+        .collect();
+    if let Some(ref policy) = policy {
+        for dormant in collect_dormant_hotswap_entries(&app, policy, &targets, &live_ids) {
+            let max_len = dormant.model_meta.as_ref().and_then(|m| m.max_model_len);
+            data.push(build_model_info_from_meta(
+                &dormant.id,
+                dormant.model_meta.as_ref(),
+                max_len,
+                Some(MODEL_STATUS_DORMANT),
+            ));
+        }
+    }
+    let body = json!({ "data": data }).to_string();
+    (
+        StatusCode::OK,
+        [(header::CONTENT_TYPE, "application/json")],
+        body,
+    )
+        .into_response()
+}
+
+pub(super) async fn list_models(State(app): State<Arc<App>>) -> Response {
+    let targets = collect_targets(&app);
+    let hotswap_enabled = app.config.openai.hotswap.enabled;
+    let policy = HotswapPolicy::resolve(&app.config.openai.hotswap);
+    let mut by_model: BTreeMap<String, Vec<&RouteTarget>> = BTreeMap::new();
+    for t in &targets {
+        by_model.entry(t.model.clone()).or_default().push(t);
+    }
+    if let Some(ref policy) = policy {
+        for (alias, list) in collect_active_alias_targets(policy, &targets, &by_model) {
+            by_model.insert(alias, list);
+        }
+    }
+    let live_ids: BTreeSet<String> = by_model.keys().cloned().collect();
+    let mut data: Vec<Value> = by_model
+        .into_iter()
+        .map(|(id, list)| build_model_object(&id, &list, hotswap_enabled))
+        .collect();
+    if let Some(ref policy) = policy {
+        for dormant in collect_dormant_hotswap_entries(&app, policy, &targets, &live_ids) {
+            data.push(build_dormant_model_object(&dormant));
+        }
+    }
+    let body = json!({
+        "object": "list",
+        "data": data,
+    })
+    .to_string();
+    (
+        StatusCode::OK,
+        [(header::CONTENT_TYPE, "application/json")],
+        body,
+    )
+        .into_response()
+}
+
+pub(super) async fn retrieve_model(
+    State(app): State<Arc<App>>,
+    path_res: Result<AxumPath<String>, PathRejection>,
+) -> Response {
+    let AxumPath(model_id) = match path_res {
+        Ok(p) => p,
+        Err(rej) => {
+            return openai_error(
+                StatusCode::BAD_REQUEST,
+                "invalid_request_error",
+                "invalid_path",
+                rej.body_text(),
+            );
+        }
+    };
+    let targets = collect_targets(&app);
+    let hotswap_enabled = app.config.openai.hotswap.enabled;
+    let policy = HotswapPolicy::resolve(&app.config.openai.hotswap);
+    let mapped_group = policy.as_ref().and_then(|p| p.alias_target(&model_id));
+    let mut matched_by_alias = false;
+    let mut matches: Vec<&RouteTarget> = targets.iter().filter(|t| t.model == model_id).collect();
+    if matches.is_empty() {
+        matches = targets.iter().filter(|t| t.group == model_id).collect();
+    }
+    if matches.is_empty()
+        && let Some(g) = mapped_group
+    {
+        matches = targets.iter().filter(|t| t.group == g).collect();
+        matched_by_alias = !matches.is_empty();
+    }
+    if !matches.is_empty() {
+        let response_id = if matched_by_alias {
+            model_id.trim()
+        } else {
+            matches[0].model.as_str()
+        };
+        let body = build_model_object(response_id, &matches, hotswap_enabled).to_string();
+        return (
+            StatusCode::OK,
+            [(header::CONTENT_TYPE, "application/json")],
+            body,
+        )
+            .into_response();
+    }
+    if let Some(ref policy) = policy {
+        let live_ids: BTreeSet<String> = targets.iter().map(|t| t.model.clone()).collect();
+        if let Some(dormant) = collect_dormant_hotswap_entries(&app, policy, &targets, &live_ids)
+            .into_iter()
+            .find(|d| d.id == model_id.trim() || d.group == model_id.trim())
+        {
+            let body = build_dormant_model_object(&dormant).to_string();
+            return (
+                StatusCode::OK,
+                [(header::CONTENT_TYPE, "application/json")],
+                body,
+            )
+                .into_response();
+        }
+    }
+    openai_error(
+        StatusCode::NOT_FOUND,
+        "invalid_request_error",
+        "model_not_found",
+        format!("Model '{model_id}' is not currently served"),
+    )
+}

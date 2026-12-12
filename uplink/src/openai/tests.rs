@@ -1,0 +1,2359 @@
+use super::*;
+use crate::config::Config;
+use crate::flare::{Counters, Flare, Sample, SampleGroup, SampleNode};
+use crate::keys::Keys;
+use crate::metrics::Store;
+use crate::prom::{FlareDetail, ModelMetadata};
+use http_body_util::BodyExt;
+use tower::ServiceExt;
+
+fn make_test_app(name: &str, openai_cfg: OpenAiRouterConfig) -> (Arc<App>, std::path::PathBuf) {
+    let dir = std::env::temp_dir().join(format!("chaldea-openai-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut keys = Keys::open(&dir).unwrap();
+    let _admin_secret = keys.create("admin").unwrap();
+    let state_dir = dir.join("state");
+    std::fs::create_dir_all(&state_dir).unwrap();
+    let cfg = Config {
+        flare: std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fake-flare"),
+        openai: openai_cfg,
+        ..Config::default()
+    };
+    let store = Arc::new(Store::new());
+    let flare = Flare::cli(cfg.flare.clone(), None, Vec::new());
+    let app = Arc::new(App::new(cfg, flare, store, keys, None, state_dir));
+    (app, dir)
+}
+
+fn make_sample_group(
+    group: &str,
+    launch: &str,
+    model: &str,
+    active: u64,
+    pending: u64,
+) -> SampleGroup {
+    SampleGroup {
+        id: launch.into(),
+        name: group.into(),
+        rank: 0,
+        running: true,
+        exit: None,
+        uptime_seconds: 60,
+        metrics_at: Some(1_796_785_000_000),
+        metrics: Some(Counters {
+            active,
+            pending,
+            completed: 10,
+            ..Counters::default()
+        }),
+        model: Some(model.into()),
+    }
+}
+
+fn seed_serving_group(
+    store: &Store,
+    group: &str,
+    model: &str,
+    url: &str,
+    active: u64,
+    pending: u64,
+) {
+    let launch = format!("{group}-20261208-0001");
+    let sample = Sample {
+        cluster: "sparks".into(),
+        at: 1_796_785_000_000,
+        nodes: vec![SampleNode {
+            name: "spark-0".into(),
+            reachable: true,
+            error: None,
+            gpus: vec![],
+            groups: vec![make_sample_group(group, &launch, model, active, pending)],
+        }],
+    };
+    store.ingest(&sample);
+    store.set_group_detail(
+        group,
+        &launch,
+        FlareDetail {
+            url: url.into(),
+            model: ModelMetadata {
+                id: model.into(),
+                max_model_len: Some(131_072),
+                max_concurrency: Some(8),
+                prefill_chunk_size: Some(4096),
+                ..ModelMetadata::default()
+            },
+            ..FlareDetail::default()
+        },
+    );
+}
+
+#[tokio::test]
+async fn streams_chunked_sse_enforces_dedicated_auth_and_handles_missing_models() {
+    let upstream = Router::new().route(
+        "/v1/chat/completions",
+        post(|body: String| async move {
+            let parsed: Value = serde_json::from_str(&body).unwrap();
+            let model = parsed["model"].as_str().unwrap_or("unknown").to_owned();
+            let chunks = stream::iter(vec![
+                Ok::<_, std::io::Error>(Bytes::from(format!(
+                    "data: {{\"model\":\"{model}\",\"delta\":\"hel\"}}\n\n"
+                ))),
+                Ok(Bytes::from("data: {\"delta\":\"lo\"}\n\n")),
+                Ok(Bytes::from("data: [DONE]\n\n")),
+            ]);
+            Response::builder()
+                .status(StatusCode::OK)
+                .header(header::CONTENT_TYPE, "text/event-stream")
+                .body(Body::from_stream(chunks))
+                .unwrap()
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let srv = tokio::spawn(async move {
+        let _ = axum::serve(listener, upstream).await;
+    });
+
+    let (app, dir) = make_test_app(
+        "sse",
+        OpenAiRouterConfig {
+            enabled: true,
+            require_auth: true,
+            api_keys: vec!["sk-chaldea-infer".into()],
+            ..OpenAiRouterConfig::default()
+        },
+    );
+    seed_serving_group(
+        &app.store,
+        "dsv4f",
+        "Deepseek-V4.1-Flash-1017",
+        &format!("http://{addr}"),
+        0,
+        0,
+    );
+    let router = router(app.clone());
+
+    // 1. /health is open.
+    let resp = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/health")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+
+    // 2. /v1/models rejects missing/wrong key with 401.
+    let resp = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/v1/models")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+
+    // 3. /v1/models succeeds with dedicated inference key.
+    let resp = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/v1/models")
+                .header(header::AUTHORIZATION, "Bearer sk-chaldea-infer")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+    let list: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(list["data"][0]["id"], "Deepseek-V4.1-Flash-1017");
+    assert_eq!(list["data"][0]["max_model_len"], 131_072);
+
+    // 4. Unknown model returns OpenAI-formatted 404.
+    let resp = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/chat/completions")
+                .header(header::AUTHORIZATION, "Bearer sk-chaldea-infer")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(r#"{"model":"nonexistent","messages":[]}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+    let err_bytes = resp.into_body().collect().await.unwrap().to_bytes();
+    let err_json: Value = serde_json::from_slice(&err_bytes).unwrap();
+    assert_eq!(err_json["error"]["code"], "model_not_found");
+
+    // 5. Streaming SSE chat completion passes through chunked upstream cleanly.
+    let resp = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/chat/completions")
+                .header(header::AUTHORIZATION, "Bearer sk-chaldea-infer")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    r#"{"model":"Deepseek-V4.1-Flash-1017","stream":true,"messages":[]}"#,
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(
+        resp.headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok()),
+        Some("text/event-stream")
+    );
+    assert_eq!(
+        resp.headers()
+            .get("x-chaldea-group")
+            .and_then(|v| v.to_str().ok()),
+        Some("dsv4f")
+    );
+    let sse_bytes = resp.into_body().collect().await.unwrap().to_bytes();
+    let sse_text = String::from_utf8_lossy(&sse_bytes);
+    assert!(sse_text.contains("Deepseek-V4.1-Flash-1017"));
+    assert!(sse_text.contains("data: [DONE]"));
+    assert_eq!(app.openai.active_streams.load(Ordering::Relaxed), 0);
+
+    srv.abort();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn picks_least_loaded_replica_for_replicated_tp2_serving() {
+    let make_upstream = |tag: &'static str| async move {
+        let app = Router::new().route(
+            "/v1/chat/completions",
+            post(move || async move {
+                (
+                    StatusCode::OK,
+                    [(header::CONTENT_TYPE, "application/json")],
+                    format!(r#"{{"replica":"{tag}"}}"#),
+                )
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        (addr, handle)
+    };
+    let (addr_a, srv_a) = make_upstream("pair-a").await;
+    let (addr_b, srv_b) = make_upstream("pair-b").await;
+
+    let (app, dir) = make_test_app(
+        "tp2",
+        OpenAiRouterConfig {
+            enabled: true,
+            require_auth: false,
+            ..OpenAiRouterConfig::default()
+        },
+    );
+    // Seed both replicas in a single multi-group sample: pair-a is busy (3 active), pair-b is idle (0).
+    let sample = Sample {
+        cluster: "sparks".into(),
+        at: 1_796_785_000_000,
+        nodes: vec![
+            SampleNode {
+                name: "spark-0".into(),
+                reachable: true,
+                error: None,
+                gpus: vec![],
+                groups: vec![make_sample_group("glm-a", "glm-a-1", "GLM-5.3-Flash", 3, 1)],
+            },
+            SampleNode {
+                name: "spark-2".into(),
+                reachable: true,
+                error: None,
+                gpus: vec![],
+                groups: vec![make_sample_group("glm-b", "glm-b-1", "GLM-5.3-Flash", 0, 0)],
+            },
+        ],
+    };
+    app.store.ingest(&sample);
+    app.store.set_group_detail(
+        "glm-a",
+        "glm-a-1",
+        FlareDetail {
+            url: format!("http://{addr_a}"),
+            model: ModelMetadata {
+                id: "GLM-5.3-Flash".into(),
+                ..ModelMetadata::default()
+            },
+            ..FlareDetail::default()
+        },
+    );
+    app.store.set_group_detail(
+        "glm-b",
+        "glm-b-1",
+        FlareDetail {
+            url: format!("http://{addr_b}"),
+            model: ModelMetadata {
+                id: "GLM-5.3-Flash".into(),
+                ..ModelMetadata::default()
+            },
+            ..FlareDetail::default()
+        },
+    );
+
+    let router = router(app.clone());
+    let resp = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/chat/completions")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(r#"{"model":"GLM-5.3-Flash","messages":[]}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(
+        resp.headers()
+            .get("x-chaldea-group")
+            .and_then(|v| v.to_str().ok()),
+        Some("glm-b")
+    );
+    let body = resp.into_body().collect().await.unwrap().to_bytes();
+    let val: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(val["replica"], "pair-b");
+
+    // /v1/models deduplicates the two replicas into one entry with replicas = 2.
+    let resp = router
+        .oneshot(
+            Request::builder()
+                .uri("/v1/models")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let list: Value =
+        serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(list["data"].as_array().unwrap().len(), 1);
+    assert_eq!(list["data"][0]["chaldea"]["replicas"], 2);
+
+    srv_a.abort();
+    srv_b.abort();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn rewrites_group_alias_model_rejects_https_and_preserves_base_path() {
+    // 1. parse_upstream_http_url rejects https://, missing scheme, and scheme typos,
+    //    and preserves base paths.
+    assert!(parse_upstream_http_url("https://192.0.2.10:8443/v1").is_err());
+    assert!(parse_upstream_http_url("192.0.2.10:8080/v1").is_err());
+    assert!(parse_upstream_http_url("htp://192.0.2.10:8080/v1").is_err());
+    assert_eq!(
+        parse_upstream_http_url("http://192.0.2.10:8080/openai/").unwrap(),
+        ("192.0.2.10".into(), 8080, "/openai".into())
+    );
+
+    // 2. Routing by group alias ("dsv4f") rewrites `"model"` to served model ID.
+    let seen_model = Arc::new(Mutex::new(None::<String>));
+    let sm = seen_model.clone();
+    let upstream = Router::new().route(
+        "/v1/chat/completions",
+        post(move |body: String| {
+            let sm = sm.clone();
+            async move {
+                let parsed: Value = serde_json::from_str(&body).unwrap();
+                let m = parsed["model"].as_str().unwrap_or("").to_owned();
+                *sm.lock().unwrap() = Some(m.clone());
+                (
+                    StatusCode::OK,
+                    [(header::CONTENT_TYPE, "application/json")],
+                    format!(r#"{{"received_model":"{m}"}}"#),
+                )
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let srv = tokio::spawn(async move {
+        let _ = axum::serve(listener, upstream).await;
+    });
+
+    let (app, dir) = make_test_app(
+        "alias",
+        OpenAiRouterConfig {
+            enabled: true,
+            require_auth: false,
+            ..OpenAiRouterConfig::default()
+        },
+    );
+    seed_serving_group(
+        &app.store,
+        "dsv4f",
+        "Deepseek-V4.1-Flash-1017",
+        &format!("http://{addr}"),
+        0,
+        0,
+    );
+    let resp = router(app.clone())
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/chat/completions")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(r#"{"model":"dsv4f","messages":[]}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(
+        seen_model.lock().unwrap().as_deref(),
+        Some("Deepseek-V4.1-Flash-1017")
+    );
+
+    srv.abort();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn detects_unexpected_eof_on_truncated_chunked_and_content_length_streams() {
+    // 1. Truncated chunked response (no terminating `0\r\n\r\n`).
+    let chunk_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let chunk_addr = chunk_listener.local_addr().unwrap();
+    let chunk_srv = tokio::spawn(async move {
+        let (mut sock, _) = chunk_listener.accept().await.unwrap();
+        let mut req = [0u8; 1024];
+        let _ = sock.read(&mut req).await;
+        let _ = sock
+            .write_all(
+                b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Type: text/event-stream\r\n\r\n5\r\nhello\r\n",
+            )
+            .await;
+        drop(sock);
+    });
+
+    let (app, dir) = make_test_app(
+        "eof",
+        OpenAiRouterConfig {
+            enabled: true,
+            require_auth: false,
+            ..OpenAiRouterConfig::default()
+        },
+    );
+    seed_serving_group(
+        &app.store,
+        "trunc-chunk",
+        "TruncModel",
+        &format!("http://{chunk_addr}"),
+        0,
+        0,
+    );
+    let resp = router(app.clone())
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/chat/completions")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(r#"{"model":"TruncModel","messages":[]}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert!(
+        resp.into_body().collect().await.is_err(),
+        "truncated chunked stream must error instead of silently completing"
+    );
+    assert!(app.openai.errors_total.load(Ordering::Relaxed) >= 1);
+    chunk_srv.abort();
+
+    // 2. Truncated Content-Length response (claims 50 bytes, sends 5 then closes).
+    let cl_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let cl_addr = cl_listener.local_addr().unwrap();
+    let cl_srv = tokio::spawn(async move {
+        let (mut sock, _) = cl_listener.accept().await.unwrap();
+        let mut req = [0u8; 1024];
+        let _ = sock.read(&mut req).await;
+        let _ = sock
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 50\r\n\r\nshort")
+            .await;
+        drop(sock);
+    });
+    let before_errs = app.openai.errors_total.load(Ordering::Relaxed);
+    seed_serving_group(
+        &app.store,
+        "trunc-cl",
+        "TruncCL",
+        &format!("http://{cl_addr}"),
+        0,
+        0,
+    );
+    let resp = router(app.clone())
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/chat/completions")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(r#"{"model":"TruncCL","messages":[]}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert!(
+        resp.into_body().collect().await.is_err(),
+        "truncated Content-Length stream must error"
+    );
+    assert!(app.openai.errors_total.load(Ordering::Relaxed) > before_errs);
+
+    cl_srv.abort();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn fails_over_on_connect_refused_balances_local_inflight_retrieves_model_and_formats_413() {
+    // Reserve a port and immediately drop the listener so TCP connect fails with ECONNREFUSED.
+    let dead_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let dead_addr = dead_listener.local_addr().unwrap();
+    drop(dead_listener);
+
+    let live_app = Router::new().route(
+        "/v1/chat/completions",
+        post(|| async {
+            (
+                StatusCode::OK,
+                [(header::CONTENT_TYPE, "application/json")],
+                r#"{"replica":"live-b"}"#,
+            )
+        }),
+    );
+    let live_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let live_addr = live_listener.local_addr().unwrap();
+    let live_srv = tokio::spawn(async move {
+        let _ = axum::serve(live_listener, live_app).await;
+    });
+
+    let (app, dir) = make_test_app(
+        "failover",
+        OpenAiRouterConfig {
+            enabled: true,
+            require_auth: false,
+            max_body_bytes: 64 * 1024,
+            ..OpenAiRouterConfig::default()
+        },
+    );
+    // Replica A has lower metrics load (0) so it is tried first, but its port is dead;
+    // Replica B has higher load (2) and is live — failover must succeed seamlessly.
+    let sample = Sample {
+        cluster: "sparks".into(),
+        at: 1_796_785_000_000,
+        nodes: vec![
+            SampleNode {
+                name: "spark-0".into(),
+                reachable: true,
+                error: None,
+                gpus: vec![],
+                groups: vec![make_sample_group("dead-a", "dead-a-1", "Qwen-TP1", 0, 0)],
+            },
+            SampleNode {
+                name: "spark-1".into(),
+                reachable: true,
+                error: None,
+                gpus: vec![],
+                groups: vec![make_sample_group("live-b", "live-b-1", "Qwen-TP1", 2, 0)],
+            },
+        ],
+    };
+    app.store.ingest(&sample);
+    app.store.set_group_detail(
+        "dead-a",
+        "dead-a-1",
+        FlareDetail {
+            url: format!("http://{dead_addr}"),
+            model: ModelMetadata {
+                id: "Qwen-TP1".into(),
+                ..ModelMetadata::default()
+            },
+            ..FlareDetail::default()
+        },
+    );
+    app.store.set_group_detail(
+        "live-b",
+        "live-b-1",
+        FlareDetail {
+            url: format!("http://{live_addr}"),
+            model: ModelMetadata {
+                id: "Qwen-TP1".into(),
+                ..ModelMetadata::default()
+            },
+            ..FlareDetail::default()
+        },
+    );
+
+    let r = router(app.clone());
+
+    // 1. Failover succeeds cleanly onto live-b without incrementing errors_total.
+    let resp = r
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/chat/completions")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(r#"{"model":"Qwen-TP1","messages":[]}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(
+        resp.headers()
+            .get("x-chaldea-group")
+            .and_then(|v| v.to_str().ok()),
+        Some("live-b")
+    );
+    assert_eq!(app.openai.errors_total.load(Ordering::Relaxed), 0);
+
+    // 2. Local in-flight tracking raises dead-a's effective load above live-b when bursts hit.
+    {
+        let _g1 = app.openai.acquire_inflight("dead-a");
+        let _g2 = app.openai.acquire_inflight("dead-a");
+        let _g3 = app.openai.acquire_inflight("dead-a");
+        let targets = collect_targets(&app);
+        let ranked = rank_targets(&targets, "Qwen-TP1", None, &app.openai.rr_counter);
+        assert_eq!(ranked[0].group, "live-b");
+    }
+    assert_eq!(app.openai.inflight_count("dead-a"), 0);
+
+    // 3. GET /v1/models/{id} returns single model object or OpenAI 404.
+    let resp = r
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/v1/models/Qwen-TP1")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let obj: Value =
+        serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(obj["id"], "Qwen-TP1");
+    assert_eq!(obj["chaldea"]["replicas"], 2);
+
+    let resp = r
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/v1/models/nope")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+
+    // 4. Exceeding max_body_bytes returns OpenAI JSON 413 error.
+    let oversized = vec![b'a'; 70 * 1024];
+    let resp = r
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/chat/completions")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(oversized))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::PAYLOAD_TOO_LARGE);
+    let err_json: Value =
+        serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(err_json["error"]["code"], "payload_too_large");
+
+    live_srv.abort();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn serves_diffusion_and_omni_model_info_images_json_sse_and_multipart_edits() {
+    use crate::prom::DiffusionSteps;
+
+    let seen_multipart = Arc::new(Mutex::new(Vec::<u8>::new()));
+    let seen_gen_model = Arc::new(Mutex::new(None::<String>));
+    let sm_mp = seen_multipart.clone();
+    let sm_gen = seen_gen_model.clone();
+
+    let upstream = Router::new()
+        .route(
+            "/v1/images/generations",
+            post(move |body: String| {
+                let sm_gen = sm_gen.clone();
+                async move {
+                    let parsed: Value = serde_json::from_str(&body).unwrap();
+                    let model = parsed
+                        .get("model")
+                        .and_then(Value::as_str)
+                        .unwrap_or("(omitted)")
+                        .to_owned();
+                    *sm_gen.lock().unwrap() = Some(model.clone());
+                    if parsed.get("stream").and_then(Value::as_bool) == Some(true) {
+                        let chunks = stream::iter(vec![
+                            Ok::<_, std::io::Error>(Bytes::from(
+                                "event: image_generation.partial_image\ndata: {\"step\":1}\n\n",
+                            )),
+                            Ok(Bytes::from(format!(
+                                "event: image_generation.completed\ndata: {{\"model\":\"{model}\",\"b64_json\":\"AA==\"}}\n\n"
+                            ))),
+                        ]);
+                        Response::builder()
+                            .status(StatusCode::OK)
+                            .header(header::CONTENT_TYPE, "text/event-stream")
+                            .body(Body::from_stream(chunks))
+                            .unwrap()
+                    } else {
+                        (
+                            StatusCode::OK,
+                            [(header::CONTENT_TYPE, "application/json")],
+                            format!(r#"{{"model":"{model}","data":[{{"b64_json":"AA=="}}]}}"#),
+                        )
+                            .into_response()
+                    }
+                }
+            }),
+        )
+        .route(
+            "/v1/images/edits",
+            post(move |body: Bytes| {
+                let sm_mp = sm_mp.clone();
+                async move {
+                    *sm_mp.lock().unwrap() = body.to_vec();
+                    (
+                        StatusCode::OK,
+                        [(header::CONTENT_TYPE, "application/json")],
+                        r#"{"data":[{"b64_json":"AQ=="}]}"#,
+                    )
+                }
+            }),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let srv = tokio::spawn(async move {
+        let _ = axum::serve(listener, upstream).await;
+    });
+
+    let (app, dir) = make_test_app(
+        "diffusion-omni",
+        OpenAiRouterConfig {
+            enabled: true,
+            require_auth: false,
+            ..OpenAiRouterConfig::default()
+        },
+    );
+    let sample = Sample {
+        cluster: "sparks".into(),
+        at: 1_796_785_000_000,
+        nodes: vec![
+            SampleNode {
+                name: "spark-0".into(),
+                reachable: true,
+                error: None,
+                gpus: vec![],
+                groups: vec![make_sample_group(
+                    "flux-img",
+                    "flux-img-1",
+                    "black-forest-labs/FLUX.2-klein",
+                    0,
+                    0,
+                )],
+            },
+            SampleNode {
+                name: "spark-1".into(),
+                reachable: true,
+                error: None,
+                gpus: vec![],
+                groups: vec![make_sample_group(
+                    "omni-chat",
+                    "omni-chat-1",
+                    "Qwen-Omni-2.5",
+                    0,
+                    0,
+                )],
+            },
+        ],
+    };
+    app.store.ingest(&sample);
+    app.store.set_group_detail(
+        "flux-img",
+        "flux-img-1",
+        FlareDetail {
+            url: format!("http://{addr}"),
+            model: ModelMetadata {
+                id: "black-forest-labs/FLUX.2-klein".into(),
+                max_model_len: Some(512),
+                modality: Some("text+image->image".into()),
+                input_modalities: vec!["text".into(), "image".into()],
+                output_modalities: vec!["image".into()],
+                resolutions: vec!["1024x1024".into(), "1280x720".into()],
+                default_resolution: Some("1024x1024".into()),
+                image_editing: true,
+                steps: Some(DiffusionSteps {
+                    default: 4,
+                    min: 1,
+                    max: 8,
+                }),
+                ..ModelMetadata::default()
+            },
+            ..FlareDetail::default()
+        },
+    );
+    app.store.set_group_detail(
+        "omni-chat",
+        "omni-chat-1",
+        FlareDetail {
+            url: format!("http://{addr}"),
+            model: ModelMetadata {
+                id: "Qwen-Omni-2.5".into(),
+                max_model_len: Some(65_536),
+                modality: Some("text+image->text+image".into()),
+                input_modalities: vec!["text".into(), "image".into()],
+                output_modalities: vec!["text".into(), "image".into()],
+                resolutions: vec!["1024x1024".into()],
+                default_resolution: Some("1024x1024".into()),
+                image_editing: true,
+                ..ModelMetadata::default()
+            },
+            ..FlareDetail::default()
+        },
+    );
+
+    let r = router(app.clone());
+
+    // 1. /v1/models advertises architecture + flare diffusion metadata, and /v1/models/{*id} handles org/model.
+    let resp = r
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/v1/models/black-forest-labs/FLUX.2-klein")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let card: Value =
+        serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(card["architecture"]["modality"], "text+image->image");
+    assert_eq!(card["flare"]["default_resolution"], "1024x1024");
+    assert_eq!(card["flare"]["image_editing"], true);
+    assert_eq!(card["flare"]["steps"]["default"], 4);
+
+    // 2. /v1/model/info and /model/info expose LiteLLM mode + supported_endpoints + supported_sizes.
+    let resp = r
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/v1/model/info")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let info: Value =
+        serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    let entries = info["data"].as_array().unwrap();
+    let flux_info = entries
+        .iter()
+        .find(|e| e["model_name"] == "black-forest-labs/FLUX.2-klein")
+        .unwrap();
+    assert_eq!(flux_info["model_info"]["mode"], "image_generation");
+    assert_eq!(flux_info["model_info"]["supports_vision"], true);
+    assert_eq!(flux_info["model_info"]["default_size"], "1024x1024");
+    // L5: pure-diffusion cores omit max_input_tokens instead of reporting diffusion prompt length.
+    assert!(flux_info["model_info"].get("max_input_tokens").is_none());
+    assert_eq!(
+        flux_info["model_info"]["supported_endpoints"],
+        json!(["/v1/images/generations", "/v1/images/edits"])
+    );
+    let omni_info = entries
+        .iter()
+        .find(|e| e["model_name"] == "Qwen-Omni-2.5")
+        .unwrap();
+    assert_eq!(omni_info["model_info"]["mode"], "chat");
+    assert_eq!(omni_info["model_info"]["max_input_tokens"], 65_536);
+
+    // L1: trailing slash on /v1/models/ works and malformed percent-encoding returns OpenAI JSON 400.
+    let resp = r
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/v1/models/")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let resp = r
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/v1/models/%FF")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    let bad_path: Value =
+        serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(bad_path["error"]["code"], "invalid_path");
+    assert!(
+        omni_info["model_info"]["supported_endpoints"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("/v1/images/generations"))
+    );
+
+    // 3. POST /v1/images/generations streams SSE and rewrites group alias -> served model ID.
+    let resp = r
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/images/generations")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    r#"{"model":"flux-img","prompt":"aurora borealis","stream":true}"#,
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let sse_text = String::from_utf8(
+        resp.into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(sse_text.contains("image_generation.partial_image"));
+    assert!(sse_text.contains("black-forest-labs/FLUX.2-klein"));
+    assert_eq!(
+        seen_gen_model.lock().unwrap().as_deref(),
+        Some("black-forest-labs/FLUX.2-klein")
+    );
+
+    // 4. Omitting "model" on /v1/images/generations returns 400 when 2 image models are active.
+    let resp = r
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/images/generations")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(r#"{"prompt":"ambiguous"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+
+    // 5. POST /v1/images/edits with multipart/form-data preserves raw non-UTF-8 PNG bytes
+    //    bit-for-bit while rewriting the group alias in the "model" part.
+    let fake_png: Vec<u8> = vec![
+        0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0xFF, 0xFE, 0x00, 0x80,
+    ];
+    let boundary = "----ChaldeaTestBoundary7MA4YWxkTrZu0gW";
+    let mut mp_body = Vec::new();
+    mp_body.extend_from_slice(format!("--{boundary}\r\n").as_bytes());
+    mp_body.extend_from_slice(
+        b"Content-Disposition: form-data; name=\"image\"; filename=\"in.png\"\r\nContent-Type: image/png\r\n\r\n",
+    );
+    mp_body.extend_from_slice(&fake_png);
+    mp_body.extend_from_slice(format!("\r\n--{boundary}\r\n").as_bytes());
+    mp_body.extend_from_slice(b"Content-Disposition: form-data; name=\"model\"\r\n\r\n");
+    mp_body.extend_from_slice(b"flux-img");
+    mp_body.extend_from_slice(format!("\r\n--{boundary}\r\n").as_bytes());
+    mp_body.extend_from_slice(b"Content-Disposition: form-data; name=\"prompt\"\r\n\r\n");
+    mp_body.extend_from_slice(b"make the sky gold");
+    mp_body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+
+    let resp = r
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/images/edits")
+                .header(
+                    header::CONTENT_TYPE,
+                    format!("multipart/form-data; boundary=\"{boundary}\""),
+                )
+                .body(Body::from(mp_body))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let forwarded = seen_multipart.lock().unwrap().clone();
+    assert!(
+        forwarded
+            .windows(fake_png.len())
+            .any(|w| w == fake_png.as_slice()),
+        "binary PNG payload must pass through bit-for-bit untouched"
+    );
+    assert!(
+        forwarded
+            .windows(b"black-forest-labs/FLUX.2-klein".len())
+            .any(|w| w == b"black-forest-labs/FLUX.2-klein"),
+        "multipart group alias must be rewritten to served model ID"
+    );
+
+    // 6. H1: when strictly one image-producing model is active, omitted model auto-routes AND
+    //    injects the resolved served model ID into both JSON and multipart bodies.
+    let mut stopped_omni = make_sample_group("omni-chat", "omni-chat-1", "Qwen-Omni-2.5", 0, 0);
+    stopped_omni.running = false;
+    let single_sample = Sample {
+        cluster: "sparks".into(),
+        at: 1_796_785_001_000,
+        nodes: vec![
+            SampleNode {
+                name: "spark-0".into(),
+                reachable: true,
+                error: None,
+                gpus: vec![],
+                groups: vec![make_sample_group(
+                    "flux-img",
+                    "flux-img-1",
+                    "black-forest-labs/FLUX.2-klein",
+                    0,
+                    0,
+                )],
+            },
+            SampleNode {
+                name: "spark-1".into(),
+                reachable: true,
+                error: None,
+                gpus: vec![],
+                groups: vec![stopped_omni],
+            },
+        ],
+    };
+    app.store.ingest(&single_sample);
+    let resp = r
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/images/generations")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(r#"{"prompt":"single active image model"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(
+        seen_gen_model.lock().unwrap().as_deref(),
+        Some("black-forest-labs/FLUX.2-klein")
+    );
+
+    // Multipart omitted-model auto-route injects a valid model part while preserving image bytes.
+    let mut mp_no_model = Vec::new();
+    mp_no_model.extend_from_slice(format!("--{boundary}\r\n").as_bytes());
+    mp_no_model.extend_from_slice(
+        b"Content-Disposition: form-data; name=\"image\"; filename=\"in.png\"\r\n\r\n",
+    );
+    mp_no_model.extend_from_slice(&fake_png);
+    mp_no_model.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+    let resp = r
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/images/edits")
+                .header(
+                    header::CONTENT_TYPE,
+                    format!("multipart/form-data; boundary={boundary}"),
+                )
+                .body(Body::from(mp_no_model))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let forwarded_injected = seen_multipart.lock().unwrap().clone();
+    let injected_scan = scan_multipart_model_fields(&forwarded_injected, boundary).unwrap();
+    assert_eq!(
+        injected_scan.model.as_deref(),
+        Some("black-forest-labs/FLUX.2-klein")
+    );
+    assert!(
+        forwarded_injected
+            .windows(fake_png.len())
+            .any(|w| w == fake_png.as_slice())
+    );
+
+    // 7. H2 + M4 + L2: adversarial multipart lookalikes, filename="", duplicates, and non-UTF-8.
+    let b = "XYZ";
+    let mut adversarial = Vec::new();
+    adversarial.extend_from_slice(
+        b"--XYZ\r\nContent-Disposition: form-data; name=\"image\"; filename=\"a.png\"\r\n\r\n",
+    );
+    adversarial.extend_from_slice(b"\x89PNG\r\n--XYZ is part of the pixels\r\n--XYZ--\x00\r\n--XYZ\tpixels\r\n--XYZ\r\n\x89not-a-header\x00");
+    adversarial.extend_from_slice(b"\r\n--XYZ\r\nContent-Disposition: form-data; name=\"model\"; filename=\"\"\r\n\r\nflux-img");
+    adversarial.extend_from_slice(b"\r\n--XYZ\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\nflux-img\r\n--XYZ--\r\n");
+    let scan = scan_multipart_model_fields(&adversarial, b).unwrap();
+    assert_eq!(scan.model.as_deref(), Some("flux-img"));
+    assert_eq!(
+        scan.model_ranges.len(),
+        2,
+        "both identical model fields must be tracked for rewrite"
+    );
+
+    let resp = r
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/images/edits")
+                .header(header::CONTENT_TYPE, "multipart/form-data; boundary=XYZ")
+                .body(Body::from(adversarial))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let forwarded_adv = seen_multipart.lock().unwrap().clone();
+    let rescan = scan_multipart_model_fields(&forwarded_adv, b).unwrap();
+    assert_eq!(
+        rescan.model.as_deref(),
+        Some("black-forest-labs/FLUX.2-klein")
+    );
+    assert_eq!(rescan.model_ranges.len(), 2);
+
+    // Conflicting duplicate model parts -> 400 invalid_multipart.
+    let conflict = b"--XYZ\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\nflux-img\r\n--XYZ\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\nother-model\r\n--XYZ--\r\n";
+    assert!(scan_multipart_model_fields(conflict, b).is_err());
+
+    // Non-UTF-8 model field -> 400 invalid_multipart.
+    let bad_utf8 =
+        b"--XYZ\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\n\xFF\xFE\r\n--XYZ--\r\n";
+    let resp = r
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/images/edits")
+                .header(header::CONTENT_TYPE, "multipart/form-data; boundary=XYZ")
+                .body(Body::from(bad_utf8.as_slice()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    let bad_mp: Value =
+        serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(bad_mp["error"]["code"], "invalid_multipart");
+
+    // 8. M3: canonical metadata selection prefers richer replica regardless of replica order.
+    let bare = RouteTarget {
+        model: "FLUX.2-klein".into(),
+        group: "a-replica".into(),
+        url: "http://127.0.0.1:7777".into(),
+        max_model_len: None,
+        model_meta: None,
+        load: 0,
+        source: "flare",
+    };
+    let rich = RouteTarget {
+        model: "FLUX.2-klein".into(),
+        group: "z-replica".into(),
+        url: "http://127.0.0.1:7778".into(),
+        max_model_len: Some(512),
+        model_meta: Some(ModelMetadata {
+            id: "FLUX.2-klein".into(),
+            modality: Some("text->image".into()),
+            output_modalities: vec!["image".into()],
+            resolutions: vec!["1024x1024".into()],
+            ..ModelMetadata::default()
+        }),
+        load: 0,
+        source: "flare",
+    };
+    let info_ab = build_model_info_object("FLUX.2-klein", &[&bare, &rich], false);
+    let info_ba = build_model_info_object("FLUX.2-klein", &[&rich, &bare], false);
+    assert_eq!(info_ab["model_info"]["mode"], "image_generation");
+    assert_eq!(info_ab, info_ba);
+
+    srv.abort();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn rejects_non_object_json_bodies_on_images_auto_route_without_panicking() {
+    let (app, dir) = make_test_app(
+        "non-object-json",
+        OpenAiRouterConfig {
+            enabled: true,
+            require_auth: false,
+            ..OpenAiRouterConfig::default()
+        },
+    );
+    let sample = Sample {
+        cluster: "sparks".into(),
+        at: 1_796_785_000_000,
+        nodes: vec![SampleNode {
+            name: "spark-0".into(),
+            reachable: true,
+            error: None,
+            gpus: vec![],
+            groups: vec![make_sample_group(
+                "flux-img",
+                "flux-img-1",
+                "FLUX.2-klein",
+                0,
+                0,
+            )],
+        }],
+    };
+    app.store.ingest(&sample);
+    app.store.set_group_detail(
+        "flux-img",
+        "flux-img-1",
+        FlareDetail {
+            url: "http://127.0.0.1:1".into(),
+            model: ModelMetadata {
+                id: "FLUX.2-klein".into(),
+                modality: Some("text->image".into()),
+                output_modalities: vec!["image".into()],
+                ..ModelMetadata::default()
+            },
+            ..FlareDetail::default()
+        },
+    );
+
+    let r = router(app.clone());
+    for payload in ["[1,2,3]", "\"hi\"", "42", "null"] {
+        let before = app.openai.errors_total.load(Ordering::Relaxed);
+        let resp = r
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/v1/images/generations")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(payload))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "payload={payload}");
+        let body: Value =
+            serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        assert_eq!(body["error"]["code"], "invalid_json", "payload={payload}");
+        assert_eq!(app.openai.errors_total.load(Ordering::Relaxed), before + 1);
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn multipart_scanner_enforces_part_cap_and_rfc5987_empty_filename() {
+    // RFC 5987 empty filename*=UTF-8'' is treated as absent, while non-empty is skipped as a file.
+    let rfc_empty = b"--B\r\nContent-Disposition: form-data; name=\"model\"; filename*=UTF-8''\r\n\r\nflux-img\r\n--B--\r\n";
+    let scan = scan_multipart_model_fields(rfc_empty, "B").unwrap();
+    assert_eq!(scan.model.as_deref(), Some("flux-img"));
+
+    let rfc_file = b"--B\r\nContent-Disposition: form-data; name=\"model\"; filename*=UTF-8''img.png\r\n\r\nflux-img\r\n--B--\r\n";
+    let scan_file = scan_multipart_model_fields(rfc_file, "B").unwrap();
+    assert!(scan_file.model.is_none());
+
+    // Exceeding MAX_MULTIPART_PARTS fails fast with an explicit error instead of scanning unboundedly.
+    let mut many_parts = Vec::new();
+    for i in 0..=MAX_MULTIPART_PARTS {
+        many_parts.extend_from_slice(
+            format!("--B\r\nContent-Disposition: form-data; name=\"f{i}\"\r\n\r\nv\r\n").as_bytes(),
+        );
+    }
+    many_parts.extend_from_slice(b"--B--\r\n");
+    assert!(scan_multipart_model_fields(&many_parts, "B").is_err());
+}
+
+#[tokio::test]
+async fn hotswap_advertises_dormant_models_and_keeps_aliases_stable_when_live() {
+    let mut model_map = BTreeMap::new();
+    // Deliberately include surrounding whitespace to verify canonical normalization (RC-4).
+    model_map.insert(" z-image-turbo ".into(), " z-image-grp ".into());
+    model_map.insert("unlisted-alias".into(), "not-allowed-grp".into());
+
+    let (app, dir) = make_test_app(
+        "hotswap-models",
+        OpenAiRouterConfig {
+            enabled: true,
+            require_auth: false,
+            hotswap: OpenAiHotswapConfig {
+                enabled: true,
+                allowed_groups: vec!["z-image-grp".into(), "llm-grp".into()],
+                model_map,
+                ..OpenAiHotswapConfig::default()
+            },
+            ..OpenAiRouterConfig::default()
+        },
+    );
+
+    // Seed `z-image-grp` once so `known_group_models` remembers its diffusion metadata even
+    // after it stops and becomes dormant.
+    let running_z = Sample {
+        cluster: "sparks".into(),
+        at: 1_796_785_000_000,
+        nodes: vec![SampleNode {
+            name: "spark-0".into(),
+            reachable: true,
+            error: None,
+            gpus: vec![],
+            groups: vec![make_sample_group(
+                "z-image-grp",
+                "z-1",
+                "Z-Image-Turbo",
+                0,
+                0,
+            )],
+        }],
+    };
+    app.store.ingest(&running_z);
+    app.store.set_group_detail(
+        "z-image-grp",
+        "z-1",
+        FlareDetail {
+            url: "http://127.0.0.1:7778".into(),
+            model: ModelMetadata {
+                id: "Z-Image-Turbo".into(),
+                modality: Some("text->image".into()),
+                input_modalities: vec!["text".into()],
+                output_modalities: vec!["image".into()],
+                resolutions: vec!["1024x1024".into()],
+                default_resolution: Some("1024x1024".into()),
+                ..ModelMetadata::default()
+            },
+            ..FlareDetail::default()
+        },
+    );
+
+    // Now only `llm-grp` is running (`z-image-grp` is dormant).
+    let running_llm = Sample {
+        cluster: "sparks".into(),
+        at: 1_796_785_010_000,
+        nodes: vec![SampleNode {
+            name: "spark-0".into(),
+            reachable: true,
+            error: None,
+            gpus: vec![],
+            groups: vec![make_sample_group("llm-grp", "llm-1", "DeepSeek-V4.1", 0, 0)],
+        }],
+    };
+    app.store.ingest(&running_llm);
+    app.store.set_group_detail(
+        "llm-grp",
+        "llm-1",
+        FlareDetail {
+            url: "http://127.0.0.1:7777".into(),
+            model: ModelMetadata {
+                id: "DeepSeek-V4.1".into(),
+                max_model_len: Some(131_072),
+                ..ModelMetadata::default()
+            },
+            ..FlareDetail::default()
+        },
+    );
+
+    let r = router(app.clone());
+    let resp = r
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/v1/models")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body: Value =
+        serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    let data = body["data"].as_array().unwrap();
+    let ids: Vec<&str> = data.iter().filter_map(|m| m["id"].as_str()).collect();
+    assert!(ids.contains(&"DeepSeek-V4.1"), "{ids:?}");
+    assert!(ids.contains(&"z-image-turbo"), "{ids:?}");
+    assert!(ids.contains(&"Z-Image-Turbo"), "{ids:?}");
+    assert!(
+        !ids.contains(&"unlisted-alias"),
+        "non-allowlisted alias must stay hidden"
+    );
+
+    let dormant = data.iter().find(|m| m["id"] == "z-image-turbo").unwrap();
+    assert_eq!(dormant["chaldea"]["status"], "dormant");
+    assert_eq!(dormant["chaldea"]["hotswap"], true);
+    assert_eq!(dormant["architecture"]["modality"], "text->image");
+
+    // GET /v1/models/z-image-turbo resolves dormant models too.
+    let one = r
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/v1/models/z-image-turbo")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(one.status(), StatusCode::OK);
+    let one_body: Value =
+        serde_json::from_slice(&one.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(one_body["chaldea"]["status"], "dormant");
+
+    // GET /v1/model/info exposes dormant image capability metadata.
+    let info = r
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/v1/model/info")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(info.status(), StatusCode::OK);
+    let info_body: Value =
+        serde_json::from_slice(&info.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    let info_z = info_body["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["model_name"] == "z-image-turbo")
+        .unwrap();
+    assert_eq!(info_z["model_info"]["mode"], "image_generation");
+    assert_eq!(info_z["model_info"]["chaldea_status"], "dormant");
+
+    // Now bring `z-image-grp` live again and confirm `z-image-turbo` alias stays active.
+    app.store.ingest(&running_z);
+    app.store.set_group_detail(
+        "z-image-grp",
+        "z-1",
+        FlareDetail {
+            url: "http://127.0.0.1:7778".into(),
+            model: ModelMetadata {
+                id: "Z-Image-Turbo".into(),
+                modality: Some("text->image".into()),
+                output_modalities: vec!["image".into()],
+                ..ModelMetadata::default()
+            },
+            ..FlareDetail::default()
+        },
+    );
+    let resp2 = r
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/v1/models")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let body2: Value =
+        serde_json::from_slice(&resp2.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    let active_alias = body2["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["id"] == "z-image-turbo")
+        .unwrap();
+    assert_eq!(active_alias["chaldea"]["status"], "active");
+
+    // GET /v1/models/{alias} preserves the requested alias id when live (RC-7).
+    let live_one = r
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/v1/models/z-image-turbo")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(live_one.status(), StatusCode::OK);
+    let live_one_body: Value =
+        serde_json::from_slice(&live_one.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(live_one_body["id"], "z-image-turbo");
+    assert_eq!(live_one_body["chaldea"]["status"], "active");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn hotswap_coalesces_concurrent_callers_and_enforces_guards_and_idle_return() {
+    use std::os::unix::fs::PermissionsExt;
+
+    // Spawn a real mock upstream HTTP server representing the target diffusion Flare group.
+    let upstream = Router::new().route(
+        "/v1/images/generations",
+        post(|body: Bytes| async move {
+            let parsed: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+            let payload = json!({
+                "created": 1,
+                "model": parsed["model"],
+                "data": [{ "b64_json": "AA==" }],
+            })
+            .to_string();
+            (
+                StatusCode::OK,
+                [(header::CONTENT_TYPE, "application/json")],
+                payload,
+            )
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let upstream_task = tokio::spawn(async move {
+        let _ = axum::serve(listener, upstream).await;
+    });
+
+    let dir =
+        std::env::temp_dir().join(format!("chaldea-openai-hotswap-e2e-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    // Fake `flare` CLI returning saved groups (`z-image-grp`, `llm-grp`) and succeeding on
+    // `orbit run` / `orbit stop`.
+    let flare_script = dir.join("fake-flare.sh");
+    let run_count_file = dir.join("run-count");
+    let ls_json = serde_json::json!({
+        "cluster": "sparks",
+        "saved": [
+            {
+                "name": "llm-grp",
+                "core": "spark-0:/cores/llm/model.safetensors",
+                "state": "stopped",
+                "model": "DeepSeek-V4.1",
+                "url": "http://spark-0:7777",
+                "nodes": ["spark-0"],
+                "gpus": []
+            },
+            {
+                "name": "z-image-grp",
+                "core": "spark-0:/cores/z-image/model.safetensors",
+                "state": "stopped",
+                "model": "Z-Image-Turbo",
+                "url": format!("http://{addr}"),
+                "nodes": ["spark-0"],
+                "gpus": []
+            }
+        ],
+        "nodes": [
+            {
+                "name": "spark-0",
+                "reachable": true,
+                "groups": []
+            }
+        ]
+    })
+    .to_string();
+    std::fs::write(
+        &flare_script,
+        format!(
+            r#"#!/usr/bin/env bash
+set -euo pipefail
+if [[ "${{1:-}}" == "orbit" && "${{2:-}}" == "ls" ]]; then
+  cat <<'JSON'
+{ls_json}
+JSON
+  exit 0
+fi
+if [[ "${{1:-}}" == "orbit" && "${{2:-}}" == "stop" ]]; then
+  exit 0
+fi
+if [[ "${{1:-}}" == "orbit" && "${{2:-}}" == "run" ]]; then
+  echo x >> "{}"
+  sleep 0.15
+  echo "group z-run-1 started; once loaded, rank zero on spark-0 serves http://{addr}" >&2
+  exit 0
+fi
+exit 0
+"#,
+            run_count_file.display()
+        ),
+    )
+    .unwrap();
+    let mut perms = std::fs::metadata(&flare_script).unwrap().permissions();
+    perms.set_mode(0o755);
+    std::fs::set_permissions(&flare_script, perms).unwrap();
+
+    let mut model_map = BTreeMap::new();
+    model_map.insert("z-image-turbo".into(), "z-image-grp".into());
+    let mut config = Config {
+        flare: flare_script,
+        orbit_backend: crate::config::OrbitBackend::Cli,
+        openai: OpenAiRouterConfig {
+            enabled: true,
+            require_auth: false,
+            hotswap: OpenAiHotswapConfig {
+                enabled: true,
+                allowed_groups: vec!["z-image-grp".into(), "llm-grp".into()],
+                model_map,
+                min_dwell_seconds: 60,
+                drain_timeout_seconds: 5,
+                swap_timeout_seconds: 15,
+                max_waiters: 4,
+                idle_return_group: Some("llm-grp".into()),
+                idle_return_seconds: 600,
+            },
+            ..OpenAiRouterConfig::default()
+        },
+        ..Config::default()
+    };
+    config.ups.enabled = false;
+    let flare = Flare::cli(config.flare.clone(), None, Vec::new());
+    let keys = Keys::open(&dir).unwrap();
+    let state_dir = dir.join("state");
+    std::fs::create_dir_all(&state_dir).unwrap();
+    let app = Arc::new(App::new(
+        config,
+        flare,
+        Arc::new(Store::new()),
+        keys,
+        None,
+        state_dir,
+    ));
+
+    // Feed the metrics stream so `z-run-1` transitions to serving — do NOT call
+    // `set_group_detail` here so the upstream URL must be genuinely discovered from
+    // `control::start_group`'s `started_url` parsing of `orbit run` output (RC-2/RC-9).
+    let app_ingest = app.clone();
+    let ingest_task = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        app_ingest.store.ingest(&Sample {
+            cluster: "sparks".into(),
+            at: 1_796_785_060_000,
+            nodes: vec![SampleNode {
+                name: "spark-0".into(),
+                reachable: true,
+                error: None,
+                gpus: vec![],
+                groups: vec![make_sample_group(
+                    "z-image-grp",
+                    "z-run-1",
+                    "Z-Image-Turbo",
+                    0,
+                    0,
+                )],
+            }],
+        });
+    });
+
+    let r = router(app.clone());
+    let mk_req = || {
+        Request::builder()
+            .method(Method::POST)
+            .uri("/v1/images/generations")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                r#"{"model":"z-image-turbo","prompt":"chaldea sunrise"}"#,
+            ))
+            .unwrap()
+    };
+
+    // Fire two concurrent requests for the same dormant model: single-flight coalescing.
+    let (resp1, resp2) = tokio::join!(r.clone().oneshot(mk_req()), r.clone().oneshot(mk_req()));
+    let resp1 = resp1.unwrap();
+    let resp2 = resp2.unwrap();
+    assert_eq!(resp1.status(), StatusCode::OK);
+    assert_eq!(resp2.status(), StatusCode::OK);
+    let b1: Value =
+        serde_json::from_slice(&resp1.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    let b2: Value =
+        serde_json::from_slice(&resp2.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(b1["model"], "Z-Image-Turbo");
+    assert_eq!(b2["model"], "Z-Image-Turbo");
+
+    let run_lines = std::fs::read_to_string(&run_count_file).unwrap();
+    assert_eq!(run_lines.lines().count(), 1, "only one switch must run");
+    let hc = app.openai.hotswap_counters();
+    assert_eq!(hc.succeeded, 1);
+    assert_eq!(hc.coalesced, 1);
+
+    // Verify `/api/gateway` `openai.hotswap` JSON snapshot reflects policy, last swap & counters.
+    let snap = app.openai.snapshot(&app);
+    assert_eq!(snap["hotswap"]["enabled"], true);
+    assert_eq!(snap["hotswap"]["last_swap_group"], "z-image-grp");
+    assert!(snap["hotswap"]["last_swap_at"].as_u64().is_some());
+    assert_eq!(snap["hotswap"]["counters"]["succeeded"], 1);
+    assert_eq!(snap["hotswap"]["counters"]["coalesced"], 1);
+
+    // Anti-thrash dwell cooldown: immediately requesting `llm-grp` returns 503 + Retry-After.
+    let cooldown_resp = r
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/chat/completions")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(r#"{"model":"llm-grp","messages":[]}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(cooldown_resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert!(cooldown_resp.headers().get(header::RETRY_AFTER).is_some());
+    let cooldown_body: Value = serde_json::from_slice(
+        &cooldown_resp
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes(),
+    )
+    .unwrap();
+    assert_eq!(cooldown_body["error"]["code"], "hotswap_cooldown");
+
+    // Idle-return watchdog respects min_dwell_seconds while z-image-grp is within dwell.
+    let now_ms = now_millis();
+    assert_eq!(
+        idle_return_tick(&app, now_ms + 900_000).await,
+        IdleReturnTickOutcome::NotIdleYet
+    );
+
+    // Expire dwell cooldown and verify FleetLease blocks both request hotswap & idle return.
+    {
+        let mut last = app.openai.last_swap.lock().unwrap();
+        *last = None;
+    }
+    let lease_guard = app
+        .fleet_lease
+        .try_acquire("maintenance", "OS update")
+        .unwrap();
+    assert_eq!(
+        idle_return_tick(&app, now_ms + 900_000).await,
+        IdleReturnTickOutcome::Blocked
+    );
+    let lease_resp = r
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/chat/completions")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(r#"{"model":"llm-grp","messages":[]}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(lease_resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+    let lease_body: Value =
+        serde_json::from_slice(&lease_resp.into_body().collect().await.unwrap().to_bytes())
+            .unwrap();
+    assert_eq!(lease_body["error"]["code"], "hotswap_busy");
+    drop(lease_guard);
+
+    // Conflicting in-flight swap & max_waiters queue-full guards.
+    {
+        let (_tx, rx) = watch::channel(None);
+        let mut slot = app.openai.in_flight_swap.lock().unwrap();
+        *slot = Some(InFlightSwap {
+            target_group: "z-image-grp".into(),
+            started_at_ms: now_ms,
+            reason: "request",
+            done_rx: rx,
+            waiters: Arc::new(AtomicUsize::new(4)), // == max_waiters
+        });
+    }
+    let conflict_resp = r
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/chat/completions")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(r#"{"model":"llm-grp","messages":[]}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(conflict_resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+    let conflict_body: Value = serde_json::from_slice(
+        &conflict_resp
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes(),
+    )
+    .unwrap();
+    assert_eq!(conflict_body["error"]["code"], "hotswap_conflict");
+
+    // Clear `z-image-grp` from live targets so a request for it hits the full queue guard.
+    app.store.ingest(&Sample {
+        cluster: "sparks".into(),
+        at: 1_796_785_090_000,
+        nodes: vec![SampleNode {
+            name: "spark-0".into(),
+            reachable: true,
+            error: None,
+            gpus: vec![],
+            groups: vec![],
+        }],
+    });
+    let full_resp = r.clone().oneshot(mk_req()).await.unwrap();
+    assert_eq!(full_resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+    let full_body: Value =
+        serde_json::from_slice(&full_resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(full_body["error"]["code"], "hotswap_queue_full");
+    *app.openai.in_flight_swap.lock().unwrap() = None;
+
+    // Idle return triggers once idle >= idle_return_seconds and no guards block.
+    assert_eq!(
+        idle_return_tick(&app, now_ms + 900_000).await,
+        IdleReturnTickOutcome::Triggered
+    );
+    assert_eq!(app.openai.hotswap_counters().idle_returns, 1);
+
+    // Immediately ticking again at same timestamp sees SwapInFlight or NotIdleYet (backoff).
+    let next_tick = idle_return_tick(&app, now_ms + 900_001).await;
+    assert!(matches!(
+        next_tick,
+        IdleReturnTickOutcome::SwapInFlight | IdleReturnTickOutcome::NotIdleYet
+    ));
+
+    ingest_task.abort();
+    upstream_task.abort();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn hotswap_refuses_during_ups_outage_and_active_quiet_hours() {
+    let dir = std::env::temp_dir().join(format!(
+        "chaldea-openai-hotswap-guards-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let now_min = crate::quiet_hours::local_clock_now().minutes_since_midnight();
+    let start_min = (now_min + 1440 - 60) % 1440;
+    let end_min = (now_min + 60) % 1440;
+    let start_time = format!("{:02}:{:02}", start_min / 60, start_min % 60);
+    let end_time = format!("{:02}:{:02}", end_min / 60, end_min % 60);
+
+    let config = Config {
+        openai: OpenAiRouterConfig {
+            enabled: true,
+            require_auth: false,
+            hotswap: OpenAiHotswapConfig {
+                enabled: true,
+                allowed_groups: vec!["z-image-grp".into()],
+                ..OpenAiHotswapConfig::default()
+            },
+            ..OpenAiRouterConfig::default()
+        },
+        ups: crate::ups::UpsConfig {
+            enabled: true,
+            ..crate::ups::UpsConfig::default()
+        },
+        quiet_hours: crate::quiet_hours::QuietHoursConfig {
+            enabled: true,
+            start_time,
+            end_time,
+            ..crate::quiet_hours::QuietHoursConfig::default()
+        },
+        ..Config::default()
+    };
+
+    let flare = Flare::cli(config.flare.clone(), None, Vec::new());
+    let keys = Keys::open(&dir).unwrap();
+    let state_dir = dir.join("state");
+    std::fs::create_dir_all(&state_dir).unwrap();
+    let app = Arc::new(App::new(
+        config,
+        flare,
+        Arc::new(Store::new()),
+        keys,
+        None,
+        state_dir,
+    ));
+
+    let r = router(app.clone());
+    let mk_req = || {
+        Request::builder()
+            .method(Method::POST)
+            .uri("/v1/chat/completions")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(r#"{"model":"z-image-grp","messages":[]}"#))
+            .unwrap()
+    };
+
+    // 1. Active Quiet Hours blocks hotswap with 503 + Retry-After.
+    let qh_resp = r.clone().oneshot(mk_req()).await.unwrap();
+    assert_eq!(qh_resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert!(qh_resp.headers().get(header::RETRY_AFTER).is_some());
+    let qh_body: Value =
+        serde_json::from_slice(&qh_resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(qh_body["error"]["code"], "hotswap_quiet_hours");
+
+    // 2. Snoozing Quiet Hours clears the Quiet Hours guard; UPS on-battery takes precedence.
+    let _ = app.quiet_hours.set_snooze(true);
+    let mut vars = BTreeMap::new();
+    vars.insert("ups.status".into(), "OB DISCHRG".into());
+    vars.insert("battery.charge".into(), "85".into());
+    app.ups
+        .set_reading_for_test(crate::ups::UpsReading::from_vars(&vars));
+    let ups_resp = r.clone().oneshot(mk_req()).await.unwrap();
+    assert_eq!(ups_resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+    let ups_body: Value =
+        serde_json::from_slice(&ups_resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(ups_body["error"]["code"], "hotswap_ups_outage");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn hotswap_enforces_fail_closed_watchdog_disabled_shape_ready_grace_dwell_and_toml_config() {
+    use std::os::unix::fs::PermissionsExt;
+
+    // 1. TOML config deserialization for `[openai.hotswap]`.
+    let parsed: Config = toml::from_str(
+        r#"
+[openai]
+enabled = true
+require_auth = false
+
+[openai.hotswap]
+enabled = true
+allowed_groups = ["llm-grp", "z-image-grp"]
+min_dwell_seconds = 90
+drain_timeout_seconds = 20
+swap_timeout_seconds = 300
+max_waiters = 8
+idle_return_group = "llm-grp"
+idle_return_seconds = 420
+
+[openai.hotswap.model_map]
+z-image = "z-image-grp"
+"#,
+    )
+    .unwrap();
+    assert!(parsed.openai.hotswap.enabled);
+    assert_eq!(parsed.openai.hotswap.min_dwell_seconds, 90);
+    assert_eq!(
+        parsed.openai.hotswap.effective_swap_timeout(),
+        Duration::from_secs(300)
+    );
+    assert_eq!(
+        parsed.openai.hotswap.effective_idle_return_group(),
+        Some("llm-grp")
+    );
+
+    // 2. When `[openai.hotswap].enabled = false`, `/v1/models` and `/v1/model/info` omit
+    //    hotswap status fields so disabled deployments keep their exact prior shape.
+    let (disabled_app, disabled_dir) = make_test_app(
+        "hotswap-disabled-shape",
+        OpenAiRouterConfig {
+            enabled: true,
+            require_auth: false,
+            hotswap: OpenAiHotswapConfig::default(),
+            ..OpenAiRouterConfig::default()
+        },
+    );
+    disabled_app.store.ingest(&Sample {
+        cluster: "sparks".into(),
+        at: 1_796_785_100_000,
+        nodes: vec![SampleNode {
+            name: "spark-0".into(),
+            reachable: true,
+            error: None,
+            gpus: vec![],
+            groups: vec![make_sample_group("llm-grp", "llm-1", "DeepSeek-V4.1", 0, 0)],
+        }],
+    });
+    disabled_app
+        .store
+        .set_group_url_hint("llm-grp".into(), "http://127.0.0.1:7777".into());
+    let dr = router(disabled_app.clone());
+    let m_resp = dr
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/v1/models")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let m_body: Value =
+        serde_json::from_slice(&m_resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert!(m_body["data"][0]["chaldea"].get("status").is_none());
+    let i_resp = dr
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/v1/model/info")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let i_body: Value =
+        serde_json::from_slice(&i_resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert!(
+        i_body["data"][0]["model_info"]
+            .get("chaldea_status")
+            .is_none()
+    );
+    let _ = std::fs::remove_dir_all(&disabled_dir);
+
+    // 3. Fail-closed watchdog allowlist (RC-1): empty `allowed_groups` OR `idle_return_group`
+    //    outside `allowed_groups` must return `IdleReturnTickOutcome::Disabled`.
+    let (empty_allow_app, empty_allow_dir) = make_test_app(
+        "hotswap-watchdog-failclosed",
+        OpenAiRouterConfig {
+            enabled: true,
+            require_auth: false,
+            hotswap: OpenAiHotswapConfig {
+                enabled: true,
+                allowed_groups: vec![],
+                idle_return_group: Some("llm-grp".into()),
+                idle_return_seconds: 10,
+                ..OpenAiHotswapConfig::default()
+            },
+            ..OpenAiRouterConfig::default()
+        },
+    );
+    assert_eq!(
+        idle_return_tick(&empty_allow_app, now_millis() + 60_000).await,
+        IdleReturnTickOutcome::Disabled
+    );
+    // `/api/gateway` snapshot must agree with the fail-closed watchdog (RC-3R).
+    let empty_snap = empty_allow_app.openai.snapshot(&empty_allow_app);
+    assert!(empty_snap["hotswap"]["idle_return_group"].is_null());
+    let _ = std::fs::remove_dir_all(&empty_allow_dir);
+
+    let (unlisted_idle_app, unlisted_idle_dir) = make_test_app(
+        "hotswap-watchdog-unlisted",
+        OpenAiRouterConfig {
+            enabled: true,
+            require_auth: false,
+            hotswap: OpenAiHotswapConfig {
+                enabled: true,
+                allowed_groups: vec!["z-image-grp".into()],
+                idle_return_group: Some("llm-grp".into()),
+                idle_return_seconds: 10,
+                ..OpenAiHotswapConfig::default()
+            },
+            ..OpenAiRouterConfig::default()
+        },
+    );
+    assert_eq!(
+        idle_return_tick(&unlisted_idle_app, now_millis() + 60_000).await,
+        IdleReturnTickOutcome::Disabled
+    );
+    let unlisted_snap = unlisted_idle_app.openai.snapshot(&unlisted_idle_app);
+    assert!(unlisted_snap["hotswap"]["idle_return_group"].is_null());
+    let _ = std::fs::remove_dir_all(&unlisted_idle_dir);
+
+    // 4. Readiness grace expiry when `orbit run` omits a URL still records `last_swap` so
+    //    `min_dwell_seconds` protects the freshly loaded group (RC-2 & RC-9).
+    let dir = std::env::temp_dir().join(format!(
+        "chaldea-openai-hotswap-grace-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let flare_script = dir.join("fake-flare-nourl.sh");
+    let ls_json = serde_json::json!({
+        "cluster": "sparks",
+        "saved": [{
+            "name": "z-image-grp",
+            "core": "spark-0:/cores/z-image/model.safetensors",
+            "state": "stopped",
+            "model": "Z-Image-Turbo",
+            "url": null,
+            "nodes": ["spark-0"],
+            "gpus": []
+        }],
+        "nodes": [{ "name": "spark-0", "reachable": true, "groups": [] }]
+    })
+    .to_string();
+    std::fs::write(
+        &flare_script,
+        format!(
+            r#"#!/usr/bin/env bash
+set -euo pipefail
+if [[ "${{1:-}}" == "orbit" && "${{2:-}}" == "ls" ]]; then
+  cat <<'JSON'
+{ls_json}
+JSON
+  exit 0
+fi
+if [[ "${{1:-}}" == "orbit" && "${{2:-}}" == "run" ]]; then
+  echo "group z-nourl-1 started; once loaded, rank zero is ready" >&2
+  exit 0
+fi
+exit 0
+"#
+        ),
+    )
+    .unwrap();
+    let mut perms = std::fs::metadata(&flare_script).unwrap().permissions();
+    perms.set_mode(0o755);
+    std::fs::set_permissions(&flare_script, perms).unwrap();
+
+    let mut cfg = Config {
+        flare: flare_script,
+        orbit_backend: crate::config::OrbitBackend::Cli,
+        openai: OpenAiRouterConfig {
+            enabled: true,
+            require_auth: false,
+            hotswap: OpenAiHotswapConfig {
+                enabled: true,
+                allowed_groups: vec!["z-image-grp".into()],
+                min_dwell_seconds: 120,
+                ..OpenAiHotswapConfig::default()
+            },
+            ..OpenAiRouterConfig::default()
+        },
+        ..Config::default()
+    };
+    cfg.ups.enabled = false;
+    let flare = Flare::cli(cfg.flare.clone(), None, Vec::new());
+    let keys = Keys::open(&dir).unwrap();
+    let state_dir = dir.join("state");
+    std::fs::create_dir_all(&state_dir).unwrap();
+    let app = Arc::new(App::new(
+        cfg,
+        flare,
+        Arc::new(Store::new()),
+        keys,
+        None,
+        state_dir,
+    ));
+    let app_ing = app.clone();
+    let ing = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        app_ing.store.ingest(&Sample {
+            cluster: "sparks".into(),
+            at: 1_796_785_200_000,
+            nodes: vec![SampleNode {
+                name: "spark-0".into(),
+                reachable: true,
+                error: None,
+                gpus: vec![],
+                groups: vec![make_sample_group(
+                    "z-image-grp",
+                    "z-nourl-1",
+                    "Z-Image-Turbo",
+                    0,
+                    0,
+                )],
+            }],
+        });
+    });
+    let (done_tx, mut done_rx) = watch::channel(None);
+    let guard = InFlightSwapGuard {
+        slot: app.openai.in_flight_swap.clone(),
+        done_tx,
+        finished: false,
+    };
+    run_hotswap_task_with_grace(
+        app.clone(),
+        "z-image-grp".into(),
+        Some("Z-Image-Turbo".into()),
+        "request",
+        "openai-hotswap",
+        Duration::from_millis(150),
+        guard,
+    )
+    .await;
+    let outcome = done_rx.borrow_and_update().clone();
+    assert!(matches!(outcome, Some(SwapOutcome::Failed(_))));
+    {
+        let last = app.openai.last_swap.lock().unwrap();
+        assert_eq!(
+            last.as_ref().map(|r| r.group.as_str()),
+            Some("z-image-grp"),
+            "last_swap must still be recorded when switch succeeded even if URL grace elapsed"
+        );
+    }
+    ing.abort();
+
+    // 5. Launch-scoped URL hints never leak across launches, and a new launch with a
+    //    different model clears stale `last_model_meta` (RC-1R, N-20).
+    app.store.set_launch_url_hint(
+        "z-image-grp".into(),
+        "z-stale-0".into(),
+        "http://127.0.0.1:7777".into(),
+    );
+    assert_eq!(
+        app.store.url_hint_for_launch("z-image-grp", "z-nourl-1"),
+        None
+    );
+    assert!(
+        app.store
+            .active_model_endpoints()
+            .iter()
+            .find(|e| e.group == "z-image-grp")
+            .and_then(|e| e.url.as_deref())
+            .is_none(),
+        "stale hint from a different launch must not populate active_model_endpoints"
+    );
+    app.store.set_group_detail(
+        "z-image-grp",
+        "z-nourl-1",
+        FlareDetail {
+            url: "http://127.0.0.1:8000".into(),
+            model: ModelMetadata {
+                id: "Z-Image-Turbo".into(),
+                modality: Some("text->image".into()),
+                ..ModelMetadata::default()
+            },
+            ..FlareDetail::default()
+        },
+    );
+    // Reload same group with a brand-new model ID -> stale `last_model_meta` must clear.
+    app.store.ingest(&Sample {
+        cluster: "sparks".into(),
+        at: 1_796_785_210_000,
+        nodes: vec![SampleNode {
+            name: "spark-0".into(),
+            reachable: true,
+            error: None,
+            gpus: vec![],
+            groups: vec![make_sample_group(
+                "z-image-grp",
+                "z-new-2",
+                "Flux-2-Dev",
+                0,
+                0,
+            )],
+        }],
+    });
+    let allowed = app.config.openai.hotswap.normalized_allowed_groups();
+    let known = app.store.known_group_models_for(&allowed);
+    assert_eq!(
+        known.get("z-image-grp").map(|(m, _)| m.as_str()),
+        Some("Flux-2-Dev")
+    );
+    assert!(
+        known
+            .get("z-image-grp")
+            .and_then(|(_, m)| m.as_ref())
+            .is_none()
+    );
+
+    // 6. `Refusal::AlreadyRunning` waits on readiness and yields Busy (not Failed) when no
+    //    URL arrives within grace, and Ready when a URL does appear (RC-2R).
+    let ls_running = serde_json::json!({
+        "cluster": "sparks",
+        "saved": [{
+            "name": "z-image-grp",
+            "core": "spark-0:/cores/z-image/model.safetensors",
+            "state": "running",
+            "model": "Flux-2-Dev",
+            "url": null,
+            "nodes": ["spark-0"],
+            "gpus": []
+        }],
+        "nodes": [{
+            "name": "spark-0",
+            "reachable": true,
+            "groups": [{
+                "id": "z-new-2",
+                "name": "z-image-grp",
+                "rank": 0,
+                "core": "/cores/z-image/model.safetensors",
+                "gpus": ["GPU-0"],
+                "running": true,
+                "exit": null,
+                "uptime_seconds": 5,
+                "model": "Flux-2-Dev"
+            }]
+        }]
+    })
+    .to_string();
+    let running_flare = dir.join("fake-flare-running.sh");
+    std::fs::write(
+        &running_flare,
+        format!("#!/usr/bin/env bash\nset -euo pipefail\ncat <<'JSON'\n{ls_running}\nJSON\n"),
+    )
+    .unwrap();
+    let mut rperms = std::fs::metadata(&running_flare).unwrap().permissions();
+    rperms.set_mode(0o755);
+    std::fs::set_permissions(&running_flare, rperms).unwrap();
+
+    let mut cfg_running = app.config.clone();
+    cfg_running.flare = running_flare;
+    let flare_running = Flare::cli(cfg_running.flare.clone(), None, Vec::new());
+    let keys_r = Keys::open(&dir).unwrap();
+    let app_running = Arc::new(App::new(
+        cfg_running,
+        flare_running,
+        app.store.clone(),
+        keys_r,
+        None,
+        dir.join("state-running"),
+    ));
+    let (tx_busy, mut rx_busy) = watch::channel(None);
+    let guard_busy = InFlightSwapGuard {
+        slot: app_running.openai.in_flight_swap.clone(),
+        done_tx: tx_busy,
+        finished: false,
+    };
+    run_hotswap_task_with_grace(
+        app_running.clone(),
+        "z-image-grp".into(),
+        Some("Flux-2-Dev".into()),
+        "request",
+        "openai-hotswap",
+        Duration::from_millis(120),
+        guard_busy,
+    )
+    .await;
+    assert!(
+        matches!(
+            rx_busy.borrow_and_update().clone(),
+            Some(SwapOutcome::Busy { .. })
+        ),
+        "AlreadyRunning without a scraped URL must return Busy, not Failed"
+    );
+    assert_eq!(app_running.openai.hotswap_counters().failed, 0);
+    assert_eq!(app_running.openai.hotswap_counters().rejected, 1);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

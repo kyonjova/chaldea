@@ -1,0 +1,502 @@
+//! Lightweight unified OpenAI-compatible pass-through router (`[openai]` in `uplink.toml`).
+//!
+//! Runs on its own dedicated listener (default `0.0.0.0:7979`) exposing *only* `/v1/*`, `/models`,
+//! and `/health` with zero `/api/*` cluster-control routes. Routes inference requests dynamically
+//! by `"model"` across all actively serving HyperFlare rank-0 endpoints (with least-loaded
+//! replica selection for replicated `TP2 + TP2` launches) and streams SSE / chunked responses
+//! straight through with zero response buffering and zero extra crate dependencies. Also owns the
+//! opt-in single-flight on-demand model hotswap coordinator and `idle_return_group` watchdog
+//! (`[openai.hotswap]`).
+
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use axum::Router;
+use axum::body::{Body, Bytes};
+use axum::extract::rejection::{BytesRejection, PathRejection};
+use axum::extract::{DefaultBodyLimit, Path as AxumPath, Request, State};
+use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, header};
+use axum::middleware::{self, Next};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use futures_util::stream;
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpStream;
+use tokio::sync::watch;
+
+use crate::api::App;
+use crate::config::{OpenAiHotswapConfig, OpenAiRouterConfig};
+use crate::control::{self, OperationEvent, OperationState, Refusal, StopDrain};
+use crate::prom::{ModelMetadata, format_host_header, parse_http_url};
+
+mod hotswap;
+mod models;
+mod multipart;
+mod proxy;
+#[cfg(test)]
+mod tests;
+
+pub use self::hotswap::run_idle_return_watchdog;
+pub use self::models::configured_key_count;
+
+use self::hotswap::{
+    DormantHotswapEntry, HotswapPolicy, collect_dormant_hotswap_entries, ensure_hotswapped_group,
+};
+#[cfg(test)]
+use self::hotswap::{IdleReturnTickOutcome, idle_return_tick, run_hotswap_task_with_grace};
+#[cfg(test)]
+use self::models::build_model_info_object;
+use self::models::{
+    authorize_openai, health, list_model_info, list_models, openai_error, retrieve_model,
+};
+#[cfg(test)]
+use self::multipart::MAX_MULTIPART_PARTS;
+use self::multipart::{
+    extract_multipart_boundary, is_multipart_form_data, scan_multipart_model_fields,
+};
+use self::proxy::proxy_v1_post;
+#[cfg(test)]
+use self::proxy::{parse_upstream_http_url, rank_targets};
+
+const MAX_UPSTREAM_HEADER_BYTES: usize = 64 * 1024;
+const MAX_CHUNK_LINE_BYTES: usize = 4096;
+const STREAM_CHUNK_BYTES: usize = 16 * 1024;
+const ORBIT_ADDR_CACHE_TTL: Duration = Duration::from_secs(60);
+/// Readiness wait after `control::switch` succeeds for URL propagation into `app.store` (exceeds
+/// `prom::supervise`'s 10s `flare ls` refresh cadence plus one scrape when `orbit run` omits a URL).
+const HOTSWAP_READY_GRACE: Duration = Duration::from_secs(15);
+const IDLE_WATCHDOG_TICK: Duration = Duration::from_secs(15);
+const MODEL_STATUS_ACTIVE: &str = "active";
+const MODEL_STATUS_DORMANT: &str = "dormant";
+
+use crate::util::now_millis;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum SwapOutcome {
+    Ready,
+    Busy { message: String, retry_after: u64 },
+    TimedOut(String),
+    Failed(String),
+}
+
+struct InFlightSwap {
+    target_group: String,
+    started_at_ms: u64,
+    reason: &'static str,
+    done_rx: watch::Receiver<Option<SwapOutcome>>,
+    waiters: Arc<AtomicUsize>,
+}
+
+struct LastSwapRecord {
+    group: String,
+    /// Monotonic clock for `min_dwell_seconds` cooldown arithmetic (immune to wall-clock jumps).
+    completed_at: Instant,
+    /// Wall-clock Unix ms exposed in `GET /api/gateway` telemetry.
+    completed_at_ms: u64,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct HotswapCounters {
+    pub succeeded: u64,
+    pub failed: u64,
+    pub rejected: u64,
+    pub coalesced: u64,
+    pub timed_out: u64,
+    pub late_succeeded: u64,
+    pub idle_returns: u64,
+}
+
+struct OrbitAddrCache {
+    loaded_at: Option<Instant>,
+    addrs: HashMap<String, String>,
+}
+
+/// Shared runtime counters, hotswap coordinator, and cached address map for the `[openai]` router.
+pub struct OpenAiRouterState {
+    requests_total: AtomicU64,
+    errors_total: Arc<AtomicU64>,
+    active_streams: Arc<AtomicU64>,
+    rr_counter: AtomicUsize,
+    orbit_cache: Mutex<OrbitAddrCache>,
+    /// Per-group in-flight request counters so bursts between 1–2s metrics ticks spread evenly
+    /// across replicated `TP2 + TP2` or `4× TP1` launches.
+    inflight_by_group: Mutex<HashMap<String, Arc<AtomicU64>>>,
+    /// Single-flight on-demand hotswap slot (never locked across `.await`).
+    in_flight_swap: Arc<Mutex<Option<InFlightSwap>>>,
+    /// Most recent completed hotswap (for `min_dwell_seconds` anti-thrash cooldown & `/api/gateway`).
+    last_swap: Arc<Mutex<Option<LastSwapRecord>>>,
+    /// Epoch ms of last observed router or Flare inference activity (for `idle_return_group`).
+    last_activity_ms: Arc<AtomicU64>,
+    hotswaps_succeeded: AtomicU64,
+    hotswaps_failed: AtomicU64,
+    hotswaps_rejected: AtomicU64,
+    hotswaps_coalesced: AtomicU64,
+    hotswaps_timed_out: AtomicU64,
+    hotswaps_late_succeeded: AtomicU64,
+    idle_returns_total: AtomicU64,
+}
+
+impl Default for OpenAiRouterState {
+    fn default() -> Self {
+        Self {
+            requests_total: AtomicU64::new(0),
+            errors_total: Arc::new(AtomicU64::new(0)),
+            active_streams: Arc::new(AtomicU64::new(0)),
+            rr_counter: AtomicUsize::new(0),
+            orbit_cache: Mutex::new(OrbitAddrCache {
+                loaded_at: None,
+                addrs: HashMap::new(),
+            }),
+            inflight_by_group: Mutex::new(HashMap::new()),
+            in_flight_swap: Arc::new(Mutex::new(None)),
+            last_swap: Arc::new(Mutex::new(None)),
+            last_activity_ms: Arc::new(AtomicU64::new(now_millis())),
+            hotswaps_succeeded: AtomicU64::new(0),
+            hotswaps_failed: AtomicU64::new(0),
+            hotswaps_rejected: AtomicU64::new(0),
+            hotswaps_coalesced: AtomicU64::new(0),
+            hotswaps_timed_out: AtomicU64::new(0),
+            hotswaps_late_succeeded: AtomicU64::new(0),
+            idle_returns_total: AtomicU64::new(0),
+        }
+    }
+}
+
+impl OpenAiRouterState {
+    /// Snapshot `(active_streams, requests_total, errors_total)` for self-metrics.
+    pub fn counters(&self) -> (u64, u64, u64) {
+        (
+            self.active_streams.load(Ordering::Relaxed),
+            self.requests_total.load(Ordering::Relaxed),
+            self.errors_total.load(Ordering::Relaxed),
+        )
+    }
+
+    /// Snapshot on-demand hotswap counters for `/metrics` and `/api/gateway`.
+    pub fn hotswap_counters(&self) -> HotswapCounters {
+        HotswapCounters {
+            succeeded: self.hotswaps_succeeded.load(Ordering::Relaxed),
+            failed: self.hotswaps_failed.load(Ordering::Relaxed),
+            rejected: self.hotswaps_rejected.load(Ordering::Relaxed),
+            coalesced: self.hotswaps_coalesced.load(Ordering::Relaxed),
+            timed_out: self.hotswaps_timed_out.load(Ordering::Relaxed),
+            late_succeeded: self.hotswaps_late_succeeded.load(Ordering::Relaxed),
+            idle_returns: self.idle_returns_total.load(Ordering::Relaxed),
+        }
+    }
+
+    /// Snapshot `(in_flight_requests, swap_in_flight)` across pre-header per-group counters,
+    /// active streaming responses, and any in-flight hotswap. Uses `per_group.max(streams)` rather
+    /// than a sum because a streaming request holds its `InflightGuard` across the entire body and
+    /// is therefore counted in both counters, whereas pre-header/non-streaming requests appear in
+    /// only one. Used by `fleet_down` to refuse unloading while proxied requests or hotswaps run.
+    pub fn in_flight_activity(&self) -> (u64, bool) {
+        let streams = self.active_streams.load(Ordering::Relaxed);
+        let per_group: u64 = self
+            .inflight_by_group
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .values()
+            .map(|c| c.load(Ordering::Relaxed))
+            .sum();
+        let swap_active = self
+            .in_flight_swap
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_some();
+        (per_group.max(streams), swap_active)
+    }
+
+    fn touch_activity(&self) {
+        self.last_activity_ms.store(now_millis(), Ordering::Relaxed);
+    }
+}
+
+struct ActiveStreamGuard {
+    active_streams: Arc<AtomicU64>,
+    last_activity_ms: Arc<AtomicU64>,
+    group_inflight: InflightGuard,
+}
+impl Drop for ActiveStreamGuard {
+    fn drop(&mut self) {
+        self.active_streams.fetch_sub(1, Ordering::Relaxed);
+        self.last_activity_ms.store(now_millis(), Ordering::Relaxed);
+        let _ = &self.group_inflight;
+    }
+}
+
+struct WaiterGuard(Arc<AtomicUsize>);
+impl Drop for WaiterGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+struct InFlightSwapGuard {
+    slot: Arc<Mutex<Option<InFlightSwap>>>,
+    done_tx: watch::Sender<Option<SwapOutcome>>,
+    finished: bool,
+}
+impl InFlightSwapGuard {
+    fn complete(mut self, outcome: SwapOutcome) {
+        self.finished = true;
+        *self.slot.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        let _ = self.done_tx.send(Some(outcome));
+    }
+}
+impl Drop for InFlightSwapGuard {
+    fn drop(&mut self) {
+        if !self.finished {
+            *self.slot.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            let _ = self.done_tx.send(Some(SwapOutcome::Failed(
+                "on-demand hotswap task aborted unexpectedly".to_owned(),
+            )));
+        }
+    }
+}
+
+pub(crate) struct InflightGuard(Arc<AtomicU64>);
+impl Drop for InflightGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+#[derive(Clone, Debug)]
+struct RouteTarget {
+    model: String,
+    group: String,
+    url: String,
+    max_model_len: Option<u64>,
+    model_meta: Option<ModelMetadata>,
+    load: u64,
+    source: &'static str,
+}
+
+fn collect_targets(app: &App) -> Vec<RouteTarget> {
+    let mut targets = Vec::new();
+    for ep in app.store.active_model_endpoints() {
+        let Some(url) = ep.url else { continue };
+        let metrics_load = ep.active_requests.saturating_add(ep.pending_requests);
+        let local_inflight = app.openai.inflight_count(&ep.group);
+        targets.push(RouteTarget {
+            model: ep.model,
+            group: ep.group,
+            url,
+            max_model_len: ep.max_model_len,
+            model_meta: ep.model_meta,
+            load: metrics_load.max(local_inflight),
+            source: "flare",
+        });
+    }
+    if app.config.openai.include_http_services {
+        for svc in app.services.all_statuses() {
+            if svc.kind != "http" || svc.state != "ready" {
+                continue;
+            }
+            let local_inflight = app.openai.inflight_count(&svc.id);
+            let metrics_load = svc.running.saturating_add(svc.pending);
+            for model in svc.models {
+                if model.trim().is_empty() {
+                    continue;
+                }
+                targets.push(RouteTarget {
+                    model,
+                    group: svc.id.clone(),
+                    url: svc.url.clone(),
+                    max_model_len: None,
+                    model_meta: None,
+                    load: metrics_load.max(local_inflight),
+                    source: "service",
+                });
+            }
+        }
+    }
+    targets.sort_by(|a, b| a.model.cmp(&b.model).then_with(|| a.group.cmp(&b.group)));
+    targets
+}
+
+impl OpenAiRouterState {
+    fn inflight_count(&self, group: &str) -> u64 {
+        self.inflight_by_group
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(group)
+            .map_or(0, |c| c.load(Ordering::Relaxed))
+    }
+
+    pub(crate) fn acquire_inflight(&self, group: &str) -> InflightGuard {
+        let counter = {
+            let mut map = self
+                .inflight_by_group
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            map.entry(group.to_owned())
+                .or_insert_with(|| Arc::new(AtomicU64::new(0)))
+                .clone()
+        };
+        counter.fetch_add(1, Ordering::Relaxed);
+        InflightGuard(counter)
+    }
+    /// Return a cached `orbit.toml` node->IP map, refreshing off the async runtime thread when stale.
+    pub(crate) async fn orbit_addrs_snapshot(&self, app: &App) -> HashMap<String, String> {
+        {
+            let cache = self.orbit_cache.lock().unwrap_or_else(|e| e.into_inner());
+            if cache
+                .loaded_at
+                .is_some_and(|t| t.elapsed() < ORBIT_ADDR_CACHE_TTL)
+            {
+                return cache.addrs.clone();
+            }
+        }
+        let orbit_cfg = app
+            .config
+            .effective_orbit_config()
+            .map(std::path::Path::to_path_buf);
+        let fresh = tokio::task::spawn_blocking(move || {
+            crate::ssh::load_orbit_addresses(orbit_cfg.as_deref())
+        })
+        .await
+        .unwrap_or_default();
+        let mut cache = self.orbit_cache.lock().unwrap_or_else(|e| e.into_inner());
+        cache.addrs = fresh.clone();
+        cache.loaded_at = Some(Instant::now());
+        fresh
+    }
+
+    async fn resolve_orbit_host(&self, app: &App, raw_host: &str) -> String {
+        if raw_host == "127.0.0.1" || raw_host == "localhost" || raw_host == "::1" {
+            return raw_host.to_owned();
+        }
+        let addrs = self.orbit_addrs_snapshot(app).await;
+        addrs
+            .get(raw_host)
+            .cloned()
+            .unwrap_or_else(|| raw_host.to_owned())
+    }
+
+    /// Summary block included in `GET /api/gateway`.
+    pub fn snapshot(&self, app: &App) -> Value {
+        let cfg = &app.config.openai;
+        let targets = collect_targets(app);
+        let mut by_model: BTreeMap<String, Vec<&RouteTarget>> = BTreeMap::new();
+        for t in &targets {
+            by_model.entry(t.model.clone()).or_default().push(t);
+        }
+        let routes: Vec<Value> = by_model
+            .into_iter()
+            .map(|(model, list)| {
+                let groups: Vec<&str> = list.iter().map(|t| t.group.as_str()).collect();
+                let urls: Vec<&str> = list.iter().map(|t| t.url.as_str()).collect();
+                let max_model_len = list.iter().find_map(|t| t.max_model_len);
+                let modality = list
+                    .iter()
+                    .find_map(|t| t.model_meta.as_ref().and_then(|m| m.modality.as_deref()));
+                json!({
+                    "model": model,
+                    "replicas": list.len(),
+                    "groups": groups,
+                    "endpoints": urls,
+                    "max_model_len": max_model_len,
+                    "modality": modality,
+                })
+            })
+            .collect();
+        let hs = &cfg.hotswap;
+        let active_swap = self
+            .in_flight_swap
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .map(|s| {
+                json!({
+                    "target_group": s.target_group,
+                    "started_at": s.started_at_ms,
+                    "reason": s.reason,
+                    "waiters": s.waiters.load(Ordering::Acquire),
+                })
+            });
+        let (last_swap_group, last_swap_at) = self
+            .last_swap
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .map_or((None, None), |r| {
+                (Some(r.group.clone()), Some(r.completed_at_ms))
+            });
+        let hc = self.hotswap_counters();
+        let mut hotswap_json = hs.policy_snapshot();
+        hotswap_json.insert("active_swap".into(), json!(active_swap));
+        hotswap_json.insert("last_swap_group".into(), json!(last_swap_group));
+        hotswap_json.insert("last_swap_at".into(), json!(last_swap_at));
+        hotswap_json.insert(
+            "counters".into(),
+            json!({
+                "succeeded": hc.succeeded,
+                "failed": hc.failed,
+                "rejected": hc.rejected,
+                "coalesced": hc.coalesced,
+                "timed_out": hc.timed_out,
+                "late_succeeded": hc.late_succeeded,
+                "idle_returns": hc.idle_returns,
+            }),
+        );
+        json!({
+            "enabled": cfg.enabled,
+            "listen": cfg.listen,
+            "public_url": cfg.public_url,
+            "require_auth": cfg.require_auth,
+            "configured_keys": configured_key_count(cfg),
+            "include_http_services": cfg.include_http_services,
+            "active_streams": self.active_streams.load(Ordering::Relaxed),
+            "requests_total": self.requests_total.load(Ordering::Relaxed),
+            "errors_total": self.errors_total.load(Ordering::Relaxed),
+            "routes": routes,
+            "hotswap": Value::Object(hotswap_json),
+        })
+    }
+}
+
+/// Build the dedicated OpenAI-only Axum router (zero `/api/*` control routes).
+pub fn router(app: Arc<App>) -> Router {
+    let max_body = app.config.openai.max_body_bytes.max(64 * 1024);
+    let protected = Router::new()
+        .route("/v1/models", get(list_models))
+        .route("/v1/models/", get(list_models))
+        .route("/v1/models/{*id}", get(retrieve_model))
+        .route("/v1/model/info", get(list_model_info))
+        .route("/models", get(list_models))
+        .route("/models/", get(list_models))
+        .route("/models/{*id}", get(retrieve_model))
+        .route("/model/info", get(list_model_info))
+        .route("/v1/chat/completions", post(proxy_v1_post))
+        .route("/v1/completions", post(proxy_v1_post))
+        .route("/v1/embeddings", post(proxy_v1_post))
+        .route("/v1/responses", post(proxy_v1_post))
+        .route("/v1/messages", post(proxy_v1_post))
+        .route("/v1/images/generations", post(proxy_v1_post))
+        .route("/v1/images/edits", post(proxy_v1_post))
+        .route("/v1/{*path}", post(proxy_v1_post))
+        .route_layer(middleware::from_fn_with_state(
+            app.clone(),
+            authorize_openai,
+        ));
+
+    Router::new()
+        .route("/health", get(health))
+        .merge(protected)
+        .fallback(|| async {
+            openai_error(
+                StatusCode::NOT_FOUND,
+                "invalid_request_error",
+                "not_found",
+                "No such route on Chaldea OpenAI router (use /v1/models or /v1/chat/completions)",
+            )
+        })
+        .layer(DefaultBodyLimit::max(max_body))
+        .with_state(app)
+}
