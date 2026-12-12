@@ -838,6 +838,16 @@ fn classify_boundary_after(body: &[u8], after_delim: usize) -> Option<BoundaryKi
     Some(BoundaryKind::Part { headers_start: pos })
 }
 
+fn is_nonempty_rfc5987_value(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if let Some((_, rest)) = trimmed.split_once('\'')
+        && let Some((_, encoded)) = rest.split_once('\'')
+    {
+        return !encoded.trim().is_empty();
+    }
+    !trimmed.is_empty()
+}
+
 fn parse_disposition_field_name(headers_bytes: &[u8]) -> Option<String> {
     let headers_text = String::from_utf8_lossy(headers_bytes);
     for line in headers_text.lines() {
@@ -860,8 +870,8 @@ fn parse_disposition_field_name(headers_bytes: &[u8]) -> Option<String> {
             }
             if pk.eq_ignore_ascii_case("name") {
                 field_name = Some(pv.to_owned());
-            } else if (pk.eq_ignore_ascii_case("filename") || pk.eq_ignore_ascii_case("filename*"))
-                && !pv.trim().is_empty()
+            } else if (pk.eq_ignore_ascii_case("filename") && !pv.trim().is_empty())
+                || (pk.eq_ignore_ascii_case("filename*") && is_nonempty_rfc5987_value(pv))
             {
                 has_nonempty_filename = true;
             }
@@ -873,6 +883,8 @@ fn parse_disposition_field_name(headers_bytes: &[u8]) -> Option<String> {
     None
 }
 
+const MAX_MULTIPART_PARTS: usize = 64;
+
 struct MultipartScan {
     model: Option<String>,
     model_ranges: Vec<std::ops::Range<usize>>,
@@ -883,9 +895,13 @@ struct MultipartScan {
 ///
 /// Scans raw bytes without UTF-8 validating binary image parts (`image`, `image[]`, `mask`),
 /// ignores `--<boundary>` lookalikes embedded inside image payloads (H2), treats `filename=""`
-/// as absent (M4), errors explicitly on non-UTF-8 or conflicting duplicate `"model"` fields
-/// (M4/L2), and returns all `"model"` value byte ranges plus the first boundary offset so both
-/// alias rewrites and omitted-model injections preserve every uploaded image byte bit-for-bit.
+/// and `filename*=UTF-8''` as absent (M4/L1), caps part count to bound scan work (M1), errors
+/// explicitly on non-UTF-8 or conflicting duplicate `"model"` fields (M4/L2), and returns all
+/// `"model"` value byte ranges plus the first boundary offset so both alias rewrites and
+/// omitted-model injections preserve every uploaded image byte bit-for-bit.
+/// Per RFC 2046, a client is responsible for choosing a boundary absent from its payload; a
+/// syntactically complete part inside a payload is indistinguishable from a real part, and the
+/// router always rewrites the forwarded `"model"` to the selected serving target.
 fn scan_multipart_model_fields(body: &[u8], boundary: &str) -> Result<MultipartScan, &'static str> {
     let delim = format!("--{boundary}");
     let delim_bytes = delim.as_bytes();
@@ -921,12 +937,17 @@ fn scan_multipart_model_fields(body: &[u8], boundary: &str) -> Result<MultipartS
 
     let mut resolved_model: Option<String> = None;
     let mut model_ranges: Vec<std::ops::Range<usize>> = Vec::new();
+    let mut parts_seen: usize = 0;
 
     loop {
         let headers_start = match current_kind {
             BoundaryKind::Closing => break,
             BoundaryKind::Part { headers_start } => headers_start,
         };
+        parts_seen += 1;
+        if parts_seen > MAX_MULTIPART_PARTS {
+            return Err("Multipart body exceeds maximum allowed part count (64)");
+        }
         let Some((headers_end, body_start)) = locate_part_headers(body, headers_start) else {
             break;
         };
@@ -1027,15 +1048,30 @@ async fn proxy_v1_post(
                     "multipart/form-data Content-Type must include a valid boundary parameter",
                 );
             };
-            let scan = match scan_multipart_model_fields(&body, &boundary) {
-                Ok(s) => s,
-                Err(msg) => {
+            let body_for_scan = body.clone();
+            let boundary_for_scan = boundary.clone();
+            let scan_res = tokio::task::spawn_blocking(move || {
+                scan_multipart_model_fields(&body_for_scan, &boundary_for_scan)
+            })
+            .await;
+            let scan = match scan_res {
+                Ok(Ok(s)) => s,
+                Ok(Err(msg)) => {
                     app.openai.errors_total.fetch_add(1, Ordering::Relaxed);
                     return openai_error(
                         StatusCode::BAD_REQUEST,
                         "invalid_request_error",
                         "invalid_multipart",
                         msg,
+                    );
+                }
+                Err(_) => {
+                    app.openai.errors_total.fetch_add(1, Ordering::Relaxed);
+                    return openai_error(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "server_error",
+                        "multipart_scan_failed",
+                        "Failed to inspect multipart request body",
                     );
                 }
             };
@@ -1049,8 +1085,17 @@ async fn proxy_v1_post(
                 model,
             )
         } else {
-            let parsed: Value = match serde_json::from_slice(&body) {
-                Ok(v) => v,
+            let parsed: Value = match serde_json::from_slice::<Value>(&body) {
+                Ok(v) if v.is_object() => v,
+                Ok(_) => {
+                    app.openai.errors_total.fetch_add(1, Ordering::Relaxed);
+                    return openai_error(
+                        StatusCode::BAD_REQUEST,
+                        "invalid_request_error",
+                        "invalid_json",
+                        "Request body must be a JSON object",
+                    );
+                }
                 Err(err) => {
                     app.openai.errors_total.fetch_add(1, Ordering::Relaxed);
                     return openai_error(
@@ -1207,7 +1252,16 @@ async fn proxy_v1_post(
     let forward_body: Bytes = if needs_model_write {
         match parsed_body {
             ParsedRequestBody::Json(mut parsed) => {
-                parsed["model"] = json!(target.model);
+                let Some(obj) = parsed.as_object_mut() else {
+                    app.openai.errors_total.fetch_add(1, Ordering::Relaxed);
+                    return openai_error(
+                        StatusCode::BAD_REQUEST,
+                        "invalid_request_error",
+                        "invalid_json",
+                        "Request body must be a JSON object",
+                    );
+                };
+                obj.insert("model".into(), json!(target.model));
                 Bytes::from(parsed.to_string())
             }
             ParsedRequestBody::Multipart {
@@ -1215,20 +1269,24 @@ async fn proxy_v1_post(
                 model_ranges,
                 first_boundary_offset,
             } => {
+                let clean_model: String = target
+                    .model
+                    .chars()
+                    .filter(|&c| c != '\r' && c != '\n')
+                    .collect();
                 if !model_ranges.is_empty() {
-                    let mut rebuilt = Vec::with_capacity(body.len() + target.model.len());
+                    let mut rebuilt = Vec::with_capacity(body.len() + clean_model.len());
                     let mut cursor = 0usize;
                     for range in model_ranges {
                         rebuilt.extend_from_slice(&body[cursor..range.start]);
-                        rebuilt.extend_from_slice(target.model.as_bytes());
+                        rebuilt.extend_from_slice(clean_model.as_bytes());
                         cursor = range.end;
                     }
                     rebuilt.extend_from_slice(&body[cursor..]);
                     Bytes::from(rebuilt)
                 } else if let Some(offset) = first_boundary_offset {
                     let injected = format!(
-                        "--{boundary}\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\n{}\r\n",
-                        target.model
+                        "--{boundary}\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\n{clean_model}\r\n"
                     );
                     let mut rebuilt = Vec::with_capacity(body.len() + injected.len());
                     rebuilt.extend_from_slice(&body[..offset]);
@@ -2873,5 +2931,97 @@ mod tests {
 
         srv.abort();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn rejects_non_object_json_bodies_on_images_auto_route_without_panicking() {
+        let (app, dir) = make_test_app(
+            "non-object-json",
+            OpenAiRouterConfig {
+                enabled: true,
+                require_auth: false,
+                ..OpenAiRouterConfig::default()
+            },
+        );
+        let sample = Sample {
+            cluster: "sparks".into(),
+            at: 1_796_785_000_000,
+            nodes: vec![SampleNode {
+                name: "spark-0".into(),
+                reachable: true,
+                error: None,
+                gpus: vec![],
+                groups: vec![make_sample_group(
+                    "flux-img",
+                    "flux-img-1",
+                    "FLUX.2-klein",
+                    0,
+                    0,
+                )],
+            }],
+        };
+        app.store.ingest(&sample);
+        app.store.set_group_detail(
+            "flux-img",
+            "flux-img-1",
+            FlareDetail {
+                url: "http://127.0.0.1:1".into(),
+                model: ModelMetadata {
+                    id: "FLUX.2-klein".into(),
+                    modality: Some("text->image".into()),
+                    output_modalities: vec!["image".into()],
+                    ..ModelMetadata::default()
+                },
+                ..FlareDetail::default()
+            },
+        );
+
+        let r = router(app.clone());
+        for payload in ["[1,2,3]", "\"hi\"", "42", "null"] {
+            let before = app.openai.errors_total.load(Ordering::Relaxed);
+            let resp = r
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method(Method::POST)
+                        .uri("/v1/images/generations")
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(payload))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "payload={payload}");
+            let body: Value =
+                serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes())
+                    .unwrap();
+            assert_eq!(body["error"]["code"], "invalid_json", "payload={payload}");
+            assert_eq!(app.openai.errors_total.load(Ordering::Relaxed), before + 1);
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn multipart_scanner_enforces_part_cap_and_rfc5987_empty_filename() {
+        // RFC 5987 empty filename*=UTF-8'' is treated as absent, while non-empty is skipped as a file.
+        let rfc_empty = b"--B\r\nContent-Disposition: form-data; name=\"model\"; filename*=UTF-8''\r\n\r\nflux-img\r\n--B--\r\n";
+        let scan = scan_multipart_model_fields(rfc_empty, "B").unwrap();
+        assert_eq!(scan.model.as_deref(), Some("flux-img"));
+
+        let rfc_file = b"--B\r\nContent-Disposition: form-data; name=\"model\"; filename*=UTF-8''img.png\r\n\r\nflux-img\r\n--B--\r\n";
+        let scan_file = scan_multipart_model_fields(rfc_file, "B").unwrap();
+        assert!(scan_file.model.is_none());
+
+        // Exceeding MAX_MULTIPART_PARTS fails fast with an explicit error instead of scanning unboundedly.
+        let mut many_parts = Vec::new();
+        for i in 0..=MAX_MULTIPART_PARTS {
+            many_parts.extend_from_slice(
+                format!("--B\r\nContent-Disposition: form-data; name=\"f{i}\"\r\n\r\nv\r\n")
+                    .as_bytes(),
+            );
+        }
+        many_parts.extend_from_slice(b"--B--\r\n");
+        assert!(scan_multipart_model_fields(&many_parts, "B").is_err());
     }
 }

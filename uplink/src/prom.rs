@@ -397,32 +397,20 @@ pub fn parse_models_json(body: &str) -> ModelMetadata {
         let from_arch = parse_string_list(arch.and_then(|a| a.get("input_modalities")));
         if !from_arch.is_empty() {
             from_arch
+        } else if let Some((arrow_in, _)) = arrow_parts.as_ref().filter(|(i, _)| !i.is_empty()) {
+            arrow_in.clone()
         } else {
-            let from_flare = parse_string_list(flare.and_then(|f| f.get("input_modalities")));
-            if !from_flare.is_empty() {
-                from_flare
-            } else {
-                arrow_parts
-                    .as_ref()
-                    .map(|(i, _)| i.clone())
-                    .unwrap_or_default()
-            }
+            parse_string_list(flare.and_then(|f| f.get("input_modalities")))
         }
     };
     let output_modalities = {
         let from_arch = parse_string_list(arch.and_then(|a| a.get("output_modalities")));
         if !from_arch.is_empty() {
             from_arch
+        } else if let Some((_, arrow_out)) = arrow_parts.as_ref().filter(|(_, o)| !o.is_empty()) {
+            arrow_out.clone()
         } else {
-            let from_flare = parse_string_list(flare.and_then(|f| f.get("output_modalities")));
-            if !from_flare.is_empty() {
-                from_flare
-            } else {
-                arrow_parts
-                    .as_ref()
-                    .map(|(_, o)| o.clone())
-                    .unwrap_or_default()
-            }
+            parse_string_list(flare.and_then(|f| f.get("output_modalities")))
         }
     };
     let modality = raw_modality.or_else(|| {
