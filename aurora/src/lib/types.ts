@@ -400,6 +400,36 @@ export interface OpenAiRouteEntry {
 	groups: string[];
 	endpoints: string[];
 	max_model_len?: number | null;
+	modality?: string | null;
+}
+
+export interface OpenAiHotswapActiveSwap {
+	target_group: string;
+	started_at: number;
+	reason: string;
+	waiters: number;
+}
+
+export interface OpenAiHotswapStatus {
+	enabled: boolean;
+	allowed_groups: string[];
+	model_map: Record<string, string>;
+	min_dwell_seconds: number;
+	drain_timeout_seconds: number;
+	swap_timeout_seconds: number;
+	max_waiters: number;
+	idle_return_group?: string | null;
+	idle_return_seconds: number;
+	active_swap?: OpenAiHotswapActiveSwap | null;
+	last_swap_group?: string | null;
+	last_swap_at?: number | null;
+	counters: {
+		succeeded: number;
+		failed: number;
+		rejected: number;
+		coalesced: number;
+		idle_returns: number;
+	};
 }
 
 export interface OpenAiRouterStatus {
@@ -413,6 +443,7 @@ export interface OpenAiRouterStatus {
 	requests_total: number;
 	errors_total: number;
 	routes: OpenAiRouteEntry[];
+	hotswap?: OpenAiHotswapStatus | null;
 }
 
 export interface GatewayStatusResponse {

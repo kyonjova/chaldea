@@ -624,6 +624,35 @@ impl UpsManager {
             .map(|_| ResetAtomicOnDrop(self.shutdown_in_flight.clone()))
     }
 
+    /// True when UPS monitoring is enabled and an outage, emergency unload, or emergency shutdown
+    /// is currently active. Used by on-demand hotswap to avoid waking GPUs on battery power.
+    pub fn is_outage_blocking(&self) -> bool {
+        if !self.config.enabled {
+            return false;
+        }
+        if self.shutdown_in_flight.load(Ordering::Acquire) {
+            return true;
+        }
+        let s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        s.on_battery_since.is_some()
+            || s.unload_in_flight
+            || s.shutdown_triggered
+            || s.last_reading
+                .as_ref()
+                .is_some_and(|r| r.on_battery || r.low_battery)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_reading_for_test(&self, reading: UpsReading) {
+        let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if reading.on_battery && s.on_battery_since.is_none() {
+            s.on_battery_since = Some(Instant::now());
+        } else if !reading.on_battery {
+            s.on_battery_since = None;
+        }
+        s.last_reading = Some(reading);
+    }
+
     pub fn snapshot(&self) -> Value {
         let s = self.state.lock().unwrap_or_else(|e| e.into_inner()).clone();
         let now = Instant::now();

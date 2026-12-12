@@ -6,7 +6,7 @@
 //! the elapsed time. Acceptance is accepted drafts per draft-offering request round and depth
 //! is draft positions per progressing request round, both over the same window.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -92,6 +92,9 @@ struct GroupHistory {
     peaks: Peaks,
     /// Enriched telemetry scraped directly from rank zero's `/v1/models` and `/metrics`.
     detail: Option<FlareDetail>,
+    /// Last observed `ModelMetadata` for this group, retained after the group stops so dormant
+    /// hotswap discovery can continue advertising accurate modality/context metadata.
+    last_model_meta: Option<crate::prom::ModelMetadata>,
 }
 
 #[derive(Clone, Debug, Serialize, PartialEq)]
@@ -317,6 +320,7 @@ impl GroupHistory {
             points: VecDeque::new(),
             peaks: Peaks::default(),
             detail: None,
+            last_model_meta: None,
         }
     }
 
@@ -1101,6 +1105,52 @@ impl Store {
         out
     }
 
+    /// Last-seen `(model_id, Option<ModelMetadata>)` for every group this store has observed,
+    /// including stopped/dormant groups. Used by OpenAI on-demand hotswap to resolve and advertise
+    /// dormant allowlisted groups with their true served model ID and modality metadata.
+    pub fn known_group_models(
+        &self,
+    ) -> HashMap<String, (String, Option<crate::prom::ModelMetadata>)> {
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let mut out = HashMap::new();
+        for (name, group) in &inner.groups {
+            let meta = group
+                .detail
+                .as_ref()
+                .map(|d| &d.model)
+                .or(group.last_model_meta.as_ref());
+            let model = meta
+                .map(|m| m.id.trim())
+                .filter(|s| !s.is_empty())
+                .or_else(|| {
+                    group
+                        .model
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                });
+            if let Some(m) = model {
+                out.insert(name.clone(), (m.to_owned(), meta.cloned()));
+            }
+        }
+        out
+    }
+
+    /// Total active + queued requests across all currently running/serving groups.
+    pub fn total_active_requests(&self) -> u64 {
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner
+            .groups
+            .values()
+            .filter(|g| g.running && g.serving)
+            .map(|g| {
+                g.points
+                    .back()
+                    .map_or(0, |p| p.active.saturating_add(p.pending))
+            })
+            .sum()
+    }
+
     /// Whether the metrics stream has delivered at least one sample since startup.
     pub fn has_samples(&self) -> bool {
         self.inner.lock().unwrap_or_else(|e| e.into_inner()).samples > 0
@@ -1114,6 +1164,7 @@ impl Store {
             .get_mut(name)
             .filter(|group| group.running && group.launch == launch)
         {
+            group.last_model_meta = Some(detail.model.clone());
             group.detail = Some(detail);
         }
     }

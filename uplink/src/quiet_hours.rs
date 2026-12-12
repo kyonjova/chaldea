@@ -552,6 +552,25 @@ impl QuietHoursManager {
         }
     }
 
+    /// True when Quiet Hours is enabled, currently inside an active window, and not snoozed.
+    /// Used by on-demand hotswap so idle/off-hours unloads are not silently overridden.
+    pub fn is_blocking_launches(&self) -> bool {
+        let now = local_clock_now();
+        let s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if !s.config.enabled {
+            return false;
+        }
+        let eval = evaluate_window(&s.config, &now);
+        if !eval.in_window {
+            return false;
+        }
+        let snoozed = eval
+            .active_window_id
+            .as_deref()
+            .is_some_and(|w| s.snoozed_window_id.as_deref() == Some(w));
+        !snoozed
+    }
+
     pub fn snapshot(&self) -> Value {
         let now = local_clock_now();
         self.snapshot_at(&now)

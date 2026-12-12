@@ -1300,6 +1300,23 @@ async fn serve(directory: PathBuf, state_dir: PathBuf, uplink: Uplink) -> Result
             move || gateway::run_watcher(app_g.clone()),
         ));
     }
+    if app.config.openai.enabled
+        && app.config.openai.hotswap.enabled
+        && app
+            .config
+            .openai
+            .hotswap
+            .idle_return_group
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty())
+    {
+        let app_h = app.clone();
+        supervised_tasks.push(spawn_supervised(
+            "openai_hotswap_idle",
+            self_metrics.clone(),
+            move || openai::run_idle_return_watchdog(app_h.clone()),
+        ));
+    }
     let (shutdown_tx, mut shutdown_rx) = tokio::sync::watch::channel(false);
     let shutdown_tx = Arc::new(shutdown_tx);
     let signal_tx = shutdown_tx.clone();

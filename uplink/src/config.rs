@@ -822,6 +822,56 @@ pub const DEFAULT_OPENAI_MAX_BODY_BYTES: usize = 32 * 1024 * 1024;
 /// Runs on its own dedicated listener (default `0.0.0.0:7979`) exposing *only* `/v1/*` and
 /// `/health` with zero `/api/*` cluster-control routes, authenticated by dedicated inference
 /// bearer keys separate from Uplink's admin keys.
+/// On-demand model hotswapping settings for the unified OpenAI router (`[openai.hotswap]`).
+///
+/// Disabled by default (`enabled = false`). When enabled, incoming `/v1/*` requests naming a
+/// dormant model mapped to an allowlisted saved Orbit group transparently drain conflicting
+/// serving groups via `control::switch`, wait for the target group to become ready (coalescing
+/// concurrent callers), and proxy the request straight through.
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct OpenAiHotswapConfig {
+    /// Enable on-demand model hotswapping on the OpenAI router [default: `false`].
+    pub enabled: bool,
+    /// Explicit allowlist of saved Orbit group names eligible for on-demand hotswap.
+    /// Empty refuses all swaps (fail-closed).
+    pub allowed_groups: Vec<String>,
+    /// Optional alias map (`"requested-model-id" = "saved-orbit-group-name"`).
+    /// Every target group must also appear in `allowed_groups`.
+    pub model_map: std::collections::BTreeMap<String, String>,
+    /// Minimum seconds a freshly swapped-in group stays loaded before another hotswap can evict
+    /// it (anti-thrash cooldown) [default: `60`].
+    pub min_dwell_seconds: u64,
+    /// Seconds to wait for active requests on conflicting groups to drain before returning `503`
+    /// [default: `30`].
+    pub drain_timeout_seconds: u64,
+    /// Maximum seconds a waiting HTTP client holds open while a target group starts [default: `180`].
+    pub swap_timeout_seconds: u64,
+    /// Maximum concurrent waiting callers queued behind an in-flight hotswap [default: `16`].
+    pub max_waiters: usize,
+    /// Optional saved Orbit group to restore automatically after `idle_return_seconds` of zero
+    /// router and Flare request activity.
+    pub idle_return_group: Option<String>,
+    /// Idle seconds before restoring `idle_return_group` [default: `600`].
+    pub idle_return_seconds: u64,
+}
+
+impl Default for OpenAiHotswapConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            allowed_groups: Vec::new(),
+            model_map: std::collections::BTreeMap::new(),
+            min_dwell_seconds: 60,
+            drain_timeout_seconds: 30,
+            swap_timeout_seconds: 180,
+            max_waiters: 16,
+            idle_return_group: None,
+            idle_return_seconds: 600,
+        }
+    }
+}
+
 #[derive(Clone, Deserialize, PartialEq, Eq)]
 #[serde(default)]
 pub struct OpenAiRouterConfig {
@@ -844,6 +894,8 @@ pub struct OpenAiRouterConfig {
     pub max_body_bytes: usize,
     /// Seconds allowed to establish TCP connection to a rank-0 Flare server [default: `10`].
     pub connect_timeout_seconds: u64,
+    /// Opt-in on-demand model hotswap policy (`[openai.hotswap]`).
+    pub hotswap: OpenAiHotswapConfig,
 }
 
 impl std::fmt::Debug for OpenAiRouterConfig {
@@ -858,6 +910,7 @@ impl std::fmt::Debug for OpenAiRouterConfig {
             .field("include_http_services", &self.include_http_services)
             .field("max_body_bytes", &self.max_body_bytes)
             .field("connect_timeout_seconds", &self.connect_timeout_seconds)
+            .field("hotswap", &self.hotswap)
             .finish()
     }
 }
@@ -874,6 +927,7 @@ impl Default for OpenAiRouterConfig {
             include_http_services: false,
             max_body_bytes: DEFAULT_OPENAI_MAX_BODY_BYTES,
             connect_timeout_seconds: 10,
+            hotswap: OpenAiHotswapConfig::default(),
         }
     }
 }

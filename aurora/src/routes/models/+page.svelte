@@ -320,6 +320,19 @@
 								{maxReplicas}× load-balanced
 							</span>
 						{/if}
+						{#if oa.hotswap?.enabled}
+							<span
+								class="rounded-full px-2 py-0.5 font-mono text-[11px] font-semibold"
+								style="background: color-mix(in srgb, {oa.hotswap.active_swap ? 'var(--c-amber)' : 'var(--c-violet)'} 16%, transparent); color: {oa.hotswap.active_swap ? 'var(--c-amber)' : 'var(--c-violet)'}"
+								title={oa.hotswap.idle_return_group
+									? `Allowed: ${oa.hotswap.allowed_groups.join(', ')} · idle return → ${oa.hotswap.idle_return_group} (${oa.hotswap.idle_return_seconds}s)`
+									: `Allowed: ${oa.hotswap.allowed_groups.join(', ')}`}
+							>
+								{oa.hotswap.active_swap
+									? `swapping → ${oa.hotswap.active_swap.target_group}`
+									: `hotswap · ${oa.hotswap.allowed_groups.length} group${oa.hotswap.allowed_groups.length === 1 ? '' : 's'}`}
+							</span>
+						{/if}
 						<span class="font-mono text-[11px]" style="color: var(--c-muted)">
 							{oa.active_streams} stream · {oa.requests_total} req
 						</span>

@@ -6,10 +6,10 @@
 //! replica selection for replicated `TP2 + TP2` launches) and streams SSE / chunked responses
 //! straight through with zero response buffering and zero extra crate dependencies.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use axum::Router;
 use axum::body::{Body, Bytes};
@@ -24,22 +24,62 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
+use tokio::sync::watch;
 
 use crate::api::App;
-use crate::config::OpenAiRouterConfig;
+use crate::config::{OpenAiHotswapConfig, OpenAiRouterConfig};
+use crate::control::{self, OperationEvent, OperationState, Refusal, StopDrain};
 use crate::prom::{ModelMetadata, format_host_header, parse_http_url};
 
 const MAX_UPSTREAM_HEADER_BYTES: usize = 64 * 1024;
 const MAX_CHUNK_LINE_BYTES: usize = 4096;
 const STREAM_CHUNK_BYTES: usize = 16 * 1024;
 const ORBIT_ADDR_CACHE_TTL: Duration = Duration::from_secs(60);
+const HOTSWAP_READY_GRACE: Duration = Duration::from_secs(5);
+const IDLE_WATCHDOG_TICK: Duration = Duration::from_secs(15);
+
+fn now_millis() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as u64)
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum SwapOutcome {
+    Ready,
+    Busy { message: String, retry_after: u64 },
+    Failed(String),
+}
+
+struct InFlightSwap {
+    target_group: String,
+    started_at_ms: u64,
+    reason: &'static str,
+    done_rx: watch::Receiver<Option<SwapOutcome>>,
+    waiters: Arc<AtomicUsize>,
+}
+
+struct LastSwapRecord {
+    group: String,
+    completed_at: Instant,
+    completed_at_ms: u64,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct HotswapCounters {
+    pub succeeded: u64,
+    pub failed: u64,
+    pub rejected: u64,
+    pub coalesced: u64,
+    pub idle_returns: u64,
+}
 
 struct OrbitAddrCache {
     loaded_at: Option<Instant>,
     addrs: HashMap<String, String>,
 }
 
-/// Shared runtime counters and cached address map for the `[openai]` pass-through router.
+/// Shared runtime counters, hotswap coordinator, and cached address map for the `[openai]` router.
 pub struct OpenAiRouterState {
     requests_total: AtomicU64,
     errors_total: Arc<AtomicU64>,
@@ -49,6 +89,17 @@ pub struct OpenAiRouterState {
     /// Per-group in-flight request counters so bursts between 1–2s metrics ticks spread evenly
     /// across replicated `TP2 + TP2` or `4× TP1` launches.
     inflight_by_group: Mutex<HashMap<String, Arc<AtomicU64>>>,
+    /// Single-flight on-demand hotswap slot (never locked across `.await`).
+    in_flight_swap: Arc<Mutex<Option<InFlightSwap>>>,
+    /// Most recent completed hotswap (for `min_dwell_seconds` anti-thrash cooldown & `/api/gateway`).
+    last_swap: Arc<Mutex<Option<LastSwapRecord>>>,
+    /// Epoch ms of last observed router or Flare inference activity (for `idle_return_group`).
+    last_activity_ms: Arc<AtomicU64>,
+    hotswaps_succeeded: Arc<AtomicU64>,
+    hotswaps_failed: Arc<AtomicU64>,
+    hotswaps_rejected: Arc<AtomicU64>,
+    hotswaps_coalesced: Arc<AtomicU64>,
+    idle_returns_total: Arc<AtomicU64>,
 }
 
 impl Default for OpenAiRouterState {
@@ -63,6 +114,14 @@ impl Default for OpenAiRouterState {
                 addrs: HashMap::new(),
             }),
             inflight_by_group: Mutex::new(HashMap::new()),
+            in_flight_swap: Arc::new(Mutex::new(None)),
+            last_swap: Arc::new(Mutex::new(None)),
+            last_activity_ms: Arc::new(AtomicU64::new(now_millis())),
+            hotswaps_succeeded: Arc::new(AtomicU64::new(0)),
+            hotswaps_failed: Arc::new(AtomicU64::new(0)),
+            hotswaps_rejected: Arc::new(AtomicU64::new(0)),
+            hotswaps_coalesced: Arc::new(AtomicU64::new(0)),
+            idle_returns_total: Arc::new(AtomicU64::new(0)),
         }
     }
 }
@@ -76,16 +135,63 @@ impl OpenAiRouterState {
             self.errors_total.load(Ordering::Relaxed),
         )
     }
+
+    /// Snapshot on-demand hotswap counters for `/metrics` and `/api/gateway`.
+    pub fn hotswap_counters(&self) -> HotswapCounters {
+        HotswapCounters {
+            succeeded: self.hotswaps_succeeded.load(Ordering::Relaxed),
+            failed: self.hotswaps_failed.load(Ordering::Relaxed),
+            rejected: self.hotswaps_rejected.load(Ordering::Relaxed),
+            coalesced: self.hotswaps_coalesced.load(Ordering::Relaxed),
+            idle_returns: self.idle_returns_total.load(Ordering::Relaxed),
+        }
+    }
+
+    fn touch_activity(&self) {
+        self.last_activity_ms.store(now_millis(), Ordering::Relaxed);
+    }
 }
 
 struct ActiveStreamGuard {
     active_streams: Arc<AtomicU64>,
+    last_activity_ms: Arc<AtomicU64>,
     group_inflight: InflightGuard,
 }
 impl Drop for ActiveStreamGuard {
     fn drop(&mut self) {
         self.active_streams.fetch_sub(1, Ordering::Relaxed);
+        self.last_activity_ms.store(now_millis(), Ordering::Relaxed);
         let _ = &self.group_inflight;
+    }
+}
+
+struct WaiterGuard(Arc<AtomicUsize>);
+impl Drop for WaiterGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+struct InFlightSwapGuard {
+    slot: Arc<Mutex<Option<InFlightSwap>>>,
+    done_tx: watch::Sender<Option<SwapOutcome>>,
+    finished: bool,
+}
+impl InFlightSwapGuard {
+    fn complete(mut self, outcome: SwapOutcome) {
+        self.finished = true;
+        *self.slot.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        let _ = self.done_tx.send(Some(outcome));
+    }
+}
+impl Drop for InFlightSwapGuard {
+    fn drop(&mut self) {
+        if !self.finished {
+            *self.slot.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            let _ = self.done_tx.send(Some(SwapOutcome::Failed(
+                "on-demand hotswap task aborted unexpectedly".to_owned(),
+            )));
+        }
     }
 }
 
@@ -238,6 +344,29 @@ impl OpenAiRouterState {
                 })
             })
             .collect();
+        let hs = &cfg.hotswap;
+        let active_swap = self
+            .in_flight_swap
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .map(|s| {
+                json!({
+                    "target_group": s.target_group,
+                    "started_at": s.started_at_ms,
+                    "reason": s.reason,
+                    "waiters": s.waiters.load(Ordering::Acquire),
+                })
+            });
+        let (last_swap_group, last_swap_at) = self
+            .last_swap
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .map_or((None, None), |r| {
+                (Some(r.group.clone()), Some(r.completed_at_ms))
+            });
+        let hc = self.hotswap_counters();
         json!({
             "enabled": cfg.enabled,
             "listen": cfg.listen,
@@ -249,8 +378,185 @@ impl OpenAiRouterState {
             "requests_total": self.requests_total.load(Ordering::Relaxed),
             "errors_total": self.errors_total.load(Ordering::Relaxed),
             "routes": routes,
+            "hotswap": {
+                "enabled": hs.enabled,
+                "allowed_groups": hs.allowed_groups,
+                "model_map": hs.model_map,
+                "min_dwell_seconds": hs.min_dwell_seconds,
+                "drain_timeout_seconds": hs.drain_timeout_seconds,
+                "swap_timeout_seconds": hs.swap_timeout_seconds,
+                "max_waiters": hs.max_waiters,
+                "idle_return_group": hs.idle_return_group.as_deref().map(str::trim).filter(|s| !s.is_empty()),
+                "idle_return_seconds": hs.idle_return_seconds,
+                "active_swap": active_swap,
+                "last_swap_group": last_swap_group,
+                "last_swap_at": last_swap_at,
+                "counters": {
+                    "succeeded": hc.succeeded,
+                    "failed": hc.failed,
+                    "rejected": hc.rejected,
+                    "coalesced": hc.coalesced,
+                    "idle_returns": hc.idle_returns,
+                },
+            },
         })
     }
+}
+
+fn normalized_allowed_groups(cfg: &OpenAiHotswapConfig) -> BTreeSet<String> {
+    cfg.allowed_groups
+        .iter()
+        .map(|g| g.trim())
+        .filter(|g| !g.is_empty())
+        .map(str::to_owned)
+        .collect()
+}
+
+/// If `requested_model` is explicitly mapped in `[openai.hotswap].model_map` to an allowlisted
+/// group, return that target group name.
+fn mapped_hotswap_group(cfg: &OpenAiHotswapConfig, requested_model: &str) -> Option<String> {
+    if !cfg.enabled {
+        return None;
+    }
+    let allowed = normalized_allowed_groups(cfg);
+    if allowed.is_empty() {
+        return None;
+    }
+    let target = cfg.model_map.get(requested_model)?.trim();
+    if !target.is_empty() && allowed.contains(target) {
+        Some(target.to_owned())
+    } else {
+        None
+    }
+}
+
+/// Resolve a requested model ID to an allowlisted Orbit group eligible for on-demand hotswap.
+/// Returns `None` when hotswap is disabled, the allowlist is empty, or no allowlisted mapping matches.
+fn resolve_hotswap_group(app: &App, requested_model: &str) -> Option<String> {
+    let cfg = &app.config.openai.hotswap;
+    if !cfg.enabled {
+        return None;
+    }
+    let allowed = normalized_allowed_groups(cfg);
+    if allowed.is_empty() {
+        return None;
+    }
+    if let Some(target) = cfg
+        .model_map
+        .get(requested_model)
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty() && allowed.contains(*s))
+    {
+        return Some(target.to_owned());
+    }
+    if allowed.contains(requested_model) {
+        return Some(requested_model.to_owned());
+    }
+    let known = app.store.known_group_models();
+    for group in &allowed {
+        if let Some((known_model, _)) = known.get(group)
+            && known_model == requested_model
+        {
+            return Some(group.clone());
+        }
+    }
+    None
+}
+
+#[derive(Clone, Debug)]
+struct DormantHotswapEntry {
+    id: String,
+    group: String,
+    model_meta: Option<ModelMetadata>,
+}
+
+/// Collect dormant hotswappable model IDs (not already live in `live_models`) for `/v1/models`
+/// and `/model/info` discovery.
+fn collect_dormant_hotswap_entries(
+    app: &App,
+    targets: &[RouteTarget],
+    live_models: &BTreeSet<String>,
+) -> Vec<DormantHotswapEntry> {
+    let cfg = &app.config.openai.hotswap;
+    if !cfg.enabled {
+        return Vec::new();
+    }
+    let allowed = normalized_allowed_groups(cfg);
+    if allowed.is_empty() {
+        return Vec::new();
+    }
+    let live_groups: BTreeSet<&str> = targets.iter().map(|t| t.group.as_str()).collect();
+    let known = app.store.known_group_models();
+
+    let mut entries: BTreeMap<String, DormantHotswapEntry> = BTreeMap::new();
+    let mut mapped_groups: BTreeSet<String> = BTreeSet::new();
+
+    for (alias, raw_group) in &cfg.model_map {
+        let alias = alias.trim();
+        let group = raw_group.trim();
+        if alias.is_empty() || group.is_empty() || !allowed.contains(group) {
+            continue;
+        }
+        mapped_groups.insert(group.to_owned());
+        if live_models.contains(alias) || live_groups.contains(group) {
+            continue;
+        }
+        let model_meta = known.get(group).and_then(|(_, m)| m.clone());
+        entries.insert(
+            alias.to_owned(),
+            DormantHotswapEntry {
+                id: alias.to_owned(),
+                group: group.to_owned(),
+                model_meta,
+            },
+        );
+    }
+
+    for group in &allowed {
+        if live_groups.contains(group.as_str()) {
+            continue;
+        }
+        if let Some((known_model, meta)) = known.get(group) {
+            if !live_models.contains(known_model) && !entries.contains_key(known_model) {
+                entries.insert(
+                    known_model.clone(),
+                    DormantHotswapEntry {
+                        id: known_model.clone(),
+                        group: group.clone(),
+                        model_meta: meta.clone(),
+                    },
+                );
+            }
+        } else if !mapped_groups.contains(group)
+            && !live_models.contains(group)
+            && !entries.contains_key(group)
+        {
+            entries.insert(
+                group.clone(),
+                DormantHotswapEntry {
+                    id: group.clone(),
+                    group: group.clone(),
+                    model_meta: None,
+                },
+            );
+        }
+    }
+
+    entries.into_values().collect()
+}
+
+fn openai_error_retry_after(
+    status: StatusCode,
+    err_type: &str,
+    code: &str,
+    message: impl Into<String>,
+    retry_after_secs: u64,
+) -> Response {
+    let mut resp = openai_error(status, err_type, code, message);
+    if let Ok(hv) = HeaderValue::from_str(&retry_after_secs.max(1).to_string()) {
+        resp.headers_mut().insert(header::RETRY_AFTER, hv);
+    }
+    resp
 }
 
 fn configured_keys(cfg: &OpenAiRouterConfig) -> Vec<String> {
@@ -403,6 +709,53 @@ fn select_canonical_meta<'a>(list: &[&'a RouteTarget]) -> Option<&'a ModelMetada
         })
 }
 
+fn attach_meta_fields(obj: &mut Value, meta: &ModelMetadata) {
+    let has_modality = meta.modality.is_some()
+        || !meta.input_modalities.is_empty()
+        || !meta.output_modalities.is_empty();
+    if has_modality {
+        let modality_str = meta.modality.clone().unwrap_or_else(|| {
+            format!(
+                "{}->{}",
+                meta.input_modalities.join("+"),
+                meta.output_modalities.join("+")
+            )
+        });
+        obj["architecture"] = json!({
+            "modality": modality_str,
+            "input_modalities": meta.input_modalities,
+            "output_modalities": meta.output_modalities,
+        });
+    }
+    if has_modality || meta.produces_image() {
+        let mut flare = serde_json::Map::new();
+        if !meta.input_modalities.is_empty() {
+            flare.insert("input_modalities".into(), json!(meta.input_modalities));
+        }
+        if !meta.output_modalities.is_empty() {
+            flare.insert("output_modalities".into(), json!(meta.output_modalities));
+        }
+        if meta.produces_image() {
+            flare.insert("resolutions".into(), json!(meta.resolutions));
+            if let Some(ref def_res) = meta.default_resolution {
+                flare.insert("default_resolution".into(), json!(def_res));
+            }
+            flare.insert("image_editing".into(), json!(meta.image_editing));
+        }
+        if let Some(ref steps) = meta.steps {
+            flare.insert(
+                "steps".into(),
+                json!({
+                    "default": steps.default,
+                    "min": steps.min,
+                    "max": steps.max,
+                }),
+            );
+        }
+        obj["flare"] = Value::Object(flare);
+    }
+}
+
 fn build_model_object(id: &str, list: &[&RouteTarget]) -> Value {
     let mut obj = json!({
         "id": id,
@@ -413,61 +766,45 @@ fn build_model_object(id: &str, list: &[&RouteTarget]) -> Value {
         obj["max_model_len"] = json!(max_len);
     }
     if let Some(meta) = select_canonical_meta(list) {
-        let has_modality = meta.modality.is_some()
-            || !meta.input_modalities.is_empty()
-            || !meta.output_modalities.is_empty();
-        if has_modality {
-            let modality_str = meta.modality.clone().unwrap_or_else(|| {
-                format!(
-                    "{}->{}",
-                    meta.input_modalities.join("+"),
-                    meta.output_modalities.join("+")
-                )
-            });
-            obj["architecture"] = json!({
-                "modality": modality_str,
-                "input_modalities": meta.input_modalities,
-                "output_modalities": meta.output_modalities,
-            });
-        }
-        if has_modality || meta.produces_image() {
-            let mut flare = serde_json::Map::new();
-            if !meta.input_modalities.is_empty() {
-                flare.insert("input_modalities".into(), json!(meta.input_modalities));
-            }
-            if !meta.output_modalities.is_empty() {
-                flare.insert("output_modalities".into(), json!(meta.output_modalities));
-            }
-            if meta.produces_image() {
-                flare.insert("resolutions".into(), json!(meta.resolutions));
-                if let Some(ref def_res) = meta.default_resolution {
-                    flare.insert("default_resolution".into(), json!(def_res));
-                }
-                flare.insert("image_editing".into(), json!(meta.image_editing));
-            }
-            if let Some(ref steps) = meta.steps {
-                flare.insert(
-                    "steps".into(),
-                    json!({
-                        "default": steps.default,
-                        "min": steps.min,
-                        "max": steps.max,
-                    }),
-                );
-            }
-            obj["flare"] = Value::Object(flare);
-        }
+        attach_meta_fields(&mut obj, meta);
     }
     obj["chaldea"] = json!({
         "replicas": list.len(),
         "groups": list.iter().map(|t| t.group.as_str()).collect::<Vec<_>>(),
         "source": list[0].source,
+        "status": "active",
     });
     obj
 }
 
-fn build_model_info_object(id: &str, list: &[&RouteTarget]) -> Value {
-    let meta = select_canonical_meta(list);
+fn build_dormant_model_object(entry: &DormantHotswapEntry) -> Value {
+    let mut obj = json!({
+        "id": entry.id,
+        "object": "model",
+        "owned_by": "chaldea",
+    });
+    if let Some(ref meta) = entry.model_meta {
+        if let Some(max_len) = meta.max_model_len {
+            obj["max_model_len"] = json!(max_len);
+        }
+        attach_meta_fields(&mut obj, meta);
+    }
+    obj["chaldea"] = json!({
+        "replicas": 0,
+        "groups": [entry.group],
+        "source": "hotswap",
+        "status": "dormant",
+        "hotswap": true,
+    });
+    obj
+}
+
+fn build_model_info_from_meta(
+    id: &str,
+    meta: Option<&ModelMetadata>,
+    max_input_tokens: Option<u64>,
+    status: &'static str,
+) -> Value {
     let mode = meta.map_or("chat", ModelMetadata::litellm_mode);
     let supported_endpoints: Vec<&'static str> = match meta {
         Some(m) => m.supported_endpoints(),
@@ -483,8 +820,9 @@ fn build_model_info_object(id: &str, list: &[&RouteTarget]) -> Value {
     info.insert("mode".into(), json!(mode));
     info.insert("supported_endpoints".into(), json!(supported_endpoints));
     info.insert("supports_vision".into(), json!(supports_vision));
+    info.insert("chaldea_status".into(), json!(status));
     if meta.is_none_or(ModelMetadata::produces_text)
-        && let Some(max_len) = list.iter().filter_map(|t| t.max_model_len).max()
+        && let Some(max_len) = max_input_tokens
     {
         info.insert("max_input_tokens".into(), json!(max_len));
     }
@@ -502,16 +840,67 @@ fn build_model_info_object(id: &str, list: &[&RouteTarget]) -> Value {
     })
 }
 
+fn build_model_info_object(id: &str, list: &[&RouteTarget]) -> Value {
+    let meta = select_canonical_meta(list);
+    let max_len = list.iter().filter_map(|t| t.max_model_len).max();
+    build_model_info_from_meta(id, meta, max_len, "active")
+}
+
+/// Include active `model_map` aliases pointing to currently live groups so `/v1/models` stays
+/// stable across swaps even when the alias differs from the upstream served model ID.
+fn collect_active_alias_targets<'a>(
+    cfg: &OpenAiHotswapConfig,
+    targets: &'a [RouteTarget],
+    by_model: &BTreeMap<String, Vec<&'a RouteTarget>>,
+) -> BTreeMap<String, Vec<&'a RouteTarget>> {
+    let mut extra = BTreeMap::new();
+    if !cfg.enabled {
+        return extra;
+    }
+    let allowed = normalized_allowed_groups(cfg);
+    for (alias, raw_group) in &cfg.model_map {
+        let alias = alias.trim();
+        let group = raw_group.trim();
+        if alias.is_empty()
+            || group.is_empty()
+            || !allowed.contains(group)
+            || by_model.contains_key(alias)
+        {
+            continue;
+        }
+        let matching: Vec<&'a RouteTarget> = targets.iter().filter(|t| t.group == group).collect();
+        if !matching.is_empty() {
+            extra.insert(alias.to_owned(), matching);
+        }
+    }
+    extra
+}
+
 async fn list_model_info(State(app): State<Arc<App>>) -> Response {
     let targets = collect_targets(&app);
     let mut by_model: BTreeMap<String, Vec<&RouteTarget>> = BTreeMap::new();
     for t in &targets {
         by_model.entry(t.model.clone()).or_default().push(t);
     }
-    let data: Vec<Value> = by_model
+    let active_aliases =
+        collect_active_alias_targets(&app.config.openai.hotswap, &targets, &by_model);
+    for (alias, list) in active_aliases {
+        by_model.insert(alias, list);
+    }
+    let live_ids: BTreeSet<String> = by_model.keys().cloned().collect();
+    let mut data: Vec<Value> = by_model
         .into_iter()
         .map(|(id, list)| build_model_info_object(&id, &list))
         .collect();
+    for dormant in collect_dormant_hotswap_entries(&app, &targets, &live_ids) {
+        let max_len = dormant.model_meta.as_ref().and_then(|m| m.max_model_len);
+        data.push(build_model_info_from_meta(
+            &dormant.id,
+            dormant.model_meta.as_ref(),
+            max_len,
+            "dormant",
+        ));
+    }
     let body = json!({ "data": data }).to_string();
     (
         StatusCode::OK,
@@ -527,10 +916,19 @@ async fn list_models(State(app): State<Arc<App>>) -> Response {
     for t in &targets {
         by_model.entry(t.model.clone()).or_default().push(t);
     }
-    let data: Vec<Value> = by_model
+    let active_aliases =
+        collect_active_alias_targets(&app.config.openai.hotswap, &targets, &by_model);
+    for (alias, list) in active_aliases {
+        by_model.insert(alias, list);
+    }
+    let live_ids: BTreeSet<String> = by_model.keys().cloned().collect();
+    let mut data: Vec<Value> = by_model
         .into_iter()
         .map(|(id, list)| build_model_object(&id, &list))
         .collect();
+    for dormant in collect_dormant_hotswap_entries(&app, &targets, &live_ids) {
+        data.push(build_dormant_model_object(&dormant));
+    }
     let body = json!({
         "object": "list",
         "data": data,
@@ -560,36 +958,56 @@ async fn retrieve_model(
         }
     };
     let targets = collect_targets(&app);
+    let mapped_group = mapped_hotswap_group(&app.config.openai.hotswap, &model_id);
     let mut matches: Vec<&RouteTarget> = targets.iter().filter(|t| t.model == model_id).collect();
     if matches.is_empty() {
         matches = targets.iter().filter(|t| t.group == model_id).collect();
     }
-    if matches.is_empty() {
-        return openai_error(
-            StatusCode::NOT_FOUND,
-            "invalid_request_error",
-            "model_not_found",
-            format!("Model '{model_id}' is not currently served"),
-        );
+    if matches.is_empty()
+        && let Some(ref g) = mapped_group
+    {
+        matches = targets.iter().filter(|t| t.group == *g).collect();
     }
-    let body = build_model_object(&matches[0].model, &matches).to_string();
-    (
-        StatusCode::OK,
-        [(header::CONTENT_TYPE, "application/json")],
-        body,
+    if !matches.is_empty() {
+        let body = build_model_object(&matches[0].model, &matches).to_string();
+        return (
+            StatusCode::OK,
+            [(header::CONTENT_TYPE, "application/json")],
+            body,
+        )
+            .into_response();
+    }
+    let live_ids: BTreeSet<String> = targets.iter().map(|t| t.model.clone()).collect();
+    if let Some(dormant) = collect_dormant_hotswap_entries(&app, &targets, &live_ids)
+        .into_iter()
+        .find(|d| d.id == model_id || d.group == model_id)
+    {
+        let body = build_dormant_model_object(&dormant).to_string();
+        return (
+            StatusCode::OK,
+            [(header::CONTENT_TYPE, "application/json")],
+            body,
+        )
+            .into_response();
+    }
+    openai_error(
+        StatusCode::NOT_FOUND,
+        "invalid_request_error",
+        "model_not_found",
+        format!("Model '{model_id}' is not currently served"),
     )
-        .into_response()
 }
 
 /// Rank all serving replicas for `requested_model` from best to worst.
 ///
-/// Exact match on served `model` ID takes priority, with fallback to exact `group` name.
-/// Replicas are ordered by ascending effective load (`max(metrics_load, local_inflight)`),
-/// with equal-load tiers rotated via round-robin so both `TP2 + TP2` and `4× TP1` bursts
-/// spread evenly and connect failures can fail over safely to the next healthy replica.
+/// Exact match on served `model` ID takes priority, with fallback to exact `group` name and an
+/// optional `model_map`-resolved target group. Replicas are ordered by ascending effective load
+/// (`max(metrics_load, local_inflight)`), with equal-load tiers rotated via round-robin so both
+/// `TP2 + TP2` and `4× TP1` bursts spread evenly and connect failures can fail over safely.
 fn rank_targets<'a>(
     targets: &'a [RouteTarget],
     requested_model: &str,
+    mapped_group: Option<&str>,
     rr: &AtomicUsize,
 ) -> Vec<&'a RouteTarget> {
     let mut matches: Vec<&RouteTarget> = targets
@@ -601,6 +1019,11 @@ fn rank_targets<'a>(
             .iter()
             .filter(|t| t.group == requested_model)
             .collect();
+    }
+    if matches.is_empty()
+        && let Some(g) = mapped_group
+    {
+        matches = targets.iter().filter(|t| t.group == g).collect();
     }
     if matches.len() <= 1 {
         return matches;
@@ -1019,6 +1442,7 @@ async fn proxy_v1_post(
     body_res: Result<Bytes, BytesRejection>,
 ) -> Response {
     app.openai.requests_total.fetch_add(1, Ordering::Relaxed);
+    app.openai.touch_activity();
 
     let body = match body_res {
         Ok(b) => b,
@@ -1115,7 +1539,7 @@ async fn proxy_v1_post(
             (ParsedRequestBody::Json(parsed), model)
         };
 
-    let targets = collect_targets(&app);
+    let mut targets = collect_targets(&app);
     let model_was_explicit = explicit_model.is_some();
     let requested_model = match explicit_model {
         Some(m) => m,
@@ -1128,11 +1552,34 @@ async fn proxy_v1_post(
                         .is_some_and(ModelMetadata::produces_image)
                 })
                 .map(|t| t.model.clone())
-                .collect::<std::collections::BTreeSet<_>>()
+                .collect::<BTreeSet<_>>()
                 .into_iter()
                 .collect();
             if image_models.len() == 1 {
                 image_models.into_iter().next().unwrap()
+            } else if image_models.is_empty() && app.config.openai.hotswap.enabled {
+                let live_ids: BTreeSet<String> = targets.iter().map(|t| t.model.clone()).collect();
+                let dormant_images: Vec<String> =
+                    collect_dormant_hotswap_entries(&app, &targets, &live_ids)
+                        .into_iter()
+                        .filter(|d| {
+                            d.model_meta
+                                .as_ref()
+                                .is_some_and(ModelMetadata::produces_image)
+                        })
+                        .map(|d| d.id)
+                        .collect();
+                if dormant_images.len() == 1 {
+                    dormant_images.into_iter().next().unwrap()
+                } else {
+                    app.openai.errors_total.fetch_add(1, Ordering::Relaxed);
+                    return openai_error(
+                        StatusCode::BAD_REQUEST,
+                        "invalid_request_error",
+                        "missing_model",
+                        "Request omitted 'model' and no unambiguous active or dormant image-producing model is configured; specify 'model' explicitly",
+                    );
+                }
             } else {
                 app.openai.errors_total.fetch_add(1, Ordering::Relaxed);
                 let msg = if image_models.is_empty() {
@@ -1163,13 +1610,35 @@ async fn proxy_v1_post(
         }
     };
 
-    let ranked = rank_targets(&targets, &requested_model, &app.openai.rr_counter);
+    let mapped_group = mapped_hotswap_group(&app.config.openai.hotswap, &requested_model);
+    let mut ranked = rank_targets(
+        &targets,
+        &requested_model,
+        mapped_group.as_deref(),
+        &app.openai.rr_counter,
+    );
+    if ranked.is_empty()
+        && let Some(target_group) = resolve_hotswap_group(&app, &requested_model)
+    {
+        if let Err(err_resp) = ensure_hotswapped_group(&app, &target_group, &requested_model).await
+        {
+            app.openai.errors_total.fetch_add(1, Ordering::Relaxed);
+            return *err_resp;
+        }
+        targets = collect_targets(&app);
+        ranked = rank_targets(
+            &targets,
+            &requested_model,
+            Some(target_group.as_str()),
+            &app.openai.rr_counter,
+        );
+    }
     if ranked.is_empty() {
         app.openai.errors_total.fetch_add(1, Ordering::Relaxed);
         let available: Vec<&str> = targets
             .iter()
             .map(|t| t.model.as_str())
-            .collect::<std::collections::BTreeSet<_>>()
+            .collect::<BTreeSet<_>>()
             .into_iter()
             .collect();
         let detail = if available.is_empty() {
@@ -1453,6 +1922,7 @@ async fn proxy_v1_post(
     app.openai.active_streams.fetch_add(1, Ordering::Relaxed);
     let guard = ActiveStreamGuard {
         active_streams: app.openai.active_streams.clone(),
+        last_activity_ms: app.openai.last_activity_ms.clone(),
         group_inflight: inflight_guard,
     };
     let errors_total = app.openai.errors_total.clone();
@@ -1714,6 +2184,563 @@ pub fn router(app: Arc<App>) -> Router {
         })
         .layer(DefaultBodyLimit::max(max_body))
         .with_state(app)
+}
+
+async fn ensure_hotswapped_group(
+    app: &Arc<App>,
+    target_group: &str,
+    requested_model: &str,
+) -> Result<(), Box<Response>> {
+    let cfg = &app.config.openai.hotswap;
+    if app.ups.is_outage_blocking() {
+        app.openai.hotswaps_rejected.fetch_add(1, Ordering::Relaxed);
+        return Err(Box::new(openai_error_retry_after(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "server_error",
+            "hotswap_ups_outage",
+            format!(
+                "Cannot hotswap to '{target_group}' while UPS is on battery or an outage action is active"
+            ),
+            60,
+        )));
+    }
+    if app.quiet_hours.is_blocking_launches() {
+        app.openai.hotswaps_rejected.fetch_add(1, Ordering::Relaxed);
+        return Err(Box::new(openai_error_retry_after(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "server_error",
+            "hotswap_quiet_hours",
+            format!(
+                "Cannot hotswap to '{target_group}' during an active Quiet Hours window (snooze Quiet Hours to override)"
+            ),
+            60,
+        )));
+    }
+
+    let max_waiters = cfg.max_waiters.max(1);
+    let swap_timeout = Duration::from_secs(cfg.swap_timeout_seconds.clamp(10, 1800));
+
+    let (mut done_rx, _waiter_guard) = {
+        let mut slot = app
+            .openai
+            .in_flight_swap
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(active) = slot.as_ref() {
+            if active.target_group == target_group {
+                let reserved = active
+                    .waiters
+                    .try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                        (cur < max_waiters).then_some(cur + 1)
+                    })
+                    .is_ok();
+                if !reserved {
+                    app.openai.hotswaps_rejected.fetch_add(1, Ordering::Relaxed);
+                    return Err(Box::new(openai_error_retry_after(
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "server_error",
+                        "hotswap_queue_full",
+                        format!(
+                            "Hotswap to '{target_group}' already has {max_waiters} waiting callers; retry shortly"
+                        ),
+                        10,
+                    )));
+                }
+                app.openai
+                    .hotswaps_coalesced
+                    .fetch_add(1, Ordering::Relaxed);
+                (active.done_rx.clone(), WaiterGuard(active.waiters.clone()))
+            } else {
+                let other = active.target_group.clone();
+                app.openai.hotswaps_rejected.fetch_add(1, Ordering::Relaxed);
+                return Err(Box::new(openai_error_retry_after(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "server_error",
+                    "hotswap_conflict",
+                    format!(
+                        "Another on-demand hotswap to '{other}' is already in progress; retry after it completes"
+                    ),
+                    15,
+                )));
+            }
+        } else {
+            // Re-check live targets inside the lock in case a swap just finished moments ago.
+            let fresh_targets = collect_targets(app);
+            if fresh_targets.iter().any(|t| t.group == target_group) {
+                return Ok(());
+            }
+
+            if cfg.min_dwell_seconds > 0
+                && let Some(last) = app
+                    .openai
+                    .last_swap
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .as_ref()
+                && last.group != target_group
+                && fresh_targets.iter().any(|t| t.group == last.group)
+            {
+                let elapsed = last.completed_at.elapsed().as_secs();
+                if elapsed < cfg.min_dwell_seconds {
+                    let remaining = (cfg.min_dwell_seconds - elapsed).max(1);
+                    app.openai.hotswaps_rejected.fetch_add(1, Ordering::Relaxed);
+                    return Err(Box::new(openai_error_retry_after(
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "server_error",
+                        "hotswap_cooldown",
+                        format!(
+                            "Group '{}' is within its {}s hotswap dwell cooldown ({remaining}s remaining)",
+                            last.group, cfg.min_dwell_seconds
+                        ),
+                        remaining,
+                    )));
+                }
+            }
+
+            if let Some(holder) = app.fleet_lease.current() {
+                app.openai.hotswaps_rejected.fetch_add(1, Ordering::Relaxed);
+                return Err(Box::new(openai_error_retry_after(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "server_error",
+                    "hotswap_busy",
+                    format!(
+                        "Cannot hotswap to '{target_group}' while fleet lease is held by '{}' ({})",
+                        holder.owner, holder.reason
+                    ),
+                    30,
+                )));
+            }
+            if let Some(op) = app.control.running() {
+                app.openai.hotswaps_rejected.fetch_add(1, Ordering::Relaxed);
+                return Err(Box::new(openai_error_retry_after(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "server_error",
+                    "hotswap_busy",
+                    format!(
+                        "Cannot hotswap to '{target_group}' while operation '{}' on '{}' is running",
+                        op.kind, op.group
+                    ),
+                    15,
+                )));
+            }
+
+            let (done_tx, done_rx) = watch::channel(None);
+            let waiters = Arc::new(AtomicUsize::new(1));
+            *slot = Some(InFlightSwap {
+                target_group: target_group.to_owned(),
+                started_at_ms: now_millis(),
+                reason: "request",
+                done_rx: done_rx.clone(),
+                waiters: waiters.clone(),
+            });
+            let guard = InFlightSwapGuard {
+                slot: app.openai.in_flight_swap.clone(),
+                done_tx,
+                finished: false,
+            };
+            let app_bg = app.clone();
+            let group_bg = target_group.to_owned();
+            let model_bg = requested_model.to_owned();
+            tokio::spawn(async move {
+                run_hotswap_task(app_bg, group_bg, Some(model_bg), "openai-hotswap", guard).await;
+            });
+            (done_rx, WaiterGuard(waiters))
+        }
+    };
+
+    match tokio::time::timeout(swap_timeout, done_rx.wait_for(|v| v.is_some())).await {
+        Ok(Ok(val)) => match val.clone() {
+            Some(SwapOutcome::Ready) => Ok(()),
+            Some(SwapOutcome::Busy {
+                message,
+                retry_after,
+            }) => Err(Box::new(openai_error_retry_after(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "server_error",
+                "hotswap_busy",
+                message,
+                retry_after,
+            ))),
+            Some(SwapOutcome::Failed(message)) => Err(Box::new(openai_error_retry_after(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "server_error",
+                "hotswap_failed",
+                message,
+                15,
+            ))),
+            None => Err(Box::new(openai_error_retry_after(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "server_error",
+                "hotswap_failed",
+                format!("Hotswap to '{target_group}' ended without an outcome"),
+                15,
+            ))),
+        },
+        Ok(Err(_)) => Err(Box::new(openai_error_retry_after(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "server_error",
+            "hotswap_failed",
+            format!("Hotswap coordinator channel closed for '{target_group}'"),
+            15,
+        ))),
+        Err(_) => Err(Box::new(openai_error_retry_after(
+            StatusCode::GATEWAY_TIMEOUT,
+            "server_error",
+            "hotswap_timeout",
+            format!(
+                "Timed out after {}s waiting for hotswap to '{target_group}'",
+                swap_timeout.as_secs()
+            ),
+            15,
+        ))),
+    }
+}
+
+async fn run_hotswap_task(
+    app: Arc<App>,
+    target_group: String,
+    requested_model: Option<String>,
+    key: &'static str,
+    guard: InFlightSwapGuard,
+) {
+    let cfg = &app.config.openai.hotswap;
+    let swap_timeout = Duration::from_secs(cfg.swap_timeout_seconds.clamp(10, 1800));
+    let opts = StopDrain {
+        force: false,
+        drain: cfg.drain_timeout_seconds > 0,
+        drain_timeout_seconds: Some(cfg.drain_timeout_seconds),
+    };
+
+    let mut op_rx = app.control.subscribe();
+    let op = match control::switch(&app, &target_group, key, opts).await {
+        Ok(op) => op,
+        Err(refusal) => {
+            let (outcome, outcome_label) = match refusal {
+                Refusal::Busy(op) => (
+                    SwapOutcome::Busy {
+                        message: format!(
+                            "Another cluster operation ('{}' on '{}') is already running",
+                            op.kind, op.group
+                        ),
+                        retry_after: 15,
+                    },
+                    "busy",
+                ),
+                Refusal::Active {
+                    group,
+                    active,
+                    pending,
+                } => (
+                    SwapOutcome::Busy {
+                        message: format!(
+                            "Conflicting group '{group}' still has {active} active and {pending} pending requests"
+                        ),
+                        retry_after: 10,
+                    },
+                    "busy",
+                ),
+                Refusal::ComfyBusy { running, pending } => (
+                    SwapOutcome::Busy {
+                        message: format!(
+                            "ComfyUI still has {running} running and {pending} pending workflows"
+                        ),
+                        retry_after: 15,
+                    },
+                    "busy",
+                ),
+                Refusal::ServiceBusy {
+                    service,
+                    running,
+                    pending,
+                } => (
+                    SwapOutcome::Busy {
+                        message: format!(
+                            "Service '{service}' still has {running} running and {pending} pending jobs"
+                        ),
+                        retry_after: 15,
+                    },
+                    "busy",
+                ),
+                Refusal::Unknown(msg)
+                | Refusal::State(msg)
+                | Refusal::NotConfigured(msg)
+                | Refusal::BadRequest(msg) => (SwapOutcome::Failed(msg), "failed"),
+                Refusal::Held { group, holders } => (
+                    SwapOutcome::Failed(format!(
+                        "Target group '{group}' nodes are held by {}",
+                        holders.join(", ")
+                    )),
+                    "failed",
+                ),
+            };
+            if outcome_label == "busy" {
+                app.openai.hotswaps_rejected.fetch_add(1, Ordering::Relaxed);
+            } else {
+                app.openai.hotswaps_failed.fetch_add(1, Ordering::Relaxed);
+            }
+            app.record_audit(
+                "gateway",
+                json!({
+                    "event": "openai_hotswap",
+                    "key": key,
+                    "target_group": target_group,
+                    "requested_model": requested_model,
+                    "outcome": outcome_label,
+                }),
+            )
+            .await;
+            guard.complete(outcome);
+            return;
+        }
+    };
+
+    let op_id = op.id;
+    let deadline = Instant::now() + swap_timeout;
+    let final_state = loop {
+        if let Some(snap) = app.control.snapshot()
+            && snap.id == op_id
+            && snap.state != OperationState::Running
+        {
+            break Ok(snap);
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            break Err(format!(
+                "hotswap operation #{op_id} for '{target_group}' did not finish within {}s",
+                swap_timeout.as_secs()
+            ));
+        }
+        let step = Duration::from_millis(250).min(deadline - now);
+        match tokio::time::timeout(step, op_rx.recv()).await {
+            Ok(Ok(OperationEvent::State(ev)))
+                if ev.id == op_id && ev.state != OperationState::Running =>
+            {
+                break Ok(*ev);
+            }
+            _ => {}
+        }
+    };
+
+    match final_state {
+        Ok(done) if done.state == OperationState::Succeeded => {
+            // Wait briefly for rank-0 URL propagation into `app.store.active_model_endpoints()`.
+            let ready_deadline = Instant::now() + HOTSWAP_READY_GRACE;
+            let mut ready = false;
+            loop {
+                if collect_targets(&app)
+                    .iter()
+                    .any(|t| t.group == target_group)
+                {
+                    ready = true;
+                    break;
+                }
+                if Instant::now() >= ready_deadline {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            if ready {
+                let completed_ms = now_millis();
+                *app.openai
+                    .last_swap
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()) = Some(LastSwapRecord {
+                    group: target_group.clone(),
+                    completed_at: Instant::now(),
+                    completed_at_ms: completed_ms,
+                });
+                app.openai.touch_activity();
+                app.openai
+                    .hotswaps_succeeded
+                    .fetch_add(1, Ordering::Relaxed);
+                app.record_audit(
+                    "gateway",
+                    json!({
+                        "event": "openai_hotswap",
+                        "key": key,
+                        "target_group": target_group,
+                        "requested_model": requested_model,
+                        "operation_id": op_id,
+                        "outcome": "succeeded",
+                    }),
+                )
+                .await;
+                guard.complete(SwapOutcome::Ready);
+            } else {
+                let msg = format!(
+                    "Hotswap operation #{op_id} succeeded for '{target_group}', but no routable endpoint appeared within {}s",
+                    HOTSWAP_READY_GRACE.as_secs()
+                );
+                app.openai.hotswaps_failed.fetch_add(1, Ordering::Relaxed);
+                app.record_audit(
+                    "gateway",
+                    json!({
+                        "event": "openai_hotswap",
+                        "key": key,
+                        "target_group": target_group,
+                        "requested_model": requested_model,
+                        "operation_id": op_id,
+                        "outcome": "failed",
+                        "error": msg,
+                    }),
+                )
+                .await;
+                guard.complete(SwapOutcome::Failed(msg));
+            }
+        }
+        Ok(done) => {
+            let msg = done.error.unwrap_or_else(|| {
+                format!("hotswap operation #{op_id} ended with {:?}", done.state)
+            });
+            app.openai.hotswaps_failed.fetch_add(1, Ordering::Relaxed);
+            app.record_audit(
+                "gateway",
+                json!({
+                    "event": "openai_hotswap",
+                    "key": key,
+                    "target_group": target_group,
+                    "requested_model": requested_model,
+                    "operation_id": op_id,
+                    "outcome": "failed",
+                    "error": msg,
+                }),
+            )
+            .await;
+            guard.complete(SwapOutcome::Failed(msg));
+        }
+        Err(msg) => {
+            app.openai.hotswaps_failed.fetch_add(1, Ordering::Relaxed);
+            app.record_audit(
+                "gateway",
+                json!({
+                    "event": "openai_hotswap",
+                    "key": key,
+                    "target_group": target_group,
+                    "requested_model": requested_model,
+                    "operation_id": op_id,
+                    "outcome": "timeout",
+                    "error": msg,
+                }),
+            )
+            .await;
+            guard.complete(SwapOutcome::Failed(msg));
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum IdleReturnTickOutcome {
+    Disabled,
+    AlreadyServing,
+    ActiveTraffic,
+    Blocked,
+    SwapInFlight,
+    NotIdleYet,
+    Triggered,
+}
+
+/// Evaluate one tick of the `[openai.hotswap].idle_return_group` watchdog.
+pub(crate) async fn idle_return_tick(app: &Arc<App>, now_ms: u64) -> IdleReturnTickOutcome {
+    let cfg = &app.config.openai.hotswap;
+    if !app.config.openai.enabled || !cfg.enabled || cfg.idle_return_seconds == 0 {
+        return IdleReturnTickOutcome::Disabled;
+    }
+    let Some(idle_group) = cfg
+        .idle_return_group
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return IdleReturnTickOutcome::Disabled;
+    };
+
+    let targets = collect_targets(app);
+    if targets.iter().any(|t| t.group == idle_group) {
+        return IdleReturnTickOutcome::AlreadyServing;
+    }
+
+    if app.openai.active_streams.load(Ordering::Relaxed) > 0
+        || app.store.total_active_requests() > 0
+    {
+        app.openai.last_activity_ms.store(now_ms, Ordering::Relaxed);
+        return IdleReturnTickOutcome::ActiveTraffic;
+    }
+
+    if app.ups.is_outage_blocking()
+        || app.quiet_hours.is_blocking_launches()
+        || app.control.running().is_some()
+        || app.fleet_lease.current().is_some()
+    {
+        return IdleReturnTickOutcome::Blocked;
+    }
+
+    let mut slot = app
+        .openai
+        .in_flight_swap
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if slot.is_some() {
+        return IdleReturnTickOutcome::SwapInFlight;
+    }
+
+    if cfg.min_dwell_seconds > 0
+        && let Some(last) = app
+            .openai
+            .last_swap
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+        && last.group != idle_group
+        && targets.iter().any(|t| t.group == last.group)
+        && last.completed_at.elapsed().as_secs() < cfg.min_dwell_seconds
+    {
+        return IdleReturnTickOutcome::NotIdleYet;
+    }
+
+    let last_act = app.openai.last_activity_ms.load(Ordering::Relaxed);
+    let idle_ms = now_ms.saturating_sub(last_act);
+    if idle_ms < cfg.idle_return_seconds.saturating_mul(1000) {
+        return IdleReturnTickOutcome::NotIdleYet;
+    }
+
+    // Stamp activity before launching so a failing `idle_return_group` backs off for another
+    // `idle_return_seconds` instead of tight-looping every 15s.
+    app.openai.last_activity_ms.store(now_ms, Ordering::Relaxed);
+
+    let (done_tx, done_rx) = watch::channel(None);
+    let waiters = Arc::new(AtomicUsize::new(0));
+    *slot = Some(InFlightSwap {
+        target_group: idle_group.to_owned(),
+        started_at_ms: now_ms,
+        reason: "idle_return",
+        done_rx,
+        waiters,
+    });
+    let guard = InFlightSwapGuard {
+        slot: app.openai.in_flight_swap.clone(),
+        done_tx,
+        finished: false,
+    };
+    drop(slot);
+
+    app.openai
+        .idle_returns_total
+        .fetch_add(1, Ordering::Relaxed);
+    let app_bg = app.clone();
+    let group_bg = idle_group.to_owned();
+    tokio::spawn(async move {
+        run_hotswap_task(app_bg, group_bg, None, "openai-hotswap-idle", guard).await;
+    });
+    IdleReturnTickOutcome::Triggered
+}
+
+/// Supervised background loop that restores `[openai.hotswap].idle_return_group` after
+/// `idle_return_seconds` of zero router and Flare inference activity.
+pub async fn run_idle_return_watchdog(app: Arc<App>) {
+    loop {
+        tokio::time::sleep(IDLE_WATCHDOG_TICK).await;
+        let _ = idle_return_tick(&app, now_millis()).await;
+    }
 }
 
 #[cfg(test)]
@@ -2360,7 +3387,7 @@ mod tests {
             let _g2 = app.openai.acquire_inflight("dead-a");
             let _g3 = app.openai.acquire_inflight("dead-a");
             let targets = collect_targets(&app);
-            let ranked = rank_targets(&targets, "Qwen-TP1", &app.openai.rr_counter);
+            let ranked = rank_targets(&targets, "Qwen-TP1", None, &app.openai.rr_counter);
             assert_eq!(ranked[0].group, "live-b");
         }
         assert_eq!(app.openai.inflight_count("dead-a"), 0);
@@ -3023,5 +4050,635 @@ mod tests {
         }
         many_parts.extend_from_slice(b"--B--\r\n");
         assert!(scan_multipart_model_fields(&many_parts, "B").is_err());
+    }
+
+    #[tokio::test]
+    async fn hotswap_advertises_dormant_models_and_keeps_aliases_stable_when_live() {
+        let mut model_map = BTreeMap::new();
+        model_map.insert("z-image-turbo".into(), "z-image-grp".into());
+        model_map.insert("unlisted-alias".into(), "not-allowed-grp".into());
+
+        let (app, dir) = make_test_app(
+            "hotswap-models",
+            OpenAiRouterConfig {
+                enabled: true,
+                require_auth: false,
+                hotswap: OpenAiHotswapConfig {
+                    enabled: true,
+                    allowed_groups: vec!["z-image-grp".into(), "llm-grp".into()],
+                    model_map,
+                    ..OpenAiHotswapConfig::default()
+                },
+                ..OpenAiRouterConfig::default()
+            },
+        );
+
+        // Seed `z-image-grp` once so `known_group_models` remembers its diffusion metadata even
+        // after it stops and becomes dormant.
+        let running_z = Sample {
+            cluster: "sparks".into(),
+            at: 1_796_785_000_000,
+            nodes: vec![SampleNode {
+                name: "spark-0".into(),
+                reachable: true,
+                error: None,
+                gpus: vec![],
+                groups: vec![make_sample_group(
+                    "z-image-grp",
+                    "z-1",
+                    "Z-Image-Turbo",
+                    0,
+                    0,
+                )],
+            }],
+        };
+        app.store.ingest(&running_z);
+        app.store.set_group_detail(
+            "z-image-grp",
+            "z-1",
+            FlareDetail {
+                url: "http://127.0.0.1:7778".into(),
+                model: ModelMetadata {
+                    id: "Z-Image-Turbo".into(),
+                    modality: Some("text->image".into()),
+                    input_modalities: vec!["text".into()],
+                    output_modalities: vec!["image".into()],
+                    resolutions: vec!["1024x1024".into()],
+                    default_resolution: Some("1024x1024".into()),
+                    ..ModelMetadata::default()
+                },
+                ..FlareDetail::default()
+            },
+        );
+
+        // Now only `llm-grp` is running (`z-image-grp` is dormant).
+        let running_llm = Sample {
+            cluster: "sparks".into(),
+            at: 1_796_785_010_000,
+            nodes: vec![SampleNode {
+                name: "spark-0".into(),
+                reachable: true,
+                error: None,
+                gpus: vec![],
+                groups: vec![make_sample_group("llm-grp", "llm-1", "DeepSeek-V4.1", 0, 0)],
+            }],
+        };
+        app.store.ingest(&running_llm);
+        app.store.set_group_detail(
+            "llm-grp",
+            "llm-1",
+            FlareDetail {
+                url: "http://127.0.0.1:7777".into(),
+                model: ModelMetadata {
+                    id: "DeepSeek-V4.1".into(),
+                    max_model_len: Some(131_072),
+                    ..ModelMetadata::default()
+                },
+                ..FlareDetail::default()
+            },
+        );
+
+        let r = router(app.clone());
+        let resp = r
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri("/v1/models")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body: Value =
+            serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        let data = body["data"].as_array().unwrap();
+        let ids: Vec<&str> = data.iter().filter_map(|m| m["id"].as_str()).collect();
+        assert!(ids.contains(&"DeepSeek-V4.1"), "{ids:?}");
+        assert!(ids.contains(&"z-image-turbo"), "{ids:?}");
+        assert!(ids.contains(&"Z-Image-Turbo"), "{ids:?}");
+        assert!(
+            !ids.contains(&"unlisted-alias"),
+            "non-allowlisted alias must stay hidden"
+        );
+
+        let dormant = data.iter().find(|m| m["id"] == "z-image-turbo").unwrap();
+        assert_eq!(dormant["chaldea"]["status"], "dormant");
+        assert_eq!(dormant["chaldea"]["hotswap"], true);
+        assert_eq!(dormant["architecture"]["modality"], "text->image");
+
+        // GET /v1/models/z-image-turbo resolves dormant models too.
+        let one = r
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri("/v1/models/z-image-turbo")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(one.status(), StatusCode::OK);
+        let one_body: Value =
+            serde_json::from_slice(&one.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        assert_eq!(one_body["chaldea"]["status"], "dormant");
+
+        // GET /v1/model/info exposes dormant image capability metadata.
+        let info = r
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri("/v1/model/info")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(info.status(), StatusCode::OK);
+        let info_body: Value =
+            serde_json::from_slice(&info.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        let info_z = info_body["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m["model_name"] == "z-image-turbo")
+            .unwrap();
+        assert_eq!(info_z["model_info"]["mode"], "image_generation");
+        assert_eq!(info_z["model_info"]["chaldea_status"], "dormant");
+
+        // Now bring `z-image-grp` live again and confirm `z-image-turbo` alias stays active.
+        app.store.ingest(&running_z);
+        app.store.set_group_detail(
+            "z-image-grp",
+            "z-1",
+            FlareDetail {
+                url: "http://127.0.0.1:7778".into(),
+                model: ModelMetadata {
+                    id: "Z-Image-Turbo".into(),
+                    modality: Some("text->image".into()),
+                    output_modalities: vec!["image".into()],
+                    ..ModelMetadata::default()
+                },
+                ..FlareDetail::default()
+            },
+        );
+        let resp2 = r
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri("/v1/models")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let body2: Value =
+            serde_json::from_slice(&resp2.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        let active_alias = body2["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m["id"] == "z-image-turbo")
+            .unwrap();
+        assert_eq!(active_alias["chaldea"]["status"], "active");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn hotswap_coalesces_concurrent_callers_and_enforces_guards_and_idle_return() {
+        use std::os::unix::fs::PermissionsExt;
+
+        // Spawn a real mock upstream HTTP server representing the target diffusion Flare group.
+        let upstream = Router::new().route(
+            "/v1/images/generations",
+            post(|body: Bytes| async move {
+                let parsed: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+                let payload = json!({
+                    "created": 1,
+                    "model": parsed["model"],
+                    "data": [{ "b64_json": "AA==" }],
+                })
+                .to_string();
+                (
+                    StatusCode::OK,
+                    [(header::CONTENT_TYPE, "application/json")],
+                    payload,
+                )
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let upstream_task = tokio::spawn(async move {
+            let _ = axum::serve(listener, upstream).await;
+        });
+
+        let dir =
+            std::env::temp_dir().join(format!("chaldea-openai-hotswap-e2e-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // Fake `flare` CLI returning saved groups (`z-image-grp`, `llm-grp`) and succeeding on
+        // `orbit run` / `orbit stop`.
+        let flare_script = dir.join("fake-flare.sh");
+        let run_count_file = dir.join("run-count");
+        let ls_json = serde_json::json!({
+            "cluster": "sparks",
+            "saved": [
+                {
+                    "name": "llm-grp",
+                    "core": "spark-0:/cores/llm/model.safetensors",
+                    "state": "stopped",
+                    "model": "DeepSeek-V4.1",
+                    "url": "http://spark-0:7777",
+                    "nodes": ["spark-0"],
+                    "gpus": []
+                },
+                {
+                    "name": "z-image-grp",
+                    "core": "spark-0:/cores/z-image/model.safetensors",
+                    "state": "stopped",
+                    "model": "Z-Image-Turbo",
+                    "url": format!("http://{addr}"),
+                    "nodes": ["spark-0"],
+                    "gpus": []
+                }
+            ],
+            "nodes": [
+                {
+                    "name": "spark-0",
+                    "reachable": true,
+                    "groups": []
+                }
+            ]
+        })
+        .to_string();
+        std::fs::write(
+            &flare_script,
+            format!(
+                r#"#!/usr/bin/env bash
+set -euo pipefail
+if [[ "${{1:-}}" == "orbit" && "${{2:-}}" == "ls" ]]; then
+  cat <<'JSON'
+{ls_json}
+JSON
+  exit 0
+fi
+if [[ "${{1:-}}" == "orbit" && "${{2:-}}" == "stop" ]]; then
+  exit 0
+fi
+if [[ "${{1:-}}" == "orbit" && "${{2:-}}" == "run" ]]; then
+  echo x >> "{}"
+  sleep 0.15
+  echo "group z-run-1 started; once loaded, rank zero on spark-0 serves http://{addr}" >&2
+  exit 0
+fi
+exit 0
+"#,
+                run_count_file.display()
+            ),
+        )
+        .unwrap();
+        let mut perms = std::fs::metadata(&flare_script).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&flare_script, perms).unwrap();
+
+        let mut model_map = BTreeMap::new();
+        model_map.insert("z-image-turbo".into(), "z-image-grp".into());
+        let mut config = Config {
+            flare: flare_script,
+            orbit_backend: crate::config::OrbitBackend::Cli,
+            openai: OpenAiRouterConfig {
+                enabled: true,
+                require_auth: false,
+                hotswap: OpenAiHotswapConfig {
+                    enabled: true,
+                    allowed_groups: vec!["z-image-grp".into(), "llm-grp".into()],
+                    model_map,
+                    min_dwell_seconds: 60,
+                    drain_timeout_seconds: 5,
+                    swap_timeout_seconds: 15,
+                    max_waiters: 4,
+                    idle_return_group: Some("llm-grp".into()),
+                    idle_return_seconds: 600,
+                },
+                ..OpenAiRouterConfig::default()
+            },
+            ..Config::default()
+        };
+        config.ups.enabled = false;
+        let flare = Flare::cli(config.flare.clone(), None, Vec::new());
+        let keys = Keys::open(&dir).unwrap();
+        let state_dir = dir.join("state");
+        std::fs::create_dir_all(&state_dir).unwrap();
+        let app = Arc::new(App::new(
+            config,
+            flare,
+            Arc::new(Store::new()),
+            keys,
+            None,
+            state_dir,
+        ));
+
+        // Seed metrics store with `z-image-grp` URL once `z-run-1` starts (simulating the
+        // background metrics watcher populating `url_hints` / `detail`).
+        let app_ingest = app.clone();
+        let url_str = format!("http://{addr}");
+        let ingest_task = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(250)).await;
+            app_ingest.store.ingest(&Sample {
+                cluster: "sparks".into(),
+                at: 1_796_785_060_000,
+                nodes: vec![SampleNode {
+                    name: "spark-0".into(),
+                    reachable: true,
+                    error: None,
+                    gpus: vec![],
+                    groups: vec![make_sample_group(
+                        "z-image-grp",
+                        "z-run-1",
+                        "Z-Image-Turbo",
+                        0,
+                        0,
+                    )],
+                }],
+            });
+            app_ingest.store.set_group_detail(
+                "z-image-grp",
+                "z-run-1",
+                FlareDetail {
+                    url: url_str,
+                    model: ModelMetadata {
+                        id: "Z-Image-Turbo".into(),
+                        modality: Some("text->image".into()),
+                        output_modalities: vec!["image".into()],
+                        ..ModelMetadata::default()
+                    },
+                    ..FlareDetail::default()
+                },
+            );
+        });
+
+        let r = router(app.clone());
+        let mk_req = || {
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/images/generations")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    r#"{"model":"z-image-turbo","prompt":"chaldea sunrise"}"#,
+                ))
+                .unwrap()
+        };
+
+        // Fire two concurrent requests for the same dormant model: single-flight coalescing.
+        let (resp1, resp2) = tokio::join!(r.clone().oneshot(mk_req()), r.clone().oneshot(mk_req()));
+        let resp1 = resp1.unwrap();
+        let resp2 = resp2.unwrap();
+        assert_eq!(resp1.status(), StatusCode::OK);
+        assert_eq!(resp2.status(), StatusCode::OK);
+        let b1: Value =
+            serde_json::from_slice(&resp1.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        let b2: Value =
+            serde_json::from_slice(&resp2.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        assert_eq!(b1["model"], "Z-Image-Turbo");
+        assert_eq!(b2["model"], "Z-Image-Turbo");
+
+        let run_lines = std::fs::read_to_string(&run_count_file).unwrap();
+        assert_eq!(run_lines.lines().count(), 1, "only one switch must run");
+        let hc = app.openai.hotswap_counters();
+        assert_eq!(hc.succeeded, 1);
+        assert_eq!(hc.coalesced, 1);
+
+        // Anti-thrash dwell cooldown: immediately requesting `llm-grp` returns 503 + Retry-After.
+        let cooldown_resp = r
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/v1/chat/completions")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"model":"llm-grp","messages":[]}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(cooldown_resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert!(cooldown_resp.headers().get(header::RETRY_AFTER).is_some());
+        let cooldown_body: Value = serde_json::from_slice(
+            &cooldown_resp
+                .into_body()
+                .collect()
+                .await
+                .unwrap()
+                .to_bytes(),
+        )
+        .unwrap();
+        assert_eq!(cooldown_body["error"]["code"], "hotswap_cooldown");
+
+        // Idle-return watchdog respects min_dwell_seconds while z-image-grp is within dwell.
+        let now_ms = now_millis();
+        assert_eq!(
+            idle_return_tick(&app, now_ms + 900_000).await,
+            IdleReturnTickOutcome::NotIdleYet
+        );
+
+        // Expire dwell cooldown and verify FleetLease blocks both request hotswap & idle return.
+        {
+            let mut last = app.openai.last_swap.lock().unwrap();
+            *last = None;
+        }
+        let lease_guard = app
+            .fleet_lease
+            .try_acquire("maintenance", "OS update")
+            .unwrap();
+        assert_eq!(
+            idle_return_tick(&app, now_ms + 900_000).await,
+            IdleReturnTickOutcome::Blocked
+        );
+        let lease_resp = r
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/v1/chat/completions")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"model":"llm-grp","messages":[]}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(lease_resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let lease_body: Value =
+            serde_json::from_slice(&lease_resp.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        assert_eq!(lease_body["error"]["code"], "hotswap_busy");
+        drop(lease_guard);
+
+        // Conflicting in-flight swap & max_waiters queue-full guards.
+        {
+            let (_tx, rx) = watch::channel(None);
+            let mut slot = app.openai.in_flight_swap.lock().unwrap();
+            *slot = Some(InFlightSwap {
+                target_group: "z-image-grp".into(),
+                started_at_ms: now_ms,
+                reason: "request",
+                done_rx: rx,
+                waiters: Arc::new(AtomicUsize::new(4)), // == max_waiters
+            });
+        }
+        let conflict_resp = r
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/v1/chat/completions")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"model":"llm-grp","messages":[]}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(conflict_resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let conflict_body: Value = serde_json::from_slice(
+            &conflict_resp
+                .into_body()
+                .collect()
+                .await
+                .unwrap()
+                .to_bytes(),
+        )
+        .unwrap();
+        assert_eq!(conflict_body["error"]["code"], "hotswap_conflict");
+
+        // Clear `z-image-grp` from live targets so a request for it hits the full queue guard.
+        app.store.ingest(&Sample {
+            cluster: "sparks".into(),
+            at: 1_796_785_090_000,
+            nodes: vec![SampleNode {
+                name: "spark-0".into(),
+                reachable: true,
+                error: None,
+                gpus: vec![],
+                groups: vec![],
+            }],
+        });
+        let full_resp = r.clone().oneshot(mk_req()).await.unwrap();
+        assert_eq!(full_resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let full_body: Value =
+            serde_json::from_slice(&full_resp.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        assert_eq!(full_body["error"]["code"], "hotswap_queue_full");
+        *app.openai.in_flight_swap.lock().unwrap() = None;
+
+        // Idle return triggers once idle >= idle_return_seconds and no guards block.
+        assert_eq!(
+            idle_return_tick(&app, now_ms + 900_000).await,
+            IdleReturnTickOutcome::Triggered
+        );
+        assert_eq!(app.openai.hotswap_counters().idle_returns, 1);
+
+        // Immediately ticking again at same timestamp sees SwapInFlight or NotIdleYet (backoff).
+        let next_tick = idle_return_tick(&app, now_ms + 900_001).await;
+        assert!(matches!(
+            next_tick,
+            IdleReturnTickOutcome::SwapInFlight | IdleReturnTickOutcome::NotIdleYet
+        ));
+
+        ingest_task.abort();
+        upstream_task.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn hotswap_refuses_during_ups_outage_and_active_quiet_hours() {
+        let dir = std::env::temp_dir().join(format!(
+            "chaldea-openai-hotswap-guards-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let now_min = crate::quiet_hours::local_clock_now().minutes_since_midnight();
+        let start_min = (now_min + 1440 - 60) % 1440;
+        let end_min = (now_min + 60) % 1440;
+        let start_time = format!("{:02}:{:02}", start_min / 60, start_min % 60);
+        let end_time = format!("{:02}:{:02}", end_min / 60, end_min % 60);
+
+        let config = Config {
+            openai: OpenAiRouterConfig {
+                enabled: true,
+                require_auth: false,
+                hotswap: OpenAiHotswapConfig {
+                    enabled: true,
+                    allowed_groups: vec!["z-image-grp".into()],
+                    ..OpenAiHotswapConfig::default()
+                },
+                ..OpenAiRouterConfig::default()
+            },
+            ups: crate::ups::UpsConfig {
+                enabled: true,
+                ..crate::ups::UpsConfig::default()
+            },
+            quiet_hours: crate::quiet_hours::QuietHoursConfig {
+                enabled: true,
+                start_time,
+                end_time,
+                ..crate::quiet_hours::QuietHoursConfig::default()
+            },
+            ..Config::default()
+        };
+
+        let flare = Flare::cli(config.flare.clone(), None, Vec::new());
+        let keys = Keys::open(&dir).unwrap();
+        let state_dir = dir.join("state");
+        std::fs::create_dir_all(&state_dir).unwrap();
+        let app = Arc::new(App::new(
+            config,
+            flare,
+            Arc::new(Store::new()),
+            keys,
+            None,
+            state_dir,
+        ));
+
+        let r = router(app.clone());
+        let mk_req = || {
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/chat/completions")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(r#"{"model":"z-image-grp","messages":[]}"#))
+                .unwrap()
+        };
+
+        // 1. Active Quiet Hours blocks hotswap with 503 + Retry-After.
+        let qh_resp = r.clone().oneshot(mk_req()).await.unwrap();
+        assert_eq!(qh_resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert!(qh_resp.headers().get(header::RETRY_AFTER).is_some());
+        let qh_body: Value =
+            serde_json::from_slice(&qh_resp.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        assert_eq!(qh_body["error"]["code"], "hotswap_quiet_hours");
+
+        // 2. Snoozing Quiet Hours clears the Quiet Hours guard; UPS on-battery takes precedence.
+        let _ = app.quiet_hours.set_snooze(true);
+        let mut vars = BTreeMap::new();
+        vars.insert("ups.status".into(), "OB DISCHRG".into());
+        vars.insert("battery.charge".into(), "85".into());
+        app.ups
+            .set_reading_for_test(crate::ups::UpsReading::from_vars(&vars));
+        let ups_resp = r.clone().oneshot(mk_req()).await.unwrap();
+        assert_eq!(ups_resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let ups_body: Value =
+            serde_json::from_slice(&ups_resp.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        assert_eq!(ups_body["error"]["code"], "hotswap_ups_outage");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -283,6 +283,7 @@ pub struct LiveSelfMetrics {
     pub openai_active_streams: u64,
     pub openai_requests_total: u64,
     pub openai_errors_total: u64,
+    pub openai_hotswaps: crate::openai::HotswapCounters,
     pub api_keys_configured: usize,
     pub api_keys_active: usize,
 }
@@ -558,6 +559,25 @@ impl SelfMetricsSnapshot {
             self.live.openai_errors_total
         );
 
+        let hc = self.live.openai_hotswaps;
+        let _ = writeln!(
+            out,
+            "# HELP chaldea_openai_hotswaps_total Total on-demand model hotswap events by outcome."
+        );
+        let _ = writeln!(out, "# TYPE chaldea_openai_hotswaps_total counter");
+        for (outcome, val) in [
+            ("succeeded", hc.succeeded),
+            ("failed", hc.failed),
+            ("rejected", hc.rejected),
+            ("coalesced", hc.coalesced),
+            ("idle_return", hc.idle_returns),
+        ] {
+            let _ = writeln!(
+                out,
+                "chaldea_openai_hotswaps_total{{outcome=\"{outcome}\"}} {val}"
+            );
+        }
+
         let _ = writeln!(
             out,
             "# HELP chaldea_api_keys_configured Total API keys configured in keys.toml."
@@ -656,6 +676,13 @@ impl SelfMetricsSnapshot {
                 "active_streams": self.live.openai_active_streams,
                 "requests_total": self.live.openai_requests_total,
                 "errors_total": self.live.openai_errors_total,
+                "hotswaps": {
+                    "succeeded": self.live.openai_hotswaps.succeeded,
+                    "failed": self.live.openai_hotswaps.failed,
+                    "rejected": self.live.openai_hotswaps.rejected,
+                    "coalesced": self.live.openai_hotswaps.coalesced,
+                    "idle_returns": self.live.openai_hotswaps.idle_returns,
+                },
             },
             "api_keys": {
                 "configured": self.live.api_keys_configured,
@@ -1440,6 +1467,13 @@ mod tests {
             openai_active_streams: 2,
             openai_requests_total: 42,
             openai_errors_total: 3,
+            openai_hotswaps: crate::openai::HotswapCounters {
+                succeeded: 4,
+                failed: 1,
+                rejected: 2,
+                coalesced: 3,
+                idle_returns: 1,
+            },
             api_keys_configured: 4,
             api_keys_active: 3,
         });
@@ -1465,11 +1499,15 @@ mod tests {
         assert!(prom.contains("chaldea_gateway_hook_deliveries_total{hook=\"hook \\\"1\\\"\"} 5"));
         assert!(prom.contains("chaldea_api_keys_configured 4"));
         assert!(prom.contains("chaldea_api_keys_active 3"));
+        assert!(prom.contains("chaldea_openai_hotswaps_total{outcome=\"succeeded\"} 4"));
+        assert!(prom.contains("chaldea_openai_hotswaps_total{outcome=\"coalesced\"} 3"));
+        assert!(prom.contains("chaldea_openai_hotswaps_total{outcome=\"idle_return\"} 1"));
 
         let js = snap.to_json();
         assert_eq!(js["http"]["auth_failures"]["unauthorized"], 1);
         assert_eq!(js["http"]["auth_failures"]["forbidden"], 1);
         assert_eq!(js["openai"]["requests_total"], 42);
+        assert_eq!(js["openai"]["hotswaps"]["succeeded"], 4);
         assert_eq!(js["api_keys"]["active"], 3);
     }
 

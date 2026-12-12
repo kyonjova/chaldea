@@ -117,6 +117,7 @@ pub(super) async fn get_self_metrics(
 
     let (stream_alive, stream_samples, stream_restarts) = app.store.stream_counters();
     let (openai_active, openai_requests, openai_errors) = app.openai.counters();
+    let openai_hotswaps = app.openai.hotswap_counters();
     let (keys_configured, keys_active) = {
         let keys = app.keys.lock().unwrap_or_else(|e| e.into_inner());
         (keys.entries().len(), keys.active_count())
@@ -139,6 +140,7 @@ pub(super) async fn get_self_metrics(
         openai_active_streams: openai_active,
         openai_requests_total: openai_requests,
         openai_errors_total: openai_errors,
+        openai_hotswaps,
         api_keys_configured: keys_configured,
         api_keys_active: keys_active,
     });
