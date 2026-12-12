@@ -1541,17 +1541,36 @@ fn defer_ups_restore_to_quiet_hours(
         if eval.in_window
             && let Some(wid) = eval.active_window_id
         {
-            s.last_unloaded_window_id = Some(wid);
-            s.last_window_end_unix_secs = eval.active_window_end_unix_secs;
-        }
-        for g in groups {
-            if !s.last_unloaded_groups.contains(g) {
-                s.last_unloaded_groups.push(g.clone());
-            }
-        }
-        for svc in services {
-            if !s.last_unloaded_services.contains(svc) {
-                s.last_unloaded_services.push(svc.clone());
+            if s.last_unloaded_window_id.as_deref() == Some(wid.as_str()) {
+                for g in groups {
+                    if !s.last_unloaded_groups.contains(g) {
+                        s.last_unloaded_groups.push(g.clone());
+                    }
+                }
+                for svc in services {
+                    if !s.last_unloaded_services.contains(svc) {
+                        s.last_unloaded_services.push(svc.clone());
+                    }
+                }
+            } else {
+                if s.pending_window_id.as_deref() != Some(wid.as_str()) {
+                    s.pending_window_id = Some(wid);
+                    s.pending_window_end_unix_secs = eval.active_window_end_unix_secs;
+                    s.pending_unloaded_groups.clear();
+                    s.pending_unloaded_services.clear();
+                } else if s.pending_window_end_unix_secs.is_none() {
+                    s.pending_window_end_unix_secs = eval.active_window_end_unix_secs;
+                }
+                for g in groups {
+                    if !s.pending_unloaded_groups.contains(g) {
+                        s.pending_unloaded_groups.push(g.clone());
+                    }
+                }
+                for svc in services {
+                    if !s.pending_unloaded_services.contains(svc) {
+                        s.pending_unloaded_services.push(svc.clone());
+                    }
+                }
             }
         }
         s.last_event = Some(format!(
@@ -1576,8 +1595,7 @@ pub(crate) async fn resume_for_ups(
 ) -> String {
     let _guard = app.quiet_hours.run_lock.clone().lock_owned().await;
 
-    if app.ups.is_outage_blocking() {
-        app.ups.requeue_unresumed(groups, services);
+    if app.ups.try_requeue_for_outage(groups, services) {
         return format!(
             "aborted UPS restore (new outage active); re-queued {} group(s), {} service(s)",
             groups.len(),
@@ -1597,8 +1615,7 @@ pub(crate) async fn resume_for_ups(
     let mut errors = Vec::new();
 
     for (idx, group) in groups.iter().enumerate() {
-        if app.ups.is_outage_blocking() {
-            app.ups.requeue_unresumed(&groups[idx..], services);
+        if app.ups.try_requeue_for_outage(&groups[idx..], services) {
             return format!(
                 "aborted UPS restore mid-resume (new outage active); re-queued {} group(s), {} service(s)",
                 groups.len() - idx,
@@ -1635,22 +1652,25 @@ pub(crate) async fn resume_for_ups(
             Err(err) => errors.push(format!("start {group}: {err:?}")),
         }
         let next_idx = if group_started { idx + 1 } else { idx };
-        if app.ups.is_outage_blocking() {
-            app.ups.requeue_unresumed(&groups[next_idx..], services);
-            return format!(
-                "aborted UPS restore mid-resume (new outage active); re-queued {} group(s), {} service(s)",
-                groups.len() - next_idx,
-                services.len()
-            );
-        }
-        if app.quiet_hours.is_blocking_launches() {
-            return defer_ups_restore_to_quiet_hours(app, &groups[next_idx..], services);
+        if next_idx < groups.len() || !services.is_empty() {
+            if app
+                .ups
+                .try_requeue_for_outage(&groups[next_idx..], services)
+            {
+                return format!(
+                    "aborted UPS restore mid-resume (new outage active); re-queued {} group(s), {} service(s)",
+                    groups.len() - next_idx,
+                    services.len()
+                );
+            }
+            if app.quiet_hours.is_blocking_launches() {
+                return defer_ups_restore_to_quiet_hours(app, &groups[next_idx..], services);
+            }
         }
     }
 
     for (s_idx, svc_id) in services.iter().enumerate() {
-        if app.ups.is_outage_blocking() {
-            app.ups.requeue_unresumed(&[], &services[s_idx..]);
+        if app.ups.try_requeue_for_outage(&[], &services[s_idx..]) {
             return format!(
                 "aborted UPS service restore (new outage active); re-queued {} service(s)",
                 services.len() - s_idx
@@ -1665,23 +1685,31 @@ pub(crate) async fn resume_for_ups(
             control::service_start(app, svc_id, "ups-monitor").await
         };
         let mut svc_started = false;
-        if let Ok(op) = res
-            && let Some(done) = wait_for_operation(app, op.id, DEFAULT_OP_WAIT_TIMEOUT).await
-            && done.state == OperationState::Succeeded
-        {
-            svc_started = true;
-            started_services.push(svc_id.clone());
+        match res {
+            Ok(op) => {
+                if let Some(done) = wait_for_operation(app, op.id, DEFAULT_OP_WAIT_TIMEOUT).await
+                    && done.state == OperationState::Succeeded
+                {
+                    svc_started = true;
+                    started_services.push(svc_id.clone());
+                }
+            }
+            Err(control::Refusal::State(_)) => {
+                svc_started = true;
+            }
+            Err(_) => {}
         }
         let next_s_idx = if svc_started { s_idx + 1 } else { s_idx };
-        if app.ups.is_outage_blocking() {
-            app.ups.requeue_unresumed(&[], &services[next_s_idx..]);
-            return format!(
-                "aborted UPS service restore (new outage active); re-queued {} service(s)",
-                services.len() - next_s_idx
-            );
-        }
-        if app.quiet_hours.is_blocking_launches() {
-            return defer_ups_restore_to_quiet_hours(app, &[], &services[next_s_idx..]);
+        if next_s_idx < services.len() {
+            if app.ups.try_requeue_for_outage(&[], &services[next_s_idx..]) {
+                return format!(
+                    "aborted UPS service restore (new outage active); re-queued {} service(s)",
+                    services.len() - next_s_idx
+                );
+            }
+            if app.quiet_hours.is_blocking_launches() {
+                return defer_ups_restore_to_quiet_hours(app, &[], &services[next_s_idx..]);
+            }
         }
     }
 
@@ -2054,7 +2082,10 @@ mod tests {
         let start_min = (now_min + 1440 - 60) % 1440;
         let end_min = (now_min + 60) % 1440;
 
-        let mut cfg = crate::config::Config::default();
+        let mut cfg = crate::config::Config {
+            flare: std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fake-flare"),
+            ..crate::config::Config::default()
+        };
         cfg.ups.enabled = true;
         cfg.quiet_hours = QuietHoursConfig {
             enabled: true,
@@ -2075,7 +2106,14 @@ mod tests {
 
         let mut keys = crate::keys::Keys::open(&dir).unwrap();
         let _ = keys.create("ops").unwrap();
-        let flare = crate::flare::Flare::cli(cfg.flare.clone(), None, Vec::new());
+        let flare = crate::flare::Flare::cli(
+            cfg.flare.clone(),
+            None,
+            vec![(
+                "FAKE_FLARE_STATE".into(),
+                dir.join("fake-state").display().to_string(),
+            )],
+        );
         let app = Arc::new(App::new(
             cfg,
             flare,
@@ -2118,11 +2156,14 @@ mod tests {
             "expected re-queue message on active outage, got: {abort_msg}"
         );
         let ups_snap = app.ups.snapshot();
+        assert_eq!(ups_snap["unloaded_for_outage"], false);
         assert_eq!(ups_snap["unloaded_groups"], json!(["glm53f"]));
         assert_eq!(ups_snap["unloaded_services"], json!(["comfy"]));
 
-        // 2. When mains returns during an active Quiet Hours window, UPS restore defers resume
-        //    into Quiet Hours state instead of waking GPUs inside Quiet Hours.
+        // 2. When mains returns during an active Quiet Hours window before Quiet Hours has run its
+        //    unload pass, UPS restore hands workloads off into `pending_unloaded_*` without
+        //    stamping `last_unloaded_window_id`, so the subsequent `supervise_tick` still runs
+        //    `execute_unload_locked` and promotes them into `last_unloaded_*`.
         app.ups.set_reading_for_test(crate::ups::UpsReading {
             raw_status: "OL".into(),
             status_label: "On Mains".into(),
@@ -2147,14 +2188,33 @@ mod tests {
             msg.contains("Quiet Hours"),
             "expected Quiet Hours deferral message, got: {msg}"
         );
+        let qh_pending = app.quiet_hours.current_state();
+        assert!(
+            qh_pending.last_unloaded_window_id.is_none(),
+            "pending deferral must not stamp last_unloaded_window_id before Quiet Hours unload runs"
+        );
+        assert!(
+            qh_pending
+                .pending_unloaded_groups
+                .contains(&"glm53f".to_owned())
+        );
+        assert!(
+            qh_pending
+                .pending_unloaded_services
+                .contains(&"comfy".to_owned())
+        );
+
+        // Next Quiet Hours tick runs unload (cluster is idle in fake-flare) and promotes the
+        // pending UPS workloads into `last_unloaded_*` for wake at window end.
+        supervise_tick(&app, &local_clock_now()).await;
         let qh_state = app.quiet_hours.current_state();
+        assert!(qh_state.last_unloaded_window_id.is_some());
         assert!(qh_state.last_unloaded_groups.contains(&"glm53f".to_owned()));
         assert!(
             qh_state
                 .last_unloaded_services
                 .contains(&"comfy".to_owned())
         );
-        assert!(qh_state.last_unloaded_window_id.is_some());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

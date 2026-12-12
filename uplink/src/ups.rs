@@ -637,13 +637,25 @@ impl UpsManager {
                 .is_some_and(|r| r.on_battery || r.low_battery)
     }
 
-    /// Re-queue unstarted groups/services onto `UpsRuntimeState` when a `resume_for_ups` run is
-    /// interrupted by a new power outage so they are not lost after `process_poll` drained them.
-    pub(crate) fn requeue_unresumed(&self, groups: &[String], services: &[String]) {
-        if groups.is_empty() && services.is_empty() {
-            return;
+    /// Atomically check whether an outage is blocking launches and, if so, re-queue any unstarted
+    /// groups/services onto `UpsRuntimeState` so they are not lost after `process_poll` drained
+    /// them. Deliberately does NOT set `unloaded_for_outage = true` so a new blackout still fires
+    /// `UpsAction::UnloadAndNotify` once its debounce window elapses.
+    pub(crate) fn try_requeue_for_outage(&self, groups: &[String], services: &[String]) -> bool {
+        if !self.config.enabled {
+            return false;
         }
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let blocking = self.is_shutdown_executing_locked(&st)
+            || st.on_battery_since.is_some()
+            || st.unload_in_flight
+            || st
+                .last_reading
+                .as_ref()
+                .is_some_and(|r| r.on_battery || r.low_battery);
+        if !blocking {
+            return false;
+        }
         for g in groups {
             if !st.unloaded_groups.contains(g) {
                 st.unloaded_groups.push(g.clone());
@@ -654,7 +666,7 @@ impl UpsManager {
                 st.unloaded_services.push(s.clone());
             }
         }
-        st.unloaded_for_outage = true;
+        true
     }
 
     #[cfg(test)]
@@ -1816,5 +1828,36 @@ mod tests {
         let snap_idle = mgr_idle.snapshot();
         assert_eq!(snap_idle["unloaded_groups"], serde_json::json!([]));
         assert_eq!(snap_idle["unloaded_for_outage"], false);
+
+        // 3. `try_requeue_for_outage` during the debounce window preserves unresumed workloads
+        //    without latching `unloaded_for_outage = true`, so `UnloadAndNotify` still fires once
+        //    debounce elapses on a new blackout.
+        let cfg_debounce = UpsConfig {
+            enabled: true,
+            debounce_seconds: 10,
+            shutdown_after_seconds: 300,
+            low_battery_pct: 20,
+            on_restore: UpsRestoreMode::ResumeLast,
+            restore_settle_seconds: 5,
+            ..UpsConfig::default()
+        };
+        let mgr_deb = UpsManager::new(cfg_debounce);
+        let a0 = mgr_deb.apply_poll(NutPollOutcome::Ok(reading_with("OB DISCHRG", 95)), t0, 1000);
+        assert!(a0.is_empty(), "pre-debounce poll must not unload yet");
+        assert!(mgr_deb.try_requeue_for_outage(&["glm53f".into()], &["comfy".into()]));
+        let snap_deb = mgr_deb.snapshot();
+        assert_eq!(snap_deb["unloaded_for_outage"], false);
+        assert_eq!(snap_deb["unloaded_groups"], serde_json::json!(["glm53f"]));
+        assert_eq!(snap_deb["unloaded_services"], serde_json::json!(["comfy"]));
+        let a1 = mgr_deb.apply_poll(
+            NutPollOutcome::Ok(reading_with("OB DISCHRG", 94)),
+            t0 + Duration::from_secs(11),
+            12000,
+        );
+        assert!(
+            a1.iter()
+                .any(|a| matches!(a, UpsAction::UnloadAndNotify { .. })),
+            "UnloadAndNotify must still fire after debounce even after try_requeue_for_outage, got: {a1:?}"
+        );
     }
 }

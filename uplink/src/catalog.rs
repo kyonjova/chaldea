@@ -3745,9 +3745,7 @@ fn collect_trust_manifest(
         }
         toml::Value::Array(arr) => {
             for item in arr {
-                if matches!(parent_key, Some("publishers" | "publisher" | "namespaces"))
-                    && let toml::Value::Table(sub) = item
-                {
+                if let toml::Value::Table(sub) = item {
                     collect_publisher_table(None, sub, manifest);
                 } else {
                     collect_trust_manifest(item, parent_key, manifest);
@@ -3758,15 +3756,33 @@ fn collect_trust_manifest(
             if is_revoked_or_untrusted_table(tbl) {
                 return;
             }
+            let has_nested_tables = tbl.values().any(|v| {
+                v.is_table()
+                    || v.as_array()
+                        .is_some_and(|a| a.iter().any(toml::Value::is_table))
+            });
+            if parent_key.is_none()
+                && !has_nested_tables
+                && tbl
+                    .keys()
+                    .any(|k| matches!(k.to_ascii_lowercase().as_str(), "namespace" | "publisher"))
+            {
+                collect_publisher_table(None, tbl, manifest);
+                return;
+            }
             for (k, v) in tbl {
                 let key_lower = k.to_ascii_lowercase();
                 if is_denylist_key(&key_lower) {
                     continue;
                 }
-                if matches!(parent_key, Some("publishers" | "namespaces"))
-                    && let toml::Value::Table(sub) = v
-                {
-                    collect_publisher_table(Some(k), sub, manifest);
+                if let toml::Value::Table(sub) = v {
+                    if matches!(parent_key, Some("publishers" | "namespaces")) {
+                        collect_publisher_table(Some(k), sub, manifest);
+                    } else if !collect_table_namespaces(sub).is_empty() {
+                        collect_publisher_table(None, sub, manifest);
+                    } else {
+                        collect_trust_manifest(v, Some(key_lower.as_str()), manifest);
+                    }
                 } else {
                     collect_trust_manifest(v, Some(key_lower.as_str()), manifest);
                 }
@@ -3796,12 +3812,10 @@ fn trust_toml_mentions(
             return false;
         };
         if let Some(ns) = ns_opt {
-            return manifest
-                .by_namespace
-                .get(ns)
-                .is_some_and(|fps| fps.contains(&fp))
-                || (manifest.by_namespace.is_empty()
-                    && manifest.unscoped_fingerprints.contains(&fp));
+            return match manifest.by_namespace.get(ns) {
+                Some(fps) => fps.contains(&fp),
+                None => manifest.unscoped_fingerprints.contains(&fp),
+            };
         }
         return manifest.unscoped_fingerprints.contains(&fp)
             || manifest.by_namespace.values().any(|fps| fps.contains(&fp));
@@ -7668,6 +7682,44 @@ RECIPE = Recipe(
             Some("community-dev"),
             Some(fp2)
         ));
+
+        // `[[keys]]` table-array entries and top-level `trusted_keys` preserve key pinning and
+        // unscoped fallback for unconfigured namespaces without weakening pinned namespaces.
+        let key_table_fp = "2222222222222222222222222222222222222222222222222222222222222222";
+        let unscoped_fp = "3333333333333333333333333333333333333333333333333333333333333333";
+        let keys_toml = format!(
+            "trusted_keys = [\"sha256:{unscoped_fp}\"]\n\
+             [[keys]]\n\
+             namespace = \"JMNI-Labs\"\n\
+             fingerprint = \"sha256:{key_table_fp}\"\n"
+        );
+        assert!(trust_toml_mentions(
+            &keys_toml,
+            Some("JMNI-Labs"),
+            Some(&format!("sha256:{key_table_fp}"))
+        ));
+        assert!(!trust_toml_mentions(&keys_toml, Some("JMNI-Labs"), None));
+        assert!(!trust_toml_mentions(
+            &keys_toml,
+            Some("JMNI-Labs"),
+            Some(unscoped_fp)
+        ));
+        assert!(trust_toml_mentions(
+            &keys_toml,
+            Some("indie-org"),
+            Some(unscoped_fp)
+        ));
+        assert!(!trust_toml_mentions(&keys_toml, Some("indie-org"), None));
+
+        // Flat single-publisher root table preserves key pinning too.
+        let flat_toml =
+            format!("namespace = \"flat-lab\"\nfingerprint = \"sha256:{key_table_fp}\"\n");
+        assert!(trust_toml_mentions(
+            &flat_toml,
+            Some("flat-lab"),
+            Some(key_table_fp)
+        ));
+        assert!(!trust_toml_mentions(&flat_toml, Some("flat-lab"), None));
 
         // Malformed publisher.json on disk must fail closed (`trusted: false, needs_approval: true`).
         let dir =
