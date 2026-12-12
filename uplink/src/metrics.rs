@@ -1105,15 +1105,22 @@ impl Store {
         out
     }
 
-    /// Last-seen `(model_id, Option<ModelMetadata>)` for every group this store has observed,
-    /// including stopped/dormant groups. Used by OpenAI on-demand hotswap to resolve and advertise
-    /// dormant allowlisted groups with their true served model ID and modality metadata.
-    pub fn known_group_models(
+    /// Last-seen `(model_id, Option<ModelMetadata>)` for groups in `allowed` that this store has
+    /// observed (including stopped/dormant groups). Filtering by `allowed` avoids cloning metadata
+    /// for non-hotswappable groups on every model-listing request.
+    pub fn known_group_models_for(
         &self,
+        allowed: &std::collections::BTreeSet<String>,
     ) -> HashMap<String, (String, Option<crate::prom::ModelMetadata>)> {
+        if allowed.is_empty() {
+            return HashMap::new();
+        }
         let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let mut out = HashMap::new();
-        for (name, group) in &inner.groups {
+        for name in allowed {
+            let Some(group) = inner.groups.get(name) else {
+                continue;
+            };
             let meta = group
                 .detail
                 .as_ref()

@@ -400,7 +400,6 @@ export interface OpenAiRouteEntry {
 	groups: string[];
 	endpoints: string[];
 	max_model_len?: number | null;
-	modality?: string | null;
 }
 
 export interface OpenAiHotswapActiveSwap {

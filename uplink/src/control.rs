@@ -1064,6 +1064,21 @@ fn started_launch(lines: &[String]) -> Option<String> {
     })
 }
 
+/// The rank-zero HTTP URL in `group LAUNCH started; once loaded, rank zero on ... serves http://...`.
+fn started_url(lines: &[String]) -> Option<String> {
+    lines.iter().find_map(|line| {
+        let rest = line.strip_prefix("group ")?;
+        let (_, after) = rest.split_once("started;")?;
+        let (_, url_part) = after.split_once("serves ")?;
+        let raw = url_part
+            .split_whitespace()
+            .next()?
+            .trim_end_matches(['.', ',', ';']);
+        crate::prom::parse_http_url(raw)?;
+        Some(raw.to_owned())
+    })
+}
+
 /// Read what the agents retained of a launch's output into the operation's log.
 async fn tail(app: &Arc<App>, id: u64, launch: &str) {
     app.control
@@ -1105,6 +1120,9 @@ async fn start_group(
     }
     let launch = started_launch(&lines)
         .ok_or_else(|| StepError::Failed(format!("{what} did not name the launch it started")))?;
+    if let Some(url) = started_url(&lines) {
+        app.store.set_group_url_hint(name.to_owned(), url);
+    }
     // Forget the pre-start listing before exposing the launch id, so clients opening
     // `/api/groups/{name}/logs` immediately during `loading` see the new launch.
     app.invalidate().await;

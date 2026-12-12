@@ -630,13 +630,12 @@ impl UpsManager {
         if !self.config.enabled {
             return false;
         }
-        if self.shutdown_in_flight.load(Ordering::Acquire) {
+        if self.is_shutdown_executing() {
             return true;
         }
         let s = self.state.lock().unwrap_or_else(|e| e.into_inner());
         s.on_battery_since.is_some()
             || s.unload_in_flight
-            || s.shutdown_triggered
             || s.last_reading
                 .as_ref()
                 .is_some_and(|r| r.on_battery || r.low_battery)

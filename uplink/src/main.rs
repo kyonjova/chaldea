@@ -1301,14 +1301,12 @@ async fn serve(directory: PathBuf, state_dir: PathBuf, uplink: Uplink) -> Result
         ));
     }
     if app.config.openai.enabled
-        && app.config.openai.hotswap.enabled
         && app
             .config
             .openai
             .hotswap
-            .idle_return_group
-            .as_deref()
-            .is_some_and(|s| !s.trim().is_empty())
+            .effective_idle_return_group()
+            .is_some()
     {
         let app_h = app.clone();
         supervised_tasks.push(spawn_supervised(

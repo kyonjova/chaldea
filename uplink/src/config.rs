@@ -817,11 +817,6 @@ pub const DEFAULT_OPENAI_LISTEN: &str = "0.0.0.0:7979";
 /// Default max request body size accepted by `[openai]` (32 MiB to accommodate vision payloads).
 pub const DEFAULT_OPENAI_MAX_BODY_BYTES: usize = 32 * 1024 * 1024;
 
-/// Optional unified OpenAI-compatible pass-through router (`[openai]` in `uplink.toml`).
-///
-/// Runs on its own dedicated listener (default `0.0.0.0:7979`) exposing *only* `/v1/*` and
-/// `/health` with zero `/api/*` cluster-control routes, authenticated by dedicated inference
-/// bearer keys separate from Uplink's admin keys.
 /// On-demand model hotswapping settings for the unified OpenAI router (`[openai.hotswap]`).
 ///
 /// Disabled by default (`enabled = false`). When enabled, incoming `/v1/*` requests naming a
@@ -833,8 +828,8 @@ pub const DEFAULT_OPENAI_MAX_BODY_BYTES: usize = 32 * 1024 * 1024;
 pub struct OpenAiHotswapConfig {
     /// Enable on-demand model hotswapping on the OpenAI router [default: `false`].
     pub enabled: bool,
-    /// Explicit allowlist of saved Orbit group names eligible for on-demand hotswap.
-    /// Empty refuses all swaps (fail-closed).
+    /// Explicit allowlist of saved Orbit group names eligible for on-demand hotswap and
+    /// `idle_return_group`. Empty refuses all automatic swaps (fail-closed).
     pub allowed_groups: Vec<String>,
     /// Optional alias map (`"requested-model-id" = "saved-orbit-group-name"`).
     /// Every target group must also appear in `allowed_groups`.
@@ -843,17 +838,72 @@ pub struct OpenAiHotswapConfig {
     /// it (anti-thrash cooldown) [default: `60`].
     pub min_dwell_seconds: u64,
     /// Seconds to wait for active requests on conflicting groups to drain before returning `503`
-    /// [default: `30`].
+    /// [default: `30`]. `0` disables draining (refuses immediately when busy); positive values are
+    /// clamped by `StopDrain` to `5..=1800`s.
     pub drain_timeout_seconds: u64,
-    /// Maximum seconds a waiting HTTP client holds open while a target group starts [default: `180`].
+    /// Maximum seconds an HTTP client and the swap coordinator wait for a target group to start
+    /// [default: `180`, clamped `10..=1800`]. Independent of `uplink.start_timeout_seconds`: if a
+    /// cold load exceeds this budget, waiting callers receive `504` while the underlying
+    /// `control::switch` continues in the background and records `min_dwell_seconds` upon success.
     pub swap_timeout_seconds: u64,
-    /// Maximum concurrent waiting callers queued behind an in-flight hotswap [default: `16`].
+    /// Maximum concurrent coalesced callers queued behind an in-flight hotswap leader [default: `16`].
     pub max_waiters: usize,
-    /// Optional saved Orbit group to restore automatically after `idle_return_seconds` of zero
-    /// router and Flare request activity.
+    /// Optional saved Orbit group (must also appear in `allowed_groups`) to restore automatically
+    /// after `idle_return_seconds` of zero router and Flare request activity.
     pub idle_return_group: Option<String>,
-    /// Idle seconds before restoring `idle_return_group` [default: `600`].
+    /// Idle seconds before restoring `idle_return_group` (`0` disables the watchdog) [default: `600`].
     pub idle_return_seconds: u64,
+}
+
+impl OpenAiHotswapConfig {
+    /// Normalized set of non-empty allowlisted saved Orbit group names.
+    pub fn normalized_allowed_groups(&self) -> std::collections::BTreeSet<String> {
+        self.allowed_groups
+            .iter()
+            .map(|g| g.trim())
+            .filter(|g| !g.is_empty())
+            .map(str::to_owned)
+            .collect()
+    }
+
+    /// Normalized `(alias -> target_group)` map containing only trimmed, non-empty pairs whose
+    /// target group is present in `allowed`.
+    pub fn normalized_model_map(
+        &self,
+        allowed: &std::collections::BTreeSet<String>,
+    ) -> std::collections::BTreeMap<String, String> {
+        let mut out = std::collections::BTreeMap::new();
+        for (raw_alias, raw_group) in &self.model_map {
+            let alias = raw_alias.trim();
+            let group = raw_group.trim();
+            if !alias.is_empty() && !group.is_empty() && allowed.contains(group) {
+                out.insert(alias.to_owned(), group.to_owned());
+            }
+        }
+        out
+    }
+
+    /// Clamped HTTP client / swap coordinator wait budget (`10..=1800`s).
+    pub fn effective_swap_timeout(&self) -> std::time::Duration {
+        std::time::Duration::from_secs(self.swap_timeout_seconds.clamp(10, 1800))
+    }
+
+    /// Effective `idle_return_group` when the watchdog is enabled and allowed.
+    /// Enforces the same fail-closed `allowed_groups` gate as request-driven hotswaps.
+    pub fn effective_idle_return_group(&self) -> Option<&str> {
+        if !self.enabled || self.idle_return_seconds == 0 {
+            return None;
+        }
+        let target = self
+            .idle_return_group
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())?;
+        self.allowed_groups
+            .iter()
+            .any(|g| g.trim() == target)
+            .then_some(target)
+    }
 }
 
 impl Default for OpenAiHotswapConfig {
@@ -872,6 +922,11 @@ impl Default for OpenAiHotswapConfig {
     }
 }
 
+/// Optional unified OpenAI-compatible pass-through router (`[openai]` in `uplink.toml`).
+///
+/// Runs on its own dedicated listener (default `0.0.0.0:7979`) exposing *only* `/v1/*` and
+/// `/health` with zero `/api/*` cluster-control routes, authenticated by dedicated inference
+/// bearer keys separate from Uplink's admin keys.
 #[derive(Clone, Deserialize, PartialEq, Eq)]
 #[serde(default)]
 pub struct OpenAiRouterConfig {

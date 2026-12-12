@@ -321,16 +321,26 @@
 							</span>
 						{/if}
 						{#if oa.hotswap?.enabled}
+							{@const allowedCount = oa.hotswap.allowed_groups.length}
+							{@const pillColor = oa.hotswap.active_swap
+								? 'var(--c-amber)'
+								: allowedCount === 0
+									? 'var(--c-muted)'
+									: 'var(--c-violet)'}
 							<span
 								class="rounded-full px-2 py-0.5 font-mono text-[11px] font-semibold"
-								style="background: color-mix(in srgb, {oa.hotswap.active_swap ? 'var(--c-amber)' : 'var(--c-violet)'} 16%, transparent); color: {oa.hotswap.active_swap ? 'var(--c-amber)' : 'var(--c-violet)'}"
-								title={oa.hotswap.idle_return_group
-									? `Allowed: ${oa.hotswap.allowed_groups.join(', ')} · idle return → ${oa.hotswap.idle_return_group} (${oa.hotswap.idle_return_seconds}s)`
-									: `Allowed: ${oa.hotswap.allowed_groups.join(', ')}`}
+								style="background: color-mix(in srgb, {pillColor} 16%, transparent); color: {pillColor}"
+								title={allowedCount === 0
+									? 'Fail-closed: allowed_groups is empty; no automatic swaps can run'
+									: oa.hotswap.idle_return_group
+										? `Allowed: ${oa.hotswap.allowed_groups.join(', ')} · idle return → ${oa.hotswap.idle_return_group} (${oa.hotswap.idle_return_seconds}s)`
+										: `Allowed: ${oa.hotswap.allowed_groups.join(', ')}`}
 							>
 								{oa.hotswap.active_swap
 									? `swapping → ${oa.hotswap.active_swap.target_group}`
-									: `hotswap · ${oa.hotswap.allowed_groups.length} group${oa.hotswap.allowed_groups.length === 1 ? '' : 's'}`}
+									: allowedCount === 0
+										? 'hotswap · no groups allowed'
+										: `hotswap · ${allowedCount} group${allowedCount === 1 ? '' : 's'}`}
 							</span>
 						{/if}
 						<span class="font-mono text-[11px]" style="color: var(--c-muted)">

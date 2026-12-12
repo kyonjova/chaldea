@@ -4,7 +4,9 @@
 //! and `/health` with zero `/api/*` cluster-control routes. Routes inference requests dynamically
 //! by `"model"` across all actively serving HyperFlare rank-0 endpoints (with least-loaded
 //! replica selection for replicated `TP2 + TP2` launches) and streams SSE / chunked responses
-//! straight through with zero response buffering and zero extra crate dependencies.
+//! straight through with zero response buffering and zero extra crate dependencies. Also owns the
+//! opt-in single-flight on-demand model hotswap coordinator and `idle_return_group` watchdog
+//! (`[openai.hotswap]`).
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -35,8 +37,12 @@ const MAX_UPSTREAM_HEADER_BYTES: usize = 64 * 1024;
 const MAX_CHUNK_LINE_BYTES: usize = 4096;
 const STREAM_CHUNK_BYTES: usize = 16 * 1024;
 const ORBIT_ADDR_CACHE_TTL: Duration = Duration::from_secs(60);
-const HOTSWAP_READY_GRACE: Duration = Duration::from_secs(5);
+/// Readiness wait after `control::switch` succeeds for URL propagation into `app.store` (exceeds
+/// `prom::supervise`'s 10s `flare ls` refresh cadence plus one scrape when `orbit run` omits a URL).
+const HOTSWAP_READY_GRACE: Duration = Duration::from_secs(15);
 const IDLE_WATCHDOG_TICK: Duration = Duration::from_secs(15);
+const MODEL_STATUS_ACTIVE: &str = "active";
+const MODEL_STATUS_DORMANT: &str = "dormant";
 
 fn now_millis() -> u64 {
     SystemTime::now()
@@ -48,6 +54,7 @@ fn now_millis() -> u64 {
 enum SwapOutcome {
     Ready,
     Busy { message: String, retry_after: u64 },
+    TimedOut(String),
     Failed(String),
 }
 
@@ -61,7 +68,9 @@ struct InFlightSwap {
 
 struct LastSwapRecord {
     group: String,
+    /// Monotonic clock for `min_dwell_seconds` cooldown arithmetic (immune to wall-clock jumps).
     completed_at: Instant,
+    /// Wall-clock Unix ms exposed in `GET /api/gateway` telemetry.
     completed_at_ms: u64,
 }
 
@@ -95,11 +104,11 @@ pub struct OpenAiRouterState {
     last_swap: Arc<Mutex<Option<LastSwapRecord>>>,
     /// Epoch ms of last observed router or Flare inference activity (for `idle_return_group`).
     last_activity_ms: Arc<AtomicU64>,
-    hotswaps_succeeded: Arc<AtomicU64>,
-    hotswaps_failed: Arc<AtomicU64>,
-    hotswaps_rejected: Arc<AtomicU64>,
-    hotswaps_coalesced: Arc<AtomicU64>,
-    idle_returns_total: Arc<AtomicU64>,
+    hotswaps_succeeded: AtomicU64,
+    hotswaps_failed: AtomicU64,
+    hotswaps_rejected: AtomicU64,
+    hotswaps_coalesced: AtomicU64,
+    idle_returns_total: AtomicU64,
 }
 
 impl Default for OpenAiRouterState {
@@ -117,11 +126,11 @@ impl Default for OpenAiRouterState {
             in_flight_swap: Arc::new(Mutex::new(None)),
             last_swap: Arc::new(Mutex::new(None)),
             last_activity_ms: Arc::new(AtomicU64::new(now_millis())),
-            hotswaps_succeeded: Arc::new(AtomicU64::new(0)),
-            hotswaps_failed: Arc::new(AtomicU64::new(0)),
-            hotswaps_rejected: Arc::new(AtomicU64::new(0)),
-            hotswaps_coalesced: Arc::new(AtomicU64::new(0)),
-            idle_returns_total: Arc::new(AtomicU64::new(0)),
+            hotswaps_succeeded: AtomicU64::new(0),
+            hotswaps_failed: AtomicU64::new(0),
+            hotswaps_rejected: AtomicU64::new(0),
+            hotswaps_coalesced: AtomicU64::new(0),
+            idle_returns_total: AtomicU64::new(0),
         }
     }
 }
@@ -403,61 +412,47 @@ impl OpenAiRouterState {
     }
 }
 
-fn normalized_allowed_groups(cfg: &OpenAiHotswapConfig) -> BTreeSet<String> {
-    cfg.allowed_groups
-        .iter()
-        .map(|g| g.trim())
-        .filter(|g| !g.is_empty())
-        .map(str::to_owned)
-        .collect()
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HotswapMatch {
+    Alias,
+    GroupOrModel,
 }
 
-/// If `requested_model` is explicitly mapped in `[openai.hotswap].model_map` to an allowlisted
-/// group, return that target group name.
-fn mapped_hotswap_group(cfg: &OpenAiHotswapConfig, requested_model: &str) -> Option<String> {
-    if !cfg.enabled {
-        return None;
-    }
-    let allowed = normalized_allowed_groups(cfg);
-    if allowed.is_empty() {
-        return None;
-    }
-    let target = cfg.model_map.get(requested_model)?.trim();
-    if !target.is_empty() && allowed.contains(target) {
-        Some(target.to_owned())
-    } else {
-        None
-    }
-}
-
-/// Resolve a requested model ID to an allowlisted Orbit group eligible for on-demand hotswap.
-/// Returns `None` when hotswap is disabled, the allowlist is empty, or no allowlisted mapping matches.
-fn resolve_hotswap_group(app: &App, requested_model: &str) -> Option<String> {
+/// Resolve `requested_model` against the canonical normalized allowlist and `model_map`.
+/// When `alias_only` is true, only explicit `model_map` aliases are considered.
+fn resolve_hotswap_target(
+    app: &App,
+    requested_model: &str,
+    alias_only: bool,
+) -> Option<(String, HotswapMatch)> {
     let cfg = &app.config.openai.hotswap;
     if !cfg.enabled {
         return None;
     }
-    let allowed = normalized_allowed_groups(cfg);
+    let allowed = cfg.normalized_allowed_groups();
     if allowed.is_empty() {
         return None;
     }
-    if let Some(target) = cfg
-        .model_map
-        .get(requested_model)
-        .map(|s| s.trim())
-        .filter(|s| !s.is_empty() && allowed.contains(*s))
-    {
-        return Some(target.to_owned());
+    let trimmed = requested_model.trim();
+    if trimmed.is_empty() {
+        return None;
     }
-    if allowed.contains(requested_model) {
-        return Some(requested_model.to_owned());
+    let model_map = cfg.normalized_model_map(&allowed);
+    if let Some(target) = model_map.get(trimmed) {
+        return Some((target.clone(), HotswapMatch::Alias));
     }
-    let known = app.store.known_group_models();
+    if alias_only {
+        return None;
+    }
+    if allowed.contains(trimmed) {
+        return Some((trimmed.to_owned(), HotswapMatch::GroupOrModel));
+    }
+    let known = app.store.known_group_models_for(&allowed);
     for group in &allowed {
         if let Some((known_model, _)) = known.get(group)
-            && known_model == requested_model
+            && known_model == trimmed
         {
-            return Some(group.clone());
+            return Some((group.clone(), HotswapMatch::GroupOrModel));
         }
     }
     None
@@ -481,32 +476,28 @@ fn collect_dormant_hotswap_entries(
     if !cfg.enabled {
         return Vec::new();
     }
-    let allowed = normalized_allowed_groups(cfg);
+    let allowed = cfg.normalized_allowed_groups();
     if allowed.is_empty() {
         return Vec::new();
     }
+    let model_map = cfg.normalized_model_map(&allowed);
     let live_groups: BTreeSet<&str> = targets.iter().map(|t| t.group.as_str()).collect();
-    let known = app.store.known_group_models();
+    let known = app.store.known_group_models_for(&allowed);
 
     let mut entries: BTreeMap<String, DormantHotswapEntry> = BTreeMap::new();
     let mut mapped_groups: BTreeSet<String> = BTreeSet::new();
 
-    for (alias, raw_group) in &cfg.model_map {
-        let alias = alias.trim();
-        let group = raw_group.trim();
-        if alias.is_empty() || group.is_empty() || !allowed.contains(group) {
-            continue;
-        }
-        mapped_groups.insert(group.to_owned());
-        if live_models.contains(alias) || live_groups.contains(group) {
+    for (alias, group) in &model_map {
+        mapped_groups.insert(group.clone());
+        if live_models.contains(alias) || live_groups.contains(group.as_str()) {
             continue;
         }
         let model_meta = known.get(group).and_then(|(_, m)| m.clone());
         entries.insert(
-            alias.to_owned(),
+            alias.clone(),
             DormantHotswapEntry {
-                id: alias.to_owned(),
-                group: group.to_owned(),
+                id: alias.clone(),
+                group: group.clone(),
                 model_meta,
             },
         );
@@ -756,7 +747,7 @@ fn attach_meta_fields(obj: &mut Value, meta: &ModelMetadata) {
     }
 }
 
-fn build_model_object(id: &str, list: &[&RouteTarget]) -> Value {
+fn build_model_object(id: &str, list: &[&RouteTarget], hotswap_enabled: bool) -> Value {
     let mut obj = json!({
         "id": id,
         "object": "model",
@@ -768,12 +759,17 @@ fn build_model_object(id: &str, list: &[&RouteTarget]) -> Value {
     if let Some(meta) = select_canonical_meta(list) {
         attach_meta_fields(&mut obj, meta);
     }
-    obj["chaldea"] = json!({
-        "replicas": list.len(),
-        "groups": list.iter().map(|t| t.group.as_str()).collect::<Vec<_>>(),
-        "source": list[0].source,
-        "status": "active",
-    });
+    let mut chaldea = serde_json::Map::new();
+    chaldea.insert("replicas".into(), json!(list.len()));
+    chaldea.insert(
+        "groups".into(),
+        json!(list.iter().map(|t| t.group.as_str()).collect::<Vec<_>>()),
+    );
+    chaldea.insert("source".into(), json!(list[0].source));
+    if hotswap_enabled {
+        chaldea.insert("status".into(), json!(MODEL_STATUS_ACTIVE));
+    }
+    obj["chaldea"] = Value::Object(chaldea);
     obj
 }
 
@@ -793,7 +789,7 @@ fn build_dormant_model_object(entry: &DormantHotswapEntry) -> Value {
         "replicas": 0,
         "groups": [entry.group],
         "source": "hotswap",
-        "status": "dormant",
+        "status": MODEL_STATUS_DORMANT,
         "hotswap": true,
     });
     obj
@@ -803,7 +799,7 @@ fn build_model_info_from_meta(
     id: &str,
     meta: Option<&ModelMetadata>,
     max_input_tokens: Option<u64>,
-    status: &'static str,
+    status: Option<&'static str>,
 ) -> Value {
     let mode = meta.map_or("chat", ModelMetadata::litellm_mode);
     let supported_endpoints: Vec<&'static str> = match meta {
@@ -820,7 +816,9 @@ fn build_model_info_from_meta(
     info.insert("mode".into(), json!(mode));
     info.insert("supported_endpoints".into(), json!(supported_endpoints));
     info.insert("supports_vision".into(), json!(supports_vision));
-    info.insert("chaldea_status".into(), json!(status));
+    if let Some(st) = status {
+        info.insert("chaldea_status".into(), json!(st));
+    }
     if meta.is_none_or(ModelMetadata::produces_text)
         && let Some(max_len) = max_input_tokens
     {
@@ -840,10 +838,15 @@ fn build_model_info_from_meta(
     })
 }
 
-fn build_model_info_object(id: &str, list: &[&RouteTarget]) -> Value {
+fn build_model_info_object(id: &str, list: &[&RouteTarget], hotswap_enabled: bool) -> Value {
     let meta = select_canonical_meta(list);
     let max_len = list.iter().filter_map(|t| t.max_model_len).max();
-    build_model_info_from_meta(id, meta, max_len, "active")
+    build_model_info_from_meta(
+        id,
+        meta,
+        max_len,
+        hotswap_enabled.then_some(MODEL_STATUS_ACTIVE),
+    )
 }
 
 /// Include active `model_map` aliases pointing to currently live groups so `/v1/models` stays
@@ -857,20 +860,17 @@ fn collect_active_alias_targets<'a>(
     if !cfg.enabled {
         return extra;
     }
-    let allowed = normalized_allowed_groups(cfg);
-    for (alias, raw_group) in &cfg.model_map {
-        let alias = alias.trim();
-        let group = raw_group.trim();
-        if alias.is_empty()
-            || group.is_empty()
-            || !allowed.contains(group)
-            || by_model.contains_key(alias)
-        {
+    let allowed = cfg.normalized_allowed_groups();
+    if allowed.is_empty() {
+        return extra;
+    }
+    for (alias, group) in cfg.normalized_model_map(&allowed) {
+        if by_model.contains_key(&alias) {
             continue;
         }
         let matching: Vec<&'a RouteTarget> = targets.iter().filter(|t| t.group == group).collect();
         if !matching.is_empty() {
-            extra.insert(alias.to_owned(), matching);
+            extra.insert(alias, matching);
         }
     }
     extra
@@ -878,6 +878,7 @@ fn collect_active_alias_targets<'a>(
 
 async fn list_model_info(State(app): State<Arc<App>>) -> Response {
     let targets = collect_targets(&app);
+    let hotswap_enabled = app.config.openai.hotswap.enabled;
     let mut by_model: BTreeMap<String, Vec<&RouteTarget>> = BTreeMap::new();
     for t in &targets {
         by_model.entry(t.model.clone()).or_default().push(t);
@@ -890,7 +891,7 @@ async fn list_model_info(State(app): State<Arc<App>>) -> Response {
     let live_ids: BTreeSet<String> = by_model.keys().cloned().collect();
     let mut data: Vec<Value> = by_model
         .into_iter()
-        .map(|(id, list)| build_model_info_object(&id, &list))
+        .map(|(id, list)| build_model_info_object(&id, &list, hotswap_enabled))
         .collect();
     for dormant in collect_dormant_hotswap_entries(&app, &targets, &live_ids) {
         let max_len = dormant.model_meta.as_ref().and_then(|m| m.max_model_len);
@@ -898,7 +899,7 @@ async fn list_model_info(State(app): State<Arc<App>>) -> Response {
             &dormant.id,
             dormant.model_meta.as_ref(),
             max_len,
-            "dormant",
+            Some(MODEL_STATUS_DORMANT),
         ));
     }
     let body = json!({ "data": data }).to_string();
@@ -912,6 +913,7 @@ async fn list_model_info(State(app): State<Arc<App>>) -> Response {
 
 async fn list_models(State(app): State<Arc<App>>) -> Response {
     let targets = collect_targets(&app);
+    let hotswap_enabled = app.config.openai.hotswap.enabled;
     let mut by_model: BTreeMap<String, Vec<&RouteTarget>> = BTreeMap::new();
     for t in &targets {
         by_model.entry(t.model.clone()).or_default().push(t);
@@ -924,7 +926,7 @@ async fn list_models(State(app): State<Arc<App>>) -> Response {
     let live_ids: BTreeSet<String> = by_model.keys().cloned().collect();
     let mut data: Vec<Value> = by_model
         .into_iter()
-        .map(|(id, list)| build_model_object(&id, &list))
+        .map(|(id, list)| build_model_object(&id, &list, hotswap_enabled))
         .collect();
     for dormant in collect_dormant_hotswap_entries(&app, &targets, &live_ids) {
         data.push(build_dormant_model_object(&dormant));
@@ -958,7 +960,9 @@ async fn retrieve_model(
         }
     };
     let targets = collect_targets(&app);
-    let mapped_group = mapped_hotswap_group(&app.config.openai.hotswap, &model_id);
+    let hotswap_enabled = app.config.openai.hotswap.enabled;
+    let mapped_group = resolve_hotswap_target(&app, &model_id, true).map(|(g, _)| g);
+    let mut matched_by_alias = false;
     let mut matches: Vec<&RouteTarget> = targets.iter().filter(|t| t.model == model_id).collect();
     if matches.is_empty() {
         matches = targets.iter().filter(|t| t.group == model_id).collect();
@@ -967,9 +971,15 @@ async fn retrieve_model(
         && let Some(ref g) = mapped_group
     {
         matches = targets.iter().filter(|t| t.group == *g).collect();
+        matched_by_alias = !matches.is_empty();
     }
     if !matches.is_empty() {
-        let body = build_model_object(&matches[0].model, &matches).to_string();
+        let response_id = if matched_by_alias {
+            model_id.trim()
+        } else {
+            matches[0].model.as_str()
+        };
+        let body = build_model_object(response_id, &matches, hotswap_enabled).to_string();
         return (
             StatusCode::OK,
             [(header::CONTENT_TYPE, "application/json")],
@@ -980,7 +990,7 @@ async fn retrieve_model(
     let live_ids: BTreeSet<String> = targets.iter().map(|t| t.model.clone()).collect();
     if let Some(dormant) = collect_dormant_hotswap_entries(&app, &targets, &live_ids)
         .into_iter()
-        .find(|d| d.id == model_id || d.group == model_id)
+        .find(|d| d.id == model_id.trim() || d.group == model_id.trim())
     {
         let body = build_dormant_model_object(&dormant).to_string();
         return (
@@ -1610,7 +1620,7 @@ async fn proxy_v1_post(
         }
     };
 
-    let mapped_group = mapped_hotswap_group(&app.config.openai.hotswap, &requested_model);
+    let mapped_group = resolve_hotswap_target(&app, &requested_model, true).map(|(g, _)| g);
     let mut ranked = rank_targets(
         &targets,
         &requested_model,
@@ -1618,7 +1628,7 @@ async fn proxy_v1_post(
         &app.openai.rr_counter,
     );
     if ranked.is_empty()
-        && let Some(target_group) = resolve_hotswap_group(&app, &requested_model)
+        && let Some((target_group, _)) = resolve_hotswap_target(&app, &requested_model, false)
     {
         if let Err(err_resp) = ensure_hotswapped_group(&app, &target_group, &requested_model).await
         {
@@ -2218,7 +2228,7 @@ async fn ensure_hotswapped_group(
     }
 
     let max_waiters = cfg.max_waiters.max(1);
-    let swap_timeout = Duration::from_secs(cfg.swap_timeout_seconds.clamp(10, 1800));
+    let swap_timeout = cfg.effective_swap_timeout();
 
     let (mut done_rx, _waiter_guard) = {
         let mut slot = app
@@ -2249,7 +2259,10 @@ async fn ensure_hotswapped_group(
                 app.openai
                     .hotswaps_coalesced
                     .fetch_add(1, Ordering::Relaxed);
-                (active.done_rx.clone(), WaiterGuard(active.waiters.clone()))
+                (
+                    active.done_rx.clone(),
+                    Some(WaiterGuard(active.waiters.clone())),
+                )
             } else {
                 let other = active.target_group.clone();
                 app.openai.hotswaps_rejected.fetch_add(1, Ordering::Relaxed);
@@ -2297,41 +2310,16 @@ async fn ensure_hotswapped_group(
                 }
             }
 
-            if let Some(holder) = app.fleet_lease.current() {
-                app.openai.hotswaps_rejected.fetch_add(1, Ordering::Relaxed);
-                return Err(Box::new(openai_error_retry_after(
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    "server_error",
-                    "hotswap_busy",
-                    format!(
-                        "Cannot hotswap to '{target_group}' while fleet lease is held by '{}' ({})",
-                        holder.owner, holder.reason
-                    ),
-                    30,
-                )));
-            }
-            if let Some(op) = app.control.running() {
-                app.openai.hotswaps_rejected.fetch_add(1, Ordering::Relaxed);
-                return Err(Box::new(openai_error_retry_after(
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    "server_error",
-                    "hotswap_busy",
-                    format!(
-                        "Cannot hotswap to '{target_group}' while operation '{}' on '{}' is running",
-                        op.kind, op.group
-                    ),
-                    15,
-                )));
-            }
-
+            // FleetLease and running-operation enforcement lives in `control::switch`
+            // (`begin_with_lease_inner`), so refusal classification is unified with no TOCTOU race.
             let (done_tx, done_rx) = watch::channel(None);
-            let waiters = Arc::new(AtomicUsize::new(1));
+            let waiters = Arc::new(AtomicUsize::new(0));
             *slot = Some(InFlightSwap {
                 target_group: target_group.to_owned(),
                 started_at_ms: now_millis(),
                 reason: "request",
                 done_rx: done_rx.clone(),
-                waiters: waiters.clone(),
+                waiters,
             });
             let guard = InFlightSwapGuard {
                 slot: app.openai.in_flight_swap.clone(),
@@ -2342,9 +2330,17 @@ async fn ensure_hotswapped_group(
             let group_bg = target_group.to_owned();
             let model_bg = requested_model.to_owned();
             tokio::spawn(async move {
-                run_hotswap_task(app_bg, group_bg, Some(model_bg), "openai-hotswap", guard).await;
+                run_hotswap_task(
+                    app_bg,
+                    group_bg,
+                    Some(model_bg),
+                    "request",
+                    "openai-hotswap",
+                    guard,
+                )
+                .await;
             });
-            (done_rx, WaiterGuard(waiters))
+            (done_rx, None)
         }
     };
 
@@ -2360,6 +2356,13 @@ async fn ensure_hotswapped_group(
                 "hotswap_busy",
                 message,
                 retry_after,
+            ))),
+            Some(SwapOutcome::TimedOut(message)) => Err(Box::new(openai_error_retry_after(
+                StatusCode::GATEWAY_TIMEOUT,
+                "server_error",
+                "hotswap_timeout",
+                message,
+                15,
             ))),
             Some(SwapOutcome::Failed(message)) => Err(Box::new(openai_error_retry_after(
                 StatusCode::SERVICE_UNAVAILABLE,
@@ -2396,15 +2399,136 @@ async fn ensure_hotswapped_group(
     }
 }
 
+fn record_last_swap(app: &App, target_group: &str) {
+    let completed_ms = now_millis();
+    *app.openai
+        .last_swap
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = Some(LastSwapRecord {
+        group: target_group.to_owned(),
+        completed_at: Instant::now(),
+        completed_at_ms: completed_ms,
+    });
+    app.openai.touch_activity();
+}
+
+async fn record_hotswap_audit(
+    app: &App,
+    trigger: &'static str,
+    target_group: &str,
+    requested_model: Option<&str>,
+    operation_id: Option<u64>,
+    outcome: &'static str,
+    error: Option<&str>,
+) {
+    let mut entry = json!({
+        "event": "openai_hotswap",
+        "source": "openai-router",
+        "trigger": trigger,
+        "target_group": target_group,
+        "requested_model": requested_model,
+        "outcome": outcome,
+    });
+    if let Some(op_id) = operation_id {
+        entry["operation_id"] = json!(op_id);
+    }
+    if let Some(err) = error {
+        entry["error"] = json!(err);
+    }
+    app.record_audit("gateway", entry).await;
+}
+
+/// Follow a `control::switch` operation that outlived `swap_timeout_seconds` until it finishes
+/// (bounded by `start_timeout_seconds`) so `last_swap` and `min_dwell_seconds` stay honest.
+async fn watch_late_hotswap_completion(
+    app: Arc<App>,
+    op_id: u64,
+    target_group: String,
+    requested_model: Option<String>,
+    trigger: &'static str,
+    mut op_rx: tokio::sync::broadcast::Receiver<OperationEvent>,
+) {
+    let deadline = Instant::now() + Duration::from_secs(app.config.start_timeout_seconds.max(60));
+    loop {
+        if let Some(snap) = app.control.snapshot()
+            && snap.id == op_id
+            && snap.state != OperationState::Running
+        {
+            if snap.state == OperationState::Succeeded {
+                record_last_swap(&app, &target_group);
+                record_hotswap_audit(
+                    &app,
+                    trigger,
+                    &target_group,
+                    requested_model.as_deref(),
+                    Some(op_id),
+                    "succeeded_after_timeout",
+                    None,
+                )
+                .await;
+            }
+            return;
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            return;
+        }
+        let step = Duration::from_millis(500).min(deadline - now);
+        match tokio::time::timeout(step, op_rx.recv()).await {
+            Ok(Ok(OperationEvent::State(ev)))
+                if ev.id == op_id && ev.state != OperationState::Running =>
+            {
+                if ev.state == OperationState::Succeeded {
+                    record_last_swap(&app, &target_group);
+                    record_hotswap_audit(
+                        &app,
+                        trigger,
+                        &target_group,
+                        requested_model.as_deref(),
+                        Some(op_id),
+                        "succeeded_after_timeout",
+                        None,
+                    )
+                    .await;
+                }
+                return;
+            }
+            _ => {}
+        }
+    }
+}
+
 async fn run_hotswap_task(
     app: Arc<App>,
     target_group: String,
     requested_model: Option<String>,
-    key: &'static str,
+    trigger: &'static str,
+    op_requested_by: &'static str,
+    guard: InFlightSwapGuard,
+) {
+    run_hotswap_task_with_grace(
+        app,
+        target_group,
+        requested_model,
+        trigger,
+        op_requested_by,
+        HOTSWAP_READY_GRACE,
+        guard,
+    )
+    .await;
+}
+
+async fn run_hotswap_task_with_grace(
+    app: Arc<App>,
+    target_group: String,
+    requested_model: Option<String>,
+    trigger: &'static str,
+    op_requested_by: &'static str,
+    ready_grace: Duration,
     guard: InFlightSwapGuard,
 ) {
     let cfg = &app.config.openai.hotswap;
-    let swap_timeout = Duration::from_secs(cfg.swap_timeout_seconds.clamp(10, 1800));
+    let swap_timeout = cfg.effective_swap_timeout();
     let opts = StopDrain {
         force: false,
         drain: cfg.drain_timeout_seconds > 0,
@@ -2412,7 +2536,7 @@ async fn run_hotswap_task(
     };
 
     let mut op_rx = app.control.subscribe();
-    let op = match control::switch(&app, &target_group, key, opts).await {
+    let op = match control::switch(&app, &target_group, op_requested_by, opts).await {
         Ok(op) => op,
         Err(refusal) => {
             let (outcome, outcome_label) = match refusal {
@@ -2461,6 +2585,13 @@ async fn run_hotswap_task(
                     },
                     "busy",
                 ),
+                Refusal::State(msg) if msg.starts_with("fleet is busy:") => (
+                    SwapOutcome::Busy {
+                        message: format!("Cannot hotswap to '{target_group}': {msg}"),
+                        retry_after: 30,
+                    },
+                    "busy",
+                ),
                 Refusal::Unknown(msg)
                 | Refusal::State(msg)
                 | Refusal::NotConfigured(msg)
@@ -2478,15 +2609,14 @@ async fn run_hotswap_task(
             } else {
                 app.openai.hotswaps_failed.fetch_add(1, Ordering::Relaxed);
             }
-            app.record_audit(
-                "gateway",
-                json!({
-                    "event": "openai_hotswap",
-                    "key": key,
-                    "target_group": target_group,
-                    "requested_model": requested_model,
-                    "outcome": outcome_label,
-                }),
+            record_hotswap_audit(
+                &app,
+                trigger,
+                &target_group,
+                requested_model.as_deref(),
+                None,
+                outcome_label,
+                None,
             )
             .await;
             guard.complete(outcome);
@@ -2523,8 +2653,10 @@ async fn run_hotswap_task(
 
     match final_state {
         Ok(done) if done.state == OperationState::Succeeded => {
-            // Wait briefly for rank-0 URL propagation into `app.store.active_model_endpoints()`.
-            let ready_deadline = Instant::now() + HOTSWAP_READY_GRACE;
+            // The group is now loaded on the GPUs: record `last_swap` immediately so
+            // `min_dwell_seconds` protects it even if URL discovery outlasts `ready_grace`.
+            record_last_swap(&app, &target_group);
+            let ready_deadline = Instant::now() + ready_grace;
             let mut ready = false;
             loop {
                 if collect_targets(&app)
@@ -2540,49 +2672,34 @@ async fn run_hotswap_task(
                 tokio::time::sleep(Duration::from_millis(100)).await;
             }
             if ready {
-                let completed_ms = now_millis();
-                *app.openai
-                    .last_swap
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner()) = Some(LastSwapRecord {
-                    group: target_group.clone(),
-                    completed_at: Instant::now(),
-                    completed_at_ms: completed_ms,
-                });
-                app.openai.touch_activity();
                 app.openai
                     .hotswaps_succeeded
                     .fetch_add(1, Ordering::Relaxed);
-                app.record_audit(
-                    "gateway",
-                    json!({
-                        "event": "openai_hotswap",
-                        "key": key,
-                        "target_group": target_group,
-                        "requested_model": requested_model,
-                        "operation_id": op_id,
-                        "outcome": "succeeded",
-                    }),
+                record_hotswap_audit(
+                    &app,
+                    trigger,
+                    &target_group,
+                    requested_model.as_deref(),
+                    Some(op_id),
+                    "succeeded",
+                    None,
                 )
                 .await;
                 guard.complete(SwapOutcome::Ready);
             } else {
                 let msg = format!(
                     "Hotswap operation #{op_id} succeeded for '{target_group}', but no routable endpoint appeared within {}s",
-                    HOTSWAP_READY_GRACE.as_secs()
+                    ready_grace.as_secs()
                 );
                 app.openai.hotswaps_failed.fetch_add(1, Ordering::Relaxed);
-                app.record_audit(
-                    "gateway",
-                    json!({
-                        "event": "openai_hotswap",
-                        "key": key,
-                        "target_group": target_group,
-                        "requested_model": requested_model,
-                        "operation_id": op_id,
-                        "outcome": "failed",
-                        "error": msg,
-                    }),
+                record_hotswap_audit(
+                    &app,
+                    trigger,
+                    &target_group,
+                    requested_model.as_deref(),
+                    Some(op_id),
+                    "failed",
+                    Some(&msg),
                 )
                 .await;
                 guard.complete(SwapOutcome::Failed(msg));
@@ -2592,42 +2709,65 @@ async fn run_hotswap_task(
             let msg = done.error.unwrap_or_else(|| {
                 format!("hotswap operation #{op_id} ended with {:?}", done.state)
             });
-            app.openai.hotswaps_failed.fetch_add(1, Ordering::Relaxed);
-            app.record_audit(
-                "gateway",
-                json!({
-                    "event": "openai_hotswap",
-                    "key": key,
-                    "target_group": target_group,
-                    "requested_model": requested_model,
-                    "operation_id": op_id,
-                    "outcome": "failed",
-                    "error": msg,
-                }),
-            )
-            .await;
-            guard.complete(SwapOutcome::Failed(msg));
+            let is_drain_timeout = msg.contains("drain") && msg.contains("timed out");
+            if is_drain_timeout {
+                app.openai.hotswaps_rejected.fetch_add(1, Ordering::Relaxed);
+                record_hotswap_audit(
+                    &app,
+                    trigger,
+                    &target_group,
+                    requested_model.as_deref(),
+                    Some(op_id),
+                    "busy",
+                    Some(&msg),
+                )
+                .await;
+                guard.complete(SwapOutcome::Busy {
+                    message: msg,
+                    retry_after: 15,
+                });
+            } else {
+                app.openai.hotswaps_failed.fetch_add(1, Ordering::Relaxed);
+                record_hotswap_audit(
+                    &app,
+                    trigger,
+                    &target_group,
+                    requested_model.as_deref(),
+                    Some(op_id),
+                    "failed",
+                    Some(&msg),
+                )
+                .await;
+                guard.complete(SwapOutcome::Failed(msg));
+            }
         }
         Err(msg) => {
             app.openai.hotswaps_failed.fetch_add(1, Ordering::Relaxed);
-            app.record_audit(
-                "gateway",
-                json!({
-                    "event": "openai_hotswap",
-                    "key": key,
-                    "target_group": target_group,
-                    "requested_model": requested_model,
-                    "operation_id": op_id,
-                    "outcome": "timeout",
-                    "error": msg,
-                }),
+            record_hotswap_audit(
+                &app,
+                trigger,
+                &target_group,
+                requested_model.as_deref(),
+                Some(op_id),
+                "timeout",
+                Some(&msg),
             )
             .await;
-            guard.complete(SwapOutcome::Failed(msg));
+            let app_late = app.clone();
+            let group_late = target_group.clone();
+            let model_late = requested_model.clone();
+            tokio::spawn(async move {
+                watch_late_hotswap_completion(
+                    app_late, op_id, group_late, model_late, trigger, op_rx,
+                )
+                .await;
+            });
+            guard.complete(SwapOutcome::TimedOut(msg));
         }
     }
 }
 
+/// Diagnostic / unit-test outcome of a single `idle_return_tick` evaluation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum IdleReturnTickOutcome {
     Disabled,
@@ -2642,14 +2782,12 @@ pub(crate) enum IdleReturnTickOutcome {
 /// Evaluate one tick of the `[openai.hotswap].idle_return_group` watchdog.
 pub(crate) async fn idle_return_tick(app: &Arc<App>, now_ms: u64) -> IdleReturnTickOutcome {
     let cfg = &app.config.openai.hotswap;
-    if !app.config.openai.enabled || !cfg.enabled || cfg.idle_return_seconds == 0 {
-        return IdleReturnTickOutcome::Disabled;
-    }
-    let Some(idle_group) = cfg
-        .idle_return_group
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
+    let Some(idle_group) = app
+        .config
+        .openai
+        .enabled
+        .then(|| cfg.effective_idle_return_group())
+        .flatten()
     else {
         return IdleReturnTickOutcome::Disabled;
     };
@@ -2729,7 +2867,15 @@ pub(crate) async fn idle_return_tick(app: &Arc<App>, now_ms: u64) -> IdleReturnT
     let app_bg = app.clone();
     let group_bg = idle_group.to_owned();
     tokio::spawn(async move {
-        run_hotswap_task(app_bg, group_bg, None, "openai-hotswap-idle", guard).await;
+        run_hotswap_task(
+            app_bg,
+            group_bg,
+            None,
+            "idle_return",
+            "openai-hotswap-idle",
+            guard,
+        )
+        .await;
     });
     IdleReturnTickOutcome::Triggered
 }
@@ -3951,8 +4097,8 @@ mod tests {
             load: 0,
             source: "flare",
         };
-        let info_ab = build_model_info_object("FLUX.2-klein", &[&bare, &rich]);
-        let info_ba = build_model_info_object("FLUX.2-klein", &[&rich, &bare]);
+        let info_ab = build_model_info_object("FLUX.2-klein", &[&bare, &rich], false);
+        let info_ba = build_model_info_object("FLUX.2-klein", &[&rich, &bare], false);
         assert_eq!(info_ab["model_info"]["mode"], "image_generation");
         assert_eq!(info_ab, info_ba);
 
@@ -4055,7 +4201,8 @@ mod tests {
     #[tokio::test]
     async fn hotswap_advertises_dormant_models_and_keeps_aliases_stable_when_live() {
         let mut model_map = BTreeMap::new();
-        model_map.insert("z-image-turbo".into(), "z-image-grp".into());
+        // Deliberately include surrounding whitespace to verify canonical normalization (RC-4).
+        model_map.insert(" z-image-turbo ".into(), " z-image-grp ".into());
         model_map.insert("unlisted-alias".into(), "not-allowed-grp".into());
 
         let (app, dir) = make_test_app(
@@ -4246,6 +4393,25 @@ mod tests {
             .unwrap();
         assert_eq!(active_alias["chaldea"]["status"], "active");
 
+        // GET /v1/models/{alias} preserves the requested alias id when live (RC-7).
+        let live_one = r
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri("/v1/models/z-image-turbo")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(live_one.status(), StatusCode::OK);
+        let live_one_body: Value =
+            serde_json::from_slice(&live_one.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        assert_eq!(live_one_body["id"], "z-image-turbo");
+        assert_eq!(live_one_body["chaldea"]["status"], "active");
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -4384,10 +4550,10 @@ exit 0
             state_dir,
         ));
 
-        // Seed metrics store with `z-image-grp` URL once `z-run-1` starts (simulating the
-        // background metrics watcher populating `url_hints` / `detail`).
+        // Feed the metrics stream so `z-run-1` transitions to serving — do NOT call
+        // `set_group_detail` here so the upstream URL must be genuinely discovered from
+        // `control::start_group`'s `started_url` parsing of `orbit run` output (RC-2/RC-9).
         let app_ingest = app.clone();
-        let url_str = format!("http://{addr}");
         let ingest_task = tokio::spawn(async move {
             tokio::time::sleep(Duration::from_millis(250)).await;
             app_ingest.store.ingest(&Sample {
@@ -4407,20 +4573,6 @@ exit 0
                     )],
                 }],
             });
-            app_ingest.store.set_group_detail(
-                "z-image-grp",
-                "z-run-1",
-                FlareDetail {
-                    url: url_str,
-                    model: ModelMetadata {
-                        id: "Z-Image-Turbo".into(),
-                        modality: Some("text->image".into()),
-                        output_modalities: vec!["image".into()],
-                        ..ModelMetadata::default()
-                    },
-                    ..FlareDetail::default()
-                },
-            );
         });
 
         let r = router(app.clone());
@@ -4453,6 +4605,14 @@ exit 0
         let hc = app.openai.hotswap_counters();
         assert_eq!(hc.succeeded, 1);
         assert_eq!(hc.coalesced, 1);
+
+        // Verify `/api/gateway` `openai.hotswap` JSON snapshot reflects policy, last swap & counters.
+        let snap = app.openai.snapshot(&app);
+        assert_eq!(snap["hotswap"]["enabled"], true);
+        assert_eq!(snap["hotswap"]["last_swap_group"], "z-image-grp");
+        assert!(snap["hotswap"]["last_swap_at"].as_u64().is_some());
+        assert_eq!(snap["hotswap"]["counters"]["succeeded"], 1);
+        assert_eq!(snap["hotswap"]["counters"]["coalesced"], 1);
 
         // Anti-thrash dwell cooldown: immediately requesting `llm-grp` returns 503 + Retry-After.
         let cooldown_resp = r
@@ -4679,6 +4839,276 @@ exit 0
                 .unwrap();
         assert_eq!(ups_body["error"]["code"], "hotswap_ups_outage");
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn hotswap_enforces_fail_closed_watchdog_disabled_shape_ready_grace_dwell_and_toml_config()
+     {
+        use std::os::unix::fs::PermissionsExt;
+
+        // 1. TOML config deserialization for `[openai.hotswap]`.
+        let parsed: Config = toml::from_str(
+            r#"
+[openai]
+enabled = true
+require_auth = false
+
+[openai.hotswap]
+enabled = true
+allowed_groups = ["llm-grp", "z-image-grp"]
+min_dwell_seconds = 90
+drain_timeout_seconds = 20
+swap_timeout_seconds = 300
+max_waiters = 8
+idle_return_group = "llm-grp"
+idle_return_seconds = 420
+
+[openai.hotswap.model_map]
+z-image = "z-image-grp"
+"#,
+        )
+        .unwrap();
+        assert!(parsed.openai.hotswap.enabled);
+        assert_eq!(parsed.openai.hotswap.min_dwell_seconds, 90);
+        assert_eq!(
+            parsed.openai.hotswap.effective_swap_timeout(),
+            Duration::from_secs(300)
+        );
+        assert_eq!(
+            parsed.openai.hotswap.effective_idle_return_group(),
+            Some("llm-grp")
+        );
+
+        // 2. When `[openai.hotswap].enabled = false`, `/v1/models` and `/v1/model/info` omit
+        //    hotswap status fields so disabled deployments keep their exact prior shape (N-6).
+        let (disabled_app, disabled_dir) = make_test_app(
+            "hotswap-disabled-shape",
+            OpenAiRouterConfig {
+                enabled: true,
+                require_auth: false,
+                hotswap: OpenAiHotswapConfig::default(),
+                ..OpenAiRouterConfig::default()
+            },
+        );
+        disabled_app.store.ingest(&Sample {
+            cluster: "sparks".into(),
+            at: 1_796_785_100_000,
+            nodes: vec![SampleNode {
+                name: "spark-0".into(),
+                reachable: true,
+                error: None,
+                gpus: vec![],
+                groups: vec![make_sample_group("llm-grp", "llm-1", "DeepSeek-V4.1", 0, 0)],
+            }],
+        });
+        disabled_app
+            .store
+            .set_group_url_hint("llm-grp".into(), "http://127.0.0.1:7777".into());
+        let dr = router(disabled_app.clone());
+        let m_resp = dr
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri("/v1/models")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let m_body: Value =
+            serde_json::from_slice(&m_resp.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        assert!(m_body["data"][0]["chaldea"].get("status").is_none());
+        let i_resp = dr
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri("/v1/model/info")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let i_body: Value =
+            serde_json::from_slice(&i_resp.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        assert!(
+            i_body["data"][0]["model_info"]
+                .get("chaldea_status")
+                .is_none()
+        );
+        let _ = std::fs::remove_dir_all(&disabled_dir);
+
+        // 3. Fail-closed watchdog allowlist (RC-1): empty `allowed_groups` OR `idle_return_group`
+        //    outside `allowed_groups` must return `IdleReturnTickOutcome::Disabled`.
+        let (empty_allow_app, empty_allow_dir) = make_test_app(
+            "hotswap-watchdog-failclosed",
+            OpenAiRouterConfig {
+                enabled: true,
+                require_auth: false,
+                hotswap: OpenAiHotswapConfig {
+                    enabled: true,
+                    allowed_groups: vec![],
+                    idle_return_group: Some("llm-grp".into()),
+                    idle_return_seconds: 10,
+                    ..OpenAiHotswapConfig::default()
+                },
+                ..OpenAiRouterConfig::default()
+            },
+        );
+        assert_eq!(
+            idle_return_tick(&empty_allow_app, now_millis() + 60_000).await,
+            IdleReturnTickOutcome::Disabled
+        );
+        let _ = std::fs::remove_dir_all(&empty_allow_dir);
+
+        let (unlisted_idle_app, unlisted_idle_dir) = make_test_app(
+            "hotswap-watchdog-unlisted",
+            OpenAiRouterConfig {
+                enabled: true,
+                require_auth: false,
+                hotswap: OpenAiHotswapConfig {
+                    enabled: true,
+                    allowed_groups: vec!["z-image-grp".into()],
+                    idle_return_group: Some("llm-grp".into()),
+                    idle_return_seconds: 10,
+                    ..OpenAiHotswapConfig::default()
+                },
+                ..OpenAiRouterConfig::default()
+            },
+        );
+        assert_eq!(
+            idle_return_tick(&unlisted_idle_app, now_millis() + 60_000).await,
+            IdleReturnTickOutcome::Disabled
+        );
+        let _ = std::fs::remove_dir_all(&unlisted_idle_dir);
+
+        // 4. Readiness grace expiry when `orbit run` omits a URL still records `last_swap` so
+        //    `min_dwell_seconds` protects the freshly loaded group (RC-2 & RC-9).
+        let dir = std::env::temp_dir().join(format!(
+            "chaldea-openai-hotswap-grace-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let flare_script = dir.join("fake-flare-nourl.sh");
+        let ls_json = serde_json::json!({
+            "cluster": "sparks",
+            "saved": [{
+                "name": "z-image-grp",
+                "core": "spark-0:/cores/z-image/model.safetensors",
+                "state": "stopped",
+                "model": "Z-Image-Turbo",
+                "url": null,
+                "nodes": ["spark-0"],
+                "gpus": []
+            }],
+            "nodes": [{ "name": "spark-0", "reachable": true, "groups": [] }]
+        })
+        .to_string();
+        std::fs::write(
+            &flare_script,
+            format!(
+                r#"#!/usr/bin/env bash
+set -euo pipefail
+if [[ "${{1:-}}" == "orbit" && "${{2:-}}" == "ls" ]]; then
+  cat <<'JSON'
+{ls_json}
+JSON
+  exit 0
+fi
+if [[ "${{1:-}}" == "orbit" && "${{2:-}}" == "run" ]]; then
+  echo "group z-nourl-1 started; once loaded, rank zero is ready" >&2
+  exit 0
+fi
+exit 0
+"#
+            ),
+        )
+        .unwrap();
+        let mut perms = std::fs::metadata(&flare_script).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&flare_script, perms).unwrap();
+
+        let mut cfg = Config {
+            flare: flare_script,
+            orbit_backend: crate::config::OrbitBackend::Cli,
+            openai: OpenAiRouterConfig {
+                enabled: true,
+                require_auth: false,
+                hotswap: OpenAiHotswapConfig {
+                    enabled: true,
+                    allowed_groups: vec!["z-image-grp".into()],
+                    min_dwell_seconds: 120,
+                    ..OpenAiHotswapConfig::default()
+                },
+                ..OpenAiRouterConfig::default()
+            },
+            ..Config::default()
+        };
+        cfg.ups.enabled = false;
+        let flare = Flare::cli(cfg.flare.clone(), None, Vec::new());
+        let keys = Keys::open(&dir).unwrap();
+        let state_dir = dir.join("state");
+        std::fs::create_dir_all(&state_dir).unwrap();
+        let app = Arc::new(App::new(
+            cfg,
+            flare,
+            Arc::new(Store::new()),
+            keys,
+            None,
+            state_dir,
+        ));
+        let app_ing = app.clone();
+        let ing = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(80)).await;
+            app_ing.store.ingest(&Sample {
+                cluster: "sparks".into(),
+                at: 1_796_785_200_000,
+                nodes: vec![SampleNode {
+                    name: "spark-0".into(),
+                    reachable: true,
+                    error: None,
+                    gpus: vec![],
+                    groups: vec![make_sample_group(
+                        "z-image-grp",
+                        "z-nourl-1",
+                        "Z-Image-Turbo",
+                        0,
+                        0,
+                    )],
+                }],
+            });
+        });
+        let (done_tx, mut done_rx) = watch::channel(None);
+        let guard = InFlightSwapGuard {
+            slot: app.openai.in_flight_swap.clone(),
+            done_tx,
+            finished: false,
+        };
+        run_hotswap_task_with_grace(
+            app.clone(),
+            "z-image-grp".into(),
+            Some("Z-Image-Turbo".into()),
+            "request",
+            "openai-hotswap",
+            Duration::from_millis(150),
+            guard,
+        )
+        .await;
+        let outcome = done_rx.borrow_and_update().clone();
+        assert!(matches!(outcome, Some(SwapOutcome::Failed(_))));
+        let last = app.openai.last_swap.lock().unwrap();
+        assert_eq!(
+            last.as_ref().map(|r| r.group.as_str()),
+            Some("z-image-grp"),
+            "last_swap must still be recorded when switch succeeded even if URL grace elapsed"
+        );
+        drop(last);
+        ing.abort();
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
