@@ -1,0 +1,435 @@
+use super::*;
+
+/// Parse `CHALDEA_VERIFY_*=value` markers emitted by `chaldea-flare-update verify`.
+pub fn parse_verify_output(lines: &[String]) -> FlareNodeParity {
+    let mut p = FlareNodeParity::default();
+    for line in lines {
+        let trimmed = line.trim();
+        let Some((k, v)) = trimmed.split_once('=') else {
+            continue;
+        };
+        let val = v.trim();
+        let opt = (!val.is_empty() && val != "-").then(|| val.to_owned());
+        match k {
+            "CHALDEA_VERIFY_CORE_SHA" => p.core_sha = opt,
+            "CHALDEA_VERIFY_BUILT_CORE_SHA" => p.built_core_sha = opt,
+            "CHALDEA_VERIFY_CORE_BRANCH" => p.core_branch = opt,
+            "CHALDEA_VERIFY_RECIPES_SHA" => p.recipes_sha = opt,
+            "CHALDEA_VERIFY_DIFFUSION_RECIPES_SHA" => p.diffusion_recipes_sha = opt,
+            "CHALDEA_VERIFY_FLARE_VERSION" => p.flare_version = opt,
+            "CHALDEA_VERIFY_SELENE" => p.selene_status = opt,
+            "CHALDEA_VERIFY_AGENT_STATE" => p.agent_state = opt,
+            _ => {}
+        }
+    }
+    p
+}
+
+/// Evaluate fleet-wide revision & binary parity across all participating Sparks.
+pub fn compute_fleet_parity(
+    nodes: &[(String, MaintRole, FlareNodeParity)],
+    update_recipes: bool,
+    update_diffusion_recipes: bool,
+    recipes_nodes: RecipesNodeScope,
+    build_selene: bool,
+    install_agent: bool,
+) -> (bool, Vec<String>) {
+    let mut mismatches = Vec::new();
+    if nodes.is_empty() {
+        return (false, vec!["no nodes checked".into()]);
+    }
+
+    // 1. Core SHA parity (and built-binary vs checkout SHA consistency when marker exists)
+    let mut core_shas: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for (name, _, p) in nodes {
+        match p.core_sha.as_deref() {
+            Some(sha) if !sha.is_empty() => {
+                core_shas
+                    .entry(sha.to_owned())
+                    .or_default()
+                    .push(name.clone());
+                if let Some(built) = p.built_core_sha.as_deref()
+                    && !built.is_empty()
+                    && !shas_match(built, sha)
+                {
+                    if built == "binary-modified" {
+                        mismatches.push(format!(
+                            "{name}: installed flare binary changed outside Chaldea (binary-modified; repo at {sha}) — re-run `chaldea-flare-update install` or trigger a Fleet Flare Update to refresh"
+                        ));
+                    } else {
+                        mismatches.push(format!(
+                            "{name}: installed flare binary ({built}) differs from checked-out repo ({sha}) — rebuild needed"
+                        ));
+                    }
+                }
+            }
+            _ => mismatches.push(format!("{name}: missing core git SHA")),
+        }
+    }
+    if core_shas.len() > 1 {
+        let detail = core_shas
+            .iter()
+            .map(|(sha, ns)| format!("{sha} ({})", ns.join(",")))
+            .collect::<Vec<_>>()
+            .join(" vs ");
+        mismatches.push(format!("core SHA mismatch across fleet: {detail}"));
+    }
+
+    // 2. Flare binary version parity
+    let mut flare_vers: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for (name, _, p) in nodes {
+        match p.flare_version.as_deref() {
+            Some(ver) if !ver.is_empty() => {
+                flare_vers
+                    .entry(ver.to_owned())
+                    .or_default()
+                    .push(name.clone());
+            }
+            _ => mismatches.push(format!(
+                "{name}: flare binary not found or --version failed"
+            )),
+        }
+    }
+    if flare_vers.len() > 1 {
+        let detail = flare_vers
+            .iter()
+            .map(|(ver, ns)| format!("'{ver}' ({})", ns.join(",")))
+            .collect::<Vec<_>>()
+            .join(" vs ");
+        mismatches.push(format!("flare --version mismatch across fleet: {detail}"));
+    }
+
+    // 3. Recipes & diffusion recipes SHA parity (when enabled)
+    if update_recipes {
+        check_repo_sha_parity(
+            nodes,
+            recipes_nodes,
+            "hyperflare-recipes",
+            "recipes",
+            |p| p.recipes_sha.as_deref(),
+            &mut mismatches,
+        );
+    }
+    if update_diffusion_recipes {
+        check_repo_sha_parity(
+            nodes,
+            recipes_nodes,
+            "hyperflare-diffusion-recipes",
+            "diffusion recipes",
+            |p| p.diffusion_recipes_sha.as_deref(),
+            &mut mismatches,
+        );
+    }
+
+    // 4. Selene binary presence (when enabled)
+    if build_selene {
+        for (name, _, p) in nodes {
+            if p.selene_status.as_deref() != Some("installed") {
+                mismatches.push(format!(
+                    "{name}: selene binary {}",
+                    p.selene_status.as_deref().unwrap_or("missing")
+                ));
+            }
+        }
+    }
+
+    // 5. flare-agent active status (when enabled)
+    if install_agent {
+        for (name, _, p) in nodes {
+            if p.agent_state.as_deref() != Some("active") {
+                mismatches.push(format!(
+                    "{name}: flare-agent is {}",
+                    p.agent_state.as_deref().unwrap_or("unknown")
+                ));
+            }
+        }
+    }
+
+    (mismatches.is_empty(), mismatches)
+}
+
+fn check_repo_sha_parity(
+    nodes: &[(String, MaintRole, FlareNodeParity)],
+    scope: RecipesNodeScope,
+    repo_label: &str,
+    mismatch_label: &str,
+    extract_sha: impl Fn(&FlareNodeParity) -> Option<&str>,
+    mismatches: &mut Vec<String>,
+) {
+    let mut shas: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for (name, role, p) in nodes {
+        if scope == RecipesNodeScope::Controller && *role != MaintRole::Controller {
+            continue;
+        }
+        match extract_sha(p) {
+            Some(sha) if !sha.is_empty() && sha != "missing" && sha != "skipped" => {
+                shas.entry(sha.to_owned()).or_default().push(name.clone());
+            }
+            _ => mismatches.push(format!("{name}: missing {repo_label} git SHA")),
+        }
+    }
+    if shas.len() > 1 {
+        let detail = shas
+            .iter()
+            .map(|(sha, ns)| format!("{sha} ({})", ns.join(",")))
+            .collect::<Vec<_>>()
+            .join(" vs ");
+        mismatches.push(format!(
+            "{mismatch_label} SHA mismatch across fleet: {detail}"
+        ));
+    }
+}
+
+pub(super) fn short_sha(sha: &str) -> String {
+    sha.trim()
+        .chars()
+        .take(7)
+        .collect::<String>()
+        .to_ascii_lowercase()
+}
+
+/// Prefix-safe, case-insensitive git SHA match (requires at least 7 hex chars on both sides).
+pub fn shas_match(a: &str, b: &str) -> bool {
+    let a = a.trim();
+    let b = b.trim();
+    if a.len() < 7 || b.len() < 7 {
+        return false;
+    }
+    if !a.bytes().all(|c| c.is_ascii_hexdigit()) || !b.bytes().all(|c| c.is_ascii_hexdigit()) {
+        return false;
+    }
+    let min_len = a.len().min(b.len());
+    a[..min_len].eq_ignore_ascii_case(&b[..min_len])
+}
+
+pub struct RemoteRepoProbe<'a> {
+    pub url: &'a str,
+    pub branch: &'a str,
+    pub scope: RecipesNodeScope,
+    pub result: Result<String, String>,
+}
+
+struct RemoteRepoOutcome {
+    url: String,
+    branch: String,
+    remote_sha: Option<String>,
+    update_available: Option<bool>,
+    remote_error: Option<String>,
+}
+
+impl RemoteRepoProbe<'_> {
+    fn evaluate(
+        self,
+        nodes: &[(String, MaintRole, FlareNodeParity)],
+        extract_sha: impl Fn(&FlareNodeParity) -> Option<&str>,
+    ) -> RemoteRepoOutcome {
+        let url = self.url.to_owned();
+        let branch = self.branch.to_owned();
+        match self.result {
+            Ok(full_sha) => {
+                let short = short_sha(&full_sha);
+                let relevant: Vec<Option<&str>> = nodes
+                    .iter()
+                    .filter(|(_, role, _)| {
+                        self.scope == RecipesNodeScope::All || *role == MaintRole::Controller
+                    })
+                    .map(|(_, _, p)| extract_sha(p).filter(|s| *s != "skipped" && *s != "missing"))
+                    .collect();
+                let update_available =
+                    if !relevant.is_empty() && relevant.iter().all(|s| s.is_some()) {
+                        let all_match = relevant
+                            .iter()
+                            .all(|s| s.is_some_and(|local| shas_match(local, &full_sha)));
+                        Some(!all_match)
+                    } else {
+                        None
+                    };
+                RemoteRepoOutcome {
+                    url,
+                    branch,
+                    remote_sha: Some(short),
+                    update_available,
+                    remote_error: None,
+                }
+            }
+            Err(err) => RemoteRepoOutcome {
+                url,
+                branch,
+                remote_sha: None,
+                update_available: None,
+                remote_error: Some(err),
+            },
+        }
+    }
+}
+
+/// Compare per-node installed/checked-out SHAs against remote branch heads and upstream NVIDIA `main`.
+pub fn build_remote_revision_status(
+    nodes: &[(String, MaintRole, FlareNodeParity)],
+    core_repo_url: &str,
+    core_branch: &str,
+    remote_core: Result<String, String>,
+    upstream_main: Result<String, String>,
+    recipes_target: Option<RemoteRepoProbe<'_>>,
+    diffusion_recipes_target: Option<RemoteRepoProbe<'_>>,
+) -> RemoteRevisionStatus {
+    let mut st = RemoteRevisionStatus {
+        core_repo_url: core_repo_url.to_owned(),
+        core_branch: core_branch.to_owned(),
+        upstream_core_url: UPSTREAM_CORE_REPO_URL.to_owned(),
+        upstream_core_branch: UPSTREAM_CORE_BRANCH.to_owned(),
+        ..RemoteRevisionStatus::default()
+    };
+
+    // Effective fleet core SHA per node: prefer the actual built-binary marker when present.
+    let node_core_shas: Vec<Option<&str>> = nodes
+        .iter()
+        .map(|(_, _, p)| p.built_core_sha.as_deref().or(p.core_sha.as_deref()))
+        .collect();
+
+    match remote_core {
+        Ok(full_sha) => {
+            let short = short_sha(&full_sha);
+            if !node_core_shas.is_empty() && node_core_shas.iter().all(|s| s.is_some()) {
+                let all_match = node_core_shas
+                    .iter()
+                    .all(|s| s.is_some_and(|local| shas_match(local, &full_sha)));
+                st.core_update_available = Some(!all_match);
+            }
+            st.remote_core_sha = Some(short);
+        }
+        Err(err) => {
+            st.core_remote_error = Some(err);
+        }
+    }
+
+    match upstream_main {
+        Ok(full_sha) => {
+            let short = short_sha(&full_sha);
+            if !node_core_shas.is_empty() && node_core_shas.iter().all(|s| s.is_some()) {
+                let all_match = node_core_shas
+                    .iter()
+                    .all(|s| s.is_some_and(|local| shas_match(local, &full_sha)));
+                st.upstream_differs = Some(!all_match);
+            }
+            st.upstream_main_sha = Some(short);
+        }
+        Err(err) => {
+            st.upstream_error = Some(err);
+        }
+    }
+
+    if let Some(probe) = recipes_target {
+        let out = probe.evaluate(nodes, |p| p.recipes_sha.as_deref());
+        st.recipes_checked = true;
+        st.recipes_repo_url = Some(out.url);
+        st.recipes_branch = Some(out.branch);
+        st.remote_recipes_sha = out.remote_sha;
+        st.recipes_update_available = out.update_available;
+        st.recipes_remote_error = out.remote_error;
+    }
+
+    if let Some(probe) = diffusion_recipes_target {
+        let out = probe.evaluate(nodes, |p| p.diffusion_recipes_sha.as_deref());
+        st.diffusion_recipes_checked = true;
+        st.diffusion_recipes_repo_url = Some(out.url);
+        st.diffusion_recipes_branch = Some(out.branch);
+        st.remote_diffusion_recipes_sha = out.remote_sha;
+        st.diffusion_recipes_update_available = out.update_available;
+        st.diffusion_recipes_remote_error = out.remote_error;
+    }
+
+    st
+}
+
+pub(super) async fn resolve_remote_sha_with_timeout(
+    url: &str,
+    branch: &str,
+    timeout: Duration,
+) -> Result<String, String> {
+    let ref_spec = format!("refs/heads/{branch}");
+    let mut cmd = Command::new("git");
+    cmd.args(["ls-remote", "--heads", "--", url, &ref_spec])
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_ASKPASS", "true")
+        .env(
+            "GIT_SSH_COMMAND",
+            "ssh -o BatchMode=yes -o ConnectTimeout=5 -o StrictHostKeyChecking=yes",
+        )
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    #[cfg(unix)]
+    #[allow(unsafe_code)]
+    unsafe {
+        cmd.pre_exec(|| {
+            if libc::setpgid(0, 0) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("failed to run git ls-remote: {e}"))?;
+    let mut stdout_pipe = child
+        .stdout
+        .take()
+        .ok_or_else(|| "failed to capture git ls-remote stdout".to_owned())?;
+    let mut stderr_pipe = child
+        .stderr
+        .take()
+        .ok_or_else(|| "failed to capture git ls-remote stderr".to_owned())?;
+
+    let (status, stdout_bytes, stderr_bytes) = match tokio::time::timeout(timeout, async {
+        let mut out_buf = Vec::new();
+        let mut err_buf = Vec::new();
+        let (status, _, _) = tokio::try_join!(
+            child.wait(),
+            stdout_pipe.read_to_end(&mut out_buf),
+            stderr_pipe.read_to_end(&mut err_buf),
+        )?;
+        Ok::<_, std::io::Error>((status, out_buf, err_buf))
+    })
+    .await
+    {
+        Ok(res) => res.map_err(|e| format!("failed to wait on git ls-remote: {e}"))?,
+        Err(_) => {
+            #[cfg(unix)]
+            if let Some(pid) = child.id() {
+                #[allow(unsafe_code)]
+                unsafe {
+                    let _ = libc::kill(-(pid as libc::pid_t), libc::SIGKILL);
+                }
+            }
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            return Err(format!(
+                "git ls-remote {url} timed out after {}s",
+                timeout.as_secs()
+            ));
+        }
+    };
+    if !status.success() {
+        let stderr = String::from_utf8_lossy(&stderr_bytes).trim().to_owned();
+        return Err(format!("git ls-remote {url} {branch} failed: {stderr}"));
+    }
+    let stdout = String::from_utf8_lossy(&stdout_bytes);
+    let sha = stdout
+        .lines()
+        .next()
+        .and_then(|l| l.split_whitespace().next())
+        .unwrap_or("")
+        .trim();
+    if sha.len() < 7 || !sha.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(format!(
+            "branch '{branch}' not found on remote {url} (git ls-remote returned no commit SHA)"
+        ));
+    }
+    Ok(sha.to_owned())
+}
+
+pub(super) async fn resolve_remote_sha(url: &str, branch: &str) -> Result<String, String> {
+    resolve_remote_sha_with_timeout(url, branch, LS_REMOTE_TIMEOUT).await
+}

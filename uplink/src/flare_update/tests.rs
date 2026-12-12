@@ -1,0 +1,372 @@
+use super::*;
+
+#[test]
+fn validators_reject_injection_traversal_and_bad_schemes() {
+    assert!(
+        validate_repo_url(
+            "core_repo_url",
+            "https://github.com/NVIDIA/hyperflare-inference.git"
+        )
+        .is_ok()
+    );
+    assert!(
+        validate_repo_url(
+            "core_repo_url",
+            "git@github.com:kyonjova/flare-local-inference.git"
+        )
+        .is_ok()
+    );
+    assert!(validate_repo_url("core_repo_url", "file:///etc/passwd").is_err());
+    assert!(validate_repo_url("core_repo_url", "https://github.com/a/b;rm -rf /").is_err());
+    assert!(validate_repo_url("core_repo_url", "ext::sh -c id").is_err());
+
+    assert!(validate_branch_name("core_branch", "develop").is_ok());
+    assert!(validate_branch_name("core_branch", "feat/roce-ring").is_ok());
+    assert!(validate_branch_name("core_branch", "-u").is_err());
+    assert!(validate_branch_name("core_branch", "a..b").is_err());
+    assert!(validate_branch_name("core_branch", "main;id").is_err());
+
+    assert!(validate_safe_dir("core_dir", "~/data/projects/hyperflare-inference").is_ok());
+    assert!(validate_safe_dir("core_dir", "/opt/hyperflare").is_ok());
+    assert!(validate_safe_dir("core_dir", "relative/path").is_err());
+    assert!(validate_safe_dir("core_dir", "~/data/../etc").is_err());
+    assert!(validate_safe_dir("core_dir", "~/data/$(whoami)").is_err());
+}
+
+#[test]
+fn compute_fleet_parity_detects_matching_and_drifted_nodes() {
+    let ok_node = |sha: &str, rec: &str, diff: &str| FlareNodeParity {
+        core_sha: Some(sha.into()),
+        built_core_sha: None,
+        core_branch: Some("develop".into()),
+        recipes_sha: Some(rec.into()),
+        diffusion_recipes_sha: Some(diff.into()),
+        flare_version: Some("flare 0.2.0 (abc1234)".into()),
+        selene_status: Some("installed".into()),
+        agent_state: Some("active".into()),
+    };
+
+    let matching = vec![
+        (
+            "spark-1".into(),
+            MaintRole::Peer,
+            ok_node("abc1234", "def5678", "7778889"),
+        ),
+        (
+            "spark-0".into(),
+            MaintRole::Controller,
+            ok_node("abc1234", "def5678", "7778889"),
+        ),
+    ];
+    let (ok, mismatches) =
+        compute_fleet_parity(&matching, true, true, RecipesNodeScope::All, true, true);
+    assert!(ok, "expected parity match: {mismatches:?}");
+
+    let mut drifted = matching.clone();
+    drifted[0].2.core_sha = Some("9999999".into());
+    drifted[0].2.diffusion_recipes_sha = Some("1112223".into());
+    drifted[1].2.agent_state = Some("inactive".into());
+    let (ok2, mismatches2) =
+        compute_fleet_parity(&drifted, true, true, RecipesNodeScope::All, true, true);
+    assert!(!ok2);
+    assert!(mismatches2.iter().any(|m| m.contains("core SHA mismatch")));
+    assert!(
+        mismatches2
+            .iter()
+            .any(|m| m.contains("diffusion recipes SHA mismatch"))
+    );
+    assert!(
+        mismatches2
+            .iter()
+            .any(|m| m.contains("flare-agent is inactive"))
+    );
+
+    // Controller-only recipes scope ignores skipped peer recipes and diffusion recipes.
+    let mut ctrl_only = matching;
+    ctrl_only[0].2.recipes_sha = Some("skipped".into());
+    ctrl_only[0].2.diffusion_recipes_sha = Some("skipped".into());
+    let (ok3, mismatches3) = compute_fleet_parity(
+        &ctrl_only,
+        true,
+        true,
+        RecipesNodeScope::Controller,
+        true,
+        true,
+    );
+    assert!(ok3, "controller-only recipes should pass: {mismatches3:?}");
+}
+
+#[test]
+fn parse_verify_output_extracts_all_markers() {
+    let lines = vec![
+        "CHALDEA_VERIFY_CORE_SHA=a1b2c3d".to_owned(),
+        "CHALDEA_VERIFY_BUILT_CORE_SHA=a1b2c3d".to_owned(),
+        "CHALDEA_VERIFY_CORE_BRANCH=develop".to_owned(),
+        "CHALDEA_VERIFY_RECIPES_SHA=9f8e7d6".to_owned(),
+        "CHALDEA_VERIFY_DIFFUSION_RECIPES_SHA=4c5d6e7".to_owned(),
+        "CHALDEA_VERIFY_FLARE_VERSION=flare 0.3.1 (a1b2c3d)".to_owned(),
+        "CHALDEA_VERIFY_SELENE=installed".to_owned(),
+        "CHALDEA_VERIFY_AGENT_STATE=active".to_owned(),
+    ];
+    let p = parse_verify_output(&lines);
+    assert_eq!(p.core_sha.as_deref(), Some("a1b2c3d"));
+    assert_eq!(p.built_core_sha.as_deref(), Some("a1b2c3d"));
+    assert_eq!(p.core_branch.as_deref(), Some("develop"));
+    assert_eq!(p.recipes_sha.as_deref(), Some("9f8e7d6"));
+    assert_eq!(p.diffusion_recipes_sha.as_deref(), Some("4c5d6e7"));
+    assert_eq!(p.flare_version.as_deref(), Some("flare 0.3.1 (a1b2c3d)"));
+    assert_eq!(p.selene_status.as_deref(), Some("installed"));
+    assert_eq!(p.agent_state.as_deref(), Some("active"));
+}
+
+#[test]
+fn built_sha_mismatch_and_remote_revision_comparison_work() {
+    let node = |core: &str, built: Option<&str>, recipes: &str| FlareNodeParity {
+        core_sha: Some(core.into()),
+        built_core_sha: built.map(str::to_owned),
+        core_branch: Some("develop".into()),
+        recipes_sha: Some(recipes.into()),
+        diffusion_recipes_sha: Some("2222222".into()),
+        flare_version: Some("flare 0.4.0".into()),
+        selene_status: Some("installed".into()),
+        agent_state: Some("active".into()),
+    };
+
+    // 1. Unbuilt manual git pull (`built_core_sha` != `core_sha`) flags parity mismatch.
+    let unbuilt = vec![(
+        "spark-0".into(),
+        MaintRole::Controller,
+        node("bbbbbbb", Some("aaaaaaa"), "1111111"),
+    )];
+    let (ok_unbuilt, mm_unbuilt) =
+        compute_fleet_parity(&unbuilt, true, false, RecipesNodeScope::All, true, true);
+    assert!(!ok_unbuilt);
+    assert!(
+        mm_unbuilt.iter().any(|m| m.contains("rebuild needed")),
+        "{mm_unbuilt:?}"
+    );
+
+    // 2. Remote comparison prefers `built_core_sha` when present, so a stale binary still
+    //    shows `core_update_available = Some(true)` even if git checkout was pulled.
+    let st_stale = build_remote_revision_status(
+        &unbuilt,
+        "https://github.com/kyonjova/flare-local-inference.git",
+        "develop",
+        Ok("bbbbbbb000000000000000000000000000000000".into()),
+        Ok("ccccccc000000000000000000000000000000000".into()),
+        Some(RemoteRepoProbe {
+            url: "https://github.com/local-inference-lab/hyperflare-recipes.git",
+            branch: "main",
+            scope: RecipesNodeScope::All,
+            result: Ok("1111111000000000000000000000000000000000".into()),
+        }),
+        Some(RemoteRepoProbe {
+            url: "https://github.com/kyonjova/hyperflare-diffusion-recipes.git",
+            branch: "main",
+            scope: RecipesNodeScope::All,
+            result: Ok("3333333000000000000000000000000000000000".into()),
+        }),
+    );
+    assert_eq!(st_stale.remote_core_sha.as_deref(), Some("bbbbbbb"));
+    assert_eq!(st_stale.core_update_available, Some(true));
+    assert_eq!(st_stale.upstream_main_sha.as_deref(), Some("ccccccc"));
+    assert_eq!(st_stale.upstream_differs, Some(true));
+    assert_eq!(st_stale.remote_recipes_sha.as_deref(), Some("1111111"));
+    assert!(st_stale.recipes_checked);
+    assert_eq!(st_stale.recipes_update_available, Some(false));
+    assert!(st_stale.diffusion_recipes_checked);
+    assert_eq!(
+        st_stale.remote_diffusion_recipes_sha.as_deref(),
+        Some("3333333")
+    );
+    assert_eq!(st_stale.diffusion_recipes_update_available, Some(true));
+
+    // 3. Matching built SHA reports up-to-date and handles offline remote errors gracefully.
+    let fresh = vec![(
+        "spark-0".into(),
+        MaintRole::Controller,
+        node("bbbbbbb", Some("bbbbbbb"), "1111111"),
+    )];
+    let st_ok = build_remote_revision_status(
+        &fresh,
+        UPSTREAM_CORE_REPO_URL,
+        UPSTREAM_CORE_BRANCH,
+        Ok("bbbbbbb999999999999999999999999999999999".into()),
+        Err("offline".into()),
+        None,
+        None,
+    );
+    assert_eq!(st_ok.core_update_available, Some(false));
+    assert!(!st_ok.recipes_checked);
+    assert!(!st_ok.diffusion_recipes_checked);
+    assert_eq!(st_ok.upstream_main_sha, None);
+    assert_eq!(st_ok.upstream_error.as_deref(), Some("offline"));
+
+    // 4. `short_sha` is char-boundary-safe on arbitrary non-ASCII inputs.
+    assert_eq!(short_sha("éééé"), "éééé");
+    assert_eq!(short_sha("abcdef😀"), "abcdef😀");
+    assert_eq!(short_sha("ABCDEF012345"), "abcdef0");
+
+    // 5. Swapped binary sentinel (`binary-modified`) flags parity drift.
+    let swapped = vec![(
+        "spark-0".into(),
+        MaintRole::Controller,
+        node("bbbbbbb", Some("binary-modified"), "1111111"),
+    )];
+    let (ok_swapped, mm_swapped) =
+        compute_fleet_parity(&swapped, true, false, RecipesNodeScope::All, true, true);
+    assert!(!ok_swapped);
+    assert!(
+        mm_swapped.iter().any(|m| m.contains("binary-modified")),
+        "{mm_swapped:?}"
+    );
+}
+
+#[test]
+fn persisted_settings_ignore_unknown_future_fields_while_http_request_rejects_them() {
+    let mut val = serde_json::to_value(FlareUpdateSettings::default()).unwrap();
+    val["core_branch"] = serde_json::json!("develop");
+    val["future_setting_v99"] = serde_json::json!(true);
+    let raw = serde_json::to_string(&val).unwrap();
+
+    let loaded: FlareUpdateSettings =
+        serde_json::from_str(&raw).expect("persisted settings must tolerate unknown fields");
+    assert_eq!(loaded.core_branch, "develop");
+
+    let http_err = FlareUpdateSettings::from_strict_json(raw.as_bytes())
+        .expect_err("HTTP config request must still reject unknown fields");
+    assert!(http_err.contains("future_setting_v99"));
+}
+
+#[test]
+fn phase_args_gate_recipes_and_diffusion_by_scope_and_role() {
+    fn flag_value<'a>(args: &'a [String], flag: &str) -> Option<&'a str> {
+        args.windows(2)
+            .find(|w| w[0] == flag)
+            .map(|w| w[1].as_str())
+    }
+
+    let cases = [
+        // (update_recipes, update_diffusion, scope, role, expect_recipes, expect_diff)
+        (
+            true,
+            true,
+            RecipesNodeScope::All,
+            MaintRole::Controller,
+            true,
+            true,
+        ),
+        (
+            true,
+            true,
+            RecipesNodeScope::All,
+            MaintRole::Peer,
+            true,
+            true,
+        ),
+        (
+            true,
+            true,
+            RecipesNodeScope::Controller,
+            MaintRole::Controller,
+            true,
+            true,
+        ),
+        (
+            true,
+            true,
+            RecipesNodeScope::Controller,
+            MaintRole::Peer,
+            false,
+            false,
+        ),
+        (
+            true,
+            false,
+            RecipesNodeScope::All,
+            MaintRole::Controller,
+            true,
+            false,
+        ),
+        (
+            false,
+            true,
+            RecipesNodeScope::Controller,
+            MaintRole::Peer,
+            false,
+            false,
+        ),
+    ];
+
+    for (upd_rec, upd_diff, scope, role, exp_rec, exp_diff) in cases {
+        let target = FlareUpdateTarget {
+            core_dir: "~/core".into(),
+            core_repo_url: UPSTREAM_CORE_REPO_URL.into(),
+            core_branch: "main".into(),
+            pinned_core_sha: Some("aaaaaaa".into()),
+            build_selene: true,
+            install_agent: true,
+            update_recipes: upd_rec,
+            recipes_nodes: scope,
+            recipes_dir: "~/recipes".into(),
+            recipes_repo_url: DEFAULT_RECIPES_REPO_URL.into(),
+            recipes_branch: "main".into(),
+            pinned_recipes_sha: Some("bbbbbbb".into()),
+            update_diffusion_recipes: upd_diff,
+            diffusion_recipes_dir: "~/diff-recipes".into(),
+            diffusion_recipes_repo_url: default_diffusion_recipes_repo_url(),
+            diffusion_recipes_branch: "main".into(),
+            pinned_diffusion_recipes_sha: Some("ccccccc".into()),
+            clean_dirty: false,
+        };
+
+        let b = build_phase_args(&target, role);
+        assert_eq!(
+            flag_value(&b, "--update-recipes"),
+            Some(if exp_rec { "1" } else { "0" })
+        );
+        assert_eq!(
+            flag_value(&b, "--update-diffusion-recipes"),
+            Some(if exp_diff { "1" } else { "0" })
+        );
+        assert_eq!(
+            flag_value(&b, "--diffusion-recipes-url").is_some(),
+            exp_diff
+        );
+        assert_eq!(
+            flag_value(&b, "--diffusion-recipes-dir").is_some(),
+            exp_diff
+        );
+
+        let i = install_phase_args(&target, role);
+        assert_eq!(
+            flag_value(&i, "--update-diffusion-recipes"),
+            Some(if exp_diff { "1" } else { "0" })
+        );
+        assert_eq!(
+            flag_value(&i, "--diffusion-recipes-dir").is_some(),
+            exp_diff
+        );
+
+        let v = verify_phase_args(
+            &VerifyPhaseSpec {
+                core_dir: &target.core_dir,
+                recipes_dir: &target.recipes_dir,
+                diffusion_recipes_dir: &target.diffusion_recipes_dir,
+                update_recipes: target.update_recipes,
+                update_diffusion_recipes: target.update_diffusion_recipes,
+                recipes_nodes: target.recipes_nodes,
+                build_selene: target.build_selene,
+            },
+            role,
+        );
+        assert_eq!(
+            flag_value(&v, "--update-recipes"),
+            Some(if exp_rec { "1" } else { "0" })
+        );
+        assert_eq!(
+            flag_value(&v, "--update-diffusion-recipes"),
+            Some(if exp_diff { "1" } else { "0" })
+        );
+    }
+}
