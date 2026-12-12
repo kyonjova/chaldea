@@ -313,6 +313,35 @@ pub(super) async fn full_stop(
     }
 }
 
+pub(super) async fn fleet_down(
+    State(app): State<Arc<App>>,
+    Extension(KeyName(key)): Extension<KeyName>,
+) -> Response {
+    match control::fleet_down(&app, &key).await {
+        Ok(control::FleetDownOutcome::AlreadyIdle) => (
+            StatusCode::OK,
+            Json(json!({
+                "already_idle": true,
+                "message": "Fleet is already idle — no Flare groups or controllable services are running.",
+                "stopping_groups": [],
+                "stopping_services": [],
+            })),
+        )
+            .into_response(),
+        Ok(control::FleetDownOutcome::Started(plan)) => (
+            StatusCode::ACCEPTED,
+            Json(json!({
+                "already_idle": false,
+                "operation": plan.operation,
+                "stopping_groups": plan.stopping_groups,
+                "stopping_services": plan.stopping_services,
+            })),
+        )
+            .into_response(),
+        Err(refusal) => refusal.into(),
+    }
+}
+
 pub(super) async fn full_restart(
     State(app): State<Arc<App>>,
     Extension(KeyName(key)): Extension<KeyName>,

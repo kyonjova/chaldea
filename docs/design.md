@@ -41,12 +41,12 @@ on `spark-0` by the operator.
      commands, and `flare orbit stop NAME` for control;
    - a `flare orbit attach NAME` child for the rank log stream, whose lines
      carry a `[rank N host]` prefix.
-2. **Fork `--json` support plus stock-upstream wire fallback.** `--json` on
-   `status`, `ls` and `cores`, and the `metrics` subcommand, originated on
-   `kyonjova/flare-local-inference` branch `sparks-integration` (source branch
-   `orbit-json-output`). When running against stock upstream HyperFlare without
-   those flags, `orbit_backend = "auto"` transparently falls back to the native
-   read-only Orbit wire backend.
+2. **Stock upstream HyperFlare support via native Orbit wire fallback.**
+   `orbit_backend = "auto"` uses HyperFlare's native encrypted Orbit wire
+   protocol (v7 with v6 fallback) directly against stock upstream
+   `NVIDIA/hyperflare-inference`, while continuing to accept `--json` CLI output
+   if present on a fork. No custom HyperFlare fork or upstream `--json` patch is
+   required.
 3. **It runs as the operator's user on the controller host.** Saved group
    definitions and the controller key live in `~/.config/flare/`. Uplink never
    edits `orbit.toml` directly (`--persistent` and `flare orbit rm` delegate
@@ -208,7 +208,6 @@ roughly SIZE minus 96 GiB being smaller than free memory minus 102 GiB.
 
 ## Later
 
-- Upstream pull request for the Orbit `--json` output in HyperFlare (a native
-  read-only Orbit controller capability would complement Uplink's own
-  `read`/`control`/`admin` API key scopes).
 - Optional allowlisted Ignition job runner with live SSE logs.
+- Optional Quiet Hours deep-sleep (graceful Spark shutdown + UPS/WOL wake on
+  schedule) for hardware setups that tolerate power-cycling.

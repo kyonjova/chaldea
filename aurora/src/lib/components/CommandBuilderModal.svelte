@@ -361,8 +361,7 @@
 
 	async function copyCmd() {
 		if (!preview?.command) return;
-		await navigator.clipboard.writeText(preview.command);
-		cluster.pushToast('ok', 'Copied flare orbit run command');
+		await cluster.copyText(preview.command, 'Copied flare orbit run command');
 	}
 </script>
 

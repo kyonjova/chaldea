@@ -718,6 +718,7 @@ fn required_scope_explicit(method: &Method, path: &str) -> Option<KeyScope> {
         | (false, &Method::POST, "/api/full/start")
         | (false, &Method::POST, "/api/full/stop")
         | (false, &Method::POST, "/api/full/restart")
+        | (false, &Method::POST, "/api/fleet/down")
         | (false, &Method::POST, "/api/quiet-hours/snooze")
         | (false, &Method::POST, "/api/quiet-hours/run-now")
         | (false, &Method::POST, "/api/flare-update/verify") => Some(KeyScope::Control),
@@ -966,6 +967,16 @@ impl From<Refusal> for Response {
                 StatusCode::CONFLICT,
                 json!({"error": format!("fleet is busy: {owner} ({reason})")}),
             ),
+            Refusal::FleetActive(workloads) => (
+                StatusCode::CONFLICT,
+                json!({
+                    "error": format!(
+                        "cannot down fleet while workloads are active: {}",
+                        workloads.join("; ")
+                    ),
+                    "active_workloads": workloads,
+                }),
+            ),
             Refusal::Held { group, holders } => (
                 StatusCode::CONFLICT,
                 json!({
@@ -1122,6 +1133,7 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/api/doctor", get(system::get_doctor))
         .route("/api/fleet/lease", get(system::get_fleet_lease))
         .route("/api/fleet/lease/break", post(system::break_fleet_lease))
+        .route("/api/fleet/down", post(services::fleet_down))
         .route("/api/switch", post(groups::switch_group))
         .route("/api/operation", get(groups::operation))
         .route("/api/operation/stream", get(groups::stream_operation))

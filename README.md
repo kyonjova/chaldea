@@ -18,8 +18,8 @@ UPS battery events; and keep every node updated safely.
   ~**20–28 MiB** on a 4-Spark ring with 1-hour history — unmeasured on Spark
   hardware — leaving >99.97% of unified memory free for KV cache) +
   **`chaldea top`** Corona-inspired terminal cockpit (4-Spark ultra-compact
-  layout, `[v]` multi-node services modal, `[d]` graceful drain, `!RDMA DOWN`,
-  `!RDMA ERR/RETX`, and `OOM (137)` alerts). **170 Rust tests passing.**
+  layout, `[v]` multi-node services modal, `[d]` graceful drain, UPS wall-power
+  header pill, `!RDMA DOWN`, `!RDMA ERR/RETX`, and `OOM (137)` alerts). **187 Rust tests passing.**
 - **`aurora/`** — Responsive desktop & mobile web dashboard (**4.8 MiB**
   compiled `adapter-node` bundle; SvelteKit + Tailwind CSS v4 + uPlot, Docker
   Compose ready with `.env.example`) backed by Uplink's HTTP & SSE API with
@@ -30,11 +30,12 @@ UPS battery events; and keep every node updated safely.
 
 ## Highlights
 
-- **Zero-patch HyperFlare compatibility:** Speaks `flare orbit --json` when
-  available and automatically falls back to HyperFlare's native encrypted Orbit
-  wire protocol (v7/v6) using `~/.config/flare/orbit.toml` and `controller.key`
-  (`orbit_backend = "auto"`). Never edits `orbit.toml` directly (`--persistent`
-  and `flare orbit rm` delegate ownership to Flare).
+- **Zero-patch upstream HyperFlare compatibility:** Works out of the box against
+  stock upstream `NVIDIA/hyperflare-inference` via Uplink's native encrypted
+  Orbit wire protocol (v7/v6) using `~/.config/flare/orbit.toml` and
+  `controller.key` (`orbit_backend = "auto"`), while also supporting `--json`
+  CLI output when present. Never edits `orbit.toml` directly (`--persistent` and
+  `flare orbit rm` delegate ownership to Flare).
 - **Deep Inference, RDMA & Prometheus Telemetry:** Direct rank-0 `/v1/models`
   and Prometheus `/metrics` scraping (step latency, per-depth MTP acceptance,
   CUDA graphs, prefix cache, dynamically detected **Engram/PLE** & **lossless
@@ -140,7 +141,7 @@ To try `chaldea top` without a cluster, run `chaldea top --demo`.
 | Uplink daemon RSS — active (`VmRSS` / `RssAnon`) | 16.3 MiB / 1.8 MiB (7 threads) | Measured single run, 2 SSE subscribers + 2 Hz API polling (~0.3% CPU) |
 | Uplink daemon RSS — 4-Spark GB10 ring, 1 h history | ~20–28 MiB steady-state RSS | Estimated from 1 h ring capacity + `RssFile` (**unmeasured on Spark hardware**) |
 | Aurora production bundle (`aurora/build`) | 4.8 MiB | Measured `npm run build` (`adapter-node`) |
-| Automated tests (`uplink` + `aurora`) | 170 Rust + 6 Node server tests | Measured via `cargo test` & `npm --prefix aurora test` |
+| Automated tests (`uplink` + `aurora`) | 187 Rust + 6 Node server tests | Measured via `cargo test` & `npm --prefix aurora test` |
 
 <p align="center">
   <img src="docs/images/chaldea-top.svg" alt="Chaldea top terminal cockpit (midnight theme)" width="100%" />
@@ -154,9 +155,10 @@ To try `chaldea top` without a cluster, run `chaldea top --demo`.
 |---|---|
 | [uplink/README.md](uplink/README.md) | CLI commands, full `uplink.toml` configuration reference, and development without a cluster |
 | [docs/api.md](docs/api.md) | Complete HTTP & SSE API specification with payload examples (the backend contract for Aurora) |
+| [docs/gateways.md](docs/gateways.md) | Unified OpenAI router (`:7979/v1`), on-demand hotswap, Bifrost migration (`:7777` → `:7979`), and DSH syncing |
 | [docs/operations.md](docs/operations.md) | Day-2 install, upgrade, backup, key/TLS rotation, troubleshooting, and `chaldea uninstall` |
 | [docs/multi-node.md](docs/multi-node.md) | Multi-Spark ring/chain/switched topologies, concurrent TP1/TP2/TP3/TP4 runs, and shared `/mnt/models` |
-| [docs/aux-services.md](docs/aux-services.md) | GPU-accelerated auxiliary AI services on DGX Spark GB10 and why HyperFlare scopes to autoregressive LLMs |
+| [docs/aux-services.md](docs/aux-services.md) | GPU-accelerated auxiliary AI services on DGX Spark GB10 (embeddings, rerankers, STT/TTS, OCR, ComfyUI) |
 | [docs/comfyui.md](docs/comfyui.md) | ComfyUI integration design and full-stack start/stop ordering |
 | [docs/design.md](docs/design.md) | Overall architecture, memory budget, and safety invariants |
 | [TODO.md](TODO.md) | Project status, real-cluster test checklist, and Aurora roadmap |

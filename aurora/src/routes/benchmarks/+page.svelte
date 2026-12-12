@@ -252,12 +252,7 @@
 	}
 
 	async function copyDiscordCard(text: string) {
-		try {
-			await navigator.clipboard.writeText(text);
-			cluster.pushToast('ok', 'Copied Discord summary card!');
-		} catch {
-			cluster.pushToast('err', 'Clipboard copy failed');
-		}
+		await cluster.copyText(text, 'Copied Discord summary card!');
 	}
 
 	function categoryLabel(cat: string): string {

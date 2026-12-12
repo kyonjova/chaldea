@@ -68,12 +68,7 @@
 	}
 
 	async function copyLogs() {
-		try {
-			await navigator.clipboard.writeText(activeLines.join('\n'));
-			cluster.pushToast('ok', `Copied ${activeLines.length} log line(s)`);
-		} catch {
-			cluster.pushToast('err', 'Clipboard copy failed');
-		}
+		await cluster.copyText(activeLines.join('\n'), `Copied ${activeLines.length} log line(s)`);
 	}
 </script>
 

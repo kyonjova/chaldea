@@ -318,6 +318,73 @@
 		return maintJob.order.find((n) => maintJob!.nodes[n]?.role === 'controller') ?? null;
 	});
 
+	// Down Fleet state (one-click unload of idle Flare groups & controllable services)
+	let fleetDownBusy = $state(false);
+	let fleetDownActiveNotice = $state<string[]>([]);
+
+	let runningFlareNames = $derived.by(() => {
+		const groups = cluster.sample?.groups ?? {};
+		return Object.entries(groups)
+			.filter(([, g]) => g.running)
+			.map(([name]) => name);
+	});
+	let runningControllableServices = $derived.by(() => {
+		const out: string[] = [];
+		const comfyRunning = Boolean(cluster.sample?.comfy && cluster.sample.comfy.state !== 'stopped');
+		if (comfyRunning) out.push('comfy');
+		for (const svc of cluster.sample?.services ?? []) {
+			if (svc.driver === 'monitor') continue;
+			if (svc.id === 'comfy' && comfyRunning) continue;
+			if (svc.state !== 'stopped' && svc.state !== 'unknown') out.push(svc.id);
+		}
+		return out;
+	});
+	let fleetHasWorkloads = $derived(
+		runningFlareNames.length > 0 || runningControllableServices.length > 0
+	);
+
+	async function downFleet() {
+		fleetDownBusy = true;
+		fleetDownActiveNotice = [];
+		try {
+			const res = await fetch('/api/fleet/down', { method: 'POST' });
+			const data = (await res.json().catch(() => ({}))) as {
+				already_idle?: boolean;
+				message?: string;
+				stopping_groups?: string[];
+				stopping_services?: string[];
+				active_workloads?: string[];
+				error?: string;
+			};
+			if (!res.ok) {
+				if (Array.isArray(data.active_workloads) && data.active_workloads.length > 0) {
+					fleetDownActiveNotice = data.active_workloads;
+					cluster.pushToast(
+						'err',
+						`Active workloads blocked Down Fleet: ${data.active_workloads.join('; ')}`
+					);
+				} else {
+					cluster.pushToast('err', data.error || `Down Fleet failed (${res.status})`);
+				}
+				return;
+			}
+			if (data.already_idle) {
+				cluster.pushToast('ok', data.message || 'Fleet is already idle.');
+				return;
+			}
+			const parts: string[] = [];
+			if (data.stopping_groups?.length) {
+				parts.push(`${data.stopping_groups.length} Flare model${data.stopping_groups.length === 1 ? '' : 's'}`);
+			}
+			if (data.stopping_services?.length) {
+				parts.push(`${data.stopping_services.length} service${data.stopping_services.length === 1 ? '' : 's'}`);
+			}
+			cluster.pushToast('ok', `Down Fleet started — unloading ${parts.join(' and ') || 'workloads'}.`);
+		} finally {
+			fleetDownBusy = false;
+		}
+	}
+
 	let maintActive = $derived(
 		Boolean(
 			maintJob &&
@@ -1214,6 +1281,75 @@
 
 	<!-- TAB 1: Fleet OS & Firmware Maintenance -->
 	{#if tab === 'maintenance'}
+		<section class="cockpit-card space-y-2.5 p-3.5">
+			<div class="flex flex-col justify-between gap-2.5 sm:flex-row sm:items-center">
+				<div class="flex flex-wrap items-center gap-2 text-xs">
+					<span
+						class="inline-flex items-center gap-1.5 rounded-full px-2.5 py-0.5 font-mono text-[11px] font-semibold"
+						style="
+							background: color-mix(in srgb, {fleetHasWorkloads ? 'var(--c-amber)' : 'var(--c-ok)'} 16%, transparent);
+							color: {fleetHasWorkloads ? 'var(--c-amber)' : 'var(--c-ok)'};
+						"
+					>
+						{fleetHasWorkloads ? 'Workloads Running' : 'Fleet Idle'}
+					</span>
+					<span style="color: var(--c-subtext)">
+						{#if fleetHasWorkloads}
+							{[
+								runningFlareNames.length
+									? `${runningFlareNames.length} Flare (${runningFlareNames.join(', ')})`
+									: null,
+								runningControllableServices.length
+									? `${runningControllableServices.length} service${runningControllableServices.length === 1 ? '' : 's'} (${runningControllableServices.join(', ')})`
+									: null
+							]
+								.filter(Boolean)
+								.join(' · ')}
+						{:else}
+							No Flare models or controllable services running — ready for upgrades or power actions.
+						{/if}
+					</span>
+				</div>
+				<button
+					type="button"
+					class="inline-flex min-h-9 shrink-0 items-center gap-1.5 rounded-xl border px-3.5 text-xs font-semibold transition hover:bg-white/5 disabled:opacity-45"
+					style="border-color: var(--c-amber); color: var(--c-amber)"
+					disabled={fleetDownBusy || !fleetHasWorkloads}
+					title="Gracefully unload all idle Flare models and controllable services (refuses if any workload is actively serving)"
+					onclick={downFleet}
+				>
+					<Square class="h-3.5 w-3.5" />
+					{fleetDownBusy ? 'Checking…' : 'Down Fleet'}
+				</button>
+			</div>
+			{#if fleetDownActiveNotice.length > 0}
+				<div
+					class="flex items-start justify-between gap-2 rounded-xl border px-3 py-2 text-xs"
+					style="background: color-mix(in srgb, var(--c-amber) 12%, var(--c-bg)); border-color: var(--c-amber)"
+				>
+					<div class="flex items-start gap-2">
+						<AlertTriangle class="mt-0.5 h-3.5 w-3.5 shrink-0" style="color: var(--c-amber)" />
+						<div>
+							<span class="font-semibold" style="color: var(--c-text)">
+								Down Fleet refused — currently active:
+							</span>
+							<span class="font-mono" style="color: var(--c-subtext)">
+								{fleetDownActiveNotice.join(' · ')}
+							</span>
+						</div>
+					</div>
+					<button
+						type="button"
+						class="shrink-0 text-[11px] font-medium hover:underline"
+						style="color: var(--c-muted)"
+						onclick={() => (fleetDownActiveNotice = [])}
+					>
+						Dismiss
+					</button>
+				</div>
+			{/if}
+		</section>
+
 		<section class="cockpit-card space-y-3 p-4">
 			<div class="flex flex-col justify-between gap-3 sm:flex-row sm:items-center">
 				<div class="space-y-1">

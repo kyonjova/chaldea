@@ -14,20 +14,20 @@ registry manages them.
 
 ## 1. Why HyperFlare Doesn't Run These Modalities
 
-HyperFlare (`NVIDIA/hyperflare-inference`) is deliberately scoped as a small,
-high-throughput **autoregressive LLM runtime** (Rust/Helios + PyTorch/Ignition
-CUDA-graph compiler) for NVIDIA SM103/SM120/SM121 GPUs.
+HyperFlare (`NVIDIA/hyperflare-inference`) focuses on high-throughput
+**autoregressive LLM, diffusion, and omni-modal serving** (Rust/Helios +
+PyTorch/Ignition CUDA-graph compiler) for NVIDIA SM103/SM120/SM121 GPUs:
 
-- **Diffusion (`NVIDIA/hyperflare-inference#314`):** An open PR (*Add signed
-  tensor execution for diffusion*, +4,110 lines across 49 files, paired with
-  `hyperflare-recipes#26` for SDXL & PixArt-Alpha) adds a separate fixed
-  tensor-graph executor. It remains offline/non-concurrent and is held in design
-  review under `AGENTS.md`'s contract-scope rules (automated charter review
-  flagged it as outside project scope).
-- **Embeddings & Cross-Encoder Rerankers:** There are **no PRs or plans** in
-  HyperFlare or `hyperflare-recipes` for `/v1/embeddings` or `/v1/rerank`.
-  (References to "embeddings" in HyperFlare PRs are *Engram/PLE* lookup tables
-  inside Qwen/DeepSeek LLMs.)
+- **Diffusion & Omni Models:** Upstream HyperFlare natively serves FLARE
+  diffusion and omni cores (`text->image`, `image+text->image`, and omni
+  generation via `/v1/images/generations`, `/v1/images/edits`, and
+  `/v1/model/info`). Keep ComfyUI as an auxiliary service when you need custom
+  node graphs, ControlNet/LoRA pipelines, or raw `.safetensors` checkpoints
+  without a FLARE recipe.
+- **Embeddings & Cross-Encoder Rerankers:** HyperFlare does **not** serve
+  `/v1/embeddings` or `/v1/rerank` (references to "embeddings" in HyperFlare
+  code are *Engram/PLE* lookup tables inside Qwen/DeepSeek LLMs). Run dedicated
+  embedding/rerank containers via `[[service]]`.
   - *Decoder-only* embedders/rerankers (e.g. Qwen3-Embedding) could be added in
     a fork with medium effort (~1–2 weeks: hidden-state pooling readout without
     an LM head).

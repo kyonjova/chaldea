@@ -768,6 +768,17 @@ class ClusterStore {
 		this.pushToast('warn', 'Cancellation requested');
 	}
 
+	async copyText(text: string, label: string): Promise<boolean> {
+		try {
+			await navigator.clipboard.writeText(text);
+			this.pushToast('ok', label);
+			return true;
+		} catch {
+			this.pushToast('err', 'Clipboard copy failed');
+			return false;
+		}
+	}
+
 	async purgeCaches() {
 		const res = await fetch('/api/cluster/purge', { method: 'POST' });
 		const data = (await res.json().catch(() => ({}))) as { error?: string; operation?: Operation };

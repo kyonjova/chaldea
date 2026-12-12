@@ -3507,8 +3507,8 @@ fn every_registered_route_has_explicit_scope_classification() {
 
     assert_eq!(
         pairs.len(),
-        81,
-        "expected 81 protected (method, path) pairs in api::router(), got {}: {pairs:?}",
+        82,
+        "expected 82 protected (method, path) pairs in api::router(), got {}: {pairs:?}",
         pairs.len()
     );
     let (mut read_n, mut ctrl_n, mut admin_n) = (0usize, 0usize, 0usize);
@@ -3522,7 +3522,7 @@ fn every_registered_route_has_explicit_scope_classification() {
             KeyScope::Admin => admin_n += 1,
         }
     }
-    assert_eq!((read_n, ctrl_n, admin_n), (40, 20, 21));
+    assert_eq!((read_n, ctrl_n, admin_n), (40, 21, 21));
     // Unclassified routes fail closed to Admin.
     assert_eq!(
         required_scope_explicit(&Method::POST, "/api/future-unclassified"),
@@ -7038,6 +7038,143 @@ async fn ups_supervise_populates_metrics_ups_live_and_history_series() {
     assert_eq!(sse_json["ups"]["live"]["estimated_load_w"], 420.0);
     assert_eq!(sse_json["ups"]["live"]["connection_state"], "ok");
     assert!(sse_json["ups"].get("series").is_none());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn fleet_down_enforces_scope_reports_active_workloads_and_unloads_idle_fleet() {
+    let dir = std::env::temp_dir().join(format!("chaldea-fleet-down-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let state = dir.join("cluster");
+    std::fs::create_dir_all(&state).unwrap();
+
+    let mut cfg = Config {
+        flare: PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fake-flare")),
+        orbit_backend: crate::config::OrbitBackend::Cli,
+        start_timeout_seconds: 20,
+        ..Config::default()
+    };
+    cfg.ups.enabled = false;
+    let flare = Flare::cli(
+        cfg.flare.clone(),
+        Some("sparks".into()),
+        vec![
+            ("FAKE_FLARE_STATE".into(), state.display().to_string()),
+            ("FAKE_FLARE_LOAD".into(), "0.1".into()),
+            ("FAKE_FLARE_PERIOD".into(), "0.05".into()),
+        ],
+    );
+    let store = Arc::new(Store::new());
+    let mut keys = Keys::open(&dir).unwrap();
+    let read_key = keys
+        .create_with_options("reader", KeyScope::Read, None)
+        .unwrap();
+    let ctrl_key = keys
+        .create_with_options("operator", KeyScope::Control, None)
+        .unwrap();
+    let app = Arc::new(App::new(
+        cfg,
+        flare.clone(),
+        store.clone(),
+        keys,
+        None,
+        dir.join("uplink-state"),
+    ));
+    let watcher = tokio::spawn(crate::metrics::supervise(flare, store.clone()));
+    let router = router(app.clone());
+
+    // 1. Read-scoped key is forbidden (`POST /api/fleet/down` requires `control`).
+    let (st, _) = post_json(&router, "/api/fleet/down", &read_key, "{}").await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+
+    // 2. Idle cluster returns 200 with `already_idle: true`.
+    let (st, body) = post_json(&router, "/api/fleet/down", &ctrl_key, "{}").await;
+    assert_eq!(st, StatusCode::OK, "{body}");
+    assert_eq!(body["already_idle"], true);
+
+    // 3. Start a group so the fleet has a running workload.
+    let (st, start_body) = post_json(&router, "/api/groups/glm53f/start", &ctrl_key, "{}").await;
+    assert_eq!(st, StatusCode::ACCEPTED, "{start_body}");
+    let op = finished(&router, &ctrl_key).await;
+    assert_eq!(op["state"], "succeeded", "{op}");
+
+    // Stop the synthetic watcher before injecting deterministic active/idle samples.
+    watcher.abort();
+
+    // 4. Inject active requests on `glm53f` -> `POST /api/fleet/down` refuses with 409 and lists it.
+    let live_launch = op["launch"].as_str().unwrap().to_owned();
+    store.ingest(&crate::flare::Sample {
+        cluster: "sparks".into(),
+        at: 1_900_000_000_000,
+        nodes: vec![crate::flare::SampleNode {
+            name: "spark-0".into(),
+            reachable: true,
+            error: None,
+            gpus: vec![],
+            groups: vec![crate::flare::SampleGroup {
+                id: live_launch.clone(),
+                name: "glm53f".into(),
+                rank: 0,
+                running: true,
+                exit: None,
+                uptime_seconds: 10,
+                metrics_at: Some(1_900_000_000_000),
+                metrics: Some(crate::flare::Counters {
+                    prefill_tokens: 100,
+                    generated_tokens: 50,
+                    active: 2,
+                    pending: 1,
+                    ..crate::flare::Counters::default()
+                }),
+                model: Some("GLM-5.3".into()),
+            }],
+        }],
+    });
+    let (st, busy_body) = post_json(&router, "/api/fleet/down", &ctrl_key, "{}").await;
+    assert_eq!(st, StatusCode::CONFLICT, "{busy_body}");
+    let active_list = busy_body["active_workloads"].as_array().unwrap();
+    assert!(
+        active_list
+            .iter()
+            .any(|v| v.as_str().unwrap_or("").contains("glm53f")),
+        "{busy_body}"
+    );
+
+    // 5. Clear active requests -> `POST /api/fleet/down` returns 202 and stops `glm53f`.
+    store.ingest(&crate::flare::Sample {
+        cluster: "sparks".into(),
+        at: 1_900_000_005_000,
+        nodes: vec![crate::flare::SampleNode {
+            name: "spark-0".into(),
+            reachable: true,
+            error: None,
+            gpus: vec![],
+            groups: vec![crate::flare::SampleGroup {
+                id: live_launch,
+                name: "glm53f".into(),
+                rank: 0,
+                running: true,
+                exit: None,
+                uptime_seconds: 15,
+                metrics_at: Some(1_900_000_005_000),
+                metrics: Some(crate::flare::Counters {
+                    prefill_tokens: 100,
+                    generated_tokens: 50,
+                    active: 0,
+                    pending: 0,
+                    ..crate::flare::Counters::default()
+                }),
+                model: Some("GLM-5.3".into()),
+            }],
+        }],
+    });
+    let (st, down_body) = post_json(&router, "/api/fleet/down", &ctrl_key, "{}").await;
+    assert_eq!(st, StatusCode::ACCEPTED, "{down_body}");
+    assert_eq!(down_body["already_idle"], false);
+    assert_eq!(down_body["stopping_groups"], json!(["glm53f"]));
+    let done = finished(&router, &ctrl_key).await;
+    assert_eq!(done["state"], "succeeded", "{done}");
 
     let _ = std::fs::remove_dir_all(&dir);
 }

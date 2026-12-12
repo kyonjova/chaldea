@@ -308,12 +308,7 @@
 	}
 
 	async function copyCommand(cmd: string) {
-		try {
-			await navigator.clipboard.writeText(cmd);
-			cluster.pushToast('ok', 'Copied command to clipboard');
-		} catch {
-			cluster.pushToast('err', 'Clipboard write blocked');
-		}
+		await cluster.copyText(cmd, 'Copied command to clipboard');
 	}
 
 	async function startDownload(payload: {

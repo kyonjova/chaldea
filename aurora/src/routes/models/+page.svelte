@@ -208,12 +208,7 @@
 	}
 
 	async function copyUrl(url: string) {
-		try {
-			await navigator.clipboard.writeText(url);
-			cluster.pushToast('ok', `Copied ${url}`);
-		} catch {
-			cluster.pushToast('err', 'Clipboard copy failed');
-		}
+		await cluster.copyText(url, `Copied ${url}`);
 	}
 
 	async function pingGroup(name: string) {

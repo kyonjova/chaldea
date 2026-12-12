@@ -2682,6 +2682,16 @@ async fn run_hotswap_task_with_grace(
                     },
                     "busy",
                 ),
+                Refusal::FleetActive(workloads) => (
+                    SwapOutcome::Busy {
+                        message: format!(
+                            "Cannot hotswap to '{target_group}' while workloads are active: {}",
+                            workloads.join("; ")
+                        ),
+                        retry_after: 15,
+                    },
+                    "busy",
+                ),
                 Refusal::AlreadyRunning(_) => unreachable!("handled above"),
                 Refusal::Unknown(msg)
                 | Refusal::State(msg)

@@ -1546,10 +1546,15 @@ fn scan_local_dirs(models_dir: &Path) -> Vec<LocalModelDir> {
 }
 
 fn format_hf_command(repo: &str, rev: &str, target: &Path) -> String {
-    format!(
-        "hf download {repo} --revision {rev} --local-dir {}",
-        target.display()
-    )
+    crate::maint::shell_join(&[
+        "hf".to_owned(),
+        "download".to_owned(),
+        repo.to_owned(),
+        "--revision".to_owned(),
+        rev.to_owned(),
+        "--local-dir".to_owned(),
+        target.display().to_string(),
+    ])
 }
 
 fn materialize_catalog(cfg: &CatalogConfig, fetched: &CachedFetch) -> CatalogResponse {

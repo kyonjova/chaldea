@@ -2,13 +2,11 @@
 
 The Chaldea backend: an HTTP API over HyperFlare Orbit. It runs on the Orbit
 controller host as the user who owns `~/.config/flare/`. By default
-(`orbit_backend = "auto"`), it uses `flare orbit ... --json` and
-`flare orbit metrics --watch` when available (fork branch `sparks-integration`)
-and automatically falls back to speaking the native encrypted Orbit wire
-protocol (v7 with v6 fallback) directly to the agents in
-`~/.config/flare/orbit.toml` so stock upstream HyperFlare works out of the box
-(control commands `run --name --detach`, `stop`, and `attach` use stock
-`flare orbit`).
+(`orbit_backend = "auto"`), it works out of the box against stock upstream
+HyperFlare by speaking the native encrypted Orbit wire protocol (v7 with v6
+fallback) directly to the agents in `~/.config/flare/orbit.toml` (and also
+accepts `flare orbit ... --json` when available; control commands `run --name
+--detach`, `stop`, and `attach` use stock `flare orbit`).
 
 It reads the cluster's state and metrics, starts, stops and switches saved
 groups, and streams a launch's log. Remaining work is in

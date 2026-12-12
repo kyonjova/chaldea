@@ -14,9 +14,7 @@ use serde_json::json;
 use tokio_stream::wrappers::BroadcastStream;
 
 use crate::bench::{self, BenchError, BenchmarkRequest};
-use crate::flare_update::{
-    self, FlareUpdateSettingsRequest, StartFlareUpdateRequest, VerifyFlareRequest,
-};
+use crate::flare_update::{self, FlareUpdateSettings, StartFlareUpdateRequest, VerifyFlareRequest};
 use crate::maint::{self, MaintError, RebootRequest, UpdateRequest};
 
 use super::{ApiError, App, Json, KeyName, body};
@@ -198,10 +196,11 @@ pub(super) async fn update_flare_update_config(
     Extension(KeyName(key)): Extension<KeyName>,
     bytes: axum::body::Bytes,
 ) -> Result<Json, ApiError> {
-    let req: FlareUpdateSettingsRequest = body(&bytes)?;
+    let req = FlareUpdateSettings::from_strict_json(&bytes)
+        .map_err(|e| ApiError(StatusCode::BAD_REQUEST, e))?;
     let saved = app
         .flare_update
-        .update_settings(req.into())
+        .update_settings(req)
         .map_err(|e| ApiError(StatusCode::BAD_REQUEST, e))?;
     app.record_audit(
         "maintenance",

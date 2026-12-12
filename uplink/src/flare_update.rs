@@ -170,10 +170,9 @@ impl Default for FlareUpdateConfig {
 /// Public HTTP-safe view of `FlareUpdateConfig` (never exposes or accepts `helper_cmd`).
 ///
 /// Persisted to `state_dir/flare-update.json`. Intentionally omits `#[serde(deny_unknown_fields)]`
-/// so builds from this release onward tolerate extra keys added by later versions on downgrade
-/// (earlier binaries that carried `deny_unknown_fields` still reject newer keys and fall back to
-/// `uplink.toml`). Strict request parsing for `POST /api/flare-update/config` lives on
-/// [`FlareUpdateSettingsRequest`].
+/// so builds from this release onward tolerate extra keys added by later versions on downgrade.
+/// Strict request parsing for `POST /api/flare-update/config` uses [`Self::from_strict_json`]
+/// via `serde_ignored` without duplicating the struct definition.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FlareUpdateSettings {
     pub enabled: bool,
@@ -198,77 +197,21 @@ pub struct FlareUpdateSettings {
     pub build_timeout_seconds: u64,
 }
 
-impl From<FlareUpdateSettingsRequest> for FlareUpdateSettings {
-    fn from(r: FlareUpdateSettingsRequest) -> Self {
-        Self {
-            enabled: r.enabled,
-            core_dir: r.core_dir,
-            core_repo_url: r.core_repo_url,
-            core_branch: r.core_branch,
-            build_selene: r.build_selene,
-            install_agent: r.install_agent,
-            update_recipes: r.update_recipes,
-            recipes_nodes: r.recipes_nodes,
-            recipes_dir: r.recipes_dir,
-            recipes_repo_url: r.recipes_repo_url,
-            recipes_branch: r.recipes_branch,
-            update_diffusion_recipes: r.update_diffusion_recipes,
-            diffusion_recipes_dir: r.diffusion_recipes_dir,
-            diffusion_recipes_repo_url: r.diffusion_recipes_repo_url,
-            diffusion_recipes_branch: r.diffusion_recipes_branch,
-            build_timeout_seconds: r.build_timeout_seconds,
+impl FlareUpdateSettings {
+    /// Parse an HTTP `POST /api/flare-update/config` JSON payload while rejecting unknown fields
+    /// (keeping on-disk `flare-update.json` deserialization downgrade-tolerant).
+    pub fn from_strict_json(bytes: &[u8]) -> Result<Self, String> {
+        let mut de = serde_json::Deserializer::from_slice(bytes);
+        let mut unknown = Vec::new();
+        let parsed: Self = serde_ignored::deserialize(&mut de, |path| {
+            unknown.push(path.to_string());
+        })
+        .map_err(|e| format!("invalid JSON: {e}"))?;
+        de.end().map_err(|e| format!("invalid JSON: {e}"))?;
+        if !unknown.is_empty() {
+            return Err(format!("unknown field(s): {}", unknown.join(", ")));
         }
-    }
-}
-
-/// Strict HTTP request payload for `POST /api/flare-update/config` (rejects unknown fields
-/// with `400 Bad Request` while keeping persisted [`FlareUpdateSettings`] downgrade-tolerant).
-#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct FlareUpdateSettingsRequest {
-    pub enabled: bool,
-    pub core_dir: String,
-    pub core_repo_url: String,
-    pub core_branch: String,
-    pub build_selene: bool,
-    pub install_agent: bool,
-    pub update_recipes: bool,
-    pub recipes_nodes: RecipesNodeScope,
-    pub recipes_dir: String,
-    pub recipes_repo_url: String,
-    pub recipes_branch: String,
-    #[serde(default)]
-    pub update_diffusion_recipes: bool,
-    #[serde(default = "default_diffusion_recipes_dir")]
-    pub diffusion_recipes_dir: String,
-    #[serde(default = "default_diffusion_recipes_repo_url")]
-    pub diffusion_recipes_repo_url: String,
-    #[serde(default = "default_diffusion_recipes_branch")]
-    pub diffusion_recipes_branch: String,
-    pub build_timeout_seconds: u64,
-}
-
-impl Default for FlareUpdateSettingsRequest {
-    fn default() -> Self {
-        let s = FlareUpdateSettings::default();
-        Self {
-            enabled: s.enabled,
-            core_dir: s.core_dir,
-            core_repo_url: s.core_repo_url,
-            core_branch: s.core_branch,
-            build_selene: s.build_selene,
-            install_agent: s.install_agent,
-            update_recipes: s.update_recipes,
-            recipes_nodes: s.recipes_nodes,
-            recipes_dir: s.recipes_dir,
-            recipes_repo_url: s.recipes_repo_url,
-            recipes_branch: s.recipes_branch,
-            update_diffusion_recipes: s.update_diffusion_recipes,
-            diffusion_recipes_dir: s.diffusion_recipes_dir,
-            diffusion_recipes_repo_url: s.diffusion_recipes_repo_url,
-            diffusion_recipes_branch: s.diffusion_recipes_branch,
-            build_timeout_seconds: s.build_timeout_seconds,
-        }
+        Ok(parsed)
     }
 }
 
@@ -404,19 +347,34 @@ pub fn validate_safe_dir(label: &str, dir: &str) -> Result<String, String> {
     Ok(trimmed.to_owned())
 }
 
+fn validate_repo_checkout(
+    prefix: &str,
+    dir: &str,
+    url: &str,
+    branch: &str,
+) -> Result<(String, String, String), String> {
+    let dir = validate_safe_dir(&format!("{prefix}_dir"), dir)?;
+    let url = validate_repo_url(&format!("{prefix}_repo_url"), url)?;
+    let branch = validate_branch_name(&format!("{prefix}_branch"), branch)?;
+    Ok((dir, url, branch))
+}
+
 pub fn validate_settings(s: &FlareUpdateSettings) -> Result<FlareUpdateSettings, String> {
-    let core_dir = validate_safe_dir("core_dir", &s.core_dir)?;
-    let core_repo_url = validate_repo_url("core_repo_url", &s.core_repo_url)?;
-    let core_branch = validate_branch_name("core_branch", &s.core_branch)?;
-    let recipes_dir = validate_safe_dir("recipes_dir", &s.recipes_dir)?;
-    let recipes_repo_url = validate_repo_url("recipes_repo_url", &s.recipes_repo_url)?;
-    let recipes_branch = validate_branch_name("recipes_branch", &s.recipes_branch)?;
-    let diffusion_recipes_dir =
-        validate_safe_dir("diffusion_recipes_dir", &s.diffusion_recipes_dir)?;
-    let diffusion_recipes_repo_url =
-        validate_repo_url("diffusion_recipes_repo_url", &s.diffusion_recipes_repo_url)?;
-    let diffusion_recipes_branch =
-        validate_branch_name("diffusion_recipes_branch", &s.diffusion_recipes_branch)?;
+    let (core_dir, core_repo_url, core_branch) =
+        validate_repo_checkout("core", &s.core_dir, &s.core_repo_url, &s.core_branch)?;
+    let (recipes_dir, recipes_repo_url, recipes_branch) = validate_repo_checkout(
+        "recipes",
+        &s.recipes_dir,
+        &s.recipes_repo_url,
+        &s.recipes_branch,
+    )?;
+    let (diffusion_recipes_dir, diffusion_recipes_repo_url, diffusion_recipes_branch) =
+        validate_repo_checkout(
+            "diffusion_recipes",
+            &s.diffusion_recipes_dir,
+            &s.diffusion_recipes_repo_url,
+            &s.diffusion_recipes_branch,
+        )?;
     if !(60..=7200).contains(&s.build_timeout_seconds) {
         return Err("build_timeout_seconds must be between 60 and 7200".into());
     }
@@ -1237,34 +1195,57 @@ pub struct RemoteRepoProbe<'a> {
     pub result: Result<String, String>,
 }
 
-fn evaluate_remote_repo_probe(
-    nodes: &[(String, MaintRole, FlareNodeParity)],
-    probe: RemoteRepoProbe<'_>,
-    extract_sha: impl Fn(&FlareNodeParity) -> Option<&str>,
-) -> (String, String, Option<String>, Option<bool>, Option<String>) {
-    let url = probe.url.to_owned();
-    let branch = probe.branch.to_owned();
-    match probe.result {
-        Ok(full_sha) => {
-            let short = short_sha(&full_sha);
-            let relevant: Vec<Option<&str>> = nodes
-                .iter()
-                .filter(|(_, role, _)| {
-                    probe.scope == RecipesNodeScope::All || *role == MaintRole::Controller
-                })
-                .map(|(_, _, p)| extract_sha(p).filter(|s| *s != "skipped" && *s != "missing"))
-                .collect();
-            let update_available = if !relevant.is_empty() && relevant.iter().all(|s| s.is_some()) {
-                let all_match = relevant
+struct RemoteRepoOutcome {
+    url: String,
+    branch: String,
+    remote_sha: Option<String>,
+    update_available: Option<bool>,
+    remote_error: Option<String>,
+}
+
+impl RemoteRepoProbe<'_> {
+    fn evaluate(
+        self,
+        nodes: &[(String, MaintRole, FlareNodeParity)],
+        extract_sha: impl Fn(&FlareNodeParity) -> Option<&str>,
+    ) -> RemoteRepoOutcome {
+        let url = self.url.to_owned();
+        let branch = self.branch.to_owned();
+        match self.result {
+            Ok(full_sha) => {
+                let short = short_sha(&full_sha);
+                let relevant: Vec<Option<&str>> = nodes
                     .iter()
-                    .all(|s| s.is_some_and(|local| shas_match(local, &full_sha)));
-                Some(!all_match)
-            } else {
-                None
-            };
-            (url, branch, Some(short), update_available, None)
+                    .filter(|(_, role, _)| {
+                        self.scope == RecipesNodeScope::All || *role == MaintRole::Controller
+                    })
+                    .map(|(_, _, p)| extract_sha(p).filter(|s| *s != "skipped" && *s != "missing"))
+                    .collect();
+                let update_available =
+                    if !relevant.is_empty() && relevant.iter().all(|s| s.is_some()) {
+                        let all_match = relevant
+                            .iter()
+                            .all(|s| s.is_some_and(|local| shas_match(local, &full_sha)));
+                        Some(!all_match)
+                    } else {
+                        None
+                    };
+                RemoteRepoOutcome {
+                    url,
+                    branch,
+                    remote_sha: Some(short),
+                    update_available,
+                    remote_error: None,
+                }
+            }
+            Err(err) => RemoteRepoOutcome {
+                url,
+                branch,
+                remote_sha: None,
+                update_available: None,
+                remote_error: Some(err),
+            },
         }
-        Err(err) => (url, branch, None, None, Some(err)),
     }
 }
 
@@ -1325,25 +1306,23 @@ pub fn build_remote_revision_status(
     }
 
     if let Some(probe) = recipes_target {
-        let (url, branch, remote_sha, update_avail, remote_err) =
-            evaluate_remote_repo_probe(nodes, probe, |p| p.recipes_sha.as_deref());
+        let out = probe.evaluate(nodes, |p| p.recipes_sha.as_deref());
         st.recipes_checked = true;
-        st.recipes_repo_url = Some(url);
-        st.recipes_branch = Some(branch);
-        st.remote_recipes_sha = remote_sha;
-        st.recipes_update_available = update_avail;
-        st.recipes_remote_error = remote_err;
+        st.recipes_repo_url = Some(out.url);
+        st.recipes_branch = Some(out.branch);
+        st.remote_recipes_sha = out.remote_sha;
+        st.recipes_update_available = out.update_available;
+        st.recipes_remote_error = out.remote_error;
     }
 
     if let Some(probe) = diffusion_recipes_target {
-        let (url, branch, remote_sha, update_avail, remote_err) =
-            evaluate_remote_repo_probe(nodes, probe, |p| p.diffusion_recipes_sha.as_deref());
+        let out = probe.evaluate(nodes, |p| p.diffusion_recipes_sha.as_deref());
         st.diffusion_recipes_checked = true;
-        st.diffusion_recipes_repo_url = Some(url);
-        st.diffusion_recipes_branch = Some(branch);
-        st.remote_diffusion_recipes_sha = remote_sha;
-        st.diffusion_recipes_update_available = update_avail;
-        st.diffusion_recipes_remote_error = remote_err;
+        st.diffusion_recipes_repo_url = Some(out.url);
+        st.diffusion_recipes_branch = Some(out.branch);
+        st.remote_diffusion_recipes_sha = out.remote_sha;
+        st.diffusion_recipes_update_available = out.update_available;
+        st.diffusion_recipes_remote_error = out.remote_error;
     }
 
     st
@@ -1799,6 +1778,32 @@ struct VerifyPhaseSpec<'a> {
     update_diffusion_recipes: bool,
     recipes_nodes: RecipesNodeScope,
     build_selene: bool,
+}
+
+impl<'a> VerifyPhaseSpec<'a> {
+    fn from_target(t: &'a FlareUpdateTarget) -> Self {
+        Self {
+            core_dir: &t.core_dir,
+            recipes_dir: &t.recipes_dir,
+            diffusion_recipes_dir: &t.diffusion_recipes_dir,
+            update_recipes: t.update_recipes,
+            update_diffusion_recipes: t.update_diffusion_recipes,
+            recipes_nodes: t.recipes_nodes,
+            build_selene: t.build_selene,
+        }
+    }
+
+    fn from_settings(s: &'a FlareUpdateSettings) -> Self {
+        Self {
+            core_dir: &s.core_dir,
+            recipes_dir: &s.recipes_dir,
+            diffusion_recipes_dir: &s.diffusion_recipes_dir,
+            update_recipes: s.update_recipes,
+            update_diffusion_recipes: s.update_diffusion_recipes,
+            recipes_nodes: s.recipes_nodes,
+            build_selene: s.build_selene,
+        }
+    }
 }
 
 fn verify_phase_args(spec: &VerifyPhaseSpec<'_>, role: MaintRole) -> Vec<String> {
@@ -2348,15 +2353,7 @@ async fn run_fleet_flare_update(
         }
     });
 
-    let verify_spec = VerifyPhaseSpec {
-        core_dir: &target.core_dir,
-        recipes_dir: &target.recipes_dir,
-        diffusion_recipes_dir: &target.diffusion_recipes_dir,
-        update_recipes: target.update_recipes,
-        update_diffusion_recipes: target.update_diffusion_recipes,
-        recipes_nodes: target.recipes_nodes,
-        build_selene: target.build_selene,
-    };
+    let verify_spec = VerifyPhaseSpec::from_target(&target);
     let mut verify_handles = Vec::with_capacity(all_nodes.len());
     for (node, role) in &all_nodes {
         let app_c = app.clone();
@@ -2722,15 +2719,7 @@ pub async fn verify_fleet_parity(
         None
     };
 
-    let verify_spec = VerifyPhaseSpec {
-        core_dir: &settings.core_dir,
-        recipes_dir: &settings.recipes_dir,
-        diffusion_recipes_dir: &settings.diffusion_recipes_dir,
-        update_recipes: settings.update_recipes,
-        update_diffusion_recipes: settings.update_diffusion_recipes,
-        recipes_nodes: settings.recipes_nodes,
-        build_selene: settings.build_selene,
-    };
+    let verify_spec = VerifyPhaseSpec::from_settings(&settings);
     let mut handles = Vec::with_capacity(all_nodes.len());
     for (node, role) in &all_nodes {
         let app_c = app.clone();
@@ -3064,9 +3053,9 @@ mod tests {
             serde_json::from_str(&raw).expect("persisted settings must tolerate unknown fields");
         assert_eq!(loaded.core_branch, "develop");
 
-        let http_err = serde_json::from_str::<FlareUpdateSettingsRequest>(&raw)
+        let http_err = FlareUpdateSettings::from_strict_json(raw.as_bytes())
             .expect_err("HTTP config request must still reject unknown fields");
-        assert!(http_err.to_string().contains("future_setting_v99"));
+        assert!(http_err.contains("future_setting_v99"));
     }
 
     #[test]

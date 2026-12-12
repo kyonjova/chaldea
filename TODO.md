@@ -17,7 +17,7 @@ a Corona-inspired multi-node terminal cockpit over Uplink with interactive
 model switching, auxiliary services, benchmarks, theme picker, cancellation,
 and live log streaming.
 
-170 Rust unit/integration tests and 6 Aurora Node server tests pass on the
+187 Rust unit/integration tests and 6 Aurora Node server tests pass on the
 development machine (control tests against `uplink/tests/fake-flare` with
 `FAKE_FLARE_STATE`). Core Uplink routes,
 TLS, 4-node NVML/SSH/RDMA telemetry, 4-node passwordless cache purge, TP4
@@ -303,8 +303,13 @@ start/stop script.
       codec (`flare_kv_codec_*`) telemetry in `prom.rs` and `chaldea top`.
 - [x] Native Orbit encrypted wire-protocol read backend (`orbit.rs`, v7 with v6
       fallback, `orbit_backend = "auto" | "cli" | "wire"`) so Uplink works
-      against stock upstream HyperFlare without needing `--json` CLI patches.
-- [ ] Upstream pull request for the Orbit JSON output in HyperFlare.
+      against stock upstream HyperFlare without needing `--json` CLI patches
+      (upstream `--json` PR dropped; native wire fallback supersedes it).
+- [ ] *(Optional / hardware-dependent)* Quiet Hours deep-sleep mode (graceful
+      Spark fleet shutdown at window start + scheduled UPS/WOL power-on at
+      window end) for setups whose UPS/PSU tolerates daily power-cycling.
+- [ ] *(Low priority)* Fleet HyperFlare parity drift summary showing exact
+      missing/skipped diffusion-recipe checkout counts per node (Phase 2b N-6).
 - [ ] *(Low priority)* Allowlisted Ignition job runner with live SSE logs to
       compile/quantize FLARE cores directly from `/mnt/models` checkpoints +
       recipes (closing the loop between Phase 1 recipes and Phase 2 cores).
