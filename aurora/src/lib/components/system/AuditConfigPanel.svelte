@@ -1,0 +1,149 @@
+<script lang="ts">
+	import { onDestroy, onMount } from 'svelte';
+	import {
+		FileCode2,
+		History
+	} from '@lucide/svelte';
+	import type { AuditEntry } from '$lib/types';
+	import { fmtTs } from './helpers';
+
+	// Audit & Config state
+	let auditEntries = $state<AuditEntry[]>([]);
+	let auditCategory = $state<string>('all');
+	let redactedConfig = $state<Record<string, unknown> | null>(null);
+	let showConfig = $state(false);
+
+	let auditEs: EventSource | null = null;
+
+	const auditCategories = [
+		'all',
+		'control',
+		'schedule',
+		'ups',
+		'gateway',
+		'maintenance',
+		'downloads',
+		'benchmarks',
+		'services',
+		'cores'
+	];
+
+	let filteredAudit = $derived(
+		auditCategory === 'all'
+			? auditEntries
+			: auditEntries.filter((e) => e.category === auditCategory)
+	);
+
+	async function loadAuditAndConfig() {
+		const [aRes, cRes] = await Promise.all([fetch('/api/audit?limit=100'), fetch('/api/config')]);
+		if (aRes.ok) {
+			const data = (await aRes.json()) as { entries?: AuditEntry[] };
+			auditEntries = data.entries ?? [];
+		}
+		if (cRes.ok) {
+			redactedConfig = (await cRes.json()) as Record<string, unknown>;
+		}
+	}
+
+	function connectAuditStream() {
+		auditEs?.close();
+		const src = new EventSource('/api/audit/stream');
+		auditEs = src;
+		src.addEventListener('entry', (ev) => {
+			try {
+				const entry = JSON.parse((ev as MessageEvent).data) as AuditEntry;
+				auditEntries = [entry, ...auditEntries.slice(0, 199)];
+			} catch {
+				// Ignore
+			}
+		});
+	}
+
+	onMount(() => {
+		void loadAuditAndConfig();
+		connectAuditStream();
+	});
+
+	onDestroy(() => {
+		auditEs?.close();
+		auditEs = null;
+	});
+</script>
+
+		<!-- TAB 3: Live Audit Timeline & Redacted Config -->
+		<section class="cockpit-card space-y-3 p-4">
+			<div class="flex flex-wrap items-center justify-between gap-2">
+				<div class="flex items-center gap-2 text-xs font-bold uppercase" style="color: var(--c-accent)">
+					<History class="h-4 w-4" />
+					Live Activity &amp; Audit Timeline
+				</div>
+				<div class="flex flex-wrap gap-1">
+					{#each auditCategories as cat (cat)}
+						<button
+							type="button"
+							class="rounded-lg px-2.5 py-1 text-[11px] font-medium capitalize transition"
+							style="
+								background: {auditCategory === cat ? 'var(--c-surface-alt)' : 'var(--c-bg)'};
+								color: {auditCategory === cat ? 'var(--c-accent)' : 'var(--c-muted)'};
+							"
+							onclick={() => (auditCategory = cat)}
+						>
+							{cat}
+						</button>
+					{/each}
+				</div>
+			</div>
+
+			<div class="divide-y rounded-xl" style="background: var(--c-bg); border-color: color-mix(in srgb, var(--c-border) 30%, transparent)">
+				{#if filteredAudit.length === 0}
+					<p class="p-6 text-center text-xs" style="color: var(--c-muted)">No audit entries in this category.</p>
+				{:else}
+					{#each filteredAudit as entry, idx (idx)}
+						<div class="flex flex-wrap items-center justify-between gap-2 px-3.5 py-2.5 font-mono text-xs">
+							<div class="flex flex-wrap items-center gap-2">
+								<span class="tabular text-[11px]" style="color: var(--c-muted)">{fmtTs(entry.at)}</span>
+								{#if entry.category}
+									<span class="cockpit-pill px-2 py-0.5 text-[10px]" style="color: var(--c-cyan)">{entry.category}</span>
+								{/if}
+								<span class="font-semibold" style="color: var(--c-text)">
+									{entry.kind || entry.event || 'action'}
+								</span>
+								{#if entry.group}
+									<span style="color: var(--c-accent)">{entry.group}</span>
+								{/if}
+								{#if entry.state}
+									<span style="color: {entry.state === 'succeeded' ? 'var(--c-ok)' : 'var(--c-amber)'}">
+										({entry.state})
+									</span>
+								{/if}
+							</div>
+							{#if entry.key}
+								<span class="text-[11px]" style="color: var(--c-muted)">by {entry.key}</span>
+							{/if}
+						</div>
+					{/each}
+				{/if}
+			</div>
+		</section>
+
+		<!-- Redacted Uplink Config -->
+		<section class="cockpit-card overflow-hidden">
+			<button
+				type="button"
+				class="flex w-full items-center justify-between px-4 py-3 text-xs font-bold uppercase"
+				style="color: var(--c-subtext)"
+				onclick={() => (showConfig = !showConfig)}
+			>
+				<span class="inline-flex items-center gap-2">
+					<FileCode2 class="h-4 w-4" style="color: var(--c-cyan)" />
+					Active Uplink Config (Secrets Redacted)
+				</span>
+				<span style="color: var(--c-muted)">{showConfig ? 'Hide' : 'Show'}</span>
+			</button>
+			{#if showConfig && redactedConfig}
+				<pre
+					class="max-h-80 overflow-auto border-t p-4 font-mono text-xs"
+					style="background: var(--c-bg); border-color: color-mix(in srgb, var(--c-border) 35%, transparent); color: var(--c-subtext)"
+				>{JSON.stringify(redactedConfig, null, 2)}</pre>
+			{/if}
+		</section>
