@@ -1,0 +1,1065 @@
+use super::*;
+
+#[derive(Clone, Debug, Serialize)]
+pub struct DoctorCheck {
+    pub name: String,
+    /// `"pass"`, `"warn"`, `"fail"`, or `"info"`.
+    pub status: &'static str,
+    pub detail: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hint: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct DoctorReport {
+    pub ok: bool,
+    pub host: String,
+    pub config_dir: PathBuf,
+    pub state_dir: PathBuf,
+    pub checks: Vec<DoctorCheck>,
+}
+
+pub(super) fn check_mode_0600(path: &Path) -> Option<u32> {
+    let meta = fs::metadata(path).ok()?;
+    Some(meta.permissions().mode() & 0o777)
+}
+
+pub(super) fn test_ssh_target(target: &str) -> bool {
+    if target.is_empty() || target.starts_with('-') {
+        return false;
+    }
+    Command::new("ssh")
+        .args([
+            "-o",
+            "BatchMode=yes",
+            "-o",
+            "ConnectTimeout=3",
+            "-o",
+            "StrictHostKeyChecking=accept-new",
+            "--",
+            target,
+            "true",
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
+/// Evaluate all Chaldea Uplink & cluster preflight checks.
+pub fn collect_doctor_report(config_dir: &Path, state_dir: &Path, check_ssh: bool) -> DoctorReport {
+    let mut checks = Vec::new();
+    let host = sys::hostname_short();
+
+    // 1. uplink.toml
+    let config_path = config_dir.join("uplink.toml");
+    let config = match Config::load_with_report(config_dir) {
+        Ok(report) => {
+            let cfg = report.config;
+            if config_path.exists() {
+                if report.warnings.is_empty() {
+                    checks.push(DoctorCheck {
+                        name: "config".into(),
+                        status: "pass",
+                        detail: format!(
+                            "{} loaded (schema=v{}, listen={}, backend={}, topology={})",
+                            config_path.display(),
+                            cfg.effective_schema_version(),
+                            cfg.listen,
+                            cfg.orbit_backend.as_str(),
+                            cfg.topology.kind.as_str()
+                        ),
+                        hint: None,
+                    });
+                } else {
+                    checks.push(DoctorCheck {
+                        name: "config".into(),
+                        status: "warn",
+                        detail: format!(
+                            "{} loaded with warnings: {}",
+                            config_path.display(),
+                            report.warnings.join("; ")
+                        ),
+                        hint: Some(
+                            "Check uplink.toml for typos, or upgrade Uplink if this config was written for a newer schema version."
+                                .into(),
+                        ),
+                    });
+                }
+                if let Ok(raw_text) = fs::read_to_string(&config_path)
+                    && let Ok(table) = toml::from_str::<toml::Table>(&raw_text)
+                {
+                    let up = inspect_config_upgrade(&table);
+                    if up.needs_upgrade() {
+                        let mut parts = Vec::new();
+                        if up.needs_schema_bump {
+                            parts.push(format!(
+                                "schema_version missing/older (current is v{})",
+                                crate::config::CURRENT_SCHEMA_VERSION
+                            ));
+                        }
+                        if !up.unset_features.is_empty() {
+                            let names: Vec<&str> =
+                                up.unset_features.iter().map(|f| f.section_name()).collect();
+                            parts.push(format!(
+                                "optional features using built-in defaults: {}",
+                                names.join(", ")
+                            ));
+                        }
+                        checks.push(DoctorCheck {
+                            name: "config_features".into(),
+                            status: "info",
+                            detail: parts.join("; "),
+                            hint: Some(
+                                "Run `chaldea init` to upgrade uplink.toml without overwriting existing settings, or edit via `chaldea config`."
+                                    .into(),
+                            ),
+                        });
+                    } else {
+                        let ver = up
+                            .existing_schema_version
+                            .unwrap_or(crate::config::CURRENT_SCHEMA_VERSION);
+                        let detail = if ver > crate::config::CURRENT_SCHEMA_VERSION {
+                            format!(
+                                "schema v{ver} (newer than supported v{}); all known optional feature blocks configured",
+                                crate::config::CURRENT_SCHEMA_VERSION
+                            )
+                        } else {
+                            format!("schema v{ver} current; all optional feature blocks configured")
+                        };
+                        checks.push(DoctorCheck {
+                            name: "config_features".into(),
+                            status: "pass",
+                            detail,
+                            hint: None,
+                        });
+                    }
+                }
+            } else {
+                checks.push(DoctorCheck {
+                    name: "config".into(),
+                    status: "warn",
+                    detail: format!(
+                        "{} not found (using built-in defaults)",
+                        config_path.display()
+                    ),
+                    hint: Some("Run `chaldea init` to generate uplink.toml.".into()),
+                });
+            }
+            cfg
+        }
+        Err(err) => {
+            checks.push(DoctorCheck {
+                name: "config".into(),
+                status: "fail",
+                detail: format!("cannot load {}: {err}", config_path.display()),
+                hint: Some(
+                    "Fix syntax or value errors in uplink.toml or re-run `chaldea init --force`."
+                        .into(),
+                ),
+            });
+            Config::default()
+        }
+    };
+
+    // 2. API keys
+    match Keys::open(config_dir) {
+        Ok(keys) => {
+            let count = keys.entries().len();
+            if count == 0 {
+                checks.push(DoctorCheck {
+                    name: "api_keys".into(),
+                    status: "warn",
+                    detail: "no API keys exist yet".into(),
+                    hint: Some("Create one with `chaldea key new aurora`.".into()),
+                });
+            } else {
+                match check_mode_0600(keys.path()) {
+                    Some(mode) => {
+                        let bad_perm = (mode & 0o077) != 0;
+                        checks.push(DoctorCheck {
+                            name: "api_keys".into(),
+                            status: if bad_perm { "warn" } else { "pass" },
+                            detail: format!(
+                                "{count} key(s) in {} (mode {:04o})",
+                                keys.path().display(),
+                                mode
+                            ),
+                            hint: bad_perm
+                                .then(|| format!("Run `chmod 600 {}`.", keys.path().display())),
+                        });
+                    }
+                    None => checks.push(DoctorCheck {
+                        name: "api_keys".into(),
+                        status: "warn",
+                        detail: format!(
+                            "{count} key(s) in {} (could not stat permissions)",
+                            keys.path().display()
+                        ),
+                        hint: Some(format!("Run `chmod 600 {}`.", keys.path().display())),
+                    }),
+                }
+            }
+        }
+        Err(err) => checks.push(DoctorCheck {
+            name: "api_keys".into(),
+            status: "fail",
+            detail: format!("cannot open keys.toml: {err}"),
+            hint: None,
+        }),
+    }
+
+    // 3. TLS cert & key permissions
+    if let Some(tls_cfg) = &config.tls {
+        let cert_ok = tls_cfg.cert.is_file();
+        let key_ok = tls_cfg.key.is_file();
+        let key_mode = check_mode_0600(&tls_cfg.key);
+        if !cert_ok || !key_ok {
+            checks.push(DoctorCheck {
+                name: "tls".into(),
+                status: "fail",
+                detail: format!(
+                    "TLS configured but missing file(s): cert={} key={}",
+                    cert_ok, key_ok
+                ),
+                hint: Some("Run `chaldea tls init --san <LAN_IP>`.".into()),
+            });
+        } else if key_mode.is_none_or(|m| (m & 0o077) != 0) {
+            checks.push(DoctorCheck {
+                name: "tls".into(),
+                status: "warn",
+                detail: match key_mode {
+                    Some(m) => format!(
+                        "TLS key {} has permissive mode {:04o}",
+                        tls_cfg.key.display(),
+                        m
+                    ),
+                    None => format!(
+                        "TLS key {} permissions could not be verified",
+                        tls_cfg.key.display()
+                    ),
+                },
+                hint: Some(format!("Run `chmod 600 {}`.", tls_cfg.key.display())),
+            });
+        } else {
+            checks.push(DoctorCheck {
+                name: "tls".into(),
+                status: "pass",
+                detail: format!(
+                    "TLS enabled ({}, key mode {:04o})",
+                    tls_cfg.cert.display(),
+                    key_mode.unwrap()
+                ),
+                hint: None,
+            });
+        }
+    } else if !config.listen.starts_with("127.0.0.1:") && !config.listen.starts_with("[::1]:") {
+        checks.push(DoctorCheck {
+            name: "tls".into(),
+            status: "warn",
+            detail: format!("listening on {} without native [tls]", config.listen),
+            hint: Some(
+                "Run `chaldea tls init --san <LAN_IP>` or front with a TLS reverse proxy.".into(),
+            ),
+        });
+    } else {
+        checks.push(DoctorCheck {
+            name: "tls".into(),
+            status: "info",
+            detail: "TLS disabled (loopback-only listen)".into(),
+            hint: None,
+        });
+    }
+
+    let disc = discover_environment(config.effective_orbit_config(), config.orbit_key.as_deref());
+
+    // 4. Flare binary
+    let flare_ver =
+        probe_version(&config.flare, "--version").or_else(|| disc.flare_version.clone());
+    if let Some(ver) = flare_ver {
+        checks.push(DoctorCheck {
+            name: "flare".into(),
+            status: "pass",
+            detail: format!("{} ({ver})", config.flare.display()),
+            hint: None,
+        });
+    } else {
+        checks.push(DoctorCheck {
+            name: "flare".into(),
+            status: "fail",
+            detail: format!("cannot execute `{}`", config.flare.display()),
+            hint: Some(
+                "Install HyperFlare or set `flare = \"/path/to/flare\"` in uplink.toml.".into(),
+            ),
+        });
+    }
+
+    // 5. Orbit config & controller key
+    if disc.orbit_config_exists && disc.orbit_key_exists {
+        let key_mode = check_mode_0600(&disc.orbit_key).unwrap_or(0);
+        let warn_perm = (key_mode & 0o077) != 0;
+        checks.push(DoctorCheck {
+            name: "orbit".into(),
+            status: if warn_perm { "warn" } else { "pass" },
+            detail: format!(
+                "{} ({} cluster(s), {} paired node(s)); controller.key mode {:04o}",
+                disc.orbit_config.display(),
+                disc.clusters.len(),
+                disc.nodes.len(),
+                key_mode
+            ),
+            hint: warn_perm.then(|| format!("Run `chmod 600 {}`.", disc.orbit_key.display())),
+        });
+    } else {
+        checks.push(DoctorCheck {
+            name: "orbit".into(),
+            status: "warn",
+            detail: format!(
+                "orbit.toml={} controller.key={}",
+                disc.orbit_config_exists, disc.orbit_key_exists
+            ),
+            hint: Some("Pair Spark nodes with `flare orbit pair <HOST>...`.".into()),
+        });
+    }
+
+    // 6. ConnectX-7 RDMA links
+    if disc.rdma_links.is_empty() {
+        checks.push(DoctorCheck {
+            name: "rdma".into(),
+            status: "info",
+            detail: "no /sys/class/infiniband ports detected on this host".into(),
+            hint: None,
+        });
+    } else {
+        let down: Vec<String> = disc
+            .rdma_links
+            .iter()
+            .filter(|l| !l.active)
+            .map(|l| format!("{} ({})", l.port, l.state))
+            .collect();
+        let active: Vec<String> = disc
+            .rdma_links
+            .iter()
+            .filter(|l| l.active)
+            .map(|l| format!("{} ({})", l.port, l.rate))
+            .collect();
+        if down.is_empty() {
+            checks.push(DoctorCheck {
+                name: "rdma".into(),
+                status: "pass",
+                detail: format!("all {} port(s) ACTIVE: {}", active.len(), active.join(", ")),
+                hint: None,
+            });
+        } else {
+            checks.push(DoctorCheck {
+                name: "rdma".into(),
+                status: "warn",
+                detail: format!(
+                    "{} active, {} non-active: {}",
+                    active.len(),
+                    down.len(),
+                    down.join(", ")
+                ),
+                hint: Some(
+                    "Inspect cables and `ethtool`/`ibdev2netdev` before multi-node TP runs.".into(),
+                ),
+            });
+        }
+    }
+
+    // 7. Peer SSH reachability
+    let orbit_addrs = crate::ssh::load_orbit_addresses(config.effective_orbit_config());
+    let peer_nodes: Vec<String> = disc
+        .nodes
+        .iter()
+        .map(|(n, _)| n.clone())
+        .filter(|n| !services::is_local_node(n))
+        .collect();
+    if check_ssh && !peer_nodes.is_empty() {
+        let mut reachable = Vec::new();
+        let mut unreachable = Vec::new();
+        for node in &peer_nodes {
+            let candidates = crate::ssh::candidate_targets(node, &config.ssh, &orbit_addrs);
+            if candidates.iter().any(|t| test_ssh_target(t)) {
+                reachable.push(node.clone());
+            } else {
+                unreachable.push(node.clone());
+            }
+        }
+        if unreachable.is_empty() {
+            checks.push(DoctorCheck {
+                name: "ssh_peers".into(),
+                status: "pass",
+                detail: format!("passwordless SSH OK to {}", reachable.join(", ")),
+                hint: None,
+            });
+        } else {
+            checks.push(DoctorCheck {
+                name: "ssh_peers".into(),
+                status: "warn",
+                detail: format!(
+                    "{} reachable, {} failed: {}",
+                    reachable.len(),
+                    unreachable.len(),
+                    unreachable.join(", ")
+                ),
+                hint: Some("Verify `~/.ssh/config` and passwordless keys on peer nodes.".into()),
+            });
+        }
+    }
+
+    // 8. Storage directories (Ignition source models_dir + local NVMe cores_dir)
+    let fmt_gib = |bytes: u64| format!("{:.1} GiB", bytes as f64 / (1024.0 * 1024.0 * 1024.0));
+    let models_net = crate::catalog::is_network_fs(&config.catalog.models_dir);
+    let (_, models_free) = crate::catalog::statvfs_bytes(&config.catalog.models_dir);
+    if config.catalog.models_dir.is_dir() {
+        let fs_kind = match models_net {
+            Some(true) => "network/NFS",
+            Some(false) => "local",
+            None => "unknown fs",
+        };
+        let free_str = models_free
+            .map(|b| format!(", {} free", fmt_gib(b)))
+            .unwrap_or_default();
+        checks.push(DoctorCheck {
+            name: "models_dir".into(),
+            status: "pass",
+            detail: format!(
+                "{} ({fs_kind}{free_str})",
+                config.catalog.models_dir.display()
+            ),
+            hint: None,
+        });
+    } else {
+        checks.push(DoctorCheck {
+            name: "models_dir".into(),
+            status: "warn",
+            detail: format!("{} does not exist", config.catalog.models_dir.display()),
+            hint: Some("Mount your Ignition models directory or set `[catalog].models_dir` in uplink.toml.".into()),
+        });
+    }
+
+    let cores_dir = config.catalog.effective_cores_dir();
+    let cores_net = crate::catalog::is_network_fs(&cores_dir);
+    let (_, cores_free) = crate::catalog::statvfs_bytes(&cores_dir);
+    let same_as_models = cores_dir == config.catalog.models_dir;
+    if cores_net == Some(true) {
+        let free_str = cores_free
+            .map(|b| format!(", {} free", fmt_gib(b)))
+            .unwrap_or_default();
+        checks.push(DoctorCheck {
+            name: "cores_dir".into(),
+            status: "warn",
+            detail: format!("{} is on a network filesystem (NFS/SMB{free_str})", cores_dir.display()),
+            hint: Some("Set `[catalog].cores_dir` to fast local NVMe so Flare does not stream prepared cores over NFS.".into()),
+        });
+    } else if same_as_models {
+        checks.push(DoctorCheck {
+            name: "cores_dir".into(),
+            status: "warn",
+            detail: format!("{} is the same path as models_dir", cores_dir.display()),
+            hint: Some("Point `[catalog].cores_dir` at a dedicated local folder to separate FLARE cores from Ignition checkpoints.".into()),
+        });
+    } else if cores_dir.is_dir() {
+        let free_str = cores_free
+            .map(|b| format!(", {} free", fmt_gib(b)))
+            .unwrap_or_default();
+        checks.push(DoctorCheck {
+            name: "cores_dir".into(),
+            status: "pass",
+            detail: format!("{} (local{free_str})", cores_dir.display()),
+            hint: None,
+        });
+    } else {
+        let free_str = cores_free
+            .map(|b| format!(" ({} free on parent)", fmt_gib(b)))
+            .unwrap_or_default();
+        checks.push(DoctorCheck {
+            name: "cores_dir".into(),
+            status: "info",
+            detail: format!(
+                "{} will be created on first core download{free_str}",
+                cores_dir.display()
+            ),
+            hint: None,
+        });
+    }
+
+    // 9. Companion tools & maintenance helpers
+    let present: Vec<&str> = [
+        disc.astrolabe_path.as_ref().map(|_| "astrolabe"),
+        disc.hf_path.as_ref().map(|_| "hf"),
+        disc.corona_path.as_ref().map(|_| "corona"),
+        disc.docker_path.as_ref().map(|_| "docker"),
+        disc.comfy_script.as_ref().map(|_| "comfy"),
+        disc.purge_script.as_ref().map(|_| "chaldea-purge-all"),
+        disc.spark_update_helper.then_some("chaldea-spark-update"),
+        disc.flare_update_helper.then_some("chaldea-flare-update"),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    checks.push(DoctorCheck {
+        name: "tools".into(),
+        status: "info",
+        detail: if present.is_empty() {
+            "no optional companion tools found".into()
+        } else {
+            format!("detected: {}", present.join(", "))
+        },
+        hint: None,
+    });
+
+    // 10. Registered auxiliary services
+    let reg = ServiceRegistry::open(
+        config.comfy.as_ref(),
+        &config.services,
+        state_dir.to_path_buf(),
+    );
+    let svcs = reg.list_configs();
+    checks.push(DoctorCheck {
+        name: "services".into(),
+        status: "info",
+        detail: if svcs.is_empty() {
+            "0 auxiliary GPU services registered".into()
+        } else {
+            let names: Vec<String> = svcs
+                .iter()
+                .map(|s| {
+                    format!(
+                        "{} ({}/{})",
+                        s.config.id,
+                        s.config.driver.as_str(),
+                        services::effective_node(&s.config)
+                    )
+                })
+                .collect();
+            format!("{} registered: {}", svcs.len(), names.join(", "))
+        },
+        hint: None,
+    });
+
+    // 11. Installed helper script parity against this `chaldea` binary
+    let drift = detect_helper_drift();
+    if drift.installed_count > 0 {
+        if drift.outdated.is_empty() {
+            checks.push(DoctorCheck {
+                name: "helpers".into(),
+                status: "pass",
+                detail: format!(
+                    "all {} installed helper script(s) match this chaldea binary",
+                    drift.installed_count
+                ),
+                hint: None,
+            });
+        } else {
+            checks.push(DoctorCheck {
+                name: "helpers".into(),
+                status: "warn",
+                detail: format!("outdated helper(s): {}", drift.outdated.join(", ")),
+                hint: Some(
+                    "Run `chaldea doctor --fix` to sync updated scripts & sudoers across local and peer Sparks."
+                        .into(),
+                ),
+            });
+        }
+    }
+
+    let ok = !checks.iter().any(|c| c.status == "fail");
+    DoctorReport {
+        ok,
+        host,
+        config_dir: config_dir.to_path_buf(),
+        state_dir: state_dir.to_path_buf(),
+        checks,
+    }
+}
+
+pub(super) struct HelperDrift {
+    installed_count: usize,
+    outdated: Vec<String>,
+    purge_installed: bool,
+    purge_outdated: bool,
+    spark_update_installed: bool,
+    spark_update_outdated: bool,
+    comfy_installed: bool,
+    comfy_outdated: bool,
+    flare_update_installed: bool,
+    flare_update_outdated: bool,
+}
+
+pub(super) fn file_matches_embedded(path: &Path, expected: &str) -> Option<bool> {
+    if !path.is_file() {
+        return None;
+    }
+    let current = fs::read_to_string(path).ok()?;
+    Some(current == expected)
+}
+
+pub(super) fn detect_helper_drift() -> HelperDrift {
+    let home = home_dir();
+    let local_bin = home.join(".local/bin");
+    let mut d = HelperDrift {
+        installed_count: 0,
+        outdated: Vec::new(),
+        purge_installed: false,
+        purge_outdated: false,
+        spark_update_installed: false,
+        spark_update_outdated: false,
+        comfy_installed: false,
+        comfy_outdated: false,
+        flare_update_installed: false,
+        flare_update_outdated: false,
+    };
+
+    // Cache-purge helpers
+    let drop_caches = file_matches_embedded(
+        Path::new("/usr/local/sbin/chaldea-drop-caches"),
+        DROP_CACHES_SCRIPT,
+    );
+    let purge_all = file_matches_embedded(&local_bin.join("chaldea-purge-all"), PURGE_ALL_SCRIPT);
+    let purge_cli = file_matches_embedded(&local_bin.join("purge"), PURGE_CLI_SCRIPT);
+    if drop_caches.is_some() || purge_all.is_some() {
+        d.purge_installed = true;
+        d.installed_count += 1;
+        let drop_ok = drop_caches.unwrap_or(false);
+        let all_ok = purge_all.unwrap_or(false);
+        let cli_ok = purge_cli.unwrap_or(true);
+        if !(drop_ok && all_ok && cli_ok) {
+            d.purge_outdated = true;
+            d.outdated
+                .push("chaldea-drop-caches / chaldea-purge-all".into());
+        }
+    }
+
+    // Spark OS/firmware update helper + sudoers `check` capability
+    let spark_upd = file_matches_embedded(
+        Path::new("/usr/local/bin/chaldea-spark-update"),
+        SPARK_UPDATE_SCRIPT,
+    );
+    if let Some(script_ok) = spark_upd {
+        d.spark_update_installed = true;
+        d.installed_count += 1;
+        let check_sudo_ok = Command::new("sudo")
+            .args(["-n", "/usr/local/bin/chaldea-spark-update", "check"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success());
+        if !script_ok || !check_sudo_ok {
+            d.spark_update_outdated = true;
+            if !script_ok {
+                d.outdated.push("chaldea-spark-update".into());
+            } else {
+                d.outdated
+                    .push("chaldea-spark-update (sudoers missing `check`)".into());
+            }
+        }
+    }
+
+    // ComfyUI manager CLI
+    if let Some(comfy_ok) = file_matches_embedded(&local_bin.join("comfy"), COMFY_CLI_SCRIPT) {
+        d.comfy_installed = true;
+        d.installed_count += 1;
+        if !comfy_ok {
+            d.comfy_outdated = true;
+            d.outdated.push("comfy".into());
+        }
+    }
+
+    // Fleet HyperFlare update helper (no sudo required)
+    if let Some(fu_ok) =
+        file_matches_embedded(&local_bin.join("chaldea-flare-update"), FLARE_UPDATE_SCRIPT)
+    {
+        d.flare_update_installed = true;
+        d.installed_count += 1;
+        if !fu_ok {
+            d.flare_update_outdated = true;
+            d.outdated.push("chaldea-flare-update".into());
+        }
+    }
+
+    d
+}
+
+pub(super) fn sync_flare_update_peers(peers: &[String], orbit_nodes: &[(String, String)]) {
+    let local_helper = home_dir().join(".local/bin/chaldea-flare-update");
+    if let Err(e) = write_executable(&local_helper, FLARE_UPDATE_SCRIPT) {
+        eprintln!(
+            "  Warning: failed to install {}: {e}",
+            local_helper.display()
+        );
+    } else {
+        println!("  Installed {} locally.", local_helper.display());
+    }
+    let b64 = encode_base64(FLARE_UPDATE_SCRIPT.as_bytes());
+    let script = format!(
+        "set -euo pipefail; \
+         mkdir -p \"$HOME/.local/bin\"; \
+         printf '%s' {b64} | base64 -d > \"$HOME/.local/bin/chaldea-flare-update.tmp\" && \
+         chmod 755 \"$HOME/.local/bin/chaldea-flare-update.tmp\" && \
+         mv \"$HOME/.local/bin/chaldea-flare-update.tmp\" \"$HOME/.local/bin/chaldea-flare-update\"",
+        b64 = shell_single_quote(&b64)
+    );
+    for peer in peers {
+        let mut ok = false;
+        for target in peer_ssh_candidates(peer, orbit_nodes) {
+            let out = Command::new("ssh")
+                .args([
+                    "-o",
+                    "BatchMode=yes",
+                    "-o",
+                    "ConnectTimeout=5",
+                    "--",
+                    &target,
+                    "bash",
+                    "-c",
+                    &script,
+                ])
+                .stdin(Stdio::null())
+                .output();
+            if let Ok(o) = out
+                && o.status.success()
+            {
+                println!("  Installed ~/.local/bin/chaldea-flare-update on peer '{peer}'.");
+                ok = true;
+                break;
+            }
+        }
+        if !ok {
+            eprintln!("  Warning: could not install chaldea-flare-update on peer '{peer}'.");
+        }
+    }
+}
+
+pub(super) fn sync_comfy_cli_peers(peers: &[String], orbit_nodes: &[(String, String)]) {
+    let local_comfy = home_dir().join(".local/bin/comfy");
+    if let Err(e) = write_executable(&local_comfy, COMFY_CLI_SCRIPT) {
+        eprintln!("  Warning: failed to update {}: {e}", local_comfy.display());
+    } else {
+        println!("  Updated {} locally.", local_comfy.display());
+    }
+    let b64 = encode_base64(COMFY_CLI_SCRIPT.as_bytes());
+    let script = format!(
+        "set -euo pipefail; \
+         if [ -f \"$HOME/.local/bin/comfy\" ]; then \
+           printf '%s' {b64} | base64 -d > \"$HOME/.local/bin/comfy.tmp\" && \
+           chmod 755 \"$HOME/.local/bin/comfy.tmp\" && \
+           mv \"$HOME/.local/bin/comfy.tmp\" \"$HOME/.local/bin/comfy\" && \
+           echo updated; \
+         else \
+           echo skipped; \
+         fi",
+        b64 = shell_single_quote(&b64)
+    );
+    for peer in peers {
+        let mut ok = false;
+        for target in peer_ssh_candidates(peer, orbit_nodes) {
+            let out = Command::new("ssh")
+                .args([
+                    "-o",
+                    "BatchMode=yes",
+                    "-o",
+                    "ConnectTimeout=5",
+                    "--",
+                    &target,
+                    "bash",
+                    "-c",
+                    &script,
+                ])
+                .stdin(Stdio::null())
+                .output();
+            if let Ok(o) = out
+                && o.status.success()
+            {
+                let msg = String::from_utf8_lossy(&o.stdout).trim().to_owned();
+                if msg == "updated" {
+                    println!("  Updated ~/.local/bin/comfy on peer '{peer}'.");
+                }
+                ok = true;
+                break;
+            }
+        }
+        if !ok {
+            eprintln!("  Warning: could not check/update comfy CLI on peer '{peer}'.");
+        }
+    }
+}
+
+pub(super) fn run_doctor_fix(config_dir: &Path) -> Result<(), Failure> {
+    let cfg = Config::load(config_dir).unwrap_or_default();
+    let disc = discover_environment(cfg.effective_orbit_config(), cfg.orbit_key.as_deref());
+    let drift = detect_helper_drift();
+    let peers: Vec<String> = disc
+        .nodes
+        .iter()
+        .map(|(n, _)| n.clone())
+        .filter(|n| !services::is_local_node(n))
+        .collect();
+    let interactive = io::stdin().is_terminal() && io::stdout().is_terminal();
+
+    let mut choices: Vec<(&str, String, String, bool)> = Vec::new();
+    choices.push((
+        "purge",
+        "Cache-purge helpers".into(),
+        if drift.purge_outdated {
+            "chaldea-drop-caches + chaldea-purge-all + sudoers (OUTDATED)".into()
+        } else if drift.purge_installed {
+            "chaldea-drop-caches + chaldea-purge-all + sudoers (installed)".into()
+        } else {
+            "chaldea-drop-caches + chaldea-purge-all + sudoers (not installed)".into()
+        },
+        drift.purge_outdated || (drift.purge_installed && drift.outdated.is_empty()),
+    ));
+    choices.push((
+        "spark-update",
+        "Spark update helper".into(),
+        if drift.spark_update_outdated {
+            "chaldea-spark-update (with `check`) + sudoers (OUTDATED)".into()
+        } else if drift.spark_update_installed {
+            "chaldea-spark-update (with `check`) + sudoers (installed)".into()
+        } else {
+            "chaldea-spark-update (with `check`) + sudoers (not installed)".into()
+        },
+        drift.spark_update_outdated || (drift.spark_update_installed && drift.outdated.is_empty()),
+    ));
+    choices.push((
+        "flare-update",
+        "Fleet HyperFlare update helper".into(),
+        if drift.flare_update_outdated {
+            "~/.local/bin/chaldea-flare-update on local + peers (OUTDATED)".into()
+        } else if drift.flare_update_installed {
+            "~/.local/bin/chaldea-flare-update on local + peers (installed)".into()
+        } else {
+            "~/.local/bin/chaldea-flare-update on local + peers (not installed, no sudo)".into()
+        },
+        drift.flare_update_outdated || (drift.flare_update_installed && drift.outdated.is_empty()),
+    ));
+    if drift.comfy_installed {
+        choices.push((
+            "comfy",
+            "ComfyUI CLI (`comfy`)".into(),
+            if drift.comfy_outdated {
+                "~/.local/bin/comfy on local + peers (OUTDATED)".into()
+            } else {
+                "~/.local/bin/comfy on local + peers (installed)".into()
+            },
+            drift.comfy_outdated,
+        ));
+    }
+
+    let selected_ids: Vec<&str> = if interactive {
+        let items: Vec<(String, String, bool)> = choices
+            .iter()
+            .map(|(_, label, desc, checked)| (label.clone(), desc.clone(), *checked))
+            .collect();
+        let picked = crate::prompt::prompt_checkboxes(
+            "Select helper scripts to sync across local and peer Sparks:",
+            &items,
+        )?;
+        picked.into_iter().map(|i| choices[i].0).collect()
+    } else {
+        choices
+            .iter()
+            .filter(|(_, _, _, checked)| *checked)
+            .map(|(id, _, _, _)| *id)
+            .collect()
+    };
+
+    if selected_ids.is_empty() {
+        println!("No helpers selected.");
+        return Ok(());
+    }
+
+    let want_purge = selected_ids.contains(&"purge");
+    let want_spark_update = selected_ids.contains(&"spark-update");
+    let want_flare_update = selected_ids.contains(&"flare-update");
+    let want_comfy = selected_ids.contains(&"comfy");
+
+    if want_purge || want_spark_update {
+        let _ = install_root_helpers_batch(
+            want_purge,
+            want_spark_update,
+            &peers,
+            &disc.nodes,
+            interactive,
+        )?;
+    }
+    if want_flare_update {
+        sync_flare_update_peers(&peers, &disc.nodes);
+    }
+    if want_comfy {
+        sync_comfy_cli_peers(&peers, &disc.nodes);
+    }
+    if want_spark_update {
+        let out = Command::new("sudo")
+            .args(["-n", "/usr/local/bin/chaldea-spark-update", "check"])
+            .output();
+        if let Ok(o) = out
+            && o.status.success()
+        {
+            println!(
+                "  Verified local check: {}",
+                String::from_utf8_lossy(&o.stdout).trim()
+            );
+        }
+    }
+    println!();
+    Ok(())
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct UninstallOptions {
+    pub purge_config: bool,
+    pub yes: bool,
+}
+
+pub(super) fn stop_running_uplink(state_dir: &Path) -> bool {
+    crate::daemon::stop_running_daemon(state_dir, std::time::Duration::from_secs(5))
+}
+
+/// Stop Uplink, disable/remove the user systemd unit (if installed), remove runtime state,
+/// and optionally purge `<config_dir>` when `purge_config` is set. Never touches Orbit config,
+/// `/mnt/models`, or Docker containers.
+pub fn run_uninstall(
+    config_dir: &Path,
+    state_dir: &Path,
+    opts: UninstallOptions,
+) -> Result<(), Failure> {
+    if !opts.yes && !io::stdin().is_terminal() {
+        return Err("non-interactive uninstall requires --yes".into());
+    }
+    let interactive = !opts.yes && io::stdin().is_terminal();
+    let unit_path = home_dir().join(".config/systemd/user/chaldea-uplink.service");
+
+    println!("Chaldea Uplink Uninstall");
+    println!("------------------------");
+    println!("  Will stop any running Uplink process");
+    if unit_path.is_file() {
+        println!("  Will disable & remove {}", unit_path.display());
+    }
+    if state_dir.exists() {
+        println!("  Will remove state directory: {}", state_dir.display());
+    }
+    println!("  Will NOT touch ~/.config/flare/orbit.toml, models directories, or containers.");
+
+    let mut purge_config = opts.purge_config;
+    if config_dir.exists() {
+        if interactive && !purge_config {
+            println!();
+            purge_config = prompt_yes_no(
+                &format!(
+                    "Also purge config directory {} (uplink.toml, keys.toml, tls/)?",
+                    config_dir.display()
+                ),
+                false,
+            )?;
+        }
+        if purge_config {
+            println!(
+                "  Will PURGE config directory: {} (uplink.toml, keys.toml, tls/)",
+                config_dir.display()
+            );
+        } else {
+            println!("  Will KEEP config directory:  {}", config_dir.display());
+        }
+    }
+
+    if interactive && !prompt_yes_no("Proceed with uninstall?", false)? {
+        println!("Aborted.");
+        return Ok(());
+    }
+
+    if unit_path.is_file() {
+        let _ = Command::new("systemctl")
+            .args(["--user", "disable", "--now", "chaldea-uplink.service"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+        let _ = fs::remove_file(&unit_path);
+        let _ = Command::new("systemctl")
+            .args(["--user", "daemon-reload"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+        println!("Removed systemd unit {}", unit_path.display());
+    }
+
+    if stop_running_uplink(state_dir) {
+        println!("Stopped running Uplink daemon.");
+    }
+
+    if state_dir.exists() {
+        fs::remove_dir_all(state_dir)?;
+        println!("Removed state directory {}", state_dir.display());
+    }
+
+    if purge_config && config_dir.exists() {
+        fs::remove_dir_all(config_dir)?;
+        println!("Purged config directory {}", config_dir.display());
+    }
+
+    println!("\nOptional manual cleanup (if you installed them):");
+    if let Ok(exe) = std::env::current_exe() {
+        println!("  Remove binary:       rm -f {}", exe.display());
+    }
+    if Path::new("/usr/local/sbin/chaldea-drop-caches").exists()
+        || Path::new("/etc/sudoers.d/chaldea-drop-caches").exists()
+    {
+        println!(
+            "  Remove purge helper: sudo rm -f /usr/local/sbin/chaldea-drop-caches /etc/sudoers.d/chaldea-drop-caches"
+        );
+    }
+    if Path::new("/usr/local/bin/chaldea-spark-update").exists()
+        || Path::new("/etc/sudoers.d/chaldea-spark-update").exists()
+    {
+        println!(
+            "  Remove update tool:  sudo rm -f /usr/local/bin/chaldea-spark-update /etc/sudoers.d/chaldea-spark-update"
+        );
+    }
+    Ok(())
+}
+
+pub fn run_doctor(
+    config_dir: &Path,
+    state_dir: &Path,
+    as_json: bool,
+    fix: bool,
+) -> Result<bool, Failure> {
+    if fix {
+        run_doctor_fix(config_dir)?;
+    }
+    let report = collect_doctor_report(config_dir, state_dir, true);
+    if as_json {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+        return Ok(report.ok);
+    }
+    println!("Chaldea Doctor ({})", report.host);
+    println!("Config: {}", report.config_dir.display());
+    println!("State:  {}\n", report.state_dir.display());
+    for check in &report.checks {
+        let tag = match check.status {
+            "pass" => "[PASS]",
+            "warn" => "[WARN]",
+            "fail" => "[FAIL]",
+            _ => "[INFO]",
+        };
+        println!("  {tag} {:<12} {}", check.name, check.detail);
+        if let Some(hint) = &check.hint {
+            println!("                   -> {hint}");
+        }
+    }
+    println!(
+        "\nResult: {}",
+        if report.ok {
+            "OK (no failing checks)"
+        } else {
+            "FAILED (fix [FAIL] items above)"
+        }
+    );
+    Ok(report.ok)
+}
