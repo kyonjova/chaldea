@@ -1,5 +1,5 @@
 <script lang="ts">
-	import { onDestroy, onMount } from 'svelte';
+	import { onMount, untrack } from 'svelte';
 	import type uPlot from 'uplot';
 	import { cluster } from '$lib/stores/cluster.svelte';
 
@@ -33,8 +33,16 @@
 
 	let container = $state<HTMLDivElement | null>(null);
 	let plot: uPlot | null = null;
-	let uPlotCtor: typeof uPlot | null = null;
-	let width = $state(480);
+	let uPlotCtor = $state<typeof uPlot | null>(null);
+	let width = 480;
+
+	function toAlignedData(): uPlot.AlignedData {
+		const xs = timestamps.map((t) => Math.floor(t / 1000));
+		return [
+			xs,
+			...seriesData.map((col) => (col.length === xs.length ? col : xs.map(() => null)))
+		];
+	}
 
 	function buildPlot() {
 		if (!container || !uPlotCtor) return;
@@ -42,11 +50,7 @@
 		plot = null;
 
 		const theme = cluster.activeTheme;
-		const xs = timestamps.map((t) => Math.floor(t / 1000));
-		const data: uPlot.AlignedData = [
-			xs,
-			...seriesData.map((col) => (col.length === xs.length ? col : xs.map(() => null)))
-		];
+		const data = toAlignedData();
 
 		const opts: uPlot.Options = {
 			width: Math.max(240, width),
@@ -105,10 +109,8 @@
 
 		void import('uplot').then((mod) => {
 			if (!alive) return;
-			uPlotCtor = mod.default;
 			if (container) {
 				width = Math.max(240, Math.floor(container.clientWidth));
-				buildPlot();
 				ro = new ResizeObserver((entries) => {
 					const w = Math.floor(entries[0]?.contentRect.width ?? 0);
 					if (w > 120 && Math.abs(w - width) > 2) {
@@ -118,6 +120,7 @@
 				});
 				ro.observe(container);
 			}
+			uPlotCtor = mod.default;
 		});
 
 		return () => {
@@ -128,29 +131,31 @@
 		};
 	});
 
-	onDestroy(() => {
-		plot?.destroy();
-		plot = null;
-	});
-
-	// Rebuild on theme or series spec change
+	// Rebuild only when structural options (uPlot load, theme, dimensions, scale bounds, or specs)
+	// change — never on 1 Hz data ticks.
 	$effect(() => {
+		const ctor = uPlotCtor;
+		const el = container;
 		const _themeName = cluster.activeTheme.name;
-		const _specCount = specs.length;
-		const _sig = specs.map((s) => `${s.label}:${s.color}`).join('|');
-		if (uPlotCtor && container && _themeName && _specCount >= 0 && _sig) {
-			buildPlot();
+		const _h = height;
+		const _yMin = yMin;
+		const _yMax = yMax;
+		const _sig = specs
+			.map((s) => `${s.label}:${s.color}:${s.fill ?? ''}:${s.unit ?? ''}:${s.width ?? 2}`)
+			.join('|');
+		void _yMin;
+		void _yMax;
+		void _sig;
+		if (ctor && el && _themeName && _h > 0) {
+			untrack(() => buildPlot());
 		}
 	});
 
-	// Fast Canvas redraw on 1 Hz data updates
+	// Fast Canvas redraw on 1 Hz data updates (including in-place mutated GroupSeries via historyVersion).
 	$effect(() => {
-		const xs = timestamps.map((t) => Math.floor(t / 1000));
-		const data: uPlot.AlignedData = [
-			xs,
-			...seriesData.map((col) => (col.length === xs.length ? col : xs.map(() => null)))
-		];
-		if (plot && xs.length > 0) {
+		const _version = cluster.historyVersion;
+		const data = toAlignedData();
+		if (plot && _version >= 0) {
 			plot.setData(data);
 		}
 	});
