@@ -1,0 +1,1066 @@
+//! CLI argument definitions and local administrative subcommands (`key`, `tls`, `service`,
+//! `uplink stop`, `uplink status`).
+
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+use std::time::Duration;
+
+use clap::{Args, Parser, Subcommand};
+
+use crate::config::{self, Config};
+use crate::daemon::{log_file, running_pid};
+use crate::keys::{self, Keys};
+use crate::{Failure, services, tls, tui};
+
+#[derive(Parser)]
+#[command(
+    name = "chaldea",
+    version = env!("CHALDEA_VERSION"),
+    about = "Operator console backend for a Flare cluster"
+)]
+pub(crate) struct Cli {
+    /// Directory holding uplink.toml and keys.toml [default: ~/.config/chaldea].
+    #[arg(long, value_name = "DIR", global = true)]
+    pub(crate) config_dir: Option<PathBuf>,
+
+    #[command(subcommand)]
+    pub(crate) command: Command,
+}
+
+#[derive(Subcommand)]
+pub(crate) enum Command {
+    /// Serve the HTTP API over `flare orbit`, in the foreground unless --detach is given.
+    Uplink(Uplink),
+    /// Open the interactive terminal cockpit connected to Uplink.
+    Top(Top),
+    /// Manage the API keys clients present.
+    Key {
+        #[command(subcommand)]
+        command: KeyCommand,
+    },
+    /// Generate or manage native TLS certificates for Uplink.
+    Tls {
+        #[command(subcommand)]
+        command: TlsCommand,
+    },
+    /// Register, list, or remove auxiliary GPU services in Chaldea's dynamic registry.
+    Service {
+        #[command(subcommand)]
+        command: ServiceCommand,
+    },
+    /// Interactive setup & upgrade wizard (creates uplink.toml on first run, or upgrades an existing config in place).
+    Init(Box<InitArgs>),
+    /// Interactively view or edit uplink.toml settings (ntfy alerts, storage paths, topology, SSH).
+    Config {
+        #[command(subcommand)]
+        command: Option<ConfigCommand>,
+    },
+    /// Check cluster, Orbit, TLS, SSH, RDMA, storage, helper scripts, and companion tool readiness.
+    Doctor {
+        /// Output machine-readable JSON report.
+        #[arg(long)]
+        json: bool,
+        /// Sync updated helper scripts & sudoers (`chaldea-drop-caches`, `chaldea-spark-update`, `comfy`) locally and across peers.
+        #[arg(long, alias = "sync-helpers")]
+        fix: bool,
+    },
+    /// Stop Uplink, remove its systemd user unit and runtime state (prompts to purge config).
+    Uninstall {
+        /// Also remove `<config-dir>` (`uplink.toml`, `keys.toml`, `tls/`) without prompting (for `--yes` scripts).
+        #[arg(long)]
+        purge_config: bool,
+        /// Skip interactive prompts.
+        #[arg(long, short = 'y')]
+        yes: bool,
+    },
+    /// Pull latest git changes, rebuild release binary, reinstall, restart Uplink service, and print version.
+    Update(UpdateArgs),
+    /// Create a mode-0600 .tar.gz backup of Chaldea config and persisted state.
+    Backup(BackupArgs),
+    /// Validate and restore a Chaldea backup archive (with automatic .bak snapshot on overwrite).
+    Restore(RestoreArgs),
+}
+
+#[derive(Args)]
+pub(crate) struct BackupArgs {
+    /// Output archive path [default: ./chaldea-backup-YYYYMMDD-HHMMSS.tar.gz].
+    #[arg(short = 'o', long, value_name = "PATH")]
+    pub(crate) output: Option<PathBuf>,
+    /// Also include audit.jsonl* logs and saved Astrolabe benchmark reports from state_dir.
+    #[arg(long)]
+    pub(crate) include_history: bool,
+    /// Overwrite the output file if it already exists.
+    #[arg(long)]
+    pub(crate) force: bool,
+}
+
+#[derive(Args)]
+pub(crate) struct RestoreArgs {
+    /// Path to a .tar.gz archive created by `chaldea backup`.
+    #[arg(value_name = "ARCHIVE")]
+    pub(crate) archive: PathBuf,
+    /// Overwrite existing config/state files (creating a .bak snapshot first) and allow restoring while Uplink is running.
+    #[arg(long)]
+    pub(crate) force: bool,
+    /// Verify archive integrity, manifest, and SHA-256 checksums without writing to disk.
+    #[arg(long)]
+    pub(crate) dry_run: bool,
+}
+
+#[derive(Args)]
+pub(crate) struct UpdateArgs {
+    /// Path to the chaldea git checkout (auto-detected from current directory or build path).
+    #[arg(long, value_name = "DIR")]
+    pub(crate) repo: Option<PathBuf>,
+    /// Rebuild and reinstall even if already on the latest commit.
+    #[arg(long)]
+    pub(crate) force: bool,
+    /// Do not restart chaldea-uplink.service after installing.
+    #[arg(long)]
+    pub(crate) no_restart: bool,
+    /// Allow rebuilding when the git working tree has uncommitted changes (skips git pull).
+    #[arg(long)]
+    pub(crate) allow_dirty: bool,
+}
+
+#[derive(Args)]
+pub(crate) struct InitArgs {
+    /// Non-interactive mode: accept defaults on first run, or apply safe additive config upgrade if uplink.toml exists.
+    #[arg(long, short = 'y')]
+    pub(crate) yes: bool,
+    /// Overwrite an existing uplink.toml from scratch instead of upgrading in place (saves a .bak copy first).
+    #[arg(long)]
+    pub(crate) force: bool,
+    /// Generate a native TLS CA + server certificate (`chaldea tls init`).
+    #[arg(long)]
+    pub(crate) tls: bool,
+    /// Install `~/.config/systemd/user/chaldea-uplink.service` and enable user lingering.
+    #[arg(long)]
+    pub(crate) install_systemd: bool,
+    /// Install `chaldea-drop-caches` (with passwordless sudoers) and `chaldea-purge-all`.
+    #[arg(long)]
+    pub(crate) install_purge: bool,
+    /// Install `chaldea-spark-update` (with passwordless sudoers) for Spark OS/firmware updates.
+    #[arg(long)]
+    pub(crate) install_spark_update: bool,
+    /// Install ComfyUI (uv + CUDA PyTorch + SageAttention + custom nodes + `comfy` CLI) and configure `[comfy]` / `[[service]]`.
+    #[arg(long)]
+    pub(crate) install_comfy: bool,
+    /// Target node(s) for `--install-comfy` (`all` or comma-separated Orbit node names; defaults to local controller).
+    #[arg(long, value_name = "NODES")]
+    pub(crate) comfy_nodes: Option<String>,
+    /// Optional ntfy topic URL for `[notify]`.
+    #[arg(long, value_name = "URL")]
+    pub(crate) notify_url: Option<String>,
+    /// Override Uplink listen address (e.g. 0.0.0.0:7575).
+    #[arg(long, value_name = "ADDR")]
+    pub(crate) listen: Option<String>,
+    /// Override Orbit cluster name.
+    #[arg(long, value_name = "NAME")]
+    pub(crate) cluster: Option<String>,
+    /// Fabric topology: ring, chain, or switched.
+    #[arg(long, value_name = "KIND")]
+    pub(crate) topology: Option<String>,
+    /// Source models directory for Ignition (e.g. shared NFS `/mnt/models`).
+    #[arg(long, value_name = "DIR")]
+    pub(crate) models_dir: Option<PathBuf>,
+    /// Local NVMe directory for Hugging Face FLARE core downloads (default: `~/flare-cores`).
+    #[arg(long, value_name = "DIR")]
+    pub(crate) cores_dir: Option<PathBuf>,
+    /// Public host/IP advertised in model URLs.
+    #[arg(long, value_name = "HOST")]
+    pub(crate) public_host: Option<String>,
+}
+
+#[derive(Subcommand)]
+pub(crate) enum ConfigCommand {
+    /// Print active uplink.toml settings (redacting secrets).
+    Show,
+    /// Print the path to uplink.toml.
+    Path,
+    /// Update one setting by dotted key (e.g. `chaldea config set notify.ntfy_url https://ntfy.sh/topic`).
+    Set {
+        /// Dotted config key (e.g. notify.ntfy_url, catalog.cores_dir, topology.kind).
+        key: String,
+        /// New value (use `-` or `none` to clear optional fields).
+        value: String,
+    },
+}
+
+#[derive(Subcommand)]
+pub(crate) enum ServiceCommand {
+    /// List configured and dynamically registered services.
+    List,
+    /// Register a dynamic service (supports docker, systemd, command, and monitor drivers).
+    Add(Box<ServiceAddArgs>),
+    /// Remove a dynamically registered service by ID.
+    Rm {
+        /// Service ID to remove from services.json.
+        id: String,
+    },
+}
+
+#[derive(Args)]
+pub(crate) struct ServiceAddArgs {
+    /// Unique service ID (lowercase letters, digits, '-' or '_').
+    pub(crate) id: String,
+    /// Reachable HTTP base URL (e.g. http://192.0.2.12:8010).
+    #[arg(long)]
+    pub(crate) url: String,
+    /// Lifecycle driver: docker, systemd, command, or monitor.
+    #[arg(long, default_value = "docker")]
+    pub(crate) driver: String,
+    /// Probe kind: http (default) or comfy.
+    #[arg(long, default_value = "http")]
+    pub(crate) kind: String,
+    /// Optional UI category (media, embeddings, rerank, stt, tts, ocr, vision, voice, other).
+    #[arg(long)]
+    pub(crate) category: Option<String>,
+    /// Target Spark node name (defaults to local controller host).
+    #[arg(long)]
+    pub(crate) node: Option<String>,
+    /// Display name (defaults to id).
+    #[arg(long)]
+    pub(crate) name: Option<String>,
+    /// Docker container name (required for --driver docker).
+    #[arg(long)]
+    pub(crate) container: Option<String>,
+    /// Systemd unit name (required for --driver systemd).
+    #[arg(long)]
+    pub(crate) unit: Option<String>,
+    /// Use system-wide systemctl instead of `systemctl --user`.
+    #[arg(long)]
+    pub(crate) system_unit: bool,
+    /// Start command words (repeatable, for --driver command).
+    #[arg(long = "start-arg")]
+    pub(crate) start: Vec<String>,
+    /// Stop command words (repeatable, for --driver command).
+    #[arg(long = "stop-arg")]
+    pub(crate) stop: Vec<String>,
+    /// Log file path (for --driver command).
+    #[arg(long)]
+    pub(crate) log: Option<PathBuf>,
+    /// Health endpoint path (default /health with /v1/models fallback).
+    #[arg(long)]
+    pub(crate) health_path: Option<String>,
+    /// Warn when launching a Flare model on the same node.
+    #[arg(long)]
+    pub(crate) warn_overlap: bool,
+}
+
+#[derive(Subcommand)]
+pub(crate) enum TlsCommand {
+    /// Generate a self-signed certificate and private key in <config-dir>/tls/.
+    Init {
+        /// Additional DNS names or IP addresses (SANs) to embed (repeatable, e.g. --san 192.0.2.11 --san spark-0).
+        #[arg(long = "san", value_name = "HOST_OR_IP")]
+        sans: Vec<String>,
+        /// Validity period in days.
+        #[arg(long, default_value_t = 825)]
+        days: u32,
+        /// Overwrite existing cert.pem / key.pem.
+        #[arg(long)]
+        force: bool,
+    },
+}
+
+#[derive(Args)]
+pub(crate) struct Top {
+    /// Uplink base URL [default: CHALDEA_URL, uplink.toml listen, else http://127.0.0.1:7575].
+    #[arg(long, short = 'u', value_name = "URL")]
+    pub(crate) url: Option<String>,
+
+    /// Uplink API key [default: CHALDEA_API_KEY, or <config-dir>/top.key].
+    #[arg(long, short = 'k', value_name = "KEY")]
+    pub(crate) key: Option<String>,
+
+    /// Custom PEM CA certificate for verifying a self-signed HTTPS Uplink [default: CHALDEA_CA_CERT].
+    #[arg(long, value_name = "PATH")]
+    pub(crate) ca_cert: Option<PathBuf>,
+
+    /// Color theme (amber, midnight, obsidian, tokyo, synthwave, jade, nord, catppuccin, cyberpunk).
+    #[arg(long, short = 't', value_name = "NAME")]
+    pub(crate) theme: Option<String>,
+
+    /// Pill endcap style (round or block).
+    #[arg(long, value_name = "STYLE")]
+    pub(crate) caps: Option<String>,
+
+    /// Fetch one snapshot, render a single frame to stdout, and exit.
+    #[arg(long)]
+    pub(crate) once: bool,
+
+    /// Render a synthetic two-node Spark cluster demo frame and exit.
+    #[arg(long)]
+    pub(crate) demo: bool,
+
+    /// List available color themes and exit.
+    #[arg(long)]
+    pub(crate) themes: bool,
+
+    /// Override terminal width (for --once or --demo).
+    #[arg(long, value_name = "N")]
+    pub(crate) cols: Option<usize>,
+
+    /// Override terminal height (for --once or --demo).
+    #[arg(long, value_name = "N")]
+    pub(crate) rows: Option<usize>,
+}
+
+#[derive(Args)]
+#[command(args_conflicts_with_subcommands = true)]
+pub(crate) struct Uplink {
+    #[command(subcommand)]
+    pub(crate) command: Option<UplinkCommand>,
+
+    /// Address and port to listen on [default: uplink.toml's listen, else 127.0.0.1:7575].
+    #[arg(long, value_name = "ADDR")]
+    pub(crate) listen: Option<String>,
+
+    /// The flare executable [default: uplink.toml's flare, else `flare` on PATH].
+    #[arg(long, value_name = "PATH")]
+    pub(crate) flare: Option<PathBuf>,
+
+    /// The Orbit cluster to show [default: uplink.toml's cluster, else Orbit's own default].
+    #[arg(long, value_name = "NAME")]
+    pub(crate) cluster: Option<String>,
+
+    /// Run in the background, writing output to ~/.local/state/chaldea/uplink.log.
+    #[arg(long)]
+    pub(crate) detach: bool,
+
+    /// Daemon log format: text (default) or json [env: CHALDEA_LOG_FORMAT].
+    #[arg(long, value_name = "FORMAT")]
+    pub(crate) log_format: Option<String>,
+
+    /// Tracing log filter override (e.g. debug, info, warn, or a RUST_LOG directive).
+    #[arg(long, value_name = "FILTER")]
+    pub(crate) log_level: Option<String>,
+
+    /// Reject unknown fields or newer schema_version in uplink.toml instead of warning.
+    #[arg(long)]
+    pub(crate) strict_config: bool,
+}
+
+#[derive(Subcommand)]
+pub(crate) enum UplinkCommand {
+    /// Stop the running server.
+    Stop,
+    /// Print whether Uplink is running and check its local `/api/health` endpoint.
+    Status,
+}
+
+#[derive(Subcommand)]
+pub(crate) enum KeyCommand {
+    /// Create a key and print its secret once.
+    New {
+        /// A name to tell keys apart, such as the client that will hold it.
+        #[arg(default_value = "default")]
+        name: String,
+        /// Privilege scope: read, control, or admin [default: admin].
+        #[arg(long, default_value = "admin", value_name = "SCOPE")]
+        scope: String,
+        /// Optional lifetime from now (e.g. 24h, 7d, 90d, 3600s); omit for non-expiring.
+        #[arg(long, value_name = "DURATION")]
+        expires_in: Option<String>,
+    },
+    /// Replace a key's secret and print the new one once; the old secret stops working.
+    Reset {
+        /// The key to reset.
+        #[arg(default_value = "default")]
+        name: String,
+        /// Optionally update the privilege scope (read, control, admin).
+        #[arg(long, value_name = "SCOPE")]
+        scope: Option<String>,
+        /// Optionally set a new lifetime from now (e.g. 24h, 30d).
+        #[arg(long, value_name = "DURATION", conflicts_with = "no_expiry")]
+        expires_in: Option<String>,
+        /// Clear any existing expiry so the key no longer expires.
+        #[arg(long)]
+        no_expiry: bool,
+    },
+    /// Change an existing key's privilege scope without rotating its secret.
+    Scope {
+        /// The key to update.
+        name: String,
+        /// New scope: read, control, or admin.
+        scope: String,
+    },
+    /// Update or clear an existing key's expiry without rotating its secret.
+    Expire {
+        /// The key to update.
+        name: String,
+        /// New lifetime from now (e.g. 24h, 30d).
+        #[arg(
+            long,
+            value_name = "DURATION",
+            conflicts_with = "no_expiry",
+            required_unless_present = "no_expiry"
+        )]
+        expires_in: Option<String>,
+        /// Clear any existing expiry so the key no longer expires.
+        #[arg(long)]
+        no_expiry: bool,
+    },
+    /// List the keys' names, scopes, creation times, and expiry status.
+    List,
+    /// Remove a key; clients presenting it are refused from the next request.
+    Revoke { name: String },
+}
+
+pub(crate) fn key(directory: &Path, command: KeyCommand) -> Result<(), Failure> {
+    let mut keys = Keys::open(directory)?;
+    let now_secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    match command {
+        KeyCommand::New {
+            name,
+            scope,
+            expires_in,
+        } => {
+            let parsed_scope = keys::KeyScope::parse(&scope)?;
+            let expires_at = expires_in
+                .as_deref()
+                .map(|raw| {
+                    keys::parse_duration_secs(raw).and_then(|secs| {
+                        now_secs
+                            .checked_add(secs)
+                            .ok_or_else(|| "key expiry timestamp overflow".into())
+                    })
+                })
+                .transpose()?;
+            let secret = keys.create_with_options(&name, parsed_scope, expires_at)?;
+            let exp_note = expires_at
+                .map(|ts| format!(", expires {ts}"))
+                .unwrap_or_default();
+            eprintln!(
+                "created key {name} (scope: {}{exp_note}) in {}; this is the only time its secret is shown:",
+                parsed_scope.as_str(),
+                keys.path().display()
+            );
+            println!("{secret}");
+        }
+        KeyCommand::Reset {
+            name,
+            scope,
+            expires_in,
+            no_expiry,
+        } => {
+            let parsed_scope = scope.as_deref().map(keys::KeyScope::parse).transpose()?;
+            let expiry_update = if no_expiry {
+                Some(None)
+            } else if let Some(raw) = expires_in.as_deref() {
+                let secs = keys::parse_duration_secs(raw)?;
+                let ts = now_secs
+                    .checked_add(secs)
+                    .ok_or("key expiry timestamp overflow")?;
+                Some(Some(ts))
+            } else {
+                None
+            };
+            let secret = keys.reset_with_options(&name, parsed_scope, expiry_update)?;
+            eprintln!(
+                "reset key {name}: its previous secret no longer works. This is the only time \
+                 the new one is shown:"
+            );
+            println!("{secret}");
+        }
+        KeyCommand::Scope { name, scope } => {
+            let parsed_scope = keys::KeyScope::parse(&scope)?;
+            keys.set_scope(&name, parsed_scope)?;
+            eprintln!("updated key {name} scope to {}", parsed_scope.as_str());
+        }
+        KeyCommand::Expire {
+            name,
+            expires_in,
+            no_expiry,
+        } => {
+            let new_expiry = if no_expiry {
+                None
+            } else {
+                let raw = expires_in
+                    .as_deref()
+                    .ok_or("pass `--expires-in <DURATION>` or `--no-expiry`")?;
+                let secs = keys::parse_duration_secs(raw)?;
+                Some(
+                    now_secs
+                        .checked_add(secs)
+                        .ok_or("key expiry timestamp overflow")?,
+                )
+            };
+            keys.set_expiry(&name, new_expiry)?;
+            match new_expiry {
+                Some(ts) => eprintln!("updated key {name} expiry to {ts} (unix seconds)"),
+                None => eprintln!("cleared expiry for key {name} (never expires)"),
+            }
+        }
+        KeyCommand::List => {
+            if keys.entries().is_empty() {
+                eprintln!("no keys; create one with `chaldea key new`");
+            }
+            for entry in keys.entries() {
+                let expiry = match entry.expires_at {
+                    Some(ts) if entry.is_expired_at(now_secs) => format!("EXPIRED ({ts})"),
+                    Some(ts) => format!("expires {ts}"),
+                    None => "never".to_owned(),
+                };
+                println!(
+                    "{}\tscope={}\tcreated {}\texpiry={expiry}",
+                    entry.name,
+                    entry.scope.as_str(),
+                    entry.created
+                );
+            }
+        }
+        KeyCommand::Revoke { name } => {
+            keys.revoke(&name)?;
+            eprintln!("revoked key {name}");
+        }
+    }
+    Ok(())
+}
+
+/// Maximum grace for the main `/api/*` server after SIGTERM/Ctrl-C (SSE streams keep it open).
+pub(crate) const MAIN_SHUTDOWN_GRACE: Duration = Duration::from_secs(2);
+/// Maximum grace for the `[openai]` pass-through router to drain active inference streams.
+pub(crate) const OPENAI_SHUTDOWN_GRACE: Duration = Duration::from_secs(10);
+/// `chaldea uplink stop` patience: strictly exceeds `MAIN_SHUTDOWN_GRACE + OPENAI_SHUTDOWN_GRACE`
+/// (plus thread-join margin) so draining OpenAI streams never causes `uplink stop` or `update` to fail.
+const STOP_CLI_PATIENCE: Duration = Duration::from_secs(16);
+
+pub(crate) fn stop(state_dir: &Path) -> Result<(), Failure> {
+    let Some(pid) = running_pid(state_dir) else {
+        return Err("no uplink is running".into());
+    };
+    if pid == std::process::id() as i32 {
+        return Err("pid file points to this process; refusing to signal self".into());
+    }
+    // SAFETY: kill only sends a signal to the process the pid file names.
+    if unsafe { libc::kill(pid, libc::SIGTERM) } != 0 {
+        return Err(format!(
+            "cannot signal pid {pid}: {}",
+            std::io::Error::last_os_error()
+        )
+        .into());
+    }
+    let deadline = std::time::Instant::now() + STOP_CLI_PATIENCE;
+    while std::time::Instant::now() < deadline {
+        if running_pid(state_dir) != Some(pid) {
+            eprintln!("uplink (pid {pid}) stopped");
+            return Ok(());
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    Err(format!(
+        "uplink (pid {pid}) did not stop within {} s",
+        STOP_CLI_PATIENCE.as_secs()
+    )
+    .into())
+}
+
+fn local_health_url(listen: &str, use_tls: bool) -> String {
+    let host_port = listen
+        .strip_prefix("0.0.0.0:")
+        .map(|p| format!("127.0.0.1:{p}"))
+        .or_else(|| listen.strip_prefix("[::]:").map(|p| format!("[::1]:{p}")))
+        .unwrap_or_else(|| listen.to_owned());
+    let scheme = if use_tls { "https" } else { "http" };
+    format!("{scheme}://{host_port}")
+}
+
+pub(crate) fn tls_cmd(directory: &Path, command: TlsCommand) -> Result<(), Failure> {
+    match command {
+        TlsCommand::Init { sans, days, force } => {
+            let cert = tls::generate_self_signed(directory, &sans, days, force)?;
+            println!("generated local CA, server certificate, and private key (mode 0600):");
+            println!(
+                "  ca:     {}  (public trust anchor — copy to remote clients / Aurora host)",
+                cert.ca_path.display()
+            );
+            println!("  cert:   {}", cert.cert_path.display());
+            println!("  key:    {}", cert.key_path.display());
+            println!("  SANs:   {}", cert.sans.join(", "));
+            println!("  SHA256: {}", cert.sha256_fingerprint);
+            println!("\nAdd to {}/uplink.toml:", directory.display());
+            println!("[tls]");
+            println!("cert = \"{}\"", cert.cert_path.display());
+            println!("key = \"{}\"", cert.key_path.display());
+            println!("\nClients:");
+            println!(
+                "  chaldea top --url https://<host>:7575 --ca-cert {}",
+                cert.ca_path.display()
+            );
+            println!(
+                "  Aurora (Node/SvelteKit): NODE_EXTRA_CA_CERTS={}",
+                cert.ca_path.display()
+            );
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn service_cmd(
+    directory: &Path,
+    state_dir: &Path,
+    command: ServiceCommand,
+) -> Result<(), Failure> {
+    let config = Config::load(directory)?;
+    let registry = services::ServiceRegistry::open(
+        config.comfy.as_ref(),
+        &config.services,
+        state_dir.to_path_buf(),
+    );
+    match command {
+        ServiceCommand::List => {
+            let list = registry.list_configs();
+            if list.is_empty() {
+                eprintln!(
+                    "no services registered; add [[service]] to uplink.toml or run `chaldea service add`"
+                );
+                return Ok(());
+            }
+            for item in list {
+                let c = &item.config;
+                println!(
+                    "{}\t{}\t{}\t{}\t{}\t{}",
+                    c.id,
+                    item.source,
+                    c.driver.as_str(),
+                    c.kind.as_str(),
+                    services::effective_node(c),
+                    c.url
+                );
+            }
+        }
+        ServiceCommand::Add(args) => {
+            let ServiceAddArgs {
+                id,
+                url,
+                driver,
+                kind,
+                category,
+                node,
+                name,
+                container,
+                unit,
+                system_unit,
+                start,
+                stop,
+                log,
+                health_path,
+                warn_overlap,
+            } = *args;
+            let driver = match driver.to_ascii_lowercase().as_str() {
+                "docker" => config::ServiceDriver::Docker,
+                "systemd" => config::ServiceDriver::Systemd,
+                "command" => config::ServiceDriver::Command,
+                "monitor" => config::ServiceDriver::Monitor,
+                other => {
+                    return Err(format!(
+                        "invalid --driver '{other}' (expected docker, systemd, command, or monitor)"
+                    )
+                    .into());
+                }
+            };
+            let kind = match kind.to_ascii_lowercase().as_str() {
+                "http" => config::ServiceKind::Http,
+                "comfy" => config::ServiceKind::Comfy,
+                other => {
+                    return Err(format!("invalid --kind '{other}' (expected http or comfy)").into());
+                }
+            };
+            let cfg = config::ServiceConfig {
+                id,
+                name,
+                kind,
+                category,
+                driver,
+                node,
+                url,
+                health_path,
+                container,
+                unit,
+                systemd_user: !system_unit,
+                start,
+                stop,
+                log,
+                warn_on_flare_overlap: warn_overlap,
+                ..config::ServiceConfig::default()
+            };
+            match registry.register_dynamic(cfg, true) {
+                Ok(reg) => {
+                    println!(
+                        "registered service '{}' (driver={}, node={}, url={}) in {}/services.json",
+                        reg.config.id,
+                        reg.config.driver.as_str(),
+                        services::effective_node(&reg.config),
+                        reg.config.url,
+                        state_dir.display()
+                    );
+                }
+                Err(
+                    services::ServiceError::BadRequest(e)
+                    | services::ServiceError::Conflict(e)
+                    | services::ServiceError::NotFound(e)
+                    | services::ServiceError::Internal(e),
+                ) => return Err(e.into()),
+            }
+        }
+        ServiceCommand::Rm { id } => match registry.deregister_dynamic(&id) {
+            Ok(removed) => {
+                println!("removed service '{}'", removed.id);
+            }
+            Err(
+                services::ServiceError::BadRequest(e)
+                | services::ServiceError::Conflict(e)
+                | services::ServiceError::NotFound(e)
+                | services::ServiceError::Internal(e),
+            ) => return Err(e.into()),
+        },
+    }
+    Ok(())
+}
+
+pub(crate) fn status(directory: &Path, state_dir: &Path) -> Result<ExitCode, Failure> {
+    let Some(pid) = running_pid(state_dir) else {
+        eprintln!("uplink is not running");
+        return Ok(ExitCode::from(3));
+    };
+    let cfg = match Config::load(directory) {
+        Ok(cfg) => cfg,
+        Err(err) => {
+            eprintln!(
+                "warning: cannot load {}: {err}",
+                directory.join("uplink.toml").display()
+            );
+            Config::default()
+        }
+    };
+    let listen = cfg.listen;
+    let ca_cert = cfg.tls.as_ref().map(|t| tls::default_ca_for(&t.cert));
+    println!(
+        "uplink is running (pid {pid}, listen {listen}, tls {}, log {})",
+        if cfg.tls.is_some() { "on" } else { "off" },
+        log_file(state_dir).display()
+    );
+    let url = local_health_url(&listen, cfg.tls.is_some());
+    let mut healthy = false;
+    match tui::client::UplinkClient::new_with_ca(&url, String::new(), ca_cert) {
+        Ok(client) => match tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+        {
+            Ok(rt) => match rt.block_on(client.get_json("/api/health")) {
+                Ok(health) => {
+                    let status_str = health["status"].as_str().unwrap_or("unknown");
+                    let ver = health["version"].as_str().unwrap_or("?");
+                    let raw_flare = health["flare"]["version"].as_str().unwrap_or("unknown");
+                    let flare = raw_flare.strip_prefix("flare ").unwrap_or(raw_flare);
+                    let stream = &health["metrics_stream"];
+                    let alive = stream["alive"].as_bool().unwrap_or(false);
+                    let samples = stream["samples"].as_u64().unwrap_or(0);
+                    let restarts = stream["restarts"].as_u64().unwrap_or(0);
+                    println!(
+                        "health: {status_str} (chaldea {ver}, flare {flare}, metrics stream {}, {samples} samples, {restarts} restarts)",
+                        if alive { "alive" } else { "down" }
+                    );
+                    if let Some(err) = stream["last_error"].as_str() {
+                        println!("last stream error: {err}");
+                    }
+                    healthy = health["healthy"]
+                        .as_bool()
+                        .unwrap_or(status_str == "ok" && alive);
+                }
+                Err(err) => {
+                    eprintln!("health check ({url}/api/health) failed: {err}");
+                }
+            },
+            Err(err) => eprintln!("health check runtime error: {err}"),
+        },
+        Err(err) => eprintln!("health check client error ({url}): {err}"),
+    }
+    Ok(if healthy {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_command_line_parses() {
+        let cli = Cli::try_parse_from([
+            "chaldea",
+            "uplink",
+            "--listen",
+            "0.0.0.0:7575",
+            "--cluster",
+            "sparks",
+            "--detach",
+        ])
+        .unwrap();
+        let Command::Uplink(uplink) = cli.command else {
+            panic!("expected uplink")
+        };
+        assert!(uplink.command.is_none() && uplink.detach);
+        assert_eq!(uplink.listen.as_deref(), Some("0.0.0.0:7575"));
+        assert_eq!(uplink.cluster.as_deref(), Some("sparks"));
+
+        let cli = Cli::try_parse_from(["chaldea", "uplink", "stop"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::Uplink(Uplink {
+                command: Some(UplinkCommand::Stop),
+                ..
+            })
+        ));
+        let cli = Cli::try_parse_from(["chaldea", "uplink", "status"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::Uplink(Uplink {
+                command: Some(UplinkCommand::Status),
+                ..
+            })
+        ));
+        assert!(Cli::try_parse_from(["chaldea", "uplink", "--detach", "stop"]).is_err());
+
+        let cli = Cli::try_parse_from(["chaldea", "--config-dir", "/tmp/c", "key", "new"]).unwrap();
+        assert_eq!(cli.config_dir, Some(PathBuf::from("/tmp/c")));
+        assert!(matches!(
+            cli.command,
+            Command::Key { command: KeyCommand::New { ref name, .. } } if name == "default"
+        ));
+        assert!(Cli::try_parse_from(["chaldea", "key", "revoke"]).is_err());
+        let cli = Cli::try_parse_from(["chaldea", "key", "reset", "aurora"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::Key { command: KeyCommand::Reset { ref name, .. } } if name == "aurora"
+        ));
+
+        let cli = Cli::try_parse_from([
+            "chaldea",
+            "key",
+            "new",
+            "monitor",
+            "--scope",
+            "read",
+            "--expires-in",
+            "7d",
+        ])
+        .unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::Key {
+                command: KeyCommand::New {
+                    ref name,
+                    ref scope,
+                    ref expires_in,
+                }
+            } if name == "monitor" && scope == "read" && expires_in.as_deref() == Some("7d")
+        ));
+        let cli = Cli::try_parse_from(["chaldea", "key", "scope", "monitor", "control"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::Key {
+                command: KeyCommand::Scope { ref name, ref scope }
+            } if name == "monitor" && scope == "control"
+        ));
+        let cli =
+            Cli::try_parse_from(["chaldea", "key", "expire", "monitor", "--expires-in", "30d"])
+                .unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::Key {
+                command: KeyCommand::Expire {
+                    ref name,
+                    ref expires_in,
+                    no_expiry: false,
+                }
+            } if name == "monitor" && expires_in.as_deref() == Some("30d")
+        ));
+
+        let cli = Cli::try_parse_from([
+            "chaldea",
+            "backup",
+            "-o",
+            "/tmp/b.tar.gz",
+            "--include-history",
+            "--force",
+        ])
+        .unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::Backup(BackupArgs {
+                output: Some(ref p),
+                include_history: true,
+                force: true,
+            }) if p == Path::new("/tmp/b.tar.gz")
+        ));
+        let cli =
+            Cli::try_parse_from(["chaldea", "restore", "/tmp/b.tar.gz", "--dry-run"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::Restore(RestoreArgs {
+                ref archive,
+                force: false,
+                dry_run: true,
+            }) if archive == Path::new("/tmp/b.tar.gz")
+        ));
+        let cli =
+            Cli::try_parse_from(["chaldea", "key", "reset", "aurora", "--no-expiry"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::Key {
+                command: KeyCommand::Reset {
+                    ref name,
+                    no_expiry: true,
+                    ..
+                }
+            } if name == "aurora"
+        ));
+
+        let cli = Cli::try_parse_from([
+            "chaldea",
+            "top",
+            "--url",
+            "http://192.0.2.11:7575",
+            "--key",
+            "chu_test",
+            "--theme",
+            "obsidian",
+            "--once",
+        ])
+        .unwrap();
+        let Command::Top(top) = cli.command else {
+            panic!("expected top")
+        };
+        assert_eq!(top.url.as_deref(), Some("http://192.0.2.11:7575"));
+        assert_eq!(top.key.as_deref(), Some("chu_test"));
+        assert_eq!(top.theme.as_deref(), Some("obsidian"));
+        assert!(top.once && !top.demo);
+
+        let cli = Cli::try_parse_from([
+            "chaldea",
+            "tls",
+            "init",
+            "--san",
+            "192.0.2.11",
+            "--san",
+            "spark-0",
+            "--force",
+        ])
+        .unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::Tls {
+                command: TlsCommand::Init { ref sans, force: true, .. }
+            } if sans == &["192.0.2.11", "spark-0"]
+        ));
+
+        let cli = Cli::try_parse_from([
+            "chaldea",
+            "init",
+            "--yes",
+            "--tls",
+            "--topology",
+            "ring",
+            "--models-dir",
+            "/mnt/models",
+        ])
+        .unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::Init(ref args) if args.yes && args.tls && args.topology.as_deref() == Some("ring")
+        ));
+
+        let cli = Cli::try_parse_from(["chaldea", "doctor", "--json"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::Doctor {
+                json: true,
+                fix: false
+            }
+        ));
+
+        let cli = Cli::try_parse_from(["chaldea", "doctor", "--fix"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::Doctor {
+                json: false,
+                fix: true
+            }
+        ));
+
+        let cli = Cli::try_parse_from(["chaldea", "doctor", "--sync-helpers"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::Doctor {
+                json: false,
+                fix: true
+            }
+        ));
+
+        let cli = Cli::try_parse_from(["chaldea", "config"]).unwrap();
+        assert!(matches!(cli.command, Command::Config { command: None }));
+
+        let cli = Cli::try_parse_from(["chaldea", "config", "show"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::Config {
+                command: Some(ConfigCommand::Show)
+            }
+        ));
+
+        let cli = Cli::try_parse_from([
+            "chaldea",
+            "config",
+            "set",
+            "notify.ntfy_url",
+            "https://ntfy.sh/demo",
+        ])
+        .unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::Config {
+                command: Some(ConfigCommand::Set { ref key, ref value })
+            } if key == "notify.ntfy_url" && value == "https://ntfy.sh/demo"
+        ));
+
+        let cli = Cli::try_parse_from(["chaldea", "uninstall", "--purge-config", "--yes"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::Uninstall {
+                purge_config: true,
+                yes: true
+            }
+        ));
+
+        let cli = Cli::try_parse_from(["chaldea", "update", "--force", "--no-restart"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::Update(ref args) if args.force && args.no_restart && !args.allow_dirty
+        ));
+
+        let cli = Cli::try_parse_from([
+            "chaldea",
+            "uplink",
+            "--log-format",
+            "json",
+            "--log-level",
+            "debug",
+            "--strict-config",
+        ])
+        .unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::Uplink(ref u)
+                if u.log_format.as_deref() == Some("json")
+                    && u.log_level.as_deref() == Some("debug")
+                    && u.strict_config
+        ));
+    }
+}
