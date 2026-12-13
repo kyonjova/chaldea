@@ -2,14 +2,8 @@ import fs from 'node:fs/promises';
 import net from 'node:net';
 import path from 'node:path';
 import type { AuroraPowerJob, AuroraPowerStatus, AuroraPowerTargetInfo, UpsReadingInfo } from '../types';
-
-function getDataDir(): string {
-	return process.env.AURORA_DATA_DIR?.trim() || path.resolve('.data');
-}
-
-function isMockMode(): boolean {
-	return process.env.AURORA_MOCK === '1' || process.env.AURORA_MOCK === 'true';
-}
+import { getDataDir, isMockMode } from './auth.ts';
+import { uplinkApiKey, uplinkBaseUrl } from './uplink.ts';
 
 const NUT_TIMEOUT_MS = 3500;
 const MAX_NUT_BYTES = 64 * 1024;
@@ -50,14 +44,6 @@ interface LoadedPowerConfig {
 	targets: PowerTargetConfig[];
 	settleSeconds: number;
 	bootTimeoutSeconds: number;
-}
-
-function uplinkBaseUrl(): string {
-	return (process.env.UPLINK_URL?.trim() || 'http://127.0.0.1:7575').replace(/\/+$/, '');
-}
-
-function uplinkApiKey(): string {
-	return process.env.UPLINK_API_KEY?.trim() || '';
 }
 
 function clampInt(raw: string | undefined, fallback: number, min: number, max: number): number {
@@ -198,7 +184,7 @@ async function runNutDialog(
 					return;
 				}
 				// For sequential auth + INSTCMD dialogs, advance after each OK line.
-				if (line === 'OK' && cmdIndex < commands.length) {
+				if ((line === 'OK' || line.startsWith('OK ')) && cmdIndex < commands.length) {
 					sendNext();
 				}
 				nl = buffer.indexOf('\n');
@@ -477,9 +463,10 @@ async function probeUplink(): Promise<{
 	return { online: true, activeGroups, activeServices };
 }
 
-class PowerController {
+export class PowerController {
 	private jobSeq = 1;
 	private currentJob: AuroraPowerJob | null = null;
+	private startingJob = false;
 	private lastWakeAt = 0;
 
 	private isJobActive(): boolean {
@@ -492,10 +479,9 @@ class PowerController {
 		);
 	}
 
-	private log(msg: string) {
-		if (!this.currentJob) return;
+	private log(job: AuroraPowerJob, msg: string) {
 		const ts = new Date().toISOString().slice(11, 19);
-		this.currentJob.log = [...this.currentJob.log.slice(-80), `[${ts}] ${msg}`];
+		job.log = [...job.log.slice(-80), `[${ts}] ${msg}`];
 	}
 
 	async getStatus(): Promise<AuroraPowerStatus> {
@@ -587,7 +573,11 @@ class PowerController {
 		};
 	}
 
-	private async executeTargetWake(target: PowerTargetConfig, timeoutMs = 30_000): Promise<void> {
+	private async executeTargetWake(
+		job: AuroraPowerJob,
+		target: PowerTargetConfig,
+		timeoutMs = 30_000
+	): Promise<void> {
 		if (target.driver === 'webhook') {
 			const ctrl = new AbortController();
 			const timer = setTimeout(() => ctrl.abort(), timeoutMs);
@@ -615,15 +605,15 @@ class PowerController {
 			throw new Error('AURORA_NUT_USER and AURORA_NUT_PASSWORD are required to send UPS wake commands');
 		}
 		if (target.wakeCmd === 'cycle_load_off_on') {
-			this.log(`Sending NUT load.off to ${target.upsName}@${target.host}:${target.port}…`);
+			this.log(job, `Sending NUT load.off to ${target.upsName}@${target.host}:${target.port}…`);
 			await nutRunInstCmd(target.host, target.port, target.upsName, target.user, target.password, 'load.off');
-			this.log(`Waiting ${target.cycleDelaySeconds}s for PSU capacitors to discharge…`);
+			this.log(job, `Waiting ${target.cycleDelaySeconds}s for PSU capacitors to discharge…`);
 			await new Promise((r) => setTimeout(r, target.cycleDelaySeconds * 1000));
-			this.log(`Sending NUT load.on to ${target.upsName}@${target.host}:${target.port}…`);
+			this.log(job, `Sending NUT load.on to ${target.upsName}@${target.host}:${target.port}…`);
 			await nutRunInstCmd(target.host, target.port, target.upsName, target.user, target.password, 'load.on');
 			return;
 		}
-		this.log(`Sending NUT ${target.wakeCmd} to ${target.upsName}@${target.host}:${target.port}…`);
+		this.log(job, `Sending NUT ${target.wakeCmd} to ${target.upsName}@${target.host}:${target.port}…`);
 		await nutRunInstCmd(target.host, target.port, target.upsName, target.user, target.password, target.wakeCmd);
 	}
 
@@ -656,13 +646,24 @@ class PowerController {
 		targetId?: string;
 		forceWhileOnline?: boolean;
 	}): Promise<{ status: number; body: Record<string, unknown> }> {
-		if (this.isJobActive()) {
+		if (this.startingJob || this.isJobActive()) {
 			return { status: 409, body: { error: 'a power wake/cycle job is already running', job: this.currentJob } };
 		}
 		if (Date.now() - this.lastWakeAt < WAKE_COOLDOWN_MS) {
 			return { status: 409, body: { error: 'wait 30 seconds between UPS wake commands' } };
 		}
+		this.startingJob = true;
+		try {
+			return await this.startWakeUnlocked(opts);
+		} finally {
+			this.startingJob = false;
+		}
+	}
 
+	private async startWakeUnlocked(opts: {
+		targetId?: string;
+		forceWhileOnline?: boolean;
+	}): Promise<{ status: number; body: Record<string, unknown> }> {
 		if (isMockMode()) {
 			const job: AuroraPowerJob = {
 				id: this.jobSeq++,
@@ -679,11 +680,11 @@ class PowerController {
 			void (async () => {
 				await new Promise((r) => setTimeout(r, 1500));
 				job.phase = 'waiting_for_uplink';
-				this.log('Waiting for Uplink /api/health to come online…');
+				this.log(job, 'Waiting for Uplink /api/health to come online…');
 				await new Promise((r) => setTimeout(r, 1500));
 				job.phase = 'succeeded';
 				job.finished_at = Date.now();
-				this.log('Uplink is back online — fleet awake!');
+				this.log(job, 'Uplink is back online — fleet awake!');
 			})();
 			return { status: 202, body: { job } };
 		}
@@ -730,25 +731,25 @@ class PowerController {
 
 		void (async () => {
 			try {
-				await this.executeTargetWake(target);
+				await this.executeTargetWake(job, target);
 				job.phase = 'waiting_for_uplink';
-				this.log(`UPS cycle dispatched — waiting up to ${cfg.bootTimeoutSeconds}s for Uplink to boot…`);
+				this.log(job, `UPS cycle dispatched — waiting up to ${cfg.bootTimeoutSeconds}s for Uplink to boot…`);
 				const up = await this.waitForUplinkOnline(cfg.bootTimeoutSeconds);
 				if (up) {
 					job.phase = 'succeeded';
 					job.finished_at = Date.now();
-					this.log('Uplink is back online!');
+					this.log(job, 'Uplink is back online!');
 				} else {
 					job.phase = 'failed';
 					job.finished_at = Date.now();
 					job.error = `Uplink did not respond within ${cfg.bootTimeoutSeconds}s after wake`;
-					this.log(job.error);
+					this.log(job, job.error);
 				}
 			} catch (err) {
 				job.phase = 'failed';
 				job.finished_at = Date.now();
 				job.error = err instanceof Error ? err.message : String(err);
-				this.log(`Wake failed: ${job.error}`);
+				this.log(job, `Wake failed: ${job.error}`);
 			}
 		})();
 
@@ -761,13 +762,26 @@ class PowerController {
 		forceShutdown?: boolean;
 		settleSeconds?: number;
 	}): Promise<{ status: number; body: Record<string, unknown> }> {
-		if (this.isJobActive()) {
+		if (this.startingJob || this.isJobActive()) {
 			return { status: 409, body: { error: 'a power wake/cycle job is already running', job: this.currentJob } };
 		}
 		if (Date.now() - this.lastWakeAt < WAKE_COOLDOWN_MS) {
 			return { status: 409, body: { error: 'wait 30 seconds between UPS power-cycle commands' } };
 		}
+		this.startingJob = true;
+		try {
+			return await this.startGracefulCycleUnlocked(opts);
+		} finally {
+			this.startingJob = false;
+		}
+	}
 
+	private async startGracefulCycleUnlocked(opts: {
+		targetId?: string;
+		unloadFirst?: boolean;
+		forceShutdown?: boolean;
+		settleSeconds?: number;
+	}): Promise<{ status: number; body: Record<string, unknown> }> {
 		if (isMockMode()) {
 			if (!opts.unloadFirst && !opts.forceShutdown) {
 				return {
@@ -796,24 +810,24 @@ class PowerController {
 				if (opts.unloadFirst) {
 					await new Promise((r) => setTimeout(r, 1200));
 					job.phase = 'shutting_down';
-					this.log('Shutting down Spark fleet (peers first, controller last)…');
+					this.log(job, 'Shutting down Spark fleet (peers first, controller last)…');
 				}
 				await new Promise((r) => setTimeout(r, 1200));
 				job.phase = 'waiting_offline';
-				this.log('Waiting for Uplink to go offline…');
+				this.log(job, 'Waiting for Uplink to go offline…');
 				await new Promise((r) => setTimeout(r, 1000));
 				job.phase = 'settling';
-				this.log('Uplink offline — settling for clean kernel halt…');
+				this.log(job, 'Uplink offline — settling for clean kernel halt…');
 				await new Promise((r) => setTimeout(r, 1000));
 				job.phase = 'cycling_ups';
-				this.log('Sending NUT shutdown.return to cyberpower@192.0.2.50…');
+				this.log(job, 'Sending NUT shutdown.return to cyberpower@192.0.2.50…');
 				await new Promise((r) => setTimeout(r, 1200));
 				job.phase = 'waiting_for_uplink';
-				this.log('Waiting for Uplink /api/health to return…');
+				this.log(job, 'Waiting for Uplink /api/health to return…');
 				await new Promise((r) => setTimeout(r, 1200));
 				job.phase = 'succeeded';
 				job.finished_at = Date.now();
-				this.log('Full power-cycle complete — Uplink is back online!');
+				this.log(job, 'Full power-cycle complete — Uplink is back online!');
 			})();
 			return { status: 202, body: { job } };
 		}
@@ -836,7 +850,7 @@ class PowerController {
 
 		const uplink = await probeUplink();
 		if (!uplink.online) {
-			return this.startWake({ targetId: target.id });
+			return await this.startWakeUnlocked({ targetId: target.id });
 		}
 
 		const hasActive = uplink.activeGroups.length > 0 || uplink.activeServices.length > 0;
@@ -877,7 +891,7 @@ class PowerController {
 		void (async () => {
 			try {
 				if (opts.unloadFirst && hasActive) {
-					this.log('Unloading running models & services via Uplink…');
+					this.log(job, 'Unloading running models & services via Uplink…');
 					const unloadRes = await uplinkFetch('quiet-hours/run-now', { method: 'POST' }, 5000);
 					if (!unloadRes.ok) {
 						throw new Error(`Uplink unload refused (HTTP ${unloadRes.status})`);
@@ -899,11 +913,11 @@ class PowerController {
 					if (!unloaded) {
 						throw new Error('Runtime unload did not finish within 180s; aborting graceful power-cycle for safety');
 					}
-					this.log('Runtime unload complete.');
+					this.log(job, 'Runtime unload complete.');
 				}
 
 				job.phase = 'shutting_down';
-				this.log('Dispatching fleet shutdown to Uplink (peers first, controller last)…');
+				this.log(job, 'Dispatching fleet shutdown to Uplink (peers first, controller last)…');
 				const sdRes = await uplinkFetch(
 					'maintenance/shutdown',
 					{
@@ -919,7 +933,7 @@ class PowerController {
 				}
 
 				job.phase = 'waiting_offline';
-				this.log('Waiting for Uplink controller to power off (go unreachable)…');
+				this.log(job, 'Waiting for Uplink controller to power off (go unreachable)…');
 				const offlineDeadline = Date.now() + 180_000;
 				let wentOffline = false;
 				while (Date.now() < offlineDeadline) {
@@ -935,7 +949,7 @@ class PowerController {
 				}
 
 				job.phase = 'settling';
-				this.log(`Uplink is offline — waiting ${settleSecs}s for all Sparks to finish halting…`);
+				this.log(job, `Uplink is offline — waiting ${settleSecs}s for all Sparks to finish halting…`);
 				await new Promise((r) => setTimeout(r, settleSecs * 1000));
 
 				const recheckUnsafe = await this.ensureNutSafeForCycle(target);
@@ -944,26 +958,26 @@ class PowerController {
 				}
 
 				job.phase = 'cycling_ups';
-				await this.executeTargetWake(target);
+				await this.executeTargetWake(job, target);
 
 				job.phase = 'waiting_for_uplink';
-				this.log(`UPS power-cycle dispatched — waiting up to ${cfg.bootTimeoutSeconds}s for Uplink to boot…`);
+				this.log(job, `UPS power-cycle dispatched — waiting up to ${cfg.bootTimeoutSeconds}s for Uplink to boot…`);
 				const backUp = await this.waitForUplinkOnline(cfg.bootTimeoutSeconds);
 				if (backUp) {
 					job.phase = 'succeeded';
 					job.finished_at = Date.now();
-					this.log('Full power-cycle complete — Uplink is back online!');
+					this.log(job, 'Full power-cycle complete — Uplink is back online!');
 				} else {
 					job.phase = 'failed';
 					job.finished_at = Date.now();
 					job.error = `Uplink did not respond within ${cfg.bootTimeoutSeconds}s after UPS power-cycle`;
-					this.log(job.error);
+					this.log(job, job.error);
 				}
 			} catch (err) {
 				job.phase = 'failed';
 				job.finished_at = Date.now();
 				job.error = err instanceof Error ? err.message : String(err);
-				this.log(`Graceful power-cycle stopped: ${job.error}`);
+				this.log(job, `Graceful power-cycle stopped: ${job.error}`);
 			}
 		})();
 

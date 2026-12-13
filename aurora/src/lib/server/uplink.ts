@@ -1,11 +1,11 @@
 import type { RequestEvent } from '@sveltejs/kit';
-import { isMockMode } from './auth';
+import { isMockMode } from './auth.ts';
 
-function uplinkBaseUrl(): string {
+export function uplinkBaseUrl(): string {
 	return (process.env.UPLINK_URL?.trim() || 'http://127.0.0.1:7575').replace(/\/+$/, '');
 }
 
-function uplinkApiKey(): string {
+export function uplinkApiKey(): string {
 	return process.env.UPLINK_API_KEY?.trim() || '';
 }
 

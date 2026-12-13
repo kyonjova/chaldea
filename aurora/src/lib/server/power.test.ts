@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import net from 'node:net';
 import test from 'node:test';
-import { nutListVars, nutRunInstCmd, parseNutVars } from './power.ts';
+import { PowerController, nutListVars, nutRunInstCmd, parseNutVars } from './power.ts';
 
 function startMockNutServer(handler: (line: string, socket: net.Socket) => void): Promise<{
 	port: number;
@@ -100,6 +100,72 @@ test('NUT client parses OL vars, handles ERR DATA-STALE safely, and executes aut
 		assert.equal(obLb.low_battery, true);
 		assert.equal(obLb.status_label, 'Low Battery (OB LB)');
 	} finally {
+		await srv.close();
+	}
+});
+
+test('runNutDialog advances on OK <text> replies and PowerController blocks concurrent preflight starts', async () => {
+	const received: string[] = [];
+	const srv = await startMockNutServer((line, socket) => {
+		received.push(line);
+		if (line.startsWith('USERNAME ')) socket.write('OK user accepted\n');
+		else if (line.startsWith('PASSWORD ')) socket.write('OK pass accepted\n');
+		else if (line.startsWith('INSTCMD ')) socket.write('OK cmd queued\n');
+		else if (line === 'LOGOUT') socket.end('OK Goodbye\n');
+		else socket.write('ERR UNKNOWN\n');
+	});
+
+	const origFetch = globalThis.fetch;
+	const origMock = process.env.AURORA_MOCK;
+	const origHost = process.env.AURORA_NUT_HOST;
+	const origPort = process.env.AURORA_NUT_PORT;
+	const origUser = process.env.AURORA_NUT_USER;
+	const origPass = process.env.AURORA_NUT_PASSWORD;
+	const origUps = process.env.AURORA_NUT_UPS;
+	try {
+		await nutRunInstCmd('127.0.0.1', srv.port, 'cyberpower', 'chaldea', 'secret', 'shutdown.return');
+		assert.ok(received.includes('INSTCMD cyberpower shutdown.return'));
+
+		// Simulate slow Uplink preflight probe so two concurrent startWake calls overlap in-flight.
+		delete process.env.AURORA_MOCK;
+		process.env.AURORA_NUT_HOST = '127.0.0.1';
+		process.env.AURORA_NUT_PORT = String(srv.port);
+		process.env.AURORA_NUT_UPS = 'cyberpower';
+		process.env.AURORA_NUT_USER = 'chaldea';
+		process.env.AURORA_NUT_PASSWORD = 'secret';
+
+		let releaseProbe!: () => void;
+		const probeGate = new Promise<void>((r) => {
+			releaseProbe = r;
+		});
+		globalThis.fetch = (async () => {
+			await probeGate;
+			return new Response(JSON.stringify({ ok: true }), { status: 200 });
+		}) as unknown as typeof fetch;
+
+		const ctrl = new PowerController();
+		const first = ctrl.startWake({});
+		const second = await ctrl.startWake({});
+		assert.equal(second.status, 409);
+		assert.match(String(second.body.error), /already running/);
+		releaseProbe();
+		const firstRes = await first;
+		assert.equal(firstRes.status, 409);
+		assert.equal(firstRes.body.code, 'uplink_online');
+	} finally {
+		globalThis.fetch = origFetch;
+		if (origMock === undefined) delete process.env.AURORA_MOCK;
+		else process.env.AURORA_MOCK = origMock;
+		if (origHost === undefined) delete process.env.AURORA_NUT_HOST;
+		else process.env.AURORA_NUT_HOST = origHost;
+		if (origPort === undefined) delete process.env.AURORA_NUT_PORT;
+		else process.env.AURORA_NUT_PORT = origPort;
+		if (origUser === undefined) delete process.env.AURORA_NUT_USER;
+		else process.env.AURORA_NUT_USER = origUser;
+		if (origPass === undefined) delete process.env.AURORA_NUT_PASSWORD;
+		else process.env.AURORA_NUT_PASSWORD = origPass;
+		if (origUps === undefined) delete process.env.AURORA_NUT_UPS;
+		else process.env.AURORA_NUT_UPS = origUps;
 		await srv.close();
 	}
 });

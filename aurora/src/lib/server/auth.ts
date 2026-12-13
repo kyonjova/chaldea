@@ -62,16 +62,16 @@ export function isMockMode(): boolean {
 	return v === '1' || v === 'true' || v === 'yes';
 }
 
-function dataDir(): string {
+export function getDataDir(): string {
 	return process.env.AURORA_DATA_DIR?.trim() || path.resolve(process.cwd(), '.data');
 }
 
 function authFilePath(): string {
-	return path.join(dataDir(), 'auth.json');
+	return path.join(getDataDir(), 'auth.json');
 }
 
 function authAuditFilePath(): string {
-	return path.join(dataDir(), 'auth-audit.jsonl');
+	return path.join(getDataDir(), 'auth-audit.jsonl');
 }
 
 function scryptAsync(password: string, salt: string, keylen: number): Promise<Buffer> {
@@ -399,7 +399,7 @@ export async function recordAuthAuditEvent(
 	const line = JSON.stringify(record);
 	console.warn(`[aurora-auth] ${line}`);
 	try {
-		const dir = dataDir();
+		const dir = getDataDir();
 		await fsp.mkdir(dir, { recursive: true, mode: 0o700 });
 		const target = authAuditFilePath();
 		// Rotate active file -> .1 once it reaches `maxBytes` (1 active + 1 archive hard cap, P-3).
@@ -446,7 +446,7 @@ export async function registerFirstAdmin(
 		return { ok: false, error: 'Password is too long' };
 	}
 
-	const dir = dataDir();
+	const dir = getDataDir();
 	await fsp.mkdir(dir, { recursive: true, mode: 0o700 });
 
 	const stored: StoredAuth = {
