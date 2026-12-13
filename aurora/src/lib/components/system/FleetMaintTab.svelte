@@ -757,7 +757,7 @@
 			</div>
 		</section>
 
-	<PowerUpsPanel />
+	<PowerUpsPanel {active} />
 
 		{#if maintJob}
 			<!-- Desktop: 3-Pane Peer Log Viewer with Synced Scrollbar + Hover-to-Individual Scroll -->

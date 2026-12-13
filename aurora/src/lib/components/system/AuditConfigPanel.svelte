@@ -5,7 +5,7 @@
 		History
 	} from '@lucide/svelte';
 	import type { AuditEntry } from '$lib/types';
-	import { fmtTs } from './helpers';
+	import { fmtTs } from '$lib/format';
 
 	let { active = true }: { active?: boolean } = $props();
 

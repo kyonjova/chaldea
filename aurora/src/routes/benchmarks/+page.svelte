@@ -16,6 +16,7 @@
 		Zap
 	} from '@lucide/svelte';
 	import { cluster } from '$lib/stores/cluster.svelte';
+	import { fmtTs } from '$lib/format';
 	import type { BenchmarkResponse, BenchmarkRun, SuiteDescriptor } from '$lib/types';
 
 	const SPEED_BENCH_DOMAINS = [
@@ -270,11 +271,6 @@
 			default:
 				return cat;
 		}
-	}
-
-	function fmtTime(ms?: number | null): string {
-		if (!ms) return '—';
-		return new Date(ms).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' });
 	}
 </script>
 
@@ -855,7 +851,7 @@
 								</span>
 							</div>
 							<div class="mt-0.5 truncate font-mono text-[11px]" style="color: var(--c-muted)">
-								{item.suites.join(', ')} · {fmtTime(item.started_at)}
+								{item.suites.join(', ')} · {fmtTs(item.started_at)}
 							</div>
 						</button>
 					{/each}

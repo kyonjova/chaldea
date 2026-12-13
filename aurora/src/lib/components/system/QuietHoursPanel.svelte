@@ -10,7 +10,7 @@
 		Sunrise
 	} from '@lucide/svelte';
 	import { cluster } from '$lib/stores/cluster.svelte';
-	import { fmtDateTime } from './helpers';
+	import { fmtDateTime } from '$lib/format';
 	import type {
 		QuietHoursConfig,
 		QuietHoursResumeMode,
@@ -130,6 +130,7 @@
 	}
 
 	async function saveQuietHours() {
+		qhMutationSeq += 1;
 		qhSaving = true;
 		try {
 			const res = await fetch('/api/quiet-hours', {
@@ -144,7 +145,6 @@
 				cluster.pushToast('err', data.error || `Failed to save Quiet Hours (${res.status})`);
 				return;
 			}
-			qhMutationSeq += 1;
 			syncQhDraft(data as QuietHoursStatus);
 			cluster.pushToast(
 				'ok',
@@ -159,6 +159,7 @@
 
 	async function toggleQuietHoursSnooze() {
 		if (!qhStatus) return;
+		qhMutationSeq += 1;
 		qhActionBusy = true;
 		try {
 			const action = qhStatus.snoozed ? 'clear' : 'skip_next';
@@ -174,7 +175,6 @@
 				cluster.pushToast('err', data.error || `Snooze failed (${res.status})`);
 				return;
 			}
-			qhMutationSeq += 1;
 			qhStatus = data as QuietHoursStatus;
 			cluster.pushToast(
 				'ok',

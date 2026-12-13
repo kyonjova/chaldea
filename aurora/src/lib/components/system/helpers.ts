@@ -22,22 +22,3 @@ export function statusColor(status: string): string {
 	if (status === 'failed' || status === 'fail') return 'var(--c-crimson)';
 	return 'var(--c-muted)';
 }
-
-export function fmtTs(ms?: number | null): string {
-	if (!ms) return '—';
-	return new Date(ms).toLocaleTimeString([], {
-		hour: '2-digit',
-		minute: '2-digit',
-		second: '2-digit'
-	});
-}
-
-export function fmtDateTime(ms?: number | null): string {
-	if (!ms) return '—';
-	return new Date(ms).toLocaleString([], {
-		month: 'short',
-		day: 'numeric',
-		hour: '2-digit',
-		minute: '2-digit'
-	});
-}

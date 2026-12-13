@@ -11,7 +11,6 @@
 
 	let tab = $state<'maintenance' | 'quiet-hours' | 'doctor' | 'audit'>('maintenance');
 	let visited = $state({
-		maintenance: true,
 		'quiet-hours': false,
 		doctor: false,
 		audit: false
@@ -20,7 +19,7 @@
 
 	function selectTab(next: 'maintenance' | 'quiet-hours' | 'doctor' | 'audit') {
 		tab = next;
-		visited[next] = true;
+		if (next !== 'maintenance') visited[next] = true;
 	}
 
 	onMount(async () => {
@@ -99,11 +98,9 @@
 	</div>
 
 
-	{#if visited.maintenance}
-		<div class={tab === 'maintenance' ? 'space-y-4 sm:space-y-5' : 'hidden'}>
-			<FleetMaintTab active={tab === 'maintenance'} />
-		</div>
-	{/if}
+	<div class={tab === 'maintenance' ? 'space-y-4 sm:space-y-5' : 'hidden'}>
+		<FleetMaintTab active={tab === 'maintenance'} />
+	</div>
 	{#if visited['quiet-hours']}
 		<div class={tab === 'quiet-hours' ? 'space-y-4 sm:space-y-5' : 'hidden'}>
 			<QuietHoursPanel bind:qhStatus active={tab === 'quiet-hours'} />

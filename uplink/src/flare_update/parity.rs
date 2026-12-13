@@ -189,7 +189,7 @@ pub(super) fn short_sha(sha: &str) -> String {
 }
 
 /// Prefix-safe, case-insensitive git SHA match (requires at least 7 hex chars on both sides).
-pub fn shas_match(a: &str, b: &str) -> bool {
+fn shas_match(a: &str, b: &str) -> bool {
     let a = a.trim();
     let b = b.trim();
     if a.len() < 7 || b.len() < 7 {

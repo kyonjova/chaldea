@@ -380,7 +380,7 @@ pub(super) async fn check_dir_unused_by_running_groups(
 /// Detected modality & diffusion capabilities from a local core's `manifest.json` or diffusers
 /// `model_index.json` metadata (HyperFlare `#952`).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
-pub struct CoreModalityInfo {
+pub(super) struct CoreModalityInfo {
     /// `"diffusion"`, `"omni"`, or `"text"`.
     pub modality: &'static str,
     /// Metadata file that provided this capability classification

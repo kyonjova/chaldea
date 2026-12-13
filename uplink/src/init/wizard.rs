@@ -12,7 +12,7 @@ use super::*;
 
 /// Optional feature sections that can be added non-destructively when upgrading an existing `uplink.toml`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum UnsetFeature {
+pub(super) enum UnsetFeature {
     Topology,
     Tls,
     Notify,
@@ -55,7 +55,7 @@ impl UnsetFeature {
 
 /// Summary of an existing `uplink.toml` table for non-destructive upgrades and `chaldea doctor`.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ConfigUpgradeReport {
+pub(super) struct ConfigUpgradeReport {
     pub existing_schema_version: Option<u32>,
     pub needs_schema_bump: bool,
     pub configured_sections: Vec<&'static str>,

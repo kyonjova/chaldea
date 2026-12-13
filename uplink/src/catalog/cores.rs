@@ -54,7 +54,7 @@ pub fn parse_hf_link(raw: &str) -> Option<(String, Option<String>)> {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct CoreBranchClass {
+pub(super) struct CoreBranchClass {
     pub platform: String,
     pub tp_size: Option<u32>,
     pub archive: bool,
@@ -433,7 +433,7 @@ pub(super) fn apply_recipe_modality(entry: &mut CoreRepoEntry, index: &HashMap<S
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
-pub struct RecommendedRunFlags {
+pub(super) struct RecommendedRunFlags {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub embedding_table_storage: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -606,7 +606,7 @@ pub(super) fn parse_flags_from_command(text: &str, flags: &mut RecommendedRunFla
 }
 
 /// Find cluster nodes whose GPUs are currently free (not held by a running group), ordered by name.
-pub fn free_cluster_nodes(store: &Store) -> Vec<String> {
+fn free_cluster_nodes(store: &Store) -> Vec<String> {
     let live = store.live();
     let Some(nodes) = live["nodes"].as_object() else {
         return Vec::new();

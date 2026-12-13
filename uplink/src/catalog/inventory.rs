@@ -284,7 +284,7 @@ const FP_METADATA_FILES: &[&str] = &[
 /// byte sizes (`<10ms` even on 400 GB checkpoints). Equality indicates identical whitelisted
 /// metadata and shard sizes (not arbitrary auxiliary files like READMEs).
 #[derive(Clone, Debug, Default, Serialize, PartialEq, Eq)]
-pub struct CoreFingerprint {
+pub(super) struct CoreFingerprint {
     /// Full 64-hex SHA-256 over metadata file contents + sorted weight shard `(rel_path, bytes)`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub fingerprint: Option<String>,

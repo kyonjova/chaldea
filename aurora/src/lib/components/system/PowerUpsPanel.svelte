@@ -1,5 +1,5 @@
 <script lang="ts">
-	import { onDestroy, onMount } from 'svelte';
+	import { onMount } from 'svelte';
 	import {
 		BatteryCharging,
 		RefreshCw,
@@ -7,6 +7,8 @@
 	} from '@lucide/svelte';
 	import { cluster } from '$lib/stores/cluster.svelte';
 	import type { AuroraPowerJob, AuroraPowerStatus, UplinkUpsStatus } from '$lib/types';
+
+	let { active = true }: { active?: boolean } = $props();
 
 	// UPS & Aurora Wake / Graceful Power-Cycle state
 	let auroraPower = $state<AuroraPowerStatus | null>(null);
@@ -19,7 +21,6 @@
 		active_groups: string[];
 		active_services: string[];
 	} | null>(null);
-	let powerPollTimer: ReturnType<typeof setInterval> | null = null;
 
 	let primaryPowerTarget = $derived(auroraPower?.targets?.[0] ?? null);
 	let powerJobActive = $derived(
@@ -33,30 +34,10 @@
 		]);
 		if (pRes?.ok) {
 			auroraPower = (await pRes.json()) as AuroraPowerStatus;
-			if (auroraPower.job && !['succeeded', 'failed'].includes(auroraPower.job.phase)) {
-				ensurePowerPolling();
-			}
 		}
 		if (uRes?.ok) {
 			uplinkUps = (await uRes.json()) as UplinkUpsStatus;
 		}
-	}
-
-	function ensurePowerPolling() {
-		if (powerPollTimer) return;
-		powerPollTimer = setInterval(async () => {
-			const res = await fetch('/api/aurora/power').catch(() => null);
-			if (res?.ok) {
-				auroraPower = (await res.json()) as AuroraPowerStatus;
-				if (!auroraPower.job || ['succeeded', 'failed'].includes(auroraPower.job.phase)) {
-					if (powerPollTimer) {
-						clearInterval(powerPollTimer);
-						powerPollTimer = null;
-					}
-					void loadUpsAndPower();
-				}
-			}
-		}, 2000);
 	}
 
 	async function triggerAuroraWake() {
@@ -78,7 +59,6 @@
 			}
 			if (auroraPower && data.job) auroraPower = { ...auroraPower, job: data.job };
 			cluster.pushToast('ok', 'UPS wake cycle dispatched — polling for Uplink boot');
-			ensurePowerPolling();
 		} finally {
 			upsBusy = false;
 		}
@@ -119,7 +99,6 @@
 			}
 			if (auroraPower && data.job) auroraPower = { ...auroraPower, job: data.job };
 			cluster.pushToast('warn', 'Graceful fleet power-cycle started (Shutdown → UPS Cycle → Boot)');
-			ensurePowerPolling();
 		} finally {
 			upsBusy = false;
 		}
@@ -137,11 +116,23 @@
 		void loadUpsAndPower();
 	});
 
-	onDestroy(() => {
-		if (powerPollTimer) {
-			clearInterval(powerPollTimer);
-			powerPollTimer = null;
-		}
+	$effect(() => {
+		if (!active || !powerJobActive) return;
+		let cancelled = false;
+		const timer = setInterval(async () => {
+			const res = await fetch('/api/aurora/power').catch(() => null);
+			if (cancelled || !res?.ok) return;
+			const next = (await res.json()) as AuroraPowerStatus;
+			if (cancelled) return;
+			auroraPower = next;
+			if (!next.job || ['succeeded', 'failed'].includes(next.job.phase)) {
+				void loadUpsAndPower();
+			}
+		}, 2000);
+		return () => {
+			cancelled = true;
+			clearInterval(timer);
+		};
 	});
 </script>
 
