@@ -1,6 +1,7 @@
 <script lang="ts">
 	import { onMount, untrack } from 'svelte';
 	import { apiPost, fetchJsonOrNull } from '$lib/api';
+	import StatusBadge from '$lib/components/StatusBadge.svelte';
 	import { subscribeNodeLogs, type SseHandle } from '$lib/sse';
 	import {
 		Package,
@@ -357,12 +358,9 @@
 							</span>
 						{/if}
 						{#if flareParity}
-							<span
-								class="rounded-full px-2 py-0.5 font-mono text-[10px] font-semibold uppercase"
-								style="background: color-mix(in srgb, {flareParity.parity_ok ? 'var(--c-ok)' : 'var(--c-amber)'} 16%, var(--c-bg)); color: {flareParity.parity_ok ? 'var(--c-ok)' : 'var(--c-amber)'}"
-							>
+							<StatusBadge tone={flareParity.parity_ok ? 'ok' : 'amber'} size="xs" mono>
 								{flareParity.parity_ok ? 'Fleet Parity: MATCH' : 'Fleet Parity: DRIFT'}
-							</span>
+							</StatusBadge>
 						{/if}
 					</div>
 					<p class="text-xs" style="color: var(--c-muted)">
@@ -748,27 +746,17 @@
 							{#if rem.remote_core_sha}
 								<strong style="color: var(--c-text)">{rem.remote_core_sha}</strong>
 								{#if rem.core_update_available === false}
-									<span
-										class="rounded-full px-2 py-0.5 text-[10px] font-semibold uppercase"
-										style="background: color-mix(in srgb, var(--c-ok) 16%, var(--c-bg)); color: var(--c-ok)"
-									>
-										Up to date
-									</span>
+									<StatusBadge tone="ok" size="xs">Up to date</StatusBadge>
 								{:else if rem.core_update_available === true}
-									<span
-										class="rounded-full px-2 py-0.5 text-[10px] font-semibold uppercase"
-										style="background: color-mix(in srgb, var(--c-amber) 18%, var(--c-bg)); color: var(--c-amber)"
-									>
-										Update available
-									</span>
+									<StatusBadge tone="amber" size="xs">Update available</StatusBadge>
 								{:else}
-									<span
-										class="rounded-full px-2 py-0.5 text-[10px] font-semibold uppercase"
-										style="background: color-mix(in srgb, var(--c-border) 25%, var(--c-bg)); color: var(--c-muted)"
+									<StatusBadge
+										tone="muted"
+										size="xs"
 										title="One or more Sparks did not report a core SHA — see mismatches below"
 									>
 										Partial fleet data
-									</span>
+									</StatusBadge>
 								{/if}
 							{:else if rem.core_remote_error}
 								<span style="color: var(--c-amber)" title={rem.core_remote_error}>remote unreachable</span>

@@ -19,6 +19,8 @@
 		Trash2
 	} from '@lucide/svelte';
 	import { apiGet, apiPost, fetchJsonOrNull } from '$lib/api';
+	import ModalShell from '$lib/components/ModalShell.svelte';
+	import StatusBadge from '$lib/components/StatusBadge.svelte';
 	import { fmtBytes } from '$lib/format';
 	import { subscribeJobStream, type SseHandle } from '$lib/sse';
 	import { cluster } from '$lib/stores/cluster.svelte';
@@ -496,13 +498,9 @@
 						<div class="flex flex-wrap items-center gap-1.5 font-mono text-sm font-bold" style="color: var(--c-text)">
 							<span>{ins.repo.repository}</span>
 							{#if ins.repo.modality === 'diffusion'}
-								<span class="rounded-full px-2 py-0.5 text-[10px] font-semibold uppercase" style="background: color-mix(in srgb, var(--c-violet) 18%, transparent); color: var(--c-violet)">
-									Diffusion
-								</span>
+								<StatusBadge tone="violet" size="xs">Diffusion</StatusBadge>
 							{:else if ins.repo.modality === 'omni'}
-								<span class="rounded-full px-2 py-0.5 text-[10px] font-semibold uppercase" style="background: color-mix(in srgb, var(--c-cyan) 18%, transparent); color: var(--c-cyan)">
-									Omni
-								</span>
+								<StatusBadge tone="cyan" size="xs">Omni</StatusBadge>
 							{/if}
 						</div>
 						<div class="mt-0.5 flex flex-wrap gap-2" style="color: var(--c-muted)">
@@ -721,13 +719,9 @@
 									{repo.source_name}
 								</span>
 								{#if repo.modality === 'diffusion'}
-									<span class="shrink-0 rounded-full px-2 py-0.5 text-[10px] font-semibold uppercase" style="background: color-mix(in srgb, var(--c-violet) 18%, transparent); color: var(--c-violet)">
-										Diffusion
-									</span>
+									<StatusBadge tone="violet" size="xs" class="shrink-0">Diffusion</StatusBadge>
 								{:else if repo.modality === 'omni'}
-									<span class="shrink-0 rounded-full px-2 py-0.5 text-[10px] font-semibold uppercase" style="background: color-mix(in srgb, var(--c-cyan) 18%, transparent); color: var(--c-cyan)">
-										Omni
-									</span>
+									<StatusBadge tone="cyan" size="xs" class="shrink-0">Omni</StatusBadge>
 								{/if}
 								{#if repo.gated}
 									<span class="shrink-0 rounded px-1.5 py-0.5 text-[10px] font-semibold" style="background: color-mix(in srgb, var(--c-amber) 18%, transparent); color: var(--c-amber)">
@@ -843,35 +837,24 @@
 							<h2 class="text-sm font-bold" style="color: var(--c-text)">{r.served_model_name}</h2>
 							<span class="font-mono text-xs" style="color: var(--c-muted)">({r.alias})</span>
 							{#if r.modality === 'diffusion'}
-								<span class="rounded-full px-2 py-0.5 text-[10px] font-semibold uppercase" style="background: color-mix(in srgb, var(--c-violet) 18%, transparent); color: var(--c-violet)">
-									Diffusion
-								</span>
+								<StatusBadge tone="violet" size="xs">Diffusion</StatusBadge>
 							{:else if r.modality === 'omni'}
-								<span class="rounded-full px-2 py-0.5 text-[10px] font-semibold uppercase" style="background: color-mix(in srgb, var(--c-cyan) 18%, transparent); color: var(--c-cyan)">
-									Omni
-								</span>
+								<StatusBadge tone="cyan" size="xs">Omni</StatusBadge>
 							{/if}
 							<span class="inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[10px] font-semibold uppercase" style={sourceBadgeStyle(r.source_kind)}>
 								<GitBranch class="h-3 w-3" />
 								{r.source_kind === 'main' && r.source_name !== 'main' ? r.source_name : r.source_kind}
 							</span>
-							<span
-								class="rounded-full px-2 py-0.5 text-[10px] font-semibold uppercase"
-								style="
-									background: {r.local_status === 'up_to_date'
-									? 'color-mix(in srgb, var(--c-ok) 18%, transparent)'
+							<StatusBadge
+								tone={r.local_status === 'up_to_date'
+									? 'ok'
 									: r.local_status === 'update_available'
-										? 'color-mix(in srgb, var(--c-amber) 18%, transparent)'
-										: 'var(--c-bg)'};
-									color: {r.local_status === 'up_to_date'
-									? 'var(--c-ok)'
-									: r.local_status === 'update_available'
-										? 'var(--c-amber)'
-										: 'var(--c-muted)'};
-								"
+										? 'amber'
+										: 'muted'}
+								size="xs"
 							>
 								{r.local_status.replaceAll('_', ' ')}
-							</span>
+							</StatusBadge>
 						</div>
 						<div class="flex flex-wrap gap-3 font-mono text-[11px]" style="color: var(--c-muted)">
 							<span>{r.repository}@{r.revision}</span>
@@ -1247,13 +1230,7 @@
 
 <!-- Confirm Delete Modal (with dry-run preview) -->
 {#if deleteTarget}
-	<div
-		class="fixed inset-0 z-50 flex items-end justify-center bg-black/70 p-0 backdrop-blur-[2px] sm:items-center sm:p-4"
-		role="dialog"
-		aria-modal="true"
-	>
-		<button type="button" class="fixed inset-0 cursor-default" aria-label="Close" onclick={closeDeleteModal}></button>
-		<div class="cockpit-card relative z-10 w-full rounded-t-2xl p-5 sm:max-w-lg sm:rounded-xl">
+	<ModalShell open={true} onclose={closeDeleteModal} panelClass="p-5 sm:max-w-lg">
 			<h2 class="text-base font-bold" style="color: var(--c-text)">Delete {deleteTarget.label}?</h2>
 			<p class="mt-2 text-xs leading-relaxed" style="color: var(--c-subtext)">
 				This permanently removes <code class="font-mono">{deleteTarget.dir_name}</code> from
@@ -1323,19 +1300,12 @@
 					{deleting ? 'Deleting…' : 'Confirm Delete'}
 				</button>
 			</div>
-		</div>
-	</div>
+	</ModalShell>
 {/if}
 
 <!-- Confirm Relocate Modal (with dry-run preview) -->
 {#if relocateTarget}
-	<div
-		class="fixed inset-0 z-50 flex items-end justify-center bg-black/70 p-0 backdrop-blur-[2px] sm:items-center sm:p-4"
-		role="dialog"
-		aria-modal="true"
-	>
-		<button type="button" class="fixed inset-0 cursor-default" aria-label="Close" onclick={closeRelocateModal}></button>
-		<div class="cockpit-card relative z-10 w-full rounded-t-2xl p-5 sm:max-w-lg sm:rounded-xl">
+	<ModalShell open={true} onclose={closeRelocateModal} panelClass="p-5 sm:max-w-lg">
 			<h2 class="text-base font-bold" style="color: var(--c-text)">
 				{relocateTarget.destination === 'cold_storage'
 					? `Archive ${relocateTarget.dir_name} to NFS?`
@@ -1428,6 +1398,5 @@
 							: 'Confirm Move'}
 				</button>
 			</div>
-		</div>
-	</div>
+	</ModalShell>
 {/if}

@@ -1,5 +1,6 @@
 <script lang="ts">
 	import { AlertTriangle, ArrowRightLeft, OctagonAlert, X } from '@lucide/svelte';
+	import ModalShell from '$lib/components/ModalShell.svelte';
 	import { cluster } from '$lib/stores/cluster.svelte';
 
 	function close() {
@@ -9,14 +10,7 @@
 
 {#if cluster.confirmModal}
 	{@const modal = cluster.confirmModal}
-	<div
-		class="fixed inset-0 z-50 flex items-end justify-center bg-black/70 p-0 backdrop-blur-[2px] sm:items-center sm:p-4"
-		role="dialog"
-		aria-modal="true"
-	>
-		<button type="button" class="fixed inset-0 cursor-default" aria-label="Close" onclick={close}></button>
-
-		<div class="cockpit-card relative z-10 w-full rounded-t-2xl p-5 sm:max-w-md sm:rounded-xl">
+	<ModalShell open={true} onclose={close} panelClass="p-5 sm:max-w-md">
 			<div class="flex items-start justify-between gap-3">
 				<div class="flex items-center gap-2.5">
 					{#if modal.kind === 'busy-stop' || (modal.kind === 'switch' && modal.busy)}
@@ -176,6 +170,5 @@
 					</button>
 				{/if}
 			</div>
-		</div>
-	</div>
+	</ModalShell>
 {/if}

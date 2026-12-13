@@ -20,6 +20,7 @@
 		XCircle
 	} from '@lucide/svelte';
 	import CommandBuilderModal from '$lib/components/CommandBuilderModal.svelte';
+	import StatusBadge from '$lib/components/StatusBadge.svelte';
 	import { apiDelete, apiPost, fetchJsonOrNull } from '$lib/api';
 	import { fmtTps } from '$lib/format';
 	import { cluster } from '$lib/stores/cluster.svelte';
@@ -528,19 +529,9 @@
 								></span>
 								<h2 class="text-base font-bold" style="color: var(--c-text)">{g.name}</h2>
 
-								<span
-									class="rounded-full px-2 py-0.5 text-[11px] font-semibold uppercase"
-									style="
-										background: {isServing
-										? 'color-mix(in srgb, var(--c-ok) 18%, transparent)'
-										: isRunning
-											? 'color-mix(in srgb, var(--c-amber) 18%, transparent)'
-											: 'var(--c-surface-alt)'};
-										color: {isServing ? 'var(--c-ok)' : isRunning ? 'var(--c-amber)' : 'var(--c-muted)'};
-									"
-								>
+								<StatusBadge tone={isServing ? 'ok' : isRunning ? 'amber' : 'muted'}>
 									{isServing ? 'Serving' : isRunning ? 'Loading' : 'Stopped'}
-								</span>
+								</StatusBadge>
 
 								{#if isRunning}
 									<span

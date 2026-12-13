@@ -14,6 +14,8 @@
 		X
 	} from '@lucide/svelte';
 	import { apiDelete, apiPost, fetchJsonOrNull } from '$lib/api';
+	import ModalShell from '$lib/components/ModalShell.svelte';
+	import StatusBadge from '$lib/components/StatusBadge.svelte';
 	import { cluster } from '$lib/stores/cluster.svelte';
 	import type { CreateServiceRequest, ServiceStatus } from '$lib/types';
 
@@ -243,17 +245,9 @@
 						Full Stack (Flare + ComfyUI)
 					</span>
 					{#if comfyState}
-						<span
-							class="rounded-full px-2 py-0.5 text-[11px] font-semibold uppercase"
-							style="
-								background: {comfyState.state === 'ready'
-								? 'color-mix(in srgb, var(--c-ok) 18%, transparent)'
-								: 'var(--c-surface-alt)'};
-								color: {comfyState.state === 'ready' ? 'var(--c-ok)' : 'var(--c-muted)'};
-							"
-						>
+						<StatusBadge tone={comfyState.state === 'ready' ? 'ok' : 'muted'}>
 							ComfyUI: {comfyState.state}{comfyState.busy ? ` (${comfyState.running} active)` : ''}
-						</span>
+						</StatusBadge>
 					{/if}
 				</div>
 				<p class="text-xs" style="color: var(--c-muted)">
@@ -502,21 +496,12 @@
 </div>
 
 <!-- Add Dynamic Service Modal -->
-{#if addOpen}
-	<div
-		class="fixed inset-0 z-50 flex items-end justify-center bg-black/70 p-0 backdrop-blur-[2px] sm:items-center sm:p-4"
-		role="dialog"
-		aria-modal="true"
-		aria-label="Register Service"
-	>
-		<button
-			type="button"
-			class="fixed inset-0 cursor-default"
-			aria-label="Close"
-			onclick={() => (addOpen = false)}
-		></button>
-
-		<div class="cockpit-card relative z-10 flex max-h-[90dvh] w-full flex-col overflow-hidden rounded-t-2xl sm:max-w-lg sm:rounded-xl">
+<ModalShell
+	open={addOpen}
+	onclose={() => (addOpen = false)}
+	ariaLabel="Register Service"
+	panelClass="flex max-h-[90dvh] flex-col overflow-hidden sm:max-w-lg"
+>
 			<div
 				class="flex items-center justify-between border-b px-4 py-3"
 				style="border-color: color-mix(in srgb, var(--c-border) 45%, transparent)"
@@ -684,6 +669,4 @@
 					</button>
 				</div>
 			</form>
-		</div>
-	</div>
-{/if}
+</ModalShell>

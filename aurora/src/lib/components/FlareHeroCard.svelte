@@ -1,6 +1,7 @@
 <script lang="ts">
 	import { Activity, Image, Layers, Radio, Square, Terminal, Zap } from '@lucide/svelte';
 	import { apiPost } from '$lib/api';
+	import StatusBadge from '$lib/components/StatusBadge.svelte';
 	import { fmtBytes, fmtRateBps, fmtTokens, fmtTps, fmtUptime } from '$lib/format';
 	import { cluster } from '$lib/stores/cluster.svelte';
 	import type { PingResult } from '$lib/types';
@@ -76,42 +77,19 @@
 					✦ Flare Engine
 				</span>
 				{#if group}
-					<span
-						class="rounded-full px-2 py-0.5 text-[11px] font-semibold uppercase"
-						style="
-							background: {group.serving
-							? 'color-mix(in srgb, var(--c-ok) 18%, transparent)'
-							: 'color-mix(in srgb, var(--c-amber) 18%, transparent)'};
-							color: {group.serving ? 'var(--c-ok)' : 'var(--c-amber)'};
-						"
-					>
+					<StatusBadge tone={group.serving ? 'ok' : 'amber'}>
 						{group.serving ? 'Serving' : 'Loading'}
-					</span>
+					</StatusBadge>
 					<span class="cockpit-pill px-2 py-0.5 font-mono text-[11px]" style="color: var(--c-subtext)">
 						TP{group.ranks?.length || 1}
 					</span>
 					{#if isPureDiffusion}
-						<span
-							class="rounded-full px-2 py-0.5 text-[11px] font-semibold uppercase"
-							style="background: color-mix(in srgb, var(--c-violet) 18%, transparent); color: var(--c-violet)"
-						>
-							Diffusion
-						</span>
+						<StatusBadge tone="violet">Diffusion</StatusBadge>
 					{:else if isOmni}
-						<span
-							class="rounded-full px-2 py-0.5 text-[11px] font-semibold uppercase"
-							style="background: color-mix(in srgb, var(--c-cyan) 18%, transparent); color: var(--c-cyan)"
-						>
-							Omni
-						</span>
+						<StatusBadge tone="cyan">Omni</StatusBadge>
 					{/if}
 					{#if detail?.model?.image_editing}
-						<span
-							class="rounded-full px-2 py-0.5 font-mono text-[10px] font-semibold uppercase"
-							style="background: color-mix(in srgb, var(--c-ok) 15%, transparent); color: var(--c-ok)"
-						>
-							Edit
-						</span>
+						<StatusBadge tone="ok" size="xs" mono>Edit</StatusBadge>
 					{/if}
 					{#if detail?.model?.default_resolution}
 						<span class="cockpit-pill px-2 py-0.5 font-mono text-[11px]" style="color: var(--c-subtext)">

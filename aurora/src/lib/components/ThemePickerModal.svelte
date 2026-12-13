@@ -1,36 +1,17 @@
 <script lang="ts">
 	import { Check, Palette, X } from '@lucide/svelte';
+	import ModalShell from '$lib/components/ModalShell.svelte';
 	import { cluster } from '$lib/stores/cluster.svelte';
 	import { THEMES } from '$lib/themes';
-
-	function handleKeydown(e: KeyboardEvent) {
-		if (!cluster.themeModalOpen) return;
-		if (e.key === 'Escape') {
-			e.preventDefault();
-			cluster.cancelThemePicker();
-		}
-	}
 </script>
 
-<svelte:window onkeydown={handleKeydown} />
-
-{#if cluster.themeModalOpen}
-	<div
-		class="fixed inset-0 z-50 flex items-end justify-center bg-black/65 p-0 backdrop-blur-[2px] sm:items-center sm:p-4"
-		role="dialog"
-		aria-modal="true"
-		aria-label="Color Themes"
-	>
-		<button
-			type="button"
-			class="fixed inset-0 cursor-default"
-			aria-label="Close theme picker"
-			onclick={() => cluster.cancelThemePicker()}
-		></button>
-
-		<div
-			class="cockpit-card relative z-10 flex max-h-[88dvh] w-full flex-col overflow-hidden rounded-t-2xl sm:max-w-3xl sm:rounded-xl"
-		>
+<ModalShell
+	open={cluster.themeModalOpen}
+	onclose={() => cluster.cancelThemePicker()}
+	ariaLabel="Color Themes"
+	backdropClass="bg-black/65"
+	panelClass="flex max-h-[88dvh] flex-col overflow-hidden sm:max-w-3xl"
+>
 			<div
 				class="flex items-center justify-between border-b px-4 py-3"
 				style="border-color: color-mix(in srgb, var(--c-border) 45%, transparent)"
@@ -109,6 +90,4 @@
 					Cancel
 				</button>
 			</div>
-		</div>
-	</div>
-{/if}
+</ModalShell>

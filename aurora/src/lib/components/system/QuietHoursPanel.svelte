@@ -10,6 +10,7 @@
 		Sunrise
 	} from '@lucide/svelte';
 	import { apiPost, fetchJsonOrNull } from '$lib/api';
+	import StatusBadge from '$lib/components/StatusBadge.svelte';
 	import { cluster } from '$lib/stores/cluster.svelte';
 	import { fmtDateTime } from '$lib/format';
 	import type {
@@ -234,42 +235,18 @@
 							Scheduled Quiet Hours
 						</span>
 						{#if qhStatus}
-							{#if qhStatus.running}
-								<span
-									class="rounded-full px-2.5 py-0.5 font-mono text-[11px] font-semibold uppercase"
-									style="background: color-mix(in srgb, var(--c-amber) 18%, transparent); color: var(--c-amber)"
-								>
-									Unloading…
-								</span>
-							{:else if qhStatus.snoozed}
-								<span
-									class="rounded-full px-2.5 py-0.5 font-mono text-[11px] font-semibold uppercase"
-									style="background: color-mix(in srgb, var(--c-amber) 18%, transparent); color: var(--c-amber)"
-								>
-									Snoozed once
-								</span>
-							{:else if qhStatus.in_window}
-								<span
-									class="rounded-full px-2.5 py-0.5 font-mono text-[11px] font-semibold uppercase"
-									style="background: color-mix(in srgb, var(--c-cyan) 18%, transparent); color: var(--c-cyan)"
-								>
-									Active now
-								</span>
-							{:else if qhStatus.config.enabled}
-								<span
-									class="rounded-full px-2.5 py-0.5 font-mono text-[11px] font-semibold uppercase"
-									style="background: color-mix(in srgb, var(--c-ok) 18%, transparent); color: var(--c-ok)"
-								>
-									Scheduled
-								</span>
-							{:else}
-								<span
-									class="rounded-full px-2.5 py-0.5 font-mono text-[11px] font-semibold uppercase"
-									style="background: var(--c-surface-alt); color: var(--c-muted)"
-								>
-									Disabled
-								</span>
-							{/if}
+							{@const qhBadge = qhStatus.running
+								? { tone: 'amber' as const, label: 'Unloading…' }
+								: qhStatus.snoozed
+									? { tone: 'amber' as const, label: 'Snoozed once' }
+									: qhStatus.in_window
+										? { tone: 'cyan' as const, label: 'Active now' }
+										: qhStatus.config.enabled
+											? { tone: 'ok' as const, label: 'Scheduled' }
+											: { tone: 'muted' as const, label: 'Disabled' }}
+							<StatusBadge tone={qhBadge.tone} size="md" mono>
+								{qhBadge.label}
+							</StatusBadge>
 						{/if}
 					</div>
 					<p class="text-xs" style="color: var(--c-muted)">

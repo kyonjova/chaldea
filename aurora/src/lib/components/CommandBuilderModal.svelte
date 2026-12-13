@@ -14,6 +14,7 @@
 		X
 	} from '@lucide/svelte';
 	import { apiGet, apiPost, fetchJsonOrNull } from '$lib/api';
+	import ModalShell from '$lib/components/ModalShell.svelte';
 	import { fmtBytes } from '$lib/format';
 	import { cluster } from '$lib/stores/cluster.svelte';
 	import type {
@@ -351,16 +352,12 @@
 	}
 </script>
 
-{#if open}
-	<div
-		class="fixed inset-0 z-50 flex items-end justify-center bg-black/70 p-0 backdrop-blur-[2px] sm:items-center sm:p-4"
-		role="dialog"
-		aria-modal="true"
-		aria-label="Orbit Command Builder"
-	>
-		<button type="button" class="fixed inset-0 cursor-default" aria-label="Close" onclick={() => (open = false)}></button>
-
-		<div class="cockpit-card relative z-10 flex max-h-[92dvh] w-full flex-col overflow-hidden rounded-t-2xl sm:max-w-2xl sm:rounded-xl">
+<ModalShell
+	{open}
+	onclose={() => (open = false)}
+	ariaLabel="Orbit Command Builder"
+	panelClass="flex max-h-[92dvh] flex-col overflow-hidden sm:max-w-2xl"
+>
 			<div
 				class="flex items-center justify-between border-b px-4 py-3"
 				style="border-color: color-mix(in srgb, var(--c-border) 45%, transparent)"
@@ -788,6 +785,4 @@
 					Launch
 				</button>
 			</div>
-		</div>
-	</div>
-{/if}
+</ModalShell>

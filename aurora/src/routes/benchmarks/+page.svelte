@@ -16,6 +16,7 @@
 		Zap
 	} from '@lucide/svelte';
 	import { apiPost, fetchJsonOrNull } from '$lib/api';
+	import StatusBadge from '$lib/components/StatusBadge.svelte';
 	import { subscribeJobStream, type SseHandle } from '$lib/sse';
 	import { cluster } from '$lib/stores/cluster.svelte';
 	import { fmtTs } from '$lib/format';
@@ -602,23 +603,15 @@
 									<Gauge class="h-3.5 w-3.5" />
 									Run #{run.id}
 								</span>
-								<span
-									class="rounded-full px-2 py-0.5 text-[11px] font-semibold uppercase"
-									style="
-										background: {run.state === 'succeeded'
-										? 'color-mix(in srgb, var(--c-ok) 18%, transparent)'
+								<StatusBadge
+									tone={run.state === 'succeeded'
+										? 'ok'
 										: run.state === 'running'
-											? 'color-mix(in srgb, var(--c-amber) 18%, transparent)'
-											: 'color-mix(in srgb, var(--c-crimson) 18%, transparent)'};
-										color: {run.state === 'succeeded'
-										? 'var(--c-ok)'
-										: run.state === 'running'
-											? 'var(--c-amber)'
-											: 'var(--c-crimson)'};
-									"
+											? 'amber'
+											: 'crimson'}
 								>
 									{run.state}
-								</span>
+								</StatusBadge>
 								<span class="cockpit-pill px-2 py-0.5 font-mono text-[11px]" style="color: var(--c-subtext)">
 									{run.profile} · {run.suites.join(', ')}
 								</span>
