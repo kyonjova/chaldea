@@ -1,6 +1,7 @@
 //! `chaldea top`: terminal operator console for a Flare cluster backed by Uplink.
 
 pub mod client;
+mod input;
 pub mod render;
 pub mod state;
 pub mod term;
@@ -20,11 +21,8 @@ use crate::config::Config;
 use self::client::{ClientEvent, UplinkClient};
 use self::render::{RenderCtx, render_frame};
 use self::state::{ClusterState, ConfirmAction, LogsPane, Modal, demo_state};
-use self::term::{Key, RawTerminal, is_tty, take_resized, terminal_size};
-use self::theme::{
-    CapStyle, THEMES, Theme, find_theme, next_theme_name, persist_prefs, resolve_caps,
-    resolve_theme,
-};
+use self::term::{RawTerminal, is_tty, take_resized, terminal_size};
+use self::theme::{CapStyle, THEMES, Theme, resolve_caps, resolve_theme};
 
 pub struct TopOptions {
     pub url: Option<String>,
@@ -703,638 +701,54 @@ impl UiLoop {
             service_id,
         });
     }
-
-    /// Returns `false` when the user quits.
-    fn handle_key(&mut self, key: Key, tx: &mpsc::Sender<ActionReq>) -> bool {
-        if key == Key::CtrlC {
-            return false;
-        }
-        match self.modal.take() {
-            Some(Modal::Models { mut selected }) => {
-                let len = self.state.saved_groups.len();
-                match key {
-                    Key::Esc | Key::Char('q') | Key::Char('m') => return true,
-                    Key::Up | Key::Char('k') => {
-                        if len > 0 {
-                            selected = selected.saturating_sub(1);
-                        }
-                        self.modal = Some(Modal::Models { selected });
-                    }
-                    Key::Down | Key::Char('j') => {
-                        if len > 0 {
-                            selected = (selected + 1).min(len - 1);
-                        }
-                        self.modal = Some(Modal::Models { selected });
-                    }
-                    Key::Enter => {
-                        if let Some(target) = self.state.saved_groups.get(selected).cloned() {
-                            if target.state == "running" {
-                                self.set_toast(
-                                    format!("{} is already running", target.name),
-                                    false,
-                                );
-                            } else {
-                                let running_others: Vec<String> = self
-                                    .state
-                                    .saved_groups
-                                    .iter()
-                                    .filter(|g| {
-                                        g.state == "running"
-                                            && g.name != target.name
-                                            && (target.nodes.is_empty()
-                                                || g.nodes.is_empty()
-                                                || g.nodes.iter().any(|n| target.nodes.contains(n)))
-                                    })
-                                    .map(|g| g.name.clone())
-                                    .collect();
-                                if running_others.is_empty() {
-                                    let _ = tx.try_send(ActionReq::Start { group: target.name });
-                                } else {
-                                    self.modal = Some(Modal::Confirm {
-                                        action: ConfirmAction::Switch {
-                                            to: target.name.clone(),
-                                            force: false,
-                                        },
-                                        title: "SWITCH MODEL".into(),
-                                        message: format!(
-                                            "Stop {} and start {}?",
-                                            running_others.join(", "),
-                                            target.name
-                                        ),
-                                        danger: false,
-                                        can_drain: true,
-                                    });
-                                }
-                            }
-                        }
-                    }
-                    Key::Char('s') | Key::Char('S') => {
-                        if let Some(target) = self.state.saved_groups.get(selected).cloned() {
-                            if target.state != "running" {
-                                self.set_toast(format!("{} is not running", target.name), true);
-                            } else {
-                                let _ = tx.try_send(ActionReq::Stop {
-                                    group: target.name,
-                                    force: false,
-                                    drain: false,
-                                });
-                            }
-                        }
-                    }
-                    Key::Char('i') | Key::Char('I') => {
-                        if len > 0 {
-                            self.modal = Some(Modal::ModelInfo { selected });
-                        } else {
-                            self.modal = Some(Modal::Models { selected });
-                        }
-                    }
-                    Key::Char('l') | Key::Char('L') => {
-                        if let Some(target) = self.state.saved_groups.get(selected).cloned() {
-                            let launch = target.launch.map(|l| l.id);
-                            self.open_logs(target.name, launch, tx);
-                        }
-                    }
-                    _ => self.modal = Some(Modal::Models { selected }),
-                }
-                true
-            }
-            Some(Modal::ModelInfo { mut selected }) => {
-                let len = self.state.saved_groups.len();
-                match key {
-                    Key::Esc | Key::Char('i') | Key::Char('I') | Key::Char('q') | Key::Enter => {
-                        self.modal = Some(Modal::Models { selected });
-                    }
-                    Key::Up | Key::Char('k') => {
-                        if len > 0 {
-                            selected = selected.saturating_sub(1);
-                        }
-                        self.modal = Some(Modal::ModelInfo { selected });
-                    }
-                    Key::Down | Key::Char('j') => {
-                        if len > 0 {
-                            selected = (selected + 1).min(len - 1);
-                        }
-                        self.modal = Some(Modal::ModelInfo { selected });
-                    }
-                    _ => self.modal = Some(Modal::ModelInfo { selected }),
-                }
-                true
-            }
-            Some(Modal::Services {
-                mut node_tab,
-                mut selected,
-            }) => {
-                let groups = self.state.service_node_groups();
-                let tab_count = groups.len();
-                if tab_count > 0 {
-                    node_tab = node_tab.min(tab_count - 1);
-                } else {
-                    node_tab = 0;
-                }
-                let col_len = groups.get(node_tab).map_or(0, |(_, v)| v.len());
-                if col_len > 0 {
-                    selected = selected.min(col_len - 1);
-                } else {
-                    selected = 0;
-                }
-                let active_svc = groups
-                    .get(node_tab)
-                    .and_then(|(_, v)| v.get(selected))
-                    .map(|s| (*s).clone());
-                match key {
-                    Key::Esc | Key::Char('q') | Key::Char('v') | Key::Char('V') => return true,
-                    Key::Left | Key::Char('[') => {
-                        if tab_count > 0 {
-                            node_tab = if node_tab == 0 {
-                                tab_count - 1
-                            } else {
-                                node_tab - 1
-                            };
-                            selected = 0;
-                        }
-                        self.modal = Some(Modal::Services { node_tab, selected });
-                    }
-                    Key::Right | Key::Char(']') | Key::Tab => {
-                        if tab_count > 0 {
-                            node_tab = (node_tab + 1) % tab_count;
-                            selected = 0;
-                        }
-                        self.modal = Some(Modal::Services { node_tab, selected });
-                    }
-                    Key::Up | Key::Char('k') => {
-                        if col_len > 0 {
-                            selected = selected.saturating_sub(1);
-                        }
-                        self.modal = Some(Modal::Services { node_tab, selected });
-                    }
-                    Key::Down | Key::Char('j') => {
-                        if col_len > 0 {
-                            selected = (selected + 1).min(col_len - 1);
-                        }
-                        self.modal = Some(Modal::Services { node_tab, selected });
-                    }
-                    Key::Enter => {
-                        if let Some(svc) = active_svc {
-                            if svc.driver == "monitor" {
-                                self.set_toast(
-                                    format!("{} is monitor-only (no start/stop)", svc.id),
-                                    true,
-                                );
-                            } else if svc.state == "stopped" {
-                                let _ = tx.try_send(ActionReq::ServiceStart { id: svc.id });
-                            } else {
-                                let _ = tx.try_send(ActionReq::ServiceStop {
-                                    id: svc.id,
-                                    force: false,
-                                });
-                            }
-                        }
-                    }
-                    Key::Char('l') | Key::Char('L') => {
-                        if let Some(svc) = active_svc {
-                            if svc.driver == "monitor" {
-                                self.set_toast(format!("{} has no log stream", svc.id), true);
-                            } else {
-                                self.open_service_logs(svc.id, tx);
-                            }
-                        }
-                    }
-                    _ => self.modal = Some(Modal::Services { node_tab, selected }),
-                }
-                true
-            }
-            Some(Modal::Benchmark { mut scroll }) => {
-                let bench_group = self.state.featured_group().map(|(n, _)| n.to_owned());
-                match key {
-                    Key::Esc | Key::Char('q') | Key::Char('b') | Key::Char('B') => return true,
-                    Key::Char('1') => {
-                        let _ = tx.try_send(ActionReq::RunBenchmark {
-                            group: bench_group,
-                            profile: "quick".into(),
-                            suites: vec!["smoke".into()],
-                            skip_gated: false,
-                        });
-                    }
-                    Key::Char('2') => {
-                        let _ = tx.try_send(ActionReq::RunBenchmark {
-                            group: bench_group,
-                            profile: "quick".into(),
-                            suites: vec!["all".into()],
-                            skip_gated: false,
-                        });
-                    }
-                    Key::Char('3') => {
-                        let _ = tx.try_send(ActionReq::RunBenchmark {
-                            group: bench_group,
-                            profile: "c1".into(),
-                            suites: vec!["decode".into()],
-                            skip_gated: false,
-                        });
-                    }
-                    Key::Char('4') => {
-                        let _ = tx.try_send(ActionReq::RunBenchmark {
-                            group: bench_group,
-                            profile: "standard".into(),
-                            suites: vec!["all".into()],
-                            skip_gated: false,
-                        });
-                    }
-                    Key::Char('5') => {
-                        let _ = tx.try_send(ActionReq::RunBenchmark {
-                            group: bench_group,
-                            profile: "standard".into(),
-                            suites: vec!["tetris".into()],
-                            skip_gated: false,
-                        });
-                    }
-                    Key::Char('6') => {
-                        let _ = tx.try_send(ActionReq::RunBenchmark {
-                            group: bench_group,
-                            profile: "standard".into(),
-                            suites: vec!["hotel".into()],
-                            skip_gated: false,
-                        });
-                    }
-                    Key::Char('7') => {
-                        let _ = tx.try_send(ActionReq::RunBenchmark {
-                            group: bench_group,
-                            profile: "standard".into(),
-                            suites: vec!["lavd".into()],
-                            skip_gated: false,
-                        });
-                    }
-                    Key::Char('8') => {
-                        let _ = tx.try_send(ActionReq::RunBenchmark {
-                            group: bench_group,
-                            profile: "standard".into(),
-                            suites: vec!["estonia".into()],
-                            skip_gated: false,
-                        });
-                    }
-                    Key::Char('9') => {
-                        let _ = tx.try_send(ActionReq::RunBenchmark {
-                            group: bench_group,
-                            profile: "standard".into(),
-                            suites: vec!["needle-checksum".into()],
-                            skip_gated: false,
-                        });
-                    }
-                    Key::Char('0') => {
-                        let _ = tx.try_send(ActionReq::RunBenchmark {
-                            group: bench_group,
-                            profile: "standard".into(),
-                            suites: vec!["tool-eval".into()],
-                            skip_gated: false,
-                        });
-                    }
-                    Key::Char('s') | Key::Char('S') => {
-                        let _ = tx.try_send(ActionReq::RunBenchmark {
-                            group: bench_group,
-                            profile: "quick".into(),
-                            suites: vec!["speed-bench".into()],
-                            skip_gated: true,
-                        });
-                    }
-                    Key::Char('t') | Key::Char('T') => {
-                        let _ = tx.try_send(ActionReq::RunBenchmark {
-                            group: bench_group,
-                            profile: "quick".into(),
-                            suites: vec!["speed-bench-throughput".into()],
-                            skip_gated: true,
-                        });
-                    }
-                    Key::Char('x') | Key::Char('X') => {
-                        let _ = tx.try_send(ActionReq::CancelBenchmark);
-                    }
-                    Key::Up | Key::Char('k') => scroll = scroll.saturating_sub(1),
-                    Key::Down | Key::Char('j') => scroll = scroll.saturating_add(1),
-                    Key::PageUp => scroll = scroll.saturating_sub(10),
-                    Key::PageDown => scroll = scroll.saturating_add(10),
-                    _ => {}
-                }
-                self.modal = Some(Modal::Benchmark { scroll });
-                true
-            }
-            Some(Modal::Help) => {
-                match key {
-                    Key::Esc
-                    | Key::Char('q')
-                    | Key::Char('h')
-                    | Key::Char('H')
-                    | Key::Char('?') => {
-                        return true;
-                    }
-                    Key::Char('t') | Key::Char('T') => {
-                        let cur_idx = THEMES
-                            .iter()
-                            .position(|t| t.name == self.theme.name)
-                            .unwrap_or(0);
-                        self.modal = Some(Modal::Themes {
-                            selected: cur_idx,
-                            original: self.theme.name.to_owned(),
-                        });
-                    }
-                    Key::Char('c') | Key::Char('C') => {
-                        self.caps = match self.caps {
-                            CapStyle::Round => CapStyle::Block,
-                            CapStyle::Block => CapStyle::Round,
-                        };
-                        persist_prefs(self.theme.name, self.caps);
-                        self.modal = Some(Modal::Help);
-                    }
-                    Key::Char('r') | Key::Char('R') => {
-                        self.state.reset_history();
-                        self.set_toast("Reset session peak counters", false);
-                        self.modal = Some(Modal::Help);
-                    }
-                    Key::Char('m') | Key::Char('M') => {
-                        let selected = self
-                            .state
-                            .saved_groups
-                            .iter()
-                            .position(|g| g.state == "running")
-                            .unwrap_or(0);
-                        self.modal = Some(Modal::Models { selected });
-                    }
-                    Key::Char('v') | Key::Char('V') => {
-                        self.modal = Some(Modal::Services {
-                            node_tab: 0,
-                            selected: 0,
-                        });
-                    }
-                    Key::Char('b') | Key::Char('B') => {
-                        self.modal = Some(Modal::Benchmark { scroll: 0 });
-                    }
-                    _ => self.modal = Some(Modal::Help),
-                }
-                true
-            }
-            Some(Modal::Themes {
-                mut selected,
-                original,
-            }) => {
-                let len = THEMES.len();
-                match key {
-                    Key::Esc | Key::Char('q') => {
-                        if let Some(t) = find_theme(&original) {
-                            self.theme = t;
-                        }
-                        self.modal = Some(Modal::Help);
-                    }
-                    Key::Up | Key::Char('k') => {
-                        if len > 0 {
-                            selected = if selected == 0 { len - 1 } else { selected - 1 };
-                            self.theme = &THEMES[selected];
-                        }
-                        self.modal = Some(Modal::Themes { selected, original });
-                    }
-                    Key::Down | Key::Char('j') => {
-                        if len > 0 {
-                            selected = (selected + 1) % len;
-                            self.theme = &THEMES[selected];
-                        }
-                        self.modal = Some(Modal::Themes { selected, original });
-                    }
-                    Key::Enter => {
-                        if let Some(t) = THEMES.get(selected) {
-                            self.theme = t;
-                            persist_prefs(t.name, self.caps);
-                            self.set_toast(format!("Theme set to {}", t.name), false);
-                        }
-                        self.modal = Some(Modal::Help);
-                    }
-                    _ => self.modal = Some(Modal::Themes { selected, original }),
-                }
-                true
-            }
-            Some(Modal::Confirm {
-                action,
-                title,
-                message,
-                danger,
-                can_drain,
-            }) => {
-                match key {
-                    Key::Char('d') | Key::Char('D') if can_drain => match action {
-                        ConfirmAction::Switch { to, .. } => {
-                            let _ = tx.try_send(ActionReq::Switch {
-                                to,
-                                force: false,
-                                drain: true,
-                            });
-                        }
-                        ConfirmAction::Stop { group, .. } => {
-                            let _ = tx.try_send(ActionReq::Stop {
-                                group,
-                                force: false,
-                                drain: true,
-                            });
-                        }
-                        ConfirmAction::ServiceStop { id, force } => {
-                            let _ = tx.try_send(ActionReq::ServiceStop { id, force });
-                        }
-                    },
-                    Key::Char('y') | Key::Char('Y') | Key::Enter => match action {
-                        ConfirmAction::Switch { to, force } => {
-                            let _ = tx.try_send(ActionReq::Switch {
-                                to,
-                                force,
-                                drain: false,
-                            });
-                        }
-                        ConfirmAction::Stop { group, force } => {
-                            let _ = tx.try_send(ActionReq::Stop {
-                                group,
-                                force,
-                                drain: false,
-                            });
-                        }
-                        ConfirmAction::ServiceStop { id, force } => {
-                            let _ = tx.try_send(ActionReq::ServiceStop { id, force });
-                        }
-                    },
-                    Key::Char('n') | Key::Char('N') | Key::Esc => {}
-                    _ => {
-                        self.modal = Some(Modal::Confirm {
-                            action,
-                            title,
-                            message,
-                            danger,
-                            can_drain,
-                        });
-                    }
-                }
-                true
-            }
-            None => match key {
-                Key::Char('q') | Key::Char('Q') => false,
-                Key::Esc => {
-                    if self.logs.is_some() {
-                        self.logs = None;
-                        let _ = tx.try_send(ActionReq::CloseLogs);
-                        true
-                    } else {
-                        false
-                    }
-                }
-                Key::Up | Key::Char('k') if self.logs.is_some() => {
-                    if let Some(log) = &mut self.logs {
-                        let visible_rows = self.last_rows.saturating_sub(24).max(6);
-                        let max_scroll = log.lines.len().saturating_sub(visible_rows);
-                        if log.follow {
-                            log.scroll = max_scroll;
-                            log.follow = false;
-                        }
-                        log.scroll = log.scroll.saturating_sub(1);
-                    }
-                    true
-                }
-                Key::Down | Key::Char('j') if self.logs.is_some() => {
-                    if let Some(log) = &mut self.logs {
-                        let visible_rows = self.last_rows.saturating_sub(24).max(6);
-                        let max_scroll = log.lines.len().saturating_sub(visible_rows);
-                        if log.follow {
-                            log.scroll = max_scroll;
-                            log.follow = false;
-                        }
-                        log.scroll = log.scroll.saturating_add(1).min(max_scroll);
-                    }
-                    true
-                }
-                Key::PageUp if self.logs.is_some() => {
-                    if let Some(log) = &mut self.logs {
-                        let visible_rows = self.last_rows.saturating_sub(24).max(6);
-                        let max_scroll = log.lines.len().saturating_sub(visible_rows);
-                        if log.follow {
-                            log.scroll = max_scroll;
-                            log.follow = false;
-                        }
-                        log.scroll = log.scroll.saturating_sub(10);
-                    }
-                    true
-                }
-                Key::PageDown if self.logs.is_some() => {
-                    if let Some(log) = &mut self.logs {
-                        let visible_rows = self.last_rows.saturating_sub(24).max(6);
-                        let max_scroll = log.lines.len().saturating_sub(visible_rows);
-                        if log.follow {
-                            log.scroll = max_scroll;
-                            log.follow = false;
-                        }
-                        log.scroll = log.scroll.saturating_add(10).min(max_scroll);
-                    }
-                    true
-                }
-                Key::Char('f') | Key::Char('F') if self.logs.is_some() => {
-                    if let Some(log) = &mut self.logs {
-                        let visible_rows = self.last_rows.saturating_sub(24).max(6);
-                        let max_scroll = log.lines.len().saturating_sub(visible_rows);
-                        log.follow = !log.follow;
-                        if log.follow {
-                            log.scroll = max_scroll;
-                        }
-                    }
-                    true
-                }
-                Key::Tab | Key::Char(']') => {
-                    self.state.select_next_group();
-                    true
-                }
-                Key::Char('[') => {
-                    self.state.select_prev_group();
-                    true
-                }
-                Key::Char(' ') | Key::Char('p') | Key::Char('P') => {
-                    self.paused = !self.paused;
-                    true
-                }
-                Key::Char('t') | Key::Char('T') => {
-                    let nxt = next_theme_name(self.theme.name);
-                    if let Some(t) = find_theme(nxt) {
-                        self.theme = t;
-                        persist_prefs(t.name, self.caps);
-                    }
-                    true
-                }
-                Key::Char('c') | Key::Char('C') => {
-                    self.caps = match self.caps {
-                        CapStyle::Round => CapStyle::Block,
-                        CapStyle::Block => CapStyle::Round,
-                    };
-                    persist_prefs(self.theme.name, self.caps);
-                    true
-                }
-                Key::Char('r') | Key::Char('R') => {
-                    self.state.reset_history();
-                    true
-                }
-                Key::Char('m') | Key::Char('M') => {
-                    let selected = self
-                        .state
-                        .saved_groups
-                        .iter()
-                        .position(|g| g.state == "running")
-                        .unwrap_or(0);
-                    self.modal = Some(Modal::Models { selected });
-                    true
-                }
-                Key::Char('v') | Key::Char('V') => {
-                    self.modal = Some(Modal::Services {
-                        node_tab: 0,
-                        selected: 0,
-                    });
-                    true
-                }
-                Key::Char('b') | Key::Char('B') => {
-                    self.modal = Some(Modal::Benchmark { scroll: 0 });
-                    true
-                }
-                Key::Char('h') | Key::Char('H') | Key::Char('?') => {
-                    self.modal = Some(Modal::Help);
-                    true
-                }
-                Key::Char('x') | Key::Char('X') => {
-                    if self
-                        .state
-                        .operation
-                        .as_ref()
-                        .is_some_and(|op| op.state == "running")
-                    {
-                        let _ = tx.try_send(ActionReq::CancelOperation);
-                    } else {
-                        self.set_toast("no operation is currently running", true);
-                    }
-                    true
-                }
-                Key::Char('l') | Key::Char('L') => {
-                    if self.logs.is_some() {
-                        self.logs = None;
-                        let _ = tx.try_send(ActionReq::CloseLogs);
-                    } else if let Some((name, grp)) = self.state.featured_group() {
-                        let group = name.to_owned();
-                        let launch = Some(grp.launch.clone());
-                        self.open_logs(group, launch, tx);
-                    } else if let Some(op) = self.state.operation.clone() {
-                        self.open_logs(op.group, op.launch, tx);
-                    } else {
-                        self.set_toast("no running group or recent operation to view logs", true);
-                    }
-                    true
-                }
-                _ => true,
-            },
-        }
-    }
 }
 
 #[cfg(test)]
 mod tests {
+    use super::term::Key;
+    use super::theme::find_theme;
     use super::*;
     use crate::config::Config;
     use crate::flare::Flare;
     use crate::keys::Keys;
     use std::path::PathBuf;
     use std::sync::Arc;
+
+    #[test]
+    fn root_x_cancels_running_operation_or_benchmark() {
+        let (tx, mut rx) = mpsc::channel(8);
+        let mut ui = UiLoop {
+            theme: resolve_theme(None),
+            caps: CapStyle::Round,
+            state: ClusterState::default(),
+            logs: None,
+            modal: None,
+            toast: None,
+            paused: false,
+            next_log_stream_id: 1,
+            last_rows: 40,
+        };
+
+        // Neither running -> toast, no action sent.
+        assert!(ui.handle_key(Key::Char('x'), &tx));
+        assert!(rx.try_recv().is_err());
+        assert!(ui.toast.as_ref().is_some_and(|(_, is_err, _)| *is_err));
+
+        // Running benchmark -> sends CancelBenchmark.
+        ui.state.apply_benchmark(&json!({
+            "available": true,
+            "current": { "state": "running", "group": "glm53f", "profile": "quick", "suites": ["smoke"] }
+        }));
+        assert!(ui.handle_key(Key::Char('x'), &tx));
+        assert!(matches!(rx.try_recv(), Ok(ActionReq::CancelBenchmark)));
+
+        // Running operation takes precedence -> sends CancelOperation.
+        ui.state.apply_operation(&json!({
+            "operation": { "id": 2, "kind": "start", "group": "glm53f", "state": "running", "phase": "loading" }
+        }));
+        assert!(ui.handle_key(Key::Char('x'), &tx));
+        assert!(matches!(rx.try_recv(), Ok(ActionReq::CancelOperation)));
+    }
 
     #[test]
     fn decodes_arrow_and_control_keys() {

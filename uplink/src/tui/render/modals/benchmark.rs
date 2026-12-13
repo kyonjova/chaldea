@@ -34,89 +34,21 @@ pub(super) fn render_benchmark_modal(
                 fg(t.muted),
             ));
         } else {
-            let presets = [
-                (
-                    "1",
-                    "smoke",
-                    "Endpoint, streaming, hygiene & protocol sanity check",
-                    t.aqua,
-                ),
-                (
-                    "2",
-                    "quick",
-                    "Fast perf sweep (smoke + prefill + decode + mixed)",
-                    t.aqua,
-                ),
-                (
-                    "3",
-                    "c1 decode",
-                    "Single-user (C1) decode tok/s across prose, STEM & code",
-                    t.aqua,
-                ),
-                (
-                    "4",
-                    "standard",
-                    "Full perf sweep (smoke, prefill, concurrency decode, mixed)",
-                    t.aqua,
-                ),
-                (
-                    "5",
-                    "tetris",
-                    "One-shot unbounded HTML5/Canvas/Web Audio Tetris coding test",
-                    t.violet,
-                ),
-                (
-                    "6",
-                    "hotel",
-                    "100-room RGB cycling lights reasoning consistency eval",
-                    t.violet,
-                ),
-                (
-                    "7",
-                    "lavd",
-                    "167-row CSV ticket ledger context & arithmetic eval",
-                    t.violet,
-                ),
-                (
-                    "8",
-                    "estonia",
-                    "Long-context (~700K char) vendor-chain reasoning eval",
-                    t.violet,
-                ),
-                (
-                    "9",
-                    "needle",
-                    "8K-token synthetic needle retrieval via tool call",
-                    t.violet,
-                ),
-                (
-                    "0",
-                    "tool-eval",
-                    "92 multi-turn agentic tool-calling scenarios",
-                    t.violet,
-                ),
-                (
-                    "s",
-                    "speed-bench",
-                    "NVIDIA SPEED-Bench: 11-domain MTP/specdec acceptance τ & tok/s",
-                    t.amber,
-                ),
-                (
-                    "t",
-                    "speed-tp",
-                    "NVIDIA SPEED-Bench Throughput: 1K–100K ISL × entropy × C",
-                    t.amber,
-                ),
-            ];
             let desc_budget = inner.saturating_sub(18);
-            for (key, name, blurb, col) in presets {
-                let clipped = clip_plain(blurb, desc_budget);
+            for preset in crate::tui::input::BENCHMARK_PRESETS {
+                let col = match preset.tone {
+                    crate::tui::input::PresetTone::Perf => t.aqua,
+                    crate::tui::input::PresetTone::Eval => t.violet,
+                    crate::tui::input::PresetTone::Speed => t.amber,
+                };
+                let clipped = clip_plain(preset.blurb, desc_budget);
                 body.push(format!(
-                    "{}[{key}]{} {}{:<11}{}  {}{}{}",
+                    "{}[{}]{} {}{:<11}{}  {}{}{}",
                     fg(col),
+                    preset.key,
                     RESET,
                     fg(t.text),
-                    name,
+                    preset.label,
                     RESET,
                     fg(t.muted),
                     clipped,
