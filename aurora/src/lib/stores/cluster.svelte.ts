@@ -18,6 +18,7 @@ import type {
 	NodeLive,
 	NodeSeries,
 	Operation,
+	PingResult,
 	SavedGroup,
 	UpsSeries
 } from '$lib/types';
@@ -688,6 +689,24 @@ class ClusterStore {
 		}
 		if (res.data.operation) this.operation = res.data.operation;
 		this.pushToast('ok', 'Dropping OS page caches across cluster…');
+	}
+
+	async pingGroup(name: string): Promise<PingResult | null> {
+		const res = await apiPost<PingResult>(
+			`/api/groups/${encodeURIComponent(name)}/ping`,
+			{},
+			{ fallbackError: 'Ping failed', networkError: 'Ping request failed' }
+		);
+		if (!res.ok) {
+			this.pushToast('err', res.error);
+			return null;
+		}
+		if (res.data.ok) {
+			this.pushToast('ok', `Ping ${name}: ${res.data.latency_ms} ms (${res.data.reply ?? 'OK'})`);
+		} else {
+			this.pushToast('err', res.data.error || 'Ping failed');
+		}
+		return res.data;
 	}
 }
 

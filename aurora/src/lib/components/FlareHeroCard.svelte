@@ -1,6 +1,5 @@
 <script lang="ts">
 	import { Activity, Image, Layers, Radio, Square, Terminal, Zap } from '@lucide/svelte';
-	import { apiPost } from '$lib/api';
 	import StatusBadge from '$lib/components/StatusBadge.svelte';
 	import { fmtBytes, fmtRateBps, fmtTokens, fmtTps, fmtUptime } from '$lib/format';
 	import { cluster } from '$lib/stores/cluster.svelte';
@@ -47,21 +46,7 @@
 		pinging = true;
 		lastPing = null;
 		try {
-			const res = await apiPost<PingResult>(
-				`/api/groups/${encodeURIComponent(activeName)}/ping`,
-				{},
-				{ fallbackError: 'Ping failed', networkError: 'Ping request failed' }
-			);
-			if (!res.ok) {
-				cluster.pushToast('err', res.error);
-				return;
-			}
-			lastPing = res.data;
-			if (res.data.ok) {
-				cluster.pushToast('ok', `Ping ${activeName}: ${res.data.latency_ms} ms (${res.data.reply ?? 'OK'})`);
-			} else {
-				cluster.pushToast('err', res.data.error || 'Ping failed');
-			}
+			lastPing = await cluster.pingGroup(activeName);
 		} finally {
 			pinging = false;
 		}

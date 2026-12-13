@@ -27,7 +27,6 @@
 	import type {
 		GatewayStatusResponse,
 		GatewaySyncReport,
-		PingResult,
 		SavedGroup
 	} from '$lib/types';
 
@@ -206,20 +205,7 @@
 	async function pingGroup(name: string) {
 		pingingGroup = name;
 		try {
-			const res = await apiPost<PingResult>(
-				`/api/groups/${encodeURIComponent(name)}/ping`,
-				{},
-				{ fallbackError: 'Ping failed', networkError: 'Ping request failed' }
-			);
-			if (!res.ok) {
-				cluster.pushToast('err', res.error);
-				return;
-			}
-			if (res.data.ok) {
-				cluster.pushToast('ok', `Ping ${name}: ${res.data.latency_ms} ms (${res.data.reply ?? 'OK'})`);
-			} else {
-				cluster.pushToast('err', res.data.error || 'Ping failed');
-			}
+			await cluster.pingGroup(name);
 		} finally {
 			pingingGroup = null;
 		}

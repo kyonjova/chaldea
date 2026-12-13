@@ -10,6 +10,7 @@
 		Sunrise
 	} from '@lucide/svelte';
 	import { apiPost, fetchJsonOrNull } from '$lib/api';
+	import ArmedConfirmButton from '$lib/components/ArmedConfirmButton.svelte';
 	import StatusBadge from '$lib/components/StatusBadge.svelte';
 	import { cluster } from '$lib/stores/cluster.svelte';
 	import { fmtDateTime } from '$lib/format';
@@ -288,37 +289,18 @@
 						</button>
 					{/if}
 
-					{#if qhConfirmRunNow}
-						<button
-							type="button"
-							class="inline-flex min-h-9 items-center gap-1.5 rounded-xl px-3 text-xs font-semibold transition hover:brightness-110 disabled:opacity-45"
-							style="background: var(--c-amber); color: var(--c-bg)"
-							disabled={qhActionBusy}
-							onclick={runQuietHoursNow}
-						>
-							<Power class="h-3.5 w-3.5" />
-							Confirm Unload Now
-						</button>
-						<button
-							type="button"
-							class="min-h-9 rounded-xl border px-3 text-xs font-medium"
-							style="border-color: var(--c-border); color: var(--c-muted)"
-							onclick={() => (qhConfirmRunNow = false)}
-						>
-							Cancel
-						</button>
-					{:else}
-						<button
-							type="button"
-							class="inline-flex min-h-9 items-center gap-1.5 rounded-xl border px-3 text-xs font-semibold transition hover:bg-white/5 disabled:opacity-45"
-							style="border-color: var(--c-border); color: var(--c-subtext)"
-							disabled={qhActionBusy || qhStatus?.running}
-							onclick={() => (qhConfirmRunNow = true)}
-						>
-							<Power class="h-3.5 w-3.5" />
-							Unload Now
-						</button>
-					{/if}
+					<ArmedConfirmButton
+						bind:armed={qhConfirmRunNow}
+						label="Unload Now"
+						confirmLabel="Confirm Unload Now"
+						tone="amber"
+						idleTone="muted"
+						disabled={qhActionBusy || qhStatus?.running}
+						confirmDisabled={qhActionBusy}
+						onconfirm={runQuietHoursNow}
+					>
+						{#snippet icon()}<Power class="h-3.5 w-3.5" />{/snippet}
+					</ArmedConfirmButton>
 				</div>
 			</div>
 

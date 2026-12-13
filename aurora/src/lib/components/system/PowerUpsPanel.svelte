@@ -6,6 +6,7 @@
 		Zap
 	} from '@lucide/svelte';
 	import { apiPost, fetchJsonOrNull } from '$lib/api';
+	import ArmedConfirmButton from '$lib/components/ArmedConfirmButton.svelte';
 	import { cluster } from '$lib/stores/cluster.svelte';
 	import type { AuroraPowerJob, AuroraPowerStatus, UplinkUpsStatus } from '$lib/types';
 
@@ -201,70 +202,30 @@
 
 						{#if primaryPowerTarget?.can_wake}
 							{#if !auroraPower?.uplink_online}
-								{#if wakeConfirm}
-									<button
-										type="button"
-										class="inline-flex min-h-9 items-center gap-1.5 rounded-xl px-3.5 text-xs font-semibold transition hover:brightness-110 disabled:opacity-45"
-										style="background: var(--c-ok); color: var(--c-bg)"
-										disabled={upsBusy || powerJobActive || isOnBatt || Boolean(isStaleOrDown)}
-										onclick={triggerAuroraWake}
-									>
-										<Zap class="h-3.5 w-3.5" />
-										Confirm Wake Fleet
-									</button>
-									<button
-										type="button"
-										class="min-h-9 rounded-xl border px-3 text-xs font-medium"
-										style="border-color: var(--c-border); color: var(--c-muted)"
-										onclick={() => (wakeConfirm = false)}
-									>
-										Cancel
-									</button>
-								{:else}
-									<button
-										type="button"
-										class="inline-flex min-h-9 items-center gap-1.5 rounded-xl px-3.5 text-xs font-semibold transition hover:brightness-110 disabled:opacity-45"
-										style="background: var(--c-ok); color: var(--c-bg)"
-										disabled={upsBusy || powerJobActive || isOnBatt || Boolean(isStaleOrDown)}
-										onclick={() => (wakeConfirm = true)}
-									>
-										<Zap class="h-3.5 w-3.5" />
-										Wake Fleet (UPS Cycle)
-									</button>
-								{/if}
-							{:else if cycleConfirm}
-								<button
-									type="button"
-									class="inline-flex min-h-9 items-center gap-1.5 rounded-xl px-3.5 text-xs font-semibold transition hover:brightness-110 disabled:opacity-45"
-									style="background: var(--c-amber); color: var(--c-bg)"
+								<ArmedConfirmButton
+									bind:armed={wakeConfirm}
+									label="Wake Fleet (UPS Cycle)"
+									confirmLabel="Confirm Wake Fleet"
+									tone="ok"
+									idleVariant="solid"
 									disabled={upsBusy || powerJobActive || isOnBatt || Boolean(isStaleOrDown)}
-									onclick={() => triggerGracefulPowerCycle()}
+									onconfirm={triggerAuroraWake}
 								>
-									<Zap class="h-3.5 w-3.5" />
-									Confirm Power-Cycle
-								</button>
-								<button
-									type="button"
-									class="min-h-9 rounded-xl border px-3 text-xs font-medium"
-									style="border-color: var(--c-border); color: var(--c-muted)"
-									onclick={() => (cycleConfirm = false)}
-								>
-									Cancel
-								</button>
+									{#snippet icon()}<Zap class="h-3.5 w-3.5" />{/snippet}
+								</ArmedConfirmButton>
 							{:else}
-								<button
-									type="button"
-									class="inline-flex min-h-9 items-center gap-1.5 rounded-xl border px-3.5 text-xs font-semibold transition hover:bg-white/5 disabled:opacity-45"
-									style="border-color: var(--c-cyan); color: var(--c-cyan)"
+								<ArmedConfirmButton
+									bind:armed={cycleConfirm}
+									label="Graceful Power-Cycle Fleet"
+									confirmLabel="Confirm Power-Cycle"
+									tone="amber"
+									idleTone="cyan"
 									disabled={upsBusy || powerJobActive || isOnBatt || Boolean(isStaleOrDown)}
-									onclick={() => {
-										cycleBusyPrompt = null;
-										cycleConfirm = true;
-									}}
+									onarm={() => (cycleBusyPrompt = null)}
+									onconfirm={() => triggerGracefulPowerCycle()}
 								>
-									<Zap class="h-3.5 w-3.5" />
-									Graceful Power-Cycle Fleet
-								</button>
+									{#snippet icon()}<Zap class="h-3.5 w-3.5" />{/snippet}
+								</ArmedConfirmButton>
 							{/if}
 						{/if}
 					</div>

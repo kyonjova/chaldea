@@ -1,5 +1,6 @@
 <script lang="ts">
 	import { onMount, untrack } from 'svelte';
+	import { autoScroll } from '$lib/actions/autoScroll';
 	import { apiPost, fetchJsonOrNull } from '$lib/api';
 	import StatusBadge from '$lib/components/StatusBadge.svelte';
 	import { subscribeNodeLogs, type SseHandle } from '$lib/sse';
@@ -926,7 +927,11 @@
 										<span class="font-bold" style="color: var(--c-text)">{nodeName}{#if nodeName === flareUpdateCtrlName} (ctrl){/if}</span>
 										<span style="color: {statusColor(ns?.status ?? 'pending')}">{ns?.status}</span>
 									</div>
-									<div class="h-44 overflow-y-auto p-2 font-mono text-[10px] leading-relaxed" style="color: var(--c-subtext)">
+									<div
+										use:autoScroll={{ watch: ns?.log.length ?? 0, enabled: flareUpdateActive }}
+										class="h-44 overflow-y-auto p-2 font-mono text-[10px] leading-relaxed"
+										style="color: var(--c-subtext)"
+									>
 										{#if ns?.log.length}
 											{#each ns.log as line, idx (idx)}
 												<div class="whitespace-pre-wrap break-all">{line}</div>
@@ -942,7 +947,11 @@
 					{#if flareActiveNodeTab && flareUpdateJob.nodes[flareActiveNodeTab]}
 						{@const ns = flareUpdateJob.nodes[flareActiveNodeTab]}
 						<div class="overflow-hidden rounded-xl border lg:hidden" style="background: var(--c-bg); border-color: color-mix(in srgb, var(--c-border) 40%, transparent)">
-							<div class="h-48 overflow-y-auto p-2.5 font-mono text-[11px] leading-relaxed" style="color: var(--c-subtext)">
+							<div
+								use:autoScroll={{ watch: ns.log.length, enabled: flareUpdateActive }}
+								class="h-48 overflow-y-auto p-2.5 font-mono text-[11px] leading-relaxed"
+								style="color: var(--c-subtext)"
+							>
 								{#each ns.log as line, idx (idx)}
 									<div class="whitespace-pre-wrap break-all">{line}</div>
 								{/each}

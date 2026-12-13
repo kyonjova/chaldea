@@ -1,6 +1,8 @@
 <script lang="ts">
 	import { onMount, untrack } from 'svelte';
+	import { autoScroll } from '$lib/actions/autoScroll';
 	import { apiPost, fetchJsonOrNull } from '$lib/api';
+	import ArmedConfirmButton from '$lib/components/ArmedConfirmButton.svelte';
 	import StatusBadge from '$lib/components/StatusBadge.svelte';
 	import { subscribeNodeLogs, type SseHandle } from '$lib/sse';
 	import {
@@ -35,7 +37,6 @@
 	let syncSlider = $state(1000);
 	let syncingNow = false;
 	let peerEls: Record<string, HTMLDivElement | null> = {};
-	let controllerEl = $state<HTMLDivElement | null>(null);
 
 	let maintEs: SseHandle | null = null;
 
@@ -146,14 +147,6 @@
 	$effect(() => {
 		if (maintJob && !mobileMaintNode && maintJob.order.length > 0) {
 			mobileMaintNode = maintJob.order[0];
-		}
-	});
-
-	// Auto-scroll controller log while upgrading controller
-	$effect(() => {
-		const ctrl = controllerName ? maintJob?.nodes[controllerName] : null;
-		if (ctrl && controllerEl && maintJob?.state === 'upgrading_controller' && ctrl.log.length > 0) {
-			controllerEl.scrollTop = controllerEl.scrollHeight;
 		}
 	});
 
@@ -397,43 +390,20 @@
 						{/if}
 					</span>
 				</div>
-				{#if fleetDownConfirm && fleetHasWorkloads}
-					<div class="flex shrink-0 flex-wrap items-center gap-2">
-						<button
-							type="button"
-							class="inline-flex min-h-9 items-center gap-1.5 rounded-xl px-3.5 text-xs font-semibold transition hover:brightness-110 disabled:opacity-45"
-							style="background: var(--c-amber); color: var(--c-bg)"
-							disabled={fleetDownBusy}
-							onclick={downFleet}
-						>
-							<Square class="h-3.5 w-3.5" />
-							{fleetDownBusy
-								? 'Unloading…'
-								: `Confirm Down (${[...runningFlareNames, ...runningControllableServices].join(', ')})`}
-						</button>
-						<button
-							type="button"
-							class="min-h-9 rounded-xl border px-3 text-xs font-medium"
-							style="border-color: var(--c-border); color: var(--c-muted)"
-							disabled={fleetDownBusy}
-							onclick={() => (fleetDownConfirm = false)}
-						>
-							Cancel
-						</button>
-					</div>
-				{:else}
-					<button
-						type="button"
-						class="inline-flex min-h-9 shrink-0 items-center gap-1.5 rounded-xl border px-3.5 text-xs font-semibold transition hover:bg-white/5 disabled:opacity-45"
-						style="border-color: var(--c-amber); color: var(--c-amber)"
-						disabled={fleetDownBusy || !fleetHasWorkloads}
-						title="Gracefully unload all idle Flare models and controllable services (refuses if any workload is actively serving)"
-						onclick={() => (fleetDownConfirm = true)}
-					>
-						<Square class="h-3.5 w-3.5" />
-						{fleetDownBusy ? 'Checking…' : 'Down Fleet'}
-					</button>
-				{/if}
+				<ArmedConfirmButton
+					bind:armed={fleetDownConfirm}
+					label={fleetDownBusy ? 'Checking…' : 'Down Fleet'}
+					confirmLabel={fleetDownBusy
+						? 'Unloading…'
+						: `Confirm Down (${[...runningFlareNames, ...runningControllableServices].join(', ')})`}
+					tone="amber"
+					disabled={fleetDownBusy || !fleetHasWorkloads}
+					confirmDisabled={fleetDownBusy || !fleetHasWorkloads}
+					title="Gracefully unload all idle Flare models and controllable services (refuses if any workload is actively serving)"
+					onconfirm={downFleet}
+				>
+					{#snippet icon()}<Square class="h-3.5 w-3.5" />{/snippet}
+				</ArmedConfirmButton>
 			</div>
 			{#if fleetDownActiveNotice.length > 0}
 				<div
@@ -576,37 +546,17 @@
 							<Power class="h-3.5 w-3.5" />
 							Reboot Now
 						</button>
-						{#if gateConfirmShutdown}
-							<button
-								type="button"
-								class="inline-flex min-h-10 items-center gap-1.5 rounded-xl px-4 text-xs font-semibold transition hover:brightness-110"
-								style="background: var(--c-crimson); color: var(--c-bg)"
-								disabled={maintBusy}
-								onclick={confirmPostUpgradeShutdown}
-							>
-								<Power class="h-3.5 w-3.5" />
-								Confirm Shutdown
-							</button>
-							<button
-								type="button"
-								class="min-h-10 rounded-xl border px-3 text-xs font-medium"
-								style="border-color: var(--c-border); color: var(--c-muted)"
-								onclick={() => (gateConfirmShutdown = false)}
-							>
-								Cancel
-							</button>
-						{:else}
-							<button
-								type="button"
-								class="inline-flex min-h-10 items-center gap-1.5 rounded-xl border px-3.5 text-xs font-semibold transition hover:bg-white/5"
-								style="border-color: var(--c-crimson); color: var(--c-crimson)"
-								disabled={maintBusy}
-								onclick={() => (gateConfirmShutdown = true)}
-							>
-								<Power class="h-3.5 w-3.5" />
-								Shutdown Fleet
-							</button>
-						{/if}
+						<ArmedConfirmButton
+							bind:armed={gateConfirmShutdown}
+							label="Shutdown Fleet"
+							confirmLabel="Confirm Shutdown"
+							tone="crimson"
+							sizeClass="min-h-10"
+							disabled={maintBusy}
+							onconfirm={confirmPostUpgradeShutdown}
+						>
+							{#snippet icon()}<Power class="h-3.5 w-3.5" />{/snippet}
+						</ArmedConfirmButton>
 					</div>
 				</div>
 			{/if}
@@ -885,7 +835,7 @@
 						</span>
 					</div>
 					<div
-						bind:this={controllerEl}
+						use:autoScroll={{ watch: ctrl.log.length, enabled: maintJob?.state === 'upgrading_controller' }}
 						class="max-h-56 overflow-y-auto p-3 font-mono text-[11.5px] leading-relaxed"
 						style="background: var(--c-bg); color: var(--c-subtext)"
 					>

@@ -18,6 +18,7 @@
 		Terminal,
 		Trash2
 	} from '@lucide/svelte';
+	import { autoScroll } from '$lib/actions/autoScroll';
 	import { apiGet, apiPost, fetchJsonOrNull } from '$lib/api';
 	import ModalShell from '$lib/components/ModalShell.svelte';
 	import StatusBadge from '$lib/components/StatusBadge.svelte';
@@ -77,7 +78,6 @@
 	let relocatePreviewSeq = 0;
 
 	let dlEs: SseHandle | null = null;
-	let dlLogEl = $state<HTMLDivElement | null>(null);
 
 	let currentDl = $derived(downloadsData?.current ?? null);
 	let dlRunning = $derived(currentDl?.state === 'running');
@@ -111,13 +111,6 @@
 				r.served_model_name.toLowerCase().includes(q) ||
 				r.repository.toLowerCase().includes(q)
 		);
-	});
-
-	$effect(() => {
-		const _len = currentDl?.log?.length ?? 0;
-		if (dlLogEl && _len > 0 && dlRunning) {
-			dlLogEl.scrollTop = dlLogEl.scrollHeight;
-		}
 	});
 
 	onMount(() => {
@@ -1211,7 +1204,7 @@
 
 			{#if currentDl}
 				<div
-					bind:this={dlLogEl}
+					use:autoScroll={{ watch: currentDl.log?.length ?? 0, enabled: dlRunning }}
 					class="max-h-64 overflow-y-auto p-3.5 font-mono text-[11.5px] leading-relaxed"
 					style="background: var(--c-bg); color: var(--c-subtext)"
 				>

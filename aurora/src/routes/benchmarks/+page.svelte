@@ -15,6 +15,7 @@
 		XCircle,
 		Zap
 	} from '@lucide/svelte';
+	import { autoScroll } from '$lib/actions/autoScroll';
 	import { apiPost, fetchJsonOrNull } from '$lib/api';
 	import StatusBadge from '$lib/components/StatusBadge.svelte';
 	import { subscribeJobStream, type SseHandle } from '$lib/sse';
@@ -55,7 +56,6 @@
 	let sbCategories = $state<string[]>([]);
 
 	let es: SseHandle | null = null;
-	let logEl = $state<HTMLDivElement | null>(null);
 
 	let servingGroups = $derived(
 		cluster.groups.filter((g) => g.state === 'running' && (cluster.sample?.groups[g.name]?.serving ?? g.launch?.serving))
@@ -91,13 +91,6 @@
 	$effect(() => {
 		if (!targetGroup && servingGroups.length > 0) {
 			targetGroup = servingGroups[0].name;
-		}
-	});
-
-	$effect(() => {
-		const _len = currentRun?.log?.length ?? 0;
-		if (logEl && _len > 0 && isRunning) {
-			logEl.scrollTop = logEl.scrollHeight;
 		}
 	});
 
@@ -599,7 +592,7 @@
 				<span class="font-mono" style="color: var(--c-muted)">live SSE</span>
 			</div>
 			<div
-				bind:this={logEl}
+				use:autoScroll={{ watch: currentRun.log?.length ?? 0, enabled: isRunning }}
 				class="max-h-60 overflow-y-auto p-3.5 font-mono text-[11.5px] leading-relaxed"
 				style="background: var(--c-bg); color: var(--c-subtext)"
 			>

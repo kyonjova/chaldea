@@ -1,9 +1,9 @@
 <script lang="ts">
 	import { Copy, GripHorizontal, GripVertical, Square, Terminal, X } from '@lucide/svelte';
+	import { autoScroll as autoScrollAction } from '$lib/actions/autoScroll';
 	import { cluster } from '$lib/stores/cluster.svelte';
 
 	let autoScroll = $state(true);
-	let scroller = $state<HTMLDivElement | null>(null);
 
 	// Dynamic resizable height (mobile bottom sheet, in dvh %) and width (desktop right drawer, in px)
 	let mobileHeightPct = $state(52);
@@ -15,13 +15,6 @@
 			? (cluster.operation?.log ?? [])
 			: cluster.groupLogLines
 	);
-
-	$effect(() => {
-		const _len = activeLines.length;
-		if (autoScroll && scroller && _len >= 0) {
-			scroller.scrollTop = scroller.scrollHeight;
-		}
-	});
 
 	function startMobileDrag(e: PointerEvent) {
 		draggingMobile = true;
@@ -314,7 +307,7 @@
 
 		<!-- Log Output -->
 		<div
-			bind:this={scroller}
+			use:autoScrollAction={{ watch: activeLines.length, enabled: autoScroll }}
 			class="flex-1 overflow-y-auto p-3 font-mono text-[11.5px] leading-relaxed"
 			style="background: var(--c-bg); color: var(--c-subtext)"
 		>
