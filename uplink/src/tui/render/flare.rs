@@ -5,97 +5,106 @@ pub(super) fn render_flare_panel(
     width: usize,
     max_rows: usize,
 ) -> Vec<String> {
-    let t = ctx.theme;
     let st = ctx.state;
     let inner_w = width.saturating_sub(4).max(30);
 
     let Some((group_name, grp)) = st.featured_group() else {
-        let mut body = Vec::new();
-        if let Some(op) = st.operation.as_ref().filter(|o| o.state == "running") {
-            body.push(format!(
-                "{}{}▸ {} {}{} — phase: {}{}{}  {}[x] cancel  [l] logs{}",
-                fg(t.amber),
-                BOLD,
-                op.kind,
-                op.group,
-                RESET,
-                fg(t.aqua),
-                op.phase,
-                RESET,
-                fg(t.muted),
-                RESET
-            ));
-            let skip = op.log.len().saturating_sub(3);
-            for ln in op.log.iter().skip(skip) {
-                body.push(format!(
-                    "  {}{}{}",
-                    fg(t.muted),
-                    clip_plain(ln, inner_w.saturating_sub(2)),
-                    RESET
-                ));
-            }
-        } else {
-            let saved_names: Vec<&str> = st.saved_groups.iter().map(|g| g.name.as_str()).collect();
-            let list = if saved_names.is_empty() {
-                "no saved groups loaded yet".to_owned()
-            } else {
-                format!("saved groups: {}", saved_names.join(" · "))
-            };
-            body.push(format!(
-                "{}No model group is currently serving on this cluster.{}",
-                fg(t.subtext),
-                RESET
-            ));
-            body.push(format!(
-                "{}{list} — press {}[m]{} to start a model{}",
-                fg(t.muted),
-                fg(t.aqua),
-                fg(t.muted),
-                RESET
-            ));
-            if let Some(crash) = &st.last_crash {
-                let detail = if crash.likely_oom {
-                    "OOM (exit 137)".to_owned()
-                } else if let Some(reason) = &crash.reason {
-                    reason.clone()
-                } else {
-                    crash
-                        .exit
-                        .map(|c| format!("exit {c}"))
-                        .unwrap_or_else(|| "unexpected exit".to_owned())
-                };
-                body.push(format!(
-                    "{}{}⚠ last crash:{} {} ({detail}){}",
-                    fg(t.crimson),
-                    BOLD,
-                    RESET,
-                    crash.group,
-                    RESET
-                ));
-            }
-        }
-        return draw_card(
-            &format!(" {}◇ FLARE ENGINE{} ", fg(t.muted), RESET),
-            "",
-            &body,
-            width,
-            t.border,
-        );
+        return render_idle_flare_card(ctx, width, inner_w);
     };
 
     render_active_flare_card(ctx, group_name, grp, width, max_rows, inner_w)
 }
 
-fn render_active_flare_card(
+fn render_idle_flare_card(ctx: &RenderCtx<'_>, width: usize, inner_w: usize) -> Vec<String> {
+    let t = ctx.theme;
+    let st = ctx.state;
+    let mut body = Vec::new();
+    if let Some(op) = st.operation.as_ref().filter(|o| o.state == "running") {
+        body.push(format!(
+            "{}{}▸ {} {}{} — phase: {}{}{}  {}[x] cancel  [l] logs{}",
+            fg(t.amber),
+            BOLD,
+            op.kind,
+            op.group,
+            RESET,
+            fg(t.aqua),
+            op.phase,
+            RESET,
+            fg(t.muted),
+            RESET
+        ));
+        let skip = op.log.len().saturating_sub(3);
+        for ln in op.log.iter().skip(skip) {
+            body.push(format!(
+                "  {}{}{}",
+                fg(t.muted),
+                clip_plain(ln, inner_w.saturating_sub(2)),
+                RESET
+            ));
+        }
+    } else {
+        let saved_names: Vec<&str> = st.saved_groups.iter().map(|g| g.name.as_str()).collect();
+        let list = if saved_names.is_empty() {
+            "no saved groups loaded yet".to_owned()
+        } else {
+            format!("saved groups: {}", saved_names.join(" · "))
+        };
+        body.push(format!(
+            "{}No model group is currently serving on this cluster.{}",
+            fg(t.subtext),
+            RESET
+        ));
+        body.push(format!(
+            "{}{list} — press {}[m]{} to start a model{}",
+            fg(t.muted),
+            fg(t.aqua),
+            fg(t.muted),
+            RESET
+        ));
+        if let Some(crash) = &st.last_crash {
+            let detail = if crash.likely_oom {
+                "OOM (exit 137)".to_owned()
+            } else if let Some(reason) = &crash.reason {
+                reason.clone()
+            } else {
+                crash
+                    .exit
+                    .map(|c| format!("exit {c}"))
+                    .unwrap_or_else(|| "unexpected exit".to_owned())
+            };
+            body.push(format!(
+                "{}{}⚠ last crash:{} {} ({detail}){}",
+                fg(t.crimson),
+                BOLD,
+                RESET,
+                crash.group,
+                RESET
+            ));
+        }
+    }
+    draw_card(
+        &format!(" {}◇ FLARE ENGINE{} ", fg(t.muted), RESET),
+        "",
+        &body,
+        width,
+        t.border,
+    )
+}
+
+struct FlareHeaderFlags {
+    is_busy: bool,
+    is_pure_diffusion: bool,
+    is_omni: bool,
+}
+
+fn build_flare_header(
     ctx: &RenderCtx<'_>,
     group_name: &str,
     grp: &LiveGroupView,
-    width: usize,
-    max_rows: usize,
     inner_w: usize,
-) -> Vec<String> {
+    flags: &FlareHeaderFlags,
+) -> (String, String) {
     let t = ctx.theme;
-    let latest = grp.latest.as_ref();
     let detail = grp.detail.as_ref();
 
     let model_id = detail
@@ -104,35 +113,28 @@ fn render_active_flare_card(
         .or(grp.model.as_deref())
         .unwrap_or(group_name);
 
-    let dec_val = latest.map(|p| p.generation_tps).unwrap_or(0.0);
-    let pre_val = latest.map(|p| p.prefill_tps).unwrap_or(0.0);
-    let active_reqs = latest.map(|p| p.active).unwrap_or(0);
-    let is_busy = active_reqs > 0 || dec_val > 1.0 || pre_val > 1.0;
-
     let pulse = 0.5 + 0.5 * ((ctx.now_s * 4.5) as f32).sin();
     let dot_col = if !grp.serving {
         t.amber
-    } else if is_busy {
+    } else if flags.is_busy {
         lerp_rgb(t.aqua, t.specular, pulse * 0.6)
     } else {
         t.ok
     };
     let clipped_model = clip_plain(model_id, inner_w.saturating_sub(44).max(16));
-    let model_text = if is_busy && !ctx.paused {
+    let model_text = if flags.is_busy && !ctx.paused {
         animated_gradient_text(&clipped_model, &t.brand, t.specular, ctx.now_s, 0.45, true)
     } else {
         gradient_text(&clipped_model, &t.brand, true)
     };
-    let arrows = if is_busy && !ctx.paused {
+    let arrows = if flags.is_busy && !ctx.paused {
         format!(" {}", render_arrow_stream(t, t.aqua, ctx.now_s, 3))
     } else {
         String::new()
     };
-    let is_pure_diffusion = detail.is_some_and(|d| d.model.is_pure_diffusion());
-    let is_omni = detail.is_some_and(|d| d.model.is_omni());
-    let modality_badge = if is_pure_diffusion {
+    let modality_badge = if flags.is_pure_diffusion {
         format!(" {}[DIFFUSION]{}", fg(t.violet), RESET)
-    } else if is_omni {
+    } else if flags.is_omni {
         format!(" {}[OMNI]{}", fg(t.aqua), RESET)
     } else {
         String::new()
@@ -173,10 +175,14 @@ fn render_active_flare_card(
         if let Some(res) = d.model.default_resolution.as_deref() {
             meta.push(res.to_owned());
         }
-        if !is_pure_diffusion && let Some(ctx_len) = d.model.max_model_len {
+        if !flags.is_pure_diffusion
+            && let Some(ctx_len) = d.model.max_model_len
+        {
             meta.push(format!("ctx {}", fmt_compact_int(ctx_len as f64)));
         }
-        if !is_pure_diffusion && let Some(chunk) = d.model.prefill_chunk_size {
+        if !flags.is_pure_diffusion
+            && let Some(chunk) = d.model.prefill_chunk_size
+        {
             meta.push(format!("chunk {}", fmt_compact_int(chunk as f64)));
         }
     }
@@ -193,42 +199,64 @@ fn render_active_flare_card(
     }
     let rtag = format!(" {}{}{} ", fg(t.muted), meta.join(" · "), RESET);
 
-    let mut body = Vec::new();
+    (title, rtag)
+}
 
-    if !grp.serving {
-        body.push(format!(
-            "{}{}◐ loading {group_name}{} {}({}) — press {}[l]{} logs  {}[x]{} cancel{}",
-            fg(t.amber),
-            BOLD,
-            RESET,
-            fg(t.muted),
-            grp.launch,
-            fg(t.aqua),
-            fg(t.muted),
-            fg(t.aqua),
-            fg(t.muted),
-            RESET
-        ));
-        if let Some(op) = ctx
-            .state
-            .operation
-            .as_ref()
-            .filter(|o| o.state == "running")
-        {
-            let skip = op.log.len().saturating_sub(3);
-            for ln in op.log.iter().skip(skip) {
-                body.push(format!(
-                    "  {}{}{}",
-                    fg(t.muted),
-                    clip_plain(ln, inner_w.saturating_sub(2)),
-                    RESET
-                ));
-            }
+fn push_flare_loading_body(
+    ctx: &RenderCtx<'_>,
+    group_name: &str,
+    grp: &LiveGroupView,
+    inner_w: usize,
+    body: &mut Vec<String>,
+) {
+    let t = ctx.theme;
+    body.push(format!(
+        "{}{}◐ loading {group_name}{} {}({}) — press {}[l]{} logs  {}[x]{} cancel{}",
+        fg(t.amber),
+        BOLD,
+        RESET,
+        fg(t.muted),
+        grp.launch,
+        fg(t.aqua),
+        fg(t.muted),
+        fg(t.aqua),
+        fg(t.muted),
+        RESET
+    ));
+    if let Some(op) = ctx
+        .state
+        .operation
+        .as_ref()
+        .filter(|o| o.state == "running")
+    {
+        let skip = op.log.len().saturating_sub(3);
+        for ln in op.log.iter().skip(skip) {
+            body.push(format!(
+                "  {}{}{}",
+                fg(t.muted),
+                clip_plain(ln, inner_w.saturating_sub(2)),
+                RESET
+            ));
         }
-        return draw_card(&title, &rtag, &body, width, t.amber);
     }
+}
 
-    // 1. KPI pills
+#[allow(clippy::too_many_arguments)]
+fn push_flare_kpi_pills(
+    ctx: &RenderCtx<'_>,
+    grp: &LiveGroupView,
+    inner_w: usize,
+    dec_val: f64,
+    pre_val: f64,
+    active_reqs: u64,
+    is_busy: bool,
+    is_pure_diffusion: bool,
+    body: &mut Vec<String>,
+) {
+    let t = ctx.theme;
+    let latest = grp.latest.as_ref();
+    let detail = grp.detail.as_ref();
+
     let dec_col = if dec_val > 1.0 { t.aqua } else { t.muted };
     let per_req = if active_reqs > 0 && dec_val > 0.0 {
         format!(" ({:.1}/req)", dec_val / active_reqs as f64)
@@ -393,409 +421,436 @@ fn render_active_flare_card(
             body.push(format!("{p_dec} {p_pre}"));
             body.push(format!("{p_lat} {p_req}"));
         }
-
-        // 2. Live decode tok/s waveform
-        let dec_hist: Vec<f32> = ctx
-            .state
-            .decode_hist
-            .get(group_name)
-            .map(|d| d.iter().map(|&v| v as f32).collect())
-            .unwrap_or_default();
-        let peak_obs = grp
-            .peaks
-            .generation_tps
-            .map(|p| p.value as f32)
-            .unwrap_or(0.0)
-            .max(dec_hist.iter().copied().fold(dec_val as f32, f32::max));
-        let scale = peak_obs.max(50.0);
-        let wf_rows = if max_rows >= 11 { 2 } else { 1 };
-        let wf_w = inner_w.saturating_sub(20).max(14);
-        let wave_data = if dec_hist.is_empty() {
-            vec![dec_val as f32]
-        } else {
-            dec_hist
-        };
-        for (ri, wl) in render_waveform(t, &wave_data, wf_w, scale, wf_rows)
-            .into_iter()
-            .enumerate()
-        {
-            let lbl = if ri == 0 {
-                format!(
-                    "{}{}TOK/S{} {}pk {:>6}{} ",
-                    fg(t.subtext),
-                    BOLD,
-                    RESET,
-                    fg(t.muted),
-                    fmt_num(peak_obs as f64),
-                    RESET
-                )
-            } else {
-                format!(
-                    "{}REUSE {:>7}/s{} ",
-                    fg(t.muted),
-                    fmt_num(latest.map(|p| p.reused_tps).unwrap_or(0.0)),
-                    RESET
-                )
-            };
-            body.push(format!("{lbl}{wl}"));
-        }
     }
+}
 
-    // 3. Stacked KV cache bar (suppressed for zero-KV pure-diffusion cores)
-    if !is_pure_diffusion
-        && let Some(p) = latest
-        && p.kv_total_tokens > 0
+fn push_flare_waveform(
+    ctx: &RenderCtx<'_>,
+    group_name: &str,
+    grp: &LiveGroupView,
+    dec_val: f64,
+    max_rows: usize,
+    inner_w: usize,
+    body: &mut Vec<String>,
+) {
+    let t = ctx.theme;
+    let latest = grp.latest.as_ref();
+    let dec_hist: Vec<f32> = ctx
+        .state
+        .decode_hist
+        .get(group_name)
+        .map(|d| d.iter().map(|&v| v as f32).collect())
+        .unwrap_or_default();
+    let peak_obs = grp
+        .peaks
+        .generation_tps
+        .map(|p| p.value as f32)
+        .unwrap_or(0.0)
+        .max(dec_hist.iter().copied().fold(dec_val as f32, f32::max));
+    let scale = peak_obs.max(50.0);
+    let wf_rows = if max_rows >= 11 { 2 } else { 1 };
+    let wf_w = inner_w.saturating_sub(20).max(14);
+    let wave_data = if dec_hist.is_empty() {
+        vec![dec_val as f32]
+    } else {
+        dec_hist
+    };
+    for (ri, wl) in render_waveform(t, &wave_data, wf_w, scale, wf_rows)
+        .into_iter()
+        .enumerate()
     {
-        let total = p.kv_total_tokens as f64;
-        let cached = p.kv_cached_tokens as f64;
-        let active = p
-            .kv_total_tokens
-            .saturating_sub(p.kv_free_tokens)
-            .saturating_sub(p.kv_cached_tokens) as f64;
-        let a_f = (active / total) as f32;
-        let c_f = (cached / total) as f32;
-        let kv_bar_w = inner_w.saturating_sub(56).clamp(12, 32);
-        let kv_bar = render_stacked_kv_bar(t, a_f, c_f, kv_bar_w);
-        let hit_tail = if let Some(d) = detail {
-            let hit_s = d
-                .cache_hit_rate
-                .map(|r| format!("{:.1}%", r * 100.0))
-                .unwrap_or_else(|| "--".to_owned());
-            let hit_col = if d.cache_hit_rate.unwrap_or(0.0) >= 0.5 {
-                t.ok
-            } else {
-                t.subtext
-            };
+        let lbl = if ri == 0 {
             format!(
-                " · hit {}{}{hit_s}{} {}({} ckpt){}",
-                fg(hit_col),
+                "{}{}TOK/S{} {}pk {:>6}{} ",
+                fg(t.subtext),
                 BOLD,
                 RESET,
                 fg(t.muted),
-                d.checkpoints,
+                fmt_num(peak_obs as f64),
                 RESET
             )
         } else {
+            format!(
+                "{}REUSE {:>7}/s{} ",
+                fg(t.muted),
+                fmt_num(latest.map(|p| p.reused_tps).unwrap_or(0.0)),
+                RESET
+            )
+        };
+        body.push(format!("{lbl}{wl}"));
+    }
+}
+
+fn push_flare_kv_row(
+    ctx: &RenderCtx<'_>,
+    grp: &LiveGroupView,
+    inner_w: usize,
+    body: &mut Vec<String>,
+) {
+    let t = ctx.theme;
+    let Some(p) = grp.latest.as_ref() else {
+        return;
+    };
+    if p.kv_total_tokens == 0 {
+        return;
+    }
+    let detail = grp.detail.as_ref();
+    let total = p.kv_total_tokens as f64;
+    let cached = p.kv_cached_tokens as f64;
+    let active = p
+        .kv_total_tokens
+        .saturating_sub(p.kv_free_tokens)
+        .saturating_sub(p.kv_cached_tokens) as f64;
+    let a_f = (active / total) as f32;
+    let c_f = (cached / total) as f32;
+    let kv_bar_w = inner_w.saturating_sub(56).clamp(12, 32);
+    let kv_bar = render_stacked_kv_bar(t, a_f, c_f, kv_bar_w);
+    let hit_tail = if let Some(d) = detail {
+        let hit_s = d
+            .cache_hit_rate
+            .map(|r| format!("{:.1}%", r * 100.0))
+            .unwrap_or_else(|| "--".to_owned());
+        let hit_col = if d.cache_hit_rate.unwrap_or(0.0) >= 0.5 {
+            t.ok
+        } else {
+            t.subtext
+        };
+        format!(
+            " · hit {}{}{hit_s}{} {}({} ckpt){}",
+            fg(hit_col),
+            BOLD,
+            RESET,
+            fg(t.muted),
+            d.checkpoints,
+            RESET
+        )
+    } else {
+        String::new()
+    };
+    let mut kv_row = format!(
+        "{}{}KV   {} {} {}{}█{}{} {}{}▓{}{}/{}{}{}{hit_tail}",
+        fg(t.subtext),
+        BOLD,
+        RESET,
+        kv_bar,
+        fg(t.amber),
+        BOLD,
+        fmt_compact_int(active),
+        RESET,
+        fg(t.ok),
+        BOLD,
+        fmt_compact_int(cached),
+        RESET,
+        fg(t.muted),
+        fmt_compact_int(total),
+        RESET
+    );
+    // Optional lossless KV-cache codec badge (only when enabled in Flare).
+    if let Some(codec) = detail.and_then(|d| d.kv_codec.as_ref()) {
+        let tag = match codec.placement.as_str() {
+            "gpu" => "rANS",
+            "cpu" => "Zstd",
+            other => other,
+        };
+        let ratio = codec
+            .compression_ratio
+            .map(|r| format!(" {r:.2}x"))
+            .unwrap_or_default();
+        let err_mark = if codec.verification_failures > 0 || codec.failed_windows > 0 {
+            format!("{}{}!{}", fg(t.crimson), BOLD, RESET)
+        } else {
             String::new()
         };
-        let mut kv_row = format!(
-            "{}{}KV   {} {} {}{}█{}{} {}{}▓{}{}/{}{}{}{hit_tail}",
-            fg(t.subtext),
+        let cand = format!(
+            "{kv_row}  {}· {}{}{tag}{ratio}{}{err_mark}",
+            fg(t.sep),
+            fg(t.violet),
             BOLD,
-            RESET,
-            kv_bar,
-            fg(t.amber),
-            BOLD,
-            fmt_compact_int(active),
-            RESET,
-            fg(t.ok),
-            BOLD,
-            fmt_compact_int(cached),
-            RESET,
-            fg(t.muted),
-            fmt_compact_int(total),
             RESET
         );
-        // Optional lossless KV-cache codec badge (only when enabled in Flare).
-        if let Some(codec) = detail.and_then(|d| d.kv_codec.as_ref()) {
-            let tag = match codec.placement.as_str() {
-                "gpu" => "rANS",
-                "cpu" => "Zstd",
-                other => other,
-            };
-            let ratio = codec
-                .compression_ratio
-                .map(|r| format!(" {r:.2}x"))
-                .unwrap_or_default();
-            let err_mark = if codec.verification_failures > 0 || codec.failed_windows > 0 {
-                format!("{}{}!{}", fg(t.crimson), BOLD, RESET)
-            } else {
-                String::new()
-            };
-            let cand = format!(
-                "{kv_row}  {}· {}{}{tag}{ratio}{}{err_mark}",
-                fg(t.sep),
-                fg(t.violet),
-                BOLD,
-                RESET
-            );
-            if visible_len(&cand) <= inner_w {
-                kv_row = cand;
-            }
+        if visible_len(&cand) <= inner_w {
+            kv_row = cand;
         }
-        // Highlight the tightest node's free memory across this group's ranks (Flare sizes KV from
-        // the tightest rank in the group).
-        let rank_nodes: Vec<&str> = grp.ranks.iter().map(|r| r.node.as_str()).collect();
-        let relevant_min = ctx
-            .state
-            .nodes
-            .iter()
-            .filter(|n| {
-                n.reachable && (rank_nodes.is_empty() || rank_nodes.contains(&n.name.as_str()))
-            })
-            .filter_map(|n| n.memory_free.map(|f| (n.name.as_str(), f)))
-            .min_by_key(|&(_, f)| f);
-        let relevant_count = ctx
-            .state
-            .nodes
-            .iter()
-            .filter(|n| {
-                n.reachable && (rank_nodes.is_empty() || rank_nodes.contains(&n.name.as_str()))
-            })
-            .count();
-        if relevant_count >= 2
-            && let Some((min_name, min_free)) = relevant_min
-        {
-            let warn_col = if min_free < (8u64 << 30) {
-                t.coral
-            } else {
-                t.muted
-            };
-            let cand = format!(
-                "{kv_row}  {}· min free {}{}{} @ {min_name}{}",
-                fg(t.sep),
-                fg(warn_col),
-                fmt_bytes_gib(min_free),
-                fg(t.muted),
-                RESET
-            );
-            if visible_len(&cand) <= inner_w {
-                kv_row = cand;
-            }
-        }
-        body.push(kv_row);
     }
-
-    // 3b. Diffusion / Omni capability & graph launch row (`#952`)
-    if let Some(d) = detail
-        && (is_pure_diffusion || is_omni)
+    // Highlight the tightest node's free memory across this group's ranks (Flare sizes KV from
+    // the tightest rank in the group).
+    let rank_nodes: Vec<&str> = grp.ranks.iter().map(|r| r.node.as_str()).collect();
+    let relevant_min = ctx
+        .state
+        .nodes
+        .iter()
+        .filter(|n| n.reachable && (rank_nodes.is_empty() || rank_nodes.contains(&n.name.as_str())))
+        .filter_map(|n| n.memory_free.map(|f| (n.name.as_str(), f)))
+        .min_by_key(|&(_, f)| f);
+    let relevant_count = ctx
+        .state
+        .nodes
+        .iter()
+        .filter(|n| n.reachable && (rank_nodes.is_empty() || rank_nodes.contains(&n.name.as_str())))
+        .count();
+    if relevant_count >= 2
+        && let Some((min_name, min_free)) = relevant_min
     {
-        let tag = if is_pure_diffusion { "DIFF" } else { "OMNI" };
-        let tag_col = if is_pure_diffusion { t.violet } else { t.aqua };
-        let mut row = format!("{}{}{tag:<4}{} ", fg(t.subtext), BOLD, RESET,);
-        let sep = format!(" {}·{} ", fg(t.sep), RESET);
-        let mut parts: Vec<String> = Vec::new();
-        if let Some(mod_str) = d.model.modality.as_deref() {
-            parts.push(format!("{}{}{mod_str}{}", fg(tag_col), BOLD, RESET));
-        }
-        if !d.model.resolutions.is_empty() {
-            let shown: Vec<&str> = d
-                .model
-                .resolutions
-                .iter()
-                .take(3)
-                .map(String::as_str)
-                .collect();
-            let extra = if d.model.resolutions.len() > 3 {
-                format!(" +{}", d.model.resolutions.len() - 3)
-            } else {
-                String::new()
-            };
-            parts.push(format!("{}{}{extra}{}", fg(t.text), shown.join(","), RESET));
-        }
-        if d.model.image_editing {
-            parts.push(format!("{}{}edit{}", fg(t.ok), BOLD, RESET));
-        }
-        if let Some(steps) = &d.model.steps {
-            parts.push(format!(
-                "{}steps {} ({}-{}){}",
-                fg(t.muted),
-                steps.default,
-                steps.min,
-                steps.max,
-                RESET
-            ));
-        }
-        if let Some(df) = &d.diffusion {
-            if !is_pure_diffusion && (df.images_generations_total > 0 || df.images_edits_total > 0)
-            {
-                parts.push(format!(
-                    "{}img gen:{} edit:{}{}",
-                    fg(t.aqua),
-                    df.images_generations_total,
-                    df.images_edits_total,
-                    RESET
-                ));
-            }
-            if df.encode_launches > 0 || df.denoise_launches > 0 || df.decode_launches > 0 {
-                parts.push(format!(
-                    "{}graphs enc:{} den:{} dec:{}{}",
-                    fg(t.muted),
-                    fmt_compact_int(df.encode_launches as f64),
-                    fmt_compact_int(df.denoise_launches as f64),
-                    fmt_compact_int(df.decode_launches as f64),
-                    RESET
-                ));
-            }
-        }
-        let mut first = true;
-        for bit in parts {
-            let cand = if first {
-                format!("{row}{bit}")
-            } else {
-                format!("{row}{sep}{bit}")
-            };
-            if first || visible_len(&cand) <= inner_w {
-                row = cand;
-                first = false;
-            }
-        }
-        body.push(row);
-    }
-
-    // 4. Optional DRAM/NVMe host cache row (from Prometheus detail)
-    if let Some(d) = detail
-        && (d.host_cache_mem_bytes > 0
-            || d.host_cache_disk_bytes > 0
-            || d.host_cache_in_bps > 0.0
-            || d.host_cache_out_bps > 0.0)
-    {
-        let in_mb = d.host_cache_in_bps / (1024.0 * 1024.0);
-        let out_mb = d.host_cache_out_bps / (1024.0 * 1024.0);
-        body.push(format!(
-            "{}{}HOST {} {}DRAM {}{} · {}NVMe {}{} · {}↓{in_mb:.0} MB/s ↑{out_mb:.0} MB/s{}",
-            fg(t.subtext),
-            BOLD,
-            RESET,
-            fg(t.aqua),
-            fmt_bytes_gib(d.host_cache_mem_bytes),
-            RESET,
-            fg(t.blue),
-            fmt_bytes_gib(d.host_cache_disk_bytes),
-            RESET,
+        let warn_col = if min_free < (8u64 << 30) {
+            t.coral
+        } else {
+            t.muted
+        };
+        let cand = format!(
+            "{kv_row}  {}· min free {}{}{} @ {min_name}{}",
+            fg(t.sep),
+            fg(warn_col),
+            fmt_bytes_gib(min_free),
             fg(t.muted),
+            RESET
+        );
+        if visible_len(&cand) <= inner_w {
+            kv_row = cand;
+        }
+    }
+    body.push(kv_row);
+}
+
+fn push_flare_diffusion_row(
+    t: &Theme,
+    d: &crate::prom::FlareDetail,
+    inner_w: usize,
+    is_pure_diffusion: bool,
+    body: &mut Vec<String>,
+) {
+    let tag = if is_pure_diffusion { "DIFF" } else { "OMNI" };
+    let tag_col = if is_pure_diffusion { t.violet } else { t.aqua };
+    let mut row = format!("{}{}{tag:<4}{} ", fg(t.subtext), BOLD, RESET);
+    let sep = format!(" {}·{} ", fg(t.sep), RESET);
+    let mut parts: Vec<String> = Vec::new();
+    if let Some(mod_str) = d.model.modality.as_deref() {
+        parts.push(format!("{}{}{mod_str}{}", fg(tag_col), BOLD, RESET));
+    }
+    if !d.model.resolutions.is_empty() {
+        let shown: Vec<&str> = d
+            .model
+            .resolutions
+            .iter()
+            .take(3)
+            .map(String::as_str)
+            .collect();
+        let extra = if d.model.resolutions.len() > 3 {
+            format!(" +{}", d.model.resolutions.len() - 3)
+        } else {
+            String::new()
+        };
+        parts.push(format!("{}{}{extra}{}", fg(t.text), shown.join(","), RESET));
+    }
+    if d.model.image_editing {
+        parts.push(format!("{}{}edit{}", fg(t.ok), BOLD, RESET));
+    }
+    if let Some(steps) = &d.model.steps {
+        parts.push(format!(
+            "{}steps {} ({}-{}){}",
+            fg(t.muted),
+            steps.default,
+            steps.min,
+            steps.max,
             RESET
         ));
     }
-
-    // 4b. Dynamic Engram / PLE embedding table telemetry (only shown for models with Engram/PLE tables)
-    if let Some(eg) = detail.and_then(|d| d.engram.as_ref()) {
-        let mode_lbl = match (eg.storage.as_str(), eg.resident_scales) {
-            ("disk", true) => "DISK+SCALES",
-            ("disk", false) => "DISK",
-            _ => "RAM",
-        };
-        let mode_col = if eg.storage == "disk" { t.amber } else { t.ok };
-        let mut row = format!(
-            "{}{}ENGR {} {}{}{mode_lbl}{}",
-            fg(t.subtext),
-            BOLD,
-            RESET,
-            fg(mode_col),
-            BOLD,
-            RESET
-        );
-        let sep = format!(" {}·{} ", fg(t.sep), RESET);
-        let mut parts: Vec<String> = Vec::new();
-        if eg.storage == "disk" {
-            let hit = eg.row_cache_live_hit_rate.or(eg.row_cache_hit_rate);
-            if let Some(hr) = hit {
-                let hc = if hr >= 0.65 {
-                    t.ok
-                } else if hr >= 0.40 {
-                    t.amber
-                } else {
-                    t.coral
-                };
-                let fill = if eg.row_cache_capacity_rows > 0 {
-                    let f = eg.row_cache_resident_rows as f32 / eg.row_cache_capacity_rows as f32;
-                    format!("{} ", render_gauge(t, f, 8, None))
-                } else {
-                    String::new()
-                };
-                parts.push(format!(
-                    "{fill}{}{}{:.1}%{} {}hit{}",
-                    fg(hc),
-                    BOLD,
-                    hr * 100.0,
-                    RESET,
-                    fg(t.muted),
-                    RESET
-                ));
-            }
-            if let Some(ms) = eg.avg_gather_ms {
-                let g_rate = if eg.gathers_per_sec >= 0.5 {
-                    format!(" ({}/s)", fmt_num(eg.gathers_per_sec))
-                } else {
-                    String::new()
-                };
-                parts.push(format!(
-                    "{}{}{ms:.2}ms/g{}{}{g_rate}{}",
-                    fg(t.text),
-                    BOLD,
-                    RESET,
-                    fg(t.muted),
-                    RESET
-                ));
-            }
-            if eg.disk_read_bps > 0.0 || eg.disk_read_iops > 0.0 {
-                let wait = eg
-                    .disk_wait_ms
-                    .map(|w| format!(" w:{w:.2}ms"))
-                    .unwrap_or_default();
-                parts.push(format!(
-                    "{}NVMe {}/s{} {}({:.0} IOPS{wait}){}",
-                    fg(t.aqua),
-                    fmt_bps(eg.disk_read_bps),
-                    RESET,
-                    fg(t.muted),
-                    eg.disk_read_iops,
-                    RESET
-                ));
-            }
-            if eg.row_cache_bytes > 0 || eg.resident_scale_bytes > 0 {
-                let mem = if eg.resident_scale_bytes > 0 {
-                    format!(
-                        "{}+{} sc",
-                        fmt_bytes_gib(eg.row_cache_bytes),
-                        fmt_bytes_gib(eg.resident_scale_bytes)
-                    )
-                } else {
-                    fmt_bytes_gib(eg.row_cache_bytes)
-                };
-                parts.push(format!("{}cache {mem}{}", fg(t.muted), RESET));
-            }
-            if eg.prefetch_rows_loaded_total > 0 || eg.prefetch_errors_total > 0 {
-                let err_s = if eg.prefetch_errors_total > 0 {
-                    format!(
-                        " {}{}err:{}{}",
-                        fg(t.crimson),
-                        BOLD,
-                        eg.prefetch_errors_total,
-                        RESET
-                    )
-                } else {
-                    String::new()
-                };
-                parts.push(format!(
-                    "{}pre {}/s{}{err_s}",
-                    fg(t.muted),
-                    fmt_num(eg.prefetch_rows_per_sec),
-                    RESET
-                ));
-            }
-        } else {
-            if let Some(ms) = eg.avg_gather_ms {
-                parts.push(format!("{}{}{ms:.2}ms/g{}", fg(t.text), BOLD, RESET));
-            }
+    if let Some(df) = &d.diffusion {
+        if !is_pure_diffusion && (df.images_generations_total > 0 || df.images_edits_total > 0) {
             parts.push(format!(
-                "{}{}/s ({} gathers){}",
-                fg(t.muted),
-                fmt_num(eg.gathers_per_sec),
-                fmt_compact_int(eg.gathers_total as f64),
+                "{}img gen:{} edit:{}{}",
+                fg(t.aqua),
+                df.images_generations_total,
+                df.images_edits_total,
                 RESET
             ));
         }
-        for bit in parts {
-            let cand = format!("{row}{sep}{bit}");
-            if visible_len(&cand) <= inner_w {
-                row = cand;
-            }
+        if df.encode_launches > 0 || df.denoise_launches > 0 || df.decode_launches > 0 {
+            parts.push(format!(
+                "{}graphs enc:{} den:{} dec:{}{}",
+                fg(t.muted),
+                fmt_compact_int(df.encode_launches as f64),
+                fmt_compact_int(df.denoise_launches as f64),
+                fmt_compact_int(df.decode_launches as f64),
+                RESET
+            ));
         }
-        body.push(row);
     }
+    let mut first = true;
+    for bit in parts {
+        let cand = if first {
+            format!("{row}{bit}")
+        } else {
+            format!("{row}{sep}{bit}")
+        };
+        if first || visible_len(&cand) <= inner_w {
+            row = cand;
+            first = false;
+        }
+    }
+    body.push(row);
+}
 
-    // 5. MTP speculative decoding & CUDA graphs (rich Prometheus detail, fallback to Orbit rates)
+fn push_flare_host_cache_row(t: &Theme, d: &crate::prom::FlareDetail, body: &mut Vec<String>) {
+    if !(d.host_cache_mem_bytes > 0
+        || d.host_cache_disk_bytes > 0
+        || d.host_cache_in_bps > 0.0
+        || d.host_cache_out_bps > 0.0)
+    {
+        return;
+    }
+    let in_mb = d.host_cache_in_bps / (1024.0 * 1024.0);
+    let out_mb = d.host_cache_out_bps / (1024.0 * 1024.0);
+    body.push(format!(
+        "{}{}HOST {} {}DRAM {}{} · {}NVMe {}{} · {}↓{in_mb:.0} MB/s ↑{out_mb:.0} MB/s{}",
+        fg(t.subtext),
+        BOLD,
+        RESET,
+        fg(t.aqua),
+        fmt_bytes_gib(d.host_cache_mem_bytes),
+        RESET,
+        fg(t.blue),
+        fmt_bytes_gib(d.host_cache_disk_bytes),
+        RESET,
+        fg(t.muted),
+        RESET
+    ));
+}
+
+fn push_flare_engram_row(
+    t: &Theme,
+    eg: &crate::prom::EngramDetail,
+    inner_w: usize,
+    body: &mut Vec<String>,
+) {
+    let mode_lbl = match (eg.storage.as_str(), eg.resident_scales) {
+        ("disk", true) => "DISK+SCALES",
+        ("disk", false) => "DISK",
+        _ => "RAM",
+    };
+    let mode_col = if eg.storage == "disk" { t.amber } else { t.ok };
+    let mut row = format!(
+        "{}{}ENGR {} {}{}{mode_lbl}{}",
+        fg(t.subtext),
+        BOLD,
+        RESET,
+        fg(mode_col),
+        BOLD,
+        RESET
+    );
+    let sep = format!(" {}·{} ", fg(t.sep), RESET);
+    let mut parts: Vec<String> = Vec::new();
+    if eg.storage == "disk" {
+        let hit = eg.row_cache_live_hit_rate.or(eg.row_cache_hit_rate);
+        if let Some(hr) = hit {
+            let hc = if hr >= 0.65 {
+                t.ok
+            } else if hr >= 0.40 {
+                t.amber
+            } else {
+                t.coral
+            };
+            let fill = if eg.row_cache_capacity_rows > 0 {
+                let f = eg.row_cache_resident_rows as f32 / eg.row_cache_capacity_rows as f32;
+                format!("{} ", render_gauge(t, f, 8, None))
+            } else {
+                String::new()
+            };
+            parts.push(format!(
+                "{fill}{}{}{:.1}%{} {}hit{}",
+                fg(hc),
+                BOLD,
+                hr * 100.0,
+                RESET,
+                fg(t.muted),
+                RESET
+            ));
+        }
+        if let Some(ms) = eg.avg_gather_ms {
+            let g_rate = if eg.gathers_per_sec >= 0.5 {
+                format!(" ({}/s)", fmt_num(eg.gathers_per_sec))
+            } else {
+                String::new()
+            };
+            parts.push(format!(
+                "{}{}{ms:.2}ms/g{}{}{g_rate}{}",
+                fg(t.text),
+                BOLD,
+                RESET,
+                fg(t.muted),
+                RESET
+            ));
+        }
+        if eg.disk_read_bps > 0.0 || eg.disk_read_iops > 0.0 {
+            let wait = eg
+                .disk_wait_ms
+                .map(|w| format!(" w:{w:.2}ms"))
+                .unwrap_or_default();
+            parts.push(format!(
+                "{}NVMe {}/s{} {}({:.0} IOPS{wait}){}",
+                fg(t.aqua),
+                fmt_bps(eg.disk_read_bps),
+                RESET,
+                fg(t.muted),
+                eg.disk_read_iops,
+                RESET
+            ));
+        }
+        if eg.row_cache_bytes > 0 || eg.resident_scale_bytes > 0 {
+            let mem = if eg.resident_scale_bytes > 0 {
+                format!(
+                    "{}+{} sc",
+                    fmt_bytes_gib(eg.row_cache_bytes),
+                    fmt_bytes_gib(eg.resident_scale_bytes)
+                )
+            } else {
+                fmt_bytes_gib(eg.row_cache_bytes)
+            };
+            parts.push(format!("{}cache {mem}{}", fg(t.muted), RESET));
+        }
+        if eg.prefetch_rows_loaded_total > 0 || eg.prefetch_errors_total > 0 {
+            let err_s = if eg.prefetch_errors_total > 0 {
+                format!(
+                    " {}{}err:{}{}",
+                    fg(t.crimson),
+                    BOLD,
+                    eg.prefetch_errors_total,
+                    RESET
+                )
+            } else {
+                String::new()
+            };
+            parts.push(format!(
+                "{}pre {}/s{}{err_s}",
+                fg(t.muted),
+                fmt_num(eg.prefetch_rows_per_sec),
+                RESET
+            ));
+        }
+    } else {
+        if let Some(ms) = eg.avg_gather_ms {
+            parts.push(format!("{}{}{ms:.2}ms/g{}", fg(t.text), BOLD, RESET));
+        }
+        parts.push(format!(
+            "{}{}/s ({} gathers){}",
+            fg(t.muted),
+            fmt_num(eg.gathers_per_sec),
+            fmt_compact_int(eg.gathers_total as f64),
+            RESET
+        ));
+    }
+    for bit in parts {
+        let cand = format!("{row}{sep}{bit}");
+        if visible_len(&cand) <= inner_w {
+            row = cand;
+        }
+    }
+    body.push(row);
+}
+
+fn push_flare_mtp_rows(t: &Theme, grp: &LiveGroupView, body: &mut Vec<String>) {
+    let latest = grp.latest.as_ref();
+    let detail = grp.detail.as_ref();
+
     if let Some(d) = detail
         && (d.draft_rounds > 0 || !d.mtp_depths.is_empty())
     {
@@ -904,34 +959,111 @@ fn render_active_flare_card(
             RESET
         ));
     }
+}
 
-    if let Some(op) = ctx
+fn push_flare_running_op_tail(ctx: &RenderCtx<'_>, inner_w: usize, body: &mut Vec<String>) {
+    let t = ctx.theme;
+    let Some(op) = ctx
         .state
         .operation
         .as_ref()
         .filter(|o| o.state == "running")
-    {
+    else {
+        return;
+    };
+    body.push(format!(
+        "{}{}▸ {} {}{} ({}) — {}[x] cancel  [l] logs{}",
+        fg(t.amber),
+        BOLD,
+        op.kind,
+        op.group,
+        RESET,
+        op.phase,
+        fg(t.muted),
+        RESET
+    ));
+    let skip = op.log.len().saturating_sub(2);
+    for ln in op.log.iter().skip(skip) {
         body.push(format!(
-            "{}{}▸ {} {}{} ({}) — {}[x] cancel  [l] logs{}",
-            fg(t.amber),
-            BOLD,
-            op.kind,
-            op.group,
-            RESET,
-            op.phase,
+            "  {}{}{}",
             fg(t.muted),
+            clip_plain(ln, inner_w.saturating_sub(2)),
             RESET
         ));
-        let skip = op.log.len().saturating_sub(2);
-        for ln in op.log.iter().skip(skip) {
-            body.push(format!(
-                "  {}{}{}",
-                fg(t.muted),
-                clip_plain(ln, inner_w.saturating_sub(2)),
-                RESET
-            ));
+    }
+}
+
+fn render_active_flare_card(
+    ctx: &RenderCtx<'_>,
+    group_name: &str,
+    grp: &LiveGroupView,
+    width: usize,
+    max_rows: usize,
+    inner_w: usize,
+) -> Vec<String> {
+    let t = ctx.theme;
+    let latest = grp.latest.as_ref();
+    let detail = grp.detail.as_ref();
+
+    let dec_val = latest.map(|p| p.generation_tps).unwrap_or(0.0);
+    let pre_val = latest.map(|p| p.prefill_tps).unwrap_or(0.0);
+    let active_reqs = latest.map(|p| p.active).unwrap_or(0);
+    let is_busy = active_reqs > 0 || dec_val > 1.0 || pre_val > 1.0;
+    let is_pure_diffusion = detail.is_some_and(|d| d.model.is_pure_diffusion());
+    let is_omni = detail.is_some_and(|d| d.model.is_omni());
+
+    let flags = FlareHeaderFlags {
+        is_busy,
+        is_pure_diffusion,
+        is_omni,
+    };
+    let (title, rtag) = build_flare_header(ctx, group_name, grp, inner_w, &flags);
+    let mut body = Vec::new();
+
+    if !grp.serving {
+        push_flare_loading_body(ctx, group_name, grp, inner_w, &mut body);
+        return draw_card(&title, &rtag, &body, width, t.amber);
+    }
+
+    // 1. KPI pills + 2. Live decode tok/s waveform
+    push_flare_kpi_pills(
+        ctx,
+        grp,
+        inner_w,
+        dec_val,
+        pre_val,
+        active_reqs,
+        is_busy,
+        is_pure_diffusion,
+        &mut body,
+    );
+    if !is_pure_diffusion {
+        push_flare_waveform(ctx, group_name, grp, dec_val, max_rows, inner_w, &mut body);
+    }
+
+    // 3. Stacked KV cache bar (suppressed for zero-KV pure-diffusion cores)
+    if !is_pure_diffusion {
+        push_flare_kv_row(ctx, grp, inner_w, &mut body);
+    }
+
+    // 3b. Diffusion / Omni capability & graph launch row (`#952`)
+    if let Some(d) = detail
+        && (is_pure_diffusion || is_omni)
+    {
+        push_flare_diffusion_row(t, d, inner_w, is_pure_diffusion, &mut body);
+    }
+
+    // 4. Optional DRAM/NVMe host cache row + 4b. Dynamic Engram / PLE telemetry
+    if let Some(d) = detail {
+        push_flare_host_cache_row(t, d, &mut body);
+        if let Some(eg) = d.engram.as_ref() {
+            push_flare_engram_row(t, eg, inner_w, &mut body);
         }
     }
+
+    // 5. MTP speculative decoding & CUDA graphs (rich Prometheus detail, fallback to Orbit rates)
+    push_flare_mtp_rows(t, grp, &mut body);
+    push_flare_running_op_tail(ctx, inner_w, &mut body);
 
     let bcol = if is_busy {
         let breathe = 0.35 + 0.28 * ((ctx.now_s * 3.2) as f32).sin().abs();
