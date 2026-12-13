@@ -467,55 +467,30 @@ async fn api_key_scopes_and_expiry_enforce_least_privilege() {
 
 #[test]
 fn every_registered_route_has_explicit_scope_classification() {
-    let src = include_str!("../mod.rs");
-    let start = src
-        .find("pub fn router(app: Arc<App>) -> Router {")
-        .expect("router() definition not found");
-    let body = &src[start..];
-    let protected_end = body
-        .find(".route_layer(middleware::from_fn_with_state(")
-        .expect("protected router end not found");
-    let protected_block = &body[..protected_end];
-
-    let mut pairs: Vec<(Method, String)> = Vec::new();
-    let mut cursor = protected_block;
-    while let Some(idx) = cursor.find(".route(") {
-        cursor = &cursor[idx + 7..];
-        let Some(q1) = cursor.find('"') else {
-            break;
-        };
-        let after_q1 = &cursor[q1 + 1..];
-        let Some(q2) = after_q1.find('"') else {
-            break;
-        };
-        let path = after_q1[..q2].to_owned();
-        // Scan handler expression up to the next `.route(` or end of block.
-        let expr_end = after_q1[q2 + 1..]
-            .find(".route(")
-            .unwrap_or(after_q1.len() - q2 - 1);
-        let expr = &after_q1[q2 + 1..q2 + 1 + expr_end];
-        if expr.contains("get(") {
-            pairs.push((Method::GET, path.clone()));
-        }
-        if expr.contains("post(") || expr.contains(".post(") {
-            pairs.push((Method::POST, path.clone()));
-        }
-        if expr.contains("delete(") || expr.contains(".delete(") {
-            pairs.push((Method::DELETE, path));
-        }
-    }
-
     assert_eq!(
-        pairs.len(),
+        PROTECTED_ROUTES.len(),
         82,
-        "expected 82 protected (method, path) pairs in api::router(), got {}: {pairs:?}",
-        pairs.len()
+        "expected 82 protected (method, path) pairs in api::PROTECTED_ROUTES, got {}",
+        PROTECTED_ROUTES.len()
     );
+    let mut seen = std::collections::HashSet::new();
     let (mut read_n, mut ctrl_n, mut admin_n) = (0usize, 0usize, 0usize);
-    for (method, path) in &pairs {
+    for &(method, path, expected_scope) in PROTECTED_ROUTES {
+        assert!(
+            seen.insert((method.clone(), path)),
+            "duplicate protected route entry: {method} {path}"
+        );
         let scope = required_scope_explicit(method, path).unwrap_or_else(|| {
             panic!("route {method} {path} is missing from required_scope_explicit")
         });
+        assert_eq!(scope, expected_scope, "scope mismatch for {method} {path}");
+        if *method == Method::GET {
+            assert_eq!(
+                required_scope_explicit(&Method::HEAD, path),
+                Some(expected_scope),
+                "HEAD scope mismatch for {path}"
+            );
+        }
         match scope {
             KeyScope::Read => read_n += 1,
             KeyScope::Control => ctrl_n += 1,
@@ -523,13 +498,21 @@ fn every_registered_route_has_explicit_scope_classification() {
         }
     }
     assert_eq!((read_n, ctrl_n, admin_n), (40, 21, 21));
-    // Unclassified routes fail closed to Admin.
+    // Unclassified routes and mismatched methods fail closed to Admin.
     assert_eq!(
         required_scope_explicit(&Method::POST, "/api/future-unclassified"),
         None
     );
     assert_eq!(
         required_scope(&Method::POST, "/api/future-unclassified"),
+        KeyScope::Admin
+    );
+    assert_eq!(
+        required_scope_explicit(&Method::HEAD, "/api/groups/build-command"),
+        None
+    );
+    assert_eq!(
+        required_scope(&Method::HEAD, "/api/groups/build-command"),
         KeyScope::Admin
     );
 }

@@ -23,7 +23,7 @@ use axum::extract::{DefaultBodyLimit, MatchedPath, Request, State};
 use axum::http::{Method, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{delete, get, post};
+use axum::routing::{MethodRouter, get};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -660,103 +660,168 @@ async fn refresh_keys(app: &App) {
     keys.apply_text(text.as_deref(), stamp);
 }
 
-/// Explicit scope classification for every protected Uplink API `(method, path)` pair.
-/// Returns `None` for any unregistered/unclassified route so tests can verify 1-to-1 parity
-/// with `api::router()` while [`required_scope`] fails closed to [`KeyScope::Admin`].
-fn required_scope_explicit(method: &Method, path: &str) -> Option<KeyScope> {
-    let is_get = *method == Method::GET || *method == Method::HEAD;
-    match (is_get, method, path) {
-        // Read-only cluster, telemetry, logs, catalog, audit, doctor, and redacted config routes.
-        (true, _, "/api/cluster")
-        | (true, _, "/api/cluster/placements")
-        | (true, _, "/api/cores")
-        | (true, _, "/api/cores/local")
-        | (true, _, "/api/cores/inspect-trust")
-        | (true, _, "/api/gateway")
-        | (true, _, "/api/groups")
-        | (true, _, "/api/groups/{name}/logs")
-        | (true, _, "/api/audit")
-        | (true, _, "/api/audit/stream")
-        | (true, _, "/api/config")
-        | (true, _, "/api/doctor")
-        | (true, _, "/api/operation")
-        | (true, _, "/api/operation/stream")
-        | (true, _, "/api/benchmark")
-        | (true, _, "/api/benchmark/stream")
-        | (true, _, "/api/tools")
-        | (true, _, "/api/maintenance")
-        | (true, _, "/api/maintenance/stream")
-        | (true, _, "/api/flare-update")
-        | (true, _, "/api/flare-update/stream")
-        | (true, _, "/api/catalog/recipes")
-        | (true, _, "/api/catalog/cores")
-        | (true, _, "/api/catalog/cores/inspect")
-        | (true, _, "/api/catalog/inventory")
-        | (true, _, "/api/downloads")
-        | (true, _, "/api/downloads/stream")
-        | (true, _, "/api/comfy")
-        | (true, _, "/api/comfy/logs")
-        | (true, _, "/api/services")
-        | (true, _, "/api/services/{id}")
-        | (true, _, "/api/services/{id}/logs")
-        | (true, _, "/api/metrics")
-        | (true, _, "/api/metrics/prometheus")
-        | (true, _, "/api/metrics/stream")
-        | (true, _, "/api/self-metrics")
-        | (true, _, "/api/fleet/lease")
-        | (true, _, "/api/quiet-hours")
-        | (true, _, "/api/ups")
-        // Pure dry-run preview builder (zero side effects).
-        | (false, &Method::POST, "/api/groups/build-command") => Some(KeyScope::Read),
+/// Single-source table for every protected Uplink API route and its required [`KeyScope`].
+///
+/// Generates:
+/// - `build_protected_router()` for [`router`]
+/// - `required_scope_explicit(method, path)` for [`required_scope`] (mapping `HEAD` → `GET`)
+/// - `PROTECTED_ROUTES` under `#[cfg(test)]` for scope-inventory assertions
+///
+/// Duplicate `(method, path)` entries trigger `unreachable_patterns` at compile time under
+/// `-D warnings`, and it is structurally impossible for a registered route to lack a scope.
+macro_rules! define_protected_routes {
+    (@add_method $mr:expr, GET, $handler:path) => {
+        $mr.get($handler)
+    };
+    (@add_method $mr:expr, POST, $handler:path) => {
+        $mr.post($handler)
+    };
+    (@add_method $mr:expr, DELETE, $handler:path) => {
+        $mr.delete($handler)
+    };
+    (
+        $(
+            $path:literal => {
+                $( $method:ident : $handler:path => $scope:ident ),+ $(,)?
+            }
+        ),* $(,)?
+    ) => {
+        fn build_protected_router() -> Router<Arc<App>> {
+            let protected = Router::new();
+            $(
+                let mr = MethodRouter::new();
+                $(
+                    let mr = define_protected_routes!(@add_method mr, $method, $handler);
+                )+
+                let protected = protected.route($path, mr);
+            )*
+            protected
+        }
 
-        // Day-to-day serving lifecycle control (no destructive disk/OS/config mutations).
-        (false, &Method::POST, "/api/cluster/purge")
-        | (false, &Method::POST, "/api/notify/test")
-        | (false, &Method::POST, "/api/gateway/sync")
-        | (false, &Method::POST, "/api/groups/{name}/start")
-        | (false, &Method::POST, "/api/groups/{name}/stop")
-        | (false, &Method::POST, "/api/groups/{name}/ping")
-        | (false, &Method::POST, "/api/switch")
-        | (false, &Method::POST, "/api/operation/cancel")
-        | (false, &Method::POST, "/api/benchmark")
-        | (false, &Method::POST, "/api/benchmark/cancel")
-        | (false, &Method::POST, "/api/comfy/start")
-        | (false, &Method::POST, "/api/comfy/stop")
-        | (false, &Method::POST, "/api/services/{id}/start")
-        | (false, &Method::POST, "/api/services/{id}/stop")
-        | (false, &Method::POST, "/api/full/start")
-        | (false, &Method::POST, "/api/full/stop")
-        | (false, &Method::POST, "/api/full/restart")
-        | (false, &Method::POST, "/api/fleet/down")
-        | (false, &Method::POST, "/api/quiet-hours/snooze")
-        | (false, &Method::POST, "/api/quiet-hours/run-now")
-        | (false, &Method::POST, "/api/flare-update/verify") => Some(KeyScope::Control),
+        /// Explicit scope classification for every protected Uplink API `(method, path)` pair.
+        /// Returns `None` for any unregistered route so [`required_scope`] fails closed to
+        /// [`KeyScope::Admin`].
+        fn required_scope_explicit(method: &Method, path: &str) -> Option<KeyScope> {
+            let effective = if *method == Method::HEAD {
+                &Method::GET
+            } else {
+                method
+            };
+            match (effective, path) {
+                $(
+                    $(
+                        (&Method::$method, $path) => Some(KeyScope::$scope),
+                    )+
+                )*
+                _ => None,
+            }
+        }
 
-        // Destructive, host-modifying, or persistent-definition mutations.
-        (false, &Method::POST, "/api/cores/push")
-        | (false, &Method::POST, "/api/cores/relocate")
-        | (false, &Method::POST, "/api/cores/remove")
-        | (false, &Method::POST, "/api/cores/gc")
-        | (false, &Method::POST, "/api/groups/launch")
-        | (false, &Method::DELETE, "/api/groups/{name}")
-        | (false, &Method::POST, "/api/maintenance/update")
-        | (false, &Method::POST, "/api/maintenance/reboot")
-        | (false, &Method::POST, "/api/maintenance/shutdown")
-        | (false, &Method::POST, "/api/maintenance/dismiss")
-        | (false, &Method::POST, "/api/maintenance/cancel")
-        | (false, &Method::POST, "/api/flare-update/config")
-        | (false, &Method::POST, "/api/flare-update/start")
-        | (false, &Method::POST, "/api/flare-update/cancel")
-        | (false, &Method::POST, "/api/downloads")
-        | (false, &Method::POST, "/api/downloads/cancel")
-        | (false, &Method::POST, "/api/models/delete")
-        | (false, &Method::POST, "/api/services")
-        | (false, &Method::DELETE, "/api/services/{id}")
-        | (false, &Method::POST, "/api/fleet/lease/break")
-        | (false, &Method::POST, "/api/quiet-hours") => Some(KeyScope::Admin),
+        #[cfg(test)]
+        const PROTECTED_ROUTES: &[(&Method, &str, KeyScope)] = &[
+            $(
+                $(
+                    (&Method::$method, $path, KeyScope::$scope),
+                )+
+            )*
+        ];
+    };
+}
 
-        _ => None,
-    }
+define_protected_routes! {
+    "/api/cluster" => { GET: groups::cluster => Read },
+    "/api/cluster/placements" => { GET: groups::cluster_placements => Read },
+    "/api/cluster/purge" => { POST: groups::purge_cluster => Control },
+    "/api/cores" => { GET: cores::cores => Read },
+    "/api/cores/local" => { GET: cores::get_cores_local => Read },
+    "/api/cores/inspect-trust" => { GET: cores::inspect_core_trust => Read },
+    "/api/cores/push" => { POST: cores::push_core => Admin },
+    "/api/cores/relocate" => { POST: cores::relocate_core => Admin },
+    "/api/cores/remove" => { POST: cores::remove_core => Admin },
+    "/api/cores/gc" => { POST: cores::gc_cores => Admin },
+    "/api/notify/test" => { POST: system::test_notify => Control },
+    "/api/gateway" => { GET: system::get_gateway => Read },
+    "/api/gateway/sync" => { POST: system::sync_gateway => Control },
+    "/api/groups" => { GET: groups::groups => Read },
+    // Pure dry-run preview builder (zero side effects).
+    "/api/groups/build-command" => { POST: groups::build_group_command => Read },
+    "/api/groups/launch" => { POST: groups::launch_group => Admin },
+    "/api/groups/{name}" => { DELETE: groups::remove_group => Admin },
+    "/api/groups/{name}/start" => { POST: groups::start_group => Control },
+    "/api/groups/{name}/stop" => { POST: groups::stop_group => Control },
+    "/api/groups/{name}/ping" => { POST: groups::ping_group => Control },
+    "/api/groups/{name}/logs" => { GET: groups::logs => Read },
+    "/api/audit" => { GET: system::get_audit => Read },
+    "/api/audit/stream" => { GET: system::stream_audit => Read },
+    "/api/config" => { GET: system::get_config => Read },
+    "/api/doctor" => { GET: system::get_doctor => Read },
+    "/api/fleet/lease" => { GET: system::get_fleet_lease => Read },
+    "/api/fleet/lease/break" => { POST: system::break_fleet_lease => Admin },
+    "/api/fleet/down" => { POST: services::fleet_down => Control },
+    "/api/switch" => { POST: groups::switch_group => Control },
+    "/api/operation" => { GET: groups::operation => Read },
+    "/api/operation/stream" => { GET: groups::stream_operation => Read },
+    "/api/operation/cancel" => { POST: groups::cancel_operation => Control },
+    "/api/benchmark" => {
+        GET: jobs::get_benchmark => Read,
+        POST: jobs::start_benchmark => Control,
+    },
+    "/api/benchmark/stream" => { GET: jobs::stream_benchmark => Read },
+    "/api/benchmark/cancel" => { POST: jobs::cancel_benchmark => Control },
+    "/api/tools" => { GET: system::get_tools => Read },
+    "/api/maintenance" => { GET: jobs::get_maintenance => Read },
+    "/api/maintenance/update" => { POST: jobs::start_maintenance_update => Admin },
+    "/api/maintenance/reboot" => { POST: jobs::confirm_maintenance_reboot => Admin },
+    "/api/maintenance/shutdown" => { POST: jobs::request_maintenance_shutdown => Admin },
+    "/api/maintenance/dismiss" => { POST: jobs::dismiss_maintenance_reboot => Admin },
+    "/api/maintenance/cancel" => { POST: jobs::cancel_maintenance => Admin },
+    "/api/maintenance/stream" => { GET: jobs::stream_maintenance => Read },
+    "/api/flare-update" => { GET: jobs::get_flare_update => Read },
+    "/api/flare-update/config" => { POST: jobs::update_flare_update_config => Admin },
+    "/api/flare-update/start" => { POST: jobs::start_flare_update => Admin },
+    "/api/flare-update/verify" => { POST: jobs::verify_flare_update => Control },
+    "/api/flare-update/cancel" => { POST: jobs::cancel_flare_update => Admin },
+    "/api/flare-update/stream" => { GET: jobs::stream_flare_update => Read },
+    "/api/catalog/recipes" => { GET: cores::get_catalog_recipes => Read },
+    "/api/catalog/cores" => { GET: cores::get_catalog_cores => Read },
+    "/api/catalog/cores/inspect" => { GET: cores::inspect_catalog_core => Read },
+    "/api/catalog/inventory" => { GET: cores::get_catalog_inventory => Read },
+    "/api/downloads" => {
+        GET: cores::get_downloads => Read,
+        POST: cores::start_download => Admin,
+    },
+    "/api/downloads/cancel" => { POST: cores::cancel_download => Admin },
+    "/api/downloads/stream" => { GET: cores::stream_downloads => Read },
+    "/api/models/delete" => { POST: cores::delete_model => Admin },
+    "/api/comfy" => { GET: services::get_comfy => Read },
+    "/api/comfy/start" => { POST: services::start_comfy => Control },
+    "/api/comfy/stop" => { POST: services::stop_comfy => Control },
+    "/api/comfy/logs" => { GET: services::comfy_logs => Read },
+    "/api/services" => {
+        GET: services::list_services => Read,
+        POST: services::register_service => Admin,
+    },
+    "/api/services/{id}" => {
+        GET: services::get_service => Read,
+        DELETE: services::deregister_service => Admin,
+    },
+    "/api/services/{id}/start" => { POST: services::start_service => Control },
+    "/api/services/{id}/stop" => { POST: services::stop_service => Control },
+    "/api/services/{id}/logs" => { GET: services::service_logs => Read },
+    "/api/full/start" => { POST: services::full_start => Control },
+    "/api/full/stop" => { POST: services::full_stop => Control },
+    "/api/full/restart" => { POST: services::full_restart => Control },
+    "/api/metrics" => { GET: system::metrics => Read },
+    "/api/metrics/prometheus" => { GET: system::cluster_prometheus => Read },
+    "/api/metrics/stream" => { GET: system::stream => Read },
+    "/api/self-metrics" => { GET: system::get_self_metrics => Read },
+    "/api/quiet-hours" => {
+        GET: schedule::get_quiet_hours => Read,
+        POST: schedule::update_quiet_hours => Admin,
+    },
+    "/api/quiet-hours/snooze" => { POST: schedule::snooze_quiet_hours => Control },
+    "/api/quiet-hours/run-now" => { POST: schedule::run_quiet_hours_now => Control },
+    "/api/ups" => { GET: schedule::get_ups => Read },
 }
 
 /// Required privilege tier for every protected Uplink API route.
@@ -1138,126 +1203,7 @@ pub(super) fn body<T: Default + serde::de::DeserializeOwned>(bytes: &[u8]) -> Re
 }
 
 pub fn router(app: Arc<App>) -> Router {
-    let protected = Router::new()
-        .route("/api/cluster", get(groups::cluster))
-        .route("/api/cluster/placements", get(groups::cluster_placements))
-        .route("/api/cluster/purge", post(groups::purge_cluster))
-        .route("/api/cores", get(cores::cores))
-        .route("/api/cores/local", get(cores::get_cores_local))
-        .route("/api/cores/inspect-trust", get(cores::inspect_core_trust))
-        .route("/api/cores/push", post(cores::push_core))
-        .route("/api/cores/relocate", post(cores::relocate_core))
-        .route("/api/cores/remove", post(cores::remove_core))
-        .route("/api/cores/gc", post(cores::gc_cores))
-        .route("/api/notify/test", post(system::test_notify))
-        .route("/api/gateway", get(system::get_gateway))
-        .route("/api/gateway/sync", post(system::sync_gateway))
-        .route("/api/groups", get(groups::groups))
-        .route(
-            "/api/groups/build-command",
-            post(groups::build_group_command),
-        )
-        .route("/api/groups/launch", post(groups::launch_group))
-        .route("/api/groups/{name}", delete(groups::remove_group))
-        .route("/api/groups/{name}/start", post(groups::start_group))
-        .route("/api/groups/{name}/stop", post(groups::stop_group))
-        .route("/api/groups/{name}/ping", post(groups::ping_group))
-        .route("/api/groups/{name}/logs", get(groups::logs))
-        .route("/api/audit", get(system::get_audit))
-        .route("/api/audit/stream", get(system::stream_audit))
-        .route("/api/config", get(system::get_config))
-        .route("/api/doctor", get(system::get_doctor))
-        .route("/api/fleet/lease", get(system::get_fleet_lease))
-        .route("/api/fleet/lease/break", post(system::break_fleet_lease))
-        .route("/api/fleet/down", post(services::fleet_down))
-        .route("/api/switch", post(groups::switch_group))
-        .route("/api/operation", get(groups::operation))
-        .route("/api/operation/stream", get(groups::stream_operation))
-        .route("/api/operation/cancel", post(groups::cancel_operation))
-        .route(
-            "/api/benchmark",
-            get(jobs::get_benchmark).post(jobs::start_benchmark),
-        )
-        .route("/api/benchmark/stream", get(jobs::stream_benchmark))
-        .route("/api/benchmark/cancel", post(jobs::cancel_benchmark))
-        .route("/api/tools", get(system::get_tools))
-        .route("/api/maintenance", get(jobs::get_maintenance))
-        .route(
-            "/api/maintenance/update",
-            post(jobs::start_maintenance_update),
-        )
-        .route(
-            "/api/maintenance/reboot",
-            post(jobs::confirm_maintenance_reboot),
-        )
-        .route(
-            "/api/maintenance/shutdown",
-            post(jobs::request_maintenance_shutdown),
-        )
-        .route(
-            "/api/maintenance/dismiss",
-            post(jobs::dismiss_maintenance_reboot),
-        )
-        .route("/api/maintenance/cancel", post(jobs::cancel_maintenance))
-        .route("/api/maintenance/stream", get(jobs::stream_maintenance))
-        .route("/api/flare-update", get(jobs::get_flare_update))
-        .route(
-            "/api/flare-update/config",
-            post(jobs::update_flare_update_config),
-        )
-        .route("/api/flare-update/start", post(jobs::start_flare_update))
-        .route("/api/flare-update/verify", post(jobs::verify_flare_update))
-        .route("/api/flare-update/cancel", post(jobs::cancel_flare_update))
-        .route("/api/flare-update/stream", get(jobs::stream_flare_update))
-        .route("/api/catalog/recipes", get(cores::get_catalog_recipes))
-        .route("/api/catalog/cores", get(cores::get_catalog_cores))
-        .route(
-            "/api/catalog/cores/inspect",
-            get(cores::inspect_catalog_core),
-        )
-        .route("/api/catalog/inventory", get(cores::get_catalog_inventory))
-        .route(
-            "/api/downloads",
-            get(cores::get_downloads).post(cores::start_download),
-        )
-        .route("/api/downloads/cancel", post(cores::cancel_download))
-        .route("/api/downloads/stream", get(cores::stream_downloads))
-        .route("/api/models/delete", post(cores::delete_model))
-        .route("/api/comfy", get(services::get_comfy))
-        .route("/api/comfy/start", post(services::start_comfy))
-        .route("/api/comfy/stop", post(services::stop_comfy))
-        .route("/api/comfy/logs", get(services::comfy_logs))
-        .route(
-            "/api/services",
-            get(services::list_services).post(services::register_service),
-        )
-        .route(
-            "/api/services/{id}",
-            get(services::get_service).delete(services::deregister_service),
-        )
-        .route("/api/services/{id}/start", post(services::start_service))
-        .route("/api/services/{id}/stop", post(services::stop_service))
-        .route("/api/services/{id}/logs", get(services::service_logs))
-        .route("/api/full/start", post(services::full_start))
-        .route("/api/full/stop", post(services::full_stop))
-        .route("/api/full/restart", post(services::full_restart))
-        .route("/api/metrics", get(system::metrics))
-        .route("/api/metrics/prometheus", get(system::cluster_prometheus))
-        .route("/api/metrics/stream", get(system::stream))
-        .route("/api/self-metrics", get(system::get_self_metrics))
-        .route(
-            "/api/quiet-hours",
-            get(schedule::get_quiet_hours).post(schedule::update_quiet_hours),
-        )
-        .route(
-            "/api/quiet-hours/snooze",
-            post(schedule::snooze_quiet_hours),
-        )
-        .route(
-            "/api/quiet-hours/run-now",
-            post(schedule::run_quiet_hours_now),
-        )
-        .route("/api/ups", get(schedule::get_ups))
+    let protected = build_protected_router()
         .route_layer(middleware::from_fn_with_state(app.clone(), authorize));
     Router::new()
         .route("/api/health", get(system::health))
