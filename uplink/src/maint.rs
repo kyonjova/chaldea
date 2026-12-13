@@ -569,10 +569,6 @@ fn is_valid_maint_node(s: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
 }
 
-fn is_local_node(node: &str, local_short: &str) -> bool {
-    crate::sys::is_local_node_with_host(node, local_short)
-}
-
 /// Partition cluster nodes into `(peers_descending, optional_controller)` so updates follow
 /// `3, 2, 1` (parallel peers) then `0` (controller last).
 pub fn plan_node_order(all_nodes: &[String], local_short: &str) -> (Vec<String>, Option<String>) {
@@ -583,7 +579,7 @@ pub fn plan_node_order(all_nodes: &[String], local_short: &str) -> (Vec<String>,
         if trimmed.is_empty() {
             continue;
         }
-        if is_local_node(trimmed, local_short) {
+        if crate::sys::is_local_node_with_host(trimmed, local_short) {
             if controller.is_none() {
                 controller = Some(trimmed.to_owned());
             }
@@ -597,9 +593,7 @@ pub fn plan_node_order(all_nodes: &[String], local_short: &str) -> (Vec<String>,
     (peers, controller)
 }
 
-pub(crate) use crate::util::shell_join;
-#[cfg(test)]
-use crate::util::shell_quote;
+use crate::util::shell_join;
 
 async fn audit_maint(app: &App, job: &MaintenanceJob, event: &str) {
     let line = json!({
@@ -713,7 +707,10 @@ pub(crate) fn resolve_target_nodes(
         app.config.maintenance.nodes.clone()
     } else {
         let mut discovered = app.store.node_names();
-        if !discovered.iter().any(|n| is_local_node(n, local_short)) {
+        if !discovered
+            .iter()
+            .any(|n| crate::sys::is_local_node_with_host(n, local_short))
+        {
             discovered.push(local_short.to_owned());
         }
         discovered
@@ -1967,20 +1964,6 @@ mod tests {
         let (peers, ctrl) = plan_node_order(&nodes, "spark-0");
         assert_eq!(peers, vec!["spark-3", "spark-2", "spark-1"]);
         assert_eq!(ctrl.as_deref(), Some("spark-0"));
-    }
-
-    #[test]
-    fn shell_quoting_preserves_safe_and_special_args() {
-        assert_eq!(
-            shell_join(&[
-                "sudo".into(),
-                "-n".into(),
-                "/usr/local/bin/chaldea-spark-update".into(),
-                "upgrade".into()
-            ]),
-            "sudo -n /usr/local/bin/chaldea-spark-update upgrade"
-        );
-        assert_eq!(shell_quote("a b'c"), "'a b'\\''c'");
     }
 
     #[test]

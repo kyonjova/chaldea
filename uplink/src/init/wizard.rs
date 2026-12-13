@@ -648,7 +648,7 @@ fn upgrade_flare_update_section(
             .nodes
             .iter()
             .map(|(n, _)| n.clone())
-            .filter(|n| !services::is_local_node(n))
+            .filter(|n| !crate::sys::is_local_node(n))
             .collect();
         sync_flare_update_peers(&peers, &disc.nodes);
         return Ok(true);
@@ -1131,7 +1131,7 @@ fn collect_fresh_init_answers(
 
     let peers: Vec<String> = cluster_nodes
         .iter()
-        .filter(|n| n.as_str() != disc.hostname)
+        .filter(|n| !crate::sys::is_local_node_with_host(n, &disc.hostname))
         .cloned()
         .collect();
 
@@ -1242,7 +1242,7 @@ fn configure_comfy_during_init(
             let items: Vec<(String, String, bool)> = cluster_nodes
                 .iter()
                 .map(|n| {
-                    let is_local = n == &disc.hostname;
+                    let is_local = crate::sys::is_local_node_with_host(n, &disc.hostname);
                     let note = if is_local {
                         "controller (local)".to_owned()
                     } else {
@@ -1302,7 +1302,7 @@ fn configure_comfy_during_init(
             };
 
             for node in &target_nodes {
-                if node == &disc.hostname || node == "localhost" {
+                if crate::sys::is_local_node_with_host(node, &disc.hostname) {
                     println!("  Installing ComfyUI locally on '{node}'...");
                     match install_comfy_stack(
                         &comfy_dir,

@@ -207,14 +207,10 @@ fn is_valid_core_spec(spec: &str) -> bool {
     ok_part(model) && ok_part(version)
 }
 
-pub(crate) fn is_local_node_name(n: &str) -> bool {
-    crate::sys::is_local_node(n)
-}
-
 /// Allowlist check for remote node targets: must be the local host or appear in `orbit.toml`,
 /// `[ssh.nodes]`, `[topology].nodes`, or the live cluster store.
 pub(crate) fn is_known_cluster_node(app: &App, node: &str) -> bool {
-    if is_local_node_name(node) {
+    if crate::sys::is_local_node(node) {
         return true;
     }
     let orbit_addrs = crate::ssh::load_orbit_addresses(app.config.effective_orbit_config());
@@ -286,7 +282,7 @@ async fn run_flare_models_on_node(
 ) -> Result<(bool, String, String), String> {
     let is_local = match node {
         None => true,
-        Some(n) => is_local_node_name(n),
+        Some(n) => crate::sys::is_local_node(n),
     };
 
     if is_local {
@@ -311,7 +307,7 @@ async fn run_flare_models_on_node(
     let mut remote_words = Vec::with_capacity(args.len() + 1);
     remote_words.push(app.flare.program.display().to_string());
     remote_words.extend(args.iter().cloned());
-    let remote_cmd = crate::maint::shell_join(&remote_words);
+    let remote_cmd = crate::util::shell_join(&remote_words);
 
     let mut last_err = format!("no SSH candidates for node {node_name}");
     for target in candidates {
@@ -557,7 +553,7 @@ pub(super) async fn remove_core(
     if req.dry_run {
         let mut cmd_parts = vec!["flare".to_owned()];
         cmd_parts.extend(args.clone());
-        let cmd_str = crate::maint::shell_join(&cmd_parts);
+        let cmd_str = crate::util::shell_join(&cmd_parts);
         let cores_doc = app.cores().await.ok();
 
         let mut target_previews = Vec::with_capacity(targets.len());
@@ -571,7 +567,7 @@ pub(super) async fn remove_core(
                     if target.is_some() {
                         n.name == label
                     } else {
-                        n.name == label || super::is_local_node_name(&n.name)
+                        n.name == label || crate::sys::is_local_node(&n.name)
                     }
                 })
             {
@@ -743,7 +739,7 @@ pub(super) async fn gc_cores(
     if req.dry_run {
         let mut cmd_parts = vec!["flare".to_owned()];
         cmd_parts.extend(args.clone());
-        let cmd_str = crate::maint::shell_join(&cmd_parts);
+        let cmd_str = crate::util::shell_join(&cmd_parts);
         let cores_doc = app.cores().await.ok();
         let mut target_previews = Vec::with_capacity(targets.len());
         for target in &targets {
@@ -755,7 +751,7 @@ pub(super) async fn gc_cores(
                         if target.is_some() {
                             n.name == label
                         } else {
-                            n.name == label || super::is_local_node_name(&n.name)
+                            n.name == label || crate::sys::is_local_node(&n.name)
                         }
                     })
                 })

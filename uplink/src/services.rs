@@ -502,10 +502,6 @@ pub fn effective_node(cfg: &ServiceConfig) -> String {
         .unwrap_or_else(crate::sys::hostname_short)
 }
 
-pub fn is_local_node(node: &str) -> bool {
-    crate::sys::is_local_node(node)
-}
-
 fn default_status(cfg: &ServiceConfig, source: &str) -> ServiceStatus {
     ServiceStatus {
         id: cfg.id.clone(),
@@ -639,7 +635,7 @@ pub async fn probe_once(
                     status.state = "starting".into();
                 }
                 Err(_) => {
-                    let starting = is_local_node(&status.node)
+                    let starting = crate::sys::is_local_node(&status.node)
                         && cfg.pid_file.as_deref().is_some_and(pid_alive);
                     status.state = if starting { "starting" } else { "stopped" }.into();
                 }
@@ -680,7 +676,7 @@ pub async fn probe_once(
                     }
                 }
                 Err(_) => {
-                    let starting = is_local_node(&status.node)
+                    let starting = crate::sys::is_local_node(&status.node)
                         && cfg.pid_file.as_deref().is_some_and(pid_alive);
                     status.state = if starting { "starting" } else { "stopped" }.into();
                 }
@@ -752,7 +748,7 @@ pub fn wrap_for_node_candidates(
     let Some((prog, args)) = words.split_first() else {
         return Err("empty command".into());
     };
-    if is_local_node(node) {
+    if crate::sys::is_local_node(node) {
         let mut cmd = Command::new(prog);
         cmd.args(args).stdin(Stdio::null()).kill_on_drop(true);
         return Ok(vec![(cmd, words.join(" "))]);
@@ -761,7 +757,7 @@ pub fn wrap_for_node_candidates(
     if candidates.is_empty() {
         return Err(format!("no SSH target available for node '{node}'"));
     }
-    let remote = crate::maint::shell_join(words);
+    let remote = crate::util::shell_join(words);
     Ok(candidates
         .into_iter()
         .map(|target| {
@@ -781,7 +777,7 @@ fn wrap_for_node_log_stream(
     let Some((prog, args)) = words.split_first() else {
         return Err("empty command".into());
     };
-    if is_local_node(node) {
+    if crate::sys::is_local_node(node) {
         let mut cmd = Command::new(prog);
         cmd.args(args).stdin(Stdio::null()).kill_on_drop(true);
         return Ok(cmd);
@@ -797,7 +793,7 @@ fn wrap_for_node_log_stream(
         .or_else(|| candidates.first())
         .cloned()
         .ok_or_else(|| format!("no SSH target available for node '{node}'"))?;
-    let remote = crate::maint::shell_join(words);
+    let remote = crate::util::shell_join(words);
     Ok(build_ssh_command(&target, &remote, true))
 }
 
@@ -860,7 +856,7 @@ pub fn build_log_source(
             let Some(log_path) = cfg.log.as_ref() else {
                 return Err(format!("service '{}' has no log path configured", cfg.id));
             };
-            if is_local_node(&node) {
+            if crate::sys::is_local_node(&node) {
                 if !log_path.exists() {
                     return Err(format!("log file {} does not exist", log_path.display()));
                 }

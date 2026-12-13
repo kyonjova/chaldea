@@ -28,11 +28,11 @@ use tokio::sync::{Semaphore, broadcast, watch};
 
 use crate::api::App;
 use crate::config::write_atomic_json_0600;
-use crate::maint::{MaintError, MaintRole, check_cluster_idle, resolve_target_nodes, shell_join};
+use crate::maint::{MaintError, MaintRole, check_cluster_idle, resolve_target_nodes};
 use crate::proc_runner::{RunOutcome, run_streaming_split};
 use crate::ssh::{candidate_targets, load_orbit_addresses};
 use crate::sys::hostname_short;
-use crate::util::{home_dir, now_millis};
+use crate::util::{home_dir, now_millis, shell_join};
 
 mod parity;
 mod runner;

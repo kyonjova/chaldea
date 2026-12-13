@@ -390,7 +390,7 @@ fn check_ssh_peers(
         .nodes
         .iter()
         .map(|(n, _)| n.clone())
-        .filter(|n| !services::is_local_node(n))
+        .filter(|n| !crate::sys::is_local_node(n))
         .collect();
     if check_ssh && !peer_nodes.is_empty() {
         let mut reachable = Vec::new();
@@ -858,7 +858,7 @@ pub(super) fn run_doctor_fix(config_dir: &Path) -> Result<(), Failure> {
         .nodes
         .iter()
         .map(|(n, _)| n.clone())
-        .filter(|n| !services::is_local_node(n))
+        .filter(|n| !crate::sys::is_local_node(n))
         .collect();
     let interactive = io::stdin().is_terminal() && io::stdout().is_terminal();
 

@@ -220,7 +220,7 @@ fn load_saved_group_commands(
                 parts.push(pk.to_owned());
             }
         }
-        out.insert(name.to_owned(), crate::maint::shell_join(&parts));
+        out.insert(name.to_owned(), crate::util::shell_join(&parts));
     }
     out
 }

@@ -839,7 +839,7 @@ pub(super) fn diff_sources(
 /// Quote via `shell_join` because `target` is joined with configured `models_dir`/`cores_dir` and
 /// may contain spaces or shell metacharacters.
 pub(super) fn format_hf_command(repo: &str, rev: &str, target: &Path) -> String {
-    crate::maint::shell_join(&[
+    crate::util::shell_join(&[
         "hf".to_owned(),
         "download".to_owned(),
         repo.to_owned(),

@@ -671,10 +671,6 @@ pub(crate) fn build_peer_ssh_command_with_bin(
     cmd
 }
 
-fn is_local(node_name: &str, local_short: &str) -> bool {
-    crate::sys::is_local_node_with_host(node_name, local_short)
-}
-
 #[derive(Default)]
 struct PeerState {
     pinned_target: Option<String>,
@@ -700,7 +696,7 @@ pub async fn supervise(config: SshConfig, store: Arc<Store>) {
 
         let nodes = store.node_names();
         for node_name in nodes {
-            if is_local(&node_name, &local_short) {
+            if crate::sys::is_local_node_with_host(&node_name, &local_short) {
                 continue;
             }
             let peer = peers.entry(node_name.clone()).or_default();

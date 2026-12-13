@@ -49,7 +49,7 @@ use crate::quiet_hours::QuietHoursManager;
 use crate::services::ServiceRegistry;
 use crate::tools::ToolCache;
 
-pub(crate) use cores::{is_known_cluster_node, is_local_node_name};
+pub(crate) use cores::is_known_cluster_node;
 pub(crate) use system::resolve_active_endpoints;
 
 /// How long a listing is reused. Each `flare orbit` query opens a session to every node.

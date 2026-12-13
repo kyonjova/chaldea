@@ -18,7 +18,7 @@ pub struct RelocateCoreRequest {
 }
 
 pub(super) fn build_remote_mkdir_cmd(remote_parent: &str) -> String {
-    crate::maint::shell_join(&[
+    crate::util::shell_join(&[
         "mkdir".to_owned(),
         "-p".to_owned(),
         "--".to_owned(),
@@ -516,7 +516,7 @@ pub(super) async fn relocate_local_core_with_bins(
                     if preview.truncated {
                         warnings.push("directory walk hit preview entry/depth cap; transfer size is a lower bound".to_owned());
                     }
-                    let mut commands = vec![crate::maint::shell_join(&[
+                    let mut commands = vec![crate::util::shell_join(&[
                         "cp".to_owned(),
                         "-a".to_owned(),
                         "--".to_owned(),
@@ -524,7 +524,7 @@ pub(super) async fn relocate_local_core_with_bins(
                         dest.display().to_string(),
                     ])];
                     if req.delete_source {
-                        commands.push(crate::maint::shell_join(&[
+                        commands.push(crate::util::shell_join(&[
                             "rm".to_owned(),
                             "-rf".to_owned(),
                             "--".to_owned(),
@@ -591,7 +591,7 @@ pub(super) async fn relocate_local_core_with_bins(
                         "unknown cluster node '{target_node}'"
                     )));
                 }
-                if crate::api::is_local_node_name(target_node) {
+                if crate::sys::is_local_node(target_node) {
                     return Err(CatalogError::BadRequest(format!(
                         "target_node '{target_node}' is the local controller (already in cores_dir)"
                     )));
@@ -632,7 +632,7 @@ pub(super) async fn relocate_local_core_with_bins(
                     let primary_host = candidates[0].clone();
                     let remote_dest = format!("{primary_host}:{remote_parent}/");
                     let mut commands = vec![
-                        crate::maint::shell_join(&[
+                        crate::util::shell_join(&[
                             "ssh".to_owned(),
                             "-n".to_owned(),
                             "-o".to_owned(),
@@ -649,7 +649,7 @@ pub(super) async fn relocate_local_core_with_bins(
                             primary_host,
                             mkdir_cmd,
                         ]),
-                        crate::maint::shell_join(&[
+                        crate::util::shell_join(&[
                             "rsync".to_owned(),
                             "-a".to_owned(),
                             "-s".to_owned(),
@@ -662,7 +662,7 @@ pub(super) async fn relocate_local_core_with_bins(
                         ]),
                     ];
                     if req.delete_source {
-                        commands.push(crate::maint::shell_join(&[
+                        commands.push(crate::util::shell_join(&[
                             "rm".to_owned(),
                             "-rf".to_owned(),
                             "--".to_owned(),

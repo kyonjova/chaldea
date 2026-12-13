@@ -406,7 +406,7 @@ pub(super) fn format_diffusion_export_command(e: &RawRecipeEntry) -> Option<Stri
     if !e.tp_sizes.contains(&1) {
         return None;
     }
-    Some(crate::maint::shell_join(&[
+    Some(crate::util::shell_join(&[
         "ignition-diffusion".to_owned(),
         "export".to_owned(),
         alias.to_owned(),
