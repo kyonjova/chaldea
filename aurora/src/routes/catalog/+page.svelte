@@ -18,6 +18,7 @@
 		Terminal,
 		Trash2
 	} from '@lucide/svelte';
+	import { apiGet, apiPost, fetchJsonOrNull } from '$lib/api';
 	import { fmtBytes } from '$lib/format';
 	import { cluster } from '$lib/stores/cluster.svelte';
 	import type {
@@ -130,16 +131,16 @@
 		loading = true;
 		const qs = refresh ? '?refresh=1' : '';
 		try {
-			const [cRes, rRes, dRes, iRes] = await Promise.all([
-				fetch(`/api/catalog/cores${qs}`),
-				fetch(`/api/catalog/recipes${qs}`),
-				fetch('/api/downloads'),
-				fetch('/api/catalog/inventory')
+			const [cData, rData, dData, iData] = await Promise.all([
+				fetchJsonOrNull<CoreCatalogResponse>(`/api/catalog/cores${qs}`),
+				fetchJsonOrNull<RecipeCatalogResponse>(`/api/catalog/recipes${qs}`),
+				fetchJsonOrNull<DownloadsResponse>('/api/downloads'),
+				fetchJsonOrNull<StorageInventoryResponse>('/api/catalog/inventory')
 			]);
-			if (cRes.ok) coresData = (await cRes.json()) as CoreCatalogResponse;
-			if (rRes.ok) recipesData = (await rRes.json()) as RecipeCatalogResponse;
-			if (dRes.ok) downloadsData = (await dRes.json()) as DownloadsResponse;
-			if (iRes.ok) inventoryData = (await iRes.json()) as StorageInventoryResponse;
+			if (cData) coresData = cData;
+			if (rData) recipesData = rData;
+			if (dData) downloadsData = dData;
+			if (iData) inventoryData = iData;
 			const peers = cluster.sortedNodes.map(([n]) => n).slice(1);
 			if (!relocateNode && peers.length > 0) relocateNode = peers[0];
 		} finally {
@@ -160,25 +161,17 @@
 		relocatePreviewLoading = true;
 		const seq = ++relocatePreviewSeq;
 		try {
-			const res = await fetch('/api/cores/relocate', {
-				method: 'POST',
-				headers: { 'Content-Type': 'application/json' },
-				body: JSON.stringify({
-					...target,
-					dry_run: true
-				})
-			});
-			const data = (await res.json().catch(() => ({}))) as RelocateDryRunPreview & { error?: string };
+			const res = await apiPost<RelocateDryRunPreview>(
+				'/api/cores/relocate',
+				{ ...target, dry_run: true },
+				{ fallbackError: 'Preview failed', networkError: 'Preview request failed' }
+			);
 			if (seq !== relocatePreviewSeq) return;
 			if (!res.ok) {
-				relocatePreviewError = data.error || `Preview failed (${res.status})`;
+				relocatePreviewError = res.error;
 				return;
 			}
-			relocatePreview = data;
-		} catch (e) {
-			if (seq === relocatePreviewSeq) {
-				relocatePreviewError = e instanceof Error ? e.message : 'Preview request failed';
-			}
+			relocatePreview = res.data;
 		} finally {
 			if (seq === relocatePreviewSeq) relocatePreviewLoading = false;
 		}
@@ -197,26 +190,25 @@
 		const req = relocateTarget;
 		relocatingDir = req.dir_name;
 		try {
-			const res = await fetch('/api/cores/relocate', {
-				method: 'POST',
-				headers: { 'Content-Type': 'application/json' },
-				body: JSON.stringify({
+			const res = await apiPost<{
+				job?: DownloadJob;
+				new_core_ref?: string;
+				new_path?: string;
+			}>(
+				'/api/cores/relocate',
+				{
 					dir_name: req.dir_name,
 					destination: req.destination,
 					target_node: req.target_node,
 					delete_source: req.delete_source
-				})
-			});
-			const data = (await res.json().catch(() => ({}))) as {
-				error?: string;
-				job?: DownloadJob;
-				new_core_ref?: string;
-				new_path?: string;
-			};
+				},
+				{ fallbackError: 'Relocate failed' }
+			);
 			if (!res.ok) {
-				cluster.pushToast('err', data.error || `Relocate failed (${res.status})`);
+				cluster.pushToast('err', res.error);
 				return;
 			}
+			const data = res.data;
 			if (data.job) {
 				downloadsData = {
 					models_dir: downloadsData?.models_dir ?? '/mnt/models',
@@ -288,13 +280,16 @@
 		inspecting = true;
 		inspectError = null;
 		try {
-			const res = await fetch(`/api/catalog/cores/inspect?url=${encodeURIComponent(target)}`);
-			const data = (await res.json().catch(() => ({}))) as CoreInspectResponse & { error?: string };
+			const res = await apiGet<CoreInspectResponse>(
+				`/api/catalog/cores/inspect?url=${encodeURIComponent(target)}`,
+				{ fallbackError: 'Inspect failed' }
+			);
 			if (!res.ok) {
-				inspectError = data.error || `Inspect failed (${res.status})`;
+				inspectError = res.error;
 				inspectResult = null;
 				return;
 			}
+			const data = res.data;
 			inspectResult = data;
 			const suggested = data.report.suggested_nodes ?? [];
 			if (data.report.suggested_tp === 1 && suggested.length > 0) {
@@ -337,20 +332,17 @@
 		dir_name?: string;
 		nodes?: string[];
 	}) {
-		const res = await fetch('/api/downloads', {
-			method: 'POST',
-			headers: { 'Content-Type': 'application/json' },
-			body: JSON.stringify(payload)
+		const res = await apiPost<{ job?: DownloadJob }>('/api/downloads', payload, {
+			fallbackError: 'Download failed'
 		});
-		const data = (await res.json().catch(() => ({}))) as { error?: string; job?: DownloadJob };
 		if (!res.ok) {
-			cluster.pushToast('err', data.error || `Download failed (${res.status})`);
+			cluster.pushToast('err', res.error);
 			return;
 		}
-		if (data.job) {
+		if (res.data.job) {
 			downloadsData = {
 				models_dir: downloadsData?.models_dir ?? '/mnt/models',
-				current: data.job,
+				current: res.data.job,
 				history: downloadsData?.history ?? []
 			};
 		}
@@ -359,8 +351,11 @@
 	}
 
 	async function cancelDownload() {
-		const res = await fetch('/api/downloads/cancel', { method: 'POST' });
+		const res = await apiPost('/api/downloads/cancel', undefined, {
+			fallbackError: 'Download cancel failed'
+		});
 		if (res.ok) cluster.pushToast('warn', 'Download cancel requested');
+		else cluster.pushToast('err', res.error);
 	}
 
 	async function openDeleteModal(target: { dir_name: string; target: 'models' | 'cores'; label: string }) {
@@ -370,26 +365,17 @@
 		deletePreviewLoading = true;
 		const seq = ++deletePreviewSeq;
 		try {
-			const res = await fetch('/api/models/delete', {
-				method: 'POST',
-				headers: { 'Content-Type': 'application/json' },
-				body: JSON.stringify({
-					dir_name: target.dir_name,
-					target: target.target,
-					dry_run: true
-				})
-			});
-			const data = (await res.json().catch(() => ({}))) as DeleteDryRunPreview & { error?: string };
+			const res = await apiPost<DeleteDryRunPreview>(
+				'/api/models/delete',
+				{ dir_name: target.dir_name, target: target.target, dry_run: true },
+				{ fallbackError: 'Preview failed', networkError: 'Preview request failed' }
+			);
 			if (seq !== deletePreviewSeq) return;
 			if (!res.ok) {
-				deletePreviewError = data.error || `Preview failed (${res.status})`;
+				deletePreviewError = res.error;
 				return;
 			}
-			deletePreview = data;
-		} catch (e) {
-			if (seq === deletePreviewSeq) {
-				deletePreviewError = e instanceof Error ? e.message : 'Preview request failed';
-			}
+			deletePreview = res.data;
 		} finally {
 			if (seq === deletePreviewSeq) deletePreviewLoading = false;
 		}
@@ -408,18 +394,13 @@
 		const target = deleteTarget;
 		deleting = true;
 		try {
-			const res = await fetch('/api/models/delete', {
-				method: 'POST',
-				headers: { 'Content-Type': 'application/json' },
-				body: JSON.stringify({
-					dir_name: target.dir_name,
-					target: target.target,
-					confirm: true
-				})
-			});
-			const data = (await res.json().catch(() => ({}))) as { error?: string };
+			const res = await apiPost(
+				'/api/models/delete',
+				{ dir_name: target.dir_name, target: target.target, confirm: true },
+				{ fallbackError: 'Delete failed' }
+			);
 			if (!res.ok) {
-				cluster.pushToast('err', data.error || `Delete failed (${res.status})`);
+				cluster.pushToast('err', res.error);
 				return;
 			}
 			cluster.pushToast('ok', `Deleted ${target.dir_name}`);

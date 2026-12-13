@@ -1,6 +1,7 @@
 <script lang="ts">
 	import { goto } from '$app/navigation';
 	import { ShieldCheck } from '@lucide/svelte';
+	import { apiPost } from '$lib/api';
 
 	let email = $state('');
 	let password = $state('');
@@ -21,19 +22,16 @@
 		}
 		busy = true;
 		try {
-			const res = await fetch('/api/auth/setup', {
-				method: 'POST',
-				headers: { 'Content-Type': 'application/json' },
-				body: JSON.stringify({ email, password })
-			});
-			const data = (await res.json().catch(() => ({}))) as { error?: string };
+			const res = await apiPost(
+				'/api/auth/setup',
+				{ email, password },
+				{ fallbackError: 'Setup failed', networkError: 'Could not reach Aurora server.' }
+			);
 			if (!res.ok) {
-				error = data.error || `Setup failed (${res.status})`;
+				error = res.error;
 				return;
 			}
 			await goto('/', { invalidateAll: true });
-		} catch {
-			error = 'Could not reach Aurora server.';
 		} finally {
 			busy = false;
 		}

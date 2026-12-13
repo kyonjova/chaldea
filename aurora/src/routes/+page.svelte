@@ -4,6 +4,7 @@
 	import FlareHeroCard from '$lib/components/FlareHeroCard.svelte';
 	import NodeCard from '$lib/components/NodeCard.svelte';
 	import UPlotChart from '$lib/components/UPlotChart.svelte';
+	import { apiPost } from '$lib/api';
 	import { cluster } from '$lib/stores/cluster.svelte';
 
 	let nodeChartMetric = $state<'utilization' | 'temperature'>('utilization');
@@ -67,11 +68,7 @@
 
 	async function toggleMockBusy() {
 		demoBusy = !demoBusy;
-		await fetch('/api/mock/busy', {
-			method: 'POST',
-			headers: { 'Content-Type': 'application/json' },
-			body: JSON.stringify({ count: demoBusy ? 2 : 0 })
-		});
+		await apiPost('/api/mock/busy', { count: demoBusy ? 2 : 0 });
 		cluster.pushToast(
 			demoBusy ? 'warn' : 'ok',
 			demoBusy

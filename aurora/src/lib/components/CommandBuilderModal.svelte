@@ -13,6 +13,7 @@
 		Terminal,
 		X
 	} from '@lucide/svelte';
+	import { apiGet, apiPost, fetchJsonOrNull } from '$lib/api';
 	import { fmtBytes } from '$lib/format';
 	import { cluster } from '$lib/stores/cluster.svelte';
 	import type {
@@ -108,9 +109,8 @@
 	async function loadDownloadedCores() {
 		loadingCores = true;
 		try {
-			const res = await fetch('/api/catalog/inventory');
-			if (!res.ok) return;
-			const inv = (await res.json()) as StorageInventoryResponse;
+			const inv = await fetchJsonOrNull<StorageInventoryResponse>('/api/catalog/inventory');
+			if (!inv) return;
 			const opts: DownloadedCoreOption[] = [];
 			const seen = new Set<string>();
 
@@ -152,14 +152,9 @@
 		trustInfo = null;
 		approveThirdParty = false;
 		if (!corePath.trim()) return;
-		try {
-			const res = await fetch(`/api/cores/inspect-trust?core=${encodeURIComponent(corePath.trim())}`);
-			if (res.ok) {
-				trustInfo = (await res.json()) as CoreTrustInfo;
-			}
-		} catch {
-			// Ignore
-		}
+		trustInfo = await fetchJsonOrNull<CoreTrustInfo>(
+			`/api/cores/inspect-trust?core=${encodeURIComponent(corePath.trim())}`
+		);
 	}
 
 	function selectDownloadedCore(opt: DownloadedCoreOption) {
@@ -193,12 +188,15 @@
 		error = null;
 		verifiedNote = null;
 		try {
-			const res = await fetch(`/api/catalog/cores/inspect?url=${encodeURIComponent(raw)}`);
-			const data = (await res.json().catch(() => ({}))) as CoreInspectResponse & { error?: string };
+			const res = await apiGet<CoreInspectResponse>(
+				`/api/catalog/cores/inspect?url=${encodeURIComponent(raw)}`,
+				{ fallbackError: 'Could not verify repo' }
+			);
 			if (!res.ok) {
-				error = data.error || `Could not verify repo (${res.status})`;
+				error = res.error;
 				return;
 			}
+			const data = res.data;
 			const rev = data.report.recommended_revision;
 			core = rev ? `${data.repo.repository}@${rev}` : data.repo.repository;
 			if (data.report.suggested_nodes && data.report.suggested_nodes.length > 0) {
@@ -240,16 +238,12 @@
 	}
 
 	async function loadPlacements(tp: number) {
-		try {
-			const res = await fetch(`/api/cluster/placements?tp=${tp}`);
-			if (res.ok) {
-				placements = (await res.json()) as PlacementsResponse;
-				if (placements.placements[0]?.port_suggestion) {
-					port = placements.placements[0].port_suggestion;
-				}
+		const data = await fetchJsonOrNull<PlacementsResponse>(`/api/cluster/placements?tp=${tp}`);
+		if (data) {
+			placements = data;
+			if (placements.placements[0]?.port_suggestion) {
+				port = placements.placements[0].port_suggestion;
 			}
-		} catch {
-			// Ignore
 		}
 	}
 
@@ -301,18 +295,15 @@
 		}
 		busy = true;
 		try {
-			const res = await fetch('/api/groups/build-command', {
-				method: 'POST',
-				headers: { 'Content-Type': 'application/json' },
-				body: JSON.stringify(buildSpec(false))
+			const res = await apiPost<BuiltOrbitRun>('/api/groups/build-command', buildSpec(false), {
+				fallbackError: 'Validation failed'
 			});
-			const data = (await res.json().catch(() => ({}))) as BuiltOrbitRun & { error?: string };
 			if (!res.ok) {
-				error = data.error || `Validation failed (${res.status})`;
+				error = res.error;
 				preview = null;
 				return;
 			}
-			preview = data;
+			preview = res.data;
 		} finally {
 			busy = false;
 		}
@@ -331,22 +322,17 @@
 		}
 		busy = true;
 		try {
-			const res = await fetch('/api/groups/launch', {
-				method: 'POST',
-				headers: { 'Content-Type': 'application/json' },
-				body: JSON.stringify(buildSpec(dryRun))
-			});
-			const data = (await res.json().catch(() => ({}))) as {
-				error?: string;
-				output?: string;
-				command?: string;
-			};
+			const res = await apiPost<{ output?: string; command?: string }>(
+				'/api/groups/launch',
+				buildSpec(dryRun),
+				{ fallbackError: 'Launch failed' }
+			);
 			if (!res.ok) {
-				error = data.error || `Launch failed (${res.status})`;
+				error = res.error;
 				return;
 			}
 			if (dryRun) {
-				dryRunOutput = data.output || data.command || 'Dry run validated cleanly.';
+				dryRunOutput = res.data.output || res.data.command || 'Dry run validated cleanly.';
 				cluster.pushToast('ok', 'Dry run validated');
 			} else {
 				cluster.pushToast('ok', `Launching ${name.trim() || 'custom group'}…`);

@@ -1,6 +1,7 @@
 <script lang="ts">
 	import { goto } from '$app/navigation';
 	import { Lock } from '@lucide/svelte';
+	import { apiPost } from '$lib/api';
 
 	let email = $state('');
 	let password = $state('');
@@ -12,19 +13,16 @@
 		error = null;
 		busy = true;
 		try {
-			const res = await fetch('/api/auth/login', {
-				method: 'POST',
-				headers: { 'Content-Type': 'application/json' },
-				body: JSON.stringify({ email, password })
-			});
-			const data = (await res.json().catch(() => ({}))) as { error?: string };
+			const res = await apiPost(
+				'/api/auth/login',
+				{ email, password },
+				{ networkError: 'Could not reach Aurora server.' }
+			);
 			if (!res.ok) {
-				error = data.error || 'Invalid credentials';
+				error = res.status === 0 ? res.error : (res.data.error || 'Invalid credentials');
 				return;
 			}
 			await goto('/', { invalidateAll: true });
-		} catch {
-			error = 'Could not reach Aurora server.';
 		} finally {
 			busy = false;
 		}

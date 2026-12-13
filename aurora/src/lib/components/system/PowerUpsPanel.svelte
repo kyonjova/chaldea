@@ -5,6 +5,7 @@
 		RefreshCw,
 		Zap
 	} from '@lucide/svelte';
+	import { apiPost, fetchJsonOrNull } from '$lib/api';
 	import { cluster } from '$lib/stores/cluster.svelte';
 	import type { AuroraPowerJob, AuroraPowerStatus, UplinkUpsStatus } from '$lib/types';
 
@@ -28,36 +29,28 @@
 	);
 
 	async function loadUpsAndPower() {
-		const [pRes, uRes] = await Promise.all([
-			fetch('/api/aurora/power').catch(() => null),
-			fetch('/api/ups').catch(() => null)
+		const [pData, uData] = await Promise.all([
+			fetchJsonOrNull<AuroraPowerStatus>('/api/aurora/power'),
+			fetchJsonOrNull<UplinkUpsStatus>('/api/ups')
 		]);
-		if (pRes?.ok) {
-			auroraPower = (await pRes.json()) as AuroraPowerStatus;
-		}
-		if (uRes?.ok) {
-			uplinkUps = (await uRes.json()) as UplinkUpsStatus;
-		}
+		if (pData) auroraPower = pData;
+		if (uData) uplinkUps = uData;
 	}
 
 	async function triggerAuroraWake() {
 		upsBusy = true;
 		wakeConfirm = false;
 		try {
-			const res = await fetch('/api/aurora/power/wake', {
-				method: 'POST',
-				headers: { 'Content-Type': 'application/json' },
-				body: JSON.stringify({ target_id: primaryPowerTarget?.id })
-			});
-			const data = (await res.json().catch(() => ({}))) as {
-				error?: string;
-				job?: AuroraPowerJob;
-			};
+			const res = await apiPost<{ job?: AuroraPowerJob }>(
+				'/api/aurora/power/wake',
+				{ target_id: primaryPowerTarget?.id },
+				{ fallbackError: 'Wake refused' }
+			);
 			if (!res.ok) {
-				cluster.pushToast('err', data.error || `Wake refused (${res.status})`);
+				cluster.pushToast('err', res.error);
 				return;
 			}
-			if (auroraPower && data.job) auroraPower = { ...auroraPower, job: data.job };
+			if (auroraPower && res.data.job) auroraPower = { ...auroraPower, job: res.data.job };
 			cluster.pushToast('ok', 'UPS wake cycle dispatched — polling for Uplink boot');
 		} finally {
 			upsBusy = false;
@@ -68,36 +61,35 @@
 		upsBusy = true;
 		cycleConfirm = false;
 		try {
-			const res = await fetch('/api/aurora/power/cycle', {
-				method: 'POST',
-				headers: { 'Content-Type': 'application/json' },
-				body: JSON.stringify({
-					target_id: primaryPowerTarget?.id,
-					unload_first: Boolean(opts.unloadFirst),
-					force_shutdown: Boolean(opts.forceShutdown)
-				})
-			});
-			const data = (await res.json().catch(() => ({}))) as {
-				error?: string;
+			const res = await apiPost<{
 				code?: string;
 				active_groups?: string[];
 				active_services?: string[];
 				job?: AuroraPowerJob;
-			};
-			if (res.status === 409 && data.code === 'active_workloads') {
-				cycleBusyPrompt = {
-					error: data.error || 'Active workloads detected',
-					active_groups: data.active_groups ?? [],
-					active_services: data.active_services ?? []
-				};
+			}>(
+				'/api/aurora/power/cycle',
+				{
+					target_id: primaryPowerTarget?.id,
+					unload_first: Boolean(opts.unloadFirst),
+					force_shutdown: Boolean(opts.forceShutdown)
+				},
+				{ fallbackError: 'Power-cycle refused' }
+			);
+			if (!res.ok) {
+				if (res.status === 409 && res.data.code === 'active_workloads') {
+					cycleBusyPrompt = {
+						error: res.data.error || 'Active workloads detected',
+						active_groups: res.data.active_groups ?? [],
+						active_services: res.data.active_services ?? []
+					};
+					return;
+				}
+				cycleBusyPrompt = null;
+				cluster.pushToast('err', res.error);
 				return;
 			}
 			cycleBusyPrompt = null;
-			if (!res.ok) {
-				cluster.pushToast('err', data.error || `Power-cycle refused (${res.status})`);
-				return;
-			}
-			if (auroraPower && data.job) auroraPower = { ...auroraPower, job: data.job };
+			if (auroraPower && res.data.job) auroraPower = { ...auroraPower, job: res.data.job };
 			cluster.pushToast('warn', 'Graceful fleet power-cycle started (Shutdown → UPS Cycle → Boot)');
 		} finally {
 			upsBusy = false;
@@ -120,10 +112,8 @@
 		if (!active || !powerJobActive) return;
 		let cancelled = false;
 		const timer = setInterval(async () => {
-			const res = await fetch('/api/aurora/power').catch(() => null);
-			if (cancelled || !res?.ok) return;
-			const next = (await res.json()) as AuroraPowerStatus;
-			if (cancelled) return;
+			const next = await fetchJsonOrNull<AuroraPowerStatus>('/api/aurora/power');
+			if (cancelled || !next) return;
 			auroraPower = next;
 			if (!next.job || ['succeeded', 'failed'].includes(next.job.phase)) {
 				void loadUpsAndPower();

@@ -15,6 +15,7 @@
 		XCircle,
 		Zap
 	} from '@lucide/svelte';
+	import { apiPost, fetchJsonOrNull } from '$lib/api';
 	import { cluster } from '$lib/stores/cluster.svelte';
 	import { fmtTs } from '$lib/format';
 	import type { BenchmarkResponse, BenchmarkRun, SuiteDescriptor } from '$lib/types';
@@ -110,10 +111,8 @@
 
 	async function fetchBenchmark() {
 		try {
-			const res = await fetch('/api/benchmark');
-			if (res.ok) {
-				benchData = (await res.json()) as BenchmarkResponse;
-			}
+			const data = await fetchJsonOrNull<BenchmarkResponse>('/api/benchmark');
+			if (data) benchData = data;
 		} finally {
 			loading = false;
 		}
@@ -225,19 +224,16 @@
 				}
 			}
 
-			const res = await fetch('/api/benchmark', {
-				method: 'POST',
-				headers: { 'Content-Type': 'application/json' },
-				body: JSON.stringify(payload)
+			const res = await apiPost<{ benchmark?: BenchmarkRun }>('/api/benchmark', payload, {
+				fallbackError: 'Benchmark failed'
 			});
-			const data = (await res.json().catch(() => ({}))) as { error?: string; benchmark?: BenchmarkRun };
 			if (!res.ok) {
-				cluster.pushToast('err', data.error || `Benchmark failed (${res.status})`);
+				cluster.pushToast('err', res.error);
 				return;
 			}
-			if (data.benchmark && benchData) {
-				benchData = { ...benchData, current: data.benchmark };
-				selectedRunId = data.benchmark.id;
+			if (res.data.benchmark && benchData) {
+				benchData = { ...benchData, current: res.data.benchmark };
+				selectedRunId = res.data.benchmark.id;
 			}
 			cluster.pushToast('ok', `Started Astrolabe (${selectedSuites.join(', ')})`);
 		} finally {
@@ -246,9 +242,13 @@
 	}
 
 	async function cancelBenchmark() {
-		const res = await fetch('/api/benchmark/cancel', { method: 'POST' });
+		const res = await apiPost('/api/benchmark/cancel', undefined, {
+			fallbackError: 'Benchmark cancel failed'
+		});
 		if (res.ok) {
 			cluster.pushToast('warn', 'Benchmark cancellation requested');
+		} else {
+			cluster.pushToast('err', res.error);
 		}
 	}
 

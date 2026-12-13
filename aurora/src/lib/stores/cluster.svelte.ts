@@ -1,4 +1,5 @@
 import { browser } from '$app/environment';
+import { apiGet, apiPost, fetchJsonOrNull } from '$lib/api';
 import { DEFAULT_THEME, getTheme, THEMES, type ThemeDef } from '$lib/themes';
 import type {
 	GroupCrash,
@@ -223,58 +224,42 @@ class ClusterStore {
 	}
 
 	async refreshHealth() {
-		try {
-			const res = await fetch('/api/health');
-			if (res.ok) {
-				this.health = (await res.json()) as HealthResponse;
-			}
-		} catch {
-			// Handled by stream status
-		}
+		const data = await fetchJsonOrNull<HealthResponse>('/api/health');
+		if (data) this.health = data;
 	}
 
 	async refreshGroups() {
-		try {
-			const res = await fetch('/api/groups');
-			if (res.ok) {
-				const data = (await res.json()) as GroupsResponse;
-				this.groups = data.groups ?? [];
-				if (data.operation !== undefined) this.operation = data.operation;
-				if (data.last_crash !== undefined) this.lastCrash = data.last_crash;
-			}
-		} catch {
-			// Ignore transient network errors
+		const data = await fetchJsonOrNull<GroupsResponse>('/api/groups');
+		if (data) {
+			this.groups = data.groups ?? [];
+			if (data.operation !== undefined) this.operation = data.operation;
+			if (data.last_crash !== undefined) this.lastCrash = data.last_crash;
 		}
 	}
 
 	async refreshHistory(windowSec = this.historyWindow) {
 		this.historyWindow = windowSec;
-		try {
-			const res = await fetch(`/api/metrics?window=${windowSec}`);
-			if (!res.ok) return;
-			const data = (await res.json()) as MetricsHistoryResponse;
-			this.sample = {
-				cluster: data.cluster,
-				at: data.at,
-				groups: data.groups ?? {},
-				nodes: data.nodes ?? {},
-				comfy: data.comfy,
-				services: data.services,
-				ups: data.ups?.live ? { live: data.ups.live } : null
-			};
-			this.groupSeries.clear();
-			for (const [name, g] of Object.entries(data.groups ?? {})) {
-				if (g.series) this.groupSeries.set(name, g.series);
-			}
-			this.nodeSeries.clear();
-			for (const [name, n] of Object.entries(data.nodes ?? {})) {
-				if (n.series) this.nodeSeries.set(name, n.series);
-			}
-			this.upsSeries = data.ups?.series ?? null;
-			this.historyVersion++;
-		} catch {
-			// Ignore
+		const data = await fetchJsonOrNull<MetricsHistoryResponse>(`/api/metrics?window=${windowSec}`);
+		if (!data) return;
+		this.sample = {
+			cluster: data.cluster,
+			at: data.at,
+			groups: data.groups ?? {},
+			nodes: data.nodes ?? {},
+			comfy: data.comfy,
+			services: data.services,
+			ups: data.ups?.live ? { live: data.ups.live } : null
+		};
+		this.groupSeries.clear();
+		for (const [name, g] of Object.entries(data.groups ?? {})) {
+			if (g.series) this.groupSeries.set(name, g.series);
 		}
+		this.nodeSeries.clear();
+		for (const [name, n] of Object.entries(data.nodes ?? {})) {
+			if (n.series) this.nodeSeries.set(name, n.series);
+		}
+		this.upsSeries = data.ups?.series ?? null;
+		this.historyVersion++;
 	}
 
 	private appendSampleToSeries(s: LiveSample) {
@@ -380,21 +365,14 @@ class ClusterStore {
 
 	/** Probe `/api/auth/status` when an EventSource errors to detect expired sessions. */
 	private async checkSessionTerminated(): Promise<boolean> {
-		try {
-			const res = await fetch('/api/auth/status', { cache: 'no-store' });
-			if (res.status === 401) {
-				this.handleExpiredSession('/login');
-				return true;
-			}
-			if (res.ok) {
-				const data = (await res.json()) as { authMode?: string };
-				if (data.authMode === 'login' || data.authMode === 'setup') {
-					this.handleExpiredSession(data.authMode === 'setup' ? '/setup' : '/login');
-					return true;
-				}
-			}
-		} catch {
-			// Transient network failure; caller should continue backoff reconnects
+		const res = await apiGet<{ authMode?: string }>('/api/auth/status', { cache: 'no-store' });
+		if (res.status === 401) {
+			this.handleExpiredSession('/login');
+			return true;
+		}
+		if (res.ok && (res.data.authMode === 'login' || res.data.authMode === 'setup')) {
+			this.handleExpiredSession(res.data.authMode === 'setup' ? '/setup' : '/login');
+			return true;
 		}
 		return false;
 	}
@@ -636,42 +614,36 @@ class ClusterStore {
 	async startGroup(name: string) {
 		this.actionBusy = true;
 		try {
-			const res = await fetch(`/api/groups/${encodeURIComponent(name)}/start`, {
-				method: 'POST',
-				headers: { 'Content-Type': 'application/json' },
-				body: '{}'
-			});
-			const data = (await res.json().catch(() => ({}))) as {
-				error?: string;
+			const res = await apiPost<{
 				holders?: string[];
 				operation?: Operation;
 				warning?: string;
-			};
-			if (res.status === 409 && data.holders && data.holders.length > 0) {
-				// Another model holds these nodes -> prompt to switch
-				const busyHolder = data.holders
-					.map((h) => {
-						const live = this.sample?.groups[h]?.latest;
-						const saved = this.groups.find((g) => g.name === h);
-						const active = live?.active ?? saved?.active ?? 0;
-						const pending = live?.pending ?? saved?.pending ?? 0;
-						return active > 0 || pending > 0 ? { group: h, active, pending } : null;
-					})
-					.find(Boolean);
-				this.confirmModal = {
-					kind: 'switch',
-					targetGroup: name,
-					holders: data.holders,
-					busy: busyHolder ?? null
-				};
-				return;
-			}
+			}>(`/api/groups/${encodeURIComponent(name)}/start`, {}, { fallbackError: 'Start failed' });
 			if (!res.ok) {
-				this.pushToast('err', data.error || `Start failed (${res.status})`);
+				if (res.status === 409 && res.data.holders && res.data.holders.length > 0) {
+					// Another model holds these nodes -> prompt to switch
+					const busyHolder = res.data.holders
+						.map((h) => {
+							const live = this.sample?.groups[h]?.latest;
+							const saved = this.groups.find((g) => g.name === h);
+							const active = live?.active ?? saved?.active ?? 0;
+							const pending = live?.pending ?? saved?.pending ?? 0;
+							return active > 0 || pending > 0 ? { group: h, active, pending } : null;
+						})
+						.find(Boolean);
+					this.confirmModal = {
+						kind: 'switch',
+						targetGroup: name,
+						holders: res.data.holders,
+						busy: busyHolder ?? null
+					};
+					return;
+				}
+				this.pushToast('err', res.error);
 				return;
 			}
-			if (data.operation) this.operation = data.operation;
-			if (data.warning) this.pushToast('warn', data.warning);
+			if (res.data.operation) this.operation = res.data.operation;
+			if (res.data.warning) this.pushToast('warn', res.data.warning);
 			else this.pushToast('ok', `Starting ${name}…`);
 			this.openOperationLogs();
 		} finally {
@@ -682,36 +654,34 @@ class ClusterStore {
 	async switchGroup(target: string, opts: { drain?: boolean; force?: boolean } = {}) {
 		this.actionBusy = true;
 		try {
-			const res = await fetch('/api/switch', {
-				method: 'POST',
-				headers: { 'Content-Type': 'application/json' },
-				body: JSON.stringify({
+			const res = await apiPost<{
+				busy?: { group: string; active: number; pending: number };
+				operation?: Operation;
+			}>(
+				'/api/switch',
+				{
 					to: target,
 					drain: Boolean(opts.drain),
 					force: Boolean(opts.force),
 					drain_timeout_seconds: 120
-				})
-			});
-			const data = (await res.json().catch(() => ({}))) as {
-				error?: string;
-				busy?: { group: string; active: number; pending: number };
-				operation?: Operation;
-			};
-			if (res.status === 409 && data.busy) {
-				this.confirmModal = {
-					kind: 'switch',
-					targetGroup: target,
-					holders: [data.busy.group],
-					busy: data.busy
-				};
-				return;
-			}
+				},
+				{ fallbackError: 'Switch failed' }
+			);
 			if (!res.ok) {
-				this.pushToast('err', data.error || `Switch failed (${res.status})`);
+				if (res.status === 409 && res.data.busy) {
+					this.confirmModal = {
+						kind: 'switch',
+						targetGroup: target,
+						holders: [res.data.busy.group],
+						busy: res.data.busy
+					};
+					return;
+				}
+				this.pushToast('err', res.error);
 				return;
 			}
 			this.confirmModal = null;
-			if (data.operation) this.operation = data.operation;
+			if (res.data.operation) this.operation = res.data.operation;
 			this.pushToast('ok', `Switching to ${target}…`);
 			this.openOperationLogs();
 		} finally {
@@ -722,35 +692,33 @@ class ClusterStore {
 	async stopGroup(name: string, opts: { drain?: boolean; force?: boolean } = {}) {
 		this.actionBusy = true;
 		try {
-			const res = await fetch(`/api/groups/${encodeURIComponent(name)}/stop`, {
-				method: 'POST',
-				headers: { 'Content-Type': 'application/json' },
-				body: JSON.stringify({
+			const res = await apiPost<{
+				busy?: { group: string; active: number; pending: number };
+				operation?: Operation;
+			}>(
+				`/api/groups/${encodeURIComponent(name)}/stop`,
+				{
 					drain: Boolean(opts.drain),
 					force: Boolean(opts.force),
 					drain_timeout_seconds: 120
-				})
-			});
-			const data = (await res.json().catch(() => ({}))) as {
-				error?: string;
-				busy?: { group: string; active: number; pending: number };
-				operation?: Operation;
-			};
-			if (res.status === 409 && data.busy) {
-				this.confirmModal = {
-					kind: 'busy-stop',
-					targetGroup: name,
-					active: data.busy.active,
-					pending: data.busy.pending
-				};
-				return;
-			}
+				},
+				{ fallbackError: 'Stop failed' }
+			);
 			if (!res.ok) {
-				this.pushToast('err', data.error || `Stop failed (${res.status})`);
+				if (res.status === 409 && res.data.busy) {
+					this.confirmModal = {
+						kind: 'busy-stop',
+						targetGroup: name,
+						active: res.data.busy.active,
+						pending: res.data.busy.pending
+					};
+					return;
+				}
+				this.pushToast('err', res.error);
 				return;
 			}
 			this.confirmModal = null;
-			if (data.operation) this.operation = data.operation;
+			if (res.data.operation) this.operation = res.data.operation;
 			this.pushToast('ok', `Stopping ${name}…`);
 		} finally {
 			this.actionBusy = false;
@@ -758,13 +726,14 @@ class ClusterStore {
 	}
 
 	async cancelOperation() {
-		const res = await fetch('/api/operation/cancel', { method: 'POST' });
-		const data = (await res.json().catch(() => ({}))) as { error?: string; operation?: Operation };
+		const res = await apiPost<{ operation?: Operation }>('/api/operation/cancel', undefined, {
+			fallbackError: 'Cancel failed'
+		});
 		if (!res.ok) {
-			this.pushToast('err', data.error || `Cancel failed (${res.status})`);
+			this.pushToast('err', res.error);
 			return;
 		}
-		if (data.operation) this.operation = data.operation;
+		if (res.data.operation) this.operation = res.data.operation;
 		this.pushToast('warn', 'Cancellation requested');
 	}
 
@@ -778,13 +747,14 @@ class ClusterStore {
 	}
 
 	async purgeCaches() {
-		const res = await fetch('/api/cluster/purge', { method: 'POST' });
-		const data = (await res.json().catch(() => ({}))) as { error?: string; operation?: Operation };
+		const res = await apiPost<{ operation?: Operation }>('/api/cluster/purge', undefined, {
+			fallbackError: 'Purge failed'
+		});
 		if (!res.ok) {
-			this.pushToast('err', data.error || `Purge failed (${res.status})`);
+			this.pushToast('err', res.error);
 			return;
 		}
-		if (data.operation) this.operation = data.operation;
+		if (res.data.operation) this.operation = res.data.operation;
 		this.pushToast('ok', 'Dropping OS page caches across cluster…');
 	}
 }

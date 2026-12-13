@@ -1,5 +1,6 @@
 <script lang="ts">
 	import { onMount, untrack } from 'svelte';
+	import { apiPost, fetchJsonOrNull } from '$lib/api';
 	import { subscribeNodeLogs } from '$lib/sse';
 	import {
 		Package,
@@ -177,9 +178,8 @@
 	});
 
 	async function loadFlareUpdate(syncDraft = true) {
-		const res = await fetch('/api/flare-update').catch(() => null);
-		if (!res?.ok) return;
-		const data = (await res.json()) as FlareUpdateSnapshot;
+		const data = await fetchJsonOrNull<FlareUpdateSnapshot>('/api/flare-update');
+		if (!data) return;
 		flareUpdateHelperInstalled = Boolean(data.helper_installed);
 		flareUpdateJob = data.job ?? null;
 		flareParity = data.parity ?? null;
@@ -213,25 +213,46 @@
 		);
 	}
 
+	function buildOverridePayload(base: Record<string, unknown>): Record<string, unknown> {
+		const payload: Record<string, unknown> = { ...base };
+		if (flareRepoUrlOverride.trim()) payload.core_repo_url = flareRepoUrlOverride.trim();
+		if (flareBranchOverride.trim()) payload.core_branch = flareBranchOverride.trim();
+		if (flareUpdateActiveSettings.update_recipes && flareRecipesRepoUrlOverride.trim()) {
+			payload.recipes_repo_url = flareRecipesRepoUrlOverride.trim();
+		}
+		if (flareUpdateActiveSettings.update_recipes && flareRecipesBranchOverride.trim()) {
+			payload.recipes_branch = flareRecipesBranchOverride.trim();
+		}
+		if (
+			flareUpdateActiveSettings.update_diffusion_recipes &&
+			flareDiffusionRepoUrlOverride.trim()
+		) {
+			payload.diffusion_recipes_repo_url = flareDiffusionRepoUrlOverride.trim();
+		}
+		if (
+			flareUpdateActiveSettings.update_diffusion_recipes &&
+			flareDiffusionBranchOverride.trim()
+		) {
+			payload.diffusion_recipes_branch = flareDiffusionBranchOverride.trim();
+		}
+		return payload;
+	}
+
 	async function saveFlareUpdateConfig() {
 		flareUpdateSaving = true;
 		try {
-			const res = await fetch('/api/flare-update/config', {
-				method: 'POST',
-				headers: { 'Content-Type': 'application/json' },
-				body: JSON.stringify(flareUpdateDraft)
-			});
-			const data = (await res.json().catch(() => ({}))) as {
-				config?: FlareUpdateSettings;
-				error?: string;
-			};
+			const res = await apiPost<{ config?: FlareUpdateSettings }>(
+				'/api/flare-update/config',
+				flareUpdateDraft,
+				{ fallbackError: 'Save failed' }
+			);
 			if (!res.ok) {
-				cluster.pushToast('err', data.error || `Save failed (${res.status})`);
+				cluster.pushToast('err', res.error);
 				return;
 			}
-			if (data.config) {
-				flareUpdateSaved = { ...data.config };
-				flareUpdateDraft = { ...data.config };
+			if (res.data.config) {
+				flareUpdateSaved = { ...res.data.config };
+				flareUpdateDraft = { ...res.data.config };
 			}
 			flareUpdateShowSettings = false;
 			cluster.pushToast(
@@ -248,53 +269,25 @@
 	async function runFleetFlareVerify() {
 		flareUpdateVerifying = true;
 		try {
-			const payload: Record<string, unknown> = { check_remote: true };
-			if (flareRepoUrlOverride.trim()) {
-				payload.core_repo_url = flareRepoUrlOverride.trim();
-			}
-			if (flareBranchOverride.trim()) {
-				payload.core_branch = flareBranchOverride.trim();
-			}
-			if (flareUpdateActiveSettings.update_recipes && flareRecipesRepoUrlOverride.trim()) {
-				payload.recipes_repo_url = flareRecipesRepoUrlOverride.trim();
-			}
-			if (flareUpdateActiveSettings.update_recipes && flareRecipesBranchOverride.trim()) {
-				payload.recipes_branch = flareRecipesBranchOverride.trim();
-			}
-			if (
-				flareUpdateActiveSettings.update_diffusion_recipes &&
-				flareDiffusionRepoUrlOverride.trim()
-			) {
-				payload.diffusion_recipes_repo_url = flareDiffusionRepoUrlOverride.trim();
-			}
-			if (
-				flareUpdateActiveSettings.update_diffusion_recipes &&
-				flareDiffusionBranchOverride.trim()
-			) {
-				payload.diffusion_recipes_branch = flareDiffusionBranchOverride.trim();
-			}
-			const res = await fetch('/api/flare-update/verify', {
-				method: 'POST',
-				headers: { 'Content-Type': 'application/json' },
-				body: JSON.stringify(payload)
-			});
-			const data = (await res.json().catch(() => ({}))) as {
-				parity?: FlareParityReport;
-				error?: string;
-			};
+			const res = await apiPost<{ parity?: FlareParityReport }>(
+				'/api/flare-update/verify',
+				buildOverridePayload({ check_remote: true }),
+				{ fallbackError: 'Parity check failed' }
+			);
 			if (!res.ok) {
-				cluster.pushToast('err', data.error || `Parity check failed (${res.status})`);
+				cluster.pushToast('err', res.error);
 				return;
 			}
-			if (data.parity) flareParity = data.parity;
-			const remoteUpdate = data.parity?.remote?.core_update_available === true;
+			const parity = res.data.parity;
+			if (parity) flareParity = parity;
+			const remoteUpdate = parity?.remote?.core_update_available === true;
 			cluster.pushToast(
-				data.parity?.parity_ok ? (remoteUpdate ? 'warn' : 'ok') : 'err',
-				data.parity?.parity_ok
+				parity?.parity_ok ? (remoteUpdate ? 'warn' : 'ok') : 'err',
+				parity?.parity_ok
 					? remoteUpdate
-						? `Fleet in parity — newer commit (${data.parity?.remote?.remote_core_sha}) available on ${data.parity?.remote?.core_branch}`
+						? `Fleet in parity — newer commit (${parity?.remote?.remote_core_sha}) available on ${parity?.remote?.core_branch}`
 						: 'Fleet parity verified — all Sparks match & up to date'
-					: `Parity mismatch: ${data.parity?.mismatches[0] ?? 'check table'}`
+					: `Parity mismatch: ${parity?.mismatches[0] ?? 'check table'}`
 			);
 		} finally {
 			flareUpdateVerifying = false;
@@ -304,48 +297,16 @@
 	async function startFleetFlareUpdate() {
 		flareUpdateBusy = true;
 		try {
-			const payload: Record<string, unknown> = {
-				clean_dirty: flareCleanDirty,
-				force: flareForce
-			};
-			if (flareRepoUrlOverride.trim()) {
-				payload.core_repo_url = flareRepoUrlOverride.trim();
-			}
-			if (flareBranchOverride.trim()) {
-				payload.core_branch = flareBranchOverride.trim();
-			}
-			if (flareUpdateActiveSettings.update_recipes && flareRecipesRepoUrlOverride.trim()) {
-				payload.recipes_repo_url = flareRecipesRepoUrlOverride.trim();
-			}
-			if (flareUpdateActiveSettings.update_recipes && flareRecipesBranchOverride.trim()) {
-				payload.recipes_branch = flareRecipesBranchOverride.trim();
-			}
-			if (
-				flareUpdateActiveSettings.update_diffusion_recipes &&
-				flareDiffusionRepoUrlOverride.trim()
-			) {
-				payload.diffusion_recipes_repo_url = flareDiffusionRepoUrlOverride.trim();
-			}
-			if (
-				flareUpdateActiveSettings.update_diffusion_recipes &&
-				flareDiffusionBranchOverride.trim()
-			) {
-				payload.diffusion_recipes_branch = flareDiffusionBranchOverride.trim();
-			}
-			const res = await fetch('/api/flare-update/start', {
-				method: 'POST',
-				headers: { 'Content-Type': 'application/json' },
-				body: JSON.stringify(payload)
-			});
-			const data = (await res.json().catch(() => ({}))) as {
-				job?: FlareUpdateJob;
-				error?: string;
-			};
+			const res = await apiPost<{ job?: FlareUpdateJob }>(
+				'/api/flare-update/start',
+				buildOverridePayload({ clean_dirty: flareCleanDirty, force: flareForce }),
+				{ fallbackError: 'Fleet Flare update refused' }
+			);
 			if (!res.ok) {
-				cluster.pushToast('err', data.error || `Fleet Flare update refused (${res.status})`);
+				cluster.pushToast('err', res.error);
 				return;
 			}
-			if (data.job) flareUpdateJob = data.job;
+			if (res.data.job) flareUpdateJob = res.data.job;
 			cluster.pushToast('ok', 'Started two-stage Fleet HyperFlare update');
 		} finally {
 			flareUpdateBusy = false;
@@ -353,7 +314,13 @@
 	}
 
 	async function cancelFleetFlareUpdate() {
-		await fetch('/api/flare-update/cancel', { method: 'POST' });
+		const res = await apiPost('/api/flare-update/cancel', undefined, {
+			fallbackError: 'Cancel failed'
+		});
+		if (!res.ok) {
+			cluster.pushToast('err', res.error);
+			return;
+		}
 		cluster.pushToast('warn', 'Fleet HyperFlare update cancellation requested');
 	}
 

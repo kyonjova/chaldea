@@ -9,6 +9,7 @@
 		SkipForward,
 		Sunrise
 	} from '@lucide/svelte';
+	import { apiPost, fetchJsonOrNull } from '$lib/api';
 	import { cluster } from '$lib/stores/cluster.svelte';
 	import { fmtDateTime } from '$lib/format';
 	import type {
@@ -87,10 +88,8 @@
 
 	async function loadQuietHours(allowDraftSync = true) {
 		const seq = qhMutationSeq;
-		const res = await fetch('/api/quiet-hours').catch(() => null);
-		if (!res?.ok) return;
-		const data = (await res.json()) as QuietHoursStatus;
-		if (seq !== qhMutationSeq) return;
+		const data = await fetchJsonOrNull<QuietHoursStatus>('/api/quiet-hours');
+		if (!data || seq !== qhMutationSeq) return;
 		if (allowDraftSync && (!qhSeeded || !qhDirty)) {
 			syncQhDraft(data);
 		} else {
@@ -133,19 +132,14 @@
 		qhMutationSeq += 1;
 		qhSaving = true;
 		try {
-			const res = await fetch('/api/quiet-hours', {
-				method: 'POST',
-				headers: { 'Content-Type': 'application/json' },
-				body: JSON.stringify(qhDraft)
+			const res = await apiPost<QuietHoursStatus>('/api/quiet-hours', qhDraft, {
+				fallbackError: 'Failed to save Quiet Hours'
 			});
-			const data = (await res.json().catch(() => ({}))) as Partial<QuietHoursStatus> & {
-				error?: string;
-			};
 			if (!res.ok) {
-				cluster.pushToast('err', data.error || `Failed to save Quiet Hours (${res.status})`);
+				cluster.pushToast('err', res.error);
 				return;
 			}
-			syncQhDraft(data as QuietHoursStatus);
+			syncQhDraft(res.data);
 			cluster.pushToast(
 				'ok',
 				qhDraft.enabled
@@ -163,19 +157,16 @@
 		qhActionBusy = true;
 		try {
 			const action = qhStatus.snoozed ? 'clear' : 'skip_next';
-			const res = await fetch('/api/quiet-hours/snooze', {
-				method: 'POST',
-				headers: { 'Content-Type': 'application/json' },
-				body: JSON.stringify({ action })
-			});
-			const data = (await res.json().catch(() => ({}))) as Partial<QuietHoursStatus> & {
-				error?: string;
-			};
+			const res = await apiPost<QuietHoursStatus>(
+				'/api/quiet-hours/snooze',
+				{ action },
+				{ fallbackError: 'Snooze failed' }
+			);
 			if (!res.ok) {
-				cluster.pushToast('err', data.error || `Snooze failed (${res.status})`);
+				cluster.pushToast('err', res.error);
 				return;
 			}
-			qhStatus = data as QuietHoursStatus;
+			qhStatus = res.data;
 			cluster.pushToast(
 				'ok',
 				action === 'clear'
@@ -191,10 +182,11 @@
 		qhActionBusy = true;
 		qhConfirmRunNow = false;
 		try {
-			const res = await fetch('/api/quiet-hours/run-now', { method: 'POST' });
-			const data = (await res.json().catch(() => ({}))) as { error?: string };
+			const res = await apiPost('/api/quiet-hours/run-now', undefined, {
+				fallbackError: 'Unload refused'
+			});
 			if (!res.ok) {
-				cluster.pushToast('err', data.error || `Unload refused (${res.status})`);
+				cluster.pushToast('err', res.error);
 				return;
 			}
 			cluster.pushToast('ok', 'Quiet Hours unload started (runtime stop only)');

@@ -18,6 +18,7 @@
 		X,
 		Zap
 	} from '@lucide/svelte';
+	import { apiPost } from '$lib/api';
 	import { cluster } from '$lib/stores/cluster.svelte';
 	import { fmtTps } from '$lib/format';
 	import ThemePickerModal from '$lib/components/ThemePickerModal.svelte';
@@ -68,7 +69,7 @@
 	});
 
 	async function logout() {
-		await fetch('/api/auth/logout', { method: 'POST' });
+		await apiPost('/api/auth/logout');
 		cluster.stop();
 		await goto('/login', { invalidateAll: true });
 	}

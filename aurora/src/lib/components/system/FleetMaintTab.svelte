@@ -1,5 +1,6 @@
 <script lang="ts">
 	import { onMount, untrack } from 'svelte';
+	import { apiPost, fetchJsonOrNull } from '$lib/api';
 	import { subscribeNodeLogs } from '$lib/sse';
 	import {
 		AlertTriangle,
@@ -78,27 +79,26 @@
 		fleetDownBusy = true;
 		fleetDownActiveNotice = [];
 		try {
-			const res = await fetch('/api/fleet/down', { method: 'POST' });
-			const data = (await res.json().catch(() => ({}))) as {
+			const res = await apiPost<{
 				already_idle?: boolean;
 				message?: string;
 				stopping_groups?: string[];
 				stopping_services?: string[];
 				active_workloads?: string[];
-				error?: string;
-			};
+			}>('/api/fleet/down', undefined, { fallbackError: 'Down Fleet failed' });
 			if (!res.ok) {
-				if (Array.isArray(data.active_workloads) && data.active_workloads.length > 0) {
-					fleetDownActiveNotice = data.active_workloads;
+				if (Array.isArray(res.data.active_workloads) && res.data.active_workloads.length > 0) {
+					fleetDownActiveNotice = res.data.active_workloads;
 					cluster.pushToast(
 						'err',
-						`Active workloads blocked Down Fleet: ${data.active_workloads.join('; ')}`
+						`Active workloads blocked Down Fleet: ${res.data.active_workloads.join('; ')}`
 					);
 				} else {
-					cluster.pushToast('err', data.error || `Down Fleet failed (${res.status})`);
+					cluster.pushToast('err', res.error);
 				}
 				return;
 			}
+			const data = res.data;
 			if (data.already_idle) {
 				cluster.pushToast('ok', data.message || 'Fleet is already idle.');
 				return;
@@ -168,11 +168,8 @@
 	});
 
 	async function loadMaintenance() {
-		const res = await fetch('/api/maintenance');
-		if (res.ok) {
-			const data = (await res.json()) as { job?: MaintenanceJob | null };
-			maintJob = data.job ?? null;
-		}
+		const data = await fetchJsonOrNull<{ job?: MaintenanceJob | null }>('/api/maintenance');
+		if (data) maintJob = data.job ?? null;
 	}
 
 	function connectMaintStream() {
@@ -230,17 +227,16 @@
 	async function startMaintenanceUpdate() {
 		maintBusy = true;
 		try {
-			const res = await fetch('/api/maintenance/update', {
-				method: 'POST',
-				headers: { 'Content-Type': 'application/json' },
-				body: JSON.stringify({ force: forceUpdate })
-			});
-			const data = (await res.json().catch(() => ({}))) as { error?: string; job?: MaintenanceJob };
+			const res = await apiPost<{ job?: MaintenanceJob }>(
+				'/api/maintenance/update',
+				{ force: forceUpdate },
+				{ fallbackError: 'Update refused' }
+			);
 			if (!res.ok) {
-				cluster.pushToast('err', data.error || `Update refused (${res.status})`);
+				cluster.pushToast('err', res.error);
 				return;
 			}
-			if (data.job) maintJob = data.job;
+			if (res.data.job) maintJob = res.data.job;
 			cluster.pushToast('ok', 'Started fleet OS & firmware upgrade (peers first, controller last)');
 		} finally {
 			maintBusy = false;
@@ -250,13 +246,14 @@
 	async function dismissReboot() {
 		maintBusy = true;
 		try {
-			const res = await fetch('/api/maintenance/dismiss', { method: 'POST' });
-			const data = (await res.json().catch(() => ({}))) as { error?: string; job?: MaintenanceJob };
+			const res = await apiPost<{ job?: MaintenanceJob }>('/api/maintenance/dismiss', undefined, {
+				fallbackError: 'Dismiss failed'
+			});
 			if (!res.ok) {
-				cluster.pushToast('err', data.error || 'Dismiss failed');
+				cluster.pushToast('err', res.error);
 				return;
 			}
-			if (data.job) maintJob = data.job;
+			if (res.data.job) maintJob = res.data.job;
 			cluster.pushToast('ok', 'Reboot gate dismissed — cluster left online');
 		} finally {
 			maintBusy = false;
@@ -267,17 +264,16 @@
 		maintBusy = true;
 		gateConfirmShutdown = false;
 		try {
-			const res = await fetch('/api/maintenance/reboot', {
-				method: 'POST',
-				headers: { 'Content-Type': 'application/json' },
-				body: '{}'
-			});
-			const data = (await res.json().catch(() => ({}))) as { error?: string; job?: MaintenanceJob };
+			const res = await apiPost<{ job?: MaintenanceJob }>(
+				'/api/maintenance/reboot',
+				{},
+				{ fallbackError: 'Reboot failed' }
+			);
 			if (!res.ok) {
-				cluster.pushToast('err', data.error || 'Reboot failed');
+				cluster.pushToast('err', res.error);
 				return;
 			}
-			if (data.job) maintJob = data.job;
+			if (res.data.job) maintJob = res.data.job;
 			cluster.pushToast('warn', 'Rebooting peers first, then controller — auto-reconnect active');
 		} finally {
 			maintBusy = false;
@@ -288,17 +284,16 @@
 		maintBusy = true;
 		gateConfirmShutdown = false;
 		try {
-			const res = await fetch('/api/maintenance/shutdown', {
-				method: 'POST',
-				headers: { 'Content-Type': 'application/json' },
-				body: '{}'
-			});
-			const data = (await res.json().catch(() => ({}))) as { error?: string; job?: MaintenanceJob };
+			const res = await apiPost<{ job?: MaintenanceJob }>(
+				'/api/maintenance/shutdown',
+				{},
+				{ fallbackError: 'Shutdown failed' }
+			);
 			if (!res.ok) {
-				cluster.pushToast('err', data.error || 'Shutdown failed');
+				cluster.pushToast('err', res.error);
 				return;
 			}
-			if (data.job) maintJob = data.job;
+			if (res.data.job) maintJob = res.data.job;
 			cluster.pushToast('warn', 'Shutting down peers first, then controller');
 		} finally {
 			maintBusy = false;
@@ -326,17 +321,14 @@
 				}
 				payload.nodes = powerSelectedNodes;
 			}
-			const res = await fetch(`/api/maintenance/${action}`, {
-				method: 'POST',
-				headers: { 'Content-Type': 'application/json' },
-				body: JSON.stringify(payload)
+			const res = await apiPost<{ job?: MaintenanceJob }>(`/api/maintenance/${action}`, payload, {
+				fallbackError: `${action} refused`
 			});
-			const data = (await res.json().catch(() => ({}))) as { error?: string; job?: MaintenanceJob };
 			if (!res.ok) {
-				cluster.pushToast('err', data.error || `${action} refused (${res.status})`);
+				cluster.pushToast('err', res.error);
 				return;
 			}
-			if (data.job) maintJob = data.job;
+			if (res.data.job) maintJob = res.data.job;
 			const targetDesc = powerTargetAll
 				? 'fleet (peers first, controller last)'
 				: powerSelectedNodes.join(', ');
@@ -350,7 +342,13 @@
 	}
 
 	async function cancelMaintenance() {
-		await fetch('/api/maintenance/cancel', { method: 'POST' });
+		const res = await apiPost('/api/maintenance/cancel', undefined, {
+			fallbackError: 'Cancel failed'
+		});
+		if (!res.ok) {
+			cluster.pushToast('err', res.error);
+			return;
+		}
 		cluster.pushToast('warn', 'Maintenance cancellation requested');
 	}
 

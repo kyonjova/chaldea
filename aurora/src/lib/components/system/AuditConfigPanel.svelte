@@ -4,6 +4,7 @@
 		FileCode2,
 		History
 	} from '@lucide/svelte';
+	import { fetchJsonOrNull } from '$lib/api';
 	import type { AuditEntry } from '$lib/types';
 	import { fmtTs } from '$lib/format';
 
@@ -37,14 +38,12 @@
 	);
 
 	async function loadAuditAndConfig() {
-		const [aRes, cRes] = await Promise.all([fetch('/api/audit?limit=100'), fetch('/api/config')]);
-		if (aRes.ok) {
-			const data = (await aRes.json()) as { entries?: AuditEntry[] };
-			auditEntries = data.entries ?? [];
-		}
-		if (cRes.ok) {
-			redactedConfig = (await cRes.json()) as Record<string, unknown>;
-		}
+		const [aData, cData] = await Promise.all([
+			fetchJsonOrNull<{ entries?: AuditEntry[] }>('/api/audit?limit=100'),
+			fetchJsonOrNull<Record<string, unknown>>('/api/config')
+		]);
+		if (aData) auditEntries = aData.entries ?? [];
+		if (cData) redactedConfig = cData;
 	}
 
 	function connectAuditStream() {

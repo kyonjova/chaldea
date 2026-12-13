@@ -3,6 +3,7 @@
 	import {
 		Moon
 	} from '@lucide/svelte';
+	import { fetchJsonOrNull } from '$lib/api';
 	import type { QuietHoursStatus } from '$lib/types';
 	import FleetMaintTab from '$lib/components/system/FleetMaintTab.svelte';
 	import QuietHoursPanel from '$lib/components/system/QuietHoursPanel.svelte';
@@ -23,9 +24,9 @@
 	}
 
 	onMount(async () => {
-		const res = await fetch('/api/quiet-hours').catch(() => null);
-		if (res?.ok && !qhStatus) {
-			qhStatus = (await res.json()) as QuietHoursStatus;
+		const data = await fetchJsonOrNull<QuietHoursStatus>('/api/quiet-hours');
+		if (data && !qhStatus) {
+			qhStatus = data;
 		}
 	});
 </script>

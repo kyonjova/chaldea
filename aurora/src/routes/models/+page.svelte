@@ -20,6 +20,7 @@
 		XCircle
 	} from '@lucide/svelte';
 	import CommandBuilderModal from '$lib/components/CommandBuilderModal.svelte';
+	import { apiDelete, apiPost, fetchJsonOrNull } from '$lib/api';
 	import { fmtTps } from '$lib/format';
 	import { cluster } from '$lib/stores/cluster.svelte';
 	import type {
@@ -97,32 +98,23 @@
 	}
 
 	async function loadGateway() {
-		try {
-			const res = await fetch('/api/gateway');
-			if (res.ok) {
-				gateway = (await res.json()) as GatewayStatusResponse;
-			}
-		} catch {
-			// Optional feature; ignore transient network errors.
-		}
+		const data = await fetchJsonOrNull<GatewayStatusResponse>('/api/gateway');
+		if (data) gateway = data;
 	}
 
 	async function syncGateways(hookName?: string) {
 		syncingGateways = true;
 		try {
-			const res = await fetch('/api/gateway/sync', {
-				method: 'POST',
-				headers: { 'Content-Type': 'application/json' },
-				body: JSON.stringify(hookName ? { hook: hookName } : {})
-			});
-			const data = (await res.json().catch(() => ({}))) as Partial<GatewaySyncReport> & {
-				error?: string;
-			};
+			const res = await apiPost<Partial<GatewaySyncReport>>(
+				'/api/gateway/sync',
+				hookName ? { hook: hookName } : {},
+				{ fallbackError: 'Gateway sync failed', networkError: 'Gateway sync request failed' }
+			);
 			if (!res.ok) {
-				cluster.pushToast('err', data.error || `Gateway sync failed (${res.status})`);
+				cluster.pushToast('err', res.error);
 				return;
 			}
-			const results = data.results ?? [];
+			const results = res.data.results ?? [];
 			const okCount = results.filter((r) => r.ok).length;
 			const failCount = results.length - okCount;
 			if (results.length === 0) {
@@ -134,8 +126,6 @@
 				cluster.pushToast('err', `Gateway sync: ${okCount} ok, ${failCount} failed (${firstErr})`);
 			}
 			await loadGateway();
-		} catch {
-			cluster.pushToast('err', 'Gateway sync request failed');
 		} finally {
 			syncingGateways = false;
 		}
@@ -184,10 +174,11 @@
 	}
 
 	async function commitDelete(name: string) {
-		const res = await fetch(`/api/groups/${encodeURIComponent(name)}`, { method: 'DELETE' });
-		const data = (await res.json().catch(() => ({}))) as { error?: string };
+		const res = await apiDelete(`/api/groups/${encodeURIComponent(name)}`, {
+			fallbackError: 'Delete failed'
+		});
 		if (!res.ok) {
-			cluster.pushToast('err', data.error || `Delete failed (${res.status})`);
+			cluster.pushToast('err', res.error);
 			return;
 		}
 		cluster.pushToast('ok', `Removed saved group ${name}`);
@@ -214,19 +205,20 @@
 	async function pingGroup(name: string) {
 		pingingGroup = name;
 		try {
-			const res = await fetch(`/api/groups/${encodeURIComponent(name)}/ping`, {
-				method: 'POST',
-				headers: { 'Content-Type': 'application/json' },
-				body: '{}'
-			});
-			const data = (await res.json()) as PingResult;
-			if (data.ok) {
-				cluster.pushToast('ok', `Ping ${name}: ${data.latency_ms} ms (${data.reply ?? 'OK'})`);
-			} else {
-				cluster.pushToast('err', data.error || 'Ping failed');
+			const res = await apiPost<PingResult>(
+				`/api/groups/${encodeURIComponent(name)}/ping`,
+				{},
+				{ fallbackError: 'Ping failed', networkError: 'Ping request failed' }
+			);
+			if (!res.ok) {
+				cluster.pushToast('err', res.error);
+				return;
 			}
-		} catch {
-			cluster.pushToast('err', 'Ping request failed');
+			if (res.data.ok) {
+				cluster.pushToast('ok', `Ping ${name}: ${res.data.latency_ms} ms (${res.data.reply ?? 'OK'})`);
+			} else {
+				cluster.pushToast('err', res.data.error || 'Ping failed');
+			}
 		} finally {
 			pingingGroup = null;
 		}

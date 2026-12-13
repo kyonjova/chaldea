@@ -1,5 +1,6 @@
 <script lang="ts">
 	import { Activity, Image, Layers, Radio, Square, Terminal, Zap } from '@lucide/svelte';
+	import { apiPost } from '$lib/api';
 	import { fmtBytes, fmtRateBps, fmtTokens, fmtTps, fmtUptime } from '$lib/format';
 	import { cluster } from '$lib/stores/cluster.svelte';
 	import type { PingResult } from '$lib/types';
@@ -45,20 +46,21 @@
 		pinging = true;
 		lastPing = null;
 		try {
-			const res = await fetch(`/api/groups/${encodeURIComponent(activeName)}/ping`, {
-				method: 'POST',
-				headers: { 'Content-Type': 'application/json' },
-				body: '{}'
-			});
-			const data = (await res.json()) as PingResult;
-			lastPing = data;
-			if (data.ok) {
-				cluster.pushToast('ok', `Ping ${activeName}: ${data.latency_ms} ms (${data.reply ?? 'OK'})`);
-			} else {
-				cluster.pushToast('err', data.error || 'Ping failed');
+			const res = await apiPost<PingResult>(
+				`/api/groups/${encodeURIComponent(activeName)}/ping`,
+				{},
+				{ fallbackError: 'Ping failed', networkError: 'Ping request failed' }
+			);
+			if (!res.ok) {
+				cluster.pushToast('err', res.error);
+				return;
 			}
-		} catch {
-			cluster.pushToast('err', 'Ping request failed');
+			lastPing = res.data;
+			if (res.data.ok) {
+				cluster.pushToast('ok', `Ping ${activeName}: ${res.data.latency_ms} ms (${res.data.reply ?? 'OK'})`);
+			} else {
+				cluster.pushToast('err', res.data.error || 'Ping failed');
+			}
 		} finally {
 			pinging = false;
 		}

@@ -13,6 +13,7 @@
 		Trash2,
 		X
 	} from '@lucide/svelte';
+	import { apiDelete, apiPost, fetchJsonOrNull } from '$lib/api';
 	import { cluster } from '$lib/stores/cluster.svelte';
 	import type { CreateServiceRequest, ServiceStatus } from '$lib/types';
 
@@ -85,11 +86,10 @@
 	async function fetchServices(forceRefresh: boolean) {
 		refreshing = true;
 		try {
-			const res = await fetch(`/api/services${forceRefresh ? '?refresh=1' : ''}`);
-			if (res.ok) {
-				const data = (await res.json()) as { services?: ServiceStatus[] };
-				services = data.services ?? [];
-			}
+			const data = await fetchJsonOrNull<{ services?: ServiceStatus[] }>(
+				`/api/services${forceRefresh ? '?refresh=1' : ''}`
+			);
+			if (data) services = data.services ?? [];
 		} finally {
 			loading = false;
 			refreshing = false;
@@ -99,14 +99,11 @@
 	async function controlService(svc: ServiceStatus, action: 'start' | 'stop') {
 		actionId = svc.id;
 		try {
-			const res = await fetch(`/api/services/${encodeURIComponent(svc.id)}/${action}`, {
-				method: 'POST',
-				headers: { 'Content-Type': 'application/json' },
-				body: '{}'
+			const res = await apiPost(`/api/services/${encodeURIComponent(svc.id)}/${action}`, {}, {
+				fallbackError: `Failed to ${action} ${svc.name}`
 			});
-			const data = (await res.json().catch(() => ({}))) as { error?: string };
 			if (!res.ok) {
-				cluster.pushToast('err', data.error || `Failed to ${action} ${svc.name}`);
+				cluster.pushToast('err', res.error);
 				return;
 			}
 			cluster.pushToast('ok', `${action === 'start' ? 'Starting' : 'Stopping'} ${svc.name}…`);
@@ -119,12 +116,11 @@
 	async function deleteService(svc: ServiceStatus) {
 		actionId = svc.id;
 		try {
-			const res = await fetch(`/api/services/${encodeURIComponent(svc.id)}`, {
-				method: 'DELETE'
+			const res = await apiDelete(`/api/services/${encodeURIComponent(svc.id)}`, {
+				fallbackError: 'Delete failed'
 			});
-			const data = (await res.json().catch(() => ({}))) as { error?: string };
 			if (!res.ok) {
-				cluster.pushToast('err', data.error || `Delete failed (${res.status})`);
+				cluster.pushToast('err', res.error);
 				return;
 			}
 			cluster.pushToast('ok', `Removed service ${svc.id}`);
@@ -143,14 +139,11 @@
 					: act === 'restart'
 						? { group: fullGroup || undefined, drain: true, drain_timeout_seconds: 60 }
 						: { group: fullGroup || undefined };
-			const res = await fetch(`/api/full/${act}`, {
-				method: 'POST',
-				headers: { 'Content-Type': 'application/json' },
-				body: JSON.stringify(payload)
+			const res = await apiPost(`/api/full/${act}`, payload, {
+				fallbackError: `Full ${act} failed`
 			});
-			const data = (await res.json().catch(() => ({}))) as { error?: string };
 			if (!res.ok) {
-				cluster.pushToast('err', data.error || `Full ${act} failed (${res.status})`);
+				cluster.pushToast('err', res.error);
 				return;
 			}
 			cluster.pushToast('ok', `Full stack ${act} started…`);
@@ -182,14 +175,9 @@
 				payload.unit = formUnit.trim();
 			}
 
-			const res = await fetch('/api/services', {
-				method: 'POST',
-				headers: { 'Content-Type': 'application/json' },
-				body: JSON.stringify(payload)
-			});
-			const data = (await res.json().catch(() => ({}))) as { error?: string };
+			const res = await apiPost('/api/services', payload, { fallbackError: 'Create failed' });
 			if (!res.ok) {
-				addError = data.error || `Create failed (${res.status})`;
+				addError = res.error;
 				return;
 			}
 			cluster.pushToast('ok', `Registered service ${payload.id}`);

@@ -9,6 +9,7 @@
 		ShieldCheck,
 		XCircle
 	} from '@lucide/svelte';
+	import { fetchJsonOrNull } from '$lib/api';
 	import type { DoctorReport, ToolStatus } from '$lib/types';
 
 	// Doctor & Tools state
@@ -21,15 +22,14 @@
 		loadingDoctor = true;
 		if (checkUpdates) checkingUpdates = true;
 		try {
-			const [dRes, tRes] = await Promise.all([
-				fetch(`/api/doctor${probeSsh ? '?ssh=1' : ''}`),
-				fetch(`/api/tools${checkUpdates ? '?check_updates=1' : ''}`)
+			const [dData, tData] = await Promise.all([
+				fetchJsonOrNull<DoctorReport>(`/api/doctor${probeSsh ? '?ssh=1' : ''}`),
+				fetchJsonOrNull<{ tools?: ToolStatus[] }>(
+					`/api/tools${checkUpdates ? '?check_updates=1' : ''}`
+				)
 			]);
-			if (dRes.ok) doctor = (await dRes.json()) as DoctorReport;
-			if (tRes.ok) {
-				const data = (await tRes.json()) as { tools?: ToolStatus[] };
-				tools = data.tools ?? [];
-			}
+			if (dData) doctor = dData;
+			if (tData) tools = tData.tools ?? [];
 		} finally {
 			loadingDoctor = false;
 			checkingUpdates = false;
