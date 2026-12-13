@@ -27,52 +27,81 @@ const MAX_LINE_BYTES: usize = 64 * 1024;
 
 /// Stream lines split on either `\n` or `\r` (handling `\r\n` without emitting empty lines and
 /// forwarding `\r`-delimited `rsync --info=progress2` / `hf` progress updates live) while capping
-/// per-line memory at `MAX_LINE_BYTES` *during* reading.
-async fn pump_lines<R: AsyncRead + Unpin>(reader: R, on_line: Arc<dyn Fn(String) + Send + Sync>) {
+/// per-line memory at `max_line_bytes` *during* reading. Stops early if `on_line` returns `false`.
+pub(crate) async fn pump_lines_async<R, F, Fut>(reader: R, max_line_bytes: usize, mut on_line: F)
+where
+    R: AsyncRead + Unpin,
+    F: FnMut(String) -> Fut,
+    Fut: std::future::Future<Output = bool>,
+{
     let mut reader = BufReader::new(reader);
     let mut buf = Vec::with_capacity(512);
     let mut skip_lf = false;
 
     loop {
-        let chunk = match reader.fill_buf().await {
-            Ok([]) => break,
-            Ok(c) => c,
-            Err(_) => break,
-        };
+        let mut emitted = None;
+        let mut eof = false;
+        {
+            let chunk = match reader.fill_buf().await {
+                Ok([]) | Err(_) => {
+                    eof = true;
+                    &[][..]
+                }
+                Ok(c) => c,
+            };
 
-        let mut consumed = 0usize;
-        while consumed < chunk.len() {
-            if skip_lf {
-                skip_lf = false;
-                if chunk[consumed] == b'\n' {
-                    consumed += 1;
-                    continue;
+            let mut consumed = 0usize;
+            while consumed < chunk.len() {
+                if skip_lf {
+                    skip_lf = false;
+                    if chunk[consumed] == b'\n' {
+                        consumed += 1;
+                        continue;
+                    }
+                }
+                let slice = &chunk[consumed..];
+                if let Some(pos) = slice.iter().position(|&b| b == b'\n' || b == b'\r') {
+                    let take = pos.min(max_line_bytes.saturating_sub(buf.len()));
+                    buf.extend_from_slice(&slice[..take]);
+                    let delim = slice[pos];
+                    consumed += pos + 1;
+                    if delim == b'\r' {
+                        skip_lf = true;
+                    }
+                    emitted = Some(String::from_utf8_lossy(&buf).into_owned());
+                    buf.clear();
+                    break;
+                } else {
+                    let take = slice.len().min(max_line_bytes.saturating_sub(buf.len()));
+                    buf.extend_from_slice(&slice[..take]);
+                    consumed += slice.len();
                 }
             }
-            let slice = &chunk[consumed..];
-            if let Some(pos) = slice.iter().position(|&b| b == b'\n' || b == b'\r') {
-                let take = pos.min(MAX_LINE_BYTES.saturating_sub(buf.len()));
-                buf.extend_from_slice(&slice[..take]);
-                let delim = slice[pos];
-                consumed += pos + 1;
-                if delim == b'\r' {
-                    skip_lf = true;
-                }
-                let line = String::from_utf8_lossy(&buf).into_owned();
-                buf.clear();
-                on_line(line);
-            } else {
-                let take = slice.len().min(MAX_LINE_BYTES.saturating_sub(buf.len()));
-                buf.extend_from_slice(&slice[..take]);
-                consumed += slice.len();
-            }
+            reader.consume(consumed);
         }
-        reader.consume(consumed);
+
+        if let Some(line) = emitted {
+            if !on_line(line).await {
+                return;
+            }
+            continue;
+        }
+        if eof {
+            break;
+        }
     }
 
     if !buf.is_empty() {
-        on_line(String::from_utf8_lossy(&buf).into_owned());
+        let _ = on_line(String::from_utf8_lossy(&buf).into_owned()).await;
     }
+}
+
+async fn pump_lines<R: AsyncRead + Unpin>(reader: R, on_line: Arc<dyn Fn(String) + Send + Sync>) {
+    pump_lines_async(reader, MAX_LINE_BYTES, |line| {
+        on_line(line);
+        std::future::ready(true)
+    })
+    .await;
 }
 
 /// Spawn `command` with piped stdout/stderr, forward each output line to `on_line`, and wait for

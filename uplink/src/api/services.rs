@@ -191,7 +191,8 @@ fn spawn_file_tail_sse(log_path: PathBuf, sender: tokio::sync::mpsc::Sender<Even
 }
 
 /// Stream a child process's stdout and stderr as SSE `line` events (decoding invalid UTF-8
-/// lossily instead of terminating the stream) and terminate the child when the client disconnects.
+/// lossily and capping line length during reading without cancel-unsafe `read_until` drops)
+/// and terminate the child when the client disconnects.
 pub(super) fn spawn_child_logs_sse(
     mut child: tokio::process::Child,
     end_label: String,
@@ -200,56 +201,54 @@ pub(super) fn spawn_child_logs_sse(
     let stdout = child.stdout.take().expect("piped stdout");
     let stderr = child.stderr.take().expect("piped stderr");
     tokio::spawn(async move {
-        use tokio::io::{AsyncBufReadExt, BufReader};
-        let mut stdout = BufReader::new(stdout);
-        let mut stderr = BufReader::new(stderr);
-        let mut out_buf = Vec::with_capacity(512);
-        let mut err_buf = Vec::with_capacity(512);
-        let (mut out_open, mut err_open) = (true, true);
-        while out_open || err_open {
-            out_buf.clear();
-            err_buf.clear();
-            let line = tokio::select! {
+        let (line_tx, mut line_rx) = tokio::sync::mpsc::channel::<String>(64);
+        let out_tx = line_tx.clone();
+        let mut out_task = tokio::spawn(crate::proc_runner::pump_lines_async(
+            stdout,
+            MAX_SSE_LINE_BYTES,
+            move |line| {
+                let tx = out_tx.clone();
+                async move { tx.send(line).await.is_ok() }
+            },
+        ));
+        let mut err_task = tokio::spawn(crate::proc_runner::pump_lines_async(
+            stderr,
+            MAX_SSE_LINE_BYTES,
+            move |line| {
+                let tx = line_tx.clone();
+                async move { tx.send(line).await.is_ok() }
+            },
+        ));
+
+        loop {
+            tokio::select! {
                 _ = sender.closed() => {
                     let _ = child.kill().await;
                     let _ = child.wait().await;
+                    out_task.abort();
+                    err_task.abort();
                     return;
                 }
-                res = stdout.read_until(b'\n', &mut out_buf), if out_open => match res {
-                    Ok(0) | Err(_) => { out_open = false; continue }
-                    Ok(_) => {
-                        if out_buf.len() > MAX_SSE_LINE_BYTES {
-                            out_buf.truncate(MAX_SSE_LINE_BYTES);
-                        }
-                        while matches!(out_buf.last(), Some(b'\n' | b'\r')) {
-                            out_buf.pop();
-                        }
-                        String::from_utf8_lossy(&out_buf).into_owned()
+                maybe_line = line_rx.recv() => {
+                    let Some(line) = maybe_line else {
+                        break;
+                    };
+                    if sender
+                        .send(Event::default().event("line").data(line))
+                        .await
+                        .is_err()
+                    {
+                        let _ = child.kill().await;
+                        let _ = child.wait().await;
+                        out_task.abort();
+                        err_task.abort();
+                        return;
                     }
-                },
-                res = stderr.read_until(b'\n', &mut err_buf), if err_open => match res {
-                    Ok(0) | Err(_) => { err_open = false; continue }
-                    Ok(_) => {
-                        if err_buf.len() > MAX_SSE_LINE_BYTES {
-                            err_buf.truncate(MAX_SSE_LINE_BYTES);
-                        }
-                        while matches!(err_buf.last(), Some(b'\n' | b'\r')) {
-                            err_buf.pop();
-                        }
-                        String::from_utf8_lossy(&err_buf).into_owned()
-                    }
-                },
-            };
-            if sender
-                .send(Event::default().event("line").data(line))
-                .await
-                .is_err()
-            {
-                let _ = child.kill().await;
-                let _ = child.wait().await;
-                return;
+                }
             }
         }
+
+        let _ = tokio::join!(&mut out_task, &mut err_task);
         let _ = child.wait().await;
         let _ = sender
             .send(Event::default().event("end").data(end_label))
@@ -541,4 +540,51 @@ pub(super) async fn service_logs(
         Ok(ev)
     });
     Ok(Sse::new(events).keep_alive(KeepAlive::default()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::process::Stdio;
+
+    #[tokio::test]
+    async fn spawn_child_logs_sse_preserves_interleaved_partial_lines_and_caps_oversized_lines() {
+        let mut cmd = tokio::process::Command::new("sh");
+        cmd.args([
+            "-c",
+            "printf 'alpha-'; sleep 0.05; printf 'err-mid\\n' >&2; sleep 0.05; printf 'omega\\n'; head -c 70000 /dev/zero | tr '\\0' 'x'; printf '\\n'",
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+        let child = cmd.spawn().unwrap();
+        let (tx, rx) = tokio::sync::mpsc::channel::<Event>(64);
+        spawn_child_logs_sse(child, "done-label".into(), tx);
+
+        let stream = tokio_stream::wrappers::ReceiverStream::new(rx).map(Ok::<_, Infallible>);
+        let resp = Sse::new(stream).into_response();
+        let bytes = http_body_util::BodyExt::collect(resp.into_body())
+            .await
+            .unwrap()
+            .to_bytes();
+        let text = String::from_utf8_lossy(&bytes);
+
+        assert!(
+            text.contains("event: line\ndata: err-mid\n"),
+            "missing stderr line: {text}"
+        );
+        assert!(
+            text.contains("event: line\ndata: alpha-omega\n"),
+            "partial stdout prefix was lost across interleaved stderr: {text}"
+        );
+        let long_line = text
+            .lines()
+            .filter_map(|l| l.strip_prefix("data: "))
+            .find(|d| d.starts_with("xxxx"))
+            .expect("missing capped long line");
+        assert_eq!(long_line.len(), MAX_SSE_LINE_BYTES);
+        assert!(
+            text.contains("event: end\ndata: done-label\n"),
+            "missing end event: {text}"
+        );
+    }
 }
