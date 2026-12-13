@@ -1,7 +1,7 @@
 <script lang="ts">
 	import { onMount, untrack } from 'svelte';
 	import { apiPost, fetchJsonOrNull } from '$lib/api';
-	import { subscribeNodeLogs } from '$lib/sse';
+	import { subscribeNodeLogs, type SseHandle } from '$lib/sse';
 	import {
 		Package,
 		Play,
@@ -23,7 +23,7 @@
 		active = true
 	}: { maintActive?: boolean; active?: boolean } = $props();
 
-	let flareUpdateEs: EventSource | null = null;
+	let flareUpdateEs: SseHandle | null = null;
 
 	// Fleet HyperFlare Update state
 	const UPSTREAM_FLARE_REPO_URL = 'https://github.com/NVIDIA/hyperflare-inference.git';
@@ -209,7 +209,8 @@
 				if (job.state === 'succeeded' || job.state === 'failed') {
 					void loadFlareUpdate(false);
 				}
-			}
+			},
+			{ beforeReconnect: () => cluster.ensureSessionAlive() }
 		);
 	}
 

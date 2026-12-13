@@ -1,5 +1,11 @@
 import { browser } from '$app/environment';
 import { apiGet, apiPost, fetchJsonOrNull } from '$lib/api';
+import {
+	createManagedEventSource,
+	jsonEvent,
+	subscribeJobStream,
+	type SseHandle
+} from '$lib/sse';
 import { DEFAULT_THEME, getTheme, THEMES, type ThemeDef } from '$lib/themes';
 import type {
 	GroupCrash,
@@ -78,15 +84,9 @@ class ClusterStore {
 	toasts = $state<ToastItem[]>([]);
 
 	private started = false;
-	private metricsEs: EventSource | null = null;
-	private opEs: EventSource | null = null;
-	private logEs: EventSource | null = null;
-	private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
-	private opReconnectTimer: ReturnType<typeof setTimeout> | null = null;
-	private logReconnectTimer: ReturnType<typeof setTimeout> | null = null;
-	private reconnectAttempt = 0;
-	private opReconnectAttempt = 0;
-	private logReconnectAttempt = 0;
+	private metricsStream: SseHandle | null = null;
+	private opStream: SseHandle | null = null;
+	private logStream: SseHandle | null = null;
 	private toastSeq = 1;
 	private visibilityHandler: (() => void) | null = null;
 
@@ -200,19 +200,11 @@ class ClusterStore {
 	stop() {
 		if (!browser) return;
 		this.started = false;
-		this.metricsEs?.close();
-		this.metricsEs = null;
-		this.opEs?.close();
-		this.opEs = null;
+		this.metricsStream?.close();
+		this.metricsStream = null;
+		this.opStream?.close();
+		this.opStream = null;
 		this.closeLogsStream();
-		if (this.reconnectTimer) {
-			clearTimeout(this.reconnectTimer);
-			this.reconnectTimer = null;
-		}
-		if (this.opReconnectTimer) {
-			clearTimeout(this.opReconnectTimer);
-			this.opReconnectTimer = null;
-		}
 		if (this.visibilityHandler) {
 			document.removeEventListener('visibilitychange', this.visibilityHandler);
 			this.visibilityHandler = null;
@@ -357,10 +349,13 @@ class ClusterStore {
 		this.historyVersion++;
 	}
 
-	private nextBackoffMs(attempt: number): number {
-		const base = Math.min(30_000, 1000 * 2 ** Math.min(attempt, 5));
-		const jitter = 0.8 + Math.random() * 0.4;
-		return Math.round(base * jitter);
+	/**
+	 * Shared SSE reconnect guard: probes `/api/auth/status` when a stream errors and stops all
+	 * background reconnect loops cleanly if the Aurora session has expired.
+	 */
+	async ensureSessionAlive(): Promise<boolean> {
+		if (this.sessionExpired) return false;
+		return !(await this.checkSessionTerminated());
 	}
 
 	/** Probe `/api/auth/status` when an EventSource errors to detect expired sessions. */
@@ -382,18 +377,11 @@ class ClusterStore {
 		this.connected = false;
 		this.reconnecting = false;
 		this.lastError = 'Session expired — sign in again';
-		this.metricsEs?.close();
-		this.metricsEs = null;
-		this.opEs?.close();
-		this.opEs = null;
-		if (this.reconnectTimer) {
-			clearTimeout(this.reconnectTimer);
-			this.reconnectTimer = null;
-		}
-		if (this.opReconnectTimer) {
-			clearTimeout(this.opReconnectTimer);
-			this.opReconnectTimer = null;
-		}
+		this.metricsStream?.close();
+		this.metricsStream = null;
+		this.opStream?.close();
+		this.opStream = null;
+		this.closeLogsStream();
 		if (typeof window !== 'undefined' && window.location.pathname !== targetPath) {
 			window.location.href = targetPath;
 		}
@@ -401,113 +389,56 @@ class ClusterStore {
 
 	private connectMetricsStream() {
 		if (this.sessionExpired) return;
-		this.metricsEs?.close();
-		if (this.reconnectTimer) {
-			clearTimeout(this.reconnectTimer);
-			this.reconnectTimer = null;
-		}
-
-		const es = new EventSource('/api/metrics/stream');
-		this.metricsEs = es;
-
-		es.addEventListener('open', () => {
-			this.connected = true;
-			this.reconnecting = false;
-			this.reconnectAttempt = 0;
-			this.lastError = null;
-		});
-
-		es.addEventListener('sample', (ev) => {
-			try {
-				const parsed = JSON.parse((ev as MessageEvent).data) as LiveSample;
+		this.metricsStream?.close();
+		this.metricsStream = createManagedEventSource('/api/metrics/stream', {
+			onOpen: () => {
 				this.connected = true;
 				this.reconnecting = false;
-				this.reconnectAttempt = 0;
 				this.lastError = null;
-				this.sample = parsed;
-				this.appendSampleToSeries(parsed);
-			} catch {
-				// Ignore malformed frame
+			},
+			onError: () => {
+				this.connected = false;
+				if (this.started && !this.sessionExpired) {
+					this.reconnecting = true;
+				}
+			},
+			beforeReconnect: async () => this.started && (await this.ensureSessionAlive()),
+			events: {
+				sample: jsonEvent<LiveSample>((parsed) => {
+					this.connected = true;
+					this.reconnecting = false;
+					this.lastError = null;
+					this.sample = parsed;
+					this.appendSampleToSeries(parsed);
+				})
 			}
-		});
-
-		es.addEventListener('error', () => {
-			this.connected = false;
-			es.close();
-			if (!this.started || this.sessionExpired) return;
-			this.reconnecting = true;
-			void this.checkSessionTerminated().then((expired) => {
-				if (expired || !this.started || this.reconnectTimer) return;
-				const delay = this.nextBackoffMs(this.reconnectAttempt++);
-				this.reconnectTimer = setTimeout(() => {
-					this.reconnectTimer = null;
-					this.connectMetricsStream();
-				}, delay);
-			});
 		});
 	}
 
 	private connectOperationStream() {
 		if (this.sessionExpired) return;
-		this.opEs?.close();
-		if (this.opReconnectTimer) {
-			clearTimeout(this.opReconnectTimer);
-			this.opReconnectTimer = null;
-		}
-		const es = new EventSource('/api/operation/stream');
-		this.opEs = es;
-
-		es.addEventListener('open', () => {
-			this.opReconnectAttempt = 0;
-		});
-
-		es.addEventListener('state', (ev) => {
-			try {
-				const op = JSON.parse((ev as MessageEvent).data) as Operation;
-				const prev = this.operation?.state;
+		this.opStream?.close();
+		this.opStream = subscribeJobStream<Operation>({
+			url: '/api/operation/stream',
+			maxLines: 400,
+			getJob: () => this.operation,
+			setJob: (op) => {
 				this.operation = op;
-				if (prev === 'running' && op.state !== 'running') {
+			},
+			beforeReconnect: async () => this.started && (await this.ensureSessionAlive()),
+			onState: (op, prev) => {
+				if (prev?.state === 'running' && op.state !== 'running') {
 					void this.refreshGroups();
 					void this.refreshHistory();
 					if (op.state === 'succeeded') {
 						this.pushToast('ok', `${op.kind} ${op.group ?? ''} completed`.trim());
 					} else if (op.state === 'cancelled') {
-						this.pushToast('warn', `Operation cancelled`);
+						this.pushToast('warn', 'Operation cancelled');
 					} else if (op.state === 'failed') {
 						this.pushToast('err', op.error || 'Operation failed');
 					}
 				}
-			} catch {
-				// Ignore
 			}
-		});
-
-		es.addEventListener('line', (ev) => {
-			try {
-				const payload = JSON.parse((ev as MessageEvent).data) as { id: number; line: string };
-				if (this.operation && this.operation.id === payload.id) {
-					const existing = this.operation.log ?? [];
-					this.operation = {
-						...this.operation,
-						log: [...existing.slice(-400), payload.line]
-					};
-				}
-			} catch {
-				// Ignore
-			}
-		});
-
-		es.addEventListener('error', () => {
-			es.close();
-			if (!this.started || this.sessionExpired) return;
-			void this.checkSessionTerminated().then((expired) => {
-				if (expired || !this.started || this.opReconnectTimer) return;
-				const delay = this.nextBackoffMs(this.opReconnectAttempt++);
-				this.opReconnectTimer = setTimeout(() => {
-					this.opReconnectTimer = null;
-					this.connectOperationStream();
-				}, delay);
-			});
 		});
 	}
 
@@ -534,78 +465,55 @@ class ClusterStore {
 
 	closeLogs() {
 		this.logsOpen = false;
-		this.logReconnectAttempt = 0;
 		this.closeLogsStream();
 	}
 
 	attachGroupLogs(groupName: string) {
 		this.logsGroup = groupName;
-		this.logReconnectAttempt = 0;
-		this.openLogStream(`/api/groups/${encodeURIComponent(groupName)}/logs`, false);
+		this.openLogStream(`/api/groups/${encodeURIComponent(groupName)}/logs`);
 	}
 
 	attachServiceLogs(serviceId: string) {
 		this.logsServiceId = serviceId;
-		this.logReconnectAttempt = 0;
-		this.openLogStream(`/api/services/${encodeURIComponent(serviceId)}/logs`, false);
+		this.openLogStream(`/api/services/${encodeURIComponent(serviceId)}/logs`);
 	}
 
-	private openLogStream(url: string, isReconnect: boolean) {
-		if (!isReconnect) {
-			this.groupLogLines = [];
-		}
+	private openLogStream(url: string) {
+		this.groupLogLines = [];
 		this.closeLogsStream();
 		if (!browser || this.sessionExpired) return;
 
-		const es = new EventSource(url);
-		this.logEs = es;
-		es.addEventListener('open', () => {
-			this.logsConnected = true;
-			this.logReconnectAttempt = 0;
-			// Server replays retained history on fresh attach (T-1): keep existing lines visible
-			// while disconnected, then reset with a boundary marker once the new stream opens so
-			// replayed lines never duplicate or evict newer output past the 500-line cap.
-			if (isReconnect) {
-				this.groupLogLines = ['--- stream reconnected ---'];
+		this.logStream = createManagedEventSource(url, {
+			endEvent: 'end',
+			onOpen: (isReconnect) => {
+				this.logsConnected = true;
+				// Server replays retained history on fresh attach (T-1): keep existing lines visible
+				// while disconnected, then reset with a boundary marker once the new stream opens so
+				// replayed lines never duplicate or evict newer output past the 500-line cap.
+				if (isReconnect) {
+					this.groupLogLines = ['--- stream reconnected ---'];
+				}
+			},
+			onEnd: () => {
+				this.logsConnected = false;
+				this.logStream = null;
+			},
+			onError: () => {
+				this.logsConnected = false;
+			},
+			beforeReconnect: async () =>
+				this.logsOpen && this.started && (await this.ensureSessionAlive()),
+			events: {
+				line: (line) => {
+					this.groupLogLines = [...this.groupLogLines.slice(-499), line];
+				}
 			}
-		});
-		es.addEventListener('line', (ev) => {
-			const line = (ev as MessageEvent).data as string;
-			this.groupLogLines = [...this.groupLogLines.slice(-500), line];
-		});
-		es.addEventListener('end', () => {
-			this.logsConnected = false;
-			es.close();
-			if (this.logEs === es) {
-				this.logEs = null;
-			}
-		});
-		es.addEventListener('error', () => {
-			this.logsConnected = false;
-			es.close();
-			if (this.logEs === es) {
-				this.logEs = null;
-			}
-			void this.checkSessionTerminated().then((expired) => {
-				if (expired || !this.logsOpen || !this.started || this.logReconnectTimer) return;
-				const delay = this.nextBackoffMs(this.logReconnectAttempt++);
-				this.logReconnectTimer = setTimeout(() => {
-					this.logReconnectTimer = null;
-					if (this.logsOpen && !this.sessionExpired) {
-						this.openLogStream(url, true);
-					}
-				}, delay);
-			});
 		});
 	}
 
 	private closeLogsStream() {
-		if (this.logReconnectTimer) {
-			clearTimeout(this.logReconnectTimer);
-			this.logReconnectTimer = null;
-		}
-		this.logEs?.close();
-		this.logEs = null;
+		this.logStream?.close();
+		this.logStream = null;
 		this.logsConnected = false;
 	}
 

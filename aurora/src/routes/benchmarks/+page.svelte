@@ -16,6 +16,7 @@
 		Zap
 	} from '@lucide/svelte';
 	import { apiPost, fetchJsonOrNull } from '$lib/api';
+	import { subscribeJobStream, type SseHandle } from '$lib/sse';
 	import { cluster } from '$lib/stores/cluster.svelte';
 	import { fmtTs } from '$lib/format';
 	import type { BenchmarkResponse, BenchmarkRun, SuiteDescriptor } from '$lib/types';
@@ -52,7 +53,7 @@
 	let sbSkipGated = $state<boolean>(true);
 	let sbCategories = $state<string[]>([]);
 
-	let es: EventSource | null = null;
+	let es: SseHandle | null = null;
 	let logEl = $state<HTMLDivElement | null>(null);
 
 	let servingGroups = $derived(
@@ -120,18 +121,20 @@
 
 	function connectStream() {
 		es?.close();
-		const src = new EventSource('/api/benchmark/stream');
-		es = src;
-
-		src.addEventListener('state', (ev) => {
-			try {
-				const run = JSON.parse((ev as MessageEvent).data) as BenchmarkRun;
+		es = subscribeJobStream<BenchmarkRun>({
+			url: '/api/benchmark/stream',
+			maxLines: 400,
+			getJob: () => benchData?.current ?? null,
+			setJob: (run) => {
 				if (!benchData) return;
-				const prev = benchData.current?.state;
 				benchData = { ...benchData, current: run };
+			},
+			beforeReconnect: () => cluster.ensureSessionAlive(),
+			onState: (run, prev) => {
+				if (!benchData) return;
 				if (run.state === 'running') {
 					selectedRunId = run.id;
-				} else if (prev === 'running') {
+				} else if (prev?.state === 'running') {
 					void fetchBenchmark();
 					if (run.state === 'succeeded') {
 						cluster.pushToast('ok', `Benchmark #${run.id} completed`);
@@ -141,26 +144,6 @@
 						cluster.pushToast('err', run.error || `Benchmark #${run.id} failed`);
 					}
 				}
-			} catch {
-				// Ignore
-			}
-		});
-
-		src.addEventListener('line', (ev) => {
-			try {
-				const payload = JSON.parse((ev as MessageEvent).data) as { id: number; line: string };
-				if (benchData?.current && benchData.current.id === payload.id) {
-					const prev = benchData.current.log ?? [];
-					benchData = {
-						...benchData,
-						current: {
-							...benchData.current,
-							log: [...prev.slice(-400), payload.line]
-						}
-					};
-				}
-			} catch {
-				// Ignore
 			}
 		});
 	}

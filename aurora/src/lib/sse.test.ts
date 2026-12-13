@@ -1,0 +1,177 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import {
+	createManagedEventSource,
+	nextBackoffMs,
+	subscribeJobStream,
+	subscribeNodeLogs,
+	type EventSourceLike
+} from './sse.ts';
+
+class FakeEventSource implements EventSourceLike {
+	static instances: FakeEventSource[] = [];
+	url: string;
+	closed = false;
+	private listeners = new Map<string, Array<(ev: Event) => void>>();
+
+	constructor(url: string) {
+		this.url = url;
+		FakeEventSource.instances.push(this);
+	}
+
+	addEventListener(type: string, listener: (ev: Event) => void): void {
+		const list = this.listeners.get(type) ?? [];
+		list.push(listener);
+		this.listeners.set(type, list);
+	}
+
+	close(): void {
+		this.closed = true;
+	}
+
+	emit(type: string, data?: string): void {
+		const ev = (data === undefined ? { type } : { type, data }) as unknown as Event;
+		for (const fn of this.listeners.get(type) ?? []) {
+			fn(ev);
+		}
+	}
+}
+
+test('nextBackoffMs stays bounded and jittered', () => {
+	assert.equal(nextBackoffMs(0, () => 0), 800);
+	assert.equal(nextBackoffMs(0, () => 1), 1200);
+	assert.equal(nextBackoffMs(10, () => 0.5), 30_000);
+});
+
+test('createManagedEventSource reconnects with isReconnect flag, stops on endEvent, and honors close()', async () => {
+	FakeEventSource.instances = [];
+	const opens: boolean[] = [];
+	const lines: string[] = [];
+	let ended = false;
+
+	const handle = createManagedEventSource('/api/logs', {
+		eventSourceCtor: FakeEventSource,
+		backoffMs: () => 5,
+		endEvent: 'end',
+		onOpen: (isReconnect) => opens.push(isReconnect),
+		onEnd: () => {
+			ended = true;
+		},
+		events: {
+			line: (d) => lines.push(d)
+		}
+	});
+
+	assert.equal(FakeEventSource.instances.length, 1);
+	const first = FakeEventSource.instances[0];
+	first.emit('open');
+	first.emit('line', 'hello');
+	assert.deepEqual(opens, [false]);
+	assert.deepEqual(lines, ['hello']);
+
+	// Trigger error -> should close first and reconnect with isReconnect=true
+	first.emit('error');
+	assert.equal(first.closed, true);
+	await new Promise((r) => setTimeout(r, 25));
+
+	assert.equal(FakeEventSource.instances.length, 2);
+	const second = FakeEventSource.instances[1];
+	second.emit('open');
+	assert.deepEqual(opens, [false, true]);
+
+	// Terminal `end` closes permanently without scheduling another reconnect
+	second.emit('end');
+	assert.equal(ended, true);
+	assert.equal(second.closed, true);
+	await new Promise((r) => setTimeout(r, 25));
+	assert.equal(FakeEventSource.instances.length, 2);
+
+	handle.close();
+});
+
+test('createManagedEventSource cancels reconnect when beforeReconnect denies or close() races it', async () => {
+	FakeEventSource.instances = [];
+	let resolveGate!: (allow: boolean) => void;
+	const handle = createManagedEventSource('/api/metrics/stream', {
+		eventSourceCtor: FakeEventSource,
+		backoffMs: () => 5,
+		beforeReconnect: () =>
+			new Promise<boolean>((resolve) => {
+				resolveGate = resolve;
+			}),
+		events: {}
+	});
+
+	FakeEventSource.instances[0].emit('error');
+	// Close while beforeReconnect is still pending
+	handle.close();
+	resolveGate(true);
+	await new Promise((r) => setTimeout(r, 25));
+	assert.equal(FakeEventSource.instances.length, 1);
+
+	// Returning false from beforeReconnect also stops reconnect permanently
+	FakeEventSource.instances = [];
+	const handle2 = createManagedEventSource('/api/metrics/stream', {
+		eventSourceCtor: FakeEventSource,
+		backoffMs: () => 5,
+		beforeReconnect: async () => false,
+		events: {}
+	});
+	FakeEventSource.instances[0].emit('error');
+	await new Promise((r) => setTimeout(r, 25));
+	assert.equal(FakeEventSource.instances.length, 1);
+	handle2.close();
+});
+
+test('subscribeJobStream and subscribeNodeLogs filter by job id and bound log buffers', () => {
+	FakeEventSource.instances = [];
+	const jobBox: { current: { id: number; state: string; log?: string[] } | null } = {
+		current: null
+	};
+	const transitions: Array<[string | undefined, string]> = [];
+
+	const jobHandle = subscribeJobStream({
+		url: '/api/benchmark/stream',
+		eventSourceCtor: FakeEventSource,
+		maxLines: 2,
+		getJob: () => jobBox.current,
+		setJob: (next) => {
+			jobBox.current = next;
+		},
+		onState: (next, prev) => transitions.push([prev?.state, next.state])
+	});
+
+	const src = FakeEventSource.instances[0];
+	src.emit('state', JSON.stringify({ id: 5, state: 'running', log: [] }));
+	src.emit('line', JSON.stringify({ id: 99, line: 'wrong-job' }));
+	src.emit('line', JSON.stringify({ id: 5, line: 'a' }));
+	src.emit('line', JSON.stringify({ id: 5, line: 'b' }));
+	src.emit('line', JSON.stringify({ id: 5, line: 'c' }));
+	src.emit('line', 'not-valid-json');
+	assert.deepEqual(jobBox.current?.log, ['b', 'c']);
+	src.emit('line', JSON.stringify({ id: 5, line: 'd' }));
+	assert.deepEqual(jobBox.current?.log, ['c', 'd']);
+	assert.deepEqual(transitions, [[undefined, 'running']]);
+	jobHandle.close();
+
+	// Node logs
+	FakeEventSource.instances = [];
+	const nodeBox: { current: { id: number; nodes: Record<string, { log: string[] }> } | null } = {
+		current: null
+	};
+	const nodeHandle = subscribeNodeLogs(
+		'/api/maintenance/stream',
+		() => nodeBox.current,
+		(next) => {
+			nodeBox.current = next;
+		},
+		undefined,
+		{ eventSourceCtor: FakeEventSource }
+	);
+	const nsrc = FakeEventSource.instances[0];
+	nsrc.emit('state', JSON.stringify({ id: 3, nodes: { spark0: { log: [] } } }));
+	nsrc.emit('line', JSON.stringify({ job: 3, node: 'spark0', line: 'apt update' }));
+	nsrc.emit('line', JSON.stringify({ job: 4, node: 'spark0', line: 'stale-job' }));
+	assert.deepEqual(nodeBox.current?.nodes.spark0.log, ['apt update']);
+	nodeHandle.close();
+});

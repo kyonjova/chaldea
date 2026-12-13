@@ -5,6 +5,8 @@
 		History
 	} from '@lucide/svelte';
 	import { fetchJsonOrNull } from '$lib/api';
+	import { createManagedEventSource, jsonEvent, type SseHandle } from '$lib/sse';
+	import { cluster } from '$lib/stores/cluster.svelte';
 	import type { AuditEntry } from '$lib/types';
 	import { fmtTs } from '$lib/format';
 
@@ -16,7 +18,7 @@
 	let redactedConfig = $state<Record<string, unknown> | null>(null);
 	let showConfig = $state(false);
 
-	let auditEs: EventSource | null = null;
+	let auditEs: SseHandle | null = null;
 
 	const auditCategories = [
 		'all',
@@ -48,14 +50,12 @@
 
 	function connectAuditStream() {
 		auditEs?.close();
-		const src = new EventSource('/api/audit/stream');
-		auditEs = src;
-		src.addEventListener('entry', (ev) => {
-			try {
-				const entry = JSON.parse((ev as MessageEvent).data) as AuditEntry;
-				auditEntries = [entry, ...auditEntries.slice(0, 199)];
-			} catch {
-				// Ignore
+		auditEs = createManagedEventSource('/api/audit/stream', {
+			beforeReconnect: () => cluster.ensureSessionAlive(),
+			events: {
+				entry: jsonEvent<AuditEntry>((entry) => {
+					auditEntries = [entry, ...auditEntries.slice(0, 199)];
+				})
 			}
 		});
 	}

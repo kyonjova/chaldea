@@ -20,6 +20,7 @@
 	} from '@lucide/svelte';
 	import { apiGet, apiPost, fetchJsonOrNull } from '$lib/api';
 	import { fmtBytes } from '$lib/format';
+	import { subscribeJobStream, type SseHandle } from '$lib/sse';
 	import { cluster } from '$lib/stores/cluster.svelte';
 	import type {
 		CoreCatalogResponse,
@@ -73,7 +74,7 @@
 	let relocatePreviewLoading = $state(false);
 	let relocatePreviewSeq = 0;
 
-	let dlEs: EventSource | null = null;
+	let dlEs: SseHandle | null = null;
 	let dlLogEl = $state<HTMLDivElement | null>(null);
 
 	let currentDl = $derived(downloadsData?.current ?? null);
@@ -234,18 +235,20 @@
 
 	function connectDownloadStream() {
 		dlEs?.close();
-		const src = new EventSource('/api/downloads/stream');
-		dlEs = src;
-		src.addEventListener('state', (ev) => {
-			try {
-				const job = JSON.parse((ev as MessageEvent).data) as DownloadJob;
-				const prev = downloadsData?.current?.state;
+		dlEs = subscribeJobStream<DownloadJob>({
+			url: '/api/downloads/stream',
+			maxLines: 300,
+			getJob: () => downloadsData?.current ?? null,
+			setJob: (job) => {
 				downloadsData = {
 					models_dir: downloadsData?.models_dir ?? '/mnt/models',
 					current: job,
 					history: downloadsData?.history ?? []
 				};
-				if (prev === 'running' && job.state !== 'running') {
+			},
+			beforeReconnect: () => cluster.ensureSessionAlive(),
+			onState: (job, prev) => {
+				if (prev?.state === 'running' && job.state !== 'running') {
 					void loadAll(false);
 					const verb = job.mode === 'relocate' ? 'Relocate' : 'Download';
 					cluster.pushToast(
@@ -253,22 +256,6 @@
 						`${verb} ${job.repository} ${job.state}`
 					);
 				}
-			} catch {
-				// Ignore
-			}
-		});
-		src.addEventListener('line', (ev) => {
-			try {
-				const payload = JSON.parse((ev as MessageEvent).data) as { id: number; line: string };
-				if (downloadsData?.current && downloadsData.current.id === payload.id) {
-					const prev = downloadsData.current.log ?? [];
-					downloadsData = {
-						...downloadsData,
-						current: { ...downloadsData.current, log: [...prev.slice(-300), payload.line] }
-					};
-				}
-			} catch {
-				// Ignore
 			}
 		});
 	}

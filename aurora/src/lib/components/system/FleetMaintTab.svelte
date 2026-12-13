@@ -1,7 +1,7 @@
 <script lang="ts">
 	import { onMount, untrack } from 'svelte';
 	import { apiPost, fetchJsonOrNull } from '$lib/api';
-	import { subscribeNodeLogs } from '$lib/sse';
+	import { subscribeNodeLogs, type SseHandle } from '$lib/sse';
 	import {
 		AlertTriangle,
 		Link2,
@@ -36,7 +36,7 @@
 	let peerEls: Record<string, HTMLDivElement | null> = {};
 	let controllerEl = $state<HTMLDivElement | null>(null);
 
-	let maintEs: EventSource | null = null;
+	let maintEs: SseHandle | null = null;
 
 	let peerNames = $derived.by(() => {
 		if (!maintJob) return [];
@@ -184,7 +184,8 @@
 				if (job.state === 'upgrading_controller' && controllerName) {
 					mobileMaintNode = controllerName;
 				}
-			}
+			},
+			{ beforeReconnect: () => cluster.ensureSessionAlive() }
 		);
 	}
 
