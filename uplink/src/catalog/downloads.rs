@@ -120,28 +120,19 @@ impl CatalogState {
             cache: tokio::sync::Mutex::new(None),
             core_cache: tokio::sync::Mutex::new(None),
             downloads: Mutex::new(inner),
-            events: broadcast::channel(256).0,
-            persist_path: Some(persist_path),
-            persist_lock: Mutex::new(()),
+            shell: crate::util::JobShell::new(Some(persist_path), 256),
         }
     }
 
     pub(super) fn persist_latest(&self) {
-        let Some(path) = &self.persist_path else {
-            return;
-        };
-        let _io = self.persist_lock.lock().unwrap_or_else(|e| e.into_inner());
-        let persisted = {
+        self.shell.persist("download-job.json", || {
             let inner = self.downloads.lock().unwrap_or_else(|e| e.into_inner());
-            PersistedDownloads {
+            Some(PersistedDownloads {
                 next_id: inner.next_id,
                 current: inner.current.clone(),
                 history: inner.history.clone(),
-            }
-        };
-        if let Err(err) = crate::config::write_atomic_json_0600(path, &persisted) {
-            tracing::warn!(path = %path.display(), error = %err, "failed to persist download-job.json");
-        }
+            })
+        });
     }
 
     /// Reconcile any active download job as interrupted right before Uplink shuts down.
@@ -176,11 +167,11 @@ impl CatalogState {
     }
 
     pub fn subscribe_downloads(&self) -> broadcast::Receiver<DownloadEvent> {
-        self.events.subscribe()
+        self.shell.subscribe()
     }
 
     pub fn subscriber_count(&self) -> usize {
-        self.events.receiver_count()
+        self.shell.subscriber_count()
     }
 
     pub fn cancel_download(&self, key: &str) -> Result<DownloadJob, CatalogError> {
@@ -211,7 +202,7 @@ impl CatalogState {
                 job.log.push(line.clone());
             }
         }
-        let _ = self.events.send(DownloadEvent::Line { job: id, line });
+        self.shell.emit(DownloadEvent::Line { job: id, line });
     }
 
     pub(super) fn finish_download(
@@ -234,9 +225,8 @@ impl CatalogState {
             done
         };
         self.persist_latest();
-        let _ = self
-            .events
-            .send(DownloadEvent::State(Box::new(snap.clone())));
+        self.shell
+            .emit(DownloadEvent::State(Box::new(snap.clone())));
         Some(snap)
     }
 }
@@ -404,10 +394,9 @@ pub async fn start_download(
         job
     };
     app.catalog.persist_latest();
-    let _ = app
-        .catalog
-        .events
-        .send(DownloadEvent::State(Box::new(job.clone())));
+    app.catalog
+        .shell
+        .emit(DownloadEvent::State(Box::new(job.clone())));
     audit_catalog(
         app,
         "download_requested",
@@ -555,10 +544,9 @@ pub async fn start_core_push(
         job
     };
     app.catalog.persist_latest();
-    let _ = app
-        .catalog
-        .events
-        .send(DownloadEvent::State(Box::new(job.clone())));
+    app.catalog
+        .shell
+        .emit(DownloadEvent::State(Box::new(job.clone())));
     audit_catalog(
         app,
         "core_push_requested",

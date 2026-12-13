@@ -6,9 +6,8 @@ pub struct FlareUpdateManager {
     pub(super) skip_ls_remote: bool,
     pub(super) settings: Mutex<FlareUpdateSettings>,
     pub(super) inner: Mutex<Inner>,
-    pub(super) events: broadcast::Sender<FlareUpdateEvent>,
+    pub(super) shell: crate::util::JobShell<FlareUpdateEvent>,
     pub(super) verify_slots: Arc<Semaphore>,
-    pub(super) persist_lock: Mutex<()>,
 }
 
 pub(super) struct Inner {
@@ -87,7 +86,6 @@ impl FlareUpdateManager {
                 }
             }
         }
-        let (events, _) = broadcast::channel(512);
         Self {
             state_dir,
             helper_cmd: config.helper_cmd.clone(),
@@ -100,26 +98,20 @@ impl FlareUpdateManager {
                 cancel_tx: None,
                 lease: None,
             }),
-            events,
+            shell: crate::util::JobShell::new(Some(job_path), 512),
             verify_slots: Arc::new(Semaphore::new(MAX_CONCURRENT_VERIFIES)),
-            persist_lock: Mutex::new(()),
         }
     }
 
     pub(super) fn persist_latest(&self) {
-        let _io = self.persist_lock.lock().unwrap_or_else(|e| e.into_inner());
-        let state = {
+        self.shell.persist("flare-update-job.json", || {
             let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            PersistedFlareState {
+            Some(PersistedFlareState {
                 next_id: guard.next_id,
                 job: guard.job.clone(),
                 last_parity: guard.last_parity.clone(),
-            }
-        };
-        let path = self.state_dir.join("flare-update-job.json");
-        if let Err(err) = write_atomic_json_0600(&path, &state) {
-            tracing::warn!(path = %path.display(), error = %err, "failed to persist flare-update-job.json");
-        }
+            })
+        });
     }
 
     /// Reconcile any active Fleet HyperFlare update as interrupted right before Uplink shuts down.
@@ -197,17 +189,16 @@ impl FlareUpdateManager {
     }
 
     pub fn subscribe(&self) -> broadcast::Receiver<FlareUpdateEvent> {
-        self.events.subscribe()
+        self.shell.subscribe()
     }
 
     pub fn subscriber_count(&self) -> usize {
-        self.events.receiver_count()
+        self.shell.subscriber_count()
     }
 
     pub(super) fn emit_state(&self, job: &FlareUpdateJob) {
-        let _ = self
-            .events
-            .send(FlareUpdateEvent::State(Box::new(job.clone())));
+        self.shell
+            .emit(FlareUpdateEvent::State(Box::new(job.clone())));
     }
 
     pub(super) fn update_job(
@@ -254,7 +245,7 @@ impl FlareUpdateManager {
             }
         };
         if emit {
-            let _ = self.events.send(FlareUpdateEvent::Line {
+            self.shell.emit(FlareUpdateEvent::Line {
                 job: id,
                 node: node.to_owned(),
                 stream,

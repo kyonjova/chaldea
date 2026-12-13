@@ -360,9 +360,7 @@ pub struct CatalogState {
     pub(super) cache: tokio::sync::Mutex<Option<CachedFetch>>,
     pub(super) core_cache: tokio::sync::Mutex<Option<CachedCoreCatalog>>,
     pub(super) downloads: Mutex<DownloadInner>,
-    pub(super) events: broadcast::Sender<DownloadEvent>,
-    pub(super) persist_path: Option<PathBuf>,
-    pub(super) persist_lock: Mutex<()>,
+    pub(super) shell: crate::util::JobShell<DownloadEvent>,
 }
 
 impl Default for CatalogState {
@@ -371,9 +369,7 @@ impl Default for CatalogState {
             cache: tokio::sync::Mutex::new(None),
             core_cache: tokio::sync::Mutex::new(None),
             downloads: Mutex::new(DownloadInner::default()),
-            events: broadcast::channel(256).0,
-            persist_path: None,
-            persist_lock: Mutex::new(()),
+            shell: crate::util::JobShell::new(None, 256),
         }
     }
 }

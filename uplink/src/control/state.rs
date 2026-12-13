@@ -124,26 +124,19 @@ impl PersistedOperation {
     }
 }
 
-fn persist_operation_file(path: &std::path::Path, op: &Operation) {
-    let _ = crate::config::write_atomic_json_0600(path, op);
-}
-
 /// The operation in progress, or the last one.
 pub struct Control {
     state: Mutex<ControlState>,
     next: AtomicU64,
-    events: broadcast::Sender<OperationEvent>,
-    persist_path: Option<std::path::PathBuf>,
+    shell: crate::util::JobShell<OperationEvent>,
 }
 
 impl Default for Control {
     fn default() -> Self {
-        let (events, _) = broadcast::channel(256);
         Self {
             state: Mutex::default(),
             next: AtomicU64::new(0),
-            events,
-            persist_path: None,
+            shell: crate::util::JobShell::new(None, 256),
         }
     }
 }
@@ -157,7 +150,6 @@ impl Control {
     /// is structurally unreadable, a warning is logged and any top-level `id` is still salvaged to
     /// preserve operation ID monotonicity.
     pub fn open(state_directory: &std::path::Path) -> Self {
-        let (events, _) = broadcast::channel(256);
         let persist_path = state_directory.join("last-operation.json");
         let mut current = None;
         let mut next_id = 0u64;
@@ -179,7 +171,14 @@ impl Control {
                         op.log.push(
                             "operation interrupted: Uplink restarted before completion".to_owned(),
                         );
-                        persist_operation_file(&persist_path, &op);
+                        if let Err(err) = crate::config::write_atomic_json_0600(&persist_path, &op)
+                        {
+                            tracing::warn!(
+                                path = %persist_path.display(),
+                                error = %err,
+                                "failed to persist reconciled last-operation.json"
+                            );
+                        }
                     }
                     current = Some(op);
                 }
@@ -212,15 +211,18 @@ impl Control {
                 lease: None,
             }),
             next: AtomicU64::new(next_id),
-            events,
-            persist_path: Some(persist_path),
+            shell: crate::util::JobShell::new(Some(persist_path), 256),
         }
     }
 
-    fn persist_if_enabled(&self, op: &Operation) {
-        if let Some(path) = &self.persist_path {
-            persist_operation_file(path, op);
-        }
+    fn persist_latest(&self) {
+        self.shell.persist("last-operation.json", || {
+            self.state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .current
+                .clone()
+        });
     }
 
     /// Mark any still-running operation as interrupted right before Uplink exits so its
@@ -256,8 +258,8 @@ impl Control {
                 group = %op.group,
                 "marked running operation interrupted on shutdown"
             );
-            self.persist_if_enabled(&op);
-            let _ = self.events.send(OperationEvent::State(Box::new(op)));
+            self.persist_latest();
+            self.shell.emit(OperationEvent::State(Box::new(op)));
         }
     }
 
@@ -270,11 +272,11 @@ impl Control {
     }
 
     pub fn subscribe(&self) -> broadcast::Receiver<OperationEvent> {
-        self.events.subscribe()
+        self.shell.subscribe()
     }
 
     pub fn subscriber_count(&self) -> usize {
-        self.events.receiver_count()
+        self.shell.subscriber_count()
     }
 
     /// The running operation, if one is currently in progress.
@@ -343,10 +345,9 @@ impl Control {
         state.cancel = Some((id, tx));
         state.lease = lease;
         drop(state);
-        self.persist_if_enabled(&operation);
-        let _ = self
-            .events
-            .send(OperationEvent::State(Box::new(operation.clone())));
+        self.persist_latest();
+        self.shell
+            .emit(OperationEvent::State(Box::new(operation.clone())));
         (operation, rx)
     }
 
@@ -508,11 +509,10 @@ impl Control {
         let snap = op.clone();
         drop(state);
         if let Some(line) = cancel_line {
-            let _ = self.events.send(OperationEvent::Line { id, line });
+            self.shell.emit(OperationEvent::Line { id, line });
         }
-        let _ = self
-            .events
-            .send(OperationEvent::State(Box::new(snap.clone())));
+        self.shell
+            .emit(OperationEvent::State(Box::new(snap.clone())));
         Ok(snap)
     }
 
@@ -561,9 +561,9 @@ impl Control {
         };
         if let Some(op) = updated {
             if op.state != OperationState::Running {
-                self.persist_if_enabled(&op);
+                self.persist_latest();
             }
-            let _ = self.events.send(OperationEvent::State(Box::new(op)));
+            self.shell.emit(OperationEvent::State(Box::new(op)));
         }
     }
 
@@ -581,7 +581,7 @@ impl Control {
             }
         };
         if appended {
-            let _ = self.events.send(OperationEvent::Line { id, line });
+            self.shell.emit(OperationEvent::Line { id, line });
         }
     }
 

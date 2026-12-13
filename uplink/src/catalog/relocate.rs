@@ -769,10 +769,9 @@ pub(super) async fn relocate_local_core_with_bins(
         job
     };
     app.catalog.persist_latest();
-    let _ = app
-        .catalog
-        .events
-        .send(DownloadEvent::State(Box::new(job.clone())));
+    app.catalog
+        .shell
+        .emit(DownloadEvent::State(Box::new(job.clone())));
     audit_catalog(
         app,
         "core_relocate_requested",
