@@ -35,6 +35,7 @@ fn temp_test_dir(name: &str) -> PathBuf {
 /// Reusable test harness encapsulating temp dir, API keys, fake `flare`, `App`, and `Router`.
 struct TestApp {
     dir: PathBuf,
+    owns_dir: bool,
     state_dir: PathBuf,
     app: Arc<App>,
     router: Router,
@@ -63,11 +64,20 @@ impl TestApp {
         &self.keys[name]
     }
 
-    fn cleanup(self) {
-        if let Some(task) = self.metrics_task {
+    fn cleanup(mut self) {
+        self.owns_dir = true;
+        drop(self);
+    }
+}
+
+impl Drop for TestApp {
+    fn drop(&mut self) {
+        if let Some(task) = self.metrics_task.take() {
             task.abort();
         }
-        let _ = std::fs::remove_dir_all(&self.dir);
+        if self.owns_dir {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
     }
 }
 
@@ -150,6 +160,7 @@ impl TestAppBuilder {
     }
 
     fn build(mut self) -> TestApp {
+        let owns_dir = self.dir.is_none();
         let dir = match self.dir {
             Some(d) => {
                 std::fs::create_dir_all(&d).unwrap();
@@ -233,6 +244,7 @@ impl TestAppBuilder {
         let router = router(app.clone());
         TestApp {
             dir,
+            owns_dir,
             state_dir,
             app,
             router,
@@ -262,7 +274,8 @@ where
     }
 }
 
-/// Poll `GET path` every 25 ms until `pred(&body)` returns true, returning the matching JSON.
+/// Poll `GET path` every 25 ms until `pred(&body)` returns true, asserting HTTP `200 OK`
+/// on every poll and returning the matching JSON.
 async fn wait_for_json(
     router: &Router,
     path: &str,
@@ -271,7 +284,12 @@ async fn wait_for_json(
 ) -> Value {
     let deadline = Instant::now() + DEFAULT_WAIT_TIMEOUT;
     loop {
-        let (_, body) = get_json(router, path, key).await;
+        let (status, body) = get_json(router, path, key).await;
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "GET {path} returned {status}: {body}"
+        );
         if pred(&body) {
             return body;
         }
@@ -284,14 +302,13 @@ async fn wait_for_json(
 }
 
 /// An app over the recorded metrics and the fake `flare` that replays the recorded
-/// listings, with one key. Returns the app's router and the key's secret.
-fn app(name: &str, public_host: Option<&str>) -> (Router, String) {
-    let ta = TestApp::builder(&format!("api-{name}"))
+/// listings, with one key.
+fn app(name: &str, public_host: Option<&str>) -> TestApp {
+    TestApp::builder(&format!("api-{name}"))
         .with_config(|c| c.public_host = public_host.map(str::to_owned))
         .recorded_metrics()
         .flare_version("flare fake")
-        .build();
-    (ta.router, ta.key)
+        .build()
 }
 
 async fn get_json(router: &Router, path: &str, key: Option<&str>) -> (StatusCode, Value) {
@@ -317,16 +334,15 @@ async fn get_json(router: &Router, path: &str, key: Option<&str>) -> (StatusCode
 
 /// An app over the fake cluster of `tests/fake-flare`: three saved groups sharing two
 /// nodes, none running. Its metrics stream is supervised as in the server.
-fn cluster_app(name: &str, extra: &[(&str, &str)], pre_start: &[&str]) -> (Router, String) {
+fn cluster_app(name: &str, extra: &[(&str, &str)], pre_start: &[&str]) -> TestApp {
     let mut all_extra = vec![("FAKE_FLARE_LOAD", "0.4")];
     all_extra.extend_from_slice(extra);
-    let ta = TestApp::builder(&format!("control-{name}"))
+    TestApp::builder(&format!("control-{name}"))
         .supervised_cluster(&all_extra)
         .with_config(|c| {
             c.pre_start = pre_start.iter().map(|word| (*word).to_owned()).collect();
         })
-        .build();
-    (ta.router, ta.key)
+        .build()
 }
 
 async fn post_json(router: &Router, path: &str, key: &str, body: &str) -> (StatusCode, Value) {

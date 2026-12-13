@@ -2,7 +2,8 @@ use super::*;
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_group_is_started_switched_and_stopped() {
-    let (router, key) = cluster_app("flow", &[], &[]);
+    let ta = cluster_app("flow", &[], &[]);
+    let (router, key) = (ta.router.clone(), ta.key.clone());
     let (_, body) = get_json(&router, "/api/operation", Some(&key)).await;
     assert_eq!(body["operation"], Value::Null);
 
@@ -72,7 +73,8 @@ async fn a_group_is_started_switched_and_stopped() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_launch_that_exits_fails_the_start_with_its_output() {
-    let (router, key) = cluster_app("fail", &[("FAKE_FLARE_FAIL", "dsv4f")], &[]);
+    let ta = cluster_app("fail", &[("FAKE_FLARE_FAIL", "dsv4f")], &[]);
+    let (router, key) = (ta.router.clone(), ta.key.clone());
     let (status, _) = post_json(&router, "/api/groups/dsv4f/start", &key, "").await;
     assert_eq!(status, StatusCode::ACCEPTED);
     let operation = finished(&router, &key).await;
@@ -100,7 +102,8 @@ async fn a_launch_that_exits_fails_the_start_with_its_output() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_busy_group_is_stopped_only_with_force() {
-    let (router, key) = cluster_app("busy", &[("FAKE_FLARE_ACTIVE", "3")], &[]);
+    let ta = cluster_app("busy", &[("FAKE_FLARE_ACTIVE", "3")], &[]);
+    let (router, key) = (ta.router.clone(), ta.key.clone());
     post_json(&router, "/api/groups/glm53f/start", &key, "").await;
     assert_eq!(finished(&router, &key).await["state"], "succeeded");
     // The serving group reports three requests in progress.
@@ -130,7 +133,8 @@ async fn a_busy_group_is_stopped_only_with_force() {
 #[tokio::test(flavor = "multi_thread")]
 async fn the_pre_start_command_runs_before_the_start_and_may_fail() {
     let script = "echo purged for $CHALDEA_GROUP on $CHALDEA_NODES; exit 3";
-    let (router, key) = cluster_app("hook", &[], &["sh", "-c", script]);
+    let ta = cluster_app("hook", &[], &["sh", "-c", script]);
+    let (router, key) = (ta.router.clone(), ta.key.clone());
     post_json(&router, "/api/groups/glm53f/start", &key, "").await;
     let operation = finished(&router, &key).await;
     assert_eq!(operation["state"], "succeeded", "{operation}");
@@ -151,7 +155,8 @@ async fn the_pre_start_command_runs_before_the_start_and_may_fail() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn the_log_stream_follows_one_launch() {
-    let (router, key) = cluster_app("logs", &[], &[]);
+    let ta = cluster_app("logs", &[], &[]);
+    let (router, key) = (ta.router.clone(), ta.key.clone());
     let (status, body) = get_json(&router, "/api/groups/glm53f/logs", Some(&key)).await;
     assert_eq!(status, StatusCode::NOT_FOUND);
     assert_eq!(
@@ -192,7 +197,8 @@ async fn the_log_stream_follows_one_launch() {
 async fn logs_open_immediately_while_a_launch_is_loading() {
     // Keep the launch in `loading` longer than LS_TTL (2s) so we verify the listing cache is
     // invalidated as soon as `operation.launch` appears.
-    let (router, key) = cluster_app("loading-logs", &[("FAKE_FLARE_LOAD", "3.0")], &[]);
+    let ta = cluster_app("loading-logs", &[("FAKE_FLARE_LOAD", "3.0")], &[]);
+    let (router, key) = (ta.router.clone(), ta.key.clone());
     let (status, _) = post_json(&router, "/api/groups/glm53f/start", &key, "").await;
     assert_eq!(status, StatusCode::ACCEPTED);
 
@@ -557,7 +563,8 @@ async fn benchmark_runs_astrolabe_and_captures_report_and_discord_card() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn concurrent_starts_allow_only_one_and_reject_the_racer() {
-    let (router, secret) = cluster_app("race-start", &[], &[]);
+    let ta = cluster_app("race-start", &[], &[]);
+    let (router, secret) = (ta.router.clone(), ta.key.clone());
     let (res_a, res_b) = tokio::join!(
         post_json(&router, "/api/groups/glm53f/start", &secret, ""),
         post_json(&router, "/api/groups/glm53f/start", &secret, ""),

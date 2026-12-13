@@ -2,7 +2,8 @@ use super::*;
 
 #[tokio::test]
 async fn health_is_open_and_everything_else_needs_a_key() {
-    let (router, key) = app("auth", None);
+    let ta = app("auth", None);
+    let (router, key) = (ta.router.clone(), ta.key.clone());
     let (status, body) = get_json(&router, "/api/health", None).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body["status"], "ok");
@@ -99,7 +100,8 @@ async fn key_revocation_takes_effect_asynchronously() {
 
 #[tokio::test]
 async fn groups_list_saved_definitions_with_the_running_launch() {
-    let (router, key) = app("groups", Some("192.0.2.11"));
+    let ta = app("groups", Some("192.0.2.11"));
+    let (router, key) = (ta.router.clone(), ta.key.clone());
     let (status, body) = get_json(&router, "/api/groups", Some(&key)).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body["cluster"], "sparks");
@@ -124,7 +126,8 @@ async fn groups_list_saved_definitions_with_the_running_launch() {
 
 #[tokio::test]
 async fn cluster_reports_memory_gpus_and_disk() {
-    let (router, key) = app("cluster", None);
+    let ta = app("cluster", None);
+    let (router, key) = (ta.router.clone(), ta.key.clone());
     let (status, body) = get_json(&router, "/api/cluster", Some(&key)).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body["warning"], Value::Null);
@@ -139,7 +142,8 @@ async fn cluster_reports_memory_gpus_and_disk() {
 
 #[tokio::test]
 async fn cores_reports_cached_cores_and_disk_usage() {
-    let (router, key) = app("cores", None);
+    let ta = app("cores", None);
+    let (router, key) = (ta.router.clone(), ta.key.clone());
     let (status, body) = get_json(&router, "/api/cores", Some(&key)).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body["cluster"], "sparks");
@@ -152,7 +156,8 @@ async fn cores_reports_cached_cores_and_disk_usage() {
 
 #[tokio::test]
 async fn metrics_return_the_requested_window() {
-    let (router, key) = app("metrics", None);
+    let ta = app("metrics", None);
+    let (router, key) = (ta.router.clone(), ta.key.clone());
     let (_, body) = get_json(&router, "/api/metrics?window=5&group=glm53f", Some(&key)).await;
     assert_eq!(body["window_seconds"], 5);
     let group = &body["groups"]["glm53f"];

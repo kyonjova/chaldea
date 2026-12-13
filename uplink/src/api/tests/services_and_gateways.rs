@@ -4,7 +4,8 @@ use super::*;
 
 #[tokio::test]
 async fn comfy_routes_return_404_when_unconfigured() {
-    let (router, key) = app("no-comfy", None);
+    let ta = app("no-comfy", None);
+    let (router, key) = (ta.router.clone(), ta.key.clone());
     let (status, _) = get_json(&router, "/api/comfy", Some(&key)).await;
     assert_eq!(status, StatusCode::NOT_FOUND);
     let (status, _) = post_json(&router, "/api/full/start", &key, "").await;

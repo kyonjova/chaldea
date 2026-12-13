@@ -1042,16 +1042,7 @@ fn collect_fresh_init_answers(
     } else {
         default_topo
     };
-    let topology_kind = match topo_str.trim().to_ascii_lowercase().as_str() {
-        "ring" => TopologyKind::Ring,
-        "chain" => TopologyKind::Chain,
-        "switched" => TopologyKind::Switched,
-        other => {
-            return Err(
-                format!("invalid topology '{other}' (expected ring, chain, or switched)").into(),
-            );
-        }
-    };
+    let topology_kind = parse_topology_kind(&topo_str)?;
 
     let enable_tls = if opts.tls {
         true

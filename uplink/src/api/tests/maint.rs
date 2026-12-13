@@ -585,7 +585,8 @@ async fn audit_hardening_run_logged_does_not_wedge_on_detached_stdout_descendant
     perms.set_mode(0o755);
     std::fs::set_permissions(&script, perms).unwrap();
 
-    let (r, secret) = cluster_app("h3-detached", &[], &[script.to_str().unwrap()]);
+    let ta = cluster_app("h3-detached", &[], &[script.to_str().unwrap()]);
+    let (r, secret) = (ta.router.clone(), ta.key.clone());
     let started = std::time::Instant::now();
     let (st, body) = post_json(&r, "/api/cluster/purge", &secret, "{}").await;
     assert_eq!(st, StatusCode::ACCEPTED, "{body}");

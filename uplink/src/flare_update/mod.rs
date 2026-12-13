@@ -48,8 +48,7 @@ pub use self::types::{
     FlareUpdateSettings, RecipesNodeScope, StartFlareUpdateRequest, VerifyFlareRequest,
     event_to_json, validate_branch_name, validate_repo_url, validate_safe_dir, validate_settings,
 };
-#[cfg(test)]
-pub use self::types::{FlareNodeStatus, FlareUpdateState};
+pub(crate) use self::types::{FlareNodeStatus, FlareUpdateState};
 
 #[cfg(test)]
 use self::parity::short_sha;
@@ -66,8 +65,6 @@ use self::types::{
     NodeFlareState, ParityReport, PersistedFlareState, REMOTE_CHECK_TIMEOUT, RemoteRevisionStatus,
     UPSTREAM_CORE_BRANCH, UPSTREAM_CORE_REPO_URL,
 };
-#[cfg(not(test))]
-use self::types::{FlareNodeStatus, FlareUpdateState};
 
 const MAX_NODE_LOG_LINES: usize = 2000;
 const LS_REMOTE_TIMEOUT: Duration = Duration::from_secs(20);

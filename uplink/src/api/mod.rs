@@ -667,8 +667,8 @@ async fn refresh_keys(app: &App) {
 /// - `required_scope_explicit(method, path)` for [`required_scope`] (mapping `HEAD` → `GET`)
 /// - `PROTECTED_ROUTES` under `#[cfg(test)]` for scope-inventory assertions
 ///
-/// Duplicate `(method, path)` entries trigger `unreachable_patterns` at compile time under
-/// `-D warnings`, and it is structurally impossible for a registered route to lack a scope.
+/// Duplicate `(method, path)` entries fail compilation via `#[deny(unreachable_patterns)]`,
+/// and it is structurally impossible for a registered route to lack a scope.
 macro_rules! define_protected_routes {
     (@add_method $mr:expr, GET, $handler:path) => {
         $mr.get($handler)
@@ -701,6 +701,7 @@ macro_rules! define_protected_routes {
         /// Explicit scope classification for every protected Uplink API `(method, path)` pair.
         /// Returns `None` for any unregistered route so [`required_scope`] fails closed to
         /// [`KeyScope::Admin`].
+        #[deny(unreachable_patterns)]
         fn required_scope_explicit(method: &Method, path: &str) -> Option<KeyScope> {
             let effective = if *method == Method::HEAD {
                 &Method::GET
