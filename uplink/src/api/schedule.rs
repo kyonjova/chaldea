@@ -10,7 +10,7 @@ use serde_json::json;
 
 use crate::quiet_hours::{self, QuietHoursConfig};
 
-use super::{ApiError, App, Json, KeyName, body};
+use super::{ApiError, App, Json, KeyName, body, required_body};
 
 /// Inspect Quiet Hours schedule, timezone, active/next window, snooze, and last outcome.
 pub(super) async fn get_quiet_hours(State(app): State<Arc<App>>) -> Json {
@@ -54,8 +54,7 @@ pub(super) async fn update_quiet_hours(
         120
     }
 
-    let req: UpdateQuietHoursRequest = serde_json::from_slice(&bytes)
-        .map_err(|err| ApiError(StatusCode::BAD_REQUEST, format!("invalid JSON: {err}")))?;
+    let req: UpdateQuietHoursRequest = required_body(&bytes)?;
     let next_cfg = QuietHoursConfig {
         enabled: req.enabled,
         days: req.days,

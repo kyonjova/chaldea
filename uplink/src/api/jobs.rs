@@ -7,17 +7,16 @@ use crate::keys::KeyScope;
 
 use axum::extract::{Extension, State};
 use axum::http::StatusCode;
-use axum::response::sse::{Event, KeepAlive, Sse};
+use axum::response::sse::{Event, Sse};
 use axum::response::{IntoResponse, Response};
-use futures_util::{Stream, StreamExt};
+use futures_util::Stream;
 use serde_json::json;
-use tokio_stream::wrappers::BroadcastStream;
 
 use crate::bench::{self, BenchError, BenchmarkRequest};
 use crate::flare_update::{self, FlareUpdateSettings, StartFlareUpdateRequest, VerifyFlareRequest};
 use crate::maint::{self, MaintError, RebootRequest, UpdateRequest};
 
-use super::{ApiError, App, Json, KeyName, body};
+use super::{ApiError, App, Json, KeyName, body, sse_job_stream};
 
 pub(super) async fn get_benchmark(State(app): State<Arc<App>>) -> Json {
     let astrolabe_version = bench::version(&app.config.astrolabe.program).await;
@@ -32,23 +31,24 @@ pub(super) async fn get_benchmark(State(app): State<Arc<App>>) -> Json {
     }))
 }
 
+impl From<BenchError> for ApiError {
+    fn from(err: BenchError) -> Self {
+        match err {
+            BenchError::BadRequest(msg) => Self(StatusCode::BAD_REQUEST, msg),
+            BenchError::Conflict(msg) => Self(StatusCode::CONFLICT, msg),
+            BenchError::Unavailable(msg) => Self(StatusCode::SERVICE_UNAVAILABLE, msg),
+        }
+    }
+}
+
 pub(super) async fn start_benchmark(
     State(app): State<Arc<App>>,
     Extension(KeyName(key)): Extension<KeyName>,
     bytes: axum::body::Bytes,
-) -> Response {
-    let req = match body::<BenchmarkRequest>(&bytes) {
-        Ok(r) => r,
-        Err(err) => return err.into_response(),
-    };
-    match bench::start(&app, req, &key).await {
-        Ok(run) => (StatusCode::ACCEPTED, Json(json!({"benchmark": run}))).into_response(),
-        Err(BenchError::BadRequest(e)) => ApiError(StatusCode::BAD_REQUEST, e).into_response(),
-        Err(BenchError::Conflict(e)) => ApiError(StatusCode::CONFLICT, e).into_response(),
-        Err(BenchError::Unavailable(e)) => {
-            ApiError(StatusCode::SERVICE_UNAVAILABLE, e).into_response()
-        }
-    }
+) -> Result<(StatusCode, Json), ApiError> {
+    let req: BenchmarkRequest = body(&bytes)?;
+    let run = bench::start(&app, req, &key).await?;
+    Ok((StatusCode::ACCEPTED, Json(json!({"benchmark": run}))))
 }
 
 pub(super) async fn cancel_benchmark(
@@ -67,23 +67,16 @@ pub(super) async fn stream_benchmark(
     Extension(KeyName(key)): Extension<KeyName>,
     Extension(scope): Extension<KeyScope>,
 ) -> Result<Sse<impl Stream<Item = Result<Event, Infallible>>>, ApiError> {
-    let slot = app.acquire_sse_slot(&key, scope == KeyScope::Admin)?;
     let rx = app.bench.subscribe();
     let (current, _) = app.bench.snapshot();
-    let initial = current.map(|run| ("state", json!(run).to_string()));
-    let later = BroadcastStream::new(rx)
-        .filter_map(|res| async move { res.ok() })
-        .map(|ev| {
-            let (name, val) = bench::benchmark_event_to_json(&ev);
-            (name, val.to_string())
-        });
-    let events = futures_util::stream::iter(initial)
-        .chain(later)
-        .map(move |(name, data)| {
-            let _hold = &slot;
-            Ok(Event::default().event(name).data(data))
-        });
-    Ok(Sse::new(events).keep_alive(KeepAlive::default()))
+    sse_job_stream(
+        &app,
+        &key,
+        scope,
+        current,
+        rx,
+        bench::benchmark_event_to_json,
+    )
 }
 
 impl From<MaintError> for ApiError {
@@ -160,25 +153,15 @@ pub(super) async fn stream_maintenance(
     Extension(KeyName(key)): Extension<KeyName>,
     Extension(scope): Extension<KeyScope>,
 ) -> Result<Sse<impl Stream<Item = Result<Event, Infallible>>>, ApiError> {
-    let slot = app.acquire_sse_slot(&key, scope == KeyScope::Admin)?;
     let rx = app.maint.subscribe();
-    let initial = app
-        .maint
-        .snapshot()
-        .map(|job| ("state", json!(job).to_string()));
-    let later = BroadcastStream::new(rx)
-        .filter_map(|res| async move { res.ok() })
-        .map(|ev| {
-            let (name, val) = maint::event_to_json(&ev);
-            (name, val.to_string())
-        });
-    let events = futures_util::stream::iter(initial)
-        .chain(later)
-        .map(move |(name, data)| {
-            let _hold = &slot;
-            Ok(Event::default().event(name).data(data))
-        });
-    Ok(Sse::new(events).keep_alive(KeepAlive::default()))
+    sse_job_stream(
+        &app,
+        &key,
+        scope,
+        app.maint.snapshot(),
+        rx,
+        maint::event_to_json,
+    )
 }
 
 pub(super) async fn get_flare_update(State(app): State<Arc<App>>) -> Json {
@@ -262,21 +245,7 @@ pub(super) async fn stream_flare_update(
     Extension(KeyName(key)): Extension<KeyName>,
     Extension(scope): Extension<KeyScope>,
 ) -> Result<Sse<impl Stream<Item = Result<Event, Infallible>>>, ApiError> {
-    let slot = app.acquire_sse_slot(&key, scope == KeyScope::Admin)?;
     let rx = app.flare_update.subscribe();
     let (_, cur_job, _) = app.flare_update.snapshot();
-    let initial = cur_job.map(|job| ("state", json!(job).to_string()));
-    let later = BroadcastStream::new(rx)
-        .filter_map(|res| async move { res.ok() })
-        .map(|ev| {
-            let (name, val) = flare_update::event_to_json(&ev);
-            (name, val.to_string())
-        });
-    let events = futures_util::stream::iter(initial)
-        .chain(later)
-        .map(move |(name, data)| {
-            let _hold = &slot;
-            Ok(Event::default().event(name).data(data))
-        });
-    Ok(Sse::new(events).keep_alive(KeepAlive::default()))
+    sse_job_stream(&app, &key, scope, cur_job, rx, flare_update::event_to_json)
 }

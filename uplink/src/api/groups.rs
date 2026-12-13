@@ -13,12 +13,14 @@ use axum::response::{IntoResponse, Response};
 use futures_util::{Stream, StreamExt};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use tokio_stream::wrappers::BroadcastStream;
 
 use crate::control::{self, LaunchResult, OrbitRunSpec, StopDrain};
 
 use super::services::spawn_child_logs_sse;
-use super::{ApiError, App, Json, KeyName, StopOptions, SwitchRequest, accepted, body};
+use super::{
+    ApiError, App, Json, KeyName, StopOptions, SwitchRequest, accepted, body, required_body,
+    sse_job_stream,
+};
 
 /// `url` with its host replaced: `http://spark-0:7777/v1` and `192.0.2.11` give
 /// `http://192.0.2.11:7777/v1`. IPv6 hosts are bracketed automatically.
@@ -355,25 +357,15 @@ pub(super) async fn stream_operation(
     Extension(KeyName(key)): Extension<KeyName>,
     Extension(scope): Extension<KeyScope>,
 ) -> Result<Sse<impl Stream<Item = Result<Event, Infallible>>>, ApiError> {
-    let slot = app.acquire_sse_slot(&key, scope == KeyScope::Admin)?;
     let rx = app.control.subscribe();
-    let initial = app
-        .control
-        .snapshot()
-        .map(|op| ("state", json!(op).to_string()));
-    let later = BroadcastStream::new(rx)
-        .filter_map(|res| async move { res.ok() })
-        .map(|ev| {
-            let (name, val) = control::operation_event_to_json(&ev);
-            (name, val.to_string())
-        });
-    let events = futures_util::stream::iter(initial)
-        .chain(later)
-        .map(move |(name, data)| {
-            let _hold = &slot;
-            Ok(Event::default().event(name).data(data))
-        });
-    Ok(Sse::new(events).keep_alive(KeepAlive::default()))
+    sse_job_stream(
+        &app,
+        &key,
+        scope,
+        app.control.snapshot(),
+        rx,
+        control::operation_event_to_json,
+    )
 }
 
 /// Request cancellation of the operation currently in progress.
@@ -504,12 +496,7 @@ pub(super) async fn build_group_command(
     State(app): State<Arc<App>>,
     bytes: axum::body::Bytes,
 ) -> Result<Json, ApiError> {
-    let spec: OrbitRunSpec = serde_json::from_slice(&bytes).map_err(|e| {
-        ApiError(
-            StatusCode::BAD_REQUEST,
-            format!("invalid request body: {e}"),
-        )
-    })?;
+    let spec: OrbitRunSpec = required_body(&bytes)?;
     let mut built =
         control::build_orbit_run(&spec, app.flare.cluster.as_deref(), &app.config.topology)
             .map_err(|e| ApiError(StatusCode::BAD_REQUEST, e))?;
@@ -632,15 +619,9 @@ pub(super) async fn launch_group(
     Extension(KeyName(key)): Extension<KeyName>,
     bytes: axum::body::Bytes,
 ) -> Response {
-    let spec: OrbitRunSpec = match serde_json::from_slice(&bytes) {
+    let spec: OrbitRunSpec = match required_body(&bytes) {
         Ok(s) => s,
-        Err(e) => {
-            return ApiError(
-                StatusCode::BAD_REQUEST,
-                format!("invalid request body: {e}"),
-            )
-            .into_response();
-        }
+        Err(err) => return err.into_response(),
     };
     match control::launch_custom(&app, spec, &key).await {
         Ok(LaunchResult::DryRun(val)) => (StatusCode::OK, Json(val)).into_response(),

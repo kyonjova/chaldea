@@ -14,6 +14,7 @@ mod system;
 mod tests;
 
 use std::collections::HashMap;
+use std::convert::Infallible;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -22,11 +23,14 @@ use axum::Router;
 use axum::extract::{DefaultBodyLimit, MatchedPath, Request, State};
 use axum::http::{Method, StatusCode, header};
 use axum::middleware::{self, Next};
+use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{MethodRouter, get};
+use futures_util::{Stream, StreamExt};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
+use tokio_stream::wrappers::BroadcastStream;
 
 use crate::audit::AuditBus;
 use crate::bench::Bench;
@@ -1190,17 +1194,59 @@ pub(super) fn default_true() -> bool {
     true
 }
 
-/// An absent body is the defaults; a present one must be the expected JSON object.
-pub(super) fn body<T: Default + serde::de::DeserializeOwned>(bytes: &[u8]) -> Result<T, ApiError> {
-    if bytes.iter().all(u8::is_ascii_whitespace) {
-        return Ok(T::default());
-    }
+/// Parse a required JSON request body, returning `400 Bad Request` on malformed or empty input.
+pub(super) fn required_body<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Result<T, ApiError> {
     serde_json::from_slice(bytes).map_err(|error| {
         ApiError(
             StatusCode::BAD_REQUEST,
             format!("invalid request body: {error}"),
         )
     })
+}
+
+/// An absent body is the defaults; a present one must be the expected JSON object.
+pub(super) fn body<T: Default + serde::de::DeserializeOwned>(bytes: &[u8]) -> Result<T, ApiError> {
+    if bytes.iter().all(u8::is_ascii_whitespace) {
+        return Ok(T::default());
+    }
+    required_body(bytes)
+}
+
+/// Parse a boolean query flag (`1`, `true`, `yes` — case-insensitive, trimmed).
+pub(super) fn query_flag(raw: Option<&str>) -> bool {
+    raw.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+}
+
+/// Shared SSE stream builder for broadcast-backed job managers: acquires an SSE slot, optionally
+/// emits the current snapshot as an initial `state` event, and forwards subsequent broadcast
+/// events while keeping the SSE slot alive until disconnect.
+pub(super) fn sse_job_stream<S, E>(
+    app: &App,
+    key: &str,
+    scope: KeyScope,
+    initial: Option<S>,
+    rx: tokio::sync::broadcast::Receiver<E>,
+    to_json: fn(&E) -> (&'static str, Value),
+) -> Result<Sse<impl Stream<Item = Result<Event, Infallible>> + use<S, E>>, ApiError>
+where
+    S: Serialize,
+    E: Clone + Send + 'static,
+{
+    let slot = app.acquire_sse_slot(key, scope == KeyScope::Admin)?;
+    let initial = initial.map(|snap| ("state", json!(snap).to_string()));
+    let later = BroadcastStream::new(rx)
+        .filter_map(|res| async move { res.ok() })
+        .map(move |ev| {
+            let (name, val) = to_json(&ev);
+            (name, val.to_string())
+        });
+    let events = futures_util::stream::iter(initial)
+        .chain(later)
+        .map(move |(name, data)| {
+            let _hold = &slot;
+            Ok(Event::default().event(name).data(data))
+        });
+    Ok(Sse::new(events).keep_alive(KeepAlive::default()))
 }
 
 pub fn router(app: Arc<App>) -> Router {

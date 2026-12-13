@@ -22,7 +22,7 @@ use crate::observability::LiveSelfMetrics;
 use crate::tools;
 
 use super::groups::resolve_group_display_url;
-use super::{ApiError, App, Json, KeyName, body};
+use super::{ApiError, App, Json, KeyName, body, query_flag};
 
 /// Seconds of history `GET /api/metrics` returns when the request names no window.
 const DEFAULT_WINDOW: u64 = 600;
@@ -229,7 +229,7 @@ pub(super) async fn get_tools(
     State(app): State<Arc<App>>,
     Query(query): Query<ToolsQuery>,
 ) -> Json {
-    let check_updates = matches!(query.check_updates.as_deref(), Some("1" | "true" | "yes"));
+    let check_updates = query_flag(query.check_updates.as_deref());
     let list = tools::probe_all(&app.config, &app.tool_cache, check_updates).await;
     Json(json!({
         "check_updates": check_updates,
@@ -254,10 +254,7 @@ pub(super) async fn get_audit(
     Query(query): Query<AuditQuery>,
 ) -> Json {
     let limit = query.limit.unwrap_or(100).clamp(1, 500);
-    let include_total = query
-        .count_total
-        .as_deref()
-        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"));
+    let include_total = query_flag(query.count_total.as_deref());
     let (entries, total, truncated) = audit::read_entries(
         &app.state_directory,
         app.config.retention.audit_keep_files,
@@ -313,7 +310,7 @@ pub(super) async fn get_doctor(
     State(app): State<Arc<App>>,
     Query(query): Query<DoctorQuery>,
 ) -> Result<Json, ApiError> {
-    let check_ssh = matches!(query.ssh.as_deref(), Some("1" | "true" | "yes"));
+    let check_ssh = query_flag(query.ssh.as_deref());
     let config_dir = {
         let keys = app.keys.lock().unwrap_or_else(|e| e.into_inner());
         keys.path()

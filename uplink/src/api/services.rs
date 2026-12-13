@@ -20,7 +20,10 @@ use crate::config::ServiceConfig;
 use crate::control::{self, StopDrain};
 use crate::services::{self, LogSource, ServiceError};
 
-use super::{ApiError, App, Json, KeyName, StopOptions, accepted, body, is_known_cluster_node};
+use super::{
+    ApiError, App, Json, KeyName, StopOptions, accepted, body, is_known_cluster_node, query_flag,
+    required_body,
+};
 
 #[derive(Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -366,7 +369,7 @@ pub(super) async fn list_services(
     State(app): State<Arc<App>>,
     Query(query): Query<ServicesQuery>,
 ) -> Json {
-    let refresh = matches!(query.refresh.as_deref(), Some("1" | "true" | "yes"));
+    let refresh = query_flag(query.refresh.as_deref());
     if refresh {
         let orbit_addrs = crate::ssh::load_orbit_addresses(app.config.effective_orbit_config());
         for svc in app.services.list_configs() {
@@ -412,12 +415,7 @@ pub(super) async fn register_service(
     Extension(KeyName(key)): Extension<KeyName>,
     bytes: axum::body::Bytes,
 ) -> Result<(StatusCode, Json), ApiError> {
-    let cfg: ServiceConfig = serde_json::from_slice(&bytes).map_err(|e| {
-        ApiError(
-            StatusCode::BAD_REQUEST,
-            format!("invalid request body: {e}"),
-        )
-    })?;
+    let cfg: ServiceConfig = required_body(&bytes)?;
     if let Some(node) = cfg.node.as_deref().map(str::trim).filter(|s| !s.is_empty())
         && !is_known_cluster_node(&app, node)
     {

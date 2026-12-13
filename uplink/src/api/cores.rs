@@ -8,16 +8,15 @@ use crate::keys::KeyScope;
 
 use axum::extract::{Extension, Query, State};
 use axum::http::StatusCode;
-use axum::response::sse::{Event, KeepAlive, Sse};
+use axum::response::sse::{Event, Sse};
 use axum::response::{IntoResponse, Response};
-use futures_util::{Stream, StreamExt};
+use futures_util::Stream;
 use serde::Deserialize;
 use serde_json::{Value, json};
-use tokio_stream::wrappers::BroadcastStream;
 
 use crate::catalog::{self, CatalogError, CorePushRequest, DeleteModelRequest, DownloadRequest};
 
-use super::{ApiError, App, Json, KeyName, body};
+use super::{ApiError, App, Json, KeyName, body, query_flag, required_body, sse_job_stream};
 
 /// Cached model cores and disk usage per node, from `flare orbit cores --json`.
 pub(super) async fn cores(State(app): State<Arc<App>>) -> Result<Json, ApiError> {
@@ -64,7 +63,7 @@ pub(super) async fn get_catalog_recipes(
     State(app): State<Arc<App>>,
     Query(query): Query<CatalogQuery>,
 ) -> Json {
-    let refresh = matches!(query.refresh.as_deref(), Some("1" | "true" | "yes"));
+    let refresh = query_flag(query.refresh.as_deref());
     Json(json!(catalog::get_recipe_catalog(&app, refresh).await))
 }
 
@@ -77,7 +76,7 @@ pub(super) async fn get_catalog_cores(
     State(app): State<Arc<App>>,
     Query(query): Query<CatalogQuery>,
 ) -> Json {
-    let refresh = matches!(query.refresh.as_deref(), Some("1" | "true" | "yes"));
+    let refresh = query_flag(query.refresh.as_deref());
     Json(json!(catalog::get_core_catalog(&app, refresh).await))
 }
 
@@ -102,12 +101,7 @@ pub(super) async fn start_download(
     Extension(KeyName(key)): Extension<KeyName>,
     bytes: axum::body::Bytes,
 ) -> Result<(StatusCode, Json), ApiError> {
-    let req: DownloadRequest = serde_json::from_slice(&bytes).map_err(|e| {
-        ApiError(
-            StatusCode::BAD_REQUEST,
-            format!("invalid request body: {e}"),
-        )
-    })?;
+    let req: DownloadRequest = required_body(&bytes)?;
     let job = catalog::start_download(&app, &key, req).await?;
     Ok((StatusCode::ACCEPTED, Json(json!({ "job": job }))))
 }
@@ -125,23 +119,16 @@ pub(super) async fn stream_downloads(
     Extension(KeyName(key)): Extension<KeyName>,
     Extension(scope): Extension<KeyScope>,
 ) -> Result<Sse<impl Stream<Item = Result<Event, Infallible>>>, ApiError> {
-    let slot = app.acquire_sse_slot(&key, scope == KeyScope::Admin)?;
     let rx = app.catalog.subscribe_downloads();
     let (current, _) = app.catalog.download_snapshot();
-    let initial = current.map(|job| ("state", json!(job).to_string()));
-    let later = BroadcastStream::new(rx)
-        .filter_map(|res| async move { res.ok() })
-        .map(|ev| {
-            let (name, val) = catalog::download_event_to_json(&ev);
-            (name, val.to_string())
-        });
-    let events = futures_util::stream::iter(initial)
-        .chain(later)
-        .map(move |(name, data)| {
-            let _hold = &slot;
-            Ok(Event::default().event(name).data(data))
-        });
-    Ok(Sse::new(events).keep_alive(KeepAlive::default()))
+    sse_job_stream(
+        &app,
+        &key,
+        scope,
+        current,
+        rx,
+        catalog::download_event_to_json,
+    )
 }
 
 #[derive(Deserialize)]
@@ -161,12 +148,7 @@ pub(super) async fn relocate_core(
     Extension(KeyName(key)): Extension<KeyName>,
     bytes: axum::body::Bytes,
 ) -> Result<Response, ApiError> {
-    let req: catalog::RelocateCoreRequest = serde_json::from_slice(&bytes).map_err(|e| {
-        ApiError(
-            StatusCode::BAD_REQUEST,
-            format!("invalid request body: {e}"),
-        )
-    })?;
+    let req: catalog::RelocateCoreRequest = required_body(&bytes)?;
     match catalog::relocate_local_core(&app, &key, req).await? {
         catalog::RelocateOutcome::Preview(v) => Ok((StatusCode::OK, Json(v)).into_response()),
         catalog::RelocateOutcome::Started {
@@ -197,12 +179,7 @@ pub(super) async fn delete_model(
     Extension(KeyName(key)): Extension<KeyName>,
     bytes: axum::body::Bytes,
 ) -> Result<Json, ApiError> {
-    let req: DeleteModelRequest = serde_json::from_slice(&bytes).map_err(|e| {
-        ApiError(
-            StatusCode::BAD_REQUEST,
-            format!("invalid request body: {e}"),
-        )
-    })?;
+    let req: DeleteModelRequest = required_body(&bytes)?;
     Ok(Json(catalog::delete_local_model(&app, &key, req).await?))
 }
 
@@ -379,12 +356,7 @@ pub(super) async fn push_core(
     Extension(KeyName(key)): Extension<KeyName>,
     bytes: axum::body::Bytes,
 ) -> Result<(StatusCode, Json), ApiError> {
-    let req: CorePushRequest = serde_json::from_slice(&bytes).map_err(|e| {
-        ApiError(
-            StatusCode::BAD_REQUEST,
-            format!("invalid request body: {e}"),
-        )
-    })?;
+    let req: CorePushRequest = required_body(&bytes)?;
     let job = catalog::start_core_push(&app, &key, req).await?;
     Ok((StatusCode::ACCEPTED, Json(json!({ "job": job }))))
 }
@@ -516,12 +488,7 @@ pub(super) async fn remove_core(
     Extension(KeyName(key)): Extension<KeyName>,
     bytes: axum::body::Bytes,
 ) -> Result<Json, ApiError> {
-    let req: RemoveCoreRequest = serde_json::from_slice(&bytes).map_err(|e| {
-        ApiError(
-            StatusCode::BAD_REQUEST,
-            format!("invalid request body: {e}"),
-        )
-    })?;
+    let req: RemoveCoreRequest = required_body(&bytes)?;
     if !req.dry_run && !req.confirm {
         return Err(ApiError(
             StatusCode::BAD_REQUEST,
