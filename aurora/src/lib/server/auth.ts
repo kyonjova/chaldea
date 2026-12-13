@@ -564,3 +564,83 @@ export async function readSessionUser(cookies: Cookies): Promise<{ email: string
 	if (!payload || payload.email !== auth.email) return null;
 	return { email: payload.email };
 }
+
+export type AuthPostPreludeResult =
+	| { ok: true; ip: string; email: string; password: string }
+	| { ok: false; response: Response };
+
+/**
+ * Shared rate-limit, missing-header audit cap, and JSON body parsing prelude for
+ * `/api/auth/login` and `/api/auth/setup`.
+ */
+export async function enforceAuthPostPrelude(
+	event: RequestEvent,
+	kind: 'login' | 'setup'
+): Promise<AuthPostPreludeResult> {
+	const ip = getClientIp(event);
+	const limit = checkAuthRateLimit(ip);
+	if (!limit.allowed) {
+		const isMissingHeader = limit.reason === 'missing_address_header';
+		if (!isMissingHeader || shouldAuditMissingAddressHeader()) {
+			await recordAuthAuditEvent({
+				event: kind === 'login' ? 'login_rate_limited' : 'setup_rate_limited',
+				ip,
+				reason: limit.reason ?? 'rate_limited'
+			});
+		}
+		if (isMissingHeader) {
+			return {
+				ok: false,
+				response: new Response(
+					JSON.stringify({
+						error:
+							'Reverse proxy address header is missing or has fewer hops than configured XFF_DEPTH'
+					}),
+					{ status: 400, headers: { 'Content-Type': 'application/json' } }
+				)
+			};
+		}
+		const retryAfter = limit.retryAfterSeconds ?? 60;
+		return {
+			ok: false,
+			response: new Response(
+				JSON.stringify({
+					error: `Too many ${kind} attempts. Retry in ${retryAfter}s.`
+				}),
+				{
+					status: 429,
+					headers: {
+						'Content-Type': 'application/json',
+						'Retry-After': String(retryAfter)
+					}
+				}
+			)
+		};
+	}
+
+	let body: { email?: string; password?: string };
+	try {
+		body = (await event.request.json()) as { email?: string; password?: string };
+	} catch {
+		recordAuthFailure(ip);
+		await recordAuthAuditEvent({
+			event: kind === 'login' ? 'login_failed' : 'setup_failed',
+			ip,
+			reason: 'invalid_json'
+		});
+		return {
+			ok: false,
+			response: new Response(JSON.stringify({ error: 'Invalid JSON body' }), {
+				status: 400,
+				headers: { 'Content-Type': 'application/json' }
+			})
+		};
+	}
+
+	return {
+		ok: true,
+		ip,
+		email: typeof body.email === 'string' ? body.email : '',
+		password: typeof body.password === 'string' ? body.password : ''
+	};
+}

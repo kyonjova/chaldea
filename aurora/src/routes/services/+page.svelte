@@ -1,5 +1,5 @@
 <script lang="ts">
-	import { onMount } from 'svelte';
+	import { onDestroy, onMount } from 'svelte';
 	import {
 		Boxes,
 		ExternalLink,
@@ -20,8 +20,10 @@
 	import type { CreateServiceRequest, ServiceStatus } from '$lib/types';
 
 	let services = $state<ServiceStatus[]>([]);
+	let loaded = $state(false);
 	let loading = $state(true);
 	let refreshing = $state(false);
+	let refreshTimer: ReturnType<typeof setTimeout> | null = null;
 	let actionId = $state<string | null>(null);
 	let nodeFilter = $state<string>('all');
 	let fullGroup = $state<string>('');
@@ -42,9 +44,7 @@
 	let formWarnOverlap = $state(true);
 
 	let nodeNames = $derived(cluster.sortedNodes.map(([n]) => n));
-	let liveServices = $derived(
-		services.length > 0 ? services : (cluster.sample?.services ?? [])
-	);
+	let liveServices = $derived(loaded ? services : (cluster.sample?.services ?? []));
 	let comfyState = $derived(cluster.sample?.comfy ?? null);
 	let opRunning = $derived(cluster.operation?.state === 'running');
 
@@ -57,11 +57,12 @@
 		}
 	});
 
-	// Keep list synced with 1 Hz SSE service updates when available
+	// Keep list synced with 1 Hz SSE service updates (including empty lists after deleting last service).
 	$effect(() => {
 		const fromSample = cluster.sample?.services;
-		if (fromSample && fromSample.length > 0 && !refreshing) {
+		if (fromSample !== undefined && !refreshing) {
 			services = fromSample;
+			loaded = true;
 			loading = false;
 		}
 	});
@@ -85,13 +86,23 @@
 		void fetchServices(false);
 	});
 
+	onDestroy(() => {
+		if (refreshTimer) {
+			clearTimeout(refreshTimer);
+			refreshTimer = null;
+		}
+	});
+
 	async function fetchServices(forceRefresh: boolean) {
 		refreshing = true;
 		try {
 			const data = await fetchJsonOrNull<{ services?: ServiceStatus[] }>(
 				`/api/services${forceRefresh ? '?refresh=1' : ''}`
 			);
-			if (data) services = data.services ?? [];
+			if (data) {
+				services = data.services ?? [];
+				loaded = true;
+			}
 		} finally {
 			loading = false;
 			refreshing = false;
@@ -109,7 +120,11 @@
 				return;
 			}
 			cluster.pushToast('ok', `${action === 'start' ? 'Starting' : 'Stopping'} ${svc.name}…`);
-			setTimeout(() => void fetchServices(true), 1200);
+			if (refreshTimer) clearTimeout(refreshTimer);
+			refreshTimer = setTimeout(() => {
+				refreshTimer = null;
+				void fetchServices(true);
+			}, 1200);
 		} finally {
 			actionId = null;
 		}

@@ -88,6 +88,7 @@ class ClusterStore {
 	private opStream: SseHandle | null = null;
 	private logStream: SseHandle | null = null;
 	private sessionCheckPromise: Promise<boolean> | null = null;
+	private hiddenAt: number | null = null;
 	private toastSeq = 1;
 	private visibilityHandler: (() => void) | null = null;
 
@@ -189,8 +190,18 @@ class ClusterStore {
 		this.connectOperationStream();
 
 		this.visibilityHandler = () => {
+			if (document.visibilityState === 'hidden') {
+				this.hiddenAt = Date.now();
+				return;
+			}
 			if (document.visibilityState === 'visible') {
-				void this.refreshGroups();
+				const awayMs = this.hiddenAt !== null ? Date.now() - this.hiddenAt : 0;
+				this.hiddenAt = null;
+				if (awayMs > 15_000 || !this.connected) {
+					void this.refreshAll();
+				} else {
+					void this.refreshGroups();
+				}
 				if (!this.connected) {
 					this.connectMetricsStream();
 					this.connectOperationStream();
@@ -401,10 +412,13 @@ class ClusterStore {
 		if (this.sessionExpired) return;
 		this.metricsStream?.close();
 		this.metricsStream = createManagedEventSource('/api/metrics/stream', {
-			onOpen: () => {
+			onOpen: (isReconnect) => {
 				this.connected = true;
 				this.reconnecting = false;
 				this.lastError = null;
+				if (isReconnect) {
+					void this.refreshAll();
+				}
 			},
 			onError: () => {
 				this.connected = false;

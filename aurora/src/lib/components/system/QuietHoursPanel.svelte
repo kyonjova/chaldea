@@ -58,8 +58,19 @@
 	let qhConfirmRunNow = $state(false);
 	let qhPollTimer: ReturnType<typeof setInterval> | null = null;
 
+	function stableConfigJson(cfg: QuietHoursConfig): string {
+		return JSON.stringify(cfg, Object.keys(cfg).sort());
+	}
+
+	function clearPollTimer() {
+		if (qhPollTimer) {
+			clearInterval(qhPollTimer);
+			qhPollTimer = null;
+		}
+	}
+
 	let qhDirty = $derived(
-		qhStatus !== null && JSON.stringify(qhDraft) !== JSON.stringify(qhStatus.config)
+		qhStatus !== null && stableConfigJson(qhDraft) !== stableConfigJson(qhStatus.config)
 	);
 
 	let qhIsOvernight = $derived(qhDraft.start_time > qhDraft.end_time);
@@ -192,16 +203,13 @@
 			}
 			cluster.pushToast('ok', 'Quiet Hours unload started (runtime stop only)');
 			await loadQuietHours(false);
-			if (qhPollTimer) clearInterval(qhPollTimer);
+			clearPollTimer();
 			let ticks = 0;
 			qhPollTimer = setInterval(async () => {
 				ticks += 1;
 				await loadQuietHours(false);
 				if ((!qhStatus?.running && ticks >= 2) || ticks >= 20) {
-					if (qhPollTimer) {
-						clearInterval(qhPollTimer);
-						qhPollTimer = null;
-					}
+					clearPollTimer();
 				}
 			}, 1500);
 		} finally {
@@ -210,19 +218,17 @@
 	}
 
 	$effect(() => {
-		if (!active) return;
+		if (!active) {
+			untrack(() => clearPollTimer());
+			return;
+		}
 		untrack(() => {
 			if (qhStatus && !qhSeeded) syncQhDraft(qhStatus);
 			void loadQuietHours(true);
 		});
 	});
 
-	onDestroy(() => {
-		if (qhPollTimer) {
-			clearInterval(qhPollTimer);
-			qhPollTimer = null;
-		}
-	});
+	onDestroy(clearPollTimer);
 </script>
 
 		<!-- TAB 2: Scheduled Quiet Hours (Off-Hours Unload & Optional Auto-Resume) -->
