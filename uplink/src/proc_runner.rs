@@ -104,16 +104,72 @@ async fn pump_lines<R: AsyncRead + Unpin>(reader: R, on_line: Arc<dyn Fn(String)
     .await;
 }
 
+#[cfg(unix)]
+struct ProcessGroupGuard(Option<i32>);
+
+#[cfg(unix)]
+impl ProcessGroupGuard {
+    fn new(pgid: Option<i32>) -> Self {
+        Self(pgid)
+    }
+
+    fn disarm(&mut self) {
+        self.0 = None;
+    }
+
+    fn kill_now(&mut self) {
+        if let Some(pgid) = self.0.take() {
+            // SAFETY: signals the isolated process group created via `setpgid(0, 0)`.
+            unsafe {
+                let _ = libc::kill(-pgid, libc::SIGKILL);
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+impl Drop for ProcessGroupGuard {
+    fn drop(&mut self) {
+        self.kill_now();
+    }
+}
+
 /// Spawn `command` with piped stdout/stderr, forward each output line to `on_line`, and wait for
 /// completion subject to `timeout` and optional `cancel` watch channel (`Some(actor)` cancels).
 pub(crate) async fn run_streaming<F>(
-    mut command: Command,
+    command: Command,
     timeout: Duration,
     cancel: Option<&mut watch::Receiver<Option<String>>>,
     on_line: F,
 ) -> Result<RunOutcome, String>
 where
     F: Fn(String) + Send + Sync + 'static,
+{
+    let sink = Arc::new(on_line);
+    let err_sink = sink.clone();
+    run_streaming_split(
+        command,
+        timeout,
+        cancel,
+        move |line| sink(line),
+        move |line| err_sink(line),
+    )
+    .await
+}
+
+/// Spawn `command` with piped stdout/stderr, forwarding stdout and stderr lines to separate
+/// callbacks, with isolated process-group cleanup (`ProcessGroupGuard`) on timeout, cancellation,
+/// error, or task drop/abort.
+pub(crate) async fn run_streaming_split<FO, FE>(
+    mut command: Command,
+    timeout: Duration,
+    cancel: Option<&mut watch::Receiver<Option<String>>>,
+    on_stdout: FO,
+    on_stderr: FE,
+) -> Result<RunOutcome, String>
+where
+    FO: Fn(String) + Send + Sync + 'static,
+    FE: Fn(String) + Send + Sync + 'static,
 {
     if let Some(rx) = cancel.as_deref()
         && let Some(by) = rx.borrow().clone()
@@ -142,13 +198,19 @@ where
         .spawn()
         .map_err(|e| format!("cannot start command: {e}"))?;
     let child_pgid = child.id().and_then(|pid| i32::try_from(pid).ok());
+    #[cfg(unix)]
+    let mut pgid_guard = ProcessGroupGuard::new(child_pgid);
 
-    let sink: Arc<dyn Fn(String) + Send + Sync> = Arc::new(on_line);
+    let out_sink: Arc<dyn Fn(String) + Send + Sync> = Arc::new(on_stdout);
+    let err_sink: Arc<dyn Fn(String) + Send + Sync> = Arc::new(on_stderr);
     let mut out_task = tokio::spawn(pump_lines(
         child.stdout.take().expect("piped stdout"),
-        sink.clone(),
+        out_sink,
     ));
-    let mut err_task = tokio::spawn(pump_lines(child.stderr.take().expect("piped stderr"), sink));
+    let mut err_task = tokio::spawn(pump_lines(
+        child.stderr.take().expect("piped stderr"),
+        err_sink,
+    ));
 
     let sleep = tokio::time::sleep(timeout);
     tokio::pin!(sleep);
@@ -173,6 +235,9 @@ where
 
     match &outcome {
         Ok(RunOutcome::Exited(_)) => {
+            // Preserve detached launchers (e.g. `flare orbit run --detach`) once the parent exits.
+            #[cfg(unix)]
+            pgid_guard.disarm();
             if tokio::time::timeout(READER_DRAIN_GRACE, &mut out_task)
                 .await
                 .is_err()
@@ -188,12 +253,7 @@ where
         }
         Ok(RunOutcome::TimedOut | RunOutcome::Cancelled(_)) | Err(_) => {
             #[cfg(unix)]
-            if let Some(pgid) = child_pgid {
-                // SAFETY: signals the isolated process group created via `setpgid(0, 0)`.
-                unsafe {
-                    let _ = libc::kill(-pgid, libc::SIGKILL);
-                }
-            }
+            pgid_guard.kill_now();
             let _ = child.start_kill();
             // Bound wait after kill so an unkillable setuid child (e.g. `sudo` returning EPERM)
             // cannot wedge the caller or `FleetLease` indefinitely.

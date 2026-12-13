@@ -14,7 +14,7 @@ pub(super) struct Inner {
     pub(super) next_id: u64,
     pub(super) job: Option<FlareUpdateJob>,
     pub(super) last_parity: Option<ParityReport>,
-    pub(super) cancel_tx: Option<watch::Sender<bool>>,
+    pub(super) cancel_tx: Option<watch::Sender<Option<String>>>,
     pub(super) lease: Option<crate::api::FleetLeaseGuard>,
 }
 
@@ -272,7 +272,7 @@ impl FlareUpdateManager {
             (job.clone(), guard.cancel_tx.clone())
         };
         if let Some(tx) = cancel_tx {
-            let _ = tx.send(true);
+            let _ = tx.send(Some(requested_by.to_owned()));
         }
         self.emit_state(&snap);
         Ok(snap)

@@ -1,11 +1,11 @@
 use super::*;
 
-fn spawn_helper_command(
+fn build_helper_command(
     app: &App,
     role: MaintRole,
     ssh_target: Option<&str>,
     phase_args: &[String],
-) -> Result<tokio::process::Child, String> {
+) -> Result<Command, String> {
     let helper_cmd = &app.flare_update.helper_cmd;
     if role == MaintRole::Controller {
         let (prog, mut args) = if helper_cmd.is_empty() {
@@ -21,22 +21,8 @@ fn spawn_helper_command(
         };
         args.extend(phase_args.iter().cloned());
         let mut cmd = Command::new(&prog);
-        cmd.args(&args)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true);
-        #[cfg(unix)]
-        #[allow(unsafe_code)]
-        unsafe {
-            cmd.pre_exec(|| {
-                libc::setpgid(0, 0);
-                Ok(())
-            });
-        }
-        return cmd
-            .spawn()
-            .map_err(|e| format!("failed to spawn {prog}: {e}"));
+        cmd.args(&args);
+        return Ok(cmd);
     }
 
     let target = ssh_target.ok_or_else(|| "missing SSH target for peer node".to_owned())?;
@@ -51,40 +37,12 @@ fn spawn_helper_command(
         shell_join(&full)
     };
     let remote_cmdline = format!("bash -lc {}", crate::util::shell_quote(&remote_script));
-    let mut cmd = crate::ssh::build_peer_ssh_command(target, &remote_cmdline, 10, false);
-    cmd.stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true);
-    #[cfg(unix)]
-    #[allow(unsafe_code)]
-    unsafe {
-        cmd.pre_exec(|| {
-            libc::setpgid(0, 0);
-            Ok(())
-        });
-    }
-    cmd.spawn()
-        .map_err(|e| format!("failed to spawn ssh to {target}: {e}"))
-}
-
-async fn pump_lines<R: AsyncRead + Unpin>(
-    reader: R,
-    app: Arc<App>,
-    job_id: Option<u64>,
-    node: String,
-    stream: &'static str,
-    collected: Arc<Mutex<Vec<String>>>,
-) {
-    let mut lines = BufReader::new(reader).lines();
-    while let Ok(Some(line)) = lines.next_line().await {
-        if let Ok(mut buf) = collected.lock() {
-            buf.push(line.clone());
-        }
-        if let Some(id) = job_id {
-            app.flare_update.append_line(id, &node, stream, line);
-        }
-    }
+    Ok(crate::ssh::build_peer_ssh_command(
+        target,
+        &remote_cmdline,
+        10,
+        false,
+    ))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -95,7 +53,7 @@ async fn run_node_phase(
     role: MaintRole,
     phase_args: &[String],
     timeout: Duration,
-    cancel_rx: Option<watch::Receiver<bool>>,
+    cancel_rx: Option<watch::Receiver<Option<String>>>,
     orbit_addrs: &HashMap<String, String>,
 ) -> Result<Vec<String>, (Option<i32>, String)> {
     let targets: Vec<Option<String>> = if role == MaintRole::Controller {
@@ -110,7 +68,7 @@ async fn run_node_phase(
 
     let mut last_err = String::new();
     for (idx, target) in targets.iter().enumerate() {
-        if cancel_rx.as_ref().is_some_and(|rx| *rx.borrow()) {
+        if cancel_rx.as_ref().is_some_and(|rx| rx.borrow().is_some()) {
             return Err((None, "cancelled".into()));
         }
         if let (Some(id), Some(tgt)) = (job_id, target.as_deref()) {
@@ -133,96 +91,42 @@ async fn run_node_phase(
                 );
             }
         }
-        let mut child = match spawn_helper_command(&app, role, target.as_deref(), phase_args) {
+        let cmd = match build_helper_command(&app, role, target.as_deref(), phase_args) {
             Ok(c) => c,
             Err(e) => {
                 last_err = e;
                 continue;
             }
         };
-        #[cfg(unix)]
-        let child_pgid = child.id().and_then(|p| i32::try_from(p).ok());
-        let collected = Arc::new(Mutex::new(Vec::<String>::new()));
-        let out_task = child.stdout.take().map(|r| {
-            tokio::spawn(pump_lines(
-                r,
-                app.clone(),
-                job_id,
-                node.to_owned(),
-                "stdout",
-                collected.clone(),
-            ))
-        });
-        let err_task = child.stderr.take().map(|r| {
-            tokio::spawn(pump_lines(
-                r,
-                app.clone(),
-                job_id,
-                node.to_owned(),
-                "stderr",
-                collected.clone(),
-            ))
-        });
 
-        let mut cancel_clone = cancel_rx.clone();
-        let wait_res = tokio::select! {
-            status = tokio::time::timeout(timeout, child.wait()) => {
-                match status {
-                    Ok(Ok(s)) => Ok(s),
-                    Ok(Err(e)) => Err(format!("wait failed: {e}")),
-                    Err(_) => {
-                        #[cfg(unix)]
-                        if let Some(pgid) = child_pgid {
-                            #[allow(unsafe_code)]
-                            unsafe {
-                                libc::kill(-pgid, libc::SIGKILL);
-                            }
-                        }
-                        let _ = child.kill().await;
-                        Err(format!("timed out after {}s", timeout.as_secs()))
-                    }
+        let collected = Arc::new(Mutex::new(Vec::<String>::new()));
+        let make_sink = |stream: &'static str| {
+            let app_s = app.clone();
+            let node_s = node.to_owned();
+            let col = collected.clone();
+            move |line: String| {
+                if let Ok(mut buf) = col.lock() {
+                    buf.push(line.clone());
                 }
-            }
-            _ = async {
-                if let Some(ref mut rx) = cancel_clone {
-                    let _ = rx.wait_for(|&c| c).await;
-                } else {
-                    std::future::pending::<()>().await;
+                if let Some(id) = job_id {
+                    app_s.flare_update.append_line(id, &node_s, stream, line);
                 }
-            } => {
-                #[cfg(unix)]
-                if let Some(pgid) = child_pgid {
-                    #[allow(unsafe_code)]
-                    unsafe {
-                        libc::kill(-pgid, libc::SIGKILL);
-                    }
-                }
-                let _ = child.kill().await;
-                Err("cancelled".into())
             }
         };
-
-        const READER_DRAIN_GRACE: Duration = Duration::from_secs(2);
-        let drain_deadline = tokio::time::Instant::now() + READER_DRAIN_GRACE;
-        if let Some(mut t) = out_task
-            && tokio::time::timeout_at(drain_deadline, &mut t)
-                .await
-                .is_err()
-        {
-            t.abort();
-        }
-        if let Some(mut t) = err_task
-            && tokio::time::timeout_at(drain_deadline, &mut t)
-                .await
-                .is_err()
-        {
-            t.abort();
-        }
+        let mut cancel_clone = cancel_rx.clone();
+        let outcome = run_streaming_split(
+            cmd,
+            timeout,
+            cancel_clone.as_mut(),
+            make_sink("stdout"),
+            make_sink("stderr"),
+        )
+        .await;
         let lines = collected.lock().map(|g| g.clone()).unwrap_or_default();
 
-        match wait_res {
-            Ok(status) if status.success() => return Ok(lines),
-            Ok(status) => {
+        match outcome {
+            Ok(RunOutcome::Exited(status)) if status.success() => return Ok(lines),
+            Ok(RunOutcome::Exited(status)) => {
                 let code = status.code();
                 // SSH transport failure (exit 255): retry next SSH candidate if available.
                 if role == MaintRole::Peer && code == Some(255) && idx + 1 < targets.len() {
@@ -236,6 +140,14 @@ async fn run_node_phase(
                     .cloned()
                     .unwrap_or_else(|| format!("exited with status {:?}", code));
                 return Err((code, tail));
+            }
+            Ok(RunOutcome::TimedOut) => {
+                return Err((None, format!("timed out after {}s", timeout.as_secs())));
+            }
+            Ok(RunOutcome::Cancelled(_)) => return Err((None, "cancelled".into())),
+            Err(msg) if msg.starts_with("cannot start command:") && idx + 1 < targets.len() => {
+                last_err = msg;
+                continue;
             }
             Err(msg) => return Err((None, msg)),
         }
@@ -575,7 +487,7 @@ pub async fn start_update(
         clean_dirty: req.clean_dirty,
     };
 
-    let (cancel_tx, cancel_rx) = watch::channel(false);
+    let (cancel_tx, cancel_rx) = watch::channel(None);
     let job = {
         let mut guard = app
             .flare_update
@@ -638,7 +550,7 @@ async fn run_fleet_flare_update(
     peers: Vec<String>,
     controller: Option<String>,
     build_timeout: Duration,
-    cancel_rx: watch::Receiver<bool>,
+    cancel_rx: watch::Receiver<Option<String>>,
 ) {
     let orbit_addrs = load_orbit_addresses(app.config.effective_orbit_config());
     let mut target = match app.flare_update.snapshot().1 {
@@ -648,7 +560,7 @@ async fn run_fleet_flare_update(
 
     // Stage 0: Resolve exact pinned commit SHA(s) once on controller so zero drift can occur.
     if !app.flare_update.skip_ls_remote {
-        if *cancel_rx.borrow() {
+        if cancel_rx.borrow().is_some() {
             finish_cancelled(&app, job_id).await;
             return;
         }
@@ -709,7 +621,7 @@ async fn run_fleet_flare_update(
         }
     }
 
-    if *cancel_rx.borrow() {
+    if cancel_rx.borrow().is_some() {
         finish_cancelled(&app, job_id).await;
         return;
     }
@@ -779,7 +691,7 @@ async fn run_fleet_flare_update(
         }
     }
 
-    if *cancel_rx.borrow() {
+    if cancel_rx.borrow().is_some() {
         finish_cancelled(&app, job_id).await;
         return;
     }
@@ -863,7 +775,7 @@ async fn run_fleet_flare_update(
         }
     }
 
-    if *cancel_rx.borrow() {
+    if cancel_rx.borrow().is_some() {
         finish_cancelled(&app, job_id).await;
         return;
     }

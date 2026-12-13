@@ -14,11 +14,11 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use tokio::io::{AsyncBufReadExt, AsyncRead, BufReader};
 use tokio::process::Command;
 use tokio::sync::{broadcast, watch};
 
 use crate::api::App;
+use crate::proc_runner::{RunOutcome, run_streaming};
 
 const LOG_LINES: usize = 400;
 const HISTORY_LIMIT: usize = 10;
@@ -1864,13 +1864,6 @@ async fn audit_bench(app: &App, run: &BenchmarkRun, event: &str) {
     app.record_audit("benchmarks", line).await;
 }
 
-async fn forward(app: Arc<App>, id: u64, stream: impl AsyncRead + Unpin) {
-    let mut reader = BufReader::new(stream).lines();
-    while let Ok(Some(line)) = reader.next_line().await {
-        app.bench.log(id, line);
-    }
-}
-
 pub async fn start(
     app: &Arc<App>,
     req: BenchmarkRequest,
@@ -2131,88 +2124,15 @@ async fn execute(app: Arc<App>, run: BenchmarkRun, mut cancel: watch::Receiver<O
     );
 
     let mut cmd = Command::new(&app.config.astrolabe.program);
-    cmd.args(&args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true);
-    // Isolate Astrolabe in its own process group so timeout/cancel can SIGKILL descendants
-    // without leaving runaway workers or wedging the FleetLease (H-1 / L-3).
-    #[cfg(unix)]
-    #[allow(unsafe_code)]
-    unsafe {
-        cmd.pre_exec(|| {
-            libc::setpgid(0, 0);
-            Ok(())
-        });
-    }
-    let mut child = match cmd.spawn() {
-        Ok(c) => c,
-        Err(err) => {
-            if let Some(done) = app.bench.finish(
-                id,
-                BenchmarkState::Failed,
-                Some(format!("cannot run astrolabe: {err}")),
-                None,
-                None,
-                None,
-            ) {
-                audit_bench(&app, &done, "benchmark_finished").await;
-            }
-            return;
-        }
-    };
-    #[cfg(unix)]
-    let child_pgid = child.id().and_then(|p| i32::try_from(p).ok());
-
-    let readers = [
-        tokio::spawn(forward(
-            app.clone(),
-            id,
-            child.stdout.take().expect("piped"),
-        )),
-        tokio::spawn(forward(
-            app.clone(),
-            id,
-            child.stderr.take().expect("piped"),
-        )),
-    ];
-
+    cmd.args(&args);
     let timeout = Duration::from_secs(app.config.astrolabe.timeout_seconds.max(10));
-    enum Outcome {
-        Exited(std::io::Result<std::process::ExitStatus>),
-        TimedOut,
-        Cancelled(String),
-    }
-    let outcome = tokio::select! {
-        res = tokio::time::timeout(timeout, child.wait()) => match res {
-            Ok(st) => Outcome::Exited(st),
-            Err(_) => Outcome::TimedOut,
-        },
-        val = cancel.wait_for(Option::is_some) => {
-            let by = val
-                .ok()
-                .and_then(|v| v.clone())
-                .unwrap_or_else(|| "operator".to_owned());
-            Outcome::Cancelled(by)
-        }
-    };
-
-    const READER_DRAIN_GRACE: Duration = Duration::from_secs(2);
-    match outcome {
-        Outcome::Cancelled(by) => {
-            #[cfg(unix)]
-            if let Some(pgid) = child_pgid {
-                #[allow(unsafe_code)]
-                unsafe {
-                    libc::kill(-pgid, libc::SIGKILL);
-                }
-            }
-            let _ = child.start_kill();
-            let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
-            for r in &readers {
-                r.abort();
-            }
+    let app_log = app.clone();
+    match run_streaming(cmd, timeout, Some(&mut cancel), move |line| {
+        app_log.bench.log(id, line);
+    })
+    .await
+    {
+        Ok(RunOutcome::Cancelled(by)) => {
             if let Some(done) = app.bench.finish(
                 id,
                 BenchmarkState::Cancelled,
@@ -2224,19 +2144,7 @@ async fn execute(app: Arc<App>, run: BenchmarkRun, mut cancel: watch::Receiver<O
                 audit_bench(&app, &done, "benchmark_cancelled").await;
             }
         }
-        Outcome::TimedOut => {
-            #[cfg(unix)]
-            if let Some(pgid) = child_pgid {
-                #[allow(unsafe_code)]
-                unsafe {
-                    libc::kill(-pgid, libc::SIGKILL);
-                }
-            }
-            let _ = child.start_kill();
-            let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
-            for r in &readers {
-                r.abort();
-            }
+        Ok(RunOutcome::TimedOut) => {
             if let Some(done) = app.bench.finish(
                 id,
                 BenchmarkState::Failed,
@@ -2251,66 +2159,54 @@ async fn execute(app: Arc<App>, run: BenchmarkRun, mut cancel: watch::Receiver<O
                 audit_bench(&app, &done, "benchmark_finished").await;
             }
         }
-        Outcome::Exited(res) => {
-            // Bound post-exit pipe drain so a detached descendant inheriting stdout/stderr
-            // cannot wedge bench::finish or hold FleetLease indefinitely (H-1 / L-3).
-            let deadline = tokio::time::Instant::now() + READER_DRAIN_GRACE;
-            for mut r in readers {
-                if tokio::time::timeout_at(deadline, &mut r).await.is_err() {
-                    r.abort();
-                }
+        Ok(RunOutcome::Exited(status)) if status.success() => {
+            let report = tokio::fs::read_to_string(&report_path)
+                .await
+                .ok()
+                .and_then(|s| serde_json::from_str::<Value>(&s).ok());
+            let parsed = report.as_ref().map(parse_astrolabe_report);
+            let discord_card =
+                render_discord_card(&app.config.astrolabe.program, &report_path).await;
+            if let Some(done) = app.bench.finish(
+                id,
+                BenchmarkState::Succeeded,
+                None,
+                report,
+                parsed,
+                discord_card,
+            ) {
+                audit_bench(&app, &done, "benchmark_finished").await;
             }
-            match res {
-                Ok(status) if status.success() => {
-                    let report = tokio::fs::read_to_string(&report_path)
-                        .await
-                        .ok()
-                        .and_then(|s| serde_json::from_str::<Value>(&s).ok());
-                    let parsed = report.as_ref().map(parse_astrolabe_report);
-                    let discord_card =
-                        render_discord_card(&app.config.astrolabe.program, &report_path).await;
-                    if let Some(done) = app.bench.finish(
-                        id,
-                        BenchmarkState::Succeeded,
-                        None,
-                        report,
-                        parsed,
-                        discord_card,
-                    ) {
-                        audit_bench(&app, &done, "benchmark_finished").await;
-                    }
-                }
-                Ok(status) => {
-                    // Even on non-zero exit (e.g. a failing eval or smoke check), capture any JSON
-                    // report Astrolabe wrote so the operator can inspect failure details.
-                    let report = tokio::fs::read_to_string(&report_path)
-                        .await
-                        .ok()
-                        .and_then(|s| serde_json::from_str::<Value>(&s).ok());
-                    let parsed = report.as_ref().map(parse_astrolabe_report);
-                    if let Some(done) = app.bench.finish(
-                        id,
-                        BenchmarkState::Failed,
-                        Some(format!("astrolabe failed ({status})")),
-                        report,
-                        parsed,
-                        None,
-                    ) {
-                        audit_bench(&app, &done, "benchmark_finished").await;
-                    }
-                }
-                Err(err) => {
-                    if let Some(done) = app.bench.finish(
-                        id,
-                        BenchmarkState::Failed,
-                        Some(format!("astrolabe error: {err}")),
-                        None,
-                        None,
-                        None,
-                    ) {
-                        audit_bench(&app, &done, "benchmark_finished").await;
-                    }
-                }
+        }
+        Ok(RunOutcome::Exited(status)) => {
+            // Even on non-zero exit (e.g. a failing eval or smoke check), capture any JSON
+            // report Astrolabe wrote so the operator can inspect failure details.
+            let report = tokio::fs::read_to_string(&report_path)
+                .await
+                .ok()
+                .and_then(|s| serde_json::from_str::<Value>(&s).ok());
+            let parsed = report.as_ref().map(parse_astrolabe_report);
+            if let Some(done) = app.bench.finish(
+                id,
+                BenchmarkState::Failed,
+                Some(format!("astrolabe failed ({status})")),
+                report,
+                parsed,
+                None,
+            ) {
+                audit_bench(&app, &done, "benchmark_finished").await;
+            }
+        }
+        Err(err) => {
+            if let Some(done) = app.bench.finish(
+                id,
+                BenchmarkState::Failed,
+                Some(format!("astrolabe error: {err}")),
+                None,
+                None,
+                None,
+            ) {
+                audit_bench(&app, &done, "benchmark_finished").await;
             }
         }
     }
