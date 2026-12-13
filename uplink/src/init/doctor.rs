@@ -1,4 +1,4 @@
-use super::discover::{discover_environment, probe_version};
+use super::discover::{EnvironmentDiscovery, discover_environment, probe_version};
 use super::helpers::{
     encode_base64, install_root_helpers_batch, peer_ssh_candidates, prompt_yes_no, write_executable,
 };
@@ -52,14 +52,12 @@ pub(super) fn test_ssh_target(target: &str) -> bool {
         .is_ok_and(|s| s.success())
 }
 
-/// Evaluate all Chaldea Uplink & cluster preflight checks.
-pub fn collect_doctor_report(config_dir: &Path, state_dir: &Path, check_ssh: bool) -> DoctorReport {
-    let mut checks = Vec::new();
-    let host = sys::hostname_short();
-
-    // 1. uplink.toml
+pub(super) fn check_config_and_features(
+    config_dir: &Path,
+    checks: &mut Vec<DoctorCheck>,
+) -> Config {
     let config_path = config_dir.join("uplink.toml");
-    let config = match Config::load_with_report(config_dir) {
+    match Config::load_with_report(config_dir) {
         Ok(report) => {
             let cfg = report.config;
             if config_path.exists() {
@@ -166,9 +164,10 @@ pub fn collect_doctor_report(config_dir: &Path, state_dir: &Path, check_ssh: boo
             });
             Config::default()
         }
-    };
+    }
+}
 
-    // 2. API keys
+pub(super) fn check_api_keys(config_dir: &Path, checks: &mut Vec<DoctorCheck>) {
     match Keys::open(config_dir) {
         Ok(keys) => {
             let count = keys.entries().len();
@@ -214,8 +213,9 @@ pub fn collect_doctor_report(config_dir: &Path, state_dir: &Path, check_ssh: boo
             hint: None,
         }),
     }
+}
 
-    // 3. TLS cert & key permissions
+pub(super) fn check_tls(config: &Config, checks: &mut Vec<DoctorCheck>) {
     if let Some(tls_cfg) = &config.tls {
         let cert_ok = tls_cfg.cert.is_file();
         let key_ok = tls_cfg.key.is_file();
@@ -276,9 +276,13 @@ pub fn collect_doctor_report(config_dir: &Path, state_dir: &Path, check_ssh: boo
             hint: None,
         });
     }
+}
 
-    let disc = discover_environment(config.effective_orbit_config(), config.orbit_key.as_deref());
-
+fn check_flare_and_orbit(
+    config: &Config,
+    disc: &EnvironmentDiscovery,
+    checks: &mut Vec<DoctorCheck>,
+) {
     // 4. Flare binary
     let flare_ver =
         probe_version(&config.flare, "--version").or_else(|| disc.flare_version.clone());
@@ -327,8 +331,9 @@ pub fn collect_doctor_report(config_dir: &Path, state_dir: &Path, check_ssh: boo
             hint: Some("Pair Spark nodes with `flare orbit pair <HOST>...`.".into()),
         });
     }
+}
 
-    // 6. ConnectX-7 RDMA links
+fn check_rdma_links(disc: &EnvironmentDiscovery, checks: &mut Vec<DoctorCheck>) {
     if disc.rdma_links.is_empty() {
         checks.push(DoctorCheck {
             name: "rdma".into(),
@@ -372,8 +377,14 @@ pub fn collect_doctor_report(config_dir: &Path, state_dir: &Path, check_ssh: boo
             });
         }
     }
+}
 
-    // 7. Peer SSH reachability
+fn check_ssh_peers(
+    config: &Config,
+    disc: &EnvironmentDiscovery,
+    check_ssh: bool,
+    checks: &mut Vec<DoctorCheck>,
+) {
     let orbit_addrs = crate::ssh::load_orbit_addresses(config.effective_orbit_config());
     let peer_nodes: Vec<String> = disc
         .nodes
@@ -413,8 +424,9 @@ pub fn collect_doctor_report(config_dir: &Path, state_dir: &Path, check_ssh: boo
             });
         }
     }
+}
 
-    // 8. Storage directories (Ignition source models_dir + local NVMe cores_dir)
+pub(super) fn check_storage_dirs(config: &Config, checks: &mut Vec<DoctorCheck>) {
     let fmt_gib = |bytes: u64| format!("{:.1} GiB", bytes as f64 / (1024.0 * 1024.0 * 1024.0));
     let models_net = crate::catalog::is_network_fs(&config.catalog.models_dir);
     let (_, models_free) = crate::catalog::statvfs_bytes(&config.catalog.models_dir);
@@ -441,7 +453,10 @@ pub fn collect_doctor_report(config_dir: &Path, state_dir: &Path, check_ssh: boo
             name: "models_dir".into(),
             status: "warn",
             detail: format!("{} does not exist", config.catalog.models_dir.display()),
-            hint: Some("Mount your Ignition models directory or set `[catalog].models_dir` in uplink.toml.".into()),
+            hint: Some(
+                "Mount your Ignition models directory or set `[catalog].models_dir` in uplink.toml."
+                    .into(),
+            ),
         });
     }
 
@@ -456,15 +471,24 @@ pub fn collect_doctor_report(config_dir: &Path, state_dir: &Path, check_ssh: boo
         checks.push(DoctorCheck {
             name: "cores_dir".into(),
             status: "warn",
-            detail: format!("{} is on a network filesystem (NFS/SMB{free_str})", cores_dir.display()),
-            hint: Some("Set `[catalog].cores_dir` to fast local NVMe so Flare does not stream prepared cores over NFS.".into()),
+            detail: format!(
+                "{} is on a network filesystem (NFS/SMB{free_str})",
+                cores_dir.display()
+            ),
+            hint: Some(
+                "Set `[catalog].cores_dir` to fast local NVMe so Flare does not stream prepared cores over NFS."
+                    .into(),
+            ),
         });
     } else if same_as_models {
         checks.push(DoctorCheck {
             name: "cores_dir".into(),
             status: "warn",
             detail: format!("{} is the same path as models_dir", cores_dir.display()),
-            hint: Some("Point `[catalog].cores_dir` at a dedicated local folder to separate FLARE cores from Ignition checkpoints.".into()),
+            hint: Some(
+                "Point `[catalog].cores_dir` at a dedicated local folder to separate FLARE cores from Ignition checkpoints."
+                    .into(),
+            ),
         });
     } else if cores_dir.is_dir() {
         let free_str = cores_free
@@ -490,7 +514,14 @@ pub fn collect_doctor_report(config_dir: &Path, state_dir: &Path, check_ssh: boo
             hint: None,
         });
     }
+}
 
+fn check_tools_services_and_helpers(
+    config: &Config,
+    disc: &EnvironmentDiscovery,
+    state_dir: &Path,
+    checks: &mut Vec<DoctorCheck>,
+) {
     // 9. Companion tools & maintenance helpers
     let present: Vec<&str> = [
         disc.astrolabe_path.as_ref().map(|_| "astrolabe"),
@@ -570,6 +601,32 @@ pub fn collect_doctor_report(config_dir: &Path, state_dir: &Path, check_ssh: boo
             });
         }
     }
+}
+
+/// Evaluate all Chaldea Uplink & cluster preflight checks.
+pub fn collect_doctor_report(config_dir: &Path, state_dir: &Path, check_ssh: bool) -> DoctorReport {
+    let mut checks = Vec::new();
+    let host = sys::hostname_short();
+
+    // 1. uplink.toml & feature coverage
+    let config = check_config_and_features(config_dir, &mut checks);
+    // 2. API keys
+    check_api_keys(config_dir, &mut checks);
+    // 3. TLS cert & key permissions
+    check_tls(&config, &mut checks);
+
+    let disc = discover_environment(config.effective_orbit_config(), config.orbit_key.as_deref());
+
+    // 4-5. Flare binary & Orbit config
+    check_flare_and_orbit(&config, &disc, &mut checks);
+    // 6. ConnectX-7 RDMA links
+    check_rdma_links(&disc, &mut checks);
+    // 7. Peer SSH reachability
+    check_ssh_peers(&config, &disc, check_ssh, &mut checks);
+    // 8. Storage directories
+    check_storage_dirs(&config, &mut checks);
+    // 9-11. Companion tools, services & helper drift
+    check_tools_services_and_helpers(&config, &disc, state_dir, &mut checks);
 
     let ok = !checks.iter().any(|c| c.status == "fail");
     DoctorReport {

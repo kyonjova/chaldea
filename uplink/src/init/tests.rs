@@ -1,12 +1,14 @@
 use super::discover::{
     RenderedComfyParams, RenderedConfigParams, RenderedServiceParams, render_uplink_toml,
 };
-use super::doctor::check_mode_0600;
+use super::doctor::{
+    check_api_keys, check_config_and_features, check_mode_0600, check_storage_dirs, check_tls,
+};
 use super::helpers::{
     encode_base64, orbit_host_for_node, parse_node_selection, render_drop_caches_sudoers,
     render_spark_update_sudoers,
 };
-use super::wizard::inspect_config_upgrade;
+use super::wizard::{UnsetFeature, inspect_config_upgrade, validate_upgrade_flags};
 use super::*;
 
 #[test]
@@ -484,6 +486,163 @@ audit_keep_files = 3
         .find(|c| c.name == "config_features")
         .unwrap();
     assert_eq!(full_chk.status, "pass");
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn validate_upgrade_flags_rejects_fresh_setup_flags_and_invalid_topology() {
+    assert!(validate_upgrade_flags(&InitOptions::default()).is_ok());
+    assert!(
+        validate_upgrade_flags(&InitOptions {
+            topology: Some("ring".into()),
+            notify_url: Some("https://ntfy.sh/test".into()),
+            tls: true,
+            ..InitOptions::default()
+        })
+        .is_ok()
+    );
+
+    let err = validate_upgrade_flags(&InitOptions {
+        listen: Some("0.0.0.0:7575".into()),
+        models_dir: Some(PathBuf::from("/mnt/models")),
+        cores_dir: Some(PathBuf::from("/tmp/cores")),
+        install_purge: true,
+        install_spark_update: true,
+        install_comfy: true,
+        comfy_nodes: Some("all".into()),
+        ..InitOptions::default()
+    })
+    .unwrap_err()
+    .to_string();
+    for flag in [
+        "--listen",
+        "--models-dir",
+        "--cores-dir",
+        "--install-purge",
+        "--install-spark-update",
+        "--install-comfy",
+        "--comfy-nodes",
+    ] {
+        assert!(err.contains(flag), "missing {flag} in error: {err}");
+    }
+
+    let topo_err = validate_upgrade_flags(&InitOptions {
+        topology: Some("mesh".into()),
+        ..InitOptions::default()
+    })
+    .unwrap_err()
+    .to_string();
+    assert!(topo_err.contains("invalid topology"), "{topo_err}");
+}
+
+#[test]
+fn inspect_config_upgrade_reports_partial_sections_and_schema_versions() {
+    let empty: toml::Table = toml::from_str("").unwrap();
+    let rep = inspect_config_upgrade(&empty);
+    assert_eq!(rep.existing_schema_version, None);
+    assert!(rep.needs_schema_bump);
+    assert!(rep.needs_upgrade());
+    assert_eq!(rep.unset_features.len(), 8);
+
+    let partial: toml::Table = toml::from_str(
+        r#"
+schema_version = 1
+[topology]
+kind = "ring"
+[ups]
+enabled = true
+[flare_update]
+enabled = false
+"#,
+    )
+    .unwrap();
+    let rep2 = inspect_config_upgrade(&partial);
+    assert_eq!(rep2.existing_schema_version, Some(1));
+    assert!(!rep2.needs_schema_bump);
+    assert!(rep2.needs_upgrade());
+    assert!(!rep2.unset_features.contains(&UnsetFeature::Topology));
+    assert!(!rep2.unset_features.contains(&UnsetFeature::Ups));
+    assert!(!rep2.unset_features.contains(&UnsetFeature::FlareUpdate));
+    assert!(rep2.unset_features.contains(&UnsetFeature::Tls));
+    assert!(rep2.unset_features.contains(&UnsetFeature::QuietHours));
+}
+
+#[test]
+fn doctor_check_builders_cover_missing_config_tls_modes_and_storage_warnings() {
+    let dir = std::env::temp_dir().join(format!("chaldea-doctor-unit-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    let cfg_dir = dir.join("config");
+    fs::create_dir_all(&cfg_dir).unwrap();
+
+    // Missing uplink.toml -> warn (using built-in defaults)
+    let mut checks = Vec::new();
+    let cfg = check_config_and_features(&cfg_dir, &mut checks);
+    assert_eq!(checks.len(), 1);
+    assert_eq!(checks[0].name, "config");
+    assert_eq!(checks[0].status, "warn");
+
+    // Empty keys.toml -> warn; permissive 0644 keys.toml -> warn
+    let mut key_checks = Vec::new();
+    check_api_keys(&cfg_dir, &mut key_checks);
+    assert_eq!(key_checks[0].status, "warn");
+    let mut keys = Keys::open(&cfg_dir).unwrap();
+    let _ = keys.create("test").unwrap();
+    fs::set_permissions(keys.path(), fs::Permissions::from_mode(0o644)).unwrap();
+    let mut key_checks2 = Vec::new();
+    check_api_keys(&cfg_dir, &mut key_checks2);
+    assert_eq!(key_checks2[0].status, "warn");
+    assert!(key_checks2[0].detail.contains("0644"));
+
+    // Broken uplink.toml -> fail
+    fs::write(cfg_dir.join("uplink.toml"), "listen = [broken").unwrap();
+    let mut bad_checks = Vec::new();
+    let _ = check_config_and_features(&cfg_dir, &mut bad_checks);
+    assert_eq!(bad_checks[0].status, "fail");
+
+    // TLS checks: loopback info, non-loopback warn, missing cert/key fail, permissive key warn
+    let mut tls_checks = Vec::new();
+    let mut tls_cfg = cfg.clone();
+    tls_cfg.listen = "127.0.0.1:7575".into();
+    check_tls(&tls_cfg, &mut tls_checks);
+    assert_eq!(tls_checks.last().unwrap().status, "info");
+
+    tls_cfg.listen = "0.0.0.0:7575".into();
+    check_tls(&tls_cfg, &mut tls_checks);
+    assert_eq!(tls_checks.last().unwrap().status, "warn");
+
+    let cert_p = dir.join("cert.pem");
+    let key_p = dir.join("key.pem");
+    tls_cfg.tls = Some(crate::config::TlsConfig {
+        cert: cert_p.clone(),
+        key: key_p.clone(),
+    });
+    check_tls(&tls_cfg, &mut tls_checks);
+    assert_eq!(tls_checks.last().unwrap().status, "fail");
+
+    fs::write(&cert_p, "cert").unwrap();
+    fs::write(&key_p, "key").unwrap();
+    fs::set_permissions(&key_p, fs::Permissions::from_mode(0o644)).unwrap();
+    check_tls(&tls_cfg, &mut tls_checks);
+    assert_eq!(tls_checks.last().unwrap().status, "warn");
+    assert!(tls_checks.last().unwrap().detail.contains("0644"));
+
+    // Storage checks: missing models_dir -> warn, cores_dir == models_dir -> warn, missing cores_dir -> info
+    let mut st_cfg = cfg;
+    st_cfg.catalog.models_dir = dir.join("missing-models");
+    st_cfg.catalog.cores_dir = Some(dir.join("missing-models"));
+    let mut st_checks = Vec::new();
+    check_storage_dirs(&st_cfg, &mut st_checks);
+    assert_eq!(st_checks[0].name, "models_dir");
+    assert_eq!(st_checks[0].status, "warn");
+    assert_eq!(st_checks[1].name, "cores_dir");
+    assert_eq!(st_checks[1].status, "warn");
+    assert!(st_checks[1].detail.contains("same path as models_dir"));
+
+    st_cfg.catalog.cores_dir = Some(dir.join("future-cores"));
+    let mut st_checks2 = Vec::new();
+    check_storage_dirs(&st_cfg, &mut st_checks2);
+    assert_eq!(st_checks2[1].status, "info");
 
     let _ = fs::remove_dir_all(&dir);
 }
