@@ -1,6 +1,7 @@
 <script lang="ts">
 	import { onMount, untrack } from 'svelte';
 	import { apiPost, fetchJsonOrNull } from '$lib/api';
+	import StatusBadge from '$lib/components/StatusBadge.svelte';
 	import { subscribeNodeLogs, type SseHandle } from '$lib/sse';
 	import {
 		AlertTriangle,
@@ -470,12 +471,17 @@
 							✦ Spark Fleet OS &amp; Firmware Updater
 						</span>
 						{#if maintJob}
-							<span
-								class="rounded-full px-2.5 py-0.5 font-mono text-[11px] font-semibold uppercase"
-								style="background: var(--c-surface-alt); color: {maintJob.state === 'awaiting_reboot' ? 'var(--c-amber)' : maintJob.state === 'succeeded' || maintJob.state === 'completed_no_reboot' ? 'var(--c-ok)' : 'var(--c-cyan)'}"
+							<StatusBadge
+								tone={maintJob.state === 'awaiting_reboot'
+									? 'amber'
+									: maintJob.state === 'succeeded' || maintJob.state === 'completed_no_reboot'
+										? 'ok'
+										: 'cyan'}
+								size="md"
+								mono
 							>
 								{maintJob.state.replaceAll('_', ' ')}
-							</span>
+							</StatusBadge>
 						{/if}
 					</div>
 					<p class="text-xs" style="color: var(--c-muted)">

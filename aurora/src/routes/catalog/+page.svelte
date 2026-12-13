@@ -1230,7 +1230,13 @@
 
 <!-- Confirm Delete Modal (with dry-run preview) -->
 {#if deleteTarget}
-	<ModalShell open={true} onclose={closeDeleteModal} panelClass="p-5 sm:max-w-lg">
+	<ModalShell
+		open={true}
+		busy={deleting}
+		onclose={closeDeleteModal}
+		ariaLabel={`Delete ${deleteTarget.label}`}
+		panelClass="p-5 sm:max-w-lg"
+	>
 			<h2 class="text-base font-bold" style="color: var(--c-text)">Delete {deleteTarget.label}?</h2>
 			<p class="mt-2 text-xs leading-relaxed" style="color: var(--c-subtext)">
 				This permanently removes <code class="font-mono">{deleteTarget.dir_name}</code> from
@@ -1305,7 +1311,13 @@
 
 <!-- Confirm Relocate Modal (with dry-run preview) -->
 {#if relocateTarget}
-	<ModalShell open={true} onclose={closeRelocateModal} panelClass="p-5 sm:max-w-lg">
+	<ModalShell
+		open={true}
+		busy={relocatingDir !== null}
+		onclose={closeRelocateModal}
+		ariaLabel={`Relocate ${relocateTarget.dir_name}`}
+		panelClass="p-5 sm:max-w-lg"
+	>
 			<h2 class="text-base font-bold" style="color: var(--c-text)">
 				{relocateTarget.destination === 'cold_storage'
 					? `Archive ${relocateTarget.dir_name} to NFS?`

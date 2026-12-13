@@ -10,7 +10,13 @@
 
 {#if cluster.confirmModal}
 	{@const modal = cluster.confirmModal}
-	<ModalShell open={true} onclose={close} panelClass="p-5 sm:max-w-md">
+	<ModalShell
+		open={true}
+		busy={cluster.actionBusy}
+		onclose={close}
+		ariaLabel={modal.kind === 'switch' ? `Switch to ${modal.targetGroup}` : `Confirm stop ${modal.targetGroup}`}
+		panelClass="p-5 sm:max-w-md"
+	>
 			<div class="flex items-start justify-between gap-3">
 				<div class="flex items-center gap-2.5">
 					{#if modal.kind === 'busy-stop' || (modal.kind === 'switch' && modal.busy)}

@@ -64,7 +64,7 @@ export function createManagedEventSource(url: string, options: ManagedSseOptions
 	let active: EventSourceLike | null = null;
 	let timer: ReturnType<typeof setTimeout> | null = null;
 	let attempt = 0;
-	let connectCount = 0;
+	let hasOpened = false;
 
 	const clearTimer = () => {
 		if (timer !== null) {
@@ -85,14 +85,13 @@ export function createManagedEventSource(url: string, options: ManagedSseOptions
 		clearTimer();
 		active?.close();
 
-		const isReconnect = connectCount > 0;
-		connectCount += 1;
-
 		const src = new Ctor(url);
 		active = src;
 
 		src.addEventListener('open', () => {
 			if (closed || active !== src) return;
+			const isReconnect = hasOpened;
+			hasOpened = true;
 			attempt = 0;
 			options.onOpen?.(isReconnect);
 		});

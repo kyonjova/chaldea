@@ -10,6 +10,7 @@
 		XCircle
 	} from '@lucide/svelte';
 	import { fetchJsonOrNull } from '$lib/api';
+	import StatusBadge from '$lib/components/StatusBadge.svelte';
 	import type { DoctorReport, ToolStatus } from '$lib/types';
 
 	// Doctor & Tools state
@@ -125,19 +126,13 @@
 								<span class="font-mono text-sm font-bold" style="color: var(--c-text)">{tool.name}</span>
 								<div class="flex items-center gap-1.5">
 									{#if tool.update_available === true}
-										<span
-											class="rounded-full px-2 py-0.5 font-mono text-[10px] font-semibold"
-											style="background: color-mix(in srgb, var(--c-amber) 18%, transparent); color: var(--c-amber)"
-										>
+										<StatusBadge tone="amber" size="xs" mono uppercase={false}>
 											Update: {tool.latest}
-										</span>
+										</StatusBadge>
 									{:else if tool.update_available === false}
-										<span
-											class="rounded-full px-2 py-0.5 font-mono text-[10px] font-semibold"
-											style="background: color-mix(in srgb, var(--c-ok) 18%, transparent); color: var(--c-ok)"
-										>
+										<StatusBadge tone="ok" size="xs" mono uppercase={false}>
 											Up to date ({tool.latest})
-										</span>
+										</StatusBadge>
 									{/if}
 									<span class="cockpit-pill px-2 py-0.5 font-mono text-[11px]" style="color: var(--c-subtext)">
 										{tool.installed ? tool.version || 'installed' : 'missing'}

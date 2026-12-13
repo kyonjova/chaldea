@@ -87,6 +87,22 @@ test('createManagedEventSource reconnects with isReconnect flag, stops on endEve
 	assert.equal(FakeEventSource.instances.length, 2);
 
 	handle.close();
+
+	// If initial connect fails before ever firing `open`, the first real `open` reports isReconnect=false
+	FakeEventSource.instances = [];
+	const initialOpens: boolean[] = [];
+	const retryHandle = createManagedEventSource('/api/logs', {
+		eventSourceCtor: FakeEventSource,
+		backoffMs: () => 5,
+		onOpen: (isReconnect) => initialOpens.push(isReconnect),
+		events: {}
+	});
+	FakeEventSource.instances[0].emit('error');
+	await new Promise((r) => setTimeout(r, 25));
+	assert.equal(FakeEventSource.instances.length, 2);
+	FakeEventSource.instances[1].emit('open');
+	assert.deepEqual(initialOpens, [false]);
+	retryHandle.close();
 });
 
 test('createManagedEventSource cancels reconnect when beforeReconnect denies or close() races it', async () => {

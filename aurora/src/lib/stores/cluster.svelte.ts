@@ -87,6 +87,7 @@ class ClusterStore {
 	private metricsStream: SseHandle | null = null;
 	private opStream: SseHandle | null = null;
 	private logStream: SseHandle | null = null;
+	private sessionCheckPromise: Promise<boolean> | null = null;
 	private toastSeq = 1;
 	private visibilityHandler: (() => void) | null = null;
 
@@ -179,6 +180,8 @@ class ClusterStore {
 	start() {
 		if (!browser || this.started) return;
 		this.started = true;
+		this.sessionExpired = false;
+		this.lastError = null;
 		this.initTheme();
 
 		void this.refreshAll();
@@ -200,6 +203,7 @@ class ClusterStore {
 	stop() {
 		if (!browser) return;
 		this.started = false;
+		this.sessionCheckPromise = null;
 		this.metricsStream?.close();
 		this.metricsStream = null;
 		this.opStream?.close();
@@ -350,17 +354,23 @@ class ClusterStore {
 	}
 
 	/**
-	 * Shared SSE reconnect guard: probes `/api/auth/status` when a stream errors and stops all
-	 * background reconnect loops cleanly if the Aurora session has expired.
+	 * Shared SSE reconnect guard: coalesces concurrent `/api/auth/status` probes when multiple
+	 * streams error together and stops all background reconnect loops if the session has expired.
 	 */
 	async ensureSessionAlive(): Promise<boolean> {
-		if (this.sessionExpired) return false;
-		return !(await this.checkSessionTerminated());
+		if (!this.started || this.sessionExpired) return false;
+		if (!this.sessionCheckPromise) {
+			this.sessionCheckPromise = this.checkSessionTerminated().finally(() => {
+				this.sessionCheckPromise = null;
+			});
+		}
+		return !(await this.sessionCheckPromise);
 	}
 
 	/** Probe `/api/auth/status` when an EventSource errors to detect expired sessions. */
 	private async checkSessionTerminated(): Promise<boolean> {
 		const res = await apiGet<{ authMode?: string }>('/api/auth/status', { cache: 'no-store' });
+		if (!this.started) return true;
 		if (res.status === 401) {
 			this.handleExpiredSession('/login');
 			return true;

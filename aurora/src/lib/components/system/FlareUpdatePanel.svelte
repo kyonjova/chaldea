@@ -350,12 +350,17 @@
 							Fleet HyperFlare Update (flare · selene · recipes)
 						</span>
 						{#if flareUpdateJob}
-							<span
-								class="rounded-full px-2.5 py-0.5 font-mono text-[11px] font-semibold uppercase"
-								style="background: var(--c-surface-alt); color: {flareUpdateJob.state === 'succeeded' ? 'var(--c-ok)' : flareUpdateJob.state === 'failed' ? 'var(--c-crimson)' : 'var(--c-cyan)'}"
+							<StatusBadge
+								tone={flareUpdateJob.state === 'succeeded'
+									? 'ok'
+									: flareUpdateJob.state === 'failed'
+										? 'crimson'
+										: 'cyan'}
+								size="md"
+								mono
 							>
 								{flareUpdateJob.state.replaceAll('_', ' ')}
-							</span>
+							</StatusBadge>
 						{/if}
 						{#if flareParity}
 							<StatusBadge tone={flareParity.parity_ok ? 'ok' : 'amber'} size="xs" mono>

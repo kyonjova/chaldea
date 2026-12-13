@@ -111,10 +111,34 @@
 		es = null;
 	});
 
+	const EMPTY_CATALOG: BenchmarkResponse['catalog'] = {
+		profiles: ['quick', 'c1', 'standard', 'full'],
+		thinking_modes: ['auto64', 'uncap', 'no-think'],
+		agg_modes: ['overlap', 'sustained'],
+		suites: []
+	};
+
+	function applyCurrentRun(run: BenchmarkRun) {
+		const wasNull = benchData === null;
+		benchData = benchData
+			? { ...benchData, current: run }
+			: { available: true, catalog: EMPTY_CATALOG, current: run, history: [] };
+		if (wasNull) void fetchBenchmark();
+	}
+
 	async function fetchBenchmark() {
 		try {
 			const data = await fetchJsonOrNull<BenchmarkResponse>('/api/benchmark');
-			if (data) benchData = data;
+			if (data) {
+				const prevCur = benchData?.current;
+				const keepStreamed =
+					prevCur &&
+					data.current &&
+					prevCur.id === data.current.id &&
+					prevCur.state !== 'running' &&
+					data.current.state === 'running';
+				benchData = keepStreamed ? { ...data, current: prevCur } : data;
+			}
 		} finally {
 			loading = false;
 		}
@@ -127,12 +151,10 @@
 			maxLines: 400,
 			getJob: () => benchData?.current ?? null,
 			setJob: (run) => {
-				if (!benchData) return;
-				benchData = { ...benchData, current: run };
+				applyCurrentRun(run);
 			},
 			beforeReconnect: () => cluster.ensureSessionAlive(),
 			onState: (run, prev) => {
-				if (!benchData) return;
 				if (run.state === 'running') {
 					selectedRunId = run.id;
 				} else if (prev?.state === 'running') {
@@ -215,8 +237,8 @@
 				cluster.pushToast('err', res.error);
 				return;
 			}
-			if (res.data.benchmark && benchData) {
-				benchData = { ...benchData, current: res.data.benchmark };
+			if (res.data.benchmark) {
+				applyCurrentRun(res.data.benchmark);
 				selectedRunId = res.data.benchmark.id;
 			}
 			cluster.pushToast('ok', `Started Astrolabe (${selectedSuites.join(', ')})`);

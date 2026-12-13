@@ -354,6 +354,7 @@
 
 <ModalShell
 	{open}
+	{busy}
 	onclose={() => (open = false)}
 	ariaLabel="Orbit Command Builder"
 	panelClass="flex max-h-[92dvh] flex-col overflow-hidden sm:max-w-2xl"

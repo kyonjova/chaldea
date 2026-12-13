@@ -82,3 +82,50 @@ test('apiGet and fetchJsonOrNull handle network failures without throwing', asyn
 		}
 	);
 });
+
+test('apiRequest rejects mid-body 2xx stream aborts and non-JSON 200 payloads while allowing empty 204 POSTs', async () => {
+	// Interrupted chunked stream on 200 OK
+	await withMockFetch(
+		() =>
+			({
+				ok: true,
+				status: 200,
+				text: async () => {
+					throw new Error('stream reset');
+				}
+			}) as unknown as Response,
+		async () => {
+			const res = await apiGet('/api/metrics');
+			assert.equal(res.ok, false);
+			if (!res.ok) {
+				assert.equal(res.status, 0);
+				assert.equal(res.error, 'stream reset');
+			}
+			assert.equal(await fetchJsonOrNull('/api/metrics'), null);
+		}
+	);
+
+	// HTML proxy page with 200 OK must not masquerade as `{}`
+	await withMockFetch(
+		() => new Response('<html>bad proxy</html>', { status: 200 }),
+		async () => {
+			const res = await apiGet('/api/groups', { fallbackError: 'Load failed' });
+			assert.equal(res.ok, false);
+			if (!res.ok) {
+				assert.equal(res.status, 200);
+				assert.equal(res.error, 'Load failed (invalid JSON)');
+			}
+			assert.equal(await fetchJsonOrNull('/api/groups'), null);
+		}
+	);
+
+	// 204 No Content succeeds for action POSTs, but returns null from fetchJsonOrNull
+	await withMockFetch(
+		() => new Response(null, { status: 204 }),
+		async () => {
+			const postRes = await apiPost('/api/auth/logout');
+			assert.equal(postRes.ok, true);
+			assert.equal(await fetchJsonOrNull('/api/groups'), null);
+		}
+	);
+});

@@ -16,10 +16,10 @@
 			const res = await apiPost(
 				'/api/auth/login',
 				{ email, password },
-				{ networkError: 'Could not reach Aurora server.' }
+				{ fallbackError: 'Login failed', networkError: 'Could not reach Aurora server.' }
 			);
 			if (!res.ok) {
-				error = res.status === 0 ? res.error : (res.data.error || 'Invalid credentials');
+				error = res.error;
 				return;
 			}
 			await goto('/', { invalidateAll: true });

@@ -1,9 +1,9 @@
 /**
  * Shared client-side JSON API helpers for Aurora.
  *
- * Centralizes `Content-Type: application/json`, defensive JSON decoding, network-error handling,
- * and uniform `error` extraction while preserving HTTP status codes and structured error payloads
- * (e.g. `409 Conflict` with `holders`, `busy`, or `active_workloads`).
+ * Centralizes `Content-Type: application/json`, defensive JSON decoding, network/stream-abort
+ * handling, and uniform `error` extraction while preserving HTTP status codes and structured
+ * error payloads (e.g. `409 Conflict` with `holders`, `busy`, or `active_workloads`).
  */
 
 export type ApiResult<T = Record<string, unknown>> =
@@ -16,8 +16,10 @@ export interface ApiRequestOptions {
 	cache?: RequestCache;
 	/** Label used when the server returns a non-2xx response without an `error` field. */
 	fallbackError?: string;
-	/** Message used when `fetch()` itself rejects (offline / unreachable). */
+	/** Message used when `fetch()` or body streaming fails (offline / interrupted). */
 	networkError?: string;
+	/** When `false`, empty `2xx` / `204` responses are treated as failure (used by `fetchJsonOrNull`). */
+	allowEmptyBody?: boolean;
 }
 
 function asRecord(value: unknown): Record<string, unknown> {
@@ -47,8 +49,40 @@ export async function apiRequest<T = Record<string, unknown>>(
 		return { ok: false, status: 0, error: message, data: {} };
 	}
 
-	const raw = await res.json().catch(() => ({}));
+	let text: string;
+	try {
+		text = await res.text();
+	} catch (e) {
+		const message =
+			opts.networkError ??
+			(e instanceof Error && e.message ? e.message : 'Network response interrupted');
+		return { ok: false, status: 0, error: message, data: {} };
+	}
+
+	const trimmed = text.trim();
+	const isEmpty = res.status === 204 || trimmed.length === 0;
+	let raw: unknown = {};
+	let jsonValid = isEmpty;
+	if (!isEmpty) {
+		try {
+			raw = JSON.parse(trimmed);
+			jsonValid = true;
+		} catch {
+			raw = {};
+		}
+	}
+
 	if (res.ok) {
+		if (!jsonValid || (isEmpty && opts.allowEmptyBody === false)) {
+			return {
+				ok: false,
+				status: res.status,
+				error: opts.fallbackError
+					? `${opts.fallbackError} (invalid JSON)`
+					: `Invalid JSON response (${res.status})`,
+				data: {}
+			};
+		}
 		return { ok: true, status: res.status, data: raw as T };
 	}
 
@@ -87,11 +121,11 @@ export function apiDelete<T = Record<string, unknown>>(
 	return apiRequest<T>(url, { ...opts, method: 'DELETE' });
 }
 
-/** Silent GET helper returning parsed JSON on 2xx or `null` on HTTP/network failure. */
+/** Silent GET helper returning parsed JSON on 2xx or `null` on HTTP, stream, empty, or JSON failure. */
 export async function fetchJsonOrNull<T>(
 	url: string,
 	opts: { cache?: RequestCache } = {}
 ): Promise<T | null> {
-	const res = await apiGet<T>(url, opts);
+	const res = await apiGet<T>(url, { ...opts, allowEmptyBody: false });
 	return res.ok ? res.data : null;
 }

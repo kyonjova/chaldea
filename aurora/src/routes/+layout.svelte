@@ -69,11 +69,25 @@
 	});
 
 	async function logout() {
-		await apiPost('/api/auth/logout');
 		cluster.stop();
+		await apiPost('/api/auth/logout');
 		await goto('/login', { invalidateAll: true });
 	}
+
+	function handleLayoutKeydown(e: KeyboardEvent) {
+		if (
+			e.key === 'Escape' &&
+			mobileMoreOpen &&
+			!cluster.themeModalOpen &&
+			!cluster.confirmModal
+		) {
+			e.preventDefault();
+			mobileMoreOpen = false;
+		}
+	}
 </script>
+
+<svelte:window onkeydown={handleLayoutKeydown} />
 
 {#if isStandalonePage}
 	{@render children()}
@@ -347,7 +361,12 @@
 
 		<!-- Mobile "More" Drawer (Benchmarks, Maintenance & System, Themes, Logout) -->
 		{#if mobileMoreOpen}
-			<div class="fixed inset-0 z-40 flex items-end bg-black/65 md:hidden" role="dialog" aria-modal="true">
+			<div
+				class="fixed inset-0 z-40 flex items-end bg-black/65 md:hidden"
+				role="dialog"
+				aria-modal="true"
+				aria-label="More Tools"
+			>
 				<button
 					type="button"
 					class="fixed inset-0 cursor-default"

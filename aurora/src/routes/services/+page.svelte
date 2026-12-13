@@ -498,6 +498,7 @@
 <!-- Add Dynamic Service Modal -->
 <ModalShell
 	open={addOpen}
+	busy={addBusy}
 	onclose={() => (addOpen = false)}
 	ariaLabel="Register Service"
 	panelClass="flex max-h-[90dvh] flex-col overflow-hidden sm:max-w-lg"
