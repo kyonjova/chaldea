@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { untrack } from 'svelte';
 	import {
 		AlertTriangle,
 		Check,
@@ -85,12 +86,32 @@
 	let busy = $state(false);
 
 	let allNodes = $derived(cluster.sortedNodes.map(([n]) => n));
+	let wasOpen = false;
+	let trustSeq = 0;
 
+	function slugifyGroupName(raw: string): string {
+		return raw
+			.toLowerCase()
+			.replace(/-flare$/i, '')
+			.replace(/[^a-z0-9]+/g, '-')
+			.replace(/^-|-$/g, '')
+			.slice(0, 24);
+	}
+
+	// Initialize form strictly on closed -> open transitions so toggling Spark nodes never resets state.
 	$effect(() => {
-		if (open) {
+		const isOpen = open;
+		if (!isOpen) {
+			wasOpen = false;
+			return;
+		}
+		if (wasOpen) return;
+		wasOpen = true;
+		untrack(() => {
 			if (initialCore) {
 				core = initialCore;
 				coreSourceMode = 'custom';
+				void checkCoreTrust(initialCore);
 			} else {
 				coreSourceMode = 'downloaded';
 			}
@@ -103,8 +124,16 @@
 			dryRunOutput = null;
 			preview = null;
 			void loadDownloadedCores();
-			void loadPlacements(Math.max(1, selectedNodes.length || allNodes.length || 1));
-		}
+		});
+	});
+
+	// Refresh placement suggestions whenever TP changes while the modal is open.
+	$effect(() => {
+		if (!open) return;
+		const tp = Math.max(1, selectedNodes.length || allNodes.length || 1);
+		untrack(() => {
+			void loadPlacements(tp);
+		});
 	});
 
 	async function loadDownloadedCores() {
@@ -150,12 +179,16 @@
 	}
 
 	async function checkCoreTrust(corePath: string) {
+		const seq = ++trustSeq;
 		trustInfo = null;
 		approveThirdParty = false;
 		if (!corePath.trim()) return;
-		trustInfo = await fetchJsonOrNull<CoreTrustInfo>(
+		const info = await fetchJsonOrNull<CoreTrustInfo>(
 			`/api/cores/inspect-trust?core=${encodeURIComponent(corePath.trim())}`
 		);
+		if (seq === trustSeq) {
+			trustInfo = info;
+		}
 	}
 
 	function selectDownloadedCore(opt: DownloadedCoreOption) {
@@ -164,12 +197,7 @@
 		error = null;
 		void checkCoreTrust(opt.value);
 		if (!name.trim()) {
-			const slug = opt.label
-				.toLowerCase()
-				.replace(/-flare$/i, '')
-				.replace(/[^a-z0-9]+/g, '-')
-				.replace(/^-|-$/g, '')
-				.slice(0, 24);
+			const slug = slugifyGroupName(opt.label);
 			if (slug) name = slug;
 		}
 	}
@@ -183,6 +211,7 @@
 		if (raw.startsWith('/')) {
 			verifiedNote = 'Local absolute path selected (README auto-fill applies to Hugging Face repos)';
 			error = null;
+			void checkCoreTrust(raw);
 			return;
 		}
 		verifying = true;
@@ -224,12 +253,8 @@
 			}
 			if (!name.trim()) {
 				const tail = data.repo.repository.split('/').pop() ?? '';
-				name = tail
-					.toLowerCase()
-					.replace(/-flare$/i, '')
-					.replace(/[^a-z0-9]+/g, '-')
-					.replace(/^-|-$/g, '')
-					.slice(0, 24);
+				const slug = slugifyGroupName(tail);
+				if (slug) name = slug;
 			}
 			verifiedNote = `Verified ${data.repo.repository} · pulled README flags & TP${data.report.suggested_tp ?? selectedNodes.length} placement`;
 			cluster.pushToast('ok', 'Verified repo & populated README flags');
