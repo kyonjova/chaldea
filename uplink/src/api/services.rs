@@ -195,9 +195,10 @@ fn spawn_file_tail_sse(log_path: PathBuf, sender: tokio::sync::mpsc::Sender<Even
 
 /// Stream a child process's stdout and stderr as SSE `line` events (decoding invalid UTF-8
 /// lossily and capping line length during reading without cancel-unsafe `read_until` drops)
-/// and terminate the child when the client disconnects.
+/// and terminate the isolated process group cleanly when the client disconnects.
 pub(super) fn spawn_child_logs_sse(
     mut child: tokio::process::Child,
+    mut guard: crate::proc_runner::ProcessGroupGuard,
     end_label: String,
     sender: tokio::sync::mpsc::Sender<Event>,
 ) {
@@ -223,14 +224,12 @@ pub(super) fn spawn_child_logs_sse(
             },
         ));
 
+        let mut disconnected = false;
         loop {
             tokio::select! {
                 _ = sender.closed() => {
-                    let _ = child.kill().await;
-                    let _ = child.wait().await;
-                    out_task.abort();
-                    err_task.abort();
-                    return;
+                    disconnected = true;
+                    break;
                 }
                 maybe_line = line_rx.recv() => {
                     let Some(line) = maybe_line else {
@@ -241,18 +240,26 @@ pub(super) fn spawn_child_logs_sse(
                         .await
                         .is_err()
                     {
-                        let _ = child.kill().await;
-                        let _ = child.wait().await;
-                        out_task.abort();
-                        err_task.abort();
-                        return;
+                        disconnected = true;
+                        break;
                     }
                 }
             }
         }
 
+        if disconnected {
+            guard.kill_now();
+            let _ = child.start_kill();
+            let _ =
+                tokio::time::timeout(crate::proc_runner::POST_KILL_WAIT_GRACE, child.wait()).await;
+            out_task.abort();
+            err_task.abort();
+            return;
+        }
+
+        guard.disarm();
         let _ = tokio::join!(&mut out_task, &mut err_task);
-        let _ = child.wait().await;
+        let _ = tokio::time::timeout(crate::proc_runner::POST_KILL_WAIT_GRACE, child.wait()).await;
         let _ = sender
             .send(Event::default().event("end").data(end_label))
             .await;
@@ -521,15 +528,15 @@ pub(super) async fn service_logs(
         LogSource::LocalFile(log_path) => {
             spawn_file_tail_sse(log_path, sender);
         }
-        LogSource::Command(mut cmd) => {
+        LogSource::Command(cmd) => {
             attach_slot = Some(app.acquire_attach_slot(&key, is_admin)?);
-            let child = cmd.spawn().map_err(|e| {
+            let (child, guard) = crate::proc_runner::spawn_isolated(cmd).map_err(|e| {
                 ApiError(
                     StatusCode::BAD_GATEWAY,
                     format!("cannot stream logs for service '{id}': {e}"),
                 )
             })?;
-            spawn_child_logs_sse(child, id, sender);
+            spawn_child_logs_sse(child, guard, id, sender);
         }
     }
     let events = tokio_stream::wrappers::ReceiverStream::new(receiver).map(move |ev| {
@@ -543,7 +550,6 @@ pub(super) async fn service_logs(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::process::Stdio;
 
     #[tokio::test]
     async fn spawn_child_logs_sse_preserves_interleaved_partial_lines_and_caps_oversized_lines() {
@@ -551,12 +557,10 @@ mod tests {
         cmd.args([
             "-c",
             "printf 'alpha-'; sleep 0.05; printf 'err-mid\\n' >&2; sleep 0.05; printf 'omega\\n'; head -c 70000 /dev/zero | tr '\\0' 'x'; printf '\\n'",
-        ])
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-        let child = cmd.spawn().unwrap();
+        ]);
+        let (child, guard) = crate::proc_runner::spawn_isolated(cmd).unwrap();
         let (tx, rx) = tokio::sync::mpsc::channel::<Event>(64);
-        spawn_child_logs_sse(child, "done-label".into(), tx);
+        spawn_child_logs_sse(child, guard, "done-label".into(), tx);
 
         let stream = tokio_stream::wrappers::ReceiverStream::new(rx).map(Ok::<_, Infallible>);
         let resp = Sse::new(stream).into_response();
@@ -583,6 +587,53 @@ mod tests {
         assert!(
             text.contains("event: end\ndata: done-label\n"),
             "missing end event: {text}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn spawn_child_logs_sse_kills_process_group_on_client_disconnect() {
+        let mut cmd = tokio::process::Command::new("sh");
+        cmd.args(["-c", "sleep 30 >/dev/null 2>&1 & echo $!; wait"]);
+        let (child, guard) = crate::proc_runner::spawn_isolated(cmd).unwrap();
+        let pid = child.id().unwrap() as i32;
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<Event>(16);
+        spawn_child_logs_sse(child, guard, "done".into(), tx);
+
+        // Wait for the grandchild PID line, then drop the receiver to simulate SSE disconnect.
+        let first = tokio::time::timeout(Duration::from_secs(3), rx.recv())
+            .await
+            .expect("timed out waiting for first SSE line")
+            .expect("SSE stream ended before emitting grandchild pid");
+        let resp = Sse::new(tokio_stream::once(Ok::<_, Infallible>(first))).into_response();
+        let bytes = http_body_util::BodyExt::collect(resp.into_body())
+            .await
+            .unwrap()
+            .to_bytes();
+        let text = String::from_utf8_lossy(&bytes);
+        let grandchild_pid: i32 = text
+            .lines()
+            .find_map(|l| l.strip_prefix("data: "))
+            .expect("missing SSE data line")
+            .trim()
+            .parse()
+            .expect("expected numeric grandchild pid");
+        drop(rx);
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        let mut gone = false;
+        while std::time::Instant::now() < deadline {
+            if crate::proc_runner::is_process_dead(pid)
+                && crate::proc_runner::is_process_dead(grandchild_pid)
+            {
+                gone = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(
+            gone,
+            "SSE log process group (child {pid}, grandchild {grandchild_pid}) survived disconnect"
         );
     }
 }

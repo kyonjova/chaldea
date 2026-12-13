@@ -476,14 +476,15 @@ pub(super) async fn logs(
     let is_admin = scope == KeyScope::Admin;
     let sse_slot = app.acquire_sse_slot(&key, is_admin)?;
     let attach_slot = app.acquire_attach_slot(&key, is_admin)?;
-    let child = app.flare.attach(&launch).spawn().map_err(|error| {
-        ApiError(
-            StatusCode::BAD_GATEWAY,
-            format!("cannot run flare orbit attach: {error}"),
-        )
-    })?;
+    let (child, guard) =
+        crate::proc_runner::spawn_isolated(app.flare.attach(&launch)).map_err(|error| {
+            ApiError(
+                StatusCode::BAD_GATEWAY,
+                format!("cannot run flare orbit attach: {error}"),
+            )
+        })?;
     let (sender, receiver) = tokio::sync::mpsc::channel::<Event>(64);
-    spawn_child_logs_sse(child, launch, sender);
+    spawn_child_logs_sse(child, guard, launch, sender);
     let events = tokio_stream::wrappers::ReceiverStream::new(receiver).map(move |ev| {
         let _hold_sse = &sse_slot;
         let _hold_attach = &attach_slot;

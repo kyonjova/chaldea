@@ -1,16 +1,30 @@
-use super::*;
+use std::collections::BTreeMap;
+use std::path::Path;
+use std::sync::Mutex;
+
+use tokio::sync::{broadcast, watch};
+
+use crate::api::FleetLeaseGuard;
+use crate::config::salvage_json_u64_field;
+use crate::util::{JobShell, now_millis};
+
+use super::MAX_NODE_LOG_LINES;
+use super::types::{
+    MaintError, MaintEvent, MaintJobKind, MaintNodeStatus, MaintRole, MaintState, MaintenanceJob,
+    NodeMaintState,
+};
 
 #[derive(Default)]
-pub(super) struct Inner {
-    pub(super) next_id: u64,
-    pub(super) current: Option<MaintenanceJob>,
-    pub(super) cancel_tx: Option<watch::Sender<Option<String>>>,
-    pub(super) lease: Option<crate::api::FleetLeaseGuard>,
-    pub(super) pending_verify: Option<u64>,
+struct Inner {
+    next_id: u64,
+    current: Option<MaintenanceJob>,
+    cancel_tx: Option<watch::Sender<Option<String>>>,
+    lease: Option<FleetLeaseGuard>,
+    pending_verify: Option<u64>,
 }
 
 pub struct Maintenance {
-    pub(super) inner: Mutex<Inner>,
+    inner: Mutex<Inner>,
     shell: JobShell<MaintEvent>,
 }
 
@@ -302,5 +316,129 @@ impl Maintenance {
         self.persist_latest();
         self.emit_state(&snap);
         Ok(snap)
+    }
+
+    pub(super) fn take_pending_verify(&self) -> Option<u64> {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .pending_verify
+            .take()
+    }
+
+    pub(super) fn attach_verify_session(
+        &self,
+        cancel_tx: watch::Sender<Option<String>>,
+        acquire_lease: impl FnOnce() -> Option<FleetLeaseGuard>,
+    ) {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.cancel_tx = Some(cancel_tx);
+        if inner.lease.is_none() {
+            inner.lease = acquire_lease();
+        }
+    }
+
+    pub(super) fn begin_upgrade_job(
+        &self,
+        initial_state: MaintState,
+        requested_by: &str,
+        order: Vec<String>,
+        nodes: BTreeMap<String, NodeMaintState>,
+        cancel_tx: watch::Sender<Option<String>>,
+        acquire_lease: impl FnOnce() -> Result<FleetLeaseGuard, MaintError>,
+    ) -> Result<MaintenanceJob, MaintError> {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(cur) = &inner.current {
+            if cur.state.is_active() {
+                return Err(MaintError::Conflict(format!(
+                    "maintenance job {} is already running ({})",
+                    cur.id, cur.state
+                )));
+            }
+            if cur.state == MaintState::AwaitingReboot {
+                return Err(MaintError::Conflict(format!(
+                    "maintenance job {} is awaiting reboot; confirm reboot, shutdown, or dismiss it first",
+                    cur.id
+                )));
+            }
+        }
+        let lease = acquire_lease()?;
+        inner.next_id += 1;
+        let id = inner.next_id;
+        let job = MaintenanceJob {
+            id,
+            kind: MaintJobKind::Upgrade,
+            state: initial_state,
+            requested_by: requested_by.to_owned(),
+            started_at: now_millis(),
+            finished_at: None,
+            any_needs_reboot: false,
+            any_failed: false,
+            error: None,
+            order,
+            nodes,
+        };
+        inner.current = Some(job.clone());
+        inner.cancel_tx = Some(cancel_tx);
+        inner.lease = Some(lease);
+        Ok(job)
+    }
+
+    pub(super) fn begin_power_job<R>(
+        &self,
+        ups_emergency: bool,
+        cancel_tx: watch::Sender<Option<String>>,
+        on_awaiting: impl FnOnce(&mut MaintenanceJob) -> Result<(FleetLeaseGuard, R), MaintError>,
+        on_standalone: impl FnOnce(u64) -> Result<(MaintenanceJob, FleetLeaseGuard, R), MaintError>,
+    ) -> Result<(MaintenanceJob, Option<MaintenanceJob>, R), MaintError> {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        // Deliberate safety trade-off: even `ups_emergency` never kills an active
+        // `apt`/`fwupdmgr` OS or firmware upgrade mid-write, because interrupting a firmware
+        // flash or package transaction can brick a Spark. During a UPS outage, GPU workloads
+        // still unload immediately (minimizing battery draw) and `ups.rs` retries shutdown
+        // every 15 s until the active maintenance job reaches `awaiting_reboot` or finishes.
+        let mut cancelled_verify: Option<MaintenanceJob> = None;
+        if let Some(cur) = inner.current.as_mut()
+            && cur.state.is_active()
+        {
+            // Post-reboot readiness verification only polls SSH/boot_id (no firmware or package
+            // writes in flight), so an emergency UPS shutdown can cancel it synchronously and
+            // record its terminal Cancelled state before replacing `inner.current`.
+            if ups_emergency && cur.state == MaintState::VerifyingReboot {
+                cur.state = MaintState::Cancelled;
+                cur.finished_at = Some(now_millis());
+                cur.error = Some("preempted by ups-monitor emergency shutdown".to_owned());
+                cancelled_verify = Some(cur.clone());
+                if let Some(tx) = inner.cancel_tx.take() {
+                    let _ = tx.send(Some("ups-monitor".to_owned()));
+                }
+                inner.lease = None;
+            } else {
+                return Err(MaintError::Conflict(format!(
+                    "maintenance job {} is already running ({})",
+                    cur.id, cur.state
+                )));
+            }
+        }
+
+        if let Some(job) = inner
+            .current
+            .as_mut()
+            .filter(|j| j.state == MaintState::AwaitingReboot)
+        {
+            let (lease, extra) = on_awaiting(job)?;
+            let snap = job.clone();
+            inner.cancel_tx = Some(cancel_tx);
+            inner.lease = Some(lease);
+            Ok((snap, cancelled_verify, extra))
+        } else {
+            let next_id = inner.next_id + 1;
+            let (job, lease, extra) = on_standalone(next_id)?;
+            inner.next_id = job.id;
+            inner.current = Some(job.clone());
+            inner.cancel_tx = Some(cancel_tx);
+            inner.lease = Some(lease);
+            Ok((job, cancelled_verify, extra))
+        }
     }
 }

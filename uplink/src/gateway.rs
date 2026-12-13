@@ -659,25 +659,16 @@ async fn deliver_command(
             Ok(())
         });
     }
-    struct ProcessGroupGuard(Option<libc::pid_t>);
-    impl Drop for ProcessGroupGuard {
-        fn drop(&mut self) {
-            if let Some(pgid) = self.0.take() {
-                unsafe {
-                    libc::kill(-pgid, libc::SIGKILL);
-                }
-            }
-        }
-    }
     let child = cmd
         .spawn()
         .map_err(|e| format!("cannot start command '{prog}': {e}"))?;
-    let mut pg_guard = ProcessGroupGuard(child.id().map(|p| p as libc::pid_t));
+    let mut pg_guard =
+        crate::proc_runner::ProcessGroupGuard::new(child.id().and_then(|p| i32::try_from(p).ok()));
     let out = tokio::time::timeout(timeout, child.wait_with_output())
         .await
         .map_err(|_| format!("command timed out after {}s", timeout.as_secs()))?
         .map_err(|e| format!("command error: {e}"))?;
-    pg_guard.0 = None;
+    pg_guard.disarm();
     if out.status.success() {
         Ok(())
     } else {

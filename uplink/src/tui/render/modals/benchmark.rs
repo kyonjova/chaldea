@@ -35,11 +35,11 @@ pub(super) fn render_benchmark_modal(
             ));
         } else {
             let desc_budget = inner.saturating_sub(18);
-            for preset in crate::tui::input::BENCHMARK_PRESETS {
+            for preset in crate::tui::presets::BENCHMARK_PRESETS {
                 let col = match preset.tone {
-                    crate::tui::input::PresetTone::Perf => t.aqua,
-                    crate::tui::input::PresetTone::Eval => t.violet,
-                    crate::tui::input::PresetTone::Speed => t.amber,
+                    crate::tui::presets::PresetTone::Perf => t.aqua,
+                    crate::tui::presets::PresetTone::Eval => t.violet,
+                    crate::tui::presets::PresetTone::Speed => t.amber,
                 };
                 let clipped = clip_plain(preset.blurb, desc_budget);
                 body.push(format!(

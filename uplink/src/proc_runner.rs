@@ -13,7 +13,7 @@ use tokio::io::{AsyncBufReadExt, AsyncRead, BufReader};
 use tokio::process::Command;
 use tokio::sync::watch;
 
-const POST_KILL_WAIT_GRACE: Duration = Duration::from_secs(3);
+pub(crate) const POST_KILL_WAIT_GRACE: Duration = Duration::from_secs(3);
 const READER_DRAIN_GRACE: Duration = Duration::from_secs(2);
 
 #[derive(Debug)]
@@ -21,6 +21,21 @@ pub(crate) enum RunOutcome {
     Exited(ExitStatus),
     TimedOut,
     Cancelled(String),
+}
+
+#[derive(Debug)]
+pub(crate) enum RunError {
+    Spawn(String),
+    Wait(String),
+}
+
+impl std::fmt::Display for RunError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Spawn(msg) => write!(f, "cannot start command: {msg}"),
+            Self::Wait(msg) => write!(f, "wait failed: {msg}"),
+        }
+    }
 }
 
 const MAX_LINE_BYTES: usize = 64 * 1024;
@@ -104,22 +119,35 @@ async fn pump_lines<R: AsyncRead + Unpin>(reader: R, on_line: Arc<dyn Fn(String)
     .await;
 }
 
-#[cfg(unix)]
-struct ProcessGroupGuard(Option<i32>);
+/// RAII process-group guard: sends `SIGKILL` to `-pgid` on drop (including task abort,
+/// timeout, cancel, or daemon shutdown) unless explicitly disarmed after a clean exit.
+pub(crate) struct ProcessGroupGuard {
+    #[cfg(unix)]
+    pgid: Option<i32>,
+}
 
-#[cfg(unix)]
 impl ProcessGroupGuard {
-    fn new(pgid: Option<i32>) -> Self {
-        Self(pgid)
+    #[cfg(unix)]
+    pub(crate) fn new(pgid: Option<i32>) -> Self {
+        Self { pgid }
     }
 
-    fn disarm(&mut self) {
-        self.0 = None;
+    #[cfg(not(unix))]
+    pub(crate) fn new(_pgid: Option<i32>) -> Self {
+        Self {}
     }
 
-    fn kill_now(&mut self) {
-        if let Some(pgid) = self.0.take() {
-            // SAFETY: signals the isolated process group created via `setpgid(0, 0)`.
+    pub(crate) fn disarm(&mut self) {
+        #[cfg(unix)]
+        {
+            self.pgid = None;
+        }
+    }
+
+    pub(crate) fn kill_now(&mut self) {
+        #[cfg(unix)]
+        if let Some(pgid) = self.pgid.take() {
+            // SAFETY: signals the isolated process group created via `setpgid(0, 0)` / `setsid()`.
             unsafe {
                 let _ = libc::kill(-pgid, libc::SIGKILL);
             }
@@ -127,11 +155,38 @@ impl ProcessGroupGuard {
     }
 }
 
-#[cfg(unix)]
 impl Drop for ProcessGroupGuard {
     fn drop(&mut self) {
         self.kill_now();
     }
+}
+
+/// Configure `command` with piped stdout/stderr, `Stdio::null()` stdin, `kill_on_drop(true)`,
+/// and POSIX process-group isolation (`setpgid(0, 0)`), then spawn it paired with a
+/// [`ProcessGroupGuard`].
+pub(crate) fn spawn_isolated(
+    mut command: Command,
+) -> Result<(tokio::process::Child, ProcessGroupGuard), std::io::Error> {
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+
+    #[cfg(unix)]
+    // SAFETY: `setpgid(0, 0)` is async-signal-safe and runs between fork and exec.
+    unsafe {
+        command.pre_exec(|| {
+            if libc::setpgid(0, 0) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+
+    let child = command.spawn()?;
+    let child_pgid = child.id().and_then(|pid| i32::try_from(pid).ok());
+    Ok((child, ProcessGroupGuard::new(child_pgid)))
 }
 
 /// Spawn `command` with piped stdout/stderr, forward each output line to `on_line`, and wait for
@@ -141,7 +196,7 @@ pub(crate) async fn run_streaming<F>(
     timeout: Duration,
     cancel: Option<&mut watch::Receiver<Option<String>>>,
     on_line: F,
-) -> Result<RunOutcome, String>
+) -> Result<RunOutcome, RunError>
 where
     F: Fn(String) + Send + Sync + 'static,
 {
@@ -161,12 +216,12 @@ where
 /// callbacks, with isolated process-group cleanup (`ProcessGroupGuard`) on timeout, cancellation,
 /// error, or task drop/abort.
 pub(crate) async fn run_streaming_split<FO, FE>(
-    mut command: Command,
+    command: Command,
     timeout: Duration,
     cancel: Option<&mut watch::Receiver<Option<String>>>,
     on_stdout: FO,
     on_stderr: FE,
-) -> Result<RunOutcome, String>
+) -> Result<RunOutcome, RunError>
 where
     FO: Fn(String) + Send + Sync + 'static,
     FE: Fn(String) + Send + Sync + 'static,
@@ -177,29 +232,9 @@ where
         return Ok(RunOutcome::Cancelled(by));
     }
 
-    command
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true);
-
-    #[cfg(unix)]
-    // SAFETY: `setpgid(0, 0)` is async-signal-safe and runs between fork and exec.
-    unsafe {
-        command.pre_exec(|| {
-            if libc::setpgid(0, 0) != 0 {
-                return Err(std::io::Error::last_os_error());
-            }
-            Ok(())
-        });
-    }
-
-    let mut child = command
-        .spawn()
-        .map_err(|e| format!("cannot start command: {e}"))?;
+    let (mut child, mut pgid_guard) =
+        spawn_isolated(command).map_err(|e| RunError::Spawn(e.to_string()))?;
     let child_pgid = child.id().and_then(|pid| i32::try_from(pid).ok());
-    #[cfg(unix)]
-    let mut pgid_guard = ProcessGroupGuard::new(child_pgid);
 
     let out_sink: Arc<dyn Fn(String) + Send + Sync> = Arc::new(on_stdout);
     let err_sink: Arc<dyn Fn(String) + Send + Sync> = Arc::new(on_stderr);
@@ -217,7 +252,7 @@ where
 
     let outcome = match cancel {
         Some(rx) => tokio::select! {
-            res = child.wait() => res.map(RunOutcome::Exited).map_err(|e| format!("wait failed: {e}")),
+            res = child.wait() => res.map(RunOutcome::Exited).map_err(|e| RunError::Wait(e.to_string())),
             _ = &mut sleep => Ok(RunOutcome::TimedOut),
             val = rx.wait_for(Option::is_some) => {
                 let by = val
@@ -228,7 +263,7 @@ where
             }
         },
         None => tokio::select! {
-            res = child.wait() => res.map(RunOutcome::Exited).map_err(|e| format!("wait failed: {e}")),
+            res = child.wait() => res.map(RunOutcome::Exited).map_err(|e| RunError::Wait(e.to_string())),
             _ = &mut sleep => Ok(RunOutcome::TimedOut),
         },
     };
@@ -236,7 +271,6 @@ where
     match &outcome {
         Ok(RunOutcome::Exited(_)) => {
             // Preserve detached launchers (e.g. `flare orbit run --detach`) once the parent exits.
-            #[cfg(unix)]
             pgid_guard.disarm();
             if tokio::time::timeout(READER_DRAIN_GRACE, &mut out_task)
                 .await
@@ -252,7 +286,6 @@ where
             }
         }
         Ok(RunOutcome::TimedOut | RunOutcome::Cancelled(_)) | Err(_) => {
-            #[cfg(unix)]
             pgid_guard.kill_now();
             let _ = child.start_kill();
             // Bound wait after kill so an unkillable setuid child (e.g. `sudo` returning EPERM)
@@ -273,6 +306,24 @@ where
     }
 
     outcome
+}
+
+#[cfg(all(test, unix))]
+pub(crate) fn is_process_dead(pid: i32) -> bool {
+    // SAFETY: signal 0 probes existence without delivering a signal.
+    if unsafe { libc::kill(pid, 0) } != 0 {
+        return true;
+    }
+    // In PID namespaces without a reaping PID 1 (e.g. containers/sandboxes), a SIGKILL'd
+    // grandchild lingers as a zombie (`Z`/`X`) even though it has already terminated.
+    #[cfg(target_os = "linux")]
+    if let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat"))
+        && let Some((_, rest)) = stat.rsplit_once(')')
+        && matches!(rest.trim_start().as_bytes().first(), Some(b'Z' | b'X'))
+    {
+        return true;
+    }
+    false
 }
 
 #[cfg(test)]
@@ -302,5 +353,126 @@ mod tests {
         assert_eq!(captured[2], " 100%   99.9MB/s");
         assert_eq!(captured[3].len(), MAX_LINE_BYTES);
         assert!(captured[3].bytes().all(|b| b == b'x'));
+    }
+
+    /// Test reader that delivers one byte per `poll_read` to exercise chunk-boundary `\r\n` splits.
+    struct OneByteReader<'a> {
+        data: &'a [u8],
+        pos: usize,
+    }
+
+    impl AsyncRead for OneByteReader<'_> {
+        fn poll_read(
+            mut self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+            buf: &mut tokio::io::ReadBuf<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            if self.pos < self.data.len() {
+                buf.put_slice(&self.data[self.pos..self.pos + 1]);
+                self.pos += 1;
+            }
+            std::task::Poll::Ready(Ok(()))
+        }
+    }
+
+    #[tokio::test]
+    async fn pump_lines_async_handles_early_stop_split_crlf_and_trailing_cr() {
+        // 1. Split `\r\n` across 1-byte chunks and trailing `\r` at EOF produce exact lines.
+        let mut out = Vec::new();
+        pump_lines_async(
+            OneByteReader {
+                data: b"alpha\r\nbeta\r",
+                pos: 0,
+            },
+            MAX_LINE_BYTES,
+            |line| {
+                out.push(line);
+                std::future::ready(true)
+            },
+        )
+        .await;
+        assert_eq!(out, vec!["alpha", "beta"]);
+
+        // 2. Returning `false` stops pumping immediately with no trailing partial flush.
+        let mut stopped = Vec::new();
+        pump_lines_async(
+            OneByteReader {
+                data: b"first\nsecond\ntrailing-without-nl",
+                pos: 0,
+            },
+            MAX_LINE_BYTES,
+            |line| {
+                stopped.push(line);
+                std::future::ready(false)
+            },
+        )
+        .await;
+        assert_eq!(stopped, vec!["first"]);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn process_group_guard_kills_timed_out_group_and_preserves_detached_exited_child() {
+        // 1. Timed-out parent + background grandchild: `-pgid` SIGKILL kills grandchild too.
+        let pids = Arc::new(std::sync::Mutex::new(Vec::<i32>::new()));
+        let sink = pids.clone();
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", "sleep 30 >/dev/null 2>&1 & echo $!; wait"]);
+        let outcome = run_streaming(cmd, Duration::from_millis(250), None, move |line| {
+            if let Ok(pid) = line.trim().parse::<i32>() {
+                sink.lock().unwrap().push(pid);
+            }
+        })
+        .await
+        .unwrap();
+        assert!(matches!(outcome, RunOutcome::TimedOut));
+        let pid = pids
+            .lock()
+            .unwrap()
+            .first()
+            .copied()
+            .expect("grandchild pid should be reported before timeout");
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        let mut gone = false;
+        while std::time::Instant::now() < deadline {
+            if is_process_dead(pid) {
+                gone = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(gone, "timed-out grandchild pid {pid} survived SIGKILL");
+
+        // 2. Normal exit `0` disarms guard so a detached descendant stays alive until cleaned up.
+        let detached_pids = Arc::new(std::sync::Mutex::new(Vec::<i32>::new()));
+        let sink2 = detached_pids.clone();
+        let mut cmd2 = Command::new("sh");
+        cmd2.args([
+            "-c",
+            "sleep 30 </dev/null >/dev/null 2>&1 & echo $!; exit 0",
+        ]);
+        let outcome2 = run_streaming(cmd2, Duration::from_secs(5), None, move |line| {
+            if let Ok(pid) = line.trim().parse::<i32>() {
+                sink2.lock().unwrap().push(pid);
+            }
+        })
+        .await
+        .unwrap();
+        assert!(matches!(outcome2, RunOutcome::Exited(st) if st.success()));
+        let detached_pid = detached_pids
+            .lock()
+            .unwrap()
+            .first()
+            .copied()
+            .expect("detached pid should be reported before exit");
+        let alive = !is_process_dead(detached_pid);
+        // Clean up the test's detached sleep unconditionally before asserting.
+        unsafe {
+            let _ = libc::kill(detached_pid, libc::SIGKILL);
+        }
+        assert!(
+            alive,
+            "disarmed guard killed detached descendant pid {detached_pid}"
+        );
     }
 }

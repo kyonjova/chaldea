@@ -5,21 +5,8 @@
 //! allowlisted profiles, suites, and thinking modes). Captures the JSON report and generates a
 //! Discord-ready summary card via `astrolabe discord` for `chaldea top` and Aurora.
 
-use std::collections::VecDeque;
-use std::path::{Path, PathBuf};
-use std::process::Stdio;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
-use std::time::Duration;
-
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use serde_json::{Value, json};
-use tokio::process::Command;
-use tokio::sync::{broadcast, watch};
-
-use crate::api::App;
-use crate::proc_runner::{RunOutcome, run_streaming};
-use crate::util::now_millis;
 
 mod report;
 mod runner;
@@ -27,19 +14,15 @@ mod runner;
 mod tests;
 mod types;
 
-pub use self::report::parse_astrolabe_report;
 pub use self::runner::{Bench, start, version};
 pub use self::types::{BenchError, BenchmarkRequest, BenchmarkState, benchmark_event_to_json};
 
 #[cfg(test)]
+use self::report::parse_astrolabe_report;
+#[cfg(test)]
 use self::runner::prune_benchmark_reports;
-use self::types::{
-    BenchmarkEvent, BenchmarkRun, BenchmarkSummary, ParsedBenchmarkResults, ParsedDecode,
-    ParsedEvalProfile, ParsedMixed, ParsedPrefill, ParsedSmoke, ParsedSpeedBench,
-    ParsedSpeedBenchCategory, ParsedSpeedBenchThroughputCell, ParsedTetris, ParsedToolEval,
-    ParsedToolEvalCapability, ParsedToolEvalCategory, ParsedToolEvalNotPassed, ValidatedRequest,
-    validate_request,
-};
+#[cfg(test)]
+use self::types::validate_request;
 
 const LOG_LINES: usize = 400;
 const HISTORY_LIMIT: usize = 10;

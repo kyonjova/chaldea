@@ -145,11 +145,11 @@ async fn run_node_phase(
                 return Err((None, format!("timed out after {}s", timeout.as_secs())));
             }
             Ok(RunOutcome::Cancelled(_)) => return Err((None, "cancelled".into())),
-            Err(msg) if msg.starts_with("cannot start command:") && idx + 1 < targets.len() => {
-                last_err = msg;
+            Err(RunError::Spawn(msg)) if idx + 1 < targets.len() => {
+                last_err = format!("cannot start command: {msg}");
                 continue;
             }
-            Err(msg) => return Err((None, msg)),
+            Err(err) => return Err((None, err.to_string())),
         }
     }
     Err((None, last_err))

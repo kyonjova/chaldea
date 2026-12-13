@@ -1,4 +1,7 @@
-use super::*;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+
+use super::{AGG_MODES, PROFILES, SUITE_CATALOG, THINKING_MODES, canonicalize_suite};
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct BenchmarkEvalOptions {

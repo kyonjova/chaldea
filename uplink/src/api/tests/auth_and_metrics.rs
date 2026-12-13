@@ -1,5 +1,19 @@
 use super::*;
 
+#[test]
+fn query_flag_parses_trimmed_case_insensitive_booleans() {
+    assert!(!query_flag(None));
+    assert!(!query_flag(Some("")));
+    assert!(!query_flag(Some("0")));
+    assert!(!query_flag(Some("no")));
+    assert!(!query_flag(Some("false")));
+    assert!(query_flag(Some("1")));
+    assert!(query_flag(Some(" 1 ")));
+    assert!(query_flag(Some("true")));
+    assert!(query_flag(Some(" TRUE ")));
+    assert!(query_flag(Some("Yes")));
+}
+
 #[tokio::test]
 async fn health_is_open_and_everything_else_needs_a_key() {
     let ta = app("auth", None);

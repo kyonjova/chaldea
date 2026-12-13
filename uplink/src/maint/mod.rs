@@ -6,23 +6,7 @@
 //! every node's log before explicitly confirming `POST /api/maintenance/reboot` (or
 //! `POST /api/maintenance/dismiss` to skip rebooting).
 
-use std::collections::BTreeMap;
-use std::path::Path;
-use std::process::Stdio;
-use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
-
-use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
-use tokio::io::AsyncReadExt;
-use tokio::process::Command;
-use tokio::sync::{broadcast, watch};
-
-use crate::api::App;
-use crate::config::salvage_json_u64_field;
-use crate::ssh::{candidate_targets, load_orbit_addresses};
-use crate::sys::hostname_short;
-use crate::util::{JobShell, now_millis};
+use std::time::Duration;
 
 mod runner;
 mod state;
@@ -35,10 +19,9 @@ pub use self::runner::{
     confirm_reboot, request_shutdown, resume_pending_verification, start_update,
 };
 pub use self::state::Maintenance;
-pub use self::types::{
-    MaintError, MaintEvent, MaintJobKind, MaintNodeStatus, MaintRole, MaintState, MaintenanceJob,
-    NodeMaintState, PowerRequest, RebootRequest, UpdateRequest, event_to_json,
-};
+pub use self::types::{MaintError, MaintRole, RebootRequest, UpdateRequest, event_to_json};
+#[cfg(test)]
+pub(crate) use self::types::{MaintJobKind, MaintNodeStatus, MaintState};
 
 #[cfg(test)]
 use self::runner::plan_node_order;

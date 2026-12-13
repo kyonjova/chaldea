@@ -2,6 +2,7 @@
 
 pub mod client;
 mod input;
+mod presets;
 pub mod render;
 pub mod state;
 pub mod term;

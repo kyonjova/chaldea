@@ -1,0 +1,131 @@
+//! Single-sourced Astrolabe benchmark preset definitions shared between `chaldea top`
+//! keyboard dispatch (`tui/input.rs`) and modal rendering (`tui/render/modals/benchmark.rs`).
+
+#[derive(Clone, Copy)]
+pub(super) enum PresetTone {
+    Perf,
+    Eval,
+    Speed,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct BenchmarkPreset {
+    pub key: char,
+    pub label: &'static str,
+    pub blurb: &'static str,
+    pub tone: PresetTone,
+    pub profile: &'static str,
+    pub suite: &'static str,
+    pub skip_gated: bool,
+}
+
+pub(super) const BENCHMARK_PRESETS: &[BenchmarkPreset] = &[
+    BenchmarkPreset {
+        key: '1',
+        label: "smoke",
+        blurb: "Endpoint, streaming, hygiene & protocol sanity check",
+        tone: PresetTone::Perf,
+        profile: "quick",
+        suite: "smoke",
+        skip_gated: false,
+    },
+    BenchmarkPreset {
+        key: '2',
+        label: "quick",
+        blurb: "Fast perf sweep (smoke + prefill + decode + mixed)",
+        tone: PresetTone::Perf,
+        profile: "quick",
+        suite: "all",
+        skip_gated: false,
+    },
+    BenchmarkPreset {
+        key: '3',
+        label: "c1 decode",
+        blurb: "Single-user (C1) decode tok/s across prose, STEM & code",
+        tone: PresetTone::Perf,
+        profile: "c1",
+        suite: "decode",
+        skip_gated: false,
+    },
+    BenchmarkPreset {
+        key: '4',
+        label: "standard",
+        blurb: "Full perf sweep (smoke, prefill, concurrency decode, mixed)",
+        tone: PresetTone::Perf,
+        profile: "standard",
+        suite: "all",
+        skip_gated: false,
+    },
+    BenchmarkPreset {
+        key: '5',
+        label: "tetris",
+        blurb: "One-shot unbounded HTML5/Canvas/Web Audio Tetris coding test",
+        tone: PresetTone::Eval,
+        profile: "standard",
+        suite: "tetris",
+        skip_gated: false,
+    },
+    BenchmarkPreset {
+        key: '6',
+        label: "hotel",
+        blurb: "100-room RGB cycling lights reasoning consistency eval",
+        tone: PresetTone::Eval,
+        profile: "standard",
+        suite: "hotel",
+        skip_gated: false,
+    },
+    BenchmarkPreset {
+        key: '7',
+        label: "lavd",
+        blurb: "167-row CSV ticket ledger context & arithmetic eval",
+        tone: PresetTone::Eval,
+        profile: "standard",
+        suite: "lavd",
+        skip_gated: false,
+    },
+    BenchmarkPreset {
+        key: '8',
+        label: "estonia",
+        blurb: "Long-context (~700K char) vendor-chain reasoning eval",
+        tone: PresetTone::Eval,
+        profile: "standard",
+        suite: "estonia",
+        skip_gated: false,
+    },
+    BenchmarkPreset {
+        key: '9',
+        label: "needle",
+        blurb: "8K-token synthetic needle retrieval via tool call",
+        tone: PresetTone::Eval,
+        profile: "standard",
+        suite: "needle-checksum",
+        skip_gated: false,
+    },
+    BenchmarkPreset {
+        key: '0',
+        label: "tool-eval",
+        blurb: "92 multi-turn agentic tool-calling scenarios",
+        tone: PresetTone::Eval,
+        profile: "standard",
+        suite: "tool-eval",
+        skip_gated: false,
+    },
+    BenchmarkPreset {
+        key: 's',
+        label: "speed-bench",
+        blurb: "NVIDIA SPEED-Bench: 11-domain MTP/specdec acceptance τ & tok/s",
+        tone: PresetTone::Speed,
+        profile: "quick",
+        suite: "speed-bench",
+        skip_gated: true,
+    },
+    BenchmarkPreset {
+        key: 't',
+        label: "speed-tp",
+        blurb: "NVIDIA SPEED-Bench Throughput: 1K–100K ISL × entropy × C",
+        tone: PresetTone::Speed,
+        profile: "quick",
+        suite: "speed-bench-throughput",
+        skip_gated: true,
+    },
+];

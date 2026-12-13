@@ -1,4 +1,23 @@
-use super::*;
+use std::collections::BTreeMap;
+use std::process::Stdio;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use serde_json::json;
+use tokio::io::AsyncReadExt;
+use tokio::process::Command;
+use tokio::sync::watch;
+
+use crate::api::App;
+use crate::ssh::{candidate_targets, load_orbit_addresses};
+use crate::sys::hostname_short;
+use crate::util::now_millis;
+
+use super::BOOT_PROBE_TIMEOUT;
+use super::types::{
+    MaintError, MaintJobKind, MaintNodeStatus, MaintRole, MaintState, MaintenanceJob,
+    NodeMaintState, PowerRequest, UpdateRequest,
+};
 
 fn is_valid_maint_node(s: &str) -> bool {
     !s.is_empty()
@@ -232,48 +251,15 @@ pub async fn start_update(
         MaintState::UpgradingController
     };
     let (cancel_tx, cancel_rx) = watch::channel(None);
-    let job = {
-        let mut inner = app.maint.inner.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(cur) = &inner.current {
-            if cur.state.is_active() {
-                return Err(MaintError::Conflict(format!(
-                    "maintenance job {} is already running ({})",
-                    cur.id, cur.state
-                )));
-            }
-            if cur.state == MaintState::AwaitingReboot {
-                return Err(MaintError::Conflict(format!(
-                    "maintenance job {} is awaiting reboot; confirm reboot, shutdown, or dismiss it first",
-                    cur.id
-                )));
-            }
-        }
-        let lease = app
-            .fleet_lease
-            .try_acquire("maintenance", "fleet upgrade")
-            .map_err(|h| {
-                MaintError::Conflict(format!("fleet is busy: {} ({})", h.owner, h.reason))
-            })?;
-        inner.next_id += 1;
-        let id = inner.next_id;
-        let job = MaintenanceJob {
-            id,
-            kind: MaintJobKind::Upgrade,
-            state: initial_state,
-            requested_by: key.to_owned(),
-            started_at: now_millis(),
-            finished_at: None,
-            any_needs_reboot: false,
-            any_failed: false,
-            error: None,
-            order,
-            nodes,
-        };
-        inner.current = Some(job.clone());
-        inner.cancel_tx = Some(cancel_tx);
-        inner.lease = Some(lease);
-        job
-    };
+    let job = app
+        .maint
+        .begin_upgrade_job(initial_state, key, order, nodes, cancel_tx, || {
+            app.fleet_lease
+                .try_acquire("maintenance", "fleet upgrade")
+                .map_err(|h| {
+                    MaintError::Conflict(format!("fleet is busy: {} ({})", h.owner, h.reason))
+                })
+        })?;
     app.maint.persist_latest();
     app.maint.emit_state(&job);
     audit_maint(app, &job, "maintenance_update_requested").await;
@@ -360,189 +346,159 @@ async fn dispatch_power(
 
     let local_short = hostname_short();
     let (cancel_tx, cancel_rx) = watch::channel(None);
-    let (job, peers, controller, audit_event, preempted, cancelled_verify) = {
-        let mut inner = app.maint.inner.lock().unwrap_or_else(|e| e.into_inner());
-        // Deliberate safety trade-off: even `ups_emergency` never kills an active
-        // `apt`/`fwupdmgr` OS or firmware upgrade mid-write, because interrupting a firmware
-        // flash or package transaction can brick a Spark. During a UPS outage, GPU workloads
-        // still unload immediately (minimizing battery draw) and `ups.rs` retries shutdown
-        // every 15 s until the active maintenance job reaches `awaiting_reboot` or finishes.
-        let mut cancelled_verify: Option<MaintenanceJob> = None;
-        if let Some(cur) = inner.current.as_mut()
-            && cur.state.is_active()
-        {
-            // Post-reboot readiness verification only polls SSH/boot_id (no firmware or package
-            // writes in flight), so an emergency UPS shutdown can cancel it synchronously and
-            // record its terminal Cancelled state before replacing `inner.current`.
-            if ups_emergency && cur.state == MaintState::VerifyingReboot {
-                cur.state = MaintState::Cancelled;
-                cur.finished_at = Some(now_millis());
-                cur.error = Some("preempted by ups-monitor emergency shutdown".to_owned());
-                cancelled_verify = Some(cur.clone());
-                if let Some(tx) = inner.cancel_tx.take() {
-                    let _ = tx.send(Some("ups-monitor".to_owned()));
+    let (job, cancelled_verify, (peers, controller, audit_event, preempted)) =
+        app.maint.begin_power_job(
+            ups_emergency,
+            cancel_tx,
+            |job| {
+                if job.any_failed && !req.force {
+                    return Err(MaintError::Conflict(format!(
+                        "one or more nodes failed during upgrade; review logs or pass force=true to {} anyway",
+                        action.label()
+                    )));
                 }
-                inner.lease = None;
-            } else {
-                return Err(MaintError::Conflict(format!(
-                    "maintenance job {} is already running ({})",
-                    cur.id, cur.state
-                )));
-            }
-        }
-
-        if let Some(job) = inner
-            .current
-            .as_mut()
-            .filter(|j| j.state == MaintState::AwaitingReboot)
-        {
-            if job.any_failed && !req.force {
-                return Err(MaintError::Conflict(format!(
-                    "one or more nodes failed during upgrade; review logs or pass force=true to {} anyway",
-                    action.label()
-                )));
-            }
-            let selected: Vec<String> = if req.nodes.is_empty() {
-                job.order
-                    .iter()
-                    .filter(|n| {
-                        job.nodes.get(*n).is_some_and(|st| {
-                            st.status == MaintNodeStatus::Upgraded
-                                || (req.force && st.status == MaintNodeStatus::Failed)
-                        })
-                    })
-                    .cloned()
-                    .collect()
-            } else {
-                let mut validated = Vec::with_capacity(req.nodes.len());
-                for raw in &req.nodes {
-                    let trimmed = raw.trim();
-                    if !is_valid_maint_node(trimmed) {
-                        return Err(MaintError::BadRequest(format!("invalid node name '{raw}'")));
-                    }
-                    let Some(st) = job.nodes.get(trimmed) else {
-                        return Err(MaintError::BadRequest(format!(
-                            "node '{trimmed}' was not part of maintenance job {}",
-                            job.id
-                        )));
-                    };
-                    let eligible = st.status == MaintNodeStatus::Upgraded
-                        || (req.force && st.status == MaintNodeStatus::Failed);
-                    if !eligible {
-                        return Err(MaintError::Conflict(format!(
-                            "node '{trimmed}' is {} (not eligible for {})",
-                            st.status,
-                            action.label()
-                        )));
-                    }
-                    if !validated
+                let selected: Vec<String> = if req.nodes.is_empty() {
+                    job.order
                         .iter()
-                        .any(|existing: &String| existing == trimmed)
-                    {
-                        validated.push(trimmed.to_owned());
+                        .filter(|n| {
+                            job.nodes.get(*n).is_some_and(|st| {
+                                st.status == MaintNodeStatus::Upgraded
+                                    || (req.force && st.status == MaintNodeStatus::Failed)
+                            })
+                        })
+                        .cloned()
+                        .collect()
+                } else {
+                    let mut validated = Vec::with_capacity(req.nodes.len());
+                    for raw in &req.nodes {
+                        let trimmed = raw.trim();
+                        if !is_valid_maint_node(trimmed) {
+                            return Err(MaintError::BadRequest(format!(
+                                "invalid node name '{raw}'"
+                            )));
+                        }
+                        let Some(st) = job.nodes.get(trimmed) else {
+                            return Err(MaintError::BadRequest(format!(
+                                "node '{trimmed}' was not part of maintenance job {}",
+                                job.id
+                            )));
+                        };
+                        let eligible = st.status == MaintNodeStatus::Upgraded
+                            || (req.force && st.status == MaintNodeStatus::Failed);
+                        if !eligible {
+                            return Err(MaintError::Conflict(format!(
+                                "node '{trimmed}' is {} (not eligible for {})",
+                                st.status,
+                                action.label()
+                            )));
+                        }
+                        if !validated
+                            .iter()
+                            .any(|existing: &String| existing == trimmed)
+                        {
+                            validated.push(trimmed.to_owned());
+                        }
                     }
+                    validated
+                };
+                if selected.is_empty() {
+                    return Err(MaintError::BadRequest(format!(
+                        "no eligible nodes selected for {}",
+                        action.label()
+                    )));
                 }
-                validated
-            };
-            if selected.is_empty() {
-                return Err(MaintError::BadRequest(format!(
-                    "no eligible nodes selected for {}",
-                    action.label()
-                )));
-            }
 
-            let (peers, controller) = plan_node_order(&selected, &local_short);
-            let (lease, preempted) = if ups_emergency {
-                let (guard, prev) = app
-                    .fleet_lease
-                    .preempt("maintenance", format!("fleet {} (UPS)", action.label()));
-                if let Some(ref prev) = prev {
-                    tracing::warn!(
-                        prev_owner = prev.owner,
-                        prev_reason = %prev.reason,
-                        "UPS emergency shutdown preempted active fleet lease"
-                    );
-                }
-                (guard, prev)
-            } else {
-                let guard = app
-                    .fleet_lease
-                    .try_acquire("maintenance", format!("fleet {}", action.label()))
-                    .map_err(|h| {
-                        MaintError::Conflict(format!("fleet is busy: {} ({})", h.owner, h.reason))
-                    })?;
-                (guard, None)
-            };
-            job.kind = action.job_kind();
-            job.requested_by = key.to_owned();
-            job.state = if !peers.is_empty() {
-                action.peers_state()
-            } else {
-                action.controller_state()
-            };
-            let snap = job.clone();
-            inner.cancel_tx = Some(cancel_tx);
-            inner.lease = Some(lease);
-            let ev = match action {
-                PowerAction::Reboot => "maintenance_reboot_confirmed",
-                PowerAction::Shutdown => "maintenance_shutdown_confirmed",
-            };
-            (snap, peers, controller, ev, preempted, cancelled_verify)
-        } else {
-            // Standalone fleet or per-node reboot/shutdown (decoupled from OS upgrade).
-            let (peers, controller) = resolve_target_nodes(app, &req.nodes, &local_short)?;
-            let (lease, preempted) = if ups_emergency {
-                let (guard, prev) = app
-                    .fleet_lease
-                    .preempt("maintenance", format!("fleet {} (UPS)", action.label()));
-                if let Some(ref prev) = prev {
-                    tracing::warn!(
-                        prev_owner = prev.owner,
-                        prev_reason = %prev.reason,
-                        "UPS emergency shutdown preempted active fleet lease"
-                    );
-                }
-                (guard, prev)
-            } else {
-                let guard = app
-                    .fleet_lease
-                    .try_acquire("maintenance", format!("fleet {}", action.label()))
-                    .map_err(|h| {
-                        MaintError::Conflict(format!("fleet is busy: {} ({})", h.owner, h.reason))
-                    })?;
-                (guard, None)
-            };
-            let (order, nodes) = build_node_states(&peers, controller.as_ref());
-            inner.next_id += 1;
-            let id = inner.next_id;
-            let initial_state = if !peers.is_empty() {
-                action.peers_state()
-            } else {
-                action.controller_state()
-            };
-            let job = MaintenanceJob {
-                id,
-                kind: action.job_kind(),
-                state: initial_state,
-                requested_by: key.to_owned(),
-                started_at: now_millis(),
-                finished_at: None,
-                any_needs_reboot: false,
-                any_failed: false,
-                error: None,
-                order,
-                nodes,
-            };
-            inner.current = Some(job.clone());
-            inner.cancel_tx = Some(cancel_tx);
-            inner.lease = Some(lease);
-            let ev = match action {
-                PowerAction::Reboot => "maintenance_reboot_requested",
-                PowerAction::Shutdown => "maintenance_shutdown_requested",
-            };
-            (job, peers, controller, ev, preempted, cancelled_verify)
-        }
-    };
+                let (peers, controller) = plan_node_order(&selected, &local_short);
+                let (lease, preempted) = if ups_emergency {
+                    let (guard, prev) = app
+                        .fleet_lease
+                        .preempt("maintenance", format!("fleet {} (UPS)", action.label()));
+                    if let Some(ref prev) = prev {
+                        tracing::warn!(
+                            prev_owner = prev.owner,
+                            prev_reason = %prev.reason,
+                            "UPS emergency shutdown preempted active fleet lease"
+                        );
+                    }
+                    (guard, prev)
+                } else {
+                    let guard = app
+                        .fleet_lease
+                        .try_acquire("maintenance", format!("fleet {}", action.label()))
+                        .map_err(|h| {
+                            MaintError::Conflict(format!(
+                                "fleet is busy: {} ({})",
+                                h.owner, h.reason
+                            ))
+                        })?;
+                    (guard, None)
+                };
+                job.kind = action.job_kind();
+                job.requested_by = key.to_owned();
+                job.state = if !peers.is_empty() {
+                    action.peers_state()
+                } else {
+                    action.controller_state()
+                };
+                let ev = match action {
+                    PowerAction::Reboot => "maintenance_reboot_confirmed",
+                    PowerAction::Shutdown => "maintenance_shutdown_confirmed",
+                };
+                Ok((lease, (peers, controller, ev, preempted)))
+            },
+            |id| {
+                // Standalone fleet or per-node reboot/shutdown (decoupled from OS upgrade).
+                let (peers, controller) = resolve_target_nodes(app, &req.nodes, &local_short)?;
+                let (lease, preempted) = if ups_emergency {
+                    let (guard, prev) = app
+                        .fleet_lease
+                        .preempt("maintenance", format!("fleet {} (UPS)", action.label()));
+                    if let Some(ref prev) = prev {
+                        tracing::warn!(
+                            prev_owner = prev.owner,
+                            prev_reason = %prev.reason,
+                            "UPS emergency shutdown preempted active fleet lease"
+                        );
+                    }
+                    (guard, prev)
+                } else {
+                    let guard = app
+                        .fleet_lease
+                        .try_acquire("maintenance", format!("fleet {}", action.label()))
+                        .map_err(|h| {
+                            MaintError::Conflict(format!(
+                                "fleet is busy: {} ({})",
+                                h.owner, h.reason
+                            ))
+                        })?;
+                    (guard, None)
+                };
+                let (order, nodes) = build_node_states(&peers, controller.as_ref());
+                let initial_state = if !peers.is_empty() {
+                    action.peers_state()
+                } else {
+                    action.controller_state()
+                };
+                let job = MaintenanceJob {
+                    id,
+                    kind: action.job_kind(),
+                    state: initial_state,
+                    requested_by: key.to_owned(),
+                    started_at: now_millis(),
+                    finished_at: None,
+                    any_needs_reboot: false,
+                    any_failed: false,
+                    error: None,
+                    order,
+                    nodes,
+                };
+                let ev = match action {
+                    PowerAction::Reboot => "maintenance_reboot_requested",
+                    PowerAction::Shutdown => "maintenance_shutdown_requested",
+                };
+                Ok((job, lease, (peers, controller, ev, preempted)))
+            },
+        )?;
 
     if let Some(prev_verify) = cancelled_verify {
         app.maint.emit_state(&prev_verify);
@@ -885,11 +841,7 @@ async fn capture_pre_boot_ids(app: &Arc<App>, id: u64, peers: &[String], control
 /// was in flight (`rebooting_controller` or `verifying_reboot` in `state_dir/maintenance.json`).
 /// Idempotent — safe to call once at startup (or in tests).
 pub fn resume_pending_verification(app: Arc<App>) {
-    let pending_id = {
-        let mut inner = app.maint.inner.lock().unwrap_or_else(|e| e.into_inner());
-        inner.pending_verify.take()
-    };
-    let Some(id) = pending_id else {
+    let Some(id) = app.maint.take_pending_verify() else {
         return;
     };
 
@@ -911,16 +863,11 @@ pub fn resume_pending_verification(app: Arc<App>) {
     }
 
     let (cancel_tx, cancel_rx) = watch::channel(None);
-    {
-        let mut inner = app.maint.inner.lock().unwrap_or_else(|e| e.into_inner());
-        inner.cancel_tx = Some(cancel_tx);
-        if inner.lease.is_none() {
-            inner.lease = app
-                .fleet_lease
-                .try_acquire("maintenance", "verifying fleet reboot")
-                .ok();
-        }
-    }
+    app.maint.attach_verify_session(cancel_tx, || {
+        app.fleet_lease
+            .try_acquire("maintenance", "verifying fleet reboot")
+            .ok()
+    });
     tokio::spawn(run_reboot_verification(app, id, cancel_rx));
 }
 
@@ -1336,7 +1283,7 @@ async fn run_node_command(
             }
             Ok(crate::proc_runner::RunOutcome::Cancelled(_)) => Err("cancelled".to_owned()),
             Err(e) => {
-                final_outcome = Err(e);
+                final_outcome = Err(e.to_string());
                 break;
             }
         };

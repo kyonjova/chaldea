@@ -1,4 +1,24 @@
-use super::*;
+use std::collections::VecDeque;
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use serde_json::{Value, json};
+use tokio::process::Command;
+use tokio::sync::{broadcast, watch};
+
+use crate::api::App;
+use crate::proc_runner::{RunError, RunOutcome, run_streaming};
+use crate::util::now_millis;
+
+use super::report::parse_astrolabe_report;
+use super::types::{
+    BenchError, BenchmarkEvent, BenchmarkRequest, BenchmarkRun, BenchmarkState, BenchmarkSummary,
+    ParsedBenchmarkResults, ValidatedRequest, validate_request,
+};
+use super::{HISTORY_LIMIT, LOG_LINES};
 
 #[derive(Default)]
 struct BenchState {
@@ -505,7 +525,19 @@ async fn execute(app: Arc<App>, run: BenchmarkRun, mut cancel: watch::Receiver<O
                 audit_bench(&app, &done, "benchmark_finished").await;
             }
         }
-        Err(err) => {
+        Err(RunError::Spawn(err)) => {
+            if let Some(done) = app.bench.finish(
+                id,
+                BenchmarkState::Failed,
+                Some(format!("cannot run astrolabe: {err}")),
+                None,
+                None,
+                None,
+            ) {
+                audit_bench(&app, &done, "benchmark_finished").await;
+            }
+        }
+        Err(RunError::Wait(err)) => {
             if let Some(done) = app.bench.finish(
                 id,
                 BenchmarkState::Failed,

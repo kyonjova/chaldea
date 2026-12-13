@@ -1,4 +1,11 @@
-use super::*;
+use serde_json::Value;
+
+use super::types::{
+    ParsedBenchmarkResults, ParsedDecode, ParsedEvalProfile, ParsedMixed, ParsedPrefill,
+    ParsedSmoke, ParsedSpeedBench, ParsedSpeedBenchCategory, ParsedSpeedBenchThroughputCell,
+    ParsedTetris, ParsedToolEval, ParsedToolEvalCapability, ParsedToolEvalCategory,
+    ParsedToolEvalNotPassed,
+};
 
 /// Extract a typed, UI-ready summary from a raw `AstrolabeReport` JSON document (v0.1.0–v0.1.6+).
 pub fn parse_astrolabe_report(report: &Value) -> ParsedBenchmarkResults {
