@@ -4,9 +4,7 @@ use super::*;
 async fn maintenance_pauses_at_reboot_gate_and_reboots_only_after_confirm() {
     use std::os::unix::fs::PermissionsExt;
 
-    let dir = std::env::temp_dir().join(format!("chaldea-maint-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = temp_test_dir("maint");
     let reboot_flag = dir.join("rebooted.flag");
     let fake_helper = dir.join("fake-spark-update");
     std::fs::write(
@@ -31,53 +29,39 @@ async fn maintenance_pauses_at_reboot_gate_and_reboots_only_after_confirm() {
     .unwrap();
     std::fs::set_permissions(&fake_helper, std::fs::Permissions::from_mode(0o755)).unwrap();
 
-    let mut keys = Keys::open(&dir).unwrap();
-    let secret = keys.create("aurora").unwrap();
-    let flare = Flare::cli(
-        PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fake-flare")),
-        Some("sparks".into()),
-        Vec::new(),
-    );
     let local_node = crate::sys::hostname_short();
-    let mut config = Config::default();
-    config.maintenance.upgrade_cmd = vec![fake_helper.display().to_string(), "upgrade".into()];
-    config.maintenance.reboot_cmd = vec![fake_helper.display().to_string(), "reboot".into()];
-    config.maintenance.verify_reboot_timeout_seconds = 0;
-    config.maintenance.nodes = vec![local_node.clone()];
-
     // Store with a serving model verifies busy refusal unless `force=true`.
-    let store = Arc::new(crate::metrics::tests::recorded());
-    let app = Arc::new(App::new(
-        config,
-        flare,
-        store,
-        keys,
-        None,
-        dir.join("state"),
-    ));
-    let router = router(app);
+    let ta = TestApp::builder("maint")
+        .dir(dir.clone())
+        .recorded_metrics()
+        .with_config(|config| {
+            config.maintenance.upgrade_cmd =
+                vec![fake_helper.display().to_string(), "upgrade".into()];
+            config.maintenance.reboot_cmd =
+                vec![fake_helper.display().to_string(), "reboot".into()];
+            config.maintenance.verify_reboot_timeout_seconds = 0;
+            config.maintenance.nodes = vec![local_node.clone()];
+        })
+        .build();
+    let (router, secret) = (&ta.router, &ta.key);
 
-    let (status, _) = post_json(&router, "/api/maintenance/update", &secret, "{}").await;
+    let (status, _) = post_json(router, "/api/maintenance/update", secret, "{}").await;
     assert_eq!(status, StatusCode::CONFLICT);
 
     let (status, body) = post_json(
-        &router,
+        router,
         "/api/maintenance/update",
-        &secret,
+        secret,
         r#"{"force":true}"#,
     )
     .await;
     assert_eq!(status, StatusCode::ACCEPTED, "{body}");
 
-    let mut job = Value::Null;
-    for _ in 0..80 {
-        let (_, body) = get_json(&router, "/api/maintenance", Some(&secret)).await;
-        if body["job"]["state"] == "awaiting_reboot" {
-            job = body["job"].clone();
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(25)).await;
-    }
+    let job = wait_for_json(router, "/api/maintenance", Some(secret), |body| {
+        body["job"]["state"] == "awaiting_reboot"
+    })
+    .await["job"]
+        .clone();
     assert_eq!(job["state"], "awaiting_reboot", "{job}");
     assert_eq!(job["any_needs_reboot"], true);
     assert_eq!(job["nodes"][&local_node]["status"], "upgraded");
@@ -88,22 +72,19 @@ async fn maintenance_pauses_at_reboot_gate_and_reboots_only_after_confirm() {
 
     // Explicitly confirm reboot.
     let (status, body) = post_json(
-        &router,
+        router,
         "/api/maintenance/reboot",
-        &secret,
+        secret,
         r#"{"force":true}"#,
     )
     .await;
     assert_eq!(status, StatusCode::ACCEPTED, "{body}");
 
-    for _ in 0..80 {
-        let (_, body) = get_json(&router, "/api/maintenance", Some(&secret)).await;
-        if body["job"]["state"] == "succeeded" {
-            job = body["job"].clone();
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(25)).await;
-    }
+    let job = wait_for_json(router, "/api/maintenance", Some(secret), |body| {
+        body["job"]["state"] == "succeeded"
+    })
+    .await["job"]
+        .clone();
     assert_eq!(job["state"], "succeeded", "{job}");
     assert_eq!(job["kind"], "reboot", "{job}");
     assert_eq!(job["nodes"][&local_node]["status"], "rebooted");
@@ -111,34 +92,29 @@ async fn maintenance_pauses_at_reboot_gate_and_reboots_only_after_confirm() {
 
     // Dismiss path check: start another update and dismiss without rebooting.
     let (status, _) = post_json(
-        &router,
+        router,
         "/api/maintenance/update",
-        &secret,
+        secret,
         r#"{"force":true}"#,
     )
     .await;
     assert_eq!(status, StatusCode::ACCEPTED);
-    for _ in 0..80 {
-        let (_, body) = get_json(&router, "/api/maintenance", Some(&secret)).await;
-        if body["job"]["state"] == "awaiting_reboot" {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(25)).await;
-    }
-    let (status, body) = post_json(&router, "/api/maintenance/dismiss", &secret, "").await;
+    wait_for_json(router, "/api/maintenance", Some(secret), |body| {
+        body["job"]["state"] == "awaiting_reboot"
+    })
+    .await;
+    let (status, body) = post_json(router, "/api/maintenance/dismiss", secret, "").await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body["job"]["state"], "completed_no_reboot");
 
-    let _ = std::fs::remove_dir_all(&dir);
+    ta.cleanup();
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn standalone_reboot_and_shutdown_enforce_scopes_busy_guard_and_post_upgrade_shutdown() {
     use std::os::unix::fs::PermissionsExt;
 
-    let dir = std::env::temp_dir().join(format!("chaldea-power-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = temp_test_dir("power");
     let reboot_flag = dir.join("rebooted");
     let shutdown_flag = dir.join("shutdown");
     let fake_helper = dir.join("fake-spark-update");
@@ -162,37 +138,27 @@ async fn standalone_reboot_and_shutdown_enforce_scopes_busy_guard_and_post_upgra
     .unwrap();
     std::fs::set_permissions(&fake_helper, std::fs::Permissions::from_mode(0o755)).unwrap();
 
-    let mut keys = Keys::open(&dir).unwrap();
-    let ctrl_secret = keys
-        .create_with_options("ops", KeyScope::Control, None)
-        .unwrap();
-    let admin_secret = keys
-        .create_with_options("boss", KeyScope::Admin, None)
-        .unwrap();
-    let flare = Flare::cli(
-        PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fake-flare")),
-        Some("sparks".into()),
-        Vec::new(),
-    );
     let local_node = crate::sys::hostname_short();
-    let mut config = Config::default();
-    config.maintenance.upgrade_cmd = vec![fake_helper.display().to_string(), "upgrade".into()];
-    config.maintenance.reboot_cmd = vec![fake_helper.display().to_string(), "reboot".into()];
-    config.maintenance.shutdown_cmd = vec![fake_helper.display().to_string(), "shutdown".into()];
-    config.maintenance.verify_reboot_timeout_seconds = 0;
-    config.maintenance.nodes = vec![local_node.clone()];
-
     // Recorded store has an active serving model to verify busy guards.
-    let store = Arc::new(crate::metrics::tests::recorded());
-    let app = Arc::new(App::new(
-        config,
-        flare,
-        store,
-        keys,
-        None,
-        dir.join("state"),
-    ));
-    let router = router(app);
+    let ta = TestApp::builder("power")
+        .dir(dir.clone())
+        .recorded_metrics()
+        .scoped_key("ops", KeyScope::Control)
+        .scoped_key("boss", KeyScope::Admin)
+        .with_config(|config| {
+            config.maintenance.upgrade_cmd =
+                vec![fake_helper.display().to_string(), "upgrade".into()];
+            config.maintenance.reboot_cmd =
+                vec![fake_helper.display().to_string(), "reboot".into()];
+            config.maintenance.shutdown_cmd =
+                vec![fake_helper.display().to_string(), "shutdown".into()];
+            config.maintenance.verify_reboot_timeout_seconds = 0;
+            config.maintenance.nodes = vec![local_node.clone()];
+        })
+        .build();
+    let ctrl_secret = ta.key("ops").to_owned();
+    let admin_secret = ta.key("boss").to_owned();
+    let router = ta.router.clone();
 
     // 1. Control scope is forbidden on shutdown and reboot.
     let (status, _) = post_json(&router, "/api/maintenance/shutdown", &ctrl_secret, "{}").await;
@@ -216,15 +182,11 @@ async fn standalone_reboot_and_shutdown_enforce_scopes_busy_guard_and_post_upgra
     .await;
     assert_eq!(status, StatusCode::ACCEPTED, "{body}");
     assert_eq!(body["job"]["kind"], "reboot");
-    let mut job = Value::Null;
-    for _ in 0..80 {
-        let (_, b) = get_json(&router, "/api/maintenance", Some(&admin_secret)).await;
-        if b["job"]["state"] == "succeeded" {
-            job = b["job"].clone();
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(25)).await;
-    }
+    let job = wait_for_json(&router, "/api/maintenance", Some(&admin_secret), |b| {
+        b["job"]["state"] == "succeeded"
+    })
+    .await["job"]
+        .clone();
     assert_eq!(job["state"], "succeeded", "{job}");
     assert_eq!(job["kind"], "reboot", "{job}");
     assert_eq!(job["nodes"][&local_node]["status"], "rebooted");
@@ -240,14 +202,11 @@ async fn standalone_reboot_and_shutdown_enforce_scopes_busy_guard_and_post_upgra
     .await;
     assert_eq!(status, StatusCode::ACCEPTED, "{body}");
     assert_eq!(body["job"]["kind"], "shutdown");
-    for _ in 0..80 {
-        let (_, b) = get_json(&router, "/api/maintenance", Some(&admin_secret)).await;
-        if b["job"]["state"] == "succeeded" {
-            job = b["job"].clone();
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(25)).await;
-    }
+    let job = wait_for_json(&router, "/api/maintenance", Some(&admin_secret), |b| {
+        b["job"]["state"] == "succeeded"
+    })
+    .await["job"]
+        .clone();
     assert_eq!(job["state"], "succeeded", "{job}");
     assert_eq!(job["nodes"][&local_node]["status"], "shutdown");
     assert!(shutdown_flag.exists());
@@ -262,13 +221,10 @@ async fn standalone_reboot_and_shutdown_enforce_scopes_busy_guard_and_post_upgra
     )
     .await;
     assert_eq!(status, StatusCode::ACCEPTED);
-    for _ in 0..80 {
-        let (_, b) = get_json(&router, "/api/maintenance", Some(&admin_secret)).await;
-        if b["job"]["state"] == "awaiting_reboot" {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(25)).await;
-    }
+    wait_for_json(&router, "/api/maintenance", Some(&admin_secret), |b| {
+        b["job"]["state"] == "awaiting_reboot"
+    })
+    .await;
     let (status, body) = post_json(
         &router,
         "/api/maintenance/shutdown",
@@ -278,20 +234,17 @@ async fn standalone_reboot_and_shutdown_enforce_scopes_busy_guard_and_post_upgra
     .await;
     assert_eq!(status, StatusCode::ACCEPTED, "{body}");
     assert_eq!(body["job"]["kind"], "shutdown", "{body}");
-    for _ in 0..80 {
-        let (_, b) = get_json(&router, "/api/maintenance", Some(&admin_secret)).await;
-        if b["job"]["state"] == "succeeded" {
-            job = b["job"].clone();
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(25)).await;
-    }
+    let job = wait_for_json(&router, "/api/maintenance", Some(&admin_secret), |b| {
+        b["job"]["state"] == "succeeded"
+    })
+    .await["job"]
+        .clone();
     assert_eq!(job["state"], "succeeded", "{job}");
     assert_eq!(job["kind"], "shutdown", "{job}");
     assert_eq!(job["nodes"][&local_node]["status"], "shutdown");
     assert!(shutdown_flag.exists());
 
-    let _ = std::fs::remove_dir_all(&dir);
+    ta.cleanup();
 }
 
 #[tokio::test]
@@ -343,45 +296,35 @@ async fn fleet_flare_update_routes_enforce_scopes_atomic_rollback_and_parity() {
     .unwrap();
     std::fs::set_permissions(&helper_script, std::fs::Permissions::from_mode(0o755)).unwrap();
 
-    let mut keys = Keys::open(&dir).unwrap();
-    let read_secret = keys
-        .create_with_options("ro", KeyScope::Read, None)
-        .unwrap();
-    let ctrl_secret = keys
-        .create_with_options("ctl", KeyScope::Control, None)
-        .unwrap();
-    let admin_secret = keys
-        .create_with_options("adm", KeyScope::Admin, None)
-        .unwrap();
-
     let local = crate::sys::hostname_short();
-    let mut config = Config::default();
-    config.maintenance.nodes = vec![local.clone()];
-    config.flare_update = crate::flare_update::FlareUpdateConfig {
-        enabled: true,
-        helper_cmd: vec![helper_script.to_string_lossy().into_owned()],
-        core_repo_url: "https://github.com/kyonjova/flare-local-inference.git".into(),
-        core_branch: "develop".into(),
-        skip_ls_remote: true,
-        ..crate::flare_update::FlareUpdateConfig::default()
-    };
-
-    let flare = Flare {
-        program: PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fake-flare"),
-        cluster: None,
-        environment: vec![("FAKE_FLARE_STATE".into(), state_dir.display().to_string())],
-        backend: crate::config::OrbitBackend::Cli,
-        wire: None,
-    };
-    let app = Arc::new(App::new(
-        config,
-        flare,
-        Arc::new(Store::new()),
-        keys,
-        Some("flare 0.4.0".into()),
-        state_dir.clone(),
-    ));
-    let router = router(app.clone());
+    let ta = TestApp::builder("flare-update-api")
+        .dir(dir.clone())
+        .state_dir(state_dir.clone())
+        .with_rbac_keys()
+        .flare_version("flare 0.4.0")
+        .flare(Flare {
+            program: fake_flare_path(),
+            cluster: None,
+            environment: vec![("FAKE_FLARE_STATE".into(), state_dir.display().to_string())],
+            backend: crate::config::OrbitBackend::Cli,
+            wire: None,
+        })
+        .with_config(|config| {
+            config.maintenance.nodes = vec![local.clone()];
+            config.flare_update = crate::flare_update::FlareUpdateConfig {
+                enabled: true,
+                helper_cmd: vec![helper_script.to_string_lossy().into_owned()],
+                core_repo_url: "https://github.com/kyonjova/flare-local-inference.git".into(),
+                core_branch: "develop".into(),
+                skip_ls_remote: true,
+                ..crate::flare_update::FlareUpdateConfig::default()
+            };
+        })
+        .build();
+    let read_secret = ta.key("read").to_owned();
+    let ctrl_secret = ta.key("control").to_owned();
+    let admin_secret = ta.key("admin").to_owned();
+    let router = ta.router.clone();
 
     // 1. Scope checks: GET allowed at read; config/start require admin; verify requires control.
     let (st, snap) = get_json(&router, "/api/flare-update", Some(&read_secret)).await;
@@ -443,15 +386,11 @@ async fn fleet_flare_update_routes_enforce_scopes_atomic_rollback_and_parity() {
     let (st, started) = post_json(&router, "/api/flare-update/start", &admin_secret, "{}").await;
     assert_eq!(st, StatusCode::ACCEPTED, "{started}");
 
-    let mut final_fail = serde_json::Value::Null;
-    for _ in 0..80 {
-        let (_, cur) = get_json(&router, "/api/flare-update", Some(&read_secret)).await;
-        if cur["job"]["state"] == "failed" {
-            final_fail = cur["job"].clone();
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(25)).await;
-    }
+    let final_fail = wait_for_json(&router, "/api/flare-update", Some(&read_secret), |cur| {
+        cur["job"]["state"] == "failed"
+    })
+    .await["job"]
+        .clone();
     assert_eq!(final_fail["state"], "failed", "{final_fail}");
     assert_eq!(final_fail["agents_untouched"], true);
     assert!(
@@ -464,15 +403,11 @@ async fn fleet_flare_update_routes_enforce_scopes_atomic_rollback_and_parity() {
     let (st, started2) = post_json(&router, "/api/flare-update/start", &admin_secret, "{}").await;
     assert_eq!(st, StatusCode::ACCEPTED, "{started2}");
 
-    let mut final_ok = serde_json::Value::Null;
-    for _ in 0..80 {
-        let (_, cur) = get_json(&router, "/api/flare-update", Some(&read_secret)).await;
-        if cur["job"]["state"] == "succeeded" || cur["job"]["state"] == "failed" {
-            final_ok = cur["job"].clone();
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(25)).await;
-    }
+    let final_ok = wait_for_json(&router, "/api/flare-update", Some(&read_secret), |cur| {
+        cur["job"]["state"] == "succeeded" || cur["job"]["state"] == "failed"
+    })
+    .await["job"]
+        .clone();
     assert_eq!(final_ok["state"], "succeeded", "{final_ok}");
     assert_eq!(final_ok["agents_untouched"], false);
     assert_eq!(final_ok["parity_ok"], true);
@@ -558,33 +493,20 @@ async fn audit_hardening_fleet_lease_blocks_cross_subsystem_races() {
     std::fs::create_dir_all(&models_dir).unwrap();
     std::fs::write(cores_dir.join("alpha-core/model.safetensors"), "ok").unwrap();
 
-    let mut keys = Keys::open(&dir).unwrap();
-    let secret = keys.create("admin").unwrap();
-    let flare = Flare::cli(
-        PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fake-flare")),
-        Some("sparks".into()),
-        vec![(
+    let ta = TestApp::builder("api-lease")
+        .dir(dir.clone())
+        .flare(fake_flare(vec![(
             "FAKE_FLARE_STATE".to_owned(),
             dir.join("cluster").display().to_string(),
-        )],
-    );
-    let mut config = Config {
-        pre_start: vec!["/bin/true".into()],
-        ..Config::default()
-    };
-    config.catalog.cores_dir = Some(cores_dir.clone());
-    config.catalog.models_dir = models_dir.clone();
-    config.flare_update.enabled = true;
-
-    let app_arc = Arc::new(App::new(
-        config,
-        flare,
-        Arc::new(Store::new()),
-        keys,
-        None,
-        dir.join("state"),
-    ));
-    let r = router(app_arc.clone());
+        )]))
+        .with_config(|config| {
+            config.pre_start = vec!["/bin/true".into()];
+            config.catalog.cores_dir = Some(cores_dir.clone());
+            config.catalog.models_dir = models_dir.clone();
+            config.flare_update.enabled = true;
+        })
+        .build();
+    let (app_arc, r, secret) = (ta.app.clone(), ta.router.clone(), ta.key.clone());
 
     // Hold the FleetLease from a simulated maintenance job: all competing mutators MUST return 409.
     let lease = app_arc
@@ -668,18 +590,9 @@ async fn audit_hardening_run_logged_does_not_wedge_on_detached_stdout_descendant
     let (st, body) = post_json(&r, "/api/cluster/purge", &secret, "{}").await;
     assert_eq!(st, StatusCode::ACCEPTED, "{body}");
 
-    let mut final_state = String::new();
-    for _ in 0..120 {
-        let (_, op) = get_json(&r, "/api/operation", Some(&secret)).await;
-        let state = op["operation"]["state"].as_str().unwrap_or("").to_owned();
-        if state != "running" {
-            final_state = state;
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
+    let op = finished(&r, &secret).await;
     let elapsed = started.elapsed();
-    assert_eq!(final_state, "succeeded");
+    assert_eq!(op["state"], "succeeded");
     assert!(
         elapsed < Duration::from_secs(6),
         "run_logged wedged waiting on detached descendant stdout ({elapsed:?})"
@@ -961,13 +874,6 @@ async fn post_reboot_verification_polls_boot_id_resumes_after_restart_and_times_
 
     // 1. Live in-process reboot -> verifying_reboot -> fresh boot ID -> succeeded + verified.
     std::fs::write(dir.join("autoflip"), "1").unwrap();
-    let mut keys = Keys::open(&dir).unwrap();
-    let secret = keys.create("admin").unwrap();
-    let flare = Flare::cli(
-        PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fake-flare")),
-        Some("sparks".into()),
-        Vec::new(),
-    );
     let mut config = Config::default();
     config.maintenance.reboot_cmd = vec![reboot_script.display().to_string()];
     config.maintenance.shutdown_cmd = vec![shutdown_script.display().to_string()];
@@ -976,27 +882,20 @@ async fn post_reboot_verification_polls_boot_id_resumes_after_restart_and_times_
     config.maintenance.verify_reboot_poll_seconds = 1;
     config.maintenance.nodes = vec![local_node.clone()];
 
-    let app = Arc::new(App::new(
-        config.clone(),
-        flare.clone(),
-        Arc::new(Store::new()),
-        keys,
-        None,
-        state_dir.clone(),
-    ));
-    let r = router(app.clone());
-    let (st, started) = post_json(&r, "/api/maintenance/reboot", &secret, "{}").await;
+    let ta1 = TestApp::builder("reboot-verify")
+        .dir(dir.clone())
+        .state_dir(state_dir.clone())
+        .config(config.clone())
+        .build();
+    let secret = ta1.key.clone();
+    let (st, started) = post_json(&ta1.router, "/api/maintenance/reboot", &secret, "{}").await;
     assert_eq!(st, StatusCode::ACCEPTED, "{started}");
 
-    let mut done_job = Value::Null;
-    for _ in 0..80 {
-        let (_, body) = get_json(&r, "/api/maintenance", Some(&secret)).await;
-        if body["job"]["state"] == "succeeded" || body["job"]["state"] == "failed" {
-            done_job = body["job"].clone();
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
+    let done_job = wait_for_json(&ta1.router, "/api/maintenance", Some(&secret), |body| {
+        body["job"]["state"] == "succeeded" || body["job"]["state"] == "failed"
+    })
+    .await["job"]
+        .clone();
     assert_eq!(done_job["state"], "succeeded", "{done_job}");
     assert_eq!(done_job["nodes"][&local_node]["status"], "verified");
     assert_eq!(done_job["nodes"][&local_node]["pre_boot_id"], "boot-uuid-1");
@@ -1004,7 +903,7 @@ async fn post_reboot_verification_polls_boot_id_resumes_after_restart_and_times_
         done_job["nodes"][&local_node]["verified_boot_id"],
         "boot-uuid-2"
     );
-    assert!(app.fleet_lease.current().is_none());
+    assert!(ta1.app.fleet_lease.current().is_none());
 
     // 2. Simulated controller restart while persisted state is `rebooting_controller` ->
     //    automatically resumes in `verifying_reboot` and completes once fresh boot ID is observed.
@@ -1038,30 +937,27 @@ async fn post_reboot_verification_polls_boot_id_resumes_after_restart_and_times_
     crate::config::write_atomic_json_0600(&state_dir.join("maintenance.json"), &rebooting_snap)
         .unwrap();
 
-    let keys2 = Keys::open(&dir).unwrap();
-    let app2 = Arc::new(App::new(
-        config.clone(),
-        flare.clone(),
-        Arc::new(Store::new()),
-        keys2,
-        None,
-        state_dir.clone(),
-    ));
+    let ta2 = TestApp::builder("reboot-verify-2")
+        .dir(dir.clone())
+        .state_dir(state_dir.clone())
+        .config(config.clone())
+        .build();
+    let app2 = ta2.app.clone();
     assert_eq!(
         app2.maint.snapshot().unwrap().state,
         crate::maint::MaintState::VerifyingReboot
     );
     crate::maint::resume_pending_verification(app2.clone());
-    let mut resumed = None;
-    for _ in 0..60 {
-        let snap = app2.maint.snapshot().unwrap();
-        if !snap.state.is_active() {
-            resumed = Some(snap);
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
-    let resumed = resumed.expect("resumed verification must finish");
+    let resumed = wait_for(
+        Duration::from_secs(5),
+        DEFAULT_POLL_INTERVAL,
+        "resumed reboot verification",
+        || async {
+            let snap = app2.maint.snapshot().unwrap();
+            (!snap.state.is_active()).then_some(snap)
+        },
+    )
+    .await;
     assert_eq!(resumed.state, crate::maint::MaintState::Succeeded);
     assert_eq!(
         resumed.nodes[&local_node].status,
@@ -1078,27 +974,18 @@ async fn post_reboot_verification_polls_boot_id_resumes_after_restart_and_times_
     let mut cfg_timeout = config.clone();
     cfg_timeout.maintenance.verify_reboot_timeout_seconds = 1;
     cfg_timeout.maintenance.verify_reboot_poll_seconds = 1;
-    let keys3 = Keys::open(&dir).unwrap();
-    let app3 = Arc::new(App::new(
-        cfg_timeout.clone(),
-        flare.clone(),
-        Arc::new(Store::new()),
-        keys3,
-        None,
-        dir.join("state-timeout"),
-    ));
-    let r3 = router(app3.clone());
-    let (st, _) = post_json(&r3, "/api/maintenance/reboot", &secret, "{}").await;
+    let ta3 = TestApp::builder("reboot-verify-3")
+        .dir(dir.clone())
+        .state_dir(dir.join("state-timeout"))
+        .config(cfg_timeout.clone())
+        .build();
+    let (st, _) = post_json(&ta3.router, "/api/maintenance/reboot", &secret, "{}").await;
     assert_eq!(st, StatusCode::ACCEPTED);
-    let mut timed_out = Value::Null;
-    for _ in 0..60 {
-        let (_, body) = get_json(&r3, "/api/maintenance", Some(&secret)).await;
-        if body["job"]["state"] == "failed" || body["job"]["state"] == "succeeded" {
-            timed_out = body["job"].clone();
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
+    let timed_out = wait_for_json(&ta3.router, "/api/maintenance", Some(&secret), |body| {
+        body["job"]["state"] == "failed" || body["job"]["state"] == "succeeded"
+    })
+    .await["job"]
+        .clone();
     assert_eq!(timed_out["state"], "failed", "{timed_out}");
     assert_eq!(timed_out["nodes"][&local_node]["status"], "failed");
     assert!(
@@ -1108,7 +995,7 @@ async fn post_reboot_verification_polls_boot_id_resumes_after_restart_and_times_
             .contains("timed out"),
         "{timed_out}"
     );
-    assert!(app3.fleet_lease.current().is_none());
+    assert!(ta3.app.fleet_lease.current().is_none());
 
     // 4. H-1 / M-2 regression: missing `pre_boot_id` + probe emitting NO uptime MUST fail closed
     //    (never false-positive `succeeded`) and surface the missing-baseline diagnostic.
@@ -1145,15 +1032,12 @@ async fn post_reboot_verification_polls_boot_id_resumes_after_restart_and_times_
         .unwrap();
     let mut cfg_no_ev = cfg_timeout.clone();
     cfg_no_ev.maintenance.verify_boot_cmd = vec![one_line_probe.display().to_string()];
-    let keys4 = Keys::open(&dir).unwrap();
-    let app4 = Arc::new(App::new(
-        cfg_no_ev,
-        flare.clone(),
-        Arc::new(Store::new()),
-        keys4,
-        None,
-        state_no_ev,
-    ));
+    let ta4 = TestApp::builder("reboot-verify-4")
+        .dir(dir.clone())
+        .state_dir(state_no_ev)
+        .config(cfg_no_ev)
+        .build();
+    let app4 = ta4.app.clone();
     let pre_snap = app4.maint.snapshot().unwrap();
     assert!(
         pre_snap.nodes[&local_node]
@@ -1164,16 +1048,16 @@ async fn post_reboot_verification_polls_boot_id_resumes_after_restart_and_times_
         "missing baseline must be surfaced to operator: {pre_snap:?}"
     );
     crate::maint::resume_pending_verification(app4.clone());
-    let mut no_ev_final = None;
-    for _ in 0..60 {
-        let snap = app4.maint.snapshot().unwrap();
-        if !snap.state.is_active() {
-            no_ev_final = Some(snap);
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
-    let no_ev_final = no_ev_final.expect("no-evidence verification must finish");
+    let no_ev_final = wait_for(
+        Duration::from_secs(5),
+        DEFAULT_POLL_INTERVAL,
+        "no-evidence verification",
+        || async {
+            let snap = app4.maint.snapshot().unwrap();
+            (!snap.state.is_active()).then_some(snap)
+        },
+    )
+    .await;
     assert_eq!(
         no_ev_final.state,
         crate::maint::MaintState::Failed,
@@ -1199,17 +1083,12 @@ async fn post_reboot_verification_polls_boot_id_resumes_after_restart_and_times_
     .unwrap();
     let mut cfg_corrupt = cfg_timeout;
     cfg_corrupt.maintenance.verify_reboot_timeout_seconds = 0;
-    let keys5 = Keys::open(&dir).unwrap();
-    let app5 = Arc::new(App::new(
-        cfg_corrupt,
-        flare,
-        Arc::new(Store::new()),
-        keys5,
-        None,
-        state_corrupt,
-    ));
-    let r5 = router(app5);
-    let (st, next_job) = post_json(&r5, "/api/maintenance/reboot", &secret, "{}").await;
+    let ta5 = TestApp::builder("reboot-verify-5")
+        .dir(dir.clone())
+        .state_dir(state_corrupt)
+        .config(cfg_corrupt)
+        .build();
+    let (st, next_job) = post_json(&ta5.router, "/api/maintenance/reboot", &secret, "{}").await;
     assert_eq!(st, StatusCode::ACCEPTED, "{next_job}");
     assert_eq!(
         next_job["job"]["id"], 43,

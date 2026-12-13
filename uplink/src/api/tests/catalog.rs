@@ -93,45 +93,33 @@ RECIPE = Recipe(
     .unwrap();
     std::fs::set_permissions(&fake_hf, std::fs::Permissions::from_mode(0o755)).unwrap();
 
-    let mut keys = Keys::open(&dir).unwrap();
-    let secret = keys.create("aurora").unwrap();
-    let flare = Flare::cli(
-        PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fake-flare")),
-        Some("sparks".into()),
-        Vec::new(),
-    );
-    let mut config = Config::default();
     let cores_dir = dir.join("local-cores");
     std::fs::create_dir_all(&cores_dir).unwrap();
-    config.catalog.models_dir = models_dir.clone();
-    config.catalog.cores_dir = Some(cores_dir.clone());
-    config.catalog.hf_program = fake_hf;
-    config.catalog.recipes = vec![
-        crate::config::RecipeSourceConfig {
-            name: "main".into(),
-            repo: None,
-            branch: "main".into(),
-            local_path: Some(main_repo),
-            baseline: Some(true),
-        },
-        crate::config::RecipeSourceConfig {
-            name: "my-fork".into(),
-            repo: None,
-            branch: "main".into(),
-            local_path: Some(fork_repo),
-            baseline: None,
-        },
-    ];
-
-    let app = Arc::new(App::new(
-        config,
-        flare,
-        Arc::new(Store::new()),
-        keys,
-        None,
-        dir.join("state"),
-    ));
-    let router = router(app);
+    let ta = TestApp::builder("catalog")
+        .dir(dir.clone())
+        .with_config(|config| {
+            config.catalog.models_dir = models_dir.clone();
+            config.catalog.cores_dir = Some(cores_dir.clone());
+            config.catalog.hf_program = fake_hf;
+            config.catalog.recipes = vec![
+                crate::config::RecipeSourceConfig {
+                    name: "main".into(),
+                    repo: None,
+                    branch: "main".into(),
+                    local_path: Some(main_repo),
+                    baseline: Some(true),
+                },
+                crate::config::RecipeSourceConfig {
+                    name: "my-fork".into(),
+                    repo: None,
+                    branch: "main".into(),
+                    local_path: Some(fork_repo),
+                    baseline: None,
+                },
+            ];
+        })
+        .build();
+    let (router, secret) = (ta.router.clone(), ta.key.clone());
 
     let (status, cat) = get_json(&router, "/api/catalog/recipes?refresh=1", Some(&secret)).await;
     assert_eq!(status, StatusCode::OK);
@@ -173,13 +161,10 @@ RECIPE = Recipe(
         .await;
     assert_eq!(status, StatusCode::ACCEPTED, "{dl}");
 
-    for _ in 0..80 {
-        let (_, st) = get_json(&router, "/api/downloads", Some(&secret)).await;
-        if st["current"]["state"] == "succeeded" {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(25)).await;
-    }
+    wait_for_json(&router, "/api/downloads", Some(&secret), |st| {
+        st["current"]["state"] == "succeeded"
+    })
+    .await;
 
     // Catalog now sees main as `up_to_date` and fork_override as `update_available`!
     let (_, cat2) = get_json(&router, "/api/catalog/recipes", Some(&secret)).await;
@@ -242,14 +227,11 @@ RECIPE = Recipe(
         core_dl["job"]["dir_name"],
         "Qwen3.8-Flash-Next-CSF-QAD-FLARE-gb10-tp2"
     );
-    for _ in 0..80 {
-        let (_, st) = get_json(&router, "/api/downloads", Some(&secret)).await;
-        if st["current"]["state"] != "running" {
-            assert_eq!(st["current"]["state"], "succeeded", "{st}");
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(25)).await;
-    }
+    let st = wait_for_json(&router, "/api/downloads", Some(&secret), |st| {
+        st["current"]["state"] != "running"
+    })
+    .await;
+    assert_eq!(st["current"]["state"], "succeeded", "{st}");
     assert!(
         cores_dir
             .join("Qwen3.8-Flash-Next-CSF-QAD-FLARE-gb10-tp2")
@@ -299,37 +281,27 @@ RECIPE = Recipe(
     )
     .unwrap();
     std::fs::set_permissions(&fake_flare_dl, std::fs::Permissions::from_mode(0o755)).unwrap();
-    let mut keys2 = Keys::open(&dir.join("k2")).unwrap();
-    let secret2 = keys2.create("aurora").unwrap();
-    let flare2 = Flare::cli(fake_flare_dl, Some("sparks".into()), Vec::new());
-    let app2 = Arc::new(App::new(
-        Config::default(),
-        flare2,
-        Arc::new(Store::new()),
-        keys2,
-        None,
-        dir.join("state2"),
-    ));
-    let router2 = super::router(app2);
+    let ta2 = TestApp::builder("catalog-2")
+        .dir(dir.join("k2"))
+        .state_dir(dir.join("state2"))
+        .flare(Flare::cli(fake_flare_dl, Some("sparks".into()), Vec::new()))
+        .build();
+    let (router2, secret2) = (&ta2.router, &ta2.key);
     let (status, dl2) = post_json(
-            &router2,
+            router2,
             "/api/downloads",
-            &secret2,
+            secret2,
             r#"{"repository":"JMNI-Labs/Qwen3.8-Flash-Next-CSF-QAD-FLARE","revision":"gb10-tp2","mode":"flare"}"#,
         )
         .await;
     assert_eq!(status, StatusCode::ACCEPTED, "{dl2}");
     assert_eq!(dl2["job"]["mode"], "flare");
     assert_eq!(dl2["job"]["target"], "flare_cache");
-    let mut finished_dl = Value::Null;
-    for _ in 0..80 {
-        let (_, st) = get_json(&router2, "/api/downloads", Some(&secret2)).await;
-        if st["current"]["state"] != "running" {
-            finished_dl = st["current"].clone();
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(25)).await;
-    }
+    let finished_dl = wait_for_json(router2, "/api/downloads", Some(secret2), |st| {
+        st["current"]["state"] != "running"
+    })
+    .await["current"]
+        .clone();
     assert_eq!(finished_dl["state"], "succeeded", "{finished_dl}");
     assert!(
         finished_dl["log"]
@@ -371,34 +343,29 @@ RECIPE = Recipe(
     std::fs::write(cold_core.join("model.safetensors"), "fake-core").unwrap();
     std::fs::write(cold_core.join("publisher.json"), "{}").unwrap();
 
-    let mut cfg3 = Config::default();
-    cfg3.catalog.models_dir = cold_dir.clone();
-    cfg3.catalog.cores_dir = Some(dir.join("hot-cores"));
-    cfg3.topology.kind = crate::config::TopologyKind::Ring;
-    cfg3.topology.nodes = vec![
-        "spark-0".into(),
-        "spark-1".into(),
-        "spark-2".into(),
-        "spark-3".into(),
-    ];
-    let mut keys3 = Keys::open(&dir.join("k3")).unwrap();
-    let secret3 = keys3.create("aurora").unwrap();
-    let flare3 = Flare::cli(fake_push, Some("sparks".into()), Vec::new());
-    let app3 = Arc::new(App::new(
-        cfg3,
-        flare3,
-        Arc::new(Store::new()),
-        keys3,
-        None,
-        dir.join("state3"),
-    ));
-    let router3 = super::router(app3);
+    let ta3 = TestApp::builder("catalog-3")
+        .dir(dir.join("k3"))
+        .state_dir(dir.join("state3"))
+        .flare(Flare::cli(fake_push, Some("sparks".into()), Vec::new()))
+        .with_config(|cfg3| {
+            cfg3.catalog.models_dir = cold_dir.clone();
+            cfg3.catalog.cores_dir = Some(dir.join("hot-cores"));
+            cfg3.topology.kind = crate::config::TopologyKind::Ring;
+            cfg3.topology.nodes = vec![
+                "spark-0".into(),
+                "spark-1".into(),
+                "spark-2".into(),
+                "spark-3".into(),
+            ];
+        })
+        .build();
+    let (router3, secret3) = (&ta3.router, &ta3.key);
 
     // Diagonal TP2 push on ring is rejected.
     let (status, _) = post_json(
-        &router3,
+        router3,
         "/api/cores/push",
-        &secret3,
+        secret3,
         r#"{"core":"JMNI-Labs/Qwen3.8-FLARE","nodes":["spark-0","spark-2"],"revision":"gb10-tp2"}"#,
     )
     .await;
@@ -406,9 +373,9 @@ RECIPE = Recipe(
 
     // Valid TP2 push onto spark-2,spark-3 runs `flare orbit push` cleanly.
     let (status, pushed) = post_json(
-            &router3,
+            router3,
             "/api/cores/push",
-            &secret3,
+            secret3,
             r#"{"core":"JMNI-Labs/Qwen3.8-FLARE","nodes":["spark-2","spark-3"],"revision":"gb10-tp2","transfer_streams":8}"#,
         )
         .await;
@@ -416,15 +383,11 @@ RECIPE = Recipe(
     assert_eq!(pushed["job"]["mode"], "orbit_push");
     assert_eq!(pushed["job"]["target"], "orbit_nodes");
     assert_eq!(pushed["job"]["target_nodes"], json!(["spark-2", "spark-3"]));
-    let mut finished_push = Value::Null;
-    for _ in 0..80 {
-        let (_, st) = get_json(&router3, "/api/downloads", Some(&secret3)).await;
-        if st["current"]["state"] != "running" {
-            finished_push = st["current"].clone();
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(25)).await;
-    }
+    let finished_push = wait_for_json(router3, "/api/downloads", Some(secret3), |st| {
+        st["current"]["state"] != "running"
+    })
+    .await["current"]
+        .clone();
     assert_eq!(finished_push["state"], "succeeded", "{finished_push}");
     let log_joined: String = finished_push["log"]
         .as_array()
@@ -439,7 +402,7 @@ RECIPE = Recipe(
         );
 
     // `GET /api/catalog/inventory` returns cold storage classification + per-node NVMe caches + `by_core` matrix.
-    let (status, inv) = get_json(&router3, "/api/catalog/inventory", Some(&secret3)).await;
+    let (status, inv) = get_json(router3, "/api/catalog/inventory", Some(secret3)).await;
     assert_eq!(status, StatusCode::OK, "{inv}");
     let cold_items = inv["cold_storage"]["items"].as_array().unwrap();
     assert_eq!(cold_items.len(), 2);
@@ -504,20 +467,15 @@ async fn audit_hardening_ephemeral_running_group_blocks_delete_and_relocate() {
     perms.set_mode(0o755);
     std::fs::set_permissions(&fake_flare, perms).unwrap();
 
-    let mut keys = Keys::open(&dir).unwrap();
-    let secret = keys.create("admin").unwrap();
-    let mut config = Config::default();
-    config.catalog.cores_dir = Some(cores_dir.clone());
-    config.catalog.models_dir = models_dir.clone();
-    let app_arc = Arc::new(App::new(
-        config,
-        Flare::cli(fake_flare, Some("sparks".into()), Vec::new()),
-        Arc::new(Store::new()),
-        keys,
-        None,
-        dir.join("state"),
-    ));
-    let r = router(app_arc.clone());
+    let ta = TestApp::builder("api-h4")
+        .dir(dir.clone())
+        .flare(Flare::cli(fake_flare, Some("sparks".into()), Vec::new()))
+        .with_config(|config| {
+            config.catalog.cores_dir = Some(cores_dir.clone());
+            config.catalog.models_dir = models_dir.clone();
+        })
+        .build();
+    let (app_arc, r, secret) = (ta.app.clone(), ta.router.clone(), ta.key.clone());
 
     // Case 1: externally launched unsaved group (unknown core path) -> fails closed with 409!
     let (st, body) = post_json(
@@ -578,28 +536,18 @@ async fn audit_hardening_inspect_trust_containment_and_relocate_existing_dest_gu
     std::fs::write(existing_dest.join("marker.txt"), "pre-existing-cold-copy").unwrap();
     std::fs::write(outside_dir.join("secret.txt"), "top-secret").unwrap();
 
-    let mut keys = Keys::open(&dir).unwrap();
-    let secret = keys.create("admin").unwrap();
-    let flare = Flare::cli(
-        PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fake-flare")),
-        Some("sparks".into()),
-        vec![(
+    let ta = TestApp::builder("api-m1m2")
+        .dir(dir.clone())
+        .flare(fake_flare(vec![(
             "FAKE_FLARE_STATE".to_owned(),
             dir.join("cluster").display().to_string(),
-        )],
-    );
-    let mut config = Config::default();
-    config.catalog.cores_dir = Some(cores_dir.clone());
-    config.catalog.models_dir = models_dir.clone();
-    let app_arc = Arc::new(App::new(
-        config,
-        flare,
-        Arc::new(Store::new()),
-        keys,
-        None,
-        dir.join("state"),
-    ));
-    let r = router(app_arc);
+        )]))
+        .with_config(|config| {
+            config.catalog.cores_dir = Some(cores_dir.clone());
+            config.catalog.models_dir = models_dir.clone();
+        })
+        .build();
+    let (r, secret) = (ta.router.clone(), ta.key.clone());
 
     // M1: paths outside configured storage roots (and `..` traversal) are rejected with 400.
     let outside_q = format!(
@@ -760,26 +708,19 @@ exit 1
     perms.set_mode(0o755);
     std::fs::set_permissions(&fake_bin, perms).unwrap();
 
-    let mut cfg = Config::default();
-    cfg.catalog.models_dir = cold.clone();
-    cfg.catalog.cores_dir = Some(local_cores.clone());
+    let ta = TestApp::builder("inv-fp")
+        .dir(dir.clone())
+        .state_dir(dir.clone())
+        .scoped_key("reader", KeyScope::Read)
+        .flare(Flare::cli(fake_bin, Some("sparks".into()), Vec::new()))
+        .with_config(|cfg| {
+            cfg.catalog.models_dir = cold.clone();
+            cfg.catalog.cores_dir = Some(local_cores.clone());
+        })
+        .build();
+    let (r, read_secret) = (&ta.router, ta.key("reader"));
 
-    let mut keys = Keys::open(&dir).unwrap();
-    let read_secret = keys
-        .create_with_options("reader", KeyScope::Read, None)
-        .unwrap();
-    let flare = Flare::cli(fake_bin, Some("sparks".into()), Vec::new());
-    let app = Arc::new(App::new(
-        cfg,
-        flare,
-        Arc::new(Store::new()),
-        keys,
-        None,
-        dir.clone(),
-    ));
-    let r = router(app);
-
-    let (st, inv) = get_json(&r, "/api/catalog/inventory", Some(&read_secret)).await;
+    let (st, inv) = get_json(r, "/api/catalog/inventory", Some(read_secret)).await;
     assert_eq!(st, StatusCode::OK, "{inv}");
 
     let diag = &inv["diagnostics"];
@@ -880,20 +821,6 @@ exit 1
     perms.set_mode(0o755);
     std::fs::set_permissions(&fake_bin, perms).unwrap();
 
-    let mut cfg = Config::default();
-    cfg.catalog.models_dir = cold.clone();
-    cfg.catalog.cores_dir = Some(local_cores.clone());
-    cfg.topology.nodes = vec!["spark-0".into(), "spark-1".into()];
-    cfg.ssh.nodes.insert("spark-1".into(), "192.0.2.11".into());
-
-    let mut keys = Keys::open(&state_dir).unwrap();
-    let read_secret = keys
-        .create_with_options("reader", KeyScope::Read, None)
-        .unwrap();
-    let admin_secret = keys
-        .create_with_options("admin", KeyScope::Admin, None)
-        .unwrap();
-
     let store = Arc::new(Store::new());
     store.ingest(&crate::flare::Sample {
         cluster: "sparks".into(),
@@ -915,9 +842,23 @@ exit 1
             },
         ],
     });
-    let flare = Flare::cli(fake_bin, Some("sparks".into()), Vec::new());
-    let app = Arc::new(App::new(cfg, flare, store, keys, None, state_dir.clone()));
-    let r = router(app.clone());
+    let ta = TestApp::builder("dry-run")
+        .dir(state_dir.clone())
+        .state_dir(state_dir.clone())
+        .scoped_key("reader", KeyScope::Read)
+        .scoped_key("admin", KeyScope::Admin)
+        .store(store)
+        .flare(Flare::cli(fake_bin, Some("sparks".into()), Vec::new()))
+        .with_config(|cfg| {
+            cfg.catalog.models_dir = cold.clone();
+            cfg.catalog.cores_dir = Some(local_cores.clone());
+            cfg.topology.nodes = vec!["spark-0".into(), "spark-1".into()];
+            cfg.ssh.nodes.insert("spark-1".into(), "192.0.2.11".into());
+        })
+        .build();
+    let (app, r) = (ta.app.clone(), ta.router.clone());
+    let read_secret = ta.key("reader").to_owned();
+    let admin_secret = ta.key("admin").to_owned();
 
     // 1. Auth scope stays Admin even with `dry_run: true`.
     let (st, _) = post_json(
@@ -1120,31 +1061,17 @@ async fn models_delete_reports_exact_freed_bytes_past_preview_depth_cap() {
         cur = cur.join(format!("d{level}"));
     }
 
-    let mut cfg = Config::default();
-    cfg.catalog.models_dir = models_dir.clone();
-    let mut keys = Keys::open(&state_dir).unwrap();
-    let admin_key = keys
-        .create_with_options("admin", KeyScope::Admin, None)
-        .unwrap();
-    let flare = Flare::cli(
-        PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fake-flare")),
-        Some("sparks".into()),
-        Vec::new(),
-    );
-    let app = Arc::new(App::new(
-        cfg,
-        flare,
-        Arc::new(Store::new()),
-        keys,
-        None,
-        state_dir.clone(),
-    ));
-    let router = router(app.clone());
+    let ta = TestApp::builder("r2-exact-bytes")
+        .dir(state_dir.clone())
+        .state_dir(state_dir.clone())
+        .with_config(|cfg| cfg.catalog.models_dir = models_dir.clone())
+        .build();
+    let (router, admin_key) = (&ta.router, &ta.key);
 
     let (dry_st, dry_body) = post_json(
-        &router,
+        router,
         "/api/models/delete",
-        &admin_key,
+        admin_key,
         r#"{"dir_name":"deeponly","dry_run":true}"#,
     )
     .await;
@@ -1156,9 +1083,9 @@ async fn models_delete_reports_exact_freed_bytes_past_preview_depth_cap() {
     );
 
     let (del_st, del_body) = post_json(
-        &router,
+        router,
         "/api/models/delete",
-        &admin_key,
+        admin_key,
         r#"{"dir_name":"deeponly","confirm":true}"#,
     )
     .await;
@@ -1200,29 +1127,17 @@ async fn catalog_local_dirs_and_inventory_report_exact_bytes_past_preview_cap() 
         cur = cur.join(format!("d{level}"));
     }
 
-    let mut cfg = Config::default();
-    cfg.catalog.models_dir = models_dir.clone();
-    cfg.catalog.cores_dir = Some(cores_dir.clone());
-    let mut keys = Keys::open(&state_dir).unwrap();
-    let admin = keys
-        .create_with_options("admin", KeyScope::Admin, None)
-        .unwrap();
-    let flare = Flare::cli(
-        PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fake-flare")),
-        Some("sparks".into()),
-        Vec::new(),
-    );
-    let app = Arc::new(App::new(
-        cfg,
-        flare,
-        Arc::new(Store::new()),
-        keys,
-        None,
-        state_dir.clone(),
-    ));
-    let router = router(app.clone());
+    let ta = TestApp::builder("u2-catalog-bytes")
+        .dir(state_dir.clone())
+        .state_dir(state_dir.clone())
+        .with_config(|cfg| {
+            cfg.catalog.models_dir = models_dir.clone();
+            cfg.catalog.cores_dir = Some(cores_dir.clone());
+        })
+        .build();
+    let (router, admin) = (&ta.router, &ta.key);
 
-    let (cores_st, cores_body) = get_json(&router, "/api/catalog/cores", Some(&admin)).await;
+    let (cores_st, cores_body) = get_json(router, "/api/catalog/cores", Some(admin)).await;
     assert_eq!(cores_st, StatusCode::OK, "{cores_body}");
     let vis_local = cores_body["local_dirs"]
         .as_array()
@@ -1235,7 +1150,7 @@ async fn catalog_local_dirs_and_inventory_report_exact_bytes_past_preview_cap() 
         "u-2: local_dirs[].bytes must be exact past preview depth cap: {vis_local}"
     );
 
-    let (inv_st, inv_body) = get_json(&router, "/api/catalog/inventory", Some(&admin)).await;
+    let (inv_st, inv_body) = get_json(router, "/api/catalog/inventory", Some(admin)).await;
     assert_eq!(inv_st, StatusCode::OK, "{inv_body}");
     let vis_inv = inv_body["local_cores_dir"]["items"]
         .as_array()
@@ -1271,46 +1186,34 @@ async fn phase35_start_only_service_does_not_block_maintenance_and_relocate_retu
         let _ = axum::serve(svc_listener, svc_router).await;
     });
 
-    let mut cfg = Config {
-        flare: PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fake-flare")),
-        orbit_backend: crate::config::OrbitBackend::Cli,
-        ..Config::default()
-    };
-    cfg.ups.enabled = false;
-    cfg.catalog.cores_dir = Some(cores_dir.clone());
-    cfg.catalog.models_dir = cold_dir.clone();
-    cfg.services = vec![ServiceConfig {
-        id: "start-only-svc".into(),
-        name: Some("Start Only".into()),
-        kind: crate::config::ServiceKind::Http,
-        driver: crate::config::ServiceDriver::Command,
-        node: Some("localhost".into()),
-        url: format!("http://{svc_addr}"),
-        health_path: Some("/health".into()),
-        start: vec!["true".into()],
-        stop: vec![],
-        ..ServiceConfig::default()
-    }];
-
-    let flare = Flare::cli(
-        cfg.flare.clone(),
-        Some("sparks".into()),
-        vec![(
+    std::fs::create_dir_all(dir.join("cluster")).unwrap();
+    let ta = TestApp::builder("phase35-reg")
+        .dir(dir.clone())
+        .flare(fake_flare(vec![(
             "FAKE_FLARE_STATE".into(),
             dir.join("cluster").display().to_string(),
-        )],
-    );
-    std::fs::create_dir_all(dir.join("cluster")).unwrap();
-    let mut keys = Keys::open(&dir).unwrap();
-    let admin_key = keys.create("admin").unwrap();
-    let app = Arc::new(App::new(
-        cfg,
-        flare,
-        Arc::new(Store::new()),
-        keys,
-        None,
-        dir.join("state"),
-    ));
+        )]))
+        .with_config(|cfg| {
+            cfg.flare = fake_flare_path();
+            cfg.orbit_backend = crate::config::OrbitBackend::Cli;
+            cfg.ups.enabled = false;
+            cfg.catalog.cores_dir = Some(cores_dir.clone());
+            cfg.catalog.models_dir = cold_dir.clone();
+            cfg.services = vec![ServiceConfig {
+                id: "start-only-svc".into(),
+                name: Some("Start Only".into()),
+                kind: crate::config::ServiceKind::Http,
+                driver: crate::config::ServiceDriver::Command,
+                node: Some("localhost".into()),
+                url: format!("http://{svc_addr}"),
+                health_path: Some("/health".into()),
+                start: vec!["true".into()],
+                stop: vec![],
+                ..ServiceConfig::default()
+            }];
+        })
+        .build();
+    let (app, r, admin_key) = (ta.app.clone(), ta.router.clone(), ta.key.clone());
 
     // Probe the start-only command service so its status is `ready`.
     let svc = app.services.list_configs().into_iter().next().unwrap();
@@ -1328,7 +1231,6 @@ async fn phase35_start_only_service_does_not_block_maintenance_and_relocate_retu
     );
 
     // 2. POST /api/cores/relocate (dry_run: false) returns 202 Accepted with an async DownloadJob.
-    let r = super::router(app.clone());
     let (status, body) = post_json(
         &r,
         "/api/cores/relocate",
@@ -1340,17 +1242,21 @@ async fn phase35_start_only_service_does_not_block_maintenance_and_relocate_retu
     assert_eq!(body["ok"], true);
     assert_eq!(body["job"]["mode"], "relocate");
     let job_id = body["job"]["id"].as_u64().unwrap();
-    for _ in 0..100 {
-        let (cur, _) = app.catalog.download_snapshot();
-        if let Some(j) = cur
-            && j.id == job_id
-            && j.state != crate::catalog::DownloadState::Running
-        {
-            assert_eq!(j.state, crate::catalog::DownloadState::Succeeded, "{j:?}");
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(25)).await;
-    }
+    let done = wait_for(
+        Duration::from_secs(5),
+        DEFAULT_POLL_INTERVAL,
+        "relocate job completion",
+        || async {
+            let (cur, _) = app.catalog.download_snapshot();
+            cur.filter(|j| j.id == job_id && j.state != crate::catalog::DownloadState::Running)
+        },
+    )
+    .await;
+    assert_eq!(
+        done.state,
+        crate::catalog::DownloadState::Succeeded,
+        "{done:?}"
+    );
     assert!(app.fleet_lease.current().is_none());
     assert!(!cores_dir.join("demo-core").exists());
     assert_eq!(

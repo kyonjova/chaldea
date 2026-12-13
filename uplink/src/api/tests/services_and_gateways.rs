@@ -16,9 +16,7 @@ async fn comfy_and_full_operations_enforce_order_busy_warnings_and_logs() {
     use std::os::unix::fs::PermissionsExt;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    let directory = std::env::temp_dir().join(format!("chaldea-comfy-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&directory);
-    std::fs::create_dir_all(&directory).unwrap();
+    let directory = temp_test_dir("comfy");
     let running_flag = directory.join("comfy.running");
     let comfy_log = directory.join("comfyui.log");
     let fake_comfy = directory.join("fake-comfy");
@@ -91,20 +89,6 @@ async fn comfy_and_full_operations_enforce_order_busy_warnings_and_logs() {
         let _ = axum::serve(listener, mock_comfy).await;
     });
 
-    let mut keys = Keys::open(&directory).unwrap();
-    let secret = keys.create("aurora").unwrap();
-    let flare = Flare::cli(
-        PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fake-flare")),
-        Some("sparks".into()),
-        vec![
-            (
-                "FAKE_FLARE_STATE".to_owned(),
-                directory.join("cluster").display().to_string(),
-            ),
-            ("FAKE_FLARE_PERIOD".to_owned(), "0.1".to_owned()),
-            ("FAKE_FLARE_LOAD".to_owned(), "0.2".to_owned()),
-        ],
-    );
     let comfy_cfg = crate::config::ComfyConfig {
         url: format!("http://{comfy_addr}"),
         start: vec![fake_comfy.display().to_string(), "start".into()],
@@ -115,15 +99,12 @@ async fn comfy_and_full_operations_enforce_order_busy_warnings_and_logs() {
         stop_timeout_seconds: 15,
         ..crate::config::ComfyConfig::default()
     };
-    let config = Config {
-        start_timeout_seconds: 20,
-        comfy: Some(comfy_cfg),
-        ..Config::default()
-    };
-    let store = Arc::new(Store::new());
-    tokio::spawn(crate::metrics::supervise(flare.clone(), store.clone()));
-    let app = App::new(config, flare, store, keys, None, directory.join("state"));
-    let router = router(Arc::new(app));
+    let ta = TestApp::builder("comfy")
+        .dir(directory)
+        .supervised_cluster(&[])
+        .with_config(|c| c.comfy = Some(comfy_cfg))
+        .build();
+    let (router, secret) = (ta.router.clone(), ta.key.clone());
 
     // 1. Full start using default_group (`glm53f`): Flare first, then ComfyUI.
     let (status, _) = post_json(&router, "/api/full/start", &secret, "").await;
@@ -234,81 +215,63 @@ async fn comfy_and_full_operations_enforce_order_busy_warnings_and_logs() {
     assert_eq!(op["phase"], "ready");
 
     comfy_server.abort();
-    let _ = std::fs::remove_dir_all(&directory);
+    ta.cleanup();
 }
 
 #[tokio::test]
 async fn tools_endpoint_probes_builtin_and_custom_entries() {
     use std::os::unix::fs::PermissionsExt;
 
-    let dir = std::env::temp_dir().join(format!("chaldea-tools-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = temp_test_dir("tools");
     let fake_tool = dir.join("my-tool");
     std::fs::write(&fake_tool, "#!/bin/sh\necho 'my-tool 1.2.3'\n").unwrap();
     std::fs::set_permissions(&fake_tool, std::fs::Permissions::from_mode(0o755)).unwrap();
 
-    let mut keys = Keys::open(&dir).unwrap();
-    let secret = keys.create("aurora").unwrap();
-    let flare = Flare::cli(
-        PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fake-flare")),
-        Some("sparks".into()),
-        Vec::new(),
-    );
-    let config = Config {
-        tools: vec![
-            crate::config::ToolEntry {
-                name: "corona".into(),
-                program: None,
-                version_args: None,
-                description: None,
-                check: None,
-                repo: None,
-                package: None,
-                install_hint: None,
-                enabled: Some(false),
-            },
-            crate::config::ToolEntry {
-                name: "my-tool".into(),
-                program: Some(fake_tool),
-                version_args: Some(vec!["--version".into()]),
-                description: Some("Custom test tool".into()),
-                check: Some(crate::config::ToolCheckKind::None),
-                repo: None,
-                package: None,
-                install_hint: None,
-                enabled: None,
-            },
-        ],
-        ..Config::default()
-    };
-    let app = Arc::new(App::new(
-        config,
-        flare,
-        Arc::new(Store::new()),
-        keys,
-        None,
-        dir.join("state"),
-    ));
-    let router = router(app);
+    let ta = TestApp::builder("tools")
+        .dir(dir)
+        .with_config(|c| {
+            c.tools = vec![
+                crate::config::ToolEntry {
+                    name: "corona".into(),
+                    program: None,
+                    version_args: None,
+                    description: None,
+                    check: None,
+                    repo: None,
+                    package: None,
+                    install_hint: None,
+                    enabled: Some(false),
+                },
+                crate::config::ToolEntry {
+                    name: "my-tool".into(),
+                    program: Some(fake_tool),
+                    version_args: Some(vec!["--version".into()]),
+                    description: Some("Custom test tool".into()),
+                    check: Some(crate::config::ToolCheckKind::None),
+                    repo: None,
+                    package: None,
+                    install_hint: None,
+                    enabled: None,
+                },
+            ];
+        })
+        .build();
 
-    let (status, body) = get_json(&router, "/api/tools", Some(&secret)).await;
+    let (status, body) = get_json(&ta.router, "/api/tools", Some(&ta.key)).await;
     assert_eq!(status, StatusCode::OK);
     let list = body["tools"].as_array().unwrap();
     assert!(!list.iter().any(|t| t["name"] == "corona"));
     let mine = list.iter().find(|t| t["name"] == "my-tool").unwrap();
     assert_eq!(mine["installed"], true);
     assert_eq!(mine["version"], "my-tool 1.2.3");
-    let _ = std::fs::remove_dir_all(&dir);
+    ta.cleanup();
 }
 
 #[tokio::test]
 async fn group_builder_launch_rm_ping_audit_and_config_routes() {
     use std::os::unix::fs::PermissionsExt;
 
-    let dir = std::env::temp_dir().join(format!("chaldea-api-4b-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = temp_test_dir("api-4b");
 
     // Spawn a local mock OpenAI server to test `POST /api/groups/{name}/ping`.
     let mock_openai = Router::new()
@@ -398,28 +361,20 @@ async fn group_builder_launch_rm_ping_audit_and_config_routes() {
     .unwrap();
     std::fs::set_permissions(&fake_flare, std::fs::Permissions::from_mode(0o755)).unwrap();
 
-    let state_dir = dir.join("state");
-    std::fs::create_dir_all(&state_dir).unwrap();
-    let mut keys = Keys::open(&state_dir).unwrap();
-    let secret = keys.create("aurora").unwrap();
-    let mut config = Config::default();
-    config.notify.ntfy_url = Some("http://192.0.2.10:8080/chaldea".into());
-    config.notify.token = Some("super-secret-ntfy-token-12345".into());
-    config.tls = Some(crate::config::TlsConfig {
-        cert: PathBuf::from("/etc/chaldea/cert.pem"),
-        key: PathBuf::from("/etc/chaldea/key.pem"),
-    });
-
-    let flare = Flare::cli(fake_flare, Some("sparks".into()), Vec::new());
-    let app = Arc::new(App::new(
-        config,
-        flare,
-        Arc::new(Store::new()),
-        keys,
-        Some("flare fake".into()),
-        state_dir.clone(),
-    ));
-    let router = super::router(app);
+    let ta = TestApp::builder("api-4b")
+        .dir(dir)
+        .flare(Flare::cli(fake_flare, Some("sparks".into()), Vec::new()))
+        .with_config(|c| {
+            c.notify.ntfy_url = Some("http://192.0.2.10:8080/chaldea".into());
+            c.notify.token = Some("super-secret-ntfy-token-12345".into());
+            c.tls = Some(crate::config::TlsConfig {
+                cert: PathBuf::from("/etc/chaldea/cert.pem"),
+                key: PathBuf::from("/etc/chaldea/key.pem"),
+            });
+        })
+        .flare_version("flare fake")
+        .build();
+    let (router, secret) = (ta.router.clone(), ta.key.clone());
 
     // 1. Command builder: valid spec + injection rejection.
     let (status, built) = post_json(
@@ -533,7 +488,7 @@ async fn group_builder_launch_rm_ping_audit_and_config_routes() {
     );
 
     mock_task.abort();
-    let _ = std::fs::remove_dir_all(&dir);
+    ta.cleanup();
 }
 
 #[tokio::test]
@@ -541,9 +496,7 @@ async fn purge_notify_test_cores_cleanup_and_live_sse_streams() {
     use std::os::unix::fs::PermissionsExt;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    let dir = std::env::temp_dir().join(format!("chaldea-api-iter5-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = temp_test_dir("api-iter5");
 
     // Mock ntfy server counting received alerts.
     let ntfy_hits = Arc::new(AtomicUsize::new(0));
@@ -594,30 +547,20 @@ async fn purge_notify_test_cores_cleanup_and_live_sse_streams() {
     .unwrap();
     std::fs::set_permissions(&fake_purge, std::fs::Permissions::from_mode(0o755)).unwrap();
 
-    let state_dir = dir.join("state");
-    std::fs::create_dir_all(&state_dir).unwrap();
-    let mut keys = Keys::open(&state_dir).unwrap();
-    let secret = keys.create("aurora").unwrap();
-
-    let mut config = Config {
-        pre_start: vec![fake_purge.display().to_string()],
-        ..Config::default()
-    };
-    config.notify.ntfy_url = Some(format!("http://127.0.0.1:{}/chaldea", ntfy_addr.port()));
-
-    let app = Arc::new(App::new(
-        config,
-        Flare::cli(fake_flare, Some("sparks".into()), Vec::new()),
-        Arc::new(Store::new()),
-        keys,
-        Some("flare fake".into()),
-        state_dir.clone(),
-    ));
-    let router = super::router(app.clone());
+    let ta = TestApp::builder("api-iter5")
+        .dir(dir)
+        .flare(Flare::cli(fake_flare, Some("sparks".into()), Vec::new()))
+        .with_config(|c| {
+            c.pre_start = vec![fake_purge.display().to_string()];
+            c.notify.ntfy_url = Some(format!("http://127.0.0.1:{}/chaldea", ntfy_addr.port()));
+        })
+        .flare_version("flare fake")
+        .build();
+    let (router, secret) = (ta.router.clone(), ta.key.clone());
 
     // Subscribe to audit & operation broadcast buses before triggering actions.
-    let mut audit_rx = app.audit.subscribe();
-    let mut op_rx = app.control.subscribe();
+    let mut audit_rx = ta.app.audit.subscribe();
+    let mut op_rx = ta.app.control.subscribe();
 
     // 1. POST /api/notify/test sends a real HTTP alert to mock ntfy and audits under "notify".
     let (status, ntfy_res) = post_json(&router, "/api/notify/test", &secret, "{}").await;
@@ -686,16 +629,8 @@ async fn purge_notify_test_cores_cleanup_and_live_sse_streams() {
     assert_eq!(control::operation_event_to_json(&first_op_ev).0, "state");
 
     // Wait for purge to complete.
-    let mut final_phase = String::new();
-    for _ in 0..80 {
-        let (_, op) = get_json(&router, "/api/operation", Some(&secret)).await;
-        if op["operation"]["state"] != "running" {
-            final_phase = op["operation"]["phase"].as_str().unwrap_or("").to_owned();
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(25)).await;
-    }
-    assert_eq!(final_phase, "purged");
+    let op = finished(&router, &secret).await;
+    assert_eq!(op["phase"], "purged");
 
     // 4. Category & event filters on GET /api/audit.
     let (status, cores_audit) =
@@ -728,16 +663,14 @@ async fn purge_notify_test_cores_cleanup_and_live_sse_streams() {
     }
 
     ntfy_task.abort();
-    let _ = std::fs::remove_dir_all(&dir);
+    ta.cleanup();
 }
 
 #[tokio::test]
 async fn topology_placements_ring_builder_and_multi_group_benchmark_targeting() {
     use std::os::unix::fs::PermissionsExt;
 
-    let dir = std::env::temp_dir().join(format!("chaldea-api-topo-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = temp_test_dir("api-topo");
 
     // Fake `flare` showing spark-0+spark-1 running `glm` and spark-2+spark-3 free.
     let fake_flare = dir.join("fake-flare");
@@ -802,24 +735,6 @@ async fn topology_placements_ring_builder_and_multi_group_benchmark_targeting() 
     .unwrap();
     std::fs::set_permissions(&fake_astro, std::fs::Permissions::from_mode(0o755)).unwrap();
 
-    let state_dir = dir.join("state");
-    std::fs::create_dir_all(&state_dir).unwrap();
-    let mut keys = Keys::open(&state_dir).unwrap();
-    let secret = keys.create("aurora").unwrap();
-
-    let mut config = Config::default();
-    config.topology = crate::config::TopologyConfig {
-        kind: crate::config::TopologyKind::Ring,
-        nodes: vec![
-            "spark-0".into(),
-            "spark-1".into(),
-            "spark-2".into(),
-            "spark-3".into(),
-        ],
-        shared_models_mount: Some(PathBuf::from("/mnt/models")),
-    };
-    config.astrolabe.program = fake_astro;
-
     // Seed store with TWO simultaneously serving groups (`glm` and `qwen38`).
     let store = Arc::new(Store::new());
     let two_groups: crate::flare::Sample = serde_json::from_value(json!({
@@ -855,15 +770,26 @@ async fn topology_placements_ring_builder_and_multi_group_benchmark_targeting() 
         .unwrap();
     store.ingest(&two_groups);
 
-    let app = Arc::new(App::new(
-        config,
-        Flare::cli(fake_flare, Some("ring".into()), Vec::new()),
-        store,
-        keys,
-        Some("flare fake".into()),
-        state_dir,
-    ));
-    let router = super::router(app);
+    let ta = TestApp::builder("api-topo")
+        .dir(dir)
+        .flare(Flare::cli(fake_flare, Some("ring".into()), Vec::new()))
+        .store(store)
+        .with_config(|c| {
+            c.topology = crate::config::TopologyConfig {
+                kind: crate::config::TopologyKind::Ring,
+                nodes: vec![
+                    "spark-0".into(),
+                    "spark-1".into(),
+                    "spark-2".into(),
+                    "spark-3".into(),
+                ],
+                shared_models_mount: Some(PathBuf::from("/mnt/models")),
+            };
+            c.astrolabe.program = fake_astro;
+        })
+        .flare_version("flare fake")
+        .build();
+    let (router, secret) = (ta.router.clone(), ta.key.clone());
 
     // 1. GET /api/cluster/placements?tp=2 returns only `[spark-2, spark-3]` on next free port 7779.
     let (status, pl) = get_json(&router, "/api/cluster/placements?tp=2", Some(&secret)).await;
@@ -940,7 +866,7 @@ async fn topology_placements_ring_builder_and_multi_group_benchmark_targeting() 
     assert_eq!(targeted["benchmark"]["group"], "qwen38");
     assert_eq!(targeted["benchmark"]["url"], "http://spark-2:7778");
 
-    let _ = std::fs::remove_dir_all(&dir);
+    ta.cleanup();
 }
 
 #[tokio::test]
@@ -948,9 +874,7 @@ async fn services_register_probe_control_overlap_and_deregister() {
     use std::os::unix::fs::PermissionsExt;
     use std::sync::atomic::{AtomicBool, Ordering};
 
-    let dir = std::env::temp_dir().join(format!("chaldea-api-svc-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = temp_test_dir("api-svc");
 
     // Mock ComfyUI server toggled by a marker file created/deleted by fake start/stop scripts.
     let running_marker = dir.join("comfy.running");
@@ -1048,68 +972,46 @@ async fn services_register_probe_control_overlap_and_deregister() {
     std::fs::set_permissions(&start_script, std::fs::Permissions::from_mode(0o755)).unwrap();
     std::fs::set_permissions(&stop_script, std::fs::Permissions::from_mode(0o755)).unwrap();
 
-    let state_dir = dir.join("state");
-    std::fs::create_dir_all(&state_dir).unwrap();
-    let mut keys = Keys::open(&state_dir).unwrap();
-    let secret = keys.create("aurora").unwrap();
-
-    let config = Config {
-        orbit_config: Some(dir.join("no-orbit.toml")),
-        topology: crate::config::TopologyConfig {
-            nodes: vec![
-                "spark-0".into(),
-                "spark-1".into(),
-                "spark-2".into(),
-                "spark-3".into(),
-            ],
-            ..crate::config::TopologyConfig::default()
-        },
-        services: vec![ServiceConfig {
-            id: "comfy-0".into(),
-            name: Some("ComfyUI Node 0".into()),
-            kind: crate::config::ServiceKind::Comfy,
-            category: Some("media".into()),
-            driver: crate::config::ServiceDriver::Command,
-            node: None,
-            url: format!("http://127.0.0.1:{}", comfy_addr.port()),
-            log: Some(log_file),
-            start: vec![start_script.display().to_string()],
-            stop: vec![stop_script.display().to_string()],
-            warn_on_flare_overlap: true,
-            start_timeout_seconds: 15,
-            stop_timeout_seconds: 15,
-            ..ServiceConfig::default()
-        }],
-        ..Config::default()
-    };
-
-    let flare = Flare::cli(
-        PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fake-flare")),
-        Some("sparks".into()),
-        Vec::new(),
-    );
-    let app = Arc::new(App::new(
-        config,
-        flare,
-        Arc::new(Store::new()),
-        keys,
-        Some("flare fake".into()),
-        state_dir.clone(),
-    ));
-    let router = super::router(app.clone());
+    let ta = TestApp::builder("api-svc")
+        .dir(dir.clone())
+        .with_config(|c| {
+            c.orbit_config = Some(dir.join("no-orbit.toml"));
+            c.topology = crate::config::TopologyConfig {
+                nodes: vec![
+                    "spark-0".into(),
+                    "spark-1".into(),
+                    "spark-2".into(),
+                    "spark-3".into(),
+                ],
+                ..crate::config::TopologyConfig::default()
+            };
+            c.services = vec![ServiceConfig {
+                id: "comfy-0".into(),
+                name: Some("ComfyUI Node 0".into()),
+                kind: crate::config::ServiceKind::Comfy,
+                category: Some("media".into()),
+                driver: crate::config::ServiceDriver::Command,
+                node: None,
+                url: format!("http://127.0.0.1:{}", comfy_addr.port()),
+                log: Some(log_file),
+                start: vec![start_script.display().to_string()],
+                stop: vec![stop_script.display().to_string()],
+                warn_on_flare_overlap: true,
+                start_timeout_seconds: 15,
+                stop_timeout_seconds: 15,
+                ..ServiceConfig::default()
+            }];
+        })
+        .flare_version("flare fake")
+        .build();
+    let (router, secret) = (ta.router.clone(), ta.key.clone());
 
     // 1. Start static command service, verify busy-refusal on stop, then force stop.
     let (status, started) = post_json(&router, "/api/services/comfy-0/start", &secret, "{}").await;
     assert_eq!(status, StatusCode::ACCEPTED, "{started}");
-    for _ in 0..80 {
-        let (_, op) = get_json(&router, "/api/operation", Some(&secret)).await;
-        if op["operation"]["state"] != "running" {
-            assert_eq!(op["operation"]["state"], "succeeded", "{op}");
-            assert_eq!(op["operation"]["phase"], "ready");
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(25)).await;
-    }
+    let op = finished(&router, &secret).await;
+    assert_eq!(op["state"], "succeeded", "{op}");
+    assert_eq!(op["phase"], "ready");
 
     // Busy ComfyUI service refuses plain stop with 409 + busy payload.
     let (status, busy_res) = post_json(&router, "/api/services/comfy-0/stop", &secret, "{}").await;
@@ -1141,14 +1043,8 @@ async fn services_register_probe_control_overlap_and_deregister() {
     )
     .await;
     assert_eq!(status, StatusCode::ACCEPTED, "{stop_res}");
-    for _ in 0..80 {
-        let (_, op) = get_json(&router, "/api/operation", Some(&secret)).await;
-        if op["operation"]["state"] != "running" {
-            assert_eq!(op["operation"]["phase"], "stopped", "{op}");
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(25)).await;
-    }
+    let op = finished(&router, &secret).await;
+    assert_eq!(op["phase"], "stopped", "{op}");
 
     // Cannot deregister static uplink.toml service over HTTP.
     let (status, _) = delete_json(&router, "/api/services/comfy-0", &secret).await;
@@ -1183,16 +1079,18 @@ async fn services_register_probe_control_overlap_and_deregister() {
         created["service"]["models"][0],
         "nvidia/Nemotron-3.5-Embed-8B-NVFP4"
     );
-    assert!(state_dir.join("services.json").exists());
+    assert!(ta.state_dir.join("services.json").exists());
 
     // Node-aware overlap warning triggers for spark-2, NOT for spark-0 + spark-1.
     assert!(
-        app.services
+        ta.app
+            .services
             .overlapping_warnings(&["spark-0".into(), "spark-1".into()])
             .is_empty()
     );
     assert_eq!(
-        app.services
+        ta.app
+            .services
             .overlapping_warnings(&["spark-2".into(), "spark-3".into()]),
         vec![("Nemotron Embed".into(), "spark-2".into())]
     );
@@ -1215,7 +1113,7 @@ async fn services_register_probe_control_overlap_and_deregister() {
 
     comfy_task.abort();
     embed_task.abort();
-    let _ = std::fs::remove_dir_all(&dir);
+    ta.cleanup();
 }
 
 #[tokio::test]
@@ -1239,45 +1137,36 @@ async fn gateway_routes_report_status_fire_sync_and_redact_config() {
         let _ = axum::serve(listener, mock_gw).await;
     });
 
-    let dir = std::env::temp_dir().join(format!("chaldea-api-gw-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
-    let mut keys = Keys::open(&dir).unwrap();
-    let secret = keys.create("ops").unwrap();
-    let state_dir = dir.join("state");
-    std::fs::create_dir_all(&state_dir).unwrap();
-
-    let mut cfg = Config {
-        flare: PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fake-flare"),
-        ..Config::default()
-    };
     let mut hdrs = std::collections::BTreeMap::new();
     hdrs.insert("X-Secret".into(), "do-not-expose".into());
-    cfg.gateway_hooks = vec![
-        crate::config::GatewayHookConfig {
-            name: "dsh-push".into(),
-            enabled: true,
-            kind: crate::config::GatewayHookKind::Webhook,
-            url: Some(format!("http://{addr}/sync")),
-            method: "POST".into(),
-            payload: crate::config::GatewayHookPayload::Chaldea,
-            token: Some("top-secret-bearer".into()),
-            headers: hdrs,
-            ..crate::config::GatewayHookConfig::default()
-        },
-        crate::config::GatewayHookConfig {
-            name: "disabled-gw".into(),
-            enabled: false,
-            kind: crate::config::GatewayHookKind::Webhook,
-            url: Some(format!("http://{addr}/sync")),
-            ..crate::config::GatewayHookConfig::default()
-        },
-    ];
-
-    let store = Arc::new(Store::new());
-    let flare = Flare::cli(cfg.flare.clone(), None, Vec::new());
-    let app = Arc::new(App::new(cfg, flare, store, keys, None, state_dir));
-    let router = router(app);
+    let ta = TestApp::builder("api-gw")
+        .flare(Flare::cli(fake_flare_path(), None, Vec::new()))
+        .with_config(|cfg| {
+            cfg.flare = fake_flare_path();
+            cfg.gateway_hooks = vec![
+                crate::config::GatewayHookConfig {
+                    name: "dsh-push".into(),
+                    enabled: true,
+                    kind: crate::config::GatewayHookKind::Webhook,
+                    url: Some(format!("http://{addr}/sync")),
+                    method: "POST".into(),
+                    payload: crate::config::GatewayHookPayload::Chaldea,
+                    token: Some("top-secret-bearer".into()),
+                    headers: hdrs,
+                    ..crate::config::GatewayHookConfig::default()
+                },
+                crate::config::GatewayHookConfig {
+                    name: "disabled-gw".into(),
+                    enabled: false,
+                    kind: crate::config::GatewayHookKind::Webhook,
+                    url: Some(format!("http://{addr}/sync")),
+                    ..crate::config::GatewayHookConfig::default()
+                },
+            ];
+        })
+        .scoped_key("ops", KeyScope::Admin)
+        .build();
+    let (router, secret) = (ta.router.clone(), ta.key.clone());
 
     // 1. GET /api/config redacts webhook token and header values.
     let (status, cfg_json) = get_json(&router, "/api/config", Some(&secret)).await;
@@ -1335,5 +1224,5 @@ async fn gateway_routes_report_status_fire_sync_and_redact_config() {
     assert_eq!(gw_audit["entries"][0]["key"], "ops");
 
     gw_task.abort();
-    let _ = std::fs::remove_dir_all(&dir);
+    ta.cleanup();
 }

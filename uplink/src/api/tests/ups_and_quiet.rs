@@ -1,49 +1,43 @@
 use super::*;
 
+async fn spawn_mock_nut_server(list_var_resp: &'static str) -> (u16, tokio::task::JoinHandle<()>) {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let handle = tokio::spawn(async move {
+        loop {
+            let Ok((stream, _)) = listener.accept().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                let (r, mut w) = stream.into_split();
+                let mut lines = BufReader::new(r).lines();
+                while let Ok(Some(line)) = lines.next_line().await {
+                    if line.starts_with("LIST VAR ") {
+                        let _ = w.write_all(list_var_resp.as_bytes()).await;
+                    } else if line == "LOGOUT" {
+                        let _ = w.write_all(b"OK Goodbye\n").await;
+                        break;
+                    }
+                }
+            });
+        }
+    });
+    (port, handle)
+}
+
 #[tokio::test]
 async fn quiet_hours_routes_enforce_scopes_persist_snooze_and_unload_running_group() {
-    let dir = std::env::temp_dir().join(format!("chaldea-qh-api-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
-
-    let mut keys = Keys::open(&dir).unwrap();
-    let read_secret = keys
-        .create_with_options("viewer", KeyScope::Read, None)
-        .unwrap();
-    let ctrl_secret = keys
-        .create_with_options("ops", KeyScope::Control, None)
-        .unwrap();
-    let admin_secret = keys
-        .create_with_options("boss", KeyScope::Admin, None)
-        .unwrap();
-
-    let flare = Flare::cli(
-        PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fake-flare")),
-        Some("sparks".into()),
-        vec![
-            (
-                "FAKE_FLARE_STATE".to_owned(),
-                dir.join("cluster").display().to_string(),
-            ),
-            ("FAKE_FLARE_PERIOD".to_owned(), "0.1".to_owned()),
-            ("FAKE_FLARE_LOAD".to_owned(), "0.2".to_owned()),
-        ],
-    );
-    let store = Arc::new(Store::new());
-    let metrics_task = tokio::spawn(crate::metrics::supervise(flare.clone(), store.clone()));
-    let state_dir = dir.join("state");
-    let app = Arc::new(App::new(
-        Config {
-            start_timeout_seconds: 20,
-            ..Config::default()
-        },
-        flare,
-        store,
-        keys,
-        Some("0.22.0".into()),
-        state_dir.clone(),
-    ));
-    let router = router(app.clone());
+    let ta = TestApp::builder("qh-api")
+        .with_rbac_keys()
+        .supervised_cluster(&[])
+        .flare_version("0.22.0")
+        .build();
+    let read_secret = ta.key("read").to_owned();
+    let ctrl_secret = ta.key("control").to_owned();
+    let admin_secret = ta.key("admin").to_owned();
+    let (app, router, state_dir) = (ta.app.clone(), ta.router.clone(), ta.state_dir.clone());
 
     // 1. GET /api/quiet-hours succeeds at read scope with default disabled config.
     let (status, body) = get_json(&router, "/api/quiet-hours", Some(&read_secret)).await;
@@ -121,15 +115,10 @@ async fn quiet_hours_routes_enforce_scopes_persist_snooze_and_unload_running_gro
     assert_eq!(status, StatusCode::ACCEPTED);
 
     // Wait for quiet-hours unload to finish stopping `glm53f` and record `last_unloaded_groups`.
-    let mut final_qh = Value::Null;
-    for _ in 0..100 {
-        let (_, snap) = get_json(&router, "/api/quiet-hours", Some(&read_secret)).await;
-        if snap["running"] == false && snap["last_unloaded_at"].is_u64() {
-            final_qh = snap;
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
+    let final_qh = wait_for_json(&router, "/api/quiet-hours", Some(&read_secret), |snap| {
+        snap["running"] == false && snap["last_unloaded_at"].is_u64()
+    })
+    .await;
     assert_eq!(
         final_qh["last_unloaded_groups"],
         serde_json::json!(["glm53f"]),
@@ -249,17 +238,14 @@ async fn quiet_hours_routes_enforce_scopes_persist_snooze_and_unload_running_gro
         .unwrap();
     assert_eq!(glm_resumed["state"], "running", "{groups_resumed}");
 
-    metrics_task.abort();
-    let _ = std::fs::remove_dir_all(&dir);
+    ta.cleanup();
 }
 
 #[tokio::test]
 async fn ups_route_and_outage_actions_unload_resume_and_shutdown_cleanly() {
     use std::os::unix::fs::PermissionsExt;
 
-    let dir = std::env::temp_dir().join(format!("chaldea-ups-api-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = temp_test_dir("ups-api");
 
     let shutdown_flag = dir.join("ups-shutdown");
     let fake_helper = dir.join("fake-spark-update");
@@ -273,47 +259,24 @@ async fn ups_route_and_outage_actions_unload_resume_and_shutdown_cleanly() {
     .unwrap();
     std::fs::set_permissions(&fake_helper, std::fs::Permissions::from_mode(0o755)).unwrap();
 
-    let mut keys = Keys::open(&dir).unwrap();
-    let read_secret = keys
-        .create_with_options("viewer", KeyScope::Read, None)
-        .unwrap();
-    let ctrl_secret = keys
-        .create_with_options("ops", KeyScope::Control, None)
-        .unwrap();
-
-    let flare = Flare::cli(
-        PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fake-flare")),
-        Some("sparks".into()),
-        vec![
-            (
-                "FAKE_FLARE_STATE".to_owned(),
-                dir.join("cluster").display().to_string(),
-            ),
-            ("FAKE_FLARE_PERIOD".to_owned(), "0.1".to_owned()),
-            ("FAKE_FLARE_LOAD".to_owned(), "0.2".to_owned()),
-        ],
-    );
-    let store = Arc::new(Store::new());
-    let metrics_task = tokio::spawn(crate::metrics::supervise(flare.clone(), store.clone()));
     let local_node = crate::sys::hostname_short();
-    let mut cfg = Config {
-        start_timeout_seconds: 20,
-        ..Config::default()
-    };
-    cfg.ups.enabled = true;
-    cfg.ups.ups_name = "cyberpower".into();
-    cfg.maintenance.shutdown_cmd = vec![fake_helper.display().to_string(), "shutdown".into()];
-    cfg.maintenance.nodes = vec![local_node.clone()];
-
-    let app = Arc::new(App::new(
-        cfg,
-        flare,
-        store,
-        keys,
-        Some("0.22.0".into()),
-        dir.join("state"),
-    ));
-    let router = router(app.clone());
+    let ta = TestApp::builder("ups-api")
+        .dir(dir)
+        .scoped_key("viewer", KeyScope::Read)
+        .scoped_key("ops", KeyScope::Control)
+        .supervised_cluster(&[])
+        .flare_version("0.22.0")
+        .with_config(|cfg| {
+            cfg.ups.enabled = true;
+            cfg.ups.ups_name = "cyberpower".into();
+            cfg.maintenance.shutdown_cmd =
+                vec![fake_helper.display().to_string(), "shutdown".into()];
+            cfg.maintenance.nodes = vec![local_node.clone()];
+        })
+        .build();
+    let read_secret = ta.key("viewer").to_owned();
+    let ctrl_secret = ta.key("ops").to_owned();
+    let (app, router) = (ta.app.clone(), ta.router.clone());
 
     // 1. GET /api/ups succeeds at read scope and reports policy.
     let (status, ups_snap) = get_json(&router, "/api/ups", Some(&read_secret)).await;
@@ -381,19 +344,15 @@ async fn ups_route_and_outage_actions_unload_resume_and_shutdown_cleanly() {
         },
     )
     .await;
-    for _ in 0..80 {
-        if shutdown_flag.exists() {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(25)).await;
-    }
-    assert!(
-        shutdown_flag.exists(),
-        "UPS ShutdownAndNotify must invoke shutdown_cmd"
-    );
+    wait_for(
+        Duration::from_secs(5),
+        DEFAULT_POLL_INTERVAL,
+        "UPS ShutdownAndNotify shutdown_cmd flag",
+        || async { shutdown_flag.exists().then_some(()) },
+    )
+    .await;
 
-    metrics_task.abort();
-    let _ = std::fs::remove_dir_all(&dir);
+    ta.cleanup();
 }
 
 #[tokio::test]
@@ -469,35 +428,27 @@ async fn audit_hardening_round2_ups_preemption_bench_drain_m1_m2_and_lease_break
     perms.set_mode(0o755);
     std::fs::set_permissions(&fake_maint, perms).unwrap();
 
-    let mut keys = Keys::open(&dir).unwrap();
-    let read_secret = keys
-        .create_with_options("viewer", KeyScope::Read, None)
-        .unwrap();
     // Round 2 H-2: an operator-minted control key literally named `ups-monitor` MUST NOT
     // gain UPS emergency preemption privileges over HTTP!
-    let spoof_ups_secret = keys
-        .create_with_options("ups-monitor", KeyScope::Control, None)
-        .unwrap();
-    let admin_secret = keys
-        .create_with_options("admin", KeyScope::Admin, None)
-        .unwrap();
-
-    let mut config = Config::default();
-    config.catalog.cores_dir = Some(cores_dir.clone());
-    config.catalog.models_dir = models_dir.clone();
-    config.astrolabe.program = fake_astrolabe;
-    config.maintenance.shutdown_cmd = vec![fake_maint.display().to_string()];
-
-    let store = Arc::new(crate::metrics::tests::recorded());
-    let app_arc = Arc::new(App::new(
-        config,
-        Flare::cli(fake_flare, Some("sparks".into()), Vec::new()),
-        store,
-        keys,
-        Some("flare fake".into()),
-        dir.join("state"),
-    ));
-    let r = router(app_arc.clone());
+    let ta = TestApp::builder("api-r2")
+        .dir(dir.clone())
+        .scoped_key("viewer", KeyScope::Read)
+        .scoped_key("ups-monitor", KeyScope::Control)
+        .scoped_key("admin", KeyScope::Admin)
+        .recorded_metrics()
+        .flare(Flare::cli(fake_flare, Some("sparks".into()), Vec::new()))
+        .flare_version("flare fake")
+        .with_config(|config| {
+            config.catalog.cores_dir = Some(cores_dir.clone());
+            config.catalog.models_dir = models_dir.clone();
+            config.astrolabe.program = fake_astrolabe;
+            config.maintenance.shutdown_cmd = vec![fake_maint.display().to_string()];
+        })
+        .build();
+    let read_secret = ta.key("viewer").to_owned();
+    let spoof_ups_secret = ta.key("ups-monitor").to_owned();
+    let admin_secret = ta.key("admin").to_owned();
+    let (app_arc, r) = (ta.app.clone(), ta.router.clone());
 
     // 1. M-1: stopped saved group `glm53f` must NOT mask live running `glm53f`; deleting `live-core` returns 409!
     let (st, body) = post_json(
@@ -603,23 +554,20 @@ async fn audit_hardening_round2_ups_preemption_bench_drain_m1_m2_and_lease_break
     assert_eq!(job.kind, crate::maint::MaintJobKind::Shutdown);
     drop(dl_lease3);
     // Wait on the maintenance job reaching a terminal state (runs locally on `local_host` in ms).
-    let mut maint_done = false;
-    for _ in 0..200 {
-        if app_arc
-            .maint
-            .snapshot()
-            .is_some_and(|j| j.id == job.id && !j.state.is_active())
-            && app_arc.fleet_lease.current().is_none()
-        {
-            maint_done = true;
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(25)).await;
-    }
-    assert!(
-        maint_done,
-        "local stub shutdown job did not reach terminal state and release lease"
-    );
+    wait_for(
+        Duration::from_secs(5),
+        DEFAULT_POLL_INTERVAL,
+        "local stub shutdown job completion and lease release",
+        || async {
+            (app_arc
+                .maint
+                .snapshot()
+                .is_some_and(|j| j.id == job.id && !j.state.is_active())
+                && app_arc.fleet_lease.current().is_none())
+            .then_some(())
+        },
+    )
+    .await;
 
     // 4b. Round 2 M-1: cores/remove and cores/gc (prune) fail CLOSED with 409 when Orbit `ls` fails!
     std::fs::write(&fail_ls_flag, "1").unwrap();
@@ -718,16 +666,10 @@ async fn audit_hardening_round2_ups_preemption_bench_drain_m1_m2_and_lease_break
     )
     .await;
     assert_eq!(st, StatusCode::ACCEPTED, "{bstart}");
-    let mut bench_done = false;
-    for _ in 0..120 {
-        let (_, bsnap) = get_json(&r, "/api/benchmark", Some(&read_secret)).await;
-        if bsnap["current"]["state"] != "running" {
-            bench_done = true;
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
-    assert!(bench_done, "benchmark wedged on detached stdout descendant");
+    wait_for_json(&r, "/api/benchmark", Some(&read_secret), |bsnap| {
+        bsnap["current"]["state"] != "running"
+    })
+    .await;
     assert!(
         bench_started.elapsed() < Duration::from_secs(6),
         "benchmark took too long ({:?})",
@@ -744,43 +686,21 @@ async fn audit_hardening_round2_ups_preemption_bench_drain_m1_m2_and_lease_break
 #[tokio::test]
 async fn ups_supervise_dispatches_emergency_shutdown_without_waiting_on_slow_unload() {
     use std::os::unix::fs::PermissionsExt;
-    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
-    let dir = std::env::temp_dir().join(format!("chaldea-ups-r1-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
+    let dir = temp_test_dir("ups-r1");
     let state_dir = dir.join("state");
     std::fs::create_dir_all(&state_dir).unwrap();
 
     // Mock NUT TCP server reporting `OB DISCHRG` on every poll.
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let nut_port = listener.local_addr().unwrap().port();
-    let nut_srv = tokio::spawn(async move {
-        loop {
-            let Ok((stream, _)) = listener.accept().await else {
-                break;
-            };
-            tokio::spawn(async move {
-                let (r, mut w) = stream.into_split();
-                let mut lines = BufReader::new(r).lines();
-                while let Ok(Some(line)) = lines.next_line().await {
-                    if line.starts_with("LIST VAR ") {
-                        let resp = concat!(
-                            "BEGIN LIST VAR cyberpower\n",
-                            "VAR cyberpower ups.status \"OB DISCHRG\"\n",
-                            "VAR cyberpower battery.charge \"50\"\n",
-                            "VAR cyberpower battery.runtime \"180\"\n",
-                            "VAR cyberpower ups.load \"40\"\n",
-                            "END LIST VAR cyberpower\n"
-                        );
-                        let _ = w.write_all(resp.as_bytes()).await;
-                    } else if line == "LOGOUT" {
-                        let _ = w.write_all(b"OK Goodbye\n").await;
-                        break;
-                    }
-                }
-            });
-        }
-    });
+    let (nut_port, nut_srv) = spawn_mock_nut_server(concat!(
+        "BEGIN LIST VAR cyberpower\n",
+        "VAR cyberpower ups.status \"OB DISCHRG\"\n",
+        "VAR cyberpower battery.charge \"50\"\n",
+        "VAR cyberpower battery.runtime \"180\"\n",
+        "VAR cyberpower ups.load \"40\"\n",
+        "END LIST VAR cyberpower\n"
+    ))
+    .await;
 
     // Fake flare binary whose `orbit stop` blocks for 15 seconds to simulate a slow/wedged stop,
     // writing `stop.done` only after the sleep finishes so the test asserts the ordering invariant
@@ -823,49 +743,45 @@ exit 0
     sd_perms.set_mode(0o755);
     std::fs::set_permissions(&sd_cmd, sd_perms).unwrap();
 
-    let mut cfg = Config::default();
-    cfg.ups.enabled = true;
-    cfg.ups.host = "127.0.0.1".into();
-    cfg.ups.port = nut_port;
-    cfg.ups.ups_name = "cyberpower".into();
-    cfg.ups.poll_interval_seconds = 1;
-    cfg.ups.debounce_seconds = 0;
-    cfg.ups.unload_on_battery = true;
-    cfg.ups.shutdown_after_seconds = 2;
-    cfg.ups.low_battery_pct = 0;
-    cfg.maintenance.nodes = vec![local_node.clone()];
-    cfg.maintenance.shutdown_cmd = vec![sd_cmd.display().to_string()];
-
-    let keys = Keys::open(&state_dir).unwrap();
-    let flare = Flare::cli(fake_flare, Some("sparks".into()), Vec::new());
-    let app = Arc::new(App::new(
-        cfg,
-        flare,
-        Arc::new(Store::new()),
-        keys,
-        None,
-        state_dir.clone(),
-    ));
+    let ta = TestApp::builder("ups-r1")
+        .dir(state_dir.clone())
+        .state_dir(state_dir)
+        .flare(Flare::cli(fake_flare, Some("sparks".into()), Vec::new()))
+        .with_config(|cfg| {
+            cfg.ups.enabled = true;
+            cfg.ups.host = "127.0.0.1".into();
+            cfg.ups.port = nut_port;
+            cfg.ups.ups_name = "cyberpower".into();
+            cfg.ups.poll_interval_seconds = 1;
+            cfg.ups.debounce_seconds = 0;
+            cfg.ups.unload_on_battery = true;
+            cfg.ups.shutdown_after_seconds = 2;
+            cfg.ups.low_battery_pct = 0;
+            cfg.maintenance.nodes = vec![local_node.clone()];
+            cfg.maintenance.shutdown_cmd = vec![sd_cmd.display().to_string()];
+        })
+        .build();
+    let app = ta.app.clone();
 
     let started = Instant::now();
     let sup = tokio::spawn(crate::ups::supervise(app.clone()));
 
-    let mut dispatched_while_stop_blocked = None;
-    for _ in 0..80 {
-        if sd_marker.exists() {
-            dispatched_while_stop_blocked = Some((started.elapsed(), !stop_done_marker.exists()));
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
+    let (elapsed, stop_still_in_flight) = wait_for(
+        Duration::from_secs(10),
+        Duration::from_millis(50),
+        "R-1: UPS emergency shutdown dispatch while 15s unload stop is blocked",
+        || async {
+            sd_marker
+                .exists()
+                .then(|| (started.elapsed(), !stop_done_marker.exists()))
+        },
+    )
+    .await;
 
     sup.abort();
     nut_srv.abort();
     let _ = app.control.cancel("test-cleanup");
 
-    let (elapsed, stop_still_in_flight) = dispatched_while_stop_blocked.expect(
-        "R-1: UPS emergency shutdown must dispatch while a 15s unload stop is still blocked",
-    );
     assert!(
         stop_still_in_flight,
         "r-7: shutdown.dispatched must appear before stop.done (elapsed={elapsed:?})"
@@ -882,10 +798,8 @@ exit 0
 #[tokio::test]
 async fn ups_unload_never_preempts_or_clears_emergency_shutdown_fleet_lease() {
     use std::os::unix::fs::PermissionsExt;
-    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
-    let dir = std::env::temp_dir().join(format!("chaldea-ups-r1-lease-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
+    let dir = temp_test_dir("ups-r1-lease");
     let state_dir = dir.join("state");
     let models_dir = dir.join("models");
     let keep_dir = models_dir.join("keepme");
@@ -894,35 +808,15 @@ async fn ups_unload_never_preempts_or_clears_emergency_shutdown_fleet_lease() {
     std::fs::write(keep_dir.join("weights.bin"), vec![7u8; 4096]).unwrap();
 
     // Mock NUT reporting `OB DISCHRG` continuously.
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let nut_port = listener.local_addr().unwrap().port();
-    let nut_srv = tokio::spawn(async move {
-        loop {
-            let Ok((stream, _)) = listener.accept().await else {
-                break;
-            };
-            tokio::spawn(async move {
-                let (r, mut w) = stream.into_split();
-                let mut lines = BufReader::new(r).lines();
-                while let Ok(Some(line)) = lines.next_line().await {
-                    if line.starts_with("LIST VAR ") {
-                        let resp = concat!(
-                            "BEGIN LIST VAR cyberpower\n",
-                            "VAR cyberpower ups.status \"OB DISCHRG\"\n",
-                            "VAR cyberpower battery.charge \"50\"\n",
-                            "VAR cyberpower battery.runtime \"180\"\n",
-                            "VAR cyberpower ups.load \"40\"\n",
-                            "END LIST VAR cyberpower\n"
-                        );
-                        let _ = w.write_all(resp.as_bytes()).await;
-                    } else if line == "LOGOUT" {
-                        let _ = w.write_all(b"OK Goodbye\n").await;
-                        break;
-                    }
-                }
-            });
-        }
-    });
+    let (nut_port, nut_srv) = spawn_mock_nut_server(concat!(
+        "BEGIN LIST VAR cyberpower\n",
+        "VAR cyberpower ups.status \"OB DISCHRG\"\n",
+        "VAR cyberpower battery.charge \"50\"\n",
+        "VAR cyberpower battery.runtime \"180\"\n",
+        "VAR cyberpower ups.load \"40\"\n",
+        "END LIST VAR cyberpower\n"
+    ))
+    .await;
 
     // Two groups (`g1` running, `g2` running): `orbit stop` takes 1 s so unload is mid-flight
     // when emergency shutdown dispatches at t=1s, and cannot preempt or clear the shutdown lease.
@@ -969,45 +863,37 @@ async fn ups_unload_never_preempts_or_clears_emergency_shutdown_fleet_lease() {
     sd_perms.set_mode(0o755);
     std::fs::set_permissions(&sd_cmd, sd_perms).unwrap();
 
-    let mut cfg = Config::default();
-    cfg.ups.enabled = true;
-    cfg.ups.host = "127.0.0.1".into();
-    cfg.ups.port = nut_port;
-    cfg.ups.ups_name = "cyberpower".into();
-    cfg.ups.poll_interval_seconds = 1;
-    cfg.ups.debounce_seconds = 0;
-    cfg.ups.unload_on_battery = true;
-    cfg.ups.shutdown_after_seconds = 1;
-    cfg.ups.low_battery_pct = 0;
-    cfg.catalog.models_dir = models_dir.clone();
-    cfg.maintenance.nodes = vec![local_node.clone()];
-    cfg.maintenance.shutdown_cmd = vec![sd_cmd.display().to_string()];
-
-    let mut keys = Keys::open(&state_dir).unwrap();
-    let admin_key = keys
-        .create_with_options("admin", KeyScope::Admin, None)
-        .unwrap();
-    let flare = Flare::cli(fake_flare, Some("sparks".into()), Vec::new());
-    let app = Arc::new(App::new(
-        cfg,
-        flare,
-        Arc::new(Store::new()),
-        keys,
-        None,
-        state_dir.clone(),
-    ));
-    let router = router(app.clone());
+    let ta = TestApp::builder("ups-r1-lease")
+        .dir(state_dir.clone())
+        .state_dir(state_dir)
+        .flare(Flare::cli(fake_flare, Some("sparks".into()), Vec::new()))
+        .with_config(|cfg| {
+            cfg.ups.enabled = true;
+            cfg.ups.host = "127.0.0.1".into();
+            cfg.ups.port = nut_port;
+            cfg.ups.ups_name = "cyberpower".into();
+            cfg.ups.poll_interval_seconds = 1;
+            cfg.ups.debounce_seconds = 0;
+            cfg.ups.unload_on_battery = true;
+            cfg.ups.shutdown_after_seconds = 1;
+            cfg.ups.low_battery_pct = 0;
+            cfg.catalog.models_dir = models_dir.clone();
+            cfg.maintenance.nodes = vec![local_node.clone()];
+            cfg.maintenance.shutdown_cmd = vec![sd_cmd.display().to_string()];
+        })
+        .build();
+    let (app, router, admin_key) = (ta.app.clone(), ta.router.clone(), ta.key.clone());
 
     let sup = tokio::spawn(crate::ups::supervise(app.clone()));
 
     // Wait for emergency shutdown command to start running.
-    for _ in 0..80 {
-        if sd_started.exists() {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
-    assert!(sd_started.exists(), "emergency shutdown must start");
+    wait_for(
+        Duration::from_secs(5),
+        DEFAULT_POLL_INTERVAL,
+        "emergency shutdown start",
+        || async { sd_started.exists().then_some(()) },
+    )
+    .await;
 
     // Even if a retrying unload stop fires right now, it MUST refuse rather than preempting
     // `maintenance`, and `FleetLease` MUST stay owned by `maintenance` across the 1s stop window.
@@ -1070,38 +956,28 @@ async fn ups_unload_never_preempts_or_clears_emergency_shutdown_fleet_lease() {
 
 #[tokio::test]
 async fn ups_unload_retries_after_non_shutdown_maintenance_lease_releases() {
-    let dir = std::env::temp_dir().join(format!("chaldea-u1-retry-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
+    let dir = temp_test_dir("u1-retry");
     let state_dir = dir.join("state");
     let flare_state = dir.join("flare-state");
     std::fs::create_dir_all(&state_dir).unwrap();
     std::fs::create_dir_all(&flare_state).unwrap();
 
-    let mut cfg = Config::default();
-    cfg.ups.enabled = true;
-    cfg.ups.unload_on_battery = true;
-    cfg.ups.debounce_seconds = 0;
-    cfg.ups.shutdown_after_seconds = 0;
-    cfg.ups.low_battery_pct = 0;
-
-    let mut keys = Keys::open(&state_dir).unwrap();
-    let admin = keys
-        .create_with_options("admin", KeyScope::Admin, None)
-        .unwrap();
-    let flare = Flare::cli(
-        PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fake-flare")),
-        Some("sparks".into()),
-        vec![("FAKE_FLARE_STATE".into(), flare_state.display().to_string())],
-    );
-    let app = Arc::new(App::new(
-        cfg,
-        flare,
-        Arc::new(Store::new()),
-        keys,
-        None,
-        state_dir.clone(),
-    ));
-    let router = router(app.clone());
+    let ta = TestApp::builder("u1-retry")
+        .dir(state_dir.clone())
+        .state_dir(state_dir)
+        .flare(fake_flare(vec![(
+            "FAKE_FLARE_STATE".into(),
+            flare_state.display().to_string(),
+        )]))
+        .with_config(|cfg| {
+            cfg.ups.enabled = true;
+            cfg.ups.unload_on_battery = true;
+            cfg.ups.debounce_seconds = 0;
+            cfg.ups.shutdown_after_seconds = 0;
+            cfg.ups.low_battery_pct = 0;
+        })
+        .build();
+    let (app, router, admin) = (ta.app.clone(), ta.router.clone(), ta.key.clone());
 
     // Start `glm53f` so there is a live GPU workload to unload.
     let (st, _) = post_json(&router, "/api/groups/glm53f/start", &admin, "").await;
@@ -1196,86 +1072,43 @@ async fn ups_unload_retries_after_non_shutdown_maintenance_lease_releases() {
 
 #[tokio::test]
 async fn ups_supervise_populates_metrics_ups_live_and_history_series() {
-    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    let (nut_port, nut_srv) = spawn_mock_nut_server(concat!(
+        "BEGIN LIST VAR cyberpower\n",
+        "VAR cyberpower ups.status \"OL\"\n",
+        "VAR cyberpower ups.model \"CP1500PFCLCDa\"\n",
+        "VAR cyberpower battery.charge \"100\"\n",
+        "VAR cyberpower battery.runtime \"2800\"\n",
+        "VAR cyberpower ups.load \"42\"\n",
+        "VAR cyberpower ups.realpower.nominal \"1000\"\n",
+        "END LIST VAR cyberpower\n"
+    ))
+    .await;
 
-    let dir = std::env::temp_dir().join(format!("chaldea-ups-metrics-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    let state_dir = dir.join("state");
-    std::fs::create_dir_all(&state_dir).unwrap();
-
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let nut_port = listener.local_addr().unwrap().port();
-    let nut_srv = tokio::spawn(async move {
-        loop {
-            let Ok((stream, _)) = listener.accept().await else {
-                break;
-            };
-            tokio::spawn(async move {
-                let (r, mut w) = stream.into_split();
-                let mut lines = BufReader::new(r).lines();
-                while let Ok(Some(line)) = lines.next_line().await {
-                    if line.starts_with("LIST VAR ") {
-                        let resp = concat!(
-                            "BEGIN LIST VAR cyberpower\n",
-                            "VAR cyberpower ups.status \"OL\"\n",
-                            "VAR cyberpower ups.model \"CP1500PFCLCDa\"\n",
-                            "VAR cyberpower battery.charge \"100\"\n",
-                            "VAR cyberpower battery.runtime \"2800\"\n",
-                            "VAR cyberpower ups.load \"42\"\n",
-                            "VAR cyberpower ups.realpower.nominal \"1000\"\n",
-                            "END LIST VAR cyberpower\n"
-                        );
-                        let _ = w.write_all(resp.as_bytes()).await;
-                    } else if line == "LOGOUT" {
-                        let _ = w.write_all(b"OK Goodbye\n").await;
-                        break;
-                    }
-                }
-            });
-        }
-    });
-
-    let mut cfg = Config::default();
-    cfg.ups.enabled = true;
-    cfg.ups.host = "127.0.0.1".into();
-    cfg.ups.port = nut_port;
-    cfg.ups.ups_name = "cyberpower".into();
-    cfg.ups.poll_interval_seconds = 1;
-
-    let mut keys = Keys::open(&state_dir).unwrap();
-    let read_key = keys
-        .create_with_options("read", KeyScope::Read, None)
-        .unwrap();
-    let flare = Flare::cli(
-        PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fake-flare")),
-        Some("sparks".into()),
-        Vec::new(),
-    );
-    let app = Arc::new(App::new(
-        cfg,
-        flare,
-        Arc::new(Store::new()),
-        keys,
-        None,
-        state_dir.clone(),
-    ));
-    let router = router(app.clone());
+    let ta = TestApp::builder("ups-metrics")
+        .scoped_key("read", KeyScope::Read)
+        .with_config(|cfg| {
+            cfg.ups.enabled = true;
+            cfg.ups.host = "127.0.0.1".into();
+            cfg.ups.port = nut_port;
+            cfg.ups.ups_name = "cyberpower".into();
+            cfg.ups.poll_interval_seconds = 1;
+        })
+        .build();
+    let read_key = ta.key("read").to_owned();
+    let (app, router, dir) = (ta.app.clone(), ta.router.clone(), ta.dir.clone());
 
     let sup = tokio::spawn(crate::ups::supervise(app.clone()));
-    let mut metrics_body = Value::Null;
-    for _ in 0..40 {
-        let (st, body) = get_json(&router, "/api/metrics?window=300", Some(&read_key)).await;
-        assert_eq!(st, StatusCode::OK);
-        if body
-            .pointer("/ups/series/at")
-            .and_then(Value::as_array)
-            .is_some_and(|a| !a.is_empty())
-        {
-            metrics_body = body;
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
+    let metrics_body = wait_for_json(
+        &router,
+        "/api/metrics?window=300",
+        Some(&read_key),
+        |body| {
+            body.pointer("/ups/series/at")
+                .and_then(Value::as_array)
+                .is_some_and(|a| !a.is_empty())
+        },
+    )
+    .await;
 
     sup.abort();
     nut_srv.abort();

@@ -14,41 +14,30 @@ async fn health_is_open_and_everything_else_needs_a_key() {
     assert_eq!(r_body["status"], "ok");
 
     // Degraded instance (no metrics samples, no flare version) reports "degraded" and 503 on /api/ready (CR-1).
-    let deg_dir = std::env::temp_dir().join(format!("chaldea-deg-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&deg_dir);
-    std::fs::create_dir_all(&deg_dir).unwrap();
-    let mut deg_keys = Keys::open(&deg_dir).unwrap();
-    let _ = deg_keys.create("ops").unwrap();
-    let deg_app = Arc::new(App::new(
-        Config::default(),
-        Flare::cli(PathBuf::from("/nonexistent/flare"), None, Vec::new()),
-        Arc::new(Store::new()),
-        deg_keys,
-        None,
-        deg_dir.join("state"),
-    ));
-    let deg_router = super::router(deg_app);
-    let (h_status, h_body) = get_json(&deg_router, "/api/health", None).await;
+    let deg = TestApp::builder("deg")
+        .flare(Flare::cli(
+            PathBuf::from("/nonexistent/flare"),
+            None,
+            Vec::new(),
+        ))
+        .build();
+    let (h_status, h_body) = get_json(&deg.router, "/api/health", None).await;
     assert_eq!(h_status, StatusCode::OK);
     assert_eq!(h_body["status"], "degraded");
     assert_eq!(h_body["healthy"], false);
-    let (rd_status, rd_body) = get_json(&deg_router, "/api/ready", None).await;
+    let (rd_status, rd_body) = get_json(&deg.router, "/api/ready", None).await;
     assert_eq!(rd_status, StatusCode::SERVICE_UNAVAILABLE);
     assert_eq!(rd_body["status"], "degraded");
 
     // Q-3: a transient `flare --version` failure at startup self-heals once flare becomes available.
-    let heal_flare = deg_dir.join("transient-flare.sh");
-    let heal_store = Arc::new(crate::metrics::tests::recorded());
-    let heal_app = Arc::new(App::new(
-        Config::default(),
-        Flare::cli(heal_flare.clone(), None, Vec::new()),
-        heal_store,
-        Keys::open(&deg_dir).unwrap(),
-        None,
-        deg_dir.join("heal-state"),
-    ));
-    let heal_router = super::router(heal_app.clone());
-    let (st1, b1) = get_json(&heal_router, "/api/ready", None).await;
+    let heal_flare = deg.dir.join("transient-flare.sh");
+    let heal = TestApp::builder("heal")
+        .dir(deg.dir.clone())
+        .state_dir(deg.dir.join("heal-state"))
+        .flare(Flare::cli(heal_flare.clone(), None, Vec::new()))
+        .recorded_metrics()
+        .build();
+    let (st1, b1) = get_json(&heal.router, "/api/ready", None).await;
     assert_eq!(st1, StatusCode::SERVICE_UNAVAILABLE);
     assert_eq!(b1["degraded_reasons"], json!(["flare_unavailable"]));
 
@@ -59,12 +48,12 @@ async fn health_is_open_and_everything_else_needs_a_key() {
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&heal_flare, std::fs::Permissions::from_mode(0o755)).unwrap();
     }
-    heal_app.reset_flare_version_probe_cooldown().await;
-    let (st2, b2) = get_json(&heal_router, "/api/ready", None).await;
+    heal.app.reset_flare_version_probe_cooldown().await;
+    let (st2, b2) = get_json(&heal.router, "/api/ready", None).await;
     assert_eq!(st2, StatusCode::OK);
     assert_eq!(b2["status"], "ok");
     assert_eq!(b2["flare"]["version"], "flare 0.9.9-recovered");
-    let _ = std::fs::remove_dir_all(&deg_dir);
+    deg.cleanup();
 
     for path in [
         "/api/cluster",
@@ -87,38 +76,25 @@ async fn health_is_open_and_everything_else_needs_a_key() {
 
 #[tokio::test]
 async fn key_revocation_takes_effect_asynchronously() {
-    let directory = std::env::temp_dir().join(format!("chaldea-api-revoke-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&directory);
-    let mut keys = Keys::open(&directory).unwrap();
-    let secret = keys.create("test").unwrap();
-    let flare = Flare::cli(
-        PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fake-flare")),
-        Some("sparks".into()),
-        Vec::new(),
-    );
-    let app = Arc::new(App::new(
-        Config::default(),
-        flare,
-        Arc::new(crate::metrics::tests::recorded()),
-        keys,
-        None,
-        directory.join("state"),
-    ));
-    let router = router(app.clone());
-    let (status, _) = get_json(&router, "/api/cluster", Some(&secret)).await;
+    let ta = TestApp::builder("api-revoke")
+        .scoped_key("test", KeyScope::Admin)
+        .recorded_metrics()
+        .build();
+    let secret = ta.key("test").to_owned();
+    let (status, _) = get_json(&ta.router, "/api/cluster", Some(&secret)).await;
     assert_eq!(status, StatusCode::OK);
 
     // Add a new key and revoke the old one via a separate handle (like `chaldea key`).
-    let mut cli_keys = Keys::open(&directory).unwrap();
+    let mut cli_keys = Keys::open(&ta.dir).unwrap();
     let added = cli_keys.create("second").unwrap();
     cli_keys.revoke("test").unwrap();
-    app.keys.lock().unwrap().clear_modified();
+    ta.app.keys.lock().unwrap().clear_modified();
 
-    let (status, _) = get_json(&router, "/api/cluster", Some(&secret)).await;
+    let (status, _) = get_json(&ta.router, "/api/cluster", Some(&secret)).await;
     assert_eq!(status, StatusCode::UNAUTHORIZED);
-    let (status, _) = get_json(&router, "/api/cluster", Some(&added)).await;
+    let (status, _) = get_json(&ta.router, "/api/cluster", Some(&added)).await;
     assert_eq!(status, StatusCode::OK);
-    let _ = std::fs::remove_dir_all(&directory);
+    ta.cleanup();
 }
 
 #[tokio::test]
@@ -214,25 +190,15 @@ fn a_public_host_replaces_the_node_name_in_urls() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn concurrent_key_reload_and_auth_requests_honor_revocation() {
-    let dir = std::env::temp_dir().join(format!("chaldea-key-race-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
-    let mut keys = Keys::open(&dir).unwrap();
-    let keep_secret = keys.create("keep").unwrap();
-    let revoke_secret = keys.create("ephemeral").unwrap();
-    let app = Arc::new(App::new(
-        Config::default(),
-        Flare::cli(
-            PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fake-flare")),
-            Some("sparks".into()),
-            Vec::new(),
-        ),
-        Arc::new(crate::metrics::tests::recorded()),
-        keys,
-        Some("flare fake".into()),
-        dir.join("state"),
-    ));
-    let router = router(app);
+    let ta = TestApp::builder("key-race")
+        .scoped_key("keep", KeyScope::Admin)
+        .scoped_key("ephemeral", KeyScope::Admin)
+        .recorded_metrics()
+        .flare_version("flare fake")
+        .build();
+    let keep_secret = ta.key("keep").to_owned();
+    let revoke_secret = ta.key("ephemeral").to_owned();
+    let (dir, router) = (ta.dir.clone(), ta.router.clone());
 
     // Concurrently fire authenticated requests while revoking `ephemeral` on disk.
     let dir_clone = dir.clone();
@@ -519,27 +485,15 @@ fn every_registered_route_has_explicit_scope_classification() {
 
 #[tokio::test]
 async fn self_metrics_exposes_prometheus_and_json_behind_read_auth() {
-    let dir = std::env::temp_dir().join(format!("chaldea-self-metrics-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
-
-    let mut keys = Keys::open(&dir).unwrap();
-    let read_secret = keys
-        .create_with_options("viewer", KeyScope::Read, None)
-        .unwrap();
-    let _admin_secret = keys
-        .create_with_options("boss", KeyScope::Admin, None)
-        .unwrap();
-    let store = Arc::new(crate::metrics::tests::recorded());
-    let app = Arc::new(App::new(
-        Config::default(),
-        Flare::cli(PathBuf::from("flare"), None, vec![]),
-        store,
-        keys,
-        Some("0.22.0".into()),
-        dir.clone(),
-    ));
-    let router = router(app);
+    let ta = TestApp::builder("self-metrics")
+        .scoped_key("viewer", KeyScope::Read)
+        .scoped_key("boss", KeyScope::Admin)
+        .recorded_metrics()
+        .flare(Flare::cli(PathBuf::from("flare"), None, vec![]))
+        .flare_version("0.22.0")
+        .build();
+    let read_secret = ta.key("viewer").to_owned();
+    let (dir, router) = (ta.dir.clone(), ta.router.clone());
 
     // 1. Unauthenticated /api/self-metrics is rejected with 401 and increments unauthorized.
     let res = router
@@ -692,29 +646,13 @@ async fn self_metrics_exposes_prometheus_and_json_behind_read_auth() {
 
 #[tokio::test]
 async fn cluster_prometheus_exporter_requires_read_auth_and_emits_valid_metrics() {
-    let dir = std::env::temp_dir().join(format!("chaldea-cluster-prom-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
-
-    let mut keys = Keys::open(&dir).unwrap();
-    let read_secret = keys
-        .create_with_options("grafana", KeyScope::Read, None)
-        .unwrap();
-    let flare = Flare::cli(
-        PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fake-flare")),
-        Some("sparks".into()),
-        Vec::new(),
-    );
-    let store = Arc::new(crate::metrics::tests::recorded());
-    let app = Arc::new(App::new(
-        Config::default(),
-        flare,
-        store,
-        keys,
-        Some("0.22.0".into()),
-        dir.clone(),
-    ));
-    let router = router(app);
+    let ta = TestApp::builder("cluster-prom")
+        .scoped_key("grafana", KeyScope::Read)
+        .recorded_metrics()
+        .flare_version("0.22.0")
+        .build();
+    let read_secret = ta.key("grafana").to_owned();
+    let (dir, router) = (ta.dir.clone(), ta.router.clone());
 
     // Unauthenticated request is rejected with 401.
     let res = router
@@ -762,26 +700,18 @@ async fn cluster_prometheus_exporter_requires_read_auth_and_emits_valid_metrics(
 
 #[tokio::test]
 async fn audit_hardening_health_redaction_401_audit_and_stream_caps() {
-    let dir = std::env::temp_dir().join(format!("chaldea-api-m3m4m5-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    let mut keys = Keys::open(&dir).unwrap();
-    let secret = keys.create("admin").unwrap();
-    let flare = Flare::cli(
-        PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fake-flare")),
-        Some("sparks".into()),
-        Vec::new(),
-    );
     let store = Arc::new(crate::metrics::tests::recorded());
     store.set_stream_error_for_test("sensitive-internal-stderr-path".into());
-    let app_arc = Arc::new(App::new(
-        Config::default(),
-        flare,
-        store,
-        keys,
-        Some("flare fake".into()),
-        dir.join("state"),
-    ));
-    let r = router(app_arc.clone());
+    let ta = TestApp::builder("api-m3m4m5")
+        .store(store)
+        .flare_version("flare fake")
+        .build();
+    let (dir, app_arc, r, secret) = (
+        ta.dir.clone(),
+        ta.app.clone(),
+        ta.router.clone(),
+        ta.key.clone(),
+    );
 
     // M3: unauthenticated /api/health & /api/ready redact flare.program and metrics_stream.last_error.
     let (st, health) = get_json(&r, "/api/health", None).await;
@@ -914,34 +844,15 @@ async fn audit_hardening_health_redaction_401_audit_and_stream_caps() {
 async fn state_directory_and_persisted_state_files_enforce_private_0700_0600_modes() {
     use std::os::unix::fs::PermissionsExt;
 
-    let dir = std::env::temp_dir().join(format!("chaldea-state-perms-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
+    let dir = temp_test_dir("state-perms");
     let cfg_dir = dir.join("cfg");
     let state_dir = cfg_dir.join("state");
-    std::fs::create_dir_all(&cfg_dir).unwrap();
-
-    let mut keys = Keys::open(&cfg_dir).unwrap();
-    let admin = keys
-        .create_with_options("admin", KeyScope::Admin, None)
-        .unwrap();
-    let flare = Flare::cli(
-        PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fake-flare")),
-        Some("sparks".into()),
-        Vec::new(),
-    );
-    let cfg = Config {
-        pre_start: vec!["true".into()],
-        ..Config::default()
-    };
-    let app = Arc::new(App::new(
-        cfg,
-        flare,
-        Arc::new(Store::new()),
-        keys,
-        None,
-        state_dir.clone(),
-    ));
-    let r = router(app.clone());
+    let ta = TestApp::builder("state-perms")
+        .dir(cfg_dir)
+        .state_dir(state_dir.clone())
+        .with_config(|cfg| cfg.pre_start = vec!["true".into()])
+        .build();
+    let (app, r, admin) = (ta.app.clone(), ta.router.clone(), ta.key.clone());
 
     // Trigger writers for audit.jsonl, quiet-hours.json, last-operation.json, flare-update.json, and uplink.pid.
     app.record_audit("test", json!({"event": "perm_check"}))

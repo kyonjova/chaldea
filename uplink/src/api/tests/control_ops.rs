@@ -196,19 +196,12 @@ async fn logs_open_immediately_while_a_launch_is_loading() {
     let (status, _) = post_json(&router, "/api/groups/glm53f/start", &key, "").await;
     assert_eq!(status, StatusCode::ACCEPTED);
 
-    let launch = {
-        let mut found = None;
-        for _ in 0..100 {
-            let (_, body) = get_json(&router, "/api/operation", Some(&key)).await;
-            if let Some(id) = body["operation"]["launch"].as_str() {
-                assert_eq!(body["operation"]["phase"], "loading");
-                found = Some(id.to_owned());
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-        found.expect("operation.launch to be populated during loading")
-    };
+    let body = wait_for_json(&router, "/api/operation", Some(&key), |b| {
+        b["operation"]["launch"].is_string()
+    })
+    .await;
+    assert_eq!(body["operation"]["phase"], "loading");
+    let launch = body["operation"]["launch"].as_str().unwrap().to_owned();
 
     let request = axum::http::Request::builder()
         .uri(format!("/api/groups/glm53f/logs?launch={launch}"))
@@ -229,38 +222,17 @@ async fn logs_open_immediately_while_a_launch_is_loading() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn pre_start_timeout_cleans_up_and_continues() {
-    let directory =
-        std::env::temp_dir().join(format!("chaldea-control-timeout-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&directory);
-    let mut keys = Keys::open(&directory).unwrap();
-    let secret = keys.create("aurora").unwrap();
-    let flare = Flare::cli(
-        PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fake-flare")),
-        Some("sparks".into()),
-        vec![
-            (
-                "FAKE_FLARE_STATE".to_owned(),
-                directory.join("cluster").display().to_string(),
-            ),
-            ("FAKE_FLARE_PERIOD".to_owned(), "0.1".to_owned()),
-            ("FAKE_FLARE_LOAD".to_owned(), "0.3".to_owned()),
-        ],
-    );
-    let config = Config {
-        pre_start: vec!["sh".into(), "-c".into(), "echo starting; sleep 30".into()],
-        pre_start_timeout_seconds: 1,
-        start_timeout_seconds: 20,
-        ..Config::default()
-    };
-    let store = Arc::new(Store::new());
-    tokio::spawn(crate::metrics::supervise(flare.clone(), store.clone()));
-    let state_dir = directory.join("state");
-    let app = App::new(config, flare, store, keys, None, state_dir.clone());
-    let router = router(Arc::new(app));
+    let ta = TestApp::builder("control-timeout")
+        .supervised_cluster(&[("FAKE_FLARE_LOAD", "0.3")])
+        .with_config(|c| {
+            c.pre_start = vec!["sh".into(), "-c".into(), "echo starting; sleep 30".into()];
+            c.pre_start_timeout_seconds = 1;
+        })
+        .build();
 
-    let (status, _) = post_json(&router, "/api/groups/glm53f/start", &secret, "").await;
+    let (status, _) = post_json(&ta.router, "/api/groups/glm53f/start", &ta.key, "").await;
     assert_eq!(status, StatusCode::ACCEPTED);
-    let operation = finished(&router, &secret).await;
+    let operation = finished(&ta.router, &ta.key).await;
     assert_eq!(operation["state"], "succeeded", "{operation}");
     let log: Vec<&str> = operation["log"]
         .as_array()
@@ -273,106 +245,64 @@ async fn pre_start_timeout_cleans_up_and_continues() {
         "{log:?}"
     );
     // Audit log was written asynchronously for both requested and finished events.
-    let audit = std::fs::read_to_string(state_dir.join("audit.jsonl")).unwrap();
+    let audit = std::fs::read_to_string(ta.state_dir.join("audit.jsonl")).unwrap();
     assert_eq!(audit.lines().count(), 2, "{audit}");
+    ta.cleanup();
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn start_succeeds_via_one_shot_metrics_when_stream_is_down() {
-    let directory =
-        std::env::temp_dir().join(format!("chaldea-control-fallback-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&directory);
-    let mut keys = Keys::open(&directory).unwrap();
-    let secret = keys.create("aurora").unwrap();
-    let flare = Flare::cli(
-        PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fake-flare")),
-        Some("sparks".into()),
-        vec![
-            (
-                "FAKE_FLARE_STATE".to_owned(),
-                directory.join("cluster").display().to_string(),
-            ),
-            ("FAKE_FLARE_LOAD".to_owned(), "0.2".to_owned()),
-        ],
-    );
+    let dir = temp_test_dir("control-fallback");
+    let flare = fake_flare(vec![
+        (
+            "FAKE_FLARE_STATE".to_owned(),
+            dir.join("cluster").display().to_string(),
+        ),
+        ("FAKE_FLARE_LOAD".to_owned(), "0.2".to_owned()),
+    ]);
     // Intentionally do NOT spawn `metrics::supervise`: `store.alive()` stays false until
     // one-shot `flare orbit metrics` delivers samples.
-    let store = Arc::new(Store::new());
-    let app = App::new(
-        Config {
-            start_timeout_seconds: 20,
-            ..Config::default()
-        },
-        flare,
-        store,
-        keys,
-        None,
-        directory.join("state"),
-    );
-    let router = router(Arc::new(app));
+    let ta = TestApp::builder("control-fallback")
+        .dir(dir)
+        .flare(flare)
+        .with_config(|c| c.start_timeout_seconds = 20)
+        .build();
 
-    let (status, _) = post_json(&router, "/api/groups/glm53f/start", &secret, "").await;
+    let (status, _) = post_json(&ta.router, "/api/groups/glm53f/start", &ta.key, "").await;
     assert_eq!(status, StatusCode::ACCEPTED);
-    let operation = finished(&router, &secret).await;
+    let operation = finished(&ta.router, &ta.key).await;
     assert_eq!(operation["state"], "succeeded", "{operation}");
     assert_eq!(operation["phase"], "serving");
-    let _ = std::fs::remove_dir_all(&directory);
+    ta.cleanup();
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn running_operation_can_be_cancelled() {
-    let directory =
-        std::env::temp_dir().join(format!("chaldea-control-cancel-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&directory);
-    let mut keys = Keys::open(&directory).unwrap();
-    let secret = keys.create("aurora").unwrap();
-    let flare = Flare::cli(
-        PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fake-flare")),
-        Some("sparks".into()),
-        vec![
-            (
-                "FAKE_FLARE_STATE".to_owned(),
-                directory.join("cluster").display().to_string(),
-            ),
-            ("FAKE_FLARE_PERIOD".to_owned(), "0.1".to_owned()),
-            ("FAKE_FLARE_LOAD".to_owned(), "0.3".to_owned()),
-        ],
-    );
-    let state_dir = directory.join("state");
-    let store = Arc::new(Store::new());
-    tokio::spawn(crate::metrics::supervise(flare.clone(), store.clone()));
-    let app = App::new(
-        Config {
-            pre_start: vec!["sh".into(), "-c".into(), "sleep 30".into()],
-            pre_start_timeout_seconds: 60,
-            start_timeout_seconds: 20,
-            ..Config::default()
-        },
-        flare,
-        store,
-        keys,
-        None,
-        state_dir.clone(),
-    );
-    let router = router(Arc::new(app));
+    let ta = TestApp::builder("control-cancel")
+        .supervised_cluster(&[("FAKE_FLARE_LOAD", "0.3")])
+        .with_config(|c| {
+            c.pre_start = vec!["sh".into(), "-c".into(), "sleep 30".into()];
+            c.pre_start_timeout_seconds = 60;
+        })
+        .build();
 
     // Cancelling when idle returns 409.
-    let (status, _) = post_json(&router, "/api/operation/cancel", &secret, "").await;
+    let (status, _) = post_json(&ta.router, "/api/operation/cancel", &ta.key, "").await;
     assert_eq!(status, StatusCode::CONFLICT);
 
-    let (status, _) = post_json(&router, "/api/groups/glm53f/start", &secret, "").await;
+    let (status, _) = post_json(&ta.router, "/api/groups/glm53f/start", &ta.key, "").await;
     assert_eq!(status, StatusCode::ACCEPTED);
     tokio::time::sleep(Duration::from_millis(150)).await;
 
-    let (status, _) = post_json(&router, "/api/operation/cancel", &secret, "").await;
+    let (status, _) = post_json(&ta.router, "/api/operation/cancel", &ta.key, "").await;
     assert_eq!(status, StatusCode::ACCEPTED);
 
-    let operation = finished(&router, &secret).await;
+    let operation = finished(&ta.router, &ta.key).await;
     assert_eq!(operation["state"], "cancelled", "{operation}");
     assert_eq!(operation["error"], "cancelled by aurora");
-    let audit = std::fs::read_to_string(state_dir.join("audit.jsonl")).unwrap();
+    let audit = std::fs::read_to_string(ta.state_dir.join("audit.jsonl")).unwrap();
     assert!(audit.contains("\"event\":\"cancelled\""), "{audit}");
-    let _ = std::fs::remove_dir_all(&directory);
+    ta.cleanup();
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -400,27 +330,12 @@ async fn unexpected_exit_records_last_crash_and_notifies() {
         let _ = axum::serve(listener, ntfy_app).await;
     });
 
-    let directory = std::env::temp_dir().join(format!("chaldea-crash-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&directory);
-    let mut keys = Keys::open(&directory).unwrap();
-    let secret = keys.create("aurora").unwrap();
-    let flare = Flare::cli(
-        PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fake-flare")),
-        Some("sparks".into()),
-        Vec::new(),
-    );
-    let mut config = Config::default();
-    config.notify.ntfy_url = Some(format!("http://{ntfy_addr}/alerts"));
     let store = Arc::new(crate::metrics::tests::recorded());
-    let app = Arc::new(App::new(
-        config,
-        flare,
-        store.clone(),
-        keys,
-        None,
-        directory.join("state"),
-    ));
-    let watcher = control::spawn_exit_watcher(app.clone());
+    let ta = TestApp::builder("crash")
+        .with_config(|c| c.notify.ntfy_url = Some(format!("http://{ntfy_addr}/alerts")))
+        .store(store.clone())
+        .build();
+    let watcher = control::spawn_exit_watcher(ta.app.clone());
 
     // Simulate rank 0 dying with exit 137 (OOM kill) while no stop/switch operation ran.
     let mut crashed: Value = serde_json::from_str(
@@ -439,19 +354,21 @@ async fn unexpected_exit_records_last_crash_and_notifies() {
     }
     store.ingest(&serde_json::from_value(crashed).unwrap());
 
-    for _ in 0..40 {
-        if !alerts.lock().unwrap().is_empty() {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(25)).await;
-    }
-    let received = alerts.lock().unwrap().clone();
+    let received = wait_for(
+        Duration::from_secs(2),
+        DEFAULT_POLL_INTERVAL,
+        "crash notification alert",
+        || async {
+            let got = alerts.lock().unwrap().clone();
+            (!got.is_empty()).then_some(got)
+        },
+    )
+    .await;
     assert_eq!(received.len(), 1, "{received:?}");
     assert!(received[0].0.contains("glm53f"));
     assert!(received[0].1.contains("137"));
 
-    let router = router(app);
-    let (status, body) = get_json(&router, "/api/groups", Some(&secret)).await;
+    let (status, body) = get_json(&ta.router, "/api/groups", Some(&ta.key)).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body["last_crash"]["group"], "glm53f");
     assert_eq!(body["last_crash"]["exit"], 137);
@@ -471,46 +388,32 @@ async fn unexpected_exit_records_last_crash_and_notifies() {
 
     watcher.abort();
     ntfy_server.abort();
-    let _ = std::fs::remove_dir_all(&directory);
+    ta.cleanup();
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn busy_group_drains_gracefully_and_stops_once_idle() {
-    let directory = std::env::temp_dir().join(format!("chaldea-drain-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&directory);
-    let mut keys = Keys::open(&directory).unwrap();
-    let secret = keys.create("aurora").unwrap();
-    let flare = Flare::cli(
-        PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fake-flare")),
-        Some("sparks".into()),
-        vec![
-            (
-                "FAKE_FLARE_STATE".to_owned(),
-                directory.join("cluster").display().to_string(),
-            ),
-            ("FAKE_FLARE_PERIOD".to_owned(), "0.1".to_owned()),
-            ("FAKE_FLARE_LOAD".to_owned(), "0.1".to_owned()),
-        ],
-    );
-    let state_dir = directory.join("state");
+    let dir = temp_test_dir("drain");
+    let flare = fake_flare(vec![
+        (
+            "FAKE_FLARE_STATE".to_owned(),
+            dir.join("cluster").display().to_string(),
+        ),
+        ("FAKE_FLARE_PERIOD".to_owned(), "0.1".to_owned()),
+        ("FAKE_FLARE_LOAD".to_owned(), "0.1".to_owned()),
+    ]);
     let store = Arc::new(Store::new());
-    let app = Arc::new(App::new(
-        Config {
-            start_timeout_seconds: 20,
-            ..Config::default()
-        },
-        flare.clone(),
-        store.clone(),
-        keys,
-        None,
-        state_dir,
-    ));
-    let router = router(app.clone());
+    let ta = TestApp::builder("drain")
+        .dir(dir)
+        .flare(flare.clone())
+        .store(store.clone())
+        .with_config(|c| c.start_timeout_seconds = 20)
+        .build();
 
     // Start glm53f on the fake cluster first.
-    let (status, _) = post_json(&router, "/api/groups/glm53f/start", &secret, "").await;
+    let (status, _) = post_json(&ta.router, "/api/groups/glm53f/start", &ta.key, "").await;
     assert_eq!(status, StatusCode::ACCEPTED);
-    let op = finished(&router, &secret).await;
+    let op = finished(&ta.router, &ta.key).await;
     assert_eq!(op["state"], "succeeded", "{op}");
 
     // Inject a busy live sample (2 active requests) and keep the stream marked alive.
@@ -530,15 +433,15 @@ async fn busy_group_drains_gracefully_and_stops_once_idle() {
     store.ingest(&busy_sample);
 
     // Plain stop is refused with 409 busy.
-    let (status, body) = post_json(&router, "/api/groups/glm53f/stop", &secret, "{}").await;
+    let (status, body) = post_json(&ta.router, "/api/groups/glm53f/stop", &ta.key, "{}").await;
     assert_eq!(status, StatusCode::CONFLICT, "{body}");
     assert_eq!(body["busy"]["active"], 2);
 
     // Drain stop accepts 202 in phase "draining".
     let (status, body) = post_json(
-        &router,
+        &ta.router,
         "/api/groups/glm53f/stop",
-        &secret,
+        &ta.key,
         r#"{"drain":true,"drain_timeout_seconds":10}"#,
     )
     .await;
@@ -563,7 +466,7 @@ async fn busy_group_drains_gracefully_and_stops_once_idle() {
     }
     store.ingest(&idle_sample);
 
-    let op = finished(&router, &secret).await;
+    let op = finished(&ta.router, &ta.key).await;
     assert_eq!(op["state"], "succeeded", "{op}");
     assert_eq!(op["phase"], "stopped", "{op}");
     let log_joined = op["log"]
@@ -576,16 +479,14 @@ async fn busy_group_drains_gracefully_and_stops_once_idle() {
     assert!(log_joined.contains("draining glm53f"), "{log_joined}");
     assert!(log_joined.contains("drained glm53f"), "{log_joined}");
 
-    let _ = std::fs::remove_dir_all(&directory);
+    ta.cleanup();
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn benchmark_runs_astrolabe_and_captures_report_and_discord_card() {
     use std::os::unix::fs::PermissionsExt;
-    let directory = std::env::temp_dir().join(format!("chaldea-bench-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&directory);
-    std::fs::create_dir_all(&directory).unwrap();
-    let fake_astrolabe = directory.join("fake-astrolabe");
+    let dir = temp_test_dir("bench");
+    let fake_astrolabe = dir.join("fake-astrolabe");
     std::fs::write(
             &fake_astrolabe,
             "#!/bin/sh\n\
@@ -606,51 +507,39 @@ async fn benchmark_runs_astrolabe_and_captures_report_and_discord_card() {
         .unwrap();
     std::fs::set_permissions(&fake_astrolabe, std::fs::Permissions::from_mode(0o755)).unwrap();
 
-    let mut keys = Keys::open(&directory).unwrap();
-    let secret = keys.create("aurora").unwrap();
-    let flare = Flare::cli(
-        PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fake-flare")),
-        Some("sparks".into()),
-        Vec::new(),
-    );
-    let mut config = Config::default();
-    config.astrolabe.program = fake_astrolabe;
-    let app = App::new(
-        config,
-        flare,
-        Arc::new(crate::metrics::tests::recorded()),
-        keys,
-        None,
-        directory.join("state"),
-    );
-    let router = router(Arc::new(app));
+    let ta = TestApp::builder("bench")
+        .dir(dir)
+        .with_config(|c| c.astrolabe.program = fake_astrolabe)
+        .recorded_metrics()
+        .build();
 
-    let (status, body) = get_json(&router, "/api/benchmark", Some(&secret)).await;
+    let (status, body) = get_json(&ta.router, "/api/benchmark", Some(&ta.key)).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body["available"], true);
     assert_eq!(body["version"], "astrolabe 0.1.0");
 
-    let (status, _) = post_json(&router, "/api/benchmark", &secret, r#"{"profile":"bogus"}"#).await;
+    let (status, _) = post_json(
+        &ta.router,
+        "/api/benchmark",
+        &ta.key,
+        r#"{"profile":"bogus"}"#,
+    )
+    .await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
 
     let (status, body) = post_json(
-        &router,
+        &ta.router,
         "/api/benchmark",
-        &secret,
+        &ta.key,
         r#"{"profile":"quick","suites":["smoke"]}"#,
     )
     .await;
     assert_eq!(status, StatusCode::ACCEPTED, "{body}");
 
-    let mut finished_bench = Value::Null;
-    for _ in 0..80 {
-        let (_, body) = get_json(&router, "/api/benchmark", Some(&secret)).await;
-        if body["current"]["state"] != "running" {
-            finished_bench = body;
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
+    let finished_bench = wait_for_json(&ta.router, "/api/benchmark", Some(&ta.key), |body| {
+        body["current"]["state"] != "running"
+    })
+    .await;
     assert_eq!(
         finished_bench["current"]["state"], "succeeded",
         "{finished_bench}"
@@ -663,7 +552,7 @@ async fn benchmark_runs_astrolabe_and_captures_report_and_discord_card() {
             .contains("Smoke 15/15")
     );
     assert_eq!(finished_bench["history"].as_array().unwrap().len(), 1);
-    let _ = std::fs::remove_dir_all(&directory);
+    ta.cleanup();
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -686,40 +575,26 @@ async fn concurrent_starts_allow_only_one_and_reject_the_racer() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn cancellation_during_graceful_drain_aborts_cleanly() {
-    let directory =
-        std::env::temp_dir().join(format!("chaldea-drain-cancel-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&directory);
-    let mut keys = Keys::open(&directory).unwrap();
-    let secret = keys.create("aurora").unwrap();
-    let flare = Flare::cli(
-        PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fake-flare")),
-        Some("sparks".into()),
-        vec![
-            (
-                "FAKE_FLARE_STATE".to_owned(),
-                directory.join("cluster").display().to_string(),
-            ),
-            ("FAKE_FLARE_PERIOD".to_owned(), "0.1".to_owned()),
-            ("FAKE_FLARE_LOAD".to_owned(), "0.1".to_owned()),
-        ],
-    );
+    let dir = temp_test_dir("drain-cancel");
+    let flare = fake_flare(vec![
+        (
+            "FAKE_FLARE_STATE".to_owned(),
+            dir.join("cluster").display().to_string(),
+        ),
+        ("FAKE_FLARE_PERIOD".to_owned(), "0.1".to_owned()),
+        ("FAKE_FLARE_LOAD".to_owned(), "0.1".to_owned()),
+    ]);
     let store = Arc::new(Store::new());
-    let app = Arc::new(App::new(
-        Config {
-            start_timeout_seconds: 20,
-            ..Config::default()
-        },
-        flare.clone(),
-        store.clone(),
-        keys,
-        None,
-        directory.join("state"),
-    ));
-    let router = router(app);
+    let ta = TestApp::builder("drain-cancel")
+        .dir(dir)
+        .flare(flare.clone())
+        .store(store.clone())
+        .with_config(|c| c.start_timeout_seconds = 20)
+        .build();
 
-    let (status, _) = post_json(&router, "/api/groups/glm53f/start", &secret, "").await;
+    let (status, _) = post_json(&ta.router, "/api/groups/glm53f/start", &ta.key, "").await;
     assert_eq!(status, StatusCode::ACCEPTED);
-    assert_eq!(finished(&router, &secret).await["state"], "succeeded");
+    assert_eq!(finished(&ta.router, &ta.key).await["state"], "succeeded");
 
     // Keep group busy so drain waits until cancelled.
     let mut busy_sample = flare.metrics_once().await.unwrap();
@@ -738,86 +613,69 @@ async fn cancellation_during_graceful_drain_aborts_cleanly() {
     store.ingest(&busy_sample);
 
     let (status, body) = post_json(
-        &router,
+        &ta.router,
         "/api/groups/glm53f/stop",
-        &secret,
+        &ta.key,
         r#"{"drain":true,"drain_timeout_seconds":30}"#,
     )
     .await;
     assert_eq!(status, StatusCode::ACCEPTED, "{body}");
     assert_eq!(body["operation"]["phase"], "draining");
 
-    let (c_status, c_body) = post_json(&router, "/api/operation/cancel", &secret, "").await;
+    let (c_status, c_body) = post_json(&ta.router, "/api/operation/cancel", &ta.key, "").await;
     assert_eq!(c_status, StatusCode::ACCEPTED, "{c_body}");
 
-    let op = finished(&router, &secret).await;
+    let op = finished(&ta.router, &ta.key).await;
     assert_eq!(op["state"], "cancelled", "{op}");
-    let _ = std::fs::remove_dir_all(&directory);
+    ta.cleanup();
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn fleet_down_enforces_scope_reports_active_workloads_and_unloads_idle_fleet() {
-    let dir = std::env::temp_dir().join(format!("chaldea-fleet-down-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
+    let dir = temp_test_dir("fleet-down");
     let state = dir.join("cluster");
     std::fs::create_dir_all(&state).unwrap();
 
-    let mut cfg = Config {
-        flare: PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fake-flare")),
-        orbit_backend: crate::config::OrbitBackend::Cli,
-        start_timeout_seconds: 20,
-        ..Config::default()
-    };
-    cfg.ups.enabled = false;
-    let flare = Flare::cli(
-        cfg.flare.clone(),
-        Some("sparks".into()),
-        vec![
-            ("FAKE_FLARE_STATE".into(), state.display().to_string()),
-            ("FAKE_FLARE_LOAD".into(), "0.1".into()),
-            ("FAKE_FLARE_PERIOD".into(), "0.05".into()),
-        ],
-    );
     let store = Arc::new(Store::new());
-    let mut keys = Keys::open(&dir).unwrap();
-    let read_key = keys
-        .create_with_options("reader", KeyScope::Read, None)
-        .unwrap();
-    let ctrl_key = keys
-        .create_with_options("operator", KeyScope::Control, None)
-        .unwrap();
-    let app = Arc::new(App::new(
-        cfg,
-        flare.clone(),
-        store.clone(),
-        keys,
-        None,
-        dir.join("uplink-state"),
-    ));
-    let watcher = tokio::spawn(crate::metrics::supervise(flare, store.clone()));
-    let router = router(app.clone());
+    let mut ta = TestApp::builder("fleet-down")
+        .dir(dir.clone())
+        .state_dir(dir.join("uplink-state"))
+        .with_config(|cfg| {
+            cfg.flare = fake_flare_path();
+            cfg.orbit_backend = crate::config::OrbitBackend::Cli;
+            cfg.start_timeout_seconds = 20;
+            cfg.ups.enabled = false;
+        })
+        .supervised_cluster(&[("FAKE_FLARE_LOAD", "0.1"), ("FAKE_FLARE_PERIOD", "0.05")])
+        .store(store.clone())
+        .scoped_key("reader", KeyScope::Read)
+        .scoped_key("operator", KeyScope::Control)
+        .build();
+    let read_key = ta.key("reader").to_owned();
+    let ctrl_key = ta.key("operator").to_owned();
 
     // 1. Read-scoped key is forbidden (`POST /api/fleet/down` requires `control`).
-    let (st, _) = post_json(&router, "/api/fleet/down", &read_key, "{}").await;
+    let (st, _) = post_json(&ta.router, "/api/fleet/down", &read_key, "{}").await;
     assert_eq!(st, StatusCode::FORBIDDEN);
 
     // 2. Idle cluster returns 200 with `already_idle: true` and releases its pre-acquired lease.
-    let (st, body) = post_json(&router, "/api/fleet/down", &ctrl_key, "{}").await;
+    let (st, body) = post_json(&ta.router, "/api/fleet/down", &ctrl_key, "{}").await;
     assert_eq!(st, StatusCode::OK, "{body}");
     assert_eq!(body["already_idle"], true);
     assert!(
-        app.fleet_lease.current().is_none(),
+        ta.app.fleet_lease.current().is_none(),
         "already_idle must release FleetLease"
     );
 
     // 2b. External FleetLease holder blocks `fleet_down` with 409 `fleet is busy` BEFORE probing,
     //     and dropping the external holder leaves no wedged lease behind (C-2).
     {
-        let held = app
+        let held = ta
+            .app
             .fleet_lease
             .try_acquire("maintenance", "test-upgrade")
             .unwrap();
-        let (st, busy_lease) = post_json(&router, "/api/fleet/down", &ctrl_key, "{}").await;
+        let (st, busy_lease) = post_json(&ta.router, "/api/fleet/down", &ctrl_key, "{}").await;
         assert_eq!(st, StatusCode::CONFLICT, "{busy_lease}");
         assert!(
             busy_lease["error"]
@@ -828,20 +686,20 @@ async fn fleet_down_enforces_scope_reports_active_workloads_and_unloads_idle_fle
         );
         drop(held);
     }
-    assert!(app.fleet_lease.current().is_none());
-    let (st, after_drop) = post_json(&router, "/api/fleet/down", &ctrl_key, "{}").await;
+    assert!(ta.app.fleet_lease.current().is_none());
+    let (st, after_drop) = post_json(&ta.router, "/api/fleet/down", &ctrl_key, "{}").await;
     assert_eq!(st, StatusCode::OK, "{after_drop}");
     assert_eq!(after_drop["already_idle"], true);
-    assert!(app.fleet_lease.current().is_none());
+    assert!(ta.app.fleet_lease.current().is_none());
 
     // 3. Start a group so the fleet has a running workload.
-    let (st, start_body) = post_json(&router, "/api/groups/glm53f/start", &ctrl_key, "{}").await;
+    let (st, start_body) = post_json(&ta.router, "/api/groups/glm53f/start", &ctrl_key, "{}").await;
     assert_eq!(st, StatusCode::ACCEPTED, "{start_body}");
-    let op = finished(&router, &ctrl_key).await;
+    let op = finished(&ta.router, &ctrl_key).await;
     assert_eq!(op["state"], "succeeded", "{op}");
 
     // Stop the synthetic watcher before injecting deterministic active/idle samples.
-    watcher.abort();
+    ta.metrics_task.take().unwrap().abort();
 
     // 4. Inject active requests on `glm53f` -> `POST /api/fleet/down` refuses with 409 and lists it.
     let live_launch = op["launch"].as_str().unwrap().to_owned();
@@ -872,7 +730,7 @@ async fn fleet_down_enforces_scope_reports_active_workloads_and_unloads_idle_fle
             }],
         }],
     });
-    let (st, busy_body) = post_json(&router, "/api/fleet/down", &ctrl_key, "{}").await;
+    let (st, busy_body) = post_json(&ta.router, "/api/fleet/down", &ctrl_key, "{}").await;
     assert_eq!(st, StatusCode::CONFLICT, "{busy_body}");
     let active_list = busy_body["active_workloads"].as_array().unwrap();
     assert!(
@@ -882,15 +740,15 @@ async fn fleet_down_enforces_scope_reports_active_workloads_and_unloads_idle_fle
         "{busy_body}"
     );
     assert!(
-        app.fleet_lease.current().is_none(),
+        ta.app.fleet_lease.current().is_none(),
         "409 FleetActive must release FleetLease"
     );
 
     // 4b. Pre-header in-flight OpenAI router request blocks `fleet_down` with 409 naming
     //     `OpenAI router`, and releases FleetLease on refusal (C-2).
     {
-        let _inflight = app.openai.acquire_inflight("glm53f");
-        let (st, oai_busy) = post_json(&router, "/api/fleet/down", &ctrl_key, "{}").await;
+        let _inflight = ta.app.openai.acquire_inflight("glm53f");
+        let (st, oai_busy) = post_json(&ta.router, "/api/fleet/down", &ctrl_key, "{}").await;
         assert_eq!(st, StatusCode::CONFLICT, "{oai_busy}");
         assert!(
             oai_busy["active_workloads"]
@@ -901,7 +759,7 @@ async fn fleet_down_enforces_scope_reports_active_workloads_and_unloads_idle_fle
             "{oai_busy}"
         );
     }
-    assert!(app.fleet_lease.current().is_none());
+    assert!(ta.app.fleet_lease.current().is_none());
 
     // 5. Register:
     //    - one controllable `command` service (mock `/health` = 200, stop sleeps briefly & touches marker),
@@ -931,7 +789,7 @@ async fn fleet_down_enforces_scope_reports_active_workloads_and_unloads_idle_fle
         let _ = axum::serve(svc_listener, svc_router).await;
     });
     let stop_marker = dir.join("svc-stopped");
-    let mut cfg_svc = app.config.clone();
+    let mut cfg_svc = ta.app.config.clone();
     cfg_svc.comfy = Some(crate::config::ComfyConfig {
         url: format!("http://{svc_addr}"),
         start: vec!["true".into()],
@@ -966,25 +824,17 @@ async fn fleet_down_enforces_scope_reports_active_workloads_and_unloads_idle_fle
             ..ServiceConfig::default()
         },
     ];
-    let flare2 = Flare::cli(
-        cfg_svc.flare.clone(),
-        Some("sparks".into()),
-        vec![
+    let ta2 = TestApp::builder("fleet-down-2")
+        .dir(dir.clone())
+        .state_dir(dir.join("uplink-state-2"))
+        .config(cfg_svc)
+        .flare(fake_flare(vec![
             ("FAKE_FLARE_STATE".into(), state.display().to_string()),
             ("FAKE_FLARE_LOAD".into(), "0.1".into()),
             ("FAKE_FLARE_PERIOD".into(), "0.05".into()),
-        ],
-    );
-    let keys2 = Keys::open(&dir).unwrap();
-    let app2 = Arc::new(App::new(
-        cfg_svc,
-        flare2,
-        store.clone(),
-        keys2,
-        None,
-        dir.join("uplink-state-2"),
-    ));
-    let router2 = super::router(app2.clone());
+        ]))
+        .store(store.clone())
+        .build();
 
     // Clear active requests on `glm53f` -> `POST /api/fleet/down` returns 202 and stops both
     // `embed-svc` and `glm53f` while leaving `obs-mon` untouched.
@@ -1015,20 +865,20 @@ async fn fleet_down_enforces_scope_reports_active_workloads_and_unloads_idle_fle
             }],
         }],
     });
-    let (st, down_body) = post_json(&router2, "/api/fleet/down", &ctrl_key, "{}").await;
+    let (st, down_body) = post_json(&ta2.router, "/api/fleet/down", &ctrl_key, "{}").await;
     assert_eq!(st, StatusCode::ACCEPTED, "{down_body}");
     assert_eq!(down_body["already_idle"], false);
     assert_eq!(down_body["stopping_groups"], json!(["glm53f"]));
     assert_eq!(down_body["stopping_services"], json!(["embed-svc"]));
     assert_eq!(
-        app2.fleet_lease.current().map(|h| h.owner),
+        ta2.app.fleet_lease.current().map(|h| h.owner),
         Some("control"),
         "FleetLease must remain held by control while the Down Fleet operation is Running"
     );
-    let done = finished(&router2, &ctrl_key).await;
+    let done = finished(&ta2.router, &ctrl_key).await;
     assert_eq!(done["state"], "succeeded", "{done}");
     assert!(
-        app2.fleet_lease.current().is_none(),
+        ta2.app.fleet_lease.current().is_none(),
         "FleetLease must release once Down Fleet finishes"
     );
     assert!(
@@ -1037,7 +887,7 @@ async fn fleet_down_enforces_scope_reports_active_workloads_and_unloads_idle_fle
     );
 
     // `GET /api/metrics` includes `services` so Aurora history refresh never clobbers service state.
-    let (st, metrics_body) = get_json(&router2, "/api/metrics?window=60", Some(&read_key)).await;
+    let (st, metrics_body) = get_json(&ta2.router, "/api/metrics?window=60", Some(&read_key)).await;
     assert_eq!(st, StatusCode::OK, "{metrics_body}");
     assert!(
         metrics_body["services"]
@@ -1047,7 +897,7 @@ async fn fleet_down_enforces_scope_reports_active_workloads_and_unloads_idle_fle
     );
 
     // 5b. A controllable service whose `stop` command exits non-zero marks the operation `failed` (#5).
-    let mut cfg_fail = app.config.clone();
+    let mut cfg_fail = ta.app.config.clone();
     cfg_fail.services = vec![ServiceConfig {
         id: "broken-svc".into(),
         name: Some("Broken".into()),
@@ -1060,25 +910,19 @@ async fn fleet_down_enforces_scope_reports_active_workloads_and_unloads_idle_fle
         stop: vec!["false".into()],
         ..ServiceConfig::default()
     }];
-    let flare_fail = Flare::cli(
-        cfg_fail.flare.clone(),
-        Some("sparks".into()),
-        vec![("FAKE_FLARE_STATE".into(), state.display().to_string())],
-    );
-    let keys_fail = Keys::open(&dir).unwrap();
-    let app_fail = Arc::new(App::new(
-        cfg_fail,
-        flare_fail,
-        Arc::new(Store::new()),
-        keys_fail,
-        None,
-        dir.join("uplink-state-fail"),
-    ));
-    let router_fail = super::router(app_fail);
-    let (st, fail_body) = post_json(&router_fail, "/api/fleet/down", &ctrl_key, "{}").await;
+    let ta_fail = TestApp::builder("fleet-down-fail")
+        .dir(dir.clone())
+        .state_dir(dir.join("uplink-state-fail"))
+        .config(cfg_fail)
+        .flare(fake_flare(vec![(
+            "FAKE_FLARE_STATE".into(),
+            state.display().to_string(),
+        )]))
+        .build();
+    let (st, fail_body) = post_json(&ta_fail.router, "/api/fleet/down", &ctrl_key, "{}").await;
     assert_eq!(st, StatusCode::ACCEPTED, "{fail_body}");
     assert_eq!(fail_body["stopping_services"], json!(["broken-svc"]));
-    let failed_done = finished(&router_fail, &ctrl_key).await;
+    let failed_done = finished(&ta_fail.router, &ctrl_key).await;
     assert_eq!(failed_done["state"], "failed", "{failed_done}");
     svc_srv.abort();
 
@@ -1104,20 +948,15 @@ async fn fleet_down_enforces_scope_reports_active_workloads_and_unloads_idle_fle
         let mut perms = std::fs::metadata(&bad_flare).unwrap().permissions();
         perms.set_mode(0o755);
         std::fs::set_permissions(&bad_flare, perms).unwrap();
-        let mut cfg_unreach = app.config.clone();
-        cfg_unreach.flare = bad_flare;
-        let flare_u = Flare::cli(cfg_unreach.flare.clone(), Some("sparks".into()), Vec::new());
-        let keys_u = Keys::open(&dir).unwrap();
-        let app_u = Arc::new(App::new(
-            cfg_unreach,
-            flare_u,
-            Arc::new(Store::new()),
-            keys_u,
-            None,
-            dir.join("uplink-state-u"),
-        ));
-        let router_u = super::router(app_u);
-        let (st, u_body) = post_json(&router_u, "/api/fleet/down", &ctrl_key, "{}").await;
+        let mut cfg_unreach = ta.app.config.clone();
+        cfg_unreach.flare = bad_flare.clone();
+        let ta_u = TestApp::builder("fleet-down-unreach")
+            .dir(dir.clone())
+            .state_dir(dir.join("uplink-state-u"))
+            .config(cfg_unreach)
+            .flare(Flare::cli(bad_flare, Some("sparks".into()), Vec::new()))
+            .build();
+        let (st, u_body) = post_json(&ta_u.router, "/api/fleet/down", &ctrl_key, "{}").await;
         assert_eq!(st, StatusCode::CONFLICT, "{u_body}");
         assert!(
             u_body["error"].as_str().unwrap_or("").contains("spark-3"),
@@ -1125,5 +964,5 @@ async fn fleet_down_enforces_scope_reports_active_workloads_and_unloads_idle_fle
         );
     }
 
-    let _ = std::fs::remove_dir_all(&dir);
+    ta.cleanup();
 }
