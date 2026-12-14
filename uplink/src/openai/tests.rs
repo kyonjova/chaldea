@@ -4491,6 +4491,78 @@ async fn videos_r1_fixes_100_continue_304_meta_fallback_pagination_and_eviction(
     assert_eq!(p2["first_id"], "vid_2");
     assert_eq!(p2["has_more"], true);
 
+    // MEDIUM-R2-1: missing/expired `after` cursor returns 404 (never Page 1), and malformed
+    // `limit` returns OpenAI JSON 400 (never plain-text Axum rejection).
+    let missing_after = r
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/v1/videos?after=vid_does_not_exist&limit=1")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(missing_after.status(), StatusCode::NOT_FOUND);
+
+    let bad_limit = r
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/v1/videos?limit=abc")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(bad_limit.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(
+        bad_limit.headers().get(header::CONTENT_TYPE).unwrap(),
+        "application/json"
+    );
+    let bad_limit_json: Value = serde_json::from_slice(
+        &axum::body::to_bytes(bad_limit.into_body(), 1024 * 1024)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(bad_limit_json["error"]["code"], "invalid_query");
+
+    // MEDIUM-R2-2: 404 on `/content` must NOT reset group idle timer via ActiveStreamGuard::drop.
+    tokio::time::sleep(Duration::from_millis(25)).await;
+    let idle_before = app
+        .store
+        .running_groups_activity()
+        .into_iter()
+        .find(|g| g.group == "vid-r1")
+        .unwrap()
+        .idle_elapsed;
+    let missing_content = r
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/v1/videos/vid_missing/content")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(missing_content.status(), StatusCode::NOT_FOUND);
+    let _ = axum::body::to_bytes(missing_content.into_body(), 1024)
+        .await
+        .unwrap();
+    let idle_after = app
+        .store
+        .running_groups_activity()
+        .into_iter()
+        .find(|g| g.group == "vid-r1")
+        .unwrap()
+        .idle_elapsed;
+    assert!(
+        idle_after >= idle_before,
+        "404 /content response must not reset idle timer (before={idle_before:?}, after={idle_after:?})"
+    );
+
     // MEDIUM-4: VideoJobRegistry evicts aged-out unpolled entries ahead of freshly completed clips.
     let reg = super::videos::VideoJobRegistry::default();
     for i in 0..511 {

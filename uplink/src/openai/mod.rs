@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 
 use axum::Router;
 use axum::body::{Body, Bytes};
-use axum::extract::rejection::{BytesRejection, PathRejection};
+use axum::extract::rejection::{BytesRejection, PathRejection, QueryRejection};
 use axum::extract::{DefaultBodyLimit, Path as AxumPath, Query, Request, State};
 use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, header};
 use axum::middleware::{self, Next};
@@ -248,13 +248,16 @@ struct ActiveStreamGuard {
     last_activity_ms: Arc<AtomicU64>,
     store: Arc<crate::metrics::Store>,
     group: String,
+    touch_on_drop: bool,
     group_inflight: InflightGuard,
 }
 impl Drop for ActiveStreamGuard {
     fn drop(&mut self) {
         self.active_streams.fetch_sub(1, Ordering::Relaxed);
-        self.last_activity_ms.store(now_millis(), Ordering::Relaxed);
-        self.store.touch_group_activity(&self.group);
+        if self.touch_on_drop {
+            self.last_activity_ms.store(now_millis(), Ordering::Relaxed);
+            self.store.touch_group_activity(&self.group);
+        }
         let _ = &self.group_inflight;
     }
 }

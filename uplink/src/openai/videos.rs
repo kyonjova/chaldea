@@ -385,10 +385,23 @@ pub(super) struct VideoListQuery {
 /// supporting OpenAI `order` (`asc`|`desc`), `after` cursor, and `limit` pagination.
 pub(super) async fn list_videos(
     State(app): State<Arc<App>>,
-    Query(query): Query<VideoListQuery>,
+    query_res: Result<Query<VideoListQuery>, QueryRejection>,
 ) -> Response {
     app.openai.requests_total.fetch_add(1, Ordering::Relaxed);
     app.openai.touch_activity();
+
+    let Query(query) = match query_res {
+        Ok(q) => q,
+        Err(rej) => {
+            app.openai.errors_total.fetch_add(1, Ordering::Relaxed);
+            return openai_error(
+                StatusCode::BAD_REQUEST,
+                "invalid_request_error",
+                "invalid_query",
+                rej.body_text(),
+            );
+        }
+    };
 
     let order_asc = match query
         .order
@@ -420,9 +433,29 @@ pub(super) async fn list_videos(
             "limit must be at least 1",
         );
     }
+    let after_cursor = query
+        .after
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if let Some(after) = after_cursor
+        && !is_valid_video_id(after)
+    {
+        app.openai.errors_total.fetch_add(1, Ordering::Relaxed);
+        return openai_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_request_error",
+            "invalid_video_id",
+            "invalid 'after' video id",
+        );
+    }
 
     let targets = collect_video_targets(&app);
     if targets.is_empty() {
+        if let Some(after) = after_cursor {
+            app.openai.errors_total.fetch_add(1, Ordering::Relaxed);
+            return video_not_found(after, None);
+        }
         let body = json!({
             "object": "list",
             "data": [],
@@ -509,13 +542,11 @@ pub(super) async fn list_videos(
         rows.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| b.0.cmp(&a.0)));
     }
 
-    if let Some(after) = query
-        .after
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        && let Some(pos) = rows.iter().position(|(id, _, _)| id == after)
-    {
+    if let Some(after) = after_cursor {
+        let Some(pos) = rows.iter().position(|(id, _, _)| id == after) else {
+            app.openai.errors_total.fetch_add(1, Ordering::Relaxed);
+            return video_not_found(after, None);
+        };
         rows.drain(..=pos);
     }
 

@@ -825,6 +825,7 @@ pub(super) fn stream_upstream_response(
         last_activity_ms: app.openai.last_activity_ms.clone(),
         store: app.store.clone(),
         group,
+        touch_on_drop: upstream.status.is_success(),
         group_inflight: inflight_guard,
     };
     let errors_total = app.openai.errors_total.clone();
