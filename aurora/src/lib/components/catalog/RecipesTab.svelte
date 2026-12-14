@@ -1,5 +1,5 @@
 <script lang="ts">
-	import { Copy, Download, GitBranch, Trash2 } from '@lucide/svelte';
+	import { Copy, Download, Flame, GitBranch, Trash2 } from '@lucide/svelte';
 	import StatusBadge from '$lib/components/StatusBadge.svelte';
 	import { fmtBytes } from '$lib/format';
 	import { cluster } from '$lib/stores/cluster.svelte';
@@ -9,10 +9,12 @@
 	let {
 		recipes,
 		onDownload,
+		onIgnite,
 		onDelete
 	}: {
 		recipes: RecipeCatalogItem[];
 		onDownload: (payload: DownloadRequest) => void | Promise<void>;
+		onIgnite: (recipe: RecipeCatalogItem) => void;
 		onDelete: (target: { dir_name: string; target: 'models' | 'cores'; label: string }) => void;
 	} = $props();
 
@@ -57,7 +59,8 @@
 				</div>
 				<div class="flex flex-wrap gap-3 font-mono text-[11px]" style="color: var(--c-muted)">
 					<span>{r.repository}@{r.revision}</span>
-					{#if r.stored_bytes}<span>{fmtBytes(r.stored_bytes, 1)}</span>{/if}
+					{#if r.stored_bytes}<span>Disk {fmtBytes(r.stored_bytes, 1)}</span>{/if}
+					{#if r.device_bytes}<span>VRAM {fmtBytes(r.device_bytes, 1)}</span>{/if}
 					{#if r.tp_sizes.length > 0}<span>TP {r.tp_sizes.join('/')}</span>{/if}
 					{#if r.has_engram}<span style="color: var(--c-violet)">Engram</span>{/if}
 				</div>
@@ -77,6 +80,16 @@
 			</div>
 
 			<div class="flex shrink-0 flex-wrap items-center gap-2">
+				<button
+					type="button"
+					class="inline-flex min-h-9 items-center gap-1.5 rounded-xl px-3.5 text-xs font-semibold transition hover:brightness-110"
+					style="background: var(--c-amber); color: var(--c-bg)"
+					onclick={() => onIgnite(r)}
+				>
+					<Flame class="h-3.5 w-3.5" />
+					Ignite
+				</button>
+
 				<button
 					type="button"
 					class="inline-flex min-h-9 items-center gap-1.5 rounded-xl px-3.5 text-xs font-semibold transition hover:brightness-110"

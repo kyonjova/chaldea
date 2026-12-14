@@ -9,6 +9,8 @@ import type {
 	FlareUpdateSettings,
 	GroupMetricsLive,
 	GroupPoint,
+	IgnitionJob,
+	IgnitionNodeCandidate,
 	LiveSample,
 	MaintenanceJob,
 	NodeLive,
@@ -17,6 +19,7 @@ import type {
 	QuietHoursConfig,
 	QuietHoursStatus,
 	QuietHoursWeekday,
+	RecipeCatalogItem,
 	SavedGroup,
 	ServiceStatus
 } from '$lib/types';
@@ -123,6 +126,11 @@ class MockCluster {
 	private dlHistory: DownloadJob[] = [];
 	private dlCancelRequested = false;
 	private dlSubscribers = new Set<(ev: { event: 'state' | 'line'; data: unknown }) => void>();
+	private ignSeq = 1;
+	private currentIgn: IgnitionJob | null = null;
+	private ignHistory: IgnitionJob[] = [];
+	private ignCancelRequested = false;
+	private ignSubscribers = new Set<(ev: { event: 'state' | 'line'; data: unknown }) => void>();
 	private maintSeq = 1;
 	private currentMaint: MaintenanceJob | null = null;
 	private maintCancelRequested = false;
@@ -2001,6 +2009,220 @@ class MockCluster {
 			return jsonRes(buildMockCatalogRecipes());
 		}
 
+		if (subpath === 'catalog/ignition' && method === 'GET') {
+			return jsonRes({
+				current: this.currentIgn,
+				history: this.ignHistory,
+				nodes: this.buildMockIgnitionNodes()
+			});
+		}
+
+		if (subpath === 'catalog/ignition/validate' && method === 'POST') {
+			const body = (await safeJson(event.request)) as { model?: string; revision?: string };
+			const query = (body.model ?? '').trim();
+			if (!query) return jsonRes({ error: 'model is required' }, 400);
+			const catalog = buildMockCatalogRecipes();
+			const lower = query.toLowerCase();
+			const hit = (catalog.recipes as RecipeCatalogItem[]).find(
+				(r) =>
+					r.alias.toLowerCase() === lower ||
+					r.repository.toLowerCase() === lower.split('@')[0] ||
+					lower.includes(r.repository.toLowerCase())
+			);
+			const nodes = this.buildMockIgnitionNodes();
+			if (!hit) {
+				return jsonRes({
+					query,
+					repository: query.includes('/') ? query.split('@')[0] : null,
+					requested_revision: body.revision ?? null,
+					status: 'unsupported',
+					summary: `No recipe in configured sources matches '${query}'.`,
+					ignitable: false,
+					single_node_managed: false,
+					primary_match: null,
+					matches: [],
+					memory_source: 'unknown',
+					per_node_mem_bytes: Math.round(128 * GIB),
+					cluster_nodes: nodes.length,
+					cluster_platform: 'gb10',
+					recommended_tp: null,
+					fit_verdict: 'unknown',
+					tp_estimates: [],
+					local_status: 'not_downloaded',
+					nodes,
+					warnings: []
+				});
+			}
+			const kind = hit.modality === 'diffusion' || hit.modality === 'omni' ? 'diffusion' : 'llm';
+			const reqRev = body.revision?.trim() || (query.includes('@') ? query.split('@')[1] : undefined);
+			const revMatches = !reqRev || reqRev.toLowerCase() === hit.revision.toLowerCase();
+			const supportsSingle = hit.tp_sizes.length === 0 || hit.tp_sizes.includes(1);
+			const matchObj = {
+				recipe: hit.recipe,
+				alias: hit.alias,
+				served_model_name: hit.served_model_name,
+				repository: hit.repository,
+				revision: hit.revision,
+				source_kind: hit.source_kind,
+				source_name: hit.source_name,
+				kind,
+				modality: hit.modality ?? null,
+				architecture: hit.architecture ?? null,
+				context: hit.context ?? null,
+				stored_bytes: hit.stored_bytes ?? null,
+				device_bytes: hit.device_bytes ?? null,
+				tp_sizes: hit.tp_sizes,
+				has_engram: hit.has_engram,
+				revision_matches: revMatches,
+				supports_single_node: supportsSingle
+			};
+			const recTp = supportsSingle ? 1 : (hit.tp_sizes[0] ?? 4);
+			return jsonRes({
+				query,
+				repository: hit.repository,
+				requested_revision: reqRev ?? null,
+				status: revMatches ? 'ready' : 'revision_mismatch',
+				summary: revMatches
+					? `Matched recipe '${hit.alias}' (${hit.served_model_name}) from ${hit.source_name} at revision ${hit.revision}`
+					: `Repository ${hit.repository} matches '${hit.alias}', but pins ${hit.revision} (requested ${reqRev})`,
+				ignitable: true,
+				single_node_managed: supportsSingle,
+				primary_match: matchObj,
+				matches: [matchObj],
+				memory_source: hit.device_bytes ? 'recipe_device' : 'recipe_stored',
+				estimated_device_bytes: hit.device_bytes ?? hit.stored_bytes ?? null,
+				estimated_stored_bytes: hit.stored_bytes ?? null,
+				per_node_mem_bytes: Math.round(128 * GIB),
+				cluster_nodes: nodes.length,
+				cluster_platform: 'gb10',
+				recommended_tp: recTp,
+				fit_verdict: supportsSingle ? 'fits_single_node' : 'fits_multi_node',
+				tp_estimates: (hit.tp_sizes.length ? hit.tp_sizes : [1]).map((tp) => ({
+					tp_size: tp,
+					device_bytes_per_rank: hit.device_bytes ? Math.ceil(hit.device_bytes / tp) : null,
+					estimated_peak_per_rank: hit.device_bytes ? Math.ceil((hit.device_bytes / tp) * 1.15) : null,
+					usable_node_mem_bytes: Math.round(128 * 0.85 * GIB),
+					verdict: tp <= nodes.length ? 'fits' : 'exceeds_cluster',
+					supported_by_recipe: true,
+					single_node_managed: tp === 1
+				})),
+				local_checkpoint_dir: hit.local_status === 'up_to_date' ? hit.target_dir : null,
+				local_status: hit.local_status,
+				installed_revision: hit.installed_revision ?? null,
+				default_single_node_command: supportsSingle
+					? `${kind === 'diffusion' ? 'ignition-diffusion' : 'ignition'} export ${hit.alias} --gpus 0 --verbose`
+					: null,
+				multi_node_preview:
+					recTp > 1
+						? {
+								tp_size: recTp,
+								rank0_node: NODE_NAMES[0],
+								peer_nodes: NODE_NAMES.slice(1, recTp),
+								rendezvous: '192.0.2.10:29500',
+								rank0_command: `ignition export ${hit.alias} --ranks ${recTp} --rendezvous 192.0.2.10:29500 --gpus 0 --roce-ring --verbose`,
+								peer_commands: NODE_NAMES.slice(1, recTp).map((n, idx) => ({
+									node: n,
+									rank: idx + 1,
+									command: `ignition join 192.0.2.10:29500 --rank ${idx + 1} --ranks ${recTp}`
+								}))
+							}
+						: null,
+				nodes,
+				warnings: revMatches
+					? []
+					: ['Requested revision differs from the recipe pinned SHA; config.json schema may differ.']
+			});
+		}
+
+		if (subpath === 'catalog/ignition/help' && method === 'GET') {
+			const model = (event.url.searchParams.get('model') ?? '').trim();
+			const kind = event.url.searchParams.get('kind') === 'diffusion' ? 'diffusion' : 'llm';
+			const node = (event.url.searchParams.get('node') ?? NODE_NAMES[0]).trim();
+			if (!model) return jsonRes({ error: 'model query param is required' }, 400);
+			const bin = kind === 'diffusion' ? 'ignition-diffusion' : 'ignition';
+			return jsonRes({
+				binary: bin,
+				node,
+				command: `${bin} export ${model} --help`,
+				output:
+					`usage: ${bin} export ${model} [options]\n\n` +
+					`recipe options:\n` +
+					`  --mtp-draft-tokens N            MTP draft depth (default: 7, max: 15)\n` +
+					`  --speculative-token-capacity N  speculative token buffer capacity\n` +
+					`  --kv-cache-dtype {bf16,fp8}     KV cache storage format\n` +
+					`  --max-concurrency N             max concurrent requests\n`,
+				truncated: false
+			});
+		}
+
+		if (subpath === 'catalog/ignition/build' && method === 'POST') {
+			const body = (await safeJson(event.request)) as {
+				node?: string;
+				model?: string;
+				kind?: 'llm' | 'diffusion';
+			};
+			if (this.currentIgn?.state === 'running') {
+				return jsonRes({ error: `Ignition job #${this.currentIgn.id} is already running` }, 409);
+			}
+			const model = (body.model ?? '').trim();
+			if (!model) return jsonRes({ error: 'model is required' }, 400);
+			const node = (body.node ?? NODE_NAMES[0]).trim();
+			const kind = body.kind === 'diffusion' ? 'diffusion' : 'llm';
+			const bin = kind === 'diffusion' ? 'ignition-diffusion' : 'ignition';
+			const job: IgnitionJob = {
+				id: this.ignSeq++,
+				state: 'running',
+				kind,
+				binary: bin,
+				model,
+				node,
+				is_controller: node === NODE_NAMES[0],
+				command: `${bin} export ${model} --gpus 0 --verbose`,
+				args: ['export', model, '--gpus', '0', '--verbose'],
+				requested_by: 'operator',
+				started_at: Date.now(),
+				finished_at: null,
+				error: null,
+				log: [`[chaldea] starting Ignition build #${this.ignSeq - 1} on ${node}: ${bin} export ${model} --gpus 0 --verbose`]
+			};
+			this.currentIgn = job;
+			this.ignCancelRequested = false;
+			this.emitIgn('state', job);
+			void this.simulateIgnition(job);
+			return jsonRes({ job }, 202);
+		}
+
+		if (subpath === 'catalog/ignition/cancel' && method === 'POST') {
+			if (!this.currentIgn || this.currentIgn.state !== 'running') {
+				return jsonRes({ error: 'no Ignition build is currently running' }, 409);
+			}
+			this.ignCancelRequested = true;
+			return jsonRes({ job: this.currentIgn }, 202);
+		}
+
+		if (subpath === 'catalog/ignition/stream' && method === 'GET') {
+			const encoder = new TextEncoder();
+			let listener: ((ev: { event: 'state' | 'line'; data: unknown }) => void) | null = null;
+			const stream = new ReadableStream({
+				start: (controller) => {
+					const send = (evName: string, data: unknown) => {
+						try {
+							controller.enqueue(encoder.encode(`event: ${evName}\ndata: ${JSON.stringify(data)}\n\n`));
+						} catch {
+							if (listener) this.ignSubscribers.delete(listener);
+						}
+					};
+					if (this.currentIgn) send('state', this.currentIgn);
+					listener = (ev) => send(ev.event, ev.data);
+					this.ignSubscribers.add(listener);
+				},
+				cancel: () => {
+					if (listener) this.ignSubscribers.delete(listener);
+				}
+			});
+			return sseRes(stream);
+		}
+
 		if (subpath === 'catalog/cores' && method === 'GET') {
 			return jsonRes(buildMockCatalogCores());
 		}
@@ -2918,6 +3140,66 @@ class MockCluster {
 			transport: roceFlag ? roceFlag.replace('--', '') : nodes.length === 2 ? 'direct' : 'single',
 			warnings
 		};
+	}
+
+	private emitIgn(event: 'state' | 'line', data: unknown) {
+		for (const s of this.ignSubscribers) s({ event, data });
+	}
+
+	private buildMockIgnitionNodes(): IgnitionNodeCandidate[] {
+		const activeNode = this.currentIgn?.state === 'running' ? this.currentIgn.node : null;
+		let picked = false;
+		return NODE_NAMES.map((name, idx) => {
+			const busyGroups = [...this.running.keys()].filter((g) => {
+				const def = this.customGroups.find((d) => d.name === g);
+				return !def || def.nodes.includes(name);
+			});
+			const ignitionBusy = activeNode === name;
+			const idle = busyGroups.length === 0 && !ignitionBusy;
+			const recommended = idle && !picked;
+			if (recommended) picked = true;
+			return {
+				name,
+				is_controller: idx === 0,
+				reachable: true,
+				idle,
+				ignition_busy: ignitionBusy,
+				busy_groups: busyGroups,
+				mem_total_bytes: Math.round(128 * GIB),
+				mem_free_bytes: Math.round((idle ? 120 : 28) * GIB),
+				disk_free_bytes: Math.round(1800 * GIB),
+				recommended
+			};
+		});
+	}
+
+	private async simulateIgnition(job: IgnitionJob) {
+		const lines = [
+			`[${job.binary}] Resolving recipe '${job.model}' on ${job.node}…`,
+			`[${job.binary}] Loading weights & checking tensor hashes…`,
+			`[${job.binary}] Autotuning FlashInfer / b12x kernels on GB10…`,
+			`[${job.binary}] Capturing CUDA graphs & compiling forward pass…`,
+			`[${job.binary}] Writing native core into ~/.cache/flare/cores on ${job.node}…`,
+			`[chaldea] Ignition build #${job.id} succeeded on ${job.node} — refreshing core inventory`
+		];
+		for (const line of lines) {
+			if (this.ignCancelRequested) {
+				job.state = 'cancelled';
+				job.finished_at = Date.now();
+				job.error = 'cancelled by operator';
+				this.emitIgn('state', job);
+				this.ignHistory = [job, ...this.ignHistory.slice(0, 9)];
+				return;
+			}
+			job.log = [...(job.log ?? []), line];
+			this.emitIgn('line', { job: job.id, line });
+			await new Promise((r) => setTimeout(r, 600));
+		}
+		job.state = 'succeeded';
+		job.finished_at = Date.now();
+		this.emitIgn('state', job);
+		this.ignHistory = [job, ...this.ignHistory.slice(0, 9)];
+		this.pushAudit({ category: 'catalog', event: 'ignition_succeeded', job: job.id, node: job.node, model: job.model, key: 'operator' });
 	}
 
 	private emitDl(event: 'state' | 'line', data: unknown) {

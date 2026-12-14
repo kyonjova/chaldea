@@ -895,6 +895,7 @@ export interface RecipeCatalogItem {
 	architecture?: string | null;
 	context?: number | null;
 	stored_bytes?: number | null;
+	device_bytes?: number | null;
 	tp_sizes: number[];
 	has_engram: boolean;
 	modality?: string | null;
@@ -902,8 +903,10 @@ export interface RecipeCatalogItem {
 	source_kind: 'main' | 'fork_new' | 'fork_override' | string;
 	source_name: string;
 	dir_name: string;
+	target_dir?: string;
 	hf_command: string;
 	local_status: string;
+	installed_revision?: string | null;
 }
 
 export interface RecipeCatalogResponse {
@@ -1006,6 +1009,144 @@ export interface DownloadsResponse {
 	models_dir: string;
 	current: DownloadJob | null;
 	history: DownloadJob[];
+}
+
+export type IgnitionKind = 'llm' | 'diffusion';
+
+export interface IgnitionRecipeMatch {
+	recipe: string;
+	alias: string;
+	served_model_name: string;
+	repository: string;
+	revision: string;
+	source_kind: 'main' | 'fork_new' | 'fork_override' | string;
+	source_name: string;
+	kind: IgnitionKind;
+	modality?: string | null;
+	architecture?: string | null;
+	context?: number | null;
+	stored_bytes?: number | null;
+	device_bytes?: number | null;
+	tp_sizes: number[];
+	has_engram: boolean;
+	revision_matches: boolean;
+	supports_single_node: boolean;
+	config_sha256?: string | null;
+	draft_checkpoints?: Array<{
+		name: string;
+		repository: string;
+		revision: string;
+		hf_command: string;
+	}>;
+}
+
+export interface IgnitionTpEstimate {
+	tp_size: number;
+	device_bytes_per_rank?: number | null;
+	estimated_peak_per_rank?: number | null;
+	usable_node_mem_bytes?: number | null;
+	headroom_bytes_per_rank?: number | null;
+	verdict: 'fits' | 'tight' | 'exceeds_node_mem' | 'exceeds_cluster' | 'unknown' | string;
+	supported_by_recipe: boolean;
+	single_node_managed: boolean;
+}
+
+export interface IgnitionNodeCandidate {
+	name: string;
+	is_controller: boolean;
+	reachable: boolean;
+	idle: boolean;
+	ignition_busy: boolean;
+	busy_groups?: string[];
+	mem_total_bytes?: number | null;
+	mem_free_bytes?: number | null;
+	disk_free_bytes?: number | null;
+	recommended: boolean;
+}
+
+export interface PeerJoinCommand {
+	node: string;
+	rank: number;
+	command: string;
+}
+
+export interface MultiNodePreview {
+	tp_size: number;
+	rank0_node: string;
+	peer_nodes: string[];
+	rendezvous: string;
+	rank0_command: string;
+	peer_commands: PeerJoinCommand[];
+}
+
+export interface HfProbeSummary {
+	repository: string;
+	resolved_sha?: string | null;
+	model_type?: string | null;
+	architectures?: string[];
+	weight_bytes?: number | null;
+	error?: string | null;
+}
+
+export interface IgnitionValidateResponse {
+	query: string;
+	repository?: string | null;
+	requested_revision?: string | null;
+	status: 'ready' | 'revision_mismatch' | 'unsupported' | string;
+	summary: string;
+	ignitable: boolean;
+	single_node_managed: boolean;
+	primary_match?: IgnitionRecipeMatch | null;
+	matches?: IgnitionRecipeMatch[];
+	hf_probe?: HfProbeSummary | null;
+	memory_source: 'recipe_device' | 'recipe_stored' | 'hf_weights' | 'unknown' | string;
+	estimated_device_bytes?: number | null;
+	estimated_stored_bytes?: number | null;
+	per_node_mem_bytes?: number | null;
+	cluster_nodes: number;
+	cluster_platform?: string | null;
+	recommended_tp?: number | null;
+	fit_verdict: 'fits_single_node' | 'fits_multi_node' | 'tight' | 'exceeds_cluster' | 'unknown' | string;
+	tp_estimates?: IgnitionTpEstimate[];
+	local_checkpoint_dir?: string | null;
+	local_status: string;
+	installed_revision?: string | null;
+	local_config_sha256_match?: boolean | null;
+	default_single_node_command?: string | null;
+	multi_node_preview?: MultiNodePreview | null;
+	nodes: IgnitionNodeCandidate[];
+	warnings?: string[];
+}
+
+export interface IgnitionJob {
+	id: number;
+	state: 'running' | 'succeeded' | 'failed' | 'cancelled' | string;
+	kind: IgnitionKind;
+	binary: string;
+	model: string;
+	node: string;
+	is_controller: boolean;
+	command: string;
+	args: string[];
+	requested_by: string;
+	started_at: number;
+	finished_at?: number | null;
+	error?: string | null;
+	log?: string[];
+}
+
+export interface IgnitionStatusResponse {
+	current: IgnitionJob | null;
+	history: IgnitionJob[];
+	nodes: IgnitionNodeCandidate[];
+}
+
+export interface IgnitionHelpResponse {
+	binary: string;
+	node: string;
+	command: string;
+	output: string;
+	truncated: boolean;
 }
 
 export interface NodeMaintState {

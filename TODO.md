@@ -20,7 +20,7 @@ stream. `chaldea top` provides a Corona-inspired multi-node terminal cockpit
 over Uplink with interactive model switching, auxiliary services, benchmarks,
 theme picker, cancellation, and live log streaming.
 
-216 Rust unit/integration tests and 15 Aurora Node server/client tests pass on the
+223 Rust unit/integration tests and 15 Aurora Node server/client tests pass on the
 development machine (control tests against `uplink/tests/fake-flare` with
 `FAKE_FLARE_STATE`). Core Uplink routes,
 TLS, 4-node NVML/SSH/RDMA telemetry, 4-node passwordless cache purge, TP4
@@ -324,18 +324,26 @@ start/stop script.
       traffic, UPS, Quiet Hours, and `FleetLease`); optional `max_loaded_groups`
       atomic disjoint LRU eviction; and Aurora `/models` hotswap/idle-unload
       telemetry pills.
-- [ ] **Ignition Core Builder Pipeline (Validate → Estimate → Ignite):**
-      1. *Compatibility validator:* check any HF model ID + commit SHA (or local
-         `/mnt/models` checkpoint) against `hyperflare-recipes` and
-         `hyperflare-diffusion-recipes` across `main` and configured forks to
-         verify whether a matching `gb10`/SM121 recipe exists.
-      2. *VRAM & placement estimator:* estimate unified-memory footprint
-         (weights, quantization, KV/activation/NVENC headroom) and map onto the
-         live Spark ring topology (`[topology]` TP1/TP2/TP3/TP4 advisor) before
-         compiling.
-      3. *Allowlisted Ignition job runner:* `FleetLease`-protected build jobs
-         with live SSE logs, cancellation, and automatic registration into
-         `cores_dir`.
+- [x] **Ignition Core Builder Pipeline — Single-Node (Validate → Estimate → Ignite):**
+      1. *Compatibility validator (`POST /api/catalog/ignition/validate`):* checks
+         any recipe alias, HF `org/repo[@sha]`, or HF URL across `main`,
+         `diffusion`, and configured fork recipe sources, checking local
+         `models_dir` weight readiness and falling back to HF API metadata for
+         unknown repos.
+      2. *Rough VRAM & TP placement estimator:* evaluates supported TP sizes
+         against live cluster node memory (`Store` + GB10 headroom buffer),
+         per-Spark idle status, and synthesizes single-node and copyable
+         multi-node (`--ranks`/`--rendezvous` + peer `ignition join`) commands.
+      3. *Managed single-node Ignition runner (`POST /api/catalog/ignition/build`,
+         `/cancel`, `/help`, `/stream`):* targets any idle Spark locally or over
+         SSH (saving directly to that Spark's `~/.cache/flare/cores` while other
+         Sparks keep serving), persists state to `state/ignition-job.json`
+         (`0600`), guards per-node exclusivity with `control`, exposes inline
+         `ignition export MODEL --help`, and integrates into Aurora `/catalog`.
+- [ ] **Multi-Node & Stacked Parallel Ignition Slots:**
+      Extend the Ignition runner from single-node builds to SSH-orchestrated
+      multi-node (`TP2`/`TP4` Rank 0 + peer `ignition join`) and per-node-subset
+      parallel build slots in Aurora.
 - [ ] **HyperFlare Video Generation (`/v1/videos`, `NVIDIA/hyperflare-inference#1019`):**
       Support NVENC H.264 + co-emitted FLAC audio MP4 generation once upstream
       lands: parse video/audio output modalities and resolution/frame/FPS

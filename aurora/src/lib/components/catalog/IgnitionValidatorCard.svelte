@@ -1,0 +1,219 @@
+<script lang="ts">
+	import { AlertTriangle, CheckCircle2, Flame, Loader2, Search, XCircle } from '@lucide/svelte';
+	import { apiPost } from '$lib/api';
+	import StatusBadge from '$lib/components/StatusBadge.svelte';
+	import { fmtBytes } from '$lib/format';
+	import type { IgnitionValidateResponse } from '$lib/types';
+
+	let {
+		onIgniteValidated
+	}: {
+		onIgniteValidated: (result: IgnitionValidateResponse) => void;
+	} = $props();
+
+	let modelInput = $state('');
+	let revInput = $state('');
+	let loading = $state(false);
+	let error = $state<string | null>(null);
+	let result = $state<IgnitionValidateResponse | null>(null);
+	let reqSeq = 0;
+
+	async function validate() {
+		const q = modelInput.trim();
+		if (!q) return;
+		loading = true;
+		error = null;
+		const seq = ++reqSeq;
+		try {
+			const res = await apiPost<IgnitionValidateResponse>(
+				'/api/catalog/ignition/validate',
+				{
+					model: q,
+					revision: revInput.trim() || undefined
+				},
+				{ fallbackError: 'Ignition validation failed', networkError: 'Validation request failed' }
+			);
+			if (seq !== reqSeq) return;
+			if (!res.ok) {
+				error = res.error;
+				result = null;
+				return;
+			}
+			result = res.data;
+		} finally {
+			if (seq === reqSeq) loading = false;
+		}
+	}
+
+	function tpTone(verdict: string): 'ok' | 'amber' | 'crimson' | 'muted' {
+		if (verdict === 'fits') return 'ok';
+		if (verdict === 'tight') return 'amber';
+		if (verdict === 'exceeds_node_mem' || verdict === 'exceeds_cluster') return 'crimson';
+		return 'muted';
+	}
+
+	function statusTone(status: string): 'ok' | 'amber' | 'crimson' {
+		if (status === 'ready') return 'ok';
+		if (status === 'revision_mismatch') return 'amber';
+		return 'crimson';
+	}
+</script>
+
+<section class="cockpit-card space-y-3 p-3.5 sm:p-4">
+	<div class="flex flex-wrap items-center justify-between gap-2">
+		<div>
+			<h2 class="flex items-center gap-1.5 text-sm font-bold" style="color: var(--c-text)">
+				<Flame class="h-4 w-4" style="color: var(--c-amber)" />
+				Validate Model for Ignition
+			</h2>
+			<p class="text-[11px]" style="color: var(--c-muted)">
+				Check whether a Hugging Face model ID + SHA or recipe alias can be ignited across configured
+				<code class="font-mono">main</code> / fork recipes and estimate per-Spark VRAM &amp; TP fit.
+			</p>
+		</div>
+	</div>
+
+	<form
+		class="flex flex-col gap-2 sm:flex-row"
+		onsubmit={(e) => {
+			e.preventDefault();
+			void validate();
+		}}
+	>
+		<div class="relative min-w-0 flex-1">
+			<Search
+				class="pointer-events-none absolute top-1/2 left-3 h-3.5 w-3.5 -translate-y-1/2"
+				style="color: var(--c-muted)"
+			/>
+			<input
+				bind:value={modelInput}
+				placeholder="Recipe alias, org/repo[@sha], or https://huggingface.co/..."
+				class="min-h-9 w-full rounded-xl border pr-3 pl-8 font-mono text-xs outline-none"
+				style="background: var(--c-bg); border-color: var(--c-border); color: var(--c-text)"
+			/>
+		</div>
+		<input
+			bind:value={revInput}
+			placeholder="Optional SHA / revision"
+			class="min-h-9 w-full rounded-xl border px-3 font-mono text-xs outline-none sm:w-48"
+			style="background: var(--c-bg); border-color: var(--c-border); color: var(--c-text)"
+		/>
+		<button
+			type="submit"
+			disabled={loading || !modelInput.trim()}
+			class="inline-flex min-h-9 shrink-0 items-center justify-center gap-1.5 rounded-xl px-4 text-xs font-semibold transition hover:brightness-110 disabled:opacity-50"
+			style="background: var(--c-accent); color: var(--c-bg)"
+		>
+			{#if loading}
+				<Loader2 class="h-3.5 w-3.5 animate-spin" /> Validating…
+			{:else}
+				<Flame class="h-3.5 w-3.5" /> Validate
+			{/if}
+		</button>
+	</form>
+
+	{#if error}
+		<div
+			class="rounded-xl border px-3 py-2 text-xs"
+			style="border-color: color-mix(in srgb, var(--c-crimson) 45%, transparent); color: var(--c-crimson)"
+		>
+			{error}
+		</div>
+	{/if}
+
+	{#if result}
+		<div
+			class="space-y-3 rounded-xl border p-3"
+			style="border-color: var(--c-border); background: var(--c-bg)"
+		>
+			<div class="flex flex-wrap items-start justify-between gap-2">
+				<div class="min-w-0 space-y-1">
+					<div class="flex flex-wrap items-center gap-2">
+						{#if result.status === 'ready'}
+							<CheckCircle2 class="h-4 w-4 shrink-0" style="color: var(--c-ok)" />
+						{:else if result.status === 'revision_mismatch'}
+							<AlertTriangle class="h-4 w-4 shrink-0" style="color: var(--c-amber)" />
+						{:else}
+							<XCircle class="h-4 w-4 shrink-0" style="color: var(--c-crimson)" />
+						{/if}
+						<StatusBadge tone={statusTone(result.status)} size="xs">
+							{result.status.replaceAll('_', ' ')}
+						</StatusBadge>
+						{#if result.primary_match}
+							<span class="text-xs font-bold" style="color: var(--c-text)">
+								{result.primary_match.served_model_name}
+							</span>
+							<span class="font-mono text-[11px]" style="color: var(--c-muted)">
+								({result.primary_match.alias} · {result.primary_match.source_name})
+							</span>
+						{/if}
+						{#if result.recommended_tp}
+							<StatusBadge tone={result.fit_verdict === 'tight' ? 'amber' : 'cyan'} size="xs">
+								Recommended TP{result.recommended_tp}
+							</StatusBadge>
+						{/if}
+					</div>
+					<p class="text-xs" style="color: var(--c-subtext)">{result.summary}</p>
+					<div class="flex flex-wrap gap-3 font-mono text-[11px]" style="color: var(--c-muted)">
+						{#if result.estimated_device_bytes}
+							<span>
+								VRAM: ~{fmtBytes(result.estimated_device_bytes, 1)}
+								({result.memory_source.replaceAll('_', ' ')})
+							</span>
+						{/if}
+						{#if result.per_node_mem_bytes}
+							<span>Node RAM: {fmtBytes(result.per_node_mem_bytes, 0)} × {result.cluster_nodes}</span>
+						{/if}
+						<span>Local weights: {result.local_status.replaceAll('_', ' ')}</span>
+					</div>
+				</div>
+
+				{#if result.ignitable && result.primary_match}
+					<button
+						type="button"
+						class="inline-flex min-h-9 shrink-0 items-center gap-1.5 rounded-xl px-3.5 text-xs font-semibold transition hover:brightness-110"
+						style="background: var(--c-amber); color: var(--c-bg)"
+						onclick={() => result && onIgniteValidated(result)}
+					>
+						<Flame class="h-3.5 w-3.5" />
+						{result.single_node_managed ? 'Configure & Ignite' : 'View Multi-Node Commands'}
+					</button>
+				{/if}
+			</div>
+
+			{#if (result.tp_estimates?.length ?? 0) > 0}
+				<div class="grid gap-1.5 sm:grid-cols-3">
+					{#each result.tp_estimates ?? [] as est (est.tp_size)}
+						<div
+							class="flex items-center justify-between rounded-lg border px-2.5 py-1.5 text-[11px]"
+							style="border-color: var(--c-border); background: var(--c-surface)"
+						>
+							<div class="font-mono">
+								<span class="font-bold" style="color: var(--c-text)">TP{est.tp_size}</span>
+								{#if est.estimated_peak_per_rank}
+									<span class="ml-1.5" style="color: var(--c-muted)">
+										~{fmtBytes(est.estimated_peak_per_rank, 1)}/node
+									</span>
+								{/if}
+							</div>
+							<StatusBadge tone={tpTone(est.verdict)} size="xs">
+								{est.verdict.replaceAll('_', ' ')}
+							</StatusBadge>
+						</div>
+					{/each}
+				</div>
+			{/if}
+
+			{#if (result.warnings?.length ?? 0) > 0}
+				<div class="space-y-1">
+					{#each result.warnings ?? [] as w}
+						<p class="flex items-start gap-1.5 text-[11px]" style="color: var(--c-amber)">
+							<AlertTriangle class="mt-0.5 h-3.5 w-3.5 shrink-0" />
+							<span>{w}</span>
+						</p>
+					{/each}
+				</div>
+			{/if}
+		</div>
+	{/if}
+</section>

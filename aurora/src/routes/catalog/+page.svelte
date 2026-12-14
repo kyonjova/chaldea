@@ -1,6 +1,6 @@
 <script lang="ts">
 	import { onDestroy, onMount } from 'svelte';
-	import { RefreshCw, Search } from '@lucide/svelte';
+	import { Flame, RefreshCw, Search } from '@lucide/svelte';
 	import { apiPost, fetchJsonOrNull } from '$lib/api';
 	import ModalShell from '$lib/components/ModalShell.svelte';
 	import CoreInspectorCard, {
@@ -8,6 +8,8 @@
 	} from '$lib/components/catalog/CoreInspectorCard.svelte';
 	import CoresTab from '$lib/components/catalog/CoresTab.svelte';
 	import DownloadsStorageTab from '$lib/components/catalog/DownloadsStorageTab.svelte';
+	import IgniteCoreModal from '$lib/components/catalog/IgniteCoreModal.svelte';
+	import IgnitionValidatorCard from '$lib/components/catalog/IgnitionValidatorCard.svelte';
 	import RecipesTab from '$lib/components/catalog/RecipesTab.svelte';
 	import { fmtBytes } from '$lib/format';
 	import { subscribeJobStream, type SseHandle } from '$lib/sse';
@@ -17,6 +19,10 @@
 		DeleteDryRunPreview,
 		DownloadJob,
 		DownloadsResponse,
+		IgnitionJob,
+		IgnitionStatusResponse,
+		IgnitionValidateResponse,
+		RecipeCatalogItem,
 		RecipeCatalogResponse,
 		RelocateDryRunPreview,
 		StorageInventoryResponse
@@ -27,8 +33,12 @@
 	let coresData = $state<CoreCatalogResponse | null>(null);
 	let recipesData = $state<RecipeCatalogResponse | null>(null);
 	let downloadsData = $state<DownloadsResponse | null>(null);
+	let ignitionData = $state<IgnitionStatusResponse | null>(null);
 	let inventoryData = $state<StorageInventoryResponse | null>(null);
 	let loading = $state(true);
+	let igniteOpen = $state(false);
+	let igniteRecipe = $state<RecipeCatalogItem | null>(null);
+	let igniteValidated = $state<IgnitionValidateResponse | null>(null);
 	let relocateNode = $state<string>('');
 	let relocateDeleteSrc = $state<boolean>(true);
 	let relocatingDir = $state<string | null>(null);
@@ -57,9 +67,12 @@
 	let relocatePreviewSeq = 0;
 
 	let dlEs: SseHandle | null = null;
+	let ignEs: SseHandle | null = null;
 
 	let currentDl = $derived(downloadsData?.current ?? null);
 	let dlRunning = $derived(currentDl?.state === 'running');
+	let currentIgn = $derived(ignitionData?.current ?? null);
+	let ignRunning = $derived(currentIgn?.state === 'running');
 
 	let filteredCores = $derived.by(() => {
 		const q = search.trim().toLowerCase();
@@ -88,27 +101,32 @@
 	onMount(() => {
 		void loadAll(false);
 		connectDownloadStream();
+		connectIgnitionStream();
 	});
 
 	onDestroy(() => {
 		dlEs?.close();
 		dlEs = null;
+		ignEs?.close();
+		ignEs = null;
 	});
 
 	async function loadAll(refresh: boolean) {
 		loading = true;
 		const qs = refresh ? '?refresh=1' : '';
 		try {
-			const [cData, rData, dData, iData] = await Promise.all([
+			const [cData, rData, dData, iData, ignData] = await Promise.all([
 				fetchJsonOrNull<CoreCatalogResponse>(`/api/catalog/cores${qs}`),
 				fetchJsonOrNull<RecipeCatalogResponse>(`/api/catalog/recipes${qs}`),
 				fetchJsonOrNull<DownloadsResponse>('/api/downloads'),
-				fetchJsonOrNull<StorageInventoryResponse>('/api/catalog/inventory')
+				fetchJsonOrNull<StorageInventoryResponse>('/api/catalog/inventory'),
+				fetchJsonOrNull<IgnitionStatusResponse>('/api/catalog/ignition')
 			]);
 			if (cData) coresData = cData;
 			if (rData) recipesData = rData;
 			if (dData) downloadsData = dData;
 			if (iData) inventoryData = iData;
+			if (ignData) ignitionData = ignData;
 			const peers = cluster.sortedNodes.map(([n]) => n).slice(1);
 			if (!relocateNode && peers.length > 0) relocateNode = peers[0];
 		} finally {
@@ -225,6 +243,58 @@
 				}
 			}
 		});
+	}
+
+	function connectIgnitionStream() {
+		ignEs?.close();
+		ignEs = subscribeJobStream<IgnitionJob>({
+			url: '/api/catalog/ignition/stream',
+			maxLines: 800,
+			getJob: () => ignitionData?.current ?? null,
+			setJob: (job) => {
+				ignitionData = {
+					current: job,
+					history: ignitionData?.history ?? [],
+					nodes: ignitionData?.nodes ?? []
+				};
+			},
+			beforeReconnect: () => cluster.ensureSessionAlive(),
+			onState: (job, prev) => {
+				if (prev?.state === 'running' && job.state !== 'running') {
+					void loadAll(false);
+					cluster.pushToast(
+						job.state === 'succeeded' ? 'ok' : job.state === 'cancelled' ? 'warn' : 'err',
+						`Ignition ${job.model} on ${job.node} ${job.state}`
+					);
+				}
+			}
+		});
+	}
+
+	function openIgniteForRecipe(r: RecipeCatalogItem) {
+		igniteValidated = null;
+		igniteRecipe = r;
+		igniteOpen = true;
+	}
+
+	function openIgniteForValidated(v: IgnitionValidateResponse) {
+		igniteRecipe = null;
+		igniteValidated = v;
+		igniteOpen = true;
+	}
+
+	function openActiveIgnition() {
+		igniteRecipe = null;
+		igniteValidated = null;
+		igniteOpen = true;
+	}
+
+	async function cancelIgnition() {
+		const res = await apiPost('/api/catalog/ignition/cancel', undefined, {
+			fallbackError: 'Ignition cancel failed'
+		});
+		if (res.ok) cluster.pushToast('warn', 'Ignition cancel requested');
+		else cluster.pushToast('err', res.error);
 	}
 
 	async function startDownload(payload: DownloadRequest) {
@@ -349,14 +419,17 @@
 			</button>
 			<button
 				type="button"
-				class="rounded-lg px-3 py-1.5 font-semibold transition"
+				class="flex items-center gap-1.5 rounded-lg px-3 py-1.5 font-semibold transition"
 				style="
 					background: {tab === 'recipes' ? 'var(--c-surface-alt)' : 'transparent'};
 					color: {tab === 'recipes' ? 'var(--c-accent)' : 'var(--c-muted)'};
 				"
 				onclick={() => (tab = 'recipes')}
 			>
-				Ignition Recipes ({recipesData?.recipes?.length ?? 0})
+				<span>Ignition Recipes ({recipesData?.recipes?.length ?? 0})</span>
+				{#if ignRunning}
+					<span class="h-2 w-2 animate-pulse rounded-full" style="background: var(--c-amber)"></span>
+				{/if}
 			</button>
 			<button
 				type="button"
@@ -396,9 +469,33 @@
 			onDelete={openDeleteModal}
 		/>
 	{:else if tab === 'recipes'}
+		{#if ignRunning && currentIgn}
+			<div
+				class="cockpit-card flex flex-wrap items-center justify-between gap-2 px-3.5 py-2.5 text-xs"
+				style="border-color: color-mix(in srgb, var(--c-amber) 45%, transparent)"
+			>
+				<div class="flex items-center gap-2">
+					<Flame class="h-4 w-4 animate-pulse" style="color: var(--c-amber)" />
+					<span style="color: var(--c-text)">
+						Ignition build <strong>#{currentIgn.id}</strong> running <strong>{currentIgn.model}</strong> on
+						<code class="font-mono">{currentIgn.node}</code>
+					</span>
+				</div>
+				<button
+					type="button"
+					class="rounded-lg border px-2.5 py-1 text-[11px] font-semibold transition hover:bg-white/5"
+					style="border-color: var(--c-border); color: var(--c-cyan)"
+					onclick={openActiveIgnition}
+				>
+					View Live Logs
+				</button>
+			</div>
+		{/if}
+		<IgnitionValidatorCard onIgniteValidated={openIgniteForValidated} />
 		<RecipesTab
 			recipes={filteredRecipes}
 			onDownload={startDownload}
+			onIgnite={openIgniteForRecipe}
 			onDelete={openDeleteModal}
 		/>
 	{:else}
@@ -602,3 +699,19 @@
 			</div>
 	</ModalShell>
 {/if}
+
+<IgniteCoreModal
+	bind:open={igniteOpen}
+	recipe={igniteRecipe}
+	validated={igniteValidated}
+	nodes={igniteValidated?.nodes ?? ignitionData?.nodes ?? []}
+	currentJob={currentIgn}
+	onJobStarted={(job) => {
+		ignitionData = {
+			current: job,
+			history: ignitionData?.history ?? [],
+			nodes: ignitionData?.nodes ?? []
+		};
+	}}
+	onCancelJob={cancelIgnition}
+/>
