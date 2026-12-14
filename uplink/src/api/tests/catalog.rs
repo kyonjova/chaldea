@@ -1617,15 +1617,76 @@ exit 0
         crate::catalog::IgnitionStateKind::Cancelled
     );
 
-    // 7. Concurrent `start_ignition_build` + `control::start` races must never deadlock
-    //    (acyclic lock order via transient `gate_lease`).
-    let _ = std::fs::remove_file(&slow_flag);
-    tokio::time::timeout(Duration::from_secs(5), async {
-        for _ in 0..8 {
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ignition_and_control_start_multithread_race_never_deadlocks() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = std::env::temp_dir().join(format!(
+        "chaldea-ignition-mt-race-{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    let state_dir = dir.join("state");
+    let models_dir = dir.join("models");
+    std::fs::create_dir_all(&state_dir).unwrap();
+    std::fs::create_dir_all(&models_dir).unwrap();
+    let local_node = crate::sys::hostname_short();
+
+    let fake_flare = dir.join("fake-flare.sh");
+    std::fs::write(
+        &fake_flare,
+        format!(
+            "#!/bin/sh\n\
+             if [ \"$1\" = \"orbit\" ] && [ \"$2\" = \"ls\" ]; then\n\
+               echo '{{\"cluster\":\"sparks\",\"saved\":[{{\"name\":\"grp-a\",\"core\":\"c1\",\"state\":\"stopped\",\"nodes\":[\"{node}\"]}}],\"nodes\":[{{\"name\":\"{node}\",\"reachable\":true,\"groups\":[]}}]}}'\n\
+               exit 0\n\
+             fi\n\
+             if [ \"$1\" = \"orbit\" ] && [ \"$2\" = \"cores\" ]; then\n\
+               echo '{{\"cluster\":\"sparks\",\"nodes\":[{{\"name\":\"{node}\",\"reachable\":true,\"free_bytes\":500000000000,\"cores\":[]}}]}}'\n\
+               exit 0\n\
+             fi\n\
+             exit 1\n",
+            node = local_node,
+        ),
+    )
+    .unwrap();
+    let mut fp = std::fs::metadata(&fake_flare).unwrap().permissions();
+    fp.set_mode(0o755);
+    std::fs::set_permissions(&fake_flare, fp).unwrap();
+
+    let fake_ignition = dir.join("fake-ignition.sh");
+    std::fs::write(&fake_ignition, "#!/bin/sh\necho ok\nexit 0\n").unwrap();
+    let mut ip = std::fs::metadata(&fake_ignition).unwrap().permissions();
+    ip.set_mode(0o755);
+    std::fs::set_permissions(&fake_ignition, ip).unwrap();
+
+    let ta = TestApp::builder("ignition-mt-race")
+        .dir(state_dir.clone())
+        .state_dir(state_dir.clone())
+        .flare(Flare::cli(fake_flare, Some("sparks".into()), Vec::new()))
+        .with_config(|cfg| {
+            cfg.catalog.models_dir = models_dir.clone();
+            cfg.topology.nodes = vec![local_node.clone()];
+        })
+        .build();
+    ta.app
+        .catalog
+        .ignition
+        .set_bin_override_for_test(fake_ignition);
+    let app = ta.app.clone();
+
+    tokio::time::timeout(Duration::from_secs(10), async {
+        for _ in 0..12 {
             let app_a = app.clone();
             let app_b = app.clone();
             let node_a = local_node.clone();
-            let (res_a, res_b) = tokio::join!(
+            let task_a = tokio::spawn(async move {
                 crate::catalog::start_ignition_build(
                     &app_a,
                     "test",
@@ -1636,24 +1697,42 @@ exit 0
                             ..crate::catalog::IgnitionCommandSpec::default()
                         },
                     },
-                ),
-                crate::control::start(&app_b, "grp-a", "test"),
+                )
+                .await
+            });
+            let task_b = tokio::spawn(async move {
+                crate::control::start(&app_b, "grp-a", "test").await
+            });
+            let (res_a, res_b) = tokio::join!(task_a, task_b);
+            let res_a = res_a.expect("ignition task panicked");
+            let res_b = res_b.expect("control task panicked");
+
+            assert!(
+                !(res_a.is_ok() && res_b.is_ok()),
+                "Ignition build and control::start must never both succeed simultaneously on the same node"
             );
-            // At most one can win on the same node, and if Ignition started, wait for it to finish.
             if let Ok(job) = res_a {
-                assert!(
-                    res_b.is_err(),
-                    "control::start and Ignition must not both succeed simultaneously on the same node"
-                );
                 let _ = wait_for(
                     Duration::from_secs(3),
                     DEFAULT_POLL_INTERVAL,
                     "race ignition completion",
                     || async {
-                        let cur = app.catalog.ignition.current();
-                        cur.filter(|j| {
+                        app.catalog.ignition.current().filter(|j| {
                             j.id == job.id
                                 && j.state != crate::catalog::IgnitionStateKind::Running
+                        })
+                    },
+                )
+                .await;
+            }
+            if let Ok(op) = res_b {
+                let _ = wait_for(
+                    Duration::from_secs(3),
+                    DEFAULT_POLL_INTERVAL,
+                    "race control completion",
+                    || async {
+                        app.control.snapshot().filter(|cur| {
+                            cur.id == op.id && cur.state != crate::control::OperationState::Running
                         })
                     },
                 )
@@ -1662,7 +1741,168 @@ exit 0
         }
     })
     .await
-    .expect("concurrent Ignition + control::start race must complete without deadlock");
+    .expect("multi-thread concurrent Ignition + control::start race must complete without deadlock");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn ignition_remote_peer_local_path_honors_shared_models_mount() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = std::env::temp_dir().join(format!(
+        "chaldea-ignition-remote-shared-{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    let state_dir = dir.join("state");
+    let models_dir = dir.join("models");
+    let recipes_repo = dir.join("recipes");
+    let recipe_dir = recipes_repo.join("hyperflare_recipes/recipes/qwen38");
+    let local_ckpt = models_dir.join("Qwen3.8-27B");
+    std::fs::create_dir_all(&state_dir).unwrap();
+    std::fs::create_dir_all(&local_ckpt).unwrap();
+    std::fs::create_dir_all(&recipe_dir).unwrap();
+    std::fs::write(local_ckpt.join("config.json"), b"{}").unwrap();
+    std::fs::write(
+        recipe_dir.join("recipe.py"),
+        r#"
+Recipe(
+    name="qwen3.8-27b",
+    served_model_name="Qwen3.8-27B",
+    context=131072,
+    ranks={1: None},
+    checkpoints=[
+        Checkpoint(
+            alias="qwen3.8-27b",
+            repository="Qwen/Qwen3.8-27B",
+            revision="abc12345",
+            stored_bytes=18 << 30,
+            device_bytes=20 << 30,
+        )
+    ],
+)
+"#,
+    )
+    .unwrap();
+
+    let local_node = crate::sys::hostname_short();
+    let peer_node = "spark-peer";
+    let fake_flare = dir.join("fake-flare.sh");
+    std::fs::write(
+        &fake_flare,
+        format!(
+            "#!/bin/sh\n\
+             if [ \"$1\" = \"orbit\" ] && [ \"$2\" = \"ls\" ]; then\n\
+               echo '{{\"cluster\":\"sparks\",\"nodes\":[{{\"name\":\"{local}\",\"reachable\":true,\"groups\":[]}}]}}'\n\
+               exit 0\n\
+             fi\n\
+             exit 0\n",
+            local = local_node,
+        ),
+    )
+    .unwrap();
+    let mut fp = std::fs::metadata(&fake_flare).unwrap().permissions();
+    fp.set_mode(0o755);
+    std::fs::set_permissions(&fake_flare, fp).unwrap();
+
+    // 1. Without `topology.shared_models_mount` on a local filesystem, targeting a peer Spark
+    //    with an absolute `models_dir` path is rejected with 400 Bad Request.
+    let ta_local = TestApp::builder("ignition-remote-local-only")
+        .dir(state_dir.join("local"))
+        .state_dir(state_dir.join("local"))
+        .scoped_key("admin", KeyScope::Admin)
+        .flare(Flare::cli(
+            fake_flare.clone(),
+            Some("sparks".into()),
+            Vec::new(),
+        ))
+        .with_config(|cfg| {
+            cfg.catalog.models_dir = models_dir.clone();
+            cfg.catalog.recipes = vec![crate::config::RecipeSourceConfig {
+                name: "main".into(),
+                repo: None,
+                branch: "main".into(),
+                local_path: Some(recipes_repo.clone()),
+                baseline: Some(true),
+            }];
+            cfg.topology.nodes = vec![local_node.clone(), peer_node.to_owned()];
+            cfg.topology.shared_models_mount = None;
+        })
+        .build();
+    let admin_local = ta_local.key("admin").to_owned();
+    let (st, body) = post_json(
+        &ta_local.router,
+        "/api/catalog/ignition/build",
+        &admin_local,
+        &format!(
+            r#"{{"node":"{peer_node}","model":"{}"}}"#,
+            local_ckpt.display()
+        ),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{body}");
+    assert!(
+        body["error"]
+            .as_str()
+            .unwrap_or("")
+            .contains("only mounted on the controller"),
+        "{body}"
+    );
+
+    // 2. With `topology.shared_models_mount` covering `models_dir`, `validate` advertises
+    //    `models_dir_shared: true` and `build` accepts the absolute path for the peer Spark
+    //    (advancing past the shared-mount check to the Orbit idle/liveness check -> 409).
+    let ta_shared = TestApp::builder("ignition-remote-shared-mount")
+        .dir(state_dir.join("shared"))
+        .state_dir(state_dir.join("shared"))
+        .scoped_key("admin", KeyScope::Admin)
+        .flare(Flare::cli(fake_flare, Some("sparks".into()), Vec::new()))
+        .with_config(|cfg| {
+            cfg.catalog.models_dir = models_dir.clone();
+            cfg.catalog.recipes = vec![crate::config::RecipeSourceConfig {
+                name: "main".into(),
+                repo: None,
+                branch: "main".into(),
+                local_path: Some(recipes_repo.clone()),
+                baseline: Some(true),
+            }];
+            cfg.topology.nodes = vec![local_node.clone(), peer_node.to_owned()];
+            cfg.topology.shared_models_mount = Some(models_dir.clone());
+        })
+        .build();
+    let admin_shared = ta_shared.key("admin").to_owned();
+    let (st, val) = post_json(
+        &ta_shared.router,
+        "/api/catalog/ignition/validate",
+        &admin_shared,
+        r#"{"model":"qwen3.8-27b"}"#,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{val}");
+    assert_eq!(val["models_dir_shared"], true, "{val}");
+
+    let (st, body) = post_json(
+        &ta_shared.router,
+        "/api/catalog/ignition/build",
+        &admin_shared,
+        &format!(
+            r#"{{"node":"{peer_node}","model":"{}"}}"#,
+            local_ckpt.display()
+        ),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT, "{body}");
+    assert!(
+        body["error"]
+            .as_str()
+            .unwrap_or("")
+            .contains("absent from Orbit listing"),
+        "{body}"
+    );
 
     let _ = std::fs::remove_dir_all(&dir);
 }

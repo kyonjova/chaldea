@@ -989,6 +989,20 @@ pub async fn collect_node_candidates(app: &App) -> Vec<IgnitionNodeCandidate> {
     out
 }
 
+pub(super) fn is_models_dir_shared(
+    topology: &crate::config::TopologyConfig,
+    models_dir: &Path,
+) -> bool {
+    let under_shared_mount = topology.shared_models_mount.as_ref().is_some_and(|mount| {
+        models_dir.starts_with(mount)
+            || fs::canonicalize(models_dir)
+                .ok()
+                .zip(fs::canonicalize(mount).ok())
+                .is_some_and(|(m, sh)| m.starts_with(sh))
+    });
+    under_shared_mount || is_network_fs(models_dir) == Some(true)
+}
+
 /// Validate whether a model (by recipe alias, HF `org/repo[@sha]`, or URL) can be ignited in
 /// configured upstream/fork recipes, estimate VRAM/TP fit, and build ready-to-run command previews.
 pub async fn validate_ignition_model(
@@ -1120,7 +1134,11 @@ pub async fn validate_ignition_model(
     let expected_cfg_sha = primary.as_ref().and_then(|p| p.entry.config_sha256.clone());
     let repo_for_scan = effective_repo.clone();
     let models_dir_for_scan = cfg.models_dir.clone();
-    let has_shared_mount_cfg = app.config.topology.shared_models_mount.is_some();
+    let topology_for_scan = app.config.topology.clone();
+    let fallback_shared = topology_for_scan
+        .shared_models_mount
+        .as_ref()
+        .is_some_and(|mount| models_dir_for_scan.starts_with(mount));
     let (
         local_checkpoint_dir,
         local_status,
@@ -1128,7 +1146,7 @@ pub async fn validate_ignition_model(
         local_config_sha256_match,
         models_dir_shared,
     ) = tokio::task::spawn_blocking(move || {
-        let shared = has_shared_mount_cfg || is_network_fs(&models_dir_for_scan) == Some(true);
+        let shared = is_models_dir_shared(&topology_for_scan, &models_dir_for_scan);
         let Some(ref repo) = repo_for_scan else {
             return (None, "not_downloaded", None, None, shared);
         };
@@ -1146,7 +1164,7 @@ pub async fn validate_ignition_model(
         }
     })
     .await
-    .unwrap_or((None, "not_downloaded", None, None, has_shared_mount_cfg));
+    .unwrap_or((None, "not_downloaded", None, None, fallback_shared));
 
     let single_node_managed = primary.as_ref().is_some_and(|p| p.supports_single_node)
         && tp_estimates
@@ -1249,7 +1267,7 @@ pub async fn validate_ignition_model(
             let flag = crate::control::resolve_roce_transport(&app.config.topology, &slice, None)
                 .ok()
                 .and_then(|(f, _, _)| f.map(str::to_owned));
-            if slice.len() == multi_tp as usize && !p.supports_single_node {
+            if slice.len() == multi_tp as usize && !single_node_managed {
                 warnings.push(format!(
                     "No {multi_tp} idle contiguous Sparks are currently free; multi-node preview uses default topology order ({}) — stop conflicting groups first.",
                     slice.join(", ")

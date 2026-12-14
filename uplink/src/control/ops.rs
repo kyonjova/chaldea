@@ -107,11 +107,7 @@ pub async fn service_start(app: &Arc<App>, id: &str, key: &str) -> Result<Operat
     if st.state == "ready" {
         return Err(Refusal::State(format!("service '{id}' is already ready")));
     }
-    let svc_node = svc
-        .config
-        .node
-        .clone()
-        .unwrap_or_else(crate::sys::hostname_short);
+    let svc_node = services::effective_node(&svc.config);
     let (operation, cancel_rx, _) = app.control.begin_with_lease(
         app,
         BeginLease {
@@ -584,6 +580,17 @@ pub async fn full_start(
     } else {
         OperationPhase::StartingComfy
     };
+    let mut guard_nodes = if !flare_running {
+        saved.nodes.clone()
+    } else {
+        Vec::new()
+    };
+    if !comfy_ready && (!guard_nodes.is_empty() || flare_running) {
+        let local = crate::sys::hostname_short();
+        if !guard_nodes.iter().any(|n| n.eq_ignore_ascii_case(&local)) {
+            guard_nodes.push(local);
+        }
+    }
     let (operation, cancel_rx, _) = app.control.begin_with_lease(
         app,
         BeginLease {
@@ -594,7 +601,7 @@ pub async fn full_start(
             warning,
             key,
             preempt_lease: false,
-            ignition_guard: IgnitionGuard::for_nodes(&saved.nodes),
+            ignition_guard: IgnitionGuard::for_nodes(&guard_nodes),
         },
     )?;
     let plan = Plan::Start(StartSpec {
@@ -817,6 +824,13 @@ pub async fn full_restart(
     } else {
         OperationPhase::Preparing
     };
+    let mut guard_nodes = saved.nodes.clone();
+    if !guard_nodes.is_empty() {
+        let local = crate::sys::hostname_short();
+        if !guard_nodes.iter().any(|n| n.eq_ignore_ascii_case(&local)) {
+            guard_nodes.push(local);
+        }
+    }
     let (operation, cancel_rx, _) = app.control.begin_with_lease(
         app,
         BeginLease {
@@ -827,7 +841,7 @@ pub async fn full_restart(
             warning,
             key,
             preempt_lease: false,
-            ignition_guard: IgnitionGuard::for_nodes(&saved.nodes),
+            ignition_guard: IgnitionGuard::for_nodes(&guard_nodes),
         },
     )?;
     let plan = Plan::Full {

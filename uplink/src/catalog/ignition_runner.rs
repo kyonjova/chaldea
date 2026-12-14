@@ -572,11 +572,12 @@ pub async fn start_ignition_build(
     let spec = req.spec.clone();
     let models_dir = app.config.catalog.models_dir.clone();
     let models_dir_check = models_dir.clone();
+    let topology_check = app.config.topology.clone();
     let model_is_abs = Path::new(req.spec.model.trim()).is_absolute();
     let (built, models_dir_shared) = tokio::task::spawn_blocking(move || {
         let built = build_ignition_command(&spec, Some(&models_dir))?;
         let shared = if model_is_abs {
-            super::is_network_fs(&models_dir_check).unwrap_or(false)
+            super::ignition::is_models_dir_shared(&topology_check, &models_dir_check)
         } else {
             false
         };
