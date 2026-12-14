@@ -21,7 +21,7 @@ the fleet on UPS battery events; and keep every node updated safely.
   **`chaldea top`** Corona-inspired terminal cockpit (4-Spark ultra-compact
   layout, `[v]` multi-node services modal, `[d]` graceful drain, `[VIDEO]` /
   `[DIFFUSION]` / `[OMNI]` telemetry, UPS wall-power header pill, `!RDMA DOWN`,
-  `!RDMA ERR/RETX`, and `OOM (137)` alerts). **243 Rust tests passing.**
+  `!RDMA ERR/RETX`, and `OOM (137)` alerts). **244 Rust tests passing.**
 - **`aurora/`** — Responsive desktop & mobile web dashboard (**4.8 MiB**
   compiled `adapter-node` bundle; SvelteKit + Tailwind CSS v4 + uPlot, Docker
   Compose ready with `.env.example`) backed by Uplink's HTTP & SSE API with
@@ -159,7 +159,7 @@ To try `chaldea top` without a cluster, run `chaldea top --demo`.
 | Uplink daemon RSS — active (`VmRSS` / `RssAnon`) | 16.3 MiB / 1.8 MiB (7 threads) | Measured single run, 2 SSE subscribers + 2 Hz API polling (~0.3% CPU) |
 | Uplink daemon RSS — 4-Spark GB10 ring, 1 h history | ~20–28 MiB steady-state RSS | Estimated from 1 h ring capacity + `RssFile` (**unmeasured on Spark hardware**) |
 | Aurora production bundle (`aurora/build`) | 4.8 MiB | Measured `pnpm --dir aurora build` (`adapter-node`) |
-| Automated tests (`uplink` + `aurora`) | 243 Rust + 21 Aurora tests | Measured via `cargo test` & `pnpm --dir aurora test` |
+| Automated tests (`uplink` + `aurora`) | 244 Rust + 21 Aurora tests | Measured via `cargo test` & `pnpm --dir aurora test` |
 
 <p align="center">
   <img src="docs/images/chaldea-top.svg" alt="Chaldea top terminal cockpit (midnight theme)" width="100%" />

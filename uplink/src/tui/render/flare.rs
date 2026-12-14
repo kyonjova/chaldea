@@ -955,8 +955,24 @@ fn push_flare_mtp_rows(t: &Theme, grp: &LiveGroupView, body: &mut Vec<String>) {
                 .collect();
             format!("  {}graphs {}{}", fg(t.muted), bits.join(" · "), RESET)
         };
+        let depth_s = d
+            .speculative_draft_tokens
+            .filter(|&n| n > 0)
+            .map(|n| format!(" {}·{} {}d{n}{}", fg(t.sep), RESET, fg(t.aqua), RESET))
+            .unwrap_or_default();
+        let swap_s = if d.swapped_requests > 0 {
+            format!(
+                "  {}{}swap {}{}",
+                fg(t.amber),
+                BOLD,
+                d.swapped_requests,
+                RESET
+            )
+        } else {
+            String::new()
+        };
         body.push(format!(
-            "{}{}MTP  {} {}{}{tps_s}{} {}·{} {}{}{acc_s}{} {}({} rounds){}{g_str}",
+            "{}{}MTP  {} {}{}{tps_s}{} {}·{} {}{}{acc_s}{}{depth_s} {}({} rounds){}{swap_s}{g_str}",
             fg(t.subtext),
             BOLD,
             RESET,

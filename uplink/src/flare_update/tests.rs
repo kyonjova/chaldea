@@ -16,7 +16,7 @@ fn validators_reject_injection_traversal_and_bad_schemes() {
         )
         .is_ok()
     );
-    // HIGH-1: reject embedded credentials in https:// URLs.
+    // Reject embedded credentials in https:// URLs.
     assert!(
         validate_repo_url(
             "core_repo_url",

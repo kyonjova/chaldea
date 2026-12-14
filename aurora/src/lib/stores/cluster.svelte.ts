@@ -237,9 +237,12 @@ class ClusterStore {
 	}
 
 	private historySeq = 0;
+	private groupsSeq = 0;
 
 	async refreshGroups() {
+		const seq = ++this.groupsSeq;
 		const data = await fetchJsonOrNull<GroupsResponse>('/api/groups');
+		if (!data || seq !== this.groupsSeq) return;
 		if (data) {
 			this.groups = data.groups ?? [];
 			if (data.operation !== undefined) {

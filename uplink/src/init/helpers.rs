@@ -209,11 +209,12 @@ pub(super) fn install_root_helpers_peer(
     orbit_nodes: &[(String, String)],
     helpers: &[RootHelperSpec],
     fallback_user: &str,
+    ssh_cfg: Option<&crate::config::SshConfig>,
 ) -> Result<(), Failure> {
     if helpers.is_empty() {
         return Ok(());
     }
-    let candidates = peer_ssh_candidates(peer, orbit_nodes);
+    let candidates = peer_ssh_candidates_with_config(peer, orbit_nodes, ssh_cfg);
     if candidates.is_empty() {
         return Err(format!("invalid peer SSH target '{peer}'").into());
     }
@@ -278,6 +279,7 @@ pub(super) fn install_root_helpers_batch(
     peers: &[String],
     orbit_nodes: &[(String, String)],
     interactive: bool,
+    ssh_cfg: Option<&crate::config::SshConfig>,
 ) -> Result<Option<PathBuf>, Failure> {
     if !want_purge && !want_spark_update {
         return Ok(None);
@@ -352,7 +354,7 @@ pub(super) fn install_root_helpers_batch(
         if do_peers {
             for peer in peers {
                 println!("  Installing [{}] on peer '{peer}'...", names.join(", "));
-                match install_root_helpers_peer(peer, orbit_nodes, &helpers, &user) {
+                match install_root_helpers_peer(peer, orbit_nodes, &helpers, &user, ssh_cfg) {
                     Ok(()) => println!("    OK on {peer}"),
                     Err(e) => eprintln!("    Warning: {e} (install manually on {peer} later)"),
                 }

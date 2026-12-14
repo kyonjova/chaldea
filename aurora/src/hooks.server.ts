@@ -115,7 +115,15 @@ export const handle: Handle = async ({ event, resolve }) => {
 	if (MUTATING_METHODS.has(event.request.method)) {
 		const secFetchSite = event.request.headers.get('sec-fetch-site')?.trim().toLowerCase();
 		const reqOrigin = event.request.headers.get('origin')?.trim();
-		const configuredOrigin = process.env.ORIGIN?.trim().replace(/\/+$/, '');
+		const rawConfiguredOrigin = process.env.ORIGIN?.trim();
+		let configuredOrigin = '';
+		if (rawConfiguredOrigin) {
+			try {
+				configuredOrigin = new URL(rawConfiguredOrigin).origin;
+			} catch {
+				configuredOrigin = rawConfiguredOrigin.replace(/\/+$/, '');
+			}
+		}
 		const expectedOrigin = configuredOrigin || `${https ? 'https:' : 'http:'}//${event.url.host}`;
 		if (
 			(secFetchSite && secFetchSite !== 'same-origin' && secFetchSite !== 'none') ||

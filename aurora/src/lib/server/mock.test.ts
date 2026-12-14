@@ -53,22 +53,35 @@ test('mock ephemeral group launch renders in snapshots without crashing and dry_
 	assert.equal(dryRes.status, 200);
 	const dryBody = (await dryRes.json()) as {
 		dry_run: boolean;
+		action: string;
 		dir_name: string;
-		total_bytes: number;
+		would_free_bytes: number;
 		file_count: number;
+		weight_files: number;
+		sample_files: string[];
+		warnings: string[];
 	};
 	assert.equal(dryBody.dry_run, true);
+	assert.equal(dryBody.action, 'models_delete');
 	assert.equal(dryBody.dir_name, 'DeepSeek-V4.1-Flash');
-	assert.ok(dryBody.total_bytes > 0);
+	assert.ok(dryBody.would_free_bytes > 0);
 	assert.ok(dryBody.file_count > 0);
+	assert.ok(Array.isArray(dryBody.sample_files) && dryBody.sample_files.length > 0);
+	assert.ok(Array.isArray(dryBody.warnings));
 
-	// Newly added mock endpoints return 200 with valid shapes.
+	// Newly added mock endpoints return 200 with Uplink-aligned shapes.
 	const readyRes = await handleMockApi(fakeEvent('GET', 'ready'), 'ready');
 	assert.equal(readyRes.status, 200);
+	const readyBody = (await readyRes.json()) as { status: string };
+	assert.equal(readyBody.status, 'ok');
 	const leaseRes = await handleMockApi(fakeEvent('GET', 'fleet/lease'), 'fleet/lease');
 	assert.equal(leaseRes.status, 200);
+	const leaseBody = (await leaseRes.json()) as { lease: unknown };
+	assert.equal(leaseBody.lease, null);
 	const promRes = await handleMockApi(fakeEvent('GET', 'metrics/prometheus'), 'metrics/prometheus');
 	assert.equal(promRes.status, 200);
-	const selfMetricsRes = await handleMockApi(fakeEvent('GET', 'self-metrics'), 'self-metrics');
+	const selfMetricsRes = await handleMockApi(fakeEvent('GET', 'self-metrics?format=json'), 'self-metrics');
 	assert.equal(selfMetricsRes.status, 200);
+	const selfJson = (await selfMetricsRes.json()) as { uptime_seconds: number };
+	assert.ok(selfJson.uptime_seconds >= 1);
 });

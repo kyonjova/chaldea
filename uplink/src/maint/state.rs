@@ -329,22 +329,20 @@ impl Maintenance {
     pub(super) fn attach_verify_session(
         &self,
         cancel_tx: watch::Sender<Option<String>>,
-        acquire_lease: impl FnOnce() -> Option<FleetLeaseGuard>,
+        lease: Option<FleetLeaseGuard>,
     ) {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         inner.cancel_tx = Some(cancel_tx);
         if inner.lease.is_none() {
-            inner.lease = acquire_lease();
+            inner.lease = lease;
         }
     }
 
-    pub(super) fn is_non_preemptible_active(&self) -> Option<String> {
+    pub(super) fn mark_lease_preemptible(&self) {
         let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        inner
-            .current
-            .as_ref()
-            .filter(|c| c.state.is_active() && c.state != MaintState::VerifyingReboot)
-            .map(|c| format!("maintenance job {} is already running ({})", c.id, c.state))
+        if let Some(lease) = inner.lease.as_ref() {
+            lease.set_preemptible_by_ups(true);
+        }
     }
 
     pub(super) fn begin_upgrade_job(

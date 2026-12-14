@@ -1288,6 +1288,60 @@ pub fn render_cluster_prometheus(live: &Value, ups: Option<&Value>, stream_alive
                         v,
                     );
                 }
+                if let Some(v) = detail.get("swapped_requests").and_then(json_f64) {
+                    b.gauge(
+                        "chaldea_cluster_group_swapped_requests",
+                        "Requests waiting for readmission after KV page preemption.",
+                        &glbl,
+                        v,
+                    );
+                }
+                if let Some(v) = detail.get("speculative_draft_tokens").and_then(json_f64) {
+                    b.gauge(
+                        "chaldea_cluster_group_speculative_draft_tokens",
+                        "Maximum speculative draft tokens per request in selected CUDA graphs.",
+                        &glbl,
+                        v,
+                    );
+                }
+                if let Some(reasons) = detail.get("finish_reasons").and_then(Value::as_object) {
+                    for (reason, raw) in reasons {
+                        if let Some(v) = json_f64(raw)
+                            && v >= 0.0
+                        {
+                            let rlbl = [
+                                ("group", gname),
+                                ("model", model),
+                                ("finish_reason", reason.as_str()),
+                            ];
+                            b.counter(
+                                "chaldea_cluster_group_requests_finished_total",
+                                "Terminal text generations by finish reason.",
+                                &rlbl,
+                                v,
+                            );
+                        }
+                    }
+                }
+                if let Some(clamps) = detail.get("sampling_clamps").and_then(Value::as_object) {
+                    for (param, raw) in clamps {
+                        if let Some(v) = json_f64(raw)
+                            && v >= 0.0
+                        {
+                            let clbl = [
+                                ("group", gname),
+                                ("model", model),
+                                ("parameter", param.as_str()),
+                            ];
+                            b.counter(
+                                "chaldea_cluster_group_sampling_parameter_clamped_total",
+                                "Sampling parameter clamp occurrences by parameter.",
+                                &clbl,
+                                v,
+                            );
+                        }
+                    }
+                }
                 if let Some(engram) = detail.get("engram").and_then(Value::as_object) {
                     if let Some(v) = engram.get("row_cache_hit_rate").and_then(json_f64) {
                         b.gauge(

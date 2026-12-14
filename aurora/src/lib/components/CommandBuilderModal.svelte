@@ -153,6 +153,7 @@
 			verifiedNote = null;
 			dryRunOutput = null;
 			preview = null;
+			port = 7777;
 			portTouched = false;
 			void loadDownloadedCores();
 		});
@@ -208,7 +209,7 @@
 				selectDownloadedCore(opts[0]);
 			}
 		} finally {
-			loadingCores = false;
+			if (seq === coresLoadSeq) loadingCores = false;
 		}
 	}
 

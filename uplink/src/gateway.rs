@@ -11,7 +11,6 @@
 //!   `CHALDEA_MODELS_JSON` in its environment.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::process::Stdio;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -674,28 +673,21 @@ async fn deliver_command(
         .env("CHALDEA_ACTIVE_MODELS", active_csv)
         .env("CHALDEA_ADDED_MODELS", added_csv)
         .env("CHALDEA_REMOVED_MODELS", removed_csv)
-        .env("CHALDEA_MODELS_JSON", payload_json)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true);
-    // Run the command in its own process group so timeout/drop kills any forked children too.
-    unsafe {
-        cmd.pre_exec(|| {
-            libc::setsid();
-            Ok(())
-        });
-    }
-    let child = cmd
-        .spawn()
-        .map_err(|e| format!("cannot start command '{prog}': {e}"))?;
-    let mut pg_guard =
-        crate::proc_runner::ProcessGroupGuard::new(child.id().and_then(|p| i32::try_from(p).ok()));
-    let out = tokio::time::timeout(timeout, child.wait_with_output())
-        .await
-        .map_err(|_| format!("command timed out after {}s", timeout.as_secs()))?
-        .map_err(|e| format!("command error: {e}"))?;
-    pg_guard.disarm();
+        .env("CHALDEA_MODELS_JSON", payload_json);
+    const MAX_HOOK_OUTPUT_BYTES: usize = 64 * 1024;
+    let out =
+        match crate::proc_runner::run_bounded_output(cmd, timeout, MAX_HOOK_OUTPUT_BYTES).await {
+            Ok(crate::proc_runner::BoundedOutcome::Exited(out)) => out,
+            Ok(crate::proc_runner::BoundedOutcome::TimedOut) => {
+                return Err(format!("command timed out after {}s", timeout.as_secs()));
+            }
+            Err(crate::proc_runner::RunError::Spawn(msg)) => {
+                return Err(format!("cannot start command '{prog}': {msg}"));
+            }
+            Err(crate::proc_runner::RunError::Wait(msg)) => {
+                return Err(format!("command error: {msg}"));
+            }
+        };
     if out.status.success() {
         Ok(())
     } else {

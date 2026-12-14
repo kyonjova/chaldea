@@ -265,7 +265,9 @@
 						{latest?.active ?? 0}
 					</span>
 					<span class="text-xs font-normal" style="color: var(--c-muted)">
-						active · {latest?.pending ?? 0} q
+						active · {latest?.pending ?? 0} q{#if (detail?.swapped_requests ?? 0) > 0}
+							· <span style="color: var(--c-amber)">{detail?.swapped_requests} swap</span>
+						{/if}
 					</span>
 				</div>
 				<div class="tabular mt-0.5 font-mono text-[11px]" style="color: var(--c-subtext)">
@@ -418,6 +420,15 @@
 						<div class="flex items-center gap-1.5 font-semibold" style="color: var(--c-text)">
 							<Zap class="h-3.5 w-3.5" style="color: var(--c-accent)" />
 							<span>Speculative Decoding (MTP)</span>
+							{#if (detail?.speculative_draft_tokens ?? 0) > 0}
+								<span
+									class="cockpit-pill px-1.5 py-0.5 font-mono text-[10px]"
+									style="color: var(--c-cyan)"
+									title="Maximum speculative draft tokens per request in selected CUDA graphs"
+								>
+									max d{detail?.speculative_draft_tokens}
+								</span>
+							{/if}
 						</div>
 						<span class="tabular font-mono text-[11px]" style="color: var(--c-muted)">
 							{#if latest?.verify_per_second}
@@ -453,6 +464,51 @@
 					{/if}
 				</div>
 			</div>
+
+			{@const finishEntries = Object.entries(detail?.finish_reasons ?? {}).filter(([, v]) => v > 0)}
+			{@const clampEntries = Object.entries(detail?.sampling_clamps ?? {}).filter(([, v]) => v > 0)}
+			{#if finishEntries.length > 0 || clampEntries.length > 0}
+				<div
+					class="mt-3 flex flex-wrap items-center gap-x-4 gap-y-1.5 rounded-xl px-3.5 py-2 font-mono text-[11px]"
+					style="background: var(--c-bg); color: var(--c-subtext)"
+				>
+					{#if finishEntries.length > 0}
+						<span style="color: var(--c-muted)">Finish:</span>
+						<span class="tabular flex flex-wrap items-center gap-x-3 gap-y-1">
+							{#each finishEntries as [reason, count] (reason)}
+								<span>
+									{reason}
+									<strong
+										style="color: {reason === 'error'
+											? 'var(--c-bad)'
+											: reason === 'length' || reason === 'abort'
+												? 'var(--c-amber)'
+												: 'var(--c-text)'}"
+									>
+										{count}
+									</strong>
+								</span>
+							{/each}
+						</span>
+					{/if}
+					{#if clampEntries.length > 0}
+						<span
+							class="tabular inline-flex flex-wrap items-center gap-x-2 rounded-full border px-2 py-0.5 text-[10.5px]"
+							style="
+								border-color: color-mix(in srgb, var(--c-amber) 40%, transparent);
+								background: color-mix(in srgb, var(--c-amber) 10%, transparent);
+								color: var(--c-amber);
+							"
+							title="Sampling parameters clamped by HyperFlare server bounds"
+						>
+							clamped:
+							{#each clampEntries as [param, count], idx (param)}
+								<span>{param}={count}{idx < clampEntries.length - 1 ? ',' : ''}</span>
+							{/each}
+						</span>
+					{/if}
+				</div>
+			{/if}
 
 			{#if isOmni}
 				<!-- Compact Omni Diffusion Telemetry Strip -->

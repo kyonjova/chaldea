@@ -71,10 +71,13 @@ export function fmtDateTime(ms?: number | null): string {
 
 /** Deterministic JSON serialization sorting object keys recursively for dirty-check comparisons. */
 export function stableJson(value: unknown): string {
-	if (value === null || typeof value !== 'object') return JSON.stringify(value);
+	if (value === null || typeof value !== 'object') {
+		return value === undefined ? 'null' : JSON.stringify(value);
+	}
 	if (Array.isArray(value)) return `[${value.map(stableJson).join(',')}]`;
-	const keys = Object.keys(value as Record<string, unknown>).sort();
-	return `{${keys
-		.map((k) => `${JSON.stringify(k)}:${stableJson((value as Record<string, unknown>)[k])}`)
-		.join(',')}}`;
+	const rec = value as Record<string, unknown>;
+	const keys = Object.keys(rec)
+		.filter((k) => rec[k] !== undefined)
+		.sort();
+	return `{${keys.map((k) => `${JSON.stringify(k)}:${stableJson(rec[k])}`).join(',')}}`;
 }

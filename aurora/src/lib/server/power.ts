@@ -86,6 +86,7 @@ async function loadPowerConfig(): Promise<LoadedPowerConfig> {
 				const scope = rec.scope === 'node' ? 'node' : 'fleet';
 				const node = rec.node ? String(rec.node).trim() : undefined;
 				if (!SAFE_TOKEN_RE.test(id)) continue;
+				if (scope === 'node' && !node) continue;
 				if (rec.driver === 'nut' && typeof rec.host === 'string' && rec.host.trim()) {
 					targets.push({
 						id,
@@ -133,7 +134,7 @@ async function loadPowerConfig(): Promise<LoadedPowerConfig> {
 							wakeUrl: url,
 							method,
 							headers,
-							body: typeof rec.body === 'string' ? rec.body : undefined
+							body: method !== 'GET' && typeof rec.body === 'string' ? rec.body : undefined
 						});
 					}
 				}

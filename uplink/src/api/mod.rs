@@ -80,6 +80,8 @@ pub struct FleetLeaseHolder {
     pub acquired_at: u64,
     #[serde(skip)]
     token: u64,
+    #[serde(skip)]
+    preemptible_by_ups: bool,
 }
 
 #[derive(Default)]
@@ -93,6 +95,20 @@ pub struct FleetLeaseGuard {
     token: u64,
 }
 
+impl FleetLeaseGuard {
+    /// Update whether a safety-critical UPS emergency shutdown may preempt this lease
+    /// (e.g., set `true` once a reboot job moves from active OS/power dispatch into
+    /// passive post-reboot readiness polling).
+    pub fn set_preemptible_by_ups(&self, preemptible: bool) {
+        let mut g = self.lease.holder.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(h) = g.as_mut()
+            && h.token == self.token
+        {
+            h.preemptible_by_ups = preemptible;
+        }
+    }
+}
+
 impl Drop for FleetLeaseGuard {
     fn drop(&mut self) {
         let mut g = self.lease.holder.lock().unwrap_or_else(|e| e.into_inner());
@@ -104,7 +120,7 @@ impl Drop for FleetLeaseGuard {
 
 enum LeaseAcquireMode {
     Exclusive,
-    PreemptAny,
+    PreemptPreemptible,
     PreemptUnless(&'static str),
 }
 
@@ -114,6 +130,7 @@ impl FleetLease {
         mode: LeaseAcquireMode,
         owner: &'static str,
         reason: impl Into<String>,
+        preemptible_by_ups: bool,
     ) -> Result<(FleetLeaseGuard, Option<FleetLeaseHolder>), FleetLeaseHolder> {
         let mut g = self.holder.lock().unwrap_or_else(|e| e.into_inner());
         let prev = match mode {
@@ -123,7 +140,14 @@ impl FleetLease {
                 }
                 None
             }
-            LeaseAcquireMode::PreemptAny => g.take(),
+            LeaseAcquireMode::PreemptPreemptible => {
+                if let Some(existing) = g.as_ref()
+                    && !existing.preemptible_by_ups
+                {
+                    return Err(existing.clone());
+                }
+                g.take()
+            }
             LeaseAcquireMode::PreemptUnless(protected_owner) => {
                 if let Some(existing) = g.as_ref()
                     && existing.owner == protected_owner
@@ -145,6 +169,7 @@ impl FleetLease {
             reason: reason.into(),
             acquired_at,
             token,
+            preemptible_by_ups,
         });
         Ok((
             FleetLeaseGuard {
@@ -160,7 +185,18 @@ impl FleetLease {
         owner: &'static str,
         reason: impl Into<String>,
     ) -> Result<FleetLeaseGuard, FleetLeaseHolder> {
-        self.install(LeaseAcquireMode::Exclusive, owner, reason)
+        self.install(LeaseAcquireMode::Exclusive, owner, reason, true)
+            .map(|(guard, _)| guard)
+    }
+
+    /// Acquire the fleet lease exclusively and mark it non-preemptible by UPS emergency
+    /// shutdowns (used for in-flight `apt`/`fwupdmgr` upgrades and active power dispatches).
+    pub fn try_acquire_non_preemptible(
+        self: &Arc<Self>,
+        owner: &'static str,
+        reason: impl Into<String>,
+    ) -> Result<FleetLeaseGuard, FleetLeaseHolder> {
+        self.install(LeaseAcquireMode::Exclusive, owner, reason, false)
             .map(|(guard, _)| guard)
     }
 
@@ -171,16 +207,15 @@ impl FleetLease {
             .clone()
     }
 
-    /// Preempt any existing holder for safety-critical operations (e.g. UPS battery emergency
-    /// shutdown). The new monotonic token ensures the preempted holder's old `Drop` guard
-    /// will NOT clear the preemptor's lease when the preempted job later unwinds.
-    pub fn preempt(
+    /// Atomically preempt any preemptible holder for a safety-critical UPS emergency shutdown,
+    /// refusing without disturbing the lease if a non-preemptible operation (such as an in-flight
+    /// OS/firmware upgrade) holds it.
+    pub fn preempt_for_ups_shutdown(
         self: &Arc<Self>,
         owner: &'static str,
         reason: impl Into<String>,
-    ) -> (FleetLeaseGuard, Option<FleetLeaseHolder>) {
-        self.install(LeaseAcquireMode::PreemptAny, owner, reason)
-            .expect("PreemptAny never fails")
+    ) -> Result<(FleetLeaseGuard, Option<FleetLeaseHolder>), FleetLeaseHolder> {
+        self.install(LeaseAcquireMode::PreemptPreemptible, owner, reason, false)
     }
 
     /// Preempt any existing holder UNLESS the current holder is `protected_owner` (e.g. an active
@@ -196,6 +231,7 @@ impl FleetLease {
             LeaseAcquireMode::PreemptUnless(protected_owner),
             owner,
             reason,
+            true,
         )
     }
 

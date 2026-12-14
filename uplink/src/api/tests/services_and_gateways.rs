@@ -1445,7 +1445,7 @@ async fn tcp_service_dynamic_registration_legacy_deser_and_start_stop_lifecycle(
         get_json(&router, "/api/services/tcp-demo?refresh=1", Some(&secret)).await;
     assert_eq!(status, StatusCode::OK, "{detail}");
     assert_eq!(detail["service"]["state"], "stopped");
-    // HIGH-1: GET /api/services/{id} returns redacted config view (no raw start/stop/log/pid_file).
+    // GET /api/services/{id} returns redacted config view (no raw start/stop/log/pid_file).
     assert_eq!(detail["config"]["has_start"], true);
     assert_eq!(detail["config"]["has_stop"], true);
     assert_eq!(detail["config"]["has_pid_file"], false);

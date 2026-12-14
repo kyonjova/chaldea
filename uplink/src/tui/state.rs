@@ -854,6 +854,13 @@ pub fn demo_state() -> ClusterState {
                 mtp_accept_rate: Some(0.716),
                 mean_toks_per_step: Some(2.48),
                 draft_rounds: 49_315,
+                speculative_draft_tokens: Some(5),
+                swapped_requests: 0,
+                finish_reasons: std::collections::BTreeMap::from([
+                    ("stop".into(), 118),
+                    ("tool_calls".into(), 24),
+                ]),
+                sampling_clamps: std::collections::BTreeMap::new(),
                 graphs: vec![("decode_b2".into(), 38_400), ("prefill".into(), 2_190)],
                 engram: None,
                 kv_codec: None,

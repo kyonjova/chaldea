@@ -346,7 +346,10 @@ pub(super) async fn get_config(State(app): State<Arc<App>>) -> Json {
         "orbit_protocol_version": cfg.orbit_protocol_version,
         "public_host": cfg.public_host,
         "flare": cfg.flare,
-        "flare_metrics_url": cfg.flare_metrics_url,
+        "flare_metrics_url": cfg
+            .flare_metrics_url
+            .as_deref()
+            .map(gateway::redact_url_credentials),
         "pre_start": cfg.pre_start,
         "pre_start_timeout_seconds": cfg.pre_start_timeout_seconds,
         "start_timeout_seconds": cfg.start_timeout_seconds,
@@ -382,8 +385,8 @@ pub(super) async fn get_config(State(app): State<Arc<App>>) -> Json {
             "timeout_seconds": cfg.astrolabe.timeout_seconds,
         },
         "comfy": cfg.comfy.as_ref().map(|c| json!({
-            "url": c.url,
-            "public_url": c.public_url,
+            "url": gateway::redact_url_credentials(&c.url),
+            "public_url": c.public_url.as_deref().map(gateway::redact_url_credentials),
             "default_group": c.default_group,
             "has_start": !c.start.is_empty(),
             "has_stop": !c.stop.is_empty(),
@@ -456,7 +459,7 @@ pub(super) async fn get_config(State(app): State<Arc<App>>) -> Json {
             "on_restore": cfg.ups.on_restore.as_str(),
             "restore_settle_seconds": cfg.ups.restore_settle_seconds,
         },
-        "flare_update": app.flare_update.settings(),
+        "flare_update": app.flare_update.settings().redacted(),
         "gateway_hooks": cfg
             .gateway_hooks
             .iter()

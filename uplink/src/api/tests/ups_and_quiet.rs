@@ -532,7 +532,8 @@ async fn audit_hardening_round2_ups_preemption_bench_drain_m1_m2_and_lease_break
         .unwrap();
     let (ups_guard, prev) = app_arc
         .fleet_lease
-        .preempt("maintenance", "fleet shutdown (UPS)");
+        .preempt_for_ups_shutdown("maintenance", "fleet shutdown (UPS)")
+        .unwrap();
     assert_eq!(prev.unwrap().owner, "download");
     drop(dl_lease2);
     assert_eq!(

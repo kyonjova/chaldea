@@ -71,7 +71,7 @@
 			const last = focusables[focusables.length - 1];
 			const active = document.activeElement as HTMLElement | null;
 			if (e.shiftKey) {
-				if (!active || active === first || !panelEl.contains(active)) {
+				if (!active || active === panelEl || active === first || !panelEl.contains(active)) {
 					e.preventDefault();
 					last.focus();
 				}

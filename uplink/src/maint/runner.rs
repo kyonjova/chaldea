@@ -262,7 +262,12 @@ fn acquire_maint_lease(
     MaintError,
 > {
     if ups_emergency {
-        let (guard, prev) = app.fleet_lease.preempt("maintenance", reason);
+        let (guard, prev) = app
+            .fleet_lease
+            .preempt_for_ups_shutdown("maintenance", reason)
+            .map_err(|h| {
+                MaintError::Conflict(format!("fleet is busy: {} ({})", h.owner, h.reason))
+            })?;
         if let Some(ref prev) = prev {
             tracing::warn!(
                 prev_owner = prev.owner,
@@ -274,7 +279,7 @@ fn acquire_maint_lease(
     } else {
         let guard = app
             .fleet_lease
-            .try_acquire("maintenance", reason)
+            .try_acquire_non_preemptible("maintenance", reason)
             .map_err(|h| {
                 MaintError::Conflict(format!("fleet is busy: {} ({})", h.owner, h.reason))
             })?;
@@ -403,14 +408,10 @@ async fn dispatch_power(
     }
 
     let local_short = hostname_short();
-    // Pre-check non-preemptible active upgrades before touching `FleetLease` so an emergency
-    // UPS shutdown never preempts an in-flight `apt`/`fwupdmgr` transaction's lease.
-    if ups_emergency && let Some(msg) = app.maint.is_non_preemptible_active() {
-        return Err(MaintError::Conflict(msg));
-    }
     // Pre-resolve standalone target nodes (reads `orbit.toml` / `store.inner`) outside `maint.inner`.
     let standalone_targets = resolve_target_nodes(app, &req.nodes, &local_short);
-    // Acquire FleetLease before locking `maint.inner` (Invariant 1 lock hierarchy).
+    // Atomically acquire/preempt FleetLease before locking `maint.inner` (Invariant 1 lock hierarchy;
+    // `preempt_for_ups_shutdown` refuses non-preemptible active upgrades without a TOCTOU window).
     let lease_reason = if ups_emergency {
         format!("fleet {} (UPS)", action.label())
     } else {
@@ -855,11 +856,12 @@ pub fn resume_pending_verification(app: Arc<App>) {
     }
 
     let (cancel_tx, cancel_rx) = watch::channel(None);
-    app.maint.attach_verify_session(cancel_tx, || {
-        app.fleet_lease
-            .try_acquire("maintenance", "verifying fleet reboot")
-            .ok()
-    });
+    // Acquire FleetLease before locking `maint.inner` (Invariant 1 lock hierarchy).
+    let lease = app
+        .fleet_lease
+        .try_acquire("maintenance", "verifying fleet reboot")
+        .ok();
+    app.maint.attach_verify_session(cancel_tx, lease);
     tokio::spawn(run_reboot_verification(app, id, cancel_rx));
 }
 
@@ -1175,6 +1177,8 @@ async fn run_power_pipeline(
         if let Some(snap) = entering_verify
             && snap.state == MaintState::VerifyingReboot
         {
+            // Passive post-reboot polling is safe for a UPS emergency shutdown to preempt.
+            app.maint.mark_lease_preemptible();
             audit_maint(&app, &snap, "maintenance_reboot_dispatched").await;
             run_reboot_verification(app, id, cancel_rx).await;
             return;

@@ -11,7 +11,7 @@
 //! Modified for `chaldea`: ported HTTP client to async Tokio, parsed `/v1/models` with
 //! `serde_json`, and integrated with Uplink's multi-group metrics store.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -325,6 +325,18 @@ pub struct FlareDetail {
     pub mtp_accept_rate: Option<f64>,
     pub mean_toks_per_step: Option<f64>,
     pub draft_rounds: u64,
+    /// Maximum draft tokens per request in the selected speculative graphs (`flare_speculative_draft_tokens`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub speculative_draft_tokens: Option<u64>,
+    /// Requests currently waiting for readmission after KV page preemption (`flare_swapped_requests`).
+    #[serde(default)]
+    pub swapped_requests: u64,
+    /// Non-zero terminal text generation counts by finish reason (`flare_requests_finished_total`).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub finish_reasons: BTreeMap<String, u64>,
+    /// Non-zero sampling parameter clamp counts (`flare_sampling_parameter_clamped_total`).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub sampling_clamps: BTreeMap<String, u64>,
     pub graphs: Vec<(String, u64)>,
     /// Populated automatically whenever the loaded model exposes `flare_engram_*` tables
     /// (e.g., DeepSeek Engram or Qwen PLE).
@@ -1151,6 +1163,39 @@ impl Scraper {
                 decode_launches,
             });
 
+        let swapped_requests = sc
+            .get("flare_swapped_requests")
+            .copied()
+            .filter(|&v| v >= 0.0)
+            .unwrap_or(0.0) as u64;
+        let speculative_draft_tokens = sc
+            .get("flare_speculative_draft_tokens")
+            .copied()
+            .filter(|&v| v > 0.0)
+            .map(|v| v as u64);
+        let mut finish_reasons = BTreeMap::new();
+        if let Some(series) = lb.get("flare_requests_finished_total") {
+            for (lbls, val) in series {
+                if *val > 0.0
+                    && let Some(reason) = lbls.get("finish_reason")
+                    && !reason.is_empty()
+                {
+                    *finish_reasons.entry(reason.clone()).or_insert(0) += *val as u64;
+                }
+            }
+        }
+        let mut sampling_clamps = BTreeMap::new();
+        if let Some(series) = lb.get("flare_sampling_parameter_clamped_total") {
+            for (lbls, val) in series {
+                if *val > 0.0
+                    && let Some(param) = lbls.get("parameter")
+                    && !param.is_empty()
+                {
+                    *sampling_clamps.entry(param.clone()).or_insert(0) += *val as u64;
+                }
+            }
+        }
+
         let detail = FlareDetail {
             url: url.to_owned(),
             model,
@@ -1187,6 +1232,10 @@ impl Scraper {
             mtp_accept_rate: (ver_drafts > 0.0).then_some(acc_drafts / ver_drafts),
             mean_toks_per_step: (draft_rounds > 0.0).then_some(1.0 + acc_drafts / draft_rounds),
             draft_rounds: draft_rounds as u64,
+            speculative_draft_tokens,
+            swapped_requests,
+            finish_reasons,
+            sampling_clamps,
             graphs,
             engram,
             kv_codec,
@@ -1753,5 +1802,43 @@ flare_engram_disk_reads_total 0
             serialized_var.get("default"),
             Some(&serde_json::json!(false))
         );
+    }
+
+    #[test]
+    fn parses_swapped_requests_draft_depth_finish_reasons_and_sampling_clamps() {
+        let mut scraper = Scraper::default();
+        let prom = r#"
+flare_active_requests 2
+flare_free_request_slots 14
+flare_swapped_requests 3
+flare_speculative_draft_tokens 7
+flare_requests_finished_total{finish_reason="stop"} 42
+flare_requests_finished_total{finish_reason="length"} 5
+flare_requests_finished_total{finish_reason="tool_calls"} 9
+flare_requests_finished_total{finish_reason="error"} 0
+flare_sampling_parameter_clamped_total{parameter="temperature"} 2
+flare_sampling_parameter_clamped_total{parameter="top_k"} 1
+flare_sampling_parameter_clamped_total{parameter="top_p"} 0
+"#;
+        let detail = scraper
+            .compute_detail_with_dt(
+                "http://127.0.0.1:7777",
+                ModelMetadata {
+                    id: "DeepSeek-V4.1-Flash".into(),
+                    ..ModelMetadata::default()
+                },
+                prom,
+                Some(1.0),
+            )
+            .unwrap();
+        assert_eq!(detail.swapped_requests, 3);
+        assert_eq!(detail.speculative_draft_tokens, Some(7));
+        assert_eq!(detail.finish_reasons.get("stop"), Some(&42));
+        assert_eq!(detail.finish_reasons.get("length"), Some(&5));
+        assert_eq!(detail.finish_reasons.get("tool_calls"), Some(&9));
+        assert!(!detail.finish_reasons.contains_key("error"));
+        assert_eq!(detail.sampling_clamps.get("temperature"), Some(&2));
+        assert_eq!(detail.sampling_clamps.get("top_k"), Some(&1));
+        assert!(!detail.sampling_clamps.contains_key("top_p"));
     }
 }

@@ -223,8 +223,9 @@ pub fn validate_repo_url(label: &str, url: &str) -> Result<String, String> {
         return Err(format!("{label} must be 1..=256 characters"));
     }
     if !(trimmed.starts_with("https://") || trimmed.starts_with("git@")) {
+        let safe = crate::gateway::redact_url_credentials(trimmed);
         return Err(format!(
-            "{label} must start with https:// or git@ (got '{trimmed}')"
+            "{label} must start with https:// or git@ (got '{safe}')"
         ));
     }
     if trimmed.bytes().any(|b| {

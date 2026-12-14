@@ -598,6 +598,7 @@ pub(super) async fn list_videos(
     // Multiple active replicas: query each with `?limit=100&order=<order>` and paginate up to
     // MAX_UPSTREAM_VIDEO_PAGES per replica when walking deeper cursors, capping memory & latency.
     const MAX_UPSTREAM_VIDEO_PAGES: usize = 5;
+    let effective_cap = cap.unwrap_or(100);
     let futs = targets.iter().map(|target| {
         let app_ref = &app;
         let hdrs = &empty_headers;
@@ -609,6 +610,7 @@ pub(super) async fn list_videos(
             let mut ok = false;
             let mut replica_has_more = false;
             let mut found_after = false;
+            let mut collected_after = 0usize;
 
             for _page in 0..MAX_UPSTREAM_VIDEO_PAGES {
                 let pq = match cursor.as_deref() {
@@ -639,12 +641,16 @@ pub(super) async fn list_videos(
                 for item in items {
                     if let Some(id) = item.get("id").and_then(Value::as_str) {
                         page_last_id = Some(id.to_owned());
-                        if want_cursor.as_deref() == Some(id) {
-                            found_after = true;
-                        }
-                        if seen_ids.insert(id.to_owned()) {
+                        let is_new = seen_ids.insert(id.to_owned());
+                        if is_new {
+                            if found_after {
+                                collected_after += 1;
+                            }
                             collected.push(item.clone());
                             added_any = true;
+                        }
+                        if want_cursor.as_deref() == Some(id) {
+                            found_after = true;
                         }
                     }
                 }
@@ -653,10 +659,9 @@ pub(super) async fn list_videos(
                     break;
                 }
                 // Without an `after` cursor, 100 items per replica already covers the maximum
-                // allowed `limit=100` across the merged result.
-                if want_cursor.is_none()
-                    || (found_after && cap.is_some_and(|c| collected.len() > c))
-                {
+                // allowed `limit=100` across the merged result; with an `after` cursor, ensure we
+                // have collected at least `effective_cap` items strictly after the cursor.
+                if want_cursor.is_none() || (found_after && collected_after >= effective_cap) {
                     break;
                 }
                 let Some(next_cursor) = page_last_id.filter(|id| is_valid_video_id(id)) else {
@@ -730,13 +735,9 @@ pub(super) async fn list_videos(
         rows.drain(..=pos);
     }
 
-    let truncated = if let Some(lim) = cap {
-        if rows.len() > lim {
-            rows.truncate(lim);
-            true
-        } else {
-            false
-        }
+    let truncated = if rows.len() > effective_cap {
+        rows.truncate(effective_cap);
+        true
     } else {
         false
     };

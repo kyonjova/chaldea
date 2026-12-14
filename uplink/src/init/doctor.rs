@@ -938,6 +938,7 @@ pub(super) fn run_doctor_fix(config_dir: &Path) -> Result<(), Failure> {
             &peers,
             &disc.nodes,
             interactive,
+            Some(&cfg.ssh),
         )?;
     }
     if want_flare_update {

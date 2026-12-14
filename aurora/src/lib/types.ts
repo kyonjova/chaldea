@@ -170,6 +170,10 @@ export interface FlareDetail {
 	host_cache_mem_bytes: number;
 	host_cache_disk_bytes: number;
 	mtp_depths?: MtpDepthStat[];
+	speculative_draft_tokens?: number | null;
+	swapped_requests?: number;
+	finish_reasons?: Record<string, number>;
+	sampling_clamps?: Record<string, number>;
 	engram?: EngramDetail | null;
 	kv_codec?: KvCodecDetail | null;
 	diffusion?: DiffusionDetail | null;

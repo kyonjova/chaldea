@@ -392,6 +392,14 @@ class MockCluster {
 								{ depth: 3, rate: 0.37, live: active },
 								{ depth: 4, rate: 0.21, live: active }
 							],
+							speculative_draft_tokens: 4,
+							swapped_requests: 0,
+							finish_reasons: {
+								stop: Math.max(1, (latest?.completed ?? 42) - 6),
+								tool_calls: 5,
+								length: 1
+							},
+							sampling_clamps: {},
 							engram: def.hasEngram
 								? {
 										storage: 'disk',
@@ -2694,12 +2702,16 @@ class MockCluster {
 			if (body.dry_run) {
 				return jsonRes({
 					dry_run: true,
+					action: 'models_delete',
 					target,
 					dir_name: dirName,
 					path: `${root}/${dirName}`,
-					total_bytes: Math.round(14.6 * GIB),
+					would_free_bytes: Math.round(14.6 * GIB),
 					file_count: 18,
-					nodes: target === 'cores' ? ['spark-0'] : NODE_NAMES,
+					weight_files: 12,
+					sample_files: ['config.json', 'model-00001-of-00012.safetensors', 'tokenizer.json'],
+					fingerprint: 'a1b2c3d4e5f67890a1b2c3d4e5f67890',
+					truncated: false,
 					warnings: []
 				});
 			}
@@ -3236,7 +3248,24 @@ class MockCluster {
 		}
 
 		if (subpath === 'ready' && method === 'GET') {
-			return jsonRes({ ok: true, ready: true, cluster: 'sparks-demo' });
+			return jsonRes({
+				status: 'ok',
+				version: '0.1.0-mock',
+				tls: false,
+				flare: {
+					program: 'flare',
+					version: '0.0.0-mock',
+					orbit_backend: 'wire',
+					orbit_wire_available: true
+				},
+				metrics_stream: {
+					alive: true,
+					last_sample_at: Date.now(),
+					samples: this.tick,
+					restarts: 0,
+					last_error: null
+				}
+			});
 		}
 
 		const svcGetMatch = subpath.match(/^services\/([^/]+)$/);
@@ -3254,15 +3283,26 @@ class MockCluster {
 					driver: existing.driver,
 					node: existing.node,
 					url: existing.url,
+					public_url: null,
+					health_path: existing.kind === 'http' ? '/health' : null,
+					container: existing.driver === 'docker' ? existing.id : null,
+					unit: existing.driver === 'systemd' ? `${existing.id}.service` : null,
+					systemd_user: true,
+					has_start: existing.driver === 'command',
+					has_stop: existing.driver === 'command',
+					has_log: existing.driver === 'command',
+					has_pid_file: false,
 					warn_on_flare_overlap: existing.warn_on_flare_overlap ?? false,
-					stop_on_quiet_hours: existing.stop_on_quiet_hours ?? true
+					stop_on_quiet_hours: existing.stop_on_quiet_hours ?? true,
+					start_timeout_seconds: 120,
+					stop_timeout_seconds: 30
 				},
 				source: existing.source ?? 'config'
 			});
 		}
 
 		if (subpath === 'fleet/lease' && method === 'GET') {
-			return jsonRes({ holder: null });
+			return jsonRes({ lease: null });
 		}
 		if (subpath === 'fleet/lease/break' && method === 'POST') {
 			return jsonRes({ broken: false, previous: null });
@@ -3270,16 +3310,20 @@ class MockCluster {
 
 		if (subpath === 'cores' && method === 'GET') {
 			return jsonRes({
-				cores: this.customGroups.map((g) => ({
-					model: g.model,
-					core: g.core,
-					nodes: g.nodes,
-					bytes: Math.round(g.memUsedGib * GIB)
+				nodes: NODE_NAMES.map((name) => ({
+					name,
+					free_bytes: Math.round(1180 * GIB),
+					cores: this.customGroups.map((g) => ({
+						model: g.model,
+						version: 'gb10-tp4',
+						logical_bytes: Math.round(g.memUsedGib * GIB)
+					}))
 				}))
 			});
 		}
 		if (subpath === 'cores/local' && method === 'GET') {
 			return jsonRes({
+				node: 'spark-0',
 				models: this.customGroups.map((g) => ({
 					model: g.model,
 					version: 'gb10-tp4',
@@ -3289,22 +3333,62 @@ class MockCluster {
 		}
 		if (subpath === 'cores/push' && method === 'POST') {
 			const body = (await safeJson(event.request)) as { core?: string; nodes?: string[] };
-			return jsonRes({ accepted: true, core: body.core ?? '', nodes: body.nodes ?? ['spark-0'] }, 202);
+			const targetCore = String(body.core ?? '').trim() || 'custom-core';
+			const targetNodes = Array.isArray(body.nodes) && body.nodes.length > 0 ? body.nodes : ['spark-0'];
+			const job: DownloadJob = {
+				id: ++this.dlSeq,
+				state: 'succeeded',
+				mode: 'core_push',
+				target: 'cores',
+				repository: targetCore,
+				revision: 'main',
+				dir_name: targetCore,
+				target_dir: `/home/operator/flare-cores/${targetCore}`,
+				target_nodes: targetNodes,
+				started_at: Date.now(),
+				finished_at: Date.now(),
+				error: null,
+				log: [`[mock] pushed ${targetCore} to ${targetNodes.join(', ')}`]
+			};
+			return jsonRes({ job }, 202);
 		}
 		if (subpath === 'cores/remove' && method === 'POST') {
-			const body = (await safeJson(event.request)) as { spec?: string; dry_run?: boolean; confirm?: boolean };
+			const body = (await safeJson(event.request)) as { spec?: string; nodes?: string[]; dry_run?: boolean; confirm?: boolean };
+			const targets = Array.isArray(body.nodes) && body.nodes.length > 0 ? body.nodes : ['spark-0'];
 			if (body.dry_run) {
-				return jsonRes({ dry_run: true, spec: body.spec ?? '', estimated_bytes: Math.round(12 * GIB), commands: [] });
+				return jsonRes({
+					dry_run: true,
+					action: 'cores_remove',
+					spec: body.spec ?? '',
+					targets,
+					would_free_bytes: Math.round(12 * GIB),
+					commands: [`flare models rm ${body.spec ?? ''}`.trim()],
+					warnings: []
+				});
 			}
 			if (!body.confirm) return jsonRes({ error: 'pass confirm=true to remove cached core' }, 400);
-			return jsonRes({ ok: true, removed: body.spec ?? '' });
+			return jsonRes({ ok: true, removed: body.spec ?? '', targets });
 		}
 		if (subpath === 'cores/gc' && method === 'POST') {
-			const body = (await safeJson(event.request)) as { dry_run?: boolean };
+			const body = (await safeJson(event.request)) as {
+				nodes?: string[];
+				prune?: boolean;
+				downloads?: boolean;
+				dry_run?: boolean;
+			};
+			const targets = Array.isArray(body.nodes) && body.nodes.length > 0 ? body.nodes : ['spark-0'];
 			if (body.dry_run) {
-				return jsonRes({ dry_run: true, commands: [], results: [] });
+				return jsonRes({
+					dry_run: true,
+					action: 'cores_gc',
+					targets,
+					prune: Boolean(body.prune),
+					downloads: Boolean(body.downloads),
+					commands: ['flare models gc --json'],
+					warnings: []
+				});
 			}
-			return jsonRes({ ok: true, results: [{ node: 'spark-0', report: { reclaimed_bytes: 0, removed_entries: 0 } }] });
+			return jsonRes({ ok: true, results: targets.map((node) => ({ node, report: { reclaimed_bytes: 0, removed_entries: 0 } })) });
 		}
 
 		if (subpath === 'notify/test' && method === 'POST') {
@@ -3312,7 +3396,25 @@ class MockCluster {
 			return jsonRes({ ok: true, delivered: true });
 		}
 
-		if ((subpath === 'metrics/prometheus' || subpath === 'self-metrics') && method === 'GET') {
+		if (subpath === 'self-metrics' && method === 'GET') {
+			const wantJson =
+				event.url.searchParams.get('format') === 'json' ||
+				(event.request.headers.get('accept') ?? '').includes('application/json');
+			if (wantJson) {
+				return jsonRes({
+					uptime_seconds: Math.max(1, Math.floor((Date.now() - this.startedAt) / 1000)),
+					rss_bytes: 14_200_000,
+					sse_subscribers: this.sampleSubscribers.size,
+					samples: this.tick
+				});
+			}
+			return new Response(
+				'# HELP chaldea_mock_up Mock self-metrics endpoint\n# TYPE chaldea_mock_up gauge\nchaldea_mock_up 1\n',
+				{ status: 200, headers: { 'Content-Type': 'text/plain; version=0.0.4' } }
+			);
+		}
+
+		if (subpath === 'metrics/prometheus' && method === 'GET') {
 			return new Response(
 				'# HELP chaldea_mock_up Mock metrics endpoint\n# TYPE chaldea_mock_up gauge\nchaldea_mock_up 1\n',
 				{ status: 200, headers: { 'Content-Type': 'text/plain; version=0.0.4' } }

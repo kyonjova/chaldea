@@ -617,7 +617,9 @@ fn upgrade_flare_update_section(
             .map(|(n, _)| n.clone())
             .filter(|n| !crate::sys::is_local_node(n))
             .collect();
-        sync_flare_update_peers(&peers, &disc.nodes, None);
+        let ssh_cfg: Option<crate::config::SshConfig> =
+            table.get("ssh").and_then(|v| v.clone().try_into().ok());
+        sync_flare_update_peers(&peers, &disc.nodes, ssh_cfg.as_ref());
         return Ok(true);
     }
     Ok(false)
@@ -1140,6 +1142,7 @@ fn collect_fresh_init_answers(
             &peers,
             &disc.nodes,
             interactive,
+            None,
         ) {
             Ok(Some(purge_path)) => pre_start = vec![purge_path.display().to_string()],
             Ok(None) => {}
