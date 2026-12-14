@@ -12,7 +12,6 @@
 		idleVariant = 'outline',
 		sizeClass = 'min-h-9',
 		disabled = false,
-		confirmDisabled,
 		title,
 		onarm,
 		onconfirm,
@@ -26,7 +25,6 @@
 		idleVariant?: 'solid' | 'outline';
 		sizeClass?: string;
 		disabled?: boolean;
-		confirmDisabled?: boolean;
 		title?: string;
 		onarm?: () => void;
 		onconfirm: () => void;
@@ -42,11 +40,10 @@
 				: `border-color: var(--c-${resolvedIdleTone}); color: var(--c-${resolvedIdleTone})`
 	);
 	let confirmStyle = $derived(`background: var(--c-${tone}); color: var(--c-bg)`);
-	let isConfirmDisabled = $derived(confirmDisabled ?? disabled);
 
 	// Auto-disarm if confirming becomes impossible while armed (e.g. workloads stop mid-prompt).
 	$effect(() => {
-		if (isConfirmDisabled && armed) {
+		if (disabled && armed) {
 			untrack(() => {
 				armed = false;
 			});
@@ -60,7 +57,7 @@
 			type="button"
 			class="inline-flex {sizeClass} items-center gap-1.5 rounded-xl px-3.5 text-xs font-semibold transition hover:brightness-110 disabled:opacity-45"
 			style={confirmStyle}
-			disabled={isConfirmDisabled}
+			{disabled}
 			{title}
 			onclick={onconfirm}
 		>

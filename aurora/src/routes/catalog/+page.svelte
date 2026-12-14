@@ -34,7 +34,7 @@
 	let relocatingDir = $state<string | null>(null);
 	let inspector = $state<ReturnType<typeof CoreInspectorCard> | null>(null);
 
-	let allClusterNodes = $derived(Object.keys(cluster.sample?.nodes ?? {}).sort());
+	let allClusterNodes = $derived(cluster.sortedNodes.map(([n]) => n));
 
 	// Confirm delete modal (with live dry-run preview)
 	let deleteTarget = $state<{ dir_name: string; target: 'models' | 'cores'; label: string } | null>(null);
@@ -406,6 +406,7 @@
 			{coresData}
 			{recipesData}
 			{inventoryData}
+			{allClusterNodes}
 			bind:relocateNode
 			bind:relocateDeleteSrc
 			{relocatingDir}

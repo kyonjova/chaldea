@@ -92,6 +92,11 @@
 	let nodeCount = $derived(cluster.sortedNodes.length);
 	let wasOpen = false;
 	let trustSeq = 0;
+	let placementSeq = 0;
+
+	function isClusterCorePath(s: string): boolean {
+		return s.startsWith('/') || /^[a-zA-Z0-9._-]+:\/(?!\/)/.test(s);
+	}
 
 	function slugifyGroupName(raw: string): string {
 		return raw
@@ -115,14 +120,25 @@
 			if (initialCore) {
 				core = initialCore;
 				coreSourceMode = 'custom';
-				void checkCoreTrust(initialCore);
+				if (isClusterCorePath(initialCore.trim())) {
+					void checkCoreTrust(initialCore);
+				} else {
+					trustSeq++;
+					trustInfo = null;
+					trustFor = null;
+					approveThirdParty = false;
+				}
 			} else {
+				core = '';
 				coreSourceMode = 'downloaded';
+				trustSeq++;
+				trustInfo = null;
+				trustFor = null;
+				approveThirdParty = false;
 			}
-			if (initialNodes.length > 0) selectedNodes = [...initialNodes];
-			else if (selectedNodes.length === 0 && allNodes.length > 0) selectedNodes = [...allNodes];
-			if (initialEngram) engramStorage = 'disk';
-			if (initialKvCodec) kvCodec = initialKvCodec;
+			selectedNodes = initialNodes.length > 0 ? [...initialNodes] : [...allNodes];
+			engramStorage = initialEngram ? 'disk' : '';
+			kvCodec = initialKvCodec || '';
 			error = null;
 			verifiedNote = null;
 			dryRunOutput = null;
@@ -175,7 +191,7 @@
 				}
 			}
 			downloadedCores = opts;
-			if (!initialCore && !core && opts.length > 0) {
+			if (coreSourceMode === 'downloaded' && opts.length > 0 && !opts.some((o) => o.value === core)) {
 				selectDownloadedCore(opts[0]);
 			}
 		} finally {
@@ -216,7 +232,7 @@
 			error = 'Enter a Hugging Face URL or owner/repo first';
 			return;
 		}
-		if (raw.startsWith('/')) {
+		if (isClusterCorePath(raw)) {
 			verifiedNote = 'Local absolute path selected (README auto-fill applies to Hugging Face repos)';
 			error = null;
 			void checkCoreTrust(raw);
@@ -242,6 +258,7 @@
 			}
 			if (data.report.suggested_port) {
 				port = data.report.suggested_port;
+				portTouched = true;
 			}
 			if (data.report.suggested_roce_flag === '--roce-ring') roceTopology = 'ring';
 			else if (data.report.suggested_roce_flag === '--roce-chain') roceTopology = 'chain';
@@ -272,12 +289,12 @@
 	}
 
 	async function loadPlacements(tp: number) {
+		const seq = ++placementSeq;
 		const data = await fetchJsonOrNull<PlacementsResponse>(`/api/cluster/placements?tp=${tp}`);
-		if (data) {
-			placements = data;
-			if (!portTouched && placements.placements[0]?.port_suggestion) {
-				port = placements.placements[0].port_suggestion;
-			}
+		if (seq !== placementSeq || !data) return;
+		placements = data;
+		if (!portTouched && placements.placements[0]?.port_suggestion) {
+			port = placements.placements[0].port_suggestion;
 		}
 	}
 
@@ -418,7 +435,15 @@
 									background: {coreSourceMode === 'downloaded' ? 'var(--c-surface-alt)' : 'transparent'};
 									color: {coreSourceMode === 'downloaded' ? 'var(--c-accent)' : 'var(--c-muted)'};
 								"
-								onclick={() => (coreSourceMode = 'downloaded')}
+								onclick={() => {
+									coreSourceMode = 'downloaded';
+									if (
+										downloadedCores.length > 0 &&
+										!downloadedCores.some((o) => o.value === core)
+									) {
+										selectDownloadedCore(downloadedCores[0]);
+									}
+								}}
 							>
 								<HardDrive class="h-3 w-3" />
 								Downloaded ({downloadedCores.length})
@@ -470,6 +495,7 @@
 							<input
 								id="cb-core"
 								bind:value={core}
+								oninput={() => (approveThirdParty = false)}
 								placeholder="/path/to/core or owner/repo@gb10 (or paste HF URL)"
 								class="min-h-10 min-w-0 flex-1 rounded-xl border px-3 font-mono text-xs outline-none"
 								style="background: var(--c-surface); border-color: var(--c-border); color: var(--c-text)"
@@ -604,6 +630,7 @@
 									onclick={() => {
 										selectedNodes = [...pl.nodes];
 										port = pl.port_suggestion;
+										portTouched = true;
 									}}
 								>
 									{pl.nodes.join(',')} ({pl.transport})

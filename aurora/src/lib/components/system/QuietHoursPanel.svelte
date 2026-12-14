@@ -295,8 +295,7 @@
 						confirmLabel="Confirm Unload Now"
 						tone="amber"
 						idleTone="muted"
-						disabled={qhActionBusy || qhStatus?.running}
-						confirmDisabled={qhActionBusy}
+						disabled={qhActionBusy || Boolean(qhStatus?.running)}
 						onconfirm={runQuietHoursNow}
 					>
 						{#snippet icon()}<Power class="h-3.5 w-3.5" />{/snippet}

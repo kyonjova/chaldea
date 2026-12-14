@@ -620,7 +620,11 @@ export async function enforceAuthPostPrelude(
 
 	let body: { email?: string; password?: string };
 	try {
-		body = (await event.request.json()) as { email?: string; password?: string };
+		const parsed: unknown = await event.request.json();
+		if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+			throw new TypeError('Expected JSON object');
+		}
+		body = parsed as { email?: string; password?: string };
 	} catch {
 		recordAuthFailure(ip);
 		await recordAuthAuditEvent({

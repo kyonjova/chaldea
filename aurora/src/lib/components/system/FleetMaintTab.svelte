@@ -356,7 +356,6 @@
 						: `Confirm Down (${[...runningFlareNames, ...runningControllableServices].join(', ')})`}
 					tone="amber"
 					disabled={fleetDownBusy || !fleetHasWorkloads}
-					confirmDisabled={fleetDownBusy || !fleetHasWorkloads}
 					title="Gracefully unload all idle Flare models and controllable services (refuses if any workload is actively serving)"
 					onconfirm={downFleet}
 				>

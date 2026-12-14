@@ -10,7 +10,6 @@
 	} from '@lucide/svelte';
 	import { autoScroll } from '$lib/actions/autoScroll';
 	import { fmtBytes } from '$lib/format';
-	import { cluster } from '$lib/stores/cluster.svelte';
 	import type {
 		CoreCatalogResponse,
 		DownloadJob,
@@ -22,6 +21,7 @@
 		coresData,
 		recipesData,
 		inventoryData,
+		allClusterNodes,
 		relocateNode = $bindable(''),
 		relocateDeleteSrc = $bindable(true),
 		relocatingDir,
@@ -33,6 +33,7 @@
 		coresData: CoreCatalogResponse | null;
 		recipesData: RecipeCatalogResponse | null;
 		inventoryData: StorageInventoryResponse | null;
+		allClusterNodes: string[];
 		relocateNode?: string;
 		relocateDeleteSrc?: boolean;
 		relocatingDir: string | null;
@@ -243,7 +244,7 @@
 					style="background: var(--c-bg); border-color: var(--c-border); color: var(--c-text)"
 					aria-label="Target Spark node"
 				>
-					{#each cluster.sortedNodes.map(([n]) => n) as n (n)}
+					{#each allClusterNodes as n (n)}
 						<option value={n}>{n}</option>
 					{/each}
 				</select>

@@ -22,7 +22,9 @@
 	let services = $state<ServiceStatus[]>([]);
 	let loaded = $state(false);
 	let loading = $state(true);
-	let refreshing = $state(false);
+	let refreshInFlight = $state(0);
+	let refreshing = $derived(refreshInFlight > 0);
+	let refreshSeq = 0;
 	let refreshTimer: ReturnType<typeof setTimeout> | null = null;
 	let actionId = $state<string | null>(null);
 	let nodeFilter = $state<string>('all');
@@ -97,18 +99,19 @@
 	});
 
 	async function fetchServices(forceRefresh: boolean) {
-		refreshing = true;
+		const seq = ++refreshSeq;
+		refreshInFlight++;
 		try {
 			const data = await fetchJsonOrNull<{ services?: ServiceStatus[] }>(
 				`/api/services${forceRefresh ? '?refresh=1' : ''}`
 			);
-			if (data) {
+			if (seq === refreshSeq && data) {
 				services = data.services ?? [];
 				loaded = true;
 			}
 		} finally {
 			loading = false;
-			refreshing = false;
+			refreshInFlight = Math.max(0, refreshInFlight - 1);
 		}
 	}
 

@@ -365,12 +365,14 @@ test('enforceAuthPostPrelude unifies missing-XFF 400, invalid JSON 400, and 429 
 				})
 			}) as unknown as Parameters<typeof enforceAuthPostPrelude>[0];
 
-		const badJson = await enforceAuthPostPrelude(mkDirect('{broken'), 'login');
-		assert.equal(badJson.ok, false);
-		if (!badJson.ok) {
-			assert.equal(badJson.response.status, 400);
-			const payload = (await badJson.response.json()) as { error: string };
-			assert.equal(payload.error, 'Invalid JSON body');
+		for (const malformed of ['{broken', 'null', '[]', '"text"']) {
+			const badJson = await enforceAuthPostPrelude(mkDirect(malformed), 'login');
+			assert.equal(badJson.ok, false);
+			if (!badJson.ok) {
+				assert.equal(badJson.response.status, 400);
+				const payload = (await badJson.response.json()) as { error: string };
+				assert.equal(payload.error, 'Invalid JSON body');
+			}
 		}
 
 		const valid = await enforceAuthPostPrelude(
