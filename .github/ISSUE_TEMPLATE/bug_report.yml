@@ -1,0 +1,47 @@
+name: Bug Report
+description: Report a bug in Chaldea Uplink, chaldea top, or Aurora
+labels: ["bug"]
+body:
+  - type: dropdown
+    id: component
+    attributes:
+      label: Component
+      options:
+        - Uplink daemon / HTTP API
+        - OpenAI router (:7979) / Hotswap
+        - chaldea top (TUI)
+        - Aurora (Web UI / Docker)
+        - CLI (init / doctor / update / backup)
+        - Docs / Examples
+    validations:
+      required: true
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened?
+      description: Clear description of the bug and what you expected instead.
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Steps to reproduce
+      placeholder: |
+        1. Run ...
+        2. Observe ...
+    validations:
+      required: true
+  - type: textarea
+    id: env
+    attributes:
+      label: Environment
+      description: OS, architecture (ARM64/x86_64), HyperFlare version, Chaldea commit/tag, node count.
+      placeholder: |
+        - Chaldea:
+        - HyperFlare:
+        - Nodes / OS:
+  - type: textarea
+    id: logs
+    attributes:
+      label: Relevant logs (redact API keys, tokens, and private IPs)
+      render: text

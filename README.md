@@ -6,10 +6,11 @@
 
 An ultra-lightweight operator console for **NVIDIA HyperFlare Orbit** clusters
 (2–4+ DGX Spark GB10 nodes or multi-GPU workstations): monitor every node, GPU,
-RDMA fabric link, and serving engine in real time; launch and switch models with
-fabric-topology awareness; manage auxiliary GPU services; browse recipes &
-published FLARE cores; schedule off-hours quiet windows; protect the fleet on
-UPS battery events; and keep every node updated safely.
+RDMA fabric link, and serving engine in real time; launch, switch, and hotswap
+LLM, diffusion, omni, and video models with fabric-topology awareness; build
+single- and multi-node FLARE cores with managed Ignition; manage auxiliary HTTP,
+ComfyUI, and on-demand TCP services; schedule off-hours quiet windows; protect
+the fleet on UPS battery events; and keep every node updated safely.
 
 - **`uplink/` (`chaldea` binary)** — Single Rust 2024 binary (**15.8 MiB**
   stripped / **21.3 MiB** unstripped, **6.3 MiB** gzipped; single-run measured
@@ -18,13 +19,15 @@ UPS battery events; and keep every node updated safely.
   ~**20–28 MiB** on a 4-Spark ring with 1-hour history — unmeasured on Spark
   hardware — leaving >99.97% of unified memory free for KV cache) +
   **`chaldea top`** Corona-inspired terminal cockpit (4-Spark ultra-compact
-  layout, `[v]` multi-node services modal, `[d]` graceful drain, UPS wall-power
-  header pill, `!RDMA DOWN`, `!RDMA ERR/RETX`, and `OOM (137)` alerts). **187 Rust tests passing.**
+  layout, `[v]` multi-node services modal, `[d]` graceful drain, `[VIDEO]` /
+  `[DIFFUSION]` / `[OMNI]` telemetry, UPS wall-power header pill, `!RDMA DOWN`,
+  `!RDMA ERR/RETX`, and `OOM (137)` alerts). **237 Rust tests passing.**
 - **`aurora/`** — Responsive desktop & mobile web dashboard (**4.8 MiB**
   compiled `adapter-node` bundle; SvelteKit + Tailwind CSS v4 + uPlot, Docker
   Compose ready with `.env.example`) backed by Uplink's HTTP & SSE API with
-  first-run single-admin auth, dry-run confirmation previews, and optional
-  server-side NUT UPS power controls. **6 Aurora server tests passing.**
+  first-run single-admin auth, dry-run confirmation previews, stacked parallel
+  Ignition build cards, Down Fleet bar, and optional server-side NUT UPS power
+  controls. **17 Aurora tests passing.**
 
 ---
 
@@ -50,22 +53,27 @@ UPS battery events; and keep every node updated safely.
   number of Sparks—automatically selecting direct TP2 pairs, `--roce-chain` for
   open sub-arcs (e.g. TP3 on a 4-Spark ring), and `--roce-ring` for full rings,
   plus `<rank0>:` zero-upload path prefixing for shared `/mnt/models` mounts.
-- **Multi-Node Auxiliary GPU Services (`[[service]]`):** Manages ComfyUI and
-  GPU microservices (vLLM pooling for NVFP4 embeddings/reranking, TEI, Speaches
-  STT/TTS, Docling OCR, etc.) across any Spark via `docker`, `systemd`,
-  `command`, or `monitor` drivers with live SSE logs and node-scoped KV warnings.
-- **Catalog, Two-Tier Storage, Fingerprinting & Dry-Run Hygiene:** Static safe
-  parser for `hyperflare-recipes` + community forks (`main` vs fork diff
-  badges), HF FLARE core link inspector with README run-flag extraction &
-  pre-download reports, two-tier storage (`models_dir` cold NFS for Ignition vs
-  local NVMe `cores_dir` and per-Spark Orbit caches via `POST /api/cores/push`),
-  unified `GET /api/catalog/inventory` with **fast content-addressed core
-  fingerprinting** (flags cross-Spark mismatches, reclaimable duplicates,
-  cold-vs-hot mirrors, and incomplete downloads without reading multi-GB
-  weights), **`dry_run: true` previews** on all destructive storage endpoints
-  (`models/delete`, `cores/relocate`, `cores/remove`, `cores/gc`) + Aurora
-  confirmation previews, allowlisted `hf download` / `flare download` /
-  `flare orbit push` with SSE progress, and official `flare models list|remove|gc`
+- **Multi-Node Auxiliary Services (`[[service]]`):** Manages ComfyUI, GPU
+  microservices (vLLM pooling for NVFP4 embeddings/reranking, TEI, Speaches
+  STT/TTS, Docling OCR, etc.), and non-HTTP on-demand TCP daemons (`kind = "tcp"`,
+  e.g. headless [Orca Server](docs/orca-server.md)) across any Spark via
+  `docker`, `systemd`, `command`, or `monitor` drivers with live SSE logs,
+  node-scoped KV warnings, and per-service `stop_on_quiet_hours` opt-out.
+- **Catalog, Managed Ignition Core Builder & Two-Tier Storage:** Static safe
+  parser for `hyperflare-recipes` + `hyperflare-diffusion-recipes` + community
+  forks (`main` vs fork diff badges); **Ignition model validator, VRAM/TP fit
+  estimator, and managed single-node, multi-node (`TP > 1`), and parallel
+  stacked core builder** (`POST /api/catalog/ignition/*` — runs concurrent
+  disjoint-node builds like `2× TP2` or `4× TP1` on idle Sparks with live
+  per-rank SSE logs and cross-subsystem exclusivity); HF FLARE core link
+  inspector with README run-flag extraction & pre-download reports; two-tier
+  storage (`models_dir` cold NFS for Ignition vs local NVMe `cores_dir` and
+  per-Spark Orbit caches via `POST /api/cores/push`); unified
+  `GET /api/catalog/inventory` with **fast content-addressed core
+  fingerprinting**; **`dry_run: true` previews** on all destructive storage
+  endpoints (`models/delete`, `cores/relocate`, `cores/remove`, `cores/gc`) +
+  Aurora confirmation previews; allowlisted `hf download` / `flare download` /
+  `flare orbit push` with SSE progress; and official `flare models list|remove|gc`
   cleanup.
 - **Safe Fleet Maintenance, HyperFlare Updates, Backup & Observability:**
   Parallel peer (`N..1`) then controller (`0`) OS/firmware updates (`apt` +
@@ -84,26 +92,35 @@ UPS battery events; and keep every node updated safely.
   `chaldea doctor`; native `tokio-rustls` TLS (`chaldea tls init`); `astrolabe`
   benchmarks; `ntfy` alerts; and live categorized audit trail
   (`GET /api/audit/stream`).
-- **Scheduled Quiet Hours (`[quiet_hours]`):** Runtime-only off-hours unload of
-  running Flare groups and controllable AI services (plus optional page-cache
-  drop) on user-selected days/hours to reclaim unified RAM and reduce idle draw
-  — never deleting model weights or cores on disk, deferring while active
-  inference runs, with optional auto-resume (`last_running` or `saved_groups`)
-  and one-click Aurora snooze/run-now overrides.
+- **Scheduled Quiet Hours (`[quiet_hours]`) & Down Fleet (`POST /api/fleet/down`):**
+  Runtime-only off-hours unload of running Flare groups and controllable
+  services (honoring per-service `stop_on_quiet_hours`, plus optional
+  page-cache drop) on user-selected days/hours to reclaim unified RAM and
+  reduce idle draw — never deleting model weights or cores on disk, deferring
+  while active inference runs, with optional auto-resume (`last_running` or
+  `saved_groups`) and one-click Aurora snooze/run-now/Down Fleet controls.
 - **NUT UPS Battery Protection & Remote Wake (`[ups]`, Aurora Power):**
   Read-only NUT `upsd` monitoring on Uplink (treats `ERR DATA-STALE` as inert;
-  debounces brief flickers → immediately unloads inference & services →
-  triggers graceful fleet shutdown on timer, `LB`, `FSD`, or `low_battery_pct`
-  → configurable `stay_idle` / `resume_last` on restore), paired with Aurora
-  server-side **Wake Fleet** and **Graceful Power-Cycle** (e.g. CyberPower
+  debounces brief flickers → immediately unloads inference & all stoppable
+  services → triggers graceful fleet shutdown on timer, `LB`, `FSD`, or
+  `low_battery_pct` → configurable `stay_idle` / `resume_last` on restore),
+  paired with Aurora server-side **Wake Fleet** and **Graceful Power-Cycle**
+  (using `POST /api/fleet/down` before non-forced shutdown + CyberPower
   `shutdown.return` with Spark BIOS *Restore on AC Power Loss*) strictly behind
   Aurora auth.
-- **Unified OpenAI Pass-Through Router & Gateway Sync (`[openai]`, `[[gateway_hook]]`):**
-  Optional dedicated inference listener serving `GET /v1/models`, `GET /v1/models/{id}`,
-  and zero-buffering streaming completions routed across active rank-0 replicas
-  (`TP2+TP2`, `4×TP1`) with local in-flight + Prometheus load balancing and
-  connect-failure failover, plus debounced outbound webhook/command hooks to
-  keep external gateways (Bifrost, LiteLLM, etc.) synchronized.
+- **Unified OpenAI Router, On-Demand Hotswap, Video Generation & Gateway Sync (`[openai]`, `[[gateway_hook]]`):**
+  Optional dedicated inference listener (`:7979`) serving `GET /v1/models`,
+  `GET /v1/model/info`, zero-buffering streaming LLM completions, diffusion/omni
+  `/v1/images/{generations,edits}`, and async **HyperFlare video generation**
+  (`/v1/videos*` with sticky job routing, multipart I2V, HTTP `Range` video
+  streaming, and active-job idle protection) across active rank-0 replicas
+  (`TP2+TP2`, `4×TP1`) with load balancing and failover; opt-in on-demand
+  dormant model **hotswap** (`include_saved_groups` / `exclude_groups`,
+  persisted `group-models.json` registry, `min_dwell_seconds`,
+  `idle_return_group`, optional `max_loaded_groups` LRU eviction) and
+  **standalone per-group idle auto-unload** (`idle_unload_minutes`); plus
+  debounced outbound webhook/command hooks to keep external gateways (Bifrost,
+  DSH, LiteLLM, etc.) synchronized.
 
 ---
 
@@ -142,7 +159,7 @@ To try `chaldea top` without a cluster, run `chaldea top --demo`.
 | Uplink daemon RSS — active (`VmRSS` / `RssAnon`) | 16.3 MiB / 1.8 MiB (7 threads) | Measured single run, 2 SSE subscribers + 2 Hz API polling (~0.3% CPU) |
 | Uplink daemon RSS — 4-Spark GB10 ring, 1 h history | ~20–28 MiB steady-state RSS | Estimated from 1 h ring capacity + `RssFile` (**unmeasured on Spark hardware**) |
 | Aurora production bundle (`aurora/build`) | 4.8 MiB | Measured `npm run build` (`adapter-node`) |
-| Automated tests (`uplink` + `aurora`) | 187 Rust + 6 Node server tests | Measured via `cargo test` & `npm --prefix aurora test` |
+| Automated tests (`uplink` + `aurora`) | 237 Rust + 17 Aurora tests | Measured via `cargo test` & `npm --prefix aurora test` |
 
 <p align="center">
   <img src="docs/images/chaldea-top.svg" alt="Chaldea top terminal cockpit (midnight theme)" width="100%" />
@@ -155,14 +172,16 @@ To try `chaldea top` without a cluster, run `chaldea top --demo`.
 | Document | Contents |
 |---|---|
 | [uplink/README.md](uplink/README.md) | CLI commands, core `uplink.toml` configuration reference (see [docs/gateways.md](docs/gateways.md) for `[openai]`/`[[gateway_hook]]`), and development without a cluster |
+| [aurora/README.md](aurora/README.md) | Aurora web dashboard local mock demo, Docker Compose deployment, reverse-proxy header configuration, and NUT/webhook power backend |
 | [docs/api.md](docs/api.md) | Complete HTTP & SSE API specification with payload examples (the backend contract for Aurora) |
-| [docs/gateways.md](docs/gateways.md) | Unified OpenAI router (`:7979/v1`), on-demand hotswap, Bifrost migration (`:7777` → `:7979`), and DSH syncing |
+| [docs/gateways.md](docs/gateways.md) | Unified OpenAI router (`:7979/v1`), on-demand hotswap, `/v1/images` & `/v1/videos`, Bifrost migration (`:7777` → `:7979`), and DSH syncing |
 | [docs/operations.md](docs/operations.md) | Day-2 install, upgrade, backup, key/TLS rotation, troubleshooting, and `chaldea uninstall` |
 | [docs/multi-node.md](docs/multi-node.md) | Multi-Spark ring/chain/switched topologies, concurrent TP1/TP2/TP3/TP4 runs, and shared `/mnt/models` |
-| [docs/aux-services.md](docs/aux-services.md) | GPU-accelerated auxiliary AI services on DGX Spark GB10 (embeddings, rerankers, STT/TTS, OCR, ComfyUI) |
+| [docs/aux-services.md](docs/aux-services.md) | Auxiliary AI services on DGX Spark GB10 (embeddings, rerankers, STT/TTS, OCR, ComfyUI) and `[[service]]` probes |
+| [docs/orca-server.md](docs/orca-server.md) | On-demand headless Orca IDE server (`kind = "tcp"`, disabled-at-boot `systemd --user` unit, Quiet Hours opt-out) |
 | [docs/comfyui.md](docs/comfyui.md) | ComfyUI integration design and full-stack start/stop ordering |
 | [docs/design.md](docs/design.md) | Overall architecture, memory budget, and safety invariants |
-| [TODO.md](TODO.md) | Project status, real-cluster test checklist, and Aurora roadmap |
+| [TODO.md](TODO.md) | Project status, real-cluster test checklist, and release roadmap |
 
 ### Examples & Helpers
 
@@ -172,4 +191,4 @@ To try `chaldea top` without a cluster, run `chaldea top --demo`.
 - [uplink/examples/purge/](uplink/examples/purge/README.md) — `pre_start` page-cache drop helper across cluster nodes
 - [uplink/examples/spark-update/](uplink/examples/spark-update/README.md) — Allowlisted `apt` + `fwupdmgr` + gated reboot/shutdown helper & sudoers rule
 - [uplink/examples/flare-update/](uplink/examples/flare-update/README.md) — User-owned two-stage Fleet HyperFlare (`flare` + `selene` + `hyperflare-recipes`) build, install, and parity helper (no sudo required)
-- [uplink/examples/systemd/](uplink/examples/systemd/chaldea-uplink.service) — Systemd user unit
+- [uplink/examples/systemd/](uplink/examples/systemd/README.md) — Systemd user units (`chaldea-uplink.service` and on-demand `orca-server.service`)

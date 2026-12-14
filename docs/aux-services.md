@@ -5,10 +5,13 @@ on DGX Spark nodes alongside HyperFlare Orbit, why HyperFlare itself does not
 serve most of these modalities, and how Chaldea's multi-node `[[service]]`
 registry manages them.
 
-> **Scope note:** This guide only covers GPU-accelerated services that genuinely
-> benefit from an ARM64 + GB10 Blackwell GPU and 128 GiB unified memory. Keep
-> CPU-bound web UIs, API routers, search engines, and databases off the Sparks
-> so unified memory stays available for model weights and KV cache.
+> **Scope note:** This guide focuses on GPU-accelerated AI services that
+> genuinely benefit from an ARM64 + GB10 Blackwell GPU and 128 GiB unified
+> memory. Keep always-on CPU-bound web UIs, API routers, search engines, and
+> databases off the Sparks so unified memory stays available for model weights
+> and KV cache. For non-HTTP on-demand operator daemons managed via TCP
+> readiness probes (such as headless Orca Server), see
+> [docs/orca-server.md](orca-server.md).
 
 ---
 
@@ -98,15 +101,23 @@ Because every Spark node is reachable over the management LAN and SSH, Chaldea
 manages any combination of the services above through a single extensible
 `[[service]]` registry in `uplink.toml`:
 
-- **Two probe kinds cover everything:**
+- **Three probe kinds cover everything:**
   - `kind = "comfy"` — polls `/system_stats` and `/queue` (busy-job protection
     before stopping).
   - `kind = "http"` — polls a configurable `health_path` (`/health` or
     `/v1/models`), reports `ready` / `starting` / `stopped` + latency + loaded
     model IDs, and tags each service with a `category` (`media`, `embeddings`,
-    `rerank`, `stt`, `tts`, `ocr`, `vision`, `voice`, `other`).
+    `rerank`, `stt`, `tts`, `ocr`, `vision`, `voice`, `dev`, `other`).
+  - `kind = "tcp"` — probes a `tcp://<host>:<port>` endpoint via a bounded
+    zero-byte TCP connect (never advertised on the `:7979` OpenAI router), ideal
+    for non-HTTP RPC daemons such as on-demand headless `orca-server` (see
+    [docs/orca-server.md](orca-server.md)).
+- **Per-service Quiet Hours opt-out (`stop_on_quiet_hours`):** Defaults to
+  `true`; set `stop_on_quiet_hours = false` to exempt an individual service from
+  scheduled Quiet Hours unloads while keeping full stop coverage for UPS battery
+  outages, Down Fleet, and maintenance idle gates.
 - **Node-aware placement & KV warnings:** Each service declares its `node`
   (e.g. `spark-0` or `spark-3`). Start/stop/log-tail run locally on the
-  controller or over SSH on peer Sparks, while HTTP polling goes straight over
-  LAN. Launching a Flare model only warns about co-located services sharing the
-  exact same Spark(s).
+  controller or over SSH on peer Sparks, while HTTP/TCP polling goes straight
+  over LAN. Launching a Flare model only warns about co-located services sharing
+  the exact same Spark(s).

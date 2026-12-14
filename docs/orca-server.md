@@ -1,0 +1,146 @@
+# On-Demand Headless Orca Server (`orca-server`) on DGX Spark
+
+Run the standalone headless **Orca IDE server** (`orca-server`) on a DGX Spark
+node as a disabled-at-boot `systemd --user` service managed on demand through
+Chaldea's `[[service]]` registry (`kind = "tcp"`).
+
+---
+
+## Why Run `orca-server` On Demand
+
+On NVIDIA DGX Spark (GB10, 128 GiB unified CPU/GPU memory per node), host RAM
+usage directly reduces the unified memory budget available to HyperFlare model
+weights and KV cache (see [design.md](design.md)).
+
+- **Always-on memory overhead:** A single-point `x86_64` measurement of
+  `orca-server` (`v1.4.308`, ~2 days uptime, 4 active worktrees, 9 open shells)
+  consumed **887.4 MiB PSS** (1.14 GiB summed RSS) across five Node processes
+  before counting any coding agents spawned inside it. ARM64 DGX Spark footprint
+  will vary by workload, but stopping the server when idle reclaims that memory
+  immediately.
+- **No re-pairing after restart:** `orca pair` preserves previously paired
+  desktop and mobile clients across `orca-server` restarts, so stopping and
+  starting the daemon on demand lets clients reconnect automatically.
+- **Why `kind = "tcp"`:** `orca-server` serves its RPC protocol on TCP port
+  `6768` and returns `HTTP 404` on `/`, `/health`, and `/api/health`. Chaldea's
+  `kind = "tcp"` readiness probe performs a bounded zero-byte TCP connect
+  (`1.5 s` timeout) without sending application bytes and excludes the endpoint
+  from the `:7979` OpenAI router.
+
+---
+
+## 1. Install the Headless ARM64 Archive
+
+On your target Spark node (for example `spark-0`), unpack the native Linux
+ARM64 headless release (`orca-server-linux-arm64.tar.gz`) under
+`~/.local/opt/orca-server/current/`:
+
+```sh
+mkdir -p ~/.local/opt/orca-server/current
+tar -xzf orca-server-linux-arm64.tar.gz -C ~/.local/opt/orca-server/current --strip-components=1
+~/.local/opt/orca-server/current/bin/orca --version
+```
+
+---
+
+## 2. Install the Disabled-at-Boot User Unit
+
+Copy the reference unit template from
+[uplink/examples/systemd/orca-server.service](../uplink/examples/systemd/orca-server.service)
+and replace `<tailscale-or-lan-ip>` with the interface IP reachable by your
+paired Orca clients (for example `192.0.2.10` or your node's Tailscale IP):
+
+```sh
+mkdir -p ~/.config/systemd/user
+cp uplink/examples/systemd/orca-server.service ~/.config/systemd/user/
+$EDITOR ~/.config/systemd/user/orca-server.service
+systemctl --user daemon-reload
+sudo loginctl enable-linger "$USER"
+```
+
+> **Leave the unit disabled at boot:** Do **not** run
+> `systemctl --user enable orca-server.service`. Leaving it disabled keeps the
+> node's unified memory clean after reboots while still allowing Chaldea to
+> start, stop, and stream logs via `systemctl --user` and `journalctl --user`.
+
+---
+
+## 3. Register `orca-server` in Chaldea
+
+Choose any one of the three registration paths:
+
+### Option A — Static `uplink.toml` Entry
+
+Add a `[[service]]` block to `~/.config/chaldea/uplink.toml` on your Orbit
+controller host and restart Uplink:
+
+```toml
+[[service]]
+id = "orca-server"
+name = "Orca Server"
+kind = "tcp"
+category = "dev"
+driver = "systemd"
+unit = "orca-server.service"
+systemd_user = true
+node = "spark-0"
+url = "tcp://<tailscale-or-lan-ip>:6768"
+warn_on_flare_overlap = true
+stop_on_quiet_hours = true
+start_timeout_seconds = 30
+stop_timeout_seconds = 15
+```
+
+Match `url` to the address passed to `orca serve --bind` (use
+`url = "tcp://127.0.0.1:6768"` if you configure `--bind 0.0.0.0` or
+`--bind 127.0.0.1`).
+
+### Option B — Aurora Web UI (`/services`)
+
+1. Open **Services → Add Service**.
+2. Set **Service ID** `orca-server`, **Display Name** `Orca Server`,
+   **Driver** `systemd (user)`, **Kind** `TCP port`, **Node** `spark-0`,
+   **TCP Endpoint** `tcp://<tailscale-or-lan-ip>:6768`, and **User Unit**
+   `orca-server.service`.
+3. Choose whether **Stop during Quiet Hours** should remain checked.
+
+### Option C — CLI (`chaldea service add`)
+
+```sh
+chaldea service add orca-server \
+  --name "Orca Server" \
+  --kind tcp \
+  --driver systemd \
+  --unit orca-server.service \
+  --node spark-0 \
+  --url tcp://<tailscale-or-lan-ip>:6768
+```
+
+Pass `--no-quiet-hours-stop` if you want `orca-server` to stay up across
+scheduled Quiet Hours unloads.
+
+---
+
+## 4. Pair Once & Operate On Demand
+
+1. Start `orca-server` from Aurora (**Services → Start**), `chaldea top`
+   (`[v] → Enter`), or `systemctl --user start orca-server.service`.
+2. Run one-time client pairing on the node (`orca pair`) and attach your
+   desktop or mobile Orca client.
+3. Toggle **Stop** / **Start** whenever you need coding sessions vs. maximum
+   KV-cache headroom:
+   - **Live logs:** Open the **Logs** drawer in Aurora or press `[l]` in
+     `chaldea top` (`[v]`) to stream `journalctl --user -u orca-server.service -f`.
+   - **KV overlap warnings:** With `warn_on_flare_overlap = true`, launching a
+     HyperFlare group that includes `spark-0` while `orca-server` is ready
+     surfaces a non-blocking warning so you can decide whether to stop it first.
+   - **Quiet Hours vs. safety shutdowns:**
+     - `stop_on_quiet_hours = true` (default): scheduled and manual Quiet Hours
+       unloads (`[quiet_hours].stop_services = true`) stop `orca-server`.
+     - `stop_on_quiet_hours = false`: Quiet Hours skips `orca-server` (shown
+       with a `quiet-exempt` badge in Aurora, `chaldea top`, and
+       `chaldea service list`), and if a transient UPS outage stops it during
+       Quiet Hours, mains restore (`on_restore = "resume_last"`) brings it back
+       immediately. **UPS battery shutdown**, **Down Fleet**
+       (`POST /api/fleet/down`), **Graceful Power-Cycle**, and **Maintenance
+       idle gates** still stop or guard it regardless of `stop_on_quiet_hours`.
