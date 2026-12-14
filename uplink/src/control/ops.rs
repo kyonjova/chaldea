@@ -13,7 +13,28 @@ pub async fn switch(
     key: &str,
     opts: StopDrain,
 ) -> Result<Operation, Refusal> {
-    request(app, OperationKind::Switch, name, key, opts).await
+    request_inner(app, OperationKind::Switch, name, key, opts, false, &[]).await
+}
+
+/// Atomically drain/stop all node-overlapping holders *and* any extra LRU victim groups under
+/// one `FleetLease` and one `Operation`, then start `name`.
+pub(crate) async fn switch_with_extra_stops(
+    app: &Arc<App>,
+    name: &str,
+    extra_stops: &[String],
+    key: &str,
+    opts: StopDrain,
+) -> Result<Operation, Refusal> {
+    request_inner(
+        app,
+        OperationKind::Switch,
+        name,
+        key,
+        opts,
+        false,
+        extra_stops,
+    )
+    .await
 }
 
 /// Stop `name`, a running group, saved or not. Without `force` or `drain` it is refused while the
@@ -24,7 +45,7 @@ pub async fn stop(
     key: &str,
     opts: StopDrain,
 ) -> Result<Operation, Refusal> {
-    request_inner(app, OperationKind::Stop, name, key, opts, false).await
+    request_inner(app, OperationKind::Stop, name, key, opts, false, &[]).await
 }
 
 /// Internal UPS emergency stop entry point: preempts `FleetLease` regardless of API key name
@@ -34,7 +55,16 @@ pub(crate) async fn stop_for_ups(
     name: &str,
     opts: StopDrain,
 ) -> Result<Operation, Refusal> {
-    request_inner(app, OperationKind::Stop, name, "ups-monitor", opts, true).await
+    request_inner(
+        app,
+        OperationKind::Stop,
+        name,
+        "ups-monitor",
+        opts,
+        true,
+        &[],
+    )
+    .await
 }
 
 /// Start one registered service (`POST /api/services/{id}/start`).
@@ -195,7 +225,7 @@ async fn request(
     key: &str,
     opts: StopDrain,
 ) -> Result<Operation, Refusal> {
-    request_inner(app, kind, name, key, opts, false).await
+    request_inner(app, kind, name, key, opts, false, &[]).await
 }
 
 async fn request_inner(
@@ -205,6 +235,7 @@ async fn request_inner(
     key: &str,
     opts: StopDrain,
     preempt_lease: bool,
+    extra_stops: &[String],
 ) -> Result<Operation, Refusal> {
     // Reject at once while another operation or non-preemptible fleet lease is active, avoiding
     // an unnecessary `flare orbit ls` round-trip.
@@ -243,20 +274,29 @@ async fn request_inner(
         if running(&ls, name) {
             return Err(Refusal::AlreadyRunning(name.to_owned()));
         }
-        let holders = holders(&ls, &saved.nodes);
-        if kind == OperationKind::Start && !holders.is_empty() {
+        let mut stops = holders(&ls, &saved.nodes);
+        if kind == OperationKind::Start && !stops.is_empty() {
             return Err(Refusal::Held {
                 group: name.to_owned(),
-                holders,
+                holders: stops,
             });
+        }
+        if kind == OperationKind::Switch {
+            for extra in extra_stops {
+                if extra != name && running(&ls, extra) && !stops.contains(extra) {
+                    stops.push(extra.clone());
+                }
+            }
+            stops.sort();
+            stops.dedup();
         }
         if !opts.drain
             && !opts.force
-            && let Some(refusal) = active(app, &holders)
+            && let Some(refusal) = active(app, &stops)
         {
             return Err(refusal);
         }
-        (holders, saved.nodes.clone())
+        (stops, saved.nodes.clone())
     };
     let warning = if kind != OperationKind::Stop {
         let kv_warn = overlap_kv_warning(app, &nodes).await;

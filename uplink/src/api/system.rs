@@ -531,6 +531,7 @@ pub(crate) async fn resolve_active_endpoints(
 
 /// Inspect configured gateway sync hooks, OpenAI router status, and live serving model endpoints.
 pub(super) async fn get_gateway(State(app): State<Arc<App>>) -> Json {
+    crate::openai::ensure_saved_groups_fresh(&app).await;
     let active = resolve_active_endpoints(&app).await;
     let mut snap = app.gateway.snapshot(&app.config.gateway_hooks, &active);
     snap["openai"] = app.openai.snapshot(&app);

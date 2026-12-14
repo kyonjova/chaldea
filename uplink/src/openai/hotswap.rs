@@ -53,16 +53,36 @@ impl HotswapPolicy {
     }
 }
 
-/// Resolve the active hotswap policy, warming `Store::saved_groups` via one `app.ls().await`
-/// call if `include_saved_groups = true` and no saved-group snapshot has been observed yet.
-pub(super) async fn resolve_policy_warm(app: &App) -> Option<HotswapPolicy> {
-    let cfg = &app.config.openai.hotswap;
-    if !cfg.enabled {
-        return None;
+const SAVED_GROUPS_TTL: Duration = Duration::from_secs(15);
+
+fn stop_drain(cfg: &crate::config::OpenAiHotswapConfig) -> StopDrain {
+    StopDrain {
+        force: false,
+        drain: cfg.drain_timeout_seconds > 0,
+        drain_timeout_seconds: Some(cfg.drain_timeout_seconds),
     }
-    if cfg.include_saved_groups && app.store.saved_group_names().is_none() {
+}
+
+/// Refresh `Store::saved_groups` via `app.ls()` when `include_saved_groups = true` and the cached
+/// snapshot is cold, invalidated (after `launch`/`rm`), or older than `SAVED_GROUPS_TTL`.
+pub async fn ensure_saved_groups_fresh(app: &App) {
+    let cfg = &app.config.openai.hotswap;
+    if cfg.include_saved_groups
+        && app
+            .store
+            .saved_groups_age()
+            .is_none_or(|age| age >= SAVED_GROUPS_TTL)
+    {
         let _ = app.ls().await;
     }
+}
+
+/// Resolve the active hotswap policy, refreshing `Store::saved_groups` when stale or cold.
+pub(super) async fn resolve_policy_warm(app: &App) -> Option<HotswapPolicy> {
+    if !app.config.openai.hotswap.enabled {
+        return None;
+    }
+    ensure_saved_groups_fresh(app).await;
     HotswapPolicy::resolve_for_app(app)
 }
 
@@ -364,7 +384,7 @@ fn record_last_swap(app: &App, target_group: &str) {
         completed_at_ms: completed_ms,
     });
     app.openai.touch_activity();
-    app.store.touch_group_activity(target_group, completed_ms);
+    app.store.touch_group_activity(target_group);
 }
 
 async fn record_hotswap_audit(
@@ -533,31 +553,82 @@ pub(super) async fn run_hotswap_task_with_grace(
     let cfg = &app.config.openai.hotswap;
     let swap_timeout = cfg.effective_swap_timeout();
     let deadline = Instant::now() + swap_timeout;
-    let opts = StopDrain {
-        force: false,
-        drain: cfg.drain_timeout_seconds > 0,
-        drain_timeout_seconds: Some(cfg.drain_timeout_seconds),
+    let opts = stop_drain(cfg);
+
+    // Optional multi-group LRU victim selection when `max_loaded_groups > 0` caps concurrent models
+    // across disjoint Spark subsets. Selected victims are passed straight into
+    // `control::switch_with_extra_stops` so overlapping holders and LRU victims are checked for
+    // busyness, drained, and stopped atomically under one `FleetLease` and one `Operation`.
+    let lru_victims: Vec<String> = if cfg.max_loaded_groups > 0 {
+        app.invalidate().await;
+        let ls = match app.ls().await {
+            Ok(ls) => ls,
+            Err(err) => {
+                let msg = format!(
+                    "Cannot evaluate max_loaded_groups for '{target_group}': cannot list groups ({err})"
+                );
+                app.openai.hotswaps_failed.fetch_add(1, Ordering::Relaxed);
+                record_hotswap_audit(
+                    &app,
+                    trigger,
+                    &target_group,
+                    requested_model.as_deref(),
+                    None,
+                    "failed",
+                    Some(&msg),
+                )
+                .await;
+                guard.complete(SwapOutcome::Failed(msg));
+                return;
+            }
+        };
+        let last_swap_active_dwell = active_last_swap_dwell(&app, cfg.min_dwell_seconds);
+        let activity = app.store.running_groups_activity();
+        let excluded = cfg.normalized_excluded_groups();
+        match select_lru_victims(
+            &ls,
+            &target_group,
+            cfg.max_loaded_groups,
+            Duration::from_secs(cfg.min_dwell_seconds),
+            &excluded,
+            &activity,
+            last_swap_active_dwell.as_deref(),
+            |g| app.openai.inflight_count(g),
+        ) {
+            Ok(v) => v,
+            Err((msg, retry_after)) => {
+                app.openai.hotswaps_rejected.fetch_add(1, Ordering::Relaxed);
+                record_hotswap_audit(
+                    &app,
+                    trigger,
+                    &target_group,
+                    requested_model.as_deref(),
+                    None,
+                    "busy",
+                    Some(&msg),
+                )
+                .await;
+                guard.complete(SwapOutcome::Busy {
+                    message: msg,
+                    retry_after,
+                });
+                return;
+            }
+        }
+    } else {
+        Vec::new()
     };
 
-    // Optional multi-group LRU eviction when `max_loaded_groups > 0` caps concurrent models
-    // even across disjoint Spark node subsets.
-    if cfg.max_loaded_groups > 0
-        && let Err(outcome) = enforce_max_loaded_groups(
-            &app,
-            &target_group,
-            requested_model.as_deref(),
-            trigger,
-            opts,
-            deadline,
-        )
-        .await
-    {
-        guard.complete(outcome);
-        return;
-    }
-
     let mut op_rx = app.control.subscribe();
-    let op = match control::switch(&app, &target_group, op_requested_by, opts).await {
+    let op = match control::switch_with_extra_stops(
+        &app,
+        &target_group,
+        &lru_victims,
+        op_requested_by,
+        opts,
+    )
+    .await
+    {
         Ok(op) => op,
         Err(Refusal::AlreadyRunning(_)) => {
             // Target group is already running (e.g. just started externally) but its URL had not
@@ -717,6 +788,25 @@ pub(super) async fn run_hotswap_task_with_grace(
             // The group is now loaded on the GPUs: record `last_swap` immediately so
             // `min_dwell_seconds` protects it even if URL discovery outlasts `ready_grace`.
             record_last_swap(&app, &target_group);
+            if !lru_victims.is_empty() {
+                app.openai
+                    .lru_evictions_total
+                    .fetch_add(lru_victims.len() as u64, Ordering::Relaxed);
+                for victim in &lru_victims {
+                    app.record_audit(
+                        "gateway",
+                        json!({
+                            "event": "openai_lru_evict",
+                            "source": "openai-router",
+                            "trigger": trigger,
+                            "evicted_group": victim,
+                            "target_group": target_group,
+                            "operation_id": op_id,
+                        }),
+                    )
+                    .await;
+                }
+            }
             if wait_for_target_ready(&app, &target_group, ready_grace).await {
                 app.openai
                     .hotswaps_succeeded
@@ -829,19 +919,15 @@ pub(crate) enum IdleReturnTickOutcome {
 /// Evaluate one tick of the `[openai.hotswap].idle_return_group` watchdog.
 pub(crate) async fn idle_return_tick(app: &Arc<App>, now_ms: u64) -> IdleReturnTickOutcome {
     let cfg = &app.config.openai.hotswap;
-    if app.config.openai.enabled
-        && cfg.enabled
-        && cfg.include_saved_groups
-        && app.store.saved_group_names().is_none()
-    {
-        let _ = app.ls().await;
+    if app.config.openai.enabled && cfg.enabled {
+        ensure_saved_groups_fresh(app).await;
     }
     let saved = app.store.saved_group_names();
     let Some(idle_group) = app
         .config
         .openai
         .enabled
-        .then(|| cfg.effective_idle_return_group_with_saved(saved.as_ref()))
+        .then(|| cfg.effective_idle_return_group(saved.as_ref()))
         .flatten()
     else {
         return IdleReturnTickOutcome::Disabled;
@@ -935,240 +1021,139 @@ pub(crate) async fn idle_return_tick(app: &Arc<App>, now_ms: u64) -> IdleReturnT
     IdleReturnTickOutcome::Triggered
 }
 
-/// Wait for one control operation `op_id` to reach a terminal state before `deadline`.
-async fn wait_for_control_op(
-    app: &App,
-    op_id: u64,
-    op_rx: &mut tokio::sync::broadcast::Receiver<OperationEvent>,
-    deadline: Instant,
-) -> Result<crate::control::Operation, String> {
-    loop {
-        if let Some(snap) = app.control.snapshot()
-            && snap.id == op_id
-            && snap.state != OperationState::Running
-        {
-            return Ok(snap);
-        }
-        let now = Instant::now();
-        if now >= deadline {
-            return Err(format!(
-                "control operation #{op_id} did not finish within swap timeout"
-            ));
-        }
-        let step = Duration::from_millis(250).min(deadline - now);
-        match tokio::time::timeout(step, op_rx.recv()).await {
-            Ok(Ok(OperationEvent::State(ev)))
-                if ev.id == op_id && ev.state != OperationState::Running =>
-            {
-                return Ok(*ev);
-            }
-            _ => {}
-        }
+fn active_last_swap_dwell(app: &App, min_dwell_seconds: u64) -> Option<String> {
+    if min_dwell_seconds == 0 {
+        return None;
     }
+    app.openai
+        .last_swap
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .filter(|last| last.completed_at.elapsed().as_secs() < min_dwell_seconds)
+        .map(|last| last.group.clone())
 }
 
-/// Evict least-recently-used non-overlapping running groups when `[openai.hotswap].max_loaded_groups`
-/// would be exceeded by launching `target_group`.
-async fn enforce_max_loaded_groups(
-    app: &Arc<App>,
+/// Pure least-recently-used victim selector for `[openai.hotswap].max_loaded_groups`.
+///
+/// Uses `control::running_holders(&ls, &target_saved.nodes)` so node-overlap semantics (including
+/// empty `nodes` overlapping the entire fleet) match `control::switch` exactly. Non-excluded
+/// disjoint survivors are filtered by `min_dwell` *before* taking `need_evict`, unknown-activity
+/// groups are treated conservatively as just-started, and idle survivors sort ahead of busy ones.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn select_lru_victims<F>(
+    ls: &crate::flare::Ls,
     target_group: &str,
-    requested_model: Option<&str>,
-    trigger: &'static str,
-    opts: StopDrain,
-    deadline: Instant,
-) -> Result<(), SwapOutcome> {
-    let cfg = &app.config.openai.hotswap;
-    let cap = cfg.max_loaded_groups;
+    cap: usize,
+    min_dwell: Duration,
+    excluded: &BTreeSet<String>,
+    activity: &[crate::metrics::RunningGroupActivity],
+    last_swap_active_dwell: Option<&str>,
+    local_inflight: F,
+) -> Result<Vec<String>, (String, u64)>
+where
+    F: Fn(&str) -> u64,
+{
     if cap == 0 {
-        return Ok(());
+        return Ok(Vec::new());
     }
-    let Ok(ls) = app.ls().await else {
-        return Ok(());
-    };
     let Some(target_saved) = ls.saved.iter().find(|s| s.name == target_group) else {
-        return Ok(());
+        return Ok(Vec::new());
     };
-    let target_nodes: BTreeSet<&str> = target_saved.nodes.iter().map(String::as_str).collect();
-
-    // Group currently running launches by group name -> node set.
-    let mut running_nodes: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let mut running_names: BTreeSet<String> = BTreeSet::new();
     for node in &ls.nodes {
         for run in &node.groups {
             if run.running && !run.name.is_empty() {
-                running_nodes
-                    .entry(run.name.clone())
-                    .or_default()
-                    .insert(node.name.clone());
+                running_names.insert(run.name.clone());
             }
         }
     }
-    if running_nodes.contains_key(target_group) {
-        return Ok(());
+    if running_names.contains(target_group) {
+        return Ok(Vec::new());
     }
-
-    // Running groups that do NOT overlap `target_group`'s nodes (overlapping holders are already
-    // evicted by `control::switch`).
-    let mut surviving: Vec<String> = running_nodes
-        .iter()
-        .filter(|(name, nodes)| {
-            name.as_str() != target_group && !nodes.iter().any(|n| target_nodes.contains(n.as_str()))
-        })
-        .map(|(name, _)| name.clone())
+    let overlapping: BTreeSet<String> = control::running_holders(ls, &target_saved.nodes)
+        .into_iter()
         .collect();
-    surviving.sort();
+    let surviving: Vec<String> = running_names
+        .into_iter()
+        .filter(|name| name != target_group && !overlapping.contains(name))
+        .collect();
 
     let need_evict = surviving.len().saturating_add(1).saturating_sub(cap);
     if need_evict == 0 {
-        return Ok(());
+        return Ok(Vec::new());
     }
 
-    let excluded = cfg.normalized_excluded_groups();
-    let activity_map: HashMap<String, crate::metrics::RunningGroupActivity> = app
-        .store
-        .running_groups_activity()
-        .into_iter()
-        .map(|a| (a.group.clone(), a))
-        .collect();
+    let activity_map: HashMap<&str, &crate::metrics::RunningGroupActivity> =
+        activity.iter().map(|a| (a.group.as_str(), a)).collect();
 
-    let mut candidates: Vec<(u64, String, Option<u64>)> = surviving
+    let non_excluded: Vec<String> = surviving
         .into_iter()
         .filter(|g| !excluded.contains(g))
-        .map(|g| {
-            let (last_act, started) = activity_map
-                .get(&g)
-                .map_or((0, None), |a| (a.last_activity_ms, Some(a.started_at_ms)));
-            (last_act, g, started)
-        })
         .collect();
-    candidates.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
-
-    if candidates.len() < need_evict {
-        let msg = format!(
-            "Cannot hotswap to '{target_group}': max_loaded_groups={cap} requires evicting {need_evict} group(s), but only {} non-excluded candidate(s) exist",
-            candidates.len()
-        );
-        app.openai.hotswaps_rejected.fetch_add(1, Ordering::Relaxed);
-        record_hotswap_audit(app, trigger, target_group, requested_model, None, "busy", Some(&msg))
-            .await;
-        return Err(SwapOutcome::Busy {
-            message: msg,
-            retry_after: 15,
-        });
+    if non_excluded.len() < need_evict {
+        return Err((
+            format!(
+                "Cannot hotswap to '{target_group}': max_loaded_groups={cap} requires evicting {need_evict} group(s), but only {} non-excluded candidate(s) exist",
+                non_excluded.len()
+            ),
+            15,
+        ));
     }
 
-    let now_ms = now_millis();
-    let min_dwell_ms = cfg.min_dwell_seconds.saturating_mul(1000);
-    let victims: Vec<String> = candidates
+    // Filter out groups still within `min_dwell` BEFORE taking `need_evict`, treating groups
+    // absent from `Store` as just-started (`Duration::ZERO`) so unknown launches are kept safe.
+    let mut eligible: Vec<(bool, std::cmp::Reverse<Duration>, String)> = Vec::new();
+    let mut min_dwell_remaining_s: Option<u64> = None;
+    for g in non_excluded {
+        let (started_elapsed, idle_elapsed, busy) = match activity_map.get(g.as_str()) {
+            Some(a) => (
+                a.started_elapsed,
+                a.idle_elapsed,
+                a.active_requests > 0 || a.pending_requests > 0 || local_inflight(&g) > 0,
+            ),
+            None => (Duration::ZERO, Duration::ZERO, local_inflight(&g) > 0),
+        };
+        let in_started_dwell = !min_dwell.is_zero() && started_elapsed < min_dwell;
+        let in_swap_dwell = last_swap_active_dwell == Some(g.as_str());
+        if in_started_dwell || in_swap_dwell {
+            let rem = min_dwell.saturating_sub(started_elapsed).as_secs().max(1);
+            min_dwell_remaining_s = Some(min_dwell_remaining_s.map_or(rem, |cur| cur.min(rem)));
+            continue;
+        }
+        eligible.push((busy, std::cmp::Reverse(idle_elapsed), g));
+    }
+
+    if eligible.len() < need_evict {
+        let retry_after = min_dwell_remaining_s.unwrap_or(15);
+        return Err((
+            format!(
+                "Cannot hotswap to '{target_group}': max_loaded_groups={cap} requires evicting {need_evict} group(s), but only {} candidate(s) are past the {}s dwell cooldown",
+                eligible.len(),
+                min_dwell.as_secs()
+            ),
+            retry_after,
+        ));
+    }
+
+    // Evict idle groups ahead of busy drainable ones, oldest-idle first, deterministic by name.
+    eligible.sort_by(|a, b| {
+        a.0.cmp(&b.0)
+            .then_with(|| a.1.cmp(&b.1))
+            .then_with(|| a.2.cmp(&b.2))
+    });
+    Ok(eligible
         .into_iter()
         .take(need_evict)
-        .map(|(_, g, started)| {
-            if min_dwell_ms > 0
-                && let Some(st) = started
-                && now_ms.saturating_sub(st) < min_dwell_ms
-            {
-                let rem_s = ((min_dwell_ms - now_ms.saturating_sub(st)) / 1000).max(1);
-                return Err((g, rem_s));
-            }
-            Ok(g)
-        })
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(|(g, rem_s)| {
-            app.openai.hotswaps_rejected.fetch_add(1, Ordering::Relaxed);
-            SwapOutcome::Busy {
-                message: format!(
-                    "LRU victim '{g}' is within its {}s dwell cooldown ({rem_s}s remaining)",
-                    cfg.min_dwell_seconds
-                ),
-                retry_after: rem_s,
-            }
-        })?;
-
-    for victim in victims {
-        let mut op_rx = app.control.subscribe();
-        let op = match control::stop(app, &victim, "openai-hotswap-lru", opts).await {
-            Ok(op) => op,
-            Err(Refusal::Active {
-                group,
-                active,
-                pending,
-            }) => {
-                app.openai.hotswaps_rejected.fetch_add(1, Ordering::Relaxed);
-                return Err(SwapOutcome::Busy {
-                    message: format!(
-                        "LRU eviction blocked: group '{group}' still has {active} active and {pending} pending requests"
-                    ),
-                    retry_after: 10,
-                });
-            }
-            Err(Refusal::Busy(op)) => {
-                app.openai.hotswaps_rejected.fetch_add(1, Ordering::Relaxed);
-                return Err(SwapOutcome::Busy {
-                    message: format!(
-                        "Another cluster operation ('{}' on '{}') is running during LRU eviction",
-                        op.kind, op.group
-                    ),
-                    retry_after: 15,
-                });
-            }
-            Err(Refusal::FleetBusy { owner, reason }) => {
-                app.openai.hotswaps_rejected.fetch_add(1, Ordering::Relaxed);
-                return Err(SwapOutcome::Busy {
-                    message: format!("Fleet is busy during LRU eviction: {owner} ({reason})"),
-                    retry_after: 30,
-                });
-            }
-            Err(other) => {
-                app.openai.hotswaps_failed.fetch_add(1, Ordering::Relaxed);
-                return Err(SwapOutcome::Failed(format!(
-                    "LRU eviction of '{victim}' failed: {other:?}"
-                )));
-            }
-        };
-        let done = match wait_for_control_op(app, op.id, &mut op_rx, deadline).await {
-            Ok(d) => d,
-            Err(msg) => {
-                app.openai.hotswaps_timed_out.fetch_add(1, Ordering::Relaxed);
-                return Err(SwapOutcome::TimedOut(msg));
-            }
-        };
-        if done.state != OperationState::Succeeded {
-            let msg = done
-                .error
-                .unwrap_or_else(|| format!("LRU stop #{id} for '{victim}' failed", id = op.id));
-            if done.drain_timed_out {
-                app.openai.hotswaps_rejected.fetch_add(1, Ordering::Relaxed);
-                return Err(SwapOutcome::Busy {
-                    message: msg,
-                    retry_after: 15,
-                });
-            }
-            app.openai.hotswaps_failed.fetch_add(1, Ordering::Relaxed);
-            return Err(SwapOutcome::Failed(msg));
-        }
-        app.openai
-            .lru_evictions_total
-            .fetch_add(1, Ordering::Relaxed);
-        app.record_audit(
-            "gateway",
-            json!({
-                "event": "openai_lru_evict",
-                "source": "openai-router",
-                "trigger": trigger,
-                "evicted_group": victim,
-                "target_group": target_group,
-                "operation_id": op.id,
-            }),
-        )
-        .await;
-    }
-
-    Ok(())
+        .map(|(_, _, g)| g)
+        .collect())
 }
 
 /// Diagnostic / unit-test outcome of a single `idle_unload_tick` evaluation.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum IdleUnloadTickOutcome {
     Disabled,
+    StaleMetrics,
     NoRunningGroups,
     ActiveTraffic,
     Blocked,
@@ -1179,12 +1164,19 @@ pub(crate) enum IdleUnloadTickOutcome {
 
 /// Evaluate one tick of the standalone per-group `[openai.hotswap].idle_unload_minutes` watchdog.
 /// Works independently of `[openai.hotswap].enabled` and unloads any non-excluded serving Flare
-/// group whose per-group inactivity exceeds `idle_unload_minutes` (respecting `min_dwell_seconds`,
-/// active router/Flare traffic, UPS outage protection, Quiet Hours, and `FleetLease`).
-pub(crate) async fn idle_unload_tick(app: &Arc<App>, now_ms: u64) -> IdleUnloadTickOutcome {
+/// group whose per-group inactivity exceeds `idle_unload_minutes` (respecting `Store::alive()`,
+/// `min_dwell_seconds`, active router/Flare traffic, UPS outage protection, Quiet Hours, and
+/// `FleetLease`). When `idle_return_group` is also active, that baseline group stays warm and is
+/// exempt from idle auto-unload.
+pub(crate) async fn idle_unload_tick(app: &Arc<App>) -> IdleUnloadTickOutcome {
     let cfg = &app.config.openai.hotswap;
     if cfg.idle_unload_minutes == 0 {
         return IdleUnloadTickOutcome::Disabled;
+    }
+
+    // Never make an unattended destructive stop decision from a stalled/disconnected metrics stream.
+    if !app.store.alive() {
+        return IdleUnloadTickOutcome::StaleMetrics;
     }
 
     if app.ups.is_outage_blocking()
@@ -1206,54 +1198,65 @@ pub(crate) async fn idle_unload_tick(app: &Arc<App>, now_ms: u64) -> IdleUnloadT
         }
     }
 
+    if app.config.openai.enabled && cfg.enabled && cfg.idle_return_group.is_some() {
+        ensure_saved_groups_fresh(app).await;
+    }
     let excluded = cfg.normalized_excluded_groups();
+    let saved = app.store.saved_group_names();
+    let idle_return_target = app
+        .config
+        .openai
+        .enabled
+        .then(|| cfg.effective_idle_return_group(saved.as_ref()))
+        .flatten()
+        .map(str::to_owned);
+
+    // Non-serving (`Loading`) groups are intentionally skipped so slow cold loads are never
+    // aborted mid-boot (`start_timeout_seconds` already bounds stuck starts).
     let running: Vec<_> = app
         .store
         .running_groups_activity()
         .into_iter()
-        .filter(|g| g.serving && !excluded.contains(&g.group))
+        .filter(|g| {
+            g.serving
+                && !excluded.contains(&g.group)
+                && idle_return_target.as_deref() != Some(g.group.as_str())
+        })
         .collect();
     if running.is_empty() {
         return IdleUnloadTickOutcome::NoRunningGroups;
     }
 
-    let idle_threshold_ms = cfg.idle_unload_minutes.saturating_mul(60_000);
-    let min_dwell_ms = cfg.min_dwell_seconds.saturating_mul(1000);
-    let last_swap_active_dwell: Option<String> = if cfg.min_dwell_seconds > 0 {
-        app.openai
-            .last_swap
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .as_ref()
-            .filter(|last| last.completed_at.elapsed().as_secs() < cfg.min_dwell_seconds)
-            .map(|last| last.group.clone())
-    } else {
-        None
-    };
+    let idle_threshold = Duration::from_secs(cfg.idle_unload_minutes.saturating_mul(60));
+    let min_dwell = Duration::from_secs(cfg.min_dwell_seconds);
+    let last_swap_active_dwell = active_last_swap_dwell(app, cfg.min_dwell_seconds);
 
     let mut saw_active = false;
-    let mut candidates: Vec<(u64, String)> = Vec::new();
+    let mut candidates: Vec<(std::cmp::Reverse<Duration>, String, u64)> = Vec::new();
     for g in &running {
         let local_inflight = app.openai.inflight_count(&g.group);
         if g.active_requests > 0 || g.pending_requests > 0 || local_inflight > 0 {
-            app.store.touch_group_activity(&g.group, now_ms);
+            app.store.touch_group_activity(&g.group);
             saw_active = true;
             continue;
         }
-        if min_dwell_ms > 0 && now_ms.saturating_sub(g.started_at_ms) < min_dwell_ms {
+        if !min_dwell.is_zero() && g.started_elapsed < min_dwell {
             continue;
         }
         if last_swap_active_dwell.as_deref() == Some(g.group.as_str()) {
             continue;
         }
-        let idle_ms = now_ms.saturating_sub(g.last_activity_ms);
-        if idle_ms >= idle_threshold_ms {
-            candidates.push((g.last_activity_ms, g.group.clone()));
+        if g.idle_elapsed >= idle_threshold {
+            candidates.push((
+                std::cmp::Reverse(g.idle_elapsed),
+                g.group.clone(),
+                g.idle_elapsed.as_secs(),
+            ));
         }
     }
 
     candidates.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
-    let Some((victim_last_act, victim_group)) = candidates.into_iter().next() else {
+    let Some((_, victim_group, idle_seconds)) = candidates.into_iter().next() else {
         return if saw_active {
             IdleUnloadTickOutcome::ActiveTraffic
         } else {
@@ -1262,14 +1265,9 @@ pub(crate) async fn idle_unload_tick(app: &Arc<App>, now_ms: u64) -> IdleUnloadT
     };
 
     // Stamp before calling `control::stop` so a refusal or failure backs off cleanly.
-    app.store.touch_group_activity(&victim_group, now_ms);
+    app.store.touch_group_activity(&victim_group);
 
-    let opts = StopDrain {
-        force: false,
-        drain: cfg.drain_timeout_seconds > 0,
-        drain_timeout_seconds: Some(cfg.drain_timeout_seconds),
-    };
-    let idle_seconds = now_ms.saturating_sub(victim_last_act) / 1000;
+    let opts = stop_drain(cfg);
     match control::stop(app, &victim_group, "openai-idle-unload", opts).await {
         Ok(op) => {
             app.openai
@@ -1316,7 +1314,7 @@ pub async fn run_idle_return_watchdog(app: Arc<App>) {
         tokio::time::sleep(IDLE_WATCHDOG_TICK).await;
         let now = now_millis();
         if idle_return_tick(&app, now).await != IdleReturnTickOutcome::Triggered {
-            let _ = idle_unload_tick(&app, now).await;
+            let _ = idle_unload_tick(&app).await;
         }
     }
 }

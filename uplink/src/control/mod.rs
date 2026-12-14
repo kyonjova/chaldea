@@ -39,12 +39,15 @@ mod types;
 mod watchdog;
 
 pub use self::exec::StopDrain;
+pub(crate) use self::exec::holders as running_holders;
 pub use self::ops::{
     FleetDownOutcome, LaunchResult, comfy_start, comfy_stop, fleet_down, full_restart, full_start,
     full_stop, launch_custom, purge_cluster, remove_group, service_start, service_stop, start,
     stop, switch,
 };
-pub(crate) use self::ops::{comfy_stop_for_ups, service_stop_for_ups, stop_for_ups};
+pub(crate) use self::ops::{
+    comfy_stop_for_ups, service_stop_for_ups, stop_for_ups, switch_with_extra_stops,
+};
 pub use self::state::Control;
 pub use self::topology::{
     OrbitRunSpec, build_orbit_run, compute_placements, ordered_topology_nodes, suggest_serving_port,

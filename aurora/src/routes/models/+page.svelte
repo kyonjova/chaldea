@@ -57,9 +57,8 @@
 
 	let lastGatewaySig = '';
 	let servingSignature = $derived.by(() => {
-		const running = cluster.groups
-			.filter((g) => g.state === 'running')
-			.map((g) => `${g.name}:${g.model ?? ''}`)
+		const saved = cluster.groups
+			.map((g) => `${g.name}:${g.state}:${g.model ?? ''}`)
 			.sort()
 			.join('|');
 		const live = Object.entries(cluster.sample?.groups ?? {})
@@ -67,14 +66,30 @@
 			.map(([name, g]) => `${name}:${g.model ?? ''}`)
 			.sort()
 			.join('|');
-		return `${running}#${live}`;
+		return `${saved}#${live}`;
 	});
+
+	let gatewayPollNeeded = $derived(
+		Boolean(
+			gateway?.openai?.enabled || (gateway?.openai?.hotswap?.idle_unload_minutes ?? 0) > 0
+		)
+	);
 
 	$effect(() => {
 		const sig = servingSignature;
 		if (sig === lastGatewaySig) return;
 		lastGatewaySig = sig;
 		void loadGateway();
+	});
+
+	// Keep gateway hotswap/idle-unload counters & per-group idle timers fresh while visible.
+	$effect(() => {
+		if (!gatewayPollNeeded) return;
+		const timer = setInterval(() => {
+			if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+			void loadGateway();
+		}, 15_000);
+		return () => clearInterval(timer);
 	});
 
 	function resolveOpenAiEndpoint(
@@ -183,6 +198,7 @@
 		}
 		cluster.pushToast('ok', `Removed saved group ${name}`);
 		await cluster.refreshGroups();
+		await loadGateway();
 	}
 
 	function liveStats(name: string) {
@@ -256,11 +272,13 @@
 		</div>
 	</div>
 
-	<!-- Unified OpenAI Router & Gateway Sync Bar -->
-	{#if gateway && (gateway.openai?.enabled || gateway.hooks.length > 0)}
+	<!-- Unified OpenAI Router, Standalone Idle Unload & Gateway Sync Bar -->
+	{#if gateway && (gateway.openai?.enabled || (gateway.openai?.hotswap?.idle_unload_minutes ?? 0) > 0 || gateway.hooks.length > 0)}
 		{@const oa = gateway.openai}
 		{@const endpointUrl = resolveOpenAiEndpoint(oa)}
 		{@const maxReplicas = Math.max(0, ...(oa?.routes.map((r) => r.replicas) ?? [0]))}
+		{@const idleUnloadMinutes = oa?.hotswap?.idle_unload_minutes ?? 0}
+		{@const idleReturnGroup = oa?.enabled && oa.hotswap?.enabled ? oa.hotswap.idle_return_group : null}
 		{@const failedHooks = gateway.hooks.filter((h) => h.enabled && h.last_ok === false && h.last_error)}
 		<div
 			class="cockpit-card flex flex-col gap-2.5 p-3.5 text-xs sm:flex-row sm:items-center sm:justify-between"
@@ -297,6 +315,7 @@
 						{#if oa.hotswap?.enabled}
 							{@const effGroups = oa.hotswap.effective_allowed_groups ?? oa.hotswap.allowed_groups}
 							{@const allowedCount = effGroups.length}
+							{@const persistedCount = oa.hotswap.persisted_models_count ?? 0}
 							{@const pillColor = oa.hotswap.active_swap
 								? 'var(--c-amber)'
 								: allowedCount === 0
@@ -306,8 +325,9 @@
 								allowedCount === 0
 									? 'Fail-closed: no eligible hotswap groups'
 									: `${oa.hotswap.include_saved_groups ? 'Auto-discovered' : 'Allowed'}: ${effGroups.join(', ')}`,
-								oa.hotswap.idle_return_group
-									? `idle return → ${oa.hotswap.idle_return_group} (${oa.hotswap.idle_return_seconds}s)`
+								persistedCount > 0 ? `${persistedCount} cached model ID${persistedCount === 1 ? '' : 's'}` : null,
+								idleReturnGroup
+									? `idle return → ${idleReturnGroup} (${oa.hotswap.idle_return_seconds}s)`
 									: null,
 								(oa.hotswap.max_loaded_groups ?? 0) > 0
 									? `LRU cap: ${oa.hotswap.max_loaded_groups} loaded`
@@ -325,25 +345,36 @@
 										: `hotswap · ${allowedCount} group${allowedCount === 1 ? '' : 's'}${oa.hotswap.include_saved_groups ? ' (auto)' : ''}`}
 							</span>
 						{/if}
-						{#if (oa.hotswap?.idle_unload_minutes ?? 0) > 0}
-							{@const idleEntries = Object.entries(oa.hotswap?.group_idle_seconds ?? {})}
-							<span
-								class="rounded-full px-2 py-0.5 font-mono text-[11px] font-semibold"
-								style="background: color-mix(in srgb, var(--c-cyan) 14%, transparent); color: var(--c-cyan)"
-								title={idleEntries.length > 0
-									? `Auto-unloads idle Flare groups after ${oa.hotswap?.idle_unload_minutes}m · current idle: ${idleEntries.map(([name, s]) => `${name} ${Math.floor(s / 60)}m${s % 60}s`).join(', ')}`
-									: `Auto-unloads idle Flare groups after ${oa.hotswap?.idle_unload_minutes}m of inactivity`}
-							>
-								idle unload · {oa.hotswap?.idle_unload_minutes}m
-							</span>
-						{/if}
 						<span class="font-mono text-[11px]" style="color: var(--c-muted)">
 							{oa.active_streams} stream · {oa.requests_total} req
 						</span>
-					{:else}
+					{:else if gateway.hooks.length > 0}
 						<span class="inline-flex items-center gap-1.5 font-semibold" style="color: var(--c-text)">
 							<Webhook class="h-3.5 w-3.5" style="color: var(--c-accent)" />
 							External Gateway Sync Hooks
+						</span>
+					{:else}
+						<span class="inline-flex items-center gap-1.5 font-semibold" style="color: var(--c-text)">
+							<Router class="h-3.5 w-3.5" style="color: var(--c-cyan)" />
+							Idle Auto-Unload
+						</span>
+					{/if}
+					{#if idleUnloadMinutes > 0}
+						{@const idleEntries = Object.entries(oa?.hotswap?.group_idle_seconds ?? {})}
+						{@const idleTipParts = [
+							idleReturnGroup
+								? `Both idle_return_group and idle_unload_minutes are set: ${idleReturnGroup} stays warm while other auxiliary groups auto-unload after ${idleUnloadMinutes}m`
+								: `Auto-unloads idle Flare groups after ${idleUnloadMinutes}m of inactivity`,
+							idleEntries.length > 0
+								? `current idle: ${idleEntries.map(([name, s]) => `${name} ${Math.floor(s / 60)}m${s % 60}s`).join(', ')}`
+								: null
+						].filter(Boolean)}
+						<span
+							class="rounded-full px-2 py-0.5 font-mono text-[11px] font-semibold"
+							style="background: color-mix(in srgb, var(--c-cyan) 14%, transparent); color: var(--c-cyan)"
+							title={idleTipParts.join(' · ')}
+						>
+							idle unload · {idleUnloadMinutes}m{idleReturnGroup ? ` · keeps ${idleReturnGroup} warm` : ''}
 						</span>
 					{/if}
 				</div>
@@ -538,7 +569,7 @@
 								<StatusBadge tone={isServing ? 'ok' : isRunning ? 'amber' : 'muted'}>
 									{isServing ? 'Serving' : isRunning ? 'Loading' : 'Stopped'}
 								</StatusBadge>
-								{#if !isRunning && gateway?.openai?.hotswap?.enabled && (gateway.openai.hotswap.effective_allowed_groups ?? gateway.openai.hotswap.allowed_groups).includes(g.name)}
+								{#if !isRunning && gateway?.openai?.enabled && gateway.openai.hotswap?.enabled && (gateway.openai.hotswap.effective_allowed_groups ?? gateway.openai.hotswap.allowed_groups).includes(g.name)}
 									<StatusBadge tone="violet" title="Listed as dormant on /v1/models and auto-loaded on demand">
 										Hotswap
 									</StatusBadge>

@@ -841,8 +841,8 @@ pub struct OpenAiHotswapConfig {
     /// Optional alias map (`"requested-model-id" = "saved-orbit-group-name"`).
     /// Every target group must be eligible under the effective allowlist.
     pub model_map: std::collections::BTreeMap<String, String>,
-    /// Minimum seconds a freshly swapped-in or started group stays loaded before another hotswap,
-    /// LRU eviction, or idle unload can stop it (anti-thrash cooldown) [default: `60`].
+    /// Minimum seconds a freshly swapped-in or started group stays loaded before another hotswap
+    /// (cluster-wide anti-thrash cooldown), LRU eviction, or idle unload can stop it [default: `60`].
     pub min_dwell_seconds: u64,
     /// Seconds to wait for active requests on conflicting groups to drain before returning `503`
     /// [default: `30`]. `0` disables draining (refuses immediately when busy); positive values are
@@ -862,7 +862,9 @@ pub struct OpenAiHotswapConfig {
     pub idle_return_seconds: u64,
     /// Optional standalone per-group idle auto-unload timeout in minutes (`0` disables) [default: `0`].
     /// Works independently of `hotswap.enabled` and gracefully unloads any non-excluded running
-    /// Flare group that has seen zero router and Flare traffic for this duration.
+    /// Flare group that has seen zero router and Flare traffic for this duration. When
+    /// `idle_return_group` is also active, the idle-return baseline group stays warm (exempt from
+    /// idle unload) while other auxiliary groups still auto-unload.
     pub idle_unload_minutes: u64,
     /// Optional cap on simultaneously loaded Flare groups when hotswap is enabled (`0` = unlimited /
     /// topology-overlap eviction only) [default: `0`]. When positive, least-recently-used idle
@@ -931,9 +933,37 @@ impl OpenAiHotswapConfig {
         std::time::Duration::from_secs(self.swap_timeout_seconds.clamp(10, 1800))
     }
 
-    /// Effective `idle_return_group` when the watchdog is enabled and allowed.
-    /// Enforces the same fail-closed allowlist/exclude gate as request-driven hotswaps.
-    pub fn effective_idle_return_group(&self) -> Option<&str> {
+    /// Whether the idle watchdog background task should be spawned at startup (before the first
+    /// `flare orbit ls` runs): true when `idle_return_group` is configured on an enabled hotswap
+    /// policy (and not excluded), or when standalone `idle_unload_minutes > 0`.
+    pub fn should_spawn_idle_watchdog(&self, openai_enabled: bool) -> bool {
+        if self.idle_unload_minutes > 0 {
+            return true;
+        }
+        if !openai_enabled || !self.enabled || self.idle_return_seconds == 0 {
+            return false;
+        }
+        let Some(target) = self
+            .idle_return_group
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            return false;
+        };
+        if self.normalized_excluded_groups().contains(target) {
+            return false;
+        }
+        self.include_saved_groups || self.allowed_groups.iter().any(|g| g.trim() == target)
+    }
+
+    /// Single fail-closed gate for `idle_return_group` evaluated against `saved_groups`.
+    /// Enforces `enabled && idle_return_seconds > 0` and membership in
+    /// `effective_allowed_groups(saved_groups)`.
+    pub fn effective_idle_return_group(
+        &self,
+        saved_groups: Option<&std::collections::BTreeSet<String>>,
+    ) -> Option<&str> {
         if !self.enabled || self.idle_return_seconds == 0 {
             return None;
         }
@@ -942,31 +972,21 @@ impl OpenAiHotswapConfig {
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())?;
-        if self.normalized_excluded_groups().contains(target) {
-            return None;
-        }
-        (self.include_saved_groups || self.allowed_groups.iter().any(|g| g.trim() == target))
-            .then_some(target)
-    }
-
-    /// Effective `idle_return_group` checked against discovered `saved_groups` when
-    /// `include_saved_groups = true`.
-    pub fn effective_idle_return_group_with_saved(
-        &self,
-        saved_groups: Option<&std::collections::BTreeSet<String>>,
-    ) -> Option<&str> {
-        let target = self.effective_idle_return_group()?;
-        if self.allowed_groups.iter().any(|g| g.trim() == target) {
-            return Some(target);
-        }
-        saved_groups
-            .is_some_and(|saved| saved.contains(target))
+        self.effective_allowed_groups(saved_groups)
+            .contains(target)
             .then_some(target)
     }
 
     /// JSON policy summary shared by `GET /api/gateway` so operator-facing surfaces always reflect
-    /// the exact fail-closed policy enforced by the router and watchdog (`effective_idle_return_group`).
-    pub fn policy_snapshot(&self) -> serde_json::Map<String, serde_json::Value> {
+    /// the exact fail-closed policy enforced by the router and watchdog.
+    pub fn policy_snapshot(
+        &self,
+        saved_groups: Option<&std::collections::BTreeSet<String>>,
+    ) -> serde_json::Map<String, serde_json::Value> {
+        let effective_allowed: Vec<String> = self
+            .effective_allowed_groups(saved_groups)
+            .into_iter()
+            .collect();
         let mut map = serde_json::Map::new();
         map.insert("enabled".into(), serde_json::json!(self.enabled));
         map.insert(
@@ -980,6 +1000,10 @@ impl OpenAiHotswapConfig {
         map.insert(
             "exclude_groups".into(),
             serde_json::json!(self.exclude_groups),
+        );
+        map.insert(
+            "effective_allowed_groups".into(),
+            serde_json::json!(effective_allowed),
         );
         map.insert("model_map".into(), serde_json::json!(self.model_map));
         map.insert(
@@ -997,7 +1021,7 @@ impl OpenAiHotswapConfig {
         map.insert("max_waiters".into(), serde_json::json!(self.max_waiters));
         map.insert(
             "idle_return_group".into(),
-            serde_json::json!(self.effective_idle_return_group()),
+            serde_json::json!(self.effective_idle_return_group(saved_groups)),
         );
         map.insert(
             "idle_return_seconds".into(),

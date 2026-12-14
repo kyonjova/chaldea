@@ -2,7 +2,7 @@ use super::*;
 
 /// Names of the running groups with a rank on one of `nodes`, or on any node when the
 /// definition names none. Groups on these nodes share their GPUs with the target.
-pub(super) fn holders(ls: &Ls, nodes: &[String]) -> Vec<String> {
+pub(crate) fn holders(ls: &Ls, nodes: &[String]) -> Vec<String> {
     let mut names: Vec<String> = ls
         .nodes
         .iter()

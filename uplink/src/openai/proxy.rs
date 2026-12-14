@@ -411,7 +411,7 @@ pub(super) async fn proxy_v1_post(
         return openai_error(status, "server_error", code, msg);
     };
     let _ = stream.set_nodelay(true);
-    app.store.touch_group_activity(&target.group, now_millis());
+    app.store.touch_group_activity(&target.group);
 
     // Rewrite `"model"` when routed via group-name alias OR when omitted on `/v1/images/*`
     // and auto-routed to the sole active image model, so strict OpenAI/Helios upstreams

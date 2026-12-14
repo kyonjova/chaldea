@@ -1730,7 +1730,7 @@ class MockCluster {
 						allowed_groups: [],
 						include_saved_groups: true,
 						exclude_groups: [],
-						effective_allowed_groups: this.customGroups.map((g) => g.name),
+						effective_allowed_groups: this.customGroups.map((g) => g.name).sort(),
 						model_map: {},
 						min_dwell_seconds: 60,
 						drain_timeout_seconds: 30,
@@ -1741,7 +1741,12 @@ class MockCluster {
 						idle_unload_minutes: 30,
 						max_loaded_groups: 0,
 						group_idle_seconds: Object.fromEntries(
-							[...this.running.keys()].map((name) => [name, 95])
+							[...this.running.entries()]
+								.filter(([, r]) => r.serving)
+								.map(([name]) => [
+									name,
+									(activeEndpoints.find((e) => e.group === name)?.active_requests ?? 0) > 0 ? 0 : 95
+								])
 						),
 						persisted_models_count: this.customGroups.length,
 						active_swap: null,

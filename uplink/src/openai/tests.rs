@@ -1976,7 +1976,7 @@ z-image = "z-image-grp"
         Duration::from_secs(300)
     );
     assert_eq!(
-        parsed.openai.hotswap.effective_idle_return_group(),
+        parsed.openai.hotswap.effective_idle_return_group(None),
         Some("llm-grp")
     );
 
@@ -2460,8 +2460,14 @@ async fn include_saved_groups_discovers_persisted_models_and_honors_exclude_grou
     let ids: Vec<&str> = items.iter().filter_map(|m| m["id"].as_str()).collect();
     assert!(ids.contains(&"Qwen/Qwen3-Coder-Next"), "ids={ids:?}");
     assert!(ids.contains(&"deepseek-ai/DeepSeek-V3.2"), "ids={ids:?}");
-    assert!(!ids.contains(&"Internal/Bench-Model"), "excluded group leaked: {ids:?}");
-    assert!(!ids.contains(&"bench-only"), "excluded group name leaked: {ids:?}");
+    assert!(
+        !ids.contains(&"Internal/Bench-Model"),
+        "excluded group leaked: {ids:?}"
+    );
+    assert!(
+        !ids.contains(&"bench-only"),
+        "excluded group name leaked: {ids:?}"
+    );
 
     let qwen_obj = items
         .iter()
@@ -2470,7 +2476,19 @@ async fn include_saved_groups_discovers_persisted_models_and_honors_exclude_grou
     assert_eq!(qwen_obj["max_model_len"], 262_144);
     assert_eq!(qwen_obj["chaldea"]["status"], "dormant");
 
-    // Excluded group cannot be hotswapped via /v1/chat/completions (returns 404).
+    // Excluded group cannot be retrieved via GET /v1/models/{id} or hotswapped via POST.
+    let get_excluded = router
+        .clone()
+        .oneshot(
+            axum::http::Request::builder()
+                .uri("/v1/models/Internal/Bench-Model")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(get_excluded.status(), StatusCode::NOT_FOUND);
+
     let req = axum::http::Request::builder()
         .method("POST")
         .uri("/v1/chat/completions")
@@ -2485,6 +2503,14 @@ async fn include_saved_groups_discovers_persisted_models_and_honors_exclude_grou
         .unwrap();
     let excluded_resp = router.oneshot(req).await.unwrap();
     assert_eq!(excluded_resp.status(), StatusCode::NOT_FOUND);
+
+    // Excluded group is also refused as idle_return_group even with include_saved_groups = true.
+    let mut ex_cfg = app.config.openai.hotswap.clone();
+    ex_cfg.idle_return_group = Some("bench-only".into());
+    assert_eq!(
+        ex_cfg.effective_idle_return_group(app.store.saved_group_names().as_ref()),
+        None
+    );
 
     // Gateway snapshot exposes include_saved_groups and effective_allowed_groups.
     let snap = app.openai.snapshot(&app);
@@ -2593,35 +2619,35 @@ async fn standalone_idle_unload_respects_dwell_excludes_and_unloads_only_idle_gr
     });
 
     // While all groups are recently started (within min_dwell_seconds), returns NotIdleYet.
-    app.store.set_group_activity_timestamps_for_test(
+    app.store.set_group_activity_age_for_test(
         "active-tp2",
-        now_ms - 10_000,
-        now_ms - 10_000,
+        Duration::from_secs(10),
+        Duration::from_secs(10),
     );
-    app.store.set_group_activity_timestamps_for_test(
+    app.store.set_group_activity_age_for_test(
         "idle-tp2",
-        now_ms - 30_000,
-        now_ms - 20 * 60_000,
+        Duration::from_secs(30),
+        Duration::from_secs(20 * 60),
     );
-    app.store.set_group_activity_timestamps_for_test(
+    app.store.set_group_activity_age_for_test(
         "pinned-grp",
-        now_ms - 30 * 60_000,
-        now_ms - 30 * 60_000,
+        Duration::from_secs(30 * 60),
+        Duration::from_secs(30 * 60),
     );
     assert_eq!(
-        idle_unload_tick(&app, now_ms).await,
+        idle_unload_tick(&app).await,
         IdleUnloadTickOutcome::NotIdleYet
     );
 
     // Once idle-tp2 is past dwell AND >= 15m idle, ONLY idle-tp2 is unloaded (pinned-grp excluded,
     // active-tp2 still fresh).
-    app.store.set_group_activity_timestamps_for_test(
+    app.store.set_group_activity_age_for_test(
         "idle-tp2",
-        now_ms - 25 * 60_000,
-        now_ms - 20 * 60_000,
+        Duration::from_secs(25 * 60),
+        Duration::from_secs(20 * 60),
     );
     assert_eq!(
-        idle_unload_tick(&app, now_ms).await,
+        idle_unload_tick(&app).await,
         IdleUnloadTickOutcome::Triggered("idle-tp2".into())
     );
     assert_eq!(app.openai.hotswap_counters().idle_unloads, 1);
@@ -2744,19 +2770,25 @@ async fn max_loaded_groups_evicts_least_recently_used_disjoint_group_before_swit
                 reachable: true,
                 error: None,
                 gpus: vec![],
-                groups: vec![make_sample_group("grp-fresh", "l-fresh", "Model-Fresh", 0, 0)],
+                groups: vec![make_sample_group(
+                    "grp-fresh",
+                    "l-fresh",
+                    "Model-Fresh",
+                    0,
+                    0,
+                )],
             },
         ],
     });
-    app.store.set_group_activity_timestamps_for_test(
+    app.store.set_group_activity_age_for_test(
         "grp-old",
-        now_ms.saturating_sub(600_000),
-        now_ms.saturating_sub(300_000),
+        Duration::from_secs(600),
+        Duration::from_secs(300),
     );
-    app.store.set_group_activity_timestamps_for_test(
+    app.store.set_group_activity_age_for_test(
         "grp-fresh",
-        now_ms.saturating_sub(600_000),
-        now_ms.saturating_sub(5_000),
+        Duration::from_secs(600),
+        Duration::from_secs(5),
     );
 
     // Background watcher: when grp-old stops, ingest a sample reflecting grp-old stopped and grp-new serving.
@@ -2795,13 +2827,7 @@ async fn max_loaded_groups_evicts_least_recently_used_disjoint_group_before_swit
                             reachable: true,
                             error: None,
                             gpus: vec![],
-                            groups: vec![make_sample_group(
-                                "grp-new",
-                                "l-new",
-                                "Model-New",
-                                0,
-                                0,
-                            )],
+                            groups: vec![make_sample_group("grp-new", "l-new", "Model-New", 0, 0)],
                         },
                     ],
                 });
@@ -2840,6 +2866,432 @@ async fn max_loaded_groups_evicts_least_recently_used_disjoint_group_before_swit
     assert!(
         !log_text.contains("stop grp-fresh"),
         "must not evict fresher grp-fresh: {log_text}"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn idle_unload_exempts_idle_return_group_checks_liveness_and_fleet_guards() {
+    let dir = std::env::temp_dir().join(format!(
+        "chaldea-idle-unload-guards-{}-{}",
+        std::process::id(),
+        now_millis()
+    ));
+    let state_dir = dir.join("state");
+    std::fs::create_dir_all(&state_dir).unwrap();
+
+    let now_min = crate::quiet_hours::local_clock_now().minutes_since_midnight();
+    let start_min = (now_min + 1440 - 60) % 1440;
+    let end_min = (now_min + 60) % 1440;
+    let start_time = format!("{:02}:{:02}", start_min / 60, start_min % 60);
+    let end_time = format!("{:02}:{:02}", end_min / 60, end_min % 60);
+
+    let cfg = Config {
+        openai: OpenAiRouterConfig {
+            enabled: true,
+            require_auth: false,
+            hotswap: OpenAiHotswapConfig {
+                enabled: true,
+                allowed_groups: vec!["baseline".into(), "aux".into()],
+                idle_return_group: Some("baseline".into()),
+                idle_return_seconds: 600,
+                idle_unload_minutes: 15,
+                min_dwell_seconds: 60,
+                ..OpenAiHotswapConfig::default()
+            },
+            ..OpenAiRouterConfig::default()
+        },
+        ups: crate::ups::UpsConfig {
+            enabled: true,
+            ..crate::ups::UpsConfig::default()
+        },
+        quiet_hours: crate::quiet_hours::QuietHoursConfig {
+            enabled: true,
+            start_time,
+            end_time,
+            ..crate::quiet_hours::QuietHoursConfig::default()
+        },
+        ..Config::default()
+    };
+    let flare = Flare::cli(cfg.flare.clone(), None, Vec::new());
+    let keys = Keys::open(&dir).unwrap();
+    let app = Arc::new(App::new(
+        cfg,
+        flare,
+        Arc::new(Store::new()),
+        keys,
+        None,
+        state_dir,
+    ));
+
+    let sample = Sample {
+        cluster: "sparks".into(),
+        at: now_millis(),
+        nodes: vec![SampleNode {
+            name: "spark-0".into(),
+            reachable: true,
+            error: None,
+            gpus: vec![],
+            groups: vec![make_sample_group("baseline", "l-base", "Base-Model", 0, 0)],
+        }],
+    };
+    // 1. Fallback sample does NOT mark the watch stream alive -> StaleMetrics.
+    app.store.ingest_fallback(&sample);
+    app.store.set_group_activity_age_for_test(
+        "baseline",
+        Duration::from_secs(3600),
+        Duration::from_secs(3600),
+    );
+    assert_eq!(
+        idle_unload_tick(&app).await,
+        IdleUnloadTickOutcome::StaleMetrics
+    );
+
+    // 2. Live watch sample with active Quiet Hours -> Blocked.
+    app.store.ingest(&sample);
+    app.store.set_group_activity_age_for_test(
+        "baseline",
+        Duration::from_secs(3600),
+        Duration::from_secs(3600),
+    );
+    assert_eq!(idle_unload_tick(&app).await, IdleUnloadTickOutcome::Blocked);
+
+    // 3. Snooze Quiet Hours, simulate UPS on-battery -> Blocked.
+    let _ = app.quiet_hours.set_snooze(true);
+    let mut ob_vars = BTreeMap::new();
+    ob_vars.insert("ups.status".into(), "OB DISCHRG".into());
+    ob_vars.insert("battery.charge".into(), "80".into());
+    app.ups
+        .set_reading_for_test(crate::ups::UpsReading::from_vars(&ob_vars));
+    assert_eq!(idle_unload_tick(&app).await, IdleUnloadTickOutcome::Blocked);
+
+    // 4. Restore mains power, hold FleetLease -> Blocked.
+    let mut ol_vars = BTreeMap::new();
+    ol_vars.insert("ups.status".into(), "OL".into());
+    ol_vars.insert("battery.charge".into(), "100".into());
+    app.ups
+        .set_reading_for_test(crate::ups::UpsReading::from_vars(&ol_vars));
+    let _lease = app
+        .fleet_lease
+        .try_acquire("maintenance", "test-lease")
+        .unwrap();
+    assert_eq!(idle_unload_tick(&app).await, IdleUnloadTickOutcome::Blocked);
+    drop(_lease);
+
+    // 5. All guards clear with only idle_return_group running -> Option A exempts baseline so it
+    //    never thrash-loops against idle_return_tick.
+    assert_eq!(
+        idle_unload_tick(&app).await,
+        IdleUnloadTickOutcome::NoRunningGroups
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn select_lru_victims_filters_dwell_prioritizes_idle_and_protects_unknown_groups() {
+    use crate::flare::{Ls, LsNode, Run, Saved};
+    use crate::metrics::RunningGroupActivity;
+
+    let ls = Ls {
+        cluster: "sparks".into(),
+        saved: vec![
+            Saved {
+                name: "grp-a".into(),
+                core: "/cores/a".into(),
+                state: "running".into(),
+                model: None,
+                url: None,
+                nodes: vec!["spark-0".into()],
+            },
+            Saved {
+                name: "grp-b".into(),
+                core: "/cores/b".into(),
+                state: "running".into(),
+                model: None,
+                url: None,
+                nodes: vec!["spark-1".into()],
+            },
+            Saved {
+                name: "grp-c".into(),
+                core: "/cores/c".into(),
+                state: "stopped".into(),
+                model: None,
+                url: None,
+                nodes: vec!["spark-2".into()],
+            },
+            Saved {
+                name: "grp-all-nodes".into(),
+                core: "/cores/all".into(),
+                state: "stopped".into(),
+                model: None,
+                url: None,
+                nodes: vec![],
+            },
+        ],
+        nodes: vec![
+            LsNode {
+                name: "spark-0".into(),
+                reachable: true,
+                error: None,
+                groups: vec![Run {
+                    id: "l-a".into(),
+                    name: "grp-a".into(),
+                    rank: 0,
+                    running: true,
+                    exit: None,
+                    uptime_seconds: 10,
+                    model: None,
+                }],
+            },
+            LsNode {
+                name: "spark-1".into(),
+                reachable: true,
+                error: None,
+                groups: vec![Run {
+                    id: "l-b".into(),
+                    name: "grp-b".into(),
+                    rank: 0,
+                    running: true,
+                    exit: None,
+                    uptime_seconds: 600,
+                    model: None,
+                }],
+            },
+        ],
+    };
+
+    let empty_ex = BTreeSet::new();
+    // 1. grp-a is inside min_dwell (10s < 60s), grp-b is past dwell (600s) -> must skip grp-a and
+    //    evict grp-b instead of failing with 503.
+    let activity = vec![
+        RunningGroupActivity {
+            group: "grp-a".into(),
+            serving: true,
+            active_requests: 0,
+            pending_requests: 0,
+            started_elapsed: Duration::from_secs(10),
+            idle_elapsed: Duration::from_secs(10),
+        },
+        RunningGroupActivity {
+            group: "grp-b".into(),
+            serving: true,
+            active_requests: 0,
+            pending_requests: 0,
+            started_elapsed: Duration::from_secs(600),
+            idle_elapsed: Duration::from_secs(5),
+        },
+    ];
+    let picked = select_lru_victims(
+        &ls,
+        "grp-c",
+        2,
+        Duration::from_secs(60),
+        &empty_ex,
+        &activity,
+        None,
+        |_| 0,
+    )
+    .expect("must skip in-dwell grp-a and pick grp-b");
+    assert_eq!(picked, vec!["grp-b"]);
+
+    // 2. When grp-a is missing from Store (unknown externally launched group), treat as just-started
+    //    so dwell protects it and grp-b is selected instead.
+    let only_b = vec![activity[1].clone()];
+    let picked_unknown = select_lru_victims(
+        &ls,
+        "grp-c",
+        2,
+        Duration::from_secs(60),
+        &empty_ex,
+        &only_b,
+        None,
+        |_| 0,
+    )
+    .expect("unknown grp-a protected by dwell");
+    assert_eq!(picked_unknown, vec!["grp-b"]);
+
+    // 3. Idle survivor is evicted ahead of busy survivor even if the busy survivor is older.
+    let busy_vs_idle = vec![
+        RunningGroupActivity {
+            group: "grp-a".into(),
+            serving: true,
+            active_requests: 1,
+            pending_requests: 0,
+            started_elapsed: Duration::from_secs(1000),
+            idle_elapsed: Duration::from_secs(500),
+        },
+        RunningGroupActivity {
+            group: "grp-b".into(),
+            serving: true,
+            active_requests: 0,
+            pending_requests: 0,
+            started_elapsed: Duration::from_secs(1000),
+            idle_elapsed: Duration::from_secs(10),
+        },
+    ];
+    let picked_idle = select_lru_victims(
+        &ls,
+        "grp-c",
+        2,
+        Duration::from_secs(60),
+        &empty_ex,
+        &busy_vs_idle,
+        None,
+        |_| 0,
+    )
+    .expect("idle victim preferred over busy");
+    assert_eq!(picked_idle, vec!["grp-b"]);
+
+    // 4. All candidates excluded -> returns clean refusal.
+    let all_ex = BTreeSet::from(["grp-a".to_owned(), "grp-b".to_owned()]);
+    assert!(
+        select_lru_victims(
+            &ls,
+            "grp-c",
+            2,
+            Duration::from_secs(60),
+            &all_ex,
+            &activity,
+            None,
+            |_| 0,
+        )
+        .is_err()
+    );
+
+    // 5. Target with empty `nodes` overlaps all running groups (matching `control::holders`), so
+    //    zero extra LRU stops are needed.
+    let empty_nodes_picked = select_lru_victims(
+        &ls,
+        "grp-all-nodes",
+        1,
+        Duration::from_secs(60),
+        &empty_ex,
+        &activity,
+        None,
+        |_| 0,
+    )
+    .expect("empty target nodes overlaps all holders");
+    assert!(empty_nodes_picked.is_empty());
+}
+
+#[tokio::test]
+async fn saved_groups_invalidate_refreshes_effective_allowed_groups_and_prunes_deleted() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = std::env::temp_dir().join(format!(
+        "chaldea-saved-refresh-{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let _ = std::fs::create_dir_all(&dir);
+    let ls_file = dir.join("ls.json");
+    std::fs::write(
+        &ls_file,
+        serde_json::json!({
+            "cluster": "sparks",
+            "saved": [
+                { "name": "grp-old", "core": "c1", "state": "stopped", "nodes": ["spark-0"], "gpus": [] }
+            ],
+            "nodes": [{ "name": "spark-0", "reachable": true, "groups": [] }]
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let flare_script = dir.join("fake-flare.sh");
+    std::fs::write(
+        &flare_script,
+        format!(
+            "#!/bin/sh\n\
+             if [ \"$1\" = \"orbit\" ] && [ \"$2\" = \"ls\" ]; then cat '{}'; exit 0; fi\n\
+             exit 0\n",
+            ls_file.display()
+        ),
+    )
+    .unwrap();
+    let mut perms = std::fs::metadata(&flare_script).unwrap().permissions();
+    perms.set_mode(0o755);
+    std::fs::set_permissions(&flare_script, perms).unwrap();
+
+    let cfg = Config {
+        flare: flare_script,
+        orbit_backend: crate::config::OrbitBackend::Cli,
+        openai: OpenAiRouterConfig {
+            enabled: true,
+            hotswap: OpenAiHotswapConfig {
+                enabled: true,
+                include_saved_groups: true,
+                ..OpenAiHotswapConfig::default()
+            },
+            ..OpenAiRouterConfig::default()
+        },
+        ..Config::default()
+    };
+    let flare = Flare::cli(cfg.flare.clone(), None, Vec::new());
+    let keys = Keys::open(&dir).unwrap();
+    let state_dir = dir.join("state");
+    std::fs::create_dir_all(&state_dir).unwrap();
+    let store = Arc::new(Store::new());
+    store.attach_model_registry(&state_dir);
+    // Seed a persisted model for `grp-old` so we also verify pruning when `grp-old` is deleted.
+    store.ingest(&Sample {
+        cluster: "sparks".into(),
+        at: 1_796_785_200_000,
+        nodes: vec![SampleNode {
+            name: "spark-0".into(),
+            reachable: true,
+            error: None,
+            gpus: vec![],
+            groups: vec![make_sample_group("grp-old", "l-1", "Model-Old", 0, 0)],
+        }],
+    });
+    // Mark `grp-old` stopped so pruning can remove it once gone from `ls.saved`.
+    store.ingest(&Sample {
+        cluster: "sparks".into(),
+        at: 1_796_785_210_000,
+        nodes: vec![SampleNode {
+            name: "spark-0".into(),
+            reachable: true,
+            error: None,
+            gpus: vec![],
+            groups: vec![],
+        }],
+    });
+
+    let app = Arc::new(App::new(cfg, flare, store, keys, None, state_dir));
+    let first = resolve_policy_warm(&app)
+        .await
+        .expect("hotswap policy enabled");
+    assert_eq!(first.allowed, BTreeSet::from(["grp-old".to_owned()]));
+    assert_eq!(app.store.persisted_models_snapshot().len(), 1);
+
+    // Mutate saved groups (delete `grp-old`, add `grp-new`) and invalidate cache.
+    std::fs::write(
+        &ls_file,
+        serde_json::json!({
+            "cluster": "sparks",
+            "saved": [
+                { "name": "grp-new", "core": "c2", "state": "stopped", "nodes": ["spark-0"], "gpus": [] }
+            ],
+            "nodes": [{ "name": "spark-0", "reachable": true, "groups": [] }]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    app.invalidate().await;
+
+    let refreshed = resolve_policy_warm(&app)
+        .await
+        .expect("hotswap policy enabled");
+    assert_eq!(refreshed.allowed, BTreeSet::from(["grp-new".to_owned()]));
+    assert_eq!(
+        app.store.persisted_models_snapshot().len(),
+        0,
+        "deleted stopped group must be pruned from persisted model registry"
     );
 
     let _ = std::fs::remove_dir_all(&dir);

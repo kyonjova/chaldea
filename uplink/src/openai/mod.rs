@@ -42,7 +42,7 @@ mod proxy;
 #[cfg(test)]
 mod tests;
 
-pub use self::hotswap::run_idle_return_watchdog;
+pub use self::hotswap::{ensure_saved_groups_fresh, run_idle_return_watchdog};
 pub use self::models::configured_key_count;
 
 use self::hotswap::{
@@ -52,7 +52,7 @@ use self::hotswap::{
 #[cfg(test)]
 use self::hotswap::{
     IdleReturnTickOutcome, IdleUnloadTickOutcome, idle_return_tick, idle_unload_tick,
-    run_hotswap_task_with_grace,
+    run_hotswap_task_with_grace, select_lru_victims,
 };
 #[cfg(test)]
 use self::models::build_model_info_object;
@@ -239,10 +239,9 @@ struct ActiveStreamGuard {
 }
 impl Drop for ActiveStreamGuard {
     fn drop(&mut self) {
-        let now = now_millis();
         self.active_streams.fetch_sub(1, Ordering::Relaxed);
-        self.last_activity_ms.store(now, Ordering::Relaxed);
-        self.store.touch_group_activity(&self.group, now);
+        self.last_activity_ms.store(now_millis(), Ordering::Relaxed);
+        self.store.touch_group_activity(&self.group);
         let _ = &self.group_inflight;
     }
 }
@@ -448,29 +447,13 @@ impl OpenAiRouterState {
             });
         let hc = self.hotswap_counters();
         let saved_names = app.store.saved_group_names();
-        let effective_allowed: Vec<String> = hs
-            .effective_allowed_groups(saved_names.as_ref())
-            .into_iter()
-            .collect();
-        let mut hotswap_json = hs.policy_snapshot();
-        hotswap_json.insert(
-            "effective_allowed_groups".into(),
-            json!(effective_allowed),
-        );
-        hotswap_json.insert(
-            "idle_return_group".into(),
-            json!(hs.effective_idle_return_group_with_saved(saved_names.as_ref())),
-        );
-        let now_ms = now_millis();
+        let mut hotswap_json = hs.policy_snapshot(saved_names.as_ref());
         let group_idle_seconds: BTreeMap<String, u64> = app
             .store
             .running_groups_activity()
             .into_iter()
             .filter(|g| g.serving)
-            .map(|g| {
-                let idle_s = now_ms.saturating_sub(g.last_activity_ms) / 1000;
-                (g.group, idle_s)
-            })
+            .map(|g| (g.group, g.idle_elapsed.as_secs()))
             .collect();
         let persisted_models_count = app.store.persisted_models_snapshot().len();
         hotswap_json.insert("group_idle_seconds".into(), json!(group_idle_seconds));

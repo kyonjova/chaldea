@@ -539,10 +539,12 @@ impl App {
         self.flare_version.lock().await.1 = None;
     }
 
-    /// Forget cached `ls` and `status` listings so the next read reflects completed operations.
+    /// Forget cached `ls`, `status`, and saved-group snapshots so the next read reflects completed
+    /// operations.
     pub async fn invalidate(&self) {
         *self.ls.lock().await = None;
         *self.status.lock().await = None;
+        self.store.invalidate_saved_groups();
     }
 
     /// Forget cached core listings after a remove, relocate, or GC operation.
@@ -571,15 +573,19 @@ impl App {
     /// `self.flare.ls().await` (bounded by `QUERY_TIMEOUT = 20 s`) to coalesce concurrent
     /// dashboard/API requests into one probe per window.
     pub async fn ls(&self) -> Result<Arc<Ls>, FlareError> {
-        let mut cached = self.ls.lock().await;
-        if let Some((at, ls)) = cached.as_ref()
-            && at.elapsed() < LS_TTL
-        {
-            return Ok(ls.clone());
-        }
-        let ls = Arc::new(self.flare.ls().await?);
+        let ls = {
+            let mut cached = self.ls.lock().await;
+            if let Some((at, ls)) = cached.as_ref()
+                && at.elapsed() < LS_TTL
+            {
+                return Ok(ls.clone());
+            }
+            let ls = Arc::new(self.flare.ls().await?);
+            *cached = Some((Instant::now(), ls.clone()));
+            ls
+        };
+        // Update Store saved-group snapshot & persisted models strictly outside the `self.ls` mutex.
         self.store.set_saved_groups(&ls.saved);
-        *cached = Some((Instant::now(), ls.clone()));
         Ok(ls)
     }
 

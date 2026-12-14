@@ -463,14 +463,11 @@ async fn serve(directory: PathBuf, state_dir: PathBuf, uplink: Uplink) -> Result
             move || gateway::run_watcher(app_g.clone()),
         ));
     }
-    if (app.config.openai.enabled
-        && app
-            .config
-            .openai
-            .hotswap
-            .effective_idle_return_group()
-            .is_some())
-        || app.config.openai.hotswap.idle_unload_minutes > 0
+    if app
+        .config
+        .openai
+        .hotswap
+        .should_spawn_idle_watchdog(app.config.openai.enabled)
     {
         let app_h = app.clone();
         supervised_tasks.push(spawn_supervised(

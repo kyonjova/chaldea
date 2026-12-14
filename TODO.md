@@ -20,7 +20,7 @@ stream. `chaldea top` provides a Corona-inspired multi-node terminal cockpit
 over Uplink with interactive model switching, auxiliary services, benchmarks,
 theme picker, cancellation, and live log streaming.
 
-210 Rust unit/integration tests and 15 Aurora Node server/client tests pass on the
+214 Rust unit/integration tests and 15 Aurora Node server/client tests pass on the
 development machine (control tests against `uplink/tests/fake-flare` with
 `FAKE_FLARE_STATE`). Core Uplink routes,
 TLS, 4-node NVML/SSH/RDMA telemetry, 4-node passwordless cache purge, TP4
@@ -313,17 +313,18 @@ start/stop script.
       window end) for setups whose UPS/PSU tolerates daily power-cycling.
 - [ ] *(Low priority)* Fleet HyperFlare parity drift summary showing exact
       per-node missing/skipped diffusion-recipe checkout counts.
-- [x] **Dynamic LLM Group Hotswap, Persisted Model Registry & Idle Auto-Unload (Era 15):**
+- [x] **Dynamic LLM Group Hotswap, Persisted Model Registry & Idle Auto-Unload:**
       Persisted `state/group-models.json` (`0600` atomic write-on-change, pruned
       on `DELETE /api/groups/{name}`) so dormant saved groups retain accurate
       model IDs and `ModelMetadata` across restarts; opt-in
       `include_saved_groups` & `exclude_groups` in `[openai.hotswap]` for
       zero-config Open WebUI / DSH model dropdowns; standalone per-group
       `idle_unload_minutes` watchdog (works independently of `hotswap.enabled`,
-      respects `min_dwell_seconds`, active router/Flare traffic, UPS, Quiet
-      Hours, and `FleetLease`); optional `max_loaded_groups` disjoint LRU
-      eviction; and Aurora `/models` hotswap/idle-unload telemetry pills.
-- [ ] **Ignition Core Builder Pipeline (Era 16 — Validate → Estimate → Ignite):**
+      respects `Store::alive()`, `min_dwell_seconds`, active router/Flare
+      traffic, UPS, Quiet Hours, and `FleetLease`); optional `max_loaded_groups`
+      atomic disjoint LRU eviction; and Aurora `/models` hotswap/idle-unload
+      telemetry pills.
+- [ ] **Ignition Core Builder Pipeline (Validate → Estimate → Ignite):**
       1. *Compatibility validator:* check any HF model ID + commit SHA (or local
          `/mnt/models` checkpoint) against `hyperflare-recipes` and
          `hyperflare-diffusion-recipes` across `main` and configured forks to
@@ -335,14 +336,15 @@ start/stop script.
       3. *Allowlisted Ignition job runner:* `FleetLease`-protected build jobs
          with live SSE logs, cancellation, and automatic registration into
          `cores_dir`.
-- [ ] **HyperFlare Video Generation (Era 17 — `/v1/videos`, `NVIDIA/hyperflare-inference#1019`):**
+- [ ] **HyperFlare Video Generation (`/v1/videos`, `NVIDIA/hyperflare-inference#1019`):**
       Support NVENC H.264 + co-emitted FLAC audio MP4 generation once upstream
       lands: parse video/audio output modalities and resolution/frame/FPS
       capabilities in `prom.rs`; proxy async `/v1/videos`, `/v1/videos/{id}`,
-      and `/v1/videos/{id}/content` in `openai.rs` with **sticky routing** back
-      to the rank-0 group that created job `{id}` and `[openai.hotswap]`
-      eviction protection while jobs are encoding or unfetched; surface video
-      modality badges and job status in `chaldea top` and Aurora.
+      and `/v1/videos/{id}/content` in `uplink/src/openai/` with **sticky
+      routing** back to the rank-0 group that created job `{id}` and
+      `[openai.hotswap]` eviction protection while jobs are encoding or
+      unfetched; surface video modality badges and job status in `chaldea top`
+      and Aurora.
 - [ ] *(Future)* Multi-user Aurora accounts & scoped roles (viewer / operator /
       admin sessions mapped to Uplink's `read` / `control` / `admin` API key
       scopes, replacing the single-admin `/data/auth.json` model).
