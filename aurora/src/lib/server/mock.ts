@@ -702,7 +702,8 @@ class MockCluster {
 	private startAsyncOp(
 		kind: string,
 		group: string | null,
-		runner: (op: Operation) => Promise<void>
+		runner: (op: Operation) => Promise<void>,
+		extraPayload?: Record<string, unknown>
 	): Response {
 		if (this.currentOp?.state === 'running') {
 			return jsonRes({ error: 'another operation is running', operation: this.currentOp }, 409);
@@ -739,7 +740,7 @@ class MockCluster {
 				this.emitOp('state', op);
 			});
 
-		return jsonRes({ operation: op }, 202);
+		return jsonRes({ operation: op, ...extraPayload }, 202);
 	}
 
 	private async sleepCancelable(ms: number): Promise<boolean> {
@@ -1611,24 +1612,33 @@ class MockCluster {
 			if (runningGroups.length === 0 && stoppableServices.length === 0) {
 				return jsonRes({ already_idle: true, stopping_groups: [], stopping_services: [] }, 200);
 			}
-			return this.startAsyncOp('full_stop', 'fleet', async (op) => {
-				op.phase = 'stopping';
-				this.emitOp('state', op);
-				this.appendOpLog(
-					`[fleet] stopping ${runningGroups.length} group(s), ${stoppableServices.length} service(s)…`
-				);
-				if (await this.sleepCancelable(500)) return;
-				this.running.clear();
-				for (const svc of stoppableServices) {
-					svc.state = 'stopped';
-					svc.busy = false;
-					svc.running = 0;
-					svc.pending = 0;
-					svc.latency_ms = null;
-					svc.http_status = null;
+			return this.startAsyncOp(
+				'full_stop',
+				'fleet',
+				async (op) => {
+					op.phase = 'stopping';
+					this.emitOp('state', op);
+					this.appendOpLog(
+						`[fleet] stopping ${runningGroups.length} group(s), ${stoppableServices.length} service(s)…`
+					);
+					if (await this.sleepCancelable(500)) return;
+					this.running.clear();
+					for (const svc of stoppableServices) {
+						svc.state = 'stopped';
+						svc.busy = false;
+						svc.running = 0;
+						svc.pending = 0;
+						svc.latency_ms = null;
+						svc.http_status = null;
+					}
+					this.appendOpLog('[fleet] all running models and services stopped');
+				},
+				{
+					already_idle: false,
+					stopping_groups: runningGroups,
+					stopping_services: stoppableServices.map((s) => s.id)
 				}
-				this.appendOpLog('[fleet] all running models and services stopped');
-			});
+			);
 		}
 
 		if (subpath === 'quiet-hours/run-now' && method === 'POST') {

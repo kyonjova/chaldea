@@ -108,6 +108,9 @@ async fn stop_group(
             last_error(&lines)
         )));
     }
+    if let Ok(sample) = app.flare.metrics_once().await {
+        app.store.ingest_fallback(&sample);
+    }
     Ok(())
 }
 

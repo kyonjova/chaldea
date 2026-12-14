@@ -650,32 +650,40 @@ export class PowerController {
 						let unloaded = false;
 						while (Date.now() < unloadDeadline) {
 							await new Promise((r) => setTimeout(r, 1500));
-							const opRes = await uplinkFetch('operation', { method: 'GET' }, 3000);
-							if (opRes.ok) {
-								const opPayload = (await opRes.json()) as {
-									operation?: { id?: number; state?: string; error?: string | null } | null;
-								};
-								const op = opPayload.operation;
-								if (!op) {
-									unloaded = true;
-									break;
+							let opRes: Response;
+							try {
+								opRes = await uplinkFetch('operation', { method: 'GET' }, 3000);
+							} catch {
+								continue;
+							}
+							if (!opRes.ok) {
+								continue;
+							}
+							const opPayload = (await opRes.json().catch(() => null)) as {
+								operation?: { id?: number; state?: string; error?: string | null } | null;
+							} | null;
+							if (!opPayload) {
+								continue;
+							}
+							const op = opPayload.operation;
+							if (!op) {
+								throw new Error(
+									'Uplink reported no active or completed fleet/down operation; aborting graceful power-cycle for safety'
+								);
+							}
+							if (expectedOpId !== undefined && op.id !== expectedOpId) {
+								throw new Error(
+									`Fleet unload operation #${expectedOpId} was superseded by operation #${op.id ?? 'unknown'}; aborting graceful power-cycle for safety`
+								);
+							}
+							if (op.state !== 'running') {
+								if (op.state !== 'succeeded') {
+									throw new Error(
+										op.error || `Fleet unload ended in state '${op.state ?? 'unknown'}'`
+									);
 								}
-								if (expectedOpId !== undefined && op.id !== expectedOpId) {
-									if (op.state !== 'running') {
-										unloaded = true;
-										break;
-									}
-									continue;
-								}
-								if (op.state !== 'running') {
-									if (op.state !== 'succeeded') {
-										throw new Error(
-											op.error || `Fleet unload ended in state '${op.state ?? 'unknown'}'`
-										);
-									}
-									unloaded = true;
-									break;
-								}
+								unloaded = true;
+								break;
 							}
 						}
 						if (!unloaded) {
