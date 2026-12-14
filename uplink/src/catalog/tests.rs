@@ -1347,35 +1347,40 @@ async fn relocate_cold_storage_stages_atomically_and_cleans_up_on_cancel() {
     // 1. Mid-copy cancellation of a real spawned stub `cp` must write only into the hidden
     //    `.tmp` staging dir (never `models_dir/sample-core`) and remove that staging dir on
     //    cancel so a subsequent retry succeeds cleanly.
-    let job = {
-        let mut inner = app.catalog.downloads.lock().unwrap();
-        inner.next_id += 1;
-        let job = DownloadJob {
-            id: inner.next_id,
-            state: DownloadState::Running,
-            mode: DownloadMode::Relocate,
-            target: DownloadTarget::Models,
-            repository: "sample-core".into(),
-            revision: "cold_storage".into(),
-            dir_name: "sample-core".into(),
-            target_dir: models_dir.join("sample-core"),
-            target_nodes: Vec::new(),
-            roce_flag: None,
-            roce_proxy: false,
-            transfer_streams: None,
-            source: Some("relocate".into()),
-            warnings: Vec::new(),
-            requested_by: "ops".into(),
-            started_at: now_millis(),
-            finished_at: None,
-            error: None,
-            log: Vec::new(),
-        };
-        inner.current = Some(job.clone());
-        job
-    };
+    let (job, cancel_rx) = app
+        .catalog
+        .downloads
+        .begin(
+            |cur| format!("download #{} already running", cur.id),
+            |id| {
+                Ok((
+                    DownloadJob {
+                        id,
+                        state: DownloadState::Running,
+                        mode: DownloadMode::Relocate,
+                        target: DownloadTarget::Models,
+                        repository: "sample-core".into(),
+                        revision: "cold_storage".into(),
+                        dir_name: "sample-core".into(),
+                        target_dir: models_dir.join("sample-core"),
+                        target_nodes: Vec::new(),
+                        roce_flag: None,
+                        roce_proxy: false,
+                        transfer_streams: None,
+                        source: Some("relocate".into()),
+                        warnings: Vec::new(),
+                        requested_by: "ops".into(),
+                        started_at: now_millis(),
+                        finished_at: None,
+                        error: None,
+                        log: Vec::new(),
+                    },
+                    None,
+                ))
+            },
+        )
+        .unwrap();
     let staging_dir = models_dir.join(format!(".sample-core.chaldea-relocate-{}.tmp", job.id));
-    let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(None);
     let task = tokio::spawn(run_relocate_job(
         app.clone(),
         job.clone(),
@@ -1407,7 +1412,7 @@ async fn relocate_cold_storage_stages_atomically_and_cleans_up_on_cancel() {
     assert!(staging_dir.join("weights.bin").is_file());
     assert!(!models_dir.join("sample-core").exists());
 
-    cancel_tx.send(Some("ops".to_owned())).unwrap();
+    app.catalog.cancel_download("ops").unwrap();
     task.await.unwrap();
 
     let (cur, _) = app.catalog.download_snapshot();

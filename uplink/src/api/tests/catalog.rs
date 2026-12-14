@@ -1495,13 +1495,23 @@ exit 0
     assert_eq!(done.state, crate::catalog::IgnitionStateKind::Succeeded);
     assert!(done.log.iter().any(|l| l.contains("exported qwen3.8-27b")));
 
-    // 6. Slow build blocks `control::start` on the same node and cancels cleanly.
+    // 6. Slow build using a local checkpoint under `models_dir` blocks `control::start`,
+    //    `maint::check_cluster_idle`, `POST /api/models/delete`, and `POST /api/cores/remove`
+    //    on the same node, while `GET /api/catalog/ignition/help` enforces its 2-slot cap (429),
+    //    and cancels cleanly.
+    let local_ckpt = models_dir.join("Qwen3.8-27B");
+    std::fs::create_dir_all(&local_ckpt).unwrap();
+    std::fs::write(local_ckpt.join("config.json"), b"{}").unwrap();
+
     std::fs::write(&slow_flag, b"1").unwrap();
     let (st, slow_started) = post_json(
         &r,
         "/api/catalog/ignition/build",
         &admin_key,
-        &format!(r#"{{"node":"{local_node}","model":"qwen3.8-27b"}}"#),
+        &format!(
+            r#"{{"node":"{local_node}","model":"{}"}}"#,
+            local_ckpt.display()
+        ),
     )
     .await;
     assert_eq!(st, StatusCode::ACCEPTED, "{slow_started}");
@@ -1515,6 +1525,47 @@ exit 0
         matches!(start_err, crate::control::Refusal::State(ref m) if m.contains("Ignition")),
         "expected Ignition refusal, got {start_err:?}"
     );
+
+    // Non-forced maintenance cluster-idle check must refuse while Ignition is active.
+    let idle_err = crate::maint::check_cluster_idle(&app, false, "upgrade")
+        .expect_err("check_cluster_idle must refuse while Ignition is running");
+    assert!(
+        format!("{idle_err:?}").contains("Ignition"),
+        "expected Ignition idle refusal, got {idle_err:?}"
+    );
+
+    // Deleting the local checkpoint directory being read by Ignition must refuse with 409.
+    let (st, del_busy) = post_json(
+        &r,
+        "/api/models/delete",
+        &admin_key,
+        r#"{"dir_name":"Qwen3.8-27B","target":"models","confirm":true}"#,
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT, "{del_busy}");
+
+    // Removing a core on the node running Ignition must refuse with 409.
+    let (st, rm_busy) = post_json(
+        &r,
+        "/api/cores/remove",
+        &admin_key,
+        &format!(r#"{{"spec":"org/sample@main","nodes":["{local_node}"],"confirm":true}}"#),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT, "{rm_busy}");
+
+    // Concurrent `--help` cap returns 429 Too Many Requests when all permits are held.
+    {
+        let _p1 = app.catalog.ignition.help_semaphore().try_acquire().unwrap();
+        let _p2 = app.catalog.ignition.help_semaphore().try_acquire().unwrap();
+        let (st, body) = get_json(
+            &r,
+            "/api/catalog/ignition/help?model=qwen3.8-27b&kind=llm",
+            Some(&read_key),
+        )
+        .await;
+        assert_eq!(st, StatusCode::TOO_MANY_REQUESTS, "{body}");
+    }
 
     let (st, _) = post_json(&r, "/api/catalog/ignition/cancel", &admin_key, "{}").await;
     assert_eq!(st, StatusCode::ACCEPTED);

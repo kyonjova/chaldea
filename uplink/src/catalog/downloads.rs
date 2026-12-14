@@ -13,6 +13,7 @@ pub(super) fn is_valid_hf_repo(repo: &str) -> bool {
         s != "."
             && s != ".."
             && !s.starts_with('-')
+            && !s.starts_with('.')
             && s.bytes()
                 .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
     };
@@ -43,168 +44,51 @@ pub(super) fn is_valid_dir_name(name: &str) -> bool {
 }
 
 impl CatalogState {
-    /// Load any persisted download/staging job snapshot from `state_directory/download-job.json`.
-    /// Any job that was `"running"` when Uplink exited is reconciled to `"failed"`
-    /// (`"interrupted by Uplink restart before completion"`) and recorded in history.
+    /// Load any persisted download/staging and Ignition job snapshots from `state_directory`.
+    /// Any job that was `"running"` when Uplink exited is reconciled to `"failed"`.
     pub fn open(state_directory: &Path) -> Self {
-        let persist_path = state_directory.join("download-job.json");
-        let mut inner = DownloadInner::default();
-
-        if let Ok(raw) = fs::read_to_string(&persist_path) {
-            match serde_json::from_str::<PersistedDownloads>(&raw) {
-                Ok(mut persisted) => {
-                    let mut next_id = persisted.next_id;
-                    if let Some(cur) = &persisted.current {
-                        next_id = next_id.max(cur.id);
-                    }
-                    for h in &persisted.history {
-                        next_id = next_id.max(h.id);
-                    }
-                    persisted.history.truncate(MAX_HISTORY);
-                    let mut changed = false;
-                    if let Some(cur) = persisted.current.as_mut()
-                        && cur.state == DownloadState::Running
-                    {
-                        cur.state = DownloadState::Failed;
-                        cur.finished_at = Some(now_millis());
-                        cur.error =
-                            Some("interrupted by Uplink restart before completion".to_owned());
-                        if cur.log.len() >= MAX_DOWNLOAD_LOG_LINES {
-                            cur.log.remove(0);
-                        }
-                        cur.log.push(
-                            "[chaldea] interrupted: Uplink restarted before download completed"
-                                .to_owned(),
-                        );
-                        persisted.history.insert(0, cur.clone());
-                        persisted.history.truncate(MAX_HISTORY);
-                        changed = true;
-                    }
-                    inner.next_id = next_id;
-                    inner.current = persisted.current;
-                    inner.history = persisted.history;
-                    if changed {
-                        let snap = PersistedDownloads {
-                            next_id: inner.next_id,
-                            current: inner.current.clone(),
-                            history: inner.history.clone(),
-                        };
-                        if let Err(err) =
-                            crate::config::write_atomic_json_0600(&persist_path, &snap)
-                        {
-                            tracing::warn!(
-                                path = %persist_path.display(),
-                                error = %err,
-                                "failed to persist reconciled download-job.json"
-                            );
-                        }
-                    }
-                }
-                Err(err) => {
-                    tracing::warn!(
-                        path = %persist_path.display(),
-                        error = %err,
-                        "could not parse persisted download-job.json"
-                    );
-                    if let Some(n) = crate::config::salvage_json_u64_field(&raw, "next_id") {
-                        inner.next_id = inner.next_id.max(n);
-                    }
-                    if let Some(id) = crate::config::salvage_json_u64_field(&raw, "id") {
-                        inner.next_id = inner.next_id.max(id);
-                    }
-                }
-            }
-        }
-
         Self {
             cache: tokio::sync::Mutex::new(None),
             core_cache: tokio::sync::Mutex::new(None),
-            downloads: Mutex::new(inner),
-            shell: crate::util::JobShell::new(Some(persist_path), 256),
+            downloads: PersistedJobSlot::open(
+                state_directory,
+                "download-job.json",
+                MAX_DOWNLOAD_LOG_LINES,
+                MAX_HISTORY,
+                "[chaldea] interrupted: Uplink restarted before download completed",
+            ),
             ignition: ignition_runner::IgnitionState::open(state_directory),
         }
-    }
-
-    pub(super) fn persist_latest(&self) {
-        self.shell.persist("download-job.json", || {
-            let inner = self.downloads.lock().unwrap_or_else(|e| e.into_inner());
-            Some(PersistedDownloads {
-                next_id: inner.next_id,
-                current: inner.current.clone(),
-                history: inner.history.clone(),
-            })
-        });
     }
 
     /// Reconcile any active download or Ignition job as interrupted right before Uplink shuts down.
     pub fn mark_shutdown_interrupted(&self) {
         self.ignition.mark_shutdown_interrupted();
-        let updated = {
-            let mut inner = self.downloads.lock().unwrap_or_else(|e| e.into_inner());
-            let Some(job) = inner
-                .current
-                .as_mut()
-                .filter(|j| j.state == DownloadState::Running)
-            else {
-                return;
-            };
-            job.state = DownloadState::Failed;
-            job.finished_at = Some(now_millis());
-            job.error = Some("interrupted by Uplink shutdown".to_owned());
-            let done = job.clone();
-            inner.history.insert(0, done);
-            inner.history.truncate(MAX_HISTORY);
-            inner.cancel_tx = None;
-            inner.lease = None;
-            true
-        };
-        if updated {
-            self.persist_latest();
-        }
+        self.downloads.mark_shutdown_interrupted(
+            "interrupted by Uplink shutdown",
+            "[chaldea] interrupted: Uplink shutting down",
+        );
     }
 
     pub fn download_snapshot(&self) -> (Option<DownloadJob>, Vec<DownloadJob>) {
-        let inner = self.downloads.lock().unwrap_or_else(|e| e.into_inner());
-        (inner.current.clone(), inner.history.clone())
+        self.downloads.snapshot()
     }
 
     pub fn subscribe_downloads(&self) -> broadcast::Receiver<DownloadEvent> {
-        self.shell.subscribe()
+        self.downloads.subscribe()
     }
 
     pub fn subscriber_count(&self) -> usize {
-        self.shell.subscriber_count()
+        self.downloads.subscriber_count()
     }
 
     pub fn cancel_download(&self, key: &str) -> Result<DownloadJob, CatalogError> {
-        let inner = self.downloads.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(job) = inner
-            .current
-            .as_ref()
-            .filter(|j| j.state == DownloadState::Running)
-        else {
-            return Err(CatalogError::Conflict(
-                "no download is currently running".into(),
-            ));
-        };
-        let snap = job.clone();
-        if let Some(tx) = &inner.cancel_tx {
-            let _ = tx.send(Some(key.to_owned()));
-        }
-        Ok(snap)
+        self.downloads
+            .cancel(key, "no download is currently running")
     }
 
     pub(super) fn push_download_line(&self, id: u64, line: String) {
-        {
-            let mut inner = self.downloads.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(job) = inner.current.as_mut().filter(|j| j.id == id) {
-                if job.log.len() >= MAX_DOWNLOAD_LOG_LINES {
-                    job.log.remove(0);
-                }
-                job.log.push(line.clone());
-            }
-        }
-        self.shell.emit(DownloadEvent::Line { job: id, line });
+        self.downloads.push_line(id, line);
     }
 
     pub(super) fn finish_download(
@@ -213,23 +97,11 @@ impl CatalogState {
         state: DownloadState,
         error: Option<String>,
     ) -> Option<DownloadJob> {
-        let snap = {
-            let mut inner = self.downloads.lock().unwrap_or_else(|e| e.into_inner());
-            let job = inner.current.as_mut().filter(|j| j.id == id)?;
-            job.state = state;
-            job.finished_at = Some(now_millis());
-            job.error = error;
-            let done = job.clone();
-            inner.history.insert(0, done.clone());
-            inner.history.truncate(MAX_HISTORY);
-            inner.cancel_tx = None;
-            inner.lease = None;
-            done
-        };
-        self.persist_latest();
-        self.shell
-            .emit(DownloadEvent::State(Box::new(snap.clone())));
-        Some(snap)
+        self.downloads.finish(id, |cur| {
+            cur.state = state;
+            cur.finished_at = Some(now_millis());
+            cur.error = error;
+        })
     }
 }
 
@@ -344,61 +216,46 @@ pub async fn start_download(
     } else {
         base_dir.join(&dir_name)
     };
-    let (cancel_tx, cancel_rx) = watch::channel(None);
-    let job = {
-        let mut inner = app
-            .catalog
-            .downloads
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        if let Some(cur) = inner
-            .current
-            .as_ref()
-            .filter(|j| j.state == DownloadState::Running)
-        {
-            return Err(CatalogError::Conflict(format!(
+    let (job, cancel_rx) = app.catalog.downloads.begin(
+        |cur| {
+            format!(
                 "download job {} ({}) is already running",
                 cur.id, cur.repository
-            )));
-        }
-        let lease = app
-            .fleet_lease
-            .try_acquire("download", format!("download {}", req.repository))
-            .map_err(|h| {
-                CatalogError::Conflict(format!("fleet is busy: {} ({})", h.owner, h.reason))
-            })?;
-        inner.next_id += 1;
-        let id = inner.next_id;
-        let job = DownloadJob {
-            id,
-            state: DownloadState::Running,
-            mode,
-            target: target_kind,
-            repository: req.repository,
-            revision: req.revision,
-            dir_name,
-            target_dir,
-            target_nodes: Vec::new(),
-            roce_flag: None,
-            roce_proxy: false,
-            transfer_streams: None,
-            source: req.source,
-            warnings: Vec::new(),
-            requested_by: key.to_owned(),
-            started_at: now_millis(),
-            finished_at: None,
-            error: None,
-            log: Vec::new(),
-        };
-        inner.current = Some(job.clone());
-        inner.cancel_tx = Some(cancel_tx);
-        inner.lease = Some(lease);
-        job
-    };
-    app.catalog.persist_latest();
-    app.catalog
-        .shell
-        .emit(DownloadEvent::State(Box::new(job.clone())));
+            )
+        },
+        |id| {
+            let lease = app
+                .fleet_lease
+                .try_acquire("download", format!("download {}", req.repository))
+                .map_err(|h| {
+                    CatalogError::Conflict(format!("fleet is busy: {} ({})", h.owner, h.reason))
+                })?;
+            Ok((
+                DownloadJob {
+                    id,
+                    state: DownloadState::Running,
+                    mode,
+                    target: target_kind,
+                    repository: req.repository,
+                    revision: req.revision,
+                    dir_name,
+                    target_dir,
+                    target_nodes: Vec::new(),
+                    roce_flag: None,
+                    roce_proxy: false,
+                    transfer_streams: None,
+                    source: req.source,
+                    warnings: Vec::new(),
+                    requested_by: key.to_owned(),
+                    started_at: now_millis(),
+                    finished_at: None,
+                    error: None,
+                    log: Vec::new(),
+                },
+                Some(lease),
+            ))
+        },
+    )?;
     audit_catalog(
         app,
         "download_requested",
@@ -490,65 +347,50 @@ pub async fn start_core_push(
     } else {
         core_dir_name(raw_core, &revision)
     };
-    let (cancel_tx, cancel_rx) = watch::channel(None);
     let initial_log: Vec<String> = push_warnings
         .iter()
         .map(|w| format!("[chaldea warning] {w}"))
         .collect();
-    let job = {
-        let mut inner = app
-            .catalog
-            .downloads
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        if let Some(cur) = inner
-            .current
-            .as_ref()
-            .filter(|j| j.state == DownloadState::Running)
-        {
-            return Err(CatalogError::Conflict(format!(
+    let (job, cancel_rx) = app.catalog.downloads.begin(
+        |cur| {
+            format!(
                 "download/stage job {} ({}) is already running",
                 cur.id, cur.repository
-            )));
-        }
-        let lease = app
-            .fleet_lease
-            .try_acquire("download", format!("orbit push {raw_core}"))
-            .map_err(|h| {
-                CatalogError::Conflict(format!("fleet is busy: {} ({})", h.owner, h.reason))
-            })?;
-        inner.next_id += 1;
-        let id = inner.next_id;
-        let job = DownloadJob {
-            id,
-            state: DownloadState::Running,
-            mode: DownloadMode::OrbitPush,
-            target: DownloadTarget::OrbitNodes,
-            repository: raw_core.to_owned(),
-            revision,
-            dir_name,
-            target_dir: PathBuf::from(format!("orbit:{}", clean_nodes.join(","))),
-            target_nodes: clean_nodes.clone(),
-            roce_flag: roce_flag.map(str::to_owned),
-            roce_proxy: req.roce_proxy.unwrap_or(false),
-            transfer_streams: req.transfer_streams,
-            source: Some("orbit_push".into()),
-            warnings: push_warnings,
-            requested_by: key.to_owned(),
-            started_at: now_millis(),
-            finished_at: None,
-            error: None,
-            log: initial_log,
-        };
-        inner.current = Some(job.clone());
-        inner.cancel_tx = Some(cancel_tx);
-        inner.lease = Some(lease);
-        job
-    };
-    app.catalog.persist_latest();
-    app.catalog
-        .shell
-        .emit(DownloadEvent::State(Box::new(job.clone())));
+            )
+        },
+        |id| {
+            let lease = app
+                .fleet_lease
+                .try_acquire("download", format!("orbit push {raw_core}"))
+                .map_err(|h| {
+                    CatalogError::Conflict(format!("fleet is busy: {} ({})", h.owner, h.reason))
+                })?;
+            Ok((
+                DownloadJob {
+                    id,
+                    state: DownloadState::Running,
+                    mode: DownloadMode::OrbitPush,
+                    target: DownloadTarget::OrbitNodes,
+                    repository: raw_core.to_owned(),
+                    revision,
+                    dir_name,
+                    target_dir: PathBuf::from(format!("orbit:{}", clean_nodes.join(","))),
+                    target_nodes: clean_nodes.clone(),
+                    roce_flag: roce_flag.map(str::to_owned),
+                    roce_proxy: req.roce_proxy.unwrap_or(false),
+                    transfer_streams: req.transfer_streams,
+                    source: Some("orbit_push".into()),
+                    warnings: push_warnings,
+                    requested_by: key.to_owned(),
+                    started_at: now_millis(),
+                    finished_at: None,
+                    error: None,
+                    log: initial_log,
+                },
+                Some(lease),
+            ))
+        },
+    )?;
     audit_catalog(
         app,
         "core_push_requested",
@@ -827,6 +669,25 @@ pub async fn delete_local_model(
                 })?,
         )
     };
+    // Refuse if an active Ignition core build is reading from this directory (checked after
+    // acquiring `FleetLease` on non-dry-run so a concurrent Ignition start cannot race it).
+    if let (Some(ign), _) = app.catalog.ignition.snapshot()
+        && ign.state == ignition_runner::IgnitionStateKind::Running
+    {
+        let ign_path = Path::new(&ign.model);
+        let matches_dir = ign_path == candidate
+            || ign_path.starts_with(&candidate)
+            || tokio::fs::canonicalize(ign_path)
+                .await
+                .ok()
+                .is_some_and(|p| p == canon_target || p.starts_with(&canon_target));
+        if matches_dir {
+            return Err(CatalogError::Conflict(format!(
+                "cannot delete '{}': Ignition build #{} on '{}' is reading from it",
+                req.dir_name, ign.id, ign.node
+            )));
+        }
+    }
     let ls = app.ls().await.map_err(|e| {
         CatalogError::Conflict(format!(
             "cannot verify running groups before deleting '{}': {}",
@@ -932,8 +793,5 @@ pub async fn delete_local_model(
 }
 
 pub fn download_event_to_json(ev: &DownloadEvent) -> (&'static str, Value) {
-    match ev {
-        DownloadEvent::Line { job, line } => ("line", json!({ "job": job, "line": line })),
-        DownloadEvent::State(job) => ("state", json!(job)),
-    }
+    job_slot_event_to_json(ev)
 }

@@ -1109,6 +1109,7 @@ export interface IgnitionValidateResponse {
 	fit_verdict: 'fits_single_node' | 'fits_multi_node' | 'tight' | 'exceeds_cluster' | 'unknown' | string;
 	tp_estimates?: IgnitionTpEstimate[];
 	local_checkpoint_dir?: string | null;
+	models_dir_shared?: boolean;
 	local_status: string;
 	installed_revision?: string | null;
 	local_config_sha256_match?: boolean | null;

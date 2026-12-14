@@ -1035,6 +1035,7 @@ async fn run_ups_unload(app: &Arc<App>) {
     // battery draw drops immediately and emergency unload is never blocked.
     let _ = app.control.cancel("ups-monitor");
     let _ = app.catalog.cancel_download("ups-monitor");
+    let _ = app.catalog.ignition.cancel("ups-monitor");
     let _ = app.bench.cancel("ups-monitor");
     let _ = app.flare_update.cancel("ups-monitor");
     let res = quiet_hours::unload_for_ups(app).await;
@@ -1087,6 +1088,7 @@ async fn run_ups_shutdown(
     // emergency shutdown, then dispatch via the internal UPS emergency path (C1 / H-1 / H-2).
     let _ = app.control.cancel("ups-monitor");
     let _ = app.catalog.cancel_download("ups-monitor");
+    let _ = app.catalog.ignition.cancel("ups-monitor");
     let _ = app.bench.cancel("ups-monitor");
     let _ = app.flare_update.cancel("ups-monitor");
     if let Err(err) = maint::request_ups_emergency_shutdown(app).await {

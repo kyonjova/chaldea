@@ -742,7 +742,11 @@ pub async fn inspect_hf_core_repo(app: &App, raw_url: &str) -> Result<Value, Cat
         .map(|m| m.keys().cloned().collect())
         .unwrap_or_default();
     all_nodes.sort();
-    let free_nodes = free_cluster_nodes(&app.store);
+    let active_ign = app.catalog.ignition.active_node();
+    let free_nodes: Vec<String> = free_cluster_nodes(&app.store)
+        .into_iter()
+        .filter(|n| active_ign.as_deref() != Some(n.as_str()))
+        .collect();
     let busy_nodes: Vec<String> = all_nodes
         .iter()
         .filter(|n| !free_nodes.contains(n))
@@ -815,21 +819,20 @@ pub async fn inspect_hf_core_repo(app: &App, raw_url: &str) -> Result<Value, Cat
     }))
 }
 
+pub(super) fn extract_node_mem_bytes(n: &Value) -> Option<u64> {
+    n["memory_total"]
+        .as_u64()
+        .or_else(|| n["gpus"][0]["memory_total"].as_u64())
+        .or_else(|| n["host"]["mem_total_bytes"].as_u64())
+        .or_else(|| n["memory"]["total"].as_u64())
+        .or_else(|| n["gpus"][0]["memory"]["total"].as_u64())
+        .filter(|&b| b > 0)
+}
+
 pub(super) fn extract_per_node_mem_bytes(live: &Value) -> Option<u64> {
-    live["nodes"].as_object().and_then(|nodes| {
-        nodes
-            .values()
-            .filter_map(|n| {
-                n["memory_total"]
-                    .as_u64()
-                    .or_else(|| n["gpus"][0]["memory_total"].as_u64())
-                    .or_else(|| n["host"]["mem_total_bytes"].as_u64())
-                    .or_else(|| n["memory"]["total"].as_u64())
-                    .or_else(|| n["gpus"][0]["memory"]["total"].as_u64())
-            })
-            .filter(|&b| b > 0)
-            .min()
-    })
+    live["nodes"]
+        .as_object()
+        .and_then(|nodes| nodes.values().filter_map(extract_node_mem_bytes).min())
 }
 
 /// Infer recommended tensor-parallel rank count for a FLARE core variant when the branch name

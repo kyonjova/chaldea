@@ -168,7 +168,8 @@ export interface JobStreamOptions<J extends JobStreamShape> {
 
 /**
  * Shared SSE subscriber for single-stream job endpoints (`/api/operation/stream`,
- * `/api/downloads/stream`, `/api/benchmark/stream`) emitting `state` and `{ id, line }` events.
+ * `/api/downloads/stream`, `/api/benchmark/stream`, `/api/catalog/ignition/stream`)
+ * emitting `state` and `{ id | job, line }` events.
  */
 export function subscribeJobStream<J extends JobStreamShape>(
 	options: JobStreamOptions<J>
@@ -184,9 +185,10 @@ export function subscribeJobStream<J extends JobStreamShape>(
 				options.setJob(job);
 				options.onState?.(job, prev);
 			}),
-			line: jsonEvent<{ id: number; line: string }>((payload) => {
+			line: jsonEvent<{ id?: number; job?: number; line: string }>((payload) => {
 				const cur = options.getJob();
-				if (cur && cur.id === payload.id) {
+				const eventId = payload.id ?? payload.job;
+				if (cur && eventId !== undefined && cur.id === eventId) {
 					options.setJob({
 						...cur,
 						log: appendBounded(cur.log ?? [], payload.line, cap)

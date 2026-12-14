@@ -331,36 +331,314 @@ pub struct DownloadJob {
     pub log: Vec<String>,
 }
 
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
-pub(super) struct PersistedDownloads {
-    #[serde(default)]
-    pub(super) next_id: u64,
-    #[serde(default)]
-    pub(super) current: Option<DownloadJob>,
-    #[serde(default)]
-    pub(super) history: Vec<DownloadJob>,
-}
-
 #[derive(Clone, Debug)]
-pub enum DownloadEvent {
+pub enum JobSlotEvent<J> {
     Line { job: u64, line: String },
-    State(Box<DownloadJob>),
+    State(Box<J>),
 }
 
-#[derive(Default)]
-pub(super) struct DownloadInner {
-    pub(super) next_id: u64,
-    pub(super) current: Option<DownloadJob>,
-    pub(super) history: Vec<DownloadJob>,
-    pub(super) cancel_tx: Option<watch::Sender<Option<String>>>,
-    pub(super) lease: Option<crate::api::FleetLeaseGuard>,
+pub type DownloadEvent = JobSlotEvent<DownloadJob>;
+
+pub fn job_slot_event_to_json<J: Serialize>(ev: &JobSlotEvent<J>) -> (&'static str, Value) {
+    match ev {
+        JobSlotEvent::Line { job, line } => ("line", json!({ "job": job, "line": line })),
+        JobSlotEvent::State(job) => ("state", json!(job)),
+    }
+}
+
+pub(super) trait TrackedJob: Clone + Serialize + for<'de> Deserialize<'de> {
+    fn id(&self) -> u64;
+    fn is_running(&self) -> bool;
+    fn log_mut(&mut self) -> &mut Vec<String>;
+    fn mark_interrupted(&mut self, reason: &str, log_line: &str);
+}
+
+impl TrackedJob for DownloadJob {
+    fn id(&self) -> u64 {
+        self.id
+    }
+    fn is_running(&self) -> bool {
+        self.state == DownloadState::Running
+    }
+    fn log_mut(&mut self) -> &mut Vec<String> {
+        &mut self.log
+    }
+    fn mark_interrupted(&mut self, reason: &str, log_line: &str) {
+        self.state = DownloadState::Failed;
+        self.finished_at = Some(now_millis());
+        self.error = Some(reason.to_owned());
+        self.log.push(log_line.to_owned());
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(bound(deserialize = "J: serde::Deserialize<'de>"))]
+struct PersistedSlot<J> {
+    #[serde(default)]
+    next_id: u64,
+    #[serde(default)]
+    current: Option<J>,
+    #[serde(default)]
+    history: Vec<J>,
+}
+
+struct SlotInner<J> {
+    next_id: u64,
+    current: Option<J>,
+    history: Vec<J>,
+    cancel_tx: Option<watch::Sender<Option<String>>>,
+    lease: Option<crate::api::FleetLeaseGuard>,
+}
+
+impl<J> Default for SlotInner<J> {
+    fn default() -> Self {
+        Self {
+            next_id: 0,
+            current: None,
+            history: Vec::new(),
+            cancel_tx: None,
+            lease: None,
+        }
+    }
+}
+
+/// Shared single-slot durable job tracker used by downloads/relocate and Ignition builds.
+/// Preserves strict lock ordering (`JobShell::persist_lock` -> `inner`) and atomic `0600` writes.
+pub(super) struct PersistedJobSlot<J: TrackedJob> {
+    inner: Mutex<SlotInner<J>>,
+    shell: crate::util::JobShell<JobSlotEvent<J>>,
+    filename: &'static str,
+    max_log_lines: usize,
+    max_history: usize,
+}
+
+impl<J: TrackedJob> PersistedJobSlot<J> {
+    pub(super) fn memory(filename: &'static str, max_log_lines: usize, max_history: usize) -> Self {
+        Self {
+            inner: Mutex::new(SlotInner::default()),
+            shell: crate::util::JobShell::new(None, 256),
+            filename,
+            max_log_lines,
+            max_history,
+        }
+    }
+
+    pub(super) fn open(
+        state_directory: &Path,
+        filename: &'static str,
+        max_log_lines: usize,
+        max_history: usize,
+        restart_log: &str,
+    ) -> Self {
+        let persist_path = state_directory.join(filename);
+        let mut inner = SlotInner::<J>::default();
+
+        if let Ok(raw) = fs::read_to_string(&persist_path) {
+            match serde_json::from_str::<PersistedSlot<J>>(&raw) {
+                Ok(mut persisted) => {
+                    let mut next_id = persisted.next_id;
+                    if let Some(cur) = &persisted.current {
+                        next_id = next_id.max(cur.id());
+                    }
+                    for h in &persisted.history {
+                        next_id = next_id.max(h.id());
+                    }
+                    persisted.history.truncate(max_history);
+                    let mut changed = false;
+                    if let Some(cur) = persisted.current.as_mut()
+                        && cur.is_running()
+                    {
+                        if cur.log_mut().len() >= max_log_lines {
+                            cur.log_mut().remove(0);
+                        }
+                        cur.mark_interrupted(
+                            "interrupted by Uplink restart before completion",
+                            restart_log,
+                        );
+                        persisted.history.insert(0, cur.clone());
+                        persisted.history.truncate(max_history);
+                        changed = true;
+                    }
+                    inner.next_id = next_id;
+                    inner.current = persisted.current;
+                    inner.history = persisted.history;
+                    if changed {
+                        let snap = PersistedSlot {
+                            next_id: inner.next_id,
+                            current: inner.current.clone(),
+                            history: inner.history.clone(),
+                        };
+                        if let Err(err) =
+                            crate::config::write_atomic_json_0600(&persist_path, &snap)
+                        {
+                            tracing::warn!(
+                                path = %persist_path.display(),
+                                error = %err,
+                                "failed to persist reconciled {filename}"
+                            );
+                        }
+                    }
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        path = %persist_path.display(),
+                        error = %err,
+                        "could not parse persisted {filename}"
+                    );
+                    if let Some(n) = crate::config::salvage_json_u64_field(&raw, "next_id") {
+                        inner.next_id = inner.next_id.max(n);
+                    }
+                    if let Some(id) = crate::config::salvage_json_u64_field(&raw, "id") {
+                        inner.next_id = inner.next_id.max(id);
+                    }
+                }
+            }
+        }
+
+        Self {
+            inner: Mutex::new(inner),
+            shell: crate::util::JobShell::new(Some(persist_path), 256),
+            filename,
+            max_log_lines,
+            max_history,
+        }
+    }
+
+    pub(super) fn persist_latest(&self) {
+        self.shell.persist(self.filename, || {
+            let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            Some(PersistedSlot {
+                next_id: inner.next_id,
+                current: inner.current.clone(),
+                history: inner.history.clone(),
+            })
+        });
+    }
+
+    pub(super) fn mark_shutdown_interrupted(&self, reason: &str, log_line: &str) {
+        let updated = {
+            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let snap = if let Some(cur) = inner.current.as_mut()
+                && cur.is_running()
+            {
+                if cur.log_mut().len() >= self.max_log_lines {
+                    cur.log_mut().remove(0);
+                }
+                cur.mark_interrupted(reason, log_line);
+                Some(cur.clone())
+            } else {
+                None
+            };
+            if let Some(snap) = snap {
+                if let Some(tx) = inner.cancel_tx.take() {
+                    let _ = tx.send(Some("uplink-shutdown".to_owned()));
+                }
+                inner.lease = None;
+                inner.history.insert(0, snap.clone());
+                inner.history.truncate(self.max_history);
+                Some(snap)
+            } else {
+                None
+            }
+        };
+        if let Some(job) = updated {
+            self.persist_latest();
+            self.shell.emit(JobSlotEvent::State(Box::new(job)));
+        }
+    }
+
+    pub(super) fn snapshot(&self) -> (Option<J>, Vec<J>) {
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        (inner.current.clone(), inner.history.clone())
+    }
+
+    pub(super) fn subscribe(&self) -> broadcast::Receiver<JobSlotEvent<J>> {
+        self.shell.subscribe()
+    }
+
+    pub(super) fn subscriber_count(&self) -> usize {
+        self.shell.subscriber_count()
+    }
+
+    pub(super) fn begin(
+        &self,
+        busy_err: impl FnOnce(&J) -> String,
+        create: impl FnOnce(u64) -> Result<(J, Option<crate::api::FleetLeaseGuard>), CatalogError>,
+    ) -> Result<(J, watch::Receiver<Option<String>>), CatalogError> {
+        let (cancel_tx, cancel_rx) = watch::channel(None);
+        let job = {
+            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(cur) = inner.current.as_ref().filter(|j| j.is_running()) {
+                return Err(CatalogError::Conflict(busy_err(cur)));
+            }
+            let next_id = inner.next_id + 1;
+            let (job, lease) = create(next_id)?;
+            inner.next_id = next_id;
+            inner.current = Some(job.clone());
+            inner.cancel_tx = Some(cancel_tx);
+            inner.lease = lease;
+            job
+        };
+        self.persist_latest();
+        self.shell.emit(JobSlotEvent::State(Box::new(job.clone())));
+        Ok((job, cancel_rx))
+    }
+
+    pub(super) fn push_line(&self, job_id: u64, line: String) {
+        {
+            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(cur) = inner.current.as_mut()
+                && cur.id() == job_id
+            {
+                if cur.log_mut().len() >= self.max_log_lines {
+                    cur.log_mut().remove(0);
+                }
+                cur.log_mut().push(line.clone());
+            }
+        }
+        self.shell.emit(JobSlotEvent::Line { job: job_id, line });
+    }
+
+    pub(super) fn finish(&self, job_id: u64, mutate: impl FnOnce(&mut J)) -> Option<J> {
+        let finished = {
+            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let snap = {
+                let cur = inner.current.as_mut()?;
+                if cur.id() != job_id || !cur.is_running() {
+                    return None;
+                }
+                mutate(cur);
+                cur.clone()
+            };
+            inner.cancel_tx = None;
+            inner.lease = None;
+            inner.history.insert(0, snap.clone());
+            inner.history.truncate(self.max_history);
+            Some(snap)
+        };
+        if let Some(job) = finished.clone() {
+            self.persist_latest();
+            self.shell.emit(JobSlotEvent::State(Box::new(job)));
+        }
+        finished
+    }
+
+    pub(super) fn cancel(&self, key: &str, idle_msg: &str) -> Result<J, CatalogError> {
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(cur) = inner.current.as_ref().filter(|j| j.is_running()) else {
+            return Err(CatalogError::Conflict(idle_msg.to_owned()));
+        };
+        if let Some(tx) = inner.cancel_tx.as_ref() {
+            let _ = tx.send(Some(key.to_owned()));
+        }
+        Ok(cur.clone())
+    }
 }
 
 pub struct CatalogState {
     pub(super) cache: tokio::sync::Mutex<Option<CachedFetch>>,
     pub(super) core_cache: tokio::sync::Mutex<Option<CachedCoreCatalog>>,
-    pub(super) downloads: Mutex<DownloadInner>,
-    pub(super) shell: crate::util::JobShell<DownloadEvent>,
+    pub(super) downloads: PersistedJobSlot<DownloadJob>,
     pub ignition: ignition_runner::IgnitionState,
 }
 
@@ -369,8 +647,11 @@ impl Default for CatalogState {
         Self {
             cache: tokio::sync::Mutex::new(None),
             core_cache: tokio::sync::Mutex::new(None),
-            downloads: Mutex::new(DownloadInner::default()),
-            shell: crate::util::JobShell::new(None, 256),
+            downloads: PersistedJobSlot::memory(
+                "download-job.json",
+                MAX_DOWNLOAD_LOG_LINES,
+                MAX_HISTORY,
+            ),
             ignition: ignition_runner::IgnitionState::default(),
         }
     }
@@ -381,6 +662,7 @@ pub enum CatalogError {
     BadRequest(String),
     Conflict(String),
     NotFound(String),
+    TooManyRequests(String),
     Internal(String),
 }
 

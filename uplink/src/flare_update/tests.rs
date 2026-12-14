@@ -340,6 +340,11 @@ fn phase_args_gate_recipes_and_diffusion_by_scope_and_role() {
 
         let i = install_phase_args(&target, role);
         assert_eq!(
+            flag_value(&i, "--update-recipes"),
+            Some(if exp_rec { "1" } else { "0" })
+        );
+        assert_eq!(flag_value(&i, "--recipes-dir").is_some(), exp_rec);
+        assert_eq!(
             flag_value(&i, "--update-diffusion-recipes"),
             Some(if exp_diff { "1" } else { "0" })
         );

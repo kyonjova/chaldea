@@ -301,8 +301,44 @@ impl Control {
         warning: Option<String>,
         key: &str,
     ) -> Result<(Operation, CancelRx), Refusal> {
-        self.begin_with_lease_inner(app, kind, group, stops, initial_phase, warning, key, false)
-            .map(|(op, rx, _)| (op, rx))
+        self.begin_with_lease_inner(
+            app,
+            kind,
+            group,
+            stops,
+            initial_phase,
+            warning,
+            key,
+            false,
+            None,
+        )
+        .map(|(op, rx, _)| (op, rx))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn begin_with_lease_for_nodes(
+        &self,
+        app: &App,
+        kind: OperationKind,
+        group: &str,
+        stops: Vec<String>,
+        initial_phase: OperationPhase,
+        warning: Option<String>,
+        key: &str,
+        target_nodes: &[String],
+    ) -> Result<(Operation, CancelRx), Refusal> {
+        self.begin_with_lease_inner(
+            app,
+            kind,
+            group,
+            stops,
+            initial_phase,
+            warning,
+            key,
+            false,
+            Some(target_nodes),
+        )
+        .map(|(op, rx, _)| (op, rx))
     }
 
     /// Insert a new `Running` operation into `state`, release the mutex, persist to disk, and
@@ -393,6 +429,7 @@ impl Control {
         warning: Option<String>,
         key: &str,
         preempt_lease: bool,
+        target_nodes: Option<&[String]>,
     ) -> Result<(Operation, CancelRx, Option<crate::api::FleetLeaseHolder>), Refusal> {
         let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(running) = state
@@ -434,6 +471,16 @@ impl Control {
                 })?;
             (guard, None)
         };
+        // Check active Ignition node strictly AFTER acquiring FleetLease (closes TOCTOU against
+        // `start_ignition_build`, which re-checks `fleet_lease` inside `ignition.inner` lock).
+        if let Some(req_nodes) = target_nodes
+            && let Some(ign_node) = app.catalog.ignition.active_node()
+            && (req_nodes.is_empty() || req_nodes.iter().any(|n| n == &ign_node))
+        {
+            return Err(Refusal::State(format!(
+                "node '{ign_node}' is currently running an Ignition core build; wait for it to finish or cancel it first"
+            )));
+        }
         let (operation, rx) = self.insert_and_publish(
             state,
             kind,

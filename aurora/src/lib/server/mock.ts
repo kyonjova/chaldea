@@ -667,6 +667,19 @@ class MockCluster {
 		return null;
 	}
 
+	private ignitionOverlapError(targetName: string): Response | null {
+		const activeNode = this.currentIgn?.state === 'running' ? this.currentIgn.node : null;
+		if (!activeNode) return null;
+		const target = this.customGroups.find((g) => g.name === targetName);
+		if (target && target.nodes.includes(activeNode)) {
+			return jsonRes(
+				{ error: `Spark '${activeNode}' is busy running an Ignition core build` },
+				409
+			);
+		}
+		return null;
+	}
+
 	private overlappingHolders(targetName: string): string[] {
 		const target = this.customGroups.find((g) => g.name === targetName);
 		if (!target) return [];
@@ -872,6 +885,8 @@ class MockCluster {
 			const targetName = body.to ?? '';
 			const def = GROUP_DEFS.find((g) => g.name === targetName);
 			if (!def) return jsonRes({ error: `unknown group '${targetName}'` }, 404);
+			const ignErr = this.ignitionOverlapError(targetName);
+			if (ignErr) return ignErr;
 
 			const holders = this.overlappingHolders(targetName);
 			for (const h of holders) {
@@ -917,6 +932,8 @@ class MockCluster {
 				if (this.running.has(groupName)) {
 					return jsonRes({ error: `group '${groupName}' is already running` }, 409);
 				}
+				const ignErr = this.ignitionOverlapError(groupName);
+				if (ignErr) return ignErr;
 				const holders = this.overlappingHolders(groupName);
 				if (holders.length > 0) {
 					return jsonRes(
@@ -2054,7 +2071,11 @@ class MockCluster {
 				});
 			}
 			const kind = hit.modality === 'diffusion' || hit.modality === 'omni' ? 'diffusion' : 'llm';
-			const reqRev = body.revision?.trim() || (query.includes('@') ? query.split('@')[1] : undefined);
+			const treeMatch = query.match(/\/tree\/([^/?#]+)/);
+			const reqRev =
+				body.revision?.trim() ||
+				(query.includes('@') ? query.split('@')[1] : undefined) ||
+				(treeMatch ? decodeURIComponent(treeMatch[1]) : undefined);
 			const revMatches = !reqRev || reqRev.toLowerCase() === hit.revision.toLowerCase();
 			const supportsSingle = hit.tp_sizes.length === 0 || hit.tp_sizes.includes(1);
 			const matchObj = {
@@ -2077,6 +2098,8 @@ class MockCluster {
 				supports_single_node: supportsSingle
 			};
 			const recTp = supportsSingle ? 1 : (hit.tp_sizes[0] ?? 4);
+			const usableNodeMem = Math.round(128 * 0.85 * GIB);
+			const roceFlag = recTp === NODE_NAMES.length && recTp > 2 ? ' --roce-ring' : '';
 			return jsonRes({
 				query,
 				repository: hit.repository,
@@ -2097,18 +2120,24 @@ class MockCluster {
 				cluster_platform: 'gb10',
 				recommended_tp: recTp,
 				fit_verdict: supportsSingle ? 'fits_single_node' : 'fits_multi_node',
-				tp_estimates: (hit.tp_sizes.length ? hit.tp_sizes : [1]).map((tp) => ({
-					tp_size: tp,
-					device_bytes_per_rank: hit.device_bytes ? Math.ceil(hit.device_bytes / tp) : null,
-					estimated_peak_per_rank: hit.device_bytes ? Math.ceil((hit.device_bytes / tp) * 1.15) : null,
-					usable_node_mem_bytes: Math.round(128 * 0.85 * GIB),
-					verdict: tp <= nodes.length ? 'fits' : 'exceeds_cluster',
-					supported_by_recipe: true,
-					single_node_managed: tp === 1
-				})),
+				tp_estimates: (hit.tp_sizes.length ? hit.tp_sizes : [1]).map((tp) => {
+					const devPerRank = hit.device_bytes ? Math.ceil(hit.device_bytes / tp) : null;
+					const peakPerRank = devPerRank ? Math.ceil(devPerRank * 1.15) : null;
+					return {
+						tp_size: tp,
+						device_bytes_per_rank: devPerRank,
+						estimated_peak_per_rank: peakPerRank,
+						usable_node_mem_bytes: usableNodeMem,
+						headroom_bytes_per_rank: peakPerRank != null ? usableNodeMem - peakPerRank : null,
+						verdict: tp <= nodes.length ? 'fits' : 'exceeds_cluster',
+						supported_by_recipe: true,
+						single_node_managed: tp === 1
+					};
+				}),
 				local_checkpoint_dir: hit.local_status === 'up_to_date' ? hit.target_dir : null,
 				local_status: hit.local_status,
 				installed_revision: hit.installed_revision ?? null,
+				models_dir_shared: true,
 				default_single_node_command: supportsSingle
 					? `${kind === 'diffusion' ? 'ignition-diffusion' : 'ignition'} export ${hit.alias} --gpus 0 --verbose`
 					: null,
@@ -2119,7 +2148,7 @@ class MockCluster {
 								rank0_node: NODE_NAMES[0],
 								peer_nodes: NODE_NAMES.slice(1, recTp),
 								rendezvous: '192.0.2.10:29500',
-								rank0_command: `ignition export ${hit.alias} --ranks ${recTp} --rendezvous 192.0.2.10:29500 --gpus 0 --roce-ring --verbose`,
+								rank0_command: `ignition export ${hit.alias} --ranks ${recTp} --rendezvous 192.0.2.10:29500 --gpus 0${roceFlag} --verbose`,
 								peer_commands: NODE_NAMES.slice(1, recTp).map((n, idx) => ({
 									node: n,
 									rank: idx + 1,
@@ -2160,6 +2189,17 @@ class MockCluster {
 				node?: string;
 				model?: string;
 				kind?: 'llm' | 'diffusion';
+				gpus?: string;
+				repo_id?: string;
+				max_concurrency?: number;
+				prefill_chunk_size?: number;
+				autotune_effort?: string;
+				compile_workers?: number;
+				lock_gpu_clocks?: boolean;
+				reuse_weights?: boolean;
+				no_weights?: boolean;
+				verbose?: boolean;
+				extra_args?: string[];
 			};
 			if (this.currentIgn?.state === 'running') {
 				return jsonRes({ error: `Ignition job #${this.currentIgn.id} is already running` }, 409);
@@ -2167,8 +2207,41 @@ class MockCluster {
 			const model = (body.model ?? '').trim();
 			if (!model) return jsonRes({ error: 'model is required' }, 400);
 			const node = (body.node ?? NODE_NAMES[0]).trim();
+			if (!NODE_NAMES.includes(node as (typeof NODE_NAMES)[number])) {
+				return jsonRes({ error: `unknown target Spark '${node}'` }, 400);
+			}
+			const busyGroups = [...this.running.keys()].filter((g) => {
+				const def = this.customGroups.find((d) => d.name === g);
+				return !def || def.nodes.includes(node);
+			});
+			if (busyGroups.length > 0) {
+				return jsonRes(
+					{ error: `Spark '${node}' is busy running ${busyGroups.join(', ')}; pick an idle Spark or stop groups first` },
+					409
+				);
+			}
 			const kind = body.kind === 'diffusion' ? 'diffusion' : 'llm';
 			const bin = kind === 'diffusion' ? 'ignition-diffusion' : 'ignition';
+			const args = ['export', model, '--gpus', body.gpus?.trim() || '0'];
+			if (body.repo_id?.trim()) args.push('--repo-id', body.repo_id.trim());
+			if (body.max_concurrency != null) args.push('--max-concurrency', String(body.max_concurrency));
+			if (body.prefill_chunk_size != null) {
+				args.push('--prefill-chunk-size', String(body.prefill_chunk_size));
+			}
+			if (body.autotune_effort && body.autotune_effort !== 'default') {
+				args.push('--autotune-effort', body.autotune_effort);
+			}
+			if (body.compile_workers != null) args.push('--compile-workers', String(body.compile_workers));
+			if (body.lock_gpu_clocks) args.push('--lock-gpu-clocks');
+			if (body.reuse_weights) args.push('--reuse-weights');
+			if (body.no_weights) args.push('--no-weights');
+			if (body.verbose ?? true) args.push('--verbose');
+			if (Array.isArray(body.extra_args)) {
+				for (const tok of body.extra_args) {
+					if (typeof tok === 'string' && tok.trim()) args.push(tok.trim());
+				}
+			}
+			const command = `${bin} ${args.join(' ')}`;
 			const job: IgnitionJob = {
 				id: this.ignSeq++,
 				state: 'running',
@@ -2177,13 +2250,13 @@ class MockCluster {
 				model,
 				node,
 				is_controller: node === NODE_NAMES[0],
-				command: `${bin} export ${model} --gpus 0 --verbose`,
-				args: ['export', model, '--gpus', '0', '--verbose'],
+				command,
+				args,
 				requested_by: 'operator',
 				started_at: Date.now(),
 				finished_at: null,
 				error: null,
-				log: [`[chaldea] starting Ignition build #${this.ignSeq - 1} on ${node}: ${bin} export ${model} --gpus 0 --verbose`]
+				log: [`[chaldea] starting Ignition build #${this.ignSeq - 1} on ${node}: ${command}`]
 			};
 			this.currentIgn = job;
 			this.ignCancelRequested = false;
@@ -3225,7 +3298,7 @@ class MockCluster {
 				return;
 			}
 			job.log = [...(job.log ?? []), line];
-			this.emitDl('line', { id: job.id, line });
+			this.emitDl('line', { job: job.id, line });
 			await new Promise((r) => setTimeout(r, 500));
 		}
 		job.state = 'succeeded';

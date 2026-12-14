@@ -48,6 +48,7 @@ impl From<CatalogError> for ApiError {
             CatalogError::BadRequest(msg) => Self(StatusCode::BAD_REQUEST, msg),
             CatalogError::Conflict(msg) => Self(StatusCode::CONFLICT, msg),
             CatalogError::NotFound(msg) => Self(StatusCode::NOT_FOUND, msg),
+            CatalogError::TooManyRequests(msg) => Self(StatusCode::TOO_MANY_REQUESTS, msg),
             CatalogError::Internal(msg) => Self(StatusCode::INTERNAL_SERVER_ERROR, msg),
         }
     }
@@ -603,6 +604,21 @@ pub(super) async fn remove_core(
             ),
         ));
     }
+    if let Some(ign_node) = app.catalog.ignition.active_node() {
+        let hits_ign = if valid_nodes.is_empty() {
+            crate::sys::is_local_node(&ign_node)
+        } else {
+            valid_nodes.iter().any(|n| n == &ign_node)
+        };
+        if hits_ign {
+            return Err(ApiError(
+                StatusCode::CONFLICT,
+                format!(
+                    "cannot remove cached core '{spec}' on '{ign_node}' while an Ignition build is active there"
+                ),
+            ));
+        }
+    }
     let mut args = vec!["models".into(), "remove".into(), spec.to_owned()];
     if req.clear_default {
         args.push("--clear-default".into());
@@ -784,6 +800,21 @@ pub(super) async fn gc_cores(
                     active.join(", ")
                 ),
             ));
+        }
+        if let Some(ign_node) = app.catalog.ignition.active_node() {
+            let hits_ign = if valid_nodes.is_empty() {
+                crate::sys::is_local_node(&ign_node)
+            } else {
+                valid_nodes.iter().any(|n| n == &ign_node)
+            };
+            if hits_ign {
+                return Err(ApiError(
+                    StatusCode::CONFLICT,
+                    format!(
+                        "cannot prune core cache on '{ign_node}' while an Ignition build is active there"
+                    ),
+                ));
+            }
         }
     }
     let mut args = vec!["models".into(), "gc".into(), "--json".into()];

@@ -1,7 +1,7 @@
 # Chaldea TODO
 
 Design and the reasons behind it: [docs/design.md](docs/design.md). Uplink
-usage: [uplink/README.md](uplink/README.md). Updated 2026-12-13.
+usage: [uplink/README.md](uplink/README.md). Updated 2026-12-14.
 
 ## State
 
@@ -15,7 +15,7 @@ OpenAI router (LLM + diffusion/omni + on-demand dormant model hotswap +
 gateway webhooks), the event stream, start/stop/switch/fleet-down, operation
 status/cancellation, ComfyUI/auxiliary services and full-stack control,
 `astrolabe` benchmarks (including NVIDIA SPEED-Bench), recipe/core catalog +
-downloads, fleet OS & HyperFlare maintenance, Quiet Hours, and a launch's log
+downloads + single-node Ignition core builder, fleet OS & HyperFlare maintenance, Quiet Hours, and a launch's log
 stream. `chaldea top` provides a Corona-inspired multi-node terminal cockpit
 over Uplink with interactive model switching, auxiliary services, benchmarks,
 theme picker, cancellation, and live log streaming.

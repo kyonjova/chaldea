@@ -210,7 +210,7 @@ Each completed run populates `parsed` (`smoke`, `prefill`, `decode`, `mixed`, `t
 | `/api/maintenance/dismiss`, `/cancel` | `POST` | Dismisses the reboot gate without rebooting, or cancels an active upgrade / post-reboot verification. |
 | `/api/maintenance/stream` | `GET` | **SSE (`state`, `line`).** Per-node live upgrade logs (`{ job, node, line }`). |
 
-> **Durable job state (`state_dir`, mode `0600`):** Maintenance (`maintenance.json`), Fleet HyperFlare updates (`flare-update-job.json`), and catalog downloads (`download-job.json`) persist state transitions atomically alongside `last-operation.json`. On Uplink restart, interrupted active jobs reconcile cleanly to `failed`, `awaiting_reboot` is preserved, `shutting_down_controller` reconciles to `succeeded`, and `rebooting_controller`/`verifying_reboot` automatically resumes post-reboot readiness verification.
+> **Durable job state (`state_dir`, mode `0600`):** Maintenance (`maintenance.json`), Fleet HyperFlare updates (`flare-update-job.json`), catalog downloads (`download-job.json`), and Ignition core builds (`ignition-job.json`) persist state transitions atomically alongside `last-operation.json`. On Uplink restart, interrupted active jobs reconcile cleanly to `failed`, `awaiting_reboot` is preserved, `shutting_down_controller` reconciles to `succeeded`, and `rebooting_controller`/`verifying_reboot` automatically resumes post-reboot readiness verification.
 >
 > **Post-reboot verification (`[maintenance]`):** `verify_reboot_timeout_seconds` (default `300`, `0` disables) and `verify_reboot_poll_seconds` (default `5`, clamped to `1..=min(timeout, 60)`). By default Uplink reads `/proc/sys/kernel/random/boot_id` and `/proc/uptime` locally on the controller and over SSH on peers. An optional `verify_boot_cmd = ["/path/to/probe"]` receives `<node>` as its final argument and must print line 1 = boot ID and line 2 = uptime in decimal seconds (used as fallback evidence if no pre-reboot `boot_id` baseline was captured; without either a changed `boot_id` or bounded uptime, verification fails closed rather than false-positiving).
 
@@ -262,7 +262,7 @@ Two-stage atomic rollout (`resolving` → `building` all Sparks in parallel → 
 
 | Route | Method | Description |
 |---|---|---|
-| `/api/audit?limit=100&category=...&event=...&count_total=1` | `GET` | Recent operator actions from `audit.jsonl`, newest first (up to 500). Filterable by `category` (`auth`, `control`, `schedule`, `ups`, `gateway`, `maintenance`, `downloads`, `benchmarks`, `cores`, `services`, `notify`) and `event` substring. Stops scanning rotated archives once `limit` is reached (`"truncated": true`, `"total": null`); pass `count_total=1` for an exact full-archive `total`. |
+| `/api/audit?limit=100&category=...&event=...&count_total=1` | `GET` | Recent operator actions from `audit.jsonl`, newest first (up to 500). Filterable by `category` (`auth`, `control`, `schedule`, `ups`, `gateway`, `maintenance`, `downloads`, `catalog`, `benchmarks`, `cores`, `services`, `notify`) and `event` substring. Stops scanning rotated archives once `limit` is reached (`"truncated": true`, `"total": null`); pass `count_total=1` for an exact full-archive `total`. |
 | `/api/audit/stream?category=...&event=...` | `GET` | **SSE (`entry`).** Streams operator actions in real time as they happen. |
 
 ---
@@ -437,6 +437,14 @@ Response (`201 Created`):
 
   event: line
   data: {"id":4,"line":"[rank 0 spark-0] Loading weights..."}
+  ```
+- **`GET /api/downloads/stream`** & **`GET /api/catalog/ignition/stream`**:
+  ```text
+  event: state
+  data: {"id":2,"state":"running","model":"qwen3.8-27b","node":"spark-3"}
+
+  event: line
+  data: {"job":2,"line":"[chaldea] local binary: /home/operator/.local/bin/ignition"}
   ```
 - **`GET /api/maintenance/stream`**:
   ```text

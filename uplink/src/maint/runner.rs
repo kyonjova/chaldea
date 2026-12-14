@@ -127,6 +127,11 @@ pub(crate) fn check_cluster_idle(app: &App, force: bool, action: &str) -> Result
             "a download or core push is currently running; wait or cancel it before {action}, or pass force=true"
         )));
     }
+    if let Some(ref ign_node) = snap.ignition_node {
+        return Err(MaintError::Conflict(format!(
+            "an Ignition core build is currently running on '{ign_node}'; wait or cancel it before {action}, or pass force=true"
+        )));
+    }
     Ok(())
 }
 
@@ -254,11 +259,20 @@ pub async fn start_update(
     let job = app
         .maint
         .begin_upgrade_job(initial_state, key, order, nodes, cancel_tx, || {
-            app.fleet_lease
+            let guard = app
+                .fleet_lease
                 .try_acquire("maintenance", "fleet upgrade")
                 .map_err(|h| {
                     MaintError::Conflict(format!("fleet is busy: {} ({})", h.owner, h.reason))
-                })
+                })?;
+            if !req.force
+                && let Some(ign_node) = app.catalog.ignition.active_node()
+            {
+                return Err(MaintError::Conflict(format!(
+                    "an Ignition core build is currently running on '{ign_node}'; wait or cancel it before running OS/firmware maintenance, or pass force=true"
+                )));
+            }
+            Ok(guard)
         })?;
     app.maint.persist_latest();
     app.maint.emit_state(&job);
@@ -431,6 +445,14 @@ async fn dispatch_power(
                                 h.owner, h.reason
                             ))
                         })?;
+                    if !req.force
+                        && let Some(ign_node) = app.catalog.ignition.active_node()
+                    {
+                        return Err(MaintError::Conflict(format!(
+                            "an Ignition core build is currently running on '{ign_node}'; wait or cancel it before {}, or pass force=true",
+                            action.label()
+                        )));
+                    }
                     (guard, None)
                 };
                 job.kind = action.job_kind();
@@ -471,6 +493,14 @@ async fn dispatch_power(
                                 h.owner, h.reason
                             ))
                         })?;
+                    if !req.force
+                        && let Some(ign_node) = app.catalog.ignition.active_node()
+                    {
+                        return Err(MaintError::Conflict(format!(
+                            "an Ignition core build is currently running on '{ign_node}'; wait or cancel it before {}, or pass force=true",
+                            action.label()
+                        )));
+                    }
                     (guard, None)
                 };
                 let (order, nodes) = build_node_states(&peers, controller.as_ref());

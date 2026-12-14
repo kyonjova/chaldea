@@ -704,13 +704,24 @@
 	bind:open={igniteOpen}
 	recipe={igniteRecipe}
 	validated={igniteValidated}
-	nodes={igniteValidated?.nodes ?? ignitionData?.nodes ?? []}
+	nodes={ignitionData?.nodes?.length ? ignitionData.nodes : (igniteValidated?.nodes ?? [])}
+	modelsDirShared={Boolean(igniteValidated?.models_dir_shared ?? recipesData?.is_network_fs)}
 	currentJob={currentIgn}
 	onJobStarted={(job) => {
+		const baseNodes = ignitionData?.nodes?.length ? ignitionData.nodes : (igniteValidated?.nodes ?? []);
+		let picked = false;
+		const updatedNodes = baseNodes.map((n) => {
+			const isTarget = n.name === job.node;
+			const ignition_busy = isTarget ? true : n.ignition_busy;
+			const idle = isTarget ? false : n.idle;
+			const recommended = idle && !picked;
+			if (recommended) picked = true;
+			return { ...n, ignition_busy, idle, recommended };
+		});
 		ignitionData = {
 			current: job,
 			history: ignitionData?.history ?? [],
-			nodes: ignitionData?.nodes ?? []
+			nodes: updatedNodes
 		};
 	}}
 	onCancelJob={cancelIgnition}

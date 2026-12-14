@@ -19,9 +19,10 @@ pub use self::runner::{
     confirm_reboot, request_shutdown, resume_pending_verification, start_update,
 };
 pub use self::state::Maintenance;
+pub(crate) use self::types::MaintState;
 pub use self::types::{MaintError, MaintRole, RebootRequest, UpdateRequest, event_to_json};
 #[cfg(test)]
-pub(crate) use self::types::{MaintJobKind, MaintNodeStatus, MaintState};
+pub(crate) use self::types::{MaintJobKind, MaintNodeStatus};
 
 #[cfg(test)]
 use self::runner::plan_node_order;

@@ -177,6 +177,7 @@ async fn service_stop_inner(
         None,
         key,
         preempt_lease,
+        None,
     )?;
     if let Some(prev) = preempted {
         app.record_audit(
@@ -308,14 +309,6 @@ where
         if running(&ls, name) {
             return Err(Refusal::AlreadyRunning(name.to_owned()).into());
         }
-        if let Some(ign_node) = app.catalog.ignition.active_node()
-            && (saved.nodes.is_empty() || saved.nodes.iter().any(|n| n == &ign_node))
-        {
-            return Err(Refusal::State(format!(
-                "node '{ign_node}' is currently running an Ignition core build; wait for it to finish or cancel it first"
-            ))
-            .into());
-        }
         let mut stops = holders(&ls, &saved.nodes);
         if kind == OperationKind::Start && !stops.is_empty() {
             return Err(Refusal::Held {
@@ -360,6 +353,7 @@ where
     } else {
         OperationPhase::Stopping
     };
+    let ignition_guard_nodes = (kind != OperationKind::Stop).then_some(nodes.as_slice());
     let (operation, cancel_rx, preempted) = app.control.begin_with_lease_inner(
         app,
         kind,
@@ -369,6 +363,7 @@ where
         warning,
         key,
         preempt_lease,
+        ignition_guard_nodes,
     )?;
     if let Some(prev) = preempted {
         app.record_audit(
@@ -486,6 +481,7 @@ async fn comfy_stop_inner(
         None,
         key,
         preempt_lease,
+        None,
     )?;
     if let Some(prev) = preempted {
         app.record_audit(
@@ -564,7 +560,7 @@ pub async fn full_start(
     } else {
         OperationPhase::StartingComfy
     };
-    let (operation, cancel_rx) = app.control.begin_with_lease(
+    let (operation, cancel_rx) = app.control.begin_with_lease_for_nodes(
         app,
         OperationKind::FullStart,
         &target,
@@ -572,6 +568,7 @@ pub async fn full_start(
         initial_phase,
         warning,
         key,
+        &saved.nodes,
     )?;
     let plan = Plan::Start(StartSpec {
         nodes: saved.nodes.clone(),
@@ -789,7 +786,7 @@ pub async fn full_restart(
     } else {
         OperationPhase::Preparing
     };
-    let (operation, cancel_rx) = app.control.begin_with_lease(
+    let (operation, cancel_rx) = app.control.begin_with_lease_for_nodes(
         app,
         OperationKind::FullRestart,
         &target,
@@ -797,6 +794,7 @@ pub async fn full_restart(
         initial_phase,
         warning,
         key,
+        &saved.nodes,
     )?;
     let plan = Plan::Full {
         stop: PlannedStop {
@@ -862,13 +860,6 @@ pub async fn launch_custom(
     }
     app.invalidate().await;
     let ls = app.ls().await.map_err(|e| Refusal::BadRequest(e.0))?;
-    if let Some(ign_node) = app.catalog.ignition.active_node()
-        && (built.nodes.is_empty() || built.nodes.iter().any(|n| n == &ign_node))
-    {
-        return Err(Refusal::State(format!(
-            "node '{ign_node}' is currently running an Ignition core build; wait for it to finish or cancel it first"
-        )));
-    }
     let held = holders(&ls, &built.nodes);
     let explicit_name = spec
         .name
@@ -892,7 +883,7 @@ pub async fn launch_custom(
     } else {
         OperationPhase::Preparing
     };
-    let (operation, cancel_rx) = app.control.begin_with_lease(
+    let (operation, cancel_rx) = app.control.begin_with_lease_for_nodes(
         app,
         OperationKind::Launch,
         &label,
@@ -900,6 +891,7 @@ pub async fn launch_custom(
         initial_phase,
         warning,
         key,
+        &built.nodes,
     )?;
     if !spec.persistent {
         let track_name = explicit_name.unwrap_or(label.as_str());
@@ -942,7 +934,7 @@ pub async fn purge_cluster(app: &Arc<App>, key: &str) -> Result<Operation, Refus
     }
     nodes.sort();
     nodes.dedup();
-    let (operation, cancel_rx) = app.control.begin_with_lease(
+    let (operation, cancel_rx) = app.control.begin_with_lease_for_nodes(
         app,
         OperationKind::Purge,
         "cluster",
@@ -950,6 +942,7 @@ pub async fn purge_cluster(app: &Arc<App>, key: &str) -> Result<Operation, Refus
         OperationPhase::Preparing,
         None,
         key,
+        &nodes,
     )?;
     let plan = Plan::Purge { nodes };
     tokio::spawn(carry(app.clone(), operation.clone(), plan, cancel_rx));

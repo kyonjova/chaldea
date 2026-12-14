@@ -9,7 +9,10 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use super::cores::{detect_cluster_hardware, parse_hf_link};
+use super::cores::{
+    detect_cluster_hardware, encode_hf_revision, extract_node_mem_bytes, parse_hf_link,
+};
+use super::recipes::{build_draft_checkpoints, evaluate_local_checkpoint_status};
 use super::*;
 
 pub const DEFAULT_IGNITION_RENDEZVOUS_PORT: u16 = 29500;
@@ -55,32 +58,32 @@ pub struct IgnitionValidateRequest {
 
 #[derive(Clone, Debug, Serialize)]
 pub struct IgnitionRecipeMatch {
-    pub recipe: String,
-    pub alias: String,
-    pub served_model_name: String,
-    pub repository: String,
-    pub revision: String,
+    #[serde(flatten)]
+    pub entry: RawRecipeEntry,
     pub source_kind: &'static str,
     pub source_name: String,
     pub kind: IgnitionKind,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub modality: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub architecture: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub context: Option<u64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub stored_bytes: Option<u64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub device_bytes: Option<u64>,
-    pub tp_sizes: Vec<u32>,
-    pub has_engram: bool,
     pub revision_matches: bool,
     pub supports_single_node: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub config_sha256: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub draft_checkpoints: Vec<DraftCheckpoint>,
+}
+
+impl IgnitionRecipeMatch {
+    fn from_diffed(diff: &DiffedEntry, rev_ok: bool, models_dir: &Path) -> Self {
+        let e = &diff.entry;
+        let kind = IgnitionKind::from_modality(e.modality.as_deref());
+        let draft_checkpoints = build_draft_checkpoints(models_dir, &e.draft_repos);
+        Self {
+            entry: e.clone(),
+            source_kind: diff.source_kind,
+            source_name: diff.source_name.clone(),
+            kind,
+            revision_matches: rev_ok,
+            supports_single_node: e.tp_sizes.is_empty() || e.tp_sizes.contains(&1),
+            draft_checkpoints,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Serialize, PartialEq, Eq)]
@@ -187,6 +190,7 @@ pub struct IgnitionValidateResponse {
     pub tp_estimates: Vec<IgnitionTpEstimate>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub local_checkpoint_dir: Option<PathBuf>,
+    pub models_dir_shared: bool,
     pub local_status: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub installed_revision: Option<String>,
@@ -279,19 +283,19 @@ pub(crate) fn validate_ignition_model_arg(
     if trimmed.is_empty() || trimmed.len() > 256 {
         return Err("model must be 1..=256 characters".into());
     }
-    if trimmed.starts_with('-') {
-        return Err("model must not start with '-'".into());
+    if trimmed.starts_with('-') || trimmed.contains("..") {
+        return Err(format!("invalid model '{trimmed}'"));
     }
-    if !is_safe_ignition_token(trimmed) || trimmed.contains("..") {
-        return Err(format!("model '{trimmed}' contains disallowed characters"));
-    }
+
+    // Form 1: absolute local checkpoint path strictly inside `models_dir`.
     if trimmed.starts_with('/') {
+        if !is_safe_ignition_token(trimmed) {
+            return Err(format!("model '{trimmed}' contains disallowed characters"));
+        }
         let Some(models_dir) = allowed_models_dir else {
             return Err("local checkpoint paths require a configured models_dir".into());
         };
         let target = Path::new(trimmed);
-        // Require the path to sit strictly inside `models_dir` (lexically and canonically when
-        // present locally on the controller) so callers cannot point Ignition at arbitrary paths.
         if !target.starts_with(models_dir) || target == models_dir {
             return Err(format!(
                 "local checkpoint path must be inside {}",
@@ -310,6 +314,39 @@ pub(crate) fn validate_ignition_model_arg(
                 models_dir.display()
             ));
         }
+        return Ok(trimmed.to_owned());
+    }
+
+    // Form 2: Hugging Face repository `owner/repo[@rev]` (rejects relative filesystem paths like
+    // `./dir`, `.ssh/authorized_keys`, or `a/b/c`).
+    if trimmed.contains('/') {
+        let (repo, rev_opt) = match trimmed.split_once('@') {
+            Some((r, rev)) => (r, Some(rev)),
+            None => (trimmed, None),
+        };
+        if !is_valid_hf_repo(repo) {
+            return Err(format!(
+                "invalid model repository '{trimmed}' (expected recipe alias, owner/repo[@rev], or path inside models_dir)"
+            ));
+        }
+        if let Some(rev) = rev_opt
+            && !is_valid_revision(rev)
+        {
+            return Err(format!("invalid revision '{rev}' in model '{trimmed}'"));
+        }
+        return Ok(trimmed.to_owned());
+    }
+
+    // Form 3: recipe alias (no `/`, must start with ASCII alphanumeric).
+    let first_ok = trimmed
+        .bytes()
+        .next()
+        .is_some_and(|b| b.is_ascii_alphanumeric());
+    let chars_ok = trimmed
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'@'));
+    if !first_ok || !chars_ok {
+        return Err(format!("invalid recipe alias '{trimmed}'"));
     }
     Ok(trimmed.to_owned())
 }
@@ -321,12 +358,19 @@ pub(crate) fn validate_ignition_extra_args(
     if extra.len() > 48 {
         return Err("too many extra_args (max 48 tokens)".into());
     }
-    // Block config/trust/multi-host/dedicated-field overrides in free-form extra_args.
+    // Block config/trust/output/multi-host/dedicated-field/no-op overrides in free-form extra_args.
     const BLOCKED_FLAGS: &[&str] = &[
+        "--help",
+        "--version",
         "--config",
         "--publisher-key",
+        "--publisher-keys",
         "--official-source",
         "--repo-id",
+        "--output",
+        "--output-dir",
+        "--cache-dir",
+        "--core-dir",
         "--gpus",
         "--tuning-gpus",
         "--tp",
@@ -364,7 +408,8 @@ pub(crate) fn validate_ignition_extra_args(
                 return Err(format!("invalid custom flag '{tok}'"));
             }
             let full_flag = format!("--{flag_name}");
-            if BLOCKED_FLAGS.contains(&full_flag.as_str()) {
+            if BLOCKED_FLAGS.contains(&full_flag.as_str()) || flag_name.starts_with("dangerously-")
+            {
                 return Err(format!(
                     "flag '{full_flag}' cannot be passed via extra_args (use its dedicated field)"
                 ));
@@ -771,7 +816,7 @@ pub fn estimate_tp_placements(
 async fn probe_hf_model_metadata(repo: &str, rev: Option<&str>) -> HfProbeSummary {
     let rev_seg = rev
         .filter(|r| is_valid_revision(r))
-        .map(|r| format!("/revision/{r}"))
+        .map(|r| format!("/revision/{}", encode_hf_revision(r)))
         .unwrap_or_default();
     let api_url = format!("https://huggingface.co/api/models/{repo}{rev_seg}?blobs=true");
     let text = match fetch_text(&api_url).await {
@@ -873,15 +918,16 @@ pub async fn collect_node_candidates(app: &App) -> Vec<IgnitionNodeCandidate> {
     let mut out = Vec::with_capacity(ordered.len());
     let mut picked_recommended = false;
     for name in ordered {
+        let is_controller = crate::sys::is_local_node(&name);
         let live_node = live["nodes"].get(&name);
-        let reachable = live_node
-            .and_then(|n| n["reachable"].as_bool())
-            .or_else(|| {
-                ls.as_ref()
-                    .and_then(|l| l.nodes.iter().find(|n| n.name == name))
-                    .map(|n| n.reachable)
-            })
-            .unwrap_or(true);
+        // Prefer authoritative Orbit `ls` reachability when present; default unknown non-local
+        // nodes conservatively to `false` so unverified peers aren't marked idle/recommended.
+        let reachable = ls
+            .as_ref()
+            .and_then(|l| l.nodes.iter().find(|n| n.name == name))
+            .map(|n| n.reachable)
+            .or_else(|| live_node.and_then(|n| n["reachable"].as_bool()))
+            .unwrap_or(is_controller);
         let mut busy_groups: Vec<String> = ls
             .as_ref()
             .and_then(|l| l.nodes.iter().find(|n| n.name == name))
@@ -896,13 +942,7 @@ pub async fn collect_node_candidates(app: &App) -> Vec<IgnitionNodeCandidate> {
         busy_groups.sort();
         busy_groups.dedup();
 
-        let mem_total_bytes = live_node.and_then(|n| {
-            n["memory_total"]
-                .as_u64()
-                .or_else(|| n["gpus"][0]["memory_total"].as_u64())
-                .or_else(|| n["host"]["mem_total_bytes"].as_u64())
-                .or_else(|| n["memory"]["total"].as_u64())
-        });
+        let mem_total_bytes = live_node.and_then(extract_node_mem_bytes);
         let mem_free_bytes = live_node.and_then(|n| {
             n["memory_free"]
                 .as_u64()
@@ -918,7 +958,6 @@ pub async fn collect_node_candidates(app: &App) -> Vec<IgnitionNodeCandidate> {
             .and_then(|st| st.nodes.iter().find(|n| n.name == name))
             .and_then(|n| n.free_bytes);
 
-        let is_controller = crate::sys::is_local_node(&name);
         let ignition_busy = active_ign_node.as_deref() == Some(name.as_str());
         let idle = reachable && busy_groups.is_empty() && !ignition_busy;
         let recommended = idle && !picked_recommended;
@@ -964,63 +1003,22 @@ pub async fn validate_ignition_model(
     let matched = match_recipes(&query, req.revision.as_deref(), &fetched.diffed);
 
     let cfg = app.config.catalog.clone();
-    let local_dirs = {
-        let dir = cfg.models_dir.clone();
-        tokio::task::spawn_blocking(move || scan_local_dirs(&dir))
-            .await
-            .unwrap_or_default()
-    };
-
-    let mut recipe_matches = Vec::with_capacity(matched.matches.len());
-    for (diff, rev_ok) in &matched.matches {
-        let e = &diff.entry;
-        let kind = IgnitionKind::from_modality(e.modality.as_deref());
-        let draft_checkpoints = e
-            .draft_repos
-            .iter()
-            .map(|(name, repo, rev)| {
-                let ddir = cfg.models_dir.join(default_dir_name(repo));
-                DraftCheckpoint {
-                    name: name.clone(),
-                    repository: repo.clone(),
-                    revision: rev.clone(),
-                    hf_command: format_hf_command(repo, rev, &ddir),
-                }
-            })
-            .collect();
-        recipe_matches.push(IgnitionRecipeMatch {
-            recipe: e.recipe.clone(),
-            alias: e.alias.clone(),
-            served_model_name: e.served_model_name.clone(),
-            repository: e.repository.clone(),
-            revision: e.revision.clone(),
-            source_kind: diff.source_kind,
-            source_name: diff.source_name.clone(),
-            kind,
-            modality: e.modality.clone(),
-            architecture: e.architecture.clone(),
-            context: e.context,
-            stored_bytes: e.stored_bytes,
-            device_bytes: e.device_bytes,
-            tp_sizes: e.tp_sizes.clone(),
-            has_engram: e.has_engram,
-            revision_matches: *rev_ok,
-            supports_single_node: e.tp_sizes.is_empty() || e.tp_sizes.contains(&1),
-            config_sha256: e.config_sha256.clone(),
-            draft_checkpoints,
-        });
-    }
+    let recipe_matches: Vec<IgnitionRecipeMatch> = matched
+        .matches
+        .iter()
+        .map(|(diff, rev_ok)| IgnitionRecipeMatch::from_diffed(diff, *rev_ok, &cfg.models_dir))
+        .collect();
 
     let primary = recipe_matches.first().cloned();
     let effective_repo = primary
         .as_ref()
-        .map(|m| m.repository.clone())
+        .map(|m| m.entry.repository.clone())
         .or_else(|| matched.parsed_repo.clone());
 
     // Probe HF metadata when there is no recipe match (or when recipe omits byte sizes).
     let needs_hf_probe = match (&primary, &effective_repo) {
         (None, Some(_)) => true,
-        (Some(p), Some(_)) => p.device_bytes.is_none() && p.stored_bytes.is_none(),
+        (Some(p), Some(_)) => p.entry.device_bytes.is_none() && p.entry.stored_bytes.is_none(),
         _ => false,
     };
     let hf_probe = if needs_hf_probe && let Some(ref repo) = effective_repo {
@@ -1035,7 +1033,7 @@ pub async fn validate_ignition_model(
             true,
             format!(
                 "Matched recipe '{}' ({}) from {} at revision {}",
-                p.alias, p.served_model_name, p.source_name, p.revision
+                p.entry.alias, p.entry.served_model_name, p.source_name, p.entry.revision
             ),
         ),
         Some(p) => (
@@ -1043,10 +1041,10 @@ pub async fn validate_ignition_model(
             true,
             format!(
                 "Repository {} matches recipe '{}' ({}), but recipe pins revision {} (requested {})",
-                p.repository,
-                p.alias,
+                p.entry.repository,
+                p.entry.alias,
                 p.source_name,
-                p.revision,
+                p.entry.revision,
                 matched
                     .requested_revision
                     .as_deref()
@@ -1070,8 +1068,12 @@ pub async fn validate_ignition_model(
     };
 
     let (memory_source, est_device, est_stored) = match &primary {
-        Some(p) if p.device_bytes.is_some() => ("recipe_device", p.device_bytes, p.stored_bytes),
-        Some(p) if p.stored_bytes.is_some() => ("recipe_stored", p.stored_bytes, p.stored_bytes),
+        Some(p) if p.entry.device_bytes.is_some() => {
+            ("recipe_device", p.entry.device_bytes, p.entry.stored_bytes)
+        }
+        Some(p) if p.entry.stored_bytes.is_some() => {
+            ("recipe_stored", p.entry.stored_bytes, p.entry.stored_bytes)
+        }
         _ => match hf_probe.as_ref().and_then(|h| h.weight_bytes) {
             Some(bytes) => ("hf_weights", Some(bytes), Some(bytes)),
             None => ("unknown", None, None),
@@ -1086,9 +1088,9 @@ pub async fn validate_ignition_model(
 
     let recipe_tps: Vec<u32> = primary
         .as_ref()
-        .map(|p| p.tp_sizes.clone())
+        .map(|p| p.entry.tp_sizes.clone())
         .unwrap_or_default();
-    let has_engram = primary.as_ref().is_some_and(|p| p.has_engram);
+    let has_engram = primary.as_ref().is_some_and(|p| p.entry.has_engram);
     let (tp_estimates, recommended_tp, fit_verdict) = estimate_tp_placements(
         est_device,
         est_stored,
@@ -1098,43 +1100,44 @@ pub async fn validate_ignition_model(
         cluster_nodes,
     );
 
-    // Check local `models_dir` readiness so users can avoid a second HF cache copy.
-    let (local_checkpoint_dir, local_status, installed_revision, local_config_sha256_match) =
-        if let Some(ref repo) = effective_repo {
-            let dir_name = default_dir_name(repo);
-            if let Some(local) = local_dirs.iter().find(|d| d.dir_name == dir_name) {
-                let expected_rev = matched
-                    .requested_revision
-                    .as_deref()
-                    .or_else(|| primary.as_ref().map(|p| p.revision.as_str()));
-                let cfg_match = primary
-                    .as_ref()
-                    .and_then(|p| p.config_sha256.as_deref())
-                    .and_then(|expected| {
-                        let actual = file_sha256_hex(&local.path.join("config.json"))?;
-                        Some(actual.eq_ignore_ascii_case(expected))
-                    });
-                let st = if expected_rev.is_some_and(|r| local.revision.as_deref() == Some(r))
-                    || cfg_match == Some(true)
-                {
-                    "up_to_date"
-                } else if local.revision.is_some() || cfg_match == Some(false) {
-                    "update_available"
-                } else {
-                    "present_unverified"
-                };
-                (
-                    Some(local.path.clone()),
-                    st,
-                    local.revision.clone(),
-                    cfg_match,
-                )
-            } else {
-                (None, "not_downloaded", None, None)
-            }
-        } else {
-            (None, "not_downloaded", None, None)
+    // Evaluate local `models_dir` checkpoint status, `CONFIG_SHA256`, and NFS/shared status
+    // strictly inside `spawn_blocking` so async workers never block on disk/NFS I/O.
+    // Compare against the recipe's pinned revision whenever a recipe matched (not a mismatched
+    // user-requested SHA).
+    let expected_local_rev = primary
+        .as_ref()
+        .map(|p| p.entry.revision.clone())
+        .or_else(|| matched.requested_revision.clone());
+    let expected_cfg_sha = primary.as_ref().and_then(|p| p.entry.config_sha256.clone());
+    let repo_for_scan = effective_repo.clone();
+    let models_dir_for_scan = cfg.models_dir.clone();
+    let has_shared_mount_cfg = app.config.topology.shared_models_mount.is_some();
+    let (
+        local_checkpoint_dir,
+        local_status,
+        installed_revision,
+        local_config_sha256_match,
+        models_dir_shared,
+    ) = tokio::task::spawn_blocking(move || {
+        let shared = has_shared_mount_cfg || is_network_fs(&models_dir_for_scan) == Some(true);
+        let Some(ref repo) = repo_for_scan else {
+            return (None, "not_downloaded", None, None, shared);
         };
+        let local_dirs = scan_local_dirs(&models_dir_for_scan);
+        let dir_name = default_dir_name(repo);
+        if let Some(local) = local_dirs.iter().find(|d| d.dir_name == dir_name) {
+            let (st, sidecar_rev, cfg_match) = evaluate_local_checkpoint_status(
+                local,
+                expected_local_rev.as_deref(),
+                expected_cfg_sha.as_deref(),
+            );
+            (Some(local.path.clone()), st, sidecar_rev, cfg_match, shared)
+        } else {
+            (None, "not_downloaded", None, None, shared)
+        }
+    })
+    .await
+    .unwrap_or((None, "not_downloaded", None, None, has_shared_mount_cfg));
 
     let single_node_managed = primary.as_ref().is_some_and(|p| p.supports_single_node)
         && tp_estimates
@@ -1154,8 +1157,9 @@ pub async fn validate_ignition_model(
     {
         warnings.push(format!(
             "Recipe '{}' requires multi-node TP ({}); single-node managed execution is unavailable. Use the copyable multi-node commands below.",
-            p.alias,
-            p.tp_sizes
+            p.entry.alias,
+            p.entry
+                .tp_sizes
                 .iter()
                 .map(u32::to_string)
                 .collect::<Vec<_>>()
@@ -1172,59 +1176,95 @@ pub async fn validate_ignition_model(
             .push("Estimated footprint exceeds current cluster memory or GPU count.".to_owned());
     }
 
-    let default_single_node_command = primary.as_ref().and_then(|p| {
-        if !p.supports_single_node {
-            return None;
-        }
+    let default_single_node_command = if let Some(ref p) = primary
+        && p.supports_single_node
+    {
         let model_arg = if local_status == "up_to_date"
             && let Some(ref dir) = local_checkpoint_dir
         {
             dir.display().to_string()
         } else {
-            p.alias.clone()
+            p.entry.alias.clone()
         };
-        build_ignition_command(
-            &IgnitionCommandSpec {
-                model: model_arg,
-                kind: Some(p.kind),
-                verbose: true,
-                ..IgnitionCommandSpec::default()
-            },
-            Some(&cfg.models_dir),
-        )
+        let models_dir = cfg.models_dir.clone();
+        let kind = p.kind;
+        tokio::task::spawn_blocking(move || {
+            build_ignition_command(
+                &IgnitionCommandSpec {
+                    model: model_arg,
+                    kind: Some(kind),
+                    verbose: true,
+                    ..IgnitionCommandSpec::default()
+                },
+                Some(&models_dir),
+            )
+            .ok()
+            .map(|b| b.display)
+        })
+        .await
         .ok()
-        .map(|b| b.display)
-    });
+        .flatten()
+    } else {
+        None
+    };
 
-    let multi_node_preview = primary.as_ref().and_then(|p| {
-        let multi_tp = recommended_tp
+    let multi_node_preview = if let Some(ref p) = primary
+        && let Some(multi_tp) = recommended_tp
             .filter(|&t| t > 1)
-            .or_else(|| p.tp_sizes.iter().copied().find(|&t| t > 1))?;
-        let node_names: Vec<String> = nodes.iter().map(|n| n.name.clone()).collect();
-        let orbit_addrs = crate::ssh::load_orbit_addresses(None);
-        let rank0 = node_names.first()?;
-        let rank0_addr = orbit_addrs
-            .get(rank0)
-            .map(String::as_str)
-            .unwrap_or(rank0.as_str());
-        let roce_flag = match app.config.topology.kind {
-            crate::config::TopologyKind::Ring if multi_tp as usize == node_names.len() => {
-                Some("--roce-ring")
+            .or_else(|| p.entry.tp_sizes.iter().copied().find(|&t| t > 1))
+    {
+        let all_names: Vec<String> = nodes.iter().map(|n| n.name.clone()).collect();
+        let busy_names: Vec<String> = nodes
+            .iter()
+            .filter(|n| !n.idle)
+            .map(|n| n.name.clone())
+            .collect();
+        let placements = crate::control::compute_placements(
+            &app.config.topology,
+            &all_names,
+            &busy_names,
+            multi_tp as usize,
+            &[],
+        );
+        let (chosen_nodes, roce_flag) = if let Some(best) = placements.first() {
+            (best.nodes.clone(), best.roce_flag.clone())
+        } else {
+            let ordered = crate::control::ordered_topology_nodes(&app.config.topology, &all_names);
+            let slice: Vec<String> = ordered.into_iter().take(multi_tp as usize).collect();
+            let flag = crate::control::resolve_roce_transport(&app.config.topology, &slice, None)
+                .ok()
+                .and_then(|(f, _, _)| f.map(str::to_owned));
+            if slice.len() == multi_tp as usize {
+                warnings.push(format!(
+                    "No {multi_tp} idle contiguous Sparks are currently free; multi-node preview uses default topology order ({}) — stop conflicting groups first.",
+                    slice.join(", ")
+                ));
             }
-            crate::config::TopologyKind::Ring | crate::config::TopologyKind::Chain => {
-                Some("--roce-chain")
-            }
-            crate::config::TopologyKind::Switched => None,
+            (slice, flag)
         };
-        build_multi_node_preview(
-            p.kind,
-            &p.alias,
-            multi_tp,
-            &node_names,
-            rank0_addr,
-            roce_flag,
-        )
-    });
+        let orbit_cfg = app.config.effective_orbit_config().map(Path::to_path_buf);
+        let orbit_addrs = tokio::task::spawn_blocking(move || {
+            crate::ssh::load_orbit_addresses(orbit_cfg.as_deref())
+        })
+        .await
+        .unwrap_or_default();
+        chosen_nodes.first().and_then(|rank0| {
+            let rank0_addr = orbit_addrs
+                .get(rank0)
+                .map(String::as_str)
+                .unwrap_or(rank0.as_str());
+            build_multi_node_preview(
+                p.kind,
+                &p.entry.alias,
+                multi_tp,
+                &chosen_nodes,
+                rank0_addr,
+                roce_flag.as_deref(),
+            )
+        })
+    } else {
+        None
+    };
 
     Ok(IgnitionValidateResponse {
         query,
@@ -1247,6 +1287,7 @@ pub async fn validate_ignition_model(
         fit_verdict,
         tp_estimates,
         local_checkpoint_dir,
+        models_dir_shared,
         local_status,
         installed_revision,
         local_config_sha256_match,
@@ -1515,6 +1556,62 @@ mod tests {
             )
             .is_err()
         );
+
+        // Strict 3-form model validation: accepts org/repo[@rev], rejects relative/traversal paths
+        assert!(
+            build_ignition_command(
+                &IgnitionCommandSpec {
+                    model: "Qwen/Qwen3.8-27B@abc12345".into(),
+                    ..IgnitionCommandSpec::default()
+                },
+                Some(models_dir)
+            )
+            .is_ok()
+        );
+        for bad_model in [
+            "./local-dir",
+            ".ssh/authorized_keys",
+            "data/nested/checkpoint",
+            "-leading-dash",
+            "org/repo@bad..rev",
+        ] {
+            assert!(
+                build_ignition_command(
+                    &IgnitionCommandSpec {
+                        model: bad_model.into(),
+                        ..IgnitionCommandSpec::default()
+                    },
+                    Some(models_dir)
+                )
+                .is_err(),
+                "expected bad model '{bad_model}' to be rejected"
+            );
+        }
+
+        // Newly blocked flags in `extra_args`
+        for blocked in [
+            "--help",
+            "--version",
+            "--publisher-keys",
+            "--output",
+            "--output-dir",
+            "--cache-dir",
+            "--core-dir",
+            "--dangerously-skip-verify",
+        ] {
+            assert!(
+                build_ignition_command(
+                    &IgnitionCommandSpec {
+                        model: "qwen3.8-27b".into(),
+                        extra_args: vec![blocked.into()],
+                        ..IgnitionCommandSpec::default()
+                    },
+                    Some(models_dir)
+                )
+                .is_err(),
+                "expected blocked flag '{blocked}' to be rejected"
+            );
+        }
     }
 
     #[test]

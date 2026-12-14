@@ -717,61 +717,46 @@ pub(super) async fn relocate_local_core_with_bins(
             }
         };
 
-    let (cancel_tx, cancel_rx) = watch::channel(None);
-    let job = {
-        let mut inner = app
-            .catalog
-            .downloads
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        if let Some(cur) = inner
-            .current
-            .as_ref()
-            .filter(|j| j.state == DownloadState::Running)
-        {
-            return Err(CatalogError::Conflict(format!(
+    let (job, cancel_rx) = app.catalog.downloads.begin(
+        |cur| {
+            format!(
                 "download/stage job {} ({}) is already running",
                 cur.id, cur.repository
-            )));
-        }
-        let lease = app
-            .fleet_lease
-            .try_acquire("relocate", format!("relocate {}", req.dir_name))
-            .map_err(|h| {
-                CatalogError::Conflict(format!("fleet is busy: {} ({})", h.owner, h.reason))
-            })?;
-        inner.next_id += 1;
-        let id = inner.next_id;
-        let job = DownloadJob {
-            id,
-            state: DownloadState::Running,
-            mode: DownloadMode::Relocate,
-            target: target_kind,
-            repository: req.dir_name.clone(),
-            revision: req.destination.clone(),
-            dir_name: req.dir_name.clone(),
-            target_dir,
-            target_nodes,
-            roce_flag: None,
-            roce_proxy: false,
-            transfer_streams: None,
-            source: Some("relocate".into()),
-            warnings: Vec::new(),
-            requested_by: key.to_owned(),
-            started_at: now_millis(),
-            finished_at: None,
-            error: None,
-            log: Vec::new(),
-        };
-        inner.current = Some(job.clone());
-        inner.cancel_tx = Some(cancel_tx);
-        inner.lease = Some(lease);
-        job
-    };
-    app.catalog.persist_latest();
-    app.catalog
-        .shell
-        .emit(DownloadEvent::State(Box::new(job.clone())));
+            )
+        },
+        |id| {
+            let lease = app
+                .fleet_lease
+                .try_acquire("relocate", format!("relocate {}", req.dir_name))
+                .map_err(|h| {
+                    CatalogError::Conflict(format!("fleet is busy: {} ({})", h.owner, h.reason))
+                })?;
+            Ok((
+                DownloadJob {
+                    id,
+                    state: DownloadState::Running,
+                    mode: DownloadMode::Relocate,
+                    target: target_kind,
+                    repository: req.dir_name.clone(),
+                    revision: req.destination.clone(),
+                    dir_name: req.dir_name.clone(),
+                    target_dir,
+                    target_nodes,
+                    roce_flag: None,
+                    roce_proxy: false,
+                    transfer_streams: None,
+                    source: Some("relocate".into()),
+                    warnings: Vec::new(),
+                    requested_by: key.to_owned(),
+                    started_at: now_millis(),
+                    finished_at: None,
+                    error: None,
+                    log: Vec::new(),
+                },
+                Some(lease),
+            ))
+        },
+    )?;
     audit_catalog(
         app,
         "core_relocate_requested",

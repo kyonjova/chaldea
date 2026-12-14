@@ -37,6 +37,7 @@ pub(crate) struct RunningWorkloads {
     pub openai_swap_in_flight: bool,
     pub benchmark_running: bool,
     pub download_running: bool,
+    pub ignition_node: Option<String>,
 }
 
 impl RunningWorkloads {
@@ -126,6 +127,7 @@ pub(crate) fn snapshot_cached(app: &App) -> RunningWorkloads {
     let (cur_dl, _) = app.catalog.download_snapshot();
     snap.download_running =
         cur_dl.is_some_and(|d| d.state == crate::catalog::DownloadState::Running);
+    snap.ignition_node = app.catalog.ignition.active_node();
     snap
 }
 
@@ -233,6 +235,7 @@ pub(crate) async fn snapshot_live(
     let (cur_dl, _) = app.catalog.download_snapshot();
     snap.download_running =
         cur_dl.is_some_and(|d| d.state == crate::catalog::DownloadState::Running);
+    snap.ignition_node = app.catalog.ignition.active_node();
 
     Ok(snap)
 }

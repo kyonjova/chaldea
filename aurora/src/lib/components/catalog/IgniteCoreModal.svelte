@@ -34,6 +34,7 @@
 		recipe = null,
 		validated = null,
 		nodes = [],
+		modelsDirShared = false,
 		currentJob = null,
 		onJobStarted,
 		onCancelJob
@@ -42,6 +43,7 @@
 		recipe?: RecipeCatalogItem | null;
 		validated?: IgnitionValidateResponse | null;
 		nodes: IgnitionNodeCandidate[];
+		modelsDirShared?: boolean;
 		currentJob: IgnitionJob | null;
 		onJobStarted: (job: IgnitionJob) => void;
 		onCancelJob: () => void | Promise<void>;
@@ -73,16 +75,32 @@
 	let helpError = $state<string | null>(null);
 	let helpSeq = 0;
 
+	// Inline multi-node command preview fetch when opened directly from a RecipesTab card
+	let multiNodeLoading = $state(false);
+	let multiNodeError = $state<string | null>(null);
+	let multiNodeSeq = 0;
+
 	let submitting = $state(false);
 	let submitError = $state<string | null>(null);
 	let wasOpen = false;
 
-	let effectiveModelArg = $derived(
-		weightSource === 'local' && localCheckpointDir ? localCheckpointDir : aliasModel
-	);
-
 	let jobRunning = $derived(currentJob?.state === 'running');
 	let selectedNodeInfo = $derived(nodes.find((n) => n.name === targetNode) ?? null);
+	let localSourceAccessible = $derived(
+		Boolean(localCheckpointDir && (modelsDirShared || !selectedNodeInfo || selectedNodeInfo.is_controller))
+	);
+	let effectiveModelArg = $derived(
+		weightSource === 'local' && localSourceAccessible && localCheckpointDir
+			? localCheckpointDir
+			: aliasModel
+	);
+	let showJobCard = $derived(
+		currentJob != null &&
+			(currentJob.state === 'running' ||
+				currentJob.model === aliasModel ||
+				currentJob.model === localCheckpointDir ||
+				(!recipe && !validated))
+	);
 
 	let extraTokens = $derived(
 		extraArgsText
@@ -92,6 +110,7 @@
 	);
 
 	let commandPreview = $derived.by(() => {
+		if (jobRunning && currentJob) return currentJob.command;
 		const bin = kind === 'diffusion' ? 'ignition-diffusion' : 'ignition';
 		const parts = [bin, 'export', effectiveModelArg || '<model>', '--gpus', '0'];
 		if (maxConcurrency.trim()) parts.push('--max-concurrency', maxConcurrency.trim());
@@ -106,11 +125,57 @@
 		return parts.join(' ');
 	});
 
+	// Fall back to alias if the operator switches to a remote Spark without shared models_dir.
+	$effect(() => {
+		if (weightSource === 'local' && !localSourceAccessible) {
+			weightSource = 'alias';
+		}
+	});
+
+	// Clear stale `--help` output when target node or binary kind changes.
+	let lastHelpScope = '';
+	$effect(() => {
+		const scope = `${targetNode}:${kind}`;
+		if (scope !== lastHelpScope) {
+			lastHelpScope = scope;
+			helpSeq++;
+			helpData = null;
+			helpError = null;
+			helpLoading = false;
+		}
+	});
+
+	async function fetchMultiNodePreview(modelAlias: string) {
+		multiNodeLoading = true;
+		multiNodeError = null;
+		const seq = ++multiNodeSeq;
+		try {
+			const res = await apiPost<IgnitionValidateResponse>(
+				'/api/catalog/ignition/validate',
+				{ model: modelAlias },
+				{ fallbackError: 'Failed to generate multi-node rendezvous commands' }
+			);
+			if (seq !== multiNodeSeq) return;
+			if (!res.ok) {
+				multiNodeError = res.error;
+				return;
+			}
+			multiNodePreview = res.data.multi_node_preview ?? null;
+			if (!multiNodePreview) {
+				multiNodeError = res.data.warnings?.[0] ?? res.data.summary;
+			}
+		} finally {
+			if (seq === multiNodeSeq) multiNodeLoading = false;
+		}
+	}
+
 	// Initialize form strictly on closed -> open transitions.
 	$effect(() => {
 		const isOpen = open;
 		if (!isOpen) {
 			wasOpen = false;
+			multiNodeSeq++;
+			multiNodeLoading = false;
 			return;
 		}
 		if (wasOpen) return;
@@ -120,6 +185,9 @@
 			helpData = null;
 			helpError = null;
 			helpSeq++;
+			multiNodeError = null;
+			multiNodeLoading = false;
+			multiNodeSeq++;
 			maxConcurrency = '';
 			prefillChunkSize = '';
 			autotuneEffort = 'default';
@@ -131,6 +199,10 @@
 			showAdvanced = false;
 			extraArgsText = '';
 
+			const avail = nodes.length ? nodes : (validated?.nodes ?? []);
+			const rec = avail.find((n) => n.recommended) ?? avail.find((n) => n.idle) ?? avail[0];
+			let pickedNode = rec?.name ?? '';
+
 			if (validated?.primary_match) {
 				const m = validated.primary_match;
 				kind = m.kind;
@@ -139,7 +211,6 @@
 					validated.local_status === 'up_to_date' && validated.local_checkpoint_dir
 						? validated.local_checkpoint_dir
 						: null;
-				weightSource = localCheckpointDir ? 'local' : 'alias';
 				supportsSingleNode = validated.single_node_managed;
 				multiNodePreview = validated.multi_node_preview ?? null;
 			} else if (recipe) {
@@ -147,21 +218,27 @@
 				aliasModel = recipe.alias;
 				localCheckpointDir =
 					recipe.local_status === 'up_to_date' && recipe.target_dir ? recipe.target_dir : null;
-				weightSource = localCheckpointDir ? 'local' : 'alias';
 				supportsSingleNode = recipe.tp_sizes.length === 0 || recipe.tp_sizes.includes(1);
 				multiNodePreview = null;
+				if (!supportsSingleNode && recipe.alias) {
+					void fetchMultiNodePreview(recipe.alias);
+				}
 			} else if (currentJob) {
 				kind = currentJob.kind;
 				aliasModel = currentJob.model;
 				localCheckpointDir = null;
-				weightSource = 'alias';
 				supportsSingleNode = true;
 				multiNodePreview = null;
+				pickedNode = currentJob.node;
 			}
 
-			const avail = validated?.nodes?.length ? validated.nodes : nodes;
-			const rec = avail.find((n) => n.recommended) ?? avail.find((n) => n.idle) ?? avail[0];
-			targetNode = rec?.name ?? '';
+			targetNode = pickedNode;
+			const pickedInfo = avail.find((n) => n.name === pickedNode) ?? null;
+			const canUseLocal = Boolean(
+				localCheckpointDir && (modelsDirShared || !pickedInfo || pickedInfo.is_controller)
+			);
+			weightSource = canUseLocal ? 'local' : 'alias';
+			lastHelpScope = `${pickedNode}:${kind}`;
 		});
 	});
 
@@ -251,6 +328,7 @@
 
 <ModalShell
 	{open}
+	busy={submitting}
 	onclose={() => (open = false)}
 	ariaLabel={`Ignite Native Core — ${aliasModel || 'Ignition'}`}
 	panelClass="p-5 sm:max-w-3xl max-h-[90vh] overflow-y-auto"
@@ -317,6 +395,13 @@
 							</div>
 						{/each}
 					</div>
+				{:else if multiNodeLoading}
+					<p class="flex items-center gap-1.5 text-[11px]" style="color: var(--c-muted)">
+						<Loader2 class="h-3.5 w-3.5 animate-spin" />
+						Generating Rank 0 + peer rendezvous commands for your cluster…
+					</p>
+				{:else if multiNodeError}
+					<p class="text-[11px]" style="color: var(--c-crimson)">{multiNodeError}</p>
 				{:else}
 					<p class="text-[11px]" style="color: var(--c-muted)">
 						Validate this model above to generate exact Rank 0 + peer rendezvous commands for your
@@ -363,7 +448,7 @@
 					<div class="grid grid-cols-2 gap-1.5">
 						<button
 							type="button"
-							disabled={!localCheckpointDir || jobRunning}
+							disabled={!localSourceAccessible || jobRunning}
 							class="rounded-xl border px-2.5 py-2 text-left text-[11px] transition disabled:opacity-45"
 							style="
 								border-color: {weightSource === 'local' ? 'var(--c-accent)' : 'var(--c-border)'};
@@ -374,7 +459,11 @@
 						>
 							<div class="font-semibold">Local models_dir</div>
 							<div class="truncate font-mono text-[10px]" style="color: var(--c-muted)">
-								{localCheckpointDir ? 'Up to date (no 2nd copy)' : 'Not downloaded'}
+								{!localCheckpointDir
+									? 'Not downloaded'
+									: localSourceAccessible
+										? 'Up to date (no 2nd copy)'
+										: 'Controller-only (use alias)'}
 							</div>
 						</button>
 						<button
@@ -604,7 +693,7 @@
 		{/if}
 
 		<!-- Live / Recent Ignition Job Output -->
-		{#if currentJob}
+		{#if showJobCard && currentJob}
 			<div class="space-y-2 rounded-xl border p-3" style="border-color: var(--c-border); background: var(--c-bg)">
 				<div class="flex flex-wrap items-center justify-between gap-2 text-xs">
 					<div class="flex items-center gap-2">

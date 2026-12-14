@@ -167,6 +167,10 @@ test('subscribeJobStream and subscribeNodeLogs filter by job id and bound log bu
 	assert.deepEqual(jobBox.current?.log, ['b', 'c']);
 	src.emit('line', JSON.stringify({ id: 5, line: 'd' }));
 	assert.deepEqual(jobBox.current?.log, ['c', 'd']);
+	// Also accept `{ job, line }` emitted by `/api/downloads/stream` and `/api/catalog/ignition/stream`.
+	src.emit('line', JSON.stringify({ job: 99, line: 'wrong-job-key' }));
+	src.emit('line', JSON.stringify({ job: 5, line: 'e' }));
+	assert.deepEqual(jobBox.current?.log, ['d', 'e']);
 	assert.deepEqual(transitions, [[undefined, 'running']]);
 	jobHandle.close();
 

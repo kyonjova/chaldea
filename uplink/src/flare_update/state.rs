@@ -20,7 +20,16 @@ pub(super) struct Inner {
 
 impl FlareUpdateManager {
     pub fn open(config: &FlareUpdateConfig, state_dir: PathBuf) -> Self {
-        let mut settings = FlareUpdateSettings::from(config);
+        let mut settings = match validate_settings(&FlareUpdateSettings::from(config)) {
+            Ok(valid) => valid,
+            Err(err) => {
+                tracing::warn!(
+                    error = %err,
+                    "invalid [flare_update] settings in uplink.toml; falling back to defaults"
+                );
+                FlareUpdateSettings::default()
+            }
+        };
         let persisted_path = state_dir.join("flare-update.json");
         if let Ok(raw) = fs::read_to_string(&persisted_path) {
             match serde_json::from_str::<FlareUpdateSettings>(&raw) {

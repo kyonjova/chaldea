@@ -224,7 +224,7 @@ pub(super) fn build_phase_args(target: &FlareUpdateTarget, role: MaintRole) -> V
 }
 
 pub(super) fn install_phase_args(target: &FlareUpdateTarget, role: MaintRole) -> Vec<String> {
-    let (_, node_updates_diffusion) = node_recipe_tasks(
+    let (node_updates_recipes, node_updates_diffusion) = node_recipe_tasks(
         target.update_recipes,
         target.update_diffusion_recipes,
         target.recipes_nodes,
@@ -238,9 +238,15 @@ pub(super) fn install_phase_args(target: &FlareUpdateTarget, role: MaintRole) ->
         if target.build_selene { "1" } else { "0" }.to_owned(),
         "--install-agent".to_owned(),
         if target.install_agent { "1" } else { "0" }.to_owned(),
+        "--update-recipes".to_owned(),
+        if node_updates_recipes { "1" } else { "0" }.to_owned(),
         "--update-diffusion-recipes".to_owned(),
         if node_updates_diffusion { "1" } else { "0" }.to_owned(),
     ];
+    if node_updates_recipes {
+        args.push("--recipes-dir".to_owned());
+        args.push(target.recipes_dir.clone());
+    }
     if node_updates_diffusion {
         args.push("--diffusion-recipes-dir".to_owned());
         args.push(target.diffusion_recipes_dir.clone());
@@ -508,6 +514,13 @@ pub async fn start_update(
             .map_err(|h| {
                 MaintError::Conflict(format!("fleet is busy: {} ({})", h.owner, h.reason))
             })?;
+        if !req.force
+            && let Some(ign_node) = app.catalog.ignition.active_node()
+        {
+            return Err(MaintError::Conflict(format!(
+                "an Ignition core build is currently running on '{ign_node}'; wait or cancel it before updating HyperFlare, or pass force=true"
+            )));
+        }
         let id = guard.next_id;
         guard.next_id += 1;
         let job = FlareUpdateJob {

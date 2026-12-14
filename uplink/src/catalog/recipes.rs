@@ -850,6 +850,48 @@ pub(super) fn format_hf_command(repo: &str, rev: &str, target: &Path) -> String 
     ])
 }
 
+pub(super) fn build_draft_checkpoints(
+    models_dir: &Path,
+    draft_repos: &[(String, String, String)],
+) -> Vec<DraftCheckpoint> {
+    draft_repos
+        .iter()
+        .map(|(name, repo, rev)| {
+            let ddir = models_dir.join(default_dir_name(repo));
+            DraftCheckpoint {
+                name: name.clone(),
+                repository: repo.clone(),
+                revision: rev.clone(),
+                hf_command: format_hf_command(repo, rev, &ddir),
+            }
+        })
+        .collect()
+}
+
+/// Evaluate local checkpoint readiness against an expected revision and optional `CONFIG_SHA256`.
+/// Runs synchronous file hashing and must be invoked from a blocking thread.
+pub(super) fn evaluate_local_checkpoint_status(
+    local: &LocalModelDir,
+    expected_rev: Option<&str>,
+    config_sha256: Option<&str>,
+) -> (&'static str, Option<String>, Option<bool>) {
+    let sidecar_rev = local.revision.clone();
+    let config_match = config_sha256.and_then(|expected| {
+        let actual = file_sha256_hex(&local.path.join("config.json"))?;
+        Some(actual.eq_ignore_ascii_case(expected))
+    });
+    let status = if expected_rev.is_some_and(|r| sidecar_rev.as_deref() == Some(r))
+        || config_match == Some(true)
+    {
+        "up_to_date"
+    } else if sidecar_rev.is_some() || config_match == Some(false) {
+        "update_available"
+    } else {
+        "present_unverified"
+    };
+    (status, sidecar_rev, config_match)
+}
+
 pub(super) fn materialize_catalog(cfg: &CatalogConfig, fetched: &CachedFetch) -> CatalogResponse {
     let (disk_total_bytes, disk_free_bytes) = statvfs_bytes(&cfg.models_dir);
     let local_dirs = scan_local_dirs(&cfg.models_dir);
@@ -874,19 +916,7 @@ pub(super) fn materialize_catalog(cfg: &CatalogConfig, fetched: &CachedFetch) ->
             format_hf_command(&e.repository, &e.revision, &target_dir)
         };
 
-        let draft_checkpoints = e
-            .draft_repos
-            .iter()
-            .map(|(name, repo, rev)| {
-                let ddir = cfg.models_dir.join(default_dir_name(repo));
-                DraftCheckpoint {
-                    name: name.clone(),
-                    repository: repo.clone(),
-                    revision: rev.clone(),
-                    hf_command: format_hf_command(repo, rev, &ddir),
-                }
-            })
-            .collect();
+        let draft_checkpoints = build_draft_checkpoints(&cfg.models_dir, &e.draft_repos);
 
         let (local_status, installed_revision, local_bytes) = if local_only {
             let exists = target_dir.is_dir();
@@ -909,20 +939,11 @@ pub(super) fn materialize_catalog(cfg: &CatalogConfig, fetched: &CachedFetch) ->
                 safe_size,
             )
         } else if let Some(local) = local_by_name.get(dir_name.as_str()) {
-            let sidecar_rev = local.revision.clone();
-            let config_match = e.config_sha256.as_deref().and_then(|expected| {
-                let actual = file_sha256_hex(&local.path.join("config.json"))?;
-                Some(actual.eq_ignore_ascii_case(expected))
-            });
-            let status = if sidecar_rev.as_deref() == Some(e.revision.as_str())
-                || config_match == Some(true)
-            {
-                "up_to_date"
-            } else if sidecar_rev.is_some() || config_match == Some(false) {
-                "update_available"
-            } else {
-                "present_unverified"
-            };
+            let (status, sidecar_rev, _) = evaluate_local_checkpoint_status(
+                local,
+                Some(e.revision.as_str()),
+                e.config_sha256.as_deref(),
+            );
             (status, sidecar_rev, Some(local.bytes))
         } else {
             ("not_downloaded", None, None)

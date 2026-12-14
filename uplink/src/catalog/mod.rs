@@ -73,9 +73,10 @@ use self::recipes::{fetch_text, format_hf_command, recipe_modality_index};
 use self::trust::{check_dir_unused_by_running_groups, parse_publisher_json};
 use self::types::{
     CachedCoreCatalog, CachedFetch, CatalogResponse, CoreBranchVariant, CoreCatalogResponse,
-    CoreRepoEntry, CoreSourceStatus, DiffedEntry, DownloadEvent, DownloadInner, DownloadJob,
-    DownloadMode, DownloadSidecar, DownloadTarget, DraftCheckpoint, LocalModelDir,
-    PersistedDownloads, RawRecipeEntry, RecipeCatalogItem, SourceStatus,
+    CoreRepoEntry, CoreSourceStatus, DiffedEntry, DownloadEvent, DownloadJob, DownloadMode,
+    DownloadSidecar, DownloadTarget, DraftCheckpoint, JobSlotEvent, LocalModelDir,
+    PersistedJobSlot, RawRecipeEntry, RecipeCatalogItem, SourceStatus, TrackedJob,
+    job_slot_event_to_json,
 };
 
 #[cfg(test)]
