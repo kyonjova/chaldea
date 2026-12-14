@@ -22,7 +22,9 @@
 
 	const auditCategories = [
 		'all',
+		'auth',
 		'control',
+		'catalog',
 		'schedule',
 		'ups',
 		'gateway',
@@ -30,7 +32,8 @@
 		'downloads',
 		'benchmarks',
 		'services',
-		'cores'
+		'cores',
+		'notify'
 	];
 
 	let filteredAudit = $derived(

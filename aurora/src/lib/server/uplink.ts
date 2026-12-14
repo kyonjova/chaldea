@@ -10,18 +10,45 @@ export function uplinkApiKey(): string {
 }
 
 /**
+ * Validate an Uplink `/api/{subpath}` catch-all parameter so traversal segments, backslashes,
+ * query/fragment delimiters, or residual percent-encodings can never escape `/api/`.
+ */
+export function validateUplinkSubpath(subpath: string): string[] | null {
+	if (!subpath || /[\\?#%\r\n]/.test(subpath)) return null;
+	const segments = subpath.split('/');
+	if (segments.some((seg) => !seg || seg === '.' || seg === '..')) return null;
+	return segments;
+}
+
+/**
  * Forward `/api/*` requests to Uplink (or the built-in 4-Spark mock simulator when `AURORA_MOCK=1`).
  * Never exposes `UPLINK_API_KEY` to the browser and disables reverse-proxy buffering on SSE streams.
  */
 export async function proxyToUplink(event: RequestEvent, subpath: string): Promise<Response> {
+	const segments = validateUplinkSubpath(subpath);
+	if (!segments) {
+		return new Response(JSON.stringify({ error: 'Invalid API path' }), {
+			status: 400,
+			headers: { 'Content-Type': 'application/json' }
+		});
+	}
+
 	if (isMockMode()) {
 		const { handleMockApi } = await import('./mock');
-		return handleMockApi(event, subpath);
+		return handleMockApi(event, segments.join('/'));
 	}
 
 	const base = uplinkBaseUrl();
-	const query = event.url.search || '';
-	const targetUrl = `${base}/api/${subpath}${query}`;
+	const baseUrl = new URL(`${base}/api/`);
+	const target = new URL(segments.map(encodeURIComponent).join('/'), baseUrl);
+	if (!target.pathname.startsWith(baseUrl.pathname)) {
+		return new Response(JSON.stringify({ error: 'Invalid API path' }), {
+			status: 400,
+			headers: { 'Content-Type': 'application/json' }
+		});
+	}
+	target.search = event.url.search || '';
+	const targetUrl = target.toString();
 
 	const headers = new Headers();
 	const key = uplinkApiKey();
@@ -52,9 +79,10 @@ export async function proxyToUplink(event: RequestEvent, subpath: string): Promi
 		});
 	} catch (err) {
 		const msg = err instanceof Error ? err.message : String(err);
+		console.warn(`[aurora] Uplink proxy error (${base}): ${msg}`);
 		return new Response(
 			JSON.stringify({
-				error: `Unable to reach Uplink at ${base}: ${msg}`
+				error: 'Unable to reach Chaldea Uplink'
 			}),
 			{
 				status: 502,

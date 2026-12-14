@@ -36,10 +36,12 @@
 	let inspectResult = $state<CoreInspectResponse | null>(null);
 	let inspectError = $state<string | null>(null);
 	let inspectStageNodes = $state<string[]>([]);
+	let inspectSeq = 0;
 
 	export async function inspect(urlOverride?: string) {
 		const target = (urlOverride ?? inspectUrl).trim();
 		if (!target) return;
+		const seq = ++inspectSeq;
 		inspectUrl = target;
 		inspecting = true;
 		inspectError = null;
@@ -48,6 +50,7 @@
 				`/api/catalog/cores/inspect?url=${encodeURIComponent(target)}`,
 				{ fallbackError: 'Inspect failed' }
 			);
+			if (seq !== inspectSeq) return;
 			if (!res.ok) {
 				inspectError = res.error;
 				inspectResult = null;
@@ -66,7 +69,7 @@
 				inspectStageNodes = [];
 			}
 		} finally {
-			inspecting = false;
+			if (seq === inspectSeq) inspecting = false;
 		}
 	}
 

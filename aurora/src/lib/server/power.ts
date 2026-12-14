@@ -76,6 +76,7 @@ async function loadPowerConfig(): Promise<LoadedPowerConfig> {
 	try {
 		const raw = await fs.readFile(powerPath, 'utf8');
 		const parsed = JSON.parse(raw) as { targets?: unknown[] };
+		const beforeCount = targets.length;
 		if (Array.isArray(parsed.targets)) {
 			for (const entry of parsed.targets) {
 				if (!entry || typeof entry !== 'object') continue;
@@ -102,7 +103,27 @@ async function loadPowerConfig(): Promise<LoadedPowerConfig> {
 					});
 				} else if (rec.driver === 'webhook' && typeof rec.wake_url === 'string') {
 					const url = rec.wake_url.trim();
-					if (/^https?:\/\//i.test(url)) {
+					const rawMethod = String(rec.method ?? 'POST').trim().toUpperCase();
+					const method =
+						rawMethod === 'POST' || rawMethod === 'PUT' || rawMethod === 'GET' ? rawMethod : null;
+					let headers: Record<string, string> | undefined;
+					let headersOk = true;
+					if (rec.headers !== undefined) {
+						if (!rec.headers || typeof rec.headers !== 'object' || Array.isArray(rec.headers)) {
+							headersOk = false;
+						} else {
+							const clean: Record<string, string> = {};
+							for (const [k, v] of Object.entries(rec.headers as Record<string, unknown>)) {
+								if (typeof v !== 'string') {
+									headersOk = false;
+									break;
+								}
+								clean[k] = v;
+							}
+							if (headersOk) headers = clean;
+						}
+					}
+					if (/^https?:\/\//i.test(url) && method && headersOk) {
 						targets.push({
 							id,
 							name,
@@ -110,19 +131,30 @@ async function loadPowerConfig(): Promise<LoadedPowerConfig> {
 							node,
 							driver: 'webhook',
 							wakeUrl: url,
-							method: String(rec.method ?? 'POST').toUpperCase(),
-							headers:
-								rec.headers && typeof rec.headers === 'object'
-									? (rec.headers as Record<string, string>)
-									: undefined,
+							method,
+							headers,
 							body: typeof rec.body === 'string' ? rec.body : undefined
 						});
 					}
 				}
 			}
 		}
-	} catch {
-		// Optional file absent or unreadable; rely on env configuration.
+		if (targets.length === beforeCount) {
+			console.warn(
+				`[aurora] ${powerPath} was read but yielded zero valid targets (expected {"targets":[...]})`
+			);
+		}
+	} catch (err) {
+		const code = (err as NodeJS.ErrnoException | null)?.code;
+		if (code && code !== 'ENOENT') {
+			console.warn(
+				`[aurora] failed to load ${powerPath}: ${err instanceof Error ? err.message : String(err)}`
+			);
+		} else if (!code) {
+			console.warn(
+				`[aurora] failed to parse ${powerPath}: ${err instanceof Error ? err.message : String(err)}`
+			);
+		}
 	}
 
 	return { targets, settleSeconds, bootTimeoutSeconds };
@@ -149,35 +181,43 @@ async function probeUplink(): Promise<{
 	online: boolean;
 	activeGroups: string[];
 	activeServices: string[];
+	workloadProbeError: string | null;
 }> {
 	if (isMockMode()) {
-		return { online: true, activeGroups: ['ds41f'], activeServices: [] };
+		return { online: true, activeGroups: ['ds41f'], activeServices: [], workloadProbeError: null };
 	}
 	try {
 		const health = await uplinkFetch('health', { method: 'GET' }, 2500);
-		if (!health.ok) return { online: false, activeGroups: [], activeServices: [] };
+		if (!health.ok) {
+			return { online: false, activeGroups: [], activeServices: [], workloadProbeError: null };
+		}
 	} catch {
-		return { online: false, activeGroups: [], activeServices: [] };
+		return { online: false, activeGroups: [], activeServices: [], workloadProbeError: null };
 	}
 
 	const activeGroups: string[] = [];
 	const activeServices: string[] = [];
+	const probeErrors: string[] = [];
 	try {
 		const gRes = await uplinkFetch('groups', { method: 'GET' }, 3000);
-		if (gRes.ok) {
+		if (!gRes.ok) {
+			probeErrors.push(`/api/groups returned HTTP ${gRes.status}`);
+		} else {
 			const data = (await gRes.json()) as { groups?: { name: string; state: string }[] };
 			for (const g of data.groups ?? []) {
-				if (g.state === 'running' || g.state === 'loading' || g.state === 'starting') {
+				if (g.state && g.state !== 'stopped') {
 					activeGroups.push(g.name);
 				}
 			}
 		}
-	} catch {
-		// ignore
+	} catch (err) {
+		probeErrors.push(`/api/groups probe failed (${err instanceof Error ? err.message : String(err)})`);
 	}
 	try {
 		const sRes = await uplinkFetch('services', { method: 'GET' }, 3000);
-		if (sRes.ok) {
+		if (!sRes.ok) {
+			probeErrors.push(`/api/services returned HTTP ${sRes.status}`);
+		} else {
 			const data = (await sRes.json()) as {
 				services?: { id: string; driver: string; state: string }[];
 			};
@@ -187,10 +227,17 @@ async function probeUplink(): Promise<{
 				}
 			}
 		}
-	} catch {
-		// ignore
+	} catch (err) {
+		probeErrors.push(
+			`/api/services probe failed (${err instanceof Error ? err.message : String(err)})`
+		);
 	}
-	return { online: true, activeGroups, activeServices };
+	return {
+		online: true,
+		activeGroups,
+		activeServices,
+		workloadProbeError: probeErrors.length > 0 ? probeErrors.join('; ') : null
+	};
 }
 
 export class PowerController {
@@ -308,43 +355,94 @@ export class PowerController {
 		target: PowerTargetConfig,
 		timeoutMs = 30_000
 	): Promise<void> {
-		if (target.driver === 'webhook') {
-			const ctrl = new AbortController();
-			const timer = setTimeout(() => ctrl.abort(), timeoutMs);
-			try {
-				const res = await fetch(target.wakeUrl, {
-					method: target.method,
-					headers: target.headers,
-					body: target.body,
-					signal: ctrl.signal
-				});
-				if (!res.ok) {
-					throw new Error(`wake webhook returned HTTP ${res.status}`);
+		this.lastWakeAt = Date.now();
+		try {
+			if (target.driver === 'webhook') {
+				const ctrl = new AbortController();
+				const timer = setTimeout(() => ctrl.abort(), timeoutMs);
+				try {
+					const res = await fetch(target.wakeUrl, {
+						method: target.method,
+						headers: target.headers,
+						body: target.body,
+						redirect: 'error',
+						signal: ctrl.signal
+					});
+					if (!res.ok) {
+						throw new Error(`wake webhook returned HTTP ${res.status}`);
+					}
+				} catch (err) {
+					if (err instanceof Error && err.name === 'AbortError') {
+						throw new Error(`wake webhook timed out after ${Math.round(timeoutMs / 1000)}s`);
+					}
+					throw err;
+				} finally {
+					clearTimeout(timer);
 				}
-			} catch (err) {
-				if (err instanceof Error && err.name === 'AbortError') {
-					throw new Error(`wake webhook timed out after ${Math.round(timeoutMs / 1000)}s`);
-				}
-				throw err;
-			} finally {
-				clearTimeout(timer);
+				return;
 			}
-			return;
+			if (!target.user || !target.password) {
+				throw new Error(
+					'AURORA_NUT_USER and AURORA_NUT_PASSWORD are required to send UPS wake commands'
+				);
+			}
+			if (target.wakeCmd === 'cycle_load_off_on') {
+				this.log(job, `Sending NUT load.off to ${target.upsName}@${target.host}:${target.port}…`);
+				await nutRunInstCmd(
+					target.host,
+					target.port,
+					target.upsName,
+					target.user,
+					target.password,
+					'load.off'
+				);
+				this.log(job, `Waiting ${target.cycleDelaySeconds}s for PSU capacitors to discharge…`);
+				await new Promise((r) => setTimeout(r, target.cycleDelaySeconds * 1000));
+				this.log(job, `Sending NUT load.on to ${target.upsName}@${target.host}:${target.port}…`);
+				await nutRunInstCmd(
+					target.host,
+					target.port,
+					target.upsName,
+					target.user,
+					target.password,
+					'load.on'
+				);
+				return;
+			}
+			this.log(
+				job,
+				`Sending NUT ${target.wakeCmd} to ${target.upsName}@${target.host}:${target.port}…`
+			);
+			await nutRunInstCmd(
+				target.host,
+				target.port,
+				target.upsName,
+				target.user,
+				target.password,
+				target.wakeCmd
+			);
+		} finally {
+			this.lastWakeAt = Date.now();
 		}
-		if (!target.user || !target.password) {
-			throw new Error('AURORA_NUT_USER and AURORA_NUT_PASSWORD are required to send UPS wake commands');
+	}
+
+	private async waitForNodeReachable(nodeName: string, timeoutSeconds: number): Promise<boolean> {
+		const deadline = Date.now() + timeoutSeconds * 1000;
+		while (Date.now() < deadline) {
+			await new Promise((r) => setTimeout(r, 5000));
+			try {
+				const res = await uplinkFetch('cluster', { method: 'GET' }, 3000);
+				if (res.ok) {
+					const data = (await res.json()) as {
+						nodes?: Record<string, { reachable?: boolean }>;
+					};
+					if (data.nodes?.[nodeName]?.reachable === true) return true;
+				}
+			} catch {
+				// keep waiting
+			}
 		}
-		if (target.wakeCmd === 'cycle_load_off_on') {
-			this.log(job, `Sending NUT load.off to ${target.upsName}@${target.host}:${target.port}…`);
-			await nutRunInstCmd(target.host, target.port, target.upsName, target.user, target.password, 'load.off');
-			this.log(job, `Waiting ${target.cycleDelaySeconds}s for PSU capacitors to discharge…`);
-			await new Promise((r) => setTimeout(r, target.cycleDelaySeconds * 1000));
-			this.log(job, `Sending NUT load.on to ${target.upsName}@${target.host}:${target.port}…`);
-			await nutRunInstCmd(target.host, target.port, target.upsName, target.user, target.password, 'load.on');
-			return;
-		}
-		this.log(job, `Sending NUT ${target.wakeCmd} to ${target.upsName}@${target.host}:${target.port}…`);
-		await nutRunInstCmd(target.host, target.port, target.upsName, target.user, target.password, target.wakeCmd);
+		return false;
 	}
 
 	private async ensureNutSafeForCycle(target: PowerTargetConfig): Promise<string | null> {
@@ -469,23 +567,43 @@ export class PowerController {
 			log: []
 		};
 		this.currentJob = job;
-		this.lastWakeAt = Date.now();
 
 		void (async () => {
 			try {
 				await this.executeTargetWake(job, target);
 				job.phase = 'waiting_for_uplink';
-				this.log(job, `UPS cycle dispatched — waiting up to ${cfg.bootTimeoutSeconds}s for Uplink to boot…`);
-				const up = await this.waitForUplinkOnline(cfg.bootTimeoutSeconds);
-				if (up) {
-					job.phase = 'succeeded';
-					job.finished_at = Date.now();
-					this.log(job, 'Uplink is back online!');
+				if (target.scope === 'node' && target.node) {
+					this.log(
+						job,
+						`Wake dispatched — waiting up to ${cfg.bootTimeoutSeconds}s for node '${target.node}' to become reachable…`
+					);
+					const up = await this.waitForNodeReachable(target.node, cfg.bootTimeoutSeconds);
+					if (up) {
+						job.phase = 'succeeded';
+						job.finished_at = Date.now();
+						this.log(job, `Node '${target.node}' is reachable!`);
+					} else {
+						job.phase = 'failed';
+						job.finished_at = Date.now();
+						job.error = `Node '${target.node}' did not become reachable within ${cfg.bootTimeoutSeconds}s after wake`;
+						this.log(job, job.error);
+					}
 				} else {
-					job.phase = 'failed';
-					job.finished_at = Date.now();
-					job.error = `Uplink did not respond within ${cfg.bootTimeoutSeconds}s after wake`;
-					this.log(job, job.error);
+					this.log(
+						job,
+						`UPS cycle dispatched — waiting up to ${cfg.bootTimeoutSeconds}s for Uplink to boot…`
+					);
+					const up = await this.waitForUplinkOnline(cfg.bootTimeoutSeconds);
+					if (up) {
+						job.phase = 'succeeded';
+						job.finished_at = Date.now();
+						this.log(job, 'Uplink is back online!');
+					} else {
+						job.phase = 'failed';
+						job.finished_at = Date.now();
+						job.error = `Uplink did not respond within ${cfg.bootTimeoutSeconds}s after wake`;
+						this.log(job, job.error);
+					}
 				}
 			} catch (err) {
 				job.phase = 'failed';
@@ -568,9 +686,18 @@ export class PowerController {
 		const cfg = await loadPowerConfig();
 		const target = opts.targetId
 			? cfg.targets.find((t) => t.id === opts.targetId)
-			: cfg.targets[0];
+			: (cfg.targets.find((t) => t.scope === 'fleet') ?? cfg.targets[0]);
 		if (!target) {
 			return { status: 400, body: { error: 'no Aurora UPS/power target configured (set AURORA_NUT_HOST in aurora/.env)' } };
+		}
+		if (target.scope !== 'fleet') {
+			return {
+				status: 400,
+				body: {
+					code: 'invalid_target_scope',
+					error: `target '${target.id}' is node-scoped; fleet Graceful Power-Cycle requires a scope="fleet" target`
+				}
+			};
 		}
 		if (target.driver === 'nut' && (!target.user || !target.password)) {
 			return { status: 400, body: { error: 'set AURORA_NUT_USER and AURORA_NUT_PASSWORD in aurora/.env to enable Power-Cycle' } };
@@ -584,6 +711,15 @@ export class PowerController {
 		const uplink = await probeUplink();
 		if (!uplink.online) {
 			return await this.startWakeUnlocked({ targetId: target.id });
+		}
+		if (uplink.workloadProbeError && !opts.forceShutdown) {
+			return {
+				status: 502,
+				body: {
+					code: 'workload_probe_failed',
+					error: `Unable to verify running workloads before power-cycle (${uplink.workloadProbeError}). Resolve Uplink connectivity/auth or pass force_shutdown=true.`
+				}
+			};
 		}
 
 		const hasActive = uplink.activeGroups.length > 0 || uplink.activeServices.length > 0;
@@ -619,7 +755,6 @@ export class PowerController {
 			log: []
 		};
 		this.currentJob = job;
-		this.lastWakeAt = Date.now();
 
 		void (async () => {
 			try {

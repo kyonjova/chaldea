@@ -409,22 +409,39 @@ test('enforceAuthPostPrelude unifies missing-XFF 400, invalid JSON 400, and 429 
 	}
 });
 
-test('isRequestHttps ignores x-forwarded-proto unless PROTOCOL_HEADER is explicitly set', () => {
+test('isRequestHttps ignores x-forwarded-proto unless PROTOCOL_HEADER is explicitly set and handles adapter-node fallback', () => {
 	const prevProtoHeader = process.env.PROTOCOL_HEADER;
-	const mkEvent = (urlStr: string, headers?: Record<string, string>) =>
+	const prevOrigin = process.env.ORIGIN;
+	const mkEvent = (
+		urlStr: string,
+		headers?: Record<string, string>,
+		encrypted?: boolean
+	) =>
 		({
 			url: new URL(urlStr),
-			request: new Request(urlStr, { headers })
+			request: new Request(urlStr, { headers }),
+			platform:
+				encrypted === undefined ? undefined : { req: { socket: { encrypted } } }
 		}) as unknown as Parameters<typeof isRequestHttps>[0];
 
 	try {
 		delete process.env.PROTOCOL_HEADER;
+		delete process.env.ORIGIN;
 		assert.equal(
 			isRequestHttps(mkEvent('http://aurora.local/login', { 'x-forwarded-proto': 'https' })),
 			false
 		);
-		assert.equal(isRequestHttps(mkEvent('https://aurora.local/login')), true);
+		// Even when adapter-node synthesizes https: URL, an unencrypted socket on direct LAN HTTP returns false.
+		assert.equal(isRequestHttps(mkEvent('https://192.0.2.20:3000/login', undefined, false)), false);
+		assert.equal(isRequestHttps(mkEvent('https://192.0.2.20:3000/login', undefined, true)), true);
 
+		// Explicit ORIGIN governs scheme when PROTOCOL_HEADER is unset.
+		process.env.ORIGIN = 'http://192.0.2.20:3000';
+		assert.equal(isRequestHttps(mkEvent('https://192.0.2.20:3000/login')), false);
+		process.env.ORIGIN = 'https://aurora.example.com';
+		assert.equal(isRequestHttps(mkEvent('http://aurora.local/login')), true);
+
+		// Explicit PROTOCOL_HEADER takes precedence behind a TLS-terminating reverse proxy.
 		process.env.PROTOCOL_HEADER = 'x-forwarded-proto';
 		assert.equal(
 			isRequestHttps(mkEvent('http://aurora.local/login', { 'x-forwarded-proto': 'https, http' })),
@@ -437,5 +454,7 @@ test('isRequestHttps ignores x-forwarded-proto unless PROTOCOL_HEADER is explici
 	} finally {
 		if (prevProtoHeader === undefined) delete process.env.PROTOCOL_HEADER;
 		else process.env.PROTOCOL_HEADER = prevProtoHeader;
+		if (prevOrigin === undefined) delete process.env.ORIGIN;
+		else process.env.ORIGIN = prevOrigin;
 	}
 });

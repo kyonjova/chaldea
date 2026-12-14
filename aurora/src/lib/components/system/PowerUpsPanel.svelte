@@ -24,7 +24,9 @@
 		active_services: string[];
 	} | null>(null);
 
-	let primaryPowerTarget = $derived(auroraPower?.targets?.[0] ?? null);
+	let primaryPowerTarget = $derived(
+		auroraPower?.targets?.find((t) => t.scope === 'fleet') ?? null
+	);
 	let powerJobActive = $derived(
 		Boolean(auroraPower?.job && !['succeeded', 'failed'].includes(auroraPower.job.phase))
 	);

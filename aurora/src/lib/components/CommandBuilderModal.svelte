@@ -137,8 +137,18 @@
 				approveThirdParty = false;
 			}
 			selectedNodes = initialNodes.length > 0 ? [...initialNodes] : [...allNodes];
+			name = '';
+			persistent = true;
+			readInPlace = false;
+			roceTopology = 'auto';
+			roceProxy = false;
 			engramStorage = initialEngram ? 'disk' : '';
+			engramCache = '32G';
+			engramResidentScales = true;
 			kvCodec = initialKvCodec || '';
+			memoryLimit = '';
+			showCustomFlags = false;
+			customFlagsText = '';
 			error = null;
 			verifiedNote = null;
 			dryRunOutput = null;
@@ -157,11 +167,14 @@
 		});
 	});
 
+	let coresLoadSeq = 0;
+
 	async function loadDownloadedCores() {
+		const seq = ++coresLoadSeq;
 		loadingCores = true;
 		try {
 			const inv = await fetchJsonOrNull<StorageInventoryResponse>('/api/catalog/inventory');
-			if (!inv) return;
+			if (!inv || seq !== coresLoadSeq) return;
 			const opts: DownloadedCoreOption[] = [];
 			const seen = new Set<string>();
 
@@ -262,6 +275,7 @@
 			}
 			if (data.report.suggested_roce_flag === '--roce-ring') roceTopology = 'ring';
 			else if (data.report.suggested_roce_flag === '--roce-chain') roceTopology = 'chain';
+			else roceTopology = 'auto';
 
 			const flags = data.report.recommended_flags ?? {};
 			if (typeof flags.embedding_table_storage === 'string') {
@@ -587,12 +601,20 @@
 					<div class="flex flex-wrap items-center justify-between gap-2">
 						<span class="font-semibold" style="color: var(--c-subtext)">Target Nodes (Rank 0 first)</span>
 						<div class="flex items-center gap-1">
-							{#each [1, 2, 3, 4].filter((n) => n <= Math.max(4, allNodes.length)) as tp (tp)}
+							{#each [1, 2, 3, 4].filter((n) => n <= Math.min(4, Math.max(1, allNodes.length))) as tp (tp)}
 								<button
 									type="button"
 									class="rounded-md px-2 py-0.5 font-mono text-[11px] transition hover:bg-white/10"
 									style="background: var(--c-surface); color: var(--c-cyan)"
-									onclick={() => loadPlacements(tp)}
+									onclick={async () => {
+										await loadPlacements(tp);
+										const firstValid = placements?.placements?.[0]?.nodes;
+										if (firstValid && firstValid.length === tp) {
+											selectedNodes = [...firstValid];
+										} else if (allNodes.length >= tp) {
+											selectedNodes = allNodes.slice(0, tp);
+										}
+									}}
 								>
 									TP{tp}
 								</button>

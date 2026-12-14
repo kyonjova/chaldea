@@ -91,14 +91,20 @@ async function runNutDialog(
 			if (settled) return;
 			settled = true;
 			clearTimeout(timer);
-			try {
-				socket.write('LOGOUT\n');
-			} catch {
-				// ignore
+			if (err) {
+				socket.destroy();
+				reject(err);
+				return;
 			}
-			socket.destroy();
-			if (err) reject(err);
-			else resolve(lines);
+			try {
+				socket.end('LOGOUT\n');
+			} catch {
+				socket.destroy();
+			}
+			setTimeout(() => {
+				if (!socket.destroyed) socket.destroy();
+			}, 250).unref();
+			resolve(lines);
 		};
 
 		const timer = setTimeout(() => {

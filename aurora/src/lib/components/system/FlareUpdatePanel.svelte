@@ -3,6 +3,7 @@
 	import { autoScroll } from '$lib/actions/autoScroll';
 	import { apiPost, fetchJsonOrNull } from '$lib/api';
 	import StatusBadge from '$lib/components/StatusBadge.svelte';
+	import { stableJson } from '$lib/format';
 	import { subscribeNodeLogs, type SseHandle } from '$lib/sse';
 	import {
 		Package,
@@ -50,16 +51,11 @@
 		diffusion_recipes_branch: 'main',
 		build_timeout_seconds: 1800
 	});
-	function flareSettingsKey(s: FlareUpdateSettings): string {
-		return JSON.stringify(
-			Object.fromEntries(Object.entries(s).sort(([a], [b]) => a.localeCompare(b)))
-		);
-	}
 	let flareUpdateSaved = $state<FlareUpdateSettings | null>(null);
 	let flareUpdateActiveSettings = $derived(flareUpdateSaved ?? flareUpdateDraft);
 	let flareUpdateDirty = $derived(
 		flareUpdateSaved !== null &&
-			flareSettingsKey(flareUpdateDraft) !== flareSettingsKey(flareUpdateSaved)
+			stableJson(flareUpdateDraft) !== stableJson(flareUpdateSaved)
 	);
 	let flareUpdateJob = $state<FlareUpdateJob | null>(null);
 	let flareParity = $state<FlareParityReport | null>(null);

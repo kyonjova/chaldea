@@ -40,14 +40,15 @@ open registration locks permanently.
    - Aurora sets `X-Accel-Buffering: no` and `Cache-Control: no-cache, no-transform` on all
      Server-Sent Event streams (`/api/*/stream`, `/api/*/logs`) so live telemetry, logs,
      downloads, benchmarks, and fleet maintenance stream without proxy buffering.
-   - Ensure `ORIGIN` in `.env` matches your external HTTPS URL so SvelteKit CSRF and
-     `Secure` session cookies work cleanly.
+   - Ensure `ORIGIN` in `.env` matches the exact browser-facing URL (`http://<lan-ip>:3000`
+     for direct LAN HTTP or `https://aurora.example.com` behind TLS) so SvelteKit CSRF and
+     session cookie `Secure` flags match accurately (never export an empty `ORIGIN=""`).
    - Set `PROTOCOL_HEADER=x-forwarded-proto`, `HOST_HEADER=x-forwarded-host`,
      `ADDRESS_HEADER=x-forwarded-for`, and `XFF_DEPTH` to the **exact** number of trusted
      reverse-proxy hops (e.g. `1` for NPM/Caddy, `2` for Cloudflare → NPM) **only** when Aurora's
      port `3000` is isolated behind that proxy (e.g. `AURORA_BIND=127.0.0.1` or an internal
-     Docker network) so clients cannot bypass the proxy and spoof forwarded headers. Leave all
-     four empty for direct LAN HTTP deployments.
+     Docker network) so clients cannot bypass the proxy and spoof forwarded headers. Leave the
+     `*_HEADER` variables empty for direct LAN HTTP deployments.
 
 ## Environment Variables
 
@@ -59,7 +60,7 @@ See [`.env.example`](.env.example) for a complete, ready-to-copy template.
 | `UPLINK_API_KEY` | *(required)* | Bearer API key (`chaldea key new aurora --scope admin`), server-side only |
 | `AURORA_PORT` | `3000` | Host port mapped to container port `3000` in `docker-compose.yml` |
 | `NODE_EXTRA_CA_CERTS` | `/certs/ca.pem` (in Compose) | Path to Uplink's `ca.pem` for native LAN TLS |
-| `ORIGIN` | *(empty)* | External HTTPS origin when behind a reverse proxy; leave empty for direct LAN HTTP |
+| `ORIGIN` | *(required in Compose)* | Exact browser-facing origin (`http://<lan-ip>:3000` for direct LAN HTTP or `https://aurora.example.com` behind TLS); never export empty `""` |
 | `PROTOCOL_HEADER` | *(empty)* | Set `x-forwarded-proto` **only** behind a trusted TLS-terminating reverse proxy (also gates `Secure` session cookie detection); leave empty for direct LAN HTTP |
 | `HOST_HEADER` | *(empty)* | Set `x-forwarded-host` **only** behind a trusted reverse proxy; leave empty for direct LAN HTTP |
 | `ADDRESS_HEADER` | *(empty)* | Set `x-forwarded-for` (with `XFF_DEPTH=1`) **only** when behind a trusted reverse proxy so login rate limiting keys on client IPs; leave empty for direct container access |
@@ -81,8 +82,29 @@ See [`.env.example`](.env.example) for a complete, ready-to-copy template.
 ### Optional Server-Side Webhook Power Backend (`/data/power.json`)
 
 For smart plugs, switched PDUs, or Home Assistant webhooks instead of (or alongside) NUT,
-create `${AURORA_DATA_DIR}/power.json` (`chmod 600`) inside the persistent Aurora data volume
-with `wake_webhook` / `cycle_webhook` URLs and optional `bearer_token`. Aurora routes
-`POST /api/aurora/power/wake` and `POST /api/aurora/power/cycle` strictly behind Aurora's
-session auth and enforces the same safety gates (active-workload check, Uplink offline
-verification, and UPS `OL` guard).
+create `${AURORA_DATA_DIR}/power.json` (`chmod 600`) inside the persistent Aurora data volume:
+
+```json
+{
+  "targets": [
+    {
+      "id": "fleet-plug",
+      "name": "Spark Fleet Smart Plug",
+      "scope": "fleet",
+      "driver": "webhook",
+      "wake_url": "http://192.0.2.50:8123/api/services/switch/turn_on",
+      "method": "POST",
+      "headers": {
+        "Authorization": "Bearer <token>",
+        "Content-Type": "application/json"
+      },
+      "body": "{\"entity_id\":\"switch.spark_fleet\"}"
+    }
+  ]
+}
+```
+
+Aurora routes `POST /api/aurora/power/wake` and `POST /api/aurora/power/cycle` strictly behind
+Aurora's session auth, enforces `scope: "fleet"` for fleet-wide Graceful Power-Cycle, refuses
+HTTP redirects (`redirect: "error"`), and applies the same safety gates (active-workload check,
+Uplink offline verification, and UPS `OL` guard).

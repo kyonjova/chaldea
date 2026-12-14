@@ -10,6 +10,7 @@
 
 	let liveGroupNames = $derived(Object.keys(cluster.sample?.groups ?? {}));
 	let activeName = $derived(cluster.activeGroupName);
+	let activePing = $derived(lastPing?.group === activeName ? lastPing : null);
 	let group = $derived(cluster.activeGroupMetrics);
 	let latest = $derived(group?.latest ?? null);
 	let detail = $derived(group?.detail ?? null);
@@ -53,10 +54,14 @@
 
 	async function runPing() {
 		if (!activeName || pinging) return;
+		const target = activeName;
 		pinging = true;
 		lastPing = null;
 		try {
-			lastPing = await cluster.pingGroup(activeName);
+			const res = await cluster.pingGroup(target);
+			if (res && activeName === target) {
+				lastPing = { ...res, group: target };
+			}
 		} finally {
 			pinging = false;
 		}
@@ -156,7 +161,7 @@
 					onclick={runPing}
 				>
 					<Radio class="h-3.5 w-3.5" style="color: var(--c-ok)" />
-					{pinging ? 'Pinging…' : lastPing?.ok ? `${lastPing.latency_ms}ms` : 'Ping'}
+					{pinging ? 'Pinging…' : activePing?.ok ? `${activePing.latency_ms}ms` : 'Ping'}
 				</button>
 
 				<button

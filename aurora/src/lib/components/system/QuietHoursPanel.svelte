@@ -13,7 +13,7 @@
 	import ArmedConfirmButton from '$lib/components/ArmedConfirmButton.svelte';
 	import StatusBadge from '$lib/components/StatusBadge.svelte';
 	import { cluster } from '$lib/stores/cluster.svelte';
-	import { fmtDateTime } from '$lib/format';
+	import { fmtDateTime, stableJson } from '$lib/format';
 	import type {
 		QuietHoursConfig,
 		QuietHoursResumeMode,
@@ -59,10 +59,6 @@
 	let qhConfirmRunNow = $state(false);
 	let qhPollTimer: ReturnType<typeof setInterval> | null = null;
 
-	function stableConfigJson(cfg: QuietHoursConfig): string {
-		return JSON.stringify(cfg, Object.keys(cfg).sort());
-	}
-
 	function clearPollTimer() {
 		if (qhPollTimer) {
 			clearInterval(qhPollTimer);
@@ -71,7 +67,7 @@
 	}
 
 	let qhDirty = $derived(
-		qhStatus !== null && stableConfigJson(qhDraft) !== stableConfigJson(qhStatus.config)
+		qhStatus !== null && stableJson(qhDraft) !== stableJson(qhStatus.config)
 	);
 
 	let qhIsOvernight = $derived(qhDraft.start_time > qhDraft.end_time);

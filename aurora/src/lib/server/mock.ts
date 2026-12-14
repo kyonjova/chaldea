@@ -35,10 +35,11 @@ import {
 	createInitialMockBenchHistory,
 	createInitialMockServices,
 	type MockGroupDef
-} from './mock-fixtures';
+} from './mock-fixtures.ts';
 
 interface RunningLaunch {
 	group: string;
+	def: MockGroupDef;
 	id: string;
 	startedAt: number;
 	serving: boolean;
@@ -147,6 +148,7 @@ class MockCluster {
 		const launchId = 'ds41f-20261208T231000Z-a7f2';
 		this.running.set('ds41f', {
 			group: 'ds41f',
+			def: GROUP_DEFS[0],
 			id: launchId,
 			startedAt: now - 420_000,
 			serving: true,
@@ -218,6 +220,14 @@ class MockCluster {
 		return mod >= 4 && mod <= 17;
 	}
 
+	private findGroupDef(name: string): MockGroupDef | undefined {
+		return (
+			this.running.get(name)?.def ??
+			this.customGroups.find((g) => g.name === name) ??
+			GROUP_DEFS.find((g) => g.name === name)
+		);
+	}
+
 	private advanceStep(at: number, step: number): LiveSample {
 		const busyWave = this.isBurst(step);
 		const prefillSpike = step % 28 === 4 || step % 28 === 5;
@@ -226,7 +236,8 @@ class MockCluster {
 
 		// Update per-group points
 		for (const [name, launch] of this.running) {
-			const def = GROUP_DEFS.find((g) => g.name === name)!;
+			const def = launch.def ?? this.findGroupDef(name);
+			if (!def) continue;
 			const active = launch.serving ? (launch.forcedBusy > 0 ? launch.forcedBusy : busyWave ? 1 : 0) : 0;
 			const pending = launch.forcedBusy > 1 ? launch.forcedBusy - 1 : 0;
 			const genTps = active > 0 ? def.baseGenTps + wave * 11.4 + jitter(1) * 4.2 : 0;
@@ -277,7 +288,7 @@ class MockCluster {
 			const node = NODE_NAMES[i];
 			const holder = this.groupHoldingNode(node);
 			const active = holder ? (this.historyGroup.get(holder.group)?.at(-1)?.active ?? 0) > 0 : false;
-			const def = holder ? GROUP_DEFS.find((g) => g.name === holder.group) : null;
+			const def = holder ? (holder.def ?? this.findGroupDef(holder.group) ?? null) : null;
 			const memTotal = Math.round(122 * GIB);
 			const usedGib = def ? def.memUsedGib + (i === 0 ? 1.8 : 0.4) + jitter(i) * 0.3 : 8.4 + i * 0.4;
 			const memFree = Math.max(2 * GIB, Math.round((122 - usedGib) * GIB));
@@ -332,7 +343,7 @@ class MockCluster {
 
 	private groupHoldingNode(node: string): RunningLaunch | null {
 		for (const [name, launch] of this.running) {
-			const def = this.customGroups.find((g) => g.name === name);
+			const def = launch.def ?? this.findGroupDef(name);
 			if (def?.nodes.includes(node)) return launch;
 		}
 		return null;
@@ -341,7 +352,8 @@ class MockCluster {
 	buildLiveSample(at = Date.now()): LiveSample {
 		const groups: Record<string, GroupMetricsLive> = {};
 		for (const [name, launch] of this.running) {
-			const def = GROUP_DEFS.find((g) => g.name === name)!;
+			const def = launch.def ?? this.findGroupDef(name);
+			if (!def) continue;
 			const pts = this.historyGroup.get(name) ?? [];
 			const latest = pts.at(-1) ?? null;
 			const active = (latest?.active ?? 0) > 0;
@@ -686,12 +698,12 @@ class MockCluster {
 	}
 
 	private overlappingHolders(targetName: string): string[] {
-		const target = this.customGroups.find((g) => g.name === targetName);
+		const target = this.findGroupDef(targetName);
 		if (!target) return [];
 		const holders: string[] = [];
-		for (const [name] of this.running) {
+		for (const [name, launch] of this.running) {
 			if (name === targetName) continue;
-			const def = this.customGroups.find((g) => g.name === name);
+			const def = launch.def ?? this.findGroupDef(name);
 			if (def && def.nodes.some((n) => target.nodes.includes(n))) {
 				holders.push(name);
 			}
@@ -889,7 +901,7 @@ class MockCluster {
 				drain?: boolean;
 			};
 			const targetName = body.to ?? '';
-			const def = GROUP_DEFS.find((g) => g.name === targetName);
+			const def = this.findGroupDef(targetName);
 			if (!def) return jsonRes({ error: `unknown group '${targetName}'` }, 404);
 			const ignErr = this.ignitionOverlapError(targetName);
 			if (ignErr) return ignErr;
@@ -931,7 +943,7 @@ class MockCluster {
 		const groupMatch = subpath.match(/^groups\/([^/]+)\/(start|stop|ping|logs)$/);
 		if (groupMatch) {
 			const [, groupName, action] = groupMatch;
-			const def = GROUP_DEFS.find((g) => g.name === groupName);
+			const def = this.findGroupDef(groupName);
 			if (!def) return jsonRes({ error: `unknown group '${groupName}'` }, 404);
 
 			if (action === 'start' && method === 'POST') {
@@ -1214,7 +1226,7 @@ class MockCluster {
 			const act = subpath.slice('full/'.length);
 			const body = (await safeJson(event.request)) as { group?: string; force?: boolean; drain?: boolean };
 			const targetGroup = body.group || [...this.running.keys()][0] || GROUP_DEFS[0].name;
-			const def = GROUP_DEFS.find((g) => g.name === targetGroup) ?? GROUP_DEFS[0];
+			const def = this.findGroupDef(targetGroup) ?? GROUP_DEFS[0];
 			const comfy = this.services[0];
 
 			if (act === 'start') {
@@ -1307,7 +1319,7 @@ class MockCluster {
 			if (!target || !target.serving) {
 				return jsonRes({ error: 'no serving Flare group is available to benchmark' }, 409);
 			}
-			const def = GROUP_DEFS.find((g) => g.name === target.group)!;
+			const def = target.def ?? this.findGroupDef(target.group) ?? GROUP_DEFS[0];
 			const suites = Array.isArray(body.suites) && body.suites.length > 0 ? body.suites : ['smoke'];
 			const profile = body.profile || 'quick';
 			const run: BenchmarkRun = {
@@ -1750,15 +1762,15 @@ class MockCluster {
 				pending_requests: number;
 			}[] = [];
 			for (const [name, run] of this.running.entries()) {
-				const def = this.customGroups.find((g) => g.name === name);
-				const rank0 = def?.nodes[0] ?? 'spark-0';
+				const def = run.def;
+				const rank0 = def.nodes[0] ?? 'spark-0';
 				activeEndpoints.push({
 					group: name,
 					launch: run.id,
-					model: def?.model ?? name,
-					url: `http://${rank0}:${def?.port ?? 7777}`,
+					model: def.model ?? name,
+					url: `http://${rank0}:${def.port ?? 7777}`,
 					rank0_node: rank0,
-					max_model_len: def?.maxModelLen ?? 131072,
+					max_model_len: def.maxModelLen ?? 131072,
 					active_requests: run.forcedBusy,
 					pending_requests: 0
 				});
@@ -1877,10 +1889,7 @@ class MockCluster {
 		if (subpath === 'gateway/sync' && method === 'POST') {
 			const activeModels = [
 				...new Set(
-					[...this.running.keys()].map((name) => {
-						const def = this.customGroups.find((g) => g.name === name);
-						return def?.model ?? name;
-					})
+					[...this.running.entries()].map(([name, run]) => run.def.model ?? name)
 				)
 			].sort();
 			this.pushAudit({
@@ -1907,9 +1916,8 @@ class MockCluster {
 		if (subpath === 'cluster/placements' && method === 'GET') {
 			const tp = Math.max(1, Math.min(4, Number(event.url.searchParams.get('tp') ?? '2') || 2));
 			const busyNodes = new Set<string>();
-			for (const name of this.running.keys()) {
-				const def = this.customGroups.find((g) => g.name === name);
-				def?.nodes.forEach((n) => busyNodes.add(n));
+			for (const run of this.running.values()) {
+				run.def.nodes.forEach((n) => busyNodes.add(n));
 			}
 			const freeNodes: string[] = NODE_NAMES.filter((n) => !busyNodes.has(n));
 			const placements: { nodes: string[]; roce_flag: string | null; transport: string; port_suggestion: number }[] = [];
@@ -1937,7 +1945,7 @@ class MockCluster {
 				busy_nodes: [...busyNodes],
 				unreachable_nodes: [],
 				rdma_degraded_nodes: [],
-				used_ports: [...this.running.keys()].map((k) => this.customGroups.find((g) => g.name === k)?.port ?? 7777),
+				used_ports: [...this.running.values()].map((r) => r.def.port ?? 7777),
 				placements
 			});
 		}
@@ -2671,12 +2679,46 @@ class MockCluster {
 		}
 
 		if (subpath === 'models/delete' && method === 'POST') {
-			const body = (await safeJson(event.request)) as { dir_name?: string; confirm?: boolean };
-			if (!body.confirm) {
-				return jsonRes({ error: `pass confirm=true to delete '${body.dir_name ?? ''}'` }, 400);
+			const body = (await safeJson(event.request)) as {
+				dir_name?: string;
+				target?: string;
+				confirm?: boolean;
+				dry_run?: boolean;
+			};
+			const dirName = String(body.dir_name ?? '').trim();
+			const target = body.target === 'cores' ? 'cores' : 'models';
+			if (!dirName) {
+				return jsonRes({ error: 'dir_name is required' }, 400);
 			}
-			this.pushAudit({ category: 'downloads', event: 'model_deleted', dir_name: body.dir_name, key: 'operator' });
-			return jsonRes({ deleted: body.dir_name });
+			const root = target === 'cores' ? '/home/operator/flare-cores' : '/mnt/models';
+			if (body.dry_run) {
+				return jsonRes({
+					dry_run: true,
+					target,
+					dir_name: dirName,
+					path: `${root}/${dirName}`,
+					total_bytes: Math.round(14.6 * GIB),
+					file_count: 18,
+					nodes: target === 'cores' ? ['spark-0'] : NODE_NAMES,
+					warnings: []
+				});
+			}
+			if (!body.confirm) {
+				return jsonRes({ error: `pass confirm=true to delete '${dirName}'` }, 400);
+			}
+			this.pushAudit({
+				category: 'downloads',
+				event: 'model_deleted',
+				dir_name: dirName,
+				target,
+				key: 'operator'
+			});
+			return jsonRes({
+				deleted: dirName,
+				target,
+				path: `${root}/${dirName}`,
+				freed_bytes: Math.round(14.6 * GIB)
+			});
 		}
 
 		if (subpath === 'maintenance' && method === 'GET') {
@@ -3193,6 +3235,90 @@ class MockCluster {
 			return sseRes(stream);
 		}
 
+		if (subpath === 'ready' && method === 'GET') {
+			return jsonRes({ ok: true, ready: true, cluster: 'sparks-demo' });
+		}
+
+		const svcGetMatch = subpath.match(/^services\/([^/]+)$/);
+		if (svcGetMatch && method === 'GET') {
+			const id = decodeURIComponent(svcGetMatch[1]);
+			const existing = this.services.find((s) => s.id === id);
+			if (!existing) return jsonRes({ error: `unknown service '${id}'` }, 404);
+			return jsonRes({
+				service: existing,
+				config: {
+					id: existing.id,
+					name: existing.name,
+					kind: existing.kind,
+					category: existing.category,
+					driver: existing.driver,
+					node: existing.node,
+					url: existing.url,
+					warn_on_flare_overlap: existing.warn_on_flare_overlap ?? false,
+					stop_on_quiet_hours: existing.stop_on_quiet_hours ?? true
+				},
+				source: existing.source ?? 'config'
+			});
+		}
+
+		if (subpath === 'fleet/lease' && method === 'GET') {
+			return jsonRes({ holder: null });
+		}
+		if (subpath === 'fleet/lease/break' && method === 'POST') {
+			return jsonRes({ broken: false, previous: null });
+		}
+
+		if (subpath === 'cores' && method === 'GET') {
+			return jsonRes({
+				cores: this.customGroups.map((g) => ({
+					model: g.model,
+					core: g.core,
+					nodes: g.nodes,
+					bytes: Math.round(g.memUsedGib * GIB)
+				}))
+			});
+		}
+		if (subpath === 'cores/local' && method === 'GET') {
+			return jsonRes({
+				models: this.customGroups.map((g) => ({
+					model: g.model,
+					version: 'gb10-tp4',
+					logical_bytes: Math.round(g.memUsedGib * GIB)
+				}))
+			});
+		}
+		if (subpath === 'cores/push' && method === 'POST') {
+			const body = (await safeJson(event.request)) as { core?: string; nodes?: string[] };
+			return jsonRes({ accepted: true, core: body.core ?? '', nodes: body.nodes ?? ['spark-0'] }, 202);
+		}
+		if (subpath === 'cores/remove' && method === 'POST') {
+			const body = (await safeJson(event.request)) as { spec?: string; dry_run?: boolean; confirm?: boolean };
+			if (body.dry_run) {
+				return jsonRes({ dry_run: true, spec: body.spec ?? '', estimated_bytes: Math.round(12 * GIB), commands: [] });
+			}
+			if (!body.confirm) return jsonRes({ error: 'pass confirm=true to remove cached core' }, 400);
+			return jsonRes({ ok: true, removed: body.spec ?? '' });
+		}
+		if (subpath === 'cores/gc' && method === 'POST') {
+			const body = (await safeJson(event.request)) as { dry_run?: boolean };
+			if (body.dry_run) {
+				return jsonRes({ dry_run: true, commands: [], results: [] });
+			}
+			return jsonRes({ ok: true, results: [{ node: 'spark-0', report: { reclaimed_bytes: 0, removed_entries: 0 } }] });
+		}
+
+		if (subpath === 'notify/test' && method === 'POST') {
+			this.pushAudit({ category: 'notify', event: 'notify_test_sent', key: 'operator' });
+			return jsonRes({ ok: true, delivered: true });
+		}
+
+		if ((subpath === 'metrics/prometheus' || subpath === 'self-metrics') && method === 'GET') {
+			return new Response(
+				'# HELP chaldea_mock_up Mock metrics endpoint\n# TYPE chaldea_mock_up gauge\nchaldea_mock_up 1\n',
+				{ status: 200, headers: { 'Content-Type': 'text/plain; version=0.0.4' } }
+			);
+		}
+
 		return jsonRes({ error: `Mock route /api/${subpath} is not implemented` }, 501);
 	}
 
@@ -3204,6 +3330,7 @@ class MockCluster {
 
 		const launch: RunningLaunch = {
 			group: def.name,
+			def,
 			id,
 			startedAt: Date.now(),
 			serving: false,

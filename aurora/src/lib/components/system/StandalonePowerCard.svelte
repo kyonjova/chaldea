@@ -1,6 +1,7 @@
 <script lang="ts">
 	import { Power } from '@lucide/svelte';
 	import { apiPost } from '$lib/api';
+	import ArmedConfirmButton from '$lib/components/ArmedConfirmButton.svelte';
 	import { cluster } from '$lib/stores/cluster.svelte';
 	import type { MaintenanceJob } from '$lib/types';
 
@@ -19,7 +20,8 @@
 	let powerForce = $state(false);
 	let powerTargetAll = $state(true);
 	let powerSelectedNodes = $state<string[]>([]);
-	let powerConfirmAction = $state<'reboot' | 'shutdown' | null>(null);
+	let rebootArmed = $state(false);
+	let shutdownArmed = $state(false);
 
 	let isBlocked = $derived(busy || disabled);
 
@@ -29,12 +31,14 @@
 		} else {
 			powerSelectedNodes = [...powerSelectedNodes, name];
 		}
-		powerConfirmAction = null;
+		rebootArmed = false;
+		shutdownArmed = false;
 	}
 
 	async function executeStandalonePower(action: 'reboot' | 'shutdown') {
 		busy = true;
-		powerConfirmAction = null;
+		rebootArmed = false;
+		shutdownArmed = false;
 		try {
 			const payload: { nodes?: string[]; force: boolean } = { force: powerForce };
 			if (!powerTargetAll) {
@@ -102,7 +106,8 @@
 					"
 					onclick={() => {
 						powerTargetAll = true;
-						powerConfirmAction = null;
+						rebootArmed = false;
+						shutdownArmed = false;
 					}}
 				>
 					Full Fleet
@@ -117,7 +122,8 @@
 					"
 					onclick={() => {
 						powerTargetAll = false;
-						powerConfirmAction = null;
+						rebootArmed = false;
+						shutdownArmed = false;
 					}}
 				>
 					Select Spark(s)
@@ -149,65 +155,32 @@
 		</div>
 
 		<div class="flex shrink-0 flex-wrap items-center gap-2">
-			{#if powerConfirmAction === 'reboot'}
-				<button
-					type="button"
-					class="inline-flex min-h-9 items-center gap-1.5 rounded-xl px-3.5 text-xs font-semibold transition hover:brightness-110 disabled:opacity-45"
-					style="background: var(--c-amber); color: var(--c-bg)"
-					disabled={isBlocked}
-					onclick={() => executeStandalonePower('reboot')}
-				>
-					<Power class="h-3.5 w-3.5" />
-					Confirm Reboot {powerTargetAll ? 'Fleet' : `(${powerSelectedNodes.length})`}
-				</button>
-				<button
-					type="button"
-					class="min-h-9 rounded-xl border px-3 text-xs font-medium"
-					style="border-color: var(--c-border); color: var(--c-muted)"
-					onclick={() => (powerConfirmAction = null)}
-				>
-					Cancel
-				</button>
-			{:else if powerConfirmAction === 'shutdown'}
-				<button
-					type="button"
-					class="inline-flex min-h-9 items-center gap-1.5 rounded-xl px-3.5 text-xs font-semibold transition hover:brightness-110 disabled:opacity-45"
-					style="background: var(--c-crimson); color: var(--c-bg)"
-					disabled={isBlocked}
-					onclick={() => executeStandalonePower('shutdown')}
-				>
-					<Power class="h-3.5 w-3.5" />
-					Confirm Shutdown {powerTargetAll ? 'Fleet' : `(${powerSelectedNodes.length})`}
-				</button>
-				<button
-					type="button"
-					class="min-h-9 rounded-xl border px-3 text-xs font-medium"
-					style="border-color: var(--c-border); color: var(--c-muted)"
-					onclick={() => (powerConfirmAction = null)}
-				>
-					Cancel
-				</button>
-			{:else}
-				<button
-					type="button"
-					class="inline-flex min-h-9 items-center gap-1.5 rounded-xl border px-3.5 text-xs font-semibold transition hover:bg-white/5 disabled:opacity-45"
-					style="border-color: var(--c-amber); color: var(--c-amber)"
+			{#snippet powerIcon()}
+				<Power class="h-3.5 w-3.5" />
+			{/snippet}
+			{#if !shutdownArmed}
+				<ArmedConfirmButton
+					bind:armed={rebootArmed}
+					tone="amber"
+					label="Reboot {powerTargetAll ? 'Fleet' : 'Selected'}"
+					confirmLabel="Confirm Reboot {powerTargetAll ? 'Fleet' : `(${powerSelectedNodes.length})`}"
 					disabled={isBlocked || (!powerTargetAll && powerSelectedNodes.length === 0)}
-					onclick={() => (powerConfirmAction = 'reboot')}
-				>
-					<Power class="h-3.5 w-3.5" />
-					Reboot {powerTargetAll ? 'Fleet' : 'Selected'}
-				</button>
-				<button
-					type="button"
-					class="inline-flex min-h-9 items-center gap-1.5 rounded-xl border px-3.5 text-xs font-semibold transition hover:bg-white/5 disabled:opacity-45"
-					style="border-color: var(--c-crimson); color: var(--c-crimson)"
+					icon={powerIcon}
+					onarm={() => (shutdownArmed = false)}
+					onconfirm={() => executeStandalonePower('reboot')}
+				/>
+			{/if}
+			{#if !rebootArmed}
+				<ArmedConfirmButton
+					bind:armed={shutdownArmed}
+					tone="crimson"
+					label="Shutdown {powerTargetAll ? 'Fleet' : 'Selected'}"
+					confirmLabel="Confirm Shutdown {powerTargetAll ? 'Fleet' : `(${powerSelectedNodes.length})`}"
 					disabled={isBlocked || (!powerTargetAll && powerSelectedNodes.length === 0)}
-					onclick={() => (powerConfirmAction = 'shutdown')}
-				>
-					<Power class="h-3.5 w-3.5" />
-					Shutdown {powerTargetAll ? 'Fleet' : 'Selected'}
-				</button>
+					icon={powerIcon}
+					onarm={() => (rebootArmed = false)}
+					onconfirm={() => executeStandalonePower('shutdown')}
+				/>
 			{/if}
 		</div>
 	</div>

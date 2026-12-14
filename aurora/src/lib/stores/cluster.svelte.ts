@@ -236,28 +236,51 @@ class ClusterStore {
 		if (data) this.health = data;
 	}
 
+	private historySeq = 0;
+
 	async refreshGroups() {
 		const data = await fetchJsonOrNull<GroupsResponse>('/api/groups');
 		if (data) {
 			this.groups = data.groups ?? [];
-			if (data.operation !== undefined) this.operation = data.operation;
+			if (data.operation !== undefined) {
+				const incoming = data.operation;
+				const current = this.operation;
+				if (!current) {
+					this.operation = incoming;
+				} else if (incoming === null) {
+					if (current.state !== 'running') this.operation = null;
+				} else if (incoming.id > current.id) {
+					this.operation = incoming;
+				} else if (incoming.id === current.id) {
+					if (current.state === 'running' || incoming.state !== 'running') {
+						const mergedLog =
+							(current.log?.length ?? 0) > (incoming.log?.length ?? 0)
+								? current.log
+								: incoming.log;
+						this.operation = { ...incoming, log: mergedLog };
+					}
+				}
+			}
 			if (data.last_crash !== undefined) this.lastCrash = data.last_crash;
 		}
 	}
 
 	async refreshHistory(windowSec = this.historyWindow) {
 		this.historyWindow = windowSec;
+		const seq = ++this.historySeq;
 		const data = await fetchJsonOrNull<MetricsHistoryResponse>(`/api/metrics?window=${windowSec}`);
-		if (!data) return;
-		this.sample = {
-			cluster: data.cluster,
-			at: data.at,
-			groups: data.groups ?? {},
-			nodes: data.nodes ?? {},
-			comfy: data.comfy,
-			services: data.services,
-			ups: data.ups?.live ? { live: data.ups.live } : null
-		};
+		if (!data || seq !== this.historySeq) return;
+		if (!this.sample || data.at >= this.sample.at) {
+			this.sample = {
+				cluster: data.cluster,
+				at: data.at,
+				groups: data.groups ?? {},
+				nodes: data.nodes ?? {},
+				comfy: data.comfy,
+				services: data.services,
+				ups: data.ups?.live ? { live: data.ups.live } : null
+			};
+		}
 		this.groupSeries.clear();
 		for (const [name, g] of Object.entries(data.groups ?? {})) {
 			if (g.series) this.groupSeries.set(name, g.series);

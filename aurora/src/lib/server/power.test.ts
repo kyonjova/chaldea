@@ -227,7 +227,7 @@ test('startGracefulCycle unloadFirst uses fleet/down and non-forced maintenance 
 				}
 				return new Response(JSON.stringify({ ok: true }), { status: 200 });
 			}
-			if (url.endsWith('/api/cluster')) {
+			if (url.endsWith('/api/groups')) {
 				return new Response(JSON.stringify({ groups: [] }), { status: 200 });
 			}
 			if (url.endsWith('/api/services')) {
@@ -306,5 +306,73 @@ test('startGracefulCycle unloadFirst uses fleet/down and non-forced maintenance 
 		if (origUps === undefined) delete process.env.AURORA_NUT_UPS;
 		else process.env.AURORA_NUT_UPS = origUps;
 		await srv.close();
+	}
+});
+
+test('startGracefulCycle rejects node-scoped targets and fails closed when workload probe fails', async () => {
+	const fs = await import('node:fs');
+	const os = await import('node:os');
+	const path = await import('node:path');
+	const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'aurora-power-test-'));
+	const cfgPath = path.join(tmpDir, 'power.json');
+	fs.writeFileSync(
+		cfgPath,
+		JSON.stringify({
+			targets: [
+				{
+					id: 'node-2',
+					name: 'spark-2 plug',
+					scope: 'node',
+					node: 'spark-2',
+					driver: 'webhook',
+					wake_url: 'http://192.0.2.50/wake',
+					method: 'POST'
+				},
+				{
+					id: 'fleet-plug',
+					name: 'Fleet plug',
+					scope: 'fleet',
+					driver: 'webhook',
+					wake_url: 'http://192.0.2.51/wake',
+					method: 'POST'
+				}
+			]
+		})
+	);
+
+	const origFetch = globalThis.fetch;
+	const origMock = process.env.AURORA_MOCK;
+	const origDataDir = process.env.AURORA_DATA_DIR;
+	try {
+		delete process.env.AURORA_MOCK;
+		process.env.AURORA_DATA_DIR = tmpDir;
+		globalThis.fetch = (async (input: RequestInfo | URL) => {
+			const url = String(input);
+			if (url.endsWith('/api/health')) {
+				return new Response(JSON.stringify({ ok: true }), { status: 200 });
+			}
+			if (url.endsWith('/api/groups')) {
+				return new Response(JSON.stringify({ error: 'internal error' }), { status: 500 });
+			}
+			return new Response(JSON.stringify({ services: [] }), { status: 200 });
+		}) as unknown as typeof fetch;
+
+		const ctrl = new PowerController();
+		// Node-scoped target must never trigger a fleet-wide graceful power cycle.
+		const nodeRes = await ctrl.startGracefulCycle({ targetId: 'node-2', unloadFirst: false });
+		assert.equal(nodeRes.status, 400);
+		assert.equal(nodeRes.body.code, 'invalid_target_scope');
+
+		// Fleet-scoped target fails closed when /api/groups probe returns 500 (unless forceShutdown).
+		const probeFailRes = await ctrl.startGracefulCycle({ targetId: 'fleet-plug', unloadFirst: false });
+		assert.equal(probeFailRes.status, 502);
+		assert.equal(probeFailRes.body.code, 'workload_probe_failed');
+	} finally {
+		globalThis.fetch = origFetch;
+		if (origMock === undefined) delete process.env.AURORA_MOCK;
+		else process.env.AURORA_MOCK = origMock;
+		if (origDataDir === undefined) delete process.env.AURORA_DATA_DIR;
+		else process.env.AURORA_DATA_DIR = origDataDir;
+		fs.rmSync(tmpDir, { recursive: true, force: true });
 	}
 });

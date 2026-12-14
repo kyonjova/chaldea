@@ -24,13 +24,25 @@
 	} = $props();
 
 	const modalId = Symbol('modal');
+	let panelEl = $state<HTMLDivElement | null>(null);
+
+	const FOCUSABLE_SELECTOR =
+		'a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
 
 	$effect(() => {
 		if (!open) return;
+		const opener =
+			typeof document !== 'undefined' ? (document.activeElement as HTMLElement | null) : null;
 		openStack.push(modalId);
+		queueMicrotask(() => {
+			if (openStack.at(-1) === modalId && panelEl && !panelEl.contains(document.activeElement)) {
+				panelEl.focus();
+			}
+		});
 		return () => {
 			const idx = openStack.lastIndexOf(modalId);
 			if (idx !== -1) openStack.splice(idx, 1);
+			opener?.focus?.();
 		};
 	});
 
@@ -39,9 +51,35 @@
 	}
 
 	function handleKeydown(e: KeyboardEvent) {
-		if (!open || busy || e.key !== 'Escape' || openStack.at(-1) !== modalId) return;
-		e.preventDefault();
-		onclose();
+		if (!open || openStack.at(-1) !== modalId) return;
+		if (e.key === 'Escape') {
+			if (busy) return;
+			e.preventDefault();
+			onclose();
+			return;
+		}
+		if (e.key === 'Tab' && panelEl) {
+			const focusables = [...panelEl.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR)].filter(
+				(el) => el.offsetParent !== null
+			);
+			if (focusables.length === 0) {
+				e.preventDefault();
+				panelEl.focus();
+				return;
+			}
+			const first = focusables[0];
+			const last = focusables[focusables.length - 1];
+			const active = document.activeElement as HTMLElement | null;
+			if (e.shiftKey) {
+				if (!active || active === first || !panelEl.contains(active)) {
+					e.preventDefault();
+					last.focus();
+				}
+			} else if (!active || active === last || !panelEl.contains(active)) {
+				e.preventDefault();
+				first.focus();
+			}
+		}
 	}
 </script>
 
@@ -56,12 +94,17 @@
 	>
 		<button
 			type="button"
+			tabindex="-1"
 			class="fixed inset-0 cursor-default"
 			aria-label="Close"
 			onclick={requestClose}
 		></button>
 
-		<div class="cockpit-card relative z-10 w-full rounded-t-2xl sm:rounded-xl {panelClass}">
+		<div
+			bind:this={panelEl}
+			tabindex="-1"
+			class="cockpit-card relative z-10 w-full rounded-t-2xl outline-none sm:rounded-xl {panelClass}"
+		>
 			{@render children()}
 		</div>
 	</div>

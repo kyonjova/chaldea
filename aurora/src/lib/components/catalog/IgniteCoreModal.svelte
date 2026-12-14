@@ -289,17 +289,14 @@
 					})
 				);
 			} else if (recipe) {
-				const kind: IgnitionKind =
-					recipe.modality === 'diffusion' || recipe.modality === 'omni' ? 'diffusion' : 'llm';
-				const localDir =
-					recipe.local_status === 'up_to_date' && recipe.target_dir ? recipe.target_dir : null;
+				const defaults = recipeDefaults(recipe);
 				nextSlots.push(
 					createSlotFromSpec({
 						model: recipe.alias,
-						kind,
+						kind: defaults.kind,
 						supportedTpSizes: recipe.tp_sizes,
 						preferredTp: recipe.tp_sizes.find((t) => t <= initAvail.length) ?? recipe.tp_sizes[0] ?? 1,
-						localCheckpointDir: localDir,
+						localCheckpointDir: defaults.localCheckpointDir,
 						avail: initAvail
 					})
 				);
@@ -314,19 +311,14 @@
 						recipes.find((r) => r.tp_sizes.length === 0 || r.tp_sizes.some((t) => t <= initAvail.length)) ??
 						recipes[0];
 					if (fallbackRecipe) {
+						const defaults = recipeDefaults(fallbackRecipe);
 						nextSlots.push(
 							createSlotFromSpec({
 								model: fallbackRecipe.alias,
-								kind:
-									fallbackRecipe.modality === 'diffusion' || fallbackRecipe.modality === 'omni'
-										? 'diffusion'
-										: 'llm',
+								kind: defaults.kind,
 								supportedTpSizes: fallbackRecipe.tp_sizes,
 								preferredTp: 1,
-								localCheckpointDir:
-									fallbackRecipe.local_status === 'up_to_date' && fallbackRecipe.target_dir
-										? fallbackRecipe.target_dir
-										: null,
+								localCheckpointDir: defaults.localCheckpointDir,
 								avail: initAvail
 							})
 						);
@@ -338,6 +330,16 @@
 		});
 	});
 
+	function recipeDefaults(r: RecipeCatalogItem): {
+		kind: IgnitionKind;
+		localCheckpointDir: string | null;
+	} {
+		return {
+			kind: r.modality === 'diffusion' || r.modality === 'omni' ? 'diffusion' : 'llm',
+			localCheckpointDir: r.local_status === 'up_to_date' && r.target_dir ? r.target_dir : null
+		};
+	}
+
 	function addParallelSlot() {
 		const avail = remainingIdleNodes;
 		if (avail.length === 0) return;
@@ -346,17 +348,16 @@
 			recipes.find((r) => r.tp_sizes.includes(1)) ??
 			recipes.find((r) => r.tp_sizes.some((t) => t <= avail.length)) ??
 			recipes[0];
-		const newSlot = fitting
+		const fittingDefaults = fitting ? recipeDefaults(fitting) : null;
+		const newSlot = fitting && fittingDefaults
 			? createSlotFromSpec({
 					model: fitting.alias,
-					kind:
-						fitting.modality === 'diffusion' || fitting.modality === 'omni' ? 'diffusion' : 'llm',
+					kind: fittingDefaults.kind,
 					supportedTpSizes: fitting.tp_sizes,
 					preferredTp: fitting.tp_sizes.includes(1)
 						? 1
 						: (fitting.tp_sizes.find((t) => t <= avail.length) ?? 1),
-					localCheckpointDir:
-						fitting.local_status === 'up_to_date' && fitting.target_dir ? fitting.target_dir : null,
+					localCheckpointDir: fittingDefaults.localCheckpointDir,
 					avail
 				})
 			: createSlotFromSpec({
@@ -376,23 +377,21 @@
 
 	function applyRecipeToSlot(slot: IgniteDraftSlot, hit: RecipeCatalogItem) {
 		const avail = availableNodesForSlot(slot.uid);
-		const kind: IgnitionKind =
-			hit.modality === 'diffusion' || hit.modality === 'omni' ? 'diffusion' : 'llm';
+		const defaults = recipeDefaults(hit);
 		const supported = hit.tp_sizes.length > 0 ? [...hit.tp_sizes].sort((a, b) => a - b) : [1];
 		const tp = supported.includes(slot.tpSize) && slot.tpSize <= avail.length
 			? slot.tpSize
 			: (supported.find((t) => t <= avail.length) ?? supported[0] ?? 1);
 		const picked = pickBestPlacement(tp, avail);
-		const localDir = hit.local_status === 'up_to_date' && hit.target_dir ? hit.target_dir : null;
 		const rank0Info = nodes.find((n) => n.name === picked.nodes[0]) ?? null;
-		const canUseLocal = isLocalCheckpointAccessible(localDir, modelsDirShared, rank0Info);
+		const canUseLocal = isLocalCheckpointAccessible(defaults.localCheckpointDir, modelsDirShared, rank0Info);
 		slot.model = hit.alias;
-		slot.kind = kind;
+		slot.kind = defaults.kind;
 		slot.supportedTpSizes = supported;
 		slot.tpSize = tp;
 		slot.selectedNodes = picked.nodes;
 		slot.roceFlag = picked.roceFlag;
-		slot.localCheckpointDir = localDir;
+		slot.localCheckpointDir = defaults.localCheckpointDir;
 		slot.weightSource = canUseLocal ? 'local' : 'alias';
 		slot.submitError = null;
 	}

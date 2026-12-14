@@ -89,7 +89,15 @@ async function hashPassword(password: string): Promise<string> {
 	return `scrypt$${salt}$${derived.toString('hex')}`;
 }
 
+const MAX_PASSWORD_LEN = 256;
+
+function resolveSessionSecret(): string {
+	const envSecret = process.env.AURORA_SESSION_SECRET?.trim() ?? '';
+	return envSecret.length >= 32 ? envSecret : crypto.randomBytes(32).toString('hex');
+}
+
 async function verifyPassword(password: string, encoded: string): Promise<boolean> {
+	if (password.length > MAX_PASSWORD_LEN) return false;
 	const parts = encoded.split('$');
 	if (parts.length !== 3 || parts[0] !== 'scrypt') return false;
 	const [, salt, expectedHex] = parts;
@@ -149,8 +157,7 @@ async function readAuthFile(): Promise<StoredAuth | null> {
 			version: 1,
 			email: envEmail,
 			passwordHash: await hashPassword(envPassword),
-			sessionSecret:
-				envSecret.length >= 32 ? envSecret : crypto.randomBytes(32).toString('hex'),
+			sessionSecret: resolveSessionSecret(),
 			createdAt: new Date().toISOString()
 		};
 		cachedSource = 'env';
@@ -448,13 +455,13 @@ export async function registerFirstAdmin(
 
 	const dir = getDataDir();
 	await fsp.mkdir(dir, { recursive: true, mode: 0o700 });
+	await fsp.chmod(dir, 0o700).catch(() => {});
 
 	const stored: StoredAuth = {
 		version: 1,
 		email: cleanEmail,
 		passwordHash: await hashPassword(password),
-		sessionSecret:
-			process.env.AURORA_SESSION_SECRET?.trim() || crypto.randomBytes(32).toString('hex'),
+		sessionSecret: resolveSessionSecret(),
 		createdAt: new Date().toISOString()
 	};
 
@@ -533,7 +540,16 @@ export function isRequestHttps(event: RequestEvent): boolean {
 	const protoHeader = process.env.PROTOCOL_HEADER?.trim().toLowerCase();
 	if (protoHeader) {
 		const proto = event.request.headers.get(protoHeader)?.split(',')[0]?.trim().toLowerCase();
-		if (proto === 'https') return true;
+		return proto === 'https';
+	}
+	const configuredOrigin = process.env.ORIGIN?.trim().toLowerCase();
+	if (configuredOrigin) {
+		return configuredOrigin.startsWith('https://');
+	}
+	const rawReq = (event.platform as { req?: { socket?: { encrypted?: boolean } } } | undefined)
+		?.req;
+	if (rawReq) {
+		return rawReq.socket?.encrypted === true;
 	}
 	return event.url.protocol === 'https:';
 }

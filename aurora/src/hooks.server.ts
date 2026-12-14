@@ -79,6 +79,18 @@ function warnProxyMisconfigurationOnce(): void {
 	}
 }
 
+const PUBLIC_API_PATHS = new Set([
+	'/api/auth/login',
+	'/api/auth/logout',
+	'/api/auth/setup',
+	'/api/auth/status',
+	'/api/health',
+	'/api/ready',
+	'/api/aurora/health'
+]);
+
+const MUTATING_METHODS = new Set(['POST', 'PUT', 'PATCH', 'DELETE']);
+
 export const handle: Handle = async ({ event, resolve }) => {
 	warnProxyMisconfigurationOnce();
 	const disabled = isAuthDisabled();
@@ -98,13 +110,30 @@ export const handle: Handle = async ({ event, resolve }) => {
 
 	const { pathname } = event.url;
 
-	// Public auth endpoints and unauthenticated health/liveness probes
-	if (
-		pathname.startsWith('/api/auth/') ||
-		pathname === '/api/health' ||
-		pathname === '/api/ready' ||
-		pathname === '/api/aurora/health'
-	) {
+	// Enforce same-origin checks on all state-changing requests regardless of Content-Type
+	// (protects empty-body and Blob POSTs against cross-port / same-site CSRF).
+	if (MUTATING_METHODS.has(event.request.method)) {
+		const secFetchSite = event.request.headers.get('sec-fetch-site')?.trim().toLowerCase();
+		const reqOrigin = event.request.headers.get('origin')?.trim();
+		const configuredOrigin = process.env.ORIGIN?.trim().replace(/\/+$/, '');
+		const expectedOrigin = configuredOrigin || `${https ? 'https:' : 'http:'}//${event.url.host}`;
+		if (
+			(secFetchSite && secFetchSite !== 'same-origin' && secFetchSite !== 'none') ||
+			(reqOrigin && reqOrigin !== expectedOrigin)
+		) {
+			return applySecurityHeaders(
+				new Response(JSON.stringify({ error: 'Cross-origin mutation forbidden' }), {
+					status: 403,
+					headers: { 'Content-Type': 'application/json' }
+				}),
+				https
+			);
+		}
+	}
+
+	// Public auth endpoints and unauthenticated health/liveness probes (exact allowlist; never
+	// use prefix matching that could be bypassed with percent-encoded `..%2f` segments).
+	if (PUBLIC_API_PATHS.has(pathname)) {
 		return applySecurityHeaders(await resolve(event), https);
 	}
 

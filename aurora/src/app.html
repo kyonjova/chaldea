@@ -15,7 +15,7 @@
 		<script>
 			try {
 				const t = localStorage.getItem('chaldea-theme');
-				if (t) document.documentElement.setAttribute('data-theme', t);
+				if (t && /^[a-z]{3,16}$/.test(t)) document.documentElement.setAttribute('data-theme', t);
 			} catch {}
 		</script>
 		%sveltekit.head%
