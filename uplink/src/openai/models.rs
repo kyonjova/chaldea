@@ -144,10 +144,10 @@ fn select_canonical_meta<'a>(list: &[&'a RouteTarget]) -> Option<&'a ModelMetada
             );
             (
                 has_explicit_mod,
-                usize::from(m.produces_image()),
+                usize::from(m.produces_media()),
                 m.supported_endpoints().len(),
-                m.resolutions.len(),
-                usize::from(m.image_editing),
+                m.resolutions.len() + m.video_variants.len(),
+                usize::from(m.image_editing || m.video_i2v),
                 usize::from(m.steps.is_some()),
                 usize::from(m.max_model_len.is_some()),
             )
@@ -172,7 +172,7 @@ fn attach_meta_fields(obj: &mut Value, meta: &ModelMetadata) {
             "output_modalities": meta.output_modalities,
         });
     }
-    if has_modality || meta.produces_image() {
+    if has_modality || meta.produces_media() {
         let mut flare = serde_json::Map::new();
         if !meta.input_modalities.is_empty() {
             flare.insert("input_modalities".into(), json!(meta.input_modalities));
@@ -186,6 +186,18 @@ fn attach_meta_fields(obj: &mut Value, meta: &ModelMetadata) {
                 flare.insert("default_resolution".into(), json!(def_res));
             }
             flare.insert("image_editing".into(), json!(meta.image_editing));
+        }
+        if meta.produces_video() {
+            if !meta.video_variants.is_empty() {
+                flare.insert("video_variants".into(), json!(meta.video_variants));
+            }
+            if let Some(ref def_size) = meta.default_video_size {
+                flare.insert("default_video_size".into(), json!(def_size));
+            }
+            if let Some(ref def_secs) = meta.default_video_seconds {
+                flare.insert("default_video_seconds".into(), json!(def_secs));
+            }
+            flare.insert("video_i2v".into(), json!(meta.video_i2v));
         }
         if let Some(ref steps) = meta.steps {
             flare.insert(
@@ -284,6 +296,17 @@ fn build_model_info_from_meta(
         info.insert("supported_sizes".into(), json!(m.resolutions));
         if let Some(ref def_res) = m.default_resolution {
             info.insert("default_size".into(), json!(def_res));
+        }
+    }
+    if let Some(m) = meta
+        && m.produces_video()
+    {
+        let video_sizes = m.video_sizes();
+        if !video_sizes.is_empty() {
+            info.insert("supported_video_sizes".into(), json!(video_sizes));
+        }
+        if let Some(ref def_size) = m.default_video_size {
+            info.insert("default_video_size".into(), json!(def_size));
         }
     }
     json!({

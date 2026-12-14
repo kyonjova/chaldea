@@ -37,13 +37,27 @@ pub struct DiffusionSteps {
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct VideoVariant {
+    pub size: String,
+    pub width: u32,
+    pub height: u32,
+    pub frames: u32,
+    pub fps: u32,
+    pub seconds: String,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub has_audio: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub default: bool,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ModelMetadata {
     pub id: String,
     pub max_model_len: Option<u64>,
     pub max_concurrency: Option<u64>,
     pub prefill_chunk_size: Option<u64>,
     /// Modality arrow from `/v1/models` `architecture.modality` (e.g. `"text->image"`,
-    /// `"text+image->text+image"`).
+    /// `"text->video"`, `"text+image->video+audio"`, `"text+image->text+image"`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub modality: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -56,6 +70,14 @@ pub struct ModelMetadata {
     pub default_resolution: Option<String>,
     #[serde(default, skip_serializing_if = "is_false")]
     pub image_editing: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub video_variants: Vec<VideoVariant>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_video_size: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_video_seconds: Option<String>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub video_i2v: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub steps: Option<DiffusionSteps>,
 }
@@ -127,19 +149,64 @@ impl ModelMetadata {
         self.effective_outputs().iter().any(|m| m == "image")
     }
 
+    /// True when the core produces videos (`/v1/videos`).
+    pub fn produces_video(&self) -> bool {
+        self.effective_outputs().iter().any(|m| m == "video") || !self.video_variants.is_empty()
+    }
+
+    /// True when the core produces audio (e.g. co-emitted FLAC audio alongside video).
+    pub fn produces_audio(&self) -> bool {
+        self.effective_outputs().iter().any(|m| m == "audio")
+            || self.video_variants.iter().any(|v| v.has_audio)
+    }
+
+    /// True when the core produces any visual diffusion output (images or videos).
+    pub fn produces_media(&self) -> bool {
+        self.produces_image() || self.produces_video()
+    }
+
     /// True when the core accepts vision/image inputs.
     pub fn accepts_image(&self) -> bool {
         self.effective_inputs().iter().any(|m| m == "image")
     }
 
-    /// Pure-diffusion core (zero-KV `ServingRuntime::Diffusion`): produces images without text.
-    pub fn is_pure_diffusion(&self) -> bool {
-        self.produces_image() && !self.produces_text()
+    /// Pure-video diffusion core (zero-KV): produces video without text or still images.
+    pub fn is_pure_video(&self) -> bool {
+        self.produces_video() && !self.produces_text() && !self.produces_image()
     }
 
-    /// Multimodal omni core (`ServingRuntime::Text` with `OmniDiffusion`): produces both text and images.
+    /// Pure-diffusion core (zero-KV `ServingRuntime::Diffusion`): produces media without text.
+    pub fn is_pure_diffusion(&self) -> bool {
+        self.produces_media() && !self.produces_text()
+    }
+
+    /// Multimodal omni core (`ServingRuntime::Text` with `OmniDiffusion`): produces text plus media.
     pub fn is_omni(&self) -> bool {
-        self.produces_image() && self.produces_text()
+        self.produces_media() && self.produces_text()
+    }
+
+    /// Deduplicated `WxH` sizes advertised by `video_variants` (preserving declaration order).
+    pub fn video_sizes(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        for v in &self.video_variants {
+            let label = if !v.size.is_empty() {
+                v.size.clone()
+            } else if v.width > 0 && v.height > 0 {
+                format!("{}x{}", v.width, v.height)
+            } else {
+                continue;
+            };
+            if !out.contains(&label) {
+                out.push(label);
+            }
+        }
+        if out.is_empty()
+            && let Some(ref def) = self.default_video_size
+            && !def.is_empty()
+        {
+            out.push(def.clone());
+        }
+        out
     }
 
     /// LiteLLM-compatible `mode` string matching Helios `/v1/model/info`.
@@ -149,7 +216,7 @@ impl ModelMetadata {
             "chat"
         } else if outputs.iter().any(|m| m == "image") {
             "image_generation"
-        } else if outputs.iter().any(|m| m == "video") {
+        } else if self.produces_video() {
             "video_generation"
         } else {
             "chat"
@@ -171,15 +238,20 @@ impl ModelMetadata {
                 out.push("/v1/images/edits");
             }
         }
+        if self.produces_video() {
+            out.push("/v1/videos");
+        }
         out
     }
 }
 
-/// Diffusion request & graph launch telemetry scraped from Helios `/metrics` (`#952`).
+/// Diffusion request & graph launch telemetry scraped from Helios `/metrics`.
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct DiffusionDetail {
     pub images_generations_total: u64,
     pub images_edits_total: u64,
+    #[serde(default)]
+    pub videos_total: u64,
     pub encode_launches: u64,
     pub denoise_launches: u64,
     pub decode_launches: u64,
@@ -433,6 +505,38 @@ pub fn parse_models_json(body: &str) -> ModelMetadata {
         .and_then(|f| f.get("image_editing"))
         .and_then(Value::as_bool)
         .unwrap_or(false);
+    let video_variants = parse_video_variants(flare.and_then(|f| f.get("video_variants")));
+    let default_video_size = flare
+        .and_then(|f| f.get("default_video_size"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .or_else(|| {
+            video_variants
+                .iter()
+                .find(|v| v.default)
+                .or_else(|| video_variants.first())
+                .map(|v| v.size.clone())
+        });
+    let default_video_seconds = flare
+        .and_then(|f| f.get("default_video_seconds"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .or_else(|| {
+            video_variants
+                .iter()
+                .find(|v| v.default)
+                .or_else(|| video_variants.first())
+                .map(|v| v.seconds.clone())
+                .filter(|s| !s.is_empty())
+        });
+    let video_i2v = flare
+        .and_then(|f| f.get("video_i2v"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
     let steps = flare.and_then(|f| f.get("steps")).and_then(|s| {
         Some(DiffusionSteps {
             default: u32::try_from(s.get("default")?.as_u64()?).ok()?,
@@ -461,8 +565,97 @@ pub fn parse_models_json(body: &str) -> ModelMetadata {
         resolutions,
         default_resolution,
         image_editing,
+        video_variants,
+        default_video_size,
+        default_video_seconds,
+        video_i2v,
         steps,
     }
+}
+
+fn format_video_seconds(frames: u32, fps: u32) -> String {
+    if fps == 0 {
+        return String::new();
+    }
+    if frames.is_multiple_of(fps) {
+        return (frames / fps).to_string();
+    }
+    let s = format!("{:.2}", f64::from(frames) / f64::from(fps));
+    s.trim_end_matches('0').trim_end_matches('.').to_owned()
+}
+
+fn parse_video_variants(val: Option<&Value>) -> Vec<VideoVariant> {
+    let Some(arr) = val.and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for item in arr {
+        let width = item
+            .get("width")
+            .and_then(Value::as_u64)
+            .and_then(|n| u32::try_from(n).ok())
+            .unwrap_or(0);
+        let height = item
+            .get("height")
+            .and_then(Value::as_u64)
+            .and_then(|n| u32::try_from(n).ok())
+            .unwrap_or(0);
+        let frames = item
+            .get("frames")
+            .and_then(Value::as_u64)
+            .and_then(|n| u32::try_from(n).ok())
+            .unwrap_or(0);
+        let fps = item
+            .get("fps")
+            .and_then(Value::as_u64)
+            .and_then(|n| u32::try_from(n).ok())
+            .unwrap_or(0);
+        let size = item
+            .get("size")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(|| {
+                if width > 0 && height > 0 {
+                    format!("{width}x{height}")
+                } else {
+                    String::new()
+                }
+            });
+        if size.is_empty() {
+            continue;
+        }
+        let seconds = item
+            .get("seconds")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(|| format_video_seconds(frames, fps));
+        let has_audio = item
+            .get("has_audio")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let default = item
+            .get("default")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let variant = VideoVariant {
+            size,
+            width,
+            height,
+            frames,
+            fps,
+            seconds,
+            has_audio,
+            default,
+        };
+        if !out.contains(&variant) {
+            out.push(variant);
+        }
+    }
+    out
 }
 
 /// Find closing `}` outside double-quoted label values (respecting `\"` and `\\` escapes).
@@ -892,6 +1085,12 @@ impl Scraper {
         ) as u64;
         let images_edits_total =
             sum_labeled(&lb, "flare_http_requests_total", &[("api", "images_edits")]) as u64;
+        let videos_total = (sum_labeled(&lb, "flare_http_requests_total", &[("api", "videos")])
+            + sum_labeled(
+                &lb,
+                "flare_http_requests_total",
+                &[("api", "videos_create")],
+            )) as u64;
         let encode_launches = sum_labeled(
             &lb,
             "flare_graph_launches_total",
@@ -909,13 +1108,15 @@ impl Scraper {
         ) as u64;
         let has_diffusion_activity = images_generations_total > 0
             || images_edits_total > 0
+            || videos_total > 0
             || encode_launches > 0
             || denoise_launches > 0
             || decode_launches > 0;
         let diffusion =
-            (model.produces_image() || has_diffusion_activity).then_some(DiffusionDetail {
+            (model.produces_media() || has_diffusion_activity).then_some(DiffusionDetail {
                 images_generations_total,
                 images_edits_total,
+                videos_total,
                 encode_launches,
                 denoise_launches,
                 decode_launches,
@@ -1441,7 +1642,67 @@ flare_engram_disk_reads_total 0
             parse_models_json(r#"{"id":"Wan-Video","architecture":{"modality":"text->video"}}"#);
         assert!(!video_only.produces_text());
         assert!(!video_only.produces_image());
+        assert!(video_only.produces_video());
+        assert!(video_only.is_pure_video());
+        assert!(video_only.is_pure_diffusion());
         assert_eq!(video_only.litellm_mode(), "video_generation");
-        assert!(video_only.supported_endpoints().is_empty());
+        assert_eq!(video_only.supported_endpoints(), vec!["/v1/videos"]);
+
+        // Full PR #1019 video + co-emitted audio + I2V card.
+        let video_full = parse_models_json(
+            r#"{
+                "data": [{
+                    "id": "LTX-2-Video",
+                    "max_model_len": 512,
+                    "architecture": {
+                        "modality": "text+image->video+audio",
+                        "input_modalities": ["text", "image"],
+                        "output_modalities": ["video", "audio"]
+                    },
+                    "flare": {
+                        "max_concurrency": 2,
+                        "video_variants": [
+                            {"size": "1280x720", "width": 1280, "height": 720, "frames": 121, "fps": 24, "seconds": "5.04", "has_audio": true, "default": true},
+                            {"size": "640x360", "width": 640, "height": 360, "frames": 48, "fps": 24, "seconds": "2", "has_audio": false, "default": false}
+                        ],
+                        "default_video_size": "1280x720",
+                        "default_video_seconds": "5.04",
+                        "video_i2v": true,
+                        "steps": {"default": 30, "min": 8, "max": 50}
+                    }
+                }]
+            }"#,
+        );
+        assert!(video_full.is_pure_video());
+        assert!(video_full.produces_audio());
+        assert!(video_full.video_i2v);
+        assert_eq!(video_full.default_video_size.as_deref(), Some("1280x720"));
+        assert_eq!(video_full.default_video_seconds.as_deref(), Some("5.04"));
+        assert_eq!(video_full.video_sizes(), vec!["1280x720", "640x360"]);
+        assert_eq!(video_full.supported_endpoints(), vec!["/v1/videos"]);
+        let vid_detail = scraper
+            .compute_detail_with_dt(
+                "http://127.0.0.1:7779",
+                video_full,
+                "flare_active_requests 1\nflare_graph_launches_total{kind=\"diffusion_denoise\"} 30\n",
+                Some(1.0),
+            )
+            .unwrap();
+        assert_eq!(vid_detail.diffusion.unwrap().denoise_launches, 30);
+
+        // Omni text+video core reports chat mode + both chat and /v1/videos endpoints.
+        let omni_vid = parse_models_json(
+            r#"{"id":"Omni-Vid","architecture":{"modality":"text->text+video","input_modalities":["text"],"output_modalities":["text","video"]}}"#,
+        );
+        assert!(omni_vid.is_omni());
+        assert!(!omni_vid.is_pure_video());
+        assert!(!omni_vid.is_pure_diffusion());
+        assert_eq!(omni_vid.litellm_mode(), "chat");
+        assert!(omni_vid.supported_endpoints().contains(&"/v1/videos"));
+        assert!(
+            omni_vid
+                .supported_endpoints()
+                .contains(&"/v1/chat/completions")
+        );
     }
 }

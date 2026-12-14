@@ -1314,6 +1314,7 @@ mod tests {
                 encode_launches: 15,
                 denoise_launches: 60,
                 decode_launches: 15,
+                ..DiffusionDetail::default()
             }),
             ..FlareDetail::default()
         });
