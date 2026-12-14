@@ -123,12 +123,13 @@ scheduled Quiet Hours unloads.
 
 ## 4. Pair Once & Operate On Demand
 
-1. Start `orca-server` from Aurora (**Services → Start**), `chaldea top`
-   (`[v] → Enter`), or `systemctl --user start orca-server.service`.
-2. Run one-time client pairing on the node (`orca-ide pair`) and attach your
-   desktop or mobile Orca client.
-3. Toggle **Stop** / **Start** whenever you need coding sessions vs. maximum
-   KV-cache headroom:
+1. Because systemd hides the pairing code when `orca-ide serve` is not attached to a terminal, run `orca-ide serve` **once interactively** in an SSH terminal on the Spark node (with `orca-serve.service` stopped) to display the `orca://pair?...` URL:
+   ```sh
+   ORCA_USER_DATA_PATH="$HOME/.config/orca" /usr/local/bin/orca-ide serve --port 6768 --pairing-address <your-pairing-address>
+   ```
+   *(Use `orca-ide`, not `orca`, so Ubuntu does not launch the GNOME screen reader.)*
+2. Pair your desktop or mobile Orca client using that code, press `Ctrl+C`, and optionally add `--no-pairing` to `ExecStart` in your systemd unit (`systemctl --user daemon-reload`) so pairing stays locked down during normal operation.
+3. Start `orca-server` from Aurora (**Services → Start**), `chaldea top` (`[v] → Enter`), or `systemctl --user start orca-serve.service`, and toggle **Stop** / **Start** whenever you need coding sessions vs. maximum KV-cache headroom:
    - **Live logs:** Open the **Logs** drawer in Aurora or press `[l]` in
      `chaldea top` (`[v]`) to stream `journalctl --user -u orca-server.service -f`.
    - **KV overlap warnings:** With `warn_on_flare_overlap = true`, launching a
