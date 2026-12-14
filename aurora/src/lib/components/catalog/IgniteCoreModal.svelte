@@ -1,31 +1,18 @@
 <script lang="ts">
 	import { untrack } from 'svelte';
-	import {
-		AlertTriangle,
-		BookOpen,
-		CheckCircle2,
-		Copy,
-		Flame,
-		Loader2,
-		Server,
-		SlidersHorizontal,
-		Square,
-		Terminal,
-		X
-	} from '@lucide/svelte';
-	import { apiGet, apiPost } from '$lib/api';
-	import { autoScroll } from '$lib/actions/autoScroll';
+	import { Flame, Loader2, Plus, Server, Square, X } from '@lucide/svelte';
+	import { apiPost } from '$lib/api';
 	import ModalShell from '$lib/components/ModalShell.svelte';
-	import StatusBadge from '$lib/components/StatusBadge.svelte';
-	import { fmtBytes } from '$lib/format';
+	import IgniteSlotCard, {
+		type IgniteDraftSlot
+	} from '$lib/components/catalog/IgniteSlotCard.svelte';
 	import { cluster } from '$lib/stores/cluster.svelte';
 	import type {
-		IgnitionHelpResponse,
 		IgnitionJob,
 		IgnitionKind,
 		IgnitionNodeCandidate,
+		IgnitionPlacementOption,
 		IgnitionValidateResponse,
-		MultiNodePreview,
 		RecipeCatalogItem
 	} from '$lib/types';
 
@@ -33,709 +20,680 @@
 		open = $bindable(false),
 		recipe = null,
 		validated = null,
+		recipes = [],
 		nodes = [],
+		placements = [],
 		modelsDirShared = false,
-		currentJob = null,
+		activeJobs = [],
+		recentJobs = [],
 		onJobStarted,
 		onCancelJob
 	}: {
 		open: boolean;
 		recipe?: RecipeCatalogItem | null;
 		validated?: IgnitionValidateResponse | null;
+		recipes?: RecipeCatalogItem[];
 		nodes: IgnitionNodeCandidate[];
+		placements?: IgnitionPlacementOption[];
 		modelsDirShared?: boolean;
-		currentJob: IgnitionJob | null;
+		activeJobs: IgnitionJob[];
+		recentJobs?: IgnitionJob[];
 		onJobStarted: (job: IgnitionJob) => void;
-		onCancelJob: () => void | Promise<void>;
+		onCancelJob: (jobId?: number) => void | Promise<void>;
 	} = $props();
 
-	let targetNode = $state('');
-	let weightSource = $state<'local' | 'alias'>('alias');
-	let kind = $state<IgnitionKind>('llm');
-	let aliasModel = $state('');
-	let localCheckpointDir = $state<string | null>(null);
-	let supportsSingleNode = $state(true);
-	let multiNodePreview = $state<MultiNodePreview | null>(null);
-
-	// Structured flags matching `ignition export --help`
-	let maxConcurrency = $state('');
-	let prefillChunkSize = $state('');
-	let autotuneEffort = $state<'default' | 'off' | 'audit'>('default');
-	let compileWorkers = $state('');
-	let lockGpuClocks = $state(false);
-	let reuseWeights = $state(false);
-	let noWeights = $state(false);
-	let verbose = $state(true);
-	let showAdvanced = $state(false);
-	let extraArgsText = $state('');
-
-	// Per-recipe `--help` output viewer
-	let helpLoading = $state(false);
-	let helpData = $state<IgnitionHelpResponse | null>(null);
-	let helpError = $state<string | null>(null);
-	let helpSeq = 0;
-
-	// Inline multi-node command preview fetch when opened directly from a RecipesTab card
-	let multiNodeLoading = $state(false);
-	let multiNodeError = $state<string | null>(null);
-	let multiNodeSeq = 0;
-
-	let submitting = $state(false);
-	let submitError = $state<string | null>(null);
+	let slots = $state<IgniteDraftSlot[]>([]);
+	let nextSlotUid = 1;
+	let launchingAll = $state(false);
 	let wasOpen = false;
 
-	let jobRunning = $derived(currentJob?.state === 'running');
-	let selectedNodeInfo = $derived(nodes.find((n) => n.name === targetNode) ?? null);
-	let localSourceAccessible = $derived(
-		Boolean(localCheckpointDir && (modelsDirShared || !selectedNodeInfo || selectedNodeInfo.is_controller))
-	);
-	let effectiveModelArg = $derived(
-		weightSource === 'local' && localSourceAccessible && localCheckpointDir
-			? localCheckpointDir
-			: aliasModel
-	);
-	let showJobCard = $derived(
-		currentJob != null &&
-			(currentJob.state === 'running' ||
-				currentJob.model === aliasModel ||
-				currentJob.model === localCheckpointDir ||
-				(!recipe && !validated))
-	);
+	let anySubmitting = $derived(launchingAll || slots.some((s) => s.submitting));
 
-	let extraTokens = $derived(
-		extraArgsText
-			.trim()
-			.split(/\s+/)
-			.filter(Boolean)
-	);
-
-	let commandPreview = $derived.by(() => {
-		if (jobRunning && currentJob) return currentJob.command;
-		const bin = kind === 'diffusion' ? 'ignition-diffusion' : 'ignition';
-		const parts = [bin, 'export', effectiveModelArg || '<model>', '--gpus', '0'];
-		if (maxConcurrency.trim()) parts.push('--max-concurrency', maxConcurrency.trim());
-		if (prefillChunkSize.trim()) parts.push('--prefill-chunk-size', prefillChunkSize.trim());
-		if (autotuneEffort !== 'default') parts.push('--autotune-effort', autotuneEffort);
-		if (compileWorkers.trim()) parts.push('--compile-workers', compileWorkers.trim());
-		if (lockGpuClocks) parts.push('--lock-gpu-clocks');
-		if (reuseWeights) parts.push('--reuse-weights');
-		if (noWeights) parts.push('--no-weights');
-		if (verbose) parts.push('--verbose');
-		for (const tok of extraTokens) parts.push(tok);
-		return parts.join(' ');
+	// Map jobId -> live/recent IgnitionJob for fast lookup across active + finished jobs.
+	let jobById = $derived.by(() => {
+		const map = new Map<number, IgnitionJob>();
+		for (const j of recentJobs) map.set(j.id, j);
+		for (const j of activeJobs) map.set(j.id, j);
+		return map;
 	});
 
-	// Fall back to alias if the operator switches to a remote Spark without shared models_dir.
-	$effect(() => {
-		if (weightSource === 'local' && !localSourceAccessible) {
-			weightSource = 'alias';
-		}
+	// Running jobs not already bound to a draft slot card in this modal.
+	let unboundActiveJobs = $derived.by(() => {
+		const boundIds = new Set(slots.map((s) => s.launchedJobId).filter((id): id is number => id != null));
+		return activeJobs.filter((j) => !boundIds.has(j.id));
 	});
 
-	// Clear stale `--help` output when target node, binary kind, or model changes.
-	let lastHelpScope = '';
-	$effect(() => {
-		const scope = `${targetNode}:${kind}:${aliasModel}`;
-		if (scope !== lastHelpScope) {
-			lastHelpScope = scope;
-			helpSeq++;
-			helpData = null;
-			helpError = null;
-			helpLoading = false;
+	// Set of Spark names currently occupied by running Ignition jobs (from live activeJobs OR nodes).
+	let runningIgnSparks = $derived.by(() => {
+		const set = new Set<string>();
+		for (const j of activeJobs) {
+			if (j.state !== 'running') continue;
+			const list = j.nodes?.length ? j.nodes : [j.node];
+			for (const n of list) set.add(n);
 		}
+		for (const n of nodes) {
+			if (n.ignition_busy) set.add(n.name);
+		}
+		return set;
 	});
 
-	async function fetchMultiNodePreview(modelAlias: string) {
-		multiNodeLoading = true;
-		multiNodeError = null;
-		const seq = ++multiNodeSeq;
-		try {
-			const res = await apiPost<IgnitionValidateResponse>(
-				'/api/catalog/ignition/validate',
-				{ model: modelAlias },
-				{ fallbackError: 'Failed to generate multi-node rendezvous commands' }
-			);
-			if (seq !== multiNodeSeq) return;
-			if (!res.ok) {
-				multiNodeError = res.error;
-				return;
-			}
-			multiNodePreview = res.data.multi_node_preview ?? null;
-			if (!multiNodePreview) {
-				multiNodeError = res.data.warnings?.[0] ?? res.data.summary;
-			}
-		} finally {
-			if (seq === multiNodeSeq) multiNodeLoading = false;
+	// Draft Spark assignments across all unlaunched slots (`sparkName -> slotIndex + 1`).
+	let draftAssignedMap = $derived.by(() => {
+		const map = new Map<string, number>();
+		slots.forEach((s, idx) => {
+			if (s.launchedJobId != null) return;
+			for (const n of s.selectedNodes) map.set(n, idx + 1);
+		});
+		return map;
+	});
+
+	let allIdleNodes = $derived(
+		nodes.filter((n) => n.reachable && (n.busy_groups?.length ?? 0) === 0 && !runningIgnSparks.has(n.name))
+	);
+
+	let remainingIdleNodes = $derived(
+		allIdleNodes.filter((n) => !draftAssignedMap.has(n.name))
+	);
+
+	let remainingIdleCount = $derived(remainingIdleNodes.length);
+
+	// Ready unlaunched draft slots that can be batch-launched with "Ignite All".
+	let launchableDraftSlots = $derived(
+		slots.filter(
+			(s) =>
+				s.launchedJobId == null &&
+				!s.submitting &&
+				s.model.trim().length > 0 &&
+				s.selectedNodes.length === s.tpSize
+		)
+	);
+
+	function availableNodesForSlot(uid: number): IgnitionNodeCandidate[] {
+		const reservedByOthers = new Set<string>();
+		for (const s of slots) {
+			if (s.uid === uid || s.launchedJobId != null) continue;
+			for (const n of s.selectedNodes) reservedByOthers.add(n);
 		}
+		return allIdleNodes.filter((n) => !reservedByOthers.has(n.name));
 	}
 
-	// Initialize form strictly on closed -> open transitions.
+	function computePlacementOptions(avail: IgnitionNodeCandidate[]): IgnitionPlacementOption[] {
+		const availSet = new Set(avail.map((n) => n.name));
+		const fromServer = placements.filter(
+			(p) => p.nodes.length === p.tp_size && p.nodes.every((n) => availSet.has(n))
+		);
+		if (fromServer.length > 0) return fromServer;
+
+		// Client-side contiguous fallback (preserves topology order from `nodes`) when server
+		// placements aren't populated yet.
+		const orderedNames = nodes.map((n) => n.name);
+		const out: IgnitionPlacementOption[] = [];
+		for (const n of avail) {
+			out.push({ tp_size: 1, nodes: [n.name], roce_flag: null, transport_label: 'Single Spark' });
+		}
+		for (let tp = 2; tp <= avail.length; tp++) {
+			const seen = new Set<string>();
+			for (let start = 0; start <= orderedNames.length - tp; start++) {
+				const slice = orderedNames.slice(start, start + tp);
+				if (!slice.every((name) => availSet.has(name))) continue;
+				const key = slice.join(',');
+				if (seen.has(key)) continue;
+				seen.add(key);
+				const roce =
+					tp === orderedNames.length && tp > 2
+						? '--roce-ring'
+						: tp >= 3
+							? '--roce-chain'
+							: null;
+				const label =
+					roce === '--roce-ring'
+						? 'RoCE ring (--roce-ring)'
+						: roce === '--roce-chain'
+							? 'RoCE chain (--roce-chain)'
+							: 'Direct CX-7';
+				out.push({ tp_size: tp, nodes: slice, roce_flag: roce, transport_label: label });
+			}
+		}
+		return out;
+	}
+
+	function pickBestPlacement(
+		tp: number,
+		avail: IgnitionNodeCandidate[]
+	): { nodes: string[]; roceFlag: string | null } {
+		const opts = computePlacementOptions(avail).filter((p) => p.tp_size === tp);
+		if (opts.length > 0) {
+			return { nodes: [...opts[0].nodes], roceFlag: opts[0].roce_flag ?? null };
+		}
+		if (tp === 1 && avail.length > 0) {
+			return { nodes: [avail[0].name], roceFlag: null };
+		}
+		return { nodes: [], roceFlag: null };
+	}
+
+	function createSlotFromSpec(opts: {
+		model: string;
+		kind: IgnitionKind;
+		supportedTpSizes: number[];
+		preferredTp?: number | null;
+		localCheckpointDir: string | null;
+		avail: IgnitionNodeCandidate[];
+	}): IgniteDraftSlot {
+		const supported = opts.supportedTpSizes.length > 0 ? [...opts.supportedTpSizes].sort((a, b) => a - b) : [1];
+		const maxAvail = opts.avail.length;
+		let tp =
+			opts.preferredTp && opts.preferredTp <= maxAvail
+				? opts.preferredTp
+				: (supported.find((t) => t <= maxAvail) ?? supported[0] ?? 1);
+		const picked = pickBestPlacement(tp, opts.avail);
+		const rank0Info = nodes.find((n) => n.name === picked.nodes[0]) ?? null;
+		const canUseLocal = Boolean(
+			opts.localCheckpointDir && (modelsDirShared || !rank0Info || rank0Info.is_controller)
+		);
+		return {
+			uid: nextSlotUid++,
+			model: opts.model,
+			kind: opts.kind,
+			tpSize: tp,
+			selectedNodes: picked.nodes,
+			roceFlag: picked.roceFlag,
+			localCheckpointDir: opts.localCheckpointDir,
+			weightSource: canUseLocal ? 'local' : 'alias',
+			supportedTpSizes: supported,
+			maxConcurrency: '',
+			prefillChunkSize: '',
+			autotuneEffort: 'default',
+			compileWorkers: '',
+			transferStreams: '',
+			lockGpuClocks: false,
+			reuseWeights: false,
+			noWeights: false,
+			verbose: true,
+			extraArgsText: '',
+			launchedJobId: null,
+			submitting: false,
+			submitError: null
+		};
+	}
+
+	function createSlotFromJob(job: IgnitionJob): IgniteDraftSlot {
+		const jobNodes = job.nodes?.length ? [...job.nodes] : [job.node];
+		return {
+			uid: nextSlotUid++,
+			model: job.model,
+			kind: job.kind,
+			tpSize: job.tp_size ?? jobNodes.length,
+			selectedNodes: jobNodes,
+			roceFlag: job.roce_flag ?? null,
+			localCheckpointDir: null,
+			weightSource: 'alias',
+			supportedTpSizes: [job.tp_size ?? jobNodes.length],
+			maxConcurrency: '',
+			prefillChunkSize: '',
+			autotuneEffort: 'default',
+			compileWorkers: '',
+			transferStreams: '',
+			lockGpuClocks: false,
+			reuseWeights: false,
+			noWeights: false,
+			verbose: true,
+			extraArgsText: '',
+			launchedJobId: job.id,
+			submitting: false,
+			submitError: null
+		};
+	}
+
+	// Initialize stacked slots strictly on closed -> open transitions.
 	$effect(() => {
 		const isOpen = open;
 		if (!isOpen) {
 			wasOpen = false;
-			helpSeq++;
-			helpLoading = false;
-			multiNodeSeq++;
-			multiNodeLoading = false;
 			return;
 		}
 		if (wasOpen) return;
 		wasOpen = true;
 		untrack(() => {
-			submitError = null;
-			helpData = null;
-			helpError = null;
-			helpLoading = false;
-			helpSeq++;
-			multiNodeError = null;
-			multiNodeLoading = false;
-			multiNodeSeq++;
-			maxConcurrency = '';
-			prefillChunkSize = '';
-			autotuneEffort = 'default';
-			compileWorkers = '';
-			lockGpuClocks = false;
-			reuseWeights = false;
-			noWeights = false;
-			verbose = true;
-			showAdvanced = false;
-			extraArgsText = '';
+			launchingAll = false;
+			const nextSlots: IgniteDraftSlot[] = [];
+			// Keep any already-running active builds visible at the top of the workspace.
+			for (const j of activeJobs) {
+				if (j.state === 'running') {
+					nextSlots.push(createSlotFromJob(j));
+				}
+			}
 
-			const avail = nodes.length ? nodes : (validated?.nodes ?? []);
-			const rec = avail.find((n) => n.recommended) ?? avail.find((n) => n.idle) ?? avail[0];
-			let pickedNode = rec?.name ?? '';
-
+			const initAvail = allIdleNodes;
 			if (validated?.primary_match) {
 				const m = validated.primary_match;
-				kind = m.kind;
-				aliasModel = m.alias;
-				localCheckpointDir =
+				const localDir =
 					validated.local_status === 'up_to_date' && validated.local_checkpoint_dir
 						? validated.local_checkpoint_dir
 						: null;
-				supportsSingleNode = validated.single_node_managed;
-				multiNodePreview = validated.multi_node_preview ?? null;
+				nextSlots.push(
+					createSlotFromSpec({
+						model: m.alias,
+						kind: m.kind,
+						supportedTpSizes: m.tp_sizes,
+						preferredTp: validated.recommended_tp ?? m.tp_sizes[0] ?? 1,
+						localCheckpointDir: localDir,
+						avail: initAvail
+					})
+				);
 			} else if (recipe) {
-				kind = recipe.modality === 'diffusion' || recipe.modality === 'omni' ? 'diffusion' : 'llm';
-				aliasModel = recipe.alias;
-				localCheckpointDir =
+				const kind: IgnitionKind =
+					recipe.modality === 'diffusion' || recipe.modality === 'omni' ? 'diffusion' : 'llm';
+				const localDir =
 					recipe.local_status === 'up_to_date' && recipe.target_dir ? recipe.target_dir : null;
-				supportsSingleNode = recipe.tp_sizes.length === 0 || recipe.tp_sizes.includes(1);
-				multiNodePreview = null;
-				if (!supportsSingleNode && recipe.alias) {
-					void fetchMultiNodePreview(recipe.alias);
+				nextSlots.push(
+					createSlotFromSpec({
+						model: recipe.alias,
+						kind,
+						supportedTpSizes: recipe.tp_sizes,
+						preferredTp: recipe.tp_sizes.find((t) => t <= initAvail.length) ?? recipe.tp_sizes[0] ?? 1,
+						localCheckpointDir: localDir,
+						avail: initAvail
+					})
+				);
+			} else if (nextSlots.length === 0) {
+				// Opened via "View Live Logs" or direct workspace launch with no active job:
+				// seed with latest recent job if any, otherwise a fresh configurable slot.
+				const latest = recentJobs[0] ?? null;
+				if (latest) {
+					nextSlots.push(createSlotFromJob(latest));
+				} else {
+					const fallbackRecipe =
+						recipes.find((r) => r.tp_sizes.length === 0 || r.tp_sizes.some((t) => t <= initAvail.length)) ??
+						recipes[0];
+					if (fallbackRecipe) {
+						nextSlots.push(
+							createSlotFromSpec({
+								model: fallbackRecipe.alias,
+								kind:
+									fallbackRecipe.modality === 'diffusion' || fallbackRecipe.modality === 'omni'
+										? 'diffusion'
+										: 'llm',
+								supportedTpSizes: fallbackRecipe.tp_sizes,
+								preferredTp: 1,
+								localCheckpointDir:
+									fallbackRecipe.local_status === 'up_to_date' && fallbackRecipe.target_dir
+										? fallbackRecipe.target_dir
+										: null,
+								avail: initAvail
+							})
+						);
+					}
 				}
-			} else if (currentJob) {
-				kind = currentJob.kind;
-				aliasModel = currentJob.model;
-				localCheckpointDir = null;
-				supportsSingleNode = true;
-				multiNodePreview = null;
-				pickedNode = currentJob.node;
 			}
 
-			targetNode = pickedNode;
-			const pickedInfo = avail.find((n) => n.name === pickedNode) ?? null;
-			const canUseLocal = Boolean(
-				localCheckpointDir && (modelsDirShared || !pickedInfo || pickedInfo.is_controller)
-			);
-			weightSource = canUseLocal ? 'local' : 'alias';
-			lastHelpScope = `${pickedNode}:${kind}:${aliasModel}`;
+			slots = nextSlots;
 		});
 	});
 
-	async function loadRecipeHelp() {
-		if (!aliasModel.trim()) return;
-		helpLoading = true;
-		helpError = null;
-		const seq = ++helpSeq;
-		const params = new URLSearchParams({ model: aliasModel.trim(), kind });
-		if (targetNode) params.set('node', targetNode);
-		try {
-			const res = await apiGet<IgnitionHelpResponse>(
-				`/api/catalog/ignition/help?${params.toString()}`,
-				{ fallbackError: 'Failed to inspect recipe flags' }
-			);
-			if (seq !== helpSeq) return;
-			if (!res.ok) {
-				helpError = res.error;
-				helpData = null;
-				return;
-			}
-			helpData = res.data;
-		} finally {
-			if (seq === helpSeq) helpLoading = false;
-		}
+	function addParallelSlot() {
+		const avail = remainingIdleNodes;
+		if (avail.length === 0) return;
+		// Prefer a recipe whose TP fits the remaining idle Sparks (prefer TP1 or exact match).
+		const fitting =
+			recipes.find((r) => r.tp_sizes.includes(1)) ??
+			recipes.find((r) => r.tp_sizes.some((t) => t <= avail.length)) ??
+			recipes[0];
+		const newSlot = fitting
+			? createSlotFromSpec({
+					model: fitting.alias,
+					kind:
+						fitting.modality === 'diffusion' || fitting.modality === 'omni' ? 'diffusion' : 'llm',
+					supportedTpSizes: fitting.tp_sizes,
+					preferredTp: fitting.tp_sizes.includes(1)
+						? 1
+						: (fitting.tp_sizes.find((t) => t <= avail.length) ?? 1),
+					localCheckpointDir:
+						fitting.local_status === 'up_to_date' && fitting.target_dir ? fitting.target_dir : null,
+					avail
+				})
+			: createSlotFromSpec({
+					model: '',
+					kind: 'llm',
+					supportedTpSizes: [1],
+					preferredTp: 1,
+					localCheckpointDir: null,
+					avail
+				});
+		slots = [...slots, newSlot];
 	}
 
-	async function startBuild() {
-		if (!effectiveModelArg || !supportsSingleNode) return;
-		submitting = true;
-		submitError = null;
+	function removeSlot(uid: number) {
+		slots = slots.filter((s) => s.uid !== uid);
+	}
+
+	function applyRecipeToSlot(slot: IgniteDraftSlot, hit: RecipeCatalogItem) {
+		const avail = availableNodesForSlot(slot.uid);
+		const kind: IgnitionKind =
+			hit.modality === 'diffusion' || hit.modality === 'omni' ? 'diffusion' : 'llm';
+		const supported = hit.tp_sizes.length > 0 ? [...hit.tp_sizes].sort((a, b) => a - b) : [1];
+		const tp = supported.includes(slot.tpSize) && slot.tpSize <= avail.length
+			? slot.tpSize
+			: (supported.find((t) => t <= avail.length) ?? supported[0] ?? 1);
+		const picked = pickBestPlacement(tp, avail);
+		const localDir = hit.local_status === 'up_to_date' && hit.target_dir ? hit.target_dir : null;
+		const rank0Info = nodes.find((n) => n.name === picked.nodes[0]) ?? null;
+		const canUseLocal = Boolean(
+			localDir && (modelsDirShared || !rank0Info || rank0Info.is_controller)
+		);
+		slot.model = hit.alias;
+		slot.kind = kind;
+		slot.supportedTpSizes = supported;
+		slot.tpSize = tp;
+		slot.selectedNodes = picked.nodes;
+		slot.roceFlag = picked.roceFlag;
+		slot.localCheckpointDir = localDir;
+		slot.weightSource = canUseLocal ? 'local' : 'alias';
+		slot.submitError = null;
+	}
+
+	function changeSlotTp(slot: IgniteDraftSlot, tp: number) {
+		const avail = availableNodesForSlot(slot.uid);
+		const picked = pickBestPlacement(tp, avail);
+		slot.tpSize = tp;
+		slot.selectedNodes = picked.nodes;
+		slot.roceFlag = picked.roceFlag;
+		slot.submitError = null;
+	}
+
+	function changeSlotPlacement(slot: IgniteDraftSlot, nextNodes: string[], roceFlag: string | null) {
+		slot.selectedNodes = nextNodes;
+		slot.roceFlag = roceFlag;
+		slot.submitError = null;
+	}
+
+	async function launchSlot(slot: IgniteDraftSlot): Promise<boolean> {
+		const rank0Info = nodes.find((n) => n.name === slot.selectedNodes[0]) ?? null;
+		const canUseLocal = Boolean(
+			slot.localCheckpointDir && (modelsDirShared || !rank0Info || rank0Info.is_controller)
+		);
+		const modelArg =
+			slot.weightSource === 'local' && canUseLocal && slot.localCheckpointDir
+				? slot.localCheckpointDir
+				: slot.model.trim();
+		if (!modelArg || slot.selectedNodes.length !== slot.tpSize) {
+			slot.submitError = 'Select a model and valid idle Spark placement first';
+			return false;
+		}
+
+		slot.submitting = true;
+		slot.submitError = null;
 		try {
+			const extraTokens = slot.extraArgsText
+				.trim()
+				.split(/\s+/)
+				.filter(Boolean);
 			const payload: Record<string, unknown> = {
-				node: targetNode || undefined,
-				model: effectiveModelArg,
-				kind,
-				autotune_effort: autotuneEffort,
-				lock_gpu_clocks: lockGpuClocks,
-				reuse_weights: reuseWeights,
-				no_weights: noWeights,
-				verbose,
+				nodes: slot.selectedNodes,
+				tp_size: slot.tpSize,
+				model: modelArg,
+				kind: slot.kind,
+				autotune_effort: slot.autotuneEffort,
+				lock_gpu_clocks: slot.lockGpuClocks,
+				reuse_weights: slot.reuseWeights,
+				no_weights: slot.noWeights,
+				verbose: slot.verbose,
 				extra_args: extraTokens
 			};
-			if (maxConcurrency.trim()) {
-				const n = Number.parseInt(maxConcurrency.trim(), 10);
+			if (slot.maxConcurrency.trim()) {
+				const n = Number.parseInt(slot.maxConcurrency.trim(), 10);
 				if (!Number.isFinite(n) || n <= 0) {
-					submitError = 'max_concurrency must be a positive integer';
-					return;
+					slot.submitError = 'max_concurrency must be a positive integer';
+					return false;
 				}
 				payload.max_concurrency = n;
 			}
-			if (prefillChunkSize.trim()) {
-				const n = Number.parseInt(prefillChunkSize.trim(), 10);
+			if (slot.prefillChunkSize.trim()) {
+				const n = Number.parseInt(slot.prefillChunkSize.trim(), 10);
 				if (!Number.isFinite(n) || n <= 0 || n % 64 !== 0) {
-					submitError = 'prefill_chunk_size must be a positive multiple of 64';
-					return;
+					slot.submitError = 'prefill_chunk_size must be a positive multiple of 64';
+					return false;
 				}
 				payload.prefill_chunk_size = n;
 			}
-			if (compileWorkers.trim()) {
-				const n = Number.parseInt(compileWorkers.trim(), 10);
+			if (slot.compileWorkers.trim()) {
+				const n = Number.parseInt(slot.compileWorkers.trim(), 10);
 				if (!Number.isFinite(n) || n <= 0) {
-					submitError = 'compile_workers must be a positive integer';
-					return;
+					slot.submitError = 'compile_workers must be a positive integer';
+					return false;
 				}
 				payload.compile_workers = n;
+			}
+			if (slot.tpSize > 1 && slot.transferStreams.trim()) {
+				const n = Number.parseInt(slot.transferStreams.trim(), 10);
+				if (!Number.isFinite(n) || n < 1 || n > 64) {
+					slot.submitError = 'transfer_streams must be between 1 and 64';
+					return false;
+				}
+				payload.transfer_streams = n;
 			}
 
 			const res = await apiPost<{ job: IgnitionJob }>('/api/catalog/ignition/build', payload, {
 				fallbackError: 'Failed to start Ignition build'
 			});
 			if (!res.ok) {
-				submitError = res.error;
-				return;
+				slot.submitError = res.error;
+				return false;
 			}
+			slot.launchedJobId = res.data.job.id;
 			onJobStarted(res.data.job);
-			cluster.pushToast('ok', `Started Ignition build #${res.data.job.id} on ${res.data.job.node}`);
+			cluster.pushToast(
+				'ok',
+				`Started Ignition TP${res.data.job.tp_size ?? slot.tpSize} build #${res.data.job.id} on ${(res.data.job.nodes ?? [res.data.job.node]).join(' + ')}`
+			);
+			return true;
 		} finally {
-			submitting = false;
+			slot.submitting = false;
 		}
 	}
 
-	async function copyText(text: string) {
-		await cluster.copyText(text, 'Copied command to clipboard');
+	async function launchAllSlots() {
+		const targets = [...launchableDraftSlots];
+		if (targets.length === 0) return;
+		launchingAll = true;
+		try {
+			for (const s of targets) {
+				await launchSlot(s);
+			}
+		} finally {
+			launchingAll = false;
+		}
 	}
+
+	let addHintText = $derived.by(() => {
+		if (remainingIdleCount <= 0) return '';
+		if (remainingIdleCount === 1) return '1 idle Spark remaining — fits TP1';
+		if (remainingIdleCount === 2) return '2 idle Sparks remaining — fits TP1 or TP2';
+		return `${remainingIdleCount} idle Sparks remaining — fits TP1..TP${remainingIdleCount}`;
+	});
 </script>
 
 <ModalShell
 	{open}
-	busy={submitting}
+	busy={anySubmitting}
 	onclose={() => (open = false)}
-	ariaLabel={`Ignite Native Core — ${aliasModel || 'Ignition'}`}
-	panelClass="p-5 sm:max-w-3xl max-h-[90vh] overflow-y-auto"
+	ariaLabel="Ignition Core Builder Workspace"
+	panelClass="p-5 sm:max-w-4xl max-h-[92vh] overflow-y-auto"
 >
-	<div class="mb-4 flex items-center justify-between gap-2">
-		<h2 class="flex items-center gap-2 text-base font-bold" style="color: var(--c-text)">
-			<Flame class="h-4 w-4" style="color: var(--c-amber)" />
-			Ignite Native Core — {aliasModel || 'Ignition'}
-		</h2>
-		<button
-			type="button"
-			disabled={submitting}
-			class="rounded-lg p-1.5 transition hover:bg-white/5 disabled:opacity-45"
-			style="color: var(--c-muted)"
-			aria-label="Close modal"
-			onclick={() => {
-				if (!submitting) open = false;
-			}}
-		>
-			<X class="h-4 w-4" />
-		</button>
-	</div>
-	<div class="space-y-4">
-		{#if !supportsSingleNode}
-			<div
-				class="space-y-2 rounded-xl border p-3 text-xs"
-				style="border-color: color-mix(in srgb, var(--c-amber) 45%, transparent); background: color-mix(in srgb, var(--c-amber) 8%, transparent)"
-			>
-				<p class="flex items-center gap-1.5 font-semibold" style="color: var(--c-amber)">
-					<AlertTriangle class="h-4 w-4 shrink-0" />
-					Multi-Node Recipe (TP &gt; 1) — Copyable Commands
-				</p>
-				<p class="text-[11px]" style="color: var(--c-subtext)">
-					Managed execution currently supports single-node (TP1) builds on any Spark. Run Rank 0 on
-					the coordinator node and <code class="font-mono">ignition join</code> on each peer node:
-				</p>
-				{#if multiNodePreview}
-					<div class="space-y-2 pt-1 font-mono text-[11px]">
-						<div class="rounded-lg border p-2" style="border-color: var(--c-border); background: var(--c-bg)">
-							<div class="mb-1 flex items-center justify-between">
-								<span style="color: var(--c-cyan)">Rank 0 ({multiNodePreview.rank0_node})</span>
-								<button
-									type="button"
-									class="inline-flex items-center gap-1 rounded border px-1.5 py-0.5 text-[10px]"
-									style="border-color: var(--c-border); color: var(--c-subtext)"
-									onclick={() => multiNodePreview && copyText(multiNodePreview.rank0_command)}
-								>
-									<Copy class="h-3 w-3" /> Copy
-								</button>
-							</div>
-							<code class="break-all" style="color: var(--c-text)">{multiNodePreview.rank0_command}</code>
-						</div>
-						{#each multiNodePreview.peer_commands as pc (pc.node)}
-							<div class="rounded-lg border p-2" style="border-color: var(--c-border); background: var(--c-bg)">
-								<div class="mb-1 flex items-center justify-between">
-									<span style="color: var(--c-subtext)">Rank {pc.rank} ({pc.node})</span>
-									<button
-										type="button"
-										class="inline-flex items-center gap-1 rounded border px-1.5 py-0.5 text-[10px]"
-										style="border-color: var(--c-border); color: var(--c-subtext)"
-										onclick={() => copyText(pc.command)}
-									>
-										<Copy class="h-3 w-3" /> Copy
-									</button>
-								</div>
-								<code class="break-all" style="color: var(--c-text)">{pc.command}</code>
-							</div>
-						{/each}
-					</div>
-				{:else if multiNodeLoading}
-					<p class="flex items-center gap-1.5 text-[11px]" style="color: var(--c-muted)">
-						<Loader2 class="h-3.5 w-3.5 animate-spin" />
-						Generating Rank 0 + peer rendezvous commands for your cluster…
-					</p>
-				{:else if multiNodeError}
-					<p class="text-[11px]" style="color: var(--c-crimson)">{multiNodeError}</p>
-				{:else}
-					<p class="text-[11px]" style="color: var(--c-muted)">
-						Validate this model above to generate exact Rank 0 + peer rendezvous commands for your
-						cluster nodes.
-					</p>
-				{/if}
-			</div>
-		{:else}
-			<!-- Target Spark Node + Weight Source -->
-			<div class="grid gap-3 sm:grid-cols-2">
-				<label class="space-y-1 text-xs">
-					<span class="flex items-center gap-1.5 font-semibold" style="color: var(--c-subtext)">
-						<Server class="h-3.5 w-3.5" />
-						Target Igniter Spark
-					</span>
-					<select
-						bind:value={targetNode}
-						disabled={jobRunning}
-						class="min-h-9 w-full rounded-xl border px-3 font-mono text-xs outline-none"
-						style="background: var(--c-bg); border-color: var(--c-border); color: var(--c-text)"
-					>
-						{#each nodes as n (n.name)}
-							<option value={n.name}>
-								{n.name}{n.is_controller ? ' (controller)' : ''} —
-								{n.ignition_busy
-									? 'ignition running'
-									: !n.reachable
-										? 'unreachable'
-										: n.idle
-											? 'idle'
-											: `busy (${(n.busy_groups ?? []).join(', ')})`}
-								{n.disk_free_bytes ? ` · ${fmtBytes(n.disk_free_bytes, 0)} free` : ''}
-							</option>
-						{/each}
-					</select>
-					<p class="text-[10px]" style="color: var(--c-muted)">
-						Saves the compiled core directly into this Spark's <code class="font-mono">~/.cache/flare/cores</code>.
-						Other Sparks keep serving undisturbed.
-					</p>
-				</label>
-
-				<div class="space-y-1 text-xs">
-					<span class="font-semibold" style="color: var(--c-subtext)">Checkpoint Weight Source</span>
-					<div class="grid grid-cols-2 gap-1.5">
-						<button
-							type="button"
-							disabled={!localSourceAccessible || jobRunning}
-							class="rounded-xl border px-2.5 py-2 text-left text-[11px] transition disabled:opacity-45"
-							style="
-								border-color: {weightSource === 'local' ? 'var(--c-accent)' : 'var(--c-border)'};
-								background: {weightSource === 'local' ? 'color-mix(in srgb, var(--c-accent) 12%, transparent)' : 'var(--c-bg)'};
-								color: var(--c-text);
-							"
-							onclick={() => (weightSource = 'local')}
-						>
-							<div class="font-semibold">Local models_dir</div>
-							<div class="truncate font-mono text-[10px]" style="color: var(--c-muted)">
-								{!localCheckpointDir
-									? 'Not downloaded'
-									: localSourceAccessible
-										? 'Up to date (no 2nd copy)'
-										: 'Controller-only (use alias)'}
-							</div>
-						</button>
-						<button
-							type="button"
-							disabled={jobRunning}
-							class="rounded-xl border px-2.5 py-2 text-left text-[11px] transition"
-							style="
-								border-color: {weightSource === 'alias' ? 'var(--c-accent)' : 'var(--c-border)'};
-								background: {weightSource === 'alias' ? 'color-mix(in srgb, var(--c-accent) 12%, transparent)' : 'var(--c-bg)'};
-								color: var(--c-text);
-							"
-							onclick={() => (weightSource = 'alias')}
-						>
-							<div class="font-semibold">Recipe alias (HF cache)</div>
-							<div class="truncate font-mono text-[10px]" style="color: var(--c-muted)">
-								{aliasModel || 'alias'}
-							</div>
-						</button>
-					</div>
-				</div>
-			</div>
-
-			{#if selectedNodeInfo && !selectedNodeInfo.idle}
-				<div
-					class="flex items-center gap-2 rounded-xl border px-3 py-2 text-xs"
-					style="border-color: color-mix(in srgb, var(--c-amber) 45%, transparent); color: var(--c-amber)"
-				>
-					<AlertTriangle class="h-4 w-4 shrink-0" />
-					<span>
-						<strong>{selectedNodeInfo.name}</strong> is currently busy
-						({(selectedNodeInfo.busy_groups ?? []).join(', ') || (selectedNodeInfo.ignition_busy ? 'Ignition active' : 'unreachable')}).
-						Pick an idle Spark or stop groups on {selectedNodeInfo.name} first.
-					</span>
-				</div>
-			{/if}
-
-			<!-- Structured Options -->
-			<div class="grid gap-2.5 sm:grid-cols-4">
-				<label class="space-y-1 text-[11px]">
-					<span style="color: var(--c-muted)">--max-concurrency</span>
-					<input
-						bind:value={maxConcurrency}
-						disabled={jobRunning}
-						placeholder="recipe default"
-						class="min-h-8 w-full rounded-lg border px-2.5 font-mono text-xs outline-none"
-						style="background: var(--c-bg); border-color: var(--c-border); color: var(--c-text)"
-					/>
-				</label>
-				<label class="space-y-1 text-[11px]">
-					<span style="color: var(--c-muted)">--prefill-chunk-size</span>
-					<input
-						bind:value={prefillChunkSize}
-						disabled={jobRunning}
-						placeholder="e.g. 4096"
-						class="min-h-8 w-full rounded-lg border px-2.5 font-mono text-xs outline-none"
-						style="background: var(--c-bg); border-color: var(--c-border); color: var(--c-text)"
-					/>
-				</label>
-				<label class="space-y-1 text-[11px]">
-					<span style="color: var(--c-muted)">--autotune-effort</span>
-					<select
-						bind:value={autotuneEffort}
-						disabled={jobRunning}
-						class="min-h-8 w-full rounded-lg border px-2 font-mono text-xs outline-none"
-						style="background: var(--c-bg); border-color: var(--c-border); color: var(--c-text)"
-					>
-						<option value="default">default</option>
-						<option value="off">off (fast heuristic)</option>
-						<option value="audit">audit (exhaustive)</option>
-					</select>
-				</label>
-				<label class="space-y-1 text-[11px]">
-					<span style="color: var(--c-muted)">--compile-workers</span>
-					<input
-						bind:value={compileWorkers}
-						disabled={jobRunning}
-						placeholder="auto"
-						class="min-h-8 w-full rounded-lg border px-2.5 font-mono text-xs outline-none"
-						style="background: var(--c-bg); border-color: var(--c-border); color: var(--c-text)"
-					/>
-				</label>
-			</div>
-
-			<div class="flex flex-wrap items-center gap-4 text-xs" style="color: var(--c-subtext)">
-				<label class="inline-flex items-center gap-1.5">
-					<input type="checkbox" bind:checked={verbose} disabled={jobRunning} />
-					<span>--verbose</span>
-				</label>
-				<label class="inline-flex items-center gap-1.5">
-					<input type="checkbox" bind:checked={lockGpuClocks} disabled={jobRunning} />
-					<span>--lock-gpu-clocks</span>
-				</label>
-				<label class="inline-flex items-center gap-1.5">
-					<input
-						type="checkbox"
-						checked={reuseWeights}
-						disabled={jobRunning}
-						onchange={(e) => {
-							reuseWeights = e.currentTarget.checked;
-							if (reuseWeights) noWeights = false;
-						}}
-					/>
-					<span>--reuse-weights</span>
-				</label>
-				<label class="inline-flex items-center gap-1.5">
-					<input
-						type="checkbox"
-						checked={noWeights}
-						disabled={jobRunning}
-						onchange={(e) => {
-							noWeights = e.currentTarget.checked;
-							if (noWeights) reuseWeights = false;
-						}}
-					/>
-					<span>--no-weights</span>
-				</label>
+	<!-- Modal Header -->
+	<div class="mb-3 flex flex-wrap items-center justify-between gap-2">
+		<div>
+			<h2 class="flex items-center gap-2 text-base font-bold" style="color: var(--c-text)">
+				<Flame class="h-4 w-4" style="color: var(--c-amber)" />
+				Ignition Core Builder Workspace
+			</h2>
+			<p class="text-[11px]" style="color: var(--c-muted)">
+				Run single-node or multi-node Ignition exports across idle Sparks — stack parallel builds on remaining free Sparks
+			</p>
+		</div>
+		<div class="flex items-center gap-2">
+			{#if launchableDraftSlots.length >= 2}
 				<button
 					type="button"
-					class="ml-auto inline-flex items-center gap-1 text-[11px] font-medium hover:underline"
-					style="color: var(--c-cyan)"
-					onclick={() => (showAdvanced = !showAdvanced)}
+					disabled={anySubmitting}
+					class="inline-flex min-h-8 items-center gap-1.5 rounded-xl px-3 text-xs font-semibold transition hover:brightness-110 disabled:opacity-45"
+					style="background: var(--c-amber); color: var(--c-bg)"
+					onclick={() => void launchAllSlots()}
 				>
-					<SlidersHorizontal class="h-3 w-3" />
-					{showAdvanced ? 'Hide' : 'Custom'} --flags
+					{#if launchingAll}
+						<Loader2 class="h-3.5 w-3.5 animate-spin" /> Launching…
+					{:else}
+						<Flame class="h-3.5 w-3.5" /> Ignite All ({launchableDraftSlots.length})
+					{/if}
 				</button>
-			</div>
-
-			{#if showAdvanced}
-				<div class="space-y-1.5">
-					<div class="flex items-center justify-between gap-2">
-						<span class="text-[11px]" style="color: var(--c-muted)">
-							Recipe-specific extra flags (e.g. <code class="font-mono">--mtp-draft-tokens 7 --kv-cache-dtype fp8</code>)
-						</span>
-						<button
-							type="button"
-							disabled={helpLoading}
-							class="inline-flex items-center gap-1 rounded-lg border px-2 py-1 text-[11px] transition hover:bg-white/5"
-							style="border-color: var(--c-border); color: var(--c-subtext)"
-							onclick={() => void loadRecipeHelp()}
-						>
-							{#if helpLoading}
-								<Loader2 class="h-3 w-3 animate-spin" /> Loading…
-							{:else}
-								<BookOpen class="h-3 w-3" /> Show recipe --help
-							{/if}
-						</button>
-					</div>
-					<input
-						bind:value={extraArgsText}
-						disabled={jobRunning}
-						placeholder="--mtp-draft-tokens 7 --speculative-token-capacity 128"
-						class="min-h-9 w-full rounded-xl border px-3 font-mono text-xs outline-none"
-						style="background: var(--c-bg); border-color: var(--c-border); color: var(--c-text)"
-					/>
-					{#if helpError}
-						<p class="text-[11px]" style="color: var(--c-crimson)">{helpError}</p>
-					{/if}
-					{#if helpData}
-						<div class="rounded-xl border p-2.5" style="border-color: var(--c-border); background: var(--c-bg)">
-							<div class="mb-1 flex items-center justify-between text-[10px]" style="color: var(--c-muted)">
-								<span class="font-mono">{helpData.command} (on {helpData.node})</span>
-								{#if helpData.truncated}<span>truncated</span>{/if}
-							</div>
-							<pre
-								class="max-h-44 overflow-auto whitespace-pre-wrap font-mono text-[10px] leading-relaxed"
-								style="color: var(--c-subtext)">{helpData.output}</pre>
-						</div>
-					{/if}
-				</div>
 			{/if}
-
-			<!-- Live Command Preview -->
-			<div class="rounded-xl border p-2.5" style="border-color: var(--c-border); background: var(--c-bg)">
-				<div class="mb-1 flex items-center justify-between text-[10px]" style="color: var(--c-muted)">
-					<span class="flex items-center gap-1 font-semibold uppercase tracking-wide">
-						<Terminal class="h-3 w-3" /> Command Preview ({targetNode || 'controller'})
-					</span>
-					<button
-						type="button"
-						class="inline-flex items-center gap-1 rounded border px-1.5 py-0.5 text-[10px] hover:bg-white/5"
-						style="border-color: var(--c-border); color: var(--c-subtext)"
-						onclick={() => copyText(commandPreview)}
-					>
-						<Copy class="h-3 w-3" /> Copy
-					</button>
-				</div>
-				<code class="block break-all font-mono text-[11px]" style="color: var(--c-cyan)">
-					{commandPreview}
-				</code>
-			</div>
-
-			{#if submitError}
-				<div
-					class="rounded-xl border px-3 py-2 text-xs"
-					style="border-color: color-mix(in srgb, var(--c-crimson) 45%, transparent); color: var(--c-crimson)"
+			{#if activeJobs.length >= 2}
+				<button
+					type="button"
+					class="inline-flex min-h-8 items-center gap-1 rounded-xl border px-2.5 text-xs font-semibold transition hover:bg-white/5"
+					style="border-color: color-mix(in srgb, var(--c-crimson) 50%, transparent); color: var(--c-crimson)"
+					onclick={() => void onCancelJob(undefined)}
 				>
-					{submitError}
-				</div>
+					<Square class="h-3 w-3" /> Cancel All ({activeJobs.length})
+				</button>
 			{/if}
+			<button
+				type="button"
+				disabled={anySubmitting}
+				class="rounded-lg p-1.5 transition hover:bg-white/5 disabled:opacity-45"
+				style="color: var(--c-muted)"
+				aria-label="Close modal"
+				onclick={() => {
+					if (!anySubmitting) open = false;
+				}}
+			>
+				<X class="h-4 w-4" />
+			</button>
+		</div>
+	</div>
 
-			<div class="flex flex-wrap items-center justify-end gap-2">
-				{#if jobRunning}
-					<button
-						type="button"
-						class="inline-flex min-h-9 items-center gap-1.5 rounded-xl border px-3.5 text-xs font-semibold transition hover:bg-white/5"
-						style="border-color: color-mix(in srgb, var(--c-crimson) 55%, transparent); color: var(--c-crimson)"
-						onclick={() => void onCancelJob()}
-					>
-						<Square class="h-3.5 w-3.5" /> Cancel Build
-					</button>
-				{:else}
-					<button
-						type="button"
-						disabled={submitting || !effectiveModelArg || (selectedNodeInfo != null && !selectedNodeInfo.idle)}
-						class="inline-flex min-h-9 items-center gap-1.5 rounded-xl px-4 text-xs font-semibold transition hover:brightness-110 disabled:opacity-50"
-						style="background: var(--c-amber); color: var(--c-bg)"
-						onclick={() => void startBuild()}
-					>
-						{#if submitting}
-							<Loader2 class="h-3.5 w-3.5 animate-spin" /> Starting…
-						{:else}
-							<Flame class="h-3.5 w-3.5" /> Ignite Core on {targetNode || 'controller'}
-						{/if}
-					</button>
-				{/if}
-			</div>
-		{/if}
-
-		<!-- Live / Recent Ignition Job Output -->
-		{#if showJobCard && currentJob}
-			<div class="space-y-2 rounded-xl border p-3" style="border-color: var(--c-border); background: var(--c-bg)">
-				<div class="flex flex-wrap items-center justify-between gap-2 text-xs">
-					<div class="flex items-center gap-2">
-						<span class="font-bold" style="color: var(--c-text)">
-							Job #{currentJob.id} · {currentJob.model}
-						</span>
-						<span class="font-mono text-[11px]" style="color: var(--c-muted)">on {currentJob.node}</span>
-						<StatusBadge
-							tone={currentJob.state === 'succeeded'
-								? 'ok'
-								: currentJob.state === 'running'
-									? 'amber'
-									: 'crimson'}
-							size="xs"
-						>
-							{currentJob.state}
-						</StatusBadge>
-					</div>
-					{#if currentJob.state === 'succeeded'}
-						<a
-							href="/models"
-							class="inline-flex items-center gap-1 rounded-lg px-2.5 py-1 text-[11px] font-semibold"
-							style="background: var(--c-ok); color: var(--c-bg)"
-						>
-							<CheckCircle2 class="h-3.5 w-3.5" /> Launch in Models
-						</a>
+	<!-- Cluster Spark Allocation Strip (scales to 4, 8, 16+ Sparks) -->
+	<div
+		class="mb-4 flex flex-wrap items-center justify-between gap-2 rounded-xl border px-3 py-2 text-[11px]"
+		style="background: var(--c-bg); border-color: var(--c-border)"
+	>
+		<div class="flex flex-wrap items-center gap-1.5">
+			<span class="mr-1 inline-flex items-center gap-1 font-semibold" style="color: var(--c-subtext)">
+				<Server class="h-3.5 w-3.5" /> Cluster Sparks:
+			</span>
+			{#each nodes as n (n.name)}
+				{@const isIgn = runningIgnSparks.has(n.name)}
+				{@const draftSlotNo = draftAssignedMap.get(n.name)}
+				{@const hasGroup = (n.busy_groups?.length ?? 0) > 0}
+				<span
+					class="inline-flex items-center gap-1 rounded-lg border px-2 py-0.5 font-mono text-[10px]"
+					style="
+						border-color: {isIgn
+							? 'color-mix(in srgb, var(--c-amber) 55%, transparent)'
+							: draftSlotNo
+								? 'color-mix(in srgb, var(--c-cyan) 55%, transparent)'
+								: !n.reachable || hasGroup
+									? 'var(--c-border)'
+									: 'color-mix(in srgb, var(--c-ok) 45%, transparent)'};
+						background: {isIgn
+							? 'color-mix(in srgb, var(--c-amber) 12%, transparent)'
+							: draftSlotNo
+								? 'color-mix(in srgb, var(--c-cyan) 12%, transparent)'
+								: 'var(--c-surface)'};
+						color: {isIgn
+							? 'var(--c-amber)'
+							: draftSlotNo
+								? 'var(--c-cyan)'
+								: !n.reachable || hasGroup
+									? 'var(--c-muted)'
+									: 'var(--c-ok)'};
+					"
+				>
+					{n.name}
+					{#if isIgn}
+						· igniting{n.active_job_id ? ` #${n.active_job_id}` : ''}
+					{:else if draftSlotNo}
+						· Slot #{draftSlotNo}
+					{:else if !n.reachable}
+						· offline
+					{:else if hasGroup}
+						· {(n.busy_groups ?? []).join(',')}
+					{:else}
+						· idle
 					{/if}
-				</div>
-				{#if currentJob.error}
-					<p class="text-[11px]" style="color: var(--c-crimson)">{currentJob.error}</p>
-				{/if}
-				<pre
-					use:autoScroll={{ watch: currentJob.log?.length ?? 0 }}
-					class="max-h-56 overflow-auto whitespace-pre-wrap rounded-lg p-2 font-mono text-[10px] leading-relaxed"
-					style="background: var(--c-surface); color: var(--c-subtext)">{(currentJob.log ?? []).join('\n') || 'Waiting for Ignition output…'}</pre>
-			</div>
+				</span>
+			{/each}
+		</div>
+		<span class="font-mono text-[10px]" style="color: var(--c-muted)">
+			{nodes.length - remainingIdleCount}/{nodes.length} allocated · {remainingIdleCount} idle free
+		</span>
+	</div>
+
+	<!-- Stacked Ignition Slot Cards -->
+	<div class="space-y-3">
+		{#each unboundActiveJobs as job (job.id)}
+			{@const roSlot = createSlotFromJob(job)}
+			<IgniteSlotCard
+				slot={roSlot}
+				slotIndex={0}
+				{recipes}
+				{nodes}
+				availableNodes={[]}
+				placementOptions={[]}
+				{modelsDirShared}
+				liveJob={job}
+				onSelectRecipe={() => {}}
+				onChangeTp={() => {}}
+				onChangePlacement={() => {}}
+				onLaunch={() => {}}
+				{onCancelJob}
+			/>
+		{/each}
+
+		{#each slots as slot, idx (slot.uid)}
+			{@const availForThis = availableNodesForSlot(slot.uid)}
+			{@const optsForThis = computePlacementOptions(availForThis)}
+			{@const boundJob = slot.launchedJobId != null ? (jobById.get(slot.launchedJobId) ?? null) : null}
+			<IgniteSlotCard
+				bind:slot={slots[idx]}
+				slotIndex={idx}
+				canRemove={slots.length > 1}
+				{recipes}
+				{nodes}
+				availableNodes={availForThis}
+				placementOptions={optsForThis}
+				{modelsDirShared}
+				liveJob={boundJob}
+				onSelectRecipe={(hit) => applyRecipeToSlot(slots[idx], hit)}
+				onChangeTp={(tp) => changeSlotTp(slots[idx], tp)}
+				onChangePlacement={(ns, roce) => changeSlotPlacement(slots[idx], ns, roce)}
+				onRemove={() => removeSlot(slot.uid)}
+				onLaunch={async () => {
+					await launchSlot(slots[idx]);
+				}}
+				{onCancelJob}
+			/>
+		{/each}
+
+		<!-- Dashed Gray `+` Card: Appears Automatically Whenever Idle Sparks Remain -->
+		{#if remainingIdleCount >= 1}
+			<button
+				type="button"
+				disabled={anySubmitting}
+				class="flex w-full items-center justify-center gap-2 rounded-2xl border-2 border-dashed px-4 py-4 text-xs font-semibold transition hover:bg-white/5 disabled:opacity-45"
+				style="border-color: color-mix(in srgb, var(--c-muted) 45%, transparent); color: var(--c-subtext)"
+				onclick={addParallelSlot}
+			>
+				<span
+					class="inline-flex h-6 w-6 items-center justify-center rounded-full border"
+					style="border-color: var(--c-border); background: var(--c-surface)"
+				>
+					<Plus class="h-3.5 w-3.5" />
+				</span>
+				<span>Add Parallel Ignition Build</span>
+				<span class="font-mono text-[11px] font-normal" style="color: var(--c-muted)">
+					({addHintText})
+				</span>
+			</button>
 		{/if}
 	</div>
 </ModalShell>

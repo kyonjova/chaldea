@@ -127,9 +127,9 @@ class MockCluster {
 	private dlCancelRequested = false;
 	private dlSubscribers = new Set<(ev: { event: 'state' | 'line'; data: unknown }) => void>();
 	private ignSeq = 1;
-	private currentIgn: IgnitionJob | null = null;
+	private activeIgns = new Map<number, IgnitionJob>();
 	private ignHistory: IgnitionJob[] = [];
-	private ignCancelRequested = false;
+	private ignCancelIds = new Set<number>();
 	private ignSubscribers = new Set<(ev: { event: 'state' | 'line'; data: unknown }) => void>();
 	private maintSeq = 1;
 	private currentMaint: MaintenanceJob | null = null;
@@ -668,14 +668,18 @@ class MockCluster {
 	}
 
 	private ignitionOverlapError(targetName: string): Response | null {
-		const activeNode = this.currentIgn?.state === 'running' ? this.currentIgn.node : null;
-		if (!activeNode) return null;
 		const target = this.customGroups.find((g) => g.name === targetName);
-		if (target && target.nodes.includes(activeNode)) {
-			return jsonRes(
-				{ error: `Spark '${activeNode}' is busy running an Ignition core build` },
-				409
-			);
+		if (!target) return null;
+		for (const job of this.activeIgns.values()) {
+			if (job.state !== 'running') continue;
+			const jobNodes = job.nodes?.length ? job.nodes : [job.node];
+			const hit = jobNodes.find((n) => target.nodes.includes(n));
+			if (hit) {
+				return jsonRes(
+					{ error: `Spark '${hit}' is busy running Ignition core build #${job.id}` },
+					409
+				);
+			}
 		}
 		return null;
 	}
@@ -2027,10 +2031,16 @@ class MockCluster {
 		}
 
 		if (subpath === 'catalog/ignition' && method === 'GET') {
+			const active = [...this.activeIgns.values()];
+			const nodes = this.buildMockIgnitionNodes();
+			const placements = this.buildMockIgnitionPlacements(nodes);
 			return jsonRes({
-				current: this.currentIgn,
+				active,
+				current: active[active.length - 1] ?? this.ignHistory[0] ?? null,
 				history: this.ignHistory,
-				nodes: this.buildMockIgnitionNodes()
+				nodes,
+				placements,
+				free_idle_nodes: nodes.filter((n) => n.idle).length
 			});
 		}
 
@@ -2148,11 +2158,11 @@ class MockCluster {
 								rank0_node: NODE_NAMES[0],
 								peer_nodes: NODE_NAMES.slice(1, recTp),
 								rendezvous: '192.0.2.10:29500',
-								rank0_command: `ignition export ${hit.alias} --ranks ${recTp} --rendezvous 192.0.2.10:29500 --gpus 0${roceFlag} --verbose`,
+								rank0_command: `${kind === 'diffusion' ? 'ignition-diffusion' : 'ignition'} export ${hit.alias} --ranks ${recTp} --rendezvous 192.0.2.10:29500 --gpus 0${roceFlag} --verbose`,
 								peer_commands: NODE_NAMES.slice(1, recTp).map((n, idx) => ({
 									node: n,
 									rank: idx + 1,
-									command: `ignition join 192.0.2.10:29500 --rank ${idx + 1} --ranks ${recTp}`
+									command: `${kind === 'diffusion' ? 'ignition-diffusion' : 'ignition'} join --rank ${idx + 1} --ranks ${recTp} 192.0.2.10:29500`
 								}))
 							}
 						: null,
@@ -2187,6 +2197,8 @@ class MockCluster {
 		if (subpath === 'catalog/ignition/build' && method === 'POST') {
 			const body = (await safeJson(event.request)) as {
 				node?: string;
+				nodes?: string[];
+				tp_size?: number;
 				model?: string;
 				kind?: 'llm' | 'diffusion';
 				gpus?: string;
@@ -2195,31 +2207,86 @@ class MockCluster {
 				prefill_chunk_size?: number;
 				autotune_effort?: string;
 				compile_workers?: number;
+				transfer_streams?: number;
+				tp?: number[];
+				fail_on_divergence?: boolean;
 				lock_gpu_clocks?: boolean;
 				reuse_weights?: boolean;
 				no_weights?: boolean;
 				verbose?: boolean;
 				extra_args?: string[];
 			};
-			if (this.currentIgn?.state === 'running') {
-				return jsonRes({ error: `Ignition job #${this.currentIgn.id} is already running` }, 409);
-			}
 			const model = (body.model ?? '').trim();
 			if (!model) return jsonRes({ error: 'model is required' }, 400);
-			const node = (body.node ?? NODE_NAMES[0]).trim();
-			if (!NODE_NAMES.includes(node as (typeof NODE_NAMES)[number])) {
-				return jsonRes({ error: `unknown target Spark '${node}'` }, 400);
-			}
-			const busyGroups = [...this.running.keys()].filter((g) => {
-				const def = this.customGroups.find((d) => d.name === g);
-				return !def || def.nodes.includes(node);
-			});
-			if (busyGroups.length > 0) {
-				return jsonRes(
-					{ error: `Spark '${node}' is busy running ${busyGroups.join(', ')}; pick an idle Spark or stop groups first` },
-					409
+
+			const nodeCandidates = this.buildMockIgnitionNodes();
+			let targetNodes: string[] = [];
+			if (Array.isArray(body.nodes) && body.nodes.length > 0) {
+				targetNodes = body.nodes.map((n) => n.trim()).filter(Boolean);
+			} else if (body.tp_size && body.tp_size > 1) {
+				const placements = this.buildMockIgnitionPlacements(nodeCandidates).filter(
+					(p) => p.tp_size === body.tp_size
 				);
+				if (placements.length === 0) {
+					return jsonRes(
+						{ error: `no ${body.tp_size} idle contiguous Sparks are currently available` },
+						409
+					);
+				}
+				targetNodes = [...placements[0].nodes];
+			} else {
+				targetNodes = [(body.node ?? NODE_NAMES[0]).trim()];
 			}
+
+			for (const n of targetNodes) {
+				if (!NODE_NAMES.includes(n as (typeof NODE_NAMES)[number])) {
+					return jsonRes({ error: `unknown target Spark '${n}'` }, 400);
+				}
+				const busyGroups = [...this.running.keys()].filter((g) => {
+					const def = this.customGroups.find((d) => d.name === g);
+					return !def || def.nodes.includes(n);
+				});
+				if (busyGroups.length > 0) {
+					return jsonRes(
+						{ error: `Spark '${n}' is busy running ${busyGroups.join(', ')}; pick an idle Spark or stop groups first` },
+						409
+					);
+				}
+				for (const activeJob of this.activeIgns.values()) {
+					const activeNodes = activeJob.nodes?.length ? activeJob.nodes : [activeJob.node];
+					if (activeNodes.includes(n)) {
+						return jsonRes(
+							{ error: `Spark '${n}' is already busy with Ignition job #${activeJob.id} (${activeJob.model})` },
+							409
+						);
+					}
+				}
+			}
+
+			const tpSize = targetNodes.length;
+			let roceFlag: string | null = null;
+			if (tpSize === 2) {
+				const i0 = NODE_NAMES.indexOf(targetNodes[0] as (typeof NODE_NAMES)[number]);
+				const i1 = NODE_NAMES.indexOf(targetNodes[1] as (typeof NODE_NAMES)[number]);
+				const dist = Math.abs(i0 - i1);
+				if (dist !== 1 && dist !== NODE_NAMES.length - 1) {
+					return jsonRes(
+						{ error: `Sparks ${targetNodes.join(' and ')} are diagonal (non-adjacent) on the 4-Spark ring` },
+						400
+					);
+				}
+			} else if (tpSize === NODE_NAMES.length) {
+				roceFlag = '--roce-ring';
+			} else if (tpSize >= 3) {
+				roceFlag = '--roce-chain';
+			}
+
+			const jobId = this.ignSeq++;
+			const rdvPort = 29500 + ((jobId - 1) % 100);
+			const rank0Node = targetNodes[0];
+			const rank0Idx = NODE_NAMES.indexOf(rank0Node as (typeof NODE_NAMES)[number]);
+			const rendezvous = tpSize > 1 ? `192.0.2.${10 + Math.max(0, rank0Idx)}:${rdvPort}` : null;
+
 			const kind = body.kind === 'diffusion' ? 'diffusion' : 'llm';
 			const bin = kind === 'diffusion' ? 'ignition-diffusion' : 'ignition';
 			const args = ['export', model, '--gpus', body.gpus?.trim() || '0'];
@@ -2236,41 +2303,79 @@ class MockCluster {
 			if (body.reuse_weights) args.push('--reuse-weights');
 			if (body.no_weights) args.push('--no-weights');
 			if (body.verbose ?? true) args.push('--verbose');
+			if (Array.isArray(body.tp) && body.tp.length > 0) {
+				args.push('--tp', body.tp.join(','));
+			}
+			if (body.fail_on_divergence) args.push('--fail-on-divergence');
+			if (body.transfer_streams != null) {
+				args.push('--transfer-streams', String(body.transfer_streams));
+			}
 			if (Array.isArray(body.extra_args)) {
 				for (const tok of body.extra_args) {
 					if (typeof tok === 'string' && tok.trim()) args.push(tok.trim());
 				}
 			}
+			if (rendezvous) {
+				args.push('--ranks', String(tpSize), '--rendezvous', rendezvous);
+				if (roceFlag) args.push(roceFlag);
+			}
 			const command = `${bin} ${args.join(' ')}`;
+			const ranks = targetNodes.map((n, idx) => ({
+				node: n,
+				rank: idx,
+				is_controller: n === NODE_NAMES[0],
+				state: 'running' as const,
+				command:
+					idx === 0
+						? command
+						: `${bin} join --rank ${idx} --ranks ${tpSize} ${rendezvous ?? ''}`
+			}));
 			const job: IgnitionJob = {
-				id: this.ignSeq++,
+				id: jobId,
 				state: 'running',
 				kind,
 				binary: bin,
 				model,
-				node,
-				is_controller: node === NODE_NAMES[0],
+				node: rank0Node,
+				nodes: targetNodes,
+				tp_size: tpSize,
+				is_controller: rank0Node === NODE_NAMES[0],
+				rendezvous,
+				roce_flag: roceFlag,
+				ranks,
 				command,
 				args,
 				requested_by: 'operator',
 				started_at: Date.now(),
 				finished_at: null,
 				error: null,
-				log: [`[chaldea] starting Ignition build #${this.ignSeq - 1} on ${node}: ${command}`]
+				log: [
+					`[chaldea] starting Ignition TP${tpSize} build #${jobId} on [${targetNodes.join(', ')}]: ${command}`
+				]
 			};
-			this.currentIgn = job;
-			this.ignCancelRequested = false;
+			this.activeIgns.set(jobId, job);
+			this.ignCancelIds.delete(jobId);
 			this.emitIgn('state', job);
 			void this.simulateIgnition(job);
 			return jsonRes({ job }, 202);
 		}
 
 		if (subpath === 'catalog/ignition/cancel' && method === 'POST') {
-			if (!this.currentIgn || this.currentIgn.state !== 'running') {
+			const body = (await safeJson(event.request)) as { job_id?: number };
+			if (body.job_id != null) {
+				const target = this.activeIgns.get(body.job_id);
+				if (!target || target.state !== 'running') {
+					return jsonRes({ error: `Ignition build #${body.job_id} is not currently running` }, 409);
+				}
+				this.ignCancelIds.add(target.id);
+				return jsonRes({ job: target, jobs: [target] }, 202);
+			}
+			const running = [...this.activeIgns.values()].filter((j) => j.state === 'running');
+			if (running.length === 0) {
 				return jsonRes({ error: 'no Ignition build is currently running' }, 409);
 			}
-			this.ignCancelRequested = true;
-			return jsonRes({ job: this.currentIgn }, 202);
+			for (const j of running) this.ignCancelIds.add(j.id);
+			return jsonRes({ job: running[0], jobs: running }, 202);
 		}
 
 		if (subpath === 'catalog/ignition/stream' && method === 'GET') {
@@ -2285,7 +2390,11 @@ class MockCluster {
 							if (listener) this.ignSubscribers.delete(listener);
 						}
 					};
-					if (this.currentIgn) send('state', this.currentIgn);
+					if (this.activeIgns.size > 0) {
+						for (const j of this.activeIgns.values()) send('state', j);
+					} else if (this.ignHistory[0]) {
+						send('state', this.ignHistory[0]);
+					}
 					listener = (ev) => send(ev.event, ev.data);
 					this.ignSubscribers.add(listener);
 				},
@@ -3220,14 +3329,21 @@ class MockCluster {
 	}
 
 	private buildMockIgnitionNodes(): IgnitionNodeCandidate[] {
-		const activeNode = this.currentIgn?.state === 'running' ? this.currentIgn.node : null;
+		const activeMap = new Map<string, number>();
+		for (const j of this.activeIgns.values()) {
+			if (j.state !== 'running') continue;
+			for (const n of j.nodes?.length ? j.nodes : [j.node]) {
+				activeMap.set(n, j.id);
+			}
+		}
 		let picked = false;
 		return NODE_NAMES.map((name, idx) => {
 			const busyGroups = [...this.running.keys()].filter((g) => {
 				const def = this.customGroups.find((d) => d.name === g);
 				return !def || def.nodes.includes(name);
 			});
-			const ignitionBusy = activeNode === name;
+			const activeJobId = activeMap.get(name) ?? null;
+			const ignitionBusy = activeJobId != null;
 			const idle = busyGroups.length === 0 && !ignitionBusy;
 			const recommended = idle && !picked;
 			if (recommended) picked = true;
@@ -3237,6 +3353,7 @@ class MockCluster {
 				reachable: true,
 				idle,
 				ignition_busy: ignitionBusy,
+				active_job_id: activeJobId,
 				busy_groups: busyGroups,
 				mem_total_bytes: Math.round(128 * GIB),
 				mem_free_bytes: Math.round((idle ? 120 : 28) * GIB),
@@ -3244,6 +3361,42 @@ class MockCluster {
 				recommended
 			};
 		});
+	}
+
+	private buildMockIgnitionPlacements(nodes: IgnitionNodeCandidate[]) {
+		const idleSet = new Set(nodes.filter((n) => n.idle).map((n) => n.name));
+		const out: Array<{
+			tp_size: number;
+			nodes: string[];
+			roce_flag: string | null;
+			transport_label: string;
+		}> = [];
+		for (const n of NODE_NAMES) {
+			if (idleSet.has(n)) {
+				out.push({ tp_size: 1, nodes: [n], roce_flag: null, transport_label: 'Single Spark' });
+			}
+		}
+		const nLen = NODE_NAMES.length;
+		for (let tp = 2; tp <= idleSet.size; tp++) {
+			const seen = new Set<string>();
+			for (let start = 0; start < nLen; start++) {
+				const slice: string[] = [];
+				for (let k = 0; k < tp; k++) slice.push(NODE_NAMES[(start + k) % nLen]);
+				if (!slice.every((n) => idleSet.has(n))) continue;
+				const key = tp === nLen ? [...slice].sort().join(',') : slice.join(',');
+				if (seen.has(key)) continue;
+				seen.add(key);
+				const roce_flag = tp === nLen ? '--roce-ring' : tp >= 3 ? '--roce-chain' : null;
+				const transport_label =
+					roce_flag === '--roce-ring'
+						? 'RoCE ring (--roce-ring)'
+						: roce_flag === '--roce-chain'
+							? 'RoCE chain (--roce-chain)'
+							: 'Direct CX-7';
+				out.push({ tp_size: tp, nodes: slice, roce_flag, transport_label });
+			}
+		}
+		return out;
 	}
 
 	private async simulateJob<
@@ -3286,22 +3439,34 @@ class MockCluster {
 	}
 
 	private async simulateIgnition(job: IgnitionJob) {
+		const jobNodes = job.nodes?.length ? job.nodes : [job.node];
+		const isMulti = jobNodes.length > 1;
+		const r0Prefix = isMulti ? `[r0 · ${job.node}] ` : '';
+		const lines = [
+			`${r0Prefix}[${job.binary}] Resolving recipe '${job.model}' on ${job.node}…`,
+			...(isMulti
+				? jobNodes.slice(1).map((p, i) => `[r${i + 1} · ${p}] Connected to rendezvous ${job.rendezvous}`)
+				: []),
+			`${r0Prefix}[${job.binary}] Loading weights & checking tensor hashes…`,
+			`${r0Prefix}[${job.binary}] Autotuning FlashInfer / b12x kernels on GB10…`,
+			`${r0Prefix}[${job.binary}] Capturing CUDA graphs & compiling forward pass…`,
+			`${r0Prefix}[${job.binary}] Writing native core into ~/.cache/flare/cores on ${job.node}…`,
+			`[chaldea] Ignition TP${jobNodes.length} build #${job.id} succeeded (core published on ${job.node}) — refreshing core inventory`
+		];
 		await this.simulateJob({
 			job,
-			lines: [
-				`[${job.binary}] Resolving recipe '${job.model}' on ${job.node}…`,
-				`[${job.binary}] Loading weights & checking tensor hashes…`,
-				`[${job.binary}] Autotuning FlashInfer / b12x kernels on GB10…`,
-				`[${job.binary}] Capturing CUDA graphs & compiling forward pass…`,
-				`[${job.binary}] Writing native core into ~/.cache/flare/cores on ${job.node}…`,
-				`[chaldea] Ignition build #${job.id} succeeded on ${job.node} — refreshing core inventory`
-			],
-			delayMs: 600,
+			lines,
+			delayMs: 650,
 			cancelError: 'cancelled by operator',
-			isCancelled: () => this.ignCancelRequested,
+			isCancelled: () => this.ignCancelIds.has(job.id),
 			emit: (ev, data) => this.emitIgn(ev, data),
 			recordHistory: (j) => {
-				this.ignHistory = [j, ...this.ignHistory.slice(0, 9)];
+				if (j.ranks) {
+					j.ranks = j.ranks.map((r) => ({ ...r, state: j.state }));
+				}
+				this.activeIgns.delete(j.id);
+				this.ignCancelIds.delete(j.id);
+				this.ignHistory = [j, ...this.ignHistory.slice(0, 19)];
 			},
 			onSucceeded: () => {
 				this.pushAudit({
@@ -3309,6 +3474,8 @@ class MockCluster {
 					event: 'ignition_succeeded',
 					job: job.id,
 					node: job.node,
+					nodes: jobNodes,
+					tp_size: jobNodes.length,
 					model: job.model,
 					key: 'operator'
 				});

@@ -4,6 +4,7 @@ import {
 	createManagedEventSource,
 	nextBackoffMs,
 	subscribeJobStream,
+	subscribeMultiJobStream,
 	subscribeNodeLogs,
 	type EventSourceLike
 } from './sse.ts';
@@ -194,4 +195,35 @@ test('subscribeJobStream and subscribeNodeLogs filter by job id and bound log bu
 	nsrc.emit('line', JSON.stringify({ job: 4, node: 'spark0', line: 'stale-job' }));
 	assert.deepEqual(nodeBox.current?.nodes.spark0.log, ['apt update']);
 	nodeHandle.close();
+
+	// Multi-slot job pool stream (concurrent Ignition builds)
+	FakeEventSource.instances = [];
+	let multiJobs: Array<{ id: number; state: string; log?: string[] }> = [];
+	const multiTransitions: Array<[number, string | undefined, string]> = [];
+	const multiHandle = subscribeMultiJobStream({
+		url: '/api/catalog/ignition/stream',
+		eventSourceCtor: FakeEventSource,
+		maxLines: 2,
+		getJobs: () => multiJobs,
+		setJobs: (next) => {
+			multiJobs = next;
+		},
+		onState: (job, prev) => multiTransitions.push([job.id, prev?.state, job.state])
+	});
+	const msrc = FakeEventSource.instances[0];
+	msrc.emit('state', JSON.stringify({ id: 10, state: 'running', log: [] }));
+	msrc.emit('state', JSON.stringify({ id: 11, state: 'running', log: [] }));
+	msrc.emit('line', JSON.stringify({ job: 10, line: 'r0-a' }));
+	msrc.emit('line', JSON.stringify({ job: 11, line: 'r1-a' }));
+	msrc.emit('line', JSON.stringify({ job: 10, line: 'r0-b' }));
+	msrc.emit('line', JSON.stringify({ job: 10, line: 'r0-c' }));
+	msrc.emit('state', JSON.stringify({ id: 10, state: 'succeeded', log: ['r0-b', 'r0-c'] }));
+	assert.deepEqual(multiJobs.find((j) => j.id === 10)?.log, ['r0-b', 'r0-c']);
+	assert.deepEqual(multiJobs.find((j) => j.id === 11)?.log, ['r1-a']);
+	assert.deepEqual(multiTransitions, [
+		[10, undefined, 'running'],
+		[11, undefined, 'running'],
+		[10, 'running', 'succeeded']
+	]);
+	multiHandle.close();
 });

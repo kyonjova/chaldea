@@ -1057,11 +1057,28 @@ export interface IgnitionNodeCandidate {
 	reachable: boolean;
 	idle: boolean;
 	ignition_busy: boolean;
+	active_job_id?: number | null;
 	busy_groups?: string[];
 	mem_total_bytes?: number | null;
 	mem_free_bytes?: number | null;
 	disk_free_bytes?: number | null;
 	recommended: boolean;
+}
+
+export interface IgnitionPlacementOption {
+	tp_size: number;
+	nodes: string[];
+	roce_flag?: string | null;
+	transport_label: string;
+}
+
+export interface IgnitionRankStatus {
+	node: string;
+	rank: number;
+	is_controller: boolean;
+	state: 'running' | 'succeeded' | 'failed' | 'cancelled' | string;
+	command?: string | null;
+	error?: string | null;
 }
 
 export interface PeerJoinCommand {
@@ -1126,7 +1143,12 @@ export interface IgnitionJob {
 	binary: string;
 	model: string;
 	node: string;
+	nodes?: string[];
+	tp_size?: number;
 	is_controller: boolean;
+	rendezvous?: string | null;
+	roce_flag?: string | null;
+	ranks?: IgnitionRankStatus[];
 	command: string;
 	args: string[];
 	requested_by: string;
@@ -1137,9 +1159,12 @@ export interface IgnitionJob {
 }
 
 export interface IgnitionStatusResponse {
+	active?: IgnitionJob[];
 	current: IgnitionJob | null;
 	history: IgnitionJob[];
 	nodes: IgnitionNodeCandidate[];
+	placements?: IgnitionPlacementOption[];
+	free_idle_nodes?: number;
 }
 
 export interface IgnitionHelpResponse {

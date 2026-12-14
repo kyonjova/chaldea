@@ -15,12 +15,12 @@ OpenAI router (LLM + diffusion/omni + on-demand dormant model hotswap +
 gateway webhooks), the event stream, start/stop/switch/fleet-down, operation
 status/cancellation, ComfyUI/auxiliary services and full-stack control,
 `astrolabe` benchmarks (including NVIDIA SPEED-Bench), recipe/core catalog +
-downloads + single-node Ignition core builder, fleet OS & HyperFlare maintenance, Quiet Hours, and a launch's log
+downloads + single- and multi-node parallel Ignition core builder, fleet OS & HyperFlare maintenance, Quiet Hours, and a launch's log
 stream. `chaldea top` provides a Corona-inspired multi-node terminal cockpit
 over Uplink with interactive model switching, auxiliary services, benchmarks,
 theme picker, cancellation, and live log streaming.
 
-225 Rust unit/integration tests and 15 Aurora Node server/client tests pass on the
+227 Rust unit/integration tests and 15 Aurora Node server/client tests pass on the
 development machine (control tests against `uplink/tests/fake-flare` with
 `FAKE_FLARE_STATE`). Core Uplink routes,
 TLS, 4-node NVML/SSH/RDMA telemetry, 4-node passwordless cache purge, TP4
@@ -340,10 +340,17 @@ start/stop script.
          Sparks keep serving), persists state to `state/ignition-job.json`
          (`0600`), guards per-node exclusivity with `control`, exposes inline
          `ignition export MODEL --help`, and integrates into Aurora `/catalog`.
-- [ ] **Multi-Node & Stacked Parallel Ignition Slots:**
-      Extend the Ignition runner from single-node builds to SSH-orchestrated
-      multi-node (`TP2`/`TP4` Rank 0 + peer `ignition join`) and per-node-subset
-      parallel build slots in Aurora.
+- [x] **Multi-Node & Stacked Parallel Ignition Slots:**
+      Multi-slot durable `IgnitionPool` (`state/ignition-jobs.json`, migrating
+      legacy `ignition-job.json`) supporting disjoint parallel builds across
+      idle Sparks (`2× TP2`, `4× TP1`, `1× TP2 + 2× TP1`, scaling to larger
+      clusters), coordinated multi-rank SSH orchestration (Rank 0 `export` +
+      peer `join --rank R --ranks N ADDR:PORT` for both `ignition` and
+      `ignition-diffusion`, automatic `--roce-ring`/`--roce-chain`/direct CX-7
+      selection, `--transfer-streams`, fail-fast cross-rank teardown, and
+      selective per-job or fleet-wide cancel), plus Aurora's stacked Ignition
+      workspace modal with live cluster Spark capacity strip and dynamic gray
+      `+` parallel slot card.
 - [ ] **HyperFlare Video Generation (`/v1/videos`, `NVIDIA/hyperflare-inference#1019`):**
       Support NVENC H.264 + co-emitted FLAC audio MP4 generation once upstream
       lands: parse video/audio output modalities and resolution/frame/FPS

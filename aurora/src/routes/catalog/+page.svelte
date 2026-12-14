@@ -12,7 +12,7 @@
 	import IgnitionValidatorCard from '$lib/components/catalog/IgnitionValidatorCard.svelte';
 	import RecipesTab from '$lib/components/catalog/RecipesTab.svelte';
 	import { fmtBytes } from '$lib/format';
-	import { subscribeJobStream, type SseHandle } from '$lib/sse';
+	import { subscribeJobStream, subscribeMultiJobStream, type SseHandle } from '$lib/sse';
 	import { cluster } from '$lib/stores/cluster.svelte';
 	import type {
 		CoreCatalogResponse,
@@ -71,8 +71,26 @@
 
 	let currentDl = $derived(downloadsData?.current ?? null);
 	let dlRunning = $derived(currentDl?.state === 'running');
-	let currentIgn = $derived(ignitionData?.current ?? null);
-	let ignRunning = $derived(currentIgn?.state === 'running');
+	let activeIgns = $derived(
+		(ignitionData?.active ?? (ignitionData?.current?.state === 'running' ? [ignitionData.current] : [])).filter(
+			(j) => j.state === 'running'
+		)
+	);
+	let recentIgns = $derived.by(() => {
+		const out: IgnitionJob[] = [];
+		const seen = new Set<number>();
+		for (const j of ignitionData?.history ?? []) {
+			if (!seen.has(j.id)) {
+				seen.add(j.id);
+				out.push(j);
+			}
+		}
+		if (ignitionData?.current && !seen.has(ignitionData.current.id)) {
+			out.unshift(ignitionData.current);
+		}
+		return out;
+	});
+	let ignRunning = $derived(activeIgns.length > 0);
 
 	let filteredCores = $derived.by(() => {
 		const q = search.trim().toLowerCase();
@@ -247,24 +265,58 @@
 
 	function connectIgnitionStream() {
 		ignEs?.close();
-		ignEs = subscribeJobStream<IgnitionJob>({
+		ignEs = subscribeMultiJobStream<IgnitionJob>({
 			url: '/api/catalog/ignition/stream',
 			maxLines: 800,
-			getJob: () => ignitionData?.current ?? null,
-			setJob: (job) => {
+			getJobs: () => {
+				const list = [...(ignitionData?.active ?? [])];
+				const seen = new Set(list.map((j) => j.id));
+				for (const h of ignitionData?.history ?? []) {
+					if (!seen.has(h.id)) {
+						seen.add(h.id);
+						list.push(h);
+					}
+				}
+				return list;
+			},
+			setJobs: (jobs) => {
+				const running = jobs.filter((j) => j.state === 'running');
+				const completed = jobs
+					.filter((j) => j.state !== 'running')
+					.sort((a, b) => b.id - a.id)
+					.slice(0, 20);
+				const activeSparkMap = new Map<string, number>();
+				for (const j of running) {
+					for (const n of j.nodes?.length ? j.nodes : [j.node]) {
+						activeSparkMap.set(n, j.id);
+					}
+				}
+				let picked = false;
+				const updatedNodes = (ignitionData?.nodes ?? []).map((n) => {
+					const activeJobId = activeSparkMap.get(n.name) ?? null;
+					const ignition_busy = activeJobId != null;
+					const idle = n.reachable && (n.busy_groups?.length ?? 0) === 0 && !ignition_busy;
+					const recommended = idle && !picked;
+					if (recommended) picked = true;
+					return { ...n, ignition_busy, active_job_id: activeJobId, idle, recommended };
+				});
 				ignitionData = {
-					current: job,
-					history: ignitionData?.history ?? [],
-					nodes: ignitionData?.nodes ?? []
+					active: running,
+					current: running[running.length - 1] ?? completed[0] ?? null,
+					history: completed,
+					nodes: updatedNodes,
+					placements: ignitionData?.placements ?? [],
+					free_idle_nodes: updatedNodes.filter((n) => n.idle).length
 				};
 			},
 			beforeReconnect: () => cluster.ensureSessionAlive(),
 			onState: (job, prev) => {
 				if (prev?.state === 'running' && job.state !== 'running') {
 					void loadAll(false);
+					const nodesLabel = (job.nodes?.length ? job.nodes : [job.node]).join('+');
 					cluster.pushToast(
 						job.state === 'succeeded' ? 'ok' : job.state === 'cancelled' ? 'warn' : 'err',
-						`Ignition ${job.model} on ${job.node} ${job.state}`
+						`Ignition TP${job.tp_size ?? 1} ${job.model} on ${nodesLabel} ${job.state}`
 					);
 				}
 			}
@@ -289,12 +341,20 @@
 		igniteOpen = true;
 	}
 
-	async function cancelIgnition() {
-		const res = await apiPost('/api/catalog/ignition/cancel', undefined, {
-			fallbackError: 'Ignition cancel failed'
-		});
-		if (res.ok) cluster.pushToast('warn', 'Ignition cancel requested');
-		else cluster.pushToast('err', res.error);
+	async function cancelIgnition(jobId?: number) {
+		const res = await apiPost(
+			'/api/catalog/ignition/cancel',
+			jobId != null ? { job_id: jobId } : {},
+			{ fallbackError: 'Ignition cancel failed' }
+		);
+		if (res.ok) {
+			cluster.pushToast(
+				'warn',
+				jobId != null ? `Ignition build #${jobId} cancel requested` : 'All Ignition builds cancel requested'
+			);
+		} else {
+			cluster.pushToast('err', res.error);
+		}
 	}
 
 	async function startDownload(payload: DownloadRequest) {
@@ -469,16 +529,25 @@
 			onDelete={openDeleteModal}
 		/>
 	{:else if tab === 'recipes'}
-		{#if ignRunning && currentIgn}
+		{#if ignRunning}
 			<div
 				class="cockpit-card flex flex-wrap items-center justify-between gap-2 px-3.5 py-2.5 text-xs"
 				style="border-color: color-mix(in srgb, var(--c-amber) 45%, transparent)"
 			>
-				<div class="flex items-center gap-2">
+				<div class="flex flex-wrap items-center gap-2">
 					<Flame class="h-4 w-4 animate-pulse" style="color: var(--c-amber)" />
 					<span style="color: var(--c-text)">
-						Ignition build <strong>#{currentIgn.id}</strong> running <strong>{currentIgn.model}</strong> on
-						<code class="font-mono">{currentIgn.node}</code>
+						{#if activeIgns.length === 1}
+							Ignition TP{activeIgns[0].tp_size ?? 1} build <strong>#{activeIgns[0].id}</strong> running
+							<strong>{activeIgns[0].model}</strong> on
+							<code class="font-mono">{(activeIgns[0].nodes?.length ? activeIgns[0].nodes : [activeIgns[0].node]).join(' + ')}</code>
+						{:else}
+							<strong>{activeIgns.length} parallel Ignition builds</strong> running:
+							{#each activeIgns as j, i (j.id)}
+								{#if i > 0} · {/if}
+								<strong>#{j.id}</strong> {j.model} (TP{j.tp_size ?? 1} on <code class="font-mono">{(j.nodes?.length ? j.nodes : [j.node]).join('+')}</code>)
+							{/each}
+						{/if}
 					</span>
 				</div>
 				<button
@@ -487,7 +556,7 @@
 					style="border-color: var(--c-border); color: var(--c-cyan)"
 					onclick={openActiveIgnition}
 				>
-					View Live Logs
+					Open Ignition Workspace
 				</button>
 			</div>
 		{/if}
@@ -704,24 +773,38 @@
 	bind:open={igniteOpen}
 	recipe={igniteRecipe}
 	validated={igniteValidated}
+	recipes={recipesData?.recipes ?? []}
 	nodes={ignitionData?.nodes?.length ? ignitionData.nodes : (igniteValidated?.nodes ?? [])}
+	placements={ignitionData?.placements ?? []}
 	modelsDirShared={Boolean(igniteValidated?.models_dir_shared ?? recipesData?.is_network_fs)}
-	currentJob={currentIgn}
+	activeJobs={activeIgns}
+	recentJobs={recentIgns}
 	onJobStarted={(job) => {
+		const prevActive = (ignitionData?.active ?? []).filter((j) => j.id !== job.id && j.state === 'running');
+		const nextActive = [...prevActive, job];
+		const activeSparkMap = new Map<string, number>();
+		for (const j of nextActive) {
+			for (const n of j.nodes?.length ? j.nodes : [j.node]) {
+				activeSparkMap.set(n, j.id);
+			}
+		}
 		const baseNodes = ignitionData?.nodes?.length ? ignitionData.nodes : (igniteValidated?.nodes ?? []);
 		let picked = false;
 		const updatedNodes = baseNodes.map((n) => {
-			const isTarget = n.name === job.node;
-			const ignition_busy = isTarget ? true : n.ignition_busy;
-			const idle = isTarget ? false : n.idle;
+			const activeJobId = activeSparkMap.get(n.name) ?? null;
+			const ignition_busy = activeJobId != null;
+			const idle = n.reachable && (n.busy_groups?.length ?? 0) === 0 && !ignition_busy;
 			const recommended = idle && !picked;
 			if (recommended) picked = true;
-			return { ...n, ignition_busy, idle, recommended };
+			return { ...n, ignition_busy, active_job_id: activeJobId, idle, recommended };
 		});
 		ignitionData = {
+			active: nextActive,
 			current: job,
 			history: ignitionData?.history ?? [],
-			nodes: updatedNodes
+			nodes: updatedNodes,
+			placements: ignitionData?.placements ?? [],
+			free_idle_nodes: updatedNodes.filter((n) => n.idle).length
 		};
 	}}
 	onCancelJob={cancelIgnition}

@@ -199,6 +199,55 @@ export function subscribeJobStream<J extends JobStreamShape>(
 	});
 }
 
+export interface MultiJobStreamOptions<J extends JobStreamShape> {
+	url: string;
+	getJobs: () => J[];
+	setJobs: (next: J[]) => void;
+	onState?: (job: J, prev: J | undefined) => void;
+	maxLines?: number;
+	beforeReconnect?: () => boolean | Promise<boolean>;
+	backoffMs?: (attempt: number) => number;
+	eventSourceCtor?: EventSourceConstructor;
+}
+
+/**
+ * Shared SSE subscriber for multi-slot job pools (e.g. `/api/catalog/ignition/stream`) where
+ * multiple jobs can run concurrently on disjoint Spark sets.
+ */
+export function subscribeMultiJobStream<J extends JobStreamShape>(
+	options: MultiJobStreamOptions<J>
+): SseHandle {
+	const cap = options.maxLines ?? 800;
+	return createManagedEventSource(options.url, {
+		beforeReconnect: options.beforeReconnect,
+		backoffMs: options.backoffMs,
+		eventSourceCtor: options.eventSourceCtor,
+		events: {
+			state: jsonEvent<J>((job) => {
+				const list = options.getJobs();
+				const prev = list.find((item) => item.id === job.id);
+				const idx = list.findIndex((item) => item.id === job.id);
+				const next = idx >= 0 ? list.map((item, i) => (i === idx ? job : item)) : [...list, job];
+				options.setJobs(next);
+				options.onState?.(job, prev);
+			}),
+			line: jsonEvent<{ id?: number; job?: number; line: string }>((payload) => {
+				const eventId = payload.id ?? payload.job;
+				if (eventId === undefined) return;
+				const list = options.getJobs();
+				const idx = list.findIndex((item) => item.id === eventId);
+				if (idx < 0) return;
+				const target = list[idx];
+				const updated = {
+					...target,
+					log: appendBounded(target.log ?? [], payload.line, cap)
+				};
+				options.setJobs(list.map((item, i) => (i === idx ? updated : item)));
+			})
+		}
+	});
+}
+
 /**
  * Shared SSE subscriber for per-node streaming job endpoints (`/api/maintenance/stream`,
  * `/api/flare-update/stream`), deduplicating state updates and bounded 1500-line node log reducers.

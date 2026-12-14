@@ -176,7 +176,7 @@
 						onclick={() => result && onIgniteValidated(result)}
 					>
 						<Flame class="h-3.5 w-3.5" />
-						{result.single_node_managed ? 'Configure & Ignite' : 'View Multi-Node Commands'}
+						Configure &amp; Ignite{result.recommended_tp ? ` (TP${result.recommended_tp})` : ''}
 					</button>
 				{/if}
 			</div>
