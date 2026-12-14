@@ -1,0 +1,245 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+SERVICE="${ORCA_SERVICE_NAME:-orca-serve.service}"
+BIN_LINK="/usr/local/bin/orca-ide"
+ORCA_HOST="${ORCA_HOST:-127.0.0.1}"
+ORCA_PORT="${ORCA_PORT:-6768}"
+PUBLIC_URL="${ORCA_PUBLIC_URL:-http://${ORCA_HOST}:${ORCA_PORT}}"
+
+if [[ -t 1 ]]; then
+  BOLD=$'\033[1m'
+  DIM=$'\033[2m'
+  CYAN=$'\033[1;36m'
+  BLUE=$'\033[1;34m'
+  GREEN=$'\033[1;32m'
+  YELLOW=$'\033[1;33m'
+  RED=$'\033[1;31m'
+  RESET=$'\033[0m'
+else
+  BOLD='' DIM='' CYAN='' BLUE='' GREEN='' YELLOW='' RED='' RESET=''
+fi
+
+port_open() {
+  timeout 1 bash -c "exec 3<>/dev/tcp/${ORCA_HOST}/${ORCA_PORT}" 2>/dev/null
+}
+
+format_mem() {
+  local bytes="${1:-}"
+  if [[ -z "$bytes" || "$bytes" == "[not set]" || ! "$bytes" =~ ^[0-9]+$ ]]; then
+    printf "—"
+    return
+  fi
+  awk -v b="$bytes" 'BEGIN {
+    if (b >= 1073741824) printf "%.2f GiB", b / 1073741824;
+    else printf "%.1f MiB", b / 1048576;
+  }'
+}
+
+detect_version() {
+  if [[ -L "$BIN_LINK" ]]; then
+    local target dir v
+    target=$(readlink -f "$BIN_LINK" 2>/dev/null || true)
+    if [[ -n "$target" && -x "$target" ]]; then
+      dir=$(dirname "$(dirname "$target")")
+      if [[ -f "$dir/VERSION" ]]; then
+        v=$(awk 'match($0, /[0-9]+\.[0-9]+\.[0-9]+/) { print substr($0, RSTART, RLENGTH); exit }' "$dir/VERSION" || true)
+        if [[ -n "$v" ]]; then
+          echo "$v"
+          return
+        fi
+      fi
+      v=$(basename "$dir" | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -n1 || true)
+      if [[ -n "$v" ]]; then
+        echo "$v"
+        return
+      fi
+    else
+      echo "BROKEN SYMLINK -> $(readlink "$BIN_LINK")"
+      return
+    fi
+  fi
+  echo "not found"
+}
+
+list_daemon_lines() {
+  local current_ver="$1"
+  local unit cg dmem dpid cmdline dver dproto nonce pty_prefix pty_count badge
+  local found=0
+  while IFS= read -r unit; do
+    [[ -n "$unit" ]] || continue
+    found=1
+    cg=$(systemctl --user show -p ControlGroup --value "$unit" 2>/dev/null || true)
+    dmem=$(format_mem "$(systemctl --user show -p MemoryCurrent --value "$unit" 2>/dev/null || true)")
+    dpid="?"
+    dver="unknown"
+    dproto="daemon"
+    if [[ -n "$cg" && -r "/sys/fs/cgroup${cg}/cgroup.procs" ]]; then
+      while IFS= read -r p; do
+        [[ -r "/proc/${p}/cmdline" ]] || continue
+        cmdline=$({ tr '\0' ' ' < "/proc/${p}/cmdline"; } 2>/dev/null || true)
+        if [[ "$cmdline" == *"daemon-entry.js"* ]]; then
+          dpid="$p"
+          if [[ "$cmdline" =~ orca-server-([0-9]+\.[0-9]+\.[0-9]+)-linux-(x64|arm64) ]]; then
+            dver="${BASH_REMATCH[1]}"
+          fi
+          if [[ "$cmdline" =~ (daemon-v[0-9]+)\.sock ]]; then
+            dproto="${BASH_REMATCH[1]}"
+          fi
+          break
+        fi
+      done < "/sys/fs/cgroup${cg}/cgroup.procs"
+    fi
+    nonce="${unit#orca-daemon-}"
+    nonce="${nonce%.scope}"
+    pty_prefix="orca_pty_orca_daemon_${nonce//-/_}_"
+    pty_count=$(systemctl --user list-units --type=scope --state=active --no-legend --plain "${pty_prefix}*.scope" 2>/dev/null | awk 'NF{c++} END{print c+0}')
+    if [[ "$dver" == "$current_ver" ]]; then
+      badge="${GREEN}v${dver}${RESET}"
+    else
+      badge="${YELLOW}v${dver} (legacy)${RESET}"
+    fi
+    printf "%s · %s · pid %s · %s · %s PTY(s)\n" "$badge" "$dproto" "$dpid" "$dmem" "$pty_count"
+  done < <(systemctl --user list-units --type=scope --state=active --no-legend --plain 'orca-daemon-*.scope' 2>/dev/null | awk '{print $1}')
+  if (( ! found )); then
+    echo "none"
+  fi
+}
+
+wait_healthy() {
+  local deadline=$((SECONDS + 20))
+  local active sub pid
+  while (( SECONDS < deadline )); do
+    sleep 1
+    active=$(systemctl --user show -p ActiveState --value "$SERVICE" 2>/dev/null || echo "unknown")
+    sub=$(systemctl --user show -p SubState --value "$SERVICE" 2>/dev/null || echo "unknown")
+    pid=$(systemctl --user show -p MainPID --value "$SERVICE" 2>/dev/null || echo "0")
+    if [[ "$active" == "failed" || "$active" == "inactive" ]]; then
+      break
+    fi
+    if [[ "$active" == "active" && "$sub" == "running" && "$pid" != "0" ]] && port_open; then
+      echo "${GREEN}::${RESET} ${BOLD}${SERVICE} is active (running, pid ${pid}, listening on ${ORCA_HOST}:${ORCA_PORT}).${RESET}"
+      return 0
+    fi
+  done
+  echo "${RED}::${RESET} ${BOLD}ERROR: ${SERVICE} failed health check (state=${active:-?}/${sub:-?}, pid=${pid:-0}).${RESET}" >&2
+  journalctl --user -u "$SERVICE" -n 25 --no-pager >&2 || true
+  return 1
+}
+
+show_status() {
+  local active sub pid since mem ver port_badge state_color hooks_line
+  active=$(systemctl --user show -p ActiveState --value "$SERVICE" 2>/dev/null || echo "unknown")
+  sub=$(systemctl --user show -p SubState --value "$SERVICE" 2>/dev/null || echo "unknown")
+  pid=$(systemctl --user show -p MainPID --value "$SERVICE" 2>/dev/null || echo "0")
+  since=$(systemctl --user show -p ActiveEnterTimestamp --value "$SERVICE" 2>/dev/null || echo "—")
+  mem=$(format_mem "$(systemctl --user show -p MemoryCurrent --value "$SERVICE" 2>/dev/null || true)")
+  ver=$(detect_version)
+
+  case "$active" in
+    active) state_color="$GREEN" ;;
+    failed) state_color="$RED" ;;
+    *) state_color="$YELLOW" ;;
+  esac
+
+  if port_open; then
+    port_badge="${GREEN}listening${RESET} (${ORCA_HOST}:${ORCA_PORT})"
+  else
+    port_badge="${RED}not listening${RESET} (${ORCA_HOST}:${ORCA_PORT})"
+  fi
+
+  hooks_line="—"
+  if [[ -x "$BIN_LINK" && "$active" == "active" ]]; then
+    hooks_line=$("$BIN_LINK" agent hooks status 2>/dev/null | awk -F': ' '/: installed /{printf "%s%s", sep, $1; sep=", "}' || echo "—")
+    [[ -n "$hooks_line" ]] || hooks_line="none"
+  fi
+
+  echo "${BLUE}::${RESET} ${BOLD}Orca Server (${SERVICE})${RESET}"
+  printf "   %-14s %s\n" "State:" "${state_color}${BOLD}${active} (${sub})${RESET}"
+  printf "   %-14s %s\n" "PID / Mem:" "${pid}  ·  ${mem}"
+  printf "   %-14s %s\n" "Since:" "${since}"
+  printf "   %-14s %s\n" "Port:" "${port_badge}"
+  printf "   %-14s %s\n" "URL:" "${CYAN}${PUBLIC_URL}${RESET}"
+  printf "   %-14s %s\n" "Version:" "${BOLD}${ver}${RESET}"
+  printf "   %-14s %s\n" "Active hooks:" "${hooks_line}"
+  local first_daemon=1 dline
+  while IFS= read -r dline; do
+    if (( first_daemon )); then
+      printf "   %-14s %s\n" "PTY daemons:" "$dline"
+      first_daemon=0
+    else
+      printf "   %-14s %s\n" "" "$dline"
+    fi
+  done < <(list_daemon_lines "$ver")
+  echo ""
+  echo "${DIM}Commands: status | start | stop | restart | logs [N] | follow | hooks [status|on|off] | update${RESET}"
+}
+
+show_help() {
+  cat <<EOF
+Usage: orca-server-mgmt <command> [args...]
+
+Manage the headless Orca server service (${SERVICE}) and agent hooks.
+
+Commands:
+  status                 Show live service status, port health, version, and active hooks (default)
+  start                  Start ${SERVICE} and verify health
+  stop                   Stop ${SERVICE}
+  restart                Restart ${SERVICE} and verify health
+  logs [N]               Show last N log lines (default: 40)
+  follow | tail          Stream live logs (journalctl -f)
+  hooks [status|on|off]  Inspect or toggle Orca-managed agent hooks (default: status)
+  update                 Run orca-update-server
+  help | -h | --help     Show this help
+EOF
+}
+
+cmd="${1:-status}"
+shift || true
+
+case "$cmd" in
+  status|st)
+    show_status
+    ;;
+  start)
+    echo "${BLUE}::${RESET} ${BOLD}Starting ${SERVICE}...${RESET}"
+    systemctl --user reset-failed "$SERVICE" 2>/dev/null || true
+    systemctl --user start "$SERVICE"
+    wait_healthy
+    ;;
+  stop)
+    echo "${BLUE}::${RESET} ${BOLD}Stopping ${SERVICE}...${RESET}"
+    systemctl --user stop "$SERVICE"
+    echo "${GREEN}::${RESET} ${BOLD}${SERVICE} stopped.${RESET}"
+    ;;
+  restart|rs)
+    echo "${BLUE}::${RESET} ${BOLD}Restarting ${SERVICE}...${RESET}"
+    systemctl --user reset-failed "$SERVICE" 2>/dev/null || true
+    systemctl --user restart "$SERVICE"
+    wait_healthy
+    ;;
+  logs|log)
+    lines="${1:-40}"
+    exec journalctl --user -u "$SERVICE" -n "$lines" --no-pager
+    ;;
+  follow|tail|f)
+    exec journalctl --user -u "$SERVICE" -f
+    ;;
+  hooks|hook)
+    hcmd="${1:-status}"
+    shift || true
+    exec "$BIN_LINK" agent hooks "$hcmd" "$@"
+    ;;
+  update|up)
+    exec "$HOME/.local/bin/orca-update-server" "$@"
+    ;;
+  help|-h|--help)
+    show_help
+    ;;
+  *)
+    echo "${RED}::${RESET} Unknown command: $cmd" >&2
+    echo "" >&2
+    show_help >&2
+    exit 1
+    ;;
+esac

@@ -31,9 +31,9 @@ weights and KV cache (see [design.md](design.md)).
 
 ## 1. Install the Headless ARM64 Archive
 
-On your target Spark node (for example `spark-0`), unpack the native Linux
-ARM64 headless release (`orca-server-linux-arm64.tar.gz`) under
-`~/.local/opt/orca-server/current/`:
+For automatic versioned installs, rollback-safe updates, and PTY-daemon status inspection across both `arm64` and `x86_64` hosts, see the packaged helper scripts and unit file in [uplink/examples/orca-mgmt/](../uplink/examples/orca-mgmt/README.md) (`orca-update-server`, `orca-server-mgmt`, and `orca-serve.service`).
+
+Or unpack the native Linux ARM64 headless release (`orca-server-linux-arm64.tar.gz`) manually on your target Spark node (for example `spark-0`) under `~/.local/opt/orca-server/current/`:
 
 ```sh
 mkdir -p ~/.local/opt/orca-server/current

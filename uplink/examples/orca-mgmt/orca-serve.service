@@ -1,0 +1,22 @@
+[Unit]
+Description=Orca Headless Server (on-demand via Chaldea)
+After=network-online.target
+Wants=network-online.target
+StartLimitIntervalSec=900
+StartLimitBurst=5
+
+[Service]
+Type=simple
+# Option A — Direct LAN / Tailscale access (replace 192.0.2.10 with your Spark's LAN or Tailscale IP):
+ExecStart=/usr/local/bin/orca-ide serve --supervise --port 6768 --bind 192.0.2.10 --pairing-address http://192.0.2.10:6768
+# Option B — Behind a reverse proxy (binds 127.0.0.1:6768; add --no-pairing after one-time pairing):
+# ExecStart=/usr/local/bin/orca-ide serve --supervise --port 6768 --pairing-address https://orca-spark.example.com
+Environment=PATH=%h/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/bin:/bin
+Environment=ORCA_USER_DATA_PATH=%h/.config/orca
+Restart=on-failure
+RestartSec=10
+TimeoutStopSec=90
+
+[Install]
+# Intentionally left disabled at boot; start and stop on demand from Chaldea.
+WantedBy=default.target

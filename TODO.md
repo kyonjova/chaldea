@@ -148,6 +148,13 @@ Fleet Maintenance + Doctor/Tools/Audit/Config, and `Dockerfile` +
       `chaldea-uplink.service` unit by default, and add a built-in inference
       key generator (e.g. `chaldea openai keygen` / `init` prompt) that writes
       the `:7979` Bearer key cleanly into `0600` `uplink.env` or `uplink.toml`.
+- [ ] **First-class `orca-server` version check & one-click upgrade (`v1.0.1`):**
+      Surface installed vs. latest `stablyai/orca` release version in
+      `GET /api/tools?check_updates=1` and Aurora's `/services` card (backed by
+      the packaged `uplink/examples/orca-mgmt/orca-update-server` helper), so
+      operators can upgrade fast-moving `orca-server` releases on Spark cleanly
+      from Aurora or `chaldea` without SSHing in (preserving stopped on-demand
+      state or safely restarting when running).
 - [x] Operation, benchmark, and audit live SSE streams (`GET /api/operation/stream`,
       `GET /api/benchmark/stream`, `GET /api/audit/stream?category=...`) plus
       `GET /api/audit` category/event filtering.
