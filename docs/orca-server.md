@@ -38,7 +38,7 @@ ARM64 headless release (`orca-server-linux-arm64.tar.gz`) under
 ```sh
 mkdir -p ~/.local/opt/orca-server/current
 tar -xzf orca-server-linux-arm64.tar.gz -C ~/.local/opt/orca-server/current --strip-components=1
-~/.local/opt/orca-server/current/bin/orca --version
+~/.local/opt/orca-server/current/bin/orca-ide --version
 ```
 
 ---
@@ -91,9 +91,9 @@ start_timeout_seconds = 30
 stop_timeout_seconds = 15
 ```
 
-Match `url` to the address passed to `orca serve --bind` (use
-`url = "tcp://127.0.0.1:6768"` if you configure `--bind 0.0.0.0` or
-`--bind 127.0.0.1`).
+Match `url` to the address passed to `orca-ide serve --bind` (use
+`url = "tcp://127.0.0.1:6768"` if you omit `--bind` behind a reverse proxy or
+configure `--bind 0.0.0.0` / `--bind 127.0.0.1`).
 
 ### Option B — Aurora Web UI (`/services`)
 
@@ -125,7 +125,7 @@ scheduled Quiet Hours unloads.
 
 1. Start `orca-server` from Aurora (**Services → Start**), `chaldea top`
    (`[v] → Enter`), or `systemctl --user start orca-server.service`.
-2. Run one-time client pairing on the node (`orca pair`) and attach your
+2. Run one-time client pairing on the node (`orca-ide pair`) and attach your
    desktop or mobile Orca client.
 3. Toggle **Stop** / **Start** whenever you need coding sessions vs. maximum
    KV-cache headroom:
