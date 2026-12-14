@@ -1483,8 +1483,19 @@ impl Store {
                     .iter()
                     .find(|r| r.rank == 0)
                     .map(|r| r.node.clone());
-                let max_model_len = group.detail.as_ref().and_then(|d| d.model.max_model_len);
-                let model_meta = group.detail.as_ref().map(|d| d.model.clone());
+                let model_meta = group
+                    .detail
+                    .as_ref()
+                    .map(|d| d.model.clone())
+                    .or_else(|| group.last_model_meta.clone())
+                    .or_else(|| {
+                        inner
+                            .persisted_models
+                            .get(name)
+                            .filter(|p| p.model_id == model || group.model.is_none())
+                            .and_then(|p| p.metadata.clone())
+                    });
+                let max_model_len = model_meta.as_ref().and_then(|m| m.max_model_len);
                 let (active_requests, pending_requests) = group
                     .points
                     .back()

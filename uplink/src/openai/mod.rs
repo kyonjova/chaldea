@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 use axum::Router;
 use axum::body::{Body, Bytes};
 use axum::extract::rejection::{BytesRejection, PathRejection};
-use axum::extract::{DefaultBodyLimit, Path as AxumPath, Request, State};
+use axum::extract::{DefaultBodyLimit, Path as AxumPath, Query, Request, State};
 use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
@@ -230,7 +230,12 @@ impl OpenAiRouterState {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .is_some();
-        (per_group.max(streams), swap_active)
+        (
+            per_group
+                .max(streams)
+                .saturating_add(self.active_video_jobs_total()),
+            swap_active,
+        )
     }
 
     fn touch_activity(&self) {

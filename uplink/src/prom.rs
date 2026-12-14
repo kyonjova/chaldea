@@ -37,6 +37,7 @@ pub struct DiffusionSteps {
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
 pub struct VideoVariant {
     pub size: String,
     pub width: u32,
@@ -44,9 +45,7 @@ pub struct VideoVariant {
     pub frames: u32,
     pub fps: u32,
     pub seconds: String,
-    #[serde(default, skip_serializing_if = "is_false")]
     pub has_audio: bool,
-    #[serde(default, skip_serializing_if = "is_false")]
     pub default: bool,
 }
 
@@ -137,11 +136,12 @@ impl ModelMetadata {
     }
 
     /// True when the core serves text generation. Legacy LLM cores predating HyperFlare `#952`
-    /// omit both `output_modalities` and `architecture.modality`, so genuinely empty defaults to
-    /// text-producing without misclassifying arrow-only diffusion/video cores.
+    /// omit `output_modalities`, `architecture.modality`, and `video_variants`, so genuinely
+    /// empty defaults to text-producing without misclassifying diffusion or video cores.
     pub fn produces_text(&self) -> bool {
         let outputs = self.effective_outputs();
-        outputs.is_empty() || outputs.iter().any(|m| m == "text")
+        (outputs.is_empty() && self.video_variants.is_empty())
+            || outputs.iter().any(|m| m == "text")
     }
 
     /// True when the core produces images (`DiffusionRuntime` or `OmniDiffusion`).
@@ -211,10 +211,9 @@ impl ModelMetadata {
 
     /// LiteLLM-compatible `mode` string matching Helios `/v1/model/info`.
     pub fn litellm_mode(&self) -> &'static str {
-        let outputs = self.effective_outputs();
-        if outputs.is_empty() || outputs.iter().any(|m| m == "text") {
+        if self.produces_text() {
             "chat"
-        } else if outputs.iter().any(|m| m == "image") {
+        } else if self.produces_image() {
             "image_generation"
         } else if self.produces_video() {
             "video_generation"
@@ -1648,7 +1647,7 @@ flare_engram_disk_reads_total 0
         assert_eq!(video_only.litellm_mode(), "video_generation");
         assert_eq!(video_only.supported_endpoints(), vec!["/v1/videos"]);
 
-        // Full PR #1019 video + co-emitted audio + I2V card.
+        // Pure-video diffusion card with co-emitted audio, multiple variants, and I2V support.
         let video_full = parse_models_json(
             r#"{
                 "data": [{
@@ -1703,6 +1702,26 @@ flare_engram_disk_reads_total 0
             omni_vid
                 .supported_endpoints()
                 .contains(&"/v1/chat/completions")
+        );
+
+        // VideoVariant preserves explicit false booleans on serialization, and a
+        // video_variants-only card (without architecture/output_modalities) stays pure video.
+        let variants_only = parse_models_json(
+            r#"{"id":"Silent-Video","flare":{"video_variants":[{"size":"640x360","width":640,"height":360,"frames":48,"fps":24,"seconds":"2","has_audio":false,"default":false}]}}"#,
+        );
+        assert!(!variants_only.produces_text());
+        assert!(variants_only.is_pure_video());
+        assert!(variants_only.is_pure_diffusion());
+        assert!(!variants_only.is_omni());
+        assert_eq!(variants_only.litellm_mode(), "video_generation");
+        let serialized_var = serde_json::to_value(&variants_only.video_variants[0]).unwrap();
+        assert_eq!(
+            serialized_var.get("has_audio"),
+            Some(&serde_json::json!(false))
+        );
+        assert_eq!(
+            serialized_var.get("default"),
+            Some(&serde_json::json!(false))
         );
     }
 }

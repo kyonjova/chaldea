@@ -4188,3 +4188,343 @@ async fn videos_sticky_routing_range_streaming_multipart_and_idle_guard() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn videos_r1_fixes_100_continue_304_meta_fallback_pagination_and_eviction() {
+    use crate::prom::VideoVariant;
+    use tokio::net::TcpListener;
+
+    // 1. Spawn a mock rank-0 that emits `100 Continue` ahead of `200 OK` on `POST /v1/videos`,
+    //    asserts `Expect` and `Accept-Encoding` were stripped, returns 3 items on `GET /v1/videos`,
+    //    and returns `304 Not Modified` with representation `Content-Length: 52428800` on `/content`.
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                let mut buf = Vec::new();
+                let mut tmp = [0u8; 4096];
+                let header_end = loop {
+                    let Ok(n) = sock.read(&mut tmp).await else {
+                        return;
+                    };
+                    if n == 0 {
+                        return;
+                    }
+                    buf.extend_from_slice(&tmp[..n]);
+                    if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                        break pos;
+                    }
+                };
+                let head = String::from_utf8_lossy(&buf[..header_end]).to_string();
+                let lower = head.to_ascii_lowercase();
+                let req_line = head.lines().next().unwrap_or("");
+                let mut parts = req_line.split_whitespace();
+                let method = parts.next().unwrap_or("");
+                let path = parts.next().unwrap_or("");
+
+                if method == "POST" && path == "/v1/videos" {
+                    assert!(
+                        !lower.contains("\nexpect:"),
+                        "Expect header must be stripped: {head}"
+                    );
+                    assert!(
+                        !lower.contains("\naccept-encoding:"),
+                        "Accept-Encoding must be stripped on JSON inspect: {head}"
+                    );
+                    let resp_json = json!({
+                        "id": "vid_cont_1",
+                        "object": "video",
+                        "model": "LTX-2-Video",
+                        "status": "queued",
+                        "progress": 0,
+                        "size": "1280x720",
+                        "seconds": "5",
+                        "created_at": 1_797_000_100u64,
+                    })
+                    .to_string();
+                    let raw = format!(
+                        "HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        resp_json.len(),
+                        resp_json
+                    );
+                    let _ = sock.write_all(raw.as_bytes()).await;
+                } else if method == "GET" && path == "/v1/videos" {
+                    let resp_json = json!({
+                        "object": "list",
+                        "data": [
+                            {"id": "vid_1", "object": "video", "model": "LTX-2-Video", "status": "completed", "progress": 100, "size": "1280x720", "seconds": "5", "created_at": 100},
+                            {"id": "vid_2", "object": "video", "model": "LTX-2-Video", "status": "completed", "progress": 100, "size": "1280x720", "seconds": "5", "created_at": 200},
+                            {"id": "vid_3", "object": "video", "model": "LTX-2-Video", "status": "completed", "progress": 100, "size": "1280x720", "seconds": "5", "created_at": 300},
+                        ]
+                    })
+                    .to_string();
+                    let raw = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        resp_json.len(),
+                        resp_json
+                    );
+                    let _ = sock.write_all(raw.as_bytes()).await;
+                } else if method == "GET" && path == "/v1/videos/vid_cont_1" {
+                    let resp_json = json!({
+                        "id": "vid_cont_1",
+                        "object": "video",
+                        "model": "LTX-2-Video",
+                        "status": "completed",
+                        "progress": 100,
+                        "size": "1280x720",
+                        "seconds": "5",
+                        "created_at": 1_797_000_100u64,
+                    })
+                    .to_string();
+                    let raw = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        resp_json.len(),
+                        resp_json
+                    );
+                    let _ = sock.write_all(raw.as_bytes()).await;
+                } else if method == "GET" && path == "/v1/videos/vid_cont_1/content" {
+                    let raw = "HTTP/1.1 304 Not Modified\r\nETag: \"v1\"\r\nContent-Length: 52428800\r\nConnection: close\r\n\r\n";
+                    let _ = sock.write_all(raw.as_bytes()).await;
+                } else {
+                    let raw =
+                        "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                    let _ = sock.write_all(raw.as_bytes()).await;
+                }
+            });
+        }
+    });
+
+    let (app, dir) = make_test_app(
+        "videos-r1",
+        OpenAiRouterConfig {
+            enabled: true,
+            require_auth: false,
+            ..OpenAiRouterConfig::default()
+        },
+    );
+    let video_meta = ModelMetadata {
+        id: "LTX-2-Video".into(),
+        modality: Some("text->video".into()),
+        input_modalities: vec!["text".into()],
+        output_modalities: vec!["video".into()],
+        video_variants: vec![VideoVariant {
+            size: "1280x720".into(),
+            width: 1280,
+            height: 720,
+            frames: 120,
+            fps: 24,
+            seconds: "5".into(),
+            has_audio: false,
+            default: true,
+        }],
+        default_video_size: Some("1280x720".into()),
+        default_video_seconds: Some("5".into()),
+        ..ModelMetadata::default()
+    };
+    // Simulate a real hotswap lifecycle: `"prev-launch"` was scraped once (populating
+    // `last_model_meta` + `persisted_models`), then restarted as `"new-launch"` with only a
+    // `url_hint` and `group.detail == None` — verifying HIGH-2 fallback before first `/v1/models`.
+    app.store.ingest(&Sample {
+        cluster: "sparks".into(),
+        at: 1_796_999_000_000,
+        nodes: vec![SampleNode {
+            name: "spark-0".into(),
+            reachable: true,
+            error: None,
+            gpus: vec![],
+            groups: vec![make_sample_group(
+                "vid-r1",
+                "prev-launch",
+                "LTX-2-Video",
+                0,
+                0,
+            )],
+        }],
+    });
+    app.store.set_group_detail(
+        "vid-r1",
+        "prev-launch",
+        FlareDetail {
+            url: format!("http://{addr}"),
+            model: video_meta,
+            ..FlareDetail::default()
+        },
+    );
+    app.store.set_launch_url_hint(
+        "vid-r1".into(),
+        "new-launch".into(),
+        format!("http://{addr}"),
+    );
+    app.store.ingest(&Sample {
+        cluster: "sparks".into(),
+        at: 1_797_000_000_000,
+        nodes: vec![SampleNode {
+            name: "spark-0".into(),
+            reachable: true,
+            error: None,
+            gpus: vec![],
+            groups: vec![make_sample_group(
+                "vid-r1",
+                "new-launch",
+                "LTX-2-Video",
+                0,
+                0,
+            )],
+        }],
+    });
+
+    let endpoints = app.store.active_model_endpoints();
+    assert!(
+        endpoints[0]
+            .model_meta
+            .as_ref()
+            .is_some_and(ModelMetadata::produces_video),
+        "active_model_endpoints must retain cached video metadata before first /v1/models scrape"
+    );
+
+    let r = router(app.clone());
+
+    // HIGH-1 + MEDIUM-1 + MEDIUM-5: trailing-slash POST /v1/videos/ with Expect: 100-continue and
+    // Accept-Encoding: gzip succeeds cleanly, skips 100 Continue, registers sticky job, and updates
+    // `in_flight_activity()` (HIGH-4).
+    let post_resp = r
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/videos/")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::EXPECT, "100-continue")
+                .header(header::ACCEPT_ENCODING, "gzip")
+                .body(Body::from(r#"{"prompt":"aurora borealis"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(post_resp.status(), StatusCode::OK);
+    let post_json: Value = serde_json::from_slice(
+        &axum::body::to_bytes(post_resp.into_body(), 1024 * 1024)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(post_json["id"], "vid_cont_1");
+    assert_eq!(app.openai.in_flight_activity().0, 1);
+
+    // Sticky GET /v1/videos/vid_cont_1 works immediately even without fresh group.detail.
+    let get_resp = r
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/v1/videos/vid_cont_1")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(get_resp.status(), StatusCode::OK);
+    assert_eq!(app.openai.in_flight_activity().0, 0);
+
+    // MEDIUM-5: 304 Not Modified with large Content-Length returns cleanly with empty body and 0 errors.
+    let errs_before = app.openai.counters().2;
+    let not_mod = r
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/v1/videos/vid_cont_1/content")
+                .header(header::IF_NONE_MATCH, "\"v1\"")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(not_mod.status(), StatusCode::NOT_MODIFIED);
+    let not_mod_body = axum::body::to_bytes(not_mod.into_body(), 1024)
+        .await
+        .unwrap();
+    assert!(not_mod_body.is_empty());
+    assert_eq!(app.openai.counters().2, errs_before);
+
+    // NIT-1: `GET /v1/videos` order=asc, limit=1, after cursor pagination.
+    let page1 = r
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/v1/videos?order=asc&limit=1")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(page1.status(), StatusCode::OK);
+    let p1: Value = serde_json::from_slice(
+        &axum::body::to_bytes(page1.into_body(), 1024 * 1024)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(p1["first_id"], "vid_1");
+    assert_eq!(p1["last_id"], "vid_1");
+    assert_eq!(p1["has_more"], true);
+
+    let page2 = r
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/v1/videos?order=asc&after=vid_1&limit=1")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(page2.status(), StatusCode::OK);
+    let p2: Value = serde_json::from_slice(
+        &axum::body::to_bytes(page2.into_body(), 1024 * 1024)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(p2["first_id"], "vid_2");
+    assert_eq!(p2["has_more"], true);
+
+    // MEDIUM-4: VideoJobRegistry evicts aged-out unpolled entries ahead of freshly completed clips.
+    let reg = super::videos::VideoJobRegistry::default();
+    for i in 0..511 {
+        reg.record(
+            format!("vid_old_{i}"),
+            "g".into(),
+            "http://127.0.0.1:7778".into(),
+            true,
+        );
+    }
+    // Age out all 511 `in_progress` entries past `VIDEO_UNPOLLED_GRACE`, then insert 1 fresh completed clip.
+    {
+        let past = Instant::now() - Duration::from_secs(120);
+        let mut map = reg.entries_for_test();
+        for v in map.values_mut() {
+            v.last_polled_at = past;
+        }
+    }
+    reg.record(
+        "vid_fresh_done".into(),
+        "g".into(),
+        "http://127.0.0.1:7778".into(),
+        false,
+    );
+    reg.record(
+        "vid_newest".into(),
+        "g".into(),
+        "http://127.0.0.1:7778".into(),
+        true,
+    );
+    assert!(
+        reg.lookup("vid_fresh_done").is_some(),
+        "freshly completed clip must not be evicted ahead of aged-out unpolled entries"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

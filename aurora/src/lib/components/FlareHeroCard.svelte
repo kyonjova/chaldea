@@ -35,7 +35,7 @@
 	);
 	let producesMedia = $derived(producesImage || producesVideo);
 	let producesText = $derived(
-		outputModalities.length === 0 || outputModalities.includes('text')
+		(outputModalities.length === 0 && !producesVideo) || outputModalities.includes('text')
 	);
 	let isPureVideo = $derived(producesVideo && !producesText && !producesImage);
 	let isPureDiffusion = $derived(producesMedia && !producesText);
@@ -472,9 +472,9 @@
 							edit <strong style="color: var(--c-text)">{diffusion?.images_edits_total ?? 0}</strong>
 						</span>
 					{/if}
-					{#if producesVideo && detail?.model?.default_video_size}
+					{#if producesVideo}
 						<span style="color: var(--c-subtext)">
-							video <strong style="color: var(--c-text)">{detail.model.default_video_size}{#if detail.model.default_video_seconds} · {detail.model.default_video_seconds}s{/if}</strong>
+							vid <strong style="color: var(--c-text)">{diffusion?.videos_total ?? 0}</strong>{#if detail?.model?.default_video_size} ({detail.model.default_video_size}{#if detail.model.default_video_seconds} · {detail.model.default_video_seconds}s{/if}){/if}
 						</span>
 					{/if}
 					{#if detail?.model?.resolutions && detail.model.resolutions.length > 0}

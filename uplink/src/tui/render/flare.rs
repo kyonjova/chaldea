@@ -743,6 +743,9 @@ fn push_flare_diffusion_row(
                 RESET
             ));
         }
+        if !is_pure_diffusion && df.videos_total > 0 {
+            parts.push(format!("{}vid:{}{}", fg(t.aqua), df.videos_total, RESET));
+        }
         if df.encode_launches > 0 || df.denoise_launches > 0 || df.decode_launches > 0 {
             parts.push(format!(
                 "{}graphs enc:{} den:{} dec:{}{}",

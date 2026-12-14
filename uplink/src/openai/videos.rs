@@ -1,8 +1,11 @@
 //! Sticky async `/v1/videos` routing, multi-replica listing, HTTP `Range` content streaming,
 //! and active video-job idle protection for HyperFlare video diffusion runtimes.
 
+use serde::Deserialize;
+
 use super::proxy::{
     UpstreamHttpResponse, read_upstream_body_bounded, send_upstream_http, stream_upstream_response,
+    strip_headers_for_json_inspect,
 };
 use super::*;
 
@@ -12,7 +15,7 @@ const STICKY_VIDEO_TTL: Duration = Duration::from_secs(24 * 3600);
 /// considers the job active even before the next 1s Helios metrics scrape reflects it.
 const VIDEO_UNPOLLED_GRACE: Duration = Duration::from_secs(30);
 pub(super) const MAX_VIDEO_JSON_BYTES: usize = 2 * 1024 * 1024;
-const VIDEO_JSON_READ_TIMEOUT: Duration = Duration::from_secs(15);
+const VIDEO_JSON_TIMEOUT: Duration = Duration::from_secs(15);
 
 #[derive(Clone, Debug)]
 pub(super) struct StickyVideoEntry {
@@ -21,6 +24,13 @@ pub(super) struct StickyVideoEntry {
     pub(super) recorded_at: Instant,
     pub(super) last_polled_at: Instant,
     pub(super) in_progress: bool,
+}
+
+impl StickyVideoEntry {
+    fn is_active(&self, now: Instant) -> bool {
+        self.in_progress
+            && now.saturating_duration_since(self.last_polled_at) < VIDEO_UNPOLLED_GRACE
+    }
 }
 
 /// Bounded TTL registry mapping async Helios video job IDs (`vid_...`) to their owning rank-0
@@ -43,23 +53,25 @@ impl VideoJobRegistry {
         let mut map = self.entries.lock().unwrap_or_else(|e| e.into_inner());
         Self::prune_expired(&mut map, now);
         if map.len() >= MAX_STICKY_VIDEO_ENTRIES && !map.contains_key(&id) {
-            // Prefer evicting the oldest completed/failed entry before evicting an active one.
+            // Evict the least-recently-touched inactive entry first so abandoned hours-old
+            // unpolled entries never crowd out a freshly completed clip waiting to be downloaded.
             let victim = map
                 .iter()
-                .filter(|(_, v)| !v.in_progress)
-                .min_by_key(|(_, v)| v.recorded_at)
-                .or_else(|| map.iter().min_by_key(|(_, v)| v.recorded_at))
+                .filter(|(_, v)| !v.is_active(now))
+                .min_by_key(|(_, v)| v.last_polled_at)
+                .or_else(|| map.iter().min_by_key(|(_, v)| v.last_polled_at))
                 .map(|(k, _)| k.clone());
             if let Some(k) = victim {
                 map.remove(&k);
             }
         }
+        let recorded_at = map.get(&id).map_or(now, |prev| prev.recorded_at);
         map.insert(
             id,
             StickyVideoEntry {
                 group,
                 url,
-                recorded_at: now,
+                recorded_at,
                 last_polled_at: now,
                 in_progress,
             },
@@ -90,23 +102,21 @@ impl VideoJobRegistry {
         let now = Instant::now();
         let map = self.entries.lock().unwrap_or_else(|e| e.into_inner());
         map.values()
-            .filter(|v| {
-                v.group == group
-                    && v.in_progress
-                    && now.saturating_duration_since(v.last_polled_at) < VIDEO_UNPOLLED_GRACE
-            })
+            .filter(|v| v.group == group && v.is_active(now))
             .count() as u64
     }
 
     pub(super) fn active_count_total(&self) -> u64 {
         let now = Instant::now();
         let map = self.entries.lock().unwrap_or_else(|e| e.into_inner());
-        map.values()
-            .filter(|v| {
-                v.in_progress
-                    && now.saturating_duration_since(v.last_polled_at) < VIDEO_UNPOLLED_GRACE
-            })
-            .count() as u64
+        map.values().filter(|v| v.is_active(now)).count() as u64
+    }
+
+    #[cfg(test)]
+    pub(super) fn entries_for_test(
+        &self,
+    ) -> std::sync::MutexGuard<'_, HashMap<String, StickyVideoEntry>> {
+        self.entries.lock().unwrap_or_else(|e| e.into_inner())
     }
 }
 
@@ -122,6 +132,24 @@ pub(super) fn is_valid_video_id(id: &str) -> bool {
         && id
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+fn extract_valid_video_id(
+    app: &App,
+    path_res: Result<AxumPath<String>, PathRejection>,
+) -> Result<String, Box<Response>> {
+    match path_res {
+        Ok(AxumPath(id)) if is_valid_video_id(&id) => Ok(id),
+        _ => {
+            app.openai.errors_total.fetch_add(1, Ordering::Relaxed);
+            Err(Box::new(openai_error(
+                StatusCode::BAD_REQUEST,
+                "invalid_request_error",
+                "invalid_video_id",
+                "invalid video id",
+            )))
+        }
+    }
 }
 
 /// Record a freshly returned `VideoJobRecord` JSON body into the sticky registry if valid.
@@ -189,57 +217,142 @@ async fn fetch_json_from_target(
     path_and_query: &str,
     req_headers: &HeaderMap,
 ) -> Result<(StatusCode, Vec<(HeaderName, HeaderValue)>, Vec<u8>), StatusCode> {
-    let (upstream, _inflight) = match send_upstream_http(
-        app,
-        &target.url,
-        &target.group,
-        method,
-        path_and_query,
-        req_headers,
-        &[],
-        false,
-    )
-    .await
-    {
-        Ok(pair) => pair,
-        Err(err_resp) => return Err(err_resp.status()),
+    let clean_headers = strip_headers_for_json_inspect(req_headers);
+    let fut = async {
+        let (upstream, _inflight) = match send_upstream_http(
+            app,
+            &target.url,
+            &target.group,
+            method,
+            path_and_query,
+            &clean_headers,
+            &[],
+            false,
+        )
+        .await
+        {
+            Ok(pair) => pair,
+            Err(err_resp) => return Err(err_resp.status()),
+        };
+        let status = upstream.status;
+        let headers = upstream.headers.clone();
+        match read_upstream_body_bounded(upstream, MAX_VIDEO_JSON_BYTES).await {
+            Ok(bytes) => Ok((status, headers, bytes)),
+            Err(_) => Err(StatusCode::BAD_GATEWAY),
+        }
     };
-    let status = upstream.status;
-    let headers = upstream.headers.clone();
-    match tokio::time::timeout(
-        VIDEO_JSON_READ_TIMEOUT,
-        read_upstream_body_bounded(upstream, MAX_VIDEO_JSON_BYTES),
-    )
-    .await
-    {
-        Ok(Ok(bytes)) => Ok((status, headers, bytes)),
-        Ok(Err(_)) | Err(_) => Err(StatusCode::BAD_GATEWAY),
+    match tokio::time::timeout(VIDEO_JSON_TIMEOUT, fut).await {
+        Ok(res) => res,
+        Err(_) => Err(StatusCode::GATEWAY_TIMEOUT),
     }
 }
 
-/// Order live video targets to check for `id`, putting the sticky owner (if still live) first.
+/// Order live targets to check for `id`, putting the sticky owner first (including newly-started
+/// or auxiliary targets whose `model_meta` is still `None` before the next `/v1/models` scrape),
+/// followed by all remaining live video-capable targets.
 fn ordered_candidates_for_id(app: &App, id: &str) -> (Vec<RouteTarget>, Option<StickyVideoEntry>) {
-    let live = collect_video_targets(app);
+    let all_live = collect_targets(app);
     let sticky = app.openai.video_jobs.lookup(id);
-    let mut ordered = Vec::with_capacity(live.len());
+    let mut ordered = Vec::new();
+    let mut seen_urls = BTreeSet::new();
+
     if let Some(ref entry) = sticky {
-        // Match exact (group, url) first, then same group on a new port.
-        if let Some(pos) = live
+        let sticky_match = all_live
             .iter()
-            .position(|t| t.group == entry.group && t.url == entry.url)
-            .or_else(|| live.iter().position(|t| t.group == entry.group))
+            .find(|t| {
+                t.group == entry.group
+                    && t.url == entry.url
+                    && t.model_meta
+                        .as_ref()
+                        .is_none_or(ModelMetadata::produces_video)
+            })
+            .or_else(|| {
+                all_live.iter().find(|t| {
+                    t.group == entry.group
+                        && t.model_meta
+                            .as_ref()
+                            .is_none_or(ModelMetadata::produces_video)
+                })
+            });
+        if let Some(t) = sticky_match
+            && seen_urls.insert(t.url.clone())
         {
-            ordered.push(live[pos].clone());
-            for (idx, t) in live.into_iter().enumerate() {
-                if idx != pos {
-                    ordered.push(t);
-                }
-            }
-            return (ordered, sticky);
+            ordered.push(t.clone());
         }
     }
-    ordered.extend(live);
+
+    for t in all_live {
+        if t.model_meta
+            .as_ref()
+            .is_some_and(ModelMetadata::produces_video)
+            && seen_urls.insert(t.url.clone())
+        {
+            ordered.push(t);
+        }
+    }
     (ordered, sticky)
+}
+
+enum VideoProbeOutcome {
+    Found {
+        target: RouteTarget,
+        status: StatusCode,
+        headers: Vec<(HeaderName, HeaderValue)>,
+        bytes: Vec<u8>,
+    },
+    OtherStatus {
+        target: RouteTarget,
+        status: StatusCode,
+        headers: Vec<(HeaderName, HeaderValue)>,
+        bytes: Vec<u8>,
+    },
+    NotFound {
+        sticky: Option<StickyVideoEntry>,
+    },
+    UpstreamUnreachable,
+}
+
+async fn probe_video_json_by_id(
+    app: &App,
+    method: &Method,
+    id: &str,
+    headers: &HeaderMap,
+) -> VideoProbeOutcome {
+    let (candidates, sticky) = ordered_candidates_for_id(app, id);
+    if candidates.is_empty() {
+        return VideoProbeOutcome::NotFound { sticky };
+    }
+    let path = format!("/v1/videos/{id}");
+    let mut had_upstream_error = false;
+    for target in candidates {
+        match fetch_json_from_target(app, &target, method, &path, headers).await {
+            Ok((status, resp_headers, bytes)) if status.is_success() => {
+                return VideoProbeOutcome::Found {
+                    target,
+                    status,
+                    headers: resp_headers,
+                    bytes,
+                };
+            }
+            Ok((StatusCode::NOT_FOUND, _, _)) => continue,
+            Ok((status, resp_headers, bytes)) => {
+                return VideoProbeOutcome::OtherStatus {
+                    target,
+                    status,
+                    headers: resp_headers,
+                    bytes,
+                };
+            }
+            Err(_) => {
+                had_upstream_error = true;
+            }
+        }
+    }
+    if had_upstream_error {
+        VideoProbeOutcome::UpstreamUnreachable
+    } else {
+        VideoProbeOutcome::NotFound { sticky }
+    }
 }
 
 fn video_not_found(id: &str, sticky: Option<&StickyVideoEntry>) -> Response {
@@ -258,14 +371,66 @@ fn video_not_found(id: &str, sticky: Option<&StickyVideoEntry>) -> Response {
     )
 }
 
-/// `GET /v1/videos` — merge video job lists across all active video-capable rank-0 endpoints.
-pub(super) async fn list_videos(State(app): State<Arc<App>>, headers: HeaderMap) -> Response {
+#[derive(Debug, Default, Deserialize)]
+pub(super) struct VideoListQuery {
+    #[serde(default)]
+    limit: Option<usize>,
+    #[serde(default)]
+    order: Option<String>,
+    #[serde(default)]
+    after: Option<String>,
+}
+
+/// `GET /v1/videos` — merge video job lists across all active video-capable rank-0 endpoints,
+/// supporting OpenAI `order` (`asc`|`desc`), `after` cursor, and `limit` pagination.
+pub(super) async fn list_videos(
+    State(app): State<Arc<App>>,
+    Query(query): Query<VideoListQuery>,
+) -> Response {
     app.openai.requests_total.fetch_add(1, Ordering::Relaxed);
     app.openai.touch_activity();
 
+    let order_asc = match query
+        .order
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        None => false,
+        Some(o) if o.eq_ignore_ascii_case("desc") => false,
+        Some(o) if o.eq_ignore_ascii_case("asc") => true,
+        Some(other) => {
+            app.openai.errors_total.fetch_add(1, Ordering::Relaxed);
+            return openai_error(
+                StatusCode::BAD_REQUEST,
+                "invalid_request_error",
+                "invalid_order",
+                format!("Invalid order '{other}' (expected 'asc' or 'desc')"),
+            );
+        }
+    };
+    if let Some(lim) = query.limit
+        && lim == 0
+    {
+        app.openai.errors_total.fetch_add(1, Ordering::Relaxed);
+        return openai_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_request_error",
+            "invalid_limit",
+            "limit must be at least 1",
+        );
+    }
+
     let targets = collect_video_targets(&app);
     if targets.is_empty() {
-        let body = json!({ "object": "list", "data": [] }).to_string();
+        let body = json!({
+            "object": "list",
+            "data": [],
+            "first_id": Value::Null,
+            "last_id": Value::Null,
+            "has_more": false,
+        })
+        .to_string();
         return (
             StatusCode::OK,
             [(header::CONTENT_TYPE, "application/json")],
@@ -274,9 +439,10 @@ pub(super) async fn list_videos(State(app): State<Arc<App>>, headers: HeaderMap)
             .into_response();
     }
 
+    let empty_headers = HeaderMap::new();
     let futs = targets.iter().map(|target| {
         let app_ref = &app;
-        let hdrs = &headers;
+        let hdrs = &empty_headers;
         async move {
             let res =
                 fetch_json_from_target(app_ref, target, &Method::GET, "/v1/videos", hdrs).await;
@@ -294,14 +460,14 @@ pub(super) async fn list_videos(State(app): State<Arc<App>>, headers: HeaderMap)
         if !status.is_success() {
             continue;
         }
-        any_ok = true;
-        app.store.touch_group_activity(&target.group);
         let Ok(parsed) = serde_json::from_slice::<Value>(&bytes) else {
             continue;
         };
         let Some(items) = parsed.get("data").and_then(Value::as_array) else {
             continue;
         };
+        any_ok = true;
+        app.store.touch_group_activity(&target.group);
         for item in items {
             let Some(id) = item.get("id").and_then(Value::as_str) else {
                 continue;
@@ -337,9 +503,45 @@ pub(super) async fn list_videos(State(app): State<Arc<App>>, headers: HeaderMap)
         .into_iter()
         .map(|(id, (ts, val))| (id, ts, val))
         .collect();
-    rows.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| b.0.cmp(&a.0)));
+    if order_asc {
+        rows.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
+    } else {
+        rows.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| b.0.cmp(&a.0)));
+    }
+
+    if let Some(after) = query
+        .after
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        && let Some(pos) = rows.iter().position(|(id, _, _)| id == after)
+    {
+        rows.drain(..=pos);
+    }
+
+    let has_more = if let Some(lim) = query.limit {
+        let cap = lim.min(100);
+        if rows.len() > cap {
+            rows.truncate(cap);
+            true
+        } else {
+            false
+        }
+    } else {
+        false
+    };
+
+    let first_id = rows.first().map(|(id, _, _)| id.clone());
+    let last_id = rows.last().map(|(id, _, _)| id.clone());
     let data: Vec<Value> = rows.into_iter().map(|(_, _, val)| val).collect();
-    let body = json!({ "object": "list", "data": data }).to_string();
+    let body = json!({
+        "object": "list",
+        "data": data,
+        "first_id": first_id,
+        "last_id": last_id,
+        "has_more": has_more,
+    })
+    .to_string();
     (
         StatusCode::OK,
         [(header::CONTENT_TYPE, "application/json")],
@@ -357,66 +559,47 @@ pub(super) async fn retrieve_video(
     app.openai.requests_total.fetch_add(1, Ordering::Relaxed);
     app.openai.touch_activity();
 
-    let id = match path_res {
-        Ok(AxumPath(id)) => id,
-        Err(_) => {
-            app.openai.errors_total.fetch_add(1, Ordering::Relaxed);
-            return openai_error(
-                StatusCode::BAD_REQUEST,
-                "invalid_request_error",
-                "invalid_video_id",
-                "invalid video id",
-            );
-        }
+    let id = match extract_valid_video_id(&app, path_res) {
+        Ok(id) => id,
+        Err(resp) => return *resp,
     };
-    if !is_valid_video_id(&id) {
-        app.openai.errors_total.fetch_add(1, Ordering::Relaxed);
-        return openai_error(
-            StatusCode::BAD_REQUEST,
-            "invalid_request_error",
-            "invalid_video_id",
-            "invalid video id",
-        );
-    }
 
-    let (candidates, sticky) = ordered_candidates_for_id(&app, &id);
-    if candidates.is_empty() {
-        app.openai.errors_total.fetch_add(1, Ordering::Relaxed);
-        return video_not_found(&id, sticky.as_ref());
-    }
-
-    let path = format!("/v1/videos/{id}");
-    let mut had_upstream_error = false;
-    for target in &candidates {
-        match fetch_json_from_target(&app, target, &Method::GET, &path, &headers).await {
-            Ok((status, resp_headers, bytes)) if status.is_success() => {
-                app.store.touch_group_activity(&target.group);
-                record_video_json_response(&app, &target.group, &target.url, &bytes);
-                return build_buffered_response(status, resp_headers, &target.group, bytes);
+    match probe_video_json_by_id(&app, &Method::GET, &id, &headers).await {
+        VideoProbeOutcome::Found {
+            target,
+            status,
+            headers: resp_headers,
+            bytes,
+        } => {
+            app.store.touch_group_activity(&target.group);
+            record_video_json_response(&app, &target.group, &target.url, &bytes);
+            build_buffered_response(status, resp_headers, &target.group, bytes)
+        }
+        VideoProbeOutcome::OtherStatus {
+            target,
+            status,
+            headers: resp_headers,
+            bytes,
+        } => {
+            if status.is_server_error() {
+                app.openai.errors_total.fetch_add(1, Ordering::Relaxed);
             }
-            Ok((StatusCode::NOT_FOUND, _, _)) => continue,
-            Ok((status, resp_headers, bytes)) => {
-                if status.is_server_error() {
-                    app.openai.errors_total.fetch_add(1, Ordering::Relaxed);
-                }
-                return build_buffered_response(status, resp_headers, &target.group, bytes);
-            }
-            Err(_) => {
-                had_upstream_error = true;
-            }
+            build_buffered_response(status, resp_headers, &target.group, bytes)
+        }
+        VideoProbeOutcome::UpstreamUnreachable => {
+            app.openai.errors_total.fetch_add(1, Ordering::Relaxed);
+            openai_error(
+                StatusCode::BAD_GATEWAY,
+                "server_error",
+                "upstream_unreachable",
+                format!("Failed to reach active video endpoint(s) while looking up '{id}'"),
+            )
+        }
+        VideoProbeOutcome::NotFound { sticky } => {
+            app.openai.errors_total.fetch_add(1, Ordering::Relaxed);
+            video_not_found(&id, sticky.as_ref())
         }
     }
-
-    app.openai.errors_total.fetch_add(1, Ordering::Relaxed);
-    if had_upstream_error {
-        return openai_error(
-            StatusCode::BAD_GATEWAY,
-            "server_error",
-            "upstream_unreachable",
-            format!("Failed to reach active video endpoint(s) while looking up '{id}'"),
-        );
-    }
-    video_not_found(&id, sticky.as_ref())
 }
 
 /// `GET /v1/videos/{id}/content` — zero-buffering streaming pass-through preserving HTTP `Range`.
@@ -428,27 +611,10 @@ pub(super) async fn stream_video_content(
     app.openai.requests_total.fetch_add(1, Ordering::Relaxed);
     app.openai.touch_activity();
 
-    let id = match path_res {
-        Ok(AxumPath(id)) => id,
-        Err(_) => {
-            app.openai.errors_total.fetch_add(1, Ordering::Relaxed);
-            return openai_error(
-                StatusCode::BAD_REQUEST,
-                "invalid_request_error",
-                "invalid_video_id",
-                "invalid video id",
-            );
-        }
+    let id = match extract_valid_video_id(&app, path_res) {
+        Ok(id) => id,
+        Err(resp) => return *resp,
     };
-    if !is_valid_video_id(&id) {
-        app.openai.errors_total.fetch_add(1, Ordering::Relaxed);
-        return openai_error(
-            StatusCode::BAD_REQUEST,
-            "invalid_request_error",
-            "invalid_video_id",
-            "invalid video id",
-        );
-    }
 
     let (candidates, sticky) = ordered_candidates_for_id(&app, &id);
     if candidates.is_empty() {
@@ -457,26 +623,36 @@ pub(super) async fn stream_video_content(
     }
 
     // If unpinned (e.g. after Chaldea restart) and multiple video targets are live, locate the
-    // owning endpoint with a lightweight metadata probe before opening the content stream.
+    // owning endpoint via the shared metadata probe before opening the content stream.
     let target_list: Vec<RouteTarget> = if sticky.is_none() && candidates.len() > 1 {
-        let probe_path = format!("/v1/videos/{id}");
-        let mut found = None;
-        for cand in &candidates {
-            if let Ok((status, _, bytes)) =
-                fetch_json_from_target(&app, cand, &Method::GET, &probe_path, &HeaderMap::new())
-                    .await
-                && status.is_success()
-            {
-                record_video_json_response(&app, &cand.group, &cand.url, &bytes);
-                found = Some(cand.clone());
-                break;
+        match probe_video_json_by_id(&app, &Method::GET, &id, &HeaderMap::new()).await {
+            VideoProbeOutcome::Found { target, bytes, .. } => {
+                record_video_json_response(&app, &target.group, &target.url, &bytes);
+                vec![target]
             }
-        }
-        match found {
-            Some(t) => vec![t],
-            None => {
+            VideoProbeOutcome::OtherStatus {
+                target,
+                status,
+                headers: resp_headers,
+                bytes,
+            } => {
+                if status.is_server_error() {
+                    app.openai.errors_total.fetch_add(1, Ordering::Relaxed);
+                }
+                return build_buffered_response(status, resp_headers, &target.group, bytes);
+            }
+            VideoProbeOutcome::UpstreamUnreachable => {
                 app.openai.errors_total.fetch_add(1, Ordering::Relaxed);
-                return video_not_found(&id, None);
+                return openai_error(
+                    StatusCode::BAD_GATEWAY,
+                    "server_error",
+                    "upstream_unreachable",
+                    format!("Failed to reach active video endpoint(s) while locating '{id}'"),
+                );
+            }
+            VideoProbeOutcome::NotFound { sticky } => {
+                app.openai.errors_total.fetch_add(1, Ordering::Relaxed);
+                return video_not_found(&id, sticky.as_ref());
             }
         }
     } else {
@@ -484,25 +660,33 @@ pub(super) async fn stream_video_content(
     };
 
     let content_path = format!("/v1/videos/{id}/content");
+    let header_timeout = VIDEO_JSON_TIMEOUT.max(Duration::from_secs(
+        app.config.openai.connect_timeout_seconds.clamp(1, 60),
+    ));
     let mut last_err: Option<Response> = None;
     for target in &target_list {
-        match send_upstream_http(
-            &app,
-            &target.url,
-            &target.group,
-            &Method::GET,
-            &content_path,
-            &headers,
-            &[],
-            false,
+        let send_res = tokio::time::timeout(
+            header_timeout,
+            send_upstream_http(
+                &app,
+                &target.url,
+                &target.group,
+                &Method::GET,
+                &content_path,
+                &headers,
+                &[],
+                false,
+            ),
         )
-        .await
-        {
-            Ok((upstream, inflight_guard)) => {
+        .await;
+        match send_res {
+            Ok(Ok((upstream, inflight_guard))) => {
                 if upstream.status == StatusCode::NOT_FOUND && target_list.len() > 1 {
                     continue;
                 }
-                app.store.touch_group_activity(&target.group);
+                if upstream.status.is_success() || upstream.status == StatusCode::NOT_MODIFIED {
+                    app.store.touch_group_activity(&target.group);
+                }
                 return stream_upstream_response(
                     &app,
                     target.group.clone(),
@@ -510,8 +694,19 @@ pub(super) async fn stream_video_content(
                     inflight_guard,
                 );
             }
-            Err(resp) => {
+            Ok(Err(resp)) => {
                 last_err = Some(*resp);
+            }
+            Err(_) => {
+                last_err = Some(openai_error(
+                    StatusCode::GATEWAY_TIMEOUT,
+                    "server_error",
+                    "upstream_timeout",
+                    format!(
+                        "Timed out waiting for response headers from {} for '/v1/videos/{id}/content'",
+                        target.group
+                    ),
+                ));
             }
         }
     }
@@ -529,68 +724,50 @@ pub(super) async fn delete_video(
     app.openai.requests_total.fetch_add(1, Ordering::Relaxed);
     app.openai.touch_activity();
 
-    let id = match path_res {
-        Ok(AxumPath(id)) => id,
-        Err(_) => {
-            app.openai.errors_total.fetch_add(1, Ordering::Relaxed);
-            return openai_error(
-                StatusCode::BAD_REQUEST,
-                "invalid_request_error",
-                "invalid_video_id",
-                "invalid video id",
-            );
-        }
+    let id = match extract_valid_video_id(&app, path_res) {
+        Ok(id) => id,
+        Err(resp) => return *resp,
     };
-    if !is_valid_video_id(&id) {
-        app.openai.errors_total.fetch_add(1, Ordering::Relaxed);
-        return openai_error(
-            StatusCode::BAD_REQUEST,
-            "invalid_request_error",
-            "invalid_video_id",
-            "invalid video id",
-        );
-    }
 
-    let (candidates, sticky) = ordered_candidates_for_id(&app, &id);
-    if candidates.is_empty() {
-        app.openai.video_jobs.remove(&id);
-        app.openai.errors_total.fetch_add(1, Ordering::Relaxed);
-        return video_not_found(&id, sticky.as_ref());
-    }
-
-    let path = format!("/v1/videos/{id}");
-    let mut had_upstream_error = false;
-    for target in &candidates {
-        match fetch_json_from_target(&app, target, &Method::DELETE, &path, &headers).await {
-            Ok((status, resp_headers, bytes)) if status.is_success() => {
-                app.openai.video_jobs.remove(&id);
-                app.store.touch_group_activity(&target.group);
-                return build_buffered_response(status, resp_headers, &target.group, bytes);
+    match probe_video_json_by_id(&app, &Method::DELETE, &id, &headers).await {
+        VideoProbeOutcome::Found {
+            target,
+            status,
+            headers: resp_headers,
+            bytes,
+        } => {
+            app.openai.video_jobs.remove(&id);
+            app.store.touch_group_activity(&target.group);
+            build_buffered_response(status, resp_headers, &target.group, bytes)
+        }
+        VideoProbeOutcome::OtherStatus {
+            target,
+            status,
+            headers: resp_headers,
+            bytes,
+        } => {
+            if status.is_server_error() {
+                app.openai.errors_total.fetch_add(1, Ordering::Relaxed);
             }
-            Ok((StatusCode::NOT_FOUND, _, _)) => continue,
-            Ok((status, resp_headers, bytes)) => {
-                if status.is_server_error() {
-                    app.openai.errors_total.fetch_add(1, Ordering::Relaxed);
-                }
-                return build_buffered_response(status, resp_headers, &target.group, bytes);
-            }
-            Err(_) => {
-                had_upstream_error = true;
-            }
+            build_buffered_response(status, resp_headers, &target.group, bytes)
+        }
+        VideoProbeOutcome::UpstreamUnreachable => {
+            // Preserve sticky entry on transient 502/504 so active-job idle protection stays
+            // intact and a client retry routes cleanly to the owning rank-0.
+            app.openai.errors_total.fetch_add(1, Ordering::Relaxed);
+            openai_error(
+                StatusCode::BAD_GATEWAY,
+                "server_error",
+                "upstream_unreachable",
+                format!("Failed to reach active video endpoint(s) while deleting '{id}'"),
+            )
+        }
+        VideoProbeOutcome::NotFound { sticky } => {
+            app.openai.video_jobs.remove(&id);
+            app.openai.errors_total.fetch_add(1, Ordering::Relaxed);
+            video_not_found(&id, sticky.as_ref())
         }
     }
-
-    app.openai.video_jobs.remove(&id);
-    app.openai.errors_total.fetch_add(1, Ordering::Relaxed);
-    if had_upstream_error {
-        return openai_error(
-            StatusCode::BAD_GATEWAY,
-            "server_error",
-            "upstream_unreachable",
-            format!("Failed to reach active video endpoint(s) while deleting '{id}'"),
-        );
-    }
-    video_not_found(&id, sticky.as_ref())
 }
 
 /// Complete a `POST /v1/videos` response by recording its sticky job ID when `2xx`.
@@ -607,7 +784,7 @@ pub(super) async fn finish_video_create_response(
     let status = upstream.status;
     let headers = upstream.headers.clone();
     match tokio::time::timeout(
-        VIDEO_JSON_READ_TIMEOUT,
+        VIDEO_JSON_TIMEOUT,
         read_upstream_body_bounded(upstream, MAX_VIDEO_JSON_BYTES),
     )
     .await

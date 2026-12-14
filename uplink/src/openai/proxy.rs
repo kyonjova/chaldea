@@ -59,9 +59,27 @@ fn is_hop_by_hop_or_stripped(name: &str) -> bool {
             | "upgrade"
             | "host"
             | "content-length"
+            | "expect"
             | "authorization"
             | "x-api-key"
     )
+}
+
+/// Strip encoding and conditional-cache headers when Chaldea needs to parse an upstream JSON
+/// response body (e.g. `POST /v1/videos` sticky job registration or `GET /v1/videos/{id}`).
+pub(super) fn strip_headers_for_json_inspect(headers: &HeaderMap) -> HeaderMap {
+    let mut out = HeaderMap::new();
+    for (k, v) in headers {
+        let name = k.as_str();
+        if matches!(
+            name.to_ascii_lowercase().as_str(),
+            "accept-encoding" | "if-none-match" | "if-modified-since" | "range" | "if-range"
+        ) {
+            continue;
+        }
+        out.append(k.clone(), v.clone());
+    }
+    out
 }
 
 fn is_hop_by_hop_response_header(name: &str) -> bool {
@@ -255,14 +273,14 @@ pub(super) async fn proxy_v1_post(
                 && let Some(ref policy) = policy
             {
                 let live_ids: BTreeSet<String> = targets.iter().map(|t| t.model.clone()).collect();
-                let dormant_media: Vec<String> =
-                    collect_dormant_hotswap_entries(&app, policy, &targets, &live_ids)
-                        .into_iter()
-                        .filter(|d| d.model_meta.as_ref().is_some_and(pred))
-                        .map(|d| d.id)
-                        .collect();
-                if dormant_media.len() == 1 {
-                    dormant_media.into_iter().next().unwrap()
+                let mut dormant_by_group: BTreeMap<String, String> = BTreeMap::new();
+                for d in collect_dormant_hotswap_entries(&app, policy, &targets, &live_ids) {
+                    if d.model_meta.as_ref().is_some_and(pred) {
+                        dormant_by_group.entry(d.group).or_insert(d.id);
+                    }
+                }
+                if dormant_by_group.len() == 1 {
+                    dormant_by_group.into_values().next().unwrap()
                 } else {
                     app.openai.errors_total.fetch_add(1, Ordering::Relaxed);
                     return openai_error(
@@ -415,9 +433,9 @@ pub(super) async fn proxy_v1_post(
     let _ = stream.set_nodelay(true);
     app.store.touch_group_activity(&target.group);
 
-    // Rewrite `"model"` when routed via group-name alias OR when omitted on `/v1/images/*`
-    // and auto-routed to the sole active image model, so strict OpenAI/Helios upstreams
-    // always receive the exact served model ID.
+    // Rewrite `"model"` when routed via group-name alias OR when omitted on `/v1/images/*` or
+    // `POST /v1/videos` and auto-routed to the sole active or dormant media model, so strict
+    // OpenAI/Helios upstreams always receive the exact served model ID.
     let needs_model_write = !model_was_explicit || requested_model != target.model;
     let forward_body: Bytes = if needs_model_write {
         match parsed_body {
@@ -472,26 +490,43 @@ pub(super) async fn proxy_v1_post(
         body
     };
 
-    let incoming_pq = uri
+    let raw_pq = uri
         .path_and_query()
         .map(|pq| pq.as_str())
         .unwrap_or("/v1/chat/completions");
+    let normalized_video_pq: String;
+    let incoming_pq = if is_video_create && uri.path() == "/v1/videos/" {
+        normalized_video_pq = match uri.query() {
+            Some(q) => format!("/v1/videos?{q}"),
+            None => "/v1/videos".to_owned(),
+        };
+        normalized_video_pq.as_str()
+    } else {
+        raw_pq
+    };
+    let forward_headers = if is_video_create && method == Method::POST {
+        Some(strip_headers_for_json_inspect(&headers))
+    } else {
+        None
+    };
     let upstream = match write_and_read_upstream_head(
-        &app,
         stream,
         &host,
         port,
         &base_path,
         &method,
         incoming_pq,
-        &headers,
+        forward_headers.as_ref().unwrap_or(&headers),
         &forward_body,
         true,
     )
     .await
     {
         Ok(resp) => resp,
-        Err(err_resp) => return *err_resp,
+        Err(err_resp) => {
+            app.openai.errors_total.fetch_add(1, Ordering::Relaxed);
+            return *err_resp;
+        }
     };
 
     if is_video_create && method == Method::POST {
@@ -569,7 +604,6 @@ pub(super) async fn send_upstream_http(
     };
     let _ = stream.set_nodelay(true);
     let upstream = write_and_read_upstream_head(
-        app,
         stream,
         &host,
         port,
@@ -586,7 +620,6 @@ pub(super) async fn send_upstream_http(
 
 #[allow(clippy::too_many_arguments)]
 async fn write_and_read_upstream_head(
-    app: &App,
     mut stream: TcpStream,
     host: &str,
     port: u16,
@@ -632,7 +665,6 @@ async fn write_and_read_upstream_head(
     req_head.push_str("Connection: close\r\n\r\n");
 
     if let Err(err) = stream.write_all(req_head.as_bytes()).await {
-        app.openai.errors_total.fetch_add(1, Ordering::Relaxed);
         return Err(Box::new(openai_error(
             StatusCode::BAD_GATEWAY,
             "server_error",
@@ -643,7 +675,6 @@ async fn write_and_read_upstream_head(
     if !body.is_empty()
         && let Err(err) = stream.write_all(body).await
     {
-        app.openai.errors_total.fetch_add(1, Ordering::Relaxed);
         return Err(Box::new(openai_error(
             StatusCode::BAD_GATEWAY,
             "server_error",
@@ -652,93 +683,99 @@ async fn write_and_read_upstream_head(
         )));
     }
 
-    // Read only the upstream response header block before returning so streaming SSE/MP4 begins immediately.
+    // Read only the final upstream response header block before returning so streaming SSE/MP4
+    // begins immediately. Per RFC 9110 §15.2, loop past any 1xx informational headers (except 101).
     let mut header_buf = Vec::with_capacity(2048);
     let mut tmp = [0u8; 4096];
-    let header_end = loop {
-        if let Some(pos) = header_buf.windows(4).position(|w| w == b"\r\n\r\n") {
-            break pos;
-        }
-        if header_buf.len() >= MAX_UPSTREAM_HEADER_BYTES {
-            app.openai.errors_total.fetch_add(1, Ordering::Relaxed);
-            return Err(Box::new(openai_error(
-                StatusCode::BAD_GATEWAY,
-                "server_error",
-                "upstream_headers_too_large",
-                "Upstream response headers exceeded 64 KiB",
-            )));
-        }
-        match stream.read(&mut tmp).await {
-            Ok(0) => {
-                app.openai.errors_total.fetch_add(1, Ordering::Relaxed);
+    let (status, is_chunked, content_length, resp_headers) = loop {
+        let header_end = loop {
+            if let Some(pos) = header_buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                break pos;
+            }
+            if header_buf.len() >= MAX_UPSTREAM_HEADER_BYTES {
                 return Err(Box::new(openai_error(
                     StatusCode::BAD_GATEWAY,
                     "server_error",
-                    "upstream_closed",
-                    "Upstream closed connection before sending response headers",
+                    "upstream_headers_too_large",
+                    "Upstream response headers exceeded 64 KiB",
                 )));
             }
-            Ok(n) => header_buf.extend_from_slice(&tmp[..n]),
-            Err(err) => {
-                app.openai.errors_total.fetch_add(1, Ordering::Relaxed);
-                return Err(Box::new(openai_error(
-                    StatusCode::BAD_GATEWAY,
-                    "server_error",
-                    "upstream_read_failed",
-                    format!("Failed reading response headers from upstream: {err}"),
-                )));
+            match stream.read(&mut tmp).await {
+                Ok(0) => {
+                    return Err(Box::new(openai_error(
+                        StatusCode::BAD_GATEWAY,
+                        "server_error",
+                        "upstream_closed",
+                        "Upstream closed connection before sending response headers",
+                    )));
+                }
+                Ok(n) => header_buf.extend_from_slice(&tmp[..n]),
+                Err(err) => {
+                    return Err(Box::new(openai_error(
+                        StatusCode::BAD_GATEWAY,
+                        "server_error",
+                        "upstream_read_failed",
+                        format!("Failed reading response headers from upstream: {err}"),
+                    )));
+                }
+            }
+        };
+
+        let header_str = String::from_utf8_lossy(&header_buf[..header_end]);
+        let mut lines = header_str.lines();
+        let status = lines
+            .next()
+            .and_then(|l| l.split_whitespace().nth(1))
+            .and_then(|c| c.parse::<u16>().ok())
+            .and_then(|c| StatusCode::from_u16(c).ok())
+            .unwrap_or(StatusCode::BAD_GATEWAY);
+
+        if status.is_informational() && status != StatusCode::SWITCHING_PROTOCOLS {
+            header_buf.drain(..header_end + 4);
+            continue;
+        }
+
+        let mut is_chunked = false;
+        let mut content_length: Option<u64> = None;
+        let mut resp_headers = Vec::new();
+        for line in lines {
+            let Some((k, v)) = line.split_once(':') else {
+                continue;
+            };
+            let k_trim = k.trim();
+            let v_trim = v.trim();
+            if k_trim.eq_ignore_ascii_case("transfer-encoding")
+                && v_trim.to_ascii_lowercase().contains("chunked")
+            {
+                is_chunked = true;
+                continue;
+            }
+            if k_trim.eq_ignore_ascii_case("content-length") {
+                if let Ok(n) = v_trim.parse::<u64>() {
+                    content_length = Some(n);
+                }
+                continue;
+            }
+            if is_hop_by_hop_response_header(k_trim) {
+                continue;
+            }
+            if let (Ok(hn), Ok(hv)) = (
+                HeaderName::from_bytes(k_trim.as_bytes()),
+                HeaderValue::from_str(v_trim),
+            ) {
+                resp_headers.push((hn, hv));
             }
         }
+        header_buf.drain(..header_end + 4);
+        break (status, is_chunked, content_length, resp_headers);
     };
 
-    let header_str = String::from_utf8_lossy(&header_buf[..header_end]);
-    let mut lines = header_str.lines();
-    let status = lines
-        .next()
-        .and_then(|l| l.split_whitespace().nth(1))
-        .and_then(|c| c.parse::<u16>().ok())
-        .and_then(|c| StatusCode::from_u16(c).ok())
-        .unwrap_or(StatusCode::BAD_GATEWAY);
-
-    let mut is_chunked = false;
-    let mut content_length: Option<u64> = None;
-    let mut resp_headers = Vec::new();
-    for line in lines {
-        let Some((k, v)) = line.split_once(':') else {
-            continue;
-        };
-        let k_trim = k.trim();
-        let v_trim = v.trim();
-        if k_trim.eq_ignore_ascii_case("transfer-encoding")
-            && v_trim.to_ascii_lowercase().contains("chunked")
-        {
-            is_chunked = true;
-            continue;
-        }
-        if k_trim.eq_ignore_ascii_case("content-length") {
-            if let Ok(n) = v_trim.parse::<u64>() {
-                content_length = Some(n);
-            }
-            continue;
-        }
-        if is_hop_by_hop_response_header(k_trim) {
-            continue;
-        }
-        if let (Ok(hn), Ok(hv)) = (
-            HeaderName::from_bytes(k_trim.as_bytes()),
-            HeaderValue::from_str(v_trim),
-        ) {
-            resp_headers.push((hn, hv));
-        }
-    }
-
-    let leftover = header_buf.split_off(header_end + 4);
     Ok(UpstreamHttpResponse {
         status,
         headers: resp_headers,
         is_chunked,
         content_length,
-        leftover,
+        leftover: header_buf,
         stream,
     })
 }
@@ -763,6 +800,23 @@ pub(super) fn stream_upstream_response(
     }
     if upstream.status.is_server_error() {
         app.openai.errors_total.fetch_add(1, Ordering::Relaxed);
+    }
+
+    // Per RFC 9112 §6.3 Rule 1, 204 No Content and 304 Not Modified never carry a message body
+    // even when a representation Content-Length header is present.
+    if matches!(
+        upstream.status,
+        StatusCode::NO_CONTENT | StatusCode::NOT_MODIFIED
+    ) {
+        drop(inflight_guard);
+        return resp_builder.body(Body::empty()).unwrap_or_else(|_| {
+            openai_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "server_error",
+                "response_build_failed",
+                "Failed to build empty upstream response",
+            )
+        });
     }
 
     app.openai.active_streams.fetch_add(1, Ordering::Relaxed);
@@ -808,6 +862,12 @@ pub(super) async fn read_upstream_body_bounded(
     mut upstream: UpstreamHttpResponse,
     max_bytes: usize,
 ) -> Result<Vec<u8>, String> {
+    if matches!(
+        upstream.status,
+        StatusCode::NO_CONTENT | StatusCode::NOT_MODIFIED
+    ) {
+        return Ok(Vec::new());
+    }
     if upstream.is_chunked {
         let mut buf = upstream.leftover;
         let mut out = Vec::new();
