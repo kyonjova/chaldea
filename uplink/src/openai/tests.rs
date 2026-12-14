@@ -3655,10 +3655,7 @@ async fn videos_sticky_routing_range_streaming_multipart_and_idle_guard() {
                         }
                         body.extend_from_slice(&tmp[..n]);
                     }
-                    hits_c
-                        .lock()
-                        .unwrap()
-                        .push(format!("{method} {path}"));
+                    hits_c.lock().unwrap().push(format!("{method} {path}"));
 
                     if method == "POST" && path == "/v1/videos" {
                         let body_s = String::from_utf8_lossy(&body);
@@ -4009,7 +4006,10 @@ async fn videos_sticky_routing_range_streaming_multipart_and_idle_guard() {
         .to_str()
         .unwrap()
         .to_owned();
-    assert_ne!(owner1, owner2, "second video job must spread to idle replica");
+    assert_ne!(
+        owner1, owner2,
+        "second video job must spread to idle replica"
+    );
     let create2_json: Value = serde_json::from_slice(
         &axum::body::to_bytes(create2.into_body(), 1024 * 1024)
             .await
@@ -4057,7 +4057,10 @@ async fn videos_sticky_routing_range_streaming_multipart_and_idle_guard() {
         .await
         .unwrap();
     assert_eq!(get1.status(), StatusCode::OK);
-    assert_eq!(get1.headers().get("x-chaldea-group").unwrap(), owner1.as_str());
+    assert_eq!(
+        get1.headers().get("x-chaldea-group").unwrap(),
+        owner1.as_str()
+    );
     assert_eq!(app.openai.inflight_count(&owner1), 0);
     assert_eq!(app.openai.active_video_jobs_total(), 1);
 
@@ -4092,7 +4095,10 @@ async fn videos_sticky_routing_range_streaming_multipart_and_idle_guard() {
         .await
         .unwrap();
     assert_eq!(full.status(), StatusCode::OK);
-    assert_eq!(full.headers().get(header::CONTENT_TYPE).unwrap(), "video/mp4");
+    assert_eq!(
+        full.headers().get(header::CONTENT_TYPE).unwrap(),
+        "video/mp4"
+    );
     assert_eq!(full.headers().get(header::ACCEPT_RANGES).unwrap(), "bytes");
     let full_bytes = axum::body::to_bytes(full.into_body(), 1024 * 1024)
         .await
@@ -4146,7 +4152,10 @@ async fn videos_sticky_routing_range_streaming_multipart_and_idle_guard() {
         .await
         .unwrap();
     assert_eq!(del2.status(), StatusCode::OK);
-    assert_eq!(del2.headers().get("x-chaldea-group").unwrap(), owner2.as_str());
+    assert_eq!(
+        del2.headers().get("x-chaldea-group").unwrap(),
+        owner2.as_str()
+    );
     assert_eq!(app.openai.active_video_jobs_total(), 0);
 
     let after_del = r

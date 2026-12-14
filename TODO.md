@@ -20,7 +20,7 @@ stream. `chaldea top` provides a Corona-inspired multi-node terminal cockpit
 over Uplink with interactive model switching, auxiliary services, benchmarks,
 theme picker, cancellation, and live log streaming.
 
-228 Rust unit/integration tests and 15 Aurora Node server/client tests pass on the
+229 Rust unit/integration tests and 15 Aurora Node server/client tests pass on the
 development machine (control tests against `uplink/tests/fake-flare` with
 `FAKE_FLARE_STATE`). Core Uplink routes,
 TLS, 4-node NVML/SSH/RDMA telemetry, 4-node passwordless cache purge, TP4
@@ -351,15 +351,18 @@ start/stop script.
       selective per-job or fleet-wide cancel), plus Aurora's stacked Ignition
       workspace modal with live cluster Spark capacity strip and dynamic gray
       `+` parallel slot card.
-- [ ] **HyperFlare Video Generation (`/v1/videos`, `NVIDIA/hyperflare-inference#1019`):**
-      Support NVENC H.264 + co-emitted FLAC audio MP4 generation once upstream
-      lands: parse video/audio output modalities and resolution/frame/FPS
-      capabilities in `prom.rs`; proxy async `/v1/videos`, `/v1/videos/{id}`,
-      and `/v1/videos/{id}/content` in `uplink/src/openai/` with **sticky
-      routing** back to the rank-0 group that created job `{id}` and
-      `[openai.hotswap]` eviction protection while jobs are encoding or
-      unfetched; surface video modality badges and job status in `chaldea top`
-      and Aurora.
+- [x] **HyperFlare Video Generation (`/v1/videos`, `NVIDIA/hyperflare-inference#1019`):**
+      NVENC H.264 + co-emitted FLAC audio fast-start MP4 support: parses video/audio
+      output modalities, `video_variants` (`size`/`frames`/`fps`/`seconds`/`has_audio`),
+      and `video_i2v` capabilities in `prom.rs`; advertises `"/v1/videos"`,
+      `video_generation`, `supported_video_sizes`, and `flare.video_*` in `/v1/models`
+      & `/v1/model/info`; proxies `POST /v1/videos` (JSON + multipart I2V + model-less
+      auto-routing/hotswap), merged `GET /v1/videos`, `GET /v1/videos/{id}`,
+      zero-buffering HTTP `Range` (`206`/`416`) `GET /v1/videos/{id}/content`, and
+      `DELETE /v1/videos/{id}` in `uplink/src/openai/videos.rs` with **sticky rank-0
+      job routing** (plus post-restart fallback probing) and active video-job idle /
+      hotswap eviction protection; surfaces `[VIDEO]`/`I2V`/`Audio` badges, variant
+      specs, and clip telemetry in `chaldea top` and Aurora.
 - [ ] *(Future)* Multi-user Aurora accounts & scoped roles (viewer / operator /
       admin sessions mapped to Uplink's `read` / `control` / `admin` API key
       scopes, replacing the single-admin `/data/auth.json` model).

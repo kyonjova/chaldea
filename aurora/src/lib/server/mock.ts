@@ -1745,6 +1745,7 @@ class MockCluster {
 					configured_keys: 1,
 					include_http_services: false,
 					active_streams: activeEndpoints.reduce((s, e) => s + e.active_requests, 0),
+					active_video_jobs: 0,
 					requests_total: 128,
 					errors_total: 0,
 					routes: [...byModel.entries()].map(([model, list]) => ({

@@ -346,7 +346,7 @@
 							</span>
 						{/if}
 						<span class="font-mono text-[11px]" style="color: var(--c-muted)">
-							{oa.active_streams} stream · {oa.requests_total} req
+							{oa.active_streams} stream{#if (oa.active_video_jobs ?? 0) > 0} · {oa.active_video_jobs} vid{/if} · {oa.requests_total} req
 						</span>
 					{:else if gateway.hooks.length > 0}
 						<span class="inline-flex items-center gap-1.5 font-semibold" style="color: var(--c-text)">

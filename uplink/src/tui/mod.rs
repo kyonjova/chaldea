@@ -1367,5 +1367,54 @@ mod tests {
             plain_omni.contains("OMNI "),
             "omni must show OMNI diffusion strip: {plain_omni}"
         );
+
+        // 3. Pure video diffusion core renders [VIDEO], I2V/AUD, VID KPI pill, and suppresses KV.
+        use crate::prom::VideoVariant;
+        let grp = st.groups.values_mut().next().unwrap();
+        grp.model = Some("LTX-2-Video".into());
+        grp.latest.as_mut().unwrap().completed = 7;
+        let d = grp.detail.as_mut().unwrap();
+        d.model = ModelMetadata {
+            id: "LTX-2-Video".into(),
+            modality: Some("text+image->video+audio".into()),
+            input_modalities: vec!["text".into(), "image".into()],
+            output_modalities: vec!["video".into(), "audio".into()],
+            video_variants: vec![VideoVariant {
+                size: "1280x720".into(),
+                width: 1280,
+                height: 720,
+                frames: 120,
+                fps: 24,
+                seconds: "5".into(),
+                has_audio: true,
+                default: true,
+            }],
+            default_video_size: Some("1280x720".into()),
+            default_video_seconds: Some("5".into()),
+            video_i2v: true,
+            steps: Some(DiffusionSteps {
+                default: 30,
+                min: 8,
+                max: 50,
+            }),
+            ..ModelMetadata::default()
+        };
+        let plain_vid = render_plain(&st);
+        assert!(
+            plain_vid.contains("[VIDEO]"),
+            "missing [VIDEO]: {plain_vid}"
+        );
+        assert!(
+            plain_vid.contains("VID") && plain_vid.contains("7 clips"),
+            "missing VID KPI pill: {plain_vid}"
+        );
+        assert!(
+            plain_vid.contains("1280x720") && plain_vid.contains("I2V"),
+            "missing video variant/I2V metadata: {plain_vid}"
+        );
+        assert!(
+            !plain_vid.contains("KV   "),
+            "pure video must suppress KV bar: {plain_vid}"
+        );
     }
 }

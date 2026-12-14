@@ -94,6 +94,7 @@ fn render_idle_flare_card(ctx: &RenderCtx<'_>, width: usize, inner_w: usize) -> 
 struct FlareHeaderFlags {
     is_busy: bool,
     is_pure_diffusion: bool,
+    is_pure_video: bool,
     is_omni: bool,
 }
 
@@ -132,7 +133,9 @@ fn build_flare_header(
     } else {
         String::new()
     };
-    let modality_badge = if flags.is_pure_diffusion {
+    let modality_badge = if flags.is_pure_video {
+        format!(" {}[VIDEO]{}", fg(t.violet), RESET)
+    } else if flags.is_pure_diffusion {
         format!(" {}[DIFFUSION]{}", fg(t.violet), RESET)
     } else if flags.is_omni {
         format!(" {}[OMNI]{}", fg(t.aqua), RESET)
@@ -172,8 +175,20 @@ fn build_flare_header(
 
     let mut meta = Vec::new();
     if let Some(d) = detail {
-        if let Some(res) = d.model.default_resolution.as_deref() {
+        if let Some(vsize) = d.model.default_video_size.as_deref() {
+            if let Some(vsec) = d.model.default_video_seconds.as_deref() {
+                meta.push(format!("{vsize} {vsec}s"));
+            } else {
+                meta.push(vsize.to_owned());
+            }
+        } else if let Some(res) = d.model.default_resolution.as_deref() {
             meta.push(res.to_owned());
+        }
+        if d.model.video_i2v {
+            meta.push("I2V".to_owned());
+        }
+        if d.model.produces_audio() {
+            meta.push("AUD".to_owned());
         }
         if !flags.is_pure_diffusion
             && let Some(ctx_len) = d.model.max_model_len
@@ -251,6 +266,7 @@ fn push_flare_kpi_pills(
     active_reqs: u64,
     is_busy: bool,
     is_pure_diffusion: bool,
+    is_pure_video: bool,
     body: &mut Vec<String>,
 ) {
     let t = ctx.theme;
@@ -384,7 +400,37 @@ fn push_flare_kpi_pills(
         false,
     );
 
-    if is_pure_diffusion {
+    if is_pure_video {
+        let diff = detail.and_then(|d| d.diffusion.as_ref());
+        let completed_total = grp.latest.as_ref().map_or(0, |p| p.completed);
+        let vid_total = diff.map_or(0, |df| df.videos_total).max(completed_total);
+        let variant_count = detail.map_or(0, |d| d.model.video_variants.len());
+        let p_vid = render_pill(
+            &format!(
+                "{}VID{} {}{}{vid_total}{} clips {}·{} {}{}{variant_count}{} var",
+                fg(t.subtext),
+                RESET,
+                fg(t.violet),
+                BOLD,
+                RESET,
+                fg(t.sep),
+                RESET,
+                fg(t.aqua),
+                BOLD,
+                RESET,
+            ),
+            if is_busy { t.hero_bg } else { t.pill_bg },
+            ctx.caps,
+            false,
+        );
+        let kpi_row = format!("{p_vid} {p_lat} {p_req}");
+        if visible_len(&kpi_row) <= inner_w {
+            body.push(kpi_row);
+        } else {
+            body.push(format!("{p_vid} {p_req}"));
+            body.push(p_lat);
+        }
+    } else if is_pure_diffusion {
         let diff = detail.and_then(|d| d.diffusion.as_ref());
         let gen_total = diff.map_or(0, |df| df.images_generations_total);
         let edit_total = diff.map_or(0, |df| df.images_edits_total);
@@ -616,9 +662,16 @@ fn push_flare_diffusion_row(
     d: &crate::prom::FlareDetail,
     inner_w: usize,
     is_pure_diffusion: bool,
+    is_pure_video: bool,
     body: &mut Vec<String>,
 ) {
-    let tag = if is_pure_diffusion { "DIFF" } else { "OMNI" };
+    let tag = if is_pure_video {
+        "VID "
+    } else if is_pure_diffusion {
+        "DIFF"
+    } else {
+        "OMNI"
+    };
     let tag_col = if is_pure_diffusion { t.violet } else { t.aqua };
     let mut row = format!("{}{}{tag:<4}{} ", fg(t.subtext), BOLD, RESET);
     let sep = format!(" {}·{} ", fg(t.sep), RESET);
@@ -626,7 +679,27 @@ fn push_flare_diffusion_row(
     if let Some(mod_str) = d.model.modality.as_deref() {
         parts.push(format!("{}{}{mod_str}{}", fg(tag_col), BOLD, RESET));
     }
-    if !d.model.resolutions.is_empty() {
+    if !d.model.video_variants.is_empty() {
+        let shown: Vec<String> = d
+            .model
+            .video_variants
+            .iter()
+            .take(3)
+            .map(|v| {
+                if v.seconds.is_empty() {
+                    v.size.clone()
+                } else {
+                    format!("{}@{}s", v.size, v.seconds)
+                }
+            })
+            .collect();
+        let extra = if d.model.video_variants.len() > 3 {
+            format!(" +{}", d.model.video_variants.len() - 3)
+        } else {
+            String::new()
+        };
+        parts.push(format!("{}{}{extra}{}", fg(t.text), shown.join(","), RESET));
+    } else if !d.model.resolutions.is_empty() {
         let shown: Vec<&str> = d
             .model
             .resolutions
@@ -641,7 +714,13 @@ fn push_flare_diffusion_row(
         };
         parts.push(format!("{}{}{extra}{}", fg(t.text), shown.join(","), RESET));
     }
-    if d.model.image_editing {
+    if d.model.video_i2v {
+        parts.push(format!("{}{}i2v{}", fg(t.ok), BOLD, RESET));
+    }
+    if d.model.produces_audio() {
+        parts.push(format!("{}{}audio{}", fg(t.aqua), BOLD, RESET));
+    }
+    if d.model.image_editing && !is_pure_video {
         parts.push(format!("{}{}edit{}", fg(t.ok), BOLD, RESET));
     }
     if let Some(steps) = &d.model.steps {
@@ -1010,11 +1089,13 @@ fn render_active_flare_card(
     let active_reqs = latest.map(|p| p.active).unwrap_or(0);
     let is_busy = active_reqs > 0 || dec_val > 1.0 || pre_val > 1.0;
     let is_pure_diffusion = detail.is_some_and(|d| d.model.is_pure_diffusion());
+    let is_pure_video = detail.is_some_and(|d| d.model.is_pure_video());
     let is_omni = detail.is_some_and(|d| d.model.is_omni());
 
     let flags = FlareHeaderFlags {
         is_busy,
         is_pure_diffusion,
+        is_pure_video,
         is_omni,
     };
     let (title, rtag) = build_flare_header(ctx, group_name, grp, inner_w, &flags);
@@ -1035,6 +1116,7 @@ fn render_active_flare_card(
         active_reqs,
         is_busy,
         is_pure_diffusion,
+        is_pure_video,
         &mut body,
     );
     if !is_pure_diffusion {
@@ -1046,11 +1128,11 @@ fn render_active_flare_card(
         push_flare_kv_row(ctx, grp, inner_w, &mut body);
     }
 
-    // 3b. Diffusion / Omni capability & graph launch row (`#952`)
+    // 3b. Diffusion / Video / Omni capability & graph launch row
     if let Some(d) = detail
         && (is_pure_diffusion || is_omni)
     {
-        push_flare_diffusion_row(t, d, inner_w, is_pure_diffusion, &mut body);
+        push_flare_diffusion_row(t, d, inner_w, is_pure_diffusion, is_pure_video, &mut body);
     }
 
     // 4. Optional DRAM/NVMe host cache row + 4b. Dynamic Engram / PLE telemetry

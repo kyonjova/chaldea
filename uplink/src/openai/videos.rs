@@ -2,7 +2,7 @@
 //! and active video-job idle protection for HyperFlare video diffusion runtimes.
 
 use super::proxy::{
-    read_upstream_body_bounded, send_upstream_http, stream_upstream_response, UpstreamHttpResponse,
+    UpstreamHttpResponse, read_upstream_body_bounded, send_upstream_http, stream_upstream_response,
 };
 use super::*;
 
@@ -218,10 +218,7 @@ async fn fetch_json_from_target(
 }
 
 /// Order live video targets to check for `id`, putting the sticky owner (if still live) first.
-fn ordered_candidates_for_id(
-    app: &App,
-    id: &str,
-) -> (Vec<RouteTarget>, Option<StickyVideoEntry>) {
+fn ordered_candidates_for_id(app: &App, id: &str) -> (Vec<RouteTarget>, Option<StickyVideoEntry>) {
     let live = collect_video_targets(app);
     let sticky = app.openai.video_jobs.lookup(id);
     let mut ordered = Vec::with_capacity(live.len());
@@ -506,10 +503,15 @@ pub(super) async fn stream_video_content(
                     continue;
                 }
                 app.store.touch_group_activity(&target.group);
-                return stream_upstream_response(&app, target.group.clone(), upstream, inflight_guard);
+                return stream_upstream_response(
+                    &app,
+                    target.group.clone(),
+                    upstream,
+                    inflight_guard,
+                );
             }
             Err(resp) => {
-                last_err = Some(resp);
+                last_err = Some(*resp);
             }
         }
     }
@@ -617,7 +619,12 @@ pub(super) async fn finish_video_create_response(
         }
         Ok(Err(msg)) => {
             app.openai.errors_total.fetch_add(1, Ordering::Relaxed);
-            openai_error(StatusCode::BAD_GATEWAY, "server_error", "upstream_read_failed", msg)
+            openai_error(
+                StatusCode::BAD_GATEWAY,
+                "server_error",
+                "upstream_read_failed",
+                msg,
+            )
         }
         Err(_) => {
             app.openai.errors_total.fetch_add(1, Ordering::Relaxed);

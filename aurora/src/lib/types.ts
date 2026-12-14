@@ -122,9 +122,21 @@ export interface DiffusionSteps {
 	max: number;
 }
 
+export interface VideoVariant {
+	size: string;
+	width: number;
+	height: number;
+	frames: number;
+	fps: number;
+	seconds: string;
+	has_audio?: boolean;
+	default?: boolean;
+}
+
 export interface DiffusionDetail {
 	images_generations_total: number;
 	images_edits_total: number;
+	videos_total?: number;
 	encode_launches: number;
 	denoise_launches: number;
 	decode_launches: number;
@@ -143,6 +155,10 @@ export interface FlareDetail {
 		resolutions?: string[];
 		default_resolution?: string | null;
 		image_editing?: boolean;
+		video_variants?: VideoVariant[];
+		default_video_size?: string | null;
+		default_video_seconds?: string | null;
+		video_i2v?: boolean;
 		steps?: DiffusionSteps | null;
 	};
 	max_concurrency?: number | null;
@@ -451,6 +467,7 @@ export interface OpenAiRouterStatus {
 	configured_keys: number;
 	include_http_services: boolean;
 	active_streams: number;
+	active_video_jobs?: number;
 	requests_total: number;
 	errors_total: number;
 	routes: OpenAiRouteEntry[];

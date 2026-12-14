@@ -491,7 +491,7 @@ pub(super) async fn proxy_v1_post(
     .await
     {
         Ok(resp) => resp,
-        Err(err_resp) => return err_resp,
+        Err(err_resp) => return *err_resp,
     };
 
     if is_video_create && method == Method::POST {
@@ -527,16 +527,16 @@ pub(super) async fn send_upstream_http(
     headers: &HeaderMap,
     body: &[u8],
     default_json_ct: bool,
-) -> Result<(UpstreamHttpResponse, InflightGuard), Response> {
+) -> Result<(UpstreamHttpResponse, InflightGuard), Box<Response>> {
     let (raw_host, port, base_path) = match parse_upstream_http_url(url) {
         Ok(parts) => parts,
         Err(msg) => {
-            return Err(openai_error(
+            return Err(Box::new(openai_error(
                 StatusCode::BAD_GATEWAY,
                 "server_error",
                 "bad_upstream_url",
                 msg,
-            ));
+            )));
         }
     };
     let host = app.openai.resolve_orbit_host(app, &raw_host).await;
@@ -551,20 +551,20 @@ pub(super) async fn send_upstream_http(
     {
         Ok(Ok(s)) => s,
         Ok(Err(err)) => {
-            return Err(openai_error(
+            return Err(Box::new(openai_error(
                 StatusCode::BAD_GATEWAY,
                 "server_error",
                 "upstream_unreachable",
                 format!("Cannot connect to upstream {group} ({host}:{port}): {err}"),
-            ));
+            )));
         }
         Err(_) => {
-            return Err(openai_error(
+            return Err(Box::new(openai_error(
                 StatusCode::GATEWAY_TIMEOUT,
                 "server_error",
                 "upstream_timeout",
                 format!("Timed out connecting to upstream {group} ({host}:{port})"),
-            ));
+            )));
         }
     };
     let _ = stream.set_nodelay(true);
@@ -596,7 +596,7 @@ async fn write_and_read_upstream_head(
     headers: &HeaderMap,
     body: &[u8],
     default_json_ct: bool,
-) -> Result<UpstreamHttpResponse, Response> {
+) -> Result<UpstreamHttpResponse, Box<Response>> {
     let path_and_query = if !base_path.is_empty() && !incoming_pq.starts_with(base_path) {
         format!("{base_path}{incoming_pq}")
     } else {
@@ -633,23 +633,23 @@ async fn write_and_read_upstream_head(
 
     if let Err(err) = stream.write_all(req_head.as_bytes()).await {
         app.openai.errors_total.fetch_add(1, Ordering::Relaxed);
-        return Err(openai_error(
+        return Err(Box::new(openai_error(
             StatusCode::BAD_GATEWAY,
             "server_error",
             "upstream_write_failed",
             format!("Failed writing request headers to upstream: {err}"),
-        ));
+        )));
     }
     if !body.is_empty()
         && let Err(err) = stream.write_all(body).await
     {
         app.openai.errors_total.fetch_add(1, Ordering::Relaxed);
-        return Err(openai_error(
+        return Err(Box::new(openai_error(
             StatusCode::BAD_GATEWAY,
             "server_error",
             "upstream_write_failed",
             format!("Failed writing request body to upstream: {err}"),
-        ));
+        )));
     }
 
     // Read only the upstream response header block before returning so streaming SSE/MP4 begins immediately.
@@ -661,32 +661,32 @@ async fn write_and_read_upstream_head(
         }
         if header_buf.len() >= MAX_UPSTREAM_HEADER_BYTES {
             app.openai.errors_total.fetch_add(1, Ordering::Relaxed);
-            return Err(openai_error(
+            return Err(Box::new(openai_error(
                 StatusCode::BAD_GATEWAY,
                 "server_error",
                 "upstream_headers_too_large",
                 "Upstream response headers exceeded 64 KiB",
-            ));
+            )));
         }
         match stream.read(&mut tmp).await {
             Ok(0) => {
                 app.openai.errors_total.fetch_add(1, Ordering::Relaxed);
-                return Err(openai_error(
+                return Err(Box::new(openai_error(
                     StatusCode::BAD_GATEWAY,
                     "server_error",
                     "upstream_closed",
                     "Upstream closed connection before sending response headers",
-                ));
+                )));
             }
             Ok(n) => header_buf.extend_from_slice(&tmp[..n]),
             Err(err) => {
                 app.openai.errors_total.fetch_add(1, Ordering::Relaxed);
-                return Err(openai_error(
+                return Err(Box::new(openai_error(
                     StatusCode::BAD_GATEWAY,
                     "server_error",
                     "upstream_read_failed",
                     format!("Failed reading response headers from upstream: {err}"),
-                ));
+                )));
             }
         }
     };

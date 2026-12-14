@@ -1,5 +1,5 @@
 <script lang="ts">
-	import { Activity, Image, Layers, Radio, Square, Terminal, Zap } from '@lucide/svelte';
+	import { Activity, Image, Layers, Radio, Square, Terminal, Video, Zap } from '@lucide/svelte';
 	import StatusBadge from '$lib/components/StatusBadge.svelte';
 	import { fmtBytes, fmtRateBps, fmtTokens, fmtTps, fmtUptime } from '$lib/format';
 	import { cluster } from '$lib/stores/cluster.svelte';
@@ -26,12 +26,22 @@
 			.filter(Boolean);
 	});
 	let producesImage = $derived(outputModalities.includes('image'));
+	let producesVideo = $derived(
+		outputModalities.includes('video') || (detail?.model?.video_variants?.length ?? 0) > 0
+	);
+	let producesAudio = $derived(
+		outputModalities.includes('audio') ||
+			Boolean(detail?.model?.video_variants?.some((v) => v.has_audio))
+	);
+	let producesMedia = $derived(producesImage || producesVideo);
 	let producesText = $derived(
 		outputModalities.length === 0 || outputModalities.includes('text')
 	);
-	let isPureDiffusion = $derived(producesImage && !producesText);
-	let isOmni = $derived(producesImage && producesText);
+	let isPureVideo = $derived(producesVideo && !producesText && !producesImage);
+	let isPureDiffusion = $derived(producesMedia && !producesText);
+	let isOmni = $derived(producesMedia && producesText);
 	let diffusion = $derived(detail?.diffusion ?? null);
+	let videoTotal = $derived(Math.max(diffusion?.videos_total ?? 0, latest?.completed ?? 0));
 
 	let kvTotal = $derived(latest?.kv_total_tokens ?? 0);
 	let kvFree = $derived(latest?.kv_free_tokens ?? 0);
@@ -68,15 +78,27 @@
 					<span class="cockpit-pill px-2 py-0.5 font-mono text-[11px]" style="color: var(--c-subtext)">
 						TP{group.ranks?.length || 1}
 					</span>
-					{#if isPureDiffusion}
+					{#if isPureVideo}
+						<StatusBadge tone="violet">Video</StatusBadge>
+					{:else if isPureDiffusion}
 						<StatusBadge tone="violet">Diffusion</StatusBadge>
 					{:else if isOmni}
 						<StatusBadge tone="cyan">Omni</StatusBadge>
 					{/if}
-					{#if detail?.model?.image_editing}
+					{#if detail?.model?.video_i2v}
+						<StatusBadge tone="ok" size="xs" mono>I2V</StatusBadge>
+					{/if}
+					{#if producesAudio}
+						<StatusBadge tone="cyan" size="xs" mono>Audio</StatusBadge>
+					{/if}
+					{#if detail?.model?.image_editing && !isPureVideo}
 						<StatusBadge tone="ok" size="xs" mono>Edit</StatusBadge>
 					{/if}
-					{#if detail?.model?.default_resolution}
+					{#if detail?.model?.default_video_size}
+						<span class="cockpit-pill px-2 py-0.5 font-mono text-[11px]" style="color: var(--c-subtext)">
+							{detail.model.default_video_size}{#if detail.model.default_video_seconds} · {detail.model.default_video_seconds}s{/if}
+						</span>
+					{:else if detail?.model?.default_resolution}
 						<span class="cockpit-pill px-2 py-0.5 font-mono text-[11px]" style="color: var(--c-subtext)">
 							{detail.model.default_resolution}
 						</span>
@@ -163,7 +185,29 @@
 	{#if group}
 		<!-- KPI Pill Deck -->
 		<div class="mt-4 grid grid-cols-2 gap-2.5 sm:grid-cols-4">
-			{#if isPureDiffusion}
+			{#if isPureVideo}
+				<div class="rounded-xl p-3" style="background: var(--c-bg)">
+					<div class="text-[11px] font-medium uppercase" style="color: var(--c-muted)">Videos</div>
+					<div class="tabular mt-1 flex items-baseline gap-1 font-mono text-xl font-bold" style="color: var(--c-violet)">
+						{videoTotal}
+						<span class="text-[11px] font-normal" style="color: var(--c-muted)">clips</span>
+					</div>
+					<div class="tabular mt-0.5 font-mono text-[11px]" style="color: var(--c-subtext)">
+						{detail?.model?.default_video_size ?? 'NVENC MP4'}{#if detail?.model?.default_video_seconds} · {detail.model.default_video_seconds}s{/if}
+					</div>
+				</div>
+
+				<div class="rounded-xl p-3" style="background: var(--c-bg)">
+					<div class="text-[11px] font-medium uppercase" style="color: var(--c-muted)">Capabilities</div>
+					<div class="tabular mt-1 flex items-baseline gap-1 font-mono text-xl font-bold" style="color: var(--c-cyan)">
+						{detail?.model?.video_variants?.length ?? 0}
+						<span class="text-[11px] font-normal" style="color: var(--c-muted)">variants</span>
+					</div>
+					<div class="tabular mt-0.5 font-mono text-[11px]" style="color: var(--c-subtext)">
+						{detail?.model?.video_i2v ? 'T2V + I2V' : 'T2V'}{producesAudio ? ' · FLAC audio' : ' · H.264'}
+					</div>
+				</div>
+			{:else if isPureDiffusion}
 				<div class="rounded-xl p-3" style="background: var(--c-bg)">
 					<div class="text-[11px] font-medium uppercase" style="color: var(--c-muted)">Generations</div>
 					<div class="tabular mt-1 flex items-baseline gap-1 font-mono text-xl font-bold" style="color: var(--c-violet)">
@@ -251,8 +295,13 @@
 			<div class="mt-4 rounded-xl p-3.5" style="background: var(--c-bg)">
 				<div class="flex flex-wrap items-center justify-between gap-2 text-xs">
 					<div class="flex items-center gap-1.5 font-semibold" style="color: var(--c-text)">
-						<Image class="h-3.5 w-3.5" style="color: var(--c-violet)" />
-						<span>Diffusion Engine</span>
+						{#if isPureVideo}
+							<Video class="h-3.5 w-3.5" style="color: var(--c-violet)" />
+							<span>Video Diffusion Engine</span>
+						{:else}
+							<Image class="h-3.5 w-3.5" style="color: var(--c-violet)" />
+							<span>Diffusion Engine</span>
+						{/if}
 						{#if detail?.model?.modality}
 							<span class="cockpit-pill px-2 py-0.5 font-mono text-[10px]" style="color: var(--c-violet)">
 								{detail.model.modality}
@@ -260,12 +309,27 @@
 						{/if}
 					</div>
 					<span class="tabular font-mono text-[11px]" style="color: var(--c-muted)">
-						Zero-KV iterative runtime
+						{isPureVideo ? 'Zero-KV NVENC H.264/MP4 runtime' : 'Zero-KV iterative runtime'}
 					</span>
 				</div>
 
 				<div class="mt-2.5 flex flex-wrap items-center gap-2 font-mono text-[11px]">
-					{#if detail?.model?.resolutions && detail.model.resolutions.length > 0}
+					{#if detail?.model?.video_variants && detail.model.video_variants.length > 0}
+						<span style="color: var(--c-muted)">Variants:</span>
+						{#each detail.model.video_variants as v, i (i)}
+							<span
+								class="rounded-md border px-2 py-0.5"
+								style="
+									border-color: {v.default
+									? 'color-mix(in srgb, var(--c-violet) 55%, transparent)'
+									: 'var(--c-border)'};
+									color: {v.default ? 'var(--c-violet)' : 'var(--c-subtext)'};
+								"
+							>
+								{v.size}{#if v.seconds} · {v.seconds}s{/if}{#if v.fps} @ {v.fps}fps{/if}{#if v.has_audio} · audio{/if}
+							</span>
+						{/each}
+					{:else if detail?.model?.resolutions && detail.model.resolutions.length > 0}
 						<span style="color: var(--c-muted)">Resolutions:</span>
 						{#each detail.model.resolutions as res, i (i)}
 							<span
@@ -395,13 +459,24 @@
 					"
 				>
 					<span class="inline-flex items-center gap-1.5 font-semibold" style="color: var(--c-cyan)">
-						<Image class="h-3.5 w-3.5" />
+						{#if producesVideo && !producesImage}
+							<Video class="h-3.5 w-3.5" />
+						{:else}
+							<Image class="h-3.5 w-3.5" />
+						{/if}
 						Omni Diffusion{#if detail?.model?.modality} · {detail.model.modality}{/if}
 					</span>
-					<span style="color: var(--c-subtext)">
-						gen <strong style="color: var(--c-text)">{diffusion?.images_generations_total ?? 0}</strong> ·
-						edit <strong style="color: var(--c-text)">{diffusion?.images_edits_total ?? 0}</strong>
-					</span>
+					{#if producesImage}
+						<span style="color: var(--c-subtext)">
+							gen <strong style="color: var(--c-text)">{diffusion?.images_generations_total ?? 0}</strong> ·
+							edit <strong style="color: var(--c-text)">{diffusion?.images_edits_total ?? 0}</strong>
+						</span>
+					{/if}
+					{#if producesVideo && detail?.model?.default_video_size}
+						<span style="color: var(--c-subtext)">
+							video <strong style="color: var(--c-text)">{detail.model.default_video_size}{#if detail.model.default_video_seconds} · {detail.model.default_video_seconds}s{/if}</strong>
+						</span>
+					{/if}
 					{#if detail?.model?.resolutions && detail.model.resolutions.length > 0}
 						<span style="color: var(--c-muted)">
 							{detail.model.resolutions.slice(0, 3).join(', ')}
