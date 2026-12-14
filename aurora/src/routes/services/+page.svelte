@@ -37,13 +37,14 @@
 	let formId = $state('');
 	let formName = $state('');
 	let formDriver = $state<'monitor' | 'docker' | 'systemd'>('monitor');
-	let formKind = $state<'http' | 'comfy'>('http');
+	let formKind = $state<'http' | 'comfy' | 'tcp'>('http');
 	let formNode = $state('');
 	let formUrl = $state('');
 	let formHealthPath = $state('/health');
 	let formContainer = $state('');
 	let formUnit = $state('');
 	let formWarnOverlap = $state(true);
+	let formStopOnQuietHours = $state(true);
 
 	let nodeNames = $derived(cluster.sortedNodes.map(([n]) => n));
 	let liveServices = $derived(loaded ? services : (cluster.sample?.services ?? []));
@@ -188,8 +189,9 @@
 				driver: formDriver,
 				node: formNode || undefined,
 				url: formUrl.trim(),
-				health_path: formHealthPath.trim() || undefined,
-				warn_on_flare_overlap: formWarnOverlap
+				health_path: formKind === 'tcp' ? undefined : formHealthPath.trim() || undefined,
+				warn_on_flare_overlap: formWarnOverlap,
+				stop_on_quiet_hours: formStopOnQuietHours
 			};
 			if (formDriver === 'docker' && formContainer.trim()) {
 				payload.container = formContainer.trim();
@@ -207,9 +209,13 @@
 			addOpen = false;
 			formId = '';
 			formName = '';
+			formKind = 'http';
 			formUrl = '';
+			formHealthPath = '/health';
 			formContainer = '';
 			formUnit = '';
+			formWarnOverlap = true;
+			formStopOnQuietHours = true;
 			await fetchServices(true);
 		} finally {
 			addBusy = false;
@@ -406,12 +412,26 @@
 											<span class="cockpit-pill px-2 py-0.5 font-mono text-[10px] uppercase" style="color: var(--c-subtext)">
 												{svc.driver}
 											</span>
+											{#if svc.kind === 'tcp'}
+												<span class="cockpit-pill px-2 py-0.5 font-mono text-[10px] uppercase" style="color: var(--c-subtext)">
+													tcp
+												</span>
+											{/if}
 											{#if svc.source === 'dynamic'}
 												<span
 													class="rounded-full px-2 py-0.5 text-[10px] font-medium"
 													style="background: color-mix(in srgb, var(--c-cyan) 18%, transparent); color: var(--c-cyan)"
 												>
 													dynamic
+												</span>
+											{/if}
+											{#if svc.stop_on_quiet_hours === false}
+												<span
+													class="cockpit-pill px-2 py-0.5 font-mono text-[10px]"
+													style="color: var(--c-muted)"
+													title="Exempt from Quiet Hours automatic service unload"
+												>
+													quiet-exempt
 												</span>
 											{/if}
 											{#if ready && svc.latency_ms != null}
@@ -422,16 +442,25 @@
 										</div>
 
 										{#if svc.url}
-											<a
-												href={svc.url}
-												target="_blank"
-												rel="noreferrer"
-												class="inline-flex max-w-full items-center gap-1 truncate font-mono text-[11px] hover:underline"
-												style="color: var(--c-muted)"
-											>
-												<span class="truncate">{svc.url}</span>
-												<ExternalLink class="h-3 w-3 shrink-0" />
-											</a>
+											{#if /^https?:\/\//i.test(svc.url)}
+												<a
+													href={svc.url}
+													target="_blank"
+													rel="noreferrer"
+													class="inline-flex max-w-full items-center gap-1 truncate font-mono text-[11px] hover:underline"
+													style="color: var(--c-muted)"
+												>
+													<span class="truncate">{svc.url}</span>
+													<ExternalLink class="h-3 w-3 shrink-0" />
+												</a>
+											{:else}
+												<span
+													class="inline-flex max-w-full items-center truncate font-mono text-[11px]"
+													style="color: var(--c-muted)"
+												>
+													{svc.url}
+												</span>
+											{/if}
 										{/if}
 
 										{#if svc.busy || (svc.running ?? 0) > 0 || (svc.pending ?? 0) > 0}
@@ -588,6 +617,7 @@
 						>
 							<option value="http">HTTP / OpenAI</option>
 							<option value="comfy">ComfyUI</option>
+							<option value="tcp">TCP port</option>
 						</select>
 					</div>
 					<div>
@@ -607,60 +637,73 @@
 
 				<div>
 					<label class="mb-1 block font-medium" style="color: var(--c-subtext)" for="svc-url">
-						Endpoint URL (http:// or https://) *
+						{formKind === 'tcp'
+							? 'TCP Endpoint (tcp://host:port) *'
+							: 'Endpoint URL (http:// or https://) *'}
 					</label>
 					<input
 						id="svc-url"
 						required
 						bind:value={formUrl}
-						placeholder="http://192.0.2.10:8010 or https://127.0.0.1:7575"
+						placeholder={formKind === 'tcp'
+							? 'tcp://127.0.0.1:6768'
+							: 'http://192.0.2.10:8010 or https://127.0.0.1:7575'}
 						class="min-h-10 w-full rounded-xl border px-3 font-mono text-sm outline-none"
 						style="background: var(--c-bg); border-color: var(--c-border); color: var(--c-text)"
 					/>
 				</div>
 
-				<div class="grid grid-cols-1 gap-3 sm:grid-cols-2">
-					<div>
-						<label class="mb-1 block font-medium" style="color: var(--c-subtext)" for="svc-hp">Health Path</label>
-						<input
-							id="svc-hp"
-							bind:value={formHealthPath}
-							placeholder="/health"
-							class="min-h-10 w-full rounded-xl border px-3 font-mono text-sm outline-none"
-							style="background: var(--c-bg); border-color: var(--c-border); color: var(--c-text)"
-						/>
-					</div>
+				{#if formKind !== 'tcp' || formDriver === 'docker' || formDriver === 'systemd'}
+					<div class="grid grid-cols-1 gap-3 sm:grid-cols-2">
+						{#if formKind !== 'tcp'}
+							<div>
+								<label class="mb-1 block font-medium" style="color: var(--c-subtext)" for="svc-hp">Health Path</label>
+								<input
+									id="svc-hp"
+									bind:value={formHealthPath}
+									placeholder="/health"
+									class="min-h-10 w-full rounded-xl border px-3 font-mono text-sm outline-none"
+									style="background: var(--c-bg); border-color: var(--c-border); color: var(--c-text)"
+								/>
+							</div>
+						{/if}
 
-					{#if formDriver === 'docker'}
-						<div>
-							<label class="mb-1 block font-medium" style="color: var(--c-subtext)" for="svc-ctr">Container Name</label>
-							<input
-								id="svc-ctr"
-								required
-								bind:value={formContainer}
-								placeholder="my-container"
-								class="min-h-10 w-full rounded-xl border px-3 font-mono text-sm outline-none"
-								style="background: var(--c-bg); border-color: var(--c-border); color: var(--c-text)"
-							/>
-						</div>
-					{:else if formDriver === 'systemd'}
-						<div>
-							<label class="mb-1 block font-medium" style="color: var(--c-subtext)" for="svc-unit">User Unit</label>
-							<input
-								id="svc-unit"
-								required
-								bind:value={formUnit}
-								placeholder="my-service.service"
-								class="min-h-10 w-full rounded-xl border px-3 font-mono text-sm outline-none"
-								style="background: var(--c-bg); border-color: var(--c-border); color: var(--c-text)"
-							/>
-						</div>
-					{/if}
-				</div>
+						{#if formDriver === 'docker'}
+							<div>
+								<label class="mb-1 block font-medium" style="color: var(--c-subtext)" for="svc-ctr">Container Name</label>
+								<input
+									id="svc-ctr"
+									required
+									bind:value={formContainer}
+									placeholder="my-container"
+									class="min-h-10 w-full rounded-xl border px-3 font-mono text-sm outline-none"
+									style="background: var(--c-bg); border-color: var(--c-border); color: var(--c-text)"
+								/>
+							</div>
+						{:else if formDriver === 'systemd'}
+							<div>
+								<label class="mb-1 block font-medium" style="color: var(--c-subtext)" for="svc-unit">User Unit</label>
+								<input
+									id="svc-unit"
+									required
+									bind:value={formUnit}
+									placeholder="my-service.service"
+									class="min-h-10 w-full rounded-xl border px-3 font-mono text-sm outline-none"
+									style="background: var(--c-bg); border-color: var(--c-border); color: var(--c-text)"
+								/>
+							</div>
+						{/if}
+					</div>
+				{/if}
 
 				<label class="flex cursor-pointer items-center gap-2 pt-1 select-none" style="color: var(--c-subtext)">
 					<input type="checkbox" bind:checked={formWarnOverlap} class="accent-[var(--c-accent)]" />
 					<span>Warn when Flare launches on the same node (shared GPU memory)</span>
+				</label>
+
+				<label class="flex cursor-pointer items-center gap-2 select-none" style="color: var(--c-subtext)">
+					<input type="checkbox" bind:checked={formStopOnQuietHours} class="accent-[var(--c-accent)]" />
+					<span>Stop during Quiet Hours</span>
 				</label>
 
 				{#if addError}

@@ -357,7 +357,22 @@ Response (`200 OK`):
 
 ### `POST /api/services` (Dynamic Registration)
 
-Request (`driver` may be `"docker"`, `"systemd"`, or `"monitor"`):
+Request (`driver` may be `"docker"`, `"systemd"`, or `"monitor"`; `kind` may be
+`"http"`, `"comfy"`, or `"tcp"`):
+
+- `kind: "http"` / `"comfy"` require an `http://` or `https://` `url` and probe
+  HTTP readiness (plus `/v1/models` discovery for `"http"` and `/queue` busy
+  tracking for `"comfy"`).
+- `kind: "tcp"` requires a `tcp://<host>:<port>` `url` with an explicit non-zero
+  port (`1..=65535`, IPv4, hostname, or bracketed IPv6 such as
+  `tcp://[::1]:6768`, no path/query/userinfo), probes readiness via a bounded
+  TCP connect without sending application bytes, rejects non-empty
+  `health_path`, and is never routed through the `:7979` OpenAI router.
+- `stop_on_quiet_hours` (optional `bool`, default `true`): when `false`,
+  scheduled and manual Quiet Hours (`[quiet_hours].stop_services = true`) skip
+  this service; UPS battery shutdown, Down Fleet, full-stack stop, and
+  maintenance idle gates still stop or guard it.
+
 ```json
 {
   "id": "nemotron-embed",
@@ -368,7 +383,8 @@ Request (`driver` may be `"docker"`, `"systemd"`, or `"monitor"`):
   "container": "nemotron-embed",
   "node": "spark-2",
   "url": "http://192.0.2.12:8010",
-  "warn_on_flare_overlap": true
+  "warn_on_flare_overlap": true,
+  "stop_on_quiet_hours": true
 }
 ```
 
@@ -385,6 +401,7 @@ Response (`201 Created`):
     "url": "http://192.0.2.12:8010",
     "source": "dynamic",
     "warn_on_flare_overlap": true,
+    "stop_on_quiet_hours": true,
     "state": "ready",
     "latency_ms": 4,
     "http_status": 200,

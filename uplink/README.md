@@ -162,16 +162,18 @@ avoiding any meaningful impact on Spark unified memory / KV cache.
   name = "jmni-labs"
   org = "JMNI-Labs"
 
-  # [[service]]                           # optional multi-node auxiliary GPU services (or `chaldea service add`)
+  # [[service]]                           # optional multi-node auxiliary services (or `chaldea service add [--kind tcp] [--no-quiet-hours-stop]`)
   # id = "nemotron-embed"
   # name = "Nemotron 3.5 Embed (NVFP4)"
-  # kind = "http"                         # "http" or "comfy"
+  # kind = "http"                         # "http", "comfy", or "tcp" (TCP connect probe on tcp://host:port)
   # category = "embeddings"
   # driver = "docker"                     # "docker", "systemd", "command", or "monitor"
   # container = "nemotron-embed"
   # node = "spark-2"
-  # url = "http://192.0.2.12:8010"
+  # url = "http://192.0.2.12:8010"        # use tcp://<host>:<port> when kind = "tcp"
   # warn_on_flare_overlap = true
+  # stop_on_quiet_hours = true            # set false to exempt from Quiet Hours (UPS/Down Fleet/maintenance still stop it)
+  # See examples/systemd/orca-server.service for an on-demand TCP systemd user service template.
 
   # [quiet_hours]                         # optional default schedule (editable live in Aurora -> System -> Quiet Hours)
   # enabled = false

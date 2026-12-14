@@ -1048,15 +1048,35 @@ class MockCluster {
 			const name = String(body.name ?? '').trim();
 			const driver = String(body.driver ?? '').trim();
 			const url = String(body.url ?? '').trim();
-			const kind = String(body.kind ?? 'http').trim();
+			const kind = String(body.kind ?? 'http').trim().toLowerCase();
 			const node = body.node ? String(body.node).trim() : 'spark-0';
+			const healthPath = body.health_path ? String(body.health_path).trim() : '';
+			const stopOnQuietHours =
+				body.stop_on_quiet_hours === undefined ? true : Boolean(body.stop_on_quiet_hours);
+			const warnOnOverlap =
+				body.warn_on_flare_overlap === undefined ? true : Boolean(body.warn_on_flare_overlap);
 			if (!id || !/^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$/.test(id)) {
 				return jsonRes({ error: 'invalid service id (alphanumeric, -, _, .)' }, 400);
+			}
+			if (!['http', 'comfy', 'tcp'].includes(kind)) {
+				return jsonRes({ error: `invalid service kind '${kind}' (expected http, comfy, or tcp)` }, 400);
 			}
 			if (!['monitor', 'docker', 'systemd'].includes(driver)) {
 				return jsonRes({ error: `driver '${driver}' is not allowed over HTTP (use monitor, docker, or systemd)` }, 400);
 			}
-			if (!/^https?:\/\/[^/\s]+/i.test(url)) {
+			if (kind === 'tcp') {
+				const tcpMatch = /^tcp:\/\/(\[[^\s/@?#\]]+\]|[^\s/@?#:]+):(\d+)$/.exec(url);
+				const port = tcpMatch ? Number(tcpMatch[2]) : 0;
+				if (!tcpMatch || !Number.isInteger(port) || port < 1 || port > 65535) {
+					return jsonRes(
+						{ error: `invalid service url '${url}' (kind 'tcp' requires a valid tcp://<host>:<port> URL with explicit port)` },
+						400
+					);
+				}
+				if (healthPath.length > 0) {
+					return jsonRes({ error: "health_path is not supported for kind 'tcp' services" }, 400);
+				}
+			} else if (!/^https?:\/\/[^/\s]+/i.test(url)) {
 				return jsonRes({ error: 'url must start with http:// or https://' }, 400);
 			}
 			if (this.services.some((s) => s.id === id)) {
@@ -1065,18 +1085,20 @@ class MockCluster {
 			const created: ServiceStatus = {
 				id,
 				name: name || id,
-				kind: kind === 'comfy' ? 'comfy' : 'http',
+				kind,
 				category: body.category ? String(body.category) : 'custom',
 				driver,
 				node,
 				url,
 				source: 'dynamic',
+				warn_on_flare_overlap: warnOnOverlap,
+				stop_on_quiet_hours: stopOnQuietHours,
 				state: driver === 'monitor' ? 'ready' : 'stopped',
 				busy: false,
 				running: 0,
 				pending: 0,
 				latency_ms: driver === 'monitor' ? 6 : null,
-				http_status: driver === 'monitor' ? 200 : null,
+				http_status: driver === 'monitor' && kind !== 'tcp' ? 200 : null,
 				models: []
 			};
 			this.services = [...this.services, created];
@@ -1113,11 +1135,11 @@ class MockCluster {
 					if (await this.sleepCancelable(900)) return;
 					svc.state = 'ready';
 					svc.latency_ms = 5;
-					svc.http_status = 200;
+					svc.http_status = svc.kind === 'tcp' ? null : 200;
 					this.serviceLogs.set(id, [
 						`[${svc.node ?? 'spark-0'}] Starting ${svc.name} (${svc.driver})`,
 						`[${svc.node ?? 'spark-0'}] Listening on ${svc.url}`,
-						`[${svc.node ?? 'spark-0'}] Health check ready (HTTP 200)`
+						`[${svc.node ?? 'spark-0'}] ${svc.kind === 'tcp' ? 'TCP connect ready' : 'Health check ready (HTTP 200)'}`
 					]);
 					this.appendOpLog(`[service] ${svc.name} is ready`);
 				});
@@ -1577,7 +1599,11 @@ class MockCluster {
 			const stoppedServices: string[] = [];
 			if (this.quietHours.stop_services) {
 				for (const svc of this.services) {
-					if (svc.driver !== 'monitor' && svc.state !== 'stopped') {
+					if (
+						svc.driver !== 'monitor' &&
+						svc.stop_on_quiet_hours !== false &&
+						svc.state !== 'stopped'
+					) {
 						svc.state = 'stopped';
 						svc.busy = false;
 						svc.running = 0;

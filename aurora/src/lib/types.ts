@@ -248,6 +248,8 @@ export interface ServiceStatus {
 	node?: string | null;
 	url?: string | null;
 	source?: string | null;
+	warn_on_flare_overlap?: boolean;
+	stop_on_quiet_hours?: boolean;
 	state: string;
 	busy?: boolean;
 	running?: number;
@@ -506,7 +508,7 @@ export interface ServicesResponse {
 export interface CreateServiceRequest {
 	id: string;
 	name: string;
-	kind: 'http' | 'comfy';
+	kind: 'http' | 'comfy' | 'tcp';
 	category?: string;
 	driver: 'monitor' | 'docker' | 'systemd';
 	node?: string;
@@ -515,6 +517,7 @@ export interface CreateServiceRequest {
 	container?: string;
 	unit?: string;
 	warn_on_flare_overlap?: boolean;
+	stop_on_quiet_hours?: boolean;
 }
 
 export interface SuiteDescriptor {

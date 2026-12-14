@@ -86,6 +86,8 @@ pub enum ServiceKind {
     /// Generic OpenAI/HTTP GPU service (vLLM pooling, TEI, Speaches, Kokoro, Docling, etc.).
     #[default]
     Http,
+    /// Non-HTTP TCP service (e.g., Orca headless server, RPC daemons): probes TCP connect reachability.
+    Tcp,
 }
 
 impl ServiceKind {
@@ -93,6 +95,7 @@ impl ServiceKind {
         match self {
             Self::Comfy => "comfy",
             Self::Http => "http",
+            Self::Tcp => "tcp",
         }
     }
 }
@@ -130,15 +133,15 @@ pub struct ServiceConfig {
     pub id: String,
     /// Optional human-friendly display name (defaults to `id`).
     pub name: Option<String>,
-    /// Probe behavior: `"comfy"` (queue/busy aware) or `"http"` (health/models probe).
+    /// Probe behavior: `"comfy"` (queue/busy aware), `"http"` (health/models probe), or `"tcp"` (TCP connect reachability).
     pub kind: ServiceKind,
-    /// Optional UI category tag (`"media"`, `"embeddings"`, `"rerank"`, `"stt"`, `"tts"`, `"ocr"`, `"vision"`, `"voice"`, `"other"`).
+    /// Optional UI category tag (`"media"`, `"embeddings"`, `"rerank"`, `"stt"`, `"tts"`, `"ocr"`, `"vision"`, `"voice"`, `"dev"`, `"other"`).
     pub category: Option<String>,
     /// Lifecycle driver: `"docker"`, `"systemd"`, `"command"`, or `"monitor"`.
     pub driver: ServiceDriver,
     /// Target Spark node name (absent = local Uplink controller host).
     pub node: Option<String>,
-    /// Reachable HTTP base URL for health/status probing (e.g. `http://192.0.2.12:7676`).
+    /// Reachable endpoint URL (`http(s)://...` for `http`/`comfy`, or `tcp://<host>:<port>` for `tcp`).
     pub url: String,
     /// Optional public URL shown to operators (defaults to `url`).
     pub public_url: Option<String>,
@@ -160,7 +163,10 @@ pub struct ServiceConfig {
     pub pid_file: Option<PathBuf>,
     /// Emit a KV-cache memory warning when launching a Flare group onto this service's `node`.
     pub warn_on_flare_overlap: bool,
-    /// Seconds to wait for the service HTTP health probe to answer after starting.
+    /// Whether Quiet Hours (`[quiet_hours].stop_services = true`) should stop this service [default: `true`].
+    /// Does not affect UPS battery shutdown, Down Fleet, or maintenance idle gates.
+    pub stop_on_quiet_hours: bool,
+    /// Seconds to wait for the service readiness probe to answer after starting.
     pub start_timeout_seconds: u64,
     /// Seconds the stop command may take.
     pub stop_timeout_seconds: u64,
@@ -186,6 +192,7 @@ impl Default for ServiceConfig {
             log: None,
             pid_file: None,
             warn_on_flare_overlap: false,
+            stop_on_quiet_hours: true,
             start_timeout_seconds: 180,
             stop_timeout_seconds: 60,
         }

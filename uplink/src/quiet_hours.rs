@@ -810,10 +810,17 @@ async fn wait_for_operation(
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ServiceUnloadFilter {
+    None,
+    QuietHoursOnly,
+    All,
+}
+
 /// Snapshot running saved Flare groups and running controllable services right before unload.
 async fn snapshot_running_workloads(
     app: &Arc<App>,
-    include_services: bool,
+    service_filter: ServiceUnloadFilter,
 ) -> Result<(Vec<String>, Vec<String>, bool), String> {
     let snap = crate::workload::snapshot_live(app, false).await?;
     if !snap.unmanageable_services.is_empty() {
@@ -823,10 +830,19 @@ async fn snapshot_running_workloads(
         );
     }
     let running_groups = snap.saved_group_names();
-    let running_services = if include_services {
-        snap.stoppable_service_ids()
-    } else {
-        Vec::new()
+    let running_services = match service_filter {
+        ServiceUnloadFilter::None => Vec::new(),
+        ServiceUnloadFilter::QuietHoursOnly => {
+            let (stop_ids, exempt_ids) = snap.quiet_hours_stoppable_service_ids();
+            if !exempt_ids.is_empty() {
+                tracing::info!(
+                    services = ?exempt_ids,
+                    "skipping quiet-hours-exempt service(s) during unload snapshot"
+                );
+            }
+            stop_ids
+        }
+        ServiceUnloadFilter::All => snap.stoppable_service_ids(),
     };
     let any_active = !snap.groups.is_empty() || !running_services.is_empty();
     Ok((running_groups, running_services, any_active))
@@ -852,8 +868,13 @@ async fn execute_unload_locked(
     }
 
     let cfg = app.quiet_hours.current_state().config;
+    let service_filter = if cfg.stop_services {
+        ServiceUnloadFilter::QuietHoursOnly
+    } else {
+        ServiceUnloadFilter::None
+    };
     let (running_saved_groups, running_services, any_active) =
-        match snapshot_running_workloads(&app, cfg.stop_services).await {
+        match snapshot_running_workloads(&app, service_filter).await {
             Ok(v) => v,
             Err(err) => {
                 app.quiet_hours.mutate_and_persist(|s| {
@@ -1381,7 +1402,7 @@ pub(crate) async fn unload_for_ups(app: &Arc<App>) -> UpsUnloadResult {
     };
 
     let (running_saved_groups, running_services, any_active) =
-        match snapshot_running_workloads(app, true).await {
+        match snapshot_running_workloads(app, ServiceUnloadFilter::All).await {
             Ok(v) => v,
             Err(err) => {
                 tracing::warn!(error = %err, "UPS outage unload probe failed");
@@ -2219,6 +2240,179 @@ mod tests {
                 .contains(&"comfy".to_owned())
         );
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn quiet_hours_honors_stop_on_quiet_hours_opt_out_while_ups_stops_all() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!(
+            "chaldea-qh-svc-optout-{}-{}",
+            std::process::id(),
+            now_millis()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // Bind two ephemeral TCP ports and drive them via flag files so stop operations verify TCP drop.
+        let p1 = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let p2 = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+
+        let flag_stop = dir.join("svc-stop.running");
+        let flag_keep = dir.join("svc-keep.running");
+        std::fs::write(&flag_stop, "1").unwrap();
+        std::fs::write(&flag_keep, "1").unwrap();
+
+        let script = dir.join("ctl");
+        std::fs::write(&script, "#!/bin/sh\nrm -f \"$1\"\nexit 0\n").unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let f1 = flag_stop.clone();
+        let f2 = flag_keep.clone();
+        let daemon = tokio::spawn(async move {
+            let mut l1 = tokio::net::TcpListener::bind(("127.0.0.1", p1)).await.ok();
+            let mut l2 = tokio::net::TcpListener::bind(("127.0.0.1", p2)).await.ok();
+            loop {
+                if !f1.exists() {
+                    drop(l1.take());
+                }
+                if !f2.exists() {
+                    drop(l2.take());
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        });
+        // Give listeners a moment to bind.
+        tokio::time::sleep(Duration::from_millis(40)).await;
+
+        let mut cfg = crate::config::Config {
+            flare: std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fake-flare"),
+            ..crate::config::Config::default()
+        };
+        cfg.quiet_hours.stop_services = true;
+        cfg.services = vec![
+            crate::config::ServiceConfig {
+                id: "svc-stop".into(),
+                name: Some("Stoppable During QH".into()),
+                kind: crate::config::ServiceKind::Tcp,
+                driver: crate::config::ServiceDriver::Command,
+                start: vec!["/bin/true".into()],
+                stop: vec![
+                    script.display().to_string(),
+                    flag_stop.display().to_string(),
+                ],
+                url: format!("tcp://127.0.0.1:{p1}"),
+                stop_on_quiet_hours: true,
+                stop_timeout_seconds: 10,
+                ..crate::config::ServiceConfig::default()
+            },
+            crate::config::ServiceConfig {
+                id: "svc-keep".into(),
+                name: Some("Quiet Exempt Daemon".into()),
+                kind: crate::config::ServiceKind::Tcp,
+                driver: crate::config::ServiceDriver::Command,
+                start: vec!["/bin/true".into()],
+                stop: vec![
+                    script.display().to_string(),
+                    flag_keep.display().to_string(),
+                ],
+                url: format!("tcp://127.0.0.1:{p2}"),
+                stop_on_quiet_hours: false,
+                stop_timeout_seconds: 10,
+                ..crate::config::ServiceConfig::default()
+            },
+        ];
+
+        let mut keys = crate::keys::Keys::open(&dir).unwrap();
+        let _ = keys.create("ops").unwrap();
+        let flare = crate::flare::Flare::cli(
+            cfg.flare.clone(),
+            None,
+            vec![(
+                "FAKE_FLARE_STATE".into(),
+                dir.join("fake-state").display().to_string(),
+            )],
+        );
+        let app = Arc::new(App::new(
+            cfg,
+            flare,
+            Arc::new(crate::metrics::Store::new()),
+            keys,
+            None,
+            dir.join("state"),
+        ));
+
+        // Probe both services into the service registry cache so they register as "ready".
+        let empty = std::collections::HashMap::new();
+        for svc in app.services.list_configs() {
+            let st = crate::services::probe_once(&svc, &empty).await;
+            assert_eq!(
+                st.state, "ready",
+                "service {} should start ready",
+                svc.config.id
+            );
+            app.services.set_status(st);
+        }
+
+        // 1. RunningWorkloads::stoppable_service_ids includes BOTH (UPS/Down Fleet/maintenance),
+        //    while quiet_hours_stoppable_service_ids filters out svc-keep.
+        let cached = crate::workload::snapshot_cached(&app);
+        let all_ids = cached.stoppable_service_ids();
+        assert!(all_ids.contains(&"svc-stop".to_owned()));
+        assert!(all_ids.contains(&"svc-keep".to_owned()));
+        let (qh_stop, qh_exempt) = cached.quiet_hours_stoppable_service_ids();
+        assert_eq!(qh_stop, vec!["svc-stop"]);
+        assert_eq!(qh_exempt, vec!["svc-keep"]);
+
+        // 2. Quiet Hours unload stops only svc-stop and excludes svc-keep from last_unloaded_services.
+        let guard = app.quiet_hours.run_lock.clone().lock_owned().await;
+        app.quiet_hours.running_now.store(true, Ordering::Relaxed);
+        let reset = ResetBoolOnDrop(app.quiet_hours.running_now.clone());
+        execute_unload_locked(
+            app.clone(),
+            guard,
+            reset,
+            Some("2026-12-14@02:00-08:00".into()),
+            Some(2_000_000_000),
+            "quiet-hours",
+        )
+        .await;
+
+        assert!(
+            !flag_stop.exists(),
+            "svc-stop must be stopped by Quiet Hours"
+        );
+        assert!(
+            flag_keep.exists(),
+            "svc-keep must stay running during Quiet Hours"
+        );
+        let qh_state = app.quiet_hours.current_state();
+        assert_eq!(qh_state.last_unloaded_services, vec!["svc-stop"]);
+
+        // 3. UPS battery unload MUST still stop svc-keep despite stop_on_quiet_hours = false.
+        let ups_res = unload_for_ups(&app).await;
+        assert!(
+            !flag_keep.exists(),
+            "UPS battery unload must stop quiet-exempt service"
+        );
+        assert!(
+            ups_res.stopped_services.contains(&"svc-keep".to_owned()),
+            "UPS unload result must include svc-keep, got: {:?}",
+            ups_res.stopped_services
+        );
+
+        daemon.abort();
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

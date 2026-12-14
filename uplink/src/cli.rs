@@ -204,16 +204,16 @@ pub(crate) enum ServiceCommand {
 pub(crate) struct ServiceAddArgs {
     /// Unique service ID (lowercase letters, digits, '-' or '_').
     pub(crate) id: String,
-    /// Reachable HTTP base URL (e.g. http://192.0.2.12:8010).
+    /// Reachable endpoint URL (`http(s)://...` for http/comfy, or `tcp://<host>:<port>` for tcp).
     #[arg(long)]
     pub(crate) url: String,
     /// Lifecycle driver: docker, systemd, command, or monitor.
     #[arg(long, default_value = "docker")]
     pub(crate) driver: String,
-    /// Probe kind: http (default) or comfy.
+    /// Probe kind: http (default), comfy, or tcp.
     #[arg(long, default_value = "http")]
     pub(crate) kind: String,
-    /// Optional UI category (media, embeddings, rerank, stt, tts, ocr, vision, voice, other).
+    /// Optional UI category (media, embeddings, rerank, stt, tts, ocr, vision, voice, dev, other).
     #[arg(long)]
     pub(crate) category: Option<String>,
     /// Target Spark node name (defaults to local controller host).
@@ -246,6 +246,9 @@ pub(crate) struct ServiceAddArgs {
     /// Warn when launching a Flare model on the same node.
     #[arg(long)]
     pub(crate) warn_overlap: bool,
+    /// Exempt this service from scheduled/manual Quiet Hours unloads (UPS and Down Fleet still stop it).
+    #[arg(long)]
+    pub(crate) no_quiet_hours_stop: bool,
 }
 
 #[derive(Subcommand)]
@@ -622,14 +625,20 @@ pub(crate) fn service_cmd(
             }
             for item in list {
                 let c = &item.config;
+                let suffix = if c.stop_on_quiet_hours {
+                    ""
+                } else {
+                    "\t[quiet-exempt]"
+                };
                 println!(
-                    "{}\t{}\t{}\t{}\t{}\t{}",
+                    "{}\t{}\t{}\t{}\t{}\t{}{}",
                     c.id,
                     item.source,
                     c.driver.as_str(),
                     c.kind.as_str(),
                     services::effective_node(c),
-                    c.url
+                    c.url,
+                    suffix
                 );
             }
         }
@@ -650,6 +659,7 @@ pub(crate) fn service_cmd(
                 log,
                 health_path,
                 warn_overlap,
+                no_quiet_hours_stop,
             } = *args;
             let driver = match driver.to_ascii_lowercase().as_str() {
                 "docker" => config::ServiceDriver::Docker,
@@ -666,8 +676,11 @@ pub(crate) fn service_cmd(
             let kind = match kind.to_ascii_lowercase().as_str() {
                 "http" => config::ServiceKind::Http,
                 "comfy" => config::ServiceKind::Comfy,
+                "tcp" => config::ServiceKind::Tcp,
                 other => {
-                    return Err(format!("invalid --kind '{other}' (expected http or comfy)").into());
+                    return Err(
+                        format!("invalid --kind '{other}' (expected http, comfy, or tcp)").into(),
+                    );
                 }
             };
             let cfg = config::ServiceConfig {
@@ -686,6 +699,7 @@ pub(crate) fn service_cmd(
                 stop,
                 log,
                 warn_on_flare_overlap: warn_overlap,
+                stop_on_quiet_hours: !no_quiet_hours_stop,
                 ..config::ServiceConfig::default()
             };
             match registry.register_dynamic(cfg, true) {

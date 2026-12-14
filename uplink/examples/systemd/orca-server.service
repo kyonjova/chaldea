@@ -1,0 +1,17 @@
+[Unit]
+Description=Orca Headless Server (on-demand via Chaldea)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+# Replace <tailscale-or-lan-ip> with the address reachable by paired Orca clients.
+# Use the native Linux ARM64 headless archive (orca-server-linux-arm64.tar.gz) on DGX Spark.
+ExecStart=%h/.local/opt/orca-server/current/bin/orca serve --supervise --port 6768 --bind <tailscale-or-lan-ip> --pairing-address <tailscale-or-lan-ip>
+Restart=on-failure
+RestartSec=3
+Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+
+[Install]
+# Intentionally left disabled at boot; start and stop on demand from Chaldea.
+WantedBy=default.target

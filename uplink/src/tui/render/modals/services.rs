@@ -265,9 +265,12 @@ pub(super) fn render_services_modal(
         if let Some(s) = selected_svc {
             let mut parts = vec![
                 format!("{}{}{}", fg(t.text), s.id, RESET),
-                format!("{}{}{}", fg(t.muted), s.driver, RESET),
+                format!("{}{}/{}{}", fg(t.muted), s.kind, s.driver, RESET),
                 format!("{}{}{}", fg(t.subtext), s.url, RESET),
             ];
+            if !s.stop_on_quiet_hours {
+                parts.push(format!("{}[quiet-exempt]{}", fg(t.amber), RESET));
+            }
             if s.kind == "comfy" && s.busy {
                 parts.push(format!(
                     "{}({} act, {} q){}",

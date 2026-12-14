@@ -67,6 +67,36 @@ impl RunningWorkloads {
         ids
     }
 
+    /// Return `(stop_ids, exempt_ids)` for Quiet Hours (`[quiet_hours].stop_services = true`),
+    /// honoring per-service `stop_on_quiet_hours` while leaving UPS, Down Fleet, and maintenance
+    /// gates on the unfiltered [`Self::stoppable_service_ids`] set.
+    pub(crate) fn quiet_hours_stoppable_service_ids(&self) -> (Vec<String>, Vec<String>) {
+        let mut stop_ids =
+            Vec::with_capacity(self.stoppable_services.len() + usize::from(self.comfy_running));
+        let mut exempt_ids = Vec::new();
+        let comfy_opted_out = self
+            .stoppable_services
+            .iter()
+            .any(|svc| svc.config.id == "comfy" && !svc.config.stop_on_quiet_hours);
+        if self.comfy_running && !comfy_opted_out {
+            stop_ids.push("comfy".to_owned());
+        }
+        for svc in &self.stoppable_services {
+            if svc.config.id == "comfy" && self.comfy_running {
+                if !svc.config.stop_on_quiet_hours {
+                    exempt_ids.push(svc.config.id.clone());
+                }
+                continue;
+            }
+            if svc.config.stop_on_quiet_hours {
+                stop_ids.push(svc.config.id.clone());
+            } else {
+                exempt_ids.push(svc.config.id.clone());
+            }
+        }
+        (stop_ids, exempt_ids)
+    }
+
     pub(crate) fn has_any_stoppable_or_group(&self) -> bool {
         !self.groups.is_empty() || self.comfy_running || !self.stoppable_services.is_empty()
     }

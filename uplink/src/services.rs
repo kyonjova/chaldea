@@ -1,8 +1,9 @@
 //! Multi-node auxiliary GPU service registry (`[[service]]` + dynamic `services.json`).
 //!
 //! Supports three lifecycle drivers (`docker`, `systemd`, `command`) plus read-only `monitor`,
-//! running locally on the Orbit controller or over SSH on peer Spark nodes, with HTTP probing
-//! (`kind = "comfy"` for queue/busy awareness, or `kind = "http"` for `/health` & `/v1/models`).
+//! running locally on the Orbit controller or over SSH on peer Spark nodes, with HTTP or TCP
+//! probing (`kind = "comfy"` for queue/busy awareness, `kind = "http"` for `/health` & `/v1/models`,
+//! or `kind = "tcp"` for direct TCP connect reachability).
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
@@ -37,6 +38,7 @@ pub struct ServiceStatus {
     /// `"config"` (`uplink.toml` / `[comfy]`) or `"dynamic"` (`services.json`).
     pub source: String,
     pub warn_on_flare_overlap: bool,
+    pub stop_on_quiet_hours: bool,
     /// `"stopped"`, `"starting"`, or `"ready"`.
     pub state: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -141,6 +143,67 @@ fn is_valid_health_path(path: &str) -> bool {
         && !path.chars().any(|c| c.is_whitespace() || c.is_control())
 }
 
+/// Parse a strict `tcp://<host>:<port>` endpoint into `(host, port)`.
+///
+/// Requires the literal `tcp://` prefix, an explicit non-zero port (`1..=65535`), and no path,
+/// query, fragment, userinfo, whitespace, or control characters. Strips surrounding brackets
+/// from IPv6 literals (`tcp://[::1]:6768` -> `("::1", 6768)`) and normalizes wildcard bind
+/// addresses (`0.0.0.0` -> `127.0.0.1`, `::` -> `::1`).
+pub fn parse_tcp_url(raw: &str) -> Option<(String, u16)> {
+    if raw.bytes().any(|b| b.is_ascii_control()) {
+        return None;
+    }
+    let trimmed = raw.trim();
+    if trimmed.bytes().any(|b| b.is_ascii_whitespace()) {
+        return None;
+    }
+    let authority = trimmed.strip_prefix("tcp://")?;
+    if authority.is_empty()
+        || authority.contains('/')
+        || authority.contains('?')
+        || authority.contains('#')
+        || authority.contains('@')
+    {
+        return None;
+    }
+    let (host, port_s) = if let Some(rest) = authority.strip_prefix('[') {
+        let (h, tail) = rest.split_once(']')?;
+        let p = tail.strip_prefix(':')?;
+        let norm = if h == "::" { "::1" } else { h };
+        (norm, p)
+    } else {
+        let (h, p) = authority.rsplit_once(':')?;
+        if h.contains(':') {
+            return None;
+        }
+        let norm = if h == "0.0.0.0" || h == "*" {
+            "127.0.0.1"
+        } else {
+            h
+        };
+        (norm, p)
+    };
+    let port: u16 = port_s.parse().ok()?;
+    if port == 0 {
+        return None;
+    }
+    if host.is_empty()
+        || host.len() > 253
+        || !host
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_' | b':'))
+    {
+        return None;
+    }
+    Some((host.to_owned(), port))
+}
+
+fn is_valid_http_service_url(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    (trimmed.starts_with("http://") || trimmed.starts_with("https://"))
+        && parse_http_url(trimmed).is_some()
+}
+
 /// Validate a [`ServiceConfig`]. When `allow_command_driver` is `false` (HTTP registration),
 /// `driver = "command"` is rejected to prevent arbitrary command execution over the API.
 pub fn validate_service_config(
@@ -153,30 +216,53 @@ pub fn validate_service_config(
             "invalid service id '{id}' (use 1-64 lowercase letters, digits, '-' or '_')"
         ));
     }
-    if !(cfg.url.starts_with("http://") || cfg.url.starts_with("https://"))
-        || parse_http_url(&cfg.url).is_none()
-    {
-        return Err(format!(
-            "invalid service url '{}' (must be a valid http:// or https:// URL)",
-            cfg.url
-        ));
-    }
-    if let Some(pub_url) = &cfg.public_url
-        && parse_http_url(pub_url).is_none()
-    {
-        return Err(format!("invalid public_url '{pub_url}'"));
+    match cfg.kind {
+        ServiceKind::Tcp => {
+            if parse_tcp_url(&cfg.url).is_none() {
+                return Err(format!(
+                    "invalid service url '{}' (kind 'tcp' requires a valid tcp://<host>:<port> URL with explicit port)",
+                    cfg.url
+                ));
+            }
+            if let Some(pub_url) = &cfg.public_url
+                && !(is_valid_http_service_url(pub_url) || parse_tcp_url(pub_url).is_some())
+            {
+                return Err(format!("invalid public_url '{pub_url}'"));
+            }
+            if let Some(path) = cfg.health_path.as_deref()
+                && !path.trim().is_empty()
+            {
+                return Err(
+                    "health_path is not supported for kind 'tcp' services (omit health_path)"
+                        .into(),
+                );
+            }
+        }
+        ServiceKind::Http | ServiceKind::Comfy => {
+            if !is_valid_http_service_url(&cfg.url) {
+                return Err(format!(
+                    "invalid service url '{}' (must be a valid http:// or https:// URL)",
+                    cfg.url
+                ));
+            }
+            if let Some(pub_url) = &cfg.public_url
+                && !is_valid_http_service_url(pub_url)
+            {
+                return Err(format!("invalid public_url '{pub_url}'"));
+            }
+            if let Some(path) = cfg.health_path.as_deref()
+                && !is_valid_health_path(path)
+            {
+                return Err(format!(
+                    "invalid health_path '{path}' (must start with '/')"
+                ));
+            }
+        }
     }
     if let Some(node) = cfg.node.as_deref().map(str::trim).filter(|s| !s.is_empty())
         && !is_valid_node(node)
     {
         return Err(format!("invalid node name '{node}'"));
-    }
-    if let Some(path) = cfg.health_path.as_deref()
-        && !is_valid_health_path(path)
-    {
-        return Err(format!(
-            "invalid health_path '{path}' (must start with '/')"
-        ));
     }
     match cfg.driver {
         ServiceDriver::Docker => {
@@ -241,6 +327,7 @@ pub fn from_legacy_comfy(cfg: &ComfyConfig) -> ServiceConfig {
         log: cfg.log.clone(),
         pid_file: cfg.pid_file.clone(),
         warn_on_flare_overlap: true,
+        stop_on_quiet_hours: true,
         start_timeout_seconds: cfg.start_timeout_seconds,
         stop_timeout_seconds: cfg.stop_timeout_seconds,
     }
@@ -513,6 +600,7 @@ fn default_status(cfg: &ServiceConfig, source: &str) -> ServiceStatus {
         url: cfg.public_url.clone().unwrap_or_else(|| cfg.url.clone()),
         source: source.to_owned(),
         warn_on_flare_overlap: cfg.warn_on_flare_overlap,
+        stop_on_quiet_hours: cfg.stop_on_quiet_hours,
         state: "stopped".into(),
         latency_ms: None,
         http_status: None,
@@ -575,7 +663,7 @@ fn extract_models_from_json(text: &str) -> Vec<String> {
         .unwrap_or_default()
 }
 
-/// Probe one service once over HTTP (mapping node hostnames via `orbit_addrs` when present).
+/// Probe one service once over HTTP or TCP (mapping node hostnames via `orbit_addrs` when present).
 pub async fn probe_once(
     svc: &RegisteredService,
     orbit_addrs: &HashMap<String, String>,
@@ -584,18 +672,45 @@ pub async fn probe_once(
     let mut status = default_status(cfg, svc.source);
     status.checked_at = now_millis();
 
-    let use_https = cfg.url.starts_with("https://");
-    let Some((raw_host, port)) = parse_http_url(&cfg.url) else {
+    let use_https = cfg.url.trim().starts_with("https://");
+    let parsed_endpoint = match cfg.kind {
+        ServiceKind::Tcp => parse_tcp_url(&cfg.url),
+        ServiceKind::Http | ServiceKind::Comfy => parse_http_url(&cfg.url),
+    };
+    let Some((raw_host, port)) = parsed_endpoint else {
         status.last_error = Some(format!("invalid url '{}'", cfg.url));
         return status;
     };
-    let host = if raw_host != "127.0.0.1" && raw_host != "localhost" {
-        orbit_addrs.get(&raw_host).cloned().unwrap_or(raw_host)
+    let host = if raw_host != "127.0.0.1" && raw_host != "localhost" && raw_host != "::1" {
+        orbit_addrs
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(&raw_host))
+            .map(|(_, v)| v.clone())
+            .unwrap_or(raw_host)
     } else {
         raw_host
     };
 
     match cfg.kind {
+        ServiceKind::Tcp => {
+            let started = Instant::now();
+            let connect_res = tokio::time::timeout(
+                PROBE_TIMEOUT,
+                tokio::net::TcpStream::connect((host.as_str(), port)),
+            )
+            .await;
+            match connect_res {
+                Ok(Ok(_stream)) => {
+                    status.state = "ready".into();
+                    status.latency_ms = Some(started.elapsed().as_millis() as u64);
+                }
+                Ok(Err(_)) | Err(_) => {
+                    let starting = crate::sys::is_local_node(&status.node)
+                        && cfg.pid_file.as_deref().is_some_and(pid_alive);
+                    status.state = if starting { "starting" } else { "stopped" }.into();
+                }
+            }
+        }
         ServiceKind::Comfy => {
             match http_or_https_get(use_https, &host, port, "/system_stats").await {
                 Ok((200, body, ms)) => {
@@ -1083,5 +1198,185 @@ mod tests {
         assert_eq!(legacy.torch_vram_free, Some(16000));
         assert_eq!(legacy.running, 1);
         task.abort();
+    }
+
+    #[test]
+    fn parse_tcp_url_accepts_valid_and_rejects_invalid_endpoints() {
+        assert_eq!(
+            parse_tcp_url("tcp://127.0.0.1:6768"),
+            Some(("127.0.0.1".into(), 6768))
+        );
+        assert_eq!(
+            parse_tcp_url("  tcp://[::1]:6768  "),
+            Some(("::1".into(), 6768))
+        );
+        assert_eq!(
+            parse_tcp_url("tcp://spark-0:6768"),
+            Some(("spark-0".into(), 6768))
+        );
+        assert_eq!(
+            parse_tcp_url("tcp://0.0.0.0:6768"),
+            Some(("127.0.0.1".into(), 6768))
+        );
+        assert_eq!(parse_tcp_url("tcp://[::]:6768"), Some(("::1".into(), 6768)));
+
+        for bad in [
+            "tcp://127.0.0.1",
+            "tcp://127.0.0.1:0",
+            "tcp://127.0.0.1:70000",
+            "tcp://127.0.0.1:6768/health",
+            "tcp://127.0.0.1:6768/",
+            "tcp://127.0.0.1:6768?foo=1",
+            "tcp://127.0.0.1:6768#frag",
+            "tcp://user@127.0.0.1:6768",
+            "tcp://::1:6768",
+            "tcp://[]:6768",
+            "tcp://:6768",
+            "http://127.0.0.1:6768",
+            "TCP://127.0.0.1:6768",
+            "tcp://127.0.0.1 :6768",
+            "tcp://127.0.0.1:6768\n",
+        ] {
+            assert!(
+                parse_tcp_url(bad).is_none(),
+                "expected parse_tcp_url to reject '{bad}'"
+            );
+        }
+    }
+
+    #[test]
+    fn validates_tcp_service_config_and_enforces_http_api_restrictions() {
+        let tcp_ok = ServiceConfig {
+            id: "orca-server".into(),
+            kind: ServiceKind::Tcp,
+            driver: ServiceDriver::Systemd,
+            unit: Some("orca-server.service".into()),
+            systemd_user: true,
+            url: "tcp://127.0.0.1:6768".into(),
+            stop_on_quiet_hours: false,
+            ..ServiceConfig::default()
+        };
+        assert!(validate_service_config(&tcp_ok, false).is_ok());
+
+        // Rejects http:// for kind = "tcp".
+        let tcp_http_url = ServiceConfig {
+            url: "http://127.0.0.1:6768".into(),
+            ..tcp_ok.clone()
+        };
+        assert!(validate_service_config(&tcp_http_url, false).is_err());
+
+        // Rejects tcp:// for kind = "http" and kind = "comfy".
+        let http_tcp_url = ServiceConfig {
+            kind: ServiceKind::Http,
+            ..tcp_ok.clone()
+        };
+        assert!(validate_service_config(&http_tcp_url, false).is_err());
+        let comfy_tcp_url = ServiceConfig {
+            kind: ServiceKind::Comfy,
+            ..tcp_ok.clone()
+        };
+        assert!(validate_service_config(&comfy_tcp_url, false).is_err());
+
+        // Rejects non-empty health_path on kind = "tcp"; accepts empty or None.
+        let tcp_with_hp = ServiceConfig {
+            health_path: Some("/health".into()),
+            ..tcp_ok.clone()
+        };
+        assert!(validate_service_config(&tcp_with_hp, false).is_err());
+        let tcp_empty_hp = ServiceConfig {
+            health_path: Some("   ".into()),
+            ..tcp_ok.clone()
+        };
+        assert!(validate_service_config(&tcp_empty_hp, false).is_ok());
+
+        // Preserves HTTP API restrictions against command driver and system-level systemd.
+        let tcp_cmd = ServiceConfig {
+            driver: ServiceDriver::Command,
+            unit: None,
+            start: vec!["/usr/local/bin/orca".into()],
+            ..tcp_ok.clone()
+        };
+        assert!(validate_service_config(&tcp_cmd, false).is_err());
+        assert!(validate_service_config(&tcp_cmd, true).is_ok());
+
+        let tcp_sys_systemd = ServiceConfig {
+            systemd_user: false,
+            ..tcp_ok.clone()
+        };
+        assert!(validate_service_config(&tcp_sys_systemd, false).is_err());
+        assert!(validate_service_config(&tcp_sys_systemd, true).is_ok());
+
+        // Accepts http://, https://, and tcp:// public_url for tcp; rejects tcp:// public_url for http.
+        for pub_url in [
+            "https://orca.example.com",
+            "http://192.0.2.1:6768",
+            "tcp://192.0.2.1:6768",
+        ] {
+            let cfg = ServiceConfig {
+                public_url: Some(pub_url.into()),
+                ..tcp_ok.clone()
+            };
+            assert!(
+                validate_service_config(&cfg, false).is_ok(),
+                "expected public_url '{pub_url}' to be accepted for tcp service"
+            );
+        }
+        let http_bad_pub = ServiceConfig {
+            id: "embed".into(),
+            kind: ServiceKind::Http,
+            driver: ServiceDriver::Monitor,
+            url: "http://127.0.0.1:8010".into(),
+            public_url: Some("tcp://127.0.0.1:8010".into()),
+            ..ServiceConfig::default()
+        };
+        assert!(validate_service_config(&http_bad_pub, false).is_err());
+    }
+
+    #[tokio::test]
+    async fn probes_tcp_service_ready_stopped_and_starting_with_pid_file() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let pid_path = std::env::temp_dir().join(format!(
+            "chaldea-tcp-probe-test-{}-{}.pid",
+            std::process::id(),
+            port
+        ));
+
+        let mut svc = RegisteredService {
+            config: ServiceConfig {
+                id: "orca-server".into(),
+                name: Some("Orca Server".into()),
+                kind: ServiceKind::Tcp,
+                category: Some("dev".into()),
+                driver: ServiceDriver::Systemd,
+                unit: Some("orca-server.service".into()),
+                url: format!("tcp://127.0.0.1:{port}"),
+                stop_on_quiet_hours: false,
+                ..ServiceConfig::default()
+            },
+            source: "dynamic",
+        };
+
+        // 1. Live listener -> ready with latency_ms and no http_status.
+        let st = probe_once(&svc, &HashMap::new()).await;
+        assert_eq!(st.state, "ready");
+        assert_eq!(st.kind, "tcp");
+        assert!(!st.stop_on_quiet_hours);
+        assert!(st.latency_ms.is_some());
+        assert!(st.http_status.is_none());
+
+        // 2. Dropped listener -> stopped.
+        drop(listener);
+        let st = probe_once(&svc, &HashMap::new()).await;
+        assert_eq!(st.state, "stopped");
+        assert!(st.latency_ms.is_none());
+        assert!(st.http_status.is_none());
+
+        // 3. Closed port with live local pid_file -> starting.
+        std::fs::write(&pid_path, std::process::id().to_string()).unwrap();
+        svc.config.pid_file = Some(pid_path.clone());
+        let st = probe_once(&svc, &HashMap::new()).await;
+        assert_eq!(st.state, "starting");
+        let _ = std::fs::remove_file(&pid_path);
     }
 }

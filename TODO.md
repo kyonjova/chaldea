@@ -20,7 +20,7 @@ stream. `chaldea top` provides a Corona-inspired multi-node terminal cockpit
 over Uplink with interactive model switching, auxiliary services, benchmarks,
 theme picker, cancellation, and live log streaming.
 
-230 Rust unit/integration tests and 15 Aurora Node server/client tests pass on the
+235 Rust unit/integration tests and 15 Aurora Node server/client tests pass on the
 development machine (control tests against `uplink/tests/fake-flare` with
 `FAKE_FLARE_STATE`). Core Uplink routes,
 TLS, 4-node NVML/SSH/RDMA telemetry, 4-node passwordless cache purge, TP4
@@ -384,13 +384,19 @@ start/stop script.
         overlap-aware `[m]` modal in `chaldea top`.
       - [x] **Generalized multi-node service registry (`services.rs`, `[[service]]` + `services.json`):**
         Supports `docker`, `systemd`, `command`, and `monitor` drivers across any
-        Spark node (local or SSH), `kind = "comfy"` (busy-queue aware) and
-        `kind = "http"` (`/health` + `/v1/models` model discovery), live
+        Spark node (local or SSH), `kind = "comfy"` (busy-queue aware),
+        `kind = "http"` (`/health` + `/v1/models` model discovery), and
+        `kind = "tcp"` (bounded TCP connect readiness probe on `tcp://<host>:<port>`,
+        excluded from `:7979` OpenAI routing), per-service `stop_on_quiet_hours`
+        opt-out (exempting selected services from Quiet Hours while preserving
+        UPS, Down Fleet, and maintenance stop coverage), live
         `GET/POST/DELETE /api/services*`, `POST /api/services/{id}/{start,stop}`,
-        `GET /api/services/{id}/logs` SSE, `chaldea service list|add|rm` CLI,
+        `GET /api/services/{id}/logs` SSE, `chaldea service list|add|rm` CLI
+        (including `--kind tcp` and `--no-quiet-hours-stop`),
         node-scoped KV-cache overlap warnings, backwards-compatible `[comfy]`
         shorthand, packaged `uplink/examples/comfyui/` + multi-node `chaldea init`
-        installer, and starter compose templates under `uplink/examples/services/`.
+        installer, starter compose templates under `uplink/examples/services/`,
+        and an on-demand `uplink/examples/systemd/orca-server.service` unit template.
       - [x] **Replicated `TP2 + TP2` serving & dynamic OpenAI pass-through router (`openai.rs`, `[openai]`):**
         Optional dedicated listener (default `0.0.0.0:7979`, zero `/api/*` control routes,
         dedicated inference Bearer auth) serving live `GET /v1/models` and zero-buffering

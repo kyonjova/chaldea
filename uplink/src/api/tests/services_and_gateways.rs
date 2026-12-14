@@ -1227,3 +1227,225 @@ async fn gateway_routes_report_status_fire_sync_and_redact_config() {
     gw_task.abort();
     ta.cleanup();
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn tcp_service_dynamic_registration_legacy_deser_and_start_stop_lifecycle() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = temp_test_dir("api-tcp-svc");
+    let state_dir = dir.join("state");
+    std::fs::create_dir_all(&state_dir).unwrap();
+
+    // Pre-seed legacy services.json without `stop_on_quiet_hours` to verify backward-compatible default `true`.
+    std::fs::write(
+        state_dir.join("services.json"),
+        serde_json::to_string_pretty(&json!([{
+            "id": "legacy-http",
+            "name": "Legacy HTTP",
+            "kind": "http",
+            "driver": "monitor",
+            "node": "spark-0",
+            "url": "http://127.0.0.1:1"
+        }]))
+        .unwrap(),
+    )
+    .unwrap();
+
+    // Reserve an ephemeral port and drop the probe listener so our test driver can toggle it via flag files.
+    let probe_bind = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let tcp_port = probe_bind.local_addr().unwrap().port();
+    drop(probe_bind);
+
+    let running_flag = dir.join("tcp-svc.running");
+    let bound_flag = dir.join("tcp-svc.bound");
+    let fake_tcp_ctl = dir.join("fake-tcp-ctl");
+    std::fs::write(
+        &fake_tcp_ctl,
+        format!(
+            "#!/bin/sh\n\
+             if [ \"$1\" = \"start\" ]; then\n\
+               touch \"{}\"\n\
+               echo 'tcp daemon started'\n\
+               exit 0\n\
+             fi\n\
+             if [ \"$1\" = \"stop\" ]; then\n\
+               rm -f \"{}\"\n\
+               i=0\n\
+               while [ -f \"{}\" ] && [ $i -lt 50 ]; do\n\
+                 sleep 0.02\n\
+                 i=$((i + 1))\n\
+               done\n\
+               echo 'tcp daemon stopped'\n\
+               exit 0\n\
+             fi\n\
+             exit 1\n",
+            running_flag.display(),
+            running_flag.display(),
+            bound_flag.display(),
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&fake_tcp_ctl, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    // Background mock daemon task that binds/drops `127.0.0.1:{tcp_port}` following `running_flag`
+    // and mirrors socket state into `bound_flag` so `stop` waits synchronously like `systemctl stop`.
+    let flag_watcher = running_flag.clone();
+    let bound_watcher = bound_flag.clone();
+    let daemon_task = tokio::spawn(async move {
+        let mut active_listener: Option<tokio::net::TcpListener> = None;
+        loop {
+            let want_up = flag_watcher.exists();
+            if want_up && active_listener.is_none() {
+                if let Ok(l) = tokio::net::TcpListener::bind(("127.0.0.1", tcp_port)).await {
+                    active_listener = Some(l);
+                    let _ = std::fs::write(&bound_watcher, "1");
+                }
+            } else if !want_up && active_listener.is_some() {
+                drop(active_listener.take());
+                let _ = std::fs::remove_file(&bound_watcher);
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+    });
+
+    let ta = TestApp::builder("api-tcp-svc")
+        .dir(dir.clone())
+        .supervised_cluster(&[])
+        .with_config(|cfg| {
+            cfg.orbit_config = Some(dir.join("no-orbit.toml"));
+            cfg.topology = crate::config::TopologyConfig {
+                nodes: vec!["spark-0".into(), "spark-1".into()],
+                ..crate::config::TopologyConfig::default()
+            };
+            cfg.services.push(crate::config::ServiceConfig {
+                id: "tcp-demo".into(),
+                name: Some("TCP Demo".into()),
+                kind: crate::config::ServiceKind::Tcp,
+                category: Some("dev".into()),
+                driver: crate::config::ServiceDriver::Command,
+                start: vec![fake_tcp_ctl.display().to_string(), "start".into()],
+                stop: vec![fake_tcp_ctl.display().to_string(), "stop".into()],
+                url: format!("tcp://127.0.0.1:{tcp_port}"),
+                start_timeout_seconds: 15,
+                stop_timeout_seconds: 15,
+                stop_on_quiet_hours: false,
+                ..crate::config::ServiceConfig::default()
+            });
+        })
+        .build();
+    let (router, secret) = (ta.router.clone(), ta.key.clone());
+
+    // 1. Legacy services.json entry defaults stop_on_quiet_hours to true.
+    let (status, legacy) = get_json(&router, "/api/services/legacy-http", Some(&secret)).await;
+    assert_eq!(status, StatusCode::OK, "{legacy}");
+    assert_eq!(legacy["service"]["stop_on_quiet_hours"], true);
+    assert_eq!(legacy["config"]["stop_on_quiet_hours"], true);
+
+    // 2. POST /api/services registers dynamic kind="tcp", driver="systemd", stop_on_quiet_hours=false.
+    let (status, created) = post_json(
+        &router,
+        "/api/services",
+        &secret,
+        r#"{
+            "id": "orca-server",
+            "name": "Orca Server",
+            "kind": "tcp",
+            "category": "dev",
+            "driver": "systemd",
+            "unit": "orca-server.service",
+            "node": "spark-0",
+            "url": "tcp://127.0.0.1:6768",
+            "stop_on_quiet_hours": false
+        }"#,
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    assert_eq!(created["service"]["kind"], "tcp");
+    assert_eq!(created["service"]["driver"], "systemd");
+    assert_eq!(created["service"]["stop_on_quiet_hours"], false);
+
+    // Persisted into services.json with stop_on_quiet_hours = false.
+    let persisted: Value =
+        serde_json::from_str(&std::fs::read_to_string(state_dir.join("services.json")).unwrap())
+            .unwrap();
+    let saved_orca = persisted
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["id"] == "orca-server")
+        .expect("orca-server must be persisted in services.json");
+    assert_eq!(saved_orca["kind"], "tcp");
+    assert_eq!(saved_orca["stop_on_quiet_hours"], false);
+
+    // 3. Rejects invalid TCP payloads over HTTP (non-empty health_path, http:// URL, systemd_user=false).
+    let (status, _) = post_json(
+        &router,
+        "/api/services",
+        &secret,
+        r#"{
+            "id": "bad-hp",
+            "kind": "tcp",
+            "driver": "monitor",
+            "url": "tcp://127.0.0.1:6768",
+            "health_path": "/health"
+        }"#,
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    let (status, _) = post_json(
+        &router,
+        "/api/services",
+        &secret,
+        r#"{
+            "id": "bad-scheme",
+            "kind": "tcp",
+            "driver": "monitor",
+            "url": "http://127.0.0.1:6768"
+        }"#,
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    let (status, _) = post_json(
+        &router,
+        "/api/services",
+        &secret,
+        r#"{
+            "id": "bad-sys",
+            "kind": "tcp",
+            "driver": "systemd",
+            "unit": "orca-server.service",
+            "systemd_user": false,
+            "url": "tcp://127.0.0.1:6768"
+        }"#,
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    // 4. Start/stop lifecycle against live TCP listener transitions stopped -> ready -> stopped.
+    let (status, _) = post_json(&router, "/api/services/tcp-demo/start", &secret, "{}").await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    let op = finished(&router, &secret).await;
+    assert_eq!(op["state"], "succeeded", "{op}");
+
+    let (status, detail) =
+        get_json(&router, "/api/services/tcp-demo?refresh=1", Some(&secret)).await;
+    assert_eq!(status, StatusCode::OK, "{detail}");
+    assert_eq!(detail["service"]["state"], "ready");
+    assert!(detail["service"]["latency_ms"].is_u64());
+    assert!(detail["service"]["http_status"].is_null());
+
+    let (status, _) = post_json(&router, "/api/services/tcp-demo/stop", &secret, "{}").await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    let op = finished(&router, &secret).await;
+    assert_eq!(op["state"], "succeeded", "{op}");
+
+    let (status, detail) =
+        get_json(&router, "/api/services/tcp-demo?refresh=1", Some(&secret)).await;
+    assert_eq!(status, StatusCode::OK, "{detail}");
+    assert_eq!(detail["service"]["state"], "stopped");
+
+    daemon_task.abort();
+    ta.cleanup();
+}
