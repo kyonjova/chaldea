@@ -21,12 +21,14 @@ HyperFlare (`NVIDIA/hyperflare-inference`) focuses on high-throughput
 **autoregressive LLM, diffusion, and omni-modal serving** (Rust/Helios +
 PyTorch/Ignition CUDA-graph compiler) for NVIDIA SM103/SM120/SM121 GPUs:
 
-- **Diffusion & Omni Models:** Upstream HyperFlare (since `#952`, merged as
-  `7169a5e`, building on the `#950` / `91565ad` export pipeline) serves FLARE
-  diffusion and omni cores (`text->image`, `image+text->image`, and omni
-  generation via `/v1/images/generations` and `/v1/images/edits`). Chaldea's `:7979` OpenAI router forwards those routes
-  and synthesizes LiteLLM-compatible `/v1/model/info` capability metadata from
-  rank-0 `/v1/models`. Keep ComfyUI as an auxiliary service when you need custom
+- **Diffusion, Video & Omni Models:** Upstream HyperFlare serves FLARE
+  diffusion, video, and omni cores (`text->image`, `image+text->image` via
+  `/v1/images/generations` and `/v1/images/edits`, `text->video` and
+  `image+text->video` via async `/v1/videos*`, and omni generation). Chaldea's
+  `:7979` OpenAI router forwards those routes (including sticky `/v1/videos*`
+  job routing and HTTP `Range` content streaming) and synthesizes
+  LiteLLM-compatible `/v1/model/info` capability metadata from rank-0
+  `/v1/models`. Keep ComfyUI as an auxiliary service when you need custom
   node graphs, ControlNet/LoRA pipelines, or raw `.safetensors` checkpoints
   without a FLARE recipe.
 - **Embeddings & Cross-Encoder Rerankers:** HyperFlare does **not** serve
@@ -52,7 +54,7 @@ PyTorch/Ignition CUDA-graph compiler) for NVIDIA SM103/SM120/SM121 GPUs:
 
 | Modality | Recommended Self-Hosted Servers (ARM64 + GB10) | Typical Footprint | Health / Control Endpoints |
 |---|---|---|---|
-| **Image, Video & Audio/Music Gen** | **ComfyUI** (Flux, SDXL, Wan, LTX-Video, ACE-Step, Stable Audio, 3D nodes) — unloads weights cleanly when idle | 8–40 GiB (active), <1 GiB idle | `/system_stats`, `/queue` (busy-aware stop refusal) |
+| **Image, Video & Audio/Music Gen (Custom Graphs)** | **ComfyUI** (Flux, SDXL, Wan, LTX-Video, ACE-Step, Stable Audio, ControlNet/LoRA/3D nodes — complement to native HyperFlare `/v1/images*` & `/v1/videos*`) — unloads weights cleanly when idle | 8–40 GiB (active), <1 GiB idle | `/system_stats`, `/queue` (busy-aware stop refusal) |
 | **Text Embeddings & Reranking (Lightweight)** | **Hugging Face TEI** (`text-embeddings-inference`, Rust, `linux/arm64` CUDA) · **Infinity** · **`llama.cpp` `llama-server --embedding/--reranking`** (BGE-M3, Qwen3-Embedding, EmbeddingGemma, Nomic, Jina-Reranker) | 0.5–3 GiB | `/health`, `/v1/models`, `/v1/embeddings`, `/rerank` |
 | **Multimodal NVFP4 Embeddings & Reranking** | **vLLM pooling microservice (`--runner pooling`)** — currently the **only** officially supported engine for `nvidia/Nemotron-3.5-Embed-8B-NVFP4` and `nvidia/Nemotron-3.5-Rerank-8B-NVFP4` (see §3 below) | 6–10 GiB (capped via `--gpu-memory-utilization`) | `/health`, `/v1/models`, `/v1/embeddings`, `/v1/rerank`, `/score` |
 | **Speech-to-Text (STT) & Diarization** | **Speaches** (formerly `faster-whisper-server`, OpenAI `/v1/audio/transcriptions`) · **`whisper.cpp` server** · **WhisperX + pyannote** (word timestamps & speaker diarization) | 1–4 GiB | `/health`, `/v1/models` |

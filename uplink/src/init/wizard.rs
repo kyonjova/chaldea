@@ -124,31 +124,8 @@ pub(super) fn inspect_config_upgrade(table: &toml::Table) -> ConfigUpgradeReport
     }
 }
 
-pub(super) fn config_has_secrets(cfg: &Config) -> bool {
-    cfg.notify
-        .token
-        .as_deref()
-        .is_some_and(|t| !t.trim().is_empty())
-        || cfg.openai.api_keys.iter().any(|k| !k.trim().is_empty())
-        || cfg.gateway_hooks.iter().any(|h| {
-            h.token.as_deref().is_some_and(|t| !t.trim().is_empty()) || !h.headers.is_empty()
-        })
-}
-
-pub(super) fn write_file_with_mode(path: &Path, bytes: &[u8], mode: u32) -> io::Result<()> {
-    let mut file = fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .mode(mode)
-        .open(path)?;
-    file.write_all(bytes)?;
-    let _ = fs::set_permissions(path, fs::Permissions::from_mode(mode));
-    Ok(())
-}
-
-/// Atomically persist an upgraded `toml::Table` to `uplink.toml`, creating a permission-preserving
-/// `.bak` backup and never loosening an existing `0600` file or exposing embedded secrets.
+/// Atomically persist an upgraded `toml::Table` to `uplink.toml` with owner-only `0600`
+/// permissions inside a `0700` config directory, creating a `0600` `.bak` backup of any prior file.
 pub(super) fn save_upgraded_table(
     config_dir: &Path,
     table: &toml::Table,
@@ -159,28 +136,18 @@ pub(super) fn save_upgraded_table(
         .map_err(|e| format!("upgraded uplink.toml failed validation: {e}"))?;
     let cfg = report.config;
 
-    fs::create_dir_all(config_dir)?;
+    crate::config::ensure_private_dir_0700(config_dir)?;
     let path = config_dir.join("uplink.toml");
-    let existing_private = fs::metadata(&path)
-        .ok()
-        .is_some_and(|m| (m.permissions().mode() & 0o077) == 0);
-    let mode = if config_has_secrets(&cfg) || existing_private {
-        0o600
-    } else {
-        0o644
-    };
 
     if path.exists() {
         let backup = config_dir.join("uplink.toml.bak");
         if let Ok(old_bytes) = fs::read(&path) {
-            let _ = write_file_with_mode(&backup, &old_bytes, mode);
+            let _ = crate::config::write_atomic_bytes_0600(&backup, &old_bytes);
         }
         println!("Backed up previous config to {}", backup.display());
     }
 
-    let tmp = path.with_extension(format!("toml.tmp.{}", std::process::id()));
-    write_file_with_mode(&tmp, rendered.as_bytes(), mode)?;
-    fs::rename(&tmp, &path)?;
+    crate::config::write_atomic_bytes_0600(&path, rendered.as_bytes())?;
     Ok(cfg)
 }
 
@@ -650,7 +617,7 @@ fn upgrade_flare_update_section(
             .map(|(n, _)| n.clone())
             .filter(|n| !crate::sys::is_local_node(n))
             .collect();
-        sync_flare_update_peers(&peers, &disc.nodes);
+        sync_flare_update_peers(&peers, &disc.nodes, None);
         return Ok(true);
     }
     Ok(false)
@@ -1375,15 +1342,11 @@ fn write_fresh_config_and_tls(
     comfy_cfg: Option<RenderedComfyParams>,
     rendered_services: Vec<RenderedServiceParams>,
 ) -> Result<Option<PathBuf>, Failure> {
-    fs::create_dir_all(config_dir)?;
+    crate::config::ensure_private_dir_0700(config_dir)?;
     if config_path.exists() {
         let backup = config_dir.join("uplink.toml.bak");
-        let existing_private = fs::metadata(config_path)
-            .ok()
-            .is_some_and(|m| (m.permissions().mode() & 0o077) == 0);
-        let _ = fs::copy(config_path, &backup);
-        if existing_private {
-            let _ = fs::set_permissions(&backup, fs::Permissions::from_mode(0o600));
+        if let Ok(old_bytes) = fs::read(config_path) {
+            let _ = crate::config::write_atomic_bytes_0600(&backup, &old_bytes);
         }
         println!("Backed up previous config to {}", backup.display());
     }
@@ -1441,7 +1404,7 @@ fn write_fresh_config_and_tls(
         comfy: comfy_cfg,
         services: rendered_services,
     });
-    fs::write(config_path, rendered)?;
+    crate::config::write_atomic_bytes_0600(config_path, rendered.as_bytes())?;
     // Verify the generated TOML parses cleanly with zero unknown fields or warnings.
     Config::load_strict(config_dir)?;
     println!("Wrote {}", config_path.display());

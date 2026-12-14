@@ -410,9 +410,35 @@ pub(super) async fn get_service(
             st
         }
     };
+    let cfg = &svc.config;
+    let redacted_config = json!({
+        "id": cfg.id,
+        "name": cfg.name,
+        "kind": cfg.kind,
+        "category": cfg.category,
+        "driver": cfg.driver,
+        "node": cfg.node,
+        "url": crate::gateway::redact_url_credentials(&cfg.url),
+        "public_url": cfg
+            .public_url
+            .as_deref()
+            .map(crate::gateway::redact_url_credentials),
+        "health_path": cfg.health_path,
+        "container": cfg.container,
+        "unit": cfg.unit,
+        "systemd_user": cfg.systemd_user,
+        "has_start": !cfg.start.is_empty(),
+        "has_stop": !cfg.stop.is_empty(),
+        "has_log": cfg.log.is_some(),
+        "has_pid_file": cfg.pid_file.is_some(),
+        "warn_on_flare_overlap": cfg.warn_on_flare_overlap,
+        "stop_on_quiet_hours": cfg.stop_on_quiet_hours,
+        "start_timeout_seconds": cfg.start_timeout_seconds,
+        "stop_timeout_seconds": cfg.stop_timeout_seconds,
+    });
     Ok(Json(json!({
         "service": status,
-        "config": svc.config,
+        "config": redacted_config,
         "source": svc.source,
     })))
 }

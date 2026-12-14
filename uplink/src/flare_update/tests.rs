@@ -12,9 +12,43 @@ fn validators_reject_injection_traversal_and_bad_schemes() {
     assert!(
         validate_repo_url(
             "core_repo_url",
-            "git@github.com:kyonjova/flare-local-inference.git"
+            "git@github.com:local-inference-lab/flare-local-inference.git"
         )
         .is_ok()
+    );
+    // HIGH-1: reject embedded credentials in https:// URLs.
+    assert!(
+        validate_repo_url(
+            "core_repo_url",
+            "https://user:ghp_secret123@github.com/org/hyperflare-inference.git"
+        )
+        .is_err()
+    );
+    assert!(
+        validate_repo_url(
+            "core_repo_url",
+            "https://ghp_secret123@github.com/org/hyperflare-inference.git"
+        )
+        .is_err()
+    );
+    let legacy = FlareUpdateSettings {
+        core_repo_url: "https://user:ghp_secret@github.com/org/core.git".into(),
+        recipes_repo_url: "https://tok@github.com/org/recipes.git".into(),
+        diffusion_recipes_repo_url: "git@github.com:org/diffusion.git".into(),
+        ..FlareUpdateSettings::default()
+    };
+    let redacted = legacy.redacted();
+    assert_eq!(
+        redacted.core_repo_url,
+        "https://<redacted>@github.com/org/core.git"
+    );
+    assert_eq!(
+        redacted.recipes_repo_url,
+        "https://<redacted>@github.com/org/recipes.git"
+    );
+    assert_eq!(
+        redacted.diffusion_recipes_repo_url,
+        "git@github.com:org/diffusion.git"
     );
     assert!(validate_repo_url("core_repo_url", "file:///etc/passwd").is_err());
     assert!(validate_repo_url("core_repo_url", "https://github.com/a/b;rm -rf /").is_err());
@@ -150,7 +184,7 @@ fn built_sha_mismatch_and_remote_revision_comparison_work() {
     //    shows `core_update_available = Some(true)` even if git checkout was pulled.
     let st_stale = build_remote_revision_status(
         &unbuilt,
-        "https://github.com/kyonjova/flare-local-inference.git",
+        "https://github.com/local-inference-lab/flare-local-inference.git",
         "develop",
         Ok("bbbbbbb000000000000000000000000000000000".into()),
         Ok("ccccccc000000000000000000000000000000000".into()),
@@ -161,7 +195,7 @@ fn built_sha_mismatch_and_remote_revision_comparison_work() {
             result: Ok("1111111000000000000000000000000000000000".into()),
         }),
         Some(RemoteRepoProbe {
-            url: "https://github.com/kyonjova/hyperflare-diffusion-recipes.git",
+            url: "https://github.com/local-inference-lab/hyperflare-diffusion-recipes.git",
             branch: "main",
             scope: RecipesNodeScope::All,
             result: Ok("3333333000000000000000000000000000000000".into()),

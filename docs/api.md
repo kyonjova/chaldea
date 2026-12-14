@@ -142,7 +142,7 @@ scrape_configs:
 | Route | Method | Description |
 |---|---|---|
 | `/api/services?refresh=1` | `GET` | All configured (`[[service]]`, `[comfy]`) and dynamically registered (`services.json`) auxiliary services with live health, latency, busy queue counts, and loaded `models`. |
-| `/api/services/{id}` | `GET` | Single service live status, config, and `source` (`"config"` or `"dynamic"`). |
+| `/api/services/{id}` | `GET` | Single service live status, redacted config view (`url`/`public_url` credentials stripped; `start`/`stop`/`log`/`pid_file` summarized as `has_*` booleans), and `source` (`"config"` or `"dynamic"`). |
 | `/api/services` | `POST` | Dynamically registers a new service (`201 Created`) in `services.json`. Accepts `driver`: `"docker"`, `"systemd"` (user units only over HTTP), or `"monitor"` on known cluster nodes (rejects `"command"` and `systemd_user: false` over HTTP with `400`). |
 | `/api/services/{id}` | `DELETE` | Deregisters a dynamic service (`200`). Refuses static `uplink.toml` entries (`409`). |
 | `/api/services/{id}/start`, `/stop` | `POST` | Starts or stops any managed service locally or over SSH on its `node` (`202` operation). Refuses busy `comfy` queues unless `{"force": true}`. |

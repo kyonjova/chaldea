@@ -1,6 +1,7 @@
 use super::discover::{EnvironmentDiscovery, discover_environment, probe_version};
 use super::helpers::{
-    encode_base64, install_root_helpers_batch, peer_ssh_candidates, prompt_yes_no, write_executable,
+    encode_base64, install_root_helpers_batch, peer_ssh_candidates_with_config, prompt_yes_no,
+    write_executable,
 };
 use super::wizard::inspect_config_upgrade;
 use super::*;
@@ -746,7 +747,11 @@ pub(super) fn detect_helper_drift() -> HelperDrift {
     d
 }
 
-pub(super) fn sync_flare_update_peers(peers: &[String], orbit_nodes: &[(String, String)]) {
+pub(super) fn sync_flare_update_peers(
+    peers: &[String],
+    orbit_nodes: &[(String, String)],
+    ssh_cfg: Option<&crate::config::SshConfig>,
+) {
     let local_helper = home_dir().join(".local/bin/chaldea-flare-update");
     if let Err(e) = write_executable(&local_helper, FLARE_UPDATE_SCRIPT) {
         eprintln!(
@@ -765,21 +770,12 @@ pub(super) fn sync_flare_update_peers(peers: &[String], orbit_nodes: &[(String, 
          mv \"$HOME/.local/bin/chaldea-flare-update.tmp\" \"$HOME/.local/bin/chaldea-flare-update\"",
         b64 = shell_single_quote(&b64)
     );
+    let remote_cmd = format!("bash -c {}", shell_single_quote(&script));
     for peer in peers {
         let mut ok = false;
-        for target in peer_ssh_candidates(peer, orbit_nodes) {
-            let out = Command::new("ssh")
-                .args([
-                    "-o",
-                    "BatchMode=yes",
-                    "-o",
-                    "ConnectTimeout=5",
-                    "--",
-                    &target,
-                    "bash",
-                    "-c",
-                    &script,
-                ])
+        for target in peer_ssh_candidates_with_config(peer, orbit_nodes, ssh_cfg) {
+            let out = crate::ssh::build_peer_ssh_command(&target, &remote_cmd, 5, false)
+                .into_std()
                 .stdin(Stdio::null())
                 .output();
             if let Ok(o) = out
@@ -796,7 +792,11 @@ pub(super) fn sync_flare_update_peers(peers: &[String], orbit_nodes: &[(String, 
     }
 }
 
-pub(super) fn sync_comfy_cli_peers(peers: &[String], orbit_nodes: &[(String, String)]) {
+pub(super) fn sync_comfy_cli_peers(
+    peers: &[String],
+    orbit_nodes: &[(String, String)],
+    ssh_cfg: Option<&crate::config::SshConfig>,
+) {
     let local_comfy = home_dir().join(".local/bin/comfy");
     if let Err(e) = write_executable(&local_comfy, COMFY_CLI_SCRIPT) {
         eprintln!("  Warning: failed to update {}: {e}", local_comfy.display());
@@ -816,21 +816,12 @@ pub(super) fn sync_comfy_cli_peers(peers: &[String], orbit_nodes: &[(String, Str
          fi",
         b64 = shell_single_quote(&b64)
     );
+    let remote_cmd = format!("bash -c {}", shell_single_quote(&script));
     for peer in peers {
         let mut ok = false;
-        for target in peer_ssh_candidates(peer, orbit_nodes) {
-            let out = Command::new("ssh")
-                .args([
-                    "-o",
-                    "BatchMode=yes",
-                    "-o",
-                    "ConnectTimeout=5",
-                    "--",
-                    &target,
-                    "bash",
-                    "-c",
-                    &script,
-                ])
+        for target in peer_ssh_candidates_with_config(peer, orbit_nodes, ssh_cfg) {
+            let out = crate::ssh::build_peer_ssh_command(&target, &remote_cmd, 5, false)
+                .into_std()
                 .stdin(Stdio::null())
                 .output();
             if let Ok(o) = out
@@ -950,10 +941,10 @@ pub(super) fn run_doctor_fix(config_dir: &Path) -> Result<(), Failure> {
         )?;
     }
     if want_flare_update {
-        sync_flare_update_peers(&peers, &disc.nodes);
+        sync_flare_update_peers(&peers, &disc.nodes, Some(&cfg.ssh));
     }
     if want_comfy {
-        sync_comfy_cli_peers(&peers, &disc.nodes);
+        sync_comfy_cli_peers(&peers, &disc.nodes, Some(&cfg.ssh));
     }
     if want_spark_update {
         let out = Command::new("sudo")

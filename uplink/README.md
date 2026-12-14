@@ -246,7 +246,7 @@ Capability groups exposed under `/api/*`:
 - **Health, Config & Fleet Lease:** `/api/health`, `/api/ready`, `/api/config`, `/api/fleet/lease`, `/api/fleet/lease/break`, `/api/fleet/down`, `/api/doctor`, `/api/tools`, `/api/notify/test`, `/api/gateway`, `/api/gateway/sync`
 - **Cluster, Placements & Groups:** `/api/cluster`, `/api/cluster/placements`, `/api/cluster/purge`, `/api/groups`, `/api/groups/{name}/{start,stop,ping,logs}`, `/api/groups/{build-command,launch}`, `/api/switch`, `/api/operation`, `/api/operation/{stream,cancel}`
 - **Metrics & Observability:** `/api/metrics`, `/api/metrics/stream`, `/api/metrics/prometheus`, `/api/self-metrics`
-- **Catalog, Cores & Storage:** `/api/cores*` (`local`, `inspect-trust`, `push`, `relocate`, `remove`, `gc`), `/api/catalog/{recipes,cores,cores/inspect,inventory}`, `/api/downloads*`, `/api/models/delete`
+- **Catalog, Cores & Storage:** `/api/cores*` (`local`, `inspect-trust`, `push`, `relocate`, `remove`, `gc`), `/api/catalog/{recipes,cores,cores/inspect,inventory,ignition*}`, `/api/downloads*`, `/api/models/delete`
 - **Services, Benchmarks & Fleet Ops:** `/api/services*`, `/api/comfy*`, `/api/full/*`, `/api/benchmark*`, `/api/maintenance*`, `/api/flare-update*`, `/api/quiet-hours*`, `/api/ups`, `/api/audit*`
 
 ### Starting, stopping, switching

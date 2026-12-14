@@ -338,6 +338,15 @@ impl Maintenance {
         }
     }
 
+    pub(super) fn is_non_preemptible_active(&self) -> Option<String> {
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner
+            .current
+            .as_ref()
+            .filter(|c| c.state.is_active() && c.state != MaintState::VerifyingReboot)
+            .map(|c| format!("maintenance job {} is already running ({})", c.id, c.state))
+    }
+
     pub(super) fn begin_upgrade_job(
         &self,
         initial_state: MaintState,
@@ -345,7 +354,7 @@ impl Maintenance {
         order: Vec<String>,
         nodes: BTreeMap<String, NodeMaintState>,
         cancel_tx: watch::Sender<Option<String>>,
-        acquire_lease: impl FnOnce() -> Result<FleetLeaseGuard, MaintError>,
+        lease: FleetLeaseGuard,
     ) -> Result<MaintenanceJob, MaintError> {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(cur) = &inner.current {
@@ -362,7 +371,6 @@ impl Maintenance {
                 )));
             }
         }
-        let lease = acquire_lease()?;
         inner.next_id += 1;
         let id = inner.next_id;
         let job = MaintenanceJob {
@@ -388,8 +396,9 @@ impl Maintenance {
         &self,
         ups_emergency: bool,
         cancel_tx: watch::Sender<Option<String>>,
-        on_awaiting: impl FnOnce(&mut MaintenanceJob) -> Result<(FleetLeaseGuard, R), MaintError>,
-        on_standalone: impl FnOnce(u64) -> Result<(MaintenanceJob, FleetLeaseGuard, R), MaintError>,
+        lease: FleetLeaseGuard,
+        on_awaiting: impl FnOnce(&mut MaintenanceJob) -> Result<R, MaintError>,
+        on_standalone: impl FnOnce(u64) -> Result<(MaintenanceJob, R), MaintError>,
     ) -> Result<(MaintenanceJob, Option<MaintenanceJob>, R), MaintError> {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         // Deliberate safety trade-off: even `ups_emergency` never kills an active
@@ -426,14 +435,14 @@ impl Maintenance {
             .as_mut()
             .filter(|j| j.state == MaintState::AwaitingReboot)
         {
-            let (lease, extra) = on_awaiting(job)?;
+            let extra = on_awaiting(job)?;
             let snap = job.clone();
             inner.cancel_tx = Some(cancel_tx);
             inner.lease = Some(lease);
             Ok((snap, cancelled_verify, extra))
         } else {
             let next_id = inner.next_id + 1;
-            let (job, lease, extra) = on_standalone(next_id)?;
+            let (job, extra) = on_standalone(next_id)?;
             inner.next_id = job.id;
             inner.current = Some(job.clone());
             inner.cancel_tx = Some(cancel_tx);

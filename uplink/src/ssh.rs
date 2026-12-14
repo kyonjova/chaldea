@@ -122,7 +122,12 @@ pub fn extract_host(address: &str) -> Option<String> {
     let host = if let Some(rest) = authority.strip_prefix('[') {
         rest.split(']').next()?
     } else if let Some((h, _)) = authority.rsplit_once(':') {
-        h
+        if h.contains(':') {
+            // Bare IPv6 literal without brackets or port (e.g. `2001:db8::12`).
+            authority
+        } else {
+            h
+        }
     } else {
         authority
     };
@@ -916,5 +921,42 @@ cpu_thermal|61000||
 ";
         let (_, _, host, _) = parse_remote_probe(probe, None, None, None);
         assert_eq!(host.cpu_temp_c, Some(73.5));
+    }
+
+    #[test]
+    fn extract_host_and_rsync_remote_dest_preserve_ipv6_literals() {
+        assert_eq!(
+            extract_host("[2001:db8::12]:29801").as_deref(),
+            Some("2001:db8::12")
+        );
+        assert_eq!(
+            extract_host("2001:db8::12").as_deref(),
+            Some("2001:db8::12")
+        );
+        assert_eq!(
+            extract_host("198.51.100.12:29801").as_deref(),
+            Some("198.51.100.12")
+        );
+        assert_eq!(
+            crate::catalog::relocate::format_rsync_remote_dest(
+                "operator@2001:db8::12",
+                "/home/operator/flare-cores"
+            ),
+            "operator@[2001:db8::12]:/home/operator/flare-cores/"
+        );
+        assert_eq!(
+            crate::catalog::relocate::format_rsync_remote_dest(
+                "2001:db8::12",
+                "/home/operator/flare-cores"
+            ),
+            "[2001:db8::12]:/home/operator/flare-cores/"
+        );
+        assert_eq!(
+            crate::catalog::relocate::format_rsync_remote_dest(
+                "operator@198.51.100.12",
+                "/home/operator/flare-cores"
+            ),
+            "operator@198.51.100.12:/home/operator/flare-cores/"
+        );
     }
 }

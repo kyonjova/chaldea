@@ -93,13 +93,17 @@ fn resolve_key(
     target_url: &str,
     explicit: Option<String>,
 ) -> Result<String, Failure> {
-    if let Some(k) = explicit.filter(|s| !s.trim().is_empty()) {
-        return Ok(k);
-    }
-    if let Ok(k) = std::env::var("CHALDEA_API_KEY")
-        && !k.trim().is_empty()
+    if let Some(k) = explicit
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
     {
         return Ok(k);
+    }
+    if let Ok(k) = std::env::var("CHALDEA_API_KEY") {
+        let trimmed = k.trim();
+        if !trimmed.is_empty() {
+            return Ok(trimmed.to_owned());
+        }
     }
     // On the controller host (where `keys.toml` lives locally), auto-load or provision
     // `<config-dir>/top.key` (mode 0600) so `chaldea top` works out of the box without

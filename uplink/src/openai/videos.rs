@@ -473,33 +473,213 @@ pub(super) async fn list_videos(
     }
 
     let empty_headers = HeaderMap::new();
+    let order_str = if order_asc { "asc" } else { "desc" };
+    let cap = query.limit.map(|l| l.min(100));
+
+    // Single active video-capable replica: forward validated pagination parameters directly so
+    // deep histories (> default page size) and `has_more` are honored verbatim.
+    if targets.len() == 1 {
+        let target = &targets[0];
+        let mut qparts: Vec<String> = Vec::new();
+        if let Some(lim) = cap {
+            qparts.push(format!("limit={lim}"));
+        }
+        if query.order.as_deref().is_some_and(|s| !s.trim().is_empty()) {
+            qparts.push(format!("order={order_str}"));
+        }
+        if let Some(after) = after_cursor {
+            qparts.push(format!("after={after}"));
+        }
+        let pq = if qparts.is_empty() {
+            "/v1/videos".to_owned()
+        } else {
+            format!("/v1/videos?{}", qparts.join("&"))
+        };
+        let Ok((status, _, bytes)) =
+            fetch_json_from_target(&app, target, &Method::GET, &pq, &empty_headers).await
+        else {
+            app.openai.errors_total.fetch_add(1, Ordering::Relaxed);
+            return openai_error(
+                StatusCode::BAD_GATEWAY,
+                "server_error",
+                "upstream_unreachable",
+                "Failed to query /v1/videos from active video-capable endpoint",
+            );
+        };
+        if status == StatusCode::NOT_FOUND
+            && let Some(after) = after_cursor
+        {
+            app.openai.errors_total.fetch_add(1, Ordering::Relaxed);
+            return video_not_found(after, None);
+        }
+        if !status.is_success() {
+            app.openai.errors_total.fetch_add(1, Ordering::Relaxed);
+            return (status, [(header::CONTENT_TYPE, "application/json")], bytes).into_response();
+        }
+        let Ok(parsed) = serde_json::from_slice::<Value>(&bytes) else {
+            app.openai.errors_total.fetch_add(1, Ordering::Relaxed);
+            return openai_error(
+                StatusCode::BAD_GATEWAY,
+                "server_error",
+                "invalid_upstream_response",
+                "Active video-capable endpoint returned non-JSON /v1/videos payload",
+            );
+        };
+        let Some(items) = parsed.get("data").and_then(Value::as_array) else {
+            app.openai.errors_total.fetch_add(1, Ordering::Relaxed);
+            return openai_error(
+                StatusCode::BAD_GATEWAY,
+                "server_error",
+                "invalid_upstream_response",
+                "Active video-capable endpoint omitted 'data' array on /v1/videos",
+            );
+        };
+        let upstream_has_more = parsed
+            .get("has_more")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        app.store.touch_group_activity(&target.group);
+        let mut rows: Vec<(String, u64, Value)> = Vec::with_capacity(items.len());
+        for item in items {
+            let Some(id) = item.get("id").and_then(Value::as_str) else {
+                continue;
+            };
+            let status_s = item
+                .get("status")
+                .and_then(Value::as_str)
+                .unwrap_or("completed");
+            let created_at = item.get("created_at").and_then(Value::as_u64).unwrap_or(0);
+            app.openai.video_jobs.record(
+                id.to_owned(),
+                target.group.clone(),
+                target.url.clone(),
+                is_non_terminal_video_status(status_s),
+            );
+            rows.push((id.to_owned(), created_at, item.clone()));
+        }
+        if order_asc {
+            rows.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
+        } else {
+            rows.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| b.0.cmp(&a.0)));
+        }
+        if let Some(after) = after_cursor
+            && let Some(pos) = rows.iter().position(|(id, _, _)| id == after)
+        {
+            // Fallback when an upstream ignores `after` and returns the unfiltered list.
+            rows.drain(..=pos);
+        }
+        let mut truncated = false;
+        if let Some(lim) = cap
+            && rows.len() > lim
+        {
+            rows.truncate(lim);
+            truncated = true;
+        }
+        let has_more = truncated || upstream_has_more;
+        let first_id = rows.first().map(|(id, _, _)| id.clone());
+        let last_id = rows.last().map(|(id, _, _)| id.clone());
+        let data: Vec<Value> = rows.into_iter().map(|(_, _, val)| val).collect();
+        let body = json!({
+            "object": "list",
+            "data": data,
+            "first_id": first_id,
+            "last_id": last_id,
+            "has_more": has_more,
+        })
+        .to_string();
+        return (
+            StatusCode::OK,
+            [(header::CONTENT_TYPE, "application/json")],
+            body,
+        )
+            .into_response();
+    }
+
+    // Multiple active replicas: query each with `?limit=100&order=<order>` and paginate up to
+    // MAX_UPSTREAM_VIDEO_PAGES per replica when walking deeper cursors, capping memory & latency.
+    const MAX_UPSTREAM_VIDEO_PAGES: usize = 5;
     let futs = targets.iter().map(|target| {
         let app_ref = &app;
         let hdrs = &empty_headers;
+        let want_cursor = after_cursor.map(str::to_owned);
         async move {
-            let res =
-                fetch_json_from_target(app_ref, target, &Method::GET, "/v1/videos", hdrs).await;
-            (target, res)
+            let mut collected: Vec<Value> = Vec::new();
+            let mut seen_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
+            let mut cursor: Option<String> = None;
+            let mut ok = false;
+            let mut replica_has_more = false;
+            let mut found_after = false;
+
+            for _page in 0..MAX_UPSTREAM_VIDEO_PAGES {
+                let pq = match cursor.as_deref() {
+                    Some(c) => format!("/v1/videos?limit=100&order={order_str}&after={c}"),
+                    None => format!("/v1/videos?limit=100&order={order_str}"),
+                };
+                let Ok((status, _, bytes)) =
+                    fetch_json_from_target(app_ref, target, &Method::GET, &pq, hdrs).await
+                else {
+                    break;
+                };
+                if !status.is_success() {
+                    break;
+                }
+                let Ok(parsed) = serde_json::from_slice::<Value>(&bytes) else {
+                    break;
+                };
+                let Some(items) = parsed.get("data").and_then(Value::as_array) else {
+                    break;
+                };
+                ok = true;
+                let page_has_more = parsed
+                    .get("has_more")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let mut added_any = false;
+                let mut page_last_id: Option<String> = None;
+                for item in items {
+                    if let Some(id) = item.get("id").and_then(Value::as_str) {
+                        page_last_id = Some(id.to_owned());
+                        if want_cursor.as_deref() == Some(id) {
+                            found_after = true;
+                        }
+                        if seen_ids.insert(id.to_owned()) {
+                            collected.push(item.clone());
+                            added_any = true;
+                        }
+                    }
+                }
+                replica_has_more = page_has_more;
+                if !page_has_more || !added_any {
+                    break;
+                }
+                // Without an `after` cursor, 100 items per replica already covers the maximum
+                // allowed `limit=100` across the merged result.
+                if want_cursor.is_none()
+                    || (found_after && cap.is_some_and(|c| collected.len() > c))
+                {
+                    break;
+                }
+                let Some(next_cursor) = page_last_id.filter(|id| is_valid_video_id(id)) else {
+                    break;
+                };
+                cursor = Some(next_cursor);
+            }
+            (target, ok, collected, replica_has_more)
         }
     });
     let results = futures_util::future::join_all(futs).await;
 
     let mut any_ok = false;
+    let mut any_upstream_has_more = false;
     let mut by_id: HashMap<String, (u64, Value)> = HashMap::new();
-    for (target, res) in results {
-        let Ok((status, _, bytes)) = res else {
-            continue;
-        };
-        if !status.is_success() {
+    for (target, ok, items, replica_has_more) in results {
+        if !ok {
             continue;
         }
-        let Ok(parsed) = serde_json::from_slice::<Value>(&bytes) else {
-            continue;
-        };
-        let Some(items) = parsed.get("data").and_then(Value::as_array) else {
-            continue;
-        };
         any_ok = true;
+        if replica_has_more {
+            any_upstream_has_more = true;
+        }
         app.store.touch_group_activity(&target.group);
         for item in items {
             let Some(id) = item.get("id").and_then(Value::as_str) else {
@@ -518,7 +698,7 @@ pub(super) async fn list_videos(
             );
             by_id
                 .entry(id.to_owned())
-                .or_insert_with(|| (created_at, item.clone()));
+                .or_insert_with(|| (created_at, item));
         }
     }
 
@@ -550,10 +730,9 @@ pub(super) async fn list_videos(
         rows.drain(..=pos);
     }
 
-    let has_more = if let Some(lim) = query.limit {
-        let cap = lim.min(100);
-        if rows.len() > cap {
-            rows.truncate(cap);
+    let truncated = if let Some(lim) = cap {
+        if rows.len() > lim {
+            rows.truncate(lim);
             true
         } else {
             false
@@ -561,6 +740,7 @@ pub(super) async fn list_videos(
     } else {
         false
     };
+    let has_more = truncated || any_upstream_has_more;
 
     let first_id = rows.first().map(|(id, _, _)| id.clone());
     let last_id = rows.last().map(|(id, _, _)| id.clone());

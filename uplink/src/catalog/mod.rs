@@ -36,7 +36,7 @@ mod ignition;
 mod ignition_runner;
 mod inventory;
 mod recipes;
-mod relocate;
+pub(crate) mod relocate;
 #[cfg(test)]
 mod tests;
 mod trust;

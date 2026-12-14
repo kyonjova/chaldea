@@ -186,11 +186,7 @@ fn classify_restore_target(archive_path: &str) -> Result<(DestRoot, PathBuf, u32
         ["config", "keys.toml"] => Ok((DestRoot::Config, PathBuf::from("keys.toml"), 0o600)),
         ["config", "top.key"] => Ok((DestRoot::Config, PathBuf::from("top.key"), 0o600)),
         ["config", "tls", name] if is_safe_leaf(name) && name.ends_with(".pem") => {
-            let mode = if name.to_ascii_lowercase().contains("key") {
-                0o600
-            } else {
-                0o644
-            };
+            let mode = default_tls_pem_mode(name);
             Ok((DestRoot::Config, Path::new("tls").join(name), mode))
         }
         ["state", "services.json"] => Ok((DestRoot::State, PathBuf::from("services.json"), 0o600)),
@@ -199,6 +195,9 @@ fn classify_restore_target(archive_path: &str) -> Result<(DestRoot, PathBuf, u32
         }
         ["state", "flare-update.json"] => {
             Ok((DestRoot::State, PathBuf::from("flare-update.json"), 0o600))
+        }
+        ["state", "group-models.json"] => {
+            Ok((DestRoot::State, PathBuf::from("group-models.json"), 0o600))
         }
         ["history", name] if is_audit_filename(name) => {
             Ok((DestRoot::State, PathBuf::from(name), 0o600))
@@ -277,14 +276,21 @@ fn sync_parent_dir(path: &Path) {
     }
 }
 
+fn default_tls_pem_mode(name: &str) -> u32 {
+    match name.to_ascii_lowercase().as_str() {
+        "ca.pem" | "cert.pem" | "fullchain.pem" | "chain.pem" => 0o644,
+        _ => 0o600,
+    }
+}
+
+fn pem_contains_private_key(bytes: &[u8]) -> bool {
+    const MARKER: &[u8] = b"PRIVATE KEY";
+    bytes.windows(MARKER.len()).any(|w| w == MARKER)
+}
+
 fn create_dir_0700(dir: &Path) -> Result<(), Failure> {
     ensure_not_symlink(dir)?;
-    if !dir.exists() {
-        fs::create_dir_all(dir)?;
-        let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o700));
-    } else if !dir.is_dir() {
-        return Err(format!("{} exists and is not a directory", dir.display()).into());
-    }
+    crate::config::ensure_private_dir_0700(dir)?;
     Ok(())
 }
 
@@ -293,46 +299,9 @@ fn write_atomic_bytes(dest: &Path, bytes: &[u8], mode: u32) -> Result<(), Failur
     let parent = dest
         .parent()
         .ok_or_else(|| format!("invalid destination path {}", dest.display()))?;
-    create_dir_0700(parent)?;
-
-    let fname = dest.file_name().and_then(|s| s.to_str()).unwrap_or("file");
-    let pid = std::process::id();
-    let mut tmp = None;
-    for attempt in 0u32..64 {
-        let candidate = parent.join(format!(".{fname}.chaldea-restore-{pid}-{attempt}.tmp"));
-        match fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(mode)
-            .open(&candidate)
-        {
-            Ok(mut f) => {
-                if let Err(e) = f
-                    .write_all(bytes)
-                    .and_then(|()| f.sync_all())
-                    .and_then(|()| {
-                        fs::set_permissions(&candidate, fs::Permissions::from_mode(mode))
-                    })
-                {
-                    let _ = fs::remove_file(&candidate);
-                    return Err(format!("failed writing {}: {e}", dest.display()).into());
-                }
-                tmp = Some(candidate);
-                break;
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(e) => {
-                return Err(format!("cannot create temp file for {}: {e}", dest.display()).into());
-            }
-        }
-    }
-    let tmp = tmp.ok_or_else(|| format!("could not allocate temp file for {}", dest.display()))?;
-    if let Err(e) = fs::rename(&tmp, dest) {
-        let _ = fs::remove_file(&tmp);
-        return Err(format!("failed moving restored file to {}: {e}", dest.display()).into());
-    }
-    sync_parent_dir(dest);
-    Ok(())
+    ensure_not_symlink(parent)?;
+    crate::config::write_atomic_bytes_mode(dest, bytes, mode, true)
+        .map_err(|e| format!("failed writing {}: {e}", dest.display()).into())
 }
 
 // ---- Minimal POSIX USTAR tar encoder & strict parser -------------------------------------------
@@ -692,6 +661,12 @@ fn stage_backup_file(
                 )
                 .into());
             }
+            let mode = if archive_path.starts_with("config/tls/") && pem_contains_private_key(&data)
+            {
+                0o600
+            } else {
+                mode
+            };
             let sha256 = sha256_hex(&data);
             entries.push(StagedEntry {
                 archive_path,
@@ -747,11 +722,7 @@ pub fn run_backup(
                 .collect();
             pem_names.sort();
             for name in pem_names {
-                let mode = if name.to_ascii_lowercase().contains("key") {
-                    0o600
-                } else {
-                    0o644
-                };
+                let mode = default_tls_pem_mode(&name);
                 stage_backup_file(
                     &mut entries,
                     &mut warnings,
@@ -764,10 +735,16 @@ pub fn run_backup(
         }
     }
 
-    // 2. Persisted config-like state files (`services.json`, `quiet-hours.json`, `flare-update.json`).
+    // 2. Persisted config-like state files (`services.json`, `quiet-hours.json`,
+    //    `flare-update.json`, `group-models.json`).
     if state_dir.exists() {
         ensure_not_symlink(state_dir)?;
-        for name in ["services.json", "quiet-hours.json", "flare-update.json"] {
+        for name in [
+            "services.json",
+            "quiet-hours.json",
+            "flare-update.json",
+            "group-models.json",
+        ] {
             stage_backup_file(
                 &mut entries,
                 &mut warnings,
@@ -978,13 +955,16 @@ pub fn run_restore(
         if !seen_manifest.insert(mf.archive_path.as_str()) {
             return Err(format!("duplicate entry {:?} in backup manifest", mf.archive_path).into());
         }
-        let (root, rel, enforced_mode) = classify_restore_target(&mf.archive_path)?;
+        let (root, rel, mut enforced_mode) = classify_restore_target(&mf.archive_path)?;
         let data = parsed.remove(&mf.archive_path).ok_or_else(|| {
             format!(
                 "manifest lists {:?} which is missing from the archive",
                 mf.archive_path
             )
         })?;
+        if mf.archive_path.starts_with("config/tls/") && pem_contains_private_key(&data) {
+            enforced_mode = 0o600;
+        }
         if data.len() as u64 != mf.size {
             return Err(format!(
                 "size mismatch for {}: manifest expects {}, archive has {}",
@@ -1011,7 +991,10 @@ pub fn run_restore(
                 let _: toml::Table = toml::from_str(text)
                     .map_err(|e| format!("{} is not valid TOML: {e}", mf.archive_path))?;
             }
-            "state/services.json" | "state/quiet-hours.json" | "state/flare-update.json" => {
+            "state/services.json"
+            | "state/quiet-hours.json"
+            | "state/flare-update.json"
+            | "state/group-models.json" => {
                 let _: serde_json::Value = serde_json::from_slice(&data)
                     .map_err(|e| format!("{} is not valid JSON: {e}", mf.archive_path))?;
             }
@@ -1131,6 +1114,21 @@ pub fn run_restore(
             snapshotted += 1;
         }
         backup_dir = Some(bak_root);
+    }
+
+    // Ensure top-level config/state directories exist with strict `0700` permissions before writing
+    // nested entries (e.g., `config/tls/*.pem` on a fresh host).
+    if plan
+        .iter()
+        .any(|(_, root, _, _, _, _)| matches!(root, DestRoot::Config))
+    {
+        create_dir_0700(config_dir)?;
+    }
+    if plan
+        .iter()
+        .any(|(_, root, _, _, _, _)| matches!(root, DestRoot::State))
+    {
+        create_dir_0700(state_dir)?;
     }
 
     // Atomically write every verified file with strict permissions; on partial failure report
@@ -1604,6 +1602,112 @@ mod tests {
         .unwrap_err()
         .to_string();
         assert!(err.contains("symlink"), "{err}");
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn backup_restore_protects_custom_tls_private_keys_tightens_dirs_and_includes_group_models() {
+        let root =
+            std::env::temp_dir().join(format!("chaldea-backup-perms-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let src_cfg = root.join("src-cfg");
+        let src_state = root.join("src-state");
+        fs::create_dir_all(src_cfg.join("tls")).unwrap();
+        fs::create_dir_all(&src_state).unwrap();
+
+        fs::write(src_cfg.join("uplink.toml"), "listen = \"127.0.0.1:7575\"\n").unwrap();
+        // Custom-named TLS private key without "key" in the filename + a public cert.
+        fs::write(
+            src_cfg.join("tls/priv.pem"),
+            "-----BEGIN PRIVATE KEY-----\nSECRET\n-----END PRIVATE KEY-----\n",
+        )
+        .unwrap();
+        fs::write(
+            src_cfg.join("tls/ca.pem"),
+            "-----BEGIN CERTIFICATE-----\nPUBLIC\n-----END CERTIFICATE-----\n",
+        )
+        .unwrap();
+        fs::write(
+            src_state.join("group-models.json"),
+            r#"{"ds41f":{"model_id":"DeepSeek-V4.1-Flash"}}"#,
+        )
+        .unwrap();
+
+        let archive = root.join("backup.tar.gz");
+        run_backup(
+            &src_cfg,
+            &src_state,
+            BackupOptions {
+                output: Some(archive.clone()),
+                include_history: false,
+                force: false,
+            },
+        )
+        .unwrap();
+
+        // Pre-create target dirs with loose 0755 permissions to verify restore tightens them to 0700.
+        let dst_cfg = root.join("dst-cfg");
+        let dst_state = root.join("dst-state");
+        fs::create_dir_all(&dst_cfg).unwrap();
+        fs::create_dir_all(&dst_state).unwrap();
+        fs::set_permissions(&dst_cfg, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::set_permissions(&dst_state, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let report = run_restore(
+            &dst_cfg,
+            &dst_state,
+            None,
+            RestoreOptions {
+                archive,
+                force: false,
+                dry_run: false,
+            },
+        )
+        .unwrap();
+        assert!(
+            report
+                .restored_files
+                .contains(&"config/tls/priv.pem".to_owned())
+        );
+        assert!(
+            report
+                .restored_files
+                .contains(&"state/group-models.json".to_owned())
+        );
+
+        assert_eq!(
+            fs::metadata(&dst_cfg).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        assert_eq!(
+            fs::metadata(&dst_state).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        assert_eq!(
+            fs::metadata(dst_cfg.join("tls/priv.pem"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+        assert_eq!(
+            fs::metadata(dst_cfg.join("tls/ca.pem"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o644
+        );
+        assert_eq!(
+            fs::metadata(dst_state.join("group-models.json"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
 
         let _ = fs::remove_dir_all(&root);
     }

@@ -81,6 +81,7 @@ chaldea doctor
   - `~/.local/state/chaldea/services.json`
   - `~/.local/state/chaldea/quiet-hours.json` (live Quiet Hours overrides saved via API/Aurora)
   - `~/.local/state/chaldea/flare-update.json` (live Fleet HyperFlare fork/branch defaults saved via API/Aurora)
+  - `~/.local/state/chaldea/group-models.json` (persisted dormant hotswap model-ID & modality metadata)
   - `audit.jsonl` (rotates at 5 MiB into `.1`..`.3`, pruned after 90 days by
     default; `GET /api/audit` reads across rotated files seamlessly)
   - `benchmarks/bench-<timestamp>-<id>.json` (pruned to last 50 files / 90 days
@@ -116,7 +117,7 @@ chmod 600 ~/.config/chaldea/keys.toml ~/.config/chaldea/tls/key.pem
 - **Offline backup & validated restore (mode `0600` `.tar.gz`):**
   ```sh
   # Back up ~/.config/chaldea/ (uplink.toml, keys.toml, top.key, tls/*.pem)
-  # plus persisted config-like state JSONs (services, quiet-hours, flare-update):
+  # plus persisted config-like state JSONs (services, quiet-hours, flare-update, group-models):
   chaldea backup -o ~/chaldea-backup.tar.gz
 
   # Include audit.jsonl* logs and saved Astrolabe benchmark reports:

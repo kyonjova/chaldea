@@ -1329,8 +1329,27 @@ impl Config {
 static ATOMIC_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
 /// Ensure a private Chaldea state/config directory exists with owner-only `0700` permissions.
+/// Refuses to follow a symlink at `dir` and unconditionally tightens existing directories to `0700`.
 pub(crate) fn ensure_private_dir_0700(dir: &Path) -> std::io::Result<()> {
-    fs::create_dir_all(dir)?;
+    match fs::symlink_metadata(dir) {
+        Ok(m) if m.file_type().is_symlink() => {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("refusing to follow symlink directory {}", dir.display()),
+            ));
+        }
+        Ok(m) if !m.is_dir() => {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::AlreadyExists,
+                format!("{} exists and is not a directory", dir.display()),
+            ));
+        }
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            fs::create_dir_all(dir)?;
+        }
+        Err(e) => return Err(e),
+    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -1339,34 +1358,64 @@ pub(crate) fn ensure_private_dir_0700(dir: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
-/// Atomically persist raw `bytes` to `path` with owner-only `0600` permissions (created with
-/// `0600` from the start using `O_EXCL` on a unique sibling temp file so there is no
-/// world-readable window and concurrent writers never collide).
-pub(crate) fn write_atomic_bytes_0600(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    if let Some(parent) = path.parent() {
-        ensure_private_dir_0700(parent)?;
+/// Atomically persist raw `bytes` to `path` with explicit Unix `mode` (created with `mode` from
+/// the start using `O_EXCL` on a unique sibling temp file so there is no world-readable window and
+/// concurrent writers never collide). When `private_parent` is true, the parent directory is
+/// created/tightened to `0700` via [`ensure_private_dir_0700`].
+pub(crate) fn write_atomic_bytes_mode(
+    path: &Path,
+    bytes: &[u8],
+    mode: u32,
+    private_parent: bool,
+) -> std::io::Result<()> {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        if private_parent {
+            ensure_private_dir_0700(parent)?;
+        } else {
+            fs::create_dir_all(parent)?;
+        }
     }
     let file_name = path
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or("state.tmp");
-    let seq = ATOMIC_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp = path.with_file_name(format!(".{file_name}.tmp.{}.{seq}", std::process::id()));
+    let pid = std::process::id();
 
-    #[cfg(unix)]
-    let mut file = {
-        use std::os::unix::fs::OpenOptionsExt;
-        fs::OpenOptions::new()
+    let mut opened: Option<(PathBuf, fs::File)> = None;
+    for _ in 0..64 {
+        let seq = ATOMIC_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let candidate = path.with_file_name(format!(".{file_name}.tmp.{pid}.{seq}"));
+        #[cfg(unix)]
+        let res = {
+            use std::os::unix::fs::OpenOptionsExt;
+            fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(mode)
+                .open(&candidate)
+        };
+        #[cfg(not(unix))]
+        let res = fs::OpenOptions::new()
             .write(true)
             .create_new(true)
-            .mode(0o600)
-            .open(&tmp)?
-    };
-    #[cfg(not(unix))]
-    let mut file = fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&tmp)?;
+            .open(&candidate);
+        match res {
+            Ok(file) => {
+                opened = Some((candidate, file));
+                break;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    let (tmp, mut file) = opened.ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            format!("could not allocate temp file for {}", path.display()),
+        )
+    })?;
 
     let write_res = file.write_all(bytes).and_then(|()| file.sync_all());
     drop(file);
@@ -1377,7 +1426,10 @@ pub(crate) fn write_atomic_bytes_0600(path: &Path, bytes: &[u8]) -> std::io::Res
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
+        if let Err(err) = fs::set_permissions(&tmp, fs::Permissions::from_mode(mode)) {
+            let _ = fs::remove_file(&tmp);
+            return Err(err);
+        }
     }
     if let Err(err) = fs::rename(&tmp, path) {
         let _ = fs::remove_file(&tmp);
@@ -1385,11 +1437,18 @@ pub(crate) fn write_atomic_bytes_0600(path: &Path, bytes: &[u8]) -> std::io::Res
     }
     #[cfg(unix)]
     if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
         && let Ok(dir) = fs::File::open(parent)
     {
         let _ = dir.sync_all();
     }
     Ok(())
+}
+
+/// Atomically persist raw `bytes` to `path` with owner-only `0600` permissions inside a `0700`
+/// parent directory.
+pub(crate) fn write_atomic_bytes_0600(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    write_atomic_bytes_mode(path, bytes, 0o600, true)
 }
 
 /// Atomically persist `value` as pretty JSON to `path` with mode `0600`.

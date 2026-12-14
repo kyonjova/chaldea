@@ -51,8 +51,8 @@ on `spark-0` by the operator.
    `controller.key` strictly in-memory for read-only status/metrics queries.
 4. **Command structure follows `flare` and `flare orbit`.** The binary is
    `chaldea`, with `uplink` (foreground, `--detach`, `stop`, `status`), `top`,
-   `init`, `config`, `doctor`, `tls`, `key`, `service`, `update`, and
-   `uninstall`. `uplink/examples/systemd/chaldea-uplink.service` provides an
+   `init`, `config`, `doctor`, `tls`, `key`, `service`, `backup`, `restore`,
+   `update`, and `uninstall`. `uplink/examples/systemd/chaldea-uplink.service` provides an
    optional systemd user unit. The default port is 7575, bound to loopback
    unless configured otherwise.
 5. **Authentication is a scoped API key.** `chaldea key new NAME [--scope read|control|admin] [--expires-in DUR]`
@@ -213,6 +213,5 @@ roughly SIZE minus 96 GiB being smaller than free memory minus 102 GiB.
 
 ## Later
 
-- Optional allowlisted Ignition job runner with live SSE logs.
 - Optional Quiet Hours deep-sleep (graceful Spark shutdown + UPS/WOL wake on
   schedule) for hardware setups that tolerate power-cycling.

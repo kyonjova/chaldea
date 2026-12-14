@@ -632,6 +632,11 @@ fn validate_and_append_extra_args(extra: &[String], args: &mut Vec<String>) -> R
         "--publisher-keys",
         "--dangerously-accept-publisher",
         "--dangerously-approve-key",
+        "--orbit-file",
+        "--key-file",
+        "--config",
+        "--help",
+        "--version",
     ];
     let mut expect_value_allowed = false;
     for raw in extra {
@@ -683,4 +688,31 @@ fn validate_and_append_extra_args(extra: &[String], args: &mut Vec<String>) -> R
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn extra_args_rejects_orbit_config_and_info_flags() {
+        for flag in [
+            "--orbit-file=/tmp/other.toml",
+            "--key-file=/tmp/other.key",
+            "--config=/tmp/other.toml",
+            "--help",
+            "--version",
+        ] {
+            let mut out = Vec::new();
+            assert!(
+                validate_and_append_extra_args(&[flag.to_owned()], &mut out).is_err(),
+                "expected '{flag}' to be rejected"
+            );
+        }
+        let mut ok_out = Vec::new();
+        assert!(
+            validate_and_append_extra_args(&["--max-concurrency".into(), "16".into()], &mut ok_out)
+                .is_ok()
+        );
+    }
 }

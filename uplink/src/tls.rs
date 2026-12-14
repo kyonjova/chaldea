@@ -5,10 +5,7 @@
 //! (`chaldea top`, `chaldea uplink status`) verify against the Mozilla root bundle plus an
 //! optional `--ca-cert` PEM trust anchor.
 
-use std::fs;
-use std::io::Write as _;
 use std::net::SocketAddr;
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -298,29 +295,13 @@ pub fn generate_self_signed(
     let cert_pem = leaf_cert.pem();
     let key_pem = leaf_key.serialize_pem();
 
-    fs::DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
-        .create(&tls_dir)?;
-    fs::set_permissions(&tls_dir, fs::Permissions::from_mode(0o700))?;
+    crate::config::ensure_private_dir_0700(config_dir)?;
+    crate::config::ensure_private_dir_0700(&tls_dir)?;
 
     // Write key atomically with 0600 before replacing any existing key file.
-    let tmp_key = tls_dir.join(format!(".key.pem.tmp.{}", std::process::id()));
-    let _ = fs::remove_file(&tmp_key);
-    {
-        let mut file = fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&tmp_key)?;
-        file.write_all(key_pem.as_bytes())?;
-        file.sync_all()?;
-    }
-    fs::rename(&tmp_key, &key_path)?;
-    fs::write(&ca_path, ca_pem.as_bytes())?;
-    fs::set_permissions(&ca_path, fs::Permissions::from_mode(0o644))?;
-    fs::write(&cert_path, cert_pem.as_bytes())?;
-    fs::set_permissions(&cert_path, fs::Permissions::from_mode(0o644))?;
+    crate::config::write_atomic_bytes_0600(&key_path, key_pem.as_bytes())?;
+    crate::config::write_atomic_bytes_mode(&ca_path, ca_pem.as_bytes(), 0o644, true)?;
+    crate::config::write_atomic_bytes_mode(&cert_path, cert_pem.as_bytes(), 0o644, true)?;
 
     Ok(GeneratedCert {
         ca_path,
@@ -339,6 +320,8 @@ mod tests {
     use crate::flare::Flare;
     use crate::keys::Keys;
     use crate::tui::client::UplinkClient;
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
 
     #[tokio::test(flavor = "multi_thread")]
     async fn self_signed_cert_serves_https_and_enforces_ca_verification() {

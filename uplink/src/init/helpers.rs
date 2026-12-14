@@ -104,11 +104,7 @@ pub(super) fn render_spark_update_sudoers(user: &str) -> Result<String, Failure>
 }
 
 pub(super) fn write_executable(path: &Path, content: &str) -> Result<(), Failure> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    fs::write(path, content)?;
-    fs::set_permissions(path, fs::Permissions::from_mode(0o755))?;
+    crate::config::write_atomic_bytes_mode(path, content.as_bytes(), 0o755, false)?;
     Ok(())
 }
 
@@ -183,17 +179,27 @@ pub(super) fn install_root_helpers_local(
     result
 }
 
+pub(super) fn peer_ssh_candidates_with_config(
+    peer: &str,
+    orbit_nodes: &[(String, String)],
+    ssh_cfg: Option<&crate::config::SshConfig>,
+) -> Vec<String> {
+    let mut orbit_addrs = std::collections::HashMap::new();
+    for (name, addr) in orbit_nodes {
+        if let Some(host) = crate::ssh::extract_host(addr) {
+            orbit_addrs.insert(name.clone(), host);
+        }
+    }
+    let default_cfg = crate::config::SshConfig::default();
+    let cfg = ssh_cfg.unwrap_or(&default_cfg);
+    crate::ssh::candidate_targets(peer.trim(), cfg, &orbit_addrs)
+        .into_iter()
+        .filter(|t| !t.is_empty() && !t.starts_with('-'))
+        .collect()
+}
+
 pub(super) fn peer_ssh_candidates(peer: &str, orbit_nodes: &[(String, String)]) -> Vec<String> {
-    let mut out = Vec::new();
-    let trimmed = peer.trim();
-    if !trimmed.is_empty() && !trimmed.starts_with('-') {
-        out.push(trimmed.to_owned());
-    }
-    let mapped = orbit_host_for_node(orbit_nodes, trimmed);
-    if !mapped.is_empty() && !mapped.starts_with('-') && !out.contains(&mapped) {
-        out.push(mapped);
-    }
-    out
+    peer_ssh_candidates_with_config(peer, orbit_nodes, None)
 }
 
 /// Install one or more root-owned helpers + `visudo`-verified sudoers drop-ins on a peer Spark
@@ -504,18 +510,10 @@ pub(super) fn parse_node_selection(
 }
 
 pub(super) fn orbit_host_for_node(nodes: &[(String, String)], node: &str) -> String {
-    if let Some((_, addr)) = nodes.iter().find(|(n, _)| n == node) {
-        let trimmed = addr.trim();
-        if !trimmed.is_empty() {
-            // Strip `:port` from IPv4/hostname addresses like `198.51.100.12:7770`.
-            if let Some((host, port)) = trimmed.rsplit_once(':')
-                && !host.is_empty()
-                && port.bytes().all(|b| b.is_ascii_digit())
-            {
-                return host.trim_matches(|c| c == '[' || c == ']').to_owned();
-            }
-            return trimmed.to_owned();
-        }
+    if let Some((_, addr)) = nodes.iter().find(|(n, _)| n == node)
+        && let Some(host) = crate::ssh::extract_host(addr)
+    {
+        return host;
     }
     node.to_owned()
 }

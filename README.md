@@ -21,13 +21,13 @@ the fleet on UPS battery events; and keep every node updated safely.
   **`chaldea top`** Corona-inspired terminal cockpit (4-Spark ultra-compact
   layout, `[v]` multi-node services modal, `[d]` graceful drain, `[VIDEO]` /
   `[DIFFUSION]` / `[OMNI]` telemetry, UPS wall-power header pill, `!RDMA DOWN`,
-  `!RDMA ERR/RETX`, and `OOM (137)` alerts). **237 Rust tests passing.**
+  `!RDMA ERR/RETX`, and `OOM (137)` alerts). **243 Rust tests passing.**
 - **`aurora/`** — Responsive desktop & mobile web dashboard (**4.8 MiB**
   compiled `adapter-node` bundle; SvelteKit + Tailwind CSS v4 + uPlot, Docker
   Compose ready with `.env.example`) backed by Uplink's HTTP & SSE API with
   first-run single-admin auth, dry-run confirmation previews, stacked parallel
   Ignition build cards, Down Fleet bar, and optional server-side NUT UPS power
-  controls. **17 Aurora tests passing.**
+  controls. **21 Aurora tests passing.**
 
 ---
 
@@ -158,8 +158,8 @@ To try `chaldea top` without a cluster, run `chaldea top --demo`.
 | Uplink daemon RSS — idle (`VmRSS` / `RssAnon`) | 13.2 MiB / 1.2 MiB (4 threads) | Measured single run, 0 SSE clients |
 | Uplink daemon RSS — active (`VmRSS` / `RssAnon`) | 16.3 MiB / 1.8 MiB (7 threads) | Measured single run, 2 SSE subscribers + 2 Hz API polling (~0.3% CPU) |
 | Uplink daemon RSS — 4-Spark GB10 ring, 1 h history | ~20–28 MiB steady-state RSS | Estimated from 1 h ring capacity + `RssFile` (**unmeasured on Spark hardware**) |
-| Aurora production bundle (`aurora/build`) | 4.8 MiB | Measured `npm run build` (`adapter-node`) |
-| Automated tests (`uplink` + `aurora`) | 237 Rust + 17 Aurora tests | Measured via `cargo test` & `npm --prefix aurora test` |
+| Aurora production bundle (`aurora/build`) | 4.8 MiB | Measured `pnpm --dir aurora build` (`adapter-node`) |
+| Automated tests (`uplink` + `aurora`) | 243 Rust + 21 Aurora tests | Measured via `cargo test` & `pnpm --dir aurora test` |
 
 <p align="center">
   <img src="docs/images/chaldea-top.svg" alt="Chaldea top terminal cockpit (midnight theme)" width="100%" />

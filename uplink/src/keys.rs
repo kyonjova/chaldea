@@ -5,8 +5,7 @@
 //! configuration directory, apart from the hand-edited `uplink.toml`.
 
 use std::fs;
-use std::io::Write;
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
@@ -309,31 +308,10 @@ impl Keys {
     }
 
     fn save(&mut self) -> Result<(), Failure> {
-        if let Some(parent) = self.path.parent() {
-            fs::create_dir_all(parent)?;
-        }
         let text = toml::to_string(&RawStored {
             key: self.entries.iter().map(Entry::to_raw).collect(),
         })?;
-        let mut nonce = [0u8; 8];
-        getrandom::fill(&mut nonce)
-            .map_err(|error| format!("cannot read random bytes: {error}"))?;
-        let temporary =
-            self.path
-                .with_extension(format!("toml.{}.{}.tmp", std::process::id(), hex(&nonce)));
-        let mut file = fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&temporary)?;
-        if let Err(error) = file
-            .write_all(text.as_bytes())
-            .and_then(|()| file.sync_all())
-            .and_then(|()| fs::rename(&temporary, &self.path))
-        {
-            let _ = fs::remove_file(&temporary);
-            return Err(error.into());
-        }
+        crate::config::write_atomic_bytes_0600(&self.path, text.as_bytes())?;
         self.stamp = fs::metadata(&self.path).ok().map(|m| stamp_of(&m));
         Ok(())
     }
@@ -536,22 +514,9 @@ pub fn read_local_top_key(directory: &Path) -> Option<String> {
 
 /// Write a client API key to `<config-dir>/top.key` with owner-only `0600` permissions.
 fn write_local_top_key(directory: &Path, secret: &str) -> Result<(), Failure> {
-    use std::io::Write;
-    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-
-    fs::create_dir_all(directory)?;
     let path = local_top_key_path(directory);
-    let tmp = directory.join(format!("top.key.tmp.{}", std::process::id()));
-    let mut file = fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .mode(0o600)
-        .open(&tmp)?;
-    writeln!(file, "{secret}")?;
-    file.sync_all()?;
-    let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
-    fs::rename(&tmp, &path)?;
+    let body = format!("{secret}\n");
+    crate::config::write_atomic_bytes_0600(&path, body.as_bytes())?;
     Ok(())
 }
 

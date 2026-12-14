@@ -315,6 +315,7 @@ pub(super) fn verify_phase_args(spec: &VerifyPhaseSpec<'_>, role: MaintRole) -> 
 }
 
 async fn audit_flare_update(app: &App, job: &FlareUpdateJob, event: &str) {
+    let redacted_core_url = crate::gateway::redact_url_credentials(&job.target.core_repo_url);
     app.record_audit(
         "maintenance",
         json!({
@@ -324,7 +325,7 @@ async fn audit_flare_update(app: &App, job: &FlareUpdateJob, event: &str) {
             "state": job.state,
             "key": job.requested_by,
             "nodes": job.order,
-            "core_repo_url": job.target.core_repo_url,
+            "core_repo_url": redacted_core_url,
             "core_branch": job.target.core_branch,
             "pinned_core_sha": job.target.pinned_core_sha,
             "recipes_branch": job.target.recipes_branch,
@@ -494,6 +495,15 @@ pub async fn start_update(
     };
 
     let (cancel_tx, cancel_rx) = watch::channel(None);
+    // Acquire FleetLease before locking `flare_update.inner` (Invariant 1 lock hierarchy).
+    let lease = app
+        .fleet_lease
+        .try_acquire(
+            "flare_update",
+            format!("HyperFlare update ({})", target.core_branch),
+        )
+        .map_err(|h| MaintError::Conflict(format!("fleet is busy: {} ({})", h.owner, h.reason)))?;
+    crate::maint::ensure_no_active_ignition(app, req.force, "updating HyperFlare")?;
     let job = {
         let mut guard = app
             .flare_update
@@ -505,16 +515,6 @@ pub async fn start_update(
                 "a fleet HyperFlare update job is already active".into(),
             ));
         }
-        let lease = app
-            .fleet_lease
-            .try_acquire(
-                "flare_update",
-                format!("HyperFlare update ({})", target.core_branch),
-            )
-            .map_err(|h| {
-                MaintError::Conflict(format!("fleet is busy: {} ({})", h.owner, h.reason))
-            })?;
-        crate::maint::ensure_no_active_ignition(app, req.force, "updating HyperFlare")?;
         let id = guard.next_id;
         guard.next_id += 1;
         let job = FlareUpdateJob {

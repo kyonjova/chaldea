@@ -148,16 +148,19 @@ pub(crate) fn run_self_update(config_dir: &Path, args: UpdateArgs) -> Result<(),
     }
 
     let manifest = repo.join("uplink/Cargo.toml");
+    let target_dir = repo.join("uplink/target");
     println!("Building release binary ({})...", manifest.display());
     let build_status = std::process::Command::new("cargo")
-        .args(["build", "--release", "--manifest-path"])
+        .args(["build", "--release", "--locked", "--manifest-path"])
         .arg(&manifest)
+        .arg("--target-dir")
+        .arg(&target_dir)
         .status()?;
     if !build_status.success() {
-        return Err("cargo build --release failed".into());
+        return Err("cargo build --release --locked failed".into());
     }
 
-    let built_bin = repo.join("uplink/target/release/chaldea");
+    let built_bin = target_dir.join("release/chaldea");
     if !built_bin.is_file() {
         return Err(format!("expected built binary at {}", built_bin.display()).into());
     }

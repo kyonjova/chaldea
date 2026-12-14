@@ -167,10 +167,10 @@ pub(super) async fn stream_maintenance(
 pub(super) async fn get_flare_update(State(app): State<Arc<App>>) -> Json {
     let (config, job, parity) = app.flare_update.snapshot();
     Json(json!({
-        "config": config,
+        "config": config.redacted(),
         "helper_installed": app.flare_update.helper_installed(),
-        "job": job,
-        "parity": parity,
+        "job": job.map(|j| j.redacted()),
+        "parity": parity.map(|p| p.redacted()),
     }))
 }
 
@@ -185,20 +185,21 @@ pub(super) async fn update_flare_update_config(
         .flare_update
         .update_settings(req)
         .map_err(|e| ApiError(StatusCode::BAD_REQUEST, e))?;
+    let saved_redacted = saved.redacted();
     app.record_audit(
         "maintenance",
         json!({
             "event": "flare_update_config_updated",
             "key": key,
-            "core_repo_url": saved.core_repo_url,
-            "core_branch": saved.core_branch,
-            "update_recipes": saved.update_recipes,
-            "recipes_nodes": saved.recipes_nodes.as_str(),
-            "recipes_branch": saved.recipes_branch,
+            "core_repo_url": saved_redacted.core_repo_url,
+            "core_branch": saved_redacted.core_branch,
+            "update_recipes": saved_redacted.update_recipes,
+            "recipes_nodes": saved_redacted.recipes_nodes.as_str(),
+            "recipes_branch": saved_redacted.recipes_branch,
         }),
     )
     .await;
-    Ok(Json(json!({ "config": saved })))
+    Ok(Json(json!({ "config": saved_redacted })))
 }
 
 pub(super) async fn start_flare_update(
@@ -208,7 +209,7 @@ pub(super) async fn start_flare_update(
 ) -> Result<(StatusCode, Json), ApiError> {
     let req: StartFlareUpdateRequest = body(&bytes)?;
     let job = flare_update::start_update(&app, &key, req).await?;
-    Ok((StatusCode::ACCEPTED, Json(json!({ "job": job }))))
+    Ok((StatusCode::ACCEPTED, Json(json!({ "job": job.redacted() }))))
 }
 
 pub(super) async fn verify_flare_update(
@@ -229,7 +230,7 @@ pub(super) async fn verify_flare_update(
         ));
     }
     let parity = flare_update::verify_fleet_parity(&app, req).await?;
-    Ok(Json(json!({ "parity": parity })))
+    Ok(Json(json!({ "parity": parity.redacted() })))
 }
 
 pub(super) async fn cancel_flare_update(
@@ -237,7 +238,7 @@ pub(super) async fn cancel_flare_update(
     Extension(KeyName(key)): Extension<KeyName>,
 ) -> Result<(StatusCode, Json), ApiError> {
     let job = app.flare_update.cancel(&key)?;
-    Ok((StatusCode::ACCEPTED, Json(json!({ "job": job }))))
+    Ok((StatusCode::ACCEPTED, Json(json!({ "job": job.redacted() }))))
 }
 
 pub(super) async fn stream_flare_update(
@@ -247,5 +248,12 @@ pub(super) async fn stream_flare_update(
 ) -> Result<Sse<impl Stream<Item = Result<Event, Infallible>>>, ApiError> {
     let rx = app.flare_update.subscribe();
     let (_, cur_job, _) = app.flare_update.snapshot();
-    sse_job_stream(&app, &key, scope, cur_job, rx, flare_update::event_to_json)
+    sse_job_stream(
+        &app,
+        &key,
+        scope,
+        cur_job.map(|j| j.redacted()),
+        rx,
+        flare_update::event_to_json,
+    )
 }

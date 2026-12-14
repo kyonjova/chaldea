@@ -279,7 +279,38 @@ pub async fn start(
     {
         let addrs = crate::ssh::load_orbit_addresses(app.config.effective_orbit_config());
         if let Some(ip) = addrs.get(&host) {
-            url = format!("http://{ip}:{port}");
+            url = format!("http://{}", crate::prom::format_host_header(ip, port));
+        }
+    }
+
+    // Refuse benchmarking while an Ignition build is active on the target group's rank nodes
+    // (or anywhere in the cluster if rank placement is unknown).
+    let active_ignition = app.catalog.ignition.active_nodes();
+    if !active_ignition.is_empty() {
+        let group_nodes: Vec<String> = ls
+            .as_ref()
+            .map(|l| {
+                l.nodes
+                    .iter()
+                    .filter(|n| n.groups.iter().any(|g| g.name == group && g.running))
+                    .map(|n| n.name.clone())
+                    .collect()
+            })
+            .unwrap_or_default();
+        let conflicting: Vec<&String> = if group_nodes.is_empty() {
+            active_ignition.iter().collect()
+        } else {
+            active_ignition
+                .iter()
+                .filter(|n| group_nodes.iter().any(|gn| gn == *n))
+                .collect()
+        };
+        if !conflicting.is_empty() {
+            let names: Vec<&str> = conflicting.iter().map(|s| s.as_str()).collect();
+            return Err(BenchError::Conflict(format!(
+                "cannot run benchmark while Ignition build is active on node(s): {}",
+                names.join(", ")
+            )));
         }
     }
 
@@ -289,6 +320,13 @@ pub async fn start(
                 "a cluster operation is currently running; wait for it to finish".into(),
             ));
         }
+        // Acquire FleetLease before locking subsystem state (Invariant 1 lock hierarchy).
+        let lease = app
+            .fleet_lease
+            .try_acquire("benchmark", format!("astrolabe on {group}"))
+            .map_err(|h| {
+                BenchError::Conflict(format!("fleet is busy: {} ({})", h.owner, h.reason))
+            })?;
         let mut state = app.bench.state.lock().unwrap_or_else(|e| e.into_inner());
         if state
             .current
@@ -299,12 +337,6 @@ pub async fn start(
                 "a benchmark is already running".into(),
             ));
         }
-        let lease = app
-            .fleet_lease
-            .try_acquire("benchmark", format!("astrolabe on {group}"))
-            .map_err(|h| {
-                BenchError::Conflict(format!("fleet is busy: {} ({})", h.owner, h.reason))
-            })?;
         let id = app.bench.next.fetch_add(1, Ordering::Relaxed) + 1;
         let run = BenchmarkRun {
             id,

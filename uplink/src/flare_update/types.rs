@@ -177,6 +177,15 @@ impl FlareUpdateSettings {
         }
         Ok(parsed)
     }
+    /// Return a copy with any embedded URL credentials redacted for safe API/audit/SSE exposure.
+    pub fn redacted(&self) -> Self {
+        let mut out = self.clone();
+        out.core_repo_url = crate::gateway::redact_url_credentials(&out.core_repo_url);
+        out.recipes_repo_url = crate::gateway::redact_url_credentials(&out.recipes_repo_url);
+        out.diffusion_recipes_repo_url =
+            crate::gateway::redact_url_credentials(&out.diffusion_recipes_repo_url);
+        out
+    }
 }
 
 impl Default for FlareUpdateSettings {
@@ -246,8 +255,13 @@ pub fn validate_repo_url(label: &str, url: &str) -> Result<String, String> {
         return Err(format!("{label} contains disallowed characters"));
     }
     if let Some(rest) = trimmed.strip_prefix("https://") {
-        let host = rest.split('/').next().unwrap_or("");
-        if host.is_empty() || !host.contains('.') || rest.len() <= host.len() + 1 {
+        let authority = rest.split('/').next().unwrap_or("");
+        if authority.contains('@') {
+            return Err(format!(
+                "{label} must not embed credentials (@) in https:// URLs — use git@ SSH deploy keys or a host Git credential helper instead"
+            ));
+        }
+        if authority.is_empty() || !authority.contains('.') || rest.len() <= authority.len() + 1 {
             return Err(format!(
                 "{label} must include a valid host and repository path"
             ));
@@ -488,6 +502,20 @@ pub struct FlareUpdateJob {
     pub nodes: BTreeMap<String, NodeFlareState>,
 }
 
+impl FlareUpdateJob {
+    /// Return a copy with any embedded repository URL credentials redacted.
+    pub fn redacted(&self) -> Self {
+        let mut out = self.clone();
+        out.target.core_repo_url =
+            crate::gateway::redact_url_credentials(&out.target.core_repo_url);
+        out.target.recipes_repo_url =
+            crate::gateway::redact_url_credentials(&out.target.recipes_repo_url);
+        out.target.diffusion_recipes_repo_url =
+            crate::gateway::redact_url_credentials(&out.target.diffusion_recipes_repo_url);
+        out
+    }
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct RemoteRevisionStatus {
     pub core_repo_url: String,
@@ -532,6 +560,26 @@ pub struct ParityReport {
     pub remote: Option<RemoteRevisionStatus>,
 }
 
+impl ParityReport {
+    /// Return a copy with any embedded repository URL credentials redacted.
+    pub fn redacted(&self) -> Self {
+        let mut out = self.clone();
+        if let Some(r) = out.remote.as_mut() {
+            r.core_repo_url = crate::gateway::redact_url_credentials(&r.core_repo_url);
+            r.upstream_core_url = crate::gateway::redact_url_credentials(&r.upstream_core_url);
+            r.recipes_repo_url = r
+                .recipes_repo_url
+                .as_deref()
+                .map(crate::gateway::redact_url_credentials);
+            r.diffusion_recipes_repo_url = r
+                .diffusion_recipes_repo_url
+                .as_deref()
+                .map(crate::gateway::redact_url_credentials);
+        }
+        out
+    }
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub(super) struct PersistedFlareState {
     #[serde(default)]
@@ -555,7 +603,7 @@ pub enum FlareUpdateEvent {
 
 pub fn event_to_json(ev: &FlareUpdateEvent) -> (&'static str, Value) {
     match ev {
-        FlareUpdateEvent::State(job) => ("state", json!(job)),
+        FlareUpdateEvent::State(job) => ("state", json!(job.redacted())),
         FlareUpdateEvent::Line {
             job,
             node,

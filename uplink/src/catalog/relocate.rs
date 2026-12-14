@@ -26,6 +26,20 @@ pub(super) fn build_remote_mkdir_cmd(remote_parent: &str) -> String {
     ])
 }
 
+/// Format an `rsync` remote destination (`[user@]host:path/`), bracketing IPv6 host literals so
+/// `rsync` does not misparse `::` as the unencrypted rsync-daemon protocol.
+pub(crate) fn format_rsync_remote_dest(ssh_host: &str, remote_parent: &str) -> String {
+    let (user_prefix, host_part) = match ssh_host.rsplit_once('@') {
+        Some((user, host)) => (format!("{user}@"), host),
+        None => (String::new(), ssh_host),
+    };
+    if host_part.contains(':') && !host_part.starts_with('[') {
+        format!("{user_prefix}[{host_part}]:{remote_parent}/")
+    } else {
+        format!("{user_prefix}{host_part}:{remote_parent}/")
+    }
+}
+
 /// Outcome of `POST /api/cores/relocate`: synchronous `200 OK` preview when `dry_run: true`,
 /// or `202 Accepted` async cancellable `DownloadJob` (streaming on `/api/downloads/stream` and
 /// holding `FleetLease` until completion/cancellation) when `dry_run: false`.
@@ -276,7 +290,7 @@ pub(super) async fn run_relocate_job(
             if let Some(by) = cancelled_by {
                 (DownloadState::Cancelled, Some(format!("cancelled by {by}")))
             } else if let Some(ssh_host) = chosen_host {
-                let remote_dest = format!("{ssh_host}:{remote_parent}/");
+                let remote_dest = format_rsync_remote_dest(&ssh_host, &remote_parent);
                 let mut cmd = Command::new(&rsync_bin);
                 cmd.args(["-a", "-s", "--info=progress2", "-e", RELOCATE_SSH_RSH, "--"])
                     .arg(&src)
@@ -630,7 +644,7 @@ pub(super) async fn relocate_local_core_with_bins(
                         warnings.push("directory walk hit preview entry/depth cap; transfer size is a lower bound".to_owned());
                     }
                     let primary_host = candidates[0].clone();
-                    let remote_dest = format!("{primary_host}:{remote_parent}/");
+                    let remote_dest = format_rsync_remote_dest(&primary_host, &remote_parent);
                     let mut commands = vec![
                         crate::util::shell_join(&[
                             "ssh".to_owned(),

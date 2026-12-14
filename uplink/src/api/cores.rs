@@ -830,8 +830,9 @@ pub(super) async fn gc_cores(
                 ),
             ));
         }
-        ensure_ignition_idle_on_nodes(&app, &valid_nodes, "prune core cache")?;
     }
+    // Always refuse GC on nodes with an active Ignition build (even default GC without --prune).
+    ensure_ignition_idle_on_nodes(&app, &valid_nodes, "garbage-collect core cache")?;
     let mut args = vec!["models".into(), "gc".into(), "--json".into()];
     if req.prune {
         args.push("--prune".into());

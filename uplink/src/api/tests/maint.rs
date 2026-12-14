@@ -314,7 +314,8 @@ async fn fleet_flare_update_routes_enforce_scopes_atomic_rollback_and_parity() {
             config.flare_update = crate::flare_update::FlareUpdateConfig {
                 enabled: true,
                 helper_cmd: vec![helper_script.to_string_lossy().into_owned()],
-                core_repo_url: "https://github.com/kyonjova/flare-local-inference.git".into(),
+                core_repo_url: "https://github.com/local-inference-lab/flare-local-inference.git"
+                    .into(),
                 core_branch: "develop".into(),
                 skip_ls_remote: true,
                 ..crate::flare_update::FlareUpdateConfig::default()
@@ -361,7 +362,7 @@ async fn fleet_flare_update_routes_enforce_scopes_atomic_rollback_and_parity() {
         &router,
         "/api/flare-update/config",
         &admin_secret,
-        r#"{"enabled":false,"core_dir":"~/data/projects/hyperflare-inference","core_repo_url":"https://github.com/kyonjova/flare-local-inference.git","core_branch":"develop","build_selene":true,"install_agent":true,"update_recipes":true,"recipes_nodes":"all","recipes_dir":"~/data/projects/hyperflare-recipes","recipes_repo_url":"https://github.com/local-inference-lab/hyperflare-recipes.git","recipes_branch":"main","build_timeout_seconds":900}"#,
+        r#"{"enabled":false,"core_dir":"~/data/projects/hyperflare-inference","core_repo_url":"https://github.com/local-inference-lab/flare-local-inference.git","core_branch":"develop","build_selene":true,"install_agent":true,"update_recipes":true,"recipes_nodes":"all","recipes_dir":"~/data/projects/hyperflare-recipes","recipes_repo_url":"https://github.com/local-inference-lab/hyperflare-recipes.git","recipes_branch":"main","build_timeout_seconds":900}"#,
     )
     .await;
     assert_eq!(st, StatusCode::OK, "{disabled_cfg}");
@@ -374,7 +375,7 @@ async fn fleet_flare_update_routes_enforce_scopes_atomic_rollback_and_parity() {
         &router,
         "/api/flare-update/config",
         &admin_secret,
-        r#"{"enabled":true,"core_dir":"~/data/projects/hyperflare-inference","core_repo_url":"https://github.com/kyonjova/flare-local-inference.git","core_branch":"develop","build_selene":true,"install_agent":true,"update_recipes":true,"recipes_nodes":"all","recipes_dir":"~/data/projects/hyperflare-recipes","recipes_repo_url":"https://github.com/local-inference-lab/hyperflare-recipes.git","recipes_branch":"main","build_timeout_seconds":900}"#,
+        r#"{"enabled":true,"core_dir":"~/data/projects/hyperflare-inference","core_repo_url":"https://github.com/local-inference-lab/flare-local-inference.git","core_branch":"develop","build_selene":true,"install_agent":true,"update_recipes":true,"recipes_nodes":"all","recipes_dir":"~/data/projects/hyperflare-recipes","recipes_repo_url":"https://github.com/local-inference-lab/hyperflare-recipes.git","recipes_branch":"main","build_timeout_seconds":900}"#,
     )
     .await;
     assert_eq!(st, StatusCode::OK, "{saved}");

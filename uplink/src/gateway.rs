@@ -332,6 +332,33 @@ pub fn redact_secret_url(url: &str) -> String {
     }
 }
 
+/// Strip userinfo (`user:pass@`) and query/fragment tokens from a URL while preserving normal
+/// repository or service paths (e.g. `https://github.com/org/repo.git` and `git@host:org/repo.git`
+/// are returned unchanged, whereas `https://user:token@github.com/org/repo.git` becomes
+/// `https://<redacted>@github.com/org/repo.git`).
+pub fn redact_url_credentials(url: &str) -> String {
+    let trimmed = url.trim();
+    if trimmed.starts_with("git@") {
+        return trimmed.to_owned();
+    }
+    let Some((scheme, rest)) = trimmed.split_once("://") else {
+        return trimmed.to_owned();
+    };
+    let (authority, tail) = match rest.find(['/', '?', '#']) {
+        Some(idx) => (&rest[..idx], &rest[idx..]),
+        None => (rest, ""),
+    };
+    let clean_authority = match authority.rsplit_once('@') {
+        Some((_, host_port)) => format!("<redacted>@{host_port}"),
+        None => authority.to_owned(),
+    };
+    let clean_tail = match tail.find(['?', '#']) {
+        Some(idx) => format!("{}?<redacted>", &tail[..idx]),
+        None => tail.to_owned(),
+    };
+    format!("{scheme}://{clean_authority}{clean_tail}")
+}
+
 /// Build the JSON payload shared by `payload = "chaldea"` webhooks and `CHALDEA_MODELS_JSON`.
 pub fn build_payload(
     event: &str,

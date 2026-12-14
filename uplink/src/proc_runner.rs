@@ -9,7 +9,7 @@ use std::process::{ExitStatus, Stdio};
 use std::sync::Arc;
 use std::time::Duration;
 
-use tokio::io::{AsyncBufReadExt, AsyncRead, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, BufReader};
 use tokio::process::Command;
 use tokio::sync::watch;
 
@@ -187,6 +187,84 @@ pub(crate) fn spawn_isolated(
     let child = command.spawn()?;
     let child_pgid = child.id().and_then(|pid| i32::try_from(pid).ok());
     Ok((child, ProcessGroupGuard::new(child_pgid)))
+}
+
+#[derive(Debug)]
+pub(crate) struct BoundedOutput {
+    pub(crate) status: ExitStatus,
+    pub(crate) stdout: Vec<u8>,
+    pub(crate) stderr: Vec<u8>,
+}
+
+#[derive(Debug)]
+pub(crate) enum BoundedOutcome {
+    Exited(BoundedOutput),
+    TimedOut,
+}
+
+async fn read_capped<R: AsyncRead + Unpin>(
+    mut reader: R,
+    max_bytes: usize,
+) -> std::io::Result<Vec<u8>> {
+    let mut out = Vec::new();
+    let mut chunk = [0u8; 4096];
+    loop {
+        let n = reader.read(&mut chunk).await?;
+        if n == 0 {
+            break;
+        }
+        let rem = max_bytes.saturating_sub(out.len());
+        if rem > 0 {
+            out.extend_from_slice(&chunk[..n.min(rem)]);
+        }
+    }
+    Ok(out)
+}
+
+/// Spawn `command` in an isolated POSIX process group (`ProcessGroupGuard`) and capture stdout
+/// and stderr capped at `max_bytes` each (continuing to drain excess bytes so the child never
+/// deadlocks on a full pipe). Kills the entire process group on timeout or future cancellation.
+pub(crate) async fn run_bounded_output(
+    command: Command,
+    timeout: Duration,
+    max_bytes: usize,
+) -> Result<BoundedOutcome, RunError> {
+    let (mut child, mut pgid_guard) =
+        spawn_isolated(command).map_err(|e| RunError::Spawn(e.to_string()))?;
+    let stdout_pipe = child.stdout.take().expect("piped stdout");
+    let stderr_pipe = child.stderr.take().expect("piped stderr");
+
+    match tokio::time::timeout(timeout, async {
+        let (status, stdout, stderr) = tokio::try_join!(
+            child.wait(),
+            read_capped(stdout_pipe, max_bytes),
+            read_capped(stderr_pipe, max_bytes),
+        )?;
+        Ok::<_, std::io::Error>((status, stdout, stderr))
+    })
+    .await
+    {
+        Ok(Ok((status, stdout, stderr))) => {
+            pgid_guard.disarm();
+            Ok(BoundedOutcome::Exited(BoundedOutput {
+                status,
+                stdout,
+                stderr,
+            }))
+        }
+        Ok(Err(e)) => {
+            pgid_guard.kill_now();
+            let _ = child.start_kill();
+            let _ = tokio::time::timeout(POST_KILL_WAIT_GRACE, child.wait()).await;
+            Err(RunError::Wait(e.to_string()))
+        }
+        Err(_) => {
+            pgid_guard.kill_now();
+            let _ = child.start_kill();
+            let _ = tokio::time::timeout(POST_KILL_WAIT_GRACE, child.wait()).await;
+            Ok(BoundedOutcome::TimedOut)
+        }
+    }
 }
 
 /// Spawn `command` with piped stdout/stderr, forward each output line to `on_line`, and wait for
@@ -474,5 +552,56 @@ mod tests {
             alive,
             "disarmed guard killed detached descendant pid {detached_pid}"
         );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn run_bounded_output_caps_bytes_and_kills_process_group_on_timeout_or_drop() {
+        // 1. Caps stdout cleanly without stalling a noisy child.
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", "printf 'abcdefghij'; printf 'err123456' >&2"]);
+        let out = run_bounded_output(cmd, Duration::from_secs(5), 4)
+            .await
+            .unwrap();
+        match out {
+            BoundedOutcome::Exited(b) => {
+                assert!(b.status.success());
+                assert_eq!(b.stdout, b"abcd");
+                assert_eq!(b.stderr, b"err1");
+            }
+            BoundedOutcome::TimedOut => panic!("unexpected timeout"),
+        }
+
+        // 2. Kills grandchild process group on timeout.
+        let pid_file =
+            std::env::temp_dir().join(format!("chaldea-bounded-pgid-{}.pid", std::process::id()));
+        let _ = std::fs::remove_file(&pid_file);
+        let mut cmd2 = Command::new("sh");
+        cmd2.args([
+            "-c",
+            &format!(
+                "sleep 30 >/dev/null 2>&1 & echo $! > '{}'; wait",
+                pid_file.display()
+            ),
+        ]);
+        let res = run_bounded_output(cmd2, Duration::from_millis(250), 1024)
+            .await
+            .unwrap();
+        assert!(matches!(res, BoundedOutcome::TimedOut));
+        if let Ok(raw) = std::fs::read_to_string(&pid_file)
+            && let Ok(pid) = raw.trim().parse::<i32>()
+        {
+            let deadline = std::time::Instant::now() + Duration::from_secs(2);
+            let mut gone = false;
+            while std::time::Instant::now() < deadline {
+                if is_process_dead(pid) {
+                    gone = true;
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            assert!(gone, "timed-out grandchild pid {pid} survived SIGKILL");
+        }
+        let _ = std::fs::remove_file(&pid_file);
     }
 }

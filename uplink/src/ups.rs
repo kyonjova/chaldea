@@ -519,7 +519,13 @@ pub fn process_poll(
                         st.unloaded_groups.clear();
                         st.unloaded_services.clear();
                     }
-                } else if !st.unload_in_flight
+                } else if reading.low_battery && st.restored_at.is_some() {
+                    // Post-outage `"OL LB CHRG"`: keep pushing the settle window forward while
+                    // the UPS still asserts low battery so we never drain `unloaded_*` into a
+                    // blocked `resume_for_ups` task.
+                    st.restored_at = Some(now);
+                } else if !reading.low_battery
+                    && !st.unload_in_flight
                     && let Some(restored_at) = st.restored_at
                     && now.saturating_duration_since(restored_at) >= cfg.restore_settle()
                 {
@@ -634,7 +640,7 @@ impl UpsManager {
             || s.unload_in_flight
             || s.last_reading
                 .as_ref()
-                .is_some_and(|r| r.on_battery || r.low_battery)
+                .is_some_and(|r| r.on_battery || r.low_battery || r.forced_shutdown)
     }
 
     /// Atomically check whether an outage is blocking launches and, if so, re-queue any unstarted
@@ -652,7 +658,7 @@ impl UpsManager {
             || st
                 .last_reading
                 .as_ref()
-                .is_some_and(|r| r.on_battery || r.low_battery);
+                .is_some_and(|r| r.on_battery || r.low_battery || r.forced_shutdown);
         if !blocking {
             return false;
         }
@@ -665,6 +671,14 @@ impl UpsManager {
             if !st.unloaded_services.contains(s) {
                 st.unloaded_services.push(s.clone());
             }
+        }
+        // If we are on mains (e.g. `"OL LB CHRG"`) with no active battery-outage timer, re-arm
+        // `restored_at` so re-queued workloads are guaranteed a future restore pass once LB clears.
+        if st.on_battery_since.is_none()
+            && self.config.on_restore == UpsRestoreMode::ResumeLast
+            && (!st.unloaded_groups.is_empty() || !st.unloaded_services.is_empty())
+        {
+            st.restored_at.get_or_insert_with(Instant::now);
         }
         true
     }
@@ -1860,6 +1874,111 @@ mod tests {
             a1.iter()
                 .any(|a| matches!(a, UpsAction::UnloadAndNotify { .. })),
             "UnloadAndNotify must still fire after debounce even after try_requeue_for_outage, got: {a1:?}"
+        );
+    }
+
+    #[test]
+    fn post_outage_ol_lb_chrg_holds_restore_until_lb_clears_and_fsd_blocks_resume() {
+        let cfg = UpsConfig {
+            enabled: true,
+            debounce_seconds: 5,
+            shutdown_after_seconds: 300,
+            low_battery_pct: 20,
+            on_restore: UpsRestoreMode::ResumeLast,
+            restore_settle_seconds: 10,
+            ..UpsConfig::default()
+        };
+        let mgr = UpsManager::new(cfg);
+        let t0 = Instant::now();
+
+        // 1. Outage triggers unload; record unloaded group and service.
+        let _ = mgr.apply_poll(NutPollOutcome::Ok(reading_with("OB DISCHRG", 60)), t0, 1000);
+        let a_unload = mgr.apply_poll(
+            NutPollOutcome::Ok(reading_with("OB DISCHRG", 55)),
+            t0 + Duration::from_secs(6),
+            7000,
+        );
+        assert!(
+            a_unload
+                .iter()
+                .any(|a| matches!(a, UpsAction::UnloadAndNotify { .. }))
+        );
+        mgr.finish_unload(
+            quiet_hours::UpsUnloadResult {
+                stopped_groups: vec!["ds41f".into()],
+                stopped_total_groups: 1,
+                stopped_services: vec!["comfy-0".into()],
+                had_active_workloads: true,
+                had_errors: false,
+            },
+            false,
+        );
+
+        // 2. Utility mains return while UPS still asserts LB (`OL LB CHRG`).
+        let a_ret = mgr.apply_poll(
+            NutPollOutcome::Ok(reading_with("OL LB CHRG", 12)),
+            t0 + Duration::from_secs(20),
+            21000,
+        );
+        assert!(a_ret.iter().any(|a| matches!(
+            a,
+            UpsAction::NotifyRestored {
+                will_resume: true,
+                ..
+            }
+        )));
+        assert!(mgr.is_outage_blocking());
+
+        // Even well past `restore_settle_seconds`, `OL LB CHRG` must NOT drain or emit ResumeUnloaded.
+        let a_still_lb = mgr.apply_poll(
+            NutPollOutcome::Ok(reading_with("OL LB CHRG", 18)),
+            t0 + Duration::from_secs(60),
+            61000,
+        );
+        assert!(
+            !a_still_lb
+                .iter()
+                .any(|a| matches!(a, UpsAction::ResumeUnloaded { .. })),
+            "OL LB CHRG must not drain unloaded workloads while LB is still asserted: {a_still_lb:?}"
+        );
+        assert_eq!(
+            mgr.snapshot()["unloaded_groups"],
+            serde_json::json!(["ds41f"])
+        );
+
+        // 3. Once battery charges above LB (`OL CHRG`), restore settles cleanly and emits ResumeUnloaded.
+        let a_chrg1 = mgr.apply_poll(
+            NutPollOutcome::Ok(reading_with("OL CHRG", 25)),
+            t0 + Duration::from_secs(65),
+            66000,
+        );
+        assert!(
+            a_chrg1.is_empty(),
+            "must still observe settle window after LB clears"
+        );
+        let a_chrg2 = mgr.apply_poll(
+            NutPollOutcome::Ok(reading_with("OL CHRG", 30)),
+            t0 + Duration::from_secs(76),
+            77000,
+        );
+        assert!(
+            a_chrg2.iter().any(|a| matches!(
+                a,
+                UpsAction::ResumeUnloaded { groups, services }
+                if groups == &vec!["ds41f".to_owned()] && services == &vec!["comfy-0".to_owned()]
+            )),
+            "expected ResumeUnloaded after OL CHRG settled, got: {a_chrg2:?}"
+        );
+
+        // 4. `OL FSD` blocks both `is_outage_blocking` and `try_requeue_for_outage` and re-arms restore.
+        let mut fsd = reading_with("OL FSD", 80);
+        fsd.forced_shutdown = true;
+        mgr.set_reading_for_test(fsd);
+        assert!(mgr.is_outage_blocking());
+        assert!(mgr.try_requeue_for_outage(&["ds41f".into()], &[]));
+        assert_eq!(
+            mgr.snapshot()["unloaded_groups"],
+            serde_json::json!(["ds41f"])
         );
     }
 }

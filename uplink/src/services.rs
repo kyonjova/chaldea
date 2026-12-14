@@ -568,7 +568,7 @@ fn default_status(cfg: &ServiceConfig, source: &str) -> ServiceStatus {
         category: cfg.category.clone(),
         driver: cfg.driver.as_str().to_owned(),
         node: effective_node(cfg),
-        url: cfg.public_url.clone().unwrap_or_else(|| cfg.url.clone()),
+        url: crate::gateway::redact_url_credentials(cfg.public_url.as_deref().unwrap_or(&cfg.url)),
         source: source.to_owned(),
         warn_on_flare_overlap: cfg.warn_on_flare_overlap,
         stop_on_quiet_hours: cfg.stop_on_quiet_hours,
@@ -649,7 +649,10 @@ pub async fn probe_once(
         ServiceKind::Http | ServiceKind::Comfy => parse_http_url(&cfg.url),
     };
     let Some((raw_host, port)) = parsed_endpoint else {
-        status.last_error = Some(format!("invalid url '{}'", cfg.url));
+        status.last_error = Some(format!(
+            "invalid url '{}'",
+            crate::gateway::redact_url_credentials(&cfg.url)
+        ));
         return status;
     };
     let host = if raw_host != "127.0.0.1" && raw_host != "localhost" && raw_host != "::1" {

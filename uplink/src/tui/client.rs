@@ -118,6 +118,10 @@ impl UplinkClient {
         api_key: String,
         ca_cert: Option<PathBuf>,
     ) -> Result<Self, String> {
+        let api_key = api_key.trim().to_owned();
+        if api_key.bytes().any(|b| b == b'\r' || b == b'\n' || b == 0) {
+            return Err("invalid API key: must not contain CR/LF or NUL bytes".to_owned());
+        }
         let trimmed = base_url.trim();
         let use_tls = trimmed.starts_with("https://");
         let (host, port) =
@@ -510,4 +514,17 @@ fn decode_chunked(mut data: &[u8]) -> Option<Vec<u8>> {
         }
     }
     Some(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn uplink_client_trims_api_key_and_rejects_embedded_crlf() {
+        let ok = UplinkClient::new("http://127.0.0.1:7575", "  secret-key\n".into()).unwrap();
+        assert_eq!(ok.api_key, "secret-key");
+        assert!(UplinkClient::new("http://127.0.0.1:7575", "bad\r\nX-Injected: 1".into()).is_err());
+        assert!(UplinkClient::new("http://127.0.0.1:7575", "bad\nkey".into()).is_err());
+    }
 }

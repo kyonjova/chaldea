@@ -20,7 +20,7 @@ stream. `chaldea top` provides a Corona-inspired multi-node terminal cockpit
 over Uplink with interactive model switching, auxiliary services, benchmarks,
 theme picker, cancellation, and live log streaming.
 
-237 Rust unit/integration tests and 17 Aurora Node server/client tests pass on the
+243 Rust unit/integration tests and 21 Aurora Node server/client tests pass on the
 development machine (control tests against `uplink/tests/fake-flare` with
 `FAKE_FLARE_STATE`). Core Uplink routes,
 TLS, 4-node NVML/SSH/RDMA telemetry, 4-node passwordless cache purge, TP4
@@ -406,7 +406,7 @@ start/stop script.
       - [x] **Dynamic OpenAI gateway / Bifrost sync hooks (`gateway.rs`, `[[gateway_hook]]`):**
         Debounced live model-change watcher + `GET /api/gateway` + `POST /api/gateway/sync`
         supporting outbound `webhook` (`POST`/`PUT`, `chaldea` JSON or `empty` payload,
-        `http://` TCP & `https://` `curl -K` auth) and `command` hooks, surfaced in Aurora's
+        unified `reqwest`/`rustls` HTTP/HTTPS transport with Bearer auth) and `command` hooks, surfaced in Aurora's
         Models page (Unified Endpoint bar + Sync Gateways button) and System audit/config views.
       - [x] **Scheduled quiet hours / off-hours unload (`quiet_hours.rs`, `[quiet_hours]`):**
         User-configured day/hour schedules (e.g., 02:00–08:00 local time) to

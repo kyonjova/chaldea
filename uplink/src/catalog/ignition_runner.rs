@@ -767,23 +767,7 @@ where
         {
             return SparkRunOutcome::Cancelled(by);
         }
-        let mut cmd = Command::new("ssh");
-        cmd.arg("-o")
-            .arg("BatchMode=yes")
-            .arg("-o")
-            .arg("ConnectTimeout=10")
-            .arg("-o")
-            .arg("ServerAliveInterval=15")
-            .arg("-o")
-            .arg("ServerAliveCountMax=3")
-            .arg("-o")
-            .arg("StrictHostKeyChecking=accept-new");
-        if allocate_pty {
-            cmd.arg("-tt");
-        } else {
-            cmd.arg("-n");
-        }
-        cmd.arg(target).arg(&remote_cmdline);
+        let cmd = crate::ssh::build_peer_ssh_command(target, &remote_cmdline, 10, allocate_pty);
 
         let cb_attempt = cb.clone();
         let attempt_cancel = cancel_rx.as_deref_mut();

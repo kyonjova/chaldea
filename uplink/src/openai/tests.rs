@@ -3680,7 +3680,9 @@ async fn videos_sticky_routing_range_streaming_multipart_and_idle_guard() {
                             resp_json
                         );
                         let _ = sock.write_all(raw.as_bytes()).await;
-                    } else if method == "GET" && path == "/v1/videos" {
+                    } else if method == "GET"
+                        && (path == "/v1/videos" || path.starts_with("/v1/videos?"))
+                    {
                         let (exists, st) = state_c.lock().unwrap().clone();
                         let data = if exists {
                             vec![json!({
@@ -4252,22 +4254,70 @@ async fn videos_r1_fixes_100_continue_304_meta_fallback_pagination_and_eviction(
                         resp_json
                     );
                     let _ = sock.write_all(raw.as_bytes()).await;
-                } else if method == "GET" && path == "/v1/videos" {
-                    let resp_json = json!({
-                        "object": "list",
-                        "data": [
-                            {"id": "vid_1", "object": "video", "model": "LTX-2-Video", "status": "completed", "progress": 100, "size": "1280x720", "seconds": "5", "created_at": 100},
-                            {"id": "vid_2", "object": "video", "model": "LTX-2-Video", "status": "completed", "progress": 100, "size": "1280x720", "seconds": "5", "created_at": 200},
-                            {"id": "vid_3", "object": "video", "model": "LTX-2-Video", "status": "completed", "progress": 100, "size": "1280x720", "seconds": "5", "created_at": 300},
-                        ]
-                    })
-                    .to_string();
-                    let raw = format!(
-                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                        resp_json.len(),
-                        resp_json
-                    );
-                    let _ = sock.write_all(raw.as_bytes()).await;
+                } else if method == "GET"
+                    && (path == "/v1/videos" || path.starts_with("/v1/videos?"))
+                {
+                    let mut items = vec![
+                        json!({"id": "vid_1", "object": "video", "model": "LTX-2-Video", "status": "completed", "progress": 100, "size": "1280x720", "seconds": "5", "created_at": 100}),
+                        json!({"id": "vid_2", "object": "video", "model": "LTX-2-Video", "status": "completed", "progress": 100, "size": "1280x720", "seconds": "5", "created_at": 200}),
+                        json!({"id": "vid_3", "object": "video", "model": "LTX-2-Video", "status": "completed", "progress": 100, "size": "1280x720", "seconds": "5", "created_at": 300}),
+                    ];
+                    let qstr = path.split_once('?').map(|(_, q)| q).unwrap_or("");
+                    let mut asc = false;
+                    let mut lim: Option<usize> = None;
+                    let mut after: Option<&str> = None;
+                    for kv in qstr.split('&').filter(|s| !s.is_empty()) {
+                        if let Some((k, v)) = kv.split_once('=') {
+                            match k {
+                                "order" => asc = v == "asc",
+                                "limit" => lim = v.parse::<usize>().ok(),
+                                "after" => after = Some(v),
+                                _ => {}
+                            }
+                        }
+                    }
+                    if !asc {
+                        items.reverse();
+                    }
+                    let mut not_found = false;
+                    if let Some(cursor) = after {
+                        if let Some(pos) = items.iter().position(|v| v["id"] == cursor) {
+                            items.drain(..=pos);
+                        } else {
+                            not_found = true;
+                        }
+                    }
+                    if not_found {
+                        let resp_json =
+                            json!({"error": {"message": "not found", "code": "video_not_found"}})
+                                .to_string();
+                        let raw = format!(
+                            "HTTP/1.1 404 Not Found\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            resp_json.len(),
+                            resp_json
+                        );
+                        let _ = sock.write_all(raw.as_bytes()).await;
+                    } else {
+                        let mut has_more = false;
+                        if let Some(l) = lim
+                            && items.len() > l
+                        {
+                            items.truncate(l);
+                            has_more = true;
+                        }
+                        let resp_json = json!({
+                            "object": "list",
+                            "data": items,
+                            "has_more": has_more,
+                        })
+                        .to_string();
+                        let raw = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            resp_json.len(),
+                            resp_json
+                        );
+                        let _ = sock.write_all(raw.as_bytes()).await;
+                    }
                 } else if method == "GET" && path == "/v1/videos/vid_cont_1" {
                     let resp_json = json!({
                         "id": "vid_cont_1",

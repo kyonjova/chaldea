@@ -347,6 +347,7 @@ pub(super) async fn resolve_remote_sha_with_timeout(
     branch: &str,
     timeout: Duration,
 ) -> Result<String, String> {
+    let safe_url = crate::gateway::redact_url_credentials(url);
     let ref_spec = format!("refs/heads/{branch}");
     let mut cmd = Command::new("git");
     cmd.args(["ls-remote", "--heads", "--", url, &ref_spec])
@@ -355,67 +356,27 @@ pub(super) async fn resolve_remote_sha_with_timeout(
         .env(
             "GIT_SSH_COMMAND",
             "ssh -o BatchMode=yes -o ConnectTimeout=5 -o StrictHostKeyChecking=yes",
-        )
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true);
-    #[cfg(unix)]
-    #[allow(unsafe_code)]
-    unsafe {
-        cmd.pre_exec(|| {
-            if libc::setpgid(0, 0) != 0 {
-                return Err(std::io::Error::last_os_error());
-            }
-            Ok(())
-        });
-    }
-    let mut child = cmd
-        .spawn()
-        .map_err(|e| format!("failed to run git ls-remote: {e}"))?;
-    let mut stdout_pipe = child
-        .stdout
-        .take()
-        .ok_or_else(|| "failed to capture git ls-remote stdout".to_owned())?;
-    let mut stderr_pipe = child
-        .stderr
-        .take()
-        .ok_or_else(|| "failed to capture git ls-remote stderr".to_owned())?;
+        );
 
-    let (status, stdout_bytes, stderr_bytes) = match tokio::time::timeout(timeout, async {
-        let mut out_buf = Vec::new();
-        let mut err_buf = Vec::new();
-        let (status, _, _) = tokio::try_join!(
-            child.wait(),
-            stdout_pipe.read_to_end(&mut out_buf),
-            stderr_pipe.read_to_end(&mut err_buf),
-        )?;
-        Ok::<_, std::io::Error>((status, out_buf, err_buf))
-    })
-    .await
+    const MAX_LS_REMOTE_BYTES: usize = 64 * 1024;
+    let out = match crate::proc_runner::run_bounded_output(cmd, timeout, MAX_LS_REMOTE_BYTES).await
     {
-        Ok(res) => res.map_err(|e| format!("failed to wait on git ls-remote: {e}"))?,
-        Err(_) => {
-            #[cfg(unix)]
-            if let Some(pid) = child.id() {
-                #[allow(unsafe_code)]
-                unsafe {
-                    let _ = libc::kill(-(pid as libc::pid_t), libc::SIGKILL);
-                }
-            }
-            let _ = child.kill().await;
-            let _ = child.wait().await;
+        Ok(crate::proc_runner::BoundedOutcome::Exited(out)) => out,
+        Ok(crate::proc_runner::BoundedOutcome::TimedOut) => {
             return Err(format!(
-                "git ls-remote {url} timed out after {}s",
+                "git ls-remote {safe_url} timed out after {}s",
                 timeout.as_secs()
             ));
         }
+        Err(e) => return Err(format!("failed to run git ls-remote: {e}")),
     };
-    if !status.success() {
-        let stderr = String::from_utf8_lossy(&stderr_bytes).trim().to_owned();
-        return Err(format!("git ls-remote {url} {branch} failed: {stderr}"));
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_owned();
+        return Err(format!(
+            "git ls-remote {safe_url} {branch} failed: {stderr}"
+        ));
     }
-    let stdout = String::from_utf8_lossy(&stdout_bytes);
+    let stdout = String::from_utf8_lossy(&out.stdout);
     let sha = stdout
         .lines()
         .next()
@@ -424,7 +385,7 @@ pub(super) async fn resolve_remote_sha_with_timeout(
         .trim();
     if sha.len() < 7 || !sha.bytes().all(|b| b.is_ascii_hexdigit()) {
         return Err(format!(
-            "branch '{branch}' not found on remote {url} (git ls-remote returned no commit SHA)"
+            "branch '{branch}' not found on remote {safe_url} (git ls-remote returned no commit SHA)"
         ));
     }
     Ok(sha.to_owned())

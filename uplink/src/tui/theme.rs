@@ -580,13 +580,12 @@ pub fn resolve_caps(explicit: Option<&str>) -> CapStyle {
 pub fn persist_prefs(theme_name: &str, caps: CapStyle) {
     if let Some(home) = home_dir() {
         let dir = home.join(".config/chaldea");
-        if fs::create_dir_all(&dir).is_ok() {
-            let body = format!(
-                "{{\n  \"theme\": \"{theme_name}\",\n  \"caps\": \"{}\"\n}}\n",
-                caps.name()
-            );
-            let _ = fs::write(dir.join("top_prefs.json"), body);
-        }
+        let body = format!(
+            "{{\n  \"theme\": \"{theme_name}\",\n  \"caps\": \"{}\"\n}}\n",
+            caps.name()
+        );
+        let _ =
+            crate::config::write_atomic_bytes_0600(&dir.join("top_prefs.json"), body.as_bytes());
     }
 }
 

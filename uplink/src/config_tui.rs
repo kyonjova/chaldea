@@ -7,7 +7,6 @@
 
 use std::fs;
 use std::io::{self, IsTerminal, Write};
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -62,30 +61,11 @@ impl ConfigDoc {
     }
 
     fn save(&mut self) -> Result<(), Failure> {
-        let cfg = self.effective_config()?;
+        let _cfg = self.effective_config()?;
         let rendered = toml::to_string_pretty(&self.table)
             .map_err(|e| format!("cannot serialize config: {e}"))?;
-        if let Some(parent) = self.path.parent() {
-            fs::create_dir_all(parent)
-                .map_err(|e| format!("cannot create {}: {e}", parent.display()))?;
-        }
-        let has_secret = cfg
-            .notify
-            .token
-            .as_deref()
-            .is_some_and(|t| !t.trim().is_empty())
-            || cfg.openai.api_keys.iter().any(|k| !k.trim().is_empty())
-            || cfg.gateway_hooks.iter().any(|h| {
-                h.token.as_deref().is_some_and(|t| !t.trim().is_empty()) || !h.headers.is_empty()
-            });
-        // Never loosen an existing 0600 config back to 0644 (e.g. if an unknown future section
-        // holds credentials that this binary does not recognize).
-        let existing_private = fs::metadata(&self.path)
-            .ok()
-            .is_some_and(|m| (m.permissions().mode() & 0o077) == 0);
-        // Always persist `uplink.toml` atomically with `0600` from creation so secrets never
-        // have a world-readable temp-file window.
-        let _ = (has_secret, existing_private);
+        // Always persist `uplink.toml` atomically with `0600` inside a `0700` parent directory
+        // so secrets never have a world-readable window.
         crate::config::write_atomic_bytes_0600(&self.path, rendered.as_bytes())
             .map_err(|e| format!("cannot write {}: {e}", self.path.display()))?;
         self.dirty = false;
@@ -549,7 +529,7 @@ pub fn run_show(config_dir: &Path) -> Result<(), Failure> {
     );
     println!(
         "  flare_update.core_repo_url = {}",
-        cfg.flare_update.core_repo_url
+        crate::gateway::redact_url_credentials(&cfg.flare_update.core_repo_url)
     );
     println!(
         "  flare_update.core_branch   = {}",
@@ -577,7 +557,7 @@ pub fn run_show(config_dir: &Path) -> Result<(), Failure> {
     );
     println!(
         "  flare_update.recipes_repo_url = {}",
-        cfg.flare_update.recipes_repo_url
+        crate::gateway::redact_url_credentials(&cfg.flare_update.recipes_repo_url)
     );
     println!(
         "  flare_update.recipes_branch = {}",
@@ -1483,6 +1463,7 @@ fn edit_astrolabe_menu(doc: &mut ConfigDoc) -> Result<(), Failure> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::unix::fs::PermissionsExt;
 
     #[test]
     fn set_config_key_preserves_unrelated_sections_and_validates() {

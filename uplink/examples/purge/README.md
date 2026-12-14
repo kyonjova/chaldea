@@ -29,6 +29,8 @@ ssh -o BatchMode=yes spark-1 true                   # must succeed without a pro
 CHALDEA_NODES="spark-0 spark-1" chaldea-purge-all
 ```
 
+> **Note:** `chaldea-purge-all` connects via `ssh -- "$node"` using each Orbit node name from `CHALDEA_NODES`. Ensure `~/.ssh/config` `Host` aliases or `/etc/hosts` resolve every Orbit node name (and user, if different from the controller) when using `chaldea-purge-all`.
+
 Then in `~/.config/chaldea/uplink.toml`:
 
 ```toml
