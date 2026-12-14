@@ -42,10 +42,12 @@ open registration locks permanently.
      downloads, benchmarks, and fleet maintenance stream without proxy buffering.
    - Ensure `ORIGIN` in `.env` matches your external HTTPS URL so SvelteKit CSRF and
      `Secure` session cookies work cleanly.
-   - Set `ADDRESS_HEADER=x-forwarded-for` and `XFF_DEPTH` to the **exact** number of trusted
+   - Set `PROTOCOL_HEADER=x-forwarded-proto`, `HOST_HEADER=x-forwarded-host`,
+     `ADDRESS_HEADER=x-forwarded-for`, and `XFF_DEPTH` to the **exact** number of trusted
      reverse-proxy hops (e.g. `1` for NPM/Caddy, `2` for Cloudflare → NPM) **only** when Aurora's
      port `3000` is isolated behind that proxy (e.g. `AURORA_BIND=127.0.0.1` or an internal
-     Docker network) so clients cannot bypass the proxy and spoof `X-Forwarded-For`.
+     Docker network) so clients cannot bypass the proxy and spoof forwarded headers. Leave all
+     four empty for direct LAN HTTP deployments.
 
 ## Environment Variables
 
@@ -57,7 +59,9 @@ See [`.env.example`](.env.example) for a complete, ready-to-copy template.
 | `UPLINK_API_KEY` | *(required)* | Bearer API key (`chaldea key new aurora --scope admin`), server-side only |
 | `AURORA_PORT` | `3000` | Host port mapped to container port `3000` in `docker-compose.yml` |
 | `NODE_EXTRA_CA_CERTS` | `/certs/ca.pem` (in Compose) | Path to Uplink's `ca.pem` for native LAN TLS |
-| `ORIGIN` | *(optional)* | External HTTPS origin when behind a reverse proxy |
+| `ORIGIN` | *(empty)* | External HTTPS origin when behind a reverse proxy; leave empty for direct LAN HTTP |
+| `PROTOCOL_HEADER` | *(empty)* | Set `x-forwarded-proto` **only** behind a trusted TLS-terminating reverse proxy (also gates `Secure` session cookie detection); leave empty for direct LAN HTTP |
+| `HOST_HEADER` | *(empty)* | Set `x-forwarded-host` **only** behind a trusted reverse proxy; leave empty for direct LAN HTTP |
 | `ADDRESS_HEADER` | *(empty)* | Set `x-forwarded-for` (with `XFF_DEPTH=1`) **only** when behind a trusted reverse proxy so login rate limiting keys on client IPs; leave empty for direct container access |
 | `XFF_DEPTH` | `1` | Number of trusted reverse-proxy hops when `ADDRESS_HEADER=x-forwarded-for` |
 | `AURORA_DATA_DIR` | `.data` (`/data` in Docker) | Persistent directory for `auth.json`, size-rotated `auth-audit.jsonl`, and optional `power.json` webhook config (mode `0600`) |

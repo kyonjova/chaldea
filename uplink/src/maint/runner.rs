@@ -250,6 +250,41 @@ fn build_node_states(
     (order, nodes)
 }
 
+fn acquire_maint_lease(
+    app: &App,
+    reason: String,
+    action_label: &str,
+    force: bool,
+    ups_emergency: bool,
+) -> Result<
+    (
+        crate::api::FleetLeaseGuard,
+        Option<crate::api::FleetLeaseHolder>,
+    ),
+    MaintError,
+> {
+    if ups_emergency {
+        let (guard, prev) = app.fleet_lease.preempt("maintenance", reason);
+        if let Some(ref prev) = prev {
+            tracing::warn!(
+                prev_owner = prev.owner,
+                prev_reason = %prev.reason,
+                "UPS emergency shutdown preempted active fleet lease"
+            );
+        }
+        Ok((guard, prev))
+    } else {
+        let guard = app
+            .fleet_lease
+            .try_acquire("maintenance", reason)
+            .map_err(|h| {
+                MaintError::Conflict(format!("fleet is busy: {} ({})", h.owner, h.reason))
+            })?;
+        ensure_no_active_ignition(app, force, action_label)?;
+        Ok((guard, None))
+    }
+}
+
 /// Start Phase 1 (non-rebooting OS & firmware upgrade across peers `3, 2, 1` in parallel, then
 /// controller `0`), pausing in `awaiting_reboot` for explicit operator review & confirmation.
 pub async fn start_update(
@@ -277,13 +312,13 @@ pub async fn start_update(
     let job = app
         .maint
         .begin_upgrade_job(initial_state, key, order, nodes, cancel_tx, || {
-            let guard = app
-                .fleet_lease
-                .try_acquire("maintenance", "fleet upgrade")
-                .map_err(|h| {
-                    MaintError::Conflict(format!("fleet is busy: {} ({})", h.owner, h.reason))
-                })?;
-            ensure_no_active_ignition(app, req.force, "running OS/firmware maintenance")?;
+            let (guard, _) = acquire_maint_lease(
+                app,
+                "fleet upgrade".into(),
+                "running OS/firmware maintenance",
+                req.force,
+                false,
+            )?;
             Ok(guard)
         })?;
     app.maint.persist_latest();
@@ -435,31 +470,18 @@ async fn dispatch_power(
                 }
 
                 let (peers, controller) = plan_node_order(&selected, &local_short);
-                let (lease, preempted) = if ups_emergency {
-                    let (guard, prev) = app
-                        .fleet_lease
-                        .preempt("maintenance", format!("fleet {} (UPS)", action.label()));
-                    if let Some(ref prev) = prev {
-                        tracing::warn!(
-                            prev_owner = prev.owner,
-                            prev_reason = %prev.reason,
-                            "UPS emergency shutdown preempted active fleet lease"
-                        );
-                    }
-                    (guard, prev)
+                let lease_reason = if ups_emergency {
+                    format!("fleet {} (UPS)", action.label())
                 } else {
-                    let guard = app
-                        .fleet_lease
-                        .try_acquire("maintenance", format!("fleet {}", action.label()))
-                        .map_err(|h| {
-                            MaintError::Conflict(format!(
-                                "fleet is busy: {} ({})",
-                                h.owner, h.reason
-                            ))
-                        })?;
-                    ensure_no_active_ignition(app, req.force, action.label())?;
-                    (guard, None)
+                    format!("fleet {}", action.label())
                 };
+                let (lease, preempted) = acquire_maint_lease(
+                    app,
+                    lease_reason,
+                    action.label(),
+                    req.force,
+                    ups_emergency,
+                )?;
                 job.kind = action.job_kind();
                 job.requested_by = key.to_owned();
                 job.state = if !peers.is_empty() {
@@ -476,31 +498,18 @@ async fn dispatch_power(
             |id| {
                 // Standalone fleet or per-node reboot/shutdown (decoupled from OS upgrade).
                 let (peers, controller) = resolve_target_nodes(app, &req.nodes, &local_short)?;
-                let (lease, preempted) = if ups_emergency {
-                    let (guard, prev) = app
-                        .fleet_lease
-                        .preempt("maintenance", format!("fleet {} (UPS)", action.label()));
-                    if let Some(ref prev) = prev {
-                        tracing::warn!(
-                            prev_owner = prev.owner,
-                            prev_reason = %prev.reason,
-                            "UPS emergency shutdown preempted active fleet lease"
-                        );
-                    }
-                    (guard, prev)
+                let lease_reason = if ups_emergency {
+                    format!("fleet {} (UPS)", action.label())
                 } else {
-                    let guard = app
-                        .fleet_lease
-                        .try_acquire("maintenance", format!("fleet {}", action.label()))
-                        .map_err(|h| {
-                            MaintError::Conflict(format!(
-                                "fleet is busy: {} ({})",
-                                h.owner, h.reason
-                            ))
-                        })?;
-                    ensure_no_active_ignition(app, req.force, action.label())?;
-                    (guard, None)
+                    format!("fleet {}", action.label())
                 };
+                let (lease, preempted) = acquire_maint_lease(
+                    app,
+                    lease_reason,
+                    action.label(),
+                    req.force,
+                    ups_emergency,
+                )?;
                 let (order, nodes) = build_node_states(&peers, controller.as_ref());
                 let initial_state = if !peers.is_empty() {
                     action.peers_state()

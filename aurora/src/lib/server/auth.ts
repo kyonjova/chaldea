@@ -530,8 +530,11 @@ function verifyToken(token: string, secret: string): SessionPayload | null {
 }
 
 export function isRequestHttps(event: RequestEvent): boolean {
-	const proto = event.request.headers.get('x-forwarded-proto')?.split(',')[0]?.trim().toLowerCase();
-	if (proto === 'https') return true;
+	const protoHeader = process.env.PROTOCOL_HEADER?.trim().toLowerCase();
+	if (protoHeader) {
+		const proto = event.request.headers.get(protoHeader)?.split(',')[0]?.trim().toLowerCase();
+		if (proto === 'https') return true;
+	}
 	return event.url.protocol === 'https:';
 }
 

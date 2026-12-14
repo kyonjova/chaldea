@@ -8,6 +8,7 @@ import {
 	checkAuthRateLimit,
 	enforceAuthPostPrelude,
 	getClientIp,
+	isRequestHttps,
 	isSetupRequired,
 	recordAuthAuditEvent,
 	recordAuthFailure,
@@ -405,5 +406,36 @@ test('enforceAuthPostPrelude unifies missing-XFF 400, invalid JSON 400, and 429 
 		if (prevXffDepth === undefined) delete process.env.XFF_DEPTH;
 		else process.env.XFF_DEPTH = prevXffDepth;
 		fs.rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+test('isRequestHttps ignores x-forwarded-proto unless PROTOCOL_HEADER is explicitly set', () => {
+	const prevProtoHeader = process.env.PROTOCOL_HEADER;
+	const mkEvent = (urlStr: string, headers?: Record<string, string>) =>
+		({
+			url: new URL(urlStr),
+			request: new Request(urlStr, { headers })
+		}) as unknown as Parameters<typeof isRequestHttps>[0];
+
+	try {
+		delete process.env.PROTOCOL_HEADER;
+		assert.equal(
+			isRequestHttps(mkEvent('http://aurora.local/login', { 'x-forwarded-proto': 'https' })),
+			false
+		);
+		assert.equal(isRequestHttps(mkEvent('https://aurora.local/login')), true);
+
+		process.env.PROTOCOL_HEADER = 'x-forwarded-proto';
+		assert.equal(
+			isRequestHttps(mkEvent('http://aurora.local/login', { 'x-forwarded-proto': 'https, http' })),
+			true
+		);
+		assert.equal(
+			isRequestHttps(mkEvent('http://aurora.local/login', { 'x-forwarded-proto': 'http' })),
+			false
+		);
+	} finally {
+		if (prevProtoHeader === undefined) delete process.env.PROTOCOL_HEADER;
+		else process.env.PROTOCOL_HEADER = prevProtoHeader;
 	}
 });
