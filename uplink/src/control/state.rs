@@ -289,58 +289,125 @@ impl Control {
             .filter(|op| op.state == OperationState::Running)
             .cloned()
     }
+}
 
-    #[allow(clippy::too_many_arguments)]
+/// Explicit active-Ignition guard policy for `Control::begin_with_lease`.
+#[derive(Clone, Copy, Debug)]
+pub(super) enum IgnitionGuard<'a> {
+    /// Operation does not conflict with an active Ignition build (e.g. stops).
+    None,
+    /// Refuse if any Spark in the cluster is currently running an Ignition build.
+    AnyNode,
+    /// Refuse if an active Ignition build is running on any of the given nodes.
+    Nodes(&'a [String]),
+}
+
+impl<'a> IgnitionGuard<'a> {
+    pub(super) fn for_nodes(nodes: &'a [String]) -> Self {
+        if nodes.is_empty() {
+            Self::AnyNode
+        } else {
+            Self::Nodes(nodes)
+        }
+    }
+
+    fn conflicts_with(self, ign_node: &str) -> bool {
+        match self {
+            Self::None => false,
+            Self::AnyNode => true,
+            Self::Nodes(nodes) => nodes.iter().any(|n| n.eq_ignore_ascii_case(ign_node)),
+        }
+    }
+}
+
+pub(super) struct BeginLease<'a> {
+    pub(super) kind: OperationKind,
+    pub(super) group: &'a str,
+    pub(super) stops: Vec<String>,
+    pub(super) initial_phase: OperationPhase,
+    pub(super) warning: Option<String>,
+    pub(super) key: &'a str,
+    pub(super) preempt_lease: bool,
+    pub(super) ignition_guard: IgnitionGuard<'a>,
+}
+
+impl Control {
     pub(super) fn begin_with_lease(
         &self,
         app: &App,
-        kind: OperationKind,
-        group: &str,
-        stops: Vec<String>,
-        initial_phase: OperationPhase,
-        warning: Option<String>,
-        key: &str,
-    ) -> Result<(Operation, CancelRx), Refusal> {
-        self.begin_with_lease_inner(
-            app,
-            kind,
-            group,
-            stops,
-            initial_phase,
-            warning,
-            key,
-            false,
-            None,
-        )
-        .map(|(op, rx, _)| (op, rx))
+        req: BeginLease<'_>,
+    ) -> Result<(Operation, CancelRx, Option<crate::api::FleetLeaseHolder>), Refusal> {
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(running) = state
+            .current
+            .as_ref()
+            .filter(|op| op.state == OperationState::Running)
+        {
+            return Err(Refusal::Busy(Box::new(running.clone())));
+        }
+        let (lease, preempted) = if req.preempt_lease {
+            if app.ups.is_shutdown_executing() {
+                return Err(Refusal::FleetBusy {
+                    owner: "maintenance".into(),
+                    reason: "UPS emergency shutdown in progress".into(),
+                });
+            }
+            let (guard, prev) = app
+                .fleet_lease
+                .preempt_unless_owner(
+                    "maintenance",
+                    "control",
+                    format!("{} {} (UPS)", req.kind, req.group),
+                )
+                .map_err(|h| Refusal::FleetBusy {
+                    owner: h.owner.to_owned(),
+                    reason: h.reason,
+                })?;
+            if let Some(ref prev) = prev {
+                tracing::warn!(
+                    prev_owner = prev.owner,
+                    prev_reason = %prev.reason,
+                    "UPS emergency unload preempted active fleet lease"
+                );
+            }
+            (guard, prev)
+        } else {
+            let guard = app
+                .fleet_lease
+                .try_acquire("control", format!("{} {}", req.kind, req.group))
+                .map_err(|h| Refusal::FleetBusy {
+                    owner: h.owner.to_owned(),
+                    reason: h.reason,
+                })?;
+            (guard, None)
+        };
+        // Check active Ignition node strictly AFTER acquiring FleetLease (acyclic lock order:
+        // `control.state -> ignition.slot.inner -> {fleet_lease, ups}`; closes TOCTOU against
+        // `start_ignition_build`, which holds a transient `FleetLease` gate across `app.ls()`
+        // and `ignition.slot.begin`).
+        if !matches!(req.ignition_guard, IgnitionGuard::None)
+            && let Some(ign_node) = app.catalog.ignition.active_node()
+            && req.ignition_guard.conflicts_with(&ign_node)
+        {
+            return Err(Refusal::State(format!(
+                "node '{ign_node}' is currently running an Ignition core build; wait for it to finish or cancel it first"
+            )));
+        }
+        let (operation, rx) = self.insert_and_publish(
+            state,
+            req.kind,
+            req.group,
+            req.stops,
+            req.initial_phase,
+            req.warning,
+            req.key,
+            Some(lease),
+        );
+        Ok((operation, rx, preempted))
     }
+}
 
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn begin_with_lease_for_nodes(
-        &self,
-        app: &App,
-        kind: OperationKind,
-        group: &str,
-        stops: Vec<String>,
-        initial_phase: OperationPhase,
-        warning: Option<String>,
-        key: &str,
-        target_nodes: &[String],
-    ) -> Result<(Operation, CancelRx), Refusal> {
-        self.begin_with_lease_inner(
-            app,
-            kind,
-            group,
-            stops,
-            initial_phase,
-            warning,
-            key,
-            false,
-            Some(target_nodes),
-        )
-        .map(|(op, rx, _)| (op, rx))
-    }
-
+impl Control {
     /// Insert a new `Running` operation into `state`, release the mutex, persist to disk, and
     /// broadcast the state transition to subscribers.
     #[allow(clippy::too_many_arguments)]
@@ -416,82 +483,6 @@ impl Control {
             key,
             lease,
         ))
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn begin_with_lease_inner(
-        &self,
-        app: &App,
-        kind: OperationKind,
-        group: &str,
-        stops: Vec<String>,
-        initial_phase: OperationPhase,
-        warning: Option<String>,
-        key: &str,
-        preempt_lease: bool,
-        target_nodes: Option<&[String]>,
-    ) -> Result<(Operation, CancelRx, Option<crate::api::FleetLeaseHolder>), Refusal> {
-        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(running) = state
-            .current
-            .as_ref()
-            .filter(|op| op.state == OperationState::Running)
-        {
-            return Err(Refusal::Busy(Box::new(running.clone())));
-        }
-        let (lease, preempted) = if preempt_lease {
-            if app.ups.is_shutdown_executing() {
-                return Err(Refusal::FleetBusy {
-                    owner: "maintenance".into(),
-                    reason: "UPS emergency shutdown in progress".into(),
-                });
-            }
-            let (guard, prev) = app
-                .fleet_lease
-                .preempt_unless_owner("maintenance", "control", format!("{kind} {group} (UPS)"))
-                .map_err(|h| Refusal::FleetBusy {
-                    owner: h.owner.to_owned(),
-                    reason: h.reason,
-                })?;
-            if let Some(ref prev) = prev {
-                tracing::warn!(
-                    prev_owner = prev.owner,
-                    prev_reason = %prev.reason,
-                    "UPS emergency unload preempted active fleet lease"
-                );
-            }
-            (guard, prev)
-        } else {
-            let guard = app
-                .fleet_lease
-                .try_acquire("control", format!("{kind} {group}"))
-                .map_err(|h| Refusal::FleetBusy {
-                    owner: h.owner.to_owned(),
-                    reason: h.reason,
-                })?;
-            (guard, None)
-        };
-        // Check active Ignition node strictly AFTER acquiring FleetLease (closes TOCTOU against
-        // `start_ignition_build`, which re-checks `fleet_lease` inside `ignition.inner` lock).
-        if let Some(req_nodes) = target_nodes
-            && let Some(ign_node) = app.catalog.ignition.active_node()
-            && (req_nodes.is_empty() || req_nodes.iter().any(|n| n == &ign_node))
-        {
-            return Err(Refusal::State(format!(
-                "node '{ign_node}' is currently running an Ignition core build; wait for it to finish or cancel it first"
-            )));
-        }
-        let (operation, rx) = self.insert_and_publish(
-            state,
-            kind,
-            group,
-            stops,
-            initial_phase,
-            warning,
-            key,
-            Some(lease),
-        );
-        Ok((operation, rx, preempted))
     }
 
     /// Record a new operation while taking ownership of an already-acquired `FleetLeaseGuard`

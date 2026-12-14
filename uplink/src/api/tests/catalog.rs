@@ -1544,15 +1544,48 @@ exit 0
     .await;
     assert_eq!(st, StatusCode::CONFLICT, "{del_busy}");
 
-    // Removing a core on the node running Ignition must refuse with 409.
+    // Removing a core on the node running Ignition must refuse with 409 (case-insensitively).
     let (st, rm_busy) = post_json(
         &r,
         "/api/cores/remove",
         &admin_key,
-        &format!(r#"{{"spec":"org/sample@main","nodes":["{local_node}"],"confirm":true}}"#),
+        &format!(
+            r#"{{"spec":"org/sample@main","nodes":["{}"],"confirm":true}}"#,
+            local_node.to_ascii_uppercase()
+        ),
     )
     .await;
     assert_eq!(st, StatusCode::CONFLICT, "{rm_busy}");
+
+    // Starting a controller flare download or pushing a core onto the active Ignition Spark
+    // must also refuse with 409.
+    let (st, dl_busy) = post_json(
+        &r,
+        "/api/downloads",
+        &admin_key,
+        r#"{"repository":"Qwen/Qwen3.8-27B","revision":"main","mode":"flare"}"#,
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT, "{dl_busy}");
+
+    let (st, push_busy) = post_json(
+        &r,
+        "/api/cores/push",
+        &admin_key,
+        &format!(
+            r#"{{"core":"org/sample@main","nodes":["{}"]}}"#,
+            local_node.to_ascii_uppercase()
+        ),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT, "{push_busy}");
+
+    // Ignition SSE subscriber count is surfaced on `/api/self-metrics?format=json`.
+    let _ign_sub = app.catalog.ignition.subscribe();
+    let (st, self_metrics) = get_json(&r, "/api/self-metrics?format=json", Some(&read_key)).await;
+    assert_eq!(st, StatusCode::OK, "{self_metrics}");
+    assert_eq!(self_metrics["sse_subscribers"]["ignition"], 1);
+    drop(_ign_sub);
 
     // Concurrent `--help` cap returns 429 Too Many Requests when all permits are held.
     {
@@ -1583,6 +1616,53 @@ exit 0
         cancelled.state,
         crate::catalog::IgnitionStateKind::Cancelled
     );
+
+    // 7. Concurrent `start_ignition_build` + `control::start` races must never deadlock
+    //    (acyclic lock order via transient `gate_lease`).
+    let _ = std::fs::remove_file(&slow_flag);
+    tokio::time::timeout(Duration::from_secs(5), async {
+        for _ in 0..8 {
+            let app_a = app.clone();
+            let app_b = app.clone();
+            let node_a = local_node.clone();
+            let (res_a, res_b) = tokio::join!(
+                crate::catalog::start_ignition_build(
+                    &app_a,
+                    "test",
+                    crate::catalog::IgnitionBuildRequest {
+                        node: Some(node_a),
+                        spec: crate::catalog::IgnitionCommandSpec {
+                            model: "qwen3.8-27b".into(),
+                            ..crate::catalog::IgnitionCommandSpec::default()
+                        },
+                    },
+                ),
+                crate::control::start(&app_b, "grp-a", "test"),
+            );
+            // At most one can win on the same node, and if Ignition started, wait for it to finish.
+            if let Ok(job) = res_a {
+                assert!(
+                    res_b.is_err(),
+                    "control::start and Ignition must not both succeed simultaneously on the same node"
+                );
+                let _ = wait_for(
+                    Duration::from_secs(3),
+                    DEFAULT_POLL_INTERVAL,
+                    "race ignition completion",
+                    || async {
+                        let cur = app.catalog.ignition.current();
+                        cur.filter(|j| {
+                            j.id == job.id
+                                && j.state != crate::catalog::IgnitionStateKind::Running
+                        })
+                    },
+                )
+                .await;
+            }
+        }
+    })
+    .await
+    .expect("concurrent Ignition + control::start race must complete without deadlock");
 
     let _ = std::fs::remove_dir_all(&dir);
 }

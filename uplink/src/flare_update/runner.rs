@@ -514,13 +514,7 @@ pub async fn start_update(
             .map_err(|h| {
                 MaintError::Conflict(format!("fleet is busy: {} ({})", h.owner, h.reason))
             })?;
-        if !req.force
-            && let Some(ign_node) = app.catalog.ignition.active_node()
-        {
-            return Err(MaintError::Conflict(format!(
-                "an Ignition core build is currently running on '{ign_node}'; wait or cancel it before updating HyperFlare, or pass force=true"
-            )));
-        }
+        crate::maint::ensure_no_active_ignition(app, req.force, "updating HyperFlare")?;
         let id = guard.next_id;
         guard.next_id += 1;
         let job = FlareUpdateJob {

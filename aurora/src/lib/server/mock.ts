@@ -3246,33 +3246,74 @@ class MockCluster {
 		});
 	}
 
-	private async simulateIgnition(job: IgnitionJob) {
-		const lines = [
-			`[${job.binary}] Resolving recipe '${job.model}' on ${job.node}…`,
-			`[${job.binary}] Loading weights & checking tensor hashes…`,
-			`[${job.binary}] Autotuning FlashInfer / b12x kernels on GB10…`,
-			`[${job.binary}] Capturing CUDA graphs & compiling forward pass…`,
-			`[${job.binary}] Writing native core into ~/.cache/flare/cores on ${job.node}…`,
-			`[chaldea] Ignition build #${job.id} succeeded on ${job.node} — refreshing core inventory`
-		];
+	private async simulateJob<
+		J extends {
+			id: number;
+			state: string;
+			finished_at?: number | null;
+			error?: string | null;
+			log?: string[];
+		}
+	>(opts: {
+		job: J;
+		lines: string[];
+		delayMs: number;
+		cancelError?: string;
+		isCancelled: () => boolean;
+		emit: (event: 'state' | 'line', data: unknown) => void;
+		recordHistory: (job: J) => void;
+		onSucceeded: () => void;
+	}) {
+		const { job, lines, delayMs, cancelError, isCancelled, emit, recordHistory, onSucceeded } = opts;
 		for (const line of lines) {
-			if (this.ignCancelRequested) {
+			if (isCancelled()) {
 				job.state = 'cancelled';
 				job.finished_at = Date.now();
-				job.error = 'cancelled by operator';
-				this.emitIgn('state', job);
-				this.ignHistory = [job, ...this.ignHistory.slice(0, 9)];
+				if (cancelError) job.error = cancelError;
+				emit('state', job);
+				recordHistory(job);
 				return;
 			}
 			job.log = [...(job.log ?? []), line];
-			this.emitIgn('line', { job: job.id, line });
-			await new Promise((r) => setTimeout(r, 600));
+			emit('line', { job: job.id, line });
+			await new Promise((r) => setTimeout(r, delayMs));
 		}
 		job.state = 'succeeded';
 		job.finished_at = Date.now();
-		this.emitIgn('state', job);
-		this.ignHistory = [job, ...this.ignHistory.slice(0, 9)];
-		this.pushAudit({ category: 'catalog', event: 'ignition_succeeded', job: job.id, node: job.node, model: job.model, key: 'operator' });
+		emit('state', job);
+		recordHistory(job);
+		onSucceeded();
+	}
+
+	private async simulateIgnition(job: IgnitionJob) {
+		await this.simulateJob({
+			job,
+			lines: [
+				`[${job.binary}] Resolving recipe '${job.model}' on ${job.node}…`,
+				`[${job.binary}] Loading weights & checking tensor hashes…`,
+				`[${job.binary}] Autotuning FlashInfer / b12x kernels on GB10…`,
+				`[${job.binary}] Capturing CUDA graphs & compiling forward pass…`,
+				`[${job.binary}] Writing native core into ~/.cache/flare/cores on ${job.node}…`,
+				`[chaldea] Ignition build #${job.id} succeeded on ${job.node} — refreshing core inventory`
+			],
+			delayMs: 600,
+			cancelError: 'cancelled by operator',
+			isCancelled: () => this.ignCancelRequested,
+			emit: (ev, data) => this.emitIgn(ev, data),
+			recordHistory: (j) => {
+				this.ignHistory = [j, ...this.ignHistory.slice(0, 9)];
+			},
+			onSucceeded: () => {
+				this.pushAudit({
+					category: 'catalog',
+					event: 'ignition_succeeded',
+					job: job.id,
+					node: job.node,
+					model: job.model,
+					key: 'operator'
+				});
+			}
+		});
 	}
 
 	private emitDl(event: 'state' | 'line', data: unknown) {
@@ -3280,32 +3321,32 @@ class MockCluster {
 	}
 
 	private async simulateDownload(job: DownloadJob) {
-		const lines = [
-			`[${job.mode}] Resolving ${job.repository}@${job.revision}…`,
-			`[${job.mode}] Destination: ${job.target_dir}`,
-			`[${job.mode}] Fetching config.json & tokenizer files…`,
-			`[${job.mode}] Downloading safetensors shards (25%)…`,
-			`[${job.mode}] Downloading safetensors shards (68%)…`,
-			`[${job.mode}] Verifying SHA-256 checksums & writing .chaldea-source.json…`,
-			`[${job.mode}] Download complete.`
-		];
-		for (const line of lines) {
-			if (this.dlCancelRequested) {
-				job.state = 'cancelled';
-				job.finished_at = Date.now();
-				this.emitDl('state', job);
-				this.dlHistory = [job, ...this.dlHistory.slice(0, 9)];
-				return;
+		await this.simulateJob({
+			job,
+			lines: [
+				`[${job.mode}] Resolving ${job.repository}@${job.revision}…`,
+				`[${job.mode}] Destination: ${job.target_dir}`,
+				`[${job.mode}] Fetching config.json & tokenizer files…`,
+				`[${job.mode}] Downloading safetensors shards (25%)…`,
+				`[${job.mode}] Downloading safetensors shards (68%)…`,
+				`[${job.mode}] Verifying SHA-256 checksums & writing .chaldea-source.json…`,
+				`[${job.mode}] Download complete.`
+			],
+			delayMs: 500,
+			isCancelled: () => this.dlCancelRequested,
+			emit: (ev, data) => this.emitDl(ev, data),
+			recordHistory: (j) => {
+				this.dlHistory = [j, ...this.dlHistory.slice(0, 9)];
+			},
+			onSucceeded: () => {
+				this.pushAudit({
+					category: 'downloads',
+					event: 'download_finished',
+					repository: job.repository,
+					key: 'operator'
+				});
 			}
-			job.log = [...(job.log ?? []), line];
-			this.emitDl('line', { job: job.id, line });
-			await new Promise((r) => setTimeout(r, 500));
-		}
-		job.state = 'succeeded';
-		job.finished_at = Date.now();
-		this.emitDl('state', job);
-		this.dlHistory = [job, ...this.dlHistory.slice(0, 9)];
-		this.pushAudit({ category: 'downloads', event: 'download_finished', repository: job.repository, key: 'operator' });
+		});
 	}
 
 	private buildQuietHoursStatus(): QuietHoursStatus {

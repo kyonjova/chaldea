@@ -19,10 +19,11 @@ prior in-memory keyring on live reload):
   stop, switch, ping, cancel operation, services/ComfyUI start/stop, full-stack
   start/stop/restart, benchmarks, gateway sync, cache purge, notify test, Quiet
   Hours snooze/run-now).
-- **`admin`** — Full authority, adding fleet OS updates/reboots, model/core
-  deletion & GC, core push/relocate, downloads, group launch/rm, Quiet Hours
-  schedule updates, and service registration/deregistration (fail-closed default
-  for any unclassified route).
+- **`admin`** — Full authority, adding fleet OS updates/reboots, fleet
+  HyperFlare updates, Ignition core builds, model/core deletion & GC, core
+  push/relocate, downloads, group launch/rm, Quiet Hours schedule updates, and
+  service registration/deregistration (fail-closed default for any unclassified
+  route).
 
 Missing, invalid, or expired keys return `401 Unauthorized`; valid keys lacking
 the route's required scope return `403 Forbidden` and record a rate-limited

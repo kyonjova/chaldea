@@ -1265,6 +1265,12 @@ impl Config {
                 unknown_fields.join(", ")
             ));
         }
+        let flare_settings = crate::flare_update::FlareUpdateSettings::from(&config.flare_update);
+        if let Err(err) = crate::flare_update::validate_settings(&flare_settings) {
+            warnings.push(format!(
+                "[flare_update] in uplink.toml is invalid ({err}); defaulting to safe disabled settings until fixed"
+            ));
+        }
 
         Ok(ConfigLoadReport {
             config,
@@ -1467,6 +1473,18 @@ mod tests {
         assert_eq!(config.orbit_backend, OrbitBackend::Wire);
         assert_eq!(config.orbit_protocol_version, Some(7));
         assert_eq!(config.listen, DEFAULT_LISTEN);
+
+        // Invalid [flare_update] settings surface a warning in ConfigLoadReport.
+        let bad_flare =
+            Config::parse_str("[flare_update]\ncore_dir = \"relative/path\"\n").unwrap();
+        assert!(
+            bad_flare
+                .warnings
+                .iter()
+                .any(|w| w.contains("[flare_update]")),
+            "expected [flare_update] validation warning, got {:?}",
+            bad_flare.warnings
+        );
         assert_eq!(config.public_host.as_deref(), Some("192.0.2.11"));
         assert_eq!(config.pre_start, ["/usr/local/bin/purge-all", "--quiet"]);
         assert_eq!(config.start_timeout_seconds, 1800);

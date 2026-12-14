@@ -132,10 +132,10 @@
 		}
 	});
 
-	// Clear stale `--help` output when target node or binary kind changes.
+	// Clear stale `--help` output when target node, binary kind, or model changes.
 	let lastHelpScope = '';
 	$effect(() => {
-		const scope = `${targetNode}:${kind}`;
+		const scope = `${targetNode}:${kind}:${aliasModel}`;
 		if (scope !== lastHelpScope) {
 			lastHelpScope = scope;
 			helpSeq++;
@@ -174,6 +174,8 @@
 		const isOpen = open;
 		if (!isOpen) {
 			wasOpen = false;
+			helpSeq++;
+			helpLoading = false;
 			multiNodeSeq++;
 			multiNodeLoading = false;
 			return;
@@ -184,6 +186,7 @@
 			submitError = null;
 			helpData = null;
 			helpError = null;
+			helpLoading = false;
 			helpSeq++;
 			multiNodeError = null;
 			multiNodeLoading = false;
@@ -238,7 +241,7 @@
 				localCheckpointDir && (modelsDirShared || !pickedInfo || pickedInfo.is_controller)
 			);
 			weightSource = canUseLocal ? 'local' : 'alias';
-			lastHelpScope = `${pickedNode}:${kind}`;
+			lastHelpScope = `${pickedNode}:${kind}:${aliasModel}`;
 		});
 	});
 
@@ -340,10 +343,13 @@
 		</h2>
 		<button
 			type="button"
-			class="rounded-lg p-1.5 transition hover:bg-white/5"
+			disabled={submitting}
+			class="rounded-lg p-1.5 transition hover:bg-white/5 disabled:opacity-45"
 			style="color: var(--c-muted)"
 			aria-label="Close modal"
-			onclick={() => (open = false)}
+			onclick={() => {
+				if (!submitting) open = false;
+			}}
 		>
 			<X class="h-4 w-4" />
 		</button>

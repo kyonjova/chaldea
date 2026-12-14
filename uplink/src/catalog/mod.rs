@@ -46,6 +46,8 @@ pub use self::cores::{get_core_catalog, inspect_hf_core_repo};
 pub use self::downloads::{
     delete_local_model, download_event_to_json, start_core_push, start_download,
 };
+#[cfg(test)]
+pub use self::ignition::IgnitionCommandSpec;
 pub use self::ignition::{
     IgnitionValidateRequest, collect_node_candidates, validate_ignition_model,
 };

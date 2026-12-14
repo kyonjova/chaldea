@@ -130,6 +130,7 @@ pub(super) async fn get_self_metrics(
     sse_subscribers.insert("maintenance", app.maint.subscriber_count());
     sse_subscribers.insert("flare_update", app.flare_update.subscriber_count());
     sse_subscribers.insert("downloads", app.catalog.subscriber_count());
+    sse_subscribers.insert("ignition", app.catalog.ignition.subscriber_count());
 
     let snapshot = app.self_metrics.snapshot(LiveSelfMetrics {
         metrics_stream_alive: stream_alive,

@@ -66,6 +66,7 @@ use self::exec::{
 };
 #[cfg(test)]
 use self::exec::{last_error, started_launch, started_url};
+use self::state::{BeginLease, IgnitionGuard};
 use self::types::OperationPhase;
 use self::watchdog::combine_warnings;
 #[cfg(test)]

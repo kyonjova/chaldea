@@ -304,6 +304,29 @@ pub(crate) fn is_known_cluster_node(app: &App, node: &str) -> bool {
         .any(|k| k.eq_ignore_ascii_case(node))
 }
 
+fn ensure_ignition_idle_on_nodes(
+    app: &App,
+    valid_nodes: &[String],
+    action: &str,
+) -> Result<(), ApiError> {
+    if let Some(ign_node) = app.catalog.ignition.active_node() {
+        let hits_ign = if valid_nodes.is_empty() {
+            crate::sys::is_local_node(&ign_node)
+        } else {
+            valid_nodes
+                .iter()
+                .any(|n| n.eq_ignore_ascii_case(&ign_node))
+        };
+        if hits_ign {
+            return Err(ApiError(
+                StatusCode::CONFLICT,
+                format!("cannot {action} on '{ign_node}' while an Ignition build is active there"),
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn validate_and_dedup_nodes(app: &App, nodes: &[String]) -> Result<Vec<String>, ApiError> {
     let mut out = Vec::with_capacity(nodes.len());
     for raw in nodes {
@@ -604,21 +627,7 @@ pub(super) async fn remove_core(
             ),
         ));
     }
-    if let Some(ign_node) = app.catalog.ignition.active_node() {
-        let hits_ign = if valid_nodes.is_empty() {
-            crate::sys::is_local_node(&ign_node)
-        } else {
-            valid_nodes.iter().any(|n| n == &ign_node)
-        };
-        if hits_ign {
-            return Err(ApiError(
-                StatusCode::CONFLICT,
-                format!(
-                    "cannot remove cached core '{spec}' on '{ign_node}' while an Ignition build is active there"
-                ),
-            ));
-        }
-    }
+    ensure_ignition_idle_on_nodes(&app, &valid_nodes, &format!("remove cached core '{spec}'"))?;
     let mut args = vec!["models".into(), "remove".into(), spec.to_owned()];
     if req.clear_default {
         args.push("--clear-default".into());
@@ -801,21 +810,7 @@ pub(super) async fn gc_cores(
                 ),
             ));
         }
-        if let Some(ign_node) = app.catalog.ignition.active_node() {
-            let hits_ign = if valid_nodes.is_empty() {
-                crate::sys::is_local_node(&ign_node)
-            } else {
-                valid_nodes.iter().any(|n| n == &ign_node)
-            };
-            if hits_ign {
-                return Err(ApiError(
-                    StatusCode::CONFLICT,
-                    format!(
-                        "cannot prune core cache on '{ign_node}' while an Ignition build is active there"
-                    ),
-                ));
-            }
-        }
+        ensure_ignition_idle_on_nodes(&app, &valid_nodes, "prune core cache")?;
     }
     let mut args = vec!["models".into(), "gc".into(), "--json".into()];
     if req.prune {

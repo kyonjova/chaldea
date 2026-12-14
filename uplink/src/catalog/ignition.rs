@@ -41,7 +41,7 @@ impl IgnitionKind {
     }
 }
 
-// ---- 16.1 + 16.2: Validation & Rough VRAM/Node Estimator ---------------------------------------
+// ---- Recipe Matching, Rough VRAM/Node Estimator & Command Builder ------------------------------
 
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -415,7 +415,7 @@ pub(crate) fn validate_ignition_extra_args(
                 ));
             }
             if let Some(val) = inline_val {
-                if val.is_empty() || !is_safe_ignition_token(val) {
+                if val.is_empty() || val.contains("..") || !is_safe_ignition_token(val) {
                     return Err(format!("invalid value in custom flag '{tok}'"));
                 }
                 expect_value_allowed = false;
@@ -429,7 +429,16 @@ pub(crate) fn validate_ignition_extra_args(
                     "unexpected positional token '{tok}' in extra_args (custom args must start with --flag)"
                 ));
             }
-            if !is_safe_ignition_token(tok) {
+            let is_neg_number = tok.strip_prefix('-').is_some_and(|rest| {
+                !rest.is_empty()
+                    && rest.bytes().filter(|&b| b == b'.').count() <= 1
+                    && rest.bytes().all(|b| b.is_ascii_digit() || b == b'.')
+                    && rest.bytes().any(|b| b.is_ascii_digit())
+            });
+            if tok.contains("..")
+                || (tok.starts_with('-') && !is_neg_number)
+                || !is_safe_ignition_token(tok)
+            {
                 return Err(format!("invalid custom flag value '{tok}'"));
             }
             args.push(tok.to_owned());
@@ -1176,10 +1185,16 @@ pub async fn validate_ignition_model(
             .push("Estimated footprint exceeds current cluster memory or GPU count.".to_owned());
     }
 
+    let recommended_can_use_local = models_dir_shared
+        || nodes
+            .iter()
+            .find(|n| n.recommended)
+            .is_none_or(|n| n.is_controller);
     let default_single_node_command = if let Some(ref p) = primary
         && p.supports_single_node
     {
         let model_arg = if local_status == "up_to_date"
+            && recommended_can_use_local
             && let Some(ref dir) = local_checkpoint_dir
         {
             dir.display().to_string()
@@ -1234,7 +1249,7 @@ pub async fn validate_ignition_model(
             let flag = crate::control::resolve_roce_transport(&app.config.topology, &slice, None)
                 .ok()
                 .and_then(|(f, _, _)| f.map(str::to_owned));
-            if slice.len() == multi_tp as usize {
+            if slice.len() == multi_tp as usize && !p.supports_single_node {
                 warnings.push(format!(
                     "No {multi_tp} idle contiguous Sparks are currently free; multi-node preview uses default topology order ({}) — stop conflicting groups first.",
                     slice.join(", ")
@@ -1612,6 +1627,55 @@ mod tests {
                 "expected blocked flag '{blocked}' to be rejected"
             );
         }
+
+        // Short-flag bypasses and `..` traversal in custom flag values must be rejected,
+        // while negative numeric literals remain allowed.
+        for bad_pair in [
+            vec!["--some-bool-flag".into(), "-h".into()],
+            vec!["--some-bool-flag".into(), "-c/tmp/evil.toml".into()],
+            vec!["--some-flag".into(), "../escape".into()],
+            vec!["--some-flag=../escape".into()],
+        ] {
+            assert!(
+                build_ignition_command(
+                    &IgnitionCommandSpec {
+                        model: "qwen3.8-27b".into(),
+                        extra_args: bad_pair.clone(),
+                        ..IgnitionCommandSpec::default()
+                    },
+                    Some(models_dir)
+                )
+                .is_err(),
+                "expected bad extra_args {bad_pair:?} to be rejected"
+            );
+        }
+        assert!(
+            build_ignition_command(
+                &IgnitionCommandSpec {
+                    model: "qwen3.8-27b".into(),
+                    extra_args: vec![
+                        "--seed".into(),
+                        "-1".into(),
+                        "--penalty".into(),
+                        "-0.5".into(),
+                    ],
+                    ..IgnitionCommandSpec::default()
+                },
+                Some(models_dir)
+            )
+            .is_ok()
+        );
+
+        // `IgnitionRecipeMatch` serialization omits internal `draft_repos` and `None` options.
+        let diffed = sample_diffed();
+        let m = IgnitionRecipeMatch::from_diffed(&diffed[0], true, models_dir);
+        let serialized = serde_json::to_value(&m).unwrap();
+        assert!(
+            serialized.get("draft_repos").is_none(),
+            "internal draft_repos must not leak onto wire JSON: {serialized}"
+        );
+        assert!(serialized.get("config_sha256").is_none());
+        assert!(serialized.get("modality").is_none());
     }
 
     #[test]

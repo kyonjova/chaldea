@@ -151,15 +151,24 @@ impl IgnitionState {
         self.slot.snapshot()
     }
 
+    pub fn current(&self) -> Option<IgnitionJob> {
+        self.slot.current()
+    }
+
     /// Return the Spark node currently executing an Ignition build, if any.
     pub fn active_node(&self) -> Option<String> {
-        let (cur, _) = self.slot.snapshot();
-        cur.filter(|j| j.state == IgnitionStateKind::Running)
+        self.slot
+            .current()
+            .filter(|j| j.state == IgnitionStateKind::Running)
             .map(|j| j.node)
     }
 
     pub fn subscribe(&self) -> broadcast::Receiver<IgnitionEvent> {
         self.slot.subscribe()
+    }
+
+    pub fn subscriber_count(&self) -> usize {
+        self.slot.subscriber_count()
     }
 
     pub fn cancel(&self, key: &str) -> Result<IgnitionJob, CatalogError> {
@@ -217,10 +226,15 @@ pub struct IgnitionHelpResponse {
 // ---- Unified Local & Peer SSH Execution (`run_on_spark`) ---------------------------------------
 
 fn expand_tilde_local(raw: &str) -> PathBuf {
-    if let Some(rest) = raw.strip_prefix("~/")
-        && let Ok(home) = std::env::var("HOME")
+    if raw == "~"
+        && let Some(home) = crate::util::home_dir_opt()
     {
-        return PathBuf::from(home).join(rest);
+        return home;
+    }
+    if let Some(rest) = raw.strip_prefix("~/")
+        && let Some(home) = crate::util::home_dir_opt()
+    {
+        return home.join(rest);
     }
     PathBuf::from(raw)
 }
@@ -238,8 +252,8 @@ fn resolve_local_ignition_binary(app: &App, kind: IgnitionKind) -> PathBuf {
         return override_bin;
     }
     let bin = kind.binary_name();
-    if let Ok(home) = std::env::var("HOME") {
-        let local_bin = PathBuf::from(&home).join(".local/bin").join(bin);
+    if let Some(home) = crate::util::home_dir_opt() {
+        let local_bin = home.join(".local/bin").join(bin);
         if local_bin.is_file() {
             return local_bin;
         }
@@ -425,7 +439,7 @@ async fn resolve_target_node(
     Ok((node_name, is_controller))
 }
 
-// ---- 16.3: Recipe `--help` Probe ---------------------------------------------------------------
+// ---- Recipe `--help` Probe ---------------------------------------------------------------------
 
 /// Run `<ignition|ignition-diffusion> export <MODEL> --help` on the selected Spark node so the
 /// operator can inspect that exact recipe's supported options, defaults, and limits inline.
@@ -516,20 +530,16 @@ pub async fn probe_ignition_recipe_help(
     }
 }
 
-// ---- 16.3: Managed Single-Node Ignition Build Runner -------------------------------------------
+// ---- Managed Single-Node Ignition Build Runner -------------------------------------------------
 
-fn check_fleet_guards(app: &App) -> Result<(), CatalogError> {
+/// Check non-lease fleet guards sequentially with zero nested mutex locks.
+/// Callers MUST hold a transient `gate_lease` when relying on these checks for serialization.
+fn check_non_lease_guards(app: &App) -> Result<(), CatalogError> {
     if app.ups.is_outage_blocking() {
         return Err(CatalogError::Conflict(
             "UPS power outage is active; Ignition builds are blocked until utility power returns"
                 .into(),
         ));
-    }
-    if let Some(holder) = app.fleet_lease.current() {
-        return Err(CatalogError::Conflict(format!(
-            "cannot start Ignition build while '{}' holds the fleet lease ({})",
-            holder.owner, holder.reason
-        )));
     }
     if let Some(op) = app.control.running() {
         return Err(CatalogError::Conflict(format!(
@@ -559,18 +569,52 @@ pub async fn start_ignition_build(
     key: &str,
     req: IgnitionBuildRequest,
 ) -> Result<IgnitionJob, CatalogError> {
-    check_fleet_guards(app)?;
-
     let spec = req.spec.clone();
     let models_dir = app.config.catalog.models_dir.clone();
-    let built =
-        tokio::task::spawn_blocking(move || build_ignition_command(&spec, Some(&models_dir)))
-            .await
-            .map_err(|e| CatalogError::Internal(format!("command validation task failed: {e}")))?
-            .map_err(CatalogError::BadRequest)?;
+    let models_dir_check = models_dir.clone();
+    let model_is_abs = Path::new(req.spec.model.trim()).is_absolute();
+    let (built, models_dir_shared) = tokio::task::spawn_blocking(move || {
+        let built = build_ignition_command(&spec, Some(&models_dir))?;
+        let shared = if model_is_abs {
+            super::is_network_fs(&models_dir_check).unwrap_or(false)
+        } else {
+            false
+        };
+        Ok::<_, String>((built, shared))
+    })
+    .await
+    .map_err(|e| CatalogError::Internal(format!("command validation task failed: {e}")))?
+    .map_err(CatalogError::BadRequest)?;
 
     let kind = req.spec.kind.unwrap_or(IgnitionKind::Llm);
     let (node, is_controller) = resolve_target_node(app, req.node.as_deref()).await?;
+
+    if model_is_abs && !is_controller && !models_dir_shared {
+        return Err(CatalogError::BadRequest(format!(
+            "local checkpoint path '{}' is only mounted on the controller (models_dir is not a shared filesystem); use a recipe alias or Hugging Face repo id when targeting peer Spark '{node}'",
+            req.spec.model.trim()
+        )));
+    }
+
+    // Hold a transient `FleetLease` gate across non-lease guard checks, the fresh Orbit idle
+    // probe, and `ignition.slot.begin(...)`. This eliminates both:
+    //  - AB-BA lock-order inversions (foreign subsystem mutexes are NEVER locked inside
+    //    `ignition.slot.inner`; lock order is strictly `{foreign} -> ignition.slot.inner ->
+    //    {fleet_lease, ups}`), and
+    //  - TOCTOU races between `app.ls()` and publishing the running Ignition job.
+    // The gate lease is dropped immediately after `slot.begin` publishes the job so other Sparks
+    // can continue serving and switching groups during compilation.
+    let gate_lease = app
+        .fleet_lease
+        .try_acquire("ignition", format!("starting Ignition build on {node}"))
+        .map_err(|h| {
+            CatalogError::Conflict(format!(
+                "cannot start Ignition build while '{}' holds the fleet lease ({})",
+                h.owner, h.reason
+            ))
+        })?;
+
+    check_non_lease_guards(app)?;
 
     // Fail closed if Orbit cannot be queried or the target Spark is unreachable/busy.
     app.invalidate().await;
@@ -603,9 +647,7 @@ pub async fn start_ignition_build(
         )));
     }
 
-    // Re-check all cross-subsystem guards strictly INSIDE the slot lock before publishing the job
-    // so concurrent `control`/`maint`/`flare_update` acquisitions cannot TOCTOU-race us.
-    let (job, cancel_rx) = app.catalog.ignition.slot.begin(
+    let begin_res = app.catalog.ignition.slot.begin(
         |cur| {
             format!(
                 "Ignition job #{} is already running on '{}' ({})",
@@ -613,7 +655,13 @@ pub async fn start_ignition_build(
             )
         },
         |id| {
-            check_fleet_guards(app)?;
+            // Re-check leaf UPS outage flag inside the slot lock (covers UPS lease preemption).
+            if app.ups.is_outage_blocking() {
+                return Err(CatalogError::Conflict(
+                    "UPS power outage is active; Ignition builds are blocked until utility power returns"
+                        .into(),
+                ));
+            }
             Ok((
                 IgnitionJob {
                     id,
@@ -637,7 +685,9 @@ pub async fn start_ignition_build(
                 None,
             ))
         },
-    )?;
+    );
+    drop(gate_lease);
+    let (job, cancel_rx) = begin_res?;
 
     app.record_audit(
         "catalog",
@@ -754,10 +804,17 @@ mod tests {
         );
         assert!(cmd.starts_with("bash -lc "));
         assert!(cmd.contains("exec \"$BIN\" \"$@\""));
-        // The adversarial dir must appear strictly as a single-quoted positional argument after `_`.
+        // The adversarial dir must appear strictly once in the positional arguments after ` _ `,
+        // never inside the bash script body itself.
+        let (script_part, positional_part) = cmd
+            .split_once(" _ ")
+            .expect("remote cmdline must separate constant script and positional args with ` _ `");
+        assert!(
+            !script_part.contains("pwned") && !script_part.contains(evil_dir),
+            "script body must remain constant without interpolating recipes_dir: {script_part}"
+        );
         let quoted_evil = crate::util::shell_quote(evil_dir);
-        assert!(cmd.contains(&quoted_evil));
-        assert!(!cmd.contains(&format!("echo \"[chaldea] ignition not found on $(hostname -s) (checked ~/.local/bin/ignition and {evil_dir}")));
+        assert_eq!(positional_part.matches(&quoted_evil).count(), 1);
     }
 
     #[test]

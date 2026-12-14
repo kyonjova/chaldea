@@ -8,22 +8,28 @@ pub struct DraftCheckpoint {
     pub hf_command: String,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
 pub struct RawRecipeEntry {
     pub recipe: String,
     pub alias: String,
     pub served_model_name: String,
     pub repository: String,
     pub revision: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub architecture: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub context: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub stored_bytes: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub device_bytes: Option<u64>,
     pub tp_sizes: Vec<u32>,
     pub has_engram: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub modality: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub config_sha256: Option<String>,
+    #[serde(skip_serializing)]
     pub draft_repos: Vec<(String, String, String)>,
 }
 
@@ -545,6 +551,14 @@ impl<J: TrackedJob> PersistedJobSlot<J> {
             self.persist_latest();
             self.shell.emit(JobSlotEvent::State(Box::new(job)));
         }
+    }
+
+    pub(super) fn current(&self) -> Option<J> {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .current
+            .clone()
     }
 
     pub(super) fn snapshot(&self) -> (Option<J>, Vec<J>) {

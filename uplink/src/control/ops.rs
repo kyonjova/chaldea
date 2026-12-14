@@ -107,14 +107,23 @@ pub async fn service_start(app: &Arc<App>, id: &str, key: &str) -> Result<Operat
     if st.state == "ready" {
         return Err(Refusal::State(format!("service '{id}' is already ready")));
     }
-    let (operation, cancel_rx) = app.control.begin_with_lease(
+    let svc_node = svc
+        .config
+        .node
+        .clone()
+        .unwrap_or_else(crate::sys::hostname_short);
+    let (operation, cancel_rx, _) = app.control.begin_with_lease(
         app,
-        OperationKind::ServiceStart,
-        id,
-        Vec::new(),
-        OperationPhase::StartingService,
-        None,
-        key,
+        BeginLease {
+            kind: OperationKind::ServiceStart,
+            group: id,
+            stops: Vec::new(),
+            initial_phase: OperationPhase::StartingService,
+            warning: None,
+            key,
+            preempt_lease: false,
+            ignition_guard: IgnitionGuard::Nodes(std::slice::from_ref(&svc_node)),
+        },
     )?;
     let plan = Plan::ServiceStart {
         service: Box::new(svc),
@@ -168,16 +177,18 @@ async fn service_stop_inner(
             pending: st.pending,
         });
     }
-    let (operation, cancel_rx, preempted) = app.control.begin_with_lease_inner(
+    let (operation, cancel_rx, preempted) = app.control.begin_with_lease(
         app,
-        OperationKind::ServiceStop,
-        id,
-        Vec::new(),
-        OperationPhase::StoppingService,
-        None,
-        key,
-        preempt_lease,
-        None,
+        BeginLease {
+            kind: OperationKind::ServiceStop,
+            group: id,
+            stops: Vec::new(),
+            initial_phase: OperationPhase::StoppingService,
+            warning: None,
+            key,
+            preempt_lease,
+            ignition_guard: IgnitionGuard::None,
+        },
     )?;
     if let Some(prev) = preempted {
         app.record_audit(
@@ -353,17 +364,23 @@ where
     } else {
         OperationPhase::Stopping
     };
-    let ignition_guard_nodes = (kind != OperationKind::Stop).then_some(nodes.as_slice());
-    let (operation, cancel_rx, preempted) = app.control.begin_with_lease_inner(
+    let ignition_guard = if kind == OperationKind::Stop {
+        IgnitionGuard::None
+    } else {
+        IgnitionGuard::for_nodes(&nodes)
+    };
+    let (operation, cancel_rx, preempted) = app.control.begin_with_lease(
         app,
-        kind,
-        name,
-        stops,
-        initial_phase,
-        warning,
-        key,
-        preempt_lease,
-        ignition_guard_nodes,
+        BeginLease {
+            kind,
+            group: name,
+            stops,
+            initial_phase,
+            warning,
+            key,
+            preempt_lease,
+            ignition_guard,
+        },
     )?;
     if let Some(prev) = preempted {
         app.record_audit(
@@ -428,14 +445,19 @@ pub async fn comfy_start(app: &Arc<App>, key: &str) -> Result<Operation, Refusal
     if st.state == "ready" {
         return Err(Refusal::State("ComfyUI is already ready".into()));
     }
-    let (operation, cancel_rx) = app.control.begin_with_lease(
+    let local_node = crate::sys::hostname_short();
+    let (operation, cancel_rx, _) = app.control.begin_with_lease(
         app,
-        OperationKind::ComfyStart,
-        "comfy",
-        Vec::new(),
-        OperationPhase::StartingComfy,
-        None,
-        key,
+        BeginLease {
+            kind: OperationKind::ComfyStart,
+            group: "comfy",
+            stops: Vec::new(),
+            initial_phase: OperationPhase::StartingComfy,
+            warning: None,
+            key,
+            preempt_lease: false,
+            ignition_guard: IgnitionGuard::Nodes(std::slice::from_ref(&local_node)),
+        },
     )?;
     let plan = Plan::ComfyStart;
     tokio::spawn(carry(app.clone(), operation.clone(), plan, cancel_rx));
@@ -472,16 +494,18 @@ async fn comfy_stop_inner(
             pending: st.pending,
         });
     }
-    let (operation, cancel_rx, preempted) = app.control.begin_with_lease_inner(
+    let (operation, cancel_rx, preempted) = app.control.begin_with_lease(
         app,
-        OperationKind::ComfyStop,
-        "comfy",
-        Vec::new(),
-        OperationPhase::StoppingComfy,
-        None,
-        key,
-        preempt_lease,
-        None,
+        BeginLease {
+            kind: OperationKind::ComfyStop,
+            group: "comfy",
+            stops: Vec::new(),
+            initial_phase: OperationPhase::StoppingComfy,
+            warning: None,
+            key,
+            preempt_lease,
+            ignition_guard: IgnitionGuard::None,
+        },
     )?;
     if let Some(prev) = preempted {
         app.record_audit(
@@ -560,15 +584,18 @@ pub async fn full_start(
     } else {
         OperationPhase::StartingComfy
     };
-    let (operation, cancel_rx) = app.control.begin_with_lease_for_nodes(
+    let (operation, cancel_rx, _) = app.control.begin_with_lease(
         app,
-        OperationKind::FullStart,
-        &target,
-        Vec::new(),
-        initial_phase,
-        warning,
-        key,
-        &saved.nodes,
+        BeginLease {
+            kind: OperationKind::FullStart,
+            group: &target,
+            stops: Vec::new(),
+            initial_phase,
+            warning,
+            key,
+            preempt_lease: false,
+            ignition_guard: IgnitionGuard::for_nodes(&saved.nodes),
+        },
     )?;
     let plan = Plan::Start(StartSpec {
         nodes: saved.nodes.clone(),
@@ -711,14 +738,18 @@ pub async fn full_stop(app: &Arc<App>, key: &str, opts: StopDrain) -> Result<Ope
         .first()
         .cloned()
         .unwrap_or_else(|| "comfy".to_owned());
-    let (operation, cancel_rx) = app.control.begin_with_lease(
+    let (operation, cancel_rx, _) = app.control.begin_with_lease(
         app,
-        OperationKind::FullStop,
-        &label,
-        running_groups,
-        initial_phase,
-        None,
-        key,
+        BeginLease {
+            kind: OperationKind::FullStop,
+            group: &label,
+            stops: running_groups,
+            initial_phase,
+            warning: None,
+            key,
+            preempt_lease: false,
+            ignition_guard: IgnitionGuard::None,
+        },
     )?;
     let plan = Plan::Stop(PlannedStop {
         groups: operation.stops.clone(),
@@ -786,15 +817,18 @@ pub async fn full_restart(
     } else {
         OperationPhase::Preparing
     };
-    let (operation, cancel_rx) = app.control.begin_with_lease_for_nodes(
+    let (operation, cancel_rx, _) = app.control.begin_with_lease(
         app,
-        OperationKind::FullRestart,
-        &target,
-        running_groups,
-        initial_phase,
-        warning,
-        key,
-        &saved.nodes,
+        BeginLease {
+            kind: OperationKind::FullRestart,
+            group: &target,
+            stops: running_groups,
+            initial_phase,
+            warning,
+            key,
+            preempt_lease: false,
+            ignition_guard: IgnitionGuard::for_nodes(&saved.nodes),
+        },
     )?;
     let plan = Plan::Full {
         stop: PlannedStop {
@@ -883,15 +917,18 @@ pub async fn launch_custom(
     } else {
         OperationPhase::Preparing
     };
-    let (operation, cancel_rx) = app.control.begin_with_lease_for_nodes(
+    let (operation, cancel_rx, _) = app.control.begin_with_lease(
         app,
-        OperationKind::Launch,
-        &label,
-        Vec::new(),
-        initial_phase,
-        warning,
-        key,
-        &built.nodes,
+        BeginLease {
+            kind: OperationKind::Launch,
+            group: &label,
+            stops: Vec::new(),
+            initial_phase,
+            warning,
+            key,
+            preempt_lease: false,
+            ignition_guard: IgnitionGuard::for_nodes(&built.nodes),
+        },
     )?;
     if !spec.persistent {
         let track_name = explicit_name.unwrap_or(label.as_str());
@@ -934,15 +971,18 @@ pub async fn purge_cluster(app: &Arc<App>, key: &str) -> Result<Operation, Refus
     }
     nodes.sort();
     nodes.dedup();
-    let (operation, cancel_rx) = app.control.begin_with_lease_for_nodes(
+    let (operation, cancel_rx, _) = app.control.begin_with_lease(
         app,
-        OperationKind::Purge,
-        "cluster",
-        Vec::new(),
-        OperationPhase::Preparing,
-        None,
-        key,
-        &nodes,
+        BeginLease {
+            kind: OperationKind::Purge,
+            group: "cluster",
+            stops: Vec::new(),
+            initial_phase: OperationPhase::Preparing,
+            warning: None,
+            key,
+            preempt_lease: false,
+            ignition_guard: IgnitionGuard::for_nodes(&nodes),
+        },
     )?;
     let plan = Plan::Purge { nodes };
     tokio::spawn(carry(app.clone(), operation.clone(), plan, cancel_rx));
