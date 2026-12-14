@@ -624,29 +624,65 @@ export class PowerController {
 		void (async () => {
 			try {
 				if (opts.unloadFirst && hasActive) {
-					this.log(job, 'Unloading running models & services via Uplink…');
-					const unloadRes = await uplinkFetch('quiet-hours/run-now', { method: 'POST' }, 5000);
+					this.log(job, 'Unloading all running models & services via Uplink (fleet/down)…');
+					const unloadRes = await uplinkFetch(
+						'fleet/down',
+						{
+							method: 'POST',
+							headers: { 'Content-Type': 'application/json' },
+							body: '{}'
+						},
+						10_000
+					);
 					if (!unloadRes.ok) {
-						throw new Error(`Uplink unload refused (HTTP ${unloadRes.status})`);
+						const errBody = (await unloadRes.json().catch(() => ({}))) as { error?: string };
+						throw new Error(errBody.error || `Uplink fleet unload refused (HTTP ${unloadRes.status})`);
 					}
-					const unloadDeadline = Date.now() + 180_000;
-					let unloaded = false;
-					while (Date.now() < unloadDeadline) {
-						await new Promise((r) => setTimeout(r, 2000));
-						const qRes = await uplinkFetch('quiet-hours', { method: 'GET' }, 3000);
-						if (qRes.ok) {
-							const q = (await qRes.json()) as { running?: boolean; last_error?: string | null };
-							if (!q.running) {
-								if (q.last_error) throw new Error(`Unload failed: ${q.last_error}`);
-								unloaded = true;
-								break;
+					const unloadBody = (await unloadRes.json().catch(() => ({}))) as {
+						already_idle?: boolean;
+						operation?: { id?: number };
+					};
+					if (unloadRes.status === 200 && unloadBody.already_idle) {
+						this.log(job, 'Fleet is already idle.');
+					} else {
+						const expectedOpId = unloadBody.operation?.id;
+						const unloadDeadline = Date.now() + 180_000;
+						let unloaded = false;
+						while (Date.now() < unloadDeadline) {
+							await new Promise((r) => setTimeout(r, 1500));
+							const opRes = await uplinkFetch('operation', { method: 'GET' }, 3000);
+							if (opRes.ok) {
+								const opPayload = (await opRes.json()) as {
+									operation?: { id?: number; state?: string; error?: string | null } | null;
+								};
+								const op = opPayload.operation;
+								if (!op) {
+									unloaded = true;
+									break;
+								}
+								if (expectedOpId !== undefined && op.id !== expectedOpId) {
+									if (op.state !== 'running') {
+										unloaded = true;
+										break;
+									}
+									continue;
+								}
+								if (op.state !== 'running') {
+									if (op.state !== 'succeeded') {
+										throw new Error(
+											op.error || `Fleet unload ended in state '${op.state ?? 'unknown'}'`
+										);
+									}
+									unloaded = true;
+									break;
+								}
 							}
 						}
+						if (!unloaded) {
+							throw new Error('Fleet unload did not finish within 180s; aborting graceful power-cycle for safety');
+						}
+						this.log(job, 'Fleet unload complete.');
 					}
-					if (!unloaded) {
-						throw new Error('Runtime unload did not finish within 180s; aborting graceful power-cycle for safety');
-					}
-					this.log(job, 'Runtime unload complete.');
 				}
 
 				job.phase = 'shutting_down';
@@ -656,7 +692,7 @@ export class PowerController {
 					{
 						method: 'POST',
 						headers: { 'Content-Type': 'application/json' },
-						body: JSON.stringify({ force: Boolean(opts.forceShutdown || opts.unloadFirst) })
+						body: JSON.stringify({ force: Boolean(opts.forceShutdown) })
 					},
 					8000
 				);

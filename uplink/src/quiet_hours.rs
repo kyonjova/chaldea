@@ -1610,6 +1610,142 @@ fn defer_ups_restore_to_quiet_hours(
     )
 }
 
+fn service_is_quiet_hours_managed(app: &App, svc_id: &str) -> bool {
+    if !app.quiet_hours.current_state().config.stop_services {
+        return false;
+    }
+    app.services
+        .get(svc_id)
+        .is_none_or(|svc| svc.config.stop_on_quiet_hours)
+}
+
+fn partition_quiet_hours_services(app: &App, services: &[String]) -> (Vec<String>, Vec<String>) {
+    let mut managed = Vec::new();
+    let mut exempt = Vec::new();
+    for id in services {
+        if service_is_quiet_hours_managed(app, id) {
+            managed.push(id.clone());
+        } else {
+            exempt.push(id.clone());
+        }
+    }
+    (managed, exempt)
+}
+
+async fn resume_service_list_for_ups(
+    app: &Arc<App>,
+    services: &[String],
+    honor_quiet_hours_block: bool,
+    started_services: &mut Vec<String>,
+) -> Result<Option<String>, String> {
+    for (s_idx, svc_id) in services.iter().enumerate() {
+        if app.ups.try_requeue_for_outage(&[], &services[s_idx..]) {
+            return Err(format!(
+                "aborted UPS service restore (new outage active); re-queued {} service(s)",
+                services.len() - s_idx
+            ));
+        }
+        if honor_quiet_hours_block && app.quiet_hours.is_blocking_launches() {
+            let (managed, exempt) = partition_quiet_hours_services(app, &services[s_idx..]);
+            let mut deferred_msg = None;
+            if !managed.is_empty() {
+                deferred_msg = Some(defer_ups_restore_to_quiet_hours(app, &[], &managed));
+            }
+            if !exempt.is_empty() {
+                Box::pin(resume_service_list_for_ups(
+                    app,
+                    &exempt,
+                    false,
+                    started_services,
+                ))
+                .await?;
+            }
+            return Ok(deferred_msg);
+        }
+        let res = if svc_id == "comfy" && app.config.comfy.is_some() {
+            control::comfy_start(app, "ups-monitor").await
+        } else {
+            control::service_start(app, svc_id, "ups-monitor").await
+        };
+        let mut svc_started = false;
+        match res {
+            Ok(op) => {
+                if let Some(done) = wait_for_operation(app, op.id, DEFAULT_OP_WAIT_TIMEOUT).await
+                    && done.state == OperationState::Succeeded
+                {
+                    svc_started = true;
+                    started_services.push(svc_id.clone());
+                }
+            }
+            Err(control::Refusal::State(_)) => {
+                svc_started = true;
+            }
+            Err(_) => {}
+        }
+        let next_s_idx = if svc_started { s_idx + 1 } else { s_idx };
+        if next_s_idx < services.len() {
+            if app.ups.try_requeue_for_outage(&[], &services[next_s_idx..]) {
+                return Err(format!(
+                    "aborted UPS service restore (new outage active); re-queued {} service(s)",
+                    services.len() - next_s_idx
+                ));
+            }
+            if honor_quiet_hours_block && app.quiet_hours.is_blocking_launches() {
+                let (managed, exempt) =
+                    partition_quiet_hours_services(app, &services[next_s_idx..]);
+                let mut deferred_msg = None;
+                if !managed.is_empty() {
+                    deferred_msg = Some(defer_ups_restore_to_quiet_hours(app, &[], &managed));
+                }
+                if !exempt.is_empty() {
+                    Box::pin(resume_service_list_for_ups(
+                        app,
+                        &exempt,
+                        false,
+                        started_services,
+                    ))
+                    .await?;
+                }
+                return Ok(deferred_msg);
+            }
+        }
+    }
+    Ok(None)
+}
+
+async fn defer_and_resume_exempt_for_ups(
+    app: &Arc<App>,
+    remaining_groups: &[String],
+    remaining_services: &[String],
+    started_services: &mut Vec<String>,
+) -> String {
+    let (managed_services, exempt_services) =
+        partition_quiet_hours_services(app, remaining_services);
+    let deferred_msg = if !remaining_groups.is_empty() || !managed_services.is_empty() {
+        Some(defer_ups_restore_to_quiet_hours(
+            app,
+            remaining_groups,
+            &managed_services,
+        ))
+    } else {
+        None
+    };
+    if !exempt_services.is_empty()
+        && let Err(abort_msg) =
+            resume_service_list_for_ups(app, &exempt_services, false, started_services).await
+    {
+        return abort_msg;
+    }
+    match (deferred_msg, started_services.is_empty()) {
+        (Some(msg), true) => msg,
+        (Some(msg), false) => format!(
+            "{msg}; resumed {} quiet-exempt service(s)",
+            started_services.len()
+        ),
+        (None, _) => format!("resumed 0 group(s), {} service(s)", started_services.len()),
+    }
+}
+
 /// Optionally resume saved group(s) & auxiliary service(s) after utility mains power has
 /// stabilized (`[ups].on_restore = "resume_last"`), skipping any group whose nodes are occupied.
 pub(crate) async fn resume_for_ups(
@@ -1627,16 +1763,16 @@ pub(crate) async fn resume_for_ups(
         );
     }
 
-    // Never wake GPUs into an active Quiet Hours window; hand the workloads over to Quiet Hours
-    // so they wake cleanly when the quiet window ends.
-    if app.quiet_hours.is_blocking_launches() {
-        return defer_ups_restore_to_quiet_hours(app, groups, services);
-    }
-
     let mut started_groups = Vec::new();
     let mut skipped_groups = Vec::new();
     let mut started_services = Vec::new();
     let mut errors = Vec::new();
+
+    // Never wake GPUs or Quiet-Hours-managed services into an active Quiet Hours window; hand
+    // them over to Quiet Hours while still restoring Quiet-Hours-exempt services immediately.
+    if app.quiet_hours.is_blocking_launches() {
+        return defer_and_resume_exempt_for_ups(app, groups, services, &mut started_services).await;
+    }
 
     for (idx, group) in groups.iter().enumerate() {
         if app.ups.try_requeue_for_outage(&groups[idx..], services) {
@@ -1647,7 +1783,13 @@ pub(crate) async fn resume_for_ups(
             );
         }
         if app.quiet_hours.is_blocking_launches() {
-            return defer_ups_restore_to_quiet_hours(app, &groups[idx..], services);
+            return defer_and_resume_exempt_for_ups(
+                app,
+                &groups[idx..],
+                services,
+                &mut started_services,
+            )
+            .await;
         }
         app.invalidate().await;
         let mut group_started = false;
@@ -1688,53 +1830,29 @@ pub(crate) async fn resume_for_ups(
                 );
             }
             if app.quiet_hours.is_blocking_launches() {
-                return defer_ups_restore_to_quiet_hours(app, &groups[next_idx..], services);
+                return defer_and_resume_exempt_for_ups(
+                    app,
+                    &groups[next_idx..],
+                    services,
+                    &mut started_services,
+                )
+                .await;
             }
         }
     }
 
-    for (s_idx, svc_id) in services.iter().enumerate() {
-        if app.ups.try_requeue_for_outage(&[], &services[s_idx..]) {
+    match resume_service_list_for_ups(app, services, true, &mut started_services).await {
+        Ok(Some(deferred_msg)) => {
+            if started_services.is_empty() {
+                return deferred_msg;
+            }
             return format!(
-                "aborted UPS service restore (new outage active); re-queued {} service(s)",
-                services.len() - s_idx
+                "{deferred_msg}; resumed {} service(s)",
+                started_services.len()
             );
         }
-        if app.quiet_hours.is_blocking_launches() {
-            return defer_ups_restore_to_quiet_hours(app, &[], &services[s_idx..]);
-        }
-        let res = if svc_id == "comfy" && app.config.comfy.is_some() {
-            control::comfy_start(app, "ups-monitor").await
-        } else {
-            control::service_start(app, svc_id, "ups-monitor").await
-        };
-        let mut svc_started = false;
-        match res {
-            Ok(op) => {
-                if let Some(done) = wait_for_operation(app, op.id, DEFAULT_OP_WAIT_TIMEOUT).await
-                    && done.state == OperationState::Succeeded
-                {
-                    svc_started = true;
-                    started_services.push(svc_id.clone());
-                }
-            }
-            Err(control::Refusal::State(_)) => {
-                svc_started = true;
-            }
-            Err(_) => {}
-        }
-        let next_s_idx = if svc_started { s_idx + 1 } else { s_idx };
-        if next_s_idx < services.len() {
-            if app.ups.try_requeue_for_outage(&[], &services[next_s_idx..]) {
-                return format!(
-                    "aborted UPS service restore (new outage active); re-queued {} service(s)",
-                    services.len() - next_s_idx
-                );
-            }
-            if app.quiet_hours.is_blocking_launches() {
-                return defer_ups_restore_to_quiet_hours(app, &[], &services[next_s_idx..]);
-            }
-        }
+        Ok(None) => {}
+        Err(abort_msg) => return abort_msg,
     }
 
     if errors.is_empty() {
@@ -2255,19 +2373,12 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
 
-        // Bind two ephemeral TCP ports and drive them via flag files so stop operations verify TCP drop.
-        let p1 = tokio::net::TcpListener::bind("127.0.0.1:0")
-            .await
-            .unwrap()
-            .local_addr()
-            .unwrap()
-            .port();
-        let p2 = tokio::net::TcpListener::bind("127.0.0.1:0")
-            .await
-            .unwrap()
-            .local_addr()
-            .unwrap()
-            .port();
+        // Bind two ephemeral TCP listeners and keep them bound into the background task (no
+        // drop-and-rebind port-stealing race or startup sleep).
+        let bound_l1 = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let p1 = bound_l1.local_addr().unwrap().port();
+        let bound_l2 = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let p2 = bound_l2.local_addr().unwrap().port();
 
         let flag_stop = dir.join("svc-stop.running");
         let flag_keep = dir.join("svc-keep.running");
@@ -2281,8 +2392,8 @@ mod tests {
         let f1 = flag_stop.clone();
         let f2 = flag_keep.clone();
         let daemon = tokio::spawn(async move {
-            let mut l1 = tokio::net::TcpListener::bind(("127.0.0.1", p1)).await.ok();
-            let mut l2 = tokio::net::TcpListener::bind(("127.0.0.1", p2)).await.ok();
+            let mut l1 = Some(bound_l1);
+            let mut l2 = Some(bound_l2);
             loop {
                 if !f1.exists() {
                     drop(l1.take());
@@ -2293,8 +2404,6 @@ mod tests {
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
         });
-        // Give listeners a moment to bind.
-        tokio::time::sleep(Duration::from_millis(40)).await;
 
         let mut cfg = crate::config::Config {
             flare: std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fake-flare"),
@@ -2413,6 +2522,201 @@ mod tests {
         );
 
         daemon.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn legacy_comfy_override_and_ups_restore_respect_stop_on_quiet_hours() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!(
+            "chaldea-qh-comfy-ups-optout-{}-{}",
+            std::process::id(),
+            now_millis()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // Reserve an ephemeral port and bind it once `start-keep` runs so `service_start` observes
+        // a real `stopped -> ready` transition during `resume_for_ups`.
+        let probe_bind = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let keep_port = probe_bind.local_addr().unwrap().port();
+        drop(probe_bind);
+
+        let started_flag = dir.join("svc-keep.started");
+        let start_script = dir.join("start-keep");
+        std::fs::write(
+            &start_script,
+            format!("#!/bin/sh\ntouch \"{}\"\nexit 0\n", started_flag.display()),
+        )
+        .unwrap();
+        std::fs::set_permissions(&start_script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let started_watcher = started_flag.clone();
+        let keep_daemon = tokio::spawn(async move {
+            let mut active: Option<tokio::net::TcpListener> = None;
+            loop {
+                if started_watcher.exists() && active.is_none() {
+                    active = tokio::net::TcpListener::bind(("127.0.0.1", keep_port))
+                        .await
+                        .ok();
+                }
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+        });
+
+        let now = local_clock_now();
+        let now_min = (now.hour * 60 + now.minute) as i32;
+        let start_min = (now_min + 1440 - 60) % 1440;
+        let end_min = (now_min + 60) % 1440;
+
+        let mut cfg = crate::config::Config {
+            flare: std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fake-flare"),
+            ..crate::config::Config::default()
+        };
+        cfg.ups.enabled = true;
+        cfg.quiet_hours = QuietHoursConfig {
+            enabled: true,
+            days: vec![
+                Weekday::Mon,
+                Weekday::Tue,
+                Weekday::Wed,
+                Weekday::Thu,
+                Weekday::Fri,
+                Weekday::Sat,
+                Weekday::Sun,
+            ],
+            start_time: format!("{:02}:{:02}", start_min / 60, start_min % 60),
+            end_time: format!("{:02}:{:02}", end_min / 60, end_min % 60),
+            stop_services: true,
+            resume_services: false,
+            resume_mode: ResumeMode::LastRunning,
+            ..QuietHoursConfig::default()
+        };
+        // Legacy `[comfy]` with a stop command, overridden by `[[service]] id = "comfy"` setting
+        // `stop_on_quiet_hours = false`.
+        cfg.comfy = Some(crate::config::ComfyConfig {
+            url: "http://127.0.0.1:1".into(),
+            start: vec!["/bin/true".into()],
+            stop: vec!["/bin/true".into()],
+            ..crate::config::ComfyConfig::default()
+        });
+        cfg.services = vec![
+            crate::config::ServiceConfig {
+                id: "comfy".into(),
+                name: Some("ComfyUI Override".into()),
+                kind: crate::config::ServiceKind::Comfy,
+                driver: crate::config::ServiceDriver::Command,
+                start: vec!["/bin/true".into()],
+                stop: vec!["/bin/true".into()],
+                url: "http://127.0.0.1:1".into(),
+                stop_on_quiet_hours: false,
+                ..crate::config::ServiceConfig::default()
+            },
+            crate::config::ServiceConfig {
+                id: "svc-stop".into(),
+                name: Some("QH Managed".into()),
+                kind: crate::config::ServiceKind::Tcp,
+                driver: crate::config::ServiceDriver::Command,
+                start: vec!["/bin/true".into()],
+                stop: vec!["/bin/true".into()],
+                url: "tcp://127.0.0.1:1".into(),
+                stop_on_quiet_hours: true,
+                ..crate::config::ServiceConfig::default()
+            },
+            crate::config::ServiceConfig {
+                id: "svc-keep".into(),
+                name: Some("QH Exempt".into()),
+                kind: crate::config::ServiceKind::Tcp,
+                driver: crate::config::ServiceDriver::Command,
+                start: vec![start_script.display().to_string()],
+                stop: vec!["/bin/true".into()],
+                url: format!("tcp://127.0.0.1:{keep_port}"),
+                stop_on_quiet_hours: false,
+                start_timeout_seconds: 10,
+                ..crate::config::ServiceConfig::default()
+            },
+        ];
+
+        let mut keys = crate::keys::Keys::open(&dir).unwrap();
+        let _ = keys.create("ops").unwrap();
+        let flare = crate::flare::Flare::cli(
+            cfg.flare.clone(),
+            None,
+            vec![(
+                "FAKE_FLARE_STATE".into(),
+                dir.join("fake-state").display().to_string(),
+            )],
+        );
+        let store = Arc::new(crate::metrics::Store::new());
+        store.set_comfy(crate::comfy::ComfyState {
+            state: "ready",
+            url: "http://127.0.0.1:1".into(),
+            version: None,
+            running: 0,
+            pending: 0,
+            busy: false,
+            ram_total: None,
+            ram_free: None,
+            vram_total: None,
+            vram_free: None,
+            torch_vram_total: None,
+            torch_vram_free: None,
+            checked_at: 1,
+        });
+        let app = Arc::new(App::new(cfg, flare, store, keys, None, dir.join("state")));
+
+        // 1. Legacy `[comfy]` overridden by `[[service]] id = "comfy"` honors `stop_on_quiet_hours = false`
+        //    for Quiet Hours while remaining in `stoppable_service_ids()` for UPS/Down Fleet/maint.
+        let cached = crate::workload::snapshot_cached(&app);
+        assert!(cached.comfy_running);
+        assert!(!cached.comfy_stop_on_quiet_hours);
+        assert!(cached.stoppable_service_ids().contains(&"comfy".to_owned()));
+        let (qh_stop, qh_exempt) = cached.quiet_hours_stoppable_service_ids();
+        assert!(!qh_stop.contains(&"comfy".to_owned()));
+        assert!(qh_exempt.contains(&"comfy".to_owned()));
+
+        // 2. During an active Quiet Hours window, `resume_for_ups` defers groups + QH-managed
+        //    services (`svc-stop`) to Quiet Hours while immediately restoring quiet-exempt
+        //    services (`svc-keep`) without recording them in `pending_unloaded_services`.
+        assert!(app.quiet_hours.is_blocking_launches());
+        let msg = resume_for_ups(
+            &app,
+            &["glm53f".into()],
+            &["svc-stop".into(), "svc-keep".into()],
+        )
+        .await;
+        assert!(
+            msg.contains("Quiet Hours"),
+            "expected Quiet Hours deferral: {msg}"
+        );
+        assert!(
+            msg.contains("resumed 1 quiet-exempt service(s)"),
+            "expected quiet-exempt service restore summary: {msg}"
+        );
+        assert!(
+            started_flag.exists(),
+            "quiet-exempt service svc-keep must be restarted immediately on UPS mains restore"
+        );
+        let qh_state = app.quiet_hours.current_state();
+        assert!(
+            qh_state
+                .pending_unloaded_groups
+                .contains(&"glm53f".to_owned())
+        );
+        assert!(
+            qh_state
+                .pending_unloaded_services
+                .contains(&"svc-stop".to_owned())
+        );
+        assert!(
+            !qh_state
+                .pending_unloaded_services
+                .contains(&"svc-keep".to_owned()),
+            "quiet-exempt service must never be deferred into Quiet Hours pending_unloaded_services"
+        );
+
+        keep_daemon.abort();
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

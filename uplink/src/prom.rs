@@ -340,20 +340,81 @@ pub struct FlareDetail {
 
 pub type LabeledSeries = HashMap<String, Vec<(HashMap<String, String>, f64)>>;
 
-fn is_valid_http_host(host: &str) -> bool {
+fn is_valid_unbracketed_host(host: &str) -> bool {
     !host.is_empty()
         && host.len() <= 253
         && host
             .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_' | b':'))
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
+}
+
+/// Parse an authority (`host`, `host:port`, `[ipv6]`, or `[ipv6]:port`) into `(host, port)`.
+///
+/// Rejects userinfo (`@`), non-IPv6 bracketed hosts, unbracketed colons, and port `0`.
+/// Normalizes wildcard bind addresses (`0.0.0.0` / `*` -> `127.0.0.1`, `::` -> `::1`).
+/// When `default_port` is `None`, an explicit port (`1..=65535`) is required.
+pub(crate) fn parse_authority_host_port(
+    authority: &str,
+    default_port: Option<u16>,
+) -> Option<(String, u16)> {
+    if authority.is_empty() || authority.contains('@') {
+        return None;
+    }
+    if let Some(rest) = authority.strip_prefix('[') {
+        let (host, port_part) = rest.split_once(']')?;
+        let port = if port_part.is_empty() {
+            default_port?
+        } else {
+            port_part.strip_prefix(':')?.parse::<u16>().ok()?
+        };
+        if port == 0 {
+            return None;
+        }
+        let norm = if host == "::" { "::1" } else { host };
+        if norm.parse::<std::net::Ipv6Addr>().is_err() {
+            return None;
+        }
+        return Some((norm.to_owned(), port));
+    }
+    if authority.contains('[') || authority.contains(']') {
+        return None;
+    }
+    if let Some((host, port_s)) = authority.rsplit_once(':') {
+        if host.contains(':') {
+            return None;
+        }
+        let port = port_s.parse::<u16>().ok()?;
+        if port == 0 {
+            return None;
+        }
+        let norm = if host == "0.0.0.0" || host == "*" {
+            "127.0.0.1"
+        } else {
+            host
+        };
+        if !is_valid_unbracketed_host(norm) {
+            return None;
+        }
+        return Some((norm.to_owned(), port));
+    }
+    let port = default_port?;
+    let norm = if authority == "0.0.0.0" || authority == "*" {
+        "127.0.0.1"
+    } else {
+        authority
+    };
+    if !is_valid_unbracketed_host(norm) {
+        return None;
+    }
+    Some((norm.to_owned(), port))
 }
 
 pub fn parse_http_url(raw: &str) -> Option<(String, u16)> {
+    if raw.bytes().any(|b| b.is_ascii_control()) {
+        return None;
+    }
     let trimmed = raw.trim().trim_end_matches('/');
-    if trimmed
-        .bytes()
-        .any(|b| b.is_ascii_control() || b.is_ascii_whitespace())
-    {
+    if trimmed.bytes().any(|b| b.is_ascii_whitespace()) {
         return None;
     }
     let (default_port, stripped) = if let Some(rest) = trimmed.strip_prefix("https://") {
@@ -364,38 +425,7 @@ pub fn parse_http_url(raw: &str) -> Option<(String, u16)> {
         (80u16, trimmed)
     };
     let authority = stripped.split('/').next().unwrap_or(stripped);
-    if authority.is_empty() || authority.contains('@') {
-        return None;
-    }
-    if let Some(rest) = authority.strip_prefix('[') {
-        let (host, port_part) = rest.split_once(']')?;
-        let port = if port_part.is_empty() {
-            default_port
-        } else {
-            port_part.strip_prefix(':')?.parse::<u16>().ok()?
-        };
-        let norm = if host == "::" { "::1" } else { host };
-        if !is_valid_http_host(norm) {
-            return None;
-        }
-        return Some((norm.to_owned(), port));
-    }
-    if let Some((host, port_s)) = authority.rsplit_once(':') {
-        let port = port_s.parse::<u16>().ok()?;
-        let norm = if host == "0.0.0.0" || host == "*" {
-            "127.0.0.1"
-        } else {
-            host
-        };
-        if !is_valid_http_host(norm) {
-            return None;
-        }
-        return Some((norm.to_owned(), port));
-    }
-    if !is_valid_http_host(authority) {
-        return None;
-    }
-    Some((authority.to_owned(), default_port))
+    parse_authority_host_port(authority, Some(default_port))
 }
 
 pub fn format_host_header(host: &str, port: u16) -> String {

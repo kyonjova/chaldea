@@ -1015,7 +1015,7 @@ mod tests {
                 url: "http://192.0.2.12:8010".into(),
                 source: "dynamic".into(),
                 warn_on_flare_overlap: true,
-                stop_on_quiet_hours: true,
+                stop_on_quiet_hours: false,
                 state: "ready".into(),
                 latency_ms: Some(3),
                 http_status: Some(200),
@@ -1109,6 +1109,7 @@ mod tests {
         let svc_plain = strip_ansi(&svc_frame);
         assert!(svc_plain.contains("AUXILIARY SERVICES"), "{svc_plain}");
         assert!(svc_plain.contains("embed-2"), "{svc_plain}");
+        assert!(svc_plain.contains("[quiet-exempt]"), "{svc_plain}");
         assert!(svc_plain.contains("Nemotron-3.5-Embed"), "{svc_plain}");
     }
 

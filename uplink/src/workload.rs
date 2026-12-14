@@ -21,7 +21,7 @@ pub(crate) struct RunningGroup {
     pub pending_requests: u64,
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub(crate) struct RunningWorkloads {
     pub unreachable_nodes: Vec<String>,
     pub groups: Vec<RunningGroup>,
@@ -33,11 +33,33 @@ pub(crate) struct RunningWorkloads {
     pub busy_services: Vec<String>,
     /// Whether legacy `[comfy]` (with a configured `stop` command) is currently running.
     pub comfy_running: bool,
+    /// Whether legacy `[comfy]` (or an explicit `[[service]] id = "comfy"` override) should stop
+    /// during Quiet Hours (`stop_on_quiet_hours`, default `true`).
+    pub comfy_stop_on_quiet_hours: bool,
     pub openai_inflight_requests: u64,
     pub openai_swap_in_flight: bool,
     pub benchmark_running: bool,
     pub download_running: bool,
     pub ignition_nodes: Vec<String>,
+}
+
+impl Default for RunningWorkloads {
+    fn default() -> Self {
+        Self {
+            unreachable_nodes: Vec::new(),
+            groups: Vec::new(),
+            stoppable_services: Vec::new(),
+            unmanageable_services: Vec::new(),
+            busy_services: Vec::new(),
+            comfy_running: false,
+            comfy_stop_on_quiet_hours: true,
+            openai_inflight_requests: 0,
+            openai_swap_in_flight: false,
+            benchmark_running: false,
+            download_running: false,
+            ignition_nodes: Vec::new(),
+        }
+    }
 }
 
 impl RunningWorkloads {
@@ -60,9 +82,7 @@ impl RunningWorkloads {
             ids.push("comfy".to_owned());
         }
         for svc in &self.stoppable_services {
-            if !(svc.config.id == "comfy" && self.comfy_running) {
-                ids.push(svc.config.id.clone());
-            }
+            ids.push(svc.config.id.clone());
         }
         ids
     }
@@ -74,20 +94,14 @@ impl RunningWorkloads {
         let mut stop_ids =
             Vec::with_capacity(self.stoppable_services.len() + usize::from(self.comfy_running));
         let mut exempt_ids = Vec::new();
-        let comfy_opted_out = self
-            .stoppable_services
-            .iter()
-            .any(|svc| svc.config.id == "comfy" && !svc.config.stop_on_quiet_hours);
-        if self.comfy_running && !comfy_opted_out {
-            stop_ids.push("comfy".to_owned());
+        if self.comfy_running {
+            if self.comfy_stop_on_quiet_hours {
+                stop_ids.push("comfy".to_owned());
+            } else {
+                exempt_ids.push("comfy".to_owned());
+            }
         }
         for svc in &self.stoppable_services {
-            if svc.config.id == "comfy" && self.comfy_running {
-                if !svc.config.stop_on_quiet_hours {
-                    exempt_ids.push(svc.config.id.clone());
-                }
-                continue;
-            }
             if svc.config.stop_on_quiet_hours {
                 stop_ids.push(svc.config.id.clone());
             } else {
@@ -224,6 +238,7 @@ pub(crate) async fn snapshot_live(
                 }
                 if st.state != "stopped" {
                     snap.comfy_running = true;
+                    snap.comfy_stop_on_quiet_hours = svc.config.stop_on_quiet_hours;
                 }
                 continue;
             }
@@ -316,6 +331,7 @@ fn collect_cached_services(app: &App, snap: &mut RunningWorkloads) {
         }
         if is_legacy_comfy {
             snap.comfy_running = true;
+            snap.comfy_stop_on_quiet_hours = svc.config.stop_on_quiet_hours;
             if busy {
                 snap.busy_services.push(format!(
                     "ComfyUI ({running_jobs} running, {pending_jobs} queued)"
@@ -337,6 +353,7 @@ fn collect_cached_services(app: &App, snap: &mut RunningWorkloads) {
         && c.state != "stopped"
     {
         snap.comfy_running = true;
+        snap.comfy_stop_on_quiet_hours = true;
         if c.busy {
             snap.busy_services.push(format!(
                 "ComfyUI ({} running, {} queued)",

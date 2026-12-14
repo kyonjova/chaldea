@@ -125,7 +125,7 @@ impl ServiceDriver {
     }
 }
 
-/// One managed auxiliary GPU service (`[[service]]` in `uplink.toml`, or registered dynamically).
+/// One managed auxiliary service (`[[service]]` in `uplink.toml`, or registered dynamically).
 #[derive(Clone, Debug, Deserialize, serde::Serialize, PartialEq, Eq)]
 #[serde(default)]
 pub struct ServiceConfig {
@@ -274,7 +274,7 @@ pub struct Config {
     pub astrolabe: AstrolabeConfig,
     /// Optional ComfyUI integration (absent disables `/api/comfy/*` and `/api/full/*`).
     pub comfy: Option<ComfyConfig>,
-    /// Auxiliary GPU services across any Spark node (`[[service]]` in `uplink.toml`).
+    /// Auxiliary services across any Spark node (`[[service]]` in `uplink.toml`).
     #[serde(rename = "service")]
     pub services: Vec<ServiceConfig>,
     /// Optional native TLS configuration (PEM certificate chain and private key).

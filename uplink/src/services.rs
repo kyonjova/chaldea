@@ -17,13 +17,17 @@ use tokio::process::Command;
 
 use crate::config::{ComfyConfig, ServiceConfig, ServiceDriver, ServiceKind, SshConfig};
 use crate::metrics::Store;
-use crate::prom::parse_http_url;
+use crate::prom::{parse_authority_host_port, parse_http_url};
 
 const PROBE_TIMEOUT: Duration = Duration::from_millis(1500);
 const POLL_INTERVAL: Duration = Duration::from_secs(2);
 const DYNAMIC_FILE: &str = "services.json";
 const MAX_DYNAMIC_SERVICES: usize = 64;
 const MAX_PROBE_BYTES: usize = 1024 * 1024;
+
+const fn default_stop_on_quiet_hours() -> bool {
+    true
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ServiceStatus {
@@ -38,6 +42,7 @@ pub struct ServiceStatus {
     /// `"config"` (`uplink.toml` / `[comfy]`) or `"dynamic"` (`services.json`).
     pub source: String,
     pub warn_on_flare_overlap: bool,
+    #[serde(default = "default_stop_on_quiet_hours")]
     pub stop_on_quiet_hours: bool,
     /// `"stopped"`, `"starting"`, or `"ready"`.
     pub state: String,
@@ -147,8 +152,8 @@ fn is_valid_health_path(path: &str) -> bool {
 ///
 /// Requires the literal `tcp://` prefix, an explicit non-zero port (`1..=65535`), and no path,
 /// query, fragment, userinfo, whitespace, or control characters. Strips surrounding brackets
-/// from IPv6 literals (`tcp://[::1]:6768` -> `("::1", 6768)`) and normalizes wildcard bind
-/// addresses (`0.0.0.0` -> `127.0.0.1`, `::` -> `::1`).
+/// from valid IPv6 literals (`tcp://[::1]:6768` -> `("::1", 6768)`) and normalizes wildcard
+/// bind addresses (`0.0.0.0` / `*` -> `127.0.0.1`, `::` -> `::1`).
 pub fn parse_tcp_url(raw: &str) -> Option<(String, u16)> {
     if raw.bytes().any(|b| b.is_ascii_control()) {
         return None;
@@ -158,44 +163,10 @@ pub fn parse_tcp_url(raw: &str) -> Option<(String, u16)> {
         return None;
     }
     let authority = trimmed.strip_prefix("tcp://")?;
-    if authority.is_empty()
-        || authority.contains('/')
-        || authority.contains('?')
-        || authority.contains('#')
-        || authority.contains('@')
-    {
+    if authority.contains('/') || authority.contains('?') || authority.contains('#') {
         return None;
     }
-    let (host, port_s) = if let Some(rest) = authority.strip_prefix('[') {
-        let (h, tail) = rest.split_once(']')?;
-        let p = tail.strip_prefix(':')?;
-        let norm = if h == "::" { "::1" } else { h };
-        (norm, p)
-    } else {
-        let (h, p) = authority.rsplit_once(':')?;
-        if h.contains(':') {
-            return None;
-        }
-        let norm = if h == "0.0.0.0" || h == "*" {
-            "127.0.0.1"
-        } else {
-            h
-        };
-        (norm, p)
-    };
-    let port: u16 = port_s.parse().ok()?;
-    if port == 0 {
-        return None;
-    }
-    if host.is_empty()
-        || host.len() > 253
-        || !host
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_' | b':'))
-    {
-        return None;
-    }
-    Some((host.to_owned(), port))
+    parse_authority_host_port(authority, None)
 }
 
 fn is_valid_http_service_url(raw: &str) -> bool {
@@ -1218,6 +1189,10 @@ mod tests {
             parse_tcp_url("tcp://0.0.0.0:6768"),
             Some(("127.0.0.1".into(), 6768))
         );
+        assert_eq!(
+            parse_tcp_url("tcp://*:6768"),
+            Some(("127.0.0.1".into(), 6768))
+        );
         assert_eq!(parse_tcp_url("tcp://[::]:6768"), Some(("::1".into(), 6768)));
 
         for bad in [
@@ -1231,6 +1206,9 @@ mod tests {
             "tcp://user@127.0.0.1:6768",
             "tcp://::1:6768",
             "tcp://[]:6768",
+            "tcp://[spark-0]:6768",
+            "tcp://[127.0.0.1]:6768",
+            "tcp://[:::]:6768",
             "tcp://:6768",
             "http://127.0.0.1:6768",
             "TCP://127.0.0.1:6768",
@@ -1365,6 +1343,14 @@ mod tests {
         assert!(st.latency_ms.is_some());
         assert!(st.http_status.is_none());
 
+        // 1b. Case-insensitive `orbit_addrs` hostname resolution works for TCP probes.
+        let mut orbit_svc = svc.clone();
+        orbit_svc.config.url = format!("tcp://spark-0:{port}");
+        let orbit_addrs = HashMap::from([("SPARK-0".to_owned(), "127.0.0.1".to_owned())]);
+        let st_orbit = probe_once(&orbit_svc, &orbit_addrs).await;
+        assert_eq!(st_orbit.state, "ready");
+        assert!(st_orbit.latency_ms.is_some());
+
         // 2. Dropped listener -> stopped.
         drop(listener);
         let st = probe_once(&svc, &HashMap::new()).await;
@@ -1378,5 +1364,26 @@ mod tests {
         let st = probe_once(&svc, &HashMap::new()).await;
         assert_eq!(st.state, "starting");
         let _ = std::fs::remove_file(&pid_path);
+    }
+
+    #[test]
+    fn service_status_deserializes_legacy_payload_without_stop_on_quiet_hours() {
+        let raw = r#"{
+            "id": "embed-2",
+            "name": "Nemotron Embed",
+            "kind": "http",
+            "driver": "docker",
+            "node": "spark-2",
+            "url": "http://192.0.2.12:8010",
+            "source": "dynamic",
+            "warn_on_flare_overlap": true,
+            "state": "ready",
+            "running": 0,
+            "pending": 0,
+            "busy": false,
+            "checked_at": 1
+        }"#;
+        let parsed: ServiceStatus = serde_json::from_str(raw).unwrap();
+        assert!(parsed.stop_on_quiet_hours);
     }
 }

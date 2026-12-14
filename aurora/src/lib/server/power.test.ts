@@ -176,3 +176,135 @@ test('runNutDialog advances on OK <text> replies and PowerController blocks conc
 		await srv.close();
 	}
 });
+
+test('startGracefulCycle unloadFirst uses fleet/down and non-forced maintenance shutdown', async () => {
+	const srv = await startMockNutServer((line, socket) => {
+		if (line === 'LIST VAR cyberpower') {
+			socket.write(
+				[
+					'BEGIN LIST VAR cyberpower',
+					'VAR cyberpower ups.status "OL"',
+					'VAR cyberpower battery.charge "100"',
+					'END LIST VAR cyberpower',
+					''
+				].join('\n')
+			);
+		} else if (line.startsWith('USERNAME ') || line.startsWith('PASSWORD ') || line.startsWith('INSTCMD ')) {
+			socket.write('OK\n');
+		} else if (line === 'LOGOUT') {
+			socket.end('OK Goodbye\n');
+		} else {
+			socket.write('ERR UNKNOWN\n');
+		}
+	});
+
+	const origFetch = globalThis.fetch;
+	const origMock = process.env.AURORA_MOCK;
+	const origHost = process.env.AURORA_NUT_HOST;
+	const origPort = process.env.AURORA_NUT_PORT;
+	const origUser = process.env.AURORA_NUT_USER;
+	const origPass = process.env.AURORA_NUT_PASSWORD;
+	const origUps = process.env.AURORA_NUT_UPS;
+	try {
+		delete process.env.AURORA_MOCK;
+		process.env.AURORA_NUT_HOST = '127.0.0.1';
+		process.env.AURORA_NUT_PORT = String(srv.port);
+		process.env.AURORA_NUT_UPS = 'cyberpower';
+		process.env.AURORA_NUT_USER = 'chaldea';
+		process.env.AURORA_NUT_PASSWORD = 'secret';
+
+		const calls: Array<{ url: string; method: string; body: string | null }> = [];
+		let shutdownDispatched = false;
+		globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+			const url = String(input);
+			const method = init?.method ?? 'GET';
+			const body = typeof init?.body === 'string' ? init.body : null;
+			calls.push({ url, method, body });
+
+			if (url.endsWith('/api/health')) {
+				if (shutdownDispatched) {
+					throw new Error('ECONNREFUSED');
+				}
+				return new Response(JSON.stringify({ ok: true }), { status: 200 });
+			}
+			if (url.endsWith('/api/cluster')) {
+				return new Response(JSON.stringify({ groups: [] }), { status: 200 });
+			}
+			if (url.endsWith('/api/services')) {
+				return new Response(
+					JSON.stringify({
+						services: [
+							{
+								id: 'orca-server',
+								name: 'Orca Server',
+								kind: 'tcp',
+								driver: 'systemd',
+								stop_on_quiet_hours: false,
+								state: 'ready'
+							}
+						]
+					}),
+					{ status: 200 }
+				);
+			}
+			if (url.endsWith('/api/fleet/down')) {
+				return new Response(
+					JSON.stringify({ operation: { id: 42, state: 'running' }, stopping_services: ['orca-server'] }),
+					{ status: 202 }
+				);
+			}
+			if (url.endsWith('/api/operation')) {
+				return new Response(
+					JSON.stringify({ operation: { id: 42, state: 'succeeded', error: null } }),
+					{ status: 200 }
+				);
+			}
+			if (url.endsWith('/api/maintenance/shutdown')) {
+				shutdownDispatched = true;
+				// Stop the background power-cycle task right after capturing the shutdown payload so
+				// no timers remain active after the test exits.
+				return new Response(JSON.stringify({ error: 'test-stop-after-verify' }), { status: 500 });
+			}
+			return new Response(JSON.stringify({ error: `unexpected ${url}` }), { status: 404 });
+		}) as unknown as typeof fetch;
+
+		const ctrl = new PowerController();
+		const res = await ctrl.startGracefulCycle({ unloadFirst: true, settleSeconds: 5 });
+		assert.equal(res.status, 202);
+
+		const job = res.body.job as { phase?: string } | undefined;
+		// Wait until the background job finishes after dispatching maintenance/shutdown.
+		const deadline = Date.now() + 5000;
+		while (Date.now() < deadline) {
+			if (shutdownDispatched && job?.phase === 'failed') break;
+			await new Promise((r) => setTimeout(r, 50));
+		}
+		assert.ok(shutdownDispatched, 'expected maintenance/shutdown to be called after fleet/down');
+		assert.ok(
+			calls.some((c) => c.url.endsWith('/api/fleet/down') && c.method === 'POST'),
+			'expected unloadFirst to call POST /api/fleet/down'
+		);
+		assert.ok(
+			!calls.some((c) => c.url.includes('quiet-hours/run-now')),
+			'unloadFirst must never call quiet-hours/run-now'
+		);
+		const sdCall = calls.find((c) => c.url.endsWith('/api/maintenance/shutdown'));
+		assert.ok(sdCall, 'expected maintenance/shutdown call');
+		assert.deepEqual(JSON.parse(sdCall.body ?? '{}'), { force: false });
+	} finally {
+		globalThis.fetch = origFetch;
+		if (origMock === undefined) delete process.env.AURORA_MOCK;
+		else process.env.AURORA_MOCK = origMock;
+		if (origHost === undefined) delete process.env.AURORA_NUT_HOST;
+		else process.env.AURORA_NUT_HOST = origHost;
+		if (origPort === undefined) delete process.env.AURORA_NUT_PORT;
+		else process.env.AURORA_NUT_PORT = origPort;
+		if (origUser === undefined) delete process.env.AURORA_NUT_USER;
+		else process.env.AURORA_NUT_USER = origUser;
+		if (origPass === undefined) delete process.env.AURORA_NUT_PASSWORD;
+		else process.env.AURORA_NUT_PASSWORD = origPass;
+		if (origUps === undefined) delete process.env.AURORA_NUT_UPS;
+		else process.env.AURORA_NUT_UPS = origUps;
+		await srv.close();
+	}
+});

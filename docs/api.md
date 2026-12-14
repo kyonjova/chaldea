@@ -137,11 +137,11 @@ scrape_configs:
 
 ---
 
-## 6. Auxiliary GPU Services & Legacy ComfyUI
+## 6. Auxiliary Services & Legacy ComfyUI
 
 | Route | Method | Description |
 |---|---|---|
-| `/api/services?refresh=1` | `GET` | All configured (`[[service]]`, `[comfy]`) and dynamically registered (`services.json`) GPU services with live health, latency, busy queue counts, and loaded `models`. |
+| `/api/services?refresh=1` | `GET` | All configured (`[[service]]`, `[comfy]`) and dynamically registered (`services.json`) auxiliary services with live health, latency, busy queue counts, and loaded `models`. |
 | `/api/services/{id}` | `GET` | Single service live status, config, and `source` (`"config"` or `"dynamic"`). |
 | `/api/services` | `POST` | Dynamically registers a new service (`201 Created`) in `services.json`. Accepts `driver`: `"docker"`, `"systemd"` (user units only over HTTP), or `"monitor"` on known cluster nodes (rejects `"command"` and `systemd_user: false` over HTTP with `400`). |
 | `/api/services/{id}` | `DELETE` | Deregisters a dynamic service (`200`). Refuses static `uplink.toml` entries (`409`). |
@@ -370,8 +370,8 @@ Request (`driver` may be `"docker"`, `"systemd"`, or `"monitor"`; `kind` may be
   `health_path`, and is never routed through the `:7979` OpenAI router.
 - `stop_on_quiet_hours` (optional `bool`, default `true`): when `false`,
   scheduled and manual Quiet Hours (`[quiet_hours].stop_services = true`) skip
-  this service; UPS battery shutdown, Down Fleet, full-stack stop, and
-  maintenance idle gates still stop or guard it.
+  this service; UPS battery shutdown, Down Fleet, and maintenance idle gates
+  still stop or guard it.
 
 ```json
 {

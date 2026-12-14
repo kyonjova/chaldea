@@ -67,15 +67,15 @@ driver = "systemd"
 unit = "orca-server.service"
 systemd_user = true
 node = "spark-0"
-url = "tcp://127.0.0.1:6768"
+url = "tcp://<tailscale-or-lan-ip>:6768"
 warn_on_flare_overlap = true
 stop_on_quiet_hours = true
 start_timeout_seconds = 30
 stop_timeout_seconds = 15
 ```
 
-If `orca serve --bind <tailscale-or-lan-ip>` binds to a specific interface
-instead of `0.0.0.0`, set `url = "tcp://<tailscale-or-lan-ip>:6768"` so the TCP
-readiness probe targets that bound address. Set `stop_on_quiet_hours = false`
-to keep the server running across scheduled Quiet Hours unloads (UPS battery
-shutdown, Down Fleet, and maintenance idle gates still stop it).
+Match `url` to the address passed to `orca serve --bind` (use
+`url = "tcp://127.0.0.1:6768"` if you configure `--bind 0.0.0.0` or
+`--bind 127.0.0.1`). Set `stop_on_quiet_hours = false` to keep the server
+running across scheduled Quiet Hours unloads (UPS battery shutdown, Down Fleet,
+and maintenance idle gates still stop it).

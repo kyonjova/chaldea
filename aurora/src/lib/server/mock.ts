@@ -1,3 +1,4 @@
+import net from 'node:net';
 import type { RequestEvent } from '@sveltejs/kit';
 import type {
 	AuditEntry,
@@ -1054,7 +1055,7 @@ class MockCluster {
 			const stopOnQuietHours =
 				body.stop_on_quiet_hours === undefined ? true : Boolean(body.stop_on_quiet_hours);
 			const warnOnOverlap =
-				body.warn_on_flare_overlap === undefined ? true : Boolean(body.warn_on_flare_overlap);
+				body.warn_on_flare_overlap === undefined ? false : Boolean(body.warn_on_flare_overlap);
 			if (!id || !/^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$/.test(id)) {
 				return jsonRes({ error: 'invalid service id (alphanumeric, -, _, .)' }, 400);
 			}
@@ -1064,10 +1065,19 @@ class MockCluster {
 			if (!['monitor', 'docker', 'systemd'].includes(driver)) {
 				return jsonRes({ error: `driver '${driver}' is not allowed over HTTP (use monitor, docker, or systemd)` }, 400);
 			}
+			if (driver === 'systemd' && body.systemd_user === false) {
+				return jsonRes(
+					{ error: 'system-level systemd services (systemd_user = false) must be declared in uplink.toml' },
+					400
+				);
+			}
 			if (kind === 'tcp') {
-				const tcpMatch = /^tcp:\/\/(\[[^\s/@?#\]]+\]|[^\s/@?#:]+):(\d+)$/.exec(url);
+				const tcpMatch = /^tcp:\/\/(\[[A-Fa-f0-9:]+\]|[A-Za-z0-9._-]+|\*):(\d+)$/.exec(url);
+				const rawHost = tcpMatch ? tcpMatch[1] : '';
 				const port = tcpMatch ? Number(tcpMatch[2]) : 0;
-				if (!tcpMatch || !Number.isInteger(port) || port < 1 || port > 65535) {
+				const bracketOk =
+					!rawHost.startsWith('[') || net.isIPv6(rawHost.slice(1, -1));
+				if (!tcpMatch || !bracketOk || !Number.isInteger(port) || port < 1 || port > 65535) {
 					return jsonRes(
 						{ error: `invalid service url '${url}' (kind 'tcp' requires a valid tcp://<host>:<port> URL with explicit port)` },
 						400
@@ -1593,6 +1603,34 @@ class MockCluster {
 			return jsonRes(this.buildQuietHoursStatus());
 		}
 
+		if (subpath === 'fleet/down' && method === 'POST') {
+			const runningGroups = [...this.running.keys()].sort();
+			const stoppableServices = this.services.filter(
+				(svc) => svc.driver !== 'monitor' && svc.state !== 'stopped'
+			);
+			if (runningGroups.length === 0 && stoppableServices.length === 0) {
+				return jsonRes({ already_idle: true, stopping_groups: [], stopping_services: [] }, 200);
+			}
+			return this.startAsyncOp('full_stop', 'fleet', async (op) => {
+				op.phase = 'stopping';
+				this.emitOp('state', op);
+				this.appendOpLog(
+					`[fleet] stopping ${runningGroups.length} group(s), ${stoppableServices.length} service(s)…`
+				);
+				if (await this.sleepCancelable(500)) return;
+				this.running.clear();
+				for (const svc of stoppableServices) {
+					svc.state = 'stopped';
+					svc.busy = false;
+					svc.running = 0;
+					svc.pending = 0;
+					svc.latency_ms = null;
+					svc.http_status = null;
+				}
+				this.appendOpLog('[fleet] all running models and services stopped');
+			});
+		}
+
 		if (subpath === 'quiet-hours/run-now' && method === 'POST') {
 			const stoppedGroups = [...this.running.keys()].sort();
 			this.running.clear();
@@ -1608,6 +1646,8 @@ class MockCluster {
 						svc.busy = false;
 						svc.running = 0;
 						svc.pending = 0;
+						svc.latency_ms = null;
+						svc.http_status = null;
 						stoppedServices.push(svc.id);
 					}
 				}
