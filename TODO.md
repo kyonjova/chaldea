@@ -91,6 +91,15 @@ Fleet Maintenance + Doctor/Tools/Audit/Config, and `Dockerfile` +
 
 ## Open points
 
+- [ ] **`chaldea init` TLS preservation & restart guidance:** When re-running
+      `chaldea init` on an existing installation with valid certificates in
+      `~/.config/chaldea/tls/`, default to keeping the existing CA and leaf
+      certificates (prompting explicitly before rotating them instead of
+      unconditionally calling `generate_self_signed(..., force = true)`), and
+      instruct the user to run `systemctl --user restart chaldea-uplink`
+      (rather than `enable --now`, which leaves an already-active daemon
+      serving the old in-memory cert) plus refresh Aurora's `ca.crt` mount
+      whenever certificates are rotated.
 - [x] Operation, benchmark, and audit live SSE streams (`GET /api/operation/stream`,
       `GET /api/benchmark/stream`, `GET /api/audit/stream?category=...`) plus
       `GET /api/audit` category/event filtering.
