@@ -1634,6 +1634,7 @@ exit 0
                 max_waiters: 4,
                 idle_return_group: Some("llm-grp".into()),
                 idle_return_seconds: 600,
+                ..OpenAiHotswapConfig::default()
             },
             ..OpenAiRouterConfig::default()
         },
@@ -2354,6 +2355,139 @@ exit 0
     );
     assert_eq!(app_running.openai.hotswap_counters().failed, 0);
     assert_eq!(app_running.openai.hotswap_counters().rejected, 1);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn include_saved_groups_discovers_persisted_models_and_honors_exclude_groups() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = std::env::temp_dir().join(format!(
+        "chaldea-saved-groups-test-{}-{}",
+        std::process::id(),
+        now_millis()
+    ));
+    let state_dir = dir.join("state");
+    std::fs::create_dir_all(&state_dir).unwrap();
+
+    // Pre-populate persisted state/group-models.json simulating a prior Uplink run.
+    let persisted = serde_json::json!({
+        "schema_version": 1,
+        "groups": {
+            "qwen38": {
+                "model_id": "Qwen/Qwen3-Coder-Next",
+                "metadata": {
+                    "id": "Qwen/Qwen3-Coder-Next",
+                    "max_model_len": 262144,
+                    "modality": "text->text"
+                },
+                "updated_at": 1_796_785_000_000u64
+            },
+            "bench-only": {
+                "model_id": "Internal/Bench-Model",
+                "metadata": null,
+                "updated_at": 1_796_785_000_000u64
+            }
+        }
+    });
+    std::fs::write(
+        state_dir.join("group-models.json"),
+        serde_json::to_vec_pretty(&persisted).unwrap(),
+    )
+    .unwrap();
+
+    let ls_json = serde_json::json!({
+        "cluster": "sparks",
+        "saved": [
+            { "name": "qwen38", "core": "/cores/qwen38", "state": "stopped", "model": null, "url": null, "nodes": ["spark-0"] },
+            { "name": "bench-only", "core": "/cores/bench", "state": "stopped", "model": null, "url": null, "nodes": ["spark-0"] },
+            { "name": "ds41f", "core": "/cores/ds41f", "state": "stopped", "model": "deepseek-ai/DeepSeek-V3.2", "url": null, "nodes": ["spark-0"] }
+        ],
+        "nodes": []
+    })
+    .to_string();
+    let fake_flare = dir.join("fake-flare-ls.sh");
+    std::fs::write(
+        &fake_flare,
+        format!("#!/usr/bin/env bash\nset -euo pipefail\ncat <<'JSON'\n{ls_json}\nJSON\n"),
+    )
+    .unwrap();
+    let mut perms = std::fs::metadata(&fake_flare).unwrap().permissions();
+    perms.set_mode(0o755);
+    std::fs::set_permissions(&fake_flare, perms).unwrap();
+
+    let mut cfg = Config::default();
+    cfg.flare = fake_flare;
+    cfg.openai.enabled = true;
+    cfg.openai.require_auth = false;
+    cfg.openai.hotswap.enabled = true;
+    cfg.openai.hotswap.include_saved_groups = true;
+    cfg.openai.hotswap.exclude_groups = vec!["bench-only".into()];
+
+    let flare = Flare::cli(cfg.flare.clone(), None, Vec::new());
+    let store = Arc::new(Store::new());
+    let keys = Keys::open(&dir).unwrap();
+    let app = Arc::new(App::new(cfg, flare, store, keys, None, state_dir));
+
+    // /v1/models warms saved_groups via app.ls(), includes qwen38 (with persisted metadata) &
+    // ds41f (seeded from ls.saved.model), and excludes bench-only.
+    let router = router(app.clone());
+    let resp = router
+        .clone()
+        .oneshot(
+            axum::http::Request::builder()
+                .uri("/v1/models")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let bytes = axum::body::to_bytes(resp.into_body(), 1024 * 1024)
+        .await
+        .unwrap();
+    let body: Value = serde_json::from_slice(&bytes).unwrap();
+    let items = body["data"].as_array().unwrap();
+    let ids: Vec<&str> = items.iter().filter_map(|m| m["id"].as_str()).collect();
+    assert!(ids.contains(&"Qwen/Qwen3-Coder-Next"), "ids={ids:?}");
+    assert!(ids.contains(&"deepseek-ai/DeepSeek-V3.2"), "ids={ids:?}");
+    assert!(!ids.contains(&"Internal/Bench-Model"), "excluded group leaked: {ids:?}");
+    assert!(!ids.contains(&"bench-only"), "excluded group name leaked: {ids:?}");
+
+    let qwen_obj = items
+        .iter()
+        .find(|m| m["id"] == "Qwen/Qwen3-Coder-Next")
+        .unwrap();
+    assert_eq!(qwen_obj["max_model_len"], 262_144);
+    assert_eq!(qwen_obj["chaldea"]["status"], "dormant");
+
+    // Excluded group cannot be hotswapped via /v1/chat/completions (returns 404).
+    let req = axum::http::Request::builder()
+        .method("POST")
+        .uri("/v1/chat/completions")
+        .header("content-type", "application/json")
+        .body(Body::from(
+            serde_json::json!({
+                "model": "Internal/Bench-Model",
+                "messages": [{"role": "user", "content": "hi"}]
+            })
+            .to_string(),
+        ))
+        .unwrap();
+    let excluded_resp = router.oneshot(req).await.unwrap();
+    assert_eq!(excluded_resp.status(), StatusCode::NOT_FOUND);
+
+    // Gateway snapshot exposes include_saved_groups and effective_allowed_groups.
+    let snap = app.openai.snapshot(&app);
+    assert_eq!(snap["hotswap"]["include_saved_groups"], true);
+    let eff: Vec<&str> = snap["hotswap"]["effective_allowed_groups"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert_eq!(eff, vec!["ds41f", "qwen38"]);
 
     let _ = std::fs::remove_dir_all(&dir);
 }

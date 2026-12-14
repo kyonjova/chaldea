@@ -829,13 +829,20 @@ pub struct OpenAiHotswapConfig {
     /// Enable on-demand model hotswapping on the OpenAI router [default: `false`].
     pub enabled: bool,
     /// Explicit allowlist of saved Orbit group names eligible for on-demand hotswap and
-    /// `idle_return_group`. Empty refuses all automatic swaps (fail-closed).
+    /// `idle_return_group`. When `include_saved_groups = false` (default), an empty list
+    /// refuses all automatic swaps (fail-closed).
     pub allowed_groups: Vec<String>,
+    /// Automatically include every saved Orbit group reported by `flare orbit ls` in the
+    /// hotswappable model list (minus `exclude_groups`) so chat UIs can select and load any
+    /// saved group without editing `allowed_groups` [default: `false`].
+    pub include_saved_groups: bool,
+    /// Saved group names excluded from dynamic hotswap discovery and idle auto-unload.
+    pub exclude_groups: Vec<String>,
     /// Optional alias map (`"requested-model-id" = "saved-orbit-group-name"`).
-    /// Every target group must also appear in `allowed_groups`.
+    /// Every target group must be eligible under the effective allowlist.
     pub model_map: std::collections::BTreeMap<String, String>,
-    /// Minimum seconds a freshly swapped-in group stays loaded before another hotswap can evict
-    /// it (anti-thrash cooldown) [default: `60`].
+    /// Minimum seconds a freshly swapped-in or started group stays loaded before another hotswap,
+    /// LRU eviction, or idle unload can stop it (anti-thrash cooldown) [default: `60`].
     pub min_dwell_seconds: u64,
     /// Seconds to wait for active requests on conflicting groups to drain before returning `503`
     /// [default: `30`]. `0` disables draining (refuses immediately when busy); positive values are
@@ -848,11 +855,19 @@ pub struct OpenAiHotswapConfig {
     pub swap_timeout_seconds: u64,
     /// Maximum concurrent coalesced callers queued behind an in-flight hotswap leader [default: `16`].
     pub max_waiters: usize,
-    /// Optional saved Orbit group (must also appear in `allowed_groups`) to restore automatically
-    /// after `idle_return_seconds` of zero router and Flare request activity.
+    /// Optional saved Orbit group (must be eligible under the effective allowlist) to restore
+    /// automatically after `idle_return_seconds` of zero router and Flare request activity.
     pub idle_return_group: Option<String>,
-    /// Idle seconds before restoring `idle_return_group` (`0` disables the watchdog) [default: `600`].
+    /// Idle seconds before restoring `idle_return_group` (`0` disables the idle-return step) [default: `600`].
     pub idle_return_seconds: u64,
+    /// Optional standalone per-group idle auto-unload timeout in minutes (`0` disables) [default: `0`].
+    /// Works independently of `hotswap.enabled` and gracefully unloads any non-excluded running
+    /// Flare group that has seen zero router and Flare traffic for this duration.
+    pub idle_unload_minutes: u64,
+    /// Optional cap on simultaneously loaded Flare groups when hotswap is enabled (`0` = unlimited /
+    /// topology-overlap eviction only) [default: `0`]. When positive, least-recently-used idle
+    /// groups are drained and stopped before loading a new target group.
+    pub max_loaded_groups: usize,
 }
 
 impl OpenAiHotswapConfig {
@@ -864,6 +879,34 @@ impl OpenAiHotswapConfig {
             .filter(|g| !g.is_empty())
             .map(str::to_owned)
             .collect()
+    }
+
+    /// Normalized set of non-empty excluded group names.
+    pub fn normalized_excluded_groups(&self) -> std::collections::BTreeSet<String> {
+        self.exclude_groups
+            .iter()
+            .map(|g| g.trim())
+            .filter(|g| !g.is_empty())
+            .map(str::to_owned)
+            .collect()
+    }
+
+    /// Effective eligible group set combining `allowed_groups` with discovered `saved_groups`
+    /// (when `include_saved_groups = true`) minus `exclude_groups`.
+    pub fn effective_allowed_groups(
+        &self,
+        saved_groups: Option<&std::collections::BTreeSet<String>>,
+    ) -> std::collections::BTreeSet<String> {
+        let mut allowed = self.normalized_allowed_groups();
+        if self.include_saved_groups
+            && let Some(saved) = saved_groups
+        {
+            allowed.extend(saved.iter().cloned());
+        }
+        for ex in self.normalized_excluded_groups() {
+            allowed.remove(&ex);
+        }
+        allowed
     }
 
     /// Normalized `(alias -> target_group)` map containing only trimmed, non-empty pairs whose
@@ -889,7 +932,7 @@ impl OpenAiHotswapConfig {
     }
 
     /// Effective `idle_return_group` when the watchdog is enabled and allowed.
-    /// Enforces the same fail-closed `allowed_groups` gate as request-driven hotswaps.
+    /// Enforces the same fail-closed allowlist/exclude gate as request-driven hotswaps.
     pub fn effective_idle_return_group(&self) -> Option<&str> {
         if !self.enabled || self.idle_return_seconds == 0 {
             return None;
@@ -899,9 +942,25 @@ impl OpenAiHotswapConfig {
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())?;
-        self.allowed_groups
-            .iter()
-            .any(|g| g.trim() == target)
+        if self.normalized_excluded_groups().contains(target) {
+            return None;
+        }
+        (self.include_saved_groups || self.allowed_groups.iter().any(|g| g.trim() == target))
+            .then_some(target)
+    }
+
+    /// Effective `idle_return_group` checked against discovered `saved_groups` when
+    /// `include_saved_groups = true`.
+    pub fn effective_idle_return_group_with_saved(
+        &self,
+        saved_groups: Option<&std::collections::BTreeSet<String>>,
+    ) -> Option<&str> {
+        let target = self.effective_idle_return_group()?;
+        if self.allowed_groups.iter().any(|g| g.trim() == target) {
+            return Some(target);
+        }
+        saved_groups
+            .is_some_and(|saved| saved.contains(target))
             .then_some(target)
     }
 
@@ -913,6 +972,14 @@ impl OpenAiHotswapConfig {
         map.insert(
             "allowed_groups".into(),
             serde_json::json!(self.allowed_groups),
+        );
+        map.insert(
+            "include_saved_groups".into(),
+            serde_json::json!(self.include_saved_groups),
+        );
+        map.insert(
+            "exclude_groups".into(),
+            serde_json::json!(self.exclude_groups),
         );
         map.insert("model_map".into(), serde_json::json!(self.model_map));
         map.insert(
@@ -936,6 +1003,14 @@ impl OpenAiHotswapConfig {
             "idle_return_seconds".into(),
             serde_json::json!(self.idle_return_seconds),
         );
+        map.insert(
+            "idle_unload_minutes".into(),
+            serde_json::json!(self.idle_unload_minutes),
+        );
+        map.insert(
+            "max_loaded_groups".into(),
+            serde_json::json!(self.max_loaded_groups),
+        );
         map
     }
 }
@@ -945,6 +1020,8 @@ impl Default for OpenAiHotswapConfig {
         Self {
             enabled: false,
             allowed_groups: Vec::new(),
+            include_saved_groups: false,
+            exclude_groups: Vec::new(),
             model_map: std::collections::BTreeMap::new(),
             min_dwell_seconds: 60,
             drain_timeout_seconds: 30,
@@ -952,6 +1029,8 @@ impl Default for OpenAiHotswapConfig {
             max_waiters: 16,
             idle_return_group: None,
             idle_return_seconds: 600,
+            idle_unload_minutes: 0,
+            max_loaded_groups: 0,
         }
     }
 }

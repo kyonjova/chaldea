@@ -330,7 +330,7 @@ fn collect_active_alias_targets<'a>(
 pub(super) async fn list_model_info(State(app): State<Arc<App>>) -> Response {
     let targets = collect_targets(&app);
     let hotswap_enabled = app.config.openai.hotswap.enabled;
-    let policy = HotswapPolicy::resolve(&app.config.openai.hotswap);
+    let policy = resolve_policy_warm(&app).await;
     let mut by_model: BTreeMap<String, Vec<&RouteTarget>> = BTreeMap::new();
     for t in &targets {
         by_model.entry(t.model.clone()).or_default().push(t);
@@ -368,7 +368,7 @@ pub(super) async fn list_model_info(State(app): State<Arc<App>>) -> Response {
 pub(super) async fn list_models(State(app): State<Arc<App>>) -> Response {
     let targets = collect_targets(&app);
     let hotswap_enabled = app.config.openai.hotswap.enabled;
-    let policy = HotswapPolicy::resolve(&app.config.openai.hotswap);
+    let policy = resolve_policy_warm(&app).await;
     let mut by_model: BTreeMap<String, Vec<&RouteTarget>> = BTreeMap::new();
     for t in &targets {
         by_model.entry(t.model.clone()).or_default().push(t);
@@ -418,7 +418,7 @@ pub(super) async fn retrieve_model(
     };
     let targets = collect_targets(&app);
     let hotswap_enabled = app.config.openai.hotswap.enabled;
-    let policy = HotswapPolicy::resolve(&app.config.openai.hotswap);
+    let policy = resolve_policy_warm(&app).await;
     let mapped_group = policy.as_ref().and_then(|p| p.alias_target(&model_id));
     let mut matched_by_alias = false;
     let mut matches: Vec<&RouteTarget> = targets.iter().filter(|t| t.model == model_id).collect();

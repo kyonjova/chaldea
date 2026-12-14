@@ -7,11 +7,13 @@ pub(super) struct HotswapPolicy {
 }
 
 impl HotswapPolicy {
-    pub(super) fn resolve(cfg: &OpenAiHotswapConfig) -> Option<Self> {
+    pub(super) fn resolve_for_app(app: &App) -> Option<Self> {
+        let cfg = &app.config.openai.hotswap;
         if !cfg.enabled {
             return None;
         }
-        let allowed = cfg.normalized_allowed_groups();
+        let saved = app.store.saved_group_names();
+        let allowed = cfg.effective_allowed_groups(saved.as_ref());
         if allowed.is_empty() {
             return None;
         }
@@ -49,6 +51,19 @@ impl HotswapPolicy {
         }
         None
     }
+}
+
+/// Resolve the active hotswap policy, warming `Store::saved_groups` via one `app.ls().await`
+/// call if `include_saved_groups = true` and no saved-group snapshot has been observed yet.
+pub(super) async fn resolve_policy_warm(app: &App) -> Option<HotswapPolicy> {
+    let cfg = &app.config.openai.hotswap;
+    if !cfg.enabled {
+        return None;
+    }
+    if cfg.include_saved_groups && app.store.saved_group_names().is_none() {
+        let _ = app.ls().await;
+    }
+    HotswapPolicy::resolve_for_app(app)
 }
 
 #[derive(Clone, Debug)]
@@ -349,6 +364,7 @@ fn record_last_swap(app: &App, target_group: &str) {
         completed_at_ms: completed_ms,
     });
     app.openai.touch_activity();
+    app.store.touch_group_activity(target_group, completed_ms);
 }
 
 async fn record_hotswap_audit(
@@ -796,11 +812,19 @@ pub(crate) enum IdleReturnTickOutcome {
 /// Evaluate one tick of the `[openai.hotswap].idle_return_group` watchdog.
 pub(crate) async fn idle_return_tick(app: &Arc<App>, now_ms: u64) -> IdleReturnTickOutcome {
     let cfg = &app.config.openai.hotswap;
+    if app.config.openai.enabled
+        && cfg.enabled
+        && cfg.include_saved_groups
+        && app.store.saved_group_names().is_none()
+    {
+        let _ = app.ls().await;
+    }
+    let saved = app.store.saved_group_names();
     let Some(idle_group) = app
         .config
         .openai
         .enabled
-        .then(|| cfg.effective_idle_return_group())
+        .then(|| cfg.effective_idle_return_group_with_saved(saved.as_ref()))
         .flatten()
     else {
         return IdleReturnTickOutcome::Disabled;

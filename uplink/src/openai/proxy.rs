@@ -230,6 +230,7 @@ pub(super) async fn proxy_v1_post(
         };
 
     let mut targets = collect_targets(&app);
+    let policy = resolve_policy_warm(&app).await;
     let model_was_explicit = explicit_model.is_some();
     let requested_model = match explicit_model {
         Some(m) => m,
@@ -245,7 +246,6 @@ pub(super) async fn proxy_v1_post(
                 .collect::<BTreeSet<_>>()
                 .into_iter()
                 .collect();
-            let policy = HotswapPolicy::resolve(&app.config.openai.hotswap);
             if image_models.len() == 1 {
                 image_models.into_iter().next().unwrap()
             } else if image_models.is_empty()
@@ -303,7 +303,6 @@ pub(super) async fn proxy_v1_post(
         }
     };
 
-    let policy = HotswapPolicy::resolve(&app.config.openai.hotswap);
     let mapped_group = policy
         .as_ref()
         .and_then(|p| p.alias_target(&requested_model))
@@ -412,6 +411,7 @@ pub(super) async fn proxy_v1_post(
         return openai_error(status, "server_error", code, msg);
     };
     let _ = stream.set_nodelay(true);
+    app.store.touch_group_activity(&target.group, now_millis());
 
     // Rewrite `"model"` when routed via group-name alias OR when omitted on `/v1/images/*`
     // and auto-routed to the sole active image model, so strict OpenAI/Helios upstreams
@@ -622,6 +622,8 @@ pub(super) async fn proxy_v1_post(
     let guard = ActiveStreamGuard {
         active_streams: app.openai.active_streams.clone(),
         last_activity_ms: app.openai.last_activity_ms.clone(),
+        store: app.store.clone(),
+        group: target.group.clone(),
         group_inflight: inflight_guard,
     };
     let errors_total = app.openai.errors_total.clone();

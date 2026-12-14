@@ -45,6 +45,7 @@ pub use self::models::configured_key_count;
 
 use self::hotswap::{
     DormantHotswapEntry, HotswapPolicy, collect_dormant_hotswap_entries, ensure_hotswapped_group,
+    resolve_policy_warm,
 };
 #[cfg(test)]
 use self::hotswap::{IdleReturnTickOutcome, idle_return_tick, run_hotswap_task_with_grace};
@@ -219,12 +220,16 @@ impl OpenAiRouterState {
 struct ActiveStreamGuard {
     active_streams: Arc<AtomicU64>,
     last_activity_ms: Arc<AtomicU64>,
+    store: Arc<crate::metrics::Store>,
+    group: String,
     group_inflight: InflightGuard,
 }
 impl Drop for ActiveStreamGuard {
     fn drop(&mut self) {
+        let now = now_millis();
         self.active_streams.fetch_sub(1, Ordering::Relaxed);
-        self.last_activity_ms.store(now_millis(), Ordering::Relaxed);
+        self.last_activity_ms.store(now, Ordering::Relaxed);
+        self.store.touch_group_activity(&self.group, now);
         let _ = &self.group_inflight;
     }
 }
@@ -429,7 +434,20 @@ impl OpenAiRouterState {
                 (Some(r.group.clone()), Some(r.completed_at_ms))
             });
         let hc = self.hotswap_counters();
+        let saved_names = app.store.saved_group_names();
+        let effective_allowed: Vec<String> = hs
+            .effective_allowed_groups(saved_names.as_ref())
+            .into_iter()
+            .collect();
         let mut hotswap_json = hs.policy_snapshot();
+        hotswap_json.insert(
+            "effective_allowed_groups".into(),
+            json!(effective_allowed),
+        );
+        hotswap_json.insert(
+            "idle_return_group".into(),
+            json!(hs.effective_idle_return_group_with_saved(saved_names.as_ref())),
+        );
         hotswap_json.insert("active_swap".into(), json!(active_swap));
         hotswap_json.insert("last_swap_group".into(), json!(last_swap_group));
         hotswap_json.insert("last_swap_at".into(), json!(last_swap_at));
