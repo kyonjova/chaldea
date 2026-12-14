@@ -1487,8 +1487,10 @@ exit 0
         DEFAULT_POLL_INTERVAL,
         "ignition build completion",
         || async {
-            let (cur, _) = app.catalog.ignition.snapshot();
-            cur.filter(|j| j.id == job_id && j.state != crate::catalog::IgnitionStateKind::Running)
+            app.catalog
+                .ignition
+                .get_job(job_id)
+                .filter(|j| j.state != crate::catalog::IgnitionStateKind::Running)
         },
     )
     .await;
@@ -1607,8 +1609,10 @@ exit 0
         DEFAULT_POLL_INTERVAL,
         "ignition cancel completion",
         || async {
-            let (cur, _) = app.catalog.ignition.snapshot();
-            cur.filter(|j| j.id == slow_id && j.state != crate::catalog::IgnitionStateKind::Running)
+            app.catalog
+                .ignition
+                .get_job(slow_id)
+                .filter(|j| j.state != crate::catalog::IgnitionStateKind::Running)
         },
     )
     .await;
@@ -1692,6 +1696,8 @@ async fn ignition_and_control_start_multithread_race_never_deadlocks() {
                     "test",
                     crate::catalog::IgnitionBuildRequest {
                         node: Some(node_a),
+                        nodes: None,
+                        tp_size: None,
                         spec: crate::catalog::IgnitionCommandSpec {
                             model: "qwen3.8-27b".into(),
                             ..crate::catalog::IgnitionCommandSpec::default()
@@ -1717,10 +1723,10 @@ async fn ignition_and_control_start_multithread_race_never_deadlocks() {
                     DEFAULT_POLL_INTERVAL,
                     "race ignition completion",
                     || async {
-                        app.catalog.ignition.current().filter(|j| {
-                            j.id == job.id
-                                && j.state != crate::catalog::IgnitionStateKind::Running
-                        })
+                        app.catalog
+                            .ignition
+                            .get_job(job.id)
+                            .filter(|j| j.state != crate::catalog::IgnitionStateKind::Running)
                     },
                 )
                 .await;
@@ -1902,6 +1908,340 @@ Recipe(
             .unwrap_or("")
             .contains("absent from Orbit listing"),
         "{body}"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn ignition_multislot_disjoint_parallel_overlap_guard_and_selective_cancel() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = std::env::temp_dir().join(format!(
+        "chaldea-ignition-multislot-{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    let state_dir = dir.join("state");
+    let models_dir = dir.join("models");
+    std::fs::create_dir_all(&state_dir).unwrap();
+    std::fs::create_dir_all(&models_dir).unwrap();
+    let local_node = crate::sys::hostname_short();
+
+    let fake_flare = dir.join("fake-flare.sh");
+    std::fs::write(
+        &fake_flare,
+        format!(
+            "#!/bin/sh\n\
+             if [ \"$1\" = \"orbit\" ] && [ \"$2\" = \"ls\" ]; then\n\
+               echo '{{\"cluster\":\"sparks\",\"nodes\":[{{\"name\":\"{local}\",\"reachable\":true,\"groups\":[]}},{{\"name\":\"spark-1\",\"reachable\":true,\"groups\":[]}},{{\"name\":\"spark-2\",\"reachable\":true,\"groups\":[]}},{{\"name\":\"spark-3\",\"reachable\":true,\"groups\":[]}}]}}'\n\
+               exit 0\n\
+             fi\n\
+             exit 0\n",
+            local = local_node,
+        ),
+    )
+    .unwrap();
+    let mut fp = std::fs::metadata(&fake_flare).unwrap().permissions();
+    fp.set_mode(0o755);
+    std::fs::set_permissions(&fake_flare, fp).unwrap();
+
+    let fake_ignition = dir.join("fake-ignition-slow.sh");
+    std::fs::write(&fake_ignition, "#!/bin/sh\necho started $@\nsleep 30\n").unwrap();
+    let mut ip = std::fs::metadata(&fake_ignition).unwrap().permissions();
+    ip.set_mode(0o755);
+    std::fs::set_permissions(&fake_ignition, ip).unwrap();
+
+    let ta = TestApp::builder("ignition-multislot")
+        .dir(state_dir.clone())
+        .state_dir(state_dir.clone())
+        .scoped_key("admin", KeyScope::Admin)
+        .flare(Flare::cli(fake_flare, Some("sparks".into()), Vec::new()))
+        .with_config(|cfg| {
+            cfg.catalog.models_dir = models_dir.clone();
+            cfg.topology.kind = crate::config::TopologyKind::Ring;
+            cfg.topology.nodes = vec![
+                local_node.clone(),
+                "spark-1".into(),
+                "spark-2".into(),
+                "spark-3".into(),
+            ];
+        })
+        .build();
+    ta.app
+        .catalog
+        .ignition
+        .set_bin_override_for_test(fake_ignition);
+    let (app, r) = (ta.app.clone(), ta.router.clone());
+    let admin = ta.key("admin").to_owned();
+
+    // 1. Diagonal non-adjacent TP2 pair on a 4-node ring is rejected with 400.
+    let (st, diag) = post_json(
+        &r,
+        "/api/catalog/ignition/build",
+        &admin,
+        r#"{"nodes":["spark-1","spark-3"],"tp_size":2,"model":"deepseek-v4-flash"}"#,
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{diag}");
+
+    // 2. Two disjoint TP1 builds start concurrently on `local_node` and `spark-2`.
+    let (st, b1) = post_json(
+        &r,
+        "/api/catalog/ignition/build",
+        &admin,
+        &format!(r#"{{"nodes":["{local_node}"],"tp_size":1,"model":"qwen3.8-27b"}}"#),
+    )
+    .await;
+    assert_eq!(st, StatusCode::ACCEPTED, "{b1}");
+    let id1 = b1["job"]["id"].as_u64().unwrap();
+
+    let (st, b2) = post_json(
+        &r,
+        "/api/catalog/ignition/build",
+        &admin,
+        r#"{"nodes":["spark-2"],"tp_size":1,"model":"gemma-4-12b"}"#,
+    )
+    .await;
+    assert_eq!(st, StatusCode::ACCEPTED, "{b2}");
+    let id2 = b2["job"]["id"].as_u64().unwrap();
+    assert_ne!(id1, id2);
+
+    // 3. Status reports both active jobs, 2 free idle Sparks, and overlapping build refuses 409.
+    let (st, status) = get_json(&r, "/api/catalog/ignition", Some(&admin)).await;
+    assert_eq!(st, StatusCode::OK, "{status}");
+    assert_eq!(status["active"].as_array().unwrap().len(), 2, "{status}");
+    assert_eq!(status["free_idle_nodes"], 2, "{status}");
+
+    let (st, overlap) = post_json(
+        &r,
+        "/api/catalog/ignition/build",
+        &admin,
+        r#"{"nodes":["spark-1","spark-2"],"tp_size":2,"model":"deepseek-v4-flash"}"#,
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT, "{overlap}");
+
+    // 4. Selective cancel stops ONLY job #1 while job #2 stays running.
+    let (st, c1) = post_json(
+        &r,
+        "/api/catalog/ignition/cancel",
+        &admin,
+        &format!(r#"{{"job_id":{id1}}}"#),
+    )
+    .await;
+    assert_eq!(st, StatusCode::ACCEPTED, "{c1}");
+    let done1 = wait_for(
+        Duration::from_secs(5),
+        DEFAULT_POLL_INTERVAL,
+        "slot 1 cancel",
+        || async {
+            app.catalog
+                .ignition
+                .get_job(id1)
+                .filter(|j| j.state != crate::catalog::IgnitionStateKind::Running)
+        },
+    )
+    .await;
+    assert_eq!(done1.state, crate::catalog::IgnitionStateKind::Cancelled);
+    assert_eq!(
+        app.catalog.ignition.get_job(id2).unwrap().state,
+        crate::catalog::IgnitionStateKind::Running,
+        "selective cancel of slot 1 must not cancel disjoint slot 2"
+    );
+
+    // 5. Cancel with empty body stops remaining active slot #2.
+    let (st, _) = post_json(&r, "/api/catalog/ignition/cancel", &admin, "{}").await;
+    assert_eq!(st, StatusCode::ACCEPTED);
+    let done2 = wait_for(
+        Duration::from_secs(5),
+        DEFAULT_POLL_INTERVAL,
+        "slot 2 cancel",
+        || async {
+            app.catalog
+                .ignition
+                .get_job(id2)
+                .filter(|j| j.state != crate::catalog::IgnitionStateKind::Running)
+        },
+    )
+    .await;
+    assert_eq!(done2.state, crate::catalog::IgnitionStateKind::Cancelled);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn ignition_multinode_tp2_orchestration_and_fail_fast_rank_cancellation() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = std::env::temp_dir().join(format!(
+        "chaldea-ignition-tp2-{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    let state_dir = dir.join("state");
+    let models_dir = dir.join("models");
+    let fail_peer_flag = dir.join("fail-peer.flag");
+    let argv_log = dir.join("argv.log");
+    std::fs::create_dir_all(&state_dir).unwrap();
+    std::fs::create_dir_all(&models_dir).unwrap();
+    let local_node = crate::sys::hostname_short();
+
+    let fake_flare = dir.join("fake-flare.sh");
+    std::fs::write(
+        &fake_flare,
+        format!(
+            "#!/bin/sh\n\
+             if [ \"$1\" = \"orbit\" ] && [ \"$2\" = \"ls\" ]; then\n\
+               echo '{{\"cluster\":\"sparks\",\"nodes\":[{{\"name\":\"{local}\",\"reachable\":true,\"groups\":[]}},{{\"name\":\"spark-1\",\"reachable\":true,\"groups\":[]}},{{\"name\":\"spark-2\",\"reachable\":true,\"groups\":[]}},{{\"name\":\"spark-3\",\"reachable\":true,\"groups\":[]}}]}}'\n\
+               exit 0\n\
+             fi\n\
+             exit 0\n",
+            local = local_node,
+        ),
+    )
+    .unwrap();
+    let mut fp = std::fs::metadata(&fake_flare).unwrap().permissions();
+    fp.set_mode(0o755);
+    std::fs::set_permissions(&fake_flare, fp).unwrap();
+
+    // Fake ignition supporting both `export` (rank 0) and `join` (peer), plus fail-fast trigger.
+    let fake_ignition = dir.join("fake-ignition-tp2.sh");
+    std::fs::write(
+        &fake_ignition,
+        format!(
+            "#!/bin/sh\n\
+             echo \"$@\" >> \"{log}\"\n\
+             if [ \"$1\" = \"join\" ] && [ -f \"{fail}\" ]; then\n\
+               echo \"peer join exploded\" >&2\n\
+               exit 2\n\
+             fi\n\
+             if [ \"$1\" = \"export\" ] && [ -f \"{fail}\" ]; then\n\
+               echo \"rank0 waiting for peers\"\n\
+               sleep 30\n\
+             fi\n\
+             echo \"ok $1\"\n\
+             exit 0\n",
+            log = argv_log.display(),
+            fail = fail_peer_flag.display(),
+        ),
+    )
+    .unwrap();
+    let mut ip = std::fs::metadata(&fake_ignition).unwrap().permissions();
+    ip.set_mode(0o755);
+    std::fs::set_permissions(&fake_ignition, ip).unwrap();
+
+    let ta = TestApp::builder("ignition-tp2")
+        .dir(state_dir.clone())
+        .state_dir(state_dir.clone())
+        .scoped_key("admin", KeyScope::Admin)
+        .flare(Flare::cli(fake_flare, Some("sparks".into()), Vec::new()))
+        .with_config(|cfg| {
+            cfg.catalog.models_dir = models_dir.clone();
+            cfg.topology.kind = crate::config::TopologyKind::Ring;
+            cfg.topology.nodes = vec![
+                local_node.clone(),
+                "spark-1".into(),
+                "spark-2".into(),
+                "spark-3".into(),
+            ];
+        })
+        .build();
+    ta.app
+        .catalog
+        .ignition
+        .set_bin_override_for_test(fake_ignition);
+    let (app, r) = (ta.app.clone(), ta.router.clone());
+    let admin = ta.key("admin").to_owned();
+
+    // 1. Auto-placed TP2 build succeeds across both ranks and invokes exact `export` + `join` flags.
+    let (st, started) = post_json(
+        &r,
+        "/api/catalog/ignition/build",
+        &admin,
+        r#"{"tp_size":2,"model":"deepseek-v4-flash","transfer_streams":12,"verbose":true}"#,
+    )
+    .await;
+    assert_eq!(st, StatusCode::ACCEPTED, "{started}");
+    let job_id = started["job"]["id"].as_u64().unwrap();
+    assert_eq!(started["job"]["tp_size"], 2);
+    assert_eq!(started["job"]["nodes"].as_array().unwrap().len(), 2);
+
+    let done = wait_for(
+        Duration::from_secs(5),
+        DEFAULT_POLL_INTERVAL,
+        "tp2 completion",
+        || async {
+            app.catalog
+                .ignition
+                .get_job(job_id)
+                .filter(|j| j.state != crate::catalog::IgnitionStateKind::Running)
+        },
+    )
+    .await;
+    assert_eq!(
+        done.state,
+        crate::catalog::IgnitionStateKind::Succeeded,
+        "{done:?}"
+    );
+    assert_eq!(done.ranks.len(), 2);
+    assert!(
+        done.ranks
+            .iter()
+            .all(|rk| rk.state == crate::catalog::IgnitionStateKind::Succeeded)
+    );
+
+    let invocations = std::fs::read_to_string(&argv_log).unwrap();
+    assert!(
+        invocations.contains("--ranks 2") && invocations.contains("--transfer-streams 12"),
+        "rank 0 argv missing expected flags: {invocations}"
+    );
+    assert!(
+        invocations.contains("join --rank 1 --ranks 2"),
+        "peer argv missing exact join flags: {invocations}"
+    );
+
+    // 2. Peer rank failure immediately aborts sleeping Rank 0 (fail-fast cross-rank teardown).
+    std::fs::write(&fail_peer_flag, b"1").unwrap();
+    let (st, started2) = post_json(
+        &r,
+        "/api/catalog/ignition/build",
+        &admin,
+        r#"{"nodes":["spark-2","spark-3"],"tp_size":2,"model":"deepseek-v4-flash"}"#,
+    )
+    .await;
+    assert_eq!(st, StatusCode::ACCEPTED, "{started2}");
+    let job_id2 = started2["job"]["id"].as_u64().unwrap();
+    let failed = wait_for(
+        Duration::from_secs(5),
+        DEFAULT_POLL_INTERVAL,
+        "tp2 fail-fast abort",
+        || async {
+            app.catalog
+                .ignition
+                .get_job(job_id2)
+                .filter(|j| j.state != crate::catalog::IgnitionStateKind::Running)
+        },
+    )
+    .await;
+    assert_eq!(
+        failed.state,
+        crate::catalog::IgnitionStateKind::Failed,
+        "{failed:?}"
+    );
+    assert!(
+        failed
+            .error
+            .as_deref()
+            .unwrap_or("")
+            .contains("rank 1 (spark-3)"),
+        "{failed:?}"
     );
 
     let _ = std::fs::remove_dir_all(&dir);

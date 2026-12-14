@@ -49,13 +49,14 @@ pub use self::downloads::{
 #[cfg(test)]
 pub use self::ignition::IgnitionCommandSpec;
 pub use self::ignition::{
-    IgnitionValidateRequest, collect_node_candidates, validate_ignition_model,
+    IgnitionValidateRequest, collect_node_candidates, compute_ignition_placements,
+    validate_ignition_model,
 };
 #[cfg(test)]
 pub use self::ignition_runner::IgnitionStateKind;
 pub use self::ignition_runner::{
-    IgnitionBuildRequest, IgnitionHelpQuery, ignition_event_to_json, probe_ignition_recipe_help,
-    start_ignition_build,
+    IgnitionBuildRequest, IgnitionCancelRequest, IgnitionHelpQuery, ignition_event_to_json,
+    probe_ignition_recipe_help, start_ignition_build,
 };
 pub use self::inventory::{get_storage_inventory, is_network_fs, statvfs_bytes};
 pub use self::recipes::get_recipe_catalog;
@@ -77,8 +78,7 @@ use self::types::{
     CachedCoreCatalog, CachedFetch, CatalogResponse, CoreBranchVariant, CoreCatalogResponse,
     CoreRepoEntry, CoreSourceStatus, DiffedEntry, DownloadEvent, DownloadJob, DownloadMode,
     DownloadSidecar, DownloadTarget, DraftCheckpoint, JobSlotEvent, LocalModelDir,
-    PersistedJobSlot, RawRecipeEntry, RecipeCatalogItem, SourceStatus, TrackedJob,
-    job_slot_event_to_json,
+    PersistedJobSlot, RawRecipeEntry, RecipeCatalogItem, SourceStatus, job_slot_event_to_json,
 };
 
 #[cfg(test)]

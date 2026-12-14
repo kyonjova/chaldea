@@ -127,9 +127,10 @@ pub(crate) fn check_cluster_idle(app: &App, force: bool, action: &str) -> Result
             "a download or core push is currently running; wait or cancel it before {action}, or pass force=true"
         )));
     }
-    if let Some(ref ign_node) = snap.ignition_node {
+    if !snap.ignition_nodes.is_empty() {
         return Err(MaintError::Conflict(format!(
-            "an Ignition core build is currently running on '{ign_node}'; wait or cancel it before {action}, or pass force=true"
+            "an Ignition core build is currently running on '{}'; wait or cancel it before {action}, or pass force=true",
+            snap.ignition_nodes.join(", ")
         )));
     }
     Ok(())
@@ -140,10 +141,14 @@ pub(crate) fn ensure_no_active_ignition(
     force: bool,
     action: &str,
 ) -> Result<(), MaintError> {
-    if !force && let Some(ign_node) = app.catalog.ignition.active_node() {
-        return Err(MaintError::Conflict(format!(
-            "an Ignition core build is currently running on '{ign_node}'; wait or cancel it before {action}, or pass force=true"
-        )));
+    if !force {
+        let active = app.catalog.ignition.active_nodes();
+        if !active.is_empty() {
+            return Err(MaintError::Conflict(format!(
+                "an Ignition core build is currently running on '{}'; wait or cancel it before {action}, or pass force=true",
+                active.join(", ")
+            )));
+        }
     }
     Ok(())
 }

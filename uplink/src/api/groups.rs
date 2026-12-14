@@ -572,9 +572,7 @@ pub(super) async fn cluster_placements(
             used_ports.push(port);
         }
     }
-    if let Some(ign_node) = app.catalog.ignition.active_node() {
-        busy_nodes.push(ign_node);
-    }
+    busy_nodes.extend(app.catalog.ignition.active_nodes());
     busy_nodes.sort();
     busy_nodes.dedup();
     unreachable_nodes.sort();

@@ -742,10 +742,10 @@ pub async fn inspect_hf_core_repo(app: &App, raw_url: &str) -> Result<Value, Cat
         .map(|m| m.keys().cloned().collect())
         .unwrap_or_default();
     all_nodes.sort();
-    let active_ign = app.catalog.ignition.active_node();
+    let active_ign = app.catalog.ignition.active_nodes();
     let free_nodes: Vec<String> = free_cluster_nodes(&app.store)
         .into_iter()
-        .filter(|n| active_ign.as_deref() != Some(n.as_str()))
+        .filter(|n| !active_ign.iter().any(|a| a.eq_ignore_ascii_case(n)))
         .collect();
     let busy_nodes: Vec<String> = all_nodes
         .iter()

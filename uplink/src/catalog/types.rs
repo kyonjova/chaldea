@@ -553,14 +553,6 @@ impl<J: TrackedJob> PersistedJobSlot<J> {
         }
     }
 
-    pub(super) fn current(&self) -> Option<J> {
-        self.inner
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .current
-            .clone()
-    }
-
     pub(super) fn snapshot(&self) -> (Option<J>, Vec<J>) {
         let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         (inner.current.clone(), inner.history.clone())

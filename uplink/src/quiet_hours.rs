@@ -763,7 +763,7 @@ fn cluster_busy_reason(app: &App) -> Option<&'static str> {
     {
         return Some("download running");
     }
-    if app.catalog.ignition.active_node().is_some() {
+    if !app.catalog.ignition.active_nodes().is_empty() {
         return Some("Ignition core build running");
     }
     // Catches synchronous leased mutations (e.g. model delete, core relocate, cores remove/gc).

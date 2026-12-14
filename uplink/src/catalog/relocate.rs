@@ -731,21 +731,25 @@ pub(super) async fn relocate_local_core_with_bins(
                 .map_err(|h| {
                     CatalogError::Conflict(format!("fleet is busy: {} ({})", h.owner, h.reason))
                 })?;
-            if let Some(ign) = app
-                .catalog
-                .ignition
-                .current()
-                .filter(|j| j.state == ignition_runner::IgnitionStateKind::Running)
-            {
+            for ign in app.catalog.ignition.active_jobs() {
                 let ign_path = Path::new(&ign.model);
-                let hits_target_node = target_nodes
+                let hits_controller = ign
+                    .effective_nodes()
                     .iter()
-                    .any(|n| n.eq_ignore_ascii_case(&ign.node));
+                    .any(|n| crate::sys::is_local_node(n));
+                let hits_target_node = target_nodes.iter().any(|t| {
+                    ign.effective_nodes().iter().any(|n| {
+                        t.eq_ignore_ascii_case(n)
+                            || (crate::sys::is_local_node(t) && crate::sys::is_local_node(n))
+                    })
+                });
                 let hits_target_dir = ign_path == target_dir || ign_path.starts_with(&target_dir);
-                if ign.is_controller || hits_target_node || hits_target_dir {
+                if hits_controller || hits_target_node || hits_target_dir {
                     return Err(CatalogError::Conflict(format!(
-                        "cannot relocate '{}' while Ignition build #{} is active on '{}'",
-                        req.dir_name, ign.id, ign.node
+                        "cannot relocate '{}' while Ignition build #{} is active on [{}]",
+                        req.dir_name,
+                        ign.id,
+                        ign.effective_nodes().join(", ")
                     )));
                 }
             }

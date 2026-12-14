@@ -1234,20 +1234,24 @@ pub(super) fn query_flag(raw: Option<&str>) -> bool {
 /// Shared SSE stream builder for broadcast-backed job managers: acquires an SSE slot, optionally
 /// emits the current snapshot as an initial `state` event, and forwards subsequent broadcast
 /// events while keeping the SSE slot alive until disconnect.
-pub(super) fn sse_job_stream<S, E>(
+pub(super) fn sse_job_stream<S, E, I>(
     app: &App,
     key: &str,
     scope: KeyScope,
-    initial: Option<S>,
+    initial: I,
     rx: tokio::sync::broadcast::Receiver<E>,
     to_json: fn(&E) -> (&'static str, Value),
-) -> Result<Sse<impl Stream<Item = Result<Event, Infallible>> + use<S, E>>, ApiError>
+) -> Result<Sse<impl Stream<Item = Result<Event, Infallible>> + use<S, E, I>>, ApiError>
 where
     S: Serialize,
+    I: IntoIterator<Item = S>,
     E: Clone + Send + 'static,
 {
     let slot = app.acquire_sse_slot(key, scope == KeyScope::Admin)?;
-    let initial = initial.map(|snap| ("state", json!(snap).to_string()));
+    let initial: Vec<(&'static str, String)> = initial
+        .into_iter()
+        .map(|snap| ("state", json!(snap).to_string()))
+        .collect();
     let later = BroadcastStream::new(rx)
         .filter_map(|res| async move { res.ok() })
         .map(move |ev| {

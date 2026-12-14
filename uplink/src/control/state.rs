@@ -389,8 +389,12 @@ impl Control {
         // `start_ignition_build`, which holds a transient `FleetLease` gate across `app.ls()`
         // and `ignition.slot.begin`).
         if !matches!(req.ignition_guard, IgnitionGuard::None)
-            && let Some(ign_node) = app.catalog.ignition.active_node()
-            && req.ignition_guard.conflicts_with(&ign_node)
+            && let Some(ign_node) = app
+                .catalog
+                .ignition
+                .active_nodes()
+                .into_iter()
+                .find(|n| req.ignition_guard.conflicts_with(n))
         {
             return Err(Refusal::State(format!(
                 "node '{ign_node}' is currently running an Ignition core build; wait for it to finish or cancel it first"

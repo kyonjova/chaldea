@@ -110,6 +110,8 @@ pub struct IgnitionNodeCandidate {
     pub reachable: bool,
     pub idle: bool,
     pub ignition_busy: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub active_job_id: Option<u64>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub busy_groups: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -234,6 +236,12 @@ pub struct IgnitionCommandSpec {
     pub no_weights: bool,
     /// `--verbose` (recommended on so SSE logs show per-phase progress).
     pub verbose: bool,
+    /// `--transfer-streams N` (1..=64; checkpoint & export fabric TCP streams per peer on TP > 1).
+    pub transfer_streams: Option<u32>,
+    /// `--tp N[,N...]` (optional unified multi-TP sizes to export into one shared core).
+    pub tp: Vec<u32>,
+    /// `--fail-on-divergence` (fail unified multi-TP export if tensors diverge across deployments).
+    pub fail_on_divergence: bool,
     /// Validated recipe-specific extra `--flag [value]` tokens (e.g. `--mtp-draft-tokens 7`).
     pub extra_args: Vec<String>,
 }
@@ -243,6 +251,36 @@ pub struct BuiltIgnitionCommand {
     pub binary: &'static str,
     pub args: Vec<String>,
     pub display: String,
+}
+
+#[derive(Clone, Debug)]
+pub(super) struct MultiNodeLaunchArgs<'a> {
+    pub nodes: &'a [String],
+    pub rendezvous: &'a str,
+    pub roce_flag: Option<&'a str>,
+}
+
+#[derive(Clone, Debug)]
+pub(super) struct BuiltPeerCommand {
+    pub node: String,
+    pub rank: u32,
+    pub args: Vec<String>,
+    pub display: String,
+}
+
+#[derive(Clone, Debug)]
+pub(super) struct BuiltMultiNodeIgnition {
+    pub rank0: BuiltIgnitionCommand,
+    pub peers: Vec<BuiltPeerCommand>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct IgnitionPlacementOption {
+    pub tp_size: u32,
+    pub nodes: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub roce_flag: Option<String>,
+    pub transport_label: String,
 }
 
 fn is_safe_ignition_token(tok: &str) -> bool {
@@ -374,6 +412,7 @@ pub(crate) fn validate_ignition_extra_args(
         "--gpus",
         "--tuning-gpus",
         "--tp",
+        "--fail-on-divergence",
         "--ranks",
         "--rendezvous",
         "--roce-ring",
@@ -537,6 +576,37 @@ pub fn build_ignition_command(
     if spec.verbose {
         args.push("--verbose".to_owned());
     }
+    if !spec.tp.is_empty() {
+        let mut sizes = spec.tp.clone();
+        sizes.sort_unstable();
+        sizes.dedup();
+        if sizes.iter().any(|&t| t == 0 || t > 64) {
+            return Err("tp sizes must each be between 1 and 64".into());
+        }
+        let csv = sizes
+            .iter()
+            .map(u32::to_string)
+            .collect::<Vec<_>>()
+            .join(",");
+        args.push("--tp".to_owned());
+        args.push(csv);
+    }
+    if spec.fail_on_divergence {
+        if spec.tp.len() < 2 {
+            return Err(
+                "fail_on_divergence requires at least two --tp sizes for unified multi-TP export"
+                    .into(),
+            );
+        }
+        args.push("--fail-on-divergence".to_owned());
+    }
+    if let Some(streams) = spec.transfer_streams {
+        if !(1..=64).contains(&streams) {
+            return Err("transfer_streams must be between 1 and 64".into());
+        }
+        args.push("--transfer-streams".to_owned());
+        args.push(streams.to_string());
+    }
     validate_ignition_extra_args(&spec.extra_args, &mut args)?;
 
     let mut full = Vec::with_capacity(args.len() + 1);
@@ -549,6 +619,105 @@ pub fn build_ignition_command(
         args,
         display,
     })
+}
+
+fn validate_rendezvous_addr(raw: &str) -> Result<&str, String> {
+    let trimmed = raw.trim();
+    let Some((host, port_str)) = trimmed.rsplit_once(':') else {
+        return Err(format!(
+            "invalid rendezvous address '{raw}' (expected ADDR:PORT)"
+        ));
+    };
+    let port: u16 = port_str
+        .parse()
+        .map_err(|_| format!("invalid rendezvous port in '{raw}'"))?;
+    if port == 0 {
+        return Err(format!("rendezvous port must be > 0 in '{raw}'"));
+    }
+    if host.is_empty()
+        || host.len() > 128
+        || !host
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-'))
+    {
+        return Err(format!("invalid rendezvous host in '{raw}'"));
+    }
+    Ok(trimmed)
+}
+
+/// Build validated Rank 0 `export` argv plus peer `join` argvs for single- or multi-node runs.
+/// Matches `.venv/bin/ignition join --help` and `.venv/bin/ignition-diffusion join --help`:
+///   `<bin> join --rank R --ranks N [--gpu INDEX] ADDR:PORT`
+pub(super) fn build_ignition_rank0_and_peer_commands(
+    spec: &IgnitionCommandSpec,
+    allowed_models_dir: Option<&Path>,
+    multi: Option<MultiNodeLaunchArgs<'_>>,
+) -> Result<BuiltMultiNodeIgnition, String> {
+    let mut rank0 = build_ignition_command(spec, allowed_models_dir)?;
+    let Some(m) = multi else {
+        return Ok(BuiltMultiNodeIgnition {
+            rank0,
+            peers: Vec::new(),
+        });
+    };
+    if m.nodes.len() < 2 {
+        return Err("multi-node Ignition requires at least 2 target nodes".into());
+    }
+    let rendezvous = validate_rendezvous_addr(m.rendezvous)?;
+    let ranks_str = m.nodes.len().to_string();
+
+    // Insert multi-host flags before any trailing custom `extra_args`? Appending after base
+    // options works for argparse on `ignition export`, and keeping them explicit keeps argv clean.
+    rank0.args.push("--ranks".to_owned());
+    rank0.args.push(ranks_str.clone());
+    rank0.args.push("--rendezvous".to_owned());
+    rank0.args.push(rendezvous.to_owned());
+    if let Some(flag) = m.roce_flag {
+        if !matches!(flag, "--roce-ring" | "--roce-chain") {
+            return Err(format!("unsupported RoCE flag '{flag}'"));
+        }
+        rank0.args.push(flag.to_owned());
+    }
+    let mut full_r0 = Vec::with_capacity(rank0.args.len() + 1);
+    full_r0.push(rank0.binary.to_owned());
+    full_r0.extend(rank0.args.iter().cloned());
+    rank0.display = crate::util::shell_join(&full_r0);
+
+    // Peer `join` accepts `--gpu INDEX` (single GPU index, defaulting to 0 on DGX Spark).
+    let peer_gpu = spec
+        .gpus
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
+        .unwrap_or("0");
+
+    let mut peers = Vec::with_capacity(m.nodes.len() - 1);
+    for (idx, peer_node) in m.nodes[1..].iter().enumerate() {
+        let rank = (idx + 1) as u32;
+        let mut p_args = vec![
+            "join".to_owned(),
+            "--rank".to_owned(),
+            rank.to_string(),
+            "--ranks".to_owned(),
+            ranks_str.clone(),
+        ];
+        if peer_gpu != "0" {
+            p_args.push("--gpu".to_owned());
+            p_args.push(peer_gpu.to_owned());
+        }
+        p_args.push(rendezvous.to_owned());
+        let mut full_p = Vec::with_capacity(p_args.len() + 1);
+        full_p.push(rank0.binary.to_owned());
+        full_p.extend(p_args.iter().cloned());
+        peers.push(BuiltPeerCommand {
+            node: peer_node.clone(),
+            rank,
+            display: crate::util::shell_join(&full_p),
+            args: p_args,
+        });
+    }
+
+    Ok(BuiltMultiNodeIgnition { rank0, peers })
 }
 
 /// Build copyable Rank 0 + peer `ignition join` commands for multi-node recipes (`TP > 1`).
@@ -594,11 +763,11 @@ pub fn build_multi_node_preview(
             let cmd = crate::util::shell_join(&[
                 binary.to_owned(),
                 "join".to_owned(),
-                rendezvous.clone(),
                 "--rank".to_owned(),
                 rank.to_string(),
                 "--ranks".to_owned(),
                 tp_size.to_string(),
+                rendezvous.clone(),
             ]);
             PeerJoinCommand {
                 node: node.clone(),
@@ -904,7 +1073,7 @@ pub async fn collect_node_candidates(app: &App) -> Vec<IgnitionNodeCandidate> {
     let live = app.store.live();
     let ls = app.ls().await.ok();
     let status = app.status().await.ok();
-    let active_ign_node = app.catalog.ignition.active_node();
+    let active_ign_map = app.catalog.ignition.active_node_job_map();
     let local_host = crate::sys::hostname_short();
     let mut names: BTreeSet<String> = BTreeSet::new();
     if let Some(map) = live["nodes"].as_object() {
@@ -967,7 +1136,13 @@ pub async fn collect_node_candidates(app: &App) -> Vec<IgnitionNodeCandidate> {
             .and_then(|st| st.nodes.iter().find(|n| n.name == name))
             .and_then(|n| n.free_bytes);
 
-        let ignition_busy = active_ign_node.as_deref() == Some(name.as_str());
+        let active_job_id = active_ign_map
+            .iter()
+            .find(|(k, _)| {
+                k.eq_ignore_ascii_case(&name) || (crate::sys::is_local_node(k) && is_controller)
+            })
+            .map(|(_, &id)| id);
+        let ignition_busy = active_job_id.is_some();
         let idle = reachable && busy_groups.is_empty() && !ignition_busy;
         let recommended = idle && !picked_recommended;
         if recommended {
@@ -979,12 +1154,49 @@ pub async fn collect_node_candidates(app: &App) -> Vec<IgnitionNodeCandidate> {
             reachable,
             idle,
             ignition_busy,
+            active_job_id,
             busy_groups,
             mem_total_bytes,
             mem_free_bytes,
             disk_free_bytes,
             recommended,
         });
+    }
+    out
+}
+
+/// Compute all valid contiguous idle placements for every feasible TP size (`1..=nodes.len()`)
+/// given the current cluster node candidates. Used by Aurora's stacked Ignition slot UI so
+/// operators pick valid contiguous multi-Spark subsets with accurate RoCE transport labels.
+pub fn compute_ignition_placements(
+    topology: &crate::config::TopologyConfig,
+    nodes: &[IgnitionNodeCandidate],
+) -> Vec<IgnitionPlacementOption> {
+    let all_names: Vec<String> = nodes.iter().map(|n| n.name.clone()).collect();
+    let busy_names: Vec<String> = nodes
+        .iter()
+        .filter(|n| !n.idle)
+        .map(|n| n.name.clone())
+        .collect();
+    let idle_count = nodes.iter().filter(|n| n.idle).count();
+    let mut out = Vec::new();
+    for tp in 1..=idle_count {
+        let placements =
+            crate::control::compute_placements(topology, &all_names, &busy_names, tp, &[]);
+        for p in placements {
+            let transport_label = match p.roce_flag.as_deref() {
+                Some("--roce-ring") => "RoCE ring (--roce-ring)".to_owned(),
+                Some("--roce-chain") => "RoCE chain (--roce-chain)".to_owned(),
+                _ if tp == 1 => "Single Spark".to_owned(),
+                _ => "Direct CX-7".to_owned(),
+            };
+            out.push(IgnitionPlacementOption {
+                tp_size: tp as u32,
+                nodes: p.nodes,
+                roce_flag: p.roce_flag,
+                transport_label,
+            });
+        }
     }
     out
 }
@@ -1720,11 +1932,72 @@ mod tests {
         assert!(prev.rank0_command.contains("--roce-ring"));
         assert_eq!(
             prev.peer_commands[0].command,
-            "ignition join 192.0.2.10:29500 --rank 1 --ranks 4"
+            "ignition join --rank 1 --ranks 4 192.0.2.10:29500"
         );
         assert_eq!(
             prev.peer_commands[2].command,
-            "ignition join 192.0.2.10:29500 --rank 3 --ranks 4"
+            "ignition join --rank 3 --ranks 4 192.0.2.10:29500"
+        );
+
+        // Multi-node rank0 + peer command builder for both LLM & diffusion + transfer_streams/tp
+        let built = build_ignition_rank0_and_peer_commands(
+            &IgnitionCommandSpec {
+                model: "minimax-h3-image".into(),
+                kind: Some(IgnitionKind::Diffusion),
+                transfer_streams: Some(16),
+                tp: vec![4, 2],
+                fail_on_divergence: true,
+                verbose: true,
+                ..IgnitionCommandSpec::default()
+            },
+            None,
+            Some(MultiNodeLaunchArgs {
+                nodes: &nodes[..2],
+                rendezvous: "192.0.2.10:29501",
+                roce_flag: None,
+            }),
+        )
+        .expect("multi-node diffusion commands");
+        assert_eq!(built.rank0.binary, "ignition-diffusion");
+        assert!(built.rank0.display.contains("--tp 2,4"));
+        assert!(built.rank0.display.contains("--fail-on-divergence"));
+        assert!(built.rank0.display.contains("--transfer-streams 16"));
+        assert!(built.rank0.display.contains("--ranks 2"));
+        assert!(
+            built
+                .rank0
+                .display
+                .contains("--rendezvous 192.0.2.10:29501")
+        );
+        assert_eq!(built.peers.len(), 1);
+        assert_eq!(
+            built.peers[0].display,
+            "ignition-diffusion join --rank 1 --ranks 2 192.0.2.10:29501"
+        );
+
+        // Invalid transfer_streams and single-tp fail_on_divergence are rejected
+        assert!(
+            build_ignition_command(
+                &IgnitionCommandSpec {
+                    model: "qwen3.8-27b".into(),
+                    transfer_streams: Some(65),
+                    ..IgnitionCommandSpec::default()
+                },
+                None
+            )
+            .is_err()
+        );
+        assert!(
+            build_ignition_command(
+                &IgnitionCommandSpec {
+                    model: "qwen3.8-27b".into(),
+                    tp: vec![1],
+                    fail_on_divergence: true,
+                    ..IgnitionCommandSpec::default()
+                },
+                None
+            )
+            .is_err()
         );
     }
 }

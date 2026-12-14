@@ -98,12 +98,17 @@ pub(super) async fn validate_ignition(
 }
 
 pub(super) async fn get_ignition(State(app): State<Arc<App>>) -> Json {
-    let (current, history) = app.catalog.ignition.snapshot();
+    let (active, current, history) = app.catalog.ignition.snapshot();
     let nodes = catalog::collect_node_candidates(&app).await;
+    let placements = catalog::compute_ignition_placements(&app.config.topology, &nodes);
+    let free_idle_nodes = nodes.iter().filter(|n| n.idle).count();
     Json(json!({
+        "active": active,
         "current": current,
         "history": history,
         "nodes": nodes,
+        "placements": placements,
+        "free_idle_nodes": free_idle_nodes,
     }))
 }
 
@@ -128,9 +133,19 @@ pub(super) async fn start_ignition_build(
 pub(super) async fn cancel_ignition_build(
     State(app): State<Arc<App>>,
     Extension(KeyName(key)): Extension<KeyName>,
+    bytes: axum::body::Bytes,
 ) -> Result<(StatusCode, Json), ApiError> {
-    let job = app.catalog.ignition.cancel(&key)?;
-    Ok((StatusCode::ACCEPTED, Json(json!({ "job": job }))))
+    let req: catalog::IgnitionCancelRequest = if bytes.iter().all(|b| b.is_ascii_whitespace()) {
+        catalog::IgnitionCancelRequest::default()
+    } else {
+        required_body(&bytes)?
+    };
+    let jobs = app.catalog.ignition.cancel(req.job_id, &key)?;
+    let first = jobs.first().cloned();
+    Ok((
+        StatusCode::ACCEPTED,
+        Json(json!({ "job": first, "jobs": jobs })),
+    ))
 }
 
 pub(super) async fn stream_ignition(
@@ -139,12 +154,17 @@ pub(super) async fn stream_ignition(
     Extension(scope): Extension<KeyScope>,
 ) -> Result<Sse<impl Stream<Item = Result<Event, Infallible>>>, ApiError> {
     let rx = app.catalog.ignition.subscribe();
-    let (current, _) = app.catalog.ignition.snapshot();
+    let (active, current, _) = app.catalog.ignition.snapshot();
+    let initial = if !active.is_empty() {
+        active
+    } else {
+        current.into_iter().collect()
+    };
     sse_job_stream(
         &app,
         &key,
         scope,
-        current,
+        initial,
         rx,
         catalog::ignition_event_to_json,
     )
@@ -309,13 +329,14 @@ fn ensure_ignition_idle_on_nodes(
     valid_nodes: &[String],
     action: &str,
 ) -> Result<(), ApiError> {
-    if let Some(ign_node) = app.catalog.ignition.active_node() {
+    for ign_node in app.catalog.ignition.active_nodes() {
         let hits_ign = if valid_nodes.is_empty() {
             crate::sys::is_local_node(&ign_node)
         } else {
-            valid_nodes
-                .iter()
-                .any(|n| n.eq_ignore_ascii_case(&ign_node))
+            valid_nodes.iter().any(|n| {
+                n.eq_ignore_ascii_case(&ign_node)
+                    || (crate::sys::is_local_node(n) && crate::sys::is_local_node(&ign_node))
+            })
         };
         if hits_ign {
             return Err(ApiError(

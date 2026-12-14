@@ -228,16 +228,13 @@ pub async fn start_download(
                 .map_err(|h| {
                     CatalogError::Conflict(format!("fleet is busy: {} ({})", h.owner, h.reason))
                 })?;
-            if let Some(ign) = app
-                .catalog
-                .ignition
-                .current()
-                .filter(|j| j.state == ignition_runner::IgnitionStateKind::Running)
-            {
-                if mode == DownloadMode::Flare && ign.is_controller {
+            for ign in app.catalog.ignition.active_jobs() {
+                if mode == DownloadMode::Flare
+                    && ign.effective_nodes().iter().any(|n| crate::sys::is_local_node(n))
+                {
                     return Err(CatalogError::Conflict(format!(
-                        "cannot run flare download on controller '{}' while Ignition build #{} is active there",
-                        ign.node, ign.id
+                        "cannot run flare download on controller while Ignition build #{} is active there",
+                        ign.id
                     )));
                 }
                 if mode == DownloadMode::Hf {
@@ -387,12 +384,15 @@ pub async fn start_core_push(
                 .map_err(|h| {
                     CatalogError::Conflict(format!("fleet is busy: {} ({})", h.owner, h.reason))
                 })?;
-            if let Some(ign_node) = app.catalog.ignition.active_node()
-                && clean_nodes.iter().any(|n| n.eq_ignore_ascii_case(&ign_node))
-            {
-                return Err(CatalogError::Conflict(format!(
-                    "cannot push core '{raw_core}' to '{ign_node}' while an Ignition build is active there"
-                )));
+            for ign_node in app.catalog.ignition.active_nodes() {
+                if clean_nodes.iter().any(|n| {
+                    n.eq_ignore_ascii_case(&ign_node)
+                        || (crate::sys::is_local_node(n) && crate::sys::is_local_node(&ign_node))
+                }) {
+                    return Err(CatalogError::Conflict(format!(
+                        "cannot push core '{raw_core}' to '{ign_node}' while an Ignition build is active there"
+                    )));
+                }
             }
             Ok((
                 DownloadJob {
@@ -700,12 +700,7 @@ pub async fn delete_local_model(
     };
     // Refuse if an active Ignition core build is reading from this directory (checked after
     // acquiring `FleetLease` on non-dry-run so a concurrent Ignition start cannot race it).
-    if let Some(ign) = app
-        .catalog
-        .ignition
-        .current()
-        .filter(|j| j.state == ignition_runner::IgnitionStateKind::Running)
-    {
+    for ign in app.catalog.ignition.active_jobs() {
         let ign_path = Path::new(&ign.model);
         let matches_dir = ign_path == candidate
             || ign_path.starts_with(&candidate)
