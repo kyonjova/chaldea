@@ -1287,8 +1287,8 @@ mod tests {
         // Accepts http://, https://, and tcp:// public_url for tcp; rejects tcp:// public_url for http.
         for pub_url in [
             "https://orca.example.com",
-            "http://192.0.2.1:6768",
-            "tcp://192.0.2.1:6768",
+            "http://198.51.100.10:6768",
+            "tcp://198.51.100.10:6768",
         ] {
             let cfg = ServiceConfig {
                 public_url: Some(pub_url.into()),

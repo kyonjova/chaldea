@@ -2108,7 +2108,7 @@ mod tests {
     #[test]
     fn resolve_rank0_rendezvous_host_skips_loopback_and_falls_back_cleanly() {
         let mut addrs = HashMap::new();
-        addrs.insert("PEER-NODE-1".to_owned(), "198.51.100.11".to_owned());
+        addrs.insert("PEER-NODE-1".to_owned(), "203.0.113.11".to_owned());
         addrs.insert("ctrl-node-0".to_owned(), "127.0.0.1".to_owned());
         addrs.insert("ctrl-node-v6".to_owned(), "::1".to_owned());
         addrs.insert("localhost".to_owned(), "127.0.0.1".to_owned());
@@ -2116,7 +2116,7 @@ mod tests {
         // Case-insensitive routable address from orbit.toml wins immediately.
         assert_eq!(
             resolve_rank0_rendezvous_host("peer-node-1", false, &addrs, None, None).unwrap(),
-            "198.51.100.11"
+            "203.0.113.11"
         );
 
         // Controller paired at 127.0.0.1 skips loopback and uses public_host first.
@@ -2125,18 +2125,24 @@ mod tests {
                 "ctrl-node-0",
                 true,
                 &addrs,
-                Some("198.51.100.10"),
-                Some("192.0.2.10")
+                Some("203.0.113.10"),
+                Some("198.51.100.10")
             )
             .unwrap(),
-            "198.51.100.10"
+            "203.0.113.10"
         );
 
         // Controller paired at IPv6 ::1 without public_host falls back to detected LAN IP.
         assert_eq!(
-            resolve_rank0_rendezvous_host("ctrl-node-v6", true, &addrs, None, Some("192.0.2.10"))
-                .unwrap(),
-            "192.0.2.10"
+            resolve_rank0_rendezvous_host(
+                "ctrl-node-v6",
+                true,
+                &addrs,
+                None,
+                Some("198.51.100.10")
+            )
+            .unwrap(),
+            "198.51.100.10"
         );
 
         // Controller with no public_host or LAN IP falls back to non-loopback hostname.

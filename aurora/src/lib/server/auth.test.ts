@@ -224,7 +224,7 @@ test('H2: short X-Forwarded-For fails closed when fewer entries than XFF_DEPTH',
 		// Invalid XFF_DEPTH (including leading zeros and whitespace padding, L-2) fails closed.
 		for (const bad of ['0', 'bad', '0032', ' 1 ', '-1', '99']) {
 			process.env.XFF_DEPTH = bad;
-			assert.equal(getClientIp(mkEvent('203.0.113.5, 192.0.2.1')), MISSING_ADDRESS_HEADER_IP);
+			assert.equal(getClientIp(mkEvent('203.0.113.5, 198.51.100.10')), MISSING_ADDRESS_HEADER_IP);
 		}
 		process.env.XFF_DEPTH = '2';
 
@@ -238,9 +238,9 @@ test('H2: short X-Forwarded-For fails closed when fewer entries than XFF_DEPTH',
 		// Next window resets cleanly.
 		assert.equal(shouldAuditMissingAddressHeader(1_900_000_061_000), true);
 		// Exact depth picks the trusted hop at parts.length - depth.
-		assert.equal(getClientIp(mkEvent('203.0.113.5, 192.0.2.1')), '203.0.113.5');
+		assert.equal(getClientIp(mkEvent('203.0.113.5, 198.51.100.10')), '203.0.113.5');
 		// Extra spoofed prefix hops are ignored; trusted hop is still parts.length - depth.
-		assert.equal(getClientIp(mkEvent('198.51.100.1, 203.0.113.9, 192.0.2.1')), '203.0.113.9');
+		assert.equal(getClientIp(mkEvent('198.51.100.1, 203.0.113.9, 198.51.100.10')), '203.0.113.9');
 		// Direct mode (ADDRESS_HEADER unset) ignores X-Forwarded-For completely.
 		delete process.env.ADDRESS_HEADER;
 		assert.equal(

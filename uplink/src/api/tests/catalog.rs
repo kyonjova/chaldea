@@ -1167,8 +1167,8 @@ async fn catalog_local_dirs_and_inventory_report_exact_bytes_past_preview_cap() 
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn phase35_start_only_service_does_not_block_maintenance_and_relocate_returns_202_job() {
-    let dir = std::env::temp_dir().join(format!("chaldea-phase35-reg-{}", std::process::id()));
+async fn start_only_service_does_not_block_maintenance_and_relocate_returns_202_job() {
+    let dir = std::env::temp_dir().join(format!("chaldea-svc-reloc-reg-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     let cores_dir = dir.join("cores");
     let cold_dir = dir.join("cold");
@@ -1187,7 +1187,7 @@ async fn phase35_start_only_service_does_not_block_maintenance_and_relocate_retu
     });
 
     std::fs::create_dir_all(dir.join("cluster")).unwrap();
-    let ta = TestApp::builder("phase35-reg")
+    let ta = TestApp::builder("svc-reloc-reg")
         .dir(dir.clone())
         .flare(fake_flare(vec![(
             "FAKE_FLARE_STATE".into(),
