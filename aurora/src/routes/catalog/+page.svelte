@@ -1,37 +1,22 @@
 <script lang="ts">
 	import { onDestroy, onMount } from 'svelte';
-	import { goto } from '$app/navigation';
-	import {
-		AlertTriangle,
-		ArrowRightLeft,
-		CheckCircle2,
-		Copy,
-		Database,
-		Download,
-		GitBranch,
-		HardDrive,
-		RefreshCw,
-		Search,
-		ShieldAlert,
-		Sparkles,
-		Square,
-		Terminal,
-		Trash2
-	} from '@lucide/svelte';
-	import { autoScroll } from '$lib/actions/autoScroll';
-	import { apiGet, apiPost, fetchJsonOrNull } from '$lib/api';
+	import { RefreshCw, Search } from '@lucide/svelte';
+	import { apiPost, fetchJsonOrNull } from '$lib/api';
 	import ModalShell from '$lib/components/ModalShell.svelte';
-	import StatusBadge from '$lib/components/StatusBadge.svelte';
+	import CoreInspectorCard, {
+		type DownloadRequest
+	} from '$lib/components/catalog/CoreInspectorCard.svelte';
+	import CoresTab from '$lib/components/catalog/CoresTab.svelte';
+	import DownloadsStorageTab from '$lib/components/catalog/DownloadsStorageTab.svelte';
+	import RecipesTab from '$lib/components/catalog/RecipesTab.svelte';
 	import { fmtBytes } from '$lib/format';
 	import { subscribeJobStream, type SseHandle } from '$lib/sse';
 	import { cluster } from '$lib/stores/cluster.svelte';
 	import type {
 		CoreCatalogResponse,
-		CoreInspectResponse,
 		DeleteDryRunPreview,
 		DownloadJob,
 		DownloadsResponse,
-		RecipeCatalogItem,
 		RecipeCatalogResponse,
 		RelocateDryRunPreview,
 		StorageInventoryResponse
@@ -47,13 +32,7 @@
 	let relocateNode = $state<string>('');
 	let relocateDeleteSrc = $state<boolean>(true);
 	let relocatingDir = $state<string | null>(null);
-
-	// Paste-HF-Link Inspector state
-	let inspectUrl = $state('');
-	let inspecting = $state(false);
-	let inspectResult = $state<CoreInspectResponse | null>(null);
-	let inspectError = $state<string | null>(null);
-	let inspectStageNodes = $state<string[]>([]);
+	let inspector = $state<ReturnType<typeof CoreInspectorCard> | null>(null);
 
 	let allClusterNodes = $derived(Object.keys(cluster.sample?.nodes ?? {}).sort());
 
@@ -81,13 +60,6 @@
 
 	let currentDl = $derived(downloadsData?.current ?? null);
 	let dlRunning = $derived(currentDl?.state === 'running');
-	let invDiag = $derived(inventoryData?.diagnostics ?? null);
-	let hasDiagFindings = $derived(
-		(invDiag?.summary?.cross_node_mismatches ?? 0) > 0 ||
-			(invDiag?.summary?.incomplete_items ?? 0) > 0 ||
-			(invDiag?.summary?.redundant_duplicates ?? 0) > 0 ||
-			(invDiag?.summary?.cold_hot_mirrors ?? 0) > 0
-	);
 
 	let filteredCores = $derived.by(() => {
 		const q = search.trim().toLowerCase();
@@ -255,65 +227,7 @@
 		});
 	}
 
-	async function runInspect(urlOverride?: string) {
-		const target = (urlOverride ?? inspectUrl).trim();
-		if (!target) return;
-		inspectUrl = target;
-		inspecting = true;
-		inspectError = null;
-		try {
-			const res = await apiGet<CoreInspectResponse>(
-				`/api/catalog/cores/inspect?url=${encodeURIComponent(target)}`,
-				{ fallbackError: 'Inspect failed' }
-			);
-			if (!res.ok) {
-				inspectError = res.error;
-				inspectResult = null;
-				return;
-			}
-			const data = res.data;
-			inspectResult = data;
-			const suggested = data.report.suggested_nodes ?? [];
-			if (data.report.suggested_tp === 1 && suggested.length > 0) {
-				inspectStageNodes = [suggested[0]];
-			} else if (suggested.length > 0) {
-				inspectStageNodes = [...suggested];
-			} else if (allClusterNodes.length > 0) {
-				inspectStageNodes = [allClusterNodes[0]];
-			} else {
-				inspectStageNodes = [];
-			}
-		} finally {
-			inspecting = false;
-		}
-	}
-
-	function toggleInspectStageNode(nodeName: string, singleNodePreferred: boolean) {
-		if (singleNodePreferred) {
-			inspectStageNodes = [nodeName];
-			return;
-		}
-		if (inspectStageNodes.includes(nodeName)) {
-			if (inspectStageNodes.length > 1) {
-				inspectStageNodes = inspectStageNodes.filter((n) => n !== nodeName);
-			}
-		} else {
-			inspectStageNodes = [...inspectStageNodes, nodeName];
-		}
-	}
-
-	async function copyCommand(cmd: string) {
-		await cluster.copyText(cmd, 'Copied command to clipboard');
-	}
-
-	async function startDownload(payload: {
-		repository: string;
-		revision: string;
-		mode?: 'hf' | 'flare';
-		target?: 'models' | 'cores';
-		dir_name?: string;
-		nodes?: string[];
-	}) {
+	async function startDownload(payload: DownloadRequest) {
 		const res = await apiPost<{ job?: DownloadJob }>('/api/downloads', payload, {
 			fallbackError: 'Download failed'
 		});
@@ -392,29 +306,6 @@
 			deleting = false;
 		}
 	}
-
-	function openInCommandBuilder(ins: CoreInspectResponse) {
-		const rev = ins.report.recommended_revision;
-		const coreSpec = rev ? `${ins.repo.repository}@${rev}` : ins.repo.repository;
-		const params = new URLSearchParams({ core: coreSpec });
-		const targetNodes =
-			inspectStageNodes.length > 0 ? inspectStageNodes : (ins.report.suggested_nodes ?? []);
-		if (targetNodes.length > 0) {
-			params.set('nodes', targetNodes.join(','));
-		}
-		const flags = ins.report.recommended_flags ?? {};
-		if (flags.embedding_table_storage) params.set('engram', '1');
-		if (typeof flags.lossless_kv_compression === 'string') {
-			params.set('kv', flags.lossless_kv_compression);
-		}
-		void goto(`/models?${params.toString()}`);
-	}
-
-	function sourceBadgeStyle(kind: RecipeCatalogItem['source_kind']): string {
-		if (kind === 'fork_new') return 'background: color-mix(in srgb, var(--c-ok) 18%, transparent); color: var(--c-ok)';
-		if (kind === 'fork_override') return 'background: color-mix(in srgb, var(--c-amber) 18%, transparent); color: var(--c-amber)';
-		return 'background: var(--c-surface-alt); color: var(--c-subtext)';
-	}
 </script>
 
 <div class="mx-auto max-w-7xl space-y-4 sm:space-y-5">
@@ -440,208 +331,7 @@
 		</button>
 	</div>
 
-	<!-- Paste Hugging Face FLARE Link Inspector -->
-	<section class="cockpit-card space-y-3 p-4">
-		<div class="flex items-center gap-2 text-xs font-bold tracking-wider uppercase" style="color: var(--c-accent)">
-			<Sparkles class="h-3.5 w-3.5" />
-			Paste Hugging Face FLARE Link (Pre-Download Inspector)
-		</div>
-
-		<form
-			class="flex flex-col gap-2 sm:flex-row"
-			onsubmit={(e) => {
-				e.preventDefault();
-				void runInspect();
-			}}
-		>
-			<input
-				bind:value={inspectUrl}
-				placeholder="local-inference-lab/DeepSeek-V4.1-Flash-1017-FLARE or https://huggingface.co/…"
-				class="min-h-11 flex-1 rounded-xl border px-3.5 font-mono text-xs outline-none sm:min-h-10"
-				style="background: var(--c-bg); border-color: var(--c-border); color: var(--c-text)"
-			/>
-			<button
-				type="submit"
-				disabled={inspecting || !inspectUrl.trim()}
-				class="inline-flex min-h-11 items-center justify-center gap-1.5 rounded-xl px-4 text-xs font-semibold transition hover:brightness-110 disabled:opacity-45 sm:min-h-10"
-				style="background: var(--c-accent); color: var(--c-bg)"
-			>
-				<Search class="h-3.5 w-3.5" />
-				{inspecting ? 'Inspecting…' : 'Inspect Core'}
-			</button>
-		</form>
-
-		{#if inspectError}
-			<div class="rounded-xl border p-3 text-xs" style="border-color: var(--c-crimson); color: var(--c-crimson)">
-				{inspectError}
-			</div>
-		{/if}
-
-		{#if inspectResult}
-			{@const ins = inspectResult}
-			{@const rep = ins.report}
-			{@const recVar =
-				ins.repo.variants.find((v) => v.revision === rep.recommended_revision) ?? ins.repo.variants[0]}
-			<div
-				class="space-y-3 rounded-xl border p-3.5 text-xs"
-				style="background: var(--c-bg); border-color: color-mix(in srgb, var(--c-accent) 45%, transparent)"
-			>
-				<div class="flex flex-wrap items-start justify-between gap-2">
-					<div>
-						<div class="flex flex-wrap items-center gap-1.5 font-mono text-sm font-bold" style="color: var(--c-text)">
-							<span>{ins.repo.repository}</span>
-							{#if ins.repo.modality === 'diffusion'}
-								<StatusBadge tone="violet" size="xs">Diffusion</StatusBadge>
-							{:else if ins.repo.modality === 'omni'}
-								<StatusBadge tone="cyan" size="xs">Omni</StatusBadge>
-							{/if}
-						</div>
-						<div class="mt-0.5 flex flex-wrap gap-2" style="color: var(--c-muted)">
-							{#if rep.recommended_revision}
-								<span>Recommended rev: <strong style="color: var(--c-cyan)">{rep.recommended_revision}</strong></span>
-							{/if}
-							{#if recVar?.total_bytes}
-								<span>Size: <strong style="color: var(--c-text)">{fmtBytes(recVar.total_bytes, 1)}</strong></span>
-							{/if}
-							{#if recVar?.has_engram}
-								<span style="color: var(--c-violet)">Engram detected</span>
-							{/if}
-						</div>
-					</div>
-
-					{#if rep.fits_disk === true}
-						<span class="inline-flex items-center gap-1 rounded-full px-2.5 py-0.5 font-semibold" style="background: color-mix(in srgb, var(--c-ok) 18%, transparent); color: var(--c-ok)">
-							<CheckCircle2 class="h-3.5 w-3.5" /> Fits NVMe ({fmtBytes(ins.disk_free_bytes, 1)} free)
-						</span>
-					{:else if rep.fits_disk === false}
-						<span class="inline-flex items-center gap-1 rounded-full px-2.5 py-0.5 font-semibold" style="background: color-mix(in srgb, var(--c-crimson) 18%, transparent); color: var(--c-crimson)">
-							<AlertTriangle class="h-3.5 w-3.5" /> Exceeds free space
-						</span>
-					{/if}
-				</div>
-
-				<!-- Memory-aware Suggested Placement & Target Node Picker -->
-				<div class="flex flex-wrap items-center gap-2 font-mono text-[11px]">
-					{#if rep.suggested_tp}
-						<span class="cockpit-pill px-2.5 py-0.5 font-semibold" style="color: var(--c-accent)">
-							Suggested TP{rep.suggested_tp}
-						</span>
-					{/if}
-					{#if allClusterNodes.length > 0}
-						{@const isSingleGpu = rep.suggested_tp === 1}
-						<span style="color: var(--c-muted)">
-							{isSingleGpu ? 'Target Spark (1-GPU):' : 'Target Sparks:'}
-						</span>
-						{#each allClusterNodes as n (n)}
-							{@const selected = inspectStageNodes.includes(n)}
-							<button
-								type="button"
-								class="rounded-md border px-2 py-0.5 transition"
-								style="
-									background: {selected ? 'color-mix(in srgb, var(--c-accent) 18%, var(--c-surface))' : 'var(--c-surface)'};
-									border-color: {selected ? 'var(--c-accent)' : 'var(--c-border)'};
-									color: {selected ? 'var(--c-accent)' : 'var(--c-subtext)'};
-								"
-								onclick={() => toggleInspectStageNode(n, isSingleGpu)}
-							>
-								{n}
-							</button>
-						{/each}
-						{#if rep.suggested_tp && inspectStageNodes.length !== rep.suggested_tp}
-							<span
-								class="rounded-md px-2 py-0.5 text-[10px]"
-								style="background: color-mix(in srgb, var(--c-amber) 14%, var(--c-surface)); color: var(--c-amber)"
-							>
-								Selected {inspectStageNodes.length} Spark{inspectStageNodes.length === 1 ? '' : 's'} (core expects TP{rep.suggested_tp})
-							</span>
-						{/if}
-					{:else if rep.suggested_nodes && rep.suggested_nodes.length > 0}
-						<span class="rounded-md px-2 py-0.5" style="background: var(--c-surface); color: var(--c-text)">
-							Nodes: {rep.suggested_nodes.join(', ')}
-						</span>
-					{/if}
-					{#if rep.suggested_roce_flag}
-						<span class="rounded-md px-2 py-0.5" style="background: var(--c-surface); color: var(--c-cyan)">
-							{rep.suggested_roce_flag}
-						</span>
-					{/if}
-				</div>
-
-				{#if rep.storage_warning}
-					<div class="flex items-start gap-1.5 text-[11px]" style="color: var(--c-amber)">
-						<AlertTriangle class="mt-0.5 h-3.5 w-3.5 shrink-0" />
-						<span>{rep.storage_warning}</span>
-					</div>
-				{/if}
-
-				{#if rep.publisher_profile || rep.publisher_warning}
-					<div
-						class="space-y-1 rounded-xl border p-2.5 text-[11px]"
-						style="background: color-mix(in srgb, var(--c-amber) 8%, var(--c-surface)); border-color: color-mix(in srgb, var(--c-amber) 45%, transparent)"
-					>
-						{#if rep.publisher_profile}
-							<div class="flex flex-wrap items-center gap-2 font-mono" style="color: var(--c-text)">
-								<ShieldAlert class="h-3.5 w-3.5 shrink-0" style="color: var(--c-amber)" />
-								<span>Publisher: <strong>{rep.publisher_profile.name || rep.publisher_profile.namespace || 'third-party'}</strong></span>
-								{#if rep.publisher_profile.branch}
-									<span class="cockpit-pill px-2 py-0.5 text-[10px]" style="color: var(--c-cyan)">
-										publisher.json on {rep.publisher_profile.branch}
-									</span>
-								{/if}
-							</div>
-						{/if}
-						{#if rep.publisher_warning}
-							<div style="color: var(--c-amber)">{rep.publisher_warning}</div>
-						{/if}
-					</div>
-				{/if}
-
-				<div class="flex flex-wrap gap-2 pt-1">
-					<button
-						type="button"
-						class="inline-flex min-h-9 items-center gap-1.5 rounded-xl px-3.5 font-semibold transition hover:brightness-110"
-						style="background: var(--c-accent); color: var(--c-bg)"
-						onclick={() =>
-							startDownload({
-								repository: ins.repo.repository,
-								revision: rep.recommended_revision || recVar?.revision || 'gb10',
-								mode: 'flare',
-								nodes: inspectStageNodes.length > 0 ? inspectStageNodes : rep.suggested_nodes
-							})}
-					>
-						<Download class="h-3.5 w-3.5" />
-						Stage to {inspectStageNodes.length === 1 ? inspectStageNodes[0] : 'Selected Sparks'}
-					</button>
-
-					<button
-						type="button"
-						class="inline-flex min-h-9 items-center gap-1.5 rounded-xl border px-3.5 font-medium transition hover:bg-white/5"
-						style="border-color: var(--c-border); color: var(--c-text)"
-						onclick={() =>
-							startDownload({
-								repository: ins.repo.repository,
-								revision: rep.recommended_revision || recVar?.revision || 'gb10',
-								mode: 'hf',
-								target: 'cores'
-							})}
-					>
-						<Download class="h-3.5 w-3.5" />
-						Download to Local NVMe
-					</button>
-
-					<button
-						type="button"
-						class="inline-flex min-h-9 items-center gap-1.5 rounded-xl border px-3.5 font-medium transition hover:bg-white/5"
-						style="border-color: var(--c-cyan); color: var(--c-cyan)"
-						onclick={() => openInCommandBuilder(ins)}
-					>
-						<Terminal class="h-3.5 w-3.5" />
-						Open in Command Builder
-					</button>
-				</div>
-			</div>
-		{/if}
-	</section>
+	<CoreInspectorCard bind:this={inspector} {allClusterNodes} onDownload={startDownload} />
 
 	<!-- Tabs + Search -->
 	<div class="flex flex-wrap items-center justify-between gap-2">
@@ -697,527 +387,33 @@
 		{/if}
 	</div>
 
-	<!-- TAB 1: FLARE Cores -->
 	{#if tab === 'cores'}
-		<div class="grid min-w-0 gap-3">
-			{#each filteredCores as repo (repo.repository)}
-				<article class="cockpit-card min-w-0 space-y-3 overflow-hidden p-3.5 sm:p-4">
-					<div class="flex min-w-0 flex-wrap items-start justify-between gap-2">
-						<div class="min-w-0 flex-1">
-							<div class="flex min-w-0 flex-wrap items-center gap-1.5">
-								<h2 class="min-w-0 break-all font-mono text-sm font-bold" style="color: var(--c-text)">
-									{repo.repository}
-								</h2>
-								<span class="cockpit-pill shrink-0 px-2 py-0.5 text-[10px]" style="color: var(--c-muted)">
-									{repo.source_name}
-								</span>
-								{#if repo.modality === 'diffusion'}
-									<StatusBadge tone="violet" size="xs" class="shrink-0">Diffusion</StatusBadge>
-								{:else if repo.modality === 'omni'}
-									<StatusBadge tone="cyan" size="xs" class="shrink-0">Omni</StatusBadge>
-								{/if}
-								{#if repo.gated}
-									<span class="shrink-0 rounded px-1.5 py-0.5 text-[10px] font-semibold" style="background: color-mix(in srgb, var(--c-amber) 18%, transparent); color: var(--c-amber)">
-										GATED
-									</span>
-								{/if}
-							</div>
-							{#if repo.base_model}
-								<p class="mt-0.5 break-all text-xs" style="color: var(--c-muted)">Base: {repo.base_model}</p>
-							{/if}
-						</div>
-
-						<button
-							type="button"
-							class="inline-flex min-h-9 shrink-0 items-center gap-1.5 rounded-xl border px-3 text-xs font-medium transition hover:bg-white/5"
-							style="border-color: var(--c-accent); color: var(--c-accent)"
-							onclick={() => runInspect(repo.repository)}
-						>
-							<Search class="h-3.5 w-3.5" />
-							Inspect
-						</button>
-					</div>
-
-					<div class="grid min-w-0 gap-2 sm:grid-cols-2">
-						{#each repo.variants as v (v.revision)}
-							<div
-								class="flex min-w-0 flex-col justify-between gap-2 overflow-hidden rounded-xl border p-3 text-xs"
-								style="
-									background: var(--c-bg);
-									border-color: {v.matches_cluster
-									? 'color-mix(in srgb, var(--c-ok) 40%, transparent)'
-									: 'color-mix(in srgb, var(--c-border) 35%, transparent)'};
-								"
-							>
-								<div class="space-y-1">
-									<div class="flex flex-wrap items-center gap-1.5">
-										<span class="font-mono font-bold" style="color: var(--c-text)">{v.revision}</span>
-										{#if v.matches_cluster}
-											<span class="rounded-full px-2 py-0.5 text-[10px] font-semibold" style="background: color-mix(in srgb, var(--c-ok) 18%, transparent); color: var(--c-ok)">
-												Matches {coresData?.cluster_platform ?? 'cluster'}
-											</span>
-										{/if}
-										{#if v.total_bytes}
-											<span class="tabular font-mono text-[11px]" style="color: var(--c-subtext)">
-												{fmtBytes(v.total_bytes, 1)}
-											</span>
-										{/if}
-										{#if v.has_engram}
-											<span class="rounded px-1.5 py-0.5 font-mono text-[10px]" style="background: color-mix(in srgb, var(--c-violet) 18%, transparent); color: var(--c-violet)">
-												ENGRAM
-											</span>
-										{/if}
-									</div>
-
-									{#if v.cached_on_nodes && v.cached_on_nodes.length > 0}
-										<div class="font-mono text-[11px]" style="color: var(--c-ok)">
-											Cached on: {v.cached_on_nodes.join(', ')}
-										</div>
-									{:else}
-										<div class="text-[11px]" style="color: var(--c-muted)">
-											Local status: {v.local_status}
-										</div>
-									{/if}
-								</div>
-
-								<div class="flex flex-wrap gap-1.5">
-									<button
-										type="button"
-										class="inline-flex min-h-8 items-center gap-1 rounded-lg px-2.5 text-[11px] font-semibold transition hover:brightness-110"
-										style="background: var(--c-accent); color: var(--c-bg)"
-										onclick={() =>
-											startDownload({
-												repository: repo.repository,
-												revision: v.revision,
-												mode: 'hf',
-												target: 'cores',
-												dir_name: v.dir_name
-											})}
-									>
-										<Download class="h-3 w-3" />
-										Download
-									</button>
-									{#if v.local_status === 'up_to_date'}
-										<button
-											type="button"
-											class="inline-flex min-h-8 items-center gap-1 rounded-lg border px-2.5 text-[11px] transition hover:bg-white/5"
-											style="border-color: color-mix(in srgb, var(--c-crimson) 55%, transparent); color: var(--c-crimson)"
-											onclick={() =>
-												openDeleteModal({
-													dir_name: v.dir_name,
-													target: 'cores',
-													label: `${repo.repository} (${v.revision})`
-												})}
-										>
-											<Trash2 class="h-3 w-3" />
-											Delete
-										</button>
-									{/if}
-								</div>
-							</div>
-						{/each}
-					</div>
-				</article>
-			{/each}
-		</div>
+		<CoresTab
+			repos={filteredCores}
+			clusterPlatform={coresData?.cluster_platform ?? 'cluster'}
+			onInspect={(repo) => void inspector?.inspect(repo)}
+			onDownload={startDownload}
+			onDelete={openDeleteModal}
+		/>
 	{:else if tab === 'recipes'}
-		<!-- TAB 2: Ignition Recipes -->
-		<div class="grid min-w-0 gap-3">
-			{#each filteredRecipes as r (`${r.source_name}:${r.recipe}:${r.alias}`)}
-				<article class="cockpit-card flex min-w-0 flex-col justify-between gap-3 overflow-hidden p-3.5 sm:flex-row sm:items-center sm:p-4">
-					<div class="min-w-0 space-y-1">
-						<div class="flex flex-wrap items-center gap-2">
-							<h2 class="text-sm font-bold" style="color: var(--c-text)">{r.served_model_name}</h2>
-							<span class="font-mono text-xs" style="color: var(--c-muted)">({r.alias})</span>
-							{#if r.modality === 'diffusion'}
-								<StatusBadge tone="violet" size="xs">Diffusion</StatusBadge>
-							{:else if r.modality === 'omni'}
-								<StatusBadge tone="cyan" size="xs">Omni</StatusBadge>
-							{/if}
-							<span class="inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[10px] font-semibold uppercase" style={sourceBadgeStyle(r.source_kind)}>
-								<GitBranch class="h-3 w-3" />
-								{r.source_kind === 'main' && r.source_name !== 'main' ? r.source_name : r.source_kind}
-							</span>
-							<StatusBadge
-								tone={r.local_status === 'up_to_date'
-									? 'ok'
-									: r.local_status === 'update_available'
-										? 'amber'
-										: 'muted'}
-								size="xs"
-							>
-								{r.local_status.replaceAll('_', ' ')}
-							</StatusBadge>
-						</div>
-						<div class="flex flex-wrap gap-3 font-mono text-[11px]" style="color: var(--c-muted)">
-							<span>{r.repository}@{r.revision}</span>
-							{#if r.stored_bytes}<span>{fmtBytes(r.stored_bytes, 1)}</span>{/if}
-							{#if r.tp_sizes.length > 0}<span>TP {r.tp_sizes.join('/')}</span>{/if}
-							{#if r.has_engram}<span style="color: var(--c-violet)">Engram</span>{/if}
-						</div>
-						{#if r.export_command}
-							<div class="flex flex-wrap items-center gap-1.5 pt-0.5 font-mono text-[11px]" style="color: var(--c-subtext)">
-								<code class="rounded px-1.5 py-0.5" style="background: var(--c-bg); color: var(--c-cyan)">{r.export_command}</code>
-								<button
-									type="button"
-									class="inline-flex items-center gap-1 rounded border px-1.5 py-0.5 text-[10px] transition hover:bg-white/5"
-									style="border-color: var(--c-border); color: var(--c-muted)"
-									onclick={() => copyCommand(r.export_command ?? '')}
-								>
-									<Copy class="h-3 w-3" /> Copy export
-								</button>
-							</div>
-						{/if}
-					</div>
-
-					<div class="flex shrink-0 flex-wrap items-center gap-2">
-						<button
-							type="button"
-							class="inline-flex min-h-9 items-center gap-1.5 rounded-xl px-3.5 text-xs font-semibold transition hover:brightness-110"
-							style="background: var(--c-accent); color: var(--c-bg)"
-							onclick={() =>
-								startDownload({
-									repository: r.repository,
-									revision: r.revision,
-									mode: 'hf',
-									target: 'models',
-									dir_name: r.dir_name
-								})}
-						>
-							<Download class="h-3.5 w-3.5" />
-							{r.local_status === 'update_available' ? 'Update' : 'Download'}
-						</button>
-
-						{#if r.local_status !== 'not_downloaded'}
-							<button
-								type="button"
-								class="inline-flex min-h-9 items-center gap-1 rounded-xl border px-3 text-xs transition hover:bg-white/5"
-								style="border-color: color-mix(in srgb, var(--c-crimson) 55%, transparent); color: var(--c-crimson)"
-								onclick={() =>
-									openDeleteModal({
-										dir_name: r.dir_name,
-										target: 'models',
-										label: r.served_model_name
-									})}
-							>
-								<Trash2 class="h-3.5 w-3.5" />
-								Delete
-							</button>
-						{/if}
-					</div>
-				</article>
-			{/each}
-		</div>
+		<RecipesTab
+			recipes={filteredRecipes}
+			onDownload={startDownload}
+			onDelete={openDeleteModal}
+		/>
 	{:else}
-		<!-- TAB 3: Two-Tier Storage & Active Downloads -->
-		<div class="grid grid-cols-1 gap-4 lg:grid-cols-2">
-			<section class="cockpit-card space-y-2 p-4">
-				<div class="flex items-center justify-between text-xs font-bold uppercase" style="color: var(--c-cyan)">
-					<span class="inline-flex items-center gap-1.5">
-						<Database class="h-3.5 w-3.5" />
-						Cold Storage (Ignition Checkpoints)
-					</span>
-					<span class="font-mono" style="color: var(--c-muted)">
-						{recipesData?.is_network_fs ? 'NFS / Network' : 'Local'}
-					</span>
-				</div>
-				<div class="font-mono text-xs" style="color: var(--c-text)">
-					{recipesData?.models_dir ?? '/mnt/models'}
-				</div>
-				<div class="tabular font-mono text-sm font-semibold" style="color: var(--c-ok)">
-					{fmtBytes(recipesData?.disk_free_bytes, 1)} free
-					{#if recipesData?.disk_total_bytes}
-						<span class="text-xs font-normal" style="color: var(--c-muted)">
-							/ {fmtBytes(recipesData.disk_total_bytes, 1)} total
-						</span>
-					{/if}
-				</div>
-			</section>
-
-			<section class="cockpit-card space-y-2 p-4">
-				<div class="flex items-center justify-between text-xs font-bold uppercase" style="color: var(--c-accent)">
-					<span class="inline-flex items-center gap-1.5">
-						<HardDrive class="h-3.5 w-3.5" />
-						Hot Local NVMe (FLARE Cores)
-					</span>
-					<span class="font-mono" style="color: var(--c-muted)">
-						{coresData?.is_network_fs ? 'Network' : 'Local NVMe'}
-					</span>
-				</div>
-				<div class="font-mono text-xs" style="color: var(--c-text)">
-					{coresData?.cores_dir ?? '~/.cache/flare/cores'}
-				</div>
-				<div class="tabular font-mono text-sm font-semibold" style="color: var(--c-ok)">
-					{fmtBytes(coresData?.disk_free_bytes, 1)} free
-					{#if coresData?.disk_total_bytes}
-						<span class="text-xs font-normal" style="color: var(--c-muted)">
-							/ {fmtBytes(coresData.disk_total_bytes, 1)} total
-						</span>
-					{/if}
-				</div>
-			</section>
-		</div>
-
-		<!-- Inventory Health & Content-Addressed Fingerprints -->
-		{#if invDiag && hasDiagFindings}
-			<section class="cockpit-card space-y-3 p-4">
-				<div class="flex flex-wrap items-center justify-between gap-2 text-xs">
-					<div class="flex items-center gap-2 font-bold uppercase" style="color: var(--c-text)">
-						{#if invDiag.summary.cross_node_mismatches > 0 || invDiag.summary.incomplete_items > 0}
-							<AlertTriangle class="h-3.5 w-3.5" style="color: var(--c-amber)" />
-						{:else}
-							<CheckCircle2 class="h-3.5 w-3.5" style="color: var(--c-ok)" />
-						{/if}
-						<span>Core Fingerprints &amp; Integrity Diagnostics</span>
-					</div>
-					<div class="flex flex-wrap items-center gap-2 font-mono text-[11px]">
-						{#if invDiag.summary.cross_node_mismatches > 0}
-							<span
-								class="cockpit-pill px-2 py-0.5 font-semibold"
-								style="background: color-mix(in srgb, var(--c-crimson) 18%, transparent); color: var(--c-crimson)"
-							>
-								{invDiag.summary.cross_node_mismatches} cross-Spark mismatch{invDiag.summary.cross_node_mismatches === 1 ? '' : 'es'}
-							</span>
-						{/if}
-						{#if invDiag.summary.incomplete_items > 0}
-							<span
-								class="cockpit-pill px-2 py-0.5 font-semibold"
-								style="background: color-mix(in srgb, var(--c-amber) 18%, transparent); color: var(--c-amber)"
-							>
-								{invDiag.summary.incomplete_items} incomplete
-							</span>
-						{/if}
-						{#if invDiag.summary.reclaimable_bytes > 0}
-							<span
-								class="cockpit-pill px-2 py-0.5 font-semibold"
-								style="background: color-mix(in srgb, var(--c-cyan) 16%, transparent); color: var(--c-cyan)"
-							>
-								{fmtBytes(invDiag.summary.reclaimable_bytes, 1)} reclaimable
-							</span>
-						{/if}
-						{#if invDiag.summary.cold_hot_mirrors > 0}
-							<span class="cockpit-pill px-2 py-0.5" style="color: var(--c-ok)">
-								{invDiag.summary.cold_hot_mirrors} backed up in cold
-							</span>
-						{/if}
-					</div>
-				</div>
-
-				{#if invDiag.cross_node_mismatches.length > 0}
-					<div class="space-y-1.5">
-						{#each invDiag.cross_node_mismatches as m (m.core)}
-							<div
-								class="rounded-xl border px-3 py-2 text-xs"
-								style="background: color-mix(in srgb, var(--c-crimson) 8%, var(--c-bg)); border-color: color-mix(in srgb, var(--c-crimson) 40%, transparent)"
-							>
-								<div class="flex flex-wrap items-center justify-between gap-2 font-mono font-semibold" style="color: var(--c-crimson)">
-									<span>Mismatch: {m.display_name}</span>
-									<span class="text-[11px]" style="color: var(--c-muted)">{m.nodes.join(', ')}</span>
-								</div>
-								<div class="mt-0.5 text-[11px]" style="color: var(--c-subtext)">
-									{m.reasons.join(' · ')}
-								</div>
-							</div>
-						{/each}
-					</div>
-				{/if}
-
-				{#if invDiag.incomplete.length > 0}
-					<div class="space-y-1.5">
-						{#each invDiag.incomplete as inc, idx (idx)}
-							<div
-								class="rounded-xl border px-3 py-2 text-xs"
-								style="background: color-mix(in srgb, var(--c-amber) 8%, var(--c-bg)); border-color: color-mix(in srgb, var(--c-amber) 40%, transparent)"
-							>
-								<div class="flex flex-wrap items-center justify-between gap-2 font-mono">
-									<span class="font-semibold" style="color: var(--c-amber)">
-										{inc.downloading ? 'Downloading:' : 'Incomplete:'}
-										{inc.dir_name ?? inc.display_name ?? inc.core}
-									</span>
-									<span class="text-[11px]" style="color: var(--c-muted)">
-										{inc.tier}{inc.node ? ` · ${inc.node}` : ''}
-									</span>
-								</div>
-								<div class="mt-0.5 text-[11px]" style="color: var(--c-subtext)">
-									{inc.reasons.join(' · ')}
-								</div>
-							</div>
-						{/each}
-					</div>
-				{/if}
-
-				{#if invDiag.duplicates.length > 0}
-					<div class="space-y-1.5">
-						{#each invDiag.duplicates as dup, idx (idx)}
-							<div
-								class="rounded-xl border px-3 py-2 text-xs"
-								style="background: var(--c-bg); border-color: color-mix(in srgb, var(--c-border) 40%, transparent)"
-							>
-								<div class="flex flex-wrap items-center justify-between gap-2">
-									<span
-										class="font-mono text-[11px] font-semibold"
-										style="color: {dup.kind === 'cold_hot_mirror' ? 'var(--c-ok)' : 'var(--c-cyan)'}"
-									>
-										{#if dup.kind === 'redundant_local'}
-											Duplicate local copy ({fmtBytes(dup.reclaimable_bytes, 1)} reclaimable)
-										{:else if dup.kind === 'staged_also_in_orbit'}
-											Staged copy already cached in Orbit ({fmtBytes(dup.reclaimable_bytes, 1)} reclaimable)
-										{:else}
-											Verified cold ↔ hot backup
-										{/if}
-									</span>
-									{#if dup.fingerprint || dup.shard_fingerprint}
-										<span class="font-mono text-[10px]" style="color: var(--c-muted)">
-											fp:{(dup.fingerprint ?? dup.shard_fingerprint ?? '').slice(0, 12)}
-										</span>
-									{/if}
-								</div>
-								<div class="mt-1 flex flex-wrap gap-1.5 font-mono text-[11px]" style="color: var(--c-subtext)">
-									{#each dup.copies as cp, cIdx (cIdx)}
-										<span class="cockpit-pill px-2 py-0.5">
-											{cp.tier}: {cp.dir_name ?? cp.display_name ?? cp.core}{#if cp.nodes?.length} ({cp.nodes.join(',')}){/if}
-										</span>
-									{/each}
-								</div>
-							</div>
-						{/each}
-					</div>
-				{/if}
-			</section>
-		{/if}
-
-		<!-- Controller Local NVMe Cores — Offload / Relocate to Peer Spark or Cold NFS -->
-		{#if (inventoryData?.local_cores_dir?.items?.length ?? 0) > 0}
-			<section class="cockpit-card space-y-3 p-4">
-				<div class="flex flex-wrap items-center justify-between gap-2 text-xs">
-					<div class="flex items-center gap-2 font-bold uppercase" style="color: var(--c-accent)">
-						<ArrowRightLeft class="h-3.5 w-3.5" />
-						Controller NVMe Cores — Move / Offload off Rank 0
-					</div>
-					<div class="flex flex-wrap items-center gap-3">
-						<select
-							bind:value={relocateNode}
-							class="min-h-8 rounded-lg border px-2 font-mono text-xs outline-none"
-							style="background: var(--c-bg); border-color: var(--c-border); color: var(--c-text)"
-							aria-label="Target Spark node"
-						>
-							{#each cluster.sortedNodes.map(([n]) => n) as n (n)}
-								<option value={n}>{n}</option>
-							{/each}
-						</select>
-						<label class="flex cursor-pointer items-center gap-1.5 select-none" style="color: var(--c-muted)">
-							<input type="checkbox" bind:checked={relocateDeleteSrc} class="accent-[var(--c-accent)]" />
-							<span>Free rank-0 copy after move</span>
-						</label>
-					</div>
-				</div>
-
-				<div class="space-y-2">
-					{#each inventoryData?.local_cores_dir?.items ?? [] as item (item.dir_name)}
-						<div
-							class="flex flex-col justify-between gap-2 rounded-xl border p-3 text-xs sm:flex-row sm:items-center"
-							style="background: var(--c-bg); border-color: color-mix(in srgb, var(--c-border) 35%, transparent)"
-						>
-							<div class="min-w-0">
-								<div class="flex flex-wrap items-center gap-2">
-									<span class="break-all font-mono font-semibold" style="color: var(--c-text)">
-										{item.dir_name}
-									</span>
-									{#if item.fingerprint}
-										<span class="cockpit-pill px-1.5 py-0.5 font-mono text-[10px]" style="color: var(--c-muted)">
-											fp:{item.fingerprint.slice(0, 10)}
-										</span>
-									{:else if item.scan_truncated}
-										<span
-											class="cockpit-pill px-1.5 py-0.5 font-mono text-[10px]"
-											style="color: var(--c-muted)"
-											title="Directory exceeded scan depth or entry cap; fingerprint omitted"
-										>
-											scan truncated
-										</span>
-									{/if}
-									{#if item.incomplete}
-										<span
-											class="cockpit-pill px-1.5 py-0.5 font-mono text-[10px] font-semibold"
-											style="background: color-mix(in srgb, var(--c-amber) 18%, transparent); color: var(--c-amber)"
-										>
-											{item.downloading ? 'downloading' : 'incomplete'}
-										</span>
-									{/if}
-								</div>
-								<div class="font-mono text-[11px]" style="color: var(--c-muted)">
-									{item.bytes ? fmtBytes(item.bytes, 1) : '—'} · {item.path}
-								</div>
-							</div>
-							<div class="flex shrink-0 flex-wrap gap-1.5">
-								<button
-									type="button"
-									disabled={relocatingDir === item.dir_name || !relocateNode}
-									class="inline-flex min-h-8 items-center gap-1 rounded-lg border px-2.5 text-[11px] font-medium transition hover:bg-white/5 disabled:opacity-45"
-									style="border-color: var(--c-cyan); color: var(--c-cyan)"
-									onclick={() => openRelocateModal(item.dir_name, 'node')}
-								>
-									Move to {relocateNode || 'peer'}
-								</button>
-								<button
-									type="button"
-									disabled={relocatingDir === item.dir_name}
-									class="inline-flex min-h-8 items-center gap-1 rounded-lg border px-2.5 text-[11px] font-medium transition hover:bg-white/5 disabled:opacity-45"
-									style="border-color: var(--c-border); color: var(--c-subtext)"
-									onclick={() => openRelocateModal(item.dir_name, 'cold_storage')}
-								>
-									Archive to NFS
-								</button>
-							</div>
-						</div>
-					{/each}
-				</div>
-			</section>
-		{/if}
-
-		<!-- Active Download / Push Job -->
-		<section class="cockpit-card overflow-hidden">
-			<div
-				class="flex flex-wrap items-center justify-between gap-2 border-b px-4 py-3 text-xs"
-				style="border-color: color-mix(in srgb, var(--c-border) 40%, transparent)"
-			>
-				<div class="flex items-center gap-2 font-semibold">
-					<Download class="h-4 w-4" style="color: var(--c-accent)" />
-					<span>Active Download / Push</span>
-					{#if currentDl}
-						<span class="cockpit-pill px-2 py-0.5 font-mono text-[11px]" style="color: var(--c-cyan)">
-							{currentDl.mode} · {currentDl.state}
-						</span>
-					{/if}
-				</div>
-				{#if dlRunning}
-					<button
-						type="button"
-						class="inline-flex min-h-8 items-center gap-1 rounded-lg border px-2.5 text-xs font-semibold"
-						style="border-color: var(--c-crimson); color: var(--c-crimson)"
-						onclick={cancelDownload}
-					>
-						<Square class="h-3 w-3" /> Cancel
-					</button>
-				{/if}
-			</div>
-
-			{#if currentDl}
-				<div
-					use:autoScroll={{ watch: currentDl.log?.length ?? 0, enabled: dlRunning }}
-					class="max-h-64 overflow-y-auto p-3.5 font-mono text-[11.5px] leading-relaxed"
-					style="background: var(--c-bg); color: var(--c-subtext)"
-				>
-					{#each currentDl.log ?? [] as line, i (i)}
-						<div class="py-0.5 break-all whitespace-pre-wrap">{line}</div>
-					{/each}
-				</div>
-			{:else}
-				<p class="p-6 text-center text-xs" style="color: var(--c-muted)">
-					No active downloads. Start one from the FLARE Cores or Ignition Recipes tab.
-				</p>
-			{/if}
-		</section>
+		<DownloadsStorageTab
+			{coresData}
+			{recipesData}
+			{inventoryData}
+			bind:relocateNode
+			bind:relocateDeleteSrc
+			{relocatingDir}
+			{currentDl}
+			{dlRunning}
+			onRelocate={openRelocateModal}
+			onCancelDownload={cancelDownload}
+		/>
 	{/if}
 </div>
 
