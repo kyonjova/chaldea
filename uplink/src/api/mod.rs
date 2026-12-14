@@ -798,6 +798,7 @@ define_protected_routes! {
     "/api/catalog/recipes" => { GET: cores::get_catalog_recipes => Read },
     "/api/catalog/cores" => { GET: cores::get_catalog_cores => Read },
     "/api/catalog/cores/inspect" => { GET: cores::inspect_catalog_core => Read },
+    "/api/catalog/ignition/validate" => { POST: cores::validate_ignition => Read },
     "/api/catalog/inventory" => { GET: cores::get_catalog_inventory => Read },
     "/api/downloads" => {
         GET: cores::get_downloads => Read,

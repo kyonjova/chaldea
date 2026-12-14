@@ -87,6 +87,15 @@ pub(super) async fn inspect_catalog_core(
     Ok(Json(catalog::inspect_hf_core_repo(&app, &query.url).await?))
 }
 
+pub(super) async fn validate_ignition(
+    State(app): State<Arc<App>>,
+    bytes: axum::body::Bytes,
+) -> Result<Json, ApiError> {
+    let req: catalog::IgnitionValidateRequest = required_body(&bytes)?;
+    let resp = catalog::validate_ignition_model(&app, req).await?;
+    Ok(Json(json!(resp)))
+}
+
 pub(super) async fn get_downloads(State(app): State<Arc<App>>) -> Json {
     let (current, history) = app.catalog.download_snapshot();
     Json(json!({

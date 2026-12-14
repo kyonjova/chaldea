@@ -1,0 +1,1547 @@
+//! Ignition core builder pipeline: model compatibility validation against configured recipe
+//! sources (`main`, `diffusion`, and community forks), rough VRAM/disk/TP placement estimation,
+//! structured `ignition` / `ignition-diffusion` command synthesis, and managed single-node
+//! execution on any cluster Spark.
+
+use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use super::cores::{detect_cluster_hardware, parse_hf_link};
+use super::*;
+
+pub const DEFAULT_IGNITION_RENDEZVOUS_PORT: u16 = 29500;
+
+/// Which Ignition CLI flavor compiles this recipe (`ignition` vs `ignition-diffusion`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum IgnitionKind {
+    Llm,
+    Diffusion,
+}
+
+impl IgnitionKind {
+    pub fn binary_name(self) -> &'static str {
+        match self {
+            Self::Llm => "ignition",
+            Self::Diffusion => "ignition-diffusion",
+        }
+    }
+
+    pub fn from_modality(modality: Option<&str>) -> Self {
+        match modality {
+            Some("diffusion" | "omni") => Self::Diffusion,
+            _ => Self::Llm,
+        }
+    }
+}
+
+// ---- 16.1 + 16.2: Validation & Rough VRAM/Node Estimator ---------------------------------------
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct IgnitionValidateRequest {
+    /// Recipe alias (e.g. `qwen3.8-27b`), HF `org/repo`, `org/repo@sha`, or full HF URL.
+    pub model: String,
+    /// Optional explicit revision/SHA override (takes precedence over `@rev` in `model`).
+    #[serde(default)]
+    pub revision: Option<String>,
+    /// Force a fresh recipe catalog fetch before validating.
+    #[serde(default)]
+    pub refresh: bool,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct IgnitionRecipeMatch {
+    pub recipe: String,
+    pub alias: String,
+    pub served_model_name: String,
+    pub repository: String,
+    pub revision: String,
+    pub source_kind: &'static str,
+    pub source_name: String,
+    pub kind: IgnitionKind,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub modality: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub architecture: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub context: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stored_bytes: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub device_bytes: Option<u64>,
+    pub tp_sizes: Vec<u32>,
+    pub has_engram: bool,
+    pub revision_matches: bool,
+    pub supports_single_node: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub config_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub draft_checkpoints: Vec<DraftCheckpoint>,
+}
+
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+pub struct IgnitionTpEstimate {
+    pub tp_size: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub device_bytes_per_rank: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub estimated_peak_per_rank: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub usable_node_mem_bytes: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub headroom_bytes_per_rank: Option<i64>,
+    /// `"fits"`, `"tight"`, `"exceeds_node_mem"`, `"exceeds_cluster"`, or `"unknown"`.
+    pub verdict: &'static str,
+    pub supported_by_recipe: bool,
+    pub single_node_managed: bool,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct IgnitionNodeCandidate {
+    pub name: String,
+    pub is_controller: bool,
+    pub reachable: bool,
+    pub idle: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub busy_groups: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mem_total_bytes: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mem_free_bytes: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub disk_free_bytes: Option<u64>,
+    pub recommended: bool,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct MultiNodePreview {
+    pub tp_size: u32,
+    pub rank0_node: String,
+    pub peer_nodes: Vec<String>,
+    pub rendezvous: String,
+    pub rank0_command: String,
+    pub peer_commands: Vec<PeerJoinCommand>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct PeerJoinCommand {
+    pub node: String,
+    pub rank: u32,
+    pub command: String,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct HfProbeSummary {
+    pub repository: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub resolved_sha: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub model_type: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub architectures: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub weight_bytes: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct IgnitionValidateResponse {
+    pub query: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub repository: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub requested_revision: Option<String>,
+    /// `"ready"`, `"revision_mismatch"`, or `"unsupported"`.
+    pub status: &'static str,
+    pub summary: String,
+    pub ignitable: bool,
+    pub single_node_managed: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub primary_match: Option<IgnitionRecipeMatch>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub matches: Vec<IgnitionRecipeMatch>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hf_probe: Option<HfProbeSummary>,
+    /// `"recipe_device"`, `"recipe_stored"`, `"hf_weights"`, or `"unknown"`.
+    pub memory_source: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub estimated_device_bytes: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub estimated_stored_bytes: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub per_node_mem_bytes: Option<u64>,
+    pub cluster_nodes: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cluster_platform: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub recommended_tp: Option<u32>,
+    /// `"fits_single_node"`, `"fits_multi_node"`, `"tight"`, `"exceeds_cluster"`, or `"unknown"`.
+    pub fit_verdict: &'static str,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tp_estimates: Vec<IgnitionTpEstimate>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub local_checkpoint_dir: Option<PathBuf>,
+    pub local_status: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub installed_revision: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub local_config_sha256_match: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub default_single_node_command: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub multi_node_preview: Option<MultiNodePreview>,
+    pub nodes: Vec<IgnitionNodeCandidate>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
+}
+
+// ---- Structured `ignition export` Command Builder ----------------------------------------------
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct IgnitionCommandSpec {
+    /// Recipe alias (e.g. `qwen3.8-27b`), HF `org/repo[@rev]`, or local checkpoint dir under `models_dir`.
+    pub model: String,
+    /// `"llm"` (`ignition`) or `"diffusion"` (`ignition-diffusion`).
+    pub kind: Option<IgnitionKind>,
+    /// Target GPU indices passed to `--gpus` (default `"0"`).
+    pub gpus: Option<String>,
+    /// `--repo-id NAMESPACE/REPOSITORY` (optional local export namespace).
+    pub repo_id: Option<String>,
+    /// `--max-concurrency N`.
+    pub max_concurrency: Option<u32>,
+    /// `--prefill-chunk-size N` (must be a positive multiple of 64).
+    pub prefill_chunk_size: Option<u32>,
+    /// `--autotune-effort {off,default,audit}`.
+    pub autotune_effort: Option<String>,
+    /// `--compile-workers N` (>= 1).
+    pub compile_workers: Option<u32>,
+    /// `--lock-gpu-clocks`.
+    pub lock_gpu_clocks: bool,
+    /// `--reuse-weights`.
+    pub reuse_weights: bool,
+    /// `--no-weights`.
+    pub no_weights: bool,
+    /// `--verbose` (recommended on so SSE logs show per-phase progress).
+    pub verbose: bool,
+    /// Validated recipe-specific extra `--flag [value]` tokens (e.g. `--mtp-draft-tokens 7`).
+    pub extra_args: Vec<String>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct BuiltIgnitionCommand {
+    pub binary: &'static str,
+    pub args: Vec<String>,
+    pub display: String,
+}
+
+fn is_safe_ignition_token(tok: &str) -> bool {
+    !tok.is_empty()
+        && tok.len() <= 256
+        && tok.bytes().all(|b| {
+            b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'/' | b':' | b',' | b'@')
+        })
+}
+
+fn validate_gpus_list(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 32
+        || !trimmed
+            .bytes()
+            .all(|b| b.is_ascii_digit() || b == b',' || b == b'-')
+    {
+        return Err(format!(
+            "invalid --gpus value '{trimmed}' (expected indices like 0 or 0,1)"
+        ));
+    }
+    if trimmed.starts_with(',')
+        || trimmed.ends_with(',')
+        || trimmed.starts_with('-')
+        || trimmed.ends_with('-')
+    {
+        return Err(format!("invalid --gpus value '{trimmed}'"));
+    }
+    Ok(trimmed.to_owned())
+}
+
+pub(crate) fn validate_ignition_model_arg(
+    raw: &str,
+    allowed_models_dir: Option<&Path>,
+) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 256 {
+        return Err("model must be 1..=256 characters".into());
+    }
+    if trimmed.starts_with('-') {
+        return Err("model must not start with '-'".into());
+    }
+    if !is_safe_ignition_token(trimmed) || trimmed.contains("..") {
+        return Err(format!("model '{trimmed}' contains disallowed characters"));
+    }
+    if trimmed.starts_with('/') {
+        let Some(models_dir) = allowed_models_dir else {
+            return Err("local checkpoint paths require a configured models_dir".into());
+        };
+        let target = Path::new(trimmed);
+        // Require the path to sit strictly inside `models_dir` (lexically and canonically when
+        // present locally on the controller) so callers cannot point Ignition at arbitrary paths.
+        if !target.starts_with(models_dir) || target == models_dir {
+            return Err(format!(
+                "local checkpoint path must be inside {}",
+                models_dir.display()
+            ));
+        }
+        if target.exists()
+            && let (Ok(canon_root), Ok(canon_target)) = (
+                std::fs::canonicalize(models_dir),
+                std::fs::canonicalize(target),
+            )
+            && (!canon_target.starts_with(&canon_root) || canon_target == canon_root)
+        {
+            return Err(format!(
+                "local checkpoint path escapes {}",
+                models_dir.display()
+            ));
+        }
+    }
+    Ok(trimmed.to_owned())
+}
+
+pub(crate) fn validate_ignition_extra_args(
+    extra: &[String],
+    args: &mut Vec<String>,
+) -> Result<(), String> {
+    if extra.len() > 48 {
+        return Err("too many extra_args (max 48 tokens)".into());
+    }
+    // Block config/trust/multi-host/dedicated-field overrides in free-form extra_args.
+    const BLOCKED_FLAGS: &[&str] = &[
+        "--config",
+        "--publisher-key",
+        "--official-source",
+        "--repo-id",
+        "--gpus",
+        "--tuning-gpus",
+        "--tp",
+        "--ranks",
+        "--rendezvous",
+        "--roce-ring",
+        "--roce-chain",
+        "--transfer-streams",
+        "--max-concurrency",
+        "--prefill-chunk-size",
+        "--autotune-effort",
+        "--compile-workers",
+        "--lock-gpu-clocks",
+        "--reuse-weights",
+        "--no-weights",
+        "--verbose",
+    ];
+    let mut expect_value_allowed = false;
+    for raw in extra {
+        let tok = raw.trim();
+        if tok.is_empty() {
+            continue;
+        }
+        if let Some(rest) = tok.strip_prefix("--") {
+            let (flag_name, inline_val) = match rest.split_once('=') {
+                Some((k, v)) => (k, Some(v)),
+                None => (rest, None),
+            };
+            if flag_name.is_empty()
+                || flag_name.len() > 64
+                || !flag_name
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+            {
+                return Err(format!("invalid custom flag '{tok}'"));
+            }
+            let full_flag = format!("--{flag_name}");
+            if BLOCKED_FLAGS.contains(&full_flag.as_str()) {
+                return Err(format!(
+                    "flag '{full_flag}' cannot be passed via extra_args (use its dedicated field)"
+                ));
+            }
+            if let Some(val) = inline_val {
+                if val.is_empty() || !is_safe_ignition_token(val) {
+                    return Err(format!("invalid value in custom flag '{tok}'"));
+                }
+                expect_value_allowed = false;
+            } else {
+                expect_value_allowed = true;
+            }
+            args.push(tok.to_owned());
+        } else {
+            if !expect_value_allowed {
+                return Err(format!(
+                    "unexpected positional token '{tok}' in extra_args (custom args must start with --flag)"
+                ));
+            }
+            if !is_safe_ignition_token(tok) {
+                return Err(format!("invalid custom flag value '{tok}'"));
+            }
+            args.push(tok.to_owned());
+            expect_value_allowed = false;
+        }
+    }
+    Ok(())
+}
+
+/// Build validated `ignition export ...` or `ignition-diffusion export ...` argv for single-node
+/// execution (never invokes a shell for argument parsing).
+pub fn build_ignition_command(
+    spec: &IgnitionCommandSpec,
+    allowed_models_dir: Option<&Path>,
+) -> Result<BuiltIgnitionCommand, String> {
+    if spec.reuse_weights && spec.no_weights {
+        return Err("reuse_weights and no_weights are mutually exclusive".into());
+    }
+    let kind = spec.kind.unwrap_or(IgnitionKind::Llm);
+    let binary = kind.binary_name();
+    let model = validate_ignition_model_arg(&spec.model, allowed_models_dir)?;
+
+    let mut args = vec!["export".to_owned(), model];
+    let gpus = match spec
+        .gpus
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(raw) => validate_gpus_list(raw)?,
+        None => "0".to_owned(),
+    };
+    args.push("--gpus".to_owned());
+    args.push(gpus);
+
+    if let Some(repo_id) = spec
+        .repo_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if !is_valid_hf_repo(repo_id) {
+            return Err(format!(
+                "invalid --repo-id '{repo_id}' (expected namespace/repository)"
+            ));
+        }
+        args.push("--repo-id".to_owned());
+        args.push(repo_id.to_owned());
+    }
+    if let Some(mc) = spec.max_concurrency {
+        if mc == 0 || mc > 4096 {
+            return Err("max_concurrency must be between 1 and 4096".into());
+        }
+        args.push("--max-concurrency".to_owned());
+        args.push(mc.to_string());
+    }
+    if let Some(chunk) = spec.prefill_chunk_size {
+        if chunk == 0 || chunk % 64 != 0 || chunk > 1_048_576 {
+            return Err("prefill_chunk_size must be a positive multiple of 64".into());
+        }
+        args.push("--prefill-chunk-size".to_owned());
+        args.push(chunk.to_string());
+    }
+    if let Some(effort) = spec
+        .autotune_effort
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if !matches!(effort, "off" | "default" | "audit") {
+            return Err(format!(
+                "invalid autotune_effort '{effort}' (expected off, default, or audit)"
+            ));
+        }
+        if effort != "default" {
+            args.push("--autotune-effort".to_owned());
+            args.push(effort.to_owned());
+        }
+    }
+    if let Some(workers) = spec.compile_workers {
+        if workers == 0 || workers > 256 {
+            return Err("compile_workers must be between 1 and 256".into());
+        }
+        args.push("--compile-workers".to_owned());
+        args.push(workers.to_string());
+    }
+    if spec.lock_gpu_clocks {
+        args.push("--lock-gpu-clocks".to_owned());
+    }
+    if spec.reuse_weights {
+        args.push("--reuse-weights".to_owned());
+    }
+    if spec.no_weights {
+        args.push("--no-weights".to_owned());
+    }
+    if spec.verbose {
+        args.push("--verbose".to_owned());
+    }
+    validate_ignition_extra_args(&spec.extra_args, &mut args)?;
+
+    let mut full = Vec::with_capacity(args.len() + 1);
+    full.push(binary.to_owned());
+    full.extend(args.iter().cloned());
+    let display = crate::util::shell_join(&full);
+
+    Ok(BuiltIgnitionCommand {
+        binary,
+        args,
+        display,
+    })
+}
+
+/// Build copyable Rank 0 + peer `ignition join` commands for multi-node recipes (`TP > 1`).
+pub fn build_multi_node_preview(
+    kind: IgnitionKind,
+    model: &str,
+    tp_size: u32,
+    ordered_nodes: &[String],
+    rank0_addr: &str,
+    roce_flag: Option<&str>,
+) -> Option<MultiNodePreview> {
+    if tp_size <= 1 || ordered_nodes.len() < tp_size as usize {
+        return None;
+    }
+    let binary = kind.binary_name();
+    let rank0_node = ordered_nodes[0].clone();
+    let peer_nodes: Vec<String> = ordered_nodes[1..tp_size as usize].to_vec();
+    let rendezvous = format!("{rank0_addr}:{DEFAULT_IGNITION_RENDEZVOUS_PORT}");
+
+    let mut r0 = vec![
+        binary.to_owned(),
+        "export".to_owned(),
+        model.to_owned(),
+        "--ranks".to_owned(),
+        tp_size.to_string(),
+        "--rendezvous".to_owned(),
+        rendezvous.clone(),
+        "--gpus".to_owned(),
+        "0".to_owned(),
+    ];
+    if let Some(flag) = roce_flag
+        && matches!(flag, "--roce-ring" | "--roce-chain")
+    {
+        r0.push(flag.to_owned());
+    }
+    r0.push("--verbose".to_owned());
+
+    let peer_commands = peer_nodes
+        .iter()
+        .enumerate()
+        .map(|(idx, node)| {
+            let rank = (idx + 1) as u32;
+            let cmd = crate::util::shell_join(&[
+                binary.to_owned(),
+                "join".to_owned(),
+                rendezvous.clone(),
+                "--rank".to_owned(),
+                rank.to_string(),
+                "--ranks".to_owned(),
+                tp_size.to_string(),
+            ]);
+            PeerJoinCommand {
+                node: node.clone(),
+                rank,
+                command: cmd,
+            }
+        })
+        .collect();
+
+    Some(MultiNodePreview {
+        tp_size,
+        rank0_node,
+        peer_nodes,
+        rendezvous,
+        rank0_command: crate::util::shell_join(&r0),
+        peer_commands,
+    })
+}
+
+// ---- Pure Recipe Matching & Rough VRAM Estimation ----------------------------------------------
+
+#[derive(Clone)]
+pub(super) struct RecipeMatchResult {
+    pub parsed_repo: Option<String>,
+    pub requested_revision: Option<String>,
+    pub matches: Vec<(DiffedEntry, bool)>,
+}
+
+pub(super) fn match_recipes(
+    model_input: &str,
+    explicit_rev: Option<&str>,
+    diffed: &[DiffedEntry],
+) -> RecipeMatchResult {
+    let trimmed = model_input.trim();
+    let explicit_clean = explicit_rev
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+
+    // 1. Direct recipe alias match (case-insensitive) when input has no `/`.
+    if !trimmed.contains('/') {
+        let (alias_part, at_rev) = match trimmed.split_once('@') {
+            Some((a, r)) if !r.is_empty() => (a.trim(), Some(r.trim().to_owned())),
+            _ => (trimmed, None),
+        };
+        let req_rev = explicit_clean.or(at_rev);
+        let mut hits: Vec<(DiffedEntry, bool)> = diffed
+            .iter()
+            .filter(|d| {
+                d.entry.alias.eq_ignore_ascii_case(alias_part)
+                    || d.entry.recipe.eq_ignore_ascii_case(alias_part)
+            })
+            .map(|d| {
+                let rev_ok = req_rev
+                    .as_deref()
+                    .is_none_or(|r| r.eq_ignore_ascii_case(&d.entry.revision));
+                (d.clone(), rev_ok)
+            })
+            .collect();
+        sort_recipe_matches(&mut hits);
+        let parsed_repo = hits.first().map(|(d, _)| d.entry.repository.clone());
+        return RecipeMatchResult {
+            parsed_repo,
+            requested_revision: req_rev,
+            matches: hits,
+        };
+    }
+
+    // 2. Hugging Face URL / `org/repo[@rev]` match.
+    let parsed = parse_hf_link(trimmed);
+    let (parsed_repo, url_rev) = match parsed {
+        Some((repo, rev)) => (Some(repo), rev),
+        None => (None, None),
+    };
+    let req_rev = explicit_clean.or(url_rev);
+    let Some(ref repo) = parsed_repo else {
+        return RecipeMatchResult {
+            parsed_repo: None,
+            requested_revision: req_rev,
+            matches: Vec::new(),
+        };
+    };
+
+    let mut hits: Vec<(DiffedEntry, bool)> = diffed
+        .iter()
+        .filter(|d| d.entry.repository.eq_ignore_ascii_case(repo))
+        .map(|d| {
+            let rev_ok = req_rev
+                .as_deref()
+                .is_none_or(|r| r.eq_ignore_ascii_case(&d.entry.revision));
+            (d.clone(), rev_ok)
+        })
+        .collect();
+    sort_recipe_matches(&mut hits);
+    RecipeMatchResult {
+        parsed_repo,
+        requested_revision: req_rev,
+        matches: hits,
+    }
+}
+
+fn sort_recipe_matches(hits: &mut [(DiffedEntry, bool)]) {
+    // Prefer exact revision matches, then fork_override / fork_new over main, then TP1 support.
+    hits.sort_by(|(a, a_rev), (b, b_rev)| {
+        b_rev
+            .cmp(a_rev)
+            .then_with(|| source_priority(b.source_kind).cmp(&source_priority(a.source_kind)))
+            .then_with(|| {
+                b.entry
+                    .tp_sizes
+                    .contains(&1)
+                    .cmp(&a.entry.tp_sizes.contains(&1))
+            })
+            .then_with(|| a.entry.alias.cmp(&b.entry.alias))
+    });
+}
+
+fn source_priority(kind: &str) -> u8 {
+    match kind {
+        "fork_override" => 3,
+        "fork_new" => 2,
+        _ => 1,
+    }
+}
+
+/// Compute rough per-TP VRAM & cluster fit estimates.
+///
+/// Accounts for Engram disk-offloaded layers (~70% memory-resident, matching `cores.rs`),
+/// ~15% activation/CUDA-graph/KV-cache overhead during Ignition & serving, and an 85% usable
+/// unified-RAM ceiling on GB10 nodes so the OS and driver stay healthy.
+pub fn estimate_tp_placements(
+    device_bytes: Option<u64>,
+    stored_bytes: Option<u64>,
+    has_engram: bool,
+    recipe_tp_sizes: &[u32],
+    per_node_mem_bytes: Option<u64>,
+    cluster_node_count: usize,
+) -> (Vec<IgnitionTpEstimate>, Option<u32>, &'static str) {
+    let base_bytes = device_bytes.or(stored_bytes);
+    let usable_per_node = per_node_mem_bytes.map(|m| m.saturating_mul(85) / 100);
+
+    let candidate_tps: Vec<u32> = if !recipe_tp_sizes.is_empty() {
+        let mut s: Vec<u32> = recipe_tp_sizes
+            .iter()
+            .copied()
+            .filter(|tp| (1..=64).contains(tp))
+            .collect();
+        s.sort_unstable();
+        s.dedup();
+        s
+    } else {
+        vec![1, 2, 4]
+    };
+    let recipe_set: BTreeSet<u32> = recipe_tp_sizes.iter().copied().collect();
+
+    let mut estimates = Vec::with_capacity(candidate_tps.len());
+    for tp in candidate_tps {
+        let supported_by_recipe = recipe_set.is_empty() || recipe_set.contains(&tp);
+        let resident_total = base_bytes.map(|total| {
+            if has_engram && device_bytes.is_none() {
+                total.saturating_mul(7) / 10
+            } else {
+                total
+            }
+        });
+        let device_per_rank = resident_total.map(|t| t.div_ceil(u64::from(tp)));
+        let peak_per_rank = device_per_rank.map(|d| d.saturating_mul(115) / 100);
+        let headroom = match (usable_per_node, peak_per_rank) {
+            (Some(usable), Some(peak)) => Some(usable as i64 - peak as i64),
+            _ => None,
+        };
+        let verdict = if cluster_node_count > 0 && (tp as usize) > cluster_node_count {
+            "exceeds_cluster"
+        } else if let (Some(usable), Some(peak)) = (usable_per_node, peak_per_rank) {
+            if peak > usable {
+                "exceeds_node_mem"
+            } else if peak.saturating_mul(100) <= usable.saturating_mul(80) {
+                "fits"
+            } else {
+                "tight"
+            }
+        } else {
+            "unknown"
+        };
+        estimates.push(IgnitionTpEstimate {
+            tp_size: tp,
+            device_bytes_per_rank: device_per_rank,
+            estimated_peak_per_rank: peak_per_rank,
+            usable_node_mem_bytes: usable_per_node,
+            headroom_bytes_per_rank: headroom,
+            verdict,
+            supported_by_recipe,
+            single_node_managed: tp == 1,
+        });
+    }
+
+    let recommended = estimates
+        .iter()
+        .find(|e| e.verdict == "fits")
+        .or_else(|| estimates.iter().find(|e| e.verdict == "tight"))
+        .or_else(|| {
+            estimates
+                .iter()
+                .find(|e| e.verdict == "unknown" && e.tp_size as usize <= cluster_node_count.max(1))
+        })
+        .map(|e| e.tp_size);
+
+    let fit_verdict = match estimates
+        .iter()
+        .find(|e| Some(e.tp_size) == recommended)
+        .map(|e| (e.tp_size, e.verdict))
+    {
+        Some((1, "fits")) => "fits_single_node",
+        Some((tp, "fits")) if tp > 1 => "fits_multi_node",
+        Some((_, "tight")) => "tight",
+        Some((_, "unknown")) => "unknown",
+        _ if estimates.is_empty() => "unknown",
+        _ => "exceeds_cluster",
+    };
+
+    (estimates, recommended, fit_verdict)
+}
+
+async fn probe_hf_model_metadata(repo: &str, rev: Option<&str>) -> HfProbeSummary {
+    let rev_seg = rev
+        .filter(|r| is_valid_revision(r))
+        .map(|r| format!("/revision/{r}"))
+        .unwrap_or_default();
+    let api_url = format!("https://huggingface.co/api/models/{repo}{rev_seg}?blobs=true");
+    let text = match fetch_text(&api_url).await {
+        Ok(t) => t,
+        Err(err) => {
+            return HfProbeSummary {
+                repository: repo.to_owned(),
+                resolved_sha: None,
+                model_type: None,
+                architectures: Vec::new(),
+                weight_bytes: None,
+                error: Some(err),
+            };
+        }
+    };
+    let val: Value = match serde_json::from_str(&text) {
+        Ok(v) => v,
+        Err(err) => {
+            return HfProbeSummary {
+                repository: repo.to_owned(),
+                resolved_sha: None,
+                model_type: None,
+                architectures: Vec::new(),
+                weight_bytes: None,
+                error: Some(format!("invalid HF API JSON: {err}")),
+            };
+        }
+    };
+    let resolved_sha = val["sha"].as_str().map(str::to_owned);
+    let model_type = val["config"]["model_type"].as_str().map(str::to_owned);
+    let architectures: Vec<String> = val["config"]["architectures"]
+        .as_array()
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|v| v.as_str().map(str::to_owned))
+                .collect()
+        })
+        .unwrap_or_default();
+
+    // Sum `.safetensors` (or `.bin` fallback) sizes from `siblings` when present.
+    let mut safetensor_bytes: u64 = 0;
+    let mut bin_bytes: u64 = 0;
+    if let Some(siblings) = val["siblings"].as_array() {
+        for s in siblings {
+            let fname = s["rfilename"].as_str().unwrap_or("");
+            let size = s["lfs"]["size"]
+                .as_u64()
+                .or_else(|| s["size"].as_u64())
+                .unwrap_or(0);
+            if fname.ends_with(".safetensors") {
+                safetensor_bytes = safetensor_bytes.saturating_add(size);
+            } else if fname.ends_with(".bin") {
+                bin_bytes = bin_bytes.saturating_add(size);
+            }
+        }
+    }
+    let weight_bytes = if safetensor_bytes > 0 {
+        Some(safetensor_bytes)
+    } else if bin_bytes > 0 {
+        Some(bin_bytes)
+    } else {
+        None
+    };
+
+    HfProbeSummary {
+        repository: repo.to_owned(),
+        resolved_sha,
+        model_type,
+        architectures,
+        weight_bytes,
+        error: None,
+    }
+}
+
+pub(super) async fn collect_node_candidates(app: &App) -> Vec<IgnitionNodeCandidate> {
+    let live = app.store.live();
+    let ls = app.ls().await.ok();
+    let status = app.status().await.ok();
+    let local_host = crate::sys::hostname_short();
+    let mut names: BTreeSet<String> = BTreeSet::new();
+    if let Some(map) = live["nodes"].as_object() {
+        names.extend(map.keys().cloned());
+    }
+    if let Some(ref ls) = ls {
+        for n in &ls.nodes {
+            names.insert(n.name.clone());
+        }
+    }
+    if names.is_empty() {
+        names.insert(local_host.clone());
+    }
+
+    let ordered = crate::control::ordered_topology_nodes(
+        &app.config.topology,
+        &names.into_iter().collect::<Vec<_>>(),
+    );
+
+    let mut out = Vec::with_capacity(ordered.len());
+    let mut picked_recommended = false;
+    for name in ordered {
+        let live_node = live["nodes"].get(&name);
+        let reachable = live_node
+            .and_then(|n| n["reachable"].as_bool())
+            .or_else(|| {
+                ls.as_ref()
+                    .and_then(|l| l.nodes.iter().find(|n| n.name == name))
+                    .map(|n| n.reachable)
+            })
+            .unwrap_or(true);
+        let mut busy_groups: Vec<String> = ls
+            .as_ref()
+            .and_then(|l| l.nodes.iter().find(|n| n.name == name))
+            .map(|n| {
+                n.groups
+                    .iter()
+                    .filter(|g| g.running && !g.name.is_empty())
+                    .map(|g| g.name.clone())
+                    .collect()
+            })
+            .unwrap_or_default();
+        busy_groups.sort();
+        busy_groups.dedup();
+
+        let mem_total_bytes = live_node.and_then(|n| {
+            n["memory_total"]
+                .as_u64()
+                .or_else(|| n["gpus"][0]["memory_total"].as_u64())
+                .or_else(|| n["host"]["mem_total_bytes"].as_u64())
+                .or_else(|| n["memory"]["total"].as_u64())
+        });
+        let mem_free_bytes = live_node.and_then(|n| {
+            n["memory_free"]
+                .as_u64()
+                .or_else(|| n["host"]["mem_available_bytes"].as_u64())
+                .or_else(|| {
+                    let tot = n["memory_total"].as_u64()?;
+                    let used = n["memory_used"].as_u64()?;
+                    Some(tot.saturating_sub(used))
+                })
+        });
+        let disk_free_bytes = status
+            .as_ref()
+            .and_then(|st| st.nodes.iter().find(|n| n.name == name))
+            .and_then(|n| n.free_bytes);
+
+        let is_controller = crate::sys::is_local_node(&name);
+        let idle = reachable && busy_groups.is_empty();
+        let recommended = idle && !picked_recommended;
+        if recommended {
+            picked_recommended = true;
+        }
+        out.push(IgnitionNodeCandidate {
+            name,
+            is_controller,
+            reachable,
+            idle,
+            busy_groups,
+            mem_total_bytes,
+            mem_free_bytes,
+            disk_free_bytes,
+            recommended,
+        });
+    }
+    out
+}
+
+/// Validate whether a model (by recipe alias, HF `org/repo[@sha]`, or URL) can be ignited in
+/// configured upstream/fork recipes, estimate VRAM/TP fit, and build ready-to-run command previews.
+pub async fn validate_ignition_model(
+    app: &App,
+    req: IgnitionValidateRequest,
+) -> Result<IgnitionValidateResponse, CatalogError> {
+    let query = req.model.trim().to_owned();
+    if query.is_empty() || query.len() > 256 {
+        return Err(CatalogError::BadRequest(
+            "model must be a non-empty recipe alias, org/repo[@sha], or Hugging Face URL".into(),
+        ));
+    }
+    if let Some(ref rev) = req.revision {
+        let r = rev.trim();
+        if !r.is_empty() && !is_valid_revision(r) {
+            return Err(CatalogError::BadRequest(format!("invalid revision '{r}'")));
+        }
+    }
+
+    let fetched = recipes::fetch_or_cached_recipes(app, req.refresh).await;
+    let matched = match_recipes(&query, req.revision.as_deref(), &fetched.diffed);
+
+    let cfg = app.config.catalog.clone();
+    let local_dirs = {
+        let dir = cfg.models_dir.clone();
+        tokio::task::spawn_blocking(move || scan_local_dirs(&dir))
+            .await
+            .unwrap_or_default()
+    };
+
+    let mut recipe_matches = Vec::with_capacity(matched.matches.len());
+    for (diff, rev_ok) in &matched.matches {
+        let e = &diff.entry;
+        let kind = IgnitionKind::from_modality(e.modality.as_deref());
+        let draft_checkpoints = e
+            .draft_repos
+            .iter()
+            .map(|(name, repo, rev)| {
+                let ddir = cfg.models_dir.join(default_dir_name(repo));
+                DraftCheckpoint {
+                    name: name.clone(),
+                    repository: repo.clone(),
+                    revision: rev.clone(),
+                    hf_command: format_hf_command(repo, rev, &ddir),
+                }
+            })
+            .collect();
+        recipe_matches.push(IgnitionRecipeMatch {
+            recipe: e.recipe.clone(),
+            alias: e.alias.clone(),
+            served_model_name: e.served_model_name.clone(),
+            repository: e.repository.clone(),
+            revision: e.revision.clone(),
+            source_kind: diff.source_kind,
+            source_name: diff.source_name.clone(),
+            kind,
+            modality: e.modality.clone(),
+            architecture: e.architecture.clone(),
+            context: e.context,
+            stored_bytes: e.stored_bytes,
+            device_bytes: e.device_bytes,
+            tp_sizes: e.tp_sizes.clone(),
+            has_engram: e.has_engram,
+            revision_matches: *rev_ok,
+            supports_single_node: e.tp_sizes.is_empty() || e.tp_sizes.contains(&1),
+            config_sha256: e.config_sha256.clone(),
+            draft_checkpoints,
+        });
+    }
+
+    let primary = recipe_matches.first().cloned();
+    let effective_repo = primary
+        .as_ref()
+        .map(|m| m.repository.clone())
+        .or_else(|| matched.parsed_repo.clone());
+
+    // Probe HF metadata when there is no recipe match (or when recipe omits byte sizes).
+    let needs_hf_probe = match (&primary, &effective_repo) {
+        (None, Some(_)) => true,
+        (Some(p), Some(_)) => p.device_bytes.is_none() && p.stored_bytes.is_none(),
+        _ => false,
+    };
+    let hf_probe = if needs_hf_probe && let Some(ref repo) = effective_repo {
+        Some(probe_hf_model_metadata(repo, matched.requested_revision.as_deref()).await)
+    } else {
+        None
+    };
+
+    let (status, ignitable, summary) = match &primary {
+        Some(p) if p.revision_matches => (
+            "ready",
+            true,
+            format!(
+                "Matched recipe '{}' ({}) from {} at revision {}",
+                p.alias, p.served_model_name, p.source_name, p.revision
+            ),
+        ),
+        Some(p) => (
+            "revision_mismatch",
+            true,
+            format!(
+                "Repository {} matches recipe '{}' ({}), but recipe pins revision {} (requested {})",
+                p.repository,
+                p.alias,
+                p.source_name,
+                p.revision,
+                matched
+                    .requested_revision
+                    .as_deref()
+                    .unwrap_or("unspecified")
+            ),
+        ),
+        None => {
+            let arch_hint = hf_probe
+                .as_ref()
+                .and_then(|h| h.architectures.first().or(h.model_type.as_ref()))
+                .map(|a| format!(" (HF architecture: {a})"))
+                .unwrap_or_default();
+            (
+                "unsupported",
+                false,
+                format!(
+                    "No recipe in configured sources matches '{query}'{arch_hint}. Add a recipe or fork in [[catalog.recipes]] before igniting."
+                ),
+            )
+        }
+    };
+
+    let (memory_source, est_device, est_stored) = match &primary {
+        Some(p) if p.device_bytes.is_some() => ("recipe_device", p.device_bytes, p.stored_bytes),
+        Some(p) if p.stored_bytes.is_some() => ("recipe_stored", p.stored_bytes, p.stored_bytes),
+        _ => match hf_probe.as_ref().and_then(|h| h.weight_bytes) {
+            Some(bytes) => ("hf_weights", Some(bytes), Some(bytes)),
+            None => ("unknown", None, None),
+        },
+    };
+
+    let live = app.store.live();
+    let (cluster_platform, _) = detect_cluster_hardware(&app.store);
+    let per_node_mem_bytes = cores::extract_per_node_mem_bytes(&live);
+    let nodes = collect_node_candidates(app).await;
+    let cluster_nodes = nodes.len();
+
+    let recipe_tps: Vec<u32> = primary
+        .as_ref()
+        .map(|p| p.tp_sizes.clone())
+        .unwrap_or_default();
+    let has_engram = primary.as_ref().is_some_and(|p| p.has_engram);
+    let (tp_estimates, recommended_tp, fit_verdict) = estimate_tp_placements(
+        est_device,
+        est_stored,
+        has_engram,
+        &recipe_tps,
+        per_node_mem_bytes,
+        cluster_nodes,
+    );
+
+    // Check local `models_dir` readiness so users can avoid a second HF cache copy.
+    let (local_checkpoint_dir, local_status, installed_revision, local_config_sha256_match) =
+        if let Some(ref repo) = effective_repo {
+            let dir_name = default_dir_name(repo);
+            if let Some(local) = local_dirs.iter().find(|d| d.dir_name == dir_name) {
+                let expected_rev = matched
+                    .requested_revision
+                    .as_deref()
+                    .or_else(|| primary.as_ref().map(|p| p.revision.as_str()));
+                let cfg_match = primary
+                    .as_ref()
+                    .and_then(|p| p.config_sha256.as_deref())
+                    .and_then(|expected| {
+                        let actual = file_sha256_hex(&local.path.join("config.json"))?;
+                        Some(actual.eq_ignore_ascii_case(expected))
+                    });
+                let st = if expected_rev.is_some_and(|r| local.revision.as_deref() == Some(r))
+                    || cfg_match == Some(true)
+                {
+                    "up_to_date"
+                } else if local.revision.is_some() || cfg_match == Some(false) {
+                    "update_available"
+                } else {
+                    "present_unverified"
+                };
+                (
+                    Some(local.path.clone()),
+                    st,
+                    local.revision.clone(),
+                    cfg_match,
+                )
+            } else {
+                (None, "not_downloaded", None, None)
+            }
+        } else {
+            (None, "not_downloaded", None, None)
+        };
+
+    let single_node_managed = primary.as_ref().is_some_and(|p| p.supports_single_node)
+        && tp_estimates
+            .iter()
+            .find(|e| e.tp_size == 1)
+            .is_none_or(|e| e.verdict != "exceeds_node_mem");
+
+    let mut warnings = Vec::new();
+    if status == "revision_mismatch" {
+        warnings.push(
+            "Requested revision differs from the recipe's pinned SHA; weight layout or config.json schema may differ."
+                .to_owned(),
+        );
+    }
+    if let Some(ref p) = primary
+        && !p.supports_single_node
+    {
+        warnings.push(format!(
+            "Recipe '{}' requires multi-node TP ({}); single-node managed execution is unavailable. Use the copyable multi-node commands below.",
+            p.alias,
+            p.tp_sizes
+                .iter()
+                .map(u32::to_string)
+                .collect::<Vec<_>>()
+                .join("/")
+        ));
+    }
+    if fit_verdict == "tight" {
+        warnings.push(
+            "Estimated peak memory is above 80% of usable node RAM; close other GPU workloads before igniting."
+                .to_owned(),
+        );
+    } else if fit_verdict == "exceeds_cluster" {
+        warnings
+            .push("Estimated footprint exceeds current cluster memory or GPU count.".to_owned());
+    }
+
+    let default_single_node_command = primary.as_ref().and_then(|p| {
+        if !p.supports_single_node {
+            return None;
+        }
+        let model_arg = if local_status == "up_to_date"
+            && let Some(ref dir) = local_checkpoint_dir
+        {
+            dir.display().to_string()
+        } else {
+            p.alias.clone()
+        };
+        build_ignition_command(
+            &IgnitionCommandSpec {
+                model: model_arg,
+                kind: Some(p.kind),
+                verbose: true,
+                ..IgnitionCommandSpec::default()
+            },
+            Some(&cfg.models_dir),
+        )
+        .ok()
+        .map(|b| b.display)
+    });
+
+    let multi_node_preview = primary.as_ref().and_then(|p| {
+        let multi_tp = recommended_tp
+            .filter(|&t| t > 1)
+            .or_else(|| p.tp_sizes.iter().copied().find(|&t| t > 1))?;
+        let node_names: Vec<String> = nodes.iter().map(|n| n.name.clone()).collect();
+        let orbit_addrs = crate::ssh::load_orbit_addresses(None);
+        let rank0 = node_names.first()?;
+        let rank0_addr = orbit_addrs
+            .get(rank0)
+            .map(String::as_str)
+            .unwrap_or(rank0.as_str());
+        let roce_flag = match app.config.topology.kind {
+            crate::config::TopologyKind::Ring if multi_tp as usize == node_names.len() => {
+                Some("--roce-ring")
+            }
+            crate::config::TopologyKind::Ring | crate::config::TopologyKind::Chain => {
+                Some("--roce-chain")
+            }
+            crate::config::TopologyKind::Switched => None,
+        };
+        build_multi_node_preview(
+            p.kind,
+            &p.alias,
+            multi_tp,
+            &node_names,
+            rank0_addr,
+            roce_flag,
+        )
+    });
+
+    Ok(IgnitionValidateResponse {
+        query,
+        repository: effective_repo,
+        requested_revision: matched.requested_revision,
+        status,
+        summary,
+        ignitable,
+        single_node_managed,
+        primary_match: primary,
+        matches: recipe_matches,
+        hf_probe,
+        memory_source,
+        estimated_device_bytes: est_device,
+        estimated_stored_bytes: est_stored,
+        per_node_mem_bytes,
+        cluster_nodes,
+        cluster_platform,
+        recommended_tp,
+        fit_verdict,
+        tp_estimates,
+        local_checkpoint_dir,
+        local_status,
+        installed_revision,
+        local_config_sha256_match,
+        default_single_node_command,
+        multi_node_preview,
+        nodes,
+        warnings,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_diffed() -> Vec<DiffedEntry> {
+        vec![
+            DiffedEntry {
+                entry: RawRecipeEntry {
+                    recipe: "qwen3.8-27b".into(),
+                    alias: "qwen3.8-27b".into(),
+                    served_model_name: "Qwen3.8-27B".into(),
+                    repository: "Qwen/Qwen3.8-27B".into(),
+                    revision: "abc1234567".into(),
+                    architecture: Some("Qwen3ForCausalLM".into()),
+                    context: Some(131_072),
+                    stored_bytes: Some(18 << 30),
+                    device_bytes: Some(20 << 30),
+                    tp_sizes: vec![1],
+                    has_engram: false,
+                    modality: None,
+                    config_sha256: None,
+                    draft_repos: vec![],
+                },
+                source_name: "main".into(),
+                source_kind: "main",
+                overrides_repository: None,
+                overrides_revision: None,
+            },
+            DiffedEntry {
+                entry: RawRecipeEntry {
+                    recipe: "deepseek-v4".into(),
+                    alias: "deepseek-v4-flash".into(),
+                    served_model_name: "DeepSeek-V4-Flash".into(),
+                    repository: "deepseek-ai/DeepSeek-V4-Flash".into(),
+                    revision: "def9876543".into(),
+                    architecture: Some("DeepseekV4ForCausalLM".into()),
+                    context: Some(131_072),
+                    stored_bytes: Some(260 << 30),
+                    device_bytes: Some(240 << 30),
+                    tp_sizes: vec![2, 4],
+                    has_engram: true,
+                    modality: None,
+                    config_sha256: None,
+                    draft_repos: vec![],
+                },
+                source_name: "fork-lab".into(),
+                source_kind: "fork_new",
+                overrides_repository: None,
+                overrides_revision: None,
+            },
+            DiffedEntry {
+                entry: RawRecipeEntry {
+                    recipe: "z-image".into(),
+                    alias: "z-image-turbo".into(),
+                    served_model_name: "Z-Image-Turbo".into(),
+                    repository: "Tongyi-MAI/Z-Image-Turbo".into(),
+                    revision: "1112223334".into(),
+                    architecture: Some("ZImagePipeline".into()),
+                    context: None,
+                    stored_bytes: Some(14 << 30),
+                    device_bytes: Some(16 << 30),
+                    tp_sizes: vec![1],
+                    has_engram: false,
+                    modality: Some("diffusion".into()),
+                    config_sha256: None,
+                    draft_repos: vec![],
+                },
+                source_name: "diffusion".into(),
+                source_kind: "main",
+                overrides_repository: None,
+                overrides_revision: None,
+            },
+        ]
+    }
+
+    #[test]
+    fn match_recipes_handles_alias_hf_url_and_revision_mismatch() {
+        let diffed = sample_diffed();
+
+        // 1. Alias match (case-insensitive)
+        let by_alias = match_recipes("QWEN3.8-27B", None, &diffed);
+        assert_eq!(by_alias.matches.len(), 1);
+        assert!(by_alias.matches[0].1);
+        assert_eq!(by_alias.matches[0].0.entry.alias, "qwen3.8-27b");
+
+        // 2. Full HF URL with exact pinned SHA
+        let by_url = match_recipes(
+            "https://huggingface.co/deepseek-ai/DeepSeek-V4-Flash/tree/def9876543",
+            None,
+            &diffed,
+        );
+        assert_eq!(by_url.matches.len(), 1);
+        assert!(by_url.matches[0].1);
+        assert_eq!(by_url.matches[0].0.source_kind, "fork_new");
+
+        // 3. Repo matches, SHA mismatches
+        let mismatch = match_recipes("Qwen/Qwen3.8-27B@deadbeef", None, &diffed);
+        assert_eq!(mismatch.matches.len(), 1);
+        assert!(!mismatch.matches[0].1);
+        assert_eq!(mismatch.requested_revision.as_deref(), Some("deadbeef"));
+
+        // 4. Unsupported model
+        let none = match_recipes("someone/unknown-model", None, &diffed);
+        assert!(none.matches.is_empty());
+        assert_eq!(none.parsed_repo.as_deref(), Some("someone/unknown-model"));
+    }
+
+    #[test]
+    fn estimate_tp_placements_computes_single_multi_and_exceeds_cluster() {
+        let gb10_ram = 128u64 << 30; // 128 GiB unified RAM -> 108.8 GiB usable
+
+        // 20 GiB TP1 model fits comfortably on 1 Spark
+        let (est, rec, fit) = estimate_tp_placements(
+            Some(20 << 30),
+            Some(18 << 30),
+            false,
+            &[1],
+            Some(gb10_ram),
+            4,
+        );
+        assert_eq!(rec, Some(1));
+        assert_eq!(fit, "fits_single_node");
+        assert_eq!(est[0].verdict, "fits");
+
+        // 240 GiB TP2/TP4 model exceeds 1 node and 2 nodes (240/2*1.15 = 138 GiB > 108.8 GiB), fits TP4 (69 GiB)
+        let (est2, rec2, fit2) = estimate_tp_placements(
+            Some(240 << 30),
+            Some(260 << 30),
+            true,
+            &[2, 4],
+            Some(gb10_ram),
+            4,
+        );
+        assert_eq!(rec2, Some(4));
+        assert_eq!(fit2, "fits_multi_node");
+        assert_eq!(est2[0].verdict, "exceeds_node_mem");
+        assert_eq!(est2[1].verdict, "fits");
+
+        // TP16 recipe on a 4-node cluster exceeds cluster
+        let (est3, rec3, fit3) =
+            estimate_tp_placements(Some(500 << 30), None, false, &[16], Some(gb10_ram), 4);
+        assert_eq!(rec3, None);
+        assert_eq!(fit3, "exceeds_cluster");
+        assert_eq!(est3[0].verdict, "exceeds_cluster");
+    }
+
+    #[test]
+    fn build_ignition_command_validates_flags_local_paths_and_blocks_injection() {
+        let models_dir = Path::new("/mnt/models");
+
+        // Valid LLM build with recipe-specific extra_args
+        let ok = build_ignition_command(
+            &IgnitionCommandSpec {
+                model: "qwen3.8-27b".into(),
+                kind: Some(IgnitionKind::Llm),
+                max_concurrency: Some(8),
+                prefill_chunk_size: Some(4096),
+                autotune_effort: Some("audit".into()),
+                compile_workers: Some(4),
+                lock_gpu_clocks: true,
+                reuse_weights: true,
+                verbose: true,
+                extra_args: vec![
+                    "--mtp-draft-tokens".into(),
+                    "7".into(),
+                    "--kv-cache-dtype=fp8".into(),
+                ],
+                ..IgnitionCommandSpec::default()
+            },
+            Some(models_dir),
+        )
+        .expect("valid command");
+        assert_eq!(ok.binary, "ignition");
+        assert!(ok.args.contains(&"--max-concurrency".to_owned()));
+        assert!(ok.args.contains(&"--mtp-draft-tokens".to_owned()));
+        assert!(ok.args.contains(&"--kv-cache-dtype=fp8".to_owned()));
+
+        // Valid diffusion build using local checkpoint under models_dir
+        let diff = build_ignition_command(
+            &IgnitionCommandSpec {
+                model: "/mnt/models/Z-Image-Turbo".into(),
+                kind: Some(IgnitionKind::Diffusion),
+                ..IgnitionCommandSpec::default()
+            },
+            Some(models_dir),
+        )
+        .expect("valid diffusion local checkpoint");
+        assert_eq!(diff.binary, "ignition-diffusion");
+        assert_eq!(diff.args[1], "/mnt/models/Z-Image-Turbo");
+
+        // Blocks path outside models_dir & traversal
+        assert!(
+            build_ignition_command(
+                &IgnitionCommandSpec {
+                    model: "/etc/passwd".into(),
+                    ..IgnitionCommandSpec::default()
+                },
+                Some(models_dir)
+            )
+            .is_err()
+        );
+        assert!(
+            build_ignition_command(
+                &IgnitionCommandSpec {
+                    model: "/mnt/models/../etc/passwd".into(),
+                    ..IgnitionCommandSpec::default()
+                },
+                Some(models_dir)
+            )
+            .is_err()
+        );
+
+        // Blocks mutually exclusive flags, non-multiple-of-64 chunk, and blocked/injected extra_args
+        assert!(
+            build_ignition_command(
+                &IgnitionCommandSpec {
+                    model: "qwen3.8-27b".into(),
+                    reuse_weights: true,
+                    no_weights: true,
+                    ..IgnitionCommandSpec::default()
+                },
+                Some(models_dir)
+            )
+            .is_err()
+        );
+        assert!(
+            build_ignition_command(
+                &IgnitionCommandSpec {
+                    model: "qwen3.8-27b".into(),
+                    prefill_chunk_size: Some(100),
+                    ..IgnitionCommandSpec::default()
+                },
+                Some(models_dir)
+            )
+            .is_err()
+        );
+        assert!(
+            build_ignition_command(
+                &IgnitionCommandSpec {
+                    model: "qwen3.8-27b".into(),
+                    extra_args: vec!["--config".into(), "/tmp/evil.toml".into()],
+                    ..IgnitionCommandSpec::default()
+                },
+                Some(models_dir)
+            )
+            .is_err()
+        );
+        assert!(
+            build_ignition_command(
+                &IgnitionCommandSpec {
+                    model: "qwen3.8-27b".into(),
+                    extra_args: vec!["--mtp-draft-tokens".into(), "7;rm -rf /".into()],
+                    ..IgnitionCommandSpec::default()
+                },
+                Some(models_dir)
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn build_multi_node_preview_generates_rank0_and_peer_join_commands() {
+        let nodes = vec![
+            "spark-0".into(),
+            "spark-1".into(),
+            "spark-2".into(),
+            "spark-3".into(),
+        ];
+        let prev = build_multi_node_preview(
+            IgnitionKind::Llm,
+            "deepseek-v4-flash",
+            4,
+            &nodes,
+            "192.0.2.10",
+            Some("--roce-ring"),
+        )
+        .expect("multi-node preview");
+        assert_eq!(prev.rank0_node, "spark-0");
+        assert_eq!(prev.peer_commands.len(), 3);
+        assert!(prev.rank0_command.contains("--ranks 4"));
+        assert!(prev.rank0_command.contains("--rendezvous 192.0.2.10:29500"));
+        assert!(prev.rank0_command.contains("--roce-ring"));
+        assert_eq!(
+            prev.peer_commands[0].command,
+            "ignition join 192.0.2.10:29500 --rank 1 --ranks 4"
+        );
+        assert_eq!(
+            prev.peer_commands[2].command,
+            "ignition join 192.0.2.10:29500 --rank 3 --ranks 4"
+        );
+    }
+}

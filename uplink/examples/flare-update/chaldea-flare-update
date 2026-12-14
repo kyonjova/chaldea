@@ -307,6 +307,18 @@ case "$phase" in
       fi
     fi
 
+    if [ "$UPDATE_RECIPES" = "1" ]; then
+      validate_safe_dir "recipes_dir" "$RECIPES_DIR"
+      RECIPES_ABS="$(expand_home "$RECIPES_DIR")"
+      IGNITION_BIN="$RECIPES_ABS/.venv/bin/ignition"
+      if [ -x "$IGNITION_BIN" ]; then
+        echo "[flare-update] === Installing ~/.local/bin/ignition ==="
+        ln -sfn "$IGNITION_BIN" "$HOME/.local/bin/ignition"
+      else
+        echo "[flare-update] warning: ignition not found at $IGNITION_BIN; skipping symlink"
+      fi
+    fi
+
     if [ "$UPDATE_DIFFUSION_RECIPES" = "1" ]; then
       validate_safe_dir "diffusion_recipes_dir" "$DIFFUSION_RECIPES_DIR"
       DIFFUSION_RECIPES_ABS="$(expand_home "$DIFFUSION_RECIPES_DIR")"

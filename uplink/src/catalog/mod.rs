@@ -32,6 +32,7 @@ const SIDECAR_FILE: &str = ".chaldea-source.json";
 
 mod cores;
 mod downloads;
+mod ignition;
 mod inventory;
 mod recipes;
 mod relocate;
@@ -44,6 +45,7 @@ pub use self::cores::{get_core_catalog, inspect_hf_core_repo};
 pub use self::downloads::{
     delete_local_model, download_event_to_json, start_core_push, start_download,
 };
+pub use self::ignition::{IgnitionValidateRequest, validate_ignition_model};
 pub use self::inventory::{get_storage_inventory, is_network_fs, statvfs_bytes};
 pub use self::recipes::get_recipe_catalog;
 pub use self::relocate::{RelocateCoreRequest, RelocateOutcome, relocate_local_core};
