@@ -2491,3 +2491,332 @@ async fn include_saved_groups_discovers_persisted_models_and_honors_exclude_grou
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn standalone_idle_unload_respects_dwell_excludes_and_unloads_only_idle_group() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = std::env::temp_dir().join(format!(
+        "chaldea-idle-unload-test-{}-{}",
+        std::process::id(),
+        now_millis()
+    ));
+    let state_dir = dir.join("state");
+    std::fs::create_dir_all(&state_dir).unwrap();
+    let cmd_log = dir.join("flare.log");
+
+    let ls_json = serde_json::json!({
+        "cluster": "sparks",
+        "saved": [
+            { "name": "active-tp2", "core": "/cores/a", "state": "running", "model": "Model-A", "url": "http://127.0.0.1:8001", "nodes": ["spark-0"] },
+            { "name": "idle-tp2", "core": "/cores/b", "state": "running", "model": "Model-B", "url": "http://127.0.0.1:8002", "nodes": ["spark-1"] },
+            { "name": "pinned-grp", "core": "/cores/c", "state": "running", "model": "Model-C", "url": "http://127.0.0.1:8003", "nodes": ["spark-2"] }
+        ],
+        "nodes": [
+            { "name": "spark-0", "reachable": true, "groups": [{ "id": "l-a", "name": "active-tp2", "rank": 0, "running": true, "uptime_seconds": 600, "model": "Model-A" }] },
+            { "name": "spark-1", "reachable": true, "groups": [{ "id": "l-b", "name": "idle-tp2", "rank": 0, "running": true, "uptime_seconds": 600, "model": "Model-B" }] },
+            { "name": "spark-2", "reachable": true, "groups": [{ "id": "l-c", "name": "pinned-grp", "rank": 0, "running": true, "uptime_seconds": 600, "model": "Model-C" }] }
+        ]
+    })
+    .to_string();
+
+    let fake_flare = dir.join("fake-flare-unload.sh");
+    std::fs::write(
+        &fake_flare,
+        format!(
+            "#!/usr/bin/env bash\nset -euo pipefail\necho \"$*\" >> '{}'\nif [[ \"$*\" == *\" ls\"* ]]; then\ncat <<'JSON'\n{ls_json}\nJSON\nfi\n",
+            cmd_log.display()
+        ),
+    )
+    .unwrap();
+    let mut perms = std::fs::metadata(&fake_flare).unwrap().permissions();
+    perms.set_mode(0o755);
+    std::fs::set_permissions(&fake_flare, perms).unwrap();
+
+    // Standalone: BOTH openai.enabled and hotswap.enabled are false, only idle_unload_minutes is set.
+    let mut cfg = Config::default();
+    cfg.flare = fake_flare;
+    cfg.openai.enabled = false;
+    cfg.openai.hotswap.enabled = false;
+    cfg.openai.hotswap.idle_unload_minutes = 15;
+    cfg.openai.hotswap.min_dwell_seconds = 60;
+    cfg.openai.hotswap.exclude_groups = vec!["pinned-grp".into()];
+
+    let flare = Flare::cli(cfg.flare.clone(), None, Vec::new());
+    let store = Arc::new(Store::new());
+    let keys = Keys::open(&dir).unwrap();
+    let app = Arc::new(App::new(cfg, flare, store, keys, None, state_dir));
+
+    let now_ms = 2_000_000_000u64;
+    app.store.ingest(&Sample {
+        cluster: "sparks".into(),
+        at: now_ms,
+        nodes: vec![
+            SampleNode {
+                name: "spark-0".into(),
+                reachable: true,
+                error: None,
+                gpus: vec![],
+                groups: vec![make_sample_group("active-tp2", "l-a", "Model-A", 0, 0)],
+            },
+            SampleNode {
+                name: "spark-1".into(),
+                reachable: true,
+                error: None,
+                gpus: vec![],
+                groups: vec![make_sample_group("idle-tp2", "l-b", "Model-B", 0, 0)],
+            },
+            SampleNode {
+                name: "spark-2".into(),
+                reachable: true,
+                error: None,
+                gpus: vec![],
+                groups: vec![make_sample_group("pinned-grp", "l-c", "Model-C", 0, 0)],
+            },
+        ],
+    });
+
+    // While all groups are recently started (within min_dwell_seconds), returns NotIdleYet.
+    app.store.set_group_activity_timestamps_for_test(
+        "active-tp2",
+        now_ms - 10_000,
+        now_ms - 10_000,
+    );
+    app.store.set_group_activity_timestamps_for_test(
+        "idle-tp2",
+        now_ms - 30_000,
+        now_ms - 20 * 60_000,
+    );
+    app.store.set_group_activity_timestamps_for_test(
+        "pinned-grp",
+        now_ms - 30 * 60_000,
+        now_ms - 30 * 60_000,
+    );
+    assert_eq!(
+        idle_unload_tick(&app, now_ms).await,
+        IdleUnloadTickOutcome::NotIdleYet
+    );
+
+    // Once idle-tp2 is past dwell AND >= 15m idle, ONLY idle-tp2 is unloaded (pinned-grp excluded,
+    // active-tp2 still fresh).
+    app.store.set_group_activity_timestamps_for_test(
+        "idle-tp2",
+        now_ms - 25 * 60_000,
+        now_ms - 20 * 60_000,
+    );
+    assert_eq!(
+        idle_unload_tick(&app, now_ms).await,
+        IdleUnloadTickOutcome::Triggered("idle-tp2".into())
+    );
+    assert_eq!(app.openai.hotswap_counters().idle_unloads, 1);
+
+    // Wait briefly for the spawned control::stop task to invoke fake-flare.
+    for _ in 0..40 {
+        if app.control.running().is_none() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    let log_text = std::fs::read_to_string(&cmd_log).unwrap_or_default();
+    assert!(
+        log_text.contains("stop idle-tp2"),
+        "expected stop idle-tp2 in log: {log_text}"
+    );
+    assert!(
+        !log_text.contains("stop active-tp2") && !log_text.contains("stop pinned-grp"),
+        "unexpected stops in log: {log_text}"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn max_loaded_groups_evicts_least_recently_used_disjoint_group_before_switch() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = std::env::temp_dir().join(format!(
+        "chaldea-lru-evict-test-{}-{}",
+        std::process::id(),
+        now_millis()
+    ));
+    let state_dir = dir.join("state");
+    std::fs::create_dir_all(&state_dir).unwrap();
+    let cmd_log = dir.join("flare.log");
+    let stopped_marker = dir.join("grp-old.stopped");
+
+    let ls_before = serde_json::json!({
+        "cluster": "sparks",
+        "saved": [
+            { "name": "grp-old", "core": "/cores/old", "state": "running", "model": "Model-Old", "url": "http://127.0.0.1:8001", "nodes": ["spark-0"] },
+            { "name": "grp-fresh", "core": "/cores/fresh", "state": "running", "model": "Model-Fresh", "url": "http://127.0.0.1:8002", "nodes": ["spark-1"] },
+            { "name": "grp-new", "core": "/cores/new", "state": "stopped", "model": "Model-New", "url": "http://127.0.0.1:8003", "nodes": ["spark-2"] }
+        ],
+        "nodes": [
+            { "name": "spark-0", "reachable": true, "groups": [{ "id": "l-old", "name": "grp-old", "rank": 0, "running": true, "uptime_seconds": 500, "model": "Model-Old" }] },
+            { "name": "spark-1", "reachable": true, "groups": [{ "id": "l-fresh", "name": "grp-fresh", "rank": 0, "running": true, "uptime_seconds": 500, "model": "Model-Fresh" }] },
+            { "name": "spark-2", "reachable": true, "groups": [] }
+        ]
+    })
+    .to_string();
+    let ls_after_stop = serde_json::json!({
+        "cluster": "sparks",
+        "saved": [
+            { "name": "grp-old", "core": "/cores/old", "state": "stopped", "model": "Model-Old", "url": "http://127.0.0.1:8001", "nodes": ["spark-0"] },
+            { "name": "grp-fresh", "core": "/cores/fresh", "state": "running", "model": "Model-Fresh", "url": "http://127.0.0.1:8002", "nodes": ["spark-1"] },
+            { "name": "grp-new", "core": "/cores/new", "state": "stopped", "model": "Model-New", "url": "http://127.0.0.1:8003", "nodes": ["spark-2"] }
+        ],
+        "nodes": [
+            { "name": "spark-0", "reachable": true, "groups": [] },
+            { "name": "spark-1", "reachable": true, "groups": [{ "id": "l-fresh", "name": "grp-fresh", "rank": 0, "running": true, "uptime_seconds": 500, "model": "Model-Fresh" }] },
+            { "name": "spark-2", "reachable": true, "groups": [] }
+        ]
+    })
+    .to_string();
+
+    let fake_flare = dir.join("fake-flare-lru.sh");
+    std::fs::write(
+        &fake_flare,
+        format!(
+            "#!/usr/bin/env bash\nset -euo pipefail\necho \"$*\" >> '{}'\nif [[ \"$*\" == *\" stop grp-old\"* ]]; then\n  touch '{}'\n  exit 0\nfi\nif [[ \"$*\" == *\" ls\"* ]]; then\n  if [[ -f '{}' ]]; then\n    cat <<'JSON'\n{ls_after_stop}\nJSON\n  else\n    cat <<'JSON'\n{ls_before}\nJSON\n  fi\n  exit 0\nfi\nif [[ \"$*\" == *\" run \"* ]]; then\n  echo \"group l-new started; once loaded, rank zero on spark-2 serves http://127.0.0.1:8003\" >&2\n  exit 0\nfi\n",
+            cmd_log.display(),
+            stopped_marker.display(),
+            stopped_marker.display(),
+        ),
+    )
+    .unwrap();
+    let mut perms = std::fs::metadata(&fake_flare).unwrap().permissions();
+    perms.set_mode(0o755);
+    std::fs::set_permissions(&fake_flare, perms).unwrap();
+
+    let mut cfg = Config::default();
+    cfg.flare = fake_flare;
+    cfg.openai.enabled = true;
+    cfg.openai.hotswap.enabled = true;
+    cfg.openai.hotswap.include_saved_groups = true;
+    cfg.openai.hotswap.max_loaded_groups = 2;
+    cfg.openai.hotswap.min_dwell_seconds = 0;
+    cfg.openai.hotswap.drain_timeout_seconds = 0;
+    cfg.openai.hotswap.swap_timeout_seconds = 15;
+
+    let flare = Flare::cli(cfg.flare.clone(), None, Vec::new());
+    let store = Arc::new(Store::new());
+    let keys = Keys::open(&dir).unwrap();
+    let app = Arc::new(App::new(cfg, flare, store, keys, None, state_dir));
+
+    let now_ms = now_millis();
+    app.store.ingest(&Sample {
+        cluster: "sparks".into(),
+        at: now_ms,
+        nodes: vec![
+            SampleNode {
+                name: "spark-0".into(),
+                reachable: true,
+                error: None,
+                gpus: vec![],
+                groups: vec![make_sample_group("grp-old", "l-old", "Model-Old", 0, 0)],
+            },
+            SampleNode {
+                name: "spark-1".into(),
+                reachable: true,
+                error: None,
+                gpus: vec![],
+                groups: vec![make_sample_group("grp-fresh", "l-fresh", "Model-Fresh", 0, 0)],
+            },
+        ],
+    });
+    app.store.set_group_activity_timestamps_for_test(
+        "grp-old",
+        now_ms.saturating_sub(600_000),
+        now_ms.saturating_sub(300_000),
+    );
+    app.store.set_group_activity_timestamps_for_test(
+        "grp-fresh",
+        now_ms.saturating_sub(600_000),
+        now_ms.saturating_sub(5_000),
+    );
+
+    // Background watcher: when grp-old stops, ingest a sample reflecting grp-old stopped and grp-new serving.
+    let store_bg = app.store.clone();
+    let marker_bg = stopped_marker.clone();
+    let bg = tokio::spawn(async move {
+        for _ in 0..80 {
+            if marker_bg.exists() {
+                let t = now_millis();
+                store_bg.ingest(&Sample {
+                    cluster: "sparks".into(),
+                    at: t,
+                    nodes: vec![
+                        SampleNode {
+                            name: "spark-0".into(),
+                            reachable: true,
+                            error: None,
+                            gpus: vec![],
+                            groups: vec![],
+                        },
+                        SampleNode {
+                            name: "spark-1".into(),
+                            reachable: true,
+                            error: None,
+                            gpus: vec![],
+                            groups: vec![make_sample_group(
+                                "grp-fresh",
+                                "l-fresh",
+                                "Model-Fresh",
+                                0,
+                                0,
+                            )],
+                        },
+                        SampleNode {
+                            name: "spark-2".into(),
+                            reachable: true,
+                            error: None,
+                            gpus: vec![],
+                            groups: vec![make_sample_group(
+                                "grp-new",
+                                "l-new",
+                                "Model-New",
+                                0,
+                                0,
+                            )],
+                        },
+                    ],
+                });
+                store_bg.set_group_url_hint("grp-new".into(), "http://127.0.0.1:8003".into());
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    });
+
+    let (tx, mut rx) = watch::channel(None);
+    let guard = InFlightSwapGuard {
+        slot: app.openai.in_flight_swap.clone(),
+        done_tx: tx,
+        finished: false,
+    };
+    run_hotswap_task_with_grace(
+        app.clone(),
+        "grp-new".into(),
+        Some("Model-New".into()),
+        "request",
+        "openai-hotswap",
+        Duration::from_secs(2),
+        guard,
+    )
+    .await;
+    let _ = bg.await;
+
+    assert_eq!(rx.borrow_and_update().clone(), Some(SwapOutcome::Ready));
+    assert_eq!(app.openai.hotswap_counters().lru_evictions, 1);
+    let log_text = std::fs::read_to_string(&cmd_log).unwrap_or_default();
+    assert!(
+        log_text.contains("stop grp-old"),
+        "expected LRU stop of grp-old in log: {log_text}"
+    );
+    assert!(
+        !log_text.contains("stop grp-fresh"),
+        "must not evict fresher grp-fresh: {log_text}"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

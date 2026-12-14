@@ -48,7 +48,10 @@ use self::hotswap::{
     resolve_policy_warm,
 };
 #[cfg(test)]
-use self::hotswap::{IdleReturnTickOutcome, idle_return_tick, run_hotswap_task_with_grace};
+use self::hotswap::{
+    IdleReturnTickOutcome, IdleUnloadTickOutcome, idle_return_tick, idle_unload_tick,
+    run_hotswap_task_with_grace,
+};
 #[cfg(test)]
 use self::models::build_model_info_object;
 use self::models::{
@@ -109,6 +112,8 @@ pub struct HotswapCounters {
     pub timed_out: u64,
     pub late_succeeded: u64,
     pub idle_returns: u64,
+    pub idle_unloads: u64,
+    pub lru_evictions: u64,
 }
 
 struct OrbitAddrCache {
@@ -139,6 +144,8 @@ pub struct OpenAiRouterState {
     hotswaps_timed_out: AtomicU64,
     hotswaps_late_succeeded: AtomicU64,
     idle_returns_total: AtomicU64,
+    idle_unloads_total: AtomicU64,
+    lru_evictions_total: AtomicU64,
 }
 
 impl Default for OpenAiRouterState {
@@ -163,6 +170,8 @@ impl Default for OpenAiRouterState {
             hotswaps_timed_out: AtomicU64::new(0),
             hotswaps_late_succeeded: AtomicU64::new(0),
             idle_returns_total: AtomicU64::new(0),
+            idle_unloads_total: AtomicU64::new(0),
+            lru_evictions_total: AtomicU64::new(0),
         }
     }
 }
@@ -187,6 +196,8 @@ impl OpenAiRouterState {
             timed_out: self.hotswaps_timed_out.load(Ordering::Relaxed),
             late_succeeded: self.hotswaps_late_succeeded.load(Ordering::Relaxed),
             idle_returns: self.idle_returns_total.load(Ordering::Relaxed),
+            idle_unloads: self.idle_unloads_total.load(Ordering::Relaxed),
+            lru_evictions: self.lru_evictions_total.load(Ordering::Relaxed),
         }
     }
 
@@ -448,6 +459,23 @@ impl OpenAiRouterState {
             "idle_return_group".into(),
             json!(hs.effective_idle_return_group_with_saved(saved_names.as_ref())),
         );
+        let now_ms = now_millis();
+        let group_idle_seconds: BTreeMap<String, u64> = app
+            .store
+            .running_groups_activity()
+            .into_iter()
+            .filter(|g| g.serving)
+            .map(|g| {
+                let idle_s = now_ms.saturating_sub(g.last_activity_ms) / 1000;
+                (g.group, idle_s)
+            })
+            .collect();
+        let persisted_models_count = app.store.persisted_models_snapshot().len();
+        hotswap_json.insert("group_idle_seconds".into(), json!(group_idle_seconds));
+        hotswap_json.insert(
+            "persisted_models_count".into(),
+            json!(persisted_models_count),
+        );
         hotswap_json.insert("active_swap".into(), json!(active_swap));
         hotswap_json.insert("last_swap_group".into(), json!(last_swap_group));
         hotswap_json.insert("last_swap_at".into(), json!(last_swap_at));
@@ -461,6 +489,8 @@ impl OpenAiRouterState {
                 "timed_out": hc.timed_out,
                 "late_succeeded": hc.late_succeeded,
                 "idle_returns": hc.idle_returns,
+                "idle_unloads": hc.idle_unloads,
+                "lru_evictions": hc.lru_evictions,
             }),
         );
         json!({

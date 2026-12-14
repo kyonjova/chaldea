@@ -571,6 +571,8 @@ impl SelfMetricsSnapshot {
             ("timed_out", hc.timed_out),
             ("late_succeeded", hc.late_succeeded),
             ("idle_return", hc.idle_returns),
+            ("idle_unload", hc.idle_unloads),
+            ("lru_evict", hc.lru_evictions),
         ] {
             let _ = writeln!(
                 out,
@@ -684,6 +686,8 @@ impl SelfMetricsSnapshot {
                     "timed_out": self.live.openai_hotswaps.timed_out,
                     "late_succeeded": self.live.openai_hotswaps.late_succeeded,
                     "idle_returns": self.live.openai_hotswaps.idle_returns,
+                    "idle_unloads": self.live.openai_hotswaps.idle_unloads,
+                    "lru_evictions": self.live.openai_hotswaps.lru_evictions,
                 },
             },
             "api_keys": {
@@ -1477,6 +1481,8 @@ mod tests {
                 timed_out: 1,
                 late_succeeded: 1,
                 idle_returns: 1,
+                idle_unloads: 2,
+                lru_evictions: 1,
             },
             api_keys_configured: 4,
             api_keys_active: 3,
