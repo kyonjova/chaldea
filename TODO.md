@@ -100,6 +100,16 @@ Fleet Maintenance + Doctor/Tools/Audit/Config, and `Dockerfile` +
       (rather than `enable --now`, which leaves an already-active daemon
       serving the old in-memory cert) plus refresh Aurora's `ca.crt` mount
       whenever certificates are rotated.
+- [ ] **Expand `chaldea init`, `chaldea doctor`, and `chaldea config` for newer
+      settings & `:7979` OpenAI keygen:** Add interactive setup, config-TUI
+      editing, and doctor health/validation checks for `[openai]`,
+      `[openai.hotswap]` (including `include_saved_groups`, `exclude_groups`,
+      `idle_unload_minutes`, `max_loaded_groups`, `idle_return_group`),
+      `[[gateway_hook]]`, `[quiet_hours]`, `[ups]`, `[flare_update]`, and
+      `[[service]]` (`kind = "tcp"`, `stop_on_quiet_hours`), plus a built-in
+      inference key generator (e.g. `chaldea openai keygen` / `init` prompt)
+      that generates and wires the `:7979` Bearer key cleanly into a `0600`
+      env file or `uplink.toml`.
 - [x] Operation, benchmark, and audit live SSE streams (`GET /api/operation/stream`,
       `GET /api/benchmark/stream`, `GET /api/audit/stream?category=...`) plus
       `GET /api/audit` category/event filtering.
