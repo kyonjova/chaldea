@@ -134,9 +134,6 @@
 					(flareParity.remote.diffusion_recipes_branch ?? '') === effectiveFlareDiffusionBranch)
 		)
 	);
-	let flareRemoteMatchesTarget = $derived(
-		flareCoreTargetMatches && flareRecipesTargetMatches && flareDiffusionTargetMatches
-	);
 
 	function applyUpstreamMainOneRun() {
 		flareRepoUrlOverride = UPSTREAM_FLARE_REPO_URL;
@@ -735,7 +732,6 @@
 			{#if flareParity}
 				<FlareParityTable
 					parity={flareParity}
-					remoteMatchesTarget={flareRemoteMatchesTarget}
 					targetChangedSummary={[
 						!flareCoreTargetMatches
 							? `core ${effectiveFlareCoreRepo.replace(/^https:\/\/github\.com\//, '')}@${effectiveFlareCoreBranch}`

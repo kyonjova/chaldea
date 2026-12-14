@@ -6,6 +6,7 @@ import path from 'node:path';
 import {
 	MISSING_ADDRESS_HEADER_IP,
 	checkAuthRateLimit,
+	enforceAuthPostPrelude,
 	getClientIp,
 	isSetupRequired,
 	recordAuthAuditEvent,
@@ -312,6 +313,95 @@ test('H5: concurrent registerFirstAdmin allows strictly one winner via O_EXCL', 
 		else process.env.AURORA_ADMIN_EMAIL = prevEmail;
 		if (prevPass === undefined) delete process.env.AURORA_ADMIN_PASSWORD;
 		else process.env.AURORA_ADMIN_PASSWORD = prevPass;
+		fs.rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+test('enforceAuthPostPrelude unifies missing-XFF 400, invalid JSON 400, and 429 Retry-After across login & setup', async () => {
+	const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'aurora-prelude-test-'));
+	const prevDataDir = process.env.AURORA_DATA_DIR;
+	const prevAddrHeader = process.env.ADDRESS_HEADER;
+	const prevXffDepth = process.env.XFF_DEPTH;
+	try {
+		process.env.AURORA_DATA_DIR = dir;
+		process.env.ADDRESS_HEADER = 'x-forwarded-for';
+		process.env.XFF_DEPTH = '2';
+		resetAuthStateForTests();
+
+		// Short XFF returns 400 with unified message for both setup and login without touching body.
+		for (const kind of ['setup', 'login'] as const) {
+			const shortXffEvent = {
+				getClientAddress() {
+					return '198.51.100.1';
+				},
+				request: new Request(`http://aurora.local/api/auth/${kind}`, {
+					method: 'POST',
+					headers: { 'x-forwarded-for': '198.51.100.1' },
+					body: 'not-even-json'
+				})
+			} as unknown as Parameters<typeof enforceAuthPostPrelude>[0];
+			const res = await enforceAuthPostPrelude(shortXffEvent, kind);
+			assert.equal(res.ok, false);
+			if (!res.ok) {
+				assert.equal(res.response.status, 400);
+				const payload = (await res.response.json()) as { error: string };
+				assert.match(payload.error, /XFF_DEPTH/);
+			}
+		}
+
+		// Direct mode: invalid JSON returns 400, valid JSON returns normalized credentials,
+		// and locked-out IP returns 429 with Retry-After.
+		delete process.env.ADDRESS_HEADER;
+		delete process.env.XFF_DEPTH;
+		resetAuthStateForTests();
+
+		const mkDirect = (body: string, ip = '192.0.2.42') =>
+			({
+				getClientAddress: () => ip,
+				request: new Request('http://aurora.local/api/auth/login', {
+					method: 'POST',
+					headers: { 'Content-Type': 'application/json' },
+					body
+				})
+			}) as unknown as Parameters<typeof enforceAuthPostPrelude>[0];
+
+		const badJson = await enforceAuthPostPrelude(mkDirect('{broken'), 'login');
+		assert.equal(badJson.ok, false);
+		if (!badJson.ok) {
+			assert.equal(badJson.response.status, 400);
+			const payload = (await badJson.response.json()) as { error: string };
+			assert.equal(payload.error, 'Invalid JSON body');
+		}
+
+		const valid = await enforceAuthPostPrelude(
+			mkDirect(JSON.stringify({ email: 'ops@chaldea.local', password: 'secret' })),
+			'login'
+		);
+		assert.equal(valid.ok, true);
+		if (valid.ok) {
+			assert.equal(valid.ip, '192.0.2.42');
+			assert.equal(valid.email, 'ops@chaldea.local');
+			assert.equal(valid.password, 'secret');
+		}
+
+		for (let i = 0; i < 5; i++) recordAuthFailure('192.0.2.88');
+		const limited = await enforceAuthPostPrelude(
+			mkDirect(JSON.stringify({ email: 'ops@chaldea.local', password: 'secret' }), '192.0.2.88'),
+			'login'
+		);
+		assert.equal(limited.ok, false);
+		if (!limited.ok) {
+			assert.equal(limited.response.status, 429);
+			assert.ok(Number(limited.response.headers.get('Retry-After')) >= 1);
+		}
+	} finally {
+		resetAuthStateForTests();
+		if (prevDataDir === undefined) delete process.env.AURORA_DATA_DIR;
+		else process.env.AURORA_DATA_DIR = prevDataDir;
+		if (prevAddrHeader === undefined) delete process.env.ADDRESS_HEADER;
+		else process.env.ADDRESS_HEADER = prevAddrHeader;
+		if (prevXffDepth === undefined) delete process.env.XFF_DEPTH;
+		else process.env.XFF_DEPTH = prevXffDepth;
 		fs.rmSync(dir, { recursive: true, force: true });
 	}
 });

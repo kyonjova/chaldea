@@ -196,9 +196,9 @@ class ClusterStore {
 				return;
 			}
 			if (document.visibilityState === 'visible') {
-				const awayMs = this.hiddenAt !== null ? Date.now() - this.hiddenAt : 0;
+				const stale = this.hiddenAt === null || Date.now() - this.hiddenAt > 15_000;
 				this.hiddenAt = null;
-				if (awayMs > 15_000 || !this.connected) {
+				if (stale || !this.connected) {
 					void this.refreshAll();
 				} else {
 					void this.refreshGroups();

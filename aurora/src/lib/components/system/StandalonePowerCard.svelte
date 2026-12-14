@@ -7,10 +7,12 @@
 	let {
 		fleetNodeNames,
 		disabled = false,
+		busy = $bindable(false),
 		onJob
 	}: {
 		fleetNodeNames: string[];
 		disabled?: boolean;
+		busy?: boolean;
 		onJob: (job: MaintenanceJob) => void;
 	} = $props();
 
@@ -18,7 +20,6 @@
 	let powerTargetAll = $state(true);
 	let powerSelectedNodes = $state<string[]>([]);
 	let powerConfirmAction = $state<'reboot' | 'shutdown' | null>(null);
-	let busy = $state(false);
 
 	let isBlocked = $derived(busy || disabled);
 

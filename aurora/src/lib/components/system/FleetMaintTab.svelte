@@ -26,6 +26,8 @@
 	// Maintenance & Fleet Power state
 	let maintJob = $state<MaintenanceJob | null>(null);
 	let maintBusy = $state(false);
+	let standalonePowerBusy = $state(false);
+	let anyMaintBusy = $derived(maintBusy || standalonePowerBusy);
 	let forceUpdate = $state(false);
 	let gateConfirmShutdown = $state(false);
 	let mobileMaintNode = $state<string>('');
@@ -425,8 +427,9 @@
 					{#if maintActive}
 						<button
 							type="button"
-							class="inline-flex min-h-10 items-center gap-1.5 rounded-xl border px-3.5 text-xs font-semibold"
+							class="inline-flex min-h-10 items-center gap-1.5 rounded-xl border px-3.5 text-xs font-semibold disabled:opacity-45"
 							style="border-color: var(--c-crimson); color: var(--c-crimson)"
+							disabled={anyMaintBusy}
 							onclick={cancelMaintenance}
 						>
 							<Square class="h-3.5 w-3.5" /> Cancel
@@ -436,7 +439,7 @@
 							type="button"
 							class="inline-flex min-h-10 items-center gap-1.5 rounded-xl px-4 text-xs font-semibold transition hover:brightness-110 disabled:opacity-45"
 							style="background: var(--c-accent); color: var(--c-bg)"
-							disabled={maintBusy}
+							disabled={anyMaintBusy}
 							onclick={startMaintenanceUpdate}
 						>
 							<Play class="h-3.5 w-3.5" />
@@ -487,7 +490,7 @@
 							type="button"
 							class="min-h-10 rounded-xl border px-3.5 text-xs font-medium transition hover:bg-white/5"
 							style="border-color: var(--c-border); color: var(--c-text)"
-							disabled={maintBusy}
+							disabled={anyMaintBusy}
 							onclick={dismissReboot}
 						>
 							Dismiss (Keep Online)
@@ -496,7 +499,7 @@
 							type="button"
 							class="inline-flex min-h-10 items-center gap-1.5 rounded-xl px-4 text-xs font-semibold transition hover:brightness-110"
 							style="background: var(--c-amber); color: var(--c-bg)"
-							disabled={maintBusy}
+							disabled={anyMaintBusy}
 							onclick={confirmReboot}
 						>
 							<Power class="h-3.5 w-3.5" />
@@ -508,7 +511,7 @@
 							confirmLabel="Confirm Shutdown"
 							tone="crimson"
 							sizeClass="min-h-10"
-							disabled={maintBusy}
+							disabled={anyMaintBusy}
 							onconfirm={confirmPostUpgradeShutdown}
 						>
 							{#snippet icon()}<Power class="h-3.5 w-3.5" />{/snippet}
@@ -522,6 +525,7 @@
 
 	<StandalonePowerCard
 		{fleetNodeNames}
+		bind:busy={standalonePowerBusy}
 		disabled={maintBusy || maintActive || maintJob?.state === 'awaiting_reboot'}
 		onJob={(job) => (maintJob = job)}
 	/>

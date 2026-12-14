@@ -1,5 +1,5 @@
 <script lang="ts">
-	import { onDestroy, onMount } from 'svelte';
+	import { onDestroy, onMount, untrack } from 'svelte';
 	import {
 		Boxes,
 		ExternalLink,
@@ -57,14 +57,17 @@
 		}
 	});
 
-	// Keep list synced with 1 Hz SSE service updates (including empty lists after deleting last service).
+	// Keep list synced with 1 Hz SSE service updates without replaying stale snapshots on refresh completion.
 	$effect(() => {
 		const fromSample = cluster.sample?.services;
-		if (fromSample !== undefined && !refreshing) {
-			services = fromSample;
-			loaded = true;
-			loading = false;
-		}
+		if (fromSample === undefined) return;
+		untrack(() => {
+			if (refreshTimer === null && !refreshing) {
+				services = fromSample;
+				loaded = true;
+				loading = false;
+			}
+		});
 	});
 
 	let groupedByNode = $derived.by(() => {

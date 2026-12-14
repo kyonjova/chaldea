@@ -1,5 +1,5 @@
 <script lang="ts">
-	import type { Snippet } from 'svelte';
+	import { untrack, type Snippet } from 'svelte';
 
 	type ButtonTone = 'ok' | 'amber' | 'crimson' | 'cyan';
 
@@ -42,6 +42,16 @@
 				: `border-color: var(--c-${resolvedIdleTone}); color: var(--c-${resolvedIdleTone})`
 	);
 	let confirmStyle = $derived(`background: var(--c-${tone}); color: var(--c-bg)`);
+	let isConfirmDisabled = $derived(confirmDisabled ?? disabled);
+
+	// Auto-disarm if confirming becomes impossible while armed (e.g. workloads stop mid-prompt).
+	$effect(() => {
+		if (isConfirmDisabled && armed) {
+			untrack(() => {
+				armed = false;
+			});
+		}
+	});
 </script>
 
 {#if armed}
@@ -50,7 +60,8 @@
 			type="button"
 			class="inline-flex {sizeClass} items-center gap-1.5 rounded-xl px-3.5 text-xs font-semibold transition hover:brightness-110 disabled:opacity-45"
 			style={confirmStyle}
-			disabled={confirmDisabled ?? disabled}
+			disabled={isConfirmDisabled}
+			{title}
 			onclick={onconfirm}
 		>
 			{@render icon?.()}
@@ -60,7 +71,6 @@
 			type="button"
 			class="{sizeClass} rounded-xl border px-3 text-xs font-medium"
 			style="border-color: var(--c-border); color: var(--c-muted)"
-			disabled={confirmDisabled ?? false}
 			onclick={() => (armed = false)}
 		>
 			Cancel

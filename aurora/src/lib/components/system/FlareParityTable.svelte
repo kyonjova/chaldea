@@ -4,12 +4,10 @@
 
 	let {
 		parity,
-		remoteMatchesTarget,
 		targetChangedSummary,
 		showDiffusionCol
 	}: {
 		parity: FlareParityReport;
-		remoteMatchesTarget: boolean;
 		targetChangedSummary: string;
 		showDiffusionCol: boolean;
 	} = $props();
@@ -25,7 +23,7 @@
 </script>
 
 <!-- Fleet Parity Summary Table -->
-{#if parity.remote && remoteMatchesTarget}
+{#if parity.remote && !targetChangedSummary}
 	{@const rem = parity.remote}
 	<div
 		class="flex flex-wrap items-center gap-x-4 gap-y-1.5 rounded-xl border px-3 py-2 font-mono text-[11px]"

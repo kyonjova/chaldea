@@ -149,25 +149,33 @@ async function runNutDialog(
 	});
 }
 
+function emptyUps(
+	connection_state: UpsReadingInfo['connection_state'],
+	status_label: string,
+	error: string
+): UpsReadingInfo {
+	return {
+		connection_state,
+		raw_status: '',
+		status_label,
+		on_line: false,
+		on_battery: false,
+		low_battery: false,
+		battery_charge: null,
+		battery_runtime_secs: null,
+		load_pct: null,
+		realpower_nominal_w: null,
+		estimated_load_w: null,
+		input_voltage: null,
+		output_voltage: null,
+		model: null,
+		error
+	};
+}
+
 export async function nutListVars(host: string, port: number, upsName: string): Promise<UpsReadingInfo> {
 	if (!SAFE_TOKEN_RE.test(upsName)) {
-		return {
-			connection_state: 'unreachable',
-			raw_status: '',
-			status_label: 'Invalid UPS Name',
-			on_line: false,
-			on_battery: false,
-			low_battery: false,
-			battery_charge: null,
-			battery_runtime_secs: null,
-			load_pct: null,
-			realpower_nominal_w: null,
-			estimated_load_w: null,
-			input_voltage: null,
-			output_voltage: null,
-			model: null,
-			error: `invalid UPS name '${upsName}'`
-		};
+		return emptyUps('unreachable', 'Invalid UPS Name', `invalid UPS name '${upsName}'`);
 	}
 	try {
 		const lines = await runNutDialog(
@@ -180,23 +188,11 @@ export async function nutListVars(host: string, port: number, upsName: string): 
 		if (errLine) {
 			const code = errLine.slice(4).trim();
 			if (code.toUpperCase() === 'DATA-STALE') {
-				return {
-					connection_state: 'stale',
-					raw_status: '',
-					status_label: 'Reconnecting (Data Stale)',
-					on_line: false,
-					on_battery: false,
-					low_battery: false,
-					battery_charge: null,
-					battery_runtime_secs: null,
-					load_pct: null,
-					realpower_nominal_w: null,
-					estimated_load_w: null,
-					input_voltage: null,
-					output_voltage: null,
-					model: null,
-					error: 'NUT reported DATA-STALE (USB HID reconnecting)'
-				};
+				return emptyUps(
+					'stale',
+					'Reconnecting (Data Stale)',
+					'NUT reported DATA-STALE (USB HID reconnecting)'
+				);
 			}
 			throw new Error(`NUT error: ${code}`);
 		}
@@ -224,23 +220,11 @@ export async function nutListVars(host: string, port: number, upsName: string): 
 		}
 		return parseNutVars(vars);
 	} catch (err) {
-		return {
-			connection_state: 'unreachable',
-			raw_status: '',
-			status_label: 'Unreachable',
-			on_line: false,
-			on_battery: false,
-			low_battery: false,
-			battery_charge: null,
-			battery_runtime_secs: null,
-			load_pct: null,
-			realpower_nominal_w: null,
-			estimated_load_w: null,
-			input_voltage: null,
-			output_voltage: null,
-			model: null,
-			error: err instanceof Error ? err.message : String(err)
-		};
+		return emptyUps(
+			'unreachable',
+			'Unreachable',
+			err instanceof Error ? err.message : String(err)
+		);
 	}
 }
 

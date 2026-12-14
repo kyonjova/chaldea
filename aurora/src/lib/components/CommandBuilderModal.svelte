@@ -73,7 +73,9 @@
 
 	// Third-Party Publisher Trust inspection & explicit operator approval
 	let trustInfo = $state<CoreTrustInfo | null>(null);
+	let trustFor = $state<string | null>(null);
 	let approveThirdParty = $state(false);
+	let activeTrust = $derived(trustInfo && trustFor === core.trim() ? trustInfo : null);
 
 	// Verify / README inspector state
 	let verifying = $state(false);
@@ -84,8 +86,10 @@
 	let dryRunOutput = $state<string | null>(null);
 	let error = $state<string | null>(null);
 	let busy = $state(false);
+	let portTouched = $state(false);
 
 	let allNodes = $derived(cluster.sortedNodes.map(([n]) => n));
+	let nodeCount = $derived(cluster.sortedNodes.length);
 	let wasOpen = false;
 	let trustSeq = 0;
 
@@ -123,6 +127,7 @@
 			verifiedNote = null;
 			dryRunOutput = null;
 			preview = null;
+			portTouched = false;
 			void loadDownloadedCores();
 		});
 	});
@@ -130,7 +135,7 @@
 	// Refresh placement suggestions whenever TP changes while the modal is open.
 	$effect(() => {
 		if (!open) return;
-		const tp = Math.max(1, selectedNodes.length || allNodes.length || 1);
+		const tp = Math.max(1, selectedNodes.length || nodeCount || 1);
 		untrack(() => {
 			void loadPlacements(tp);
 		});
@@ -180,14 +185,17 @@
 
 	async function checkCoreTrust(corePath: string) {
 		const seq = ++trustSeq;
+		const trimmed = corePath.trim();
 		trustInfo = null;
+		trustFor = null;
 		approveThirdParty = false;
-		if (!corePath.trim()) return;
+		if (!trimmed) return;
 		const info = await fetchJsonOrNull<CoreTrustInfo>(
-			`/api/cores/inspect-trust?core=${encodeURIComponent(corePath.trim())}`
+			`/api/cores/inspect-trust?core=${encodeURIComponent(trimmed)}`
 		);
 		if (seq === trustSeq) {
 			trustInfo = info;
+			trustFor = trimmed;
 		}
 	}
 
@@ -267,7 +275,7 @@
 		const data = await fetchJsonOrNull<PlacementsResponse>(`/api/cluster/placements?tp=${tp}`);
 		if (data) {
 			placements = data;
-			if (placements.placements[0]?.port_suggestion) {
+			if (!portTouched && placements.placements[0]?.port_suggestion) {
 				port = placements.placements[0].port_suggestion;
 			}
 		}
@@ -303,11 +311,11 @@
 			embedding_table_resident_scales: engramStorage ? engramResidentScales : null,
 			lossless_kv_compression: kvCodec || null,
 			memory_limit: memoryLimit.trim() || null,
-			publisher_keys: trustInfo?.publisher_keys_path ?? null,
+			publisher_keys: activeTrust?.publisher_keys_path ?? null,
 			approve_publisher:
-				trustInfo?.needs_approval && approveThirdParty ? (trustInfo.namespace ?? null) : null,
+				activeTrust?.needs_approval && approveThirdParty ? (activeTrust.namespace ?? null) : null,
 			approve_key_fingerprint:
-				trustInfo?.needs_approval && approveThirdParty ? (trustInfo.fingerprint ?? null) : null,
+				activeTrust?.needs_approval && approveThirdParty ? (activeTrust.fingerprint ?? null) : null,
 			extra_args: extraArgs
 		};
 	}
@@ -487,8 +495,8 @@
 						</div>
 					{/if}
 
-					{#if trustInfo?.capabilities}
-						{@const caps = trustInfo.capabilities}
+					{#if activeTrust?.capabilities}
+						{@const caps = activeTrust.capabilities}
 						<div class="flex flex-wrap items-center gap-1.5 font-mono text-[11px]" style="color: var(--c-subtext)">
 							<span
 								class="rounded-full px-2 py-0.5 text-[10px] font-semibold uppercase"
@@ -512,7 +520,7 @@
 						</div>
 					{/if}
 
-					{#if trustInfo?.needs_approval}
+					{#if activeTrust?.needs_approval}
 						<div
 							class="space-y-2 rounded-xl border p-3 text-[11px]"
 							style="background: color-mix(in srgb, var(--c-amber) 10%, var(--c-surface)); border-color: var(--c-amber)"
@@ -522,9 +530,9 @@
 								<span>Third-Party Publisher Requires Trust Approval</span>
 							</div>
 							<div class="space-y-0.5 font-mono" style="color: var(--c-subtext)">
-								{#if trustInfo.publisher}<div>Publisher: <strong style="color: var(--c-text)">{trustInfo.publisher}</strong> {#if trustInfo.namespace}({trustInfo.namespace}){/if}</div>{/if}
-								{#if trustInfo.fingerprint}<div class="break-all">Key: {trustInfo.fingerprint}</div>{/if}
-								{#if trustInfo.license}<div>License: {trustInfo.license}</div>{/if}
+								{#if activeTrust.publisher}<div>Publisher: <strong style="color: var(--c-text)">{activeTrust.publisher}</strong> {#if activeTrust.namespace}({activeTrust.namespace}){/if}</div>{/if}
+								{#if activeTrust.fingerprint}<div class="break-all">Key: {activeTrust.fingerprint}</div>{/if}
+								{#if activeTrust.license}<div>License: {activeTrust.license}</div>{/if}
 							</div>
 							<label class="flex cursor-pointer items-center gap-2 pt-0.5 font-semibold select-none" style="color: var(--c-text)">
 								<input type="checkbox" bind:checked={approveThirdParty} class="accent-[var(--c-amber)]" />
@@ -613,6 +621,7 @@
 							id="cb-port"
 							type="number"
 							bind:value={port}
+							oninput={() => (portTouched = true)}
 							class="min-h-9 w-full rounded-lg border px-2.5 font-mono outline-none"
 							style="background: var(--c-bg); border-color: var(--c-border); color: var(--c-text)"
 						/>

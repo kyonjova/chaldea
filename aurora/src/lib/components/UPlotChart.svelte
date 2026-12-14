@@ -44,7 +44,7 @@
 		];
 	}
 
-	function buildPlot() {
+	function buildPlot(yLo?: number, yHi?: number) {
 		if (!container || !uPlotCtor) return;
 		plot?.destroy();
 		plot = null;
@@ -61,10 +61,10 @@
 			scales: {
 				x: { time: true },
 				y:
-					yMin !== undefined || yMax !== undefined
+					yLo !== undefined || yHi !== undefined
 						? {
 								auto: false,
-								range: [yMin ?? 0, yMax ?? 100]
+								range: [yLo ?? 0, yHi ?? 100]
 							}
 						: {
 								auto: true,
@@ -131,31 +131,32 @@
 		};
 	});
 
+	let specSig = $derived(
+		specs
+			.map((s) => `${s.label}:${s.color}:${s.fill ?? ''}:${s.unit ?? ''}:${s.width ?? 2}`)
+			.join('|')
+	);
+
 	// Rebuild only when structural options (uPlot load, theme, dimensions, scale bounds, or specs)
-	// change — never on 1 Hz data ticks.
+	// change — never on 1 Hz data ticks (specSig is a string so Svelte value equality gates rebuilds).
 	$effect(() => {
 		const ctor = uPlotCtor;
 		const el = container;
-		const _themeName = cluster.activeTheme.name;
-		const _h = height;
-		const _yMin = yMin;
-		const _yMax = yMax;
-		const _sig = specs
-			.map((s) => `${s.label}:${s.color}:${s.fill ?? ''}:${s.unit ?? ''}:${s.width ?? 2}`)
-			.join('|');
-		void _yMin;
-		void _yMax;
-		void _sig;
-		if (ctor && el && _themeName && _h > 0) {
-			untrack(() => buildPlot());
+		const themeName = cluster.activeTheme.name;
+		const h = height;
+		const yLo = yMin;
+		const yHi = yMax;
+		void specSig;
+		if (ctor && el && themeName && h > 0) {
+			untrack(() => buildPlot(yLo, yHi));
 		}
 	});
 
 	// Fast Canvas redraw on 1 Hz data updates (including in-place mutated GroupSeries via historyVersion).
 	$effect(() => {
-		const _version = cluster.historyVersion;
+		void cluster.historyVersion;
 		const data = toAlignedData();
-		if (plot && _version >= 0) {
+		if (plot) {
 			plot.setData(data);
 		}
 	});

@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict';
 import net from 'node:net';
 import test from 'node:test';
-import { PowerController, nutListVars, nutRunInstCmd, parseNutVars } from './power.ts';
+import { nutListVars, nutRunInstCmd, parseNutVars } from './nut.ts';
+import { PowerController } from './power.ts';
 
 function startMockNutServer(handler: (line: string, socket: net.Socket) => void): Promise<{
 	port: number;
@@ -152,6 +153,12 @@ test('runNutDialog advances on OK <text> replies and PowerController blocks conc
 		const firstRes = await first;
 		assert.equal(firstRes.status, 409);
 		assert.equal(firstRes.body.code, 'uplink_online');
+
+		// A 409 preflight rejection must NOT burn the 30s wake cooldown.
+		const third = await ctrl.startWake({});
+		assert.equal(third.status, 409);
+		assert.equal(third.body.code, 'uplink_online');
+		assert.doesNotMatch(String(third.body.error), /30 seconds/);
 	} finally {
 		globalThis.fetch = origFetch;
 		if (origMock === undefined) delete process.env.AURORA_MOCK;

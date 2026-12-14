@@ -1,9 +1,9 @@
 <script lang="ts">
 	import { Copy, GripHorizontal, GripVertical, Square, Terminal, X } from '@lucide/svelte';
-	import { autoScroll as autoScrollAction } from '$lib/actions/autoScroll';
+	import { autoScroll } from '$lib/actions/autoScroll';
 	import { cluster } from '$lib/stores/cluster.svelte';
 
-	let autoScroll = $state(true);
+	let followTail = $state(true);
 
 	// Dynamic resizable height (mobile bottom sheet, in dvh %) and width (desktop right drawer, in px)
 	let mobileHeightPct = $state(52);
@@ -300,14 +300,14 @@
 			{/if}
 
 			<label class="flex cursor-pointer items-center gap-1.5 select-none" style="color: var(--c-muted)">
-				<input type="checkbox" bind:checked={autoScroll} class="accent-[var(--c-accent)]" />
+				<input type="checkbox" bind:checked={followTail} class="accent-[var(--c-accent)]" />
 				<span>Follow</span>
 			</label>
 		</div>
 
 		<!-- Log Output -->
 		<div
-			use:autoScrollAction={{ watch: activeLines.length, enabled: autoScroll }}
+			use:autoScroll={{ watch: activeLines.length, enabled: followTail }}
 			class="flex-1 overflow-y-auto p-3 font-mono text-[11.5px] leading-relaxed"
 			style="background: var(--c-bg); color: var(--c-subtext)"
 		>

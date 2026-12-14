@@ -2,10 +2,8 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import type { AuroraPowerJob, AuroraPowerStatus, AuroraPowerTargetInfo } from '../types';
 import { getDataDir, isMockMode } from './auth.ts';
-import { SAFE_TOKEN_RE, nutListVars, nutRunInstCmd, parseNutVars } from './nut.ts';
+import { SAFE_TOKEN_RE, nutListVars, nutRunInstCmd } from './nut.ts';
 import { uplinkApiKey, uplinkBaseUrl } from './uplink.ts';
-
-export { nutListVars, nutRunInstCmd, parseNutVars };
 
 const WAKE_COOLDOWN_MS = 30_000;
 
@@ -374,22 +372,34 @@ export class PowerController {
 		return false;
 	}
 
+	private async withStartLock(
+		cooldownError: string,
+		fn: () => Promise<{ status: number; body: Record<string, unknown> }>
+	): Promise<{ status: number; body: Record<string, unknown> }> {
+		if (this.startingJob || this.isJobActive()) {
+			return {
+				status: 409,
+				body: { error: 'a power wake/cycle job is already running', job: this.currentJob }
+			};
+		}
+		if (Date.now() - this.lastWakeAt < WAKE_COOLDOWN_MS) {
+			return { status: 409, body: { error: cooldownError } };
+		}
+		this.startingJob = true;
+		try {
+			return await fn();
+		} finally {
+			this.startingJob = false;
+		}
+	}
+
 	async startWake(opts: {
 		targetId?: string;
 		forceWhileOnline?: boolean;
 	}): Promise<{ status: number; body: Record<string, unknown> }> {
-		if (this.startingJob || this.isJobActive()) {
-			return { status: 409, body: { error: 'a power wake/cycle job is already running', job: this.currentJob } };
-		}
-		if (Date.now() - this.lastWakeAt < WAKE_COOLDOWN_MS) {
-			return { status: 409, body: { error: 'wait 30 seconds between UPS wake commands' } };
-		}
-		this.startingJob = true;
-		try {
-			return await this.startWakeUnlocked(opts);
-		} finally {
-			this.startingJob = false;
-		}
+		return this.withStartLock('wait 30 seconds between UPS wake commands', () =>
+			this.startWakeUnlocked(opts)
+		);
 	}
 
 	private async startWakeUnlocked(opts: {
@@ -494,18 +504,9 @@ export class PowerController {
 		forceShutdown?: boolean;
 		settleSeconds?: number;
 	}): Promise<{ status: number; body: Record<string, unknown> }> {
-		if (this.startingJob || this.isJobActive()) {
-			return { status: 409, body: { error: 'a power wake/cycle job is already running', job: this.currentJob } };
-		}
-		if (Date.now() - this.lastWakeAt < WAKE_COOLDOWN_MS) {
-			return { status: 409, body: { error: 'wait 30 seconds between UPS power-cycle commands' } };
-		}
-		this.startingJob = true;
-		try {
-			return await this.startGracefulCycleUnlocked(opts);
-		} finally {
-			this.startingJob = false;
-		}
+		return this.withStartLock('wait 30 seconds between UPS power-cycle commands', () =>
+			this.startGracefulCycleUnlocked(opts)
+		);
 	}
 
 	private async startGracefulCycleUnlocked(opts: {
