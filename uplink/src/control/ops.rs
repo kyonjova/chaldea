@@ -308,6 +308,14 @@ where
         if running(&ls, name) {
             return Err(Refusal::AlreadyRunning(name.to_owned()).into());
         }
+        if let Some(ign_node) = app.catalog.ignition.active_node()
+            && (saved.nodes.is_empty() || saved.nodes.iter().any(|n| n == &ign_node))
+        {
+            return Err(Refusal::State(format!(
+                "node '{ign_node}' is currently running an Ignition core build; wait for it to finish or cancel it first"
+            ))
+            .into());
+        }
         let mut stops = holders(&ls, &saved.nodes);
         if kind == OperationKind::Start && !stops.is_empty() {
             return Err(Refusal::Held {
@@ -854,6 +862,13 @@ pub async fn launch_custom(
     }
     app.invalidate().await;
     let ls = app.ls().await.map_err(|e| Refusal::BadRequest(e.0))?;
+    if let Some(ign_node) = app.catalog.ignition.active_node()
+        && (built.nodes.is_empty() || built.nodes.iter().any(|n| n == &ign_node))
+    {
+        return Err(Refusal::State(format!(
+            "node '{ign_node}' is currently running an Ignition core build; wait for it to finish or cancel it first"
+        )));
+    }
     let held = holders(&ls, &built.nodes);
     let explicit_name = spec
         .name

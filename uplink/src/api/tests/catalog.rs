@@ -1267,3 +1267,271 @@ async fn phase35_start_only_service_does_not_block_maintenance_and_relocate_retu
     svc_srv.abort();
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn ignition_validate_help_build_cancel_and_busy_node_guard() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = std::env::temp_dir().join(format!(
+        "chaldea-ignition-api-{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    let models_dir = dir.join("models");
+    let recipes_repo = dir.join("recipes-main");
+    let recipe_dir = recipes_repo.join("hyperflare_recipes/recipes/qwen38");
+    let state_dir = dir.join("state");
+    std::fs::create_dir_all(&models_dir).unwrap();
+    std::fs::create_dir_all(&recipe_dir).unwrap();
+    std::fs::create_dir_all(&state_dir).unwrap();
+
+    // Seed one local TP1 recipe in a local recipe source (no network needed).
+    std::fs::write(
+        recipe_dir.join("recipe.py"),
+        r#"
+Recipe(
+    name="qwen3.8-27b",
+    served_model_name="Qwen3.8-27B",
+    context=131072,
+    ranks={1: None},
+    checkpoints=[
+        Checkpoint(
+            alias="qwen3.8-27b",
+            repository="Qwen/Qwen3.8-27B",
+            revision="abc12345",
+            stored_bytes=18 << 30,
+            device_bytes=20 << 30,
+        )
+    ],
+)
+"#,
+    )
+    .unwrap();
+
+    let local_node = crate::sys::hostname_short();
+    let running_flag = dir.join("node-busy.flag");
+    let fake_flare = dir.join("fake-flare.sh");
+    let flare_script = format!(
+        r#"#!/bin/sh
+if [ "$1" = "orbit" ] && [ "$2" = "ls" ]; then
+  if [ -f "{busy}" ]; then
+    echo '{{"cluster":"sparks","saved":[{{"name":"grp-a","core":"c1","state":"running","nodes":["{node}"]}}],"nodes":[{{"name":"{node}","reachable":true,"groups":[{{"id":"l1","name":"grp-a","rank":0,"running":true,"exit":null,"uptime_seconds":10,"model":"M"}}]}}]}}'
+  else
+    echo '{{"cluster":"sparks","saved":[{{"name":"grp-a","core":"c1","state":"stopped","nodes":["{node}"]}}],"nodes":[{{"name":"{node}","reachable":true,"groups":[]}}]}}'
+  fi
+  exit 0
+fi
+if [ "$1" = "orbit" ] && [ "$2" = "status" ]; then
+  echo '{{"cluster":"sparks","nodes":[{{"name":"{node}","reachable":true,"free_bytes":500000000000}}]}}'
+  exit 0
+fi
+if [ "$1" = "orbit" ] && [ "$2" = "cores" ]; then
+  echo '{{"cluster":"sparks","nodes":[{{"name":"{node}","reachable":true,"free_bytes":500000000000,"cores":[]}}]}}'
+  exit 0
+fi
+exit 0
+"#,
+        busy = running_flag.display(),
+        node = local_node,
+    );
+    std::fs::write(&fake_flare, flare_script).unwrap();
+    let mut fp = std::fs::metadata(&fake_flare).unwrap().permissions();
+    fp.set_mode(0o755);
+    std::fs::set_permissions(&fake_flare, fp).unwrap();
+
+    // Fake ignition binary supporting `--help`, fast success, and slow sleep for cancel test.
+    let slow_flag = dir.join("slow.flag");
+    let fake_ignition = dir.join("fake-ignition.sh");
+    let ign_script = format!(
+        r#"#!/bin/sh
+for arg in "$@"; do
+  if [ "$arg" = "--help" ]; then
+    echo "usage: ignition export $2 [--mtp-draft-tokens N]"
+    exit 0
+  fi
+done
+echo "phase 1: loading $2"
+if [ -f "{slow}" ]; then
+  sleep 30
+fi
+echo "phase 2: exported $2"
+exit 0
+"#,
+        slow = slow_flag.display()
+    );
+    std::fs::write(&fake_ignition, ign_script).unwrap();
+    let mut ip = std::fs::metadata(&fake_ignition).unwrap().permissions();
+    ip.set_mode(0o755);
+    std::fs::set_permissions(&fake_ignition, ip).unwrap();
+
+    let store = Arc::new(Store::new());
+    store.ingest(&crate::flare::Sample {
+        cluster: "sparks".into(),
+        at: 1000,
+        nodes: vec![crate::flare::SampleNode {
+            name: local_node.clone(),
+            reachable: true,
+            error: None,
+            gpus: vec![crate::flare::Gpu {
+                index: 0,
+                name: "GB10".into(),
+                revision: "gb10".into(),
+                memory_total: 128u64 << 30,
+                memory_free: 124u64 << 30,
+                utilization: Some(0),
+                memory_utilization: None,
+                temperature: Some(35),
+                clock_mhz: None,
+                group: None,
+                integrated: Some(true),
+            }],
+            groups: Vec::new(),
+        }],
+    });
+
+    let ta = TestApp::builder("ignition-api")
+        .dir(state_dir.clone())
+        .state_dir(state_dir.clone())
+        .scoped_key("reader", KeyScope::Read)
+        .scoped_key("admin", KeyScope::Admin)
+        .store(store)
+        .flare(Flare::cli(fake_flare, Some("sparks".into()), Vec::new()))
+        .with_config(|cfg| {
+            cfg.catalog.models_dir = models_dir.clone();
+            cfg.catalog.recipes = vec![crate::config::RecipeSourceConfig {
+                name: "main".into(),
+                repo: None,
+                branch: "main".into(),
+                local_path: Some(recipes_repo.clone()),
+                baseline: Some(true),
+            }];
+            cfg.topology.nodes = vec![local_node.clone()];
+        })
+        .build();
+    ta.app
+        .catalog
+        .ignition
+        .set_bin_override_for_test(fake_ignition);
+    let (app, r) = (ta.app.clone(), ta.router.clone());
+    let read_key = ta.key("reader").to_owned();
+    let admin_key = ta.key("admin").to_owned();
+
+    // 1. Validate matches recipe, computes VRAM fit, and produces a TP1 command preview.
+    let (st, val) = post_json(
+        &r,
+        "/api/catalog/ignition/validate",
+        &read_key,
+        r#"{"model":"Qwen/Qwen3.8-27B@abc12345"}"#,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{val}");
+    assert_eq!(val["status"], "ready");
+    assert_eq!(val["ignitable"], true);
+    assert_eq!(val["single_node_managed"], true);
+    assert_eq!(val["recommended_tp"], 1);
+    assert_eq!(val["fit_verdict"], "fits_single_node");
+    assert_eq!(val["primary_match"]["alias"], "qwen3.8-27b");
+
+    // 2. Per-recipe `--help` probe succeeds with read scope.
+    let (st, help) = get_json(
+        &r,
+        "/api/catalog/ignition/help?model=qwen3.8-27b&kind=llm",
+        Some(&read_key),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{help}");
+    assert!(
+        help["output"]
+            .as_str()
+            .unwrap_or("")
+            .contains("--mtp-draft-tokens")
+    );
+
+    // 3. Build requires Admin scope.
+    let (st, _) = post_json(
+        &r,
+        "/api/catalog/ignition/build",
+        &read_key,
+        r#"{"model":"qwen3.8-27b"}"#,
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+
+    // 4. Busy target node refuses build with 409 Conflict.
+    std::fs::write(&running_flag, b"1").unwrap();
+    let (st, busy_body) = post_json(
+        &r,
+        "/api/catalog/ignition/build",
+        &admin_key,
+        &format!(r#"{{"node":"{local_node}","model":"qwen3.8-27b","verbose":true}}"#),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT, "{busy_body}");
+    let _ = std::fs::remove_file(&running_flag);
+
+    // 5. Fast build runs to completion and records log lines + history.
+    let (st, started) = post_json(
+        &r,
+        "/api/catalog/ignition/build",
+        &admin_key,
+        &format!(r#"{{"node":"{local_node}","model":"qwen3.8-27b","verbose":true}}"#),
+    )
+    .await;
+    assert_eq!(st, StatusCode::ACCEPTED, "{started}");
+    let job_id = started["job"]["id"].as_u64().unwrap();
+    let done = wait_for(
+        Duration::from_secs(5),
+        DEFAULT_POLL_INTERVAL,
+        "ignition build completion",
+        || async {
+            let (cur, _) = app.catalog.ignition.snapshot();
+            cur.filter(|j| j.id == job_id && j.state != crate::catalog::IgnitionStateKind::Running)
+        },
+    )
+    .await;
+    assert_eq!(done.state, crate::catalog::IgnitionStateKind::Succeeded);
+    assert!(done.log.iter().any(|l| l.contains("exported qwen3.8-27b")));
+
+    // 6. Slow build blocks `control::start` on the same node and cancels cleanly.
+    std::fs::write(&slow_flag, b"1").unwrap();
+    let (st, slow_started) = post_json(
+        &r,
+        "/api/catalog/ignition/build",
+        &admin_key,
+        &format!(r#"{{"node":"{local_node}","model":"qwen3.8-27b"}}"#),
+    )
+    .await;
+    assert_eq!(st, StatusCode::ACCEPTED, "{slow_started}");
+    let slow_id = slow_started["job"]["id"].as_u64().unwrap();
+
+    // Attempting to start a group on `local_node` must be refused while Ignition is active there.
+    let start_err = crate::control::start(&app, "grp-a", "test")
+        .await
+        .expect_err("control::start on active Ignition node must refuse");
+    assert!(
+        matches!(start_err, crate::control::Refusal::State(ref m) if m.contains("Ignition")),
+        "expected Ignition refusal, got {start_err:?}"
+    );
+
+    let (st, _) = post_json(&r, "/api/catalog/ignition/cancel", &admin_key, "{}").await;
+    assert_eq!(st, StatusCode::ACCEPTED);
+    let cancelled = wait_for(
+        Duration::from_secs(5),
+        DEFAULT_POLL_INTERVAL,
+        "ignition cancel completion",
+        || async {
+            let (cur, _) = app.catalog.ignition.snapshot();
+            cur.filter(|j| j.id == slow_id && j.state != crate::catalog::IgnitionStateKind::Running)
+        },
+    )
+    .await;
+    assert_eq!(
+        cancelled.state,
+        crate::catalog::IgnitionStateKind::Cancelled
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

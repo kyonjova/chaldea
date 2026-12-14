@@ -96,6 +96,59 @@ pub(super) async fn validate_ignition(
     Ok(Json(json!(resp)))
 }
 
+pub(super) async fn get_ignition(State(app): State<Arc<App>>) -> Json {
+    let (current, history) = app.catalog.ignition.snapshot();
+    let nodes = catalog::collect_node_candidates(&app).await;
+    Json(json!({
+        "current": current,
+        "history": history,
+        "nodes": nodes,
+    }))
+}
+
+pub(super) async fn get_ignition_help(
+    State(app): State<Arc<App>>,
+    Query(query): Query<catalog::IgnitionHelpQuery>,
+) -> Result<Json, ApiError> {
+    let resp = catalog::probe_ignition_recipe_help(&app, query).await?;
+    Ok(Json(json!(resp)))
+}
+
+pub(super) async fn start_ignition_build(
+    State(app): State<Arc<App>>,
+    Extension(KeyName(key)): Extension<KeyName>,
+    bytes: axum::body::Bytes,
+) -> Result<(StatusCode, Json), ApiError> {
+    let req: catalog::IgnitionBuildRequest = required_body(&bytes)?;
+    let job = catalog::start_ignition_build(&app, &key, req).await?;
+    Ok((StatusCode::ACCEPTED, Json(json!({ "job": job }))))
+}
+
+pub(super) async fn cancel_ignition_build(
+    State(app): State<Arc<App>>,
+    Extension(KeyName(key)): Extension<KeyName>,
+) -> Result<(StatusCode, Json), ApiError> {
+    let job = app.catalog.ignition.cancel(&key)?;
+    Ok((StatusCode::ACCEPTED, Json(json!({ "job": job }))))
+}
+
+pub(super) async fn stream_ignition(
+    State(app): State<Arc<App>>,
+    Extension(KeyName(key)): Extension<KeyName>,
+    Extension(scope): Extension<KeyScope>,
+) -> Result<Sse<impl Stream<Item = Result<Event, Infallible>>>, ApiError> {
+    let rx = app.catalog.ignition.subscribe();
+    let (current, _) = app.catalog.ignition.snapshot();
+    sse_job_stream(
+        &app,
+        &key,
+        scope,
+        current,
+        rx,
+        catalog::ignition_event_to_json,
+    )
+}
+
 pub(super) async fn get_downloads(State(app): State<Arc<App>>) -> Json {
     let (current, history) = app.catalog.download_snapshot();
     Json(json!({

@@ -361,6 +361,7 @@ pub struct CatalogState {
     pub(super) core_cache: tokio::sync::Mutex<Option<CachedCoreCatalog>>,
     pub(super) downloads: Mutex<DownloadInner>,
     pub(super) shell: crate::util::JobShell<DownloadEvent>,
+    pub ignition: ignition_runner::IgnitionState,
 }
 
 impl Default for CatalogState {
@@ -370,6 +371,7 @@ impl Default for CatalogState {
             core_cache: tokio::sync::Mutex::new(None),
             downloads: Mutex::new(DownloadInner::default()),
             shell: crate::util::JobShell::new(None, 256),
+            ignition: ignition_runner::IgnitionState::default(),
         }
     }
 }

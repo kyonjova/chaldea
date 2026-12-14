@@ -798,7 +798,12 @@ define_protected_routes! {
     "/api/catalog/recipes" => { GET: cores::get_catalog_recipes => Read },
     "/api/catalog/cores" => { GET: cores::get_catalog_cores => Read },
     "/api/catalog/cores/inspect" => { GET: cores::inspect_catalog_core => Read },
+    "/api/catalog/ignition" => { GET: cores::get_ignition => Read },
     "/api/catalog/ignition/validate" => { POST: cores::validate_ignition => Read },
+    "/api/catalog/ignition/help" => { GET: cores::get_ignition_help => Read },
+    "/api/catalog/ignition/build" => { POST: cores::start_ignition_build => Admin },
+    "/api/catalog/ignition/cancel" => { POST: cores::cancel_ignition_build => Admin },
+    "/api/catalog/ignition/stream" => { GET: cores::stream_ignition => Read },
     "/api/catalog/inventory" => { GET: cores::get_catalog_inventory => Read },
     "/api/downloads" => {
         GET: cores::get_downloads => Read,

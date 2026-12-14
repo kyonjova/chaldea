@@ -106,6 +106,7 @@ pub struct IgnitionNodeCandidate {
     pub is_controller: bool,
     pub reachable: bool,
     pub idle: bool,
+    pub ignition_busy: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub busy_groups: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -845,10 +846,11 @@ async fn probe_hf_model_metadata(repo: &str, rev: Option<&str>) -> HfProbeSummar
     }
 }
 
-pub(super) async fn collect_node_candidates(app: &App) -> Vec<IgnitionNodeCandidate> {
+pub async fn collect_node_candidates(app: &App) -> Vec<IgnitionNodeCandidate> {
     let live = app.store.live();
     let ls = app.ls().await.ok();
     let status = app.status().await.ok();
+    let active_ign_node = app.catalog.ignition.active_node();
     let local_host = crate::sys::hostname_short();
     let mut names: BTreeSet<String> = BTreeSet::new();
     if let Some(map) = live["nodes"].as_object() {
@@ -917,7 +919,8 @@ pub(super) async fn collect_node_candidates(app: &App) -> Vec<IgnitionNodeCandid
             .and_then(|n| n.free_bytes);
 
         let is_controller = crate::sys::is_local_node(&name);
-        let idle = reachable && busy_groups.is_empty();
+        let ignition_busy = active_ign_node.as_deref() == Some(name.as_str());
+        let idle = reachable && busy_groups.is_empty() && !ignition_busy;
         let recommended = idle && !picked_recommended;
         if recommended {
             picked_recommended = true;
@@ -927,6 +930,7 @@ pub(super) async fn collect_node_candidates(app: &App) -> Vec<IgnitionNodeCandid
             is_controller,
             reachable,
             idle,
+            ignition_busy,
             busy_groups,
             mem_total_bytes,
             mem_free_bytes,

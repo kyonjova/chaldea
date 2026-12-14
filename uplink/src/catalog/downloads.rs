@@ -121,6 +121,7 @@ impl CatalogState {
             core_cache: tokio::sync::Mutex::new(None),
             downloads: Mutex::new(inner),
             shell: crate::util::JobShell::new(Some(persist_path), 256),
+            ignition: ignition_runner::IgnitionState::open(state_directory),
         }
     }
 
@@ -135,8 +136,9 @@ impl CatalogState {
         });
     }
 
-    /// Reconcile any active download job as interrupted right before Uplink shuts down.
+    /// Reconcile any active download or Ignition job as interrupted right before Uplink shuts down.
     pub fn mark_shutdown_interrupted(&self) {
+        self.ignition.mark_shutdown_interrupted();
         let updated = {
             let mut inner = self.downloads.lock().unwrap_or_else(|e| e.into_inner());
             let Some(job) = inner
