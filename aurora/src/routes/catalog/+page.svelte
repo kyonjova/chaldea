@@ -130,22 +130,47 @@
 		ignEs = null;
 	});
 
-	async function loadAll(refresh: boolean) {
+	let ignRefreshSeq = 0;
+
+	function applyIgnitionSnapshot(fresh: IgnitionStatusResponse) {
+		const prevActiveById = new Map((ignitionData?.active ?? []).map((j) => [j.id, j]));
+		const mergedActive = (fresh.active ?? []).map((job) => {
+			const prev = prevActiveById.get(job.id);
+			if (prev && prev.state === 'running' && (prev.log?.length ?? 0) > (job.log?.length ?? 0)) {
+				return { ...job, log: prev.log };
+			}
+			return job;
+		});
+		const mergedCurrent =
+			fresh.current && fresh.current.state === 'running'
+				? (mergedActive.find((j) => j.id === fresh.current?.id) ?? fresh.current)
+				: fresh.current;
+		ignitionData = {
+			...fresh,
+			active: mergedActive,
+			current: mergedCurrent
+		};
+	}
+
+	async function loadAll(refresh: boolean, includeIgnition = true) {
 		loading = true;
 		const qs = refresh ? '?refresh=1' : '';
+		const ignSeq = includeIgnition ? ++ignRefreshSeq : -1;
 		try {
 			const [cData, rData, dData, iData, ignData] = await Promise.all([
 				fetchJsonOrNull<CoreCatalogResponse>(`/api/catalog/cores${qs}`),
 				fetchJsonOrNull<RecipeCatalogResponse>(`/api/catalog/recipes${qs}`),
 				fetchJsonOrNull<DownloadsResponse>('/api/downloads'),
 				fetchJsonOrNull<StorageInventoryResponse>('/api/catalog/inventory'),
-				fetchJsonOrNull<IgnitionStatusResponse>('/api/catalog/ignition')
+				includeIgnition
+					? fetchJsonOrNull<IgnitionStatusResponse>('/api/catalog/ignition')
+					: Promise.resolve(null)
 			]);
 			if (cData) coresData = cData;
 			if (rData) recipesData = rData;
 			if (dData) downloadsData = dData;
 			if (iData) inventoryData = iData;
-			if (ignData) ignitionData = ignData;
+			if (ignData && ignSeq === ignRefreshSeq) applyIgnitionSnapshot(ignData);
 			const peers = cluster.sortedNodes.map(([n]) => n).slice(1);
 			if (!relocateNode && peers.length > 0) relocateNode = peers[0];
 		} finally {
@@ -286,8 +311,9 @@
 	}
 
 	async function refreshIgnition() {
+		const seq = ++ignRefreshSeq;
 		const fresh = await fetchJsonOrNull<IgnitionStatusResponse>('/api/catalog/ignition');
-		if (fresh) ignitionData = fresh;
+		if (fresh && seq === ignRefreshSeq) applyIgnitionSnapshot(fresh);
 	}
 
 	function connectIgnitionStream() {
@@ -327,9 +353,10 @@
 			},
 			beforeReconnect: () => cluster.ensureSessionAlive(),
 			onState: (job, prev) => {
+				ignRefreshSeq++;
 				if (prev?.state === 'running' && job.state !== 'running') {
 					void refreshIgnition();
-					void loadAll(false);
+					void loadAll(false, false);
 					const nodesLabel = (job.nodes?.length ? job.nodes : [job.node]).join('+');
 					cluster.pushToast(
 						job.state === 'succeeded' ? 'ok' : job.state === 'cancelled' ? 'warn' : 'err',
@@ -797,6 +824,7 @@
 	activeJobs={activeIgns}
 	recentJobs={recentIgns}
 	onJobStarted={(job) => {
+		ignRefreshSeq++;
 		const prevActive = (ignitionData?.active ?? []).filter((j) => j.id !== job.id && j.state === 'running');
 		const nextActive = [...prevActive, job];
 		const baseNodes = ignitionData?.nodes?.length ? ignitionData.nodes : (igniteValidated?.nodes ?? []);

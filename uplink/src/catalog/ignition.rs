@@ -722,8 +722,7 @@ pub(super) fn build_ignition_rank0_and_peer_commands(
     Ok(BuiltMultiNodeIgnition { rank0, peers })
 }
 
-/// Build copyable Rank 0 + peer `ignition join` commands for multi-node recipes (`TP > 1`).
-pub fn is_loopback_or_unspecified_host(raw: &str) -> bool {
+fn is_loopback_or_unspecified_host(raw: &str) -> bool {
     let trimmed = raw
         .trim()
         .trim_start_matches('[')
@@ -766,9 +765,10 @@ pub(super) fn resolve_rank0_rendezvous_host(
     {
         return Ok(addr.trim().to_owned());
     }
-    if let Some((_, addr)) = orbit_addrs
-        .iter()
-        .find(|(k, v)| crate::sys::same_spark_node(k, rank0_node) && is_routable_rendezvous_host(v))
+    if rank0_is_controller
+        && let Some((_, addr)) = orbit_addrs
+            .iter()
+            .find(|(k, v)| crate::sys::is_local_node(k) && is_routable_rendezvous_host(v))
     {
         return Ok(addr.trim().to_owned());
     }
@@ -788,6 +788,7 @@ pub(super) fn resolve_rank0_rendezvous_host(
     ))
 }
 
+/// Build copyable Rank 0 + peer `ignition join` commands for multi-node recipes (`TP > 1`).
 fn build_multi_node_preview(
     kind: IgnitionKind,
     model: &str,
@@ -1205,10 +1206,7 @@ pub async fn collect_node_candidates(app: &App) -> Vec<IgnitionNodeCandidate> {
 
         let active_job_id = active_ign_map
             .iter()
-            .find(|(k, _)| {
-                crate::sys::same_spark_node(k, &name)
-                    || (crate::sys::is_local_node(k) && is_controller)
-            })
+            .find(|(k, _)| crate::sys::same_spark_node(k, &name))
             .map(|(_, &id)| id);
         let ignition_busy = active_job_id.is_some();
         let idle = reachable && busy_groups.is_empty() && !ignition_busy;
@@ -2110,21 +2108,21 @@ mod tests {
     #[test]
     fn resolve_rank0_rendezvous_host_skips_loopback_and_falls_back_cleanly() {
         let mut addrs = HashMap::new();
-        addrs.insert("SPARK-1".to_owned(), "198.51.100.11".to_owned());
-        addrs.insert("spark-0".to_owned(), "127.0.0.1".to_owned());
-        addrs.insert("spark-v6".to_owned(), "::1".to_owned());
+        addrs.insert("PEER-NODE-1".to_owned(), "198.51.100.11".to_owned());
+        addrs.insert("ctrl-node-0".to_owned(), "127.0.0.1".to_owned());
+        addrs.insert("ctrl-node-v6".to_owned(), "::1".to_owned());
         addrs.insert("localhost".to_owned(), "127.0.0.1".to_owned());
 
         // Case-insensitive routable address from orbit.toml wins immediately.
         assert_eq!(
-            resolve_rank0_rendezvous_host("spark-1", false, &addrs, None, None).unwrap(),
+            resolve_rank0_rendezvous_host("peer-node-1", false, &addrs, None, None).unwrap(),
             "198.51.100.11"
         );
 
         // Controller paired at 127.0.0.1 skips loopback and uses public_host first.
         assert_eq!(
             resolve_rank0_rendezvous_host(
-                "spark-0",
+                "ctrl-node-0",
                 true,
                 &addrs,
                 Some("198.51.100.10"),
@@ -2136,15 +2134,15 @@ mod tests {
 
         // Controller paired at IPv6 ::1 without public_host falls back to detected LAN IP.
         assert_eq!(
-            resolve_rank0_rendezvous_host("spark-v6", true, &addrs, None, Some("192.0.2.10"))
+            resolve_rank0_rendezvous_host("ctrl-node-v6", true, &addrs, None, Some("192.0.2.10"))
                 .unwrap(),
             "192.0.2.10"
         );
 
         // Controller with no public_host or LAN IP falls back to non-loopback hostname.
         assert_eq!(
-            resolve_rank0_rendezvous_host("spark-0", true, &addrs, None, None).unwrap(),
-            "spark-0"
+            resolve_rank0_rendezvous_host("ctrl-node-0", true, &addrs, None, None).unwrap(),
+            "ctrl-node-0"
         );
 
         // Unroutable loopback node with no public_host or LAN IP fails closed.

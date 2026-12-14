@@ -98,8 +98,8 @@ pub(super) async fn validate_ignition(
 }
 
 pub(super) async fn get_ignition(State(app): State<Arc<App>>) -> Json {
-    let (active, current, history) = app.catalog.ignition.snapshot();
     let nodes = catalog::collect_node_candidates(&app).await;
+    let (active, current, history) = app.catalog.ignition.snapshot();
     let placements = catalog::compute_ignition_placements(&app.config.topology, &nodes);
     let free_idle_nodes = nodes.iter().filter(|n| n.idle).count();
     Json(json!({
