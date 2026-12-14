@@ -12,22 +12,23 @@ single- and multi-node FLARE cores with managed Ignition; manage auxiliary HTTP,
 ComfyUI, and on-demand TCP services; schedule off-hours quiet windows; protect
 the fleet on UPS battery events; and keep every node updated safely.
 
-- **`uplink/` (`chaldea` binary)** — Single Rust 2024 binary (**15.8 MiB**
-  stripped / **21.3 MiB** unstripped, **6.3 MiB** gzipped; single-run measured
-  **13.2 MiB VmRSS** idle / **16.3 MiB VmRSS** with 2 SSE clients and
-  **1.2–1.8 MiB private heap** on `x86_64` with the 2-node fixture, estimated
-  ~**20–28 MiB** on a 4-Spark ring with 1-hour history — unmeasured on Spark
-  hardware — leaving >99.97% of unified memory free for KV cache) +
+- **`uplink/` (`chaldea` binary)** — Single Rust 2024 binary (**12.2 MiB**
+  stripped / **5.1 MiB** `.gz -6`; single-run measured **10.9 MiB VmRSS** idle /
+  **11.7 MiB VmRSS** with 2 SSE clients and **1.2–1.5 MiB private heap** on
+  `x86_64` with the 2-node fixture, estimated ~**20–28 MiB** on a 4-Spark ring
+  with 1-hour history — unmeasured on Spark hardware — leaving >99.97% of
+  unified memory free for KV cache) +
   **`chaldea top`** Corona-inspired terminal cockpit (4-Spark ultra-compact
   layout, `[v]` multi-node services modal, `[d]` graceful drain, `[VIDEO]` /
   `[DIFFUSION]` / `[OMNI]` telemetry, UPS wall-power header pill, `!RDMA DOWN`,
-  `!RDMA ERR/RETX`, and `OOM (137)` alerts). **244 Rust tests passing.**
-- **`aurora/`** — Responsive desktop & mobile web dashboard (**4.8 MiB**
-  compiled `adapter-node` bundle; SvelteKit + Tailwind CSS v4 + uPlot, Docker
-  Compose ready with `.env.example`) backed by Uplink's HTTP & SSE API with
-  first-run single-admin auth, dry-run confirmation previews, stacked parallel
-  Ignition build cards, Down Fleet bar, and optional server-side NUT UPS power
-  controls. **21 Aurora tests passing.**
+  `!RDMA ERR/RETX`, and `OOM (137)` alerts). **245 Rust tests passing.**
+- **`aurora/`** — Responsive desktop & mobile web dashboard (**2.3 MiB**
+  production `adapter-node` bundle stripped of source maps / **4.6 MiB** with
+  source maps; SvelteKit + Tailwind CSS v4 + uPlot, multi-arch `linux/arm64` +
+  `linux/amd64` Docker Compose & GHCR ready) backed by Uplink's HTTP & SSE API
+  with first-run single-admin auth, dry-run confirmation previews, stacked
+  parallel Ignition build cards, Down Fleet bar, and optional server-side NUT
+  UPS power controls. **21 Aurora tests passing.**
 
 ---
 
@@ -150,16 +151,16 @@ To try `chaldea top` without a cluster, run `chaldea top --demo`.
 
 ### Measured Footprint
 
-*Single-run measurements on `x86_64` Linux, default `cargo build --release`, `FAKE_FLARE_STATE` 2-node fixture, `0.5 s` metrics period.*
+*Single-run measurements on `x86_64` Linux, `[profile.release]` (`opt-level = "s"`, `lto = "thin"`, `codegen-units = 1`, `strip = "symbols"`, `panic = "unwind"`), `FAKE_FLARE_STATE` 2-node fixture.*
 
 | Metric | Value | Conditions |
 |---|---|---|
-| `chaldea` binary (unstripped / stripped / `.gz -6`) | 21.3 MiB / 15.8 MiB / 6.3 MiB | Measured on `x86_64` Linux (`be0c5be`) |
-| Uplink daemon RSS — idle (`VmRSS` / `RssAnon`) | 13.2 MiB / 1.2 MiB (4 threads) | Measured single run, 0 SSE clients |
-| Uplink daemon RSS — active (`VmRSS` / `RssAnon`) | 16.3 MiB / 1.8 MiB (7 threads) | Measured single run, 2 SSE subscribers + 2 Hz API polling (~0.3% CPU) |
+| `chaldea` binary (stripped / `.gz -6`) | 12.2 MiB / 5.1 MiB | Measured `12,781,184 B` / `5,368,360 B` on `x86_64` Linux |
+| Uplink daemon RSS — idle (`VmRSS` / `RssAnon`) | 10.9 MiB / 1.2 MiB (4 threads) | Measured single run (`11,168 kB` / `1,220 kB`), 0 SSE clients |
+| Uplink daemon RSS — active (`VmRSS` / `RssAnon`) | 11.7 MiB / 1.5 MiB (5 threads) | Measured single run (`11,936 kB` / `1,540 kB`), 2 SSE subscribers + 2 Hz API polling |
 | Uplink daemon RSS — 4-Spark GB10 ring, 1 h history | ~20–28 MiB steady-state RSS | Estimated from 1 h ring capacity + `RssFile` (**unmeasured on Spark hardware**) |
-| Aurora production bundle (`aurora/build`) | 4.8 MiB | Measured `pnpm --dir aurora build` (`adapter-node`) |
-| Automated tests (`uplink` + `aurora`) | 244 Rust + 21 Aurora tests | Measured via `cargo test` & `pnpm --dir aurora test` |
+| Aurora production bundle (`aurora/build`) | 2.3 MiB stripped / 4.6 MiB with `.map` | Measured `pnpm --dir aurora build` (`2,444,957 B` Docker image / `4,872,016 B` total) |
+| Automated tests (`uplink` + `aurora`) | 245 Rust + 21 Aurora tests | Measured via `cargo test` & `pnpm --dir aurora test` |
 
 <p align="center">
   <img src="docs/images/chaldea-top.svg" alt="Chaldea top terminal cockpit (midnight theme)" width="100%" />

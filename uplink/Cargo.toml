@@ -37,5 +37,9 @@ tower = { version = "0.5", features = ["util"] }
 http-body-util = "0.1"
 
 [profile.release]
+opt-level = "s"
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
 # Required so `spawn_supervised` can catch background-task panics and restart them cleanly.
 panic = "unwind"

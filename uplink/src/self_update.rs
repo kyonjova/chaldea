@@ -1,11 +1,22 @@
-//! `chaldea update`: git-checkout self-update, release build, and atomic binary swap.
+//! `chaldea update`: git-checkout rebuild or SHA-256-verified GitHub Release binary self-update.
 
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use serde::Deserialize;
+use sha2::{Digest, Sha256};
+
 use crate::Failure;
 use crate::cli::UpdateArgs;
+
+const DEFAULT_RELEASE_REPO: &str = match option_env!("CHALDEA_RELEASE_REPO") {
+    Some(r) if !r.is_empty() => r,
+    _ => "kyonjova/chaldea",
+};
+const MAX_RELEASE_METADATA_BYTES: usize = 256 * 1024;
+const MAX_RELEASE_CHECKSUM_BYTES: usize = 64 * 1024;
+const MAX_RELEASE_TARBALL_BYTES: usize = 64 * 1024 * 1024;
 
 fn is_chaldea_repo(dir: &Path) -> bool {
     let cargo = dir.join("uplink/Cargo.toml");
@@ -70,15 +81,19 @@ fn git_output(repo: &Path, args: &[&str]) -> Result<String, Failure> {
     Ok(String::from_utf8_lossy(&out.stdout).trim().to_owned())
 }
 
-fn resolve_install_target(repo: &Path) -> PathBuf {
+fn resolve_install_target(repo: Option<&Path>) -> PathBuf {
     let default_local = std::env::var_os("HOME")
         .map(|h| PathBuf::from(h).join(".local/bin/chaldea"))
         .unwrap_or_else(|| PathBuf::from("/usr/local/bin/chaldea"));
     if let Ok(exe) = std::env::current_exe() {
-        let target_dir = repo.join("uplink/target");
-        // If invoked directly from `target/release/chaldea`, install to `~/.local/bin/chaldea`;
-        // otherwise atomically replace the installed executable in-place.
-        if !exe.starts_with(&target_dir) {
+        if let Some(r) = repo {
+            let target_dir = r.join("uplink/target");
+            // If invoked directly from `target/release/chaldea`, install to `~/.local/bin/chaldea`;
+            // otherwise atomically replace the installed executable in-place.
+            if !exe.starts_with(&target_dir) {
+                return exe;
+            }
+        } else {
             return exe;
         }
     }
@@ -102,14 +117,197 @@ fn post_update_hints(config_dir: &Path) -> Vec<String> {
     }
 }
 
-pub(crate) fn run_self_update(config_dir: &Path, args: UpdateArgs) -> Result<(), Failure> {
-    use std::os::unix::fs::PermissionsExt;
+fn release_arch_label() -> Result<&'static str, Failure> {
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    {
+        Ok("linux-arm64")
+    }
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    {
+        Ok("linux-x86_64")
+    }
+    #[cfg(not(any(
+        all(target_os = "linux", target_arch = "aarch64"),
+        all(target_os = "linux", target_arch = "x86_64")
+    )))]
+    {
+        Err("prebuilt release binaries are only published for linux-arm64 and linux-x86_64; pass `--repo <DIR>` to build from source".into())
+    }
+}
 
-    let repo = find_chaldea_repo(args.repo.as_deref())?;
-    let before_sha = git_output(&repo, &["rev-parse", "--short", "HEAD"])?;
+fn is_safe_repo_segment(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 100
+        && !s.starts_with('.')
+        && !s.starts_with('-')
+        && !s.contains("..")
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
+}
+
+fn validate_github_repo(raw: &str) -> Result<String, Failure> {
+    let trimmed = raw.trim().trim_matches('/');
+    let Some((owner, name)) = trimmed.split_once('/') else {
+        return Err(format!("invalid --github-repo '{raw}' (expected OWNER/REPO)").into());
+    };
+    if name.contains('/') || !is_safe_repo_segment(owner) || !is_safe_repo_segment(name) {
+        return Err(format!("invalid --github-repo '{raw}' (expected OWNER/REPO)").into());
+    }
+    Ok(format!("{owner}/{name}"))
+}
+
+fn validate_release_tag(raw: &str) -> Result<String, Failure> {
+    let trimmed = raw.trim();
+    if trimmed.len() < 2
+        || trimmed.len() > 64
+        || !trimmed.starts_with('v')
+        || trimmed.contains("..")
+        || !trimmed
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
+    {
+        return Err(format!("invalid release tag '{raw}' (expected e.g. v1.0.0)").into());
+    }
+    Ok(trimmed.to_owned())
+}
+
+fn is_same_release_version(current_pkg_version: &str, release_tag: &str) -> bool {
+    let cur = current_pkg_version.trim().trim_start_matches('v');
+    let tag = release_tag.trim().trim_start_matches('v');
+    !cur.is_empty() && cur == tag
+}
+
+fn parse_sha256_for_asset(text: &str, asset_name: &str) -> Option<String> {
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let mut parts = trimmed.split_whitespace();
+        let Some(hash) = parts.next() else { continue };
+        if hash.len() != 64 || !hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+            continue;
+        }
+        let name = parts
+            .next()
+            .map(|n| n.trim_start_matches('*').rsplit('/').next().unwrap_or(n));
+        if name.is_none() || name == Some(asset_name) {
+            return Some(hash.to_ascii_lowercase());
+        }
+    }
+    None
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    let digest = Sha256::digest(bytes);
+    let mut out = String::with_capacity(64);
+    for b in digest {
+        use std::fmt::Write as _;
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
+}
+
+#[derive(Deserialize)]
+struct GitHubRelease {
+    tag_name: String,
+    #[serde(default)]
+    assets: Vec<GitHubAsset>,
+}
+
+#[derive(Deserialize)]
+struct GitHubAsset {
+    name: String,
+    browser_download_url: String,
+}
+
+async fn fetch_https_bytes(
+    client: &reqwest::Client,
+    url: &str,
+    max_bytes: usize,
+) -> Result<Vec<u8>, Failure> {
+    if !url.starts_with("https://") {
+        return Err(format!("refusing non-HTTPS release URL: {url}").into());
+    }
+    let mut resp = client
+        .get(url)
+        .header(reqwest::header::USER_AGENT, "chaldea-self-update")
+        .header(reqwest::header::ACCEPT, "application/vnd.github+json")
+        .send()
+        .await
+        .map_err(|e| format!("request to {url} failed: {e}"))?;
+    if !resp.status().is_success() {
+        return Err(format!("GET {url} returned HTTP {}", resp.status()).into());
+    }
+    if let Some(len) = resp.content_length()
+        && len as usize > max_bytes
+    {
+        return Err(format!("download from {url} exceeds {max_bytes} byte limit").into());
+    }
+    let mut out = Vec::new();
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|e| format!("error reading {url}: {e}"))?
+    {
+        if out.len().saturating_add(chunk.len()) > max_bytes {
+            return Err(format!("download from {url} exceeded {max_bytes} byte limit").into());
+        }
+        out.extend_from_slice(&chunk);
+    }
+    Ok(out)
+}
+
+fn finish_install(
+    config_dir: &Path,
+    install_dest: &Path,
+    bin_bytes: &[u8],
+    no_restart: bool,
+) -> Result<(), Failure> {
+    // Atomic O_EXCL sibling write + 0755 + rename so replacing a running binary never hits ETXTBSY.
+    crate::config::write_atomic_bytes_mode(install_dest, bin_bytes, 0o755, false)
+        .map_err(|e| format!("failed installing {}: {e}", install_dest.display()))?;
+    println!("Installed: {}", install_dest.display());
+
+    let mut restarted = false;
+    if !no_restart {
+        let active = std::process::Command::new("systemctl")
+            .args(["--user", "is-active", "--quiet", "chaldea-uplink.service"])
+            .status()
+            .is_ok_and(|s| s.success());
+        if active {
+            println!("Restarting chaldea-uplink.service...");
+            let rs = std::process::Command::new("systemctl")
+                .args(["--user", "restart", "chaldea-uplink.service"])
+                .status()?;
+            if !rs.success() {
+                return Err("systemctl --user restart chaldea-uplink.service failed".into());
+            }
+            restarted = true;
+            std::thread::sleep(Duration::from_millis(800));
+        }
+    }
+
+    let _ = std::process::Command::new(install_dest)
+        .arg("--version")
+        .status();
+    if restarted {
+        let _ = std::process::Command::new(install_dest)
+            .args(["uplink", "status"])
+            .status();
+    }
+    println!();
+    for line in post_update_hints(config_dir) {
+        println!("{line}");
+    }
+    Ok(())
+}
+
+fn run_git_update(config_dir: &Path, repo: &Path, args: &UpdateArgs) -> Result<(), Failure> {
+    let before_sha = git_output(repo, &["rev-parse", "--short", "HEAD"])?;
     println!("Chaldea repo: {} (HEAD {})", repo.display(), before_sha);
 
-    let dirty = !git_output(&repo, &["status", "--porcelain"])?.is_empty();
+    let dirty = !git_output(repo, &["status", "--porcelain"])?.is_empty();
     if dirty && !args.allow_dirty {
         return Err(
             "git working tree has uncommitted changes; commit/stash them or pass `--allow-dirty` to rebuild local changes."
@@ -124,16 +322,16 @@ pub(crate) fn run_self_update(config_dir: &Path, args: UpdateArgs) -> Result<(),
         println!("Fetching & pulling latest from origin...");
         let status = std::process::Command::new("git")
             .arg("-C")
-            .arg(&repo)
+            .arg(repo)
             .args(["pull", "--ff-only"])
             .status()?;
         if !status.success() {
             return Err("git pull --ff-only failed".into());
         }
-        git_output(&repo, &["rev-parse", "--short", "HEAD"])?
+        git_output(repo, &["rev-parse", "--short", "HEAD"])?
     };
 
-    let install_dest = resolve_install_target(&repo);
+    let install_dest = resolve_install_target(Some(repo));
     let current_ver = env!("CHALDEA_VERSION");
     if !dirty && !args.force && before_sha == after_sha && current_ver.contains(&after_sha) {
         println!("Already up to date at {after_sha} (pass `--force` to rebuild anyway).");
@@ -164,53 +362,198 @@ pub(crate) fn run_self_update(config_dir: &Path, args: UpdateArgs) -> Result<(),
     if !built_bin.is_file() {
         return Err(format!("expected built binary at {}", built_bin.display()).into());
     }
-    if let Some(parent) = install_dest.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    // Atomic copy + chmod + rename so replacing a running binary never hits ETXTBSY.
-    let tmp_dest = install_dest.with_extension(format!("new.{}", std::process::id()));
-    fs::copy(&built_bin, &tmp_dest)?;
-    fs::set_permissions(&tmp_dest, fs::Permissions::from_mode(0o755))?;
-    fs::rename(&tmp_dest, &install_dest)?;
-    println!("Installed: {}", install_dest.display());
+    let bin_bytes = fs::read(&built_bin)?;
+    finish_install(config_dir, &install_dest, &bin_bytes, args.no_restart)
+}
 
-    let mut restarted = false;
-    if !args.no_restart {
-        let active = std::process::Command::new("systemctl")
-            .args(["--user", "is-active", "--quiet", "chaldea-uplink.service"])
-            .status()
-            .is_ok_and(|s| s.success());
-        if active {
-            println!("Restarting chaldea-uplink.service...");
-            let rs = std::process::Command::new("systemctl")
-                .args(["--user", "restart", "chaldea-uplink.service"])
-                .status()?;
-            if !rs.success() {
-                return Err("systemctl --user restart chaldea-uplink.service failed".into());
-            }
-            restarted = true;
-            std::thread::sleep(Duration::from_millis(800));
+fn run_release_update(config_dir: &Path, args: &UpdateArgs) -> Result<(), Failure> {
+    let arch = release_arch_label()?;
+    let env_repo = std::env::var("CHALDEA_RELEASE_REPO")
+        .ok()
+        .filter(|s| !s.trim().is_empty());
+    let repo_slug = validate_github_repo(
+        args.github_repo
+            .as_deref()
+            .or(env_repo.as_deref())
+            .unwrap_or(DEFAULT_RELEASE_REPO),
+    )?;
+    let requested_tag = match args.version.as_deref() {
+        Some(v) => Some(validate_release_tag(v)?),
+        None => None,
+    };
+
+    let api_url = match &requested_tag {
+        Some(tag) => format!("https://api.github.com/repos/{repo_slug}/releases/tags/{tag}"),
+        None => format!("https://api.github.com/repos/{repo_slug}/releases/latest"),
+    };
+    println!("Checking GitHub Releases ({repo_slug}, {arch})...");
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| format!("failed to create async runtime: {e}"))?;
+
+    let client = reqwest::Client::builder()
+        .https_only(true)
+        .connect_timeout(Duration::from_secs(15))
+        .timeout(Duration::from_secs(120))
+        .redirect(reqwest::redirect::Policy::limited(5))
+        .build()
+        .map_err(|e| format!("failed to initialize HTTPS client: {e}"))?;
+
+    let (release_tag, tarball_bytes, expected_sha, tarball_name) = rt.block_on(async {
+        let meta_bytes = fetch_https_bytes(&client, &api_url, MAX_RELEASE_METADATA_BYTES).await?;
+        let release: GitHubRelease = serde_json::from_slice(&meta_bytes)
+            .map_err(|e| format!("invalid GitHub release JSON: {e}"))?;
+        let tag = validate_release_tag(&release.tag_name)?;
+        if !args.force && is_same_release_version(env!("CARGO_PKG_VERSION"), &tag) {
+            return Ok::<_, Failure>((tag, Vec::new(), String::new(), String::new()));
+        }
+        let tarball_name = format!("chaldea-{tag}-{arch}.tar.gz");
+        let sha_name = format!("{tarball_name}.sha256");
+
+        let tarball_asset = release
+            .assets
+            .iter()
+            .find(|a| a.name == tarball_name)
+            .ok_or_else(|| {
+                format!("release {tag} does not publish asset '{tarball_name}' for {arch}")
+            })?;
+        let sha_asset = release
+            .assets
+            .iter()
+            .find(|a| a.name == sha_name || a.name == "SHA256SUMS.txt")
+            .ok_or_else(|| {
+                format!(
+                    "release {tag} is missing required SHA-256 checksum asset ('{sha_name}' or 'SHA256SUMS.txt'); refusing unverified download"
+                )
+            })?;
+
+        println!("Downloading {tarball_name} ({tag})...");
+        let sha_bytes = fetch_https_bytes(
+            &client,
+            &sha_asset.browser_download_url,
+            MAX_RELEASE_CHECKSUM_BYTES,
+        )
+        .await?;
+        let sha_text = std::str::from_utf8(&sha_bytes)
+            .map_err(|_| "checksum file is not valid UTF-8")?;
+        let expected_sha = parse_sha256_for_asset(sha_text, &tarball_name).ok_or_else(|| {
+            format!(
+                "checksum file '{}' does not contain a valid SHA-256 entry for '{tarball_name}'",
+                sha_asset.name
+            )
+        })?;
+
+        let tarball_bytes = fetch_https_bytes(
+            &client,
+            &tarball_asset.browser_download_url,
+            MAX_RELEASE_TARBALL_BYTES,
+        )
+        .await?;
+        Ok((tag, tarball_bytes, expected_sha, tarball_name))
+    })?;
+
+    let install_dest = resolve_install_target(None);
+    if tarball_bytes.is_empty() {
+        println!(
+            "Already up to date at {release_tag} (pass `--force` to re-download and reinstall)."
+        );
+        let _ = std::process::Command::new(&install_dest)
+            .arg("--version")
+            .status();
+        return Ok(());
+    }
+
+    let actual_sha = sha256_hex(&tarball_bytes);
+    if actual_sha != expected_sha {
+        return Err(format!(
+            "SHA-256 verification failed for {tarball_name}: expected {expected_sha}, got {actual_sha}"
+        )
+        .into());
+    }
+    println!("Verified SHA-256: {actual_sha}");
+
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "chaldea-release-update-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos())
+    ));
+    let extract_res = (|| -> Result<Vec<u8>, Failure> {
+        crate::config::ensure_private_dir_0700(&tmp_dir)?;
+        let tar_path = tmp_dir.join(&tarball_name);
+        crate::config::write_atomic_bytes_0600(&tar_path, &tarball_bytes)?;
+        let status = std::process::Command::new("tar")
+            .args(["--no-same-owner", "--no-same-permissions", "-xzf"])
+            .arg(&tar_path)
+            .arg("-C")
+            .arg(&tmp_dir)
+            .arg("chaldea")
+            .status()?;
+        if !status.success() {
+            return Err(format!("tar extraction failed for {tarball_name}").into());
+        }
+        let extracted = tmp_dir.join("chaldea");
+        let meta = fs::symlink_metadata(&extracted)
+            .map_err(|e| format!("extracted chaldea binary missing: {e}"))?;
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            return Err(
+                "refusing to install non-regular or symlinked chaldea binary from release tarball"
+                    .into(),
+            );
+        }
+        let bytes = fs::read(&extracted)?;
+        if !bytes.starts_with(b"\x7fELF") {
+            return Err("extracted chaldea binary failed ELF header check".into());
+        }
+        Ok(bytes)
+    })();
+    let _ = fs::remove_dir_all(&tmp_dir);
+    let bin_bytes = extract_res?;
+
+    finish_install(config_dir, &install_dest, &bin_bytes, args.no_restart)
+}
+
+pub(crate) fn run_self_update(config_dir: &Path, args: UpdateArgs) -> Result<(), Failure> {
+    if args.repo.is_some() && (args.release || args.version.is_some()) {
+        return Err("`--repo` cannot be combined with `--release` or `--version`".into());
+    }
+
+    if args.release || args.version.is_some() {
+        return run_release_update(config_dir, &args);
+    }
+
+    if let Some(explicit) = args.repo.as_deref() {
+        let repo = find_chaldea_repo(Some(explicit))?;
+        return run_git_update(config_dir, &repo, &args);
+    }
+
+    match find_chaldea_repo(None) {
+        Ok(repo) => run_git_update(config_dir, &repo, &args),
+        Err(_) => {
+            println!("No local Chaldea git checkout found; falling back to GitHub Releases...");
+            run_release_update(config_dir, &args)
         }
     }
-
-    let _ = std::process::Command::new(&install_dest)
-        .arg("--version")
-        .status();
-    if restarted {
-        let _ = std::process::Command::new(&install_dest)
-            .args(["uplink", "status"])
-            .status();
-    }
-    println!();
-    for line in post_update_hints(config_dir) {
-        println!("{line}");
-    }
-    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn test_update_args(repo: Option<PathBuf>) -> UpdateArgs {
+        UpdateArgs {
+            repo,
+            release: false,
+            version: None,
+            github_repo: None,
+            allow_dirty: false,
+            force: false,
+            no_restart: true,
+        }
+    }
 
     #[test]
     fn self_update_rejects_dirty_repo_and_non_git_directory() {
@@ -218,18 +561,14 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
 
-        // Non-git directory fails cleanly.
-        let err = run_self_update(
-            &dir,
-            UpdateArgs {
-                repo: Some(dir.clone()),
-                allow_dirty: false,
-                force: false,
-                no_restart: true,
-            },
-        )
-        .unwrap_err();
+        // Non-git directory fails cleanly when passed via explicit --repo.
+        let err = run_self_update(&dir, test_update_args(Some(dir.clone()))).unwrap_err();
         assert!(!err.to_string().is_empty());
+
+        // Combining --repo and --release is rejected cleanly.
+        let mut conflicting = test_update_args(Some(dir.clone()));
+        conflicting.release = true;
+        assert!(run_self_update(&dir, conflicting).is_err());
 
         // Initialize a minimal Chaldea-shaped git repository with an uncommitted dirty file.
         fs::create_dir_all(dir.join("uplink")).unwrap();
@@ -254,21 +593,54 @@ mod tests {
         run_git(&["commit", "-q", "-m", "init"]);
         fs::write(dir.join("dirty.txt"), "uncommitted").unwrap();
 
-        let err = run_self_update(
-            &dir,
-            UpdateArgs {
-                repo: Some(dir.clone()),
-                allow_dirty: false,
-                force: false,
-                no_restart: true,
-            },
-        )
-        .unwrap_err();
+        let err = run_self_update(&dir, test_update_args(Some(dir.clone()))).unwrap_err();
         assert!(
             err.to_string().contains("uncommitted changes"),
             "unexpected error: {err}"
         );
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn release_update_validators_and_sha256_parser_enforce_strict_bounds() {
+        assert_eq!(
+            validate_github_repo("kyonjova/chaldea").unwrap(),
+            "kyonjova/chaldea"
+        );
+        assert!(validate_github_repo("no-slash").is_err());
+        assert!(validate_github_repo("a/b/c").is_err());
+        assert!(validate_github_repo("../evil/repo").is_err());
+        assert!(validate_github_repo("owner/-bad").is_err());
+
+        assert_eq!(validate_release_tag("v1.0.0").unwrap(), "v1.0.0");
+        assert_eq!(validate_release_tag("v1.0.0-rc.1").unwrap(), "v1.0.0-rc.1");
+        assert!(validate_release_tag("1.0.0").is_err());
+        assert!(validate_release_tag("v1.0.0/../evil").is_err());
+        assert!(validate_release_tag("v1.0.0?foo=bar").is_err());
+
+        assert!(is_same_release_version("1.0.0", "v1.0.0"));
+        assert!(!is_same_release_version("0.1.0", "v1.0.0"));
+
+        let good_hash = "a".repeat(64);
+        let other_hash = "b".repeat(64);
+        let sums = format!(
+            "{other_hash}  chaldea-v1.0.0-linux-x86_64.tar.gz\n\
+             {good_hash}  chaldea-v1.0.0-linux-arm64.tar.gz\n"
+        );
+        assert_eq!(
+            parse_sha256_for_asset(&sums, "chaldea-v1.0.0-linux-arm64.tar.gz").as_deref(),
+            Some(good_hash.as_str())
+        );
+        assert_eq!(
+            parse_sha256_for_asset(&sums, "chaldea-v1.0.0-missing.tar.gz"),
+            None
+        );
+        // Bare single-hash `.sha256` file without filename also parses cleanly.
+        assert_eq!(
+            parse_sha256_for_asset(&good_hash, "chaldea-v1.0.0-linux-arm64.tar.gz").as_deref(),
+            Some(good_hash.as_str())
+        );
+        assert_eq!(parse_sha256_for_asset("not-a-hash", "any.tar.gz"), None);
     }
 
     #[test]

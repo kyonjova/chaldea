@@ -3,6 +3,7 @@ use std::process::Command;
 fn main() {
     println!("cargo:rerun-if-changed=../.git/HEAD");
     println!("cargo:rerun-if-changed=../.git/refs/heads");
+    println!("cargo:rerun-if-env-changed=CHALDEA_RELEASE_REPO");
 
     let pkg = env!("CARGO_PKG_VERSION");
     let sha = Command::new("git")

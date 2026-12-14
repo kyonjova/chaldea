@@ -112,7 +112,16 @@ pub(crate) struct UpdateArgs {
     /// Path to the chaldea git checkout (auto-detected from current directory or build path).
     #[arg(long, value_name = "DIR")]
     pub(crate) repo: Option<PathBuf>,
-    /// Rebuild and reinstall even if already on the latest commit.
+    /// Download and verify a prebuilt GitHub Release binary instead of building from git.
+    #[arg(long)]
+    pub(crate) release: bool,
+    /// Specific GitHub Release tag to install (e.g. `v1.0.0`; implies `--release`).
+    #[arg(long, value_name = "TAG")]
+    pub(crate) version: Option<String>,
+    /// Override GitHub repository (`OWNER/REPO`) used for release downloads.
+    #[arg(long, value_name = "OWNER/REPO")]
+    pub(crate) github_repo: Option<String>,
+    /// Rebuild or re-download even if already on the latest commit/release.
     #[arg(long)]
     pub(crate) force: bool,
     /// Do not restart chaldea-uplink.service after installing.

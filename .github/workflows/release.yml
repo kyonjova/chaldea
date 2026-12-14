@@ -1,0 +1,186 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  verify:
+    name: Verify Uplink & Aurora
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: uplink
+
+      - name: Rust format, clippy, and tests
+        run: |
+          cargo fmt --manifest-path uplink/Cargo.toml --check
+          cargo clippy --manifest-path uplink/Cargo.toml --all-targets -- -D warnings
+          cargo test --manifest-path uplink/Cargo.toml --locked
+
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 12.26.0
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+          cache-dependency-path: aurora/pnpm-lock.yaml
+
+      - name: Aurora check, test, and build
+        working-directory: aurora
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm check
+          pnpm test
+          pnpm build
+
+  build-uplink:
+    name: Build Uplink (${{ matrix.arch }})
+    needs: [verify]
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: linux-arm64
+            runner: ubuntu-24.04-arm
+          - arch: linux-x86_64
+            runner: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: uplink
+          key: release-${{ matrix.arch }}
+
+      - name: Build release binary
+        env:
+          CHALDEA_RELEASE_REPO: ${{ github.repository }}
+        run: cargo build --release --locked --manifest-path uplink/Cargo.toml
+
+      - name: Package tarball & SHA-256
+        env:
+          ARCH: ${{ matrix.arch }}
+          REF_NAME: ${{ github.ref_name }}
+          REF_TYPE: ${{ github.ref_type }}
+        run: |
+          VERSION="$REF_NAME"
+          if [ "$REF_TYPE" != "tag" ]; then
+            VERSION="dev-$(git rev-parse --short HEAD)"
+          fi
+          STAGE="dist/stage"
+          mkdir -p "$STAGE" dist/out
+          install -m 0755 uplink/target/release/chaldea "$STAGE/chaldea"
+          install -m 0644 LICENSE "$STAGE/LICENSE"
+          install -m 0644 README.md "$STAGE/README.md"
+          install -m 0644 THIRD_PARTY_LICENSES/README.md "$STAGE/THIRD_PARTY_LICENSES.md"
+          TARBALL="chaldea-${VERSION}-${ARCH}.tar.gz"
+          tar -C "$STAGE" -czf "dist/out/${TARBALL}" chaldea LICENSE README.md THIRD_PARTY_LICENSES.md
+          (cd dist/out && sha256sum "${TARBALL}" > "${TARBALL}.sha256")
+          ls -lh dist/out
+          cat "dist/out/${TARBALL}.sha256"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: uplink-${{ matrix.arch }}
+          path: dist/out/*
+          if-no-files-found: error
+
+  release:
+    name: Publish GitHub Release
+    needs: [build-uplink]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: uplink-*
+          path: release-assets
+          merge-multiple: true
+
+      - name: Assemble SHA256SUMS.txt
+        working-directory: release-assets
+        run: |
+          cat *.sha256 | sort -k2 > SHA256SUMS.txt
+          sha256sum -c SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          prerelease: ${{ contains(github.ref_name, '-') }}
+          files: |
+            release-assets/*.tar.gz
+            release-assets/*.sha256
+            release-assets/SHA256SUMS.txt
+
+  docker-aurora:
+    name: Publish Multi-Arch Aurora Docker Image
+    needs: [verify]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: docker/setup-qemu-action@v3
+
+      - uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Extract Docker metadata
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ghcr.io/${{ github.repository_owner }}/chaldea-aurora
+          tags: |
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+            type=semver,pattern={{major}}
+            type=raw,value=latest,enable=${{ !contains(github.ref_name, '-') }}
+
+      - name: Build and push linux/arm64 + linux/amd64 image
+        uses: docker/build-push-action@v6
+        with:
+          context: ./aurora
+          file: ./aurora/Dockerfile
+          platforms: linux/arm64,linux/amd64
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max

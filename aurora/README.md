@@ -31,7 +31,7 @@ open registration locks permanently.
    cp .env.example .env
    ```
    At minimum, set `UPLINK_URL`, `UPLINK_API_KEY`, and `ORIGIN`.
-4. Build and start:
+4. Build and start locally (or pull the prebuilt multi-arch `linux/arm64` + `linux/amd64` image published to `ghcr.io/<owner>/chaldea-aurora:latest` on GitHub releases):
    ```bash
    docker compose up -d --build
    ```
