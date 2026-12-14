@@ -899,6 +899,7 @@ pub async fn remove_group(app: &Arc<App>, name: &str, key: &str) -> Result<Value
             crate::flare::last_line(&output.stderr)
         )));
     }
+    app.store.prune_persisted_group(name);
     app.invalidate().await;
     let op = Operation {
         id: 0,

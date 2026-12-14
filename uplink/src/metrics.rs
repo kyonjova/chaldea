@@ -6,7 +6,8 @@
 //! the elapsed time. Acceptance is accepted drafts per draft-offering request round and depth
 //! is draft positions per progressing request round, both over the same window.
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -18,11 +19,12 @@ use tokio::sync::broadcast;
 
 use crate::comfy::ComfyState;
 use crate::config::OrbitBackend;
-use crate::flare::{Counters, Flare, Sample, SampleGroup};
+use crate::flare::{Counters, Flare, Sample, SampleGroup, Saved};
 use crate::nvml::{GpuProcess, NvmlGpuExtra, NvmlReader};
 use crate::prom::FlareDetail;
 use crate::services::ServiceStatus;
 use crate::sys::{HostReader, HostSample, hostname_short};
+use crate::util::now_millis;
 
 /// Points kept per group and per node: one hour at one sample per second.
 pub const HISTORY_POINTS: usize = 3600;
@@ -95,6 +97,45 @@ struct GroupHistory {
     /// Last observed `ModelMetadata` for this group, retained after the group stops so dormant
     /// hotswap discovery can continue advertising accurate modality/context metadata.
     last_model_meta: Option<crate::prom::ModelMetadata>,
+    /// Controller Unix ms when this launch was first observed running.
+    started_at_ms: u64,
+    /// Controller Unix ms when this group last served router or Flare traffic.
+    last_activity_ms: u64,
+}
+
+/// Persisted `group -> (model_id, ModelMetadata)` entry written to `state/group-models.json`
+/// so dormant saved groups retain accurate model IDs and capabilities across Uplink restarts.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PersistedGroupModel {
+    pub model_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub metadata: Option<crate::prom::ModelMetadata>,
+    #[serde(default)]
+    pub updated_at: u64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct PersistedGroupModelsFile {
+    #[serde(default = "default_group_models_schema")]
+    schema_version: u32,
+    #[serde(default)]
+    groups: BTreeMap<String, PersistedGroupModel>,
+}
+
+fn default_group_models_schema() -> u32 {
+    1
+}
+
+/// Per-group runtime activity snapshot used by idle auto-unload and LRU eviction.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RunningGroupActivity {
+    pub group: String,
+    pub running: bool,
+    pub serving: bool,
+    pub active_requests: u64,
+    pub pending_requests: u64,
+    pub started_at_ms: u64,
+    pub last_activity_ms: u64,
 }
 
 #[derive(Clone, Debug, Serialize, PartialEq)]
@@ -281,6 +322,10 @@ struct Inner {
     ups_live: Option<UpsLiveSummary>,
     /// Bounded 1-hour ring buffer of UPS wall-power & battery samples (`HISTORY_POINTS = 3600`).
     ups_points: VecDeque<UpsPoint>,
+    /// Last-seen saved Orbit group names from `flare orbit ls` (`None` until first listing).
+    saved_groups: Option<BTreeSet<String>>,
+    /// Persisted `group -> model_id + metadata` registry backed by `state/group-models.json`.
+    persisted_models: BTreeMap<String, PersistedGroupModel>,
 }
 
 /// One launch as the latest sample shows it.
@@ -299,6 +344,8 @@ pub struct Store {
     inner: Mutex<Inner>,
     ticks: broadcast::Sender<Arc<String>>,
     exits: broadcast::Sender<GroupExit>,
+    model_registry_path: Mutex<Option<PathBuf>>,
+    model_registry_persist_lock: Mutex<()>,
 }
 
 fn push<T>(points: &mut VecDeque<T>, point: T) {
@@ -309,7 +356,7 @@ fn push<T>(points: &mut VecDeque<T>, point: T) {
 }
 
 impl GroupHistory {
-    fn new(launch: &str) -> Self {
+    fn new(launch: &str, now_ms: u64) -> Self {
         Self {
             launch: launch.to_owned(),
             model: None,
@@ -322,6 +369,8 @@ impl GroupHistory {
             peaks: Peaks::default(),
             detail: None,
             last_model_meta: None,
+            started_at_ms: now_ms,
+            last_activity_ms: now_ms,
         }
     }
 
@@ -507,13 +556,51 @@ fn ups_series(points: &[UpsPoint]) -> Value {
 }
 
 impl Inner {
-    fn ingest(&mut self, sample: &Sample, from_stream: bool) -> Vec<GroupExit> {
+    /// Update `persisted_models` for `group` when `model_id` or `meta` carries new information.
+    /// Returns `true` when the on-disk `state/group-models.json` snapshot should be rewritten.
+    fn record_persisted_model(
+        &mut self,
+        group: &str,
+        model_id: &str,
+        meta: Option<&crate::prom::ModelMetadata>,
+        now_ms: u64,
+    ) -> bool {
+        let group = group.trim();
+        let model_id = model_id.trim();
+        if group.is_empty() || model_id.is_empty() {
+            return false;
+        }
+        if let Some(existing) = self.persisted_models.get(group)
+            && existing.model_id == model_id
+            && (meta.is_none() || existing.metadata.as_ref() == meta)
+        {
+            return false;
+        }
+        let next_meta = match (meta, self.persisted_models.get(group)) {
+            (Some(m), _) => Some(m.clone()),
+            (None, Some(prev)) if prev.model_id == model_id => prev.metadata.clone(),
+            (None, _) => None,
+        };
+        self.persisted_models.insert(
+            group.to_owned(),
+            PersistedGroupModel {
+                model_id: model_id.to_owned(),
+                metadata: next_meta,
+                updated_at: now_ms,
+            },
+        );
+        true
+    }
+
+    fn ingest(&mut self, sample: &Sample, from_stream: bool) -> (Vec<GroupExit>, bool) {
         self.cluster.clone_from(&sample.cluster);
         self.at = sample.at;
         if from_stream {
             self.received = Some(Instant::now());
         }
         self.samples += 1;
+        let now_ms = now_millis();
+        let mut registry_changed = false;
 
         // The running launch of every group name, with its ranks and rank zero's entry.
         let mut running: BTreeMap<&str, (&SampleGroup, Vec<RankState>, Option<&SampleGroup>)> =
@@ -571,22 +658,27 @@ impl Inner {
             self.url_hints.remove(name);
         }
         let complete = sample.nodes.iter().all(|node| node.reachable);
+        let mut observed_models: Vec<(String, String)> = Vec::new();
         for (name, (any, mut ranks, rank_zero)) in running {
             let history = self
                 .groups
                 .entry(name.to_owned())
-                .or_insert_with(|| GroupHistory::new(&any.id));
+                .or_insert_with(|| GroupHistory::new(&any.id, now_ms));
             let prev_rank0_node = history
                 .ranks
                 .iter()
                 .find(|r| r.rank == 0)
                 .map(|r| r.node.clone());
-            if history.launch != any.id {
-                // A new launch: its counters start from zero and its peaks are its own.
-                history.launch.clone_from(&any.id);
-                history.window.clear();
-                history.peaks = Peaks::default();
-                history.detail = None;
+            if history.launch != any.id || !history.running {
+                // A new launch (or freshly observed start): reset launch counters, peaks, and dwell/idle clocks.
+                if history.launch != any.id {
+                    history.launch.clone_from(&any.id);
+                    history.window.clear();
+                    history.peaks = Peaks::default();
+                    history.detail = None;
+                }
+                history.started_at_ms = now_ms;
+                history.last_activity_ms = now_ms;
                 let incoming_model = rank_zero
                     .and_then(|rz| rz.model.as_deref())
                     .or(any.model.as_deref())
@@ -605,8 +697,15 @@ impl Inner {
             if let Some(rz) = rank_zero {
                 history.model = rz.model.clone().or_else(|| any.model.clone());
                 history.uptime_seconds = rz.uptime_seconds;
+                let was_serving = history.serving;
                 history.serving = rz.metrics.is_some();
+                if history.serving && !was_serving {
+                    history.last_activity_ms = now_ms;
+                }
                 if let (Some(at), Some(counters)) = (rz.metrics_at, rz.metrics) {
+                    if counters.active > 0 || counters.pending > 0 {
+                        history.last_activity_ms = now_ms;
+                    }
                     history.sample(at, counters);
                 }
             } else {
@@ -617,8 +716,21 @@ impl Inner {
                     history.detail = None;
                 }
             }
+            if let Some(m) = history
+                .model
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                observed_models.push((name.to_owned(), m.to_owned()));
+            }
             if complete || ranks.len() >= history.ranks.len() {
                 history.ranks = ranks;
+            }
+        }
+        for (group_name, model_id) in observed_models {
+            if self.record_persisted_model(&group_name, &model_id, None, now_ms) {
+                registry_changed = true;
             }
         }
 
@@ -735,7 +847,7 @@ impl Inner {
                 },
             );
         }
-        stopped_serving
+        let exits = stopped_serving
             .into_iter()
             .map(|(group, launch, model, rank_nodes)| {
                 let exit = self.launches.get(&launch).and_then(|l| l.exit);
@@ -759,7 +871,8 @@ impl Inner {
                     at: sample.at,
                 }
             })
-            .collect()
+            .collect();
+        (exits, registry_changed)
     }
 
     fn stream(&self) -> Value {
@@ -815,7 +928,182 @@ impl Store {
             inner: Mutex::new(Inner::default()),
             ticks: broadcast::channel(16).0,
             exits: broadcast::channel(16).0,
+            model_registry_path: Mutex::new(None),
+            model_registry_persist_lock: Mutex::new(()),
         }
+    }
+
+    /// Attach `state_dir/group-models.json` persistence to this store, loading any previously
+    /// observed `group -> (model_id, ModelMetadata)` mappings so dormant hotswap discovery works
+    /// immediately across Uplink restarts.
+    pub fn attach_model_registry(&self, state_dir: &Path) {
+        let path = state_dir.join("group-models.json");
+        let loaded = match std::fs::read_to_string(&path) {
+            Ok(raw) => match serde_json::from_str::<PersistedGroupModelsFile>(&raw) {
+                Ok(parsed) => parsed.groups,
+                Err(err) => {
+                    tracing::warn!(
+                        path = %path.display(),
+                        error = %err,
+                        "ignoring corrupt persisted group-models registry; starting fresh"
+                    );
+                    BTreeMap::new()
+                }
+            },
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => BTreeMap::new(),
+            Err(err) => {
+                tracing::warn!(
+                    path = %path.display(),
+                    error = %err,
+                    "cannot read persisted group-models registry"
+                );
+                BTreeMap::new()
+            }
+        };
+        *self
+            .model_registry_path
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(path);
+        if !loaded.is_empty() {
+            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            for (group, entry) in loaded {
+                inner.persisted_models.entry(group).or_insert(entry);
+            }
+        }
+    }
+
+    fn persist_model_registry(&self) {
+        let Some(path) = self
+            .model_registry_path
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+        else {
+            return;
+        };
+        let _io_guard = self
+            .model_registry_persist_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let payload = {
+            let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            PersistedGroupModelsFile {
+                schema_version: 1,
+                groups: inner.persisted_models.clone(),
+            }
+        };
+        if let Err(err) = crate::config::write_atomic_json_0600(&path, &payload) {
+            tracing::warn!(
+                path = %path.display(),
+                error = %err,
+                "cannot persist group-models registry"
+            );
+        }
+    }
+
+    /// Remove a deleted saved group from the persisted model registry and cached saved-group list.
+    pub fn prune_persisted_group(&self, name: &str) {
+        let changed = {
+            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(saved) = inner.saved_groups.as_mut() {
+                saved.remove(name);
+            }
+            inner.persisted_models.remove(name).is_some()
+        };
+        if changed {
+            self.persist_model_registry();
+        }
+    }
+
+    /// Snapshot persisted `group -> PersistedGroupModel` entries for telemetry and tests.
+    pub fn persisted_models_snapshot(&self) -> BTreeMap<String, PersistedGroupModel> {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .persisted_models
+            .clone()
+    }
+
+    /// Cache the latest saved Orbit group names from `flare orbit ls` and seed persisted models
+    /// when `ls` already knows a saved group's model ID.
+    pub fn set_saved_groups(&self, saved: &[Saved]) {
+        let now_ms = now_millis();
+        let names: BTreeSet<String> = saved
+            .iter()
+            .map(|g| g.name.trim())
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .collect();
+        let registry_changed = {
+            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            inner.saved_groups = Some(names);
+            let mut changed = false;
+            for g in saved {
+                if let Some(model) = g.model.as_deref()
+                    && inner.record_persisted_model(&g.name, model, None, now_ms)
+                {
+                    changed = true;
+                }
+            }
+            changed
+        };
+        if registry_changed {
+            self.persist_model_registry();
+        }
+    }
+
+    /// Last-seen saved Orbit group names (`None` if no `flare orbit ls` listing has run yet).
+    pub fn saved_group_names(&self) -> Option<BTreeSet<String>> {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .saved_groups
+            .clone()
+    }
+
+    /// Record router or operator inference activity for `group` (used by idle auto-unload and LRU).
+    pub fn touch_group_activity(&self, group: &str, now_ms: u64) {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(history) = inner.groups.get_mut(group) {
+            history.last_activity_ms = history.last_activity_ms.max(now_ms);
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_group_activity_timestamps_for_test(
+        &self,
+        group: &str,
+        started_at_ms: u64,
+        last_activity_ms: u64,
+    ) {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(history) = inner.groups.get_mut(group) {
+            history.started_at_ms = started_at_ms;
+            history.last_activity_ms = last_activity_ms;
+        }
+    }
+
+    /// Per-group runtime activity snapshot for every currently running group.
+    pub fn running_groups_activity(&self) -> Vec<RunningGroupActivity> {
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner
+            .groups
+            .iter()
+            .filter(|(_, g)| g.running)
+            .map(|(name, g)| {
+                let (active_requests, pending_requests) =
+                    g.points.back().map_or((0, 0), |p| (p.active, p.pending));
+                RunningGroupActivity {
+                    group: name.clone(),
+                    running: g.running,
+                    serving: g.serving,
+                    active_requests,
+                    pending_requests,
+                    started_at_ms: g.started_at_ms,
+                    last_activity_ms: g.last_activity_ms,
+                }
+            })
+            .collect()
     }
 
     /// Record one sample from the `--watch` stream and publish the live view to subscribers.
@@ -830,12 +1118,15 @@ impl Store {
 
     fn ingest_with_source(&self, sample: &Sample, from_stream: bool) {
         let has_listeners = self.ticks.receiver_count() > 0;
-        let (live, exits) = {
+        let (live, exits, registry_changed) = {
             let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            let exits = inner.ingest(sample, from_stream);
+            let (exits, registry_changed) = inner.ingest(sample, from_stream);
             let live = has_listeners.then(|| inner.live().to_string());
-            (live, exits)
+            (live, exits, registry_changed)
         };
+        if registry_changed {
+            self.persist_model_registry();
+        }
         if let Some(text) = live {
             let _ = self.ticks.send(Arc::new(text));
         }
@@ -1144,9 +1435,10 @@ impl Store {
         out
     }
 
-    /// Last-seen `(model_id, Option<ModelMetadata>)` for groups in `allowed` that this store has
-    /// observed (including stopped/dormant groups). Filtering by `allowed` avoids cloning metadata
-    /// for non-hotswappable groups on every model-listing request.
+    /// Last-seen `(model_id, Option<ModelMetadata>)` for groups in `allowed` that this store or
+    /// its persisted `state/group-models.json` registry has observed (including dormant groups
+    /// across Uplink restarts). Filtering by `allowed` avoids cloning metadata for non-hotswappable
+    /// groups on every model-listing request.
     pub fn known_group_models_for(
         &self,
         allowed: &std::collections::BTreeSet<String>,
@@ -1154,26 +1446,41 @@ impl Store {
         let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let mut out = HashMap::new();
         for name in allowed {
-            let Some(group) = inner.groups.get(name) else {
-                continue;
-            };
-            let meta = group
-                .detail
-                .as_ref()
-                .map(|d| &d.model)
-                .or(group.last_model_meta.as_ref());
-            let model = meta
-                .map(|m| m.id.trim())
-                .filter(|s| !s.is_empty())
-                .or_else(|| {
-                    group
-                        .model
-                        .as_deref()
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                });
-            if let Some(m) = model {
-                out.insert(name.clone(), (m.to_owned(), meta.cloned()));
+            if let Some(group) = inner.groups.get(name) {
+                let meta = group
+                    .detail
+                    .as_ref()
+                    .map(|d| &d.model)
+                    .or(group.last_model_meta.as_ref());
+                let model = meta
+                    .map(|m| m.id.trim())
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| {
+                        group
+                            .model
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                    });
+                if let Some(m) = model {
+                    let resolved_meta = meta.cloned().or_else(|| {
+                        inner
+                            .persisted_models
+                            .get(name)
+                            .filter(|p| p.model_id == m)
+                            .and_then(|p| p.metadata.clone())
+                    });
+                    out.insert(name.clone(), (m.to_owned(), resolved_meta));
+                    continue;
+                }
+            }
+            if let Some(persisted) = inner.persisted_models.get(name)
+                && !persisted.model_id.trim().is_empty()
+            {
+                out.insert(
+                    name.clone(),
+                    (persisted.model_id.clone(), persisted.metadata.clone()),
+                );
             }
         }
         out
@@ -1201,14 +1508,29 @@ impl Store {
 
     /// Attach enriched Flare Prometheus telemetry to `name` when `launch` is still active.
     pub fn set_group_detail(&self, name: &str, launch: &str, detail: FlareDetail) {
-        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(group) = inner
-            .groups
-            .get_mut(name)
-            .filter(|group| group.running && group.launch == launch)
-        {
-            group.last_model_meta = Some(detail.model.clone());
-            group.detail = Some(detail);
+        let now_ms = now_millis();
+        let registry_changed = {
+            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let mut updated_meta = None;
+            if let Some(group) = inner
+                .groups
+                .get_mut(name)
+                .filter(|group| group.running && group.launch == launch)
+            {
+                group.last_model_meta = Some(detail.model.clone());
+                if !detail.model.id.trim().is_empty() {
+                    updated_meta = Some(detail.model.clone());
+                }
+                group.detail = Some(detail);
+            }
+            if let Some(meta) = updated_meta {
+                inner.record_persisted_model(name, &meta.id, Some(&meta), now_ms)
+            } else {
+                false
+            }
+        };
+        if registry_changed {
+            self.persist_model_registry();
         }
     }
 
@@ -1840,5 +2162,70 @@ pub(crate) mod tests {
             hist_1h["ups"]["series"]["at"],
             json!([100_000, 500_000, 600_000])
         );
+    }
+
+    #[test]
+    fn persisted_group_models_round_trip_and_prune() {
+        let dir = std::env::temp_dir().join(format!(
+            "chaldea-group-models-test-{}-{}",
+            std::process::id(),
+            now_millis()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let store = Store::new();
+        store.attach_model_registry(&dir);
+
+        let sample = Sample {
+            cluster: "spark".into(),
+            at: 10_000,
+            nodes: vec![crate::flare::SampleNode {
+                name: "spark-0".into(),
+                reachable: true,
+                error: None,
+                gpus: Vec::new(),
+                groups: vec![SampleGroup {
+                    id: "launch-1".into(),
+                    name: "qwen38".into(),
+                    rank: 0,
+                    running: true,
+                    exit: None,
+                    uptime_seconds: 12,
+                    metrics_at: Some(10_000),
+                    metrics: Some(Counters::default()),
+                    model: Some("Qwen/Qwen3-Coder-Next".into()),
+                }],
+            }],
+        };
+        store.ingest(&sample);
+
+        let mut detail = FlareDetail::default();
+        detail.model = crate::prom::ModelMetadata {
+            id: "Qwen/Qwen3-Coder-Next".into(),
+            max_model_len: Some(262_144),
+            modality: Some("text->text".into()),
+            ..Default::default()
+        };
+        store.set_group_detail("qwen38", "launch-1", detail);
+
+        // Subsequent sample without detail must NOT clobber persisted metadata.
+        store.ingest(&sample);
+
+        // Fresh Store after restart immediately recalls persisted model_id + metadata.
+        let restarted = Store::new();
+        restarted.attach_model_registry(&dir);
+        let allowed = BTreeSet::from(["qwen38".to_owned()]);
+        let known = restarted.known_group_models_for(&allowed);
+        let (model_id, meta) = known.get("qwen38").expect("persisted entry");
+        assert_eq!(model_id, "Qwen/Qwen3-Coder-Next");
+        assert_eq!(meta.as_ref().and_then(|m| m.max_model_len), Some(262_144));
+
+        // Pruning removes both in-memory and on-disk entries.
+        restarted.prune_persisted_group("qwen38");
+        let after_prune = Store::new();
+        after_prune.attach_model_registry(&dir);
+        assert!(after_prune.known_group_models_for(&allowed).is_empty());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

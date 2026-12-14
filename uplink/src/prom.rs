@@ -1055,6 +1055,7 @@ pub async fn supervise(
         if need_url && last_ls.is_none_or(|t| t.elapsed() >= Duration::from_secs(10)) {
             last_ls = Some(Instant::now());
             if let Ok(ls) = flare.ls().await {
+                store.set_saved_groups(&ls.saved);
                 for saved in ls.saved {
                     if let Some(url) = saved.url {
                         urls.insert(saved.name, url);

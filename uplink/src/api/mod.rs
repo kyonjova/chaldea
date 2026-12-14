@@ -340,6 +340,7 @@ impl App {
             &config.flare_update,
             state_directory.clone(),
         );
+        store.attach_model_registry(&state_directory);
         Self {
             config,
             flare,
@@ -577,6 +578,7 @@ impl App {
             return Ok(ls.clone());
         }
         let ls = Arc::new(self.flare.ls().await?);
+        self.store.set_saved_groups(&ls.saved);
         *cached = Some((Instant::now(), ls.clone()));
         Ok(ls)
     }
