@@ -2417,13 +2417,21 @@ async fn include_saved_groups_discovers_persisted_models_and_honors_exclude_grou
     perms.set_mode(0o755);
     std::fs::set_permissions(&fake_flare, perms).unwrap();
 
-    let mut cfg = Config::default();
-    cfg.flare = fake_flare;
-    cfg.openai.enabled = true;
-    cfg.openai.require_auth = false;
-    cfg.openai.hotswap.enabled = true;
-    cfg.openai.hotswap.include_saved_groups = true;
-    cfg.openai.hotswap.exclude_groups = vec!["bench-only".into()];
+    let cfg = Config {
+        flare: fake_flare,
+        openai: OpenAiRouterConfig {
+            enabled: true,
+            require_auth: false,
+            hotswap: OpenAiHotswapConfig {
+                enabled: true,
+                include_saved_groups: true,
+                exclude_groups: vec!["bench-only".into()],
+                ..OpenAiHotswapConfig::default()
+            },
+            ..OpenAiRouterConfig::default()
+        },
+        ..Config::default()
+    };
 
     let flare = Flare::cli(cfg.flare.clone(), None, Vec::new());
     let store = Arc::new(Store::new());
@@ -2534,13 +2542,21 @@ async fn standalone_idle_unload_respects_dwell_excludes_and_unloads_only_idle_gr
     std::fs::set_permissions(&fake_flare, perms).unwrap();
 
     // Standalone: BOTH openai.enabled and hotswap.enabled are false, only idle_unload_minutes is set.
-    let mut cfg = Config::default();
-    cfg.flare = fake_flare;
-    cfg.openai.enabled = false;
-    cfg.openai.hotswap.enabled = false;
-    cfg.openai.hotswap.idle_unload_minutes = 15;
-    cfg.openai.hotswap.min_dwell_seconds = 60;
-    cfg.openai.hotswap.exclude_groups = vec!["pinned-grp".into()];
+    let cfg = Config {
+        flare: fake_flare,
+        openai: OpenAiRouterConfig {
+            enabled: false,
+            hotswap: OpenAiHotswapConfig {
+                enabled: false,
+                idle_unload_minutes: 15,
+                min_dwell_seconds: 60,
+                exclude_groups: vec!["pinned-grp".into()],
+                ..OpenAiHotswapConfig::default()
+            },
+            ..OpenAiRouterConfig::default()
+        },
+        ..Config::default()
+    };
 
     let flare = Flare::cli(cfg.flare.clone(), None, Vec::new());
     let store = Arc::new(Store::new());
@@ -2688,15 +2704,23 @@ async fn max_loaded_groups_evicts_least_recently_used_disjoint_group_before_swit
     perms.set_mode(0o755);
     std::fs::set_permissions(&fake_flare, perms).unwrap();
 
-    let mut cfg = Config::default();
-    cfg.flare = fake_flare;
-    cfg.openai.enabled = true;
-    cfg.openai.hotswap.enabled = true;
-    cfg.openai.hotswap.include_saved_groups = true;
-    cfg.openai.hotswap.max_loaded_groups = 2;
-    cfg.openai.hotswap.min_dwell_seconds = 0;
-    cfg.openai.hotswap.drain_timeout_seconds = 0;
-    cfg.openai.hotswap.swap_timeout_seconds = 15;
+    let cfg = Config {
+        flare: fake_flare,
+        openai: OpenAiRouterConfig {
+            enabled: true,
+            hotswap: OpenAiHotswapConfig {
+                enabled: true,
+                include_saved_groups: true,
+                max_loaded_groups: 2,
+                min_dwell_seconds: 0,
+                drain_timeout_seconds: 0,
+                swap_timeout_seconds: 15,
+                ..OpenAiHotswapConfig::default()
+            },
+            ..OpenAiRouterConfig::default()
+        },
+        ..Config::default()
+    };
 
     let flare = Flare::cli(cfg.flare.clone(), None, Vec::new());
     let store = Arc::new(Store::new());

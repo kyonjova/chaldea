@@ -20,24 +20,35 @@ include_http_services = false            # set true to also route kind="http" au
 
 Keep inference bearer keys separate from Uplink's admin keys (`keys.toml`). Listener `:7979` serves only `/health`, `/v1/models`, `/v1/model/info`, and `/v1/*` inference routes (plus their un-versioned `/models`, `/models/{*id}`, and `/model/info` aliases) — zero `/api/*` cluster-control endpoints exist on this port.
 
-### Optional: On-Demand Model Hotswap (`[openai.hotswap]`)
+### Optional: On-Demand Model Hotswap & Idle Auto-Unload (`[openai.hotswap]`)
 
-To allow requests for a dormant saved Orbit group (for example, an image diffusion model while your primary LLM is loaded) to drain and swap automatically:
+To expose every saved Orbit group as a selectable model in Open WebUI, DSH, or Bifrost — automatically draining/loading on demand and unloading idle models to save unified RAM and wall power:
 
 ```toml
 [openai.hotswap]
 enabled = true
-allowed_groups = ["deepseek-v4", "z-image-turbo"] # empty fails closed for all swaps
+# Option A: dynamically discover every saved Orbit group (minus exclude_groups):
+include_saved_groups = true
+exclude_groups = ["bench-only"]
+# Option B: explicit allowlist only (default when include_saved_groups = false; empty fails closed):
+# allowed_groups = ["deepseek-v4", "z-image-turbo"]
+
 min_dwell_seconds = 60
 drain_timeout_seconds = 30       # 0 = refuse immediately when busy; >0 clamped to 5..=1800s
 swap_timeout_seconds = 180       # client wait budget (10..=1800s); raise for >3m cold loads
 max_waiters = 16                 # coalesced callers queued behind the swap leader
-idle_return_group = "deepseek-v4"
-idle_return_seconds = 600        # 0 disables automatic idle return
+idle_unload_minutes = 30         # standalone per-group idle auto-unload (0 disables; works even if enabled = false)
+max_loaded_groups = 0            # 0 = topology-overlap eviction only; >0 caps concurrent groups via LRU eviction
+# idle_return_group = "deepseek-v4"
+# idle_return_seconds = 600      # 0 disables automatic idle return
 
 [openai.hotswap.model_map]
 z-image = "z-image-turbo"
 ```
+
+Uplink persists every observed `group → (model_id, ModelMetadata)` mapping atomically to `state/group-models.json` (`0600`) so dormant saved groups continue advertising accurate model IDs, `max_model_len`, and modalities in `GET /v1/models` and `GET /v1/model/info` immediately after restarts. Deleted groups are pruned automatically on `DELETE /api/groups/{name}`.
+
+`idle_unload_minutes` also works **standalone** (even when `[openai.hotswap].enabled = false` or `[openai].enabled = false`): any non-excluded serving Flare group with zero router and Flare traffic for `idle_unload_minutes` is gracefully drained and stopped while active sibling groups on disjoint Sparks stay hot. ComfyUI and auxiliary services are never stopped by idle auto-unload (use `[quiet_hours]` for scheduled full-stack unloads).
 
 After restarting Uplink (`systemctl --user restart chaldea-uplink`), verify the listener:
 
@@ -118,5 +129,5 @@ If `dsh` already points at Bifrost (and Bifrost points at `:7979/v1`), updating 
 
 - **`401 invalid_api_key` on `:7979`:** Confirm the client sends the inference key from `[openai].api_keys` / `api_key_env`, not an Uplink `/api/*` admin key.
 - **`503 openai_auth_unconfigured`:** `require_auth = true` is set, but both `api_keys` and `api_key_env` resolved empty.
-- **`404 model_not_found` for a dormant model:** Verify `[openai.hotswap].enabled = true` and the target saved Orbit group is listed in `allowed_groups` (empty `allowed_groups` fails closed).
+- **`404 model_not_found` for a dormant model:** Verify `[openai.hotswap].enabled = true` and the target saved Orbit group is either listed in `allowed_groups` or discovered via `include_saved_groups = true` (and not listed in `exclude_groups`).
 - **`503 hotswap_busy` / `hotswap_cooldown` / `hotswap_quiet_hours` / `hotswap_ups_outage`:** Inspect the `Retry-After` header and `GET /api/gateway` (`openai.hotswap`) for the active guard or in-flight swap. On slow cold starts, raise `swap_timeout_seconds` (for load time) and/or `connect_timeout_seconds` (if rank-0 accept lags immediately after serving begins).

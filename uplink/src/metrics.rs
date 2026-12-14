@@ -2199,12 +2199,14 @@ pub(crate) mod tests {
         };
         store.ingest(&sample);
 
-        let mut detail = FlareDetail::default();
-        detail.model = crate::prom::ModelMetadata {
-            id: "Qwen/Qwen3-Coder-Next".into(),
-            max_model_len: Some(262_144),
-            modality: Some("text->text".into()),
-            ..Default::default()
+        let detail = FlareDetail {
+            model: crate::prom::ModelMetadata {
+                id: "Qwen/Qwen3-Coder-Next".into(),
+                max_model_len: Some(262_144),
+                modality: Some("text->text".into()),
+                ..Default::default()
+            },
+            ..FlareDetail::default()
         };
         store.set_group_detail("qwen38", "launch-1", detail);
 

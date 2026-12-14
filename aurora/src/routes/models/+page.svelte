@@ -295,26 +295,46 @@
 							</span>
 						{/if}
 						{#if oa.hotswap?.enabled}
-							{@const allowedCount = oa.hotswap.allowed_groups.length}
+							{@const effGroups = oa.hotswap.effective_allowed_groups ?? oa.hotswap.allowed_groups}
+							{@const allowedCount = effGroups.length}
 							{@const pillColor = oa.hotswap.active_swap
 								? 'var(--c-amber)'
 								: allowedCount === 0
 									? 'var(--c-muted)'
 									: 'var(--c-violet)'}
+							{@const tipParts = [
+								allowedCount === 0
+									? 'Fail-closed: no eligible hotswap groups'
+									: `${oa.hotswap.include_saved_groups ? 'Auto-discovered' : 'Allowed'}: ${effGroups.join(', ')}`,
+								oa.hotswap.idle_return_group
+									? `idle return → ${oa.hotswap.idle_return_group} (${oa.hotswap.idle_return_seconds}s)`
+									: null,
+								(oa.hotswap.max_loaded_groups ?? 0) > 0
+									? `LRU cap: ${oa.hotswap.max_loaded_groups} loaded`
+									: null
+							].filter(Boolean)}
 							<span
 								class="rounded-full px-2 py-0.5 font-mono text-[11px] font-semibold"
 								style="background: color-mix(in srgb, {pillColor} 16%, transparent); color: {pillColor}"
-								title={allowedCount === 0
-									? 'Fail-closed: allowed_groups is empty; no automatic swaps can run'
-									: oa.hotswap.idle_return_group
-										? `Allowed: ${oa.hotswap.allowed_groups.join(', ')} · idle return → ${oa.hotswap.idle_return_group} (${oa.hotswap.idle_return_seconds}s)`
-										: `Allowed: ${oa.hotswap.allowed_groups.join(', ')}`}
+								title={tipParts.join(' · ')}
 							>
 								{oa.hotswap.active_swap
 									? `swapping → ${oa.hotswap.active_swap.target_group}`
 									: allowedCount === 0
 										? 'hotswap · no groups allowed'
-										: `hotswap · ${allowedCount} group${allowedCount === 1 ? '' : 's'}`}
+										: `hotswap · ${allowedCount} group${allowedCount === 1 ? '' : 's'}${oa.hotswap.include_saved_groups ? ' (auto)' : ''}`}
+							</span>
+						{/if}
+						{#if (oa.hotswap?.idle_unload_minutes ?? 0) > 0}
+							{@const idleEntries = Object.entries(oa.hotswap?.group_idle_seconds ?? {})}
+							<span
+								class="rounded-full px-2 py-0.5 font-mono text-[11px] font-semibold"
+								style="background: color-mix(in srgb, var(--c-cyan) 14%, transparent); color: var(--c-cyan)"
+								title={idleEntries.length > 0
+									? `Auto-unloads idle Flare groups after ${oa.hotswap?.idle_unload_minutes}m · current idle: ${idleEntries.map(([name, s]) => `${name} ${Math.floor(s / 60)}m${s % 60}s`).join(', ')}`
+									: `Auto-unloads idle Flare groups after ${oa.hotswap?.idle_unload_minutes}m of inactivity`}
+							>
+								idle unload · {oa.hotswap?.idle_unload_minutes}m
 							</span>
 						{/if}
 						<span class="font-mono text-[11px]" style="color: var(--c-muted)">
@@ -518,6 +538,11 @@
 								<StatusBadge tone={isServing ? 'ok' : isRunning ? 'amber' : 'muted'}>
 									{isServing ? 'Serving' : isRunning ? 'Loading' : 'Stopped'}
 								</StatusBadge>
+								{#if !isRunning && gateway?.openai?.hotswap?.enabled && (gateway.openai.hotswap.effective_allowed_groups ?? gateway.openai.hotswap.allowed_groups).includes(g.name)}
+									<StatusBadge tone="violet" title="Listed as dormant on /v1/models and auto-loaded on demand">
+										Hotswap
+									</StatusBadge>
+								{/if}
 
 								{#if isRunning}
 									<span

@@ -413,6 +413,9 @@ export interface OpenAiHotswapActiveSwap {
 export interface OpenAiHotswapStatus {
 	enabled: boolean;
 	allowed_groups: string[];
+	include_saved_groups?: boolean;
+	exclude_groups?: string[];
+	effective_allowed_groups?: string[];
 	model_map: Record<string, string>;
 	min_dwell_seconds: number;
 	drain_timeout_seconds: number;
@@ -420,6 +423,10 @@ export interface OpenAiHotswapStatus {
 	max_waiters: number;
 	idle_return_group?: string | null;
 	idle_return_seconds: number;
+	idle_unload_minutes?: number;
+	max_loaded_groups?: number;
+	group_idle_seconds?: Record<string, number>;
+	persisted_models_count?: number;
 	active_swap?: OpenAiHotswapActiveSwap | null;
 	last_swap_group?: string | null;
 	last_swap_at?: number | null;
@@ -431,6 +438,8 @@ export interface OpenAiHotswapStatus {
 		timed_out?: number;
 		late_succeeded?: number;
 		idle_returns: number;
+		idle_unloads?: number;
+		lru_evictions?: number;
 	};
 }
 

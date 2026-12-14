@@ -1724,7 +1724,41 @@ class MockCluster {
 						groups: list.map((e) => e.group),
 						endpoints: list.map((e) => e.url),
 						max_model_len: list[0]?.max_model_len ?? null
-					}))
+					})),
+					hotswap: {
+						enabled: true,
+						allowed_groups: [],
+						include_saved_groups: true,
+						exclude_groups: [],
+						effective_allowed_groups: this.customGroups.map((g) => g.name),
+						model_map: {},
+						min_dwell_seconds: 60,
+						drain_timeout_seconds: 30,
+						swap_timeout_seconds: 180,
+						max_waiters: 16,
+						idle_return_group: null,
+						idle_return_seconds: 600,
+						idle_unload_minutes: 30,
+						max_loaded_groups: 0,
+						group_idle_seconds: Object.fromEntries(
+							[...this.running.keys()].map((name) => [name, 95])
+						),
+						persisted_models_count: this.customGroups.length,
+						active_swap: null,
+						last_swap_group: null,
+						last_swap_at: null,
+						counters: {
+							succeeded: 2,
+							failed: 0,
+							rejected: 0,
+							coalesced: 1,
+							timed_out: 0,
+							late_succeeded: 0,
+							idle_returns: 0,
+							idle_unloads: 1,
+							lru_evictions: 0
+						}
+					}
 				}
 			});
 		}

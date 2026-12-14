@@ -29,7 +29,9 @@ use tokio::net::TcpStream;
 use tokio::sync::watch;
 
 use crate::api::App;
-use crate::config::{OpenAiHotswapConfig, OpenAiRouterConfig};
+#[cfg(test)]
+use crate::config::OpenAiHotswapConfig;
+use crate::config::OpenAiRouterConfig;
 use crate::control::{self, OperationEvent, OperationState, Refusal, StopDrain};
 use crate::prom::{ModelMetadata, format_host_header, parse_http_url};
 
