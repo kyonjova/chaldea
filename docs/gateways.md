@@ -78,11 +78,12 @@ curl -s -H "Authorization: Bearer $CHALDEA_OPENAI_API_KEY" http://192.0.2.10:797
 
 If you already route traffic through **Bifrost** (`maximhq/bifrost`) pointed directly at a Flare rank-0 port (`http://<spark-0-ip>:7777`), switch that provider to Chaldea's unified router:
 
-1. Open Bifrost's **Providers** page, select your existing Spark / Flare custom OpenAI provider, and click **Edit Provider Config**.
-2. Change the port in **Base URL** from `:7777` to `:7979` (keep the same path format that worked with Flare, e.g. `http://192.0.2.10:7979` or `http://192.0.2.10:7979/v1` depending on whether your Bifrost custom provider appends `/v1` automatically).
-3. Under **Configured keys** (no Extra Headers needed), click **+ Add Key** (or edit your existing key) and paste the `sk-chaldea-...` inference key from `[openai].api_keys` / `CHALDEA_OPENAI_API_KEY`. Bifrost sends configured provider keys as `Authorization: Bearer <key>` automatically. *(If `require_auth = false` on a private LAN, any non-empty placeholder string satisfies OpenAI SDKs.)*
-4. Click **Refresh model list** so Bifrost discovers the models currently advertised by `GET /v1/models` (plus any dormant `[openai.hotswap]` saved groups).
-5. Send a test chat completion through Bifrost and confirm the request counter increments in Aurora (`/models` → **Unified OpenAI Router** bar) or `GET /api/gateway`.
+1. Open Bifrost's **Providers** page, select your existing Spark / Flare custom OpenAI provider, and click **Edit Provider Config → Network**.
+2. Set **Base URL** to `http://192.0.2.10:7979` (**without** `/v1` — Bifrost appends `/v1/models` and `/v1/chat/completions` automatically; including `/v1` causes `GET /v1/v1/models` → `HTTP 405`).
+3. Ensure **Allow Private Network** is toggled **ON** (required by Bifrost for RFC 1918 LAN IPs), and if using `[openai.hotswap]`, set **Timeout (seconds)** ≥ `swap_timeout_seconds` (for example `300`) so cold model loads do not time out.
+4. Under **Configured keys** (no Extra Headers needed), click **+ Add Key** (or edit your existing key) and paste the `sk-chaldea-...` inference key from `[openai].api_keys` / `CHALDEA_OPENAI_API_KEY`. Bifrost sends configured provider keys as `Authorization: Bearer <key>` automatically. *(If `require_auth = false` on a private LAN, any non-empty placeholder string satisfies OpenAI SDKs.)*
+5. Click **Refresh model list** so Bifrost discovers the models currently advertised by `GET /v1/models` (plus any dormant `[openai.hotswap]` saved groups).
+6. Send a test chat completion through Bifrost and confirm the request counter increments in Aurora (`/models` → **Unified OpenAI Router** bar) or `GET /api/gateway`.
 
 ### Automatic Sync Webhook (`[[gateway_hook]]`)
 
