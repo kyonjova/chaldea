@@ -20,7 +20,7 @@ stream. `chaldea top` provides a Corona-inspired multi-node terminal cockpit
 over Uplink with interactive model switching, auxiliary services, benchmarks,
 theme picker, cancellation, and live log streaming.
 
-227 Rust unit/integration tests and 15 Aurora Node server/client tests pass on the
+228 Rust unit/integration tests and 15 Aurora Node server/client tests pass on the
 development machine (control tests against `uplink/tests/fake-flare` with
 `FAKE_FLARE_STATE`). Core Uplink routes,
 TLS, 4-node NVML/SSH/RDMA telemetry, 4-node passwordless cache purge, TP4
@@ -337,7 +337,7 @@ start/stop script.
       3. *Managed single-node Ignition runner (`POST /api/catalog/ignition/build`,
          `/cancel`, `/help`, `/stream`):* targets any idle Spark locally or over
          SSH (saving directly to that Spark's `~/.cache/flare/cores` while other
-         Sparks keep serving), persists state to `state/ignition-job.json`
+         Sparks keep serving), persists state to `state/ignition-jobs.json`
          (`0600`), guards per-node exclusivity with `control`, exposes inline
          `ignition export MODEL --help`, and integrates into Aurora `/catalog`.
 - [x] **Multi-Node & Stacked Parallel Ignition Slots:**

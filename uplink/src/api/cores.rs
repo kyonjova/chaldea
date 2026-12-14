@@ -333,10 +333,9 @@ fn ensure_ignition_idle_on_nodes(
         let hits_ign = if valid_nodes.is_empty() {
             crate::sys::is_local_node(&ign_node)
         } else {
-            valid_nodes.iter().any(|n| {
-                n.eq_ignore_ascii_case(&ign_node)
-                    || (crate::sys::is_local_node(n) && crate::sys::is_local_node(&ign_node))
-            })
+            valid_nodes
+                .iter()
+                .any(|n| crate::sys::same_spark_node(n, &ign_node))
         };
         if hits_ign {
             return Err(ApiError(

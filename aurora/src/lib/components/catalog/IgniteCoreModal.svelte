@@ -4,6 +4,8 @@
 	import { apiPost } from '$lib/api';
 	import ModalShell from '$lib/components/ModalShell.svelte';
 	import IgniteSlotCard, {
+		isLocalCheckpointAccessible,
+		parseUnifiedTpSizes,
 		type IgniteDraftSlot
 	} from '$lib/components/catalog/IgniteSlotCard.svelte';
 	import { cluster } from '$lib/stores/cluster.svelte';
@@ -187,8 +189,10 @@
 				: (supported.find((t) => t <= maxAvail) ?? supported[0] ?? 1);
 		const picked = pickBestPlacement(tp, opts.avail);
 		const rank0Info = nodes.find((n) => n.name === picked.nodes[0]) ?? null;
-		const canUseLocal = Boolean(
-			opts.localCheckpointDir && (modelsDirShared || !rank0Info || rank0Info.is_controller)
+		const canUseLocal = isLocalCheckpointAccessible(
+			opts.localCheckpointDir,
+			modelsDirShared,
+			rank0Info
 		);
 		return {
 			uid: nextSlotUid++,
@@ -205,6 +209,8 @@
 			autotuneEffort: 'default',
 			compileWorkers: '',
 			transferStreams: '',
+			tpSizesText: '',
+			failOnDivergence: false,
 			lockGpuClocks: false,
 			reuseWeights: false,
 			noWeights: false,
@@ -233,6 +239,8 @@
 			autotuneEffort: 'default',
 			compileWorkers: '',
 			transferStreams: '',
+			tpSizesText: '',
+			failOnDivergence: false,
 			lockGpuClocks: false,
 			reuseWeights: false,
 			noWeights: false,
@@ -377,9 +385,7 @@
 		const picked = pickBestPlacement(tp, avail);
 		const localDir = hit.local_status === 'up_to_date' && hit.target_dir ? hit.target_dir : null;
 		const rank0Info = nodes.find((n) => n.name === picked.nodes[0]) ?? null;
-		const canUseLocal = Boolean(
-			localDir && (modelsDirShared || !rank0Info || rank0Info.is_controller)
-		);
+		const canUseLocal = isLocalCheckpointAccessible(localDir, modelsDirShared, rank0Info);
 		slot.model = hit.alias;
 		slot.kind = kind;
 		slot.supportedTpSizes = supported;
@@ -408,8 +414,10 @@
 
 	async function launchSlot(slot: IgniteDraftSlot): Promise<boolean> {
 		const rank0Info = nodes.find((n) => n.name === slot.selectedNodes[0]) ?? null;
-		const canUseLocal = Boolean(
-			slot.localCheckpointDir && (modelsDirShared || !rank0Info || rank0Info.is_controller)
+		const canUseLocal = isLocalCheckpointAccessible(
+			slot.localCheckpointDir,
+			modelsDirShared,
+			rank0Info
 		);
 		const modelArg =
 			slot.weightSource === 'local' && canUseLocal && slot.localCheckpointDir
@@ -470,6 +478,26 @@
 					return false;
 				}
 				payload.transfer_streams = n;
+			}
+			if (slot.tpSizesText.trim()) {
+				const parsedTp = parseUnifiedTpSizes(slot.tpSizesText);
+				if (parsedTp.error) {
+					slot.submitError = parsedTp.error;
+					return false;
+				}
+				if (parsedTp.sizes.length > 0) {
+					payload.tp = parsedTp.sizes;
+				}
+				if (slot.failOnDivergence) {
+					if (parsedTp.sizes.length < 2) {
+						slot.submitError = 'fail_on_divergence requires at least two distinct --tp sizes';
+						return false;
+					}
+					payload.fail_on_divergence = true;
+				}
+			} else if (slot.failOnDivergence) {
+				slot.submitError = 'fail_on_divergence requires at least two distinct --tp sizes';
+				return false;
 			}
 
 			const res = await apiPost<{ job: IgnitionJob }>('/api/catalog/ignition/build', payload, {

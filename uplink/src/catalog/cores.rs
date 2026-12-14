@@ -745,7 +745,7 @@ pub async fn inspect_hf_core_repo(app: &App, raw_url: &str) -> Result<Value, Cat
     let active_ign = app.catalog.ignition.active_nodes();
     let free_nodes: Vec<String> = free_cluster_nodes(&app.store)
         .into_iter()
-        .filter(|n| !active_ign.iter().any(|a| a.eq_ignore_ascii_case(n)))
+        .filter(|n| !active_ign.iter().any(|a| crate::sys::same_spark_node(a, n)))
         .collect();
     let busy_nodes: Vec<String> = all_nodes
         .iter()

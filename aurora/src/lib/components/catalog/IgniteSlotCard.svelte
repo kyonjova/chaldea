@@ -1,4 +1,64 @@
+<script lang="ts" module>
+	import type { IgnitionKind, IgnitionNodeCandidate } from '$lib/types';
+
+	export interface IgniteDraftSlot {
+		uid: number;
+		model: string;
+		kind: IgnitionKind;
+		tpSize: number;
+		selectedNodes: string[];
+		roceFlag: string | null;
+		localCheckpointDir: string | null;
+		weightSource: 'local' | 'alias';
+		supportedTpSizes: number[];
+		maxConcurrency: string;
+		prefillChunkSize: string;
+		autotuneEffort: 'default' | 'off' | 'audit';
+		compileWorkers: string;
+		transferStreams: string;
+		tpSizesText: string;
+		failOnDivergence: boolean;
+		lockGpuClocks: boolean;
+		reuseWeights: boolean;
+		noWeights: boolean;
+		verbose: boolean;
+		extraArgsText: string;
+		launchedJobId: number | null;
+		submitting: boolean;
+		submitError: string | null;
+	}
+
+	/** Whether a controller-cached local checkpoint directory can be read by Rank 0. */
+	export function isLocalCheckpointAccessible(
+		localDir: string | null,
+		modelsDirShared: boolean,
+		rank0Info: IgnitionNodeCandidate | null
+	): boolean {
+		return Boolean(localDir && (modelsDirShared || !rank0Info || rank0Info.is_controller));
+	}
+
+	/** Parse comma-separated unified `--tp` sizes (`1..64`), returning sorted distinct sizes or an error. */
+	export function parseUnifiedTpSizes(raw: string): { sizes: number[]; error: string | null } {
+		const trimmed = raw.trim();
+		if (!trimmed) return { sizes: [], error: null };
+		const tokens = trimmed.split(/[\s,]+/).filter(Boolean);
+		const seen = new Set<number>();
+		for (const tok of tokens) {
+			if (!/^\d+$/.test(tok)) {
+				return { sizes: [], error: `invalid --tp size '${tok}' (use comma-separated integers 1..64)` };
+			}
+			const n = Number.parseInt(tok, 10);
+			if (n < 1 || n > 64) {
+				return { sizes: [], error: '--tp sizes must each be between 1 and 64' };
+			}
+			seen.add(n);
+		}
+		return { sizes: [...seen].sort((a, b) => a - b), error: null };
+	}
+</script>
+
 <script lang="ts">
+	import { onDestroy } from 'svelte';
 	import {
 		AlertTriangle,
 		BookOpen,
@@ -21,36 +81,9 @@
 	import type {
 		IgnitionHelpResponse,
 		IgnitionJob,
-		IgnitionKind,
-		IgnitionNodeCandidate,
 		IgnitionPlacementOption,
 		RecipeCatalogItem
 	} from '$lib/types';
-
-	export interface IgniteDraftSlot {
-		uid: number;
-		model: string;
-		kind: IgnitionKind;
-		tpSize: number;
-		selectedNodes: string[];
-		roceFlag: string | null;
-		localCheckpointDir: string | null;
-		weightSource: 'local' | 'alias';
-		supportedTpSizes: number[];
-		maxConcurrency: string;
-		prefillChunkSize: string;
-		autotuneEffort: 'default' | 'off' | 'audit';
-		compileWorkers: string;
-		transferStreams: string;
-		lockGpuClocks: boolean;
-		reuseWeights: boolean;
-		noWeights: boolean;
-		verbose: boolean;
-		extraArgsText: string;
-		launchedJobId: number | null;
-		submitting: boolean;
-		submitError: string | null;
-	}
 
 	let {
 		slot = $bindable(),
@@ -91,22 +124,27 @@
 	let helpData = $state<IgnitionHelpResponse | null>(null);
 	let helpError = $state<string | null>(null);
 	let helpSeq = 0;
+	let helpAbort: AbortController | null = null;
+
+	onDestroy(() => {
+		helpAbort?.abort();
+		helpAbort = null;
+	});
 
 	let isLocked = $derived(liveJob != null);
 	let isRunning = $derived(liveJob?.state === 'running');
 	let rank0Name = $derived(slot.selectedNodes[0] ?? availableNodes[0]?.name ?? '');
 	let rank0Info = $derived(nodes.find((n) => n.name === rank0Name) ?? null);
 	let localSourceAccessible = $derived(
-		Boolean(
-			slot.localCheckpointDir &&
-				(modelsDirShared || !rank0Info || rank0Info.is_controller)
-		)
+		isLocalCheckpointAccessible(slot.localCheckpointDir, modelsDirShared, rank0Info)
 	);
 	let effectiveModelArg = $derived(
 		slot.weightSource === 'local' && localSourceAccessible && slot.localCheckpointDir
 			? slot.localCheckpointDir
 			: slot.model.trim()
 	);
+	let unifiedTpParsed = $derived(parseUnifiedTpSizes(slot.tpSizesText));
+	let canFailOnDivergence = $derived(unifiedTpParsed.sizes.length >= 2);
 
 	// Fall back to alias if Rank 0 switches to a peer Spark without shared models_dir.
 	$effect(() => {
@@ -115,13 +153,22 @@
 		}
 	});
 
-	// Clear stale `--help` output when rank-0 node, binary kind, or model changes.
+	// Keep `--fail-on-divergence` unset unless at least two distinct `--tp` sizes are configured.
+	$effect(() => {
+		if (!isLocked && slot.failOnDivergence && !canFailOnDivergence) {
+			slot.failOnDivergence = false;
+		}
+	});
+
+	// Clear stale `--help` output and abort in-flight probes when rank-0 node, kind, or model changes.
 	let lastHelpScope = '';
 	$effect(() => {
 		const scope = `${rank0Name}:${slot.kind}:${slot.model}`;
 		if (scope !== lastHelpScope) {
 			lastHelpScope = scope;
 			helpSeq++;
+			helpAbort?.abort();
+			helpAbort = null;
 			helpData = null;
 			helpError = null;
 			helpLoading = false;
@@ -164,6 +211,12 @@
 		if (slot.reuseWeights) parts.push('--reuse-weights');
 		if (slot.noWeights) parts.push('--no-weights');
 		if (slot.verbose) parts.push('--verbose');
+		if (unifiedTpParsed.sizes.length > 0) {
+			parts.push('--tp', unifiedTpParsed.sizes.join(','));
+			if (slot.failOnDivergence && canFailOnDivergence) {
+				parts.push('--fail-on-divergence');
+			}
+		}
 		if (slot.tpSize > 1 && slot.transferStreams.trim()) {
 			parts.push('--transfer-streams', slot.transferStreams.trim());
 		}
@@ -205,6 +258,9 @@
 
 	async function loadRecipeHelp() {
 		if (!slot.model.trim()) return;
+		helpAbort?.abort();
+		const ctrl = new AbortController();
+		helpAbort = ctrl;
 		helpLoading = true;
 		helpError = null;
 		const seq = ++helpSeq;
@@ -213,9 +269,9 @@
 		try {
 			const res = await apiGet<IgnitionHelpResponse>(
 				`/api/catalog/ignition/help?${params.toString()}`,
-				{ fallbackError: 'Failed to inspect recipe flags' }
+				{ fallbackError: 'Failed to inspect recipe flags', signal: ctrl.signal }
 			);
-			if (seq !== helpSeq) return;
+			if (seq !== helpSeq || ctrl.signal.aborted) return;
 			if (!res.ok) {
 				helpError = res.error;
 				helpData = null;
@@ -223,6 +279,7 @@
 			}
 			helpData = res.data;
 		} finally {
+			if (helpAbort === ctrl) helpAbort = null;
 			if (seq === helpSeq) helpLoading = false;
 		}
 	}
@@ -596,7 +653,38 @@
 		</div>
 
 		{#if showAdvanced}
-			<div class="space-y-1.5">
+			<div class="space-y-2">
+				<div class="grid gap-2 sm:grid-cols-12">
+					<label class="space-y-1 text-[11px] sm:col-span-6">
+						<span style="color: var(--c-muted)">
+							Unified multi-TP export (<code class="font-mono">--tp</code>)
+						</span>
+						<input
+							bind:value={slot.tpSizesText}
+							disabled={slot.submitting}
+							placeholder="e.g. 1,2,4 (optional)"
+							class="min-h-8 w-full rounded-lg border px-2 font-mono text-xs outline-none"
+							style="background: var(--c-bg); border-color: var(--c-border); color: var(--c-text)"
+						/>
+						{#if unifiedTpParsed.error}
+							<span class="block text-[10px]" style="color: var(--c-crimson)">{unifiedTpParsed.error}</span>
+						{/if}
+					</label>
+					<div class="flex items-end pb-1 sm:col-span-6">
+						<label
+							class="inline-flex items-center gap-1.5 text-xs"
+							style="color: {canFailOnDivergence ? 'var(--c-subtext)' : 'var(--c-muted)'}"
+						>
+							<input
+								type="checkbox"
+								bind:checked={slot.failOnDivergence}
+								disabled={slot.submitting || !canFailOnDivergence}
+							/>
+							<span>--fail-on-divergence</span>
+							<span class="text-[10px]" style="color: var(--c-muted)">(2+ --tp sizes)</span>
+						</label>
+					</div>
+				</div>
 				<div class="flex items-center justify-between gap-2">
 					<span class="text-[11px]" style="color: var(--c-muted)">
 						Recipe-specific extra flags (e.g. <code class="font-mono">--mtp-draft-tokens 7 --kv-cache-dtype fp8</code>)

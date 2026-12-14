@@ -1,9 +1,9 @@
 //! Ignition core builder pipeline: model compatibility validation against configured recipe
 //! sources (`main`, `diffusion`, and community forks), rough VRAM/disk/TP placement estimation,
-//! structured `ignition` / `ignition-diffusion` command synthesis, and managed single-node
-//! execution on any cluster Spark.
+//! structured `ignition` / `ignition-diffusion` command synthesis, and managed single-node or
+//! multi-node (`TP > 1`) execution across cluster Sparks.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -576,6 +576,7 @@ pub fn build_ignition_command(
     if spec.verbose {
         args.push("--verbose".to_owned());
     }
+    let mut distinct_tp_count = 0usize;
     if !spec.tp.is_empty() {
         let mut sizes = spec.tp.clone();
         sizes.sort_unstable();
@@ -583,6 +584,7 @@ pub fn build_ignition_command(
         if sizes.iter().any(|&t| t == 0 || t > 64) {
             return Err("tp sizes must each be between 1 and 64".into());
         }
+        distinct_tp_count = sizes.len();
         let csv = sizes
             .iter()
             .map(u32::to_string)
@@ -592,9 +594,9 @@ pub fn build_ignition_command(
         args.push(csv);
     }
     if spec.fail_on_divergence {
-        if spec.tp.len() < 2 {
+        if distinct_tp_count < 2 {
             return Err(
-                "fail_on_divergence requires at least two --tp sizes for unified multi-TP export"
+                "fail_on_divergence requires at least two distinct --tp sizes for unified multi-TP export"
                     .into(),
             );
         }
@@ -721,7 +723,72 @@ pub(super) fn build_ignition_rank0_and_peer_commands(
 }
 
 /// Build copyable Rank 0 + peer `ignition join` commands for multi-node recipes (`TP > 1`).
-pub fn build_multi_node_preview(
+pub fn is_loopback_or_unspecified_host(raw: &str) -> bool {
+    let trimmed = raw
+        .trim()
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .trim_end_matches('.');
+    if trimmed.eq_ignore_ascii_case("localhost")
+        || trimmed.to_ascii_lowercase().ends_with(".localhost")
+    {
+        return true;
+    }
+    trimmed
+        .parse::<std::net::IpAddr>()
+        .is_ok_and(|ip| ip.is_loopback() || ip.is_unspecified())
+}
+
+fn is_routable_rendezvous_host(raw: &str) -> bool {
+    let host = raw.trim();
+    !host.is_empty()
+        && !host.contains(':')
+        && !host
+            .chars()
+            .any(|c| c.is_whitespace() || c == '/' || c == '\\')
+        && !is_loopback_or_unspecified_host(host)
+}
+
+/// Resolve a routable IPv4 or hostname rendezvous address for Rank 0 so remote peer ranks can
+/// connect to `ADDR:PORT`. Skips loopback (`127.0.0.0/8`, `::1`, `localhost`), unspecified
+/// (`0.0.0.0`, `::`), and IPv6 literals from `orbit.toml`, falling back to `public_host` and
+/// the controller's LAN IP when Rank 0 is the local controller.
+pub(super) fn resolve_rank0_rendezvous_host(
+    rank0_node: &str,
+    rank0_is_controller: bool,
+    orbit_addrs: &HashMap<String, String>,
+    public_host: Option<&str>,
+    lan_ip: Option<&str>,
+) -> Result<String, String> {
+    if let Some((_, addr)) = orbit_addrs
+        .iter()
+        .find(|(k, v)| k.eq_ignore_ascii_case(rank0_node) && is_routable_rendezvous_host(v))
+    {
+        return Ok(addr.trim().to_owned());
+    }
+    if let Some((_, addr)) = orbit_addrs
+        .iter()
+        .find(|(k, v)| crate::sys::same_spark_node(k, rank0_node) && is_routable_rendezvous_host(v))
+    {
+        return Ok(addr.trim().to_owned());
+    }
+    if rank0_is_controller {
+        if let Some(host) = public_host.filter(|h| is_routable_rendezvous_host(h)) {
+            return Ok(host.trim().to_owned());
+        }
+        if let Some(ip) = lan_ip.filter(|ip| is_routable_rendezvous_host(ip)) {
+            return Ok(ip.trim().to_owned());
+        }
+    }
+    if is_routable_rendezvous_host(rank0_node) {
+        return Ok(rank0_node.trim().to_owned());
+    }
+    Err(format!(
+        "cannot resolve a non-loopback IPv4/hostname rendezvous address for Rank 0 node '{rank0_node}'; configure a routable address in orbit.toml or public_host in uplink.toml"
+    ))
+}
+
+fn build_multi_node_preview(
     kind: IgnitionKind,
     model: &str,
     tp_size: u32,
@@ -1139,7 +1206,8 @@ pub async fn collect_node_candidates(app: &App) -> Vec<IgnitionNodeCandidate> {
         let active_job_id = active_ign_map
             .iter()
             .find(|(k, _)| {
-                k.eq_ignore_ascii_case(&name) || (crate::sys::is_local_node(k) && is_controller)
+                crate::sys::same_spark_node(k, &name)
+                    || (crate::sys::is_local_node(k) && is_controller)
             })
             .map(|(_, &id)| id);
         let ignition_busy = active_job_id.is_some();
@@ -1393,16 +1461,19 @@ pub async fn validate_ignition_model(
     }
     if let Some(ref p) = primary
         && !p.supports_single_node
+        && let Some(min_tp) = p.entry.tp_sizes.iter().copied().min()
+        && (nodes.len() as u32) < min_tp
     {
         warnings.push(format!(
-            "Recipe '{}' requires multi-node TP ({}); single-node managed execution is unavailable. Use the copyable multi-node commands below.",
+            "Recipe '{}' requires at least {min_tp} GPUs (supported TP: {}), but this cluster only has {} Spark node(s).",
             p.entry.alias,
             p.entry
                 .tp_sizes
                 .iter()
                 .map(u32::to_string)
                 .collect::<Vec<_>>()
-                .join("/")
+                .join("/"),
+            nodes.len(),
         ));
     }
     if fit_verdict == "tight" {
@@ -1488,22 +1559,44 @@ pub async fn validate_ignition_model(
             (slice, flag)
         };
         let orbit_cfg = app.config.effective_orbit_config().map(Path::to_path_buf);
-        let orbit_addrs = tokio::task::spawn_blocking(move || {
-            crate::ssh::load_orbit_addresses(orbit_cfg.as_deref())
-        })
-        .await
-        .unwrap_or_default();
-        chosen_nodes.first().and_then(|rank0| {
-            let rank0_addr = orbit_addrs
-                .get(rank0)
-                .map(String::as_str)
-                .unwrap_or(rank0.as_str());
+        let public_host = app.config.public_host.clone();
+        let rank0_opt = chosen_nodes.first().cloned();
+        let rank0_is_controller = rank0_opt.as_deref().is_some_and(|r0| {
+            nodes
+                .iter()
+                .find(|n| crate::sys::same_spark_node(&n.name, r0))
+                .map(|n| n.is_controller)
+                .unwrap_or_else(|| crate::sys::is_local_node(r0))
+        });
+        let resolved_rank0_addr = if let Some(rank0) = rank0_opt {
+            tokio::task::spawn_blocking(move || {
+                let orbit_addrs = crate::ssh::load_orbit_addresses(orbit_cfg.as_deref());
+                let lan_ip = if rank0_is_controller {
+                    crate::init::detect_lan_ip()
+                } else {
+                    None
+                };
+                resolve_rank0_rendezvous_host(
+                    &rank0,
+                    rank0_is_controller,
+                    &orbit_addrs,
+                    public_host.as_deref(),
+                    lan_ip.as_deref(),
+                )
+                .unwrap_or(rank0)
+            })
+            .await
+            .ok()
+        } else {
+            None
+        };
+        resolved_rank0_addr.and_then(|rank0_addr| {
             build_multi_node_preview(
                 p.kind,
                 &p.entry.alias,
                 multi_tp,
                 &chosen_nodes,
-                rank0_addr,
+                &rank0_addr,
                 roce_flag.as_deref(),
             )
         })
@@ -1999,5 +2092,66 @@ mod tests {
             )
             .is_err()
         );
+        // Duplicate --tp sizes collapse to one distinct size and must reject fail_on_divergence
+        assert!(
+            build_ignition_command(
+                &IgnitionCommandSpec {
+                    model: "qwen3.8-27b".into(),
+                    tp: vec![2, 2],
+                    fail_on_divergence: true,
+                    ..IgnitionCommandSpec::default()
+                },
+                None
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn resolve_rank0_rendezvous_host_skips_loopback_and_falls_back_cleanly() {
+        let mut addrs = HashMap::new();
+        addrs.insert("SPARK-1".to_owned(), "198.51.100.11".to_owned());
+        addrs.insert("spark-0".to_owned(), "127.0.0.1".to_owned());
+        addrs.insert("spark-v6".to_owned(), "::1".to_owned());
+        addrs.insert("localhost".to_owned(), "127.0.0.1".to_owned());
+
+        // Case-insensitive routable address from orbit.toml wins immediately.
+        assert_eq!(
+            resolve_rank0_rendezvous_host("spark-1", false, &addrs, None, None).unwrap(),
+            "198.51.100.11"
+        );
+
+        // Controller paired at 127.0.0.1 skips loopback and uses public_host first.
+        assert_eq!(
+            resolve_rank0_rendezvous_host(
+                "spark-0",
+                true,
+                &addrs,
+                Some("198.51.100.10"),
+                Some("192.0.2.10")
+            )
+            .unwrap(),
+            "198.51.100.10"
+        );
+
+        // Controller paired at IPv6 ::1 without public_host falls back to detected LAN IP.
+        assert_eq!(
+            resolve_rank0_rendezvous_host("spark-v6", true, &addrs, None, Some("192.0.2.10"))
+                .unwrap(),
+            "192.0.2.10"
+        );
+
+        // Controller with no public_host or LAN IP falls back to non-loopback hostname.
+        assert_eq!(
+            resolve_rank0_rendezvous_host("spark-0", true, &addrs, None, None).unwrap(),
+            "spark-0"
+        );
+
+        // Unroutable loopback node with no public_host or LAN IP fails closed.
+        assert!(
+            resolve_rank0_rendezvous_host("localhost", true, &addrs, Some("127.0.0.1"), None)
+                .is_err()
+        );
+        assert!(resolve_rank0_rendezvous_host("127.0.0.1", false, &addrs, None, None).is_err());
     }
 }

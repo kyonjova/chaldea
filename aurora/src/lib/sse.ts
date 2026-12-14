@@ -168,7 +168,7 @@ export interface JobStreamOptions<J extends JobStreamShape> {
 
 /**
  * Shared SSE subscriber for single-stream job endpoints (`/api/operation/stream`,
- * `/api/downloads/stream`, `/api/benchmark/stream`, `/api/catalog/ignition/stream`)
+ * `/api/downloads/stream`, `/api/benchmark/stream`)
  * emitting `state` and `{ id | job, line }` events.
  */
 export function subscribeJobStream<J extends JobStreamShape>(
@@ -204,6 +204,7 @@ export interface MultiJobStreamOptions<J extends JobStreamShape> {
 	getJobs: () => J[];
 	setJobs: (next: J[]) => void;
 	onState?: (job: J, prev: J | undefined) => void;
+	onOpen?: (isReconnect: boolean) => void;
 	maxLines?: number;
 	beforeReconnect?: () => boolean | Promise<boolean>;
 	backoffMs?: (attempt: number) => number;
@@ -219,6 +220,7 @@ export function subscribeMultiJobStream<J extends JobStreamShape>(
 ): SseHandle {
 	const cap = options.maxLines ?? 800;
 	return createManagedEventSource(options.url, {
+		onOpen: options.onOpen,
 		beforeReconnect: options.beforeReconnect,
 		backoffMs: options.backoffMs,
 		eventSourceCtor: options.eventSourceCtor,

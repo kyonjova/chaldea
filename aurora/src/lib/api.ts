@@ -20,6 +20,8 @@ export interface ApiRequestOptions {
 	networkError?: string;
 	/** When `false`, empty `2xx` / `204` responses are treated as failure (used by `fetchJsonOrNull`). */
 	allowEmptyBody?: boolean;
+	/** Optional AbortSignal to cancel in-flight fetch requests. */
+	signal?: AbortSignal;
 }
 
 function asRecord(value: unknown): Record<string, unknown> {
@@ -35,6 +37,7 @@ export async function apiRequest<T = Record<string, unknown>>(
 	const init: RequestInit = {};
 	if (opts.method) init.method = opts.method;
 	if (opts.cache) init.cache = opts.cache;
+	if (opts.signal) init.signal = opts.signal;
 	if (opts.body !== undefined) {
 		init.headers = { 'Content-Type': 'application/json' };
 		init.body = JSON.stringify(opts.body);

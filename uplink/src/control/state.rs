@@ -315,10 +315,9 @@ impl<'a> IgnitionGuard<'a> {
         match self {
             Self::None => false,
             Self::AnyNode => true,
-            Self::Nodes(nodes) => nodes.iter().any(|n| {
-                n.eq_ignore_ascii_case(ign_node)
-                    || (crate::sys::is_local_node(n) && crate::sys::is_local_node(ign_node))
-            }),
+            Self::Nodes(nodes) => nodes
+                .iter()
+                .any(|n| crate::sys::same_spark_node(n, ign_node)),
         }
     }
 }

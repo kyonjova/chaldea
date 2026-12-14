@@ -17,7 +17,7 @@ use tokio::sync::{Semaphore, broadcast, watch};
 use super::ignition::{
     BuiltPeerCommand, IgnitionCommandSpec, IgnitionKind, MultiNodeLaunchArgs,
     build_ignition_command, build_ignition_rank0_and_peer_commands, collect_node_candidates,
-    is_models_dir_shared, validate_ignition_model_arg,
+    is_models_dir_shared, resolve_rank0_rendezvous_host, validate_ignition_model_arg,
 };
 use super::*;
 
@@ -133,9 +133,7 @@ impl IgnitionJob {
 
 pub type IgnitionEvent = JobSlotEvent<IgnitionJob>;
 
-fn nodes_same_spark(a: &str, b: &str) -> bool {
-    a.eq_ignore_ascii_case(b) || (crate::sys::is_local_node(a) && crate::sys::is_local_node(b))
-}
+use crate::sys::same_spark_node as nodes_same_spark;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct PersistedIgnitionPool {
@@ -1215,13 +1213,27 @@ pub async fn start_ignition_build(
     // Resolve Rank 0 rendezvous host address for multi-node builds (off executor).
     let rank0_addr: Option<String> = if target_nodes.len() > 1 {
         let orbit_cfg = app.config.effective_orbit_config().map(Path::to_path_buf);
+        let public_host = app.config.public_host.clone();
         let r0_lookup = rank0_node.clone();
+        let rank0_is_controller = crate::sys::is_local_node(&r0_lookup);
         let addr = tokio::task::spawn_blocking(move || {
             let addrs = crate::ssh::load_orbit_addresses(orbit_cfg.as_deref());
-            addrs.get(&r0_lookup).cloned().unwrap_or(r0_lookup)
+            let lan_ip = if rank0_is_controller {
+                crate::init::detect_lan_ip()
+            } else {
+                None
+            };
+            resolve_rank0_rendezvous_host(
+                &r0_lookup,
+                rank0_is_controller,
+                &addrs,
+                public_host.as_deref(),
+                lan_ip.as_deref(),
+            )
         })
         .await
-        .unwrap_or_else(|_| rank0_node.clone());
+        .map_err(|e| CatalogError::Internal(format!("rendezvous host resolution failed: {e}")))?
+        .map_err(CatalogError::Conflict)?;
         Some(addr)
     } else {
         None

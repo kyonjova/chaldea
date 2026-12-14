@@ -738,10 +738,9 @@ pub(super) async fn relocate_local_core_with_bins(
                     .iter()
                     .any(|n| crate::sys::is_local_node(n));
                 let hits_target_node = target_nodes.iter().any(|t| {
-                    ign.effective_nodes().iter().any(|n| {
-                        t.eq_ignore_ascii_case(n)
-                            || (crate::sys::is_local_node(t) && crate::sys::is_local_node(n))
-                    })
+                    ign.effective_nodes()
+                        .iter()
+                        .any(|n| crate::sys::same_spark_node(t, n))
                 });
                 let hits_target_dir = ign_path == target_dir || ign_path.starts_with(&target_dir);
                 if hits_controller || hits_target_node || hits_target_dir {

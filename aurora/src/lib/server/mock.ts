@@ -2220,9 +2220,14 @@ class MockCluster {
 			if (!model) return jsonRes({ error: 'model is required' }, 400);
 
 			const nodeCandidates = this.buildMockIgnitionNodes();
+			const hasNode = Boolean(body.node?.trim());
+			const hasNodes = Array.isArray(body.nodes) && body.nodes.length > 0;
+			if (hasNode && hasNodes) {
+				return jsonRes({ error: 'specify either node or nodes, not both' }, 400);
+			}
 			let targetNodes: string[] = [];
-			if (Array.isArray(body.nodes) && body.nodes.length > 0) {
-				targetNodes = body.nodes.map((n) => n.trim()).filter(Boolean);
+			if (hasNodes) {
+				targetNodes = body.nodes!.map((n) => n.trim()).filter(Boolean);
 			} else if (body.tp_size && body.tp_size > 1) {
 				const placements = this.buildMockIgnitionPlacements(nodeCandidates).filter(
 					(p) => p.tp_size === body.tp_size
@@ -2238,7 +2243,19 @@ class MockCluster {
 				targetNodes = [(body.node ?? NODE_NAMES[0]).trim()];
 			}
 
+			if (body.tp_size != null && body.tp_size !== targetNodes.length) {
+				return jsonRes(
+					{ error: `tp_size (${body.tp_size}) does not match nodes length (${targetNodes.length})` },
+					400
+				);
+			}
+			const seenNodes = new Set<string>();
 			for (const n of targetNodes) {
+				const key = n.toLowerCase();
+				if (seenNodes.has(key)) {
+					return jsonRes({ error: `duplicate target Spark '${n}' in nodes` }, 400);
+				}
+				seenNodes.add(key);
 				if (!NODE_NAMES.includes(n as (typeof NODE_NAMES)[number])) {
 					return jsonRes({ error: `unknown target Spark '${n}'` }, 400);
 				}
@@ -2265,20 +2282,40 @@ class MockCluster {
 
 			const tpSize = targetNodes.length;
 			let roceFlag: string | null = null;
-			if (tpSize === 2) {
-				const i0 = NODE_NAMES.indexOf(targetNodes[0] as (typeof NODE_NAMES)[number]);
-				const i1 = NODE_NAMES.indexOf(targetNodes[1] as (typeof NODE_NAMES)[number]);
-				const dist = Math.abs(i0 - i1);
-				if (dist !== 1 && dist !== NODE_NAMES.length - 1) {
-					return jsonRes(
-						{ error: `Sparks ${targetNodes.join(' and ')} are diagonal (non-adjacent) on the 4-Spark ring` },
-						400
-					);
+			if (tpSize >= 2) {
+				for (let k = 0; k + 1 < targetNodes.length; k++) {
+					const iA = NODE_NAMES.indexOf(targetNodes[k] as (typeof NODE_NAMES)[number]);
+					const iB = NODE_NAMES.indexOf(targetNodes[k + 1] as (typeof NODE_NAMES)[number]);
+					const dist = Math.abs(iA - iB);
+					if (dist !== 1 && dist !== NODE_NAMES.length - 1) {
+						return jsonRes(
+							{
+								error: `Sparks ${targetNodes[k]} and ${targetNodes[k + 1]} are not ring-adjacent on the 4-Spark ring`
+							},
+							400
+						);
+					}
 				}
-			} else if (tpSize === NODE_NAMES.length) {
+			}
+			if (tpSize === NODE_NAMES.length) {
 				roceFlag = '--roce-ring';
 			} else if (tpSize >= 3) {
 				roceFlag = '--roce-chain';
+			}
+
+			const distinctTp = Array.isArray(body.tp)
+				? [...new Set(body.tp.filter((t) => Number.isInteger(t) && t >= 1 && t <= 64))].sort(
+						(a, b) => a - b
+					)
+				: [];
+			if (Array.isArray(body.tp) && distinctTp.length !== new Set(body.tp).size) {
+				return jsonRes({ error: 'tp sizes must each be between 1 and 64' }, 400);
+			}
+			if (body.fail_on_divergence && distinctTp.length < 2) {
+				return jsonRes(
+					{ error: 'fail_on_divergence requires at least two distinct --tp sizes' },
+					400
+				);
 			}
 
 			const jobId = this.ignSeq++;
@@ -2303,8 +2340,8 @@ class MockCluster {
 			if (body.reuse_weights) args.push('--reuse-weights');
 			if (body.no_weights) args.push('--no-weights');
 			if (body.verbose ?? true) args.push('--verbose');
-			if (Array.isArray(body.tp) && body.tp.length > 0) {
-				args.push('--tp', body.tp.join(','));
+			if (distinctTp.length > 0) {
+				args.push('--tp', distinctTp.join(','));
 			}
 			if (body.fail_on_divergence) args.push('--fail-on-divergence');
 			if (body.transfer_streams != null) {
@@ -3423,8 +3460,8 @@ class MockCluster {
 				job.state = 'cancelled';
 				job.finished_at = Date.now();
 				if (cancelError) job.error = cancelError;
-				emit('state', job);
 				recordHistory(job);
+				emit('state', job);
 				return;
 			}
 			job.log = [...(job.log ?? []), line];
@@ -3433,8 +3470,8 @@ class MockCluster {
 		}
 		job.state = 'succeeded';
 		job.finished_at = Date.now();
-		emit('state', job);
 		recordHistory(job);
+		emit('state', job);
 		onSucceeded();
 	}
 

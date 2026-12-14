@@ -704,6 +704,12 @@ pub fn is_local_node(node: &str) -> bool {
     is_local_node_with_host(node, &hostname_short())
 }
 
+/// Return true if two Spark node identifiers refer to the same cluster host (matching
+/// case-insensitively or when both resolve to the local controller host/loopback alias).
+pub fn same_spark_node(a: &str, b: &str) -> bool {
+    a.eq_ignore_ascii_case(b) || (is_local_node(a) && is_local_node(b))
+}
+
 pub fn hostname_short() -> String {
     if let Ok(s) = fs::read_to_string("/proc/sys/kernel/hostname") {
         let trimmed = s.trim();

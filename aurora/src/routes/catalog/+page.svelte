@@ -20,6 +20,7 @@
 		DownloadJob,
 		DownloadsResponse,
 		IgnitionJob,
+		IgnitionNodeCandidate,
 		IgnitionStatusResponse,
 		IgnitionValidateResponse,
 		RecipeCatalogItem,
@@ -263,6 +264,32 @@
 		});
 	}
 
+	function reconcileIgnitionNodes(
+		baseNodes: IgnitionNodeCandidate[],
+		running: IgnitionJob[]
+	): IgnitionNodeCandidate[] {
+		const activeSparkMap = new Map<string, number>();
+		for (const j of running) {
+			for (const n of j.nodes?.length ? j.nodes : [j.node]) {
+				activeSparkMap.set(n, j.id);
+			}
+		}
+		let picked = false;
+		return baseNodes.map((n) => {
+			const activeJobId = activeSparkMap.get(n.name) ?? null;
+			const ignition_busy = activeJobId != null;
+			const idle = n.reachable && (n.busy_groups?.length ?? 0) === 0 && !ignition_busy;
+			const recommended = idle && !picked;
+			if (recommended) picked = true;
+			return { ...n, ignition_busy, active_job_id: activeJobId, idle, recommended };
+		});
+	}
+
+	async function refreshIgnition() {
+		const fresh = await fetchJsonOrNull<IgnitionStatusResponse>('/api/catalog/ignition');
+		if (fresh) ignitionData = fresh;
+	}
+
 	function connectIgnitionStream() {
 		ignEs?.close();
 		ignEs = subscribeMultiJobStream<IgnitionJob>({
@@ -285,21 +312,7 @@
 					.filter((j) => j.state !== 'running')
 					.sort((a, b) => b.id - a.id)
 					.slice(0, 20);
-				const activeSparkMap = new Map<string, number>();
-				for (const j of running) {
-					for (const n of j.nodes?.length ? j.nodes : [j.node]) {
-						activeSparkMap.set(n, j.id);
-					}
-				}
-				let picked = false;
-				const updatedNodes = (ignitionData?.nodes ?? []).map((n) => {
-					const activeJobId = activeSparkMap.get(n.name) ?? null;
-					const ignition_busy = activeJobId != null;
-					const idle = n.reachable && (n.busy_groups?.length ?? 0) === 0 && !ignition_busy;
-					const recommended = idle && !picked;
-					if (recommended) picked = true;
-					return { ...n, ignition_busy, active_job_id: activeJobId, idle, recommended };
-				});
+				const updatedNodes = reconcileIgnitionNodes(ignitionData?.nodes ?? [], running);
 				ignitionData = {
 					active: running,
 					current: running[running.length - 1] ?? completed[0] ?? null,
@@ -309,9 +322,13 @@
 					free_idle_nodes: updatedNodes.filter((n) => n.idle).length
 				};
 			},
+			onOpen: (isReconnect) => {
+				if (isReconnect) void refreshIgnition();
+			},
 			beforeReconnect: () => cluster.ensureSessionAlive(),
 			onState: (job, prev) => {
 				if (prev?.state === 'running' && job.state !== 'running') {
+					void refreshIgnition();
 					void loadAll(false);
 					const nodesLabel = (job.nodes?.length ? job.nodes : [job.node]).join('+');
 					cluster.pushToast(
@@ -782,22 +799,8 @@
 	onJobStarted={(job) => {
 		const prevActive = (ignitionData?.active ?? []).filter((j) => j.id !== job.id && j.state === 'running');
 		const nextActive = [...prevActive, job];
-		const activeSparkMap = new Map<string, number>();
-		for (const j of nextActive) {
-			for (const n of j.nodes?.length ? j.nodes : [j.node]) {
-				activeSparkMap.set(n, j.id);
-			}
-		}
 		const baseNodes = ignitionData?.nodes?.length ? ignitionData.nodes : (igniteValidated?.nodes ?? []);
-		let picked = false;
-		const updatedNodes = baseNodes.map((n) => {
-			const activeJobId = activeSparkMap.get(n.name) ?? null;
-			const ignition_busy = activeJobId != null;
-			const idle = n.reachable && (n.busy_groups?.length ?? 0) === 0 && !ignition_busy;
-			const recommended = idle && !picked;
-			if (recommended) picked = true;
-			return { ...n, ignition_busy, active_job_id: activeJobId, idle, recommended };
-		});
+		const updatedNodes = reconcileIgnitionNodes(baseNodes, nextActive);
 		ignitionData = {
 			active: nextActive,
 			current: job,
@@ -806,6 +809,7 @@
 			placements: ignitionData?.placements ?? [],
 			free_idle_nodes: updatedNodes.filter((n) => n.idle).length
 		};
+		void refreshIgnition();
 	}}
 	onCancelJob={cancelIgnition}
 />

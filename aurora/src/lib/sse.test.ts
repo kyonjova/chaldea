@@ -140,7 +140,7 @@ test('createManagedEventSource cancels reconnect when beforeReconnect denies or 
 	handle2.close();
 });
 
-test('subscribeJobStream and subscribeNodeLogs filter by job id and bound log buffers', () => {
+test('subscribeJobStream, subscribeNodeLogs, and subscribeMultiJobStream filter by job id and bound log buffers', async () => {
 	FakeEventSource.instances = [];
 	const jobBox: { current: { id: number; state: string; log?: string[] } | null } = {
 		current: null
@@ -200,17 +200,21 @@ test('subscribeJobStream and subscribeNodeLogs filter by job id and bound log bu
 	FakeEventSource.instances = [];
 	let multiJobs: Array<{ id: number; state: string; log?: string[] }> = [];
 	const multiTransitions: Array<[number, string | undefined, string]> = [];
+	const openFlags: boolean[] = [];
 	const multiHandle = subscribeMultiJobStream({
 		url: '/api/catalog/ignition/stream',
 		eventSourceCtor: FakeEventSource,
 		maxLines: 2,
+		backoffMs: () => 5,
 		getJobs: () => multiJobs,
 		setJobs: (next) => {
 			multiJobs = next;
 		},
+		onOpen: (isReconnect) => openFlags.push(isReconnect),
 		onState: (job, prev) => multiTransitions.push([job.id, prev?.state, job.state])
 	});
 	const msrc = FakeEventSource.instances[0];
+	msrc.emit('open', '');
 	msrc.emit('state', JSON.stringify({ id: 10, state: 'running', log: [] }));
 	msrc.emit('state', JSON.stringify({ id: 11, state: 'running', log: [] }));
 	msrc.emit('line', JSON.stringify({ job: 10, line: 'r0-a' }));
@@ -225,5 +229,11 @@ test('subscribeJobStream and subscribeNodeLogs filter by job id and bound log bu
 		[11, undefined, 'running'],
 		[10, 'running', 'succeeded']
 	]);
+	// Trigger error -> reconnect and verify onOpen(true) fires on the second EventSource.
+	msrc.emit('error', '');
+	await new Promise((r) => setTimeout(r, 20));
+	assert.equal(FakeEventSource.instances.length, 2);
+	FakeEventSource.instances[1].emit('open', '');
+	assert.deepEqual(openFlags, [false, true]);
 	multiHandle.close();
 });

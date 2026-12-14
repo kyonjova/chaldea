@@ -385,10 +385,10 @@ pub async fn start_core_push(
                     CatalogError::Conflict(format!("fleet is busy: {} ({})", h.owner, h.reason))
                 })?;
             for ign_node in app.catalog.ignition.active_nodes() {
-                if clean_nodes.iter().any(|n| {
-                    n.eq_ignore_ascii_case(&ign_node)
-                        || (crate::sys::is_local_node(n) && crate::sys::is_local_node(&ign_node))
-                }) {
+                if clean_nodes
+                    .iter()
+                    .any(|n| crate::sys::same_spark_node(n, &ign_node))
+                {
                     return Err(CatalogError::Conflict(format!(
                         "cannot push core '{raw_core}' to '{ign_node}' while an Ignition build is active there"
                     )));
