@@ -9,6 +9,7 @@ ExecStart=%h/.local/bin/chaldea uplink
 Restart=on-failure
 RestartSec=3
 Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+EnvironmentFile=-%h/.config/chaldea/uplink.env
 
 [Install]
 WantedBy=default.target

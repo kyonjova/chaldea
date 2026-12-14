@@ -82,6 +82,43 @@ Fleet Maintenance + Doctor/Tools/Audit/Config, and `Dockerfile` +
       `DELETE /api/groups/{name}` (`409` running → `200` stopped), simultaneous
       dual-TP2 launches, third-party `publisher.json` trust approval, and core
       relocation (`POST /api/cores/relocate`).
+- [ ] **Unified OpenAI Router (`:7979`) & Auth:** Verify `[openai]` +
+      `EnvironmentFile=-%h/.config/chaldea/uplink.env` (`CHALDEA_OPENAI_API_KEY`),
+      `GET :7979/health`, `GET :7979/v1/models`, `GET :7979/v1/model/info`,
+      401 rejection on bad/missing keys, and streaming chat completions.
+- [ ] **On-Demand Model Hotswap & Idle Auto-Unload (`[openai.hotswap]`):**
+      Verify `include_saved_groups = true` dormant model listing, cold-load
+      hotswap + concurrent waiter coalescing, `state/group-models.json`
+      persistence across Uplink restarts, standalone per-group
+      `idle_unload_minutes` drain/stop (with active sibling groups staying hot),
+      and `idle_return_group` exemption behavior.
+- [ ] **Bifrost Migration & Gateway Hook (`[[gateway_hook]]`):** Verify
+      Bifrost custom provider pointed at `:7979` (API key under **Configured
+      keys**), live chat completions through Bifrost, and `POST /api/gateway/sync`
+      triggering `/api/providers/<provider>/refresh-models`.
+- [ ] **DSH Model Catalog Sync:** Verify custom `:7979/v1` provider + built-in
+      **Fetch available models** in DSH Web, and decide on scaffolding a
+      standalone `dsh-chaldea-models` Cordis plugin (`ctx.piAiProviders`).
+- [ ] **On-Demand `orca-server` (`kind = "tcp"`):** Install ARM64 archive +
+      disabled-at-boot `orca-server.service` + `loginctl enable-linger` on
+      `spark-0`, register via Aurora `/services`, verify TCP readiness probe,
+      live `journalctl` log drawer, KV-overlap warning, `stop_on_quiet_hours`
+      behavior, and one-time `orca pair` reconnect across stop/start.
+- [ ] **Ignition Core Builder (Single- & Multi-Node Parallel):** Validate a
+      recipe (`POST /api/catalog/ignition/validate`), run a single-node remote
+      peer build while other Sparks keep serving, and test stacked parallel
+      `IgnitionPool` slots (`2× TP2` or `TP2 + TP1`) + selective cancel.
+- [ ] **HyperFlare `/v1/videos` & New Prometheus `/metrics`:** Verify async
+      `/v1/videos` creation, listing, sticky rank-0 `GET /{id}/content` HTTP
+      `Range` streaming, and `DELETE /{id}`, plus the new `/metrics` counters
+      (swapped requests, finish reasons, speculative draft depth, sampling
+      clamps) in Aurora's Overview hero card and `chaldea top`.
+- [ ] **Aurora `v1.0.0` Docker Deployment:** Pull public
+      `ghcr.io/kyonjova/chaldea-aurora:1.0.0`, verify SvelteKit 3 production
+      boot with explicit `ORIGIN` and updated `ca.crt` mount, and smoke-test
+      Overview, Models, Services, Catalog, Benchmarks, System, and `/mobile`.
+- [ ] **Second Homelab UPS (NUT):** Validate read-only NUT `[ups]` monitoring
+      and Aurora power controls against the second UPS host.
 - [ ] **Spark OS/firmware updates (live reboot):** `chaldea-spark-update check`
       + live `POST /api/maintenance/update` + SSE + `awaiting_reboot` →
       `dismiss` verified across all 4 Sparks; optional live `reboot` + reconnect
@@ -106,10 +143,11 @@ Fleet Maintenance + Doctor/Tools/Audit/Config, and `Dockerfile` +
       `[openai.hotswap]` (including `include_saved_groups`, `exclude_groups`,
       `idle_unload_minutes`, `max_loaded_groups`, `idle_return_group`),
       `[[gateway_hook]]`, `[quiet_hours]`, `[ups]`, `[flare_update]`, and
-      `[[service]]` (`kind = "tcp"`, `stop_on_quiet_hours`), plus a built-in
-      inference key generator (e.g. `chaldea openai keygen` / `init` prompt)
-      that generates and wires the `:7979` Bearer key cleanly into a `0600`
-      env file or `uplink.toml`.
+      `[[service]]` (`kind = "tcp"`, `stop_on_quiet_hours`), bake optional
+      `EnvironmentFile=-%h/.config/chaldea/uplink.env` into the generated
+      `chaldea-uplink.service` unit by default, and add a built-in inference
+      key generator (e.g. `chaldea openai keygen` / `init` prompt) that writes
+      the `:7979` Bearer key cleanly into `0600` `uplink.env` or `uplink.toml`.
 - [x] Operation, benchmark, and audit live SSE streams (`GET /api/operation/stream`,
       `GET /api/benchmark/stream`, `GET /api/audit/stream?category=...`) plus
       `GET /api/audit` category/event filtering.
