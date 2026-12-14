@@ -941,6 +941,7 @@ pub(crate) async fn idle_return_tick(app: &Arc<App>, now_ms: u64) -> IdleReturnT
     }
 
     if app.openai.active_streams.load(Ordering::Relaxed) > 0
+        || app.openai.active_video_jobs_total() > 0
         || app.store.total_active_requests() > 0
     {
         app.openai.last_activity_ms.store(now_ms, Ordering::Relaxed);

@@ -232,56 +232,58 @@ pub(super) async fn proxy_v1_post(
     let mut targets = collect_targets(&app);
     let policy = resolve_policy_warm(&app).await;
     let model_was_explicit = explicit_model.is_some();
+    let is_video_create = matches!(uri.path(), "/v1/videos" | "/v1/videos/");
+    let is_image_route = uri.path().starts_with("/v1/images/");
     let requested_model = match explicit_model {
         Some(m) => m,
-        None if uri.path().starts_with("/v1/images/") => {
-            let image_models: Vec<String> = targets
+        None if is_image_route || is_video_create => {
+            let (kind_label, pred): (&str, fn(&ModelMetadata) -> bool) = if is_video_create {
+                ("video", ModelMetadata::produces_video)
+            } else {
+                ("image", ModelMetadata::produces_image)
+            };
+            let media_models: Vec<String> = targets
                 .iter()
-                .filter(|t| {
-                    t.model_meta
-                        .as_ref()
-                        .is_some_and(ModelMetadata::produces_image)
-                })
+                .filter(|t| t.model_meta.as_ref().is_some_and(pred))
                 .map(|t| t.model.clone())
                 .collect::<BTreeSet<_>>()
                 .into_iter()
                 .collect();
-            if image_models.len() == 1 {
-                image_models.into_iter().next().unwrap()
-            } else if image_models.is_empty()
+            if media_models.len() == 1 {
+                media_models.into_iter().next().unwrap()
+            } else if media_models.is_empty()
                 && let Some(ref policy) = policy
             {
                 let live_ids: BTreeSet<String> = targets.iter().map(|t| t.model.clone()).collect();
-                let dormant_images: Vec<String> =
+                let dormant_media: Vec<String> =
                     collect_dormant_hotswap_entries(&app, policy, &targets, &live_ids)
                         .into_iter()
-                        .filter(|d| {
-                            d.model_meta
-                                .as_ref()
-                                .is_some_and(ModelMetadata::produces_image)
-                        })
+                        .filter(|d| d.model_meta.as_ref().is_some_and(pred))
                         .map(|d| d.id)
                         .collect();
-                if dormant_images.len() == 1 {
-                    dormant_images.into_iter().next().unwrap()
+                if dormant_media.len() == 1 {
+                    dormant_media.into_iter().next().unwrap()
                 } else {
                     app.openai.errors_total.fetch_add(1, Ordering::Relaxed);
                     return openai_error(
                         StatusCode::BAD_REQUEST,
                         "invalid_request_error",
                         "missing_model",
-                        "Request omitted 'model' and no unambiguous active or dormant image-producing model is configured; specify 'model' explicitly",
+                        format!(
+                            "Request omitted 'model' and no unambiguous active or dormant {kind_label}-producing model is configured; specify 'model' explicitly"
+                        ),
                     );
                 }
             } else {
                 app.openai.errors_total.fetch_add(1, Ordering::Relaxed);
-                let msg = if image_models.is_empty() {
-                    "Request omitted 'model' and no active image-producing model is currently served"
-                        .to_owned()
+                let msg = if media_models.is_empty() {
+                    format!(
+                        "Request omitted 'model' and no active {kind_label}-producing model is currently served"
+                    )
                 } else {
                     format!(
-                        "Request omitted 'model' and multiple image-producing models are active ({}); specify 'model' explicitly",
-                        image_models.join(", ")
+                        "Request omitted 'model' and multiple {kind_label}-producing models are active ({}); specify 'model' explicitly",
+                        media_models.join(", ")
                     )
                 };
                 return openai_error(
@@ -399,7 +401,7 @@ pub(super) async fn proxy_v1_post(
         }
     }
 
-    let Some((target, mut stream, host, port, base_path, inflight_guard)) = connected else {
+    let Some((target, stream, host, port, base_path, inflight_guard)) = connected else {
         app.openai.errors_total.fetch_add(1, Ordering::Relaxed);
         let (status, code, msg) = last_connect_err.unwrap_or_else(|| {
             (
@@ -474,12 +476,133 @@ pub(super) async fn proxy_v1_post(
         .path_and_query()
         .map(|pq| pq.as_str())
         .unwrap_or("/v1/chat/completions");
-    let path_and_query = if !base_path.is_empty() && !incoming_pq.starts_with(&base_path) {
+    let upstream = match write_and_read_upstream_head(
+        &app,
+        stream,
+        &host,
+        port,
+        &base_path,
+        &method,
+        incoming_pq,
+        &headers,
+        &forward_body,
+        true,
+    )
+    .await
+    {
+        Ok(resp) => resp,
+        Err(err_resp) => return err_resp,
+    };
+
+    if is_video_create && method == Method::POST {
+        return finish_video_create_response(
+            &app,
+            &target.group,
+            &target.url,
+            upstream,
+            inflight_guard,
+        )
+        .await;
+    }
+
+    stream_upstream_response(&app, target.group.clone(), upstream, inflight_guard)
+}
+
+pub(super) struct UpstreamHttpResponse {
+    pub(super) status: StatusCode,
+    pub(super) headers: Vec<(HeaderName, HeaderValue)>,
+    pub(super) is_chunked: bool,
+    pub(super) content_length: Option<u64>,
+    pub(super) leftover: Vec<u8>,
+    pub(super) stream: TcpStream,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn send_upstream_http(
+    app: &App,
+    url: &str,
+    group: &str,
+    method: &Method,
+    path_and_query: &str,
+    headers: &HeaderMap,
+    body: &[u8],
+    default_json_ct: bool,
+) -> Result<(UpstreamHttpResponse, InflightGuard), Response> {
+    let (raw_host, port, base_path) = match parse_upstream_http_url(url) {
+        Ok(parts) => parts,
+        Err(msg) => {
+            return Err(openai_error(
+                StatusCode::BAD_GATEWAY,
+                "server_error",
+                "bad_upstream_url",
+                msg,
+            ));
+        }
+    };
+    let host = app.openai.resolve_orbit_host(app, &raw_host).await;
+    let connect_timeout =
+        Duration::from_secs(app.config.openai.connect_timeout_seconds.clamp(1, 60));
+    let inflight_guard = app.openai.acquire_inflight(group);
+    let stream = match tokio::time::timeout(
+        connect_timeout,
+        TcpStream::connect((host.as_str(), port)),
+    )
+    .await
+    {
+        Ok(Ok(s)) => s,
+        Ok(Err(err)) => {
+            return Err(openai_error(
+                StatusCode::BAD_GATEWAY,
+                "server_error",
+                "upstream_unreachable",
+                format!("Cannot connect to upstream {group} ({host}:{port}): {err}"),
+            ));
+        }
+        Err(_) => {
+            return Err(openai_error(
+                StatusCode::GATEWAY_TIMEOUT,
+                "server_error",
+                "upstream_timeout",
+                format!("Timed out connecting to upstream {group} ({host}:{port})"),
+            ));
+        }
+    };
+    let _ = stream.set_nodelay(true);
+    let upstream = write_and_read_upstream_head(
+        app,
+        stream,
+        &host,
+        port,
+        &base_path,
+        method,
+        path_and_query,
+        headers,
+        body,
+        default_json_ct,
+    )
+    .await?;
+    Ok((upstream, inflight_guard))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn write_and_read_upstream_head(
+    app: &App,
+    mut stream: TcpStream,
+    host: &str,
+    port: u16,
+    base_path: &str,
+    method: &Method,
+    incoming_pq: &str,
+    headers: &HeaderMap,
+    body: &[u8],
+    default_json_ct: bool,
+) -> Result<UpstreamHttpResponse, Response> {
+    let path_and_query = if !base_path.is_empty() && !incoming_pq.starts_with(base_path) {
         format!("{base_path}{incoming_pq}")
     } else {
         incoming_pq.to_owned()
     };
-    let host_hdr = format_host_header(&host, port);
+    let host_hdr = format_host_header(host, port);
 
     let mut req_head = format!(
         "{} {} HTTP/1.1\r\nHost: {}\r\n",
@@ -488,7 +611,7 @@ pub(super) async fn proxy_v1_post(
         host_hdr
     );
     let mut has_ct = false;
-    for (k, v) in &headers {
+    for (k, v) in headers {
         let name = k.as_str();
         if is_hop_by_hop_or_stripped(name) {
             continue;
@@ -500,34 +623,36 @@ pub(super) async fn proxy_v1_post(
         }
         req_head.push_str(&format!("{name}: {clean_val}\r\n"));
     }
-    if !has_ct {
+    if default_json_ct && !has_ct {
         req_head.push_str("Content-Type: application/json\r\n");
     }
-    req_head.push_str(&format!(
-        "Content-Length: {}\r\nConnection: close\r\n\r\n",
-        forward_body.len()
-    ));
+    if !body.is_empty() || matches!(*method, Method::POST | Method::PUT | Method::PATCH) {
+        req_head.push_str(&format!("Content-Length: {}\r\n", body.len()));
+    }
+    req_head.push_str("Connection: close\r\n\r\n");
 
     if let Err(err) = stream.write_all(req_head.as_bytes()).await {
         app.openai.errors_total.fetch_add(1, Ordering::Relaxed);
-        return openai_error(
+        return Err(openai_error(
             StatusCode::BAD_GATEWAY,
             "server_error",
             "upstream_write_failed",
             format!("Failed writing request headers to upstream: {err}"),
-        );
+        ));
     }
-    if let Err(err) = stream.write_all(&forward_body).await {
+    if !body.is_empty()
+        && let Err(err) = stream.write_all(body).await
+    {
         app.openai.errors_total.fetch_add(1, Ordering::Relaxed);
-        return openai_error(
+        return Err(openai_error(
             StatusCode::BAD_GATEWAY,
             "server_error",
             "upstream_write_failed",
             format!("Failed writing request body to upstream: {err}"),
-        );
+        ));
     }
 
-    // Read only the upstream response header block before returning so streaming SSE begins immediately.
+    // Read only the upstream response header block before returning so streaming SSE/MP4 begins immediately.
     let mut header_buf = Vec::with_capacity(2048);
     let mut tmp = [0u8; 4096];
     let header_end = loop {
@@ -536,39 +661,39 @@ pub(super) async fn proxy_v1_post(
         }
         if header_buf.len() >= MAX_UPSTREAM_HEADER_BYTES {
             app.openai.errors_total.fetch_add(1, Ordering::Relaxed);
-            return openai_error(
+            return Err(openai_error(
                 StatusCode::BAD_GATEWAY,
                 "server_error",
                 "upstream_headers_too_large",
                 "Upstream response headers exceeded 64 KiB",
-            );
+            ));
         }
         match stream.read(&mut tmp).await {
             Ok(0) => {
                 app.openai.errors_total.fetch_add(1, Ordering::Relaxed);
-                return openai_error(
+                return Err(openai_error(
                     StatusCode::BAD_GATEWAY,
                     "server_error",
                     "upstream_closed",
                     "Upstream closed connection before sending response headers",
-                );
+                ));
             }
             Ok(n) => header_buf.extend_from_slice(&tmp[..n]),
             Err(err) => {
                 app.openai.errors_total.fetch_add(1, Ordering::Relaxed);
-                return openai_error(
+                return Err(openai_error(
                     StatusCode::BAD_GATEWAY,
                     "server_error",
                     "upstream_read_failed",
                     format!("Failed reading response headers from upstream: {err}"),
-                );
+                ));
             }
         }
     };
 
     let header_str = String::from_utf8_lossy(&header_buf[..header_end]);
     let mut lines = header_str.lines();
-    let status_code = lines
+    let status = lines
         .next()
         .and_then(|l| l.split_whitespace().nth(1))
         .and_then(|c| c.parse::<u16>().ok())
@@ -577,7 +702,7 @@ pub(super) async fn proxy_v1_post(
 
     let mut is_chunked = false;
     let mut content_length: Option<u64> = None;
-    let mut resp_builder = Response::builder().status(status_code);
+    let mut resp_headers = Vec::new();
     for line in lines {
         let Some((k, v)) = line.split_once(':') else {
             continue;
@@ -603,38 +728,65 @@ pub(super) async fn proxy_v1_post(
             HeaderName::from_bytes(k_trim.as_bytes()),
             HeaderValue::from_str(v_trim),
         ) {
-            resp_builder = resp_builder.header(hn, hv);
+            resp_headers.push((hn, hv));
         }
-    }
-    if !is_chunked && let Some(len) = content_length {
-        resp_builder = resp_builder.header(header::CONTENT_LENGTH, len.to_string());
-    }
-    if let Ok(hv) = HeaderValue::from_str(&target.group) {
-        resp_builder = resp_builder.header("x-chaldea-group", hv);
-    }
-
-    if status_code.is_server_error() {
-        app.openai.errors_total.fetch_add(1, Ordering::Relaxed);
     }
 
     let leftover = header_buf.split_off(header_end + 4);
+    Ok(UpstreamHttpResponse {
+        status,
+        headers: resp_headers,
+        is_chunked,
+        content_length,
+        leftover,
+        stream,
+    })
+}
+
+pub(super) fn stream_upstream_response(
+    app: &App,
+    group: String,
+    upstream: UpstreamHttpResponse,
+    inflight_guard: InflightGuard,
+) -> Response {
+    let mut resp_builder = Response::builder().status(upstream.status);
+    for (hn, hv) in upstream.headers {
+        resp_builder = resp_builder.header(hn, hv);
+    }
+    if !upstream.is_chunked
+        && let Some(len) = upstream.content_length
+    {
+        resp_builder = resp_builder.header(header::CONTENT_LENGTH, len.to_string());
+    }
+    if let Ok(hv) = HeaderValue::from_str(&group) {
+        resp_builder = resp_builder.header("x-chaldea-group", hv);
+    }
+    if upstream.status.is_server_error() {
+        app.openai.errors_total.fetch_add(1, Ordering::Relaxed);
+    }
+
     app.openai.active_streams.fetch_add(1, Ordering::Relaxed);
     let guard = ActiveStreamGuard {
         active_streams: app.openai.active_streams.clone(),
         last_activity_ms: app.openai.last_activity_ms.clone(),
         store: app.store.clone(),
-        group: target.group.clone(),
+        group,
         group_inflight: inflight_guard,
     };
     let errors_total = app.openai.errors_total.clone();
 
-    let body_stream: Body = if is_chunked {
-        Body::from_stream(chunked_body_stream(stream, leftover, guard, errors_total))
+    let body_stream: Body = if upstream.is_chunked {
+        Body::from_stream(chunked_body_stream(
+            upstream.stream,
+            upstream.leftover,
+            guard,
+            errors_total,
+        ))
     } else {
         Body::from_stream(raw_body_stream(
-            stream,
-            leftover,
-            content_length,
+            upstream.stream,
+            upstream.leftover,
+            upstream.content_length,
             guard,
             errors_total,
         ))
@@ -648,6 +800,115 @@ pub(super) async fn proxy_v1_post(
             "Failed to build streaming response",
         )
     })
+}
+
+/// Read a bounded upstream JSON body (supporting `Content-Length`, `Transfer-Encoding: chunked`,
+/// and close-delimited responses) without risking unbounded memory allocation.
+pub(super) async fn read_upstream_body_bounded(
+    mut upstream: UpstreamHttpResponse,
+    max_bytes: usize,
+) -> Result<Vec<u8>, String> {
+    if upstream.is_chunked {
+        let mut buf = upstream.leftover;
+        let mut out = Vec::new();
+        let mut scratch = [0u8; 4096];
+        loop {
+            let line_end = loop {
+                if let Some(pos) = buf.windows(2).position(|w| w == b"\r\n") {
+                    break pos;
+                }
+                if buf.len() > MAX_CHUNK_LINE_BYTES {
+                    return Err("upstream chunk size line exceeded 4 KiB".into());
+                }
+                let n = upstream
+                    .stream
+                    .read(&mut scratch)
+                    .await
+                    .map_err(|e| format!("upstream read error: {e}"))?;
+                if n == 0 {
+                    return Err("upstream closed before chunked body completed".into());
+                }
+                buf.extend_from_slice(&scratch[..n]);
+            };
+            let hex = String::from_utf8_lossy(&buf[..line_end])
+                .split(';')
+                .next()
+                .unwrap_or("")
+                .trim()
+                .to_owned();
+            let size = usize::from_str_radix(&hex, 16)
+                .map_err(|_| "malformed upstream chunk size".to_owned())?;
+            buf.drain(..line_end + 2);
+            if size == 0 {
+                return Ok(out);
+            }
+            if out.len().saturating_add(size) > max_bytes {
+                return Err(format!("upstream body exceeded {max_bytes} bytes"));
+            }
+            while buf.len() < size + 2 {
+                let n = upstream
+                    .stream
+                    .read(&mut scratch)
+                    .await
+                    .map_err(|e| format!("upstream read error: {e}"))?;
+                if n == 0 {
+                    return Err("upstream closed mid-chunk".into());
+                }
+                buf.extend_from_slice(&scratch[..n]);
+            }
+            if &buf[size..size + 2] != b"\r\n" {
+                return Err("malformed chunk terminator".into());
+            }
+            out.extend_from_slice(&buf[..size]);
+            buf.drain(..size + 2);
+        }
+    }
+
+    if let Some(expected) = upstream.content_length {
+        if expected > max_bytes as u64 {
+            return Err(format!("upstream body exceeded {max_bytes} bytes"));
+        }
+        let target = expected as usize;
+        let mut out = upstream.leftover;
+        if out.len() > target {
+            out.truncate(target);
+            return Ok(out);
+        }
+        let mut scratch = [0u8; 4096];
+        while out.len() < target {
+            let need = (target - out.len()).min(scratch.len());
+            let n = upstream
+                .stream
+                .read(&mut scratch[..need])
+                .await
+                .map_err(|e| format!("upstream read error: {e}"))?;
+            if n == 0 {
+                return Err("upstream closed before Content-Length completed".into());
+            }
+            out.extend_from_slice(&scratch[..n]);
+        }
+        return Ok(out);
+    }
+
+    let mut out = upstream.leftover;
+    if out.len() > max_bytes {
+        return Err(format!("upstream body exceeded {max_bytes} bytes"));
+    }
+    let mut scratch = [0u8; 4096];
+    loop {
+        let n = upstream
+            .stream
+            .read(&mut scratch)
+            .await
+            .map_err(|e| format!("upstream read error: {e}"))?;
+        if n == 0 {
+            return Ok(out);
+        }
+        if out.len().saturating_add(n) > max_bytes {
+            return Err(format!("upstream body exceeded {max_bytes} bytes"));
+        }
+        out.extend_from_slice(&scratch[..n]);
+    }
 }
 
 fn raw_body_stream(

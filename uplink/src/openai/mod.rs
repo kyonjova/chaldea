@@ -41,6 +41,7 @@ mod multipart;
 mod proxy;
 #[cfg(test)]
 mod tests;
+mod videos;
 
 pub use self::hotswap::{ensure_saved_groups_fresh, run_idle_return_watchdog};
 pub use self::models::configured_key_count;
@@ -67,6 +68,10 @@ use self::multipart::{
 use self::proxy::proxy_v1_post;
 #[cfg(test)]
 use self::proxy::{parse_upstream_http_url, rank_targets};
+use self::videos::{
+    VideoJobRegistry, delete_video, finish_video_create_response, list_videos, retrieve_video,
+    stream_video_content,
+};
 
 const MAX_UPSTREAM_HEADER_BYTES: usize = 64 * 1024;
 const MAX_CHUNK_LINE_BYTES: usize = 4096;
@@ -133,6 +138,8 @@ pub struct OpenAiRouterState {
     /// Per-group in-flight request counters so bursts between 1–2s metrics ticks spread evenly
     /// across replicated `TP2 + TP2` or `4× TP1` launches.
     inflight_by_group: Mutex<HashMap<String, Arc<AtomicU64>>>,
+    /// Sticky mapping from async `/v1/videos` job IDs to owning rank-0 endpoints.
+    video_jobs: VideoJobRegistry,
     /// Single-flight on-demand hotswap slot (never locked across `.await`).
     in_flight_swap: Arc<Mutex<Option<InFlightSwap>>>,
     /// Most recent completed hotswap (for `min_dwell_seconds` anti-thrash cooldown & `/api/gateway`).
@@ -162,6 +169,7 @@ impl Default for OpenAiRouterState {
                 addrs: HashMap::new(),
             }),
             inflight_by_group: Mutex::new(HashMap::new()),
+            video_jobs: VideoJobRegistry::default(),
             in_flight_swap: Arc::new(Mutex::new(None)),
             last_swap: Arc::new(Mutex::new(None)),
             last_activity_ms: Arc::new(AtomicU64::new(now_millis())),
@@ -339,11 +347,17 @@ fn collect_targets(app: &App) -> Vec<RouteTarget> {
 
 impl OpenAiRouterState {
     pub(crate) fn inflight_count(&self, group: &str) -> u64 {
-        self.inflight_by_group
+        let http_inflight = self
+            .inflight_by_group
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .get(group)
-            .map_or(0, |c| c.load(Ordering::Relaxed))
+            .map_or(0, |c| c.load(Ordering::Relaxed));
+        http_inflight + self.video_jobs.active_count_for_group(group)
+    }
+
+    pub(crate) fn active_video_jobs_total(&self) -> u64 {
+        self.video_jobs.active_count_total()
     }
 
     pub(crate) fn acquire_inflight(&self, group: &str) -> InflightGuard {
@@ -486,6 +500,7 @@ impl OpenAiRouterState {
             "configured_keys": configured_key_count(cfg),
             "include_http_services": cfg.include_http_services,
             "active_streams": self.active_streams.load(Ordering::Relaxed),
+            "active_video_jobs": self.active_video_jobs_total(),
             "requests_total": self.requests_total.load(Ordering::Relaxed),
             "errors_total": self.errors_total.load(Ordering::Relaxed),
             "routes": routes,
@@ -513,6 +528,10 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/v1/messages", post(proxy_v1_post))
         .route("/v1/images/generations", post(proxy_v1_post))
         .route("/v1/images/edits", post(proxy_v1_post))
+        .route("/v1/videos", post(proxy_v1_post).get(list_videos))
+        .route("/v1/videos/", post(proxy_v1_post).get(list_videos))
+        .route("/v1/videos/{id}", get(retrieve_video).delete(delete_video))
+        .route("/v1/videos/{id}/content", get(stream_video_content))
         .route("/v1/{*path}", post(proxy_v1_post))
         .route_layer(middleware::from_fn_with_state(
             app.clone(),
