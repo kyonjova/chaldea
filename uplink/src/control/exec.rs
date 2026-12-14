@@ -410,7 +410,7 @@ async fn drain_group_step(
     force_on_timeout: bool,
     cancel: &mut CancelRx,
 ) -> Result<(), StepError> {
-    let read_activity = |app: &Arc<App>| -> Option<(u64, u64)> { app.store.activity(name) };
+    let read_activity = |app: &Arc<App>| -> Option<(u64, u64)> { group_activity(app, name) };
     let initial = match read_activity(app) {
         Some((0, 0)) | None => return Ok(()),
         Some(counts) => counts,
@@ -432,11 +432,11 @@ async fn drain_group_step(
         if let Some(by) = cancelled_by(cancel) {
             return Err(StepError::Cancelled(by));
         }
-        let stream_alive = app.store.stream()["alive"].as_bool().unwrap_or(false);
+        let stream_alive = app.store.alive();
         let counts = if stream_alive {
             read_activity(app)
         } else if let Ok(sample) = app.flare.metrics_once().await {
-            app.store.ingest(&sample);
+            app.store.ingest_fallback(&sample);
             read_activity(app)
         } else {
             read_activity(app)
@@ -935,10 +935,22 @@ pub(super) async fn carry(app: Arc<App>, operation: Operation, plan: Plan, mut c
     }
 }
 
+/// Effective `(active, pending)` workload for `name`, merging 1 Hz rank-0 Flare metrics with
+/// synchronous `:7979` OpenAI router stream guards so in-flight proxied requests are never
+/// missed between samples or while flushing final response chunks.
+pub(super) fn group_activity(app: &App, name: &str) -> Option<(u64, u64)> {
+    let router_inflight = app.openai.inflight_count(name);
+    match app.store.activity(name) {
+        Some((act, pend)) => Some((act.max(router_inflight), pend)),
+        None if router_inflight > 0 => Some((router_inflight, 0)),
+        None => None,
+    }
+}
+
 /// The first of `groups` that is working on or queueing requests.
 pub(super) fn active(app: &App, groups: &[String]) -> Option<Refusal> {
     groups.iter().find_map(|group| {
-        let (active, pending) = app.store.activity(group)?;
+        let (active, pending) = group_activity(app, group)?;
         (active + pending > 0).then(|| Refusal::Active {
             group: group.clone(),
             active,

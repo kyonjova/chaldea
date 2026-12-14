@@ -2979,8 +2979,8 @@ async fn idle_unload_exempts_idle_return_group_checks_liveness_and_fleet_guards(
     assert_eq!(idle_unload_tick(&app).await, IdleUnloadTickOutcome::Blocked);
     drop(_lease);
 
-    // 5. All guards clear with only idle_return_group running -> Option A exempts baseline so it
-    //    never thrash-loops against idle_return_tick.
+    // 5. All guards clear with only idle_return_group running -> idle_return_group is exempt
+    //    from idle_unload_minutes so it never thrash-loops against idle_return_tick.
     assert_eq!(
         idle_unload_tick(&app).await,
         IdleUnloadTickOutcome::NoRunningGroups
@@ -3292,6 +3292,296 @@ async fn saved_groups_invalidate_refreshes_effective_allowed_groups_and_prunes_d
         app.store.persisted_models_snapshot().len(),
         0,
         "deleted stopped group must be pruned from persisted model registry"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn router_inflight_blocks_stop_drains_cleanly_and_preserves_stale_store_liveness() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = std::env::temp_dir().join(format!(
+        "chaldea-inflight-drain-{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let _ = std::fs::create_dir_all(&dir);
+    let stopped_marker = dir.join("stopped");
+    let flare_script = dir.join("fake-flare.sh");
+    let ls_json = serde_json::json!({
+        "cluster": "sparks",
+        "saved": [{
+            "name": "grp-live",
+            "core": "c1",
+            "state": "running",
+            "nodes": ["spark-0"],
+            "gpus": []
+        }],
+        "nodes": [{
+            "name": "spark-0",
+            "reachable": true,
+            "groups": [{
+                "id": "l-1",
+                "name": "grp-live",
+                "rank": 0,
+                "running": true,
+                "state": "Serving"
+            }]
+        }]
+    })
+    .to_string();
+    let sample_json = serde_json::json!({
+        "cluster": "sparks",
+        "at": 1_796_785_200_000_u64,
+        "nodes": [{
+            "name": "spark-0",
+            "reachable": true,
+            "error": null,
+            "gpus": [],
+            "groups": [{
+                "id": "l-1",
+                "name": "grp-live",
+                "rank": 0,
+                "state": "Serving",
+                "model": "Model-Live",
+                "active": 0,
+                "pending": 0,
+                "completed": 0,
+                "failed": 0
+            }]
+        }]
+    })
+    .to_string();
+    std::fs::write(
+        &flare_script,
+        format!(
+            "#!/bin/sh\n\
+             if [ \"$1\" = \"orbit\" ] && [ \"$2\" = \"ls\" ]; then printf '%s\\n' '{ls_json}'; exit 0; fi\n\
+             if [ \"$1\" = \"orbit\" ] && [ \"$2\" = \"metrics\" ]; then printf '%s\\n' '{sample_json}'; exit 0; fi\n\
+             if [ \"$1\" = \"orbit\" ] && [ \"$2\" = \"stop\" ]; then touch '{}'; exit 0; fi\n\
+             exit 0\n",
+            stopped_marker.display()
+        ),
+    )
+    .unwrap();
+    let mut perms = std::fs::metadata(&flare_script).unwrap().permissions();
+    perms.set_mode(0o755);
+    std::fs::set_permissions(&flare_script, perms).unwrap();
+
+    let cfg = Config {
+        flare: flare_script,
+        orbit_backend: crate::config::OrbitBackend::Cli,
+        ..Config::default()
+    };
+    let flare = Flare::cli(cfg.flare.clone(), None, Vec::new());
+    let keys = Keys::open(&dir).unwrap();
+    let state_dir = dir.join("state");
+    std::fs::create_dir_all(&state_dir).unwrap();
+    let app = Arc::new(App::new(
+        cfg,
+        flare,
+        Arc::new(Store::new()),
+        keys,
+        None,
+        state_dir,
+    ));
+    // Leave `--watch` unstarted so `app.store.alive()` is false and `store.activity("grp-live")` is None.
+    assert!(!app.store.alive());
+
+    // 1. Holding a `:7979` inflight guard must trigger `Refusal::Active` on non-draining stop.
+    let guard = app.openai.acquire_inflight("grp-live");
+    let err = crate::control::stop(
+        &app,
+        "grp-live",
+        "test",
+        crate::control::StopDrain::default(),
+    )
+    .await
+    .expect_err("active :7979 stream must refuse non-draining stop");
+    assert!(
+        matches!(
+            err,
+            crate::control::Refusal::Active {
+                ref group,
+                active: 1,
+                pending: 0
+            } if group == "grp-live"
+        ),
+        "expected Refusal::Active for grp-live, got {err:?}"
+    );
+    assert!(!stopped_marker.exists());
+
+    // 2. Draining stop must wait for the `:7979` inflight guard rather than stopping in 0 ms,
+    //    and its fallback `metrics_once()` poll must NOT spoof `app.store.alive()`.
+    let mut op_rx = app.control.subscribe();
+    let op = crate::control::stop(
+        &app,
+        "grp-live",
+        "test",
+        crate::control::StopDrain {
+            force: false,
+            drain: true,
+            drain_timeout_seconds: Some(5),
+        },
+    )
+    .await
+    .expect("draining stop starts operation");
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    assert!(
+        !stopped_marker.exists(),
+        "stop must not execute while :7979 inflight guard is still held"
+    );
+    assert!(
+        !app.store.alive(),
+        "drain_group_step fallback poll must use ingest_fallback and not mark --watch alive"
+    );
+
+    drop(guard);
+    let done = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let Ok(crate::control::OperationEvent::State(ev)) = op_rx.recv().await
+                && ev.id == op.id
+                && ev.state != crate::control::OperationState::Running
+            {
+                break ev.state;
+            }
+        }
+    })
+    .await
+    .expect("draining stop finishes after inflight guard drops");
+    assert_eq!(done, crate::control::OperationState::Succeeded);
+    assert!(stopped_marker.exists());
+    assert!(
+        !app.store.alive(),
+        "Store::alive() must remain false after drain fallback polls"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn late_hotswap_completion_records_lru_evictions_and_swap_dwell_retry_after() {
+    use crate::flare::{Ls, LsNode, Run, Saved};
+    use crate::metrics::RunningGroupActivity;
+
+    let dir = std::env::temp_dir().join(format!(
+        "chaldea-late-lru-{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let _ = std::fs::create_dir_all(&dir);
+    let cfg = Config::default();
+    let flare = Flare::cli(cfg.flare.clone(), None, Vec::new());
+    let keys = Keys::open(&dir).unwrap();
+    let state_dir = dir.join("state");
+    std::fs::create_dir_all(&state_dir).unwrap();
+    let app = Arc::new(App::new(
+        cfg,
+        flare,
+        Arc::new(Store::new()),
+        keys,
+        None,
+        state_dir,
+    ));
+
+    // 1. Late completion records both `lru_evictions_total` and `openai_lru_evict` audit entries.
+    let mut audit_rx = app.audit.subscribe();
+    let evicted = vec!["grp-victim-a".to_owned(), "grp-victim-b".to_owned()];
+    super::hotswap::finalize_late_hotswap(
+        &app,
+        42,
+        "grp-target",
+        Some("Target-Model"),
+        "request",
+        &evicted,
+        crate::control::OperationState::Succeeded,
+        None,
+    )
+    .await;
+    assert_eq!(
+        app.openai.lru_evictions_total.load(Ordering::Relaxed),
+        2,
+        "late_succeeded must credit all evicted LRU victims"
+    );
+    assert_eq!(
+        app.openai.hotswaps_late_succeeded.load(Ordering::Relaxed),
+        1
+    );
+    let mut evict_events = Vec::new();
+    while let Ok(entry) = audit_rx.try_recv() {
+        if entry.get("event").and_then(|v| v.as_str()) == Some("openai_lru_evict")
+            && let Some(victim) = entry.get("evicted_group").and_then(|v| v.as_str())
+        {
+            evict_events.push(victim.to_owned());
+        }
+    }
+    assert_eq!(evict_events, vec!["grp-victim-a", "grp-victim-b"]);
+
+    // 2. When `started_elapsed >= min_dwell` (e.g. a 70 s cold load with 60 s dwell) but
+    //    `last_swap` still has 42 s remaining, `select_lru_victims` reports Retry-After = 42.
+    let ls = Ls {
+        cluster: "sparks".into(),
+        saved: vec![
+            Saved {
+                name: "grp-a".into(),
+                core: "c1".into(),
+                state: "running".into(),
+                model: None,
+                url: None,
+                nodes: vec!["spark-0".into()],
+            },
+            Saved {
+                name: "grp-b".into(),
+                core: "c2".into(),
+                state: "stopped".into(),
+                model: None,
+                url: None,
+                nodes: vec!["spark-1".into()],
+            },
+        ],
+        nodes: vec![LsNode {
+            name: "spark-0".into(),
+            reachable: true,
+            error: None,
+            groups: vec![Run {
+                id: "l-a".into(),
+                name: "grp-a".into(),
+                rank: 0,
+                running: true,
+                exit: None,
+                uptime_seconds: 75,
+                model: None,
+            }],
+        }],
+    };
+    let activity = vec![RunningGroupActivity {
+        group: "grp-a".into(),
+        serving: true,
+        active_requests: 0,
+        pending_requests: 0,
+        started_elapsed: Duration::from_secs(75),
+        idle_elapsed: Duration::from_secs(5),
+    }];
+    let empty_ex = BTreeSet::new();
+    let (_, retry_after) = select_lru_victims(
+        &ls,
+        "grp-b",
+        1,
+        Duration::from_secs(60),
+        &empty_ex,
+        &activity,
+        Some(("grp-a", 42)),
+        |_| 0,
+    )
+    .expect_err("last_swap dwell must still protect grp-a");
+    assert_eq!(
+        retry_after, 42,
+        "Retry-After must reflect remaining last_swap dwell rather than clamping to 1s"
     );
 
     let _ = std::fs::remove_dir_all(&dir);

@@ -46,7 +46,8 @@ pub use self::ops::{
     stop, switch,
 };
 pub(crate) use self::ops::{
-    comfy_stop_for_ups, service_stop_for_ups, stop_for_ups, switch_with_extra_stops,
+    SwitchWithExtraError, comfy_stop_for_ups, service_stop_for_ups, stop_for_ups,
+    switch_with_extra_stops,
 };
 pub use self::state::Control;
 pub use self::topology::{

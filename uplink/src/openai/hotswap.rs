@@ -426,6 +426,35 @@ async fn wait_for_target_ready(app: &App, target_group: &str, ready_grace: Durat
     }
 }
 
+async fn record_lru_evictions(
+    app: &App,
+    trigger: &'static str,
+    target_group: &str,
+    op_id: u64,
+    evicted: &[String],
+) {
+    if evicted.is_empty() {
+        return;
+    }
+    app.openai
+        .lru_evictions_total
+        .fetch_add(evicted.len() as u64, Ordering::Relaxed);
+    for victim in evicted {
+        app.record_audit(
+            "gateway",
+            json!({
+                "event": "openai_lru_evict",
+                "source": "openai-router",
+                "trigger": trigger,
+                "evicted_group": victim,
+                "target_group": target_group,
+                "operation_id": op_id,
+            }),
+        )
+        .await;
+    }
+}
+
 /// Follow a `control::switch` operation that outlived `swap_timeout_seconds` until it finishes
 /// (bounded by `start_timeout_seconds`) so `last_swap`, `min_dwell_seconds`, and counters stay honest.
 async fn watch_late_hotswap_completion(
@@ -434,6 +463,7 @@ async fn watch_late_hotswap_completion(
     target_group: String,
     requested_model: Option<String>,
     trigger: &'static str,
+    evicted: Vec<String>,
     mut op_rx: tokio::sync::broadcast::Receiver<OperationEvent>,
 ) {
     let deadline = Instant::now() + Duration::from_secs(app.config.start_timeout_seconds.max(60));
@@ -450,6 +480,7 @@ async fn watch_late_hotswap_completion(
                 &target_group,
                 requested_model.as_deref(),
                 trigger,
+                &evicted,
                 snap.state,
                 snap.error.as_deref(),
             )
@@ -471,6 +502,7 @@ async fn watch_late_hotswap_completion(
                     &target_group,
                     requested_model.as_deref(),
                     trigger,
+                    &evicted,
                     ev.state,
                     ev.error.as_deref(),
                 )
@@ -482,17 +514,20 @@ async fn watch_late_hotswap_completion(
     }
 }
 
-async fn finalize_late_hotswap(
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn finalize_late_hotswap(
     app: &App,
     op_id: u64,
     target_group: &str,
     requested_model: Option<&str>,
     trigger: &'static str,
+    evicted: &[String],
     state: OperationState,
     error: Option<&str>,
 ) {
     if state == OperationState::Succeeded {
         record_last_swap(app, target_group);
+        record_lru_evictions(app, trigger, target_group, op_id, evicted).await;
         app.openai
             .hotswaps_late_succeeded
             .fetch_add(1, Ordering::Relaxed);
@@ -556,81 +591,60 @@ pub(super) async fn run_hotswap_task_with_grace(
     let opts = stop_drain(cfg);
 
     // Optional multi-group LRU victim selection when `max_loaded_groups > 0` caps concurrent models
-    // across disjoint Spark subsets. Selected victims are passed straight into
+    // across disjoint Spark subsets. Evaluated against the single fresh `app.ls()` snapshot inside
     // `control::switch_with_extra_stops` so overlapping holders and LRU victims are checked for
     // busyness, drained, and stopped atomically under one `FleetLease` and one `Operation`.
-    let lru_victims: Vec<String> = if cfg.max_loaded_groups > 0 {
-        app.invalidate().await;
-        let ls = match app.ls().await {
-            Ok(ls) => ls,
-            Err(err) => {
-                let msg = format!(
-                    "Cannot evaluate max_loaded_groups for '{target_group}': cannot list groups ({err})"
-                );
-                app.openai.hotswaps_failed.fetch_add(1, Ordering::Relaxed);
-                record_hotswap_audit(
-                    &app,
-                    trigger,
-                    &target_group,
-                    requested_model.as_deref(),
-                    None,
-                    "failed",
-                    Some(&msg),
-                )
-                .await;
-                guard.complete(SwapOutcome::Failed(msg));
-                return;
-            }
-        };
-        let last_swap_active_dwell = active_last_swap_dwell(&app, cfg.min_dwell_seconds);
-        let activity = app.store.running_groups_activity();
-        let excluded = cfg.normalized_excluded_groups();
-        match select_lru_victims(
-            &ls,
-            &target_group,
-            cfg.max_loaded_groups,
-            Duration::from_secs(cfg.min_dwell_seconds),
-            &excluded,
-            &activity,
-            last_swap_active_dwell.as_deref(),
-            |g| app.openai.inflight_count(g),
-        ) {
-            Ok(v) => v,
-            Err((msg, retry_after)) => {
-                app.openai.hotswaps_rejected.fetch_add(1, Ordering::Relaxed);
-                record_hotswap_audit(
-                    &app,
-                    trigger,
-                    &target_group,
-                    requested_model.as_deref(),
-                    None,
-                    "busy",
-                    Some(&msg),
-                )
-                .await;
-                guard.complete(SwapOutcome::Busy {
-                    message: msg,
-                    retry_after,
-                });
-                return;
-            }
-        }
-    } else {
-        Vec::new()
-    };
-
     let mut op_rx = app.control.subscribe();
-    let op = match control::switch_with_extra_stops(
+    let max_loaded = cfg.max_loaded_groups;
+    let min_dwell_secs = cfg.min_dwell_seconds;
+    let excluded = cfg.normalized_excluded_groups();
+    let (op, lru_victims) = match control::switch_with_extra_stops(
         &app,
         &target_group,
-        &lru_victims,
         op_requested_by,
         opts,
+        |ls| {
+            if max_loaded == 0 {
+                return Ok(Vec::new());
+            }
+            let last_swap_active_dwell = active_last_swap_dwell(&app, min_dwell_secs);
+            let activity = app.store.running_groups_activity();
+            select_lru_victims(
+                ls,
+                &target_group,
+                max_loaded,
+                Duration::from_secs(min_dwell_secs),
+                &excluded,
+                &activity,
+                last_swap_active_dwell
+                    .as_ref()
+                    .map(|(g, rem)| (g.as_str(), *rem)),
+                |g| app.openai.inflight_count(g),
+            )
+        },
     )
     .await
     {
-        Ok(op) => op,
-        Err(Refusal::AlreadyRunning(_)) => {
+        Ok(res) => res,
+        Err(control::SwitchWithExtraError::Select((msg, retry_after))) => {
+            app.openai.hotswaps_rejected.fetch_add(1, Ordering::Relaxed);
+            record_hotswap_audit(
+                &app,
+                trigger,
+                &target_group,
+                requested_model.as_deref(),
+                None,
+                "busy",
+                Some(&msg),
+            )
+            .await;
+            guard.complete(SwapOutcome::Busy {
+                message: msg,
+                retry_after,
+            });
+            return;
+        }
+        Err(control::SwitchWithExtraError::Refusal(Refusal::AlreadyRunning(_))) => {
             // Target group is already running (e.g. just started externally) but its URL had not
             // yet appeared in `collect_targets`: wait briefly for readiness instead of failing.
             if wait_for_target_ready(&app, &target_group, ready_grace).await {
@@ -658,7 +672,7 @@ pub(super) async fn run_hotswap_task_with_grace(
             }
             return;
         }
-        Err(refusal) => {
+        Err(control::SwitchWithExtraError::Refusal(refusal)) => {
             let (outcome, outcome_label) = match refusal {
                 Refusal::Busy(op) => (
                     SwapOutcome::Busy {
@@ -788,25 +802,7 @@ pub(super) async fn run_hotswap_task_with_grace(
             // The group is now loaded on the GPUs: record `last_swap` immediately so
             // `min_dwell_seconds` protects it even if URL discovery outlasts `ready_grace`.
             record_last_swap(&app, &target_group);
-            if !lru_victims.is_empty() {
-                app.openai
-                    .lru_evictions_total
-                    .fetch_add(lru_victims.len() as u64, Ordering::Relaxed);
-                for victim in &lru_victims {
-                    app.record_audit(
-                        "gateway",
-                        json!({
-                            "event": "openai_lru_evict",
-                            "source": "openai-router",
-                            "trigger": trigger,
-                            "evicted_group": victim,
-                            "target_group": target_group,
-                            "operation_id": op_id,
-                        }),
-                    )
-                    .await;
-                }
-            }
+            record_lru_evictions(&app, trigger, &target_group, op_id, &lru_victims).await;
             if wait_for_target_ready(&app, &target_group, ready_grace).await {
                 app.openai
                     .hotswaps_succeeded
@@ -895,7 +891,13 @@ pub(super) async fn run_hotswap_task_with_grace(
             let model_late = requested_model.clone();
             tokio::spawn(async move {
                 watch_late_hotswap_completion(
-                    app_late, op_id, group_late, model_late, trigger, op_rx,
+                    app_late,
+                    op_id,
+                    group_late,
+                    model_late,
+                    trigger,
+                    lru_victims,
+                    op_rx,
                 )
                 .await;
             });
@@ -1021,7 +1023,7 @@ pub(crate) async fn idle_return_tick(app: &Arc<App>, now_ms: u64) -> IdleReturnT
     IdleReturnTickOutcome::Triggered
 }
 
-fn active_last_swap_dwell(app: &App, min_dwell_seconds: u64) -> Option<String> {
+fn active_last_swap_dwell(app: &App, min_dwell_seconds: u64) -> Option<(String, u64)> {
     if min_dwell_seconds == 0 {
         return None;
     }
@@ -1030,8 +1032,15 @@ fn active_last_swap_dwell(app: &App, min_dwell_seconds: u64) -> Option<String> {
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .as_ref()
-        .filter(|last| last.completed_at.elapsed().as_secs() < min_dwell_seconds)
-        .map(|last| last.group.clone())
+        .and_then(|last| {
+            let elapsed = last.completed_at.elapsed().as_secs();
+            (elapsed < min_dwell_seconds).then(|| {
+                (
+                    last.group.clone(),
+                    min_dwell_seconds.saturating_sub(elapsed).max(1),
+                )
+            })
+        })
 }
 
 /// Pure least-recently-used victim selector for `[openai.hotswap].max_loaded_groups`.
@@ -1048,7 +1057,7 @@ pub(super) fn select_lru_victims<F>(
     min_dwell: Duration,
     excluded: &BTreeSet<String>,
     activity: &[crate::metrics::RunningGroupActivity],
-    last_swap_active_dwell: Option<&str>,
+    last_swap_active_dwell: Option<(&str, u64)>,
     local_inflight: F,
 ) -> Result<Vec<String>, (String, u64)>
 where
@@ -1115,9 +1124,16 @@ where
             None => (Duration::ZERO, Duration::ZERO, local_inflight(&g) > 0),
         };
         let in_started_dwell = !min_dwell.is_zero() && started_elapsed < min_dwell;
-        let in_swap_dwell = last_swap_active_dwell == Some(g.as_str());
-        if in_started_dwell || in_swap_dwell {
-            let rem = min_dwell.saturating_sub(started_elapsed).as_secs().max(1);
+        let swap_rem = last_swap_active_dwell
+            .filter(|(group, _)| *group == g.as_str())
+            .map(|(_, rem)| rem);
+        if in_started_dwell || swap_rem.is_some() {
+            let started_rem = if in_started_dwell {
+                min_dwell.saturating_sub(started_elapsed).as_secs().max(1)
+            } else {
+                0
+            };
+            let rem = started_rem.max(swap_rem.unwrap_or(0)).max(1);
             min_dwell_remaining_s = Some(min_dwell_remaining_s.map_or(rem, |cur| cur.min(rem)));
             continue;
         }
@@ -1243,7 +1259,10 @@ pub(crate) async fn idle_unload_tick(app: &Arc<App>) -> IdleUnloadTickOutcome {
         if !min_dwell.is_zero() && g.started_elapsed < min_dwell {
             continue;
         }
-        if last_swap_active_dwell.as_deref() == Some(g.group.as_str()) {
+        if last_swap_active_dwell
+            .as_ref()
+            .is_some_and(|(group, _)| group == &g.group)
+        {
             continue;
         }
         if g.idle_elapsed >= idle_threshold {

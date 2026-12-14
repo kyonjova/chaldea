@@ -5,6 +5,19 @@ pub async fn start(app: &Arc<App>, name: &str, key: &str) -> Result<Operation, R
     request(app, OperationKind::Start, name, key, StopDrain::default()).await
 }
 
+/// Failure from [`switch_with_extra_stops`], distinguishing control-layer [`Refusal`] from
+/// caller-supplied extra-stop selection errors (such as LRU dwell cooldowns).
+pub(crate) enum SwitchWithExtraError<E> {
+    Refusal(Refusal),
+    Select(E),
+}
+
+impl<E> From<Refusal> for SwitchWithExtraError<E> {
+    fn from(value: Refusal) -> Self {
+        Self::Refusal(value)
+    }
+}
+
 /// Stop the groups holding `name`'s nodes, then start it. Without `force` or `drain` it is
 /// refused while one of those groups works on requests.
 pub async fn switch(
@@ -13,18 +26,22 @@ pub async fn switch(
     key: &str,
     opts: StopDrain,
 ) -> Result<Operation, Refusal> {
-    request_inner(app, OperationKind::Switch, name, key, opts, false, &[]).await
+    request(app, OperationKind::Switch, name, key, opts).await
 }
 
-/// Atomically drain/stop all node-overlapping holders *and* any extra LRU victim groups under
-/// one `FleetLease` and one `Operation`, then start `name`.
-pub(crate) async fn switch_with_extra_stops(
+/// Atomically evaluate `select_extra(&ls)` on the single fresh `app.ls()` snapshot, drain/stop
+/// all node-overlapping holders *and* selected extra victim groups under one `FleetLease` and
+/// one `Operation`, then start `name`. Returns `(operation, actually_added_extra_stops)`.
+pub(crate) async fn switch_with_extra_stops<F, E>(
     app: &Arc<App>,
     name: &str,
-    extra_stops: &[String],
     key: &str,
     opts: StopDrain,
-) -> Result<Operation, Refusal> {
+    select_extra: F,
+) -> Result<(Operation, Vec<String>), SwitchWithExtraError<E>>
+where
+    F: FnOnce(&Ls) -> Result<Vec<String>, E>,
+{
     request_inner(
         app,
         OperationKind::Switch,
@@ -32,7 +49,7 @@ pub(crate) async fn switch_with_extra_stops(
         key,
         opts,
         false,
-        extra_stops,
+        select_extra,
     )
     .await
 }
@@ -45,7 +62,7 @@ pub async fn stop(
     key: &str,
     opts: StopDrain,
 ) -> Result<Operation, Refusal> {
-    request_inner(app, OperationKind::Stop, name, key, opts, false, &[]).await
+    request(app, OperationKind::Stop, name, key, opts).await
 }
 
 /// Internal UPS emergency stop entry point: preempts `FleetLease` regardless of API key name
@@ -62,9 +79,14 @@ pub(crate) async fn stop_for_ups(
         "ups-monitor",
         opts,
         true,
-        &[],
+        |_| Ok::<Vec<String>, std::convert::Infallible>(Vec::new()),
     )
     .await
+    .map(|(op, _)| op)
+    .map_err(|err| match err {
+        SwitchWithExtraError::Refusal(r) => r,
+        SwitchWithExtraError::Select(never) => match never {},
+    })
 }
 
 /// Start one registered service (`POST /api/services/{id}/start`).
@@ -225,28 +247,40 @@ async fn request(
     key: &str,
     opts: StopDrain,
 ) -> Result<Operation, Refusal> {
-    request_inner(app, kind, name, key, opts, false, &[]).await
+    request_inner(app, kind, name, key, opts, false, |_| {
+        Ok::<Vec<String>, std::convert::Infallible>(Vec::new())
+    })
+    .await
+    .map(|(op, _)| op)
+    .map_err(|err| match err {
+        SwitchWithExtraError::Refusal(r) => r,
+        SwitchWithExtraError::Select(never) => match never {},
+    })
 }
 
-async fn request_inner(
+async fn request_inner<F, E>(
     app: &Arc<App>,
     kind: OperationKind,
     name: &str,
     key: &str,
     opts: StopDrain,
     preempt_lease: bool,
-    extra_stops: &[String],
-) -> Result<Operation, Refusal> {
+    select_extra: F,
+) -> Result<(Operation, Vec<String>), SwitchWithExtraError<E>>
+where
+    F: FnOnce(&Ls) -> Result<Vec<String>, E>,
+{
     // Reject at once while another operation or non-preemptible fleet lease is active, avoiding
     // an unnecessary `flare orbit ls` round-trip.
     if let Some(running) = app.control.running() {
-        return Err(Refusal::Busy(Box::new(running)));
+        return Err(Refusal::Busy(Box::new(running)).into());
     }
     if !preempt_lease && let Some(holder) = app.fleet_lease.current() {
         return Err(Refusal::FleetBusy {
             owner: holder.owner.to_owned(),
             reason: holder.reason,
-        });
+        }
+        .into());
     }
     // Decide on a fresh listing, not a cached one.
     app.invalidate().await;
@@ -254,17 +288,17 @@ async fn request_inner(
         .ls()
         .await
         .map_err(|error| Refusal::State(format!("cannot list the groups: {error}")))?;
-    let (stops, nodes) = if kind == OperationKind::Stop {
+    let (stops, added_extras, nodes) = if kind == OperationKind::Stop {
         if !running(&ls, name) {
-            return Err(Refusal::State(format!("group {name} is not running")));
+            return Err(Refusal::State(format!("group {name} is not running")).into());
         }
         if !opts.drain
             && !opts.force
             && let Some(refusal) = active(app, &[name.to_owned()])
         {
-            return Err(refusal);
+            return Err(refusal.into());
         }
-        (Vec::new(), Vec::new())
+        (Vec::new(), Vec::new(), Vec::new())
     } else {
         let saved = ls
             .saved
@@ -272,31 +306,37 @@ async fn request_inner(
             .find(|saved| saved.name == name)
             .ok_or_else(|| Refusal::Unknown(name.to_owned()))?;
         if running(&ls, name) {
-            return Err(Refusal::AlreadyRunning(name.to_owned()));
+            return Err(Refusal::AlreadyRunning(name.to_owned()).into());
         }
         let mut stops = holders(&ls, &saved.nodes);
         if kind == OperationKind::Start && !stops.is_empty() {
             return Err(Refusal::Held {
                 group: name.to_owned(),
                 holders: stops,
-            });
+            }
+            .into());
         }
+        let mut added_extras = Vec::new();
         if kind == OperationKind::Switch {
+            let extra_stops = select_extra(&ls).map_err(SwitchWithExtraError::Select)?;
             for extra in extra_stops {
-                if extra != name && running(&ls, extra) && !stops.contains(extra) {
+                if extra != name && running(&ls, &extra) && !stops.contains(&extra) {
                     stops.push(extra.clone());
+                    added_extras.push(extra);
                 }
             }
             stops.sort();
             stops.dedup();
+            added_extras.sort();
+            added_extras.dedup();
         }
         if !opts.drain
             && !opts.force
             && let Some(refusal) = active(app, &stops)
         {
-            return Err(refusal);
+            return Err(refusal.into());
         }
-        (stops, saved.nodes.clone())
+        (stops, added_extras, saved.nodes.clone())
     };
     let warning = if kind != OperationKind::Stop {
         let kv_warn = overlap_kv_warning(app, &nodes).await;
@@ -364,7 +404,7 @@ async fn request_inner(
         }
     };
     tokio::spawn(carry(app.clone(), operation.clone(), plan, cancel_rx));
-    Ok(operation)
+    Ok((operation, added_extras))
 }
 
 fn require_comfy(app: &App) -> Result<&ComfyConfig, Refusal> {

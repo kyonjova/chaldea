@@ -338,7 +338,7 @@ fn collect_targets(app: &App) -> Vec<RouteTarget> {
 }
 
 impl OpenAiRouterState {
-    fn inflight_count(&self, group: &str) -> u64 {
+    pub(crate) fn inflight_count(&self, group: &str) -> u64 {
         self.inflight_by_group
             .lock()
             .unwrap_or_else(|e| e.into_inner())
