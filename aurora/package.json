@@ -18,7 +18,7 @@
     "uplot": "^1.6.32"
   },
   "devDependencies": {
-    "@sveltejs/adapter-node": "^5.2.12",
+    "@sveltejs/adapter-node": "^6.0.7",
     "@sveltejs/kit": "^2.20.4",
     "@sveltejs/vite-plugin-svelte": "^5.0.3",
     "@tailwindcss/vite": "^4.1.4",
