@@ -155,6 +155,35 @@ Fleet Maintenance + Doctor/Tools/Audit/Config, and `Dockerfile` +
       subtle font and size as the footer user email; render it in crimson/red
       (with a hover tooltip showing both versions) whenever Aurora's version
       and Uplink's `/api/health` version diverge.
+- [ ] **Companion Tools Native Self-Updaters & Git Hyperlinks (`tools.rs`, `DoctorToolsPanel.svelte`):**
+      - Support native `hf update` (`POST /api/tools/hf/upgrade`, e.g. standalone
+        `~/.hf-cli` installs in addition to `uv`/`pipx`) and `astrolabe update`
+        (`POST /api/tools/astrolabe/upgrade`) directly from Aurora's Companion
+        Tools card.
+      - Make each companion tool name (`flare`, `astrolabe`, `hf`, `corona`,
+        `orca-server`) a clickable external hyperlink (`target="_blank"`) to its
+        GitHub / project repository.
+- [ ] **Fleet HyperFlare Update Logs Auto-Hide (5 min) (`FlareUpdatePanel.svelte`):**
+      Auto-collapse/hide finished `JOB #N LOGS` panes 5 minutes after
+      `finished_at` (with `Show Logs` / `Clear` toggle matching OS Maintenance).
+- [ ] **Catalog FLARE Core Downloaded State & Update Button (`catalog/+page.svelte`, `catalog/cores.rs`):**
+      Render downloaded FLARE core variant cards with a green border when
+      `up_to_date` (avoiding redundant primary `Download` CTA), check remote HF
+      branch SHA against local revision, and show an amber border + `Update`
+      button when a newer revision is available.
+- [ ] **Core Fingerprinting Fix for Large FP4 Index Files & `.cache` Scan Budget (`catalog/inventory.rs`):**
+      - Stream-hash `model.safetensors.index.json` without a 32 MiB failure cap
+        so 40–100+ MiB NVFP4 MoE index files (`GLM-5.3-Flash-FP4-Local`,
+        `Qwen3.8-Flash-Next-FP4-Local`) are never falsely flagged `Incomplete`.
+      - Do not flag a healthy core `incomplete` merely because
+        `.cache/huggingface/download/` has thousands of `.metadata`/`.lock`
+        entries exceeding `FP_MAX_ENTRIES` (check only `.incomplete`/`.part`
+        markers without failing completeness on cache metadata count).
+      - When cross-Spark mismatch sizes round to the same GiB display string
+        (e.g. `84.6 GiB` vs `84.6 GiB`), include exact byte counts or delta.
+- [ ] **Live Logs Drawer Clear Button (`LogDrawer.svelte`):** Add a trash-can
+      (`Trash2`) button next to the `Follow` checkbox in the logs sidebar to
+      clear the current log buffer cleanly.
 - [ ] **Optional Aurora Live `idle_unload_minutes` Control:** Add a persisted
       runtime override + quick toggle/selector on Aurora's Models gateway bar so
       `[openai.hotswap].idle_unload_minutes` can be adjusted without editing
