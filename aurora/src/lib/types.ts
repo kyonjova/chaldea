@@ -405,6 +405,7 @@ export interface GatewayHookStatus {
 	method: string;
 	payload: 'chaldea' | 'empty' | string;
 	has_token: boolean;
+	header_envs?: Record<string, string>;
 	timeout_seconds: number;
 	last_event?: string | null;
 	last_run_at?: number | null;
@@ -471,6 +472,7 @@ export interface OpenAiRouterStatus {
 	public_url?: string | null;
 	require_auth: boolean;
 	configured_keys: number;
+	active_model_alias?: string | null;
 	include_http_services: boolean;
 	active_streams: number;
 	active_video_jobs?: number;
@@ -1274,10 +1276,27 @@ export interface ToolStatus {
 	resolved_path?: string | null;
 	version?: string | null;
 	check: string;
+	repo?: string | null;
+	package?: string | null;
+	install_hint?: string | null;
 	latest?: string | null;
+	published_at?: string | null;
 	upstream_url?: string | null;
 	update_available?: boolean | null;
 	update_error?: string | null;
+	upgradeable?: boolean;
+}
+
+export interface ToolUpgradeResult {
+	tool: string;
+	previous_version: string | null;
+	new_version: string | null;
+	output: string;
+}
+
+export interface MaintenanceClearResponse {
+	cleared: boolean;
+	job: null;
 }
 
 export interface AuditEntry {

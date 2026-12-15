@@ -13,12 +13,31 @@ listen = "0.0.0.0:7979"
 public_url = "http://192.0.2.10:7979/v1" # operator-facing URL shown in Aurora & hooks
 require_auth = true
 api_key_env = "CHALDEA_OPENAI_API_KEY"   # or static api_keys = ["sk-..."]
+# active_model_alias = "active"          # routes to whatever is serving now; never triggers hotswap (503 if idle)
 include_http_services = false            # set true to also route kind="http" aux services
 # max_body_bytes = 33554432              # 32 MiB request limit (larger bodies return 413 payload_too_large)
 # connect_timeout_seconds = 10           # 1..=60s upstream rank-0 TCP connect budget
 ```
 
 Keep inference bearer keys separate from Uplink's admin keys (`keys.toml`). Listener `:7979` serves only `/health`, `/v1/models`, `/v1/model/info`, and `/v1/*` inference routes — including chat, embeddings, `/v1/images/*`, and async `/v1/videos` (`POST`, `GET`, `GET /{id}`, `GET /{id}/content` with HTTP `Range`, and `DELETE /{id}` with sticky rank-0 job routing) plus the un-versioned `/models`, `/models/{*id}`, and `/model/info` aliases — zero `/api/*` cluster-control endpoints exist on this port.
+
+### Generating & Supplying the Inference API Key (`uplink.env`)
+
+Create a `0600` environment file on the controller (`spark-0`) for Uplink's secret environment variables (`CHALDEA_OPENAI_API_KEY`, optional gateway tokens, `HF_TOKEN`, etc.):
+
+```sh
+chaldea openai keygen --write-env
+```
+
+*(Or generate manually with `install -m 0600 /dev/null ~/.config/chaldea/uplink.env && printf 'CHALDEA_OPENAI_API_KEY=sk-chaldea-%s\n' "$(openssl rand -hex 24)" >> ~/.config/chaldea/uplink.env`.)*
+
+Ensure `EnvironmentFile=-%h/.config/chaldea/uplink.env` is present under `[Service]` in `~/.config/systemd/user/chaldea-uplink.service` (included automatically by `chaldea init --install-systemd`), then restart Uplink:
+
+```sh
+chaldea restart
+```
+
+*(Alternatively, set `api_keys = ["sk-chaldea-..."]` directly in `~/.config/chaldea/uplink.toml`, which is already mode `0600`.)*
 
 ### Optional: On-Demand Model Hotswap & Idle Auto-Unload (`[openai.hotswap]`)
 
@@ -57,35 +76,47 @@ curl -s http://192.0.2.10:7979/health
 curl -s -H "Authorization: Bearer $CHALDEA_OPENAI_API_KEY" http://192.0.2.10:7979/v1/models
 ```
 
-## 2. Bifrost Setup (`:7777` → `:7979/v1`)
+## 2. Bifrost Setup (`:7777` → `:7979`)
 
-If you already route traffic through **Bifrost** pointed directly at a Flare rank-0 port (`http://<spark-0-ip>:7777`), switch that provider to Chaldea's unified router:
+If you already route traffic through **Bifrost** (`maximhq/bifrost`) pointed directly at a Flare rank-0 port (`http://<spark-0-ip>:7777`), switch that provider to Chaldea's unified router:
 
-1. Open Bifrost's **Providers** configuration and edit your existing Spark / Flare custom OpenAI-compatible provider.
-2. Change **Base URL** from `http://<spark-0-ip>:7777/v1` (or `:7777`) to `http://<spark-0-ip>:7979/v1`.
-3. Set the provider **API Key** to the inference key configured in `[openai].api_keys` / `CHALDEA_OPENAI_API_KEY` (if `require_auth = false` on a private LAN, any non-empty placeholder string satisfies OpenAI SDKs).
-4. Refresh or re-sync the provider's model list so Bifrost discovers the models currently advertised by `GET /v1/models` (plus any dormant `[openai.hotswap]` aliases).
-5. Send a test chat completion through Bifrost and confirm the request counter increments in Aurora (`/models` → **Unified OpenAI Router** bar) or `GET /api/gateway`.
+1. Open Bifrost's **Providers** page, select your existing Spark / Flare custom OpenAI provider, and click **Edit Provider Config → Network**.
+2. Set **Base URL** to `http://192.0.2.10:7979` (**without** `/v1` — Bifrost appends `/v1/models` and `/v1/chat/completions` automatically; including `/v1` causes `GET /v1/v1/models` → `HTTP 405`).
+3. Ensure **Allow Private Network** is toggled **ON** (required by Bifrost for RFC 1918 LAN IPs), and if using `[openai.hotswap]`, set **Timeout (seconds)** ≥ `swap_timeout_seconds` (for example `300`) so cold model loads do not time out.
+4. Under **Configured keys** (no Extra Headers needed), click **+ Add Key** (or edit your existing key) and paste the `sk-chaldea-...` inference key from `[openai].api_keys` / `CHALDEA_OPENAI_API_KEY`. Bifrost sends configured provider keys as `Authorization: Bearer <key>` automatically. *(If `require_auth = false` on a private LAN, any non-empty placeholder string satisfies OpenAI SDKs.)*
+5. Click **Refresh model list** so Bifrost discovers the models currently advertised by `GET /v1/models` (plus any dormant `[openai.hotswap]` saved groups).
+6. Send a test chat completion through Bifrost and confirm the request counter increments in Aurora (`/models` → **Unified OpenAI Router** bar) or `GET /api/gateway`.
 
 ### Automatic Sync Webhook (`[[gateway_hook]]`)
 
-Whenever the set of actively serving Flare models changes (start, stop, switch, crash, or external launch), Uplink debounces for 1.5 s and delivers a topology update to every enabled `[[gateway_hook]]`:
+Whenever the set of actively serving Flare models changes (start, stop, switch, crash, or external launch), Uplink debounces for 1.5 s and delivers a topology update to every enabled `[[gateway_hook]]`.
+
+For Bifrost, the on-demand model discovery route is `POST /api/providers/<provider-name>/refresh-models` (body ignored, so use `payload = "empty"`):
 
 ```toml
 [[gateway_hook]]
 name = "bifrost-refresh"
 enabled = true
 kind = "webhook"
-url = "http://192.0.2.20:8080/api/providers/spark/sync" # replace with your gateway's sync endpoint
+url = "http://192.0.2.20:8080/api/providers/spark/refresh-models" # replace <provider> with your Bifrost provider name
 method = "POST"
-payload = "chaldea"      # sends event, at, active_models, added, removed, active (+ openai_url when [openai].public_url is set)
-token_env = "BIFROST_SYNC_TOKEN"
+payload = "empty"
 timeout_seconds = 10
-# [gateway_hook.headers] # optional extra headers (redacted in GET /api/config)
+# token_env = "BIFROST_SYNC_TOKEN"  # only needed if Bifrost dashboard auth + Management API Keys are enabled
+# [gateway_hook.header_envs]        # resolve header values from uplink.env (recommended for Basic auth / custom keys)
+# Authorization = "BIFROST_AUTH_HEADER"
+# [gateway_hook.headers]            # or static extra headers (redacted in GET /api/config)
 # X-Gateway-Key = "custom-value"
 ```
 
-Set `payload = "empty"` for endpoints that reject unexpected JSON bodies. You can inspect delivery health and trigger a manual sync from Aurora (`/models` → **Sync Gateways**) or the API:
+- **No auth needed on open LAN Bifrost:** Test with `curl -i -X POST http://<bifrost-host>:<port>/api/providers/<provider>/refresh-models`. If it returns `200 OK`, omit `token_env`.
+- **With Bifrost dashboard auth enabled:**
+  - **OSS Bifrost (Basic auth — recommended via `uplink.env`):** Add `BIFROST_AUTH_HEADER="Basic $(printf '%s' 'user:pass' | base64)"` to `~/.config/chaldea/uplink.env` (`0600`) and reference it with `[gateway_hook.header_envs]` (`Authorization = "BIFROST_AUTH_HEADER"`), leaving `token_env` unset. Uplink resolves the header from the environment at delivery time without storing credentials in `uplink.toml` or exposing them in `GET /api/config`.
+  - **Bifrost Enterprise (Scope-based API Keys):** Store the key as `BIFROST_SYNC_TOKEN=...` in `~/.config/chaldea/uplink.env` and set `token_env = "BIFROST_SYNC_TOKEN"` (sends `Authorization: Bearer <token>`).
+  - Note that when `[openai.hotswap]` has `include_saved_groups = true`, `:7979/v1/models` already advertises every saved Orbit group whether loaded or dormant, so `[[gateway_hook]]` is completely optional and only needed when you add or delete a saved group.
+- Use `payload = "chaldea"` instead of `"empty"` for custom webhooks that consume Chaldea's JSON payload (`event`, `at`, `active_models`, `added`, `removed`, `active`, plus `openai_url`).
+
+You can inspect delivery health and trigger a manual sync from Aurora (`/models` → **Sync Gateways**) or the API:
 
 ```sh
 curl -s -H "Authorization: Bearer $UPLINK_KEY" http://127.0.0.1:7575/api/gateway

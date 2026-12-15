@@ -105,4 +105,42 @@ mod tests {
             assert_eq!(serde_json::from_str::<MaintState>(expected).unwrap(), state);
         }
     }
+
+    #[test]
+    fn clear_removes_finished_persisted_job_and_rejects_awaiting_reboot() {
+        let dir = std::env::temp_dir().join(format!("chaldea-maint-clear-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let job = types::MaintenanceJob {
+            id: 7,
+            kind: types::MaintJobKind::Upgrade,
+            state: MaintState::AwaitingReboot,
+            started_at: 1,
+            finished_at: None,
+            requested_by: "ops".into(),
+            order: vec!["spark-0".into()],
+            nodes: std::collections::BTreeMap::new(),
+            any_needs_reboot: true,
+            any_failed: false,
+            error: None,
+        };
+        let path = dir.join("maintenance.json");
+        std::fs::write(&path, serde_json::to_string(&job).unwrap()).unwrap();
+
+        let m = Maintenance::open(&dir);
+        assert!(m.snapshot().is_some());
+        // Cannot clear while awaiting reboot.
+        assert!(m.clear().is_err());
+
+        // After dismiss (-> completed_no_reboot), clear succeeds and removes maintenance.json.
+        let _ = m.dismiss().unwrap();
+        assert!(m.clear().unwrap());
+        assert!(m.snapshot().is_none());
+        assert!(!path.exists());
+        // Clearing again is an idempotent no-op returning false.
+        assert!(!m.clear().unwrap());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

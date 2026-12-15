@@ -37,6 +37,15 @@ fn cancelled_by(cancel: &CancelRx) -> Option<String> {
     cancel.borrow().clone()
 }
 
+async fn wait_cancelled(cancel: &mut CancelRx) -> String {
+    cancel
+        .wait_for(Option::is_some)
+        .await
+        .ok()
+        .and_then(|v| v.clone())
+        .unwrap_or_else(|| "operator".to_owned())
+}
+
 /// Run a command to its end, copying its output into the operation's log. Returns its exit
 /// status and up to the last `LOG_LINES` output lines, or stops early on timeout/cancellation.
 pub(super) async fn run_logged(
@@ -232,16 +241,66 @@ async fn start_group(
         operation.phase = OperationPhase::Loading;
     });
 
+    // Stream live startup output (`flare orbit attach <launch>`) into the operation log while
+    // waiting for rank zero to start serving so detached launches never appear frozen mid-load.
+    let (attach_stop_tx, mut attach_stop_rx) = tokio::sync::watch::channel::<Option<String>>(None);
+    let attach_lines = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let mut attach_handle = Some({
+        let app_attach = app.clone();
+        let launch_attach = launch.clone();
+        let attach_lines_cb = attach_lines.clone();
+        tokio::spawn(async move {
+            app_attach
+                .control
+                .log(id, format!("$ flare orbit attach {launch_attach}"));
+            let _ = crate::proc_runner::run_streaming(
+                app_attach.flare.attach(&launch_attach),
+                limit,
+                Some(&mut attach_stop_rx),
+                move |line| {
+                    attach_lines_cb.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    app_attach.control.log(id, line);
+                },
+            )
+            .await;
+        })
+    });
+
+    async fn finish_attach(
+        stop_tx: &tokio::sync::watch::Sender<Option<String>>,
+        handle: &mut Option<tokio::task::JoinHandle<()>>,
+        drain_timeout: Option<Duration>,
+    ) {
+        let Some(mut h) = handle.take() else {
+            return;
+        };
+        if let Some(wait) = drain_timeout {
+            tokio::select! {
+                _ = &mut h => return,
+                _ = tokio::time::sleep(wait) => {}
+            }
+        }
+        let _ = stop_tx.send(Some("done".into()));
+        tokio::select! {
+            _ = &mut h => {}
+            _ = tokio::time::sleep(Duration::from_secs(2)) => {
+                h.abort();
+            }
+        }
+    }
+
     let deadline = Instant::now() + limit;
     let mut checked = Instant::now()
         .checked_sub(FALLBACK_POLL)
         .unwrap_or_else(Instant::now);
     loop {
         if let Some(by) = cancelled_by(cancel) {
+            finish_attach(&attach_stop_tx, &mut attach_handle, None).await;
             return Err(StepError::Cancelled(by));
         }
         match app.store.launch(&launch) {
             Some(state) if state.serving => {
+                finish_attach(&attach_stop_tx, &mut attach_handle, None).await;
                 if let Some(url) = parsed_url {
                     app.store
                         .set_launch_url_hint(name.to_owned(), launch.clone(), url);
@@ -249,7 +308,10 @@ async fn start_group(
                 return Ok(());
             }
             Some(state) if !state.running => {
-                tail(app, id, &launch).await;
+                finish_attach(&attach_stop_tx, &mut attach_handle, Some(TAIL_TIMEOUT)).await;
+                if attach_lines.load(std::sync::atomic::Ordering::Relaxed) == 0 {
+                    tail(app, id, &launch).await;
+                }
                 return Err(StepError::Failed(format!(
                     "launch {launch} exited with status {} before serving",
                     state.exit.unwrap_or(-1)
@@ -263,11 +325,8 @@ async fn start_group(
             checked = Instant::now();
             let sample = tokio::select! {
                 res = app.flare.metrics_once() => res,
-                val = cancel.wait_for(Option::is_some) => {
-                    let by = val
-                        .ok()
-                        .and_then(|v| v.clone())
-                        .unwrap_or_else(|| "operator".to_owned());
+                by = wait_cancelled(cancel) => {
+                    finish_attach(&attach_stop_tx, &mut attach_handle, None).await;
                     return Err(StepError::Cancelled(by));
                 }
             };
@@ -283,7 +342,10 @@ async fn start_group(
                     .filter(|run| run.id == launch)
                     .collect();
                 if !runs.is_empty() && runs.iter().all(|run| !run.running) {
-                    tail(app, id, &launch).await;
+                    finish_attach(&attach_stop_tx, &mut attach_handle, Some(TAIL_TIMEOUT)).await;
+                    if attach_lines.load(std::sync::atomic::Ordering::Relaxed) == 0 {
+                        tail(app, id, &launch).await;
+                    }
                     return Err(StepError::Failed(format!(
                         "launch {launch} exited before serving"
                     )));
@@ -291,6 +353,7 @@ async fn start_group(
             }
         }
         if Instant::now() >= deadline {
+            finish_attach(&attach_stop_tx, &mut attach_handle, None).await;
             return Err(StepError::Failed(format!(
                 "launch {launch} did not serve within {} s; it is left running",
                 limit.as_secs()
@@ -298,11 +361,8 @@ async fn start_group(
         }
         tokio::select! {
             _ = tokio::time::sleep(POLL) => {}
-            val = cancel.wait_for(Option::is_some) => {
-                let by = val
-                    .ok()
-                    .and_then(|v| v.clone())
-                    .unwrap_or_else(|| "operator".to_owned());
+            by = wait_cancelled(cancel) => {
+                finish_attach(&attach_stop_tx, &mut attach_handle, None).await;
                 return Err(StepError::Cancelled(by));
             }
         }

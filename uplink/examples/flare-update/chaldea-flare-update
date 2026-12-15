@@ -10,7 +10,7 @@ expand_home() {
   local p="$1"
   case "$p" in
     "~") printf '%s\n' "$HOME" ;;
-    "~/"*) printf '%s/%s\n' "$HOME" "${p#~/}" ;;
+    "~/"*) printf '%s/%s\n' "$HOME" "${p#\~/}" ;;
     *) printf '%s\n' "$p" ;;
   esac
 }
@@ -158,12 +158,12 @@ CORE_BRANCH="main"
 CORE_SHA=""
 BUILD_SELENE="1"
 INSTALL_AGENT="1"
-UPDATE_RECIPES="0"
+UPDATE_RECIPES=""
 RECIPES_DIR="~/data/projects/hyperflare-recipes"
 RECIPES_URL="https://github.com/local-inference-lab/hyperflare-recipes.git"
 RECIPES_BRANCH="main"
 RECIPES_SHA=""
-UPDATE_DIFFUSION_RECIPES="0"
+UPDATE_DIFFUSION_RECIPES=""
 DIFFUSION_RECIPES_DIR="~/data/projects/hyperflare-diffusion-recipes"
 DIFFUSION_RECIPES_URL="https://github.com/local-inference-lab/hyperflare-diffusion-recipes.git"
 DIFFUSION_RECIPES_BRANCH="main"
@@ -202,6 +202,16 @@ while [ "$#" -gt 0 ]; do
       ;;
   esac
 done
+
+# Default standalone `verify` to inspecting recipes & diffusion recipes SHAs (still overridable via --update-* 0),
+# while `build`/`install` keep them opt-in ("0") unless requested.
+if [ "$phase" = "verify" ]; then
+  [ -z "$UPDATE_RECIPES" ] && UPDATE_RECIPES="1"
+  [ -z "$UPDATE_DIFFUSION_RECIPES" ] && UPDATE_DIFFUSION_RECIPES="1"
+else
+  [ -z "$UPDATE_RECIPES" ] && UPDATE_RECIPES="0"
+  [ -z "$UPDATE_DIFFUSION_RECIPES" ] && UPDATE_DIFFUSION_RECIPES="0"
+fi
 
 case "$phase" in
   build)

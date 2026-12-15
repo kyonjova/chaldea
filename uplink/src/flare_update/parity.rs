@@ -41,6 +41,7 @@ pub(super) fn compute_fleet_parity(
 
     // 1. Core SHA parity (and built-binary vs checkout SHA consistency when marker exists)
     let mut core_shas: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut missing_core_nodes: Vec<String> = Vec::new();
     for (name, _, p) in nodes {
         match p.core_sha.as_deref() {
             Some(sha) if !sha.is_empty() => {
@@ -63,8 +64,22 @@ pub(super) fn compute_fleet_parity(
                     }
                 }
             }
-            _ => mismatches.push(format!("{name}: missing core git SHA")),
+            _ => missing_core_nodes.push(name.clone()),
         }
+    }
+    if !missing_core_nodes.is_empty() {
+        let scope_desc = if missing_core_nodes.len() == nodes.len() {
+            format!(
+                "all {} node(s) ({})",
+                nodes.len(),
+                missing_core_nodes.join(", ")
+            )
+        } else {
+            missing_core_nodes.join(", ")
+        };
+        mismatches.push(format!(
+            "missing core git SHA on {scope_desc} — check core_dir in Fork & Branch Settings or run `chaldea doctor --fix`"
+        ));
     }
     if core_shas.len() > 1 {
         let detail = core_shas
@@ -77,6 +92,7 @@ pub(super) fn compute_fleet_parity(
 
     // 2. Flare binary version parity
     let mut flare_vers: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut missing_flare_nodes: Vec<String> = Vec::new();
     for (name, _, p) in nodes {
         match p.flare_version.as_deref() {
             Some(ver) if !ver.is_empty() => {
@@ -85,10 +101,14 @@ pub(super) fn compute_fleet_parity(
                     .or_default()
                     .push(name.clone());
             }
-            _ => mismatches.push(format!(
-                "{name}: flare binary not found or --version failed"
-            )),
+            _ => missing_flare_nodes.push(name.clone()),
         }
+    }
+    if !missing_flare_nodes.is_empty() {
+        mismatches.push(format!(
+            "flare binary not found or --version failed on {}",
+            missing_flare_nodes.join(", ")
+        ));
     }
     if flare_vers.len() > 1 {
         let detail = flare_vers
@@ -157,16 +177,33 @@ fn check_repo_sha_parity(
     mismatches: &mut Vec<String>,
 ) {
     let mut shas: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut missing_nodes: Vec<String> = Vec::new();
+    let mut checked_count = 0usize;
     for (name, role, p) in nodes {
         if scope == RecipesNodeScope::Controller && *role != MaintRole::Controller {
             continue;
         }
+        checked_count += 1;
         match extract_sha(p) {
             Some(sha) if !sha.is_empty() && sha != "missing" && sha != "skipped" => {
                 shas.entry(sha.to_owned()).or_default().push(name.clone());
             }
-            _ => mismatches.push(format!("{name}: missing {repo_label} git SHA")),
+            _ => missing_nodes.push(name.clone()),
         }
+    }
+    if !missing_nodes.is_empty() {
+        let scope_desc = if missing_nodes.len() == checked_count && checked_count > 1 {
+            format!(
+                "all {} node(s) ({})",
+                checked_count,
+                missing_nodes.join(", ")
+            )
+        } else {
+            missing_nodes.join(", ")
+        };
+        mismatches.push(format!(
+            "missing {repo_label} git SHA on {scope_desc} — check repo path in Fork & Branch Settings"
+        ));
     }
     if shas.len() > 1 {
         let detail = shas

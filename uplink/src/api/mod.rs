@@ -818,11 +818,13 @@ define_protected_routes! {
     "/api/benchmark/stream" => { GET: jobs::stream_benchmark => Read },
     "/api/benchmark/cancel" => { POST: jobs::cancel_benchmark => Control },
     "/api/tools" => { GET: system::get_tools => Read },
+    "/api/tools/orca-server/upgrade" => { POST: system::upgrade_orca_server => Admin },
     "/api/maintenance" => { GET: jobs::get_maintenance => Read },
     "/api/maintenance/update" => { POST: jobs::start_maintenance_update => Admin },
     "/api/maintenance/reboot" => { POST: jobs::confirm_maintenance_reboot => Admin },
     "/api/maintenance/shutdown" => { POST: jobs::request_maintenance_shutdown => Admin },
     "/api/maintenance/dismiss" => { POST: jobs::dismiss_maintenance_reboot => Admin },
+    "/api/maintenance/clear" => { POST: jobs::clear_maintenance => Admin },
     "/api/maintenance/cancel" => { POST: jobs::cancel_maintenance => Admin },
     "/api/maintenance/stream" => { GET: jobs::stream_maintenance => Read },
     "/api/flare-update" => { GET: jobs::get_flare_update => Read },
@@ -1045,12 +1047,15 @@ async fn observe_http(State(app): State<Arc<App>>, request: Request, next: Next)
             key,
             "http request"
         );
-    } else if matches!(route_label, "/api/health" | "/api/ready") && status < 400 {
+    } else if (method == Method::GET || matches!(route_label, "/api/health" | "/api/ready"))
+        && status < 400
+    {
         tracing::debug!(
             method = %method,
             route = route_label,
             status,
             latency_ms,
+            key,
             "http request"
         );
     } else {

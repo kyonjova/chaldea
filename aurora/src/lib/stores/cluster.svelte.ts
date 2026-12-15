@@ -97,13 +97,25 @@ class ClusterStore {
 		return getTheme(this.previewThemeName ?? this.themeName);
 	}
 
+	get runningGroupNames(): string[] {
+		return Object.entries(this.sample?.groups ?? {})
+			.filter(([, g]) => g.running)
+			.map(([name]) => name);
+	}
+
 	get activeGroupName(): string | null {
-		const liveNames = Object.keys(this.sample?.groups ?? {});
-		if (this.selectedGroup && liveNames.includes(this.selectedGroup)) {
+		const running = this.runningGroupNames;
+		if (this.selectedGroup && running.includes(this.selectedGroup)) {
 			return this.selectedGroup;
 		}
-		if (liveNames.length > 0) return liveNames[0];
-		return this.groups.find((g) => g.state === 'running')?.name ?? this.groups[0]?.name ?? null;
+		const op = this.operation;
+		if (op && op.state === 'running' && op.group && running.includes(op.group)) {
+			return op.group;
+		}
+		const serving = running.find((name) => this.sample?.groups[name]?.serving);
+		if (serving) return serving;
+		if (running.length > 0) return running[0];
+		return null;
 	}
 
 	get activeGroupMetrics(): GroupMetricsLive | null {

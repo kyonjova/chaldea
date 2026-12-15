@@ -1,0 +1,281 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+INSTALL_BASE="$HOME/.local/opt/orca-server"
+BIN_LINK="${ORCA_BIN_LINK:-$HOME/.local/bin/orca-ide}"
+if [[ -n "${ORCA_SERVICE_NAME:-}" ]]; then
+  SERVICE_NAME="$ORCA_SERVICE_NAME"
+elif [[ -f "$HOME/.config/systemd/user/orca-server.service" ]]; then
+  SERVICE_NAME="orca-server.service"
+elif [[ -f "$HOME/.config/systemd/user/orca-serve.service" ]]; then
+  SERVICE_NAME="orca-serve.service"
+else
+  SERVICE_NAME="orca-server.service"
+fi
+KEEP_VERSIONS=2
+AUTO_YES=0
+
+while [[ "$#" -gt 0 ]]; do
+  case "$1" in
+    -y|--yes) AUTO_YES=1; shift ;;
+    -h|--help)
+      echo "usage: $0 [-y|--yes]"
+      exit 0
+      ;;
+    *)
+      echo "Unknown option: $1" >&2
+      exit 2
+      ;;
+  esac
+done
+
+case "$(uname -m)" in
+  x86_64|amd64) ORCA_ARCH="x64" ;;
+  aarch64|arm64) ORCA_ARCH="arm64" ;;
+  *) echo "Unsupported architecture: $(uname -m)" >&2; exit 1 ;;
+esac
+
+# Colors (paru/pacman style, disabled when stdout is not a TTY)
+if [[ -t 1 ]]; then
+  BOLD=$'\033[1m'
+  CYAN=$'\033[1;36m'
+  BLUE=$'\033[1;34m'
+  GREEN=$'\033[1;32m'
+  YELLOW=$'\033[1;33m'
+  RED=$'\033[1;31m'
+  RESET=$'\033[0m'
+else
+  BOLD='' CYAN='' BLUE='' GREEN='' YELLOW='' RED='' RESET=''
+fi
+
+# 1. Fetch latest release info from GitHub
+RELEASE_JSON=$(curl -fsSL https://api.github.com/repos/stablyai/orca/releases/latest)
+if command -v jq >/dev/null 2>&1; then
+  LATEST_TAG=$(printf "%s\n" "$RELEASE_JSON" | jq -r '.tag_name // empty')
+else
+  LATEST_TAG=$(printf "%s\n" "$RELEASE_JSON" | awk -F'"' '/"tag_name":/ && !seen {print $4; seen=1}')
+fi
+LATEST_VER="${LATEST_TAG#v}"
+
+if [[ -z "$LATEST_VER" ]]; then
+  echo "Failed to fetch latest Orca release from GitHub." >&2
+  exit 1
+fi
+if [[ ! "$LATEST_VER" =~ ^[0-9]+\.[0-9]+\.[0-9]+([.-][A-Za-z0-9_]+)*$ ]]; then
+  echo "Refusing unexpected Orca release version: $LATEST_VER" >&2
+  exit 1
+fi
+
+# 2. Check current installed version & size
+CURRENT_VER="none"
+OLD_BYTES=0
+if [[ -L "$BIN_LINK" ]]; then
+  CURRENT_BIN=$(readlink -f "$BIN_LINK" 2>/dev/null || true)
+  if [[ -n "$CURRENT_BIN" ]]; then
+    CURRENT_DIR=$(dirname "$(dirname "$CURRENT_BIN")")
+    if [[ -f "$CURRENT_DIR/VERSION" ]]; then
+      CURRENT_VER=$(awk 'match($0, /[0-9]+\.[0-9]+\.[0-9]+/) { print substr($0, RSTART, RLENGTH); exit }' "$CURRENT_DIR/VERSION" || true)
+    fi
+    if [[ -z "$CURRENT_VER" || "$CURRENT_VER" == "none" ]]; then
+      CURRENT_VER=$(basename "$CURRENT_DIR" | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -n1 || true)
+    fi
+    if [[ -z "$CURRENT_VER" ]] && command -v orca-ide >/dev/null 2>&1; then
+      CURRENT_VER=$(orca-ide --version 2>/dev/null | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -n1 || true)
+    fi
+    [[ -n "$CURRENT_VER" ]] || CURRENT_VER="none"
+    if [[ -d "$CURRENT_DIR" ]]; then
+      OLD_BYTES=$(du -sb "$CURRENT_DIR" | awk '{print $1}')
+    fi
+  fi
+fi
+
+if [[ "$CURRENT_VER" == "$LATEST_VER" ]]; then
+  echo "${BLUE}::${RESET} ${BOLD}orca-server ($CURRENT_VER) is already up to date — nothing to do.${RESET}"
+  exit 0
+fi
+
+# 3. Stage download & extract on same filesystem as INSTALL_BASE for atomic mv
+mkdir -p "$INSTALL_BASE"
+TMP_DIR=$(mktemp -d "$INSTALL_BASE/.stage-XXXXXX")
+trap 'rm -rf "$TMP_DIR"' EXIT
+
+ASSET_URL="https://github.com/stablyai/orca/releases/download/${LATEST_TAG}/orca-server-linux-${ORCA_ARCH}.tar.gz"
+TARBALL="$TMP_DIR/orca-server-linux-${ORCA_ARCH}.tar.gz"
+
+echo "${BLUE}::${RESET} ${BOLD}Fetching orca-server ${LATEST_VER} (linux-${ORCA_ARCH})...${RESET}"
+curl -fL --progress-bar "$ASSET_URL" -o "$TARBALL"
+
+DL_BYTES=$(stat -c%s "$TARBALL")
+mkdir -p "$TMP_DIR/stage"
+tar -xzf "$TARBALL" -C "$TMP_DIR/stage"
+
+NEW_DIR_NAME="orca-server-${LATEST_VER}-linux-${ORCA_ARCH}"
+STAGED_DIR="$TMP_DIR/stage/$NEW_DIR_NAME"
+if [[ ! -x "$STAGED_DIR/bin/orca-ide" ]]; then
+  echo "Expected binary not found in archive at $NEW_DIR_NAME/bin/orca-ide" >&2
+  exit 1
+fi
+
+NEW_BYTES=$(du -sb "$STAGED_DIR" | awk '{print $1}')
+NET_BYTES=$((NEW_BYTES - OLD_BYTES))
+
+to_mib() {
+  awk -v b="$1" 'BEGIN { printf "%.2f MiB", b / 1048576 }'
+}
+to_signed_mib() {
+  awk -v b="$1" 'BEGIN { printf "%+.2f MiB", b / 1048576 }'
+}
+
+DL_MIB=$(to_mib "$DL_BYTES")
+NEW_MIB=$(to_mib "$NEW_BYTES")
+NET_MIB=$(to_signed_mib "$NET_BYTES")
+
+# 4. Print paru/pacman-style summary
+echo ""
+printf "${BOLD}%-16s %-14s %-14s %s${RESET}\n" "Package (1)" "Old Version" "New Version" "Net Change"
+echo ""
+printf "%-16s %-14s %-14s %s\n" "orca-server" "$CURRENT_VER" "$LATEST_VER" "$NET_MIB"
+echo ""
+printf "${BOLD}%-24s${RESET} %s\n" "Total Download Size:" "$DL_MIB"
+printf "${BOLD}%-24s${RESET} %s\n" "Total Installed Size:" "$NEW_MIB"
+echo ""
+
+# 5. Prompt before touching system or asking for sudo (skipped with -y/--yes)
+if (( ! AUTO_YES )); then
+  read -r -p "${BLUE}::${RESET} ${BOLD}Proceed with installation? [Y/n] ${RESET}" REPLY
+  REPLY=${REPLY:-Y}
+  if [[ ! "$REPLY" =~ ^[Yy]$ ]]; then
+    echo "Aborted."
+    exit 0
+  fi
+fi
+
+# 6. Install, flip symlink (uses sudo only when BIN_LINK directory is not user-writable), restart & verify, then prune
+mkdir -p "$INSTALL_BASE"
+rm -rf "${INSTALL_BASE:?}/$NEW_DIR_NAME"
+mv "$STAGED_DIR" "$INSTALL_BASE/$NEW_DIR_NAME"
+touch "$INSTALL_BASE/$NEW_DIR_NAME"
+
+BIN_DIR="$(dirname "$BIN_LINK")"
+if [[ "$BIN_DIR" == "$HOME/.local/bin" ]]; then
+  mkdir -p "$BIN_DIR"
+fi
+if [[ -w "$BIN_DIR" ]]; then
+  ln -sfn "$INSTALL_BASE/$NEW_DIR_NAME/bin/orca-ide" "$BIN_LINK"
+elif (( AUTO_YES )) || [[ ! -t 0 ]]; then
+  if ! sudo -n ln -sfn "$INSTALL_BASE/$NEW_DIR_NAME/bin/orca-ide" "$BIN_LINK"; then
+    echo "${RED}::${RESET} ${BOLD}ERROR: passwordless sudo is required to update $BIN_LINK non-interactively (or use default ORCA_BIN_LINK=\$HOME/.local/bin/orca-ide).${RESET}" >&2
+    exit 1
+  fi
+else
+  sudo ln -sfn "$INSTALL_BASE/$NEW_DIR_NAME/bin/orca-ide" "$BIN_LINK"
+fi
+
+if [[ ! -x "$BIN_LINK" ]]; then
+  echo "${RED}::${RESET} ${BOLD}ERROR: $BIN_LINK is missing or not executable after install!${RESET}" >&2
+  exit 1
+fi
+
+# Auto-detect --bind and --port from systemd unit ExecStart when ORCA_HOST / ORCA_PORT are unset.
+detect_probe_endpoint() {
+  local exec_line
+  exec_line=$(systemctl --user show -p ExecStart --value "$SERVICE_NAME" 2>/dev/null || true)
+  if [[ -z "${ORCA_HOST:-}" ]]; then
+    if [[ "$exec_line" =~ --bind[[:space:]=]+([^[:space:]\;]+) ]]; then
+      local b="${BASH_REMATCH[1]}"
+      if [[ "$b" == "0.0.0.0" || "$b" == "::" || "$b" == "[::]" ]]; then
+        ORCA_HOST="127.0.0.1"
+      else
+        ORCA_HOST="$b"
+      fi
+    else
+      ORCA_HOST="127.0.0.1"
+    fi
+  fi
+  if [[ -z "${ORCA_PORT:-}" ]]; then
+    if [[ "$exec_line" =~ --port[[:space:]=]+([0-9]+) ]]; then
+      ORCA_PORT="${BASH_REMATCH[1]}"
+    else
+      ORCA_PORT="6768"
+    fi
+  fi
+  if [[ ! "$ORCA_HOST" =~ ^[A-Za-z0-9._:-]+$ ]]; then
+    echo "${RED}::${RESET} ${BOLD}ERROR: invalid ORCA_HOST '${ORCA_HOST}'.${RESET}" >&2
+    exit 1
+  fi
+  if [[ ! "$ORCA_PORT" =~ ^[0-9]{1,5}$ ]] || (( ORCA_PORT < 1 || ORCA_PORT > 65535 )); then
+    echo "${RED}::${RESET} ${BOLD}ERROR: invalid ORCA_PORT '${ORCA_PORT}'.${RESET}" >&2
+    exit 1
+  fi
+}
+
+# 7. Restart service and verify health only if it was already running (preserves on-demand stopped state).
+WAS_ACTIVE=0
+if systemctl --user is-active --quiet "$SERVICE_NAME" 2>/dev/null; then
+  WAS_ACTIVE=1
+  detect_probe_endpoint
+  systemctl --user reset-failed "$SERVICE_NAME" 2>/dev/null || true
+  systemctl --user restart "$SERVICE_NAME"
+  deadline=$((SECONDS + 20))
+  ACTIVE_STATE="unknown"; SUB_STATE="unknown"; MAIN_PID="0"
+  healthy=0
+  while (( SECONDS < deadline )); do
+    sleep 1
+    ACTIVE_STATE=$(systemctl --user show -p ActiveState --value "$SERVICE_NAME" 2>/dev/null || echo "unknown")
+    SUB_STATE=$(systemctl --user show -p SubState --value "$SERVICE_NAME" 2>/dev/null || echo "unknown")
+    MAIN_PID=$(systemctl --user show -p MainPID --value "$SERVICE_NAME" 2>/dev/null || echo "0")
+    if [[ "$ACTIVE_STATE" == "failed" || "$ACTIVE_STATE" == "inactive" ]]; then
+      break
+    fi
+    if [[ "$ACTIVE_STATE" == "active" && "$SUB_STATE" == "running" && "$MAIN_PID" != "0" ]] \
+      && timeout 1 bash -c 'exec 3<>"/dev/tcp/$1/$2"' _ "$ORCA_HOST" "$ORCA_PORT" 2>/dev/null; then
+      healthy=1
+      break
+    fi
+  done
+  if (( ! healthy )); then
+    echo "${RED}::${RESET} ${BOLD}ERROR: ${SERVICE_NAME} failed health check on ${ORCA_HOST}:${ORCA_PORT} (state=${ACTIVE_STATE}/${SUB_STATE}, pid=${MAIN_PID}).${RESET}" >&2
+    journalctl --user -u "$SERVICE_NAME" -n 25 --no-pager >&2 || true
+    exit 1
+  fi
+fi
+
+# 8. Prune old versions by semver (tarballs extract with epoch-0 mtime, so ls -dt breaks).
+# Never delete the newly installed version or any version still referenced by a live process/daemon.
+declare -A IN_USE_DIRS=()
+for cmdfile in /proc/[0-9]*/cmdline; do
+  [[ -r "$cmdfile" ]] || continue
+  while IFS= read -r token; do
+    if [[ "$token" == "$INSTALL_BASE/orca-server-"* ]]; then
+      rel="${token#"$INSTALL_BASE/"}"
+      vdir="$INSTALL_BASE/${rel%%/*}"
+      [[ -d "$vdir" ]] && IN_USE_DIRS["$vdir"]=1
+    fi
+  done < <({ tr '\0' '\n' < "$cmdfile"; } 2>/dev/null || true)
+done
+
+mapfile -t INSTALLED_DIRS < <(
+  find "$INSTALL_BASE" -mindepth 1 -maxdepth 1 -type d -name "orca-server-*-linux-${ORCA_ARCH}" \
+    | sort -Vr
+)
+kept=0
+for dir in "${INSTALLED_DIRS[@]}"; do
+  if [[ "$dir" == "$INSTALL_BASE/$NEW_DIR_NAME" ]]; then
+    kept=$((kept + 1))
+    continue
+  fi
+  if (( kept < KEEP_VERSIONS )); then
+    kept=$((kept + 1))
+  elif [[ -n "${IN_USE_DIRS[$dir]:-}" ]]; then
+    echo "${YELLOW}::${RESET} Keeping $(basename "$dir") (still in use by a live Orca daemon/PTY session)."
+  else
+    rm -rf "$dir"
+  fi
+done
+
+if (( WAS_ACTIVE )); then
+  MAIN_PID=$(systemctl --user show -p MainPID --value "$SERVICE_NAME" 2>/dev/null || echo "0")
+  echo "${GREEN}::${RESET} ${BOLD}Updated orca-server to ${LATEST_VER}; ${SERVICE_NAME} is active (running, pid ${MAIN_PID}).${RESET}"
+else
+  echo "${GREEN}::${RESET} ${BOLD}Updated orca-server to ${LATEST_VER}; ${SERVICE_NAME} left stopped (on-demand mode).${RESET}"
+fi

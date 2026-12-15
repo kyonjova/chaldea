@@ -298,31 +298,56 @@ fn upgrade_tls_section(
         opts.tls
     };
     if enable_tls {
-        let mut sans = vec![disc.hostname.clone()];
-        if let Some(ip) = &disc.lan_ip {
-            sans.push(ip.clone());
-        }
-        if let Some(pub_h) = existing_cfg
-            .public_host
-            .as_deref()
-            .or(opts.public_host.as_deref())
-            && !sans.iter().any(|s| s == pub_h)
-        {
-            sans.push(pub_h.to_owned());
-        }
-        // Non-destructive upgrade must never silently overwrite existing cert/key files.
-        let cert = tls::generate_self_signed(config_dir, &sans, 825, false)?;
+        let tls_dir = config_dir.join("tls");
+        let existing_cert = tls_dir.join("cert.pem");
+        let existing_key = tls_dir.join("key.pem");
+        let existing_ca = tls_dir.join("ca.pem");
+        let valid_existing = existing_cert.is_file()
+            && existing_key.is_file()
+            && existing_ca.is_file()
+            && tls::load_acceptor(&crate::config::TlsConfig {
+                cert: existing_cert.clone(),
+                key: existing_key.clone(),
+            })
+            .is_ok();
+        let (cert_path, key_path, detail) = if valid_existing {
+            (
+                existing_cert,
+                existing_key,
+                format!("[tls] (reused existing certs in {})", tls_dir.display()),
+            )
+        } else {
+            let mut sans = vec![disc.hostname.clone()];
+            if let Some(ip) = &disc.lan_ip {
+                sans.push(ip.clone());
+            }
+            if let Some(pub_h) = existing_cfg
+                .public_host
+                .as_deref()
+                .or(opts.public_host.as_deref())
+                && !sans.iter().any(|s| s == pub_h)
+            {
+                sans.push(pub_h.to_owned());
+            }
+            // Non-destructive upgrade must never silently overwrite existing cert/key files.
+            let cert = tls::generate_self_signed(config_dir, &sans, 825, false)?;
+            (
+                cert.cert_path,
+                cert.key_path,
+                format!("[tls] (SANs: {})", cert.sans.join(", ")),
+            )
+        };
         let mut tls_tbl = toml::Table::new();
         tls_tbl.insert(
             "cert".into(),
-            toml::Value::String(cert.cert_path.display().to_string()),
+            toml::Value::String(cert_path.display().to_string()),
         );
         tls_tbl.insert(
             "key".into(),
-            toml::Value::String(cert.key_path.display().to_string()),
+            toml::Value::String(key_path.display().to_string()),
         );
         table.insert("tls".into(), toml::Value::Table(tls_tbl));
-        added.push(format!("[tls] (SANs: {})", cert.sans.join(", ")));
+        added.push(detail);
         return Ok(true);
     }
     Ok(false)
@@ -365,8 +390,12 @@ fn upgrade_notify_section(
     Ok(false)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn upgrade_openai_section(
     feat: UnsetFeature,
+    config_dir: &Path,
+    disc: &EnvironmentDiscovery,
+    existing_cfg: &Config,
     interactive: bool,
     table: &mut toml::Table,
     added: &mut Vec<String>,
@@ -377,26 +406,102 @@ fn upgrade_openai_section(
             false,
         )?
     {
-        let listen = prompt_line("  OpenAI router listen address", "0.0.0.0:7979")?;
+        let listen_raw = prompt_line("  OpenAI router listen address", "0.0.0.0:7979")?;
+        let listen = if listen_raw.trim().is_empty() {
+            "0.0.0.0:7979".to_owned()
+        } else {
+            listen_raw.trim().to_owned()
+        };
+        let port = listen.rsplit_once(':').map(|(_, p)| p).unwrap_or("7979");
+        let default_host = existing_cfg
+            .public_host
+            .as_deref()
+            .or(disc.lan_ip.as_deref())
+            .unwrap_or("127.0.0.1");
+        let default_public_url = format!("http://{default_host}:{port}/v1");
+        let public_url = prompt_line("  Operator-facing public URL", &default_public_url)?;
         let require_auth = prompt_yes_no("  Require API key auth on OpenAI router?", true)?;
         let mut openai_tbl = toml::Table::new();
         openai_tbl.insert("enabled".into(), toml::Value::Boolean(true));
-        openai_tbl.insert(
-            "listen".into(),
-            toml::Value::String(if listen.trim().is_empty() {
-                "0.0.0.0:7979".to_owned()
-            } else {
-                listen.trim().to_owned()
-            }),
-        );
-        openai_tbl.insert("require_auth".into(), toml::Value::Boolean(require_auth));
-        table.insert("openai".into(), toml::Value::Table(openai_tbl));
-        added.push("[openai]".to_owned());
-        if require_auth {
-            println!(
-                "  Note: set [openai].api_key_env or [openai].api_keys via `chaldea config` before starting clients."
+        openai_tbl.insert("listen".into(), toml::Value::String(listen));
+        if !public_url.trim().is_empty() {
+            openai_tbl.insert(
+                "public_url".into(),
+                toml::Value::String(public_url.trim().to_owned()),
             );
         }
+        openai_tbl.insert("require_auth".into(), toml::Value::Boolean(require_auth));
+        if require_auth {
+            openai_tbl.insert(
+                "api_key_env".into(),
+                toml::Value::String("CHALDEA_OPENAI_API_KEY".into()),
+            );
+            let env_path = config_dir.join("uplink.env");
+            if prompt_yes_no(
+                &format!(
+                    "  Generate CHALDEA_OPENAI_API_KEY and write to {} (mode 0600)?",
+                    env_path.display()
+                ),
+                true,
+            )? {
+                let key = crate::cli::generate_openai_key()?;
+                match crate::cli::upsert_env_file(&env_path, "CHALDEA_OPENAI_API_KEY", &key, false)
+                {
+                    Ok(_) => {
+                        println!(
+                            "  Wrote CHALDEA_OPENAI_API_KEY to {} (save for clients):",
+                            env_path.display()
+                        );
+                        println!("    CHALDEA_OPENAI_API_KEY={key}");
+                    }
+                    Err(err) => {
+                        println!("  Kept existing CHALDEA_OPENAI_API_KEY ({err}).");
+                    }
+                }
+            }
+        }
+        let alias = prompt_line(
+            "  Optional active-model alias that never triggers hotswap (e.g. 'active', blank to skip)",
+            "",
+        )?;
+        if !alias.trim().is_empty() {
+            openai_tbl.insert(
+                "active_model_alias".into(),
+                toml::Value::String(alias.trim().to_owned()),
+            );
+        }
+        if prompt_yes_no(
+            "  Enable on-demand model hotswap ([openai.hotswap]) across saved groups?",
+            true,
+        )? {
+            let include_saved = prompt_yes_no(
+                "  Auto-discover all saved Orbit groups (include_saved_groups = true)?",
+                true,
+            )?;
+            let idle_unload: u64 =
+                prompt_line("  Idle auto-unload timeout in minutes (0 disables)", "30")?
+                    .trim()
+                    .parse()
+                    .unwrap_or(30);
+            let mut hs_tbl = toml::Table::new();
+            hs_tbl.insert("enabled".into(), toml::Value::Boolean(true));
+            hs_tbl.insert(
+                "include_saved_groups".into(),
+                toml::Value::Boolean(include_saved),
+            );
+            hs_tbl.insert("min_dwell_seconds".into(), toml::Value::Integer(60));
+            hs_tbl.insert("drain_timeout_seconds".into(), toml::Value::Integer(30));
+            hs_tbl.insert("swap_timeout_seconds".into(), toml::Value::Integer(180));
+            hs_tbl.insert(
+                "idle_unload_minutes".into(),
+                toml::Value::Integer(idle_unload as i64),
+            );
+            openai_tbl.insert("hotswap".into(), toml::Value::Table(hs_tbl));
+            added.push("[openai] + [openai.hotswap]".to_owned());
+        } else {
+            added.push("[openai]".to_owned());
+        }
+        table.insert("openai".into(), toml::Value::Table(openai_tbl));
         return Ok(true);
     }
     Ok(false)
@@ -715,9 +820,15 @@ pub(super) fn run_init_upgrade(
             UnsetFeature::Notify => {
                 upgrade_notify_section(opts, interactive, &mut table, &mut added)?
             }
-            UnsetFeature::OpenAi => {
-                upgrade_openai_section(feat, interactive, &mut table, &mut added)?
-            }
+            UnsetFeature::OpenAi => upgrade_openai_section(
+                feat,
+                config_dir,
+                disc,
+                existing_cfg,
+                interactive,
+                &mut table,
+                &mut added,
+            )?,
             UnsetFeature::QuietHours => {
                 upgrade_quiet_hours_section(feat, interactive, &mut table, &mut added)?
             }
@@ -763,7 +874,11 @@ pub(super) fn run_init_upgrade(
         );
         println!("  CHALDEA_API_KEY={secret}");
     }
-    println!("\nNext step: run `chaldea doctor` to verify your upgraded configuration.");
+    println!("\nNext steps:");
+    println!("  1. Verify environment:  chaldea doctor");
+    if changed || opts.install_systemd {
+        println!("  2. Apply changes:       chaldea restart");
+    }
     Ok(())
 }
 
@@ -1342,9 +1457,10 @@ fn write_fresh_config_and_tls(
     config_path: &Path,
     disc: &EnvironmentDiscovery,
     answers: &FreshInitAnswers,
+    interactive: bool,
     comfy_cfg: Option<RenderedComfyParams>,
     rendered_services: Vec<RenderedServiceParams>,
-) -> Result<Option<PathBuf>, Failure> {
+) -> Result<(Option<PathBuf>, bool), Failure> {
     crate::config::ensure_private_dir_0700(config_dir)?;
     if config_path.exists() {
         let backup = config_dir.join("uplink.toml.bak");
@@ -1357,25 +1473,66 @@ fn write_fresh_config_and_tls(
     let mut tls_cert = None;
     let mut tls_key = None;
     let mut ca_path = None;
+    let mut tls_generated = false;
     if answers.enable_tls {
-        let mut sans = vec![disc.hostname.clone()];
-        if let Some(ip) = &disc.lan_ip {
-            sans.push(ip.clone());
+        let tls_dir = config_dir.join("tls");
+        let existing_cert = tls_dir.join("cert.pem");
+        let existing_key = tls_dir.join("key.pem");
+        let existing_ca = tls_dir.join("ca.pem");
+        let has_valid_existing_tls = existing_cert.is_file()
+            && existing_key.is_file()
+            && existing_ca.is_file()
+            && tls::load_acceptor(&crate::config::TlsConfig {
+                cert: existing_cert.clone(),
+                key: existing_key.clone(),
+            })
+            .is_ok();
+        let regenerate = if has_valid_existing_tls {
+            if interactive {
+                !prompt_yes_no(
+                    &format!(
+                        "Existing TLS certificates found in {}. Keep existing certs (recommended so Aurora & `chaldea top` stay trusted)?",
+                        tls_dir.display()
+                    ),
+                    true,
+                )?
+            } else {
+                false
+            }
+        } else {
+            true
+        };
+        if regenerate {
+            let mut sans = vec![disc.hostname.clone()];
+            if let Some(ip) = &disc.lan_ip {
+                sans.push(ip.clone());
+            }
+            if let Some(pub_h) = &answers.public_host
+                && !sans.contains(pub_h)
+            {
+                sans.push(pub_h.clone());
+            }
+            // Pass `force = true` whenever regenerating so partial/corrupt `tls/` directories
+            // are cleanly replaced instead of failing mid-init.
+            let cert = tls::generate_self_signed(config_dir, &sans, 825, true)?;
+            println!(
+                "Generated TLS CA + leaf certificate in {}/tls/ (SANs: {})",
+                config_dir.display(),
+                cert.sans.join(", ")
+            );
+            tls_cert = Some(cert.cert_path);
+            tls_key = Some(cert.key_path);
+            ca_path = Some(cert.ca_path);
+            tls_generated = true;
+        } else {
+            println!(
+                "Preserved existing TLS certificates in {} (use `chaldea tls init --force` to rotate).",
+                tls_dir.display()
+            );
+            tls_cert = Some(existing_cert);
+            tls_key = Some(existing_key);
+            ca_path = Some(existing_ca);
         }
-        if let Some(pub_h) = &answers.public_host
-            && !sans.contains(pub_h)
-        {
-            sans.push(pub_h.clone());
-        }
-        let cert = tls::generate_self_signed(config_dir, &sans, 825, true)?;
-        println!(
-            "Generated TLS CA + leaf certificate in {}/tls/ (SANs: {})",
-            config_dir.display(),
-            cert.sans.join(", ")
-        );
-        tls_cert = Some(cert.cert_path);
-        tls_key = Some(cert.key_path);
-        ca_path = Some(cert.ca_path);
     }
 
     let shared_models_mount = (answers.cluster_nodes.len() > 1 && answers.models_dir.is_dir())
@@ -1412,7 +1569,7 @@ fn write_fresh_config_and_tls(
     Config::load_strict(config_dir)?;
     println!("Wrote {}", config_path.display());
 
-    Ok(ca_path)
+    Ok((ca_path, tls_generated))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1422,6 +1579,7 @@ fn print_init_summary(
     listen: &str,
     public_host: Option<&str>,
     enable_tls: bool,
+    tls_generated: bool,
     keys: &Keys,
     created_secret: Option<&str>,
     unit_path: Option<&Path>,
@@ -1433,6 +1591,14 @@ fn print_init_summary(
         .unwrap_or("127.0.0.1");
     let port = listen.rsplit_once(':').map(|(_, p)| p).unwrap_or("7575");
     let connect_url = format!("{scheme}://{connect_host}:{port}");
+
+    let service_active = Command::new("systemctl")
+        .args(["--user", "is-active", "--quiet", "chaldea-uplink.service"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success());
 
     println!("\nSetup complete!");
     if let Some(secret) = created_secret {
@@ -1454,7 +1620,11 @@ fn print_init_summary(
 
     println!("\nNext steps:");
     println!("  1. Verify environment:  chaldea doctor");
-    if unit_path.is_some() {
+    if service_active {
+        println!(
+            "  2. Restart Uplink:      chaldea restart   (already running — restart loads updated config/TLS)"
+        );
+    } else if unit_path.is_some() {
         println!("  2. Start Uplink:        systemctl --user enable --now chaldea-uplink");
     } else {
         println!("  2. Start Uplink:        chaldea uplink --detach");
@@ -1462,6 +1632,12 @@ fn print_init_summary(
     println!("  3. Open terminal UI:    chaldea top");
     println!("  4. Edit settings later: chaldea config");
     if let Some(ca) = ca_path {
+        if tls_generated && service_active {
+            println!(
+                "\nIMPORTANT: TLS certificates were regenerated. Restart Uplink (`chaldea restart`) and re-copy {} to any remote Aurora host.",
+                ca.display()
+            );
+        }
         println!("\nRemote / Aurora client environment variables (only needed from another host):");
         println!("  UPLINK_URL={connect_url}");
         if let Some(secret) = created_secret {
@@ -1515,11 +1691,12 @@ pub fn run_init(config_dir: &Path, opts: InitOptions) -> Result<(), Failure> {
         &answers.cluster_nodes,
         answers.public_host.as_deref(),
     )?;
-    let ca_path = write_fresh_config_and_tls(
+    let (ca_path, tls_generated) = write_fresh_config_and_tls(
         config_dir,
         &config_path,
         &disc,
         &answers,
+        interactive,
         comfy_cfg,
         rendered_services,
     )?;
@@ -1546,6 +1723,7 @@ pub fn run_init(config_dir: &Path, opts: InitOptions) -> Result<(), Failure> {
         &answers.listen,
         answers.public_host.as_deref(),
         answers.enable_tls,
+        tls_generated,
         &keys,
         created_secret.as_deref(),
         unit_path.as_deref(),

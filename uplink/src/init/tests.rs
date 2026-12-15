@@ -2,7 +2,8 @@ use super::discover::{
     RenderedComfyParams, RenderedConfigParams, RenderedServiceParams, render_uplink_toml,
 };
 use super::doctor::{
-    check_api_keys, check_config_and_features, check_mode_0600, check_storage_dirs, check_tls,
+    check_api_keys, check_config_and_features, check_mode_0600, check_openai_and_gateways,
+    check_storage_dirs, check_tls,
 };
 use super::helpers::{
     encode_base64, orbit_host_for_node, parse_node_selection, render_drop_caches_sudoers,
@@ -643,6 +644,93 @@ fn doctor_check_builders_cover_missing_config_tls_modes_and_storage_warnings() {
     let mut st_checks2 = Vec::new();
     check_storage_dirs(&st_cfg, &mut st_checks2);
     assert_eq!(st_checks2[1].status, "info");
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn doctor_checks_openai_uplink_env_and_gateway_header_envs_and_init_preserves_tls() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = std::env::temp_dir().join(format!("chaldea-init-v11-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    let cfg_dir = dir.join("config");
+    fs::create_dir_all(&cfg_dir).unwrap();
+
+    // 1. OpenAI enabled + require_auth with missing env var -> fail.
+    let mut cfg = Config::default();
+    cfg.openai.enabled = true;
+    cfg.openai.require_auth = true;
+    cfg.openai.api_key_env = Some("CHALDEA_DOCTOR_TEST_OPENAI_KEY".into());
+    let mut hook = crate::config::GatewayHookConfig {
+        name: "bifrost".into(),
+        enabled: true,
+        url: Some("http://192.0.2.20:8080/refresh".into()),
+        ..Default::default()
+    };
+    hook.header_envs.insert(
+        "Authorization".into(),
+        "CHALDEA_DOCTOR_TEST_BIFROST_AUTH".into(),
+    );
+    cfg.gateway_hooks.push(hook);
+
+    let mut checks = Vec::new();
+    check_openai_and_gateways(&cfg_dir, &cfg, &mut checks);
+    let oa_chk = checks.iter().find(|c| c.name == "openai_router").unwrap();
+    assert_eq!(oa_chk.status, "fail");
+    let gw_chk = checks.iter().find(|c| c.name == "gateway_hooks").unwrap();
+    assert_eq!(gw_chk.status, "warn");
+    assert!(gw_chk.detail.contains("CHALDEA_DOCTOR_TEST_BIFROST_AUTH"));
+
+    // 2. Writing both vars to mode-0600 uplink.env makes both checks pass.
+    let env_path = cfg_dir.join("uplink.env");
+    fs::write(
+        &env_path,
+        "CHALDEA_DOCTOR_TEST_OPENAI_KEY=sk-chaldea-test\nCHALDEA_DOCTOR_TEST_BIFROST_AUTH=Basic abc\n",
+    )
+    .unwrap();
+    fs::set_permissions(&env_path, fs::Permissions::from_mode(0o600)).unwrap();
+
+    let mut checks2 = Vec::new();
+    check_openai_and_gateways(&cfg_dir, &cfg, &mut checks2);
+    assert_eq!(
+        checks2
+            .iter()
+            .find(|c| c.name == "openai_router")
+            .unwrap()
+            .status,
+        "pass"
+    );
+    assert_eq!(
+        checks2
+            .iter()
+            .find(|c| c.name == "gateway_hooks")
+            .unwrap()
+            .status,
+        "pass"
+    );
+
+    // 3. Re-running `run_init --force --yes --tls` preserves existing TLS certs instead of
+    //    silently rotating CA/leaf and breaking `chaldea top` / Aurora trust.
+    let initial = tls::generate_self_signed(&cfg_dir, &["spark-0".into()], 825, false).unwrap();
+    let initial_ca = fs::read_to_string(&initial.ca_path).unwrap();
+    run_init(
+        &cfg_dir,
+        InitOptions {
+            yes: true,
+            force: true,
+            tls: true,
+            models_dir: Some(dir.join("models")),
+            cores_dir: Some(dir.join("cores")),
+            ..InitOptions::default()
+        },
+    )
+    .unwrap();
+    let after_ca = fs::read_to_string(&initial.ca_path).unwrap();
+    assert_eq!(
+        initial_ca, after_ca,
+        "re-running init must preserve existing TLS CA/cert by default"
+    );
 
     let _ = fs::remove_dir_all(&dir);
 }

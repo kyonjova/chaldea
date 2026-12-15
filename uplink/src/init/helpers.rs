@@ -705,6 +705,11 @@ pub(super) fn install_systemd_user_unit(config_dir: &Path) -> Result<PathBuf, Fa
     } else {
         String::new()
     };
+    let env_file = if config_dir != default_dir {
+        format!("-{}/uplink.env", config_dir.display())
+    } else {
+        "-%h/.config/chaldea/uplink.env".to_owned()
+    };
     let unit = format!(
         "[Unit]\n\
          Description=Chaldea Uplink (HyperFlare Orbit operator API)\n\
@@ -717,6 +722,7 @@ pub(super) fn install_systemd_user_unit(config_dir: &Path) -> Result<PathBuf, Fa
          Restart=on-failure\n\
          RestartSec=3\n\
          Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin\n\
+         EnvironmentFile={env_file}\n\
          \n\
          [Install]\n\
          WantedBy=default.target\n",

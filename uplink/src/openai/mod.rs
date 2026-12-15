@@ -47,8 +47,8 @@ pub use self::hotswap::{ensure_saved_groups_fresh, run_idle_return_watchdog};
 pub use self::models::configured_key_count;
 
 use self::hotswap::{
-    DormantHotswapEntry, HotswapPolicy, collect_dormant_hotswap_entries, ensure_hotswapped_group,
-    resolve_policy_warm,
+    DormantHotswapEntry, HotswapCaller, HotswapPolicy, collect_dormant_hotswap_entries,
+    ensure_hotswapped_group, resolve_policy_warm,
 };
 #[cfg(test)]
 use self::hotswap::{
@@ -83,6 +83,7 @@ const HOTSWAP_READY_GRACE: Duration = Duration::from_secs(15);
 const IDLE_WATCHDOG_TICK: Duration = Duration::from_secs(15);
 const MODEL_STATUS_ACTIVE: &str = "active";
 const MODEL_STATUS_DORMANT: &str = "dormant";
+const MODEL_STATUS_IDLE: &str = "idle";
 
 use crate::util::now_millis;
 
@@ -506,6 +507,7 @@ impl OpenAiRouterState {
             "public_url": cfg.public_url,
             "require_auth": cfg.require_auth,
             "configured_keys": configured_key_count(cfg),
+            "active_model_alias": cfg.effective_active_model_alias(),
             "include_http_services": cfg.include_http_services,
             "active_streams": self.active_streams.load(Ordering::Relaxed),
             "active_video_jobs": self.active_video_jobs_total(),

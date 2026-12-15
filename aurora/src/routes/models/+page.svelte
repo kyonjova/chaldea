@@ -11,6 +11,7 @@
 		Radio,
 		RefreshCw,
 		Router,
+		Search,
 		Square,
 		Terminal,
 		Trash2,
@@ -20,6 +21,7 @@
 		XCircle
 	} from '@lucide/svelte';
 	import CommandBuilderModal from '$lib/components/CommandBuilderModal.svelte';
+	import PaginationBar from '$lib/components/PaginationBar.svelte';
 	import StatusBadge from '$lib/components/StatusBadge.svelte';
 	import { apiDelete, apiPost, fetchJsonOrNull } from '$lib/api';
 	import { fmtTps } from '$lib/format';
@@ -42,6 +44,71 @@
 	let builderNodes = $state<string[]>([]);
 	let builderEngram = $state(false);
 	let builderKv = $state('');
+
+	// Filter, sort & pagination state
+	let modelSearch = $state('');
+	let modelFilter = $state<'all' | 'running' | 'stopped' | 'hotswap'>('all');
+	let modelSort = $state<'state' | 'name' | 'tp'>('state');
+	let modelPage = $state(1);
+	let modelPageSize = $state(12);
+
+	let hotswapAllowedSet = $derived(
+		new Set(
+			gateway?.openai?.enabled && gateway.openai.hotswap?.enabled
+				? (gateway.openai.hotswap.effective_allowed_groups ??
+						gateway.openai.hotswap.allowed_groups ??
+						[])
+				: []
+		)
+	);
+
+	let filteredGroups = $derived.by(() => {
+		const q = modelSearch.trim().toLowerCase();
+		const list = cluster.groups.filter((g) => {
+			if (modelFilter === 'running' && g.state !== 'running') return false;
+			if (modelFilter === 'stopped' && g.state === 'running') return false;
+			if (modelFilter === 'hotswap' && !hotswapAllowedSet.has(g.name)) return false;
+			if (!q) return true;
+			return (
+				g.name.toLowerCase().includes(q) ||
+				(g.model ?? '').toLowerCase().includes(q) ||
+				(g.core ?? '').toLowerCase().includes(q) ||
+				g.nodes.some((n) => n.toLowerCase().includes(q))
+			);
+		});
+		const sorted = [...list];
+		sorted.sort((a, b) => {
+			if (modelSort === 'name') return a.name.localeCompare(b.name);
+			if (modelSort === 'tp') {
+				return b.nodes.length - a.nodes.length || a.name.localeCompare(b.name);
+			}
+			// Default 'state': serving -> running/loading -> stopped, then name
+			const rank = (g: SavedGroup) => {
+				const live = cluster.sample?.groups[g.name];
+				const serving = Boolean(live?.serving ?? g.launch?.serving);
+				if (serving) return 0;
+				if (g.state === 'running') return 1;
+				return 2;
+			};
+			return rank(a) - rank(b) || a.name.localeCompare(b.name);
+		});
+		return sorted;
+	});
+
+	let pagedGroups = $derived.by(() => {
+		const totalPages = Math.max(1, Math.ceil(filteredGroups.length / Math.max(1, modelPageSize)));
+		const clamped = Math.min(Math.max(1, modelPage), totalPages);
+		const start = (clamped - 1) * modelPageSize;
+		return filteredGroups.slice(start, start + modelPageSize);
+	});
+
+	$effect(() => {
+		// Reset to page 1 when filter or search changes.
+		void modelSearch;
+		void modelFilter;
+		void modelSort;
+		modelPage = 1;
+	});
 
 	onMount(() => {
 		const sp = page.url.searchParams;
@@ -304,6 +371,15 @@
 						<span class="cockpit-pill px-2 py-0.5 font-mono text-[11px]" style="color: var(--c-subtext)">
 							{oa.routes.length} model{oa.routes.length === 1 ? '' : 's'}
 						</span>
+						{#if oa.active_model_alias}
+							<span
+								class="rounded-full px-2 py-0.5 font-mono text-[11px] font-semibold"
+								style="background: color-mix(in srgb, var(--c-ok) 14%, transparent); color: var(--c-ok)"
+								title={`Virtual alias "${oa.active_model_alias}" always routes directly to the currently loaded model without triggering hotswap`}
+							>
+								alias · {oa.active_model_alias}
+							</span>
+						{/if}
 						{#if maxReplicas > 1}
 							<span
 								class="rounded-full px-2 py-0.5 font-mono text-[11px] font-semibold"
@@ -526,14 +602,69 @@
 		</div>
 	{/if}
 
+	<!-- Filter, Sort & Search Toolbar -->
+	{#if cluster.groups.length > 0}
+		<div class="flex flex-wrap items-center justify-between gap-2 text-xs">
+			<div class="flex flex-wrap items-center gap-1.5">
+				{#each [
+					{ id: 'all', label: `All (${cluster.groups.length})` },
+					{ id: 'running', label: `Running (${cluster.groups.filter((g) => g.state === 'running').length})` },
+					{ id: 'stopped', label: `Stopped (${cluster.groups.filter((g) => g.state !== 'running').length})` },
+					...(hotswapAllowedSet.size > 0
+						? [{ id: 'hotswap', label: `Hotswap (${cluster.groups.filter((g) => hotswapAllowedSet.has(g.name)).length})` }]
+						: [])
+				] as chip (chip.id)}
+					<button
+						type="button"
+						class="rounded-full px-3 py-1 font-medium transition"
+						style="
+							background: {modelFilter === chip.id ? 'var(--c-surface-alt)' : 'var(--c-surface)'};
+							color: {modelFilter === chip.id ? 'var(--c-accent)' : 'var(--c-muted)'};
+							border: 1px solid {modelFilter === chip.id ? 'var(--c-accent)' : 'color-mix(in srgb, var(--c-border) 40%, transparent)'};
+						"
+						onclick={() => (modelFilter = chip.id as typeof modelFilter)}
+					>
+						{chip.label}
+					</button>
+				{/each}
+			</div>
+
+			<div class="flex w-full flex-wrap items-center gap-2 sm:w-auto">
+				<div class="relative flex-1 sm:w-56 sm:flex-none">
+					<Search class="pointer-events-none absolute top-1/2 left-3 h-3.5 w-3.5 -translate-y-1/2" style="color: var(--c-muted)" />
+					<input
+						bind:value={modelSearch}
+						placeholder="Search groups, models, nodes…"
+						class="min-h-9 w-full rounded-xl border pr-3 pl-8 text-xs outline-none"
+						style="background: var(--c-surface); border-color: var(--c-border); color: var(--c-text)"
+					/>
+				</div>
+				<select
+					bind:value={modelSort}
+					aria-label="Sort saved groups"
+					class="min-h-9 rounded-xl border px-2.5 text-xs outline-none"
+					style="background: var(--c-surface); border-color: var(--c-border); color: var(--c-text)"
+				>
+					<option value="state">Sort: State</option>
+					<option value="name">Sort: Name (A–Z)</option>
+					<option value="tp">Sort: TP Size</option>
+				</select>
+			</div>
+		</div>
+	{/if}
+
 	<!-- Groups List -->
 	{#if cluster.groups.length === 0}
 		<div class="cockpit-card p-8 text-center text-sm" style="color: var(--c-muted)">
 			No saved Orbit groups reported by Uplink yet.
 		</div>
+	{:else if filteredGroups.length === 0}
+		<div class="cockpit-card p-8 text-center text-sm" style="color: var(--c-muted)">
+			No saved groups match the current filter.
+		</div>
 	{:else}
 		<div class="grid min-w-0 gap-3">
-			{#each cluster.groups as g (g.name)}
+			{#each pagedGroups as g (g.name)}
 				{@const live = liveStats(g.name)}
 				{@const isRunning = g.state === 'running'}
 				{@const isServing = Boolean(live?.serving ?? g.launch?.serving)}
@@ -736,6 +867,12 @@
 				</article>
 			{/each}
 		</div>
+		<PaginationBar
+			bind:page={modelPage}
+			bind:pageSize={modelPageSize}
+			total={filteredGroups.length}
+			label="groups"
+		/>
 	{/if}
 </div>
 

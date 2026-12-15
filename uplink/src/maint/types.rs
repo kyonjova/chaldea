@@ -189,6 +189,7 @@ pub enum MaintEvent {
         line: String,
     },
     State(MaintenanceJob),
+    Cleared,
 }
 
 #[derive(Debug)]
@@ -225,5 +226,6 @@ pub fn event_to_json(ev: &MaintEvent) -> (&'static str, Value) {
             ("line", json!({ "job": job, "node": node, "line": line }))
         }
         MaintEvent::State(job) => ("state", json!(job)),
+        MaintEvent::Cleared => ("cleared", json!({ "job": Value::Null })),
     }
 }

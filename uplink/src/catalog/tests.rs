@@ -1473,3 +1473,106 @@ async fn relocate_cold_storage_stages_atomically_and_cleans_up_on_cancel() {
 
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn hf_hub_cache_layout_fingerprints_snapshots_and_skips_internal_dirs() {
+    use std::os::unix::fs::symlink;
+
+    let root = std::env::temp_dir().join(format!(
+        "chaldea-hf-hub-fp-test-{}-{}",
+        std::process::id(),
+        now_millis()
+    ));
+    let _ = fs::remove_dir_all(&root);
+    let outside = root.join("outside.safetensors");
+    let models_dir = root.join("models");
+    let top_blobs = models_dir.join("blobs");
+    let repo_dir = models_dir.join("models--org--demo-model");
+    let repo_blobs = repo_dir.join("blobs");
+    let snap_dir = repo_dir.join("snapshots/abcdef123456");
+    let refs_dir = repo_dir.join("refs");
+    fs::create_dir_all(&top_blobs).unwrap();
+    fs::create_dir_all(&repo_blobs).unwrap();
+    fs::create_dir_all(&snap_dir).unwrap();
+    fs::create_dir_all(&refs_dir).unwrap();
+
+    fs::write(&outside, b"outside-secret-weights").unwrap();
+    fs::write(top_blobs.join("sharedblob"), b"0123456789").unwrap();
+    let cfg_blob = repo_blobs.join("cfgblob");
+    let wt_blob = repo_blobs.join("wtblob");
+    fs::write(&cfg_blob, br#"{"model_type":"demo"}"#).unwrap();
+    fs::write(&wt_blob, b"safetensors-payload-bytes").unwrap();
+    fs::write(refs_dir.join("main"), "abcdef123456\n").unwrap();
+
+    symlink("../../blobs/cfgblob", snap_dir.join("config.json")).unwrap();
+    symlink("../../blobs/wtblob", snap_dir.join("model.safetensors")).unwrap();
+    // Escaping symlink outside cache root must be ignored.
+    symlink(&outside, snap_dir.join("escaped.safetensors")).unwrap();
+
+    // `scan_local_dirs` must skip internal `blobs` directory while discovering `models--*`.
+    let dirs = scan_local_dirs(&models_dir);
+    let names: Vec<&str> = dirs.iter().map(|d| d.dir_name.as_str()).collect();
+    assert_eq!(names, vec!["models--org--demo-model"]);
+
+    let fp = compute_dir_fingerprint(&repo_dir);
+    assert!(
+        !fp.incomplete,
+        "HF Hub snapshot should be complete: {:?}",
+        fp.incomplete_reasons
+    );
+    assert_eq!(fp.weight_files, 1, "only contained weight symlink counted");
+    assert_eq!(fp.metadata_files, 1);
+    assert!(fp.fingerprint.is_some());
+    assert!(fp.shard_fingerprint.is_some());
+
+    // An `.incomplete` blob inside `blobs/` must still flag the HF repo incomplete.
+    fs::write(repo_blobs.join("partial.incomplete"), b"half").unwrap();
+    let fp_partial = compute_dir_fingerprint(&repo_dir);
+    assert!(fp_partial.incomplete);
+    assert!(
+        fp_partial
+            .incomplete_reasons
+            .iter()
+            .any(|r| r.contains("partial/incomplete"))
+    );
+
+    // `classify_local_dir` must classify HF Hub cached directories using their verified snapshot.
+    let hf_entry = &dirs[0];
+    let (kind, promotable) = super::inventory::classify_local_dir(hf_entry, false);
+    assert_eq!(kind, "ignition_checkpoint");
+    assert!(promotable.is_none());
+    let (core_kind, core_promotable) = super::inventory::classify_local_dir(hf_entry, true);
+    assert_eq!(core_kind, "flare_core");
+    assert!(
+        core_promotable
+            .as_deref()
+            .is_some_and(|p| p.ends_with("model.safetensors"))
+    );
+
+    // Escaping symlink for `snapshots/` or `snapshots/<rev>` or `refs/main` must NOT be followed.
+    let outside_dir = root.join("outside-secret-dir");
+    fs::create_dir_all(&outside_dir).unwrap();
+    fs::write(outside_dir.join("config.json"), br#"{"secret":true}"#).unwrap();
+    fs::write(outside_dir.join("secret.safetensors"), b"secret-bytes").unwrap();
+
+    let evil_repo = models_dir.join("models--org--evil-snap");
+    fs::create_dir_all(evil_repo.join("snapshots")).unwrap();
+    fs::create_dir_all(evil_repo.join("refs")).unwrap();
+    symlink(&outside_dir, evil_repo.join("snapshots/evilrev")).unwrap();
+    fs::write(evil_repo.join("refs/main"), "evilrev\n").unwrap();
+    let fp_evil = compute_dir_fingerprint(&evil_repo);
+    assert_eq!(
+        fp_evil.weight_files, 0,
+        "symlinked snapshot subdir outside repo must not be walked"
+    );
+    assert_eq!(fp_evil.metadata_files, 0);
+
+    let evil_snaps_dir = models_dir.join("models--org--evil-snaps-root");
+    fs::create_dir_all(&evil_snaps_dir).unwrap();
+    symlink(&outside_dir, evil_snaps_dir.join("snapshots")).unwrap();
+    let fp_evil_root = compute_dir_fingerprint(&evil_snaps_dir);
+    assert_eq!(fp_evil_root.weight_files, 0);
+    assert_eq!(fp_evil_root.metadata_files, 0);
+
+    let _ = fs::remove_dir_all(&root);
+}

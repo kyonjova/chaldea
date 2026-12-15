@@ -136,7 +136,9 @@ class MockCluster {
 	private maintSeq = 1;
 	private currentMaint: MaintenanceJob | null = null;
 	private maintCancelRequested = false;
-	private maintSubscribers = new Set<(ev: { event: 'state' | 'line'; data: unknown }) => void>();
+	private maintSubscribers = new Set<(ev: { event: 'state' | 'line' | 'cleared'; data: unknown }) => void>();
+	private orcaVersion = '0.1.8';
+	private readonly orcaLatestVersion = '0.1.9';
 	private auditEntries: AuditEntry[] = [];
 	private auditSubscribers = new Set<(entry: AuditEntry) => void>();
 	private customGroups: MockGroupDef[] = [...GROUP_DEFS];
@@ -1436,7 +1438,9 @@ class MockCluster {
 
 		if (subpath === 'tools' && method === 'GET') {
 			const check = event.url.searchParams.get('check_updates') === '1';
+			const orcaUpdateAvailable = this.orcaVersion !== this.orcaLatestVersion;
 			return jsonRes({
+				check_updates: check,
 				tools: [
 					{
 						name: 'flare',
@@ -1447,7 +1451,8 @@ class MockCluster {
 						version: 'flare 0.0.0',
 						check: 'none',
 						latest: null,
-						update_available: null
+						update_available: null,
+						upgradeable: false
 					},
 					{
 						name: 'astrolabe',
@@ -1458,7 +1463,8 @@ class MockCluster {
 						version: 'astrolabe 0.1.6',
 						check: 'github_release',
 						latest: check ? 'v0.1.6' : null,
-						update_available: check ? false : null
+						update_available: check ? false : null,
+						upgradeable: false
 					},
 					{
 						name: 'hf',
@@ -1469,7 +1475,8 @@ class MockCluster {
 						version: 'version: 2.3.0',
 						check: 'pypi',
 						latest: check ? '2.6.0' : null,
-						update_available: check ? true : null
+						update_available: check ? true : null,
+						upgradeable: false
 					},
 					{
 						name: 'corona',
@@ -1480,9 +1487,45 @@ class MockCluster {
 						version: 'corona 0.1.1',
 						check: 'github_release',
 						latest: check ? 'v0.1.1' : null,
-						update_available: check ? false : null
+						update_available: check ? false : null,
+						upgradeable: false
+					},
+					{
+						name: 'orca-server',
+						description: 'On-demand Orca remote workspace server (managed via systemd user unit)',
+						program: 'orca-ide',
+						installed: true,
+						resolved_path: '/home/operator/.local/bin/orca-ide',
+						version: this.orcaVersion,
+						check: 'github_release',
+						latest: check ? `v${this.orcaLatestVersion}` : null,
+						update_available: check ? orcaUpdateAvailable : null,
+						upgradeable: true
 					}
 				]
+			});
+		}
+
+		if (subpath === 'tools/orca-server/upgrade' && method === 'POST') {
+			const prev = this.orcaVersion;
+			const next = this.orcaLatestVersion;
+			this.orcaVersion = next;
+			this.pushAudit({
+				category: 'maintenance',
+				event: 'tool_upgraded',
+				tool: 'orca-server',
+				key: 'operator',
+				previous_version: prev,
+				new_version: next
+			});
+			return jsonRes({
+				tool: 'orca-server',
+				previous_version: prev,
+				new_version: next,
+				output:
+					prev === next
+						? `:: orca-server (${next}) is already up to date — nothing to do.`
+						: `:: Fetching orca-server ${next} (linux-arm64)...\n:: Updated orca-server to ${next}; orca-server.service left stopped (on-demand mode).`
 			});
 		}
 
@@ -1722,6 +1765,7 @@ class MockCluster {
 					require_auth: true,
 					api_keys_count: 1,
 					api_key_env: 'CHALDEA_OPENAI_KEY',
+					active_model_alias: 'active',
 					include_http_services: false,
 					max_body_bytes: 33554432,
 					connect_timeout_seconds: 10
@@ -1737,6 +1781,7 @@ class MockCluster {
 						has_token: true,
 						token_env: 'DSH_SYNC_TOKEN',
 						header_names: [],
+						header_envs: {},
 						has_command: false,
 						timeout_seconds: 10
 					},
@@ -1748,8 +1793,9 @@ class MockCluster {
 						method: 'POST',
 						payload: 'empty',
 						has_token: true,
-						token_env: 'BIFROST_ADMIN_TOKEN',
+						token_env: null,
 						header_names: [],
+						header_envs: { Authorization: 'BIFROST_AUTH_HEADER' },
 						has_command: false,
 						timeout_seconds: 10
 					}
@@ -1822,6 +1868,7 @@ class MockCluster {
 						method: 'POST',
 						payload: 'empty',
 						has_token: true,
+						header_envs: { Authorization: 'BIFROST_AUTH_HEADER' },
 						timeout_seconds: 10,
 						last_event: 'models_changed',
 						last_run_at: Date.now() - 45_000,
@@ -1839,6 +1886,7 @@ class MockCluster {
 					public_url: 'http://192.0.2.10:7979/v1',
 					require_auth: true,
 					configured_keys: 1,
+					active_model_alias: 'active',
 					include_http_services: false,
 					active_streams: activeEndpoints.reduce((s, e) => s + e.active_requests, 0),
 					active_video_jobs: 0,
@@ -2745,6 +2793,7 @@ class MockCluster {
 					'upgrading_controller',
 					'rebooting_peers',
 					'rebooting_controller',
+					'verifying_reboot',
 					'shutting_down_peers',
 					'shutting_down_controller'
 				].includes(this.currentMaint.state)
@@ -2800,6 +2849,29 @@ class MockCluster {
 			this.emitMaint('state', this.currentMaint);
 			this.pushAudit({ category: 'maintenance', event: 'maintenance_reboot_dismissed', key: 'operator' });
 			return jsonRes({ job: this.currentMaint });
+		}
+
+		if (subpath === 'maintenance/clear' && method === 'POST') {
+			const activeStates = [
+				'upgrading_peers',
+				'upgrading_controller',
+				'rebooting_peers',
+				'rebooting_controller',
+				'verifying_reboot',
+				'shutting_down_peers',
+				'shutting_down_controller',
+				'awaiting_reboot'
+			];
+			if (this.currentMaint && activeStates.includes(this.currentMaint.state)) {
+				return jsonRes({ error: `cannot clear maintenance job while ${this.currentMaint.state}` }, 409);
+			}
+			const cleared = this.currentMaint !== null;
+			this.currentMaint = null;
+			if (cleared) {
+				this.emitMaint('cleared', { job: null });
+				this.pushAudit({ category: 'maintenance', event: 'maintenance_cleared', key: 'operator' });
+			}
+			return jsonRes({ cleared, job: null });
 		}
 
 		if ((subpath === 'maintenance/reboot' || subpath === 'maintenance/shutdown') && method === 'POST') {
@@ -2926,12 +2998,14 @@ class MockCluster {
 					await new Promise((r) => setTimeout(r, 900));
 					for (const n of targetOrder) {
 						job.nodes[n].status = 'verified';
+						job.nodes[n].needs_reboot = false;
 						job.nodes[n].verified_boot_id = `mock-boot-${Date.now().toString(16)}`;
 						this.appendMaintLog(
 							n,
 							`[chaldea] node back online after reboot (boot_id=${job.nodes[n].verified_boot_id}, uptime=14s)`
 						);
 					}
+					job.any_needs_reboot = Object.values(job.nodes).some((ns) => ns.needs_reboot);
 				}
 				job.state = 'succeeded';
 				job.finished_at = Date.now();
@@ -2946,14 +3020,25 @@ class MockCluster {
 		}
 
 		if (subpath === 'maintenance/cancel' && method === 'POST') {
-			if (!this.currentMaint) return jsonRes({ error: 'no maintenance job' }, 409);
+			const cancellable = [
+				'upgrading_peers',
+				'upgrading_controller',
+				'rebooting_peers',
+				'rebooting_controller',
+				'verifying_reboot',
+				'shutting_down_peers',
+				'shutting_down_controller'
+			];
+			if (!this.currentMaint || !cancellable.includes(this.currentMaint.state)) {
+				return jsonRes({ error: 'no active maintenance job to cancel' }, 409);
+			}
 			this.maintCancelRequested = true;
 			return jsonRes({ job: this.currentMaint }, 202);
 		}
 
 		if (subpath === 'maintenance/stream' && method === 'GET') {
 			const encoder = new TextEncoder();
-			let listener: ((ev: { event: 'state' | 'line'; data: unknown }) => void) | null = null;
+			let listener: ((ev: { event: 'state' | 'line' | 'cleared'; data: unknown }) => void) | null = null;
 			const stream = new ReadableStream({
 				start: (controller) => {
 					const send = (evName: string, data: unknown) => {
@@ -3943,7 +4028,7 @@ class MockCluster {
 		};
 	}
 
-	private emitMaint(event: 'state' | 'line', data: unknown) {
+	private emitMaint(event: 'state' | 'line' | 'cleared', data: unknown) {
 		for (const s of this.maintSubscribers) s({ event, data });
 	}
 

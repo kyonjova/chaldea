@@ -678,7 +678,7 @@ pub(super) fn build_remote_ignition_cmdline(
     const SCRIPT: &str = r#"bin="$1"; rdir="$2"; shift 2;
 case "$rdir" in
   "~") rdir="$HOME" ;;
-  "~/"*) rdir="$HOME/${rdir#~/}" ;;
+  "~/"*) rdir="$HOME/${rdir#\~/}" ;;
 esac;
 if [ -x "$HOME/.local/bin/$bin" ]; then BIN="$HOME/.local/bin/$bin";
 elif [ -x "$rdir/.venv/bin/$bin" ]; then BIN="$rdir/.venv/bin/$bin";

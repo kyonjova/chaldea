@@ -1,5 +1,25 @@
 use super::*;
 
+fn order_by_load<'a>(matches: Vec<&'a RouteTarget>, rr: &AtomicUsize) -> Vec<&'a RouteTarget> {
+    if matches.len() <= 1 {
+        return matches;
+    }
+    let mut by_load: BTreeMap<u64, Vec<&RouteTarget>> = BTreeMap::new();
+    for t in matches {
+        by_load.entry(t.load).or_default().push(t);
+    }
+    let tick = rr.fetch_add(1, Ordering::Relaxed);
+    let mut ordered = Vec::new();
+    for (_, mut tier) in by_load {
+        if tier.len() > 1 {
+            let offset = tick % tier.len();
+            tier.rotate_left(offset);
+        }
+        ordered.extend(tier);
+    }
+    ordered
+}
+
 /// Rank all serving replicas for `requested_model` from best to worst.
 ///
 /// Exact match on served `model` ID takes priority, with fallback to exact `group` name and an
@@ -27,23 +47,89 @@ pub(super) fn rank_targets<'a>(
     {
         matches = targets.iter().filter(|t| t.group == g).collect();
     }
-    if matches.len() <= 1 {
-        return matches;
+    order_by_load(matches, rr)
+}
+
+/// Rank currently serving targets for `active_model_alias`, preferring targets matching the
+/// requested endpoint modality (image/video/text) when mixed models are loaded simultaneously.
+fn rank_active_alias_targets<'a>(
+    targets: &'a [RouteTarget],
+    is_image_route: bool,
+    is_video_create: bool,
+    rr: &AtomicUsize,
+) -> Vec<&'a RouteTarget> {
+    let preferred: Vec<&RouteTarget> = if is_video_create {
+        targets
+            .iter()
+            .filter(|t| {
+                t.model_meta
+                    .as_ref()
+                    .is_some_and(ModelMetadata::produces_video)
+            })
+            .collect()
+    } else if is_image_route {
+        targets
+            .iter()
+            .filter(|t| {
+                t.model_meta
+                    .as_ref()
+                    .is_some_and(ModelMetadata::produces_image)
+            })
+            .collect()
+    } else {
+        targets
+            .iter()
+            .filter(|t| {
+                t.model_meta
+                    .as_ref()
+                    .is_none_or(ModelMetadata::produces_text)
+            })
+            .collect()
+    };
+    let pool = if preferred.is_empty() {
+        targets.iter().collect()
+    } else {
+        preferred
+    };
+    order_by_load(pool, rr)
+}
+
+fn sanitize_header_snippet(headers: &HeaderMap, name: &str, max_len: usize) -> Option<String> {
+    let raw = headers.get(name)?.to_str().ok()?.trim();
+    if raw.is_empty() {
+        return None;
     }
-    let mut by_load: BTreeMap<u64, Vec<&RouteTarget>> = BTreeMap::new();
-    for t in matches {
-        by_load.entry(t.load).or_default().push(t);
+    let cleaned: String = raw
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(max_len)
+        .collect();
+    (!cleaned.is_empty()).then_some(cleaned)
+}
+
+pub(super) fn extract_hotswap_caller(
+    extensions: &axum::http::Extensions,
+    headers: &HeaderMap,
+    uri: &axum::http::Uri,
+) -> HotswapCaller {
+    let client_ip = extensions
+        .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
+        .map(|c| c.0.ip().to_string());
+    let forwarded_for = sanitize_header_snippet(headers, "x-forwarded-for", 128)
+        .or_else(|| sanitize_header_snippet(headers, "x-real-ip", 128));
+    let user_agent = sanitize_header_snippet(headers, "user-agent", 160);
+    let path_clean: String = uri
+        .path()
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(128)
+        .collect();
+    HotswapCaller {
+        client_ip,
+        forwarded_for,
+        user_agent,
+        path: (!path_clean.is_empty()).then_some(path_clean),
     }
-    let tick = rr.fetch_add(1, Ordering::Relaxed);
-    let mut ordered = Vec::new();
-    for (_, mut tier) in by_load {
-        if tier.len() > 1 {
-            let offset = tick % tier.len();
-            tier.rotate_left(offset);
-        }
-        ordered.extend(tier);
-    }
-    ordered
 }
 
 fn is_hop_by_hop_or_stripped(name: &str) -> bool {
@@ -144,6 +230,7 @@ enum ParsedRequestBody {
 
 pub(super) async fn proxy_v1_post(
     State(app): State<Arc<App>>,
+    extensions: axum::http::Extensions,
     method: Method,
     uri: axum::http::Uri,
     headers: HeaderMap,
@@ -323,6 +410,11 @@ pub(super) async fn proxy_v1_post(
         }
     };
 
+    let is_active_alias = app
+        .config
+        .openai
+        .effective_active_model_alias()
+        .is_some_and(|alias| alias == requested_model);
     let mapped_group = policy
         .as_ref()
         .and_then(|p| p.alias_target(&requested_model))
@@ -333,12 +425,34 @@ pub(super) async fn proxy_v1_post(
         mapped_group.as_deref(),
         &app.openai.rr_counter,
     );
+    if ranked.is_empty() && is_active_alias {
+        ranked = rank_active_alias_targets(
+            &targets,
+            is_image_route,
+            is_video_create,
+            &app.openai.rr_counter,
+        );
+        if ranked.is_empty() {
+            app.openai.errors_total.fetch_add(1, Ordering::Relaxed);
+            return openai_error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "server_error",
+                "no_active_model",
+                format!(
+                    "Active model alias '{requested_model}' cannot route because no model is currently serving (hotswap is disabled for active alias)"
+                ),
+            );
+        }
+    }
     if ranked.is_empty()
+        && !is_active_alias
         && let Some(target_group) = policy
             .as_ref()
             .and_then(|p| p.resolve_target(&app, &requested_model))
     {
-        if let Err(err_resp) = ensure_hotswapped_group(&app, &target_group, &requested_model).await
+        let caller = extract_hotswap_caller(&extensions, &headers, &uri);
+        if let Err(err_resp) =
+            ensure_hotswapped_group(&app, &target_group, &requested_model, caller).await
         {
             app.openai.errors_total.fetch_add(1, Ordering::Relaxed);
             return *err_resp;

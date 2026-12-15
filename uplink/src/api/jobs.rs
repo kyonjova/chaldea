@@ -140,6 +140,24 @@ pub(super) async fn dismiss_maintenance_reboot(
     Ok(Json(json!({ "job": job })))
 }
 
+pub(super) async fn clear_maintenance(
+    State(app): State<Arc<App>>,
+    Extension(KeyName(key)): Extension<KeyName>,
+) -> Result<Json, ApiError> {
+    let cleared = app.maint.clear()?;
+    if cleared {
+        app.record_audit(
+            "maintenance",
+            json!({
+                "event": "maintenance_cleared",
+                "key": key,
+            }),
+        )
+        .await;
+    }
+    Ok(Json(json!({ "cleared": cleared, "job": null })))
+}
+
 pub(super) async fn cancel_maintenance(
     State(app): State<Arc<App>>,
     Extension(KeyName(key)): Extension<KeyName>,

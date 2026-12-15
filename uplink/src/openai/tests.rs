@@ -2199,6 +2199,7 @@ exit 0
         "request",
         "openai-hotswap",
         Duration::from_millis(150),
+        None,
         guard,
     )
     .await;
@@ -2343,6 +2344,7 @@ exit 0
         "request",
         "openai-hotswap",
         Duration::from_millis(120),
+        None,
         guard_busy,
     )
     .await;
@@ -2851,6 +2853,7 @@ async fn max_loaded_groups_evicts_least_recently_used_disjoint_group_before_swit
         "request",
         "openai-hotswap",
         Duration::from_secs(2),
+        None,
         guard,
     )
     .await;
@@ -3500,6 +3503,7 @@ async fn late_hotswap_completion_records_lru_evictions_and_swap_dwell_retry_afte
         "request",
         &evicted,
         crate::control::OperationState::Succeeded,
+        None,
         None,
     )
     .await;
@@ -4649,4 +4653,223 @@ async fn videos_r1_fixes_100_continue_304_meta_fallback_pagination_and_eviction(
     );
 
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn active_model_alias_routes_without_hotswap_and_orders_before_dormant() {
+    let (upstream_url, seen_body_rx) = {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, rx) = tokio::sync::oneshot::channel::<String>();
+        tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = vec![0u8; 4096];
+            let n = sock.read(&mut buf).await.unwrap_or(0);
+            let req = String::from_utf8_lossy(&buf[..n]).into_owned();
+            let _ = tx.send(req);
+            let body = r#"{"id":"chatcmpl-1","object":"chat.completion","model":"Loaded-Model","choices":[]}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = sock.write_all(resp.as_bytes()).await;
+        });
+        (format!("http://{addr}"), rx)
+    };
+
+    let mut oa_cfg = OpenAiRouterConfig {
+        enabled: true,
+        require_auth: false,
+        active_model_alias: Some("active".into()),
+        ..OpenAiRouterConfig::default()
+    };
+    oa_cfg.hotswap.enabled = true;
+    oa_cfg.hotswap.allowed_groups = vec!["dormant-grp".into()];
+    let (app, dir) = make_test_app("active-alias", oa_cfg);
+
+    // 1. When nothing is serving, GET /v1/models lists "active" (idle) BEFORE dormant entries,
+    //    GET /v1/models/active returns 200 idle, and POST with model="active" returns 503 no_active_model
+    //    WITHOUT triggering a hotswap.
+    let app_router = router(app.clone());
+    let list_idle = app_router
+        .clone()
+        .oneshot(
+            axum::http::Request::builder()
+                .uri("/v1/models")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(list_idle.status(), StatusCode::OK);
+    let list_idle_json: Value = serde_json::from_slice(
+        &axum::body::to_bytes(list_idle.into_body(), 16 * 1024)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    let ids: Vec<&str> = list_idle_json["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|m| m["id"].as_str())
+        .collect();
+    assert_eq!(ids, vec!["active", "dormant-grp"]);
+    assert_eq!(list_idle_json["data"][0]["chaldea"]["status"], "idle");
+    assert_eq!(list_idle_json["data"][0]["chaldea"]["hotswap"], false);
+
+    let post_idle = app_router
+        .clone()
+        .oneshot(
+            axum::http::Request::builder()
+                .method(Method::POST)
+                .uri("/v1/chat/completions")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(r#"{"model":"active","messages":[]}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(post_idle.status(), StatusCode::SERVICE_UNAVAILABLE);
+    let err_json: Value = serde_json::from_slice(
+        &axum::body::to_bytes(post_idle.into_body(), 16 * 1024)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(err_json["error"]["code"], "no_active_model");
+    assert_eq!(app.openai.hotswap_counters().succeeded, 0);
+    assert_eq!(app.openai.hotswap_counters().failed, 0);
+
+    // 2. Once a real model is serving, /v1/models lists active real model first, then "active"
+    //    pointing to it, then dormant entries; POST with model="active" proxies directly and
+    //    rewrites `"model"` to "Loaded-Model".
+    seed_serving_group(&app.store, "live-grp", "Loaded-Model", &upstream_url, 0, 0);
+
+    let list_live = app_router
+        .clone()
+        .oneshot(
+            axum::http::Request::builder()
+                .uri("/v1/models")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let list_live_json: Value = serde_json::from_slice(
+        &axum::body::to_bytes(list_live.into_body(), 16 * 1024)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    let live_ids: Vec<&str> = list_live_json["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|m| m["id"].as_str())
+        .collect();
+    assert_eq!(live_ids, vec!["Loaded-Model", "active", "dormant-grp"]);
+    assert_eq!(list_live_json["data"][1]["chaldea"]["status"], "active");
+    assert_eq!(
+        list_live_json["data"][1]["chaldea"]["active_target"],
+        "Loaded-Model"
+    );
+
+    let retrieve_alias = app_router
+        .clone()
+        .oneshot(
+            axum::http::Request::builder()
+                .uri("/v1/models/active")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(retrieve_alias.status(), StatusCode::OK);
+
+    let post_live = app_router
+        .oneshot(
+            axum::http::Request::builder()
+                .method(Method::POST)
+                .uri("/v1/chat/completions")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    r#"{"model":"active","messages":[{"role":"user","content":"hi"}]}"#,
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(post_live.status(), StatusCode::OK);
+    let upstream_req = seen_body_rx.await.unwrap();
+    assert!(
+        upstream_req.contains(r#""model":"Loaded-Model""#),
+        "expected rewritten model in upstream request: {upstream_req}"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn hotswap_caller_extracts_peer_ip_forwarded_and_user_agent() {
+    let mut ext = axum::http::Extensions::new();
+    let addr: std::net::SocketAddr = "192.0.2.42:54321".parse().unwrap();
+    ext.insert(axum::extract::ConnectInfo(addr));
+    let mut headers = HeaderMap::new();
+    headers.insert("x-forwarded-for", HeaderValue::from_static("198.51.100.7"));
+    headers.insert(
+        "user-agent",
+        HeaderValue::from_static("bifrost/1.2\tclient"),
+    );
+    let uri: axum::http::Uri = "/v1/chat/completions".parse().unwrap();
+    let caller = super::proxy::extract_hotswap_caller(&ext, &headers, &uri);
+    assert_eq!(caller.client_ip.as_deref(), Some("192.0.2.42"));
+    assert_eq!(caller.forwarded_for.as_deref(), Some("198.51.100.7"));
+    assert_eq!(caller.user_agent.as_deref(), Some("bifrost/1.2client"));
+    assert_eq!(caller.path.as_deref(), Some("/v1/chat/completions"));
+}
+
+#[test]
+fn active_model_alias_prefers_text_llm_metadata_over_concurrent_media_model() {
+    use super::models::{build_active_alias_model_info, build_active_alias_model_object};
+    let targets = vec![
+        RouteTarget {
+            model: "Diffusion-Image".into(),
+            group: "img-grp".into(),
+            url: "http://127.0.0.1:7778".into(),
+            max_model_len: Some(262_144),
+            model_meta: Some(crate::prom::ModelMetadata {
+                modality: Some("text->image".into()),
+                input_modalities: vec!["text".into()],
+                output_modalities: vec!["image".into()],
+                ..Default::default()
+            }),
+            load: 0,
+            source: "flare",
+        },
+        RouteTarget {
+            model: "Text-LLM-32B".into(),
+            group: "llm-grp".into(),
+            url: "http://127.0.0.1:7777".into(),
+            max_model_len: Some(65_536),
+            model_meta: Some(crate::prom::ModelMetadata {
+                modality: Some("text->text".into()),
+                input_modalities: vec!["text".into()],
+                output_modalities: vec!["text".into()],
+                ..Default::default()
+            }),
+            load: 1,
+            source: "flare",
+        },
+    ];
+
+    let obj = build_active_alias_model_object("active", &targets);
+    assert_eq!(obj["chaldea"]["active_target"], "Text-LLM-32B");
+    assert_eq!(obj["max_model_len"], 65_536);
+    assert_eq!(obj["architecture"]["modality"], "text->text");
+
+    let info = build_active_alias_model_info("active", &targets);
+    assert_eq!(info["model_info"]["mode"], "chat");
+    assert_eq!(info["model_info"]["max_input_tokens"], 65_536);
+    assert_eq!(info["model_info"]["chaldea_status"], "active");
 }

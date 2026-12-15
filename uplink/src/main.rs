@@ -59,7 +59,7 @@ pub type Failure = Box<dyn std::error::Error + Send + Sync>;
 
 use cli::{
     Cli, Command, ConfigCommand, MAIN_SHUTDOWN_GRACE, OPENAI_SHUTDOWN_GRACE, Uplink, UplinkCommand,
-    key, service_cmd, status, stop, tls_cmd,
+    key, logs_cmd, openai_cmd, service_cmd, status, stop, systemd_uplink_unit_installed, tls_cmd,
 };
 use daemon::{log_file, pid_file, running_pid, write_pid_file};
 #[cfg(test)]
@@ -512,11 +512,14 @@ async fn serve(directory: PathBuf, state_dir: PathBuf, uplink: Uplink) -> Result
         let openai_router = openai::router(app.clone());
         let mut openai_shutdown_rx = shutdown_rx.clone();
         Some(tokio::spawn(async move {
-            let _ = axum::serve(openai_listener, openai_router)
-                .with_graceful_shutdown(async move {
-                    let _ = openai_shutdown_rx.wait_for(|&stopped| stopped).await;
-                })
-                .await;
+            let _ = axum::serve(
+                openai_listener,
+                openai_router.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+            )
+            .with_graceful_shutdown(async move {
+                let _ = openai_shutdown_rx.wait_for(|&stopped| stopped).await;
+            })
+            .await;
         }))
     } else {
         None
@@ -600,6 +603,43 @@ async fn serve(directory: PathBuf, state_dir: PathBuf, uplink: Uplink) -> Result
     serve_result
 }
 
+fn restart_uplink(
+    explicit_config_dir: Option<&Path>,
+    directory: &Path,
+    state_dir: &Path,
+) -> Result<ExitCode, Failure> {
+    if explicit_config_dir.is_none() && systemd_uplink_unit_installed() {
+        let _ = std::process::Command::new("systemctl")
+            .args(["--user", "daemon-reload"])
+            .status();
+        println!("Restarting chaldea-uplink.service...");
+        let rs = std::process::Command::new("systemctl")
+            .args(["--user", "restart", "chaldea-uplink.service"])
+            .status()
+            .map_err(|e| format!("failed to run systemctl: {e}"))?;
+        if !rs.success() {
+            return Err("systemctl --user restart chaldea-uplink.service failed".into());
+        }
+        std::thread::sleep(Duration::from_millis(600));
+        return status(directory, state_dir);
+    }
+    if running_pid(state_dir).is_some() {
+        stop(state_dir)?;
+    }
+    let detached = Uplink {
+        command: None,
+        listen: None,
+        flare: None,
+        cluster: None,
+        detach: true,
+        log_format: None,
+        log_level: None,
+        strict_config: false,
+    };
+    detach(explicit_config_dir, state_dir, &detached)?;
+    status(directory, state_dir)
+}
+
 fn run(cli: Cli) -> Result<ExitCode, Failure> {
     let state_dir = config::state_directory_for(cli.config_dir.as_deref());
     let directory = cli
@@ -611,6 +651,12 @@ fn run(cli: Cli) -> Result<ExitCode, Failure> {
             key(&directory, command)?;
             Ok(ExitCode::SUCCESS)
         }
+        Command::Openai { command } => {
+            openai_cmd(&directory, command)?;
+            Ok(ExitCode::SUCCESS)
+        }
+        Command::Restart => restart_uplink(cli.config_dir.as_deref(), &directory, &state_dir),
+        Command::Logs(ref args) => logs_cmd(cli.config_dir.as_deref(), &state_dir, args),
         Command::Tls { command } => {
             tls_cmd(&directory, command)?;
             Ok(ExitCode::SUCCESS)
@@ -784,11 +830,21 @@ fn run(cli: Cli) -> Result<ExitCode, Failure> {
                 Ok(ExitCode::SUCCESS)
             }
             Some(UplinkCommand::Status) => status(&directory, &state_dir),
+            Some(UplinkCommand::Restart) => {
+                restart_uplink(cli.config_dir.as_deref(), &directory, &state_dir)
+            }
+            Some(UplinkCommand::Logs(ref args)) => {
+                logs_cmd(cli.config_dir.as_deref(), &state_dir, args)
+            }
             None if uplink.detach => {
                 detach(cli.config_dir.as_deref(), &state_dir, &uplink)?;
                 Ok(ExitCode::SUCCESS)
             }
             None => {
+                // Load `<config-dir>/uplink.env` while still single-threaded, before spawning
+                // Tokio worker threads, so non-systemd and `--config-dir` launches see the same
+                // secrets as systemd's `EnvironmentFile=`.
+                cli::load_uplink_env_into_process(&directory);
                 tokio::runtime::Builder::new_multi_thread()
                     .worker_threads(2)
                     .enable_all()

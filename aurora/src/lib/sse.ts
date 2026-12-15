@@ -264,30 +264,39 @@ export function subscribeNodeLogs<N extends { log: string[] }, J extends NodeLog
 	getJob: () => J | null,
 	setJob: (next: J) => void,
 	onState?: (job: J) => void,
-	extra?: Pick<ManagedSseOptions, 'beforeReconnect' | 'backoffMs' | 'eventSourceCtor'>
+	extra?: Pick<ManagedSseOptions, 'beforeReconnect' | 'backoffMs' | 'eventSourceCtor' | 'onOpen'> & {
+		onCleared?: () => void;
+	}
 ): SseHandle {
+	const events: Record<string, (data: string, ev: MessageEvent) => void> = {
+		state: jsonEvent<J>((job) => {
+			setJob(job);
+			onState?.(job);
+		}),
+		line: jsonEvent<{ job: number; node: string; line: string }>((payload) => {
+			const cur = getJob();
+			if (cur && cur.id === payload.job && cur.nodes[payload.node]) {
+				const prev = cur.nodes[payload.node];
+				setJob({
+					...cur,
+					nodes: {
+						...cur.nodes,
+						[payload.node]: { ...prev, log: appendBounded(prev.log, payload.line, 1500) }
+					}
+				});
+			}
+		})
+	};
+	if (extra?.onCleared) {
+		events.cleared = () => {
+			extra.onCleared?.();
+		};
+	}
 	return createManagedEventSource(url, {
+		onOpen: extra?.onOpen,
 		beforeReconnect: extra?.beforeReconnect,
 		backoffMs: extra?.backoffMs,
 		eventSourceCtor: extra?.eventSourceCtor,
-		events: {
-			state: jsonEvent<J>((job) => {
-				setJob(job);
-				onState?.(job);
-			}),
-			line: jsonEvent<{ job: number; node: string; line: string }>((payload) => {
-				const cur = getJob();
-				if (cur && cur.id === payload.job && cur.nodes[payload.node]) {
-					const prev = cur.nodes[payload.node];
-					setJob({
-						...cur,
-						nodes: {
-							...cur.nodes,
-							[payload.node]: { ...prev, log: appendBounded(prev.log, payload.line, 1500) }
-						}
-					});
-				}
-			})
-		}
+		events
 	});
 }
