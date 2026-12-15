@@ -176,6 +176,13 @@ Fleet Maintenance + Doctor/Tools/Audit/Config, and `Dockerfile` +
       Add search/filter chips, sort controls (name, state, TP/nodes, size,
       status), and clean pagination/grouping across Saved Models & Groups,
       Catalog (Cores, Recipes, Storage), and Services.
+- [ ] **`chaldea restart` CLI convenience & Bifrost Basic-auth `env` / hook UX:**
+      Add `chaldea restart` (and `chaldea uplink restart`) that automatically
+      restarts `chaldea-uplink.service` when managed by systemd (or cycles the
+      detached daemon cleanly), add `auth_header_env` / Basic-auth env support
+      on `[[gateway_hook]]` so OSS Bifrost admin credentials stay in `uplink.env`,
+      and refine the Aurora `/models` gateway-refresh pill UX when hotswap
+      already keeps saved groups statically advertised.
 - [x] Operation, benchmark, and audit live SSE streams (`GET /api/operation/stream`,
       `GET /api/benchmark/stream`, `GET /api/audit/stream?category=...`) plus
       `GET /api/audit` category/event filtering.

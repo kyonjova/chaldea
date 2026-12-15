@@ -106,7 +106,10 @@ timeout_seconds = 10
 ```
 
 - **No auth needed on open LAN Bifrost:** Test with `curl -i -X POST http://<bifrost-host>:<port>/api/providers/<provider>/refresh-models`. If it returns `200 OK`, omit `token_env`.
-- **With Bifrost dashboard auth enabled:** If your Bifrost deployment uses Management API Keys (**Settings → API Keys**), store the key as `BIFROST_SYNC_TOKEN=...` in `~/.config/chaldea/uplink.env` and set `token_env = "BIFROST_SYNC_TOKEN"`. Note that when `[openai.hotswap]` has `include_saved_groups = true`, `:7979/v1/models` already advertises every saved Orbit group whether loaded or dormant, so Bifrost only needs a refresh when you add or delete a saved group.
+- **With Bifrost dashboard auth enabled:**
+  - **OSS Bifrost (Basic auth):** Encode `username:password` as base64 (`printf '%s' 'user:pass' | base64`) and pass `Authorization = "Basic <base64>"` under `[gateway_hook.headers]` in `uplink.toml` (`0600`, redacted in `GET /api/config`), leaving `token_env` unset.
+  - **Bifrost Enterprise (Scope-based API Keys):** Store the key as `BIFROST_SYNC_TOKEN=...` in `~/.config/chaldea/uplink.env` and set `token_env = "BIFROST_SYNC_TOKEN"` (sends `Authorization: Bearer <token>`).
+  - Note that when `[openai.hotswap]` has `include_saved_groups = true`, `:7979/v1/models` already advertises every saved Orbit group whether loaded or dormant, so `[[gateway_hook]]` is completely optional and only needed when you add or delete a saved group.
 - Use `payload = "chaldea"` instead of `"empty"` for custom webhooks that consume Chaldea's JSON payload (`event`, `at`, `active_models`, `added`, `removed`, `active`, plus `openai_url`).
 
 You can inspect delivery health and trigger a manual sync from Aurora (`/models` → **Sync Gateways**) or the API:
