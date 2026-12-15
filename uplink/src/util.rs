@@ -117,6 +117,15 @@ impl<E: Clone> JobShell<E> {
         let _ = self.events.send(event);
     }
 
+    /// Remove the persisted state file under `persist_lock`, ignoring `NotFound`.
+    pub(crate) fn remove_persisted(&self) {
+        let Some(path) = &self.persist_path else {
+            return;
+        };
+        let _io = self.persist_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let _ = std::fs::remove_file(path);
+    }
+
     pub(crate) fn subscribe(&self) -> broadcast::Receiver<E> {
         self.events.subscribe()
     }

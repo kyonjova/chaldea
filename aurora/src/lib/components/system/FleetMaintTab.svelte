@@ -7,11 +7,14 @@
 	import { subscribeNodeLogs, type SseHandle } from '$lib/sse';
 	import {
 		AlertTriangle,
+		ChevronDown,
+		ChevronUp,
 		Link2,
 		Play,
 		Power,
 		RefreshCw,
 		Square,
+		Trash2,
 		Unlink2
 	} from '@lucide/svelte';
 	import { cluster } from '$lib/stores/cluster.svelte';
@@ -36,6 +39,8 @@
 	let syncSlider = $state(1000);
 	let syncingNow = false;
 	let peerEls: Record<string, HTMLDivElement | null> = {};
+	let showFinishedLogs = $state(false);
+	let lastTrackedJobKey = $state<string>('');
 
 	let maintEs: SseHandle | null = null;
 
@@ -131,6 +136,39 @@
 				].includes(maintJob.state)
 		)
 	);
+
+	let maintFinished = $derived(
+		Boolean(maintJob && !maintActive && maintJob.state !== 'awaiting_reboot')
+	);
+	let logsExpanded = $derived(!maintFinished || showFinishedLogs);
+
+	$effect(() => {
+		const key = maintJob ? `${maintJob.id}:${maintJob.state}` : '';
+		if (key !== lastTrackedJobKey) {
+			lastTrackedJobKey = key;
+			if (maintJob && (maintActive || maintJob.state === 'awaiting_reboot')) {
+				showFinishedLogs = false;
+			}
+		}
+	});
+
+	async function clearMaintenanceJob() {
+		maintBusy = true;
+		try {
+			const res = await apiPost<{ cleared?: boolean }>('/api/maintenance/clear', undefined, {
+				fallbackError: 'Clear failed'
+			});
+			if (!res.ok) {
+				cluster.pushToast('err', res.error);
+				return;
+			}
+			maintJob = null;
+			showFinishedLogs = false;
+			cluster.pushToast('ok', 'Cleared finished maintenance logs');
+		} finally {
+			maintBusy = false;
+		}
+	}
 
 	let fleetNodeNames = $derived.by(() => {
 		const set = new Set<string>();
@@ -522,16 +560,54 @@
 
 	<FlareUpdatePanel {maintActive} {active} />
 
-	<StandalonePowerCard
-		{fleetNodeNames}
-		bind:busy={standalonePowerBusy}
-		disabled={maintBusy || maintActive || maintJob?.state === 'awaiting_reboot'}
-		onJob={(job) => (maintJob = job)}
-	/>
+	{#if maintJob}
+		{#if maintFinished}
+			<section class="cockpit-card flex flex-wrap items-center justify-between gap-2 px-4 py-2.5 text-xs">
+				<div class="flex flex-wrap items-center gap-2">
+					<span class="font-bold uppercase" style="color: var(--c-subtext)">
+						Last OS / Firmware Job (#{maintJob.id})
+					</span>
+					<StatusBadge
+						tone={maintJob.state === 'succeeded' || maintJob.state === 'completed_no_reboot'
+							? 'ok'
+							: maintJob.state === 'failed'
+								? 'crimson'
+								: 'muted'}
+						mono
+					>
+						{maintJob.state.replaceAll('_', ' ')}
+					</StatusBadge>
+					<span class="font-mono text-[11px]" style="color: var(--c-muted)">
+						{maintJob.order.join(' · ')}
+					</span>
+				</div>
+				<div class="flex items-center gap-2">
+					<button
+						type="button"
+						class="inline-flex items-center gap-1 rounded-lg border px-2.5 py-1 text-[11px] font-medium transition hover:bg-white/5"
+						style="border-color: var(--c-border); color: var(--c-subtext)"
+						onclick={() => (showFinishedLogs = !showFinishedLogs)}
+					>
+						{#if logsExpanded}
+							<ChevronUp class="h-3.5 w-3.5" /> Hide Logs
+						{:else}
+							<ChevronDown class="h-3.5 w-3.5" /> Show Logs
+						{/if}
+					</button>
+					<button
+						type="button"
+						disabled={anyMaintBusy}
+						class="inline-flex items-center gap-1 rounded-lg border px-2.5 py-1 text-[11px] font-medium transition hover:bg-white/5 disabled:opacity-45"
+						style="border-color: var(--c-border); color: var(--c-muted)"
+						onclick={clearMaintenanceJob}
+					>
+						<Trash2 class="h-3 w-3" /> Clear
+					</button>
+				</div>
+			</section>
+		{/if}
 
-	<PowerUpsPanel {active} />
-
-		{#if maintJob}
+		{#if logsExpanded}
 			<!-- Desktop: 3-Pane Peer Log Viewer with Synced Scrollbar + Hover-to-Individual Scroll -->
 			{#if peerNames.length > 0}
 				<section class="cockpit-card hidden space-y-3 p-4 lg:block">
@@ -648,7 +724,7 @@
 							<span class="text-[11px]" style="color: var(--c-muted)">(Controller — upgraded last)</span>
 						</div>
 						<span class="font-mono text-[11px] font-semibold uppercase" style="color: {statusColor(ctrl.status)}">
-							{ctrl.status}{#if ctrl.needs_reboot} · REBOOT REQUIRED{/if}
+							{ctrl.status}{#if ctrl.needs_reboot && ctrl.status !== 'verified'} · REBOOT REQUIRED{/if}
 						</span>
 					</div>
 					<div
@@ -702,3 +778,13 @@
 				{/if}
 			</section>
 		{/if}
+	{/if}
+
+	<StandalonePowerCard
+		{fleetNodeNames}
+		bind:busy={standalonePowerBusy}
+		disabled={maintBusy || maintActive || maintJob?.state === 'awaiting_reboot'}
+		onJob={(job) => (maintJob = job)}
+	/>
+
+	<PowerUpsPanel {active} />

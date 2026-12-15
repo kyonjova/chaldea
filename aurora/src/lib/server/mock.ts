@@ -2807,6 +2807,28 @@ class MockCluster {
 			return jsonRes({ job: this.currentMaint });
 		}
 
+		if (subpath === 'maintenance/clear' && method === 'POST') {
+			const activeStates = [
+				'upgrading_peers',
+				'upgrading_controller',
+				'rebooting_peers',
+				'rebooting_controller',
+				'verifying_reboot',
+				'shutting_down_peers',
+				'shutting_down_controller',
+				'awaiting_reboot'
+			];
+			if (this.currentMaint && activeStates.includes(this.currentMaint.state)) {
+				return jsonRes({ error: `cannot clear maintenance job while ${this.currentMaint.state}` }, 409);
+			}
+			const cleared = this.currentMaint !== null;
+			this.currentMaint = null;
+			if (cleared) {
+				this.pushAudit({ category: 'maintenance', event: 'maintenance_cleared', key: 'operator' });
+			}
+			return jsonRes({ cleared, job: null });
+		}
+
 		if ((subpath === 'maintenance/reboot' || subpath === 'maintenance/shutdown') && method === 'POST') {
 			const action = subpath === 'maintenance/shutdown' ? 'shutdown' : 'reboot';
 			const activeStates = [

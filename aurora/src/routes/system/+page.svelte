@@ -4,11 +4,29 @@
 		Moon
 	} from '@lucide/svelte';
 	import { fetchJsonOrNull } from '$lib/api';
+	import { cluster } from '$lib/stores/cluster.svelte';
 	import type { QuietHoursStatus } from '$lib/types';
 	import FleetMaintTab from '$lib/components/system/FleetMaintTab.svelte';
 	import QuietHoursPanel from '$lib/components/system/QuietHoursPanel.svelte';
 	import DoctorToolsPanel from '$lib/components/system/DoctorToolsPanel.svelte';
 	import AuditConfigPanel from '$lib/components/system/AuditConfigPanel.svelte';
+
+	let fleetStripNodes = $derived.by(() => {
+		const nodes = cluster.sample?.nodes ?? {};
+		return Object.entries(nodes)
+			.sort(([a], [b]) => a.localeCompare(b))
+			.map(([name, n]) => ({
+				name,
+				reachable: n.reachable,
+				temp: n.temperature,
+				util: n.utilization,
+				memUsedPct:
+					n.memory_total != null && n.memory_total > 0 && n.memory_free != null
+						? Math.round(((n.memory_total - n.memory_free) / n.memory_total) * 100)
+						: null,
+				error: n.error ?? null
+			}));
+	});
 
 	let tab = $state<'maintenance' | 'quiet-hours' | 'doctor' | 'audit'>('maintenance');
 	let visited = $state({
@@ -98,6 +116,44 @@
 		</div>
 	</div>
 
+	<!-- Live Fleet Node Liveness Strip -->
+	{#if fleetStripNodes.length > 0}
+		<div class="grid grid-cols-2 gap-2 sm:grid-cols-4">
+			{#each fleetStripNodes as node (node.name)}
+				{@const dotColor = node.reachable ? 'var(--c-ok)' : 'var(--c-crimson)'}
+				<div
+					class="cockpit-card flex items-center justify-between gap-2 px-3 py-2 text-xs"
+					style="border-color: {node.reachable ? 'var(--c-border)' : 'color-mix(in srgb, var(--c-crimson) 55%, var(--c-border))'}"
+					title={node.error ? `${node.name}: ${node.error}` : `${node.name} online`}
+				>
+					<div class="flex min-w-0 items-center gap-2">
+						<span
+							class="h-2.5 w-2.5 shrink-0 rounded-full {node.reachable ? '' : 'animate-pulse'}"
+							style="background: {dotColor}; box-shadow: 0 0 8px {dotColor}"
+						></span>
+						<div class="min-w-0">
+							<div class="truncate font-mono font-bold" style="color: var(--c-text)">
+								{node.name}
+							</div>
+							<div class="font-mono text-[10px]" style="color: {node.reachable ? 'var(--c-ok)' : 'var(--c-crimson)'}">
+								{node.reachable ? 'online' : 'offline'}
+							</div>
+						</div>
+					</div>
+					{#if node.reachable}
+						<div class="shrink-0 text-right font-mono text-[10px]" style="color: var(--c-muted)">
+							{#if node.memUsedPct != null}
+								<div>{node.memUsedPct}% RAM</div>
+							{/if}
+							{#if node.temp != null}
+								<div>{Math.round(node.temp)}°C</div>
+							{/if}
+						</div>
+					{/if}
+				</div>
+			{/each}
+		</div>
+	{/if}
 
 	<div class={tab === 'maintenance' ? 'space-y-4 sm:space-y-5' : 'hidden'}>
 		<FleetMaintTab active={tab === 'maintenance'} />

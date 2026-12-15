@@ -823,6 +823,7 @@ define_protected_routes! {
     "/api/maintenance/reboot" => { POST: jobs::confirm_maintenance_reboot => Admin },
     "/api/maintenance/shutdown" => { POST: jobs::request_maintenance_shutdown => Admin },
     "/api/maintenance/dismiss" => { POST: jobs::dismiss_maintenance_reboot => Admin },
+    "/api/maintenance/clear" => { POST: jobs::clear_maintenance => Admin },
     "/api/maintenance/cancel" => { POST: jobs::cancel_maintenance => Admin },
     "/api/maintenance/stream" => { GET: jobs::stream_maintenance => Read },
     "/api/flare-update" => { GET: jobs::get_flare_update => Read },

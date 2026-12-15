@@ -318,6 +318,32 @@ impl Maintenance {
         Ok(snap)
     }
 
+    /// Clear a finished (non-active, non-awaiting-reboot) maintenance job and remove `maintenance.json`.
+    pub fn clear(&self) -> Result<bool, MaintError> {
+        let cleared = {
+            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(cur) = &inner.current {
+                if cur.state.is_active() {
+                    return Err(MaintError::Conflict(format!(
+                        "maintenance job {} is currently running ({})",
+                        cur.id, cur.state
+                    )));
+                }
+                if cur.state == MaintState::AwaitingReboot {
+                    return Err(MaintError::Conflict(
+                        "maintenance job is awaiting reboot; confirm reboot or dismiss first"
+                            .into(),
+                    ));
+                }
+            }
+            inner.current.take().is_some()
+        };
+        if cleared {
+            self.shell.remove_persisted();
+        }
+        Ok(cleared)
+    }
+
     pub(super) fn take_pending_verify(&self) -> Option<u64> {
         self.inner
             .lock()

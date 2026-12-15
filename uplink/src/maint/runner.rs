@@ -960,6 +960,7 @@ async fn run_reboot_verification(
                 for (node, probe) in &verified_nodes {
                     if let Some(ns) = j.nodes.get_mut(node) {
                         ns.status = MaintNodeStatus::Verified;
+                        ns.needs_reboot = false;
                         ns.verified_boot_id = Some(probe.boot_id.clone());
                         ns.error = None;
                     }
