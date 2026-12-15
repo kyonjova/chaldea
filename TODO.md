@@ -20,7 +20,7 @@ stream. `chaldea top` provides a Corona-inspired multi-node terminal cockpit
 over Uplink with interactive model switching, auxiliary services, benchmarks,
 theme picker, cancellation, and live log streaming.
 
-264 Rust unit/integration tests and 26 Aurora Node server/client tests pass on the
+267 Rust unit/integration tests and 28 Aurora Node server/client tests pass on the
 development machine (control tests against `uplink/tests/fake-flare` with
 `FAKE_FLARE_STATE`). Core Uplink routes,
 TLS, 4-node NVML/SSH/RDMA telemetry, 4-node passwordless cache purge, TP4
@@ -137,7 +137,7 @@ Fleet Maintenance + Doctor/Tools/Audit/Config, and `Dockerfile` +
         (`group  STOPPED  Model-Name  TP2  ...  [eye] [trash]`, omitting the
         Start button and extra metadata while keeping `:7979` hotswap fully
         active).
-- [x] **Floating cursor tooltip on all Aurora uPlot charts (`TimeChart.svelte`):**
+- [x] **Floating cursor tooltip on all Aurora uPlot charts (`UPlotChart.svelte`):**
       Add a lightweight cursor-following tooltip box (`setCursor` uPlot hook)
       next to the crosshair displaying timestamp + each series' live value at
       the cursor position (auto-flipping near chart edges).
@@ -202,7 +202,7 @@ Fleet Maintenance + Doctor/Tools/Audit/Config, and `Dockerfile` +
       `update_available === false` (already up to date), and add optional
       allowlisted one-click upgrade support for `astrolabe` and `hf` (CLI).
 
-### Security Hardening, Verification Honesty & Maintainability (External Audit)
+### Security Hardening, Verification Honesty & Maintainability
 
 - [x] **Hardware-verification honesty in `README.md`:** Add an explicit
       "Hardware Verification Status" note in `README.md` separating features
@@ -216,12 +216,11 @@ Fleet Maintenance + Doctor/Tools/Audit/Config, and `Dockerfile` +
       contention, and malformed NUT variables, plus exhaustive unit tests for
       `services::lifecycle_words` across all drivers (`docker`, `systemd`
       user/system, `command`, `monitor`) and local/remote nodes.
-- [ ] **Release binary signature verification & UID ownership check
-      (`self_update.rs` & `.github/workflows/release.yml`):** Sign GitHub
-      Release tarballs with an Ed25519 / `minisign` release key (verified using
-      `ring` already in `Cargo.toml` against an embedded public key before
-      extraction), and verify `install_dest` is owned by the current UID before
-      overwriting an existing binary.
+- [ ] **Release binary signature verification (`self_update.rs` & `.github/workflows/release.yml`):**
+      Sign GitHub Release tarballs with an Ed25519 / `minisign` release key
+      (verified using `ring` already in `Cargo.toml` against an embedded public
+      key before extraction). (UID ownership check of `install_dest` before
+      overwriting an existing binary is implemented and tested.)
 - [x] **Defense-in-depth `[[service]]` `log` path guard (`services.rs`):**
       Reject `..` traversal segments, non-absolute paths, and sensitive paths
       (`~/.config/chaldea/`, `~/.ssh/`, `/etc/shadow`) in `ServiceConfig.log`,
