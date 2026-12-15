@@ -82,24 +82,24 @@ Fleet Maintenance + Doctor/Tools/Audit/Config, and `Dockerfile` +
       `DELETE /api/groups/{name}` (`409` running → `200` stopped), simultaneous
       dual-TP2 launches, third-party `publisher.json` trust approval, and core
       relocation (`POST /api/cores/relocate`).
-- [ ] **Unified OpenAI Router (`:7979`) & Auth:** Verify `[openai]` +
+- [x] **Unified OpenAI Router (`:7979`) & Auth:** Verify `[openai]` +
       `EnvironmentFile=-%h/.config/chaldea/uplink.env` (`CHALDEA_OPENAI_API_KEY`),
       `GET :7979/health`, `GET :7979/v1/models`, `GET :7979/v1/model/info`,
       401 rejection on bad/missing keys, and streaming chat completions.
-- [ ] **On-Demand Model Hotswap & Idle Auto-Unload (`[openai.hotswap]`):**
+- [x] **On-Demand Model Hotswap & Idle Auto-Unload (`[openai.hotswap]`):**
       Verify `include_saved_groups = true` dormant model listing, cold-load
       hotswap + concurrent waiter coalescing, `state/group-models.json`
       persistence across Uplink restarts, standalone per-group
       `idle_unload_minutes` drain/stop (with active sibling groups staying hot),
       and `idle_return_group` exemption behavior.
-- [ ] **Bifrost Migration & Gateway Hook (`[[gateway_hook]]`):** Verify
+- [x] **Bifrost Migration & Gateway Hook (`[[gateway_hook]]`):** Verify
       Bifrost custom provider pointed at `:7979` (API key under **Configured
       keys**), live chat completions through Bifrost, and `POST /api/gateway/sync`
       triggering `/api/providers/<provider>/refresh-models`.
 - [ ] **DSH Model Catalog Sync:** Verify custom `:7979/v1` provider + built-in
       **Fetch available models** in DSH Web, and decide on scaffolding a
       standalone `dsh-chaldea-models` Cordis plugin (`ctx.piAiProviders`).
-- [ ] **On-Demand `orca-server` (`kind = "tcp"`):** Install ARM64 archive +
+- [x] **On-Demand `orca-server` (`kind = "tcp"`):** Install ARM64 archive +
       disabled-at-boot `orca-server.service` + `loginctl enable-linger` on
       `spark-0`, register via Aurora `/services`, verify TCP readiness probe,
       live `journalctl` log drawer, KV-overlap warning, `stop_on_quiet_hours`
@@ -113,7 +113,7 @@ Fleet Maintenance + Doctor/Tools/Audit/Config, and `Dockerfile` +
       `Range` streaming, and `DELETE /{id}`, plus the new `/metrics` counters
       (swapped requests, finish reasons, speculative draft depth, sampling
       clamps) in Aurora's Overview hero card and `chaldea top`.
-- [ ] **Aurora `v1.0.0` Docker Deployment:** Pull public
+- [x] **Aurora `v1.0.0` Docker Deployment:** Pull public
       `ghcr.io/kyonjova/chaldea-aurora:1.0.0`, verify SvelteKit 3 production
       boot with explicit `ORIGIN` and updated `ca.crt` mount, and smoke-test
       Overview, Models, Services, Catalog, Benchmarks, System, and `/mobile`.
@@ -127,16 +127,16 @@ Fleet Maintenance + Doctor/Tools/Audit/Config, and `Dockerfile` +
 
 ## Open points
 
-- [ ] **`chaldea init` TLS preservation & restart guidance:** When re-running
+- [x] **`chaldea init` TLS preservation & restart guidance:** When re-running
       `chaldea init` on an existing installation with valid certificates in
       `~/.config/chaldea/tls/`, default to keeping the existing CA and leaf
       certificates (prompting explicitly before rotating them instead of
       unconditionally calling `generate_self_signed(..., force = true)`), and
-      instruct the user to run `systemctl --user restart chaldea-uplink`
+      instruct the user to run `chaldea restart`
       (rather than `enable --now`, which leaves an already-active daemon
       serving the old in-memory cert) plus refresh Aurora's `ca.crt` mount
       whenever certificates are rotated.
-- [ ] **Expand `chaldea init`, `chaldea doctor`, and `chaldea config` for newer
+- [x] **Expand `chaldea init`, `chaldea doctor`, and `chaldea config` for newer
       settings & `:7979` OpenAI keygen:** Add interactive setup, config-TUI
       editing, and doctor health/validation checks for `[openai]`,
       `[openai.hotswap]` (including `include_saved_groups`, `exclude_groups`,
@@ -145,63 +145,45 @@ Fleet Maintenance + Doctor/Tools/Audit/Config, and `Dockerfile` +
       `[[service]]` (`kind = "tcp"`, `stop_on_quiet_hours`), bake optional
       `EnvironmentFile=-%h/.config/chaldea/uplink.env` into the generated
       `chaldea-uplink.service` unit by default, and add a built-in inference
-      key generator (e.g. `chaldea openai keygen` / `init` prompt) that writes
-      the `:7979` Bearer key cleanly into `0600` `uplink.env` or `uplink.toml`.
-- [ ] **First-class `orca-server` version check & one-click upgrade (`v1.0.1`):**
+      key generator (`chaldea openai keygen [--write-env]` + `init` prompt)
+      writing into `0600` `uplink.env`.
+- [x] **First-class `orca-server` version check & one-click upgrade (`v1.1.0`):**
       Surface installed vs. latest `stablyai/orca` release version in
-      `GET /api/tools?check_updates=1` and Aurora's `/services` card (backed by
-      the packaged `uplink/examples/orca-mgmt/orca-update-server` helper), so
-      operators can upgrade fast-moving `orca-server` releases on Spark cleanly
-      from Aurora or `chaldea` without SSHing in (preserving stopped on-demand
-      state or safely restarting when running).
-- [ ] **Overview hero card stale group during hotswap/switch (`metrics.rs` &
-      `FlareHeroCard`):** Ensure stopped/previous groups are evicted promptly
-      from live `sample.groups` (avoiding stale `LOADING` / `TP1` / old uptime
-      cards lingering during a hotswap) and automatically follow the newly
-      starting/serving group on the Overview page.
-- [ ] **Continuous launch logs past `--detach` (`control/` &
-      `/api/operation/stream`):** After `flare orbit run --detach` spawns the
-      ranks, stream the group's live startup output (weight-loading & CUDA-graph
-      capture via `flare orbit attach` / launch log tail) into the operation log
-      stream until the group reaches `serving` or is cancelled, so the Aurora
-      log drawer never freezes mid-load.
-- [ ] **Core Fingerprinting (`catalog/inventory.rs`) accuracy:** Recognize
-      Hugging Face Hub cache layouts under `models_dir` (ignore internal
-      `blobs/` and `.locks/` dirs; traverse `models--<org>--<repo>/snapshots/<rev>/`
-      symlinks instead of marking them `Incomplete`), and audit cross-Spark
-      `orbit_cache` mismatch detection for rank-specific artifacts such as
-      `deployments/<hash>/rank-0/graphs.safetensors`.
-- [ ] **Aurora filtering, sorting & pagination (Models, Catalog, Services):**
-      Add search/filter chips, sort controls (name, state, TP/nodes, size,
-      status), and clean pagination/grouping across Saved Models & Groups,
-      Catalog (Cores, Recipes, Storage), and Services.
-- [ ] **`chaldea restart` & `chaldea logs` CLI conveniences + `[[gateway_hook]]`
-      env-backed headers:** Add `chaldea restart` and `chaldea logs [-f] [-n N]`
-      (auto-detecting systemd `chaldea-uplink.service` vs. detached daemon/log),
-      support `[gateway_hook.header_envs]` (env-var lookup for custom headers
-      like OSS Bifrost `Authorization: Basic ...` stored in `uplink.env`,
-      encouraged in docs), and refine the Aurora `/models` gateway-refresh pill
-      UX when hotswap already keeps saved groups statically advertised.
-- [ ] **De-noise Uplink logs, trace `:7979` hotswap callers & smart `/v1/models`
-      ordering:** Demote routine `200 GET` polling requests (`local-top`, etc.)
-      from `INFO` to `DEBUG`; record caller IP + `User-Agent` on `:7979`
-      hotswap triggers in `journalctl` and `audit.jsonl`; sort `GET /v1/models`
-      with **actively serving models first** (so clients auto-default to the
-      loaded model); and add an optional non-hotswapping `active` virtual model
-      alias that always routes to whichever LLM is currently loaded.
-- [ ] **Maintenance & System UI polish (`FleetMaintTab` & `flare_update`):**
-      - Add a live per-Spark status bar (node name + green/red/amber liveness
-        indicator & uptime) at the top of Maintenance & System so reboots and
-        upgrades can be tracked without leaving the page.
-      - Place the Peer & Controller Upgrade Logs dynamically directly beneath
-        the active updater (above Fleet Power Controls), auto-collapse completed
-        runs with a **Clear / Dismiss** control so finished logs don't persist
-        expanded forever, and clear stale `REBOOT REQUIRED` badges once post-reboot
-        `boot_id` verification succeeds.
-      - Make standalone `chaldea-flare-update verify` inspect recipes &
-        diffusion-recipes SHAs by default (unless explicitly disabled) and
-        collapse repeated HyperFlare parity mismatch warnings into one concise
-        actionable diagnostic showing the configured path.
+      `GET /api/tools?check_updates=1` and Aurora's System → Doctor & Tools
+      card (`POST /api/tools/orca-server/upgrade`, backed by
+      `uplink/examples/orca-mgmt/orca-update-server --yes`), preserving stopped
+      on-demand state or safely restarting when running.
+- [x] **Overview hero card stale group during hotswap/switch (`metrics.rs` &
+      `FlareHeroCard`):** Exclude stopped groups from `runningGroupNames` and
+      follow actively starting/serving groups on Overview (`Starting <group>…`
+      + `View Logs`).
+- [x] **Continuous launch logs past `--detach` (`control/` &
+      `/api/operation/stream`):** Stream live `flare orbit attach <launch>`
+      startup output into the operation log stream during `Loading` until
+      serving, failure, or cancellation.
+- [x] **Core Fingerprinting (`catalog/inventory.rs`) accuracy:** Skip internal
+      HF Hub cache dirs (`blobs`, `xet`, `tmp`) and traverse
+      `models--<org>--<repo>/snapshots/<rev>/` with contained symlink
+      resolution and `.incomplete` blob detection.
+- [x] **Aurora filtering, sorting & pagination (Models, Catalog, Services):**
+      Search, filter chips, sort controls, and reusable `PaginationBar` across
+      Saved Models & Groups, Catalog (Cores, Recipes), and Services.
+- [x] **`chaldea restart` & `chaldea logs` CLI conveniences + `[[gateway_hook]]`
+      env-backed headers:** Added `chaldea restart`, `chaldea logs [-f] [-n N]`,
+      and `[gateway_hook.header_envs]` (env-var lookup for Basic/custom auth
+      headers loaded from `uplink.env`).
+- [x] **De-noise Uplink logs, trace `:7979` hotswap callers & smart `/v1/models`
+      ordering:** Demoted routine `200 GET` polling requests to `DEBUG`,
+      recorded `client_ip`/`forwarded_for`/`user_agent`/`path` on `:7979`
+      hotswaps in `journalctl` and `audit.jsonl`, listed actively serving
+      models first, and added optional non-hotswapping `[openai].active_model_alias`.
+- [x] **Maintenance & System UI polish (`FleetMaintTab` & `flare_update`):**
+      Added live per-Spark liveness status strip across Maintenance & System,
+      moved upgrade logs directly beneath the active updater (above Fleet Power
+      Controls) with auto-collapse + `POST /api/maintenance/clear`, cleared
+      stale `needs_reboot` flags on verified post-reboot `boot_id`, defaulted
+      standalone `chaldea-flare-update verify` to checking recipes & diffusion
+      SHAs, and collapsed repeated parity mismatch warnings per repo.
 - [x] Operation, benchmark, and audit live SSE streams (`GET /api/operation/stream`,
       `GET /api/benchmark/stream`, `GET /api/audit/stream?category=...`) plus
       `GET /api/audit` category/event filtering.
