@@ -138,8 +138,15 @@ Fleet Maintenance + Doctor/Tools/Audit/Config, and `Dockerfile` +
 - [ ] **Rich Download Progress Bar & Collapsible Raw Log:** Show the active
       downloading `repository` (+ `@revision` and target path/tier) prominently
       in the `Active Download / Push` card header, parse live progress (`files`,
-      `%`, ETA, and throughput in MB/s or files/s) into a visual progress bar,
-      and tuck the raw streaming output into an expandable dropdown underneath.
+      `%`, ETA, and throughput in MB/s or files/s) into a visual progress bar
+      with a collapsible raw-log dropdown underneath, show the card only while a
+      download/push is running or within 5 minutes of completion (with a manual
+      dismiss button), and surface a compact active-download progress pill when
+      downloading.
+- [ ] **Dismissible Catalog Inspector Error (`catalog/+page.svelte`):** Clear
+      the Paste-HF-Link Inspector error automatically when the user edits or
+      clears the input box, and add an explicit `×` dismiss button so errors
+      never stick until a hard refresh.
 - [ ] **MoE `model.safetensors.index.json` size cap & `scan truncated` fix
       (`catalog/inventory.rs`):** Raise the metadata hash cap for
       `*.index.json` files (e.g., 32 MiB instead of 2 MiB) so large MoE
