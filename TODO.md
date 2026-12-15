@@ -127,6 +127,33 @@ Fleet Maintenance + Doctor/Tools/Audit/Config, and `Dockerfile` +
 
 ## Open points
 
+### `v1.2.0` Upstream HyperFlare & Next-Wave Plans
+
+- [ ] **HyperFlare AR Streaming TTS, Voice Cloning & `/v1/audio/*` (upstream
+      `NVIDIA/hyperflare-inference#1140`, stacked on `#1019`):** Once merged
+      upstream, proxy `POST /v1/audio/speech` (chunked `wav`/`flac`/`pcm` +
+      `stream_format: "sse"`, preserving `X-Audio-Sample-Rate` /
+      `X-Audio-Channels`, omitted-model auto-routing for single `text->audio`
+      cores, and hotswap support) and `GET`/`POST`/`DELETE /v1/audio/voices` on
+      `:7979`, advertise `text->audio` (`mode: "audio_speech"`) on `/v1/models`
+      and `/v1/model/info`, add optional `--audio-voices-dir` in Command
+      Builder, and surface `TTS` / `Audio` badges on Aurora Overview and
+      `chaldea top`.
+- [ ] **HyperFlare vLLM-Parity Latency Histograms & Pressure Counters (upstream
+      `NVIDIA/hyperflare-inference#548`):** Once merged upstream, parse and
+      expose p50/p95 TTFT, TPOT, ITL, and queue latency histograms, true
+      token-level prefix-cache hit rate (`flare_cache_reused_tokens_total /
+      flare_cache_lookup_tokens_total`), `flare_parked_requests`, and
+      `flare_admission_rejections_total{reason}` in Aurora Overview,
+      `chaldea top`, and `/api/metrics/prometheus`.
+- [ ] **Live `/v1/videos` Hardware Pass (upstream `NVIDIA/hyperflare-inference#1019`):**
+      Validate Chaldea's existing `/v1/videos*` sticky routing and HTTP `Range`
+      streaming end to end on physical Sparks once `#1019` merges.
+- [ ] **Optional Aurora Live `idle_unload_minutes` Control:** Add a persisted
+      runtime override + quick toggle/selector on Aurora's Models gateway bar so
+      `[openai.hotswap].idle_unload_minutes` can be adjusted without editing
+      `uplink.toml` and restarting Uplink.
+
 ### `v1.1.1` Live-Cluster UX & Diagnostics Polish
 
 - [x] **Pin favorite models & compact "hidden" eye toggle on `/models`:**
