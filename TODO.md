@@ -155,6 +155,27 @@ Fleet Maintenance + Doctor/Tools/Audit/Config, and `Dockerfile` +
       operators can upgrade fast-moving `orca-server` releases on Spark cleanly
       from Aurora or `chaldea` without SSHing in (preserving stopped on-demand
       state or safely restarting when running).
+- [ ] **Overview hero card stale group during hotswap/switch (`metrics.rs` &
+      `FlareHeroCard`):** Ensure stopped/previous groups are evicted promptly
+      from live `sample.groups` (avoiding stale `LOADING` / `TP1` / old uptime
+      cards lingering during a hotswap) and automatically follow the newly
+      starting/serving group on the Overview page.
+- [ ] **Continuous launch logs past `--detach` (`control/` &
+      `/api/operation/stream`):** After `flare orbit run --detach` spawns the
+      ranks, stream the group's live startup output (weight-loading & CUDA-graph
+      capture via `flare orbit attach` / launch log tail) into the operation log
+      stream until the group reaches `serving` or is cancelled, so the Aurora
+      log drawer never freezes mid-load.
+- [ ] **Core Fingerprinting (`catalog/inventory.rs`) accuracy:** Recognize
+      Hugging Face Hub cache layouts under `models_dir` (ignore internal
+      `blobs/` and `.locks/` dirs; traverse `models--<org>--<repo>/snapshots/<rev>/`
+      symlinks instead of marking them `Incomplete`), and audit cross-Spark
+      `orbit_cache` mismatch detection for rank-specific artifacts such as
+      `deployments/<hash>/rank-0/graphs.safetensors`.
+- [ ] **Aurora filtering, sorting & pagination (Models, Catalog, Services):**
+      Add search/filter chips, sort controls (name, state, TP/nodes, size,
+      status), and clean pagination/grouping across Saved Models & Groups,
+      Catalog (Cores, Recipes, Storage), and Services.
 - [x] Operation, benchmark, and audit live SSE streams (`GET /api/operation/stream`,
       `GET /api/benchmark/stream`, `GET /api/audit/stream?category=...`) plus
       `GET /api/audit` category/event filtering.
