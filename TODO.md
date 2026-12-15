@@ -20,7 +20,7 @@ stream. `chaldea top` provides a Corona-inspired multi-node terminal cockpit
 over Uplink with interactive model switching, auxiliary services, benchmarks,
 theme picker, cancellation, and live log streaming.
 
-245 Rust unit/integration tests and 21 Aurora Node server/client tests pass on the
+255 Rust unit/integration tests and 21 Aurora Node server/client tests pass on the
 development machine (control tests against `uplink/tests/fake-flare` with
 `FAKE_FLARE_STATE`). Core Uplink routes,
 TLS, 4-node NVML/SSH/RDMA telemetry, 4-node passwordless cache purge, TP4
@@ -166,6 +166,37 @@ Fleet Maintenance + Doctor/Tools/Audit/Config, and `Dockerfile` +
       dim/disable the `Upgrade` button on `orca-server` when
       `update_available === false` (already up to date), and add optional
       allowlisted one-click upgrade support for `astrolabe` and `hf` (CLI).
+
+### Security Hardening, Verification Honesty & Maintainability (External Audit)
+
+- [ ] **Hardware-verification honesty in `README.md`:** Add an explicit
+      "Hardware Verification Status" note in `README.md` separating features
+      validated on physical 4-Spark hardware from unit-tested features still
+      awaiting a live hardware pass (Ignition Core Builder, `/v1/videos`
+      streaming proxy, and Second Homelab NUT UPS), and keep test counts synced.
+- [ ] **Fault-injection & negative-assertion matrix for power-disrupting paths
+      (`ups.rs`, `quiet_hours.rs`, `services.rs`):** Expand unit tests with an
+      injected clock/state matrix asserting shutdown/unload is **never**
+      triggered across stale NUT data, flickers, active inference, lease
+      contention, and malformed NUT variables, plus exhaustive unit tests for
+      `services::lifecycle_words` across all drivers (`docker`, `systemd`
+      user/system, `command`, `monitor`) and local/remote nodes.
+- [ ] **Release binary signature verification & UID ownership check
+      (`self_update.rs` & `.github/workflows/release.yml`):** Sign GitHub
+      Release tarballs with an Ed25519 / `minisign` release key (verified using
+      `ring` already in `Cargo.toml` against an embedded public key before
+      extraction), and verify `install_dest` is owned by the current UID before
+      overwriting an existing binary.
+- [ ] **Defense-in-depth `[[service]]` `log` path guard (`services.rs`):**
+      Reject `..` traversal segments, non-absolute paths, and sensitive paths
+      (`~/.config/chaldea/`, `~/.ssh/`, `/etc/shadow`) in `ServiceConfig.log`,
+      and reject `log`/`start`/`stop`/`pid_file` fields on HTTP `POST /api/services`
+      (`allow_command_driver = false`).
+- [ ] **Mock contract tests & test/mock modularization (`aurora/src/lib/server/mock.ts`,
+      `uplink/src/openai/tests.rs`):** Add contract-shape assertions keeping
+      `mock.ts` aligned with `types.ts` and Uplink wire payloads, and split
+      `mock.ts` (~147 KB) and `openai/tests.rs` (~170 KB) into focused domain
+      submodules for maintainability.
 
 ### Shipped in `v1.1.0`
 
