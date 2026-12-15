@@ -149,6 +149,12 @@ Fleet Maintenance + Doctor/Tools/Audit/Config, and `Dockerfile` +
 - [ ] **Live `/v1/videos` Hardware Pass (upstream `NVIDIA/hyperflare-inference#1019`):**
       Validate Chaldea's existing `/v1/videos*` sticky routing and HTTP `Range`
       streaming end to end on physical Sparks once `#1019` merges.
+- [ ] **Sidebar Chaldea Version Badge + Mismatch Indicator (Aurora `+layout.svelte`):**
+      Display the running Chaldea version (e.g. `v1.1.1`) right-aligned on the
+      cluster-name row next to `ring` in the sidebar header using the same
+      subtle font and size as the footer user email; render it in crimson/red
+      (with a hover tooltip showing both versions) whenever Aurora's version
+      and Uplink's `/api/health` version diverge.
 - [ ] **Optional Aurora Live `idle_unload_minutes` Control:** Add a persisted
       runtime override + quick toggle/selector on Aurora's Models gateway bar so
       `[openai.hotswap].idle_unload_minutes` can be adjusted without editing
