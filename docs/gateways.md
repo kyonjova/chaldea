@@ -13,6 +13,7 @@ listen = "0.0.0.0:7979"
 public_url = "http://192.0.2.10:7979/v1" # operator-facing URL shown in Aurora & hooks
 require_auth = true
 api_key_env = "CHALDEA_OPENAI_API_KEY"   # or static api_keys = ["sk-..."]
+# active_model_alias = "active"          # routes to whatever is serving now; never triggers hotswap (503 if idle)
 include_http_services = false            # set true to also route kind="http" aux services
 # max_body_bytes = 33554432              # 32 MiB request limit (larger bodies return 413 payload_too_large)
 # connect_timeout_seconds = 10           # 1..=60s upstream rank-0 TCP connect budget
@@ -101,13 +102,15 @@ method = "POST"
 payload = "empty"
 timeout_seconds = 10
 # token_env = "BIFROST_SYNC_TOKEN"  # only needed if Bifrost dashboard auth + Management API Keys are enabled
-# [gateway_hook.headers]            # optional extra headers (redacted in GET /api/config)
+# [gateway_hook.header_envs]        # resolve header values from uplink.env (recommended for Basic auth / custom keys)
+# Authorization = "BIFROST_AUTH_HEADER"
+# [gateway_hook.headers]            # or static extra headers (redacted in GET /api/config)
 # X-Gateway-Key = "custom-value"
 ```
 
 - **No auth needed on open LAN Bifrost:** Test with `curl -i -X POST http://<bifrost-host>:<port>/api/providers/<provider>/refresh-models`. If it returns `200 OK`, omit `token_env`.
 - **With Bifrost dashboard auth enabled:**
-  - **OSS Bifrost (Basic auth):** Encode `username:password` as base64 (`printf '%s' 'user:pass' | base64`) and pass `Authorization = "Basic <base64>"` under `[gateway_hook.headers]` in `uplink.toml` (`0600`, redacted in `GET /api/config`), leaving `token_env` unset.
+  - **OSS Bifrost (Basic auth — recommended via `uplink.env`):** Add `BIFROST_AUTH_HEADER="Basic $(printf '%s' 'user:pass' | base64)"` to `~/.config/chaldea/uplink.env` (`0600`) and reference it with `[gateway_hook.header_envs]` (`Authorization = "BIFROST_AUTH_HEADER"`), leaving `token_env` unset. Uplink resolves the header from the environment at delivery time without storing credentials in `uplink.toml` or exposing them in `GET /api/config`.
   - **Bifrost Enterprise (Scope-based API Keys):** Store the key as `BIFROST_SYNC_TOKEN=...` in `~/.config/chaldea/uplink.env` and set `token_env = "BIFROST_SYNC_TOKEN"` (sends `Authorization: Bearer <token>`).
   - Note that when `[openai.hotswap]` has `include_saved_groups = true`, `:7979/v1/models` already advertises every saved Orbit group whether loaded or dormant, so `[[gateway_hook]]` is completely optional and only needed when you add or delete a saved group.
 - Use `payload = "chaldea"` instead of `"empty"` for custom webhooks that consume Chaldea's JSON payload (`event`, `at`, `active_models`, `added`, `removed`, `active`, plus `openai_url`).

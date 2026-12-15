@@ -239,6 +239,47 @@ fn build_model_object(id: &str, list: &[&RouteTarget], hotswap_enabled: bool) ->
     obj
 }
 
+fn build_active_alias_model_object(alias: &str, targets: &[RouteTarget]) -> Value {
+    let mut obj = json!({
+        "id": alias,
+        "object": "model",
+        "owned_by": "chaldea",
+    });
+    let refs: Vec<&RouteTarget> = targets.iter().collect();
+    if let Some(max_len) = refs.iter().filter_map(|t| t.max_model_len).max() {
+        obj["max_model_len"] = json!(max_len);
+    }
+    if let Some(meta) = select_canonical_meta(&refs) {
+        attach_meta_fields(&mut obj, meta);
+    }
+    let primary_target = targets
+        .iter()
+        .min_by_key(|t| (t.load, t.model.as_str(), t.group.as_str()))
+        .map(|t| t.model.as_str());
+    let groups: Vec<&str> = targets.iter().map(|t| t.group.as_str()).collect();
+    obj["chaldea"] = json!({
+        "replicas": targets.len(),
+        "groups": groups,
+        "source": "active_alias",
+        "status": if targets.is_empty() { MODEL_STATUS_IDLE } else { MODEL_STATUS_ACTIVE },
+        "hotswap": false,
+        "active_target": primary_target,
+    });
+    obj
+}
+
+fn build_active_alias_model_info(alias: &str, targets: &[RouteTarget]) -> Value {
+    let refs: Vec<&RouteTarget> = targets.iter().collect();
+    let meta = select_canonical_meta(&refs);
+    let max_len = refs.iter().filter_map(|t| t.max_model_len).max();
+    let status = if targets.is_empty() {
+        MODEL_STATUS_IDLE
+    } else {
+        MODEL_STATUS_ACTIVE
+    };
+    build_model_info_from_meta(alias, meta, max_len, Some(status))
+}
+
 fn build_dormant_model_object(entry: &DormantHotswapEntry) -> Value {
     let mut obj = json!({
         "id": entry.id,
@@ -368,8 +409,15 @@ pub(super) async fn list_model_info(State(app): State<Arc<App>>) -> Response {
         .into_iter()
         .map(|(id, list)| build_model_info_object(&id, &list, hotswap_enabled))
         .collect();
+    let mut advertised_ids = live_ids;
+    if let Some(alias) = app.config.openai.effective_active_model_alias()
+        && !advertised_ids.contains(alias)
+    {
+        data.push(build_active_alias_model_info(alias, &targets));
+        advertised_ids.insert(alias.to_owned());
+    }
     if let Some(ref policy) = policy {
-        for dormant in collect_dormant_hotswap_entries(&app, policy, &targets, &live_ids) {
+        for dormant in collect_dormant_hotswap_entries(&app, policy, &targets, &advertised_ids) {
             let max_len = dormant.model_meta.as_ref().and_then(|m| m.max_model_len);
             data.push(build_model_info_from_meta(
                 &dormant.id,
@@ -406,8 +454,15 @@ pub(super) async fn list_models(State(app): State<Arc<App>>) -> Response {
         .into_iter()
         .map(|(id, list)| build_model_object(&id, &list, hotswap_enabled))
         .collect();
+    let mut advertised_ids = live_ids;
+    if let Some(alias) = app.config.openai.effective_active_model_alias()
+        && !advertised_ids.contains(alias)
+    {
+        data.push(build_active_alias_model_object(alias, &targets));
+        advertised_ids.insert(alias.to_owned());
+    }
     if let Some(ref policy) = policy {
-        for dormant in collect_dormant_hotswap_entries(&app, policy, &targets, &live_ids) {
+        for dormant in collect_dormant_hotswap_entries(&app, policy, &targets, &advertised_ids) {
             data.push(build_dormant_model_object(&dormant));
         }
     }
@@ -461,6 +516,17 @@ pub(super) async fn retrieve_model(
             matches[0].model.as_str()
         };
         let body = build_model_object(response_id, &matches, hotswap_enabled).to_string();
+        return (
+            StatusCode::OK,
+            [(header::CONTENT_TYPE, "application/json")],
+            body,
+        )
+            .into_response();
+    }
+    if let Some(alias) = app.config.openai.effective_active_model_alias()
+        && model_id.trim() == alias
+    {
+        let body = build_active_alias_model_object(alias, &targets).to_string();
         return (
             StatusCode::OK,
             [(header::CONTENT_TYPE, "application/json")],

@@ -1045,12 +1045,15 @@ async fn observe_http(State(app): State<Arc<App>>, request: Request, next: Next)
             key,
             "http request"
         );
-    } else if matches!(route_label, "/api/health" | "/api/ready") && status < 400 {
+    } else if (method == Method::GET || matches!(route_label, "/api/health" | "/api/ready"))
+        && status < 400
+    {
         tracing::debug!(
             method = %method,
             route = route_label,
             status,
             latency_ms,
+            key,
             "http request"
         );
     } else {

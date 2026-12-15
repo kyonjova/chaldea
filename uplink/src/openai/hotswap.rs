@@ -170,10 +170,21 @@ pub(super) fn openai_error_retry_after(
     resp
 }
 
+/// Request provenance attached to on-demand hotswaps so operators can trace which LAN client,
+/// proxy, or gateway triggered a model load in `journalctl` and `audit.jsonl`.
+#[derive(Clone, Debug, Default)]
+pub(super) struct HotswapCaller {
+    pub(super) client_ip: Option<String>,
+    pub(super) forwarded_for: Option<String>,
+    pub(super) user_agent: Option<String>,
+    pub(super) path: Option<String>,
+}
+
 pub(super) async fn ensure_hotswapped_group(
     app: &Arc<App>,
     target_group: &str,
     requested_model: &str,
+    caller: HotswapCaller,
 ) -> Result<(), Box<Response>> {
     let cfg = &app.config.openai.hotswap;
     if app.ups.is_outage_blocking() {
@@ -233,6 +244,15 @@ pub(super) async fn ensure_hotswapped_group(
                 app.openai
                     .hotswaps_coalesced
                     .fetch_add(1, Ordering::Relaxed);
+                tracing::info!(
+                    target_group = %target_group,
+                    requested_model = %requested_model,
+                    client_ip = caller.client_ip.as_deref().unwrap_or("-"),
+                    forwarded_for = caller.forwarded_for.as_deref().unwrap_or("-"),
+                    user_agent = caller.user_agent.as_deref().unwrap_or("-"),
+                    path = caller.path.as_deref().unwrap_or("-"),
+                    "openai hotswap coalesced onto in-flight swap"
+                );
                 (
                     active.done_rx.clone(),
                     Some(WaiterGuard(active.waiters.clone())),
@@ -303,6 +323,15 @@ pub(super) async fn ensure_hotswapped_group(
             let app_bg = app.clone();
             let group_bg = target_group.to_owned();
             let model_bg = requested_model.to_owned();
+            tracing::info!(
+                target_group = %target_group,
+                requested_model = %requested_model,
+                client_ip = caller.client_ip.as_deref().unwrap_or("-"),
+                forwarded_for = caller.forwarded_for.as_deref().unwrap_or("-"),
+                user_agent = caller.user_agent.as_deref().unwrap_or("-"),
+                path = caller.path.as_deref().unwrap_or("-"),
+                "openai hotswap requested"
+            );
             tokio::spawn(async move {
                 run_hotswap_task(
                     app_bg,
@@ -310,6 +339,7 @@ pub(super) async fn ensure_hotswapped_group(
                     Some(model_bg),
                     "request",
                     "openai-hotswap",
+                    Some(caller),
                     guard,
                 )
                 .await;
@@ -387,6 +417,7 @@ fn record_last_swap(app: &App, target_group: &str) {
     app.store.touch_group_activity(target_group);
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn record_hotswap_audit(
     app: &App,
     trigger: &'static str,
@@ -395,6 +426,7 @@ async fn record_hotswap_audit(
     operation_id: Option<u64>,
     outcome: &'static str,
     error: Option<&str>,
+    caller: Option<&HotswapCaller>,
 ) {
     let mut entry = json!({
         "event": "openai_hotswap",
@@ -409,6 +441,20 @@ async fn record_hotswap_audit(
     }
     if let Some(err) = error {
         entry["error"] = json!(err);
+    }
+    if let Some(c) = caller {
+        if let Some(ref ip) = c.client_ip {
+            entry["client_ip"] = json!(ip);
+        }
+        if let Some(ref fwd) = c.forwarded_for {
+            entry["forwarded_for"] = json!(fwd);
+        }
+        if let Some(ref ua) = c.user_agent {
+            entry["user_agent"] = json!(ua);
+        }
+        if let Some(ref path) = c.path {
+            entry["path"] = json!(path);
+        }
     }
     app.record_audit("gateway", entry).await;
 }
@@ -457,6 +503,7 @@ async fn record_lru_evictions(
 
 /// Follow a `control::switch` operation that outlived `swap_timeout_seconds` until it finishes
 /// (bounded by `start_timeout_seconds`) so `last_swap`, `min_dwell_seconds`, and counters stay honest.
+#[allow(clippy::too_many_arguments)]
 async fn watch_late_hotswap_completion(
     app: Arc<App>,
     op_id: u64,
@@ -464,6 +511,7 @@ async fn watch_late_hotswap_completion(
     requested_model: Option<String>,
     trigger: &'static str,
     evicted: Vec<String>,
+    caller: Option<HotswapCaller>,
     mut op_rx: tokio::sync::broadcast::Receiver<OperationEvent>,
 ) {
     let deadline = Instant::now() + Duration::from_secs(app.config.start_timeout_seconds.max(60));
@@ -483,6 +531,7 @@ async fn watch_late_hotswap_completion(
                 &evicted,
                 snap.state,
                 snap.error.as_deref(),
+                caller.as_ref(),
             )
             .await;
             return;
@@ -505,6 +554,7 @@ async fn watch_late_hotswap_completion(
                     &evicted,
                     ev.state,
                     ev.error.as_deref(),
+                    caller.as_ref(),
                 )
                 .await;
                 return;
@@ -524,6 +574,7 @@ pub(super) async fn finalize_late_hotswap(
     evicted: &[String],
     state: OperationState,
     error: Option<&str>,
+    caller: Option<&HotswapCaller>,
 ) {
     if state == OperationState::Succeeded {
         record_last_swap(app, target_group);
@@ -539,6 +590,7 @@ pub(super) async fn finalize_late_hotswap(
             Some(op_id),
             "late_succeeded",
             None,
+            caller,
         )
         .await;
     } else {
@@ -551,6 +603,7 @@ pub(super) async fn finalize_late_hotswap(
             Some(op_id),
             "failed_after_timeout",
             error,
+            caller,
         )
         .await;
     }
@@ -562,6 +615,7 @@ async fn run_hotswap_task(
     requested_model: Option<String>,
     trigger: &'static str,
     op_requested_by: &'static str,
+    caller: Option<HotswapCaller>,
     guard: InFlightSwapGuard,
 ) {
     run_hotswap_task_with_grace(
@@ -571,11 +625,13 @@ async fn run_hotswap_task(
         trigger,
         op_requested_by,
         HOTSWAP_READY_GRACE,
+        caller,
         guard,
     )
     .await;
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn run_hotswap_task_with_grace(
     app: Arc<App>,
     target_group: String,
@@ -583,6 +639,7 @@ pub(super) async fn run_hotswap_task_with_grace(
     trigger: &'static str,
     op_requested_by: &'static str,
     ready_grace: Duration,
+    caller: Option<HotswapCaller>,
     guard: InFlightSwapGuard,
 ) {
     let cfg = &app.config.openai.hotswap;
@@ -636,6 +693,7 @@ pub(super) async fn run_hotswap_task_with_grace(
                 None,
                 "busy",
                 Some(&msg),
+                caller.as_ref(),
             )
             .await;
             guard.complete(SwapOutcome::Busy {
@@ -663,6 +721,7 @@ pub(super) async fn run_hotswap_task_with_grace(
                     None,
                     "busy",
                     Some(&msg),
+                    caller.as_ref(),
                 )
                 .await;
                 guard.complete(SwapOutcome::Busy {
@@ -764,6 +823,7 @@ pub(super) async fn run_hotswap_task_with_grace(
                 None,
                 outcome_label,
                 None,
+                caller.as_ref(),
             )
             .await;
             guard.complete(outcome);
@@ -815,6 +875,7 @@ pub(super) async fn run_hotswap_task_with_grace(
                     Some(op_id),
                     "succeeded",
                     None,
+                    caller.as_ref(),
                 )
                 .await;
                 guard.complete(SwapOutcome::Ready);
@@ -832,6 +893,7 @@ pub(super) async fn run_hotswap_task_with_grace(
                     Some(op_id),
                     "failed",
                     Some(&msg),
+                    caller.as_ref(),
                 )
                 .await;
                 guard.complete(SwapOutcome::Failed(msg));
@@ -851,6 +913,7 @@ pub(super) async fn run_hotswap_task_with_grace(
                     Some(op_id),
                     "busy",
                     Some(&msg),
+                    caller.as_ref(),
                 )
                 .await;
                 guard.complete(SwapOutcome::Busy {
@@ -867,6 +930,7 @@ pub(super) async fn run_hotswap_task_with_grace(
                     Some(op_id),
                     "failed",
                     Some(&msg),
+                    caller.as_ref(),
                 )
                 .await;
                 guard.complete(SwapOutcome::Failed(msg));
@@ -884,6 +948,7 @@ pub(super) async fn run_hotswap_task_with_grace(
                 Some(op_id),
                 "timeout",
                 Some(&msg),
+                caller.as_ref(),
             )
             .await;
             let app_late = app.clone();
@@ -897,6 +962,7 @@ pub(super) async fn run_hotswap_task_with_grace(
                     model_late,
                     trigger,
                     lru_victims,
+                    caller,
                     op_rx,
                 )
                 .await;
@@ -1017,6 +1083,7 @@ pub(crate) async fn idle_return_tick(app: &Arc<App>, now_ms: u64) -> IdleReturnT
             None,
             "idle_return",
             "openai-hotswap-idle",
+            None,
             guard,
         )
         .await;

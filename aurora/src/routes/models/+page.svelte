@@ -304,6 +304,15 @@
 						<span class="cockpit-pill px-2 py-0.5 font-mono text-[11px]" style="color: var(--c-subtext)">
 							{oa.routes.length} model{oa.routes.length === 1 ? '' : 's'}
 						</span>
+						{#if oa.active_model_alias}
+							<span
+								class="rounded-full px-2 py-0.5 font-mono text-[11px] font-semibold"
+								style="background: color-mix(in srgb, var(--c-ok) 14%, transparent); color: var(--c-ok)"
+								title={`Virtual alias "${oa.active_model_alias}" always routes directly to the currently loaded model without triggering hotswap`}
+							>
+								alias · {oa.active_model_alias}
+							</span>
+						{/if}
 						{#if maxReplicas > 1}
 							<span
 								class="rounded-full px-2 py-0.5 font-mono text-[11px] font-semibold"

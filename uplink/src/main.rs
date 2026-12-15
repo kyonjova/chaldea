@@ -512,11 +512,14 @@ async fn serve(directory: PathBuf, state_dir: PathBuf, uplink: Uplink) -> Result
         let openai_router = openai::router(app.clone());
         let mut openai_shutdown_rx = shutdown_rx.clone();
         Some(tokio::spawn(async move {
-            let _ = axum::serve(openai_listener, openai_router)
-                .with_graceful_shutdown(async move {
-                    let _ = openai_shutdown_rx.wait_for(|&stopped| stopped).await;
-                })
-                .await;
+            let _ = axum::serve(
+                openai_listener,
+                openai_router.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+            )
+            .with_graceful_shutdown(async move {
+                let _ = openai_shutdown_rx.wait_for(|&stopped| stopped).await;
+            })
+            .await;
         }))
     } else {
         None

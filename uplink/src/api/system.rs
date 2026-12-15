@@ -442,6 +442,7 @@ pub(super) async fn get_config(State(app): State<Arc<App>>) -> Json {
             "require_auth": cfg.openai.require_auth,
             "api_keys_count": crate::openai::configured_key_count(&cfg.openai),
             "api_key_env": cfg.openai.api_key_env,
+            "active_model_alias": cfg.openai.effective_active_model_alias(),
             "include_http_services": cfg.openai.include_http_services,
             "max_body_bytes": cfg.openai.max_body_bytes,
             "connect_timeout_seconds": cfg.openai.connect_timeout_seconds,
@@ -471,9 +472,13 @@ pub(super) async fn get_config(State(app): State<Arc<App>>) -> Json {
                 "url": h.url.as_deref().map(gateway::redact_secret_url),
                 "method": h.method,
                 "payload": h.payload.as_str(),
-                "has_token": h.token.is_some() || h.token_env.is_some(),
+                "has_token": h.token.is_some()
+                    || h.token_env.is_some()
+                    || h.headers.keys().any(|k| k.eq_ignore_ascii_case("authorization"))
+                    || h.header_envs.keys().any(|k| k.eq_ignore_ascii_case("authorization")),
                 "token_env": h.token_env,
                 "header_names": h.headers.keys().collect::<Vec<_>>(),
+                "header_envs": h.header_envs,
                 "has_command": !h.command.is_empty(),
                 "timeout_seconds": h.timeout_seconds,
             }))

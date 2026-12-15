@@ -405,6 +405,7 @@ export interface GatewayHookStatus {
 	method: string;
 	payload: 'chaldea' | 'empty' | string;
 	has_token: boolean;
+	header_envs?: Record<string, string>;
 	timeout_seconds: number;
 	last_event?: string | null;
 	last_run_at?: number | null;
@@ -471,6 +472,7 @@ export interface OpenAiRouterStatus {
 	public_url?: string | null;
 	require_auth: boolean;
 	configured_keys: number;
+	active_model_alias?: string | null;
 	include_http_services: boolean;
 	active_streams: number;
 	active_video_jobs?: number;

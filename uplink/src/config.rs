@@ -772,6 +772,10 @@ pub struct GatewayHookConfig {
     pub token_env: Option<String>,
     /// Optional extra HTTP headers sent on webhook requests (values redacted in Debug & `/api/config`).
     pub headers: BTreeMap<String, String>,
+    /// Optional map of HTTP header name -> environment variable name resolved at delivery time
+    /// (e.g. `Authorization = "BIFROST_AUTH_HEADER"` loaded from `uplink.env`; values are never
+    /// logged or returned by `/api/config`).
+    pub header_envs: BTreeMap<String, String>,
     /// Command words executed when `kind = "command"`.
     pub command: Vec<String>,
     /// Seconds each hook delivery may take [default: `10`].
@@ -795,6 +799,7 @@ impl std::fmt::Debug for GatewayHookConfig {
             .field("token", &self.token.as_ref().map(|_| "[REDACTED]"))
             .field("token_env", &self.token_env)
             .field("headers", &redacted_headers)
+            .field("header_envs", &self.header_envs)
             .field("command", &self.command)
             .field("timeout_seconds", &self.timeout_seconds)
             .finish()
@@ -813,6 +818,7 @@ impl Default for GatewayHookConfig {
             token: None,
             token_env: None,
             headers: BTreeMap::new(),
+            header_envs: BTreeMap::new(),
             command: Vec::new(),
             timeout_seconds: 10,
         }
@@ -1087,6 +1093,10 @@ pub struct OpenAiRouterConfig {
     pub api_keys: Vec<String>,
     /// Optional environment variable name holding an inference-only Bearer key.
     pub api_key_env: Option<String>,
+    /// Optional stable virtual model alias (e.g. `"active"` or `"current"`) that always routes
+    /// directly to the currently serving model without ever triggering an on-demand hotswap.
+    /// Returns `503 no_active_model` when no model is currently serving.
+    pub active_model_alias: Option<String>,
     /// Also advertise and route `kind = "http"` auxiliary services from `ServiceRegistry` [default: `false`].
     pub include_http_services: bool,
     /// Maximum incoming request body size in bytes [default: 32 MiB].
@@ -1095,6 +1105,16 @@ pub struct OpenAiRouterConfig {
     pub connect_timeout_seconds: u64,
     /// Opt-in on-demand model hotswap policy (`[openai.hotswap]`).
     pub hotswap: OpenAiHotswapConfig,
+}
+
+impl OpenAiRouterConfig {
+    /// Trimmed non-empty `active_model_alias`, if configured.
+    pub fn effective_active_model_alias(&self) -> Option<&str> {
+        self.active_model_alias
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    }
 }
 
 impl std::fmt::Debug for OpenAiRouterConfig {
@@ -1106,6 +1126,7 @@ impl std::fmt::Debug for OpenAiRouterConfig {
             .field("require_auth", &self.require_auth)
             .field("api_keys_count", &self.api_keys.len())
             .field("api_key_env", &self.api_key_env)
+            .field("active_model_alias", &self.active_model_alias)
             .field("include_http_services", &self.include_http_services)
             .field("max_body_bytes", &self.max_body_bytes)
             .field("connect_timeout_seconds", &self.connect_timeout_seconds)
@@ -1123,6 +1144,7 @@ impl Default for OpenAiRouterConfig {
             require_auth: true,
             api_keys: Vec::new(),
             api_key_env: None,
+            active_model_alias: None,
             include_http_services: false,
             max_body_bytes: DEFAULT_OPENAI_MAX_BODY_BYTES,
             connect_timeout_seconds: 10,

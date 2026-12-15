@@ -1722,6 +1722,7 @@ class MockCluster {
 					require_auth: true,
 					api_keys_count: 1,
 					api_key_env: 'CHALDEA_OPENAI_KEY',
+					active_model_alias: 'active',
 					include_http_services: false,
 					max_body_bytes: 33554432,
 					connect_timeout_seconds: 10
@@ -1737,6 +1738,7 @@ class MockCluster {
 						has_token: true,
 						token_env: 'DSH_SYNC_TOKEN',
 						header_names: [],
+						header_envs: {},
 						has_command: false,
 						timeout_seconds: 10
 					},
@@ -1748,8 +1750,9 @@ class MockCluster {
 						method: 'POST',
 						payload: 'empty',
 						has_token: true,
-						token_env: 'BIFROST_ADMIN_TOKEN',
+						token_env: null,
 						header_names: [],
+						header_envs: { Authorization: 'BIFROST_AUTH_HEADER' },
 						has_command: false,
 						timeout_seconds: 10
 					}
@@ -1822,6 +1825,7 @@ class MockCluster {
 						method: 'POST',
 						payload: 'empty',
 						has_token: true,
+						header_envs: { Authorization: 'BIFROST_AUTH_HEADER' },
 						timeout_seconds: 10,
 						last_event: 'models_changed',
 						last_run_at: Date.now() - 45_000,
@@ -1839,6 +1843,7 @@ class MockCluster {
 					public_url: 'http://192.0.2.10:7979/v1',
 					require_auth: true,
 					configured_keys: 1,
+					active_model_alias: 'active',
 					include_http_services: false,
 					active_streams: activeEndpoints.reduce((s, e) => s + e.active_requests, 0),
 					active_video_jobs: 0,
