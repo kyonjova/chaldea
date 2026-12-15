@@ -72,6 +72,12 @@ impl CatalogState {
         self.downloads.snapshot()
     }
 
+    /// Return the currently running download/staging job, if any.
+    pub fn active_download(&self) -> Option<DownloadJob> {
+        let (current, _) = self.download_snapshot();
+        current.filter(|j| j.state == DownloadState::Running)
+    }
+
     pub fn subscribe_downloads(&self) -> broadcast::Receiver<DownloadEvent> {
         self.downloads.subscribe()
     }
@@ -222,12 +228,10 @@ pub async fn start_download(
             )
         },
         |id| {
-            let lease = app
-                .fleet_lease
-                .try_acquire("download", format!("download {}", req.repository))
-                .map_err(|h| {
-                    CatalogError::Conflict(format!("fleet is busy: {} ({})", h.owner, h.reason))
-                })?;
+            // Controller-only `hf download` and local `flare download` do not touch the RDMA
+            // fabric, so they do not hold the global `FleetLease`; start/stop/switch/hotswap
+            // and benchmarks remain available while a download writes to local disk. Fabric-
+            // saturating `flare orbit push` and `relocate` still acquire it in their own paths.
             for ign in app.catalog.ignition.active_jobs() {
                 if mode == DownloadMode::Flare
                     && ign.effective_nodes().iter().any(|n| crate::sys::is_local_node(n))
@@ -271,7 +275,7 @@ pub async fn start_download(
                     error: None,
                     log: Vec::new(),
                 },
-                Some(lease),
+                None,
             ))
         },
     )?;

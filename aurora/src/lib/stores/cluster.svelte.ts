@@ -8,6 +8,7 @@ import {
 } from '$lib/sse';
 import { DEFAULT_THEME, getTheme, THEMES, type ThemeDef } from '$lib/themes';
 import type {
+	DownloadJob,
 	GroupCrash,
 	GroupMetricsLive,
 	GroupSeries,
@@ -70,6 +71,9 @@ class ClusterStore {
 	themeModalOpen = $state(false);
 	previewThemeName = $state<string | null>(null);
 
+	// Global active download/push tracking (compact header pill while running).
+	activeDownload = $state<DownloadJob | null>(null);
+
 	// Dockable Live Logs drawer (stays accessible while navigating Overview/Models/Services)
 	logsOpen = $state(false);
 	logsMode = $state<'group' | 'service' | 'operation'>('group');
@@ -88,6 +92,7 @@ class ClusterStore {
 	private metricsStream: SseHandle | null = null;
 	private opStream: SseHandle | null = null;
 	private logStream: SseHandle | null = null;
+	private downloadStream: SseHandle | null = null;
 	private sessionCheckPromise: Promise<boolean> | null = null;
 	private hiddenAt: number | null = null;
 	private toastSeq = 1;
@@ -201,6 +206,7 @@ class ClusterStore {
 		void this.refreshAll();
 		this.connectMetricsStream();
 		this.connectOperationStream();
+		this.connectDownloadStream();
 
 		this.visibilityHandler = () => {
 			if (document.visibilityState === 'hidden') {
@@ -232,6 +238,7 @@ class ClusterStore {
 		this.metricsStream = null;
 		this.opStream?.close();
 		this.opStream = null;
+		this.closeDownloadStream();
 		this.closeLogsStream();
 		if (this.visibilityHandler) {
 			document.removeEventListener('visibilitychange', this.visibilityHandler);
@@ -445,6 +452,25 @@ class ClusterStore {
 		if (typeof window !== 'undefined' && window.location.pathname !== targetPath) {
 			window.location.href = targetPath;
 		}
+	}
+
+	private connectDownloadStream() {
+		if (this.sessionExpired) return;
+		this.closeDownloadStream();
+		this.downloadStream = subscribeJobStream<DownloadJob>({
+			url: '/api/downloads/stream',
+			maxLines: 400,
+			getJob: () => this.activeDownload,
+			setJob: (job) => {
+				this.activeDownload = job;
+			},
+			beforeReconnect: async () => this.started && (await this.ensureSessionAlive())
+		});
+	}
+
+	private closeDownloadStream() {
+		this.downloadStream?.close();
+		this.downloadStream = null;
 	}
 
 	private connectMetricsStream() {

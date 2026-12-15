@@ -85,3 +85,37 @@ test('mock ephemeral group launch renders in snapshots without crashing and dry_
 	const selfJson = (await selfMetricsRes.json()) as { uptime_seconds: number };
 	assert.ok(selfJson.uptime_seconds >= 1);
 });
+
+
+test('mock companion tool upgrade endpoints align with Uplink shapes and disable no-op state', async () => {
+	const toolsRes = await handleMockApi(fakeEvent('GET', 'tools?check_updates=1'), 'tools');
+	assert.equal(toolsRes.status, 200);
+	const body = (await toolsRes.json()) as {
+		tools: { name: string; update_available: boolean | null; upgradeable: boolean; upgrade_hint?: string | null }[];
+	};
+	const hf = body.tools.find((t) => t.name === 'hf');
+	assert.ok(hf);
+	assert.equal(hf.upgradeable, true);
+	assert.equal(hf.update_available, true);
+	const astrolabe = body.tools.find((t) => t.name === 'astrolabe');
+	assert.ok(astrolabe);
+	assert.equal(astrolabe.update_available, false);
+
+	const hfUpgrade = await handleMockApi(fakeEvent('POST', 'tools/hf/upgrade'), 'tools/hf/upgrade');
+	assert.equal(hfUpgrade.status, 200);
+	const hfResult = (await hfUpgrade.json()) as { tool: string; previous_version: string; new_version: string };
+	assert.equal(hfResult.tool, 'hf');
+	assert.equal(hfResult.new_version, 'version: 2.6.0');
+
+	const afterRes = await handleMockApi(fakeEvent('GET', 'tools?check_updates=1'), 'tools');
+	const after = (await afterRes.json()) as { tools: { name: string; update_available: boolean | null }[] };
+	assert.equal(after.tools.find((t) => t.name === 'hf')?.update_available, false);
+
+	const astroUpgrade = await handleMockApi(
+		fakeEvent('POST', 'tools/astrolabe/upgrade'),
+		'tools/astrolabe/upgrade'
+	);
+	assert.equal(astroUpgrade.status, 200);
+	const astroResult = (await astroUpgrade.json()) as { tool: string };
+	assert.equal(astroResult.tool, 'astrolabe');
+});

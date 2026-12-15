@@ -4,7 +4,7 @@
 //! override, or hide via `[[tools]]` entries in `uplink.toml`. Custom self-built `flare`
 //! skips upstream update checks by default (`check = "none"`).
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -70,6 +70,10 @@ pub struct ToolStatus {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub update_error: Option<String>,
     pub upgradeable: bool,
+    /// Exact one-line shell hint shown when a newer version exists but no allowlisted
+    /// non-interactive updater is available.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub upgrade_hint: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -84,6 +88,78 @@ pub struct ToolUpgradeResult {
 pub struct ToolCache {
     upstream: tokio::sync::Mutex<HashMap<String, (Instant, UpstreamInfo)>>,
     orca_upgrading: AtomicBool,
+    tool_upgrading: std::sync::Mutex<BTreeSet<String>>,
+}
+
+const HF_UPGRADE_HINT: &str = "uv tool upgrade huggingface_hub  # or: pipx upgrade huggingface_hub";
+const ASTROLABE_UPGRADE_HINT: &str =
+    "cargo install --git https://github.com/original-el8/astrolabe --force";
+const ORCA_UPGRADE_HINT: &str = "orca-update-server --yes";
+const ASTROLABE_REPO_URL: &str = "https://github.com/original-el8/astrolabe";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HfUpdater {
+    Uv,
+    Pipx,
+}
+
+fn find_hf_updater() -> Option<(HfUpdater, PathBuf)> {
+    let home = crate::util::home_dir();
+    let data_home = std::env::var_os("XDG_DATA_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| home.join(".local/share"));
+    let uv_bin = find_on_path(Path::new("uv")).or_else(|| {
+        let p = home.join(".local/bin/uv");
+        p.is_file().then_some(p)
+    });
+    if let Some(bin) = uv_bin {
+        let tools_dir = data_home.join("uv/tools");
+        if tools_dir.join("huggingface-hub").is_dir() || tools_dir.join("huggingface_hub").is_dir()
+        {
+            return Some((HfUpdater::Uv, bin));
+        }
+    }
+    let pipx_home = std::env::var_os("PIPX_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| home.join(".local/pipx"));
+    if pipx_home.join("venvs/huggingface-hub").is_dir()
+        || pipx_home.join("venvs/huggingface_hub").is_dir()
+    {
+        let pipx_bin = find_on_path(Path::new("pipx")).or_else(|| {
+            let p = home.join(".local/bin/pipx");
+            p.is_file().then_some(p)
+        });
+        if let Some(bin) = pipx_bin {
+            return Some((HfUpdater::Pipx, bin));
+        }
+    }
+    None
+}
+
+fn find_cargo_updater() -> Option<(PathBuf, PathBuf)> {
+    let home = crate::util::home_dir();
+    let cargo_bin = find_on_path(Path::new("cargo")).or_else(|| {
+        let p = home.join(".cargo/bin/cargo");
+        p.is_file().then_some(p)
+    })?;
+    let cargo_root = home
+        .join(".cargo/bin")
+        .canonicalize()
+        .unwrap_or_else(|_| home.join(".cargo/bin"));
+    Some((cargo_bin, cargo_root))
+}
+
+fn astrolabe_cargo_installed(program: &Path) -> bool {
+    let Some((_cargo, cargo_root)) = find_cargo_updater() else {
+        return false;
+    };
+    let Some(resolved) = find_on_path(program) else {
+        return false;
+    };
+    let canon = resolved.canonicalize().unwrap_or(resolved);
+    canon.starts_with(&cargo_root)
 }
 
 /// Merge built-in defaults with `config.tools` (expand, override, or disable with `enabled = false`).
@@ -505,6 +581,196 @@ pub async fn upgrade_orca_server(
     })
 }
 
+/// Acquire a per-tool single-flight upgrade slot. Returns `Err(409)` if an upgrade of that tool
+/// is already in progress.
+struct ToolUpgradeSlot<'a> {
+    cache: &'a ToolCache,
+    name: String,
+}
+
+impl<'a> ToolUpgradeSlot<'a> {
+    fn acquire(
+        cache: &'a ToolCache,
+        name: &str,
+        label: &str,
+    ) -> Result<Self, (axum::http::StatusCode, String)> {
+        let mut set = cache
+            .tool_upgrading
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if !set.insert(name.to_owned()) {
+            return Err((
+                axum::http::StatusCode::CONFLICT,
+                format!("a {label} upgrade is already in progress"),
+            ));
+        }
+        Ok(Self {
+            cache,
+            name: name.to_owned(),
+        })
+    }
+}
+
+impl Drop for ToolUpgradeSlot<'_> {
+    fn drop(&mut self) {
+        let mut set = self
+            .cache
+            .tool_upgrading
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        set.remove(&self.name);
+    }
+}
+
+async fn run_allowlisted_upgrade(
+    updater: &Path,
+    args: &[&str],
+    label: &str,
+    timeout: Duration,
+) -> Result<String, (axum::http::StatusCode, String)> {
+    use axum::http::StatusCode;
+    let mut cmd = Command::new(updater);
+    cmd.args(args)
+        .stdin(Stdio::null())
+        .env("NO_COLOR", "1")
+        .env("TERM", "dumb");
+    const MAX_UPGRADE_OUTPUT: usize = 64 * 1024;
+    let outcome = crate::proc_runner::run_bounded_output(cmd, timeout, MAX_UPGRADE_OUTPUT)
+        .await
+        .map_err(|e| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("failed to launch {label} upgrade: {e}"),
+            )
+        })?;
+    let out = match outcome {
+        crate::proc_runner::BoundedOutcome::Exited(o) => o,
+        crate::proc_runner::BoundedOutcome::TimedOut => {
+            return Err((
+                StatusCode::GATEWAY_TIMEOUT,
+                format!("{label} upgrade timed out after {}s", timeout.as_secs()),
+            ));
+        }
+    };
+    let stdout = strip_ansi(&String::from_utf8_lossy(&out.stdout));
+    let stderr = strip_ansi(&String::from_utf8_lossy(&out.stderr));
+    let combined = [stdout.trim(), stderr.trim()]
+        .into_iter()
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n");
+    if !out.status.success() {
+        let snippet: String = combined.chars().take(600).collect();
+        return Err((
+            StatusCode::BAD_GATEWAY,
+            if snippet.is_empty() {
+                format!("{label} upgrade exited with {}", out.status)
+            } else {
+                format!("{label} upgrade failed ({}): {snippet}", out.status)
+            },
+        ));
+    }
+    Ok(combined)
+}
+
+/// Run an allowlisted, non-interactive companion-tool upgrade (`hf` or `astrolabe`).
+/// `orca-server` keeps its dedicated helper path ([`upgrade_orca_server`]).
+pub async fn upgrade_tool(
+    config: &Config,
+    cache: &ToolCache,
+    name: &str,
+) -> Result<ToolUpgradeResult, (axum::http::StatusCode, String)> {
+    use axum::http::StatusCode;
+    let registry = resolve_registry(config);
+    let Some(tool) = registry.iter().find(|t| t.name.eq_ignore_ascii_case(name)) else {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            format!("companion tool '{name}' is disabled or unknown"),
+        ));
+    };
+    match tool.name.as_str() {
+        "hf" => {
+            let Some((kind, updater)) = find_hf_updater() else {
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    format!(
+                        "no allowlisted non-interactive updater detected for hf (expected a uv or pipx install); upgrade manually with: {HF_UPGRADE_HINT}"
+                    ),
+                ));
+            };
+            let _slot = ToolUpgradeSlot::acquire(cache, "hf", "hf")?;
+            let prev_ver = probe_version(&tool.program, &tool.version_args).await;
+            let args: &[&str] = match kind {
+                HfUpdater::Uv => &["tool", "upgrade", "huggingface_hub"],
+                HfUpdater::Pipx => &["upgrade", "huggingface_hub"],
+            };
+            let label = match kind {
+                HfUpdater::Uv => "uv tool upgrade huggingface_hub",
+                HfUpdater::Pipx => "pipx upgrade huggingface_hub",
+            };
+            let output =
+                run_allowlisted_upgrade(&updater, args, label, Duration::from_secs(180)).await?;
+            {
+                let mut guard = cache.upstream.lock().await;
+                guard.retain(|k, _| !k.starts_with("hf:"));
+            }
+            let new_ver = probe_version(&tool.program, &tool.version_args).await;
+            Ok(ToolUpgradeResult {
+                tool: "hf".to_owned(),
+                previous_version: prev_ver,
+                new_version: new_ver,
+                output,
+            })
+        }
+        "astrolabe" => {
+            let Some((cargo, _)) = find_cargo_updater() else {
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    format!(
+                        "cargo not found for allowlisted astrolabe upgrade; upgrade manually with: {ASTROLABE_UPGRADE_HINT}"
+                    ),
+                ));
+            };
+            if !astrolabe_cargo_installed(&tool.program) {
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    format!(
+                        "astrolabe at '{}' is not a cargo-installed binary; upgrade manually with: {ASTROLABE_UPGRADE_HINT}",
+                        tool.program.display()
+                    ),
+                ));
+            }
+            let _slot = ToolUpgradeSlot::acquire(cache, "astrolabe", "astrolabe")?;
+            let prev_ver = probe_version(&tool.program, &tool.version_args).await;
+            let args = ["install", "--git", ASTROLABE_REPO_URL, "--force"];
+            let output = run_allowlisted_upgrade(
+                &cargo,
+                &args,
+                "cargo install astrolabe",
+                Duration::from_secs(600),
+            )
+            .await?;
+            {
+                let mut guard = cache.upstream.lock().await;
+                guard.retain(|k, _| !k.starts_with("astrolabe:"));
+            }
+            let new_ver = probe_version(&tool.program, &tool.version_args).await;
+            Ok(ToolUpgradeResult {
+                tool: "astrolabe".to_owned(),
+                previous_version: prev_ver,
+                new_version: new_ver,
+                output,
+            })
+        }
+        other => Err((
+            StatusCode::BAD_REQUEST,
+            format!(
+                "tool '{other}' has no allowlisted non-interactive updater (supported: orca-server, hf, astrolabe)"
+            ),
+        )),
+    }
+}
+
 async fn probe_version(program: &Path, args: &[String]) -> Option<String> {
     let mut cmd = Command::new(program);
     cmd.args(args)
@@ -726,7 +992,15 @@ pub async fn probe_all(config: &Config, cache: &ToolCache, check_updates: bool) 
             }
         };
         let installed = resolved_path.is_some() || version.is_some();
-        let upgradeable = is_orca && has_orca_updater;
+        let upgradeable = if is_orca {
+            has_orca_updater
+        } else if tool.name.eq_ignore_ascii_case("hf") {
+            find_hf_updater().is_some()
+        } else if tool.name.eq_ignore_ascii_case("astrolabe") {
+            astrolabe_cargo_installed(&tool.program)
+        } else {
+            false
+        };
 
         let upstream = if check_updates && tool.check != ToolCheckKind::None {
             let cache_key = format!(
@@ -761,6 +1035,16 @@ pub async fn probe_all(config: &Config, cache: &ToolCache, check_updates: bool) 
 
         let latest = upstream.as_ref().and_then(|u| u.latest.clone());
         let update_available = compare_update(tool.check, version.as_deref(), latest.as_deref());
+        let upgrade_hint = if update_available == Some(true) && !upgradeable {
+            match tool.name.as_str() {
+                "hf" => Some(HF_UPGRADE_HINT.to_owned()),
+                "astrolabe" => Some(ASTROLABE_UPGRADE_HINT.to_owned()),
+                "orca-server" => Some(ORCA_UPGRADE_HINT.to_owned()),
+                _ => tool.install_hint.clone(),
+            }
+        } else {
+            None
+        };
         out.push(ToolStatus {
             name: tool.name,
             description: tool.description,
@@ -778,6 +1062,7 @@ pub async fn probe_all(config: &Config, cache: &ToolCache, check_updates: bool) 
             update_available,
             update_error: upstream.as_ref().and_then(|u| u.error.clone()),
             upgradeable,
+            upgrade_hint,
         });
     }
     out

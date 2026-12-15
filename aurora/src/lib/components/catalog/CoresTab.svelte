@@ -1,7 +1,8 @@
 <script lang="ts">
-	import { Download, Search, Trash2 } from '@lucide/svelte';
+	import { Download, ExternalLink, Search, Trash2 } from '@lucide/svelte';
 	import StatusBadge from '$lib/components/StatusBadge.svelte';
 	import { fmtBytes } from '$lib/format';
+	import { hfRepoUrl } from '$lib/hf';
 	import type { CoreCatalogResponse } from '$lib/types';
 	import type { DownloadRequest } from './CoreInspectorCard.svelte';
 
@@ -28,7 +29,21 @@
 				<div class="min-w-0 flex-1">
 					<div class="flex min-w-0 flex-wrap items-center gap-1.5">
 						<h2 class="min-w-0 break-all font-mono text-sm font-bold" style="color: var(--c-text)">
-							{repo.repository}
+							{#if hfRepoUrl(repo.repository)}
+								<a
+									href={hfRepoUrl(repo.repository)}
+									target="_blank"
+									rel="noopener noreferrer"
+									class="inline-flex items-center gap-1 transition hover:underline"
+									style="color: var(--c-text)"
+									title="Open model card on Hugging Face"
+								>
+									<span>{repo.repository}</span>
+									<ExternalLink class="h-3 w-3 shrink-0 opacity-60" style="color: var(--c-cyan)" />
+								</a>
+							{:else}
+								{repo.repository}
+							{/if}
 						</h2>
 						<span class="cockpit-pill shrink-0 px-2 py-0.5 text-[10px]" style="color: var(--c-muted)">
 							{repo.source_name}

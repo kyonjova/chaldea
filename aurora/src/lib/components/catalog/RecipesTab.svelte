@@ -1,7 +1,8 @@
 <script lang="ts">
-	import { Copy, Download, Flame, GitBranch, Trash2 } from '@lucide/svelte';
+	import { Copy, Download, ExternalLink, Flame, GitBranch, Trash2 } from '@lucide/svelte';
 	import StatusBadge from '$lib/components/StatusBadge.svelte';
 	import { fmtBytes } from '$lib/format';
+	import { hfRepoUrl } from '$lib/hf';
 	import { cluster } from '$lib/stores/cluster.svelte';
 	import type { RecipeCatalogItem } from '$lib/types';
 	import type { DownloadRequest } from './CoreInspectorCard.svelte';
@@ -58,7 +59,23 @@
 					</StatusBadge>
 				</div>
 				<div class="flex flex-wrap gap-3 font-mono text-[11px]" style="color: var(--c-muted)">
-					<span>{r.repository}@{r.revision}</span>
+					<span>
+						{#if hfRepoUrl(r.repository)}
+							<a
+								href={hfRepoUrl(r.repository)}
+								target="_blank"
+								rel="noopener noreferrer"
+								class="inline-flex items-center gap-1 transition hover:underline"
+								style="color: var(--c-subtext)"
+								title="Open model card on Hugging Face"
+							>
+								<span>{r.repository}</span>
+								<ExternalLink class="h-3 w-3 shrink-0 opacity-60" style="color: var(--c-cyan)" />
+							</a>
+						{:else}
+							{r.repository}
+						{/if}@{r.revision}
+					</span>
 					{#if r.stored_bytes}<span>Disk {fmtBytes(r.stored_bytes, 1)}</span>{/if}
 					{#if r.device_bytes}<span>VRAM {fmtBytes(r.device_bytes, 1)}</span>{/if}
 					{#if r.tp_sizes.length > 0}<span>TP {r.tp_sizes.join('/')}</span>{/if}

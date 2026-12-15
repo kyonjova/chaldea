@@ -246,7 +246,9 @@ export function buildMockCatalogInventory() {
 					bytes: Math.round(483 * GIB),
 					kind: 'flare_core',
 					repository: 'local-inference-lab/DeepSeek-V4.1-Flash-1017-FLARE',
-					revision: 'gb10'
+					revision: 'gb10',
+					promotable_core_path:
+						'/home/operator/flare-cores/DeepSeek-V4.1-Flash-1017-FLARE/model.safetensors'
 				},
 				{
 					dir_name: 'Qwen3.8-235B-FLARE',
@@ -254,7 +256,9 @@ export function buildMockCatalogInventory() {
 					bytes: Math.round(218 * GIB),
 					kind: 'flare_core',
 					repository: 'local-inference-lab/Qwen3.8-235B-FLARE',
-					revision: 'gb10-tp4'
+					revision: 'gb10-tp4',
+					promotable_core_path:
+						'/home/operator/flare-cores/Qwen3.8-235B-FLARE/model.safetensors'
 				}
 			]
 		},

@@ -2,6 +2,7 @@
 	import { onMount, untrack } from 'svelte';
 	import type uPlot from 'uplot';
 	import { cluster } from '$lib/stores/cluster.svelte';
+	import { fmtTs } from '$lib/format';
 
 	export interface ChartSeriesSpec {
 		label: string;
@@ -35,6 +36,43 @@
 	let plot: uPlot | null = null;
 	let uPlotCtor = $state<typeof uPlot | null>(null);
 	let width = 480;
+	let hover = $state<{
+		left: number;
+		top: number;
+		flipLeft: boolean;
+		flipUp: boolean;
+		time: string;
+		rows: { label: string; color: string; value: string }[];
+	} | null>(null);
+
+	function formatSeriesValue(s: ChartSeriesSpec, raw: number | null | undefined): string {
+		if (raw == null || !Number.isFinite(raw)) return '—';
+		const formatted = raw >= 100 ? raw.toFixed(0) : raw.toFixed(1);
+		return `${formatted}${s.unit ?? ''}`;
+	}
+
+	function updateCursorTooltip(u: uPlot) {
+		const idx = u.cursor.idx;
+		if (idx == null || idx < 0 || !timestamps[idx] || u.cursor.left == null || u.cursor.top == null) {
+			hover = null;
+			return;
+		}
+		const rows = specs.map((spec, i) => {
+			const col = u.data[i + 1];
+			const raw = col?.[idx] as number | null | undefined;
+			return { label: spec.label, color: spec.color, value: formatSeriesValue(spec, raw) };
+		});
+		const left = u.cursor.left ?? 0;
+		const top = u.cursor.top ?? 0;
+		hover = {
+			left,
+			top,
+			flipLeft: left > u.width - 190,
+			flipUp: top > u.height - 90 - rows.length * 18,
+			time: fmtTs(timestamps[idx]),
+			rows
+		};
+	}
 
 	function toAlignedData(): uPlot.AlignedData {
 		const xs = timestamps.map((t) => Math.floor(t / 1000));
@@ -56,7 +94,15 @@
 			width: Math.max(240, width),
 			height,
 			cursor: {
-				drag: { x: false, y: false }
+				drag: { x: false, y: false },
+				points: { show: false }
+			},
+			hooks: {
+				setCursor: [
+					(u) => {
+						updateCursorTooltip(u);
+					}
+				]
 			},
 			scales: {
 				x: { time: true },
@@ -125,6 +171,7 @@
 
 		return () => {
 			alive = false;
+			hover = null;
 			ro?.disconnect();
 			plot?.destroy();
 			plot = null;
@@ -171,5 +218,41 @@
 			<span class="font-mono text-[11px]" style="color: var(--c-muted)">{subtitle}</span>
 		{/if}
 	</div>
-	<div bind:this={container} class="w-full overflow-hidden"></div>
+	<div
+		class="relative w-full overflow-hidden"
+		onmouseleave={() => (hover = null)}
+		role="presentation"
+	>
+		<div bind:this={container} class="w-full overflow-hidden"></div>
+		{#if hover}
+			<div
+				class="pointer-events-none absolute z-20 min-w-[150px] rounded-lg border px-2.5 py-1.5 font-mono text-[10.5px] shadow-lg backdrop-blur-sm"
+				style="
+					left: {hover.left}px;
+					top: {hover.top}px;
+					transform: translate({hover.flipLeft ? 'calc(-100% - 12px)' : '12px'}, {hover.flipUp
+						? 'calc(-100% - 10px)'
+						: '10px'});
+					background: color-mix(in srgb, var(--c-surface) 94%, transparent);
+					border-color: color-mix(in srgb, var(--c-border) 70%, transparent);
+					color: var(--c-text);
+				"
+			>
+				<div class="mb-1 border-b pb-1 text-[10px] font-semibold" style="border-color: var(--c-border); color: var(--c-muted)">
+					{hover.time}
+				</div>
+				<div class="space-y-0.5">
+					{#each hover.rows as row (row.label)}
+						<div class="flex items-center justify-between gap-3">
+							<span class="flex items-center gap-1.5 truncate" style="color: var(--c-subtext)">
+								<span class="h-2 w-2 shrink-0 rounded-sm" style="background: {row.color}"></span>
+								<span class="truncate">{row.label}</span>
+							</span>
+							<span class="tabular font-semibold" style="color: var(--c-text)">{row.value}</span>
+						</div>
+					{/each}
+				</div>
+			</div>
+		{/if}
+	</div>
 </div>

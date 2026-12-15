@@ -1458,3 +1458,28 @@ async fn tcp_service_dynamic_registration_legacy_deser_and_start_stop_lifecycle(
     daemon_task.abort();
     ta.cleanup();
 }
+
+#[tokio::test]
+async fn companion_tool_upgrade_routes_enforce_admin_and_allowlisted_errors() {
+    let dir = temp_test_dir("api-tool-upgrade");
+    let ta = TestApp::builder("api-tool-upgrade")
+        .dir(dir)
+        .with_rbac_keys()
+        .build();
+    let (read_secret, ctrl_secret, admin_secret) = (
+        ta.key("read").to_owned(),
+        ta.key("control").to_owned(),
+        ta.key("admin").to_owned(),
+    );
+
+    let (st, _) = post_json(&ta.router, "/api/tools/hf/upgrade", &read_secret, "").await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+    let (st, _) = post_json(&ta.router, "/api/tools/astrolabe/upgrade", &ctrl_secret, "").await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+
+    // Tools outside the allowlisted upgrade endpoints have no route.
+    let (st, body) = post_json(&ta.router, "/api/tools/flare/upgrade", &admin_secret, "").await;
+    assert_eq!(st, StatusCode::NOT_FOUND, "{body}");
+
+    ta.cleanup();
+}

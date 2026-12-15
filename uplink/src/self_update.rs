@@ -258,12 +258,36 @@ async fn fetch_https_bytes(
     Ok(out)
 }
 
+/// Verify that an existing install destination is owned by the current effective UID before
+/// overwriting it, refusing to replace a binary owned by another user/UID.
+fn verify_install_dest_ownership(install_dest: &Path, euid: u32) -> Result<(), Failure> {
+    use std::os::unix::fs::MetadataExt;
+    match fs::metadata(install_dest) {
+        Ok(meta) if meta.uid() != euid => Err(format!(
+            "refusing to overwrite {}: owned by uid {}, current euid is {}",
+            install_dest.display(),
+            meta.uid(),
+            euid
+        )
+        .into()),
+        Ok(_) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(format!(
+            "cannot inspect existing install target {}: {e}",
+            install_dest.display()
+        )
+        .into()),
+    }
+}
+
 fn finish_install(
     config_dir: &Path,
     install_dest: &Path,
     bin_bytes: &[u8],
     no_restart: bool,
 ) -> Result<(), Failure> {
+    let euid = unsafe { libc::geteuid() };
+    verify_install_dest_ownership(install_dest, euid)?;
     // Atomic O_EXCL sibling write + 0755 + rename so replacing a running binary never hits ETXTBSY.
     crate::config::write_atomic_bytes_mode(install_dest, bin_bytes, 0o755, false)
         .map_err(|e| format!("failed installing {}: {e}", install_dest.display()))?;
@@ -660,6 +684,27 @@ mod tests {
         assert!(existing.contains("chaldea doctor --fix"));
         assert!(existing.contains("non-destructive"));
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+    #[test]
+    fn install_ownership_guard_refuses_foreign_uid_and_allows_owned_or_missing() {
+        use std::os::unix::fs::MetadataExt;
+        let dir =
+            std::env::temp_dir().join(format!("chaldea-self-update-uid-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let dest = dir.join("chaldea");
+        // Missing destination is allowed (first install).
+        let euid = unsafe { libc::geteuid() };
+        assert!(verify_install_dest_ownership(&dest, euid).is_ok());
+
+        fs::write(&dest, b"binary").unwrap();
+        let actual_uid = fs::metadata(&dest).unwrap().uid();
+        assert!(verify_install_dest_ownership(&dest, actual_uid).is_ok());
+        let foreign_uid = actual_uid.wrapping_add(1);
+        let err = verify_install_dest_ownership(&dest, foreign_uid)
+            .expect_err("foreign-owned destination must be refused");
+        assert!(err.to_string().contains("refusing to overwrite"), "{err}");
         let _ = fs::remove_dir_all(&dir);
     }
 }

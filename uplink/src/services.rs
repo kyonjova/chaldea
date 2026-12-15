@@ -175,6 +175,62 @@ fn is_valid_http_service_url(raw: &str) -> bool {
         && parse_http_url(trimmed).is_some()
 }
 
+fn expand_service_path(path: &Path) -> PathBuf {
+    let raw = path.to_string_lossy();
+    if raw == "~" {
+        return crate::util::home_dir();
+    }
+    if let Some(rest) = raw.strip_prefix("~/") {
+        return crate::util::home_dir().join(rest);
+    }
+    path.to_path_buf()
+}
+
+/// Validate a service log path: must be absolute (or `~/...`), free of `..` traversal
+/// components, and must not target sensitive credential/secret locations.
+pub fn validate_service_log_path(path: &Path) -> Result<(), String> {
+    let raw = path.to_string_lossy();
+    if raw.trim().is_empty() {
+        return Err("service log path must not be empty".into());
+    }
+    if !(raw.starts_with('/') || raw.starts_with("~/")) {
+        return Err(format!(
+            "invalid service log path '{raw}' (must be an absolute or ~/ path)"
+        ));
+    }
+    if path
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return Err(format!(
+            "invalid service log path '{raw}' (must not contain '..' traversal components)"
+        ));
+    }
+    let expanded = expand_service_path(path);
+    let resolved = expanded.to_string_lossy();
+    let normalized = resolved.replace("//", "/");
+    const SENSITIVE_PREFIXES: &[&str] =
+        &["/etc/shadow", "/etc/gshadow", "/etc/sudoers", "/root/.ssh"];
+    if SENSITIVE_PREFIXES.iter().any(|p| {
+        normalized == *p
+            || normalized
+                .strip_prefix(p)
+                .is_some_and(|rest| rest.starts_with('/'))
+    }) {
+        return Err(format!(
+            "invalid service log path '{raw}' (refusing sensitive system path)"
+        ));
+    }
+    let home = crate::util::home_dir();
+    let sensitive_home = [home.join(".config/chaldea"), home.join(".ssh")];
+    if sensitive_home.iter().any(|p| expanded.starts_with(p)) {
+        return Err(format!(
+            "invalid service log path '{raw}' (refusing sensitive home directory path)"
+        ));
+    }
+    Ok(())
+}
+
 /// Validate a [`ServiceConfig`]. When `allow_command_driver` is `false` (HTTP registration),
 /// `driver = "command"` is rejected to prevent arbitrary command execution over the API.
 pub fn validate_service_config(
@@ -186,6 +242,41 @@ pub fn validate_service_config(
         return Err(format!(
             "invalid service id '{id}' (use 1-64 lowercase letters, digits, '-' or '_')"
         ));
+    }
+    if let Some(log_path) = cfg.log.as_deref()
+        && !log_path.as_os_str().is_empty()
+    {
+        validate_service_log_path(log_path)?;
+    }
+    if !allow_command_driver {
+        let non_empty_path = |p: &Option<PathBuf>| {
+            p.as_deref()
+                .is_some_and(|path| !path.as_os_str().is_empty())
+        };
+        if non_empty_path(&cfg.log) {
+            return Err(
+                "log cannot be set when registering a service over HTTP; configure it in uplink.toml or via `chaldea service add`"
+                    .into(),
+            );
+        }
+        if non_empty_path(&cfg.pid_file) {
+            return Err(
+                "pid_file cannot be set when registering a service over HTTP; configure it in uplink.toml or via `chaldea service add`"
+                    .into(),
+            );
+        }
+        if !cfg.start.is_empty() {
+            return Err(
+                "start command cannot be set when registering a service over HTTP; configure it in uplink.toml or via `chaldea service add`"
+                    .into(),
+            );
+        }
+        if !cfg.stop.is_empty() {
+            return Err(
+                "stop command cannot be set when registering a service over HTTP; configure it in uplink.toml or via `chaldea service add`"
+                    .into(),
+            );
+        }
     }
     match cfg.kind {
         ServiceKind::Tcp => {
@@ -1388,5 +1479,73 @@ mod tests {
         }"#;
         let parsed: ServiceStatus = serde_json::from_str(raw).unwrap();
         assert!(parsed.stop_on_quiet_hours);
+    }
+    #[test]
+    fn rejects_traversal_and_sensitive_service_log_paths_and_http_extra_fields() {
+        // Unsafe log paths are rejected (traversal, relative, sensitive system/home paths).
+        for bad in [
+            "relative/comfy.log",
+            "/tmp/../etc/passwd",
+            "~/../secret.log",
+            "/etc/shadow",
+            "/etc/gshadow",
+            "/etc/sudoers",
+            "/root/.ssh/authorized_keys",
+            "~/.ssh/authorized_keys",
+            "~/.config/chaldea/keys.toml",
+        ] {
+            assert!(
+                validate_service_log_path(Path::new(bad)).is_err(),
+                "expected log path '{bad}' to be rejected"
+            );
+        }
+        // Normal operator paths remain valid.
+        for ok in [
+            "/var/log/comfyui.log",
+            "~/data/projects/ComfyUI/comfyui.log",
+        ] {
+            assert!(
+                validate_service_log_path(Path::new(ok)).is_ok(),
+                "expected log path '{ok}' to be accepted"
+            );
+        }
+
+        // HTTP registration rejects any non-empty log/start/stop/pid_file fields with 400/error.
+        let base = ServiceConfig {
+            id: "http-svc".into(),
+            kind: ServiceKind::Http,
+            driver: ServiceDriver::Docker,
+            container: Some("http-svc".into()),
+            url: "http://192.0.2.20:8010".into(),
+            ..ServiceConfig::default()
+        };
+        assert!(validate_service_config(&base, false).is_ok());
+        for mutated in [
+            ServiceConfig {
+                log: Some(PathBuf::from("/var/log/svc.log")),
+                ..base.clone()
+            },
+            ServiceConfig {
+                pid_file: Some(PathBuf::from("/tmp/svc.pid")),
+                ..base.clone()
+            },
+            ServiceConfig {
+                start: vec!["/bin/true".into()],
+                ..base.clone()
+            },
+            ServiceConfig {
+                stop: vec!["/bin/true".into()],
+                ..base.clone()
+            },
+        ] {
+            assert!(
+                validate_service_config(&mutated, false).is_err(),
+                "HTTP registration must reject non-empty log/start/stop/pid_file"
+            );
+            assert!(
+                validate_service_config(&mutated, true).is_ok(),
+                "local config may keep optional fields for non-command drivers"
+            );
+        }
     }
 }

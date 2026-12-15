@@ -1,6 +1,6 @@
 [package]
 name = "chaldea-uplink"
-version = "1.1.0"
+version = "1.1.1"
 edition = "2024"
 license = "MIT"
 description = "Uplink: the Chaldea backend, an HTTP API over the flare orbit CLI"

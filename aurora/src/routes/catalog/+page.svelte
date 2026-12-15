@@ -1,5 +1,6 @@
 <script lang="ts">
 	import { onDestroy, onMount } from 'svelte';
+	import { page } from '$app/state';
 	import { Flame, RefreshCw, Search } from '@lucide/svelte';
 	import { apiPost, fetchJsonOrNull } from '$lib/api';
 	import ModalShell from '$lib/components/ModalShell.svelte';
@@ -204,6 +205,7 @@
 	});
 
 	onMount(() => {
+		if (page.url.searchParams.get('tab') === 'downloads') tab = 'downloads';
 		void loadAll(false);
 		connectDownloadStream();
 		connectIgnitionStream();

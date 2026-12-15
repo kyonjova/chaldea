@@ -231,6 +231,7 @@ pub(super) fn classify_local_dir(
     let mut first_safetensors: Option<PathBuf> = None;
     let mut has_config_json = false;
     let mut has_flare_marker = false;
+    let mut has_deployments_dir = false;
     if let Ok(entries) = fs::read_dir(&scan_dir) {
         let mut safetensors: Vec<PathBuf> = Vec::new();
         for e in entries.flatten() {
@@ -238,6 +239,12 @@ pub(super) fn classify_local_dir(
             let Ok(meta) = fs::symlink_metadata(&p) else {
                 continue;
             };
+            if meta.is_dir() && !meta.file_type().is_symlink() {
+                if p.file_name().and_then(|s| s.to_str()) == Some("deployments") {
+                    has_deployments_dir = true;
+                }
+                continue;
+            }
             let is_valid_file = if meta.file_type().is_symlink() {
                 if allowed_symlink_roots.is_empty() {
                     false
@@ -282,18 +289,35 @@ pub(super) fn classify_local_dir(
         .is_some_and(|r| looks_like_flare_core_repo(r, dir.revision.as_deref().unwrap_or("")))
         || dir.dir_name.to_ascii_lowercase().contains("flare");
 
-    if is_cores_tier || has_flare_marker || (repo_looks_flare && first_safetensors.is_some()) {
+    if is_cores_tier
+        || has_flare_marker
+        || has_deployments_dir
+        || (repo_looks_flare && first_safetensors.is_some())
+    {
         ("flare_core", first_safetensors)
     } else if has_config_json {
         ("ignition_checkpoint", None)
     } else {
-        ("unknown", first_safetensors)
+        ("unknown", None)
     }
 }
 
 const FP_MAX_DEPTH: usize = 4;
 const FP_MAX_ENTRIES: usize = 4096;
+const FP_MAX_CACHE_ENTRIES: usize = 16_384;
 const FP_MAX_META_BYTES: u64 = 2 * 1024 * 1024;
+/// Large MoE checkpoints (`DeepSeek-V4.1`, `MiMo-V2.6`, `GLM-5.3`, `Qwen3.8`) carry
+/// `model.safetensors.index.json` files of 3–12 MiB, so `*.index.json` gets a 32 MiB cap
+/// while config/tokenizer JSONs stay at 2 MiB.
+const FP_MAX_INDEX_META_BYTES: u64 = 32 * 1024 * 1024;
+
+pub(super) fn fp_meta_byte_limit(rel: &str) -> u64 {
+    if rel.to_ascii_lowercase().ends_with(".index.json") {
+        FP_MAX_INDEX_META_BYTES
+    } else {
+        FP_MAX_META_BYTES
+    }
+}
 const FP_METADATA_FILES: &[&str] = &[
     "config.json",
     "model.safetensors.index.json",
@@ -582,6 +606,7 @@ pub fn compute_dir_fingerprint(dir: &Path) -> CoreFingerprint {
     let mut has_sidecar = false;
     let mut total_regular_bytes = 0u64;
     let mut visited = 0usize;
+    let mut cache_visited = 0usize;
 
     // Detect Hugging Face Hub cache repo (`models--<org>--<repo>/snapshots/<rev>/...`).
     let hf_hub_root = resolve_hf_hub_snapshot_root(dir);
@@ -620,10 +645,21 @@ pub fn compute_dir_fingerprint(dir: &Path) -> CoreFingerprint {
             continue;
         };
         for entry in entries.flatten() {
-            visited += 1;
-            if visited > FP_MAX_ENTRIES {
-                fp.scan_truncated = true;
-                break;
+            if in_cache {
+                // `.cache` (e.g. `.cache/huggingface/download/`) can hold thousands of lock and
+                // metadata files alongside the shards. Give it a separate budget so metadata
+                // noise never triggers `scan_truncated` once the shards are complete, while still
+                // counting `.incomplete`/`.part` markers with a bounded scan.
+                cache_visited += 1;
+                if cache_visited > FP_MAX_CACHE_ENTRIES {
+                    break;
+                }
+            } else {
+                visited += 1;
+                if visited > FP_MAX_ENTRIES {
+                    fp.scan_truncated = true;
+                    break;
+                }
             }
             let path = entry.path();
             let Ok(meta) = fs::symlink_metadata(&path) else {
@@ -670,7 +706,9 @@ pub fn compute_dir_fingerprint(dir: &Path) -> CoreFingerprint {
                 }
                 if name == ".cache" || in_cache {
                     if depth >= FP_MAX_DEPTH {
-                        fp.scan_truncated = true;
+                        if !in_cache {
+                            fp.scan_truncated = true;
+                        }
                         continue;
                     }
                     stack.push((path, rel, depth + 1, true));
@@ -740,10 +778,10 @@ pub fn compute_dir_fingerprint(dir: &Path) -> CoreFingerprint {
         .iter()
         .find(|(rel, _, _)| rel == "model.safetensors.index.json")
     {
-        match read_bounded_file(idx_path, FP_MAX_META_BYTES) {
+        match read_bounded_file(idx_path, FP_MAX_INDEX_META_BYTES) {
             Some((_, true)) => {
                 fp.incomplete_reasons
-                    .push("model.safetensors.index.json exceeds 2 MiB metadata limit".to_owned());
+                    .push("model.safetensors.index.json exceeds 32 MiB metadata limit".to_owned());
             }
             Some((bytes, false)) => match serde_json::from_slice::<Value>(&bytes) {
                 Ok(doc) => {
@@ -862,7 +900,7 @@ pub fn compute_dir_fingerprint(dir: &Path) -> CoreFingerprint {
                 h.update((rel.len() as u64).to_le_bytes());
                 h.update(rel.as_bytes());
                 h.update([0u8]);
-                match read_bounded_file(path, FP_MAX_META_BYTES) {
+                match read_bounded_file(path, fp_meta_byte_limit(rel)) {
                     Some((bytes, false)) => {
                         h.update(b"D");
                         h.update((bytes.len() as u64).to_le_bytes());
@@ -922,10 +960,50 @@ impl ScannedInventoryItem {
 
 pub(super) struct OrbitMatrixRow {
     pub(super) display_name: String,
+    /// Resolved parent model/core name when the cache entry maps to a known saved group or
+    /// local core directory (`deployments/<hash>/...`).
+    pub(super) parent_model: Option<String>,
     pub(super) per_node: BTreeMap<String, Value>,
     pub(super) saved_groups: Vec<String>,
     /// Per-node `(bytes, verified, shard_fingerprint)` across reachable nodes.
     pub(super) node_stats: BTreeMap<String, (u64, bool, Option<String>)>,
+}
+
+fn format_human_bytes(bytes: u64) -> String {
+    const KIB: f64 = 1024.0;
+    const MIB: f64 = 1024.0 * 1024.0;
+    const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
+    let b = bytes as f64;
+    if b >= GIB {
+        format!("{:.1} GiB", b / GIB)
+    } else if b >= MIB {
+        format!("{:.1} MiB", b / MIB)
+    } else if b >= KIB {
+        format!("{:.1} KiB", b / KIB)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+fn format_per_node_bytes(row: &OrbitMatrixRow) -> String {
+    let mut entries: Vec<String> = row
+        .node_stats
+        .iter()
+        .map(|(node, (bytes, _, _))| format!("{node}: {}", format_human_bytes(*bytes)))
+        .collect();
+    if entries.is_empty() {
+        entries = row
+            .per_node
+            .iter()
+            .map(|(node, v)| {
+                format!(
+                    "{node}: {}",
+                    format_human_bytes(v["bytes"].as_u64().unwrap_or(0))
+                )
+            })
+            .collect();
+    }
+    entries.join(", ")
 }
 
 pub(super) struct OrbitCoreMatch {
@@ -968,7 +1046,15 @@ pub(super) fn analyze_orbit_consistency(
             reasons.push("shard file list missing on some nodes".to_owned());
         }
         if distinct_bytes.len() > 1 {
-            reasons.push("cached byte size differs across nodes".to_owned());
+            let sizes = format_per_node_bytes(row);
+            let parent = row
+                .parent_model
+                .as_deref()
+                .map(|p| format!(" for {p}"))
+                .unwrap_or_default();
+            reasons.push(format!(
+                "cached byte size differs across nodes{parent} ({sizes})"
+            ));
         }
         if any_verified && any_unverified {
             reasons.push("verification state differs across nodes (some unverified)".to_owned());
@@ -1105,6 +1191,21 @@ pub async fn get_storage_inventory(app: &App) -> Value {
     let mut matrix: BTreeMap<String, OrbitMatrixRow> = BTreeMap::new();
     let mut incomplete_items: Vec<Value> = Vec::new();
 
+    // Resolve deployment hash segments (`deployments/<hash>/...`) back to a local parent
+    // core directory name when one exists in cold storage or the local NVMe cores directory.
+    let mut deployment_hash_to_name: BTreeMap<String, String> = BTreeMap::new();
+    for item in cold_items.iter().chain(local_core_items.iter()) {
+        if let Ok(entries) = fs::read_dir(item.dir.path.join("deployments")) {
+            for e in entries.flatten() {
+                if let Some(hash) = e.file_name().to_str() {
+                    deployment_hash_to_name
+                        .entry(hash.to_owned())
+                        .or_insert_with(|| item.dir.dir_name.clone());
+                }
+            }
+        }
+    }
+
     if let Some(cores_doc) = &orbit_cores {
         for node in &cores_doc.nodes {
             let used_bytes: u64 = node.cores.iter().map(|c| c.bytes).sum();
@@ -1130,14 +1231,37 @@ pub async fn get_storage_inventory(app: &App) -> Value {
                             .collect()
                     })
                     .unwrap_or_default();
+                let parent_model = {
+                    if let Some(hit) = c.files.iter().find_map(|f| {
+                        let mut parts = f.name.split('/');
+                        while let Some(seg) = parts.next() {
+                            if seg == "deployments" {
+                                return parts
+                                    .next()
+                                    .and_then(|hash| deployment_hash_to_name.get(hash).cloned());
+                            }
+                        }
+                        None
+                    }) {
+                        Some(hit)
+                    } else if !saved_groups.is_empty() {
+                        Some(saved_groups.join(", "))
+                    } else {
+                        None
+                    }
+                };
                 let entry = matrix
                     .entry(c.name.clone())
                     .or_insert_with(|| OrbitMatrixRow {
                         display_name: display_name.clone(),
+                        parent_model: parent_model.clone(),
                         per_node: BTreeMap::new(),
                         saved_groups: Vec::new(),
                         node_stats: BTreeMap::new(),
                     });
+                if entry.parent_model.is_none() {
+                    entry.parent_model = parent_model;
+                }
                 entry.per_node.insert(
                     node.name.clone(),
                     json!({
@@ -1209,6 +1333,7 @@ pub async fn get_storage_inventory(app: &App) -> Value {
             cross_node_mismatches.push(json!({
                 "core": core_key,
                 "display_name": row.display_name,
+                "parent_model": row.parent_model,
                 "nodes": node_names,
                 "reasons": mismatch_reasons,
                 "per_node": row.per_node,
@@ -1230,6 +1355,7 @@ pub async fn get_storage_inventory(app: &App) -> Value {
         by_core.push(json!({
             "name": core_key,
             "display_name": row.display_name,
+            "parent_model": row.parent_model,
             "nodes": node_names,
             "per_node": row.per_node,
             "saved_groups": row.saved_groups,

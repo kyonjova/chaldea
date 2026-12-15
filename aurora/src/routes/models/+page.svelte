@@ -6,6 +6,8 @@
 		ArrowRightLeft,
 		CheckCircle2,
 		Copy,
+		Eye,
+		EyeOff,
 		Play,
 		Plus,
 		Radio,
@@ -13,6 +15,7 @@
 		Router,
 		Search,
 		Square,
+		Star,
 		Terminal,
 		Trash2,
 		Undo2,
@@ -23,6 +26,7 @@
 	import CommandBuilderModal from '$lib/components/CommandBuilderModal.svelte';
 	import PaginationBar from '$lib/components/PaginationBar.svelte';
 	import StatusBadge from '$lib/components/StatusBadge.svelte';
+	import { browser } from '$app/env';
 	import { apiDelete, apiPost, fetchJsonOrNull } from '$lib/api';
 	import { fmtTps } from '$lib/format';
 	import { cluster } from '$lib/stores/cluster.svelte';
@@ -52,6 +56,55 @@
 	let modelPage = $state(1);
 	let modelPageSize = $state(12);
 
+	// Persisted favorites (pin to top) and compact "hidden" eye toggle state.
+	const PIN_STORAGE_KEY = 'chaldea-model-pins';
+	const HIDDEN_STORAGE_KEY = 'chaldea-model-hidden';
+	let pinnedNames = $state<string[]>([]);
+	let hiddenNames = $state<string[]>([]);
+
+	function readStoredList(key: string): string[] {
+		if (!browser) return [];
+		try {
+			const raw = localStorage.getItem(key);
+			if (!raw) return [];
+			const parsed: unknown = JSON.parse(raw);
+			return Array.isArray(parsed) ? parsed.filter((x): x is string => typeof x === 'string') : [];
+		} catch {
+			return [];
+		}
+	}
+
+	function writeStoredList(key: string, values: string[]) {
+		if (!browser) return;
+		try {
+			localStorage.setItem(key, JSON.stringify(values));
+		} catch {
+			// Ignore storage quota / privacy-mode errors.
+		}
+	}
+
+	function isPinned(name: string): boolean {
+		return pinnedNames.includes(name);
+	}
+
+	function isHidden(name: string): boolean {
+		return hiddenNames.includes(name);
+	}
+
+	function togglePin(name: string) {
+		pinnedNames = isPinned(name)
+			? pinnedNames.filter((n) => n !== name)
+			: [...pinnedNames, name];
+		writeStoredList(PIN_STORAGE_KEY, pinnedNames);
+	}
+
+	function toggleHidden(name: string) {
+		hiddenNames = isHidden(name)
+			? hiddenNames.filter((n) => n !== name)
+			: [...hiddenNames, name];
+		writeStoredList(HIDDEN_STORAGE_KEY, hiddenNames);
+	}
+
 	let hotswapAllowedSet = $derived(
 		new Set(
 			gateway?.openai?.enabled && gateway.openai.hotswap?.enabled
@@ -78,6 +131,8 @@
 		});
 		const sorted = [...list];
 		sorted.sort((a, b) => {
+			const pinDiff = Number(isPinned(b.name)) - Number(isPinned(a.name));
+			if (pinDiff !== 0) return pinDiff;
 			if (modelSort === 'name') return a.name.localeCompare(b.name);
 			if (modelSort === 'tp') {
 				return b.nodes.length - a.nodes.length || a.name.localeCompare(b.name);
@@ -111,6 +166,8 @@
 	});
 
 	onMount(() => {
+		pinnedNames = readStoredList(PIN_STORAGE_KEY);
+		hiddenNames = readStoredList(HIDDEN_STORAGE_KEY);
 		const sp = page.url.searchParams;
 		const coreParam = sp.get('core');
 		if (coreParam) {
@@ -675,6 +732,96 @@
 				{@const opActive = cluster.operation?.state === 'running'}
 				{@const deletingIn = pendingDeletes[g.name]}
 
+				{#if isHidden(g.name) && !isRunning}
+					<!-- Compact hidden row (auto-expands while running so it can always be observed/stopped) -->
+					<article
+						class="cockpit-card flex min-w-0 items-center justify-between gap-2 overflow-hidden px-3 py-2 transition {deletingIn ? 'opacity-75' : ''}"
+						style="border-color: {deletingIn
+							? 'var(--c-crimson)'
+							: 'color-mix(in srgb, var(--c-border) 35%, transparent)'}"
+					>
+						<div class="flex min-w-0 flex-1 items-center gap-2 overflow-hidden">
+							<button
+								type="button"
+								class="inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-md transition hover:bg-white/10"
+								style="color: {isPinned(g.name) ? 'var(--c-amber)' : 'var(--c-muted)'}"
+								title={isPinned(g.name) ? 'Unpin favorite' : 'Pin favorite to top'}
+								aria-label={isPinned(g.name) ? `Unpin ${g.name}` : `Pin ${g.name}`}
+								onclick={() => togglePin(g.name)}
+							>
+								<Star class="h-3.5 w-3.5" fill={isPinned(g.name) ? 'currentColor' : 'none'} />
+							</button>
+							<h2 class="truncate font-mono text-xs font-bold" style="color: var(--c-text)">{g.name}</h2>
+							<span
+								class="shrink-0 rounded px-1.5 py-0.5 font-mono text-[10px] font-semibold uppercase"
+								style="background: var(--c-bg); color: var(--c-muted)"
+							>
+								Stopped
+							</span>
+							{#if g.model}
+								<span class="truncate text-xs" style="color: var(--c-subtext)">{g.model}</span>
+							{/if}
+							<span class="cockpit-pill shrink-0 px-1.5 py-0.5 font-mono text-[10px]" style="color: var(--c-cyan)">
+								TP{g.nodes.length}
+							</span>
+						</div>
+						<div class="flex shrink-0 items-center gap-1">
+							{#if confirmDeleteGroup === g.name}
+								<button
+									type="button"
+									class="inline-flex h-7 items-center gap-1 rounded-lg border px-2 text-[11px] font-semibold transition hover:bg-white/5"
+									style="border-color: var(--c-crimson); background: color-mix(in srgb, var(--c-crimson) 18%, transparent); color: var(--c-crimson)"
+									onclick={() => scheduleDelete(g.name)}
+									title="Confirm removal in 5 seconds"
+								>
+									<Trash2 class="h-3 w-3" />
+									{deletingIn ? `${deletingIn}s` : 'Delete?'}
+								</button>
+								<button
+									type="button"
+									class="inline-flex h-7 w-7 items-center justify-center rounded-lg border transition hover:bg-white/5"
+									style="border-color: var(--c-border); color: var(--c-subtext)"
+									aria-label="Cancel delete"
+									onclick={() => (confirmDeleteGroup = null)}
+								>
+									<X class="h-3 w-3" />
+								</button>
+							{:else if deletingIn}
+								<button
+									type="button"
+									class="inline-flex h-7 items-center gap-1 rounded-lg border px-2 text-[11px] font-semibold transition hover:bg-white/10"
+									style="border-color: var(--c-ok); color: var(--c-ok)"
+									onclick={() => undoDelete(g.name)}
+									title="Undo removal"
+								>
+									<Undo2 class="h-3 w-3" />
+									{deletingIn}s
+								</button>
+							{:else}
+								<button
+									type="button"
+									class="inline-flex h-7 items-center gap-1 rounded-lg border px-2 text-[11px] transition hover:bg-white/5"
+									style="border-color: color-mix(in srgb, var(--c-border) 45%, transparent); color: var(--c-muted)"
+									onclick={() => scheduleDelete(g.name)}
+									title="Remove saved group via flare orbit rm"
+									aria-label="Remove {g.name}"
+								>
+									<Trash2 class="h-3 w-3" />
+								</button>
+							{/if}
+							<button
+								type="button"
+								class="inline-flex h-7 w-7 items-center justify-center rounded-lg transition hover:bg-white/10"
+								style="color: var(--c-muted)"
+								title="Show model card"
+								aria-label={`Show ${g.name}`}
+								onclick={() => toggleHidden(g.name)}
+							>
+								<EyeOff class="h-3.5 w-3.5" />
+							</button>
+						</div>
+					</article>
+				{:else}
 				<article
 					class="cockpit-card flex min-w-0 flex-col gap-3 overflow-hidden p-3.5 transition sm:p-4 {deletingIn ? 'opacity-75' : ''}"
 					style="border-color: {deletingIn
@@ -687,6 +834,16 @@
 						<!-- Group Identity & Metadata -->
 						<div class="min-w-0 flex-1 space-y-1.5">
 							<div class="flex flex-wrap items-center gap-2">
+								<button
+									type="button"
+									class="inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-md transition hover:bg-white/10"
+									style="color: {isPinned(g.name) ? 'var(--c-amber)' : 'var(--c-muted)'}"
+									title={isPinned(g.name) ? 'Unpin favorite' : 'Pin favorite to top'}
+									aria-label={isPinned(g.name) ? `Unpin ${g.name}` : `Pin ${g.name}`}
+									onclick={() => togglePin(g.name)}
+								>
+									<Star class="h-3.5 w-3.5" fill={isPinned(g.name) ? 'currentColor' : 'none'} />
+								</button>
 								<span
 									class="h-2.5 w-2.5 shrink-0 rounded-full"
 									style="background: {isServing
@@ -705,6 +862,24 @@
 										Hotswap
 									</StatusBadge>
 								{/if}
+								<button
+									type="button"
+									class="inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-md transition hover:bg-white/10"
+									style="color: {isHidden(g.name) ? 'var(--c-accent)' : 'var(--c-muted)'}; opacity: {isHidden(g.name) ? 1 : 0.55}"
+									title={isHidden(g.name)
+										? 'Show full model card'
+										: isRunning
+											? 'Hide card once stopped (auto-expands while running)'
+											: 'Hide into compact row'}
+									aria-label={isHidden(g.name) ? `Show ${g.name}` : `Hide ${g.name}`}
+									onclick={() => toggleHidden(g.name)}
+								>
+									{#if isHidden(g.name)}
+										<EyeOff class="h-3.5 w-3.5" />
+									{:else}
+										<Eye class="h-3.5 w-3.5" />
+									{/if}
+								</button>
 
 								{#if isRunning}
 									<span
@@ -865,6 +1040,7 @@
 						</div>
 					</div>
 				</article>
+				{/if}
 			{/each}
 		</div>
 		<PaginationBar

@@ -3,13 +3,22 @@
 		AlertTriangle,
 		ArrowRightLeft,
 		CheckCircle2,
+		ChevronDown,
+		ChevronRight,
 		Database,
 		Download,
 		HardDrive,
-		Square
+		Square,
+		Terminal,
+		X
 	} from '@lucide/svelte';
 	import { autoScroll } from '$lib/actions/autoScroll';
-	import { fmtBytes } from '$lib/format';
+	import {
+		fmtEta,
+		isDownloadCardVisible,
+		parseDownloadProgress
+	} from '$lib/downloadProgress';
+	import { fmtBytes, fmtRateBps } from '$lib/format';
 	import type {
 		CoreCatalogResponse,
 		DownloadJob,
@@ -44,6 +53,70 @@
 	} = $props();
 
 	let invDiag = $derived(inventoryData?.diagnostics ?? null);
+	let showRawLog = $state(false);
+	let dismissedId = $state<number | null>(null);
+	let clockNow = $state(Date.now());
+	let liveRateBps = $state<number | null>(null);
+	let liveRateJobId = $state<number | null>(null);
+	let lastRateSample: { jobId: number; bytes: number; at: number } | null = null;
+
+	let progress = $derived(parseDownloadProgress(currentDl?.log));
+	let cardVisible = $derived.by(() => {
+		void clockNow;
+		return isDownloadCardVisible(currentDl, clockNow, dismissedId);
+	});
+	let effectiveRateBps = $derived(
+		liveRateJobId === currentDl?.id && liveRateBps != null ? liveRateBps : progress.rateBps
+	);
+	let rateLabel = $derived.by(() => {
+		if (effectiveRateBps != null && effectiveRateBps > 0) return fmtRateBps(effectiveRateBps);
+		return progress.rateText;
+	});
+	let etaLabel = $derived(fmtEta(progress.etaSeconds));
+
+	// Measure live transfer rate from byte-progress deltas when tqdm doesn't report speed.
+	$effect(() => {
+		const job = currentDl;
+		const bytes = progress.bytesDone;
+		if (!job || job.state !== 'running' || bytes == null) {
+			lastRateSample = null;
+			return;
+		}
+		const at = Date.now();
+		const prev = lastRateSample;
+		if (prev && prev.jobId === job.id && at > prev.at && bytes > prev.bytes) {
+			const bps = ((bytes - prev.bytes) * 1000) / (at - prev.at);
+			liveRateBps = bps;
+			liveRateJobId = job.id;
+		}
+		lastRateSample = { jobId: job.id, bytes, at };
+	});
+
+	// Auto-hide the finished card exactly 5 minutes after `finished_at`.
+	$effect(() => {
+		const job = currentDl;
+		if (!job || job.state === 'running') {
+			clockNow = Date.now();
+			return;
+		}
+		if (!job.finished_at) return;
+		const remaining = 5 * 60 * 1000 - (Date.now() - job.finished_at);
+		if (remaining <= 0) {
+			clockNow = Date.now();
+			return;
+		}
+		const timer = setTimeout(() => {
+			clockNow = Date.now();
+		}, remaining + 50);
+		return () => clearTimeout(timer);
+	});
+
+	$effect(() => {
+		if (currentDl?.state === 'running' && currentDl.id !== dismissedId) {
+			// A new running job always resets any prior dismissal.
+			if (dismissedId !== null) dismissedId = null;
+		}
+	});
 	let hasDiagFindings = $derived(
 		(invDiag?.summary?.cross_node_mismatches ?? 0) > 0 ||
 			(invDiag?.summary?.incomplete_items ?? 0) > 0 ||
@@ -318,46 +391,138 @@
 	</section>
 {/if}
 
-<!-- Active Download / Push Job -->
-<section class="cockpit-card overflow-hidden">
-	<div
-		class="flex flex-wrap items-center justify-between gap-2 border-b px-4 py-3 text-xs"
-		style="border-color: color-mix(in srgb, var(--c-border) 40%, transparent)"
-	>
-		<div class="flex items-center gap-2 font-semibold">
-			<Download class="h-4 w-4" style="color: var(--c-accent)" />
-			<span>Active Download / Push</span>
-			{#if currentDl}
-				<span class="cockpit-pill px-2 py-0.5 font-mono text-[11px]" style="color: var(--c-cyan)">
-					{currentDl.mode} · {currentDl.state}
-				</span>
-			{/if}
+<!-- Active Download / Push Job (visible while running or for 5 minutes after finish) -->
+{#if currentDl && cardVisible}
+	{@const tierLabel = currentDl.target === 'cores'
+		? 'Local NVMe'
+		: currentDl.target === 'flare_cache'
+			? 'Flare Cache'
+			: currentDl.target === 'orbit_nodes'
+				? `Orbit Push · ${(currentDl.target_nodes ?? []).join(', ') || 'Spark nodes'}`
+				: 'Cold NFS'}
+	{@const logLines = currentDl.log ?? []}
+	<section class="cockpit-card overflow-hidden">
+		<div
+			class="flex flex-wrap items-center justify-between gap-2 border-b px-4 py-3 text-xs"
+			style="border-color: color-mix(in srgb, var(--c-border) 40%, transparent)"
+		>
+			<div class="flex min-w-0 flex-1 items-center gap-2 font-semibold">
+				<Download class="h-4 w-4 shrink-0" style="color: var(--c-accent)" />
+				<div class="min-w-0 flex-1">
+					<div class="flex flex-wrap items-center gap-2">
+						<span class="break-all font-mono text-sm font-bold" style="color: var(--c-text)">
+							{currentDl.repository}
+						</span>
+						<span class="cockpit-pill shrink-0 px-2 py-0.5 font-mono text-[11px]" style="color: var(--c-cyan)">
+							@{currentDl.revision}
+						</span>
+						<span class="cockpit-pill shrink-0 px-2 py-0.5 font-mono text-[11px]" style="color: var(--c-subtext)">
+							{currentDl.mode} · {currentDl.state}
+						</span>
+					</div>
+					<div class="mt-0.5 break-all font-mono text-[11px] font-normal" style="color: var(--c-muted)">
+						{tierLabel} · {currentDl.target_dir}
+					</div>
+				</div>
+			</div>
+			<div class="flex shrink-0 items-center gap-1.5">
+				{#if dlRunning}
+					<button
+						type="button"
+						class="inline-flex min-h-8 items-center gap-1 rounded-lg border px-2.5 text-xs font-semibold"
+						style="border-color: var(--c-crimson); color: var(--c-crimson)"
+						onclick={onCancelDownload}
+					>
+						<Square class="h-3 w-3" /> Cancel
+					</button>
+				{:else}
+					<button
+						type="button"
+						class="inline-flex h-8 w-8 items-center justify-center rounded-lg border transition hover:bg-white/10"
+						style="border-color: var(--c-border); color: var(--c-subtext)"
+						title="Dismiss finished download"
+						aria-label="Dismiss finished download"
+						onclick={() => (dismissedId = currentDl?.id ?? null)}
+					>
+						<X class="h-3.5 w-3.5" />
+					</button>
+				{/if}
+			</div>
 		</div>
-		{#if dlRunning}
+
+		<div class="space-y-2.5 border-b px-4 py-3" style="border-color: color-mix(in srgb, var(--c-border) 30%, transparent)">
+			{#if progress.fraction !== null || progress.percent !== null}
+				<div class="h-2.5 w-full overflow-hidden rounded-full" style="background: var(--c-bg)">
+					<div
+						class="h-full rounded-full transition-all duration-500"
+						style="width: {Math.max(2, Math.min(100, progress.percent ?? Math.round((progress.fraction ?? 0) * 100)))}%; background: {dlRunning ? 'var(--c-accent)' : 'var(--c-ok)'}"
+					></div>
+				</div>
+			{/if}
+			<div class="flex flex-wrap items-center gap-1.5 font-mono text-[11px]">
+				{#if progress.percent !== null}
+					<span class="cockpit-pill px-2 py-0.5 font-semibold" style="color: var(--c-accent)">
+						{progress.percent}%
+					</span>
+				{/if}
+				{#if progress.filesDone !== null && progress.filesTotal !== null}
+					<span class="cockpit-pill px-2 py-0.5" style="color: var(--c-cyan)">
+						files {progress.filesDone}/{progress.filesTotal}
+					</span>
+				{/if}
+				{#if progress.bytesDone !== null && progress.bytesTotal !== null}
+					<span class="cockpit-pill px-2 py-0.5" style="color: var(--c-subtext)">
+						{fmtBytes(progress.bytesDone, 1)} / {fmtBytes(progress.bytesTotal, 1)}
+					</span>
+				{/if}
+				{#if rateLabel}
+					<span class="cockpit-pill px-2 py-0.5" style="color: var(--c-ok)">
+						{rateLabel}
+					</span>
+				{/if}
+				{#if etaLabel}
+					<span class="cockpit-pill px-2 py-0.5" style="color: var(--c-amber)">
+						ETA {etaLabel}
+					</span>
+				{/if}
+				{#if !dlRunning && currentDl.error}
+					<span class="break-all" style="color: var(--c-crimson)">{currentDl.error}</span>
+				{/if}
+			</div>
+		</div>
+
+		<div>
 			<button
 				type="button"
-				class="inline-flex min-h-8 items-center gap-1 rounded-lg border px-2.5 text-xs font-semibold"
-				style="border-color: var(--c-crimson); color: var(--c-crimson)"
-				onclick={onCancelDownload}
+				class="flex w-full items-center justify-between px-4 py-2 text-left text-[11px] font-medium transition hover:bg-white/5"
+				style="color: var(--c-subtext)"
+				onclick={() => (showRawLog = !showRawLog)}
 			>
-				<Square class="h-3 w-3" /> Cancel
+				<span class="inline-flex items-center gap-1.5">
+					<Terminal class="h-3.5 w-3.5" style="color: var(--c-muted)" />
+					{showRawLog ? 'Hide' : 'Show'} Raw Log ({logLines.length} line{logLines.length === 1 ? '' : 's'})
+				</span>
+				{#if showRawLog}
+					<ChevronDown class="h-3.5 w-3.5" />
+				{:else}
+					<ChevronRight class="h-3.5 w-3.5" />
+				{/if}
 			</button>
-		{/if}
-	</div>
-
-	{#if currentDl}
-		<div
-			use:autoScroll={{ watch: currentDl.log?.length ?? 0, enabled: dlRunning }}
-			class="max-h-64 overflow-y-auto p-3.5 font-mono text-[11.5px] leading-relaxed"
-			style="background: var(--c-bg); color: var(--c-subtext)"
-		>
-			{#each currentDl.log ?? [] as line, i (i)}
-				<div class="py-0.5 break-all whitespace-pre-wrap">{line}</div>
-			{/each}
+			{#if showRawLog}
+				<div
+					use:autoScroll={{ watch: logLines.length, enabled: dlRunning }}
+					class="max-h-64 overflow-y-auto px-3.5 pb-3.5 font-mono text-[11.5px] leading-relaxed"
+					style="background: var(--c-bg); color: var(--c-subtext)"
+				>
+					{#each logLines as line, i (i)}
+						<div class="py-0.5 break-all whitespace-pre-wrap">{line}</div>
+					{/each}
+				</div>
+			{/if}
 		</div>
-	{:else}
-		<p class="p-6 text-center text-xs" style="color: var(--c-muted)">
-			No active downloads. Start one from the FLARE Cores or Ignition Recipes tab.
-		</p>
-	{/if}
-</section>
+	</section>
+{:else}
+	<section class="cockpit-card p-6 text-center text-xs" style="color: var(--c-muted)">
+		No active downloads. Start one from the FLARE Cores or Ignition Recipes tab.
+	</section>
+{/if}

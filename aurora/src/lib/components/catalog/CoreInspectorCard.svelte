@@ -7,7 +7,8 @@
 		Search,
 		ShieldAlert,
 		Sparkles,
-		Terminal
+		Terminal,
+		X
 	} from '@lucide/svelte';
 	import { apiGet } from '$lib/api';
 	import StatusBadge from '$lib/components/StatusBadge.svelte';
@@ -121,6 +122,9 @@
 	>
 		<input
 			bind:value={inspectUrl}
+			oninput={() => {
+				if (inspectError) inspectError = null;
+			}}
 			placeholder="local-inference-lab/DeepSeek-V4.1-Flash-1017-FLARE or https://huggingface.co/…"
 			class="min-h-11 flex-1 rounded-xl border px-3.5 font-mono text-xs outline-none sm:min-h-10"
 			style="background: var(--c-bg); border-color: var(--c-border); color: var(--c-text)"
@@ -137,8 +141,21 @@
 	</form>
 
 	{#if inspectError}
-		<div class="rounded-xl border p-3 text-xs" style="border-color: var(--c-crimson); color: var(--c-crimson)">
-			{inspectError}
+		<div
+			class="flex items-start justify-between gap-2 rounded-xl border p-3 text-xs"
+			style="border-color: var(--c-crimson); color: var(--c-crimson)"
+		>
+			<span class="min-w-0 flex-1 break-words">{inspectError}</span>
+			<button
+				type="button"
+				class="inline-flex h-5 w-5 shrink-0 items-center justify-center rounded-md transition hover:bg-white/10"
+				style="color: var(--c-crimson)"
+				title="Dismiss error"
+				aria-label="Dismiss inspect error"
+				onclick={() => (inspectError = null)}
+			>
+				<X class="h-3.5 w-3.5" />
+			</button>
 		</div>
 	{/if}
 

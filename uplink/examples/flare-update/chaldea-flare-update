@@ -87,6 +87,13 @@ validate_sha() {
   fi
 }
 
+normalize_git_url() {
+  local u="$1"
+  u="${u%/}"
+  u="${u%.git}"
+  printf '%s\n' "$u"
+}
+
 sync_git_repo() {
   local label="$1" dir="$2" url="$3" branch="$4" pinned_sha="$5" clean_dirty="$6"
   if ! git -C "$dir" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
@@ -108,23 +115,34 @@ sync_git_repo() {
     fi
   fi
 
-  if git -C "$dir" remote get-url chaldea-target >/dev/null 2>&1; then
-    git -C "$dir" remote set-url chaldea-target "$url"
-  else
-    git -C "$dir" remote add chaldea-target "$url"
+  # When the target URL matches the repo's `origin`, fetch from `origin` so `git status`
+  # stays cleanly synced with `origin/<branch>`; reserve `chaldea-target` for fork overrides.
+  local fetch_remote="chaldea-target"
+  local origin_url=""
+  if origin_url="$(git -C "$dir" remote get-url origin 2>/dev/null)"; then
+    if [ "$(normalize_git_url "$origin_url")" = "$(normalize_git_url "$url")" ]; then
+      fetch_remote="origin"
+    fi
+  fi
+  if [ "$fetch_remote" = "chaldea-target" ]; then
+    if git -C "$dir" remote get-url chaldea-target >/dev/null 2>&1; then
+      git -C "$dir" remote set-url chaldea-target "$url"
+    else
+      git -C "$dir" remote add chaldea-target "$url"
+    fi
   fi
 
-  echo "[flare-update] === Fetching $label ($url @ $branch) ==="
-  git -C "$dir" fetch --prune chaldea-target "$branch"
+  echo "[flare-update] === Fetching $label ($url @ $branch) via $fetch_remote ==="
+  git -C "$dir" fetch --prune "$fetch_remote" "$branch"
 
   if [ -n "$pinned_sha" ]; then
     if ! git -C "$dir" cat-file -e "${pinned_sha}^{commit}" 2>/dev/null; then
-      git -C "$dir" fetch chaldea-target "$pinned_sha"
+      git -C "$dir" fetch "$fetch_remote" "$pinned_sha"
     fi
     echo "[flare-update] checking out pinned $label commit $pinned_sha on branch $branch"
     git -C "$dir" switch -C "$branch" "$pinned_sha"
   else
-    git -C "$dir" switch -C "$branch" --track "chaldea-target/$branch"
+    git -C "$dir" switch -C "$branch" --track "$fetch_remote/$branch"
   fi
 }
 

@@ -139,6 +139,10 @@ class MockCluster {
 	private maintSubscribers = new Set<(ev: { event: 'state' | 'line' | 'cleared'; data: unknown }) => void>();
 	private orcaVersion = '0.1.8';
 	private readonly orcaLatestVersion = '0.1.9';
+	private hfVersion = '2.3.0';
+	private readonly hfLatestVersion = '2.6.0';
+	private astrolabeVersion = '0.1.6';
+	private readonly astrolabeLatestVersion = '0.1.6';
 	private auditEntries: AuditEntry[] = [];
 	private auditSubscribers = new Set<(entry: AuditEntry) => void>();
 	private customGroups: MockGroupDef[] = [...GROUP_DEFS];
@@ -1460,11 +1464,15 @@ class MockCluster {
 						program: 'astrolabe',
 						installed: true,
 						resolved_path: '/home/operator/.local/bin/astrolabe',
-						version: 'astrolabe 0.1.6',
+						version: `astrolabe ${this.astrolabeVersion}`,
 						check: 'github_release',
-						latest: check ? 'v0.1.6' : null,
-						update_available: check ? false : null,
-						upgradeable: false
+						latest: check ? `v${this.astrolabeLatestVersion}` : null,
+						update_available: check ? this.astrolabeVersion !== this.astrolabeLatestVersion : null,
+						upgradeable: false,
+						upgrade_hint:
+							check && this.astrolabeVersion !== this.astrolabeLatestVersion
+								? 'cargo install --git https://github.com/original-el8/astrolabe --force'
+								: null
 					},
 					{
 						name: 'hf',
@@ -1472,11 +1480,11 @@ class MockCluster {
 						program: 'hf',
 						installed: true,
 						resolved_path: '/home/operator/.local/bin/hf',
-						version: 'version: 2.3.0',
+						version: `version: ${this.hfVersion}`,
 						check: 'pypi',
-						latest: check ? '2.6.0' : null,
-						update_available: check ? true : null,
-						upgradeable: false
+						latest: check ? this.hfLatestVersion : null,
+						update_available: check ? this.hfVersion !== this.hfLatestVersion : null,
+						upgradeable: true
 					},
 					{
 						name: 'corona',
@@ -1526,6 +1534,52 @@ class MockCluster {
 					prev === next
 						? `:: orca-server (${next}) is already up to date — nothing to do.`
 						: `:: Fetching orca-server ${next} (linux-arm64)...\n:: Updated orca-server to ${next}; orca-server.service left stopped (on-demand mode).`
+			});
+		}
+
+		if (subpath === 'tools/hf/upgrade' && method === 'POST') {
+			const prev = this.hfVersion;
+			const next = this.hfLatestVersion;
+			this.hfVersion = next;
+			this.pushAudit({
+				category: 'maintenance',
+				event: 'tool_upgraded',
+				tool: 'hf',
+				key: 'operator',
+				previous_version: prev,
+				new_version: next
+			});
+			return jsonRes({
+				tool: 'hf',
+				previous_version: `version: ${prev}`,
+				new_version: `version: ${next}`,
+				output:
+					prev === next
+						? `Resolved ${next} packages; nothing to upgrade.`
+						: `Resolved ${next} packages\nInstalled ${next}`
+			});
+		}
+
+		if (subpath === 'tools/astrolabe/upgrade' && method === 'POST') {
+			const prev = this.astrolabeVersion;
+			const next = this.astrolabeLatestVersion;
+			this.astrolabeVersion = next;
+			this.pushAudit({
+				category: 'maintenance',
+				event: 'tool_upgraded',
+				tool: 'astrolabe',
+				key: 'operator',
+				previous_version: prev,
+				new_version: next
+			});
+			return jsonRes({
+				tool: 'astrolabe',
+				previous_version: `astrolabe ${prev}`,
+				new_version: `astrolabe ${next}`,
+				output:
+					prev === next
+						? 'Package `astrolabe` is already up to date'
+						: `Installed astrolabe ${next}`
 			});
 		}
 

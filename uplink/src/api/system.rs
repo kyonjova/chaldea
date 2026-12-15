@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use crate::keys::KeyScope;
 
-use axum::extract::{Extension, Query, State};
+use axum::extract::{Extension, Path, Query, State};
 use axum::http::{StatusCode, header};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
@@ -311,6 +311,44 @@ pub(super) async fn upgrade_orca_server(
             ApiError(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "orca-server upgrade task terminated unexpectedly".into(),
+            )
+        })?
+        .map_err(|(code, msg)| ApiError(code, msg))?;
+    Ok(Json(json!(result)))
+}
+
+/// Trigger an allowlisted non-interactive upgrade for `hf` or `astrolabe` (`Admin` scope).
+pub(super) async fn upgrade_companion_tool(
+    State(app): State<Arc<App>>,
+    Extension(KeyName(key)): Extension<KeyName>,
+    Path(name): Path<String>,
+) -> Result<Json, ApiError> {
+    let app_bg = app.clone();
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    tokio::spawn(async move {
+        let res = tools::upgrade_tool(&app_bg.config, &app_bg.tool_cache, &name).await;
+        if let Ok(ref result) = res {
+            app_bg
+                .record_audit(
+                    "maintenance",
+                    json!({
+                        "event": "tool_upgraded",
+                        "tool": result.tool,
+                        "key": key,
+                        "previous_version": result.previous_version,
+                        "new_version": result.new_version,
+                    }),
+                )
+                .await;
+        }
+        let _ = tx.send(res);
+    });
+    let result = rx
+        .await
+        .map_err(|_| {
+            ApiError(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "tool upgrade task terminated unexpectedly".into(),
             )
         })?
         .map_err(|(code, msg)| ApiError(code, msg))?;

@@ -8,6 +8,7 @@
 		Boxes,
 		Cpu,
 		Database,
+		Download,
 		Gauge,
 		LogOut,
 		Menu,
@@ -21,6 +22,7 @@
 	import { apiPost } from '$lib/api';
 	import { cluster } from '$lib/stores/cluster.svelte';
 	import { fmtTps } from '$lib/format';
+	import { parseDownloadProgress } from '$lib/downloadProgress';
 	import ThemePickerModal from '$lib/components/ThemePickerModal.svelte';
 	import LogsDrawer from '$lib/components/LogsDrawer.svelte';
 	import ConfirmActionModal from '$lib/components/ConfirmActionModal.svelte';
@@ -261,6 +263,26 @@
 							<span class="h-1.5 w-1.5 animate-pulse rounded-full" style="background: var(--c-amber)"></span>
 							<span class="capitalize">{cluster.operation.phase ?? cluster.operation.kind}</span>
 						</button>
+					{/if}
+
+					{#if cluster.activeDownload?.state === 'running'}
+						{@const dl = cluster.activeDownload}
+						{@const dlProgress = parseDownloadProgress(dl.log)}
+						<a
+							href="/catalog?tab=downloads"
+							class="cockpit-pill hidden items-center gap-1.5 px-2.5 py-1 text-xs font-medium sm:inline-flex"
+							style="border-color: var(--c-cyan); color: var(--c-cyan)"
+							title={`Active download: ${dl.repository}@${dl.revision}${dlProgress.percent != null ? ` (${dlProgress.percent}%)` : ''}`}
+						>
+							<Download class="h-3 w-3" />
+							<span class="max-w-[120px] truncate font-mono">{dl.repository.split('/').pop() ?? dl.repository}</span>
+							{#if dlProgress.percent != null}
+								<span class="tabular font-mono font-semibold">{dlProgress.percent}%</span>
+							{/if}
+							{#if dlProgress.rateText}
+								<span style="color: var(--c-muted)">{dlProgress.rateText}</span>
+							{/if}
+						</a>
 					{/if}
 				</div>
 

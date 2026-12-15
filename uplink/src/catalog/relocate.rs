@@ -444,6 +444,23 @@ pub(super) async fn relocate_local_core_with_bins(
             "refusing to relocate path outside cores_dir".into(),
         ));
     }
+    // Refuse to relocate a directory that is actively being written by a download/push job.
+    if !req.dry_run
+        && let Some(active) = app.catalog.active_download()
+    {
+        let same_dir = active.dir_name == req.dir_name
+            || active.target_dir == src
+            || tokio::fs::canonicalize(&active.target_dir)
+                .await
+                .ok()
+                .is_some_and(|p| p == canon_src);
+        if same_dir {
+            return Err(CatalogError::Conflict(format!(
+                "cannot relocate '{}': download job {} is currently writing to it",
+                req.dir_name, active.id
+            )));
+        }
+    }
     // Pre-check FleetLease before running Orbit `ls` when confirming (final atomic acquisition
     // happens under `CatalogState.downloads` mutex right before spawning the background task).
     if !req.dry_run

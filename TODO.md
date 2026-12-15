@@ -20,7 +20,7 @@ stream. `chaldea top` provides a Corona-inspired multi-node terminal cockpit
 over Uplink with interactive model switching, auxiliary services, benchmarks,
 theme picker, cancellation, and live log streaming.
 
-255 Rust unit/integration tests and 21 Aurora Node server/client tests pass on the
+264 Rust unit/integration tests and 26 Aurora Node server/client tests pass on the
 development machine (control tests against `uplink/tests/fake-flare` with
 `FAKE_FLARE_STATE`). Core Uplink routes,
 TLS, 4-node NVML/SSH/RDMA telemetry, 4-node passwordless cache purge, TP4
@@ -129,7 +129,7 @@ Fleet Maintenance + Doctor/Tools/Audit/Config, and `Dockerfile` +
 
 ### `v1.1.1` Live-Cluster UX & Diagnostics Polish
 
-- [ ] **Pin favorite models & compact "hidden" eye toggle on `/models`:**
+- [x] **Pin favorite models & compact "hidden" eye toggle on `/models`:**
       - Add a star/pin toggle on each saved group card (persisted in
         `localStorage`) so pinned favorites always sort to the top.
       - Add a faded open/closed eye outline (`Eye` / `EyeOff`) to the right of
@@ -137,24 +137,24 @@ Fleet Maintenance + Doctor/Tools/Audit/Config, and `Dockerfile` +
         (`group  STOPPED  Model-Name  TP2  ...  [eye] [trash]`, omitting the
         Start button and extra metadata while keeping `:7979` hotswap fully
         active).
-- [ ] **Floating cursor tooltip on all Aurora uPlot charts (`TimeChart.svelte`):**
+- [x] **Floating cursor tooltip on all Aurora uPlot charts (`TimeChart.svelte`):**
       Add a lightweight cursor-following tooltip box (`setCursor` uPlot hook)
       next to the crosshair displaying timestamp + each series' live value at
       the cursor position (auto-flipping near chart edges).
-- [ ] **Allow Fleet HyperFlare updates while auxiliary services run
+- [x] **Allow Fleet HyperFlare updates while auxiliary services run
       (`flare_update/runner.rs`):** Gate `[flare_update]` only on running Flare
       models / active Ignition / benchmarks — do **not** block HyperFlare builds
       and `flare-agent` restarts on unrelated auxiliary services like
       `orca-server` (OS reboot/shutdown still checks auxiliary services).
-- [ ] **Keep `origin` remote synced on matching upstream HyperFlare updates
+- [x] **Keep `origin` remote synced on matching upstream HyperFlare updates
       (`examples/flare-update/chaldea-flare-update`):** When the target URL
       matches `origin`'s normalized URL, fetch directly from `origin` (reserving
       the separate `chaldea-target` remote for fork overrides) so `git status`
       stays up to date with `origin/main` instead of reporting "ahead by N commits".
-- [ ] **Catalog Hugging Face model-card hyperlinks:** Make repository names on
+- [x] **Catalog Hugging Face model-card hyperlinks:** Make repository names on
       FLARE Cores and Ignition Recipes cards clickable `<a target="_blank" rel="noopener noreferrer">`
       links directly to `https://huggingface.co/<org>/<repo>`.
-- [ ] **Rich Download Progress Bar & Collapsible Raw Log:** Show the active
+- [x] **Rich Download Progress Bar & Collapsible Raw Log:** Show the active
       downloading `repository` (+ `@revision` and target path/tier) prominently
       in the `Active Download / Push` card header, parse live progress (`files`,
       `%`, ETA, and throughput in MB/s or files/s) into a visual progress bar
@@ -162,21 +162,21 @@ Fleet Maintenance + Doctor/Tools/Audit/Config, and `Dockerfile` +
       download/push is running or within 5 minutes of completion (with a manual
       dismiss button), and surface a compact active-download progress pill when
       downloading.
-- [ ] **Dismissible Catalog Inspector Error (`catalog/+page.svelte`):** Clear
+- [x] **Dismissible Catalog Inspector Error (`catalog/+page.svelte`):** Clear
       the Paste-HF-Link Inspector error automatically when the user edits or
       clears the input box, and add an explicit `×` dismiss button so errors
       never stick until a hard refresh.
-- [ ] **MoE `model.safetensors.index.json` size cap & `scan truncated` fix
+- [x] **MoE `model.safetensors.index.json` size cap & `scan truncated` fix
       (`catalog/inventory.rs`):** Raise the metadata hash cap for
       `*.index.json` files (e.g., 32 MiB instead of 2 MiB) so large MoE
       checkpoints (`DeepSeek-V4.1`, `MiMo-V2.6`, `GLM-5.3`, `Qwen3.8`) are no
       longer falsely marked `Incomplete`, and avoid hitting `FP_MAX_ENTRIES` on
       large `.cache/huggingface/download/` metadata trees.
-- [ ] **Human-readable cross-Spark Mismatch diagnostics (`catalog/inventory.rs`):**
+- [x] **Human-readable cross-Spark Mismatch diagnostics (`catalog/inventory.rs`):**
       Resolve `deployments/<hash>/rank-N/graphs.safetensors` paths back to their
       parent model/core name where possible, and display exact per-node cached
       byte sizes (e.g., `spark-1: X MiB vs spark-3: Y MiB`) on mismatch alerts.
-- [ ] **Local NVMe core path resolution, steering-sidecar filtering & empty default
+- [x] **Local NVMe core path resolution, steering-sidecar filtering & empty default
       group name (`CommandBuilderModal.svelte`, `control/topology.rs`,
       `catalog/inventory.rs`):**
       - Use `item.promotable_core_path || item.path` for `local_cores_dir`
@@ -190,21 +190,21 @@ Fleet Maintenance + Doctor/Tools/Audit/Config, and `Dockerfile` +
         `CommandBuilderModal`.
       - Leave **Group Name** empty by default in `CommandBuilderModal` (instead
         of auto-filling truncated slugs like `glm-5-3-flash-fp4-local-`).
-- [ ] **Decouple plain `hf download` from `FleetLease` (`catalog/downloads.rs`):**
+- [x] **Decouple plain `hf download` from `FleetLease` (`catalog/downloads.rs`):**
       Stop holding the global `FleetLease` during controller-only `hf download`
       jobs so operators can still `start`, `stop`, `switch`, `hotswap`, and run
       `astrolabe` benchmarks while models download to disk (keep `FleetLease` on
       fabric-saturating `flare orbit push` / `relocate`, and keep direct
       active-download guards on `maintenance` reboots and `models/delete` for
       the active target directory).
-- [ ] **Companion Tools upgrade UX (`DoctorToolsPanel` & `tools.rs`):** Hide or
+- [x] **Companion Tools upgrade UX (`DoctorToolsPanel` & `tools.rs`):** Hide or
       dim/disable the `Upgrade` button on `orca-server` when
       `update_available === false` (already up to date), and add optional
       allowlisted one-click upgrade support for `astrolabe` and `hf` (CLI).
 
 ### Security Hardening, Verification Honesty & Maintainability (External Audit)
 
-- [ ] **Hardware-verification honesty in `README.md`:** Add an explicit
+- [x] **Hardware-verification honesty in `README.md`:** Add an explicit
       "Hardware Verification Status" note in `README.md` separating features
       validated on physical 4-Spark hardware from unit-tested features still
       awaiting a live hardware pass (Ignition Core Builder, `/v1/videos`
@@ -222,7 +222,7 @@ Fleet Maintenance + Doctor/Tools/Audit/Config, and `Dockerfile` +
       `ring` already in `Cargo.toml` against an embedded public key before
       extraction), and verify `install_dest` is owned by the current UID before
       overwriting an existing binary.
-- [ ] **Defense-in-depth `[[service]]` `log` path guard (`services.rs`):**
+- [x] **Defense-in-depth `[[service]]` `log` path guard (`services.rs`):**
       Reject `..` traversal segments, non-absolute paths, and sensitive paths
       (`~/.config/chaldea/`, `~/.ssh/`, `/etc/shadow`) in `ServiceConfig.log`,
       and reject `log`/`start`/`stop`/`pid_file` fields on HTTP `POST /api/services`

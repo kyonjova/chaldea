@@ -756,6 +756,7 @@ fn analyzes_orbit_cross_node_consistency_across_manifest_size_and_verification()
 
     let mut ok_row = OrbitMatrixRow {
         display_name: "model.safetensors".to_owned(),
+        parent_model: Some("drift-model".to_owned()),
         per_node: BTreeMap::new(),
         saved_groups: Vec::new(),
         node_stats: BTreeMap::new(),
@@ -794,6 +795,7 @@ fn analyzes_orbit_cross_node_consistency_across_manifest_size_and_verification()
 
     let mut missing_files_row = OrbitMatrixRow {
         display_name: "model.safetensors".to_owned(),
+        parent_model: None,
         per_node: BTreeMap::new(),
         saved_groups: Vec::new(),
         node_stats: BTreeMap::new(),
@@ -1575,4 +1577,212 @@ fn hf_hub_cache_layout_fingerprints_snapshots_and_skips_internal_dirs() {
     assert_eq!(fp_evil_root.metadata_files, 0);
 
     let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn large_index_json_and_hf_cache_noise_do_not_trigger_false_incomplete_or_truncated() {
+    let root = std::env::temp_dir().join(format!(
+        "chaldea-fp-moe-{}-{}",
+        std::process::id(),
+        now_millis()
+    ));
+    let _ = fs::remove_dir_all(&root);
+    let dir = root.join("moe-model");
+    fs::create_dir_all(&dir).unwrap();
+    // Index.json between 2 MiB and 32 MiB referencing valid shards must not be flagged.
+    let shard = "model-00001-of-00002.safetensors";
+    fs::write(
+        dir.join("model-00001-of-00002.safetensors"),
+        vec![1u8; 4096],
+    )
+    .unwrap();
+    fs::write(
+        dir.join("model-00002-of-00002.safetensors"),
+        vec![2u8; 4096],
+    )
+    .unwrap();
+    // Pad metadata to ~3 MiB with an inert value plus valid shard map entries.
+    let repeat = "x".repeat(3 * 1024 * 1024);
+    let index = format!(
+        r#"{{"metadata":{{"pad":"{repeat}"}},"weight_map":{{"a":"{shard}","b":"model-00002-of-00002.safetensors"}}}}"#
+    );
+    fs::write(dir.join("model.safetensors.index.json"), &index).unwrap();
+    let fp = compute_dir_fingerprint(&dir);
+    assert!(
+        !fp.incomplete,
+        "3 MiB index.json must be accepted under the 32 MiB cap: {:?}",
+        fp.incomplete_reasons
+    );
+    assert!(fp.fingerprint.is_some());
+
+    // Over-cap index (>32 MiB) is still flagged with the updated limit message.
+    let huge_dir = root.join("huge-index");
+    fs::create_dir_all(&huge_dir).unwrap();
+    fs::write(huge_dir.join("model.safetensors"), vec![1u8; 128]).unwrap();
+    let mut huge = String::from(r#"{"weight_map":{}}"#);
+    huge.push_str(&"y".repeat(33 * 1024 * 1024));
+    fs::write(huge_dir.join("model.safetensors.index.json"), &huge).unwrap();
+    let fp_huge = compute_dir_fingerprint(&huge_dir);
+    assert!(fp_huge.incomplete);
+    assert!(
+        fp_huge
+            .incomplete_reasons
+            .iter()
+            .any(|r| r.contains("32 MiB")),
+        "{:?}",
+        fp_huge.incomplete_reasons
+    );
+
+    // Large `.cache/huggingface/download/` metadata tree (thousands of files) must not cause
+    // `scan_truncated` when shards are complete, while `.incomplete` markers are still detected.
+    let cache_dir = root.join("cache-noisy");
+    let dl_cache = cache_dir.join(".cache/huggingface/download");
+    fs::create_dir_all(&dl_cache).unwrap();
+    fs::write(cache_dir.join("model.safetensors"), vec![3u8; 512]).unwrap();
+    for i in 0..5000 {
+        fs::write(dl_cache.join(format!("{i:05}.lock")), b"").unwrap();
+    }
+    let fp_cache = compute_dir_fingerprint(&cache_dir);
+    assert!(
+        !fp_cache.scan_truncated,
+        "cache metadata noise must not trigger scan truncation"
+    );
+    assert!(!fp_cache.incomplete);
+    assert!(fp_cache.fingerprint.is_some());
+
+    fs::write(dl_cache.join("shard.incomplete"), b"half").unwrap();
+    let fp_cache_partial = compute_dir_fingerprint(&cache_dir);
+    assert!(fp_cache_partial.incomplete);
+    assert!(
+        fp_cache_partial
+            .incomplete_reasons
+            .iter()
+            .any(|r| r.contains("partial/incomplete"))
+    );
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn classify_local_dir_marks_lone_safetensors_cold_dirs_unknown_without_promotable_path() {
+    let root = std::env::temp_dir().join(format!(
+        "chaldea-classify-{}-{}",
+        std::process::id(),
+        now_millis()
+    ));
+    let _ = fs::remove_dir_all(&root);
+    let steering = root.join("steering-lora");
+    fs::create_dir_all(&steering).unwrap();
+    fs::write(steering.join("lora.safetensors"), vec![0u8; 12_288]).unwrap();
+    let entry = LocalModelDir {
+        dir_name: "steering-lora".into(),
+        path: steering.clone(),
+        bytes: 12_288,
+        repository: None,
+        revision: None,
+        source: None,
+    };
+    let (kind, promotable) = super::inventory::classify_local_dir(&entry, false);
+    assert_eq!(kind, "unknown");
+    assert!(promotable.is_none());
+
+    // A genuine FLARE core directory (with deployments/ or publisher.json) still promotes.
+    let flare_marker = root.join("my-flare-core");
+    fs::create_dir_all(flare_marker.join("deployments")).unwrap();
+    fs::write(flare_marker.join("model.safetensors"), vec![0u8; 128]).unwrap();
+    let entry_marker = LocalModelDir {
+        dir_name: "my-flare-core".into(),
+        path: flare_marker,
+        bytes: 128,
+        repository: None,
+        revision: None,
+        source: None,
+    };
+    let (kind_marker, promotable_marker) =
+        super::inventory::classify_local_dir(&entry_marker, false);
+    assert_eq!(kind_marker, "flare_core");
+    assert!(
+        promotable_marker
+            .as_deref()
+            .is_some_and(|p| p.ends_with("model.safetensors"))
+    );
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn inventory_mismatch_details_include_parent_model_and_per_node_sizes() {
+    let dir = std::env::temp_dir().join(format!(
+        "chaldea-mismatch-human-{}-{}",
+        std::process::id(),
+        now_millis()
+    ));
+    let _ = fs::remove_dir_all(&dir);
+    let local_cores = dir.join("cores");
+    let deployment = local_cores.join("drift-model").join("deployments/hash123");
+    fs::create_dir_all(&deployment).unwrap();
+    fs::write(deployment.join("graphs.safetensors"), vec![0u8; 64]).unwrap();
+
+    let fake_bin = dir.join("fake-flare");
+    let script = r#"#!/bin/sh
+if [ "$1" = "orbit" ] && [ "$2" = "cores" ]; then
+  cat <<'EOF'
+{
+  "cluster": "sparks",
+  "nodes": [
+    {"name": "spark-0", "reachable": true, "cores": [
+      {"name": "drift-core", "files": [{"name": "deployments/hash123/rank-0/graphs.safetensors", "size": 432000000}], "verified": true, "bytes": 432000000}
+    ]},
+    {"name": "spark-1", "reachable": true, "cores": [
+      {"name": "drift-core", "files": [{"name": "deployments/hash123/rank-1/graphs.safetensors", "size": 417000000}], "verified": true, "bytes": 417000000}
+    ]}
+  ]
+}
+EOF
+  exit 0
+fi
+if [ "$1" = "orbit" ] && [ "$2" = "ls" ]; then
+  echo '{"cluster":"sparks","saved":[],"nodes":[]}'
+  exit 0
+fi
+exit 1
+"#;
+    fs::write(&fake_bin, script).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&fake_bin, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let mut keys = crate::keys::Keys::open(&dir).unwrap();
+    let _ = keys.create("ops").unwrap();
+    let mut cfg = crate::config::Config {
+        flare: fake_bin,
+        ..crate::config::Config::default()
+    };
+    cfg.catalog.cores_dir = Some(local_cores);
+    cfg.catalog.models_dir = dir.join("cold");
+    fs::create_dir_all(cfg.catalog.models_dir.clone()).unwrap();
+    let app = Arc::new(App::new(
+        cfg.clone(),
+        crate::flare::Flare::cli(cfg.flare.clone(), Some("sparks".into()), Vec::new()),
+        Arc::new(Store::new()),
+        keys,
+        None,
+        dir.join("state"),
+    ));
+    let inv = get_storage_inventory(&app).await;
+    let mm = &inv["diagnostics"]["cross_node_mismatches"][0];
+    assert_eq!(mm["parent_model"], "drift-model", "{mm}");
+    let reasons = mm["reasons"].as_array().unwrap();
+    let size_reason = reasons
+        .iter()
+        .find(|r| {
+            r.as_str()
+                .is_some_and(|s| s.contains("cached byte size differs"))
+        })
+        .expect("byte size mismatch reason");
+    let text = size_reason.as_str().unwrap();
+    assert!(text.contains("for drift-model"), "{text}");
+    assert!(text.contains("spark-0: 412.0 MiB"), "{text}");
+    assert!(text.contains("spark-1: 397.7 MiB"), "{text}");
+    let _ = fs::remove_dir_all(&dir);
 }
