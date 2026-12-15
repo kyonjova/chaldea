@@ -333,6 +333,35 @@ pub fn probe_orca_install_version(resolved_bin: &Path) -> Option<String> {
     None
 }
 
+/// Optional hint from a registered `[[service]]` entry so `orca-update-server` restarts and
+/// probes the exact systemd unit and `--bind` host/port configured on this host.
+#[derive(Clone, Debug, Default)]
+pub struct OrcaUpgradeHint {
+    pub unit: Option<String>,
+    pub host: Option<String>,
+    pub port: Option<u16>,
+}
+
+fn resolve_orca_bin_path(program: &Path) -> Option<PathBuf> {
+    if program.components().count() > 1 {
+        return program.is_file().then(|| program.to_path_buf());
+    }
+    if let Ok(env_link) = std::env::var("ORCA_BIN_LINK") {
+        let trimmed = env_link.trim();
+        if !trimmed.is_empty() {
+            let p = PathBuf::from(trimmed);
+            if p.is_file() {
+                return Some(p);
+            }
+        }
+    }
+    let local_bin = crate::util::home_dir().join(".local/bin/orca-ide");
+    if local_bin.is_file() {
+        return Some(local_bin);
+    }
+    find_on_path(program)
+}
+
 fn find_orca_updater() -> Option<PathBuf> {
     let local = crate::util::home_dir().join(".local/bin/orca-update-server");
     if local.is_file() {
@@ -344,9 +373,20 @@ fn find_orca_updater() -> Option<PathBuf> {
 /// Run the allowlisted `orca-update-server --yes` helper with bounded output and process-group
 /// timeout cleanup. Single-flight guarded via `ToolCache::orca_upgrading`.
 pub async fn upgrade_orca_server(
+    config: &Config,
     cache: &ToolCache,
+    service_hint: Option<OrcaUpgradeHint>,
 ) -> Result<ToolUpgradeResult, (axum::http::StatusCode, String)> {
     use axum::http::StatusCode;
+    let Some(orca_tool) = resolve_registry(config)
+        .into_iter()
+        .find(|t| t.name.eq_ignore_ascii_case("orca-server"))
+    else {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "orca-server companion tool is disabled in uplink.toml".to_owned(),
+        ));
+    };
     let Some(updater) = find_orca_updater() else {
         return Err((
             StatusCode::NOT_FOUND,
@@ -372,12 +412,36 @@ pub async fn upgrade_orca_server(
     }
     let _guard = ResetGuard(&cache.orca_upgrading);
 
-    let prev_ver = find_on_path(Path::new("orca-ide"))
+    let prev_ver = resolve_orca_bin_path(&orca_tool.program)
         .as_deref()
         .and_then(probe_orca_install_version);
 
     let mut cmd = Command::new(&updater);
     cmd.arg("--yes").env("NO_COLOR", "1").env("TERM", "dumb");
+    if orca_tool.program.components().count() > 1 {
+        cmd.env("ORCA_BIN_LINK", &orca_tool.program);
+    }
+    if let Some(hint) = service_hint {
+        if let Some(unit) = hint
+            .unit
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            cmd.env("ORCA_SERVICE_NAME", unit);
+        }
+        if let Some(host) = hint
+            .host
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && *s != "0.0.0.0" && *s != "::")
+        {
+            cmd.env("ORCA_HOST", host);
+        }
+        if let Some(port) = hint.port.filter(|&p| p > 0) {
+            cmd.env("ORCA_PORT", port.to_string());
+        }
+    }
 
     const UPGRADE_TIMEOUT: Duration = Duration::from_secs(180);
     const MAX_UPGRADE_OUTPUT: usize = 64 * 1024;
@@ -429,7 +493,7 @@ pub async fn upgrade_orca_server(
         guard.retain(|k, _| !k.starts_with("orca-server:"));
     }
 
-    let new_ver = find_on_path(Path::new("orca-ide"))
+    let new_ver = resolve_orca_bin_path(&orca_tool.program)
         .as_deref()
         .and_then(probe_orca_install_version);
 
@@ -641,8 +705,13 @@ pub async fn probe_all(config: &Config, cache: &ToolCache, check_updates: bool) 
     let mut out = Vec::with_capacity(registry.len());
     let has_orca_updater = find_orca_updater().is_some();
     for tool in registry {
-        let resolved_path = find_on_path(&tool.program);
-        let version = if tool.name.eq_ignore_ascii_case("orca-server") {
+        let is_orca = tool.name.eq_ignore_ascii_case("orca-server");
+        let resolved_path = if is_orca {
+            resolve_orca_bin_path(&tool.program)
+        } else {
+            find_on_path(&tool.program)
+        };
+        let version = if is_orca {
             match &resolved_path {
                 Some(path) => match probe_orca_install_version(path) {
                     Some(v) => Some(v),
@@ -657,7 +726,7 @@ pub async fn probe_all(config: &Config, cache: &ToolCache, check_updates: bool) 
             }
         };
         let installed = resolved_path.is_some() || version.is_some();
-        let upgradeable = tool.name.eq_ignore_ascii_case("orca-server") && has_orca_updater;
+        let upgradeable = is_orca && has_orca_updater;
 
         let upstream = if check_updates && tool.check != ToolCheckKind::None {
             let cache_key = format!(

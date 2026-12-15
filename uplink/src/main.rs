@@ -841,6 +841,10 @@ fn run(cli: Cli) -> Result<ExitCode, Failure> {
                 Ok(ExitCode::SUCCESS)
             }
             None => {
+                // Load `<config-dir>/uplink.env` while still single-threaded, before spawning
+                // Tokio worker threads, so non-systemd and `--config-dir` launches see the same
+                // secrets as systemd's `EnvironmentFile=`.
+                cli::load_uplink_env_into_process(&directory);
                 tokio::runtime::Builder::new_multi_thread()
                     .worker_threads(2)
                     .enable_all()

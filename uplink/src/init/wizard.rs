@@ -298,31 +298,56 @@ fn upgrade_tls_section(
         opts.tls
     };
     if enable_tls {
-        let mut sans = vec![disc.hostname.clone()];
-        if let Some(ip) = &disc.lan_ip {
-            sans.push(ip.clone());
-        }
-        if let Some(pub_h) = existing_cfg
-            .public_host
-            .as_deref()
-            .or(opts.public_host.as_deref())
-            && !sans.iter().any(|s| s == pub_h)
-        {
-            sans.push(pub_h.to_owned());
-        }
-        // Non-destructive upgrade must never silently overwrite existing cert/key files.
-        let cert = tls::generate_self_signed(config_dir, &sans, 825, false)?;
+        let tls_dir = config_dir.join("tls");
+        let existing_cert = tls_dir.join("cert.pem");
+        let existing_key = tls_dir.join("key.pem");
+        let existing_ca = tls_dir.join("ca.pem");
+        let valid_existing = existing_cert.is_file()
+            && existing_key.is_file()
+            && existing_ca.is_file()
+            && tls::load_acceptor(&crate::config::TlsConfig {
+                cert: existing_cert.clone(),
+                key: existing_key.clone(),
+            })
+            .is_ok();
+        let (cert_path, key_path, detail) = if valid_existing {
+            (
+                existing_cert,
+                existing_key,
+                format!("[tls] (reused existing certs in {})", tls_dir.display()),
+            )
+        } else {
+            let mut sans = vec![disc.hostname.clone()];
+            if let Some(ip) = &disc.lan_ip {
+                sans.push(ip.clone());
+            }
+            if let Some(pub_h) = existing_cfg
+                .public_host
+                .as_deref()
+                .or(opts.public_host.as_deref())
+                && !sans.iter().any(|s| s == pub_h)
+            {
+                sans.push(pub_h.to_owned());
+            }
+            // Non-destructive upgrade must never silently overwrite existing cert/key files.
+            let cert = tls::generate_self_signed(config_dir, &sans, 825, false)?;
+            (
+                cert.cert_path,
+                cert.key_path,
+                format!("[tls] (SANs: {})", cert.sans.join(", ")),
+            )
+        };
         let mut tls_tbl = toml::Table::new();
         tls_tbl.insert(
             "cert".into(),
-            toml::Value::String(cert.cert_path.display().to_string()),
+            toml::Value::String(cert_path.display().to_string()),
         );
         tls_tbl.insert(
             "key".into(),
-            toml::Value::String(cert.key_path.display().to_string()),
+            toml::Value::String(key_path.display().to_string()),
         );
         table.insert("tls".into(), toml::Value::Table(tls_tbl));
-        added.push(format!("[tls] (SANs: {})", cert.sans.join(", ")));
+        added.push(detail);
         return Ok(true);
     }
     Ok(false)
@@ -1454,9 +1479,15 @@ fn write_fresh_config_and_tls(
         let existing_cert = tls_dir.join("cert.pem");
         let existing_key = tls_dir.join("key.pem");
         let existing_ca = tls_dir.join("ca.pem");
-        let has_existing_tls =
-            existing_cert.is_file() && existing_key.is_file() && existing_ca.is_file();
-        let regenerate = if has_existing_tls {
+        let has_valid_existing_tls = existing_cert.is_file()
+            && existing_key.is_file()
+            && existing_ca.is_file()
+            && tls::load_acceptor(&crate::config::TlsConfig {
+                cert: existing_cert.clone(),
+                key: existing_key.clone(),
+            })
+            .is_ok();
+        let regenerate = if has_valid_existing_tls {
             if interactive {
                 !prompt_yes_no(
                     &format!(
@@ -1481,7 +1512,9 @@ fn write_fresh_config_and_tls(
             {
                 sans.push(pub_h.clone());
             }
-            let cert = tls::generate_self_signed(config_dir, &sans, 825, has_existing_tls)?;
+            // Pass `force = true` whenever regenerating so partial/corrupt `tls/` directories
+            // are cleanly replaced instead of failing mid-init.
+            let cert = tls::generate_self_signed(config_dir, &sans, 825, true)?;
             println!(
                 "Generated TLS CA + leaf certificate in {}/tls/ (SANs: {})",
                 config_dir.display(),

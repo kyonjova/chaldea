@@ -239,23 +239,40 @@ fn build_model_object(id: &str, list: &[&RouteTarget], hotswap_enabled: bool) ->
     obj
 }
 
-fn build_active_alias_model_object(alias: &str, targets: &[RouteTarget]) -> Value {
+/// Select the canonical primary target for `[openai].active_model_alias` metadata advertisement.
+/// Prefers text-producing models (so mixed LLM + image/video clusters keep advertising the alias
+/// as a chat model for OpenAI gateways), breaking ties by lowest `(load, model, group)`.
+fn select_primary_active_target(targets: &[RouteTarget]) -> Option<&RouteTarget> {
+    targets.iter().min_by_key(|t| {
+        let is_media = t
+            .model_meta
+            .as_ref()
+            .is_some_and(ModelMetadata::produces_media);
+        (is_media, t.load, t.model.as_str(), t.group.as_str())
+    })
+}
+
+pub(super) fn build_active_alias_model_object(alias: &str, targets: &[RouteTarget]) -> Value {
     let mut obj = json!({
         "id": alias,
         "object": "model",
         "owned_by": "chaldea",
     });
-    let refs: Vec<&RouteTarget> = targets.iter().collect();
-    if let Some(max_len) = refs.iter().filter_map(|t| t.max_model_len).max() {
-        obj["max_model_len"] = json!(max_len);
+    let primary = select_primary_active_target(targets);
+    if let Some(p) = primary {
+        let primary_replicas: Vec<&RouteTarget> =
+            targets.iter().filter(|t| t.model == p.model).collect();
+        if let Some(max_len) = primary_replicas
+            .iter()
+            .filter_map(|t| t.max_model_len)
+            .max()
+        {
+            obj["max_model_len"] = json!(max_len);
+        }
+        if let Some(meta) = select_canonical_meta(&primary_replicas) {
+            attach_meta_fields(&mut obj, meta);
+        }
     }
-    if let Some(meta) = select_canonical_meta(&refs) {
-        attach_meta_fields(&mut obj, meta);
-    }
-    let primary_target = targets
-        .iter()
-        .min_by_key(|t| (t.load, t.model.as_str(), t.group.as_str()))
-        .map(|t| t.model.as_str());
     let groups: Vec<&str> = targets.iter().map(|t| t.group.as_str()).collect();
     obj["chaldea"] = json!({
         "replicas": targets.len(),
@@ -263,15 +280,22 @@ fn build_active_alias_model_object(alias: &str, targets: &[RouteTarget]) -> Valu
         "source": "active_alias",
         "status": if targets.is_empty() { MODEL_STATUS_IDLE } else { MODEL_STATUS_ACTIVE },
         "hotswap": false,
-        "active_target": primary_target,
+        "active_target": primary.map(|t| t.model.as_str()),
     });
     obj
 }
 
-fn build_active_alias_model_info(alias: &str, targets: &[RouteTarget]) -> Value {
-    let refs: Vec<&RouteTarget> = targets.iter().collect();
-    let meta = select_canonical_meta(&refs);
-    let max_len = refs.iter().filter_map(|t| t.max_model_len).max();
+pub(super) fn build_active_alias_model_info(alias: &str, targets: &[RouteTarget]) -> Value {
+    let primary = select_primary_active_target(targets);
+    let primary_replicas: Vec<&RouteTarget> = match primary {
+        Some(p) => targets.iter().filter(|t| t.model == p.model).collect(),
+        None => Vec::new(),
+    };
+    let meta = select_canonical_meta(&primary_replicas);
+    let max_len = primary_replicas
+        .iter()
+        .filter_map(|t| t.max_model_len)
+        .max();
     let status = if targets.is_empty() {
         MODEL_STATUS_IDLE
     } else {

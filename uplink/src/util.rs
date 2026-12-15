@@ -44,6 +44,28 @@ pub(crate) fn pid_file_alive(path: &std::path::Path) -> bool {
     }
 }
 
+/// Return whether `name` is a valid POSIX environment variable identifier (`[A-Za-z_][A-Za-z0-9_]*`).
+pub(crate) fn is_valid_env_var_name(name: &str) -> bool {
+    let mut bytes = name.bytes();
+    let Some(first) = bytes.next() else {
+        return false;
+    };
+    (first.is_ascii_alphabetic() || first == b'_')
+        && bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
+/// Safe display form for a configured environment variable name (`api_key_env`, `token_env`,
+/// `header_envs`). Returns `"<invalid-env-var-name>"` when the value is not a valid POSIX
+/// identifier so a mistakenly pasted literal credential is never echoed in logs, warnings, or APIs.
+pub(crate) fn sanitize_env_var_display(raw: &str) -> &str {
+    let trimmed = raw.trim();
+    if is_valid_env_var_name(trimmed) {
+        trimmed
+    } else {
+        "<invalid-env-var-name>"
+    }
+}
+
 /// POSIX-safe single-word shell quoting, leaving known-safe bare tokens unquoted for readability.
 pub(crate) fn shell_quote(word: &str) -> String {
     if !word.is_empty()

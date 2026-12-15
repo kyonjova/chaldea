@@ -13,12 +13,23 @@
 	let activeOp = $derived(
 		cluster.operation?.state === 'running' &&
 			(cluster.operation.kind === 'start' ||
+				cluster.operation.kind === 'stop' ||
 				cluster.operation.kind === 'switch' ||
 				cluster.operation.kind === 'launch' ||
 				cluster.operation.kind === 'full_start' ||
+				cluster.operation.kind === 'full_stop' ||
 				cluster.operation.kind === 'full_restart')
 			? cluster.operation
 			: null
+	);
+	let activeOpActionLabel = $derived(
+		activeOp
+			? activeOp.kind === 'stop' || activeOp.kind === 'full_stop'
+				? `Stopping ${activeOp.group || 'model'}…`
+				: activeOp.kind === 'switch'
+					? `Switching to ${activeOp.group || 'model'}…`
+					: `Starting ${activeOp.group || 'model'}…`
+			: ''
 	);
 	let activePing = $derived(lastPing?.group === activeName ? lastPing : null);
 	let group = $derived(cluster.activeGroupMetrics);
@@ -121,6 +132,11 @@
 					<span class="tabular text-xs" style="color: var(--c-muted)">
 						up {fmtUptime(group.uptime_seconds)}
 					</span>
+					{#if activeOp}
+						<StatusBadge tone="amber" size="xs" mono uppercase={false}>
+							{activeOp.phase || activeOp.kind}: {activeOp.group || 'cluster'}
+						</StatusBadge>
+					{/if}
 				{:else if activeOp}
 					<StatusBadge tone="amber">
 						{activeOp.phase || activeOp.kind}
@@ -141,7 +157,7 @@
 						</span>
 					{/if}
 				{:else if activeOp}
-					Starting {activeOp.group || 'model'}…
+					{activeOpActionLabel}
 				{:else}
 					Cluster idle — start a model from Models
 				{/if}
@@ -168,15 +184,15 @@
 				</div>
 			{/if}
 
-			{#if !group && activeOp}
+			{#if activeOp}
 				<button
 					type="button"
 					class="inline-flex min-h-9 items-center gap-1.5 rounded-xl border px-3 text-xs font-medium transition hover:bg-white/5"
-					style="border-color: var(--c-border); color: var(--c-subtext)"
+					style="border-color: var(--c-amber); color: var(--c-amber)"
 					onclick={() => cluster.openOperationLogs()}
 				>
 					<Terminal class="h-3.5 w-3.5" />
-					View Logs
+					{group ? 'Op Logs' : 'View Logs'}
 				</button>
 			{/if}
 
@@ -204,8 +220,9 @@
 
 				<button
 					type="button"
-					class="inline-flex min-h-9 items-center gap-1.5 rounded-xl border px-3 text-xs font-semibold transition hover:bg-white/5"
+					class="inline-flex min-h-9 items-center gap-1.5 rounded-xl border px-3 text-xs font-semibold transition hover:bg-white/5 disabled:opacity-45"
 					style="border-color: color-mix(in srgb, var(--c-crimson) 60%, transparent); color: var(--c-crimson)"
+					disabled={cluster.operation?.state === 'running' || cluster.actionBusy}
 					onclick={() => cluster.stopGroup(activeName)}
 				>
 					<Square class="h-3.5 w-3.5" />

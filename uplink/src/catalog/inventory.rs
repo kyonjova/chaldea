@@ -222,13 +222,39 @@ pub(super) fn classify_local_dir(
     dir: &LocalModelDir,
     is_cores_tier: bool,
 ) -> (&'static str, Option<PathBuf>) {
+    let hf_hub = resolve_hf_hub_snapshot_root(&dir.path);
+    let (scan_dir, allowed_symlink_roots): (PathBuf, Vec<PathBuf>) = match hf_hub {
+        Some((snap, roots)) => (snap, roots),
+        None => (dir.path.clone(), Vec::new()),
+    };
+
     let mut first_safetensors: Option<PathBuf> = None;
     let mut has_config_json = false;
     let mut has_flare_marker = false;
-    if let Ok(entries) = fs::read_dir(&dir.path) {
+    if let Ok(entries) = fs::read_dir(&scan_dir) {
         let mut safetensors: Vec<PathBuf> = Vec::new();
         for e in entries.flatten() {
             let p = e.path();
+            let Ok(meta) = fs::symlink_metadata(&p) else {
+                continue;
+            };
+            let is_valid_file = if meta.file_type().is_symlink() {
+                if allowed_symlink_roots.is_empty() {
+                    false
+                } else {
+                    fs::canonicalize(&p).ok().is_some_and(|canon| {
+                        allowed_symlink_roots
+                            .iter()
+                            .any(|root| canon.starts_with(root))
+                            && fs::metadata(&canon).is_ok_and(|tm| tm.is_file())
+                    })
+                }
+            } else {
+                meta.is_file()
+            };
+            if !is_valid_file {
+                continue;
+            }
             let Some(name) = p.file_name().and_then(|s| s.to_str()) else {
                 continue;
             };
@@ -424,25 +450,72 @@ pub(super) fn read_bounded_file(path: &Path, max_bytes: u64) -> Option<(Vec<u8>,
     Some((buf, oversized))
 }
 
+/// Read a bounded, non-symlink HF Hub ref file strictly contained under `canon_dir`.
+fn read_bounded_hf_ref(ref_path: &Path, canon_dir: &Path) -> Option<String> {
+    const MAX_REF_BYTES: u64 = 256;
+    let meta = fs::symlink_metadata(ref_path).ok()?;
+    if !meta.is_file() || meta.file_type().is_symlink() {
+        return None;
+    }
+    let canon = fs::canonicalize(ref_path).ok()?;
+    if !canon.starts_with(canon_dir) {
+        return None;
+    }
+    let (bytes, oversized) = read_bounded_file(&canon, MAX_REF_BYTES)?;
+    if oversized {
+        return None;
+    }
+    let text = String::from_utf8(bytes).ok()?;
+    let rev = text.trim();
+    if rev.is_empty() || rev.contains('/') || rev.contains('\\') || rev.contains("..") {
+        return None;
+    }
+    Some(rev.to_owned())
+}
+
+/// Verify that `snapshots_dir/<rev>` is a real (non-symlink) directory strictly contained under `canon_dir`.
+fn verified_hf_snapshot_dir(snapshots_dir: &Path, rev: &str, canon_dir: &Path) -> Option<PathBuf> {
+    let snap = snapshots_dir.join(rev);
+    let meta = fs::symlink_metadata(&snap).ok()?;
+    if !meta.is_dir() || meta.file_type().is_symlink() {
+        return None;
+    }
+    let canon = fs::canonicalize(&snap).ok()?;
+    if !canon.starts_with(canon_dir) {
+        return None;
+    }
+    Some(snap)
+}
+
 /// When `dir` uses the standard Hugging Face Hub cache layout (`models--<org>--<repo>/` with
 /// `snapshots/<rev>/` symlinks into `blobs/`), return the active snapshot directory plus the
 /// canonicalized cache root(s) that symlinks are safely allowed to point into.
 fn resolve_hf_hub_snapshot_root(dir: &Path) -> Option<(PathBuf, Vec<PathBuf>)> {
     let dir_name = dir.file_name().and_then(|s| s.to_str()).unwrap_or("");
+    let canon_dir = fs::canonicalize(dir).ok()?;
+
     let snapshots_dir = dir.join("snapshots");
-    if !snapshots_dir.is_dir() {
+    let snap_meta = fs::symlink_metadata(&snapshots_dir).ok()?;
+    if !snap_meta.is_dir() || snap_meta.file_type().is_symlink() {
         return None;
     }
-    let has_local_blobs = dir.join("blobs").is_dir();
-    let parent_blobs = dir.parent().map(|p| p.join("blobs")).filter(|p| p.is_dir());
+    if !fs::canonicalize(&snapshots_dir)
+        .ok()?
+        .starts_with(&canon_dir)
+    {
+        return None;
+    }
+
+    let has_local_blobs = fs::symlink_metadata(dir.join("blobs"))
+        .is_ok_and(|m| m.is_dir() && !m.file_type().is_symlink());
+    let parent_blobs = dir.parent().map(|p| p.join("blobs")).filter(|p| {
+        fs::symlink_metadata(p).is_ok_and(|m| m.is_dir() && !m.file_type().is_symlink())
+    });
     if !dir_name.starts_with("models--") && !has_local_blobs && parent_blobs.is_none() {
         return None;
     }
 
-    let mut allowed_roots = Vec::new();
-    if let Ok(canon_dir) = fs::canonicalize(dir) {
-        allowed_roots.push(canon_dir);
-    }
+    let mut allowed_roots = vec![canon_dir.clone()];
     if let Some(pb) = parent_blobs
         && let Ok(canon_pb) = fs::canonicalize(pb)
     {
@@ -451,38 +524,28 @@ fn resolve_hf_hub_snapshot_root(dir: &Path) -> Option<(PathBuf, Vec<PathBuf>)> {
 
     // Prefer `refs/main`, then any other valid ref in `refs/`, then the newest snapshot subdir.
     let refs_dir = dir.join("refs");
-    let mut preferred_rev: Option<String> = None;
-    if let Ok(main_ref) = fs::read_to_string(refs_dir.join("main")) {
-        let rev = main_ref.trim();
-        if !rev.is_empty()
-            && !rev.contains('/')
-            && !rev.contains('\\')
-            && !rev.contains("..")
-            && snapshots_dir.join(rev).is_dir()
+    let refs_is_real_dir = fs::symlink_metadata(&refs_dir)
+        .is_ok_and(|m| m.is_dir() && !m.file_type().is_symlink())
+        && fs::canonicalize(&refs_dir)
+            .ok()
+            .is_some_and(|c| c.starts_with(&canon_dir));
+    if refs_is_real_dir {
+        if let Some(rev) = read_bounded_hf_ref(&refs_dir.join("main"), &canon_dir)
+            && let Some(snap) = verified_hf_snapshot_dir(&snapshots_dir, &rev, &canon_dir)
         {
-            preferred_rev = Some(rev.to_owned());
+            return Some((snap, allowed_roots));
         }
-    }
-    if preferred_rev.is_none()
-        && let Ok(ref_entries) = fs::read_dir(&refs_dir)
-    {
-        for entry in ref_entries.flatten() {
-            if let Ok(text) = fs::read_to_string(entry.path()) {
-                let rev = text.trim();
-                if !rev.is_empty()
-                    && !rev.contains('/')
-                    && !rev.contains('\\')
-                    && !rev.contains("..")
-                    && snapshots_dir.join(rev).is_dir()
+        if let Ok(ref_entries) = fs::read_dir(&refs_dir) {
+            let mut paths: Vec<PathBuf> = ref_entries.flatten().map(|e| e.path()).collect();
+            paths.sort();
+            for p in paths {
+                if let Some(rev) = read_bounded_hf_ref(&p, &canon_dir)
+                    && let Some(snap) = verified_hf_snapshot_dir(&snapshots_dir, &rev, &canon_dir)
                 {
-                    preferred_rev = Some(rev.to_owned());
-                    break;
+                    return Some((snap, allowed_roots));
                 }
             }
         }
-    }
-    if let Some(rev) = preferred_rev {
-        return Some((snapshots_dir.join(rev), allowed_roots));
     }
 
     let mut candidates: Vec<(std::time::SystemTime, PathBuf)> = Vec::new();
@@ -492,6 +555,9 @@ fn resolve_hf_hub_snapshot_root(dir: &Path) -> Option<(PathBuf, Vec<PathBuf>)> {
             if let Ok(m) = fs::symlink_metadata(&p)
                 && m.is_dir()
                 && !m.file_type().is_symlink()
+                && fs::canonicalize(&p)
+                    .ok()
+                    .is_some_and(|c| c.starts_with(&canon_dir))
             {
                 let mtime = m.modified().unwrap_or(std::time::SystemTime::UNIX_EPOCH);
                 candidates.push((mtime, p));

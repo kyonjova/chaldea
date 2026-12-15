@@ -18,7 +18,7 @@
 		Unlink2
 	} from '@lucide/svelte';
 	import { cluster } from '$lib/stores/cluster.svelte';
-	import type { MaintenanceJob } from '$lib/types';
+	import type { MaintenanceClearResponse, MaintenanceJob } from '$lib/types';
 	import { statusColor } from './helpers';
 	import FlareUpdatePanel from './FlareUpdatePanel.svelte';
 	import PowerUpsPanel from './PowerUpsPanel.svelte';
@@ -155,7 +155,7 @@
 	async function clearMaintenanceJob() {
 		maintBusy = true;
 		try {
-			const res = await apiPost<{ cleared?: boolean }>('/api/maintenance/clear', undefined, {
+			const res = await apiPost<MaintenanceClearResponse>('/api/maintenance/clear', undefined, {
 				fallbackError: 'Clear failed'
 			});
 			if (!res.ok) {
@@ -216,7 +216,16 @@
 					mobileMaintNode = controllerName;
 				}
 			},
-			{ beforeReconnect: () => cluster.ensureSessionAlive() }
+			{
+				beforeReconnect: () => cluster.ensureSessionAlive(),
+				onOpen: (isReconnect) => {
+					if (isReconnect) void loadMaintenance();
+				},
+				onCleared: () => {
+					maintJob = null;
+					showFinishedLogs = false;
+				}
+			}
 		);
 	}
 
@@ -349,7 +358,10 @@
 
 	$effect(() => {
 		if (!active) return;
-		untrack(() => connectMaintStream());
+		untrack(() => {
+			void loadMaintenance();
+			connectMaintStream();
+		});
 		return () => {
 			maintEs?.close();
 			maintEs = null;
@@ -441,7 +453,11 @@
 									? 'amber'
 									: maintJob.state === 'succeeded' || maintJob.state === 'completed_no_reboot'
 										? 'ok'
-										: 'cyan'}
+										: maintJob.state === 'failed'
+											? 'crimson'
+											: maintJob.state === 'cancelled'
+												? 'muted'
+												: 'cyan'}
 								size="md"
 								mono
 							>

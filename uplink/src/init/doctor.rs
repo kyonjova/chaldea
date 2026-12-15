@@ -604,50 +604,29 @@ fn check_tools_services_and_helpers(
     }
 }
 
-/// Parse key=value pairs from `<config-dir>/uplink.env` so `chaldea doctor` can verify
-/// environment-backed secrets (`[openai].api_key_env`, `[[gateway_hook]].header_envs`/`token_env`)
-/// even when invoked from an interactive shell that does not source systemd's `EnvironmentFile`.
-pub(super) fn read_uplink_env_keys(config_dir: &Path) -> std::collections::BTreeSet<String> {
-    let mut keys = std::collections::BTreeSet::new();
-    let Ok(text) = fs::read_to_string(config_dir.join("uplink.env")) else {
-        return keys;
-    };
-    for raw in text.lines() {
-        let line = raw.trim();
-        if line.is_empty() || line.starts_with('#') {
-            continue;
-        }
-        let line = line.strip_prefix("export ").unwrap_or(line).trim();
-        if let Some((k, v)) = line.split_once('=') {
-            let k = k.trim();
-            let v = v.trim().trim_matches('"').trim_matches('\'');
-            if !k.is_empty() && !v.is_empty() {
-                keys.insert(k.to_owned());
-            }
-        }
-    }
-    keys
-}
-
 pub(super) fn check_openai_and_gateways(
     config_dir: &Path,
     config: &Config,
     checks: &mut Vec<DoctorCheck>,
 ) {
     let env_path = config_dir.join("uplink.env");
-    let env_keys = read_uplink_env_keys(config_dir);
+    let parsed_env = crate::cli::parse_uplink_env_file(&env_path);
+    let env_keys: std::collections::BTreeSet<String> =
+        parsed_env.entries.iter().map(|(k, _)| k.clone()).collect();
     let has_env_var = |var: &str| {
-        std::env::var(var)
-            .ok()
-            .is_some_and(|v| !v.trim().is_empty())
-            || env_keys.contains(var)
+        crate::util::is_valid_env_var_name(var)
+            && (std::env::var(var)
+                .ok()
+                .is_some_and(|v| !v.trim().is_empty())
+                || env_keys.contains(var))
     };
 
     if env_path.is_file() {
         let mode = check_mode_0600(&env_path);
         let bad_perm = mode.is_none_or(|m| (m & 0o077) != 0);
         let unit_path = home_dir().join(".config/systemd/user/chaldea-uplink.service");
-        let unit_missing_env = unit_path.is_file()
+        let unit_installed = unit_path.is_file();
+        let unit_missing_env = unit_installed
             && fs::read_to_string(&unit_path)
                 .ok()
                 .is_some_and(|text| !text.contains("EnvironmentFile="));
@@ -661,6 +640,19 @@ pub(super) fn check_openai_and_gateways(
                     mode.unwrap_or(0)
                 ),
                 hint: Some(format!("Run `chmod 600 {}`.", env_path.display())),
+            });
+        } else if unit_installed && parsed_env.has_export_prefix {
+            checks.push(DoctorCheck {
+                name: "uplink_env".into(),
+                status: "warn",
+                detail: format!(
+                    "{} contains `export ` prefixes, which systemd EnvironmentFile= ignores",
+                    env_path.display()
+                ),
+                hint: Some(format!(
+                    "Remove leading `export ` from lines in {} (use plain `KEY=VALUE`) and run `chaldea restart`.",
+                    env_path.display()
+                )),
             });
         } else if unit_missing_env {
             checks.push(DoctorCheck {
@@ -721,6 +713,10 @@ pub(super) fn check_openai_and_gateways(
         };
         if config.openai.require_auth && static_keys == 0 && !env_ok {
             let detail = match env_var {
+                Some(var) if !crate::util::is_valid_env_var_name(var) => format!(
+                    "OpenAI router ({}) has an invalid api_key_env identifier (use an env var name like CHALDEA_OPENAI_API_KEY, not a literal key)",
+                    config.openai.listen
+                ),
                 Some(var) => format!(
                     "OpenAI router ({}) requires auth, but api_key_env '{var}' is not set in env or {}",
                     config.openai.listen,
@@ -744,7 +740,12 @@ pub(super) fn check_openai_and_gateways(
             let auth_desc = if !config.openai.require_auth {
                 "open (no auth)".to_owned()
             } else if env_ok {
-                format!("env {}", env_var.unwrap_or("CHALDEA_OPENAI_API_KEY"))
+                format!(
+                    "env {}",
+                    env_var
+                        .map(crate::util::sanitize_env_var_display)
+                        .unwrap_or("CHALDEA_OPENAI_API_KEY")
+                )
             } else {
                 format!("{static_keys} static key(s)")
             };
@@ -776,14 +777,21 @@ pub(super) fn check_openai_and_gateways(
                     .as_deref()
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
-                && !has_env_var(var)
             {
-                missing_vars.push(format!("{name}: token_env '{var}'"));
+                if !crate::util::is_valid_env_var_name(var) {
+                    missing_vars.push(format!("{name}: invalid token_env identifier"));
+                } else if !has_env_var(var) {
+                    missing_vars.push(format!("{name}: token_env '{var}'"));
+                }
             }
             for (hdr, var) in &hook.header_envs {
                 let var_t = var.trim();
-                if !var_t.is_empty() && !has_env_var(var_t) {
-                    missing_vars.push(format!("{name}: header_envs.{hdr} '{var_t}'"));
+                if !var_t.is_empty() {
+                    if !crate::util::is_valid_env_var_name(var_t) {
+                        missing_vars.push(format!("{name}: invalid header_envs.{hdr} identifier"));
+                    } else if !has_env_var(var_t) {
+                        missing_vars.push(format!("{name}: header_envs.{hdr} '{var_t}'"));
+                    }
                 }
             }
         }

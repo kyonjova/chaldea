@@ -15,6 +15,7 @@
 		pageSizes?: number[];
 	} = $props();
 
+	let minPageSize = $derived(pageSizes.length > 0 ? Math.min(...pageSizes) : pageSize);
 	let totalPages = $derived(Math.max(1, Math.ceil(total / Math.max(1, pageSize))));
 	let safePage = $derived(Math.min(Math.max(1, page), totalPages));
 	let rangeStart = $derived(total === 0 ? 0 : (safePage - 1) * pageSize + 1);
@@ -27,7 +28,7 @@
 	});
 </script>
 
-{#if total > pageSize}
+{#if total > minPageSize}
 	<div
 		class="cockpit-card flex flex-wrap items-center justify-between gap-2 px-3.5 py-2 text-xs"
 		style="color: var(--c-subtext)"

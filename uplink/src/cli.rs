@@ -469,19 +469,95 @@ pub(crate) fn generate_openai_key() -> Result<String, Failure> {
 
 fn validate_env_var_name(name: &str) -> Result<&str, Failure> {
     let trimmed = name.trim();
-    let mut chars = trimmed.chars();
-    let Some(first) = chars.next() else {
+    if trimmed.is_empty() {
         return Err("environment variable name cannot be empty".into());
-    };
-    if !(first.is_ascii_alphabetic() || first == '_')
-        || !chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
-    {
+    }
+    if !crate::util::is_valid_env_var_name(trimmed) {
         return Err(format!(
             "invalid environment variable name '{trimmed}' (use ASCII letters, digits, and underscores)"
         )
         .into());
     }
     Ok(trimmed)
+}
+
+/// Parsed contents of a `<config-dir>/uplink.env` dotenv file.
+#[derive(Debug, Default)]
+pub(crate) struct ParsedEnvFile {
+    pub entries: Vec<(String, String)>,
+    pub has_export_prefix: bool,
+}
+
+fn unquote_dotenv_value(raw: &str) -> &str {
+    let trimmed = raw.trim();
+    if trimmed.len() >= 2
+        && ((trimmed.starts_with('"') && trimmed.ends_with('"'))
+            || (trimmed.starts_with('\'') && trimmed.ends_with('\'')))
+    {
+        &trimmed[1..trimmed.len() - 1]
+    } else {
+        trimmed
+    }
+}
+
+fn parse_dotenv_line(raw: &str) -> Option<(&str, &str, bool)> {
+    let line = raw.trim();
+    if line.is_empty() || line.starts_with('#') {
+        return None;
+    }
+    let (after_export, had_export) = match line.strip_prefix("export ") {
+        Some(rest) => (rest.trim_start(), true),
+        None => (line, false),
+    };
+    let (k, v) = after_export.split_once('=')?;
+    let key = k.trim();
+    if !crate::util::is_valid_env_var_name(key) {
+        return None;
+    }
+    let val = unquote_dotenv_value(v);
+    Some((key, val, had_export))
+}
+
+/// Parse `<config-dir>/uplink.env` into `(KEY, VALUE)` pairs. Shared across Uplink startup,
+/// `chaldea doctor`, and `upsert_env_file`.
+pub(crate) fn parse_uplink_env_file(path: &Path) -> ParsedEnvFile {
+    let mut parsed = ParsedEnvFile::default();
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return parsed;
+    };
+    for raw in text.lines() {
+        if let Some((key, val, had_export)) = parse_dotenv_line(raw) {
+            if had_export {
+                parsed.has_export_prefix = true;
+            }
+            if !val.is_empty() {
+                parsed.entries.push((key.to_owned(), val.to_owned()));
+            }
+        }
+    }
+    parsed
+}
+
+/// Populate process environment variables from `<config-dir>/uplink.env` for keys not already
+/// set in the environment.
+///
+/// MUST ONLY be called while the process is strictly single-threaded (before spawning the Tokio
+/// runtime or any worker threads).
+pub(crate) fn load_uplink_env_into_process(config_dir: &Path) {
+    let env_path = config_dir.join("uplink.env");
+    if !env_path.is_file() {
+        return;
+    }
+    let parsed = parse_uplink_env_file(&env_path);
+    for (key, value) in parsed.entries {
+        if std::env::var_os(&key).is_none_or(|cur| cur.is_empty()) {
+            // SAFETY: called exclusively in `main` before the Tokio runtime or any background
+            // threads are spawned.
+            unsafe {
+                std::env::set_var(&key, &value);
+            }
+        }
+    }
 }
 
 /// Atomically create or update `VAR=VALUE` inside a mode-0600 dotenv file (e.g. `uplink.env`).
@@ -504,12 +580,10 @@ pub(crate) fn upsert_env_file(
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => String::new(),
         Err(err) => return Err(err.into()),
     };
-    let prefix = format!("{var}=");
     let mut lines: Vec<String> = existing.lines().map(str::to_owned).collect();
     let mut replaced = false;
     for line in &mut lines {
-        let trimmed = line.trim_start();
-        if trimmed.starts_with(&prefix) {
+        if parse_dotenv_line(line).is_some_and(|(k, _, _)| k == var) {
             if !force {
                 return Err(format!(
                     "{var} is already set in {}; pass --force to replace it",
@@ -623,13 +697,46 @@ pub(crate) fn logs_cmd(
             ExitCode::from(status.code().unwrap_or(1) as u8)
         });
     }
-    let text = std::fs::read_to_string(&path)?;
-    let all: Vec<&str> = text.lines().collect();
-    let start = all.len().saturating_sub(lines);
-    for line in &all[start..] {
+    for line in read_tail_lines(&path, lines)? {
         println!("{line}");
     }
     Ok(ExitCode::SUCCESS)
+}
+
+/// Read up to the last `lines` lines from a potentially large log file using bounded backward
+/// seeks and lossy UTF-8 decoding so non-UTF-8 subprocess output never breaks `chaldea logs`.
+fn read_tail_lines(path: &Path, lines: usize) -> Result<Vec<String>, std::io::Error> {
+    use std::io::{Read, Seek, SeekFrom};
+    const INITIAL_CHUNK: u64 = 64 * 1024;
+    const MAX_TAIL_BYTES: u64 = 4 * 1024 * 1024;
+    let mut f = std::fs::File::open(path)?;
+    let file_len = f.metadata()?.len();
+    if file_len == 0 {
+        return Ok(Vec::new());
+    }
+    let mut window = INITIAL_CHUNK.min(file_len);
+    let mut buf = Vec::new();
+    loop {
+        let start = file_len.saturating_sub(window);
+        f.seek(SeekFrom::Start(start))?;
+        buf.clear();
+        buf.resize((file_len - start) as usize, 0);
+        f.read_exact(&mut buf)?;
+        let newlines = buf.iter().filter(|&&b| b == b'\n').count();
+        if newlines > lines || start == 0 || window >= MAX_TAIL_BYTES {
+            break;
+        }
+        window = (window * 2).min(file_len).min(MAX_TAIL_BYTES);
+    }
+    let text = String::from_utf8_lossy(&buf);
+    let all: Vec<&str> = text.lines().collect();
+    let slice = if file_len > buf.len() as u64 && all.len() > lines {
+        &all[1..]
+    } else {
+        &all[..]
+    };
+    let start_idx = slice.len().saturating_sub(lines);
+    Ok(slice[start_idx..].iter().map(|s| (*s).to_owned()).collect())
 }
 
 pub(crate) fn key(directory: &Path, command: KeyCommand) -> Result<(), Failure> {

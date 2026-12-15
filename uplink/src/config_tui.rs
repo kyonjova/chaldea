@@ -412,17 +412,35 @@ pub fn set_config_key(table: &mut toml::Table, key: &str, raw_value: &str) -> Re
         }
         "quiet_hours.start_time" | "quiet_hours.end_time" => {
             let field = key.strip_prefix("quiet_hours.").unwrap();
-            let mut probe = crate::quiet_hours::QuietHoursConfig::default();
-            if field == "start_time" {
-                probe.start_time = trimmed.to_owned();
-            } else {
-                probe.end_time = trimmed.to_owned();
-            }
-            probe
-                .normalize_and_validate()
+            let new_min = crate::quiet_hours::parse_hhmm(trimmed)
                 .map_err(|e| format!("invalid {key}: {e}"))?;
+            let normalized = format!("{:02}:{:02}", new_min / 60, new_min % 60);
+            let sibling_field = if field == "start_time" {
+                "end_time"
+            } else {
+                "start_time"
+            };
+            let sibling_default = if field == "start_time" {
+                "08:00"
+            } else {
+                "02:00"
+            };
+            let sibling_raw = table
+                .get("quiet_hours")
+                .and_then(toml::Value::as_table)
+                .and_then(|qh| qh.get(sibling_field))
+                .and_then(toml::Value::as_str)
+                .unwrap_or(sibling_default);
+            if let Ok(sibling_min) = crate::quiet_hours::parse_hhmm(sibling_raw)
+                && new_min == sibling_min
+            {
+                return Err(format!(
+                    "invalid {key}: start_time and end_time cannot be identical ({normalized})"
+                )
+                .into());
+            }
             ensure_subtable(table, "quiet_hours")?
-                .insert(field.into(), toml::Value::String(trimmed.to_owned()));
+                .insert(field.into(), toml::Value::String(normalized));
             Ok(())
         }
         "quiet_hours.resume_mode" => {
@@ -2150,6 +2168,16 @@ token = "gw-secret"
             0o600,
             "existing 0600 permissions must never be loosened on save"
         );
+
+        // quiet_hours.start_time / end_time validate against the actual sibling value in table.
+        let mut qh_table = toml::Table::new();
+        set_config_key(&mut qh_table, "quiet_hours.end_time", "18:00").unwrap();
+        set_config_key(&mut qh_table, "quiet_hours.start_time", "08:00").unwrap();
+        assert!(
+            set_config_key(&mut qh_table, "quiet_hours.start_time", "18:00").is_err(),
+            "start_time equal to table end_time must be rejected"
+        );
+        set_config_key(&mut qh_table, "quiet_hours.end_time", "02:00").unwrap();
 
         let _ = fs::remove_dir_all(&dir);
     }

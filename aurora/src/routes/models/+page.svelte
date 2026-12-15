@@ -96,7 +96,9 @@
 	});
 
 	let pagedGroups = $derived.by(() => {
-		const start = (modelPage - 1) * modelPageSize;
+		const totalPages = Math.max(1, Math.ceil(filteredGroups.length / Math.max(1, modelPageSize)));
+		const clamped = Math.min(Math.max(1, modelPage), totalPages);
+		const start = (clamped - 1) * modelPageSize;
 		return filteredGroups.slice(start, start + modelPageSize);
 	});
 

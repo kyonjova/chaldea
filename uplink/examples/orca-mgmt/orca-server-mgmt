@@ -1,10 +1,46 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-SERVICE="${ORCA_SERVICE_NAME:-orca-serve.service}"
-BIN_LINK="/usr/local/bin/orca-ide"
-ORCA_HOST="${ORCA_HOST:-127.0.0.1}"
-ORCA_PORT="${ORCA_PORT:-6768}"
+if [[ -n "${ORCA_SERVICE_NAME:-}" ]]; then
+  SERVICE="$ORCA_SERVICE_NAME"
+elif [[ -f "$HOME/.config/systemd/user/orca-server.service" ]]; then
+  SERVICE="orca-server.service"
+elif [[ -f "$HOME/.config/systemd/user/orca-serve.service" ]]; then
+  SERVICE="orca-serve.service"
+else
+  SERVICE="orca-server.service"
+fi
+BIN_LINK="${ORCA_BIN_LINK:-$HOME/.local/bin/orca-ide}"
+
+# Auto-detect --bind and --port from systemd unit ExecStart when ORCA_HOST / ORCA_PORT are unset.
+_exec_line=$(systemctl --user show -p ExecStart --value "$SERVICE" 2>/dev/null || true)
+if [[ -z "${ORCA_HOST:-}" ]]; then
+  if [[ "$_exec_line" =~ --bind[[:space:]=]+([^[:space:]\;]+) ]]; then
+    _bind="${BASH_REMATCH[1]}"
+    if [[ "$_bind" == "0.0.0.0" || "$_bind" == "::" || "$_bind" == "[::]" ]]; then
+      ORCA_HOST="127.0.0.1"
+    else
+      ORCA_HOST="$_bind"
+    fi
+  else
+    ORCA_HOST="127.0.0.1"
+  fi
+fi
+if [[ -z "${ORCA_PORT:-}" ]]; then
+  if [[ "$_exec_line" =~ --port[[:space:]=]+([0-9]+) ]]; then
+    ORCA_PORT="${BASH_REMATCH[1]}"
+  else
+    ORCA_PORT="6768"
+  fi
+fi
+if [[ ! "$ORCA_HOST" =~ ^[A-Za-z0-9._:-]+$ ]]; then
+  echo "Invalid ORCA_HOST: $ORCA_HOST" >&2
+  exit 1
+fi
+if [[ ! "$ORCA_PORT" =~ ^[0-9]{1,5}$ ]] || (( ORCA_PORT < 1 || ORCA_PORT > 65535 )); then
+  echo "Invalid ORCA_PORT: $ORCA_PORT" >&2
+  exit 1
+fi
 PUBLIC_URL="${ORCA_PUBLIC_URL:-http://${ORCA_HOST}:${ORCA_PORT}}"
 
 if [[ -t 1 ]]; then
@@ -21,7 +57,7 @@ else
 fi
 
 port_open() {
-  timeout 1 bash -c "exec 3<>/dev/tcp/${ORCA_HOST}/${ORCA_PORT}" 2>/dev/null
+  timeout 1 bash -c 'exec 3<>"/dev/tcp/$1/$2"' _ "$ORCA_HOST" "$ORCA_PORT" 2>/dev/null
 }
 
 format_mem() {

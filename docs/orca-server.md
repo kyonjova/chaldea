@@ -31,14 +31,20 @@ weights and KV cache (see [design.md](design.md)).
 
 ## 1. Install the Headless ARM64 Archive
 
-For automatic versioned installs, rollback-safe updates, and PTY-daemon status inspection across both `arm64` and `x86_64` hosts, see the packaged helper scripts and unit file in [uplink/examples/orca-mgmt/](../uplink/examples/orca-mgmt/README.md) (`orca-update-server`, `orca-server-mgmt`, and `orca-serve.service`).
-
-Or unpack the native Linux ARM64 headless release (`orca-server-linux-arm64.tar.gz`) manually on your target Spark node (for example `spark-0`) under `~/.local/opt/orca-server/current/`:
+For automatic versioned installs, rollback-safe updates, and PTY-daemon status inspection across both `arm64` and `x86_64` hosts, install the packaged helper scripts from [uplink/examples/orca-mgmt/](../uplink/examples/orca-mgmt/README.md) (`orca-update-server` and `orca-server-mgmt`), which extract into `~/.local/opt/orca-server/` and manage the user-writable symlink `~/.local/bin/orca-ide`:
 
 ```sh
-mkdir -p ~/.local/opt/orca-server/current
+install -m 0755 uplink/examples/orca-mgmt/orca-update-server uplink/examples/orca-mgmt/orca-server-mgmt ~/.local/bin/
+orca-update-server
+```
+
+Or unpack the native Linux ARM64 headless release (`orca-server-linux-arm64.tar.gz`) manually on your target Spark node (for example `spark-0`) under `~/.local/opt/orca-server/current/` and link `~/.local/bin/orca-ide`:
+
+```sh
+mkdir -p ~/.local/opt/orca-server/current ~/.local/bin
 tar -xzf orca-server-linux-arm64.tar.gz -C ~/.local/opt/orca-server/current --strip-components=1
-~/.local/opt/orca-server/current/bin/orca-ide --version
+ln -sfn ~/.local/opt/orca-server/current/bin/orca-ide ~/.local/bin/orca-ide
+~/.local/bin/orca-ide --version
 ```
 
 ---
@@ -123,15 +129,15 @@ scheduled Quiet Hours unloads.
 
 ## 4. Pair Clients & Operate On Demand
 
-1. Keep `--no-pairing` on `ExecStart` in `orca-serve.service` so no unsolicited pairing link sits open at startup, and start the service from Aurora (**Services → Start**), `chaldea top` (`[v] → Enter`), or `systemctl --user start orca-serve.service`.
+1. Keep `--no-pairing` on `ExecStart` in `orca-server.service` so no unsolicited pairing link sits open at startup, and start the service from Aurora (**Services → Start**), `chaldea top` (`[v] → Enter`), or `systemctl --user start orca-server.service`.
 2. Mint a fresh pairing offer **live without restarting** (use `orca-ide`, not `orca`, so Ubuntu does not launch the GNOME screen reader; each pairing link is single-use per device):
    - **Desktop / another PC** (Orca → **Settings → Remote Orca Servers → Add Server**):
      ```sh
-     ORCA_USER_DATA_PATH="$HOME/.config/orca" /usr/local/bin/orca-ide pair --address <your-pairing-address>
+     ORCA_USER_DATA_PATH="$HOME/.config/orca" ~/.local/bin/orca-ide pair --address <your-pairing-address>
      ```
    - **Phone / Orca Mobile** (prints a terminal QR code + link):
      ```sh
-     ORCA_USER_DATA_PATH="$HOME/.config/orca" /usr/local/bin/orca-ide pair --mobile --address <your-pairing-address>
+     ORCA_USER_DATA_PATH="$HOME/.config/orca" ~/.local/bin/orca-ide pair --mobile --address <your-pairing-address>
      ```
    - Pass `--rotate` to mint a fresh link if an earlier offer was already consumed, and list/revoke paired devices anytime with `orca-ide pair devices` / `orca-ide pair revoke <id>`.
 3. Toggle **Stop** / **Start** whenever you need coding sessions vs. maximum KV-cache headroom — previously paired desktop and mobile clients reconnect automatically across restarts:
@@ -160,5 +166,5 @@ Because Orca ships frequent releases, Chaldea tracks `orca-server` natively in *
 Install the de-identified updater from `uplink/examples/orca-mgmt/orca-update-server` into `~/.local/bin/orca-update-server` (`chmod 755`):
 
 - **CLI (interactive):** `orca-update-server` (or `orca-update-server --yes` non-interactively).
-- **Aurora Web UI:** Open **System → Doctor & Tools → Companion Tools**, click **Check Updates**, and click **Upgrade** on `orca-server` (`POST /api/tools/orca-server/upgrade`, `Admin` scope). To allow non-interactive upgrades without a sudo prompt, either install the symlink into a user-writable directory (`ORCA_BIN_LINK=$HOME/.local/bin/orca-ide`) or grant passwordless `ln -sfn` for `/usr/local/bin/orca-ide`.
-- Stopped on-demand services stay stopped after upgrading; running services restart and verify TCP readiness before pruning older versions.
+- **Aurora Web UI:** Open **System → Doctor & Tools → Companion Tools**, click **Check Updates**, and click **Upgrade** on `orca-server` (`POST /api/tools/orca-server/upgrade`, `Admin` scope). Because `orca-update-server` defaults to `~/.local/bin/orca-ide`, no `sudo` is required; if you override `ORCA_BIN_LINK=/usr/local/bin/orca-ide`, grant passwordless `ln -sfn` or configure a matching `[[tools]]` `program` entry. Upgrades run in a detached server task so browser disconnects or short reverse-proxy timeouts (`proxy_read_timeout`) will not interrupt an in-flight install (set `proxy_read_timeout 180s;` in Nginx Proxy Manager if you want the live output summary in the browser).
+- Stopped on-demand services stay stopped after upgrading; running services restart, auto-detect `--bind`/`--port` from `ExecStart` (or your registered `[[service]]` URL), and verify TCP readiness before pruning older versions.

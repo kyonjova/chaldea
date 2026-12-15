@@ -789,6 +789,15 @@ impl std::fmt::Debug for GatewayHookConfig {
             .keys()
             .map(|k| (k.as_str(), "[REDACTED]"))
             .collect();
+        let safe_token_env = self
+            .token_env
+            .as_deref()
+            .map(crate::util::sanitize_env_var_display);
+        let safe_header_envs: BTreeMap<&str, &str> = self
+            .header_envs
+            .iter()
+            .map(|(k, v)| (k.as_str(), crate::util::sanitize_env_var_display(v)))
+            .collect();
         f.debug_struct("GatewayHookConfig")
             .field("name", &self.name)
             .field("enabled", &self.enabled)
@@ -797,9 +806,9 @@ impl std::fmt::Debug for GatewayHookConfig {
             .field("method", &self.method)
             .field("payload", &self.payload)
             .field("token", &self.token.as_ref().map(|_| "[REDACTED]"))
-            .field("token_env", &self.token_env)
+            .field("token_env", &safe_token_env)
             .field("headers", &redacted_headers)
-            .field("header_envs", &self.header_envs)
+            .field("header_envs", &safe_header_envs)
             .field("command", &self.command)
             .field("timeout_seconds", &self.timeout_seconds)
             .finish()
@@ -1119,13 +1128,17 @@ impl OpenAiRouterConfig {
 
 impl std::fmt::Debug for OpenAiRouterConfig {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let safe_api_key_env = self
+            .api_key_env
+            .as_deref()
+            .map(crate::util::sanitize_env_var_display);
         f.debug_struct("OpenAiRouterConfig")
             .field("enabled", &self.enabled)
             .field("listen", &self.listen)
             .field("public_url", &self.public_url)
             .field("require_auth", &self.require_auth)
             .field("api_keys_count", &self.api_keys.len())
-            .field("api_key_env", &self.api_key_env)
+            .field("api_key_env", &safe_api_key_env)
             .field("active_model_alias", &self.active_model_alias)
             .field("include_http_services", &self.include_http_services)
             .field("max_body_bytes", &self.max_body_bytes)

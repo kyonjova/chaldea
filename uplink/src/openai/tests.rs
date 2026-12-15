@@ -4828,3 +4828,48 @@ fn hotswap_caller_extracts_peer_ip_forwarded_and_user_agent() {
     assert_eq!(caller.user_agent.as_deref(), Some("bifrost/1.2client"));
     assert_eq!(caller.path.as_deref(), Some("/v1/chat/completions"));
 }
+
+#[test]
+fn active_model_alias_prefers_text_llm_metadata_over_concurrent_media_model() {
+    use super::models::{build_active_alias_model_info, build_active_alias_model_object};
+    let targets = vec![
+        RouteTarget {
+            model: "Diffusion-Image".into(),
+            group: "img-grp".into(),
+            url: "http://127.0.0.1:7778".into(),
+            max_model_len: Some(262_144),
+            model_meta: Some(crate::prom::ModelMetadata {
+                modality: Some("text->image".into()),
+                input_modalities: vec!["text".into()],
+                output_modalities: vec!["image".into()],
+                ..Default::default()
+            }),
+            load: 0,
+            source: "flare",
+        },
+        RouteTarget {
+            model: "Text-LLM-32B".into(),
+            group: "llm-grp".into(),
+            url: "http://127.0.0.1:7777".into(),
+            max_model_len: Some(65_536),
+            model_meta: Some(crate::prom::ModelMetadata {
+                modality: Some("text->text".into()),
+                input_modalities: vec!["text".into()],
+                output_modalities: vec!["text".into()],
+                ..Default::default()
+            }),
+            load: 1,
+            source: "flare",
+        },
+    ];
+
+    let obj = build_active_alias_model_object("active", &targets);
+    assert_eq!(obj["chaldea"]["active_target"], "Text-LLM-32B");
+    assert_eq!(obj["max_model_len"], 65_536);
+    assert_eq!(obj["architecture"]["modality"], "text->text");
+
+    let info = build_active_alias_model_info("active", &targets);
+    assert_eq!(info["model_info"]["mode"], "chat");
+    assert_eq!(info["model_info"]["max_input_tokens"], 65_536);
+    assert_eq!(info["model_info"]["chaldea_status"], "active");
+}

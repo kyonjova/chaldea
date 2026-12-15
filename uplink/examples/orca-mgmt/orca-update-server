@@ -2,8 +2,16 @@
 set -euo pipefail
 
 INSTALL_BASE="$HOME/.local/opt/orca-server"
-BIN_LINK="${ORCA_BIN_LINK:-/usr/local/bin/orca-ide}"
-SERVICE_NAME="${ORCA_SERVICE_NAME:-orca-serve.service}"
+BIN_LINK="${ORCA_BIN_LINK:-$HOME/.local/bin/orca-ide}"
+if [[ -n "${ORCA_SERVICE_NAME:-}" ]]; then
+  SERVICE_NAME="$ORCA_SERVICE_NAME"
+elif [[ -f "$HOME/.config/systemd/user/orca-server.service" ]]; then
+  SERVICE_NAME="orca-server.service"
+elif [[ -f "$HOME/.config/systemd/user/orca-serve.service" ]]; then
+  SERVICE_NAME="orca-serve.service"
+else
+  SERVICE_NAME="orca-server.service"
+fi
 KEEP_VERSIONS=2
 AUTO_YES=0
 
@@ -51,6 +59,10 @@ LATEST_VER="${LATEST_TAG#v}"
 
 if [[ -z "$LATEST_VER" ]]; then
   echo "Failed to fetch latest Orca release from GitHub." >&2
+  exit 1
+fi
+if [[ ! "$LATEST_VER" =~ ^[0-9]+\.[0-9]+\.[0-9]+([.-][A-Za-z0-9_]+)*$ ]]; then
+  echo "Refusing unexpected Orca release version: $LATEST_VER" >&2
   exit 1
 fi
 
@@ -145,11 +157,14 @@ mv "$STAGED_DIR" "$INSTALL_BASE/$NEW_DIR_NAME"
 touch "$INSTALL_BASE/$NEW_DIR_NAME"
 
 BIN_DIR="$(dirname "$BIN_LINK")"
+if [[ "$BIN_DIR" == "$HOME/.local/bin" ]]; then
+  mkdir -p "$BIN_DIR"
+fi
 if [[ -w "$BIN_DIR" ]]; then
   ln -sfn "$INSTALL_BASE/$NEW_DIR_NAME/bin/orca-ide" "$BIN_LINK"
 elif (( AUTO_YES )) || [[ ! -t 0 ]]; then
   if ! sudo -n ln -sfn "$INSTALL_BASE/$NEW_DIR_NAME/bin/orca-ide" "$BIN_LINK"; then
-    echo "${RED}::${RESET} ${BOLD}ERROR: passwordless sudo is required to update $BIN_LINK non-interactively (or set ORCA_BIN_LINK=\$HOME/.local/bin/orca-ide).${RESET}" >&2
+    echo "${RED}::${RESET} ${BOLD}ERROR: passwordless sudo is required to update $BIN_LINK non-interactively (or use default ORCA_BIN_LINK=\$HOME/.local/bin/orca-ide).${RESET}" >&2
     exit 1
   fi
 else
@@ -161,40 +176,67 @@ if [[ ! -x "$BIN_LINK" ]]; then
   exit 1
 fi
 
+# Auto-detect --bind and --port from systemd unit ExecStart when ORCA_HOST / ORCA_PORT are unset.
+detect_probe_endpoint() {
+  local exec_line
+  exec_line=$(systemctl --user show -p ExecStart --value "$SERVICE_NAME" 2>/dev/null || true)
+  if [[ -z "${ORCA_HOST:-}" ]]; then
+    if [[ "$exec_line" =~ --bind[[:space:]=]+([^[:space:]\;]+) ]]; then
+      local b="${BASH_REMATCH[1]}"
+      if [[ "$b" == "0.0.0.0" || "$b" == "::" || "$b" == "[::]" ]]; then
+        ORCA_HOST="127.0.0.1"
+      else
+        ORCA_HOST="$b"
+      fi
+    else
+      ORCA_HOST="127.0.0.1"
+    fi
+  fi
+  if [[ -z "${ORCA_PORT:-}" ]]; then
+    if [[ "$exec_line" =~ --port[[:space:]=]+([0-9]+) ]]; then
+      ORCA_PORT="${BASH_REMATCH[1]}"
+    else
+      ORCA_PORT="6768"
+    fi
+  fi
+  if [[ ! "$ORCA_HOST" =~ ^[A-Za-z0-9._:-]+$ ]]; then
+    echo "${RED}::${RESET} ${BOLD}ERROR: invalid ORCA_HOST '${ORCA_HOST}'.${RESET}" >&2
+    exit 1
+  fi
+  if [[ ! "$ORCA_PORT" =~ ^[0-9]{1,5}$ ]] || (( ORCA_PORT < 1 || ORCA_PORT > 65535 )); then
+    echo "${RED}::${RESET} ${BOLD}ERROR: invalid ORCA_PORT '${ORCA_PORT}'.${RESET}" >&2
+    exit 1
+  fi
+}
+
 # 7. Restart service and verify health only if it was already running (preserves on-demand stopped state).
 WAS_ACTIVE=0
 if systemctl --user is-active --quiet "$SERVICE_NAME" 2>/dev/null; then
   WAS_ACTIVE=1
-  MGMT_BIN="$HOME/.local/bin/orca-server-mgmt"
-  if [[ "$SERVICE_NAME" == "orca-serve.service" && -x "$MGMT_BIN" ]]; then
-    "$MGMT_BIN" restart
-  else
-    ORCA_HOST="${ORCA_HOST:-127.0.0.1}"
-    ORCA_PORT="${ORCA_PORT:-6768}"
-    systemctl --user reset-failed "$SERVICE_NAME" 2>/dev/null || true
-    systemctl --user restart "$SERVICE_NAME"
-    deadline=$((SECONDS + 20))
-    ACTIVE_STATE="unknown"; SUB_STATE="unknown"; MAIN_PID="0"
-    healthy=0
-    while (( SECONDS < deadline )); do
-      sleep 1
-      ACTIVE_STATE=$(systemctl --user show -p ActiveState --value "$SERVICE_NAME" 2>/dev/null || echo "unknown")
-      SUB_STATE=$(systemctl --user show -p SubState --value "$SERVICE_NAME" 2>/dev/null || echo "unknown")
-      MAIN_PID=$(systemctl --user show -p MainPID --value "$SERVICE_NAME" 2>/dev/null || echo "0")
-      if [[ "$ACTIVE_STATE" == "failed" || "$ACTIVE_STATE" == "inactive" ]]; then
-        break
-      fi
-      if [[ "$ACTIVE_STATE" == "active" && "$SUB_STATE" == "running" && "$MAIN_PID" != "0" ]] \
-        && timeout 1 bash -c "exec 3<>/dev/tcp/${ORCA_HOST}/${ORCA_PORT}" 2>/dev/null; then
-        healthy=1
-        break
-      fi
-    done
-    if (( ! healthy )); then
-      echo "${RED}::${RESET} ${BOLD}ERROR: ${SERVICE_NAME} failed health check (state=${ACTIVE_STATE}/${SUB_STATE}, pid=${MAIN_PID}).${RESET}" >&2
-      journalctl --user -u "$SERVICE_NAME" -n 25 --no-pager >&2 || true
-      exit 1
+  detect_probe_endpoint
+  systemctl --user reset-failed "$SERVICE_NAME" 2>/dev/null || true
+  systemctl --user restart "$SERVICE_NAME"
+  deadline=$((SECONDS + 20))
+  ACTIVE_STATE="unknown"; SUB_STATE="unknown"; MAIN_PID="0"
+  healthy=0
+  while (( SECONDS < deadline )); do
+    sleep 1
+    ACTIVE_STATE=$(systemctl --user show -p ActiveState --value "$SERVICE_NAME" 2>/dev/null || echo "unknown")
+    SUB_STATE=$(systemctl --user show -p SubState --value "$SERVICE_NAME" 2>/dev/null || echo "unknown")
+    MAIN_PID=$(systemctl --user show -p MainPID --value "$SERVICE_NAME" 2>/dev/null || echo "0")
+    if [[ "$ACTIVE_STATE" == "failed" || "$ACTIVE_STATE" == "inactive" ]]; then
+      break
     fi
+    if [[ "$ACTIVE_STATE" == "active" && "$SUB_STATE" == "running" && "$MAIN_PID" != "0" ]] \
+      && timeout 1 bash -c 'exec 3<>"/dev/tcp/$1/$2"' _ "$ORCA_HOST" "$ORCA_PORT" 2>/dev/null; then
+      healthy=1
+      break
+    fi
+  done
+  if (( ! healthy )); then
+    echo "${RED}::${RESET} ${BOLD}ERROR: ${SERVICE_NAME} failed health check on ${ORCA_HOST}:${ORCA_PORT} (state=${ACTIVE_STATE}/${SUB_STATE}, pid=${MAIN_PID}).${RESET}" >&2
+    journalctl --user -u "$SERVICE_NAME" -n 25 --no-pager >&2 || true
+    exit 1
   fi
 fi
 

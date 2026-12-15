@@ -82,7 +82,7 @@
 		const q = serviceSearch.trim().toLowerCase();
 		return liveServices.filter((svc) => {
 			if (stateFilter === 'ready' && svc.state !== 'ready') return false;
-			if (stateFilter === 'stopped' && svc.state === 'ready') return false;
+			if (stateFilter === 'stopped' && svc.state !== 'stopped') return false;
 			if (kindFilter !== 'all' && svc.kind !== kindFilter) return false;
 			if (!q) return true;
 			return (
@@ -466,9 +466,13 @@
 		<div class="cockpit-card p-8 text-center text-sm" style="color: var(--c-muted)">
 			Loading services…
 		</div>
+	{:else if liveServices.length === 0}
+		<div class="cockpit-card p-8 text-center text-sm" style="color: var(--c-muted)">
+			No services registered yet. Click <strong>Add Service</strong> to monitor or manage one.
+		</div>
 	{:else if groupedByNode.length === 0}
 		<div class="cockpit-card p-8 text-center text-sm" style="color: var(--c-muted)">
-			No services registered on this selection yet. Click <strong>Add Service</strong> to monitor or manage one.
+			No services match the current filter.
 		</div>
 	{:else}
 		<div class="grid min-w-0 grid-cols-1 gap-4 xl:grid-cols-2">

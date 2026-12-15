@@ -73,7 +73,7 @@ fn resolve_token(hook: &GatewayHookConfig) -> Option<String> {
         .token_env
         .as_deref()
         .map(str::trim)
-        .filter(|s| !s.is_empty())?;
+        .filter(|s| crate::util::is_valid_env_var_name(s))?;
     std::env::var(var)
         .ok()
         .map(|v| v.trim().to_owned())
@@ -91,6 +91,11 @@ fn resolve_webhook_headers(hook: &GatewayHookConfig) -> Result<BTreeMap<String, 
         if var.is_empty() {
             return Err(format!(
                 "gateway hook header '{name}' has an empty environment variable name in header_envs"
+            ));
+        }
+        if !crate::util::is_valid_env_var_name(var) {
+            return Err(format!(
+                "gateway hook header '{name}' has an invalid environment variable name in header_envs (use an env var identifier, not a literal secret)"
             ));
         }
         let val = std::env::var(var)
@@ -211,6 +216,17 @@ pub fn validate_hooks(hooks: &[GatewayHookConfig]) -> Vec<String> {
                         "gateway hook '{base}' sets both 'token' and 'token_env' ('token' takes precedence)"
                     ));
                 }
+                if let Some(var) = hook
+                    .token_env
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    && !crate::util::is_valid_env_var_name(var)
+                {
+                    warnings.push(format!(
+                        "gateway hook '{base}' token_env is not a valid environment variable identifier (use an env var name, not a literal secret)"
+                    ));
+                }
                 for (header_name, env_var) in &hook.header_envs {
                     let name = header_name.trim();
                     let var = env_var.trim();
@@ -221,6 +237,10 @@ pub fn validate_hooks(hooks: &[GatewayHookConfig]) -> Vec<String> {
                     } else if var.is_empty() {
                         warnings.push(format!(
                             "gateway hook '{base}' header_envs.{name} has an empty environment variable name"
+                        ));
+                    } else if !crate::util::is_valid_env_var_name(var) {
+                        warnings.push(format!(
+                            "gateway hook '{base}' header_envs.{name} is not a valid environment variable identifier (use an env var name, not a literal secret)"
                         ));
                     } else if std::env::var(var).ok().is_none_or(|v| v.trim().is_empty()) {
                         warnings.push(format!(
@@ -340,7 +360,11 @@ impl GatewayState {
                     "method": hook.method,
                     "payload": hook.payload.as_str(),
                     "has_token": hook_has_auth(hook),
-                    "header_envs": hook.header_envs,
+                    "header_envs": hook
+                        .header_envs
+                        .iter()
+                        .map(|(k, v)| (k.as_str(), crate::util::sanitize_env_var_display(v)))
+                        .collect::<BTreeMap<_, _>>(),
                     "timeout_seconds": hook.timeout_seconds,
                     "last_event": rec.and_then(|r| r.last_event.as_ref()),
                     "last_run_at": rec.and_then(|r| r.last_run_at),
@@ -1376,6 +1400,33 @@ mod tests {
                 .iter()
                 .any(|w| w.contains("CHALDEA_DEFINITELY_UNSET_VAR_999"))
         );
+
+        // Literal secret accidentally pasted into header_envs / token_env must be rejected & redacted.
+        let mut misconfigured = GatewayHookConfig {
+            name: "bad-hook".into(),
+            enabled: true,
+            kind: GatewayHookKind::Webhook,
+            url: Some("http://192.0.2.20:8080/refresh".into()),
+            token_env: Some("Bearer super-secret-tok".into()),
+            ..GatewayHookConfig::default()
+        };
+        misconfigured
+            .header_envs
+            .insert("Authorization".into(), "Basic YWRtaW46c2VjcmV0".into());
+        let bad_dbg = format!("{misconfigured:?}");
+        assert!(!bad_dbg.contains("YWRtaW46c2VjcmV0"));
+        assert!(!bad_dbg.contains("super-secret-tok"));
+        assert!(bad_dbg.contains("<invalid-env-var-name>"));
+        let bad_err = resolve_webhook_headers(&misconfigured).unwrap_err();
+        assert!(!bad_err.contains("YWRtaW46c2VjcmV0"));
+        let bad_warns = validate_hooks(std::slice::from_ref(&misconfigured));
+        assert!(bad_warns.iter().all(|w| !w.contains("YWRtaW46c2VjcmV0")));
+        assert!(bad_warns.iter().all(|w| !w.contains("super-secret-tok")));
+        let mgr = GatewayState::default();
+        let snap = mgr.snapshot(std::slice::from_ref(&misconfigured), &[]);
+        let snap_str = snap.to_string();
+        assert!(!snap_str.contains("YWRtaW46c2VjcmV0"));
+        assert!(snap_str.contains("<invalid-env-var-name>"));
 
         unsafe { std::env::remove_var(var_name) };
     }

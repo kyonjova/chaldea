@@ -340,6 +340,7 @@ impl Maintenance {
         };
         if cleared {
             self.shell.remove_persisted();
+            self.shell.emit(MaintEvent::Cleared);
         }
         Ok(cleared)
     }

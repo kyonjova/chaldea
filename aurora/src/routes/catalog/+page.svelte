@@ -139,7 +139,9 @@
 	});
 
 	let pagedCores = $derived.by(() => {
-		const start = (corePage - 1) * corePageSize;
+		const totalPages = Math.max(1, Math.ceil(filteredCores.length / Math.max(1, corePageSize)));
+		const clamped = Math.min(Math.max(1, corePage), totalPages);
+		const start = (clamped - 1) * corePageSize;
 		return filteredCores.slice(start, start + corePageSize);
 	});
 
@@ -181,7 +183,9 @@
 	});
 
 	let pagedRecipes = $derived.by(() => {
-		const start = (recipePage - 1) * recipePageSize;
+		const totalPages = Math.max(1, Math.ceil(filteredRecipes.length / Math.max(1, recipePageSize)));
+		const clamped = Math.min(Math.max(1, recipePage), totalPages);
+		const start = (clamped - 1) * recipePageSize;
 		return filteredRecipes.slice(start, start + recipePageSize);
 	});
 

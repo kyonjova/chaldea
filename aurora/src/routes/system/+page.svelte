@@ -13,18 +13,20 @@
 
 	let fleetStripNodes = $derived.by(() => {
 		const nodes = cluster.sample?.nodes ?? {};
+		const streamUp = cluster.connected;
 		return Object.entries(nodes)
 			.sort(([a], [b]) => a.localeCompare(b))
 			.map(([name, n]) => ({
 				name,
-				reachable: n.reachable,
+				reachable: streamUp && n.reachable,
+				streamUp,
 				temp: n.temperature,
 				util: n.utilization,
 				memUsedPct:
 					n.memory_total != null && n.memory_total > 0 && n.memory_free != null
 						? Math.round(((n.memory_total - n.memory_free) / n.memory_total) * 100)
 						: null,
-				error: n.error ?? null
+				error: !streamUp ? 'Uplink SSE disconnected' : (n.error ?? null)
 			}));
 	});
 
@@ -120,11 +122,20 @@
 	{#if fleetStripNodes.length > 0}
 		<div class="grid grid-cols-2 gap-2 sm:grid-cols-4">
 			{#each fleetStripNodes as node (node.name)}
-				{@const dotColor = node.reachable ? 'var(--c-ok)' : 'var(--c-crimson)'}
+				{@const dotColor = !node.streamUp
+					? 'var(--c-amber)'
+					: node.reachable
+						? 'var(--c-ok)'
+						: 'var(--c-crimson)'}
+				{@const statusLabel = !node.streamUp
+					? 'uplink offline'
+					: node.reachable
+						? 'online'
+						: 'offline'}
 				<div
 					class="cockpit-card flex items-center justify-between gap-2 px-3 py-2 text-xs"
-					style="border-color: {node.reachable ? 'var(--c-border)' : 'color-mix(in srgb, var(--c-crimson) 55%, var(--c-border))'}"
-					title={node.error ? `${node.name}: ${node.error}` : `${node.name} online`}
+					style="border-color: {node.reachable ? 'var(--c-border)' : `color-mix(in srgb, ${dotColor} 55%, var(--c-border))`}"
+					title={node.error ? `${node.name}: ${node.error}` : `${node.name} ${statusLabel}`}
 				>
 					<div class="flex min-w-0 items-center gap-2">
 						<span
@@ -135,15 +146,17 @@
 							<div class="truncate font-mono font-bold" style="color: var(--c-text)">
 								{node.name}
 							</div>
-							<div class="font-mono text-[10px]" style="color: {node.reachable ? 'var(--c-ok)' : 'var(--c-crimson)'}">
-								{node.reachable ? 'online' : 'offline'}
+							<div class="font-mono text-[10px]" style="color: {dotColor}">
+								{statusLabel}
 							</div>
 						</div>
 					</div>
 					{#if node.reachable}
 						<div class="shrink-0 text-right font-mono text-[10px]" style="color: var(--c-muted)">
 							{#if node.memUsedPct != null}
-								<div>{node.memUsedPct}% RAM</div>
+								<div>{node.memUsedPct}% RAM{#if node.util != null} · {Math.round(node.util)}% GPU{/if}</div>
+							{:else if node.util != null}
+								<div>{Math.round(node.util)}% GPU</div>
 							{/if}
 							{#if node.temp != null}
 								<div>{Math.round(node.temp)}°C</div>

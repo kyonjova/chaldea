@@ -13,7 +13,7 @@
 	import { apiPost, fetchJsonOrNull } from '$lib/api';
 	import StatusBadge from '$lib/components/StatusBadge.svelte';
 	import { cluster } from '$lib/stores/cluster.svelte';
-	import type { DoctorReport, ToolStatus } from '$lib/types';
+	import type { DoctorReport, ToolStatus, ToolUpgradeResult } from '$lib/types';
 
 	// Doctor & Tools state
 	let doctor = $state<DoctorReport | null>(null);
@@ -22,16 +22,47 @@
 	let loadingDoctor = $state(false);
 	let upgradingOrca = $state(false);
 	let orcaUpgradeLog = $state<string | null>(null);
+	let doctorSeq = 0;
+	let toolsSeq = 0;
+
+	async function loadDoctor(probeSsh = false) {
+		const seq = ++doctorSeq;
+		loadingDoctor = true;
+		try {
+			const dData = await fetchJsonOrNull<DoctorReport>(`/api/doctor${probeSsh ? '?ssh=1' : ''}`);
+			if (seq === doctorSeq && dData) {
+				doctor = dData;
+			}
+		} finally {
+			if (seq === doctorSeq) {
+				loadingDoctor = false;
+			}
+		}
+	}
+
+	async function loadTools(checkUpdates: boolean) {
+		const seq = ++toolsSeq;
+		if (checkUpdates) checkingUpdates = true;
+		try {
+			const tData = await fetchJsonOrNull<{ tools?: ToolStatus[] }>(
+				`/api/tools${checkUpdates ? '?check_updates=1' : ''}`
+			);
+			if (seq === toolsSeq && tData) {
+				tools = tData.tools ?? [];
+			}
+		} finally {
+			if (seq === toolsSeq) {
+				checkingUpdates = false;
+			}
+		}
+	}
 
 	async function upgradeOrcaServer() {
+		if (upgradingOrca) return;
 		upgradingOrca = true;
 		orcaUpgradeLog = null;
 		try {
-			const res = await apiPost<{
-				previous_version?: string | null;
-				new_version?: string | null;
-				output?: string;
-			}>('/api/tools/orca-server/upgrade', undefined, {
+			const res = await apiPost<ToolUpgradeResult>('/api/tools/orca-server/upgrade', undefined, {
 				fallbackError: 'Orca server upgrade failed'
 			});
 			if (!res.ok) {
@@ -50,32 +81,15 @@
 			if (res.data.output) {
 				orcaUpgradeLog = res.data.output;
 			}
-			await loadDoctorAndTools(true, false);
+			await loadTools(true);
 		} finally {
 			upgradingOrca = false;
 		}
 	}
 
-	async function loadDoctorAndTools(checkUpdates: boolean, probeSsh = false) {
-		loadingDoctor = true;
-		if (checkUpdates) checkingUpdates = true;
-		try {
-			const [dData, tData] = await Promise.all([
-				fetchJsonOrNull<DoctorReport>(`/api/doctor${probeSsh ? '?ssh=1' : ''}`),
-				fetchJsonOrNull<{ tools?: ToolStatus[] }>(
-					`/api/tools${checkUpdates ? '?check_updates=1' : ''}`
-				)
-			]);
-			if (dData) doctor = dData;
-			if (tData) tools = tData.tools ?? [];
-		} finally {
-			loadingDoctor = false;
-			checkingUpdates = false;
-		}
-	}
-
 	onMount(() => {
-		void loadDoctorAndTools(false, false);
+		void loadDoctor(false);
+		void loadTools(false);
 	});
 </script>
 
@@ -94,7 +108,7 @@
 							class="inline-flex min-h-8 items-center gap-1 rounded-lg border px-2.5 text-xs transition hover:bg-white/5"
 							style="border-color: var(--c-border); color: var(--c-subtext)"
 							disabled={loadingDoctor}
-							onclick={() => loadDoctorAndTools(false, false)}
+							onclick={() => loadDoctor(false)}
 						>
 							<RefreshCw class="h-3 w-3 {loadingDoctor ? 'animate-spin' : ''}" />
 							Re-run
@@ -104,7 +118,7 @@
 							class="inline-flex min-h-8 items-center gap-1 rounded-lg border px-2.5 text-xs transition hover:bg-white/5"
 							style="border-color: var(--c-border); color: var(--c-accent)"
 							disabled={loadingDoctor}
-							onclick={() => loadDoctorAndTools(false, true)}
+							onclick={() => loadDoctor(true)}
 						>
 							Probe SSH Peers
 						</button>
@@ -149,7 +163,7 @@
 						class="inline-flex min-h-8 items-center gap-1 rounded-lg border px-2.5 text-xs font-medium transition hover:bg-white/5"
 						style="border-color: var(--c-cyan); color: var(--c-cyan)"
 						disabled={checkingUpdates}
-						onclick={() => loadDoctorAndTools(true)}
+						onclick={() => loadTools(true)}
 					>
 						<RefreshCw class="h-3 w-3 {checkingUpdates ? 'animate-spin' : ''}" />
 						{checkingUpdates ? 'Checking…' : 'Check Updates'}

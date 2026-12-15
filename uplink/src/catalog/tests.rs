@@ -1536,5 +1536,43 @@ fn hf_hub_cache_layout_fingerprints_snapshots_and_skips_internal_dirs() {
             .any(|r| r.contains("partial/incomplete"))
     );
 
+    // `classify_local_dir` must classify HF Hub cached directories using their verified snapshot.
+    let hf_entry = &dirs[0];
+    let (kind, promotable) = super::inventory::classify_local_dir(hf_entry, false);
+    assert_eq!(kind, "ignition_checkpoint");
+    assert!(promotable.is_none());
+    let (core_kind, core_promotable) = super::inventory::classify_local_dir(hf_entry, true);
+    assert_eq!(core_kind, "flare_core");
+    assert!(
+        core_promotable
+            .as_deref()
+            .is_some_and(|p| p.ends_with("model.safetensors"))
+    );
+
+    // Escaping symlink for `snapshots/` or `snapshots/<rev>` or `refs/main` must NOT be followed.
+    let outside_dir = root.join("outside-secret-dir");
+    fs::create_dir_all(&outside_dir).unwrap();
+    fs::write(outside_dir.join("config.json"), br#"{"secret":true}"#).unwrap();
+    fs::write(outside_dir.join("secret.safetensors"), b"secret-bytes").unwrap();
+
+    let evil_repo = models_dir.join("models--org--evil-snap");
+    fs::create_dir_all(evil_repo.join("snapshots")).unwrap();
+    fs::create_dir_all(evil_repo.join("refs")).unwrap();
+    symlink(&outside_dir, evil_repo.join("snapshots/evilrev")).unwrap();
+    fs::write(evil_repo.join("refs/main"), "evilrev\n").unwrap();
+    let fp_evil = compute_dir_fingerprint(&evil_repo);
+    assert_eq!(
+        fp_evil.weight_files, 0,
+        "symlinked snapshot subdir outside repo must not be walked"
+    );
+    assert_eq!(fp_evil.metadata_files, 0);
+
+    let evil_snaps_dir = models_dir.join("models--org--evil-snaps-root");
+    fs::create_dir_all(&evil_snaps_dir).unwrap();
+    symlink(&outside_dir, evil_snaps_dir.join("snapshots")).unwrap();
+    let fp_evil_root = compute_dir_fingerprint(&evil_snaps_dir);
+    assert_eq!(fp_evil_root.weight_files, 0);
+    assert_eq!(fp_evil_root.metadata_files, 0);
+
     let _ = fs::remove_dir_all(&root);
 }

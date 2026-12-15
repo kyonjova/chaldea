@@ -5,9 +5,9 @@ Wants=network-online.target
 
 [Service]
 Type=simple
-# Replace <tailscale-or-lan-ip> with the address reachable by paired Orca clients.
-# Use the native Linux ARM64 headless archive (orca-server-linux-arm64.tar.gz) on DGX Spark.
-ExecStart=%h/.local/opt/orca-server/current/bin/orca-ide serve --supervise --port 6768 --bind <tailscale-or-lan-ip> --pairing-address <tailscale-or-lan-ip>
+# Replace 192.0.2.10 with the address reachable by paired Orca clients (LAN or Tailscale IP).
+# Use the native Linux ARM64 headless archive (installed via orca-update-server into ~/.local/bin/orca-ide).
+ExecStart=%h/.local/bin/orca-ide serve --supervise --no-pairing --port 6768 --bind 192.0.2.10 --pairing-address http://192.0.2.10:6768
 Restart=on-failure
 RestartSec=3
 TimeoutStopSec=90

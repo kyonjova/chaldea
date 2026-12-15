@@ -238,25 +238,82 @@ pub(super) async fn get_tools(
     }))
 }
 
+fn resolve_local_orca_upgrade_hint(app: &App) -> Option<tools::OrcaUpgradeHint> {
+    let services = app.services.list_configs();
+    let svc = services
+        .iter()
+        .find(|s| s.config.id.eq_ignore_ascii_case("orca-server"))
+        .or_else(|| {
+            services.iter().find(|s| {
+                s.config
+                    .unit
+                    .as_deref()
+                    .is_some_and(|u| u == "orca-server.service" || u == "orca-serve.service")
+            })
+        })?;
+    // Only apply service hints when the service runs on the local controller host.
+    let is_local = svc
+        .config
+        .node
+        .as_deref()
+        .map(str::trim)
+        .filter(|n| !n.is_empty())
+        .is_none_or(crate::sys::is_local_node);
+    if !is_local {
+        return None;
+    }
+    let parsed_url = reqwest::Url::parse(&svc.config.url).ok();
+    let host = parsed_url
+        .as_ref()
+        .and_then(|u| u.host_str())
+        .map(|h| h.trim_matches(|c| c == '[' || c == ']').to_owned());
+    let port = parsed_url.as_ref().and_then(|u| u.port());
+    Some(tools::OrcaUpgradeHint {
+        unit: svc.config.unit.clone(),
+        host,
+        port,
+    })
+}
+
 /// Trigger an allowlisted non-interactive `orca-update-server --yes` upgrade (`Admin` scope).
+///
+/// Runs inside a detached `tokio::spawn` task so a browser close or reverse-proxy read timeout
+/// cannot drop `ProcessGroupGuard` and `SIGKILL` `orca-update-server` mid-install or skip the
+/// audit log entry.
 pub(super) async fn upgrade_orca_server(
     State(app): State<Arc<App>>,
     Extension(KeyName(key)): Extension<KeyName>,
 ) -> Result<Json, ApiError> {
-    let result = tools::upgrade_orca_server(&app.tool_cache)
+    let hint = resolve_local_orca_upgrade_hint(&app);
+    let app_bg = app.clone();
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    tokio::spawn(async move {
+        let res = tools::upgrade_orca_server(&app_bg.config, &app_bg.tool_cache, hint).await;
+        if let Ok(ref result) = res {
+            app_bg
+                .record_audit(
+                    "maintenance",
+                    json!({
+                        "event": "tool_upgraded",
+                        "tool": result.tool,
+                        "key": key,
+                        "previous_version": result.previous_version,
+                        "new_version": result.new_version,
+                    }),
+                )
+                .await;
+        }
+        let _ = tx.send(res);
+    });
+    let result = rx
         .await
+        .map_err(|_| {
+            ApiError(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "orca-server upgrade task terminated unexpectedly".into(),
+            )
+        })?
         .map_err(|(code, msg)| ApiError(code, msg))?;
-    app.record_audit(
-        "maintenance",
-        json!({
-            "event": "tool_upgraded",
-            "tool": result.tool,
-            "key": key,
-            "previous_version": result.previous_version,
-            "new_version": result.new_version,
-        }),
-    )
-    .await;
     Ok(Json(json!(result)))
 }
 
@@ -463,7 +520,11 @@ pub(super) async fn get_config(State(app): State<Arc<App>>) -> Json {
             "public_url": cfg.openai.public_url,
             "require_auth": cfg.openai.require_auth,
             "api_keys_count": crate::openai::configured_key_count(&cfg.openai),
-            "api_key_env": cfg.openai.api_key_env,
+            "api_key_env": cfg
+                .openai
+                .api_key_env
+                .as_deref()
+                .map(crate::util::sanitize_env_var_display),
             "active_model_alias": cfg.openai.effective_active_model_alias(),
             "include_http_services": cfg.openai.include_http_services,
             "max_body_bytes": cfg.openai.max_body_bytes,
@@ -498,9 +559,16 @@ pub(super) async fn get_config(State(app): State<Arc<App>>) -> Json {
                     || h.token_env.is_some()
                     || h.headers.keys().any(|k| k.eq_ignore_ascii_case("authorization"))
                     || h.header_envs.keys().any(|k| k.eq_ignore_ascii_case("authorization")),
-                "token_env": h.token_env,
+                "token_env": h
+                    .token_env
+                    .as_deref()
+                    .map(crate::util::sanitize_env_var_display),
                 "header_names": h.headers.keys().collect::<Vec<_>>(),
-                "header_envs": h.header_envs,
+                "header_envs": h
+                    .header_envs
+                    .iter()
+                    .map(|(k, v)| (k.as_str(), crate::util::sanitize_env_var_display(v)))
+                    .collect::<std::collections::BTreeMap<_, _>>(),
                 "has_command": !h.command.is_empty(),
                 "timeout_seconds": h.timeout_seconds,
             }))
