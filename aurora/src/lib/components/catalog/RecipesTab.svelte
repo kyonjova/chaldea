@@ -33,6 +33,7 @@
 <!-- TAB 2: Ignition Recipes -->
 <div class="grid min-w-0 gap-3">
 	{#each recipes as r (`${r.source_name}:${r.recipe}:${r.alias}`)}
+		{@const repoUrl = hfRepoUrl(r.repository)}
 		<article class="cockpit-card flex min-w-0 flex-col justify-between gap-3 overflow-hidden p-3.5 sm:flex-row sm:items-center sm:p-4">
 			<div class="min-w-0 space-y-1">
 				<div class="flex flex-wrap items-center gap-2">
@@ -60,9 +61,9 @@
 				</div>
 				<div class="flex flex-wrap gap-3 font-mono text-[11px]" style="color: var(--c-muted)">
 					<span>
-						{#if hfRepoUrl(r.repository)}
+						{#if repoUrl}
 							<a
-								href={hfRepoUrl(r.repository)}
+								href={repoUrl}
 								target="_blank"
 								rel="noopener noreferrer"
 								class="inline-flex items-center gap-1 transition hover:underline"

@@ -857,6 +857,7 @@ export interface StorageInventoryResponse {
 	by_core?: {
 		name: string;
 		display_name: string;
+		parent_model?: string | null;
 		nodes: string[];
 		saved_groups: string[];
 		consistent?: boolean;

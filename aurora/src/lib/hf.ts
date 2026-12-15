@@ -8,10 +8,8 @@ export function hfRepoUrl(repo?: string | null): string | null {
 	const segmentOk = (s: string) =>
 		s.length > 0 &&
 		s.length <= 96 &&
-		!s.startsWith('-') &&
-		!s.startsWith('.') &&
 		!s.includes('..') &&
 		/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(s);
 	if (!segmentOk(owner) || !segmentOk(name)) return null;
-	return `https://huggingface.co/${encodeURIComponent(owner)}/${encodeURIComponent(name)}`;
+	return `https://huggingface.co/${owner}/${name}`;
 }

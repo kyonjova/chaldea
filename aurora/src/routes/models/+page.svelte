@@ -26,7 +26,6 @@
 	import CommandBuilderModal from '$lib/components/CommandBuilderModal.svelte';
 	import PaginationBar from '$lib/components/PaginationBar.svelte';
 	import StatusBadge from '$lib/components/StatusBadge.svelte';
-	import { browser } from '$app/env';
 	import { apiDelete, apiPost, fetchJsonOrNull } from '$lib/api';
 	import { fmtTps } from '$lib/format';
 	import { cluster } from '$lib/stores/cluster.svelte';
@@ -63,7 +62,6 @@
 	let hiddenNames = $state<string[]>([]);
 
 	function readStoredList(key: string): string[] {
-		if (!browser) return [];
 		try {
 			const raw = localStorage.getItem(key);
 			if (!raw) return [];
@@ -75,7 +73,6 @@
 	}
 
 	function writeStoredList(key: string, values: string[]) {
-		if (!browser) return;
 		try {
 			localStorage.setItem(key, JSON.stringify(values));
 		} catch {
@@ -351,6 +348,65 @@
 		}
 	}
 </script>
+{#snippet pinButton(name: string)}
+	<button
+		type="button"
+		class="inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-md transition hover:bg-white/10"
+		style="color: {isPinned(name) ? 'var(--c-amber)' : 'var(--c-muted)'}"
+		title={isPinned(name) ? 'Unpin favorite' : 'Pin favorite to top'}
+		aria-label={isPinned(name) ? `Unpin ${name}` : `Pin ${name}`}
+		onclick={() => togglePin(name)}
+	>
+		<Star class="h-3.5 w-3.5" fill={isPinned(name) ? 'currentColor' : 'none'} />
+	</button>
+{/snippet}
+
+{#snippet deleteControls(name: string, compact: boolean)}
+	{#if confirmDeleteGroup === name}
+		<button
+			type="button"
+			class="{compact ? 'h-7 px-2 text-[11px]' : 'min-h-11 sm:min-h-9 px-3 text-xs'} inline-flex items-center gap-1 rounded-lg border font-semibold transition hover:bg-white/5"
+			style="border-color: var(--c-crimson); background: color-mix(in srgb, var(--c-crimson) 18%, transparent); color: var(--c-crimson)"
+			onclick={() => scheduleDelete(name)}
+			title="Confirm removal in 5 seconds"
+		>
+			<Trash2 class="h-3 w-3" />
+			Delete?
+		</button>
+		<button
+			type="button"
+			class="{compact ? 'h-7 w-7' : 'min-h-11 sm:min-h-9 px-2.5'} inline-flex items-center justify-center rounded-lg border transition hover:bg-white/5"
+			style="border-color: var(--c-border); color: var(--c-subtext)"
+			aria-label="Cancel delete"
+			onclick={() => (confirmDeleteGroup = null)}
+		>
+			<X class="h-3 w-3" />
+		</button>
+	{:else if pendingDeletes[name]}
+		<button
+			type="button"
+			class="{compact ? 'h-7 px-2 text-[11px]' : 'min-h-11 sm:min-h-9 px-3 text-xs'} inline-flex items-center gap-1 rounded-lg border font-semibold transition hover:bg-white/10"
+			style="border-color: var(--c-ok); color: var(--c-ok)"
+			onclick={() => undoDelete(name)}
+			title="Undo removal"
+		>
+			<Undo2 class="h-3 w-3" />
+			{pendingDeletes[name]}s
+		</button>
+	{:else}
+		<button
+			type="button"
+			class="{compact ? 'h-7 px-2 text-[11px]' : 'min-h-11 sm:min-h-9 px-3 text-xs'} inline-flex items-center rounded-lg border transition hover:bg-white/5"
+			style="border-color: color-mix(in srgb, var(--c-border) 45%, transparent); color: var(--c-muted)"
+			onclick={() => scheduleDelete(name)}
+			title="Remove saved group via flare orbit rm"
+			aria-label="Remove {name}"
+		>
+			<Trash2 class="h-3 w-3" />
+		</button>
+	{/if}
+{/snippet}
+
 
 <div class="mx-auto max-w-6xl space-y-4 sm:space-y-5">
 	<!-- Header -->
@@ -741,16 +797,7 @@
 							: 'color-mix(in srgb, var(--c-border) 35%, transparent)'}"
 					>
 						<div class="flex min-w-0 flex-1 items-center gap-2 overflow-hidden">
-							<button
-								type="button"
-								class="inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-md transition hover:bg-white/10"
-								style="color: {isPinned(g.name) ? 'var(--c-amber)' : 'var(--c-muted)'}"
-								title={isPinned(g.name) ? 'Unpin favorite' : 'Pin favorite to top'}
-								aria-label={isPinned(g.name) ? `Unpin ${g.name}` : `Pin ${g.name}`}
-								onclick={() => togglePin(g.name)}
-							>
-								<Star class="h-3.5 w-3.5" fill={isPinned(g.name) ? 'currentColor' : 'none'} />
-							</button>
+							{@render pinButton(g.name)}
 							<h2 class="truncate font-mono text-xs font-bold" style="color: var(--c-text)">{g.name}</h2>
 							<span
 								class="shrink-0 rounded px-1.5 py-0.5 font-mono text-[10px] font-semibold uppercase"
@@ -766,49 +813,7 @@
 							</span>
 						</div>
 						<div class="flex shrink-0 items-center gap-1">
-							{#if confirmDeleteGroup === g.name}
-								<button
-									type="button"
-									class="inline-flex h-7 items-center gap-1 rounded-lg border px-2 text-[11px] font-semibold transition hover:bg-white/5"
-									style="border-color: var(--c-crimson); background: color-mix(in srgb, var(--c-crimson) 18%, transparent); color: var(--c-crimson)"
-									onclick={() => scheduleDelete(g.name)}
-									title="Confirm removal in 5 seconds"
-								>
-									<Trash2 class="h-3 w-3" />
-									{deletingIn ? `${deletingIn}s` : 'Delete?'}
-								</button>
-								<button
-									type="button"
-									class="inline-flex h-7 w-7 items-center justify-center rounded-lg border transition hover:bg-white/5"
-									style="border-color: var(--c-border); color: var(--c-subtext)"
-									aria-label="Cancel delete"
-									onclick={() => (confirmDeleteGroup = null)}
-								>
-									<X class="h-3 w-3" />
-								</button>
-							{:else if deletingIn}
-								<button
-									type="button"
-									class="inline-flex h-7 items-center gap-1 rounded-lg border px-2 text-[11px] font-semibold transition hover:bg-white/10"
-									style="border-color: var(--c-ok); color: var(--c-ok)"
-									onclick={() => undoDelete(g.name)}
-									title="Undo removal"
-								>
-									<Undo2 class="h-3 w-3" />
-									{deletingIn}s
-								</button>
-							{:else}
-								<button
-									type="button"
-									class="inline-flex h-7 items-center gap-1 rounded-lg border px-2 text-[11px] transition hover:bg-white/5"
-									style="border-color: color-mix(in srgb, var(--c-border) 45%, transparent); color: var(--c-muted)"
-									onclick={() => scheduleDelete(g.name)}
-									title="Remove saved group via flare orbit rm"
-									aria-label="Remove {g.name}"
-								>
-									<Trash2 class="h-3 w-3" />
-								</button>
-							{/if}
+							{@render deleteControls(g.name, true)}
 							<button
 								type="button"
 								class="inline-flex h-7 w-7 items-center justify-center rounded-lg transition hover:bg-white/10"
@@ -834,16 +839,7 @@
 						<!-- Group Identity & Metadata -->
 						<div class="min-w-0 flex-1 space-y-1.5">
 							<div class="flex flex-wrap items-center gap-2">
-								<button
-									type="button"
-									class="inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-md transition hover:bg-white/10"
-									style="color: {isPinned(g.name) ? 'var(--c-amber)' : 'var(--c-muted)'}"
-									title={isPinned(g.name) ? 'Unpin favorite' : 'Pin favorite to top'}
-									aria-label={isPinned(g.name) ? `Unpin ${g.name}` : `Pin ${g.name}`}
-									onclick={() => togglePin(g.name)}
-								>
-									<Star class="h-3.5 w-3.5" fill={isPinned(g.name) ? 'currentColor' : 'none'} />
-								</button>
+								{@render pinButton(g.name)}
 								<span
 									class="h-2.5 w-2.5 shrink-0 rounded-full"
 									style="background: {isServing
@@ -1005,37 +1001,7 @@
 									{/if}
 								</button>
 
-								{#if confirmDeleteGroup === g.name}
-									<button
-										type="button"
-										class="inline-flex min-h-11 items-center gap-1 rounded-xl border px-3 text-xs font-semibold transition hover:bg-white/5 sm:min-h-9"
-										style="border-color: var(--c-crimson); background: color-mix(in srgb, var(--c-crimson) 18%, transparent); color: var(--c-crimson)"
-										onclick={() => scheduleDelete(g.name)}
-									>
-										<Trash2 class="h-3.5 w-3.5" />
-										Delete?
-									</button>
-									<button
-										type="button"
-										class="inline-flex min-h-11 items-center rounded-xl border px-2.5 text-xs transition hover:bg-white/5 sm:min-h-9"
-										style="border-color: var(--c-border); color: var(--c-subtext)"
-										onclick={() => (confirmDeleteGroup = null)}
-										aria-label="Cancel delete"
-									>
-										<X class="h-3.5 w-3.5" />
-									</button>
-								{:else}
-									<button
-										type="button"
-										class="inline-flex min-h-11 items-center rounded-xl border px-3 text-xs font-medium transition hover:bg-white/5 sm:min-h-9"
-										style="border-color: color-mix(in srgb, var(--c-border) 45%, transparent); color: var(--c-muted)"
-										onclick={() => scheduleDelete(g.name)}
-										title="Remove saved group via flare orbit rm"
-										aria-label="Remove {g.name}"
-									>
-										<Trash2 class="h-3.5 w-3.5" />
-									</button>
-								{/if}
+								{@render deleteControls(g.name, false)}
 							{/if}
 						</div>
 					</div>

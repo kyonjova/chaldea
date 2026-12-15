@@ -87,7 +87,7 @@ test('mock ephemeral group launch renders in snapshots without crashing and dry_
 });
 
 
-test('mock companion tool upgrade endpoints align with Uplink shapes and disable no-op state', async () => {
+test('mock companion tool upgrade endpoints match documented Uplink rejection and success shapes', async () => {
 	const toolsRes = await handleMockApi(fakeEvent('GET', 'tools?check_updates=1'), 'tools');
 	assert.equal(toolsRes.status, 200);
 	const body = (await toolsRes.json()) as {
@@ -99,7 +99,13 @@ test('mock companion tool upgrade endpoints align with Uplink shapes and disable
 	assert.equal(hf.update_available, true);
 	const astrolabe = body.tools.find((t) => t.name === 'astrolabe');
 	assert.ok(astrolabe);
-	assert.equal(astrolabe.update_available, false);
+	assert.equal(astrolabe.update_available, true);
+	assert.equal(astrolabe.upgradeable, false);
+	assert.ok(astrolabe.upgrade_hint?.includes('cargo install --locked'));
+	// Without check_updates, unsupported update fields are omitted like Uplink.
+	const plainRes = await handleMockApi(fakeEvent('GET', 'tools'), 'tools');
+	const plain = (await plainRes.json()) as { tools: Record<string, unknown>[] };
+	assert.equal('update_available' in plain.tools[0], false);
 
 	const hfUpgrade = await handleMockApi(fakeEvent('POST', 'tools/hf/upgrade'), 'tools/hf/upgrade');
 	assert.equal(hfUpgrade.status, 200);
@@ -111,11 +117,26 @@ test('mock companion tool upgrade endpoints align with Uplink shapes and disable
 	const after = (await afterRes.json()) as { tools: { name: string; update_available: boolean | null }[] };
 	assert.equal(after.tools.find((t) => t.name === 'hf')?.update_available, false);
 
+	// Non-upgradeable tool returns the documented 400 (matching Uplink's allowlist error).
 	const astroUpgrade = await handleMockApi(
 		fakeEvent('POST', 'tools/astrolabe/upgrade'),
 		'tools/astrolabe/upgrade'
 	);
-	assert.equal(astroUpgrade.status, 200);
-	const astroResult = (await astroUpgrade.json()) as { tool: string };
-	assert.equal(astroResult.tool, 'astrolabe');
+	assert.equal(astroUpgrade.status, 400);
+	const astroResult = (await astroUpgrade.json()) as { error: string };
+	assert.equal(typeof astroResult.error, 'string');
+
+	// POST /api/services rejects HTTP-disallowed lifecycle fields, as Uplink does.
+	const badSvc = await handleMockApi(
+		fakeEvent('POST', 'services', {
+			id: 'bad-svc',
+			kind: 'http',
+			driver: 'docker',
+			url: 'http://192.0.2.20:8010',
+			container: 'bad-svc',
+			log: '/var/log/bad.log'
+		}),
+		'services'
+	);
+	assert.equal(badSvc.status, 400);
 });

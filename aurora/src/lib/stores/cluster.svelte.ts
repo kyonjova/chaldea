@@ -448,6 +448,7 @@ class ClusterStore {
 		this.metricsStream = null;
 		this.opStream?.close();
 		this.opStream = null;
+		this.closeDownloadStream();
 		this.closeLogsStream();
 		if (typeof window !== 'undefined' && window.location.pathname !== targetPath) {
 			window.location.href = targetPath;
@@ -464,7 +465,14 @@ class ClusterStore {
 			setJob: (job) => {
 				this.activeDownload = job;
 			},
-			beforeReconnect: async () => this.started && (await this.ensureSessionAlive())
+			beforeReconnect: async () => this.started && (await this.ensureSessionAlive()),
+			onState: (job, prev) => {
+				if (prev?.state === 'running' && job.state !== 'running') {
+					const kind = job.mode === 'relocate' ? 'Relocate' : 'Download';
+					const tone = job.state === 'succeeded' ? 'ok' : job.state === 'cancelled' ? 'warn' : 'err';
+					this.pushToast(tone, `${kind} ${job.repository} ${job.state}`);
+				}
+			}
 		});
 	}
 

@@ -142,7 +142,7 @@ class MockCluster {
 	private hfVersion = '2.3.0';
 	private readonly hfLatestVersion = '2.6.0';
 	private astrolabeVersion = '0.1.6';
-	private readonly astrolabeLatestVersion = '0.1.6';
+	private readonly astrolabeLatestVersion = '0.1.7';
 	private auditEntries: AuditEntry[] = [];
 	private auditSubscribers = new Set<(entry: AuditEntry) => void>();
 	private customGroups: MockGroupDef[] = [...GROUP_DEFS];
@@ -1098,6 +1098,19 @@ class MockCluster {
 					400
 				);
 			}
+			for (const field of ['log', 'start', 'stop', 'pid_file']) {
+				const value = body[field];
+				const nonEmpty =
+					value !== undefined &&
+					value !== null &&
+					(typeof value === 'string' ? value.trim().length > 0 : Array.isArray(value) ? value.length > 0 : true);
+				if (nonEmpty) {
+					return jsonRes(
+						{ error: `${field} cannot be set when registering a service over HTTP; configure it in uplink.toml or via \`chaldea service add\`` },
+						400
+					);
+				}
+			}
 			if (kind === 'tcp') {
 				const tcpMatch = /^tcp:\/\/(\[[A-Fa-f0-9:]+\]|[A-Za-z0-9._-]+|\*):(\d+)$/.exec(url);
 				const rawHost = tcpMatch ? tcpMatch[1] : '';
@@ -1455,7 +1468,6 @@ class MockCluster {
 						version: 'flare 0.0.0',
 						check: 'none',
 						latest: null,
-						update_available: null,
 						upgradeable: false
 					},
 					{
@@ -1466,13 +1478,19 @@ class MockCluster {
 						resolved_path: '/home/operator/.local/bin/astrolabe',
 						version: `astrolabe ${this.astrolabeVersion}`,
 						check: 'github_release',
-						latest: check ? `v${this.astrolabeLatestVersion}` : null,
-						update_available: check ? this.astrolabeVersion !== this.astrolabeLatestVersion : null,
+						...(check
+							? {
+									latest: `v${this.astrolabeLatestVersion}`,
+									update_available: this.astrolabeVersion !== this.astrolabeLatestVersion
+								}
+							: {}),
 						upgradeable: false,
-						upgrade_hint:
-							check && this.astrolabeVersion !== this.astrolabeLatestVersion
-								? 'cargo install --git https://github.com/original-el8/astrolabe --force'
-								: null
+						...(check && this.astrolabeVersion !== this.astrolabeLatestVersion
+							? {
+									upgrade_hint:
+										'cargo install --locked --git https://github.com/original-el8/astrolabe --force'
+								}
+							: {})
 					},
 					{
 						name: 'hf',
@@ -1482,8 +1500,12 @@ class MockCluster {
 						resolved_path: '/home/operator/.local/bin/hf',
 						version: `version: ${this.hfVersion}`,
 						check: 'pypi',
-						latest: check ? this.hfLatestVersion : null,
-						update_available: check ? this.hfVersion !== this.hfLatestVersion : null,
+						...(check
+							? {
+									latest: this.hfLatestVersion,
+									update_available: this.hfVersion !== this.hfLatestVersion
+								}
+							: {}),
 						upgradeable: true
 					},
 					{
@@ -1494,8 +1516,7 @@ class MockCluster {
 						resolved_path: '/home/operator/.local/bin/corona',
 						version: 'corona 0.1.1',
 						check: 'github_release',
-						latest: check ? 'v0.1.1' : null,
-						update_available: check ? false : null,
+						...(check ? { latest: 'v0.1.1', update_available: false } : {}),
 						upgradeable: false
 					},
 					{
@@ -1506,8 +1527,12 @@ class MockCluster {
 						resolved_path: '/home/operator/.local/bin/orca-ide',
 						version: this.orcaVersion,
 						check: 'github_release',
-						latest: check ? `v${this.orcaLatestVersion}` : null,
-						update_available: check ? orcaUpdateAvailable : null,
+						...(check
+							? {
+									latest: `v${this.orcaLatestVersion}`,
+									update_available: orcaUpdateAvailable
+								}
+							: {}),
 						upgradeable: true
 					}
 				]
@@ -1537,49 +1562,34 @@ class MockCluster {
 			});
 		}
 
-		if (subpath === 'tools/hf/upgrade' && method === 'POST') {
+		const toolUpgradeMatch = subpath.match(/^tools\/(hf|astrolabe)\/upgrade$/);
+		if (toolUpgradeMatch && method === 'POST') {
+			const toolName = toolUpgradeMatch[1];
+			if (toolName === 'astrolabe') {
+				return jsonRes(
+					{
+						error:
+							'astrolabe at /home/operator/.local/bin/astrolabe is not a cargo-installed binary; upgrade manually with: cargo install --locked --git https://github.com/original-el8/astrolabe --force'
+					},
+					400
+				);
+			}
 			const prev = this.hfVersion;
 			const next = this.hfLatestVersion;
 			this.hfVersion = next;
 			this.pushAudit({
 				category: 'maintenance',
 				event: 'tool_upgraded',
-				tool: 'hf',
+				tool: toolName,
 				key: 'operator',
 				previous_version: prev,
 				new_version: next
 			});
 			return jsonRes({
-				tool: 'hf',
+				tool: toolName,
 				previous_version: `version: ${prev}`,
 				new_version: `version: ${next}`,
-				output:
-					prev === next
-						? `Resolved ${next} packages; nothing to upgrade.`
-						: `Resolved ${next} packages\nInstalled ${next}`
-			});
-		}
-
-		if (subpath === 'tools/astrolabe/upgrade' && method === 'POST') {
-			const prev = this.astrolabeVersion;
-			const next = this.astrolabeLatestVersion;
-			this.astrolabeVersion = next;
-			this.pushAudit({
-				category: 'maintenance',
-				event: 'tool_upgraded',
-				tool: 'astrolabe',
-				key: 'operator',
-				previous_version: prev,
-				new_version: next
-			});
-			return jsonRes({
-				tool: 'astrolabe',
-				previous_version: `astrolabe ${prev}`,
-				new_version: `astrolabe ${next}`,
-				output:
-					prev === next
-						? 'Package `astrolabe` is already up to date'
-						: `Installed astrolabe ${next}`
+				output: prev === next ? `Resolved ${next} packages; nothing to upgrade.` : `Resolved ${next} packages\nInstalled ${next}`
 			});
 		}
 

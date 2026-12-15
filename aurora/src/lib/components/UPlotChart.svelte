@@ -37,10 +37,9 @@
 	let uPlotCtor = $state<typeof uPlot | null>(null);
 	let width = 480;
 	let hover = $state<{
-		left: number;
-		top: number;
+		leftPx: number;
+		topPx: number;
 		flipLeft: boolean;
-		flipUp: boolean;
 		time: string;
 		rows: { label: string; color: string; value: string }[];
 	} | null>(null);
@@ -53,7 +52,7 @@
 
 	function updateCursorTooltip(u: uPlot) {
 		const idx = u.cursor.idx;
-		if (idx == null || idx < 0 || !timestamps[idx] || u.cursor.left == null || u.cursor.top == null) {
+		if (idx == null || idx < 0 || timestamps[idx] == null || u.cursor.left == null || u.cursor.top == null) {
 			hover = null;
 			return;
 		}
@@ -62,13 +61,19 @@
 			const raw = col?.[idx] as number | null | undefined;
 			return { label: spec.label, color: spec.color, value: formatSeriesValue(spec, raw) };
 		});
-		const left = u.cursor.left ?? 0;
-		const top = u.cursor.top ?? 0;
+		// `cursor.left/top` are relative to `u.over`; add its offset inside the plot to land in
+		// the wrapper's coordinate space, and clamp vertically inside the chart area.
+		const over = u.over as HTMLElement | undefined;
+		const offsetLeft = over?.offsetLeft ?? 0;
+		const offsetTop = over?.offsetTop ?? 0;
+		const x = offsetLeft + (u.cursor.left ?? 0);
+		const y = offsetTop + (u.cursor.top ?? 0);
+		const estHeight = 34 + rows.length * 18;
+		const clampTop = Math.max(0, Math.min(y, u.height + offsetTop - estHeight - 6));
 		hover = {
-			left,
-			top,
-			flipLeft: left > u.width - 190,
-			flipUp: top > u.height - 90 - rows.length * 18,
+			leftPx: x,
+			topPx: clampTop,
+			flipLeft: x > offsetLeft + u.width / 2,
 			time: fmtTs(timestamps[idx]),
 			rows
 		};
@@ -86,6 +91,7 @@
 		if (!container || !uPlotCtor) return;
 		plot?.destroy();
 		plot = null;
+		hover = null;
 
 		const theme = cluster.activeTheme;
 		const data = toAlignedData();
@@ -140,8 +146,7 @@
 					fill: s.fill,
 					width: s.width ?? 2,
 					points: { show: false },
-					value: (_u: uPlot, raw: number | null) =>
-						raw == null ? '—' : `${raw >= 100 ? raw.toFixed(0) : raw.toFixed(1)}${s.unit ?? ''}`
+					value: (_u: uPlot, raw: number | null) => formatSeriesValue(s, raw)
 				}))
 			]
 		};
@@ -171,7 +176,6 @@
 
 		return () => {
 			alive = false;
-			hover = null;
 			ro?.disconnect();
 			plot?.destroy();
 			plot = null;
@@ -218,21 +222,15 @@
 			<span class="font-mono text-[11px]" style="color: var(--c-muted)">{subtitle}</span>
 		{/if}
 	</div>
-	<div
-		class="relative w-full overflow-hidden"
-		onmouseleave={() => (hover = null)}
-		role="presentation"
-	>
+	<div class="relative w-full">
 		<div bind:this={container} class="w-full overflow-hidden"></div>
 		{#if hover}
 			<div
 				class="pointer-events-none absolute z-20 min-w-[150px] rounded-lg border px-2.5 py-1.5 font-mono text-[10.5px] shadow-lg backdrop-blur-sm"
 				style="
-					left: {hover.left}px;
-					top: {hover.top}px;
-					transform: translate({hover.flipLeft ? 'calc(-100% - 12px)' : '12px'}, {hover.flipUp
-						? 'calc(-100% - 10px)'
-						: '10px'});
+					left: {hover.leftPx}px;
+					top: {hover.topPx}px;
+					transform: translateX({hover.flipLeft ? 'calc(-100% - 12px)' : '12px'});
 					background: color-mix(in srgb, var(--c-surface) 94%, transparent);
 					border-color: color-mix(in srgb, var(--c-border) 70%, transparent);
 					color: var(--c-text);
@@ -242,7 +240,7 @@
 					{hover.time}
 				</div>
 				<div class="space-y-0.5">
-					{#each hover.rows as row (row.label)}
+					{#each hover.rows as row, i (i)}
 						<div class="flex items-center justify-between gap-3">
 							<span class="flex items-center gap-1.5 truncate" style="color: var(--c-subtext)">
 								<span class="h-2 w-2 shrink-0 rounded-sm" style="background: {row.color}"></span>

@@ -1,6 +1,7 @@
 <script lang="ts">
 	import { onDestroy, onMount } from 'svelte';
 	import { page } from '$app/state';
+	import { afterNavigate } from '$app/navigation';
 	import { Flame, RefreshCw, Search } from '@lucide/svelte';
 	import { apiPost, fetchJsonOrNull } from '$lib/api';
 	import ModalShell from '$lib/components/ModalShell.svelte';
@@ -14,7 +15,7 @@
 	import IgnitionValidatorCard from '$lib/components/catalog/IgnitionValidatorCard.svelte';
 	import RecipesTab from '$lib/components/catalog/RecipesTab.svelte';
 	import { fmtBytes } from '$lib/format';
-	import { subscribeJobStream, subscribeMultiJobStream, type SseHandle } from '$lib/sse';
+	import { subscribeMultiJobStream, type SseHandle } from '$lib/sse';
 	import { cluster } from '$lib/stores/cluster.svelte';
 	import type {
 		CoreCatalogResponse,
@@ -77,11 +78,27 @@
 	let relocatePreviewLoading = $state(false);
 	let relocatePreviewSeq = 0;
 
-	let dlEs: SseHandle | null = null;
 	let ignEs: SseHandle | null = null;
+	let dismissedDlId = $state<number | null>(null);
+	let showDlRawLog = $state(false);
 
-	let currentDl = $derived(downloadsData?.current ?? null);
+	let currentDl = $derived(cluster.activeDownload ?? downloadsData?.current ?? null);
 	let dlRunning = $derived(currentDl?.state === 'running');
+
+	// Refresh catalog history/state when a download finishes (toast is handled by cluster store).
+	let lastDlState = $state<string | null>(null);
+	let lastDlId = $state<number | null>(null);
+	$effect(() => {
+		const job = cluster.activeDownload;
+		if (!job) return;
+		const changedJob = lastDlId !== job.id;
+		const wasRunning = lastDlState === 'running' && lastDlId === job.id;
+		if (wasRunning && job.state !== 'running' && !changedJob) {
+			void loadAll(false, false);
+		}
+		lastDlId = job.id;
+		lastDlState = job.state;
+	});
 	let activeIgns = $derived(
 		(ignitionData?.active ?? (ignitionData?.current?.state === 'running' ? [ignitionData.current] : [])).filter(
 			(j) => j.state === 'running'
@@ -204,16 +221,20 @@
 		recipePage = 1;
 	});
 
+	function syncTabFromUrl() {
+		const wanted = page.url.searchParams.get('tab');
+		if (wanted === 'downloads' || wanted === 'cores' || wanted === 'recipes') tab = wanted;
+	}
+
+	afterNavigate(() => syncTabFromUrl());
+
 	onMount(() => {
-		if (page.url.searchParams.get('tab') === 'downloads') tab = 'downloads';
+		syncTabFromUrl();
 		void loadAll(false);
-		connectDownloadStream();
 		connectIgnitionStream();
 	});
 
 	onDestroy(() => {
-		dlEs?.close();
-		dlEs = null;
 		ignEs?.close();
 		ignEs = null;
 	});
@@ -328,11 +349,7 @@
 			}
 			const data = res.data;
 			if (data.job) {
-				downloadsData = {
-					models_dir: downloadsData?.models_dir ?? '/mnt/models',
-					current: data.job,
-					history: downloadsData?.history ?? []
-				};
+				cluster.activeDownload = data.job;
 				cluster.pushToast(
 					'ok',
 					`Relocate started (job #${data.job.id}) → ${data.new_core_ref || data.new_path || req.destination}`
@@ -348,33 +365,6 @@
 		} finally {
 			relocatingDir = null;
 		}
-	}
-
-	function connectDownloadStream() {
-		dlEs?.close();
-		dlEs = subscribeJobStream<DownloadJob>({
-			url: '/api/downloads/stream',
-			maxLines: 300,
-			getJob: () => downloadsData?.current ?? null,
-			setJob: (job) => {
-				downloadsData = {
-					models_dir: downloadsData?.models_dir ?? '/mnt/models',
-					current: job,
-					history: downloadsData?.history ?? []
-				};
-			},
-			beforeReconnect: () => cluster.ensureSessionAlive(),
-			onState: (job, prev) => {
-				if (prev?.state === 'running' && job.state !== 'running') {
-					void loadAll(false);
-					const verb = job.mode === 'relocate' ? 'Relocate' : 'Download';
-					cluster.pushToast(
-						job.state === 'succeeded' ? 'ok' : job.state === 'cancelled' ? 'warn' : 'err',
-						`${verb} ${job.repository} ${job.state}`
-					);
-				}
-			}
-		});
 	}
 
 	function reconcileIgnitionNodes(
@@ -498,11 +488,7 @@
 			return;
 		}
 		if (res.data.job) {
-			downloadsData = {
-				models_dir: downloadsData?.models_dir ?? '/mnt/models',
-				current: res.data.job,
-				history: downloadsData?.history ?? []
-			};
+			cluster.activeDownload = res.data.job;
 		}
 		tab = 'downloads';
 		cluster.pushToast('ok', `Started download: ${payload.repository}@${payload.revision}`);
@@ -804,6 +790,8 @@
 			{relocatingDir}
 			{currentDl}
 			{dlRunning}
+			bind:dismissedId={dismissedDlId}
+			bind:showRawLog={showDlRawLog}
 			onRelocate={openRelocateModal}
 			onCancelDownload={cancelDownload}
 		/>

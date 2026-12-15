@@ -266,16 +266,41 @@ export function buildMockCatalogInventory() {
 			{
 				name: 'DeepSeek-V4.1-Flash-1017-FLARE',
 				display_name: 'DeepSeek-V4.1-Flash-1017-FLARE',
+				parent_model: 'DeepSeek-V4.1-Flash-1017-FLARE',
 				nodes: ['spark-0', 'spark-1', 'spark-2', 'spark-3'],
 				saved_groups: ['ds41f']
 			},
 			{
 				name: 'Qwen3.8-235B-FLARE',
 				display_name: 'Qwen3.8-235B-FLARE',
+				parent_model: 'Qwen3.8-235B-FLARE',
 				nodes: ['spark-0', 'spark-1', 'spark-2', 'spark-3'],
 				saved_groups: ['qwen38-tp4']
 			}
-		]
+		],
+		diagnostics: {
+			cross_node_mismatches: [
+				{
+					core: 'deepseek-v4-drift',
+					display_name: 'deployments/9f2a1c/rank-0/graphs.safetensors',
+					parent_model: 'DeepSeek-V4.1-Flash-1017-FLARE',
+					nodes: ['spark-0', 'spark-1'],
+					reasons: [
+						'cached byte size differs across nodes for DeepSeek-V4.1-Flash-1017-FLARE (spark-0: 412.0 MiB, spark-1: 397.7 MiB)'
+					]
+				}
+			],
+			duplicates: [],
+			incomplete: [],
+			reclaimable_bytes: 0,
+			summary: {
+				cross_node_mismatches: 1,
+				redundant_duplicates: 0,
+				cold_hot_mirrors: 0,
+				incomplete_items: 0,
+				reclaimable_bytes: 0
+			}
+		}
 	};
 }
 

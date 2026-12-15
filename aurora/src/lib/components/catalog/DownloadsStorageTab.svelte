@@ -14,6 +14,7 @@
 	} from '@lucide/svelte';
 	import { autoScroll } from '$lib/actions/autoScroll';
 	import {
+		displayProgress,
 		fmtEta,
 		isDownloadCardVisible,
 		parseDownloadProgress
@@ -36,6 +37,8 @@
 		relocatingDir,
 		currentDl,
 		dlRunning,
+		dismissedId = $bindable<number | null>(null),
+		showRawLog = $bindable(false),
 		onRelocate,
 		onCancelDownload
 	}: {
@@ -48,75 +51,68 @@
 		relocatingDir: string | null;
 		currentDl: DownloadJob | null;
 		dlRunning: boolean;
+		dismissedId?: number | null;
+		showRawLog?: boolean;
 		onRelocate: (dirName: string, destination: 'node' | 'cold_storage') => void;
 		onCancelDownload: () => void;
 	} = $props();
 
 	let invDiag = $derived(inventoryData?.diagnostics ?? null);
-	let showRawLog = $state(false);
-	let dismissedId = $state<number | null>(null);
-	let clockNow = $state(Date.now());
-	let liveRateBps = $state<number | null>(null);
-	let liveRateJobId = $state<number | null>(null);
-	let lastRateSample: { jobId: number; bytes: number; at: number } | null = null;
+	let cardExpired = $state(false);
+	let localFinish = $state<{ jobId: number; at: number } | null>(null);
+	let lastJobState = $state<{ id: number; state: string } | null>(null);
 
-	let progress = $derived(parseDownloadProgress(currentDl?.log));
-	let cardVisible = $derived.by(() => {
-		void clockNow;
-		return isDownloadCardVisible(currentDl, clockNow, dismissedId);
-	});
-	let effectiveRateBps = $derived(
-		liveRateJobId === currentDl?.id && liveRateBps != null ? liveRateBps : progress.rateBps
+	let progress = $derived(
+		currentDl ? displayProgress(currentDl, parseDownloadProgress(currentDl.log)) : null
 	);
-	let rateLabel = $derived.by(() => {
-		if (effectiveRateBps != null && effectiveRateBps > 0) return fmtRateBps(effectiveRateBps);
-		return progress.rateText;
-	});
-	let etaLabel = $derived(fmtEta(progress.etaSeconds));
+	let cardVisible = $derived(
+		!cardExpired &&
+			isDownloadCardVisible(
+				currentDl,
+				Date.now(),
+				dismissedId,
+				localFinish && currentDl && localFinish.jobId === currentDl.id ? localFinish.at : null
+			)
+	);
+	let rateLabel = $derived(
+		progress?.rateBps && progress.rateBps > 0
+			? fmtRateBps(progress.rateBps)
+			: (progress?.rateText ?? null)
+	);
+	let etaLabel = $derived(fmtEta(progress?.etaSeconds));
 
-	// Measure live transfer rate from byte-progress deltas when tqdm doesn't report speed.
+	// Remember when we locally observe a running -> terminal transition so a skewed controller
+	// clock cannot hide or keep the card; reset expiry for each new job id.
 	$effect(() => {
 		const job = currentDl;
-		const bytes = progress.bytesDone;
-		if (!job || job.state !== 'running' || bytes == null) {
-			lastRateSample = null;
-			return;
+		if (!job) return;
+		const prev = lastJobState;
+		if (prev?.id === job.id && prev.state === 'running' && job.state !== 'running') {
+			localFinish = { jobId: job.id, at: Date.now() };
+			cardExpired = false;
+		} else if (prev?.id !== job.id) {
+			cardExpired = false;
 		}
-		const at = Date.now();
-		const prev = lastRateSample;
-		if (prev && prev.jobId === job.id && at > prev.at && bytes > prev.bytes) {
-			const bps = ((bytes - prev.bytes) * 1000) / (at - prev.at);
-			liveRateBps = bps;
-			liveRateJobId = job.id;
-		}
-		lastRateSample = { jobId: job.id, bytes, at };
+		lastJobState = { id: job.id, state: job.state };
 	});
 
-	// Auto-hide the finished card exactly 5 minutes after `finished_at`.
+	// Auto-hide the finished card 5 minutes after its finish time.
 	$effect(() => {
 		const job = currentDl;
-		if (!job || job.state === 'running') {
-			clockNow = Date.now();
-			return;
-		}
-		if (!job.finished_at) return;
-		const remaining = 5 * 60 * 1000 - (Date.now() - job.finished_at);
+		if (!job || job.state === 'running' || job.id === dismissedId) return;
+		const finishedAt = localFinish?.jobId === job.id ? localFinish.at : job.finished_at;
+		if (!finishedAt) return;
+		const remaining = 5 * 60 * 1000 - (Date.now() - finishedAt);
 		if (remaining <= 0) {
-			clockNow = Date.now();
+			cardExpired = true;
 			return;
 		}
 		const timer = setTimeout(() => {
-			clockNow = Date.now();
+			cardExpired = true;
 		}, remaining + 50);
 		return () => clearTimeout(timer);
 	});
 
-	$effect(() => {
-		if (currentDl?.state === 'running' && currentDl.id !== dismissedId) {
-			// A new running job always resets any prior dismissal.
-			if (dismissedId !== null) dismissedId = null;
-		}
-	});
 	let hasDiagFindings = $derived(
 		(invDiag?.summary?.cross_node_mismatches ?? 0) > 0 ||
 			(invDiag?.summary?.incomplete_items ?? 0) > 0 ||
@@ -227,7 +223,9 @@
 						style="background: color-mix(in srgb, var(--c-crimson) 8%, var(--c-bg)); border-color: color-mix(in srgb, var(--c-crimson) 40%, transparent)"
 					>
 						<div class="flex flex-wrap items-center justify-between gap-2 font-mono font-semibold" style="color: var(--c-crimson)">
-							<span>Mismatch: {m.display_name}</span>
+							<span>
+								Mismatch: {m.parent_model ? `${m.parent_model} · ` : ''}{m.display_name}
+							</span>
 							<span class="text-[11px]" style="color: var(--c-muted)">{m.nodes.join(', ')}</span>
 						</div>
 						<div class="mt-0.5 text-[11px]" style="color: var(--c-subtext)">
@@ -451,36 +449,40 @@
 		</div>
 
 		<div class="space-y-2.5 border-b px-4 py-3" style="border-color: color-mix(in srgb, var(--c-border) 30%, transparent)">
-			{#if progress.fraction !== null || progress.percent !== null}
+			{#if progress && progress.percent !== null}
 				<div class="h-2.5 w-full overflow-hidden rounded-full" style="background: var(--c-bg)">
 					<div
 						class="h-full rounded-full transition-all duration-500"
-						style="width: {Math.max(2, Math.min(100, progress.percent ?? Math.round((progress.fraction ?? 0) * 100)))}%; background: {dlRunning ? 'var(--c-accent)' : 'var(--c-ok)'}"
+						style="width: {Math.max(2, Math.min(100, progress.percent ?? 0))}%; background: {dlRunning
+							? 'var(--c-accent)'
+							: currentDl.state === 'succeeded'
+								? 'var(--c-ok)'
+								: 'var(--c-muted)'}"
 					></div>
 				</div>
 			{/if}
 			<div class="flex flex-wrap items-center gap-1.5 font-mono text-[11px]">
-				{#if progress.percent !== null}
+				{#if progress && progress.percent !== null}
 					<span class="cockpit-pill px-2 py-0.5 font-semibold" style="color: var(--c-accent)">
 						{progress.percent}%
 					</span>
 				{/if}
-				{#if progress.filesDone !== null && progress.filesTotal !== null}
+				{#if progress && progress.filesDone !== null && progress.filesTotal !== null}
 					<span class="cockpit-pill px-2 py-0.5" style="color: var(--c-cyan)">
 						files {progress.filesDone}/{progress.filesTotal}
 					</span>
 				{/if}
-				{#if progress.bytesDone !== null && progress.bytesTotal !== null}
+				{#if progress && progress.bytesDone !== null && progress.bytesTotal !== null}
 					<span class="cockpit-pill px-2 py-0.5" style="color: var(--c-subtext)">
 						{fmtBytes(progress.bytesDone, 1)} / {fmtBytes(progress.bytesTotal, 1)}
 					</span>
 				{/if}
-				{#if rateLabel}
+				{#if dlRunning && rateLabel}
 					<span class="cockpit-pill px-2 py-0.5" style="color: var(--c-ok)">
 						{rateLabel}
 					</span>
 				{/if}
-				{#if etaLabel}
+				{#if dlRunning && etaLabel}
 					<span class="cockpit-pill px-2 py-0.5" style="color: var(--c-amber)">
 						ETA {etaLabel}
 					</span>
