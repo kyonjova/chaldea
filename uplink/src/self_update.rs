@@ -356,6 +356,8 @@ fn run_git_update(config_dir: &Path, repo: &Path, args: &UpdateArgs) -> Result<(
     };
 
     let install_dest = resolve_install_target(Some(repo));
+    let euid = unsafe { libc::geteuid() };
+    verify_install_dest_ownership(&install_dest, euid)?;
     let current_ver = env!("CHALDEA_VERSION");
     if !dirty && !args.force && before_sha == after_sha && current_ver.contains(&after_sha) {
         println!("Already up to date at {after_sha} (pass `--force` to rebuild anyway).");
@@ -479,6 +481,8 @@ fn run_release_update(config_dir: &Path, args: &UpdateArgs) -> Result<(), Failur
     })?;
 
     let install_dest = resolve_install_target(None);
+    let euid = unsafe { libc::geteuid() };
+    verify_install_dest_ownership(&install_dest, euid)?;
     if tarball_bytes.is_empty() {
         println!(
             "Already up to date at {release_tag} (pass `--force` to re-download and reinstall)."

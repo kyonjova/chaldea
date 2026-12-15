@@ -392,6 +392,10 @@ pub fn build_orbit_run(
         let candidate = std::path::Path::new(raw_core).join("model.safetensors");
         if candidate.is_file() {
             core = candidate.to_string_lossy().into_owned();
+            warnings.push(format!(
+                "resolved local core directory {raw_core} to {}",
+                core
+            ));
         }
     }
     if let (Some(mount), Some(rank0)) = (&topology.shared_models_mount, clean_nodes.first())

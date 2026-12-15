@@ -755,12 +755,7 @@ fn cluster_busy_reason(app: &App) -> Option<&'static str> {
     if app.flare_update.is_active() {
         return Some("fleet Flare update active");
     }
-    if app
-        .catalog
-        .download_snapshot()
-        .0
-        .is_some_and(|d| d.state == crate::catalog::DownloadState::Running)
-    {
+    if app.catalog.active_download().is_some() {
         return Some("download running");
     }
     if !app.catalog.ignition.active_nodes().is_empty() {

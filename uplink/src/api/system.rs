@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use crate::keys::KeyScope;
 
-use axum::extract::{Extension, Path, Query, State};
+use axum::extract::{Extension, Query, State};
 use axum::http::{StatusCode, header};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
@@ -275,20 +275,29 @@ fn resolve_local_orca_upgrade_hint(app: &App) -> Option<tools::OrcaUpgradeHint> 
     })
 }
 
-/// Trigger an allowlisted non-interactive `orca-update-server --yes` upgrade (`Admin` scope).
+/// Trigger an allowlisted non-interactive companion-tool upgrade (`Admin` scope).
 ///
 /// Runs inside a detached `tokio::spawn` task so a browser close or reverse-proxy read timeout
-/// cannot drop `ProcessGroupGuard` and `SIGKILL` `orca-update-server` mid-install or skip the
-/// audit log entry.
-pub(super) async fn upgrade_orca_server(
-    State(app): State<Arc<App>>,
-    Extension(KeyName(key)): Extension<KeyName>,
+/// cannot drop `ProcessGroupGuard` and `SIGKILL` the updater mid-install or skip the audit log
+/// entry.
+async fn run_tool_upgrade(
+    app: Arc<App>,
+    key: String,
+    name: &'static str,
+    orca_hint: Option<tools::OrcaUpgradeHint>,
 ) -> Result<Json, ApiError> {
-    let hint = resolve_local_orca_upgrade_hint(&app);
     let app_bg = app.clone();
     let (tx, rx) = tokio::sync::oneshot::channel();
     tokio::spawn(async move {
-        let res = tools::upgrade_orca_server(&app_bg.config, &app_bg.tool_cache, hint).await;
+        let hf_download_running = app_bg.catalog.active_hf_download();
+        let res = tools::upgrade_tool(
+            &app_bg.config,
+            &app_bg.tool_cache,
+            name,
+            hf_download_running,
+            orca_hint,
+        )
+        .await;
         if let Ok(ref result) = res {
             app_bg
                 .record_audit(
@@ -310,49 +319,33 @@ pub(super) async fn upgrade_orca_server(
         .map_err(|_| {
             ApiError(
                 StatusCode::INTERNAL_SERVER_ERROR,
-                "orca-server upgrade task terminated unexpectedly".into(),
+                format!("{name} upgrade task terminated unexpectedly"),
             )
         })?
         .map_err(|(code, msg)| ApiError(code, msg))?;
     Ok(Json(json!(result)))
 }
 
-/// Trigger an allowlisted non-interactive upgrade for `hf` or `astrolabe` (`Admin` scope).
-pub(super) async fn upgrade_companion_tool(
+pub(super) async fn upgrade_orca_server(
     State(app): State<Arc<App>>,
     Extension(KeyName(key)): Extension<KeyName>,
-    Path(name): Path<String>,
 ) -> Result<Json, ApiError> {
-    let app_bg = app.clone();
-    let (tx, rx) = tokio::sync::oneshot::channel();
-    tokio::spawn(async move {
-        let res = tools::upgrade_tool(&app_bg.config, &app_bg.tool_cache, &name).await;
-        if let Ok(ref result) = res {
-            app_bg
-                .record_audit(
-                    "maintenance",
-                    json!({
-                        "event": "tool_upgraded",
-                        "tool": result.tool,
-                        "key": key,
-                        "previous_version": result.previous_version,
-                        "new_version": result.new_version,
-                    }),
-                )
-                .await;
-        }
-        let _ = tx.send(res);
-    });
-    let result = rx
-        .await
-        .map_err(|_| {
-            ApiError(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "tool upgrade task terminated unexpectedly".into(),
-            )
-        })?
-        .map_err(|(code, msg)| ApiError(code, msg))?;
-    Ok(Json(json!(result)))
+    let hint = resolve_local_orca_upgrade_hint(&app);
+    run_tool_upgrade(app, key, "orca-server", hint).await
+}
+
+pub(super) async fn upgrade_hf(
+    State(app): State<Arc<App>>,
+    Extension(KeyName(key)): Extension<KeyName>,
+) -> Result<Json, ApiError> {
+    run_tool_upgrade(app, key, "hf", None).await
+}
+
+pub(super) async fn upgrade_astrolabe(
+    State(app): State<Arc<App>>,
+    Extension(KeyName(key)): Extension<KeyName>,
+) -> Result<Json, ApiError> {
+    run_tool_upgrade(app, key, "astrolabe", None).await
 }
 
 #[derive(Default, Deserialize)]

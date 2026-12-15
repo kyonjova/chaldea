@@ -444,25 +444,17 @@ pub(super) async fn relocate_local_core_with_bins(
             "refusing to relocate path outside cores_dir".into(),
         ));
     }
-    // Refuse to relocate a directory that is actively being written by a download/push job.
+    // Relocate uses the single download/push job slot, so any active job blocks a confirm.
     if !req.dry_run
         && let Some(active) = app.catalog.active_download()
     {
-        let same_dir = active.dir_name == req.dir_name
-            || active.target_dir == src
-            || tokio::fs::canonicalize(&active.target_dir)
-                .await
-                .ok()
-                .is_some_and(|p| p == canon_src);
-        if same_dir {
-            return Err(CatalogError::Conflict(format!(
-                "cannot relocate '{}': download job {} is currently writing to it",
-                req.dir_name, active.id
-            )));
-        }
+        return Err(CatalogError::Conflict(format!(
+            "cannot relocate '{}': download/push job {} ({}) is currently running",
+            req.dir_name, active.id, active.repository
+        )));
     }
     // Pre-check FleetLease before running Orbit `ls` when confirming (final atomic acquisition
-    // happens under `CatalogState.downloads` mutex right before spawning the background task).
+    // happens before spawning the background task, preserving FleetLease -> downloads lock order).
     if !req.dry_run
         && let Some(holder) = app.fleet_lease.current()
     {
@@ -533,6 +525,12 @@ pub(super) async fn relocate_local_core_with_bins(
                         warnings.push(format!(
                             "fleet is currently busy: {} ({}); confirm will be blocked until it finishes",
                             holder.owner, holder.reason
+                        ));
+                    }
+                    if let Some(job) = app.catalog.active_download() {
+                        warnings.push(format!(
+                            "download/push job {} ({}) is currently running; confirm will be blocked until it finishes",
+                            job.id, job.repository
                         ));
                     }
                     if let Some(free) = dest_free
@@ -657,6 +655,12 @@ pub(super) async fn relocate_local_core_with_bins(
                             holder.owner, holder.reason
                         ));
                     }
+                    if let Some(job) = app.catalog.active_download() {
+                        warnings.push(format!(
+                            "download/push job {} ({}) is currently running; confirm will be blocked until it finishes",
+                            job.id, job.repository
+                        ));
+                    }
                     if preview.truncated {
                         warnings.push("directory walk hit preview entry/depth cap; transfer size is a lower bound".to_owned());
                     }
@@ -748,6 +752,12 @@ pub(super) async fn relocate_local_core_with_bins(
             }
         };
 
+    let lease = app
+        .fleet_lease
+        .try_acquire("relocate", format!("relocate {}", req.dir_name))
+        .map_err(|h| {
+            CatalogError::Conflict(format!("fleet is busy: {} ({})", h.owner, h.reason))
+        })?;
     let (job, cancel_rx) = app.catalog.downloads.begin(
         |cur| {
             format!(
@@ -756,12 +766,6 @@ pub(super) async fn relocate_local_core_with_bins(
             )
         },
         |id| {
-            let lease = app
-                .fleet_lease
-                .try_acquire("relocate", format!("relocate {}", req.dir_name))
-                .map_err(|h| {
-                    CatalogError::Conflict(format!("fleet is busy: {} ({})", h.owner, h.reason))
-                })?;
             for ign in app.catalog.ignition.active_jobs() {
                 let ign_path = Path::new(&ign.model);
                 let hits_controller = ign

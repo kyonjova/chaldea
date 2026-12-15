@@ -1615,7 +1615,7 @@ fn large_index_json_and_hf_cache_noise_do_not_trigger_false_incomplete_or_trunca
     );
     assert!(fp.fingerprint.is_some());
 
-    // Over-cap index (>32 MiB) is still flagged with the updated limit message.
+    // Over-cap index (>32 MiB) is still flagged with the 32 MiB limit message.
     let huge_dir = root.join("huge-index");
     fs::create_dir_all(&huge_dir).unwrap();
     fs::write(huge_dir.join("model.safetensors"), vec![1u8; 128]).unwrap();
@@ -1639,7 +1639,7 @@ fn large_index_json_and_hf_cache_noise_do_not_trigger_false_incomplete_or_trunca
     let dl_cache = cache_dir.join(".cache/huggingface/download");
     fs::create_dir_all(&dl_cache).unwrap();
     fs::write(cache_dir.join("model.safetensors"), vec![3u8; 512]).unwrap();
-    for i in 0..5000 {
+    for i in 0..20_000 {
         fs::write(dl_cache.join(format!("{i:05}.lock")), b"").unwrap();
     }
     let fp_cache = compute_dir_fingerprint(&cache_dir);
@@ -1647,7 +1647,18 @@ fn large_index_json_and_hf_cache_noise_do_not_trigger_false_incomplete_or_trunca
         !fp_cache.scan_truncated,
         "cache metadata noise must not trigger scan truncation"
     );
-    assert!(!fp_cache.incomplete);
+    assert!(
+        fp_cache.incomplete,
+        "cache budget exhaustion must be reported honestly instead of silently skipping markers"
+    );
+    assert!(
+        fp_cache
+            .incomplete_reasons
+            .iter()
+            .any(|r| r.contains("scan budget")),
+        "{:?}",
+        fp_cache.incomplete_reasons
+    );
     assert!(fp_cache.fingerprint.is_some());
 
     fs::write(dl_cache.join("shard.incomplete"), b"half").unwrap();

@@ -129,13 +129,9 @@ fn home_dir() -> PathBuf {
 }
 
 fn expand_tilde(input: &str) -> String {
-    if input == "~" {
-        return home_dir().display().to_string();
-    }
-    if let Some(rest) = input.strip_prefix("~/") {
-        return home_dir().join(rest).display().to_string();
-    }
-    input.to_owned()
+    crate::util::expand_tilde_path(Path::new(input))
+        .display()
+        .to_string()
 }
 
 /// Find filesystem completions for a partially typed path (supporting `~/`).

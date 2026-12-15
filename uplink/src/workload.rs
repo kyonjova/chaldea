@@ -39,7 +39,6 @@ pub(crate) struct RunningWorkloads {
     pub openai_inflight_requests: u64,
     pub openai_swap_in_flight: bool,
     pub benchmark_running: bool,
-    pub download_running: bool,
     pub ignition_nodes: Vec<String>,
 }
 
@@ -56,7 +55,6 @@ impl Default for RunningWorkloads {
             openai_inflight_requests: 0,
             openai_swap_in_flight: false,
             benchmark_running: false,
-            download_running: false,
             ignition_nodes: Vec::new(),
         }
     }
@@ -168,9 +166,6 @@ pub(crate) fn snapshot_cached(app: &App) -> RunningWorkloads {
     let (cur_bench, _) = app.bench.snapshot();
     snap.benchmark_running =
         cur_bench.is_some_and(|b| b.state == crate::bench::BenchmarkState::Running);
-    let (cur_dl, _) = app.catalog.download_snapshot();
-    snap.download_running =
-        cur_dl.is_some_and(|d| d.state == crate::catalog::DownloadState::Running);
     snap.ignition_nodes = app.catalog.ignition.active_nodes();
     snap
 }
@@ -277,9 +272,6 @@ pub(crate) async fn snapshot_live(
     let (cur_bench, _) = app.bench.snapshot();
     snap.benchmark_running =
         cur_bench.is_some_and(|b| b.state == crate::bench::BenchmarkState::Running);
-    let (cur_dl, _) = app.catalog.download_snapshot();
-    snap.download_running =
-        cur_dl.is_some_and(|d| d.state == crate::catalog::DownloadState::Running);
     snap.ignition_nodes = app.catalog.ignition.active_nodes();
 
     Ok(snap)

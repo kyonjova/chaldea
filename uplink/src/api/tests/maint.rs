@@ -534,6 +534,19 @@ async fn audit_hardening_fleet_lease_blocks_cross_subsystem_races() {
 
     let (st, body) = post_json(
         &r,
+        "/api/downloads",
+        &secret,
+        r#"{"repository":"org/repo","revision":"main","mode":"hf","target":"models"}"#,
+    )
+    .await;
+    assert_eq!(
+        st,
+        StatusCode::CONFLICT,
+        "download while lease held: {body}"
+    );
+
+    let (st, body) = post_json(
+        &r,
         "/api/models/delete",
         &secret,
         r#"{"dir_name":"alpha-core","target":"cores","confirm":true}"#,

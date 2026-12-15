@@ -312,7 +312,7 @@ const FP_MAX_META_BYTES: u64 = 2 * 1024 * 1024;
 const FP_MAX_INDEX_META_BYTES: u64 = 32 * 1024 * 1024;
 
 pub(super) fn fp_meta_byte_limit(rel: &str) -> u64 {
-    if rel.to_ascii_lowercase().ends_with(".index.json") {
+    if rel == "model.safetensors.index.json" {
         FP_MAX_INDEX_META_BYTES
     } else {
         FP_MAX_META_BYTES
@@ -330,9 +330,9 @@ const FP_METADATA_FILES: &[&str] = &[
 /// Fast content-addressed fingerprint and on-disk completeness check for a local model/core dir.
 ///
 /// Never reads multi-GB weight payloads: hashes the whitelisted metadata files
-/// (`FP_METADATA_FILES`, capped at 2 MiB each) plus the sorted manifest of weight shard names and
-/// byte sizes (`<10ms` even on 400 GB checkpoints). Equality indicates identical whitelisted
-/// metadata and shard sizes (not arbitrary auxiliary files like READMEs).
+/// (`FP_METADATA_FILES`, capped at 2 MiB each and 32 MiB for `model.safetensors.index.json`)
+/// plus the sorted manifest of weight shard names and byte sizes. Equality indicates identical
+/// whitelisted metadata and shard sizes (not arbitrary auxiliary files like READMEs).
 #[derive(Clone, Debug, Default, Serialize, PartialEq, Eq)]
 pub(super) struct CoreFingerprint {
     /// Full 64-hex SHA-256 over metadata file contents + sorted weight shard `(rel_path, bytes)`.
@@ -607,6 +607,7 @@ pub fn compute_dir_fingerprint(dir: &Path) -> CoreFingerprint {
     let mut total_regular_bytes = 0u64;
     let mut visited = 0usize;
     let mut cache_visited = 0usize;
+    let mut cache_truncated = false;
 
     // Detect Hugging Face Hub cache repo (`models--<org>--<repo>/snapshots/<rev>/...`).
     let hf_hub_root = resolve_hf_hub_snapshot_root(dir);
@@ -652,6 +653,7 @@ pub fn compute_dir_fingerprint(dir: &Path) -> CoreFingerprint {
                 // counting `.incomplete`/`.part` markers with a bounded scan.
                 cache_visited += 1;
                 if cache_visited > FP_MAX_CACHE_ENTRIES {
+                    cache_truncated = true;
                     break;
                 }
             } else {
@@ -706,7 +708,9 @@ pub fn compute_dir_fingerprint(dir: &Path) -> CoreFingerprint {
                 }
                 if name == ".cache" || in_cache {
                     if depth >= FP_MAX_DEPTH {
-                        if !in_cache {
+                        if in_cache {
+                            cache_truncated = true;
+                        } else {
                             fp.scan_truncated = true;
                         }
                         continue;
@@ -764,6 +768,12 @@ pub fn compute_dir_fingerprint(dir: &Path) -> CoreFingerprint {
             "contains {incomplete_markers} partial/incomplete download file(s)"
         ));
     }
+    if cache_truncated {
+        fp.incomplete_reasons.push(
+            "download cache directory exceeded the scan budget; completeness could not be fully verified"
+                .to_owned(),
+        );
+    }
 
     for (rel, _, size) in &weight_shards {
         if *size == 0 {
@@ -772,8 +782,10 @@ pub fn compute_dir_fingerprint(dir: &Path) -> CoreFingerprint {
         }
     }
 
-    // Validate `model.safetensors.index.json` shard references when present.
+    // Validate `model.safetensors.index.json` shard references when present, retaining the
+    // bounded bytes so fingerprint hashing does not read the file twice.
     let mut index_checked_shards = false;
+    let mut index_cached_bytes: Option<Vec<u8>> = None;
     if let Some((_, idx_path, _)) = meta_files
         .iter()
         .find(|(rel, _, _)| rel == "model.safetensors.index.json")
@@ -783,64 +795,70 @@ pub fn compute_dir_fingerprint(dir: &Path) -> CoreFingerprint {
                 fp.incomplete_reasons
                     .push("model.safetensors.index.json exceeds 32 MiB metadata limit".to_owned());
             }
-            Some((bytes, false)) => match serde_json::from_slice::<Value>(&bytes) {
-                Ok(doc) => {
-                    if let Some(wmap) = doc.get("weight_map").and_then(Value::as_object) {
-                        index_checked_shards = true;
-                        let mut referenced = BTreeSet::new();
-                        let mut invalid_ref = false;
-                        for v in wmap.values() {
-                            if let Some(fname) = v.as_str() {
-                                if fname.is_empty()
-                                    || fname.contains('/')
-                                    || fname.contains('\\')
-                                    || fname.contains("..")
-                                    || fname.contains('\0')
-                                {
-                                    invalid_ref = true;
-                                } else {
-                                    referenced.insert(fname.to_owned());
+            Some((bytes, false)) => {
+                let doc = serde_json::from_slice::<Value>(&bytes);
+                if doc.is_ok() {
+                    index_cached_bytes = Some(bytes.clone());
+                }
+                match doc {
+                    Ok(doc) => {
+                        if let Some(wmap) = doc.get("weight_map").and_then(Value::as_object) {
+                            index_checked_shards = true;
+                            let mut referenced = BTreeSet::new();
+                            let mut invalid_ref = false;
+                            for v in wmap.values() {
+                                if let Some(fname) = v.as_str() {
+                                    if fname.is_empty()
+                                        || fname.contains('/')
+                                        || fname.contains('\\')
+                                        || fname.contains("..")
+                                        || fname.contains('\0')
+                                    {
+                                        invalid_ref = true;
+                                    } else {
+                                        referenced.insert(fname.to_owned());
+                                    }
                                 }
                             }
-                        }
-                        if invalid_ref {
-                            fp.incomplete_reasons.push(
-                                "model.safetensors.index.json references invalid shard path"
-                                    .to_owned(),
-                            );
-                        }
-                        let missing: Vec<&String> = referenced
-                            .iter()
-                            .filter(|fname| {
-                                top_level_sizes.get(*fname).copied().unwrap_or(0) == 0
-                                    && !weight_shards
-                                        .iter()
-                                        .any(|(_, base, sz)| base == *fname && *sz > 0)
-                            })
-                            .collect();
-                        if !missing.is_empty() {
-                            let sample: Vec<&str> =
-                                missing.iter().take(3).map(|s| s.as_str()).collect();
-                            let more = if missing.len() > 3 {
-                                format!(" (+{} more)", missing.len() - 3)
-                            } else {
-                                String::new()
-                            };
-                            fp.incomplete_reasons.push(format!(
-                                "missing {}/{} shard(s) from index: {}{}",
-                                missing.len(),
-                                referenced.len(),
-                                sample.join(", "),
-                                more
-                            ));
+                            if invalid_ref {
+                                fp.incomplete_reasons.push(
+                                    "model.safetensors.index.json references invalid shard path"
+                                        .to_owned(),
+                                );
+                            }
+                            let missing: Vec<&String> = referenced
+                                .iter()
+                                .filter(|fname| {
+                                    top_level_sizes.get(*fname).copied().unwrap_or(0) == 0
+                                        && !weight_shards
+                                            .iter()
+                                            .any(|(_, base, sz)| base == *fname && *sz > 0)
+                                })
+                                .collect();
+                            if !missing.is_empty() {
+                                let sample: Vec<&str> =
+                                    missing.iter().take(3).map(|s| s.as_str()).collect();
+                                let more = if missing.len() > 3 {
+                                    format!(" (+{} more)", missing.len() - 3)
+                                } else {
+                                    String::new()
+                                };
+                                fp.incomplete_reasons.push(format!(
+                                    "missing {}/{} shard(s) from index: {}{}",
+                                    missing.len(),
+                                    referenced.len(),
+                                    sample.join(", "),
+                                    more
+                                ));
+                            }
                         }
                     }
+                    Err(_) => {
+                        fp.incomplete_reasons
+                            .push("corrupt or truncated model.safetensors.index.json".to_owned());
+                    }
                 }
-                Err(_) => {
-                    fp.incomplete_reasons
-                        .push("corrupt or truncated model.safetensors.index.json".to_owned());
-                }
-            },
+            }
             None => {
                 fp.incomplete_reasons
                     .push("unreadable model.safetensors.index.json".to_owned());
@@ -900,7 +918,13 @@ pub fn compute_dir_fingerprint(dir: &Path) -> CoreFingerprint {
                 h.update((rel.len() as u64).to_le_bytes());
                 h.update(rel.as_bytes());
                 h.update([0u8]);
-                match read_bounded_file(path, fp_meta_byte_limit(rel)) {
+                let cached = (rel == "model.safetensors.index.json")
+                    .then_some(index_cached_bytes.as_deref())
+                    .flatten();
+                let read_result = cached
+                    .map(|bytes| (bytes.to_vec(), false))
+                    .or_else(|| read_bounded_file(path, fp_meta_byte_limit(rel)));
+                match read_result {
                     Some((bytes, false)) => {
                         h.update(b"D");
                         h.update((bytes.len() as u64).to_le_bytes());
@@ -986,24 +1010,11 @@ fn format_human_bytes(bytes: u64) -> String {
 }
 
 fn format_per_node_bytes(row: &OrbitMatrixRow) -> String {
-    let mut entries: Vec<String> = row
-        .node_stats
+    row.node_stats
         .iter()
         .map(|(node, (bytes, _, _))| format!("{node}: {}", format_human_bytes(*bytes)))
-        .collect();
-    if entries.is_empty() {
-        entries = row
-            .per_node
-            .iter()
-            .map(|(node, v)| {
-                format!(
-                    "{node}: {}",
-                    format_human_bytes(v["bytes"].as_u64().unwrap_or(0))
-                )
-            })
-            .collect();
-    }
-    entries.join(", ")
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 pub(super) struct OrbitCoreMatch {
@@ -1082,8 +1093,7 @@ pub async fn get_storage_inventory(app: &App) -> Value {
     let flare_core_cache = CatalogConfig::flare_core_cache_dir();
 
     let (active_dl_dir, active_orbit_push_nodes) = {
-        let (current, _) = app.catalog.download_snapshot();
-        match current.filter(|j| j.state == DownloadState::Running) {
+        match app.catalog.active_download() {
             Some(job) => {
                 let dir = if job.mode == DownloadMode::OrbitPush {
                     None
@@ -1104,49 +1114,14 @@ pub async fn get_storage_inventory(app: &App) -> Value {
     let models_dir_scan = models_dir.clone();
     let cores_dir_scan = cores_dir.clone();
     let active_dl_scan = active_dl_dir.clone();
-    let (cold_scan, hot_local_scan) = tokio::task::spawn_blocking(move || {
-        let cold_disk = statvfs_bytes(&models_dir_scan);
-        let cold_net = is_network_fs(&models_dir_scan);
-        let cold_items: Vec<ScannedInventoryItem> = scan_local_dirs(&models_dir_scan)
-            .into_iter()
-            .map(|d| {
-                let (kind, promotable) = classify_local_dir(&d, false);
-                let fp = compute_dir_fingerprint(&d.path);
-                let downloading = active_dl_scan.as_ref().is_some_and(|p| {
-                    p == &d.path
-                        || matches!(
-                            (fs::canonicalize(p), fs::canonicalize(&d.path)),
-                            (Ok(a), Ok(b)) if a == b
-                        )
-                });
-                ScannedInventoryItem {
-                    tier: "cold_storage",
-                    dir: d,
-                    kind,
-                    promotable,
-                    fp,
-                    downloading,
-                }
-            })
-            .collect();
-
-        let local_disk = statvfs_bytes(&cores_dir_scan);
-        let local_net = is_network_fs(&cores_dir_scan);
-        let same_tier_dir = cores_dir_scan == models_dir_scan
-            || match (
-                fs::canonicalize(&cores_dir_scan),
-                fs::canonicalize(&models_dir_scan),
-            ) {
-                (Ok(a), Ok(b)) => a == b,
-                _ => false,
-            };
-        let local_core_items: Vec<ScannedInventoryItem> = if same_tier_dir {
-            Vec::new()
-        } else {
-            scan_local_dirs(&cores_dir_scan)
+    let (cold_scan, hot_local_scan, deployment_hash_to_name) =
+        tokio::task::spawn_blocking(move || {
+            let cold_disk = statvfs_bytes(&models_dir_scan);
+            let cold_net = is_network_fs(&models_dir_scan);
+            let cold_items: Vec<ScannedInventoryItem> = scan_local_dirs(&models_dir_scan)
                 .into_iter()
                 .map(|d| {
-                    let (kind, promotable) = classify_local_dir(&d, true);
+                    let (kind, promotable) = classify_local_dir(&d, false);
                     let fp = compute_dir_fingerprint(&d.path);
                     let downloading = active_dl_scan.as_ref().is_some_and(|p| {
                         p == &d.path
@@ -1156,7 +1131,7 @@ pub async fn get_storage_inventory(app: &App) -> Value {
                             )
                     });
                     ScannedInventoryItem {
-                        tier: "local_cores_dir",
+                        tier: "cold_storage",
                         dir: d,
                         kind,
                         promotable,
@@ -1164,20 +1139,76 @@ pub async fn get_storage_inventory(app: &App) -> Value {
                         downloading,
                     }
                 })
-                .collect()
-        };
-        (
-            (cold_disk, cold_net, cold_items),
-            (local_disk, local_net, local_core_items),
-        )
-    })
-    .await
-    .unwrap_or_else(|_| {
-        (
-            ((None, None), None, Vec::new()),
-            ((None, None), None, Vec::new()),
-        )
-    });
+                .collect();
+
+            let local_disk = statvfs_bytes(&cores_dir_scan);
+            let local_net = is_network_fs(&cores_dir_scan);
+            let same_tier_dir = cores_dir_scan == models_dir_scan
+                || match (
+                    fs::canonicalize(&cores_dir_scan),
+                    fs::canonicalize(&models_dir_scan),
+                ) {
+                    (Ok(a), Ok(b)) => a == b,
+                    _ => false,
+                };
+            let local_core_items: Vec<ScannedInventoryItem> = if same_tier_dir {
+                Vec::new()
+            } else {
+                scan_local_dirs(&cores_dir_scan)
+                    .into_iter()
+                    .map(|d| {
+                        let (kind, promotable) = classify_local_dir(&d, true);
+                        let fp = compute_dir_fingerprint(&d.path);
+                        let downloading = active_dl_scan.as_ref().is_some_and(|p| {
+                            p == &d.path
+                                || matches!(
+                                    (fs::canonicalize(p), fs::canonicalize(&d.path)),
+                                    (Ok(a), Ok(b)) if a == b
+                                )
+                        });
+                        ScannedInventoryItem {
+                            tier: "local_cores_dir",
+                            dir: d,
+                            kind,
+                            promotable,
+                            fp,
+                            downloading,
+                        }
+                    })
+                    .collect()
+            };
+            let mut deployment_hash_to_name: BTreeMap<String, String> = BTreeMap::new();
+            for item in cold_items.iter().chain(local_core_items.iter()) {
+                let deployments = item.dir.path.join("deployments");
+                let is_real_dir = fs::symlink_metadata(&deployments)
+                    .is_ok_and(|m| m.is_dir() && !m.file_type().is_symlink());
+                if !is_real_dir {
+                    continue;
+                }
+                if let Ok(entries) = fs::read_dir(&deployments) {
+                    for e in entries.flatten() {
+                        if let Some(hash) = e.file_name().to_str() {
+                            deployment_hash_to_name
+                                .entry(hash.to_owned())
+                                .or_insert_with(|| item.dir.dir_name.clone());
+                        }
+                    }
+                }
+            }
+            (
+                (cold_disk, cold_net, cold_items),
+                (local_disk, local_net, local_core_items),
+                deployment_hash_to_name,
+            )
+        })
+        .await
+        .unwrap_or_else(|_| {
+            (
+                ((None, None), None, Vec::new()),
+                ((None, None), None, Vec::new()),
+                BTreeMap::new(),
+            )
+        });
 
     let ((cold_total, cold_free), cold_net, cold_items) = cold_scan;
     let ((local_total, local_free), local_net, local_core_items) = hot_local_scan;
@@ -1190,21 +1221,6 @@ pub async fn get_storage_inventory(app: &App) -> Value {
     // generic filename like `model.safetensors` never collide.
     let mut matrix: BTreeMap<String, OrbitMatrixRow> = BTreeMap::new();
     let mut incomplete_items: Vec<Value> = Vec::new();
-
-    // Resolve deployment hash segments (`deployments/<hash>/...`) back to a local parent
-    // core directory name when one exists in cold storage or the local NVMe cores directory.
-    let mut deployment_hash_to_name: BTreeMap<String, String> = BTreeMap::new();
-    for item in cold_items.iter().chain(local_core_items.iter()) {
-        if let Ok(entries) = fs::read_dir(item.dir.path.join("deployments")) {
-            for e in entries.flatten() {
-                if let Some(hash) = e.file_name().to_str() {
-                    deployment_hash_to_name
-                        .entry(hash.to_owned())
-                        .or_insert_with(|| item.dir.dir_name.clone());
-                }
-            }
-        }
-    }
 
     if let Some(cores_doc) = &orbit_cores {
         for node in &cores_doc.nodes {
@@ -1231,25 +1247,17 @@ pub async fn get_storage_inventory(app: &App) -> Value {
                             .collect()
                     })
                     .unwrap_or_default();
-                let parent_model = {
-                    if let Some(hit) = c.files.iter().find_map(|f| {
-                        let mut parts = f.name.split('/');
-                        while let Some(seg) = parts.next() {
-                            if seg == "deployments" {
-                                return parts
-                                    .next()
-                                    .and_then(|hash| deployment_hash_to_name.get(hash).cloned());
-                            }
+                let parent_model = c.files.iter().find_map(|f| {
+                    let mut parts = f.name.split('/');
+                    while let Some(seg) = parts.next() {
+                        if seg == "deployments" {
+                            return parts
+                                .next()
+                                .and_then(|hash| deployment_hash_to_name.get(hash).cloned());
                         }
-                        None
-                    }) {
-                        Some(hit)
-                    } else if !saved_groups.is_empty() {
-                        Some(saved_groups.join(", "))
-                    } else {
-                        None
                     }
-                };
+                    None
+                });
                 let entry = matrix
                     .entry(c.name.clone())
                     .or_insert_with(|| OrbitMatrixRow {

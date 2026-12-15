@@ -133,7 +133,7 @@ sync_git_repo() {
   fi
 
   echo "[flare-update] === Fetching $label ($url @ $branch) via $fetch_remote ==="
-  git -C "$dir" fetch --prune "$fetch_remote" "$branch"
+  git -C "$dir" fetch --prune "$fetch_remote" "+refs/heads/$branch:refs/remotes/$fetch_remote/$branch"
 
   if [ -n "$pinned_sha" ]; then
     if ! git -C "$dir" cat-file -e "${pinned_sha}^{commit}" 2>/dev/null; then
@@ -141,6 +141,7 @@ sync_git_repo() {
     fi
     echo "[flare-update] checking out pinned $label commit $pinned_sha on branch $branch"
     git -C "$dir" switch -C "$branch" "$pinned_sha"
+    git -C "$dir" branch --set-upstream-to="$fetch_remote/$branch" "$branch" >/dev/null 2>&1 || true
   else
     git -C "$dir" switch -C "$branch" --track "$fetch_remote/$branch"
   fi

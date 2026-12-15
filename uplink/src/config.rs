@@ -386,10 +386,7 @@ impl CatalogConfig {
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
         {
-            if let Some(rest) = raw.strip_prefix("~/") {
-                return home.join(rest);
-            }
-            return PathBuf::from(raw);
+            return crate::util::expand_tilde_path(Path::new(raw));
         }
         home.join(".cache/flare/cores")
     }
