@@ -288,13 +288,13 @@ async fn run_tool_upgrade(
 ) -> Result<Json, ApiError> {
     let app_bg = app.clone();
     let (tx, rx) = tokio::sync::oneshot::channel();
+    let app_for_check = app_bg.clone();
     tokio::spawn(async move {
-        let hf_download_running = app_bg.catalog.active_hf_download();
         let res = tools::upgrade_tool(
             &app_bg.config,
             &app_bg.tool_cache,
             name,
-            hf_download_running,
+            || app_for_check.catalog.active_hf_download(),
             orca_hint,
         )
         .await;

@@ -243,6 +243,11 @@ pub async fn start_download(
             )
         },
         |id| {
+            if mode == DownloadMode::Hf && app.tool_cache.is_tool_upgrading("hf") {
+                return Err(CatalogError::Conflict(
+                    "cannot start hf download while an hf upgrade is in progress".to_owned(),
+                ));
+            }
             // Controller-only `hf download` and local `flare download` do not touch the RDMA
             // fabric, so they do not hold the global `FleetLease`; start/stop/switch/hotswap
             // and benchmarks remain available while a download writes to local disk. Fabric-
@@ -258,7 +263,14 @@ pub async fn start_download(
                 }
                 if mode == DownloadMode::Hf {
                     let ign_path = Path::new(&ign.model);
-                    if ign_path == target_dir || ign_path.starts_with(&target_dir) {
+                    let canon_ign = std::fs::canonicalize(ign_path).ok();
+                    let canon_target = std::fs::canonicalize(&target_dir).ok();
+                    let overlaps = ign_path.starts_with(&target_dir)
+                        || canon_ign.as_ref().is_some_and(|m| {
+                            m.starts_with(&target_dir)
+                                || canon_target.as_ref().is_some_and(|t| m.starts_with(t))
+                        });
+                    if overlaps {
                         return Err(CatalogError::Conflict(format!(
                             "cannot download into '{}': Ignition build #{} on '{}' is reading from it",
                             target_dir.display(),

@@ -624,10 +624,6 @@ pub struct IgnitionHelpResponse {
 
 // ---- Unified Local & Peer SSH Execution (`run_on_spark`) ---------------------------------------
 
-fn expand_tilde_local(raw: &str) -> PathBuf {
-    crate::util::expand_tilde_path(Path::new(raw))
-}
-
 fn recipes_dir_for_kind(app: &App, kind: IgnitionKind) -> String {
     let settings = app.flare_update.settings();
     match kind {
@@ -647,7 +643,7 @@ fn resolve_local_ignition_binary(app: &App, kind: IgnitionKind) -> PathBuf {
             return local_bin;
         }
     }
-    let venv_bin = expand_tilde_local(&recipes_dir_for_kind(app, kind))
+    let venv_bin = crate::util::expand_tilde_path(Path::new(&recipes_dir_for_kind(app, kind)))
         .join(".venv/bin")
         .join(bin);
     if venv_bin.is_file() {

@@ -330,7 +330,7 @@ const FP_METADATA_FILES: &[&str] = &[
 /// Fast content-addressed fingerprint and on-disk completeness check for a local model/core dir.
 ///
 /// Never reads multi-GB weight payloads: hashes the whitelisted metadata files
-/// (`FP_METADATA_FILES`, capped at 2 MiB each and 32 MiB for `model.safetensors.index.json`)
+/// (`FP_METADATA_FILES`, capped at 2 MiB each with `model.safetensors.index.json` up to 32 MiB)
 /// plus the sorted manifest of weight shard names and byte sizes. Equality indicates identical
 /// whitelisted metadata and shard sizes (not arbitrary auxiliary files like READMEs).
 #[derive(Clone, Debug, Default, Serialize, PartialEq, Eq)]
@@ -798,7 +798,7 @@ pub fn compute_dir_fingerprint(dir: &Path) -> CoreFingerprint {
             Some((bytes, false)) => {
                 let doc = serde_json::from_slice::<Value>(&bytes);
                 if doc.is_ok() {
-                    index_cached_bytes = Some(bytes.clone());
+                    index_cached_bytes = Some(bytes);
                 }
                 match doc {
                     Ok(doc) => {
@@ -921,18 +921,21 @@ pub fn compute_dir_fingerprint(dir: &Path) -> CoreFingerprint {
                 let cached = (rel == "model.safetensors.index.json")
                     .then_some(index_cached_bytes.as_deref())
                     .flatten();
-                let read_result = cached
-                    .map(|bytes| (bytes.to_vec(), false))
-                    .or_else(|| read_bounded_file(path, fp_meta_byte_limit(rel)));
-                match read_result {
-                    Some((bytes, false)) => {
-                        h.update(b"D");
-                        h.update((bytes.len() as u64).to_le_bytes());
-                        h.update(&bytes);
-                    }
-                    _ => {
-                        h.update(b"O");
-                        h.update(size.to_le_bytes());
+                if let Some(bytes) = cached {
+                    h.update(b"D");
+                    h.update((bytes.len() as u64).to_le_bytes());
+                    h.update(bytes);
+                } else {
+                    match read_bounded_file(path, fp_meta_byte_limit(rel)) {
+                        Some((bytes, false)) => {
+                            h.update(b"D");
+                            h.update((bytes.len() as u64).to_le_bytes());
+                            h.update(&bytes);
+                        }
+                        _ => {
+                            h.update(b"O");
+                            h.update(size.to_le_bytes());
+                        }
                     }
                 }
             }
@@ -984,8 +987,8 @@ impl ScannedInventoryItem {
 
 pub(super) struct OrbitMatrixRow {
     pub(super) display_name: String,
-    /// Resolved parent model/core name when the cache entry maps to a known saved group or
-    /// local core directory (`deployments/<hash>/...`).
+    /// Resolved parent model/core name when the cache entry's deployment hash maps to a local
+    /// core directory (`deployments/<hash>/...`).
     pub(super) parent_model: Option<String>,
     pub(super) per_node: BTreeMap<String, Value>,
     pub(super) saved_groups: Vec<String>,

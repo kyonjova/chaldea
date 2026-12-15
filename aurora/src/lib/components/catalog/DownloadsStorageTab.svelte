@@ -20,6 +20,7 @@
 		parseDownloadProgress
 	} from '$lib/downloadProgress';
 	import { fmtBytes, fmtRateBps } from '$lib/format';
+	import { cluster } from '$lib/stores/cluster.svelte';
 	import type {
 		CoreCatalogResponse,
 		DownloadJob,
@@ -37,7 +38,6 @@
 		relocatingDir,
 		currentDl,
 		dlRunning,
-		dismissedId = $bindable<number | null>(null),
 		showRawLog = $bindable(false),
 		onRelocate,
 		onCancelDownload
@@ -51,28 +51,15 @@
 		relocatingDir: string | null;
 		currentDl: DownloadJob | null;
 		dlRunning: boolean;
-		dismissedId?: number | null;
 		showRawLog?: boolean;
 		onRelocate: (dirName: string, destination: 'node' | 'cold_storage') => void;
 		onCancelDownload: () => void;
 	} = $props();
 
 	let invDiag = $derived(inventoryData?.diagnostics ?? null);
-	let cardExpired = $state(false);
-	let localFinish = $state<{ jobId: number; at: number } | null>(null);
-	let lastJobState = $state<{ id: number; state: string } | null>(null);
 
 	let progress = $derived(
 		currentDl ? displayProgress(currentDl, parseDownloadProgress(currentDl.log)) : null
-	);
-	let cardVisible = $derived(
-		!cardExpired &&
-			isDownloadCardVisible(
-				currentDl,
-				Date.now(),
-				dismissedId,
-				localFinish && currentDl && localFinish.jobId === currentDl.id ? localFinish.at : null
-			)
 	);
 	let rateLabel = $derived(
 		progress?.rateBps && progress.rateBps > 0
@@ -81,35 +68,39 @@
 	);
 	let etaLabel = $derived(fmtEta(progress?.etaSeconds));
 
-	// Remember when we locally observe a running -> terminal transition so a skewed controller
-	// clock cannot hide or keep the card; reset expiry for each new job id.
-	$effect(() => {
+	let cardKey = $derived(currentDl ? `${currentDl.id}:${currentDl.state}` : null);
+	let expiresAt = $derived.by(() => {
 		const job = currentDl;
-		if (!job) return;
-		const prev = lastJobState;
-		if (prev?.id === job.id && prev.state === 'running' && job.state !== 'running') {
-			localFinish = { jobId: job.id, at: Date.now() };
-			cardExpired = false;
-		} else if (prev?.id !== job.id) {
-			cardExpired = false;
-		}
-		lastJobState = { id: job.id, state: job.state };
+		if (!job || job.state === 'running') return null;
+		const finishedAt =
+			cluster.downloadLocalFinished?.jobId === job.id
+				? cluster.downloadLocalFinished.at
+				: job.finished_at;
+		return finishedAt ? finishedAt + 5 * 60 * 1000 : null;
+	});
+	let expiredKey = $state<string | null>(null);
+	let cardVisible = $derived.by(() => {
+		const job = currentDl;
+		if (!job) return false;
+		if (job.id === cluster.downloadDismissedId) return false;
+		if (job.state === 'running') return true;
+		if (expiresAt === null) return true;
+		const key = cardKey;
+		return expiredKey !== key && expiresAt > Date.now();
 	});
 
-	// Auto-hide the finished card 5 minutes after its finish time.
 	$effect(() => {
-		const job = currentDl;
-		if (!job || job.state === 'running' || job.id === dismissedId) return;
-		const finishedAt = localFinish?.jobId === job.id ? localFinish.at : job.finished_at;
-		if (!finishedAt) return;
-		const remaining = 5 * 60 * 1000 - (Date.now() - finishedAt);
+		const key = cardKey;
+		const exp = expiresAt;
+		if (!key || exp === null) return;
+		const remaining = exp - Date.now();
 		if (remaining <= 0) {
-			cardExpired = true;
+			expiredKey = key;
 			return;
 		}
 		const timer = setTimeout(() => {
-			cardExpired = true;
-		}, remaining + 50);
+			expiredKey = key;
+		}, remaining + 20);
 		return () => clearTimeout(timer);
 	});
 
@@ -440,7 +431,7 @@
 						style="border-color: var(--c-border); color: var(--c-subtext)"
 						title="Dismiss finished download"
 						aria-label="Dismiss finished download"
-						onclick={() => (dismissedId = currentDl?.id ?? null)}
+						onclick={() => (cluster.downloadDismissedId = currentDl?.id ?? null)}
 					>
 						<X class="h-3.5 w-3.5" />
 					</button>
@@ -453,11 +444,7 @@
 				<div class="h-2.5 w-full overflow-hidden rounded-full" style="background: var(--c-bg)">
 					<div
 						class="h-full rounded-full transition-all duration-500"
-						style="width: {Math.max(2, Math.min(100, progress.percent ?? 0))}%; background: {dlRunning
-							? 'var(--c-accent)'
-							: currentDl.state === 'succeeded'
-								? 'var(--c-ok)'
-								: 'var(--c-muted)'}"
+						style="width: {Math.max(2, Math.min(100, progress.percent))}%; background: {dlRunning ? 'var(--c-accent)' : 'var(--c-ok)'}"
 					></div>
 				</div>
 			{/if}

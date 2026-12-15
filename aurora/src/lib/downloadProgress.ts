@@ -90,7 +90,9 @@ interface ParsedBar {
 
 function parseBarLine(line: string): ParsedBar | null {
 	const filesMatch =
-		/Fetching\s+\d+\s+files?:\s*(\d+)%\|[^|\n]*\|\s*(\d+)\/(\d+)\s*\[([^\]]*)\]/.exec(line);
+		/Fetching\s+\d+\s+files?:\s*(\d+)%\|[^|\n]*\|\s*(\d+)\/(\d+)\s*\[([^\]]*)\]/.exec(
+			line
+		);
 	if (filesMatch) {
 		return {
 			kind: 'files',
@@ -105,18 +107,19 @@ function parseBarLine(line: string): ParsedBar | null {
 	const barMatch = /(\d+)%\|[^|\n]*\|\s*([^\[\n]+?)\s*\[([^\]]*)\]/.exec(line);
 	if (!barMatch) return null;
 	const params = barMatch[2].trim();
-	const pair = /^([\d.]+)\s*([KMGT]?i?B|[KMGT])?\s*\/\s*([\d.]+)\s*([KMGT]?i?B|[KMGT])$/i.exec(
-		params
-	);
-	const unit = (g: string | undefined) => (g ?? '').replace(/i/i, '');
-	const isFileBar = pair !== null && !pair[2] && !pair[4];
-	const bytesDone = pair && !isFileBar ? parseNumberWithUnit(pair[1], unit(pair[2])) : null;
-	const bytesTotal = pair && !isFileBar ? parseNumberWithUnit(pair[3], unit(pair[4])) : null;
+	const slash = params.split('/');
+	if (slash.length !== 2) return null;
+	const unitRe = '([KMGT]?i?B|[KMGT])';
+	const left = new RegExp(`^([\\d.]+)\\s*${unitRe}$`, 'i').exec(slash[0].trim());
+	const right = new RegExp(`^([\\d.]+)\\s*${unitRe}$`, 'i').exec(slash[1].trim());
+	if (!left || !right) return null;
+	const bytesDone = parseNumberWithUnit(left[1], left[2]);
+	const bytesTotal = parseNumberWithUnit(right[1], right[2]);
 	return {
-		kind: isFileBar ? 'files' : 'bar',
+		kind: 'bar',
 		percent: clampPercent(Number(barMatch[1])),
-		filesDone: isFileBar && pair ? Number(pair[1]) : null,
-		filesTotal: isFileBar && pair ? Number(pair[3]) : null,
+		filesDone: null,
+		filesTotal: null,
 		bytesDone,
 		bytesTotal,
 		bracket: parseBracket(barMatch[3])
@@ -126,52 +129,39 @@ function parseBarLine(line: string): ParsedBar | null {
 /**
  * Parse progress from tqdm / `hf` / `flare` log lines.
  *
- * Percent and file counts come only from the overall `Fetching N files:` bar (never from a
- * single-file `n/total` bar, which would make the job percentage jump between parallel workers).
- * Rate/ETA come from the newest bar; byte progress prefers the newest per-file byte bar, then
- * falls back to the overall bar when it carries byte sizes.
+ * When an overall `Fetching N files:` bar is present in the tail, percent, file counts, and
+ * rate/ETA come exclusively from it; per-file worker bars are ignored so parallel downloads
+ * cannot make the job percentage or throughput jump between files. When no overall bar is
+ * present (for example a single-file `flare download`), the newest byte bar is treated as the
+ * job bar. `rsync --info=progress2` relocate output has no `%|bar|` segment and yields no
+ * progress here.
  */
 export function parseDownloadProgress(log: string[] | undefined): DownloadProgress {
 	if (!log || log.length === 0) return EMPTY_PROGRESS;
 	let overall: ParsedBar | null = null;
 	let dataBar: ParsedBar | null = null;
-	let newestBar: ParsedBar | null = null;
-	let newestBracket: BracketInfo | null = null;
 	for (let i = log.length - 1; i >= 0; i--) {
 		const line = log[i];
 		if (!line) continue;
 		const parsed = parseBarLine(line);
 		if (!parsed) continue;
-		if (!newestBracket) newestBracket = parsed.bracket;
-		if (!newestBar) newestBar = parsed;
-		if (!overall && parsed.kind === 'files' && parsed.filesTotal !== null) {
-			overall = parsed;
-		}
-		if (!dataBar && parsed.bytesTotal !== null) {
-			dataBar = parsed;
-		}
+		if (!overall && parsed.kind === 'files') overall = parsed;
+		if (!dataBar && parsed.kind === 'bar') dataBar = parsed;
+		if (overall && dataBar) break;
 	}
-	const chosen = overall ?? dataBar ?? newestBar;
+	const chosen = overall ?? dataBar;
 	if (!chosen) return EMPTY_PROGRESS;
-	const out: DownloadProgress = {
+	const useOverall = chosen.kind === 'files';
+	return {
 		percent: chosen.percent,
-		filesDone: overall?.filesDone ?? null,
-		filesTotal: overall?.filesTotal ?? null,
-		bytesDone: dataBar?.bytesDone ?? null,
-		bytesTotal: dataBar?.bytesTotal ?? null,
-		rateBps: newestBracket?.rateBps ?? null,
-		rateText: newestBracket?.rateText ?? null,
-		etaSeconds: newestBracket?.etaSeconds ?? null
+		filesDone: useOverall ? chosen.filesDone : null,
+		filesTotal: useOverall ? chosen.filesTotal : null,
+		bytesDone: useOverall ? null : chosen.bytesDone,
+		bytesTotal: useOverall ? null : chosen.bytesTotal,
+		rateBps: chosen.bracket.rateBps,
+		rateText: chosen.bracket.rateText,
+		etaSeconds: chosen.bracket.etaSeconds
 	};
-	if (
-		out.percent === null &&
-		out.bytesDone !== null &&
-		out.bytesTotal !== null &&
-		out.bytesTotal > 0
-	) {
-		out.percent = Math.min(100, Math.round((out.bytesDone / out.bytesTotal) * 100));
-	}
-	return out;
 }
 
 function parseNumberWithUnit(num: string, unit: string): number | null {
@@ -214,7 +204,16 @@ export function isDownloadCardVisible(
 export function displayProgress(job: DownloadJob, parsed: DownloadProgress): DownloadProgress {
 	if (job.state === 'running') return parsed;
 	if (job.state === 'succeeded') {
-		return { ...parsed, percent: 100, rateBps: null, rateText: null, etaSeconds: null };
+		return {
+			percent: 100,
+			filesDone: parsed.filesDone,
+			filesTotal: parsed.filesTotal,
+			bytesDone: null,
+			bytesTotal: null,
+			rateBps: null,
+			rateText: null,
+			etaSeconds: null
+		};
 	}
 	return { ...EMPTY_PROGRESS };
 }

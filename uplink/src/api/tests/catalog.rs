@@ -2334,6 +2334,7 @@ async fn hf_download_does_not_hold_fleet_lease_or_block_start_stop_benchmark() {
         app.fleet_lease.current().is_none(),
         "hf download must not hold the global FleetLease"
     );
+
     assert!(app.catalog.active_download().is_some());
 
     // Maintenance idle checks still refuse directly because a download is active.
@@ -2416,6 +2417,24 @@ async fn hf_download_does_not_hold_fleet_lease_or_block_start_stop_benchmark() {
     .await;
     assert_eq!(done["current"]["state"], "succeeded", "{done}");
     assert!(app.fleet_lease.current().is_none());
+
+    // While an hf upgrade slot is held, starting a new hf download is refused with 409.
+    app.tool_cache.set_tool_upgrading_for_test("hf", true);
+    let (st, busy) = post_json(
+        &router,
+        "/api/downloads",
+        &secret,
+        r#"{"repository":"org/second","revision":"main","mode":"hf","target":"models"}"#,
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT, "{busy}");
+    assert!(
+        busy["error"]
+            .as_str()
+            .is_some_and(|e| e.contains("hf upgrade")),
+        "{busy}"
+    );
+    app.tool_cache.set_tool_upgrading_for_test("hf", false);
 
     ta.cleanup();
 }

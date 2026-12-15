@@ -102,10 +102,18 @@ test('mock companion tool upgrade endpoints match documented Uplink rejection an
 	assert.equal(astrolabe.update_available, true);
 	assert.equal(astrolabe.upgradeable, false);
 	assert.ok(astrolabe.upgrade_hint?.includes('cargo install --locked'));
-	// Without check_updates, unsupported update fields are omitted like Uplink.
+	// Without check_updates, unknown update fields are omitted like Uplink.
 	const plainRes = await handleMockApi(fakeEvent('GET', 'tools'), 'tools');
-	const plain = (await plainRes.json()) as { tools: Record<string, unknown>[] };
-	assert.equal('update_available' in plain.tools[0], false);
+	const plain = (await plainRes.json()) as { tools: { name: string }[] };
+	for (const name of ['hf', 'astrolabe']) {
+		const entry = plain.tools.find((t) => t.name === name) as Record<string, unknown>;
+		assert.ok(entry, `missing ${name}`);
+		for (const field of ['latest', 'update_available', 'upgrade_hint']) {
+			assert.equal(field in entry, false, `${name} must omit ${field} without check_updates`);
+		}
+	}
+	const flarePlain = plain.tools.find((t) => t.name === 'flare') as Record<string, unknown>;
+	assert.equal('latest' in flarePlain, false);
 
 	const hfUpgrade = await handleMockApi(fakeEvent('POST', 'tools/hf/upgrade'), 'tools/hf/upgrade');
 	assert.equal(hfUpgrade.status, 200);

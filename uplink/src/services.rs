@@ -245,19 +245,21 @@ pub fn validate_service_log_path(path: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// Expand `~/` and re-validate the canonical target when it already exists (defense against a
-/// symlink placed at the log path pointing at a sensitive file).
-fn resolve_validated_log_path(path: &Path) -> Result<PathBuf, String> {
+/// Expand `~/` and, for controller-local logs, re-validate the canonical target when it exists
+/// (defense against a symlink placed at the log path pointing at a sensitive file). The expanded
+/// non-canonical path is returned so rotating symlink names work with `tail -F`. Remote-node logs
+/// are validated lexically only on the controller because the filesystem lives on the peer.
+fn resolve_validated_log_path(path: &Path, is_local: bool) -> Result<PathBuf, String> {
     validate_service_log_path(path)?;
     let expanded = crate::util::expand_tilde_path(path);
-    if let Ok(canon) = std::fs::canonicalize(&expanded) {
-        if sensitive_log_prefixes(&canon) {
-            return Err(format!(
-                "refusing service log path '{}' (resolves to a sensitive credential/secret path)",
-                path.display()
-            ));
-        }
-        return Ok(canon);
+    if is_local
+        && let Ok(canon) = std::fs::canonicalize(&expanded)
+        && sensitive_log_prefixes(&canon)
+    {
+        return Err(format!(
+            "refusing service log path '{}' (resolves to a sensitive credential/secret path)",
+            path.display()
+        ));
     }
     Ok(expanded)
 }
@@ -446,6 +448,26 @@ pub fn save_dynamic_file(state_dir: &Path, list: &[ServiceConfig]) -> Result<(),
         .map_err(|e| format!("cannot replace {}: {e}", path.display()))
 }
 
+/// Validate a persisted service entry. Config-file and `services.json` entries whose only
+/// invalid field is `log` are preserved with logging disabled (after a warning) so they remain
+/// visible, stoppable, and visible to Quiet Hours/UPS/maintenance guards.
+fn sanitize_loaded_service(svc: &ServiceConfig) -> Result<ServiceConfig, String> {
+    match validate_service_config(svc, true) {
+        Ok(()) => Ok(svc.clone()),
+        Err(err) => {
+            if svc.log.is_some() {
+                let mut cleaned = svc.clone();
+                cleaned.log = None;
+                if validate_service_config(&cleaned, true).is_ok() {
+                    warn_invalid_service(&cleaned.id, &format!("{err}; ignoring its log setting"));
+                    return Ok(cleaned);
+                }
+            }
+            Err(err)
+        }
+    }
+}
+
 fn warn_invalid_service(service_id: &str, reason: &str) {
     if tracing::dispatcher::has_been_set() {
         tracing::warn!(service_id = %service_id, error = %reason, "ignoring invalid service entry");
@@ -465,9 +487,9 @@ impl RegistryInner {
             if self.static_entries.contains_key(&svc.id) {
                 continue;
             }
-            match validate_service_config(&svc, true) {
-                Ok(()) => {
-                    reloaded.insert(svc.id.clone(), svc);
+            match sanitize_loaded_service(&svc) {
+                Ok(clean) => {
+                    reloaded.insert(clean.id.clone(), clean);
                 }
                 Err(err) => warn_invalid_service(&svc.id, &err),
             }
@@ -491,28 +513,11 @@ impl ServiceRegistry {
             static_entries.insert(entry.id.clone(), entry);
         }
         for svc in configured {
-            match validate_service_config(svc, true) {
-                Ok(()) => {
-                    static_entries.insert(svc.id.clone(), svc.clone());
+            match sanitize_loaded_service(svc) {
+                Ok(clean) => {
+                    static_entries.insert(clean.id.clone(), clean);
                 }
-                Err(err) => {
-                    // Preserve config-file services whose only bad field is `log` by clearing it
-                    // after warning, so they stay visible/stoppable and are caught by Quiet Hours,
-                    // UPS, and maintenance idle gates.
-                    if svc.log.is_some() {
-                        let mut cleaned = svc.clone();
-                        cleaned.log = None;
-                        if validate_service_config(&cleaned, true).is_ok() {
-                            warn_invalid_service(
-                                &svc.id,
-                                &format!("{err}; ignoring its log setting"),
-                            );
-                            static_entries.insert(cleaned.id.clone(), cleaned);
-                            continue;
-                        }
-                    }
-                    warn_invalid_service(&svc.id, &err);
-                }
+                Err(err) => warn_invalid_service(&svc.id, &err),
             }
         }
         let mut dynamic_entries = BTreeMap::new();
@@ -521,9 +526,9 @@ impl ServiceRegistry {
             if static_entries.contains_key(&svc.id) {
                 continue;
             }
-            match validate_service_config(&svc, true) {
-                Ok(()) => {
-                    dynamic_entries.insert(svc.id.clone(), svc);
+            match sanitize_loaded_service(&svc) {
+                Ok(clean) => {
+                    dynamic_entries.insert(clean.id.clone(), clean);
                 }
                 Err(err) => warn_invalid_service(&svc.id, &err),
             }
@@ -1100,9 +1105,10 @@ pub fn build_log_source(
             let Some(log_path) = cfg.log.as_ref() else {
                 return Err(format!("service '{}' has no log path configured", cfg.id));
             };
-            let resolved_log = resolve_validated_log_path(log_path)
+            let is_local = crate::sys::is_local_node(&node);
+            let resolved_log = resolve_validated_log_path(log_path, is_local)
                 .map_err(|e| format!("service '{}': {e}", cfg.id))?;
-            if crate::sys::is_local_node(&node) {
+            if is_local {
                 if !resolved_log.exists() {
                     return Err(format!(
                         "log file {} does not exist",
@@ -1650,15 +1656,67 @@ mod tests {
         assert!(kept.config.log.is_none(), "rejected log must be cleared");
         assert!(reg.get("keeper").is_some());
 
+        // Dynamically persisted services.json entries with an invalid log are also preserved
+        // with logging disabled instead of disappearing from the registry.
+        let bad_dyn = ServiceConfig {
+            id: "dyn-keeper".into(),
+            kind: ServiceKind::Http,
+            driver: ServiceDriver::Docker,
+            container: Some("dyn-keeper".into()),
+            url: "http://192.0.2.20:8021".into(),
+            log: Some(PathBuf::from("logs/relative.log")),
+            ..ServiceConfig::default()
+        };
+        let dyn_path = dir.join(DYNAMIC_FILE);
+        std::fs::write(
+            &dyn_path,
+            serde_json::to_string_pretty(&vec![bad_dyn]).unwrap(),
+        )
+        .unwrap();
+        let reg2 = ServiceRegistry::open(None, &[], dir.clone());
+        let dyn_list = reg2.list_configs();
+        let kept_dyn = dyn_list
+            .iter()
+            .find(|r| r.config.id == "dyn-keeper")
+            .expect("dynamic service with rejected log must remain registered");
+        assert!(kept_dyn.config.log.is_none());
+
+        // Dynamically persisted services.json entries with an invalid log are also preserved
+        // with logging disabled instead of disappearing from the registry.
+        let bad_dyn = ServiceConfig {
+            id: "dyn-keeper".into(),
+            kind: ServiceKind::Http,
+            driver: ServiceDriver::Docker,
+            container: Some("dyn-keeper".into()),
+            url: "http://192.0.2.20:8021".into(),
+            log: Some(PathBuf::from("logs/relative.log")),
+            ..ServiceConfig::default()
+        };
+        let dyn_path = dir.join(DYNAMIC_FILE);
+        std::fs::write(
+            &dyn_path,
+            serde_json::to_string_pretty(&vec![bad_dyn]).unwrap(),
+        )
+        .unwrap();
+        let reg2 = ServiceRegistry::open(None, &[], dir.clone());
+        let dyn_list = reg2.list_configs();
+        let kept_dyn = dyn_list
+            .iter()
+            .find(|r| r.config.id == "dyn-keeper")
+            .expect("dynamic service with rejected log must remain registered");
+        assert!(kept_dyn.config.log.is_none());
+
         // A symlink log path resolving to a sensitive file is refused at use time.
         let link = dir.join("comfy.log");
         #[cfg(unix)]
         std::os::unix::fs::symlink("/etc/passwd", &link).unwrap();
-        assert!(resolve_validated_log_path(&link).is_ok());
-        let link_shadow = dir.join("shadow.log");
-        #[cfg(unix)]
-        std::os::unix::fs::symlink("/etc/shadow", &link_shadow).unwrap();
-        assert!(resolve_validated_log_path(&link_shadow).is_err());
+        assert!(resolve_validated_log_path(&link, true).is_ok());
+        if Path::new("/etc/shadow").exists() {
+            let link_shadow = dir.join("shadow.log");
+            #[cfg(unix)]
+            std::os::unix::fs::symlink("/etc/shadow", &link_shadow).unwrap();
+            assert!(resolve_validated_log_path(&link_shadow, true).is_err());
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

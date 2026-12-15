@@ -8,7 +8,7 @@ import {
 } from './downloadProgress.ts';
 import type { DownloadJob } from './types.ts';
 
-test('parseDownloadProgress reads only the overall Fetching files bar for percent/files', () => {
+test('parseDownloadProgress uses only the overall Fetching bar when present', () => {
 	const log = [
 		'Fetching 12 files:  50%|█████     | 6/12 [00:10<00:12, 1.50MiB/s]',
 		'Downloading model-00002-of-00002.safetensors:  98%|██████████| 1.96G/2.00G [00:03<00:00, 61.0MB/s]',
@@ -18,9 +18,10 @@ test('parseDownloadProgress reads only the overall Fetching files bar for percen
 	assert.equal(p.percent, 50);
 	assert.equal(p.filesDone, 6);
 	assert.equal(p.filesTotal, 12);
-	assert.equal(p.rateBps, 12 * 1024 ** 2, 'rate comes from the newest bar');
-	assert.equal(p.rateText, '12.0 MB/s');
-	assert.equal(fmtEta(p.etaSeconds), '30s');
+	assert.equal(p.bytesDone, null, 'per-file byte counts are not job totals');
+	assert.equal(p.rateBps, 1.5 * 1024 ** 2);
+	assert.equal(p.rateText, '1.50 MiB/s');
+	assert.equal(fmtEta(p.etaSeconds), '12s');
 	assert.equal(fmtEta(90), '1m 30s');
 });
 

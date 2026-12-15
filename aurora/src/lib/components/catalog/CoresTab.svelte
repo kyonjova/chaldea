@@ -24,14 +24,15 @@
 <!-- TAB 1: FLARE Cores -->
 <div class="grid min-w-0 gap-3">
 	{#each repos as repo (repo.repository)}
+		{@const repoUrl = hfRepoUrl(repo.repository)}
 		<article class="cockpit-card min-w-0 space-y-3 overflow-hidden p-3.5 sm:p-4">
 			<div class="flex min-w-0 flex-wrap items-start justify-between gap-2">
 				<div class="min-w-0 flex-1">
 					<div class="flex min-w-0 flex-wrap items-center gap-1.5">
 						<h2 class="min-w-0 break-all font-mono text-sm font-bold" style="color: var(--c-text)">
-							{#if hfRepoUrl(repo.repository)}
+							{#if repoUrl}
 								<a
-									href={hfRepoUrl(repo.repository)}
+									href={repoUrl}
 									target="_blank"
 									rel="noopener noreferrer"
 									class="inline-flex items-center gap-1 transition hover:underline"

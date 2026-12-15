@@ -1467,7 +1467,6 @@ class MockCluster {
 						resolved_path: '/home/operator/.local/bin/flare',
 						version: 'flare 0.0.0',
 						check: 'none',
-						latest: null,
 						upgradeable: false
 					},
 					{
@@ -3985,9 +3984,13 @@ class MockCluster {
 			lines: [
 				`[${job.mode}] Resolving ${job.repository}@${job.revision}…`,
 				`[${job.mode}] Destination: ${job.target_dir}`,
-				`[${job.mode}] Fetching config.json & tokenizer files…`,
-				`[${job.mode}] Downloading safetensors shards (25%)…`,
-				`[${job.mode}] Downloading safetensors shards (68%)…`,
+				'Fetching 12 files:   8%|█         | 1/12 [00:01<00:11, 1.50MiB/s]',
+				'Fetching 12 files:  25%|██▌       | 3/12 [00:03<00:09, 1.50MiB/s]',
+				'Downloading model-00001-of-00002.safetensors:  45%|████▌     | 2.21G/4.92G [00:10<01:20, 35.4MB/s]',
+				'Fetching 12 files:  50%|█████     | 6/12 [00:07<00:07, 1.50MiB/s]',
+				'Fetching 12 files:  75%|███████▌  | 9/12 [00:10<00:03, 1.50MiB/s]',
+				'Downloading model-00002-of-00002.safetensors:  98%|██████████| 1.96G/2.00G [00:03<00:00, 61.0MB/s]',
+				'Fetching 12 files: 100%|██████████| 12/12 [00:13<00:00, 1.50MiB/s]',
 				`[${job.mode}] Verifying SHA-256 checksums & writing .chaldea-source.json…`,
 				`[${job.mode}] Download complete.`
 			],

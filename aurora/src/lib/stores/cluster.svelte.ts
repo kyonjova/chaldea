@@ -73,6 +73,12 @@ class ClusterStore {
 
 	// Global active download/push tracking (compact header pill while running).
 	activeDownload = $state<DownloadJob | null>(null);
+	/** Dismissed finished download id (persists across route navigation). */
+	downloadDismissedId = $state<number | null>(null);
+	/** Local timestamp when the running -> terminal transition was observed. */
+	downloadLocalFinished = $state<{ jobId: number; at: number } | null>(null);
+	/** Monotonic counter bumped when a download finishes, for page-level refreshes. */
+	downloadFinishSeq = $state(0);
 
 	// Dockable Live Logs drawer (stays accessible while navigating Overview/Models/Services)
 	logsOpen = $state(false);
@@ -224,6 +230,9 @@ class ClusterStore {
 				if (!this.connected) {
 					this.connectMetricsStream();
 					this.connectOperationStream();
+					this.connectDownloadStream();
+				} else {
+					void this.refreshDownloads();
 				}
 			}
 		};
@@ -247,7 +256,35 @@ class ClusterStore {
 	}
 
 	async refreshAll() {
-		await Promise.all([this.refreshHealth(), this.refreshGroups(), this.refreshHistory()]);
+		await Promise.all([
+			this.refreshHealth(),
+			this.refreshGroups(),
+			this.refreshHistory(),
+			this.refreshDownloads()
+		]);
+	}
+
+	async refreshDownloads() {
+		const data = await fetchJsonOrNull<{ current?: DownloadJob | null }>('/api/downloads');
+		if (data && 'current' in data) this.reconcileDownload(data.current ?? null);
+	}
+
+	/** Merge a REST `/api/downloads` snapshot into the SSE-owned active job (stale-run recovery). */
+	reconcileDownload(incoming: DownloadJob | null) {
+		const current = this.activeDownload;
+		if (!incoming) {
+			if (!current || current.state !== 'running') this.activeDownload = null;
+			return;
+		}
+		if (!current || incoming.id > current.id) {
+			this.activeDownload = incoming;
+			return;
+		}
+		if (incoming.id < current.id) return;
+		// Same id: prefer the snapshot when it is terminal or carries a longer log tail.
+		if (incoming.state !== 'running' || (incoming.log?.length ?? 0) >= (current.log?.length ?? 0)) {
+			this.activeDownload = incoming;
+		}
 	}
 
 	async refreshHealth() {
@@ -467,7 +504,13 @@ class ClusterStore {
 			},
 			beforeReconnect: async () => this.started && (await this.ensureSessionAlive()),
 			onState: (job, prev) => {
+				const wasDifferentJob = prev?.id !== job.id;
+				if (job.state === 'running' && wasDifferentJob) {
+					this.downloadDismissedId = null;
+				}
 				if (prev?.state === 'running' && job.state !== 'running') {
+					this.downloadLocalFinished = { jobId: job.id, at: Date.now() };
+					this.downloadFinishSeq++;
 					const kind = job.mode === 'relocate' ? 'Relocate' : 'Download';
 					const tone = job.state === 'succeeded' ? 'ok' : job.state === 'cancelled' ? 'warn' : 'err';
 					this.pushToast(tone, `${kind} ${job.repository} ${job.state}`);

@@ -63,17 +63,20 @@
 		});
 		// `cursor.left/top` are relative to `u.over`; add its offset inside the plot to land in
 		// the wrapper's coordinate space, and clamp vertically inside the chart area.
-		const over = u.over as HTMLElement | undefined;
-		const offsetLeft = over?.offsetLeft ?? 0;
-		const offsetTop = over?.offsetTop ?? 0;
-		const x = offsetLeft + (u.cursor.left ?? 0);
-		const y = offsetTop + (u.cursor.top ?? 0);
+		const over = u.over;
+		const offsetLeft = over.offsetLeft;
+		const offsetTop = over.offsetTop;
+		const plotWidth = over.clientWidth || u.width;
+		const x = offsetLeft + u.cursor.left;
+		const y = offsetTop + u.cursor.top;
 		const estHeight = 34 + rows.length * 18;
-		const clampTop = Math.max(0, Math.min(y, u.height + offsetTop - estHeight - 6));
+		const clampTop = Math.max(0, Math.min(y, u.height - estHeight - 6));
+		const wrapperWidth = container?.clientWidth ?? plotWidth + offsetLeft;
+		const clampLeft = Math.max(0, Math.min(x, wrapperWidth));
 		hover = {
-			leftPx: x,
+			leftPx: clampLeft,
 			topPx: clampTop,
-			flipLeft: x > offsetLeft + u.width / 2,
+			flipLeft: x > offsetLeft + plotWidth / 2,
 			time: fmtTs(timestamps[idx]),
 			rows
 		};

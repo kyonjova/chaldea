@@ -89,6 +89,29 @@ pub struct ToolCache {
     tool_upgrading: std::sync::Mutex<BTreeSet<String>>,
 }
 
+impl ToolCache {
+    /// True while an allowlisted upgrade for `name` holds its single-flight slot.
+    pub fn is_tool_upgrading(&self, name: &str) -> bool {
+        self.tool_upgrading
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(name)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_tool_upgrading_for_test(&self, name: &str, active: bool) {
+        let mut set = self
+            .tool_upgrading
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if active {
+            set.insert(name.to_owned());
+        } else {
+            set.remove(name);
+        }
+    }
+}
+
 const HF_UPGRADE_HINT: &str = "uv tool upgrade huggingface_hub  # or: pipx upgrade huggingface_hub";
 const ASTROLABE_UPGRADE_HINT: &str =
     "cargo install --locked --git https://github.com/original-el8/astrolabe --force";
@@ -101,25 +124,17 @@ enum HfUpdater {
     Pipx,
 }
 
-fn resolved_tool_program(program: &Path) -> Option<PathBuf> {
-    if program.components().count() > 1 {
-        program.is_file().then(|| program.to_path_buf())
-    } else {
-        find_on_path(program)
-    }
-}
-
-fn hf_updater_paths() -> (PathBuf, PathBuf, PathBuf) {
+fn hf_updater_paths() -> (PathBuf, PathBuf, Vec<PathBuf>) {
     let home = crate::util::home_dir();
     let data_home = std::env::var_os("XDG_DATA_HOME")
         .filter(|v| !v.is_empty())
         .map(PathBuf::from)
         .unwrap_or_else(|| home.join(".local/share"));
-    let pipx_home = std::env::var_os("PIPX_HOME")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
-        .unwrap_or_else(|| home.join(".local/pipx"));
-    (home, data_home, pipx_home)
+    let pipx_homes = match std::env::var_os("PIPX_HOME").filter(|v| !v.is_empty()) {
+        Some(v) => vec![PathBuf::from(v)],
+        None => vec![home.join(".local/share/pipx"), home.join(".local/pipx")],
+    };
+    (home, data_home, pipx_homes)
 }
 
 fn find_on_path_or_home(program: &Path, home: &Path) -> Option<PathBuf> {
@@ -134,9 +149,9 @@ fn detect_hf_updater(
     program: &Path,
     home: &Path,
     data_home: &Path,
-    pipx_home: &Path,
+    pipx_homes: &[PathBuf],
 ) -> Option<(HfUpdater, PathBuf)> {
-    let resolved = resolved_tool_program(program)?;
+    let resolved = find_on_path(program)?;
     let canon_program = resolved.canonicalize().unwrap_or(resolved);
 
     let tools_dir = data_home.join("uv/tools");
@@ -151,15 +166,17 @@ fn detect_hf_updater(
             }
         }
     }
-    let venvs_dir = pipx_home.join("venvs");
-    for name in ["huggingface-hub", "huggingface_hub"] {
-        let venv_dir = venvs_dir.join(name);
-        if venv_dir.is_dir() {
-            let canon_venv = venv_dir.canonicalize().unwrap_or_else(|_| venv_dir.clone());
-            if canon_program.starts_with(&canon_venv)
-                && let Some(bin) = find_on_path_or_home(Path::new("pipx"), home)
-            {
-                return Some((HfUpdater::Pipx, bin));
+    for pipx_home in pipx_homes {
+        let venvs_dir = pipx_home.join("venvs");
+        for name in ["huggingface-hub", "huggingface_hub"] {
+            let venv_dir = venvs_dir.join(name);
+            if venv_dir.is_dir() {
+                let canon_venv = venv_dir.canonicalize().unwrap_or_else(|_| venv_dir.clone());
+                if canon_program.starts_with(&canon_venv)
+                    && let Some(bin) = find_on_path_or_home(Path::new("pipx"), home)
+                {
+                    return Some((HfUpdater::Pipx, bin));
+                }
             }
         }
     }
@@ -169,8 +186,8 @@ fn detect_hf_updater(
 /// Detect an allowlisted non-interactive updater for the exact `hf` binary Uplink runs:
 /// the configured program must resolve inside the uv tool directory or the pipx venv.
 fn find_hf_updater(program: &Path) -> Option<(HfUpdater, PathBuf)> {
-    let (home, data_home, pipx_home) = hf_updater_paths();
-    detect_hf_updater(program, &home, &data_home, &pipx_home)
+    let (home, data_home, pipx_homes) = hf_updater_paths();
+    detect_hf_updater(program, &home, &data_home, &pipx_homes)
 }
 
 fn find_cargo_updater() -> Option<(PathBuf, PathBuf)> {
@@ -187,7 +204,7 @@ fn astrolabe_cargo_installed(program: &Path) -> bool {
     let Some((_cargo, cargo_root)) = find_cargo_updater() else {
         return false;
     };
-    let Some(resolved) = resolved_tool_program(program) else {
+    let Some(resolved) = find_on_path(program) else {
         return false;
     };
     let canon = resolved.canonicalize().unwrap_or(resolved);
@@ -229,7 +246,7 @@ pub fn resolve_registry(config: &Config) -> Vec<ResolvedTool> {
         (
             ResolvedTool {
                 name: "hf".into(),
-                program: PathBuf::from("hf"),
+                program: config.catalog.hf_program.clone(),
                 version_args: vec!["version".into()],
                 description: "Hugging Face Hub CLI for model checkpoint & core downloads".into(),
                 check: ToolCheckKind::Pypi,
@@ -478,7 +495,7 @@ fn find_orca_updater() -> Option<PathBuf> {
     find_on_path(Path::new("orca-update-server"))
 }
 
-/// Acquire a per-tool single-flight upgrade slot. Returns `Err(409)` if an upgrade of that tool
+/// Per-tool single-flight upgrade slot; `acquire` returns `Err(409)` if an upgrade of that tool
 /// is already in progress.
 struct ToolUpgradeSlot<'a> {
     cache: &'a ToolCache,
@@ -486,11 +503,7 @@ struct ToolUpgradeSlot<'a> {
 }
 
 impl<'a> ToolUpgradeSlot<'a> {
-    fn acquire(
-        cache: &'a ToolCache,
-        name: &str,
-        label: &str,
-    ) -> Result<Self, (axum::http::StatusCode, String)> {
+    fn acquire(cache: &'a ToolCache, name: &str) -> Result<Self, (axum::http::StatusCode, String)> {
         let mut set = cache
             .tool_upgrading
             .lock()
@@ -498,7 +511,7 @@ impl<'a> ToolUpgradeSlot<'a> {
         if !set.insert(name.to_owned()) {
             return Err((
                 axum::http::StatusCode::CONFLICT,
-                format!("a {label} upgrade is already in progress"),
+                format!("a {name} upgrade is already in progress"),
             ));
         }
         Ok(Self {
@@ -581,7 +594,7 @@ pub async fn upgrade_tool(
     config: &Config,
     cache: &ToolCache,
     name: &str,
-    hf_download_running: bool,
+    hf_download_running: impl Fn() -> bool,
     orca_hint: Option<OrcaUpgradeHint>,
 ) -> Result<ToolUpgradeResult, (axum::http::StatusCode, String)> {
     use axum::http::StatusCode;
@@ -601,7 +614,7 @@ pub async fn upgrade_tool(
                         .to_owned(),
                 ));
             };
-            let _slot = ToolUpgradeSlot::acquire(cache, "orca-server", "orca-server")?;
+            let _slot = ToolUpgradeSlot::acquire(cache, "orca-server")?;
             let prev_bin = resolve_orca_bin_path(&tool.program);
             let probe = |path: Option<&PathBuf>| path.and_then(|p| probe_orca_install_version(p));
             let prev_ver = probe(prev_bin.as_ref());
@@ -643,13 +656,6 @@ pub async fn upgrade_tool(
             })
         }
         "hf" => {
-            if hf_download_running {
-                return Err((
-                    StatusCode::CONFLICT,
-                    "cannot upgrade hf while an hf download is running; wait or cancel it first"
-                        .to_owned(),
-                ));
-            }
             let Some((kind, updater)) = find_hf_updater(&tool.program) else {
                 return Err((
                     StatusCode::BAD_REQUEST,
@@ -659,7 +665,14 @@ pub async fn upgrade_tool(
                     ),
                 ));
             };
-            let _slot = ToolUpgradeSlot::acquire(cache, "hf", "hf")?;
+            let _slot = ToolUpgradeSlot::acquire(cache, "hf")?;
+            if hf_download_running() {
+                return Err((
+                    StatusCode::CONFLICT,
+                    "cannot upgrade hf while an hf download is running; wait or cancel it first"
+                        .to_owned(),
+                ));
+            }
             let prev_ver = probe_version(&tool.program, &tool.version_args).await;
             let mut cmd = Command::new(&updater);
             match kind {
@@ -702,7 +715,7 @@ pub async fn upgrade_tool(
                     ),
                 ));
             }
-            let _slot = ToolUpgradeSlot::acquire(cache, "astrolabe", "astrolabe")?;
+            let _slot = ToolUpgradeSlot::acquire(cache, "astrolabe")?;
             let prev_ver = probe_version(&tool.program, &tool.version_args).await;
             let mut cmd = Command::new(&cargo);
             cmd.args([
@@ -1184,19 +1197,68 @@ mod tests {
                 std::fs::set_permissions(bin, std::fs::Permissions::from_mode(0o755)).unwrap();
             }
         }
-        let (kind, updater) =
-            detect_hf_updater(&uv_tool_bin, &home, &data_home, &pipx_home).unwrap();
+        let (kind, updater) = detect_hf_updater(
+            &uv_tool_bin,
+            &home,
+            &data_home,
+            std::slice::from_ref(&pipx_home),
+        )
+        .unwrap();
         assert_eq!(kind, HfUpdater::Uv);
         assert_eq!(updater, uv_bin);
 
-        let (kind, updater) = detect_hf_updater(&pipx_bin, &home, &data_home, &pipx_home).unwrap();
+        let (kind, updater) = detect_hf_updater(
+            &pipx_bin,
+            &home,
+            &data_home,
+            std::slice::from_ref(&pipx_home),
+        )
+        .unwrap();
         assert_eq!(kind, HfUpdater::Pipx);
         assert_eq!(updater, pipx_cli);
 
         assert!(
-            detect_hf_updater(&other_bin, &home, &data_home, &pipx_home).is_none(),
+            detect_hf_updater(
+                &other_bin,
+                &home,
+                &data_home,
+                std::slice::from_ref(&pipx_home)
+            )
+            .is_none(),
             "hf binary outside uv/pipx installs must report not upgradeable"
         );
+        let cfg = Config {
+            catalog: crate::config::CatalogConfig {
+                hf_program: other_bin.clone(),
+                ..crate::config::CatalogConfig::default()
+            },
+            ..Config::default()
+        };
+        let hf = resolve_registry(&cfg)
+            .into_iter()
+            .find(|t| t.name == "hf")
+            .unwrap();
+        assert_eq!(
+            hf.program, other_bin,
+            "hf registry entry must inspect catalog.hf_program, the binary downloads execute"
+        );
         let _ = std::fs::remove_dir_all(&root);
+    }
+    #[test]
+    fn tool_upgrade_slot_is_single_flight_per_tool_and_reports_busy_state() {
+        let cache = ToolCache::default();
+        assert!(!cache.is_tool_upgrading("hf"));
+        let slot = ToolUpgradeSlot::acquire(&cache, "hf").expect("first slot");
+        assert!(cache.is_tool_upgrading("hf"));
+        let err = ToolUpgradeSlot::acquire(&cache, "hf")
+            .err()
+            .expect("second slot conflict");
+        assert_eq!(err.0, axum::http::StatusCode::CONFLICT);
+        assert!(err.1.contains("already in progress"));
+        // A different tool may upgrade concurrently.
+        let _other = ToolUpgradeSlot::acquire(&cache, "astrolabe").expect("other tool");
+        drop(slot);
+        assert!(!cache.is_tool_upgrading("hf"));
+        assert!(cache.is_tool_upgrading("astrolabe"));
     }
 }

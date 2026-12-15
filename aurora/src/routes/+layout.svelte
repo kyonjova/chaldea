@@ -21,7 +21,7 @@
 	} from '@lucide/svelte';
 	import { apiPost } from '$lib/api';
 	import { cluster } from '$lib/stores/cluster.svelte';
-	import { fmtTps } from '$lib/format';
+	import { fmtRateBps, fmtTps } from '$lib/format';
 	import { parseDownloadProgress } from '$lib/downloadProgress';
 	import ThemePickerModal from '$lib/components/ThemePickerModal.svelte';
 	import LogsDrawer from '$lib/components/LogsDrawer.svelte';
@@ -279,8 +279,8 @@
 							{#if dlProgress.percent != null}
 								<span class="tabular font-mono font-semibold">{dlProgress.percent}%</span>
 							{/if}
-							{#if dlProgress.rateText}
-								<span style="color: var(--c-muted)">{dlProgress.rateText}</span>
+							{#if dlProgress.rateBps}
+								<span style="color: var(--c-muted)">{fmtRateBps(dlProgress.rateBps)}</span>
 							{/if}
 						</a>
 					{/if}

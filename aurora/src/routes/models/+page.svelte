@@ -382,7 +382,7 @@
 		>
 			<X class="h-3 w-3" />
 		</button>
-	{:else if pendingDeletes[name]}
+	{:else if compact && pendingDeletes[name]}
 		<button
 			type="button"
 			class="{compact ? 'h-7 px-2 text-[11px]' : 'min-h-11 sm:min-h-9 px-3 text-xs'} inline-flex items-center gap-1 rounded-lg border font-semibold transition hover:bg-white/10"

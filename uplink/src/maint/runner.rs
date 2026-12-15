@@ -68,7 +68,7 @@ async fn audit_maint(app: &App, job: &MaintenanceJob, event: &str) {
     app.record_audit("maintenance", line).await;
 }
 
-fn check_idle_common(app: &App, action: &str) -> Result<(), MaintError> {
+fn check_no_exclusive_job(app: &App) -> Result<(), MaintError> {
     if app
         .control
         .snapshot()
@@ -83,6 +83,13 @@ fn check_idle_common(app: &App, action: &str) -> Result<(), MaintError> {
             "a fleet HyperFlare update job is already active".into(),
         ));
     }
+    Ok(())
+}
+
+fn check_idle_common(
+    app: &App,
+    action: &str,
+) -> Result<crate::workload::RunningWorkloads, MaintError> {
     let snap = crate::workload::snapshot_cached(app);
     if !snap.groups.is_empty() {
         let names: Vec<&str> = snap.groups.iter().map(|g| g.name.as_str()).collect();
@@ -102,29 +109,15 @@ fn check_idle_common(app: &App, action: &str) -> Result<(), MaintError> {
             snap.ignition_nodes.join(", ")
         )));
     }
-    Ok(())
+    Ok(snap)
 }
 
 pub(crate) fn check_cluster_idle(app: &App, force: bool, action: &str) -> Result<(), MaintError> {
-    if app
-        .control
-        .snapshot()
-        .is_some_and(|op| op.state == crate::control::OperationState::Running)
-    {
-        return Err(MaintError::Conflict(
-            "a cluster control operation is already running".into(),
-        ));
-    }
-    if app.flare_update.is_active() {
-        return Err(MaintError::Conflict(
-            "a fleet HyperFlare update job is already active".into(),
-        ));
-    }
+    check_no_exclusive_job(app)?;
     if force {
         return Ok(());
     }
-    check_idle_common(app, action)?;
-    let snap = crate::workload::snapshot_cached(app);
+    let snap = check_idle_common(app, action)?;
     if snap.comfy_running {
         return Err(MaintError::Conflict(format!(
             "stop ComfyUI before {action}, or pass force=true"
@@ -164,20 +157,7 @@ pub(crate) fn check_flare_update_idle(
     force: bool,
     action: &str,
 ) -> Result<(), MaintError> {
-    if app
-        .control
-        .snapshot()
-        .is_some_and(|op| op.state == crate::control::OperationState::Running)
-    {
-        return Err(MaintError::Conflict(
-            "a cluster control operation is already running".into(),
-        ));
-    }
-    if app.flare_update.is_active() {
-        return Err(MaintError::Conflict(
-            "a fleet HyperFlare update job is already active".into(),
-        ));
-    }
+    check_no_exclusive_job(app)?;
     if force {
         return Ok(());
     }

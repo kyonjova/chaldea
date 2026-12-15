@@ -196,15 +196,17 @@
 											disabled={busy || upToDate}
 											class="inline-flex min-h-7 items-center gap-1 rounded-lg px-2.5 text-[11px] font-semibold transition hover:brightness-110 disabled:cursor-not-allowed disabled:opacity-40 disabled:hover:brightness-100"
 											style="background: {tool.update_available === true ? 'var(--c-amber)' : 'var(--c-surface-alt)'}; color: {tool.update_available === true ? 'var(--c-bg)' : 'var(--c-muted)'}"
-											title={upToDate
-												? `${tool.name} is already up to date`
-												: busy
-													? 'Another upgrade is in progress'
-													: tool.update_available === true
-														? tool.name === 'orca-server'
-															? 'Run allowlisted orca-update-server --yes (preserves stopped on-demand state or restarts cleanly if active)'
-															: `Run allowlisted ${tool.name} upgrade`
-														: `Run allowlisted ${tool.name} upgrade (upstream version not checked)`}
+											title={upgradingTool === tool.name
+												? `${tool.name} upgrade is running`
+												: upToDate
+													? `${tool.name} is already up to date`
+													: busy
+														? 'Another upgrade is in progress'
+														: tool.update_available === true
+															? tool.name === 'orca-server'
+																? 'Run allowlisted orca-update-server --yes (preserves stopped on-demand state or restarts cleanly if active)'
+																: `Run allowlisted ${tool.name} upgrade`
+															: `Run allowlisted ${tool.name} upgrade (upstream version not checked)`}
 											onclick={() => upgradeTool(tool.name)}
 										>
 											<ArrowUpCircle class="h-3 w-3 {upgradingTool === tool.name ? 'animate-spin' : ''}" />

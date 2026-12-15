@@ -79,25 +79,15 @@
 	let relocatePreviewSeq = 0;
 
 	let ignEs: SseHandle | null = null;
-	let dismissedDlId = $state<number | null>(null);
 	let showDlRawLog = $state(false);
 
 	let currentDl = $derived(cluster.activeDownload ?? downloadsData?.current ?? null);
 	let dlRunning = $derived(currentDl?.state === 'running');
 
-	// Refresh catalog history/state when a download finishes (toast is handled by cluster store).
-	let lastDlState = $state<string | null>(null);
-	let lastDlId = $state<number | null>(null);
+	// Refresh catalog history/state once per completed download (toast handled by cluster store).
 	$effect(() => {
-		const job = cluster.activeDownload;
-		if (!job) return;
-		const changedJob = lastDlId !== job.id;
-		const wasRunning = lastDlState === 'running' && lastDlId === job.id;
-		if (wasRunning && job.state !== 'running' && !changedJob) {
-			void loadAll(false, false);
-		}
-		lastDlId = job.id;
-		lastDlState = job.state;
+		const finishedSeq = cluster.downloadFinishSeq;
+		if (finishedSeq > 0) void loadAll(false, false);
 	});
 	let activeIgns = $derived(
 		(ignitionData?.active ?? (ignitionData?.current?.state === 'running' ? [ignitionData.current] : [])).filter(
@@ -229,7 +219,6 @@
 	afterNavigate(() => syncTabFromUrl());
 
 	onMount(() => {
-		syncTabFromUrl();
 		void loadAll(false);
 		connectIgnitionStream();
 	});
@@ -277,7 +266,10 @@
 			]);
 			if (cData) coresData = cData;
 			if (rData) recipesData = rData;
-			if (dData) downloadsData = dData;
+			if (dData) {
+			downloadsData = dData;
+			if (dData.current) cluster.reconcileDownload(dData.current);
+		}
 			if (iData) inventoryData = iData;
 			if (ignData && ignSeq === ignRefreshSeq) applyIgnitionSnapshot(ignData);
 			const peers = cluster.sortedNodes.map(([n]) => n).slice(1);
@@ -790,7 +782,6 @@
 			{relocatingDir}
 			{currentDl}
 			{dlRunning}
-			bind:dismissedId={dismissedDlId}
 			bind:showRawLog={showDlRawLog}
 			onRelocate={openRelocateModal}
 			onCancelDownload={cancelDownload}
