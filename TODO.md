@@ -157,11 +157,13 @@ Fleet Maintenance + Doctor/Tools/Audit/Config, and `Dockerfile` +
       Resolve `deployments/<hash>/rank-N/graphs.safetensors` paths back to their
       parent model/core name where possible, and display exact per-node cached
       byte sizes (e.g., `spark-1: X MiB vs spark-3: Y MiB`) on mismatch alerts.
-- [ ] **Decouple plain `hf download` from blocking `astrolabe` benchmarks:**
-      Keep `FleetLease` on fabric-saturating `flare orbit push` / `relocate`,
-      but allow `POST /api/benchmark` while a controller-only `hf download` is
-      running (surfacing a non-blocking I/O notice instead of `409 fleet is busy`,
-      while still preventing maintenance reboots and deleting the active target).
+- [ ] **Decouple plain `hf download` from `FleetLease` (`catalog/downloads.rs`):**
+      Stop holding the global `FleetLease` during controller-only `hf download`
+      jobs so operators can still `start`, `stop`, `switch`, `hotswap`, and run
+      `astrolabe` benchmarks while models download to disk (keep `FleetLease` on
+      fabric-saturating `flare orbit push` / `relocate`, and keep direct
+      active-download guards on `maintenance` reboots and `models/delete` for
+      the active target directory).
 - [ ] **Companion Tools upgrade UX (`DoctorToolsPanel` & `tools.rs`):** Hide or
       dim/disable the `Upgrade` button on `orca-server` when
       `update_available === false` (already up to date), and add optional
