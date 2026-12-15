@@ -146,6 +146,11 @@ Fleet Maintenance + Doctor/Tools/Audit/Config, and `Dockerfile` +
       models / active Ignition / benchmarks — do **not** block HyperFlare builds
       and `flare-agent` restarts on unrelated auxiliary services like
       `orca-server` (OS reboot/shutdown still checks auxiliary services).
+- [ ] **Keep `origin` remote synced on matching upstream HyperFlare updates
+      (`examples/flare-update/chaldea-flare-update`):** When the target URL
+      matches `origin`'s normalized URL, fetch directly from `origin` (reserving
+      the separate `chaldea-target` remote for fork overrides) so `git status`
+      stays up to date with `origin/main` instead of reporting "ahead by N commits".
 - [ ] **Catalog Hugging Face model-card hyperlinks:** Make repository names on
       FLARE Cores and Ignition Recipes cards clickable `<a target="_blank" rel="noopener noreferrer">`
       links directly to `https://huggingface.co/<org>/<repo>`.
