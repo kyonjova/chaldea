@@ -26,14 +26,15 @@ Keep inference bearer keys separate from Uplink's admin keys (`keys.toml`). List
 Create a `0600` environment file on the controller (`spark-0`) for Uplink's secret environment variables (`CHALDEA_OPENAI_API_KEY`, optional gateway tokens, `HF_TOKEN`, etc.):
 
 ```sh
-install -m 0600 /dev/null ~/.config/chaldea/uplink.env
-printf 'CHALDEA_OPENAI_API_KEY=sk-chaldea-%s\n' "$(openssl rand -hex 24)" >> ~/.config/chaldea/uplink.env
+chaldea openai keygen --write-env
 ```
 
-Add `EnvironmentFile=-%h/.config/chaldea/uplink.env` under `[Service]` in `~/.config/systemd/user/chaldea-uplink.service` (the leading `-` makes the file optional, and it must live inside `[Service]`), then reload and restart Uplink:
+*(Or generate manually with `install -m 0600 /dev/null ~/.config/chaldea/uplink.env && printf 'CHALDEA_OPENAI_API_KEY=sk-chaldea-%s\n' "$(openssl rand -hex 24)" >> ~/.config/chaldea/uplink.env`.)*
+
+Ensure `EnvironmentFile=-%h/.config/chaldea/uplink.env` is present under `[Service]` in `~/.config/systemd/user/chaldea-uplink.service` (included automatically by `chaldea init --install-systemd`), then restart Uplink:
 
 ```sh
-systemctl --user daemon-reload && systemctl --user restart chaldea-uplink
+chaldea restart
 ```
 
 *(Alternatively, set `api_keys = ["sk-chaldea-..."]` directly in `~/.config/chaldea/uplink.toml`, which is already mode `0600`.)*

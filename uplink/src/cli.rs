@@ -38,6 +38,15 @@ pub(crate) enum Command {
         #[command(subcommand)]
         command: KeyCommand,
     },
+    /// Manage the unified OpenAI inference router (`:7979`) credentials.
+    Openai {
+        #[command(subcommand)]
+        command: OpenaiCommand,
+    },
+    /// Restart Uplink (via `systemctl --user` when installed, or detached daemon).
+    Restart,
+    /// View or follow Uplink logs (`journalctl --user` or `uplink.log`).
+    Logs(LogsArgs),
     /// Generate or manage native TLS certificates for Uplink.
     Tls {
         #[command(subcommand)]
@@ -354,12 +363,42 @@ pub(crate) struct Uplink {
     pub(crate) strict_config: bool,
 }
 
+#[derive(Args, Clone, Debug)]
+pub(crate) struct LogsArgs {
+    /// Follow live log output (`journalctl -f` / `tail -f`).
+    #[arg(short = 'f', long)]
+    pub(crate) follow: bool,
+    /// Number of recent lines to display [default: 100].
+    #[arg(short = 'n', long, default_value_t = 100)]
+    pub(crate) lines: usize,
+}
+
+#[derive(Subcommand)]
+pub(crate) enum OpenaiCommand {
+    /// Generate a dedicated `sk-chaldea-...` inference bearer key for `[openai]` (`:7979`).
+    Keygen {
+        /// Atomically write `<env-var>=<key>` into `<config-dir>/uplink.env` (mode 0600).
+        #[arg(long)]
+        write_env: bool,
+        /// Environment variable name when using `--write-env` [default: CHALDEA_OPENAI_API_KEY].
+        #[arg(long, default_value = "CHALDEA_OPENAI_API_KEY", value_name = "VAR")]
+        env_var: String,
+        /// Replace an existing `<env-var>` entry in `uplink.env` when used with `--write-env`.
+        #[arg(long)]
+        force: bool,
+    },
+}
+
 #[derive(Subcommand)]
 pub(crate) enum UplinkCommand {
     /// Stop the running server.
     Stop,
     /// Print whether Uplink is running and check its local `/api/health` endpoint.
     Status,
+    /// Restart the running server (`systemctl --user` or detached daemon).
+    Restart,
+    /// View or follow Uplink logs (`journalctl --user` or `uplink.log`).
+    Logs(LogsArgs),
 }
 
 #[derive(Subcommand)]
@@ -418,6 +457,179 @@ pub(crate) enum KeyCommand {
     List,
     /// Remove a key; clients presenting it are refused from the next request.
     Revoke { name: String },
+}
+
+/// Generate a dedicated `sk-chaldea-<48 hex>` inference bearer key using OS CSPRNG.
+pub(crate) fn generate_openai_key() -> Result<String, Failure> {
+    let mut bytes = [0u8; 24];
+    getrandom::fill(&mut bytes).map_err(|error| format!("cannot read random bytes: {error}"))?;
+    let hex: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
+    Ok(format!("sk-chaldea-{hex}"))
+}
+
+fn validate_env_var_name(name: &str) -> Result<&str, Failure> {
+    let trimmed = name.trim();
+    let mut chars = trimmed.chars();
+    let Some(first) = chars.next() else {
+        return Err("environment variable name cannot be empty".into());
+    };
+    if !(first.is_ascii_alphabetic() || first == '_')
+        || !chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+    {
+        return Err(format!(
+            "invalid environment variable name '{trimmed}' (use ASCII letters, digits, and underscores)"
+        )
+        .into());
+    }
+    Ok(trimmed)
+}
+
+/// Atomically create or update `VAR=VALUE` inside a mode-0600 dotenv file (e.g. `uplink.env`).
+/// Refuses to overwrite an existing `VAR=` entry unless `force` is true.
+pub(crate) fn upsert_env_file(
+    path: &Path,
+    var: &str,
+    value: &str,
+    force: bool,
+) -> Result<bool, Failure> {
+    let var = validate_env_var_name(var)?;
+    if value.contains('\n') || value.contains('\r') {
+        return Err("environment variable value cannot contain newlines".into());
+    }
+    if let Some(parent) = path.parent() {
+        config::ensure_private_dir_0700(parent)?;
+    }
+    let existing = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(err) => return Err(err.into()),
+    };
+    let prefix = format!("{var}=");
+    let mut lines: Vec<String> = existing.lines().map(str::to_owned).collect();
+    let mut replaced = false;
+    for line in &mut lines {
+        let trimmed = line.trim_start();
+        if trimmed.starts_with(&prefix) {
+            if !force {
+                return Err(format!(
+                    "{var} is already set in {}; pass --force to replace it",
+                    path.display()
+                )
+                .into());
+            }
+            *line = format!("{var}={value}");
+            replaced = true;
+            break;
+        }
+    }
+    if !replaced {
+        lines.push(format!("{var}={value}"));
+    }
+    let mut out = lines.join("\n");
+    if !out.is_empty() {
+        out.push('\n');
+    }
+    config::write_atomic_bytes_0600(path, out.as_bytes())?;
+    Ok(replaced)
+}
+
+pub(crate) fn openai_cmd(directory: &Path, command: OpenaiCommand) -> Result<(), Failure> {
+    match command {
+        OpenaiCommand::Keygen {
+            write_env,
+            env_var,
+            force,
+        } => {
+            let key = generate_openai_key()?;
+            if write_env {
+                let env_path = directory.join("uplink.env");
+                let replaced = upsert_env_file(&env_path, &env_var, &key, force)?;
+                eprintln!(
+                    "{} {env_var} in {} (mode 0600). Run `chaldea restart` for Uplink to load it:",
+                    if replaced { "Updated" } else { "Wrote" },
+                    env_path.display()
+                );
+                println!("{key}");
+            } else {
+                eprintln!(
+                    "Generated OpenAI router inference key (store in uplink.env via `--write-env`, or under `[openai].api_keys`):"
+                );
+                println!("{key}");
+            }
+            Ok(())
+        }
+    }
+}
+
+pub(crate) fn systemd_uplink_unit_installed() -> bool {
+    let home_unit = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .map(|h| h.join(".config/systemd/user/chaldea-uplink.service"));
+    if home_unit.as_ref().is_some_and(|p| p.exists()) {
+        return true;
+    }
+    std::process::Command::new("systemctl")
+        .args(["--user", "is-active", "--quiet", "chaldea-uplink.service"])
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
+pub(crate) fn logs_cmd(
+    explicit_config_dir: Option<&Path>,
+    state_dir: &Path,
+    args: &LogsArgs,
+) -> Result<ExitCode, Failure> {
+    let lines = args.lines.clamp(1, 10_000);
+    if explicit_config_dir.is_none() && systemd_uplink_unit_installed() {
+        let mut cmd = std::process::Command::new("journalctl");
+        cmd.args([
+            "--user",
+            "-u",
+            "chaldea-uplink.service",
+            "--no-pager",
+            "-n",
+            &lines.to_string(),
+        ]);
+        if args.follow {
+            cmd.arg("-f");
+        }
+        let status = cmd
+            .status()
+            .map_err(|e| format!("failed to run journalctl: {e}"))?;
+        return Ok(if status.success() {
+            ExitCode::SUCCESS
+        } else {
+            ExitCode::from(status.code().unwrap_or(1) as u8)
+        });
+    }
+
+    let path = log_file(state_dir);
+    if !path.exists() {
+        return Err(format!(
+            "no Uplink log found at {} (and chaldea-uplink.service is not installed)",
+            path.display()
+        )
+        .into());
+    }
+    if args.follow {
+        let status = std::process::Command::new("tail")
+            .args(["-n", &lines.to_string(), "-f"])
+            .arg(&path)
+            .status()
+            .map_err(|e| format!("failed to run tail: {e}"))?;
+        return Ok(if status.success() {
+            ExitCode::SUCCESS
+        } else {
+            ExitCode::from(status.code().unwrap_or(1) as u8)
+        });
+    }
+    let text = std::fs::read_to_string(&path)?;
+    let all: Vec<&str> = text.lines().collect();
+    let start = all.len().saturating_sub(lines);
+    for line in &all[start..] {
+        println!("{line}");
+    }
+    Ok(ExitCode::SUCCESS)
 }
 
 pub(crate) fn key(directory: &Path, command: KeyCommand) -> Result<(), Failure> {
@@ -1085,5 +1297,93 @@ mod tests {
                     && u.log_level.as_deref() == Some("debug")
                     && u.strict_config
         ));
+
+        let cli = Cli::try_parse_from(["chaldea", "restart"]).unwrap();
+        assert!(matches!(cli.command, Command::Restart));
+        let cli = Cli::try_parse_from(["chaldea", "uplink", "restart"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::Uplink(Uplink {
+                command: Some(UplinkCommand::Restart),
+                ..
+            })
+        ));
+        let cli = Cli::try_parse_from(["chaldea", "logs", "-f", "-n", "50"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::Logs(LogsArgs {
+                follow: true,
+                lines: 50
+            })
+        ));
+        let cli = Cli::try_parse_from(["chaldea", "uplink", "logs", "--lines", "25"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::Uplink(Uplink {
+                command: Some(UplinkCommand::Logs(LogsArgs {
+                    follow: false,
+                    lines: 25
+                })),
+                ..
+            })
+        ));
+        let cli = Cli::try_parse_from([
+            "chaldea",
+            "openai",
+            "keygen",
+            "--write-env",
+            "--env-var",
+            "CUSTOM_OPENAI_KEY",
+            "--force",
+        ])
+        .unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::Openai {
+                command: OpenaiCommand::Keygen {
+                    write_env: true,
+                    ref env_var,
+                    force: true,
+                }
+            } if env_var == "CUSTOM_OPENAI_KEY"
+        ));
+    }
+
+    #[test]
+    fn openai_keygen_and_upsert_env_file_round_trip() {
+        let k1 = generate_openai_key().unwrap();
+        let k2 = generate_openai_key().unwrap();
+        assert!(k1.starts_with("sk-chaldea-"));
+        assert_eq!(k1.len(), "sk-chaldea-".len() + 48);
+        assert!(
+            k1["sk-chaldea-".len()..]
+                .bytes()
+                .all(|b| b.is_ascii_hexdigit())
+        );
+        assert_ne!(k1, k2);
+
+        let dir = std::env::temp_dir().join(format!("chaldea-env-upsert-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let env_path = dir.join("uplink.env");
+
+        assert!(!upsert_env_file(&env_path, "CHALDEA_OPENAI_API_KEY", &k1, false).unwrap());
+        assert!(!upsert_env_file(&env_path, "BIFROST_AUTH_HEADER", "Basic abc", false).unwrap());
+
+        // Refuses overwrite without --force.
+        let err = upsert_env_file(&env_path, "CHALDEA_OPENAI_API_KEY", &k2, false).unwrap_err();
+        assert!(err.to_string().contains("already set"));
+
+        // Overwrites in-place with --force while keeping unrelated variables intact.
+        assert!(upsert_env_file(&env_path, "CHALDEA_OPENAI_API_KEY", &k2, true).unwrap());
+        let text = std::fs::read_to_string(&env_path).unwrap();
+        assert!(text.contains(&format!("CHALDEA_OPENAI_API_KEY={k2}")));
+        assert!(text.contains("BIFROST_AUTH_HEADER=Basic abc"));
+        assert!(!text.contains(&k1));
+
+        // Rejects invalid variable names and multiline values.
+        assert!(upsert_env_file(&env_path, "BAD-VAR", "x", false).is_err());
+        assert!(upsert_env_file(&env_path, "OK_VAR", "line1\nline2", false).is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
