@@ -119,10 +119,9 @@ Fleet Maintenance + Doctor/Tools/Audit/Config, and `Dockerfile` +
       Overview, Models, Services, Catalog, Benchmarks, System, and `/mobile`.
 - [ ] **Second Homelab UPS (NUT):** Validate read-only NUT `[ups]` monitoring
       and Aurora power controls against the second UPS host.
-- [ ] **Spark OS/firmware updates (live reboot):** `chaldea-spark-update check`
+- [x] **Spark OS/firmware updates (live reboot):** `chaldea-spark-update check`
       + live `POST /api/maintenance/update` + SSE + `awaiting_reboot` →
-      `dismiss` verified across all 4 Sparks; optional live `reboot` + reconnect
-      deferred until next maintenance window.
+      full 4-Spark reboot & `boot_id` verification confirmed live on cluster.
 - [ ] **`ntfy` alerts:** Trigger a live `POST /api/notify/test` once
       `[notify].ntfy_url` is configured via `chaldea config`.
 
@@ -176,13 +175,25 @@ Fleet Maintenance + Doctor/Tools/Audit/Config, and `Dockerfile` +
       Add search/filter chips, sort controls (name, state, TP/nodes, size,
       status), and clean pagination/grouping across Saved Models & Groups,
       Catalog (Cores, Recipes, Storage), and Services.
-- [ ] **`chaldea restart` CLI convenience & Bifrost Basic-auth `env` / hook UX:**
-      Add `chaldea restart` (and `chaldea uplink restart`) that automatically
-      restarts `chaldea-uplink.service` when managed by systemd (or cycles the
-      detached daemon cleanly), add `auth_header_env` / Basic-auth env support
-      on `[[gateway_hook]]` so OSS Bifrost admin credentials stay in `uplink.env`,
-      and refine the Aurora `/models` gateway-refresh pill UX when hotswap
-      already keeps saved groups statically advertised.
+- [ ] **`chaldea restart` & `chaldea logs` CLI conveniences + `[[gateway_hook]]`
+      env-backed headers:** Add `chaldea restart` and `chaldea logs [-f] [-n N]`
+      (auto-detecting systemd `chaldea-uplink.service` vs. detached daemon/log),
+      support `[gateway_hook.header_envs]` (env-var lookup for custom headers
+      like OSS Bifrost `Authorization: Basic ...` stored in `uplink.env`,
+      encouraged in docs), and refine the Aurora `/models` gateway-refresh pill
+      UX when hotswap already keeps saved groups statically advertised.
+- [ ] **Maintenance & System UI polish (`FleetMaintTab` & `flare_update`):**
+      - Add a live per-Spark status bar (node name + green/red/amber liveness
+        indicator & uptime) at the top of Maintenance & System so reboots and
+        upgrades can be tracked without leaving the page.
+      - Place the Peer & Controller Upgrade Logs dynamically directly beneath
+        the active updater (above Fleet Power Controls), auto-collapse completed
+        runs with a **Clear / Dismiss** control so finished logs don't persist
+        expanded forever, and clear stale `REBOOT REQUIRED` badges once post-reboot
+        `boot_id` verification succeeds.
+      - Collapse repeated HyperFlare parity mismatch warnings (e.g., 4× missing
+        checkout path) into one concise actionable diagnostic showing the
+        configured path and pointing to **Fork & Branch Settings**.
 - [x] Operation, benchmark, and audit live SSE streams (`GET /api/operation/stream`,
       `GET /api/benchmark/stream`, `GET /api/audit/stream?category=...`) plus
       `GET /api/audit` category/event filtering.
