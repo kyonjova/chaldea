@@ -8,8 +8,18 @@
 	let pinging = $state(false);
 	let lastPing = $state<PingResult | null>(null);
 
-	let liveGroupNames = $derived(Object.keys(cluster.sample?.groups ?? {}));
+	let liveGroupNames = $derived(cluster.runningGroupNames);
 	let activeName = $derived(cluster.activeGroupName);
+	let activeOp = $derived(
+		cluster.operation?.state === 'running' &&
+			(cluster.operation.kind === 'start' ||
+				cluster.operation.kind === 'switch' ||
+				cluster.operation.kind === 'launch' ||
+				cluster.operation.kind === 'full_start' ||
+				cluster.operation.kind === 'full_restart')
+			? cluster.operation
+			: null
+	);
 	let activePing = $derived(lastPing?.group === activeName ? lastPing : null);
 	let group = $derived(cluster.activeGroupMetrics);
 	let latest = $derived(group?.latest ?? null);
@@ -111,6 +121,10 @@
 					<span class="tabular text-xs" style="color: var(--c-muted)">
 						up {fmtUptime(group.uptime_seconds)}
 					</span>
+				{:else if activeOp}
+					<StatusBadge tone="amber">
+						{activeOp.phase || activeOp.kind}
+					</StatusBadge>
 				{:else}
 					<span class="cockpit-pill px-2 py-0.5 text-[11px]" style="color: var(--c-muted)">
 						No active model
@@ -126,6 +140,8 @@
 							({activeName})
 						</span>
 					{/if}
+				{:else if activeOp}
+					Starting {activeOp.group || 'model'}…
 				{:else}
 					Cluster idle — start a model from Models
 				{/if}
@@ -150,6 +166,18 @@
 						</button>
 					{/each}
 				</div>
+			{/if}
+
+			{#if !group && activeOp}
+				<button
+					type="button"
+					class="inline-flex min-h-9 items-center gap-1.5 rounded-xl border px-3 text-xs font-medium transition hover:bg-white/5"
+					style="border-color: var(--c-border); color: var(--c-subtext)"
+					onclick={() => cluster.openOperationLogs()}
+				>
+					<Terminal class="h-3.5 w-3.5" />
+					View Logs
+				</button>
 			{/if}
 
 			{#if group && activeName}

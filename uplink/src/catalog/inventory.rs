@@ -199,7 +199,7 @@ pub(super) fn scan_local_dirs(models_dir: &Path) -> Vec<LocalModelDir> {
         let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
             continue;
         };
-        if name.starts_with('.') {
+        if name.starts_with('.') || matches!(name, "blobs" | "xet" | "tmp") {
             continue;
         }
         let sidecar = read_sidecar(&path);
@@ -424,6 +424,87 @@ pub(super) fn read_bounded_file(path: &Path, max_bytes: u64) -> Option<(Vec<u8>,
     Some((buf, oversized))
 }
 
+/// When `dir` uses the standard Hugging Face Hub cache layout (`models--<org>--<repo>/` with
+/// `snapshots/<rev>/` symlinks into `blobs/`), return the active snapshot directory plus the
+/// canonicalized cache root(s) that symlinks are safely allowed to point into.
+fn resolve_hf_hub_snapshot_root(dir: &Path) -> Option<(PathBuf, Vec<PathBuf>)> {
+    let dir_name = dir.file_name().and_then(|s| s.to_str()).unwrap_or("");
+    let snapshots_dir = dir.join("snapshots");
+    if !snapshots_dir.is_dir() {
+        return None;
+    }
+    let has_local_blobs = dir.join("blobs").is_dir();
+    let parent_blobs = dir.parent().map(|p| p.join("blobs")).filter(|p| p.is_dir());
+    if !dir_name.starts_with("models--") && !has_local_blobs && parent_blobs.is_none() {
+        return None;
+    }
+
+    let mut allowed_roots = Vec::new();
+    if let Ok(canon_dir) = fs::canonicalize(dir) {
+        allowed_roots.push(canon_dir);
+    }
+    if let Some(pb) = parent_blobs
+        && let Ok(canon_pb) = fs::canonicalize(pb)
+    {
+        allowed_roots.push(canon_pb);
+    }
+
+    // Prefer `refs/main`, then any other valid ref in `refs/`, then the newest snapshot subdir.
+    let refs_dir = dir.join("refs");
+    let mut preferred_rev: Option<String> = None;
+    if let Ok(main_ref) = fs::read_to_string(refs_dir.join("main")) {
+        let rev = main_ref.trim();
+        if !rev.is_empty()
+            && !rev.contains('/')
+            && !rev.contains('\\')
+            && !rev.contains("..")
+            && snapshots_dir.join(rev).is_dir()
+        {
+            preferred_rev = Some(rev.to_owned());
+        }
+    }
+    if preferred_rev.is_none()
+        && let Ok(ref_entries) = fs::read_dir(&refs_dir)
+    {
+        for entry in ref_entries.flatten() {
+            if let Ok(text) = fs::read_to_string(entry.path()) {
+                let rev = text.trim();
+                if !rev.is_empty()
+                    && !rev.contains('/')
+                    && !rev.contains('\\')
+                    && !rev.contains("..")
+                    && snapshots_dir.join(rev).is_dir()
+                {
+                    preferred_rev = Some(rev.to_owned());
+                    break;
+                }
+            }
+        }
+    }
+    if let Some(rev) = preferred_rev {
+        return Some((snapshots_dir.join(rev), allowed_roots));
+    }
+
+    let mut candidates: Vec<(std::time::SystemTime, PathBuf)> = Vec::new();
+    if let Ok(entries) = fs::read_dir(&snapshots_dir) {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if let Ok(m) = fs::symlink_metadata(&p)
+                && m.is_dir()
+                && !m.file_type().is_symlink()
+            {
+                let mtime = m.modified().unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+                candidates.push((mtime, p));
+            }
+        }
+    }
+    candidates.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    candidates
+        .into_iter()
+        .next()
+        .map(|(_, p)| (p, allowed_roots))
+}
+
 /// Compute a fast content-addressed fingerprint and completeness report for a local model/core dir.
 pub fn compute_dir_fingerprint(dir: &Path) -> CoreFingerprint {
     let mut fp = CoreFingerprint::default();
@@ -436,9 +517,29 @@ pub fn compute_dir_fingerprint(dir: &Path) -> CoreFingerprint {
     let mut total_regular_bytes = 0u64;
     let mut visited = 0usize;
 
+    // Detect Hugging Face Hub cache repo (`models--<org>--<repo>/snapshots/<rev>/...`).
+    let hf_hub_root = resolve_hf_hub_snapshot_root(dir);
+    let (scan_root, allowed_symlink_roots): (PathBuf, Vec<PathBuf>) = match hf_hub_root {
+        Some((snap, roots)) => (snap, roots),
+        None => (dir.to_path_buf(), Vec::new()),
+    };
+
+    // Also count `.incomplete` blobs inside an HF Hub cache repo's own `blobs/` dir so interrupted
+    // HF cache downloads are still caught accurately.
+    if !allowed_symlink_roots.is_empty()
+        && let Ok(blob_entries) = fs::read_dir(dir.join("blobs"))
+    {
+        for entry in blob_entries.flatten() {
+            if let Some(name) = entry.file_name().to_str()
+                && is_incomplete_marker(name)
+            {
+                incomplete_markers += 1;
+            }
+        }
+    }
+
     // (abs_path, rel_prefix, depth, in_cache_dir)
-    let mut stack: Vec<(PathBuf, String, usize, bool)> =
-        vec![(dir.to_path_buf(), String::new(), 0, false)];
+    let mut stack: Vec<(PathBuf, String, usize, bool)> = vec![(scan_root, String::new(), 0, false)];
 
     while let Some((cur_dir, rel_prefix, depth, in_cache)) = stack.pop() {
         let Ok(entries) = fs::read_dir(&cur_dir) else {
@@ -454,9 +555,6 @@ pub fn compute_dir_fingerprint(dir: &Path) -> CoreFingerprint {
             let Ok(meta) = fs::symlink_metadata(&path) else {
                 continue;
             };
-            if meta.file_type().is_symlink() {
-                continue;
-            }
             let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
                 continue;
             };
@@ -466,7 +564,33 @@ pub fn compute_dir_fingerprint(dir: &Path) -> CoreFingerprint {
                 format!("{rel_prefix}/{name}")
             };
 
-            if meta.is_dir() {
+            let (effective_path, effective_meta) = if meta.file_type().is_symlink() {
+                // Only resolve symlinks inside verified HF Hub snapshot trees whose canonical
+                // target stays strictly contained inside the HF cache's own root/blobs directory.
+                if allowed_symlink_roots.is_empty() {
+                    continue;
+                }
+                let Ok(canon) = fs::canonicalize(&path) else {
+                    continue;
+                };
+                if !allowed_symlink_roots
+                    .iter()
+                    .any(|root| canon.starts_with(root))
+                {
+                    continue;
+                }
+                let Ok(target_meta) = fs::metadata(&canon) else {
+                    continue;
+                };
+                if !target_meta.is_file() {
+                    continue;
+                }
+                (canon, target_meta)
+            } else {
+                (path.clone(), meta)
+            };
+
+            if effective_meta.is_dir() {
                 if name == ".git" {
                     continue;
                 }
@@ -486,10 +610,10 @@ pub fn compute_dir_fingerprint(dir: &Path) -> CoreFingerprint {
                 continue;
             }
 
-            if !meta.is_file() {
+            if !effective_meta.is_file() {
                 continue;
             }
-            let len = meta.len();
+            let len = effective_meta.len();
             if is_incomplete_marker(name) {
                 incomplete_markers += 1;
                 continue;
@@ -505,7 +629,7 @@ pub fn compute_dir_fingerprint(dir: &Path) -> CoreFingerprint {
                     has_sidecar = true;
                 }
                 if FP_METADATA_FILES.contains(&name) {
-                    meta_files.push((rel.clone(), path.clone(), len));
+                    meta_files.push((rel.clone(), effective_path.clone(), len));
                 }
             }
             if is_weight_filename(name) {
