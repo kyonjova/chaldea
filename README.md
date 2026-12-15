@@ -21,7 +21,7 @@ the fleet on UPS battery events; and keep every node updated safely.
   **`chaldea top`** Corona-inspired terminal cockpit (4-Spark ultra-compact
   layout, `[v]` multi-node services modal, `[d]` graceful drain, `[VIDEO]` /
   `[DIFFUSION]` / `[OMNI]` telemetry, UPS wall-power header pill, `!RDMA DOWN`,
-  `!RDMA ERR/RETX`, and `OOM (137)` alerts). **245 Rust tests passing.**
+  `!RDMA ERR/RETX`, and `OOM (137)` alerts). **255 Rust tests passing.**
 - **`aurora/`** — Responsive desktop & mobile web dashboard (**2.3 MiB**
   production `adapter-node` bundle stripped of source maps / **4.6 MiB** with
   source maps; SvelteKit + Tailwind CSS v4 + uPlot, multi-arch `linux/arm64` +
@@ -115,13 +115,15 @@ the fleet on UPS battery events; and keep every node updated safely.
   `/v1/images/{generations,edits}`, and async **HyperFlare video generation**
   (`/v1/videos*` with sticky job routing, multipart I2V, HTTP `Range` video
   streaming, and active-job idle protection) across active rank-0 replicas
-  (`TP2+TP2`, `4×TP1`) with load balancing and failover; opt-in on-demand
-  dormant model **hotswap** (`include_saved_groups` / `exclude_groups`,
-  persisted `group-models.json` registry, `min_dwell_seconds`,
-  `idle_return_group`, optional `max_loaded_groups` LRU eviction) and
-  **standalone per-group idle auto-unload** (`idle_unload_minutes`); plus
-  debounced outbound webhook/command hooks to keep external gateways (Bifrost,
-  DSH, LiteLLM, etc.) synchronized.
+  (`TP2+TP2`, `4×TP1`) with load balancing and failover; `[openai].active_model_alias`
+  for routing background clients strictly to the currently hot model without waking
+  dormant models; opt-in on-demand dormant model **hotswap** (`include_saved_groups`
+  / `exclude_groups`, caller provenance tracing, persisted `group-models.json`
+  registry, `min_dwell_seconds`, `idle_return_group`, optional `max_loaded_groups`
+  LRU eviction) and **standalone per-group idle auto-unload**
+  (`idle_unload_minutes`); plus debounced outbound webhook/command hooks (with
+  `[gateway_hook.header_envs]` loaded from `uplink.env`) to keep external gateways
+  (Bifrost, DSH, LiteLLM, etc.) synchronized.
 
 ---
 
@@ -160,7 +162,7 @@ To try `chaldea top` without a cluster, run `chaldea top --demo`.
 | Uplink daemon RSS — active (`VmRSS` / `RssAnon`) | 11.7 MiB / 1.5 MiB (5 threads) | Measured single run (`11,936 kB` / `1,540 kB`), 2 SSE subscribers + 2 Hz API polling |
 | Uplink daemon RSS — 4-Spark GB10 ring, 1 h history | ~20–28 MiB steady-state RSS | Estimated from 1 h ring capacity + `RssFile` (**unmeasured on Spark hardware**) |
 | Aurora production bundle (`aurora/build`) | 2.3 MiB stripped / 4.6 MiB with `.map` | Measured `pnpm --dir aurora build` (`2,444,957 B` Docker image / `4,872,016 B` total) |
-| Automated tests (`uplink` + `aurora`) | 245 Rust + 21 Aurora tests | Measured via `cargo test` & `pnpm --dir aurora test` |
+| Automated tests (`uplink` + `aurora`) | 255 Rust + 21 Aurora tests | Measured via `cargo test` & `pnpm --dir aurora test` |
 
 <p align="center">
   <img src="docs/images/chaldea-top.svg" alt="Chaldea top terminal cockpit (midnight theme)" width="100%" />

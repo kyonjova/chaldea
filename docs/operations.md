@@ -34,6 +34,8 @@ systemctl --user enable --now chaldea-uplink
 # Or:
 chaldea uplink --detach
 chaldea uplink status
+chaldea restart        # auto-detects systemd user unit vs detached daemon
+chaldea logs -f        # streams journalctl -u chaldea-uplink or uplink.log
 ```
 
 ---
@@ -53,7 +55,7 @@ chaldea update
 git pull --ff-only
 cargo build --release --manifest-path uplink/Cargo.toml
 install -Dm755 uplink/target/release/chaldea ~/.local/bin/chaldea
-systemctl --user restart chaldea-uplink   # or: chaldea uplink stop && chaldea uplink --detach
+chaldea restart
 ```
 
 After upgrading to a version that adds new optional features (such as `[quiet_hours]`
@@ -75,8 +77,8 @@ chaldea doctor
 
 ## 3. Backup & Restore
 
-- **Configuration (back up securely — includes TLS private key & key digests):**
-  `~/.config/chaldea/` (`uplink.toml`, `keys.toml`, `tls/`)
+- **Configuration (back up securely — includes TLS private key, key digests & env secrets):**
+  `~/.config/chaldea/` (`uplink.toml`, `uplink.env`, `keys.toml`, `tls/`)
 - **Dynamic services, schedule, audit trail & benchmark reports:**
   - `~/.local/state/chaldea/services.json`
   - `~/.local/state/chaldea/quiet-hours.json` (live Quiet Hours overrides saved via API/Aurora)
@@ -93,7 +95,7 @@ chaldea doctor
 Restore permissions after copying to a new controller:
 
 ```sh
-chmod 600 ~/.config/chaldea/keys.toml ~/.config/chaldea/tls/key.pem
+chmod 600 ~/.config/chaldea/keys.toml ~/.config/chaldea/tls/key.pem ~/.config/chaldea/uplink.env
 ```
 
 ---
@@ -108,10 +110,16 @@ chmod 600 ~/.config/chaldea/keys.toml ~/.config/chaldea/tls/key.pem
   chaldea key reset aurora    # invalidates the old secret immediately
   chaldea key revoke old-key
   ```
+- **OpenAI router (`:7979`) inference keys (`uplink.env`, mode `0600`):**
+  ```sh
+  chaldea openai keygen --write-env           # creates/writes CHALDEA_OPENAI_API_KEY
+  chaldea openai keygen --write-env --force   # rotates an existing key in place
+  chaldea restart                             # reloads uplink.env in Uplink
+  ```
 - **Native TLS certificate renewal:**
   ```sh
   chaldea tls init --san 192.0.2.10 --san spark-0 --force
-  systemctl --user restart chaldea-uplink
+  chaldea restart
   # Copy the new ~/.config/chaldea/tls/ca.pem to remote clients / Aurora host
   ```
 - **Offline backup & validated restore (mode `0600` `.tar.gz`):**
