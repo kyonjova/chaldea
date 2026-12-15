@@ -157,12 +157,20 @@ Fleet Maintenance + Doctor/Tools/Audit/Config, and `Dockerfile` +
       Resolve `deployments/<hash>/rank-N/graphs.safetensors` paths back to their
       parent model/core name where possible, and display exact per-node cached
       byte sizes (e.g., `spark-1: X MiB vs spark-3: Y MiB`) on mismatch alerts.
-- [ ] **Local NVMe core path resolution (`CommandBuilderModal.svelte` &
-      `control/topology.rs`):** Use `item.promotable_core_path || item.path`
-      for `local_cores_dir` entries in `CommandBuilderModal` (matching
-      `cold_storage`), and auto-append `/model.safetensors` in `topology.rs`
-      when a local directory containing `model.safetensors` is passed, so
-      `flare orbit run` does not fail with `No such file or directory (os error 2)`.
+- [ ] **Local NVMe core path resolution, steering-sidecar filtering & empty default
+      group name (`CommandBuilderModal.svelte`, `control/topology.rs`,
+      `catalog/inventory.rs`):**
+      - Use `item.promotable_core_path || item.path` for `local_cores_dir`
+        entries in `CommandBuilderModal` (matching `cold_storage`), and
+        auto-append `/model.safetensors` in `topology.rs` when a bare core
+        directory containing `model.safetensors` is passed.
+      - Stop returning `promotable_core_path` for `"unknown"` cold-storage
+        directories (such as 12 KB steering LoRAs/sidecars with a lone
+        `.safetensors` file and no FLARE core markers/`deployments/`), and only
+        list `item.kind === 'flare_core'` cold-storage entries in
+        `CommandBuilderModal`.
+      - Leave **Group Name** empty by default in `CommandBuilderModal` (instead
+        of auto-filling truncated slugs like `glm-5-3-flash-fp4-local-`).
 - [ ] **Decouple plain `hf download` from `FleetLease` (`catalog/downloads.rs`):**
       Stop holding the global `FleetLease` during controller-only `hf download`
       jobs so operators can still `start`, `stop`, `switch`, `hotswap`, and run
