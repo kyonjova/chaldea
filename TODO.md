@@ -129,9 +129,23 @@ Fleet Maintenance + Doctor/Tools/Audit/Config, and `Dockerfile` +
 
 ### `v1.1.1` Live-Cluster UX & Diagnostics Polish
 
-- [ ] **Pin favorite models on `/models`:** Add a star/pin toggle on each saved
-      group card (persisted in browser `localStorage` or Uplink state) so pinned
-      favorites always sort to the top of the Models list.
+- [ ] **Pin favorite models & compact "hidden" eye toggle on `/models`:**
+      - Add a star/pin toggle on each saved group card (persisted in
+        `localStorage`) so pinned favorites always sort to the top.
+      - Add a faded open/closed eye outline (`Eye` / `EyeOff`) to the right of
+        the `HOTSWAP` badge that collapses a card into a slim single-line row
+        (`group  STOPPED  Model-Name  TP2  ...  [eye] [trash]`, omitting the
+        Start button and extra metadata while keeping `:7979` hotswap fully
+        active).
+- [ ] **Floating cursor tooltip on all Aurora uPlot charts (`TimeChart.svelte`):**
+      Add a lightweight cursor-following tooltip box (`setCursor` uPlot hook)
+      next to the crosshair displaying timestamp + each series' live value at
+      the cursor position (auto-flipping near chart edges).
+- [ ] **Allow Fleet HyperFlare updates while auxiliary services run
+      (`flare_update/runner.rs`):** Gate `[flare_update]` only on running Flare
+      models / active Ignition / benchmarks — do **not** block HyperFlare builds
+      and `flare-agent` restarts on unrelated auxiliary services like
+      `orca-server` (OS reboot/shutdown still checks auxiliary services).
 - [ ] **Catalog Hugging Face model-card hyperlinks:** Make repository names on
       FLARE Cores and Ignition Recipes cards clickable `<a target="_blank" rel="noopener noreferrer">`
       links directly to `https://huggingface.co/<org>/<repo>`.
