@@ -504,15 +504,7 @@ pub async fn start_update(
         )
         .map_err(|h| MaintError::Conflict(format!("fleet is busy: {} ({})", h.owner, h.reason)))?;
     crate::maint::ensure_no_active_ignition(app, req.force, "updating HyperFlare")?;
-    if !req.force
-        && let Some(job) = app.catalog.active_download()
-        && job.mode == crate::catalog::DownloadMode::Flare
-    {
-        return Err(MaintError::Conflict(format!(
-            "a flare download job {} ({}) is currently running; wait or cancel it before updating HyperFlare, or pass force=true",
-            job.id, job.repository
-        )));
-    }
+    crate::maint::ensure_no_active_flare_download(app, req.force, "updating HyperFlare")?;
     let job = {
         let mut guard = app
             .flare_update

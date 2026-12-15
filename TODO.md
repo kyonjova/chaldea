@@ -20,7 +20,7 @@ stream. `chaldea top` provides a Corona-inspired multi-node terminal cockpit
 over Uplink with interactive model switching, auxiliary services, benchmarks,
 theme picker, cancellation, and live log streaming.
 
-269 Rust unit/integration tests and 28 Aurora Node server/client tests pass on the
+272 Rust unit/integration tests and 29 Aurora Node server/client tests pass on the
 development machine (control tests against `uplink/tests/fake-flare` with
 `FAKE_FLARE_STATE`). Core Uplink routes,
 TLS, 4-node NVML/SSH/RDMA telemetry, 4-node passwordless cache purge, TP4
@@ -157,7 +157,7 @@ Fleet Maintenance + Doctor/Tools/Audit/Config, and `Dockerfile` +
 - [x] **Rich Download Progress Bar & Collapsible Raw Log:** Show the active
       downloading `repository` (+ `@revision` and target path/tier) prominently
       in the `Active Download / Push` card header, parse live progress (`files`,
-      `%`, ETA, and throughput in MB/s or files/s) into a visual progress bar
+      `%`, ETA, and throughput in MB/s for byte bars or files/s for file-count bars) into a visual progress bar
       with a collapsible raw-log dropdown underneath, show the card only while a
       download/push is running or within 5 minutes of completion (with a manual
       dismiss button), and surface a compact active-download progress pill when
@@ -168,7 +168,7 @@ Fleet Maintenance + Doctor/Tools/Audit/Config, and `Dockerfile` +
       never stick until a hard refresh.
 - [x] **MoE `model.safetensors.index.json` size cap & `scan truncated` fix
       (`catalog/inventory.rs`):** Raise the metadata hash cap for
-      `*.index.json` files (e.g., 32 MiB instead of 2 MiB) so large MoE
+      root `model.safetensors.index.json` (32 MiB instead of 2 MiB) so large MoE
       checkpoints (`DeepSeek-V4.1`, `MiMo-V2.6`, `GLM-5.3`, `Qwen3.8`) are no
       longer falsely marked `Incomplete`, and avoid hitting `FP_MAX_ENTRIES` on
       large `.cache/huggingface/download/` metadata trees.

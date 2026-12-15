@@ -307,8 +307,8 @@ const FP_MAX_ENTRIES: usize = 4096;
 const FP_MAX_CACHE_ENTRIES: usize = 16_384;
 const FP_MAX_META_BYTES: u64 = 2 * 1024 * 1024;
 /// Large MoE checkpoints (`DeepSeek-V4.1`, `MiMo-V2.6`, `GLM-5.3`, `Qwen3.8`) carry
-/// `model.safetensors.index.json` files of 3–12 MiB, so `*.index.json` gets a 32 MiB cap
-/// while config/tokenizer JSONs stay at 2 MiB.
+/// `model.safetensors.index.json` files of 3–12 MiB, so that root index gets a 32 MiB cap
+/// while other metadata JSONs stay at 2 MiB.
 const FP_MAX_INDEX_META_BYTES: u64 = 32 * 1024 * 1024;
 
 pub(super) fn fp_meta_byte_limit(rel: &str) -> u64 {
@@ -330,7 +330,7 @@ const FP_METADATA_FILES: &[&str] = &[
 /// Fast content-addressed fingerprint and on-disk completeness check for a local model/core dir.
 ///
 /// Never reads multi-GB weight payloads: hashes the whitelisted metadata files
-/// (`FP_METADATA_FILES`, capped at 2 MiB each with `model.safetensors.index.json` up to 32 MiB)
+/// (`FP_METADATA_FILES`, capped at 2 MiB each with root `model.safetensors.index.json` up to 32 MiB)
 /// plus the sorted manifest of weight shard names and byte sizes. Equality indicates identical
 /// whitelisted metadata and shard sizes (not arbitrary auxiliary files like READMEs).
 #[derive(Clone, Debug, Default, Serialize, PartialEq, Eq)]

@@ -132,8 +132,13 @@ sync_git_repo() {
     fi
   else
     # Single-branch clones only fetch the originally cloned branch; widen origin's refspec so
-    # `--track origin/<branch>` and `--set-upstream-to` work for other branches too.
-    git -C "$dir" remote set-branches --add origin "$branch"
+    # `--track origin/<branch>` and `--set-upstream-to` work for other branches too. Skip when
+    # the configured fetch refspec already covers the branch so repeated runs are idempotent.
+    if ! git -C "$dir" config --get-all remote.origin.fetch 2>/dev/null \
+        | grep -qxF -e "+refs/heads/*:refs/remotes/origin/*" \
+                    -e "+refs/heads/$branch:refs/remotes/origin/$branch"; then
+      git -C "$dir" remote set-branches --add origin "$branch"
+    fi
   fi
 
   echo "[flare-update] === Fetching $label ($url @ $branch) via $fetch_remote ==="

@@ -385,7 +385,7 @@
 	{:else if compact && pendingDeletes[name]}
 		<button
 			type="button"
-			class="{compact ? 'h-7 px-2 text-[11px]' : 'min-h-11 sm:min-h-9 px-3 text-xs'} inline-flex items-center gap-1 rounded-lg border font-semibold transition hover:bg-white/10"
+			class="inline-flex h-7 items-center gap-1 rounded-lg border px-2 text-[11px] font-semibold transition hover:bg-white/10"
 			style="border-color: var(--c-ok); color: var(--c-ok)"
 			onclick={() => undoDelete(name)}
 			title="Undo removal"

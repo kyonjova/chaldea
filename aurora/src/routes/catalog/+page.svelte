@@ -21,7 +21,6 @@
 		CoreCatalogResponse,
 		DeleteDryRunPreview,
 		DownloadJob,
-		DownloadsResponse,
 		IgnitionJob,
 		IgnitionNodeCandidate,
 		IgnitionStatusResponse,
@@ -44,7 +43,6 @@
 	let recipePageSize = $state(15);
 	let coresData = $state<CoreCatalogResponse | null>(null);
 	let recipesData = $state<RecipeCatalogResponse | null>(null);
-	let downloadsData = $state<DownloadsResponse | null>(null);
 	let ignitionData = $state<IgnitionStatusResponse | null>(null);
 	let inventoryData = $state<StorageInventoryResponse | null>(null);
 	let loading = $state(true);
@@ -81,13 +79,17 @@
 	let ignEs: SseHandle | null = null;
 	let showDlRawLog = $state(false);
 
-	let currentDl = $derived(cluster.activeDownload ?? downloadsData?.current ?? null);
+	let currentDl = $derived(cluster.activeDownload);
 	let dlRunning = $derived(currentDl?.state === 'running');
 
 	// Refresh catalog history/state once per completed download (toast handled by cluster store).
+	let seenDownloadFinishSeq = cluster.downloadFinishSeq;
 	$effect(() => {
 		const finishedSeq = cluster.downloadFinishSeq;
-		if (finishedSeq > 0) void loadAll(false, false);
+		if (finishedSeq !== seenDownloadFinishSeq) {
+			seenDownloadFinishSeq = finishedSeq;
+			void loadAll(false, false);
+		}
 	});
 	let activeIgns = $derived(
 		(ignitionData?.active ?? (ignitionData?.current?.state === 'running' ? [ignitionData.current] : [])).filter(
@@ -255,10 +257,10 @@
 		const qs = refresh ? '?refresh=1' : '';
 		const ignSeq = includeIgnition ? ++ignRefreshSeq : -1;
 		try {
-			const [cData, rData, dData, iData, ignData] = await Promise.all([
+			void cluster.refreshDownloads();
+			const [cData, rData, iData, ignData] = await Promise.all([
 				fetchJsonOrNull<CoreCatalogResponse>(`/api/catalog/cores${qs}`),
 				fetchJsonOrNull<RecipeCatalogResponse>(`/api/catalog/recipes${qs}`),
-				fetchJsonOrNull<DownloadsResponse>('/api/downloads'),
 				fetchJsonOrNull<StorageInventoryResponse>('/api/catalog/inventory'),
 				includeIgnition
 					? fetchJsonOrNull<IgnitionStatusResponse>('/api/catalog/ignition')
@@ -266,10 +268,6 @@
 			]);
 			if (cData) coresData = cData;
 			if (rData) recipesData = rData;
-			if (dData) {
-			downloadsData = dData;
-			if (dData.current) cluster.reconcileDownload(dData.current);
-		}
 			if (iData) inventoryData = iData;
 			if (ignData && ignSeq === ignRefreshSeq) applyIgnitionSnapshot(ignData);
 			const peers = cluster.sortedNodes.map(([n]) => n).slice(1);
@@ -341,7 +339,7 @@
 			}
 			const data = res.data;
 			if (data.job) {
-				cluster.activeDownload = data.job;
+				cluster.reconcileDownload(data.job);
 				cluster.pushToast(
 					'ok',
 					`Relocate started (job #${data.job.id}) → ${data.new_core_ref || data.new_path || req.destination}`
@@ -480,7 +478,7 @@
 			return;
 		}
 		if (res.data.job) {
-			cluster.activeDownload = res.data.job;
+			cluster.reconcileDownload(res.data.job);
 		}
 		tab = 'downloads';
 		cluster.pushToast('ok', `Started download: ${payload.repository}@${payload.revision}`);

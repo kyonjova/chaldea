@@ -61,45 +61,45 @@
 	let progress = $derived(
 		currentDl ? displayProgress(currentDl, parseDownloadProgress(currentDl.log)) : null
 	);
-	let rateLabel = $derived(
-		progress?.rateBps && progress.rateBps > 0
-			? fmtRateBps(progress.rateBps)
-			: (progress?.rateText ?? null)
-	);
+	let rateLabel = $derived.by(() => {
+		if (!progress || !currentDl || currentDl.state !== 'running') return null;
+		if (progress.rateBps) return fmtRateBps(progress.rateBps);
+		if (progress.filesPerSec) return `${progress.filesPerSec.toFixed(2)} files/s`;
+		return null;
+	});
 	let etaLabel = $derived(fmtEta(progress?.etaSeconds));
 
-	let cardKey = $derived(currentDl ? `${currentDl.id}:${currentDl.state}` : null);
-	let expiresAt = $derived.by(() => {
+	let nowMs = $state(Date.now());
+	let cardVisible = $derived.by(() => {
 		const job = currentDl;
-		if (!job || job.state === 'running') return null;
+		if (!job) return false;
+		const localFinishedAt =
+			cluster.downloadLocalFinished && cluster.downloadLocalFinished.jobId === job.id
+				? cluster.downloadLocalFinished.at
+				: null;
+		return isDownloadCardVisible(job, nowMs, cluster.downloadDismissedId, localFinishedAt);
+	});
+
+	// Single expiry timer; only writes `nowMs` asynchronously so no effect self-invalidation.
+	$effect(() => {
+		const job = currentDl;
+		if (!job) return;
+		if (job.state === 'running') {
+			nowMs = Date.now();
+			return;
+		}
 		const finishedAt =
 			cluster.downloadLocalFinished?.jobId === job.id
 				? cluster.downloadLocalFinished.at
 				: job.finished_at;
-		return finishedAt ? finishedAt + 5 * 60 * 1000 : null;
-	});
-	let expiredKey = $state<string | null>(null);
-	let cardVisible = $derived.by(() => {
-		const job = currentDl;
-		if (!job) return false;
-		if (job.id === cluster.downloadDismissedId) return false;
-		if (job.state === 'running') return true;
-		if (expiresAt === null) return true;
-		const key = cardKey;
-		return expiredKey !== key && expiresAt > Date.now();
-	});
-
-	$effect(() => {
-		const key = cardKey;
-		const exp = expiresAt;
-		if (!key || exp === null) return;
-		const remaining = exp - Date.now();
+		if (!finishedAt) return;
+		const remaining = finishedAt + 5 * 60 * 1000 - Date.now();
 		if (remaining <= 0) {
-			expiredKey = key;
+			nowMs = Date.now();
 			return;
 		}
 		const timer = setTimeout(() => {
-			expiredKey = key;
+			nowMs = Date.now();
 		}, remaining + 20);
 		return () => clearTimeout(timer);
 	});

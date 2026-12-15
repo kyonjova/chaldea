@@ -450,7 +450,7 @@ pub fn save_dynamic_file(state_dir: &Path, list: &[ServiceConfig]) -> Result<(),
 
 /// Validate a persisted service entry. Config-file and `services.json` entries whose only
 /// invalid field is `log` are preserved with logging disabled (after a warning) so they remain
-/// visible, stoppable, and visible to Quiet Hours/UPS/maintenance guards.
+/// listed, stoppable, and visible to Quiet Hours/UPS/maintenance guards.
 fn sanitize_loaded_service(svc: &ServiceConfig) -> Result<ServiceConfig, String> {
     match validate_service_config(svc, true) {
         Ok(()) => Ok(svc.clone()),
@@ -468,6 +468,26 @@ fn sanitize_loaded_service(svc: &ServiceConfig) -> Result<ServiceConfig, String>
     }
 }
 
+/// Validate a batch of persisted service entries, skipping ids already present in `excluded`.
+fn validated_service_entries<'a>(
+    entries: impl IntoIterator<Item = &'a ServiceConfig>,
+    excluded: &BTreeMap<String, ServiceConfig>,
+) -> BTreeMap<String, ServiceConfig> {
+    let mut out = BTreeMap::new();
+    for svc in entries {
+        if excluded.contains_key(&svc.id) {
+            continue;
+        }
+        match sanitize_loaded_service(svc) {
+            Ok(clean) => {
+                out.insert(clean.id.clone(), clean);
+            }
+            Err(err) => warn_invalid_service(&svc.id, &err),
+        }
+    }
+    out
+}
+
 fn warn_invalid_service(service_id: &str, reason: &str) {
     if tracing::dispatcher::has_been_set() {
         tracing::warn!(service_id = %service_id, error = %reason, "ignoring invalid service entry");
@@ -482,18 +502,8 @@ impl RegistryInner {
         if current_stamp == self.dynamic_stamp {
             return;
         }
-        let mut reloaded = BTreeMap::new();
-        for svc in load_dynamic_file(&self.state_dir) {
-            if self.static_entries.contains_key(&svc.id) {
-                continue;
-            }
-            match sanitize_loaded_service(&svc) {
-                Ok(clean) => {
-                    reloaded.insert(clean.id.clone(), clean);
-                }
-                Err(err) => warn_invalid_service(&svc.id, &err),
-            }
-        }
+        let loaded = load_dynamic_file(&self.state_dir);
+        let reloaded = validated_service_entries(loaded.iter(), &self.static_entries);
         self.statuses
             .retain(|id, _| self.static_entries.contains_key(id) || reloaded.contains_key(id));
         self.dynamic_entries = reloaded;
@@ -512,27 +522,11 @@ impl ServiceRegistry {
             let entry = from_legacy_comfy(c);
             static_entries.insert(entry.id.clone(), entry);
         }
-        for svc in configured {
-            match sanitize_loaded_service(svc) {
-                Ok(clean) => {
-                    static_entries.insert(clean.id.clone(), clean);
-                }
-                Err(err) => warn_invalid_service(&svc.id, &err),
-            }
-        }
-        let mut dynamic_entries = BTreeMap::new();
+        let no_exclusions = BTreeMap::new();
+        static_entries.extend(validated_service_entries(configured.iter(), &no_exclusions));
+        let loaded_dynamic = load_dynamic_file(&state_dir);
+        let dynamic_entries = validated_service_entries(loaded_dynamic.iter(), &static_entries);
         let dynamic_stamp = dynamic_file_stamp(&state_dir);
-        for svc in load_dynamic_file(&state_dir) {
-            if static_entries.contains_key(&svc.id) {
-                continue;
-            }
-            match sanitize_loaded_service(&svc) {
-                Ok(clean) => {
-                    dynamic_entries.insert(clean.id.clone(), clean);
-                }
-                Err(err) => warn_invalid_service(&svc.id, &err),
-            }
-        }
         Self {
             inner: Mutex::new(RegistryInner {
                 static_entries,
@@ -1681,36 +1675,24 @@ mod tests {
             .expect("dynamic service with rejected log must remain registered");
         assert!(kept_dyn.config.log.is_none());
 
-        // Dynamically persisted services.json entries with an invalid log are also preserved
-        // with logging disabled instead of disappearing from the registry.
-        let bad_dyn = ServiceConfig {
-            id: "dyn-keeper".into(),
-            kind: ServiceKind::Http,
-            driver: ServiceDriver::Docker,
-            container: Some("dyn-keeper".into()),
-            url: "http://192.0.2.20:8021".into(),
-            log: Some(PathBuf::from("logs/relative.log")),
-            ..ServiceConfig::default()
-        };
-        let dyn_path = dir.join(DYNAMIC_FILE);
-        std::fs::write(
-            &dyn_path,
-            serde_json::to_string_pretty(&vec![bad_dyn]).unwrap(),
-        )
-        .unwrap();
-        let reg2 = ServiceRegistry::open(None, &[], dir.clone());
-        let dyn_list = reg2.list_configs();
-        let kept_dyn = dyn_list
-            .iter()
-            .find(|r| r.config.id == "dyn-keeper")
-            .expect("dynamic service with rejected log must remain registered");
-        assert!(kept_dyn.config.log.is_none());
-
         // A symlink log path resolving to a sensitive file is refused at use time.
         let link = dir.join("comfy.log");
         #[cfg(unix)]
         std::os::unix::fs::symlink("/etc/passwd", &link).unwrap();
-        assert!(resolve_validated_log_path(&link, true).is_ok());
+        let resolved_local = resolve_validated_log_path(&link, true).unwrap();
+        assert_eq!(
+            resolved_local, link,
+            "local resolution must return the non-canonical path so rotating symlinks work"
+        );
+        // Remote paths are not canonicalized against the controller filesystem.
+        let dir_link = dir.join("dir-link");
+        let dir_target = dir.join("dir-target");
+        std::fs::create_dir_all(&dir_target).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&dir_target, &dir_link).unwrap();
+        let remote_log = dir_link.join("svc.log");
+        let resolved_remote = resolve_validated_log_path(&remote_log, false).unwrap();
+        assert_eq!(resolved_remote, remote_log);
         if Path::new("/etc/shadow").exists() {
             let link_shadow = dir.join("shadow.log");
             #[cfg(unix)]

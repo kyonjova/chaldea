@@ -162,7 +162,17 @@ pub(crate) fn check_flare_update_idle(
         return Ok(());
     }
     check_idle_common(app, action)?;
-    if let Some(job) = app.catalog.active_download()
+    ensure_no_active_flare_download(app, force, action)
+}
+
+/// Refuse while a local `flare download` job (which runs the binary being replaced) is active.
+pub(crate) fn ensure_no_active_flare_download(
+    app: &App,
+    force: bool,
+    action: &str,
+) -> Result<(), MaintError> {
+    if !force
+        && let Some(job) = app.catalog.active_download()
         && job.mode == crate::catalog::DownloadMode::Flare
     {
         return Err(MaintError::Conflict(format!(

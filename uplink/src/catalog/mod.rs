@@ -103,3 +103,18 @@ use self::relocate::{
 use self::trust::{
     inspect_core_manifest_capabilities, normalize_sha256_fingerprint, trust_toml_mentions,
 };
+
+/// True when `model` is the target directory or nested beneath it, comparing both lexical and
+/// canonical paths so symlinked checkpoint directories are detected.
+pub(super) async fn paths_overlap(model: &Path, target: &Path) -> bool {
+    if model.starts_with(target) {
+        return true;
+    }
+    let canon_model = tokio::fs::canonicalize(model).await.ok();
+    let canon_target = tokio::fs::canonicalize(target).await.ok();
+    match (canon_model, canon_target) {
+        (Some(m), Some(t)) => m.starts_with(&t) || m.starts_with(target),
+        (Some(m), None) => m.starts_with(target),
+        _ => false,
+    }
+}

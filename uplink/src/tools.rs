@@ -124,16 +124,31 @@ enum HfUpdater {
     Pipx,
 }
 
-fn hf_updater_paths() -> (PathBuf, PathBuf, Vec<PathBuf>) {
-    let home = crate::util::home_dir();
-    let data_home = std::env::var_os("XDG_DATA_HOME")
-        .filter(|v| !v.is_empty())
+fn resolve_hf_updater_paths(
+    home: &Path,
+    xdg_data_home: Option<&Path>,
+    pipx_home: Option<&Path>,
+) -> (PathBuf, Vec<PathBuf>) {
+    let data_home = xdg_data_home
         .map(PathBuf::from)
         .unwrap_or_else(|| home.join(".local/share"));
-    let pipx_homes = match std::env::var_os("PIPX_HOME").filter(|v| !v.is_empty()) {
-        Some(v) => vec![PathBuf::from(v)],
-        None => vec![home.join(".local/share/pipx"), home.join(".local/pipx")],
+    let pipx_homes = match pipx_home {
+        Some(v) => vec![v.to_path_buf()],
+        // pipx 1.3+ defaults to `$XDG_DATA_HOME/pipx`; older installs use `~/.local/pipx`.
+        None => vec![data_home.join("pipx"), home.join(".local/pipx")],
     };
+    (data_home, pipx_homes)
+}
+
+fn hf_updater_paths() -> (PathBuf, PathBuf, Vec<PathBuf>) {
+    let home = crate::util::home_dir();
+    let xdg = std::env::var_os("XDG_DATA_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
+    let pipx = std::env::var_os("PIPX_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
+    let (data_home, pipx_homes) = resolve_hf_updater_paths(&home, xdg.as_deref(), pipx.as_deref());
     (home, data_home, pipx_homes)
 }
 
@@ -154,28 +169,26 @@ fn detect_hf_updater(
     let resolved = find_on_path(program)?;
     let canon_program = resolved.canonicalize().unwrap_or(resolved);
 
-    let tools_dir = data_home.join("uv/tools");
-    for name in ["huggingface-hub", "huggingface_hub"] {
-        let tool_dir = tools_dir.join(name);
-        if tool_dir.is_dir() {
-            let canon_tool = tool_dir.canonicalize().unwrap_or_else(|_| tool_dir.clone());
-            if canon_program.starts_with(&canon_tool)
-                && let Some(bin) = find_on_path_or_home(Path::new("uv"), home)
-            {
-                return Some((HfUpdater::Uv, bin));
-            }
-        }
-    }
-    for pipx_home in pipx_homes {
-        let venvs_dir = pipx_home.join("venvs");
-        for name in ["huggingface-hub", "huggingface_hub"] {
-            let venv_dir = venvs_dir.join(name);
-            if venv_dir.is_dir() {
-                let canon_venv = venv_dir.canonicalize().unwrap_or_else(|_| venv_dir.clone());
-                if canon_program.starts_with(&canon_venv)
-                    && let Some(bin) = find_on_path_or_home(Path::new("pipx"), home)
+    let uv_roots = [data_home.join("uv/tools")];
+    let pipx_roots: Vec<PathBuf> = pipx_homes.iter().map(|h| h.join("venvs")).collect();
+    let candidates: [(&[PathBuf], HfUpdater, &str); 2] = [
+        (&uv_roots, HfUpdater::Uv, "uv"),
+        (&pipx_roots, HfUpdater::Pipx, "pipx"),
+    ];
+    for (roots, kind, updater_name) in candidates {
+        for root in roots {
+            for name in ["huggingface-hub", "huggingface_hub"] {
+                let install_dir = root.join(name);
+                if !install_dir.is_dir() {
+                    continue;
+                }
+                let canon_install = install_dir
+                    .canonicalize()
+                    .unwrap_or_else(|_| install_dir.clone());
+                if canon_program.starts_with(&canon_install)
+                    && let Some(bin) = find_on_path_or_home(Path::new(updater_name), home)
                 {
-                    return Some((HfUpdater::Pipx, bin));
+                    return Some((kind, bin));
                 }
             }
         }
@@ -293,6 +306,13 @@ pub fn resolve_registry(config: &Config) -> Vec<ResolvedTool> {
 
     for custom in &config.tools {
         apply_override(&mut entries, custom);
+    }
+    // `catalog.hf_program` is the single source of truth for the binary downloads execute; a
+    // `[[tools]]` override may adjust metadata but must not re-diverge the upgrade target.
+    for (tool, _) in &mut entries {
+        if tool.name.eq_ignore_ascii_case("hf") {
+            tool.program = config.catalog.hf_program.clone();
+        }
     }
 
     entries
@@ -495,6 +515,20 @@ fn find_orca_updater() -> Option<PathBuf> {
     find_on_path(Path::new("orca-update-server"))
 }
 
+fn acquire_hf_upgrade_slot(
+    cache: &ToolCache,
+    download_running: impl FnOnce() -> bool,
+) -> Result<ToolUpgradeSlot<'_>, (axum::http::StatusCode, String)> {
+    let slot = ToolUpgradeSlot::acquire(cache, "hf")?;
+    if download_running() {
+        return Err((
+            axum::http::StatusCode::CONFLICT,
+            "cannot upgrade hf while an hf download is running; wait or cancel it first".to_owned(),
+        ));
+    }
+    Ok(slot)
+}
+
 /// Per-tool single-flight upgrade slot; `acquire` returns `Err(409)` if an upgrade of that tool
 /// is already in progress.
 struct ToolUpgradeSlot<'a> {
@@ -586,6 +620,18 @@ async fn clear_tool_update_cache(cache: &ToolCache, name: &str) {
     guard.retain(|k, _| !k.starts_with(&prefix));
 }
 
+async fn execute_tool_upgrade(
+    cache: &ToolCache,
+    name: &str,
+    cmd: Command,
+    label: &str,
+    timeout: Duration,
+) -> Result<String, (axum::http::StatusCode, String)> {
+    let output = run_allowlisted_upgrade(cmd, label, timeout).await?;
+    clear_tool_update_cache(cache, name).await;
+    Ok(output)
+}
+
 /// Run the allowlisted upgrade for `orca-server`, `hf`, or `astrolabe`.
 ///
 /// `hf_download_running` must be true while an `hf download` job is active so an in-place
@@ -644,9 +690,14 @@ pub async fn upgrade_tool(
                     cmd.env("ORCA_PORT", port.to_string());
                 }
             }
-            let output =
-                run_allowlisted_upgrade(cmd, "orca-server", Duration::from_secs(180)).await?;
-            clear_tool_update_cache(cache, "orca-server").await;
+            let output = execute_tool_upgrade(
+                cache,
+                "orca-server",
+                cmd,
+                "orca-server",
+                Duration::from_secs(180),
+            )
+            .await?;
             let new_ver = probe(resolve_orca_bin_path(&tool.program).as_ref());
             Ok(ToolUpgradeResult {
                 tool: "orca-server".to_owned(),
@@ -665,14 +716,7 @@ pub async fn upgrade_tool(
                     ),
                 ));
             };
-            let _slot = ToolUpgradeSlot::acquire(cache, "hf")?;
-            if hf_download_running() {
-                return Err((
-                    StatusCode::CONFLICT,
-                    "cannot upgrade hf while an hf download is running; wait or cancel it first"
-                        .to_owned(),
-                ));
-            }
+            let _slot = acquire_hf_upgrade_slot(cache, hf_download_running)?;
             let prev_ver = probe_version(&tool.program, &tool.version_args).await;
             let mut cmd = Command::new(&updater);
             match kind {
@@ -687,8 +731,8 @@ pub async fn upgrade_tool(
                 HfUpdater::Uv => "uv tool upgrade huggingface_hub",
                 HfUpdater::Pipx => "pipx upgrade huggingface_hub",
             };
-            let output = run_allowlisted_upgrade(cmd, label, Duration::from_secs(180)).await?;
-            clear_tool_update_cache(cache, "hf").await;
+            let output =
+                execute_tool_upgrade(cache, "hf", cmd, label, Duration::from_secs(180)).await?;
             let new_ver = probe_version(&tool.program, &tool.version_args).await;
             Ok(ToolUpgradeResult {
                 tool: "hf".to_owned(),
@@ -725,10 +769,14 @@ pub async fn upgrade_tool(
                 ASTROLABE_REPO_URL,
                 "--force",
             ]);
-            let output =
-                run_allowlisted_upgrade(cmd, "cargo install astrolabe", Duration::from_secs(600))
-                    .await?;
-            clear_tool_update_cache(cache, "astrolabe").await;
+            let output = execute_tool_upgrade(
+                cache,
+                "astrolabe",
+                cmd,
+                "cargo install astrolabe",
+                Duration::from_secs(600),
+            )
+            .await?;
             let new_ver = probe_version(&tool.program, &tool.version_args).await;
             Ok(ToolUpgradeResult {
                 tool: "astrolabe".to_owned(),
@@ -1085,6 +1133,10 @@ mod tests {
                     enabled: None,
                 },
             ],
+            catalog: crate::config::CatalogConfig {
+                hf_program: PathBuf::from("/opt/hf"),
+                ..crate::config::CatalogConfig::default()
+            },
             ..Config::default()
         };
 
@@ -1260,5 +1312,72 @@ mod tests {
         drop(slot);
         assert!(!cache.is_tool_upgrading("hf"));
         assert!(cache.is_tool_upgrading("astrolabe"));
+    }
+    #[test]
+    fn hf_upgrade_slot_refuses_active_download_and_resets() {
+        let cache = ToolCache::default();
+        let err = acquire_hf_upgrade_slot(&cache, || true)
+            .err()
+            .expect("active download must refuse");
+        assert_eq!(err.0, axum::http::StatusCode::CONFLICT);
+        assert!(
+            !cache.is_tool_upgrading("hf"),
+            "refusal must release the slot"
+        );
+        let slot = acquire_hf_upgrade_slot(&cache, || false).expect("idle download allows");
+        assert!(cache.is_tool_upgrading("hf"));
+        drop(slot);
+        assert!(!cache.is_tool_upgrading("hf"));
+
+        // [[tools]] override may adjust metadata but cannot re-diverge hf from catalog.hf_program.
+        let root =
+            std::env::temp_dir().join(format!("chaldea-tools-override-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let configured = root.join("configured-hf");
+        let override_bin = root.join("override-hf");
+        std::fs::write(&configured, b"#!/bin/sh\n").unwrap();
+        std::fs::write(&override_bin, b"#!/bin/sh\n").unwrap();
+        let cfg = Config {
+            catalog: crate::config::CatalogConfig {
+                hf_program: configured.clone(),
+                ..crate::config::CatalogConfig::default()
+            },
+            tools: vec![ToolEntry {
+                name: "hf".into(),
+                program: Some(override_bin),
+                version_args: None,
+                description: None,
+                check: None,
+                repo: None,
+                package: None,
+                install_hint: None,
+                enabled: None,
+            }],
+            ..Config::default()
+        };
+        let hf = resolve_registry(&cfg)
+            .into_iter()
+            .find(|t| t.name == "hf")
+            .unwrap();
+        assert_eq!(hf.program, configured);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+    #[test]
+    fn hf_updater_paths_honor_xdg_and_pipx_home_with_both_pipx_defaults() {
+        let home = Path::new("/home/operator");
+        let (data_home, pipx_homes) = resolve_hf_updater_paths(home, None, None);
+        assert_eq!(data_home, home.join(".local/share"));
+        assert_eq!(
+            pipx_homes,
+            vec![home.join(".local/share/pipx"), home.join(".local/pipx")]
+        );
+        let xdg = home.join("custom-data");
+        let (data_home, pipx_homes) = resolve_hf_updater_paths(home, Some(&xdg), None);
+        assert_eq!(data_home, xdg);
+        assert_eq!(pipx_homes[0], xdg.join("pipx"));
+        let custom_pipx = home.join("pipx-env");
+        let (_, pipx_homes) = resolve_hf_updater_paths(home, Some(&xdg), Some(&custom_pipx));
+        assert_eq!(pipx_homes, vec![custom_pipx]);
     }
 }

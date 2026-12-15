@@ -235,6 +235,40 @@ pub async fn start_download(
         .map_err(|h| {
             CatalogError::Conflict(format!("fleet is busy: {} ({})", h.owner, h.reason))
         })?;
+    if mode == DownloadMode::Hf && app.tool_cache.is_tool_upgrading("hf") {
+        return Err(CatalogError::Conflict(
+            "cannot start hf download while an hf upgrade is in progress".to_owned(),
+        ));
+    }
+    // Overlap checks run before `begin` while the transient gate lease blocks Ignition starts,
+    // keeping blocking filesystem canonicalization out of the downloads mutex.
+    for ign in app.catalog.ignition.active_jobs() {
+        if mode == DownloadMode::Flare
+            && ign
+                .effective_nodes()
+                .iter()
+                .any(|n| crate::sys::is_local_node(n))
+        {
+            return Err(CatalogError::Conflict(format!(
+                "cannot run flare download on controller while Ignition build #{} is active there",
+                ign.id
+            )));
+        }
+        if mode == DownloadMode::Hf
+            && super::paths_overlap(Path::new(&ign.model), &target_dir).await
+        {
+            return Err(CatalogError::Conflict(format!(
+                "cannot download into '{}': Ignition build #{} on '{}' is reading from it",
+                target_dir.display(),
+                ign.id,
+                ign.node
+            )));
+        }
+    }
+    // Controller-only `hf download` and local `flare download` do not touch the RDMA fabric, so
+    // they do not hold the global `FleetLease`; start/stop/switch/hotswap and benchmarks remain
+    // available while a download writes to local disk. Fabric-saturating `flare orbit push` and
+    // `relocate` still acquire it for the job lifetime.
     let (job, cancel_rx) = app.catalog.downloads.begin(
         |cur| {
             format!(
@@ -243,43 +277,6 @@ pub async fn start_download(
             )
         },
         |id| {
-            if mode == DownloadMode::Hf && app.tool_cache.is_tool_upgrading("hf") {
-                return Err(CatalogError::Conflict(
-                    "cannot start hf download while an hf upgrade is in progress".to_owned(),
-                ));
-            }
-            // Controller-only `hf download` and local `flare download` do not touch the RDMA
-            // fabric, so they do not hold the global `FleetLease`; start/stop/switch/hotswap
-            // and benchmarks remain available while a download writes to local disk. Fabric-
-            // saturating `flare orbit push` and `relocate` still acquire it for the job lifetime.
-            for ign in app.catalog.ignition.active_jobs() {
-                if mode == DownloadMode::Flare
-                    && ign.effective_nodes().iter().any(|n| crate::sys::is_local_node(n))
-                {
-                    return Err(CatalogError::Conflict(format!(
-                        "cannot run flare download on controller while Ignition build #{} is active there",
-                        ign.id
-                    )));
-                }
-                if mode == DownloadMode::Hf {
-                    let ign_path = Path::new(&ign.model);
-                    let canon_ign = std::fs::canonicalize(ign_path).ok();
-                    let canon_target = std::fs::canonicalize(&target_dir).ok();
-                    let overlaps = ign_path.starts_with(&target_dir)
-                        || canon_ign.as_ref().is_some_and(|m| {
-                            m.starts_with(&target_dir)
-                                || canon_target.as_ref().is_some_and(|t| m.starts_with(t))
-                        });
-                    if overlaps {
-                        return Err(CatalogError::Conflict(format!(
-                            "cannot download into '{}': Ignition build #{} on '{}' is reading from it",
-                            target_dir.display(),
-                            ign.id,
-                            ign.node
-                        )));
-                    }
-                }
-            }
             Ok((
                 DownloadJob {
                     id,

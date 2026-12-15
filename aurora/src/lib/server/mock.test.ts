@@ -132,7 +132,25 @@ test('mock companion tool upgrade endpoints match documented Uplink rejection an
 	);
 	assert.equal(astroUpgrade.status, 400);
 	const astroResult = (await astroUpgrade.json()) as { error: string };
-	assert.equal(typeof astroResult.error, 'string');
+	assert.match(astroResult.error, /'\/home\/operator\/\.local\/bin\/astrolabe' is not a cargo-installed binary/);
+	assert.match(astroResult.error, /cargo install --locked --git/);
+
+	// Starting an hf download blocks the hf upgrade with 409 until cancelled.
+	const started = await handleMockApi(
+		fakeEvent('POST', 'downloads', {
+			repository: 'org/model',
+			revision: 'main',
+			mode: 'hf',
+			target: 'models'
+		}),
+		'downloads'
+	);
+	assert.equal(started.status, 202);
+	const busyUpgrade = await handleMockApi(fakeEvent('POST', 'tools/hf/upgrade'), 'tools/hf/upgrade');
+	assert.equal(busyUpgrade.status, 409);
+	const cancelled = await handleMockApi(fakeEvent('POST', 'downloads/cancel'), 'downloads/cancel');
+	assert.equal(cancelled.status, 202);
+	await new Promise((resolve) => setTimeout(resolve, 650));
 
 	// POST /api/services rejects HTTP-disallowed lifecycle fields, as Uplink does.
 	const badSvc = await handleMockApi(

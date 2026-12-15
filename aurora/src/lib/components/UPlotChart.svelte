@@ -39,7 +39,6 @@
 	let hover = $state<{
 		leftPx: number;
 		topPx: number;
-		flipLeft: boolean;
 		time: string;
 		rows: { label: string; color: string; value: string }[];
 	} | null>(null);
@@ -57,12 +56,11 @@
 			return;
 		}
 		const rows = specs.map((spec, i) => {
-			const col = u.data[i + 1];
-			const raw = col?.[idx] as number | null | undefined;
+			const raw = u.data[i + 1]?.[idx];
 			return { label: spec.label, color: spec.color, value: formatSeriesValue(spec, raw) };
 		});
-		// `cursor.left/top` are relative to `u.over`; add its offset inside the plot to land in
-		// the wrapper's coordinate space, and clamp vertically inside the chart area.
+		// `cursor.left/top` are relative to `u.over`; convert to wrapper coordinates and keep the
+		// fixed-width tooltip box inside the chart horizontally and vertically.
 		const over = u.over;
 		const offsetLeft = over.offsetLeft;
 		const offsetTop = over.offsetTop;
@@ -72,11 +70,11 @@
 		const estHeight = 34 + rows.length * 18;
 		const clampTop = Math.max(0, Math.min(y, u.height - estHeight - 6));
 		const wrapperWidth = container?.clientWidth ?? plotWidth + offsetLeft;
-		const clampLeft = Math.max(0, Math.min(x, wrapperWidth));
+		const desiredLeft = x > offsetLeft + plotWidth / 2 ? x - 12 - 170 : x + 12;
+		const boxLeft = Math.max(0, Math.min(desiredLeft, Math.max(0, wrapperWidth - 170)));
 		hover = {
-			leftPx: clampLeft,
+			leftPx: boxLeft,
 			topPx: clampTop,
-			flipLeft: x > offsetLeft + plotWidth / 2,
 			time: fmtTs(timestamps[idx]),
 			rows
 		};
@@ -229,11 +227,10 @@
 		<div bind:this={container} class="w-full overflow-hidden"></div>
 		{#if hover}
 			<div
-				class="pointer-events-none absolute z-20 min-w-[150px] rounded-lg border px-2.5 py-1.5 font-mono text-[10.5px] shadow-lg backdrop-blur-sm"
+				class="pointer-events-none absolute z-20 w-[170px] rounded-lg border px-2.5 py-1.5 font-mono text-[10.5px] shadow-lg backdrop-blur-sm"
 				style="
 					left: {hover.leftPx}px;
 					top: {hover.topPx}px;
-					transform: translateX({hover.flipLeft ? 'calc(-100% - 12px)' : '12px'});
 					background: color-mix(in srgb, var(--c-surface) 94%, transparent);
 					border-color: color-mix(in srgb, var(--c-border) 70%, transparent);
 					color: var(--c-text);

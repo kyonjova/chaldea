@@ -505,5 +505,97 @@ fn helper_sync_git_repo_tracks_single_branch_origin_for_another_branch() {
     assert_eq!(upstream_branch, "origin/feature");
     assert_eq!(run(&["rev-parse", "--short", "HEAD"], &clone), feature_sha);
 
+    // Re-running must be idempotent: one matching refspec, no duplicates.
+    for _ in 0..2 {
+        let again = Command::new("bash")
+            .arg(&test_script)
+            .arg(&clone)
+            .arg(upstream.to_str().unwrap())
+            .arg("feature")
+            .output()
+            .unwrap();
+        assert!(
+            again.status.success(),
+            "{}",
+            String::from_utf8_lossy(&again.stderr)
+        );
+    }
+    let refspecs = run(&["config", "--get-all", "remote.origin.fetch"], &clone);
+    assert_eq!(
+        refspecs
+            .lines()
+            .filter(|l| *l == "+refs/heads/feature:refs/remotes/origin/feature")
+            .count(),
+        1,
+        "refspec duplicated: {refspecs}"
+    );
+
+    // A full clone's wildcard refspec already covers every branch; repeated runs must leave its
+    // fetch refspec untouched instead of appending branch-specific duplicates.
+    let full_clone = root.join("full-clone");
+    let full = Command::new("git")
+        .args([
+            "clone",
+            "-q",
+            upstream.to_str().unwrap(),
+            full_clone.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        full.status.success(),
+        "{}",
+        String::from_utf8_lossy(&full.stderr)
+    );
+    let full_script = root.join("run-full.sh");
+    std::fs::write(
+        &full_script,
+        format!("{defs}\nsync_git_repo core \"$1\" \"$2\" \"$3\" \"\" \"0\"\n"),
+    )
+    .unwrap();
+    for _ in 0..2 {
+        let out = Command::new("bash")
+            .arg(&full_script)
+            .arg(&full_clone)
+            .arg(upstream.to_str().unwrap())
+            .arg("main")
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    let full_refspecs = run(&["config", "--get-all", "remote.origin.fetch"], &full_clone);
+    assert_eq!(
+        full_refspecs, "+refs/heads/*:refs/remotes/origin/*",
+        "full clone refspec changed: {full_refspecs}"
+    );
+
+    // Pinned SHA path also sets upstream tracking on the single-branch origin clone.
+    let pinned_script = root.join("run-pinned.sh");
+    let pinned_extract = format!("{defs}\nsync_git_repo core \"$1\" \"$2\" \"$3\" \"$4\" \"0\"\n");
+    std::fs::write(&pinned_script, pinned_extract).unwrap();
+    let full_sha = run(&["rev-parse", "feature"], &upstream);
+    let pinned_out = Command::new("bash")
+        .arg(&pinned_script)
+        .arg(&clone)
+        .arg(upstream.to_str().unwrap())
+        .arg("feature")
+        .arg(&full_sha)
+        .output()
+        .unwrap();
+    assert!(
+        pinned_out.status.success(),
+        "pinned helper failed: {}{}",
+        String::from_utf8_lossy(&pinned_out.stdout),
+        String::from_utf8_lossy(&pinned_out.stderr)
+    );
+    assert_eq!(
+        run(&["rev-parse", "--abbrev-ref", "@{upstream}"], &clone),
+        "origin/feature"
+    );
+
     let _ = std::fs::remove_dir_all(&root);
 }

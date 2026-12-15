@@ -286,31 +286,28 @@ async fn run_tool_upgrade(
     name: &'static str,
     orca_hint: Option<tools::OrcaUpgradeHint>,
 ) -> Result<Json, ApiError> {
-    let app_bg = app.clone();
     let (tx, rx) = tokio::sync::oneshot::channel();
-    let app_for_check = app_bg.clone();
     tokio::spawn(async move {
         let res = tools::upgrade_tool(
-            &app_bg.config,
-            &app_bg.tool_cache,
+            &app.config,
+            &app.tool_cache,
             name,
-            || app_for_check.catalog.active_hf_download(),
+            || app.catalog.active_hf_download(),
             orca_hint,
         )
         .await;
         if let Ok(ref result) = res {
-            app_bg
-                .record_audit(
-                    "maintenance",
-                    json!({
-                        "event": "tool_upgraded",
-                        "tool": result.tool,
-                        "key": key,
-                        "previous_version": result.previous_version,
-                        "new_version": result.new_version,
-                    }),
-                )
-                .await;
+            app.record_audit(
+                "maintenance",
+                json!({
+                    "event": "tool_upgraded",
+                    "tool": result.tool,
+                    "key": key,
+                    "previous_version": result.previous_version,
+                    "new_version": result.new_version,
+                }),
+            )
+            .await;
         }
         let _ = tx.send(res);
     });

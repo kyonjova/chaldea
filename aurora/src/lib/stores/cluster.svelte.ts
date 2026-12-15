@@ -7,6 +7,7 @@ import {
 	type SseHandle
 } from '$lib/sse';
 import { DEFAULT_THEME, getTheme, THEMES, type ThemeDef } from '$lib/themes';
+import { mergeDownloadSnapshot } from '$lib/downloadProgress';
 import type {
 	DownloadJob,
 	GroupCrash,
@@ -226,13 +227,12 @@ class ClusterStore {
 					void this.refreshAll();
 				} else {
 					void this.refreshGroups();
+					void this.refreshDownloads();
 				}
 				if (!this.connected) {
 					this.connectMetricsStream();
 					this.connectOperationStream();
 					this.connectDownloadStream();
-				} else {
-					void this.refreshDownloads();
 				}
 			}
 		};
@@ -269,22 +269,22 @@ class ClusterStore {
 		if (data && 'current' in data) this.reconcileDownload(data.current ?? null);
 	}
 
-	/** Merge a REST `/api/downloads` snapshot into the SSE-owned active job (stale-run recovery). */
+	/** Single state setter for both SSE and REST downloads; runs finish side effects once. */
+	private applyDownload(next: DownloadJob | null) {
+		const prev = this.activeDownload;
+		this.activeDownload = next;
+		if (prev?.id === next?.id && prev?.state === 'running' && next && next.state !== 'running') {
+			this.downloadLocalFinished = { jobId: next.id, at: Date.now() };
+			this.downloadFinishSeq++;
+			const kind = next.mode === 'relocate' ? 'Relocate' : 'Download';
+			const tone = next.state === 'succeeded' ? 'ok' : next.state === 'cancelled' ? 'warn' : 'err';
+			this.pushToast(tone, `${kind} ${next.repository} ${next.state}`);
+		}
+	}
+
+	/** Merge a REST `/api/downloads` snapshot into the SSE-owned active job. */
 	reconcileDownload(incoming: DownloadJob | null) {
-		const current = this.activeDownload;
-		if (!incoming) {
-			if (!current || current.state !== 'running') this.activeDownload = null;
-			return;
-		}
-		if (!current || incoming.id > current.id) {
-			this.activeDownload = incoming;
-			return;
-		}
-		if (incoming.id < current.id) return;
-		// Same id: prefer the snapshot when it is terminal or carries a longer log tail.
-		if (incoming.state !== 'running' || (incoming.log?.length ?? 0) >= (current.log?.length ?? 0)) {
-			this.activeDownload = incoming;
-		}
+		this.applyDownload(mergeDownloadSnapshot(this.activeDownload, incoming));
 	}
 
 	async refreshHealth() {
@@ -500,22 +500,9 @@ class ClusterStore {
 			maxLines: 400,
 			getJob: () => this.activeDownload,
 			setJob: (job) => {
-				this.activeDownload = job;
+				this.applyDownload(job);
 			},
-			beforeReconnect: async () => this.started && (await this.ensureSessionAlive()),
-			onState: (job, prev) => {
-				const wasDifferentJob = prev?.id !== job.id;
-				if (job.state === 'running' && wasDifferentJob) {
-					this.downloadDismissedId = null;
-				}
-				if (prev?.state === 'running' && job.state !== 'running') {
-					this.downloadLocalFinished = { jobId: job.id, at: Date.now() };
-					this.downloadFinishSeq++;
-					const kind = job.mode === 'relocate' ? 'Relocate' : 'Download';
-					const tone = job.state === 'succeeded' ? 'ok' : job.state === 'cancelled' ? 'warn' : 'err';
-					this.pushToast(tone, `${kind} ${job.repository} ${job.state}`);
-				}
-			}
+			beforeReconnect: async () => this.started && (await this.ensureSessionAlive())
 		});
 	}
 

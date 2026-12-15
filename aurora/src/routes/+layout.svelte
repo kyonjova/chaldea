@@ -281,6 +281,8 @@
 							{/if}
 							{#if dlProgress.rateBps}
 								<span style="color: var(--c-muted)">{fmtRateBps(dlProgress.rateBps)}</span>
+							{:else if dlProgress.filesPerSec}
+								<span style="color: var(--c-muted)">{dlProgress.filesPerSec.toFixed(2)} files/s</span>
 							{/if}
 						</a>
 					{/if}

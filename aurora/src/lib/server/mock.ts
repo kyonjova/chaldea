@@ -1564,11 +1564,17 @@ class MockCluster {
 		const toolUpgradeMatch = subpath.match(/^tools\/(hf|astrolabe)\/upgrade$/);
 		if (toolUpgradeMatch && method === 'POST') {
 			const toolName = toolUpgradeMatch[1];
+			if (toolName === 'hf' && this.currentDl?.state === 'running' && this.currentDl.mode === 'hf') {
+				return jsonRes(
+					{ error: 'cannot upgrade hf while an hf download is running; wait or cancel it first' },
+					409
+				);
+			}
 			if (toolName === 'astrolabe') {
 				return jsonRes(
 					{
 						error:
-							'astrolabe at /home/operator/.local/bin/astrolabe is not a cargo-installed binary; upgrade manually with: cargo install --locked --git https://github.com/original-el8/astrolabe --force'
+							"astrolabe at '/home/operator/.local/bin/astrolabe' is not a cargo-installed binary; upgrade manually with: cargo install --locked --git https://github.com/original-el8/astrolabe --force"
 					},
 					400
 				);
@@ -3981,19 +3987,26 @@ class MockCluster {
 	private async simulateDownload(job: DownloadJob) {
 		await this.simulateJob({
 			job,
-			lines: [
-				`[${job.mode}] Resolving ${job.repository}@${job.revision}…`,
-				`[${job.mode}] Destination: ${job.target_dir}`,
-				'Fetching 12 files:   8%|█         | 1/12 [00:01<00:11, 1.50MiB/s]',
-				'Fetching 12 files:  25%|██▌       | 3/12 [00:03<00:09, 1.50MiB/s]',
-				'Downloading model-00001-of-00002.safetensors:  45%|████▌     | 2.21G/4.92G [00:10<01:20, 35.4MB/s]',
-				'Fetching 12 files:  50%|█████     | 6/12 [00:07<00:07, 1.50MiB/s]',
-				'Fetching 12 files:  75%|███████▌  | 9/12 [00:10<00:03, 1.50MiB/s]',
-				'Downloading model-00002-of-00002.safetensors:  98%|██████████| 1.96G/2.00G [00:03<00:00, 61.0MB/s]',
-				'Fetching 12 files: 100%|██████████| 12/12 [00:13<00:00, 1.50MiB/s]',
-				`[${job.mode}] Verifying SHA-256 checksums & writing .chaldea-source.json…`,
-				`[${job.mode}] Download complete.`
-			],
+			lines:
+				job.mode === 'flare'
+					? [
+							`[flare] Resolving ${job.repository}@${job.revision}…`,
+							`[flare] Destination: ${job.target_dir}`,
+							'Downloading core:  25%|██▌       | 1.21G/4.84G [00:10<00:30, 40.2MB/s]',
+							'Downloading core:  60%|██████    | 2.90G/4.84G [00:25<00:16, 41.0MB/s]',
+							'Downloading core: 100%|██████████| 4.84G/4.84G [00:42<00:00, 39.8MB/s]',
+							'[flare] Download complete.'
+						]
+					: [
+							`[hf] Resolving ${job.repository}@${job.revision}…`,
+							`[hf] Destination: ${job.target_dir}`,
+							'Fetching 4 files:  25%|██▌       | 1/4 [00:01<00:03,  1.66it/s]',
+							'Fetching 4 files:  50%|█████     | 2/4 [00:02<00:02,  1.66it/s]',
+							'Fetching 4 files:  75%|███████▌  | 3/4 [00:03<00:01,  1.66it/s]',
+							'Fetching 4 files: 100%|██████████| 4/4 [00:04<00:00,  1.66it/s]',
+							`[hf] Verifying SHA-256 checksums & writing .chaldea-source.json…`,
+							`[hf] Download complete.`
+						],
 			delayMs: 500,
 			isCancelled: () => this.dlCancelRequested,
 			emit: (ev, data) => this.emitDl(ev, data),

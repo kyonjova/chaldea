@@ -7,7 +7,7 @@ export interface DownloadProgress {
 	bytesDone: number | null;
 	bytesTotal: number | null;
 	rateBps: number | null;
-	rateText: string | null;
+	filesPerSec: number | null;
 	etaSeconds: number | null;
 }
 
@@ -18,7 +18,7 @@ const EMPTY_PROGRESS: DownloadProgress = {
 	bytesDone: null,
 	bytesTotal: null,
 	rateBps: null,
-	rateText: null,
+	filesPerSec: null,
 	etaSeconds: null
 };
 
@@ -53,28 +53,41 @@ function parseTimeToSeconds(raw: string): number | null {
 	return Number(m[1]) * 60 + Number(m[2]);
 }
 
-function parseRate(raw: string): { bps: number; text: string } | null {
+function parseRate(raw: string): number | null {
 	const m = /([\d.]+)\s*([KMGT]?i?B)\/s/i.exec(raw);
 	if (!m) return null;
 	const bps = parseNumberWithUnit(m[1], m[2]);
-	if (bps === null) return null;
-	return { bps, text: `${m[1]} ${m[2]}/s` };
+	return bps !== null && bps > 0 ? bps : null;
+}
+
+/** Parse tqdm item rates such as `1.66it/s` or `1.50s/it` into positive items per second. */
+function parseItemRate(raw: string): number | null {
+	const it = /([\d.]+)\s*it\/s/i.exec(raw);
+	if (it) {
+		const value = Number(it[1]);
+		return Number.isFinite(value) && value > 0 ? value : null;
+	}
+	const sec = /([\d.]+)\s*s\/it/i.exec(raw);
+	if (sec) {
+		const value = Number(sec[1]);
+		return Number.isFinite(value) && value > 0 ? 1 / value : null;
+	}
+	return null;
 }
 
 interface BracketInfo {
 	etaSeconds: number | null;
 	rateBps: number | null;
-	rateText: string | null;
+	filesPerSec: number | null;
 }
 
 /** Extract `[elapsed<remaining, rate]` metadata from a tqdm bracket. */
 function parseBracket(bracket: string): BracketInfo {
 	const eta = /<([\d:]+)/.exec(bracket)?.[1];
-	const rate = parseRate(bracket);
 	return {
 		etaSeconds: eta ? parseTimeToSeconds(eta) : null,
-		rateBps: rate?.bps ?? null,
-		rateText: rate?.text ?? null
+		rateBps: parseRate(bracket),
+		filesPerSec: parseItemRate(bracket)
 	};
 }
 
@@ -109,11 +122,10 @@ function parseBarLine(line: string): ParsedBar | null {
 	const params = barMatch[2].trim();
 	const slash = params.split('/');
 	if (slash.length !== 2) return null;
-	const unitRe = '([KMGT]?i?B|[KMGT])';
-	const left = new RegExp(`^([\\d.]+)\\s*${unitRe}$`, 'i').exec(slash[0].trim());
-	const right = new RegExp(`^([\\d.]+)\\s*${unitRe}$`, 'i').exec(slash[1].trim());
+	const left = /^([\d.]+)\s*([KMGT]?i?B|[KMGT])?$/.exec(slash[0].trim());
+	const right = /^([\d.]+)\s*([KMGT]?i?B|[KMGT])$/.exec(slash[1].trim());
 	if (!left || !right) return null;
-	const bytesDone = parseNumberWithUnit(left[1], left[2]);
+	const bytesDone = parseNumberWithUnit(left[1], left[2] ?? '');
 	const bytesTotal = parseNumberWithUnit(right[1], right[2]);
 	return {
 		kind: 'bar',
@@ -131,10 +143,12 @@ function parseBarLine(line: string): ParsedBar | null {
  *
  * When an overall `Fetching N files:` bar is present in the tail, percent, file counts, and
  * rate/ETA come exclusively from it; per-file worker bars are ignored so parallel downloads
- * cannot make the job percentage or throughput jump between files. When no overall bar is
- * present (for example a single-file `flare download`), the newest byte bar is treated as the
- * job bar. `rsync --info=progress2` relocate output has no `%|bar|` segment and yields no
- * progress here.
+ * cannot make the job percentage or throughput jump between files. File-count bars report
+ * `filesPerSec` (`it/s` or `s/it`) because `hf download` hides byte bars when stderr is piped.
+ * When no overall bar is present (for example a single-file `flare download`), the newest byte
+ * bar is treated as the job bar and reports byte throughput in `rateBps`. If the 400-line tail
+ * evicted the overall bar, the parser falls back to the newest byte bar. `rsync --info=progress2`
+ * relocate output has no `%|bar|` segment and yields no progress here.
  */
 export function parseDownloadProgress(log: string[] | undefined): DownloadProgress {
 	if (!log || log.length === 0) return EMPTY_PROGRESS;
@@ -145,13 +159,17 @@ export function parseDownloadProgress(log: string[] | undefined): DownloadProgre
 		if (!line) continue;
 		const parsed = parseBarLine(line);
 		if (!parsed) continue;
-		if (!overall && parsed.kind === 'files') overall = parsed;
-		if (!dataBar && parsed.kind === 'bar') dataBar = parsed;
-		if (overall && dataBar) break;
+		if (parsed.kind === 'files') {
+			overall = parsed;
+			break;
+		}
+		if (!dataBar) dataBar = parsed;
 	}
 	const chosen = overall ?? dataBar;
 	if (!chosen) return EMPTY_PROGRESS;
 	const useOverall = chosen.kind === 'files';
+	const total = useOverall ? chosen.filesTotal : chosen.bytesTotal;
+	if (total !== null && total <= 0) return EMPTY_PROGRESS;
 	return {
 		percent: chosen.percent,
 		filesDone: useOverall ? chosen.filesDone : null,
@@ -159,7 +177,7 @@ export function parseDownloadProgress(log: string[] | undefined): DownloadProgre
 		bytesDone: useOverall ? null : chosen.bytesDone,
 		bytesTotal: useOverall ? null : chosen.bytesTotal,
 		rateBps: chosen.bracket.rateBps,
-		rateText: chosen.bracket.rateText,
+		filesPerSec: chosen.bracket.filesPerSec,
 		etaSeconds: chosen.bracket.etaSeconds
 	};
 }
@@ -167,7 +185,7 @@ export function parseDownloadProgress(log: string[] | undefined): DownloadProgre
 function parseNumberWithUnit(num: string, unit: string): number | null {
 	const value = Number(num);
 	const mult = unitMultiplier(unit);
-	if (!Number.isFinite(value) || value <= 0 || mult === null) return null;
+	if (!Number.isFinite(value) || value < 0 || mult === null) return null;
 	return value * mult;
 }
 
@@ -211,9 +229,30 @@ export function displayProgress(job: DownloadJob, parsed: DownloadProgress): Dow
 			bytesDone: null,
 			bytesTotal: null,
 			rateBps: null,
-			rateText: null,
+			filesPerSec: null,
 			etaSeconds: null
 		};
 	}
 	return { ...EMPTY_PROGRESS };
+}
+
+/**
+ * Merge a REST `/api/downloads` snapshot into the SSE-owned current job without letting a stale
+ * `running` snapshot overwrite a terminal state for the same job id.
+ */
+export function mergeDownloadSnapshot(
+	current: DownloadJob | null,
+	incoming: DownloadJob | null
+): DownloadJob | null {
+	if (!incoming) {
+		// Missing snapshot never cancels a job we still believe is running; SSE delivers the end.
+		return current && current.state === 'running' ? current : null;
+	}
+	if (!current || incoming.id > current.id) return incoming;
+	if (incoming.id < current.id) return current;
+	if (current.state !== 'running' && incoming.state === 'running') return current;
+	if (incoming.state === 'running' && current.state === 'running') {
+		return (incoming.log?.length ?? 0) >= (current.log?.length ?? 0) ? incoming : current;
+	}
+	return incoming;
 }

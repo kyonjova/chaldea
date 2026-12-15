@@ -1151,18 +1151,7 @@ pub async fn start_ignition_build(
             crate::catalog::DownloadMode::Hf => {
                 let model_path = Path::new(req.spec.model.trim());
                 let target_dir = &active.target_dir;
-                let canon_model = tokio::fs::canonicalize(model_path).await.ok();
-                let canon_target = tokio::fs::canonicalize(target_dir).await.ok();
-                let overlaps = model_path == target_dir
-                    || model_path.starts_with(target_dir)
-                    || canon_model.as_ref().is_some_and(|m| {
-                        m == target_dir
-                            || m.starts_with(target_dir)
-                            || canon_target
-                                .as_ref()
-                                .is_some_and(|t| m == t || m.starts_with(t))
-                    });
-                if overlaps {
+                if super::paths_overlap(model_path, target_dir).await {
                     return Err(CatalogError::Conflict(format!(
                         "cannot start Ignition build from '{}' while download job {} ({}) is still writing to '{}'",
                         req.spec.model.trim(),
