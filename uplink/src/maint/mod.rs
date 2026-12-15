@@ -12,9 +12,11 @@ mod runner;
 mod state;
 mod types;
 
+#[cfg(test)]
+pub(crate) use self::runner::check_cluster_idle;
 pub(crate) use self::runner::{
-    check_cluster_idle, ensure_no_active_ignition, request_ups_emergency_shutdown,
-    resolve_target_nodes,
+    check_flare_update_idle, ensure_no_active_flare_download, ensure_no_active_ignition,
+    request_ups_emergency_shutdown, resolve_target_nodes,
 };
 pub use self::runner::{
     confirm_reboot, request_shutdown, resume_pending_verification, start_update,

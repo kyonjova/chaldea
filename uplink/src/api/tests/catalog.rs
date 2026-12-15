@@ -2246,3 +2246,376 @@ async fn ignition_multinode_tp2_orchestration_and_fail_fast_rank_cancellation() 
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn hf_download_does_not_hold_fleet_lease_or_block_start_stop_benchmark() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = temp_test_dir("hf-dl-decoupled");
+    let models_dir = dir.join("models");
+    let cores_dir = dir.join("cores");
+    std::fs::create_dir_all(&models_dir).unwrap();
+    std::fs::create_dir_all(&cores_dir).unwrap();
+    let ready_flag = dir.join("hf.ready");
+    let release_flag = dir.join("hf.release");
+
+    let fake_hf = dir.join("fake-hf-slow");
+    std::fs::write(
+        &fake_hf,
+        format!(
+            "#!/bin/sh\n\
+             mkdir -p \"$6\"\n\
+             echo \"downloading $2 @ $4 into $6\"\n\
+             touch '{}'\n\
+             while [ ! -f '{}' ]; do sleep 0.05; done\n\
+             echo '{{\"arch\":\"slow\"}}' > \"$6/config.json\"\n\
+             exit 0\n",
+            ready_flag.display(),
+            release_flag.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&fake_hf, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let fake_astrolabe = dir.join("fake-astrolabe");
+    std::fs::write(
+        &fake_astrolabe,
+        "#!/bin/sh\n\
+         if [ \"$1\" = \"--version\" ]; then echo 'astrolabe 0.1.6'; exit 0; fi\n\
+         if [ \"$1\" = \"discord\" ]; then echo '## Summary'; exit 0; fi\n\
+         if [ \"$1\" = \"run\" ]; then\n\
+           out=''\n\
+           while [ $# -gt 0 ]; do\n\
+             if [ \"$1\" = \"--json\" ]; then shift; out=\"$1\"; fi\n\
+             shift\n\
+           done\n\
+           echo '{\"smoke\":{\"passed\":1,\"total\":1}}' > \"$out\"\n\
+           exit 0\n\
+         fi\n\
+         exit 1\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&fake_astrolabe, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let ta = TestApp::builder("hf-dl-decoupled")
+        .dir(dir.clone())
+        .state_dir(dir.join("state"))
+        .supervised_cluster(&[])
+        .with_config(|cfg| {
+            cfg.catalog.models_dir = models_dir.clone();
+            cfg.catalog.cores_dir = Some(cores_dir.clone());
+            cfg.catalog.hf_program = fake_hf;
+            cfg.astrolabe.program = fake_astrolabe;
+            cfg.pre_start = vec!["/bin/true".into()];
+        })
+        .build();
+    let (app, router, secret) = (ta.app.clone(), ta.router.clone(), ta.key.clone());
+
+    let (status, dl) = post_json(
+        &router,
+        "/api/downloads",
+        &secret,
+        r#"{"repository":"org/slow-model","revision":"main","mode":"hf","target":"models"}"#,
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{dl}");
+    let dl_id = dl["job"]["id"].as_u64().unwrap();
+    wait_for(
+        Duration::from_secs(5),
+        DEFAULT_POLL_INTERVAL,
+        "hf download ready",
+        || {
+            let ready = ready_flag.exists();
+            async move { ready.then_some(()) }
+        },
+    )
+    .await;
+    assert!(
+        app.fleet_lease.current().is_none(),
+        "hf download must not hold the global FleetLease"
+    );
+
+    assert!(app.catalog.active_download().is_some());
+
+    // Maintenance idle checks still refuse directly because a download is active.
+    let maint_err = crate::maint::check_cluster_idle(&app, false, "rebooting")
+        .expect_err("maintenance must refuse while an hf download is running");
+    assert!(
+        format!("{maint_err:?}").contains("download"),
+        "{maint_err:?}"
+    );
+
+    // HTTP reboot request is also refused with 409 while a download is active.
+    let (st, reboot_busy) = post_json(&router, "/api/maintenance/reboot", &secret, r#"{}"#).await;
+    assert_eq!(st, StatusCode::CONFLICT, "{reboot_busy}");
+    assert!(
+        reboot_busy["error"]
+            .as_str()
+            .is_some_and(|e| e.contains("download")),
+        "{reboot_busy}"
+    );
+
+    // Deleting the directory currently being downloaded into is still refused.
+    let (status, del_busy) = post_json(
+        &router,
+        "/api/models/delete",
+        &secret,
+        r#"{"dir_name":"slow-model","target":"models","confirm":true}"#,
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{del_busy}");
+
+    // Starting a saved group succeeds while the download is running.
+    let (status, started) = post_json(&router, "/api/groups/glm53f/start", &secret, "").await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{started}");
+    let op = finished(&router, &secret).await;
+    assert_eq!(op["state"], "succeeded", "{op}");
+    wait_for(
+        Duration::from_secs(10),
+        DEFAULT_POLL_INTERVAL,
+        "glm53f serving",
+        || {
+            let serving = app
+                .store
+                .serving_launches()
+                .into_iter()
+                .any(|(n, _)| n == "glm53f");
+            async move { serving.then_some(()) }
+        },
+    )
+    .await;
+
+    // Benchmarking a serving group also succeeds during the download.
+    let (status, bench) = post_json(
+        &router,
+        "/api/benchmark",
+        &secret,
+        r#"{"group":"glm53f","profile":"quick","suites":["smoke"]}"#,
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{bench}");
+    wait_for_json(&router, "/api/benchmark", Some(&secret), |b| {
+        b["current"]["state"] != "running"
+    })
+    .await;
+    assert!(
+        app.catalog.active_download().is_some(),
+        "download should still be running while start/benchmark ran"
+    );
+
+    // Stopping the group succeeds during the download too.
+    let (status, stopped) = post_json(&router, "/api/groups/glm53f/stop", &secret, "{}").await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{stopped}");
+    let op = finished(&router, &secret).await;
+    assert_eq!(op["state"], "succeeded", "{op}");
+
+    // Cleanly finish and cancel the download.
+    std::fs::write(&release_flag, "go").unwrap();
+    let done = wait_for_json(&router, "/api/downloads", Some(&secret), |st| {
+        st["current"]["id"].as_u64() == Some(dl_id) && st["current"]["state"] != "running"
+    })
+    .await;
+    assert_eq!(done["current"]["state"], "succeeded", "{done}");
+    assert!(app.fleet_lease.current().is_none());
+
+    // While an hf upgrade slot is held, starting a new hf download is refused with 409.
+    app.tool_cache.set_tool_upgrading_for_test("hf", true);
+    let (st, busy) = post_json(
+        &router,
+        "/api/downloads",
+        &secret,
+        r#"{"repository":"org/second","revision":"main","mode":"hf","target":"models"}"#,
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT, "{busy}");
+    assert!(
+        busy["error"]
+            .as_str()
+            .is_some_and(|e| e.contains("hf upgrade")),
+        "{busy}"
+    );
+    app.tool_cache.set_tool_upgrading_for_test("hf", false);
+
+    ta.cleanup();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn ignition_build_refuses_checkpoint_dir_while_hf_download_writes_it() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = std::env::temp_dir().join(format!("chaldea-ign-dl-race-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let models_dir = dir.join("models");
+    let recipes_repo = dir.join("recipes");
+    let download_dir = models_dir.join("Still-Downloading");
+    std::fs::create_dir_all(&download_dir).unwrap();
+    std::fs::create_dir_all(models_dir.join("Other-Checkpoint")).unwrap();
+    std::fs::write(models_dir.join("Other-Checkpoint/model.safetensors"), b"ok").unwrap();
+    std::fs::create_dir_all(recipes_repo.join("hyperflare_recipes/recipes/other")).unwrap();
+    std::fs::write(
+        recipes_repo.join("hyperflare_recipes/recipes/other/recipe.py"),
+        r#"
+RECIPE = Recipe(
+    name="other",
+    served_model_name="Other",
+    checkpoints=(
+        Checkpoint(alias="other", repository="org/other", revision="main", stored_bytes=1024, device_bytes=1024),
+    ),
+    context=131072,
+    ranks={1: _c()},
+)
+"#,
+    )
+    .unwrap();
+
+    let ready_flag = dir.join("hf.ready");
+    let release_flag = dir.join("hf.release");
+    let fake_hf = dir.join("fake-hf-race");
+    std::fs::write(
+        &fake_hf,
+        format!(
+            "#!/bin/sh\n\
+             mkdir -p \"$6\"\n\
+             echo partial > \"$6/partial.safetensors\"\n\
+             touch '{}'\n\
+             while [ ! -f '{}' ]; do sleep 0.05; done\n\
+             exit 0\n",
+            ready_flag.display(),
+            release_flag.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&fake_hf, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let local_node = crate::sys::hostname_short();
+    let fake_flare = dir.join("fake-flare.sh");
+    std::fs::write(
+        &fake_flare,
+        format!(
+            "#!/bin/sh\n\
+             if [ \"$1\" = \"orbit\" ] && [ \"$2\" = \"ls\" ]; then\n\
+               echo '{{\"cluster\":\"sparks\",\"saved\":[],\"nodes\":[{{\"name\":\"{node}\",\"reachable\":true,\"groups\":[]}}]}}'\n\
+               exit 0\n\
+             fi\n\
+             exit 0\n",
+            node = local_node
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&fake_flare, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let fake_ignition = dir.join("fake-ignition.sh");
+    std::fs::write(&fake_ignition, "#!/bin/sh\necho exported\nexit 0\n").unwrap();
+    std::fs::set_permissions(&fake_ignition, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let store = Arc::new(Store::new());
+    store.ingest(&crate::flare::Sample {
+        cluster: "sparks".into(),
+        at: 1000,
+        nodes: vec![crate::flare::SampleNode {
+            name: local_node.clone(),
+            reachable: true,
+            error: None,
+            gpus: vec![crate::flare::Gpu {
+                index: 0,
+                name: "GB10".into(),
+                revision: "gb10".into(),
+                memory_total: 128u64 << 30,
+                memory_free: 124u64 << 30,
+                utilization: Some(0),
+                memory_utilization: None,
+                temperature: Some(35),
+                clock_mhz: None,
+                group: None,
+                integrated: Some(true),
+            }],
+            groups: Vec::new(),
+        }],
+    });
+
+    let ta = TestApp::builder("ign-dl-race")
+        .dir(dir.clone())
+        .state_dir(dir.join("state"))
+        .store(store)
+        .flare(Flare::cli(fake_flare, Some("sparks".into()), Vec::new()))
+        .with_config(|cfg| {
+            cfg.catalog.models_dir = models_dir.clone();
+            cfg.catalog.hf_program = fake_hf;
+            cfg.catalog.recipes = vec![crate::config::RecipeSourceConfig {
+                name: "main".into(),
+                repo: None,
+                branch: "main".into(),
+                local_path: Some(recipes_repo.clone()),
+                baseline: Some(true),
+            }];
+            cfg.topology.nodes = vec![local_node.clone()];
+        })
+        .build();
+    ta.app
+        .catalog
+        .ignition
+        .set_bin_override_for_test(fake_ignition);
+    let (app, router, secret) = (ta.app.clone(), ta.router.clone(), ta.key.clone());
+
+    let (st, dl) = post_json(
+        &router,
+        "/api/downloads",
+        &secret,
+        r#"{"repository":"org/model","revision":"main","mode":"hf","target":"models","dir_name":"Still-Downloading"}"#,
+    )
+    .await;
+    assert_eq!(st, StatusCode::ACCEPTED, "{dl}");
+    wait_for(
+        Duration::from_secs(5),
+        DEFAULT_POLL_INTERVAL,
+        "hf download ready",
+        || {
+            let ready = ready_flag.exists();
+            async move { ready.then_some(()) }
+        },
+    )
+    .await;
+
+    // Building from the actively-downloaded directory is refused with 409.
+    let (st, body) = post_json(
+        &router,
+        "/api/catalog/ignition/build",
+        &secret,
+        &format!(
+            r#"{{"node":"{local_node}","model":"{}"}}"#,
+            download_dir.display()
+        ),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT, "{body}");
+    assert!(
+        body["error"]
+            .as_str()
+            .is_some_and(|e| e.contains("still writing")),
+        "{body}"
+    );
+
+    // An unrelated directory remains buildable while the download runs.
+    let (st, ok_body) = post_json(
+        &router,
+        "/api/catalog/ignition/build",
+        &secret,
+        &format!(
+            r#"{{"node":"{local_node}","model":"{}"}}"#,
+            models_dir.join("Other-Checkpoint").display()
+        ),
+    )
+    .await;
+    assert_eq!(st, StatusCode::ACCEPTED, "{ok_body}");
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while std::time::Instant::now() < deadline && !app.catalog.ignition.active_nodes().is_empty() {
+        tokio::time::sleep(DEFAULT_POLL_INTERVAL).await;
+    }
+    std::fs::write(&release_flag, "go").unwrap();
+    let _ = wait_for_json(&router, "/api/downloads", Some(&secret), |s| {
+        s["current"]["state"] != "running"
+    })
+    .await;
+    ta.cleanup();
+}

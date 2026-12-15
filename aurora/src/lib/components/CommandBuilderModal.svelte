@@ -98,15 +98,6 @@
 		return s.startsWith('/') || /^[a-zA-Z0-9._-]+:\/(?!\/)/.test(s);
 	}
 
-	function slugifyGroupName(raw: string): string {
-		return raw
-			.toLowerCase()
-			.replace(/-flare$/i, '')
-			.replace(/[^a-z0-9]+/g, '-')
-			.replace(/^-|-$/g, '')
-			.slice(0, 24);
-	}
-
 	// Initialize form strictly on closed -> open transitions so toggling Spark nodes never resets state.
 	$effect(() => {
 		const isOpen = open;
@@ -180,11 +171,12 @@
 			const seen = new Set<string>();
 
 			for (const item of inv.local_cores_dir?.items ?? []) {
-				if (!seen.has(item.path)) {
-					seen.add(item.path);
+				const targetPath = item.promotable_core_path || item.path;
+				if (!seen.has(targetPath)) {
+					seen.add(targetPath);
 					opts.push({
 						label: item.dir_name,
-						value: item.path,
+						value: targetPath,
 						tier: 'Local NVMe',
 						size: item.bytes ? fmtBytes(item.bytes, 1) : undefined,
 						repo: item.repository
@@ -192,8 +184,9 @@
 				}
 			}
 			for (const item of inv.cold_storage?.items ?? []) {
+				if (item.kind !== 'flare_core') continue;
 				const targetPath = item.promotable_core_path || item.path;
-				if ((item.kind === 'flare_core' || item.promotable_core_path) && !seen.has(targetPath)) {
+				if (!seen.has(targetPath)) {
 					seen.add(targetPath);
 					opts.push({
 						label: item.dir_name,
@@ -234,10 +227,6 @@
 		verifiedNote = `${opt.tier}${opt.size ? ` · ${opt.size}` : ''}`;
 		error = null;
 		void checkCoreTrust(opt.value);
-		if (!name.trim()) {
-			const slug = slugifyGroupName(opt.label);
-			if (slug) name = slug;
-		}
 	}
 
 	async function verifyAndPullReadme() {
@@ -290,11 +279,6 @@
 			}
 			if (typeof flags.lossless_kv_compression === 'string') {
 				kvCodec = flags.lossless_kv_compression;
-			}
-			if (!name.trim()) {
-				const tail = data.repo.repository.split('/').pop() ?? '';
-				const slug = slugifyGroupName(tail);
-				if (slug) name = slug;
 			}
 			verifiedNote = `Verified ${data.repo.repository} · pulled README flags & TP${data.report.suggested_tp ?? selectedNodes.length} placement`;
 			cluster.pushToast('ok', 'Verified repo & populated README flags');

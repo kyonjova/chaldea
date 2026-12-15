@@ -381,21 +381,37 @@ pub fn build_orbit_run(
     // - By default (`read_in_place == false`), keep it unprefixed so Orbit stages the core once
     //   into local NVMe cache (`~/.cache/flare/cores`) rather than streaming over NFS on every start.
     // - When `read_in_place == true`, prefix `<rank0>:` so Orbit reads directly in place from NFS.
+    // Defense-in-depth: if a local core path points at a bare directory containing
+    // `model.safetensors`, resolve it to the file path expected by `flare orbit run`.
     let mut core = raw_core.to_owned();
-    if let (Some(mount), Some(rank0)) = (&topology.shared_models_mount, clean_nodes.first())
+    if raw_core.starts_with('/')
         && !raw_core.contains(':')
-        && raw_core.starts_with('/')
+        && let Ok(meta) = std::fs::metadata(raw_core)
+        && meta.is_dir()
+    {
+        let candidate = std::path::Path::new(raw_core).join("model.safetensors");
+        if candidate.is_file() {
+            core = candidate.to_string_lossy().into_owned();
+            warnings.push(format!(
+                "resolved local core directory {raw_core} to {}",
+                core
+            ));
+        }
+    }
+    if let (Some(mount), Some(rank0)) = (&topology.shared_models_mount, clean_nodes.first())
+        && !core.contains(':')
+        && core.starts_with('/')
     {
         let mount_str = mount.to_string_lossy();
         let mount_prefix = mount_str.trim_end_matches('/');
         if !mount_prefix.is_empty()
-            && (raw_core == mount_prefix
-                || raw_core
+            && (core == mount_prefix
+                || core
                     .strip_prefix(mount_prefix)
                     .is_some_and(|rest| rest.starts_with('/')))
         {
             if spec.read_in_place {
-                core = format!("{rank0}:{raw_core}");
+                core = format!("{rank0}:{core}");
                 warnings.push(format!(
                     "read_in_place=true: {rank0} will read directly from {mount_prefix} (no local NVMe caching); pre-stage with POST /api/cores/push for full NVMe/Engram speed"
                 ));
@@ -693,6 +709,45 @@ fn validate_and_append_extra_args(extra: &[String], args: &mut Vec<String>) -> R
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn build_orbit_run_resolves_bare_local_core_directory_to_model_safetensors() {
+        let root = std::env::temp_dir().join(format!(
+            "chaldea-topology-dir-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let core_dir = root.join("local-core");
+        std::fs::create_dir_all(&core_dir).unwrap();
+        std::fs::write(core_dir.join("model.safetensors"), b"weights").unwrap();
+
+        let topology = TopologyConfig::default();
+        let spec = OrbitRunSpec {
+            core: core_dir.display().to_string(),
+            nodes: vec!["spark-0".into()],
+            dry_run: true,
+            ..OrbitRunSpec::default()
+        };
+        let built = build_orbit_run(&spec, None, &topology).unwrap();
+        assert_eq!(
+            built.args[0],
+            core_dir.join("model.safetensors").display().to_string()
+        );
+        // An ordinary file path is kept as-is.
+        let file_spec = OrbitRunSpec {
+            core: core_dir.join("model.safetensors").display().to_string(),
+            nodes: vec!["spark-0".into()],
+            dry_run: true,
+            ..OrbitRunSpec::default()
+        };
+        let built_file = build_orbit_run(&file_spec, None, &topology).unwrap();
+        assert_eq!(built_file.args[0], file_spec.core);
+        let _ = std::fs::remove_dir_all(&root);
+    }
 
     #[test]
     fn extra_args_rejects_orbit_config_and_info_flags() {

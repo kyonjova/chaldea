@@ -1,5 +1,7 @@
 <script lang="ts">
 	import { onDestroy, onMount } from 'svelte';
+	import { page } from '$app/state';
+	import { afterNavigate } from '$app/navigation';
 	import { Flame, RefreshCw, Search } from '@lucide/svelte';
 	import { apiPost, fetchJsonOrNull } from '$lib/api';
 	import ModalShell from '$lib/components/ModalShell.svelte';
@@ -13,13 +15,12 @@
 	import IgnitionValidatorCard from '$lib/components/catalog/IgnitionValidatorCard.svelte';
 	import RecipesTab from '$lib/components/catalog/RecipesTab.svelte';
 	import { fmtBytes } from '$lib/format';
-	import { subscribeJobStream, subscribeMultiJobStream, type SseHandle } from '$lib/sse';
+	import { subscribeMultiJobStream, type SseHandle } from '$lib/sse';
 	import { cluster } from '$lib/stores/cluster.svelte';
 	import type {
 		CoreCatalogResponse,
 		DeleteDryRunPreview,
 		DownloadJob,
-		DownloadsResponse,
 		IgnitionJob,
 		IgnitionNodeCandidate,
 		IgnitionStatusResponse,
@@ -42,7 +43,6 @@
 	let recipePageSize = $state(15);
 	let coresData = $state<CoreCatalogResponse | null>(null);
 	let recipesData = $state<RecipeCatalogResponse | null>(null);
-	let downloadsData = $state<DownloadsResponse | null>(null);
 	let ignitionData = $state<IgnitionStatusResponse | null>(null);
 	let inventoryData = $state<StorageInventoryResponse | null>(null);
 	let loading = $state(true);
@@ -76,11 +76,21 @@
 	let relocatePreviewLoading = $state(false);
 	let relocatePreviewSeq = 0;
 
-	let dlEs: SseHandle | null = null;
 	let ignEs: SseHandle | null = null;
+	let showDlRawLog = $state(false);
 
-	let currentDl = $derived(downloadsData?.current ?? null);
+	let currentDl = $derived(cluster.activeDownload);
 	let dlRunning = $derived(currentDl?.state === 'running');
+
+	// Refresh catalog history/state once per completed download (toast handled by cluster store).
+	let seenDownloadFinishSeq = cluster.downloadFinishSeq;
+	$effect(() => {
+		const finishedSeq = cluster.downloadFinishSeq;
+		if (finishedSeq !== seenDownloadFinishSeq) {
+			seenDownloadFinishSeq = finishedSeq;
+			void loadAll(false, false);
+		}
+	});
 	let activeIgns = $derived(
 		(ignitionData?.active ?? (ignitionData?.current?.state === 'running' ? [ignitionData.current] : [])).filter(
 			(j) => j.state === 'running'
@@ -203,15 +213,19 @@
 		recipePage = 1;
 	});
 
+	function syncTabFromUrl() {
+		const wanted = page.url.searchParams.get('tab');
+		if (wanted === 'downloads' || wanted === 'cores' || wanted === 'recipes') tab = wanted;
+	}
+
+	afterNavigate(() => syncTabFromUrl());
+
 	onMount(() => {
 		void loadAll(false);
-		connectDownloadStream();
 		connectIgnitionStream();
 	});
 
 	onDestroy(() => {
-		dlEs?.close();
-		dlEs = null;
 		ignEs?.close();
 		ignEs = null;
 	});
@@ -243,10 +257,10 @@
 		const qs = refresh ? '?refresh=1' : '';
 		const ignSeq = includeIgnition ? ++ignRefreshSeq : -1;
 		try {
-			const [cData, rData, dData, iData, ignData] = await Promise.all([
+			void cluster.refreshDownloads();
+			const [cData, rData, iData, ignData] = await Promise.all([
 				fetchJsonOrNull<CoreCatalogResponse>(`/api/catalog/cores${qs}`),
 				fetchJsonOrNull<RecipeCatalogResponse>(`/api/catalog/recipes${qs}`),
-				fetchJsonOrNull<DownloadsResponse>('/api/downloads'),
 				fetchJsonOrNull<StorageInventoryResponse>('/api/catalog/inventory'),
 				includeIgnition
 					? fetchJsonOrNull<IgnitionStatusResponse>('/api/catalog/ignition')
@@ -254,7 +268,6 @@
 			]);
 			if (cData) coresData = cData;
 			if (rData) recipesData = rData;
-			if (dData) downloadsData = dData;
 			if (iData) inventoryData = iData;
 			if (ignData && ignSeq === ignRefreshSeq) applyIgnitionSnapshot(ignData);
 			const peers = cluster.sortedNodes.map(([n]) => n).slice(1);
@@ -326,11 +339,7 @@
 			}
 			const data = res.data;
 			if (data.job) {
-				downloadsData = {
-					models_dir: downloadsData?.models_dir ?? '/mnt/models',
-					current: data.job,
-					history: downloadsData?.history ?? []
-				};
+				cluster.reconcileDownload(data.job);
 				cluster.pushToast(
 					'ok',
 					`Relocate started (job #${data.job.id}) → ${data.new_core_ref || data.new_path || req.destination}`
@@ -346,33 +355,6 @@
 		} finally {
 			relocatingDir = null;
 		}
-	}
-
-	function connectDownloadStream() {
-		dlEs?.close();
-		dlEs = subscribeJobStream<DownloadJob>({
-			url: '/api/downloads/stream',
-			maxLines: 300,
-			getJob: () => downloadsData?.current ?? null,
-			setJob: (job) => {
-				downloadsData = {
-					models_dir: downloadsData?.models_dir ?? '/mnt/models',
-					current: job,
-					history: downloadsData?.history ?? []
-				};
-			},
-			beforeReconnect: () => cluster.ensureSessionAlive(),
-			onState: (job, prev) => {
-				if (prev?.state === 'running' && job.state !== 'running') {
-					void loadAll(false);
-					const verb = job.mode === 'relocate' ? 'Relocate' : 'Download';
-					cluster.pushToast(
-						job.state === 'succeeded' ? 'ok' : job.state === 'cancelled' ? 'warn' : 'err',
-						`${verb} ${job.repository} ${job.state}`
-					);
-				}
-			}
-		});
 	}
 
 	function reconcileIgnitionNodes(
@@ -496,11 +478,7 @@
 			return;
 		}
 		if (res.data.job) {
-			downloadsData = {
-				models_dir: downloadsData?.models_dir ?? '/mnt/models',
-				current: res.data.job,
-				history: downloadsData?.history ?? []
-			};
+			cluster.reconcileDownload(res.data.job);
 		}
 		tab = 'downloads';
 		cluster.pushToast('ok', `Started download: ${payload.repository}@${payload.revision}`);
@@ -802,6 +780,7 @@
 			{relocatingDir}
 			{currentDl}
 			{dlRunning}
+			bind:showRawLog={showDlRawLog}
 			onRelocate={openRelocateModal}
 			onCancelDownload={cancelDownload}
 		/>

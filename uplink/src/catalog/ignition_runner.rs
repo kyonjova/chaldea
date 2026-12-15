@@ -624,20 +624,6 @@ pub struct IgnitionHelpResponse {
 
 // ---- Unified Local & Peer SSH Execution (`run_on_spark`) ---------------------------------------
 
-fn expand_tilde_local(raw: &str) -> PathBuf {
-    if raw == "~"
-        && let Some(home) = crate::util::home_dir_opt()
-    {
-        return home;
-    }
-    if let Some(rest) = raw.strip_prefix("~/")
-        && let Some(home) = crate::util::home_dir_opt()
-    {
-        return home.join(rest);
-    }
-    PathBuf::from(raw)
-}
-
 fn recipes_dir_for_kind(app: &App, kind: IgnitionKind) -> String {
     let settings = app.flare_update.settings();
     match kind {
@@ -657,7 +643,7 @@ fn resolve_local_ignition_binary(app: &App, kind: IgnitionKind) -> PathBuf {
             return local_bin;
         }
     }
-    let venv_bin = expand_tilde_local(&recipes_dir_for_kind(app, kind))
+    let venv_bin = crate::util::expand_tilde_path(Path::new(&recipes_dir_for_kind(app, kind)))
         .join(".venv/bin")
         .join(bin);
     if venv_bin.is_file() {
@@ -1156,6 +1142,36 @@ pub async fn start_ignition_build(
 
     let rank0_node = target_nodes[0].clone();
     let rank0_is_controller = crate::sys::is_local_node(&rank0_node);
+
+    // Refuse to build from a checkpoint that a running download is still writing into, or on
+    // the controller while a local `flare download` job is active. The transient gate lease
+    // serializes this check with `start_download`'s own Ignition guard.
+    if let Some(active) = app.catalog.active_download() {
+        match active.mode {
+            crate::catalog::DownloadMode::Hf => {
+                let model_path = Path::new(req.spec.model.trim());
+                let target_dir = &active.target_dir;
+                if super::paths_overlap(model_path, target_dir).await {
+                    return Err(CatalogError::Conflict(format!(
+                        "cannot start Ignition build from '{}' while download job {} ({}) is still writing to '{}'",
+                        req.spec.model.trim(),
+                        active.id,
+                        active.repository,
+                        target_dir.display()
+                    )));
+                }
+            }
+            crate::catalog::DownloadMode::Flare
+                if target_nodes.iter().any(|n| crate::sys::is_local_node(n)) =>
+            {
+                return Err(CatalogError::Conflict(format!(
+                    "cannot start Ignition build on the controller while flare download job {} ({}) is active",
+                    active.id, active.repository
+                )));
+            }
+            _ => {}
+        }
+    }
 
     if model_is_abs && !rank0_is_controller && !models_dir_shared {
         return Err(CatalogError::BadRequest(format!(

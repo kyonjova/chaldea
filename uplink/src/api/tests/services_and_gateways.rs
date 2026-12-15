@@ -1458,3 +1458,66 @@ async fn tcp_service_dynamic_registration_legacy_deser_and_start_stop_lifecycle(
     daemon_task.abort();
     ta.cleanup();
 }
+
+#[tokio::test]
+async fn companion_tool_upgrade_routes_enforce_admin_and_allowlisted_errors() {
+    let dir = temp_test_dir("api-tool-upgrade");
+    let ta = TestApp::builder("api-tool-upgrade")
+        .dir(dir)
+        .with_rbac_keys()
+        .with_config(|c| {
+            c.tools = vec![
+                crate::config::ToolEntry {
+                    name: "hf".into(),
+                    program: None,
+                    version_args: None,
+                    description: None,
+                    check: None,
+                    repo: None,
+                    package: None,
+                    install_hint: None,
+                    enabled: Some(false),
+                },
+                crate::config::ToolEntry {
+                    name: "astrolabe".into(),
+                    program: None,
+                    version_args: None,
+                    description: None,
+                    check: None,
+                    repo: None,
+                    package: None,
+                    install_hint: None,
+                    enabled: Some(false),
+                },
+            ];
+        })
+        .build();
+    let (read_secret, ctrl_secret, admin_secret) = (
+        ta.key("read").to_owned(),
+        ta.key("control").to_owned(),
+        ta.key("admin").to_owned(),
+    );
+
+    let (st, _) = post_json(&ta.router, "/api/tools/hf/upgrade", &read_secret, "").await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+    let (st, _) = post_json(&ta.router, "/api/tools/astrolabe/upgrade", &ctrl_secret, "").await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+
+    // Tools outside the allowlisted upgrade endpoints have no route.
+    let (st, body) = post_json(&ta.router, "/api/tools/flare/upgrade", &admin_secret, "").await;
+    assert_eq!(st, StatusCode::NOT_FOUND, "{body}");
+
+    // Admin calls reach the handlers and return documented errors (disabled tool -> 400).
+    for path in ["/api/tools/hf/upgrade", "/api/tools/astrolabe/upgrade"] {
+        let (st, body) = post_json(&ta.router, path, &admin_secret, "").await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "{path}: {body}");
+        assert!(
+            body["error"]
+                .as_str()
+                .is_some_and(|e| e.contains("disabled or unknown")),
+            "{path}: {body}"
+        );
+    }
+
+    ta.cleanup();
+}

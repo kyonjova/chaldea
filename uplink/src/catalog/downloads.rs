@@ -72,6 +72,18 @@ impl CatalogState {
         self.downloads.snapshot()
     }
 
+    /// Return the currently running download/staging job, if any.
+    pub fn active_download(&self) -> Option<DownloadJob> {
+        let (current, _) = self.download_snapshot();
+        current.filter(|j| j.state == DownloadState::Running)
+    }
+
+    /// True while a controller `hf download` job is running.
+    pub fn active_hf_download(&self) -> bool {
+        self.active_download()
+            .is_some_and(|job| job.mode == DownloadMode::Hf)
+    }
+
     pub fn subscribe_downloads(&self) -> broadcast::Receiver<DownloadEvent> {
         self.downloads.subscribe()
     }
@@ -214,6 +226,49 @@ pub async fn start_download(
     } else {
         base_dir.join(&dir_name)
     };
+    // Hold a transient lease across job publication so maintenance, Down Fleet, benchmarks,
+    // and HyperFlare updates cannot race a download start; the lease is released as soon as the
+    // job is published. Controller-only downloads then run without blocking start/stop/hotswap.
+    let gate_lease = app
+        .fleet_lease
+        .try_acquire("download", format!("starting download {}", req.repository))
+        .map_err(|h| {
+            CatalogError::Conflict(format!("fleet is busy: {} ({})", h.owner, h.reason))
+        })?;
+    if mode == DownloadMode::Hf && app.tool_cache.is_tool_upgrading("hf") {
+        return Err(CatalogError::Conflict(
+            "cannot start hf download while an hf upgrade is in progress".to_owned(),
+        ));
+    }
+    // Overlap checks run before `begin` while the transient gate lease blocks Ignition starts,
+    // keeping blocking filesystem canonicalization out of the downloads mutex.
+    for ign in app.catalog.ignition.active_jobs() {
+        if mode == DownloadMode::Flare
+            && ign
+                .effective_nodes()
+                .iter()
+                .any(|n| crate::sys::is_local_node(n))
+        {
+            return Err(CatalogError::Conflict(format!(
+                "cannot run flare download on controller while Ignition build #{} is active there",
+                ign.id
+            )));
+        }
+        if mode == DownloadMode::Hf
+            && super::paths_overlap(Path::new(&ign.model), &target_dir).await
+        {
+            return Err(CatalogError::Conflict(format!(
+                "cannot download into '{}': Ignition build #{} on '{}' is reading from it",
+                target_dir.display(),
+                ign.id,
+                ign.node
+            )));
+        }
+    }
+    // Controller-only `hf download` and local `flare download` do not touch the RDMA fabric, so
+    // they do not hold the global `FleetLease`; start/stop/switch/hotswap and benchmarks remain
+    // available while a download writes to local disk. Fabric-saturating `flare orbit push` and
+    // `relocate` still acquire it for the job lifetime.
     let (job, cancel_rx) = app.catalog.downloads.begin(
         |cur| {
             format!(
@@ -222,33 +277,6 @@ pub async fn start_download(
             )
         },
         |id| {
-            let lease = app
-                .fleet_lease
-                .try_acquire("download", format!("download {}", req.repository))
-                .map_err(|h| {
-                    CatalogError::Conflict(format!("fleet is busy: {} ({})", h.owner, h.reason))
-                })?;
-            for ign in app.catalog.ignition.active_jobs() {
-                if mode == DownloadMode::Flare
-                    && ign.effective_nodes().iter().any(|n| crate::sys::is_local_node(n))
-                {
-                    return Err(CatalogError::Conflict(format!(
-                        "cannot run flare download on controller while Ignition build #{} is active there",
-                        ign.id
-                    )));
-                }
-                if mode == DownloadMode::Hf {
-                    let ign_path = Path::new(&ign.model);
-                    if ign_path == target_dir || ign_path.starts_with(&target_dir) {
-                        return Err(CatalogError::Conflict(format!(
-                            "cannot download into '{}': Ignition build #{} on '{}' is reading from it",
-                            target_dir.display(),
-                            ign.id,
-                            ign.node
-                        )));
-                    }
-                }
-            }
             Ok((
                 DownloadJob {
                     id,
@@ -271,10 +299,11 @@ pub async fn start_download(
                     error: None,
                     log: Vec::new(),
                 },
-                Some(lease),
+                None,
             ))
         },
     )?;
+    drop(gate_lease);
     audit_catalog(
         app,
         "download_requested",
@@ -370,6 +399,12 @@ pub async fn start_core_push(
         .iter()
         .map(|w| format!("[chaldea warning] {w}"))
         .collect();
+    let lease = app
+        .fleet_lease
+        .try_acquire("download", format!("orbit push {raw_core}"))
+        .map_err(|h| {
+            CatalogError::Conflict(format!("fleet is busy: {} ({})", h.owner, h.reason))
+        })?;
     let (job, cancel_rx) = app.catalog.downloads.begin(
         |cur| {
             format!(
@@ -378,12 +413,6 @@ pub async fn start_core_push(
             )
         },
         |id| {
-            let lease = app
-                .fleet_lease
-                .try_acquire("download", format!("orbit push {raw_core}"))
-                .map_err(|h| {
-                    CatalogError::Conflict(format!("fleet is busy: {} ({})", h.owner, h.reason))
-                })?;
             for ign_node in app.catalog.ignition.active_nodes() {
                 if clean_nodes
                     .iter()
@@ -668,9 +697,7 @@ pub async fn delete_local_model(
     }
 
     // Refuse if an active download is writing to this directory.
-    if let (Some(cur), _) = app.catalog.download_snapshot()
-        && cur.state == DownloadState::Running
-    {
+    if let Some(cur) = app.catalog.active_download() {
         let same_slot = cur.target == target_kind && cur.dir_name == req.dir_name;
         let same_canon = tokio::fs::canonicalize(&cur.target_dir)
             .await
@@ -745,6 +772,12 @@ pub async fn delete_local_model(
             warnings.push(format!(
                 "fleet is currently busy: {} ({}); confirm will be blocked until it finishes",
                 holder.owner, holder.reason
+            ));
+        }
+        if let Some(job) = app.catalog.active_download() {
+            warnings.push(format!(
+                "download/push job {} ({}) is currently running; delete/relocate of its target directory is blocked until it finishes",
+                job.id, job.repository
             ));
         }
         if preview.truncated {

@@ -87,6 +87,13 @@ validate_sha() {
   fi
 }
 
+normalize_git_url() {
+  local u="$1"
+  u="${u%/}"
+  u="${u%.git}"
+  printf '%s\n' "$u"
+}
+
 sync_git_repo() {
   local label="$1" dir="$2" url="$3" branch="$4" pinned_sha="$5" clean_dirty="$6"
   if ! git -C "$dir" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
@@ -108,23 +115,44 @@ sync_git_repo() {
     fi
   fi
 
-  if git -C "$dir" remote get-url chaldea-target >/dev/null 2>&1; then
-    git -C "$dir" remote set-url chaldea-target "$url"
+  # When the target URL matches the repo's `origin`, fetch from `origin` so `git status`
+  # stays cleanly synced with `origin/<branch>`; reserve `chaldea-target` for fork overrides.
+  local fetch_remote="chaldea-target"
+  local origin_url=""
+  if origin_url="$(git -C "$dir" remote get-url origin 2>/dev/null)"; then
+    if [ "$(normalize_git_url "$origin_url")" = "$(normalize_git_url "$url")" ]; then
+      fetch_remote="origin"
+    fi
+  fi
+  if [ "$fetch_remote" = "chaldea-target" ]; then
+    if git -C "$dir" remote get-url chaldea-target >/dev/null 2>&1; then
+      git -C "$dir" remote set-url chaldea-target "$url"
+    else
+      git -C "$dir" remote add chaldea-target "$url"
+    fi
   else
-    git -C "$dir" remote add chaldea-target "$url"
+    # Single-branch clones only fetch the originally cloned branch; widen origin's refspec so
+    # `--track origin/<branch>` and `--set-upstream-to` work for other branches too. Skip when
+    # the configured fetch refspec already covers the branch so repeated runs are idempotent.
+    if ! git -C "$dir" config --get-all remote.origin.fetch 2>/dev/null \
+        | grep -qxF -e "+refs/heads/*:refs/remotes/origin/*" \
+                    -e "+refs/heads/$branch:refs/remotes/origin/$branch"; then
+      git -C "$dir" remote set-branches --add origin "$branch"
+    fi
   fi
 
-  echo "[flare-update] === Fetching $label ($url @ $branch) ==="
-  git -C "$dir" fetch --prune chaldea-target "$branch"
+  echo "[flare-update] === Fetching $label ($url @ $branch) via $fetch_remote ==="
+  git -C "$dir" fetch --prune "$fetch_remote" "+refs/heads/$branch:refs/remotes/$fetch_remote/$branch"
 
   if [ -n "$pinned_sha" ]; then
     if ! git -C "$dir" cat-file -e "${pinned_sha}^{commit}" 2>/dev/null; then
-      git -C "$dir" fetch chaldea-target "$pinned_sha"
+      git -C "$dir" fetch "$fetch_remote" "$pinned_sha"
     fi
     echo "[flare-update] checking out pinned $label commit $pinned_sha on branch $branch"
     git -C "$dir" switch -C "$branch" "$pinned_sha"
+    git -C "$dir" branch --set-upstream-to="$fetch_remote/$branch" "$branch" >/dev/null 2>&1 || true
   else
-    git -C "$dir" switch -C "$branch" --track "chaldea-target/$branch"
+    git -C "$dir" switch -C "$branch" --track "$fetch_remote/$branch"
   fi
 }
 

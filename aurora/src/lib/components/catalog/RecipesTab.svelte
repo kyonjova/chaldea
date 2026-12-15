@@ -1,7 +1,8 @@
 <script lang="ts">
-	import { Copy, Download, Flame, GitBranch, Trash2 } from '@lucide/svelte';
+	import { Copy, Download, ExternalLink, Flame, GitBranch, Trash2 } from '@lucide/svelte';
 	import StatusBadge from '$lib/components/StatusBadge.svelte';
 	import { fmtBytes } from '$lib/format';
+	import { hfRepoUrl } from '$lib/hf';
 	import { cluster } from '$lib/stores/cluster.svelte';
 	import type { RecipeCatalogItem } from '$lib/types';
 	import type { DownloadRequest } from './CoreInspectorCard.svelte';
@@ -32,6 +33,7 @@
 <!-- TAB 2: Ignition Recipes -->
 <div class="grid min-w-0 gap-3">
 	{#each recipes as r (`${r.source_name}:${r.recipe}:${r.alias}`)}
+		{@const repoUrl = hfRepoUrl(r.repository)}
 		<article class="cockpit-card flex min-w-0 flex-col justify-between gap-3 overflow-hidden p-3.5 sm:flex-row sm:items-center sm:p-4">
 			<div class="min-w-0 space-y-1">
 				<div class="flex flex-wrap items-center gap-2">
@@ -58,7 +60,23 @@
 					</StatusBadge>
 				</div>
 				<div class="flex flex-wrap gap-3 font-mono text-[11px]" style="color: var(--c-muted)">
-					<span>{r.repository}@{r.revision}</span>
+					<span>
+						{#if repoUrl}
+							<a
+								href={repoUrl}
+								target="_blank"
+								rel="noopener noreferrer"
+								class="inline-flex items-center gap-1 transition hover:underline"
+								style="color: var(--c-subtext)"
+								title="Open model card on Hugging Face"
+							>
+								<span>{r.repository}</span>
+								<ExternalLink class="h-3 w-3 shrink-0 opacity-60" style="color: var(--c-cyan)" />
+							</a>
+						{:else}
+							{r.repository}
+						{/if}@{r.revision}
+					</span>
 					{#if r.stored_bytes}<span>Disk {fmtBytes(r.stored_bytes, 1)}</span>{/if}
 					{#if r.device_bytes}<span>VRAM {fmtBytes(r.device_bytes, 1)}</span>{/if}
 					{#if r.tp_sizes.length > 0}<span>TP {r.tp_sizes.join('/')}</span>{/if}

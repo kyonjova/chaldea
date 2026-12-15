@@ -258,12 +258,39 @@ async fn fetch_https_bytes(
     Ok(out)
 }
 
+/// Verify that an existing install destination is owned by the current effective UID before
+/// overwriting it, refusing to replace a binary owned by another user/UID.
+fn verify_install_dest_ownership(install_dest: &Path, euid: u32) -> Result<(), Failure> {
+    use std::os::unix::fs::MetadataExt;
+    match fs::metadata(install_dest) {
+        Ok(meta) if meta.uid() != euid => Err(format!(
+            "refusing to overwrite {}: owned by uid {}, current euid is {}",
+            install_dest.display(),
+            meta.uid(),
+            euid
+        )
+        .into()),
+        Ok(_) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(format!(
+            "cannot inspect existing install target {}: {e}",
+            install_dest.display()
+        )
+        .into()),
+    }
+}
+
+fn current_euid() -> u32 {
+    unsafe { libc::geteuid() }
+}
+
 fn finish_install(
     config_dir: &Path,
     install_dest: &Path,
     bin_bytes: &[u8],
     no_restart: bool,
 ) -> Result<(), Failure> {
+    verify_install_dest_ownership(install_dest, current_euid())?;
     // Atomic O_EXCL sibling write + 0755 + rename so replacing a running binary never hits ETXTBSY.
     crate::config::write_atomic_bytes_mode(install_dest, bin_bytes, 0o755, false)
         .map_err(|e| format!("failed installing {}: {e}", install_dest.display()))?;
@@ -303,6 +330,18 @@ fn finish_install(
     Ok(())
 }
 
+/// Whether a git-mode update must verify ownership of the install destination before touching
+/// the checkout: any pending upstream commits or any build/install (force or version mismatch).
+/// The only skip is the true no-op case where the checkout is already at upstream and the
+/// installed binary already matches HEAD.
+fn git_update_requires_ownership_check(
+    head_full: &str,
+    upstream: &str,
+    version_noop: bool,
+) -> bool {
+    head_full != upstream || !version_noop
+}
+
 fn run_git_update(config_dir: &Path, repo: &Path, args: &UpdateArgs) -> Result<(), Failure> {
     let before_sha = git_output(repo, &["rev-parse", "--short", "HEAD"])?;
     println!("Chaldea repo: {} (HEAD {})", repo.display(), before_sha);
@@ -315,25 +354,46 @@ fn run_git_update(config_dir: &Path, repo: &Path, args: &UpdateArgs) -> Result<(
         );
     }
 
+    let install_dest = resolve_install_target(Some(repo));
+    let current_ver = env!("CHALDEA_VERSION");
+    let is_version_noop = |sha: &str| !args.force && current_ver.contains(sha);
+
     let after_sha = if dirty {
         println!("Working tree is dirty (--allow-dirty); skipping git pull.");
+        verify_install_dest_ownership(&install_dest, current_euid())?;
         before_sha.clone()
     } else {
-        println!("Fetching & pulling latest from origin...");
-        let status = std::process::Command::new("git")
+        println!("Fetching latest from origin...");
+        let fetch = std::process::Command::new("git")
             .arg("-C")
             .arg(repo)
-            .args(["pull", "--ff-only"])
+            .args(["fetch", "--quiet"])
             .status()?;
-        if !status.success() {
-            return Err("git pull --ff-only failed".into());
+        if !fetch.success() {
+            return Err("git fetch failed".into());
+        }
+        let upstream = git_output(repo, &["rev-parse", "@{u}"])?;
+        let head_full = git_output(repo, &["rev-parse", "HEAD"])?;
+        let version_noop = is_version_noop(&before_sha);
+        // Refuse a foreign-owned destination before advancing the checkout, except for the
+        // true no-op case (already at upstream and already installed at that version).
+        if git_update_requires_ownership_check(&head_full, &upstream, version_noop) {
+            verify_install_dest_ownership(&install_dest, current_euid())?;
+        }
+        if head_full != upstream {
+            let merge = std::process::Command::new("git")
+                .arg("-C")
+                .arg(repo)
+                .args(["merge", "--ff-only", "@{u}"])
+                .status()?;
+            if !merge.success() {
+                return Err("git merge --ff-only failed".into());
+            }
         }
         git_output(repo, &["rev-parse", "--short", "HEAD"])?
     };
 
-    let install_dest = resolve_install_target(Some(repo));
-    let current_ver = env!("CHALDEA_VERSION");
-    if !dirty && !args.force && before_sha == after_sha && current_ver.contains(&after_sha) {
+    if !dirty && before_sha == after_sha && is_version_noop(&after_sha) {
         println!("Already up to date at {after_sha} (pass `--force` to rebuild anyway).");
         let _ = std::process::Command::new(&install_dest)
             .arg("--version")
@@ -401,6 +461,7 @@ fn run_release_update(config_dir: &Path, args: &UpdateArgs) -> Result<(), Failur
         .build()
         .map_err(|e| format!("failed to initialize HTTPS client: {e}"))?;
 
+    let install_dest = resolve_install_target(None);
     let (release_tag, tarball_bytes, expected_sha, tarball_name) = rt.block_on(async {
         let meta_bytes = fetch_https_bytes(&client, &api_url, MAX_RELEASE_METADATA_BYTES).await?;
         let release: GitHubRelease = serde_json::from_slice(&meta_bytes)
@@ -409,6 +470,7 @@ fn run_release_update(config_dir: &Path, args: &UpdateArgs) -> Result<(), Failur
         if !args.force && is_same_release_version(env!("CARGO_PKG_VERSION"), &tag) {
             return Ok::<_, Failure>((tag, Vec::new(), String::new(), String::new()));
         }
+        verify_install_dest_ownership(&install_dest, current_euid())?;
         let tarball_name = format!("chaldea-{tag}-{arch}.tar.gz");
         let sha_name = format!("{tarball_name}.sha256");
 
@@ -454,7 +516,6 @@ fn run_release_update(config_dir: &Path, args: &UpdateArgs) -> Result<(), Failur
         Ok((tag, tarball_bytes, expected_sha, tarball_name))
     })?;
 
-    let install_dest = resolve_install_target(None);
     if tarball_bytes.is_empty() {
         println!(
             "Already up to date at {release_tag} (pass `--force` to re-download and reinstall)."
@@ -661,5 +722,34 @@ mod tests {
         assert!(existing.contains("non-destructive"));
 
         let _ = fs::remove_dir_all(&dir);
+    }
+    #[test]
+    fn install_ownership_guard_refuses_foreign_uid_and_allows_owned_or_missing() {
+        use std::os::unix::fs::MetadataExt;
+        let dir =
+            std::env::temp_dir().join(format!("chaldea-self-update-uid-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let dest = dir.join("chaldea");
+        // Missing destination is allowed (first install).
+        let euid = unsafe { libc::geteuid() };
+        assert!(verify_install_dest_ownership(&dest, euid).is_ok());
+
+        fs::write(&dest, b"binary").unwrap();
+        let actual_uid = fs::metadata(&dest).unwrap().uid();
+        assert!(verify_install_dest_ownership(&dest, actual_uid).is_ok());
+        let foreign_uid = actual_uid.wrapping_add(1);
+        let err = verify_install_dest_ownership(&dest, foreign_uid)
+            .expect_err("foreign-owned destination must be refused");
+        assert!(err.to_string().contains("refusing to overwrite"), "{err}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn git_update_ownership_check_precedes_checkout_changes_but_allows_true_noop() {
+        assert!(!git_update_requires_ownership_check("abc", "abc", true));
+        assert!(git_update_requires_ownership_check("abc", "abc", false));
+        assert!(git_update_requires_ownership_check("abc", "def", true));
+        assert!(git_update_requires_ownership_check("abc", "def", false));
     }
 }

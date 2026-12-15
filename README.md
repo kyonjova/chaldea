@@ -21,14 +21,14 @@ the fleet on UPS battery events; and keep every node updated safely.
   **`chaldea top`** Corona-inspired terminal cockpit (4-Spark ultra-compact
   layout, `[v]` multi-node services modal, `[d]` graceful drain, `[VIDEO]` /
   `[DIFFUSION]` / `[OMNI]` telemetry, UPS wall-power header pill, `!RDMA DOWN`,
-  `!RDMA ERR/RETX`, and `OOM (137)` alerts). **255 Rust tests passing.**
+  `!RDMA ERR/RETX`, and `OOM (137)` alerts). **272 Rust tests passing.**
 - **`aurora/`** — Responsive desktop & mobile web dashboard (**2.3 MiB**
   production `adapter-node` bundle stripped of source maps / **4.6 MiB** with
   source maps; SvelteKit + Tailwind CSS v4 + uPlot, multi-arch `linux/arm64` +
   `linux/amd64` Docker Compose & GHCR ready) backed by Uplink's HTTP & SSE API
   with first-run single-admin auth, dry-run confirmation previews, stacked
   parallel Ignition build cards, Down Fleet bar, and optional server-side NUT
-  UPS power controls. **21 Aurora tests passing.**
+  UPS power controls. **29 Aurora tests passing.**
 
 ---
 
@@ -162,7 +162,25 @@ To try `chaldea top` without a cluster, run `chaldea top --demo`.
 | Uplink daemon RSS — active (`VmRSS` / `RssAnon`) | 11.7 MiB / 1.5 MiB (5 threads) | Measured single run (`11,936 kB` / `1,540 kB`), 2 SSE subscribers + 2 Hz API polling |
 | Uplink daemon RSS — 4-Spark GB10 ring, 1 h history | ~20–28 MiB steady-state RSS | Estimated from 1 h ring capacity + `RssFile` (**unmeasured on Spark hardware**) |
 | Aurora production bundle (`aurora/build`) | 2.3 MiB stripped / 4.6 MiB with `.map` | Measured `pnpm --dir aurora build` (`2,444,957 B` Docker image / `4,872,016 B` total) |
-| Automated tests (`uplink` + `aurora`) | 255 Rust + 21 Aurora tests | Measured via `cargo test` & `pnpm --dir aurora test` |
+| Automated tests (`uplink` + `aurora`) | 272 Rust + 29 Aurora tests | Measured via `cargo test` & `pnpm --dir aurora test` |
+
+### Hardware Verification Status
+
+Features validated live on a physical 4-node DGX Spark GB10 ring: core Uplink
+control/topology, TLS, 4-node NVML/SSH/RDMA telemetry, passwordless cache purge,
+TP4 launch plus live Engram/MTP Prometheus + ping + busy-stop/graceful-drain
+guards, unified `:7979` OpenAI router + on-demand hotswap/idle auto-unload /
+gateway hook, ComfyUI auxiliary service lifecycle, `astrolabe` `0.1.6` `smoke` +
+`speed-bench`, `/api/tools?check_updates=1`, HTTPS `/api/services`, memory-aware
+`/api/catalog/cores/inspect`, `chaldea doctor --fix`, and the `chaldea top`
+terminal cockpit.
+
+Unit/integration-tested features still awaiting a live hardware run:
+**Ignition Core Builder** (single-node, multi-node `TP > 1`, and stacked
+parallel `IgnitionPool` slots), the HyperFlare **`/v1/videos` streaming proxy**
+(async creation, `Range` content streaming, sticky rank-0 routing), and the
+**Second Homelab NUT UPS** power controls. These paths have automated test
+coverage but have not yet been exercised end to end on physical hardware.
 
 <p align="center">
   <img src="docs/images/chaldea-top.svg" alt="Chaldea top terminal cockpit (midnight theme)" width="100%" />

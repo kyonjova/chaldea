@@ -534,6 +534,19 @@ async fn audit_hardening_fleet_lease_blocks_cross_subsystem_races() {
 
     let (st, body) = post_json(
         &r,
+        "/api/downloads",
+        &secret,
+        r#"{"repository":"org/repo","revision":"main","mode":"hf","target":"models"}"#,
+    )
+    .await;
+    assert_eq!(
+        st,
+        StatusCode::CONFLICT,
+        "download while lease held: {body}"
+    );
+
+    let (st, body) = post_json(
+        &r,
         "/api/models/delete",
         &secret,
         r#"{"dir_name":"alpha-core","target":"cores","confirm":true}"#,
@@ -1098,4 +1111,108 @@ async fn post_reboot_verification_polls_boot_id_resumes_after_restart_and_times_
     );
 
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn fleet_flare_update_runs_while_auxiliary_service_is_ready() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = temp_test_dir("flare-update-aux");
+    let state_dir = dir.join("state");
+    std::fs::create_dir_all(&state_dir).unwrap();
+
+    let helper_script = dir.join("fake-flare-update.sh");
+    std::fs::write(
+        &helper_script,
+        "#!/usr/bin/env bash\n\
+         set -euo pipefail\n\
+         phase=\"${1:-}\"\n\
+         case \"$phase\" in\n\
+           build) echo 'CHALDEA_FLARE_BUILD_CORE_SHA=abc1234'; echo 'CHALDEA_FLARE_BUILD_RECIPES_SHA=def5678' ;;\n\
+           install) echo '[fake] install' ;;\n\
+           verify)\n\
+             echo 'CHALDEA_VERIFY_CORE_SHA=abc1234'\n\
+             echo 'CHALDEA_VERIFY_CORE_BRANCH=develop'\n\
+             echo 'CHALDEA_VERIFY_RECIPES_SHA=def5678'\n\
+             echo 'CHALDEA_VERIFY_FLARE_VERSION=flare 0.4.0 (abc1234)'\n\
+             echo 'CHALDEA_VERIFY_SELENE=installed'\n\
+             echo 'CHALDEA_VERIFY_AGENT_STATE=active'\n\
+             ;;\n\
+           *) exit 2 ;;\n\
+         esac\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&helper_script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let mock_svc = axum::Router::new().route(
+        "/health",
+        axum::routing::get(|| async { (StatusCode::OK, "ok") }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let svc_task = tokio::spawn(async move {
+        let _ = axum::serve(listener, mock_svc).await;
+    });
+
+    let local = crate::sys::hostname_short();
+    let ta = TestApp::builder("flare-update-aux")
+        .dir(dir.clone())
+        .state_dir(state_dir.clone())
+        .with_config(|config| {
+            config.maintenance.nodes = vec![local.clone()];
+            config.flare_update = crate::flare_update::FlareUpdateConfig {
+                enabled: true,
+                helper_cmd: vec![helper_script.to_string_lossy().into_owned()],
+                core_repo_url: "https://github.com/local-inference-lab/flare-local-inference.git"
+                    .into(),
+                core_branch: "develop".into(),
+                skip_ls_remote: true,
+                ..crate::flare_update::FlareUpdateConfig::default()
+            };
+            config.services = vec![ServiceConfig {
+                id: "orca-server".into(),
+                name: Some("Orca Server".into()),
+                kind: crate::config::ServiceKind::Http,
+                driver: crate::config::ServiceDriver::Command,
+                node: None,
+                url: format!("http://{addr}"),
+                health_path: Some("/health".into()),
+                start: vec!["true".into()],
+                stop: vec!["true".into()],
+                ..ServiceConfig::default()
+            }];
+        })
+        .build();
+    let (app, router, admin) = (ta.app.clone(), ta.router.clone(), ta.key.clone());
+
+    // Probe the auxiliary service so its status is `ready` (stoppable) in the workload cache.
+    let svc = app
+        .services
+        .list_configs()
+        .into_iter()
+        .find(|s| s.config.id == "orca-server")
+        .unwrap();
+    let st = crate::services::probe_once(&svc, &std::collections::HashMap::new()).await;
+    assert_eq!(st.state, "ready");
+    app.services.set_status(st);
+
+    // OS maintenance idle gate still blocks on the auxiliary service...
+    let err = crate::maint::check_cluster_idle(&app, false, "rebooting")
+        .expect_err("OS maintenance must still refuse while orca-server is running");
+    assert!(format!("{err:?}").contains("orca-server"), "{err:?}");
+
+    // ...but Fleet HyperFlare update is allowed and completes cleanly while it runs.
+    let (st, started) = post_json(&router, "/api/flare-update/start", &admin, "{}").await;
+    assert_eq!(st, StatusCode::ACCEPTED, "{started}");
+    let final_job = wait_for_json(&router, "/api/flare-update", Some(&admin), |cur| {
+        cur["job"]["state"] == "succeeded" || cur["job"]["state"] == "failed"
+    })
+    .await["job"]
+        .clone();
+    assert_eq!(final_job["state"], "succeeded", "{final_job}");
+    assert_eq!(final_job["parity_ok"], true);
+    assert!(app.fleet_lease.current().is_none());
+
+    svc_task.abort();
+    ta.cleanup();
 }

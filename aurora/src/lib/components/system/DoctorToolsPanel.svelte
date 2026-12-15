@@ -20,8 +20,8 @@
 	let tools = $state<ToolStatus[]>([]);
 	let checkingUpdates = $state(false);
 	let loadingDoctor = $state(false);
-	let upgradingOrca = $state(false);
-	let orcaUpgradeLog = $state<string | null>(null);
+	let upgradingTool = $state<string | null>(null);
+	let toolUpgradeLogs = $state<Record<string, string>>({});
 	let doctorSeq = 0;
 	let toolsSeq = 0;
 
@@ -57,33 +57,33 @@
 		}
 	}
 
-	async function upgradeOrcaServer() {
-		if (upgradingOrca) return;
-		upgradingOrca = true;
-		orcaUpgradeLog = null;
+	async function upgradeTool(name: string) {
+		if (upgradingTool) return;
+		upgradingTool = name;
+		toolUpgradeLogs = { ...toolUpgradeLogs, [name]: '' };
 		try {
-			const res = await apiPost<ToolUpgradeResult>('/api/tools/orca-server/upgrade', undefined, {
-				fallbackError: 'Orca server upgrade failed'
-			});
+			const res = await apiPost<ToolUpgradeResult>(
+				`/api/tools/${encodeURIComponent(name)}/upgrade`,
+				undefined,
+				{ fallbackError: `${name} upgrade failed` }
+			);
 			if (!res.ok) {
 				cluster.pushToast('err', res.error);
-				orcaUpgradeLog = res.error;
+				toolUpgradeLogs = { ...toolUpgradeLogs, [name]: res.error };
 				return;
 			}
 			const from = res.data.previous_version ?? 'none';
 			const to = res.data.new_version ?? 'latest';
 			cluster.pushToast(
 				'ok',
-				from === to
-					? `orca-server (${to}) is already up to date`
-					: `Upgraded orca-server: ${from} → ${to}`
+				from === to ? `${name} (${to}) is already up to date` : `Upgraded ${name}: ${from} → ${to}`
 			);
 			if (res.data.output) {
-				orcaUpgradeLog = res.data.output;
+				toolUpgradeLogs = { ...toolUpgradeLogs, [name]: res.data.output };
 			}
 			await loadTools(true);
 		} finally {
-			upgradingOrca = false;
+			upgradingTool = null;
 		}
 	}
 
@@ -188,18 +188,38 @@
 									<span class="cockpit-pill px-2 py-0.5 font-mono text-[11px]" style="color: var(--c-subtext)">
 										{tool.installed ? tool.version || 'installed' : 'missing'}
 									</span>
-									{#if tool.name === 'orca-server' && tool.upgradeable}
+									{#if tool.upgradeable}
+										{@const upToDate = tool.update_available === false}
+										{@const busy = upgradingTool !== null}
 										<button
 											type="button"
-											disabled={upgradingOrca}
-											class="inline-flex min-h-7 items-center gap-1 rounded-lg px-2.5 text-[11px] font-semibold transition hover:brightness-110 disabled:opacity-50"
-											style="background: {tool.update_available ? 'var(--c-amber)' : 'var(--c-surface-alt)'}; color: {tool.update_available ? 'var(--c-bg)' : 'var(--c-accent)'}"
-											title="Run allowlisted orca-update-server --yes (preserves stopped on-demand state or restarts cleanly if active)"
-											onclick={upgradeOrcaServer}
+											disabled={busy || upToDate}
+											class="inline-flex min-h-7 items-center gap-1 rounded-lg px-2.5 text-[11px] font-semibold transition hover:brightness-110 disabled:cursor-not-allowed disabled:opacity-40 disabled:hover:brightness-100"
+											style="background: {tool.update_available === true ? 'var(--c-amber)' : 'var(--c-surface-alt)'}; color: {tool.update_available === true ? 'var(--c-bg)' : 'var(--c-muted)'}"
+											title={upgradingTool === tool.name
+												? `${tool.name} upgrade is running`
+												: upToDate
+													? `${tool.name} is already up to date`
+													: busy
+														? 'Another upgrade is in progress'
+														: tool.update_available === true
+															? tool.name === 'orca-server'
+																? 'Run allowlisted orca-update-server --yes (preserves stopped on-demand state or restarts cleanly if active)'
+																: `Run allowlisted ${tool.name} upgrade`
+															: `Run allowlisted ${tool.name} upgrade (upstream version not checked)`}
+											onclick={() => upgradeTool(tool.name)}
 										>
-											<ArrowUpCircle class="h-3 w-3 {upgradingOrca ? 'animate-spin' : ''}" />
-											{upgradingOrca ? 'Upgrading…' : 'Upgrade'}
+											<ArrowUpCircle class="h-3 w-3 {upgradingTool === tool.name ? 'animate-spin' : ''}" />
+											{upgradingTool === tool.name ? 'Upgrading…' : 'Upgrade'}
 										</button>
+									{:else if tool.update_available === true && tool.upgrade_hint}
+										<code
+											class="max-w-full rounded-md px-2 py-1 font-mono text-[10.5px] break-all"
+											style="background: var(--c-surface-alt); color: var(--c-amber)"
+											title="Upgrade manually with this command"
+										>
+											{tool.upgrade_hint}
+										</code>
 									{/if}
 								</div>
 							</div>
@@ -207,11 +227,11 @@
 							{#if tool.update_error}
 								<p class="mt-1 text-[11px]" style="color: var(--c-amber)">{tool.update_error}</p>
 							{/if}
-							{#if tool.name === 'orca-server' && orcaUpgradeLog}
+							{#if toolUpgradeLogs[tool.name]}
 								<pre
 									class="mt-2 max-h-36 overflow-auto rounded-lg p-2 font-mono text-[10.5px] leading-relaxed whitespace-pre-wrap"
 									style="background: var(--c-surface); color: var(--c-subtext)"
-								>{orcaUpgradeLog}</pre>
+								>{toolUpgradeLogs[tool.name]}</pre>
 							{/if}
 						</div>
 					{/each}

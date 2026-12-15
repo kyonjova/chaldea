@@ -68,7 +68,7 @@ async fn audit_maint(app: &App, job: &MaintenanceJob, event: &str) {
     app.record_audit("maintenance", line).await;
 }
 
-pub(crate) fn check_cluster_idle(app: &App, force: bool, action: &str) -> Result<(), MaintError> {
+fn check_no_exclusive_job(app: &App) -> Result<(), MaintError> {
     if app
         .control
         .snapshot()
@@ -83,9 +83,13 @@ pub(crate) fn check_cluster_idle(app: &App, force: bool, action: &str) -> Result
             "a fleet HyperFlare update job is already active".into(),
         ));
     }
-    if force {
-        return Ok(());
-    }
+    Ok(())
+}
+
+fn check_idle_common(
+    app: &App,
+    action: &str,
+) -> Result<crate::workload::RunningWorkloads, MaintError> {
     let snap = crate::workload::snapshot_cached(app);
     if !snap.groups.is_empty() {
         let names: Vec<&str> = snap.groups.iter().map(|g| g.name.as_str()).collect();
@@ -94,6 +98,26 @@ pub(crate) fn check_cluster_idle(app: &App, force: bool, action: &str) -> Result
             names.join(", ")
         )));
     }
+    if snap.benchmark_running {
+        return Err(MaintError::Conflict(format!(
+            "a benchmark is currently running; wait or cancel it before {action}, or pass force=true"
+        )));
+    }
+    if !snap.ignition_nodes.is_empty() {
+        return Err(MaintError::Conflict(format!(
+            "an Ignition core build is currently running on '{}'; wait or cancel it before {action}, or pass force=true",
+            snap.ignition_nodes.join(", ")
+        )));
+    }
+    Ok(snap)
+}
+
+pub(crate) fn check_cluster_idle(app: &App, force: bool, action: &str) -> Result<(), MaintError> {
+    check_no_exclusive_job(app)?;
+    if force {
+        return Ok(());
+    }
+    let snap = check_idle_common(app, action)?;
     if snap.comfy_running {
         return Err(MaintError::Conflict(format!(
             "stop ComfyUI before {action}, or pass force=true"
@@ -115,20 +139,45 @@ pub(crate) fn check_cluster_idle(app: &App, force: bool, action: &str) -> Result
             "wait for active OpenAI router requests/hotswaps to finish before {action}, or pass force=true"
         )));
     }
-    if snap.benchmark_running {
+    if let Some(job) = app.catalog.active_download() {
         return Err(MaintError::Conflict(format!(
-            "a benchmark is currently running; wait or cancel it before {action}, or pass force=true"
+            "download/push job {} ({}) is currently running; wait or cancel it before {action}, or pass force=true",
+            job.id, job.repository
         )));
     }
-    if snap.download_running {
-        return Err(MaintError::Conflict(format!(
-            "a download or core push is currently running; wait or cancel it before {action}, or pass force=true"
-        )));
+    Ok(())
+}
+
+/// Idle gate for Fleet HyperFlare updates: blocks on running Flare models, active Ignition
+/// builds, active benchmarks, and local `flare download` jobs (which use the `flare` binary
+/// being replaced), while deliberately ignoring auxiliary `[[service]]` entries such as
+/// `orca-server`. OS maintenance reboot/shutdown/update continue to use [`check_cluster_idle`].
+pub(crate) fn check_flare_update_idle(
+    app: &App,
+    force: bool,
+    action: &str,
+) -> Result<(), MaintError> {
+    check_no_exclusive_job(app)?;
+    if force {
+        return Ok(());
     }
-    if !snap.ignition_nodes.is_empty() {
+    check_idle_common(app, action)?;
+    ensure_no_active_flare_download(app, force, action)
+}
+
+/// Refuse while a local `flare download` job (which runs the binary being replaced) is active.
+pub(crate) fn ensure_no_active_flare_download(
+    app: &App,
+    force: bool,
+    action: &str,
+) -> Result<(), MaintError> {
+    if !force
+        && let Some(job) = app.catalog.active_download()
+        && job.mode == crate::catalog::DownloadMode::Flare
+    {
         return Err(MaintError::Conflict(format!(
-            "an Ignition core build is currently running on '{}'; wait or cancel it before {action}, or pass force=true",
-            snap.ignition_nodes.join(", ")
+            "a flare download job {} ({}) is currently running; wait or cancel it before {action}, or pass force=true",
+            job.id, job.repository
         )));
     }
     Ok(())
@@ -284,6 +333,12 @@ fn acquire_maint_lease(
                 MaintError::Conflict(format!("fleet is busy: {} ({})", h.owner, h.reason))
             })?;
         ensure_no_active_ignition(app, force, action_label)?;
+        if !force && let Some(job) = app.catalog.active_download() {
+            return Err(MaintError::Conflict(format!(
+                "download/push job {} ({}) is currently running; wait or cancel it before {action_label}, or pass force=true",
+                job.id, job.repository
+            )));
+        }
         Ok((guard, None))
     }
 }

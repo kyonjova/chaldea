@@ -20,7 +20,7 @@ stream. `chaldea top` provides a Corona-inspired multi-node terminal cockpit
 over Uplink with interactive model switching, auxiliary services, benchmarks,
 theme picker, cancellation, and live log streaming.
 
-245 Rust unit/integration tests and 21 Aurora Node server/client tests pass on the
+272 Rust unit/integration tests and 29 Aurora Node server/client tests pass on the
 development machine (control tests against `uplink/tests/fake-flare` with
 `FAKE_FLARE_STATE`). Core Uplink routes,
 TLS, 4-node NVML/SSH/RDMA telemetry, 4-node passwordless cache purge, TP4
@@ -126,6 +126,140 @@ Fleet Maintenance + Doctor/Tools/Audit/Config, and `Dockerfile` +
       `[notify].ntfy_url` is configured via `chaldea config`.
 
 ## Open points
+
+### `v1.2.0` Upstream HyperFlare & Next-Wave Plans
+
+- [ ] **HyperFlare AR Streaming TTS, Voice Cloning & `/v1/audio/*` (upstream
+      `NVIDIA/hyperflare-inference#1140`, stacked on `#1019`):** Once merged
+      upstream, proxy `POST /v1/audio/speech` (chunked `wav`/`flac`/`pcm` +
+      `stream_format: "sse"`, preserving `X-Audio-Sample-Rate` /
+      `X-Audio-Channels`, omitted-model auto-routing for single `text->audio`
+      cores, and hotswap support) and `GET`/`POST`/`DELETE /v1/audio/voices` on
+      `:7979`, advertise `text->audio` (`mode: "audio_speech"`) on `/v1/models`
+      and `/v1/model/info`, add optional `--audio-voices-dir` in Command
+      Builder, and surface `TTS` / `Audio` badges on Aurora Overview and
+      `chaldea top`.
+- [ ] **HyperFlare vLLM-Parity Latency Histograms & Pressure Counters (upstream
+      `NVIDIA/hyperflare-inference#548`):** Once merged upstream, parse and
+      expose p50/p95 TTFT, TPOT, ITL, and queue latency histograms, true
+      token-level prefix-cache hit rate (`flare_cache_reused_tokens_total /
+      flare_cache_lookup_tokens_total`), `flare_parked_requests`, and
+      `flare_admission_rejections_total{reason}` in Aurora Overview,
+      `chaldea top`, and `/api/metrics/prometheus`.
+- [ ] **Live `/v1/videos` Hardware Pass (upstream `NVIDIA/hyperflare-inference#1019`):**
+      Validate Chaldea's existing `/v1/videos*` sticky routing and HTTP `Range`
+      streaming end to end on physical Sparks once `#1019` merges.
+- [ ] **Optional Aurora Live `idle_unload_minutes` Control:** Add a persisted
+      runtime override + quick toggle/selector on Aurora's Models gateway bar so
+      `[openai.hotswap].idle_unload_minutes` can be adjusted without editing
+      `uplink.toml` and restarting Uplink.
+
+### `v1.1.1` Live-Cluster UX & Diagnostics Polish
+
+- [x] **Pin favorite models & compact "hidden" eye toggle on `/models`:**
+      - Add a star/pin toggle on each saved group card (persisted in
+        `localStorage`) so pinned favorites always sort to the top.
+      - Add a faded open/closed eye outline (`Eye` / `EyeOff`) to the right of
+        the `HOTSWAP` badge that collapses a card into a slim single-line row
+        (`group  STOPPED  Model-Name  TP2  ...  [eye] [trash]`, omitting the
+        Start button and extra metadata while keeping `:7979` hotswap fully
+        active).
+- [x] **Floating cursor tooltip on all Aurora uPlot charts (`UPlotChart.svelte`):**
+      Add a lightweight cursor-following tooltip box (`setCursor` uPlot hook)
+      next to the crosshair displaying timestamp + each series' live value at
+      the cursor position (auto-flipping near chart edges).
+- [x] **Allow Fleet HyperFlare updates while auxiliary services run
+      (`flare_update/runner.rs`):** Gate `[flare_update]` only on running Flare
+      models / active Ignition / benchmarks — do **not** block HyperFlare builds
+      and `flare-agent` restarts on unrelated auxiliary services like
+      `orca-server` (OS reboot/shutdown still checks auxiliary services).
+- [x] **Keep `origin` remote synced on matching upstream HyperFlare updates
+      (`examples/flare-update/chaldea-flare-update`):** When the target URL
+      matches `origin`'s normalized URL, fetch directly from `origin` (reserving
+      the separate `chaldea-target` remote for fork overrides) so `git status`
+      stays up to date with `origin/main` instead of reporting "ahead by N commits".
+- [x] **Catalog Hugging Face model-card hyperlinks:** Make repository names on
+      FLARE Cores and Ignition Recipes cards clickable `<a target="_blank" rel="noopener noreferrer">`
+      links directly to `https://huggingface.co/<org>/<repo>`.
+- [x] **Rich Download Progress Bar & Collapsible Raw Log:** Show the active
+      downloading `repository` (+ `@revision` and target path/tier) prominently
+      in the `Active Download / Push` card header, parse live progress (`files`,
+      `%`, ETA, and throughput in MB/s for byte bars or files/s for file-count bars) into a visual progress bar
+      with a collapsible raw-log dropdown underneath, show the card only while a
+      download/push is running or within 5 minutes of completion (with a manual
+      dismiss button), and surface a compact active-download progress pill when
+      downloading.
+- [x] **Dismissible Catalog Inspector Error (`catalog/+page.svelte`):** Clear
+      the Paste-HF-Link Inspector error automatically when the user edits or
+      clears the input box, and add an explicit `×` dismiss button so errors
+      never stick until a hard refresh.
+- [x] **MoE `model.safetensors.index.json` size cap & `scan truncated` fix
+      (`catalog/inventory.rs`):** Raise the metadata hash cap for
+      root `model.safetensors.index.json` (32 MiB instead of 2 MiB) so large MoE
+      checkpoints (`DeepSeek-V4.1`, `MiMo-V2.6`, `GLM-5.3`, `Qwen3.8`) are no
+      longer falsely marked `Incomplete`, and avoid hitting `FP_MAX_ENTRIES` on
+      large `.cache/huggingface/download/` metadata trees.
+- [x] **Human-readable cross-Spark Mismatch diagnostics (`catalog/inventory.rs`):**
+      Resolve `deployments/<hash>/rank-N/graphs.safetensors` paths back to their
+      parent model/core name where possible, and display exact per-node cached
+      byte sizes (e.g., `spark-1: X MiB vs spark-3: Y MiB`) on mismatch alerts.
+- [x] **Local NVMe core path resolution, steering-sidecar filtering & empty default
+      group name (`CommandBuilderModal.svelte`, `control/topology.rs`,
+      `catalog/inventory.rs`):**
+      - Use `item.promotable_core_path || item.path` for `local_cores_dir`
+        entries in `CommandBuilderModal` (matching `cold_storage`), and
+        auto-append `/model.safetensors` in `topology.rs` when a bare core
+        directory containing `model.safetensors` is passed.
+      - Stop returning `promotable_core_path` for `"unknown"` cold-storage
+        directories (such as 12 KB steering LoRAs/sidecars with a lone
+        `.safetensors` file and no FLARE core markers/`deployments/`), and only
+        list `item.kind === 'flare_core'` cold-storage entries in
+        `CommandBuilderModal`.
+      - Leave **Group Name** empty by default in `CommandBuilderModal` (instead
+        of auto-filling truncated slugs like `glm-5-3-flash-fp4-local-`).
+- [x] **Decouple plain `hf download` from `FleetLease` (`catalog/downloads.rs`):**
+      Stop holding the global `FleetLease` during controller-only `hf download`
+      jobs so operators can still `start`, `stop`, `switch`, `hotswap`, and run
+      `astrolabe` benchmarks while models download to disk (keep `FleetLease` on
+      fabric-saturating `flare orbit push` / `relocate`, and keep direct
+      active-download guards on `maintenance` reboots and `models/delete` for
+      the active target directory).
+- [x] **Companion Tools upgrade UX (`DoctorToolsPanel` & `tools.rs`):** Hide or
+      dim/disable the `Upgrade` button on `orca-server` when
+      `update_available === false` (already up to date), and add optional
+      allowlisted one-click upgrade support for `astrolabe` and `hf` (CLI).
+
+### Security Hardening, Verification Honesty & Maintainability
+
+- [x] **Hardware-verification honesty in `README.md`:** Add an explicit
+      "Hardware Verification Status" note in `README.md` separating features
+      validated on physical 4-Spark hardware from unit-tested features still
+      awaiting a live hardware pass (Ignition Core Builder, `/v1/videos`
+      streaming proxy, and Second Homelab NUT UPS), and keep test counts synced.
+- [ ] **Fault-injection & negative-assertion matrix for power-disrupting paths
+      (`ups.rs`, `quiet_hours.rs`, `services.rs`):** Expand unit tests with an
+      injected clock/state matrix asserting shutdown/unload is **never**
+      triggered across stale NUT data, flickers, active inference, lease
+      contention, and malformed NUT variables, plus exhaustive unit tests for
+      `services::lifecycle_words` across all drivers (`docker`, `systemd`
+      user/system, `command`, `monitor`) and local/remote nodes.
+- [ ] **Release binary signature verification (`self_update.rs` & `.github/workflows/release.yml`):**
+      Sign GitHub Release tarballs with an Ed25519 / `minisign` release key
+      (verified using `ring` already in `Cargo.toml` against an embedded public
+      key before extraction). (UID ownership check of `install_dest` before
+      overwriting an existing binary is implemented and tested.)
+- [x] **Defense-in-depth `[[service]]` `log` path guard (`services.rs`):**
+      Reject `..` traversal segments, non-absolute paths, and sensitive paths
+      (`~/.config/chaldea/`, `~/.ssh/`, `/etc/shadow`) in `ServiceConfig.log`,
+      and reject `log`/`start`/`stop`/`pid_file` fields on HTTP `POST /api/services`
+      (`allow_command_driver = false`).
+- [ ] **Mock contract tests & test/mock modularization (`aurora/src/lib/server/mock.ts`,
+      `uplink/src/openai/tests.rs`):** Add contract-shape assertions keeping
+      `mock.ts` aligned with `types.ts` and Uplink wire payloads, and split
+      `mock.ts` (~147 KB) and `openai/tests.rs` (~170 KB) into focused domain
+      submodules for maintainability.
+
+### Shipped in `v1.1.0`
 
 - [x] **`chaldea init` TLS preservation & restart guidance:** When re-running
       `chaldea init` on an existing installation with valid certificates in

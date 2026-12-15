@@ -7,7 +7,9 @@ import {
 	type SseHandle
 } from '$lib/sse';
 import { DEFAULT_THEME, getTheme, THEMES, type ThemeDef } from '$lib/themes';
+import { mergeDownloadSnapshot } from '$lib/downloadProgress';
 import type {
+	DownloadJob,
 	GroupCrash,
 	GroupMetricsLive,
 	GroupSeries,
@@ -70,6 +72,15 @@ class ClusterStore {
 	themeModalOpen = $state(false);
 	previewThemeName = $state<string | null>(null);
 
+	// Global active download/push tracking (compact header pill while running).
+	activeDownload = $state<DownloadJob | null>(null);
+	/** Dismissed finished download id (persists across route navigation). */
+	downloadDismissedId = $state<number | null>(null);
+	/** Local timestamp when the running -> terminal transition was observed. */
+	downloadLocalFinished = $state<{ jobId: number; at: number } | null>(null);
+	/** Monotonic counter bumped when a download finishes, for page-level refreshes. */
+	downloadFinishSeq = $state(0);
+
 	// Dockable Live Logs drawer (stays accessible while navigating Overview/Models/Services)
 	logsOpen = $state(false);
 	logsMode = $state<'group' | 'service' | 'operation'>('group');
@@ -88,6 +99,7 @@ class ClusterStore {
 	private metricsStream: SseHandle | null = null;
 	private opStream: SseHandle | null = null;
 	private logStream: SseHandle | null = null;
+	private downloadStream: SseHandle | null = null;
 	private sessionCheckPromise: Promise<boolean> | null = null;
 	private hiddenAt: number | null = null;
 	private toastSeq = 1;
@@ -201,6 +213,7 @@ class ClusterStore {
 		void this.refreshAll();
 		this.connectMetricsStream();
 		this.connectOperationStream();
+		this.connectDownloadStream();
 
 		this.visibilityHandler = () => {
 			if (document.visibilityState === 'hidden') {
@@ -214,10 +227,12 @@ class ClusterStore {
 					void this.refreshAll();
 				} else {
 					void this.refreshGroups();
+					void this.refreshDownloads();
 				}
 				if (!this.connected) {
 					this.connectMetricsStream();
 					this.connectOperationStream();
+					this.connectDownloadStream();
 				}
 			}
 		};
@@ -232,6 +247,7 @@ class ClusterStore {
 		this.metricsStream = null;
 		this.opStream?.close();
 		this.opStream = null;
+		this.closeDownloadStream();
 		this.closeLogsStream();
 		if (this.visibilityHandler) {
 			document.removeEventListener('visibilitychange', this.visibilityHandler);
@@ -240,7 +256,35 @@ class ClusterStore {
 	}
 
 	async refreshAll() {
-		await Promise.all([this.refreshHealth(), this.refreshGroups(), this.refreshHistory()]);
+		await Promise.all([
+			this.refreshHealth(),
+			this.refreshGroups(),
+			this.refreshHistory(),
+			this.refreshDownloads()
+		]);
+	}
+
+	async refreshDownloads() {
+		const data = await fetchJsonOrNull<{ current?: DownloadJob | null }>('/api/downloads');
+		if (data && 'current' in data) this.reconcileDownload(data.current ?? null);
+	}
+
+	/** Single state setter for both SSE and REST downloads; runs finish side effects once. */
+	private applyDownload(next: DownloadJob | null) {
+		const prev = this.activeDownload;
+		this.activeDownload = next;
+		if (prev?.id === next?.id && prev?.state === 'running' && next && next.state !== 'running') {
+			this.downloadLocalFinished = { jobId: next.id, at: Date.now() };
+			this.downloadFinishSeq++;
+			const kind = next.mode === 'relocate' ? 'Relocate' : 'Download';
+			const tone = next.state === 'succeeded' ? 'ok' : next.state === 'cancelled' ? 'warn' : 'err';
+			this.pushToast(tone, `${kind} ${next.repository} ${next.state}`);
+		}
+	}
+
+	/** Merge a REST `/api/downloads` snapshot into the SSE-owned active job. */
+	reconcileDownload(incoming: DownloadJob | null) {
+		this.applyDownload(mergeDownloadSnapshot(this.activeDownload, incoming));
 	}
 
 	async refreshHealth() {
@@ -441,10 +485,30 @@ class ClusterStore {
 		this.metricsStream = null;
 		this.opStream?.close();
 		this.opStream = null;
+		this.closeDownloadStream();
 		this.closeLogsStream();
 		if (typeof window !== 'undefined' && window.location.pathname !== targetPath) {
 			window.location.href = targetPath;
 		}
+	}
+
+	private connectDownloadStream() {
+		if (this.sessionExpired) return;
+		this.closeDownloadStream();
+		this.downloadStream = subscribeJobStream<DownloadJob>({
+			url: '/api/downloads/stream',
+			maxLines: 400,
+			getJob: () => this.activeDownload,
+			setJob: (job) => {
+				this.applyDownload(job);
+			},
+			beforeReconnect: async () => this.started && (await this.ensureSessionAlive())
+		});
+	}
+
+	private closeDownloadStream() {
+		this.downloadStream?.close();
+		this.downloadStream = null;
 	}
 
 	private connectMetricsStream() {

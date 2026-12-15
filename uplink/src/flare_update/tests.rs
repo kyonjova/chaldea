@@ -409,3 +409,193 @@ fn phase_args_gate_recipes_and_diffusion_by_scope_and_role() {
         );
     }
 }
+
+#[test]
+fn helper_sync_git_repo_tracks_single_branch_origin_for_another_branch() {
+    use std::process::Command;
+    let root = std::env::temp_dir().join(format!(
+        "chaldea-helper-single-branch-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    let upstream = root.join("upstream");
+    std::fs::create_dir_all(&upstream).unwrap();
+    let run = |args: &[&str], dir: &std::path::Path| {
+        let out = Command::new("git")
+            .args(args)
+            .current_dir(dir)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}{}",
+            args,
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_owned()
+    };
+    run(&["init", "-q", "-b", "main"], &upstream);
+    run(&["config", "user.email", "test@example.com"], &upstream);
+    run(&["config", "user.name", "Test"], &upstream);
+    std::fs::write(upstream.join("file.txt"), "main").unwrap();
+    run(&["add", "file.txt"], &upstream);
+    run(&["commit", "-q", "-m", "main commit"], &upstream);
+    run(&["branch", "feature"], &upstream);
+
+    // Single-branch clone (also the shape of a shallow clone) contains only main.
+    let clone = root.join("clone");
+    let out = Command::new("git")
+        .args([
+            "clone",
+            "-q",
+            "--single-branch",
+            "-b",
+            "main",
+            upstream.to_str().unwrap(),
+            clone.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    run(&["config", "user.email", "test@example.com"], &clone);
+    run(&["config", "user.name", "Test"], &clone);
+
+    // Advance feature upstream so the clone must actually fetch it.
+    run(&["checkout", "-q", "feature"], &upstream);
+    std::fs::write(upstream.join("feature.txt"), "feature").unwrap();
+    run(&["add", "feature.txt"], &upstream);
+    run(&["commit", "-q", "-m", "feature commit"], &upstream);
+    let feature_sha = run(&["rev-parse", "--short", "HEAD"], &upstream);
+    run(&["checkout", "-q", "main"], &upstream);
+
+    // Extract the real helper function definitions (everything before the phase dispatcher)
+    // and drive them against the local clone.
+    let script = include_str!("../../examples/flare-update/chaldea-flare-update");
+    let defs = script
+        .split_once("\nphase=\"${1:-}\"")
+        .map(|(defs, _)| defs)
+        .expect("helper phase dispatcher marker");
+    let extract = format!("{defs}\nsync_git_repo core \"$1\" \"$2\" \"$3\" \"\" \"0\"\n");
+    let test_script = root.join("run.sh");
+    std::fs::write(&test_script, extract).unwrap();
+    let out = Command::new("bash")
+        .arg(&test_script)
+        .arg(&clone)
+        .arg(upstream.to_str().unwrap())
+        .arg("feature")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "helper failed on single-branch origin tracking: {}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let upstream_branch = run(&["rev-parse", "--abbrev-ref", "@{upstream}"], &clone);
+    assert_eq!(upstream_branch, "origin/feature");
+    assert_eq!(run(&["rev-parse", "--short", "HEAD"], &clone), feature_sha);
+
+    // Re-running must be idempotent: one matching refspec, no duplicates.
+    for _ in 0..2 {
+        let again = Command::new("bash")
+            .arg(&test_script)
+            .arg(&clone)
+            .arg(upstream.to_str().unwrap())
+            .arg("feature")
+            .output()
+            .unwrap();
+        assert!(
+            again.status.success(),
+            "{}",
+            String::from_utf8_lossy(&again.stderr)
+        );
+    }
+    let refspecs = run(&["config", "--get-all", "remote.origin.fetch"], &clone);
+    assert_eq!(
+        refspecs
+            .lines()
+            .filter(|l| *l == "+refs/heads/feature:refs/remotes/origin/feature")
+            .count(),
+        1,
+        "refspec duplicated: {refspecs}"
+    );
+
+    // A full clone's wildcard refspec already covers every branch; repeated runs must leave its
+    // fetch refspec untouched instead of appending branch-specific duplicates.
+    let full_clone = root.join("full-clone");
+    let full = Command::new("git")
+        .args([
+            "clone",
+            "-q",
+            upstream.to_str().unwrap(),
+            full_clone.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        full.status.success(),
+        "{}",
+        String::from_utf8_lossy(&full.stderr)
+    );
+    let full_script = root.join("run-full.sh");
+    std::fs::write(
+        &full_script,
+        format!("{defs}\nsync_git_repo core \"$1\" \"$2\" \"$3\" \"\" \"0\"\n"),
+    )
+    .unwrap();
+    for _ in 0..2 {
+        let out = Command::new("bash")
+            .arg(&full_script)
+            .arg(&full_clone)
+            .arg(upstream.to_str().unwrap())
+            .arg("main")
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    let full_refspecs = run(&["config", "--get-all", "remote.origin.fetch"], &full_clone);
+    assert_eq!(
+        full_refspecs, "+refs/heads/*:refs/remotes/origin/*",
+        "full clone refspec changed: {full_refspecs}"
+    );
+
+    // Pinned SHA path also sets upstream tracking on the single-branch origin clone.
+    let pinned_script = root.join("run-pinned.sh");
+    let pinned_extract = format!("{defs}\nsync_git_repo core \"$1\" \"$2\" \"$3\" \"$4\" \"0\"\n");
+    std::fs::write(&pinned_script, pinned_extract).unwrap();
+    let full_sha = run(&["rev-parse", "feature"], &upstream);
+    let pinned_out = Command::new("bash")
+        .arg(&pinned_script)
+        .arg(&clone)
+        .arg(upstream.to_str().unwrap())
+        .arg("feature")
+        .arg(&full_sha)
+        .output()
+        .unwrap();
+    assert!(
+        pinned_out.status.success(),
+        "pinned helper failed: {}{}",
+        String::from_utf8_lossy(&pinned_out.stdout),
+        String::from_utf8_lossy(&pinned_out.stderr)
+    );
+    assert_eq!(
+        run(&["rev-parse", "--abbrev-ref", "@{upstream}"], &clone),
+        "origin/feature"
+    );
+
+    let _ = std::fs::remove_dir_all(&root);
+}

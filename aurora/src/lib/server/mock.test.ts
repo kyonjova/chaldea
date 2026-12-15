@@ -85,3 +85,84 @@ test('mock ephemeral group launch renders in snapshots without crashing and dry_
 	const selfJson = (await selfMetricsRes.json()) as { uptime_seconds: number };
 	assert.ok(selfJson.uptime_seconds >= 1);
 });
+
+
+test('mock companion tool upgrade endpoints match documented Uplink rejection and success shapes', async () => {
+	const toolsRes = await handleMockApi(fakeEvent('GET', 'tools?check_updates=1'), 'tools');
+	assert.equal(toolsRes.status, 200);
+	const body = (await toolsRes.json()) as {
+		tools: { name: string; update_available: boolean | null; upgradeable: boolean; upgrade_hint?: string | null }[];
+	};
+	const hf = body.tools.find((t) => t.name === 'hf');
+	assert.ok(hf);
+	assert.equal(hf.upgradeable, true);
+	assert.equal(hf.update_available, true);
+	const astrolabe = body.tools.find((t) => t.name === 'astrolabe');
+	assert.ok(astrolabe);
+	assert.equal(astrolabe.update_available, true);
+	assert.equal(astrolabe.upgradeable, false);
+	assert.ok(astrolabe.upgrade_hint?.includes('cargo install --locked'));
+	// Without check_updates, unknown update fields are omitted like Uplink.
+	const plainRes = await handleMockApi(fakeEvent('GET', 'tools'), 'tools');
+	const plain = (await plainRes.json()) as { tools: { name: string }[] };
+	for (const name of ['hf', 'astrolabe']) {
+		const entry = plain.tools.find((t) => t.name === name) as Record<string, unknown>;
+		assert.ok(entry, `missing ${name}`);
+		for (const field of ['latest', 'update_available', 'upgrade_hint']) {
+			assert.equal(field in entry, false, `${name} must omit ${field} without check_updates`);
+		}
+	}
+	const flarePlain = plain.tools.find((t) => t.name === 'flare') as Record<string, unknown>;
+	assert.equal('latest' in flarePlain, false);
+
+	const hfUpgrade = await handleMockApi(fakeEvent('POST', 'tools/hf/upgrade'), 'tools/hf/upgrade');
+	assert.equal(hfUpgrade.status, 200);
+	const hfResult = (await hfUpgrade.json()) as { tool: string; previous_version: string; new_version: string };
+	assert.equal(hfResult.tool, 'hf');
+	assert.equal(hfResult.new_version, 'version: 2.6.0');
+
+	const afterRes = await handleMockApi(fakeEvent('GET', 'tools?check_updates=1'), 'tools');
+	const after = (await afterRes.json()) as { tools: { name: string; update_available: boolean | null }[] };
+	assert.equal(after.tools.find((t) => t.name === 'hf')?.update_available, false);
+
+	// Non-upgradeable tool returns the documented 400 (matching Uplink's allowlist error).
+	const astroUpgrade = await handleMockApi(
+		fakeEvent('POST', 'tools/astrolabe/upgrade'),
+		'tools/astrolabe/upgrade'
+	);
+	assert.equal(astroUpgrade.status, 400);
+	const astroResult = (await astroUpgrade.json()) as { error: string };
+	assert.match(astroResult.error, /'\/home\/operator\/\.local\/bin\/astrolabe' is not a cargo-installed binary/);
+	assert.match(astroResult.error, /cargo install --locked --git/);
+
+	// Starting an hf download blocks the hf upgrade with 409 until cancelled.
+	const started = await handleMockApi(
+		fakeEvent('POST', 'downloads', {
+			repository: 'org/model',
+			revision: 'main',
+			mode: 'hf',
+			target: 'models'
+		}),
+		'downloads'
+	);
+	assert.equal(started.status, 202);
+	const busyUpgrade = await handleMockApi(fakeEvent('POST', 'tools/hf/upgrade'), 'tools/hf/upgrade');
+	assert.equal(busyUpgrade.status, 409);
+	const cancelled = await handleMockApi(fakeEvent('POST', 'downloads/cancel'), 'downloads/cancel');
+	assert.equal(cancelled.status, 202);
+	await new Promise((resolve) => setTimeout(resolve, 650));
+
+	// POST /api/services rejects HTTP-disallowed lifecycle fields, as Uplink does.
+	const badSvc = await handleMockApi(
+		fakeEvent('POST', 'services', {
+			id: 'bad-svc',
+			kind: 'http',
+			driver: 'docker',
+			url: 'http://192.0.2.20:8010',
+			container: 'bad-svc',
+			log: '/var/log/bad.log'
+		}),
+		'services'
+	);
+	assert.equal(badSvc.status, 400);
+});

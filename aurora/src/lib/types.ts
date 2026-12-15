@@ -793,6 +793,7 @@ export interface StorageInventoryItem {
 export interface InventoryMismatch {
 	core: string;
 	display_name: string;
+	parent_model?: string | null;
 	nodes: string[];
 	reasons: string[];
 }
@@ -856,6 +857,7 @@ export interface StorageInventoryResponse {
 	by_core?: {
 		name: string;
 		display_name: string;
+		parent_model?: string | null;
 		nodes: string[];
 		saved_groups: string[];
 		consistent?: boolean;
@@ -1285,6 +1287,7 @@ export interface ToolStatus {
 	update_available?: boolean | null;
 	update_error?: string | null;
 	upgradeable?: boolean;
+	upgrade_hint?: string | null;
 }
 
 export interface ToolUpgradeResult {

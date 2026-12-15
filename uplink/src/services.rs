@@ -175,6 +175,95 @@ fn is_valid_http_service_url(raw: &str) -> bool {
         && parse_http_url(trimmed).is_some()
 }
 
+/// Lexically normalize a path (collapse `.` and repeated slashes; `..` is rejected earlier).
+fn normalize_lexical(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            std::path::Component::CurDir => {}
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
+fn sensitive_log_prefixes(expanded: &Path) -> bool {
+    const SENSITIVE_SYSTEM: &[&str] = &[
+        "/etc/shadow",
+        "/etc/shadow-",
+        "/etc/gshadow",
+        "/etc/gshadow-",
+        "/etc/sudoers",
+        "/etc/sudoers.d",
+        "/root/.ssh",
+        "/proc/self/environ",
+    ];
+    let norm = normalize_lexical(expanded);
+    if SENSITIVE_SYSTEM
+        .iter()
+        .any(|prefix| norm.starts_with(Path::new(prefix)))
+    {
+        return true;
+    }
+    let home = normalize_lexical(&crate::util::home_dir());
+    let sensitive_home = [
+        home.join(".config/chaldea"),
+        home.join(".ssh"),
+        home.join(".netrc"),
+        home.join(".git-credentials"),
+        home.join(".cache/huggingface/token"),
+    ];
+    sensitive_home.iter().any(|prefix| norm.starts_with(prefix))
+}
+
+/// Validate a service log path: must be absolute (or `~/...`), free of `..` traversal
+/// components, and must not target sensitive credential/secret locations.
+pub fn validate_service_log_path(path: &Path) -> Result<(), String> {
+    let raw = path.to_string_lossy();
+    if raw.trim().is_empty() {
+        return Err("service log path must not be empty".into());
+    }
+    if !(raw.starts_with('/') || raw.starts_with("~/")) {
+        return Err(format!(
+            "invalid service log path '{raw}' (must be an absolute or ~/ path)"
+        ));
+    }
+    if path
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return Err(format!(
+            "invalid service log path '{raw}' (must not contain '..' traversal components)"
+        ));
+    }
+    let expanded = crate::util::expand_tilde_path(path);
+    if sensitive_log_prefixes(&expanded) {
+        return Err(format!(
+            "invalid service log path '{raw}' (refusing sensitive credential/secret path)"
+        ));
+    }
+    Ok(())
+}
+
+/// Expand `~/` and, for controller-local logs, re-validate the canonical target when it exists
+/// (defense against a symlink placed at the log path pointing at a sensitive file). The expanded
+/// non-canonical path is returned so rotating symlink names work with `tail -F`. Remote-node logs
+/// are validated lexically only on the controller because the filesystem lives on the peer.
+fn resolve_validated_log_path(path: &Path, is_local: bool) -> Result<PathBuf, String> {
+    validate_service_log_path(path)?;
+    let expanded = crate::util::expand_tilde_path(path);
+    if is_local
+        && let Ok(canon) = std::fs::canonicalize(&expanded)
+        && sensitive_log_prefixes(&canon)
+    {
+        return Err(format!(
+            "refusing service log path '{}' (resolves to a sensitive credential/secret path)",
+            path.display()
+        ));
+    }
+    Ok(expanded)
+}
+
 /// Validate a [`ServiceConfig`]. When `allow_command_driver` is `false` (HTTP registration),
 /// `driver = "command"` is rejected to prevent arbitrary command execution over the API.
 pub fn validate_service_config(
@@ -186,6 +275,41 @@ pub fn validate_service_config(
         return Err(format!(
             "invalid service id '{id}' (use 1-64 lowercase letters, digits, '-' or '_')"
         ));
+    }
+    if let Some(log_path) = cfg.log.as_deref()
+        && !log_path.as_os_str().is_empty()
+    {
+        validate_service_log_path(log_path)?;
+    }
+    if !allow_command_driver {
+        let non_empty_path = |p: &Option<PathBuf>| {
+            p.as_deref()
+                .is_some_and(|path| !path.as_os_str().is_empty())
+        };
+        if non_empty_path(&cfg.log) {
+            return Err(
+                "log cannot be set when registering a service over HTTP; configure it in uplink.toml or via `chaldea service add`"
+                    .into(),
+            );
+        }
+        if non_empty_path(&cfg.pid_file) {
+            return Err(
+                "pid_file cannot be set when registering a service over HTTP; configure it in uplink.toml or via `chaldea service add`"
+                    .into(),
+            );
+        }
+        if !cfg.start.is_empty() {
+            return Err(
+                "start command cannot be set when registering a service over HTTP; configure it in uplink.toml or via `chaldea service add`"
+                    .into(),
+            );
+        }
+        if !cfg.stop.is_empty() {
+            return Err(
+                "stop command cannot be set when registering a service over HTTP; configure it in uplink.toml or via `chaldea service add`"
+                    .into(),
+            );
+        }
     }
     match cfg.kind {
         ServiceKind::Tcp => {
@@ -324,20 +448,62 @@ pub fn save_dynamic_file(state_dir: &Path, list: &[ServiceConfig]) -> Result<(),
         .map_err(|e| format!("cannot replace {}: {e}", path.display()))
 }
 
+/// Validate a persisted service entry. Config-file and `services.json` entries whose only
+/// invalid field is `log` are preserved with logging disabled (after a warning) so they remain
+/// listed, stoppable, and visible to Quiet Hours/UPS/maintenance guards.
+fn sanitize_loaded_service(svc: &ServiceConfig) -> Result<ServiceConfig, String> {
+    match validate_service_config(svc, true) {
+        Ok(()) => Ok(svc.clone()),
+        Err(err) => {
+            if svc.log.is_some() {
+                let mut cleaned = svc.clone();
+                cleaned.log = None;
+                if validate_service_config(&cleaned, true).is_ok() {
+                    warn_invalid_service(&cleaned.id, &format!("{err}; ignoring its log setting"));
+                    return Ok(cleaned);
+                }
+            }
+            Err(err)
+        }
+    }
+}
+
+/// Validate a batch of persisted service entries, skipping ids already present in `excluded`.
+fn validated_service_entries<'a>(
+    entries: impl IntoIterator<Item = &'a ServiceConfig>,
+    excluded: &BTreeMap<String, ServiceConfig>,
+) -> BTreeMap<String, ServiceConfig> {
+    let mut out = BTreeMap::new();
+    for svc in entries {
+        if excluded.contains_key(&svc.id) {
+            continue;
+        }
+        match sanitize_loaded_service(svc) {
+            Ok(clean) => {
+                out.insert(clean.id.clone(), clean);
+            }
+            Err(err) => warn_invalid_service(&svc.id, &err),
+        }
+    }
+    out
+}
+
+fn warn_invalid_service(service_id: &str, reason: &str) {
+    if tracing::dispatcher::has_been_set() {
+        tracing::warn!(service_id = %service_id, error = %reason, "ignoring invalid service entry");
+    } else {
+        eprintln!("uplink: ignoring invalid service entry '{service_id}': {reason}");
+    }
+}
+
 impl RegistryInner {
     fn sync_dynamic_from_disk(&mut self) {
         let current_stamp = dynamic_file_stamp(&self.state_dir);
         if current_stamp == self.dynamic_stamp {
             return;
         }
-        let mut reloaded = BTreeMap::new();
-        for svc in load_dynamic_file(&self.state_dir) {
-            if !self.static_entries.contains_key(&svc.id)
-                && validate_service_config(&svc, true).is_ok()
-            {
-                reloaded.insert(svc.id.clone(), svc);
-            }
-        }
+        let loaded = load_dynamic_file(&self.state_dir);
+        let reloaded = validated_service_entries(loaded.iter(), &self.static_entries);
         self.statuses
             .retain(|id, _| self.static_entries.contains_key(id) || reloaded.contains_key(id));
         self.dynamic_entries = reloaded;
@@ -356,23 +522,11 @@ impl ServiceRegistry {
             let entry = from_legacy_comfy(c);
             static_entries.insert(entry.id.clone(), entry);
         }
-        for svc in configured {
-            if validate_service_config(svc, true).is_ok() {
-                static_entries.insert(svc.id.clone(), svc.clone());
-            } else if tracing::dispatcher::has_been_set() {
-                tracing::warn!(service_id = %svc.id, "ignoring invalid [[service]] entry");
-            } else {
-                eprintln!("uplink: ignoring invalid [[service]] entry '{}'", svc.id);
-            }
-        }
-        let mut dynamic_entries = BTreeMap::new();
+        let no_exclusions = BTreeMap::new();
+        static_entries.extend(validated_service_entries(configured.iter(), &no_exclusions));
+        let loaded_dynamic = load_dynamic_file(&state_dir);
+        let dynamic_entries = validated_service_entries(loaded_dynamic.iter(), &static_entries);
         let dynamic_stamp = dynamic_file_stamp(&state_dir);
-        for svc in load_dynamic_file(&state_dir) {
-            if !static_entries.contains_key(&svc.id) && validate_service_config(&svc, true).is_ok()
-            {
-                dynamic_entries.insert(svc.id.clone(), svc);
-            }
-        }
         Self {
             inner: Mutex::new(RegistryInner {
                 static_entries,
@@ -945,18 +1099,24 @@ pub fn build_log_source(
             let Some(log_path) = cfg.log.as_ref() else {
                 return Err(format!("service '{}' has no log path configured", cfg.id));
             };
-            if crate::sys::is_local_node(&node) {
-                if !log_path.exists() {
-                    return Err(format!("log file {} does not exist", log_path.display()));
+            let is_local = crate::sys::is_local_node(&node);
+            let resolved_log = resolve_validated_log_path(log_path, is_local)
+                .map_err(|e| format!("service '{}': {e}", cfg.id))?;
+            if is_local {
+                if !resolved_log.exists() {
+                    return Err(format!(
+                        "log file {} does not exist",
+                        resolved_log.display()
+                    ));
                 }
-                Ok(LogSource::LocalFile(log_path.clone()))
+                Ok(LogSource::LocalFile(resolved_log))
             } else {
                 let words = vec![
                     "tail".into(),
                     "-n".into(),
                     "200".into(),
                     "-F".into(),
-                    log_path.display().to_string(),
+                    resolved_log.display().to_string(),
                 ];
                 let mut cmd = wrap_for_node_log_stream(&node, &words, ssh, orbit_addrs)?;
                 cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
@@ -1388,5 +1548,157 @@ mod tests {
         }"#;
         let parsed: ServiceStatus = serde_json::from_str(raw).unwrap();
         assert!(parsed.stop_on_quiet_hours);
+    }
+    #[test]
+    fn rejects_traversal_and_sensitive_service_log_paths_and_http_extra_fields() {
+        // Unsafe log paths are rejected (traversal, relative, sensitive system/home paths).
+        for bad in [
+            "relative/comfy.log",
+            "/tmp/../etc/passwd",
+            "~/../secret.log",
+            "/etc/shadow",
+            "/etc/./shadow",
+            "///etc/shadow",
+            "/etc/shadow-",
+            "/etc/gshadow",
+            "/etc/sudoers",
+            "/etc/sudoers.d/chaldea",
+            "/root/.ssh/authorized_keys",
+            "/root/./.ssh/authorized_keys",
+            "/proc/self/environ",
+            "~/.ssh/authorized_keys",
+            "~/.config/chaldea/keys.toml",
+            "~/.netrc",
+            "~/.cache/huggingface/token",
+        ] {
+            assert!(
+                validate_service_log_path(Path::new(bad)).is_err(),
+                "expected log path '{bad}' to be rejected"
+            );
+        }
+        // Normal operator paths remain valid.
+        for ok in [
+            "/var/log/comfyui.log",
+            "~/data/projects/ComfyUI/comfyui.log",
+        ] {
+            assert!(
+                validate_service_log_path(Path::new(ok)).is_ok(),
+                "expected log path '{ok}' to be accepted"
+            );
+        }
+
+        // HTTP registration rejects any non-empty log/start/stop/pid_file fields with 400/error.
+        let base = ServiceConfig {
+            id: "http-svc".into(),
+            kind: ServiceKind::Http,
+            driver: ServiceDriver::Docker,
+            container: Some("http-svc".into()),
+            url: "http://192.0.2.20:8010".into(),
+            ..ServiceConfig::default()
+        };
+        assert!(validate_service_config(&base, false).is_ok());
+        for mutated in [
+            ServiceConfig {
+                log: Some(PathBuf::from("/var/log/svc.log")),
+                ..base.clone()
+            },
+            ServiceConfig {
+                pid_file: Some(PathBuf::from("/tmp/svc.pid")),
+                ..base.clone()
+            },
+            ServiceConfig {
+                start: vec!["/bin/true".into()],
+                ..base.clone()
+            },
+            ServiceConfig {
+                stop: vec!["/bin/true".into()],
+                ..base.clone()
+            },
+        ] {
+            assert!(
+                validate_service_config(&mutated, false).is_err(),
+                "HTTP registration must reject non-empty log/start/stop/pid_file"
+            );
+            assert!(
+                validate_service_config(&mutated, true).is_ok(),
+                "local config may keep optional fields for non-command drivers"
+            );
+        }
+    }
+
+    #[test]
+    fn config_service_with_invalid_log_is_preserved_with_logging_disabled() {
+        let dir =
+            std::env::temp_dir().join(format!("chaldea-svc-log-preserve-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg = ServiceConfig {
+            id: "keeper".into(),
+            kind: ServiceKind::Http,
+            driver: ServiceDriver::Docker,
+            container: Some("keeper".into()),
+            url: "http://192.0.2.20:8020".into(),
+            log: Some(PathBuf::from("/etc/shadow")),
+            ..ServiceConfig::default()
+        };
+        let reg = ServiceRegistry::open(None, &[cfg], dir.clone());
+        let list = reg.list_configs();
+        let kept = list
+            .iter()
+            .find(|r| r.config.id == "keeper")
+            .expect("config service with rejected log must remain registered");
+        assert!(kept.config.log.is_none(), "rejected log must be cleared");
+        assert!(reg.get("keeper").is_some());
+
+        // Dynamically persisted services.json entries with an invalid log are also preserved
+        // with logging disabled instead of disappearing from the registry.
+        let bad_dyn = ServiceConfig {
+            id: "dyn-keeper".into(),
+            kind: ServiceKind::Http,
+            driver: ServiceDriver::Docker,
+            container: Some("dyn-keeper".into()),
+            url: "http://192.0.2.20:8021".into(),
+            log: Some(PathBuf::from("logs/relative.log")),
+            ..ServiceConfig::default()
+        };
+        let dyn_path = dir.join(DYNAMIC_FILE);
+        std::fs::write(
+            &dyn_path,
+            serde_json::to_string_pretty(&vec![bad_dyn]).unwrap(),
+        )
+        .unwrap();
+        let reg2 = ServiceRegistry::open(None, &[], dir.clone());
+        let dyn_list = reg2.list_configs();
+        let kept_dyn = dyn_list
+            .iter()
+            .find(|r| r.config.id == "dyn-keeper")
+            .expect("dynamic service with rejected log must remain registered");
+        assert!(kept_dyn.config.log.is_none());
+
+        // A symlink log path resolving to a sensitive file is refused at use time.
+        let link = dir.join("comfy.log");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink("/etc/passwd", &link).unwrap();
+        let resolved_local = resolve_validated_log_path(&link, true).unwrap();
+        assert_eq!(
+            resolved_local, link,
+            "local resolution must return the non-canonical path so rotating symlinks work"
+        );
+        // Remote paths are not canonicalized against the controller filesystem.
+        let dir_link = dir.join("dir-link");
+        let dir_target = dir.join("dir-target");
+        std::fs::create_dir_all(&dir_target).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&dir_target, &dir_link).unwrap();
+        let remote_log = dir_link.join("svc.log");
+        let resolved_remote = resolve_validated_log_path(&remote_log, false).unwrap();
+        assert_eq!(resolved_remote, remote_log);
+        if Path::new("/etc/shadow").exists() {
+            let link_shadow = dir.join("shadow.log");
+            #[cfg(unix)]
+            std::os::unix::fs::symlink("/etc/shadow", &link_shadow).unwrap();
+            assert!(resolve_validated_log_path(&link_shadow, true).is_err());
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

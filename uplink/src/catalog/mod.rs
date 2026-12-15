@@ -63,7 +63,8 @@ pub use self::recipes::get_recipe_catalog;
 pub use self::relocate::{RelocateCoreRequest, RelocateOutcome, relocate_local_core};
 pub use self::trust::inspect_core_trust;
 pub use self::types::{
-    CatalogError, CatalogState, CorePushRequest, DeleteModelRequest, DownloadRequest, DownloadState,
+    CatalogError, CatalogState, CorePushRequest, DeleteModelRequest, DownloadMode, DownloadRequest,
+    DownloadState,
 };
 
 use self::cores::{classify_core_branch, core_dir_name, format_diffusion_export_command};
@@ -76,9 +77,9 @@ use self::recipes::{fetch_text, format_hf_command, recipe_modality_index};
 use self::trust::{check_dir_unused_by_running_groups, parse_publisher_json};
 use self::types::{
     CachedCoreCatalog, CachedFetch, CatalogResponse, CoreBranchVariant, CoreCatalogResponse,
-    CoreRepoEntry, CoreSourceStatus, DiffedEntry, DownloadEvent, DownloadJob, DownloadMode,
-    DownloadSidecar, DownloadTarget, DraftCheckpoint, JobSlotEvent, LocalModelDir,
-    PersistedJobSlot, RawRecipeEntry, RecipeCatalogItem, SourceStatus, job_slot_event_to_json,
+    CoreRepoEntry, CoreSourceStatus, DiffedEntry, DownloadEvent, DownloadJob, DownloadSidecar,
+    DownloadTarget, DraftCheckpoint, JobSlotEvent, LocalModelDir, PersistedJobSlot, RawRecipeEntry,
+    RecipeCatalogItem, SourceStatus, job_slot_event_to_json,
 };
 
 #[cfg(test)]
@@ -102,3 +103,18 @@ use self::relocate::{
 use self::trust::{
     inspect_core_manifest_capabilities, normalize_sha256_fingerprint, trust_toml_mentions,
 };
+
+/// True when `model` is the target directory or nested beneath it, comparing both lexical and
+/// canonical paths so symlinked checkpoint directories are detected.
+pub(super) async fn paths_overlap(model: &Path, target: &Path) -> bool {
+    if model.starts_with(target) {
+        return true;
+    }
+    let canon_model = tokio::fs::canonicalize(model).await.ok();
+    let canon_target = tokio::fs::canonicalize(target).await.ok();
+    match (canon_model, canon_target) {
+        (Some(m), Some(t)) => m.starts_with(&t) || m.starts_with(target),
+        (Some(m), None) => m.starts_with(target),
+        _ => false,
+    }
+}

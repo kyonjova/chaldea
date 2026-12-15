@@ -2,6 +2,7 @@
 	import { onMount, untrack } from 'svelte';
 	import type uPlot from 'uplot';
 	import { cluster } from '$lib/stores/cluster.svelte';
+	import { fmtTs } from '$lib/format';
 
 	export interface ChartSeriesSpec {
 		label: string;
@@ -35,6 +36,49 @@
 	let plot: uPlot | null = null;
 	let uPlotCtor = $state<typeof uPlot | null>(null);
 	let width = 480;
+	let hover = $state<{
+		leftPx: number;
+		topPx: number;
+		time: string;
+		rows: { label: string; color: string; value: string }[];
+	} | null>(null);
+
+	function formatSeriesValue(s: ChartSeriesSpec, raw: number | null | undefined): string {
+		if (raw == null || !Number.isFinite(raw)) return '—';
+		const formatted = raw >= 100 ? raw.toFixed(0) : raw.toFixed(1);
+		return `${formatted}${s.unit ?? ''}`;
+	}
+
+	function updateCursorTooltip(u: uPlot) {
+		const idx = u.cursor.idx;
+		if (idx == null || idx < 0 || timestamps[idx] == null || u.cursor.left == null || u.cursor.top == null) {
+			hover = null;
+			return;
+		}
+		const rows = specs.map((spec, i) => {
+			const raw = u.data[i + 1]?.[idx];
+			return { label: spec.label, color: spec.color, value: formatSeriesValue(spec, raw) };
+		});
+		// `cursor.left/top` are relative to `u.over`; convert to wrapper coordinates and keep the
+		// fixed-width tooltip box inside the chart horizontally and vertically.
+		const over = u.over;
+		const offsetLeft = over.offsetLeft;
+		const offsetTop = over.offsetTop;
+		const plotWidth = over.clientWidth || u.width;
+		const x = offsetLeft + u.cursor.left;
+		const y = offsetTop + u.cursor.top;
+		const estHeight = 34 + rows.length * 18;
+		const clampTop = Math.max(0, Math.min(y, u.height - estHeight - 6));
+		const wrapperWidth = container?.clientWidth ?? plotWidth + offsetLeft;
+		const desiredLeft = x > offsetLeft + plotWidth / 2 ? x - 12 - 170 : x + 12;
+		const boxLeft = Math.max(0, Math.min(desiredLeft, Math.max(0, wrapperWidth - 170)));
+		hover = {
+			leftPx: boxLeft,
+			topPx: clampTop,
+			time: fmtTs(timestamps[idx]),
+			rows
+		};
+	}
 
 	function toAlignedData(): uPlot.AlignedData {
 		const xs = timestamps.map((t) => Math.floor(t / 1000));
@@ -48,6 +92,7 @@
 		if (!container || !uPlotCtor) return;
 		plot?.destroy();
 		plot = null;
+		hover = null;
 
 		const theme = cluster.activeTheme;
 		const data = toAlignedData();
@@ -56,7 +101,15 @@
 			width: Math.max(240, width),
 			height,
 			cursor: {
-				drag: { x: false, y: false }
+				drag: { x: false, y: false },
+				points: { show: false }
+			},
+			hooks: {
+				setCursor: [
+					(u) => {
+						updateCursorTooltip(u);
+					}
+				]
 			},
 			scales: {
 				x: { time: true },
@@ -94,8 +147,7 @@
 					fill: s.fill,
 					width: s.width ?? 2,
 					points: { show: false },
-					value: (_u: uPlot, raw: number | null) =>
-						raw == null ? '—' : `${raw >= 100 ? raw.toFixed(0) : raw.toFixed(1)}${s.unit ?? ''}`
+					value: (_u: uPlot, raw: number | null) => formatSeriesValue(s, raw)
 				}))
 			]
 		};
@@ -171,5 +223,34 @@
 			<span class="font-mono text-[11px]" style="color: var(--c-muted)">{subtitle}</span>
 		{/if}
 	</div>
-	<div bind:this={container} class="w-full overflow-hidden"></div>
+	<div class="relative w-full">
+		<div bind:this={container} class="w-full overflow-hidden"></div>
+		{#if hover}
+			<div
+				class="pointer-events-none absolute z-20 w-[170px] rounded-lg border px-2.5 py-1.5 font-mono text-[10.5px] shadow-lg backdrop-blur-sm"
+				style="
+					left: {hover.leftPx}px;
+					top: {hover.topPx}px;
+					background: color-mix(in srgb, var(--c-surface) 94%, transparent);
+					border-color: color-mix(in srgb, var(--c-border) 70%, transparent);
+					color: var(--c-text);
+				"
+			>
+				<div class="mb-1 border-b pb-1 text-[10px] font-semibold" style="border-color: var(--c-border); color: var(--c-muted)">
+					{hover.time}
+				</div>
+				<div class="space-y-0.5">
+					{#each hover.rows as row, i (i)}
+						<div class="flex items-center justify-between gap-3">
+							<span class="flex items-center gap-1.5 truncate" style="color: var(--c-subtext)">
+								<span class="h-2 w-2 shrink-0 rounded-sm" style="background: {row.color}"></span>
+								<span class="truncate">{row.label}</span>
+							</span>
+							<span class="tabular font-semibold" style="color: var(--c-text)">{row.value}</span>
+						</div>
+					{/each}
+				</div>
+			</div>
+		{/if}
+	</div>
 </div>

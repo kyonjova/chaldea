@@ -3,13 +3,24 @@
 		AlertTriangle,
 		ArrowRightLeft,
 		CheckCircle2,
+		ChevronDown,
+		ChevronRight,
 		Database,
 		Download,
 		HardDrive,
-		Square
+		Square,
+		Terminal,
+		X
 	} from '@lucide/svelte';
 	import { autoScroll } from '$lib/actions/autoScroll';
-	import { fmtBytes } from '$lib/format';
+	import {
+		displayProgress,
+		fmtEta,
+		isDownloadCardVisible,
+		parseDownloadProgress
+	} from '$lib/downloadProgress';
+	import { fmtBytes, fmtRateBps } from '$lib/format';
+	import { cluster } from '$lib/stores/cluster.svelte';
 	import type {
 		CoreCatalogResponse,
 		DownloadJob,
@@ -27,6 +38,7 @@
 		relocatingDir,
 		currentDl,
 		dlRunning,
+		showRawLog = $bindable(false),
 		onRelocate,
 		onCancelDownload
 	}: {
@@ -39,11 +51,59 @@
 		relocatingDir: string | null;
 		currentDl: DownloadJob | null;
 		dlRunning: boolean;
+		showRawLog?: boolean;
 		onRelocate: (dirName: string, destination: 'node' | 'cold_storage') => void;
 		onCancelDownload: () => void;
 	} = $props();
 
 	let invDiag = $derived(inventoryData?.diagnostics ?? null);
+
+	let progress = $derived(
+		currentDl ? displayProgress(currentDl, parseDownloadProgress(currentDl.log)) : null
+	);
+	let rateLabel = $derived.by(() => {
+		if (!progress || !currentDl || currentDl.state !== 'running') return null;
+		if (progress.rateBps) return fmtRateBps(progress.rateBps);
+		if (progress.filesPerSec) return `${progress.filesPerSec.toFixed(2)} files/s`;
+		return null;
+	});
+	let etaLabel = $derived(fmtEta(progress?.etaSeconds));
+
+	let nowMs = $state(Date.now());
+	let cardVisible = $derived.by(() => {
+		const job = currentDl;
+		if (!job) return false;
+		const localFinishedAt =
+			cluster.downloadLocalFinished && cluster.downloadLocalFinished.jobId === job.id
+				? cluster.downloadLocalFinished.at
+				: null;
+		return isDownloadCardVisible(job, nowMs, cluster.downloadDismissedId, localFinishedAt);
+	});
+
+	// Single expiry timer; only writes `nowMs` asynchronously so no effect self-invalidation.
+	$effect(() => {
+		const job = currentDl;
+		if (!job) return;
+		if (job.state === 'running') {
+			nowMs = Date.now();
+			return;
+		}
+		const finishedAt =
+			cluster.downloadLocalFinished?.jobId === job.id
+				? cluster.downloadLocalFinished.at
+				: job.finished_at;
+		if (!finishedAt) return;
+		const remaining = finishedAt + 5 * 60 * 1000 - Date.now();
+		if (remaining <= 0) {
+			nowMs = Date.now();
+			return;
+		}
+		const timer = setTimeout(() => {
+			nowMs = Date.now();
+		}, remaining + 20);
+		return () => clearTimeout(timer);
+	});
+
 	let hasDiagFindings = $derived(
 		(invDiag?.summary?.cross_node_mismatches ?? 0) > 0 ||
 			(invDiag?.summary?.incomplete_items ?? 0) > 0 ||
@@ -154,7 +214,9 @@
 						style="background: color-mix(in srgb, var(--c-crimson) 8%, var(--c-bg)); border-color: color-mix(in srgb, var(--c-crimson) 40%, transparent)"
 					>
 						<div class="flex flex-wrap items-center justify-between gap-2 font-mono font-semibold" style="color: var(--c-crimson)">
-							<span>Mismatch: {m.display_name}</span>
+							<span>
+								Mismatch: {m.parent_model ? `${m.parent_model} · ` : ''}{m.display_name}
+							</span>
 							<span class="text-[11px]" style="color: var(--c-muted)">{m.nodes.join(', ')}</span>
 						</div>
 						<div class="mt-0.5 text-[11px]" style="color: var(--c-subtext)">
@@ -318,46 +380,138 @@
 	</section>
 {/if}
 
-<!-- Active Download / Push Job -->
-<section class="cockpit-card overflow-hidden">
-	<div
-		class="flex flex-wrap items-center justify-between gap-2 border-b px-4 py-3 text-xs"
-		style="border-color: color-mix(in srgb, var(--c-border) 40%, transparent)"
-	>
-		<div class="flex items-center gap-2 font-semibold">
-			<Download class="h-4 w-4" style="color: var(--c-accent)" />
-			<span>Active Download / Push</span>
-			{#if currentDl}
-				<span class="cockpit-pill px-2 py-0.5 font-mono text-[11px]" style="color: var(--c-cyan)">
-					{currentDl.mode} · {currentDl.state}
-				</span>
-			{/if}
+<!-- Active Download / Push Job (visible while running or for 5 minutes after finish) -->
+{#if currentDl && cardVisible}
+	{@const tierLabel = currentDl.target === 'cores'
+		? 'Local NVMe'
+		: currentDl.target === 'flare_cache'
+			? 'Flare Cache'
+			: currentDl.target === 'orbit_nodes'
+				? `Orbit Push · ${(currentDl.target_nodes ?? []).join(', ') || 'Spark nodes'}`
+				: 'Cold NFS'}
+	{@const logLines = currentDl.log ?? []}
+	<section class="cockpit-card overflow-hidden">
+		<div
+			class="flex flex-wrap items-center justify-between gap-2 border-b px-4 py-3 text-xs"
+			style="border-color: color-mix(in srgb, var(--c-border) 40%, transparent)"
+		>
+			<div class="flex min-w-0 flex-1 items-center gap-2 font-semibold">
+				<Download class="h-4 w-4 shrink-0" style="color: var(--c-accent)" />
+				<div class="min-w-0 flex-1">
+					<div class="flex flex-wrap items-center gap-2">
+						<span class="break-all font-mono text-sm font-bold" style="color: var(--c-text)">
+							{currentDl.repository}
+						</span>
+						<span class="cockpit-pill shrink-0 px-2 py-0.5 font-mono text-[11px]" style="color: var(--c-cyan)">
+							@{currentDl.revision}
+						</span>
+						<span class="cockpit-pill shrink-0 px-2 py-0.5 font-mono text-[11px]" style="color: var(--c-subtext)">
+							{currentDl.mode} · {currentDl.state}
+						</span>
+					</div>
+					<div class="mt-0.5 break-all font-mono text-[11px] font-normal" style="color: var(--c-muted)">
+						{tierLabel} · {currentDl.target_dir}
+					</div>
+				</div>
+			</div>
+			<div class="flex shrink-0 items-center gap-1.5">
+				{#if dlRunning}
+					<button
+						type="button"
+						class="inline-flex min-h-8 items-center gap-1 rounded-lg border px-2.5 text-xs font-semibold"
+						style="border-color: var(--c-crimson); color: var(--c-crimson)"
+						onclick={onCancelDownload}
+					>
+						<Square class="h-3 w-3" /> Cancel
+					</button>
+				{:else}
+					<button
+						type="button"
+						class="inline-flex h-8 w-8 items-center justify-center rounded-lg border transition hover:bg-white/10"
+						style="border-color: var(--c-border); color: var(--c-subtext)"
+						title="Dismiss finished download"
+						aria-label="Dismiss finished download"
+						onclick={() => (cluster.downloadDismissedId = currentDl?.id ?? null)}
+					>
+						<X class="h-3.5 w-3.5" />
+					</button>
+				{/if}
+			</div>
 		</div>
-		{#if dlRunning}
+
+		<div class="space-y-2.5 border-b px-4 py-3" style="border-color: color-mix(in srgb, var(--c-border) 30%, transparent)">
+			{#if progress && progress.percent !== null}
+				<div class="h-2.5 w-full overflow-hidden rounded-full" style="background: var(--c-bg)">
+					<div
+						class="h-full rounded-full transition-all duration-500"
+						style="width: {Math.max(2, Math.min(100, progress.percent))}%; background: {dlRunning ? 'var(--c-accent)' : 'var(--c-ok)'}"
+					></div>
+				</div>
+			{/if}
+			<div class="flex flex-wrap items-center gap-1.5 font-mono text-[11px]">
+				{#if progress && progress.percent !== null}
+					<span class="cockpit-pill px-2 py-0.5 font-semibold" style="color: var(--c-accent)">
+						{progress.percent}%
+					</span>
+				{/if}
+				{#if progress && progress.filesDone !== null && progress.filesTotal !== null}
+					<span class="cockpit-pill px-2 py-0.5" style="color: var(--c-cyan)">
+						files {progress.filesDone}/{progress.filesTotal}
+					</span>
+				{/if}
+				{#if progress && progress.bytesDone !== null && progress.bytesTotal !== null}
+					<span class="cockpit-pill px-2 py-0.5" style="color: var(--c-subtext)">
+						{fmtBytes(progress.bytesDone, 1)} / {fmtBytes(progress.bytesTotal, 1)}
+					</span>
+				{/if}
+				{#if dlRunning && rateLabel}
+					<span class="cockpit-pill px-2 py-0.5" style="color: var(--c-ok)">
+						{rateLabel}
+					</span>
+				{/if}
+				{#if dlRunning && etaLabel}
+					<span class="cockpit-pill px-2 py-0.5" style="color: var(--c-amber)">
+						ETA {etaLabel}
+					</span>
+				{/if}
+				{#if !dlRunning && currentDl.error}
+					<span class="break-all" style="color: var(--c-crimson)">{currentDl.error}</span>
+				{/if}
+			</div>
+		</div>
+
+		<div>
 			<button
 				type="button"
-				class="inline-flex min-h-8 items-center gap-1 rounded-lg border px-2.5 text-xs font-semibold"
-				style="border-color: var(--c-crimson); color: var(--c-crimson)"
-				onclick={onCancelDownload}
+				class="flex w-full items-center justify-between px-4 py-2 text-left text-[11px] font-medium transition hover:bg-white/5"
+				style="color: var(--c-subtext)"
+				onclick={() => (showRawLog = !showRawLog)}
 			>
-				<Square class="h-3 w-3" /> Cancel
+				<span class="inline-flex items-center gap-1.5">
+					<Terminal class="h-3.5 w-3.5" style="color: var(--c-muted)" />
+					{showRawLog ? 'Hide' : 'Show'} Raw Log ({logLines.length} line{logLines.length === 1 ? '' : 's'})
+				</span>
+				{#if showRawLog}
+					<ChevronDown class="h-3.5 w-3.5" />
+				{:else}
+					<ChevronRight class="h-3.5 w-3.5" />
+				{/if}
 			</button>
-		{/if}
-	</div>
-
-	{#if currentDl}
-		<div
-			use:autoScroll={{ watch: currentDl.log?.length ?? 0, enabled: dlRunning }}
-			class="max-h-64 overflow-y-auto p-3.5 font-mono text-[11.5px] leading-relaxed"
-			style="background: var(--c-bg); color: var(--c-subtext)"
-		>
-			{#each currentDl.log ?? [] as line, i (i)}
-				<div class="py-0.5 break-all whitespace-pre-wrap">{line}</div>
-			{/each}
+			{#if showRawLog}
+				<div
+					use:autoScroll={{ watch: logLines.length, enabled: dlRunning }}
+					class="max-h-64 overflow-y-auto px-3.5 pb-3.5 font-mono text-[11.5px] leading-relaxed"
+					style="background: var(--c-bg); color: var(--c-subtext)"
+				>
+					{#each logLines as line, i (i)}
+						<div class="py-0.5 break-all whitespace-pre-wrap">{line}</div>
+					{/each}
+				</div>
+			{/if}
 		</div>
-	{:else}
-		<p class="p-6 text-center text-xs" style="color: var(--c-muted)">
-			No active downloads. Start one from the FLARE Cores or Ignition Recipes tab.
-		</p>
-	{/if}
-</section>
+	</section>
+{:else}
+	<section class="cockpit-card p-6 text-center text-xs" style="color: var(--c-muted)">
+		No active downloads. Start one from the FLARE Cores or Ignition Recipes tab.
+	</section>
+{/if}

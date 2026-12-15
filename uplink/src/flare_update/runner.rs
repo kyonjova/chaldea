@@ -357,7 +357,7 @@ pub async fn start_update(
             "a fleet HyperFlare update job is already active".into(),
         ));
     }
-    check_cluster_idle(app, req.force, "fleet HyperFlare update")?;
+    crate::maint::check_flare_update_idle(app, req.force, "fleet HyperFlare update")?;
 
     let saved = app.flare_update.settings();
     if !saved.enabled {
@@ -504,6 +504,7 @@ pub async fn start_update(
         )
         .map_err(|h| MaintError::Conflict(format!("fleet is busy: {} ({})", h.owner, h.reason)))?;
     crate::maint::ensure_no_active_ignition(app, req.force, "updating HyperFlare")?;
+    crate::maint::ensure_no_active_flare_download(app, req.force, "updating HyperFlare")?;
     let job = {
         let mut guard = app
             .flare_update

@@ -819,6 +819,8 @@ define_protected_routes! {
     "/api/benchmark/cancel" => { POST: jobs::cancel_benchmark => Control },
     "/api/tools" => { GET: system::get_tools => Read },
     "/api/tools/orca-server/upgrade" => { POST: system::upgrade_orca_server => Admin },
+    "/api/tools/hf/upgrade" => { POST: system::upgrade_hf => Admin },
+    "/api/tools/astrolabe/upgrade" => { POST: system::upgrade_astrolabe => Admin },
     "/api/maintenance" => { GET: jobs::get_maintenance => Read },
     "/api/maintenance/update" => { POST: jobs::start_maintenance_update => Admin },
     "/api/maintenance/reboot" => { POST: jobs::confirm_maintenance_reboot => Admin },

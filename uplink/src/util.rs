@@ -26,6 +26,18 @@ pub(crate) fn home_dir() -> PathBuf {
     home_dir_opt().unwrap_or_else(|| PathBuf::from("."))
 }
 
+/// Expand a leading `~` or `~/` against `$HOME`, leaving other paths unchanged.
+pub(crate) fn expand_tilde_path(path: &std::path::Path) -> PathBuf {
+    let raw = path.to_string_lossy();
+    if raw == "~" {
+        return home_dir();
+    }
+    if let Some(rest) = raw.strip_prefix("~/") {
+        return home_dir().join(rest);
+    }
+    path.to_path_buf()
+}
+
 /// Return whether the PID recorded in `path` is currently alive on Linux (empty `/proc/<pid>/cmdline`
 /// treats zombies and exited processes as not alive).
 pub(crate) fn pid_file_alive(path: &std::path::Path) -> bool {

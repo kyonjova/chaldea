@@ -139,6 +139,10 @@ class MockCluster {
 	private maintSubscribers = new Set<(ev: { event: 'state' | 'line' | 'cleared'; data: unknown }) => void>();
 	private orcaVersion = '0.1.8';
 	private readonly orcaLatestVersion = '0.1.9';
+	private hfVersion = '2.3.0';
+	private readonly hfLatestVersion = '2.6.0';
+	private astrolabeVersion = '0.1.6';
+	private readonly astrolabeLatestVersion = '0.1.7';
 	private auditEntries: AuditEntry[] = [];
 	private auditSubscribers = new Set<(entry: AuditEntry) => void>();
 	private customGroups: MockGroupDef[] = [...GROUP_DEFS];
@@ -1094,6 +1098,19 @@ class MockCluster {
 					400
 				);
 			}
+			for (const field of ['log', 'start', 'stop', 'pid_file']) {
+				const value = body[field];
+				const nonEmpty =
+					value !== undefined &&
+					value !== null &&
+					(typeof value === 'string' ? value.trim().length > 0 : Array.isArray(value) ? value.length > 0 : true);
+				if (nonEmpty) {
+					return jsonRes(
+						{ error: `${field} cannot be set when registering a service over HTTP; configure it in uplink.toml or via \`chaldea service add\`` },
+						400
+					);
+				}
+			}
 			if (kind === 'tcp') {
 				const tcpMatch = /^tcp:\/\/(\[[A-Fa-f0-9:]+\]|[A-Za-z0-9._-]+|\*):(\d+)$/.exec(url);
 				const rawHost = tcpMatch ? tcpMatch[1] : '';
@@ -1450,8 +1467,6 @@ class MockCluster {
 						resolved_path: '/home/operator/.local/bin/flare',
 						version: 'flare 0.0.0',
 						check: 'none',
-						latest: null,
-						update_available: null,
 						upgradeable: false
 					},
 					{
@@ -1460,11 +1475,21 @@ class MockCluster {
 						program: 'astrolabe',
 						installed: true,
 						resolved_path: '/home/operator/.local/bin/astrolabe',
-						version: 'astrolabe 0.1.6',
+						version: `astrolabe ${this.astrolabeVersion}`,
 						check: 'github_release',
-						latest: check ? 'v0.1.6' : null,
-						update_available: check ? false : null,
-						upgradeable: false
+						...(check
+							? {
+									latest: `v${this.astrolabeLatestVersion}`,
+									update_available: this.astrolabeVersion !== this.astrolabeLatestVersion
+								}
+							: {}),
+						upgradeable: false,
+						...(check && this.astrolabeVersion !== this.astrolabeLatestVersion
+							? {
+									upgrade_hint:
+										'cargo install --locked --git https://github.com/original-el8/astrolabe --force'
+								}
+							: {})
 					},
 					{
 						name: 'hf',
@@ -1472,11 +1497,15 @@ class MockCluster {
 						program: 'hf',
 						installed: true,
 						resolved_path: '/home/operator/.local/bin/hf',
-						version: 'version: 2.3.0',
+						version: `version: ${this.hfVersion}`,
 						check: 'pypi',
-						latest: check ? '2.6.0' : null,
-						update_available: check ? true : null,
-						upgradeable: false
+						...(check
+							? {
+									latest: this.hfLatestVersion,
+									update_available: this.hfVersion !== this.hfLatestVersion
+								}
+							: {}),
+						upgradeable: true
 					},
 					{
 						name: 'corona',
@@ -1486,8 +1515,7 @@ class MockCluster {
 						resolved_path: '/home/operator/.local/bin/corona',
 						version: 'corona 0.1.1',
 						check: 'github_release',
-						latest: check ? 'v0.1.1' : null,
-						update_available: check ? false : null,
+						...(check ? { latest: 'v0.1.1', update_available: false } : {}),
 						upgradeable: false
 					},
 					{
@@ -1498,8 +1526,12 @@ class MockCluster {
 						resolved_path: '/home/operator/.local/bin/orca-ide',
 						version: this.orcaVersion,
 						check: 'github_release',
-						latest: check ? `v${this.orcaLatestVersion}` : null,
-						update_available: check ? orcaUpdateAvailable : null,
+						...(check
+							? {
+									latest: `v${this.orcaLatestVersion}`,
+									update_available: orcaUpdateAvailable
+								}
+							: {}),
 						upgradeable: true
 					}
 				]
@@ -1526,6 +1558,43 @@ class MockCluster {
 					prev === next
 						? `:: orca-server (${next}) is already up to date — nothing to do.`
 						: `:: Fetching orca-server ${next} (linux-arm64)...\n:: Updated orca-server to ${next}; orca-server.service left stopped (on-demand mode).`
+			});
+		}
+
+		const toolUpgradeMatch = subpath.match(/^tools\/(hf|astrolabe)\/upgrade$/);
+		if (toolUpgradeMatch && method === 'POST') {
+			const toolName = toolUpgradeMatch[1];
+			if (toolName === 'hf' && this.currentDl?.state === 'running' && this.currentDl.mode === 'hf') {
+				return jsonRes(
+					{ error: 'cannot upgrade hf while an hf download is running; wait or cancel it first' },
+					409
+				);
+			}
+			if (toolName === 'astrolabe') {
+				return jsonRes(
+					{
+						error:
+							"astrolabe at '/home/operator/.local/bin/astrolabe' is not a cargo-installed binary; upgrade manually with: cargo install --locked --git https://github.com/original-el8/astrolabe --force"
+					},
+					400
+				);
+			}
+			const prev = this.hfVersion;
+			const next = this.hfLatestVersion;
+			this.hfVersion = next;
+			this.pushAudit({
+				category: 'maintenance',
+				event: 'tool_upgraded',
+				tool: toolName,
+				key: 'operator',
+				previous_version: prev,
+				new_version: next
+			});
+			return jsonRes({
+				tool: toolName,
+				previous_version: `version: ${prev}`,
+				new_version: `version: ${next}`,
+				output: prev === next ? `Resolved ${next} packages; nothing to upgrade.` : `Resolved ${next} packages\nInstalled ${next}`
 			});
 		}
 
@@ -3918,15 +3987,26 @@ class MockCluster {
 	private async simulateDownload(job: DownloadJob) {
 		await this.simulateJob({
 			job,
-			lines: [
-				`[${job.mode}] Resolving ${job.repository}@${job.revision}…`,
-				`[${job.mode}] Destination: ${job.target_dir}`,
-				`[${job.mode}] Fetching config.json & tokenizer files…`,
-				`[${job.mode}] Downloading safetensors shards (25%)…`,
-				`[${job.mode}] Downloading safetensors shards (68%)…`,
-				`[${job.mode}] Verifying SHA-256 checksums & writing .chaldea-source.json…`,
-				`[${job.mode}] Download complete.`
-			],
+			lines:
+				job.mode === 'flare'
+					? [
+							`[flare] Resolving ${job.repository}@${job.revision}…`,
+							`[flare] Destination: ${job.target_dir}`,
+							'Downloading core:  25%|██▌       | 1.21G/4.84G [00:10<00:30, 40.2MB/s]',
+							'Downloading core:  60%|██████    | 2.90G/4.84G [00:25<00:16, 41.0MB/s]',
+							'Downloading core: 100%|██████████| 4.84G/4.84G [00:42<00:00, 39.8MB/s]',
+							'[flare] Download complete.'
+						]
+					: [
+							`[hf] Resolving ${job.repository}@${job.revision}…`,
+							`[hf] Destination: ${job.target_dir}`,
+							'Fetching 4 files:  25%|██▌       | 1/4 [00:01<00:03,  1.66it/s]',
+							'Fetching 4 files:  50%|█████     | 2/4 [00:02<00:02,  1.66it/s]',
+							'Fetching 4 files:  75%|███████▌  | 3/4 [00:03<00:01,  1.66it/s]',
+							'Fetching 4 files: 100%|██████████| 4/4 [00:04<00:00,  1.66it/s]',
+							`[hf] Verifying SHA-256 checksums & writing .chaldea-source.json…`,
+							`[hf] Download complete.`
+						],
 			delayMs: 500,
 			isCancelled: () => this.dlCancelRequested,
 			emit: (ev, data) => this.emitDl(ev, data),
