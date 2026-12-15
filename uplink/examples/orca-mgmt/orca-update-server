@@ -2,9 +2,24 @@
 set -euo pipefail
 
 INSTALL_BASE="$HOME/.local/opt/orca-server"
-BIN_LINK="/usr/local/bin/orca-ide"
+BIN_LINK="${ORCA_BIN_LINK:-/usr/local/bin/orca-ide}"
 SERVICE_NAME="${ORCA_SERVICE_NAME:-orca-serve.service}"
 KEEP_VERSIONS=2
+AUTO_YES=0
+
+while [[ "$#" -gt 0 ]]; do
+  case "$1" in
+    -y|--yes) AUTO_YES=1; shift ;;
+    -h|--help)
+      echo "usage: $0 [-y|--yes]"
+      exit 0
+      ;;
+    *)
+      echo "Unknown option: $1" >&2
+      exit 2
+      ;;
+  esac
+done
 
 case "$(uname -m)" in
   x86_64|amd64) ORCA_ARCH="x64" ;;
@@ -113,21 +128,33 @@ printf "${BOLD}%-24s${RESET} %s\n" "Total Download Size:" "$DL_MIB"
 printf "${BOLD}%-24s${RESET} %s\n" "Total Installed Size:" "$NEW_MIB"
 echo ""
 
-# 5. Prompt before touching system or asking for sudo
-read -r -p "${BLUE}::${RESET} ${BOLD}Proceed with installation? [Y/n] ${RESET}" REPLY
-REPLY=${REPLY:-Y}
-if [[ ! "$REPLY" =~ ^[Yy]$ ]]; then
-  echo "Aborted."
-  exit 0
+# 5. Prompt before touching system or asking for sudo (skipped with -y/--yes)
+if (( ! AUTO_YES )); then
+  read -r -p "${BLUE}::${RESET} ${BOLD}Proceed with installation? [Y/n] ${RESET}" REPLY
+  REPLY=${REPLY:-Y}
+  if [[ ! "$REPLY" =~ ^[Yy]$ ]]; then
+    echo "Aborted."
+    exit 0
+  fi
 fi
 
-# 6. Install, flip symlink (triggers sudo prompt here), restart & verify, then prune
+# 6. Install, flip symlink (uses sudo only when BIN_LINK directory is not user-writable), restart & verify, then prune
 mkdir -p "$INSTALL_BASE"
 rm -rf "${INSTALL_BASE:?}/$NEW_DIR_NAME"
 mv "$STAGED_DIR" "$INSTALL_BASE/$NEW_DIR_NAME"
 touch "$INSTALL_BASE/$NEW_DIR_NAME"
 
-sudo ln -sfn "$INSTALL_BASE/$NEW_DIR_NAME/bin/orca-ide" "$BIN_LINK"
+BIN_DIR="$(dirname "$BIN_LINK")"
+if [[ -w "$BIN_DIR" ]]; then
+  ln -sfn "$INSTALL_BASE/$NEW_DIR_NAME/bin/orca-ide" "$BIN_LINK"
+elif (( AUTO_YES )) || [[ ! -t 0 ]]; then
+  if ! sudo -n ln -sfn "$INSTALL_BASE/$NEW_DIR_NAME/bin/orca-ide" "$BIN_LINK"; then
+    echo "${RED}::${RESET} ${BOLD}ERROR: passwordless sudo is required to update $BIN_LINK non-interactively (or set ORCA_BIN_LINK=\$HOME/.local/bin/orca-ide).${RESET}" >&2
+    exit 1
+  fi
+else
+  sudo ln -sfn "$INSTALL_BASE/$NEW_DIR_NAME/bin/orca-ide" "$BIN_LINK"
+fi
 
 if [[ ! -x "$BIN_LINK" ]]; then
   echo "${RED}::${RESET} ${BOLD}ERROR: $BIN_LINK is missing or not executable after install!${RESET}" >&2

@@ -150,3 +150,15 @@ scheduled Quiet Hours unloads.
        immediately. **UPS battery shutdown**, **Down Fleet**
        (`POST /api/fleet/down`), **Graceful Power-Cycle**, and **Maintenance
        idle gates** still stop or guard it regardless of `stop_on_quiet_hours`.
+
+---
+
+## 5. Checking for Updates & Upgrading `orca-server`
+
+Because Orca ships frequent releases, Chaldea tracks `orca-server` natively in **System → Doctor & Tools** (`GET /api/tools?check_updates=1` compares your installed `orca-ide` release against the latest `stablyai/orca` GitHub Release).
+
+Install the de-identified updater from `uplink/examples/orca-mgmt/orca-update-server` into `~/.local/bin/orca-update-server` (`chmod 755`):
+
+- **CLI (interactive):** `orca-update-server` (or `orca-update-server --yes` non-interactively).
+- **Aurora Web UI:** Open **System → Doctor & Tools → Companion Tools**, click **Check Updates**, and click **Upgrade** on `orca-server` (`POST /api/tools/orca-server/upgrade`, `Admin` scope). To allow non-interactive upgrades without a sudo prompt, either install the symlink into a user-writable directory (`ORCA_BIN_LINK=$HOME/.local/bin/orca-ide`) or grant passwordless `ln -sfn` for `/usr/local/bin/orca-ide`.
+- Stopped on-demand services stay stopped after upgrading; running services restart and verify TCP readiness before pruning older versions.

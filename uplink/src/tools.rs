@@ -7,6 +7,7 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use serde::Serialize;
@@ -68,11 +69,21 @@ pub struct ToolStatus {
     pub update_available: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub update_error: Option<String>,
+    pub upgradeable: bool,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct ToolUpgradeResult {
+    pub tool: String,
+    pub previous_version: Option<String>,
+    pub new_version: Option<String>,
+    pub output: String,
 }
 
 #[derive(Default)]
 pub struct ToolCache {
     upstream: tokio::sync::Mutex<HashMap<String, (Instant, UpstreamInfo)>>,
+    orca_upgrading: AtomicBool,
 }
 
 /// Merge built-in defaults with `config.tools` (expand, override, or disable with `enabled = false`).
@@ -133,6 +144,22 @@ pub fn resolve_registry(config: &Config) -> Vec<ResolvedTool> {
                 package: None,
                 install_hint: Some(
                     "cargo install --git https://github.com/original-el8/corona".into(),
+                ),
+            },
+            true,
+        ),
+        (
+            ResolvedTool {
+                name: "orca-server".into(),
+                program: PathBuf::from("orca-ide"),
+                version_args: vec!["--version".into()],
+                description: "On-demand Orca remote workspace server (managed via systemd user unit)"
+                    .into(),
+                check: ToolCheckKind::GithubRelease,
+                repo: Some("stablyai/orca".into()),
+                package: None,
+                install_hint: Some(
+                    "See docs/orca-server.md or run orca-update-server".into(),
                 ),
             },
             true,
@@ -284,6 +311,134 @@ pub fn extract_version_line(stdout: &str, stderr: &str) -> Option<String> {
         return Some(with_ver.clone());
     }
     lines.into_iter().next()
+}
+
+/// Detect an installed `orca-server` version without launching Electron/GUI dependencies by
+/// reading the `VERSION` file or directory name alongside the canonicalized `bin/orca-ide` target.
+pub fn probe_orca_install_version(resolved_bin: &Path) -> Option<String> {
+    let canonical =
+        std::fs::canonicalize(resolved_bin).unwrap_or_else(|_| resolved_bin.to_path_buf());
+    // Expected layout: <root>/orca-server-<ver>-linux-<arch>/bin/orca-ide
+    let install_dir = canonical.parent()?.parent()?;
+    if let Ok(text) = std::fs::read_to_string(install_dir.join("VERSION"))
+        && let Some((maj, min, patch)) = extract_semver(&text)
+    {
+        return Some(format!("{maj}.{min}.{patch}"));
+    }
+    if let Some(dir_name) = install_dir.file_name().and_then(|n| n.to_str())
+        && let Some((maj, min, patch)) = extract_semver(dir_name)
+    {
+        return Some(format!("{maj}.{min}.{patch}"));
+    }
+    None
+}
+
+fn find_orca_updater() -> Option<PathBuf> {
+    let local = crate::util::home_dir().join(".local/bin/orca-update-server");
+    if local.is_file() {
+        return Some(local);
+    }
+    find_on_path(Path::new("orca-update-server"))
+}
+
+/// Run the allowlisted `orca-update-server --yes` helper with bounded output and process-group
+/// timeout cleanup. Single-flight guarded via `ToolCache::orca_upgrading`.
+pub async fn upgrade_orca_server(
+    cache: &ToolCache,
+) -> Result<ToolUpgradeResult, (axum::http::StatusCode, String)> {
+    use axum::http::StatusCode;
+    let Some(updater) = find_orca_updater() else {
+        return Err((
+            StatusCode::NOT_FOUND,
+            "orca-update-server helper not found in ~/.local/bin or PATH (install from uplink/examples/orca-mgmt/)"
+                .to_owned(),
+        ));
+    };
+    if cache
+        .orca_upgrading
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return Err((
+            StatusCode::CONFLICT,
+            "an orca-server upgrade is already in progress".to_owned(),
+        ));
+    }
+    struct ResetGuard<'a>(&'a AtomicBool);
+    impl Drop for ResetGuard<'_> {
+        fn drop(&mut self) {
+            self.0.store(false, Ordering::Release);
+        }
+    }
+    let _guard = ResetGuard(&cache.orca_upgrading);
+
+    let prev_ver = find_on_path(Path::new("orca-ide"))
+        .as_deref()
+        .and_then(probe_orca_install_version);
+
+    let mut cmd = Command::new(&updater);
+    cmd.arg("--yes").env("NO_COLOR", "1").env("TERM", "dumb");
+
+    const UPGRADE_TIMEOUT: Duration = Duration::from_secs(180);
+    const MAX_UPGRADE_OUTPUT: usize = 64 * 1024;
+    let outcome = crate::proc_runner::run_bounded_output(cmd, UPGRADE_TIMEOUT, MAX_UPGRADE_OUTPUT)
+        .await
+        .map_err(|e| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("failed to launch orca-update-server: {e}"),
+            )
+        })?;
+
+    let out = match outcome {
+        crate::proc_runner::BoundedOutcome::Exited(o) => o,
+        crate::proc_runner::BoundedOutcome::TimedOut => {
+            return Err((
+                StatusCode::GATEWAY_TIMEOUT,
+                format!(
+                    "orca-update-server timed out after {}s",
+                    UPGRADE_TIMEOUT.as_secs()
+                ),
+            ));
+        }
+    };
+
+    let stdout = strip_ansi(&String::from_utf8_lossy(&out.stdout));
+    let stderr = strip_ansi(&String::from_utf8_lossy(&out.stderr));
+    let combined = [stdout.trim(), stderr.trim()]
+        .into_iter()
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n");
+
+    if !out.status.success() {
+        let snippet: String = combined.chars().take(600).collect();
+        return Err((
+            StatusCode::BAD_GATEWAY,
+            if snippet.is_empty() {
+                format!("orca-update-server exited with {}", out.status)
+            } else {
+                format!("orca-update-server failed ({}): {snippet}", out.status)
+            },
+        ));
+    }
+
+    // Clear cached upstream release info so the next check reflects fresh state.
+    {
+        let mut guard = cache.upstream.lock().await;
+        guard.retain(|k, _| !k.starts_with("orca-server:"));
+    }
+
+    let new_ver = find_on_path(Path::new("orca-ide"))
+        .as_deref()
+        .and_then(probe_orca_install_version);
+
+    Ok(ToolUpgradeResult {
+        tool: "orca-server".to_owned(),
+        previous_version: prev_ver,
+        new_version: new_ver,
+        output: combined,
+    })
 }
 
 async fn probe_version(program: &Path, args: &[String]) -> Option<String> {
@@ -484,13 +639,25 @@ pub fn compare_update(
 pub async fn probe_all(config: &Config, cache: &ToolCache, check_updates: bool) -> Vec<ToolStatus> {
     let registry = resolve_registry(config);
     let mut out = Vec::with_capacity(registry.len());
+    let has_orca_updater = find_orca_updater().is_some();
     for tool in registry {
         let resolved_path = find_on_path(&tool.program);
-        let version = match &resolved_path {
-            Some(path) => probe_version(path, &tool.version_args).await,
-            None => probe_version(&tool.program, &tool.version_args).await,
+        let version = if tool.name.eq_ignore_ascii_case("orca-server") {
+            match &resolved_path {
+                Some(path) => match probe_orca_install_version(path) {
+                    Some(v) => Some(v),
+                    None => probe_version(path, &tool.version_args).await,
+                },
+                None => None,
+            }
+        } else {
+            match &resolved_path {
+                Some(path) => probe_version(path, &tool.version_args).await,
+                None => probe_version(&tool.program, &tool.version_args).await,
+            }
         };
         let installed = resolved_path.is_some() || version.is_some();
+        let upgradeable = tool.name.eq_ignore_ascii_case("orca-server") && has_orca_updater;
 
         let upstream = if check_updates && tool.check != ToolCheckKind::None {
             let cache_key = format!(
@@ -541,6 +708,7 @@ pub async fn probe_all(config: &Config, cache: &ToolCache, check_updates: bool) 
             upstream_url: upstream.as_ref().and_then(|u| u.url.clone()),
             update_available,
             update_error: upstream.as_ref().and_then(|u| u.error.clone()),
+            upgradeable,
         });
     }
     out
@@ -593,10 +761,34 @@ mod tests {
 
         let reg = resolve_registry(&cfg);
         let names: Vec<&str> = reg.iter().map(|t| t.name.as_str()).collect();
-        assert_eq!(names, vec!["flare", "astrolabe", "hf", "nvtop"]);
+        assert_eq!(
+            names,
+            vec!["flare", "astrolabe", "hf", "orca-server", "nvtop"]
+        );
         assert_eq!(reg[0].check, ToolCheckKind::None);
         assert_eq!(reg[2].program, PathBuf::from("/opt/hf"));
-        assert_eq!(reg[3].repo.as_deref(), Some("Syllo/nvtop"));
+        assert_eq!(reg[3].repo.as_deref(), Some("stablyai/orca"));
+        assert_eq!(reg[4].repo.as_deref(), Some("Syllo/nvtop"));
+    }
+
+    #[test]
+    fn orca_install_version_reads_version_file_and_dir_fallback() {
+        let dir = std::env::temp_dir().join(format!("chaldea-orca-ver-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let install = dir.join("orca-server-0.1.9-linux-arm64");
+        let bin_dir = install.join("bin");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        let bin = bin_dir.join("orca-ide");
+        std::fs::write(&bin, "#!/bin/sh\n").unwrap();
+
+        // Fallback to directory name when VERSION file is absent.
+        assert_eq!(probe_orca_install_version(&bin).as_deref(), Some("0.1.9"));
+
+        // Prefers explicit VERSION file when present.
+        std::fs::write(install.join("VERSION"), "0.2.3+abc123\n").unwrap();
+        assert_eq!(probe_orca_install_version(&bin).as_deref(), Some("0.2.3"));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

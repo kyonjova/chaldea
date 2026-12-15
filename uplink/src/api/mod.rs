@@ -818,6 +818,7 @@ define_protected_routes! {
     "/api/benchmark/stream" => { GET: jobs::stream_benchmark => Read },
     "/api/benchmark/cancel" => { POST: jobs::cancel_benchmark => Control },
     "/api/tools" => { GET: system::get_tools => Read },
+    "/api/tools/orca-server/upgrade" => { POST: system::upgrade_orca_server => Admin },
     "/api/maintenance" => { GET: jobs::get_maintenance => Read },
     "/api/maintenance/update" => { POST: jobs::start_maintenance_update => Admin },
     "/api/maintenance/reboot" => { POST: jobs::confirm_maintenance_reboot => Admin },

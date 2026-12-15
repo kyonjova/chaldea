@@ -1280,6 +1280,7 @@ export interface ToolStatus {
 	upstream_url?: string | null;
 	update_available?: boolean | null;
 	update_error?: string | null;
+	upgradeable?: boolean;
 }
 
 export interface AuditEntry {

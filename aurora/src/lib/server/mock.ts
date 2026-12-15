@@ -1480,9 +1480,39 @@ class MockCluster {
 						version: 'corona 0.1.1',
 						check: 'github_release',
 						latest: check ? 'v0.1.1' : null,
-						update_available: check ? false : null
+						update_available: check ? false : null,
+						upgradeable: false
+					},
+					{
+						name: 'orca-server',
+						description: 'On-demand Orca remote workspace server (managed via systemd user unit)',
+						program: 'orca-ide',
+						installed: true,
+						resolved_path: '/usr/local/bin/orca-ide',
+						version: '0.1.8',
+						check: 'github_release',
+						latest: check ? 'v0.1.9' : null,
+						update_available: check ? true : null,
+						upgradeable: true
 					}
 				]
+			});
+		}
+
+		if (subpath === 'tools/orca-server/upgrade' && method === 'POST') {
+			this.pushAudit({
+				category: 'maintenance',
+				event: 'tool_upgraded',
+				tool: 'orca-server',
+				key: 'operator',
+				previous_version: '0.1.8',
+				new_version: '0.1.9'
+			});
+			return jsonRes({
+				tool: 'orca-server',
+				previous_version: '0.1.8',
+				new_version: '0.1.9',
+				output: ':: Fetching orca-server 0.1.9 (linux-arm64)...\n:: Upgrade complete (0.1.8 -> 0.1.9).'
 			});
 		}
 

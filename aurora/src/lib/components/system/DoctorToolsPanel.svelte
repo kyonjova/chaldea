@@ -2,6 +2,7 @@
 	import { onMount } from 'svelte';
 	import {
 		AlertTriangle,
+		ArrowUpCircle,
 		CheckCircle2,
 		Info,
 		Package,
@@ -9,8 +10,9 @@
 		ShieldCheck,
 		XCircle
 	} from '@lucide/svelte';
-	import { fetchJsonOrNull } from '$lib/api';
+	import { apiPost, fetchJsonOrNull } from '$lib/api';
 	import StatusBadge from '$lib/components/StatusBadge.svelte';
+	import { cluster } from '$lib/stores/cluster.svelte';
 	import type { DoctorReport, ToolStatus } from '$lib/types';
 
 	// Doctor & Tools state
@@ -18,6 +20,41 @@
 	let tools = $state<ToolStatus[]>([]);
 	let checkingUpdates = $state(false);
 	let loadingDoctor = $state(false);
+	let upgradingOrca = $state(false);
+	let orcaUpgradeLog = $state<string | null>(null);
+
+	async function upgradeOrcaServer() {
+		upgradingOrca = true;
+		orcaUpgradeLog = null;
+		try {
+			const res = await apiPost<{
+				previous_version?: string | null;
+				new_version?: string | null;
+				output?: string;
+			}>('/api/tools/orca-server/upgrade', undefined, {
+				fallbackError: 'Orca server upgrade failed'
+			});
+			if (!res.ok) {
+				cluster.pushToast('err', res.error);
+				orcaUpgradeLog = res.error;
+				return;
+			}
+			const from = res.data.previous_version ?? 'none';
+			const to = res.data.new_version ?? 'latest';
+			cluster.pushToast(
+				'ok',
+				from === to
+					? `orca-server (${to}) is already up to date`
+					: `Upgraded orca-server: ${from} → ${to}`
+			);
+			if (res.data.output) {
+				orcaUpgradeLog = res.data.output;
+			}
+			await loadDoctorAndTools(true, false);
+		} finally {
+			upgradingOrca = false;
+		}
+	}
 
 	async function loadDoctorAndTools(checkUpdates: boolean, probeSsh = false) {
 		loadingDoctor = true;
@@ -137,11 +174,30 @@
 									<span class="cockpit-pill px-2 py-0.5 font-mono text-[11px]" style="color: var(--c-subtext)">
 										{tool.installed ? tool.version || 'installed' : 'missing'}
 									</span>
+									{#if tool.name === 'orca-server' && tool.upgradeable}
+										<button
+											type="button"
+											disabled={upgradingOrca}
+											class="inline-flex min-h-7 items-center gap-1 rounded-lg px-2.5 text-[11px] font-semibold transition hover:brightness-110 disabled:opacity-50"
+											style="background: {tool.update_available ? 'var(--c-amber)' : 'var(--c-surface-alt)'}; color: {tool.update_available ? 'var(--c-bg)' : 'var(--c-accent)'}"
+											title="Run allowlisted orca-update-server --yes (preserves stopped on-demand state or restarts cleanly if active)"
+											onclick={upgradeOrcaServer}
+										>
+											<ArrowUpCircle class="h-3 w-3 {upgradingOrca ? 'animate-spin' : ''}" />
+											{upgradingOrca ? 'Upgrading…' : 'Upgrade'}
+										</button>
+									{/if}
 								</div>
 							</div>
 							<p class="mt-1 text-[11px]" style="color: var(--c-muted)">{tool.description}</p>
 							{#if tool.update_error}
 								<p class="mt-1 text-[11px]" style="color: var(--c-amber)">{tool.update_error}</p>
+							{/if}
+							{#if tool.name === 'orca-server' && orcaUpgradeLog}
+								<pre
+									class="mt-2 max-h-36 overflow-auto rounded-lg p-2 font-mono text-[10.5px] leading-relaxed whitespace-pre-wrap"
+									style="background: var(--c-surface); color: var(--c-subtext)"
+								>{orcaUpgradeLog}</pre>
 							{/if}
 						</div>
 					{/each}

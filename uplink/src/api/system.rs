@@ -238,6 +238,28 @@ pub(super) async fn get_tools(
     }))
 }
 
+/// Trigger an allowlisted non-interactive `orca-update-server --yes` upgrade (`Admin` scope).
+pub(super) async fn upgrade_orca_server(
+    State(app): State<Arc<App>>,
+    Extension(KeyName(key)): Extension<KeyName>,
+) -> Result<Json, ApiError> {
+    let result = tools::upgrade_orca_server(&app.tool_cache)
+        .await
+        .map_err(|(code, msg)| ApiError(code, msg))?;
+    app.record_audit(
+        "maintenance",
+        json!({
+            "event": "tool_upgraded",
+            "tool": result.tool,
+            "key": key,
+            "previous_version": result.previous_version,
+            "new_version": result.new_version,
+        }),
+    )
+    .await;
+    Ok(Json(json!(result)))
+}
+
 #[derive(Default, Deserialize)]
 #[serde(default)]
 pub(super) struct AuditQuery {
