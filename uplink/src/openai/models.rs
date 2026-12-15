@@ -12,7 +12,7 @@ fn configured_keys(cfg: &OpenAiRouterConfig) -> Vec<String> {
         .api_key_env
         .as_deref()
         .map(str::trim)
-        .filter(|s| !s.is_empty())
+        .filter(|s| crate::util::is_valid_env_var_name(s))
         && let Ok(val) = std::env::var(var)
     {
         let trimmed = val.trim();
@@ -244,11 +244,21 @@ fn build_model_object(id: &str, list: &[&RouteTarget], hotswap_enabled: bool) ->
 /// as a chat model for OpenAI gateways), breaking ties by lowest `(load, model, group)`.
 fn select_primary_active_target(targets: &[RouteTarget]) -> Option<&RouteTarget> {
     targets.iter().min_by_key(|t| {
+        let non_text = !t
+            .model_meta
+            .as_ref()
+            .is_none_or(ModelMetadata::produces_text);
         let is_media = t
             .model_meta
             .as_ref()
             .is_some_and(ModelMetadata::produces_media);
-        (is_media, t.load, t.model.as_str(), t.group.as_str())
+        (
+            non_text,
+            is_media,
+            t.load,
+            t.model.as_str(),
+            t.group.as_str(),
+        )
     })
 }
 

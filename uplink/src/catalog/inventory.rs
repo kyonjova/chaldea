@@ -590,12 +590,20 @@ pub fn compute_dir_fingerprint(dir: &Path) -> CoreFingerprint {
         None => (dir.to_path_buf(), Vec::new()),
     };
 
-    // Also count `.incomplete` blobs inside an HF Hub cache repo's own `blobs/` dir so interrupted
-    // HF cache downloads are still caught accurately.
+    // Also count `.incomplete` blobs inside an HF Hub cache repo's own non-symlink `blobs/` dir
+    // (bounded by `FP_MAX_ENTRIES`) so interrupted HF cache downloads are still caught accurately.
+    let local_blobs_dir = dir.join("blobs");
     if !allowed_symlink_roots.is_empty()
-        && let Ok(blob_entries) = fs::read_dir(dir.join("blobs"))
+        && fs::symlink_metadata(&local_blobs_dir)
+            .is_ok_and(|m| m.is_dir() && !m.file_type().is_symlink())
+        && let Ok(blob_entries) = fs::read_dir(&local_blobs_dir)
     {
         for entry in blob_entries.flatten() {
+            visited += 1;
+            if visited > FP_MAX_ENTRIES {
+                fp.scan_truncated = true;
+                break;
+            }
             if let Some(name) = entry.file_name().to_str()
                 && is_incomplete_marker(name)
             {

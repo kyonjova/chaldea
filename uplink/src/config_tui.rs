@@ -360,7 +360,14 @@ pub fn set_config_key(table: &mut toml::Table, key: &str, raw_value: &str) -> Re
             }
             set_optional_string(table, Some("openai"), "public_url", trimmed)
         }
-        "openai.api_key_env" => set_optional_string(table, Some("openai"), "api_key_env", trimmed),
+        "openai.api_key_env" => {
+            if !is_clear_sentinel(trimmed) && !crate::util::is_valid_env_var_name(trimmed) {
+                return Err(
+                    "openai.api_key_env must be a valid environment variable identifier like CHALDEA_OPENAI_API_KEY (not a literal key; pass 'none' to clear)".into(),
+                );
+            }
+            set_optional_string(table, Some("openai"), "api_key_env", trimmed)
+        }
         "openai.active_model_alias" => {
             set_optional_string(table, Some("openai"), "active_model_alias", trimmed)
         }
@@ -794,7 +801,13 @@ pub fn run_show(config_dir: &Path) -> Result<(), Failure> {
     println!("  openai.require_auth        = {}", cfg.openai.require_auth);
     println!(
         "  openai.api_key_env         = {}",
-        opt_display(cfg.openai.api_key_env.as_deref(), "(unset)")
+        opt_display(
+            cfg.openai
+                .api_key_env
+                .as_deref()
+                .map(crate::util::sanitize_env_var_display),
+            "(unset)"
+        )
     );
     println!(
         "  openai.active_model_alias  = {}",
@@ -1740,7 +1753,13 @@ fn edit_openai_menu(doc: &mut ConfigDoc) -> Result<(), Failure> {
             ),
             (
                 "openai.api_key_env".to_owned(),
-                opt_display(oa.api_key_env.as_deref(), "(unset)").to_owned(),
+                opt_display(
+                    oa.api_key_env
+                        .as_deref()
+                        .map(crate::util::sanitize_env_var_display),
+                    "(unset)",
+                )
+                .to_owned(),
             ),
             (
                 "openai.active_model_alias".to_owned(),
@@ -1810,10 +1829,18 @@ fn edit_openai_menu(doc: &mut ConfigDoc) -> Result<(), Failure> {
             Some(4) => {
                 cursor = 4;
                 println!();
-                let cur = opt_display(oa.api_key_env.as_deref(), "CHALDEA_OPENAI_API_KEY");
+                let cur = opt_display(
+                    oa.api_key_env
+                        .as_deref()
+                        .map(crate::util::sanitize_env_var_display),
+                    "CHALDEA_OPENAI_API_KEY",
+                );
                 if let Some(val) = prompt_line_keep("OpenAI API key env var", cur, true)? {
-                    set_config_key(&mut doc.table, "openai.api_key_env", &val)?;
-                    doc.dirty = true;
+                    if let Err(e) = set_config_key(&mut doc.table, "openai.api_key_env", &val) {
+                        pause_message(&format!("{RED}Error: {e}{RESET}"));
+                    } else {
+                        doc.dirty = true;
+                    }
                 }
             }
             Some(5) => {

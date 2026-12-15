@@ -2793,6 +2793,7 @@ class MockCluster {
 					'upgrading_controller',
 					'rebooting_peers',
 					'rebooting_controller',
+					'verifying_reboot',
 					'shutting_down_peers',
 					'shutting_down_controller'
 				].includes(this.currentMaint.state)
@@ -3019,7 +3020,18 @@ class MockCluster {
 		}
 
 		if (subpath === 'maintenance/cancel' && method === 'POST') {
-			if (!this.currentMaint) return jsonRes({ error: 'no maintenance job' }, 409);
+			const cancellable = [
+				'upgrading_peers',
+				'upgrading_controller',
+				'rebooting_peers',
+				'rebooting_controller',
+				'verifying_reboot',
+				'shutting_down_peers',
+				'shutting_down_controller'
+			];
+			if (!this.currentMaint || !cancellable.includes(this.currentMaint.state)) {
+				return jsonRes({ error: 'no active maintenance job to cancel' }, 409);
+			}
 			this.maintCancelRequested = true;
 			return jsonRes({ job: this.currentMaint }, 202);
 		}
