@@ -8,6 +8,7 @@
 		Plus,
 		RefreshCw,
 		RotateCw,
+		Search,
 		Square,
 		Terminal,
 		Trash2,
@@ -28,6 +29,10 @@
 	let refreshTimer: ReturnType<typeof setTimeout> | null = null;
 	let actionId = $state<string | null>(null);
 	let nodeFilter = $state<string>('all');
+	let stateFilter = $state<'all' | 'ready' | 'stopped'>('all');
+	let kindFilter = $state<'all' | 'comfy' | 'http' | 'tcp'>('all');
+	let serviceSearch = $state('');
+	let serviceSort = $state<'state' | 'name' | 'kind'>('state');
 	let fullGroup = $state<string>('');
 	let addOpen = $state(false);
 	let addError = $state<string | null>(null);
@@ -73,19 +78,49 @@
 		});
 	});
 
+	let filteredServices = $derived.by(() => {
+		const q = serviceSearch.trim().toLowerCase();
+		return liveServices.filter((svc) => {
+			if (stateFilter === 'ready' && svc.state !== 'ready') return false;
+			if (stateFilter === 'stopped' && svc.state === 'ready') return false;
+			if (kindFilter !== 'all' && svc.kind !== kindFilter) return false;
+			if (!q) return true;
+			return (
+				svc.id.toLowerCase().includes(q) ||
+				svc.name.toLowerCase().includes(q) ||
+				(svc.url ?? '').toLowerCase().includes(q) ||
+				(svc.node ?? '').toLowerCase().includes(q) ||
+				svc.kind.toLowerCase().includes(q)
+			);
+		});
+	});
+
 	let groupedByNode = $derived.by(() => {
 		const map = new Map<string, ServiceStatus[]>();
 		for (const n of nodeNames) map.set(n, []);
-		for (const svc of liveServices) {
+		for (const svc of filteredServices) {
 			const key = svc.node || 'controller';
 			const arr = map.get(key) ?? [];
 			arr.push(svc);
 			map.set(key, arr);
 		}
-		return [...map.entries()].filter(([k, list]) => {
-			if (nodeFilter !== 'all' && k !== nodeFilter) return false;
-			return list.length > 0;
-		});
+		const stateRank = (s: ServiceStatus['state']) =>
+			s === 'ready' ? 0 : s === 'starting' || s === 'stopping' ? 1 : 2;
+		return [...map.entries()]
+			.filter(([k, list]) => {
+				if (nodeFilter !== 'all' && k !== nodeFilter) return false;
+				return list.length > 0;
+			})
+			.map(([k, list]) => {
+				const sorted = [...list].sort((a, b) => {
+					if (serviceSort === 'name') return a.name.localeCompare(b.name);
+					if (serviceSort === 'kind') {
+						return a.kind.localeCompare(b.kind) || a.name.localeCompare(b.name);
+					}
+					return stateRank(a.state) - stateRank(b.state) || a.name.localeCompare(b.name);
+				});
+				return [k, sorted] as [string, ServiceStatus[]];
+			});
 	});
 
 	onMount(() => {
@@ -332,38 +367,99 @@
 		</div>
 	</section>
 
-	<!-- Node Filter Pills -->
-	{#if nodeNames.length > 1}
-		<div class="flex flex-wrap items-center gap-1.5 text-xs">
-			<button
-				type="button"
-				class="rounded-full px-3 py-1 font-medium transition"
-				style="
-					background: {nodeFilter === 'all' ? 'var(--c-surface-alt)' : 'var(--c-surface)'};
-					color: {nodeFilter === 'all' ? 'var(--c-accent)' : 'var(--c-muted)'};
-					border: 1px solid {nodeFilter === 'all' ? 'var(--c-accent)' : 'color-mix(in srgb, var(--c-border) 40%, transparent)'};
-				"
-				onclick={() => (nodeFilter = 'all')}
-			>
-				All Nodes ({liveServices.length})
-			</button>
-			{#each nodeNames as n (n)}
-				{@const count = liveServices.filter((s) => (s.node || 'controller') === n).length}
+	<!-- Filter, Search & Sort Bar -->
+	<div class="flex flex-wrap items-center justify-between gap-2 text-xs">
+		<div class="flex flex-wrap items-center gap-1.5">
+			{#if nodeNames.length > 1}
 				<button
 					type="button"
-					class="rounded-full px-3 py-1 font-mono font-medium transition"
+					class="rounded-full px-3 py-1 font-medium transition"
 					style="
-						background: {nodeFilter === n ? 'var(--c-surface-alt)' : 'var(--c-surface)'};
-						color: {nodeFilter === n ? 'var(--c-accent)' : 'var(--c-muted)'};
-						border: 1px solid {nodeFilter === n ? 'var(--c-accent)' : 'color-mix(in srgb, var(--c-border) 40%, transparent)'};
+						background: {nodeFilter === 'all' ? 'var(--c-surface-alt)' : 'var(--c-surface)'};
+						color: {nodeFilter === 'all' ? 'var(--c-accent)' : 'var(--c-muted)'};
+						border: 1px solid {nodeFilter === 'all' ? 'var(--c-accent)' : 'color-mix(in srgb, var(--c-border) 40%, transparent)'};
 					"
-					onclick={() => (nodeFilter = n)}
+					onclick={() => (nodeFilter = 'all')}
 				>
-					{n} ({count})
+					All Nodes ({liveServices.length})
+				</button>
+				{#each nodeNames as n (n)}
+					{@const count = liveServices.filter((s) => (s.node || 'controller') === n).length}
+					<button
+						type="button"
+						class="rounded-full px-3 py-1 font-mono font-medium transition"
+						style="
+							background: {nodeFilter === n ? 'var(--c-surface-alt)' : 'var(--c-surface)'};
+							color: {nodeFilter === n ? 'var(--c-accent)' : 'var(--c-muted)'};
+							border: 1px solid {nodeFilter === n ? 'var(--c-accent)' : 'color-mix(in srgb, var(--c-border) 40%, transparent)'};
+						"
+						onclick={() => (nodeFilter = n)}
+					>
+						{n} ({count})
+					</button>
+				{/each}
+			{/if}
+			{#each [
+				{ id: 'all', label: 'All States' },
+				{ id: 'ready', label: 'Ready' },
+				{ id: 'stopped', label: 'Stopped' }
+			] as st (st.id)}
+				<button
+					type="button"
+					class="rounded-full px-2.5 py-1 font-medium transition"
+					style="
+						background: {stateFilter === st.id ? 'var(--c-surface-alt)' : 'var(--c-surface)'};
+						color: {stateFilter === st.id ? 'var(--c-cyan)' : 'var(--c-muted)'};
+						border: 1px solid {stateFilter === st.id ? 'var(--c-cyan)' : 'color-mix(in srgb, var(--c-border) 40%, transparent)'};
+					"
+					onclick={() => (stateFilter = st.id as typeof stateFilter)}
+				>
+					{st.label}
+				</button>
+			{/each}
+			{#each [
+				{ id: 'all', label: 'All Kinds' },
+				{ id: 'comfy', label: 'Comfy' },
+				{ id: 'http', label: 'HTTP' },
+				{ id: 'tcp', label: 'TCP' }
+			] as kd (kd.id)}
+				<button
+					type="button"
+					class="rounded-full px-2.5 py-1 font-mono font-medium transition"
+					style="
+						background: {kindFilter === kd.id ? 'var(--c-surface-alt)' : 'var(--c-surface)'};
+						color: {kindFilter === kd.id ? 'var(--c-violet)' : 'var(--c-muted)'};
+						border: 1px solid {kindFilter === kd.id ? 'var(--c-violet)' : 'color-mix(in srgb, var(--c-border) 40%, transparent)'};
+					"
+					onclick={() => (kindFilter = kd.id as typeof kindFilter)}
+				>
+					{kd.label}
 				</button>
 			{/each}
 		</div>
-	{/if}
+
+		<div class="flex w-full flex-wrap items-center gap-2 sm:w-auto">
+			<div class="relative flex-1 sm:w-52 sm:flex-none">
+				<Search class="pointer-events-none absolute top-1/2 left-3 h-3.5 w-3.5 -translate-y-1/2" style="color: var(--c-muted)" />
+				<input
+					bind:value={serviceSearch}
+					placeholder="Search services…"
+					class="min-h-8 w-full rounded-xl border pr-3 pl-8 text-xs outline-none"
+					style="background: var(--c-surface); border-color: var(--c-border); color: var(--c-text)"
+				/>
+			</div>
+			<select
+				bind:value={serviceSort}
+				aria-label="Sort services"
+				class="min-h-8 rounded-xl border px-2.5 text-xs outline-none"
+				style="background: var(--c-surface); border-color: var(--c-border); color: var(--c-text)"
+			>
+				<option value="state">Sort: State</option>
+				<option value="name">Sort: Name (A–Z)</option>
+				<option value="kind">Sort: Kind</option>
+			</select>
+		</div>
+	</div>
 
 	<!-- Per-Node Services Grid -->
 	{#if loading && liveServices.length === 0}

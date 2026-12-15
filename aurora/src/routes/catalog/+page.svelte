@@ -3,6 +3,7 @@
 	import { Flame, RefreshCw, Search } from '@lucide/svelte';
 	import { apiPost, fetchJsonOrNull } from '$lib/api';
 	import ModalShell from '$lib/components/ModalShell.svelte';
+	import PaginationBar from '$lib/components/PaginationBar.svelte';
 	import CoreInspectorCard, {
 		type DownloadRequest
 	} from '$lib/components/catalog/CoreInspectorCard.svelte';
@@ -31,6 +32,14 @@
 
 	let tab = $state<'cores' | 'recipes' | 'downloads'>('cores');
 	let search = $state('');
+	let coreFilter = $state<'all' | 'matches' | 'local' | 'media'>('all');
+	let coreSort = $state<'default' | 'name' | 'size_desc' | 'size_asc'>('default');
+	let corePage = $state(1);
+	let corePageSize = $state(12);
+	let recipeFilter = $state<'all' | 'downloaded' | 'updates' | 'forks' | 'media'>('all');
+	let recipeSort = $state<'name' | 'status' | 'vram_desc' | 'disk_desc'>('name');
+	let recipePage = $state(1);
+	let recipePageSize = $state(15);
 	let coresData = $state<CoreCatalogResponse | null>(null);
 	let recipesData = $state<RecipeCatalogResponse | null>(null);
 	let downloadsData = $state<DownloadsResponse | null>(null);
@@ -95,26 +104,99 @@
 
 	let filteredCores = $derived.by(() => {
 		const q = search.trim().toLowerCase();
-		const list = coresData?.repos ?? [];
-		if (!q) return list;
-		return list.filter(
-			(r) =>
+		const list = (coresData?.repos ?? []).filter((r) => {
+			if (coreFilter === 'matches' && !r.variants.some((v) => v.matches_cluster)) return false;
+			if (
+				coreFilter === 'local' &&
+				!r.variants.some(
+					(v) => v.local_status !== 'not_downloaded' || (v.cached_on_nodes?.length ?? 0) > 0
+				)
+			) {
+				return false;
+			}
+			if (coreFilter === 'media' && r.modality !== 'diffusion' && r.modality !== 'omni') {
+				return false;
+			}
+			if (!q) return true;
+			return (
 				r.repository.toLowerCase().includes(q) ||
 				(r.base_model ?? '').toLowerCase().includes(q) ||
 				r.source_name.toLowerCase().includes(q)
-		);
+			);
+		});
+		if (coreSort === 'default') return list;
+		const sorted = [...list];
+		const maxBytes = (r: CoreCatalogResponse['repos'][number]) =>
+			Math.max(0, ...r.variants.map((v) => v.total_bytes ?? 0));
+		sorted.sort((a, b) => {
+			if (coreSort === 'name') return a.repository.localeCompare(b.repository);
+			if (coreSort === 'size_desc') {
+				return maxBytes(b) - maxBytes(a) || a.repository.localeCompare(b.repository);
+			}
+			return maxBytes(a) - maxBytes(b) || a.repository.localeCompare(b.repository);
+		});
+		return sorted;
+	});
+
+	let pagedCores = $derived.by(() => {
+		const start = (corePage - 1) * corePageSize;
+		return filteredCores.slice(start, start + corePageSize);
 	});
 
 	let filteredRecipes = $derived.by(() => {
 		const q = search.trim().toLowerCase();
-		const list = recipesData?.recipes ?? [];
-		if (!q) return list;
-		return list.filter(
-			(r) =>
+		const list = (recipesData?.recipes ?? []).filter((r) => {
+			if (recipeFilter === 'downloaded' && r.local_status === 'not_downloaded') return false;
+			if (recipeFilter === 'updates' && r.local_status !== 'update_available') return false;
+			if (recipeFilter === 'forks' && r.source_kind === 'main') return false;
+			if (recipeFilter === 'media' && r.modality !== 'diffusion' && r.modality !== 'omni') {
+				return false;
+			}
+			if (!q) return true;
+			return (
 				r.alias.toLowerCase().includes(q) ||
 				r.served_model_name.toLowerCase().includes(q) ||
 				r.repository.toLowerCase().includes(q)
-		);
+			);
+		});
+		const sorted = [...list];
+		const statusRank = (s: RecipeCatalogItem['local_status']) =>
+			s === 'up_to_date' ? 0 : s === 'update_available' ? 1 : 2;
+		sorted.sort((a, b) => {
+			if (recipeSort === 'status') {
+				return (
+					statusRank(a.local_status) - statusRank(b.local_status) ||
+					a.served_model_name.localeCompare(b.served_model_name)
+				);
+			}
+			if (recipeSort === 'vram_desc') {
+				return (b.device_bytes ?? 0) - (a.device_bytes ?? 0) || a.served_model_name.localeCompare(b.served_model_name);
+			}
+			if (recipeSort === 'disk_desc') {
+				return (b.stored_bytes ?? 0) - (a.stored_bytes ?? 0) || a.served_model_name.localeCompare(b.served_model_name);
+			}
+			return a.served_model_name.localeCompare(b.served_model_name);
+		});
+		return sorted;
+	});
+
+	let pagedRecipes = $derived.by(() => {
+		const start = (recipePage - 1) * recipePageSize;
+		return filteredRecipes.slice(start, start + recipePageSize);
+	});
+
+	$effect(() => {
+		void search;
+		void coreFilter;
+		void coreSort;
+		corePage = 1;
+	});
+
+	$effect(() => {
+		void search;
+		void recipeFilter;
+		void recipeSort;
+		recipePage = 1;
 	});
 
 	onMount(() => {
@@ -565,13 +647,59 @@
 	</div>
 
 	{#if tab === 'cores'}
-		<CoresTab
-			repos={filteredCores}
-			clusterPlatform={coresData?.cluster_platform ?? 'cluster'}
-			onInspect={(repo) => void inspector?.inspect(repo)}
-			onDownload={startDownload}
-			onDelete={openDeleteModal}
-		/>
+		<div class="flex flex-wrap items-center justify-between gap-2 text-xs">
+			<div class="flex flex-wrap items-center gap-1.5">
+				{#each [
+					{ id: 'all', label: 'All Cores' },
+					{ id: 'matches', label: `Matches ${coresData?.cluster_platform ?? 'Cluster'}` },
+					{ id: 'local', label: 'Cached Locally' },
+					{ id: 'media', label: 'Diffusion / Omni' }
+				] as chip (chip.id)}
+					<button
+						type="button"
+						class="rounded-full px-3 py-1 font-medium transition"
+						style="
+							background: {coreFilter === chip.id ? 'var(--c-surface-alt)' : 'var(--c-surface)'};
+							color: {coreFilter === chip.id ? 'var(--c-accent)' : 'var(--c-muted)'};
+							border: 1px solid {coreFilter === chip.id ? 'var(--c-accent)' : 'color-mix(in srgb, var(--c-border) 40%, transparent)'};
+						"
+						onclick={() => (coreFilter = chip.id as typeof coreFilter)}
+					>
+						{chip.label}
+					</button>
+				{/each}
+			</div>
+			<select
+				bind:value={coreSort}
+				aria-label="Sort FLARE cores"
+				class="min-h-8 rounded-xl border px-2.5 text-xs outline-none"
+				style="background: var(--c-surface); border-color: var(--c-border); color: var(--c-text)"
+			>
+				<option value="default">Sort: Catalog Order</option>
+				<option value="name">Sort: Name (A–Z)</option>
+				<option value="size_desc">Sort: Largest First</option>
+				<option value="size_asc">Sort: Smallest First</option>
+			</select>
+		</div>
+		{#if filteredCores.length === 0 && !loading}
+			<div class="cockpit-card p-8 text-center text-sm" style="color: var(--c-muted)">
+				No FLARE cores match the current filter.
+			</div>
+		{:else}
+			<CoresTab
+				repos={pagedCores}
+				clusterPlatform={coresData?.cluster_platform ?? 'cluster'}
+				onInspect={(repo) => void inspector?.inspect(repo)}
+				onDownload={startDownload}
+				onDelete={openDeleteModal}
+			/>
+			<PaginationBar
+				bind:page={corePage}
+				bind:pageSize={corePageSize}
+				total={filteredCores.length}
+				label="cores"
+			/>
+		{/if}
 	{:else if tab === 'recipes'}
 		{#if ignRunning}
 			<div
@@ -605,12 +733,60 @@
 			</div>
 		{/if}
 		<IgnitionValidatorCard onIgniteValidated={openIgniteForValidated} />
-		<RecipesTab
-			recipes={filteredRecipes}
-			onDownload={startDownload}
-			onIgnite={openIgniteForRecipe}
-			onDelete={openDeleteModal}
-		/>
+		<div class="flex flex-wrap items-center justify-between gap-2 text-xs">
+			<div class="flex flex-wrap items-center gap-1.5">
+				{#each [
+					{ id: 'all', label: 'All Recipes' },
+					{ id: 'downloaded', label: 'Downloaded' },
+					{ id: 'updates', label: 'Updates' },
+					{ id: 'forks', label: 'Forks' },
+					{ id: 'media', label: 'Diffusion / Omni' }
+				] as chip (chip.id)}
+					<button
+						type="button"
+						class="rounded-full px-3 py-1 font-medium transition"
+						style="
+							background: {recipeFilter === chip.id ? 'var(--c-surface-alt)' : 'var(--c-surface)'};
+							color: {recipeFilter === chip.id ? 'var(--c-accent)' : 'var(--c-muted)'};
+							border: 1px solid {recipeFilter === chip.id ? 'var(--c-accent)' : 'color-mix(in srgb, var(--c-border) 40%, transparent)'};
+						"
+						onclick={() => (recipeFilter = chip.id as typeof recipeFilter)}
+					>
+						{chip.label}
+					</button>
+				{/each}
+			</div>
+			<select
+				bind:value={recipeSort}
+				aria-label="Sort Ignition recipes"
+				class="min-h-8 rounded-xl border px-2.5 text-xs outline-none"
+				style="background: var(--c-surface); border-color: var(--c-border); color: var(--c-text)"
+			>
+				<option value="name">Sort: Name (A–Z)</option>
+				<option value="status">Sort: Local Status</option>
+				<option value="vram_desc">Sort: VRAM (High→Low)</option>
+				<option value="disk_desc">Sort: Disk (High→Low)</option>
+			</select>
+		</div>
+		{#if filteredRecipes.length === 0 && !loading}
+			<div class="cockpit-card p-8 text-center text-sm" style="color: var(--c-muted)">
+				No Ignition recipes match the current filter.
+			</div>
+		{:else}
+			<RecipesTab
+				recipes={pagedRecipes}
+				onDownload={startDownload}
+				onIgnite={openIgniteForRecipe}
+				onDelete={openDeleteModal}
+			/>
+			<PaginationBar
+				bind:page={recipePage}
+				bind:pageSize={recipePageSize}
+				total={filteredRecipes.length}
+				label="recipes"
+				pageSizes={[10, 15, 25, 50]}
+			/>
+		{/if}
 	{:else}
 		<DownloadsStorageTab
 			{coresData}
