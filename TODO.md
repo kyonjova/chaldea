@@ -182,6 +182,13 @@ Fleet Maintenance + Doctor/Tools/Audit/Config, and `Dockerfile` +
       like OSS Bifrost `Authorization: Basic ...` stored in `uplink.env`,
       encouraged in docs), and refine the Aurora `/models` gateway-refresh pill
       UX when hotswap already keeps saved groups statically advertised.
+- [ ] **De-noise Uplink logs, trace `:7979` hotswap callers & smart `/v1/models`
+      ordering:** Demote routine `200 GET` polling requests (`local-top`, etc.)
+      from `INFO` to `DEBUG`; record caller IP + `User-Agent` on `:7979`
+      hotswap triggers in `journalctl` and `audit.jsonl`; sort `GET /v1/models`
+      with **actively serving models first** (so clients auto-default to the
+      loaded model); and add an optional non-hotswapping `active` virtual model
+      alias that always routes to whichever LLM is currently loaded.
 - [ ] **Maintenance & System UI polish (`FleetMaintTab` & `flare_update`):**
       - Add a live per-Spark status bar (node name + green/red/amber liveness
         indicator & uptime) at the top of Maintenance & System so reboots and
@@ -191,9 +198,10 @@ Fleet Maintenance + Doctor/Tools/Audit/Config, and `Dockerfile` +
         runs with a **Clear / Dismiss** control so finished logs don't persist
         expanded forever, and clear stale `REBOOT REQUIRED` badges once post-reboot
         `boot_id` verification succeeds.
-      - Collapse repeated HyperFlare parity mismatch warnings (e.g., 4× missing
-        checkout path) into one concise actionable diagnostic showing the
-        configured path and pointing to **Fork & Branch Settings**.
+      - Make standalone `chaldea-flare-update verify` inspect recipes &
+        diffusion-recipes SHAs by default (unless explicitly disabled) and
+        collapse repeated HyperFlare parity mismatch warnings into one concise
+        actionable diagnostic showing the configured path.
 - [x] Operation, benchmark, and audit live SSE streams (`GET /api/operation/stream`,
       `GET /api/benchmark/stream`, `GET /api/audit/stream?category=...`) plus
       `GET /api/audit` category/event filtering.
