@@ -127,6 +127,41 @@ Fleet Maintenance + Doctor/Tools/Audit/Config, and `Dockerfile` +
 
 ## Open points
 
+### `v1.1.1` Live-Cluster UX & Diagnostics Polish
+
+- [ ] **Pin favorite models on `/models`:** Add a star/pin toggle on each saved
+      group card (persisted in browser `localStorage` or Uplink state) so pinned
+      favorites always sort to the top of the Models list.
+- [ ] **Catalog Hugging Face model-card hyperlinks:** Make repository names on
+      FLARE Cores and Ignition Recipes cards clickable `<a target="_blank" rel="noopener noreferrer">`
+      links directly to `https://huggingface.co/<org>/<repo>`.
+- [ ] **Rich Download Progress Bar & Collapsible Raw Log:** Show the active
+      downloading `repository` (+ `@revision` and target path/tier) prominently
+      in the `Active Download / Push` card header, parse live progress (`files`,
+      `%`, ETA, and throughput in MB/s or files/s) into a visual progress bar,
+      and tuck the raw streaming output into an expandable dropdown underneath.
+- [ ] **MoE `model.safetensors.index.json` size cap & `scan truncated` fix
+      (`catalog/inventory.rs`):** Raise the metadata hash cap for
+      `*.index.json` files (e.g., 32 MiB instead of 2 MiB) so large MoE
+      checkpoints (`DeepSeek-V4.1`, `MiMo-V2.6`, `GLM-5.3`, `Qwen3.8`) are no
+      longer falsely marked `Incomplete`, and avoid hitting `FP_MAX_ENTRIES` on
+      large `.cache/huggingface/download/` metadata trees.
+- [ ] **Human-readable cross-Spark Mismatch diagnostics (`catalog/inventory.rs`):**
+      Resolve `deployments/<hash>/rank-N/graphs.safetensors` paths back to their
+      parent model/core name where possible, and display exact per-node cached
+      byte sizes (e.g., `spark-1: X MiB vs spark-3: Y MiB`) on mismatch alerts.
+- [ ] **Decouple plain `hf download` from blocking `astrolabe` benchmarks:**
+      Keep `FleetLease` on fabric-saturating `flare orbit push` / `relocate`,
+      but allow `POST /api/benchmark` while a controller-only `hf download` is
+      running (surfacing a non-blocking I/O notice instead of `409 fleet is busy`,
+      while still preventing maintenance reboots and deleting the active target).
+- [ ] **Companion Tools upgrade UX (`DoctorToolsPanel` & `tools.rs`):** Hide or
+      dim/disable the `Upgrade` button on `orca-server` when
+      `update_available === false` (already up to date), and add optional
+      allowlisted one-click upgrade support for `astrolabe` and `hf` (CLI).
+
+### Shipped in `v1.1.0`
+
 - [x] **`chaldea init` TLS preservation & restart guidance:** When re-running
       `chaldea init` on an existing installation with valid certificates in
       `~/.config/chaldea/tls/`, default to keeping the existing CA and leaf
