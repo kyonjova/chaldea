@@ -157,6 +157,12 @@ Fleet Maintenance + Doctor/Tools/Audit/Config, and `Dockerfile` +
       Resolve `deployments/<hash>/rank-N/graphs.safetensors` paths back to their
       parent model/core name where possible, and display exact per-node cached
       byte sizes (e.g., `spark-1: X MiB vs spark-3: Y MiB`) on mismatch alerts.
+- [ ] **Upstream HyperFlare `--dangerously-accept-publisher <NAMESPACE>` support
+      (`control/topology.rs`, `catalog/trust.rs`, `CommandBuilderModal`):**
+      Extract the publisher namespace from `publisher.json` during
+      `/api/cores/inspect-trust` and pass `--dangerously-accept-publisher <NAMESPACE>`
+      alongside `--dangerously-approve-key <FINGERPRINT>` when the operator
+      explicitly approves a first-use third-party publisher key in Aurora.
 - [ ] **Decouple plain `hf download` from `FleetLease` (`catalog/downloads.rs`):**
       Stop holding the global `FleetLease` during controller-only `hf download`
       jobs so operators can still `start`, `stop`, `switch`, `hotswap`, and run
