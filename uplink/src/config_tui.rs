@@ -147,6 +147,46 @@ fn set_optional_string(
     Ok(())
 }
 
+fn ensure_nested_subtable<'a>(
+    root: &'a mut toml::Table,
+    section: &str,
+    sub: &str,
+) -> Result<&'a mut toml::Table, Failure> {
+    let outer = ensure_subtable(root, section)?;
+    let entry = outer
+        .entry(sub.to_owned())
+        .or_insert_with(|| toml::Value::Table(toml::Table::new()));
+    entry
+        .as_table_mut()
+        .ok_or_else(|| format!("'{section}.{sub}' in uplink.toml is not a table").into())
+}
+
+fn set_optional_nested_string(
+    root: &mut toml::Table,
+    section: &str,
+    sub: &str,
+    key: &str,
+    raw: &str,
+) -> Result<(), Failure> {
+    if is_clear_sentinel(raw) {
+        if let Some(toml::Value::Table(outer)) = root.get_mut(section) {
+            if let Some(toml::Value::Table(inner)) = outer.get_mut(sub) {
+                inner.remove(key);
+                if inner.is_empty() {
+                    outer.remove(sub);
+                }
+            }
+            if outer.is_empty() {
+                root.remove(section);
+            }
+        }
+        return Ok(());
+    }
+    ensure_nested_subtable(root, section, sub)?
+        .insert(key.to_owned(), toml::Value::String(raw.trim().to_owned()));
+    Ok(())
+}
+
 /// Apply one dotted key/value update (e.g. `notify.ntfy_url`, `catalog.cores_dir`) to a TOML table.
 pub fn set_config_key(table: &mut toml::Table, key: &str, raw_value: &str) -> Result<(), Failure> {
     let trimmed = raw_value.trim();
@@ -296,29 +336,179 @@ pub fn set_config_key(table: &mut toml::Table, key: &str, raw_value: &str) -> Re
             Ok(())
         }
 
+        // [openai] & [openai.hotswap]
+        "openai.enabled" | "openai.require_auth" | "openai.include_http_services" => {
+            let field = key.strip_prefix("openai.").unwrap();
+            let b = parse_bool(trimmed)?;
+            ensure_subtable(table, "openai")?.insert(field.into(), toml::Value::Boolean(b));
+            Ok(())
+        }
+        "openai.listen" => {
+            if trimmed.is_empty() {
+                return Err("openai.listen cannot be empty".into());
+            }
+            ensure_subtable(table, "openai")?
+                .insert("listen".into(), toml::Value::String(trimmed.to_owned()));
+            Ok(())
+        }
+        "openai.public_url" => {
+            if !is_clear_sentinel(trimmed)
+                && !trimmed.starts_with("http://")
+                && !trimmed.starts_with("https://")
+            {
+                return Err("openai.public_url must start with http:// or https:// (or pass 'none' to clear)".into());
+            }
+            set_optional_string(table, Some("openai"), "public_url", trimmed)
+        }
+        "openai.api_key_env" => set_optional_string(table, Some("openai"), "api_key_env", trimmed),
+        "openai.active_model_alias" => {
+            set_optional_string(table, Some("openai"), "active_model_alias", trimmed)
+        }
+        "openai.connect_timeout_seconds" => {
+            let n = parse_u64(trimmed, key, 1)?;
+            if n > 60 {
+                return Err("openai.connect_timeout_seconds must be <= 60".into());
+            }
+            ensure_subtable(table, "openai")?
+                .insert("connect_timeout_seconds".into(), toml::Value::Integer(n as i64));
+            Ok(())
+        }
+        "openai.hotswap.enabled" | "openai.hotswap.include_saved_groups" => {
+            let field = key.strip_prefix("openai.hotswap.").unwrap();
+            let b = parse_bool(trimmed)?;
+            ensure_nested_subtable(table, "openai", "hotswap")?
+                .insert(field.into(), toml::Value::Boolean(b));
+            Ok(())
+        }
+        "openai.hotswap.min_dwell_seconds"
+        | "openai.hotswap.drain_timeout_seconds"
+        | "openai.hotswap.idle_unload_minutes"
+        | "openai.hotswap.max_loaded_groups"
+        | "openai.hotswap.idle_return_seconds" => {
+            let field = key.strip_prefix("openai.hotswap.").unwrap();
+            let n = parse_u64(trimmed, key, 0)?;
+            ensure_nested_subtable(table, "openai", "hotswap")?
+                .insert(field.into(), toml::Value::Integer(n as i64));
+            Ok(())
+        }
+        "openai.hotswap.swap_timeout_seconds" => {
+            let n = parse_u64(trimmed, key, 10)?;
+            if n > 1800 {
+                return Err("openai.hotswap.swap_timeout_seconds must be <= 1800".into());
+            }
+            ensure_nested_subtable(table, "openai", "hotswap")?
+                .insert("swap_timeout_seconds".into(), toml::Value::Integer(n as i64));
+            Ok(())
+        }
+        "openai.hotswap.idle_return_group" => {
+            set_optional_nested_string(table, "openai", "hotswap", "idle_return_group", trimmed)
+        }
+
+        // [quiet_hours]
+        "quiet_hours.enabled" => {
+            let b = parse_bool(trimmed)?;
+            ensure_subtable(table, "quiet_hours")?.insert("enabled".into(), toml::Value::Boolean(b));
+            Ok(())
+        }
+        "quiet_hours.start_time" | "quiet_hours.end_time" => {
+            let field = key.strip_prefix("quiet_hours.").unwrap();
+            let mut probe = crate::quiet_hours::QuietHoursConfig::default();
+            if field == "start_time" {
+                probe.start_time = trimmed.to_owned();
+            } else {
+                probe.end_time = trimmed.to_owned();
+            }
+            probe
+                .normalize_and_validate()
+                .map_err(|e| format!("invalid {key}: {e}"))?;
+            ensure_subtable(table, "quiet_hours")?
+                .insert(field.into(), toml::Value::String(trimmed.to_owned()));
+            Ok(())
+        }
+        "quiet_hours.resume_mode" => {
+            let v = trimmed.to_ascii_lowercase();
+            if !matches!(v.as_str(), "none" | "last_running" | "saved_groups") {
+                return Err(format!(
+                    "invalid quiet_hours.resume_mode '{trimmed}' (expected none, last_running, or saved_groups)"
+                )
+                .into());
+            }
+            ensure_subtable(table, "quiet_hours")?
+                .insert("resume_mode".into(), toml::Value::String(v));
+            Ok(())
+        }
+
+        // [ups]
+        "ups.enabled" | "ups.unload_on_battery" => {
+            let field = key.strip_prefix("ups.").unwrap();
+            let b = parse_bool(trimmed)?;
+            ensure_subtable(table, "ups")?.insert(field.into(), toml::Value::Boolean(b));
+            Ok(())
+        }
+        "ups.host" => {
+            if trimmed.is_empty() {
+                return Err("ups.host cannot be empty".into());
+            }
+            ensure_subtable(table, "ups")?
+                .insert("host".into(), toml::Value::String(trimmed.to_owned()));
+            Ok(())
+        }
+        "ups.ups_name" => {
+            if !crate::ups::UpsConfig::is_valid_ups_name(trimmed) {
+                return Err(format!("invalid ups.ups_name '{trimmed}'").into());
+            }
+            ensure_subtable(table, "ups")?
+                .insert("ups_name".into(), toml::Value::String(trimmed.to_owned()));
+            Ok(())
+        }
+        "ups.port" => {
+            let n = parse_u64(trimmed, key, 1)?;
+            if n > 65535 {
+                return Err("ups.port must be <= 65535".into());
+            }
+            ensure_subtable(table, "ups")?.insert("port".into(), toml::Value::Integer(n as i64));
+            Ok(())
+        }
+        "ups.shutdown_after_seconds" | "ups.low_battery_pct" => {
+            let field = key.strip_prefix("ups.").unwrap();
+            let n = parse_u64(trimmed, key, 0)?;
+            if field == "low_battery_pct" && n > 100 {
+                return Err("ups.low_battery_pct must be <= 100".into());
+            }
+            ensure_subtable(table, "ups")?.insert(field.into(), toml::Value::Integer(n as i64));
+            Ok(())
+        }
+
         // [flare_update]
         "flare_update.enabled"
         | "flare_update.build_selene"
         | "flare_update.install_agent"
-        | "flare_update.update_recipes" => {
+        | "flare_update.update_recipes"
+        | "flare_update.update_diffusion_recipes" => {
             let b = parse_bool(trimmed)?;
             let field = key.strip_prefix("flare_update.").unwrap();
             ensure_subtable(table, "flare_update")?.insert(field.into(), toml::Value::Boolean(b));
             Ok(())
         }
-        "flare_update.core_repo_url" | "flare_update.recipes_repo_url" => {
+        "flare_update.core_repo_url"
+        | "flare_update.recipes_repo_url"
+        | "flare_update.diffusion_recipes_repo_url" => {
             let field = key.strip_prefix("flare_update.").unwrap();
             let valid = crate::flare_update::validate_repo_url(field, trimmed)?;
             ensure_subtable(table, "flare_update")?.insert(field.into(), toml::Value::String(valid));
             Ok(())
         }
-        "flare_update.core_branch" | "flare_update.recipes_branch" => {
+        "flare_update.core_branch"
+        | "flare_update.recipes_branch"
+        | "flare_update.diffusion_recipes_branch" => {
             let field = key.strip_prefix("flare_update.").unwrap();
             let valid = crate::flare_update::validate_branch_name(field, trimmed)?;
             ensure_subtable(table, "flare_update")?.insert(field.into(), toml::Value::String(valid));
             Ok(())
         }
-        "flare_update.core_dir" | "flare_update.recipes_dir" => {
+        "flare_update.core_dir"
+        | "flare_update.recipes_dir"
+        | "flare_update.diffusion_recipes_dir" => {
             let field = key.strip_prefix("flare_update.").unwrap();
             let valid = crate::flare_update::validate_safe_dir(field, trimmed)?;
             ensure_subtable(table, "flare_update")?.insert(field.into(), toml::Value::String(valid));
@@ -567,6 +757,83 @@ pub fn run_show(config_dir: &Path) -> Result<(), Failure> {
         "  flare_update.recipes_dir   = {}",
         cfg.flare_update.recipes_dir
     );
+    println!(
+        "  flare_update.update_diffusion_recipes = {}",
+        cfg.flare_update.update_diffusion_recipes
+    );
+    println!(
+        "  flare_update.diffusion_recipes_dir    = {}",
+        cfg.flare_update.diffusion_recipes_dir
+    );
+
+    println!("\n[openai]");
+    println!("  openai.enabled             = {}", cfg.openai.enabled);
+    println!("  openai.listen              = {}", cfg.openai.listen);
+    println!(
+        "  openai.public_url          = {}",
+        opt_display(cfg.openai.public_url.as_deref(), "(unset)")
+    );
+    println!("  openai.require_auth        = {}", cfg.openai.require_auth);
+    println!(
+        "  openai.api_key_env         = {}",
+        opt_display(cfg.openai.api_key_env.as_deref(), "(unset)")
+    );
+    println!(
+        "  openai.active_model_alias  = {}",
+        opt_display(cfg.openai.active_model_alias.as_deref(), "(disabled)")
+    );
+    println!(
+        "  openai.hotswap.enabled     = {}",
+        cfg.openai.hotswap.enabled
+    );
+    println!(
+        "  openai.hotswap.include_saved_groups = {}",
+        cfg.openai.hotswap.include_saved_groups
+    );
+    println!(
+        "  openai.hotswap.idle_unload_minutes  = {}",
+        cfg.openai.hotswap.idle_unload_minutes
+    );
+    println!(
+        "  openai.hotswap.max_loaded_groups    = {}",
+        cfg.openai.hotswap.max_loaded_groups
+    );
+    println!(
+        "  openai.hotswap.idle_return_group    = {}",
+        opt_display(cfg.openai.hotswap.idle_return_group.as_deref(), "(unset)")
+    );
+
+    println!("\n[quiet_hours]");
+    println!("  quiet_hours.enabled        = {}", cfg.quiet_hours.enabled);
+    println!(
+        "  quiet_hours.window         = {}–{} (resume={})",
+        cfg.quiet_hours.start_time,
+        cfg.quiet_hours.end_time,
+        cfg.quiet_hours.resume_mode.as_str()
+    );
+
+    println!("\n[ups]");
+    println!("  ups.enabled                = {}", cfg.ups.enabled);
+    println!(
+        "  ups.target                 = {}@{}:{} (shutdown_after={}s)",
+        cfg.ups.ups_name, cfg.ups.host, cfg.ups.port, cfg.ups.shutdown_after_seconds
+    );
+
+    if !cfg.gateway_hooks.is_empty() {
+        println!("\n[[gateway_hook]]");
+        for (h, name) in cfg
+            .gateway_hooks
+            .iter()
+            .zip(crate::gateway::effective_hook_names(&cfg.gateway_hooks))
+        {
+            println!(
+                "  {name} ({}, enabled={}, header_envs={})",
+                h.kind.as_str(),
+                h.enabled,
+                h.header_envs.len()
+            );
+        }
+    }
 
     if cfg.comfy.is_some() || !cfg.services.is_empty() {
         println!("\n[services]");
@@ -594,9 +861,7 @@ pub fn run_set(config_dir: &Path, key: &str, value: &str) -> Result<(), Failure>
     };
     println!("Updated {key} = {shown} in {}", doc.path.display());
     if systemd_uplink_active() {
-        println!(
-            "Note: chaldea-uplink.service is running; restart it with `systemctl --user restart chaldea-uplink.service` to apply."
-        );
+        println!("Note: chaldea-uplink.service is running; run `chaldea restart` to apply.");
     }
     Ok(())
 }
@@ -772,6 +1037,20 @@ pub fn run_interactive(config_dir: &Path) -> Result<(), Failure> {
             cfg.astrolabe.program.display(),
             cfg.astrolabe.timeout_seconds
         );
+        let openai_summary = if cfg.openai.enabled {
+            format!(
+                "{}  hotswap={}  idle={}m",
+                cfg.openai.listen,
+                if cfg.openai.hotswap.enabled {
+                    "on"
+                } else {
+                    "off"
+                },
+                cfg.openai.hotswap.idle_unload_minutes
+            )
+        } else {
+            "disabled (:7979 router & hotswap)".to_owned()
+        };
         let save_desc = if doc.dirty {
             "write changes to uplink.toml".to_owned()
         } else {
@@ -779,6 +1058,10 @@ pub fn run_interactive(config_dir: &Path) -> Result<(), Failure> {
         };
 
         let items = vec![
+            (
+                "OpenAI Router & Hotswap ([openai])".to_owned(),
+                openai_summary,
+            ),
             ("Notifications ([notify])".to_owned(), notify_summary),
             ("Storage & Catalog ([catalog])".to_owned(), storage_summary),
             ("Cluster & Topology".to_owned(), cluster_summary),
@@ -794,25 +1077,29 @@ pub fn run_interactive(config_dir: &Path) -> Result<(), Failure> {
         match prompt_select("Select a configuration section:", &items, main_cursor)? {
             Some(0) => {
                 main_cursor = 0;
-                edit_notify_menu(&mut doc)?;
+                edit_openai_menu(&mut doc)?;
             }
             Some(1) => {
                 main_cursor = 1;
-                edit_catalog_menu(&mut doc)?;
+                edit_notify_menu(&mut doc)?;
             }
             Some(2) => {
                 main_cursor = 2;
-                edit_cluster_menu(&mut doc)?;
+                edit_catalog_menu(&mut doc)?;
             }
             Some(3) => {
                 main_cursor = 3;
-                edit_network_menu(&mut doc)?;
+                edit_cluster_menu(&mut doc)?;
             }
             Some(4) => {
                 main_cursor = 4;
-                edit_astrolabe_menu(&mut doc)?;
+                edit_network_menu(&mut doc)?;
             }
             Some(5) => {
+                main_cursor = 5;
+                edit_astrolabe_menu(&mut doc)?;
+            }
+            Some(6) => {
                 if doc.dirty {
                     doc.save()?;
                     println!("\n{GREEN}Saved {}{RESET}", doc.path.display());
@@ -837,7 +1124,7 @@ pub fn run_interactive(config_dir: &Path) -> Result<(), Failure> {
                         }
                     } else {
                         println!(
-                            "{DIM}If Uplink is already running, restart it (`chaldea uplink stop && chaldea uplink --detach`) to apply.{RESET}"
+                            "{DIM}If Uplink is already running, run `chaldea restart` to apply.{RESET}"
                         );
                     }
                 } else {
@@ -845,7 +1132,7 @@ pub fn run_interactive(config_dir: &Path) -> Result<(), Failure> {
                 }
                 return Ok(());
             }
-            Some(6) | None => {
+            Some(7) | None => {
                 if doc.dirty
                     && !prompt_yes_no_inline(
                         "\nYou have unsaved changes. Discard and exit?",
@@ -1408,6 +1695,197 @@ fn edit_network_menu(doc: &mut ConfigDoc) -> Result<(), Failure> {
     }
 }
 
+fn edit_openai_menu(doc: &mut ConfigDoc) -> Result<(), Failure> {
+    let mut cursor = 0usize;
+    loop {
+        let cfg = doc.effective_config()?;
+        let oa = &cfg.openai;
+        let hs = &oa.hotswap;
+        clear_screen(
+            doc,
+            "OpenAI Router & Hotswap ([openai] / [openai.hotswap]) — dedicated :7979 inference router",
+        );
+
+        let items = vec![
+            (
+                "openai.enabled (Enter to toggle)".to_owned(),
+                oa.enabled.to_string(),
+            ),
+            ("openai.listen".to_owned(), oa.listen.clone()),
+            (
+                "openai.public_url".to_owned(),
+                opt_display(oa.public_url.as_deref(), "(unset)").to_owned(),
+            ),
+            (
+                "openai.require_auth (Enter to toggle)".to_owned(),
+                oa.require_auth.to_string(),
+            ),
+            (
+                "openai.api_key_env".to_owned(),
+                opt_display(oa.api_key_env.as_deref(), "(unset)").to_owned(),
+            ),
+            (
+                "openai.active_model_alias".to_owned(),
+                opt_display(oa.active_model_alias.as_deref(), "(disabled)").to_owned(),
+            ),
+            (
+                "openai.hotswap.enabled (Enter to toggle)".to_owned(),
+                hs.enabled.to_string(),
+            ),
+            (
+                "openai.hotswap.include_saved_groups (Enter to toggle)".to_owned(),
+                hs.include_saved_groups.to_string(),
+            ),
+            (
+                "openai.hotswap.idle_unload_minutes".to_owned(),
+                format!("{} min (0 = off)", hs.idle_unload_minutes),
+            ),
+            (
+                "openai.hotswap.min_dwell_seconds".to_owned(),
+                format!("{} s", hs.min_dwell_seconds),
+            ),
+            (
+                "openai.hotswap.swap_timeout_seconds".to_owned(),
+                format!("{} s", hs.swap_timeout_seconds),
+            ),
+            ("← Back".to_owned(), String::new()),
+        ];
+
+        match prompt_select("OpenAI Router & Hotswap settings:", &items, cursor)? {
+            Some(0) => {
+                cursor = 0;
+                set_config_key(&mut doc.table, "openai.enabled", &(!oa.enabled).to_string())?;
+                doc.dirty = true;
+            }
+            Some(1) => {
+                cursor = 1;
+                println!();
+                if let Some(val) = prompt_line_keep("OpenAI listen address", &oa.listen, false)? {
+                    if let Err(e) = set_config_key(&mut doc.table, "openai.listen", &val) {
+                        pause_message(&format!("{RED}Error: {e}{RESET}"));
+                    } else {
+                        doc.dirty = true;
+                    }
+                }
+            }
+            Some(2) => {
+                cursor = 2;
+                println!();
+                let cur = opt_display(oa.public_url.as_deref(), "unset");
+                if let Some(val) = prompt_line_keep("OpenAI public URL", cur, true)? {
+                    if let Err(e) = set_config_key(&mut doc.table, "openai.public_url", &val) {
+                        pause_message(&format!("{RED}Error: {e}{RESET}"));
+                    } else {
+                        doc.dirty = true;
+                    }
+                }
+            }
+            Some(3) => {
+                cursor = 3;
+                set_config_key(
+                    &mut doc.table,
+                    "openai.require_auth",
+                    &(!oa.require_auth).to_string(),
+                )?;
+                doc.dirty = true;
+            }
+            Some(4) => {
+                cursor = 4;
+                println!();
+                let cur = opt_display(oa.api_key_env.as_deref(), "CHALDEA_OPENAI_API_KEY");
+                if let Some(val) = prompt_line_keep("OpenAI API key env var", cur, true)? {
+                    set_config_key(&mut doc.table, "openai.api_key_env", &val)?;
+                    doc.dirty = true;
+                }
+            }
+            Some(5) => {
+                cursor = 5;
+                println!();
+                let cur = opt_display(oa.active_model_alias.as_deref(), "disabled");
+                if let Some(val) = prompt_line_keep(
+                    "Active-model alias (e.g. 'active', never triggers hotswap)",
+                    cur,
+                    true,
+                )? {
+                    set_config_key(&mut doc.table, "openai.active_model_alias", &val)?;
+                    doc.dirty = true;
+                }
+            }
+            Some(6) => {
+                cursor = 6;
+                set_config_key(
+                    &mut doc.table,
+                    "openai.hotswap.enabled",
+                    &(!hs.enabled).to_string(),
+                )?;
+                doc.dirty = true;
+            }
+            Some(7) => {
+                cursor = 7;
+                set_config_key(
+                    &mut doc.table,
+                    "openai.hotswap.include_saved_groups",
+                    &(!hs.include_saved_groups).to_string(),
+                )?;
+                doc.dirty = true;
+            }
+            Some(8) => {
+                cursor = 8;
+                println!();
+                if let Some(val) = prompt_line_keep(
+                    "Idle auto-unload timeout (minutes, 0 disables)",
+                    &hs.idle_unload_minutes.to_string(),
+                    false,
+                )? {
+                    if let Err(e) =
+                        set_config_key(&mut doc.table, "openai.hotswap.idle_unload_minutes", &val)
+                    {
+                        pause_message(&format!("{RED}Error: {e}{RESET}"));
+                    } else {
+                        doc.dirty = true;
+                    }
+                }
+            }
+            Some(9) => {
+                cursor = 9;
+                println!();
+                if let Some(val) = prompt_line_keep(
+                    "Minimum dwell cooldown (seconds)",
+                    &hs.min_dwell_seconds.to_string(),
+                    false,
+                )? {
+                    if let Err(e) =
+                        set_config_key(&mut doc.table, "openai.hotswap.min_dwell_seconds", &val)
+                    {
+                        pause_message(&format!("{RED}Error: {e}{RESET}"));
+                    } else {
+                        doc.dirty = true;
+                    }
+                }
+            }
+            Some(10) => {
+                cursor = 10;
+                println!();
+                if let Some(val) = prompt_line_keep(
+                    "Hotswap cold-load wait timeout (seconds, 10..=1800)",
+                    &hs.swap_timeout_seconds.to_string(),
+                    false,
+                )? {
+                    if let Err(e) =
+                        set_config_key(&mut doc.table, "openai.hotswap.swap_timeout_seconds", &val)
+                    {
+                        pause_message(&format!("{RED}Error: {e}{RESET}"));
+                    } else {
+                        doc.dirty = true;
+                    }
+                }
+            }
+            Some(11) | None => return Ok(()),
+            _ => {}
+        }
+    }
+}
+
 fn edit_astrolabe_menu(doc: &mut ConfigDoc) -> Result<(), Failure> {
     let mut cursor = 0usize;
     loop {
@@ -1546,6 +2024,48 @@ url = "http://127.0.0.1:7676"
         assert!(reloaded2.notify.token.is_none());
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn set_config_key_supports_openai_hotswap_quiet_hours_ups_and_diffusion() {
+        let mut table = toml::Table::new();
+        set_config_key(&mut table, "openai.enabled", "true").unwrap();
+        set_config_key(&mut table, "openai.public_url", "http://192.0.2.10:7979/v1").unwrap();
+        set_config_key(&mut table, "openai.api_key_env", "CHALDEA_OPENAI_API_KEY").unwrap();
+        set_config_key(&mut table, "openai.active_model_alias", "active").unwrap();
+        set_config_key(&mut table, "openai.hotswap.enabled", "true").unwrap();
+        set_config_key(&mut table, "openai.hotswap.include_saved_groups", "true").unwrap();
+        set_config_key(&mut table, "openai.hotswap.idle_unload_minutes", "30").unwrap();
+        set_config_key(&mut table, "openai.hotswap.swap_timeout_seconds", "240").unwrap();
+        set_config_key(&mut table, "quiet_hours.enabled", "true").unwrap();
+        set_config_key(&mut table, "quiet_hours.start_time", "02:00").unwrap();
+        set_config_key(&mut table, "quiet_hours.end_time", "08:00").unwrap();
+        set_config_key(&mut table, "quiet_hours.resume_mode", "last_running").unwrap();
+        set_config_key(&mut table, "ups.enabled", "true").unwrap();
+        set_config_key(&mut table, "ups.host", "192.0.2.50").unwrap();
+        set_config_key(&mut table, "ups.ups_name", "rackups").unwrap();
+        set_config_key(&mut table, "ups.low_battery_pct", "20").unwrap();
+        set_config_key(&mut table, "flare_update.update_diffusion_recipes", "true").unwrap();
+
+        let rendered = toml::to_string_pretty(&table).unwrap();
+        let cfg = Config::parse_str(&rendered).unwrap().config;
+        assert!(cfg.openai.enabled);
+        assert_eq!(cfg.openai.active_model_alias.as_deref(), Some("active"));
+        assert!(cfg.openai.hotswap.enabled);
+        assert!(cfg.openai.hotswap.include_saved_groups);
+        assert_eq!(cfg.openai.hotswap.idle_unload_minutes, 30);
+        assert_eq!(cfg.openai.hotswap.swap_timeout_seconds, 240);
+        assert!(cfg.quiet_hours.enabled);
+        assert_eq!(cfg.quiet_hours.resume_mode.as_str(), "last_running");
+        assert!(cfg.ups.enabled);
+        assert_eq!(cfg.ups.ups_name, "rackups");
+        assert_eq!(cfg.ups.low_battery_pct, 20);
+        assert!(cfg.flare_update.update_diffusion_recipes);
+
+        assert!(set_config_key(&mut table, "openai.public_url", "ftp://bad").is_err());
+        assert!(set_config_key(&mut table, "openai.hotswap.swap_timeout_seconds", "5").is_err());
+        assert!(set_config_key(&mut table, "ups.low_battery_pct", "101").is_err());
+        assert!(set_config_key(&mut table, "quiet_hours.resume_mode", "bogus").is_err());
     }
 
     #[test]

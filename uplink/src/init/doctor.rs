@@ -604,6 +604,270 @@ fn check_tools_services_and_helpers(
     }
 }
 
+/// Parse key=value pairs from `<config-dir>/uplink.env` so `chaldea doctor` can verify
+/// environment-backed secrets (`[openai].api_key_env`, `[[gateway_hook]].header_envs`/`token_env`)
+/// even when invoked from an interactive shell that does not source systemd's `EnvironmentFile`.
+pub(super) fn read_uplink_env_keys(config_dir: &Path) -> std::collections::BTreeSet<String> {
+    let mut keys = std::collections::BTreeSet::new();
+    let Ok(text) = fs::read_to_string(config_dir.join("uplink.env")) else {
+        return keys;
+    };
+    for raw in text.lines() {
+        let line = raw.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let line = line.strip_prefix("export ").unwrap_or(line).trim();
+        if let Some((k, v)) = line.split_once('=') {
+            let k = k.trim();
+            let v = v.trim().trim_matches('"').trim_matches('\'');
+            if !k.is_empty() && !v.is_empty() {
+                keys.insert(k.to_owned());
+            }
+        }
+    }
+    keys
+}
+
+pub(super) fn check_openai_and_gateways(
+    config_dir: &Path,
+    config: &Config,
+    checks: &mut Vec<DoctorCheck>,
+) {
+    let env_path = config_dir.join("uplink.env");
+    let env_keys = read_uplink_env_keys(config_dir);
+    let has_env_var = |var: &str| {
+        std::env::var(var)
+            .ok()
+            .is_some_and(|v| !v.trim().is_empty())
+            || env_keys.contains(var)
+    };
+
+    if env_path.is_file() {
+        let mode = check_mode_0600(&env_path);
+        let bad_perm = mode.is_none_or(|m| (m & 0o077) != 0);
+        let unit_path = home_dir().join(".config/systemd/user/chaldea-uplink.service");
+        let unit_missing_env = unit_path.is_file()
+            && fs::read_to_string(&unit_path)
+                .ok()
+                .is_some_and(|text| !text.contains("EnvironmentFile="));
+        if bad_perm {
+            checks.push(DoctorCheck {
+                name: "uplink_env".into(),
+                status: "warn",
+                detail: format!(
+                    "{} has permissive mode {:04o}",
+                    env_path.display(),
+                    mode.unwrap_or(0)
+                ),
+                hint: Some(format!("Run `chmod 600 {}`.", env_path.display())),
+            });
+        } else if unit_missing_env {
+            checks.push(DoctorCheck {
+                name: "uplink_env".into(),
+                status: "warn",
+                detail: format!(
+                    "{} exists ({} var(s)), but chaldea-uplink.service has no EnvironmentFile= line",
+                    env_path.display(),
+                    env_keys.len()
+                ),
+                hint: Some(
+                    "Add `EnvironmentFile=-%h/.config/chaldea/uplink.env` under `[Service]` (or run `chaldea init --install-systemd`) and run `chaldea restart`."
+                        .into(),
+                ),
+            });
+        } else {
+            checks.push(DoctorCheck {
+                name: "uplink_env".into(),
+                status: "pass",
+                detail: format!(
+                    "{} ({} var(s), mode {:04o})",
+                    env_path.display(),
+                    env_keys.len(),
+                    mode.unwrap_or(0o600)
+                ),
+                hint: None,
+            });
+        }
+    }
+
+    if config.openai.enabled {
+        let static_keys = config
+            .openai
+            .api_keys
+            .iter()
+            .filter(|k| !k.trim().is_empty())
+            .count();
+        let env_var = config
+            .openai
+            .api_key_env
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let env_ok = env_var.is_some_and(has_env_var);
+        let hotswap_note = if config.openai.hotswap.enabled {
+            format!(
+                ", hotswap=on (auto={}, idle_unload={}m)",
+                config.openai.hotswap.include_saved_groups,
+                config.openai.hotswap.idle_unload_minutes
+            )
+        } else if config.openai.hotswap.idle_unload_minutes > 0 {
+            format!(
+                ", idle_unload={}m",
+                config.openai.hotswap.idle_unload_minutes
+            )
+        } else {
+            String::new()
+        };
+        if config.openai.require_auth && static_keys == 0 && !env_ok {
+            let detail = match env_var {
+                Some(var) => format!(
+                    "OpenAI router ({}) requires auth, but api_key_env '{var}' is not set in env or {}",
+                    config.openai.listen,
+                    env_path.display()
+                ),
+                None => format!(
+                    "OpenAI router ({}) requires auth, but neither api_keys nor api_key_env is configured",
+                    config.openai.listen
+                ),
+            };
+            checks.push(DoctorCheck {
+                name: "openai_router".into(),
+                status: "fail",
+                detail,
+                hint: Some(
+                    "Run `chaldea openai keygen --write-env` and ensure `[openai].api_key_env = \"CHALDEA_OPENAI_API_KEY\"`."
+                        .into(),
+                ),
+            });
+        } else {
+            let auth_desc = if !config.openai.require_auth {
+                "open (no auth)".to_owned()
+            } else if env_ok {
+                format!("env {}", env_var.unwrap_or("CHALDEA_OPENAI_API_KEY"))
+            } else {
+                format!("{static_keys} static key(s)")
+            };
+            checks.push(DoctorCheck {
+                name: "openai_router".into(),
+                status: "pass",
+                detail: format!(
+                    "enabled on {} (auth: {auth_desc}{hotswap_note})",
+                    config.openai.listen
+                ),
+                hint: None,
+            });
+        }
+    }
+
+    if !config.gateway_hooks.is_empty() {
+        let mut missing_vars = Vec::new();
+        for (hook, name) in config
+            .gateway_hooks
+            .iter()
+            .zip(crate::gateway::effective_hook_names(&config.gateway_hooks))
+        {
+            if !hook.enabled {
+                continue;
+            }
+            if hook.token.as_deref().is_none_or(|t| t.trim().is_empty())
+                && let Some(var) = hook
+                    .token_env
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                && !has_env_var(var)
+            {
+                missing_vars.push(format!("{name}: token_env '{var}'"));
+            }
+            for (hdr, var) in &hook.header_envs {
+                let var_t = var.trim();
+                if !var_t.is_empty() && !has_env_var(var_t) {
+                    missing_vars.push(format!("{name}: header_envs.{hdr} '{var_t}'"));
+                }
+            }
+        }
+        let enabled_count = config.gateway_hooks.iter().filter(|h| h.enabled).count();
+        if missing_vars.is_empty() {
+            checks.push(DoctorCheck {
+                name: "gateway_hooks".into(),
+                status: "pass",
+                detail: format!(
+                    "{enabled_count}/{} hook(s) enabled; all referenced env vars present",
+                    config.gateway_hooks.len()
+                ),
+                hint: None,
+            });
+        } else {
+            checks.push(DoctorCheck {
+                name: "gateway_hooks".into(),
+                status: "warn",
+                detail: format!(
+                    "missing gateway hook env var(s): {}",
+                    missing_vars.join(", ")
+                ),
+                hint: Some(format!(
+                    "Add the missing variable(s) to {} (mode 0600) and run `chaldea restart`.",
+                    env_path.display()
+                )),
+            });
+        }
+    }
+
+    if config.ups.enabled {
+        if crate::ups::UpsConfig::is_valid_ups_name(&config.ups.ups_name)
+            && !config.ups.host.trim().is_empty()
+        {
+            checks.push(DoctorCheck {
+                name: "ups".into(),
+                status: "pass",
+                detail: format!(
+                    "NUT monitor enabled ({}@{}:{}, shutdown_after={}s)",
+                    config.ups.ups_name,
+                    config.ups.host,
+                    config.ups.port,
+                    config.ups.shutdown_after_seconds
+                ),
+                hint: None,
+            });
+        } else {
+            checks.push(DoctorCheck {
+                name: "ups".into(),
+                status: "fail",
+                detail: format!(
+                    "invalid [ups] config: host='{}' ups_name='{}'",
+                    config.ups.host, config.ups.ups_name
+                ),
+                hint: Some("Fix [ups] settings in uplink.toml or via `chaldea config`.".into()),
+            });
+        }
+    }
+
+    if config.quiet_hours.enabled {
+        match config.quiet_hours.clone().normalize_and_validate() {
+            Ok(qh) => checks.push(DoctorCheck {
+                name: "quiet_hours".into(),
+                status: "pass",
+                detail: format!(
+                    "enabled ({}–{}, resume={})",
+                    qh.start_time,
+                    qh.end_time,
+                    qh.resume_mode.as_str()
+                ),
+                hint: None,
+            }),
+            Err(err) => checks.push(DoctorCheck {
+                name: "quiet_hours".into(),
+                status: "fail",
+                detail: format!("invalid [quiet_hours]: {err}"),
+                hint: Some(
+                    "Fix [quiet_hours] in uplink.toml or Aurora System → Quiet Hours.".into(),
+                ),
+            }),
+        }
+    }
+}
+
 /// Evaluate all Chaldea Uplink & cluster preflight checks.
 pub fn collect_doctor_report(config_dir: &Path, state_dir: &Path, check_ssh: bool) -> DoctorReport {
     let mut checks = Vec::new();
@@ -615,6 +879,8 @@ pub fn collect_doctor_report(config_dir: &Path, state_dir: &Path, check_ssh: boo
     check_api_keys(config_dir, &mut checks);
     // 3. TLS cert & key permissions
     check_tls(&config, &mut checks);
+    // 3b. OpenAI router, uplink.env, gateway hooks, UPS, Quiet Hours
+    check_openai_and_gateways(config_dir, &config, &mut checks);
 
     let disc = discover_environment(config.effective_orbit_config(), config.orbit_key.as_deref());
 
