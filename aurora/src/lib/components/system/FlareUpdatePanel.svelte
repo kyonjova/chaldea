@@ -34,18 +34,18 @@
 	let flareUpdateHelperInstalled = $state(true);
 	let flareUpdateDraft = $state<FlareUpdateSettings>({
 		enabled: false,
-		core_dir: '~/data/projects/hyperflare-inference',
+		core_dir: '~/hyperflare/repos/hyperflare-inference',
 		core_repo_url: UPSTREAM_FLARE_REPO_URL,
 		core_branch: 'main',
 		build_selene: true,
 		install_agent: true,
 		update_recipes: true,
 		recipes_nodes: 'all',
-		recipes_dir: '~/data/projects/hyperflare-recipes',
+		recipes_dir: '~/hyperflare/repos/hyperflare-recipes',
 		recipes_repo_url: 'https://github.com/local-inference-lab/hyperflare-recipes.git',
 		recipes_branch: 'main',
 		update_diffusion_recipes: false,
-		diffusion_recipes_dir: '~/data/projects/hyperflare-diffusion-recipes',
+		diffusion_recipes_dir: '~/hyperflare/repos/hyperflare-diffusion-recipes',
 		diffusion_recipes_repo_url:
 			'https://github.com/local-inference-lab/hyperflare-diffusion-recipes.git',
 		diffusion_recipes_branch: 'main',
