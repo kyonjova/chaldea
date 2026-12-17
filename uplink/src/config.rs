@@ -1276,7 +1276,7 @@ impl Config {
     /// missing required fields in enabled sections, and `schema_version = 0` still fail fast.
     pub fn parse_str(text: &str) -> Result<ConfigLoadReport, String> {
         let mut unknown = std::collections::BTreeSet::new();
-        let deserializer = toml::Deserializer::new(text);
+        let deserializer = toml::Deserializer::parse(text).map_err(|error| error.to_string())?;
         let config: Config = serde_ignored::deserialize(deserializer, |path| {
             let formatted = format_ignored_path(path);
             if !formatted.is_empty() {
