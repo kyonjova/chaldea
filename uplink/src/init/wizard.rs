@@ -1665,7 +1665,7 @@ pub fn run_init(config_dir: &Path, opts: InitOptions) -> Result<(), Failure> {
     let default_cores = opts
         .cores_dir
         .clone()
-        .unwrap_or_else(|| home_dir().join("flare-cores"));
+        .unwrap_or_else(|| home_dir().join("hyperflare/flare-cores"));
     let mut disc = discover_environment(None, None);
     if !opts.yes && !io::stdin().is_terminal() {
         return Err("non-interactive init requires --yes".into());

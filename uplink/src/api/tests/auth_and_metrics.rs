@@ -888,7 +888,7 @@ async fn state_directory_and_persisted_state_files_enforce_private_0700_0600_mod
         &r,
         "/api/flare-update/config",
         &admin,
-        r#"{"enabled":true,"core_dir":"~/data/projects/hyperflare-inference","core_repo_url":"https://github.com/NVIDIA/hyperflare-inference.git","core_branch":"main","build_selene":true,"install_agent":true,"update_recipes":true,"recipes_nodes":"all","recipes_dir":"~/data/projects/hyperflare-recipes","recipes_repo_url":"https://github.com/local-inference-lab/hyperflare-recipes.git","recipes_branch":"main","build_timeout_seconds":1800}"#,
+        r#"{"enabled":true,"core_dir":"~/hyperflare/repos/hyperflare-inference","core_repo_url":"https://github.com/NVIDIA/hyperflare-inference.git","core_branch":"main","build_selene":true,"install_agent":true,"update_recipes":true,"recipes_nodes":"all","recipes_dir":"~/hyperflare/repos/hyperflare-recipes","recipes_repo_url":"https://github.com/local-inference-lab/hyperflare-recipes.git","recipes_branch":"main","build_timeout_seconds":1800}"#,
     )
     .await;
     assert_eq!(st, StatusCode::OK);

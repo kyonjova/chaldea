@@ -95,18 +95,18 @@ class MockCluster {
 	private flareUpdateSeq = 1;
 	private flareUpdateConfig: FlareUpdateSettings = {
 		enabled: true,
-		core_dir: '~/data/projects/hyperflare-inference',
+		core_dir: '~/hyperflare/repos/hyperflare-inference',
 		core_repo_url: 'https://github.com/NVIDIA/hyperflare-inference.git',
 		core_branch: 'main',
 		build_selene: true,
 		install_agent: true,
 		update_recipes: true,
 		recipes_nodes: 'all',
-		recipes_dir: '~/data/projects/hyperflare-recipes',
+		recipes_dir: '~/hyperflare/repos/hyperflare-recipes',
 		recipes_repo_url: 'https://github.com/local-inference-lab/hyperflare-recipes.git',
 		recipes_branch: 'main',
 		update_diffusion_recipes: false,
-		diffusion_recipes_dir: '~/data/projects/hyperflare-diffusion-recipes',
+		diffusion_recipes_dir: '~/hyperflare/repos/hyperflare-diffusion-recipes',
 		diffusion_recipes_repo_url:
 			'https://github.com/local-inference-lab/hyperflare-diffusion-recipes.git',
 		diffusion_recipes_branch: 'main',
