@@ -139,16 +139,28 @@ Fleet Maintenance + Doctor/Tools/Audit/Config, and `Dockerfile` +
       and `/v1/model/info`, add optional `--audio-voices-dir` in Command
       Builder, and surface `TTS` / `Audio` badges on Aurora Overview and
       `chaldea top`.
-- [ ] **HyperFlare vLLM-Parity Latency Histograms & Pressure Counters (upstream
-      `NVIDIA/hyperflare-inference#548`):** Once merged upstream, parse and
-      expose p50/p95 TTFT, TPOT, ITL, and queue latency histograms, true
-      token-level prefix-cache hit rate (`flare_cache_reused_tokens_total /
-      flare_cache_lookup_tokens_total`), `flare_parked_requests`, and
-      `flare_admission_rejections_total{reason}` in Aurora Overview,
-      `chaldea top`, and `/api/metrics/prometheus`.
-- [ ] **Live `/v1/videos` Hardware Pass (upstream `NVIDIA/hyperflare-inference#1019`):**
+- [ ] **Live `/v1/videos` Hardware Pass (shipped in Flare `v0.7.5` / `#1019`):**
       Validate Chaldea's existing `/v1/videos*` sticky routing and HTTP `Range`
-      streaming end to end on physical Sparks once `#1019` merges.
+      streaming end to end on physical Sparks on Flare `v0.7.5`.
+- [ ] **HyperFlare `v0.7.5` Tokenizer Proxy (`POST /tokenize` & `/detokenize`,
+      `#1037`):** Proxy root-level vLLM-compatible `POST /tokenize` and
+      `POST /detokenize` on `:7979` by `"model"` (keeping hot-model routing fast
+      without triggering unintended cold hotswaps unless explicitly enabled).
+- [ ] **HyperFlare `v0.7.5` Sleep & Wake Integration (`#996`, `#977`, `#1025`):**
+      Expose `:7575` Control-scoped Sleep / Wake actions (never on `:7979`!) and
+      `SLEEPING` state badges in Aurora Overview/Models and `chaldea top`, add
+      optional idle-sleep flags in Command Builder, and support a `sleep`
+      alternative to full unload in `[openai.hotswap]` / aux-service workflows so
+      models wake on demand without recapturing CUDA graphs.
+- [ ] **Orbit Phase 2 Fabric Checks (`#826`) & `v0.7.5` Metrics / Ignition Checks
+      (`#978`, `#1002`, `#1005`, `#997`, `#1128`):**
+      - Wire Orbit's native discovery/fabric-check workflow into `chaldea doctor`
+        and Aurora **System → Doctor & Tools**.
+      - Scrape any new KV-cache (`#978`), Linux process (`#1005`), and
+        per-request timing (`#1002`) metrics from `/metrics` alongside `#548`.
+      - Verify Ignition Builder (`catalog/ignition*.rs`) compatibility with
+        native Diffusers checkpoints (`#997`) and multi-host unified TP exports
+        (`#1128`).
 - [ ] **Sidebar Chaldea Version Badge + Mismatch Indicator (Aurora `+layout.svelte`):**
       Display the running Chaldea version (e.g. `v1.1.1`) right-aligned on the
       cluster-name row next to `ring` in the sidebar header using the same
@@ -188,6 +200,16 @@ Fleet Maintenance + Doctor/Tools/Audit/Config, and `Dockerfile` +
       runtime override + quick toggle/selector on Aurora's Models gateway bar so
       `[openai.hotswap].idle_unload_minutes` can be adjusted without editing
       `uplink.toml` and restarting Uplink.
+
+### `v1.3.0` Deferred Upstream HyperFlare Metrics
+
+- [ ] **HyperFlare vLLM-Parity Latency Histograms & Pressure Counters (upstream
+      `NVIDIA/hyperflare-inference#548`):** Once merged upstream, parse and
+      expose p50/p95 TTFT, TPOT, ITL, and queue latency histograms, true
+      token-level prefix-cache hit rate (`flare_cache_reused_tokens_total /
+      flare_cache_lookup_tokens_total`), `flare_parked_requests`, and
+      `flare_admission_rejections_total{reason}` in Aurora Overview,
+      `chaldea top`, and `/api/metrics/prometheus`.
 
 ### `v1.1.1` Live-Cluster UX & Diagnostics Polish
 
