@@ -182,7 +182,7 @@ pub(crate) struct InitArgs {
     /// Source models directory for Ignition (e.g. shared NFS `/mnt/models`).
     #[arg(long, value_name = "DIR")]
     pub(crate) models_dir: Option<PathBuf>,
-    /// Local NVMe directory for Hugging Face FLARE core downloads (default: `~/flare-cores`).
+    /// Local NVMe directory for Hugging Face FLARE core downloads (default: `~/hyperflare/flare-cores`).
     #[arg(long, value_name = "DIR")]
     pub(crate) cores_dir: Option<PathBuf>,
     /// Public host/IP advertised in model URLs.

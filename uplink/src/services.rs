@@ -1577,10 +1577,7 @@ mod tests {
             );
         }
         // Normal operator paths remain valid.
-        for ok in [
-            "/var/log/comfyui.log",
-            "~/data/projects/ComfyUI/comfyui.log",
-        ] {
+        for ok in ["/var/log/comfyui.log", "~/ComfyUI/comfyui.log"] {
             assert!(
                 validate_service_log_path(Path::new(ok)).is_ok(),
                 "expected log path '{ok}' to be accepted"
