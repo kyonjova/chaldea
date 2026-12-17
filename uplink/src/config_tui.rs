@@ -1459,7 +1459,7 @@ fn edit_catalog_menu(doc: &mut ConfigDoc) -> Result<(), Failure> {
                     .map(|p| p.display().to_string())
                     .unwrap_or_else(|| c.effective_cores_dir().display().to_string());
                 let next = prompt_path(
-                    "Local FLARE cores directory ('-' to reset to ~/flare-cores)",
+                    "Local FLARE cores directory ('-' to reset to ~/hyperflare/flare-cores)",
                     &cur,
                 )?;
                 if next != cur {

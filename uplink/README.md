@@ -206,14 +206,14 @@ avoiding any meaningful impact on Spark unified memory / KV cache.
 
   # [flare_update]                        # optional fleet-wide HyperFlare updater (editable live in Aurora -> System -> Maintenance)
   # enabled = true
-  # core_dir = "~/data/projects/hyperflare-inference"
+  # core_dir = "~/hyperflare/repos/hyperflare-inference"
   # core_repo_url = "https://github.com/NVIDIA/hyperflare-inference.git"  # or your fork
   # core_branch = "main"                  # e.g. "develop"
   # build_selene = true                   # also build selene-manager sharing flare-cli/target
   # install_agent = true                  # run `flare agent install` only after all Sparks build cleanly
   # update_recipes = true                 # also sync hyperflare-recipes + uv sync + heliopause/ignition overlay
   # recipes_nodes = "all"                 # "all" (for multi-node Ignition) or "controller"
-  # recipes_dir = "~/data/projects/hyperflare-recipes"
+  # recipes_dir = "~/hyperflare/repos/hyperflare-recipes"
   # recipes_repo_url = "https://github.com/local-inference-lab/hyperflare-recipes.git"
   # recipes_branch = "main"
   # build_timeout_seconds = 1800
