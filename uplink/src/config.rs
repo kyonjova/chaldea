@@ -344,7 +344,7 @@ pub struct CoreSourceConfig {
 pub struct CatalogConfig {
     /// Destination directory for source checkpoints (`hf download --local-dir <models_dir>/<name>`).
     pub models_dir: PathBuf,
-    /// Optional local NVMe directory for `hf download` of FLARE cores (defaults to `~/flare-cores`).
+    /// Optional local NVMe directory for `hf download` of FLARE cores (defaults to `~/hyperflare/flare-cores`).
     pub cores_dir: Option<PathBuf>,
     /// Path to the `hf` CLI executable (or `hf` on PATH).
     pub hf_program: PathBuf,
@@ -363,13 +363,13 @@ impl CatalogConfig {
     ///
     /// Kept separate from `models_dir` (which is often shared NFS storage for Ignition source
     /// checkpoints) so Flare does not stream prepared core files over the network. Defaults to
-    /// `~/flare-cores` when `cores_dir` is unset.
+    /// `~/hyperflare/flare-cores` when `cores_dir` is unset.
     pub fn effective_cores_dir(&self) -> PathBuf {
         if let Some(dir) = &self.cores_dir {
             return dir.clone();
         }
         let home = std::env::var_os("HOME").map_or_else(|| PathBuf::from("."), PathBuf::from);
-        home.join("flare-cores")
+        home.join("hyperflare/flare-cores")
     }
 
     /// Flare's native prepared-core cache root (`paths.core_cache` from `~/.config/flare/config.toml`,

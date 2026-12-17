@@ -60,7 +60,7 @@ fn validators_reject_injection_traversal_and_bad_schemes() {
     assert!(validate_branch_name("core_branch", "a..b").is_err());
     assert!(validate_branch_name("core_branch", "main;id").is_err());
 
-    assert!(validate_safe_dir("core_dir", "~/data/projects/hyperflare-inference").is_ok());
+    assert!(validate_safe_dir("core_dir", "~/hyperflare/repos/hyperflare-inference").is_ok());
     assert!(validate_safe_dir("core_dir", "/opt/hyperflare").is_ok());
     assert!(validate_safe_dir("core_dir", "relative/path").is_err());
     assert!(validate_safe_dir("core_dir", "~/data/../etc").is_err());

@@ -343,7 +343,7 @@ async fn fleet_flare_update_routes_enforce_scopes_atomic_rollback_and_parity() {
         &router,
         "/api/flare-update/config",
         &admin_secret,
-        r#"{"enabled":true,"helper_cmd":["/bin/sh"],"core_dir":"~/data/projects/hyperflare-inference","core_repo_url":"https://github.com/NVIDIA/hyperflare-inference.git","core_branch":"main","build_selene":true,"install_agent":true,"update_recipes":true,"recipes_nodes":"all","recipes_dir":"~/data/projects/hyperflare-recipes","recipes_repo_url":"https://github.com/local-inference-lab/hyperflare-recipes.git","recipes_branch":"main","build_timeout_seconds":1800}"#,
+        r#"{"enabled":true,"helper_cmd":["/bin/sh"],"core_dir":"~/hyperflare/repos/hyperflare-inference","core_repo_url":"https://github.com/NVIDIA/hyperflare-inference.git","core_branch":"main","build_selene":true,"install_agent":true,"update_recipes":true,"recipes_nodes":"all","recipes_dir":"~/hyperflare/repos/hyperflare-recipes","recipes_repo_url":"https://github.com/local-inference-lab/hyperflare-recipes.git","recipes_branch":"main","build_timeout_seconds":1800}"#,
     )
     .await;
     assert_eq!(st, StatusCode::BAD_REQUEST);
@@ -352,7 +352,7 @@ async fn fleet_flare_update_routes_enforce_scopes_atomic_rollback_and_parity() {
         &router,
         "/api/flare-update/config",
         &admin_secret,
-        r#"{"enabled":true,"core_dir":"~/data/projects/hyperflare-inference","core_repo_url":"file:///etc/passwd","core_branch":"main","build_selene":true,"install_agent":true,"update_recipes":true,"recipes_nodes":"all","recipes_dir":"~/data/projects/hyperflare-recipes","recipes_repo_url":"https://github.com/local-inference-lab/hyperflare-recipes.git","recipes_branch":"main","build_timeout_seconds":1800}"#,
+        r#"{"enabled":true,"core_dir":"~/hyperflare/repos/hyperflare-inference","core_repo_url":"file:///etc/passwd","core_branch":"main","build_selene":true,"install_agent":true,"update_recipes":true,"recipes_nodes":"all","recipes_dir":"~/hyperflare/repos/hyperflare-recipes","recipes_repo_url":"https://github.com/local-inference-lab/hyperflare-recipes.git","recipes_branch":"main","build_timeout_seconds":1800}"#,
     )
     .await;
     assert_eq!(st, StatusCode::BAD_REQUEST);
@@ -362,7 +362,7 @@ async fn fleet_flare_update_routes_enforce_scopes_atomic_rollback_and_parity() {
         &router,
         "/api/flare-update/config",
         &admin_secret,
-        r#"{"enabled":false,"core_dir":"~/data/projects/hyperflare-inference","core_repo_url":"https://github.com/local-inference-lab/flare-local-inference.git","core_branch":"develop","build_selene":true,"install_agent":true,"update_recipes":true,"recipes_nodes":"all","recipes_dir":"~/data/projects/hyperflare-recipes","recipes_repo_url":"https://github.com/local-inference-lab/hyperflare-recipes.git","recipes_branch":"main","build_timeout_seconds":900}"#,
+        r#"{"enabled":false,"core_dir":"~/hyperflare/repos/hyperflare-inference","core_repo_url":"https://github.com/local-inference-lab/flare-local-inference.git","core_branch":"develop","build_selene":true,"install_agent":true,"update_recipes":true,"recipes_nodes":"all","recipes_dir":"~/hyperflare/repos/hyperflare-recipes","recipes_repo_url":"https://github.com/local-inference-lab/hyperflare-recipes.git","recipes_branch":"main","build_timeout_seconds":900}"#,
     )
     .await;
     assert_eq!(st, StatusCode::OK, "{disabled_cfg}");
@@ -375,7 +375,7 @@ async fn fleet_flare_update_routes_enforce_scopes_atomic_rollback_and_parity() {
         &router,
         "/api/flare-update/config",
         &admin_secret,
-        r#"{"enabled":true,"core_dir":"~/data/projects/hyperflare-inference","core_repo_url":"https://github.com/local-inference-lab/flare-local-inference.git","core_branch":"develop","build_selene":true,"install_agent":true,"update_recipes":true,"recipes_nodes":"all","recipes_dir":"~/data/projects/hyperflare-recipes","recipes_repo_url":"https://github.com/local-inference-lab/hyperflare-recipes.git","recipes_branch":"main","build_timeout_seconds":900}"#,
+        r#"{"enabled":true,"core_dir":"~/hyperflare/repos/hyperflare-inference","core_repo_url":"https://github.com/local-inference-lab/flare-local-inference.git","core_branch":"develop","build_selene":true,"install_agent":true,"update_recipes":true,"recipes_nodes":"all","recipes_dir":"~/hyperflare/repos/hyperflare-recipes","recipes_repo_url":"https://github.com/local-inference-lab/hyperflare-recipes.git","recipes_branch":"main","build_timeout_seconds":900}"#,
     )
     .await;
     assert_eq!(st, StatusCode::OK, "{saved}");
@@ -663,7 +663,7 @@ async fn durable_job_state_reconciles_interrupted_jobs_and_preserves_awaiting_re
             "started_at": 2000,
             "finished_at": null,
             "target": {
-                "core_dir": "~/data/projects/hyperflare-inference",
+                "core_dir": "~/hyperflare/repos/hyperflare-inference",
                 "core_repo_url": "https://github.com/NVIDIA/hyperflare-inference.git",
                 "core_branch": "main",
                 "pinned_core_sha": "abc1234",
@@ -671,7 +671,7 @@ async fn durable_job_state_reconciles_interrupted_jobs_and_preserves_awaiting_re
                 "install_agent": true,
                 "update_recipes": false,
                 "recipes_nodes": "all",
-                "recipes_dir": "~/data/projects/hyperflare-recipes",
+                "recipes_dir": "~/hyperflare/repos/hyperflare-recipes",
                 "recipes_repo_url": "https://github.com/local-inference-lab/hyperflare-recipes.git",
                 "recipes_branch": "main",
                 "pinned_recipes_sha": null,
