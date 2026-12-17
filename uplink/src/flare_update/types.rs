@@ -1,13 +1,13 @@
 use super::*;
 
-pub const DEFAULT_CORE_DIR: &str = "~/data/projects/hyperflare-inference";
+pub const DEFAULT_CORE_DIR: &str = "~/hyperflare/repos/hyperflare-inference";
 pub const DEFAULT_CORE_REPO_URL: &str = "https://github.com/NVIDIA/hyperflare-inference.git";
 pub const DEFAULT_CORE_BRANCH: &str = "main";
-pub const DEFAULT_RECIPES_DIR: &str = "~/data/projects/hyperflare-recipes";
+pub const DEFAULT_RECIPES_DIR: &str = "~/hyperflare/repos/hyperflare-recipes";
 pub const DEFAULT_RECIPES_REPO_URL: &str =
     "https://github.com/local-inference-lab/hyperflare-recipes.git";
 pub const DEFAULT_RECIPES_BRANCH: &str = "main";
-const DEFAULT_DIFFUSION_RECIPES_DIR: &str = "~/data/projects/hyperflare-diffusion-recipes";
+const DEFAULT_DIFFUSION_RECIPES_DIR: &str = "~/hyperflare/repos/hyperflare-diffusion-recipes";
 const DEFAULT_DIFFUSION_RECIPES_REPO_URL: &str =
     "https://github.com/local-inference-lab/hyperflare-diffusion-recipes.git";
 const DEFAULT_DIFFUSION_RECIPES_BRANCH: &str = "main";

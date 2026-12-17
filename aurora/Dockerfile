@@ -1,5 +1,7 @@
-# Multi-stage production build for Chaldea Aurora (SvelteKit adapter-node)
-FROM node:22-alpine AS builder
+# Multi-stage production build for Chaldea Aurora (SvelteKit adapter-node).
+# Build pure-JS SvelteKit output natively on $BUILDPLATFORM so multi-arch builds
+# never run Vite 8 (Rolldown) / Tailwind Oxide inside QEMU arm64 emulation.
+FROM --platform=$BUILDPLATFORM node:22-alpine AS builder
 WORKDIR /app
 
 RUN corepack enable && corepack prepare pnpm@12.26.0 --activate
