@@ -38,6 +38,9 @@ pub struct OrbitRunSpec {
     pub mtp_adaptive_verification_alpha: Option<f64>,
     pub lossless_kv_compression: Option<String>,
     pub memory_limit: Option<String>,
+    /// Optional absolute directory for uploaded `/v1/audio/voices` reference audio
+    /// (`--audio-voices-dir`).
+    pub audio_voices_dir: Option<String>,
     /// Optional path to a local `publisher.json` bundle (`--publisher-keys`).
     pub publisher_keys: Option<String>,
     /// Explicit operator opt-in namespace for first-use third-party trust (`--dangerously-accept-publisher`).
@@ -572,6 +575,20 @@ pub fn build_orbit_run(
             return Err(format!("invalid memory_limit '{limit}'"));
         }
         args.push(format!("--memory-limit={limit}"));
+    }
+    if let Some(dir) = spec
+        .audio_voices_dir
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if !dir.starts_with('/') || !is_safe_token(dir, true) {
+            return Err(format!(
+                "invalid audio_voices_dir '{dir}' (must be an absolute path without '..')"
+            ));
+        }
+        args.push("--audio-voices-dir".into());
+        args.push(dir.to_owned());
     }
 
     if let Some(pk) = spec

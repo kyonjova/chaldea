@@ -752,6 +752,7 @@ export interface OrbitRunSpec {
 	mtp_adaptive_verification_alpha?: number | null;
 	lossless_kv_compression?: string | null;
 	memory_limit?: string | null;
+	audio_voices_dir?: string | null;
 	publisher_keys?: string | null;
 	approve_publisher?: string | null;
 	approve_key_fingerprint?: string | null;
@@ -1600,5 +1601,4 @@ export interface FlareUpdateSnapshot {
 	job: FlareUpdateJob | null;
 	parity: FlareParityReport | null;
 }
-
 

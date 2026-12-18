@@ -96,6 +96,7 @@ struct FlareHeaderFlags {
     is_pure_diffusion: bool,
     is_pure_video: bool,
     is_omni: bool,
+    is_audio_speech: bool,
 }
 
 fn build_flare_header(
@@ -139,6 +140,8 @@ fn build_flare_header(
         format!(" {}[DIFFUSION]{}", fg(t.violet), RESET)
     } else if flags.is_omni {
         format!(" {}[OMNI]{}", fg(t.aqua), RESET)
+    } else if flags.is_audio_speech {
+        format!(" {}[TTS]{}", fg(t.aqua), RESET)
     } else {
         String::new()
     };
@@ -1110,12 +1113,14 @@ fn render_active_flare_card(
     let is_pure_diffusion = detail.is_some_and(|d| d.model.is_pure_diffusion());
     let is_pure_video = detail.is_some_and(|d| d.model.is_pure_video());
     let is_omni = detail.is_some_and(|d| d.model.is_omni());
+    let is_audio_speech = detail.is_some_and(|d| d.model.produces_audio_speech());
 
     let flags = FlareHeaderFlags {
         is_busy,
         is_pure_diffusion,
         is_pure_video,
         is_omni,
+        is_audio_speech,
     };
     let (title, rtag) = build_flare_header(ctx, group_name, grp, inner_w, &flags);
     let mut body = Vec::new();

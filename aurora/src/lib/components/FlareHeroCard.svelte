@@ -56,6 +56,7 @@
 			Boolean(detail?.model?.video_variants?.some((v) => v.has_audio))
 	);
 	let producesMedia = $derived(producesImage || producesVideo);
+	let producesAudioSpeech = $derived(producesAudio && !producesMedia);
 	let producesText = $derived(
 		(outputModalities.length === 0 && !producesVideo) || outputModalities.includes('text')
 	);
@@ -114,7 +115,9 @@
 					{#if detail?.model?.video_i2v}
 						<StatusBadge tone="ok" size="xs" mono>I2V</StatusBadge>
 					{/if}
-					{#if producesAudio}
+					{#if producesAudioSpeech}
+						<StatusBadge tone="cyan" size="xs" mono>TTS</StatusBadge>
+					{:else if producesAudio}
 						<StatusBadge tone="cyan" size="xs" mono>Audio</StatusBadge>
 					{/if}
 					{#if detail?.model?.image_editing && !isPureVideo}

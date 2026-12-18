@@ -199,6 +199,9 @@ fn attach_meta_fields(obj: &mut Value, meta: &ModelMetadata) {
             }
             flare.insert("video_i2v".into(), json!(meta.video_i2v));
         }
+        if meta.produces_audio_speech() {
+            flare.insert("audio_speech".into(), json!(true));
+        }
         if let Some(ref steps) = meta.steps {
             flare.insert(
                 "steps".into(),

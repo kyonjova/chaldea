@@ -56,6 +56,7 @@ fn rank_active_alias_targets<'a>(
     targets: &'a [RouteTarget],
     is_image_route: bool,
     is_video_create: bool,
+    is_audio_speech: bool,
     rr: &AtomicUsize,
 ) -> Vec<&'a RouteTarget> {
     let preferred: Vec<&RouteTarget> = if is_video_create {
@@ -74,6 +75,15 @@ fn rank_active_alias_targets<'a>(
                 t.model_meta
                     .as_ref()
                     .is_some_and(ModelMetadata::produces_image)
+            })
+            .collect()
+    } else if is_audio_speech {
+        targets
+            .iter()
+            .filter(|t| {
+                t.model_meta
+                    .as_ref()
+                    .is_some_and(ModelMetadata::produces_audio_speech)
             })
             .collect()
     } else {
@@ -339,11 +349,14 @@ pub(super) async fn proxy_v1_post(
     let model_was_explicit = explicit_model.is_some();
     let is_video_create = matches!(uri.path(), "/v1/videos" | "/v1/videos/");
     let is_image_route = uri.path().starts_with("/v1/images/");
+    let is_audio_speech = uri.path() == "/v1/audio/speech";
     let requested_model = match explicit_model {
         Some(m) => m,
-        None if is_image_route || is_video_create => {
+        None if is_image_route || is_video_create || is_audio_speech => {
             let (kind_label, pred): (&str, fn(&ModelMetadata) -> bool) = if is_video_create {
                 ("video", ModelMetadata::produces_video)
+            } else if is_audio_speech {
+                ("audio-speech", ModelMetadata::produces_audio_speech)
             } else {
                 ("image", ModelMetadata::produces_image)
             };
@@ -430,6 +443,7 @@ pub(super) async fn proxy_v1_post(
             &targets,
             is_image_route,
             is_video_create,
+            is_audio_speech,
             &app.openai.rr_counter,
         );
         if ranked.is_empty() {

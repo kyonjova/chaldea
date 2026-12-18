@@ -38,6 +38,8 @@ export interface MockGroupDef {
 	maxModelLen: number;
 	baseGenTps: number;
 	basePrefillTps: number;
+	modality?: string;
+	outputModalities?: string[];
 }
 
 export const GROUP_DEFS: MockGroupDef[] = [
@@ -82,6 +84,22 @@ export const GROUP_DEFS: MockGroupDef[] = [
 		maxModelLen: 65_536,
 		baseGenTps: 118.2,
 		basePrefillTps: 3420
+	},
+	{
+		name: 'qwen-tts',
+		model: 'Qwen3-TTS',
+		core: '/home/operator/flare-cores/Qwen3-TTS-FLARE',
+		nodes: ['spark-0'],
+		port: 7779,
+		memUsedGib: 22.4,
+		hasEngram: false,
+		hasKvCodec: false,
+		kvTotalTokens: 65_536,
+		maxModelLen: 8192,
+		baseGenTps: 64,
+		basePrefillTps: 900,
+		modality: 'text->audio',
+		outputModalities: ['audio']
 	}
 ];
 

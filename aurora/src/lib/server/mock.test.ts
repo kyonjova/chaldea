@@ -86,6 +86,25 @@ test('mock ephemeral group launch renders in snapshots without crashing and dry_
 	assert.ok(selfJson.uptime_seconds >= 1);
 });
 
+test('mock command builder passes --audio-voices-dir through', async () => {
+	const res = await handleMockApi(
+		fakeEvent('POST', 'groups/build-command', {
+			core: '/home/operator/flare-cores/Qwen3-TTS-FLARE',
+			nodes: ['spark-0'],
+			name: 'qwen-tts',
+			persistent: true,
+			dry_run: true,
+			audio_voices_dir: '/home/operator/flare-voices'
+		}),
+		'groups/build-command'
+	);
+	assert.equal(res.status, 200);
+	const body = (await res.json()) as { args: string[] };
+	const idx = body.args.indexOf('--audio-voices-dir');
+	assert.ok(idx >= 0, JSON.stringify(body.args));
+	assert.equal(body.args[idx + 1], '/home/operator/flare-voices');
+});
+
 
 test('mock companion tool upgrade endpoints match documented Uplink rejection and success shapes', async () => {
 	const toolsRes = await handleMockApi(fakeEvent('GET', 'tools?check_updates=1'), 'tools');

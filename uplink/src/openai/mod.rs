@@ -20,7 +20,7 @@ use axum::extract::{DefaultBodyLimit, Path as AxumPath, Query, Request, State};
 use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::{delete, get, post};
 use futures_util::stream;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -35,6 +35,7 @@ use crate::config::OpenAiRouterConfig;
 use crate::control::{self, OperationEvent, OperationState, Refusal, StopDrain};
 use crate::prom::{ModelMetadata, format_host_header, parse_http_url};
 
+mod audio;
 mod hotswap;
 mod idle_override;
 mod models;
@@ -47,6 +48,8 @@ mod videos;
 pub use self::hotswap::{ensure_saved_groups_fresh, run_idle_return_watchdog};
 pub use self::idle_override::{IdleUnloadOverride, MAX_IDLE_UNLOAD_MINUTES};
 pub use self::models::configured_key_count;
+
+use self::audio::{create_audio_voice, delete_audio_voice, list_audio_voices};
 
 use self::hotswap::{
     DormantHotswapEntry, HotswapCaller, HotswapPolicy, collect_dormant_hotswap_entries,
@@ -556,6 +559,16 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/v1/messages", post(proxy_v1_post))
         .route("/v1/images/generations", post(proxy_v1_post))
         .route("/v1/images/edits", post(proxy_v1_post))
+        .route("/v1/audio/speech", post(proxy_v1_post))
+        .route(
+            "/v1/audio/voices",
+            get(list_audio_voices).post(create_audio_voice),
+        )
+        .route(
+            "/v1/audio/voices/",
+            get(list_audio_voices).post(create_audio_voice),
+        )
+        .route("/v1/audio/voices/{id}", delete(delete_audio_voice))
         .route("/v1/videos", post(proxy_v1_post).get(list_videos))
         .route("/v1/videos/", post(proxy_v1_post).get(list_videos))
         .route("/v1/videos/{id}", get(retrieve_video).delete(delete_video))

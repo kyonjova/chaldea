@@ -66,6 +66,7 @@
 	let engramResidentScales = $state(true);
 	let kvCodec = $state<string>('');
 	let memoryLimit = $state<string>('');
+	let audioVoicesDir = $state<string>('');
 
 	// "Other / Custom --flags" blank input box (validated by Uplink extra_args)
 	let showCustomFlags = $state(false);
@@ -138,6 +139,7 @@
 			engramResidentScales = true;
 			kvCodec = initialKvCodec || '';
 			memoryLimit = '';
+			audioVoicesDir = '';
 			showCustomFlags = false;
 			customFlagsText = '';
 			error = null;
@@ -327,6 +329,7 @@
 			embedding_table_resident_scales: engramStorage ? engramResidentScales : null,
 			lossless_kv_compression: kvCodec || null,
 			memory_limit: memoryLimit.trim() || null,
+			audio_voices_dir: audioVoicesDir.trim() || null,
 			publisher_keys: activeTrust?.publisher_keys_path ?? null,
 			approve_publisher:
 				activeTrust?.needs_approval && approveThirdParty ? (activeTrust.namespace ?? null) : null,
@@ -698,6 +701,23 @@
 							id="cb-mem"
 							bind:value={memoryLimit}
 							placeholder="e.g. 117G"
+							class="min-h-9 w-full rounded-lg border px-2.5 font-mono outline-none"
+							style="background: var(--c-bg); border-color: var(--c-border); color: var(--c-text)"
+						/>
+					</div>
+				</div>
+
+				<!-- Audio voice store for /v1/audio/voices -->
+				<div class="grid grid-cols-1 gap-3 sm:grid-cols-3">
+					<div>
+						<label class="mb-1 block" style="color: var(--c-muted)" for="cb-audio-voices">
+							Audio Voices Dir <span class="font-mono text-[10px]">(--audio-voices-dir)</span>
+						</label>
+						<input
+							id="cb-audio-voices"
+							bind:value={audioVoicesDir}
+							placeholder="/home/operator/flare-voices (optional)"
+							title="Optional absolute directory for uploaded /v1/audio/voices reference WAV files; Flare defaults to ~/.cache/flare/voices"
 							class="min-h-9 w-full rounded-lg border px-2.5 font-mono outline-none"
 							style="background: var(--c-bg); border-color: var(--c-border); color: var(--c-text)"
 						/>

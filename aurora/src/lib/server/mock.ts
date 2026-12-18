@@ -386,7 +386,9 @@ class MockCluster {
 								id: def.model,
 								max_model_len: def.maxModelLen,
 								max_concurrency: 16,
-								prefill_chunk_size: 4096
+								prefill_chunk_size: 4096,
+								...(def.modality ? { modality: def.modality } : {}),
+								...(def.outputModalities ? { output_modalities: def.outputModalities } : {})
 							},
 							max_concurrency: 16,
 							cancelled: 0,
@@ -3868,9 +3870,22 @@ class MockCluster {
 		if (spec.mtp_adaptive_verification_alpha != null) {
 			args.push('--mtp-adaptive-verification-alpha', String(spec.mtp_adaptive_verification_alpha));
 		}
-		if (spec.lossless_kv_compression) args.push('--lossless-kv-compression', spec.lossless_kv_compression);
-		if (spec.memory_limit) args.push('--memory-limit', spec.memory_limit);
-		if (spec.publisher_keys) args.push('--publisher-keys', spec.publisher_keys);
+			if (spec.lossless_kv_compression) args.push('--lossless-kv-compression', spec.lossless_kv_compression);
+			if (spec.memory_limit) args.push('--memory-limit', spec.memory_limit);
+			if (spec.audio_voices_dir?.trim()) {
+				const dir = spec.audio_voices_dir.trim();
+				if (
+					!dir.startsWith('/') ||
+					dir.includes('..') ||
+					!/^[A-Za-z0-9_./:@-]+$/.test(dir)
+				) {
+					return {
+						error: `invalid audio_voices_dir '${dir}' (must be an absolute path without '..')`
+					};
+				}
+				args.push('--audio-voices-dir', dir);
+			}
+			if (spec.publisher_keys) args.push('--publisher-keys', spec.publisher_keys);
 		if (spec.approve_publisher) args.push('--dangerously-accept-publisher', spec.approve_publisher);
 		if (spec.approve_key_fingerprint) args.push('--dangerously-approve-key', spec.approve_key_fingerprint);
 		if (Array.isArray(spec.extra_args)) {

@@ -31,6 +31,12 @@ PyTorch/Ignition CUDA-graph compiler) for NVIDIA SM103/SM120/SM121 GPUs:
   `/v1/models`. Keep ComfyUI as an auxiliary service when you need custom
   node graphs, ControlNet/LoRA pipelines, or raw `.safetensors` checkpoints
   without a FLARE recipe.
+- **Audio Speech & Voice Cloning:** Upstream HyperFlare serves autoregressive
+  TTS cores through `POST /v1/audio/speech` (chunked WAV/PCM/FLAC or
+  `stream_format: "sse"`) and reference-voice upload/list/delete at
+  `/v1/audio/voices` (`--audio-voices-dir`). Chaldea's `:7979` router forwards
+  those routes, auto-routes the sole audio-speech model, and preserves the
+  audio streaming headers and multipart voice uploads.
 - **Embeddings & Cross-Encoder Rerankers:** HyperFlare does **not** serve
   `/v1/embeddings` or `/v1/rerank` (references to "embeddings" in HyperFlare
   code are *Engram/PLE* lookup tables inside Qwen/DeepSeek LLMs). Run dedicated

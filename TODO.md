@@ -115,6 +115,12 @@ Fleet Maintenance + Doctor/Tools/Audit/Config, and `Dockerfile` +
       verify the v0.7.5 `/metrics` counters (swapped requests, finish reasons,
       speculative draft depth, sampling clamps) in Aurora's Overview hero card
       and `chaldea top`.
+- [ ] **HyperFlare AR TTS & Voice Cloning (Flare `v0.7.6` / `#1140`):** On
+      physical Sparks, launch a TTS core with `--audio-voices-dir`, verify
+      `/v1/audio/speech` buffered WAV/FLAC/PCM and `stream_format: "sse"` plus
+      `X-Audio-Sample-Rate` / `X-Audio-Channels`, omitted-model and alias
+      routing, `/v1/audio/voices` multipart upload/list/delete, and TTS/Audio
+      badges in Aurora and `chaldea top`.
 - [x] **Aurora `v1.0.0` Docker Deployment:** Pull public
       `ghcr.io/kyonjova/chaldea-aurora:1.0.0`, verify SvelteKit 3 production
       boot with explicit `ORIGIN` and updated `ca.crt` mount, and smoke-test
@@ -129,7 +135,7 @@ Fleet Maintenance + Doctor/Tools/Audit/Config, and `Dockerfile` +
 
 ### `v1.2.0` Upstream HyperFlare & Next-Wave Plans
 
-- [ ] **HyperFlare AR Streaming TTS, Voice Cloning & `/v1/audio/*` (upstream
+- [x] **HyperFlare AR Streaming TTS, Voice Cloning & `/v1/audio/*` (upstream
       `#1140` + `#1019` merged):**
       - OpenAI router: add explicit `POST /v1/audio/speech` and
         `GET`/`POST`/`DELETE /v1/audio/voices` routes; omitted-model
@@ -144,10 +150,11 @@ Fleet Maintenance + Doctor/Tools/Audit/Config, and `Dockerfile` +
         `/v1/models`, and show `TTS` / `Audio` badges in Aurora Overview and
         `chaldea top`.
       - Command Builder: add optional `--audio-voices-dir`; add docs, mock
-        parity, and router/voice tests, then run a live Spark TTS/voice pass.
-      - Open design: treating `/v1/audio/voices` as single-model state (fail
-        clearly when multiple audio-speech models or replicas own separate
-        voice stores) until a multi-model routing rule is defined.
+        parity, and router/voice tests. Live Spark validation is tracked in the
+        end-to-end checklist.
+      - Voice routes intentionally require exactly one active audio-speech
+        endpoint (single-model voice state); multi-model voice routing remains
+        open.
 - [ ] **HyperFlare vLLM-Compatible Tokenizer Proxy (`POST /tokenize`, upstream
       `#1037` merged):**
       - Proxy root-level `POST /tokenize` on `:7979` with OpenAI-router auth,

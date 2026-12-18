@@ -109,6 +109,7 @@ fn builds_validated_flare_orbit_run_commands_with_nodes_and_persistence() {
         mtp_adaptive_verification: Some(true),
         mtp_adaptive_verification_alpha: Some(0.5),
         lossless_kv_compression: Some("gpu".into()),
+        audio_voices_dir: Some("/home/operator/flare-voices".into()),
         ..OrbitRunSpec::default()
     };
     let built = build_orbit_run(&spec, Some("sparks"), &TopologyConfig::default()).unwrap();
@@ -122,7 +123,29 @@ fn builds_validated_flare_orbit_run_commands_with_nodes_and_persistence() {
     assert!(built.command.contains("--embedding-table-storage ram"));
     assert!(built.command.contains("--mtp-draft-tokens 7"));
     assert!(built.command.contains("--lossless-kv-compression gpu"));
+    assert!(
+        built
+            .command
+            .contains("--audio-voices-dir /home/operator/flare-voices")
+    );
     assert!(built.warnings.is_empty());
+
+    for bad_dir in [
+        "relative/voices",
+        "/tmp/../voices",
+        "/tmp/with space",
+        "-bad",
+    ] {
+        let bad = OrbitRunSpec {
+            core: "org/model@gb10".into(),
+            audio_voices_dir: Some(bad_dir.into()),
+            ..OrbitRunSpec::default()
+        };
+        assert!(
+            build_orbit_run(&bad, None, &TopologyConfig::default()).is_err(),
+            "invalid audio_voices_dir must be rejected: {bad_dir}"
+        );
+    }
 
     // `persistent = true` requires a group name.
     let bad = OrbitRunSpec {

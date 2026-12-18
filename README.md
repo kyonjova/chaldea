@@ -112,7 +112,9 @@ the fleet on UPS battery events; and keep every node updated safely.
 - **Unified OpenAI Router, On-Demand Hotswap, Video Generation & Gateway Sync (`[openai]`, `[[gateway_hook]]`):**
   Optional dedicated inference listener (`:7979`) serving `GET /v1/models`,
   `GET /v1/model/info`, zero-buffering streaming LLM completions, diffusion/omni
-  `/v1/images/{generations,edits}`, and async **HyperFlare video generation**
+  `/v1/images/{generations,edits}`, streaming **HyperFlare TTS & voice cloning**
+  (`/v1/audio/speech` and `/v1/audio/voices*` with `--audio-voices-dir` in the
+  Command Builder), and async **HyperFlare video generation**
   (`/v1/videos*` with sticky job routing, multipart I2V, HTTP `Range` video
   streaming, and active-job idle protection) across active rank-0 replicas
   (`TP2+TP2`, `4×TP1`) with load balancing and failover; `[openai].active_model_alias`
@@ -179,8 +181,9 @@ Unit/integration-tested features still awaiting a live hardware run:
 **Ignition Core Builder** (single-node, multi-node `TP > 1`, and stacked
 parallel `IgnitionPool` slots), the HyperFlare **`/v1/videos` streaming proxy**
 (async creation, `Range` content streaming, sticky rank-0 routing), and the
-**Second Homelab NUT UPS** power controls. These paths have automated test
-coverage but have not yet been exercised end to end on physical hardware.
+HyperFlare **`/v1/audio/*` TTS and voice-cloning proxy**. These paths have
+automated test coverage but have not yet been exercised end to end on physical
+hardware.
 
 <p align="center">
   <img src="docs/images/chaldea-top.svg" alt="Chaldea top terminal cockpit (midnight theme)" width="100%" />

@@ -160,6 +160,13 @@ impl ModelMetadata {
             || self.video_variants.iter().any(|v| v.has_audio)
     }
 
+    /// True when the core serves autoregressive audio speech (`/v1/audio/speech` and
+    /// `/v1/audio/voices`). Video cores can co-emit audio, so require audio output without
+    /// image/video diffusion output.
+    pub fn produces_audio_speech(&self) -> bool {
+        self.produces_audio() && !self.produces_media()
+    }
+
     /// True when the core produces any visual diffusion output (images or videos).
     pub fn produces_media(&self) -> bool {
         self.produces_image() || self.produces_video()
@@ -217,6 +224,8 @@ impl ModelMetadata {
             "image_generation"
         } else if self.produces_video() {
             "video_generation"
+        } else if self.produces_audio_speech() {
+            "audio_speech"
         } else {
             "chat"
         }
@@ -239,6 +248,10 @@ impl ModelMetadata {
         }
         if self.produces_video() {
             out.push("/v1/videos");
+        }
+        if self.produces_audio_speech() {
+            out.push("/v1/audio/speech");
+            out.push("/v1/audio/voices");
         }
         out
     }
@@ -1840,5 +1853,46 @@ flare_sampling_parameter_clamped_total{parameter="top_p"} 0
         assert_eq!(detail.sampling_clamps.get("temperature"), Some(&2));
         assert_eq!(detail.sampling_clamps.get("top_k"), Some(&1));
         assert!(!detail.sampling_clamps.contains_key("top_p"));
+    }
+
+    #[test]
+    fn parses_audio_speech_capabilities_without_treating_video_audio_as_tts() {
+        let tts = parse_models_json(
+            r#"{
+                "data": [{
+                    "id": "Qwen3-TTS",
+                    "max_model_len": 8192,
+                    "architecture": {
+                        "modality": "text->audio",
+                        "input_modalities": ["text"],
+                        "output_modalities": ["audio"]
+                    }
+                }]
+            }"#,
+        );
+        assert!(tts.produces_audio());
+        assert!(tts.produces_audio_speech());
+        assert!(!tts.produces_media());
+        assert!(!tts.produces_text());
+        assert_eq!(tts.litellm_mode(), "audio_speech");
+        assert_eq!(
+            tts.supported_endpoints(),
+            vec!["/v1/audio/speech", "/v1/audio/voices"]
+        );
+
+        let video_with_audio = parse_models_json(
+            r#"{
+                "id": "LTX-2-Video",
+                "architecture": {
+                    "modality": "text->video+audio",
+                    "input_modalities": ["text"],
+                    "output_modalities": ["video", "audio"]
+                }
+            }"#,
+        );
+        assert!(video_with_audio.produces_audio());
+        assert!(!video_with_audio.produces_audio_speech());
+        assert_eq!(video_with_audio.litellm_mode(), "video_generation");
+        assert_eq!(video_with_audio.supported_endpoints(), vec!["/v1/videos"]);
     }
 }
