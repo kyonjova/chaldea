@@ -331,6 +331,20 @@ Fleet Maintenance + Doctor/Tools/Audit/Config, and `Dockerfile` +
       passed through unchanged; optionally parse prefill/decode timings into
       benchmark reports and telemetry.
 
+### `v1.3.0` Review Follow-Ups
+
+- [ ] **Ignition architecture-status endpoint assertions:** Add endpoint-level
+      tests asserting `architecture_match` and `ambiguous_architecture` statuses
+      with `ignitable: false`, using an injectable Hugging Face probe or a pure
+      status helper.
+- [ ] **Same-name launch sleep-selection fixture:** Add an API regression
+      fixture with two same-name launches/ranks so `GET /api/groups` proves
+      sleep fields come from the selected launch id.
+- [ ] **Remove `update_settings` pre-render validation duplication:** Make
+      `save_with_comments` distinguish validation errors from I/O failures (or
+      return the parsed config) so the settings API validates only the rendered
+      document while keeping `400` for bad config and `500` for write failures.
+
 ### `v1.1.1` Live-Cluster UX & Diagnostics Polish
 
 - [x] **Pin favorite models & compact "hidden" eye toggle on `/models`:**
@@ -699,8 +713,7 @@ start/stop script.
       role. Future multi-user work should add per-role Settings write authority
       (for example an
       `AURORA_ALLOW_SETTINGS_WRITE` allowlist or re-authentication before
-      writes) rather than exposing Admin scope to lower-privileged sessions;
-      this is not implemented.
+      writes) rather than exposing Admin scope to lower-privileged sessions.
 
 ## Later
 
