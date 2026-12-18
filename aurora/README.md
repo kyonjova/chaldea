@@ -29,7 +29,7 @@ administrative access. Multi-user roles and per-role settings-write authority (f
 ```bash
 pnpm test        # unit and mock tests (node --test)
 pnpm check       # svelte-kit sync + svelte-check
-pnpm format:check # Prettier gate for the maintained Svelte/TS/e2e files
+pnpm format:check # Prettier gate for src/e2e (legacy files in .prettierignore)
 pnpm build       # production build
 pnpm exec playwright install chromium
 pnpm test:e2e    # browser smoke test against the built-in mock dev server

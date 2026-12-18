@@ -399,12 +399,7 @@ test('form applies column defaults and matches Uplink byte and control-character
 		restart_required: true,
 		groups: [{ name: 'Notifications', fields: [secret] }]
 	};
-	const invalid = buildSettingsChanges(
-		view,
-		{ 'notify.token': 'x'.repeat(600) },
-		{},
-		{}
-	);
+	const invalid = buildSettingsChanges(view, { 'notify.token': 'x'.repeat(600) }, {}, {});
 	assert.ok(invalid.errors['notify.token']);
 
 	// Uplink counts bytes and uses Unicode `is_control`; C1 and long non-ASCII values must fail.

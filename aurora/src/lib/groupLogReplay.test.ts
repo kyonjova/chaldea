@@ -89,9 +89,6 @@ test('reconnect replay quiet period arms on first line, re-arms, and has a hard 
 	assert.equal(replayQuietDelay(700, 700), GROUP_LOG_REPLAY_QUIET_MS);
 	assert.equal(replayQuietDelay(1000, 1000), GROUP_LOG_REPLAY_QUIET_MS);
 	assert.equal(replayQuietDelay(1000, 1400), GROUP_LOG_REPLAY_QUIET_MS);
-	assert.equal(
-		replayQuietDelay(1000, 1000 + GROUP_LOG_REPLAY_MAX_QUIET_MS - 100),
-		100
-	);
+	assert.equal(replayQuietDelay(1000, 1000 + GROUP_LOG_REPLAY_MAX_QUIET_MS - 100), 100);
 	assert.equal(replayQuietDelay(1000, 5000), 0);
 });

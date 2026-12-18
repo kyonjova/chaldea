@@ -118,7 +118,8 @@ tag is published.
   test. A Playwright smoke test covers Aurora Settings validation, sleep/wake,
   group-log replay filtering (cleared lines stay absent and fresh output stays
   visible after reconnect), and finished Flare-update log auto-hide against the
-  mock server, and a Prettier gate covers the maintained Aurora files.
+  mock server, and a Prettier gate covers Aurora `src`/`e2e` files (legacy
+  files are listed in `.prettierignore`).
 
 ### Fixed
 

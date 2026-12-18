@@ -46,10 +46,7 @@ export interface ReplayFinish {
  * reconnect. When it no longer appears, the replayed lines are newer than the Clear; show them
  * and report `matched: false` so the stale anchor is discarded.
  */
-export function finishReplay(
-	anchor: readonly string[],
-	buffer: readonly string[]
-): ReplayFinish {
+export function finishReplay(anchor: readonly string[], buffer: readonly string[]): ReplayFinish {
 	if (anchor.length === 0) return { visible: [...buffer], matched: true };
 	let matchIndex = -1;
 	for (let index = 0; index + anchor.length <= buffer.length; index += 1) {

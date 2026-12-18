@@ -253,8 +253,7 @@ function validateStringFormat(field: SettingsFieldView, value: string): string |
 
 function isInvalidSettingText(value: string): boolean {
 	return (
-		new TextEncoder().encode(value).length > 512 ||
-		[...value].some((char) => /\p{Cc}/u.test(char))
+		new TextEncoder().encode(value).length > 512 || [...value].some((char) => /\p{Cc}/u.test(char))
 	);
 }
 

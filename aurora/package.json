@@ -13,8 +13,8 @@
     "check": "svelte-kit sync && svelte-check --tsconfig ./tsconfig.json",
     "test": "node --test src/lib/*.test.ts src/lib/server/*.test.ts",
     "test:e2e": "node e2e/smoke.mjs",
-    "format": "prettier --write $(cat scripts/prettier-files.txt)",
-    "format:check": "prettier --check $(cat scripts/prettier-files.txt)"
+    "format": "prettier --write src e2e",
+    "format:check": "prettier --check src e2e"
   },
   "dependencies": {
     "@lucide/svelte": "^0.511.0",
