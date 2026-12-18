@@ -109,6 +109,13 @@ the fleet on UPS battery events; and keep every node updated safely.
   (using `POST /api/fleet/down` before non-forced shutdown + CyberPower
   `shutdown.return` with Spark BIOS *Restore on AC Power Loss*) strictly behind
   Aurora auth.
+- **Helios GPU Sleep & Wake (`flare orbit sleep/wake`):**
+  Control-scoped `/api/groups/{name}/sleep` (Auto/1/2 level; Auto selects level 2
+  on GB10 unified memory) and `/wake` operations on Uplink, plus Command Builder
+  `--sleep-on-idle`, `--sleep-on-idle-level`, and `--wake-on-request` flags.
+  Aurora Overview/Models and `chaldea top` show `SLEEPING`/level state; Helios
+  releases VMM physical backing and reloads local core files on wake without
+  CUDA graph recapture.
 - **Unified OpenAI Router, On-Demand Hotswap, Video Generation & Gateway Sync (`[openai]`, `[[gateway_hook]]`):**
   Optional dedicated inference listener (`:7979`) serving `GET /v1/models`,
   `GET /v1/model/info`, root-level `POST /tokenize` prompt counting,
@@ -184,7 +191,8 @@ parallel `IgnitionPool` slots), the HyperFlare **`/v1/videos` streaming proxy**
 (async creation, `Range` content streaming, sticky rank-0 routing), and the
 HyperFlare **`/v1/audio/*` TTS and voice-cloning proxy**. These paths have
 automated test coverage but have not yet been exercised end to end on physical
-hardware.
+hardware. The Helios GPU sleep/wake controls and server-side sleep flags are in
+the same automated-test-only state pending the Spark hardware pass.
 
 <p align="center">
   <img src="docs/images/chaldea-top.svg" alt="Chaldea top terminal cockpit (midnight theme)" width="100%" />

@@ -86,6 +86,9 @@ struct GroupHistory {
     running: bool,
     /// Rank zero's server answers its metrics endpoint.
     serving: bool,
+    /// Rank zero's Helios server is in GPU sleep.
+    sleeping: bool,
+    sleep_level: Option<u8>,
     uptime_seconds: u64,
     ranks: Vec<RankState>,
     /// Recent counters with their read times, for the rate window.
@@ -132,6 +135,7 @@ fn default_group_models_schema() -> u32 {
 pub struct RunningGroupActivity {
     pub group: String,
     pub serving: bool,
+    pub sleeping: bool,
     pub active_requests: u64,
     pub pending_requests: u64,
     pub started_elapsed: Duration,
@@ -364,6 +368,8 @@ impl GroupHistory {
             model: None,
             running: true,
             serving: false,
+            sleeping: false,
+            sleep_level: None,
             uptime_seconds: 0,
             ranks: Vec::new(),
             window: VecDeque::new(),
@@ -380,6 +386,10 @@ impl GroupHistory {
         if now_inst > self.last_activity {
             self.last_activity = now_inst;
         }
+    }
+
+    fn is_sleeping(&self) -> bool {
+        self.sleeping || self.detail.as_ref().is_some_and(|detail| detail.sleeping)
     }
 
     fn clear_stale_meta_if_model_changed(&mut self) {
@@ -463,6 +473,8 @@ impl GroupHistory {
             "model": self.model,
             "running": self.running,
             "serving": self.serving,
+            "sleeping": self.is_sleeping(),
+            "sleep_level": self.sleep_level,
             "uptime_seconds": self.uptime_seconds,
             "ranks": self.ranks,
             "latest": self.points.back(),
@@ -673,6 +685,8 @@ impl Inner {
                 }
                 history.running = false;
                 history.serving = false;
+                history.sleeping = false;
+                history.sleep_level = None;
                 history.ranks.clear();
                 history.detail = None;
             }
@@ -705,6 +719,11 @@ impl Inner {
             }
             ranks.sort_by_key(|rank| rank.rank);
             history.running = true;
+            let (sleeping, sleep_level) = rank_zero
+                .map(|group| (group.sleeping, group.sleep_level))
+                .unwrap_or((any.sleeping, any.sleep_level));
+            history.sleeping = sleeping;
+            history.sleep_level = sleep_level;
             if let Some(rz) = rank_zero {
                 history.model = rz.model.clone().or_else(|| any.model.clone());
                 history.clear_stale_meta_if_model_changed();
@@ -1168,6 +1187,7 @@ impl Store {
                 RunningGroupActivity {
                     group: name.clone(),
                     serving: g.serving,
+                    sleeping: g.is_sleeping(),
                     active_requests,
                     pending_requests,
                     started_elapsed: now_inst.saturating_duration_since(g.started_at),
@@ -1515,6 +1535,17 @@ impl Store {
             .collect();
         out.sort_by(|a, b| a.model.cmp(&b.model).then_with(|| a.group.cmp(&b.group)));
         out
+    }
+
+    /// Memory model reported for a node (`unified` for GB10-style shared DRAM, `device` for
+    /// discrete GPU memory), when telemetry has observed it.
+    pub fn node_memory_kind(&self, node: &str) -> Option<&'static str> {
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner
+            .nodes
+            .iter()
+            .find(|(name, _)| name.eq_ignore_ascii_case(node))
+            .map(|(_, history)| history.memory_kind)
     }
 
     /// Last-seen `(model_id, Option<ModelMetadata>)` for groups in `allowed` that this store or
@@ -2273,6 +2304,8 @@ pub(crate) mod tests {
                     name: "qwen38".into(),
                     rank: 0,
                     running: true,
+                    sleeping: false,
+                    sleep_level: None,
                     exit: None,
                     uptime_seconds: 12,
                     metrics_at: Some(10_000),
@@ -2360,6 +2393,8 @@ pub(crate) mod tests {
                     name: "grp".into(),
                     rank: 0,
                     running: true,
+                    sleeping: false,
+                    sleep_level: None,
                     exit: None,
                     uptime_seconds: 10,
                     metrics_at: Some(at),

@@ -173,8 +173,8 @@ Fleet Maintenance + Doctor/Tools/Audit/Config, and `Dockerfile` +
         model_not_loaded`).
       - Upstream `#1037` adds `/tokenize` only; `POST /detokenize` is not
         available and stays out of scope until upstream provides it.
-- [ ] **HyperFlare Sleep & Wake Integration (upstream `#996`, `#977`, `#1025`
-      merged):**
+- [x] **HyperFlare Sleep & Wake Controls, Telemetry & Command Builder Flags
+      (upstream `#996`, `#977`, `#1025` merged):**
       - Expose Control-scoped `POST /api/groups/{name}/sleep` (`level`:
         `auto|1|2`, `timeout_seconds`; default `auto` selects level 2 when any
         target node is unified-memory and level 1 otherwise) and
@@ -199,13 +199,14 @@ Fleet Maintenance + Doctor/Tools/Audit/Config, and `Dockerfile` +
       - Command Builder: add optional `--sleep-on-idle`,
         `--sleep-on-idle-level` (`auto|1|2`), and `--wake-on-request` flags
         (Flare rejects idle-sleep flags on pure-diffusion cores).
-      - `[openai.hotswap]`: add `idle_unload_action = "stop" | "sleep"` (default
-        `stop`) and sleep level; skip already-sleeping groups and keep the
-        idle-return exemption. First pass requires `--wake-on-request` on
-        sleep-mode groups so Helios wakes on demand; Uplink-managed
-        wake-before-routing is a later option if that flag cannot be required.
-        Auxiliary services have no Helios sleep API and remain out of scope for
-        this action.
+- [ ] **`[openai.hotswap]` Sleep-on-Idle Alternative:**
+      - Add `idle_unload_action = "stop" | "sleep"` (default `stop`) and sleep
+        level; sleep the group instead of stopping it when idle, skip groups
+        already sleeping, and keep the `idle_return_group` exemption. Sleep-mode
+        groups require `--wake-on-request` so Helios wakes on demand; Uplink-
+        managed wake-before-routing is a later option if that flag cannot be
+        required. Auxiliary services have no Helios sleep API and remain out of
+        scope for this action.
 - [ ] **Orbit Fabric Checks, v0.7.5 Metrics & Ignition Compatibility (upstream
       `#826`, `#978`, `#1002`, `#1005`, `#997`, `#1128` merged):**
       - Add opt-in read-only `flare orbit discover` and `flare orbit check`

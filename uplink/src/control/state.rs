@@ -87,6 +87,8 @@ impl PersistedOperation {
                         OperationKind::Start | OperationKind::Switch | OperationKind::Launch => {
                             OperationPhase::Serving
                         }
+                        OperationKind::Sleep => OperationPhase::Sleeping,
+                        OperationKind::Wake => OperationPhase::Serving,
                     }
                 } else {
                     OperationPhase::Interrupted

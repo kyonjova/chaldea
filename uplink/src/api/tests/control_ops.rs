@@ -723,6 +723,8 @@ async fn fleet_down_enforces_scope_reports_active_workloads_and_unloads_idle_fle
                 name: "glm53f".into(),
                 rank: 0,
                 running: true,
+                sleeping: false,
+                sleep_level: None,
                 exit: None,
                 uptime_seconds: 10,
                 metrics_at: Some(1_900_000_000_000),
@@ -858,6 +860,8 @@ async fn fleet_down_enforces_scope_reports_active_workloads_and_unloads_idle_fle
                 name: "glm53f".into(),
                 rank: 0,
                 running: true,
+                sleeping: false,
+                sleep_level: None,
                 exit: None,
                 uptime_seconds: 15,
                 metrics_at: Some(1_900_000_005_000),
@@ -972,4 +976,145 @@ async fn fleet_down_enforces_scope_reports_active_workloads_and_unloads_idle_fle
     }
 
     ta.cleanup();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn sleep_and_wake_routes_drive_orbit_commands_and_refresh_telemetry() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = temp_test_dir("sleep-wake-api");
+    let marker = dir.join("sleeping");
+    let script = dir.join("fake-flare-sleep.sh");
+    let script_text = r#"#!/bin/sh
+set -u
+if [ "${1:-}" = "orbit" ]; then shift; fi
+case "${1:-}" in
+  ls)
+    if [ -f "__MARKER__" ]; then level=$(cat "__MARKER__"); sleeping=true; else level=null; sleeping=false; fi
+    cat <<JSON
+{"cluster":"sparks","saved":[{"name":"glm53f","core":"/cores/glm53f","state":"running","model":"GLM-5.3","url":"http://192.0.2.10:7777","nodes":["spark-0"]}],"nodes":[{"name":"spark-0","reachable":true,"error":null,"groups":[{"id":"launch-1","name":"glm53f","rank":0,"running":true,"sleeping":$sleeping,"sleep_level":$level,"exit":null,"uptime_seconds":10,"model":"GLM-5.3"}]}]}
+JSON
+    ;;
+  sleep)
+    shift
+    level=""
+    while [ $# -gt 0 ]; do
+      case "$1" in
+        --level) level="$2"; shift 2 ;;
+        --timeout) shift 2 ;;
+        *) shift ;;
+      esac
+    done
+    printf '%s' "$level" > "__MARKER__"
+    echo "group launch-1 sleeping (level $level): reclaimed 10.0 GiB (25 ms)" >&2
+    exit 0
+    ;;
+  wake)
+    rm -f "__MARKER__"
+    echo "group launch-1 awake: restored 10.0 GiB (20 ms)" >&2
+    exit 0
+    ;;
+  metrics)
+    if [ -f "__MARKER__" ]; then level=$(cat "__MARKER__"); sleeping=true; else level=null; sleeping=false; fi
+    printf '{"cluster":"sparks","at":1,"nodes":[{"name":"spark-0","reachable":true,"error":null,"gpus":[],"groups":[{"id":"launch-1","name":"glm53f","rank":0,"running":true,"sleeping":%s,"sleep_level":%s,"exit":null,"uptime_seconds":10,"metrics_at":1,"metrics":{},"model":"GLM-5.3"}]}]}\n' "$sleeping" "$level"
+    ;;
+  *) exit 0 ;;
+esac
+"#
+    .replace("__MARKER__", &marker.display().to_string());
+    std::fs::write(&script, script_text).unwrap();
+    let mut perms = std::fs::metadata(&script).unwrap().permissions();
+    perms.set_mode(0o755);
+    std::fs::set_permissions(&script, perms).unwrap();
+    let state_dir = dir.join("state");
+    std::fs::create_dir_all(&state_dir).unwrap();
+    let ta = TestApp::builder("sleep-wake-api")
+        .dir(dir.clone())
+        .state_dir(state_dir)
+        .with_config(|cfg| {
+            cfg.flare = script.clone();
+            cfg.orbit_backend = crate::config::OrbitBackend::Cli;
+        })
+        .flare(crate::flare::Flare::cli(script, None, Vec::new()))
+        .scoped_key("reader", KeyScope::Read)
+        .scoped_key("operator", KeyScope::Control)
+        .build();
+    let read_key = ta.key("reader").to_owned();
+    let ctrl_key = ta.key("operator").to_owned();
+    let router = ta.router.clone();
+
+    let (status, _) = post_json(&router, "/api/groups/glm53f/sleep", &read_key, "{}").await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (status, _) = post_json(
+        &router,
+        "/api/groups/glm53f/sleep",
+        &ctrl_key,
+        r#"{"level":"3"}"#,
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (status, _) = post_json(
+        &router,
+        "/api/groups/glm53f/sleep",
+        &ctrl_key,
+        r#"{"timeout_seconds":0}"#,
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    // Auto resolves to level 2 without node telemetry, invokes `flare orbit sleep`, and refreshes
+    // the live snapshot with sleeping=true and sleep_level=2.
+    let (status, accepted) = post_json(
+        &router,
+        "/api/groups/glm53f/sleep",
+        &ctrl_key,
+        r#"{"level":"auto","timeout_seconds":30}"#,
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{accepted}");
+    assert_eq!(accepted["operation"]["kind"], "sleep");
+    let op = finished(&router, &ctrl_key).await;
+    assert_eq!(op["state"], "succeeded", "{op}");
+    assert_eq!(op["phase"], "sleeping", "{op}");
+    let log = op["log"].as_array().unwrap();
+    assert!(
+        log.iter().any(|line| line
+            .as_str()
+            .unwrap_or("")
+            .contains("flare orbit sleep --level 2 --timeout 30 glm53f")),
+        "{op}"
+    );
+    assert_eq!(std::fs::read_to_string(&marker).unwrap(), "2");
+    let (_, groups) = get_json(&router, "/api/groups", Some(&ctrl_key)).await;
+    let launch = &groups["groups"][0]["launch"];
+    assert_eq!(launch["sleeping"], true, "{groups}");
+    assert_eq!(launch["sleep_level"], 2, "{groups}");
+    let (_, live) = get_json(&router, "/api/metrics", Some(&ctrl_key)).await;
+    assert_eq!(live["groups"]["glm53f"]["sleeping"], true, "{live}");
+    assert_eq!(live["groups"]["glm53f"]["sleep_level"], 2, "{live}");
+
+    // Sleeping again is refused; waking runs the wake command and clears sleep state.
+    let (status, _) = post_json(&router, "/api/groups/glm53f/sleep", &ctrl_key, "{}").await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    let (status, accepted) = post_json(&router, "/api/groups/glm53f/wake", &ctrl_key, "").await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{accepted}");
+    assert_eq!(accepted["operation"]["kind"], "wake");
+    let op = finished(&router, &ctrl_key).await;
+    assert_eq!(op["state"], "succeeded", "{op}");
+    assert!(
+        op["log"].as_array().unwrap().iter().any(|line| line
+            .as_str()
+            .unwrap_or("")
+            .contains("flare orbit wake glm53f")),
+        "{op}"
+    );
+    assert!(!marker.exists());
+    let (_, groups) = get_json(&router, "/api/groups", Some(&ctrl_key)).await;
+    let launch = &groups["groups"][0]["launch"];
+    assert_eq!(launch["sleeping"], false, "{groups}");
+    assert!(launch["sleep_level"].is_null(), "{groups}");
+    let (status, _) = post_json(&router, "/api/groups/glm53f/wake", &ctrl_key, "").await;
+    assert_eq!(status, StatusCode::CONFLICT);
+
+    let _ = std::fs::remove_dir_all(&dir);
 }

@@ -20,6 +20,8 @@ pub enum OperationKind {
     FullStart,
     FullStop,
     FullRestart,
+    Sleep,
+    Wake,
 }
 
 impl OperationKind {
@@ -38,6 +40,8 @@ impl OperationKind {
             Self::FullStart => "full_start",
             Self::FullStop => "full_stop",
             Self::FullRestart => "full_restart",
+            Self::Sleep => "sleep",
+            Self::Wake => "wake",
         }
     }
 
@@ -55,7 +59,9 @@ impl OperationKind {
             | Self::ComfyStop
             | Self::ServiceStart
             | Self::ServiceStop
-            | Self::FullStop => false,
+            | Self::FullStop
+            | Self::Sleep
+            | Self::Wake => false,
         }
     }
 }
@@ -63,6 +69,89 @@ impl OperationKind {
 impl std::fmt::Display for OperationKind {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(self.as_str())
+    }
+}
+
+/// Sleep level choice for a group sleep request. `Auto` resolves to level 2 on unified-memory
+/// nodes and level 1 on discrete GPUs; `Level1`/`Level2` are explicit overrides.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+pub enum SleepLevel {
+    #[default]
+    #[serde(rename = "auto")]
+    Auto,
+    #[serde(rename = "1")]
+    Level1,
+    #[serde(rename = "2")]
+    Level2,
+}
+
+impl SleepLevel {
+    pub fn resolve(self, unified_memory: bool) -> u8 {
+        match self {
+            Self::Auto => {
+                if unified_memory {
+                    2
+                } else {
+                    1
+                }
+            }
+            Self::Level1 => 1,
+            Self::Level2 => 2,
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for SleepLevel {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct SleepLevelVisitor;
+
+        impl<'de> serde::de::Visitor<'de> for SleepLevelVisitor {
+            type Value = SleepLevel;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
+                formatter.write_str("\"auto\", \"1\", \"2\", 1, or 2")
+            }
+
+            fn visit_str<E: serde::de::Error>(self, value: &str) -> Result<Self::Value, E> {
+                match value.trim().to_ascii_lowercase().as_str() {
+                    "auto" => Ok(SleepLevel::Auto),
+                    "1" => Ok(SleepLevel::Level1),
+                    "2" => Ok(SleepLevel::Level2),
+                    other => Err(E::unknown_variant(other, &["auto", "1", "2"])),
+                }
+            }
+
+            fn visit_u64<E: serde::de::Error>(self, value: u64) -> Result<Self::Value, E> {
+                match value {
+                    1 => Ok(SleepLevel::Level1),
+                    2 => Ok(SleepLevel::Level2),
+                    other => Err(E::invalid_value(
+                        serde::de::Unexpected::Unsigned(other),
+                        &self,
+                    )),
+                }
+            }
+
+            fn visit_i64<E: serde::de::Error>(self, value: i64) -> Result<Self::Value, E> {
+                match value {
+                    1 => Ok(SleepLevel::Level1),
+                    2 => Ok(SleepLevel::Level2),
+                    other => Err(E::invalid_value(
+                        serde::de::Unexpected::Signed(other),
+                        &self,
+                    )),
+                }
+            }
+
+            fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+                Ok(SleepLevel::Auto)
+            }
+        }
+
+        deserializer.deserialize_any(SleepLevelVisitor)
     }
 }
 
@@ -109,6 +198,8 @@ pub enum OperationPhase {
     Stopped,
     Removed,
     Purged,
+    Sleeping,
+    Waking,
     Interrupted,
 }
 
@@ -129,6 +220,8 @@ impl OperationPhase {
             Self::Stopped => "stopped",
             Self::Removed => "removed",
             Self::Purged => "purged",
+            Self::Sleeping => "sleeping",
+            Self::Waking => "waking",
             Self::Interrupted => "interrupted",
         }
     }

@@ -14,7 +14,7 @@ use futures_util::{Stream, StreamExt};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::control::{self, LaunchResult, OrbitRunSpec, StopDrain};
+use crate::control::{self, LaunchResult, OrbitRunSpec, SleepLevel, StopDrain};
 
 use super::services::spawn_child_logs_sse;
 use super::{
@@ -239,7 +239,8 @@ pub(super) async fn groups(State(app): State<Arc<App>>) -> Result<Json, ApiError
     };
     // The running launch of a group name: its identifier and its ranks' nodes.
     let launch = |name: &str| {
-        let mut ranks: Vec<(u32, &str, &str, u64)> = ls
+        type LaunchRank<'a> = (u32, &'a str, &'a str, u64, bool, Option<u8>);
+        let mut ranks: Vec<LaunchRank<'_>> = ls
             .nodes
             .iter()
             .flat_map(|node| {
@@ -252,23 +253,35 @@ pub(super) async fn groups(State(app): State<Arc<App>>) -> Result<Json, ApiError
                             node.name.as_str(),
                             run.id.as_str(),
                             run.uptime_seconds,
+                            run.sleeping,
+                            run.sleep_level,
                         )
                     })
             })
             .collect();
         ranks.sort();
-        ranks.first().map(|&(_, _, id, uptime)| {
+        ranks.first().map(|&(_, _, id, uptime, _, _)| {
+            let sleeping = ranks.iter().any(|rank| rank.4);
+            let sleep_level = ranks
+                .iter()
+                .find(|rank| rank.0 == 0)
+                .and_then(|rank| rank.5)
+                .or_else(|| ranks.iter().find_map(|rank| rank.5));
             json!({
                 "id": id,
                 "uptime_seconds": uptime,
                 "serving": app.store.serving(name, id),
+                "sleeping": sleeping,
+                "sleep_level": sleep_level,
                 // Requests in progress and queued: what a stop would interrupt.
                 "active": app.store.activity(name).map(|(active, _)| active),
                 "pending": app.store.activity(name).map(|(_, pending)| pending),
                 "ranks": ranks
                     .iter()
                     .filter(|rank| rank.2 == id)
-                    .map(|(rank, node, _, _)| json!({"node": node, "rank": rank}))
+                                    .map(|(rank, node, _, _, _, _)| {
+                                        json!({"node": node, "rank": rank})
+                                    })
                     .collect::<Vec<_>>(),
             })
         })
@@ -406,6 +419,37 @@ pub(super) async fn stop_group(
         Ok(options) => accepted(control::stop(&app, &name, &key, options.to_drain()).await),
         Err(error) => error.into_response(),
     }
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub(super) struct SleepOptions {
+    level: SleepLevel,
+    timeout_seconds: Option<u64>,
+}
+
+/// Put a running group to sleep (`202` operation).
+pub(super) async fn sleep_group(
+    State(app): State<Arc<App>>,
+    Extension(KeyName(key)): Extension<KeyName>,
+    Path(name): Path<String>,
+    bytes: axum::body::Bytes,
+) -> Response {
+    match body::<SleepOptions>(&bytes) {
+        Ok(options) => accepted(
+            control::sleep(&app, &name, &key, options.level, options.timeout_seconds).await,
+        ),
+        Err(error) => error.into_response(),
+    }
+}
+
+/// Wake a sleeping group (`202` operation).
+pub(super) async fn wake_group(
+    State(app): State<Arc<App>>,
+    Extension(KeyName(key)): Extension<KeyName>,
+    Path(name): Path<String>,
+) -> Response {
+    accepted(control::wake(&app, &name, &key).await)
 }
 
 pub(super) async fn switch_group(

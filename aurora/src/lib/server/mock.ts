@@ -43,6 +43,8 @@ interface RunningLaunch {
 	id: string;
 	startedAt: number;
 	serving: boolean;
+	sleeping: boolean;
+	sleepLevel: number | null;
 	completed: number;
 	peakPrefill: { value: number; at: number } | null;
 	peakGen: { value: number; at: number } | null;
@@ -162,6 +164,8 @@ class MockCluster {
 			id: launchId,
 			startedAt: now - 420_000,
 			serving: true,
+			sleeping: false,
+			sleepLevel: null,
 			completed: 48,
 			peakPrefill: { value: 2418.4, at: now - 140_000 },
 			peakGen: { value: 84.7, at: now - 95_000 },
@@ -248,8 +252,9 @@ class MockCluster {
 		for (const [name, launch] of this.running) {
 			const def = launch.def ?? this.findGroupDef(name);
 			if (!def) continue;
-			const active = launch.serving ? (launch.forcedBusy > 0 ? launch.forcedBusy : busyWave ? 1 : 0) : 0;
-			const pending = launch.forcedBusy > 1 ? launch.forcedBusy - 1 : 0;
+			const awake = launch.serving && !launch.sleeping;
+			const active = awake ? (launch.forcedBusy > 0 ? launch.forcedBusy : busyWave ? 1 : 0) : 0;
+			const pending = awake ? (launch.forcedBusy > 1 ? launch.forcedBusy - 1 : 0) : 0;
 			const genTps = active > 0 ? def.baseGenTps + wave * 11.4 + jitter(1) * 4.2 : 0;
 			const prefillTps =
 				active > 0 && prefillSpike ? def.basePrefillTps + wave * 420 : active > 0 ? 180 + wave * 90 : 0;
@@ -265,7 +270,7 @@ class MockCluster {
 			if (genTps > (launch.peakGen?.value ?? 0)) {
 				launch.peakGen = { value: genTps, at };
 			}
-			if (step % 28 === 18 && launch.serving) {
+			if (step % 28 === 18 && launch.serving && !launch.sleeping) {
 				launch.completed += 1;
 			}
 
@@ -372,6 +377,8 @@ class MockCluster {
 				model: def.model,
 				running: true,
 				serving: launch.serving,
+				sleeping: launch.sleeping,
+				sleep_level: launch.sleepLevel,
 				uptime_seconds: Math.max(1, Math.floor((at - launch.startedAt) / 1000)),
 				ranks: def.nodes.map((node, rank) => ({ rank, node })),
 				latest,
@@ -650,6 +657,8 @@ class MockCluster {
 							id: launch.id,
 							running: true,
 							serving: launch.serving,
+							sleeping: launch.sleeping,
+							sleep_level: launch.sleepLevel,
 							ranks: def.nodes.map((node, rank) => ({ rank, node }))
 						}
 					: null
@@ -960,7 +969,7 @@ class MockCluster {
 			});
 		}
 
-		const groupMatch = subpath.match(/^groups\/([^/]+)\/(start|stop|ping|logs)$/);
+		const groupMatch = subpath.match(/^groups\/([^/]+)\/(start|stop|ping|logs|sleep|wake)$/);
 		if (groupMatch) {
 			const [, groupName, action] = groupMatch;
 			const def = this.findGroupDef(groupName);
@@ -1012,6 +1021,61 @@ class MockCluster {
 					if (await this.sleepCancelable(700)) return;
 					this.running.delete(groupName);
 					this.appendOpLog(`[flare] group ${groupName} stopped`);
+				});
+			}
+
+			if (action === 'sleep' && method === 'POST') {
+				const launch = this.running.get(groupName);
+				if (!launch) {
+					return jsonRes({ error: `group '${groupName}' is not running` }, 409);
+				}
+				if (launch.sleeping) {
+					return jsonRes({ error: `group '${groupName}' is already sleeping` }, 409);
+				}
+				const body = (await safeJson(event.request)) as {
+					level?: string | number | null;
+					timeout_seconds?: number;
+				};
+				let level = 2;
+				if (body.level !== undefined && body.level !== null && body.level !== 'auto') {
+					const parsed = Number(body.level);
+					if (parsed !== 1 && parsed !== 2) {
+						return jsonRes({ error: 'level must be auto, 1, or 2' }, 400);
+					}
+					level = parsed;
+				}
+				return this.startAsyncOp('sleep', groupName, async (op) => {
+					op.phase = 'sleeping';
+					this.emitOp('state', op);
+					this.appendOpLog(`[flare] flare orbit sleep --level ${level} --timeout 30 ${groupName}`);
+					if (await this.sleepCancelable(700)) return;
+					launch.sleeping = true;
+					launch.sleepLevel = level;
+					launch.forcedBusy = 0;
+					this.appendOpLog(`[flare] group ${launch.id} sleeping (level ${level}): reclaimed 42.0 GiB (120 ms)`);
+					op.phase = 'sleeping';
+					op.state = 'succeeded';
+				});
+			}
+
+			if (action === 'wake' && method === 'POST') {
+				const launch = this.running.get(groupName);
+				if (!launch) {
+					return jsonRes({ error: `group '${groupName}' is not running` }, 409);
+				}
+				if (!launch.sleeping) {
+					return jsonRes({ error: `group '${groupName}' is not sleeping` }, 409);
+				}
+				return this.startAsyncOp('wake', groupName, async (op) => {
+					op.phase = 'waking';
+					this.emitOp('state', op);
+					this.appendOpLog(`[flare] flare orbit wake ${groupName}`);
+					if (await this.sleepCancelable(700)) return;
+					launch.sleeping = false;
+					launch.sleepLevel = null;
+					this.appendOpLog(`[flare] group ${launch.id} awake: restored 42.0 GiB (90 ms)`);
+					op.phase = 'serving';
+					op.state = 'succeeded';
 				});
 			}
 
@@ -3671,6 +3735,8 @@ class MockCluster {
 			id,
 			startedAt: Date.now(),
 			serving: false,
+			sleeping: false,
+			sleepLevel: null,
 			completed: 0,
 			peakPrefill: null,
 			peakGen: null,
@@ -3885,6 +3951,27 @@ class MockCluster {
 				}
 				args.push('--audio-voices-dir', dir);
 			}
+			if (spec.sleep_on_idle?.trim()) {
+				const duration = spec.sleep_on_idle.trim();
+				const match = /^(\d+)([smh]?)$/i.exec(duration);
+				const valid =
+					/^off$/i.test(duration) ||
+					Boolean(match && match[1].length <= 9 && Number(match[1]) > 0);
+				if (!valid) {
+					return {
+						error: `invalid sleep_on_idle '${duration}' (expected off or a positive duration such as 30s, 5m, or 1h)`
+					};
+				}
+				args.push('--sleep-on-idle', duration);
+			}
+			if (spec.sleep_on_idle_level?.trim()) {
+				const level = spec.sleep_on_idle_level.trim().toLowerCase();
+				if (!['auto', '1', '2'].includes(level)) {
+					return { error: `invalid sleep_on_idle_level '${level}' (expected auto, 1, or 2)` };
+				}
+				args.push('--sleep-on-idle-level', level);
+			}
+			if (spec.wake_on_request) args.push('--wake-on-request');
 			if (spec.publisher_keys) args.push('--publisher-keys', spec.publisher_keys);
 		if (spec.approve_publisher) args.push('--dangerously-accept-publisher', spec.approve_publisher);
 		if (spec.approve_key_fingerprint) args.push('--dangerously-approve-key', spec.approve_key_fingerprint);

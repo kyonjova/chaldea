@@ -1,5 +1,5 @@
 <script lang="ts">
-	import { Activity, Image, Layers, Radio, Square, Terminal, Video, Zap } from '@lucide/svelte';
+	import { Activity, Image, Layers, Moon, Radio, Square, Sun, Terminal, Video, Zap } from '@lucide/svelte';
 	import StatusBadge from '$lib/components/StatusBadge.svelte';
 	import { fmtBytes, fmtRateBps, fmtTokens, fmtTps, fmtUptime } from '$lib/format';
 	import { cluster } from '$lib/stores/cluster.svelte';
@@ -18,23 +18,31 @@
 				cluster.operation.kind === 'launch' ||
 				cluster.operation.kind === 'full_start' ||
 				cluster.operation.kind === 'full_stop' ||
-				cluster.operation.kind === 'full_restart')
+				cluster.operation.kind === 'full_restart' ||
+				cluster.operation.kind === 'sleep' ||
+				cluster.operation.kind === 'wake')
 			? cluster.operation
 			: null
 	);
 	let activeOpActionLabel = $derived(
 		activeOp
-			? activeOp.kind === 'stop' || activeOp.kind === 'full_stop'
+		? activeOp.kind === 'stop' || activeOp.kind === 'full_stop'
 				? `Stopping ${activeOp.group || 'model'}…`
-				: activeOp.kind === 'switch'
-					? `Switching to ${activeOp.group || 'model'}…`
-					: `Starting ${activeOp.group || 'model'}…`
+			: activeOp.kind === 'sleep'
+				? `Sleeping ${activeOp.group || 'model'}…`
+			: activeOp.kind === 'wake'
+				? `Waking ${activeOp.group || 'model'}…`
+			: activeOp.kind === 'switch'
+				? `Switching to ${activeOp.group || 'model'}…`
+				: `Starting ${activeOp.group || 'model'}…`
 			: ''
 	);
 	let activePing = $derived(lastPing?.group === activeName ? lastPing : null);
 	let group = $derived(cluster.activeGroupMetrics);
 	let latest = $derived(group?.latest ?? null);
 	let detail = $derived(group?.detail ?? null);
+	let sleeping = $derived(Boolean(group?.sleeping || detail?.sleeping));
+	let sleepLevel = $derived(group?.sleep_level ?? null);
 	let outputModalities = $derived.by(() => {
 		const raw = detail?.model?.output_modalities ?? [];
 		if (raw.length > 0) return raw.map((m) => m.trim().toLowerCase()).filter(Boolean);
@@ -99,8 +107,12 @@
 					✦ Flare Engine
 				</span>
 				{#if group}
-					<StatusBadge tone={group.serving ? 'ok' : 'amber'}>
-						{group.serving ? 'Serving' : 'Loading'}
+					<StatusBadge tone={group.serving ? (sleeping ? 'cyan' : 'ok') : 'amber'}>
+						{sleeping
+							? `Sleeping${sleepLevel != null ? ` L${sleepLevel}` : ''}`
+							: group.serving
+								? 'Serving'
+								: 'Loading'}
 					</StatusBadge>
 					<span class="cockpit-pill px-2 py-0.5 font-mono text-[11px]" style="color: var(--c-subtext)">
 						TP{group.ranks?.length || 1}
@@ -172,7 +184,7 @@
 			{#if liveGroupNames.length > 1}
 				<div class="flex items-center gap-1 rounded-xl p-1" style="background: var(--c-bg)">
 					{#each liveGroupNames as gname (gname)}
-						<button
+					<button
 							type="button"
 							class="rounded-lg px-2.5 py-1 text-xs font-semibold transition"
 							style="
@@ -204,12 +216,36 @@
 					type="button"
 					class="inline-flex min-h-9 items-center gap-1.5 rounded-xl border px-3 text-xs font-medium transition hover:bg-white/5 disabled:opacity-50"
 					style="border-color: var(--c-border); color: var(--c-text)"
-					disabled={pinging || !group.serving}
+						disabled={pinging || !group.serving || sleeping}
 					onclick={runPing}
 				>
 					<Radio class="h-3.5 w-3.5" style="color: var(--c-ok)" />
 					{pinging ? 'Pinging…' : activePing?.ok ? `${activePing.latency_ms}ms` : 'Ping'}
-				</button>
+					</button>
+
+					{#if sleeping}
+						<button
+							type="button"
+							class="inline-flex min-h-9 items-center gap-1.5 rounded-xl border px-3 text-xs font-medium transition hover:bg-white/5 disabled:opacity-50"
+							style="border-color: var(--c-border); color: var(--c-cyan)"
+							disabled={cluster.operation?.state === 'running' || cluster.actionBusy}
+							onclick={() => cluster.wakeGroup(activeName)}
+						>
+							<Sun class="h-3.5 w-3.5" />
+							Wake
+						</button>
+					{:else if group.serving}
+						<button
+							type="button"
+							class="inline-flex min-h-9 items-center gap-1.5 rounded-xl border px-3 text-xs font-medium transition hover:bg-white/5 disabled:opacity-50"
+							style="border-color: var(--c-border); color: var(--c-cyan)"
+							disabled={cluster.operation?.state === 'running' || cluster.actionBusy}
+							onclick={() => cluster.sleepGroup(activeName)}
+						>
+							<Moon class="h-3.5 w-3.5" />
+							Sleep
+						</button>
+					{/if}
 
 				<button
 					type="button"

@@ -94,7 +94,10 @@ test('mock command builder passes --audio-voices-dir through', async () => {
 			name: 'qwen-tts',
 			persistent: true,
 			dry_run: true,
-			audio_voices_dir: '/home/operator/flare-voices'
+			audio_voices_dir: '/home/operator/flare-voices',
+			sleep_on_idle: '30m',
+			sleep_on_idle_level: 'auto',
+			wake_on_request: true
 		}),
 		'groups/build-command'
 	);
@@ -103,6 +106,14 @@ test('mock command builder passes --audio-voices-dir through', async () => {
 	const idx = body.args.indexOf('--audio-voices-dir');
 	assert.ok(idx >= 0, JSON.stringify(body.args));
 	assert.equal(body.args[idx + 1], '/home/operator/flare-voices');
+	const sleepIdx = body.args.indexOf('--sleep-on-idle');
+	assert.ok(sleepIdx >= 0, JSON.stringify(body.args));
+	assert.equal(body.args[sleepIdx + 1], '30m');
+	assert.equal(
+		body.args[body.args.indexOf('--sleep-on-idle-level') + 1],
+		'auto'
+	);
+	assert.ok(body.args.includes('--wake-on-request'));
 });
 
 
@@ -312,4 +323,43 @@ test('mock gateway idle unload override validates requests and updates snapshot 
 		idle_unload_minutes_override: null
 	});
 	assert.equal((await readHotswap()).idle_unload_minutes_override, null);
+});
+
+test('mock sleep and wake operations toggle group sleep state and telemetry', async () => {
+	const sleepRes = await handleMockApi(
+		fakeEvent('POST', 'groups/ds41f/sleep', { level: 'auto' }),
+		'groups/ds41f/sleep'
+	);
+	assert.equal(sleepRes.status, 202);
+	const sleepBody = (await sleepRes.json()) as { operation: { kind: string } };
+	assert.equal(sleepBody.operation.kind, 'sleep');
+	await new Promise((resolve) => setTimeout(resolve, 900));
+
+	let groupsRes = await handleMockApi(fakeEvent('GET', 'groups'), 'groups');
+	let groupsBody = (await groupsRes.json()) as {
+		groups: { name: string; launch?: { sleeping?: boolean; sleep_level?: number | null } | null }[];
+	};
+	let ds41f = groupsBody.groups.find((g) => g.name === 'ds41f');
+	assert.equal(ds41f?.launch?.sleeping, true);
+	assert.equal(ds41f?.launch?.sleep_level, 2);
+	let metricsRes = await handleMockApi(fakeEvent('GET', 'metrics'), 'metrics');
+	let metricsBody = (await metricsRes.json()) as {
+		groups: Record<string, { sleeping?: boolean; sleep_level?: number | null }>;
+	};
+	assert.equal(metricsBody.groups.ds41f.sleeping, true);
+	assert.equal(metricsBody.groups.ds41f.sleep_level, 2);
+
+	const wakeRes = await handleMockApi(
+		fakeEvent('POST', 'groups/ds41f/wake', {}),
+		'groups/ds41f/wake'
+	);
+	assert.equal(wakeRes.status, 202);
+	const wakeBody = (await wakeRes.json()) as { operation: { kind: string } };
+	assert.equal(wakeBody.operation.kind, 'wake');
+	await new Promise((resolve) => setTimeout(resolve, 900));
+	groupsRes = await handleMockApi(fakeEvent('GET', 'groups'), 'groups');
+	groupsBody = (await groupsRes.json()) as typeof groupsBody;
+	ds41f = groupsBody.groups.find((g) => g.name === 'ds41f');
+	assert.equal(ds41f?.launch?.sleeping, false);
+	assert.equal(ds41f?.launch?.sleep_level, null);
 });

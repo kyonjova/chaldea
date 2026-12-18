@@ -70,11 +70,13 @@ Unix milliseconds; memory and disk sizes are bytes. Errors return
 
 | Route | Method | Description |
 |---|---|---|
-| `/api/groups` | `GET` | Saved groups (state, model, URL, core, nodes, active/pending requests, running launch & ranks), unsaved running launches, retained exited runs, unreachable nodes, active/last `operation`, and `last_crash` (including `likely_oom`, `reason`, and per-node `node_memory_free` at exit). |
-| `/api/groups/build-command` | `POST` | Validates a structured `OrbitRunSpec` and returns `{ args, command, persistent, dry_run, nodes, roce_flag, transport, warnings }`. A local core path pointing at a directory containing `model.safetensors` is auto-resolved to that file. Automatically selects `--roce-chain`/`--roce-ring` (with optional `roce_proxy: true` -> `--roce-proxy`), rejects non-adjacent diagonals on `ring`/`chain` topologies, emits CX-7 RDMA link-down preflight warnings for multi-node targets, and keeps cold-storage paths local-NVMe staged by default (pass `read_in_place: true` to opt into `<rank0>:` prefixing under `topology.shared_models_mount`). Optional `audio_voices_dir` must be an absolute safe path and is emitted as `--audio-voices-dir` for uploaded TTS voices. |
+| `/api/groups` | `GET` | Saved groups (state, model, URL, core, nodes, active/pending requests, running launch & ranks, and launch `sleeping` / `sleep_level`), unsaved running launches, retained exited runs, unreachable nodes, active/last `operation`, and `last_crash` (including `likely_oom`, `reason`, and per-node `node_memory_free` at exit). |
+| `/api/groups/build-command` | `POST` | Validates a structured `OrbitRunSpec` and returns `{ args, command, persistent, dry_run, nodes, roce_flag, transport, warnings }`. A local core path pointing at a directory containing `model.safetensors` is auto-resolved to that file. Automatically selects `--roce-chain`/`--roce-ring` (with optional `roce_proxy: true` -> `--roce-proxy`), rejects non-adjacent diagonals on `ring`/`chain` topologies, emits CX-7 RDMA link-down preflight warnings for multi-node targets, and keeps cold-storage paths local-NVMe staged by default (pass `read_in_place: true` to opt into `<rank0>:` prefixing under `topology.shared_models_mount`). Optional `audio_voices_dir` must be an absolute safe path and is emitted as `--audio-voices-dir` for uploaded TTS voices. Optional `sleep_on_idle` (`off` or a positive duration such as `30s`/`5m`/`1h`), `sleep_on_idle_level` (`auto|1|2`), and boolean `wake_on_request` emit `--sleep-on-idle`, `--sleep-on-idle-level`, and `--wake-on-request` for Helios idle sleep. |
 | `/api/groups/launch` | `POST` | Executes a structured `OrbitRunSpec`. When `dry_run: true`, runs synchronously and returns `200` with placement output; otherwise launches asynchronously (`202` operation, respecting node-scoped `holders`). Setting `persistent: true` passes `--persistent` so **Flare itself** writes `orbit.toml`. |
 | `/api/groups/{name}/start` | `POST` | Starts a saved group (`202`). Returns `409` with `{"holders": [...]}` when another running group holds any of its nodes; surfaces KV-overlap and CX-7 RDMA link-down warnings in `operation.warning`. |
 | `/api/groups/{name}/stop` | `POST` | Stops a running group (`202`). Refuses with `409` and `{"busy": {"group","active","pending"}}` while requests are active/queued unless `{"force": true}` or `{"drain": true, "drain_timeout_seconds": 120}` (waits in phase `"draining"` until idle before stopping; add `"force": true` to fall through on timeout). |
+| `/api/groups/{name}/sleep` | `POST` | Puts a running group into Helios GPU sleep (`202` operation, phase `"sleeping"`). Optional body `{"level": "auto" \| 1 \| 2, "timeout_seconds": 30}`; `auto` (default) resolves to level 2 on unified-memory nodes (GB10) and level 1 on discrete GPUs, while an explicit `1`/`2` overrides it. Refuses already-sleeping or stopped groups (`409`), `1` on unified-memory nodes (`400`), and timeout outside `1..=3600` (`400`). The operation runs `flare orbit sleep` and records its reclaimed-bytes output in the operation log. |
+| `/api/groups/{name}/wake` | `POST` | Wakes a sleeping running group (`202` operation, phase `"waking"`). Runs `flare orbit wake`; refuses groups that are stopped or not sleeping (`409`). Sleep/Wake are Control-scoped and exist only on `:7575`, never on the `:7979` OpenAI router. |
 | `/api/switch` | `POST` | Body `{"to": "GROUP", "force": false, "drain": false, "drain_timeout_seconds": 120}`: optionally drains active requests, stops overlapping holder groups, runs `pre_start`, then starts `GROUP` (`202`). |
 | `/api/groups/{name}` | `DELETE` | Removes a stopped saved group via `flare orbit rm NAME` (`200`). Refuses running groups (`409`). Never edits `orbit.toml` directly. |
 | `/api/groups/{name}/ping` | `POST` | Live end-to-end OpenAI probe (`GET /v1/models` + `POST /v1/chat/completions` with `max_tokens: 1`, `temperature: 0`). Optional body `{"prompt":"...","max_tokens":1,"timeout_seconds":15}`. Returns `{ ok, group, url, model, status, latency_ms, reply, error }`. |
@@ -313,7 +315,10 @@ Request:
   "embedding_table_cache_size": "32G",
   "embedding_table_resident_scales": true,
   "lossless_kv_compression": "gpu",
-  "audio_voices_dir": "/home/operator/flare-voices"
+  "audio_voices_dir": "/home/operator/flare-voices",
+  "sleep_on_idle": "30m",
+  "sleep_on_idle_level": "auto",
+  "wake_on_request": true
 }
 ```
 
@@ -332,7 +337,10 @@ Response (`build-command`, `200 OK` — cold-storage paths default to staging on
     "--embedding-table-cache-size", "32G",
     "--embedding-table-resident-scales",
     "--lossless-kv-compression", "gpu",
-    "--audio-voices-dir", "/home/operator/flare-voices"
+    "--audio-voices-dir", "/home/operator/flare-voices",
+    "--sleep-on-idle", "30m",
+    "--sleep-on-idle-level", "auto",
+    "--wake-on-request"
   ],
   "command": "flare orbit run /mnt/models/qwen38/model.safetensors --nodes spark-1,spark-2,spark-3 --roce-chain --name qwen38-tp3 --persistent --detach --port 7778 ...",
   "persistent": true,

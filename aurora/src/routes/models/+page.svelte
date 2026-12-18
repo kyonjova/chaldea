@@ -8,6 +8,7 @@
 		Copy,
 		Eye,
 		EyeOff,
+		Moon,
 		Play,
 		Plus,
 		Radio,
@@ -16,6 +17,7 @@
 		Search,
 		Square,
 		Star,
+		Sun,
 		Terminal,
 		Trash2,
 		Undo2,
@@ -40,6 +42,7 @@
 	let pingingGroup = $state<string | null>(null);
 	let gateway = $state<GatewayStatusResponse | null>(null);
 	let syncingGateways = $state(false);
+	let sleepLevel = $state<'auto' | '1' | '2'>('auto');
 	let idleUnloadSaving = $state(false);
 	let confirmDeleteGroup = $state<string | null>(null);
 	let pendingDeletes = $state<Record<string, number>>({});
@@ -870,9 +873,11 @@
 				{@const live = liveStats(g.name)}
 				{@const isRunning = g.state === 'running'}
 				{@const isServing = Boolean(live?.serving ?? g.launch?.serving)}
+				{@const isSleeping = Boolean(isRunning && (live?.sleeping ?? g.launch?.sleeping))}
+				{@const sleepLevelLabel = live?.sleep_level ?? g.launch?.sleep_level ?? null}
 				{@const activeReq = live?.latest?.active ?? g.active ?? 0}
 				{@const pendingReq = live?.latest?.pending ?? g.pending ?? 0}
-				{@const isBusy = activeReq > 0 || pendingReq > 0}
+				{@const isBusy = !isSleeping && (activeReq > 0 || pendingReq > 0)}
 				{@const willSwitch = !isRunning && hasOverlap(g)}
 				{@const opActive = cluster.operation?.state === 'running'}
 				{@const deletingIn = pendingDeletes[g.name]}
@@ -931,16 +936,24 @@
 								{@render pinButton(g.name)}
 								<span
 									class="h-2.5 w-2.5 shrink-0 rounded-full"
-									style="background: {isServing
-										? 'var(--c-ok)'
+									style="background: {isSleeping
+										? 'var(--c-cyan)'
+										: isServing
+											? 'var(--c-ok)'
 										: isRunning
 											? 'var(--c-amber)'
 											: 'var(--c-border)'}"
 								></span>
 								<h2 class="text-base font-bold" style="color: var(--c-text)">{g.name}</h2>
 
-								<StatusBadge tone={isServing ? 'ok' : isRunning ? 'amber' : 'muted'}>
-									{isServing ? 'Serving' : isRunning ? 'Loading' : 'Stopped'}
+								<StatusBadge tone={isSleeping ? 'cyan' : isServing ? 'ok' : isRunning ? 'amber' : 'muted'}>
+									{isSleeping
+										? `Sleeping${sleepLevelLabel != null ? ` L${sleepLevelLabel}` : ''}`
+										: isServing
+											? 'Serving'
+											: isRunning
+												? 'Loading'
+												: 'Stopped'}
 								</StatusBadge>
 								{#if !isRunning && gateway?.openai?.enabled && gateway.openai.hotswap?.enabled && (gateway.openai.hotswap.effective_allowed_groups ?? gateway.openai.hotswap.allowed_groups).includes(g.name)}
 									<StatusBadge tone="violet" title="Listed as dormant on /v1/models and auto-loaded on demand">
@@ -966,7 +979,7 @@
 									{/if}
 								</button>
 
-								{#if isRunning}
+								{#if isRunning && !isSleeping}
 									<span
 										class="tabular rounded-full px-2 py-0.5 font-mono text-[11px] font-semibold"
 										style="
@@ -980,7 +993,7 @@
 									</span>
 								{/if}
 
-								{#if isServing && live?.latest}
+								{#if isServing && !isSleeping && live?.latest}
 									<span class="tabular font-mono text-xs font-semibold" style="color: var(--c-accent)">
 										{fmtTps(live.latest.generation_tps)} tok/s
 									</span>
@@ -1031,7 +1044,7 @@
 									type="button"
 									class="inline-flex min-h-11 flex-1 items-center justify-center gap-1.5 rounded-xl border px-3.5 text-xs font-medium transition hover:bg-white/5 disabled:opacity-45 sm:min-h-9 sm:flex-none"
 									style="border-color: var(--c-border); color: var(--c-text)"
-									disabled={!isServing || pingingGroup === g.name}
+									disabled={!isServing || isSleeping || pingingGroup === g.name}
 									onclick={() => pingGroup(g.name)}
 								>
 									<Radio class="h-3.5 w-3.5" style="color: var(--c-ok)" />
@@ -1047,6 +1060,45 @@
 									<Terminal class="h-3.5 w-3.5" />
 									Logs
 								</button>
+
+								{#if isSleeping}
+									<button
+										type="button"
+										class="inline-flex min-h-11 flex-1 items-center justify-center gap-1.5 rounded-xl border px-3.5 text-xs font-medium transition hover:bg-white/5 disabled:opacity-45 sm:min-h-9 sm:flex-none"
+										style="border-color: var(--c-cyan); color: var(--c-cyan)"
+										disabled={opActive || cluster.actionBusy}
+										onclick={() => cluster.wakeGroup(g.name)}
+									>
+										<Sun class="h-3.5 w-3.5" />
+										Wake
+									</button>
+								{:else if isServing}
+									<select
+										bind:value={sleepLevel}
+										aria-label={`Sleep level for ${g.name}`}
+										title="Manual sleep level: Auto selects level 2 on GB10 unified-memory nodes; use 1 or 2 to override"
+										class="min-h-11 rounded-xl border px-2 text-xs outline-none sm:min-h-9"
+										style="background: var(--c-surface); border-color: var(--c-border); color: var(--c-text)"
+									>
+										<option value="auto">Sleep: Auto</option>
+										<option value="1">Sleep: L1</option>
+										<option value="2">Sleep: L2</option>
+									</select>
+									<button
+										type="button"
+										class="inline-flex min-h-11 flex-1 items-center justify-center gap-1.5 rounded-xl border px-3.5 text-xs font-medium transition hover:bg-white/5 disabled:opacity-45 sm:min-h-9 sm:flex-none"
+										style="border-color: var(--c-cyan); color: var(--c-cyan)"
+										disabled={opActive || cluster.actionBusy}
+										onclick={() =>
+											cluster.sleepGroup(
+												g.name,
+												sleepLevel === 'auto' ? 'auto' : sleepLevel === '1' ? 1 : 2
+											)}
+									>
+										<Moon class="h-3.5 w-3.5" />
+										Sleep
+									</button>
+								{/if}
 
 								<button
 									type="button"

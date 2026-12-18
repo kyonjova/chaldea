@@ -161,6 +161,10 @@ pub struct LiveGroupView {
     #[serde(default)]
     pub serving: bool,
     #[serde(default)]
+    pub sleeping: bool,
+    #[serde(default)]
+    pub sleep_level: Option<u8>,
+    #[serde(default)]
     pub uptime_seconds: u64,
     #[serde(default)]
     pub ranks: Vec<RankView>,
@@ -784,6 +788,8 @@ pub fn demo_state() -> ClusterState {
             model: Some("GLM-5.3-Flash".into()),
             running: true,
             serving: true,
+            sleeping: false,
+            sleep_level: None,
             uptime_seconds: 15_420,
             ranks: vec![
                 RankView {
@@ -834,6 +840,7 @@ pub fn demo_state() -> ClusterState {
                 host_cache_disk_bytes: 0,
                 host_cache_in_bps: 0.0,
                 host_cache_out_bps: 0.0,
+                sleeping: false,
                 mtp_depths: vec![
                     MtpDepthStat {
                         depth: 1,

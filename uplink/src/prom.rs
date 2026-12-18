@@ -334,6 +334,9 @@ pub struct FlareDetail {
     pub host_cache_disk_bytes: u64,
     pub host_cache_in_bps: f64,
     pub host_cache_out_bps: f64,
+    /// Rank zero reported `flare_sleeping == 1` (Helios GPU sleep active).
+    #[serde(default)]
+    pub sleeping: bool,
     pub mtp_depths: Vec<MtpDepthStat>,
     pub mtp_accept_rate: Option<f64>,
     pub mean_toks_per_step: Option<f64>,
@@ -1241,6 +1244,7 @@ impl Scraper {
                 .get("flare_host_cache_outbound_bytes_per_second")
                 .copied()
                 .unwrap_or(0.0),
+            sleeping: sc.get("flare_sleeping").copied().unwrap_or(0.0) > 0.0,
             mtp_depths,
             mtp_accept_rate: (ver_drafts > 0.0).then_some(acc_drafts / ver_drafts),
             mean_toks_per_step: (draft_rounds > 0.0).then_some(1.0 + acc_drafts / draft_rounds),
@@ -1894,5 +1898,21 @@ flare_sampling_parameter_clamped_total{parameter="top_p"} 0
         assert!(!video_with_audio.produces_audio_speech());
         assert_eq!(video_with_audio.litellm_mode(), "video_generation");
         assert_eq!(video_with_audio.supported_endpoints(), vec!["/v1/videos"]);
+    }
+    #[test]
+    fn parses_flare_sleeping_gauge() {
+        let mut scraper = Scraper::default();
+        let detail = scraper
+            .compute_detail_with_dt(
+                "http://127.0.0.1:7777",
+                ModelMetadata {
+                    id: "GLM-5.3".into(),
+                    ..ModelMetadata::default()
+                },
+                "flare_active_requests 0\nflare_sleeping 1\n",
+                Some(1.0),
+            )
+            .unwrap();
+        assert!(detail.sleeping);
     }
 }

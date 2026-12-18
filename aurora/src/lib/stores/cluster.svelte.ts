@@ -783,6 +783,46 @@ class ClusterStore {
 		}
 	}
 
+	async sleepGroup(name: string, level: 'auto' | 1 | 2 = 'auto') {
+		this.actionBusy = true;
+		try {
+			const res = await apiPost<{ operation?: Operation }>(
+				`/api/groups/${encodeURIComponent(name)}/sleep`,
+				{ level },
+				{ fallbackError: 'Sleep failed' }
+			);
+			if (!res.ok) {
+				this.pushToast('err', res.error);
+				return;
+			}
+			if (res.data.operation) this.operation = res.data.operation;
+			this.pushToast('ok', `Sleeping ${name}…`);
+			this.openOperationLogs();
+		} finally {
+			this.actionBusy = false;
+		}
+	}
+
+	async wakeGroup(name: string) {
+		this.actionBusy = true;
+		try {
+			const res = await apiPost<{ operation?: Operation }>(
+				`/api/groups/${encodeURIComponent(name)}/wake`,
+				{},
+				{ fallbackError: 'Wake failed' }
+			);
+			if (!res.ok) {
+				this.pushToast('err', res.error);
+				return;
+			}
+			if (res.data.operation) this.operation = res.data.operation;
+			this.pushToast('ok', `Waking ${name}…`);
+			this.openOperationLogs();
+		} finally {
+			this.actionBusy = false;
+		}
+	}
+
 	async cancelOperation() {
 		const res = await apiPost<{ operation?: Operation }>('/api/operation/cancel', undefined, {
 			fallbackError: 'Cancel failed'

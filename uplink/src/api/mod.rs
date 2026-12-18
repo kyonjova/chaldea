@@ -802,6 +802,8 @@ define_protected_routes! {
     "/api/groups/{name}" => { DELETE: groups::remove_group => Admin },
     "/api/groups/{name}/start" => { POST: groups::start_group => Control },
     "/api/groups/{name}/stop" => { POST: groups::stop_group => Control },
+    "/api/groups/{name}/sleep" => { POST: groups::sleep_group => Control },
+    "/api/groups/{name}/wake" => { POST: groups::wake_group => Control },
     "/api/groups/{name}/ping" => { POST: groups::ping_group => Control },
     "/api/groups/{name}/logs" => { GET: groups::logs => Read },
     "/api/audit" => { GET: system::get_audit => Read },

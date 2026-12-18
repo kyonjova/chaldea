@@ -41,6 +41,13 @@ pub struct OrbitRunSpec {
     /// Optional absolute directory for uploaded `/v1/audio/voices` reference audio
     /// (`--audio-voices-dir`).
     pub audio_voices_dir: Option<String>,
+    /// Optional Helios idle sleep duration (`--sleep-on-idle`): `off` or a duration such as
+    /// `30s`, `5m`, or `1h`.
+    pub sleep_on_idle: Option<String>,
+    /// Idle sleep level: `auto`, `1`, or `2` (`--sleep-on-idle-level`).
+    pub sleep_on_idle_level: Option<String>,
+    /// Wake a sleeping Helios server when an inference request arrives (`--wake-on-request`).
+    pub wake_on_request: bool,
     /// Optional path to a local `publisher.json` bundle (`--publisher-keys`).
     pub publisher_keys: Option<String>,
     /// Explicit operator opt-in namespace for first-use third-party trust (`--dangerously-accept-publisher`).
@@ -352,6 +359,28 @@ fn is_safe_size_spec(s: &str) -> bool {
         && rest.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'.')
 }
 
+fn is_safe_sleep_duration(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.eq_ignore_ascii_case("off") {
+        return true;
+    }
+    let (digits, unit_secs) = match trimmed.as_bytes().last().copied() {
+        Some(b's' | b'S') => (&trimmed[..trimmed.len() - 1], 1u64),
+        Some(b'm' | b'M') => (&trimmed[..trimmed.len() - 1], 60u64),
+        Some(b'h' | b'H') => (&trimmed[..trimmed.len() - 1], 3600u64),
+        Some(_) => (trimmed, 1u64),
+        None => return false,
+    };
+    if digits.is_empty() || digits.len() > 9 || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return false;
+    }
+    digits
+        .parse::<u64>()
+        .ok()
+        .and_then(|value| value.checked_mul(unit_secs))
+        .is_some_and(|seconds| seconds > 0)
+}
+
 /// Validate an [`OrbitRunSpec`] and assemble the exact allowlisted `flare orbit run` arguments,
 /// applying `[topology]` RoCE transport rules and shared-mount `<rank0>:` prefixing.
 pub fn build_orbit_run(
@@ -589,6 +618,38 @@ pub fn build_orbit_run(
         }
         args.push("--audio-voices-dir".into());
         args.push(dir.to_owned());
+    }
+    if let Some(duration) = spec
+        .sleep_on_idle
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if !is_safe_sleep_duration(duration) {
+            return Err(format!(
+                "invalid sleep_on_idle '{duration}' (expected off or a positive duration such as 30s, 5m, or 1h)"
+            ));
+        }
+        args.push("--sleep-on-idle".into());
+        args.push(duration.to_owned());
+    }
+    if let Some(level) = spec
+        .sleep_on_idle_level
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let level = level.to_ascii_lowercase();
+        if !matches!(level.as_str(), "auto" | "1" | "2") {
+            return Err(format!(
+                "invalid sleep_on_idle_level '{level}' (expected auto, 1, or 2)"
+            ));
+        }
+        args.push("--sleep-on-idle-level".into());
+        args.push(level);
+    }
+    if spec.wake_on_request {
+        args.push("--wake-on-request".into());
     }
 
     if let Some(pk) = spec

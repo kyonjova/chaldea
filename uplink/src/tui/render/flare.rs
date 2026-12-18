@@ -97,6 +97,8 @@ struct FlareHeaderFlags {
     is_pure_video: bool,
     is_omni: bool,
     is_audio_speech: bool,
+    sleeping: bool,
+    sleep_level: Option<u8>,
 }
 
 fn build_flare_header(
@@ -145,6 +147,14 @@ fn build_flare_header(
     } else {
         String::new()
     };
+    let sleep_badge = if flags.sleeping {
+        match flags.sleep_level {
+            Some(level) => format!(" {}[SLEEP L{level}]{}", fg(t.amber), RESET),
+            None => format!(" {}[SLEEP]{}", fg(t.amber), RESET),
+        }
+    } else {
+        String::new()
+    };
 
     let active_groups = ctx.state.active_groups();
     let multi_badge = if active_groups.len() > 1 {
@@ -166,12 +176,13 @@ fn build_flare_header(
         String::new()
     };
     let title = format!(
-        " {}{}✦{} {}{}{}{} ",
+        " {}{}✦{} {}{}{}{}{} ",
         fg(dot_col),
         BOLD,
         RESET,
         model_text,
         modality_badge,
+        sleep_badge,
         arrows,
         multi_badge
     );
@@ -1114,13 +1125,17 @@ fn render_active_flare_card(
     let is_pure_video = detail.is_some_and(|d| d.model.is_pure_video());
     let is_omni = detail.is_some_and(|d| d.model.is_omni());
     let is_audio_speech = detail.is_some_and(|d| d.model.produces_audio_speech());
+    let sleeping = grp.sleeping || detail.is_some_and(|d| d.sleeping);
+    let sleep_level = grp.sleep_level;
 
     let flags = FlareHeaderFlags {
-        is_busy,
+        is_busy: is_busy && !sleeping,
         is_pure_diffusion,
         is_pure_video,
         is_omni,
         is_audio_speech,
+        sleeping,
+        sleep_level,
     };
     let (title, rtag) = build_flare_header(ctx, group_name, grp, inner_w, &flags);
     let mut body = Vec::new();

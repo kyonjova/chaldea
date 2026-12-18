@@ -169,6 +169,7 @@ export interface FlareDetail {
 	checkpoints: number;
 	host_cache_mem_bytes: number;
 	host_cache_disk_bytes: number;
+	sleeping?: boolean;
 	mtp_depths?: MtpDepthStat[];
 	speculative_draft_tokens?: number | null;
 	swapped_requests?: number;
@@ -222,6 +223,8 @@ export interface GroupMetricsLive {
 	model?: string | null;
 	running: boolean;
 	serving: boolean;
+	sleeping?: boolean;
+	sleep_level?: number | null;
 	uptime_seconds: number;
 	ranks: { rank: number; node: string }[];
 	latest?: GroupPoint | null;
@@ -308,6 +311,8 @@ export interface SavedGroupLaunch {
 	id: string;
 	running: boolean;
 	serving: boolean;
+	sleeping?: boolean;
+	sleep_level?: number | null;
 	exit?: number | null;
 	ranks?: { rank: number; node: string }[];
 }
@@ -753,6 +758,9 @@ export interface OrbitRunSpec {
 	lossless_kv_compression?: string | null;
 	memory_limit?: string | null;
 	audio_voices_dir?: string | null;
+	sleep_on_idle?: string | null;
+	sleep_on_idle_level?: string | null;
+	wake_on_request?: boolean;
 	publisher_keys?: string | null;
 	approve_publisher?: string | null;
 	approve_key_fingerprint?: string | null;
@@ -1601,4 +1609,3 @@ export interface FlareUpdateSnapshot {
 	job: FlareUpdateJob | null;
 	parity: FlareParityReport | null;
 }
-

@@ -1304,6 +1304,7 @@ pub(crate) async fn idle_unload_tick(app: &Arc<App>) -> IdleUnloadTickOutcome {
         .into_iter()
         .filter(|g| {
             g.serving
+                && !g.sleeping
                 && !excluded.contains(&g.group)
                 && idle_return_target.as_deref() != Some(g.group.as_str())
         })
