@@ -183,7 +183,7 @@ Fleet Maintenance + Doctor/Tools/Audit/Config, and `Dockerfile` +
       `up_to_date` (avoiding redundant primary `Download` CTA), check remote HF
       branch SHA against local revision, and show an amber border + `Update`
       button when a newer revision is available.
-- [ ] **Core Fingerprinting Fix for Large FP4 Index Files & `.cache` Scan Budget (`catalog/inventory.rs`):**
+- [x] **Core Fingerprinting Fix for Large FP4 Index Files & `.cache` Scan Budget (`catalog/inventory.rs`):**
       - Stream-hash `model.safetensors.index.json` without a 32 MiB failure cap
         so 40–100+ MiB NVFP4 MoE index files (`GLM-5.3-Flash-FP4-Local`,
         `Qwen3.8-Flash-Next-FP4-Local`) are never falsely flagged `Incomplete`.

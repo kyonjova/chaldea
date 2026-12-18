@@ -927,6 +927,35 @@ fn analyzes_orbit_cross_node_consistency_across_manifest_size_and_verification()
             .any(|r| r.contains("shard file list missing"))
     );
     assert!(consensus.is_none());
+
+    // Sizes that both round to the same GiB label still report exact bytes.
+    let base = (84.6_f64 * 1024.0 * 1024.0 * 1024.0).round() as u64;
+    let mut same_display_row = OrbitMatrixRow {
+        display_name: "model.safetensors".to_owned(),
+        parent_model: None,
+        per_node: BTreeMap::new(),
+        saved_groups: Vec::new(),
+        node_stats: BTreeMap::new(),
+    };
+    same_display_row
+        .node_stats
+        .insert("spark-0".into(), (base, true, Some("same".into())));
+    same_display_row
+        .node_stats
+        .insert("spark-1".into(), (base + 4096, true, Some("same".into())));
+    let (_, reasons, _, _) = analyze_orbit_consistency(&same_display_row);
+    let size_reason = reasons
+        .iter()
+        .find(|r| r.contains("cached byte size differs"))
+        .expect("byte size mismatch reason");
+    assert!(
+        size_reason.contains(&format!("spark-0: 84.6 GiB ({base} B)")),
+        "{size_reason}"
+    );
+    assert!(
+        size_reason.contains(&format!("spark-1: 84.6 GiB ({} B)", base + 4096)),
+        "{size_reason}"
+    );
 }
 
 #[test]
@@ -1702,7 +1731,7 @@ fn large_index_json_and_hf_cache_noise_do_not_trigger_false_incomplete_or_trunca
     let _ = fs::remove_dir_all(&root);
     let dir = root.join("moe-model");
     fs::create_dir_all(&dir).unwrap();
-    // Index.json between 2 MiB and 32 MiB referencing valid shards must not be flagged.
+    // Index.json above the 2 MiB general metadata cap must not be flagged.
     let shard = "model-00001-of-00002.safetensors";
     fs::write(
         dir.join("model-00001-of-00002.safetensors"),
@@ -1723,27 +1752,36 @@ fn large_index_json_and_hf_cache_noise_do_not_trigger_false_incomplete_or_trunca
     let fp = compute_dir_fingerprint(&dir);
     assert!(
         !fp.incomplete,
-        "3 MiB index.json must be accepted under the 32 MiB cap: {:?}",
+        "3 MiB index.json must be accepted: {:?}",
         fp.incomplete_reasons
     );
     assert!(fp.fingerprint.is_some());
 
-    // Over-cap index (>32 MiB) is still flagged with the 32 MiB limit message.
+    // A >32 MiB NVFP4 MoE index with valid shard references is stream-hashed in full rather
+    // than rejected by a metadata size cap.
     let huge_dir = root.join("huge-index");
     fs::create_dir_all(&huge_dir).unwrap();
-    fs::write(huge_dir.join("model.safetensors"), vec![1u8; 128]).unwrap();
-    let mut huge = String::from(r#"{"weight_map":{}}"#);
-    huge.push_str(&"y".repeat(33 * 1024 * 1024));
+    fs::write(huge_dir.join("model.safetensors"), vec![1u8; 4096]).unwrap();
+    let mut huge = String::from(r#"{"metadata":{"pad":""#);
+    huge.push_str(&"y".repeat(34 * 1024 * 1024));
+    huge.push_str(r#""},"weight_map":{"a":"model.safetensors"}}"#);
     fs::write(huge_dir.join("model.safetensors.index.json"), &huge).unwrap();
     let fp_huge = compute_dir_fingerprint(&huge_dir);
-    assert!(fp_huge.incomplete);
     assert!(
-        fp_huge
-            .incomplete_reasons
-            .iter()
-            .any(|r| r.contains("32 MiB")),
-        "{:?}",
+        !fp_huge.incomplete,
+        "34 MiB index.json must be streamed, not flagged incomplete: {:?}",
         fp_huge.incomplete_reasons
+    );
+    assert!(fp_huge.fingerprint.is_some());
+
+    // The full index content is part of the fingerprint, including padded metadata.
+    let changed = huge.replacen("pad\":\"y", "pad\":\"z", 1);
+    fs::write(huge_dir.join("model.safetensors.index.json"), &changed).unwrap();
+    let fp_huge_changed = compute_dir_fingerprint(&huge_dir);
+    assert!(!fp_huge_changed.incomplete);
+    assert!(
+        fp_huge.fingerprint != fp_huge_changed.fingerprint,
+        "changing the index content must change the fingerprint"
     );
 
     // Large `.cache/huggingface/download/` metadata tree (thousands of files) must not cause
@@ -1761,15 +1799,8 @@ fn large_index_json_and_hf_cache_noise_do_not_trigger_false_incomplete_or_trunca
         "cache metadata noise must not trigger scan truncation"
     );
     assert!(
-        fp_cache.incomplete,
-        "cache budget exhaustion must be reported honestly instead of silently skipping markers"
-    );
-    assert!(
-        fp_cache
-            .incomplete_reasons
-            .iter()
-            .any(|r| r.contains("scan budget")),
-        "{:?}",
+        !fp_cache.incomplete,
+        "cache metadata noise must not mark a complete core incomplete: {:?}",
         fp_cache.incomplete_reasons
     );
     assert!(fp_cache.fingerprint.is_some());
@@ -1906,7 +1937,7 @@ exit 1
         .expect("byte size mismatch reason");
     let text = size_reason.as_str().unwrap();
     assert!(text.contains("for drift-model"), "{text}");
-    assert!(text.contains("spark-0: 412.0 MiB"), "{text}");
-    assert!(text.contains("spark-1: 397.7 MiB"), "{text}");
+    assert!(text.contains("spark-0: 412.0 MiB (432000000 B)"), "{text}");
+    assert!(text.contains("spark-1: 397.7 MiB (417000000 B)"), "{text}");
     let _ = fs::remove_dir_all(&dir);
 }
