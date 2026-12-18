@@ -1,7 +1,7 @@
 # Chaldea TODO
 
 Design and the reasons behind it: [docs/design.md](docs/design.md). Uplink
-usage: [uplink/README.md](uplink/README.md). Updated 2026-12-14.
+usage: [uplink/README.md](uplink/README.md). Updated 2026-12-18.
 
 ## State
 
@@ -20,7 +20,7 @@ stream. `chaldea top` provides a Corona-inspired multi-node terminal cockpit
 over Uplink with interactive model switching, auxiliary services, benchmarks,
 theme picker, cancellation, and live log streaming.
 
-272 Rust unit/integration tests and 29 Aurora Node server/client tests pass on the
+297 Rust unit/integration tests and 45 Aurora Node server/client tests pass on the
 development machine (control tests against `uplink/tests/fake-flare` with
 `FAKE_FLARE_STATE`). Core Uplink routes,
 TLS, 4-node NVML/SSH/RDMA telemetry, 4-node passwordless cache purge, TP4
@@ -38,19 +38,30 @@ SPEED-Bench, Catalog + Paste-HF-Link Inspector + Downloads, 3-pane synced-scroll
 Fleet Maintenance + Doctor/Tools/Audit/Config, and `Dockerfile` +
 `docker-compose.yml`). Ready for Docker deployment against the live cluster.
 
-## Next
+## Completed Milestones
 
 - [x] Verify core Uplink control, telemetry, TLS, cache purge, catalog
       inspection, tools, services, and Astrolabe benchmarks on the 4-Spark
       cluster.
 - [x] Build Aurora web cockpit (`aurora/`) with desktop Firefox + mobile-responsive
       web support, all 9 Corona themes, and Docker Compose deployment.
-- [ ] Run remaining optional live-cluster spot-checks below (`switch`/`cancel`,
-      `orbit_backend = "wire"`, ComfyUI + `/api/full/*`, download + delete +
-      persistent launch/rm, and OS update/reboot when ready) and deploy Aurora
-      via Docker Compose against live Uplink.
 
-## End-to-End Test Checklist (4-Spark cluster)
+## Testing
+
+### Automated Test Coverage
+
+- [ ] **Fault-injection & negative-assertion matrix for power-disrupting paths
+      (`ups.rs`, `quiet_hours.rs`, `services.rs`):** Expand unit tests with an
+      injected clock/state matrix asserting shutdown/unload is **never**
+      triggered across stale NUT data, flickers, active inference, lease
+      contention, and malformed NUT variables, plus exhaustive unit tests for
+      `services::lifecycle_words` across all drivers (`docker`, `systemd`
+      user/system, `command`, `monitor`) and local/remote nodes.
+- [ ] **Mock contract-shape assertions (`aurora/src/lib/server/mock.ts`,
+      `uplink/src/openai/tests.rs`):** Keep `mock.ts` aligned with `types.ts`
+      and Uplink wire payloads with contract-shape assertions.
+
+### End-to-End Test Checklist (4-Spark cluster)
 
 - [x] **Cache purge & RAM check:** Installed `uplink/examples/purge` on all 4
       nodes (`chaldea doctor --fix`), verified passwordless 4-node cache drop
@@ -97,8 +108,7 @@ Fleet Maintenance + Doctor/Tools/Audit/Config, and `Dockerfile` +
       keys**), live chat completions through Bifrost, and `POST /api/gateway/sync`
       triggering `/api/providers/<provider>/refresh-models`.
 - [ ] **DSH Model Catalog Sync:** Verify custom `:7979/v1` provider + built-in
-      **Fetch available models** in DSH Web, and decide on scaffolding a
-      standalone `dsh-chaldea-models` Cordis plugin (`ctx.piAiProviders`).
+      **Fetch available models** in DSH Web.
 - [x] **On-Demand `orca-server` (`kind = "tcp"`):** Install ARM64 archive +
       disabled-at-boot `orca-server.service` + `loginctl enable-linger` on
       `spark-0`, register via Aurora `/services`, verify TCP readiness probe,
@@ -297,6 +307,12 @@ Fleet Maintenance + Doctor/Tools/Audit/Config, and `Dockerfile` +
       `flare_admission_rejections_total{reason}` in Aurora Overview,
       `chaldea top`, and `/api/metrics/prometheus`.
 
+### Open Product & Integration Decisions
+
+- [ ] **DSH model-catalog plugin:** Decide whether to scaffold a standalone
+      `dsh-chaldea-models` Cordis plugin (`ctx.piAiProviders`) for DSH Web model
+      discovery, or keep DSH pointed at `:7979/v1` with its built-in model fetch.
+
 ### `v1.1.1` Live-Cluster UX & Diagnostics Polish
 
 - [x] **Pin favorite models & compact "hidden" eye toggle on `/models`:**
@@ -379,13 +395,6 @@ Fleet Maintenance + Doctor/Tools/Audit/Config, and `Dockerfile` +
       validated on physical 4-Spark hardware from unit-tested features still
       awaiting a live hardware pass (Ignition Core Builder, `/v1/videos`
       streaming proxy, and Second Homelab NUT UPS), and keep test counts synced.
-- [ ] **Fault-injection & negative-assertion matrix for power-disrupting paths
-      (`ups.rs`, `quiet_hours.rs`, `services.rs`):** Expand unit tests with an
-      injected clock/state matrix asserting shutdown/unload is **never**
-      triggered across stale NUT data, flickers, active inference, lease
-      contention, and malformed NUT variables, plus exhaustive unit tests for
-      `services::lifecycle_words` across all drivers (`docker`, `systemd`
-      user/system, `command`, `monitor`) and local/remote nodes.
 - [ ] **Release binary signature verification (`self_update.rs` & `.github/workflows/release.yml`):**
       Sign GitHub Release tarballs with an Ed25519 / `minisign` release key
       (verified using `ring` already in `Cargo.toml` against an embedded public
@@ -396,11 +405,9 @@ Fleet Maintenance + Doctor/Tools/Audit/Config, and `Dockerfile` +
       (`~/.config/chaldea/`, `~/.ssh/`, `/etc/shadow`) in `ServiceConfig.log`,
       and reject `log`/`start`/`stop`/`pid_file` fields on HTTP `POST /api/services`
       (`allow_command_driver = false`).
-- [ ] **Mock contract tests & test/mock modularization (`aurora/src/lib/server/mock.ts`,
-      `uplink/src/openai/tests.rs`):** Add contract-shape assertions keeping
-      `mock.ts` aligned with `types.ts` and Uplink wire payloads, and split
-      `mock.ts` (~147 KB) and `openai/tests.rs` (~170 KB) into focused domain
-      submodules for maintainability.
+- [ ] **Split large mock and test modules for maintainability (`aurora/src/lib/server/mock.ts`,
+      `uplink/src/openai/tests.rs`):** Split the ~147 KB mock server and ~170 KB
+      OpenAI router test module into focused domain submodules.
 
 ### Shipped in `v1.1.0`
 
