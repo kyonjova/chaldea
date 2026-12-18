@@ -25,9 +25,9 @@ browser cockpit; `chaldea top` is the terminal cockpit.
 - **Hardware status:** core Uplink control/telemetry/TLS/cache/benchmark paths
   are verified on a 4-Spark GB10 cluster. The v1.2 additions still awaiting a
   physical Spark pass are listed in [Testing](#testing).
-- **Release status:** v1.2.0 is release-ready except for the hardware
-  qualification pass tracked under Testing. Aurora has a single-admin trust
-  model; see [Security](#security).
+- **Release status:** v1.2.0 was released on 2026-12-18; v1.3.0 is next.
+  Physical-Spark qualification for v1.2 hardware paths remains tracked under
+  Testing. Aurora has a single-admin trust model; see [Security](#security).
 
 ## Complete Milestones
 
@@ -103,6 +103,11 @@ browser cockpit; `chaldea top` is the terminal cockpit.
       `process_*` gauges; validate a Diffusers repository by pipeline class; and
       build a multi-host unified `--tp` export with `--ranks`/`--rendezvous`
       plus per-request `timings` pass-through.
+- [ ] **RoCE ring/chain symmetry and link-local routing (Flare v0.7.7 / `#1152`):**
+      on multi-host ConnectX-7 hardware verify both ends agree on device pairing
+      and rail order in ring/open-chain modes, `ring` + `ring_open` is rejected,
+      missing-link errors name global ranks, and IPv4 link-local ports are used
+      only for LLDP-adjacent pairs. The upstream PR was not hardware-tested.
 - [ ] **`ntfy` alerts:** trigger a live `POST /api/notify/test` once
       `[notify].ntfy_url` is configured.
 
@@ -129,11 +134,26 @@ browser cockpit; `chaldea top` is the terminal cockpit.
 
 ### v1.3.0
 
-- [ ] **HyperFlare vLLM-parity latency histograms and pressure counters**
-      (upstream `NVIDIA/hyperflare-inference#548`): expose p50/p95 TTFT, TPOT,
-      ITL, queue latency, token-level prefix-cache hit rate, parked requests,
-      and admission rejections in Aurora, `chaldea top`, and
-      `/api/metrics/prometheus`.
+- [ ] **HyperFlare v0.7.7 vLLM-parity request histograms and pressure counters**
+      (upstream `NVIDIA/hyperflare-inference#548`, merged): parse and expose
+      queue/prefill/decode/inference/e2e latency, TTFT/TPOT/ITL, prompt and
+      generated-token sizes, preemptions, `flare_cache_lookup_tokens_total` and
+      reused-token counters for prefix-cache hit rate, `flare_parked_requests`,
+      and `flare_admission_rejections_total{reason}` in Aurora, `chaldea top`,
+      and `/api/metrics/prometheus`.
+- [ ] **Stateful HTTP Responses support (Flare v0.7.7 / `#1245`):** pass through
+      authenticated `GET`/`DELETE /v1/responses/{id}` and add response-ID
+      affinity so responses created on one active replica are chained via
+      `previous_response_id`, retrieved, and deleted on the same target (store
+      is bounded and process-local). Capture IDs from buffered and SSE
+      responses, handle eviction/expiration/restart, verify whether model-less
+      chaining is expected, and update API/mock/docs/tests; keep WebSocket
+      `GET /v1/responses` out of scope unless separately scheduled.
+- [ ] **`--core-parameter` Command Builder support (Flare v0.7.7 / `#1244`):**
+      add a structured repeatable `NAME=VALUE` field to `OrbitRunSpec` /
+      `POST /api/groups/build-command` and Aurora's Command Builder, validate
+      safe names and finite FP32 values, emit `--core-parameter NAME=VALUE`, and
+      cover docs/mock/tests. The current custom-flags path rejects `=` in values.
 - [ ] **Multi-model TTS voice routing** (`openai/audio.rs`): add explicit model
       selection or routing when several audio-speech endpoints are active.
 - [ ] **Uplink-managed wake-before-routing for sleep-on-idle:** optionally wake
@@ -154,11 +174,6 @@ browser cockpit; `chaldea top` is the terminal cockpit.
       `save_with_comments` distinguish validation errors from I/O failures (or
       return the parsed config) so the API validates only the rendered document
       while keeping `400` for bad config and `500` for write failures.
-- [ ] **Commit-series hygiene (if merged without squashing):** fold the
-      post-review formatting/test commits into their feature commits and correct
-      the Chromium fallback commit message so every commit passes the CI
-      formatting gate.
-
 ### v1.2.0
 
 Shipped and approved after four review rounds. Release notes and upgrade
@@ -168,9 +183,8 @@ instructions: [docs/release-notes/v1.2.0.md](docs/release-notes/v1.2.0.md).
   fabric diagnostics, native Diffusers Ignition matching, the Admin Settings
   API/UI, comment-preserving config writes, catalog verification state, and
   log clear/reconnect handling.
-- Open release gate: complete the physical-Spark qualification items in
-  [Testing](#testing); these features are intentionally documented as not yet
-  hardware-qualified.
+- Outstanding qualification: complete the physical-Spark items in
+  [Testing](#testing); v1.2.0 shipped with those hardware caveats documented.
 - Trust boundary: single-admin Aurora; see [Security](#security).
 
 ### v1.1.1
