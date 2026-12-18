@@ -117,8 +117,6 @@ Fleet Maintenance + Doctor/Tools/Audit/Config, and `Dockerfile` +
       `ghcr.io/kyonjova/chaldea-aurora:1.0.0`, verify SvelteKit 3 production
       boot with explicit `ORIGIN` and updated `ca.crt` mount, and smoke-test
       Overview, Models, Services, Catalog, Benchmarks, System, and `/mobile`.
-- [ ] **Second Homelab UPS (NUT):** Validate read-only NUT `[ups]` monitoring
-      and Aurora power controls against the second UPS host.
 - [x] **Spark OS/firmware updates (live reboot):** `chaldea-spark-update check`
       + live `POST /api/maintenance/update` + SSE + `awaiting_reboot` →
       full 4-Spark reboot & `boot_id` verification confirmed live on cluster.
