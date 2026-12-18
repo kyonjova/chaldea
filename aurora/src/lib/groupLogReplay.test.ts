@@ -85,6 +85,8 @@ test('reconnect replay keeps a matched anchor for a second reconnect', () => {
 });
 
 test('reconnect replay quiet period arms on first line, re-arms, and has a hard cap', () => {
+	// A delayed first replayed line still gets the full quiet window measured from that line.
+	assert.equal(replayQuietDelay(700, 700), GROUP_LOG_REPLAY_QUIET_MS);
 	assert.equal(replayQuietDelay(1000, 1000), GROUP_LOG_REPLAY_QUIET_MS);
 	assert.equal(replayQuietDelay(1000, 1400), GROUP_LOG_REPLAY_QUIET_MS);
 	assert.equal(
