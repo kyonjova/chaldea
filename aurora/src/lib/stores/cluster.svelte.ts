@@ -8,6 +8,7 @@ import {
 } from '$lib/sse';
 import { DEFAULT_THEME, getTheme, THEMES, type ThemeDef } from '$lib/themes';
 import { mergeDownloadSnapshot } from '$lib/downloadProgress';
+import { stripClearedLogPrefix } from '$lib/logBuffer';
 import type {
 	DownloadJob,
 	GroupCrash,
@@ -88,6 +89,7 @@ class ClusterStore {
 	logsServiceId = $state<string | null>(null);
 	logsDesktopWidth = $state(480);
 	groupLogLines = $state<string[]>([]);
+	operationLogClear = $state<{ id: number; lines: string[] } | null>(null);
 	logsConnected = $state(false);
 
 	// Confirmation modal & toasts
@@ -588,6 +590,27 @@ class ClusterStore {
 	openOperationLogs() {
 		this.logsMode = 'operation';
 		this.logsOpen = true;
+	}
+
+	/** Clear the current Live Logs buffer; new lines continue to append for an active stream/job. */
+	clearLogBuffer() {
+		if (this.logsMode === 'operation') {
+			const log = this.operation?.log ?? [];
+			this.operationLogClear =
+				this.operation && log.length > 0
+					? { id: this.operation.id, lines: [...log] }
+					: null;
+			return;
+		}
+		this.groupLogLines = [];
+	}
+
+	/** Operation log lines after removing any prefix the operator cleared. */
+	operationLogLines(): string[] {
+		const log = this.operation?.log ?? [];
+		const cleared = this.operationLogClear;
+		if (!cleared || !this.operation || cleared.id !== this.operation.id) return log;
+		return stripClearedLogPrefix(log, cleared.lines);
 	}
 
 	closeLogs() {

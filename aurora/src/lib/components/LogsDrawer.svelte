@@ -1,5 +1,5 @@
 <script lang="ts">
-	import { Copy, GripHorizontal, GripVertical, Square, Terminal, X } from '@lucide/svelte';
+	import { Copy, GripHorizontal, GripVertical, Square, Terminal, Trash2, X } from '@lucide/svelte';
 	import { autoScroll } from '$lib/actions/autoScroll';
 	import { cluster } from '$lib/stores/cluster.svelte';
 
@@ -12,7 +12,7 @@
 
 	let activeLines = $derived(
 		cluster.logsMode === 'operation'
-			? (cluster.operation?.log ?? [])
+			? cluster.operationLogLines()
 			: cluster.groupLogLines
 	);
 
@@ -299,10 +299,23 @@
 				{/if}
 			{/if}
 
-			<label class="flex cursor-pointer items-center gap-1.5 select-none" style="color: var(--c-muted)">
-				<input type="checkbox" bind:checked={followTail} class="accent-[var(--c-accent)]" />
-				<span>Follow</span>
-			</label>
+			<div class="flex items-center gap-1">
+				<label class="flex cursor-pointer items-center gap-1.5 select-none" style="color: var(--c-muted)">
+					<input type="checkbox" bind:checked={followTail} class="accent-[var(--c-accent)]" />
+					<span>Follow</span>
+				</label>
+				<button
+					type="button"
+					class="rounded-lg p-1.5 transition hover:bg-white/10 disabled:cursor-not-allowed disabled:opacity-35 disabled:hover:bg-transparent"
+					style="color: var(--c-subtext)"
+					disabled={activeLines.length === 0}
+					onclick={() => cluster.clearLogBuffer()}
+					title="Clear logs"
+					aria-label="Clear logs"
+				>
+					<Trash2 class="h-3.5 w-3.5" />
+				</button>
+			</div>
 		</div>
 
 		<!-- Log Output -->

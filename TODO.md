@@ -193,7 +193,7 @@ Fleet Maintenance + Doctor/Tools/Audit/Config, and `Dockerfile` +
         markers without failing completeness on cache metadata count).
       - When cross-Spark mismatch sizes round to the same GiB display string
         (e.g. `84.6 GiB` vs `84.6 GiB`), include exact byte counts or delta.
-- [ ] **Live Logs Drawer Clear Button (`LogDrawer.svelte`):** Add a trash-can
+- [x] **Live Logs Drawer Clear Button (`LogDrawer.svelte`):** Add a trash-can
       (`Trash2`) button next to the `Follow` checkbox in the logs sidebar to
       clear the current log buffer cleanly.
 - [ ] **Optional Aurora Live `idle_unload_minutes` Control:** Add a persisted
