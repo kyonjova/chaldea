@@ -33,6 +33,26 @@ export function createInitialSettingsValues(): Record<string, unknown> {
 		'ups.ups_name': 'cyberpower',
 		'catalog.models_dir': '/mnt/models',
 		'catalog.hf_program': 'hf',
+		'catalog.recipes': [
+			{
+				name: 'main',
+				repo: 'local-inference-lab/hyperflare-recipes',
+				branch: 'main',
+				local_path: null,
+				baseline: true
+			},
+			{
+				name: 'diffusion',
+				repo: 'local-inference-lab/hyperflare-diffusion-recipes',
+				branch: 'main',
+				local_path: null,
+				baseline: true
+			}
+		],
+		'catalog.cores': [
+			{ name: 'local-inference-lab', org: 'local-inference-lab', repo: null },
+			{ name: 'jmni-labs', org: 'JMNI-Labs', repo: null }
+		],
 		'ssh.enabled': false,
 		'ssh.nodes': { 'spark-1': 'spark-1-fabric' },
 		'retention.audit_retention_days': 90,
@@ -54,7 +74,8 @@ export function buildSettingsView(settingsValues: Record<string, unknown>) {
 			| 'string_list'
 			| 'string_map'
 			| 'enum'
-			| 'secret',
+			| 'secret'
+			| 'table_list',
 		extra: Record<string, unknown> = {}
 	) => ({
 		key,
@@ -149,7 +170,93 @@ export function buildSettingsView(settingsValues: Record<string, unknown>) {
 					field('catalog.models_dir', 'Models directory', 'Absolute local models directory.', 'string', {
 						format: 'absolute_path'
 					}),
-					field('catalog.hf_program', 'hf executable', 'Path or name of the Hugging Face CLI helper.', 'string')
+					field('catalog.hf_program', 'hf executable', 'Path or name of the Hugging Face CLI helper.', 'string'),
+					field(
+						'catalog.recipes',
+						'Recipe sources',
+						'Recipe repositories or local checkouts. Baseline sources (default: first source or `main`) define the diff baseline for fork entries.',
+						'table_list',
+						{
+							max_items: 64,
+							columns: [
+								{
+									key: 'name',
+									label: 'Name',
+									help: 'Short badge label; must be unique (for example main or fork).',
+									kind: 'text',
+									required: true,
+									default: null
+								},
+								{
+									key: 'repo',
+									label: 'GitHub repo',
+									help: 'owner/repo (or repository URL); leave empty when local_path is set.',
+									kind: 'optional_text',
+									required: false,
+									default: null
+								},
+								{
+									key: 'branch',
+									label: 'Branch',
+									help: 'Git branch or tag to read.',
+									kind: 'text',
+									required: true,
+									default: 'main'
+								},
+								{
+									key: 'local_path',
+									label: 'Local path',
+									help: 'Optional local checkout path; skips GitHub fetch when set.',
+									kind: 'optional_text',
+									required: false,
+									default: null
+								},
+								{
+									key: 'baseline',
+									label: 'Baseline',
+									help: 'auto uses the first source or name main; true/false forces the diff baseline role.',
+									kind: 'tri_state_bool',
+									required: false,
+									default: null
+								}
+							]
+						}
+					),
+					field(
+						'catalog.cores',
+						'Core sources',
+						'Hugging Face orgs or explicit `owner/repo` entries scanned for `*-FLARE` cores.',
+						'table_list',
+						{
+							max_items: 64,
+							columns: [
+								{
+									key: 'name',
+									label: 'Name',
+									help: 'Short badge label; must be unique.',
+									kind: 'text',
+									required: true,
+									default: null
+								},
+								{
+									key: 'org',
+									label: 'Hugging Face org',
+									help: 'Org/author scanned for *-FLARE repositories.',
+									kind: 'optional_text',
+									required: false,
+									default: null
+								},
+								{
+									key: 'repo',
+									label: 'Explicit HF repo',
+									help: 'owner/repo included directly; leave empty when org is set.',
+									kind: 'optional_text',
+									required: false,
+									default: null
+								}
+							]
+						}
+					)
 				]
 			},
 			{

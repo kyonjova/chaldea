@@ -1475,23 +1475,38 @@ class MockCluster {
 		}
 
 		if (subpath === 'doctor' && method === 'GET') {
+			const fabricMode = event.url.searchParams.get('fabric')?.trim();
+			const checks = [
+				{ name: 'config', status: 'pass', detail: 'uplink.toml loaded (listen=0.0.0.0:7575, backend=auto, topology=ring)' },
+				{ name: 'api_keys', status: 'pass', detail: '2 key(s) in keys.toml (mode 0600)' },
+				{ name: 'tls', status: 'pass', detail: 'TLS enabled (cert.pem, key mode 0600)' },
+				{ name: 'flare', status: 'pass', detail: '~/.local/bin/flare (flare 0.0.0)' },
+				{ name: 'orbit', status: 'pass', detail: 'orbit.toml (1 cluster, 4 paired nodes); controller.key mode 0600' },
+				{ name: 'rdma', status: 'pass', detail: 'all 4 port(s) ACTIVE @ 200 Gb/sec (ConnectX-7)' },
+				{ name: 'ssh_peers', status: 'pass', detail: 'passwordless SSH OK to spark-1, spark-2, spark-3' },
+				{ name: 'models_dir', status: 'pass', detail: '/mnt/models (network/NFS, 15750.1 GiB free)' },
+				{ name: 'cores_dir', status: 'pass', detail: '/home/operator/hyperflare/flare-cores (local NVMe, 2116.1 GiB free)' },
+				{ name: 'path_migration', status: 'pass', detail: 'HyperFlare, FLARE-core, and ComfyUI default paths are current' },
+				{ name: 'helpers', status: 'pass', detail: 'all 3 installed helper script(s) match this chaldea binary' }
+			];
+			if (fabricMode) {
+				checks.push({
+					name: 'fabric-discover',
+					status: 'pass',
+					detail: `orbit discover (${fabricMode}): 4 paired agents, controller reachable`
+				});
+				checks.push({
+					name: 'fabric-check',
+					status: 'pass',
+					detail: `${fabricMode}: all 4 rails present and readable (read-only; no --write)`
+				});
+			}
 			return jsonRes({
 				ok: true,
 				host: 'spark-0',
 				config_dir: '/home/operator/.config/chaldea',
 				state_dir: '/home/operator/.local/state/chaldea',
-				checks: [
-					{ name: 'config', status: 'pass', detail: 'uplink.toml loaded (listen=0.0.0.0:7575, backend=auto, topology=ring)' },
-					{ name: 'api_keys', status: 'pass', detail: '2 key(s) in keys.toml (mode 0600)' },
-					{ name: 'tls', status: 'pass', detail: 'TLS enabled (cert.pem, key mode 0600)' },
-					{ name: 'flare', status: 'pass', detail: '~/.local/bin/flare (flare 0.0.0)' },
-					{ name: 'orbit', status: 'pass', detail: 'orbit.toml (1 cluster, 4 paired nodes); controller.key mode 0600' },
-					{ name: 'rdma', status: 'pass', detail: 'all 4 port(s) ACTIVE @ 200 Gb/sec (ConnectX-7)' },
-					{ name: 'ssh_peers', status: 'pass', detail: 'passwordless SSH OK to spark-1, spark-2, spark-3' },
-					{ name: 'models_dir', status: 'pass', detail: '/mnt/models (network/NFS, 15750.1 GiB free)' },
-					{ name: 'cores_dir', status: 'pass', detail: '/home/operator/flare-cores (local NVMe, 2116.1 GiB free)' },
-					{ name: 'helpers', status: 'pass', detail: 'all 3 installed helper script(s) match this chaldea binary' }
-				]
+				checks
 			});
 		}
 
@@ -1902,7 +1917,7 @@ class MockCluster {
 				},
 				catalog: {
 					models_dir: '/mnt/models',
-					cores_dir: '/home/operator/flare-cores',
+					cores_dir: '/home/operator/hyperflare/flare-cores',
 					cache_ttl_seconds: 900
 				},
 				notify: { enabled: false, has_token: false },
@@ -2297,7 +2312,7 @@ class MockCluster {
 				core,
 				has_publisher_json: isThirdParty,
 				publisher_keys_path: isThirdParty
-					? '/home/operator/flare-cores/GLM-5.3-Flash-FLARE/publisher.json'
+					? '/home/operator/hyperflare/flare-cores/GLM-5.3-Flash-FLARE/publisher.json'
 					: null,
 				publisher: isThirdParty ? 'Community Publisher (Demo)' : null,
 				namespace: isThirdParty ? 'community-demo' : null,
@@ -2323,10 +2338,10 @@ class MockCluster {
 			const destination = body.destination === 'node' ? 'node' : 'cold_storage';
 			const targetNode = body.target_node || 'spark-2';
 			const deleteSource = Boolean(body.delete_source);
-			const srcPath = `/home/operator/flare-cores/${body.dir_name}`;
+			const srcPath = `/home/operator/hyperflare/flare-cores/${body.dir_name}`;
 			const dest =
 				destination === 'node'
-					? `${targetNode}:/home/operator/flare-cores/${body.dir_name}`
+					? `${targetNode}:/home/operator/hyperflare/flare-cores/${body.dir_name}`
 					: `/mnt/models/${body.dir_name}`;
 			if (body.dry_run) {
 				const bytes = Math.round(112 * GIB);
@@ -2349,8 +2364,8 @@ class MockCluster {
 					commands:
 						destination === 'node'
 							? [
-									`ssh -- ${targetNode} mkdir -p /home/operator/flare-cores`,
-									`rsync -a --info=progress2 -- ${srcPath} ${targetNode}:/home/operator/flare-cores/`
+									`ssh -- ${targetNode} mkdir -p /home/operator/hyperflare/flare-cores`,
+									`rsync -a --info=progress2 -- ${srcPath} ${targetNode}:/home/operator/hyperflare/flare-cores/`
 								]
 							: [`cp -a -- ${srcPath} ${dest}`],
 					truncated: false,
@@ -2845,7 +2860,7 @@ class MockCluster {
 			return jsonRes({
 				cluster_platform: 'gb10',
 				cluster_gpus: 4,
-				cores_dir: '/home/operator/flare-cores',
+				cores_dir: '/home/operator/hyperflare/flare-cores',
 				disk_free_bytes: Math.round(2116 * GIB),
 				repo: {
 					repository: repoName || 'local-inference-lab/DeepSeek-V4.1-Flash-1017-FLARE',
@@ -2938,7 +2953,7 @@ class MockCluster {
 				repository: repo,
 				revision: body.revision || 'main',
 				dir_name: body.dir_name || repo.split('/').pop() || 'download',
-				target_dir: `/home/operator/flare-cores/${body.dir_name || repo.split('/').pop()}`,
+				target_dir: `/home/operator/hyperflare/flare-cores/${body.dir_name || repo.split('/').pop()}`,
 				target_nodes: body.nodes ?? [],
 				started_at: Date.now(),
 				log: []
@@ -2993,7 +3008,7 @@ class MockCluster {
 			if (!dirName) {
 				return jsonRes({ error: 'dir_name is required' }, 400);
 			}
-			const root = target === 'cores' ? '/home/operator/flare-cores' : '/mnt/models';
+			const root = target === 'cores' ? '/home/operator/hyperflare/flare-cores' : '/mnt/models';
 			if (body.dry_run) {
 				return jsonRes({
 					dry_run: true,
@@ -3697,7 +3712,7 @@ class MockCluster {
 				repository: targetCore,
 				revision: 'main',
 				dir_name: targetCore,
-				target_dir: `/home/operator/flare-cores/${targetCore}`,
+				target_dir: `/home/operator/hyperflare/flare-cores/${targetCore}`,
 				target_nodes: targetNodes,
 				started_at: Date.now(),
 				finished_at: Date.now(),

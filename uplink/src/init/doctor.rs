@@ -724,6 +724,39 @@ pub(super) fn check_storage_dirs(config: &Config, checks: &mut Vec<DoctorCheck>)
     }
 }
 
+pub(super) fn check_path_migration_with_home(
+    config_dir: &Path,
+    state_dir: &Path,
+    home: &Path,
+    checks: &mut Vec<DoctorCheck>,
+) {
+    let legacy_paths =
+        crate::self_update::legacy_path_migration_detected(config_dir, state_dir, home);
+    let helper_outdated = crate::self_update::flare_update_helper_outdated(home);
+    if legacy_paths || helper_outdated {
+        checks.push(DoctorCheck {
+            name: "path_migration".into(),
+            status: "warn",
+            detail: "legacy v1.2.0 default paths detected (HyperFlare repos, FLARE cores, ComfyUI, or chaldea-flare-update helper)".into(),
+            hint: Some(
+                "Move checkouts or set explicit `[flare_update]` / `[catalog]` / `[comfy]` paths to `~/hyperflare/...` and `~/ComfyUI`, then run `chaldea doctor --fix` to refresh helper scripts."
+                    .into(),
+            ),
+        });
+    } else {
+        checks.push(DoctorCheck {
+            name: "path_migration".into(),
+            status: "pass",
+            detail: "HyperFlare, FLARE-core, and ComfyUI default paths are current".into(),
+            hint: None,
+        });
+    }
+}
+
+fn check_path_migration(config_dir: &Path, state_dir: &Path, checks: &mut Vec<DoctorCheck>) {
+    check_path_migration_with_home(config_dir, state_dir, &home_dir(), checks);
+}
+
 fn check_tools_services_and_helpers(
     config: &Config,
     disc: &EnvironmentDiscovery,
@@ -1116,6 +1149,8 @@ pub fn collect_doctor_report(
     check_ssh_peers(&config, &disc, check_ssh, &mut checks);
     // 8. Storage directories
     check_storage_dirs(&config, &mut checks);
+    // 8b. v1.2.0 default path migration (legacy config/state/checkouts/helper)
+    check_path_migration(config_dir, state_dir, &mut checks);
     // 9-11. Companion tools, services & helper drift
     check_tools_services_and_helpers(&config, &disc, state_dir, &mut checks);
 
@@ -1636,5 +1671,57 @@ mod fabric_tests {
                     .any(|a| *a == "--roce-ring" || *a == "--roce-chain")
             );
         }
+    }
+
+    #[test]
+    fn path_migration_check_warns_for_legacy_paths_and_passes_when_current() {
+        let root =
+            std::env::temp_dir().join(format!("chaldea-doctor-migration-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let config_dir = root.join("config");
+        let state_dir = root.join("state");
+        let home = root.join("home");
+        std::fs::create_dir_all(&config_dir).unwrap();
+        std::fs::create_dir_all(&state_dir).unwrap();
+        std::fs::create_dir_all(&home).unwrap();
+
+        std::fs::write(
+            config_dir.join("uplink.toml"),
+            "[flare_update]\ncore_dir = \"~/data/projects/hyperflare-inference\"\n",
+        )
+        .unwrap();
+        let mut checks = Vec::new();
+        check_path_migration_with_home(&config_dir, &state_dir, &home, &mut checks);
+        assert_eq!(checks.last().unwrap().name, "path_migration");
+        assert_eq!(checks.last().unwrap().status, "warn");
+        assert!(
+            checks
+                .last()
+                .unwrap()
+                .hint
+                .as_deref()
+                .is_some_and(|hint| hint.contains("chaldea doctor --fix"))
+        );
+
+        std::fs::write(
+            config_dir.join("uplink.toml"),
+            "[flare_update]\ncore_dir = \"~/hyperflare/repos/hyperflare-inference\"\n",
+        )
+        .unwrap();
+        checks.clear();
+        check_path_migration_with_home(&config_dir, &state_dir, &home, &mut checks);
+        assert_eq!(checks.last().unwrap().status, "pass");
+
+        std::fs::create_dir_all(home.join(".local/bin")).unwrap();
+        std::fs::write(
+            home.join(".local/bin/chaldea-flare-update"),
+            "CORE_DIR=\"~/data/projects/hyperflare-inference\"\n",
+        )
+        .unwrap();
+        checks.clear();
+        check_path_migration_with_home(&config_dir, &state_dir, &home, &mut checks);
+        assert_eq!(checks.last().unwrap().status, "warn");
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

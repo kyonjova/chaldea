@@ -3,7 +3,25 @@
 	import { RefreshCw, Save } from '@lucide/svelte';
 	import { apiPost, fetchJsonOrNull } from '$lib/api';
 
-	type Kind = 'bool' | 'int' | 'string' | 'optional_string' | 'string_list' | 'string_map' | 'enum' | 'secret';
+	type Kind =
+		| 'bool'
+		| 'int'
+		| 'string'
+		| 'optional_string'
+		| 'string_list'
+		| 'string_map'
+		| 'enum'
+		| 'secret'
+		| 'table_list';
+
+	interface SettingsTableColumn {
+		key: string;
+		label: string;
+		help: string;
+		kind: 'text' | 'optional_text' | 'tri_state_bool';
+		required: boolean;
+		default?: string | null;
+	}
 
 	interface SettingsFieldView {
 		key: string;
@@ -16,6 +34,8 @@
 		max?: number;
 		options?: string[];
 		format?: string;
+		columns?: SettingsTableColumn[];
+		max_items?: number;
 	}
 
 	interface SettingsGroup {
@@ -34,6 +54,7 @@
 
 	let view = $state<SettingsView | null>(null);
 	let draft = $state<Record<string, string | boolean>>({});
+	let tableDraft = $state<Record<string, Record<string, string>[]>>({});
 	let loading = $state(false);
 	let saving = $state(false);
 	let notice = $state<string | null>(null);
@@ -59,15 +80,94 @@
 		return value == null ? '' : String(value);
 	}
 
+	function tableRowsFromValue(field: SettingsFieldView): Record<string, string>[] {
+		const columns = field.columns ?? [];
+		const rows = Array.isArray(field.value) ? (field.value as Record<string, unknown>[]) : [];
+		return rows.map((row) => {
+			const out: Record<string, string> = {};
+			for (const column of columns) {
+				const value = row?.[column.key];
+				if (column.kind === 'tri_state_bool') {
+					out[column.key] = value === true ? 'true' : value === false ? 'false' : 'auto';
+				} else {
+					out[column.key] = value == null ? '' : String(value);
+				}
+			}
+			return out;
+		});
+	}
+
+	function newTableRow(field: SettingsFieldView): Record<string, string> {
+		const out: Record<string, string> = {};
+		for (const column of field.columns ?? []) {
+			out[column.key] =
+				column.kind === 'tri_state_bool' ? 'auto' : (column.default ?? '');
+		}
+		return out;
+	}
+
+	function parsedTableValue(field: SettingsFieldView): Record<string, unknown>[] {
+		const columns = field.columns ?? [];
+		return (tableDraft[field.key] ?? []).map((row) => {
+			const out: Record<string, unknown> = {};
+			for (const column of columns) {
+				if (column.kind === 'tri_state_bool') {
+					out[column.key] =
+						row[column.key] === 'true' ? true : row[column.key] === 'false' ? false : null;
+				} else {
+					const trimmed = String(row[column.key] ?? '').trim();
+					out[column.key] =
+						column.kind === 'optional_text' ? (trimmed ? trimmed : null) : trimmed;
+				}
+			}
+			return out;
+		});
+	}
+
+	function stableJson(value: unknown): string {
+		if (Array.isArray(value)) return `[${value.map(stableJson).join(',')}]`;
+		if (value && typeof value === 'object') {
+			const object = value as Record<string, unknown>;
+			return `{${Object.keys(object)
+				.sort()
+				.map((key) => `${JSON.stringify(key)}:${stableJson(object[key])}`)
+				.join(',')}}`;
+		}
+		return JSON.stringify(value) ?? 'null';
+	}
+
+	function addTableRow(field: SettingsFieldView) {
+		const rows = tableDraft[field.key] ?? [];
+		if (rows.length >= (field.max_items ?? 64)) return;
+		tableDraft[field.key] = [...rows, newTableRow(field)];
+	}
+
+	function removeTableRow(key: string, index: number) {
+		tableDraft[key] = (tableDraft[key] ?? []).filter((_, rowIndex) => rowIndex !== index);
+	}
+
+	function updateTableRowField(key: string, index: number, column: string, value: string) {
+		tableDraft[key] = (tableDraft[key] ?? []).map((row, rowIndex) =>
+			rowIndex === index ? { ...row, [column]: value } : row
+		);
+	}
+
 	function hydrate(next: SettingsView) {
 		view = next;
 		const nextDraft: Record<string, string | boolean> = {};
+		const nextTableDraft: Record<string, Record<string, string>[]> = {};
 		for (const group of next.groups) {
 			for (const field of group.fields) {
-				nextDraft[field.key] = fieldDraft(field);
+				if (field.kind === 'table_list') {
+					nextTableDraft[field.key] = tableRowsFromValue(field);
+					nextDraft[field.key] = '';
+				} else {
+					nextDraft[field.key] = fieldDraft(field);
+				}
 			}
 		}
 		draft = nextDraft;
+		tableDraft = nextTableDraft;
 		clearSecrets = {};
 	}
 
@@ -122,6 +222,8 @@
 				return String(raw ?? '').trim();
 			case 'enum':
 				return String(raw ?? '');
+			case 'table_list':
+				return parsedTableValue(field);
 		}
 	}
 
@@ -135,6 +237,12 @@
 					} else if (String(draft[field.key] ?? '').trim()) {
 						changes[field.key] = String(draft[field.key]).trim();
 					}
+					continue;
+				}
+				if (field.kind === 'table_list') {
+					const next = parsedTableValue(field);
+					const original = Array.isArray(field.value) ? field.value : [];
+					if (stableJson(next) !== stableJson(original)) changes[field.key] = next;
 					continue;
 				}
 				const next = parsedValue(field);
@@ -294,7 +402,13 @@
 						{#each group.fields as field (field.key)}
 							<div class="rounded-xl p-2.5" style="background: var(--c-bg)">
 								<div class="flex flex-wrap items-center justify-between gap-2">
-									<label class="text-xs font-semibold" style="color: var(--c-text)" for={`setting-${field.key}`}>
+									<label
+										class="text-xs font-semibold"
+										style="color: var(--c-text)"
+										for={field.kind === 'table_list'
+											? `setting-${field.key}-table`
+											: `setting-${field.key}`}
+									>
 										{field.label}
 									</label>
 									<span class="font-mono text-[10px]" style="color: var(--c-muted)">
@@ -385,6 +499,85 @@
 										style="background: var(--c-surface); border-color: var(--c-border); color: var(--c-text)"
 										oninput={(event) => (draft[field.key] = event.currentTarget.value)}
 									></textarea>
+								{:else if field.kind === 'table_list'}
+									<div id={`setting-${field.key}-table`} class="mt-2 space-y-2">
+										{#each tableDraft[field.key] ?? [] as row, index (index)}
+											<div
+												class="rounded-lg border p-2.5"
+												style="background: var(--c-surface); border-color: var(--c-border)"
+											>
+												<div class="flex items-center justify-between gap-2">
+													<span class="font-mono text-[10px]" style="color: var(--c-muted)">
+														#{index + 1}
+													</span>
+													<button
+														type="button"
+														class="rounded border px-1.5 py-0.5 text-[10px] transition hover:bg-white/5"
+														style="border-color: var(--c-border); color: var(--c-muted)"
+														onclick={() => removeTableRow(field.key, index)}
+													>
+														Remove
+													</button>
+												</div>
+												<div class="mt-2 grid grid-cols-1 gap-2 sm:grid-cols-2">
+													{#each field.columns ?? [] as column (column.key)}
+														<label class="block text-[11px]" style="color: var(--c-subtext)">
+															<span class="font-semibold" style="color: var(--c-text)">
+																{column.label}{#if column.required} *{/if}
+															</span>
+															{#if column.kind === 'tri_state_bool'}
+																<select
+																	value={row[column.key] ?? 'auto'}
+																	class="mt-1 min-h-8 w-full rounded-lg border px-2 text-xs outline-none"
+																	style="background: var(--c-bg); border-color: var(--c-border); color: var(--c-text)"
+																	onchange={(event) =>
+																		updateTableRowField(
+																			field.key,
+																			index,
+																			column.key,
+																			event.currentTarget.value
+																		)}
+																>
+																	<option value="auto">auto</option>
+																	<option value="true">true</option>
+																	<option value="false">false</option>
+																</select>
+															{:else}
+																<input
+																	type="text"
+																	value={row[column.key] ?? ''}
+																	placeholder={column.kind === 'optional_text'
+																		? 'empty = unset'
+																		: (column.default ?? '')}
+																	class="mt-1 min-h-8 w-full rounded-lg border px-2.5 font-mono text-xs outline-none"
+																	style="background: var(--c-bg); border-color: var(--c-border); color: var(--c-text)"
+																	oninput={(event) =>
+																		updateTableRowField(
+																			field.key,
+																			index,
+																			column.key,
+																			event.currentTarget.value
+																		)}
+																/>
+															{/if}
+															<span class="mt-1 block text-[10px]" style="color: var(--c-muted)">
+																{column.help}
+															</span>
+														</label>
+													{/each}
+												</div>
+											</div>
+										{/each}
+										<button
+											type="button"
+											class="rounded-lg border px-2 py-1 text-[11px] font-medium transition hover:bg-white/5 disabled:opacity-45"
+											style="border-color: var(--c-border); color: var(--c-subtext)"
+											disabled={(tableDraft[field.key]?.length ?? 0) >= (field.max_items ?? 64)}
+											onclick={() => addTableRow(field)}
+										>
+											+ Add {field.label.toLowerCase()}
+										</button>
+									</div>
 								{:else}
 									<input
 										id={`setting-${field.key}`}

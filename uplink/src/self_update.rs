@@ -100,14 +100,112 @@ fn resolve_install_target(repo: Option<&Path>) -> PathBuf {
     default_local
 }
 
+fn home_directory() -> PathBuf {
+    std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("."))
+}
+
+pub(crate) fn text_mentions_legacy_defaults(text: &str) -> bool {
+    if text.contains("data/projects/hyperflare-") || text.contains("data/projects/ComfyUI") {
+        return true;
+    }
+    let mut rest = text;
+    while let Some(idx) = rest.find("flare-cores") {
+        if !rest[..idx].ends_with("hyperflare/") {
+            return true;
+        }
+        rest = &rest[idx + "flare-cores".len()..];
+    }
+    false
+}
+
+/// Whether a pre-v1.2.0 configuration, persisted Flare-update target, or on-disk checkout
+/// still uses the moved default paths.
+pub(crate) fn legacy_path_migration_detected(
+    config_dir: &Path,
+    state_dir: &Path,
+    home: &Path,
+) -> bool {
+    let mut migrate_paths = false;
+    if let Ok(text) = fs::read_to_string(config_dir.join("uplink.toml")) {
+        migrate_paths |= text_mentions_legacy_defaults(&text);
+    }
+    if let Ok(text) = fs::read_to_string(state_dir.join("flare-update.json")) {
+        migrate_paths |= text_mentions_legacy_defaults(&text);
+    }
+    const LEGACY_DIRS: [(&str, &str); 5] = [
+        (
+            "data/projects/hyperflare-inference",
+            "hyperflare/repos/hyperflare-inference",
+        ),
+        (
+            "data/projects/hyperflare-recipes",
+            "hyperflare/repos/hyperflare-recipes",
+        ),
+        (
+            "data/projects/hyperflare-diffusion-recipes",
+            "hyperflare/repos/hyperflare-diffusion-recipes",
+        ),
+        ("flare-cores", "hyperflare/flare-cores"),
+        ("data/projects/ComfyUI", "ComfyUI"),
+    ];
+    migrate_paths
+        || LEGACY_DIRS
+            .iter()
+            .any(|(legacy, current)| home.join(legacy).exists() && !home.join(current).exists())
+}
+
+/// Whether the installed Flare-update helper still embeds the pre-v1.2.0 default paths.
+pub(crate) fn flare_update_helper_outdated(home: &Path) -> bool {
+    fs::read_to_string(home.join(".local/bin/chaldea-flare-update"))
+        .map(|text| text_mentions_legacy_defaults(&text))
+        .unwrap_or(false)
+}
+
+/// Warn when a pre-v1.2.0 configuration, persisted Flare-update target, installed helper,
+/// or on-disk checkout still uses the moved default paths.
+fn legacy_default_path_warnings(config_dir: &Path, home: &Path) -> Vec<String> {
+    let state_dir = crate::config::state_directory_for(Some(config_dir));
+    let migrate_paths = legacy_path_migration_detected(config_dir, &state_dir, home);
+    let helper_outdated = flare_update_helper_outdated(home);
+    if !migrate_paths && !helper_outdated {
+        return Vec::new();
+    }
+
+    let mut lines = vec![
+        "⚠ Default paths moved in v1.2.0 (update before the next Fleet HyperFlare Update):"
+            .to_owned(),
+        "  • HyperFlare repos: ~/data/projects/hyperflare-* -> ~/hyperflare/repos/hyperflare-*"
+            .to_owned(),
+        "  • FLARE cores:      ~/flare-cores -> ~/hyperflare/flare-cores".to_owned(),
+        "  • ComfyUI:          ~/data/projects/ComfyUI -> ~/ComfyUI".to_owned(),
+    ];
+    if helper_outdated {
+        lines.push(
+            "  Installed chaldea-flare-update still uses legacy defaults; refresh it with `chaldea doctor --fix`."
+                .to_owned(),
+        );
+    }
+    lines.extend([
+        "  If you use the up-to-date chaldea-flare-update helper, move your checkouts or set"
+            .to_owned(),
+        "  [flare_update] / [catalog] / [comfy] paths to the new locations, then run".to_owned(),
+        "  `chaldea doctor --fix` to refresh helper scripts.".to_owned(),
+    ]);
+    lines
+}
+
 fn post_update_hints(config_dir: &Path) -> Vec<String> {
     if config_dir.join("uplink.toml").is_file() {
-        vec![
+        let mut lines = legacy_default_path_warnings(config_dir, &home_directory());
+        lines.extend([
             "Next steps:".to_owned(),
             "  • Review new optional features (non-destructive):  chaldea init".to_owned(),
             "  • Verify config & sync helper scripts/sudoers:     chaldea doctor  (or `chaldea doctor --fix`)"
                 .to_owned(),
-        ]
+        ]);
+        lines
     } else {
         vec![
             "Next steps:".to_owned(),
@@ -723,6 +821,71 @@ mod tests {
 
         let _ = fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn post_update_hints_warn_when_legacy_default_paths_are_detected() {
+        let root =
+            std::env::temp_dir().join(format!("chaldea-update-paths-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let config_dir = root.join("config");
+        let home = root.join("home");
+        fs::create_dir_all(&config_dir).unwrap();
+        fs::create_dir_all(&home).unwrap();
+
+        fs::write(
+            config_dir.join("uplink.toml"),
+            "[flare_update]\ncore_dir = \"~/data/projects/hyperflare-inference\"\n",
+        )
+        .unwrap();
+        let warnings = legacy_default_path_warnings(&config_dir, &home).join("\n");
+        assert!(
+            warnings.contains("Default paths moved in v1.2.0"),
+            "{warnings}"
+        );
+        assert!(
+            warnings.contains("~/hyperflare/repos/hyperflare-*"),
+            "{warnings}"
+        );
+        assert!(warnings.contains("chaldea-flare-update"), "{warnings}");
+        let hints = post_update_hints(&config_dir).join("\n");
+        assert!(hints.contains("Default paths moved in v1.2.0"), "{hints}");
+
+        fs::write(
+            config_dir.join("uplink.toml"),
+            "[flare_update]\ncore_dir = \"~/hyperflare/repos/hyperflare-inference\"\n",
+        )
+        .unwrap();
+        assert!(legacy_default_path_warnings(&config_dir, &home).is_empty());
+
+        fs::create_dir_all(home.join("data/projects/hyperflare-recipes")).unwrap();
+        assert!(!legacy_default_path_warnings(&config_dir, &home).is_empty());
+        fs::create_dir_all(home.join("hyperflare/repos/hyperflare-recipes")).unwrap();
+        assert!(legacy_default_path_warnings(&config_dir, &home).is_empty());
+
+        fs::create_dir_all(config_dir.join("state")).unwrap();
+        fs::write(
+            config_dir.join("state/flare-update.json"),
+            "{\"core_dir\":\"~/data/projects/hyperflare-inference\"}",
+        )
+        .unwrap();
+        assert!(!legacy_default_path_warnings(&config_dir, &home).is_empty());
+        fs::remove_file(config_dir.join("state/flare-update.json")).unwrap();
+
+        fs::create_dir_all(home.join(".local/bin")).unwrap();
+        fs::write(
+            home.join(".local/bin/chaldea-flare-update"),
+            "CORE_DIR=\"~/data/projects/hyperflare-inference\"\n",
+        )
+        .unwrap();
+        let helper_warnings = legacy_default_path_warnings(&config_dir, &home).join("\n");
+        assert!(
+            helper_warnings.contains("still uses legacy defaults"),
+            "{helper_warnings}"
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
     #[test]
     fn install_ownership_guard_refuses_foreign_uid_and_allows_owned_or_missing() {
         use std::os::unix::fs::MetadataExt;

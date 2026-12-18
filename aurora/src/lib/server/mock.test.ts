@@ -89,7 +89,7 @@ test('mock ephemeral group launch renders in snapshots without crashing and dry_
 test('mock command builder passes --audio-voices-dir through', async () => {
 	const res = await handleMockApi(
 		fakeEvent('POST', 'groups/build-command', {
-			core: '/home/operator/flare-cores/Qwen3-TTS-FLARE',
+			core: '/home/operator/hyperflare/flare-cores/Qwen3-TTS-FLARE',
 			nodes: ['spark-0'],
 			name: 'qwen-tts',
 			persistent: true,
@@ -370,13 +370,19 @@ test('mock settings endpoint exposes grouped schema and validates updates', asyn
 	const view = (await getRes.json()) as {
 		settings_path: string;
 		restart_required: boolean;
-		groups: { name: string; fields: { key: string; value: unknown }[] }[];
+		groups: { name: string; fields: { key: string; kind: string; value: unknown }[] }[];
 	};
 	assert.equal(view.restart_required, true);
 	assert.ok(view.groups.some((g) => g.name === 'Hotswap & Idle'));
 	const hotswap = view.groups.find((g) => g.name === 'Hotswap & Idle');
 	const action = hotswap?.fields.find((f) => f.key === 'openai.hotswap.idle_unload_action');
 	assert.equal(action?.value, 'stop');
+	const catalog = view.groups.find((g) => g.name === 'Catalog');
+	const recipes = catalog?.fields.find((f) => f.key === 'catalog.recipes');
+	const cores = catalog?.fields.find((f) => f.key === 'catalog.cores');
+	assert.equal(recipes?.kind, 'table_list');
+	assert.equal(cores?.kind, 'table_list');
+	assert.ok(Array.isArray(recipes?.value) && (recipes.value as unknown[]).length === 2);
 
 	const bad = await handleMockApi(
 		fakeEvent('POST', 'settings', { changes: { 'notify.unknown': 'secret' } }),
@@ -406,4 +412,18 @@ test('mock settings endpoint exposes grouped schema and validates updates', asyn
 		afterHotswap?.fields.find((f) => f.key === 'openai.hotswap.idle_unload_action')?.value,
 		'sleep'
 	);
+});
+
+test('mock doctor includes read-only fabric checks when fabric mode is requested', async () => {
+	const baseRes = await handleMockApi(fakeEvent('GET', 'doctor'), 'doctor');
+	const base = (await baseRes.json()) as { checks: { name: string }[] };
+	assert.ok(!base.checks.some((check) => check.name.startsWith('fabric-')));
+
+	const fabricRes = await handleMockApi(
+		fakeEvent('GET', 'doctor?fabric=ring,proxy'),
+		'doctor'
+	);
+	const fabric = (await fabricRes.json()) as { checks: { name: string }[] };
+	assert.ok(fabric.checks.some((check) => check.name === 'fabric-discover'));
+	assert.ok(fabric.checks.some((check) => check.name === 'fabric-check'));
 });

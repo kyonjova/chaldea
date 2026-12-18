@@ -20,7 +20,7 @@ stream. `chaldea top` provides a Corona-inspired multi-node terminal cockpit
 over Uplink with interactive model switching, auxiliary services, benchmarks,
 theme picker, cancellation, and live log streaming.
 
-297 Rust unit/integration tests and 45 Aurora Node server/client tests pass on the
+303 Rust unit/integration tests and 46 Aurora Node server/client tests pass on the
 development machine (control tests against `uplink/tests/fake-flare` with
 `FAKE_FLARE_STATE`). Core Uplink routes,
 TLS, 4-node NVML/SSH/RDMA telemetry, 4-node passwordless cache purge, TP4
@@ -313,6 +313,24 @@ Fleet Maintenance + Doctor/Tools/Audit/Config, and `Dockerfile` +
       `flare_admission_rejections_total{reason}` in Aurora Overview,
       `chaldea top`, and `/api/metrics/prometheus`.
 
+### Tracked Follow-Ups from `v1.2.0`
+
+- [ ] **Multi-model TTS voice routing (`openai/audio.rs`):** Voice endpoints
+      currently require exactly one active `audio-speech` endpoint. Add
+      explicit model selection or routing when several TTS models are active.
+- [ ] **Uplink-managed wake-before-routing for sleep-on-idle:** Sleep-mode
+      groups require `--wake-on-request`; optionally let the `:7979` router wake
+      a sleeping target group before forwarding a request so that flag is no
+      longer mandatory.
+- [ ] **`POST /detokenize` passthrough:** Expose a root-level detokenize proxy
+      once upstream HyperFlare provides the endpoint (it currently does not).
+- [ ] **Orbit `prepare`/`apply` integration:** Keep `flare orbit prepare/apply`
+      in the CLI until an operator workflow needs Chaldea to drive it; doctor
+      remains read-only `discover`/`check`.
+- [ ] **Benchmark parsing of per-request `timings`:** Request `timings` are
+      passed through unchanged; optionally parse prefill/decode timings into
+      benchmark reports and telemetry.
+
 ### `v1.1.1` Live-Cluster UX & Diagnostics Polish
 
 - [x] **Pin favorite models & compact "hidden" eye toggle on `/models`:**
@@ -394,7 +412,7 @@ Fleet Maintenance + Doctor/Tools/Audit/Config, and `Dockerfile` +
       "Hardware Verification Status" note in `README.md` separating features
       validated on physical 4-Spark hardware from unit-tested features still
       awaiting a live hardware pass (Ignition Core Builder, `/v1/videos`
-      streaming proxy, and Second Homelab NUT UPS), and keep test counts synced.
+      streaming proxy, and the second NUT UPS), and keep test counts synced.
 - [ ] **Release binary signature verification (`self_update.rs` & `.github/workflows/release.yml`):**
       Sign GitHub Release tarballs with an Ed25519 / `minisign` release key
       (verified using `ring` already in `Cargo.toml` against an embedded public

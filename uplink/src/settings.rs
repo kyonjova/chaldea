@@ -68,7 +68,109 @@ pub enum SettingsKind {
     StringMap,
     Enum(&'static [&'static str]),
     Secret { format: StringFormat },
+    TableList,
 }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TableColumnKind {
+    Text,
+    OptionalText,
+    TriStateBool,
+}
+
+struct TableColumn {
+    key: &'static str,
+    label: &'static str,
+    help: &'static str,
+    kind: TableColumnKind,
+    required: bool,
+    default: Option<&'static str>,
+}
+
+struct TableListSchema {
+    columns: &'static [TableColumn],
+    max_items: usize,
+}
+
+static RECIPE_SOURCE_COLUMNS: &[TableColumn] = &[
+    TableColumn {
+        key: "name",
+        label: "Name",
+        help: "Short badge label; must be unique (for example main or fork).",
+        kind: TableColumnKind::Text,
+        required: true,
+        default: None,
+    },
+    TableColumn {
+        key: "repo",
+        label: "GitHub repo",
+        help: "owner/repo (or repository URL); leave empty when local_path is set.",
+        kind: TableColumnKind::OptionalText,
+        required: false,
+        default: None,
+    },
+    TableColumn {
+        key: "branch",
+        label: "Branch",
+        help: "Git branch or tag to read.",
+        kind: TableColumnKind::Text,
+        required: true,
+        default: Some("main"),
+    },
+    TableColumn {
+        key: "local_path",
+        label: "Local path",
+        help: "Optional local checkout path; skips GitHub fetch when set.",
+        kind: TableColumnKind::OptionalText,
+        required: false,
+        default: None,
+    },
+    TableColumn {
+        key: "baseline",
+        label: "Baseline",
+        help: "auto uses the first source or name main; true/false forces the diff baseline role.",
+        kind: TableColumnKind::TriStateBool,
+        required: false,
+        default: None,
+    },
+];
+
+static RECIPE_SOURCES_SCHEMA: TableListSchema = TableListSchema {
+    columns: RECIPE_SOURCE_COLUMNS,
+    max_items: 64,
+};
+
+static CORE_SOURCE_COLUMNS: &[TableColumn] = &[
+    TableColumn {
+        key: "name",
+        label: "Name",
+        help: "Short badge label; must be unique.",
+        kind: TableColumnKind::Text,
+        required: true,
+        default: None,
+    },
+    TableColumn {
+        key: "org",
+        label: "Hugging Face org",
+        help: "Org/author scanned for *-FLARE repositories.",
+        kind: TableColumnKind::OptionalText,
+        required: false,
+        default: None,
+    },
+    TableColumn {
+        key: "repo",
+        label: "Explicit HF repo",
+        help: "owner/repo included directly; leave empty when org is set.",
+        kind: TableColumnKind::OptionalText,
+        required: false,
+        default: None,
+    },
+];
+
+static CORE_SOURCES_SCHEMA: TableListSchema = TableListSchema {
+    columns: CORE_SOURCE_COLUMNS,
+    max_items: 64,
+};
 
 #[derive(Clone, Copy, Debug)]
 pub struct SettingsField {
@@ -85,6 +187,14 @@ const fn int(min: i64, max: i64) -> SettingsKind {
 
 const fn text(format: StringFormat) -> SettingsKind {
     SettingsKind::String { format }
+}
+
+fn table_schema(field: &SettingsField) -> Option<&'static TableListSchema> {
+    match field.key {
+        "catalog.recipes" => Some(&RECIPE_SOURCES_SCHEMA),
+        "catalog.cores" => Some(&CORE_SOURCES_SCHEMA),
+        _ => None,
+    }
 }
 
 const ON_OFF: &[&str] = &["stop", "sleep"];
@@ -614,6 +724,20 @@ const FIELDS: &[SettingsField] = &[
         kind: int(1, 86_400),
     },
     SettingsField {
+        key: "catalog.recipes",
+        group: "Catalog",
+        label: "Recipe sources",
+        help: "Recipe repositories or local checkouts. Baseline sources (default: first source or `main`) define the diff baseline for fork entries.",
+        kind: SettingsKind::TableList,
+    },
+    SettingsField {
+        key: "catalog.cores",
+        group: "Catalog",
+        label: "Core sources",
+        help: "Hugging Face orgs or explicit `owner/repo` entries scanned for `*-FLARE` cores.",
+        kind: SettingsKind::TableList,
+    },
+    SettingsField {
         key: "ssh.enabled",
         group: "SSH Telemetry",
         label: "Enable SSH telemetry",
@@ -664,6 +788,7 @@ fn kind_name(kind: SettingsKind) -> &'static str {
         SettingsKind::StringMap => "string_map",
         SettingsKind::Enum(_) => "enum",
         SettingsKind::Secret { .. } => "secret",
+        SettingsKind::TableList => "table_list",
     }
 }
 
@@ -737,6 +862,176 @@ fn validate_string(
         }
     }
     Ok(value)
+}
+
+fn clean_table_text(
+    field: &SettingsField,
+    column: &TableColumn,
+    raw: &str,
+) -> Result<String, SettingsError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(SettingsError::bad(format!(
+            "{} {} must not be empty",
+            field.label, column.label
+        )));
+    }
+    if trimmed.len() > 512 || trimmed.chars().any(|ch| ch.is_control()) {
+        return Err(SettingsError::bad(format!(
+            "{} {} must be at most 512 characters without control characters",
+            field.label, column.label
+        )));
+    }
+    if matches!(column.key, "name" | "branch" | "repo" | "org")
+        && trimmed.chars().any(char::is_whitespace)
+    {
+        return Err(SettingsError::bad(format!(
+            "{} {} must not contain whitespace",
+            field.label, column.label
+        )));
+    }
+    Ok(trimmed.to_owned())
+}
+
+fn table_list_toml(
+    field: &SettingsField,
+    schema: &TableListSchema,
+    value: &Value,
+) -> Result<Option<toml::Value>, SettingsError> {
+    let items = value.as_array().ok_or_else(|| {
+        SettingsError::bad(format!("{} must be an array of objects", field.label))
+    })?;
+    if items.len() > schema.max_items {
+        return Err(SettingsError::bad(format!(
+            "{} may contain at most {} entries",
+            field.label, schema.max_items
+        )));
+    }
+    let mut rows = Vec::with_capacity(items.len());
+    let mut names = BTreeMap::new();
+    for (index, item) in items.iter().enumerate() {
+        let object = item.as_object().ok_or_else(|| {
+            SettingsError::bad(format!(
+                "{} item {} must be an object",
+                field.label,
+                index + 1
+            ))
+        })?;
+        for key in object.keys() {
+            if !schema.columns.iter().any(|column| column.key == key) {
+                return Err(SettingsError::bad(format!(
+                    "{} item {} has unknown field '{key}'",
+                    field.label,
+                    index + 1
+                )));
+            }
+        }
+        let mut table = toml::Table::new();
+        for column in schema.columns {
+            let raw = object.get(column.key);
+            let converted = match column.kind {
+                TableColumnKind::Text => {
+                    let raw_text = match raw {
+                        Some(Value::String(text)) => text.trim().to_owned(),
+                        None | Some(Value::Null) if column.default.is_some() => {
+                            column.default.unwrap_or_default().to_owned()
+                        }
+                        Some(Value::Null) | None => String::new(),
+                        _ => {
+                            return Err(SettingsError::bad(format!(
+                                "{} {} must be a string",
+                                field.label, column.label
+                            )));
+                        }
+                    };
+                    if raw_text.is_empty() {
+                        if column.required {
+                            return Err(SettingsError::bad(format!(
+                                "{} item {} requires {}",
+                                field.label,
+                                index + 1,
+                                column.label
+                            )));
+                        }
+                        None
+                    } else {
+                        Some(toml::Value::String(clean_table_text(
+                            field, column, &raw_text,
+                        )?))
+                    }
+                }
+                TableColumnKind::OptionalText => match raw {
+                    None | Some(Value::Null) => None,
+                    Some(Value::String(text)) => {
+                        let trimmed = text.trim();
+                        if trimmed.is_empty() {
+                            None
+                        } else {
+                            Some(toml::Value::String(clean_table_text(
+                                field, column, trimmed,
+                            )?))
+                        }
+                    }
+                    _ => {
+                        return Err(SettingsError::bad(format!(
+                            "{} {} must be a string or null",
+                            field.label, column.label
+                        )));
+                    }
+                },
+                TableColumnKind::TriStateBool => match raw {
+                    None | Some(Value::Null) => None,
+                    Some(Value::Bool(flag)) => Some(toml::Value::Boolean(*flag)),
+                    _ => {
+                        return Err(SettingsError::bad(format!(
+                            "{} {} must be true, false, or null",
+                            field.label, column.label
+                        )));
+                    }
+                },
+            };
+            if let Some(converted) = converted {
+                table.insert(column.key.to_owned(), converted);
+            }
+        }
+        let name = table
+            .get("name")
+            .and_then(toml::Value::as_str)
+            .ok_or_else(|| {
+                SettingsError::bad(format!(
+                    "{} item {} requires a name",
+                    field.label,
+                    index + 1
+                ))
+            })?;
+        if names.insert(name.to_owned(), index).is_some() {
+            return Err(SettingsError::bad(format!(
+                "{} source name '{name}' is duplicated",
+                field.label
+            )));
+        }
+        match field.key {
+            "catalog.recipes"
+                if !table.contains_key("repo") && !table.contains_key("local_path") =>
+            {
+                return Err(SettingsError::bad(format!(
+                    "{} item {} ('{name}') must set repo or local_path",
+                    field.label,
+                    index + 1
+                )));
+            }
+            "catalog.cores" if !table.contains_key("org") && !table.contains_key("repo") => {
+                return Err(SettingsError::bad(format!(
+                    "{} item {} ('{name}') must set org or repo",
+                    field.label,
+                    index + 1
+                )));
+            }
+            _ => {}
+        }
+        rows.push(toml::Value::Table(table));
+    }
+    Ok(Some(toml::Value::Array(rows)))
 }
 
 fn toml_for_value(
@@ -852,6 +1147,12 @@ fn toml_for_value(
             Ok(Some(toml::Value::String(validate_string(
                 field, format, raw,
             )?)))
+        }
+        SettingsKind::TableList => {
+            let schema = table_schema(field).ok_or_else(|| {
+                SettingsError::internal(format!("{} has no table schema", field.key))
+            })?;
+            table_list_toml(field, schema, value)
         }
     }
 }
@@ -1035,6 +1336,32 @@ fn current_values(config: &Config) -> BTreeMap<String, Value> {
         "catalog.timeout_seconds".into(),
         json!(catalog.timeout_seconds),
     );
+    let recipe_sources: Vec<Value> = catalog
+        .recipes
+        .iter()
+        .map(|source| {
+            json!({
+                "name": source.name.clone(),
+                "repo": source.repo.clone(),
+                "branch": source.branch.clone(),
+                "local_path": source.local_path.clone(),
+                "baseline": source.baseline,
+            })
+        })
+        .collect();
+    values.insert("catalog.recipes".into(), Value::Array(recipe_sources));
+    let core_sources: Vec<Value> = catalog
+        .cores
+        .iter()
+        .map(|source| {
+            json!({
+                "name": source.name.clone(),
+                "org": source.org.clone(),
+                "repo": source.repo.clone(),
+            })
+        })
+        .collect();
+    values.insert("catalog.cores".into(), Value::Array(core_sources));
     let ssh = &config.ssh;
     values.insert("ssh.enabled".into(), json!(ssh.enabled));
     values.insert("ssh.user".into(), json!(ssh.user));
@@ -1160,6 +1487,30 @@ fn build_view(config_dir: &Path, config: &Config, raw: &toml::Table, warnings: &
                         SettingsKind::Secret { format } => {
                             if let Some(format) = string_format_name(format) {
                                 out["format"] = json!(format);
+                            }
+                        }
+                        SettingsKind::TableList => {
+                            if let Some(schema) = table_schema(field) {
+                                let columns: Vec<Value> = schema
+                                    .columns
+                                    .iter()
+                                    .map(|column| {
+                                        json!({
+                                            "key": column.key,
+                                            "label": column.label,
+                                            "help": column.help,
+                                            "kind": match column.kind {
+                                                TableColumnKind::Text => "text",
+                                                TableColumnKind::OptionalText => "optional_text",
+                                                TableColumnKind::TriStateBool => "tri_state_bool",
+                                            },
+                                            "required": column.required,
+                                            "default": column.default,
+                                        })
+                                    })
+                                    .collect();
+                                out["columns"] = Value::Array(columns);
+                                out["max_items"] = json!(schema.max_items);
                             }
                         }
                         _ => {}
@@ -1409,6 +1760,114 @@ enabled = false
         }
         assert_eq!(std::fs::read_to_string(&path).unwrap(), before);
         assert!(!dir.join("uplink.toml.bak").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn updates_catalog_source_tables_and_rejects_malformed_rows() {
+        let dir = temp_dir("sources");
+        let path = dir.join("uplink.toml");
+        std::fs::write(&path, "schema_version = 1\n").unwrap();
+        let changes = BTreeMap::from([
+            (
+                "catalog.recipes".to_owned(),
+                json!([
+                    {
+                        "name": "main",
+                        "repo": "local-inference-lab/hyperflare-recipes",
+                        "branch": "main",
+                        "local_path": null,
+                        "baseline": true
+                    },
+                    {
+                        "name": "fork",
+                        "repo": null,
+                        "branch": "dev",
+                        "local_path": "/tmp/recipe-fork",
+                        "baseline": false
+                    }
+                ]),
+            ),
+            (
+                "catalog.cores".to_owned(),
+                json!([
+                    {"name": "lab", "org": "local-inference-lab", "repo": null},
+                    {"name": "mirror", "org": null, "repo": "Org/Model-FLARE"}
+                ]),
+            ),
+        ]);
+        let update = update_settings(&dir, &changes).unwrap();
+        assert_eq!(
+            update.changed_keys,
+            vec!["catalog.cores", "catalog.recipes"]
+        );
+
+        let parsed = Config::load(&dir).unwrap();
+        assert_eq!(parsed.catalog.recipes.len(), 2);
+        assert_eq!(parsed.catalog.recipes[1].name, "fork");
+        assert_eq!(parsed.catalog.recipes[1].branch, "dev");
+        assert_eq!(
+            parsed.catalog.recipes[1].local_path.as_deref(),
+            Some(std::path::Path::new("/tmp/recipe-fork"))
+        );
+        assert_eq!(parsed.catalog.recipes[1].baseline, Some(false));
+        assert_eq!(parsed.catalog.cores.len(), 2);
+        assert_eq!(parsed.catalog.cores[1].name, "mirror");
+        assert_eq!(
+            parsed.catalog.cores[1].repo.as_deref(),
+            Some("Org/Model-FLARE")
+        );
+
+        let view = read_settings(&dir).unwrap();
+        let catalog = view["groups"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|group| group["name"] == "Catalog")
+            .unwrap();
+        let recipes_field = catalog["fields"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|field| field["key"] == "catalog.recipes")
+            .unwrap();
+        assert_eq!(recipes_field["kind"], "table_list");
+        assert_eq!(recipes_field["value"][1]["name"], "fork");
+        assert_eq!(recipes_field["columns"][0]["key"], "name");
+        assert_eq!(recipes_field["columns"][2]["default"], "main");
+
+        let invalid = [
+            (
+                "catalog.recipes",
+                json!([{"name": "main", "branch": "main"}]),
+            ),
+            (
+                "catalog.recipes",
+                json!([
+                    {"name": "dup", "repo": "a/b", "branch": "main"},
+                    {"name": "dup", "repo": "c/d", "branch": "main"}
+                ]),
+            ),
+            (
+                "catalog.recipes",
+                json!([{"name": "main", "repo": "a/b", "branch": "ma in"}]),
+            ),
+            (
+                "catalog.recipes",
+                json!([{"name": "main", "repo": "a/b", "branch": "main", "extra": 1}]),
+            ),
+            ("catalog.cores", json!([{"name": "empty"}])),
+            (
+                "catalog.cores",
+                json!([{"name": "bad", "org": "Org", "repo": 42}]),
+            ),
+        ];
+        for (key, value) in invalid {
+            let error =
+                update_settings(&dir, &BTreeMap::from([(key.to_owned(), value)])).unwrap_err();
+            assert_eq!(error.kind, SettingsErrorKind::BadRequest, "{key}: {error}");
+        }
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

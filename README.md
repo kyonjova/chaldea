@@ -21,14 +21,14 @@ the fleet on UPS battery events; and keep every node updated safely.
   **`chaldea top`** Corona-inspired terminal cockpit (4-Spark ultra-compact
   layout, `[v]` multi-node services modal, `[d]` graceful drain, `[VIDEO]` /
   `[DIFFUSION]` / `[OMNI]` telemetry, UPS wall-power header pill, `!RDMA DOWN`,
-  `!RDMA ERR/RETX`, and `OOM (137)` alerts). **297 Rust tests passing.**
+  `!RDMA ERR/RETX`, and `OOM (137)` alerts). **303 Rust tests passing.**
 - **`aurora/`** — Responsive desktop & mobile web dashboard (**2.3 MiB**
   production `adapter-node` bundle stripped of source maps / **4.6 MiB** with
   source maps; SvelteKit + Tailwind CSS v4 + uPlot, multi-arch `linux/arm64` +
   `linux/amd64` Docker Compose & GHCR ready) backed by Uplink's HTTP & SSE API
   with first-run single-admin auth, dry-run confirmation previews, stacked
   parallel Ignition build cards, Down Fleet bar, and optional server-side NUT
-  UPS power controls. **45 Aurora tests passing.**
+  UPS power controls. **46 Aurora tests passing.**
 
 ---
 
@@ -127,8 +127,8 @@ the fleet on UPS battery events; and keep every node updated safely.
   verifies per-request `timings` pass-through on the OpenAI router.
 - **Validated Settings Surface:** Admin-scoped `GET/POST /api/settings` and
   Aurora **System → Settings** edit a grouped whitelist of `uplink.toml` keys
-  (OpenAI router/hotswap, notifications with write-only secrets, catalog paths,
-  SSH telemetry, Quiet Hours, UPS, retention) with type/range validation,
+  (OpenAI router/hotswap, notifications with write-only secrets, catalog paths
+  and recipe/core sources, SSH telemetry, Quiet Hours, UPS, retention) with type/range validation,
   atomic `0600` writes plus `.bak`, restart notices, redacted responses, and
   audit entries naming only changed keys.
 - **Unified OpenAI Router, On-Demand Hotswap, Video Generation & Gateway Sync (`[openai]`, `[[gateway_hook]]`):**
@@ -187,7 +187,7 @@ To try `chaldea top` without a cluster, run `chaldea top --demo`.
 | Uplink daemon RSS — active (`VmRSS` / `RssAnon`) | 11.7 MiB / 1.5 MiB (5 threads) | Measured single run (`11,936 kB` / `1,540 kB`), 2 SSE subscribers + 2 Hz API polling |
 | Uplink daemon RSS — 4-Spark GB10 ring, 1 h history | ~20–28 MiB steady-state RSS | Estimated from 1 h ring capacity + `RssFile` (**unmeasured on Spark hardware**) |
 | Aurora production bundle (`aurora/build`) | 2.3 MiB stripped / 4.6 MiB with `.map` | Measured `pnpm --dir aurora build` (`2,444,957 B` Docker image / `4,872,016 B` total) |
-| Automated tests (`uplink` + `aurora`) | 272 Rust + 29 Aurora tests | Measured via `cargo test` & `pnpm --dir aurora test` |
+| Automated tests (`uplink` + `aurora`) | 303 Rust + 46 Aurora tests | Measured via `cargo test` & `pnpm --dir aurora test` |
 
 ### Hardware Verification Status
 
@@ -232,6 +232,7 @@ fabric/native-Diffusers checklist item in `TODO.md` tracks live qualification.
 | [docs/orca-server.md](docs/orca-server.md) | On-demand headless Orca IDE server (`kind = "tcp"`, disabled-at-boot `systemd --user` unit, Quiet Hours opt-out) |
 | [docs/comfyui.md](docs/comfyui.md) | ComfyUI integration design and full-stack start/stop ordering |
 | [docs/design.md](docs/design.md) | Overall architecture, memory budget, and safety invariants |
+| [CHANGELOG.md](CHANGELOG.md) | Versioned release history for Uplink, Aurora, and companion tooling; release-specific upgrade notices live under [docs/release-notes/](docs/release-notes/) |
 | [TODO.md](TODO.md) | Project status, real-cluster test checklist, and release roadmap |
 
 ### Examples & Helpers

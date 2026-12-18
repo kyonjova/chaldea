@@ -144,7 +144,7 @@ avoiding any meaningful impact on Spark unified memory / KV cache.
 
   [catalog]                               # Ignition source checkpoints vs local NVMe FLARE cores
   models_dir = "/mnt/models"              # shared NFS/NAS storage for Ignition source checkpoints
-  cores_dir = "/home/operator/flare-cores" # fast local NVMe for HF FLARE cores (avoids NFS streaming)
+  cores_dir = "/home/operator/hyperflare/flare-cores" # fast local NVMe for HF FLARE cores (avoids NFS streaming)
   hf_program = "hf"
   cache_ttl_seconds = 1800
 

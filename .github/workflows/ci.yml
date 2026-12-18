@@ -10,6 +10,15 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  release-metadata:
+    name: Release metadata
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Verify version, changelog, and tag notes
+        run: ./.github/scripts/check-release-metadata.sh
+
   uplink:
     name: Uplink (Rust fmt, clippy, test)
     runs-on: ubuntu-latest

@@ -55,3 +55,35 @@ pnpm --dir aurora build
 - **Standalone commit messages & docs:** Write clear present-state descriptions
   that make sense without external context (conventional prefixes such as
   `feat(...)`, `fix(...)`, `docs(...)`, `chore(...)` are preferred).
+
+## Release Process
+
+Chaldea uses Semantic Versioning (`MAJOR.MINOR.PATCH`). Release notes and
+history are maintained in two places:
+
+- **`CHANGELOG.md`** is the canonical cumulative history for every release,
+  grouped as Added / Changed / Fixed / Security with upgrade notes where
+  needed. Move entries from `Unreleased` into a dated version section.
+- **`docs/release-notes/vX.Y.Z.md`** is the short release-specific preamble
+  (highlights, compatibility notes, and any upgrade notices). The release
+  workflow injects the matching file into the GitHub Release body when the tag
+  is published; GitHub also appends generated release notes.
+
+Before tagging a release:
+
+1. Run the full verification suite above and update the Rust/Aurora test
+   counts in `README.md` and `TODO.md`.
+2. Move `CHANGELOG.md` entries into the dated version section and add or
+   update `docs/release-notes/vX.Y.Z.md`.
+3. Set the same version in `uplink/Cargo.toml`, the `chaldea-uplink` package
+   in `uplink/Cargo.lock`, and `aurora/package.json`.
+4. Commit, tag `vX.Y.Z`, and push the tag. The release workflow builds the
+   Uplink tarballs, publishes checksums and the Aurora container image, and
+   creates the GitHub Release. Tags containing `-` are published as
+   prereleases.
+
+CI runs `.github/scripts/check-release-metadata.sh` on every push/PR and in
+the release workflow's `verify` job. It checks that the version is identical
+in `uplink/Cargo.toml`, `uplink/Cargo.lock`, and `aurora/package.json`, that
+`CHANGELOG.md` has a matching section, and (for tag builds) that the tag is
+`v<version>` with a non-empty `docs/release-notes/<tag>.md` file.

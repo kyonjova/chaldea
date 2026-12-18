@@ -70,6 +70,15 @@ chaldea restart
 After upgrading to a version that adds new optional features (such as `[quiet_hours]`
 or `[ups]`), run:
 
+> **v1.2.0 path migration:** the default HyperFlare repositories, FLARE cores,
+> and ComfyUI paths moved to `~/hyperflare/repos/hyperflare-*`,
+> `~/hyperflare/flare-cores`, and `~/ComfyUI`. `chaldea update` prints a
+> warning (and `chaldea doctor` reports a `path_migration` check) when legacy
+> paths or an outdated `chaldea-flare-update` helper are detected. Move your
+> checkouts or set explicit `[flare_update]`, `[catalog]`,
+> or `[comfy]` paths before the next Fleet HyperFlare Update, then run
+> `chaldea doctor --fix` to refresh helper scripts.
+
 ```sh
 # Auto-detects existing uplink.toml and upgrades in place (preserves all settings,
 # secrets, unknown sections, and mode 0600; writes uplink.toml.bak first with original

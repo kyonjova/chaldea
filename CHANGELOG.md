@@ -1,0 +1,284 @@
+# Changelog
+
+All notable changes to Chaldea are documented in this file. The format follows
+[Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
+[Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+Release-specific upgrade notices and short highlights live under
+[docs/release-notes/](docs/release-notes/). The release workflow injects the
+matching `docs/release-notes/<tag>.md` file into the GitHub Release body when a
+tag is published.
+
+## [1.2.0] - 2026-12-18
+
+### Added
+
+- **Streaming TTS and voice cloning on the `:7979` OpenAI router:**
+  `POST /v1/audio/speech`, `GET`/`POST /v1/audio/voices`, and
+  `DELETE /v1/audio/voices/{id}` with omitted-model auto-routing, active alias
+  and dormant hotswap routing, WAV/PCM/FLAC and `stream_format: "sse"`
+  pass-through, `X-Audio-Sample-Rate` / `X-Audio-Channels` preservation, and
+  multipart voice uploads. Capability metadata exposes `audio_speech` and
+  `mode: "audio_speech"`; Aurora and `chaldea top` show `TTS`/`Audio` badges;
+  the Command Builder emits `--audio-voices-dir`.
+- **vLLM-compatible `POST /tokenize` proxy:** root-level tokenizer passthrough
+  with router auth, raw `prompt` or chat `messages`, `return_token_strs` and
+  chat prompt options, explicit model/alias routing, sole-active-text
+  auto-selection, and no cold hotswap for dormant models.
+- **Helios GPU sleep and wake:** Control-scoped
+  `POST /api/groups/{name}/sleep` (`auto|1|2`, `timeout_seconds`) and
+  `POST /api/groups/{name}/wake` on `:7575`, with GB10 unified-memory level-2
+  selection, `flare_sleeping` / Orbit `sleeping` / `sleep_level` telemetry,
+  `SLEEPING` badges and controls in Aurora and `chaldea top`, Command Builder
+  `--sleep-on-idle`, `--sleep-on-idle-level`, and `--wake-on-request` flags,
+  and `[openai.hotswap].idle_unload_action = "sleep"`.
+- **Orbit fabric diagnostics:** opt-in read-only `chaldea doctor --fabric
+  [MODE]` (`ring|chain`, optionally with `proxy` and/or `switch-only`) and
+  `GET /api/doctor?fabric=...` for `flare orbit discover` / `check`; Chaldea
+  never passes `--write`.
+- **HyperFlare v0.7.5 metrics:** parse and display request/reserved KV-page
+  gauges, KV cache usage ratio, cached pinned/idle KV pages, and Linux
+  `process_*` series in `/api/metrics`, Aurora Overview, and `chaldea top`.
+- **Native Diffusers Ignition validation:** match `model_index.json`
+  `_class_name` against recipe checkpoint architectures and verify
+  per-request `timings` pass-through on the OpenAI router.
+- **Validated settings surface:** Admin-scoped `GET/POST /api/settings` and
+  Aurora **System → Settings** with a grouped `uplink.toml` whitelist
+  (OpenAI router/hotswap, notifications, Quiet Hours, UPS, retention, catalog
+  paths and editable recipe/core source tables, SSH telemetry, cluster
+  settings), type/range/enum validation, write-only secrets, redacted
+  responses, atomic `0600` writes plus `.bak`, audit entries naming only
+  changed keys, restart notices, and a test notification action.
+- **Comment-preserving `chaldea init` feature groups:** optional OpenAI Router
+  & Hotswap, Notifications, Quiet Hours, UPS, Flare Update, and Retention
+  groups with recommended defaults and overrides. Upgrades merge through
+  `toml_edit` without losing comments or formatting and keep the `0600`
+  `.bak`; `notify.token_env = "CHALDEA_NTFY_TOKEN"` is backed by `uplink.env`.
+- **Live persisted idle-unload override:** `POST /api/gateway/idle-unload`
+  stores `idle_unload_minutes` under `state/openai-idle-unload.json` (`0600`)
+  or clears it, applies on the next watchdog tick without restart, and is
+  exposed on the Models gateway bar.
+- **Aurora sidebar version badge:** shows the running Chaldea version and
+  highlights a mismatch between Aurora and Uplink with a tooltip.
+- **Companion tool self-updaters and links:** native `hf update` and
+  `astrolabe update` support with `uv`/`pipx`/`cargo` fallbacks, project
+  repository hyperlinks, and disabled upgrade actions when already current.
+- **Flare update log lifecycle:** finished `JOB #N LOGS` panes auto-collapse
+  five minutes after completion; `POST /api/flare-update/clear` and the Clear
+  button remove finished job logs while preserving the job id counter and
+  parity report.
+- **Catalog core update state:** FLARE core variants record downloaded commit
+  hashes and render green `up_to_date` or amber `update_available` states with
+  an Update action.
+- **Live Logs drawer Clear button.**
+- **Release-note injection:** the release workflow prepends
+  `docs/release-notes/<tag>.md` to generated GitHub Release notes.
+- **Path-migration warning in `chaldea update`:** post-update hints detect
+  legacy HyperFlare, FLARE-core, or ComfyUI paths in `uplink.toml`, persisted
+  Flare-update state, on-disk checkouts, or an outdated
+  `chaldea-flare-update` helper and print the new default locations with the
+  `chaldea doctor --fix` refresh step. `chaldea doctor` also reports a
+  `path_migration` check so first-hop upgrades surface the same warning.
+- **Release metadata guard:** CI and the release workflow verify matching
+  versions in `uplink/Cargo.toml`, `uplink/Cargo.lock`, and
+  `aurora/package.json`, a matching `CHANGELOG.md` section, and (on tags) a
+  matching `v<version>` tag plus non-empty `docs/release-notes/<tag>.md`.
+- **Aurora mock doctor parity:** `GET /api/doctor?fabric=...` now returns mock
+  `fabric-discover` / `fabric-check` rows when a fabric mode is requested.
+
+### Changed
+
+- **Default paths moved:** `[flare_update].core_dir` / `recipes_dir` /
+  `diffusion_recipes_dir` now default under `~/hyperflare/repos/` (was
+  `~/data/projects/`), `[catalog].cores_dir` defaults to
+  `~/hyperflare/flare-cores` (was `~/flare-cores`), and ComfyUI docs/examples
+  use `~/ComfyUI` (was `~/data/projects/ComfyUI`). See the v1.2.0 upgrade
+  notice for migration details.
+- **Core fingerprinting:** `model.safetensors.index.json` is stream-hashed in
+  full and validated with a streaming JSON parser; `.cache/huggingface`
+  metadata and lock entries no longer count toward completeness; cross-Spark
+  mismatch diagnostics include exact byte counts when rounded labels collide.
+- **Companion tool upgrades:** `hf` uses native `hf update` when the binary is
+  v2.0.0+ from the standalone installer, and `astrolabe` uses native
+  `astrolabe update` when v0.1.2+, falling back to existing package-manager
+  commands where applicable.
+- **Dependency updates:** `toml` 1.2, `sha2` 0.11.3, `rcgen` 0.14.12, `clap`
+  4.6.10, and `rustls-pki-types` 1.16.0 (with the config parser adapted to the
+  `toml` 1.2 deserializer).
+- **Test and mock maintainability:** the Aurora mock server and OpenAI router
+  tests are split into focused modules.
+
+### Fixed
+
+- Large NVFP4/MoE `model.safetensors.index.json` files no longer hit a 32 MiB
+  failure cap or trigger false `Incomplete` / `scan truncated` diagnostics.
+- Healthy cores whose `.cache/huggingface/download/` exceeds the entry scan
+  budget are no longer flagged incomplete; only `.incomplete` / `.part`
+  markers count.
+- Cross-Spark size mismatches no longer hide byte differences when GiB labels
+  round to the same value.
+
+### Upgrade notes
+
+v1.2.0 changes default HyperFlare, FLARE-core, and ComfyUI paths. Deployments
+that rely on the previous defaults must move directories or set explicit paths
+before upgrading. See [docs/release-notes/v1.2.0.md](docs/release-notes/v1.2.0.md)
+for the full table and migration guidance.
+
+## [1.1.1] - 2026-12-15
+
+### Added
+
+- **Models page favorites and compact rows:** persisted star/pin ordering and
+  a slim hidden-card row toggled with an eye button while keeping `:7979`
+  hotswap active.
+- **uPlot cursor tooltip:** cursor-following timestamp and per-series values on
+  all Aurora charts, with edge auto-flipping.
+- **Rich download progress:** active repository/revision/path header, parsed
+  files/percent/ETA/throughput progress bar, collapsible raw log, five-minute
+  post-completion visibility with manual dismiss, and an active-download pill.
+- **Catalog UX:** Hugging Face model-card hyperlinks, dismissible inspector
+  errors, and local NVMe core path resolution with steering-sidecar filtering
+  and an empty default Group Name.
+- **Better diagnostics:** cross-Spark mismatch reports resolve deployment
+  paths to parent model/core names and include per-node byte sizes.
+- **Companion tools upgrade state:** Upgrade buttons are hidden/disabled for
+  already-current tools.
+
+### Changed
+
+- Fleet HyperFlare updates can run while auxiliary services such as
+  `orca-server` are active; only running Flare models, active Ignition builds,
+  and benchmarks block them.
+- Matching upstream HyperFlare update URLs fetch from `origin` directly so
+  `git status` stays current instead of reporting ahead/behind drift.
+- Controller-only `hf download` / local `flare download` jobs no longer hold
+  `FleetLease` for their lifetime, keeping start/stop/switch/hotswap and
+  benchmarks available during downloads; `orbit push` and relocation still
+  hold the lease.
+- Raised the MoE `model.safetensors.index.json` metadata cap from 2 MiB to
+  32 MiB and stopped `.cache/huggingface/download/` metadata counts from
+  exceeding the scan budget.
+
+### Fixed
+
+- Overview hero card ignores stopped groups and follows the actively
+  starting/serving group during hotswap and switch.
+- Launch logs continue past `--detach` through `flare orbit attach` during
+  loading.
+- Hardened tool upgrade routes, download exclusion and race handling,
+  maintenance lease re-checks, Ignition active-download guards,
+  `chaldea-flare-update` refspec fetching, and helper origin tracking.
+- Service `log` paths reject traversal, non-absolute paths, and sensitive
+  credential/secret locations; HTTP service registration rejects `log`,
+  `start`, `stop`, and `pid_file` fields.
+- Self-update checks install ownership before fetching or merging while
+  preserving the up-to-date no-op path.
+- Aurora download progress parsing, single SSE stream, dismissal state, uPlot
+  tooltip coordinates/lifecycle, and mock parity corrected.
+- Aurora arm64 Docker builds run the SvelteKit stage on `BUILDPLATFORM` to
+  avoid a QEMU Rolldown deadlock.
+
+## [1.1.0] - 2026-12-14
+
+### Added
+
+- **CLI conveniences:** `chaldea restart`, `chaldea logs [-f] [-n N]`, and
+  `chaldea openai keygen [--write-env]`.
+- **OpenAI router controls:** `[openai].active_model_alias` for routing
+  background clients to the currently loaded model without triggering
+  hotswap, hotswap caller provenance (`client_ip`, `forwarded_for`,
+  `user_agent`, `path`) in logs and audit records, `[gateway_hook.header_envs]`
+  loaded from `uplink.env`, quieter routine `GET` request logs, and
+  serving-first `/v1/models` ordering.
+- **Expanded onboarding and diagnostics:** `chaldea init`, `chaldea doctor`,
+  and `chaldea config` cover `[openai]`, `[openai.hotswap]`,
+  `[[gateway_hook]]`, `[quiet_hours]`, `[ups]`, `[flare_update]`, and
+  `[[service]]`; generated systemd units bake in
+  `EnvironmentFile=-%h/.config/chaldea/uplink.env`; re-running `chaldea init`
+  preserves valid TLS certificates and directs operators to `chaldea restart`
+  plus Aurora CA refresh when rotating them.
+- **First-class `orca-server` management:** installed vs. latest release
+  detection, one-click upgrade, and existing stopped/restarted state handling.
+- **Aurora filtering, sorting, and pagination:** search, filter chips, sort
+  controls, and a reusable `PaginationBar` across Models, Catalog, and
+  Services.
+- **Continuous launch logs:** live `flare orbit attach` output during loading
+  until serving, failure, or cancellation.
+- **Live SSE streams and audit filters:** `/api/operation/stream`,
+  `/api/benchmark/stream`, `/api/audit/stream`, and category/event filtering
+  on `/api/audit`.
+- **Fleet operations:** on-demand `POST /api/cluster/purge`,
+  `POST /api/notify/test`, additional ntfy triggers (download complete/failed,
+  maintenance ready, debounced thermal throttling), ConnectX-7 RDMA link
+  state/speed in host telemetry, and `GET /api/cores/local`,
+  `POST /api/cores/remove`, `POST /api/cores/gc` for official Flare core-cache
+  cleanup.
+- **Maintenance UI polish:** four-Spark liveness strip, upgrade logs placed
+  below the active updater with auto-collapse and clear action, post-reboot
+  `boot_id` clearing of stale `needs_reboot`, verify defaults covering recipe
+  and diffusion SHAs, and collapsed repeated parity mismatch warnings.
+
+### Changed
+
+- Core fingerprinting handles HF Hub cache directories (`blobs`, `xet`, `tmp`)
+  and `models--<org>--repo/snapshots/<rev>/` with contained symlink
+  resolution and `.incomplete` blob detection.
+- Overview hero card excludes stopped groups and tracks the active group.
+
+### Fixed
+
+- HF cache symlink handling, `uplink.env` loading, detached `orca-server`
+  upgrade cleanup, and Aurora UI/mock parity.
+
+## [1.0.0] - 2026-12-14
+
+Initial public release.
+
+### Added
+
+- **Uplink (`chaldea` binary):** Axum HTTP/SSE API over HyperFlare Orbit with
+  health/readiness, cluster/groups/metrics, start/stop/switch/fleet-down,
+  operation status and cancellation, audit trail, scoped and expiring API
+  keys, native TLS, and native encrypted Orbit v7/v6 wire-protocol fallback
+  for stock upstream HyperFlare.
+- **Telemetry:** direct rank-0 `/v1/models` and Prometheus `/metrics`
+  scraping (step latency, MTP depths, CUDA graphs, prefix cache, dynamic
+  Engram/PLE and KV-codec metrics), local `/proc`/`hwmon`/NVML/RDMA sampling,
+  multiplexed SSH peer telemetry, NUT UPS monitoring, and the authenticated
+  `GET /api/metrics/prometheus` exporter.
+- **Unified `:7979` OpenAI router:** LLM completions/embeddings/responses,
+  diffusion `/v1/images/*`, async `/v1/videos*` with sticky rank-0 routing,
+  multipart I2V and HTTP `Range` streaming, multi-replica load balancing and
+  failover, on-demand dormant-model hotswap, persisted model registry, idle
+  auto-unload, and outbound gateway sync hooks.
+- **Topology-aware placement and auxiliary services:** ring/chain/switched
+  placement solver, multi-node services (`docker`, `systemd`, `command`,
+  `monitor`; `comfy`, `http`, `tcp` kinds), ComfyUI/full-stack control, and
+  on-demand `orca-server` TCP service support.
+- **Catalog, downloads, and Ignition builder:** static recipe parsing,
+  HF FLARE core discovery and inspector, two-tier cold/hot storage, allowlisted
+  `hf download` / `flare download` / `orbit push` jobs with SSE progress,
+  dry-run destructive-operation previews, and single-node, multi-node, and
+  parallel stacked Ignition core builds.
+- **Fleet maintenance, power, and backup:** parallel OS/firmware updates with
+  reboot gate and `boot_id` verification, two-stage Fleet HyperFlare updates
+  with parity verification, decoupled node/fleet reboot and shutdown, Quiet
+  Hours scheduling, UPS protection with Aurora server-side power controls,
+  `chaldea backup`/`restore`, Astrolabe benchmarks, and `ntfy` alerts.
+- **Aurora web cockpit:** SvelteKit 2 / Svelte 5 / Tailwind CSS v4 / uPlot
+  shell with single-admin auth, 9 Corona themes, responsive desktop/mobile
+  layouts, Docker Compose, and a built-in 4-Spark mock backend.
+- **`chaldea top`:** Corona-inspired terminal cockpit with multi-node cards,
+  interactive model switching, services modal, benchmarks, themes, and live
+  logs.
+- **Release tooling:** multi-arch release workflow with tarballs and
+  checksums, self-update support, and multi-arch Aurora container images.
+
+### Security
+
+- Redacted secrets and private paths in config, logs, and errors; enforced
+  `0700`/`0600` state and credential file modes; explicit route scope
+  classification; strict HTTP service registration boundaries; safe
+  subprocess/SSH argument handling; and RFC 5737 documentation addressing in
+  docs and tests.

@@ -46,7 +46,7 @@ export const GROUP_DEFS: MockGroupDef[] = [
 	{
 		name: 'ds41f',
 		model: 'DeepSeek-V4.1-Flash-1017',
-		core: '/home/operator/flare-cores/DeepSeek-V4.1-Flash-1017-FLARE',
+		core: '/home/operator/hyperflare/flare-cores/DeepSeek-V4.1-Flash-1017-FLARE',
 		nodes: ['spark-0', 'spark-1', 'spark-2', 'spark-3'],
 		port: 7777,
 		memUsedGib: 98.4,
@@ -60,7 +60,7 @@ export const GROUP_DEFS: MockGroupDef[] = [
 	{
 		name: 'qwen38-tp4',
 		model: 'Qwen3.8-235B-A22B-Instruct',
-		core: '/home/operator/flare-cores/Qwen3.8-235B-FLARE',
+		core: '/home/operator/hyperflare/flare-cores/Qwen3.8-235B-FLARE',
 		nodes: ['spark-0', 'spark-1', 'spark-2', 'spark-3'],
 		port: 7777,
 		memUsedGib: 89.2,
@@ -74,7 +74,7 @@ export const GROUP_DEFS: MockGroupDef[] = [
 	{
 		name: 'glm53f-tp2',
 		model: 'GLM-5.3-Flash',
-		core: '/home/operator/flare-cores/GLM-5.3-Flash-FLARE',
+		core: '/home/operator/hyperflare/flare-cores/GLM-5.3-Flash-FLARE',
 		nodes: ['spark-2', 'spark-3'],
 		port: 7778,
 		memUsedGib: 62.5,
@@ -88,7 +88,7 @@ export const GROUP_DEFS: MockGroupDef[] = [
 	{
 		name: 'qwen-tts',
 		model: 'Qwen3-TTS',
-		core: '/home/operator/flare-cores/Qwen3-TTS-FLARE',
+		core: '/home/operator/hyperflare/flare-cores/Qwen3-TTS-FLARE',
 		nodes: ['spark-0'],
 		port: 7779,
 		memUsedGib: 22.4,
@@ -256,27 +256,27 @@ export function buildMockCatalogInventory() {
 			]
 		},
 		local_cores_dir: {
-			path: '/home/operator/flare-cores',
+			path: '/home/operator/hyperflare/flare-cores',
 			items: [
 				{
 					dir_name: 'DeepSeek-V4.1-Flash-1017-FLARE',
-					path: '/home/operator/flare-cores/DeepSeek-V4.1-Flash-1017-FLARE',
+					path: '/home/operator/hyperflare/flare-cores/DeepSeek-V4.1-Flash-1017-FLARE',
 					bytes: Math.round(483 * GIB),
 					kind: 'flare_core',
 					repository: 'local-inference-lab/DeepSeek-V4.1-Flash-1017-FLARE',
 					revision: 'gb10',
 					promotable_core_path:
-						'/home/operator/flare-cores/DeepSeek-V4.1-Flash-1017-FLARE/model.safetensors'
+						'/home/operator/hyperflare/flare-cores/DeepSeek-V4.1-Flash-1017-FLARE/model.safetensors'
 				},
 				{
 					dir_name: 'Qwen3.8-235B-FLARE',
-					path: '/home/operator/flare-cores/Qwen3.8-235B-FLARE',
+					path: '/home/operator/hyperflare/flare-cores/Qwen3.8-235B-FLARE',
 					bytes: Math.round(218 * GIB),
 					kind: 'flare_core',
 					repository: 'local-inference-lab/Qwen3.8-235B-FLARE',
 					revision: 'gb10-tp4',
 					promotable_core_path:
-						'/home/operator/flare-cores/Qwen3.8-235B-FLARE/model.safetensors'
+						'/home/operator/hyperflare/flare-cores/Qwen3.8-235B-FLARE/model.safetensors'
 				}
 			]
 		},
@@ -389,7 +389,7 @@ export function buildMockCatalogCores() {
 	return {
 		cluster_platform: 'gb10',
 		cluster_gpus: 4,
-		cores_dir: '/home/operator/flare-cores',
+		cores_dir: '/home/operator/hyperflare/flare-cores',
 		flare_core_cache: '/home/operator/.cache/flare/cores',
 		disk_total_bytes: Math.round(3700 * GIB),
 		disk_free_bytes: Math.round(2116 * GIB),
