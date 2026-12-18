@@ -47,13 +47,33 @@ jobs:
           cache: pnpm
           cache-dependency-path: aurora/pnpm-lock.yaml
 
-      - name: Aurora check, test, and build
+      - name: Install dependencies
         working-directory: aurora
-        run: |
-          pnpm install --frozen-lockfile
-          pnpm check
-          pnpm test
-          pnpm build
+        run: pnpm install --frozen-lockfile
+
+      - name: Aurora unit tests
+        working-directory: aurora
+        run: pnpm test
+
+      - name: Svelte & TypeScript check
+        working-directory: aurora
+        run: pnpm check
+
+      - name: Formatting
+        working-directory: aurora
+        run: pnpm format:check
+
+      - name: Production build
+        working-directory: aurora
+        run: pnpm build
+
+      - name: Install Chromium for browser smoke test
+        working-directory: aurora
+        run: pnpm exec playwright install --with-deps chromium
+
+      - name: Browser smoke test
+        working-directory: aurora
+        run: pnpm test:e2e
 
   build-uplink:
     name: Build Uplink (${{ matrix.arch }})
