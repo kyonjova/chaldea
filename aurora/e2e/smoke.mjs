@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { createRequire } from 'node:module';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -13,9 +13,43 @@ const port = Number(process.env.AURORA_E2E_PORT || 5199);
 const externalBase = process.env.AURORA_E2E_BASE_URL?.trim();
 const baseUrl = externalBase || `http://127.0.0.1:${port}`;
 const dataDir = mkdtempSync(path.join(tmpdir(), 'chaldea-aurora-smoke-'));
+const chromiumHome = path.join(dataDir, 'chromium-home');
 
 let server;
 let browser;
+
+async function launchBrowser() {
+	mkdirSync(path.join(chromiumHome, '.config'), { recursive: true });
+	const candidates = [];
+	if (process.env.CHROMIUM_EXECUTABLE?.trim()) {
+		candidates.push({ executablePath: process.env.CHROMIUM_EXECUTABLE.trim() });
+	}
+	candidates.push({});
+	if (process.platform === 'linux') {
+		candidates.push({ executablePath: '/usr/bin/chromium' });
+		candidates.push({ executablePath: '/usr/lib/chromium/chromium' });
+	}
+	let firstError;
+	for (const candidate of candidates) {
+		try {
+			return await chromium.launch({
+				headless: true,
+				args: ['--no-sandbox'],
+				...candidate,
+				env: candidate.executablePath
+					? {
+							...process.env,
+							HOME: chromiumHome,
+							XDG_CONFIG_HOME: path.join(chromiumHome, '.config')
+						}
+					: process.env
+			});
+		} catch (error) {
+			firstError ??= error;
+		}
+	}
+	throw firstError;
+}
 
 async function waitForServer(url, timeoutMs = 30_000) {
 	const deadline = Date.now() + timeoutMs;
@@ -58,7 +92,7 @@ async function main() {
 		await waitForServer(baseUrl);
 	}
 
-	browser = await chromium.launch({ headless: true, args: ['--no-sandbox'] });
+	browser = await launchBrowser();
 	const context = await browser.newContext({ viewport: { width: 1440, height: 1000 } });
 	const page = await context.newPage();
 	const pageErrors = [];
