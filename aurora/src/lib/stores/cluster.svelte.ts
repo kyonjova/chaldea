@@ -7,6 +7,7 @@ import { visibleOperationLog, type OperationLogClear } from '$lib/operationLog';
 import {
 	consumeReplayLine,
 	finishReplay,
+	GROUP_LOG_MAX_LINES,
 	replayAnchor,
 	replayQuietDelay,
 	RECONNECT_MARKER
@@ -606,7 +607,8 @@ class ClusterStore {
 				: null;
 			return;
 		}
-		this.groupLogReplayAnchor = replayAnchor(this.groupLogLines);
+		const nextAnchor = replayAnchor(this.groupLogLines);
+		if (nextAnchor.length > 0) this.groupLogReplayAnchor = nextAnchor;
 		this.groupLogReplayBuffer = [];
 		this.groupLogReplayFirstLineAt = null;
 		this.groupLogReplayPending = false;
@@ -664,6 +666,11 @@ class ClusterStore {
 				this.logStream = null;
 			},
 			onError: () => {
+				if (this.groupLogReplayPending) {
+					this.clearGroupLogReplayTimer();
+					this.groupLogReplayBuffer = [];
+					this.groupLogReplayFirstLineAt = null;
+				}
 				this.logsConnected = false;
 			},
 			beforeReconnect: async () =>
@@ -686,7 +693,7 @@ class ClusterStore {
 	}
 
 	private appendGroupLogLine(line: string) {
-		this.groupLogLines = [...this.groupLogLines.slice(-499), line];
+		this.groupLogLines = [...this.groupLogLines.slice(-(GROUP_LOG_MAX_LINES - 1)), line];
 	}
 
 	private scheduleGroupLogReplayQuiet(now = Date.now()) {

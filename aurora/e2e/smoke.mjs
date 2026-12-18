@@ -20,19 +20,20 @@ let browser;
 
 async function launchBrowser() {
 	mkdirSync(path.join(chromiumHome, '.config'), { recursive: true });
-	const candidates = [];
-	if (process.env.CHROMIUM_EXECUTABLE?.trim()) {
-		candidates.push({ executablePath: process.env.CHROMIUM_EXECUTABLE.trim() });
-	}
-	candidates.push({});
-	if (process.platform === 'linux') {
-		candidates.push({ executablePath: '/usr/bin/chromium' });
-		candidates.push({ executablePath: '/usr/lib/chromium/chromium' });
-	}
-	let firstError;
+	const explicit = process.env.CHROMIUM_EXECUTABLE?.trim();
+	const candidates = explicit
+		? [{ executablePath: explicit }]
+		: process.platform === 'linux'
+			? [
+					{},
+					{ executablePath: '/usr/bin/chromium' },
+					{ executablePath: '/usr/lib/chromium/chromium' }
+				]
+			: [{}];
+	const errors = [];
 	for (const candidate of candidates) {
 		try {
-			return await chromium.launch({
+			const launched = await chromium.launch({
 				headless: true,
 				args: ['--no-sandbox'],
 				...candidate,
@@ -44,16 +45,28 @@ async function launchBrowser() {
 						}
 					: process.env
 			});
+			const label = candidate.executablePath ?? 'Playwright bundled Chromium';
+			console.log(`[smoke] browser: ${await launched.version()} (${label})`);
+			return launched;
 		} catch (error) {
-			firstError ??= error;
+			errors.push(error);
 		}
 	}
-	throw firstError;
+	if (explicit) throw errors[0];
+	throw new AggregateError(
+		errors,
+		'No Chromium browser could be launched (tried Playwright bundled browser and system paths)'
+	);
 }
 
 async function waitForServer(url, timeoutMs = 30_000) {
 	const deadline = Date.now() + timeoutMs;
 	while (Date.now() < deadline) {
+		if (server && (server.exitCode !== null || server.signalCode !== null)) {
+			throw new Error(
+				`Aurora dev server exited before becoming ready (code ${server.exitCode ?? server.signalCode})`
+			);
+		}
 		try {
 			const res = await fetch(url);
 			if (res.ok) return;
@@ -75,7 +88,8 @@ async function main() {
 				'--host',
 				'127.0.0.1',
 				'--port',
-				String(port)
+				String(port),
+				'--strictPort'
 			],
 			{
 				cwd: root,
@@ -165,27 +179,17 @@ async function main() {
 	});
 	assert.ok((disconnected.disconnected ?? 0) >= 1, 'mock should close the active group log stream');
 	await drawer.getByText('--- stream reconnected ---').waitFor({ timeout: 20_000 });
-	let liveLineVisible = false;
-	for (let attempt = 0; attempt < 12; attempt += 1) {
-		const liveLine = `[smoke] live output after reconnect ${attempt}`;
-		const appended = await page.evaluate(async (line) => {
-			const res = await fetch('/api/mock/logs/append', {
-				method: 'POST',
-				headers: { 'Content-Type': 'application/json' },
-				body: JSON.stringify({ group: 'ds41f', line })
-			});
-			return { status: res.status, body: await res.text() };
-		}, liveLine);
-		assert.equal(appended.status, 200, appended.body);
-		try {
-			await drawer.getByText(liveLine, { exact: false }).waitFor({ timeout: 250 });
-			liveLineVisible = true;
-			break;
-		} catch {
-			await new Promise((resolve) => setTimeout(resolve, 150));
-		}
-	}
-	assert.equal(liveLineVisible, true, 'fresh group log output must become visible after reconnect');
+	const liveLine = '[smoke] live output after reconnect';
+	const appended = await page.evaluate(async (line) => {
+		const res = await fetch('/api/mock/logs/append', {
+			method: 'POST',
+			headers: { 'Content-Type': 'application/json' },
+			body: JSON.stringify({ group: 'ds41f', line })
+		});
+		return { status: res.status, body: await res.text() };
+	}, liveLine);
+	assert.equal(appended.status, 200, appended.body);
+	await drawer.getByText(liveLine, { exact: false }).waitFor({ timeout: 5_000 });
 	assert.equal(
 		await drawer.getByText(/Flare Orbit launch/).count(),
 		0,

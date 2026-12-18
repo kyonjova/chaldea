@@ -36,8 +36,12 @@ pnpm test:e2e    # browser smoke test against the built-in mock dev server
 ```
 
 The browser smoke test starts `vite dev` with `AURORA_MOCK=1` and
-`AURORA_DISABLE_AUTH=1` on port `5199` (override with `AURORA_E2E_PORT`, or point
-`AURORA_E2E_BASE_URL` at an already-running mock server). It covers Settings form
+`AURORA_DISABLE_AUTH=1` on port `5199`. Override the port with `AURORA_E2E_PORT`
+when no other dev server is running for this checkout, or point
+`AURORA_E2E_BASE_URL` at an already-running mock server. Set
+`CHROMIUM_EXECUTABLE` to use a system Chromium instead of Playwright's download;
+without it the test falls back to `/usr/bin/chromium` or
+`/usr/lib/chromium/chromium` when available. The test covers Settings form
 validation/save, unified-memory sleep/wake controls, group-log Clear followed by
 an SSE reconnect (cleared lines stay hidden and new output appears), and finished
 Flare-update log auto-hide using the mock server.

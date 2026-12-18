@@ -79,6 +79,29 @@ fn edit_row_name(table: &Table) -> Option<&str> {
     table.get("name").and_then(Item::as_str)
 }
 
+fn copy_unpositioned(table: &Table) -> Table {
+    let mut copy = Table::new();
+    *copy.decor_mut() = table.decor().clone();
+    for (key, item) in table.iter() {
+        let Some((formatted, _)) = table.get_key_value(key) else {
+            continue;
+        };
+        let item = match item {
+            Item::Table(nested) => Item::Table(copy_unpositioned(nested)),
+            Item::ArrayOfTables(nested) => {
+                let mut copy = ArrayOfTables::new();
+                for table in nested.iter() {
+                    copy.push(copy_unpositioned(table));
+                }
+                Item::ArrayOfTables(copy)
+            }
+            other => other.clone(),
+        };
+        copy.insert_formatted(formatted, item);
+    }
+    copy
+}
+
 fn merge_array_of_tables(
     existing: &mut ArrayOfTables,
     original: &[toml::Value],
@@ -100,13 +123,7 @@ fn merge_array_of_tables(
             Some((old, doc)) => {
                 // Copy decor and formatted keys but not the document position, so rows render in
                 // array order rather than in the old document's position order.
-                let mut table = Table::new();
-                *table.decor_mut() = doc.decor().clone();
-                for (key, item) in doc.iter() {
-                    if let Some((formatted, _)) = doc.get_key_value(key) {
-                        table.insert_formatted(formatted, item.clone());
-                    }
-                }
+                let mut table = copy_unpositioned(doc);
                 merge_table(&mut table, old, new_row)?;
                 table
             }
@@ -313,5 +330,35 @@ mod tests {
         assert_eq!(parsed.config.catalog.recipes[0].branch, "main");
         assert_eq!(parsed.config.catalog.recipes[1].branch, "dev");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn copied_reused_rows_drop_nested_table_positions() {
+        let text = "[[thing]]\nname = \"a\"\n[thing.sub]\nv = 1\n\n\
+                    [[thing]]\nname = \"b\"\n[thing.sub]\nv = 2\n";
+        let document: DocumentMut = text.parse().unwrap();
+        let tables = document
+            .as_table()
+            .get("thing")
+            .and_then(Item::as_array_of_tables)
+            .unwrap();
+        let first = copy_unpositioned(tables.get(0).unwrap());
+        let second = copy_unpositioned(tables.get(1).unwrap());
+        let mut reordered = ArrayOfTables::new();
+        reordered.push(second);
+        reordered.push(first);
+        let mut output = DocumentMut::new();
+        output
+            .as_table_mut()
+            .insert("thing", Item::ArrayOfTables(reordered));
+        let rendered = output.to_string();
+        let parsed: toml::Table = rendered.parse().unwrap_or_else(|error| {
+            panic!("duplicate/misplaced nested table:\n{rendered}\n{error}")
+        });
+        let rows = parsed["thing"].as_array().unwrap();
+        assert_eq!(rows[0]["name"].as_str(), Some("b"));
+        assert_eq!(rows[0]["sub"]["v"].as_integer(), Some(2));
+        assert_eq!(rows[1]["name"].as_str(), Some("a"));
+        assert_eq!(rows[1]["sub"]["v"].as_integer(), Some(1));
     }
 }

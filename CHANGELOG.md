@@ -75,9 +75,9 @@ tag is published.
   an Update action.
 - **Live Logs drawer Clear button:** operation-log clearing uses the monotonic
   `log_seq` cursor; group/service reconnect filtering is best effort: after the
-  replay goes quiet (500 ms after its first line, capped at 3 s), lines up to
-  the last cleared lines are dropped; if those lines are no longer in the
-  replay, the replay is shown in full.
+  replay goes quiet (no new line for 500 ms, or at most 3 s after its first
+  line), lines up to the last cleared lines are dropped; if those lines are no
+  longer in the replay, the replay is shown in full.
 - **Release-note injection:** the release workflow prepends
   `docs/release-notes/<tag>.md` to generated GitHub Release notes.
 - **Path-migration warning in `chaldea update`:** post-update hints detect

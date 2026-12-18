@@ -171,14 +171,10 @@ pub(super) fn encode_hf_revision(rev: &str) -> String {
     rev.replace('%', "%25").replace('/', "%2F")
 }
 
-/// Classify a downloaded FLARE core variant against the remote branch commit.
-///
-/// `up_to_date` requires the recorded local commit to match the remote branch's
-/// `targetCommit`; a sidecar that only names the branch (legacy downloads) falls back to
-/// revision-name matching until HF's local-dir metadata supplies the commit hash.
-/// Classify a downloaded FLARE core variant against the remote branch commit, also reporting
-/// whether the result came from a commit comparison. `local_commit` must already be resolved
-/// from the sidecar or HF metadata.
+/// Classify a downloaded FLARE core variant against the remote branch commit and report whether
+/// the result came from a commit comparison. `local_commit` must already be resolved from the
+/// sidecar or HF metadata; without one, a sidecar that only names the branch falls back to
+/// revision-name matching.
 pub(super) fn classify_core_local_status(
     sidecar: Option<&DownloadSidecar>,
     branch: &str,

@@ -1,5 +1,6 @@
 export const RECONNECT_MARKER = '--- stream reconnected ---';
-export const GROUP_LOG_REPLAY_MAX_BUFFER = 200;
+export const GROUP_LOG_MAX_LINES = 500;
+export const GROUP_LOG_REPLAY_MAX_BUFFER = GROUP_LOG_MAX_LINES;
 export const GROUP_LOG_CLEAR_ANCHOR_LINES = 20;
 export const GROUP_LOG_REPLAY_QUIET_MS = 500;
 export const GROUP_LOG_REPLAY_MAX_QUIET_MS = 3000;

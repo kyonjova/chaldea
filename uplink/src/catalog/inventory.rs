@@ -186,9 +186,9 @@ pub(super) fn read_sidecar(dir: &Path) -> Option<DownloadSidecar> {
 /// Read the commit hash recorded by `hf download --local-dir` in
 /// `.cache/huggingface/download/**/*.metadata`. Bounded to the shared cache entry budget and a
 /// small depth limit so a large download cache cannot turn a status check into an unbounded
-/// scan. Returns a commit only
-/// when every observed metadata file agrees; disagreement, truncation, or malformed metadata
-/// yields `None` (unverified) instead of an arbitrary first entry.
+/// scan. Returns a commit only when every observed metadata file agrees; disagreement,
+/// truncation, or malformed metadata yields `None` (unverified) instead of an arbitrary first
+/// entry.
 pub(super) fn read_local_hf_commit(dir: &Path) -> Option<String> {
     const MAX_DEPTH: usize = 4;
     let download_dir = dir.join(".cache/huggingface/download");

@@ -55,13 +55,17 @@ test('reconnect replay drops the 200-line replay window before the cleared ancho
 
 test('reconnect replay keeps only a bounded rolling buffer while waiting for the quiet period', () => {
 	let buffer: string[] = [];
-	for (let index = 0; index < 500; index += 1) {
-		buffer = consumeReplayLine(buffer, `old-${index}`, 200);
-		assert.ok(buffer.length <= 200);
+	const total = GROUP_LOG_REPLAY_MAX_BUFFER + 100;
+	for (let index = 0; index < total; index += 1) {
+		buffer = consumeReplayLine(buffer, `old-${index}`);
+		assert.ok(buffer.length <= GROUP_LOG_REPLAY_MAX_BUFFER);
 	}
 	assert.deepEqual(
 		buffer,
-		Array.from({ length: 200 }, (_, index) => `old-${300 + index}`)
+		Array.from(
+			{ length: GROUP_LOG_REPLAY_MAX_BUFFER },
+			(_, index) => `old-${total - GROUP_LOG_REPLAY_MAX_BUFFER + index}`
+		)
 	);
 });
 

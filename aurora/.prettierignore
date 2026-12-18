@@ -30,7 +30,6 @@ src/lib/server/auth.ts
 src/lib/server/mock-command.ts
 src/lib/server/mock-http.ts
 src/lib/server/mock-quiet-hours.ts
-src/lib/server/mock-settings-fixture.json
 src/lib/server/nut.ts
 src/lib/server/power.test.ts
 src/lib/server/power.ts
