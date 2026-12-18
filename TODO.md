@@ -121,6 +121,12 @@ Fleet Maintenance + Doctor/Tools/Audit/Config, and `Dockerfile` +
       `X-Audio-Sample-Rate` / `X-Audio-Channels`, omitted-model and alias
       routing, `/v1/audio/voices` multipart upload/list/delete, and TTS/Audio
       badges in Aurora and `chaldea top`.
+- [ ] **HyperFlare Sleep & Wake (Flare `v0.7.6` / `#996`, `#977`):** On
+      physical Sparks verify level-2 `flare orbit sleep/wake` reclaims unified
+      memory and preserves CUDA graphs, sleep/level status reporting, manual
+      API/UI controls, `--wake-on-request`, `--sleep-on-idle` on an LLM core,
+      pure-diffusion manual sleep/wake, and rejection of level 1 and multi-host
+      async-transfer sleep.
 - [x] **Aurora `v1.0.0` Docker Deployment:** Pull public
       `ghcr.io/kyonjova/chaldea-aurora:1.0.0`, verify SvelteKit 3 production
       boot with explicit `ORIGIN` and updated `ca.crt` mount, and smoke-test
@@ -169,20 +175,37 @@ Fleet Maintenance + Doctor/Tools/Audit/Config, and `Dockerfile` +
         available and stays out of scope until upstream provides it.
 - [ ] **HyperFlare Sleep & Wake Integration (upstream `#996`, `#977`, `#1025`
       merged):**
-      - Expose Control-scoped `POST /api/groups/{name}/sleep` (optional
-        `level`/`timeout_seconds`; default level 2 on unified-memory Sparks,
-        level 1 on discrete GPUs) and `POST /api/groups/{name}/wake` on `:7575`,
-        backed by `flare orbit sleep/wake` and guarded by the existing control
+      - Expose Control-scoped `POST /api/groups/{name}/sleep` (`level`:
+        `auto|1|2`, `timeout_seconds`; default `auto` selects level 2 when any
+        target node is unified-memory and level 1 otherwise) and
+        `POST /api/groups/{name}/wake` on `:7575`, backed by
+        `flare orbit sleep/wake` and guarded by the existing control
         operation/lease path; never expose Sleep/Wake on `:7979`.
-      - Parse `flare_sleeping` plus Orbit `sleeping`/`sleep_level`; surface
-        `SLEEPING`/level badges and reclaimed/host-backup details in Aurora
+      - GB10 unified-memory behavior: level 1 is rejected by Helios because a
+        host-RAM backup shares the same physical DRAM; use level 2, which
+        unmaps fixed-address CUDA VMM physical backing (weights, KV/scratch,
+        codec buffers) while preserving CUDA context, fixed virtual addresses,
+        captured `CUgraphExec` instances, mapped host/RoCE buffers, and pinned
+        pools, then reloads local core files on wake without graph recapture.
+        Orbit permits single-host sleeping standby groups to share GPUs;
+        multi-host groups remain non-shareable holders, and multi-host
+        `Execution.async_transfers` cores reject sleep. Surface
+        `reclaimed_bytes`/`kept_mapped_bytes` from sleep outcomes in operation
+        logs/toasts.
+      - Parse `flare_sleeping` (Prometheus) plus Orbit `sleeping`/`sleep_level`
+        and keep sleeping groups as running-but-sleeping (not dormant); surface
+        `SLEEPING`/level badges and sleep/wake controls in Aurora
         Overview/Models and `chaldea top`.
       - Command Builder: add optional `--sleep-on-idle`,
-        `--sleep-on-idle-level`, and `--wake-on-request` flags (Flare rejects
-        idle-sleep flags on pure-diffusion cores).
-      - `[openai.hotswap]`: add a sleep alternative to idle stop with explicit
-        level and wake handling (prefer `--wake-on-request` or a Uplink-managed
-        wake before routing); define aux-service scope separately.
+        `--sleep-on-idle-level` (`auto|1|2`), and `--wake-on-request` flags
+        (Flare rejects idle-sleep flags on pure-diffusion cores).
+      - `[openai.hotswap]`: add `idle_unload_action = "stop" | "sleep"` (default
+        `stop`) and sleep level; skip already-sleeping groups and keep the
+        idle-return exemption. First pass requires `--wake-on-request` on
+        sleep-mode groups so Helios wakes on demand; Uplink-managed
+        wake-before-routing is a later option if that flag cannot be required.
+        Auxiliary services have no Helios sleep API and remain out of scope for
+        this action.
 - [ ] **Orbit Fabric Checks, v0.7.5 Metrics & Ignition Compatibility (upstream
       `#826`, `#978`, `#1002`, `#1005`, `#997`, `#1128` merged):**
       - Add opt-in read-only `flare orbit discover` and `flare orbit check`
