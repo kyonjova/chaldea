@@ -7,7 +7,7 @@
 use std::fs;
 use std::path::Path;
 
-use toml_edit::{Array, DocumentMut, InlineTable, Item, Table, Value as EditValue};
+use toml_edit::{Array, ArrayOfTables, DocumentMut, InlineTable, Item, Table, Value as EditValue};
 
 use super::*;
 use crate::config::{Config, ensure_private_dir_0700, write_atomic_bytes_0600};
@@ -44,11 +44,78 @@ fn edit_table(table: &toml::Table) -> Table {
     out
 }
 
+fn is_array_of_tables(items: &[toml::Value]) -> bool {
+    !items.is_empty()
+        && items
+            .iter()
+            .all(|item| matches!(item, toml::Value::Table(_)))
+}
+
+fn edit_array_of_tables(items: &[toml::Value]) -> ArrayOfTables {
+    let mut tables = ArrayOfTables::new();
+    for item in items {
+        if let toml::Value::Table(table) = item {
+            tables.push(edit_table(table));
+        }
+    }
+    tables
+}
+
 fn edit_item(value: &toml::Value) -> Item {
     match value {
         toml::Value::Table(table) => Item::Table(edit_table(table)),
+        toml::Value::Array(items) if is_array_of_tables(items) => {
+            Item::ArrayOfTables(edit_array_of_tables(items))
+        }
         _ => Item::Value(edit_value(value)),
     }
+}
+
+fn row_name(table: &toml::Table) -> Option<&str> {
+    table.get("name").and_then(toml::Value::as_str)
+}
+
+fn edit_row_name(table: &Table) -> Option<&str> {
+    table.get("name").and_then(Item::as_str)
+}
+
+fn merge_array_of_tables(
+    existing: &mut ArrayOfTables,
+    original: &[toml::Value],
+    updated: &[toml::Value],
+) -> Result<(), Failure> {
+    let mut next = ArrayOfTables::new();
+    for new_row in updated.iter().filter_map(toml::Value::as_table) {
+        let reused = row_name(new_row).and_then(|name| {
+            let old = original
+                .iter()
+                .filter_map(toml::Value::as_table)
+                .find(|old| row_name(old) == Some(name))?;
+            let doc = existing
+                .iter()
+                .find(|row| edit_row_name(row) == Some(name))?;
+            Some((old, doc))
+        });
+        let table = match reused {
+            Some((old, doc)) => {
+                // Copy decor and formatted keys but not the document position, so rows render in
+                // array order rather than in the old document's position order.
+                let mut table = Table::new();
+                *table.decor_mut() = doc.decor().clone();
+                for (key, item) in doc.iter() {
+                    if let Some((formatted, _)) = doc.get_key_value(key) {
+                        table.insert_formatted(formatted, item.clone());
+                    }
+                }
+                merge_table(&mut table, old, new_row)?;
+                table
+            }
+            None => edit_table(new_row),
+        };
+        next.push(table);
+    }
+    *existing = next;
+    Ok(())
 }
 
 fn merge_table(
@@ -74,6 +141,17 @@ fn merge_table(
                     table.insert(key, Item::Table(edit_table(new_table)));
                 }
             }
+            (Some(toml::Value::Array(old_items)), toml::Value::Array(new_items))
+                if old_items != new_items
+                    && is_array_of_tables(old_items)
+                    && is_array_of_tables(new_items) =>
+            {
+                if let Some(tables) = table.get_mut(key).and_then(Item::as_array_of_tables_mut) {
+                    merge_array_of_tables(tables, old_items, new_items)?;
+                } else {
+                    table.insert(key, Item::ArrayOfTables(edit_array_of_tables(new_items)));
+                }
+            }
             (previous, _next) if previous == Some(new_value) => {}
             _ => {
                 table.insert(key, edit_item(new_value));
@@ -84,7 +162,7 @@ fn merge_table(
 }
 
 /// Parse the current `uplink.toml` into a plain table (for diffing against prompt mutations).
-pub(super) fn load_table(config_dir: &Path) -> Result<toml::Table, Failure> {
+pub(crate) fn load_table(config_dir: &Path) -> Result<toml::Table, Failure> {
     let path = config_dir.join("uplink.toml");
     let text = fs::read_to_string(&path)
         .map_err(|error| format!("cannot read {}: {error}", path.display()))?;
@@ -95,7 +173,7 @@ pub(super) fn load_table(config_dir: &Path) -> Result<toml::Table, Failure> {
 /// Apply `original -> updated` to the existing document while preserving comments and formatting,
 /// validate the rendered result strictly enough to reject unknown field types, back up the
 /// previous file, and write the result atomically with mode `0600`.
-pub(super) fn save_with_comments(
+pub(crate) fn save_with_comments(
     config_dir: &Path,
     original: &toml::Table,
     updated: &toml::Table,
@@ -180,6 +258,60 @@ mod tests {
             std::fs::metadata(&backup).unwrap().permissions().mode() & 0o777,
             0o600
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn preserves_commented_arrays_of_tables_when_one_row_changes() {
+        let dir = std::env::temp_dir().join(format!(
+            "chaldea-config-doc-aot-{}-{}",
+            std::process::id(),
+            crate::util::now_millis()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("uplink.toml");
+        let original_text = "# top-level comment\n\
+            schema_version = 1\n\
+            \n\
+            # recipe sources\n\
+            [[catalog.recipes]]\n\
+            # main source comment\n\
+            name = \"main\"\n\
+            repo = \"local-inference-lab/hyperflare-recipes\"\n\
+            branch = \"main\"\n\
+            \n\
+            [[catalog.recipes]]\n\
+            # fork row comment\n\
+            name = \"fork\"\n\
+            local_path = \"/srv/recipes\"\n\
+            branch = \"main\"\n";
+        std::fs::write(&path, original_text).unwrap();
+        let original: toml::Table = original_text.parse().unwrap();
+        let mut updated = original.clone();
+        let recipes = updated
+            .get_mut("catalog")
+            .and_then(toml::Value::as_table_mut)
+            .and_then(|catalog| catalog.get_mut("recipes"))
+            .and_then(toml::Value::as_array_mut)
+            .unwrap();
+        recipes[1]
+            .as_table_mut()
+            .unwrap()
+            .insert("branch".into(), toml::Value::String("dev".into()));
+        save_with_comments(&dir, &original, &updated, true).unwrap();
+        let rendered = std::fs::read_to_string(&path).unwrap();
+        assert!(rendered.contains("# top-level comment"), "{rendered}");
+        assert!(rendered.contains("# recipe sources"), "{rendered}");
+        assert!(rendered.contains("# main source comment"), "{rendered}");
+        assert!(rendered.contains("# fork row comment"), "{rendered}");
+        assert!(
+            rendered.matches("[[catalog.recipes]]").count() == 2,
+            "{rendered}"
+        );
+        assert!(!rendered.contains("recipes = ["), "{rendered}");
+        let parsed = Config::parse_str(&rendered).unwrap();
+        assert_eq!(parsed.config.catalog.recipes[0].branch, "main");
+        assert_eq!(parsed.config.catalog.recipes[1].branch, "dev");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

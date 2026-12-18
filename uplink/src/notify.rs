@@ -174,18 +174,29 @@ mod tests {
     #[test]
     fn effective_token_uses_configured_env_and_direct_token_precedence() {
         let name = "CHALDEA_TEST_NTFY_TOKEN_ENV";
-        unsafe { std::env::set_var(name, "env-token") };
+        let lookup = |variable: &str| {
+            if variable == name {
+                Some("env-token".to_owned())
+            } else {
+                None
+            }
+        };
         let cfg = NotifyConfig {
             token_env: Some(name.into()),
             ..NotifyConfig::default()
         };
-        assert_eq!(cfg.effective_token().as_deref(), Some("env-token"));
+        assert_eq!(
+            cfg.effective_token_with(lookup).as_deref(),
+            Some("env-token")
+        );
         let direct = NotifyConfig {
             token: Some("direct-token".into()),
             token_env: Some(name.into()),
             ..NotifyConfig::default()
         };
-        assert_eq!(direct.effective_token().as_deref(), Some("direct-token"));
-        unsafe { std::env::remove_var(name) };
+        assert_eq!(
+            direct.effective_token_with(lookup).as_deref(),
+            Some("direct-token")
+        );
     }
 }

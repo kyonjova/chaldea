@@ -676,6 +676,14 @@ impl Default for NotifyConfig {
 impl NotifyConfig {
     /// Resolve the effective ntfy Bearer token from `token` or the configured environment variable.
     pub fn effective_token(&self) -> Option<String> {
+        self.effective_token_with(|name| std::env::var(name).ok())
+    }
+
+    /// Like [`Self::effective_token`] but with an injected environment lookup (for deterministic tests).
+    pub fn effective_token_with<F>(&self, env_lookup: F) -> Option<String>
+    where
+        F: Fn(&str) -> Option<String>,
+    {
         if let Some(token) = self
             .token
             .as_deref()
@@ -688,8 +696,7 @@ impl NotifyConfig {
         if !crate::util::is_valid_env_var_name(name) {
             return None;
         }
-        std::env::var(name)
-            .ok()
+        env_lookup(name)
             .map(|value| value.trim().to_owned())
             .filter(|value| !value.is_empty())
     }

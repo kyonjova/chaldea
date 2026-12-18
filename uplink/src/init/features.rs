@@ -151,14 +151,20 @@ fn parse_u16(raw: &str, fallback: u16) -> u16 {
 }
 
 fn ensure_openai_key(config_dir: &Path, ask: bool) -> Result<bool, Failure> {
+    ensure_openai_key_with_env(config_dir, ask, std::env::var(OPENAI_KEY_ENV).ok())
+}
+
+fn ensure_openai_key_with_env(
+    config_dir: &Path,
+    ask: bool,
+    env_key: Option<String>,
+) -> Result<bool, Failure> {
     let env_path = config_dir.join("uplink.env");
     let existing = crate::cli::parse_uplink_env_file(&env_path)
         .entries
         .iter()
         .any(|(key, value)| key == OPENAI_KEY_ENV && !value.is_empty())
-        || std::env::var(OPENAI_KEY_ENV)
-            .ok()
-            .is_some_and(|value| !value.trim().is_empty());
+        || env_key.is_some_and(|value| !value.trim().is_empty());
     if existing {
         println!("  Keeping existing {OPENAI_KEY_ENV} from uplink.env/environment.");
         return Ok(false);
@@ -209,7 +215,21 @@ fn openai_recommended_table(
     disc: &EnvironmentDiscovery,
     existing_cfg: &Config,
 ) -> Result<toml::Table, Failure> {
-    ensure_openai_key(config_dir, false)?;
+    openai_recommended_table_with_env(
+        config_dir,
+        disc,
+        existing_cfg,
+        std::env::var(OPENAI_KEY_ENV).ok(),
+    )
+}
+
+fn openai_recommended_table_with_env(
+    config_dir: &Path,
+    disc: &EnvironmentDiscovery,
+    existing_cfg: &Config,
+    env_key: Option<String>,
+) -> Result<toml::Table, Failure> {
+    ensure_openai_key_with_env(config_dir, false, env_key)?;
     let listen = "0.0.0.0:7979";
     let mut openai = toml::Table::new();
     openai.insert("enabled".into(), toml::Value::Boolean(true));
@@ -1068,7 +1088,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let disc = super::super::discover::discover_environment(None, None);
         let existing = Config::default();
-        let openai = openai_recommended_table(&dir, &disc, &existing).unwrap();
+        let openai = openai_recommended_table_with_env(&dir, &disc, &existing, None).unwrap();
         let quiet = recommended_quiet_hours().normalize_and_validate().unwrap();
         let ups = recommended_ups();
         assert!(crate::ups::UpsConfig::is_valid_ups_name(&ups.ups_name));

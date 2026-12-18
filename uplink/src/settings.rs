@@ -11,9 +11,7 @@ use std::path::Path;
 
 use serde_json::{Value, json};
 
-use crate::config::{
-    CURRENT_SCHEMA_VERSION, Config, ensure_private_dir_0700, write_atomic_bytes_0600,
-};
+use crate::config::{CURRENT_SCHEMA_VERSION, Config};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SettingsErrorKind {
@@ -64,11 +62,12 @@ pub enum SettingsKind {
     Int { min: i64, max: i64 },
     String { format: StringFormat },
     OptionalString,
+    OptionalAbsolutePath,
     StringList,
     StringMap,
     Enum(&'static [&'static str]),
     Secret { format: StringFormat },
-    TableList,
+    TableList(&'static TableListSchema),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -78,7 +77,8 @@ enum TableColumnKind {
     TriStateBool,
 }
 
-struct TableColumn {
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct TableColumn {
     key: &'static str,
     label: &'static str,
     help: &'static str,
@@ -87,9 +87,17 @@ struct TableColumn {
     default: Option<&'static str>,
 }
 
-struct TableListSchema {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TableRowRule {
+    RecipeSource,
+    CoreSource,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct TableListSchema {
     columns: &'static [TableColumn],
     max_items: usize,
+    row_rule: TableRowRule,
 }
 
 static RECIPE_SOURCE_COLUMNS: &[TableColumn] = &[
@@ -138,6 +146,7 @@ static RECIPE_SOURCE_COLUMNS: &[TableColumn] = &[
 static RECIPE_SOURCES_SCHEMA: TableListSchema = TableListSchema {
     columns: RECIPE_SOURCE_COLUMNS,
     max_items: 64,
+    row_rule: TableRowRule::RecipeSource,
 };
 
 static CORE_SOURCE_COLUMNS: &[TableColumn] = &[
@@ -170,6 +179,7 @@ static CORE_SOURCE_COLUMNS: &[TableColumn] = &[
 static CORE_SOURCES_SCHEMA: TableListSchema = TableListSchema {
     columns: CORE_SOURCE_COLUMNS,
     max_items: 64,
+    row_rule: TableRowRule::CoreSource,
 };
 
 #[derive(Clone, Copy, Debug)]
@@ -189,15 +199,7 @@ const fn text(format: StringFormat) -> SettingsKind {
     SettingsKind::String { format }
 }
 
-fn table_schema(field: &SettingsField) -> Option<&'static TableListSchema> {
-    match field.key {
-        "catalog.recipes" => Some(&RECIPE_SOURCES_SCHEMA),
-        "catalog.cores" => Some(&CORE_SOURCES_SCHEMA),
-        _ => None,
-    }
-}
-
-const ON_OFF: &[&str] = &["stop", "sleep"];
+const IDLE_UNLOAD_ACTIONS: &[&str] = &["stop", "sleep"];
 const SLEEP_LEVELS: &[&str] = &["auto", "1", "2"];
 const RESUME_MODES: &[&str] = &["none", "last_running", "saved_groups"];
 const UPS_RESTORE_MODES: &[&str] = &["stay_idle", "resume_last"];
@@ -253,13 +255,6 @@ const FIELDS: &[SettingsField] = &[
         kind: SettingsKind::Secret {
             format: StringFormat::Any,
         },
-    },
-    SettingsField {
-        key: "notify.token_env",
-        group: "Notifications",
-        label: "ntfy token env var",
-        help: "Optional uplink.env variable containing the ntfy bearer token (for example CHALDEA_NTFY_TOKEN).",
-        kind: SettingsKind::OptionalString,
     },
     SettingsField {
         key: "notify.on_start_failure",
@@ -468,7 +463,7 @@ const FIELDS: &[SettingsField] = &[
         key: "openai.hotswap.idle_unload_minutes",
         group: "Hotswap & Idle",
         label: "Idle unload (minutes)",
-        help: "Zero disables standalone per-group idle auto-unload; 30 is the default override.",
+        help: "Zero disables standalone per-group idle auto-unload; 30 is the default. A live Models override (state/openai-idle-unload.json) takes precedence.",
         kind: int(0, 10_080),
     },
     SettingsField {
@@ -476,7 +471,7 @@ const FIELDS: &[SettingsField] = &[
         group: "Hotswap & Idle",
         label: "Idle unload action",
         help: "Stop the group, or put it into Helios GPU sleep (requires --wake-on-request).",
-        kind: SettingsKind::Enum(ON_OFF),
+        kind: SettingsKind::Enum(IDLE_UNLOAD_ACTIONS),
     },
     SettingsField {
         key: "openai.hotswap.idle_unload_sleep_level",
@@ -700,14 +695,7 @@ const FIELDS: &[SettingsField] = &[
         group: "Catalog",
         label: "Cores directory",
         help: "Optional absolute local core directory; empty uses the default.",
-        kind: SettingsKind::OptionalString,
-    },
-    SettingsField {
-        key: "catalog.hf_program",
-        group: "Catalog",
-        label: "hf executable",
-        help: "Path or name of the Hugging Face CLI helper.",
-        kind: text(StringFormat::Any),
+        kind: SettingsKind::OptionalAbsolutePath,
     },
     SettingsField {
         key: "catalog.cache_ttl_seconds",
@@ -728,14 +716,14 @@ const FIELDS: &[SettingsField] = &[
         group: "Catalog",
         label: "Recipe sources",
         help: "Recipe repositories or local checkouts. Baseline sources (default: first source or `main`) define the diff baseline for fork entries.",
-        kind: SettingsKind::TableList,
+        kind: SettingsKind::TableList(&RECIPE_SOURCES_SCHEMA),
     },
     SettingsField {
         key: "catalog.cores",
         group: "Catalog",
         label: "Core sources",
         help: "Hugging Face orgs or explicit `owner/repo` entries scanned for `*-FLARE` cores.",
-        kind: SettingsKind::TableList,
+        kind: SettingsKind::TableList(&CORE_SOURCES_SCHEMA),
     },
     SettingsField {
         key: "ssh.enabled",
@@ -763,7 +751,7 @@ const FIELDS: &[SettingsField] = &[
         group: "SSH Telemetry",
         label: "Orbit config path",
         help: "Optional absolute path to orbit.toml for node address resolution.",
-        kind: SettingsKind::OptionalString,
+        kind: SettingsKind::OptionalAbsolutePath,
     },
     SettingsField {
         key: "ssh.nodes",
@@ -784,11 +772,12 @@ fn kind_name(kind: SettingsKind) -> &'static str {
         SettingsKind::Int { .. } => "int",
         SettingsKind::String { .. } => "string",
         SettingsKind::OptionalString => "optional_string",
+        SettingsKind::OptionalAbsolutePath => "optional_string",
         SettingsKind::StringList => "string_list",
         SettingsKind::StringMap => "string_map",
         SettingsKind::Enum(_) => "enum",
         SettingsKind::Secret { .. } => "secret",
-        SettingsKind::TableList => "table_list",
+        SettingsKind::TableList(_) => "table_list",
     }
 }
 
@@ -1010,8 +999,8 @@ fn table_list_toml(
                 field.label
             )));
         }
-        match field.key {
-            "catalog.recipes"
+        match schema.row_rule {
+            TableRowRule::RecipeSource
                 if !table.contains_key("repo") && !table.contains_key("local_path") =>
             {
                 return Err(SettingsError::bad(format!(
@@ -1020,7 +1009,9 @@ fn table_list_toml(
                     index + 1
                 )));
             }
-            "catalog.cores" if !table.contains_key("org") && !table.contains_key("repo") => {
+            TableRowRule::CoreSource
+                if !table.contains_key("org") && !table.contains_key("repo") =>
+            {
                 return Err(SettingsError::bad(format!(
                     "{} item {} ('{name}') must set org or repo",
                     field.label,
@@ -1078,6 +1069,25 @@ fn toml_for_value(
                     Ok(Some(toml::Value::String(clean_optional_text(
                         trimmed,
                         field.label,
+                    )?)))
+                }
+            }
+        }
+        SettingsKind::OptionalAbsolutePath => {
+            if value.is_null() {
+                Ok(None)
+            } else {
+                let raw = value.as_str().ok_or_else(|| {
+                    SettingsError::bad(format!("{} must be a string or null", field.label))
+                })?;
+                let trimmed = raw.trim();
+                if trimmed.is_empty() {
+                    Ok(None)
+                } else {
+                    Ok(Some(toml::Value::String(validate_string(
+                        field,
+                        StringFormat::AbsolutePath,
+                        trimmed,
                     )?)))
                 }
             }
@@ -1148,12 +1158,7 @@ fn toml_for_value(
                 field, format, raw,
             )?)))
         }
-        SettingsKind::TableList => {
-            let schema = table_schema(field).ok_or_else(|| {
-                SettingsError::internal(format!("{} has no table schema", field.key))
-            })?;
-            table_list_toml(field, schema, value)
-        }
+        SettingsKind::TableList(schema) => table_list_toml(field, schema, value),
     }
 }
 
@@ -1291,7 +1296,6 @@ fn current_values(config: &Config) -> BTreeMap<String, Value> {
         json!(hotswap.max_loaded_groups),
     );
     let notify = &config.notify;
-    values.insert("notify.token_env".into(), json!(notify.token_env));
     values.insert(
         "notify.on_start_failure".into(),
         json!(notify.on_start_failure),
@@ -1327,7 +1331,6 @@ fn current_values(config: &Config) -> BTreeMap<String, Value> {
     let catalog = &config.catalog;
     values.insert("catalog.models_dir".into(), json!(catalog.models_dir));
     values.insert("catalog.cores_dir".into(), json!(catalog.cores_dir));
-    values.insert("catalog.hf_program".into(), json!(catalog.hf_program));
     values.insert(
         "catalog.cache_ttl_seconds".into(),
         json!(catalog.cache_ttl_seconds),
@@ -1484,34 +1487,35 @@ fn build_view(config_dir: &Path, config: &Config, raw: &toml::Table, warnings: &
                                 out["format"] = json!(format);
                             }
                         }
+                        SettingsKind::OptionalAbsolutePath => {
+                            out["format"] = json!("absolute_path");
+                        }
                         SettingsKind::Secret { format } => {
                             if let Some(format) = string_format_name(format) {
                                 out["format"] = json!(format);
                             }
                         }
-                        SettingsKind::TableList => {
-                            if let Some(schema) = table_schema(field) {
-                                let columns: Vec<Value> = schema
-                                    .columns
-                                    .iter()
-                                    .map(|column| {
-                                        json!({
-                                            "key": column.key,
-                                            "label": column.label,
-                                            "help": column.help,
-                                            "kind": match column.kind {
-                                                TableColumnKind::Text => "text",
-                                                TableColumnKind::OptionalText => "optional_text",
-                                                TableColumnKind::TriStateBool => "tri_state_bool",
-                                            },
-                                            "required": column.required,
-                                            "default": column.default,
-                                        })
+                        SettingsKind::TableList(schema) => {
+                            let columns: Vec<Value> = schema
+                                .columns
+                                .iter()
+                                .map(|column| {
+                                    json!({
+                                        "key": column.key,
+                                        "label": column.label,
+                                        "help": column.help,
+                                        "kind": match column.kind {
+                                            TableColumnKind::Text => "text",
+                                            TableColumnKind::OptionalText => "optional_text",
+                                            TableColumnKind::TriStateBool => "tri_state_bool",
+                                        },
+                                        "required": column.required,
+                                        "default": column.default,
                                     })
-                                    .collect();
-                                out["columns"] = Value::Array(columns);
-                                out["max_items"] = json!(schema.max_items);
-                            }
+                                })
+                                .collect();
+                            out["columns"] = Value::Array(columns);
+                            out["max_items"] = json!(schema.max_items);
                         }
                         _ => {}
                     }
@@ -1557,6 +1561,7 @@ pub fn update_settings(
     }
     let path = config_dir.join("uplink.toml");
     let mut table = read_table(&path)?;
+    let original = table.clone();
     if !table.contains_key("schema_version") {
         table.insert(
             "schema_version".into(),
@@ -1589,21 +1594,12 @@ pub fn update_settings(
     }
     let rendered = toml::to_string_pretty(&table)
         .map_err(|error| SettingsError::internal(format!("cannot serialize settings: {error}")))?;
-    let report = Config::parse_str(&rendered)
+    Config::parse_str(&rendered)
         .map_err(|error| SettingsError::bad(format!("settings failed validation: {error}")))?;
-    ensure_private_dir_0700(config_dir).map_err(|error| {
-        SettingsError::internal(format!("cannot prepare {}: {error}", config_dir.display()))
-    })?;
-    if path.exists() {
-        let backup = config_dir.join("uplink.toml.bak");
-        if let Ok(old) = std::fs::read(&path) {
-            write_atomic_bytes_0600(&backup, &old).map_err(|error| {
-                SettingsError::internal(format!("cannot back up {}: {error}", backup.display()))
-            })?;
-        }
-    }
-    write_atomic_bytes_0600(&path, rendered.as_bytes()).map_err(|error| {
-        SettingsError::internal(format!("cannot write {}: {error}", path.display()))
+    crate::init::config_doc::save_with_comments(config_dir, &original, &table, true)
+        .map_err(|error| SettingsError::internal(format!("cannot save settings: {error}")))?;
+    let report = Config::load_with_report(config_dir).map_err(|error| {
+        SettingsError::internal(format!("cannot reload saved settings: {error}"))
     })?;
     let raw = read_table(&path)?;
     Ok(SettingsUpdate {
@@ -1745,6 +1741,8 @@ enabled = false
         let before = std::fs::read_to_string(&path).unwrap();
         for (key, value) in [
             ("notify.unknown", json!("secret")),
+            ("notify.token_env", json!("CHALDEA_NTFY_TOKEN")),
+            ("catalog.hf_program", json!("/usr/local/bin/hf")),
             ("notify.ntfy_url", json!("ftp://invalid")),
             ("openai.listen", json!("0.0.0.0:7979")),
             ("openai.enabled", json!("yes")),
@@ -1752,6 +1750,8 @@ enabled = false
             ("openai.hotswap.idle_unload_action", json!("pause")),
             ("openai.listen", json!("not-an-address")),
             ("quiet_hours.start_time", json!("25:00")),
+            ("catalog.cores_dir", json!("relative/cores")),
+            ("ssh.orbit_config", json!("~/orbit.toml")),
             ("listen", json!(null)),
         ] {
             let changes = BTreeMap::from([(key.to_owned(), value)]);
@@ -1760,6 +1760,119 @@ enabled = false
         }
         assert_eq!(std::fs::read_to_string(&path).unwrap(), before);
         assert!(!dir.join("uplink.toml.bak").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn settings_view_omits_config_only_executable_and_env_selectors() {
+        let dir = temp_dir("config-only-view");
+        std::fs::write(dir.join("uplink.toml"), "schema_version = 1\n").unwrap();
+        let view = read_settings(&dir).unwrap();
+        let keys: Vec<&str> = view["groups"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .flat_map(|group| group["fields"].as_array().unwrap())
+            .filter_map(|field| field["key"].as_str())
+            .collect();
+        assert!(!keys.contains(&"notify.token_env"));
+        assert!(!keys.contains(&"catalog.hf_program"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn update_settings_preserves_comments_unknown_keys_and_backup() {
+        let dir = temp_dir("comments");
+        let path = dir.join("uplink.toml");
+        let original = "# operator note: keep this comment\n\
+                        schema_version = 1\n\
+                        # keep this too\n\
+                        [catalog]\n\
+                        cores_dir = \"/mnt/custom-cores\"\n\
+                        [unknown_extension]\n\
+                        keep = \"yes\"\n";
+        std::fs::write(&path, original).unwrap();
+        let changes = BTreeMap::from([
+            (
+                "notify.ntfy_url".to_owned(),
+                json!("http://192.0.2.10:8080/chaldea"),
+            ),
+            ("catalog.cores_dir".to_owned(), json!("/mnt/custom-cores")),
+        ]);
+        update_settings(&dir, &changes).unwrap();
+        let updated = std::fs::read_to_string(&path).unwrap();
+        assert!(
+            updated.contains("# operator note: keep this comment"),
+            "{updated}"
+        );
+        assert!(updated.contains("# keep this too"), "{updated}");
+        assert!(updated.contains("keep = \"yes\""), "{updated}");
+        assert!(dir.join("uplink.toml.bak").exists());
+
+        let second = BTreeMap::from([("openai.require_auth".to_owned(), json!(false))]);
+        update_settings(&dir, &second).unwrap();
+        let updated = std::fs::read_to_string(&path).unwrap();
+        assert!(
+            updated.contains("# operator note: keep this comment"),
+            "{updated}"
+        );
+        assert!(updated.contains("keep = \"yes\""), "{updated}");
+        assert!(updated.contains("require_auth = false"), "{updated}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn update_settings_preserves_catalog_source_reordering_and_row_comments() {
+        let dir = temp_dir("reorder-sources");
+        let path = dir.join("uplink.toml");
+        std::fs::write(
+            &path,
+            "# recipe sources\n\
+             schema_version = 1\n\
+             [[catalog.recipes]]\n\
+             # main source comment\n\
+             name = \"main\"\n\
+             repo = \"local-inference-lab/hyperflare-recipes\"\n\
+             branch = \"main\"\n\
+             [[catalog.recipes]]\n\
+             # fork row comment\n\
+             name = \"fork\"\n\
+             local_path = \"/srv/recipes\"\n\
+             branch = \"main\"\n",
+        )
+        .unwrap();
+        let changed = BTreeMap::from([(
+            "catalog.recipes".to_owned(),
+            json!([
+                {
+                    "name": "fork",
+                    "repo": null,
+                    "branch": "dev",
+                    "local_path": "/srv/recipes",
+                    "baseline": null
+                },
+                {
+                    "name": "main",
+                    "repo": "local-inference-lab/hyperflare-recipes",
+                    "branch": "main",
+                    "local_path": null,
+                    "baseline": null
+                }
+            ]),
+        )]);
+        let update = update_settings(&dir, &changed).unwrap();
+        assert_eq!(update.changed_keys, vec!["catalog.recipes"]);
+        let rendered = std::fs::read_to_string(&path).unwrap();
+        assert!(rendered.contains("# main source comment"), "{rendered}");
+        assert!(rendered.contains("# fork row comment"), "{rendered}");
+        let fork_at = rendered.find("name = \"fork\"").unwrap();
+        let main_at = rendered.find("name = \"main\"").unwrap();
+        assert!(fork_at < main_at, "row order not saved:\n{rendered}");
+        let parsed = Config::load(&dir).unwrap();
+        assert_eq!(parsed.catalog.recipes[0].name, "fork");
+        assert_eq!(parsed.catalog.recipes[0].branch, "dev");
+        assert_eq!(parsed.catalog.recipes[1].name, "main");
+        assert_eq!(parsed.catalog.recipes[1].branch, "main");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1868,6 +1981,26 @@ enabled = false
             assert_eq!(error.kind, SettingsErrorKind::BadRequest, "{key}: {error}");
         }
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn aurora_mock_settings_fixture_matches_exported_view() {
+        let dir = temp_dir("fixture-parity");
+        std::fs::write(dir.join("uplink.toml"), "schema_version = 1\n").unwrap();
+        let live = read_settings(&dir).unwrap();
+        let fixture: Value = serde_json::from_str(include_str!(
+            "../../aurora/src/lib/server/mock-settings-fixture.json"
+        ))
+        .unwrap();
+        assert_eq!(
+            live["groups"], fixture["groups"],
+            "Aurora mock-settings-fixture.json is stale; regenerate it from GET /api/settings defaults"
+        );
+        assert_eq!(
+            fixture["settings_path"],
+            json!("/home/operator/.config/chaldea/uplink.toml")
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
