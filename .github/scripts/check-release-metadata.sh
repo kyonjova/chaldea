@@ -29,8 +29,7 @@ fail() {
 [ "$version" = "$lock_version" ] || fail "uplink/Cargo.toml ($version) != uplink/Cargo.lock ($lock_version)"
 [ "$version" = "$aurora_version" ] || fail "uplink/Cargo.toml ($version) != aurora/package.json ($aurora_version)"
 
-escaped_version="${version//./\\.}"
-grep -Eq "^## \\[${escaped_version}\\]" CHANGELOG.md \
+awk -v needle="## [$version]" 'index($0, needle) == 1 { found = 1 } END { exit !found }' CHANGELOG.md \
   || fail "CHANGELOG.md has no '## [$version]' section"
 
 if [ "${GITHUB_REF_TYPE:-}" = "tag" ]; then

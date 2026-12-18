@@ -34,21 +34,24 @@ tag is published.
   and `[openai.hotswap].idle_unload_action = "sleep"`.
 - **Orbit fabric diagnostics:** opt-in read-only `chaldea doctor --fabric
   [MODE]` (`ring|chain`, optionally with `proxy` and/or `switch-only`) and
-  `GET /api/doctor?fabric=...` for `flare orbit discover` / `check`; Chaldea
-  never passes `--write`.
+  Control-scoped, single-flight `POST /api/doctor/fabric` for `flare orbit
+  discover` / `check`; Chaldea never passes `--write`.
 - **HyperFlare v0.7.5 metrics:** parse and display request/reserved KV-page
   gauges, KV cache usage ratio, cached pinned/idle KV pages, and Linux
   `process_*` series in `/api/metrics`, Aurora Overview, and `chaldea top`.
 - **Native Diffusers Ignition validation:** match `model_index.json`
-  `_class_name` against recipe checkpoint architectures and verify
-  per-request `timings` pass-through on the OpenAI router.
+  `_class_name` against recipe checkpoint pipeline classes (not text
+  `architectures`), report ambiguous matches without allowing Ignition, and
+  verify per-request `timings` pass-through on the OpenAI router.
 - **Validated settings surface:** Admin-scoped `GET/POST /api/settings` and
   Aurora **System → Settings** with a grouped `uplink.toml` whitelist
   (OpenAI router/hotswap, notifications, Quiet Hours, UPS, retention, catalog
   paths and editable recipe/core source tables, SSH telemetry, cluster
-  settings), type/range/enum validation, write-only secrets, redacted
-  responses, atomic `0600` writes plus `.bak`, audit entries naming only
-  changed keys, restart notices, and a test notification action.
+  settings), type/range/enum/path validation, write-only secrets, redacted
+  responses, comment-preserving atomic `0600` writes plus `.bak`, audit entries
+  naming only changed keys, restart notices, and a test notification action.
+  Executable paths and environment-variable selectors (`notify.token_env`,
+  `catalog.hf_program`) remain config-file-only.
 - **Comment-preserving `chaldea init` feature groups:** optional OpenAI Router
   & Hotswap, Notifications, Quiet Hours, UPS, Flare Update, and Retention
   groups with recommended defaults and overrides. Upgrades merge through
@@ -70,7 +73,11 @@ tag is published.
 - **Catalog core update state:** FLARE core variants record downloaded commit
   hashes and render green `up_to_date` or amber `update_available` states with
   an Update action.
-- **Live Logs drawer Clear button.**
+- **Live Logs drawer Clear button:** operation-log clearing uses the monotonic
+  `log_seq` cursor; group/service reconnect filtering is best effort: after the
+  replay goes quiet (500 ms after its first line, capped at 3 s), lines up to
+  the last cleared lines are dropped; if those lines are no longer in the
+  replay, the replay is shown in full.
 - **Release-note injection:** the release workflow prepends
   `docs/release-notes/<tag>.md` to generated GitHub Release notes.
 - **Path-migration warning in `chaldea update`:** post-update hints detect
@@ -83,8 +90,8 @@ tag is published.
   versions in `uplink/Cargo.toml`, `uplink/Cargo.lock`, and
   `aurora/package.json`, a matching `CHANGELOG.md` section, and (on tags) a
   matching `v<version>` tag plus non-empty `docs/release-notes/<tag>.md`.
-- **Aurora mock doctor parity:** `GET /api/doctor?fabric=...` now returns mock
-  `fabric-discover` / `fabric-check` rows when a fabric mode is requested.
+- **Aurora mock doctor parity:** `POST /api/doctor/fabric` now returns mock
+  `fabric-discover` / `fabric-check` rows and warns on invalid modes.
 
 ### Changed
 
@@ -106,7 +113,12 @@ tag is published.
   4.6.10, and `rustls-pki-types` 1.16.0 (with the config parser adapted to the
   `toml` 1.2 deserializer).
 - **Test and mock maintainability:** the Aurora mock server and OpenAI router
-  tests are split into focused modules.
+  tests are split into focused modules, including the audio speech/voice suite;
+  the Aurora settings fixture is checked against the Uplink view by a parity
+  test. A Playwright smoke test covers Aurora Settings validation, sleep/wake,
+  group-log replay filtering (cleared lines stay absent and fresh output stays
+  visible after reconnect), and finished Flare-update log auto-hide against the
+  mock server, and a Prettier gate covers the maintained Aurora files.
 
 ### Fixed
 
@@ -124,6 +136,10 @@ v1.2.0 changes default HyperFlare, FLARE-core, and ComfyUI paths. Deployments
 that rely on the previous defaults must move directories or set explicit paths
 before upgrading. See [docs/release-notes/v1.2.0.md](docs/release-notes/v1.2.0.md)
 for the full table and migration guidance.
+
+Aurora's single-admin trust model is unchanged: every authenticated Aurora
+session can use the server proxy for Admin-scoped Uplink endpoints, including
+Settings writes. See the v1.2.0 release notes for the multi-user follow-up.
 
 ## [1.1.1] - 2026-12-15
 

@@ -691,6 +691,16 @@ start/stop script.
 - [ ] *(Future)* Multi-user Aurora accounts & scoped roles (viewer / operator /
       admin sessions mapped to Uplink's `read` / `control` / `admin` API key
       scopes, replacing the single-admin `/data/auth.json` model).
+      Until roles exist, Aurora has a single-admin trust model: every
+      authenticated Aurora session can use Aurora's server proxy for
+      Admin-scoped Uplink endpoints, including Settings writes. Per-role
+      Settings write authority is not implemented; executable paths and
+      environment-variable selectors remain config-file-only regardless of
+      role. Future multi-user work should add per-role Settings write authority
+      (for example an
+      `AURORA_ALLOW_SETTINGS_WRITE` allowlist or re-authentication before
+      writes) rather than exposing Admin scope to lower-privileged sessions;
+      this is not implemented.
 
 ## Later
 

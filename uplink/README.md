@@ -288,7 +288,10 @@ Starts, stops and switches are appended to
 `~/.local/state/chaldea/audit.jsonl` with the name of the key that asked.
 
 On a GB10 the GPU shares host memory, so a node's `memory_total` and
-`memory_free` are its RAM (`memory_kind` is `unified`).
+`memory_free` are its RAM (`memory_kind` is `unified`). Before a GPU sample is
+observed (including reachable nodes with `gpus: []`), `memory_kind` is
+`unknown`; explicit Helios level-1 sleep is refused until discrete memory is
+verified.
 
 Group rates (`prefill_tps`, `generation_tps`, `acceptance`, `depth`) are
 measured over the last two seconds, as the Flare terminal dashboard does.

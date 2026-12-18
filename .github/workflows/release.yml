@@ -122,13 +122,12 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
-      - name: Select optional release-notes intro
+      - name: Select release-notes intro
         id: release_notes
         run: |
           path="docs/release-notes/${GITHUB_REF_NAME}.md"
-          if [ -f "$path" ]; then
-            echo "body_path=$path" >> "$GITHUB_OUTPUT"
-          fi
+          test -s "$path" || { echo "missing release notes: $path" >&2; exit 1; }
+          echo "body_path=$path" >> "$GITHUB_OUTPUT"
 
       - uses: actions/download-artifact@v8
         with:
