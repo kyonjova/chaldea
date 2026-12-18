@@ -1,0 +1,1723 @@
+use super::*;
+
+#[tokio::test]
+async fn streams_chunked_sse_enforces_dedicated_auth_and_handles_missing_models() {
+    let upstream = Router::new().route(
+        "/v1/chat/completions",
+        post(|body: String| async move {
+            let parsed: Value = serde_json::from_str(&body).unwrap();
+            let model = parsed["model"].as_str().unwrap_or("unknown").to_owned();
+            let chunks = stream::iter(vec![
+                Ok::<_, std::io::Error>(Bytes::from(format!(
+                    "data: {{\"model\":\"{model}\",\"delta\":\"hel\"}}\n\n"
+                ))),
+                Ok(Bytes::from("data: {\"delta\":\"lo\"}\n\n")),
+                Ok(Bytes::from("data: [DONE]\n\n")),
+            ]);
+            Response::builder()
+                .status(StatusCode::OK)
+                .header(header::CONTENT_TYPE, "text/event-stream")
+                .body(Body::from_stream(chunks))
+                .unwrap()
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let srv = tokio::spawn(async move {
+        let _ = axum::serve(listener, upstream).await;
+    });
+
+    let (app, dir) = make_test_app(
+        "sse",
+        OpenAiRouterConfig {
+            enabled: true,
+            require_auth: true,
+            api_keys: vec!["sk-chaldea-infer".into()],
+            ..OpenAiRouterConfig::default()
+        },
+    );
+    seed_serving_group(
+        &app.store,
+        "dsv4f",
+        "Deepseek-V4.1-Flash-1017",
+        &format!("http://{addr}"),
+        0,
+        0,
+    );
+    let router = router(app.clone());
+
+    // 1. /health is open.
+    let resp = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/health")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+
+    // 2. /v1/models rejects missing/wrong key with 401.
+    let resp = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/v1/models")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+
+    // 3. /v1/models succeeds with dedicated inference key.
+    let resp = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/v1/models")
+                .header(header::AUTHORIZATION, "Bearer sk-chaldea-infer")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+    let list: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(list["data"][0]["id"], "Deepseek-V4.1-Flash-1017");
+    assert_eq!(list["data"][0]["max_model_len"], 131_072);
+
+    // 4. Unknown model returns OpenAI-formatted 404.
+    let resp = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/chat/completions")
+                .header(header::AUTHORIZATION, "Bearer sk-chaldea-infer")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(r#"{"model":"nonexistent","messages":[]}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+    let err_bytes = resp.into_body().collect().await.unwrap().to_bytes();
+    let err_json: Value = serde_json::from_slice(&err_bytes).unwrap();
+    assert_eq!(err_json["error"]["code"], "model_not_found");
+
+    // 5. Streaming SSE chat completion passes through chunked upstream cleanly.
+    let resp = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/chat/completions")
+                .header(header::AUTHORIZATION, "Bearer sk-chaldea-infer")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    r#"{"model":"Deepseek-V4.1-Flash-1017","stream":true,"messages":[]}"#,
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(
+        resp.headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok()),
+        Some("text/event-stream")
+    );
+    assert_eq!(
+        resp.headers()
+            .get("x-chaldea-group")
+            .and_then(|v| v.to_str().ok()),
+        Some("dsv4f")
+    );
+    let sse_bytes = resp.into_body().collect().await.unwrap().to_bytes();
+    let sse_text = String::from_utf8_lossy(&sse_bytes);
+    assert!(sse_text.contains("Deepseek-V4.1-Flash-1017"));
+    assert!(sse_text.contains("data: [DONE]"));
+    assert_eq!(app.openai.active_streams.load(Ordering::Relaxed), 0);
+
+    srv.abort();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn picks_least_loaded_replica_for_replicated_tp2_serving() {
+    let make_upstream = |tag: &'static str| async move {
+        let app = Router::new().route(
+            "/v1/chat/completions",
+            post(move || async move {
+                (
+                    StatusCode::OK,
+                    [(header::CONTENT_TYPE, "application/json")],
+                    format!(
+                        r#"{{"replica":"{tag}","timings":{{"prefill_ms":1.25,"decode_ms":2.5}}}}"#
+                    ),
+                )
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        (addr, handle)
+    };
+    let (addr_a, srv_a) = make_upstream("pair-a").await;
+    let (addr_b, srv_b) = make_upstream("pair-b").await;
+
+    let (app, dir) = make_test_app(
+        "tp2",
+        OpenAiRouterConfig {
+            enabled: true,
+            require_auth: false,
+            ..OpenAiRouterConfig::default()
+        },
+    );
+    // Seed both replicas in a single multi-group sample: pair-a is busy (3 active), pair-b is idle (0).
+    let sample = Sample {
+        cluster: "sparks".into(),
+        at: 1_796_785_000_000,
+        nodes: vec![
+            SampleNode {
+                name: "spark-0".into(),
+                reachable: true,
+                error: None,
+                gpus: vec![],
+                groups: vec![make_sample_group("glm-a", "glm-a-1", "GLM-5.3-Flash", 3, 1)],
+            },
+            SampleNode {
+                name: "spark-2".into(),
+                reachable: true,
+                error: None,
+                gpus: vec![],
+                groups: vec![make_sample_group("glm-b", "glm-b-1", "GLM-5.3-Flash", 0, 0)],
+            },
+        ],
+    };
+    app.store.ingest(&sample);
+    app.store.set_group_detail(
+        "glm-a",
+        "glm-a-1",
+        FlareDetail {
+            url: format!("http://{addr_a}"),
+            model: ModelMetadata {
+                id: "GLM-5.3-Flash".into(),
+                ..ModelMetadata::default()
+            },
+            ..FlareDetail::default()
+        },
+    );
+    app.store.set_group_detail(
+        "glm-b",
+        "glm-b-1",
+        FlareDetail {
+            url: format!("http://{addr_b}"),
+            model: ModelMetadata {
+                id: "GLM-5.3-Flash".into(),
+                ..ModelMetadata::default()
+            },
+            ..FlareDetail::default()
+        },
+    );
+
+    let router = router(app.clone());
+    let resp = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/chat/completions")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(r#"{"model":"GLM-5.3-Flash","messages":[]}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(
+        resp.headers()
+            .get("x-chaldea-group")
+            .and_then(|v| v.to_str().ok()),
+        Some("glm-b")
+    );
+    let body = resp.into_body().collect().await.unwrap().to_bytes();
+    let val: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(val["replica"], "pair-b");
+    assert_eq!(val["timings"]["prefill_ms"], 1.25);
+    assert_eq!(val["timings"]["decode_ms"], 2.5);
+
+    // /v1/models deduplicates the two replicas into one entry with replicas = 2.
+    let resp = router
+        .oneshot(
+            Request::builder()
+                .uri("/v1/models")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let list: Value =
+        serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(list["data"].as_array().unwrap().len(), 1);
+    assert_eq!(list["data"][0]["chaldea"]["replicas"], 2);
+
+    srv_a.abort();
+    srv_b.abort();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn rewrites_group_alias_model_rejects_https_and_preserves_base_path() {
+    // 1. parse_upstream_http_url rejects https://, missing scheme, and scheme typos,
+    //    and preserves base paths.
+    assert!(parse_upstream_http_url("https://192.0.2.10:8443/v1").is_err());
+    assert!(parse_upstream_http_url("192.0.2.10:8080/v1").is_err());
+    assert!(parse_upstream_http_url("htp://192.0.2.10:8080/v1").is_err());
+    assert_eq!(
+        parse_upstream_http_url("http://192.0.2.10:8080/openai/").unwrap(),
+        ("192.0.2.10".into(), 8080, "/openai".into())
+    );
+
+    // 2. Routing by group alias ("dsv4f") rewrites `"model"` to served model ID.
+    let seen_model = Arc::new(Mutex::new(None::<String>));
+    let sm = seen_model.clone();
+    let upstream = Router::new().route(
+        "/v1/chat/completions",
+        post(move |body: String| {
+            let sm = sm.clone();
+            async move {
+                let parsed: Value = serde_json::from_str(&body).unwrap();
+                let m = parsed["model"].as_str().unwrap_or("").to_owned();
+                *sm.lock().unwrap() = Some(m.clone());
+                (
+                    StatusCode::OK,
+                    [(header::CONTENT_TYPE, "application/json")],
+                    format!(r#"{{"received_model":"{m}"}}"#),
+                )
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let srv = tokio::spawn(async move {
+        let _ = axum::serve(listener, upstream).await;
+    });
+
+    let (app, dir) = make_test_app(
+        "alias",
+        OpenAiRouterConfig {
+            enabled: true,
+            require_auth: false,
+            ..OpenAiRouterConfig::default()
+        },
+    );
+    seed_serving_group(
+        &app.store,
+        "dsv4f",
+        "Deepseek-V4.1-Flash-1017",
+        &format!("http://{addr}"),
+        0,
+        0,
+    );
+    let resp = router(app.clone())
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/chat/completions")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(r#"{"model":"dsv4f","messages":[]}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(
+        seen_model.lock().unwrap().as_deref(),
+        Some("Deepseek-V4.1-Flash-1017")
+    );
+
+    srv.abort();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn detects_unexpected_eof_on_truncated_chunked_and_content_length_streams() {
+    // 1. Truncated chunked response (no terminating `0\r\n\r\n`).
+    let chunk_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let chunk_addr = chunk_listener.local_addr().unwrap();
+    let chunk_srv = tokio::spawn(async move {
+        let (mut sock, _) = chunk_listener.accept().await.unwrap();
+        let mut req = [0u8; 1024];
+        let _ = sock.read(&mut req).await;
+        let _ = sock
+            .write_all(
+                b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Type: text/event-stream\r\n\r\n5\r\nhello\r\n",
+            )
+            .await;
+        drop(sock);
+    });
+
+    let (app, dir) = make_test_app(
+        "eof",
+        OpenAiRouterConfig {
+            enabled: true,
+            require_auth: false,
+            ..OpenAiRouterConfig::default()
+        },
+    );
+    seed_serving_group(
+        &app.store,
+        "trunc-chunk",
+        "TruncModel",
+        &format!("http://{chunk_addr}"),
+        0,
+        0,
+    );
+    let resp = router(app.clone())
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/chat/completions")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(r#"{"model":"TruncModel","messages":[]}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert!(
+        resp.into_body().collect().await.is_err(),
+        "truncated chunked stream must error instead of silently completing"
+    );
+    assert!(app.openai.errors_total.load(Ordering::Relaxed) >= 1);
+    chunk_srv.abort();
+
+    // 2. Truncated Content-Length response (claims 50 bytes, sends 5 then closes).
+    let cl_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let cl_addr = cl_listener.local_addr().unwrap();
+    let cl_srv = tokio::spawn(async move {
+        let (mut sock, _) = cl_listener.accept().await.unwrap();
+        let mut req = [0u8; 1024];
+        let _ = sock.read(&mut req).await;
+        let _ = sock
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 50\r\n\r\nshort")
+            .await;
+        drop(sock);
+    });
+    let before_errs = app.openai.errors_total.load(Ordering::Relaxed);
+    seed_serving_group(
+        &app.store,
+        "trunc-cl",
+        "TruncCL",
+        &format!("http://{cl_addr}"),
+        0,
+        0,
+    );
+    let resp = router(app.clone())
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/chat/completions")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(r#"{"model":"TruncCL","messages":[]}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert!(
+        resp.into_body().collect().await.is_err(),
+        "truncated Content-Length stream must error"
+    );
+    assert!(app.openai.errors_total.load(Ordering::Relaxed) > before_errs);
+
+    cl_srv.abort();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn fails_over_on_connect_refused_balances_local_inflight_retrieves_model_and_formats_413() {
+    // Reserve a port and immediately drop the listener so TCP connect fails with ECONNREFUSED.
+    let dead_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let dead_addr = dead_listener.local_addr().unwrap();
+    drop(dead_listener);
+
+    let live_app = Router::new().route(
+        "/v1/chat/completions",
+        post(|| async {
+            (
+                StatusCode::OK,
+                [(header::CONTENT_TYPE, "application/json")],
+                r#"{"replica":"live-b"}"#,
+            )
+        }),
+    );
+    let live_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let live_addr = live_listener.local_addr().unwrap();
+    let live_srv = tokio::spawn(async move {
+        let _ = axum::serve(live_listener, live_app).await;
+    });
+
+    let (app, dir) = make_test_app(
+        "failover",
+        OpenAiRouterConfig {
+            enabled: true,
+            require_auth: false,
+            max_body_bytes: 64 * 1024,
+            ..OpenAiRouterConfig::default()
+        },
+    );
+    // Replica A has lower metrics load (0) so it is tried first, but its port is dead;
+    // Replica B has higher load (2) and is live — failover must succeed seamlessly.
+    let sample = Sample {
+        cluster: "sparks".into(),
+        at: 1_796_785_000_000,
+        nodes: vec![
+            SampleNode {
+                name: "spark-0".into(),
+                reachable: true,
+                error: None,
+                gpus: vec![],
+                groups: vec![make_sample_group("dead-a", "dead-a-1", "Qwen-TP1", 0, 0)],
+            },
+            SampleNode {
+                name: "spark-1".into(),
+                reachable: true,
+                error: None,
+                gpus: vec![],
+                groups: vec![make_sample_group("live-b", "live-b-1", "Qwen-TP1", 2, 0)],
+            },
+        ],
+    };
+    app.store.ingest(&sample);
+    app.store.set_group_detail(
+        "dead-a",
+        "dead-a-1",
+        FlareDetail {
+            url: format!("http://{dead_addr}"),
+            model: ModelMetadata {
+                id: "Qwen-TP1".into(),
+                ..ModelMetadata::default()
+            },
+            ..FlareDetail::default()
+        },
+    );
+    app.store.set_group_detail(
+        "live-b",
+        "live-b-1",
+        FlareDetail {
+            url: format!("http://{live_addr}"),
+            model: ModelMetadata {
+                id: "Qwen-TP1".into(),
+                ..ModelMetadata::default()
+            },
+            ..FlareDetail::default()
+        },
+    );
+
+    let r = router(app.clone());
+
+    // 1. Failover succeeds cleanly onto live-b without incrementing errors_total.
+    let resp = r
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/chat/completions")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(r#"{"model":"Qwen-TP1","messages":[]}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(
+        resp.headers()
+            .get("x-chaldea-group")
+            .and_then(|v| v.to_str().ok()),
+        Some("live-b")
+    );
+    assert_eq!(app.openai.errors_total.load(Ordering::Relaxed), 0);
+
+    // 2. Local in-flight tracking raises dead-a's effective load above live-b when bursts hit.
+    {
+        let _g1 = app.openai.acquire_inflight("dead-a");
+        let _g2 = app.openai.acquire_inflight("dead-a");
+        let _g3 = app.openai.acquire_inflight("dead-a");
+        let targets = collect_targets(&app);
+        let ranked = rank_targets(&targets, "Qwen-TP1", None, &app.openai.rr_counter);
+        assert_eq!(ranked[0].group, "live-b");
+    }
+    assert_eq!(app.openai.inflight_count("dead-a"), 0);
+
+    // 3. GET /v1/models/{id} returns single model object or OpenAI 404.
+    let resp = r
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/v1/models/Qwen-TP1")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let obj: Value =
+        serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(obj["id"], "Qwen-TP1");
+    assert_eq!(obj["chaldea"]["replicas"], 2);
+
+    let resp = r
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/v1/models/nope")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+
+    // 4. Exceeding max_body_bytes returns OpenAI JSON 413 error.
+    let oversized = vec![b'a'; 70 * 1024];
+    let resp = r
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/chat/completions")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(oversized))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::PAYLOAD_TOO_LARGE);
+    let err_json: Value =
+        serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(err_json["error"]["code"], "payload_too_large");
+
+    live_srv.abort();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn serves_diffusion_and_omni_model_info_images_json_sse_and_multipart_edits() {
+    use crate::prom::DiffusionSteps;
+
+    let seen_multipart = Arc::new(Mutex::new(Vec::<u8>::new()));
+    let seen_gen_model = Arc::new(Mutex::new(None::<String>));
+    let sm_mp = seen_multipart.clone();
+    let sm_gen = seen_gen_model.clone();
+
+    let upstream = Router::new()
+        .route(
+            "/v1/images/generations",
+            post(move |body: String| {
+                let sm_gen = sm_gen.clone();
+                async move {
+                    let parsed: Value = serde_json::from_str(&body).unwrap();
+                    let model = parsed
+                        .get("model")
+                        .and_then(Value::as_str)
+                        .unwrap_or("(omitted)")
+                        .to_owned();
+                    *sm_gen.lock().unwrap() = Some(model.clone());
+                    if parsed.get("stream").and_then(Value::as_bool) == Some(true) {
+                        let chunks = stream::iter(vec![
+                            Ok::<_, std::io::Error>(Bytes::from(
+                                "event: image_generation.partial_image\ndata: {\"step\":1}\n\n",
+                            )),
+                            Ok(Bytes::from(format!(
+                                "event: image_generation.completed\ndata: {{\"model\":\"{model}\",\"b64_json\":\"AA==\"}}\n\n"
+                            ))),
+                        ]);
+                        Response::builder()
+                            .status(StatusCode::OK)
+                            .header(header::CONTENT_TYPE, "text/event-stream")
+                            .body(Body::from_stream(chunks))
+                            .unwrap()
+                    } else {
+                        (
+                            StatusCode::OK,
+                            [(header::CONTENT_TYPE, "application/json")],
+                            format!(r#"{{"model":"{model}","data":[{{"b64_json":"AA=="}}]}}"#),
+                        )
+                            .into_response()
+                    }
+                }
+            }),
+        )
+        .route(
+            "/v1/images/edits",
+            post(move |body: Bytes| {
+                let sm_mp = sm_mp.clone();
+                async move {
+                    *sm_mp.lock().unwrap() = body.to_vec();
+                    (
+                        StatusCode::OK,
+                        [(header::CONTENT_TYPE, "application/json")],
+                        r#"{"data":[{"b64_json":"AQ=="}]}"#,
+                    )
+                }
+            }),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let srv = tokio::spawn(async move {
+        let _ = axum::serve(listener, upstream).await;
+    });
+
+    let (app, dir) = make_test_app(
+        "diffusion-omni",
+        OpenAiRouterConfig {
+            enabled: true,
+            require_auth: false,
+            ..OpenAiRouterConfig::default()
+        },
+    );
+    let sample = Sample {
+        cluster: "sparks".into(),
+        at: 1_796_785_000_000,
+        nodes: vec![
+            SampleNode {
+                name: "spark-0".into(),
+                reachable: true,
+                error: None,
+                gpus: vec![],
+                groups: vec![make_sample_group(
+                    "flux-img",
+                    "flux-img-1",
+                    "black-forest-labs/FLUX.2-klein",
+                    0,
+                    0,
+                )],
+            },
+            SampleNode {
+                name: "spark-1".into(),
+                reachable: true,
+                error: None,
+                gpus: vec![],
+                groups: vec![make_sample_group(
+                    "omni-chat",
+                    "omni-chat-1",
+                    "Qwen-Omni-2.5",
+                    0,
+                    0,
+                )],
+            },
+        ],
+    };
+    app.store.ingest(&sample);
+    app.store.set_group_detail(
+        "flux-img",
+        "flux-img-1",
+        FlareDetail {
+            url: format!("http://{addr}"),
+            model: ModelMetadata {
+                id: "black-forest-labs/FLUX.2-klein".into(),
+                max_model_len: Some(512),
+                modality: Some("text+image->image".into()),
+                input_modalities: vec!["text".into(), "image".into()],
+                output_modalities: vec!["image".into()],
+                resolutions: vec!["1024x1024".into(), "1280x720".into()],
+                default_resolution: Some("1024x1024".into()),
+                image_editing: true,
+                steps: Some(DiffusionSteps {
+                    default: 4,
+                    min: 1,
+                    max: 8,
+                }),
+                ..ModelMetadata::default()
+            },
+            ..FlareDetail::default()
+        },
+    );
+    app.store.set_group_detail(
+        "omni-chat",
+        "omni-chat-1",
+        FlareDetail {
+            url: format!("http://{addr}"),
+            model: ModelMetadata {
+                id: "Qwen-Omni-2.5".into(),
+                max_model_len: Some(65_536),
+                modality: Some("text+image->text+image".into()),
+                input_modalities: vec!["text".into(), "image".into()],
+                output_modalities: vec!["text".into(), "image".into()],
+                resolutions: vec!["1024x1024".into()],
+                default_resolution: Some("1024x1024".into()),
+                image_editing: true,
+                ..ModelMetadata::default()
+            },
+            ..FlareDetail::default()
+        },
+    );
+
+    let r = router(app.clone());
+
+    // 1. /v1/models advertises architecture + flare diffusion metadata, and /v1/models/{*id} handles org/model.
+    let resp = r
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/v1/models/black-forest-labs/FLUX.2-klein")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let card: Value =
+        serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(card["architecture"]["modality"], "text+image->image");
+    assert_eq!(card["flare"]["default_resolution"], "1024x1024");
+    assert_eq!(card["flare"]["image_editing"], true);
+    assert_eq!(card["flare"]["steps"]["default"], 4);
+
+    // 2. /v1/model/info and /model/info expose LiteLLM mode + supported_endpoints + supported_sizes.
+    let resp = r
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/v1/model/info")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let info: Value =
+        serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    let entries = info["data"].as_array().unwrap();
+    let flux_info = entries
+        .iter()
+        .find(|e| e["model_name"] == "black-forest-labs/FLUX.2-klein")
+        .unwrap();
+    assert_eq!(flux_info["model_info"]["mode"], "image_generation");
+    assert_eq!(flux_info["model_info"]["supports_vision"], true);
+    assert_eq!(flux_info["model_info"]["default_size"], "1024x1024");
+    // L5: pure-diffusion cores omit max_input_tokens instead of reporting diffusion prompt length.
+    assert!(flux_info["model_info"].get("max_input_tokens").is_none());
+    assert_eq!(
+        flux_info["model_info"]["supported_endpoints"],
+        json!(["/v1/images/generations", "/v1/images/edits"])
+    );
+    let omni_info = entries
+        .iter()
+        .find(|e| e["model_name"] == "Qwen-Omni-2.5")
+        .unwrap();
+    assert_eq!(omni_info["model_info"]["mode"], "chat");
+    assert_eq!(omni_info["model_info"]["max_input_tokens"], 65_536);
+
+    // L1: trailing slash on /v1/models/ works and malformed percent-encoding returns OpenAI JSON 400.
+    let resp = r
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/v1/models/")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let resp = r
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/v1/models/%FF")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    let bad_path: Value =
+        serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(bad_path["error"]["code"], "invalid_path");
+    assert!(
+        omni_info["model_info"]["supported_endpoints"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("/v1/images/generations"))
+    );
+
+    // 3. POST /v1/images/generations streams SSE and rewrites group alias -> served model ID.
+    let resp = r
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/images/generations")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    r#"{"model":"flux-img","prompt":"aurora borealis","stream":true}"#,
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let sse_text = String::from_utf8(
+        resp.into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(sse_text.contains("image_generation.partial_image"));
+    assert!(sse_text.contains("black-forest-labs/FLUX.2-klein"));
+    assert_eq!(
+        seen_gen_model.lock().unwrap().as_deref(),
+        Some("black-forest-labs/FLUX.2-klein")
+    );
+
+    // 4. Omitting "model" on /v1/images/generations returns 400 when 2 image models are active.
+    let resp = r
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/images/generations")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(r#"{"prompt":"ambiguous"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+
+    // 5. POST /v1/images/edits with multipart/form-data preserves raw non-UTF-8 PNG bytes
+    //    bit-for-bit while rewriting the group alias in the "model" part.
+    let fake_png: Vec<u8> = vec![
+        0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0xFF, 0xFE, 0x00, 0x80,
+    ];
+    let boundary = "----ChaldeaTestBoundary7MA4YWxkTrZu0gW";
+    let mut mp_body = Vec::new();
+    mp_body.extend_from_slice(format!("--{boundary}\r\n").as_bytes());
+    mp_body.extend_from_slice(
+        b"Content-Disposition: form-data; name=\"image\"; filename=\"in.png\"\r\nContent-Type: image/png\r\n\r\n",
+    );
+    mp_body.extend_from_slice(&fake_png);
+    mp_body.extend_from_slice(format!("\r\n--{boundary}\r\n").as_bytes());
+    mp_body.extend_from_slice(b"Content-Disposition: form-data; name=\"model\"\r\n\r\n");
+    mp_body.extend_from_slice(b"flux-img");
+    mp_body.extend_from_slice(format!("\r\n--{boundary}\r\n").as_bytes());
+    mp_body.extend_from_slice(b"Content-Disposition: form-data; name=\"prompt\"\r\n\r\n");
+    mp_body.extend_from_slice(b"make the sky gold");
+    mp_body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+
+    let resp = r
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/images/edits")
+                .header(
+                    header::CONTENT_TYPE,
+                    format!("multipart/form-data; boundary=\"{boundary}\""),
+                )
+                .body(Body::from(mp_body))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let forwarded = seen_multipart.lock().unwrap().clone();
+    assert!(
+        forwarded
+            .windows(fake_png.len())
+            .any(|w| w == fake_png.as_slice()),
+        "binary PNG payload must pass through bit-for-bit untouched"
+    );
+    assert!(
+        forwarded
+            .windows(b"black-forest-labs/FLUX.2-klein".len())
+            .any(|w| w == b"black-forest-labs/FLUX.2-klein"),
+        "multipart group alias must be rewritten to served model ID"
+    );
+
+    // 6. H1: when strictly one image-producing model is active, omitted model auto-routes AND
+    //    injects the resolved served model ID into both JSON and multipart bodies.
+    let mut stopped_omni = make_sample_group("omni-chat", "omni-chat-1", "Qwen-Omni-2.5", 0, 0);
+    stopped_omni.running = false;
+    let single_sample = Sample {
+        cluster: "sparks".into(),
+        at: 1_796_785_001_000,
+        nodes: vec![
+            SampleNode {
+                name: "spark-0".into(),
+                reachable: true,
+                error: None,
+                gpus: vec![],
+                groups: vec![make_sample_group(
+                    "flux-img",
+                    "flux-img-1",
+                    "black-forest-labs/FLUX.2-klein",
+                    0,
+                    0,
+                )],
+            },
+            SampleNode {
+                name: "spark-1".into(),
+                reachable: true,
+                error: None,
+                gpus: vec![],
+                groups: vec![stopped_omni],
+            },
+        ],
+    };
+    app.store.ingest(&single_sample);
+    let resp = r
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/images/generations")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(r#"{"prompt":"single active image model"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(
+        seen_gen_model.lock().unwrap().as_deref(),
+        Some("black-forest-labs/FLUX.2-klein")
+    );
+
+    // Multipart omitted-model auto-route injects a valid model part while preserving image bytes.
+    let mut mp_no_model = Vec::new();
+    mp_no_model.extend_from_slice(format!("--{boundary}\r\n").as_bytes());
+    mp_no_model.extend_from_slice(
+        b"Content-Disposition: form-data; name=\"image\"; filename=\"in.png\"\r\n\r\n",
+    );
+    mp_no_model.extend_from_slice(&fake_png);
+    mp_no_model.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+    let resp = r
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/images/edits")
+                .header(
+                    header::CONTENT_TYPE,
+                    format!("multipart/form-data; boundary={boundary}"),
+                )
+                .body(Body::from(mp_no_model))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let forwarded_injected = seen_multipart.lock().unwrap().clone();
+    let injected_scan = scan_multipart_model_fields(&forwarded_injected, boundary).unwrap();
+    assert_eq!(
+        injected_scan.model.as_deref(),
+        Some("black-forest-labs/FLUX.2-klein")
+    );
+    assert!(
+        forwarded_injected
+            .windows(fake_png.len())
+            .any(|w| w == fake_png.as_slice())
+    );
+
+    // 7. H2 + M4 + L2: adversarial multipart lookalikes, filename="", duplicates, and non-UTF-8.
+    let b = "XYZ";
+    let mut adversarial = Vec::new();
+    adversarial.extend_from_slice(
+        b"--XYZ\r\nContent-Disposition: form-data; name=\"image\"; filename=\"a.png\"\r\n\r\n",
+    );
+    adversarial.extend_from_slice(b"\x89PNG\r\n--XYZ is part of the pixels\r\n--XYZ--\x00\r\n--XYZ\tpixels\r\n--XYZ\r\n\x89not-a-header\x00");
+    adversarial.extend_from_slice(b"\r\n--XYZ\r\nContent-Disposition: form-data; name=\"model\"; filename=\"\"\r\n\r\nflux-img");
+    adversarial.extend_from_slice(b"\r\n--XYZ\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\nflux-img\r\n--XYZ--\r\n");
+    let scan = scan_multipart_model_fields(&adversarial, b).unwrap();
+    assert_eq!(scan.model.as_deref(), Some("flux-img"));
+    assert_eq!(
+        scan.model_ranges.len(),
+        2,
+        "both identical model fields must be tracked for rewrite"
+    );
+
+    let resp = r
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/images/edits")
+                .header(header::CONTENT_TYPE, "multipart/form-data; boundary=XYZ")
+                .body(Body::from(adversarial))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let forwarded_adv = seen_multipart.lock().unwrap().clone();
+    let rescan = scan_multipart_model_fields(&forwarded_adv, b).unwrap();
+    assert_eq!(
+        rescan.model.as_deref(),
+        Some("black-forest-labs/FLUX.2-klein")
+    );
+    assert_eq!(rescan.model_ranges.len(), 2);
+
+    // Conflicting duplicate model parts -> 400 invalid_multipart.
+    let conflict = b"--XYZ\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\nflux-img\r\n--XYZ\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\nother-model\r\n--XYZ--\r\n";
+    assert!(scan_multipart_model_fields(conflict, b).is_err());
+
+    // Non-UTF-8 model field -> 400 invalid_multipart.
+    let bad_utf8 =
+        b"--XYZ\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\n\xFF\xFE\r\n--XYZ--\r\n";
+    let resp = r
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/images/edits")
+                .header(header::CONTENT_TYPE, "multipart/form-data; boundary=XYZ")
+                .body(Body::from(bad_utf8.as_slice()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    let bad_mp: Value =
+        serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(bad_mp["error"]["code"], "invalid_multipart");
+
+    // 8. M3: canonical metadata selection prefers richer replica regardless of replica order.
+    let bare = RouteTarget {
+        model: "FLUX.2-klein".into(),
+        group: "a-replica".into(),
+        url: "http://127.0.0.1:7777".into(),
+        max_model_len: None,
+        model_meta: None,
+        load: 0,
+        source: "flare",
+    };
+    let rich = RouteTarget {
+        model: "FLUX.2-klein".into(),
+        group: "z-replica".into(),
+        url: "http://127.0.0.1:7778".into(),
+        max_model_len: Some(512),
+        model_meta: Some(ModelMetadata {
+            id: "FLUX.2-klein".into(),
+            modality: Some("text->image".into()),
+            output_modalities: vec!["image".into()],
+            resolutions: vec!["1024x1024".into()],
+            ..ModelMetadata::default()
+        }),
+        load: 0,
+        source: "flare",
+    };
+    let info_ab = build_model_info_object("FLUX.2-klein", &[&bare, &rich], false);
+    let info_ba = build_model_info_object("FLUX.2-klein", &[&rich, &bare], false);
+    assert_eq!(info_ab["model_info"]["mode"], "image_generation");
+    assert_eq!(info_ab, info_ba);
+
+    srv.abort();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn rejects_non_object_json_bodies_on_images_auto_route_without_panicking() {
+    let (app, dir) = make_test_app(
+        "non-object-json",
+        OpenAiRouterConfig {
+            enabled: true,
+            require_auth: false,
+            ..OpenAiRouterConfig::default()
+        },
+    );
+    let sample = Sample {
+        cluster: "sparks".into(),
+        at: 1_796_785_000_000,
+        nodes: vec![SampleNode {
+            name: "spark-0".into(),
+            reachable: true,
+            error: None,
+            gpus: vec![],
+            groups: vec![make_sample_group(
+                "flux-img",
+                "flux-img-1",
+                "FLUX.2-klein",
+                0,
+                0,
+            )],
+        }],
+    };
+    app.store.ingest(&sample);
+    app.store.set_group_detail(
+        "flux-img",
+        "flux-img-1",
+        FlareDetail {
+            url: "http://127.0.0.1:1".into(),
+            model: ModelMetadata {
+                id: "FLUX.2-klein".into(),
+                modality: Some("text->image".into()),
+                output_modalities: vec!["image".into()],
+                ..ModelMetadata::default()
+            },
+            ..FlareDetail::default()
+        },
+    );
+
+    let r = router(app.clone());
+    for payload in ["[1,2,3]", "\"hi\"", "42", "null"] {
+        let before = app.openai.errors_total.load(Ordering::Relaxed);
+        let resp = r
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/v1/images/generations")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(payload))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "payload={payload}");
+        let body: Value =
+            serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        assert_eq!(body["error"]["code"], "invalid_json", "payload={payload}");
+        assert_eq!(app.openai.errors_total.load(Ordering::Relaxed), before + 1);
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn multipart_scanner_enforces_part_cap_and_rfc5987_empty_filename() {
+    // RFC 5987 empty filename*=UTF-8'' is treated as absent, while non-empty is skipped as a file.
+    let rfc_empty = b"--B\r\nContent-Disposition: form-data; name=\"model\"; filename*=UTF-8''\r\n\r\nflux-img\r\n--B--\r\n";
+    let scan = scan_multipart_model_fields(rfc_empty, "B").unwrap();
+    assert_eq!(scan.model.as_deref(), Some("flux-img"));
+
+    let rfc_file = b"--B\r\nContent-Disposition: form-data; name=\"model\"; filename*=UTF-8''img.png\r\n\r\nflux-img\r\n--B--\r\n";
+    let scan_file = scan_multipart_model_fields(rfc_file, "B").unwrap();
+    assert!(scan_file.model.is_none());
+
+    // Exceeding MAX_MULTIPART_PARTS fails fast with an explicit error instead of scanning unboundedly.
+    let mut many_parts = Vec::new();
+    for i in 0..=MAX_MULTIPART_PARTS {
+        many_parts.extend_from_slice(
+            format!("--B\r\nContent-Disposition: form-data; name=\"f{i}\"\r\n\r\nv\r\n").as_bytes(),
+        );
+    }
+    many_parts.extend_from_slice(b"--B--\r\n");
+    assert!(scan_multipart_model_fields(&many_parts, "B").is_err());
+}
+
+#[tokio::test]
+async fn saved_groups_invalidate_refreshes_effective_allowed_groups_and_prunes_deleted() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = std::env::temp_dir().join(format!(
+        "chaldea-saved-refresh-{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let _ = std::fs::create_dir_all(&dir);
+    let ls_file = dir.join("ls.json");
+    std::fs::write(
+        &ls_file,
+        serde_json::json!({
+            "cluster": "sparks",
+            "saved": [
+                { "name": "grp-old", "core": "c1", "state": "stopped", "nodes": ["spark-0"], "gpus": [] }
+            ],
+            "nodes": [{ "name": "spark-0", "reachable": true, "groups": [] }]
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let flare_script = dir.join("fake-flare.sh");
+    std::fs::write(
+        &flare_script,
+        format!(
+            "#!/bin/sh\n\
+             if [ \"$1\" = \"orbit\" ] && [ \"$2\" = \"ls\" ]; then cat '{}'; exit 0; fi\n\
+             exit 0\n",
+            ls_file.display()
+        ),
+    )
+    .unwrap();
+    let mut perms = std::fs::metadata(&flare_script).unwrap().permissions();
+    perms.set_mode(0o755);
+    std::fs::set_permissions(&flare_script, perms).unwrap();
+
+    let cfg = Config {
+        flare: flare_script,
+        orbit_backend: crate::config::OrbitBackend::Cli,
+        openai: OpenAiRouterConfig {
+            enabled: true,
+            hotswap: OpenAiHotswapConfig {
+                enabled: true,
+                include_saved_groups: true,
+                ..OpenAiHotswapConfig::default()
+            },
+            ..OpenAiRouterConfig::default()
+        },
+        ..Config::default()
+    };
+    let flare = Flare::cli(cfg.flare.clone(), None, Vec::new());
+    let keys = Keys::open(&dir).unwrap();
+    let state_dir = dir.join("state");
+    std::fs::create_dir_all(&state_dir).unwrap();
+    let store = Arc::new(Store::new());
+    store.attach_model_registry(&state_dir);
+    // Seed a persisted model for `grp-old` so we also verify pruning when `grp-old` is deleted.
+    store.ingest(&Sample {
+        cluster: "sparks".into(),
+        at: 1_796_785_200_000,
+        nodes: vec![SampleNode {
+            name: "spark-0".into(),
+            reachable: true,
+            error: None,
+            gpus: vec![],
+            groups: vec![make_sample_group("grp-old", "l-1", "Model-Old", 0, 0)],
+        }],
+    });
+    // Mark `grp-old` stopped so pruning can remove it once gone from `ls.saved`.
+    store.ingest(&Sample {
+        cluster: "sparks".into(),
+        at: 1_796_785_210_000,
+        nodes: vec![SampleNode {
+            name: "spark-0".into(),
+            reachable: true,
+            error: None,
+            gpus: vec![],
+            groups: vec![],
+        }],
+    });
+
+    let app = Arc::new(App::new(cfg, flare, store, keys, None, state_dir));
+    let first = resolve_policy_warm(&app)
+        .await
+        .expect("hotswap policy enabled");
+    assert_eq!(first.allowed, BTreeSet::from(["grp-old".to_owned()]));
+    assert_eq!(app.store.persisted_models_snapshot().len(), 1);
+
+    // Mutate saved groups (delete `grp-old`, add `grp-new`) and invalidate cache.
+    std::fs::write(
+        &ls_file,
+        serde_json::json!({
+            "cluster": "sparks",
+            "saved": [
+                { "name": "grp-new", "core": "c2", "state": "stopped", "nodes": ["spark-0"], "gpus": [] }
+            ],
+            "nodes": [{ "name": "spark-0", "reachable": true, "groups": [] }]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    app.invalidate().await;
+
+    let refreshed = resolve_policy_warm(&app)
+        .await
+        .expect("hotswap policy enabled");
+    assert_eq!(refreshed.allowed, BTreeSet::from(["grp-new".to_owned()]));
+    assert_eq!(
+        app.store.persisted_models_snapshot().len(),
+        0,
+        "deleted stopped group must be pruned from persisted model registry"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn router_inflight_blocks_stop_drains_cleanly_and_preserves_stale_store_liveness() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = std::env::temp_dir().join(format!(
+        "chaldea-inflight-drain-{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let _ = std::fs::create_dir_all(&dir);
+    let stopped_marker = dir.join("stopped");
+    let flare_script = dir.join("fake-flare.sh");
+    let ls_json = serde_json::json!({
+        "cluster": "sparks",
+        "saved": [{
+            "name": "grp-live",
+            "core": "c1",
+            "state": "running",
+            "nodes": ["spark-0"],
+            "gpus": []
+        }],
+        "nodes": [{
+            "name": "spark-0",
+            "reachable": true,
+            "groups": [{
+                "id": "l-1",
+                "name": "grp-live",
+                "rank": 0,
+                "running": true,
+                "state": "Serving"
+            }]
+        }]
+    })
+    .to_string();
+    let sample_json = serde_json::json!({
+        "cluster": "sparks",
+        "at": 1_796_785_200_000_u64,
+        "nodes": [{
+            "name": "spark-0",
+            "reachable": true,
+            "error": null,
+            "gpus": [],
+            "groups": [{
+                "id": "l-1",
+                "name": "grp-live",
+                "rank": 0,
+                "state": "Serving",
+                "model": "Model-Live",
+                "active": 0,
+                "pending": 0,
+                "completed": 0,
+                "failed": 0
+            }]
+        }]
+    })
+    .to_string();
+    std::fs::write(
+        &flare_script,
+        format!(
+            "#!/bin/sh\n\
+             if [ \"$1\" = \"orbit\" ] && [ \"$2\" = \"ls\" ]; then printf '%s\\n' '{ls_json}'; exit 0; fi\n\
+             if [ \"$1\" = \"orbit\" ] && [ \"$2\" = \"metrics\" ]; then printf '%s\\n' '{sample_json}'; exit 0; fi\n\
+             if [ \"$1\" = \"orbit\" ] && [ \"$2\" = \"stop\" ]; then touch '{}'; exit 0; fi\n\
+             exit 0\n",
+            stopped_marker.display()
+        ),
+    )
+    .unwrap();
+    let mut perms = std::fs::metadata(&flare_script).unwrap().permissions();
+    perms.set_mode(0o755);
+    std::fs::set_permissions(&flare_script, perms).unwrap();
+
+    let cfg = Config {
+        flare: flare_script,
+        orbit_backend: crate::config::OrbitBackend::Cli,
+        ..Config::default()
+    };
+    let flare = Flare::cli(cfg.flare.clone(), None, Vec::new());
+    let keys = Keys::open(&dir).unwrap();
+    let state_dir = dir.join("state");
+    std::fs::create_dir_all(&state_dir).unwrap();
+    let app = Arc::new(App::new(
+        cfg,
+        flare,
+        Arc::new(Store::new()),
+        keys,
+        None,
+        state_dir,
+    ));
+    // Leave `--watch` unstarted so `app.store.alive()` is false and `store.activity("grp-live")` is None.
+    assert!(!app.store.alive());
+
+    // 1. Holding a `:7979` inflight guard must trigger `Refusal::Active` on non-draining stop.
+    let guard = app.openai.acquire_inflight("grp-live");
+    let err = crate::control::stop(
+        &app,
+        "grp-live",
+        "test",
+        crate::control::StopDrain::default(),
+    )
+    .await
+    .expect_err("active :7979 stream must refuse non-draining stop");
+    assert!(
+        matches!(
+            err,
+            crate::control::Refusal::Active {
+                ref group,
+                active: 1,
+                pending: 0
+            } if group == "grp-live"
+        ),
+        "expected Refusal::Active for grp-live, got {err:?}"
+    );
+    assert!(!stopped_marker.exists());
+
+    // 2. Draining stop must wait for the `:7979` inflight guard rather than stopping in 0 ms,
+    //    and its fallback `metrics_once()` poll must NOT spoof `app.store.alive()`.
+    let mut op_rx = app.control.subscribe();
+    let op = crate::control::stop(
+        &app,
+        "grp-live",
+        "test",
+        crate::control::StopDrain {
+            force: false,
+            drain: true,
+            drain_timeout_seconds: Some(5),
+        },
+    )
+    .await
+    .expect("draining stop starts operation");
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    assert!(
+        !stopped_marker.exists(),
+        "stop must not execute while :7979 inflight guard is still held"
+    );
+    assert!(
+        !app.store.alive(),
+        "drain_group_step fallback poll must use ingest_fallback and not mark --watch alive"
+    );
+
+    drop(guard);
+    let done = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let Ok(crate::control::OperationEvent::State(ev)) = op_rx.recv().await
+                && ev.id == op.id
+                && ev.state != crate::control::OperationState::Running
+            {
+                break ev.state;
+            }
+        }
+    })
+    .await
+    .expect("draining stop finishes after inflight guard drops");
+    assert_eq!(done, crate::control::OperationState::Succeeded);
+    assert!(stopped_marker.exists());
+    assert!(
+        !app.store.alive(),
+        "Store::alive() must remain false after drain fallback polls"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn active_model_alias_routes_without_hotswap_and_orders_before_dormant() {
+    let (upstream_url, seen_body_rx) = {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, rx) = tokio::sync::oneshot::channel::<String>();
+        tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = vec![0u8; 4096];
+            let n = sock.read(&mut buf).await.unwrap_or(0);
+            let req = String::from_utf8_lossy(&buf[..n]).into_owned();
+            let _ = tx.send(req);
+            let body = r#"{"id":"chatcmpl-1","object":"chat.completion","model":"Loaded-Model","choices":[]}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = sock.write_all(resp.as_bytes()).await;
+        });
+        (format!("http://{addr}"), rx)
+    };
+
+    let mut oa_cfg = OpenAiRouterConfig {
+        enabled: true,
+        require_auth: false,
+        active_model_alias: Some("active".into()),
+        ..OpenAiRouterConfig::default()
+    };
+    oa_cfg.hotswap.enabled = true;
+    oa_cfg.hotswap.allowed_groups = vec!["dormant-grp".into()];
+    let (app, dir) = make_test_app("active-alias", oa_cfg);
+
+    // 1. When nothing is serving, GET /v1/models lists "active" (idle) BEFORE dormant entries,
+    //    GET /v1/models/active returns 200 idle, and POST with model="active" returns 503 no_active_model
+    //    WITHOUT triggering a hotswap.
+    let app_router = router(app.clone());
+    let list_idle = app_router
+        .clone()
+        .oneshot(
+            axum::http::Request::builder()
+                .uri("/v1/models")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(list_idle.status(), StatusCode::OK);
+    let list_idle_json: Value = serde_json::from_slice(
+        &axum::body::to_bytes(list_idle.into_body(), 16 * 1024)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    let ids: Vec<&str> = list_idle_json["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|m| m["id"].as_str())
+        .collect();
+    assert_eq!(ids, vec!["active", "dormant-grp"]);
+    assert_eq!(list_idle_json["data"][0]["chaldea"]["status"], "idle");
+    assert_eq!(list_idle_json["data"][0]["chaldea"]["hotswap"], false);
+
+    let post_idle = app_router
+        .clone()
+        .oneshot(
+            axum::http::Request::builder()
+                .method(Method::POST)
+                .uri("/v1/chat/completions")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(r#"{"model":"active","messages":[]}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(post_idle.status(), StatusCode::SERVICE_UNAVAILABLE);
+    let err_json: Value = serde_json::from_slice(
+        &axum::body::to_bytes(post_idle.into_body(), 16 * 1024)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(err_json["error"]["code"], "no_active_model");
+    assert_eq!(app.openai.hotswap_counters().succeeded, 0);
+    assert_eq!(app.openai.hotswap_counters().failed, 0);
+
+    // 2. Once a real model is serving, /v1/models lists active real model first, then "active"
+    //    pointing to it, then dormant entries; POST with model="active" proxies directly and
+    //    rewrites `"model"` to "Loaded-Model".
+    seed_serving_group(&app.store, "live-grp", "Loaded-Model", &upstream_url, 0, 0);
+
+    let list_live = app_router
+        .clone()
+        .oneshot(
+            axum::http::Request::builder()
+                .uri("/v1/models")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let list_live_json: Value = serde_json::from_slice(
+        &axum::body::to_bytes(list_live.into_body(), 16 * 1024)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    let live_ids: Vec<&str> = list_live_json["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|m| m["id"].as_str())
+        .collect();
+    assert_eq!(live_ids, vec!["Loaded-Model", "active", "dormant-grp"]);
+    assert_eq!(list_live_json["data"][1]["chaldea"]["status"], "active");
+    assert_eq!(
+        list_live_json["data"][1]["chaldea"]["active_target"],
+        "Loaded-Model"
+    );
+
+    let retrieve_alias = app_router
+        .clone()
+        .oneshot(
+            axum::http::Request::builder()
+                .uri("/v1/models/active")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(retrieve_alias.status(), StatusCode::OK);
+
+    let post_live = app_router
+        .oneshot(
+            axum::http::Request::builder()
+                .method(Method::POST)
+                .uri("/v1/chat/completions")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    r#"{"model":"active","messages":[{"role":"user","content":"hi"}]}"#,
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(post_live.status(), StatusCode::OK);
+    let upstream_req = seen_body_rx.await.unwrap();
+    assert!(
+        upstream_req.contains(r#""model":"Loaded-Model""#),
+        "expected rewritten model in upstream request: {upstream_req}"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn hotswap_caller_extracts_peer_ip_forwarded_and_user_agent() {
+    let mut ext = axum::http::Extensions::new();
+    let addr: std::net::SocketAddr = "192.0.2.42:54321".parse().unwrap();
+    ext.insert(axum::extract::ConnectInfo(addr));
+    let mut headers = HeaderMap::new();
+    headers.insert("x-forwarded-for", HeaderValue::from_static("198.51.100.7"));
+    headers.insert(
+        "user-agent",
+        HeaderValue::from_static("bifrost/1.2\tclient"),
+    );
+    let uri: axum::http::Uri = "/v1/chat/completions".parse().unwrap();
+    let caller = super::proxy::extract_hotswap_caller(&ext, &headers, &uri);
+    assert_eq!(caller.client_ip.as_deref(), Some("192.0.2.42"));
+    assert_eq!(caller.forwarded_for.as_deref(), Some("198.51.100.7"));
+    assert_eq!(caller.user_agent.as_deref(), Some("bifrost/1.2client"));
+    assert_eq!(caller.path.as_deref(), Some("/v1/chat/completions"));
+}
+
+#[test]
+fn active_model_alias_prefers_text_llm_metadata_over_concurrent_media_model() {
+    use super::models::{build_active_alias_model_info, build_active_alias_model_object};
+    let targets = vec![
+        RouteTarget {
+            model: "Diffusion-Image".into(),
+            group: "img-grp".into(),
+            url: "http://127.0.0.1:7778".into(),
+            max_model_len: Some(262_144),
+            model_meta: Some(crate::prom::ModelMetadata {
+                modality: Some("text->image".into()),
+                input_modalities: vec!["text".into()],
+                output_modalities: vec!["image".into()],
+                ..Default::default()
+            }),
+            load: 0,
+            source: "flare",
+        },
+        RouteTarget {
+            model: "Text-LLM-32B".into(),
+            group: "llm-grp".into(),
+            url: "http://127.0.0.1:7777".into(),
+            max_model_len: Some(65_536),
+            model_meta: Some(crate::prom::ModelMetadata {
+                modality: Some("text->text".into()),
+                input_modalities: vec!["text".into()],
+                output_modalities: vec!["text".into()],
+                ..Default::default()
+            }),
+            load: 1,
+            source: "flare",
+        },
+    ];
+
+    let obj = build_active_alias_model_object("active", &targets);
+    assert_eq!(obj["chaldea"]["active_target"], "Text-LLM-32B");
+    assert_eq!(obj["max_model_len"], 65_536);
+    assert_eq!(obj["architecture"]["modality"], "text->text");
+
+    let info = build_active_alias_model_info("active", &targets);
+    assert_eq!(info["model_info"]["mode"], "chat");
+    assert_eq!(info["model_info"]["max_input_tokens"], 65_536);
+    assert_eq!(info["model_info"]["chaldea_status"], "active");
+}

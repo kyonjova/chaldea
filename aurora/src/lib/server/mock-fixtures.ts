@@ -1,4 +1,4 @@
-import type { BenchmarkCatalog, BenchmarkRun, ServiceStatus } from '$lib/types';
+import type { BenchmarkCatalog, BenchmarkRun, FlareUpdateSettings, QuietHoursConfig, ServiceStatus } from '$lib/types';
 
 export const BENCH_CATALOG: BenchmarkCatalog = {
 	profiles: ['quick', 'c1', 'standard', 'full'],
@@ -472,5 +472,43 @@ export function buildMockCatalogCores() {
 				]
 			}
 		]
+	};
+}
+
+export function createInitialMockQuietHours(): QuietHoursConfig {
+	return {
+		enabled: false,
+		days: ['mon', 'tue', 'wed', 'thu', 'fri', 'sat', 'sun'],
+		start_time: '02:00',
+		end_time: '08:00',
+		stop_services: true,
+		purge_caches: false,
+		drain_timeout_seconds: 120,
+		force_after_drain: false,
+		resume_mode: 'none',
+		resume_groups: [],
+		resume_services: false
+	};
+}
+
+export function createInitialMockFlareUpdateConfig(): FlareUpdateSettings {
+	return {
+		enabled: true,
+		core_dir: '~/hyperflare/repos/hyperflare-inference',
+		core_repo_url: 'https://github.com/NVIDIA/hyperflare-inference.git',
+		core_branch: 'main',
+		build_selene: true,
+		install_agent: true,
+		update_recipes: true,
+		recipes_nodes: 'all',
+		recipes_dir: '~/hyperflare/repos/hyperflare-recipes',
+		recipes_repo_url: 'https://github.com/local-inference-lab/hyperflare-recipes.git',
+		recipes_branch: 'main',
+		update_diffusion_recipes: false,
+		diffusion_recipes_dir: '~/hyperflare/repos/hyperflare-diffusion-recipes',
+		diffusion_recipes_repo_url:
+			'https://github.com/local-inference-lab/hyperflare-diffusion-recipes.git',
+		diffusion_recipes_branch: 'main',
+		build_timeout_seconds: 1800
 	};
 }

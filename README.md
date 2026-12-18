@@ -21,14 +21,14 @@ the fleet on UPS battery events; and keep every node updated safely.
   **`chaldea top`** Corona-inspired terminal cockpit (4-Spark ultra-compact
   layout, `[v]` multi-node services modal, `[d]` graceful drain, `[VIDEO]` /
   `[DIFFUSION]` / `[OMNI]` telemetry, UPS wall-power header pill, `!RDMA DOWN`,
-  `!RDMA ERR/RETX`, and `OOM (137)` alerts). **272 Rust tests passing.**
+  `!RDMA ERR/RETX`, and `OOM (137)` alerts). **297 Rust tests passing.**
 - **`aurora/`** — Responsive desktop & mobile web dashboard (**2.3 MiB**
   production `adapter-node` bundle stripped of source maps / **4.6 MiB** with
   source maps; SvelteKit + Tailwind CSS v4 + uPlot, multi-arch `linux/arm64` +
   `linux/amd64` Docker Compose & GHCR ready) backed by Uplink's HTTP & SSE API
   with first-run single-admin auth, dry-run confirmation previews, stacked
   parallel Ignition build cards, Down Fleet bar, and optional server-side NUT
-  UPS power controls. **29 Aurora tests passing.**
+  UPS power controls. **45 Aurora tests passing.**
 
 ---
 

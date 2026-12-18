@@ -32,10 +32,18 @@ import {
 	buildMockCatalogCores,
 	buildMockCatalogInventory,
 	buildMockCatalogRecipes,
+	createInitialMockFlareUpdateConfig,
+	createInitialMockQuietHours,
 	createInitialMockBenchHistory,
 	createInitialMockServices,
 	type MockGroupDef
 } from './mock-fixtures.ts';
+import { buildSettingsView, createInitialSettingsValues } from './mock-settings.ts';
+import { buildCommandPreview } from './mock-command.ts';
+import { simulateMockJob, sleepCancelable } from './mock-simulation.ts';
+import { jsonRes, safeJson, sseRes } from './mock-http.ts';
+import { buildMockIgnitionNodes, buildMockIgnitionPlacements } from './mock-ignition.ts';
+import { buildQuietHoursStatus } from './mock-quiet-hours.ts';
 
 interface RunningLaunch {
 	group: string;
@@ -74,19 +82,8 @@ class MockCluster {
 	private opSubscribers = new Set<(ev: { event: 'state' | 'line'; data: unknown }) => void>();
 	private sampleSubscribers = new Set<(sample: LiveSample) => void>();
 	private logSubscribers = new Map<string, Set<(line: string) => void>>();
-	private quietHours: QuietHoursConfig = {
-		enabled: false,
-		days: ['mon', 'tue', 'wed', 'thu', 'fri', 'sat', 'sun'],
-		start_time: '02:00',
-		end_time: '08:00',
-		stop_services: true,
-		purge_caches: false,
-		drain_timeout_seconds: 120,
-		force_after_drain: false,
-		resume_mode: 'none',
-		resume_groups: [],
-		resume_services: false
-	};
+	private quietHours: QuietHoursConfig = createInitialMockQuietHours();
+	private settingsValues: Record<string, unknown> = createInitialSettingsValues();
 	private quietHoursSnoozedWindow: string | null = null;
 	private quietHoursLastUnloadedAt: number | null = null;
 	private quietHoursLastUnloadedGroups: string[] = [];
@@ -94,65 +91,8 @@ class MockCluster {
 	private quietHoursLastResumedAt: number | null = null;
 	private quietHoursLastEvent: string | null = null;
 	private quietHoursLastError: string | null = null;
-	private settingsValues: Record<string, unknown> = {
-		listen: '0.0.0.0:7575',
-		cluster: 'sparks-demo',
-		public_host: '192.0.2.10',
-		start_timeout_seconds: 1800,
-		'openai.enabled': true,
-		'openai.require_auth': true,
-		'openai.active_model_alias': 'active',
-		'openai.max_body_bytes': 33554432,
-		'notify.ntfy_url': 'http://192.0.2.10:8080/chaldea',
-		'notify.token': 'mock-notify-token',
-		'notify.on_start_failure': true,
-		'openai.hotswap.enabled': true,
-		'openai.hotswap.include_saved_groups': true,
-		'openai.hotswap.allowed_groups': ['ds41f', 'glm53f'],
-		'openai.hotswap.exclude_groups': [],
-		'openai.hotswap.model_map': { active: 'ds41f' },
-		'openai.hotswap.drain_timeout_seconds': 30,
-		'openai.hotswap.swap_timeout_seconds': 180,
-		'openai.hotswap.max_waiters': 16,
-		'openai.hotswap.idle_unload_minutes': 30,
-		'openai.hotswap.idle_unload_action': 'stop',
-		'openai.hotswap.idle_unload_sleep_level': 'auto',
-		'openai.hotswap.max_loaded_groups': 0,
-		'quiet_hours.enabled': false,
-		'quiet_hours.start_time': '02:00',
-		'quiet_hours.end_time': '08:00',
-		'quiet_hours.resume_mode': 'none',
-		'ups.enabled': false,
-		'ups.host': '192.0.2.50',
-		'ups.port': 3493,
-		'ups.ups_name': 'cyberpower',
-		'catalog.models_dir': '/mnt/models',
-		'catalog.hf_program': 'hf',
-		'ssh.enabled': false,
-		'ssh.nodes': { 'spark-1': 'spark-1-fabric' },
-		'retention.audit_retention_days': 90,
-		'retention.log_max_bytes': 10485760
-	};
 	private flareUpdateSeq = 1;
-	private flareUpdateConfig: FlareUpdateSettings = {
-		enabled: true,
-		core_dir: '~/hyperflare/repos/hyperflare-inference',
-		core_repo_url: 'https://github.com/NVIDIA/hyperflare-inference.git',
-		core_branch: 'main',
-		build_selene: true,
-		install_agent: true,
-		update_recipes: true,
-		recipes_nodes: 'all',
-		recipes_dir: '~/hyperflare/repos/hyperflare-recipes',
-		recipes_repo_url: 'https://github.com/local-inference-lab/hyperflare-recipes.git',
-		recipes_branch: 'main',
-		update_diffusion_recipes: false,
-		diffusion_recipes_dir: '~/hyperflare/repos/hyperflare-diffusion-recipes',
-		diffusion_recipes_repo_url:
-			'https://github.com/local-inference-lab/hyperflare-diffusion-recipes.git',
-		diffusion_recipes_branch: 'main',
-		build_timeout_seconds: 1800
-	};
+	private flareUpdateConfig: FlareUpdateSettings = createInitialMockFlareUpdateConfig();
 	private currentFlareUpdate: FlareUpdateJob | null = null;
 	private lastFlareParity: FlareParityReport | null = null;
 	private flareUpdateCancelRequested = false;
@@ -823,170 +763,7 @@ class MockCluster {
 		return jsonRes({ operation: op, ...extraPayload }, 202);
 	}
 
-	private async sleepCancelable(ms: number): Promise<boolean> {
-		const end = Date.now() + ms;
-		while (Date.now() < end) {
-			if (this.opCancelRequested) return true;
-			await new Promise((r) => setTimeout(r, 150));
-		}
-		return this.opCancelRequested;
-	}
 
-	private settingsView() {
-		const value = (key: string) => this.settingsValues[key];
-		const field = (
-			key: string,
-			label: string,
-			help: string,
-			kind:
-				| 'bool'
-				| 'int'
-				| 'string'
-				| 'optional_string'
-				| 'string_list'
-				| 'string_map'
-				| 'enum'
-				| 'secret',
-			extra: Record<string, unknown> = {}
-		) => ({
-			key,
-			label,
-			help,
-			kind,
-			value: kind === 'secret' ? null : value(key),
-			configured: true,
-			...(kind === 'secret' ? { secret: true, write_only: true } : {}),
-			...extra
-		});
-		return {
-			settings_path: '/home/operator/.config/chaldea/uplink.toml',
-			warnings: [],
-			restart_required: true,
-			groups: [
-				{
-					name: 'General',
-					fields: [
-						field('listen', 'API listen address', 'Address and port for the Uplink control/API listener.', 'string', {
-							format: 'socket_addr'
-						}),
-						field('cluster', 'Orbit cluster', 'Optional cluster name passed to flare orbit.', 'optional_string'),
-						field('public_host', 'Public host', 'Optional host shown in served model URLs.', 'optional_string'),
-						field('start_timeout_seconds', 'Start timeout (s)', 'Maximum time for a group start operation.', 'int', {
-							min: 10,
-							max: 3600
-						})
-					]
-				},
-				{
-					name: 'Notifications',
-					fields: [
-						field('notify.ntfy_url', 'ntfy topic URL', 'Write-only ntfy target URL.', 'secret', {
-							format: 'url'
-						}),
-						field('notify.token', 'ntfy bearer token', 'Write-only ntfy access token.', 'secret'),
-						field('notify.on_start_failure', 'On start failure', 'Alert when a start or switch operation fails.', 'bool')
-					]
-				},
-				{
-					name: 'OpenAI Router',
-					fields: [
-						field('openai.enabled', 'Enable OpenAI router', 'Expose the dedicated /v1 inference listener.', 'bool'),
-						field('openai.require_auth', 'Require bearer auth', 'Require an inference API key on /v1/* routes.', 'bool'),
-						field('openai.active_model_alias', 'Active model alias', 'Optional virtual model name for the currently serving model.', 'optional_string'),
-						field('openai.max_body_bytes', 'Max request body (bytes)', 'Maximum incoming inference request body size.', 'int', {
-							min: 1024,
-							max: 1073741824
-						})
-					]
-				},
-				{
-					name: 'Hotswap & Idle',
-					fields: [
-						field('openai.hotswap.enabled', 'Enable hotswap', 'Allow on-demand loading of dormant saved groups.', 'bool'),
-						field('openai.hotswap.include_saved_groups', 'Auto-include saved groups', 'Expose every saved group except exclude_groups.', 'bool'),
-						field('openai.hotswap.allowed_groups', 'Allowed groups', 'Saved group names eligible for hotswap.', 'string_list'),
-						field('openai.hotswap.exclude_groups', 'Excluded groups', 'Groups excluded from hotswap and idle auto-unload.', 'string_list'),
-						field('openai.hotswap.model_map', 'Model alias map', 'Requested model ID to saved Orbit group name.', 'string_map'),
-						field('openai.hotswap.drain_timeout_seconds', 'Drain timeout (s)', 'Seconds to wait for busy groups to drain.', 'int', {
-							min: 0,
-							max: 1800
-						}),
-						field('openai.hotswap.swap_timeout_seconds', 'Swap timeout (s)', 'Maximum caller wait for a cold swap.', 'int', {
-							min: 10,
-							max: 1800
-						}),
-						field('openai.hotswap.max_waiters', 'Max coalesced waiters', 'Maximum callers queued behind a swap.', 'int', {
-							min: 1,
-							max: 1024
-						}),
-						field('openai.hotswap.idle_unload_minutes', 'Idle unload (minutes)', 'Zero disables idle auto-unload.', 'int', {
-							min: 0,
-							max: 10080
-						}),
-						field('openai.hotswap.idle_unload_action', 'Idle unload action', 'Stop the group or put it into Helios GPU sleep.', 'enum', {
-							options: ['stop', 'sleep']
-						}),
-						field('openai.hotswap.idle_unload_sleep_level', 'Idle sleep level', 'Auto resolves per node memory type.', 'enum', {
-							options: ['auto', '1', '2']
-						}),
-						field('openai.hotswap.max_loaded_groups', 'Max loaded groups', 'Zero means unlimited.', 'int', {
-							min: 0,
-							max: 256
-						})
-					]
-				},
-				{
-					name: 'Catalog',
-					fields: [
-						field('catalog.models_dir', 'Models directory', 'Absolute local models directory.', 'string', {
-							format: 'absolute_path'
-						}),
-						field('catalog.hf_program', 'hf executable', 'Path or name of the Hugging Face CLI helper.', 'string')
-					]
-				},
-				{
-					name: 'SSH Telemetry',
-					fields: [
-						field('ssh.enabled', 'Enable SSH telemetry', 'Collect supplemental peer telemetry over SSH.', 'bool'),
-						field('ssh.nodes', 'SSH nodes', 'Orbit node name to SSH destination map.', 'string_map')
-					]
-				},
-				{
-					name: 'Quiet Hours',
-					fields: [
-						field('quiet_hours.enabled', 'Enable Quiet Hours', 'Unload inference groups during the quiet window.', 'bool'),
-						field('quiet_hours.start_time', 'Start time', 'Local 24-hour HH:MM start time.', 'string', { format: 'hhmm' }),
-						field('quiet_hours.end_time', 'End time', 'Local 24-hour HH:MM end time.', 'string', { format: 'hhmm' }),
-						field('quiet_hours.resume_mode', 'Resume mode', 'What to restart when the quiet window ends.', 'enum', {
-							options: ['none', 'last_running', 'saved_groups']
-						})
-					]
-				},
-				{
-					name: 'UPS',
-					fields: [
-						field('ups.enabled', 'Enable UPS protection', 'Poll NUT upsd and unload on battery power.', 'bool'),
-						field('ups.host', 'NUT host', 'Hostname or IP of the NUT upsd server.', 'string'),
-						field('ups.port', 'NUT port', 'TCP port of the NUT upsd server.', 'int', { min: 1, max: 65535 }),
-						field('ups.ups_name', 'UPS device name', 'Device name defined in ups.conf.', 'string', { format: 'ups_name' })
-					]
-				},
-				{
-					name: 'Retention',
-					fields: [
-						field('retention.audit_retention_days', 'Audit retention (days)', 'Zero keeps archives by size/count only.', 'int', {
-							min: 0,
-							max: 3650
-						}),
-						field('retention.log_max_bytes', 'Uplink log max bytes', 'Rotate detached uplink.log at this size.', 'int', {
-							min: 65536,
-							max: 1073741824
-						})
-					]
-				}
-			]
-		};
-	}
 
 	async handle(event: RequestEvent, subpath: string): Promise<Response> {
 		const method = event.request.method;
@@ -1101,7 +878,7 @@ class MockCluster {
 				this.emitOp('state', op);
 				for (const node of NODE_NAMES) {
 					this.appendOpLog(`[purge] dropping page caches on ${node}...`);
-					if (await this.sleepCancelable(350)) return;
+					if (await sleepCancelable(350, () => this.opCancelRequested)) return;
 				}
 				this.appendOpLog('[purge] reclaimed 4.2 GiB across 4 nodes');
 			});
@@ -1141,7 +918,7 @@ class MockCluster {
 					op.phase = 'draining';
 					this.emitOp('state', op);
 					this.appendOpLog(`[chaldea] draining active requests on ${holders.join(', ')}...`);
-					if (await this.sleepCancelable(1800)) return;
+					if (await sleepCancelable(1800, () => this.opCancelRequested)) return;
 					for (const h of holders) {
 						const l = this.running.get(h);
 						if (l) l.forcedBusy = 0;
@@ -1151,14 +928,14 @@ class MockCluster {
 					op.phase = 'stopping';
 					this.emitOp('state', op);
 					this.appendOpLog(`[flare] flare orbit stop ${h}`);
-					if (await this.sleepCancelable(700)) return;
+					if (await sleepCancelable(700, () => this.opCancelRequested)) return;
 					this.running.delete(h);
 					this.appendOpLog(`[flare] group ${h} stopped`);
 				}
 				op.phase = 'purging';
 				this.emitOp('state', op);
 				this.appendOpLog('[pre_start] chaldea-purge-all across spark-0..spark-3');
-				if (await this.sleepCancelable(600)) return;
+				if (await sleepCancelable(600, () => this.opCancelRequested)) return;
 
 				await this.runStartSequence(op, def);
 			});
@@ -1190,7 +967,7 @@ class MockCluster {
 					op.phase = 'purging';
 					this.emitOp('state', op);
 					this.appendOpLog('[pre_start] chaldea-purge-all across target nodes');
-					if (await this.sleepCancelable(600)) return;
+					if (await sleepCancelable(600, () => this.opCancelRequested)) return;
 					await this.runStartSequence(op, def);
 				});
 			}
@@ -1208,12 +985,12 @@ class MockCluster {
 						op.phase = 'draining';
 						this.emitOp('state', op);
 						this.appendOpLog(`[chaldea] waiting for in-flight requests on ${groupName} to finish...`);
-						if (await this.sleepCancelable(1600)) return;
+						if (await sleepCancelable(1600, () => this.opCancelRequested)) return;
 					}
 					op.phase = 'stopping';
 					this.emitOp('state', op);
 					this.appendOpLog(`[flare] flare orbit stop ${groupName}`);
-					if (await this.sleepCancelable(700)) return;
+					if (await sleepCancelable(700, () => this.opCancelRequested)) return;
 					this.running.delete(groupName);
 					this.appendOpLog(`[flare] group ${groupName} stopped`);
 				});
@@ -1243,7 +1020,7 @@ class MockCluster {
 					op.phase = 'sleeping';
 					this.emitOp('state', op);
 					this.appendOpLog(`[flare] flare orbit sleep --level ${level} --timeout 30 ${groupName}`);
-					if (await this.sleepCancelable(700)) return;
+					if (await sleepCancelable(700, () => this.opCancelRequested)) return;
 					launch.sleeping = true;
 					launch.sleepLevel = level;
 					launch.forcedBusy = 0;
@@ -1265,7 +1042,7 @@ class MockCluster {
 					op.phase = 'waking';
 					this.emitOp('state', op);
 					this.appendOpLog(`[flare] flare orbit wake ${groupName}`);
-					if (await this.sleepCancelable(700)) return;
+					if (await sleepCancelable(700, () => this.opCancelRequested)) return;
 					launch.sleeping = false;
 					launch.sleepLevel = null;
 					this.appendOpLog(`[flare] group ${launch.id} awake: restored 42.0 GiB (90 ms)`);
@@ -1447,7 +1224,7 @@ class MockCluster {
 					op.phase = 'starting';
 					this.emitOp('state', op);
 					this.appendOpLog(`[service] starting ${svc.name} on ${svc.node ?? 'spark-0'}…`);
-					if (await this.sleepCancelable(900)) return;
+					if (await sleepCancelable(900, () => this.opCancelRequested)) return;
 					svc.state = 'ready';
 					svc.latency_ms = 5;
 					svc.http_status = svc.kind === 'tcp' ? null : 200;
@@ -1468,7 +1245,7 @@ class MockCluster {
 					op.phase = 'stopping';
 					this.emitOp('state', op);
 					this.appendOpLog(`[service] stopping ${svc.name} on ${svc.node ?? 'spark-0'}…`);
-					if (await this.sleepCancelable(700)) return;
+					if (await sleepCancelable(700, () => this.opCancelRequested)) return;
 					svc.state = 'stopped';
 					svc.latency_ms = null;
 					svc.http_status = null;
@@ -1531,7 +1308,7 @@ class MockCluster {
 					op.phase = 'starting_comfy';
 					this.emitOp('state', op);
 					this.appendOpLog('[full] starting ComfyUI after Flare KV pool allocation…');
-					if (await this.sleepCancelable(700)) return;
+					if (await sleepCancelable(700, () => this.opCancelRequested)) return;
 					comfy.state = 'ready';
 					comfy.latency_ms = 5;
 					comfy.http_status = 200;
@@ -1544,7 +1321,7 @@ class MockCluster {
 					op.phase = 'stopping_comfy';
 					this.emitOp('state', op);
 					this.appendOpLog('[full] stopping ComfyUI first…');
-					if (await this.sleepCancelable(600)) return;
+					if (await sleepCancelable(600, () => this.opCancelRequested)) return;
 					comfy.state = 'stopped';
 					comfy.latency_ms = null;
 					comfy.http_status = null;
@@ -1552,7 +1329,7 @@ class MockCluster {
 					this.emitOp('state', op);
 					for (const name of [...this.running.keys()]) {
 						this.appendOpLog(`[full] stopping Flare group ${name}…`);
-						if (await this.sleepCancelable(600)) return;
+						if (await sleepCancelable(600, () => this.opCancelRequested)) return;
 						this.running.delete(name);
 					}
 					this.appendOpLog('[full] stack stopped');
@@ -1564,7 +1341,7 @@ class MockCluster {
 					op.phase = 'stopping';
 					this.emitOp('state', op);
 					this.appendOpLog('[full] stopping ComfyUI + Flare…');
-					if (await this.sleepCancelable(700)) return;
+					if (await sleepCancelable(700, () => this.opCancelRequested)) return;
 					comfy.state = 'stopped';
 					for (const name of [...this.running.keys()]) this.running.delete(name);
 					await this.runStartSequence(op, def);
@@ -1572,7 +1349,7 @@ class MockCluster {
 					op.phase = 'starting_comfy';
 					this.emitOp('state', op);
 					this.appendOpLog('[full] starting ComfyUI…');
-					if (await this.sleepCancelable(700)) return;
+					if (await sleepCancelable(700, () => this.opCancelRequested)) return;
 					comfy.state = 'ready';
 					comfy.latency_ms = 5;
 					comfy.http_status = 200;
@@ -1908,7 +1685,16 @@ class MockCluster {
 		}
 
 		if (subpath === 'quiet-hours' && method === 'GET') {
-			return jsonRes(this.buildQuietHoursStatus());
+			return jsonRes(buildQuietHoursStatus({
+			quietHours: this.quietHours,
+			snoozedWindow: this.quietHoursSnoozedWindow,
+			lastUnloadedAt: this.quietHoursLastUnloadedAt,
+			lastUnloadedGroups: this.quietHoursLastUnloadedGroups,
+			lastUnloadedServices: this.quietHoursLastUnloadedServices,
+			lastResumedAt: this.quietHoursLastResumedAt,
+			lastEvent: this.quietHoursLastEvent,
+			lastError: this.quietHoursLastError
+		}));
 		}
 
 		if (subpath === 'quiet-hours' && method === 'POST') {
@@ -1971,7 +1757,16 @@ class MockCluster {
 				event: 'quiet_hours_updated',
 				key: 'operator'
 			});
-			return jsonRes(this.buildQuietHoursStatus());
+			return jsonRes(buildQuietHoursStatus({
+			quietHours: this.quietHours,
+			snoozedWindow: this.quietHoursSnoozedWindow,
+			lastUnloadedAt: this.quietHoursLastUnloadedAt,
+			lastUnloadedGroups: this.quietHoursLastUnloadedGroups,
+			lastUnloadedServices: this.quietHoursLastUnloadedServices,
+			lastResumedAt: this.quietHoursLastResumedAt,
+			lastEvent: this.quietHoursLastEvent,
+			lastError: this.quietHoursLastError
+		}));
 		}
 
 		if (subpath === 'quiet-hours/snooze' && method === 'POST') {
@@ -1984,7 +1779,16 @@ class MockCluster {
 				if (!this.quietHours.enabled) {
 					return jsonRes({ error: 'Quiet Hours are disabled' }, 409);
 				}
-				const status = this.buildQuietHoursStatus();
+				const status = buildQuietHoursStatus({
+			quietHours: this.quietHours,
+			snoozedWindow: this.quietHoursSnoozedWindow,
+			lastUnloadedAt: this.quietHoursLastUnloadedAt,
+			lastUnloadedGroups: this.quietHoursLastUnloadedGroups,
+			lastUnloadedServices: this.quietHoursLastUnloadedServices,
+			lastResumedAt: this.quietHoursLastResumedAt,
+			lastEvent: this.quietHoursLastEvent,
+			lastError: this.quietHoursLastError
+		});
 				const target = status.active_window_id ?? status.next_window_id;
 				if (!target) {
 					return jsonRes({ error: 'no upcoming Quiet Hours window configured' }, 409);
@@ -1999,7 +1803,16 @@ class MockCluster {
 				event: action === 'clear' ? 'quiet_hours_snooze_cleared' : 'quiet_hours_snoozed',
 				key: 'operator'
 			});
-			return jsonRes(this.buildQuietHoursStatus());
+			return jsonRes(buildQuietHoursStatus({
+			quietHours: this.quietHours,
+			snoozedWindow: this.quietHoursSnoozedWindow,
+			lastUnloadedAt: this.quietHoursLastUnloadedAt,
+			lastUnloadedGroups: this.quietHoursLastUnloadedGroups,
+			lastUnloadedServices: this.quietHoursLastUnloadedServices,
+			lastResumedAt: this.quietHoursLastResumedAt,
+			lastEvent: this.quietHoursLastEvent,
+			lastError: this.quietHoursLastError
+		}));
 		}
 
 		if (subpath === 'fleet/down' && method === 'POST') {
@@ -2019,7 +1832,7 @@ class MockCluster {
 					this.appendOpLog(
 						`[fleet] stopping ${runningGroups.length} group(s), ${stoppableServices.length} service(s)…`
 					);
-					if (await this.sleepCancelable(500)) return;
+					if (await sleepCancelable(500, () => this.opCancelRequested)) return;
 					this.running.clear();
 					for (const svc of stoppableServices) {
 						svc.state = 'stopped';
@@ -2140,7 +1953,7 @@ class MockCluster {
 		}
 
 		if (subpath === 'settings' && method === 'GET') {
-			return jsonRes(this.settingsView());
+			return jsonRes(buildSettingsView(this.settingsValues));
 		}
 
 		if (subpath === 'settings' && method === 'POST') {
@@ -2179,7 +1992,7 @@ class MockCluster {
 			}
 			return jsonRes({
 				changed_keys: changedKeys,
-				settings: this.settingsView(),
+				settings: buildSettingsView(this.settingsValues),
 				restart_required: true
 			});
 		}
@@ -2442,14 +2255,14 @@ class MockCluster {
 
 		if (subpath === 'groups/build-command' && method === 'POST') {
 			const spec = (await safeJson(event.request)) as unknown as OrbitRunSpec;
-			const built = this.buildCommandPreview(spec);
+			const built = buildCommandPreview(spec);
 			if ('error' in built) return jsonRes(built, 400);
 			return jsonRes(built);
 		}
 
 		if (subpath === 'groups/launch' && method === 'POST') {
 			const spec = (await safeJson(event.request)) as unknown as OrbitRunSpec;
-			const built = this.buildCommandPreview(spec);
+			const built = buildCommandPreview(spec);
 			if ('error' in built) return jsonRes(built, 400);
 			if (spec.dry_run) {
 				return jsonRes({ ...built, output: `[dry-run] Validated placement on ${built.nodes.join(',')} (${built.transport})` });
@@ -2607,8 +2420,8 @@ class MockCluster {
 
 		if (subpath === 'catalog/ignition' && method === 'GET') {
 			const active = [...this.activeIgns.values()];
-			const nodes = this.buildMockIgnitionNodes();
-			const placements = this.buildMockIgnitionPlacements(nodes);
+			const nodes = buildMockIgnitionNodes({ activeJobs: this.activeIgns.values(), runningGroups: [...this.running.keys()], customGroups: this.customGroups });
+			const placements = buildMockIgnitionPlacements(nodes);
 			return jsonRes({
 				active,
 				current: active[active.length - 1] ?? this.ignHistory[0] ?? null,
@@ -2631,7 +2444,7 @@ class MockCluster {
 					r.repository.toLowerCase() === lower.split('@')[0] ||
 					lower.includes(r.repository.toLowerCase())
 			);
-			const nodes = this.buildMockIgnitionNodes();
+			const nodes = buildMockIgnitionNodes({ activeJobs: this.activeIgns.values(), runningGroups: [...this.running.keys()], customGroups: this.customGroups });
 			if (!hit) {
 				return jsonRes({
 					query,
@@ -2794,7 +2607,7 @@ class MockCluster {
 			const model = (body.model ?? '').trim();
 			if (!model) return jsonRes({ error: 'model is required' }, 400);
 
-			const nodeCandidates = this.buildMockIgnitionNodes();
+			const nodeCandidates = buildMockIgnitionNodes({ activeJobs: this.activeIgns.values(), runningGroups: [...this.running.keys()], customGroups: this.customGroups });
 			const hasNode = Boolean(body.node?.trim());
 			const hasNodes = Array.isArray(body.nodes) && body.nodes.length > 0;
 			if (hasNode && hasNodes) {
@@ -2804,7 +2617,7 @@ class MockCluster {
 			if (hasNodes) {
 				targetNodes = body.nodes!.map((n) => n.trim()).filter(Boolean);
 			} else if (body.tp_size && body.tp_size > 1) {
-				const placements = this.buildMockIgnitionPlacements(nodeCandidates).filter(
+				const placements = buildMockIgnitionPlacements(nodeCandidates).filter(
 					(p) => p.tp_size === body.tp_size
 				);
 				if (placements.length === 0) {
@@ -3998,7 +3811,7 @@ class MockCluster {
 		];
 		for (const line of steps) {
 			this.appendOpLog(line);
-			if (await this.sleepCancelable(650)) {
+			if (await sleepCancelable(650, () => this.opCancelRequested)) {
 				this.running.delete(def.name);
 				return;
 			}
@@ -4129,234 +3942,13 @@ class MockCluster {
 		for (const s of this.auditSubscribers) s(full);
 	}
 
-	private buildCommandPreview(spec: OrbitRunSpec) {
-		const rawCore = (spec.core ?? '').trim();
-		if (!rawCore) {
-			return { error: 'core path or owner/repo[@rev] is required' };
-		}
-		if (/^https?:\/\//i.test(rawCore)) {
-			return {
-				error:
-					'Paste full Hugging Face URLs through "Verify & Pull README" first (flare orbit run expects owner/repo[@rev] or an absolute /path/to/core)'
-			};
-		}
-		const isAbsPath = rawCore.startsWith('/') || /^[a-zA-Z0-9._-]+:\/\S+/.test(rawCore);
-		const isHfRepo = /^[a-zA-Z0-9._-]+\/[a-zA-Z0-9._-]+(@[a-zA-Z0-9._/-]+)?$/.test(rawCore);
-		if (!isAbsPath && !isHfRepo) {
-			return {
-				error: `invalid core '${rawCore}' — pick a downloaded core, enter an absolute /path/to/core, or use owner/repo[@rev]`
-			};
-		}
-
-		const nodes = spec.nodes?.length > 0 ? spec.nodes : [...NODE_NAMES];
-		const roceFlag =
-			spec.roce_topology === 'ring' || (spec.roce_topology !== 'direct' && nodes.length === 4)
-				? '--roce-ring'
-				: spec.roce_topology === 'chain' || nodes.length === 3
-					? '--roce-chain'
-					: null;
-		const coreArg =
-			spec.read_in_place && rawCore.startsWith('/mnt/models')
-				? `${nodes[0]}:${rawCore}`
-				: rawCore;
-		const args = [coreArg, '--nodes', nodes.join(',')];
-		if (roceFlag) args.push(roceFlag);
-		if (spec.roce_proxy && roceFlag) args.push('--roce-proxy');
-		if (spec.name) args.push('--name', spec.name);
-		if (spec.persistent) args.push('--persistent');
-		if (spec.dry_run) args.push('--dry-run');
-		else args.push('--detach');
-		if (spec.host) args.push('--host', spec.host);
-		if (spec.port) args.push('--port', String(spec.port));
-		if (spec.served_model_name) args.push('--served-model-name', spec.served_model_name);
-		if (spec.embedding_table_storage) args.push('--embedding-table-storage', spec.embedding_table_storage);
-		if (spec.embedding_table_cache_size) args.push('--embedding-table-cache-size', spec.embedding_table_cache_size);
-		if (spec.embedding_table_workers) args.push('--embedding-table-workers', String(spec.embedding_table_workers));
-		if (spec.embedding_table_resident_scales) args.push('--embedding-table-resident-scales');
-		if (spec.mtp_draft_tokens) args.push('--mtp-draft-tokens', String(spec.mtp_draft_tokens));
-		if (spec.mtp_adaptive_verification) args.push('--mtp-adaptive-verification');
-		if (spec.mtp_adaptive_verification_alpha != null) {
-			args.push('--mtp-adaptive-verification-alpha', String(spec.mtp_adaptive_verification_alpha));
-		}
-			if (spec.lossless_kv_compression) args.push('--lossless-kv-compression', spec.lossless_kv_compression);
-			if (spec.memory_limit) args.push('--memory-limit', spec.memory_limit);
-			if (spec.audio_voices_dir?.trim()) {
-				const dir = spec.audio_voices_dir.trim();
-				if (
-					!dir.startsWith('/') ||
-					dir.includes('..') ||
-					!/^[A-Za-z0-9_./:@-]+$/.test(dir)
-				) {
-					return {
-						error: `invalid audio_voices_dir '${dir}' (must be an absolute path without '..')`
-					};
-				}
-				args.push('--audio-voices-dir', dir);
-			}
-			if (spec.sleep_on_idle?.trim()) {
-				const duration = spec.sleep_on_idle.trim();
-				const match = /^(\d+)([smh]?)$/i.exec(duration);
-				const valid =
-					/^off$/i.test(duration) ||
-					Boolean(match && match[1].length <= 9 && Number(match[1]) > 0);
-				if (!valid) {
-					return {
-						error: `invalid sleep_on_idle '${duration}' (expected off or a positive duration such as 30s, 5m, or 1h)`
-					};
-				}
-				args.push('--sleep-on-idle', duration);
-			}
-			if (spec.sleep_on_idle_level?.trim()) {
-				const level = spec.sleep_on_idle_level.trim().toLowerCase();
-				if (!['auto', '1', '2'].includes(level)) {
-					return { error: `invalid sleep_on_idle_level '${level}' (expected auto, 1, or 2)` };
-				}
-				args.push('--sleep-on-idle-level', level);
-			}
-			if (spec.wake_on_request) args.push('--wake-on-request');
-			if (spec.publisher_keys) args.push('--publisher-keys', spec.publisher_keys);
-		if (spec.approve_publisher) args.push('--dangerously-accept-publisher', spec.approve_publisher);
-		if (spec.approve_key_fingerprint) args.push('--dangerously-approve-key', spec.approve_key_fingerprint);
-		if (Array.isArray(spec.extra_args)) {
-			for (const tok of spec.extra_args) {
-				const clean = tok.trim();
-				if (!clean) continue;
-				if (clean.startsWith('--dangerously-') || ['--nodes', '--persistent', '--name'].includes(clean)) {
-					return { error: `flag '${clean}' cannot be passed via extra_args (use its dedicated field)` };
-				}
-				args.push(clean);
-			}
-		}
-
-		const warnings: string[] = [];
-		if (rawCore.startsWith('/mnt/models') && !spec.read_in_place) {
-			warnings.push('Core path is under /mnt/models — Orbit will stage slices into each Spark’s fast local NVMe cache.');
-		}
-		return {
-			args,
-			command: `flare orbit run ${args.join(' ')}`,
-			persistent: Boolean(spec.persistent),
-			dry_run: Boolean(spec.dry_run),
-			nodes,
-			roce_flag: roceFlag,
-			transport: roceFlag ? roceFlag.replace('--', '') : nodes.length === 2 ? 'direct' : 'single',
-			warnings
-		};
-	}
 
 	private emitIgn(event: 'state' | 'line', data: unknown) {
 		for (const s of this.ignSubscribers) s({ event, data });
 	}
 
-	private buildMockIgnitionNodes(): IgnitionNodeCandidate[] {
-		const activeMap = new Map<string, number>();
-		for (const j of this.activeIgns.values()) {
-			if (j.state !== 'running') continue;
-			for (const n of j.nodes?.length ? j.nodes : [j.node]) {
-				activeMap.set(n, j.id);
-			}
-		}
-		let picked = false;
-		return NODE_NAMES.map((name, idx) => {
-			const busyGroups = [...this.running.keys()].filter((g) => {
-				const def = this.customGroups.find((d) => d.name === g);
-				return !def || def.nodes.includes(name);
-			});
-			const activeJobId = activeMap.get(name) ?? null;
-			const ignitionBusy = activeJobId != null;
-			const idle = busyGroups.length === 0 && !ignitionBusy;
-			const recommended = idle && !picked;
-			if (recommended) picked = true;
-			return {
-				name,
-				is_controller: idx === 0,
-				reachable: true,
-				idle,
-				ignition_busy: ignitionBusy,
-				active_job_id: activeJobId,
-				busy_groups: busyGroups,
-				mem_total_bytes: Math.round(128 * GIB),
-				mem_free_bytes: Math.round((idle ? 120 : 28) * GIB),
-				disk_free_bytes: Math.round(1800 * GIB),
-				recommended
-			};
-		});
-	}
 
-	private buildMockIgnitionPlacements(nodes: IgnitionNodeCandidate[]) {
-		const idleSet = new Set(nodes.filter((n) => n.idle).map((n) => n.name));
-		const out: Array<{
-			tp_size: number;
-			nodes: string[];
-			roce_flag: string | null;
-			transport_label: string;
-		}> = [];
-		for (const n of NODE_NAMES) {
-			if (idleSet.has(n)) {
-				out.push({ tp_size: 1, nodes: [n], roce_flag: null, transport_label: 'Single Spark' });
-			}
-		}
-		const nLen = NODE_NAMES.length;
-		for (let tp = 2; tp <= idleSet.size; tp++) {
-			const seen = new Set<string>();
-			for (let start = 0; start < nLen; start++) {
-				const slice: string[] = [];
-				for (let k = 0; k < tp; k++) slice.push(NODE_NAMES[(start + k) % nLen]);
-				if (!slice.every((n) => idleSet.has(n))) continue;
-				const key = tp === nLen ? [...slice].sort().join(',') : slice.join(',');
-				if (seen.has(key)) continue;
-				seen.add(key);
-				const roce_flag = tp === nLen ? '--roce-ring' : tp >= 3 ? '--roce-chain' : null;
-				const transport_label =
-					roce_flag === '--roce-ring'
-						? 'RoCE ring (--roce-ring)'
-						: roce_flag === '--roce-chain'
-							? 'RoCE chain (--roce-chain)'
-							: 'Direct CX-7';
-				out.push({ tp_size: tp, nodes: slice, roce_flag, transport_label });
-			}
-		}
-		return out;
-	}
 
-	private async simulateJob<
-		J extends {
-			id: number;
-			state: string;
-			finished_at?: number | null;
-			error?: string | null;
-			log?: string[];
-		}
-	>(opts: {
-		job: J;
-		lines: string[];
-		delayMs: number;
-		cancelError?: string;
-		isCancelled: () => boolean;
-		emit: (event: 'state' | 'line', data: unknown) => void;
-		recordHistory: (job: J) => void;
-		onSucceeded: () => void;
-	}) {
-		const { job, lines, delayMs, cancelError, isCancelled, emit, recordHistory, onSucceeded } = opts;
-		for (const line of lines) {
-			if (isCancelled()) {
-				job.state = 'cancelled';
-				job.finished_at = Date.now();
-				if (cancelError) job.error = cancelError;
-				recordHistory(job);
-				emit('state', job);
-				return;
-			}
-			job.log = [...(job.log ?? []), line];
-			emit('line', { job: job.id, line });
-			await new Promise((r) => setTimeout(r, delayMs));
-		}
-		job.state = 'succeeded';
-		job.finished_at = Date.now();
-		recordHistory(job);
-		emit('state', job);
-		onSucceeded();
-	}
 
 	private async simulateIgnition(job: IgnitionJob) {
 		const jobNodes = job.nodes?.length ? job.nodes : [job.node];
@@ -4373,7 +3965,7 @@ class MockCluster {
 			`${r0Prefix}[${job.binary}] Writing native core into ~/.cache/flare/cores on ${job.node}…`,
 			`[chaldea] Ignition TP${jobNodes.length} build #${job.id} succeeded (core published on ${job.node}) — refreshing core inventory`
 		];
-		await this.simulateJob({
+		await simulateMockJob({
 			job,
 			lines,
 			delayMs: 650,
@@ -4408,7 +4000,7 @@ class MockCluster {
 	}
 
 	private async simulateDownload(job: DownloadJob) {
-		await this.simulateJob({
+		await simulateMockJob({
 			job,
 			lines:
 				job.mode === 'flare'
@@ -4447,89 +4039,6 @@ class MockCluster {
 		});
 	}
 
-	private buildQuietHoursStatus(): QuietHoursStatus {
-		const now = new Date();
-		const tz = Intl.DateTimeFormat().resolvedOptions().timeZone || 'Local';
-		const pad = (n: number) => String(n).padStart(2, '0');
-		const localTime = `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())} ${pad(now.getHours())}:${pad(now.getMinutes())} ${tz}`;
-		const dayMap: QuietHoursWeekday[] = ['sun', 'mon', 'tue', 'wed', 'thu', 'fri', 'sat'];
-		const dayLabel: Record<QuietHoursWeekday, string> = {
-			mon: 'Mon',
-			tue: 'Tue',
-			wed: 'Wed',
-			thu: 'Thu',
-			fri: 'Fri',
-			sat: 'Sat',
-			sun: 'Sun'
-		};
-		const toMin = (hhmm: string) => {
-			const [h, m] = hhmm.split(':').map(Number);
-			return h * 60 + m;
-		};
-		const startMin = toMin(this.quietHours.start_time);
-		const endMin = toMin(this.quietHours.end_time);
-		const nowMin = now.getHours() * 60 + now.getMinutes();
-		const todayWd = dayMap[now.getDay()];
-		const yest = new Date(now.getTime() - 86_400_000);
-		const yestWd = dayMap[yest.getDay()];
-
-		let inWindow = false;
-		let activeWindowId: string | null = null;
-		let nextWindowId: string | null = null;
-		let nextWindowLabel: string | null = null;
-
-		if (this.quietHours.enabled && this.quietHours.days.length > 0 && startMin !== endMin) {
-			const fmtId = (d: Date) =>
-				`${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}@${this.quietHours.start_time}-${this.quietHours.end_time}`;
-			if (startMin < endMin) {
-				if (this.quietHours.days.includes(todayWd) && nowMin >= startMin && nowMin < endMin) {
-					inWindow = true;
-					activeWindowId = fmtId(now);
-				}
-			} else if (nowMin >= startMin && this.quietHours.days.includes(todayWd)) {
-				inWindow = true;
-				activeWindowId = fmtId(now);
-			} else if (nowMin < endMin && this.quietHours.days.includes(yestWd)) {
-				inWindow = true;
-				activeWindowId = fmtId(yest);
-			}
-
-			for (let offset = 0; offset <= 7; offset++) {
-				const cand = new Date(now.getTime() + offset * 86_400_000);
-				const cwd = dayMap[cand.getDay()];
-				if (this.quietHours.days.includes(cwd) && (offset > 0 || nowMin < startMin)) {
-					nextWindowId = fmtId(cand);
-					const prefix = offset === 0 ? 'Today' : offset === 1 ? 'Tomorrow' : dayLabel[cwd];
-					nextWindowLabel = `${prefix} ${this.quietHours.start_time}–${this.quietHours.end_time} (${tz})`;
-					break;
-				}
-			}
-		}
-
-		const target = activeWindowId ?? nextWindowId;
-		const snoozed = Boolean(target && this.quietHoursSnoozedWindow === target);
-
-		return {
-			config: { ...this.quietHours, days: [...this.quietHours.days], resume_groups: [...this.quietHours.resume_groups] },
-			timezone: tz,
-			local_time: localTime,
-			in_window: inWindow,
-			active_window_id: activeWindowId,
-			next_window_id: nextWindowId,
-			next_window_label: nextWindowLabel,
-			snoozed,
-			snoozed_window_id: this.quietHoursSnoozedWindow,
-			running: false,
-			last_unloaded_window_id: null,
-			last_unloaded_at: this.quietHoursLastUnloadedAt,
-			last_unloaded_groups: [...this.quietHoursLastUnloadedGroups],
-			last_unloaded_services: [...this.quietHoursLastUnloadedServices],
-			last_resumed_window_id: null,
-			last_resumed_at: this.quietHoursLastResumedAt,
-			last_event: this.quietHoursLastEvent,
-			last_error: this.quietHoursLastError
-		};
-	}
 
 	private emitMaint(event: 'state' | 'line' | 'cleared', data: unknown) {
 		for (const s of this.maintSubscribers) s({ event, data });
@@ -4719,34 +4228,6 @@ class MockCluster {
 			pinned_core_sha: coreSha,
 			parity_ok: true
 		});
-	}
-}
-
-function jsonRes(body: unknown, status = 200): Response {
-	return new Response(JSON.stringify(body), {
-		status,
-		headers: { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' }
-	});
-}
-
-function sseRes(stream: ReadableStream): Response {
-	return new Response(stream, {
-		status: 200,
-		headers: {
-			'Content-Type': 'text/event-stream',
-			'Cache-Control': 'no-cache, no-transform',
-			Connection: 'keep-alive',
-			'X-Accel-Buffering': 'no'
-		}
-	});
-}
-
-async function safeJson(req: Request): Promise<Record<string, unknown>> {
-	try {
-		const text = await req.text();
-		return text.trim() ? (JSON.parse(text) as Record<string, unknown>) : {};
-	} catch {
-		return {};
 	}
 }
 

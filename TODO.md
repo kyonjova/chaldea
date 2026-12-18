@@ -107,8 +107,6 @@ Fleet Maintenance + Doctor/Tools/Audit/Config, and `Dockerfile` +
       Bifrost custom provider pointed at `:7979` (API key under **Configured
       keys**), live chat completions through Bifrost, and `POST /api/gateway/sync`
       triggering `/api/providers/<provider>/refresh-models`.
-- [ ] **DSH Model Catalog Sync:** Verify custom `:7979/v1` provider + built-in
-      **Fetch available models** in DSH Web.
 - [x] **On-Demand `orca-server` (`kind = "tcp"`):** Install ARM64 archive +
       disabled-at-boot `orca-server.service` + `loginctl enable-linger` on
       `spark-0`, register via Aurora `/services`, verify TCP readiness probe,
@@ -307,12 +305,6 @@ Fleet Maintenance + Doctor/Tools/Audit/Config, and `Dockerfile` +
       `flare_admission_rejections_total{reason}` in Aurora Overview,
       `chaldea top`, and `/api/metrics/prometheus`.
 
-### Open Product & Integration Decisions
-
-- [ ] **DSH model-catalog plugin:** Decide whether to scaffold a standalone
-      `dsh-chaldea-models` Cordis plugin (`ctx.piAiProviders`) for DSH Web model
-      discovery, or keep DSH pointed at `:7979/v1` with its built-in model fetch.
-
 ### `v1.1.1` Live-Cluster UX & Diagnostics Polish
 
 - [x] **Pin favorite models & compact "hidden" eye toggle on `/models`:**
@@ -405,9 +397,11 @@ Fleet Maintenance + Doctor/Tools/Audit/Config, and `Dockerfile` +
       (`~/.config/chaldea/`, `~/.ssh/`, `/etc/shadow`) in `ServiceConfig.log`,
       and reject `log`/`start`/`stop`/`pid_file` fields on HTTP `POST /api/services`
       (`allow_command_driver = false`).
-- [ ] **Split large mock and test modules for maintainability (`aurora/src/lib/server/mock.ts`,
-      `uplink/src/openai/tests.rs`):** Split the ~147 KB mock server and ~170 KB
-      OpenAI router test module into focused domain submodules.
+- [x] **Split large mock and test modules for maintainability (`aurora/src/lib/server/mock.ts`,
+      `uplink/src/openai/tests.rs`):** Split the mock server into focused modules
+      (`mock-fixtures.ts`, `mock-http.ts`, `mock-command.ts`, `mock-settings.ts`,
+      `mock-simulation.ts`, `mock-ignition.ts`, `mock-quiet-hours.ts`) and the OpenAI router tests into
+      `openai/tests/{mod,routing,hotswap,idle,videos,audio,tokenize}.rs`.
 
 ### Shipped in `v1.1.0`
 
@@ -663,6 +657,15 @@ start/stop script.
       `POST /api/full/stop` (ComfyUI, then Flare), `POST /api/full/restart`.
 - [x] Aurora: ComfyUI tile, idle or active, the three combined buttons.
 
+## Nice to Have
+
+- [ ] *(Optional / hardware-dependent)* Quiet Hours deep-sleep mode (graceful
+      Spark fleet shutdown at window start + scheduled UPS/WOL power-on at
+      window end) for setups whose UPS/PSU tolerates daily power-cycling.
+- [ ] *(Future)* Multi-user Aurora accounts & scoped roles (viewer / operator /
+      admin sessions mapped to Uplink's `read` / `control` / `admin` API key
+      scopes, replacing the single-admin `/data/auth.json` model).
+
 ## Later
 
 - [x] TLS on Uplink: native optional `[tls]` via `tokio-rustls` + `ring`,
@@ -685,17 +688,12 @@ start/stop script.
       fallback, `orbit_backend = "auto" | "cli" | "wire"`) so Uplink works
       against stock upstream HyperFlare without needing `--json` CLI patches
       (upstream `--json` PR dropped; native wire fallback supersedes it).
-- [ ] *(Optional / hardware-dependent)* Quiet Hours deep-sleep mode (graceful
-      Spark fleet shutdown at window start + scheduled UPS/WOL power-on at
-      window end) for setups whose UPS/PSU tolerates daily power-cycling.
-- [ ] *(Low priority)* Fleet HyperFlare parity drift summary showing exact
-      per-node missing/skipped diffusion-recipe checkout counts.
 - [x] **Dynamic LLM Group Hotswap, Persisted Model Registry & Idle Auto-Unload:**
       Persisted `state/group-models.json` (`0600` atomic write-on-change, pruned
       on `DELETE /api/groups/{name}`) so dormant saved groups retain accurate
       model IDs and `ModelMetadata` across restarts; opt-in
       `include_saved_groups` & `exclude_groups` in `[openai.hotswap]` for
-      zero-config Open WebUI / DSH model dropdowns; standalone per-group
+      zero-config Open WebUI / OpenAI-compatible client model dropdowns; standalone per-group
       `idle_unload_minutes` watchdog (works independently of `hotswap.enabled`,
       respects `Store::alive()`, `min_dwell_seconds`, active router/Flare
       traffic, UPS, Quiet Hours, and `FleetLease`); optional `max_loaded_groups`
@@ -740,9 +738,6 @@ start/stop script.
       job routing** (plus post-restart fallback probing) and active video-job idle /
       hotswap eviction protection; surfaces `[VIDEO]`/`I2V`/`Audio` badges, variant
       specs, and clip telemetry in `chaldea top` and Aurora.
-- [ ] *(Future)* Multi-user Aurora accounts & scoped roles (viewer / operator /
-      admin sessions mapped to Uplink's `read` / `control` / `admin` API key
-      scopes, replacing the single-admin `/data/auth.json` model).
 - [x] **Multi-model, multi-ComfyUI, and multi-AI-service topologies (Uplink complete):**
       Supports running multiple independent models and auxiliary AI services
       across arbitrary subsets of Spark nodes (e.g., on 2 nodes: 1 model on
