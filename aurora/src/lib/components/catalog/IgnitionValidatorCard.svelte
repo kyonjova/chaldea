@@ -54,7 +54,13 @@
 
 	function statusTone(status: string): 'ok' | 'amber' | 'crimson' {
 		if (status === 'ready') return 'ok';
-		if (status === 'revision_mismatch') return 'amber';
+		if (
+			status === 'revision_mismatch' ||
+			status === 'architecture_match' ||
+			status === 'ambiguous_architecture'
+		) {
+			return 'amber';
+		}
 		return 'crimson';
 	}
 </script>
@@ -131,7 +137,7 @@
 					<div class="flex flex-wrap items-center gap-2">
 						{#if result.status === 'ready'}
 							<CheckCircle2 class="h-4 w-4 shrink-0" style="color: var(--c-ok)" />
-						{:else if result.status === 'revision_mismatch'}
+						{:else if result.status === 'revision_mismatch' || result.status === 'architecture_match' || result.status === 'ambiguous_architecture'}
 							<AlertTriangle class="h-4 w-4 shrink-0" style="color: var(--c-amber)" />
 						{:else}
 							<XCircle class="h-4 w-4 shrink-0" style="color: var(--c-crimson)" />
@@ -162,7 +168,9 @@
 							</span>
 						{/if}
 						{#if result.per_node_mem_bytes}
-							<span>Node RAM: {fmtBytes(result.per_node_mem_bytes, 0)} × {result.cluster_nodes}</span>
+							<span>
+								Node RAM: {fmtBytes(result.per_node_mem_bytes, 0)} × {result.cluster_nodes}
+							</span>
 						{/if}
 						<span>Local weights: {result.local_status.replaceAll('_', ' ')}</span>
 					</div>

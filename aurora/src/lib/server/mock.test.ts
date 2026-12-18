@@ -1,7 +1,20 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import type { RequestEvent } from '@sveltejs/kit';
-import { handleMockApi } from './mock.ts';
+import { handleMockApi, resetMockForTests } from './mock.ts';
+import auroraPackage from '../../../package.json' with { type: 'json' };
+
+test.beforeEach(() => resetMockForTests());
+
+async function waitForTerminalOperation() {
+	for (let attempt = 0; attempt < 120; attempt += 1) {
+		const res = await handleMockApi(fakeEvent('GET', 'operation'), 'operation');
+		const body = (await res.json()) as { operation?: { state?: string } | null };
+		if (body.operation && body.operation.state !== 'running') return body.operation;
+		await new Promise((resolve) => setTimeout(resolve, 25));
+	}
+	throw new Error('mock operation did not reach a terminal state');
+}
 
 function fakeEvent(method: string, subpath: string, body?: unknown): RequestEvent {
 	const url = new URL(`http://127.0.0.1:3000/api/${subpath}`);
@@ -80,7 +93,10 @@ test('mock ephemeral group launch renders in snapshots without crashing and dry_
 	assert.equal(leaseBody.lease, null);
 	const promRes = await handleMockApi(fakeEvent('GET', 'metrics/prometheus'), 'metrics/prometheus');
 	assert.equal(promRes.status, 200);
-	const selfMetricsRes = await handleMockApi(fakeEvent('GET', 'self-metrics?format=json'), 'self-metrics');
+	const selfMetricsRes = await handleMockApi(
+		fakeEvent('GET', 'self-metrics?format=json'),
+		'self-metrics'
+	);
 	assert.equal(selfMetricsRes.status, 200);
 	const selfJson = (await selfMetricsRes.json()) as { uptime_seconds: number };
 	assert.ok(selfJson.uptime_seconds >= 1);
@@ -109,19 +125,20 @@ test('mock command builder passes --audio-voices-dir through', async () => {
 	const sleepIdx = body.args.indexOf('--sleep-on-idle');
 	assert.ok(sleepIdx >= 0, JSON.stringify(body.args));
 	assert.equal(body.args[sleepIdx + 1], '30m');
-	assert.equal(
-		body.args[body.args.indexOf('--sleep-on-idle-level') + 1],
-		'auto'
-	);
+	assert.equal(body.args[body.args.indexOf('--sleep-on-idle-level') + 1], 'auto');
 	assert.ok(body.args.includes('--wake-on-request'));
 });
-
 
 test('mock companion tool upgrade endpoints match documented Uplink rejection and success shapes', async () => {
 	const toolsRes = await handleMockApi(fakeEvent('GET', 'tools?check_updates=1'), 'tools');
 	assert.equal(toolsRes.status, 200);
 	const body = (await toolsRes.json()) as {
-		tools: { name: string; update_available: boolean | null; upgradeable: boolean; upgrade_hint?: string | null }[];
+		tools: {
+			name: string;
+			update_available: boolean | null;
+			upgradeable: boolean;
+			upgrade_hint?: string | null;
+		}[];
 	};
 	const hf = body.tools.find((t) => t.name === 'hf');
 	assert.ok(hf);
@@ -147,12 +164,18 @@ test('mock companion tool upgrade endpoints match documented Uplink rejection an
 
 	const hfUpgrade = await handleMockApi(fakeEvent('POST', 'tools/hf/upgrade'), 'tools/hf/upgrade');
 	assert.equal(hfUpgrade.status, 200);
-	const hfResult = (await hfUpgrade.json()) as { tool: string; previous_version: string; new_version: string };
+	const hfResult = (await hfUpgrade.json()) as {
+		tool: string;
+		previous_version: string;
+		new_version: string;
+	};
 	assert.equal(hfResult.tool, 'hf');
 	assert.equal(hfResult.new_version, 'version: 2.6.0');
 
 	const afterRes = await handleMockApi(fakeEvent('GET', 'tools?check_updates=1'), 'tools');
-	const after = (await afterRes.json()) as { tools: { name: string; update_available: boolean | null }[] };
+	const after = (await afterRes.json()) as {
+		tools: { name: string; update_available: boolean | null }[];
+	};
 	assert.equal(after.tools.find((t) => t.name === 'hf')?.update_available, false);
 
 	// Astrolabe v0.1.2+ updates natively instead of invoking cargo.
@@ -183,11 +206,19 @@ test('mock companion tool upgrade endpoints match documented Uplink rejection an
 		'downloads'
 	);
 	assert.equal(started.status, 202);
-	const busyUpgrade = await handleMockApi(fakeEvent('POST', 'tools/hf/upgrade'), 'tools/hf/upgrade');
+	const busyUpgrade = await handleMockApi(
+		fakeEvent('POST', 'tools/hf/upgrade'),
+		'tools/hf/upgrade'
+	);
 	assert.equal(busyUpgrade.status, 409);
 	const cancelled = await handleMockApi(fakeEvent('POST', 'downloads/cancel'), 'downloads/cancel');
 	assert.equal(cancelled.status, 202);
-	await new Promise((resolve) => setTimeout(resolve, 650));
+	for (let attempt = 0; attempt < 120; attempt += 1) {
+		const res = await handleMockApi(fakeEvent('GET', 'downloads'), 'downloads');
+		const body = (await res.json()) as { current?: { state?: string } | null };
+		if (!body.current || body.current.state !== 'running') break;
+		await new Promise((resolve) => setTimeout(resolve, 25));
+	}
 
 	// POST /api/services rejects HTTP-disallowed lifecycle fields, as Uplink does.
 	const badSvc = await handleMockApi(
@@ -237,7 +268,10 @@ test('mock flare update clear refuses active jobs, clears finished jobs, and kee
 	}
 	assert.ok(finished, 'mock update should reach a terminal state after cancel');
 
-	const cleared = await handleMockApi(fakeEvent('POST', 'flare-update/clear'), 'flare-update/clear');
+	const cleared = await handleMockApi(
+		fakeEvent('POST', 'flare-update/clear'),
+		'flare-update/clear'
+	);
 	assert.equal(cleared.status, 200);
 	const clearedBody = (await cleared.json()) as { cleared: boolean; job: null };
 	assert.equal(clearedBody.cleared, true);
@@ -285,7 +319,10 @@ test('mock gateway idle unload override validates requests and updates snapshot 
 		{ idle_unload_minutes: 15, extra: true },
 		{ reset: 'yes' }
 	]) {
-		const res = await handleMockApi(fakeEvent('POST', 'gateway/idle-unload', bad), 'gateway/idle-unload');
+		const res = await handleMockApi(
+			fakeEvent('POST', 'gateway/idle-unload', bad),
+			'gateway/idle-unload'
+		);
 		assert.equal(res.status, 400, JSON.stringify(bad));
 	}
 
@@ -326,6 +363,17 @@ test('mock gateway idle unload override validates requests and updates snapshot 
 });
 
 test('mock sleep and wake operations toggle group sleep state and telemetry', async () => {
+	const l1Res = await handleMockApi(
+		fakeEvent('POST', 'groups/ds41f/sleep', { level: 1 }),
+		'groups/ds41f/sleep'
+	);
+	assert.equal(l1Res.status, 400);
+	const timeoutRes = await handleMockApi(
+		fakeEvent('POST', 'groups/ds41f/sleep', { timeout_seconds: 0 }),
+		'groups/ds41f/sleep'
+	);
+	assert.equal(timeoutRes.status, 400);
+
 	const sleepRes = await handleMockApi(
 		fakeEvent('POST', 'groups/ds41f/sleep', { level: 'auto' }),
 		'groups/ds41f/sleep'
@@ -333,7 +381,7 @@ test('mock sleep and wake operations toggle group sleep state and telemetry', as
 	assert.equal(sleepRes.status, 202);
 	const sleepBody = (await sleepRes.json()) as { operation: { kind: string } };
 	assert.equal(sleepBody.operation.kind, 'sleep');
-	await new Promise((resolve) => setTimeout(resolve, 900));
+	await waitForTerminalOperation();
 
 	let groupsRes = await handleMockApi(fakeEvent('GET', 'groups'), 'groups');
 	let groupsBody = (await groupsRes.json()) as {
@@ -356,12 +404,36 @@ test('mock sleep and wake operations toggle group sleep state and telemetry', as
 	assert.equal(wakeRes.status, 202);
 	const wakeBody = (await wakeRes.json()) as { operation: { kind: string } };
 	assert.equal(wakeBody.operation.kind, 'wake');
-	await new Promise((resolve) => setTimeout(resolve, 900));
+	await waitForTerminalOperation();
 	groupsRes = await handleMockApi(fakeEvent('GET', 'groups'), 'groups');
 	groupsBody = (await groupsRes.json()) as typeof groupsBody;
 	ds41f = groupsBody.groups.find((g) => g.name === 'ds41f');
 	assert.equal(ds41f?.launch?.sleeping, false);
 	assert.equal(ds41f?.launch?.sleep_level, null);
+});
+
+test('mock API rejects malformed JSON request bodies with 400', async () => {
+	const url = new URL('http://127.0.0.1:3000/api/settings');
+	const event = {
+		request: new Request(url, {
+			method: 'POST',
+			headers: { 'Content-Type': 'application/json' },
+			body: '{"changes":'
+		}),
+		url
+	} as unknown as RequestEvent;
+	const res = await handleMockApi(event, 'settings');
+	assert.equal(res.status, 400);
+	const body = (await res.json()) as { error: string };
+	assert.match(body.error, /invalid JSON/);
+});
+
+test('mock health and ready report the Aurora package version', async () => {
+	for (const subpath of ['health', 'ready']) {
+		const res = await handleMockApi(fakeEvent('GET', subpath), subpath);
+		const body = (await res.json()) as { version?: string };
+		assert.equal(body.version, auroraPackage.version, `${subpath} version`);
+	}
 });
 
 test('mock settings endpoint exposes grouped schema and validates updates', async () => {
@@ -370,7 +442,10 @@ test('mock settings endpoint exposes grouped schema and validates updates', asyn
 	const view = (await getRes.json()) as {
 		settings_path: string;
 		restart_required: boolean;
-		groups: { name: string; fields: { key: string; kind: string; value: unknown }[] }[];
+		groups: {
+			name: string;
+			fields: { key: string; kind: string; value: unknown; configured: boolean }[];
+		}[];
 	};
 	assert.equal(view.restart_required, true);
 	assert.ok(view.groups.some((g) => g.name === 'Hotswap & Idle'));
@@ -389,6 +464,28 @@ test('mock settings endpoint exposes grouped schema and validates updates', asyn
 		'settings'
 	);
 	assert.equal(bad.status, 400);
+	const invalidChanges: [string, unknown][] = [
+		['openai.max_body_bytes', 'not-a-number'],
+		['ups.port', 70000],
+		['quiet_hours.start_time', '25:99'],
+		['catalog.recipes', [{ name: 'broken', branch: 'main' }]],
+		[
+			'catalog.cores',
+			[
+				{ name: 'duplicate', org: 'a' },
+				{ name: 'duplicate', org: 'b' }
+			]
+		],
+		['listen', '127.0.0.1:7575'],
+		['ssh.nodes', 'not-an-object']
+	];
+	for (const [key, value] of invalidChanges) {
+		const res = await handleMockApi(
+			fakeEvent('POST', 'settings', { changes: { [key]: value } }),
+			'settings'
+		);
+		assert.equal(res.status, 400, `${key} should be rejected: ${await res.text()}`);
+	}
 
 	const update = await handleMockApi(
 		fakeEvent('POST', 'settings', {
@@ -412,6 +509,10 @@ test('mock settings endpoint exposes grouped schema and validates updates', asyn
 		afterHotswap?.fields.find((f) => f.key === 'openai.hotswap.idle_unload_action')?.value,
 		'sleep'
 	);
+	assert.equal(
+		afterHotswap?.fields.find((f) => f.key === 'openai.hotswap.idle_unload_action')?.configured,
+		true
+	);
 });
 
 test('mock doctor includes read-only fabric checks when fabric mode is requested', async () => {
@@ -420,10 +521,24 @@ test('mock doctor includes read-only fabric checks when fabric mode is requested
 	assert.ok(!base.checks.some((check) => check.name.startsWith('fabric-')));
 
 	const fabricRes = await handleMockApi(
-		fakeEvent('GET', 'doctor?fabric=ring,proxy'),
-		'doctor'
+		fakeEvent('POST', 'doctor/fabric', { mode: 'ring,proxy' }),
+		'doctor/fabric'
 	);
 	const fabric = (await fabricRes.json()) as { checks: { name: string }[] };
 	assert.ok(fabric.checks.some((check) => check.name === 'fabric-discover'));
 	assert.ok(fabric.checks.some((check) => check.name === 'fabric-check'));
+
+	const invalidRes = await handleMockApi(
+		fakeEvent('POST', 'doctor/fabric', { mode: 'bogus' }),
+		'doctor/fabric'
+	);
+	const invalid = (await invalidRes.json()) as { checks: { name: string; status: string }[] };
+	assert.ok(invalid.checks.some((check) => check.name === 'fabric' && check.status === 'warn'));
+
+	const emptyRes = await handleMockApi(
+		fakeEvent('POST', 'doctor/fabric', { mode: '' }),
+		'doctor/fabric'
+	);
+	const empty = (await emptyRes.json()) as { checks: { name: string; status: string }[] };
+	assert.ok(empty.checks.some((check) => check.name === 'fabric' && check.status === 'warn'));
 });

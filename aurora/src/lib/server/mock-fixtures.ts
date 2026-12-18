@@ -1,24 +1,101 @@
-import type { BenchmarkCatalog, BenchmarkRun, FlareUpdateSettings, QuietHoursConfig, ServiceStatus } from '$lib/types';
+import type {
+	BenchmarkCatalog,
+	BenchmarkRun,
+	FlareUpdateSettings,
+	QuietHoursConfig,
+	ServiceStatus
+} from '$lib/types';
 
 export const BENCH_CATALOG: BenchmarkCatalog = {
 	profiles: ['quick', 'c1', 'standard', 'full'],
 	thinking_modes: ['auto64', 'uncap', 'no-think'],
 	agg_modes: ['overlap', 'sustained'],
 	suites: [
-		{ id: 'all', category: 'perf', description: 'Core performance sweep (smoke, prefill, decode, mixed)', aliases: [] },
-		{ id: 'smoke', category: 'perf', description: 'Fast endpoint, streaming, hygiene & protocol sanity check (15 checks)', aliases: [] },
-		{ id: 'prefill', category: 'perf', description: 'Cold-prefill scaling, prefix-cache speedup & deep-context decode', aliases: [] },
-		{ id: 'decode', category: 'perf', description: 'Multi-domain concurrency decode sweep', aliases: [] },
-		{ id: 'mixed', category: 'perf', description: 'Deterministic replayable mixed-traffic session benchmark', aliases: [] },
-		{ id: 'speed-bench', category: 'specdec', description: 'NVIDIA SPEED-Bench Qualitative (11 domains, multi-turn τ / MTP% / decode tok/s)', aliases: ['speedbench'] },
-		{ id: 'speed-bench-throughput', category: 'specdec', description: 'NVIDIA SPEED-Bench Throughput (ISL 1K–100K × entropy × concurrency sweep)', aliases: ['speed-tp'] },
-		{ id: 'tetris', category: 'coding', description: 'One-shot unbounded Tetris HTML/Canvas/Web Audio coding benchmark', aliases: [] },
-		{ id: 'hotel', category: 'eval', description: '100-room RGB cycling lights reasoning consistency eval (expected: 48)', aliases: ['lights'] },
-		{ id: 'estonia', category: 'eval', description: 'Long-context (~700K char) Estonia vendor-chain reasoning eval', aliases: [] },
-		{ id: 'estonia-long', category: 'eval', description: 'Estonia long-context eval with high reasoning effort', aliases: [] },
-		{ id: 'lavd', category: 'eval', description: '167-row CSV ticket ledger context-consistency & arithmetic eval', aliases: [] },
-		{ id: 'needle-checksum', category: 'eval', description: '8K-token synthetic needle dataset via tool call (expected: 3332)', aliases: ['needle'] },
-		{ id: 'tool-eval', category: 'agentic', description: 'Multi-turn tool-calling benchmark (92 scenarios)', aliases: ['tool-eval-bench'] }
+		{
+			id: 'all',
+			category: 'perf',
+			description: 'Core performance sweep (smoke, prefill, decode, mixed)',
+			aliases: []
+		},
+		{
+			id: 'smoke',
+			category: 'perf',
+			description: 'Fast endpoint, streaming, hygiene & protocol sanity check (15 checks)',
+			aliases: []
+		},
+		{
+			id: 'prefill',
+			category: 'perf',
+			description: 'Cold-prefill scaling, prefix-cache speedup & deep-context decode',
+			aliases: []
+		},
+		{
+			id: 'decode',
+			category: 'perf',
+			description: 'Multi-domain concurrency decode sweep',
+			aliases: []
+		},
+		{
+			id: 'mixed',
+			category: 'perf',
+			description: 'Deterministic replayable mixed-traffic session benchmark',
+			aliases: []
+		},
+		{
+			id: 'speed-bench',
+			category: 'specdec',
+			description:
+				'NVIDIA SPEED-Bench Qualitative (11 domains, multi-turn τ / MTP% / decode tok/s)',
+			aliases: ['speedbench']
+		},
+		{
+			id: 'speed-bench-throughput',
+			category: 'specdec',
+			description: 'NVIDIA SPEED-Bench Throughput (ISL 1K–100K × entropy × concurrency sweep)',
+			aliases: ['speed-tp']
+		},
+		{
+			id: 'tetris',
+			category: 'coding',
+			description: 'One-shot unbounded Tetris HTML/Canvas/Web Audio coding benchmark',
+			aliases: []
+		},
+		{
+			id: 'hotel',
+			category: 'eval',
+			description: '100-room RGB cycling lights reasoning consistency eval (expected: 48)',
+			aliases: ['lights']
+		},
+		{
+			id: 'estonia',
+			category: 'eval',
+			description: 'Long-context (~700K char) Estonia vendor-chain reasoning eval',
+			aliases: []
+		},
+		{
+			id: 'estonia-long',
+			category: 'eval',
+			description: 'Estonia long-context eval with high reasoning effort',
+			aliases: []
+		},
+		{
+			id: 'lavd',
+			category: 'eval',
+			description: '167-row CSV ticket ledger context-consistency & arithmetic eval',
+			aliases: []
+		},
+		{
+			id: 'needle-checksum',
+			category: 'eval',
+			description: '8K-token synthetic needle dataset via tool call (expected: 3332)',
+			aliases: ['needle']
+		},
+		{
+			id: 'tool-eval',
+			category: 'agentic',
+			description: 'Multi-turn tool-calling benchmark (92 scenarios)',
+			aliases: ['tool-eval-bench']
+		}
 	]
 };
 
@@ -344,7 +421,8 @@ export function buildMockCatalogRecipes() {
 				source_kind: 'main',
 				source_name: 'hyperflare-recipes/main',
 				dir_name: 'DeepSeek-V4.1-Flash',
-				hf_command: 'hf download deepseek-ai/DeepSeek-V4.1-Flash --local-dir /mnt/models/DeepSeek-V4.1-Flash',
+				hf_command:
+					'hf download deepseek-ai/DeepSeek-V4.1-Flash --local-dir /mnt/models/DeepSeek-V4.1-Flash',
 				local_status: 'up_to_date'
 			},
 			{
@@ -361,7 +439,8 @@ export function buildMockCatalogRecipes() {
 				source_kind: 'fork_override',
 				source_name: 'custom-fork/sparks',
 				dir_name: 'Qwen3.8-235B-A22B-Instruct',
-				hf_command: 'hf download Qwen/Qwen3.8-235B-A22B-Instruct --local-dir /mnt/models/Qwen3.8-235B-A22B-Instruct',
+				hf_command:
+					'hf download Qwen/Qwen3.8-235B-A22B-Instruct --local-dir /mnt/models/Qwen3.8-235B-A22B-Instruct',
 				local_status: 'update_available'
 			},
 			{
@@ -414,9 +493,12 @@ export function buildMockCatalogCores() {
 						file_count: 14,
 						has_engram: true,
 						dir_name: 'DeepSeek-V4.1-Flash-1017-FLARE--gb10',
-						flare_command: 'flare download local-inference-lab/DeepSeek-V4.1-Flash-1017-FLARE --revision gb10',
-						hf_command: 'hf download local-inference-lab/DeepSeek-V4.1-Flash-1017-FLARE --revision gb10',
+						flare_command:
+							'flare download local-inference-lab/DeepSeek-V4.1-Flash-1017-FLARE --revision gb10',
+						hf_command:
+							'hf download local-inference-lab/DeepSeek-V4.1-Flash-1017-FLARE --revision gb10',
 						local_status: 'up_to_date',
+						local_status_verified: false,
 						cached_on_nodes: ['spark-0', 'spark-1', 'spark-2', 'spark-3']
 					}
 				]
@@ -439,9 +521,11 @@ export function buildMockCatalogCores() {
 						file_count: 9,
 						has_engram: false,
 						dir_name: 'Qwen3.8-235B-FLARE--gb10-tp4',
-						flare_command: 'flare download local-inference-lab/Qwen3.8-235B-FLARE --revision gb10-tp4',
+						flare_command:
+							'flare download local-inference-lab/Qwen3.8-235B-FLARE --revision gb10-tp4',
 						hf_command: 'hf download local-inference-lab/Qwen3.8-235B-FLARE --revision gb10-tp4',
 						local_status: 'not_downloaded',
+						local_status_verified: false,
 						cached_on_nodes: ['spark-0', 'spark-1']
 					}
 				]
@@ -467,6 +551,7 @@ export function buildMockCatalogCores() {
 						flare_command: 'flare download JMNI-Labs/GLM-5.3-Flash-FLARE --revision gb10-tp2',
 						hf_command: 'hf download JMNI-Labs/GLM-5.3-Flash-FLARE --revision gb10-tp2',
 						local_status: 'update_available',
+						local_status_verified: true,
 						cached_on_nodes: []
 					}
 				]

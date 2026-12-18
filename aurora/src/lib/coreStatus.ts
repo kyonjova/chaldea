@@ -3,6 +3,7 @@ export type CoreCardTone = 'ok' | 'amber' | 'default';
 export interface CoreVariantState {
 	local_status: string;
 	matches_cluster?: boolean;
+	local_status_verified: boolean;
 }
 
 /** Border tone for a FLARE core variant card: green up-to-date, amber update, else cluster match. */
@@ -12,9 +13,16 @@ export function coreCardTone(variant: CoreVariantState): CoreCardTone {
 	return variant.matches_cluster ? 'ok' : 'default';
 }
 
-/** Primary action for a FLARE core variant: `Update` for stale local copies, `Download` otherwise. */
-export function corePrimaryAction(variant: CoreVariantState): 'download' | 'update' | 'none' {
-	if (variant.local_status === 'up_to_date') return 'none';
+/**
+ * Primary action for a FLARE core variant: `Update` for stale local copies, `Re-download` when
+ * `up_to_date` was inferred without a commit comparison, `Download` otherwise.
+ */
+export function corePrimaryAction(
+	variant: CoreVariantState
+): 'download' | 'update' | 'redownload' | 'none' {
+	if (variant.local_status === 'up_to_date') {
+		return variant.local_status_verified ? 'none' : 'redownload';
+	}
 	if (variant.local_status === 'update_available') return 'update';
 	return 'download';
 }

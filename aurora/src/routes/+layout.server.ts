@@ -6,6 +6,6 @@ export const load: LayoutServerLoad = async ({ locals }) => {
 		user: locals.user,
 		authMode: locals.authMode,
 		mockMode: locals.mockMode,
-		version: auroraPackage.version
+		version: locals.user ? auroraPackage.version : null
 	};
 };

@@ -1,140 +1,28 @@
 <script lang="ts">
-	import { onMount, untrack } from 'svelte';
+	import { untrack } from 'svelte';
 	import { RefreshCw, Save } from '@lucide/svelte';
-	import { apiPost, fetchJsonOrNull } from '$lib/api';
-
-	type Kind =
-		| 'bool'
-		| 'int'
-		| 'string'
-		| 'optional_string'
-		| 'string_list'
-		| 'string_map'
-		| 'enum'
-		| 'secret'
-		| 'table_list';
-
-	interface SettingsTableColumn {
-		key: string;
-		label: string;
-		help: string;
-		kind: 'text' | 'optional_text' | 'tri_state_bool';
-		required: boolean;
-		default?: string | null;
-	}
-
-	interface SettingsFieldView {
-		key: string;
-		label: string;
-		help: string;
-		kind: Kind;
-		value: unknown;
-		configured: boolean;
-		min?: number;
-		max?: number;
-		options?: string[];
-		format?: string;
-		columns?: SettingsTableColumn[];
-		max_items?: number;
-	}
-
-	interface SettingsGroup {
-		name: string;
-		fields: SettingsFieldView[];
-	}
-
-	interface SettingsView {
-		settings_path: string;
-		groups: SettingsGroup[];
-		warnings?: string[];
-		restart_required: boolean;
-	}
+	import { apiGet, apiPost } from '$lib/api';
+	import type { SettingsFieldView, SettingsUpdateResponse, SettingsView } from '$lib/types';
+	import {
+		buildSettingsChanges,
+		fieldDraft,
+		newTableRow,
+		tableRowsFromValue,
+		type DraftValue,
+		type TableDraft
+	} from '$lib/settingsForm';
 
 	let { active = true }: { active?: boolean } = $props();
 
 	let view = $state<SettingsView | null>(null);
-	let draft = $state<Record<string, string | boolean>>({});
-	let tableDraft = $state<Record<string, Record<string, string>[]>>({});
+	let draft = $state<Record<string, DraftValue>>({});
+	let tableDraft = $state<TableDraft>({});
 	let loading = $state(false);
 	let saving = $state(false);
 	let notice = $state<string | null>(null);
 	let error = $state<string | null>(null);
 	let clearSecrets = $state<Record<string, boolean>>({});
 	let testingNotify = $state(false);
-
-	function fieldDraft(field: SettingsFieldView): string | boolean {
-		const value = field.value;
-		if (field.kind === 'bool') return Boolean(value);
-		if (field.kind === 'string_list') {
-			return Array.isArray(value) ? value.map(String).join(', ') : '';
-		}
-		if (field.kind === 'string_map') {
-			return value && typeof value === 'object' && !Array.isArray(value)
-				? Object.entries(value as Record<string, unknown>)
-						.map(([key, item]) => `${key} = ${String(item)}`)
-						.join('\n')
-				: '';
-		}
-		if (field.kind === 'secret') return '';
-		if (field.kind === 'optional_string') return value == null ? '' : String(value);
-		return value == null ? '' : String(value);
-	}
-
-	function tableRowsFromValue(field: SettingsFieldView): Record<string, string>[] {
-		const columns = field.columns ?? [];
-		const rows = Array.isArray(field.value) ? (field.value as Record<string, unknown>[]) : [];
-		return rows.map((row) => {
-			const out: Record<string, string> = {};
-			for (const column of columns) {
-				const value = row?.[column.key];
-				if (column.kind === 'tri_state_bool') {
-					out[column.key] = value === true ? 'true' : value === false ? 'false' : 'auto';
-				} else {
-					out[column.key] = value == null ? '' : String(value);
-				}
-			}
-			return out;
-		});
-	}
-
-	function newTableRow(field: SettingsFieldView): Record<string, string> {
-		const out: Record<string, string> = {};
-		for (const column of field.columns ?? []) {
-			out[column.key] =
-				column.kind === 'tri_state_bool' ? 'auto' : (column.default ?? '');
-		}
-		return out;
-	}
-
-	function parsedTableValue(field: SettingsFieldView): Record<string, unknown>[] {
-		const columns = field.columns ?? [];
-		return (tableDraft[field.key] ?? []).map((row) => {
-			const out: Record<string, unknown> = {};
-			for (const column of columns) {
-				if (column.kind === 'tri_state_bool') {
-					out[column.key] =
-						row[column.key] === 'true' ? true : row[column.key] === 'false' ? false : null;
-				} else {
-					const trimmed = String(row[column.key] ?? '').trim();
-					out[column.key] =
-						column.kind === 'optional_text' ? (trimmed ? trimmed : null) : trimmed;
-				}
-			}
-			return out;
-		});
-	}
-
-	function stableJson(value: unknown): string {
-		if (Array.isArray(value)) return `[${value.map(stableJson).join(',')}]`;
-		if (value && typeof value === 'object') {
-			const object = value as Record<string, unknown>;
-			return `{${Object.keys(object)
-				.sort()
-				.map((key) => `${JSON.stringify(key)}:${stableJson(object[key])}`)
-				.join(',')}}`;
-		}
-		return JSON.stringify(value) ?? 'null';
-	}
 
 	function addTableRow(field: SettingsFieldView) {
 		const rows = tableDraft[field.key] ?? [];
@@ -154,8 +42,8 @@
 
 	function hydrate(next: SettingsView) {
 		view = next;
-		const nextDraft: Record<string, string | boolean> = {};
-		const nextTableDraft: Record<string, Record<string, string>[]> = {};
+		const nextDraft: Record<string, DraftValue> = {};
+		const nextTableDraft: TableDraft = {};
 		for (const group of next.groups) {
 			for (const field of group.fields) {
 				if (field.kind === 'table_list') {
@@ -175,110 +63,36 @@
 		loading = true;
 		error = null;
 		try {
-			const data = await fetchJsonOrNull<SettingsView>('/api/settings');
-			if (data) hydrate(data);
+			const res = await apiGet<SettingsView>('/api/settings', {
+				fallbackError: 'Loading settings failed'
+			});
+			if (res.ok) hydrate(res.data);
+			else error = res.error;
 		} finally {
 			loading = false;
 		}
 	}
 
-	function parsedValue(field: SettingsFieldView): unknown {
-		const raw = draft[field.key];
-		switch (field.kind) {
-			case 'bool':
-				return Boolean(raw);
-			case 'int':
-				return Number(raw);
-			case 'string':
-				return String(raw ?? '').trim();
-			case 'optional_string': {
-				const trimmed = String(raw ?? '').trim();
-				return trimmed ? trimmed : null;
-			}
-			case 'string_list': {
-				const seen = new Set<string>();
-				const out: string[] = [];
-				for (const part of String(raw ?? '').split(/[,\n]/)) {
-					const item = part.trim();
-					if (item && !seen.has(item)) {
-						seen.add(item);
-						out.push(item);
-					}
-				}
-				return out;
-			}
-			case 'string_map': {
-				const out: Record<string, string> = {};
-				for (const line of String(raw ?? '').split(/\n/)) {
-					const index = line.indexOf('=');
-					if (index <= 0) continue;
-					const key = line.slice(0, index).trim();
-					const item = line.slice(index + 1).trim();
-					if (key && item) out[key] = item;
-				}
-				return out;
-			}
-			case 'secret':
-				return String(raw ?? '').trim();
-			case 'enum':
-				return String(raw ?? '');
-			case 'table_list':
-				return parsedTableValue(field);
-		}
-	}
-
-	function changedChanges(): Record<string, unknown> {
-		const changes: Record<string, unknown> = {};
-		for (const group of view?.groups ?? []) {
-			for (const field of group.fields) {
-				if (field.kind === 'secret') {
-					if (clearSecrets[field.key]) {
-						changes[field.key] = null;
-					} else if (String(draft[field.key] ?? '').trim()) {
-						changes[field.key] = String(draft[field.key]).trim();
-					}
-					continue;
-				}
-				if (field.kind === 'table_list') {
-					const next = parsedTableValue(field);
-					const original = Array.isArray(field.value) ? field.value : [];
-					if (stableJson(next) !== stableJson(original)) changes[field.key] = next;
-					continue;
-				}
-				const next = parsedValue(field);
-				const original = field.value ?? null;
-				const same =
-					field.kind === 'string_list'
-						? JSON.stringify(next) === JSON.stringify(original ?? [])
-						: field.kind === 'string_map'
-							? JSON.stringify(next) === JSON.stringify(original ?? {})
-							: field.kind === 'optional_string'
-								? (next ?? null) === (original ?? null)
-								: field.kind === 'bool'
-									? next === Boolean(original)
-									: field.kind === 'int'
-										? Number(next) === Number(original)
-										: String(next) === String(original ?? '');
-				if (!same) changes[field.key] = next;
-			}
-		}
-		return changes;
-	}
-
-	let changes = $derived(view ? changedChanges() : {});
-	let changedCount = $derived(Object.keys(changes).length);
+	let form = $derived(
+		view
+			? buildSettingsChanges(view, draft, tableDraft, clearSecrets)
+			: { changes: {}, errors: {}, changedCount: 0 }
+	);
+	let changes = $derived(form.changes);
+	let changedCount = $derived(form.changedCount);
+	let hasErrors = $derived(Object.keys(form.errors).length > 0);
 
 	async function saveSettings() {
-		if (!view || changedCount === 0 || saving) return;
+		if (!view || changedCount === 0 || hasErrors || saving) return;
 		saving = true;
 		error = null;
 		notice = null;
 		try {
-			const res = await apiPost<{
-				changed_keys?: string[];
-				settings?: SettingsView;
-				error?: string;
-			}>('/api/settings', { changes }, { fallbackError: 'Saving settings failed' });
+			const res = await apiPost<SettingsUpdateResponse>(
+				'/api/settings',
+				{ changes },
+				{ fallbackError: 'Saving settings failed' }
+			);
 			if (!res.ok) {
 				error = res.error;
 				return;
@@ -300,22 +114,23 @@
 		error = null;
 		notice = null;
 		try {
-			const res = await apiPost<{ ok?: boolean; error?: string }>('/api/notify/test', {}, {
-				fallbackError: 'Test notification failed'
-			});
+			const res = await apiPost<{ ok?: boolean; error?: string }>(
+				'/api/notify/test',
+				{},
+				{
+					fallbackError: 'Test notification failed'
+				}
+			);
 			if (!res.ok) {
 				error = res.error;
 			} else {
-				notice = 'Test notification sent using the active runtime configuration (restart after saving new settings).';
+				notice =
+					'Test notification sent using the active runtime configuration (restart after saving new settings).';
 			}
 		} finally {
 			testingNotify = false;
 		}
 	}
-
-	onMount(() => {
-		void loadSettings();
-	});
 
 	$effect(() => {
 		if (!active) return;
@@ -329,12 +144,22 @@
 	<section class="cockpit-card space-y-3 p-4">
 		<div class="flex flex-wrap items-start justify-between gap-3">
 			<div class="min-w-0">
-				<div class="text-xs font-bold uppercase" style="color: var(--c-accent)">Validated Uplink Settings</div>
+				<div class="text-xs font-bold uppercase" style="color: var(--c-accent)">
+					Validated Uplink Settings
+				</div>
 				<p class="mt-1 text-xs" style="color: var(--c-muted)">
-					Whitelisted <code class="font-mono">uplink.toml</code> fields. Changes are validated, written atomically with mode 0600 (with a <code class="font-mono">.bak</code> backup), audited by changed key name only, and take effect after an Uplink restart. Secret values are write-only and never returned. Dedicated live controls (Quiet Hours, idle auto-unload, Flare update) remain available and show their effective source separately.
+					Whitelisted <code class="font-mono">uplink.toml</code> fields. Changes are validated,
+					written atomically with mode 0600 (with a <code class="font-mono">.bak</code> backup), audited
+					by changed key name only, and take effect after an Uplink restart. Secret values are write-only
+					and never returned. Dedicated live controls (Quiet Hours, idle auto-unload, Flare update) remain
+					available and show their effective source separately. Executable paths and env-var selectors
+					stay config-file-only. Recipe/core source tables replace the whole array on save, so coordinate
+					concurrent edits.
 				</p>
 				{#if view}
-					<p class="mt-1 font-mono text-[11px]" style="color: var(--c-subtext)">{view.settings_path}</p>
+					<p class="mt-1 font-mono text-[11px]" style="color: var(--c-subtext)">
+						{view.settings_path}
+					</p>
 				{/if}
 			</div>
 			<button
@@ -342,7 +167,15 @@
 				class="inline-flex min-h-8 items-center gap-1 rounded-lg border px-2.5 text-xs transition hover:bg-white/5"
 				style="border-color: var(--c-border); color: var(--c-subtext)"
 				disabled={loading || saving}
-				onclick={() => loadSettings()}
+				onclick={() => {
+					if (
+						(changedCount > 0 || hasErrors) &&
+						!window.confirm('Discard unsaved settings changes and reload from Uplink?')
+					) {
+						return;
+					}
+					void loadSettings();
+				}}
 			>
 				<RefreshCw class="h-3 w-3 {loading ? 'animate-spin' : ''}" />
 				Reload
@@ -350,27 +183,44 @@
 		</div>
 
 		{#if view?.warnings && view.warnings.length > 0}
-			<div class="rounded-lg border p-2.5 text-xs" style="border-color: var(--c-amber); color: var(--c-amber)">
+			<div
+				class="rounded-lg border p-2.5 text-xs"
+				style="border-color: var(--c-amber); color: var(--c-amber)"
+			>
 				{#each view.warnings as warning}
 					<p>{warning}</p>
 				{/each}
 			</div>
 		{/if}
 		{#if error}
-			<div class="rounded-lg border p-2.5 text-xs" style="border-color: var(--c-crimson); color: var(--c-crimson)">{error}</div>
+			<div
+				class="rounded-lg border p-2.5 text-xs"
+				style="border-color: var(--c-crimson); color: var(--c-crimson)"
+			>
+				{error}
+			</div>
 		{/if}
 		{#if notice}
-			<div class="rounded-lg border p-2.5 text-xs" style="border-color: var(--c-ok); color: var(--c-ok)">{notice}</div>
+			<div
+				class="rounded-lg border p-2.5 text-xs"
+				style="border-color: var(--c-ok); color: var(--c-ok)"
+			>
+				{notice}
+			</div>
 		{/if}
 		<div class="flex flex-wrap items-center justify-between gap-2">
 			<span class="text-xs" style="color: var(--c-muted)">
-				{changedCount > 0 ? `${changedCount} unsaved change${changedCount === 1 ? '' : 's'}` : 'No unsaved changes'}
+				{hasErrors
+					? `${Object.keys(form.errors).length} field error${Object.keys(form.errors).length === 1 ? '' : 's'}`
+					: changedCount > 0
+						? `${changedCount} unsaved change${changedCount === 1 ? '' : 's'}`
+						: 'No unsaved changes'}
 			</span>
 			<button
 				type="button"
 				class="inline-flex min-h-8 items-center gap-1.5 rounded-lg px-3 text-xs font-semibold transition disabled:opacity-45"
 				style="background: var(--c-accent); color: var(--c-bg)"
-				disabled={saving || loading || changedCount === 0}
+				disabled={saving || loading || changedCount === 0 || hasErrors}
 				onclick={() => saveSettings()}
 			>
 				<Save class="h-3.5 w-3.5" />
@@ -405,9 +255,7 @@
 									<label
 										class="text-xs font-semibold"
 										style="color: var(--c-text)"
-										for={field.kind === 'table_list'
-											? `setting-${field.key}-table`
-											: `setting-${field.key}`}
+										for={field.kind === 'table_list' ? undefined : `setting-${field.key}`}
 									>
 										{field.label}
 									</label>
@@ -416,7 +264,10 @@
 									</span>
 								</div>
 								{#if field.kind === 'bool'}
-									<label class="mt-2 inline-flex cursor-pointer items-center gap-2 text-xs" style="color: var(--c-subtext)">
+									<label
+										class="mt-2 inline-flex cursor-pointer items-center gap-2 text-xs"
+										style="color: var(--c-subtext)"
+									>
 										<input
 											id={`setting-${field.key}`}
 											type="checkbox"
@@ -434,8 +285,7 @@
 										placeholder="requested-model = saved-group"
 										class="mt-2 w-full rounded-lg border px-2.5 py-1.5 font-mono text-xs outline-none"
 										style="background: var(--c-surface); border-color: var(--c-border); color: var(--c-text)"
-										oninput={(event) => (draft[field.key] = event.currentTarget.value)}
-									></textarea>
+										oninput={(event) => (draft[field.key] = event.currentTarget.value)}></textarea>
 								{:else if field.kind === 'secret'}
 									<div class="mt-2 flex flex-wrap items-center gap-2">
 										<input
@@ -454,12 +304,16 @@
 											}}
 										/>
 										{#if field.configured}
-											<label class="inline-flex cursor-pointer items-center gap-1.5 text-xs" style="color: var(--c-subtext)">
+											<label
+												class="inline-flex cursor-pointer items-center gap-1.5 text-xs"
+												style="color: var(--c-subtext)"
+											>
 												<input
 													type="checkbox"
 													checked={Boolean(clearSecrets[field.key])}
 													class="accent-[var(--c-crimson)]"
-													onchange={(event) => (clearSecrets[field.key] = event.currentTarget.checked)}
+													onchange={(event) =>
+														(clearSecrets[field.key] = event.currentTarget.checked)}
 												/>
 												Clear
 											</label>
@@ -497,8 +351,7 @@
 										placeholder="comma-separated values"
 										class="mt-2 w-full rounded-lg border px-2.5 py-1.5 font-mono text-xs outline-none"
 										style="background: var(--c-surface); border-color: var(--c-border); color: var(--c-text)"
-										oninput={(event) => (draft[field.key] = event.currentTarget.value)}
-									></textarea>
+										oninput={(event) => (draft[field.key] = event.currentTarget.value)}></textarea>
 								{:else if field.kind === 'table_list'}
 									<div id={`setting-${field.key}-table`} class="mt-2 space-y-2">
 										{#each tableDraft[field.key] ?? [] as row, index (index)}
@@ -523,7 +376,8 @@
 													{#each field.columns ?? [] as column (column.key)}
 														<label class="block text-[11px]" style="color: var(--c-subtext)">
 															<span class="font-semibold" style="color: var(--c-text)">
-																{column.label}{#if column.required} *{/if}
+																{column.label}{#if column.required}
+																	*{/if}
 															</span>
 															{#if column.kind === 'tri_state_bool'}
 																<select
@@ -585,17 +439,20 @@
 										value={String(draft[field.key] ?? '')}
 										placeholder={field.kind === 'optional_string'
 											? 'empty = unset'
-											: field.format === 'socket_addr'
-												? '127.0.0.1:7575'
-												: field.format === 'hhmm'
-													? '02:00'
-													: ''}
+											: field.format === 'hhmm'
+												? '02:00'
+												: ''}
 										class="mt-2 min-h-9 w-full rounded-lg border px-2.5 font-mono text-xs outline-none"
 										style="background: var(--c-surface); border-color: var(--c-border); color: var(--c-text)"
 										oninput={(event) => (draft[field.key] = event.currentTarget.value)}
 									/>
 								{/if}
 								<p class="mt-1.5 text-[11px]" style="color: var(--c-muted)">{field.help}</p>
+								{#if form.errors[field.key]}
+									<p class="mt-1 text-[11px]" style="color: var(--c-crimson)">
+										{form.errors[field.key]}
+									</p>
+								{/if}
 							</div>
 						{/each}
 					</div>

@@ -1,14 +1,16 @@
 import { browser } from '$app/env';
 import { apiGet, apiPost, fetchJsonOrNull } from '$lib/api';
-import {
-	createManagedEventSource,
-	jsonEvent,
-	subscribeJobStream,
-	type SseHandle
-} from '$lib/sse';
+import { createManagedEventSource, jsonEvent, subscribeJobStream, type SseHandle } from '$lib/sse';
 import { DEFAULT_THEME, getTheme, THEMES, type ThemeDef } from '$lib/themes';
 import { mergeDownloadSnapshot } from '$lib/downloadProgress';
-import { stripClearedLogPrefix } from '$lib/logBuffer';
+import { visibleOperationLog, type OperationLogClear } from '$lib/operationLog';
+import {
+	consumeReplayLine,
+	finishReplay,
+	replayAnchor,
+	replayQuietDelay,
+	RECONNECT_MARKER
+} from '$lib/groupLogReplay';
 import type {
 	DownloadJob,
 	GroupCrash,
@@ -89,7 +91,7 @@ class ClusterStore {
 	logsServiceId = $state<string | null>(null);
 	logsDesktopWidth = $state(480);
 	groupLogLines = $state<string[]>([]);
-	operationLogClear = $state<{ id: number; lines: string[] } | null>(null);
+	operationLogClear = $state<OperationLogClear | null>(null);
 	logsConnected = $state(false);
 
 	// Confirmation modal & toasts
@@ -101,6 +103,11 @@ class ClusterStore {
 	private metricsStream: SseHandle | null = null;
 	private opStream: SseHandle | null = null;
 	private logStream: SseHandle | null = null;
+	private groupLogReplayAnchor: string[] = [];
+	private groupLogReplayBuffer: string[] = [];
+	private groupLogReplayPending = false;
+	private groupLogReplayFirstLineAt: number | null = null;
+	private groupLogReplayTimer: ReturnType<typeof setTimeout> | null = null;
 	private downloadStream: SseHandle | null = null;
 	private sessionCheckPromise: Promise<boolean> | null = null;
 	private hiddenAt: number | null = null;
@@ -314,11 +321,7 @@ class ClusterStore {
 					this.operation = incoming;
 				} else if (incoming.id === current.id) {
 					if (current.state === 'running' || incoming.state !== 'running') {
-						const mergedLog =
-							(current.log?.length ?? 0) > (incoming.log?.length ?? 0)
-								? current.log
-								: incoming.log;
-						this.operation = { ...incoming, log: mergedLog };
+						this.operation = incoming.log_seq >= current.log_seq ? incoming : current;
 					}
 				}
 			}
@@ -595,22 +598,25 @@ class ClusterStore {
 	/** Clear the current Live Logs buffer; new lines continue to append for an active stream/job. */
 	clearLogBuffer() {
 		if (this.logsMode === 'operation') {
-			const log = this.operation?.log ?? [];
-			this.operationLogClear =
-				this.operation && log.length > 0
-					? { id: this.operation.id, lines: [...log] }
-					: null;
+			this.operationLogClear = this.operation
+				? {
+						id: this.operation.id,
+						seq: this.operation.log_seq
+					}
+				: null;
 			return;
 		}
+		this.groupLogReplayAnchor = replayAnchor(this.groupLogLines);
+		this.groupLogReplayBuffer = [];
+		this.groupLogReplayFirstLineAt = null;
+		this.groupLogReplayPending = false;
+		this.clearGroupLogReplayTimer();
 		this.groupLogLines = [];
 	}
 
 	/** Operation log lines after removing any prefix the operator cleared. */
 	operationLogLines(): string[] {
-		const log = this.operation?.log ?? [];
-		const cleared = this.operationLogClear;
-		if (!cleared || !this.operation || cleared.id !== this.operation.id) return log;
-		return stripClearedLogPrefix(log, cleared.lines);
+		return visibleOperationLog(this.operation, this.operationLogClear);
 	}
 
 	closeLogs() {
@@ -629,6 +635,11 @@ class ClusterStore {
 	}
 
 	private openLogStream(url: string) {
+		this.groupLogReplayAnchor = [];
+		this.groupLogReplayBuffer = [];
+		this.groupLogReplayFirstLineAt = null;
+		this.groupLogReplayPending = false;
+		this.clearGroupLogReplayTimer();
 		this.groupLogLines = [];
 		this.closeLogsStream();
 		if (!browser || this.sessionExpired) return;
@@ -637,11 +648,15 @@ class ClusterStore {
 			endEvent: 'end',
 			onOpen: (isReconnect) => {
 				this.logsConnected = true;
-				// Server replays retained history on fresh attach (T-1): keep existing lines visible
-				// while disconnected, then reset with a boundary marker once the new stream opens so
-				// replayed lines never duplicate or evict newer output past the 500-line cap.
+				// Server replays retained history on reconnect: reset to a boundary marker, then
+				// filter the replay burst so cleared lines stay hidden without evicting newer output.
 				if (isReconnect) {
-					this.groupLogLines = ['--- stream reconnected ---'];
+					this.groupLogLines = [RECONNECT_MARKER];
+					if (this.groupLogReplayAnchor.length > 0) {
+						this.groupLogReplayBuffer = [];
+						this.groupLogReplayFirstLineAt = null;
+						this.groupLogReplayPending = true;
+					}
 				}
 			},
 			onEnd: () => {
@@ -655,13 +670,52 @@ class ClusterStore {
 				this.logsOpen && this.started && (await this.ensureSessionAlive()),
 			events: {
 				line: (line) => {
-					this.groupLogLines = [...this.groupLogLines.slice(-499), line];
+					if (this.groupLogReplayPending) {
+						this.groupLogReplayBuffer = consumeReplayLine(this.groupLogReplayBuffer, line);
+						const now = Date.now();
+						if (this.groupLogReplayFirstLineAt === null) {
+							this.groupLogReplayFirstLineAt = now;
+						}
+						this.scheduleGroupLogReplayQuiet(now);
+						return;
+					}
+					this.appendGroupLogLine(line);
 				}
 			}
 		});
 	}
 
+	private appendGroupLogLine(line: string) {
+		this.groupLogLines = [...this.groupLogLines.slice(-499), line];
+	}
+
+	private scheduleGroupLogReplayQuiet(now = Date.now()) {
+		if (this.groupLogReplayFirstLineAt === null) return;
+		this.clearGroupLogReplayTimer();
+		const delay = replayQuietDelay(this.groupLogReplayFirstLineAt, now);
+		this.groupLogReplayTimer = setTimeout(() => {
+			this.groupLogReplayTimer = null;
+			if (!this.groupLogReplayPending) return;
+			const result = finishReplay(this.groupLogReplayAnchor, this.groupLogReplayBuffer);
+			this.groupLogReplayPending = false;
+			this.groupLogReplayBuffer = [];
+			this.groupLogReplayFirstLineAt = null;
+			if (!result.matched) this.groupLogReplayAnchor = [];
+			for (const visibleLine of result.visible) {
+				this.appendGroupLogLine(visibleLine);
+			}
+		}, delay);
+	}
+
+	private clearGroupLogReplayTimer() {
+		if (this.groupLogReplayTimer) clearTimeout(this.groupLogReplayTimer);
+		this.groupLogReplayTimer = null;
+	}
+
 	private closeLogsStream() {
+		this.clearGroupLogReplayTimer();
+		this.groupLogReplayPending = false;
+		this.groupLogReplayFirstLineAt = null;
 		this.logStream?.close();
 		this.logStream = null;
 		this.logsConnected = false;
@@ -783,44 +837,37 @@ class ClusterStore {
 		}
 	}
 
-	async sleepGroup(name: string, level: 'auto' | 1 | 2 = 'auto') {
+	private async groupLifecycleOperation(
+		name: string,
+		action: 'sleep' | 'wake',
+		body: Record<string, unknown>,
+		fallbackError: string
+	) {
 		this.actionBusy = true;
 		try {
 			const res = await apiPost<{ operation?: Operation }>(
-				`/api/groups/${encodeURIComponent(name)}/sleep`,
-				{ level },
-				{ fallbackError: 'Sleep failed' }
+				`/api/groups/${encodeURIComponent(name)}/${action}`,
+				body,
+				{ fallbackError }
 			);
 			if (!res.ok) {
 				this.pushToast('err', res.error);
 				return;
 			}
 			if (res.data.operation) this.operation = res.data.operation;
-			this.pushToast('ok', `Sleeping ${name}…`);
+			this.pushToast('ok', `${action === 'sleep' ? 'Sleeping' : 'Waking'} ${name}…`);
 			this.openOperationLogs();
 		} finally {
 			this.actionBusy = false;
 		}
 	}
 
+	async sleepGroup(name: string, level: 'auto' | 1 | 2 = 'auto') {
+		await this.groupLifecycleOperation(name, 'sleep', { level }, 'Sleep failed');
+	}
+
 	async wakeGroup(name: string) {
-		this.actionBusy = true;
-		try {
-			const res = await apiPost<{ operation?: Operation }>(
-				`/api/groups/${encodeURIComponent(name)}/wake`,
-				{},
-				{ fallbackError: 'Wake failed' }
-			);
-			if (!res.ok) {
-				this.pushToast('err', res.error);
-				return;
-			}
-			if (res.data.operation) this.operation = res.data.operation;
-			this.pushToast('ok', `Waking ${name}…`);
-			this.openOperationLogs();
-		} finally {
-			this.actionBusy = false;
-		}
+		await this.groupLifecycleOperation(name, 'wake', {}, 'Wake failed');
 	}
 
 	async cancelOperation() {

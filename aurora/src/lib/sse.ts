@@ -153,6 +153,7 @@ function appendBounded(lines: readonly string[], next: string, maxLines: number)
 export interface JobStreamShape {
 	id: number;
 	log?: string[];
+	log_seq?: number;
 }
 
 export interface JobStreamOptions<J extends JobStreamShape> {
@@ -185,13 +186,14 @@ export function subscribeJobStream<J extends JobStreamShape>(
 				options.setJob(job);
 				options.onState?.(job, prev);
 			}),
-			line: jsonEvent<{ id?: number; job?: number; line: string }>((payload) => {
+			line: jsonEvent<{ id?: number; job?: number; line: string; seq?: number }>((payload) => {
 				const cur = options.getJob();
 				const eventId = payload.id ?? payload.job;
 				if (cur && eventId !== undefined && cur.id === eventId) {
 					options.setJob({
 						...cur,
-						log: appendBounded(cur.log ?? [], payload.line, cap)
+						log: appendBounded(cur.log ?? [], payload.line, cap),
+						...(payload.seq !== undefined ? { log_seq: payload.seq } : {})
 					});
 				}
 			})
@@ -264,7 +266,10 @@ export function subscribeNodeLogs<N extends { log: string[] }, J extends NodeLog
 	getJob: () => J | null,
 	setJob: (next: J) => void,
 	onState?: (job: J) => void,
-	extra?: Pick<ManagedSseOptions, 'beforeReconnect' | 'backoffMs' | 'eventSourceCtor' | 'onOpen'> & {
+	extra?: Pick<
+		ManagedSseOptions,
+		'beforeReconnect' | 'backoffMs' | 'eventSourceCtor' | 'onOpen'
+	> & {
 		onCleared?: () => void;
 	}
 ): SseHandle {
