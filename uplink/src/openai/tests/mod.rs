@@ -5,10 +5,15 @@ use crate::keys::Keys;
 use crate::metrics::Store;
 use crate::prom::{FlareDetail, ModelMetadata};
 use http_body_util::BodyExt;
+use std::sync::atomic::{AtomicU64, Ordering};
 use tower::ServiceExt;
 
+static NEXT_TEST_DIR: AtomicU64 = AtomicU64::new(0);
+
 fn make_test_app(name: &str, openai_cfg: OpenAiRouterConfig) -> (Arc<App>, std::path::PathBuf) {
-    let dir = std::env::temp_dir().join(format!("chaldea-openai-{name}-{}", std::process::id()));
+    let id = NEXT_TEST_DIR.fetch_add(1, Ordering::Relaxed);
+    let dir =
+        std::env::temp_dir().join(format!("chaldea-openai-{name}-{}-{id}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     let mut keys = Keys::open(&dir).unwrap();
