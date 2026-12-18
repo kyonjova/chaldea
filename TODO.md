@@ -199,7 +199,7 @@ Fleet Maintenance + Doctor/Tools/Audit/Config, and `Dockerfile` +
       - Command Builder: add optional `--sleep-on-idle`,
         `--sleep-on-idle-level` (`auto|1|2`), and `--wake-on-request` flags
         (Flare rejects idle-sleep flags on pure-diffusion cores).
-- [ ] **`[openai.hotswap]` Sleep-on-Idle Alternative:**
+- [x] **`[openai.hotswap]` Sleep-on-Idle Alternative:**
       - Add `idle_unload_action = "stop" | "sleep"` (default `stop`) and sleep
         level; sleep the group instead of stopping it when idle, skip groups
         already sleeping, and keep the `idle_return_group` exemption. Sleep-mode

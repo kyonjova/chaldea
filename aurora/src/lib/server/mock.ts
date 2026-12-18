@@ -2055,6 +2055,8 @@ class MockCluster {
 						idle_unload_minutes: this.idleUnloadOverride ?? this.idleUnloadConfig,
 						idle_unload_minutes_config: this.idleUnloadConfig,
 						idle_unload_minutes_override: this.idleUnloadOverride,
+						idle_unload_action: 'stop',
+						idle_unload_sleep_level: 'auto',
 						max_loaded_groups: 0,
 						group_idle_seconds: Object.fromEntries(
 							[...this.running.entries()]

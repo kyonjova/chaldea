@@ -1356,8 +1356,24 @@ pub(crate) async fn idle_unload_tick(app: &Arc<App>) -> IdleUnloadTickOutcome {
     // Stamp before calling `control::stop` so a refusal or failure backs off cleanly.
     app.store.touch_group_activity(&victim_group);
 
-    let opts = stop_drain(cfg);
-    match control::stop(app, &victim_group, "openai-idle-unload", opts).await {
+    let action = cfg.idle_unload_action;
+    let result = match action {
+        crate::config::IdleUnloadAction::Stop => {
+            let opts = stop_drain(cfg);
+            control::stop(app, &victim_group, "openai-idle-unload", opts).await
+        }
+        crate::config::IdleUnloadAction::Sleep => {
+            control::sleep(
+                app,
+                &victim_group,
+                "openai-idle-unload",
+                cfg.idle_unload_sleep_level,
+                None,
+            )
+            .await
+        }
+    };
+    match result {
         Ok(op) => {
             app.openai
                 .idle_unloads_total
@@ -1368,6 +1384,7 @@ pub(crate) async fn idle_unload_tick(app: &Arc<App>) -> IdleUnloadTickOutcome {
                     "event": "openai_idle_unload",
                     "source": "openai-router",
                     "target_group": victim_group,
+                    "action": action.as_str(),
                     "idle_seconds": idle_seconds,
                     "idle_unload_minutes": idle_unload_minutes,
                     "operation_id": op.id,
@@ -1385,6 +1402,7 @@ pub(crate) async fn idle_unload_tick(app: &Arc<App>) -> IdleUnloadTickOutcome {
                     "event": "openai_idle_unload",
                     "source": "openai-router",
                     "target_group": victim_group,
+                    "action": action.as_str(),
                     "idle_seconds": idle_seconds,
                     "outcome": "skipped",
                     "reason": format!("{refusal:?}"),

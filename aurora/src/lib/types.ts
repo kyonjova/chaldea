@@ -454,6 +454,8 @@ export interface OpenAiHotswapStatus {
 	idle_unload_minutes?: number;
 	idle_unload_minutes_config?: number;
 	idle_unload_minutes_override?: number | null;
+	idle_unload_action?: 'stop' | 'sleep' | string;
+	idle_unload_sleep_level?: string | number;
 	max_loaded_groups?: number;
 	group_idle_seconds?: Record<string, number>;
 	persisted_models_count?: number;

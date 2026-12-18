@@ -5994,3 +5994,104 @@ async fn tokenize_does_not_cold_start_dormant_hotswap_models() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn standalone_idle_unload_sleep_action_sleeps_idle_group_with_auto_level() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = std::env::temp_dir().join(format!(
+        "chaldea-idle-sleep-test-{}-{}",
+        std::process::id(),
+        now_millis()
+    ));
+    let state_dir = dir.join("state");
+    std::fs::create_dir_all(&state_dir).unwrap();
+    let cmd_log = dir.join("flare.log");
+    let ls_json = serde_json::json!({
+        "cluster": "sparks",
+        "saved": [{ "name": "sleepy", "core": "/cores/a", "state": "running", "model": "Model-A", "url": "http://127.0.0.1:8001", "nodes": ["spark-0"] }],
+        "nodes": [{ "name": "spark-0", "reachable": true, "groups": [{ "id": "l-a", "name": "sleepy", "rank": 0, "running": true, "sleeping": false, "uptime_seconds": 600, "model": "Model-A" }] }]
+    })
+    .to_string();
+    let fake_flare = dir.join("fake-flare-sleep.sh");
+    std::fs::write(
+        &fake_flare,
+        format!(
+            "#!/usr/bin/env bash\nset -euo pipefail\necho \"$*\" >> '{}'\nif [[ \"$*\" == *\" ls\"* ]]; then\ncat <<'JSON'\n{ls_json}\nJSON\nfi\n",
+            cmd_log.display()
+        ),
+    )
+    .unwrap();
+    let mut perms = std::fs::metadata(&fake_flare).unwrap().permissions();
+    perms.set_mode(0o755);
+    std::fs::set_permissions(&fake_flare, perms).unwrap();
+
+    let cfg = Config {
+        flare: fake_flare,
+        openai: OpenAiRouterConfig {
+            enabled: false,
+            hotswap: OpenAiHotswapConfig {
+                enabled: false,
+                idle_unload_minutes: 15,
+                idle_unload_action: crate::config::IdleUnloadAction::Sleep,
+                idle_unload_sleep_level: crate::control::SleepLevel::Auto,
+                ..OpenAiHotswapConfig::default()
+            },
+            ..OpenAiRouterConfig::default()
+        },
+        ..Config::default()
+    };
+    let flare = Flare::cli(cfg.flare.clone(), None, Vec::new());
+    let store = Arc::new(Store::new());
+    let keys = Keys::open(&dir).unwrap();
+    let app = Arc::new(App::new(cfg, flare, store, keys, None, state_dir));
+    app.store.ingest(&Sample {
+        cluster: "sparks".into(),
+        at: 2_000_000_000u64,
+        nodes: vec![SampleNode {
+            name: "spark-0".into(),
+            reachable: true,
+            error: None,
+            gpus: vec![crate::flare::Gpu {
+                index: 0,
+                name: "NVIDIA GB10".into(),
+                revision: "gb10".into(),
+                memory_total: 1,
+                memory_free: 1,
+                utilization: None,
+                memory_utilization: None,
+                temperature: None,
+                clock_mhz: None,
+                group: Some("sleepy".into()),
+                integrated: Some(true),
+            }],
+            groups: vec![make_sample_group("sleepy", "l-a", "Model-A", 0, 0)],
+        }],
+    });
+    app.store.set_group_activity_age_for_test(
+        "sleepy",
+        Duration::from_secs(20 * 60),
+        Duration::from_secs(20 * 60),
+    );
+    assert_eq!(
+        idle_unload_tick(&app).await,
+        IdleUnloadTickOutcome::Triggered("sleepy".into())
+    );
+    assert_eq!(app.openai.hotswap_counters().idle_unloads, 1);
+    for _ in 0..40 {
+        if app.control.running().is_none() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    let log_text = std::fs::read_to_string(&cmd_log).unwrap_or_default();
+    assert!(
+        log_text.contains("sleep --level 2 --timeout 30 sleepy"),
+        "expected auto sleep at level 2 in log: {log_text}"
+    );
+    assert!(
+        !log_text.contains("stop sleepy"),
+        "unexpected stop: {log_text}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}

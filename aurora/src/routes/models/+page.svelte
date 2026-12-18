@@ -494,6 +494,7 @@
 		{@const idleUnloadConfig = oa?.hotswap?.idle_unload_minutes_config ?? idleUnloadMinutes}
 		{@const idleUnloadOverride = oa?.hotswap?.idle_unload_minutes_override ?? null}
 		{@const idleUnloadChoices = idleUnloadOptions(idleUnloadMinutes)}
+		{@const idleUnloadAction = oa?.hotswap?.idle_unload_action ?? 'stop'}
 		{@const idleReturnGroup = oa?.enabled && oa.hotswap?.enabled ? oa.hotswap.idle_return_group : null}
 		{@const failedHooks = gateway.hooks.filter((h) => h.enabled && h.last_ok === false && h.last_error)}
 		<div
@@ -592,9 +593,12 @@
 								: idleUnloadMinutes > 0
 									? `Auto-unloads idle Flare groups after ${idleUnloadMinutes}m of inactivity`
 									: 'Idle auto-unload is off (0m)',
-							idleUnloadOverride !== null
-								? `Runtime override active (config default: ${idleUnloadLabel(idleUnloadConfig)})`
-								: `Using the configured [openai.hotswap].idle_unload_minutes value (${idleUnloadLabel(idleUnloadConfig)})`,
+								idleUnloadOverride !== null
+									? `Runtime override active (config default: ${idleUnloadLabel(idleUnloadConfig)})`
+									: `Using the configured [openai.hotswap].idle_unload_minutes value (${idleUnloadLabel(idleUnloadConfig)})`,
+								idleUnloadAction === 'sleep'
+									? 'On idle expiry the group is put to sleep instead of stopped (requires --wake-on-request)'
+									: 'On idle expiry the group is stopped',
 							idleEntries.length > 0
 								? `current idle: ${idleEntries.map(([name, s]) => `${name} ${Math.floor(s / 60)}m${s % 60}s`).join(', ')}`
 								: null
@@ -634,9 +638,12 @@
 									</option>
 								{/each}
 							</select>
-							{#if idleUnloadOverride !== null}
-								<span>· override</span>
-							{/if}
+								{#if idleUnloadOverride !== null}
+									<span>· override</span>
+								{/if}
+								{#if idleUnloadAction === 'sleep'}
+									<span>· sleep</span>
+								{/if}
 						</span>
 						{#if idleUnloadOverride !== null}
 							<button

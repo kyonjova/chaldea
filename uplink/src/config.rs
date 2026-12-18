@@ -9,6 +9,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use serde::{Deserialize, Serialize};
 
 use crate::Failure;
+use crate::control::SleepLevel;
 
 pub const DEFAULT_LISTEN: &str = "127.0.0.1:7575";
 /// Current `uplink.toml` configuration schema version.
@@ -837,6 +838,26 @@ pub const DEFAULT_OPENAI_LISTEN: &str = "0.0.0.0:7979";
 /// Default max request body size accepted by `[openai]` (32 MiB to accommodate vision payloads).
 pub const DEFAULT_OPENAI_MAX_BODY_BYTES: usize = 32 * 1024 * 1024;
 
+/// Action taken when `[openai.hotswap].idle_unload_minutes` expires for an idle group.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum IdleUnloadAction {
+    /// Stop the group completely (default).
+    #[default]
+    Stop,
+    /// Put the group to Helios GPU sleep instead of stopping it.
+    Sleep,
+}
+
+impl IdleUnloadAction {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Stop => "stop",
+            Self::Sleep => "sleep",
+        }
+    }
+}
+
 /// On-demand model hotswapping settings for the unified OpenAI router (`[openai.hotswap]`).
 ///
 /// Disabled by default (`enabled = false`). When enabled, incoming `/v1/*` requests naming a
@@ -886,6 +907,14 @@ pub struct OpenAiHotswapConfig {
     /// `idle_return_group` is also active, the idle-return baseline group stays warm (exempt from
     /// idle unload) while other auxiliary groups still auto-unload.
     pub idle_unload_minutes: u64,
+    /// Action when `idle_unload_minutes` expires: `stop` (default) or `sleep` [default: `stop`].
+    /// `sleep` requires the target group to have been launched with `--wake-on-request` so
+    /// arriving inference can wake it.
+    pub idle_unload_action: IdleUnloadAction,
+    /// Sleep level for `idle_unload_action = "sleep"`: `auto` (default; level 2 on unified-memory
+    /// nodes, level 1 on discrete GPUs), `1`, or `2`.
+    #[serde(default)]
+    pub idle_unload_sleep_level: SleepLevel,
     /// Optional cap on simultaneously loaded Flare groups when hotswap is enabled (`0` = unlimited /
     /// topology-overlap eviction only) [default: `0`]. When positive, least-recently-used idle
     /// groups are drained and stopped before loading a new target group.
@@ -1028,6 +1057,14 @@ impl OpenAiHotswapConfig {
             serde_json::json!(self.idle_unload_minutes),
         );
         map.insert(
+            "idle_unload_action".into(),
+            serde_json::json!(self.idle_unload_action.as_str()),
+        );
+        map.insert(
+            "idle_unload_sleep_level".into(),
+            serde_json::json!(self.idle_unload_sleep_level),
+        );
+        map.insert(
             "max_loaded_groups".into(),
             serde_json::json!(self.max_loaded_groups),
         );
@@ -1050,6 +1087,8 @@ impl Default for OpenAiHotswapConfig {
             idle_return_group: None,
             idle_return_seconds: 600,
             idle_unload_minutes: 0,
+            idle_unload_action: IdleUnloadAction::Stop,
+            idle_unload_sleep_level: SleepLevel::Auto,
             max_loaded_groups: 0,
         }
     }

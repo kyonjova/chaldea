@@ -115,7 +115,8 @@ the fleet on UPS battery events; and keep every node updated safely.
   `--sleep-on-idle`, `--sleep-on-idle-level`, and `--wake-on-request` flags.
   Aurora Overview/Models and `chaldea top` show `SLEEPING`/level state; Helios
   releases VMM physical backing and reloads local core files on wake without
-  CUDA graph recapture.
+  CUDA graph recapture. Optional `[openai.hotswap].idle_unload_action = "sleep"`
+  puts idle groups to sleep instead of stopping them (requiring `--wake-on-request`).
 - **Unified OpenAI Router, On-Demand Hotswap, Video Generation & Gateway Sync (`[openai]`, `[[gateway_hook]]`):**
   Optional dedicated inference listener (`:7979`) serving `GET /v1/models`,
   `GET /v1/model/info`, root-level `POST /tokenize` prompt counting,
