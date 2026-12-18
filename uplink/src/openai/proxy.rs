@@ -50,52 +50,71 @@ pub(super) fn rank_targets<'a>(
     order_by_load(matches, rr)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RouteKind {
+    Chat,
+    Image,
+    VideoCreate,
+    AudioSpeech,
+    Tokenize,
+}
+
+impl RouteKind {
+    fn from_path(path: &str) -> Self {
+        if path.starts_with("/v1/images/") {
+            Self::Image
+        } else if matches!(path, "/v1/videos" | "/v1/videos/") {
+            Self::VideoCreate
+        } else if path == "/v1/audio/speech" {
+            Self::AudioSpeech
+        } else if path == "/tokenize" {
+            Self::Tokenize
+        } else {
+            Self::Chat
+        }
+    }
+
+    fn is_media_route(self) -> bool {
+        matches!(self, Self::Image | Self::VideoCreate | Self::AudioSpeech)
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Image => "image",
+            Self::VideoCreate => "video",
+            Self::AudioSpeech => "audio-speech",
+            Self::Chat | Self::Tokenize => "text",
+        }
+    }
+
+    fn matches_meta(self, meta: &ModelMetadata) -> bool {
+        match self {
+            Self::Image => meta.produces_image(),
+            Self::VideoCreate => meta.produces_video(),
+            Self::AudioSpeech => meta.produces_audio_speech(),
+            Self::Chat | Self::Tokenize => meta.produces_text(),
+        }
+    }
+
+    fn matches_active_alias(self, meta: Option<&ModelMetadata>) -> bool {
+        match self {
+            Self::Chat | Self::Tokenize => meta.is_none_or(ModelMetadata::produces_text),
+            _ => meta.is_some_and(|meta| self.matches_meta(meta)),
+        }
+    }
+}
+
 /// Rank currently serving targets for `active_model_alias`, preferring targets matching the
 /// requested endpoint modality (image/video/text) when mixed models are loaded simultaneously.
 fn rank_active_alias_targets<'a>(
     targets: &'a [RouteTarget],
-    is_image_route: bool,
-    is_video_create: bool,
-    is_audio_speech: bool,
+    route_kind: RouteKind,
     rr: &AtomicUsize,
 ) -> Vec<&'a RouteTarget> {
-    let preferred: Vec<&RouteTarget> = if is_video_create {
-        targets
-            .iter()
-            .filter(|t| {
-                t.model_meta
-                    .as_ref()
-                    .is_some_and(ModelMetadata::produces_video)
-            })
-            .collect()
-    } else if is_image_route {
-        targets
-            .iter()
-            .filter(|t| {
-                t.model_meta
-                    .as_ref()
-                    .is_some_and(ModelMetadata::produces_image)
-            })
-            .collect()
-    } else if is_audio_speech {
-        targets
-            .iter()
-            .filter(|t| {
-                t.model_meta
-                    .as_ref()
-                    .is_some_and(ModelMetadata::produces_audio_speech)
-            })
-            .collect()
-    } else {
-        targets
-            .iter()
-            .filter(|t| {
-                t.model_meta
-                    .as_ref()
-                    .is_none_or(ModelMetadata::produces_text)
-            })
-            .collect()
-    };
+    let preferred: Vec<&RouteTarget> = targets
+        .iter()
+        .filter(|target| route_kind.matches_active_alias(target.model_meta.as_ref()))
+        .collect();
     let pool = if preferred.is_empty() {
         targets.iter().collect()
     } else {
@@ -347,23 +366,22 @@ pub(super) async fn proxy_v1_post(
     let mut targets = collect_targets(&app);
     let policy = resolve_policy_warm(&app).await;
     let model_was_explicit = explicit_model.is_some();
-    let is_video_create = matches!(uri.path(), "/v1/videos" | "/v1/videos/");
-    let is_image_route = uri.path().starts_with("/v1/images/");
-    let is_audio_speech = uri.path() == "/v1/audio/speech";
-    let is_tokenize = uri.path() == "/tokenize";
+    let route_kind = RouteKind::from_path(uri.path());
+    let is_video_create = route_kind == RouteKind::VideoCreate;
+    let is_tokenize = route_kind == RouteKind::Tokenize;
     let requested_model = match explicit_model {
         Some(m) => m,
-        None if is_image_route || is_video_create || is_audio_speech => {
-            let (kind_label, pred): (&str, fn(&ModelMetadata) -> bool) = if is_video_create {
-                ("video", ModelMetadata::produces_video)
-            } else if is_audio_speech {
-                ("audio-speech", ModelMetadata::produces_audio_speech)
-            } else {
-                ("image", ModelMetadata::produces_image)
+        None if route_kind.is_media_route() => {
+            let kind_label = route_kind.label();
+            let matches_route = |target: &RouteTarget| {
+                target
+                    .model_meta
+                    .as_ref()
+                    .is_some_and(|meta| route_kind.matches_meta(meta))
             };
             let media_models: Vec<String> = targets
                 .iter()
-                .filter(|t| t.model_meta.as_ref().is_some_and(pred))
+                .filter(|target| matches_route(target))
                 .map(|t| t.model.clone())
                 .collect::<BTreeSet<_>>()
                 .into_iter()
@@ -376,7 +394,10 @@ pub(super) async fn proxy_v1_post(
                 let live_ids: BTreeSet<String> = targets.iter().map(|t| t.model.clone()).collect();
                 let mut dormant_by_group: BTreeMap<String, String> = BTreeMap::new();
                 for d in collect_dormant_hotswap_entries(&app, policy, &targets, &live_ids) {
-                    if d.model_meta.as_ref().is_some_and(pred) {
+                    if d.model_meta
+                        .as_ref()
+                        .is_some_and(|meta| route_kind.matches_meta(meta))
+                    {
                         dormant_by_group.entry(d.group).or_insert(d.id);
                     }
                 }
@@ -476,13 +497,7 @@ pub(super) async fn proxy_v1_post(
         &app.openai.rr_counter,
     );
     if ranked.is_empty() && is_active_alias {
-        ranked = rank_active_alias_targets(
-            &targets,
-            is_image_route,
-            is_video_create,
-            is_audio_speech,
-            &app.openai.rr_counter,
-        );
+        ranked = rank_active_alias_targets(&targets, route_kind, &app.openai.rr_counter);
         if ranked.is_empty() {
             app.openai.errors_total.fetch_add(1, Ordering::Relaxed);
             return openai_error(
@@ -806,11 +821,7 @@ async fn write_and_read_upstream_head(
     body: &[u8],
     default_json_ct: bool,
 ) -> Result<UpstreamHttpResponse, Box<Response>> {
-    let path_and_query = if !base_path.is_empty() && !incoming_pq.starts_with(base_path) {
-        format!("{base_path}{incoming_pq}")
-    } else {
-        incoming_pq.to_owned()
-    };
+    let path_and_query = upstream_request_target(base_path, incoming_pq);
     let host_hdr = format_host_header(host, port);
 
     let mut req_head = format!(
@@ -954,6 +965,22 @@ async fn write_and_read_upstream_head(
         leftover: header_buf,
         stream,
     })
+}
+
+/// Build the upstream request target for an incoming path. Root-level `/tokenize` keeps any
+/// reverse-proxy prefix but drops a trailing `/v1` from the base path, because vLLM/Helios serve
+/// it beside `/v1`, not under it.
+pub(super) fn upstream_request_target(base_path: &str, incoming_pq: &str) -> String {
+    let root_tokenize = incoming_pq == "/tokenize" || incoming_pq.starts_with("/tokenize?");
+    if root_tokenize {
+        let root = base_path.strip_suffix("/v1").unwrap_or(base_path);
+        return format!("{root}{incoming_pq}");
+    }
+    if !base_path.is_empty() && !incoming_pq.starts_with(base_path) {
+        format!("{base_path}{incoming_pq}")
+    } else {
+        incoming_pq.to_owned()
+    }
 }
 
 pub(super) fn stream_upstream_response(

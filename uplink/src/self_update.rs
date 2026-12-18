@@ -100,12 +100,6 @@ fn resolve_install_target(repo: Option<&Path>) -> PathBuf {
     default_local
 }
 
-fn home_directory() -> PathBuf {
-    std::env::var_os("HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("."))
-}
-
 pub(crate) fn text_mentions_legacy_defaults(text: &str) -> bool {
     if text.contains("data/projects/hyperflare-") || text.contains("data/projects/ComfyUI") {
         return true;
@@ -120,40 +114,144 @@ pub(crate) fn text_mentions_legacy_defaults(text: &str) -> bool {
     false
 }
 
+const LEGACY_FLARE_PATHS: [(&str, &str); 3] = [
+    (
+        "data/projects/hyperflare-inference",
+        "hyperflare/repos/hyperflare-inference",
+    ),
+    (
+        "data/projects/hyperflare-recipes",
+        "hyperflare/repos/hyperflare-recipes",
+    ),
+    (
+        "data/projects/hyperflare-diffusion-recipes",
+        "hyperflare/repos/hyperflare-diffusion-recipes",
+    ),
+];
+const LEGACY_CORES_DIR: &str = "flare-cores";
+const CURRENT_CORES_DIR: &str = "hyperflare/flare-cores";
+const LEGACY_COMFY_DIR: &str = "data/projects/ComfyUI";
+const CURRENT_COMFY_DIR: &str = "ComfyUI";
+
+fn expand_home(raw: &str, home: &Path) -> PathBuf {
+    let trimmed = raw.trim();
+    if trimmed == "~" {
+        home.to_path_buf()
+    } else if let Some(rest) = trimmed.strip_prefix("~/") {
+        home.join(rest)
+    } else {
+        PathBuf::from(trimmed)
+    }
+}
+
+fn configured_legacy_path(raw: &str, legacy_rel: &str, home: &Path) -> bool {
+    expand_home(raw, home) == home.join(legacy_rel)
+}
+
+fn configured_default_path_needs_migration(
+    raw: &str,
+    legacy_rel: &str,
+    current_rel: &str,
+    home: &Path,
+) -> bool {
+    if configured_legacy_path(raw, legacy_rel, home) {
+        return true;
+    }
+    expand_home(raw, home) == home.join(current_rel)
+        && home.join(legacy_rel).exists()
+        && !home.join(current_rel).exists()
+}
+
+fn hardcoded_comfy_legacy(raw: &str, home: &Path) -> bool {
+    let expanded = expand_home(raw, home);
+    let legacy = home.join(LEGACY_COMFY_DIR);
+    expanded == legacy || expanded.starts_with(&legacy)
+}
+
 /// Whether a pre-v1.2.0 configuration, persisted Flare-update target, or on-disk checkout
-/// still uses the moved default paths.
+/// still uses the moved default paths. Parsed configuration values are compared as paths;
+/// comments and explicitly configured custom paths do not trigger warnings.
 pub(crate) fn legacy_path_migration_detected(
     config_dir: &Path,
     state_dir: &Path,
     home: &Path,
 ) -> bool {
     let mut migrate_paths = false;
-    if let Ok(text) = fs::read_to_string(config_dir.join("uplink.toml")) {
-        migrate_paths |= text_mentions_legacy_defaults(&text);
+    if let Ok(config) = crate::config::Config::load(config_dir) {
+        let flare_values = [
+            (&config.flare_update.core_dir, LEGACY_FLARE_PATHS[0]),
+            (&config.flare_update.recipes_dir, LEGACY_FLARE_PATHS[1]),
+            (
+                &config.flare_update.diffusion_recipes_dir,
+                LEGACY_FLARE_PATHS[2],
+            ),
+        ];
+        for (value, (legacy, current)) in flare_values {
+            migrate_paths |= configured_default_path_needs_migration(value, legacy, current, home);
+        }
+        match &config.catalog.cores_dir {
+            Some(dir) => {
+                migrate_paths |=
+                    configured_legacy_path(&dir.to_string_lossy(), LEGACY_CORES_DIR, home);
+            }
+            None => {
+                migrate_paths |=
+                    home.join(LEGACY_CORES_DIR).exists() && !home.join(CURRENT_CORES_DIR).exists();
+            }
+        }
+        let mut comfy_explicit = false;
+        if let Some(comfy) = &config.comfy {
+            let paths = [comfy.start.iter(), comfy.stop.iter()];
+            for words in paths {
+                for word in words {
+                    comfy_explicit = true;
+                    migrate_paths |= hardcoded_comfy_legacy(word, home);
+                }
+            }
+            for path in [&comfy.log, &comfy.pid_file].into_iter().flatten() {
+                comfy_explicit = true;
+                migrate_paths |= hardcoded_comfy_legacy(&path.to_string_lossy(), home);
+            }
+        }
+        for service in &config.services {
+            for word in service.start.iter().chain(service.stop.iter()) {
+                migrate_paths |= hardcoded_comfy_legacy(word, home);
+            }
+            for path in [&service.log, &service.pid_file].into_iter().flatten() {
+                migrate_paths |= hardcoded_comfy_legacy(&path.to_string_lossy(), home);
+            }
+        }
+        if !comfy_explicit
+            && home.join(LEGACY_COMFY_DIR).exists()
+            && !home.join(CURRENT_COMFY_DIR).exists()
+        {
+            migrate_paths = true;
+        }
     }
-    if let Ok(text) = fs::read_to_string(state_dir.join("flare-update.json")) {
-        migrate_paths |= text_mentions_legacy_defaults(&text);
+
+    if let Ok(text) = fs::read_to_string(state_dir.join("flare-update.json"))
+        && let Ok(value) = serde_json::from_str::<serde_json::Value>(&text)
+    {
+        for (key, legacy, current) in [
+            ("core_dir", LEGACY_FLARE_PATHS[0].0, LEGACY_FLARE_PATHS[0].1),
+            (
+                "recipes_dir",
+                LEGACY_FLARE_PATHS[1].0,
+                LEGACY_FLARE_PATHS[1].1,
+            ),
+            (
+                "diffusion_recipes_dir",
+                LEGACY_FLARE_PATHS[2].0,
+                LEGACY_FLARE_PATHS[2].1,
+            ),
+        ] {
+            if let Some(path) = value.get(key).and_then(serde_json::Value::as_str) {
+                migrate_paths |=
+                    configured_default_path_needs_migration(path, legacy, current, home);
+            }
+        }
     }
-    const LEGACY_DIRS: [(&str, &str); 5] = [
-        (
-            "data/projects/hyperflare-inference",
-            "hyperflare/repos/hyperflare-inference",
-        ),
-        (
-            "data/projects/hyperflare-recipes",
-            "hyperflare/repos/hyperflare-recipes",
-        ),
-        (
-            "data/projects/hyperflare-diffusion-recipes",
-            "hyperflare/repos/hyperflare-diffusion-recipes",
-        ),
-        ("flare-cores", "hyperflare/flare-cores"),
-        ("data/projects/ComfyUI", "ComfyUI"),
-    ];
     migrate_paths
-        || LEGACY_DIRS
-            .iter()
-            .any(|(legacy, current)| home.join(legacy).exists() && !home.join(current).exists())
 }
 
 /// Whether the installed Flare-update helper still embeds the pre-v1.2.0 default paths.
@@ -198,7 +296,7 @@ fn legacy_default_path_warnings(config_dir: &Path, home: &Path) -> Vec<String> {
 
 fn post_update_hints(config_dir: &Path) -> Vec<String> {
     if config_dir.join("uplink.toml").is_file() {
-        let mut lines = legacy_default_path_warnings(config_dir, &home_directory());
+        let mut lines = legacy_default_path_warnings(config_dir, &crate::util::home_dir());
         lines.extend([
             "Next steps:".to_owned(),
             "  • Review new optional features (non-destructive):  chaldea init".to_owned(),
@@ -883,6 +981,36 @@ mod tests {
             "{helper_warnings}"
         );
 
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn legacy_path_detector_ignores_comments_and_explicit_custom_paths() {
+        let root = std::env::temp_dir().join(format!(
+            "chaldea-update-paths-custom-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let config_dir = root.join("config");
+        let home = root.join("home");
+        fs::create_dir_all(&config_dir).unwrap();
+        fs::create_dir_all(&home).unwrap();
+        fs::write(
+            config_dir.join("uplink.toml"),
+            "# Old note: ~/data/projects/hyperflare-inference and ~/data/projects/ComfyUI\n\
+             [catalog]\ncores_dir = \"/var/lib/flare-cores\"\n",
+        )
+        .unwrap();
+        assert!(
+            legacy_default_path_warnings(&config_dir, &home).is_empty(),
+            "comments and explicit custom cores_dir must not warn"
+        );
+        fs::write(
+            config_dir.join("uplink.toml"),
+            "[catalog]\ncores_dir = \"~/flare-cores\"\n",
+        )
+        .unwrap();
+        assert!(!legacy_default_path_warnings(&config_dir, &home).is_empty());
         let _ = fs::remove_dir_all(&root);
     }
 

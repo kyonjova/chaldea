@@ -1,4 +1,5 @@
 use super::*;
+use crate::catalog::cores::core_variant_local_state;
 
 #[test]
 fn core_local_status_compares_remote_branch_commit_and_reads_hf_metadata() {
@@ -13,7 +14,7 @@ fn core_local_status_compares_remote_branch_commit_and_reads_hf_metadata() {
     let new_commit = "2222222222222222222222222222222222222222";
 
     assert_eq!(
-        classify_core_local_status(None, "gb10", new_commit, None),
+        classify_core_local_status(None, "gb10", new_commit, None).0,
         "present_unverified"
     );
     assert_eq!(
@@ -21,8 +22,9 @@ fn core_local_status_compares_remote_branch_commit_and_reads_hf_metadata() {
             Some(&sidecar("gb10", Some(old_commit))),
             "gb10",
             new_commit,
-            None
-        ),
+            Some(old_commit)
+        )
+        .0,
         "update_available"
     );
     assert_eq!(
@@ -30,8 +32,9 @@ fn core_local_status_compares_remote_branch_commit_and_reads_hf_metadata() {
             Some(&sidecar("gb10", Some(new_commit))),
             "gb10",
             new_commit,
-            None
-        ),
+            Some(new_commit)
+        )
+        .0,
         "up_to_date"
     );
     // Legacy branch-only sidecars still use commit hashes from HF local-dir metadata.
@@ -41,7 +44,8 @@ fn core_local_status_compares_remote_branch_commit_and_reads_hf_metadata() {
             "gb10",
             new_commit,
             Some(old_commit)
-        ),
+        )
+        .0,
         "update_available"
     );
     assert_eq!(
@@ -50,20 +54,21 @@ fn core_local_status_compares_remote_branch_commit_and_reads_hf_metadata() {
             "gb10",
             new_commit,
             Some(new_commit)
-        ),
+        )
+        .0,
         "up_to_date"
     );
     // Without any commit hash, a branch-name match keeps the legacy up-to-date behavior.
     assert_eq!(
-        classify_core_local_status(Some(&sidecar("gb10", None)), "gb10", new_commit, None),
+        classify_core_local_status(Some(&sidecar("gb10", None)), "gb10", new_commit, None).0,
         "up_to_date"
     );
     assert_eq!(
-        classify_core_local_status(Some(&sidecar("gb202", None)), "gb10", new_commit, None),
+        classify_core_local_status(Some(&sidecar("gb202", None)), "gb10", new_commit, None).0,
         "update_available"
     );
     assert_eq!(
-        classify_core_local_status(Some(&sidecar(new_commit, None)), "gb10", new_commit, None),
+        classify_core_local_status(Some(&sidecar(new_commit, None)), "gb10", new_commit, None).0,
         "up_to_date"
     );
 
@@ -85,10 +90,24 @@ fn core_local_status_compares_remote_branch_commit_and_reads_hf_metadata() {
     )
     .unwrap();
     assert_eq!(read_local_hf_commit(&core_dir).as_deref(), Some(old_commit));
+    let other_meta = meta_dir.join("other.json.metadata");
+    std::fs::write(&other_meta, format!("{new_commit}\netag\n1712345678.0\n")).unwrap();
+    assert_eq!(
+        read_local_hf_commit(&core_dir),
+        None,
+        "disagreeing metadata must leave the local commit unverified"
+    );
+    std::fs::remove_file(&other_meta).unwrap();
     assert_eq!(
         core_variant_local_status(&core_dir, "gb10", new_commit),
         "present_unverified",
         "metadata alone without a sidecar stays unverified"
+    );
+    let (status, verified, _) = core_variant_local_state(&core_dir, "gb10", new_commit);
+    assert_eq!(status, "present_unverified");
+    assert!(
+        !verified,
+        "metadata without a sidecar is not commit-verified"
     );
     std::fs::write(
         core_dir.join(SIDECAR_FILE),
@@ -99,6 +118,10 @@ fn core_local_status_compares_remote_branch_commit_and_reads_hf_metadata() {
         core_variant_local_status(&core_dir, "gb10", new_commit),
         "update_available"
     );
+    let (status, verified, local_commit) = core_variant_local_state(&core_dir, "gb10", new_commit);
+    assert_eq!(status, "update_available");
+    assert!(verified, "both commit hashes were compared");
+    assert_eq!(local_commit.as_deref(), Some(old_commit));
     // Once the sidecar stores the resolved commit, it takes precedence over (possibly stale)
     // first-file local metadata.
     std::fs::write(
@@ -347,6 +370,8 @@ flare run JMNI-Labs/Qwen3.8-Flash-Next-CSF-QAD-FLARE@gb10-tp2 \
         flare_command: String::new(),
         hf_command: String::new(),
         local_status: "not_downloaded",
+        local_status_verified: false,
+        local_commit: None,
         cached_on_nodes: Vec::new(),
     };
     let spark_mem = extract_per_node_mem_bytes(&store.live()).unwrap();
@@ -1813,6 +1838,28 @@ fn large_index_json_and_hf_cache_noise_do_not_trigger_false_incomplete_or_trunca
             .incomplete_reasons
             .iter()
             .any(|r| r.contains("partial/incomplete"))
+    );
+
+    // Nested `hf download --local-dir` metadata lives below a/b under the cache and must not
+    // trip the repository-relative depth budget.
+    let nested_dir = root.join("cache-nested");
+    let nested_meta = nested_dir.join(".cache/huggingface/download/a/b");
+    fs::create_dir_all(&nested_meta).unwrap();
+    fs::create_dir_all(nested_dir.join("a/b")).unwrap();
+    fs::write(nested_dir.join("a/b/model.safetensors"), vec![4u8; 512]).unwrap();
+    fs::write(
+        nested_meta.join("model.safetensors.metadata"),
+        "1111111111111111111111111111111111111111\netag\n1712345678.0\n",
+    )
+    .unwrap();
+    let fp_nested = compute_dir_fingerprint(&nested_dir);
+    assert!(
+        !fp_nested.scan_truncated,
+        "nested cache metadata must not truncate the scan"
+    );
+    assert!(
+        fp_nested.fingerprint.is_some(),
+        "nested core must retain its fingerprint"
     );
 
     let _ = fs::remove_dir_all(&root);

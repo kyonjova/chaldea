@@ -1,38 +1,44 @@
 use super::*;
 
-#[tokio::test]
-async fn audio_speech_routes_stream_aliases_voices_and_discovery() {
+fn json_response(value: Value) -> Response {
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(value.to_string()))
+        .unwrap()
+}
+
+async fn call(
+    router: &Router,
+    method: Method,
+    uri: &str,
+    auth: Option<&str>,
+    content_type: Option<&str>,
+    body: Body,
+) -> Response {
+    let mut builder = Request::builder().method(method).uri(uri);
+    if let Some(auth) = auth {
+        builder = builder.header(header::AUTHORIZATION, auth);
+    }
+    if let Some(content_type) = content_type {
+        builder = builder.header(header::CONTENT_TYPE, content_type);
+    }
+    router
+        .clone()
+        .oneshot(builder.body(body).unwrap())
+        .await
+        .unwrap()
+}
+
+async fn audio_fixture() -> (
+    Router,
+    Arc<App>,
+    std::path::PathBuf,
+    tokio::task::JoinHandle<()>,
+    Arc<Mutex<Vec<Value>>>,
+    Arc<Mutex<Vec<(String, String, String)>>>,
+) {
     use tokio::net::TcpListener;
-
-    fn json_response(value: Value) -> Response {
-        Response::builder()
-            .status(StatusCode::OK)
-            .header(header::CONTENT_TYPE, "application/json")
-            .body(Body::from(value.to_string()))
-            .unwrap()
-    }
-
-    async fn call(
-        router: &Router,
-        method: Method,
-        uri: &str,
-        auth: Option<&str>,
-        content_type: Option<&str>,
-        body: Body,
-    ) -> Response {
-        let mut builder = Request::builder().method(method).uri(uri);
-        if let Some(auth) = auth {
-            builder = builder.header(header::AUTHORIZATION, auth);
-        }
-        if let Some(content_type) = content_type {
-            builder = builder.header(header::CONTENT_TYPE, content_type);
-        }
-        router
-            .clone()
-            .oneshot(builder.body(body).unwrap())
-            .await
-            .unwrap()
-    }
 
     let speech_hits: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
     let speech_hits_bg = speech_hits.clone();
@@ -187,6 +193,12 @@ async fn audio_speech_routes_stream_aliases_voices_and_discovery() {
     );
 
     let r = router(app.clone());
+    (r, app, dir, srv, speech_hits, voice_hits)
+}
+
+#[tokio::test]
+async fn audio_speech_discovery_reports_audio_capabilities_and_enforces_auth() {
+    let (r, _app, dir, srv, _speech_hits, _voice_hits) = audio_fixture().await;
     let auth = "Bearer sk-audio";
 
     // Discovery advertises audio speech on /v1/models and /v1/model/info.
@@ -255,6 +267,15 @@ async fn audio_speech_routes_stream_aliases_voices_and_discovery() {
     .await;
     assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
 
+    srv.abort();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn audio_speech_routes_stream_auto_routes_and_rewrites_aliases() {
+    let (r, _app, dir, srv, speech_hits, _voice_hits) = audio_fixture().await;
+    let auth = "Bearer sk-audio";
+
     // Omitted model auto-routes to the sole audio-speech group and streams binary audio.
     let speech = call(
         &r,
@@ -317,6 +338,15 @@ async fn audio_speech_routes_stream_aliases_voices_and_discovery() {
         speech_hits.lock().unwrap().last().unwrap()["model"],
         "Qwen3-TTS"
     );
+
+    srv.abort();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn audio_voice_routes_list_upload_passthrough_and_delete() {
+    let (r, _app, dir, srv, _speech_hits, voice_hits) = audio_fixture().await;
+    let auth = "Bearer sk-audio";
 
     // Voice list, multipart upload pass-through, and delete route to the sole TTS owner.
     let voices = call(

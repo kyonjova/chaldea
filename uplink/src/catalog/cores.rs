@@ -176,36 +176,34 @@ pub(super) fn encode_hf_revision(rev: &str) -> String {
 /// `up_to_date` requires the recorded local commit to match the remote branch's
 /// `targetCommit`; a sidecar that only names the branch (legacy downloads) falls back to
 /// revision-name matching until HF's local-dir metadata supplies the commit hash.
+/// Classify a downloaded FLARE core variant against the remote branch commit, also reporting
+/// whether the result came from a commit comparison. `local_commit` must already be resolved
+/// from the sidecar or HF metadata.
 pub(super) fn classify_core_local_status(
     sidecar: Option<&DownloadSidecar>,
     branch: &str,
     remote_commit: &str,
     local_commit: Option<&str>,
-) -> &'static str {
+) -> (&'static str, bool) {
     let Some(sc) = sidecar else {
-        return "present_unverified";
+        return ("present_unverified", false);
     };
-    let local_known = sc
-        .commit
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .or_else(|| local_commit.map(str::trim).filter(|s| !s.is_empty()));
+    let local_known = local_commit.map(str::trim).filter(|s| !s.is_empty());
     if let Some(local) = local_known
         && !remote_commit.is_empty()
     {
         return if local.eq_ignore_ascii_case(remote_commit) {
-            "up_to_date"
+            ("up_to_date", true)
         } else {
-            "update_available"
+            ("update_available", true)
         };
     }
     if sc.revision == branch
         || (!remote_commit.is_empty() && sc.revision.eq_ignore_ascii_case(remote_commit))
     {
-        "up_to_date"
+        ("up_to_date", false)
     } else {
-        "update_available"
+        ("update_available", false)
     }
 }
 
@@ -216,21 +214,31 @@ pub(super) fn core_variant_local_status(
     branch: &str,
     remote_commit: &str,
 ) -> &'static str {
+    core_variant_local_state(target_dir, branch, remote_commit).0
+}
+
+/// Like [`core_variant_local_status`], also returning whether the status is commit-verified and
+/// the resolved local commit (when known).
+pub(super) fn core_variant_local_state(
+    target_dir: &Path,
+    branch: &str,
+    remote_commit: &str,
+) -> (&'static str, bool, Option<String>) {
     if !target_dir.is_dir() {
-        return "not_downloaded";
+        return ("not_downloaded", false, None);
     }
     let sidecar = read_sidecar(target_dir);
     let local_commit = match sidecar.as_ref() {
-        Some(sc) if sc.commit.as_deref().is_some_and(|c| !c.trim().is_empty()) => None,
-        Some(_) => read_local_hf_commit(target_dir),
-        None => None,
+        Some(sc) if sc.commit.as_deref().is_some_and(|c| !c.trim().is_empty()) => sc.commit.clone(),
+        Some(_) | None => read_local_hf_commit(target_dir),
     };
-    classify_core_local_status(
+    let (status, verified) = classify_core_local_status(
         sidecar.as_ref(),
         branch,
         remote_commit,
         local_commit.as_deref(),
-    )
+    );
+    (status, verified, local_commit)
 }
 
 pub(super) async fn fetch_hf_branch_tree(
@@ -357,7 +365,8 @@ pub(super) async fn fetch_core_repo_entry(
             evaluate_branch_compat(&class, cluster_platform, cluster_gpus);
         let dir_name = core_dir_name(repo, &rev);
         let target_dir = cores_dir.join(&dir_name);
-        let local_status = core_variant_local_status(&target_dir, &rev, &commit);
+        let (local_status, local_status_verified, local_commit) =
+            core_variant_local_state(&target_dir, &rev, &commit);
         let tree = tree_map.get(&rev).copied();
         variants.push(CoreBranchVariant {
             flare_command: format_flare_download_cmd(repo, &rev),
@@ -375,6 +384,8 @@ pub(super) async fn fetch_core_repo_entry(
             has_publisher_json: tree.map(|t| t.3),
             dir_name,
             local_status,
+            local_status_verified,
+            local_commit,
             cached_on_nodes: Vec::new(),
         });
     }

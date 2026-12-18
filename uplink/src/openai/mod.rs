@@ -72,7 +72,7 @@ use self::multipart::{
 };
 use self::proxy::proxy_v1_post;
 #[cfg(test)]
-use self::proxy::{parse_upstream_http_url, rank_targets};
+use self::proxy::{parse_upstream_http_url, rank_targets, upstream_request_target};
 use self::videos::{
     VideoJobRegistry, delete_video, finish_video_create_response, list_videos, retrieve_video,
     stream_video_content,

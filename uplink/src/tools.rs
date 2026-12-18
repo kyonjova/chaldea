@@ -112,7 +112,7 @@ impl ToolCache {
     }
 }
 
-const HF_UPGRADE_HINT: &str = "curl -LsSf https://hf.co/cli/install.sh | bash -s  # or: uv tool upgrade huggingface_hub; pipx upgrade huggingface_hub";
+const HF_UPGRADE_HINT: &str = "uv tool upgrade huggingface_hub; pipx upgrade huggingface_hub (install standalone hf from https://github.com/huggingface/huggingface_hub if needed)";
 const ASTROLABE_UPGRADE_HINT: &str =
     "cargo install --locked --git https://github.com/original-el8/astrolabe --force";
 const ORCA_UPGRADE_HINT: &str = "Install the orca-update-server helper from uplink/examples/orca-mgmt/ (see docs/orca-server.md)";
@@ -316,7 +316,10 @@ pub fn resolve_registry(config: &Config) -> Vec<ResolvedTool> {
                 check: ToolCheckKind::Pypi,
                 repo: Some("huggingface/huggingface_hub".into()),
                 package: Some("huggingface-hub".into()),
-                install_hint: Some("curl -LsSf https://hf.co/cli/install.sh | bash -s".into()),
+                install_hint: Some(
+                    "uv tool install 'huggingface_hub[cli]'; pipx install 'huggingface_hub[cli]'"
+                        .into(),
+                ),
             },
             true,
         ),

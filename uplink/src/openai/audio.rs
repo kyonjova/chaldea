@@ -103,7 +103,7 @@ pub(super) async fn list_audio_voices(State(app): State<Arc<App>>, headers: Head
     .await
 }
 
-/// `POST /v1/audio/voices`: stream a multipart WAV upload/token through to the active TTS server.
+/// `POST /v1/audio/voices`: forwards a multipart WAV upload/token to the active TTS server.
 pub(super) async fn create_audio_voice(
     State(app): State<Arc<App>>,
     headers: HeaderMap,

@@ -285,6 +285,23 @@ async fn rewrites_group_alias_model_rejects_https_and_preserves_base_path() {
         parse_upstream_http_url("http://192.0.2.10:8080/openai/").unwrap(),
         ("192.0.2.10".into(), 8080, "/openai".into())
     );
+    assert_eq!(
+        upstream_request_target("/openai", "/v1/chat/completions"),
+        "/openai/v1/chat/completions"
+    );
+    assert_eq!(
+        upstream_request_target("/openai", "/tokenize"),
+        "/openai/tokenize"
+    );
+    assert_eq!(
+        upstream_request_target("/openai/v1", "/tokenize"),
+        "/openai/tokenize"
+    );
+    assert_eq!(upstream_request_target("/v1", "/tokenize"), "/tokenize");
+    assert_eq!(
+        upstream_request_target("/v1", "/v1/chat/completions"),
+        "/v1/chat/completions"
+    );
 
     // 2. Routing by group alias ("dsv4f") rewrites `"model"` to served model ID.
     let seen_model = Arc::new(Mutex::new(None::<String>));

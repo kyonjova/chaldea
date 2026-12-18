@@ -184,10 +184,12 @@ pub(super) fn read_sidecar(dir: &Path) -> Option<DownloadSidecar> {
 }
 
 /// Read the commit hash recorded by `hf download --local-dir` in
-/// `.cache/huggingface/download/**/*.metadata`. Bounded to a small entry/depth budget so a
-/// large download cache cannot turn a status check into a full-tree scan.
+/// `.cache/huggingface/download/**/*.metadata`. Bounded to the shared cache entry budget and a
+/// small depth limit so a large download cache cannot turn a status check into an unbounded
+/// scan. Returns a commit only
+/// when every observed metadata file agrees; disagreement, truncation, or malformed metadata
+/// yields `None` (unverified) instead of an arbitrary first entry.
 pub(super) fn read_local_hf_commit(dir: &Path) -> Option<String> {
-    const MAX_ENTRIES: usize = 512;
     const MAX_DEPTH: usize = 4;
     let download_dir = dir.join(".cache/huggingface/download");
     if !fs::symlink_metadata(&download_dir).is_ok_and(|m| m.is_dir() && !m.file_type().is_symlink())
@@ -196,13 +198,14 @@ pub(super) fn read_local_hf_commit(dir: &Path) -> Option<String> {
     }
     let mut stack = vec![(download_dir, 0usize)];
     let mut visited = 0usize;
+    let mut commits = std::collections::BTreeSet::new();
     while let Some((cur, depth)) = stack.pop() {
         let Ok(entries) = fs::read_dir(&cur) else {
             continue;
         };
         for entry in entries.flatten() {
             visited += 1;
-            if visited > MAX_ENTRIES {
+            if visited > FP_MAX_CACHE_ENTRIES {
                 return None;
             }
             let path = entry.path();
@@ -216,9 +219,10 @@ pub(super) fn read_local_hf_commit(dir: &Path) -> Option<String> {
                 continue;
             }
             if meta.is_dir() {
-                if depth < MAX_DEPTH {
-                    stack.push((path, depth + 1));
+                if depth >= MAX_DEPTH {
+                    return None;
                 }
+                stack.push((path, depth + 1));
                 continue;
             }
             if !meta.is_file() || !name.ends_with(".metadata") {
@@ -229,12 +233,20 @@ pub(super) fn read_local_hf_commit(dir: &Path) -> Option<String> {
             };
             let text = String::from_utf8_lossy(&bytes);
             let commit = text.lines().next().unwrap_or("").trim();
-            if (7..=64).contains(&commit.len()) && commit.bytes().all(|b| b.is_ascii_hexdigit()) {
-                return Some(commit.to_ascii_lowercase());
+            if !(7..=64).contains(&commit.len()) || !commit.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return None;
+            }
+            commits.insert(commit.to_ascii_lowercase());
+            if commits.len() > 1 {
+                return None;
             }
         }
     }
-    None
+    if commits.len() == 1 {
+        commits.into_iter().next()
+    } else {
+        None
+    }
 }
 
 pub(super) fn scan_local_dirs(models_dir: &Path) -> Vec<LocalModelDir> {
@@ -358,6 +370,7 @@ pub(super) fn classify_local_dir(
 
 const FP_MAX_DEPTH: usize = 4;
 const FP_MAX_ENTRIES: usize = 4096;
+const FP_MAX_CACHE_ENTRIES: usize = 65_536;
 const FP_MAX_META_BYTES: u64 = 2 * 1024 * 1024;
 const FP_METADATA_FILES: &[&str] = &[
     "config.json",
@@ -722,6 +735,7 @@ pub fn compute_dir_fingerprint(dir: &Path) -> CoreFingerprint {
 
     // (abs_path, rel_prefix, depth, in_cache_dir)
     let mut stack: Vec<(PathBuf, String, usize, bool)> = vec![(scan_root, String::new(), 0, false)];
+    let mut cache_entries = 0usize;
 
     while let Some((cur_dir, rel_prefix, depth, in_cache)) = stack.pop() {
         let Ok(entries) = fs::read_dir(&cur_dir) else {
@@ -735,15 +749,22 @@ pub fn compute_dir_fingerprint(dir: &Path) -> CoreFingerprint {
             if in_cache {
                 // `.cache` (e.g. `.cache/huggingface/download/`) can hold thousands of lock and
                 // metadata entries alongside the shards. Those entries are irrelevant to the
-                // fingerprint and must not trigger `scan_truncated`; only descend into cache
-                // subdirectories and count `.incomplete`/`.part` markers by filename.
+                // fingerprint; use a separate bounded budget for cache entries and count only
+                // `.incomplete`/`.part` markers by filename. Exceeding the cache budget marks
+                // the scan truncated (unverified) instead of silently skipping entries.
+                cache_entries += 1;
+                if cache_entries > FP_MAX_CACHE_ENTRIES {
+                    fp.scan_truncated = true;
+                    break;
+                }
                 let Ok(file_type) = entry.file_type() else {
                     continue;
                 };
                 if file_type.is_dir() {
-                    if depth < FP_MAX_DEPTH {
-                        stack.push((path, String::new(), depth + 1, true));
-                    }
+                    // Entry count bounds the cache walk; depth is measured from the repository
+                    // root and would otherwise cut off normal nested `hf download --local-dir`
+                    // metadata paths.
+                    stack.push((path, String::new(), depth + 1, true));
                 } else if file_type.is_file() && is_incomplete_marker(name) {
                     incomplete_markers += 1;
                 }
