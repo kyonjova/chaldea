@@ -6,16 +6,20 @@
 	import { stableJson } from '$lib/format';
 	import { subscribeNodeLogs, type SseHandle } from '$lib/sse';
 	import {
+		ChevronDown,
+		ChevronUp,
 		Package,
 		Play,
 		Save,
 		ShieldCheck,
-		Square
+		Square,
+		Trash2
 	} from '@lucide/svelte';
 	import { cluster } from '$lib/stores/cluster.svelte';
 	import FlareParityTable from './FlareParityTable.svelte';
 	import { statusColor } from './helpers';
 	import type {
+		FlareUpdateClearResponse,
 		FlareParityReport,
 		FlareUpdateJob,
 		FlareUpdateSettings,
@@ -62,7 +66,12 @@
 	let flareUpdateShowSettings = $state(false);
 	let flareUpdateSaving = $state(false);
 	let flareUpdateBusy = $state(false);
+	let flareUpdateClearing = $state(false);
 	let flareUpdateVerifying = $state(false);
+	let flareLogsAutoHidden = $state(false);
+	let showFinishedLogs = $state(false);
+	let hideFinishedLogs = $state(false);
+	let lastTrackedFlareLogsKey = $state('');
 	let flareRepoUrlOverride = $state('');
 	let flareBranchOverride = $state('');
 	let flareRecipesRepoUrlOverride = $state('');
@@ -159,6 +168,9 @@
 				['resolving', 'building', 'installing', 'verifying'].includes(flareUpdateJob.state)
 		)
 	);
+	let flareLogsExpanded = $derived(
+		flareUpdateActive || showFinishedLogs || (!flareLogsAutoHidden && !hideFinishedLogs)
+	);
 	let flareUpdateCtrlName = $derived.by(() => {
 		if (!flareUpdateJob) return null;
 		return flareUpdateJob.order.find((n) => flareUpdateJob!.nodes[n]?.role === 'controller') ?? null;
@@ -197,8 +209,52 @@
 					void loadFlareUpdate(false);
 				}
 			},
-			{ beforeReconnect: () => cluster.ensureSessionAlive() }
+			{
+				beforeReconnect: () => cluster.ensureSessionAlive(),
+				onOpen: (isReconnect) => {
+					if (isReconnect) void loadFlareUpdate(false);
+				},
+				onCleared: () => {
+					flareUpdateJob = null;
+					showFinishedLogs = false;
+					hideFinishedLogs = false;
+					flareLogsAutoHidden = false;
+				}
+			}
 		);
+	}
+
+	function toggleFlareLogs() {
+		if (flareLogsExpanded) {
+			showFinishedLogs = false;
+			if (!flareLogsAutoHidden) hideFinishedLogs = true;
+		} else {
+			showFinishedLogs = true;
+			hideFinishedLogs = false;
+		}
+	}
+
+	async function clearFleetFlareUpdate() {
+		if (flareUpdateClearing) return;
+		flareUpdateClearing = true;
+		try {
+			const res = await apiPost<FlareUpdateClearResponse>(
+				'/api/flare-update/clear',
+				undefined,
+				{ fallbackError: 'Clear failed' }
+			);
+			if (!res.ok) {
+				cluster.pushToast('err', res.error);
+				return;
+			}
+			flareUpdateJob = null;
+			showFinishedLogs = false;
+			hideFinishedLogs = false;
+			flareLogsAutoHidden = false;
+			cluster.pushToast('ok', 'Cleared finished HyperFlare update logs');
+		} finally {
+			flareUpdateClearing = false;
+		}
 	}
 
 	function buildOverridePayload(base: Record<string, unknown>): Record<string, unknown> {
@@ -323,6 +379,34 @@
 			flareUpdateEs?.close();
 			flareUpdateEs = null;
 		};
+	});
+
+	$effect(() => {
+		const key = flareUpdateJob ? `${flareUpdateJob.id}:${flareUpdateJob.state}` : '';
+		if (key === lastTrackedFlareLogsKey) return;
+		lastTrackedFlareLogsKey = key;
+		showFinishedLogs = false;
+		hideFinishedLogs = false;
+	});
+
+	// Hide finished update logs five minutes after completion unless the operator reopens them.
+	$effect(() => {
+		const job = flareUpdateJob;
+		if (!job || flareUpdateActive) {
+			flareLogsAutoHidden = false;
+			return;
+		}
+		const finishedAt = job.finished_at ?? Date.now();
+		const remaining = finishedAt + 5 * 60_000 - Date.now();
+		if (remaining <= 0) {
+			flareLogsAutoHidden = true;
+			return;
+		}
+		flareLogsAutoHidden = false;
+		const timer = setTimeout(() => {
+			flareLogsAutoHidden = true;
+		}, remaining);
+		return () => clearTimeout(timer);
 	});
 </script>
 
@@ -756,24 +840,50 @@
 								· pinned core <code class="font-mono">{flareUpdateJob.target.pinned_core_sha.slice(0, 8)}</code>
 							{/if}
 						</span>
-						<div class="flex flex-wrap gap-1">
-							{#each flareUpdateJob.order as nodeName (nodeName)}
-								{@const ns = flareUpdateJob.nodes[nodeName]}
+						<div class="flex flex-wrap items-center gap-1">
+							{#if flareLogsExpanded}
+								{#each flareUpdateJob.order as nodeName (nodeName)}
+									{@const ns = flareUpdateJob.nodes[nodeName]}
+									<button
+										type="button"
+										class="rounded-lg border px-2 py-0.5 font-mono text-[11px]"
+										style="
+											border-color: {flareActiveNodeTab === nodeName ? 'var(--c-cyan)' : 'var(--c-border)'};
+											color: {statusColor(ns?.status ?? 'pending')};
+										"
+										onclick={() => (flareActiveNodeTab = nodeName)}
+									>
+										{nodeName}: {ns?.status}
+									</button>
+								{/each}
+							{/if}
+							{#if !flareUpdateActive}
 								<button
 									type="button"
-									class="rounded-lg border px-2 py-0.5 font-mono text-[11px]"
-									style="
-										border-color: {flareActiveNodeTab === nodeName ? 'var(--c-cyan)' : 'var(--c-border)'};
-										color: {statusColor(ns?.status ?? 'pending')};
-									"
-									onclick={() => (flareActiveNodeTab = nodeName)}
+									class="inline-flex items-center gap-1 rounded-lg border px-2.5 py-1 text-[11px] font-medium transition hover:bg-white/5"
+									style="border-color: var(--c-border); color: var(--c-subtext)"
+									onclick={toggleFlareLogs}
 								>
-									{nodeName}: {ns?.status}
+									{#if flareLogsExpanded}
+										<ChevronUp class="h-3.5 w-3.5" /> Hide Logs
+									{:else}
+										<ChevronDown class="h-3.5 w-3.5" /> Show Logs
+									{/if}
 								</button>
-							{/each}
+								<button
+									type="button"
+									disabled={flareUpdateClearing}
+									class="inline-flex items-center gap-1 rounded-lg border px-2.5 py-1 text-[11px] font-medium transition hover:bg-white/5 disabled:opacity-45"
+									style="border-color: var(--c-border); color: var(--c-muted)"
+									onclick={clearFleetFlareUpdate}
+								>
+									<Trash2 class="h-3 w-3" /> Clear
+								</button>
+							{/if}
 						</div>
 					</div>
-					{#if flareUpdateJob.order.length > 0}
+					{#if flareLogsExpanded}
+						{#if flareUpdateJob.order.length > 0}
 						<div class="hidden gap-2 lg:grid" style="grid-template-columns: repeat({Math.min(4, flareUpdateJob.order.length)}, minmax(0, 1fr))">
 							{#each flareUpdateJob.order as nodeName (nodeName)}
 								{@const ns = flareUpdateJob.nodes[nodeName]}
@@ -798,20 +908,25 @@
 								</div>
 							{/each}
 						</div>
-					{/if}
-					{#if flareActiveNodeTab && flareUpdateJob.nodes[flareActiveNodeTab]}
-						{@const ns = flareUpdateJob.nodes[flareActiveNodeTab]}
-						<div class="overflow-hidden rounded-xl border lg:hidden" style="background: var(--c-bg); border-color: color-mix(in srgb, var(--c-border) 40%, transparent)">
-							<div
-								use:autoScroll={{ watch: ns.log.length, enabled: flareUpdateActive }}
-								class="h-48 overflow-y-auto p-2.5 font-mono text-[11px] leading-relaxed"
-								style="color: var(--c-subtext)"
-							>
-								{#each ns.log as line, idx (idx)}
-									<div class="whitespace-pre-wrap break-all">{line}</div>
-								{/each}
+						{/if}
+						{#if flareActiveNodeTab && flareUpdateJob.nodes[flareActiveNodeTab]}
+							{@const ns = flareUpdateJob.nodes[flareActiveNodeTab]}
+							<div class="overflow-hidden rounded-xl border lg:hidden" style="background: var(--c-bg); border-color: color-mix(in srgb, var(--c-border) 40%, transparent)">
+								<div
+									use:autoScroll={{ watch: ns.log.length, enabled: flareUpdateActive }}
+									class="h-48 overflow-y-auto p-2.5 font-mono text-[11px] leading-relaxed"
+									style="color: var(--c-subtext)"
+								>
+									{#each ns.log as line, idx (idx)}
+										<div class="whitespace-pre-wrap break-all">{line}</div>
+									{/each}
+								</div>
 							</div>
-						</div>
+						{/if}
+					{:else}
+						<p class="text-[11px]" style="color: var(--c-muted)">
+							Logs hidden — use Show Logs to reopen.
+						</p>
 					{/if}
 				</div>
 			{/if}

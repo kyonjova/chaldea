@@ -599,3 +599,92 @@ fn helper_sync_git_repo_tracks_single_branch_origin_for_another_branch() {
 
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[test]
+fn manager_clear_rejects_active_jobs_and_clears_finished_jobs_while_keeping_next_id() {
+    let root = std::env::temp_dir().join(format!(
+        "chaldea-flare-clear-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    let manager = FlareUpdateManager::open(&FlareUpdateConfig::default(), root.clone());
+    let job = |state: &str| -> FlareUpdateJob {
+        serde_json::from_value(json!({
+            "id": 7,
+            "state": state,
+            "requested_by": "ops",
+            "started_at": 1000,
+            "finished_at": if state == "building" { Value::Null } else { json!(2000) },
+            "target": {
+                "core_dir": "~/hyperflare/repos/hyperflare-inference",
+                "core_repo_url": "https://github.com/NVIDIA/hyperflare-inference.git",
+                "core_branch": "main",
+                "pinned_core_sha": null,
+                "build_selene": true,
+                "install_agent": true,
+                "update_recipes": false,
+                "recipes_nodes": "all",
+                "recipes_dir": "~/hyperflare/repos/hyperflare-recipes",
+                "recipes_repo_url": "https://github.com/local-inference-lab/hyperflare-recipes.git",
+                "recipes_branch": "main",
+                "pinned_recipes_sha": null,
+                "clean_dirty": false
+            },
+            "agents_untouched": true,
+            "parity_ok": null,
+            "any_failed": false,
+            "error": null,
+            "order": [],
+            "nodes": {}
+        }))
+        .unwrap()
+    };
+    {
+        let mut inner = manager.inner.lock().unwrap();
+        inner.next_id = 8;
+        inner.job = Some(job("building"));
+    }
+    let err = manager
+        .clear()
+        .expect_err("an active update must not be cleared");
+    assert!(matches!(err, MaintError::Conflict(_)), "{err:?}");
+    assert!(manager.snapshot().1.is_some());
+
+    {
+        let mut inner = manager.inner.lock().unwrap();
+        inner.job = Some(job("succeeded"));
+    }
+    let mut rx = manager.subscribe();
+    assert!(manager.clear().unwrap());
+    assert!(matches!(
+        rx.try_recv().expect("cleared event"),
+        FlareUpdateEvent::Cleared
+    ));
+    let (_, job_after, parity_after) = manager.snapshot();
+    assert!(job_after.is_none());
+    assert!(parity_after.is_none());
+    assert_eq!(
+        manager.inner.lock().unwrap().next_id,
+        8,
+        "clearing must not reuse job ids"
+    );
+    let persisted =
+        std::fs::read_to_string(root.join("flare-update-job.json")).expect("persisted state");
+    let persisted: Value = serde_json::from_str(&persisted).unwrap();
+    assert!(persisted["job"].is_null());
+    assert_eq!(persisted["next_id"], 8);
+    assert!(
+        !manager.clear().unwrap(),
+        "clearing an already cleared job is a no-op"
+    );
+    assert_eq!(
+        event_to_json(&FlareUpdateEvent::Cleared),
+        ("cleared", json!({ "job": Value::Null }))
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}

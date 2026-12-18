@@ -175,7 +175,7 @@ Fleet Maintenance + Doctor/Tools/Audit/Config, and `Dockerfile` +
       - Make each companion tool name (`flare`, `astrolabe`, `hf`, `corona`,
         `orca-server`) a clickable external hyperlink (`target="_blank"`) to its
         GitHub / project repository.
-- [ ] **Fleet HyperFlare Update Logs Auto-Hide (5 min) (`FlareUpdatePanel.svelte`):**
+- [x] **Fleet HyperFlare Update Logs Auto-Hide (5 min) (`FlareUpdatePanel.svelte`):**
       Auto-collapse/hide finished `JOB #N LOGS` panes 5 minutes after
       `finished_at` (with `Show Logs` / `Clear` toggle matching OS Maintenance).
 - [ ] **Catalog FLARE Core Downloaded State & Update Button (`catalog/+page.svelte`, `catalog/cores.rs`):**

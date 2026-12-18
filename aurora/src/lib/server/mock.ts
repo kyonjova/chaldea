@@ -115,7 +115,9 @@ class MockCluster {
 	private currentFlareUpdate: FlareUpdateJob | null = null;
 	private lastFlareParity: FlareParityReport | null = null;
 	private flareUpdateCancelRequested = false;
-	private flareUpdateSubscribers = new Set<(ev: { event: 'state' | 'line'; data: unknown }) => void>();
+	private flareUpdateSubscribers = new Set<
+		(ev: { event: 'state' | 'line' | 'cleared'; data: unknown }) => void
+	>();
 	private services: ServiceStatus[] = createInitialMockServices();
 	private serviceLogs = new Map<string, string[]>();
 	private benchSeq = 2;
@@ -3379,9 +3381,31 @@ class MockCluster {
 			return jsonRes({ job: this.currentFlareUpdate }, 202);
 		}
 
+		if (subpath === 'flare-update/clear' && method === 'POST') {
+			if (
+				this.currentFlareUpdate &&
+				['resolving', 'building', 'installing', 'verifying'].includes(this.currentFlareUpdate.state)
+			) {
+				return jsonRes(
+					{
+						error: `fleet Flare update job ${this.currentFlareUpdate.id} is currently running (${this.currentFlareUpdate.state})`
+					},
+					409
+				);
+			}
+			const cleared = this.currentFlareUpdate !== null;
+			this.currentFlareUpdate = null;
+			if (cleared) {
+				this.emitFlareUpdate('cleared', { job: null });
+				this.pushAudit({ category: 'maintenance', event: 'flare_update_cleared', key: 'operator' });
+			}
+			return jsonRes({ cleared, job: null });
+		}
+
 		if (subpath === 'flare-update/stream' && method === 'GET') {
 			const encoder = new TextEncoder();
-			let listener: ((ev: { event: 'state' | 'line'; data: unknown }) => void) | null = null;
+			let listener: ((ev: { event: 'state' | 'line' | 'cleared'; data: unknown }) => void) | null =
+				null;
 			const stream = new ReadableStream({
 				start: (controller) => {
 					const send = (evName: string, data: unknown) => {
@@ -4184,7 +4208,7 @@ class MockCluster {
 		this.pushAudit({ category: 'maintenance', event: 'maintenance_awaiting_reboot', key: 'operator' });
 	}
 
-	private emitFlareUpdate(event: 'state' | 'line', data: unknown) {
+	private emitFlareUpdate(event: 'state' | 'line' | 'cleared', data: unknown) {
 		for (const fn of this.flareUpdateSubscribers) fn({ event, data });
 	}
 

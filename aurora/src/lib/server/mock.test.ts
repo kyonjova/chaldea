@@ -173,3 +173,58 @@ test('mock companion tool upgrade endpoints match documented Uplink rejection an
 	);
 	assert.equal(badSvc.status, 400);
 });
+
+test('mock flare update clear refuses active jobs, clears finished jobs, and keeps job ids monotonic', async () => {
+	const started = await handleMockApi(
+		fakeEvent('POST', 'flare-update/start', { force: true }),
+		'flare-update/start'
+	);
+	assert.equal(started.status, 202);
+	const startedBody = (await started.json()) as { job: { id: number; state: string } };
+	const firstId = startedBody.job.id;
+
+	const activeClear = await handleMockApi(
+		fakeEvent('POST', 'flare-update/clear'),
+		'flare-update/clear'
+	);
+	assert.equal(activeClear.status, 409);
+
+	const cancelled = await handleMockApi(
+		fakeEvent('POST', 'flare-update/cancel'),
+		'flare-update/cancel'
+	);
+	assert.equal(cancelled.status, 202);
+	let finished = false;
+	for (let attempt = 0; attempt < 50; attempt++) {
+		const res = await handleMockApi(fakeEvent('GET', 'flare-update'), 'flare-update');
+		const body = (await res.json()) as { job: { id: number; state: string } | null };
+		if (body.job && ['succeeded', 'failed', 'cancelled'].includes(body.job.state)) {
+			assert.equal(body.job.id, firstId);
+			finished = true;
+			break;
+		}
+		await new Promise((resolve) => setTimeout(resolve, 100));
+	}
+	assert.ok(finished, 'mock update should reach a terminal state after cancel');
+
+	const cleared = await handleMockApi(fakeEvent('POST', 'flare-update/clear'), 'flare-update/clear');
+	assert.equal(cleared.status, 200);
+	const clearedBody = (await cleared.json()) as { cleared: boolean; job: null };
+	assert.equal(clearedBody.cleared, true);
+	assert.equal(clearedBody.job, null);
+	const after = await handleMockApi(fakeEvent('GET', 'flare-update'), 'flare-update');
+	const afterBody = (await after.json()) as { job: unknown };
+	assert.equal(afterBody.job, null);
+	const again = await handleMockApi(fakeEvent('POST', 'flare-update/clear'), 'flare-update/clear');
+	assert.equal(again.status, 200);
+	assert.deepEqual(await again.json(), { cleared: false, job: null });
+
+	const restarted = await handleMockApi(
+		fakeEvent('POST', 'flare-update/start', { force: true }),
+		'flare-update/start'
+	);
+	assert.equal(restarted.status, 202);
+	const restartedBody = (await restarted.json()) as { job: { id: number } };
+	assert.equal(restartedBody.job.id, firstId + 1, 'cleared jobs must not reuse their id');
+	await handleMockApi(fakeEvent('POST', 'flare-update/cancel'), 'flare-update/cancel');
+});

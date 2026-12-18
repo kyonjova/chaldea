@@ -834,6 +834,7 @@ define_protected_routes! {
     "/api/flare-update/start" => { POST: jobs::start_flare_update => Admin },
     "/api/flare-update/verify" => { POST: jobs::verify_flare_update => Control },
     "/api/flare-update/cancel" => { POST: jobs::cancel_flare_update => Admin },
+    "/api/flare-update/clear" => { POST: jobs::clear_flare_update => Admin },
     "/api/flare-update/stream" => { GET: jobs::stream_flare_update => Read },
     "/api/catalog/recipes" => { GET: cores::get_catalog_recipes => Read },
     "/api/catalog/cores" => { GET: cores::get_catalog_cores => Read },

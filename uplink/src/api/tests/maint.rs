@@ -423,6 +423,19 @@ async fn fleet_flare_update_routes_enforce_scopes_atomic_rollback_and_parity() {
     );
     assert_eq!(final_ok["nodes"][&local]["parity"]["agent_state"], "active");
 
+    // 4b. Clearing a finished update requires admin; job ids and parity remain usable afterward.
+    let (st, _) = post_json(&router, "/api/flare-update/clear", &ctrl_secret, "").await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+    let (st, cleared) = post_json(&router, "/api/flare-update/clear", &admin_secret, "").await;
+    assert_eq!(st, StatusCode::OK, "{cleared}");
+    assert_eq!(cleared["cleared"], true);
+    assert!(cleared["job"].is_null());
+    let (_, after_clear) = get_json(&router, "/api/flare-update", Some(&read_secret)).await;
+    assert!(after_clear["job"].is_null(), "{after_clear}");
+    let (st, again) = post_json(&router, "/api/flare-update/clear", &admin_secret, "").await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(again["cleared"], false);
+
     // 5. Standalone parity verify succeeds at control scope (settings-only), rejects remote
     //    overrides at control scope (403 Forbidden), and validates overrides at admin scope.
     let (st, ver) = post_json(&router, "/api/flare-update/verify", &ctrl_secret, "{}").await;

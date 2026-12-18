@@ -286,4 +286,26 @@ impl FlareUpdateManager {
         self.emit_state(&snap);
         Ok(snap)
     }
+
+    /// Clear a finished (non-active) fleet HyperFlare update job while keeping `next_id`
+    /// monotonic and the latest parity report. Emits [`FlareUpdateEvent::Cleared`].
+    pub fn clear(&self) -> Result<bool, MaintError> {
+        let cleared = {
+            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(job) = guard.job.as_ref()
+                && job.state.is_active()
+            {
+                return Err(MaintError::Conflict(format!(
+                    "fleet Flare update job {} is currently running ({})",
+                    job.id, job.state
+                )));
+            }
+            guard.job.take().is_some()
+        };
+        if cleared {
+            self.persist_latest();
+            self.shell.emit(FlareUpdateEvent::Cleared);
+        }
+        Ok(cleared)
+    }
 }

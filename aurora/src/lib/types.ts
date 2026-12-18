@@ -1302,6 +1302,11 @@ export interface MaintenanceClearResponse {
 	job: null;
 }
 
+export interface FlareUpdateClearResponse {
+	cleared: boolean;
+	job: null;
+}
+
 export interface AuditEntry {
 	at: number;
 	category?: string;
@@ -1587,7 +1592,6 @@ export interface FlareUpdateSnapshot {
 	job: FlareUpdateJob | null;
 	parity: FlareParityReport | null;
 }
-
 
 
 
