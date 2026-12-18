@@ -108,11 +108,13 @@ Fleet Maintenance + Doctor/Tools/Audit/Config, and `Dockerfile` +
       recipe (`POST /api/catalog/ignition/validate`), run a single-node remote
       peer build while other Sparks keep serving, and test stacked parallel
       `IgnitionPool` slots (`2× TP2` or `TP2 + TP1`) + selective cancel.
-- [ ] **HyperFlare `/v1/videos` & New Prometheus `/metrics`:** Verify async
-      `/v1/videos` creation, listing, sticky rank-0 `GET /{id}/content` HTTP
-      `Range` streaming, and `DELETE /{id}`, plus the new `/metrics` counters
-      (swapped requests, finish reasons, speculative draft depth, sampling
-      clamps) in Aurora's Overview hero card and `chaldea top`.
+- [ ] **HyperFlare `/v1/videos` Hardware Pass (Flare `v0.7.5` / `#1019`):**
+      Validate Chaldea's existing `/v1/videos*` sticky routing on physical
+      Sparks: async `POST /v1/videos` creation, listing, sticky rank-0
+      `GET /{id}/content` HTTP `Range` streaming, and `DELETE /{id}`; also
+      verify the v0.7.5 `/metrics` counters (swapped requests, finish reasons,
+      speculative draft depth, sampling clamps) in Aurora's Overview hero card
+      and `chaldea top`.
 - [x] **Aurora `v1.0.0` Docker Deployment:** Pull public
       `ghcr.io/kyonjova/chaldea-aurora:1.0.0`, verify SvelteKit 3 production
       boot with explicit `ORIGIN` and updated `ca.crt` mount, and smoke-test
@@ -128,37 +130,83 @@ Fleet Maintenance + Doctor/Tools/Audit/Config, and `Dockerfile` +
 ### `v1.2.0` Upstream HyperFlare & Next-Wave Plans
 
 - [ ] **HyperFlare AR Streaming TTS, Voice Cloning & `/v1/audio/*` (upstream
-      `NVIDIA/hyperflare-inference#1140`, stacked on `#1019`):** Once merged
-      upstream, proxy `POST /v1/audio/speech` (chunked `wav`/`flac`/`pcm` +
-      `stream_format: "sse"`, preserving `X-Audio-Sample-Rate` /
-      `X-Audio-Channels`, omitted-model auto-routing for single `text->audio`
-      cores, and hotswap support) and `GET`/`POST`/`DELETE /v1/audio/voices` on
-      `:7979`, advertise `text->audio` (`mode: "audio_speech"`) on `/v1/models`
-      and `/v1/model/info`, add optional `--audio-voices-dir` in Command
-      Builder, and surface `TTS` / `Audio` badges on Aurora Overview and
-      `chaldea top`.
-- [ ] **Live `/v1/videos` Hardware Pass (shipped in Flare `v0.7.5` / `#1019`):**
-      Validate Chaldea's existing `/v1/videos*` sticky routing and HTTP `Range`
-      streaming end to end on physical Sparks on Flare `v0.7.5`.
-- [ ] **HyperFlare `v0.7.5` Tokenizer Proxy (`POST /tokenize` & `/detokenize`,
-      `#1037`):** Proxy root-level vLLM-compatible `POST /tokenize` and
-      `POST /detokenize` on `:7979` by `"model"` (keeping hot-model routing fast
-      without triggering unintended cold hotswaps unless explicitly enabled).
-- [ ] **HyperFlare `v0.7.5` Sleep & Wake Integration (`#996`, `#977`, `#1025`):**
-      Expose `:7575` Control-scoped Sleep / Wake actions (never on `:7979`!) and
-      `SLEEPING` state badges in Aurora Overview/Models and `chaldea top`, add
-      optional idle-sleep flags in Command Builder, and support a `sleep`
-      alternative to full unload in `[openai.hotswap]` / aux-service workflows so
-      models wake on demand without recapturing CUDA graphs.
-- [ ] **Orbit Phase 2 Fabric Checks (`#826`) & `v0.7.5` Metrics / Ignition Checks
-      (`#978`, `#1002`, `#1005`, `#997`, `#1128`):**
-      - Wire Orbit's native discovery/fabric-check workflow into `chaldea doctor`
-        and Aurora **System → Doctor & Tools**.
-      - Scrape any new KV-cache (`#978`), Linux process (`#1005`), and
-        per-request timing (`#1002`) metrics from `/metrics` alongside `#548`.
-      - Verify Ignition Builder (`catalog/ignition*.rs`) compatibility with
-        native Diffusers checkpoints (`#997`) and multi-host unified TP exports
-        (`#1128`).
+      `#1140` + `#1019` merged):**
+      - OpenAI router: add explicit `POST /v1/audio/speech` and
+        `GET`/`POST`/`DELETE /v1/audio/voices` routes; omitted-model
+        auto-routing for the sole active `text->audio` model, active-alias and
+        dormant-hotswap routing; preserve streaming WAV/PCM/FLAC binary and
+        `stream_format: "sse"` pass-through plus `X-Audio-Sample-Rate` /
+        `X-Audio-Channels`; accept multipart voice uploads without a `model`
+        field.
+      - Capability metadata: detect `audio_speech` from `/v1/models` audio
+        output, advertise `/v1/audio/speech` + `/v1/audio/voices` and
+        `mode: "audio_speech"` on `/v1/model/info`, expose audio capabilities on
+        `/v1/models`, and show `TTS` / `Audio` badges in Aurora Overview and
+        `chaldea top`.
+      - Command Builder: add optional `--audio-voices-dir`; add docs, mock
+        parity, and router/voice tests, then run a live Spark TTS/voice pass.
+      - Open design: treating `/v1/audio/voices` as single-model state (fail
+        clearly when multiple audio-speech models or replicas own separate
+        voice stores) until a multi-model routing rule is defined.
+- [ ] **HyperFlare vLLM-Compatible Tokenizer Proxy (`POST /tokenize`, upstream
+      `#1037` merged):**
+      - Proxy root-level `POST /tokenize` on `:7979` with OpenAI-router auth,
+        accepting raw `prompt` or chat `messages`, preserving `return_token_strs`
+        and chat prompt options, and passing through upstream `tokens`, `count`,
+        `max_model_len`, and `token_strs`.
+      - Route explicit `model` like chat; omitted `model` selects the sole
+        active model/active alias; do not cold-start dormant models for
+        tokenization by default (add an explicit opt-in only if needed).
+      - Upstream `#1037` adds `/tokenize` only; `POST /detokenize` is not
+        available and stays out of scope until upstream provides it.
+- [ ] **HyperFlare Sleep & Wake Integration (upstream `#996`, `#977`, `#1025`
+      merged):**
+      - Expose Control-scoped `POST /api/groups/{name}/sleep` (optional
+        `level`/`timeout_seconds`; default level 2 on unified-memory Sparks,
+        level 1 on discrete GPUs) and `POST /api/groups/{name}/wake` on `:7575`,
+        backed by `flare orbit sleep/wake` and guarded by the existing control
+        operation/lease path; never expose Sleep/Wake on `:7979`.
+      - Parse `flare_sleeping` plus Orbit `sleeping`/`sleep_level`; surface
+        `SLEEPING`/level badges and reclaimed/host-backup details in Aurora
+        Overview/Models and `chaldea top`.
+      - Command Builder: add optional `--sleep-on-idle`,
+        `--sleep-on-idle-level`, and `--wake-on-request` flags (Flare rejects
+        idle-sleep flags on pure-diffusion cores).
+      - `[openai.hotswap]`: add a sleep alternative to idle stop with explicit
+        level and wake handling (prefer `--wake-on-request` or a Uplink-managed
+        wake before routing); define aux-service scope separately.
+- [ ] **Orbit Fabric Checks, v0.7.5 Metrics & Ignition Compatibility (upstream
+      `#826`, `#978`, `#1002`, `#1005`, `#997`, `#1128` merged):**
+      - Add opt-in read-only `flare orbit discover` and `flare orbit check`
+        reporting to `chaldea doctor` and Aurora **System → Doctor & Tools**
+        (ring/chain/proxy/switch-only); doctor never uses `--write`. Orbit
+        `prepare`/`apply` stay in the CLI until a Chaldea workflow needs them.
+      - Parse `flare_request_kv_pages`, `flare_request_kv_tokens`,
+        `flare_reserved_kv_pages`, `flare_kv_cache_usage_ratio`,
+        `flare_cached_kv_pages_pinned`, and `flare_cached_kv_pages_idle`, plus
+        the Linux `process_*` series, and display them in Aurora Overview and
+        `chaldea top`. Per-request `timings` (`#1002`) are response-body fields,
+        not `/metrics`; verify pass-through and optionally parse them for
+        benchmarks.
+      - Validate Ignition Builder with native Diffusers (`model_index.json`)
+        recipes and multi-host unified `--tp` exports; Chaldea already synthesizes
+        `--tp` with `--ranks`/`--rendezvous`, so cover recipe/HF probing and add
+        end-to-end checks.
+- [ ] **Aurora Settings & Configuration Surface:**
+      - Add an Admin-scoped settings API for whitelisted `uplink.toml` keys
+        with type/range validation, atomic `0600` writes, audit entries naming
+        changed keys only, and redacted responses; build grouped Settings forms
+        under Aurora **System** alongside the existing read-only config view.
+        Reuse and extend the existing `chaldea config` validation/write logic.
+      - First-class candidates: OpenAI router/hotswap policy (allowlists,
+        exclusions, model map, dwell/timeouts, idle return/unload, max loaded
+        groups), notifications (ntfy URL/token/events plus test), catalog
+        paths/sources, SSH telemetry, retention, and UPS thresholds. Keep
+        `listen`, TLS, `flare`/`pre_start`, and maintenance command arrays
+        config-file-only; secret values are write-only and settings that need a
+        restart report that explicitly. Preserve dedicated live controls
+        (Quiet Hours, idle unload, Flare update) and show which source is
+        effective.
 - [x] **Sidebar Chaldea Version Badge + Mismatch Indicator (Aurora `+layout.svelte`):**
       Display the running Chaldea version (e.g. `v1.1.1`) right-aligned on the
       cluster-name row next to `ring` in the sidebar header using the same
