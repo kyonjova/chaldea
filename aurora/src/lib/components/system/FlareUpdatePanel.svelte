@@ -7,13 +7,13 @@
 	import { subscribeNodeLogs, type SseHandle } from '$lib/sse';
 	import {
 		ChevronDown,
-		ChevronUp,
 		Package,
 		Play,
 		Save,
 		ShieldCheck,
 		Square,
-		Trash2
+		Trash2,
+		X
 	} from '@lucide/svelte';
 	import { cluster } from '$lib/stores/cluster.svelte';
 	import FlareParityTable from './FlareParityTable.svelte';
@@ -858,16 +858,19 @@
 								{/each}
 							{/if}
 							{#if !flareUpdateActive}
-								<button
-									type="button"
-									class="inline-flex items-center gap-1 rounded-lg border px-2.5 py-1 text-[11px] font-medium transition hover:bg-white/5"
-									style="border-color: var(--c-border); color: var(--c-subtext)"
-									onclick={toggleFlareLogs}
-								>
-									{#if flareLogsExpanded}
-										<ChevronUp class="h-3.5 w-3.5" /> Hide Logs
-									{:else}
-										<ChevronDown class="h-3.5 w-3.5" /> Show Logs
+									<button
+										type="button"
+										class="inline-flex items-center gap-1 rounded-lg border px-2.5 py-1 text-[11px] font-medium transition hover:bg-white/5"
+										style="border-color: var(--c-border); color: var(--c-subtext)"
+										onclick={toggleFlareLogs}
+										title={flareLogsExpanded
+											? 'Close the finished update logs now'
+											: 'Reopen the finished update logs'}
+									>
+										{#if flareLogsExpanded}
+											<X class="h-3.5 w-3.5" /> Close Logs
+										{:else}
+											<ChevronDown class="h-3.5 w-3.5" /> Show Logs
 									{/if}
 								</button>
 								<button
