@@ -111,7 +111,8 @@ the fleet on UPS battery events; and keep every node updated safely.
   Aurora auth.
 - **Unified OpenAI Router, On-Demand Hotswap, Video Generation & Gateway Sync (`[openai]`, `[[gateway_hook]]`):**
   Optional dedicated inference listener (`:7979`) serving `GET /v1/models`,
-  `GET /v1/model/info`, zero-buffering streaming LLM completions, diffusion/omni
+  `GET /v1/model/info`, root-level `POST /tokenize` prompt counting,
+  zero-buffering streaming LLM completions, diffusion/omni
   `/v1/images/{generations,edits}`, streaming **HyperFlare TTS & voice cloning**
   (`/v1/audio/speech` and `/v1/audio/voices*` with `--audio-voices-dir` in the
   Command Builder), and async **HyperFlare video generation**

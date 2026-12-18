@@ -573,6 +573,7 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/v1/videos/", post(proxy_v1_post).get(list_videos))
         .route("/v1/videos/{id}", get(retrieve_video).delete(delete_video))
         .route("/v1/videos/{id}/content", get(stream_video_content))
+        .route("/tokenize", post(proxy_v1_post))
         .route("/v1/{*path}", post(proxy_v1_post))
         .route_layer(middleware::from_fn_with_state(
             app.clone(),

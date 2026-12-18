@@ -155,15 +155,16 @@ Fleet Maintenance + Doctor/Tools/Audit/Config, and `Dockerfile` +
       - Voice routes intentionally require exactly one active audio-speech
         endpoint (single-model voice state); multi-model voice routing remains
         open.
-- [ ] **HyperFlare vLLM-Compatible Tokenizer Proxy (`POST /tokenize`, upstream
+- [x] **HyperFlare vLLM-Compatible Tokenizer Proxy (`POST /tokenize`, upstream
       `#1037` merged):**
       - Proxy root-level `POST /tokenize` on `:7979` with OpenAI-router auth,
         accepting raw `prompt` or chat `messages`, preserving `return_token_strs`
         and chat prompt options, and passing through upstream `tokens`, `count`,
         `max_model_len`, and `token_strs`.
-      - Route explicit `model` like chat; omitted `model` selects the sole
-        active model/active alias; do not cold-start dormant models for
-        tokenization by default (add an explicit opt-in only if needed).
+      - Route explicit `model` like chat (including `active_model_alias`);
+        omitted `model` selects the sole active text-capable model. Dormant
+        hotswap models are not cold-started for tokenization (`503
+        model_not_loaded`).
       - Upstream `#1037` adds `/tokenize` only; `POST /detokenize` is not
         available and stays out of scope until upstream provides it.
 - [ ] **HyperFlare Sleep & Wake Integration (upstream `#996`, `#977`, `#1025`

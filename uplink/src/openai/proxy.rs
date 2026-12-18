@@ -350,6 +350,7 @@ pub(super) async fn proxy_v1_post(
     let is_video_create = matches!(uri.path(), "/v1/videos" | "/v1/videos/");
     let is_image_route = uri.path().starts_with("/v1/images/");
     let is_audio_speech = uri.path() == "/v1/audio/speech";
+    let is_tokenize = uri.path() == "/tokenize";
     let requested_model = match explicit_model {
         Some(m) => m,
         None if is_image_route || is_video_create || is_audio_speech => {
@@ -412,6 +413,42 @@ pub(super) async fn proxy_v1_post(
                 );
             }
         }
+        None if is_tokenize => {
+            let eligible: BTreeSet<String> = targets
+                .iter()
+                .filter(|target| {
+                    target
+                        .model_meta
+                        .as_ref()
+                        .is_none_or(ModelMetadata::produces_text)
+                })
+                .map(|target| target.model.clone())
+                .collect();
+            match eligible.len() {
+                1 => eligible.into_iter().next().expect("single eligible model"),
+                0 => {
+                    app.openai.errors_total.fetch_add(1, Ordering::Relaxed);
+                    return openai_error(
+                        StatusCode::BAD_REQUEST,
+                        "invalid_request_error",
+                        "missing_model",
+                        "Request omitted 'model' and no active text-capable model is served; start a text model or specify 'model' explicitly",
+                    );
+                }
+                _ => {
+                    app.openai.errors_total.fetch_add(1, Ordering::Relaxed);
+                    return openai_error(
+                        StatusCode::BAD_REQUEST,
+                        "invalid_request_error",
+                        "missing_model",
+                        format!(
+                            "Request omitted 'model' and multiple text-capable models are active ({}); specify 'model' explicitly",
+                            eligible.into_iter().collect::<Vec<_>>().join(", ")
+                        ),
+                    );
+                }
+            }
+        }
         None => {
             app.openai.errors_total.fetch_add(1, Ordering::Relaxed);
             return openai_error(
@@ -464,6 +501,17 @@ pub(super) async fn proxy_v1_post(
             .as_ref()
             .and_then(|p| p.resolve_target(&app, &requested_model))
     {
+        if is_tokenize {
+            app.openai.errors_total.fetch_add(1, Ordering::Relaxed);
+            return openai_error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "server_error",
+                "model_not_loaded",
+                format!(
+                    "Model '{requested_model}' maps to dormant group '{target_group}'; start it before calling /tokenize (tokenization does not trigger cold hotswap)"
+                ),
+            );
+        }
         let caller = extract_hotswap_caller(&extensions, &headers, &uri);
         if let Err(err_resp) =
             ensure_hotswapped_group(&app, &target_group, &requested_model, caller).await
@@ -561,8 +609,8 @@ pub(super) async fn proxy_v1_post(
     let _ = stream.set_nodelay(true);
     app.store.touch_group_activity(&target.group);
 
-    // Rewrite `"model"` when routed via group-name alias OR when omitted on `/v1/images/*` or
-    // `POST /v1/videos` and auto-routed to the sole active or dormant media model, so strict
+    // Rewrite `"model"` when routed via group-name alias OR when omitted on `/v1/images/*`,
+    // `POST /v1/videos`, `POST /v1/audio/speech`, or `POST /tokenize` and auto-routed, so strict
     // OpenAI/Helios upstreams always receive the exact served model ID.
     let needs_model_write = !model_was_explicit || requested_model != target.model;
     let forward_body: Bytes = if needs_model_write {
