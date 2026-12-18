@@ -447,6 +447,8 @@ export interface OpenAiHotswapStatus {
 	idle_return_group?: string | null;
 	idle_return_seconds: number;
 	idle_unload_minutes?: number;
+	idle_unload_minutes_config?: number;
+	idle_unload_minutes_override?: number | null;
 	max_loaded_groups?: number;
 	group_idle_seconds?: Record<string, number>;
 	persisted_models_count?: number;
@@ -505,6 +507,12 @@ export interface GatewaySyncReport {
 		latency_ms: number;
 		error?: string | null;
 	}[];
+}
+
+export interface IdleUnloadSettingsResponse {
+	idle_unload_minutes: number;
+	idle_unload_minutes_config: number;
+	idle_unload_minutes_override: number | null;
 }
 
 export interface ServicesResponse {
@@ -1592,6 +1600,5 @@ export interface FlareUpdateSnapshot {
 	job: FlareUpdateJob | null;
 	parity: FlareParityReport | null;
 }
-
 
 

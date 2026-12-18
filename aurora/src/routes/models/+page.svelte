@@ -28,16 +28,19 @@
 	import StatusBadge from '$lib/components/StatusBadge.svelte';
 	import { apiDelete, apiPost, fetchJsonOrNull } from '$lib/api';
 	import { fmtTps } from '$lib/format';
+	import { idleUnloadLabel, idleUnloadOptions } from '$lib/idleUnload';
 	import { cluster } from '$lib/stores/cluster.svelte';
 	import type {
 		GatewayStatusResponse,
 		GatewaySyncReport,
+		IdleUnloadSettingsResponse,
 		SavedGroup
 	} from '$lib/types';
 
 	let pingingGroup = $state<string | null>(null);
 	let gateway = $state<GatewayStatusResponse | null>(null);
 	let syncingGateways = $state(false);
+	let idleUnloadSaving = $state(false);
 	let confirmDeleteGroup = $state<string | null>(null);
 	let pendingDeletes = $state<Record<string, number>>({});
 	const deleteTimers = new Map<string, ReturnType<typeof setInterval>>();
@@ -267,6 +270,33 @@
 		}
 	}
 
+	async function setIdleUnload(minutes: number | null) {
+		if (idleUnloadSaving) return;
+		idleUnloadSaving = true;
+		try {
+			const res = await apiPost<IdleUnloadSettingsResponse>(
+				'/api/gateway/idle-unload',
+				minutes === null ? { reset: true } : { idle_unload_minutes: minutes },
+				{ fallbackError: 'Idle unload update failed' }
+			);
+			if (!res.ok) {
+				cluster.pushToast('err', res.error);
+				// Restore the selector to the server value after a failed change.
+				await loadGateway();
+				return;
+			}
+			await loadGateway();
+			cluster.pushToast(
+				'ok',
+				minutes === null
+					? `Idle auto-unload reset to config (${idleUnloadLabel(res.data.idle_unload_minutes)})`
+					: `Idle auto-unload set to ${idleUnloadLabel(res.data.idle_unload_minutes)}`
+			);
+		} finally {
+			idleUnloadSaving = false;
+		}
+	}
+
 	onDestroy(() => {
 		for (const timer of deleteTimers.values()) clearInterval(timer);
 		deleteTimers.clear();
@@ -453,11 +483,14 @@
 	</div>
 
 	<!-- Unified OpenAI Router, Standalone Idle Unload & Gateway Sync Bar -->
-	{#if gateway && (gateway.openai?.enabled || (gateway.openai?.hotswap?.idle_unload_minutes ?? 0) > 0 || gateway.hooks.length > 0)}
+	{#if gateway && (gateway.openai?.enabled || (gateway.openai?.hotswap?.idle_unload_minutes_config ?? gateway.openai?.hotswap?.idle_unload_minutes ?? 0) > 0 || (gateway.openai?.hotswap?.idle_unload_minutes_override ?? null) !== null || gateway.hooks.length > 0)}
 		{@const oa = gateway.openai}
 		{@const endpointUrl = resolveOpenAiEndpoint(oa)}
 		{@const maxReplicas = Math.max(0, ...(oa?.routes.map((r) => r.replicas) ?? [0]))}
 		{@const idleUnloadMinutes = oa?.hotswap?.idle_unload_minutes ?? 0}
+		{@const idleUnloadConfig = oa?.hotswap?.idle_unload_minutes_config ?? idleUnloadMinutes}
+		{@const idleUnloadOverride = oa?.hotswap?.idle_unload_minutes_override ?? null}
+		{@const idleUnloadChoices = idleUnloadOptions(idleUnloadMinutes)}
 		{@const idleReturnGroup = oa?.enabled && oa.hotswap?.enabled ? oa.hotswap.idle_return_group : null}
 		{@const failedHooks = gateway.hooks.filter((h) => h.enabled && h.last_ok === false && h.last_error)}
 		<div
@@ -548,20 +581,76 @@
 							Idle Auto-Unload
 						</span>
 					{/if}
-					{#if idleUnloadMinutes > 0}
-						{@const idleEntries = Object.entries(oa?.hotswap?.group_idle_seconds ?? {})}
+					{#if oa?.hotswap}
+						{@const idleEntries = Object.entries(oa.hotswap.group_idle_seconds ?? {})}
 						{@const idleTipParts = [
 							idleReturnGroup
 								? `Both idle_return_group and idle_unload_minutes are set: ${idleReturnGroup} stays warm while other auxiliary groups auto-unload after ${idleUnloadMinutes}m`
-								: `Auto-unloads idle Flare groups after ${idleUnloadMinutes}m of inactivity`,
+								: idleUnloadMinutes > 0
+									? `Auto-unloads idle Flare groups after ${idleUnloadMinutes}m of inactivity`
+									: 'Idle auto-unload is off (0m)',
+							idleUnloadOverride !== null
+								? `Runtime override active (config default: ${idleUnloadLabel(idleUnloadConfig)})`
+								: `Using the configured [openai.hotswap].idle_unload_minutes value (${idleUnloadLabel(idleUnloadConfig)})`,
 							idleEntries.length > 0
 								? `current idle: ${idleEntries.map(([name, s]) => `${name} ${Math.floor(s / 60)}m${s % 60}s`).join(', ')}`
 								: null
 						].filter(Boolean)}
 						<span
+							class="inline-flex items-center gap-1 rounded-full border px-2 py-0.5 font-mono text-[11px]"
+							style="
+								border-color: {idleUnloadOverride !== null ? 'var(--c-amber)' : 'var(--c-border)'};
+								color: {idleUnloadOverride !== null ? 'var(--c-amber)' : 'var(--c-cyan)'};
+								background: {idleUnloadOverride !== null
+									? 'color-mix(in srgb, var(--c-amber) 12%, transparent)'
+									: 'color-mix(in srgb, var(--c-cyan) 12%, transparent)'};
+							"
+							title={idleTipParts.join(' · ')}
+						>
+							<span>idle unload</span>
+							<select
+								class="cursor-pointer bg-transparent font-mono text-[11px] font-semibold outline-none disabled:cursor-not-allowed"
+								style="color: var(--c-text)"
+								value={String(idleUnloadMinutes)}
+								disabled={idleUnloadSaving}
+								aria-label="Idle auto-unload timeout"
+								title="Adjust [openai.hotswap].idle_unload_minutes live without restarting Uplink"
+								onchange={(e) => {
+									const next = Number((e.currentTarget as HTMLSelectElement).value);
+									if (Number.isFinite(next) && next !== idleUnloadMinutes) {
+										void setIdleUnload(next);
+									}
+								}}
+							>
+								{#each idleUnloadChoices as option}
+									<option
+										value={String(option)}
+										style="background: var(--c-surface); color: var(--c-text)"
+									>
+										{idleUnloadLabel(option)}
+									</option>
+								{/each}
+							</select>
+							{#if idleUnloadOverride !== null}
+								<span>· override</span>
+							{/if}
+						</span>
+						{#if idleUnloadOverride !== null}
+							<button
+								type="button"
+								disabled={idleUnloadSaving}
+								class="rounded-lg border px-2 py-0.5 text-[10px] font-medium transition hover:bg-white/5 disabled:opacity-50"
+								style="border-color: var(--c-border); color: var(--c-muted)"
+								title="Remove the runtime override and use [openai.hotswap].idle_unload_minutes from uplink.toml"
+								onclick={() => setIdleUnload(null)}
+							>
+								Reset to {idleUnloadLabel(idleUnloadConfig)}
+							</button>
+						{/if}
+					{:else if idleUnloadMinutes > 0}
+						<span
 							class="rounded-full px-2 py-0.5 font-mono text-[11px] font-semibold"
 							style="background: color-mix(in srgb, var(--c-cyan) 14%, transparent); color: var(--c-cyan)"
-							title={idleTipParts.join(' · ')}
 						>
 							idle unload · {idleUnloadMinutes}m{idleReturnGroup ? ` · keeps ${idleReturnGroup} warm` : ''}
 						</span>

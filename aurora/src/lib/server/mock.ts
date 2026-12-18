@@ -118,6 +118,8 @@ class MockCluster {
 	private flareUpdateSubscribers = new Set<
 		(ev: { event: 'state' | 'line' | 'cleared'; data: unknown }) => void
 	>();
+	private idleUnloadConfig = 30;
+	private idleUnloadOverride: number | null = null;
 	private services: ServiceStatus[] = createInitialMockServices();
 	private serviceLogs = new Map<string, string[]>();
 	private benchSeq = 2;
@@ -1984,7 +1986,9 @@ class MockCluster {
 						max_waiters: 16,
 						idle_return_group: null,
 						idle_return_seconds: 600,
-						idle_unload_minutes: 30,
+						idle_unload_minutes: this.idleUnloadOverride ?? this.idleUnloadConfig,
+						idle_unload_minutes_config: this.idleUnloadConfig,
+						idle_unload_minutes_override: this.idleUnloadOverride,
 						max_loaded_groups: 0,
 						group_idle_seconds: Object.fromEntries(
 							[...this.running.entries()]
@@ -2011,6 +2015,56 @@ class MockCluster {
 						}
 					}
 				}
+			});
+		}
+
+		if (subpath === 'gateway/idle-unload' && method === 'POST') {
+			const body = (await safeJson(event.request)) as Record<string, unknown>;
+			const allowedKeys = new Set(['idle_unload_minutes', 'reset']);
+			if (Object.keys(body).some((key) => !allowedKeys.has(key))) {
+				return jsonRes({ error: 'unknown field' }, 400);
+			}
+			if (body.reset !== undefined && typeof body.reset !== 'boolean') {
+				return jsonRes({ error: 'reset must be a boolean' }, 400);
+			}
+			const reset = body.reset === true;
+			const hasMinutes = body.idle_unload_minutes !== undefined;
+			if (reset && hasMinutes) {
+				return jsonRes(
+					{ error: 'specify either idle_unload_minutes or reset, not both' },
+					400
+				);
+			}
+			if (!reset && !hasMinutes) {
+				return jsonRes({ error: 'provide idle_unload_minutes or reset=true' }, 400);
+			}
+			if (hasMinutes) {
+				const minutes = body.idle_unload_minutes;
+				if (
+					typeof minutes !== 'number' ||
+					!Number.isInteger(minutes) ||
+					minutes < 0 ||
+					minutes > 10080
+				) {
+					return jsonRes({ error: 'idle_unload_minutes must be between 0 and 10080' }, 400);
+				}
+				this.idleUnloadOverride = minutes;
+			} else {
+				this.idleUnloadOverride = null;
+			}
+			const effective = this.idleUnloadOverride ?? this.idleUnloadConfig;
+			this.pushAudit({
+				category: 'gateway',
+				event: 'openai_idle_unload_updated',
+				key: 'operator',
+				idle_unload_minutes: effective,
+				idle_unload_minutes_config: this.idleUnloadConfig,
+				idle_unload_minutes_override: this.idleUnloadOverride
+			});
+			return jsonRes({
+				idle_unload_minutes: effective,
+				idle_unload_minutes_config: this.idleUnloadConfig,
+				idle_unload_minutes_override: this.idleUnloadOverride
 			});
 		}
 

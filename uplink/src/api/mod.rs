@@ -343,6 +343,7 @@ pub struct App {
     pub services: Arc<ServiceRegistry>,
     pub gateway: GatewayState,
     pub openai: OpenAiRouterState,
+    pub idle_unload: crate::openai::IdleUnloadOverride,
     pub quiet_hours: QuietHoursManager,
     pub ups: crate::ups::UpsManager,
     pub flare_update: crate::flare_update::FlareUpdateManager,
@@ -376,6 +377,7 @@ impl App {
             &config.flare_update,
             state_directory.clone(),
         );
+        let idle_unload = crate::openai::IdleUnloadOverride::open(&state_directory);
         store.attach_model_registry(&state_directory);
         Self {
             config,
@@ -407,6 +409,7 @@ impl App {
             services,
             gateway: GatewayState::default(),
             openai: OpenAiRouterState::default(),
+            idle_unload,
             quiet_hours,
             ups,
             flare_update,
@@ -791,6 +794,7 @@ define_protected_routes! {
     "/api/notify/test" => { POST: system::test_notify => Control },
     "/api/gateway" => { GET: system::get_gateway => Read },
     "/api/gateway/sync" => { POST: system::sync_gateway => Control },
+    "/api/gateway/idle-unload" => { POST: system::set_idle_unload => Admin },
     "/api/groups" => { GET: groups::groups => Read },
     // Pure dry-run preview builder (zero side effects).
     "/api/groups/build-command" => { POST: groups::build_group_command => Read },

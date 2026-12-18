@@ -196,7 +196,7 @@ Fleet Maintenance + Doctor/Tools/Audit/Config, and `Dockerfile` +
 - [x] **Live Logs Drawer Clear Button (`LogDrawer.svelte`):** Add a trash-can
       (`Trash2`) button next to the `Follow` checkbox in the logs sidebar to
       clear the current log buffer cleanly.
-- [ ] **Optional Aurora Live `idle_unload_minutes` Control:** Add a persisted
+- [x] **Optional Aurora Live `idle_unload_minutes` Control:** Add a persisted
       runtime override + quick toggle/selector on Aurora's Models gateway bar so
       `[openai.hotswap].idle_unload_minutes` can be adjusted without editing
       `uplink.toml` and restarting Uplink.

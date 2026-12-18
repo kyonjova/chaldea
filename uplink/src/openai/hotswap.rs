@@ -1254,7 +1254,8 @@ pub(crate) enum IdleUnloadTickOutcome {
 /// exempt from idle auto-unload.
 pub(crate) async fn idle_unload_tick(app: &Arc<App>) -> IdleUnloadTickOutcome {
     let cfg = &app.config.openai.hotswap;
-    if cfg.idle_unload_minutes == 0 {
+    let idle_unload_minutes = app.idle_unload.effective(cfg.idle_unload_minutes);
+    if idle_unload_minutes == 0 {
         return IdleUnloadTickOutcome::Disabled;
     }
 
@@ -1311,7 +1312,7 @@ pub(crate) async fn idle_unload_tick(app: &Arc<App>) -> IdleUnloadTickOutcome {
         return IdleUnloadTickOutcome::NoRunningGroups;
     }
 
-    let idle_threshold = Duration::from_secs(cfg.idle_unload_minutes.saturating_mul(60));
+    let idle_threshold = Duration::from_secs(idle_unload_minutes.saturating_mul(60));
     let min_dwell = Duration::from_secs(cfg.min_dwell_seconds);
     let last_swap_active_dwell = active_last_swap_dwell(app, cfg.min_dwell_seconds);
 
@@ -1367,7 +1368,7 @@ pub(crate) async fn idle_unload_tick(app: &Arc<App>) -> IdleUnloadTickOutcome {
                     "source": "openai-router",
                     "target_group": victim_group,
                     "idle_seconds": idle_seconds,
-                    "idle_unload_minutes": cfg.idle_unload_minutes,
+                    "idle_unload_minutes": idle_unload_minutes,
                     "operation_id": op.id,
                     "outcome": "triggered",
                 }),

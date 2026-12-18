@@ -36,6 +36,7 @@ use crate::control::{self, OperationEvent, OperationState, Refusal, StopDrain};
 use crate::prom::{ModelMetadata, format_host_header, parse_http_url};
 
 mod hotswap;
+mod idle_override;
 mod models;
 mod multipart;
 mod proxy;
@@ -44,6 +45,7 @@ mod tests;
 mod videos;
 
 pub use self::hotswap::{ensure_saved_groups_fresh, run_idle_return_watchdog};
+pub use self::idle_override::{IdleUnloadOverride, MAX_IDLE_UNLOAD_MINUTES};
 pub use self::models::configured_key_count;
 
 use self::hotswap::{
@@ -470,7 +472,23 @@ impl OpenAiRouterState {
             });
         let hc = self.hotswap_counters();
         let saved_names = app.store.saved_group_names();
+        let configured_idle_unload_minutes = hs.idle_unload_minutes;
+        let effective_idle_unload_minutes =
+            app.idle_unload.effective(configured_idle_unload_minutes);
+        let idle_unload_override = app.idle_unload.override_value();
         let mut hotswap_json = hs.policy_snapshot(saved_names.as_ref());
+        hotswap_json.insert(
+            "idle_unload_minutes".into(),
+            json!(effective_idle_unload_minutes),
+        );
+        hotswap_json.insert(
+            "idle_unload_minutes_config".into(),
+            json!(configured_idle_unload_minutes),
+        );
+        hotswap_json.insert(
+            "idle_unload_minutes_override".into(),
+            json!(idle_unload_override),
+        );
         let group_idle_seconds: BTreeMap<String, u64> = app
             .store
             .running_groups_activity()

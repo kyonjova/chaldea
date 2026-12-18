@@ -51,6 +51,42 @@ fn make_sample_group(
     }
 }
 
+#[tokio::test]
+async fn idle_unload_effective_override_applies_live_and_reports_source_fields() {
+    let mut cfg = OpenAiRouterConfig::default();
+    cfg.hotswap.idle_unload_minutes = 15;
+    let (app, dir) = make_test_app("idle-unload-override", cfg);
+    assert_eq!(app.idle_unload.effective(15), 15);
+    assert_eq!(
+        idle_unload_tick(&app).await,
+        IdleUnloadTickOutcome::StaleMetrics
+    );
+
+    // A runtime override of 0 disables the configured watchdog immediately.
+    app.idle_unload.set(0).unwrap();
+    assert_eq!(
+        idle_unload_tick(&app).await,
+        IdleUnloadTickOutcome::Disabled
+    );
+    let snap = app.openai.snapshot(&app);
+    assert_eq!(snap["hotswap"]["idle_unload_minutes"], 0);
+    assert_eq!(snap["hotswap"]["idle_unload_minutes_config"], 15);
+    assert_eq!(snap["hotswap"]["idle_unload_minutes_override"], 0);
+
+    // ...and a positive override enables it even when the configured value is 0.
+    app.idle_unload.set(5).unwrap();
+    assert_eq!(app.idle_unload.effective(0), 5);
+    assert_eq!(
+        idle_unload_tick(&app).await,
+        IdleUnloadTickOutcome::StaleMetrics
+    );
+    app.idle_unload.clear().unwrap();
+    let snap = app.openai.snapshot(&app);
+    assert_eq!(snap["hotswap"]["idle_unload_minutes"], 15);
+    assert!(snap["hotswap"]["idle_unload_minutes_override"].is_null());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 fn seed_serving_group(
     store: &Store,
     group: &str,

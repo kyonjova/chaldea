@@ -953,30 +953,6 @@ impl OpenAiHotswapConfig {
         std::time::Duration::from_secs(self.swap_timeout_seconds.clamp(10, 1800))
     }
 
-    /// Whether the idle watchdog background task should be spawned at startup (before the first
-    /// `flare orbit ls` runs): true when `idle_return_group` is configured on an enabled hotswap
-    /// policy (and not excluded), or when standalone `idle_unload_minutes > 0`.
-    pub fn should_spawn_idle_watchdog(&self, openai_enabled: bool) -> bool {
-        if self.idle_unload_minutes > 0 {
-            return true;
-        }
-        if !openai_enabled || !self.enabled || self.idle_return_seconds == 0 {
-            return false;
-        }
-        let Some(target) = self
-            .idle_return_group
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        else {
-            return false;
-        };
-        if self.normalized_excluded_groups().contains(target) {
-            return false;
-        }
-        self.include_saved_groups || self.allowed_groups.iter().any(|g| g.trim() == target)
-    }
-
     /// Single fail-closed gate for `idle_return_group` evaluated against `saved_groups`.
     /// Enforces `enabled && idle_return_seconds > 0` and membership in
     /// `effective_allowed_groups(saved_groups)`.

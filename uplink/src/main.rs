@@ -463,19 +463,14 @@ async fn serve(directory: PathBuf, state_dir: PathBuf, uplink: Uplink) -> Result
             move || gateway::run_watcher(app_g.clone()),
         ));
     }
-    if app
-        .config
-        .openai
-        .hotswap
-        .should_spawn_idle_watchdog(app.config.openai.enabled)
-    {
-        let app_h = app.clone();
-        supervised_tasks.push(spawn_supervised(
-            "openai_hotswap_idle",
-            self_metrics.clone(),
-            move || openai::run_idle_return_watchdog(app_h.clone()),
-        ));
-    }
+    // Always supervise the idle watchdog so a live `idle_unload_minutes` runtime override can
+    // enable idle auto-unload without restarting Uplink. Ticks are cheap no-ops when disabled.
+    let app_h = app.clone();
+    supervised_tasks.push(spawn_supervised(
+        "openai_hotswap_idle",
+        self_metrics.clone(),
+        move || openai::run_idle_return_watchdog(app_h.clone()),
+    ));
     let (shutdown_tx, mut shutdown_rx) = tokio::sync::watch::channel(false);
     let shutdown_tx = Arc::new(shutdown_tx);
     let signal_tx = shutdown_tx.clone();

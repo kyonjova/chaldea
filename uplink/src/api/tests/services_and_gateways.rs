@@ -1228,6 +1228,126 @@ async fn gateway_routes_report_status_fire_sync_and_redact_config() {
     ta.cleanup();
 }
 
+#[tokio::test]
+async fn gateway_idle_unload_override_requires_admin_persists_and_resets() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = temp_test_dir("gateway-idle-override");
+    let state_dir = dir.join("state");
+    std::fs::create_dir_all(&state_dir).unwrap();
+    std::fs::set_permissions(&state_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let ta = TestApp::builder("gateway-idle-override")
+        .dir(dir.clone())
+        .state_dir(state_dir.clone())
+        .with_rbac_keys()
+        .with_config(|cfg| {
+            cfg.openai.hotswap.idle_unload_minutes = 30;
+        })
+        .build();
+    let read_secret = ta.key("read").to_owned();
+    let control_secret = ta.key("control").to_owned();
+    let admin_secret = ta.key("admin").to_owned();
+    let router = ta.router.clone();
+
+    let (status, before) = get_json(&router, "/api/gateway", Some(&read_secret)).await;
+    assert_eq!(status, StatusCode::OK, "{before}");
+    assert_eq!(before["openai"]["hotswap"]["idle_unload_minutes"], 30);
+    assert_eq!(
+        before["openai"]["hotswap"]["idle_unload_minutes_config"],
+        30
+    );
+    assert!(before["openai"]["hotswap"]["idle_unload_minutes_override"].is_null());
+
+    for secret in [&read_secret, &control_secret] {
+        let (status, _) = post_json(
+            &router,
+            "/api/gateway/idle-unload",
+            secret,
+            r#"{"idle_unload_minutes":45}"#,
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+    }
+    for bad in [
+        r#"{}"#,
+        r#"{"idle_unload_minutes":15,"reset":true}"#,
+        r#"{"idle_unload_minutes":10081}"#,
+        r#"{"idle_unload_minutes":"15"}"#,
+        r#"{"idle_unload_minutes":15,"extra":true}"#,
+    ] {
+        let (status, body) =
+            post_json(&router, "/api/gateway/idle-unload", &admin_secret, bad).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{bad}: {body}");
+    }
+
+    let (status, updated) = post_json(
+        &router,
+        "/api/gateway/idle-unload",
+        &admin_secret,
+        r#"{"idle_unload_minutes":45}"#,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{updated}");
+    assert_eq!(updated["idle_unload_minutes"], 45);
+    assert_eq!(updated["idle_unload_minutes_config"], 30);
+    assert_eq!(updated["idle_unload_minutes_override"], 45);
+    let state_path = state_dir.join("openai-idle-unload.json");
+    let mode = std::fs::metadata(&state_path).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o600);
+    let persisted: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&state_path).unwrap()).unwrap();
+    assert_eq!(persisted["idle_unload_minutes"], 45);
+
+    let (_, gateway) = get_json(&router, "/api/gateway", Some(&read_secret)).await;
+    assert_eq!(gateway["openai"]["hotswap"]["idle_unload_minutes"], 45);
+    assert_eq!(
+        gateway["openai"]["hotswap"]["idle_unload_minutes_override"],
+        45
+    );
+
+    // The override also disables idle unload when set to 0 and survives a manager reopen.
+    let (status, disabled) = post_json(
+        &router,
+        "/api/gateway/idle-unload",
+        &admin_secret,
+        r#"{"idle_unload_minutes":0}"#,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{disabled}");
+    assert_eq!(disabled["idle_unload_minutes"], 0);
+    let reopened = crate::openai::IdleUnloadOverride::open(&state_dir);
+    assert_eq!(reopened.override_value(), Some(0));
+
+    let (status, reset) = post_json(
+        &router,
+        "/api/gateway/idle-unload",
+        &admin_secret,
+        r#"{"reset":true}"#,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{reset}");
+    assert_eq!(reset["idle_unload_minutes"], 30);
+    assert_eq!(
+        reset["idle_unload_minutes_override"],
+        serde_json::Value::Null
+    );
+    assert!(!state_path.exists());
+
+    let (status, audit) = get_json(
+        &router,
+        "/api/audit?category=gateway&event=openai_idle_unload_updated",
+        Some(&admin_secret),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{audit}");
+    assert_eq!(audit["total"], 3);
+    assert_eq!(
+        audit["entries"][0]["idle_unload_minutes_override"],
+        serde_json::Value::Null
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn tcp_service_dynamic_registration_legacy_deser_and_start_stop_lifecycle() {
     use std::os::unix::fs::PermissionsExt;

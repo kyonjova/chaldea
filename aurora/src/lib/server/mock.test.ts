@@ -228,3 +228,69 @@ test('mock flare update clear refuses active jobs, clears finished jobs, and kee
 	assert.equal(restartedBody.job.id, firstId + 1, 'cleared jobs must not reuse their id');
 	await handleMockApi(fakeEvent('POST', 'flare-update/cancel'), 'flare-update/cancel');
 });
+
+test('mock gateway idle unload override validates requests and updates snapshot fields', async () => {
+	type HotswapIdle = {
+		idle_unload_minutes: number;
+		idle_unload_minutes_config: number;
+		idle_unload_minutes_override: number | null;
+	};
+	const readHotswap = async () => {
+		const res = await handleMockApi(fakeEvent('GET', 'gateway'), 'gateway');
+		assert.equal(res.status, 200);
+		const body = (await res.json()) as { openai: { hotswap: HotswapIdle } };
+		return body.openai.hotswap;
+	};
+
+	const before = await readHotswap();
+	assert.equal(before.idle_unload_minutes, 30);
+	assert.equal(before.idle_unload_minutes_config, 30);
+	assert.equal(before.idle_unload_minutes_override, null);
+
+	for (const bad of [
+		{},
+		{ idle_unload_minutes: 15, reset: true },
+		{ idle_unload_minutes: 10081 },
+		{ idle_unload_minutes: '15' },
+		{ idle_unload_minutes: 15, extra: true },
+		{ reset: 'yes' }
+	]) {
+		const res = await handleMockApi(fakeEvent('POST', 'gateway/idle-unload', bad), 'gateway/idle-unload');
+		assert.equal(res.status, 400, JSON.stringify(bad));
+	}
+
+	const set45 = await handleMockApi(
+		fakeEvent('POST', 'gateway/idle-unload', { idle_unload_minutes: 45 }),
+		'gateway/idle-unload'
+	);
+	assert.equal(set45.status, 200);
+	assert.deepEqual(await set45.json(), {
+		idle_unload_minutes: 45,
+		idle_unload_minutes_config: 30,
+		idle_unload_minutes_override: 45
+	});
+	const afterSet = await readHotswap();
+	assert.equal(afterSet.idle_unload_minutes, 45);
+	assert.equal(afterSet.idle_unload_minutes_override, 45);
+
+	// A runtime value of 0 disables idle unload without hiding the configured default.
+	const set0 = await handleMockApi(
+		fakeEvent('POST', 'gateway/idle-unload', { idle_unload_minutes: 0 }),
+		'gateway/idle-unload'
+	);
+	assert.equal(set0.status, 200);
+	assert.equal(((await set0.json()) as { idle_unload_minutes: number }).idle_unload_minutes, 0);
+	assert.equal((await readHotswap()).idle_unload_minutes, 0);
+
+	const reset = await handleMockApi(
+		fakeEvent('POST', 'gateway/idle-unload', { reset: true }),
+		'gateway/idle-unload'
+	);
+	assert.equal(reset.status, 200);
+	assert.deepEqual(await reset.json(), {
+		idle_unload_minutes: 30,
+		idle_unload_minutes_config: 30,
+		idle_unload_minutes_override: null
+	});
+	assert.equal((await readHotswap()).idle_unload_minutes_override, null);
+});

@@ -613,6 +613,15 @@ struct GatewaySyncRequest {
     hook: Option<String>,
 }
 
+#[derive(Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct IdleUnloadRequest {
+    /// Runtime override for `[openai.hotswap].idle_unload_minutes` (`0` disables).
+    idle_unload_minutes: Option<u64>,
+    /// Remove the runtime override and fall back to the `uplink.toml` value.
+    reset: bool,
+}
+
 /// Resolve all currently serving endpoints' URLs using `[uplink].public_host` (for controller
 /// rank-0) and cached `orbit.toml` peer IPs (for peer rank-0), so external gateways and Aurora
 /// receive LAN-reachable URLs rather than raw hostnames or `127.0.0.1`.
@@ -663,6 +672,68 @@ pub(super) async fn get_gateway(State(app): State<Arc<App>>) -> Json {
     let mut snap = app.gateway.snapshot(&app.config.gateway_hooks, &active);
     snap["openai"] = app.openai.snapshot(&app);
     Json(snap)
+}
+
+/// Persist or clear the live `[openai.hotswap].idle_unload_minutes` override.
+pub(super) async fn set_idle_unload(
+    State(app): State<Arc<App>>,
+    Extension(KeyName(key)): Extension<KeyName>,
+    bytes: axum::body::Bytes,
+) -> Result<Json, ApiError> {
+    let req: IdleUnloadRequest = body(&bytes)?;
+    let configured = app.config.openai.hotswap.idle_unload_minutes;
+    let updated = match (req.idle_unload_minutes, req.reset) {
+        (Some(_), true) => {
+            return Err(ApiError(
+                StatusCode::BAD_REQUEST,
+                "specify either idle_unload_minutes or reset, not both".into(),
+            ));
+        }
+        (None, false) => {
+            return Err(ApiError(
+                StatusCode::BAD_REQUEST,
+                "provide idle_unload_minutes or reset=true".into(),
+            ));
+        }
+        (Some(minutes), false) => {
+            if minutes > crate::openai::MAX_IDLE_UNLOAD_MINUTES {
+                return Err(ApiError(
+                    StatusCode::BAD_REQUEST,
+                    format!(
+                        "idle_unload_minutes must be between 0 and {}",
+                        crate::openai::MAX_IDLE_UNLOAD_MINUTES
+                    ),
+                ));
+            }
+            app.idle_unload
+                .set(minutes)
+                .map_err(|error| ApiError(StatusCode::INTERNAL_SERVER_ERROR, error))?;
+            Some(minutes)
+        }
+        (None, true) => {
+            app.idle_unload
+                .clear()
+                .map_err(|error| ApiError(StatusCode::INTERNAL_SERVER_ERROR, error))?;
+            None
+        }
+    };
+    let effective = app.idle_unload.effective(configured);
+    app.record_audit(
+        "gateway",
+        json!({
+            "event": "openai_idle_unload_updated",
+            "key": key,
+            "idle_unload_minutes": effective,
+            "idle_unload_minutes_config": configured,
+            "idle_unload_minutes_override": updated,
+        }),
+    )
+    .await;
+    Ok(Json(json!({
+        "idle_unload_minutes": effective,
+        "idle_unload_minutes_config": configured,
+        "idle_unload_minutes_override": updated,
+    })))
 }
 
 /// Manually trigger all enabled `[[gateway_hook]]` targets (or one named hook via `{"hook": "..."}`).
