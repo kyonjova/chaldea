@@ -70,5 +70,14 @@ jobs:
       - name: Svelte & TypeScript check
         run: pnpm check
 
+      - name: Formatting
+        run: pnpm format:check
+
       - name: Production build
         run: pnpm build
+
+      - name: Install Chromium for browser smoke test
+        run: pnpm exec playwright install --with-deps chromium
+
+      - name: Browser smoke test
+        run: pnpm test:e2e

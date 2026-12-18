@@ -1,2 +1,7 @@
 allowBuilds:
   esbuild: true
+# Playwright 1.66.1 was published inside pnpm's release-age window; remove this
+# exemption once a Playwright release outside that window is adopted.
+minimumReleaseAgeExclude:
+  - playwright-core@1.66.1
+  - playwright@1.66.1
