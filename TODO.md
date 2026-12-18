@@ -127,6 +127,14 @@ Fleet Maintenance + Doctor/Tools/Audit/Config, and `Dockerfile` +
       API/UI controls, `--wake-on-request`, `--sleep-on-idle` on an LLM core,
       pure-diffusion manual sleep/wake, and rejection of level 1 and multi-host
       async-transfer sleep.
+- [ ] **Orbit Fabric, v0.7.5 Metrics & Native Diffusers Ignition:** On physical
+      Sparks run read-only `chaldea doctor --fabric ring` and
+      `--fabric chain,proxy` (confirm `discover` lists agents and `check` probes
+      rails without modifying `orbit.toml`), verify the new KV-page and
+      `process_*` gauges in Aurora Overview and `chaldea top`, validate a native
+      Diffusers `model_index.json` repository against a recipe by pipeline class,
+      and build a multi-host unified `--tp` export with `--ranks`/`--rendezvous`
+      plus pass-through per-request `timings`.
 - [x] **Aurora `v1.0.0` Docker Deployment:** Pull public
       `ghcr.io/kyonjova/chaldea-aurora:1.0.0`, verify SvelteKit 3 production
       boot with explicit `ORIGIN` and updated `ca.crt` mount, and smoke-test
@@ -207,7 +215,7 @@ Fleet Maintenance + Doctor/Tools/Audit/Config, and `Dockerfile` +
         managed wake-before-routing is a later option if that flag cannot be
         required. Auxiliary services have no Helios sleep API and remain out of
         scope for this action.
-- [ ] **Orbit Fabric Checks, v0.7.5 Metrics & Ignition Compatibility (upstream
+- [x] **Orbit Fabric Checks, v0.7.5 Metrics & Ignition Compatibility (upstream
       `#826`, `#978`, `#1002`, `#1005`, `#997`, `#1128` merged):**
       - Add opt-in read-only `flare orbit discover` and `flare orbit check`
         reporting to `chaldea doctor` and Aurora **System → Doctor & Tools**
@@ -224,7 +232,7 @@ Fleet Maintenance + Doctor/Tools/Audit/Config, and `Dockerfile` +
         recipes and multi-host unified `--tp` exports; Chaldea already synthesizes
         `--tp` with `--ranks`/`--rendezvous`, so cover recipe/HF probing and add
         end-to-end checks.
-- [ ] **Aurora Settings & Configuration Surface:**
+- [x] **Aurora Settings & Configuration Surface:**
       - Add an Admin-scoped settings API for whitelisted `uplink.toml` keys
         with type/range validation, atomic `0600` writes, audit entries naming
         changed keys only, and redacted responses; build grouped Settings forms

@@ -1229,3 +1229,147 @@ async fn fleet_flare_update_runs_while_auxiliary_service_is_ready() {
     svc_task.abort();
     ta.cleanup();
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn settings_api_requires_admin_whitelists_keys_and_audits_only_changed_names() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = temp_test_dir("settings-api");
+    std::fs::create_dir_all(&dir).unwrap();
+    let config_path = dir.join("uplink.toml");
+    let original = "schema_version = 1\n\n[notify]\nntfy_url = \"http://192.0.2.10:8080/chaldea\"\n\n[openai]\nenabled = false\n";
+    std::fs::write(&config_path, original).unwrap();
+    let state_dir = dir.join("state");
+    std::fs::create_dir_all(&state_dir).unwrap();
+    let ta = TestApp::builder("settings-api")
+        .dir(dir.clone())
+        .state_dir(state_dir)
+        .scoped_key("reader", KeyScope::Read)
+        .scoped_key("operator", KeyScope::Control)
+        .scoped_key("admin", KeyScope::Admin)
+        .build();
+    let read_key = ta.key("reader").to_owned();
+    let ctrl_key = ta.key("operator").to_owned();
+    let admin_key = ta.key("admin").to_owned();
+    let router = ta.router.clone();
+
+    let (status, _) = get_json(&router, "/api/settings", Some(&read_key)).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (status, _) = get_json(&router, "/api/settings", Some(&ctrl_key)).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (status, view) = get_json(&router, "/api/settings", Some(&admin_key)).await;
+    assert_eq!(status, StatusCode::OK, "{view}");
+    assert_eq!(view["restart_required"], true);
+    assert!(
+        view["groups"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|g| g["name"] == "Hotswap & Idle")
+    );
+    let view_text = serde_json::to_string(&view).unwrap();
+    assert!(
+        !view_text.contains("http://192.0.2.10:8080/chaldea"),
+        "{view_text}"
+    );
+    assert!(view_text.contains("notify.ntfy_url"));
+
+    // Unknown / non-whitelisted / out-of-range values are rejected without writing.
+    for body in [
+        r#"{"changes":{"notify.unknown":"secret"}}"#,
+        r#"{"changes":{"openai.enabled":"yes"}}"#,
+        r#"{"changes":{"ups.port":70000}}"#,
+        r#"{"changes":{"openai.hotswap.idle_unload_action":"pause"}}"#,
+        r#"{"changes":{}}"#,
+    ] {
+        let (status, error) = post_json(&router, "/api/settings", &admin_key, body).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}: {error}");
+    }
+    assert_eq!(std::fs::read_to_string(&config_path).unwrap(), original);
+
+    let (status, updated) = post_json(
+        &router,
+        "/api/settings",
+        &admin_key,
+        r#"{"changes":{"notify.ntfy_url":"https://ntfy.sh/api-demo","notify.token":"api-secret","openai.enabled":true,"openai.hotswap.idle_unload_action":"sleep","openai.hotswap.idle_unload_sleep_level":"2","openai.hotswap.allowed_groups":["qwen-a","glm-b"],"openai.hotswap.model_map":{"alias-a":"qwen-a"},"quiet_hours.start_time":"23:15","ups.port":3494}}"#,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{updated}");
+    assert_eq!(updated["restart_required"], true);
+    assert_eq!(
+        updated["changed_keys"],
+        json!([
+            "notify.ntfy_url",
+            "notify.token",
+            "openai.enabled",
+            "openai.hotswap.allowed_groups",
+            "openai.hotswap.idle_unload_action",
+            "openai.hotswap.idle_unload_sleep_level",
+            "openai.hotswap.model_map",
+            "quiet_hours.start_time",
+            "ups.port"
+        ])
+    );
+    let updated_text = updated.to_string();
+    assert!(!updated_text.contains("api-secret"), "{updated_text}");
+    assert!(!updated_text.contains("ntfy.sh/api-demo"), "{updated_text}");
+    assert!(
+        updated["settings"]["groups"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|g| g["name"] == "Hotswap & Idle"
+                && g["fields"].as_array().unwrap().iter().any(|f| {
+                    f["key"] == "openai.hotswap.idle_unload_action" && f["value"] == "sleep"
+                }))
+    );
+    let written = std::fs::read_to_string(&config_path).unwrap();
+    assert!(written.contains("ntfy_url = \"https://ntfy.sh/api-demo\""));
+    assert!(written.contains("token = \"api-secret\""));
+    assert!(written.contains("alias-a = \"qwen-a\""));
+    assert!(!written.contains("notify.unknown"));
+    assert_eq!(
+        std::fs::metadata(&config_path)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o600
+    );
+    assert!(dir.join("uplink.toml.bak").is_file());
+
+    // The audit entry names only changed keys (never values or secrets).
+    let (status, audit) = get_json(
+        &router,
+        "/api/audit?category=settings&event=settings_updated&limit=10",
+        Some(&admin_key),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{audit}");
+    let entry = audit["entries"][0].clone();
+    assert_eq!(entry["event"], "settings_updated");
+    assert_eq!(entry["key"], "admin");
+    assert_eq!(entry["restart_required"], true);
+    assert_eq!(
+        entry["changed_keys"],
+        json!([
+            "notify.ntfy_url",
+            "notify.token",
+            "openai.enabled",
+            "openai.hotswap.allowed_groups",
+            "openai.hotswap.idle_unload_action",
+            "openai.hotswap.idle_unload_sleep_level",
+            "openai.hotswap.model_map",
+            "quiet_hours.start_time",
+            "ups.port"
+        ])
+    );
+    let audit_text = entry.to_string();
+    assert!(!audit_text.contains("api-secret"), "{audit_text}");
+    assert!(!audit_text.contains("ntfy.sh/api-demo"), "{audit_text}");
+    assert!(!audit_text.contains("qwen-a"), "{audit_text}");
+    assert!(!audit_text.contains("23:15"), "{audit_text}");
+    assert!(!audit_text.contains("3494"), "{audit_text}");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

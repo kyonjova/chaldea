@@ -34,6 +34,7 @@ mod prompt;
 mod quiet_hours;
 mod self_update;
 mod services;
+mod settings;
 mod ssh;
 mod sys;
 mod tls;
@@ -694,8 +695,8 @@ fn run(cli: Cli) -> Result<ExitCode, Failure> {
             }
             Ok(ExitCode::SUCCESS)
         }
-        Command::Doctor { json, fix } => {
-            let ok = init::run_doctor(&directory, &state_dir, json, fix)?;
+        Command::Doctor { json, fix, fabric } => {
+            let ok = init::run_doctor(&directory, &state_dir, json, fix, fabric.as_deref())?;
             Ok(if ok {
                 ExitCode::SUCCESS
             } else {

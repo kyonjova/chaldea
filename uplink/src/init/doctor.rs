@@ -5,6 +5,7 @@ use super::helpers::{
 };
 use super::wizard::inspect_config_upgrade;
 use super::*;
+use std::time::Duration;
 
 #[derive(Clone, Debug, Serialize)]
 pub struct DoctorCheck {
@@ -377,6 +378,212 @@ fn check_rdma_links(disc: &EnvironmentDiscovery, checks: &mut Vec<DoctorCheck>) 
                 ),
             });
         }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct FabricSelection {
+    chain: bool,
+    proxy: bool,
+    switch_only: bool,
+}
+
+impl FabricSelection {
+    fn parse(raw: &str) -> Result<Self, String> {
+        let mut ring = false;
+        let mut chain = false;
+        let mut proxy = false;
+        let mut switch_only = false;
+        for token in raw.split(|ch: char| ch == ',' || ch == '+' || ch.is_whitespace()) {
+            if token.is_empty() {
+                continue;
+            }
+            match token.to_ascii_lowercase().as_str() {
+                "1" | "true" | "ring" => ring = true,
+                "chain" => chain = true,
+                "proxy" | "roce-proxy" => proxy = true,
+                "switch" | "switch-only" | "switch_only" | "roce-switch-only" => switch_only = true,
+                other => {
+                    return Err(format!(
+                        "unknown fabric mode '{other}' (use ring or chain, optionally with proxy and/or switch-only)"
+                    ));
+                }
+            }
+        }
+        if ring && chain {
+            return Err("ring and chain are mutually exclusive".into());
+        }
+        Ok(Self {
+            chain,
+            proxy,
+            switch_only,
+        })
+    }
+
+    fn args(self) -> Vec<&'static str> {
+        let mut args = vec![if self.chain {
+            "--roce-chain"
+        } else {
+            "--roce-ring"
+        }];
+        if self.proxy {
+            args.push("--roce-proxy");
+        }
+        if self.switch_only {
+            args.push("--roce-switch-only");
+        }
+        args
+    }
+
+    fn label(self) -> String {
+        let mut parts = vec![if self.chain { "chain" } else { "ring" }];
+        if self.proxy {
+            parts.push("proxy");
+        }
+        if self.switch_only {
+            parts.push("switch-only");
+        }
+        parts.join("+")
+    }
+}
+
+fn summarize_fabric_output(output: &str) -> String {
+    let joined = output
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .take(12)
+        .collect::<Vec<_>>()
+        .join(" | ");
+    if joined.chars().count() > 1200 {
+        let mut short: String = joined.chars().take(1197).collect();
+        short.push_str("...");
+        short
+    } else if joined.is_empty() {
+        "(no output)".into()
+    } else {
+        joined
+    }
+}
+
+fn run_fabric_command(mut command: Command, timeout: Duration) -> Result<String, String> {
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = command.spawn().map_err(|error| {
+        format!(
+            "cannot execute `{}`: {error}",
+            command.get_program().to_string_lossy()
+        )
+    })?;
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) if std::time::Instant::now() >= deadline => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("timed out after {} s", timeout.as_secs()));
+            }
+            Ok(None) => std::thread::sleep(Duration::from_millis(50)),
+            Err(error) => return Err(format!("wait failed: {error}")),
+        }
+    }
+    let output = child
+        .wait_with_output()
+        .map_err(|error| format!("cannot read command output: {error}"))?;
+    let mut combined = String::from_utf8_lossy(&output.stdout).into_owned();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    if !stderr.trim().is_empty() {
+        if !combined.trim().is_empty() {
+            combined.push('\n');
+        }
+        combined.push_str(&stderr);
+    }
+    if output.status.success() {
+        Ok(combined)
+    } else if combined.trim().is_empty() {
+        Err(format!("command failed ({})", output.status))
+    } else {
+        Err(combined)
+    }
+}
+
+fn check_orbit_fabric(
+    config: &Config,
+    disc: &EnvironmentDiscovery,
+    raw_mode: &str,
+    checks: &mut Vec<DoctorCheck>,
+) {
+    let selection = match FabricSelection::parse(raw_mode) {
+        Ok(selection) => selection,
+        Err(error) => {
+            checks.push(DoctorCheck {
+                name: "fabric".into(),
+                status: "warn",
+                detail: format!("invalid fabric mode '{raw_mode}': {error}"),
+                hint: Some(
+                    "Use ring or chain, optionally combining proxy and/or switch-only.".into(),
+                ),
+            });
+            return;
+        }
+    };
+    let mut base = Command::new(&config.flare);
+    base.arg("orbit");
+    if disc.orbit_config_exists {
+        base.arg("--orbit-file").arg(&disc.orbit_config);
+    }
+    if disc.orbit_key_exists {
+        base.arg("--key-file").arg(&disc.orbit_key);
+    }
+    let mut discover = base;
+    discover.args(["discover", "--timeout", "3"]);
+    match run_fabric_command(discover, Duration::from_secs(10)) {
+        Ok(output) => checks.push(DoctorCheck {
+            name: "fabric-discover".into(),
+            status: "pass",
+            detail: summarize_fabric_output(&output),
+            hint: None,
+        }),
+        Err(error) => checks.push(DoctorCheck {
+            name: "fabric-discover".into(),
+            status: "warn",
+            detail: summarize_fabric_output(&error),
+            hint: Some("mDNS discovery is optional; run `flare orbit discover --timeout 3` directly for details.".into()),
+        }),
+    }
+
+    let mut check = Command::new(&config.flare);
+    check.arg("orbit");
+    if disc.orbit_config_exists {
+        check.arg("--orbit-file").arg(&disc.orbit_config);
+    }
+    if disc.orbit_key_exists {
+        check.arg("--key-file").arg(&disc.orbit_key);
+    }
+    check.arg("check");
+    check.args(selection.args());
+    if let Some(cluster) = &config.cluster {
+        check.arg("--cluster").arg(cluster);
+    }
+    match run_fabric_command(check, Duration::from_secs(45)) {
+        Ok(output) => checks.push(DoctorCheck {
+            name: "fabric-check".into(),
+            status: "pass",
+            detail: format!("{}: {}", selection.label(), summarize_fabric_output(&output)),
+            hint: None,
+        }),
+        Err(error) => checks.push(DoctorCheck {
+            name: "fabric-check".into(),
+            status: "warn",
+            detail: format!("{}: {}", selection.label(), summarize_fabric_output(&error)),
+            hint: Some(
+                "Fabric checks are read-only (Chaldea never passes --write). Run `flare orbit check --roce-ring` or `--roce-chain` directly for full output."
+                    .into(),
+            ),
+        }),
     }
 }
 
@@ -877,7 +1084,12 @@ pub(super) fn check_openai_and_gateways(
 }
 
 /// Evaluate all Chaldea Uplink & cluster preflight checks.
-pub fn collect_doctor_report(config_dir: &Path, state_dir: &Path, check_ssh: bool) -> DoctorReport {
+pub fn collect_doctor_report(
+    config_dir: &Path,
+    state_dir: &Path,
+    check_ssh: bool,
+    fabric_mode: Option<&str>,
+) -> DoctorReport {
     let mut checks = Vec::new();
     let host = sys::hostname_short();
 
@@ -896,6 +1108,10 @@ pub fn collect_doctor_report(config_dir: &Path, state_dir: &Path, check_ssh: boo
     check_flare_and_orbit(&config, &disc, &mut checks);
     // 6. ConnectX-7 RDMA links
     check_rdma_links(&disc, &mut checks);
+    // 6b. Opt-in read-only Orbit fabric discovery/check (never --write)
+    if let Some(mode) = fabric_mode {
+        check_orbit_fabric(&config, &disc, mode, &mut checks);
+    }
     // 7. Peer SSH reachability
     check_ssh_peers(&config, &disc, check_ssh, &mut checks);
     // 8. Storage directories
@@ -1357,11 +1573,12 @@ pub fn run_doctor(
     state_dir: &Path,
     as_json: bool,
     fix: bool,
+    fabric_mode: Option<&str>,
 ) -> Result<bool, Failure> {
     if fix {
         run_doctor_fix(config_dir)?;
     }
-    let report = collect_doctor_report(config_dir, state_dir, true);
+    let report = collect_doctor_report(config_dir, state_dir, true, fabric_mode);
     if as_json {
         println!("{}", serde_json::to_string_pretty(&report)?);
         return Ok(report.ok);
@@ -1390,4 +1607,34 @@ pub fn run_doctor(
         }
     );
     Ok(report.ok)
+}
+
+#[cfg(test)]
+mod fabric_tests {
+    use super::*;
+
+    #[test]
+    fn fabric_selection_is_read_only_and_validates_modes() {
+        let ring = FabricSelection::parse("ring").unwrap();
+        assert_eq!(ring.args(), vec!["--roce-ring"]);
+        let chain_proxy = FabricSelection::parse("chain,proxy").unwrap();
+        assert_eq!(chain_proxy.args(), vec!["--roce-chain", "--roce-proxy"]);
+        assert_eq!(chain_proxy.label(), "chain+proxy");
+        let switch_only = FabricSelection::parse("switch-only").unwrap();
+        assert_eq!(
+            switch_only.args(),
+            vec!["--roce-ring", "--roce-switch-only"]
+        );
+        assert_eq!(FabricSelection::parse("1").unwrap(), ring);
+        assert!(FabricSelection::parse("ring,chain").is_err());
+        assert!(FabricSelection::parse("bogus").is_err());
+        for raw in ["ring", "chain", "ring,proxy", "chain,switch-only"] {
+            let args = FabricSelection::parse(raw).unwrap().args();
+            assert!(!args.contains(&"--write"));
+            assert!(
+                args.iter()
+                    .any(|a| *a == "--roce-ring" || *a == "--roce-chain")
+            );
+        }
+    }
 }

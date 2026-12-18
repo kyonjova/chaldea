@@ -841,6 +841,17 @@ pub fn demo_state() -> ClusterState {
                 host_cache_in_bps: 0.0,
                 host_cache_out_bps: 0.0,
                 sleeping: false,
+                request_kv_pages: None,
+                request_kv_tokens: None,
+                reserved_kv_pages: None,
+                kv_cache_usage_ratio: None,
+                cached_kv_pages_pinned: None,
+                cached_kv_pages_idle: None,
+                process_resident_memory_bytes: None,
+                process_virtual_memory_bytes: None,
+                process_cpu_seconds_total: None,
+                process_open_fds: None,
+                process_max_fds: None,
                 mtp_depths: vec![
                     MtpDepthStat {
                         depth: 1,

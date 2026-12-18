@@ -22,7 +22,7 @@ use crate::observability::LiveSelfMetrics;
 use crate::tools;
 
 use super::groups::resolve_group_display_url;
-use super::{ApiError, App, Json, KeyName, body, query_flag};
+use super::{ApiError, App, Json, KeyName, body, query_flag, required_body};
 
 /// Seconds of history `GET /api/metrics` returns when the request names no window.
 const DEFAULT_WINDOW: u64 = 600;
@@ -411,6 +411,9 @@ pub(super) async fn stream_audit(
 #[serde(default)]
 pub(super) struct DoctorQuery {
     ssh: Option<String>,
+    /// Read-only Orbit fabric probe mode: `ring` or `chain`, optionally combined with
+    /// `proxy` and/or `switch-only` (comma-separated).
+    fabric: Option<String>,
 }
 
 /// Run Chaldea preflight diagnostics over HTTP (passes `ssh=1` to also test peer SSH reachability).
@@ -419,6 +422,7 @@ pub(super) async fn get_doctor(
     Query(query): Query<DoctorQuery>,
 ) -> Result<Json, ApiError> {
     let check_ssh = query_flag(query.ssh.as_deref());
+    let fabric = query.fabric;
     let config_dir = {
         let keys = app.keys.lock().unwrap_or_else(|e| e.into_inner());
         keys.path()
@@ -428,7 +432,7 @@ pub(super) async fn get_doctor(
     };
     let state_dir = app.state_directory.clone();
     let report = tokio::task::spawn_blocking(move || {
-        crate::init::collect_doctor_report(&config_dir, &state_dir, check_ssh)
+        crate::init::collect_doctor_report(&config_dir, &state_dir, check_ssh, fabric.as_deref())
     })
     .await
     .map_err(|e| {
@@ -604,6 +608,88 @@ pub(super) async fn get_config(State(app): State<Arc<App>>) -> Json {
         "services_count": app.services.list_configs().len(),
         "tools_overrides_count": cfg.tools.len(),
     }))
+}
+
+fn config_directory(app: &App) -> PathBuf {
+    let keys = app.keys.lock().unwrap_or_else(|e| e.into_inner());
+    keys.path()
+        .parent()
+        .map(PathBuf::from)
+        .unwrap_or_else(crate::config::default_directory)
+}
+
+fn settings_api_error(error: crate::settings::SettingsError) -> ApiError {
+    let status = match error.kind {
+        crate::settings::SettingsErrorKind::BadRequest => StatusCode::BAD_REQUEST,
+        crate::settings::SettingsErrorKind::Internal => StatusCode::INTERNAL_SERVER_ERROR,
+    };
+    ApiError(status, error.message)
+}
+
+/// Editable, validated settings whitelist with effective values from `uplink.toml` (Admin).
+pub(super) async fn get_settings(State(app): State<Arc<App>>) -> Result<Json, ApiError> {
+    let config_dir = config_directory(&app);
+    let result = tokio::task::spawn_blocking(move || crate::settings::read_settings(&config_dir))
+        .await
+        .map_err(|error| {
+            ApiError(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("settings task failed: {error}"),
+            )
+        })?;
+    match result {
+        Ok(view) => Ok(Json(view)),
+        Err(error) => Err(settings_api_error(error)),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct SettingsUpdateRequest {
+    changes: std::collections::BTreeMap<String, Value>,
+}
+
+/// Validate and atomically write whitelisted `uplink.toml` settings (Admin).
+pub(super) async fn update_settings(
+    State(app): State<Arc<App>>,
+    Extension(KeyName(key)): Extension<KeyName>,
+    bytes: axum::body::Bytes,
+) -> Result<Json, ApiError> {
+    let request: SettingsUpdateRequest = required_body(&bytes)?;
+    let config_dir = config_directory(&app);
+    let _guard = app.settings_write.lock().await;
+    let result = tokio::task::spawn_blocking(move || {
+        crate::settings::update_settings(&config_dir, &request.changes)
+    })
+    .await
+    .map_err(|error| {
+        ApiError(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("settings task failed: {error}"),
+        )
+    })?;
+    match result {
+        Ok(update) => {
+            if !update.changed_keys.is_empty() {
+                app.record_audit(
+                    "settings",
+                    json!({
+                        "event": "settings_updated",
+                        "key": key,
+                        "changed_keys": update.changed_keys,
+                        "restart_required": true,
+                    }),
+                )
+                .await;
+            }
+            Ok(Json(json!({
+                "changed_keys": update.changed_keys,
+                "settings": update.view,
+                "restart_required": true,
+            })))
+        }
+        Err(error) => Err(settings_api_error(error)),
+    }
 }
 
 #[derive(Default, Deserialize)]

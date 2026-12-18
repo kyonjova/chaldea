@@ -1,0 +1,1406 @@
+//! Whitelisted, validated runtime settings for `uplink.toml`.
+//!
+//! The settings API edits only the keys listed here, validates each value against its field
+//! schema, writes the whole file atomically with mode `0600`, and never returns secrets. Runtime
+//! components continue using the configuration loaded at startup; changes take effect after an
+//! Uplink restart.
+
+use std::collections::BTreeMap;
+use std::fmt;
+use std::path::Path;
+
+use serde_json::{Value, json};
+
+use crate::config::{
+    CURRENT_SCHEMA_VERSION, Config, ensure_private_dir_0700, write_atomic_bytes_0600,
+};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SettingsErrorKind {
+    BadRequest,
+    Internal,
+}
+
+#[derive(Debug)]
+pub struct SettingsError {
+    pub kind: SettingsErrorKind,
+    pub message: String,
+}
+
+impl SettingsError {
+    fn bad(message: impl Into<String>) -> Self {
+        Self {
+            kind: SettingsErrorKind::BadRequest,
+            message: message.into(),
+        }
+    }
+
+    fn internal(message: impl Into<String>) -> Self {
+        Self {
+            kind: SettingsErrorKind::Internal,
+            message: message.into(),
+        }
+    }
+}
+
+impl fmt::Display for SettingsError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(&self.message)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StringFormat {
+    Any,
+    HhMm,
+    UpsName,
+    Url,
+    AbsolutePath,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SettingsKind {
+    Bool,
+    Int { min: i64, max: i64 },
+    String { format: StringFormat },
+    OptionalString,
+    StringList,
+    StringMap,
+    Enum(&'static [&'static str]),
+    Secret { format: StringFormat },
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct SettingsField {
+    pub key: &'static str,
+    pub group: &'static str,
+    pub label: &'static str,
+    pub help: &'static str,
+    pub kind: SettingsKind,
+}
+
+const fn int(min: i64, max: i64) -> SettingsKind {
+    SettingsKind::Int { min, max }
+}
+
+const fn text(format: StringFormat) -> SettingsKind {
+    SettingsKind::String { format }
+}
+
+const ON_OFF: &[&str] = &["stop", "sleep"];
+const SLEEP_LEVELS: &[&str] = &["auto", "1", "2"];
+const RESUME_MODES: &[&str] = &["none", "last_running", "saved_groups"];
+const UPS_RESTORE_MODES: &[&str] = &["stay_idle", "resume_last"];
+
+const GROUPS: &[&str] = &[
+    "General",
+    "Notifications",
+    "OpenAI Router",
+    "Hotswap & Idle",
+    "Catalog",
+    "SSH Telemetry",
+    "Quiet Hours",
+    "UPS",
+    "Retention",
+];
+
+const FIELDS: &[SettingsField] = &[
+    SettingsField {
+        key: "cluster",
+        group: "General",
+        label: "Orbit cluster",
+        help: "Optional cluster name passed to flare orbit. Empty leaves the choice to Orbit.",
+        kind: SettingsKind::OptionalString,
+    },
+    SettingsField {
+        key: "public_host",
+        group: "General",
+        label: "Public host",
+        help: "Optional host shown in served model URLs instead of the Spark node name.",
+        kind: SettingsKind::OptionalString,
+    },
+    SettingsField {
+        key: "start_timeout_seconds",
+        group: "General",
+        label: "Start timeout (s)",
+        help: "Maximum time for a group start operation.",
+        kind: int(10, 3600),
+    },
+    SettingsField {
+        key: "notify.ntfy_url",
+        group: "Notifications",
+        label: "ntfy topic URL",
+        help: "Write-only ntfy target URL; leave unchanged to keep, or clear to disable alerts.",
+        kind: SettingsKind::Secret {
+            format: StringFormat::Url,
+        },
+    },
+    SettingsField {
+        key: "notify.token",
+        group: "Notifications",
+        label: "ntfy bearer token",
+        help: "Write-only ntfy access token; never returned by the API.",
+        kind: SettingsKind::Secret {
+            format: StringFormat::Any,
+        },
+    },
+    SettingsField {
+        key: "notify.on_start_failure",
+        group: "Notifications",
+        label: "On start failure",
+        help: "Alert when a start or switch operation fails.",
+        kind: SettingsKind::Bool,
+    },
+    SettingsField {
+        key: "notify.on_unexpected_exit",
+        group: "Notifications",
+        label: "On unexpected exit",
+        help: "Alert when a serving group exits outside an operator stop or switch.",
+        kind: SettingsKind::Bool,
+    },
+    SettingsField {
+        key: "notify.on_download_complete",
+        group: "Notifications",
+        label: "On download complete",
+        help: "Alert when a model or core download finishes.",
+        kind: SettingsKind::Bool,
+    },
+    SettingsField {
+        key: "notify.on_maintenance_ready",
+        group: "Notifications",
+        label: "On maintenance ready",
+        help: "Alert when fleet maintenance pauses for reboot review or fails.",
+        kind: SettingsKind::Bool,
+    },
+    SettingsField {
+        key: "notify.on_thermal_throttle",
+        group: "Notifications",
+        label: "On thermal throttling",
+        help: "Debounced alert when a GPU reports active thermal throttling.",
+        kind: SettingsKind::Bool,
+    },
+    SettingsField {
+        key: "notify.on_node_unreachable",
+        group: "Notifications",
+        label: "On node unreachable",
+        help: "Alert when a node stays unreachable beyond the threshold.",
+        kind: SettingsKind::Bool,
+    },
+    SettingsField {
+        key: "notify.node_unreachable_after_seconds",
+        group: "Notifications",
+        label: "Node unreachable after (s)",
+        help: "Seconds a node must remain unreachable before alerting.",
+        kind: int(1, 3600),
+    },
+    SettingsField {
+        key: "notify.on_low_memory",
+        group: "Notifications",
+        label: "On low memory",
+        help: "Debounced alert when unified memory stays below the threshold.",
+        kind: SettingsKind::Bool,
+    },
+    SettingsField {
+        key: "notify.low_memory_gib",
+        group: "Notifications",
+        label: "Low memory threshold (GiB)",
+        help: "Free-memory threshold for on_low_memory alerts.",
+        kind: int(1, 1024),
+    },
+    SettingsField {
+        key: "notify.on_quiet_hours",
+        group: "Notifications",
+        label: "On Quiet Hours",
+        help: "Low-priority alert when Quiet Hours unloads or resumes workloads.",
+        kind: SettingsKind::Bool,
+    },
+    SettingsField {
+        key: "notify.on_ups",
+        group: "Notifications",
+        label: "On UPS events",
+        help: "Alert when the UPS enters battery mode, restores mains, or triggers shutdown.",
+        kind: SettingsKind::Bool,
+    },
+    SettingsField {
+        key: "openai.enabled",
+        group: "OpenAI Router",
+        label: "Enable OpenAI router",
+        help: "Expose the dedicated /v1 inference listener.",
+        kind: SettingsKind::Bool,
+    },
+    SettingsField {
+        key: "openai.public_url",
+        group: "OpenAI Router",
+        label: "Public router URL",
+        help: "Optional operator-facing base URL shown in GET /api/gateway and Aurora.",
+        kind: SettingsKind::OptionalString,
+    },
+    SettingsField {
+        key: "openai.require_auth",
+        group: "OpenAI Router",
+        label: "Require bearer auth",
+        help: "Require an inference API key on /v1/* routes.",
+        kind: SettingsKind::Bool,
+    },
+    SettingsField {
+        key: "openai.active_model_alias",
+        group: "OpenAI Router",
+        label: "Active model alias",
+        help: "Optional virtual model name that routes to the currently serving model.",
+        kind: SettingsKind::OptionalString,
+    },
+    SettingsField {
+        key: "openai.include_http_services",
+        group: "OpenAI Router",
+        label: "Include HTTP services",
+        help: "Also advertise and route kind=http auxiliary services.",
+        kind: SettingsKind::Bool,
+    },
+    SettingsField {
+        key: "openai.max_body_bytes",
+        group: "OpenAI Router",
+        label: "Max request body (bytes)",
+        help: "Maximum incoming inference request body size.",
+        kind: int(1024, 1_073_741_824),
+    },
+    SettingsField {
+        key: "openai.connect_timeout_seconds",
+        group: "OpenAI Router",
+        label: "Upstream connect timeout (s)",
+        help: "Seconds allowed to connect to a rank-0 Flare server.",
+        kind: int(1, 600),
+    },
+    SettingsField {
+        key: "openai.hotswap.enabled",
+        group: "Hotswap & Idle",
+        label: "Enable hotswap",
+        help: "Allow on-demand loading of dormant saved groups.",
+        kind: SettingsKind::Bool,
+    },
+    SettingsField {
+        key: "openai.hotswap.include_saved_groups",
+        group: "Hotswap & Idle",
+        label: "Auto-include saved groups",
+        help: "Expose every saved group except exclude_groups as hotswappable.",
+        kind: SettingsKind::Bool,
+    },
+    SettingsField {
+        key: "openai.hotswap.allowed_groups",
+        group: "Hotswap & Idle",
+        label: "Allowed groups",
+        help: "Saved group names eligible for hotswap when include_saved_groups is false.",
+        kind: SettingsKind::StringList,
+    },
+    SettingsField {
+        key: "openai.hotswap.exclude_groups",
+        group: "Hotswap & Idle",
+        label: "Excluded groups",
+        help: "Saved groups excluded from hotswap discovery and idle auto-unload.",
+        kind: SettingsKind::StringList,
+    },
+    SettingsField {
+        key: "openai.hotswap.model_map",
+        group: "Hotswap & Idle",
+        label: "Model alias map",
+        help: "Requested model ID to saved Orbit group name, one key = group pair per line.",
+        kind: SettingsKind::StringMap,
+    },
+    SettingsField {
+        key: "openai.hotswap.drain_timeout_seconds",
+        group: "Hotswap & Idle",
+        label: "Drain timeout (s)",
+        help: "Seconds to wait for conflicting groups to drain before 503.",
+        kind: int(0, 1800),
+    },
+    SettingsField {
+        key: "openai.hotswap.swap_timeout_seconds",
+        group: "Hotswap & Idle",
+        label: "Swap timeout (s)",
+        help: "Maximum time a caller waits for a cold-swap target to start.",
+        kind: int(10, 1800),
+    },
+    SettingsField {
+        key: "openai.hotswap.max_waiters",
+        group: "Hotswap & Idle",
+        label: "Max coalesced waiters",
+        help: "Maximum concurrent callers queued behind one cold-swap leader.",
+        kind: int(1, 1024),
+    },
+    SettingsField {
+        key: "openai.hotswap.min_dwell_seconds",
+        group: "Hotswap & Idle",
+        label: "Minimum dwell (s)",
+        help: "Anti-thrash cooldown before a freshly started group can be replaced or unloaded.",
+        kind: int(0, 86_400),
+    },
+    SettingsField {
+        key: "openai.hotswap.idle_return_group",
+        group: "Hotswap & Idle",
+        label: "Idle-return group",
+        help: "Optional saved group restored after idle_return_seconds of no traffic.",
+        kind: SettingsKind::OptionalString,
+    },
+    SettingsField {
+        key: "openai.hotswap.idle_return_seconds",
+        group: "Hotswap & Idle",
+        label: "Idle-return delay (s)",
+        help: "Zero disables automatic idle-return restoration.",
+        kind: int(0, 86_400),
+    },
+    SettingsField {
+        key: "openai.hotswap.idle_unload_minutes",
+        group: "Hotswap & Idle",
+        label: "Idle unload (minutes)",
+        help: "Zero disables standalone per-group idle auto-unload; 30 is the default override.",
+        kind: int(0, 10_080),
+    },
+    SettingsField {
+        key: "openai.hotswap.idle_unload_action",
+        group: "Hotswap & Idle",
+        label: "Idle unload action",
+        help: "Stop the group, or put it into Helios GPU sleep (requires --wake-on-request).",
+        kind: SettingsKind::Enum(ON_OFF),
+    },
+    SettingsField {
+        key: "openai.hotswap.idle_unload_sleep_level",
+        group: "Hotswap & Idle",
+        label: "Idle sleep level",
+        help: "Auto resolves to level 2 on unified-memory nodes and level 1 on discrete GPUs.",
+        kind: SettingsKind::Enum(SLEEP_LEVELS),
+    },
+    SettingsField {
+        key: "openai.hotswap.max_loaded_groups",
+        group: "Hotswap & Idle",
+        label: "Max loaded groups",
+        help: "Zero means unlimited (topology-overlap eviction only).",
+        kind: int(0, 256),
+    },
+    SettingsField {
+        key: "quiet_hours.enabled",
+        group: "Quiet Hours",
+        label: "Enable Quiet Hours",
+        help: "Unload inference groups during the configured quiet window.",
+        kind: SettingsKind::Bool,
+    },
+    SettingsField {
+        key: "quiet_hours.start_time",
+        group: "Quiet Hours",
+        label: "Start time",
+        help: "Local 24-hour HH:MM start time.",
+        kind: text(StringFormat::HhMm),
+    },
+    SettingsField {
+        key: "quiet_hours.end_time",
+        group: "Quiet Hours",
+        label: "End time",
+        help: "Local 24-hour HH:MM end time.",
+        kind: text(StringFormat::HhMm),
+    },
+    SettingsField {
+        key: "quiet_hours.stop_services",
+        group: "Quiet Hours",
+        label: "Stop services",
+        help: "Also stop configured ComfyUI and auxiliary GPU services.",
+        kind: SettingsKind::Bool,
+    },
+    SettingsField {
+        key: "quiet_hours.purge_caches",
+        group: "Quiet Hours",
+        label: "Purge caches",
+        help: "Run the configured pre_start page-cache helper after unloading.",
+        kind: SettingsKind::Bool,
+    },
+    SettingsField {
+        key: "quiet_hours.drain_timeout_seconds",
+        group: "Quiet Hours",
+        label: "Drain timeout (s)",
+        help: "Graceful inference drain timeout before stopping a busy group.",
+        kind: int(5, 1800),
+    },
+    SettingsField {
+        key: "quiet_hours.force_after_drain",
+        group: "Quiet Hours",
+        label: "Force after drain",
+        help: "Force-stop a group still busy after the drain timeout.",
+        kind: SettingsKind::Bool,
+    },
+    SettingsField {
+        key: "quiet_hours.resume_mode",
+        group: "Quiet Hours",
+        label: "Resume mode",
+        help: "What to restart when the quiet window ends.",
+        kind: SettingsKind::Enum(RESUME_MODES),
+    },
+    SettingsField {
+        key: "quiet_hours.resume_groups",
+        group: "Quiet Hours",
+        label: "Resume groups",
+        help: "Saved groups to start when resume_mode is saved_groups.",
+        kind: SettingsKind::StringList,
+    },
+    SettingsField {
+        key: "quiet_hours.resume_services",
+        group: "Quiet Hours",
+        label: "Resume services",
+        help: "Also restart services stopped during Quiet Hours.",
+        kind: SettingsKind::Bool,
+    },
+    SettingsField {
+        key: "ups.enabled",
+        group: "UPS",
+        label: "Enable UPS protection",
+        help: "Poll NUT upsd and unload on battery power.",
+        kind: SettingsKind::Bool,
+    },
+    SettingsField {
+        key: "ups.host",
+        group: "UPS",
+        label: "NUT host",
+        help: "Hostname or IP of the NUT upsd server.",
+        kind: text(StringFormat::Any),
+    },
+    SettingsField {
+        key: "ups.port",
+        group: "UPS",
+        label: "NUT port",
+        help: "TCP port of the NUT upsd server.",
+        kind: int(1, 65_535),
+    },
+    SettingsField {
+        key: "ups.ups_name",
+        group: "UPS",
+        label: "UPS device name",
+        help: "Device name defined in ups.conf.",
+        kind: text(StringFormat::UpsName),
+    },
+    SettingsField {
+        key: "ups.poll_interval_seconds",
+        group: "UPS",
+        label: "Poll interval (s)",
+        help: "Seconds between NUT LIST VAR polls.",
+        kind: int(2, 60),
+    },
+    SettingsField {
+        key: "ups.debounce_seconds",
+        group: "UPS",
+        label: "Battery debounce (s)",
+        help: "Continuous on-battery seconds required before unloading.",
+        kind: int(0, 300),
+    },
+    SettingsField {
+        key: "ups.unload_on_battery",
+        group: "UPS",
+        label: "Unload on battery",
+        help: "Unload running groups and services once the battery debounce expires.",
+        kind: SettingsKind::Bool,
+    },
+    SettingsField {
+        key: "ups.shutdown_after_seconds",
+        group: "UPS",
+        label: "Shutdown delay (s)",
+        help: "Zero disables automatic fleet shutdown.",
+        kind: int(0, 86_400),
+    },
+    SettingsField {
+        key: "ups.low_battery_pct",
+        group: "UPS",
+        label: "Low battery threshold (%)",
+        help: "Trigger immediate shutdown at or below this charge; zero disables.",
+        kind: int(0, 100),
+    },
+    SettingsField {
+        key: "ups.on_restore",
+        group: "UPS",
+        label: "On power restore",
+        help: "Action when mains power returns before shutdown.",
+        kind: SettingsKind::Enum(UPS_RESTORE_MODES),
+    },
+    SettingsField {
+        key: "ups.restore_settle_seconds",
+        group: "UPS",
+        label: "Restore settle time (s)",
+        help: "Stable mains seconds before resume_last restarts groups.",
+        kind: int(0, 3600),
+    },
+    SettingsField {
+        key: "retention.audit_max_bytes",
+        group: "Retention",
+        label: "Audit max bytes",
+        help: "Rotate audit.jsonl once it reaches this size.",
+        kind: int(65_536, 1_073_741_824),
+    },
+    SettingsField {
+        key: "retention.audit_keep_files",
+        group: "Retention",
+        label: "Audit keep files",
+        help: "Number of rotated audit archives to retain.",
+        kind: int(1, 1000),
+    },
+    SettingsField {
+        key: "retention.audit_retention_days",
+        group: "Retention",
+        label: "Audit retention (days)",
+        help: "Zero keeps archives by size/count only.",
+        kind: int(0, 3650),
+    },
+    SettingsField {
+        key: "retention.benchmark_keep_files",
+        group: "Retention",
+        label: "Benchmark keep files",
+        help: "Maximum saved benchmark reports retained on disk.",
+        kind: int(1, 10000),
+    },
+    SettingsField {
+        key: "retention.benchmark_retention_days",
+        group: "Retention",
+        label: "Benchmark retention (days)",
+        help: "Zero keeps benchmark reports by count only.",
+        kind: int(0, 3650),
+    },
+    SettingsField {
+        key: "retention.log_max_bytes",
+        group: "Retention",
+        label: "Uplink log max bytes",
+        help: "Rotate the detached uplink.log once it reaches this size.",
+        kind: int(65_536, 1_073_741_824),
+    },
+    SettingsField {
+        key: "retention.log_keep_files",
+        group: "Retention",
+        label: "Uplink log keep files",
+        help: "Number of rotated uplink.log archives to keep.",
+        kind: int(1, 1000),
+    },
+    SettingsField {
+        key: "catalog.models_dir",
+        group: "Catalog",
+        label: "Models directory",
+        help: "Absolute local models directory scanned for checkpoints.",
+        kind: text(StringFormat::AbsolutePath),
+    },
+    SettingsField {
+        key: "catalog.cores_dir",
+        group: "Catalog",
+        label: "Cores directory",
+        help: "Optional absolute local core directory; empty uses the default.",
+        kind: SettingsKind::OptionalString,
+    },
+    SettingsField {
+        key: "catalog.hf_program",
+        group: "Catalog",
+        label: "hf executable",
+        help: "Path or name of the Hugging Face CLI helper.",
+        kind: text(StringFormat::Any),
+    },
+    SettingsField {
+        key: "catalog.cache_ttl_seconds",
+        group: "Catalog",
+        label: "Catalog cache TTL (s)",
+        help: "Seconds before cached recipe/core catalog metadata is refreshed.",
+        kind: int(0, 86_400),
+    },
+    SettingsField {
+        key: "catalog.timeout_seconds",
+        group: "Catalog",
+        label: "Catalog command timeout (s)",
+        help: "Maximum time for catalog helper commands.",
+        kind: int(1, 86_400),
+    },
+    SettingsField {
+        key: "ssh.enabled",
+        group: "SSH Telemetry",
+        label: "Enable SSH telemetry",
+        help: "Collect supplemental peer telemetry over SSH.",
+        kind: SettingsKind::Bool,
+    },
+    SettingsField {
+        key: "ssh.user",
+        group: "SSH Telemetry",
+        label: "SSH user",
+        help: "Optional default SSH username for nodes without a user@ prefix.",
+        kind: SettingsKind::OptionalString,
+    },
+    SettingsField {
+        key: "ssh.interval_seconds",
+        group: "SSH Telemetry",
+        label: "Poll interval (s)",
+        help: "Seconds between SSH telemetry polls.",
+        kind: int(1, 3600),
+    },
+    SettingsField {
+        key: "ssh.orbit_config",
+        group: "SSH Telemetry",
+        label: "Orbit config path",
+        help: "Optional absolute path to orbit.toml for node address resolution.",
+        kind: SettingsKind::OptionalString,
+    },
+    SettingsField {
+        key: "ssh.nodes",
+        group: "SSH Telemetry",
+        label: "SSH nodes",
+        help: "Orbit node name to SSH destination, one name = destination pair per line.",
+        kind: SettingsKind::StringMap,
+    },
+];
+
+fn field(key: &str) -> Option<&'static SettingsField> {
+    FIELDS.iter().find(|field| field.key == key)
+}
+
+fn kind_name(kind: SettingsKind) -> &'static str {
+    match kind {
+        SettingsKind::Bool => "bool",
+        SettingsKind::Int { .. } => "int",
+        SettingsKind::String { .. } => "string",
+        SettingsKind::OptionalString => "optional_string",
+        SettingsKind::StringList => "string_list",
+        SettingsKind::StringMap => "string_map",
+        SettingsKind::Enum(_) => "enum",
+        SettingsKind::Secret { .. } => "secret",
+    }
+}
+
+fn string_format_name(format: StringFormat) -> Option<&'static str> {
+    match format {
+        StringFormat::Any => None,
+        StringFormat::HhMm => Some("hhmm"),
+        StringFormat::UpsName => Some("ups_name"),
+        StringFormat::Url => Some("url"),
+        StringFormat::AbsolutePath => Some("absolute_path"),
+    }
+}
+
+fn clean_optional_text(raw: &str, label: &str) -> Result<String, SettingsError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(SettingsError::bad(format!("{label} must not be empty")));
+    }
+    if trimmed.len() > 512 || trimmed.chars().any(|ch| ch.is_control()) {
+        return Err(SettingsError::bad(format!(
+            "{label} must be at most 512 characters without control characters"
+        )));
+    }
+    Ok(trimmed.to_owned())
+}
+
+fn validate_string(
+    field: &SettingsField,
+    format: StringFormat,
+    raw: &str,
+) -> Result<String, SettingsError> {
+    let value = clean_optional_text(raw, field.label)?;
+    match format {
+        StringFormat::Any => {}
+        StringFormat::HhMm => {
+            if crate::quiet_hours::parse_hhmm(&value).is_err() {
+                return Err(SettingsError::bad(format!(
+                    "{} must be HH:MM in 24-hour local time",
+                    field.label
+                )));
+            }
+        }
+        StringFormat::UpsName => {
+            if !crate::ups::UpsConfig::is_valid_ups_name(&value) {
+                return Err(SettingsError::bad(format!(
+                    "{} may only contain letters, digits, '-', '_', and '.'",
+                    field.label
+                )));
+            }
+        }
+        StringFormat::Url => {
+            if !(value.starts_with("http://") || value.starts_with("https://"))
+                || value.chars().any(char::is_whitespace)
+            {
+                return Err(SettingsError::bad(format!(
+                    "{} must be an http:// or https:// URL without whitespace",
+                    field.label
+                )));
+            }
+        }
+        StringFormat::AbsolutePath => {
+            if !value.starts_with('/')
+                || value.split('/').any(|part| part == "..")
+                || value.contains('\0')
+            {
+                return Err(SettingsError::bad(format!(
+                    "{} must be an absolute path without '..'",
+                    field.label
+                )));
+            }
+        }
+    }
+    Ok(value)
+}
+
+fn toml_for_value(
+    field: &SettingsField,
+    value: &Value,
+) -> Result<Option<toml::Value>, SettingsError> {
+    match field.kind {
+        SettingsKind::Bool => value
+            .as_bool()
+            .map(|value| Some(toml::Value::Boolean(value)))
+            .ok_or_else(|| SettingsError::bad(format!("{} must be a boolean", field.label))),
+        SettingsKind::Int { min, max } => {
+            let number = value
+                .as_i64()
+                .or_else(|| value.as_u64().and_then(|v| i64::try_from(v).ok()))
+                .ok_or_else(|| SettingsError::bad(format!("{} must be an integer", field.label)))?;
+            if number < min || number > max {
+                return Err(SettingsError::bad(format!(
+                    "{} must be between {min} and {max}",
+                    field.label
+                )));
+            }
+            Ok(Some(toml::Value::Integer(number)))
+        }
+        SettingsKind::String { format } => {
+            let raw = value
+                .as_str()
+                .ok_or_else(|| SettingsError::bad(format!("{} must be a string", field.label)))?;
+            Ok(Some(toml::Value::String(validate_string(
+                field, format, raw,
+            )?)))
+        }
+        SettingsKind::OptionalString => {
+            if value.is_null() {
+                Ok(None)
+            } else {
+                let raw = value.as_str().ok_or_else(|| {
+                    SettingsError::bad(format!("{} must be a string or null", field.label))
+                })?;
+                let trimmed = raw.trim();
+                if trimmed.is_empty() {
+                    Ok(None)
+                } else {
+                    Ok(Some(toml::Value::String(clean_optional_text(
+                        trimmed,
+                        field.label,
+                    )?)))
+                }
+            }
+        }
+        SettingsKind::StringList => {
+            let items = value.as_array().ok_or_else(|| {
+                SettingsError::bad(format!("{} must be an array of strings", field.label))
+            })?;
+            let mut out = Vec::with_capacity(items.len());
+            for item in items {
+                let raw = item.as_str().ok_or_else(|| {
+                    SettingsError::bad(format!("{} must contain only strings", field.label))
+                })?;
+                let cleaned = clean_optional_text(raw, field.label)?;
+                if !out.contains(&cleaned) {
+                    out.push(cleaned);
+                }
+            }
+            Ok(Some(toml::Value::Array(
+                out.into_iter().map(toml::Value::String).collect(),
+            )))
+        }
+        SettingsKind::StringMap => {
+            let entries = value.as_object().ok_or_else(|| {
+                SettingsError::bad(format!("{} must be an object of strings", field.label))
+            })?;
+            if entries.len() > 512 {
+                return Err(SettingsError::bad(format!(
+                    "{} may contain at most 512 entries",
+                    field.label
+                )));
+            }
+            let mut out = toml::Table::new();
+            for (key, item) in entries {
+                let clean_key = clean_optional_text(key, field.label)?;
+                let raw = item.as_str().ok_or_else(|| {
+                    SettingsError::bad(format!("{} values must be strings", field.label))
+                })?;
+                let clean_value = clean_optional_text(raw, field.label)?;
+                out.insert(clean_key, toml::Value::String(clean_value));
+            }
+            Ok(Some(toml::Value::Table(out)))
+        }
+        SettingsKind::Enum(options) => {
+            let raw = value
+                .as_str()
+                .ok_or_else(|| SettingsError::bad(format!("{} must be a string", field.label)))?;
+            if !options.contains(&raw) {
+                return Err(SettingsError::bad(format!(
+                    "{} must be one of: {}",
+                    field.label,
+                    options.join(", ")
+                )));
+            }
+            Ok(Some(toml::Value::String(raw.to_owned())))
+        }
+        SettingsKind::Secret { format } => {
+            if value.is_null() {
+                return Ok(None);
+            }
+            let raw = value.as_str().ok_or_else(|| {
+                SettingsError::bad(format!("{} must be a string or null", field.label))
+            })?;
+            if raw.trim().is_empty() {
+                return Ok(None);
+            }
+            Ok(Some(toml::Value::String(validate_string(
+                field, format, raw,
+            )?)))
+        }
+    }
+}
+
+fn read_table(path: &Path) -> Result<toml::Table, SettingsError> {
+    match std::fs::read_to_string(path) {
+        Ok(text) => text.parse::<toml::Table>().map_err(|error| {
+            SettingsError::bad(format!("cannot parse {}: {error}", path.display()))
+        }),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(toml::Table::new()),
+        Err(error) => Err(SettingsError::internal(format!(
+            "cannot read {}: {error}",
+            path.display()
+        ))),
+    }
+}
+
+fn table_value<'a>(table: &'a toml::Table, key: &str) -> Option<&'a toml::Value> {
+    let mut parts = key.split('.');
+    let first = parts.next()?;
+    let mut current = table.get(first)?;
+    for part in parts {
+        current = current.as_table()?.get(part)?;
+    }
+    Some(current)
+}
+
+fn set_table_value(table: &mut toml::Table, key: &str, value: Option<toml::Value>) {
+    let parts: Vec<&str> = key.split('.').collect();
+    let Some((last, parents)) = parts.split_last() else {
+        return;
+    };
+    let mut current = table;
+    for part in parents {
+        let next = current
+            .entry((*part).to_owned())
+            .or_insert_with(|| toml::Value::Table(toml::Table::new()));
+        if !next.is_table() {
+            *next = toml::Value::Table(toml::Table::new());
+        }
+        current = next.as_table_mut().expect("table inserted above");
+    }
+    match value {
+        Some(value) => {
+            current.insert((*last).to_owned(), value);
+        }
+        None => {
+            current.remove(*last);
+        }
+    }
+}
+
+fn current_values(config: &Config) -> BTreeMap<String, Value> {
+    let mut values = BTreeMap::new();
+    values.insert("cluster".into(), json!(config.cluster));
+    values.insert("public_host".into(), json!(config.public_host));
+    values.insert(
+        "start_timeout_seconds".into(),
+        json!(config.start_timeout_seconds),
+    );
+    values.insert("openai.enabled".into(), json!(config.openai.enabled));
+    values.insert("openai.public_url".into(), json!(config.openai.public_url));
+    values.insert(
+        "openai.require_auth".into(),
+        json!(config.openai.require_auth),
+    );
+    values.insert(
+        "openai.active_model_alias".into(),
+        json!(config.openai.active_model_alias),
+    );
+    values.insert(
+        "openai.include_http_services".into(),
+        json!(config.openai.include_http_services),
+    );
+    values.insert(
+        "openai.max_body_bytes".into(),
+        json!(config.openai.max_body_bytes),
+    );
+    values.insert(
+        "openai.connect_timeout_seconds".into(),
+        json!(config.openai.connect_timeout_seconds),
+    );
+    let hotswap = &config.openai.hotswap;
+    values.insert("openai.hotswap.enabled".into(), json!(hotswap.enabled));
+    values.insert(
+        "openai.hotswap.include_saved_groups".into(),
+        json!(hotswap.include_saved_groups),
+    );
+    values.insert(
+        "openai.hotswap.allowed_groups".into(),
+        json!(hotswap.allowed_groups),
+    );
+    values.insert(
+        "openai.hotswap.exclude_groups".into(),
+        json!(hotswap.exclude_groups),
+    );
+    values.insert("openai.hotswap.model_map".into(), json!(hotswap.model_map));
+    values.insert(
+        "openai.hotswap.drain_timeout_seconds".into(),
+        json!(hotswap.drain_timeout_seconds),
+    );
+    values.insert(
+        "openai.hotswap.swap_timeout_seconds".into(),
+        json!(hotswap.swap_timeout_seconds),
+    );
+    values.insert(
+        "openai.hotswap.max_waiters".into(),
+        json!(hotswap.max_waiters),
+    );
+    values.insert(
+        "openai.hotswap.min_dwell_seconds".into(),
+        json!(hotswap.min_dwell_seconds),
+    );
+    values.insert(
+        "openai.hotswap.idle_return_group".into(),
+        json!(hotswap.idle_return_group),
+    );
+    values.insert(
+        "openai.hotswap.idle_return_seconds".into(),
+        json!(hotswap.idle_return_seconds),
+    );
+    values.insert(
+        "openai.hotswap.idle_unload_minutes".into(),
+        json!(hotswap.idle_unload_minutes),
+    );
+    values.insert(
+        "openai.hotswap.idle_unload_action".into(),
+        json!(hotswap.idle_unload_action.as_str()),
+    );
+    values.insert(
+        "openai.hotswap.idle_unload_sleep_level".into(),
+        serde_json::to_value(hotswap.idle_unload_sleep_level).unwrap_or(Value::Null),
+    );
+    values.insert(
+        "openai.hotswap.max_loaded_groups".into(),
+        json!(hotswap.max_loaded_groups),
+    );
+    let notify = &config.notify;
+    values.insert(
+        "notify.on_start_failure".into(),
+        json!(notify.on_start_failure),
+    );
+    values.insert(
+        "notify.on_unexpected_exit".into(),
+        json!(notify.on_unexpected_exit),
+    );
+    values.insert(
+        "notify.on_download_complete".into(),
+        json!(notify.on_download_complete),
+    );
+    values.insert(
+        "notify.on_maintenance_ready".into(),
+        json!(notify.on_maintenance_ready),
+    );
+    values.insert(
+        "notify.on_thermal_throttle".into(),
+        json!(notify.on_thermal_throttle),
+    );
+    values.insert(
+        "notify.on_node_unreachable".into(),
+        json!(notify.on_node_unreachable),
+    );
+    values.insert(
+        "notify.node_unreachable_after_seconds".into(),
+        json!(notify.node_unreachable_after_seconds),
+    );
+    values.insert("notify.on_low_memory".into(), json!(notify.on_low_memory));
+    values.insert("notify.low_memory_gib".into(), json!(notify.low_memory_gib));
+    values.insert("notify.on_quiet_hours".into(), json!(notify.on_quiet_hours));
+    values.insert("notify.on_ups".into(), json!(notify.on_ups));
+    let catalog = &config.catalog;
+    values.insert("catalog.models_dir".into(), json!(catalog.models_dir));
+    values.insert("catalog.cores_dir".into(), json!(catalog.cores_dir));
+    values.insert("catalog.hf_program".into(), json!(catalog.hf_program));
+    values.insert(
+        "catalog.cache_ttl_seconds".into(),
+        json!(catalog.cache_ttl_seconds),
+    );
+    values.insert(
+        "catalog.timeout_seconds".into(),
+        json!(catalog.timeout_seconds),
+    );
+    let ssh = &config.ssh;
+    values.insert("ssh.enabled".into(), json!(ssh.enabled));
+    values.insert("ssh.user".into(), json!(ssh.user));
+    values.insert("ssh.interval_seconds".into(), json!(ssh.interval_seconds));
+    values.insert("ssh.orbit_config".into(), json!(ssh.orbit_config));
+    values.insert("ssh.nodes".into(), json!(ssh.nodes));
+    let quiet = &config.quiet_hours;
+    values.insert("quiet_hours.enabled".into(), json!(quiet.enabled));
+    values.insert("quiet_hours.start_time".into(), json!(quiet.start_time));
+    values.insert("quiet_hours.end_time".into(), json!(quiet.end_time));
+    values.insert(
+        "quiet_hours.stop_services".into(),
+        json!(quiet.stop_services),
+    );
+    values.insert("quiet_hours.purge_caches".into(), json!(quiet.purge_caches));
+    values.insert(
+        "quiet_hours.drain_timeout_seconds".into(),
+        json!(quiet.drain_timeout_seconds),
+    );
+    values.insert(
+        "quiet_hours.force_after_drain".into(),
+        json!(quiet.force_after_drain),
+    );
+    values.insert(
+        "quiet_hours.resume_mode".into(),
+        json!(quiet.resume_mode.as_str()),
+    );
+    values.insert(
+        "quiet_hours.resume_groups".into(),
+        json!(quiet.resume_groups),
+    );
+    values.insert(
+        "quiet_hours.resume_services".into(),
+        json!(quiet.resume_services),
+    );
+    let ups = &config.ups;
+    values.insert("ups.enabled".into(), json!(ups.enabled));
+    values.insert("ups.host".into(), json!(ups.host));
+    values.insert("ups.port".into(), json!(ups.port));
+    values.insert("ups.ups_name".into(), json!(ups.ups_name));
+    values.insert(
+        "ups.poll_interval_seconds".into(),
+        json!(ups.poll_interval_seconds),
+    );
+    values.insert("ups.debounce_seconds".into(), json!(ups.debounce_seconds));
+    values.insert("ups.unload_on_battery".into(), json!(ups.unload_on_battery));
+    values.insert(
+        "ups.shutdown_after_seconds".into(),
+        json!(ups.shutdown_after_seconds),
+    );
+    values.insert("ups.low_battery_pct".into(), json!(ups.low_battery_pct));
+    values.insert("ups.on_restore".into(), json!(ups.on_restore.as_str()));
+    values.insert(
+        "ups.restore_settle_seconds".into(),
+        json!(ups.restore_settle_seconds),
+    );
+    values.insert(
+        "retention.audit_max_bytes".into(),
+        json!(config.retention.audit_max_bytes),
+    );
+    values.insert(
+        "retention.audit_keep_files".into(),
+        json!(config.retention.audit_keep_files),
+    );
+    values.insert(
+        "retention.audit_retention_days".into(),
+        json!(config.retention.audit_retention_days),
+    );
+    values.insert(
+        "retention.benchmark_keep_files".into(),
+        json!(config.retention.benchmark_keep_files),
+    );
+    values.insert(
+        "retention.benchmark_retention_days".into(),
+        json!(config.retention.benchmark_retention_days),
+    );
+    values.insert(
+        "retention.log_max_bytes".into(),
+        json!(config.retention.log_max_bytes),
+    );
+    values.insert(
+        "retention.log_keep_files".into(),
+        json!(config.retention.log_keep_files),
+    );
+    values
+}
+
+fn build_view(config_dir: &Path, config: &Config, raw: &toml::Table, warnings: &[String]) -> Value {
+    let values = current_values(config);
+    let groups: Vec<Value> = GROUPS
+        .iter()
+        .map(|group| {
+            let fields: Vec<Value> = FIELDS
+                .iter()
+                .filter(|field| field.group == *group)
+                .map(|field| {
+                    let mut out = json!({
+                        "key": field.key,
+                        "label": field.label,
+                        "help": field.help,
+                        "kind": kind_name(field.kind),
+                        "value": values.get(field.key),
+                        "configured": table_value(raw, field.key).is_some(),
+                    });
+                    if matches!(field.kind, SettingsKind::Secret { .. }) {
+                        out["value"] = Value::Null;
+                        out["secret"] = json!(true);
+                        out["write_only"] = json!(true);
+                    }
+                    match field.kind {
+                        SettingsKind::Int { min, max } => {
+                            out["min"] = json!(min);
+                            out["max"] = json!(max);
+                        }
+                        SettingsKind::Enum(options) => {
+                            out["options"] = json!(options);
+                        }
+                        SettingsKind::String { format } => {
+                            if let Some(format) = string_format_name(format) {
+                                out["format"] = json!(format);
+                            }
+                        }
+                        SettingsKind::Secret { format } => {
+                            if let Some(format) = string_format_name(format) {
+                                out["format"] = json!(format);
+                            }
+                        }
+                        _ => {}
+                    }
+                    out
+                })
+                .collect();
+            json!({"name": group, "fields": fields})
+        })
+        .collect();
+    json!({
+        "settings_path": config_dir.join("uplink.toml"),
+        "groups": groups,
+        "warnings": warnings,
+        "restart_required": true,
+    })
+}
+
+pub fn read_settings(config_dir: &Path) -> Result<Value, SettingsError> {
+    let path = config_dir.join("uplink.toml");
+    let raw = read_table(&path)?;
+    let report = Config::load_with_report(config_dir)
+        .map_err(|error| SettingsError::bad(format!("cannot load uplink.toml: {error}")))?;
+    Ok(build_view(
+        config_dir,
+        &report.config,
+        &raw,
+        &report.warnings,
+    ))
+}
+
+#[derive(Debug)]
+pub struct SettingsUpdate {
+    pub changed_keys: Vec<String>,
+    pub view: Value,
+}
+
+pub fn update_settings(
+    config_dir: &Path,
+    changes: &BTreeMap<String, Value>,
+) -> Result<SettingsUpdate, SettingsError> {
+    if changes.is_empty() {
+        return Err(SettingsError::bad("no settings changes supplied"));
+    }
+    let path = config_dir.join("uplink.toml");
+    let mut table = read_table(&path)?;
+    if !table.contains_key("schema_version") {
+        table.insert(
+            "schema_version".into(),
+            toml::Value::Integer(i64::from(CURRENT_SCHEMA_VERSION)),
+        );
+    }
+    let mut changed_keys = Vec::new();
+    for (key, value) in changes {
+        let Some(spec) = field(key) else {
+            return Err(SettingsError::bad(format!(
+                "setting '{key}' is not editable through this API"
+            )));
+        };
+        let next = toml_for_value(spec, value)?;
+        let previous = table_value(&table, key).cloned();
+        if previous == next {
+            continue;
+        }
+        set_table_value(&mut table, key, next);
+        changed_keys.push(key.clone());
+    }
+    if changed_keys.is_empty() {
+        let report = Config::load_with_report(config_dir)
+            .map_err(|error| SettingsError::bad(format!("cannot load uplink.toml: {error}")))?;
+        let raw = read_table(&path)?;
+        return Ok(SettingsUpdate {
+            changed_keys,
+            view: build_view(config_dir, &report.config, &raw, &report.warnings),
+        });
+    }
+    let rendered = toml::to_string_pretty(&table)
+        .map_err(|error| SettingsError::internal(format!("cannot serialize settings: {error}")))?;
+    let report = Config::parse_str(&rendered)
+        .map_err(|error| SettingsError::bad(format!("settings failed validation: {error}")))?;
+    ensure_private_dir_0700(config_dir).map_err(|error| {
+        SettingsError::internal(format!("cannot prepare {}: {error}", config_dir.display()))
+    })?;
+    if path.exists() {
+        let backup = config_dir.join("uplink.toml.bak");
+        if let Ok(old) = std::fs::read(&path) {
+            write_atomic_bytes_0600(&backup, &old).map_err(|error| {
+                SettingsError::internal(format!("cannot back up {}: {error}", backup.display()))
+            })?;
+        }
+    }
+    write_atomic_bytes_0600(&path, rendered.as_bytes()).map_err(|error| {
+        SettingsError::internal(format!("cannot write {}: {error}", path.display()))
+    })?;
+    let raw = read_table(&path)?;
+    Ok(SettingsUpdate {
+        changed_keys,
+        view: build_view(config_dir, &report.config, &raw, &report.warnings),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::PathBuf;
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "chaldea-settings-{tag}-{}-{}",
+            std::process::id(),
+            crate::util::now_millis()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn updates_whitelisted_settings_atomically_preserving_unknown_keys() {
+        let dir = temp_dir("update");
+        let path = dir.join("uplink.toml");
+        let original = r#"schema_version = 1
+cluster = "old"
+
+[notify]
+ntfy_url = "http://192.0.2.10:8080/chaldea"
+unknown_future = true
+
+[openai]
+enabled = false
+"#;
+        std::fs::write(&path, original).unwrap();
+
+        let changes = BTreeMap::from([
+            ("openai.enabled".to_owned(), json!(true)),
+            (
+                "openai.hotswap.idle_unload_action".to_owned(),
+                json!("sleep"),
+            ),
+            (
+                "openai.hotswap.allowed_groups".to_owned(),
+                json!(["qwen-a", "glm-b", "qwen-a"]),
+            ),
+            (
+                "openai.hotswap.idle_unload_sleep_level".to_owned(),
+                json!("2"),
+            ),
+            ("cluster".to_owned(), json!("sparks")),
+            ("public_host".to_owned(), json!(null)),
+            ("quiet_hours.start_time".to_owned(), json!("23:15")),
+            ("ups.port".to_owned(), json!(3494)),
+            (
+                "notify.ntfy_url".to_owned(),
+                json!("https://ntfy.sh/chaldea-demo"),
+            ),
+            ("notify.token".to_owned(), json!("secret-token")),
+        ]);
+        let update = update_settings(&dir, &changes).unwrap();
+        assert_eq!(
+            update.changed_keys,
+            vec![
+                "cluster",
+                "notify.ntfy_url",
+                "notify.token",
+                "openai.enabled",
+                "openai.hotswap.allowed_groups",
+                "openai.hotswap.idle_unload_action",
+                "openai.hotswap.idle_unload_sleep_level",
+                "quiet_hours.start_time",
+                "ups.port",
+            ]
+        );
+
+        let parsed = Config::load(&dir).unwrap();
+        assert!(parsed.openai.enabled);
+        assert_eq!(parsed.openai.hotswap.idle_unload_action.as_str(), "sleep");
+        assert_eq!(
+            parsed.openai.hotswap.idle_unload_sleep_level,
+            crate::control::SleepLevel::Level2
+        );
+        assert_eq!(
+            parsed.openai.hotswap.allowed_groups,
+            vec!["qwen-a".to_owned(), "glm-b".to_owned()]
+        );
+        assert_eq!(parsed.cluster.as_deref(), Some("sparks"));
+        assert_eq!(parsed.public_host, None);
+        assert_eq!(parsed.quiet_hours.start_time, "23:15");
+        assert_eq!(parsed.ups.port, 3494);
+        assert_eq!(
+            parsed.notify.ntfy_url.as_deref(),
+            Some("https://ntfy.sh/chaldea-demo")
+        );
+        assert_eq!(parsed.notify.token.as_deref(), Some("secret-token"));
+
+        let written = std::fs::read_to_string(&path).unwrap();
+        assert!(written.contains("ntfy_url = \"https://ntfy.sh/chaldea-demo\""));
+        assert!(written.contains("token = \"secret-token\""));
+        assert!(written.contains("unknown_future = true"));
+        assert!(!written.contains("public_host"));
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        let backup = dir.join("uplink.toml.bak");
+        assert_eq!(std::fs::read_to_string(&backup).unwrap(), original);
+        assert_eq!(
+            std::fs::metadata(&backup).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+
+        // Re-applying the same values reports no changed keys and keeps the file intact.
+        let repeat = BTreeMap::from([("openai.enabled".to_owned(), json!(true))]);
+        let again = update_settings(&dir, &repeat).unwrap();
+        assert!(again.changed_keys.is_empty());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), written);
+        let view = read_settings(&dir).unwrap();
+        assert_eq!(view["restart_required"], true);
+        let groups = view["groups"].as_array().unwrap();
+        assert!(groups.iter().any(|group| group["name"] == "OpenAI Router"));
+        let view_json = serde_json::to_string(&view).unwrap();
+        assert!(!view_json.contains("https://ntfy.sh/chaldea-demo"));
+        assert!(!view_json.contains("secret-token"));
+        assert!(view_json.contains("notify.ntfy_url"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rejects_non_whitelisted_and_out_of_range_settings_without_writing() {
+        let dir = temp_dir("reject");
+        let path = dir.join("uplink.toml");
+        std::fs::write(&path, "schema_version = 1\nlisten = \"127.0.0.1:7575\"\n").unwrap();
+        let before = std::fs::read_to_string(&path).unwrap();
+        for (key, value) in [
+            ("notify.unknown", json!("secret")),
+            ("notify.ntfy_url", json!("ftp://invalid")),
+            ("openai.listen", json!("0.0.0.0:7979")),
+            ("openai.enabled", json!("yes")),
+            ("ups.port", json!(70_000)),
+            ("openai.hotswap.idle_unload_action", json!("pause")),
+            ("openai.listen", json!("not-an-address")),
+            ("quiet_hours.start_time", json!("25:00")),
+            ("listen", json!(null)),
+        ] {
+            let changes = BTreeMap::from([(key.to_owned(), value)]);
+            let error = update_settings(&dir, &changes).unwrap_err();
+            assert_eq!(error.kind, SettingsErrorKind::BadRequest, "{key}: {error}");
+        }
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), before);
+        assert!(!dir.join("uplink.toml.bak").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

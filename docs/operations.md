@@ -20,6 +20,10 @@ chaldea init
 
 # Verify config, keys, TLS, Orbit, SSH peers, RDMA links, and local vs NFS storage
 chaldea doctor
+
+# Opt-in read-only Orbit fabric diagnostics (never passes --write):
+# modes: ring (default), chain, ring,proxy, chain,proxy, ring,switch-only, chain,switch-only
+chaldea doctor --fabric ring
 ```
 
 **Storage tiers (`[catalog]` in `uplink.toml`):**

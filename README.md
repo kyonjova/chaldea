@@ -117,6 +117,19 @@ the fleet on UPS battery events; and keep every node updated safely.
   releases VMM physical backing and reloads local core files on wake without
   CUDA graph recapture. Optional `[openai.hotswap].idle_unload_action = "sleep"`
   puts idle groups to sleep instead of stopping them (requiring `--wake-on-request`).
+- **Orbit Fabric Diagnostics, v0.7.5 Metrics & Native Diffusers Ignition:**
+  `chaldea doctor --fabric [MODE]` and the opt-in doctor API run read-only
+  `flare orbit discover` / `flare orbit check` (ring or chain, proxy,
+  switch-only; never `--write`). Aurora Overview and `chaldea top` show Flare's
+  KV-page and `process_*` gauges; Ignition validation matches native Diffusers
+  `model_index.json` checkpoint classes against recipe architectures and
+  verifies per-request `timings` pass-through on the OpenAI router.
+- **Validated Settings Surface:** Admin-scoped `GET/POST /api/settings` and
+  Aurora **System → Settings** edit a grouped whitelist of `uplink.toml` keys
+  (OpenAI router/hotswap, notifications with write-only secrets, catalog paths,
+  SSH telemetry, Quiet Hours, UPS, retention) with type/range validation,
+  atomic `0600` writes plus `.bak`, restart notices, redacted responses, and
+  audit entries naming only changed keys.
 - **Unified OpenAI Router, On-Demand Hotswap, Video Generation & Gateway Sync (`[openai]`, `[[gateway_hook]]`):**
   Optional dedicated inference listener (`:7979`) serving `GET /v1/models`,
   `GET /v1/model/info`, root-level `POST /tokenize` prompt counting,
@@ -194,6 +207,9 @@ HyperFlare **`/v1/audio/*` TTS and voice-cloning proxy**. These paths have
 automated test coverage but have not yet been exercised end to end on physical
 hardware. The Helios GPU sleep/wake controls and server-side sleep flags are in
 the same automated-test-only state pending the Spark hardware pass.
+The Orbit fabric diagnostics, v0.7.5 metrics, native Diffusers Ignition probing,
+and the validated settings API have automated coverage; the physical-Spark
+fabric/native-Diffusers checklist item in `TODO.md` tracks live qualification.
 
 <p align="center">
   <img src="docs/images/chaldea-top.svg" alt="Chaldea top terminal cockpit (midnight theme)" width="100%" />

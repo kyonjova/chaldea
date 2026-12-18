@@ -547,9 +547,50 @@
 						</p>
 					{/if}
 				</div>
-			</div>
+				</div>
 
-			{@const finishEntries = Object.entries(detail?.finish_reasons ?? {}).filter(([, v]) => v > 0)}
+				{#if detail && (detail.request_kv_pages != null || detail.reserved_kv_pages != null || detail.kv_cache_usage_ratio != null || detail.process_resident_memory_bytes != null || detail.process_cpu_seconds_total != null)}
+					<div
+						class="tabular mt-3 flex flex-wrap items-center gap-x-5 gap-y-1 font-mono text-[11px]"
+						style="color: var(--c-muted)"
+					>
+						{#if detail.kv_cache_usage_ratio != null}
+							<span>KV pages <strong style="color: var(--c-text)">{(detail.kv_cache_usage_ratio * 100).toFixed(0)}%</strong></span>
+						{/if}
+						{#if detail.request_kv_pages != null}
+							<span>
+								in flight <strong style="color: var(--c-text)">{detail.request_kv_pages}</strong> pages
+								{#if detail.request_kv_tokens != null}({fmtTokens(detail.request_kv_tokens)}){/if}
+							</span>
+						{/if}
+						{#if detail.reserved_kv_pages != null}
+							<span>reserved <strong style="color: var(--c-text)">{detail.reserved_kv_pages}</strong> pages</span>
+						{/if}
+						{#if detail.cached_kv_pages_pinned != null || detail.cached_kv_pages_idle != null}
+							<span>
+								cache pinned <strong style="color: var(--c-text)">{detail.cached_kv_pages_pinned ?? 0}</strong>
+								· idle <strong style="color: var(--c-text)">{detail.cached_kv_pages_idle ?? 0}</strong>
+							</span>
+						{/if}
+						{#if detail.process_resident_memory_bytes != null}
+							<span>RSS <strong style="color: var(--c-text)">{fmtBytes(detail.process_resident_memory_bytes, 1)}</strong></span>
+						{/if}
+						{#if detail.process_virtual_memory_bytes != null}
+							<span>VSZ <strong style="color: var(--c-text)">{fmtBytes(detail.process_virtual_memory_bytes, 1)}</strong></span>
+						{/if}
+						{#if detail.process_cpu_seconds_total != null}
+							<span>CPU <strong style="color: var(--c-text)">{detail.process_cpu_seconds_total.toFixed(1)}s</strong></span>
+						{/if}
+						{#if detail.process_open_fds != null || detail.process_max_fds != null}
+							<span>
+								fds <strong style="color: var(--c-text)">{detail.process_open_fds ?? '?'}</strong>
+								/ {detail.process_max_fds ?? '?'}
+							</span>
+						{/if}
+					</div>
+				{/if}
+
+				{@const finishEntries = Object.entries(detail?.finish_reasons ?? {}).filter(([, v]) => v > 0)}
 			{@const clampEntries = Object.entries(detail?.sampling_clamps ?? {}).filter(([, v]) => v > 0)}
 			{#if finishEntries.length > 0 || clampEntries.length > 0}
 				<div

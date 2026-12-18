@@ -21,16 +21,21 @@
 	let tools = $state<ToolStatus[]>([]);
 	let checkingUpdates = $state(false);
 	let loadingDoctor = $state(false);
+	let fabricMode = $state('ring');
 	let upgradingTool = $state<string | null>(null);
 	let toolUpgradeLogs = $state<Record<string, string>>({});
 	let doctorSeq = 0;
 	let toolsSeq = 0;
 
-	async function loadDoctor(probeSsh = false) {
+	async function loadDoctor(probeSsh = false, fabric: string | null = null) {
 		const seq = ++doctorSeq;
 		loadingDoctor = true;
 		try {
-			const dData = await fetchJsonOrNull<DoctorReport>(`/api/doctor${probeSsh ? '?ssh=1' : ''}`);
+			const params = new URLSearchParams();
+			if (probeSsh) params.set('ssh', '1');
+			if (fabric) params.set('fabric', fabric);
+			const query = params.toString();
+			const dData = await fetchJsonOrNull<DoctorReport>(`/api/doctor${query ? `?${query}` : ''}`);
 			if (seq === doctorSeq && dData) {
 				doctor = dData;
 			}
@@ -103,7 +108,7 @@
 						<ShieldCheck class="h-4 w-4" />
 						Chaldea Doctor ({doctor?.host ?? 'controller'})
 					</div>
-					<div class="flex items-center gap-1.5">
+					<div class="flex flex-wrap items-center gap-1.5">
 						<button
 							type="button"
 							class="inline-flex min-h-8 items-center gap-1 rounded-lg border px-2.5 text-xs transition hover:bg-white/5"
@@ -122,6 +127,29 @@
 							onclick={() => loadDoctor(true)}
 						>
 							Probe SSH Peers
+						</button>
+						<select
+							bind:value={fabricMode}
+							aria-label="Orbit fabric check mode"
+							title="Read-only Orbit fabric check mode; Chaldea never passes --write"
+							class="min-h-8 rounded-lg border px-2 text-xs outline-none"
+							style="background: var(--c-surface); border-color: var(--c-border); color: var(--c-text)"
+						>
+							<option value="ring">Fabric: ring</option>
+							<option value="chain">Fabric: chain</option>
+							<option value="ring,proxy">Fabric: ring + proxy</option>
+							<option value="chain,proxy">Fabric: chain + proxy</option>
+							<option value="ring,switch-only">Fabric: ring switch-only</option>
+							<option value="chain,switch-only">Fabric: chain switch-only</option>
+						</select>
+						<button
+							type="button"
+							class="inline-flex min-h-8 items-center gap-1 rounded-lg border px-2.5 text-xs transition hover:bg-white/5"
+							style="border-color: var(--c-border); color: var(--c-cyan)"
+							disabled={loadingDoctor}
+							onclick={() => loadDoctor(false, fabricMode)}
+						>
+							Probe Fabric
 						</button>
 					</div>
 				</div>

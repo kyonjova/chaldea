@@ -284,7 +284,9 @@ async fn picks_least_loaded_replica_for_replicated_tp2_serving() {
                 (
                     StatusCode::OK,
                     [(header::CONTENT_TYPE, "application/json")],
-                    format!(r#"{{"replica":"{tag}"}}"#),
+                    format!(
+                        r#"{{"replica":"{tag}","timings":{{"prefill_ms":1.25,"decode_ms":2.5}}}}"#
+                    ),
                 )
             }),
         );
@@ -376,6 +378,8 @@ async fn picks_least_loaded_replica_for_replicated_tp2_serving() {
     let body = resp.into_body().collect().await.unwrap().to_bytes();
     let val: Value = serde_json::from_slice(&body).unwrap();
     assert_eq!(val["replica"], "pair-b");
+    assert_eq!(val["timings"]["prefill_ms"], 1.25);
+    assert_eq!(val["timings"]["decode_ms"], 2.5);
 
     // /v1/models deduplicates the two replicas into one entry with replicas = 2.
     let resp = router

@@ -337,6 +337,30 @@ pub struct FlareDetail {
     /// Rank zero reported `flare_sleeping == 1` (Helios GPU sleep active).
     #[serde(default)]
     pub sleeping: bool,
+    /// In-flight / reserved KV pages reported by Flare (v0.7.5+).
+    #[serde(default)]
+    pub request_kv_pages: Option<u64>,
+    #[serde(default)]
+    pub request_kv_tokens: Option<u64>,
+    #[serde(default)]
+    pub reserved_kv_pages: Option<u64>,
+    #[serde(default)]
+    pub kv_cache_usage_ratio: Option<f64>,
+    #[serde(default)]
+    pub cached_kv_pages_pinned: Option<u64>,
+    #[serde(default)]
+    pub cached_kv_pages_idle: Option<u64>,
+    /// Linux process metrics exposed by Flare's Prometheus endpoint.
+    #[serde(default)]
+    pub process_resident_memory_bytes: Option<u64>,
+    #[serde(default)]
+    pub process_virtual_memory_bytes: Option<u64>,
+    #[serde(default)]
+    pub process_cpu_seconds_total: Option<f64>,
+    #[serde(default)]
+    pub process_open_fds: Option<u64>,
+    #[serde(default)]
+    pub process_max_fds: Option<u64>,
     pub mtp_depths: Vec<MtpDepthStat>,
     pub mtp_accept_rate: Option<f64>,
     pub mean_toks_per_step: Option<f64>,
@@ -1211,6 +1235,13 @@ impl Scraper {
                 }
             }
         }
+        let gauge_u64 = |name: &str| {
+            sc.get(name)
+                .copied()
+                .filter(|value| value.is_finite() && *value >= 0.0)
+                .map(|value| value as u64)
+        };
+        let gauge_f64 = |name: &str| sc.get(name).copied().filter(|value| value.is_finite());
 
         let detail = FlareDetail {
             url: url.to_owned(),
@@ -1245,6 +1276,17 @@ impl Scraper {
                 .copied()
                 .unwrap_or(0.0),
             sleeping: sc.get("flare_sleeping").copied().unwrap_or(0.0) > 0.0,
+            request_kv_pages: gauge_u64("flare_request_kv_pages"),
+            request_kv_tokens: gauge_u64("flare_request_kv_tokens"),
+            reserved_kv_pages: gauge_u64("flare_reserved_kv_pages"),
+            kv_cache_usage_ratio: gauge_f64("flare_kv_cache_usage_ratio"),
+            cached_kv_pages_pinned: gauge_u64("flare_cached_kv_pages_pinned"),
+            cached_kv_pages_idle: gauge_u64("flare_cached_kv_pages_idle"),
+            process_resident_memory_bytes: gauge_u64("process_resident_memory_bytes"),
+            process_virtual_memory_bytes: gauge_u64("process_virtual_memory_bytes"),
+            process_cpu_seconds_total: gauge_f64("process_cpu_seconds_total"),
+            process_open_fds: gauge_u64("process_open_fds"),
+            process_max_fds: gauge_u64("process_max_fds"),
             mtp_depths,
             mtp_accept_rate: (ver_drafts > 0.0).then_some(acc_drafts / ver_drafts),
             mean_toks_per_step: (draft_rounds > 0.0).then_some(1.0 + acc_drafts / draft_rounds),
@@ -1909,10 +1951,26 @@ flare_sampling_parameter_clamped_total{parameter="top_p"} 0
                     id: "GLM-5.3".into(),
                     ..ModelMetadata::default()
                 },
-                "flare_active_requests 0\nflare_sleeping 1\n",
+                "flare_active_requests 0\nflare_sleeping 1\n\
+                 flare_request_kv_pages 12\nflare_request_kv_tokens 2048\n\
+                 flare_reserved_kv_pages 20\nflare_kv_cache_usage_ratio 0.75\n\
+                 flare_cached_kv_pages_pinned 4\nflare_cached_kv_pages_idle 3\n\
+                 process_resident_memory_bytes 123456\nprocess_virtual_memory_bytes 987654\n\
+                 process_cpu_seconds_total 90.5\nprocess_open_fds 12\nprocess_max_fds 1024\n",
                 Some(1.0),
             )
             .unwrap();
         assert!(detail.sleeping);
+        assert_eq!(detail.request_kv_pages, Some(12));
+        assert_eq!(detail.request_kv_tokens, Some(2048));
+        assert_eq!(detail.reserved_kv_pages, Some(20));
+        assert_eq!(detail.kv_cache_usage_ratio, Some(0.75));
+        assert_eq!(detail.cached_kv_pages_pinned, Some(4));
+        assert_eq!(detail.cached_kv_pages_idle, Some(3));
+        assert_eq!(detail.process_resident_memory_bytes, Some(123456));
+        assert_eq!(detail.process_virtual_memory_bytes, Some(987654));
+        assert_eq!(detail.process_cpu_seconds_total, Some(90.5));
+        assert_eq!(detail.process_open_fds, Some(12));
+        assert_eq!(detail.process_max_fds, Some(1024));
     }
 }

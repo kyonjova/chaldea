@@ -363,3 +363,47 @@ test('mock sleep and wake operations toggle group sleep state and telemetry', as
 	assert.equal(ds41f?.launch?.sleeping, false);
 	assert.equal(ds41f?.launch?.sleep_level, null);
 });
+
+test('mock settings endpoint exposes grouped schema and validates updates', async () => {
+	const getRes = await handleMockApi(fakeEvent('GET', 'settings'), 'settings');
+	assert.equal(getRes.status, 200);
+	const view = (await getRes.json()) as {
+		settings_path: string;
+		restart_required: boolean;
+		groups: { name: string; fields: { key: string; value: unknown }[] }[];
+	};
+	assert.equal(view.restart_required, true);
+	assert.ok(view.groups.some((g) => g.name === 'Hotswap & Idle'));
+	const hotswap = view.groups.find((g) => g.name === 'Hotswap & Idle');
+	const action = hotswap?.fields.find((f) => f.key === 'openai.hotswap.idle_unload_action');
+	assert.equal(action?.value, 'stop');
+
+	const bad = await handleMockApi(
+		fakeEvent('POST', 'settings', { changes: { 'notify.unknown': 'secret' } }),
+		'settings'
+	);
+	assert.equal(bad.status, 400);
+
+	const update = await handleMockApi(
+		fakeEvent('POST', 'settings', {
+			changes: {
+				'openai.hotswap.idle_unload_action': 'sleep',
+				'openai.hotswap.allowed_groups': ['qwen-a', 'glm-b']
+			}
+		}),
+		'settings'
+	);
+	assert.equal(update.status, 200);
+	const updated = (await update.json()) as { changed_keys: string[] };
+	assert.deepEqual(updated.changed_keys, [
+		'openai.hotswap.allowed_groups',
+		'openai.hotswap.idle_unload_action'
+	]);
+	const afterRes = await handleMockApi(fakeEvent('GET', 'settings'), 'settings');
+	const after = (await afterRes.json()) as typeof view;
+	const afterHotswap = after.groups.find((g) => g.name === 'Hotswap & Idle');
+	assert.equal(
+		afterHotswap?.fields.find((f) => f.key === 'openai.hotswap.idle_unload_action')?.value,
+		'sleep'
+	);
+});

@@ -10,6 +10,7 @@
 	import QuietHoursPanel from '$lib/components/system/QuietHoursPanel.svelte';
 	import DoctorToolsPanel from '$lib/components/system/DoctorToolsPanel.svelte';
 	import AuditConfigPanel from '$lib/components/system/AuditConfigPanel.svelte';
+	import SettingsPanel from '$lib/components/system/SettingsPanel.svelte';
 
 	let fleetStripNodes = $derived.by(() => {
 		const nodes = cluster.sample?.nodes ?? {};
@@ -30,15 +31,16 @@
 			}));
 	});
 
-	let tab = $state<'maintenance' | 'quiet-hours' | 'doctor' | 'audit'>('maintenance');
+	let tab = $state<'maintenance' | 'quiet-hours' | 'doctor' | 'audit' | 'settings'>('maintenance');
 	let visited = $state({
 		'quiet-hours': false,
 		doctor: false,
-		audit: false
+		audit: false,
+		settings: false
 	});
 	let qhStatus = $state<QuietHoursStatus | null>(null);
 
-	function selectTab(next: 'maintenance' | 'quiet-hours' | 'doctor' | 'audit') {
+	function selectTab(next: 'maintenance' | 'quiet-hours' | 'doctor' | 'audit' | 'settings') {
 		tab = next;
 		if (next !== 'maintenance') visited[next] = true;
 	}
@@ -115,6 +117,17 @@
 			>
 				Audit &amp; Config
 			</button>
+			<button
+				type="button"
+				class="rounded-lg px-3 py-1.5 font-semibold transition"
+				style="
+					background: {tab === 'settings' ? 'var(--c-surface-alt)' : 'transparent'};
+					color: {tab === 'settings' ? 'var(--c-accent)' : 'var(--c-muted)'};
+				"
+				onclick={() => selectTab('settings')}
+			>
+				Settings
+			</button>
 		</div>
 	</div>
 
@@ -184,6 +197,11 @@
 	{#if visited.audit}
 		<div class={tab === 'audit' ? 'space-y-4 sm:space-y-5' : 'hidden'}>
 			<AuditConfigPanel active={tab === 'audit'} />
+		</div>
+	{/if}
+	{#if visited.settings}
+		<div class={tab === 'settings' ? 'space-y-4 sm:space-y-5' : 'hidden'}>
+			<SettingsPanel active={tab === 'settings'} />
 		</div>
 	{/if}
 </div>

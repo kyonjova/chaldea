@@ -170,6 +170,17 @@ export interface FlareDetail {
 	host_cache_mem_bytes: number;
 	host_cache_disk_bytes: number;
 	sleeping?: boolean;
+	request_kv_pages?: number | null;
+	request_kv_tokens?: number | null;
+	reserved_kv_pages?: number | null;
+	kv_cache_usage_ratio?: number | null;
+	cached_kv_pages_pinned?: number | null;
+	cached_kv_pages_idle?: number | null;
+	process_resident_memory_bytes?: number | null;
+	process_virtual_memory_bytes?: number | null;
+	process_cpu_seconds_total?: number | null;
+	process_open_fds?: number | null;
+	process_max_fds?: number | null;
 	mtp_depths?: MtpDepthStat[];
 	speculative_draft_tokens?: number | null;
 	swapped_requests?: number;
@@ -1148,6 +1159,7 @@ export interface HfProbeSummary {
 	resolved_sha?: string | null;
 	model_type?: string | null;
 	architectures?: string[];
+	pipeline_class?: string | null;
 	weight_bytes?: number | null;
 	error?: string | null;
 }
