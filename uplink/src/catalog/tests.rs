@@ -1,6 +1,119 @@
 use super::*;
 
 #[test]
+fn core_local_status_compares_remote_branch_commit_and_reads_hf_metadata() {
+    let sidecar = |revision: &str, commit: Option<&str>| DownloadSidecar {
+        repository: "org/demo-FLARE".into(),
+        revision: revision.into(),
+        commit: commit.map(str::to_owned),
+        source: Some("main".into()),
+        downloaded_at: 1,
+    };
+    let old_commit = "1111111111111111111111111111111111111111";
+    let new_commit = "2222222222222222222222222222222222222222";
+
+    assert_eq!(
+        classify_core_local_status(None, "gb10", new_commit, None),
+        "present_unverified"
+    );
+    assert_eq!(
+        classify_core_local_status(
+            Some(&sidecar("gb10", Some(old_commit))),
+            "gb10",
+            new_commit,
+            None
+        ),
+        "update_available"
+    );
+    assert_eq!(
+        classify_core_local_status(
+            Some(&sidecar("gb10", Some(new_commit))),
+            "gb10",
+            new_commit,
+            None
+        ),
+        "up_to_date"
+    );
+    // Legacy branch-only sidecars still use commit hashes from HF local-dir metadata.
+    assert_eq!(
+        classify_core_local_status(
+            Some(&sidecar("gb10", None)),
+            "gb10",
+            new_commit,
+            Some(old_commit)
+        ),
+        "update_available"
+    );
+    assert_eq!(
+        classify_core_local_status(
+            Some(&sidecar("gb10", None)),
+            "gb10",
+            new_commit,
+            Some(new_commit)
+        ),
+        "up_to_date"
+    );
+    // Without any commit hash, a branch-name match keeps the legacy up-to-date behavior.
+    assert_eq!(
+        classify_core_local_status(Some(&sidecar("gb10", None)), "gb10", new_commit, None),
+        "up_to_date"
+    );
+    assert_eq!(
+        classify_core_local_status(Some(&sidecar("gb202", None)), "gb10", new_commit, None),
+        "update_available"
+    );
+    assert_eq!(
+        classify_core_local_status(Some(&sidecar(new_commit, None)), "gb10", new_commit, None),
+        "up_to_date"
+    );
+
+    let root = std::env::temp_dir().join(format!(
+        "chaldea-core-status-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let _ = std::fs::remove_dir_all(&root);
+    let core_dir = root.join("Demo-FLARE--gb10");
+    let meta_dir = core_dir.join(".cache/huggingface/download");
+    std::fs::create_dir_all(&meta_dir).unwrap();
+    std::fs::write(
+        meta_dir.join("config.json.metadata"),
+        format!("{old_commit}\netag\n1712345678.0\n"),
+    )
+    .unwrap();
+    assert_eq!(read_local_hf_commit(&core_dir).as_deref(), Some(old_commit));
+    assert_eq!(
+        core_variant_local_status(&core_dir, "gb10", new_commit),
+        "present_unverified",
+        "metadata alone without a sidecar stays unverified"
+    );
+    std::fs::write(
+        core_dir.join(SIDECAR_FILE),
+        serde_json::to_string(&sidecar("gb10", None)).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        core_variant_local_status(&core_dir, "gb10", new_commit),
+        "update_available"
+    );
+    // Once the sidecar stores the resolved commit, it takes precedence over (possibly stale)
+    // first-file local metadata.
+    std::fs::write(
+        core_dir.join(SIDECAR_FILE),
+        serde_json::to_string(&sidecar("gb10", Some(new_commit))).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        core_variant_local_status(&core_dir, "gb10", new_commit),
+        "up_to_date"
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
 fn parses_real_upstream_recipe_patterns_and_diffs_forks() {
     let mut qwen_files = BTreeMap::new();
     qwen_files.insert(

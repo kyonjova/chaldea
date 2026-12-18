@@ -448,7 +448,7 @@ export function buildMockCatalogCores() {
 						dir_name: 'GLM-5.3-Flash-FLARE--gb10-tp2',
 						flare_command: 'flare download JMNI-Labs/GLM-5.3-Flash-FLARE --revision gb10-tp2',
 						hf_command: 'hf download JMNI-Labs/GLM-5.3-Flash-FLARE --revision gb10-tp2',
-						local_status: 'not_downloaded',
+						local_status: 'update_available',
 						cached_on_nodes: []
 					}
 				]

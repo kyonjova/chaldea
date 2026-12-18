@@ -1,6 +1,7 @@
 <script lang="ts">
-	import { Download, ExternalLink, Search, Trash2 } from '@lucide/svelte';
+	import { ArrowUpCircle, Download, ExternalLink, Search, Trash2 } from '@lucide/svelte';
 	import StatusBadge from '$lib/components/StatusBadge.svelte';
+	import { coreCardTone, coreLocalStatusLabel, corePrimaryAction } from '$lib/coreStatus';
 	import { fmtBytes } from '$lib/format';
 	import { hfRepoUrl } from '$lib/hf';
 	import type { CoreCatalogResponse } from '$lib/types';
@@ -78,12 +79,16 @@
 
 			<div class="grid min-w-0 gap-2 sm:grid-cols-2">
 				{#each repo.variants as v (v.revision)}
+					{@const tone = coreCardTone(v)}
+					{@const primaryAction = corePrimaryAction(v)}
 					<div
 						class="flex min-w-0 flex-col justify-between gap-2 overflow-hidden rounded-xl border p-3 text-xs"
 						style="
 							background: var(--c-bg);
-							border-color: {v.matches_cluster
-							? 'color-mix(in srgb, var(--c-ok) 40%, transparent)'
+							border-color: {tone === 'ok'
+							? 'color-mix(in srgb, var(--c-ok) 55%, transparent)'
+							: tone === 'amber'
+							? 'color-mix(in srgb, var(--c-amber) 60%, transparent)'
 							: 'color-mix(in srgb, var(--c-border) 35%, transparent)'};
 						"
 					>
@@ -112,30 +117,57 @@
 									Cached on: {v.cached_on_nodes.join(', ')}
 								</div>
 							{:else}
-								<div class="text-[11px]" style="color: var(--c-muted)">
-									Local status: {v.local_status}
+								<div
+									class="text-[11px]"
+									style="color: {tone === 'ok'
+										? 'var(--c-ok)'
+										: tone === 'amber'
+											? 'var(--c-amber)'
+											: 'var(--c-muted)'}"
+								>
+									Local status: {coreLocalStatusLabel(v.local_status)}
 								</div>
 							{/if}
 						</div>
 
 						<div class="flex flex-wrap gap-1.5">
-							<button
-								type="button"
-								class="inline-flex min-h-8 items-center gap-1 rounded-lg px-2.5 text-[11px] font-semibold transition hover:brightness-110"
-								style="background: var(--c-accent); color: var(--c-bg)"
-								onclick={() =>
-									onDownload({
-										repository: repo.repository,
-										revision: v.revision,
-										mode: 'hf',
-										target: 'cores',
-										dir_name: v.dir_name
-									})}
-							>
-								<Download class="h-3 w-3" />
-								Download
-							</button>
-							{#if v.local_status === 'up_to_date'}
+							{#if primaryAction === 'update'}
+								<button
+									type="button"
+									class="inline-flex min-h-8 items-center gap-1 rounded-lg px-2.5 text-[11px] font-semibold transition hover:brightness-110"
+									style="background: var(--c-amber); color: var(--c-bg)"
+									title="Download the newer commit on {v.revision}"
+									onclick={() =>
+										onDownload({
+											repository: repo.repository,
+											revision: v.revision,
+											mode: 'hf',
+											target: 'cores',
+											dir_name: v.dir_name
+										})}
+								>
+									<ArrowUpCircle class="h-3 w-3" />
+									Update
+								</button>
+							{:else if primaryAction === 'download'}
+								<button
+									type="button"
+									class="inline-flex min-h-8 items-center gap-1 rounded-lg px-2.5 text-[11px] font-semibold transition hover:brightness-110"
+									style="background: var(--c-accent); color: var(--c-bg)"
+									onclick={() =>
+										onDownload({
+											repository: repo.repository,
+											revision: v.revision,
+											mode: 'hf',
+											target: 'cores',
+											dir_name: v.dir_name
+										})}
+								>
+									<Download class="h-3 w-3" />
+									Download
+								</button>
+							{/if}
+							{#if v.local_status !== 'not_downloaded'}
 								<button
 									type="button"
 									class="inline-flex min-h-8 items-center gap-1 rounded-lg border px-2.5 text-[11px] transition hover:bg-white/5"

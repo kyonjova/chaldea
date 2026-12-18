@@ -569,9 +569,15 @@ pub(super) async fn run_download_job(
     }
 
     if state == DownloadState::Succeeded && job.mode == DownloadMode::Hf {
+        let target_dir = job.target_dir.clone();
+        let commit = tokio::task::spawn_blocking(move || read_local_hf_commit(&target_dir))
+            .await
+            .ok()
+            .flatten();
         let sidecar = DownloadSidecar {
             repository: job.repository.clone(),
             revision: job.revision.clone(),
+            commit,
             source: job.source.clone(),
             downloaded_at: now_millis(),
         };

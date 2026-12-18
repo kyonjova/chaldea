@@ -117,6 +117,9 @@ pub struct CatalogResponse {
 pub(super) struct DownloadSidecar {
     pub(super) repository: String,
     pub(super) revision: String,
+    /// Resolved commit hash of the downloaded snapshot, read from HF's local-dir metadata.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) commit: Option<String>,
     #[serde(default)]
     pub(super) source: Option<String>,
     pub(super) downloaded_at: u64,

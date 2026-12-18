@@ -178,7 +178,7 @@ Fleet Maintenance + Doctor/Tools/Audit/Config, and `Dockerfile` +
 - [x] **Fleet HyperFlare Update Logs Auto-Hide (5 min) (`FlareUpdatePanel.svelte`):**
       Auto-collapse/hide finished `JOB #N LOGS` panes 5 minutes after
       `finished_at` (with `Show Logs` / `Clear` toggle matching OS Maintenance).
-- [ ] **Catalog FLARE Core Downloaded State & Update Button (`catalog/+page.svelte`, `catalog/cores.rs`):**
+- [x] **Catalog FLARE Core Downloaded State & Update Button (`catalog/+page.svelte`, `catalog/cores.rs`):**
       Render downloaded FLARE core variant cards with a green border when
       `up_to_date` (avoiding redundant primary `Download` CTA), check remote HF
       branch SHA against local revision, and show an amber border + `Update`

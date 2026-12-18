@@ -71,7 +71,8 @@ use self::cores::{classify_core_branch, core_dir_name, format_diffusion_export_c
 use self::downloads::{audit_catalog, is_valid_dir_name, is_valid_hf_repo, is_valid_revision};
 use self::inventory::{
     DirWalkCap, DirWalkStats, compute_dir_fingerprint, default_dir_name, file_sha256_hex,
-    looks_like_flare_core_repo, read_sidecar, scan_dir_stats, scan_local_dirs,
+    looks_like_flare_core_repo, read_local_hf_commit, read_sidecar, scan_dir_stats,
+    scan_local_dirs,
 };
 use self::recipes::{fetch_text, format_hf_command, recipe_modality_index};
 use self::trust::{check_dir_unused_by_running_groups, parse_publisher_json};
@@ -84,9 +85,10 @@ use self::types::{
 
 #[cfg(test)]
 use self::cores::{
-    apply_recipe_modality, detect_cluster_hardware, evaluate_branch_compat,
-    extract_per_node_mem_bytes, extract_readme_run_recommendations, infer_core_repo_modality,
-    infer_recommended_tp, parse_hf_link,
+    apply_recipe_modality, classify_core_local_status, core_variant_local_status,
+    detect_cluster_hardware, evaluate_branch_compat, extract_per_node_mem_bytes,
+    extract_readme_run_recommendations, infer_core_repo_modality, infer_recommended_tp,
+    parse_hf_link,
 };
 #[cfg(test)]
 use self::inventory::{OrbitMatrixRow, analyze_orbit_consistency, compute_orbit_shard_fingerprint};

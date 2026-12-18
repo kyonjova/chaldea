@@ -183,6 +183,60 @@ pub(super) fn read_sidecar(dir: &Path) -> Option<DownloadSidecar> {
     serde_json::from_str(&text).ok()
 }
 
+/// Read the commit hash recorded by `hf download --local-dir` in
+/// `.cache/huggingface/download/**/*.metadata`. Bounded to a small entry/depth budget so a
+/// large download cache cannot turn a status check into a full-tree scan.
+pub(super) fn read_local_hf_commit(dir: &Path) -> Option<String> {
+    const MAX_ENTRIES: usize = 512;
+    const MAX_DEPTH: usize = 4;
+    let download_dir = dir.join(".cache/huggingface/download");
+    if !fs::symlink_metadata(&download_dir).is_ok_and(|m| m.is_dir() && !m.file_type().is_symlink())
+    {
+        return None;
+    }
+    let mut stack = vec![(download_dir, 0usize)];
+    let mut visited = 0usize;
+    while let Some((cur, depth)) = stack.pop() {
+        let Ok(entries) = fs::read_dir(&cur) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            visited += 1;
+            if visited > MAX_ENTRIES {
+                return None;
+            }
+            let path = entry.path();
+            let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            let Ok(meta) = fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if meta.file_type().is_symlink() {
+                continue;
+            }
+            if meta.is_dir() {
+                if depth < MAX_DEPTH {
+                    stack.push((path, depth + 1));
+                }
+                continue;
+            }
+            if !meta.is_file() || !name.ends_with(".metadata") {
+                continue;
+            }
+            let Some((bytes, _)) = read_bounded_file(&path, 128) else {
+                continue;
+            };
+            let text = String::from_utf8_lossy(&bytes);
+            let commit = text.lines().next().unwrap_or("").trim();
+            if (7..=64).contains(&commit.len()) && commit.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return Some(commit.to_ascii_lowercase());
+            }
+        }
+    }
+    None
+}
+
 pub(super) fn scan_local_dirs(models_dir: &Path) -> Vec<LocalModelDir> {
     let Ok(entries) = fs::read_dir(models_dir) else {
         return Vec::new();
