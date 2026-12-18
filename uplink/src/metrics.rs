@@ -86,6 +86,9 @@ struct GroupHistory {
     running: bool,
     /// Rank zero's server answers its metrics endpoint.
     serving: bool,
+    /// Rank zero's Helios server is in GPU sleep.
+    sleeping: bool,
+    sleep_level: Option<u8>,
     uptime_seconds: u64,
     ranks: Vec<RankState>,
     /// Recent counters with their read times, for the rate window.
@@ -132,6 +135,7 @@ fn default_group_models_schema() -> u32 {
 pub struct RunningGroupActivity {
     pub group: String,
     pub serving: bool,
+    pub sleeping: bool,
     pub active_requests: u64,
     pub pending_requests: u64,
     pub started_elapsed: Duration,
@@ -190,12 +194,24 @@ pub struct NodePoint {
     pub temperature: Option<u32>,
 }
 
+/// Memory model reported for a node. `Unknown` is used until a GPU sample is observed
+/// (including reachable nodes with `gpus: []`); sleep guards must treat it conservatively.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MemoryKind {
+    #[default]
+    Unknown,
+    Unified,
+    Device,
+}
+
 struct NodeHistory {
     reachable: bool,
     error: Option<String>,
     /// `unified` when the node's GPUs share host memory (GB10): `memory_total` and
     /// `memory_free` are then the host's RAM. Otherwise `device`: the GPUs' own memory, summed.
-    memory_kind: &'static str,
+    /// `unknown` until a GPU sample establishes the memory model.
+    memory_kind: MemoryKind,
     gpus: Vec<GpuReading>,
     points: VecDeque<NodePoint>,
 }
@@ -364,6 +380,8 @@ impl GroupHistory {
             model: None,
             running: true,
             serving: false,
+            sleeping: false,
+            sleep_level: None,
             uptime_seconds: 0,
             ranks: Vec::new(),
             window: VecDeque::new(),
@@ -380,6 +398,10 @@ impl GroupHistory {
         if now_inst > self.last_activity {
             self.last_activity = now_inst;
         }
+    }
+
+    fn is_sleeping(&self) -> bool {
+        self.sleeping || self.detail.as_ref().is_some_and(|detail| detail.sleeping)
     }
 
     fn clear_stale_meta_if_model_changed(&mut self) {
@@ -463,6 +485,8 @@ impl GroupHistory {
             "model": self.model,
             "running": self.running,
             "serving": self.serving,
+            "sleeping": self.is_sleeping(),
+            "sleep_level": self.sleep_level,
             "uptime_seconds": self.uptime_seconds,
             "ranks": self.ranks,
             "latest": self.points.back(),
@@ -673,6 +697,8 @@ impl Inner {
                 }
                 history.running = false;
                 history.serving = false;
+                history.sleeping = false;
+                history.sleep_level = None;
                 history.ranks.clear();
                 history.detail = None;
             }
@@ -705,6 +731,11 @@ impl Inner {
             }
             ranks.sort_by_key(|rank| rank.rank);
             history.running = true;
+            let (sleeping, sleep_level) = rank_zero
+                .map(|group| (group.sleeping, group.sleep_level))
+                .unwrap_or((any.sleeping, any.sleep_level));
+            history.sleeping = sleeping;
+            history.sleep_level = sleep_level;
             if let Some(rz) = rank_zero {
                 history.model = rz.model.clone().or_else(|| any.model.clone());
                 history.clear_stale_meta_if_model_changed();
@@ -795,7 +826,7 @@ impl Inner {
             let history = self.nodes.entry(node.name.clone()).or_insert(NodeHistory {
                 reachable: false,
                 error: None,
-                memory_kind: "device",
+                memory_kind: MemoryKind::Unknown,
                 gpus: Vec::new(),
                 points: VecDeque::new(),
             });
@@ -843,7 +874,11 @@ impl Inner {
                 gpu.integrated
                     .unwrap_or(matches!(gpu.revision.as_str(), "gb10" | "gb10b" | "ga10b"))
             });
-            history.memory_kind = if unified { "unified" } else { "device" };
+            history.memory_kind = if unified {
+                MemoryKind::Unified
+            } else {
+                MemoryKind::Device
+            };
             let (memory_total, memory_free) = if unified {
                 // Every GPU of the node reports the same host memory.
                 (node.gpus[0].memory_total, node.gpus[0].memory_free)
@@ -1168,6 +1203,7 @@ impl Store {
                 RunningGroupActivity {
                     group: name.clone(),
                     serving: g.serving,
+                    sleeping: g.is_sleeping(),
                     active_requests,
                     pending_requests,
                     started_elapsed: now_inst.saturating_duration_since(g.started_at),
@@ -1515,6 +1551,18 @@ impl Store {
             .collect();
         out.sort_by(|a, b| a.model.cmp(&b.model).then_with(|| a.group.cmp(&b.group)));
         out
+    }
+
+    /// Memory model reported for a node (`unified` for GB10-style shared DRAM, `device` for
+    /// discrete GPU memory, `unknown` before a GPU sample establishes it).
+    pub fn node_memory_kind(&self, node: &str) -> MemoryKind {
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner
+            .nodes
+            .iter()
+            .find(|(name, _)| name.eq_ignore_ascii_case(node))
+            .map(|(_, history)| history.memory_kind)
+            .unwrap_or(MemoryKind::Unknown)
     }
 
     /// Last-seen `(model_id, Option<ModelMetadata>)` for groups in `allowed` that this store or
@@ -1909,6 +1957,19 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn node_without_gpu_samples_reports_unknown_memory_kind() {
+        let store = Store::new();
+        let sample = serde_json::from_str(
+            r#"{"cluster":"sparks","at":1,"nodes":[{"name":"spark-0","reachable":true,"error":null,"gpus":[],"groups":[]}]}"#,
+        )
+        .unwrap();
+        store.ingest(&sample);
+        assert_eq!(store.live()["nodes"]["spark-0"]["memory_kind"], "unknown");
+        assert_eq!(store.node_memory_kind("spark-0"), MemoryKind::Unknown);
+        assert_eq!(store.node_memory_kind("never-sampled"), MemoryKind::Unknown);
+    }
+
+    #[test]
     fn a_gb10_node_reports_host_memory_and_its_gpu_readings() {
         let store = recorded();
         let live = store.live();
@@ -2273,6 +2334,8 @@ pub(crate) mod tests {
                     name: "qwen38".into(),
                     rank: 0,
                     running: true,
+                    sleeping: false,
+                    sleep_level: None,
                     exit: None,
                     uptime_seconds: 12,
                     metrics_at: Some(10_000),
@@ -2360,6 +2423,8 @@ pub(crate) mod tests {
                     name: "grp".into(),
                     rank: 0,
                     running: true,
+                    sleeping: false,
+                    sleep_level: None,
                     exit: None,
                     uptime_seconds: 10,
                     metrics_at: Some(at),

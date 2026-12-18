@@ -1,24 +1,101 @@
-import type { BenchmarkCatalog, BenchmarkRun, ServiceStatus } from '$lib/types';
+import type {
+	BenchmarkCatalog,
+	BenchmarkRun,
+	FlareUpdateSettings,
+	QuietHoursConfig,
+	ServiceStatus
+} from '$lib/types';
 
 export const BENCH_CATALOG: BenchmarkCatalog = {
 	profiles: ['quick', 'c1', 'standard', 'full'],
 	thinking_modes: ['auto64', 'uncap', 'no-think'],
 	agg_modes: ['overlap', 'sustained'],
 	suites: [
-		{ id: 'all', category: 'perf', description: 'Core performance sweep (smoke, prefill, decode, mixed)', aliases: [] },
-		{ id: 'smoke', category: 'perf', description: 'Fast endpoint, streaming, hygiene & protocol sanity check (15 checks)', aliases: [] },
-		{ id: 'prefill', category: 'perf', description: 'Cold-prefill scaling, prefix-cache speedup & deep-context decode', aliases: [] },
-		{ id: 'decode', category: 'perf', description: 'Multi-domain concurrency decode sweep', aliases: [] },
-		{ id: 'mixed', category: 'perf', description: 'Deterministic replayable mixed-traffic session benchmark', aliases: [] },
-		{ id: 'speed-bench', category: 'specdec', description: 'NVIDIA SPEED-Bench Qualitative (11 domains, multi-turn τ / MTP% / decode tok/s)', aliases: ['speedbench'] },
-		{ id: 'speed-bench-throughput', category: 'specdec', description: 'NVIDIA SPEED-Bench Throughput (ISL 1K–100K × entropy × concurrency sweep)', aliases: ['speed-tp'] },
-		{ id: 'tetris', category: 'coding', description: 'One-shot unbounded Tetris HTML/Canvas/Web Audio coding benchmark', aliases: [] },
-		{ id: 'hotel', category: 'eval', description: '100-room RGB cycling lights reasoning consistency eval (expected: 48)', aliases: ['lights'] },
-		{ id: 'estonia', category: 'eval', description: 'Long-context (~700K char) Estonia vendor-chain reasoning eval', aliases: [] },
-		{ id: 'estonia-long', category: 'eval', description: 'Estonia long-context eval with high reasoning effort', aliases: [] },
-		{ id: 'lavd', category: 'eval', description: '167-row CSV ticket ledger context-consistency & arithmetic eval', aliases: [] },
-		{ id: 'needle-checksum', category: 'eval', description: '8K-token synthetic needle dataset via tool call (expected: 3332)', aliases: ['needle'] },
-		{ id: 'tool-eval', category: 'agentic', description: 'Multi-turn tool-calling benchmark (92 scenarios)', aliases: ['tool-eval-bench'] }
+		{
+			id: 'all',
+			category: 'perf',
+			description: 'Core performance sweep (smoke, prefill, decode, mixed)',
+			aliases: []
+		},
+		{
+			id: 'smoke',
+			category: 'perf',
+			description: 'Fast endpoint, streaming, hygiene & protocol sanity check (15 checks)',
+			aliases: []
+		},
+		{
+			id: 'prefill',
+			category: 'perf',
+			description: 'Cold-prefill scaling, prefix-cache speedup & deep-context decode',
+			aliases: []
+		},
+		{
+			id: 'decode',
+			category: 'perf',
+			description: 'Multi-domain concurrency decode sweep',
+			aliases: []
+		},
+		{
+			id: 'mixed',
+			category: 'perf',
+			description: 'Deterministic replayable mixed-traffic session benchmark',
+			aliases: []
+		},
+		{
+			id: 'speed-bench',
+			category: 'specdec',
+			description:
+				'NVIDIA SPEED-Bench Qualitative (11 domains, multi-turn τ / MTP% / decode tok/s)',
+			aliases: ['speedbench']
+		},
+		{
+			id: 'speed-bench-throughput',
+			category: 'specdec',
+			description: 'NVIDIA SPEED-Bench Throughput (ISL 1K–100K × entropy × concurrency sweep)',
+			aliases: ['speed-tp']
+		},
+		{
+			id: 'tetris',
+			category: 'coding',
+			description: 'One-shot unbounded Tetris HTML/Canvas/Web Audio coding benchmark',
+			aliases: []
+		},
+		{
+			id: 'hotel',
+			category: 'eval',
+			description: '100-room RGB cycling lights reasoning consistency eval (expected: 48)',
+			aliases: ['lights']
+		},
+		{
+			id: 'estonia',
+			category: 'eval',
+			description: 'Long-context (~700K char) Estonia vendor-chain reasoning eval',
+			aliases: []
+		},
+		{
+			id: 'estonia-long',
+			category: 'eval',
+			description: 'Estonia long-context eval with high reasoning effort',
+			aliases: []
+		},
+		{
+			id: 'lavd',
+			category: 'eval',
+			description: '167-row CSV ticket ledger context-consistency & arithmetic eval',
+			aliases: []
+		},
+		{
+			id: 'needle-checksum',
+			category: 'eval',
+			description: '8K-token synthetic needle dataset via tool call (expected: 3332)',
+			aliases: ['needle']
+		},
+		{
+			id: 'tool-eval',
+			category: 'agentic',
+			description: 'Multi-turn tool-calling benchmark (92 scenarios)',
+			aliases: ['tool-eval-bench']
+		}
 	]
 };
 
@@ -38,13 +115,15 @@ export interface MockGroupDef {
 	maxModelLen: number;
 	baseGenTps: number;
 	basePrefillTps: number;
+	modality?: string;
+	outputModalities?: string[];
 }
 
 export const GROUP_DEFS: MockGroupDef[] = [
 	{
 		name: 'ds41f',
 		model: 'DeepSeek-V4.1-Flash-1017',
-		core: '/home/operator/flare-cores/DeepSeek-V4.1-Flash-1017-FLARE',
+		core: '/home/operator/hyperflare/flare-cores/DeepSeek-V4.1-Flash-1017-FLARE',
 		nodes: ['spark-0', 'spark-1', 'spark-2', 'spark-3'],
 		port: 7777,
 		memUsedGib: 98.4,
@@ -58,7 +137,7 @@ export const GROUP_DEFS: MockGroupDef[] = [
 	{
 		name: 'qwen38-tp4',
 		model: 'Qwen3.8-235B-A22B-Instruct',
-		core: '/home/operator/flare-cores/Qwen3.8-235B-FLARE',
+		core: '/home/operator/hyperflare/flare-cores/Qwen3.8-235B-FLARE',
 		nodes: ['spark-0', 'spark-1', 'spark-2', 'spark-3'],
 		port: 7777,
 		memUsedGib: 89.2,
@@ -72,7 +151,7 @@ export const GROUP_DEFS: MockGroupDef[] = [
 	{
 		name: 'glm53f-tp2',
 		model: 'GLM-5.3-Flash',
-		core: '/home/operator/flare-cores/GLM-5.3-Flash-FLARE',
+		core: '/home/operator/hyperflare/flare-cores/GLM-5.3-Flash-FLARE',
 		nodes: ['spark-2', 'spark-3'],
 		port: 7778,
 		memUsedGib: 62.5,
@@ -82,6 +161,22 @@ export const GROUP_DEFS: MockGroupDef[] = [
 		maxModelLen: 65_536,
 		baseGenTps: 118.2,
 		basePrefillTps: 3420
+	},
+	{
+		name: 'qwen-tts',
+		model: 'Qwen3-TTS',
+		core: '/home/operator/hyperflare/flare-cores/Qwen3-TTS-FLARE',
+		nodes: ['spark-0'],
+		port: 7779,
+		memUsedGib: 22.4,
+		hasEngram: false,
+		hasKvCodec: false,
+		kvTotalTokens: 65_536,
+		maxModelLen: 8192,
+		baseGenTps: 64,
+		basePrefillTps: 900,
+		modality: 'text->audio',
+		outputModalities: ['audio']
 	}
 ];
 
@@ -238,27 +333,27 @@ export function buildMockCatalogInventory() {
 			]
 		},
 		local_cores_dir: {
-			path: '/home/operator/flare-cores',
+			path: '/home/operator/hyperflare/flare-cores',
 			items: [
 				{
 					dir_name: 'DeepSeek-V4.1-Flash-1017-FLARE',
-					path: '/home/operator/flare-cores/DeepSeek-V4.1-Flash-1017-FLARE',
+					path: '/home/operator/hyperflare/flare-cores/DeepSeek-V4.1-Flash-1017-FLARE',
 					bytes: Math.round(483 * GIB),
 					kind: 'flare_core',
 					repository: 'local-inference-lab/DeepSeek-V4.1-Flash-1017-FLARE',
 					revision: 'gb10',
 					promotable_core_path:
-						'/home/operator/flare-cores/DeepSeek-V4.1-Flash-1017-FLARE/model.safetensors'
+						'/home/operator/hyperflare/flare-cores/DeepSeek-V4.1-Flash-1017-FLARE/model.safetensors'
 				},
 				{
 					dir_name: 'Qwen3.8-235B-FLARE',
-					path: '/home/operator/flare-cores/Qwen3.8-235B-FLARE',
+					path: '/home/operator/hyperflare/flare-cores/Qwen3.8-235B-FLARE',
 					bytes: Math.round(218 * GIB),
 					kind: 'flare_core',
 					repository: 'local-inference-lab/Qwen3.8-235B-FLARE',
 					revision: 'gb10-tp4',
 					promotable_core_path:
-						'/home/operator/flare-cores/Qwen3.8-235B-FLARE/model.safetensors'
+						'/home/operator/hyperflare/flare-cores/Qwen3.8-235B-FLARE/model.safetensors'
 				}
 			]
 		},
@@ -326,7 +421,8 @@ export function buildMockCatalogRecipes() {
 				source_kind: 'main',
 				source_name: 'hyperflare-recipes/main',
 				dir_name: 'DeepSeek-V4.1-Flash',
-				hf_command: 'hf download deepseek-ai/DeepSeek-V4.1-Flash --local-dir /mnt/models/DeepSeek-V4.1-Flash',
+				hf_command:
+					'hf download deepseek-ai/DeepSeek-V4.1-Flash --local-dir /mnt/models/DeepSeek-V4.1-Flash',
 				local_status: 'up_to_date'
 			},
 			{
@@ -343,7 +439,8 @@ export function buildMockCatalogRecipes() {
 				source_kind: 'fork_override',
 				source_name: 'custom-fork/sparks',
 				dir_name: 'Qwen3.8-235B-A22B-Instruct',
-				hf_command: 'hf download Qwen/Qwen3.8-235B-A22B-Instruct --local-dir /mnt/models/Qwen3.8-235B-A22B-Instruct',
+				hf_command:
+					'hf download Qwen/Qwen3.8-235B-A22B-Instruct --local-dir /mnt/models/Qwen3.8-235B-A22B-Instruct',
 				local_status: 'update_available'
 			},
 			{
@@ -371,7 +468,7 @@ export function buildMockCatalogCores() {
 	return {
 		cluster_platform: 'gb10',
 		cluster_gpus: 4,
-		cores_dir: '/home/operator/flare-cores',
+		cores_dir: '/home/operator/hyperflare/flare-cores',
 		flare_core_cache: '/home/operator/.cache/flare/cores',
 		disk_total_bytes: Math.round(3700 * GIB),
 		disk_free_bytes: Math.round(2116 * GIB),
@@ -396,9 +493,12 @@ export function buildMockCatalogCores() {
 						file_count: 14,
 						has_engram: true,
 						dir_name: 'DeepSeek-V4.1-Flash-1017-FLARE--gb10',
-						flare_command: 'flare download local-inference-lab/DeepSeek-V4.1-Flash-1017-FLARE --revision gb10',
-						hf_command: 'hf download local-inference-lab/DeepSeek-V4.1-Flash-1017-FLARE --revision gb10',
+						flare_command:
+							'flare download local-inference-lab/DeepSeek-V4.1-Flash-1017-FLARE --revision gb10',
+						hf_command:
+							'hf download local-inference-lab/DeepSeek-V4.1-Flash-1017-FLARE --revision gb10',
 						local_status: 'up_to_date',
+						local_status_verified: false,
 						cached_on_nodes: ['spark-0', 'spark-1', 'spark-2', 'spark-3']
 					}
 				]
@@ -421,9 +521,11 @@ export function buildMockCatalogCores() {
 						file_count: 9,
 						has_engram: false,
 						dir_name: 'Qwen3.8-235B-FLARE--gb10-tp4',
-						flare_command: 'flare download local-inference-lab/Qwen3.8-235B-FLARE --revision gb10-tp4',
+						flare_command:
+							'flare download local-inference-lab/Qwen3.8-235B-FLARE --revision gb10-tp4',
 						hf_command: 'hf download local-inference-lab/Qwen3.8-235B-FLARE --revision gb10-tp4',
 						local_status: 'not_downloaded',
+						local_status_verified: false,
 						cached_on_nodes: ['spark-0', 'spark-1']
 					}
 				]
@@ -448,11 +550,50 @@ export function buildMockCatalogCores() {
 						dir_name: 'GLM-5.3-Flash-FLARE--gb10-tp2',
 						flare_command: 'flare download JMNI-Labs/GLM-5.3-Flash-FLARE --revision gb10-tp2',
 						hf_command: 'hf download JMNI-Labs/GLM-5.3-Flash-FLARE --revision gb10-tp2',
-						local_status: 'not_downloaded',
+						local_status: 'update_available',
+						local_status_verified: true,
 						cached_on_nodes: []
 					}
 				]
 			}
 		]
+	};
+}
+
+export function createInitialMockQuietHours(): QuietHoursConfig {
+	return {
+		enabled: false,
+		days: ['mon', 'tue', 'wed', 'thu', 'fri', 'sat', 'sun'],
+		start_time: '02:00',
+		end_time: '08:00',
+		stop_services: true,
+		purge_caches: false,
+		drain_timeout_seconds: 120,
+		force_after_drain: false,
+		resume_mode: 'none',
+		resume_groups: [],
+		resume_services: false
+	};
+}
+
+export function createInitialMockFlareUpdateConfig(): FlareUpdateSettings {
+	return {
+		enabled: true,
+		core_dir: '~/hyperflare/repos/hyperflare-inference',
+		core_repo_url: 'https://github.com/NVIDIA/hyperflare-inference.git',
+		core_branch: 'main',
+		build_selene: true,
+		install_agent: true,
+		update_recipes: true,
+		recipes_nodes: 'all',
+		recipes_dir: '~/hyperflare/repos/hyperflare-recipes',
+		recipes_repo_url: 'https://github.com/local-inference-lab/hyperflare-recipes.git',
+		recipes_branch: 'main',
+		update_diffusion_recipes: false,
+		diffusion_recipes_dir: '~/hyperflare/repos/hyperflare-diffusion-recipes',
+		diffusion_recipes_repo_url:
+			'https://github.com/local-inference-lab/hyperflare-diffusion-recipes.git',
+		diffusion_recipes_branch: 'main',
+		build_timeout_seconds: 1800
 	};
 }

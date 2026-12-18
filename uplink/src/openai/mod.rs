@@ -20,7 +20,7 @@ use axum::extract::{DefaultBodyLimit, Path as AxumPath, Query, Request, State};
 use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::{delete, get, post};
 use futures_util::stream;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -35,7 +35,9 @@ use crate::config::OpenAiRouterConfig;
 use crate::control::{self, OperationEvent, OperationState, Refusal, StopDrain};
 use crate::prom::{ModelMetadata, format_host_header, parse_http_url};
 
+mod audio;
 mod hotswap;
+mod idle_override;
 mod models;
 mod multipart;
 mod proxy;
@@ -44,7 +46,10 @@ mod tests;
 mod videos;
 
 pub use self::hotswap::{ensure_saved_groups_fresh, run_idle_return_watchdog};
+pub use self::idle_override::{IdleUnloadOverride, MAX_IDLE_UNLOAD_MINUTES};
 pub use self::models::configured_key_count;
+
+use self::audio::{create_audio_voice, delete_audio_voice, list_audio_voices};
 
 use self::hotswap::{
     DormantHotswapEntry, HotswapCaller, HotswapPolicy, collect_dormant_hotswap_entries,
@@ -67,7 +72,7 @@ use self::multipart::{
 };
 use self::proxy::proxy_v1_post;
 #[cfg(test)]
-use self::proxy::{parse_upstream_http_url, rank_targets};
+use self::proxy::{parse_upstream_http_url, rank_targets, upstream_request_target};
 use self::videos::{
     VideoJobRegistry, delete_video, finish_video_create_response, list_videos, retrieve_video,
     stream_video_content,
@@ -470,7 +475,23 @@ impl OpenAiRouterState {
             });
         let hc = self.hotswap_counters();
         let saved_names = app.store.saved_group_names();
+        let configured_idle_unload_minutes = hs.idle_unload_minutes;
+        let effective_idle_unload_minutes =
+            app.idle_unload.effective(configured_idle_unload_minutes);
+        let idle_unload_override = app.idle_unload.override_value();
         let mut hotswap_json = hs.policy_snapshot(saved_names.as_ref());
+        hotswap_json.insert(
+            "idle_unload_minutes".into(),
+            json!(effective_idle_unload_minutes),
+        );
+        hotswap_json.insert(
+            "idle_unload_minutes_config".into(),
+            json!(configured_idle_unload_minutes),
+        );
+        hotswap_json.insert(
+            "idle_unload_minutes_override".into(),
+            json!(idle_unload_override),
+        );
         let group_idle_seconds: BTreeMap<String, u64> = app
             .store
             .running_groups_activity()
@@ -538,10 +559,21 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/v1/messages", post(proxy_v1_post))
         .route("/v1/images/generations", post(proxy_v1_post))
         .route("/v1/images/edits", post(proxy_v1_post))
+        .route("/v1/audio/speech", post(proxy_v1_post))
+        .route(
+            "/v1/audio/voices",
+            get(list_audio_voices).post(create_audio_voice),
+        )
+        .route(
+            "/v1/audio/voices/",
+            get(list_audio_voices).post(create_audio_voice),
+        )
+        .route("/v1/audio/voices/{id}", delete(delete_audio_voice))
         .route("/v1/videos", post(proxy_v1_post).get(list_videos))
         .route("/v1/videos/", post(proxy_v1_post).get(list_videos))
         .route("/v1/videos/{id}", get(retrieve_video).delete(delete_video))
         .route("/v1/videos/{id}/content", get(stream_video_content))
+        .route("/tokenize", post(proxy_v1_post))
         .route("/v1/{*path}", post(proxy_v1_post))
         .route_layer(middleware::from_fn_with_state(
             app.clone(),

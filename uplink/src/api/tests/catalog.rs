@@ -88,6 +88,8 @@ RECIPE = Recipe(
              echo \"downloading $2 @ $4 into $6\"\n\
              mkdir -p \"$6\"\n\
              echo '{\"arch\":\"glm\"}' > \"$6/config.json\"\n\
+             mkdir -p \"$6/.cache/huggingface/download\"\n\
+             printf 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\\netag\\n1712345678.0\\n' > \"$6/.cache/huggingface/download/config.json.metadata\"\n\
              exit 0\n",
     )
     .unwrap();
@@ -180,6 +182,22 @@ RECIPE = Recipe(
     assert_eq!(main2["local_status"], "up_to_date", "{cat2}");
     assert_eq!(fork2["local_status"], "update_available", "{cat2}");
     assert_eq!(cat2["local_dirs"].as_array().unwrap().len(), 1);
+    // Successful HF downloads record both the requested revision and HF's resolved commit hash.
+    let sidecar_text = std::fs::read_to_string(
+        models_dir
+            .join("GLM-5.3-Flash-FP4-Local")
+            .join(".chaldea-source.json"),
+    )
+    .expect("download sidecar");
+    let sidecar: serde_json::Value = serde_json::from_str(&sidecar_text).unwrap();
+    assert_eq!(
+        sidecar["revision"],
+        "1111111111111111111111111111111111111111"
+    );
+    assert_eq!(
+        sidecar["commit"],
+        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    );
 
     // Path traversal is rejected; missing confirm is rejected; confirm=true deletes cleanly.
     let (status, _) = post_json(

@@ -183,6 +183,72 @@ pub(super) fn read_sidecar(dir: &Path) -> Option<DownloadSidecar> {
     serde_json::from_str(&text).ok()
 }
 
+/// Read the commit hash recorded by `hf download --local-dir` in
+/// `.cache/huggingface/download/**/*.metadata`. Bounded to the shared cache entry budget and a
+/// small depth limit so a large download cache cannot turn a status check into an unbounded
+/// scan. Returns a commit only when every observed metadata file agrees; disagreement,
+/// truncation, or malformed metadata yields `None` (unverified) instead of an arbitrary first
+/// entry.
+pub(super) fn read_local_hf_commit(dir: &Path) -> Option<String> {
+    const MAX_DEPTH: usize = 4;
+    let download_dir = dir.join(".cache/huggingface/download");
+    if !fs::symlink_metadata(&download_dir).is_ok_and(|m| m.is_dir() && !m.file_type().is_symlink())
+    {
+        return None;
+    }
+    let mut stack = vec![(download_dir, 0usize)];
+    let mut visited = 0usize;
+    let mut commits = std::collections::BTreeSet::new();
+    while let Some((cur, depth)) = stack.pop() {
+        let Ok(entries) = fs::read_dir(&cur) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            visited += 1;
+            if visited > FP_MAX_CACHE_ENTRIES {
+                return None;
+            }
+            let path = entry.path();
+            let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            let Ok(meta) = fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if meta.file_type().is_symlink() {
+                continue;
+            }
+            if meta.is_dir() {
+                if depth >= MAX_DEPTH {
+                    return None;
+                }
+                stack.push((path, depth + 1));
+                continue;
+            }
+            if !meta.is_file() || !name.ends_with(".metadata") {
+                continue;
+            }
+            let Some((bytes, _)) = read_bounded_file(&path, 128) else {
+                continue;
+            };
+            let text = String::from_utf8_lossy(&bytes);
+            let commit = text.lines().next().unwrap_or("").trim();
+            if !(7..=64).contains(&commit.len()) || !commit.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return None;
+            }
+            commits.insert(commit.to_ascii_lowercase());
+            if commits.len() > 1 {
+                return None;
+            }
+        }
+    }
+    if commits.len() == 1 {
+        commits.into_iter().next()
+    } else {
+        None
+    }
+}
+
 pub(super) fn scan_local_dirs(models_dir: &Path) -> Vec<LocalModelDir> {
     let Ok(entries) = fs::read_dir(models_dir) else {
         return Vec::new();
@@ -304,20 +370,8 @@ pub(super) fn classify_local_dir(
 
 const FP_MAX_DEPTH: usize = 4;
 const FP_MAX_ENTRIES: usize = 4096;
-const FP_MAX_CACHE_ENTRIES: usize = 16_384;
+const FP_MAX_CACHE_ENTRIES: usize = 65_536;
 const FP_MAX_META_BYTES: u64 = 2 * 1024 * 1024;
-/// Large MoE checkpoints (`DeepSeek-V4.1`, `MiMo-V2.6`, `GLM-5.3`, `Qwen3.8`) carry
-/// `model.safetensors.index.json` files of 3–12 MiB, so that root index gets a 32 MiB cap
-/// while other metadata JSONs stay at 2 MiB.
-const FP_MAX_INDEX_META_BYTES: u64 = 32 * 1024 * 1024;
-
-pub(super) fn fp_meta_byte_limit(rel: &str) -> u64 {
-    if rel == "model.safetensors.index.json" {
-        FP_MAX_INDEX_META_BYTES
-    } else {
-        FP_MAX_META_BYTES
-    }
-}
 const FP_METADATA_FILES: &[&str] = &[
     "config.json",
     "model.safetensors.index.json",
@@ -330,9 +384,10 @@ const FP_METADATA_FILES: &[&str] = &[
 /// Fast content-addressed fingerprint and on-disk completeness check for a local model/core dir.
 ///
 /// Never reads multi-GB weight payloads: hashes the whitelisted metadata files
-/// (`FP_METADATA_FILES`, capped at 2 MiB each with root `model.safetensors.index.json` up to 32 MiB)
-/// plus the sorted manifest of weight shard names and byte sizes. Equality indicates identical
-/// whitelisted metadata and shard sizes (not arbitrary auxiliary files like READMEs).
+/// (`FP_METADATA_FILES`, capped at 2 MiB each, with root `model.safetensors.index.json`
+/// stream-hashed in full and validated with a streaming JSON parser) plus the sorted manifest of
+/// weight shard names and byte sizes. Equality indicates identical whitelisted metadata and shard
+/// sizes (not arbitrary auxiliary files like READMEs).
 #[derive(Clone, Debug, Default, Serialize, PartialEq, Eq)]
 pub(super) struct CoreFingerprint {
     /// Full 64-hex SHA-256 over metadata file contents + sorted weight shard `(rel_path, bytes)`.
@@ -408,6 +463,48 @@ pub(super) fn hex_digest(hasher: Sha256) -> String {
         let _ = write!(out, "{b:02x}");
     }
     out
+}
+
+/// Hash a file into an existing SHA-256 context using the `D` + length + content metadata marker,
+/// streaming in fixed chunks so arbitrarily large `model.safetensors.index.json` files do not
+/// need to be buffered in memory.
+fn stream_file_into_hasher(path: &Path, hasher: &mut Sha256) -> std::io::Result<()> {
+    let file = fs::File::open(path)?;
+    let len = file.metadata()?.len();
+    hasher.update(b"D");
+    hasher.update(len.to_le_bytes());
+    let mut reader = std::io::BufReader::new(file);
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = reader.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(())
+}
+
+#[derive(serde::Deserialize)]
+struct SafetensorsIndexDoc {
+    #[serde(default)]
+    weight_map: Option<BTreeMap<String, Value>>,
+}
+
+enum IndexParseError {
+    Unreadable,
+    Invalid,
+}
+
+/// Parse only the `weight_map` of a safetensors index, skipping unknown metadata without
+/// buffering it (serde_json's ignore path consumes ignored strings in place).
+fn parse_safetensors_index_weight_map(
+    path: &Path,
+) -> Result<Option<BTreeMap<String, Value>>, IndexParseError> {
+    let file = fs::File::open(path).map_err(|_| IndexParseError::Unreadable)?;
+    let doc: SafetensorsIndexDoc = serde_json::from_reader(std::io::BufReader::new(file))
+        .map_err(|_| IndexParseError::Invalid)?;
+    Ok(doc.weight_map)
 }
 
 pub(super) fn compute_shard_manifest_hash(
@@ -606,8 +703,6 @@ pub fn compute_dir_fingerprint(dir: &Path) -> CoreFingerprint {
     let mut has_sidecar = false;
     let mut total_regular_bytes = 0u64;
     let mut visited = 0usize;
-    let mut cache_visited = 0usize;
-    let mut cache_truncated = false;
 
     // Detect Hugging Face Hub cache repo (`models--<org>--<repo>/snapshots/<rev>/...`).
     let hf_hub_root = resolve_hf_hub_snapshot_root(dir);
@@ -640,34 +735,47 @@ pub fn compute_dir_fingerprint(dir: &Path) -> CoreFingerprint {
 
     // (abs_path, rel_prefix, depth, in_cache_dir)
     let mut stack: Vec<(PathBuf, String, usize, bool)> = vec![(scan_root, String::new(), 0, false)];
+    let mut cache_entries = 0usize;
 
     while let Some((cur_dir, rel_prefix, depth, in_cache)) = stack.pop() {
         let Ok(entries) = fs::read_dir(&cur_dir) else {
             continue;
         };
         for entry in entries.flatten() {
+            let path = entry.path();
+            let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
+                continue;
+            };
             if in_cache {
                 // `.cache` (e.g. `.cache/huggingface/download/`) can hold thousands of lock and
-                // metadata files alongside the shards. Give it a separate budget so metadata
-                // noise never triggers `scan_truncated` once the shards are complete, while still
-                // counting `.incomplete`/`.part` markers with a bounded scan.
-                cache_visited += 1;
-                if cache_visited > FP_MAX_CACHE_ENTRIES {
-                    cache_truncated = true;
-                    break;
-                }
-            } else {
-                visited += 1;
-                if visited > FP_MAX_ENTRIES {
+                // metadata entries alongside the shards. Those entries are irrelevant to the
+                // fingerprint; use a separate bounded budget for cache entries and count only
+                // `.incomplete`/`.part` markers by filename. Exceeding the cache budget marks
+                // the scan truncated (unverified) instead of silently skipping entries.
+                cache_entries += 1;
+                if cache_entries > FP_MAX_CACHE_ENTRIES {
                     fp.scan_truncated = true;
                     break;
                 }
-            }
-            let path = entry.path();
-            let Ok(meta) = fs::symlink_metadata(&path) else {
+                let Ok(file_type) = entry.file_type() else {
+                    continue;
+                };
+                if file_type.is_dir() {
+                    // Entry count bounds the cache walk; depth is measured from the repository
+                    // root and would otherwise cut off normal nested `hf download --local-dir`
+                    // metadata paths.
+                    stack.push((path, String::new(), depth + 1, true));
+                } else if file_type.is_file() && is_incomplete_marker(name) {
+                    incomplete_markers += 1;
+                }
                 continue;
-            };
-            let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
+            }
+            visited += 1;
+            if visited > FP_MAX_ENTRIES {
+                fp.scan_truncated = true;
+                break;
+            }
+            let Ok(meta) = fs::symlink_metadata(&path) else {
                 continue;
             };
             let rel = if rel_prefix.is_empty() {
@@ -706,13 +814,8 @@ pub fn compute_dir_fingerprint(dir: &Path) -> CoreFingerprint {
                 if name == ".git" {
                     continue;
                 }
-                if name == ".cache" || in_cache {
+                if name == ".cache" {
                     if depth >= FP_MAX_DEPTH {
-                        if in_cache {
-                            cache_truncated = true;
-                        } else {
-                            fp.scan_truncated = true;
-                        }
                         continue;
                     }
                     stack.push((path, rel, depth + 1, true));
@@ -732,9 +835,6 @@ pub fn compute_dir_fingerprint(dir: &Path) -> CoreFingerprint {
             let len = effective_meta.len();
             if is_incomplete_marker(name) {
                 incomplete_markers += 1;
-                continue;
-            }
-            if in_cache {
                 continue;
             }
 
@@ -768,13 +868,6 @@ pub fn compute_dir_fingerprint(dir: &Path) -> CoreFingerprint {
             "contains {incomplete_markers} partial/incomplete download file(s)"
         ));
     }
-    if cache_truncated {
-        fp.incomplete_reasons.push(
-            "download cache directory exceeded the scan budget; completeness could not be fully verified"
-                .to_owned(),
-        );
-    }
-
     for (rel, _, size) in &weight_shards {
         if *size == 0 {
             fp.incomplete_reasons
@@ -782,86 +875,70 @@ pub fn compute_dir_fingerprint(dir: &Path) -> CoreFingerprint {
         }
     }
 
-    // Validate `model.safetensors.index.json` shard references when present, retaining the
-    // bounded bytes so fingerprint hashing does not read the file twice.
+    // Validate `model.safetensors.index.json` shard references with a streaming parser so
+    // large NVFP4 MoE indexes (40–100+ MiB) are accepted without buffering the whole file.
     let mut index_checked_shards = false;
-    let mut index_cached_bytes: Option<Vec<u8>> = None;
     if let Some((_, idx_path, _)) = meta_files
         .iter()
         .find(|(rel, _, _)| rel == "model.safetensors.index.json")
     {
-        match read_bounded_file(idx_path, FP_MAX_INDEX_META_BYTES) {
-            Some((_, true)) => {
-                fp.incomplete_reasons
-                    .push("model.safetensors.index.json exceeds 32 MiB metadata limit".to_owned());
-            }
-            Some((bytes, false)) => {
-                let doc = serde_json::from_slice::<Value>(&bytes);
-                if doc.is_ok() {
-                    index_cached_bytes = Some(bytes);
-                }
-                match doc {
-                    Ok(doc) => {
-                        if let Some(wmap) = doc.get("weight_map").and_then(Value::as_object) {
-                            index_checked_shards = true;
-                            let mut referenced = BTreeSet::new();
-                            let mut invalid_ref = false;
-                            for v in wmap.values() {
-                                if let Some(fname) = v.as_str() {
-                                    if fname.is_empty()
-                                        || fname.contains('/')
-                                        || fname.contains('\\')
-                                        || fname.contains("..")
-                                        || fname.contains('\0')
-                                    {
-                                        invalid_ref = true;
-                                    } else {
-                                        referenced.insert(fname.to_owned());
-                                    }
-                                }
-                            }
-                            if invalid_ref {
-                                fp.incomplete_reasons.push(
-                                    "model.safetensors.index.json references invalid shard path"
-                                        .to_owned(),
-                                );
-                            }
-                            let missing: Vec<&String> = referenced
-                                .iter()
-                                .filter(|fname| {
-                                    top_level_sizes.get(*fname).copied().unwrap_or(0) == 0
-                                        && !weight_shards
-                                            .iter()
-                                            .any(|(_, base, sz)| base == *fname && *sz > 0)
-                                })
-                                .collect();
-                            if !missing.is_empty() {
-                                let sample: Vec<&str> =
-                                    missing.iter().take(3).map(|s| s.as_str()).collect();
-                                let more = if missing.len() > 3 {
-                                    format!(" (+{} more)", missing.len() - 3)
-                                } else {
-                                    String::new()
-                                };
-                                fp.incomplete_reasons.push(format!(
-                                    "missing {}/{} shard(s) from index: {}{}",
-                                    missing.len(),
-                                    referenced.len(),
-                                    sample.join(", "),
-                                    more
-                                ));
-                            }
-                        }
-                    }
-                    Err(_) => {
-                        fp.incomplete_reasons
-                            .push("corrupt or truncated model.safetensors.index.json".to_owned());
-                    }
-                }
-            }
-            None => {
+        match parse_safetensors_index_weight_map(idx_path) {
+            Err(IndexParseError::Unreadable) => {
                 fp.incomplete_reasons
                     .push("unreadable model.safetensors.index.json".to_owned());
+            }
+            Err(IndexParseError::Invalid) => {
+                fp.incomplete_reasons
+                    .push("corrupt or truncated model.safetensors.index.json".to_owned());
+            }
+            Ok(None) => {}
+            Ok(Some(wmap)) => {
+                index_checked_shards = true;
+                let mut referenced = BTreeSet::new();
+                let mut invalid_ref = false;
+                for v in wmap.values() {
+                    if let Some(fname) = v.as_str() {
+                        if fname.is_empty()
+                            || fname.contains('/')
+                            || fname.contains('\\')
+                            || fname.contains("..")
+                            || fname.contains('\0')
+                        {
+                            invalid_ref = true;
+                        } else {
+                            referenced.insert(fname.to_owned());
+                        }
+                    }
+                }
+                if invalid_ref {
+                    fp.incomplete_reasons.push(
+                        "model.safetensors.index.json references invalid shard path".to_owned(),
+                    );
+                }
+                let missing: Vec<&String> = referenced
+                    .iter()
+                    .filter(|fname| {
+                        top_level_sizes.get(*fname).copied().unwrap_or(0) == 0
+                            && !weight_shards
+                                .iter()
+                                .any(|(_, base, sz)| base == *fname && *sz > 0)
+                    })
+                    .collect();
+                if !missing.is_empty() {
+                    let sample: Vec<&str> = missing.iter().take(3).map(|s| s.as_str()).collect();
+                    let more = if missing.len() > 3 {
+                        format!(" (+{} more)", missing.len() - 3)
+                    } else {
+                        String::new()
+                    };
+                    fp.incomplete_reasons.push(format!(
+                        "missing {}/{} shard(s) from index: {}{}",
+                        missing.len(),
+                        referenced.len(),
+                        sample.join(", "),
+                        more
+                    ));
+                }
             }
         }
     }
@@ -899,8 +976,6 @@ pub fn compute_dir_fingerprint(dir: &Path) -> CoreFingerprint {
             .push("no weight or core files found (.safetensors/.flare/.gguf/.bin)".to_owned());
     }
 
-    fp.incomplete = !fp.incomplete_reasons.is_empty();
-
     if !fp.scan_truncated {
         let non_empty_shards: Vec<(String, u64)> = weight_shards
             .iter()
@@ -912,21 +987,27 @@ pub fn compute_dir_fingerprint(dir: &Path) -> CoreFingerprint {
 
         if !meta_files.is_empty() || !weight_shards.is_empty() {
             let mut h = Sha256::new();
+            let mut fingerprint_ok = true;
             h.update(b"chaldea-core-fp-v1\n");
             for (rel, path, size) in &meta_files {
                 h.update(b"M\0");
                 h.update((rel.len() as u64).to_le_bytes());
                 h.update(rel.as_bytes());
                 h.update([0u8]);
-                let cached = (rel == "model.safetensors.index.json")
-                    .then_some(index_cached_bytes.as_deref())
-                    .flatten();
-                if let Some(bytes) = cached {
-                    h.update(b"D");
-                    h.update((bytes.len() as u64).to_le_bytes());
-                    h.update(bytes);
+                if rel == "model.safetensors.index.json" {
+                    if stream_file_into_hasher(path, &mut h).is_err() {
+                        fingerprint_ok = false;
+                        if !fp
+                            .incomplete_reasons
+                            .iter()
+                            .any(|r| r.contains("model.safetensors.index.json"))
+                        {
+                            fp.incomplete_reasons
+                                .push("unreadable model.safetensors.index.json".to_owned());
+                        }
+                    }
                 } else {
-                    match read_bounded_file(path, fp_meta_byte_limit(rel)) {
+                    match read_bounded_file(path, FP_MAX_META_BYTES) {
                         Some((bytes, false)) => {
                             h.update(b"D");
                             h.update((bytes.len() as u64).to_le_bytes());
@@ -946,10 +1027,13 @@ pub fn compute_dir_fingerprint(dir: &Path) -> CoreFingerprint {
                 h.update([0u8]);
                 h.update(size.to_le_bytes());
             }
-            fp.fingerprint = Some(hex_digest(h));
+            if fingerprint_ok {
+                fp.fingerprint = Some(hex_digest(h));
+            }
         }
     }
 
+    fp.incomplete = !fp.incomplete_reasons.is_empty();
     fp
 }
 
@@ -1015,7 +1099,7 @@ fn format_human_bytes(bytes: u64) -> String {
 fn format_per_node_bytes(row: &OrbitMatrixRow) -> String {
     row.node_stats
         .iter()
-        .map(|(node, (bytes, _, _))| format!("{node}: {}", format_human_bytes(*bytes)))
+        .map(|(node, (bytes, _, _))| format!("{node}: {} ({bytes} B)", format_human_bytes(*bytes)))
         .collect::<Vec<_>>()
         .join(", ")
 }

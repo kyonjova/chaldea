@@ -600,6 +600,7 @@ pub enum FlareUpdateEvent {
         stream: &'static str,
         line: String,
     },
+    Cleared,
 }
 
 pub fn event_to_json(ev: &FlareUpdateEvent) -> (&'static str, Value) {
@@ -619,6 +620,7 @@ pub fn event_to_json(ev: &FlareUpdateEvent) -> (&'static str, Value) {
                 "line": line,
             }),
         ),
+        FlareUpdateEvent::Cleared => ("cleared", json!({ "job": Value::Null })),
     }
 }
 

@@ -940,23 +940,23 @@ cpu_thermal|61000||
         assert_eq!(
             crate::catalog::relocate::format_rsync_remote_dest(
                 "operator@2001:db8::12",
-                "/home/operator/flare-cores"
+                "/home/operator/hyperflare/flare-cores"
             ),
-            "operator@[2001:db8::12]:/home/operator/flare-cores/"
+            "operator@[2001:db8::12]:/home/operator/hyperflare/flare-cores/"
         );
         assert_eq!(
             crate::catalog::relocate::format_rsync_remote_dest(
                 "2001:db8::12",
-                "/home/operator/flare-cores"
+                "/home/operator/hyperflare/flare-cores"
             ),
-            "[2001:db8::12]:/home/operator/flare-cores/"
+            "[2001:db8::12]:/home/operator/hyperflare/flare-cores/"
         );
         assert_eq!(
             crate::catalog::relocate::format_rsync_remote_dest(
                 "operator@198.51.100.12",
-                "/home/operator/flare-cores"
+                "/home/operator/hyperflare/flare-cores"
             ),
-            "operator@198.51.100.12:/home/operator/flare-cores/"
+            "operator@198.51.100.12:/home/operator/hyperflare/flare-cores/"
         );
     }
 }

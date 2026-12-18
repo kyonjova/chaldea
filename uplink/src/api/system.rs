@@ -22,7 +22,7 @@ use crate::observability::LiveSelfMetrics;
 use crate::tools;
 
 use super::groups::resolve_group_display_url;
-use super::{ApiError, App, Json, KeyName, body, query_flag};
+use super::{ApiError, App, Json, KeyName, body, query_flag, required_body};
 
 /// Seconds of history `GET /api/metrics` returns when the request names no window.
 const DEFAULT_WINDOW: u64 = 600;
@@ -413,28 +413,59 @@ pub(super) struct DoctorQuery {
     ssh: Option<String>,
 }
 
+#[derive(Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub(super) struct FabricProbeRequest {
+    /// Read-only Orbit fabric probe mode: `ring` or `chain`, optionally combined with
+    /// `proxy` and/or `switch-only` (comma-separated).
+    mode: Option<String>,
+}
+
 /// Run Chaldea preflight diagnostics over HTTP (passes `ssh=1` to also test peer SSH reachability).
 pub(super) async fn get_doctor(
     State(app): State<Arc<App>>,
     Query(query): Query<DoctorQuery>,
 ) -> Result<Json, ApiError> {
     let check_ssh = query_flag(query.ssh.as_deref());
-    let config_dir = {
-        let keys = app.keys.lock().unwrap_or_else(|e| e.into_inner());
-        keys.path()
-            .parent()
-            .map(PathBuf::from)
-            .unwrap_or_else(crate::config::default_directory)
-    };
+    let config_dir = config_directory(&app);
     let state_dir = app.state_directory.clone();
     let report = tokio::task::spawn_blocking(move || {
-        crate::init::collect_doctor_report(&config_dir, &state_dir, check_ssh)
+        crate::init::collect_doctor_report(&config_dir, &state_dir, check_ssh, None)
     })
     .await
     .map_err(|e| {
         ApiError(
             StatusCode::INTERNAL_SERVER_ERROR,
             format!("doctor task failed: {e}"),
+        )
+    })?;
+    Ok(Json(json!(report)))
+}
+
+/// Run the opt-in read-only Orbit fabric probe (`Control` scope, single-flight).
+pub(super) async fn probe_fabric(
+    State(app): State<Arc<App>>,
+    bytes: axum::body::Bytes,
+) -> Result<Json, ApiError> {
+    let req: FabricProbeRequest = body(&bytes)?;
+    let mode = req.mode.unwrap_or_else(|| "ring".to_owned());
+    let probe_guard = app.fabric_probe.clone().try_lock_owned().map_err(|_| {
+        ApiError(
+            StatusCode::CONFLICT,
+            "an Orbit fabric probe is already running; retry when it finishes".into(),
+        )
+    })?;
+    let config_dir = config_directory(&app);
+    let state_dir = app.state_directory.clone();
+    let report = tokio::task::spawn_blocking(move || {
+        let _probe = probe_guard;
+        crate::init::collect_doctor_report(&config_dir, &state_dir, false, Some(mode.as_str()))
+    })
+    .await
+    .map_err(|e| {
+        ApiError(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("fabric probe task failed: {e}"),
         )
     })?;
     Ok(Json(json!(report)))
@@ -474,7 +505,12 @@ pub(super) async fn get_config(State(app): State<Arc<App>>) -> Json {
         "notify": {
             "enabled": cfg.notify.ntfy_url.is_some(),
             "ntfy_url": cfg.notify.ntfy_url.as_deref().map(gateway::redact_secret_url),
-            "has_token": cfg.notify.token.is_some(),
+            "has_token": cfg.notify.token.is_some() || cfg.notify.token_env.is_some(),
+            "token_env": cfg
+                .notify
+                .token_env
+                .as_deref()
+                .map(crate::util::sanitize_env_var_display),
             "on_start_failure": cfg.notify.on_start_failure,
             "on_unexpected_exit": cfg.notify.on_unexpected_exit,
             "on_download_complete": cfg.notify.on_download_complete,
@@ -606,11 +642,103 @@ pub(super) async fn get_config(State(app): State<Arc<App>>) -> Json {
     }))
 }
 
+fn config_directory(app: &App) -> PathBuf {
+    let keys = app.keys.lock().unwrap_or_else(|e| e.into_inner());
+    keys.path()
+        .parent()
+        .map(PathBuf::from)
+        .unwrap_or_else(crate::config::default_directory)
+}
+
+fn settings_api_error(error: crate::settings::SettingsError) -> ApiError {
+    let status = match error.kind {
+        crate::settings::SettingsErrorKind::BadRequest => StatusCode::BAD_REQUEST,
+        crate::settings::SettingsErrorKind::Internal => StatusCode::INTERNAL_SERVER_ERROR,
+    };
+    ApiError(status, error.message)
+}
+
+/// Editable, validated settings whitelist with effective values from `uplink.toml` (Admin).
+pub(super) async fn get_settings(State(app): State<Arc<App>>) -> Result<Json, ApiError> {
+    let config_dir = config_directory(&app);
+    let result = tokio::task::spawn_blocking(move || crate::settings::read_settings(&config_dir))
+        .await
+        .map_err(|error| {
+            ApiError(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("settings task failed: {error}"),
+            )
+        })?;
+    match result {
+        Ok(view) => Ok(Json(view)),
+        Err(error) => Err(settings_api_error(error)),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct SettingsUpdateRequest {
+    changes: std::collections::BTreeMap<String, Value>,
+}
+
+/// Validate and atomically write whitelisted `uplink.toml` settings (Admin).
+pub(super) async fn update_settings(
+    State(app): State<Arc<App>>,
+    Extension(KeyName(key)): Extension<KeyName>,
+    bytes: axum::body::Bytes,
+) -> Result<Json, ApiError> {
+    let request: SettingsUpdateRequest = required_body(&bytes)?;
+    let config_dir = config_directory(&app);
+    let write_guard = app.settings_write.clone().lock_owned().await;
+    let result = tokio::task::spawn_blocking(move || {
+        let _guard = write_guard;
+        crate::settings::update_settings(&config_dir, &request.changes)
+    })
+    .await
+    .map_err(|error| {
+        ApiError(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("settings task failed: {error}"),
+        )
+    })?;
+    match result {
+        Ok(update) => {
+            if !update.changed_keys.is_empty() {
+                app.record_audit(
+                    "settings",
+                    json!({
+                        "event": "settings_updated",
+                        "key": key,
+                        "changed_keys": update.changed_keys,
+                        "restart_required": true,
+                    }),
+                )
+                .await;
+            }
+            Ok(Json(json!({
+                "changed_keys": update.changed_keys,
+                "settings": update.view,
+                "restart_required": true,
+            })))
+        }
+        Err(error) => Err(settings_api_error(error)),
+    }
+}
+
 #[derive(Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 struct GatewaySyncRequest {
     /// Optional hook name to target a single hook (fires all enabled hooks when absent).
     hook: Option<String>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct IdleUnloadRequest {
+    /// Runtime override for `[openai.hotswap].idle_unload_minutes` (`0` disables).
+    idle_unload_minutes: Option<u64>,
+    /// Remove the runtime override and fall back to the `uplink.toml` value.
+    reset: bool,
 }
 
 /// Resolve all currently serving endpoints' URLs using `[uplink].public_host` (for controller
@@ -663,6 +791,80 @@ pub(super) async fn get_gateway(State(app): State<Arc<App>>) -> Json {
     let mut snap = app.gateway.snapshot(&app.config.gateway_hooks, &active);
     snap["openai"] = app.openai.snapshot(&app);
     Json(snap)
+}
+
+/// Persist or clear the live `[openai.hotswap].idle_unload_minutes` override.
+pub(super) async fn set_idle_unload(
+    State(app): State<Arc<App>>,
+    Extension(KeyName(key)): Extension<KeyName>,
+    bytes: axum::body::Bytes,
+) -> Result<Json, ApiError> {
+    let req: IdleUnloadRequest = body(&bytes)?;
+    let configured = app.config.openai.hotswap.idle_unload_minutes;
+    enum IdleOverrideAction {
+        Set(u64),
+        Clear,
+    }
+    let action = match (req.idle_unload_minutes, req.reset) {
+        (Some(_), true) => {
+            return Err(ApiError(
+                StatusCode::BAD_REQUEST,
+                "specify either idle_unload_minutes or reset, not both".into(),
+            ));
+        }
+        (None, false) => {
+            return Err(ApiError(
+                StatusCode::BAD_REQUEST,
+                "provide idle_unload_minutes or reset=true".into(),
+            ));
+        }
+        (Some(minutes), false) => {
+            if minutes > crate::openai::MAX_IDLE_UNLOAD_MINUTES {
+                return Err(ApiError(
+                    StatusCode::BAD_REQUEST,
+                    format!(
+                        "idle_unload_minutes must be between 0 and {}",
+                        crate::openai::MAX_IDLE_UNLOAD_MINUTES
+                    ),
+                ));
+            }
+            IdleOverrideAction::Set(minutes)
+        }
+        (None, true) => IdleOverrideAction::Clear,
+    };
+    let app_for_write = app.clone();
+    let updated = tokio::task::spawn_blocking(move || match action {
+        IdleOverrideAction::Set(minutes) => app_for_write
+            .idle_unload
+            .set(minutes)
+            .map(|_| Some(minutes)),
+        IdleOverrideAction::Clear => app_for_write.idle_unload.clear().map(|_| None),
+    })
+    .await
+    .map_err(|error| {
+        ApiError(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("idle override task failed: {error}"),
+        )
+    })?
+    .map_err(|error| ApiError(StatusCode::INTERNAL_SERVER_ERROR, error))?;
+    let effective = app.idle_unload.effective(configured);
+    app.record_audit(
+        "gateway",
+        json!({
+            "event": "openai_idle_unload_updated",
+            "key": key,
+            "idle_unload_minutes": effective,
+            "idle_unload_minutes_config": configured,
+            "idle_unload_minutes_override": updated,
+        }),
+    )
+    .await;
+    Ok(Json(json!({
+        "idle_unload_minutes": effective,
+        "idle_unload_minutes_config": configured,
+        "idle_unload_minutes_override": updated,
+    })))
 }
 
 /// Manually trigger all enabled `[[gateway_hook]]` targets (or one named hook via `{"hook": "..."}`).

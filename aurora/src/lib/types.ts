@@ -76,7 +76,7 @@ export interface NodeSeries {
 export interface NodeLive {
 	reachable: boolean;
 	error?: string | null;
-	memory_kind: 'unified' | 'device' | string;
+	memory_kind: 'unified' | 'device' | 'unknown' | string;
 	memory_total?: number | null;
 	memory_free?: number | null;
 	utilization?: number | null;
@@ -169,6 +169,18 @@ export interface FlareDetail {
 	checkpoints: number;
 	host_cache_mem_bytes: number;
 	host_cache_disk_bytes: number;
+	sleeping?: boolean;
+	request_kv_pages?: number | null;
+	request_kv_tokens?: number | null;
+	reserved_kv_pages?: number | null;
+	kv_cache_usage_ratio?: number | null;
+	cached_kv_pages_pinned?: number | null;
+	cached_kv_pages_idle?: number | null;
+	process_resident_memory_bytes?: number | null;
+	process_virtual_memory_bytes?: number | null;
+	process_cpu_seconds_total?: number | null;
+	process_open_fds?: number | null;
+	process_max_fds?: number | null;
 	mtp_depths?: MtpDepthStat[];
 	speculative_draft_tokens?: number | null;
 	swapped_requests?: number;
@@ -222,6 +234,8 @@ export interface GroupMetricsLive {
 	model?: string | null;
 	running: boolean;
 	serving: boolean;
+	sleeping?: boolean;
+	sleep_level?: number | null;
 	uptime_seconds: number;
 	ranks: { rank: number; node: string }[];
 	latest?: GroupPoint | null;
@@ -308,6 +322,8 @@ export interface SavedGroupLaunch {
 	id: string;
 	running: boolean;
 	serving: boolean;
+	sleeping?: boolean;
+	sleep_level?: number | null;
 	exit?: number | null;
 	ranks?: { rank: number; node: string }[];
 }
@@ -337,6 +353,7 @@ export interface Operation {
 	started_at?: number;
 	finished_at?: number | null;
 	log?: string[];
+	log_seq: number;
 }
 
 export interface GroupCrash {
@@ -447,6 +464,10 @@ export interface OpenAiHotswapStatus {
 	idle_return_group?: string | null;
 	idle_return_seconds: number;
 	idle_unload_minutes?: number;
+	idle_unload_minutes_config?: number;
+	idle_unload_minutes_override?: number | null;
+	idle_unload_action?: 'stop' | 'sleep' | string;
+	idle_unload_sleep_level?: 'auto' | '1' | '2';
 	max_loaded_groups?: number;
 	group_idle_seconds?: Record<string, number>;
 	persisted_models_count?: number;
@@ -505,6 +526,67 @@ export interface GatewaySyncReport {
 		latency_ms: number;
 		error?: string | null;
 	}[];
+}
+
+export interface IdleUnloadSettingsResponse {
+	idle_unload_minutes: number;
+	idle_unload_minutes_config: number;
+	idle_unload_minutes_override: number | null;
+}
+
+export type SettingsKind =
+	| 'bool'
+	| 'int'
+	| 'string'
+	| 'optional_string'
+	| 'string_list'
+	| 'string_map'
+	| 'enum'
+	| 'secret'
+	| 'table_list';
+
+export interface SettingsTableColumn {
+	key: string;
+	label: string;
+	help: string;
+	kind: 'text' | 'optional_text' | 'tri_state_bool';
+	required: boolean;
+	default?: string | null;
+}
+
+export interface SettingsFieldView {
+	key: string;
+	label: string;
+	help: string;
+	kind: SettingsKind;
+	value: unknown;
+	configured: boolean;
+	min?: number;
+	max?: number;
+	options?: string[];
+	format?: string;
+	columns?: SettingsTableColumn[];
+	max_items?: number;
+	secret?: boolean;
+	write_only?: boolean;
+}
+
+export interface SettingsGroup {
+	name: string;
+	fields: SettingsFieldView[];
+}
+
+export interface SettingsView {
+	settings_path: string;
+	groups: SettingsGroup[];
+	warnings?: string[];
+	restart_required: boolean;
+}
+
+export interface SettingsUpdateResponse {
+	changed_keys?: string[];
+	settings?: SettingsView;
+	error?: string;
 }
 
 export interface ServicesResponse {
@@ -744,6 +826,10 @@ export interface OrbitRunSpec {
 	mtp_adaptive_verification_alpha?: number | null;
 	lossless_kv_compression?: string | null;
 	memory_limit?: string | null;
+	audio_voices_dir?: string | null;
+	sleep_on_idle?: string | null;
+	sleep_on_idle_level?: string | null;
+	wake_on_request?: boolean;
 	publisher_keys?: string | null;
 	approve_publisher?: string | null;
 	approve_key_fingerprint?: string | null;
@@ -959,6 +1045,8 @@ export interface CoreBranchVariant {
 	flare_command: string;
 	hf_command: string;
 	local_status: string;
+	local_status_verified: boolean;
+	local_commit?: string | null;
 	cached_on_nodes?: string[];
 }
 
@@ -1129,6 +1217,7 @@ export interface HfProbeSummary {
 	resolved_sha?: string | null;
 	model_type?: string | null;
 	architectures?: string[];
+	pipeline_class?: string | null;
 	weight_bytes?: number | null;
 	error?: string | null;
 }
@@ -1137,7 +1226,13 @@ export interface IgnitionValidateResponse {
 	query: string;
 	repository?: string | null;
 	requested_revision?: string | null;
-	status: 'ready' | 'revision_mismatch' | 'unsupported' | string;
+	status:
+		| 'ready'
+		| 'revision_mismatch'
+		| 'architecture_match'
+		| 'ambiguous_architecture'
+		| 'unsupported'
+		| string;
 	summary: string;
 	ignitable: boolean;
 	single_node_managed: boolean;
@@ -1151,7 +1246,13 @@ export interface IgnitionValidateResponse {
 	cluster_nodes: number;
 	cluster_platform?: string | null;
 	recommended_tp?: number | null;
-	fit_verdict: 'fits_single_node' | 'fits_multi_node' | 'tight' | 'exceeds_cluster' | 'unknown' | string;
+	fit_verdict:
+		| 'fits_single_node'
+		| 'fits_multi_node'
+		| 'tight'
+		| 'exceeds_cluster'
+		| 'unknown'
+		| string;
 	tp_estimates?: IgnitionTpEstimate[];
 	local_checkpoint_dir?: string | null;
 	models_dir_shared?: boolean;
@@ -1298,6 +1399,11 @@ export interface ToolUpgradeResult {
 }
 
 export interface MaintenanceClearResponse {
+	cleared: boolean;
+	job: null;
+}
+
+export interface FlareUpdateClearResponse {
 	cleared: boolean;
 	job: null;
 }
@@ -1533,7 +1639,14 @@ export interface FlareUpdateTarget {
 
 export interface FlareUpdateJob {
 	id: number;
-	state: 'resolving' | 'building' | 'installing' | 'verifying' | 'succeeded' | 'failed' | 'cancelled';
+	state:
+		| 'resolving'
+		| 'building'
+		| 'installing'
+		| 'verifying'
+		| 'succeeded'
+		| 'failed'
+		| 'cancelled';
 	requested_by: string;
 	started_at: number;
 	finished_at?: number | null;
@@ -1587,7 +1700,3 @@ export interface FlareUpdateSnapshot {
 	job: FlareUpdateJob | null;
 	parity: FlareParityReport | null;
 }
-
-
-
-

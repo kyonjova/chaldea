@@ -1,0 +1,258 @@
+import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
+import { createRequire } from 'node:module';
+import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const require = createRequire(import.meta.url);
+const { chromium } = require(process.env.PLAYWRIGHT_MODULE || 'playwright');
+const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+const port = Number(process.env.AURORA_E2E_PORT || 5199);
+const externalBase = process.env.AURORA_E2E_BASE_URL?.trim();
+const baseUrl = externalBase || `http://127.0.0.1:${port}`;
+const dataDir = mkdtempSync(path.join(tmpdir(), 'chaldea-aurora-smoke-'));
+const chromiumHome = path.join(dataDir, 'chromium-home');
+
+let server;
+let browser;
+
+async function launchBrowser() {
+	mkdirSync(path.join(chromiumHome, '.config'), { recursive: true });
+	const explicit = process.env.CHROMIUM_EXECUTABLE?.trim();
+	const candidates = explicit
+		? [{ executablePath: explicit }]
+		: process.platform === 'linux'
+			? [
+					{},
+					{ executablePath: '/usr/bin/chromium' },
+					{ executablePath: '/usr/lib/chromium/chromium' }
+				]
+			: [{}];
+	const errors = [];
+	for (const candidate of candidates) {
+		try {
+			const launched = await chromium.launch({
+				headless: true,
+				args: ['--no-sandbox'],
+				...candidate,
+				env: candidate.executablePath
+					? {
+							...process.env,
+							HOME: chromiumHome,
+							XDG_CONFIG_HOME: path.join(chromiumHome, '.config')
+						}
+					: process.env
+			});
+			const label = candidate.executablePath ?? 'Playwright bundled Chromium';
+			console.log(`[smoke] browser: ${await launched.version()} (${label})`);
+			return launched;
+		} catch (error) {
+			errors.push(error);
+		}
+	}
+	if (explicit) throw errors[0];
+	throw new AggregateError(
+		errors,
+		'No Chromium browser could be launched (tried Playwright bundled browser and system paths)'
+	);
+}
+
+async function waitForServer(url, timeoutMs = 30_000) {
+	const deadline = Date.now() + timeoutMs;
+	while (Date.now() < deadline) {
+		if (server && (server.exitCode !== null || server.signalCode !== null)) {
+			throw new Error(
+				`Aurora dev server exited before becoming ready (code ${server.exitCode ?? server.signalCode})`
+			);
+		}
+		try {
+			const res = await fetch(url);
+			if (res.ok) return;
+		} catch {
+			// Vite is still starting.
+		}
+		await new Promise((resolve) => setTimeout(resolve, 200));
+	}
+	throw new Error(`Aurora dev server did not become ready at ${url}`);
+}
+
+async function main() {
+	if (!externalBase) {
+		server = spawn(
+			process.execPath,
+			[
+				path.join(root, 'node_modules/vite/bin/vite.js'),
+				'dev',
+				'--host',
+				'127.0.0.1',
+				'--port',
+				String(port),
+				'--strictPort'
+			],
+			{
+				cwd: root,
+				env: {
+					...process.env,
+					AURORA_MOCK: '1',
+					AURORA_DISABLE_AUTH: '1',
+					AURORA_DATA_DIR: dataDir
+				},
+				stdio: ['ignore', 'ignore', 'pipe']
+			}
+		);
+		server.stderr?.on('data', (chunk) => process.stderr.write(`[vite] ${chunk}`));
+		await waitForServer(baseUrl);
+	}
+
+	browser = await launchBrowser();
+	const context = await browser.newContext({ viewport: { width: 1440, height: 1000 } });
+	const page = await context.newPage();
+	const pageErrors = [];
+	page.on('pageerror', (err) => pageErrors.push(err.message));
+
+	// 1. Settings form validation and save against the mock API.
+	await page.goto(`${baseUrl}/system`, { waitUntil: 'networkidle' });
+	await page.getByRole('button', { name: 'Settings', exact: true }).click();
+	await page.getByText('Validated Uplink Settings').waitFor();
+	const maxBody = page.locator('#setting-openai\\.max_body_bytes');
+	await maxBody.waitFor();
+	await maxBody.fill('1');
+	await page.getByText('1 field error').waitFor();
+	assert.equal(
+		await page.getByRole('button', { name: /Save Settings/ }).isDisabled(),
+		true,
+		'Save must be disabled while a field has a validation error'
+	);
+	const currentMaxBody = await maxBody.inputValue();
+	const nextMaxBody = currentMaxBody === '524288' ? '262144' : '524288';
+	await maxBody.fill(nextMaxBody);
+	await page.getByText('1 unsaved change').waitFor();
+	await page.getByRole('button', { name: /Save Settings/ }).click();
+	await page.getByText('Saved 1 setting').waitFor();
+	assert.equal(await maxBody.inputValue(), nextMaxBody);
+
+	// 2. Sleep/wake on the Models page; unified-memory mock nodes expose no L1 option.
+	await page.goto(`${baseUrl}/models`, { waitUntil: 'networkidle' });
+	const groupCard = page
+		.locator('article')
+		.filter({ has: page.getByRole('heading', { name: 'ds41f', exact: true }) })
+		.first();
+	await groupCard.waitFor();
+	const sleepSelect = groupCard.getByLabel('Sleep level for ds41f');
+	await sleepSelect.waitFor();
+	const options = await sleepSelect
+		.locator('option')
+		.evaluateAll((nodes) => nodes.map((node) => node.value));
+	assert.deepEqual(options, ['auto', '2'], 'mock unified-memory nodes must not offer level 1');
+	await groupCard.getByRole('button', { name: 'Sleep', exact: true }).click();
+	await page.getByText(/Sleeping L2/).waitFor({ timeout: 10_000 });
+	const closeLogs = page.getByRole('button', { name: 'Close logs' });
+	if (await closeLogs.isVisible().catch(() => false)) await closeLogs.click();
+
+	await groupCard.getByRole('button', { name: 'Wake', exact: true }).click();
+	await page.getByText(/Sleeping L2/).waitFor({ state: 'detached', timeout: 10_000 });
+	await groupCard.getByRole('button', { name: 'Sleep', exact: true }).waitFor();
+
+	// 3. Group log Clear survives an SSE reconnect: the mock replays retained output on connect.
+	await groupCard.getByRole('button', { name: 'Logs', exact: true }).click();
+	const drawer = page.locator('aside[aria-label="Live Logs"]');
+	await drawer.waitFor();
+	const launchLine = drawer.getByText(/Flare Orbit launch/).first();
+	await launchLine.waitFor();
+	await drawer.getByRole('button', { name: 'Clear logs' }).click();
+	await page.waitForFunction(
+		() =>
+			!document
+				.querySelector('aside[aria-label="Live Logs"]')
+				?.textContent?.includes('Flare Orbit launch')
+	);
+	assert.equal(await drawer.getByText(/Flare Orbit launch/).count(), 0);
+	const disconnected = await page.evaluate(async () => {
+		const res = await fetch('/api/mock/logs/disconnect', {
+			method: 'POST',
+			headers: { 'Content-Type': 'application/json' },
+			body: JSON.stringify({ group: 'ds41f' })
+		});
+		return res.json();
+	});
+	assert.ok((disconnected.disconnected ?? 0) >= 1, 'mock should close the active group log stream');
+	await drawer.getByText('--- stream reconnected ---').waitFor({ timeout: 20_000 });
+	const liveLine = '[smoke] live output after reconnect';
+	const appended = await page.evaluate(async (line) => {
+		const res = await fetch('/api/mock/logs/append', {
+			method: 'POST',
+			headers: { 'Content-Type': 'application/json' },
+			body: JSON.stringify({ group: 'ds41f', line })
+		});
+		return { status: res.status, body: await res.text() };
+	}, liveLine);
+	assert.equal(appended.status, 200, appended.body);
+	await drawer.getByText(liveLine, { exact: false }).waitFor({ timeout: 5_000 });
+	assert.equal(
+		await drawer.getByText(/Flare Orbit launch/).count(),
+		0,
+		'cleared group logs must not reappear after reconnect replay'
+	);
+	await drawer.getByRole('button', { name: 'Close logs' }).click();
+
+	// 4. Finished Flare-update logs auto-collapse five minutes after the server finish time.
+	await page.goto(`${baseUrl}/system`, { waitUntil: 'networkidle' });
+	await page.getByText('FLEET HYPERFLARE UPDATE', { exact: false }).waitFor();
+	await page.clock.install();
+	const started = await page.evaluate(async () => {
+		const res = await fetch('/api/flare-update/start', {
+			method: 'POST',
+			headers: { 'Content-Type': 'application/json' },
+			body: JSON.stringify({ force: true })
+		});
+		return res.json();
+	});
+	assert.ok(started.job?.id, 'mock Flare update job should start');
+	let finished = false;
+	for (let attempt = 0; attempt < 80; attempt += 1) {
+		const snapshot = await (await fetch(`${baseUrl}/api/flare-update`)).json();
+		if (snapshot.job?.state === 'succeeded') {
+			finished = true;
+			break;
+		}
+		await new Promise((resolve) => setTimeout(resolve, 250));
+	}
+	assert.equal(finished, true, 'mock Flare update job should finish');
+	await page.getByRole('button', { name: /Close Logs/ }).waitFor({ timeout: 10_000 });
+	await page.clock.fastForward(301_000);
+	await page.getByRole('button', { name: /Show Logs/ }).waitFor({ timeout: 10_000 });
+
+	assert.deepEqual(pageErrors, [], `page errors: ${pageErrors.join('; ')}`);
+	await context.close();
+}
+
+try {
+	await main();
+	console.log('Aurora browser smoke test passed');
+} catch (error) {
+	console.error(error);
+	process.exitCode = 1;
+} finally {
+	await browser?.close().catch(() => {});
+	if (server) {
+		const exited = new Promise((resolve) => {
+			if (server.exitCode !== null || server.signalCode) resolve(true);
+			else server.once('exit', () => resolve(true));
+		});
+		server.kill('SIGTERM');
+		const stopped = await Promise.race([
+			exited,
+			new Promise((resolve) => setTimeout(() => resolve(false), 1000))
+		]);
+		if (!stopped) {
+			server.kill('SIGKILL');
+			await Promise.race([
+				exited,
+				new Promise((resolve) => setTimeout(() => resolve(false), 1000))
+			]);
+		}
+	}
+	rmSync(dataDir, { recursive: true, force: true });
+}

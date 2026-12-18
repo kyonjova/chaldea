@@ -259,6 +259,24 @@ pub(super) async fn cancel_flare_update(
     Ok((StatusCode::ACCEPTED, Json(json!({ "job": job.redacted() }))))
 }
 
+pub(super) async fn clear_flare_update(
+    State(app): State<Arc<App>>,
+    Extension(KeyName(key)): Extension<KeyName>,
+) -> Result<Json, ApiError> {
+    let cleared = app.flare_update.clear()?;
+    if cleared {
+        app.record_audit(
+            "maintenance",
+            json!({
+                "event": "flare_update_cleared",
+                "key": key,
+            }),
+        )
+        .await;
+    }
+    Ok(Json(json!({ "cleared": cleared, "job": null })))
+}
+
 pub(super) async fn stream_flare_update(
     State(app): State<Arc<App>>,
     Extension(KeyName(key)): Extension<KeyName>,

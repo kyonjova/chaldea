@@ -1254,7 +1254,8 @@ pub(crate) enum IdleUnloadTickOutcome {
 /// exempt from idle auto-unload.
 pub(crate) async fn idle_unload_tick(app: &Arc<App>) -> IdleUnloadTickOutcome {
     let cfg = &app.config.openai.hotswap;
-    if cfg.idle_unload_minutes == 0 {
+    let idle_unload_minutes = app.idle_unload.effective(cfg.idle_unload_minutes);
+    if idle_unload_minutes == 0 {
         return IdleUnloadTickOutcome::Disabled;
     }
 
@@ -1303,6 +1304,7 @@ pub(crate) async fn idle_unload_tick(app: &Arc<App>) -> IdleUnloadTickOutcome {
         .into_iter()
         .filter(|g| {
             g.serving
+                && !g.sleeping
                 && !excluded.contains(&g.group)
                 && idle_return_target.as_deref() != Some(g.group.as_str())
         })
@@ -1311,7 +1313,7 @@ pub(crate) async fn idle_unload_tick(app: &Arc<App>) -> IdleUnloadTickOutcome {
         return IdleUnloadTickOutcome::NoRunningGroups;
     }
 
-    let idle_threshold = Duration::from_secs(cfg.idle_unload_minutes.saturating_mul(60));
+    let idle_threshold = Duration::from_secs(idle_unload_minutes.saturating_mul(60));
     let min_dwell = Duration::from_secs(cfg.min_dwell_seconds);
     let last_swap_active_dwell = active_last_swap_dwell(app, cfg.min_dwell_seconds);
 
@@ -1354,8 +1356,24 @@ pub(crate) async fn idle_unload_tick(app: &Arc<App>) -> IdleUnloadTickOutcome {
     // Stamp before calling `control::stop` so a refusal or failure backs off cleanly.
     app.store.touch_group_activity(&victim_group);
 
-    let opts = stop_drain(cfg);
-    match control::stop(app, &victim_group, "openai-idle-unload", opts).await {
+    let action = cfg.idle_unload_action;
+    let result = match action {
+        crate::config::IdleUnloadAction::Stop => {
+            let opts = stop_drain(cfg);
+            control::stop(app, &victim_group, "openai-idle-unload", opts).await
+        }
+        crate::config::IdleUnloadAction::Sleep => {
+            control::sleep(
+                app,
+                &victim_group,
+                "openai-idle-unload",
+                cfg.idle_unload_sleep_level,
+                None,
+            )
+            .await
+        }
+    };
+    match result {
         Ok(op) => {
             app.openai
                 .idle_unloads_total
@@ -1366,8 +1384,9 @@ pub(crate) async fn idle_unload_tick(app: &Arc<App>) -> IdleUnloadTickOutcome {
                     "event": "openai_idle_unload",
                     "source": "openai-router",
                     "target_group": victim_group,
+                    "action": action.as_str(),
                     "idle_seconds": idle_seconds,
-                    "idle_unload_minutes": cfg.idle_unload_minutes,
+                    "idle_unload_minutes": idle_unload_minutes,
                     "operation_id": op.id,
                     "outcome": "triggered",
                 }),
@@ -1383,6 +1402,7 @@ pub(crate) async fn idle_unload_tick(app: &Arc<App>) -> IdleUnloadTickOutcome {
                     "event": "openai_idle_unload",
                     "source": "openai-router",
                     "target_group": victim_group,
+                    "action": action.as_str(),
                     "idle_seconds": idle_seconds,
                     "outcome": "skipped",
                     "reason": format!("{refusal:?}"),

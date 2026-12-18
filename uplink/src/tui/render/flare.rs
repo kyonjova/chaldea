@@ -96,6 +96,9 @@ struct FlareHeaderFlags {
     is_pure_diffusion: bool,
     is_pure_video: bool,
     is_omni: bool,
+    is_audio_speech: bool,
+    sleeping: bool,
+    sleep_level: Option<u8>,
 }
 
 fn build_flare_header(
@@ -139,6 +142,16 @@ fn build_flare_header(
         format!(" {}[DIFFUSION]{}", fg(t.violet), RESET)
     } else if flags.is_omni {
         format!(" {}[OMNI]{}", fg(t.aqua), RESET)
+    } else if flags.is_audio_speech {
+        format!(" {}[TTS]{}", fg(t.aqua), RESET)
+    } else {
+        String::new()
+    };
+    let sleep_badge = if flags.sleeping {
+        match flags.sleep_level {
+            Some(level) => format!(" {}[SLEEP L{level}]{}", fg(t.amber), RESET),
+            None => format!(" {}[SLEEP]{}", fg(t.amber), RESET),
+        }
     } else {
         String::new()
     };
@@ -163,12 +176,13 @@ fn build_flare_header(
         String::new()
     };
     let title = format!(
-        " {}{}✦{} {}{}{}{} ",
+        " {}{}✦{} {}{}{}{}{} ",
         fg(dot_col),
         BOLD,
         RESET,
         model_text,
         modality_badge,
+        sleep_badge,
         arrows,
         multi_badge
     );
@@ -798,6 +812,78 @@ fn push_flare_host_cache_row(t: &Theme, d: &crate::prom::FlareDetail, body: &mut
     ));
 }
 
+fn push_flare_kv_pages_row(t: &Theme, d: &crate::prom::FlareDetail, body: &mut Vec<String>) {
+    let has_any = d.request_kv_pages.is_some()
+        || d.request_kv_tokens.is_some()
+        || d.reserved_kv_pages.is_some()
+        || d.kv_cache_usage_ratio.is_some()
+        || d.cached_kv_pages_pinned.is_some()
+        || d.cached_kv_pages_idle.is_some();
+    if !has_any {
+        return;
+    }
+    let mut parts = Vec::new();
+    if let Some(ratio) = d.kv_cache_usage_ratio {
+        parts.push(format!("usage {:.0}%", ratio * 100.0));
+    }
+    if let Some(pages) = d.request_kv_pages {
+        parts.push(format!("request {pages} pages"));
+    }
+    if let Some(tokens) = d.request_kv_tokens {
+        parts.push(format!("{tokens} tok"));
+    }
+    if let Some(pages) = d.reserved_kv_pages {
+        parts.push(format!("reserved {pages} pages"));
+    }
+    if let Some(pages) = d.cached_kv_pages_pinned {
+        parts.push(format!("pinned {pages}"));
+    }
+    if let Some(pages) = d.cached_kv_pages_idle {
+        parts.push(format!("idle {pages}"));
+    }
+    body.push(format!(
+        "{}{}KV PAGES {}{}",
+        fg(t.subtext),
+        BOLD,
+        parts.join(" · "),
+        RESET
+    ));
+}
+
+fn push_flare_process_row(t: &Theme, d: &crate::prom::FlareDetail, body: &mut Vec<String>) {
+    let has_any = d.process_resident_memory_bytes.is_some()
+        || d.process_virtual_memory_bytes.is_some()
+        || d.process_cpu_seconds_total.is_some()
+        || d.process_open_fds.is_some()
+        || d.process_max_fds.is_some();
+    if !has_any {
+        return;
+    }
+    let mut parts = Vec::new();
+    if let Some(bytes) = d.process_resident_memory_bytes {
+        parts.push(format!("RSS {}", fmt_bytes_gib(bytes)));
+    }
+    if let Some(bytes) = d.process_virtual_memory_bytes {
+        parts.push(format!("VSZ {}", fmt_bytes_gib(bytes)));
+    }
+    if let Some(seconds) = d.process_cpu_seconds_total {
+        parts.push(format!("CPU {seconds:.1}s"));
+    }
+    match (d.process_open_fds, d.process_max_fds) {
+        (Some(open), Some(max)) => parts.push(format!("fds {open}/{max}")),
+        (Some(open), None) => parts.push(format!("fds {open}")),
+        (None, Some(max)) => parts.push(format!("fds ?/{max}")),
+        (None, None) => {}
+    }
+    body.push(format!(
+        "{}{}PROCESS {}{}",
+        fg(t.subtext),
+        BOLD,
+        parts.join(" · "),
+        RESET
+    ));
+}
+
 fn push_flare_engram_row(
     t: &Theme,
     eg: &crate::prom::EngramDetail,
@@ -1110,12 +1196,18 @@ fn render_active_flare_card(
     let is_pure_diffusion = detail.is_some_and(|d| d.model.is_pure_diffusion());
     let is_pure_video = detail.is_some_and(|d| d.model.is_pure_video());
     let is_omni = detail.is_some_and(|d| d.model.is_omni());
+    let is_audio_speech = detail.is_some_and(|d| d.model.produces_audio_speech());
+    let sleeping = grp.sleeping || detail.is_some_and(|d| d.sleeping);
+    let sleep_level = grp.sleep_level;
 
     let flags = FlareHeaderFlags {
-        is_busy,
+        is_busy: is_busy && !sleeping,
         is_pure_diffusion,
         is_pure_video,
         is_omni,
+        is_audio_speech,
+        sleeping,
+        sleep_level,
     };
     let (title, rtag) = build_flare_header(ctx, group_name, grp, inner_w, &flags);
     let mut body = Vec::new();
@@ -1157,6 +1249,8 @@ fn render_active_flare_card(
     // 4. Optional DRAM/NVMe host cache row + 4b. Dynamic Engram / PLE telemetry
     if let Some(d) = detail {
         push_flare_host_cache_row(t, d, &mut body);
+        push_flare_kv_pages_row(t, d, &mut body);
+        push_flare_process_row(t, d, &mut body);
         if let Some(eg) = d.engram.as_ref() {
             push_flare_engram_row(t, eg, inner_w, &mut body);
         }

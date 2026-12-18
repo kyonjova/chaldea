@@ -166,7 +166,7 @@ fn renders_valid_uplink_toml_and_runs_noninteractive_init_and_doctor() {
     assert!(cfg_dir.join("tls/key.pem").is_file());
 
     // 3. `collect_doctor_report` validates config, keys, TLS, and models_dir cleanly.
-    let report = collect_doctor_report(&cfg_dir, &state_dir, false);
+    let report = collect_doctor_report(&cfg_dir, &state_dir, false, None);
     assert_eq!(
         report
             .checks
@@ -217,7 +217,7 @@ fn renders_valid_uplink_toml_and_runs_noninteractive_init_and_doctor() {
     let mut with_unknown = fs::read_to_string(cfg_dir.join("uplink.toml")).unwrap();
     with_unknown.push_str("\n[future_section]\nenabled = true\n");
     fs::write(cfg_dir.join("uplink.toml"), with_unknown).unwrap();
-    let warn_report = collect_doctor_report(&cfg_dir, &state_dir, false);
+    let warn_report = collect_doctor_report(&cfg_dir, &state_dir, false, None);
     let cfg_check = warn_report
         .checks
         .iter()
@@ -266,7 +266,7 @@ fn init_auto_upgrades_existing_config_preserving_secrets_and_doctor_reports_unse
 
     // 1. Legacy uplink.toml missing `schema_version` and optional sections, but containing
     //    secrets (`[openai].api_keys`, `[[gateway_hook]].token`) and an unknown `[future_section]`.
-    let legacy = r#"
+    let legacy = r#"# keep-this-comment-mark
 listen = "127.0.0.1:7575"
 cluster = "sparks"
 
@@ -288,7 +288,7 @@ keep_unknown = true
     fs::set_permissions(&cfg_path, fs::Permissions::from_mode(0o600)).unwrap();
 
     // Doctor reports `config_features` as `info` (never failing) listing missing schema_version & unset blocks.
-    let before_doc = collect_doctor_report(&cfg_dir, &state_dir, false);
+    let before_doc = collect_doctor_report(&cfg_dir, &state_dir, false, None);
     let feat_chk = before_doc
         .checks
         .iter()
@@ -319,6 +319,10 @@ keep_unknown = true
     assert!(
         upgraded_text.contains("schema_version = 1"),
         "{upgraded_text}"
+    );
+    assert!(
+        upgraded_text.contains("# keep-this-comment-mark"),
+        "upgrade must preserve existing comments: {upgraded_text}"
     );
     assert!(
         upgraded_text.contains("sk-keep-me-secret"),
@@ -443,7 +447,7 @@ enabled = false
 audit_keep_files = 3
 "#;
     fs::write(&cfg_path, complete_future).unwrap();
-    let future_doc = collect_doctor_report(&cfg_dir, &state_dir, false);
+    let future_doc = collect_doctor_report(&cfg_dir, &state_dir, false, None);
     let future_chk = future_doc
         .checks
         .iter()
@@ -480,7 +484,7 @@ enabled = false
 audit_keep_files = 3
 "#;
     fs::write(&cfg_path, complete).unwrap();
-    let full_doc = collect_doctor_report(&cfg_dir, &state_dir, false);
+    let full_doc = collect_doctor_report(&cfg_dir, &state_dir, false, None);
     let full_chk = full_doc
         .checks
         .iter()

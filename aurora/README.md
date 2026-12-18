@@ -17,6 +17,35 @@ On first visit, Aurora opens `/setup` to register your single admin email and pa
 (stored as a salted scrypt hash in `.data/auth.json` with mode `0600`). Once registered,
 open registration locks permanently.
 
+Aurora currently has a single-admin trust model: every signed-in session can use Aurora's
+server proxy for Uplink endpoints, including Admin-scoped Settings writes when the proxy key
+has admin scope. There are no viewer/operator/admin roles yet, so treat Aurora access as full
+administrative access. Multi-user roles and per-role settings-write authority (for example an
+`AURORA_ALLOW_SETTINGS_WRITE` allowlist or re-authentication before writes) are tracked in
+[`TODO.md`](../TODO.md).
+
+## Development Checks
+
+```bash
+pnpm test        # unit and mock tests (node --test)
+pnpm check       # svelte-kit sync + svelte-check
+pnpm format:check # Prettier gate for src/e2e (legacy files in .prettierignore)
+pnpm build       # production build
+pnpm exec playwright install chromium
+pnpm test:e2e    # browser smoke test against the built-in mock dev server
+```
+
+The browser smoke test starts `vite dev` with `AURORA_MOCK=1` and
+`AURORA_DISABLE_AUTH=1` on port `5199`. Override the port with `AURORA_E2E_PORT`
+when no other dev server is running for this checkout, or point
+`AURORA_E2E_BASE_URL` at an already-running mock server. Set
+`CHROMIUM_EXECUTABLE` to use a system Chromium instead of Playwright's download;
+without it the test falls back to `/usr/bin/chromium` or
+`/usr/lib/chromium/chromium` when available. The test covers Settings form
+validation/save, unified-memory sleep/wake controls, group-log Clear followed by
+an SSE reconnect (cleared lines stay hidden and new output appears), and finished
+Flare-update log auto-hide using the mock server.
+
 ## Production Docker Deployment (Behind Nginx Proxy Manager / HTTPS)
 
 1. Generate a dedicated API key on your Orbit controller host:

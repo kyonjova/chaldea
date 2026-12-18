@@ -93,6 +93,10 @@ pub struct Run {
     #[serde(default)]
     pub running: bool,
     #[serde(default)]
+    pub sleeping: bool,
+    #[serde(default)]
+    pub sleep_level: Option<u8>,
+    #[serde(default)]
     pub exit: Option<i32>,
     #[serde(default)]
     pub uptime_seconds: u64,
@@ -224,6 +228,10 @@ pub struct SampleGroup {
     pub rank: u32,
     #[serde(default)]
     pub running: bool,
+    #[serde(default)]
+    pub sleeping: bool,
+    #[serde(default)]
+    pub sleep_level: Option<u8>,
     #[serde(default)]
     pub exit: Option<i32>,
     #[serde(default)]
@@ -359,6 +367,18 @@ impl Flare {
     /// `flare orbit stop GROUP`, by name or launch identifier. It returns once the ranks exited.
     pub fn stop(&self, group: &str) -> Command {
         Self::piped(self.orbit(&["stop", group]))
+    }
+
+    /// `flare orbit sleep --level LEVEL --timeout SECONDS GROUP`.
+    pub fn sleep(&self, group: &str, level: u8, timeout_seconds: u64) -> Command {
+        let level = level.to_string();
+        let timeout = timeout_seconds.to_string();
+        Self::piped(self.orbit(&["sleep", "--level", &level, "--timeout", &timeout, group]))
+    }
+
+    /// `flare orbit wake GROUP`.
+    pub fn wake(&self, group: &str) -> Command {
+        Self::piped(self.orbit(&["wake", group]))
     }
 
     /// `flare orbit attach LAUNCH`: the launch's retained output, then its live output.

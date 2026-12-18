@@ -19,7 +19,7 @@ include_http_services = false            # set true to also route kind="http" au
 # connect_timeout_seconds = 10           # 1..=60s upstream rank-0 TCP connect budget
 ```
 
-Keep inference bearer keys separate from Uplink's admin keys (`keys.toml`). Listener `:7979` serves only `/health`, `/v1/models`, `/v1/model/info`, and `/v1/*` inference routes — including chat, embeddings, `/v1/images/*`, and async `/v1/videos` (`POST`, `GET`, `GET /{id}`, `GET /{id}/content` with HTTP `Range`, and `DELETE /{id}` with sticky rank-0 job routing) plus the un-versioned `/models`, `/models/{*id}`, and `/model/info` aliases — zero `/api/*` cluster-control endpoints exist on this port.
+Keep inference bearer keys separate from Uplink's admin keys (`keys.toml`). Listener `:7979` serves only `/health`, `/v1/models`, `/v1/model/info`, `/tokenize`, and `/v1/*` inference routes — including chat, embeddings, `/v1/images/*`, streaming `/v1/audio/speech` with `/v1/audio/voices` management, and async `/v1/videos` (`POST`, `GET`, `GET /{id}`, `GET /{id}/content` with HTTP `Range`, and `DELETE /{id}` with sticky rank-0 job routing) plus the un-versioned `/models`, `/models/{*id}`, and `/model/info` aliases — zero `/api/*` cluster-control endpoints exist on this port.
 
 ### Generating & Supplying the Inference API Key (`uplink.env`)
 
@@ -68,6 +68,10 @@ z-image = "z-image-turbo"
 Uplink persists every observed `group → (model_id, ModelMetadata)` mapping atomically to `state/group-models.json` (`0600`) so dormant saved groups continue advertising accurate model IDs, `max_model_len`, and modalities in `GET /v1/models` and `GET /v1/model/info` immediately after restarts. Deleted groups are pruned automatically on `DELETE /api/groups/{name}`.
 
 `idle_unload_minutes` also works **standalone** (even when `[openai.hotswap].enabled = false` or `[openai].enabled = false`): any non-excluded serving Flare group with zero router and Flare traffic (verified against a live metrics stream, including sub-second direct requests) for `idle_unload_minutes` is gracefully drained and stopped while active sibling groups on disjoint Sparks stay hot. When both `idle_return_group` and `idle_unload_minutes` are set, `idle_return_group` stays warm (exempt from idle auto-unload) while other auxiliary groups still unload on idle; leave `idle_return_group` unset if you want all models to unload to zero. ComfyUI and auxiliary services are never stopped by idle auto-unload (use `[quiet_hours]` for scheduled full-stack unloads).
+
+Set `idle_unload_action = "sleep"` to put an idle group into Helios GPU sleep instead of stopping it. `idle_unload_sleep_level` defaults to `"auto"` (level 2 on GB10 unified memory, level 1 on discrete GPUs). Sleep-mode groups must be launched with `--wake-on-request` so Helios wakes on demand; without it, requests receive `503 server is sleeping`. Uplink does not wake sleeping groups before routing.
+
+You can adjust `idle_unload_minutes` live from Aurora's **Models** gateway bar (quick presets plus a reset-to-config button) or with `POST /api/gateway/idle-unload` (`admin` scope): send `{"idle_unload_minutes": N}` (`0..=10080`, `0` disables) to set a runtime override, or `{"reset": true}` to remove it. The override is persisted atomically to `state_dir/openai-idle-unload.json` (mode `0600`) and takes effect on the next watchdog tick without editing `uplink.toml` or restarting Uplink; `[openai.hotswap].idle_unload_minutes` remains the fallback default.
 
 After restarting Uplink (`systemctl --user restart chaldea-uplink`), verify the listener:
 

@@ -1,5 +1,8 @@
 use super::*;
 
+const SLEEP_COMMAND_GRACE: Duration = Duration::from_secs(300);
+const WAKE_COMMAND_TIMEOUT: Duration = Duration::from_secs(1800);
+
 /// Names of the running groups with a rank on one of `nodes`, or on any node when the
 /// definition names none. Groups on these nodes share their GPUs with the target.
 pub(crate) fn holders(ls: &Ls, nodes: &[String]) -> Vec<String> {
@@ -769,6 +772,8 @@ pub(super) enum Plan {
     ServiceStart { service: Box<RegisteredService> },
     ComfyStart,
     Purge { nodes: Vec<String> },
+    Sleep { level: u8, timeout_seconds: u64 },
+    Wake,
 }
 
 async fn run_planned_stop(
@@ -887,6 +892,60 @@ pub(super) async fn carry(app: Arc<App>, operation: Operation, plan: Plan, mut c
                     )));
                 }
             }
+            Plan::Sleep {
+                level,
+                timeout_seconds,
+            } => {
+                app.control.phase(id, OperationPhase::Sleeping);
+                let what = format!(
+                    "flare orbit sleep --level {level} --timeout {timeout_seconds} {}",
+                    operation.group
+                );
+                app.control.log(id, format!("$ {what}"));
+                let (status, lines) = run_logged(
+                    &app,
+                    id,
+                    app.flare.sleep(&operation.group, *level, *timeout_seconds),
+                    &what,
+                    Duration::from_secs(
+                        timeout_seconds.saturating_add(SLEEP_COMMAND_GRACE.as_secs()),
+                    ),
+                    Some(&mut cancel),
+                )
+                .await?;
+                if !status.success() {
+                    return Err(StepError::Failed(format!(
+                        "{what} failed ({status}): {}",
+                        last_error(&lines)
+                    )));
+                }
+                if let Ok(sample) = app.flare.metrics_once().await {
+                    app.store.ingest_fallback(&sample);
+                }
+            }
+            Plan::Wake => {
+                app.control.phase(id, OperationPhase::Waking);
+                let what = format!("flare orbit wake {}", operation.group);
+                app.control.log(id, format!("$ {what}"));
+                let (status, lines) = run_logged(
+                    &app,
+                    id,
+                    app.flare.wake(&operation.group),
+                    &what,
+                    WAKE_COMMAND_TIMEOUT,
+                    Some(&mut cancel),
+                )
+                .await?;
+                if !status.success() {
+                    return Err(StepError::Failed(format!(
+                        "{what} failed ({status}): {}",
+                        last_error(&lines)
+                    )));
+                }
+                if let Ok(sample) = app.flare.metrics_once().await {
+                    app.store.ingest_fallback(&sample);
+                }
+            }
         }
         Ok(())
     }
@@ -917,6 +976,8 @@ pub(super) async fn carry(app: Arc<App>, operation: Operation, plan: Plan, mut c
                     OperationKind::Start | OperationKind::Switch | OperationKind::Launch => {
                         OperationPhase::Serving
                     }
+                    OperationKind::Sleep => OperationPhase::Sleeping,
+                    OperationKind::Wake => OperationPhase::Serving,
                 };
             }
             Err(StepError::Failed(error)) => {

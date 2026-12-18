@@ -171,6 +171,72 @@ pub(super) fn encode_hf_revision(rev: &str) -> String {
     rev.replace('%', "%25").replace('/', "%2F")
 }
 
+/// Classify a downloaded FLARE core variant against the remote branch commit and report whether
+/// the result came from a commit comparison. `local_commit` must already be resolved from the
+/// sidecar or HF metadata; without one, a sidecar that only names the branch falls back to
+/// revision-name matching.
+pub(super) fn classify_core_local_status(
+    sidecar: Option<&DownloadSidecar>,
+    branch: &str,
+    remote_commit: &str,
+    local_commit: Option<&str>,
+) -> (&'static str, bool) {
+    let Some(sc) = sidecar else {
+        return ("present_unverified", false);
+    };
+    let local_known = local_commit.map(str::trim).filter(|s| !s.is_empty());
+    if let Some(local) = local_known
+        && !remote_commit.is_empty()
+    {
+        return if local.eq_ignore_ascii_case(remote_commit) {
+            ("up_to_date", true)
+        } else {
+            ("update_available", true)
+        };
+    }
+    if sc.revision == branch
+        || (!remote_commit.is_empty() && sc.revision.eq_ignore_ascii_case(remote_commit))
+    {
+        ("up_to_date", false)
+    } else {
+        ("update_available", false)
+    }
+}
+
+/// Compute `local_status` for a core variant directory, reading the sidecar and (for
+/// downloads recorded before `commit` was stored there) HF's local-dir metadata.
+pub(super) fn core_variant_local_status(
+    target_dir: &Path,
+    branch: &str,
+    remote_commit: &str,
+) -> &'static str {
+    core_variant_local_state(target_dir, branch, remote_commit).0
+}
+
+/// Like [`core_variant_local_status`], also returning whether the status is commit-verified and
+/// the resolved local commit (when known).
+pub(super) fn core_variant_local_state(
+    target_dir: &Path,
+    branch: &str,
+    remote_commit: &str,
+) -> (&'static str, bool, Option<String>) {
+    if !target_dir.is_dir() {
+        return ("not_downloaded", false, None);
+    }
+    let sidecar = read_sidecar(target_dir);
+    let local_commit = match sidecar.as_ref() {
+        Some(sc) if sc.commit.as_deref().is_some_and(|c| !c.trim().is_empty()) => sc.commit.clone(),
+        Some(_) | None => read_local_hf_commit(target_dir),
+    };
+    let (status, verified) = classify_core_local_status(
+        sidecar.as_ref(),
+        branch,
+        remote_commit,
+        local_commit.as_deref(),
+    );
+    (status, verified, local_commit)
+}
+
 pub(super) async fn fetch_hf_branch_tree(
     repo: &str,
     branch: &str,
@@ -295,15 +361,8 @@ pub(super) async fn fetch_core_repo_entry(
             evaluate_branch_compat(&class, cluster_platform, cluster_gpus);
         let dir_name = core_dir_name(repo, &rev);
         let target_dir = cores_dir.join(&dir_name);
-        let local_status = if target_dir.is_dir() {
-            match read_sidecar(&target_dir) {
-                Some(sc) if sc.revision == rev || sc.revision == commit => "up_to_date",
-                Some(_) => "update_available",
-                None => "present_unverified",
-            }
-        } else {
-            "not_downloaded"
-        };
+        let (local_status, local_status_verified, local_commit) =
+            core_variant_local_state(&target_dir, &rev, &commit);
         let tree = tree_map.get(&rev).copied();
         variants.push(CoreBranchVariant {
             flare_command: format_flare_download_cmd(repo, &rev),
@@ -321,6 +380,8 @@ pub(super) async fn fetch_core_repo_entry(
             has_publisher_json: tree.map(|t| t.3),
             dir_name,
             local_status,
+            local_status_verified,
+            local_commit,
             cached_on_nodes: Vec::new(),
         });
     }
@@ -942,20 +1003,8 @@ pub async fn get_core_catalog(app: &App, force_refresh: bool) -> CoreCatalogResp
                 for entry in &mut repos {
                     for v in &mut entry.variants {
                         let target_dir = cdir_check.join(&v.dir_name);
-                        v.local_status = if target_dir.is_dir() {
-                            match read_sidecar(&target_dir) {
-                                Some(sc)
-                                    if sc.revision == v.revision
-                                        || sc.revision == v.target_commit =>
-                                {
-                                    "up_to_date"
-                                }
-                                Some(_) => "update_available",
-                                None => "present_unverified",
-                            }
-                        } else {
-                            "not_downloaded"
-                        };
+                        v.local_status =
+                            core_variant_local_status(&target_dir, &v.revision, &v.target_commit);
                     }
                 }
                 repos

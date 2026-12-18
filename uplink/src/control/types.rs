@@ -20,6 +20,8 @@ pub enum OperationKind {
     FullStart,
     FullStop,
     FullRestart,
+    Sleep,
+    Wake,
 }
 
 impl OperationKind {
@@ -38,6 +40,8 @@ impl OperationKind {
             Self::FullStart => "full_start",
             Self::FullStop => "full_stop",
             Self::FullRestart => "full_restart",
+            Self::Sleep => "sleep",
+            Self::Wake => "wake",
         }
     }
 
@@ -55,7 +59,9 @@ impl OperationKind {
             | Self::ComfyStop
             | Self::ServiceStart
             | Self::ServiceStop
-            | Self::FullStop => false,
+            | Self::FullStop
+            | Self::Sleep
+            | Self::Wake => false,
         }
     }
 }
@@ -63,6 +69,65 @@ impl OperationKind {
 impl std::fmt::Display for OperationKind {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(self.as_str())
+    }
+}
+
+/// Sleep level choice for a group sleep request. `Auto` resolves to level 2 on unified-memory
+/// nodes and level 1 on discrete GPUs; `Level1`/`Level2` are explicit overrides.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "SleepLevelRepr")]
+pub enum SleepLevel {
+    #[default]
+    #[serde(rename = "auto")]
+    Auto,
+    #[serde(rename = "1")]
+    Level1,
+    #[serde(rename = "2")]
+    Level2,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum SleepLevelRepr {
+    Text(String),
+    Int(i64),
+}
+
+impl TryFrom<SleepLevelRepr> for SleepLevel {
+    type Error = String;
+
+    fn try_from(repr: SleepLevelRepr) -> Result<Self, Self::Error> {
+        match repr {
+            SleepLevelRepr::Text(value) => match value.trim().to_ascii_lowercase().as_str() {
+                "auto" => Ok(Self::Auto),
+                "1" => Ok(Self::Level1),
+                "2" => Ok(Self::Level2),
+                other => Err(format!(
+                    "unknown sleep level '{other}' (expected auto, 1, or 2)"
+                )),
+            },
+            SleepLevelRepr::Int(1) => Ok(Self::Level1),
+            SleepLevelRepr::Int(2) => Ok(Self::Level2),
+            SleepLevelRepr::Int(other) => Err(format!(
+                "invalid sleep level {other} (expected auto, 1, or 2)"
+            )),
+        }
+    }
+}
+
+impl SleepLevel {
+    pub fn resolve(self, unified_memory: bool) -> u8 {
+        match self {
+            Self::Auto => {
+                if unified_memory {
+                    2
+                } else {
+                    1
+                }
+            }
+            Self::Level1 => 1,
+            Self::Level2 => 2,
+        }
     }
 }
 
@@ -109,6 +174,8 @@ pub enum OperationPhase {
     Stopped,
     Removed,
     Purged,
+    Sleeping,
+    Waking,
     Interrupted,
 }
 
@@ -129,6 +196,8 @@ impl OperationPhase {
             Self::Stopped => "stopped",
             Self::Removed => "removed",
             Self::Purged => "purged",
+            Self::Sleeping => "sleeping",
+            Self::Waking => "waking",
             Self::Interrupted => "interrupted",
         }
     }
@@ -168,18 +237,23 @@ pub struct Operation {
     /// Output of the commands the operation ran, oldest first.
     #[serde(default)]
     pub log: Vec<String>,
+    /// Total log lines ever appended to this operation (monotonic across the 400-line ring).
+    #[serde(default)]
+    pub log_seq: u64,
 }
 
 #[derive(Clone, Debug)]
 pub enum OperationEvent {
     State(Box<Operation>),
-    Line { id: u64, line: String },
+    Line { id: u64, line: String, seq: u64 },
 }
 
 pub fn operation_event_to_json(ev: &OperationEvent) -> (&'static str, Value) {
     match ev {
         OperationEvent::State(op) => ("state", json!(op)),
-        OperationEvent::Line { id, line } => ("line", json!({ "id": id, "line": line })),
+        OperationEvent::Line { id, line, seq } => {
+            ("line", json!({ "id": id, "line": line, "seq": seq }))
+        }
     }
 }
 

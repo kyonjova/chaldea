@@ -29,6 +29,116 @@ pub async fn switch(
     request(app, OperationKind::Switch, name, key, opts).await
 }
 
+fn running_group_runs(ls: &Ls, name: &str) -> Vec<(String, bool)> {
+    ls.nodes
+        .iter()
+        .flat_map(|node| {
+            node.groups
+                .iter()
+                .filter(|run| run.running && run.name == name)
+                .map(|run| (node.name.clone(), run.sleeping))
+        })
+        .collect()
+}
+
+/// Put a running group to sleep. `level = auto` selects level 2 on unified-memory nodes and
+/// level 1 on discrete GPUs. Never exposed on the OpenAI router.
+pub async fn sleep(
+    app: &Arc<App>,
+    name: &str,
+    key: &str,
+    level: SleepLevel,
+    timeout_seconds: Option<u64>,
+) -> Result<Operation, Refusal> {
+    if let Some(running) = app.control.running() {
+        return Err(Refusal::Busy(Box::new(running)));
+    }
+    let timeout_seconds = timeout_seconds.unwrap_or(30);
+    if !(1..=3600).contains(&timeout_seconds) {
+        return Err(Refusal::BadRequest(
+            "timeout_seconds must be between 1 and 3600".into(),
+        ));
+    }
+    app.invalidate().await;
+    let ls = app
+        .ls()
+        .await
+        .map_err(|error| Refusal::State(format!("cannot list the groups: {error}")))?;
+    let runs = running_group_runs(&ls, name);
+    if runs.is_empty() {
+        return Err(Refusal::State(format!("group {name} is not running")));
+    }
+    if runs.iter().any(|(_, sleeping)| *sleeping) {
+        return Err(Refusal::State(format!("group {name} is already sleeping")));
+    }
+    let mut nodes: Vec<String> = runs.into_iter().map(|(node, _)| node).collect();
+    nodes.sort();
+    nodes.dedup();
+    let unconfirmed = nodes
+        .iter()
+        .any(|node| app.store.node_memory_kind(node) != crate::metrics::MemoryKind::Device);
+    if level == SleepLevel::Level1 && unconfirmed {
+        return Err(Refusal::BadRequest(format!(
+            "level-1 sleep is unsupported for group {name} (unified-memory node or memory model unknown); use auto or level 2"
+        )));
+    }
+    let resolved = level.resolve(unconfirmed);
+    let (operation, cancel_rx, _) = app.control.begin_with_lease(
+        app,
+        BeginLease {
+            kind: OperationKind::Sleep,
+            group: name,
+            stops: Vec::new(),
+            initial_phase: OperationPhase::Sleeping,
+            warning: None,
+            key,
+            preempt_lease: false,
+            ignition_guard: IgnitionGuard::None,
+        },
+    )?;
+    let plan = Plan::Sleep {
+        level: resolved,
+        timeout_seconds,
+    };
+    tokio::spawn(carry(app.clone(), operation.clone(), plan, cancel_rx));
+    Ok(operation)
+}
+
+/// Wake a sleeping running group.
+pub async fn wake(app: &Arc<App>, name: &str, key: &str) -> Result<Operation, Refusal> {
+    if let Some(running) = app.control.running() {
+        return Err(Refusal::Busy(Box::new(running)));
+    }
+    app.invalidate().await;
+    let ls = app
+        .ls()
+        .await
+        .map_err(|error| Refusal::State(format!("cannot list the groups: {error}")))?;
+    let runs = running_group_runs(&ls, name);
+    if runs.is_empty() {
+        return Err(Refusal::State(format!("group {name} is not running")));
+    }
+    if !runs.iter().any(|(_, sleeping)| *sleeping) {
+        return Err(Refusal::State(format!("group {name} is not sleeping")));
+    }
+    let (operation, cancel_rx, _) = app.control.begin_with_lease(
+        app,
+        BeginLease {
+            kind: OperationKind::Wake,
+            group: name,
+            stops: Vec::new(),
+            initial_phase: OperationPhase::Waking,
+            warning: None,
+            key,
+            preempt_lease: false,
+            ignition_guard: IgnitionGuard::None,
+        },
+    )?;
+    let plan = Plan::Wake;
+    tokio::spawn(carry(app.clone(), operation.clone(), plan, cancel_rx));
+    Ok(operation)
+}
+
 /// Atomically evaluate `select_extra(&ls)` on the single fresh `app.ls()` snapshot, drain/stop
 /// all node-overlapping holders *and* selected extra victim groups under one `FleetLease` and
 /// one `Operation`, then start `name`. Returns `(operation, actually_added_extra_stops)`.
@@ -1058,6 +1168,7 @@ pub async fn remove_group(app: &Arc<App>, name: &str, key: &str) -> Result<Value
         started_at: now_millis(),
         finished_at: Some(now_millis()),
         log: Vec::new(),
+        log_seq: 0,
     };
     app.self_metrics
         .record_operation_outcome(OperationKind::Remove, OperationState::Succeeded);

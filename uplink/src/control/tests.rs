@@ -90,7 +90,9 @@ fn one_operation_runs_at_a_time() {
     for n in 0..LOG_LINES + 5 {
         control.log(2, format!("line {n}"));
     }
-    let log = control.snapshot().unwrap().log;
+    let snapshot = control.snapshot().unwrap();
+    assert_eq!(snapshot.log_seq, (LOG_LINES + 5) as u64);
+    let log = snapshot.log;
     assert_eq!(log.len(), LOG_LINES);
     assert_eq!(log[0], "line 5");
 }
@@ -109,6 +111,10 @@ fn builds_validated_flare_orbit_run_commands_with_nodes_and_persistence() {
         mtp_adaptive_verification: Some(true),
         mtp_adaptive_verification_alpha: Some(0.5),
         lossless_kv_compression: Some("gpu".into()),
+        audio_voices_dir: Some("/home/operator/flare-voices".into()),
+        sleep_on_idle: Some("30m".into()),
+        sleep_on_idle_level: Some("auto".into()),
+        wake_on_request: true,
         ..OrbitRunSpec::default()
     };
     let built = build_orbit_run(&spec, Some("sparks"), &TopologyConfig::default()).unwrap();
@@ -122,7 +128,55 @@ fn builds_validated_flare_orbit_run_commands_with_nodes_and_persistence() {
     assert!(built.command.contains("--embedding-table-storage ram"));
     assert!(built.command.contains("--mtp-draft-tokens 7"));
     assert!(built.command.contains("--lossless-kv-compression gpu"));
+    assert!(
+        built
+            .command
+            .contains("--audio-voices-dir /home/operator/flare-voices")
+    );
+    assert!(built.command.contains("--sleep-on-idle 30m"));
+    assert!(built.command.contains("--sleep-on-idle-level auto"));
+    assert!(built.command.contains("--wake-on-request"));
     assert!(built.warnings.is_empty());
+
+    for bad_dir in [
+        "relative/voices",
+        "/tmp/../voices",
+        "/tmp/with space",
+        "-bad",
+    ] {
+        let bad = OrbitRunSpec {
+            core: "org/model@gb10".into(),
+            audio_voices_dir: Some(bad_dir.into()),
+            ..OrbitRunSpec::default()
+        };
+        assert!(
+            build_orbit_run(&bad, None, &TopologyConfig::default()).is_err(),
+            "invalid audio_voices_dir must be rejected: {bad_dir}"
+        );
+    }
+
+    for bad_duration in ["0s", "soon", "5x", "-5m", "1.5h", ""] {
+        let bad = OrbitRunSpec {
+            core: "org/model@gb10".into(),
+            sleep_on_idle: Some(bad_duration.into()),
+            ..OrbitRunSpec::default()
+        };
+        let result = build_orbit_run(&bad, None, &TopologyConfig::default());
+        if bad_duration.is_empty() {
+            assert!(result.is_ok(), "empty sleep_on_idle is ignored");
+        } else {
+            assert!(
+                result.is_err(),
+                "invalid sleep_on_idle must be rejected: {bad_duration}"
+            );
+        }
+    }
+    let bad_level = OrbitRunSpec {
+        core: "org/model@gb10".into(),
+        sleep_on_idle_level: Some("level3".into()),
+        ..OrbitRunSpec::default()
+    };
+    assert!(build_orbit_run(&bad_level, None, &TopologyConfig::default()).is_err());
 
     // `persistent = true` requires a group name.
     let bad = OrbitRunSpec {
@@ -620,4 +674,31 @@ fn persisted_running_operation_reconciles_to_interrupted_on_restart() {
     }
 
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn sleep_level_parses_auto_and_explicit_overrides() {
+    use crate::control::SleepLevel;
+
+    assert_eq!(
+        serde_json::from_str::<SleepLevel>("\"auto\"").unwrap(),
+        SleepLevel::Auto
+    );
+    assert_eq!(
+        serde_json::from_str::<SleepLevel>("1").unwrap(),
+        SleepLevel::Level1
+    );
+    assert_eq!(
+        serde_json::from_str::<SleepLevel>("2").unwrap(),
+        SleepLevel::Level2
+    );
+    assert_eq!(
+        serde_json::from_str::<SleepLevel>("\"2\"").unwrap(),
+        SleepLevel::Level2
+    );
+    assert!(serde_json::from_str::<SleepLevel>("3").is_err());
+    assert_eq!(SleepLevel::Auto.resolve(true), 2);
+    assert_eq!(SleepLevel::Auto.resolve(false), 1);
+    assert_eq!(SleepLevel::Level1.resolve(true), 1);
+    assert_eq!(SleepLevel::Level2.resolve(false), 2);
 }

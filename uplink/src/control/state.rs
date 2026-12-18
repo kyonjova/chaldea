@@ -7,6 +7,15 @@ struct ControlState {
     lease: Option<crate::api::FleetLeaseGuard>,
 }
 
+fn append_log_line(operation: &mut Operation, line: String) -> u64 {
+    if operation.log.len() == LOG_LINES {
+        operation.log.remove(0);
+    }
+    operation.log.push(line);
+    operation.log_seq = operation.log_seq.saturating_add(1);
+    operation.log_seq
+}
+
 /// Tolerant on-disk representation for `last-operation.json`.
 ///
 /// Parses known variants directly through `OperationKind`/`OperationState`/`OperationPhase`
@@ -30,6 +39,8 @@ struct PersistedOperation {
     requested_by: String,
     #[serde(default)]
     log: Vec<String>,
+    #[serde(default)]
+    log_seq: u64,
 }
 
 impl PersistedOperation {
@@ -87,6 +98,8 @@ impl PersistedOperation {
                         OperationKind::Start | OperationKind::Switch | OperationKind::Launch => {
                             OperationPhase::Serving
                         }
+                        OperationKind::Sleep => OperationPhase::Sleeping,
+                        OperationKind::Wake => OperationPhase::Serving,
                     }
                 } else {
                     OperationPhase::Interrupted
@@ -105,6 +118,7 @@ impl PersistedOperation {
                 }
                 fallback
             });
+        let log_seq = self.log_seq.max(self.log.len() as u64);
         Operation {
             id: self.id,
             kind,
@@ -120,6 +134,7 @@ impl PersistedOperation {
             finished_at: self.finished_at,
             requested_by: self.requested_by,
             log: self.log,
+            log_seq,
         }
     }
 }
@@ -165,10 +180,8 @@ impl Control {
                         op.error =
                             Some("interrupted by Uplink restart before completion".to_owned());
                         op.finished_at = Some(now_millis());
-                        if op.log.len() == LOG_LINES {
-                            op.log.remove(0);
-                        }
-                        op.log.push(
+                        append_log_line(
+                            &mut op,
                             "operation interrupted: Uplink restarted before completion".to_owned(),
                         );
                         if let Err(err) = crate::config::write_atomic_json_0600(&persist_path, &op)
@@ -239,11 +252,7 @@ impl Control {
                     op.phase = OperationPhase::Interrupted;
                     op.error = Some("interrupted by Uplink shutdown".to_owned());
                     op.finished_at = Some(now_millis());
-                    if op.log.len() == LOG_LINES {
-                        op.log.remove(0);
-                    }
-                    op.log
-                        .push("operation interrupted: Uplink shutting down".to_owned());
+                    append_log_line(op, "operation interrupted: Uplink shutting down".to_owned());
                     op.clone()
                 });
             if updated.is_some() {
@@ -433,6 +442,7 @@ impl Control {
         if let Some(w) = &warning {
             log.push(format!("warning: {w}"));
         }
+        let log_seq = log.len() as u64;
         let operation = Operation {
             id,
             kind,
@@ -448,6 +458,7 @@ impl Control {
             finished_at: None,
             requested_by: key.to_owned(),
             log,
+            log_seq,
         };
         let (tx, rx) = watch::channel(None);
         state.current = Some(operation.clone());
@@ -541,19 +552,16 @@ impl Control {
         let mut cancel_line = None;
         if !already {
             let line = format!("cancellation requested by {key}");
-            if op.log.len() == LOG_LINES {
-                op.log.remove(0);
-            }
-            op.log.push(line.clone());
-            cancel_line = Some(line);
+            let seq = append_log_line(op, line.clone());
+            cancel_line = Some((line, seq));
             if let Some((_, tx)) = cancel.as_ref().filter(|(cid, _)| *cid == id) {
                 let _ = tx.send(Some(key.to_owned()));
             }
         }
         let snap = op.clone();
         drop(state);
-        if let Some(line) = cancel_line {
-            self.shell.emit(OperationEvent::Line { id, line });
+        if let Some((line, seq)) = cancel_line {
+            self.shell.emit(OperationEvent::Line { id, line, seq });
         }
         self.shell
             .emit(OperationEvent::State(Box::new(snap.clone())));
@@ -612,20 +620,16 @@ impl Control {
     }
 
     pub(super) fn log(&self, id: u64, line: String) {
-        let appended = {
+        let seq = {
             let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(operation) = state.current.as_mut().filter(|op| op.id == id) {
-                if operation.log.len() == LOG_LINES {
-                    operation.log.remove(0);
-                }
-                operation.log.push(line.clone());
-                true
-            } else {
-                false
-            }
+            state
+                .current
+                .as_mut()
+                .filter(|op| op.id == id)
+                .map(|operation| append_log_line(operation, line.clone()))
         };
-        if appended {
-            self.shell.emit(OperationEvent::Line { id, line });
+        if let Some(seq) = seq {
+            self.shell.emit(OperationEvent::Line { id, line, seq });
         }
     }
 

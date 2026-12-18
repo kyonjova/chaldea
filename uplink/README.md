@@ -26,7 +26,7 @@ chaldea uplink --detach
 
 | Command | What it does |
 |---|---|
-| `chaldea init [--yes] [--tls] [--install-systemd] [--install-purge] [--install-spark-update] [--install-comfy] [--comfy-nodes all\|N1,N2] [--models-dir DIR] [--cores-dir DIR] [--notify-url URL]` | Interactive (or `--yes`) first-run setup wizard — when `uplink.toml` already exists, automatically offers an in-place upgrade that preserves all settings, secrets, unknown sections, and mode `0600` while adding newly introduced optional sections (writes `uplink.toml.bak` first with original comments/formatting before re-rendering normalized TOML; use `--force` to regenerate from scratch) |
+| `chaldea init [--yes] [--tls] [--install-systemd] [--install-purge] [--install-spark-update] [--install-comfy] [--comfy-nodes all\|N1,N2] [--models-dir DIR] [--cores-dir DIR] [--notify-url URL]` | Interactive (or `--yes`) first-run setup wizard. Fresh init and in-place upgrades offer optional feature groups (OpenAI Router & Hotswap, Notifications, Quiet Hours, UPS, Flare Update, Retention) with recommended defaults and optional per-field customization. Upgrades preserve settings, secrets, unknown sections, comments, and formatting, keep mode `0600`, and write `uplink.toml.bak`; use `--force` to regenerate from scratch |
 | `chaldea config [show \| path \| set KEY VALUE]` | Interactive TUI menu (or scriptable `show`/`set`/`path`) for editing `uplink.toml` later — including `[openai]` / `[openai.hotswap]`, `[quiet_hours]`, `[ups]`, `[flare_update]`, `[notify]` (`ntfy` URL, Bearer token, alert trigger checkboxes, and live test-alert sender), storage paths, topology, SSH, and `astrolabe` |
 | `chaldea doctor [--json] [--fix]` | Checks config, API key/TLS/`uplink.env` permissions, `[openai]` / `[[gateway_hook]]` env vars, `[ups]`, `[quiet_hours]`, `flare`, `orbit.toml`, peer SSH reachability, ConnectX-7 RDMA links, models storage, tools (`orca-server`), services, and helper script parity (`--fix` / `--sync-helpers` updates `chaldea-drop-caches`, `chaldea-spark-update`, `comfy`, and sudoers locally + across peers) |
 | `chaldea update [--repo DIR] [--release] [--version TAG] [--github-repo OWNER/REPO] [--force] [--no-restart] [--allow-dirty]` | Auto-detects a local `chaldea` git checkout (`git pull --ff-only` + `cargo build --release --locked`), or falls back automatically (or via `--release`) to downloading & SHA-256-verifying the prebuilt GitHub Release binary (`linux-arm64` / `linux-x86_64`), atomically installs it, restarts `chaldea-uplink.service` if active, and prints post-update hints |
@@ -101,7 +101,8 @@ avoiding any meaningful impact on Spark unified memory / KV cache.
 
   [notify]                                # optional ntfy alerts on failures, OOM crashes, downloads, maintenance, thermals, node health
   ntfy_url = "http://192.0.2.10:8080/chaldea"
-  # token = "tk_..."
+  token_env = "CHALDEA_NTFY_TOKEN"          # preferred: token lives in uplink.env (chmod 0600)
+  # token = "tk_..."                         # legacy direct token (takes precedence over token_env)
   on_start_failure = true
   on_unexpected_exit = true
   on_download_complete = true
@@ -143,7 +144,7 @@ avoiding any meaningful impact on Spark unified memory / KV cache.
 
   [catalog]                               # Ignition source checkpoints vs local NVMe FLARE cores
   models_dir = "/mnt/models"              # shared NFS/NAS storage for Ignition source checkpoints
-  cores_dir = "/home/operator/flare-cores" # fast local NVMe for HF FLARE cores (avoids NFS streaming)
+  cores_dir = "/home/operator/hyperflare/flare-cores" # fast local NVMe for HF FLARE cores (avoids NFS streaming)
   hf_program = "hf"
   cache_ttl_seconds = 1800
 
@@ -287,7 +288,10 @@ Starts, stops and switches are appended to
 `~/.local/state/chaldea/audit.jsonl` with the name of the key that asked.
 
 On a GB10 the GPU shares host memory, so a node's `memory_total` and
-`memory_free` are its RAM (`memory_kind` is `unified`).
+`memory_free` are its RAM (`memory_kind` is `unified`). Before a GPU sample is
+observed (including reachable nodes with `gpus: []`), `memory_kind` is
+`unknown`; explicit Helios level-1 sleep is refused until discrete memory is
+verified.
 
 Group rates (`prefill_tps`, `generation_tps`, `acceptance`, `depth`) are
 measured over the last two seconds, as the Flare terminal dashboard does.

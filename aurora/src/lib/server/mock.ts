@@ -32,10 +32,102 @@ import {
 	buildMockCatalogCores,
 	buildMockCatalogInventory,
 	buildMockCatalogRecipes,
+	createInitialMockFlareUpdateConfig,
+	createInitialMockQuietHours,
 	createInitialMockBenchHistory,
 	createInitialMockServices,
 	type MockGroupDef
 } from './mock-fixtures.ts';
+import {
+	buildSettingsView,
+	createInitialSettingsValues,
+	getSettingsField,
+	initialConfiguredSettingKeys
+} from './mock-settings.ts';
+import { normalizeSettingValue } from '../settingsForm.ts';
+import auroraPackage from '../../../package.json' with { type: 'json' };
+import { buildCommandPreview } from './mock-command.ts';
+import { simulateMockJob, sleepCancelable } from './mock-simulation.ts';
+import { jsonRes, safeJson, sseRes } from './mock-http.ts';
+import { buildMockIgnitionNodes, buildMockIgnitionPlacements } from './mock-ignition.ts';
+import { buildQuietHoursStatus } from './mock-quiet-hours.ts';
+
+function buildMockDoctorReport(fabricMode?: string) {
+	const checks = [
+		{
+			name: 'config',
+			status: 'pass',
+			detail: 'uplink.toml loaded (listen=0.0.0.0:7575, backend=auto, topology=ring)'
+		},
+		{ name: 'api_keys', status: 'pass', detail: '2 key(s) in keys.toml (mode 0600)' },
+		{ name: 'tls', status: 'pass', detail: 'TLS enabled (cert.pem, key mode 0600)' },
+		{ name: 'flare', status: 'pass', detail: '~/.local/bin/flare (flare 0.0.0)' },
+		{
+			name: 'orbit',
+			status: 'pass',
+			detail: 'orbit.toml (1 cluster, 4 paired nodes); controller.key mode 0600'
+		},
+		{ name: 'rdma', status: 'pass', detail: 'all 4 port(s) ACTIVE @ 200 Gb/sec (ConnectX-7)' },
+		{
+			name: 'ssh_peers',
+			status: 'pass',
+			detail: 'passwordless SSH OK to spark-1, spark-2, spark-3'
+		},
+		{ name: 'models_dir', status: 'pass', detail: '/mnt/models (network/NFS, 15750.1 GiB free)' },
+		{
+			name: 'cores_dir',
+			status: 'pass',
+			detail: '/home/operator/hyperflare/flare-cores (local NVMe, 2116.1 GiB free)'
+		},
+		{
+			name: 'path_migration',
+			status: 'pass',
+			detail: 'HyperFlare, FLARE-core, and ComfyUI default paths are current'
+		},
+		{
+			name: 'helpers',
+			status: 'pass',
+			detail: 'all 3 installed helper script(s) match this chaldea binary'
+		}
+	];
+	if (fabricMode !== undefined) {
+		const parts = fabricMode
+			.split(',')
+			.map((part) => part.trim())
+			.filter(Boolean);
+		const validParts = new Set(['ring', 'chain', 'proxy', 'switch-only']);
+		const valid =
+			parts.length > 0 &&
+			parts.every((part) => validParts.has(part)) &&
+			!(parts.includes('ring') && parts.includes('chain')) &&
+			(parts.includes('ring') || parts.includes('chain'));
+		if (!valid) {
+			checks.push({
+				name: 'fabric',
+				status: 'warn',
+				detail: `invalid fabric mode '${fabricMode}': use ring or chain, optionally with proxy and/or switch-only`
+			});
+		} else {
+			checks.push({
+				name: 'fabric-discover',
+				status: 'pass',
+				detail: `orbit discover (${fabricMode}): 4 paired agents, controller reachable`
+			});
+			checks.push({
+				name: 'fabric-check',
+				status: 'pass',
+				detail: `${fabricMode}: all 4 rails present and readable (read-only; no --write)`
+			});
+		}
+	}
+	return {
+		ok: !checks.some((check) => check.status === 'fail'),
+		host: 'spark-0',
+		config_dir: '/home/operator/.config/chaldea',
+		state_dir: '/home/operator/.local/state/chaldea',
+		checks
+	};
+}
 
 interface RunningLaunch {
 	group: string;
@@ -43,6 +135,8 @@ interface RunningLaunch {
 	id: string;
 	startedAt: number;
 	serving: boolean;
+	sleeping: boolean;
+	sleepLevel: number | null;
 	completed: number;
 	peakPrefill: { value: number; at: number } | null;
 	peakGen: { value: number; at: number } | null;
@@ -72,19 +166,10 @@ class MockCluster {
 	private opSubscribers = new Set<(ev: { event: 'state' | 'line'; data: unknown }) => void>();
 	private sampleSubscribers = new Set<(sample: LiveSample) => void>();
 	private logSubscribers = new Map<string, Set<(line: string) => void>>();
-	private quietHours: QuietHoursConfig = {
-		enabled: false,
-		days: ['mon', 'tue', 'wed', 'thu', 'fri', 'sat', 'sun'],
-		start_time: '02:00',
-		end_time: '08:00',
-		stop_services: true,
-		purge_caches: false,
-		drain_timeout_seconds: 120,
-		force_after_drain: false,
-		resume_mode: 'none',
-		resume_groups: [],
-		resume_services: false
-	};
+	private logClosers = new Map<string, Set<() => void>>();
+	private quietHours: QuietHoursConfig = createInitialMockQuietHours();
+	private settingsValues: Record<string, unknown> = createInitialSettingsValues();
+	private configuredSettings = initialConfiguredSettingKeys();
 	private quietHoursSnoozedWindow: string | null = null;
 	private quietHoursLastUnloadedAt: number | null = null;
 	private quietHoursLastUnloadedGroups: string[] = [];
@@ -93,29 +178,15 @@ class MockCluster {
 	private quietHoursLastEvent: string | null = null;
 	private quietHoursLastError: string | null = null;
 	private flareUpdateSeq = 1;
-	private flareUpdateConfig: FlareUpdateSettings = {
-		enabled: true,
-		core_dir: '~/hyperflare/repos/hyperflare-inference',
-		core_repo_url: 'https://github.com/NVIDIA/hyperflare-inference.git',
-		core_branch: 'main',
-		build_selene: true,
-		install_agent: true,
-		update_recipes: true,
-		recipes_nodes: 'all',
-		recipes_dir: '~/hyperflare/repos/hyperflare-recipes',
-		recipes_repo_url: 'https://github.com/local-inference-lab/hyperflare-recipes.git',
-		recipes_branch: 'main',
-		update_diffusion_recipes: false,
-		diffusion_recipes_dir: '~/hyperflare/repos/hyperflare-diffusion-recipes',
-		diffusion_recipes_repo_url:
-			'https://github.com/local-inference-lab/hyperflare-diffusion-recipes.git',
-		diffusion_recipes_branch: 'main',
-		build_timeout_seconds: 1800
-	};
+	private flareUpdateConfig: FlareUpdateSettings = createInitialMockFlareUpdateConfig();
 	private currentFlareUpdate: FlareUpdateJob | null = null;
 	private lastFlareParity: FlareParityReport | null = null;
 	private flareUpdateCancelRequested = false;
-	private flareUpdateSubscribers = new Set<(ev: { event: 'state' | 'line'; data: unknown }) => void>();
+	private flareUpdateSubscribers = new Set<
+		(ev: { event: 'state' | 'line' | 'cleared'; data: unknown }) => void
+	>();
+	private idleUnloadConfig = 30;
+	private idleUnloadOverride: number | null = null;
 	private services: ServiceStatus[] = createInitialMockServices();
 	private serviceLogs = new Map<string, string[]>();
 	private benchSeq = 2;
@@ -136,7 +207,9 @@ class MockCluster {
 	private maintSeq = 1;
 	private currentMaint: MaintenanceJob | null = null;
 	private maintCancelRequested = false;
-	private maintSubscribers = new Set<(ev: { event: 'state' | 'line' | 'cleared'; data: unknown }) => void>();
+	private maintSubscribers = new Set<
+		(ev: { event: 'state' | 'line' | 'cleared'; data: unknown }) => void
+	>();
 	private orcaVersion = '0.1.8';
 	private readonly orcaLatestVersion = '0.1.9';
 	private hfVersion = '2.3.0';
@@ -158,6 +231,8 @@ class MockCluster {
 			id: launchId,
 			startedAt: now - 420_000,
 			serving: true,
+			sleeping: false,
+			sleepLevel: null,
 			completed: 48,
 			peakPrefill: { value: 2418.4, at: now - 140_000 },
 			peakGen: { value: 84.7, at: now - 95_000 },
@@ -244,11 +319,16 @@ class MockCluster {
 		for (const [name, launch] of this.running) {
 			const def = launch.def ?? this.findGroupDef(name);
 			if (!def) continue;
-			const active = launch.serving ? (launch.forcedBusy > 0 ? launch.forcedBusy : busyWave ? 1 : 0) : 0;
-			const pending = launch.forcedBusy > 1 ? launch.forcedBusy - 1 : 0;
+			const awake = launch.serving && !launch.sleeping;
+			const active = awake ? (launch.forcedBusy > 0 ? launch.forcedBusy : busyWave ? 1 : 0) : 0;
+			const pending = awake ? (launch.forcedBusy > 1 ? launch.forcedBusy - 1 : 0) : 0;
 			const genTps = active > 0 ? def.baseGenTps + wave * 11.4 + jitter(1) * 4.2 : 0;
 			const prefillTps =
-				active > 0 && prefillSpike ? def.basePrefillTps + wave * 420 : active > 0 ? 180 + wave * 90 : 0;
+				active > 0 && prefillSpike
+					? def.basePrefillTps + wave * 420
+					: active > 0
+						? 180 + wave * 90
+						: 0;
 			const reusedTps = active > 0 ? prefillTps * 0.62 : 0;
 			const verifyPerSec = active > 0 ? genTps / 2.58 : 0;
 			const cachedTokens = Math.round(def.kvTotalTokens * (0.24 + wave * 0.08));
@@ -261,7 +341,7 @@ class MockCluster {
 			if (genTps > (launch.peakGen?.value ?? 0)) {
 				launch.peakGen = { value: genTps, at };
 			}
-			if (step % 28 === 18 && launch.serving) {
+			if (step % 28 === 18 && launch.serving && !launch.sleeping) {
 				launch.completed += 1;
 			}
 
@@ -293,10 +373,14 @@ class MockCluster {
 		for (let i = 0; i < NODE_NAMES.length; i++) {
 			const node = NODE_NAMES[i];
 			const holder = this.groupHoldingNode(node);
-			const active = holder ? (this.historyGroup.get(holder.group)?.at(-1)?.active ?? 0) > 0 : false;
+			const active = holder
+				? (this.historyGroup.get(holder.group)?.at(-1)?.active ?? 0) > 0
+				: false;
 			const def = holder ? (holder.def ?? this.findGroupDef(holder.group) ?? null) : null;
 			const memTotal = Math.round(122 * GIB);
-			const usedGib = def ? def.memUsedGib + (i === 0 ? 1.8 : 0.4) + jitter(i) * 0.3 : 8.4 + i * 0.4;
+			const usedGib = def
+				? def.memUsedGib + (i === 0 ? 1.8 : 0.4) + jitter(i) * 0.3
+				: 8.4 + i * 0.4;
 			const memFree = Math.max(2 * GIB, Math.round((122 - usedGib) * GIB));
 			const util = holder
 				? active
@@ -368,6 +452,8 @@ class MockCluster {
 				model: def.model,
 				running: true,
 				serving: launch.serving,
+				sleeping: launch.sleeping,
+				sleep_level: launch.sleepLevel,
 				uptime_seconds: Math.max(1, Math.floor((at - launch.startedAt) / 1000)),
 				ranks: def.nodes.map((node, rank) => ({ rank, node })),
 				latest,
@@ -382,12 +468,16 @@ class MockCluster {
 								id: def.model,
 								max_model_len: def.maxModelLen,
 								max_concurrency: 16,
-								prefill_chunk_size: 4096
+								prefill_chunk_size: 4096,
+								...(def.modality ? { modality: def.modality } : {}),
+								...(def.outputModalities ? { output_modalities: def.outputModalities } : {})
 							},
 							max_concurrency: 16,
 							cancelled: 0,
 							tps_1m: active ? Number((def.baseGenTps * 0.72).toFixed(1)) : 18.4,
-							step_ms: active ? Number((1000 / Math.max(1, latest?.verify_per_second ?? 28)).toFixed(1)) : null,
+							step_ms: active
+								? Number((1000 / Math.max(1, latest?.verify_per_second ?? 28)).toFixed(1))
+								: null,
 							cache_hit_rate: 0.78,
 							checkpoints: 4,
 							host_cache_mem_bytes: 18 * GIB,
@@ -446,8 +536,12 @@ class MockCluster {
 			const temp = h.temperature.at(-1) ?? 43;
 			const holder = this.groupHoldingNode(name);
 			const active = util >= 15;
-			const powerW = active ? Number((30.5 + (i % 2) * 2.1).toFixed(1)) : Number((4.1 + i * 0.2).toFixed(1));
-			const cpuPct = active ? Number((19.5 + (i % 2) * 3.2).toFixed(1)) : Number((2.8 + i * 0.4).toFixed(1));
+			const powerW = active
+				? Number((30.5 + (i % 2) * 2.1).toFixed(1))
+				: Number((4.1 + i * 0.2).toFixed(1));
+			const cpuPct = active
+				? Number((19.5 + (i % 2) * 3.2).toFixed(1))
+				: Number((2.8 + i * 0.4).toFixed(1));
 			const cpuTemp = active ? 76 + (i === 0 ? 11 : i === 1 ? 6 : 1) : 48 + i;
 
 			nodes[name] = {
@@ -644,6 +738,8 @@ class MockCluster {
 							id: launch.id,
 							running: true,
 							serving: launch.serving,
+							sleeping: launch.sleeping,
+							sleep_level: launch.sleepLevel,
 							ranks: def.nodes.map((node, rank) => ({ rank, node }))
 						}
 					: null
@@ -665,7 +761,8 @@ class MockCluster {
 	private appendOpLog(line: string) {
 		if (!this.currentOp) return;
 		this.currentOp.log = [...(this.currentOp.log ?? []), line];
-		this.emitOp('line', { id: this.currentOp.id, line });
+		this.currentOp.log_seq += 1;
+		this.emitOp('line', { id: this.currentOp.id, line, seq: this.currentOp.log_seq });
 		if (this.currentOp.group) {
 			const launch = this.running.get(this.currentOp.group);
 			if (launch) launch.logLines.push(line);
@@ -741,7 +838,8 @@ class MockCluster {
 			state: 'running',
 			phase: 'starting',
 			started_at: Date.now(),
-			log: []
+			log: [],
+			log_seq: 0
 		};
 		this.currentOp = op;
 		this.opCancelRequested = false;
@@ -769,22 +867,13 @@ class MockCluster {
 		return jsonRes({ operation: op, ...extraPayload }, 202);
 	}
 
-	private async sleepCancelable(ms: number): Promise<boolean> {
-		const end = Date.now() + ms;
-		while (Date.now() < end) {
-			if (this.opCancelRequested) return true;
-			await new Promise((r) => setTimeout(r, 150));
-		}
-		return this.opCancelRequested;
-	}
-
 	async handle(event: RequestEvent, subpath: string): Promise<Response> {
 		const method = event.request.method;
 
 		if (subpath === 'health' && method === 'GET') {
 			return jsonRes({
 				status: 'ok',
-				version: '0.1.0-mock',
+				version: auroraPackage.version,
 				tls: false,
 				flare: {
 					program: 'flare',
@@ -817,7 +906,10 @@ class MockCluster {
 		}
 
 		if (subpath === 'metrics' && method === 'GET') {
-			const win = Math.min(3600, Math.max(30, Number(event.url.searchParams.get('window') ?? '300') || 300));
+			const win = Math.min(
+				3600,
+				Math.max(30, Number(event.url.searchParams.get('window') ?? '300') || 300)
+			);
 			const group = event.url.searchParams.get('group');
 			return jsonRes(this.buildHistory(win, group));
 		}
@@ -891,7 +983,7 @@ class MockCluster {
 				this.emitOp('state', op);
 				for (const node of NODE_NAMES) {
 					this.appendOpLog(`[purge] dropping page caches on ${node}...`);
-					if (await this.sleepCancelable(350)) return;
+					if (await sleepCancelable(350, () => this.opCancelRequested)) return;
 				}
 				this.appendOpLog('[purge] reclaimed 4.2 GiB across 4 nodes');
 			});
@@ -906,6 +998,38 @@ class MockCluster {
 				target.forcedBusy = Math.max(0, Number(body.count ?? 0));
 			}
 			return jsonRes({ ok: true, group: target?.group ?? null, busy: target?.forcedBusy ?? 0 });
+		}
+
+		// Demo helper endpoint (mock mode only): close active group-log SSE streams so a reconnect
+		// exercises retained-output replay without restarting the mock server.
+		if (subpath === 'mock/logs/disconnect' && method === 'POST') {
+			const body = (await safeJson(event.request)) as { group?: string };
+			let disconnected = 0;
+			for (const [group, closers] of this.logClosers) {
+				if (body.group && body.group !== group) continue;
+				for (const close of closers) {
+					close();
+					disconnected += 1;
+				}
+				closers.clear();
+			}
+			return jsonRes({ disconnected });
+		}
+
+		// Demo helper endpoint (mock mode only): append a fresh group-log line so the browser
+		// smoke test can prove live output becomes visible after a reconnect replay.
+		if (subpath === 'mock/logs/append' && method === 'POST') {
+			const body = (await safeJson(event.request)) as { group?: string; line?: string };
+			if (typeof body.group !== 'string' || typeof body.line !== 'string') {
+				return jsonRes({ error: 'group and line are required' }, 400);
+			}
+			const launch = this.running.get(body.group);
+			if (!launch) return jsonRes({ error: `group '${body.group}' is not running` }, 404);
+			launch.logLines.push(body.line);
+			for (const subscriber of this.logSubscribers.get(body.group) ?? []) {
+				subscriber(body.line);
+			}
+			return jsonRes({ ok: true, lines: launch.logLines.length });
 		}
 
 		if (subpath === 'switch' && method === 'POST') {
@@ -931,7 +1055,7 @@ class MockCluster {
 					op.phase = 'draining';
 					this.emitOp('state', op);
 					this.appendOpLog(`[chaldea] draining active requests on ${holders.join(', ')}...`);
-					if (await this.sleepCancelable(1800)) return;
+					if (await sleepCancelable(1800, () => this.opCancelRequested)) return;
 					for (const h of holders) {
 						const l = this.running.get(h);
 						if (l) l.forcedBusy = 0;
@@ -941,20 +1065,20 @@ class MockCluster {
 					op.phase = 'stopping';
 					this.emitOp('state', op);
 					this.appendOpLog(`[flare] flare orbit stop ${h}`);
-					if (await this.sleepCancelable(700)) return;
+					if (await sleepCancelable(700, () => this.opCancelRequested)) return;
 					this.running.delete(h);
 					this.appendOpLog(`[flare] group ${h} stopped`);
 				}
 				op.phase = 'purging';
 				this.emitOp('state', op);
 				this.appendOpLog('[pre_start] chaldea-purge-all across spark-0..spark-3');
-				if (await this.sleepCancelable(600)) return;
+				if (await sleepCancelable(600, () => this.opCancelRequested)) return;
 
 				await this.runStartSequence(op, def);
 			});
 		}
 
-		const groupMatch = subpath.match(/^groups\/([^/]+)\/(start|stop|ping|logs)$/);
+		const groupMatch = subpath.match(/^groups\/([^/]+)\/(start|stop|ping|logs|sleep|wake)$/);
 		if (groupMatch) {
 			const [, groupName, action] = groupMatch;
 			const def = this.findGroupDef(groupName);
@@ -980,7 +1104,7 @@ class MockCluster {
 					op.phase = 'purging';
 					this.emitOp('state', op);
 					this.appendOpLog('[pre_start] chaldea-purge-all across target nodes');
-					if (await this.sleepCancelable(600)) return;
+					if (await sleepCancelable(600, () => this.opCancelRequested)) return;
 					await this.runStartSequence(op, def);
 				});
 			}
@@ -997,15 +1121,95 @@ class MockCluster {
 					if (body.drain) {
 						op.phase = 'draining';
 						this.emitOp('state', op);
-						this.appendOpLog(`[chaldea] waiting for in-flight requests on ${groupName} to finish...`);
-						if (await this.sleepCancelable(1600)) return;
+						this.appendOpLog(
+							`[chaldea] waiting for in-flight requests on ${groupName} to finish...`
+						);
+						if (await sleepCancelable(1600, () => this.opCancelRequested)) return;
 					}
 					op.phase = 'stopping';
 					this.emitOp('state', op);
 					this.appendOpLog(`[flare] flare orbit stop ${groupName}`);
-					if (await this.sleepCancelable(700)) return;
+					if (await sleepCancelable(700, () => this.opCancelRequested)) return;
 					this.running.delete(groupName);
 					this.appendOpLog(`[flare] group ${groupName} stopped`);
+				});
+			}
+
+			if (action === 'sleep' && method === 'POST') {
+				const launch = this.running.get(groupName);
+				if (!launch) {
+					return jsonRes({ error: `group '${groupName}' is not running` }, 409);
+				}
+				if (launch.sleeping) {
+					return jsonRes({ error: `group '${groupName}' is already sleeping` }, 409);
+				}
+				const body = (await safeJson(event.request)) as {
+					level?: string | number | null;
+					timeout_seconds?: number;
+				};
+				let timeoutSeconds = 30;
+				if (body.timeout_seconds !== undefined) {
+					if (
+						typeof body.timeout_seconds !== 'number' ||
+						!Number.isInteger(body.timeout_seconds) ||
+						body.timeout_seconds < 1 ||
+						body.timeout_seconds > 3600
+					) {
+						return jsonRes({ error: 'timeout_seconds must be an integer between 1 and 3600' }, 400);
+					}
+					timeoutSeconds = body.timeout_seconds;
+				}
+				let level = 2;
+				if (body.level !== undefined && body.level !== null && body.level !== 'auto') {
+					const parsed = Number(body.level);
+					if (parsed !== 1 && parsed !== 2) {
+						return jsonRes({ error: 'level must be auto, 1, or 2' }, 400);
+					}
+					if (parsed === 1) {
+						return jsonRes(
+							{
+								error: 'level-1 sleep is unsupported on unified-memory nodes; use auto or level 2'
+							},
+							400
+						);
+					}
+					level = parsed;
+				}
+				return this.startAsyncOp('sleep', groupName, async (op) => {
+					op.phase = 'sleeping';
+					this.emitOp('state', op);
+					this.appendOpLog(
+						`[flare] flare orbit sleep --level ${level} --timeout ${timeoutSeconds} ${groupName}`
+					);
+					if (await sleepCancelable(700, () => this.opCancelRequested)) return;
+					launch.sleeping = true;
+					launch.sleepLevel = level;
+					this.appendOpLog(
+						`[flare] group ${launch.id} sleeping (level ${level}): reclaimed 42.0 GiB (120 ms)`
+					);
+					op.phase = 'sleeping';
+					op.state = 'succeeded';
+				});
+			}
+
+			if (action === 'wake' && method === 'POST') {
+				const launch = this.running.get(groupName);
+				if (!launch) {
+					return jsonRes({ error: `group '${groupName}' is not running` }, 409);
+				}
+				if (!launch.sleeping) {
+					return jsonRes({ error: `group '${groupName}' is not sleeping` }, 409);
+				}
+				return this.startAsyncOp('wake', groupName, async (op) => {
+					op.phase = 'waking';
+					this.emitOp('state', op);
+					this.appendOpLog(`[flare] flare orbit wake ${groupName}`);
+					if (await sleepCancelable(700, () => this.opCancelRequested)) return;
+					launch.sleeping = false;
+					launch.sleepLevel = null;
+					this.appendOpLog(`[flare] group ${launch.id} awake: restored 42.0 GiB (90 ms)`);
+					op.phase = 'serving';
+					op.state = 'succeeded';
 				});
 			}
 
@@ -1037,6 +1241,7 @@ class MockCluster {
 			if (action === 'logs' && method === 'GET') {
 				const encoder = new TextEncoder();
 				let cb: ((line: string) => void) | null = null;
+				let closeStream: (() => void) | null = null;
 				const stream = new ReadableStream({
 					start: (controller) => {
 						const push = (line: string) => {
@@ -1047,19 +1252,35 @@ class MockCluster {
 							}
 						};
 						const launch = this.running.get(groupName);
-						for (const line of launch?.logLines ?? [`[chaldea] ${groupName} is stopped`]) {
+						for (const line of (launch?.logLines ?? [`[chaldea] ${groupName} is stopped`]).slice(
+							-200
+						)) {
 							push(line);
 						}
 						cb = push;
+						closeStream = () => {
+							try {
+								controller.close();
+							} catch {
+								// Already closed.
+							}
+						};
 						let set = this.logSubscribers.get(groupName);
 						if (!set) {
 							set = new Set();
 							this.logSubscribers.set(groupName, set);
 						}
 						set.add(push);
+						let closers = this.logClosers.get(groupName);
+						if (!closers) {
+							closers = new Set();
+							this.logClosers.set(groupName, closers);
+						}
+						closers.add(closeStream);
 					},
 					cancel: () => {
 						if (cb) this.logSubscribers.get(groupName)?.delete(cb);
+						if (closeStream) this.logClosers.get(groupName)?.delete(closeStream);
 					}
 				});
 				return sseRes(stream);
@@ -1076,7 +1297,9 @@ class MockCluster {
 			const name = String(body.name ?? '').trim();
 			const driver = String(body.driver ?? '').trim();
 			const url = String(body.url ?? '').trim();
-			const kind = String(body.kind ?? 'http').trim().toLowerCase();
+			const kind = String(body.kind ?? 'http')
+				.trim()
+				.toLowerCase();
 			const node = body.node ? String(body.node).trim() : 'spark-0';
 			const healthPath = body.health_path ? String(body.health_path).trim() : '';
 			const stopOnQuietHours =
@@ -1087,14 +1310,25 @@ class MockCluster {
 				return jsonRes({ error: 'invalid service id (alphanumeric, -, _, .)' }, 400);
 			}
 			if (!['http', 'comfy', 'tcp'].includes(kind)) {
-				return jsonRes({ error: `invalid service kind '${kind}' (expected http, comfy, or tcp)` }, 400);
+				return jsonRes(
+					{ error: `invalid service kind '${kind}' (expected http, comfy, or tcp)` },
+					400
+				);
 			}
 			if (!['monitor', 'docker', 'systemd'].includes(driver)) {
-				return jsonRes({ error: `driver '${driver}' is not allowed over HTTP (use monitor, docker, or systemd)` }, 400);
+				return jsonRes(
+					{
+						error: `driver '${driver}' is not allowed over HTTP (use monitor, docker, or systemd)`
+					},
+					400
+				);
 			}
 			if (driver === 'systemd' && body.systemd_user === false) {
 				return jsonRes(
-					{ error: 'system-level systemd services (systemd_user = false) must be declared in uplink.toml' },
+					{
+						error:
+							'system-level systemd services (systemd_user = false) must be declared in uplink.toml'
+					},
 					400
 				);
 			}
@@ -1103,10 +1337,16 @@ class MockCluster {
 				const nonEmpty =
 					value !== undefined &&
 					value !== null &&
-					(typeof value === 'string' ? value.trim().length > 0 : Array.isArray(value) ? value.length > 0 : true);
+					(typeof value === 'string'
+						? value.trim().length > 0
+						: Array.isArray(value)
+							? value.length > 0
+							: true);
 				if (nonEmpty) {
 					return jsonRes(
-						{ error: `${field} cannot be set when registering a service over HTTP; configure it in uplink.toml or via \`chaldea service add\`` },
+						{
+							error: `${field} cannot be set when registering a service over HTTP; configure it in uplink.toml or via \`chaldea service add\``
+						},
 						400
 					);
 				}
@@ -1115,11 +1355,12 @@ class MockCluster {
 				const tcpMatch = /^tcp:\/\/(\[[A-Fa-f0-9:]+\]|[A-Za-z0-9._-]+|\*):(\d+)$/.exec(url);
 				const rawHost = tcpMatch ? tcpMatch[1] : '';
 				const port = tcpMatch ? Number(tcpMatch[2]) : 0;
-				const bracketOk =
-					!rawHost.startsWith('[') || net.isIPv6(rawHost.slice(1, -1));
+				const bracketOk = !rawHost.startsWith('[') || net.isIPv6(rawHost.slice(1, -1));
 				if (!tcpMatch || !bracketOk || !Number.isInteger(port) || port < 1 || port > 65535) {
 					return jsonRes(
-						{ error: `invalid service url '${url}' (kind 'tcp' requires a valid tcp://<host>:<port> URL with explicit port)` },
+						{
+							error: `invalid service url '${url}' (kind 'tcp' requires a valid tcp://<host>:<port> URL with explicit port)`
+						},
 						400
 					);
 				}
@@ -1161,7 +1402,10 @@ class MockCluster {
 			const existing = this.services.find((s) => s.id === id);
 			if (!existing) return jsonRes({ error: `unknown service '${id}'` }, 404);
 			if (existing.source !== 'dynamic') {
-				return jsonRes({ error: `service '${id}' is defined in uplink.toml and cannot be deleted via API` }, 409);
+				return jsonRes(
+					{ error: `service '${id}' is defined in uplink.toml and cannot be deleted via API` },
+					409
+				);
 			}
 			this.services = this.services.filter((s) => s.id !== id);
 			return jsonRes({ removed: id });
@@ -1182,7 +1426,7 @@ class MockCluster {
 					op.phase = 'starting';
 					this.emitOp('state', op);
 					this.appendOpLog(`[service] starting ${svc.name} on ${svc.node ?? 'spark-0'}…`);
-					if (await this.sleepCancelable(900)) return;
+					if (await sleepCancelable(900, () => this.opCancelRequested)) return;
 					svc.state = 'ready';
 					svc.latency_ms = 5;
 					svc.http_status = svc.kind === 'tcp' ? null : 200;
@@ -1203,7 +1447,7 @@ class MockCluster {
 					op.phase = 'stopping';
 					this.emitOp('state', op);
 					this.appendOpLog(`[service] stopping ${svc.name} on ${svc.node ?? 'spark-0'}…`);
-					if (await this.sleepCancelable(700)) return;
+					if (await sleepCancelable(700, () => this.opCancelRequested)) return;
 					svc.state = 'stopped';
 					svc.latency_ms = null;
 					svc.http_status = null;
@@ -1251,7 +1495,11 @@ class MockCluster {
 
 		if (subpath.startsWith('full/') && method === 'POST') {
 			const act = subpath.slice('full/'.length);
-			const body = (await safeJson(event.request)) as { group?: string; force?: boolean; drain?: boolean };
+			const body = (await safeJson(event.request)) as {
+				group?: string;
+				force?: boolean;
+				drain?: boolean;
+			};
 			const targetGroup = body.group || [...this.running.keys()][0] || GROUP_DEFS[0].name;
 			const def = this.findGroupDef(targetGroup) ?? GROUP_DEFS[0];
 			const comfy = this.services[0];
@@ -1266,7 +1514,7 @@ class MockCluster {
 					op.phase = 'starting_comfy';
 					this.emitOp('state', op);
 					this.appendOpLog('[full] starting ComfyUI after Flare KV pool allocation…');
-					if (await this.sleepCancelable(700)) return;
+					if (await sleepCancelable(700, () => this.opCancelRequested)) return;
 					comfy.state = 'ready';
 					comfy.latency_ms = 5;
 					comfy.http_status = 200;
@@ -1279,7 +1527,7 @@ class MockCluster {
 					op.phase = 'stopping_comfy';
 					this.emitOp('state', op);
 					this.appendOpLog('[full] stopping ComfyUI first…');
-					if (await this.sleepCancelable(600)) return;
+					if (await sleepCancelable(600, () => this.opCancelRequested)) return;
 					comfy.state = 'stopped';
 					comfy.latency_ms = null;
 					comfy.http_status = null;
@@ -1287,7 +1535,7 @@ class MockCluster {
 					this.emitOp('state', op);
 					for (const name of [...this.running.keys()]) {
 						this.appendOpLog(`[full] stopping Flare group ${name}…`);
-						if (await this.sleepCancelable(600)) return;
+						if (await sleepCancelable(600, () => this.opCancelRequested)) return;
 						this.running.delete(name);
 					}
 					this.appendOpLog('[full] stack stopped');
@@ -1299,7 +1547,7 @@ class MockCluster {
 					op.phase = 'stopping';
 					this.emitOp('state', op);
 					this.appendOpLog('[full] stopping ComfyUI + Flare…');
-					if (await this.sleepCancelable(700)) return;
+					if (await sleepCancelable(700, () => this.opCancelRequested)) return;
 					comfy.state = 'stopped';
 					for (const name of [...this.running.keys()]) this.running.delete(name);
 					await this.runStartSequence(op, def);
@@ -1307,7 +1555,7 @@ class MockCluster {
 					op.phase = 'starting_comfy';
 					this.emitOp('state', op);
 					this.appendOpLog('[full] starting ComfyUI…');
-					if (await this.sleepCancelable(700)) return;
+					if (await sleepCancelable(700, () => this.opCancelRequested)) return;
 					comfy.state = 'ready';
 					comfy.latency_ms = 5;
 					comfy.http_status = 200;
@@ -1340,9 +1588,7 @@ class MockCluster {
 				speed_bench_per_category?: number;
 			};
 			const servingGroups = [...this.running.values()].filter((r) => r.serving);
-			const target = body.group
-				? this.running.get(body.group)
-				: servingGroups[0];
+			const target = body.group ? this.running.get(body.group) : servingGroups[0];
 			if (!target || !target.serving) {
 				return jsonRes({ error: 'no serving Flare group is available to benchmark' }, 409);
 			}
@@ -1387,7 +1633,9 @@ class MockCluster {
 				start: (controller) => {
 					const send = (evName: string, data: unknown) => {
 						try {
-							controller.enqueue(encoder.encode(`event: ${evName}\ndata: ${JSON.stringify(data)}\n\n`));
+							controller.enqueue(
+								encoder.encode(`event: ${evName}\ndata: ${JSON.stringify(data)}\n\n`)
+							);
 						} catch {
 							if (listener) this.benchSubscribers.delete(listener);
 						}
@@ -1418,7 +1666,9 @@ class MockCluster {
 				start: (controller) => {
 					listener = (entry) => {
 						try {
-							controller.enqueue(encoder.encode(`event: entry\ndata: ${JSON.stringify(entry)}\n\n`));
+							controller.enqueue(
+								encoder.encode(`event: entry\ndata: ${JSON.stringify(entry)}\n\n`)
+							);
 						} catch {
 							if (listener) this.auditSubscribers.delete(listener);
 						}
@@ -1433,24 +1683,16 @@ class MockCluster {
 		}
 
 		if (subpath === 'doctor' && method === 'GET') {
-			return jsonRes({
-				ok: true,
-				host: 'spark-0',
-				config_dir: '/home/operator/.config/chaldea',
-				state_dir: '/home/operator/.local/state/chaldea',
-				checks: [
-					{ name: 'config', status: 'pass', detail: 'uplink.toml loaded (listen=0.0.0.0:7575, backend=auto, topology=ring)' },
-					{ name: 'api_keys', status: 'pass', detail: '2 key(s) in keys.toml (mode 0600)' },
-					{ name: 'tls', status: 'pass', detail: 'TLS enabled (cert.pem, key mode 0600)' },
-					{ name: 'flare', status: 'pass', detail: '~/.local/bin/flare (flare 0.0.0)' },
-					{ name: 'orbit', status: 'pass', detail: 'orbit.toml (1 cluster, 4 paired nodes); controller.key mode 0600' },
-					{ name: 'rdma', status: 'pass', detail: 'all 4 port(s) ACTIVE @ 200 Gb/sec (ConnectX-7)' },
-					{ name: 'ssh_peers', status: 'pass', detail: 'passwordless SSH OK to spark-1, spark-2, spark-3' },
-					{ name: 'models_dir', status: 'pass', detail: '/mnt/models (network/NFS, 15750.1 GiB free)' },
-					{ name: 'cores_dir', status: 'pass', detail: '/home/operator/flare-cores (local NVMe, 2116.1 GiB free)' },
-					{ name: 'helpers', status: 'pass', detail: 'all 3 installed helper script(s) match this chaldea binary' }
-				]
-			});
+			return jsonRes(buildMockDoctorReport());
+		}
+
+		if (subpath === 'doctor/fabric' && method === 'POST') {
+			const body = (await safeJson(event.request)) as { mode?: unknown };
+			if (body.mode !== undefined && typeof body.mode !== 'string') {
+				return jsonRes({ error: 'mode must be a string' }, 400);
+			}
+			const mode = typeof body.mode === 'string' ? body.mode : 'ring';
+			return jsonRes(buildMockDoctorReport(mode));
 		}
 
 		if (subpath === 'tools' && method === 'GET') {
@@ -1467,6 +1709,7 @@ class MockCluster {
 						resolved_path: '/home/operator/.local/bin/flare',
 						version: 'flare 0.0.0',
 						check: 'none',
+						repo: 'NVIDIA/hyperflare-inference',
 						upgradeable: false
 					},
 					{
@@ -1477,19 +1720,14 @@ class MockCluster {
 						resolved_path: '/home/operator/.local/bin/astrolabe',
 						version: `astrolabe ${this.astrolabeVersion}`,
 						check: 'github_release',
+						repo: 'original-el8/astrolabe',
 						...(check
 							? {
 									latest: `v${this.astrolabeLatestVersion}`,
 									update_available: this.astrolabeVersion !== this.astrolabeLatestVersion
 								}
 							: {}),
-						upgradeable: false,
-						...(check && this.astrolabeVersion !== this.astrolabeLatestVersion
-							? {
-									upgrade_hint:
-										'cargo install --locked --git https://github.com/original-el8/astrolabe --force'
-								}
-							: {})
+						upgradeable: true
 					},
 					{
 						name: 'hf',
@@ -1499,6 +1737,7 @@ class MockCluster {
 						resolved_path: '/home/operator/.local/bin/hf',
 						version: `version: ${this.hfVersion}`,
 						check: 'pypi',
+						repo: 'huggingface/huggingface_hub',
 						...(check
 							? {
 									latest: this.hfLatestVersion,
@@ -1515,6 +1754,7 @@ class MockCluster {
 						resolved_path: '/home/operator/.local/bin/corona',
 						version: 'corona 0.1.1',
 						check: 'github_release',
+						repo: 'original-el8/corona',
 						...(check ? { latest: 'v0.1.1', update_available: false } : {}),
 						upgradeable: false
 					},
@@ -1526,6 +1766,7 @@ class MockCluster {
 						resolved_path: '/home/operator/.local/bin/orca-ide',
 						version: this.orcaVersion,
 						check: 'github_release',
+						repo: 'stablyai/orca',
 						...(check
 							? {
 									latest: `v${this.orcaLatestVersion}`,
@@ -1564,37 +1805,43 @@ class MockCluster {
 		const toolUpgradeMatch = subpath.match(/^tools\/(hf|astrolabe)\/upgrade$/);
 		if (toolUpgradeMatch && method === 'POST') {
 			const toolName = toolUpgradeMatch[1];
-			if (toolName === 'hf' && this.currentDl?.state === 'running' && this.currentDl.mode === 'hf') {
+			if (
+				toolName === 'hf' &&
+				this.currentDl?.state === 'running' &&
+				this.currentDl.mode === 'hf'
+			) {
 				return jsonRes(
 					{ error: 'cannot upgrade hf while an hf download is running; wait or cancel it first' },
 					409
 				);
 			}
-			if (toolName === 'astrolabe') {
-				return jsonRes(
-					{
-						error:
-							"astrolabe at '/home/operator/.local/bin/astrolabe' is not a cargo-installed binary; upgrade manually with: cargo install --locked --git https://github.com/original-el8/astrolabe --force"
-					},
-					400
-				);
-			}
-			const prev = this.hfVersion;
-			const next = this.hfLatestVersion;
-			this.hfVersion = next;
+			const prev = toolName === 'astrolabe' ? this.astrolabeVersion : this.hfVersion;
+			const next = toolName === 'astrolabe' ? this.astrolabeLatestVersion : this.hfLatestVersion;
+			if (toolName === 'astrolabe') this.astrolabeVersion = next;
+			else this.hfVersion = next;
+			const versionPrefix = toolName === 'hf' ? 'version: ' : 'astrolabe ';
+			const prevVersion = `${versionPrefix}${prev}`;
+			const nextVersion = `${versionPrefix}${next}`;
 			this.pushAudit({
 				category: 'maintenance',
 				event: 'tool_upgraded',
 				tool: toolName,
 				key: 'operator',
-				previous_version: prev,
-				new_version: next
+				previous_version: prevVersion,
+				new_version: nextVersion
 			});
 			return jsonRes({
 				tool: toolName,
-				previous_version: `version: ${prev}`,
-				new_version: `version: ${next}`,
-				output: prev === next ? `Resolved ${next} packages; nothing to upgrade.` : `Resolved ${next} packages\nInstalled ${next}`
+				previous_version: prevVersion,
+				new_version: nextVersion,
+				output:
+					toolName === 'astrolabe'
+						? prev === next
+							? `✓ Astrolabe v${prev} is already up to date (latest: v${next}).`
+							: `✓ Updated Astrolabe v${prev} -> v${next} (/home/operator/.local/bin/astrolabe)`
+						: prev === next
+							? `Resolved ${next} packages; nothing to upgrade.`
+							: `Resolved ${next} packages\nInstalled ${next}`
 			});
 		}
 
@@ -1642,7 +1889,18 @@ class MockCluster {
 		}
 
 		if (subpath === 'quiet-hours' && method === 'GET') {
-			return jsonRes(this.buildQuietHoursStatus());
+			return jsonRes(
+				buildQuietHoursStatus({
+					quietHours: this.quietHours,
+					snoozedWindow: this.quietHoursSnoozedWindow,
+					lastUnloadedAt: this.quietHoursLastUnloadedAt,
+					lastUnloadedGroups: this.quietHoursLastUnloadedGroups,
+					lastUnloadedServices: this.quietHoursLastUnloadedServices,
+					lastResumedAt: this.quietHoursLastResumedAt,
+					lastEvent: this.quietHoursLastEvent,
+					lastError: this.quietHoursLastError
+				})
+			);
 		}
 
 		if (subpath === 'quiet-hours' && method === 'POST') {
@@ -1680,7 +1938,12 @@ class MockCluster {
 				body.drain_timeout_seconds === undefined
 					? this.quietHours.drain_timeout_seconds
 					: Number(body.drain_timeout_seconds);
-			if (!Number.isFinite(rawDrain) || !Number.isInteger(rawDrain) || rawDrain < 5 || rawDrain > 1800) {
+			if (
+				!Number.isFinite(rawDrain) ||
+				!Number.isInteger(rawDrain) ||
+				rawDrain < 5 ||
+				rawDrain > 1800
+			) {
 				return jsonRes({ error: 'drain_timeout_seconds must be between 5 and 1800' }, 400);
 			}
 			this.quietHours = {
@@ -1705,7 +1968,18 @@ class MockCluster {
 				event: 'quiet_hours_updated',
 				key: 'operator'
 			});
-			return jsonRes(this.buildQuietHoursStatus());
+			return jsonRes(
+				buildQuietHoursStatus({
+					quietHours: this.quietHours,
+					snoozedWindow: this.quietHoursSnoozedWindow,
+					lastUnloadedAt: this.quietHoursLastUnloadedAt,
+					lastUnloadedGroups: this.quietHoursLastUnloadedGroups,
+					lastUnloadedServices: this.quietHoursLastUnloadedServices,
+					lastResumedAt: this.quietHoursLastResumedAt,
+					lastEvent: this.quietHoursLastEvent,
+					lastError: this.quietHoursLastError
+				})
+			);
 		}
 
 		if (subpath === 'quiet-hours/snooze' && method === 'POST') {
@@ -1718,7 +1992,16 @@ class MockCluster {
 				if (!this.quietHours.enabled) {
 					return jsonRes({ error: 'Quiet Hours are disabled' }, 409);
 				}
-				const status = this.buildQuietHoursStatus();
+				const status = buildQuietHoursStatus({
+					quietHours: this.quietHours,
+					snoozedWindow: this.quietHoursSnoozedWindow,
+					lastUnloadedAt: this.quietHoursLastUnloadedAt,
+					lastUnloadedGroups: this.quietHoursLastUnloadedGroups,
+					lastUnloadedServices: this.quietHoursLastUnloadedServices,
+					lastResumedAt: this.quietHoursLastResumedAt,
+					lastEvent: this.quietHoursLastEvent,
+					lastError: this.quietHoursLastError
+				});
 				const target = status.active_window_id ?? status.next_window_id;
 				if (!target) {
 					return jsonRes({ error: 'no upcoming Quiet Hours window configured' }, 409);
@@ -1733,7 +2016,18 @@ class MockCluster {
 				event: action === 'clear' ? 'quiet_hours_snooze_cleared' : 'quiet_hours_snoozed',
 				key: 'operator'
 			});
-			return jsonRes(this.buildQuietHoursStatus());
+			return jsonRes(
+				buildQuietHoursStatus({
+					quietHours: this.quietHours,
+					snoozedWindow: this.quietHoursSnoozedWindow,
+					lastUnloadedAt: this.quietHoursLastUnloadedAt,
+					lastUnloadedGroups: this.quietHoursLastUnloadedGroups,
+					lastUnloadedServices: this.quietHoursLastUnloadedServices,
+					lastResumedAt: this.quietHoursLastResumedAt,
+					lastEvent: this.quietHoursLastEvent,
+					lastError: this.quietHoursLastError
+				})
+			);
 		}
 
 		if (subpath === 'fleet/down' && method === 'POST') {
@@ -1753,7 +2047,7 @@ class MockCluster {
 					this.appendOpLog(
 						`[fleet] stopping ${runningGroups.length} group(s), ${stoppableServices.length} service(s)…`
 					);
-					if (await this.sleepCancelable(500)) return;
+					if (await sleepCancelable(500, () => this.opCancelRequested)) return;
 					this.running.clear();
 					for (const svc of stoppableServices) {
 						svc.state = 'stopped';
@@ -1823,7 +2117,7 @@ class MockCluster {
 				},
 				catalog: {
 					models_dir: '/mnt/models',
-					cores_dir: '/home/operator/flare-cores',
+					cores_dir: '/home/operator/hyperflare/flare-cores',
 					cache_ttl_seconds: 900
 				},
 				notify: { enabled: false, has_token: false },
@@ -1870,6 +2164,59 @@ class MockCluster {
 					}
 				],
 				pre_start: 'chaldea-purge-all'
+			});
+		}
+
+		if (subpath === 'settings' && method === 'GET') {
+			return jsonRes(buildSettingsView(this.settingsValues, this.configuredSettings));
+		}
+
+		if (subpath === 'settings' && method === 'POST') {
+			const body = (await safeJson(event.request)) as { changes?: Record<string, unknown> };
+			if (!body.changes || typeof body.changes !== 'object' || Array.isArray(body.changes)) {
+				return jsonRes({ error: 'changes must be an object of setting key to value' }, 400);
+			}
+			const changes = body.changes;
+			const keys = Object.keys(changes);
+			if (keys.length === 0) return jsonRes({ error: 'no settings changes supplied' }, 400);
+			for (const key of keys) {
+				const field = getSettingsField(key);
+				if (!field) {
+					return jsonRes({ error: `setting '${key}' is not editable through this API` }, 400);
+				}
+				const normalized = normalizeSettingValue(field, changes[key]);
+				if (normalized.error) {
+					return jsonRes({ error: normalized.error }, 400);
+				}
+				changes[key] = normalized.value;
+			}
+			const changedKeys: string[] = [];
+			for (const key of keys) {
+				const next = changes[key];
+				if (JSON.stringify(next) !== JSON.stringify(this.settingsValues[key])) {
+					this.settingsValues[key] = next;
+					this.configuredSettings.add(key);
+					changedKeys.push(key);
+				}
+			}
+			changedKeys.sort();
+			if (changedKeys.length > 0) {
+				this.auditEntries = [
+					{
+						at: Date.now(),
+						category: 'settings',
+						event: 'settings_updated',
+						key: 'admin',
+						changed_keys: changedKeys,
+						restart_required: true
+					},
+					...this.auditEntries
+				];
+			}
+			return jsonRes({
+				changed_keys: changedKeys,
+				settings: buildSettingsView(this.settingsValues, this.configuredSettings),
+				restart_required: true
 			});
 		}
 
@@ -1981,7 +2328,11 @@ class MockCluster {
 						max_waiters: 16,
 						idle_return_group: null,
 						idle_return_seconds: 600,
-						idle_unload_minutes: 30,
+						idle_unload_minutes: this.idleUnloadOverride ?? this.idleUnloadConfig,
+						idle_unload_minutes_config: this.idleUnloadConfig,
+						idle_unload_minutes_override: this.idleUnloadOverride,
+						idle_unload_action: 'stop',
+						idle_unload_sleep_level: 'auto',
 						max_loaded_groups: 0,
 						group_idle_seconds: Object.fromEntries(
 							[...this.running.entries()]
@@ -2011,11 +2362,56 @@ class MockCluster {
 			});
 		}
 
+		if (subpath === 'gateway/idle-unload' && method === 'POST') {
+			const body = (await safeJson(event.request)) as Record<string, unknown>;
+			const allowedKeys = new Set(['idle_unload_minutes', 'reset']);
+			if (Object.keys(body).some((key) => !allowedKeys.has(key))) {
+				return jsonRes({ error: 'unknown field' }, 400);
+			}
+			if (body.reset !== undefined && typeof body.reset !== 'boolean') {
+				return jsonRes({ error: 'reset must be a boolean' }, 400);
+			}
+			const reset = body.reset === true;
+			const hasMinutes = body.idle_unload_minutes !== undefined;
+			if (reset && hasMinutes) {
+				return jsonRes({ error: 'specify either idle_unload_minutes or reset, not both' }, 400);
+			}
+			if (!reset && !hasMinutes) {
+				return jsonRes({ error: 'provide idle_unload_minutes or reset=true' }, 400);
+			}
+			if (hasMinutes) {
+				const minutes = body.idle_unload_minutes;
+				if (
+					typeof minutes !== 'number' ||
+					!Number.isInteger(minutes) ||
+					minutes < 0 ||
+					minutes > 10080
+				) {
+					return jsonRes({ error: 'idle_unload_minutes must be between 0 and 10080' }, 400);
+				}
+				this.idleUnloadOverride = minutes;
+			} else {
+				this.idleUnloadOverride = null;
+			}
+			const effective = this.idleUnloadOverride ?? this.idleUnloadConfig;
+			this.pushAudit({
+				category: 'gateway',
+				event: 'openai_idle_unload_updated',
+				key: 'operator',
+				idle_unload_minutes: effective,
+				idle_unload_minutes_config: this.idleUnloadConfig,
+				idle_unload_minutes_override: this.idleUnloadOverride
+			});
+			return jsonRes({
+				idle_unload_minutes: effective,
+				idle_unload_minutes_config: this.idleUnloadConfig,
+				idle_unload_minutes_override: this.idleUnloadOverride
+			});
+		}
+
 		if (subpath === 'gateway/sync' && method === 'POST') {
 			const activeModels = [
-				...new Set(
-					[...this.running.entries()].map(([name, run]) => run.def.model ?? name)
-				)
+				...new Set([...this.running.entries()].map(([name, run]) => run.def.model ?? name))
 			].sort();
 			this.pushAudit({
 				category: 'gateway',
@@ -2045,10 +2441,20 @@ class MockCluster {
 				run.def.nodes.forEach((n) => busyNodes.add(n));
 			}
 			const freeNodes: string[] = NODE_NAMES.filter((n) => !busyNodes.has(n));
-			const placements: { nodes: string[]; roce_flag: string | null; transport: string; port_suggestion: number }[] = [];
+			const placements: {
+				nodes: string[];
+				roce_flag: string | null;
+				transport: string;
+				port_suggestion: number;
+			}[] = [];
 			const ring = [...NODE_NAMES];
 			if (tp === 4 && freeNodes.length === 4) {
-				placements.push({ nodes: ring, roce_flag: '--roce-ring', transport: 'roce-ring', port_suggestion: 7777 });
+				placements.push({
+					nodes: ring,
+					roce_flag: '--roce-ring',
+					transport: 'roce-ring',
+					port_suggestion: 7777
+				});
 			} else if (tp < 4) {
 				for (let i = 0; i < ring.length; i++) {
 					const slice: string[] = [];
@@ -2077,17 +2483,20 @@ class MockCluster {
 
 		if (subpath === 'groups/build-command' && method === 'POST') {
 			const spec = (await safeJson(event.request)) as unknown as OrbitRunSpec;
-			const built = this.buildCommandPreview(spec);
+			const built = buildCommandPreview(spec);
 			if ('error' in built) return jsonRes(built, 400);
 			return jsonRes(built);
 		}
 
 		if (subpath === 'groups/launch' && method === 'POST') {
 			const spec = (await safeJson(event.request)) as unknown as OrbitRunSpec;
-			const built = this.buildCommandPreview(spec);
+			const built = buildCommandPreview(spec);
 			if ('error' in built) return jsonRes(built, 400);
 			if (spec.dry_run) {
-				return jsonRes({ ...built, output: `[dry-run] Validated placement on ${built.nodes.join(',')} (${built.transport})` });
+				return jsonRes({
+					...built,
+					output: `[dry-run] Validated placement on ${built.nodes.join(',')} (${built.transport})`
+				});
 			}
 			const groupName = spec.name?.trim() || 'custom-launch';
 			const def: MockGroupDef = {
@@ -2119,14 +2528,16 @@ class MockCluster {
 				core,
 				has_publisher_json: isThirdParty,
 				publisher_keys_path: isThirdParty
-					? '/home/operator/flare-cores/GLM-5.3-Flash-FLARE/publisher.json'
+					? '/home/operator/hyperflare/flare-cores/GLM-5.3-Flash-FLARE/publisher.json'
 					: null,
 				publisher: isThirdParty ? 'Community Publisher (Demo)' : null,
 				namespace: isThirdParty ? 'community-demo' : null,
 				fingerprint: isThirdParty
 					? 'sha256:9f84b2c7e1a04d2f88c31b5e92a17f6d4c3e2b1a0f9e8d7c6b5a4f3e2d1c0b9a'
 					: null,
-				official_source: isThirdParty ? 'https://huggingface.co/JMNI-Labs/GLM-5.3-Flash-FLARE' : null,
+				official_source: isThirdParty
+					? 'https://huggingface.co/JMNI-Labs/GLM-5.3-Flash-FLARE'
+					: null,
 				license: isThirdParty ? 'mit' : null,
 				trusted: !isThirdParty,
 				needs_approval: isThirdParty
@@ -2145,10 +2556,10 @@ class MockCluster {
 			const destination = body.destination === 'node' ? 'node' : 'cold_storage';
 			const targetNode = body.target_node || 'spark-2';
 			const deleteSource = Boolean(body.delete_source);
-			const srcPath = `/home/operator/flare-cores/${body.dir_name}`;
+			const srcPath = `/home/operator/hyperflare/flare-cores/${body.dir_name}`;
 			const dest =
 				destination === 'node'
-					? `${targetNode}:/home/operator/flare-cores/${body.dir_name}`
+					? `${targetNode}:/home/operator/hyperflare/flare-cores/${body.dir_name}`
 					: `/mnt/models/${body.dir_name}`;
 			if (body.dry_run) {
 				const bytes = Math.round(112 * GIB);
@@ -2171,8 +2582,8 @@ class MockCluster {
 					commands:
 						destination === 'node'
 							? [
-									`ssh -- ${targetNode} mkdir -p /home/operator/flare-cores`,
-									`rsync -a --info=progress2 -- ${srcPath} ${targetNode}:/home/operator/flare-cores/`
+									`ssh -- ${targetNode} mkdir -p /home/operator/hyperflare/flare-cores`,
+									`rsync -a --info=progress2 -- ${srcPath} ${targetNode}:/home/operator/hyperflare/flare-cores/`
 								]
 							: [`cp -a -- ${srcPath} ${dest}`],
 					truncated: false,
@@ -2242,8 +2653,12 @@ class MockCluster {
 
 		if (subpath === 'catalog/ignition' && method === 'GET') {
 			const active = [...this.activeIgns.values()];
-			const nodes = this.buildMockIgnitionNodes();
-			const placements = this.buildMockIgnitionPlacements(nodes);
+			const nodes = buildMockIgnitionNodes({
+				activeJobs: this.activeIgns.values(),
+				runningGroups: [...this.running.keys()],
+				customGroups: this.customGroups
+			});
+			const placements = buildMockIgnitionPlacements(nodes);
 			return jsonRes({
 				active,
 				current: active[active.length - 1] ?? this.ignHistory[0] ?? null,
@@ -2266,7 +2681,11 @@ class MockCluster {
 					r.repository.toLowerCase() === lower.split('@')[0] ||
 					lower.includes(r.repository.toLowerCase())
 			);
-			const nodes = this.buildMockIgnitionNodes();
+			const nodes = buildMockIgnitionNodes({
+				activeJobs: this.activeIgns.values(),
+				runningGroups: [...this.running.keys()],
+				customGroups: this.customGroups
+			});
 			if (!hit) {
 				return jsonRes({
 					query,
@@ -2379,7 +2798,9 @@ class MockCluster {
 				nodes,
 				warnings: revMatches
 					? []
-					: ['Requested revision differs from the recipe pinned SHA; config.json schema may differ.']
+					: [
+							'Requested revision differs from the recipe pinned SHA; config.json schema may differ.'
+						]
 			});
 		}
 
@@ -2429,7 +2850,11 @@ class MockCluster {
 			const model = (body.model ?? '').trim();
 			if (!model) return jsonRes({ error: 'model is required' }, 400);
 
-			const nodeCandidates = this.buildMockIgnitionNodes();
+			const nodeCandidates = buildMockIgnitionNodes({
+				activeJobs: this.activeIgns.values(),
+				runningGroups: [...this.running.keys()],
+				customGroups: this.customGroups
+			});
 			const hasNode = Boolean(body.node?.trim());
 			const hasNodes = Array.isArray(body.nodes) && body.nodes.length > 0;
 			if (hasNode && hasNodes) {
@@ -2439,7 +2864,7 @@ class MockCluster {
 			if (hasNodes) {
 				targetNodes = body.nodes!.map((n) => n.trim()).filter(Boolean);
 			} else if (body.tp_size && body.tp_size > 1) {
-				const placements = this.buildMockIgnitionPlacements(nodeCandidates).filter(
+				const placements = buildMockIgnitionPlacements(nodeCandidates).filter(
 					(p) => p.tp_size === body.tp_size
 				);
 				if (placements.length === 0) {
@@ -2455,7 +2880,9 @@ class MockCluster {
 
 			if (body.tp_size != null && body.tp_size !== targetNodes.length) {
 				return jsonRes(
-					{ error: `tp_size (${body.tp_size}) does not match nodes length (${targetNodes.length})` },
+					{
+						error: `tp_size (${body.tp_size}) does not match nodes length (${targetNodes.length})`
+					},
 					400
 				);
 			}
@@ -2475,7 +2902,9 @@ class MockCluster {
 				});
 				if (busyGroups.length > 0) {
 					return jsonRes(
-						{ error: `Spark '${n}' is busy running ${busyGroups.join(', ')}; pick an idle Spark or stop groups first` },
+						{
+							error: `Spark '${n}' is busy running ${busyGroups.join(', ')}; pick an idle Spark or stop groups first`
+						},
 						409
 					);
 				}
@@ -2483,7 +2912,9 @@ class MockCluster {
 					const activeNodes = activeJob.nodes?.length ? activeJob.nodes : [activeJob.node];
 					if (activeNodes.includes(n)) {
 						return jsonRes(
-							{ error: `Spark '${n}' is already busy with Ignition job #${activeJob.id} (${activeJob.model})` },
+							{
+								error: `Spark '${n}' is already busy with Ignition job #${activeJob.id} (${activeJob.model})`
+							},
 							409
 						);
 					}
@@ -2538,14 +2969,16 @@ class MockCluster {
 			const bin = kind === 'diffusion' ? 'ignition-diffusion' : 'ignition';
 			const args = ['export', model, '--gpus', body.gpus?.trim() || '0'];
 			if (body.repo_id?.trim()) args.push('--repo-id', body.repo_id.trim());
-			if (body.max_concurrency != null) args.push('--max-concurrency', String(body.max_concurrency));
+			if (body.max_concurrency != null)
+				args.push('--max-concurrency', String(body.max_concurrency));
 			if (body.prefill_chunk_size != null) {
 				args.push('--prefill-chunk-size', String(body.prefill_chunk_size));
 			}
 			if (body.autotune_effort && body.autotune_effort !== 'default') {
 				args.push('--autotune-effort', body.autotune_effort);
 			}
-			if (body.compile_workers != null) args.push('--compile-workers', String(body.compile_workers));
+			if (body.compile_workers != null)
+				args.push('--compile-workers', String(body.compile_workers));
 			if (body.lock_gpu_clocks) args.push('--lock-gpu-clocks');
 			if (body.reuse_weights) args.push('--reuse-weights');
 			if (body.no_weights) args.push('--no-weights');
@@ -2573,9 +3006,7 @@ class MockCluster {
 				is_controller: n === NODE_NAMES[0],
 				state: 'running' as const,
 				command:
-					idx === 0
-						? command
-						: `${bin} join --rank ${idx} --ranks ${tpSize} ${rendezvous ?? ''}`
+					idx === 0 ? command : `${bin} join --rank ${idx} --ranks ${tpSize} ${rendezvous ?? ''}`
 			}));
 			const job: IgnitionJob = {
 				id: jobId,
@@ -2632,7 +3063,9 @@ class MockCluster {
 				start: (controller) => {
 					const send = (evName: string, data: unknown) => {
 						try {
-							controller.enqueue(encoder.encode(`event: ${evName}\ndata: ${JSON.stringify(data)}\n\n`));
+							controller.enqueue(
+								encoder.encode(`event: ${evName}\ndata: ${JSON.stringify(data)}\n\n`)
+							);
 						} catch {
 							if (listener) this.ignSubscribers.delete(listener);
 						}
@@ -2667,7 +3100,7 @@ class MockCluster {
 			return jsonRes({
 				cluster_platform: 'gb10',
 				cluster_gpus: 4,
-				cores_dir: '/home/operator/flare-cores',
+				cores_dir: '/home/operator/hyperflare/flare-cores',
 				disk_free_bytes: Math.round(2116 * GIB),
 				repo: {
 					repository: repoName || 'local-inference-lab/DeepSeek-V4.1-Flash-1017-FLARE',
@@ -2686,10 +3119,11 @@ class MockCluster {
 							total_bytes: Math.round((isLarge ? 483 : 112) * GIB),
 							file_count: isLarge ? 14 : 6,
 							has_engram: isLarge,
-							dir_name: `${(repoName.split('/').pop() || 'model')}--gb10`,
+							dir_name: `${repoName.split('/').pop() || 'model'}--gb10`,
 							flare_command: `flare download ${repoName} --revision ${revPart || 'gb10'}`,
 							hf_command: `hf download ${repoName} --revision ${revPart || 'gb10'}`,
 							local_status: 'not_downloaded',
+							local_status_verified: false,
 							cached_on_nodes: isLarge ? [...NODE_NAMES] : []
 						}
 					]
@@ -2755,12 +3189,12 @@ class MockCluster {
 			const job: DownloadJob = {
 				id: this.dlSeq++,
 				state: 'running',
-				mode: body.nodes && body.nodes.length > 0 ? 'orbit_push' : (body.mode || 'hf'),
+				mode: body.nodes && body.nodes.length > 0 ? 'orbit_push' : body.mode || 'hf',
 				target: body.target || 'cores',
 				repository: repo,
 				revision: body.revision || 'main',
 				dir_name: body.dir_name || repo.split('/').pop() || 'download',
-				target_dir: `/home/operator/flare-cores/${body.dir_name || repo.split('/').pop()}`,
+				target_dir: `/home/operator/hyperflare/flare-cores/${body.dir_name || repo.split('/').pop()}`,
 				target_nodes: body.nodes ?? [],
 				started_at: Date.now(),
 				log: []
@@ -2787,7 +3221,9 @@ class MockCluster {
 				start: (controller) => {
 					const send = (evName: string, data: unknown) => {
 						try {
-							controller.enqueue(encoder.encode(`event: ${evName}\ndata: ${JSON.stringify(data)}\n\n`));
+							controller.enqueue(
+								encoder.encode(`event: ${evName}\ndata: ${JSON.stringify(data)}\n\n`)
+							);
 						} catch {
 							if (listener) this.dlSubscribers.delete(listener);
 						}
@@ -2815,7 +3251,7 @@ class MockCluster {
 			if (!dirName) {
 				return jsonRes({ error: 'dir_name is required' }, 400);
 			}
-			const root = target === 'cores' ? '/home/operator/flare-cores' : '/mnt/models';
+			const root = target === 'cores' ? '/home/operator/hyperflare/flare-cores' : '/mnt/models';
 			if (body.dry_run) {
 				return jsonRes({
 					dry_run: true,
@@ -2871,13 +3307,19 @@ class MockCluster {
 			}
 			if (this.currentMaint?.state === 'awaiting_reboot') {
 				return jsonRes(
-					{ error: 'a maintenance job is awaiting reboot; confirm reboot, shutdown, or dismiss it first' },
+					{
+						error:
+							'a maintenance job is awaiting reboot; confirm reboot, shutdown, or dismiss it first'
+					},
 					409
 				);
 			}
 			const body = (await safeJson(event.request)) as { force?: boolean };
 			if (this.running.size > 0 && !body.force) {
-				return jsonRes({ error: 'stop serving Flare models before upgrading, or pass force=true' }, 409);
+				return jsonRes(
+					{ error: 'stop serving Flare models before upgrading, or pass force=true' },
+					409
+				);
 			}
 			const order = ['spark-3', 'spark-2', 'spark-1', 'spark-0'];
 			const nodes: MaintenanceJob['nodes'] = {};
@@ -2916,7 +3358,11 @@ class MockCluster {
 			this.currentMaint.state = 'completed_no_reboot';
 			this.currentMaint.finished_at = Date.now();
 			this.emitMaint('state', this.currentMaint);
-			this.pushAudit({ category: 'maintenance', event: 'maintenance_reboot_dismissed', key: 'operator' });
+			this.pushAudit({
+				category: 'maintenance',
+				event: 'maintenance_reboot_dismissed',
+				key: 'operator'
+			});
 			return jsonRes({ job: this.currentMaint });
 		}
 
@@ -2932,7 +3378,10 @@ class MockCluster {
 				'awaiting_reboot'
 			];
 			if (this.currentMaint && activeStates.includes(this.currentMaint.state)) {
-				return jsonRes({ error: `cannot clear maintenance job while ${this.currentMaint.state}` }, 409);
+				return jsonRes(
+					{ error: `cannot clear maintenance job while ${this.currentMaint.state}` },
+					409
+				);
 			}
 			const cleared = this.currentMaint !== null;
 			this.currentMaint = null;
@@ -2943,7 +3392,10 @@ class MockCluster {
 			return jsonRes({ cleared, job: null });
 		}
 
-		if ((subpath === 'maintenance/reboot' || subpath === 'maintenance/shutdown') && method === 'POST') {
+		if (
+			(subpath === 'maintenance/reboot' || subpath === 'maintenance/shutdown') &&
+			method === 'POST'
+		) {
 			const action = subpath === 'maintenance/shutdown' ? 'shutdown' : 'reboot';
 			const activeStates = [
 				'upgrading_peers',
@@ -2955,7 +3407,10 @@ class MockCluster {
 				'shutting_down_controller'
 			];
 			if (this.currentMaint && activeStates.includes(this.currentMaint.state)) {
-				return jsonRes({ error: `maintenance job ${this.currentMaint.id} is already running` }, 409);
+				return jsonRes(
+					{ error: `maintenance job ${this.currentMaint.id} is already running` },
+					409
+				);
 			}
 			const body = (await safeJson(event.request)) as { nodes?: string[]; force?: boolean };
 			if (this.running.size > 0 && !body.force) {
@@ -2990,7 +3445,10 @@ class MockCluster {
 				job.state = peers.length > 0 ? peersState : ctrlState;
 				this.pushAudit({
 					category: 'maintenance',
-					event: action === 'shutdown' ? 'maintenance_shutdown_confirmed' : 'maintenance_reboot_confirmed',
+					event:
+						action === 'shutdown'
+							? 'maintenance_shutdown_confirmed'
+							: 'maintenance_reboot_confirmed',
 					key: 'operator'
 				});
 			} else {
@@ -3019,7 +3477,10 @@ class MockCluster {
 				this.currentMaint = job;
 				this.pushAudit({
 					category: 'maintenance',
-					event: action === 'shutdown' ? 'maintenance_shutdown_requested' : 'maintenance_reboot_requested',
+					event:
+						action === 'shutdown'
+							? 'maintenance_shutdown_requested'
+							: 'maintenance_reboot_requested',
 					key: 'operator'
 				});
 			}
@@ -3047,7 +3508,10 @@ class MockCluster {
 				if (hasController) {
 					job.state = ctrlState;
 					job.nodes['spark-0'].status = activeNodeStatus;
-					this.appendMaintLog('spark-0', `[spark-update] scheduling ${action} on controller spark-0…`);
+					this.appendMaintLog(
+						'spark-0',
+						`[spark-update] scheduling ${action} on controller spark-0…`
+					);
 					this.emitMaint('state', job);
 					await new Promise((r) => setTimeout(r, 1200));
 					job.nodes['spark-0'].status = doneNodeStatus;
@@ -3081,7 +3545,10 @@ class MockCluster {
 				this.emitMaint('state', job);
 				this.pushAudit({
 					category: 'maintenance',
-					event: action === 'shutdown' ? 'maintenance_shutdown_dispatched' : 'maintenance_reboot_verified',
+					event:
+						action === 'shutdown'
+							? 'maintenance_shutdown_dispatched'
+							: 'maintenance_reboot_verified',
 					key: 'operator'
 				});
 			})();
@@ -3107,12 +3574,15 @@ class MockCluster {
 
 		if (subpath === 'maintenance/stream' && method === 'GET') {
 			const encoder = new TextEncoder();
-			let listener: ((ev: { event: 'state' | 'line' | 'cleared'; data: unknown }) => void) | null = null;
+			let listener: ((ev: { event: 'state' | 'line' | 'cleared'; data: unknown }) => void) | null =
+				null;
 			const stream = new ReadableStream({
 				start: (controller) => {
 					const send = (evName: string, data: unknown) => {
 						try {
-							controller.enqueue(encoder.encode(`event: ${evName}\ndata: ${JSON.stringify(data)}\n\n`));
+							controller.enqueue(
+								encoder.encode(`event: ${evName}\ndata: ${JSON.stringify(data)}\n\n`)
+							);
 						} catch {
 							if (listener) this.maintSubscribers.delete(listener);
 						}
@@ -3149,7 +3619,9 @@ class MockCluster {
 				update_recipes: Boolean(body.update_recipes ?? this.flareUpdateConfig.update_recipes),
 				recipes_nodes: body.recipes_nodes === 'controller' ? 'controller' : 'all',
 				recipes_dir: String(body.recipes_dir ?? this.flareUpdateConfig.recipes_dir).trim(),
-				recipes_repo_url: String(body.recipes_repo_url ?? this.flareUpdateConfig.recipes_repo_url).trim(),
+				recipes_repo_url: String(
+					body.recipes_repo_url ?? this.flareUpdateConfig.recipes_repo_url
+				).trim(),
 				recipes_branch: String(body.recipes_branch ?? this.flareUpdateConfig.recipes_branch).trim(),
 				update_diffusion_recipes: Boolean(
 					body.update_diffusion_recipes ?? this.flareUpdateConfig.update_diffusion_recipes
@@ -3165,7 +3637,12 @@ class MockCluster {
 				).trim(),
 				build_timeout_seconds: Math.max(
 					60,
-					Math.min(7200, Math.round(Number(body.build_timeout_seconds ?? this.flareUpdateConfig.build_timeout_seconds)))
+					Math.min(
+						7200,
+						Math.round(
+							Number(body.build_timeout_seconds ?? this.flareUpdateConfig.build_timeout_seconds)
+						)
+					)
 				)
 			};
 			if (!next.core_repo_url.startsWith('https://') && !next.core_repo_url.startsWith('git@')) {
@@ -3196,18 +3673,14 @@ class MockCluster {
 			const order = ['spark-3', 'spark-2', 'spark-1', 'spark-0'];
 			const nodes: Record<string, FlareNodeParity> = {};
 			for (const n of order) {
-				const inScope =
-					this.flareUpdateConfig.recipes_nodes === 'all' || n === 'spark-0';
+				const inScope = this.flareUpdateConfig.recipes_nodes === 'all' || n === 'spark-0';
 				nodes[n] = {
 					core_sha: 'a8f4c21',
 					built_core_sha: 'a8f4c21',
 					core_branch: this.flareUpdateConfig.core_branch,
-					recipes_sha:
-						this.flareUpdateConfig.update_recipes && inScope ? '4b2e91d' : 'skipped',
+					recipes_sha: this.flareUpdateConfig.update_recipes && inScope ? '4b2e91d' : 'skipped',
 					diffusion_recipes_sha:
-						this.flareUpdateConfig.update_diffusion_recipes && inScope
-							? '84dc2b0'
-							: 'skipped',
+						this.flareUpdateConfig.update_diffusion_recipes && inScope ? '84dc2b0' : 'skipped',
 					flare_version: 'flare 0.4.0 (a8f4c21)',
 					selene_status: this.flareUpdateConfig.build_selene ? 'installed' : 'skipped',
 					agent_state: 'active'
@@ -3292,7 +3765,9 @@ class MockCluster {
 			}
 			if (!body.force && this.running.size > 0) {
 				return jsonRes(
-					{ error: `stop serving model(s) (${[...this.running.keys()].join(', ')}) before fleet HyperFlare update, or pass force=true` },
+					{
+						error: `stop serving model(s) (${[...this.running.keys()].join(', ')}) before fleet HyperFlare update, or pass force=true`
+					},
 					409
 				);
 			}
@@ -3378,14 +3853,38 @@ class MockCluster {
 			return jsonRes({ job: this.currentFlareUpdate }, 202);
 		}
 
+		if (subpath === 'flare-update/clear' && method === 'POST') {
+			if (
+				this.currentFlareUpdate &&
+				['resolving', 'building', 'installing', 'verifying'].includes(this.currentFlareUpdate.state)
+			) {
+				return jsonRes(
+					{
+						error: `fleet Flare update job ${this.currentFlareUpdate.id} is currently running (${this.currentFlareUpdate.state})`
+					},
+					409
+				);
+			}
+			const cleared = this.currentFlareUpdate !== null;
+			this.currentFlareUpdate = null;
+			if (cleared) {
+				this.emitFlareUpdate('cleared', { job: null });
+				this.pushAudit({ category: 'maintenance', event: 'flare_update_cleared', key: 'operator' });
+			}
+			return jsonRes({ cleared, job: null });
+		}
+
 		if (subpath === 'flare-update/stream' && method === 'GET') {
 			const encoder = new TextEncoder();
-			let listener: ((ev: { event: 'state' | 'line'; data: unknown }) => void) | null = null;
+			let listener: ((ev: { event: 'state' | 'line' | 'cleared'; data: unknown }) => void) | null =
+				null;
 			const stream = new ReadableStream({
 				start: (controller) => {
 					const send = (evName: string, data: unknown) => {
 						try {
-							controller.enqueue(encoder.encode(`event: ${evName}\ndata: ${JSON.stringify(data)}\n\n`));
+							controller.enqueue(
+								encoder.encode(`event: ${evName}\ndata: ${JSON.stringify(data)}\n\n`)
+							);
 						} catch {
 							if (listener) this.flareUpdateSubscribers.delete(listener);
 						}
@@ -3404,7 +3903,7 @@ class MockCluster {
 		if (subpath === 'ready' && method === 'GET') {
 			return jsonRes({
 				status: 'ok',
-				version: '0.1.0-mock',
+				version: auroraPackage.version,
 				tls: false,
 				flare: {
 					program: 'flare',
@@ -3488,7 +3987,8 @@ class MockCluster {
 		if (subpath === 'cores/push' && method === 'POST') {
 			const body = (await safeJson(event.request)) as { core?: string; nodes?: string[] };
 			const targetCore = String(body.core ?? '').trim() || 'custom-core';
-			const targetNodes = Array.isArray(body.nodes) && body.nodes.length > 0 ? body.nodes : ['spark-0'];
+			const targetNodes =
+				Array.isArray(body.nodes) && body.nodes.length > 0 ? body.nodes : ['spark-0'];
 			const job: DownloadJob = {
 				id: ++this.dlSeq,
 				state: 'succeeded',
@@ -3497,7 +3997,7 @@ class MockCluster {
 				repository: targetCore,
 				revision: 'main',
 				dir_name: targetCore,
-				target_dir: `/home/operator/flare-cores/${targetCore}`,
+				target_dir: `/home/operator/hyperflare/flare-cores/${targetCore}`,
 				target_nodes: targetNodes,
 				started_at: Date.now(),
 				finished_at: Date.now(),
@@ -3507,7 +4007,12 @@ class MockCluster {
 			return jsonRes({ job }, 202);
 		}
 		if (subpath === 'cores/remove' && method === 'POST') {
-			const body = (await safeJson(event.request)) as { spec?: string; nodes?: string[]; dry_run?: boolean; confirm?: boolean };
+			const body = (await safeJson(event.request)) as {
+				spec?: string;
+				nodes?: string[];
+				dry_run?: boolean;
+				confirm?: boolean;
+			};
 			const targets = Array.isArray(body.nodes) && body.nodes.length > 0 ? body.nodes : ['spark-0'];
 			if (body.dry_run) {
 				return jsonRes({
@@ -3542,7 +4047,13 @@ class MockCluster {
 					warnings: []
 				});
 			}
-			return jsonRes({ ok: true, results: targets.map((node) => ({ node, report: { reclaimed_bytes: 0, removed_entries: 0 } })) });
+			return jsonRes({
+				ok: true,
+				results: targets.map((node) => ({
+					node,
+					report: { reclaimed_bytes: 0, removed_entries: 0 }
+				}))
+			});
 		}
 
 		if (subpath === 'notify/test' && method === 'POST') {
@@ -3590,6 +4101,8 @@ class MockCluster {
 			id,
 			startedAt: Date.now(),
 			serving: false,
+			sleeping: false,
+			sleepLevel: null,
 			completed: 0,
 			peakPrefill: null,
 			peakGen: null,
@@ -3609,7 +4122,7 @@ class MockCluster {
 		];
 		for (const line of steps) {
 			this.appendOpLog(line);
-			if (await this.sleepCancelable(650)) {
+			if (await sleepCancelable(650, () => this.opCancelRequested)) {
 				this.running.delete(def.name);
 				return;
 			}
@@ -3641,15 +4154,34 @@ class MockCluster {
 		const hasSmoke = run.suites.includes('smoke') || run.suites.includes('all');
 		const hasPrefill = run.suites.includes('prefill') || run.suites.includes('all');
 		const hasDecode = run.suites.includes('decode') || run.suites.includes('all');
-		const hasSpeed = run.suites.includes('speed-bench') || run.suites.includes('speed-bench-throughput');
+		const hasSpeed =
+			run.suites.includes('speed-bench') || run.suites.includes('speed-bench-throughput');
 		const cats = sbCats && sbCats.length > 0 ? sbCats : ['coding', 'math', 'rag'];
 
 		const lines = [
 			`[astrolabe 0.1.6] Target: ${def.model} (${run.group}) · profile=${run.profile} · suites=${run.suites.join(',')}`,
-			...(hasSmoke ? ['[smoke] Checking /v1/models, streaming SSE, tool schema & stop tokens…', '[smoke] 15/15 checks PASSED'] : []),
-			...(hasPrefill ? [`[prefill] Cold sweep 1K..64K complete · peak ${(def.basePrefillTps * 1.08).toFixed(0)} tok/s · prefix 4.1×`] : []),
-			...(hasDecode ? [`[decode] c1=${def.baseGenTps.toFixed(1)} tok/s · peak agg ${(def.baseGenTps * 3.8).toFixed(0)} tok/s @ c=8`] : []),
-			...(hasSpeed ? cats.map((c, idx) => `[speed-bench] ${c}: τ=${(2.74 - idx * 0.12).toFixed(2)} · MTP ${(51 - idx * 4.2).toFixed(1)}% · ${(def.baseGenTps + 3 - idx * 2.1).toFixed(1)} tok/s`) : []),
+			...(hasSmoke
+				? [
+						'[smoke] Checking /v1/models, streaming SSE, tool schema & stop tokens…',
+						'[smoke] 15/15 checks PASSED'
+					]
+				: []),
+			...(hasPrefill
+				? [
+						`[prefill] Cold sweep 1K..64K complete · peak ${(def.basePrefillTps * 1.08).toFixed(0)} tok/s · prefix 4.1×`
+					]
+				: []),
+			...(hasDecode
+				? [
+						`[decode] c1=${def.baseGenTps.toFixed(1)} tok/s · peak agg ${(def.baseGenTps * 3.8).toFixed(0)} tok/s @ c=8`
+					]
+				: []),
+			...(hasSpeed
+				? cats.map(
+						(c, idx) =>
+							`[speed-bench] ${c}: τ=${(2.74 - idx * 0.12).toFixed(2)} · MTP ${(51 - idx * 4.2).toFixed(1)}% · ${(def.baseGenTps + 3 - idx * 2.1).toFixed(1)} tok/s`
+					)
+				: []),
 			'[astrolabe] Generating Discord summary card…'
 		];
 
@@ -3692,7 +4224,9 @@ class MockCluster {
 				peak_concurrency: 8,
 				mtp_acceptance_rate: 0.48
 			};
-			headline.push(`decode: c1 ${def.baseGenTps.toFixed(1)} tok/s · peak ${parsed.decode.peak_agg_tok_s} tok/s`);
+			headline.push(
+				`decode: c1 ${def.baseGenTps.toFixed(1)} tok/s · peak ${parsed.decode.peak_agg_tok_s} tok/s`
+			);
 		}
 		if (hasSpeed) {
 			parsed.speed_bench = {
@@ -3718,7 +4252,9 @@ class MockCluster {
 					mtp_acceptance_rate: Number(((51 - idx * 4.2) / 100).toFixed(3))
 				}))
 			};
-			headline.push(`speed-bench: ${cats.length} domains · macro τ=2.61 · MTP 47.2% · ${def.baseGenTps.toFixed(1)} tok/s`);
+			headline.push(
+				`speed-bench: ${cats.length} domains · macro τ=2.61 · MTP 47.2% · ${def.baseGenTps.toFixed(1)} tok/s`
+			);
 		}
 		if (headline.length === 0) {
 			headline.push(`${run.suites.join(', ')}: completed`);
@@ -3740,199 +4276,8 @@ class MockCluster {
 		for (const s of this.auditSubscribers) s(full);
 	}
 
-	private buildCommandPreview(spec: OrbitRunSpec) {
-		const rawCore = (spec.core ?? '').trim();
-		if (!rawCore) {
-			return { error: 'core path or owner/repo[@rev] is required' };
-		}
-		if (/^https?:\/\//i.test(rawCore)) {
-			return {
-				error:
-					'Paste full Hugging Face URLs through "Verify & Pull README" first (flare orbit run expects owner/repo[@rev] or an absolute /path/to/core)'
-			};
-		}
-		const isAbsPath = rawCore.startsWith('/') || /^[a-zA-Z0-9._-]+:\/\S+/.test(rawCore);
-		const isHfRepo = /^[a-zA-Z0-9._-]+\/[a-zA-Z0-9._-]+(@[a-zA-Z0-9._/-]+)?$/.test(rawCore);
-		if (!isAbsPath && !isHfRepo) {
-			return {
-				error: `invalid core '${rawCore}' — pick a downloaded core, enter an absolute /path/to/core, or use owner/repo[@rev]`
-			};
-		}
-
-		const nodes = spec.nodes?.length > 0 ? spec.nodes : [...NODE_NAMES];
-		const roceFlag =
-			spec.roce_topology === 'ring' || (spec.roce_topology !== 'direct' && nodes.length === 4)
-				? '--roce-ring'
-				: spec.roce_topology === 'chain' || nodes.length === 3
-					? '--roce-chain'
-					: null;
-		const coreArg =
-			spec.read_in_place && rawCore.startsWith('/mnt/models')
-				? `${nodes[0]}:${rawCore}`
-				: rawCore;
-		const args = [coreArg, '--nodes', nodes.join(',')];
-		if (roceFlag) args.push(roceFlag);
-		if (spec.roce_proxy && roceFlag) args.push('--roce-proxy');
-		if (spec.name) args.push('--name', spec.name);
-		if (spec.persistent) args.push('--persistent');
-		if (spec.dry_run) args.push('--dry-run');
-		else args.push('--detach');
-		if (spec.host) args.push('--host', spec.host);
-		if (spec.port) args.push('--port', String(spec.port));
-		if (spec.served_model_name) args.push('--served-model-name', spec.served_model_name);
-		if (spec.embedding_table_storage) args.push('--embedding-table-storage', spec.embedding_table_storage);
-		if (spec.embedding_table_cache_size) args.push('--embedding-table-cache-size', spec.embedding_table_cache_size);
-		if (spec.embedding_table_workers) args.push('--embedding-table-workers', String(spec.embedding_table_workers));
-		if (spec.embedding_table_resident_scales) args.push('--embedding-table-resident-scales');
-		if (spec.mtp_draft_tokens) args.push('--mtp-draft-tokens', String(spec.mtp_draft_tokens));
-		if (spec.mtp_adaptive_verification) args.push('--mtp-adaptive-verification');
-		if (spec.mtp_adaptive_verification_alpha != null) {
-			args.push('--mtp-adaptive-verification-alpha', String(spec.mtp_adaptive_verification_alpha));
-		}
-		if (spec.lossless_kv_compression) args.push('--lossless-kv-compression', spec.lossless_kv_compression);
-		if (spec.memory_limit) args.push('--memory-limit', spec.memory_limit);
-		if (spec.publisher_keys) args.push('--publisher-keys', spec.publisher_keys);
-		if (spec.approve_publisher) args.push('--dangerously-accept-publisher', spec.approve_publisher);
-		if (spec.approve_key_fingerprint) args.push('--dangerously-approve-key', spec.approve_key_fingerprint);
-		if (Array.isArray(spec.extra_args)) {
-			for (const tok of spec.extra_args) {
-				const clean = tok.trim();
-				if (!clean) continue;
-				if (clean.startsWith('--dangerously-') || ['--nodes', '--persistent', '--name'].includes(clean)) {
-					return { error: `flag '${clean}' cannot be passed via extra_args (use its dedicated field)` };
-				}
-				args.push(clean);
-			}
-		}
-
-		const warnings: string[] = [];
-		if (rawCore.startsWith('/mnt/models') && !spec.read_in_place) {
-			warnings.push('Core path is under /mnt/models — Orbit will stage slices into each Spark’s fast local NVMe cache.');
-		}
-		return {
-			args,
-			command: `flare orbit run ${args.join(' ')}`,
-			persistent: Boolean(spec.persistent),
-			dry_run: Boolean(spec.dry_run),
-			nodes,
-			roce_flag: roceFlag,
-			transport: roceFlag ? roceFlag.replace('--', '') : nodes.length === 2 ? 'direct' : 'single',
-			warnings
-		};
-	}
-
 	private emitIgn(event: 'state' | 'line', data: unknown) {
 		for (const s of this.ignSubscribers) s({ event, data });
-	}
-
-	private buildMockIgnitionNodes(): IgnitionNodeCandidate[] {
-		const activeMap = new Map<string, number>();
-		for (const j of this.activeIgns.values()) {
-			if (j.state !== 'running') continue;
-			for (const n of j.nodes?.length ? j.nodes : [j.node]) {
-				activeMap.set(n, j.id);
-			}
-		}
-		let picked = false;
-		return NODE_NAMES.map((name, idx) => {
-			const busyGroups = [...this.running.keys()].filter((g) => {
-				const def = this.customGroups.find((d) => d.name === g);
-				return !def || def.nodes.includes(name);
-			});
-			const activeJobId = activeMap.get(name) ?? null;
-			const ignitionBusy = activeJobId != null;
-			const idle = busyGroups.length === 0 && !ignitionBusy;
-			const recommended = idle && !picked;
-			if (recommended) picked = true;
-			return {
-				name,
-				is_controller: idx === 0,
-				reachable: true,
-				idle,
-				ignition_busy: ignitionBusy,
-				active_job_id: activeJobId,
-				busy_groups: busyGroups,
-				mem_total_bytes: Math.round(128 * GIB),
-				mem_free_bytes: Math.round((idle ? 120 : 28) * GIB),
-				disk_free_bytes: Math.round(1800 * GIB),
-				recommended
-			};
-		});
-	}
-
-	private buildMockIgnitionPlacements(nodes: IgnitionNodeCandidate[]) {
-		const idleSet = new Set(nodes.filter((n) => n.idle).map((n) => n.name));
-		const out: Array<{
-			tp_size: number;
-			nodes: string[];
-			roce_flag: string | null;
-			transport_label: string;
-		}> = [];
-		for (const n of NODE_NAMES) {
-			if (idleSet.has(n)) {
-				out.push({ tp_size: 1, nodes: [n], roce_flag: null, transport_label: 'Single Spark' });
-			}
-		}
-		const nLen = NODE_NAMES.length;
-		for (let tp = 2; tp <= idleSet.size; tp++) {
-			const seen = new Set<string>();
-			for (let start = 0; start < nLen; start++) {
-				const slice: string[] = [];
-				for (let k = 0; k < tp; k++) slice.push(NODE_NAMES[(start + k) % nLen]);
-				if (!slice.every((n) => idleSet.has(n))) continue;
-				const key = tp === nLen ? [...slice].sort().join(',') : slice.join(',');
-				if (seen.has(key)) continue;
-				seen.add(key);
-				const roce_flag = tp === nLen ? '--roce-ring' : tp >= 3 ? '--roce-chain' : null;
-				const transport_label =
-					roce_flag === '--roce-ring'
-						? 'RoCE ring (--roce-ring)'
-						: roce_flag === '--roce-chain'
-							? 'RoCE chain (--roce-chain)'
-							: 'Direct CX-7';
-				out.push({ tp_size: tp, nodes: slice, roce_flag, transport_label });
-			}
-		}
-		return out;
-	}
-
-	private async simulateJob<
-		J extends {
-			id: number;
-			state: string;
-			finished_at?: number | null;
-			error?: string | null;
-			log?: string[];
-		}
-	>(opts: {
-		job: J;
-		lines: string[];
-		delayMs: number;
-		cancelError?: string;
-		isCancelled: () => boolean;
-		emit: (event: 'state' | 'line', data: unknown) => void;
-		recordHistory: (job: J) => void;
-		onSucceeded: () => void;
-	}) {
-		const { job, lines, delayMs, cancelError, isCancelled, emit, recordHistory, onSucceeded } = opts;
-		for (const line of lines) {
-			if (isCancelled()) {
-				job.state = 'cancelled';
-				job.finished_at = Date.now();
-				if (cancelError) job.error = cancelError;
-				recordHistory(job);
-				emit('state', job);
-				return;
-			}
-			job.log = [...(job.log ?? []), line];
-			emit('line', { job: job.id, line });
-			await new Promise((r) => setTimeout(r, delayMs));
-		}
-		job.state = 'succeeded';
-		job.finished_at = Date.now();
-		recordHistory(job);
-		emit('state', job);
-		onSucceeded();
 	}
 
 	private async simulateIgnition(job: IgnitionJob) {
@@ -3942,7 +4287,9 @@ class MockCluster {
 		const lines = [
 			`${r0Prefix}[${job.binary}] Resolving recipe '${job.model}' on ${job.node}…`,
 			...(isMulti
-				? jobNodes.slice(1).map((p, i) => `[r${i + 1} · ${p}] Connected to rendezvous ${job.rendezvous}`)
+				? jobNodes
+						.slice(1)
+						.map((p, i) => `[r${i + 1} · ${p}] Connected to rendezvous ${job.rendezvous}`)
 				: []),
 			`${r0Prefix}[${job.binary}] Loading weights & checking tensor hashes…`,
 			`${r0Prefix}[${job.binary}] Autotuning FlashInfer / b12x kernels on GB10…`,
@@ -3950,7 +4297,7 @@ class MockCluster {
 			`${r0Prefix}[${job.binary}] Writing native core into ~/.cache/flare/cores on ${job.node}…`,
 			`[chaldea] Ignition TP${jobNodes.length} build #${job.id} succeeded (core published on ${job.node}) — refreshing core inventory`
 		];
-		await this.simulateJob({
+		await simulateMockJob({
 			job,
 			lines,
 			delayMs: 650,
@@ -3985,7 +4332,7 @@ class MockCluster {
 	}
 
 	private async simulateDownload(job: DownloadJob) {
-		await this.simulateJob({
+		await simulateMockJob({
 			job,
 			lines:
 				job.mode === 'flare'
@@ -4022,90 +4369,6 @@ class MockCluster {
 				});
 			}
 		});
-	}
-
-	private buildQuietHoursStatus(): QuietHoursStatus {
-		const now = new Date();
-		const tz = Intl.DateTimeFormat().resolvedOptions().timeZone || 'Local';
-		const pad = (n: number) => String(n).padStart(2, '0');
-		const localTime = `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())} ${pad(now.getHours())}:${pad(now.getMinutes())} ${tz}`;
-		const dayMap: QuietHoursWeekday[] = ['sun', 'mon', 'tue', 'wed', 'thu', 'fri', 'sat'];
-		const dayLabel: Record<QuietHoursWeekday, string> = {
-			mon: 'Mon',
-			tue: 'Tue',
-			wed: 'Wed',
-			thu: 'Thu',
-			fri: 'Fri',
-			sat: 'Sat',
-			sun: 'Sun'
-		};
-		const toMin = (hhmm: string) => {
-			const [h, m] = hhmm.split(':').map(Number);
-			return h * 60 + m;
-		};
-		const startMin = toMin(this.quietHours.start_time);
-		const endMin = toMin(this.quietHours.end_time);
-		const nowMin = now.getHours() * 60 + now.getMinutes();
-		const todayWd = dayMap[now.getDay()];
-		const yest = new Date(now.getTime() - 86_400_000);
-		const yestWd = dayMap[yest.getDay()];
-
-		let inWindow = false;
-		let activeWindowId: string | null = null;
-		let nextWindowId: string | null = null;
-		let nextWindowLabel: string | null = null;
-
-		if (this.quietHours.enabled && this.quietHours.days.length > 0 && startMin !== endMin) {
-			const fmtId = (d: Date) =>
-				`${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}@${this.quietHours.start_time}-${this.quietHours.end_time}`;
-			if (startMin < endMin) {
-				if (this.quietHours.days.includes(todayWd) && nowMin >= startMin && nowMin < endMin) {
-					inWindow = true;
-					activeWindowId = fmtId(now);
-				}
-			} else if (nowMin >= startMin && this.quietHours.days.includes(todayWd)) {
-				inWindow = true;
-				activeWindowId = fmtId(now);
-			} else if (nowMin < endMin && this.quietHours.days.includes(yestWd)) {
-				inWindow = true;
-				activeWindowId = fmtId(yest);
-			}
-
-			for (let offset = 0; offset <= 7; offset++) {
-				const cand = new Date(now.getTime() + offset * 86_400_000);
-				const cwd = dayMap[cand.getDay()];
-				if (this.quietHours.days.includes(cwd) && (offset > 0 || nowMin < startMin)) {
-					nextWindowId = fmtId(cand);
-					const prefix = offset === 0 ? 'Today' : offset === 1 ? 'Tomorrow' : dayLabel[cwd];
-					nextWindowLabel = `${prefix} ${this.quietHours.start_time}–${this.quietHours.end_time} (${tz})`;
-					break;
-				}
-			}
-		}
-
-		const target = activeWindowId ?? nextWindowId;
-		const snoozed = Boolean(target && this.quietHoursSnoozedWindow === target);
-
-		return {
-			config: { ...this.quietHours, days: [...this.quietHours.days], resume_groups: [...this.quietHours.resume_groups] },
-			timezone: tz,
-			local_time: localTime,
-			in_window: inWindow,
-			active_window_id: activeWindowId,
-			next_window_id: nextWindowId,
-			next_window_label: nextWindowLabel,
-			snoozed,
-			snoozed_window_id: this.quietHoursSnoozedWindow,
-			running: false,
-			last_unloaded_window_id: null,
-			last_unloaded_at: this.quietHoursLastUnloadedAt,
-			last_unloaded_groups: [...this.quietHoursLastUnloadedGroups],
-			last_unloaded_services: [...this.quietHoursLastUnloadedServices],
-			last_resumed_window_id: null,
-			last_resumed_at: this.quietHoursLastResumedAt,
-			last_event: this.quietHoursLastEvent,
-			last_error: this.quietHoursLastError
-		};
 	}
 
 	private emitMaint(event: 'state' | 'line' | 'cleared', data: unknown) {
@@ -4180,10 +4443,14 @@ class MockCluster {
 		job.nodes['spark-0'].needs_reboot = true;
 		job.state = 'awaiting_reboot';
 		this.emitMaint('state', job);
-		this.pushAudit({ category: 'maintenance', event: 'maintenance_awaiting_reboot', key: 'operator' });
+		this.pushAudit({
+			category: 'maintenance',
+			event: 'maintenance_awaiting_reboot',
+			key: 'operator'
+		});
 	}
 
-	private emitFlareUpdate(event: 'state' | 'line', data: unknown) {
+	private emitFlareUpdate(event: 'state' | 'line' | 'cleared', data: unknown) {
 		for (const fn of this.flareUpdateSubscribers) fn({ event, data });
 	}
 
@@ -4211,7 +4478,9 @@ class MockCluster {
 			'   Compiling flare-helios v0.4.0',
 			'   Compiling flare-cli v0.4.0',
 			'    Finished `release` profile [optimized] target(s) in 1m 42s',
-			...(job.target.build_selene ? ['[flare-update] === Building selene-manager (shared target dir) ==='] : []),
+			...(job.target.build_selene
+				? ['[flare-update] === Building selene-manager (shared target dir) ===']
+				: []),
 			...(job.target.update_recipes
 				? ['[flare-update] === Refreshing hyperflare-recipes uv env + heliopause & ignition ===']
 				: []),
@@ -4244,7 +4513,10 @@ class MockCluster {
 		for (const n of job.order) {
 			this.appendFlareUpdateLog(n, `[${n}] [flare-update] === Installing ~/.local/bin/flare ===`);
 			if (job.target.build_selene) {
-				this.appendFlareUpdateLog(n, `[${n}] [flare-update] === Installing ~/.local/bin/selene ===`);
+				this.appendFlareUpdateLog(
+					n,
+					`[${n}] [flare-update] === Installing ~/.local/bin/selene ===`
+				);
 			}
 			if (job.target.install_agent) {
 				this.appendFlareUpdateLog(n, `[${n}] [flare-update] === Running flare agent install ===`);
@@ -4260,14 +4532,12 @@ class MockCluster {
 		const diffSha = '84dc2b0';
 		const parityNodes: Record<string, FlareNodeParity> = {};
 		for (const n of job.order) {
-			const inScope =
-				job.target.recipes_nodes === 'all' || job.nodes[n].role === 'controller';
+			const inScope = job.target.recipes_nodes === 'all' || job.nodes[n].role === 'controller';
 			const p: FlareNodeParity = {
 				core_sha: coreSha,
 				core_branch: job.target.core_branch,
 				recipes_sha: job.target.update_recipes && inScope ? recSha : 'skipped',
-				diffusion_recipes_sha:
-					job.target.update_diffusion_recipes && inScope ? diffSha : 'skipped',
+				diffusion_recipes_sha: job.target.update_diffusion_recipes && inScope ? diffSha : 'skipped',
 				flare_version: `flare 0.4.0 (${coreSha})`,
 				selene_status: job.target.build_selene ? 'installed' : 'skipped',
 				agent_state: 'active'
@@ -4299,40 +4569,27 @@ class MockCluster {
 	}
 }
 
-function jsonRes(body: unknown, status = 200): Response {
-	return new Response(JSON.stringify(body), {
-		status,
-		headers: { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' }
-	});
-}
-
-function sseRes(stream: ReadableStream): Response {
-	return new Response(stream, {
-		status: 200,
-		headers: {
-			'Content-Type': 'text/event-stream',
-			'Cache-Control': 'no-cache, no-transform',
-			Connection: 'keep-alive',
-			'X-Accel-Buffering': 'no'
-		}
-	});
-}
-
-async function safeJson(req: Request): Promise<Record<string, unknown>> {
-	try {
-		const text = await req.text();
-		return text.trim() ? (JSON.parse(text) as Record<string, unknown>) : {};
-	} catch {
-		return {};
-	}
-}
-
 let singleton: MockCluster | null = null;
 function getMock(): MockCluster {
 	if (!singleton) singleton = new MockCluster();
 	return singleton;
 }
 
-export function handleMockApi(event: RequestEvent, subpath: string): Promise<Response> {
+/** Test helper: isolate mock-state mutations between test cases. */
+export function resetMockForTests() {
+	singleton = null;
+}
+
+export async function handleMockApi(event: RequestEvent, subpath: string): Promise<Response> {
+	if (event.request.method !== 'GET' && event.request.method !== 'HEAD') {
+		const text = await event.request.clone().text();
+		if (text.trim()) {
+			try {
+				JSON.parse(text);
+			} catch {
+				return jsonRes({ error: 'invalid JSON request body' }, 400);
+			}
+		}
+	}
 	return getMock().handle(event, subpath);
 }

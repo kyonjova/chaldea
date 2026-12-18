@@ -1,5 +1,16 @@
 <script lang="ts">
-	import { Activity, Image, Layers, Radio, Square, Terminal, Video, Zap } from '@lucide/svelte';
+	import {
+		Activity,
+		Image,
+		Layers,
+		Moon,
+		Radio,
+		Square,
+		Sun,
+		Terminal,
+		Video,
+		Zap
+	} from '@lucide/svelte';
 	import StatusBadge from '$lib/components/StatusBadge.svelte';
 	import { fmtBytes, fmtRateBps, fmtTokens, fmtTps, fmtUptime } from '$lib/format';
 	import { cluster } from '$lib/stores/cluster.svelte';
@@ -18,7 +29,9 @@
 				cluster.operation.kind === 'launch' ||
 				cluster.operation.kind === 'full_start' ||
 				cluster.operation.kind === 'full_stop' ||
-				cluster.operation.kind === 'full_restart')
+				cluster.operation.kind === 'full_restart' ||
+				cluster.operation.kind === 'sleep' ||
+				cluster.operation.kind === 'wake')
 			? cluster.operation
 			: null
 	);
@@ -26,15 +39,22 @@
 		activeOp
 			? activeOp.kind === 'stop' || activeOp.kind === 'full_stop'
 				? `Stopping ${activeOp.group || 'model'}…`
-				: activeOp.kind === 'switch'
-					? `Switching to ${activeOp.group || 'model'}…`
-					: `Starting ${activeOp.group || 'model'}…`
+				: activeOp.kind === 'sleep'
+					? `Sleeping ${activeOp.group || 'model'}…`
+					: activeOp.kind === 'wake'
+						? `Waking ${activeOp.group || 'model'}…`
+						: activeOp.kind === 'switch'
+							? `Switching to ${activeOp.group || 'model'}…`
+							: `Starting ${activeOp.group || 'model'}…`
 			: ''
 	);
 	let activePing = $derived(lastPing?.group === activeName ? lastPing : null);
 	let group = $derived(cluster.activeGroupMetrics);
 	let latest = $derived(group?.latest ?? null);
 	let detail = $derived(group?.detail ?? null);
+	let sleeping = $derived(Boolean(group?.sleeping));
+	let busyRequests = $derived((latest?.active ?? 0) + (latest?.pending ?? 0));
+	let sleepLevel = $derived(group?.sleep_level ?? null);
 	let outputModalities = $derived.by(() => {
 		const raw = detail?.model?.output_modalities ?? [];
 		if (raw.length > 0) return raw.map((m) => m.trim().toLowerCase()).filter(Boolean);
@@ -56,6 +76,7 @@
 			Boolean(detail?.model?.video_variants?.some((v) => v.has_audio))
 	);
 	let producesMedia = $derived(producesImage || producesVideo);
+	let producesAudioSpeech = $derived(producesAudio && !producesMedia);
 	let producesText = $derived(
 		(outputModalities.length === 0 && !producesVideo) || outputModalities.includes('text')
 	);
@@ -70,7 +91,9 @@
 	let kvCached = $derived(latest?.kv_cached_tokens ?? 0);
 	let kvActive = $derived(Math.max(0, kvTotal - kvFree - kvCached));
 	let kvActivePct = $derived(kvTotal > 0 ? Math.min(100, (kvActive / kvTotal) * 100) : 0);
-	let kvCachedPct = $derived(kvTotal > 0 ? Math.min(100 - kvActivePct, (kvCached / kvTotal) * 100) : 0);
+	let kvCachedPct = $derived(
+		kvTotal > 0 ? Math.min(100 - kvActivePct, (kvCached / kvTotal) * 100) : 0
+	);
 	let kvUsedPct = $derived(kvTotal > 0 ? Math.round(((kvActive + kvCached) / kvTotal) * 100) : 0);
 
 	async function runPing() {
@@ -98,10 +121,17 @@
 					✦ Flare Engine
 				</span>
 				{#if group}
-					<StatusBadge tone={group.serving ? 'ok' : 'amber'}>
-						{group.serving ? 'Serving' : 'Loading'}
+					<StatusBadge tone={group.serving ? (sleeping ? 'cyan' : 'ok') : 'amber'}>
+						{sleeping
+							? `Sleeping${sleepLevel != null ? ` L${sleepLevel}` : ''}`
+							: group.serving
+								? 'Serving'
+								: 'Loading'}
 					</StatusBadge>
-					<span class="cockpit-pill px-2 py-0.5 font-mono text-[11px]" style="color: var(--c-subtext)">
+					<span
+						class="cockpit-pill px-2 py-0.5 font-mono text-[11px]"
+						style="color: var(--c-subtext)"
+					>
 						TP{group.ranks?.length || 1}
 					</span>
 					{#if isPureVideo}
@@ -114,18 +144,27 @@
 					{#if detail?.model?.video_i2v}
 						<StatusBadge tone="ok" size="xs" mono>I2V</StatusBadge>
 					{/if}
-					{#if producesAudio}
+					{#if producesAudioSpeech}
+						<StatusBadge tone="cyan" size="xs" mono>TTS</StatusBadge>
+					{:else if producesAudio}
 						<StatusBadge tone="cyan" size="xs" mono>Audio</StatusBadge>
 					{/if}
 					{#if detail?.model?.image_editing && !isPureVideo}
 						<StatusBadge tone="ok" size="xs" mono>Edit</StatusBadge>
 					{/if}
 					{#if detail?.model?.default_video_size}
-						<span class="cockpit-pill px-2 py-0.5 font-mono text-[11px]" style="color: var(--c-subtext)">
-							{detail.model.default_video_size}{#if detail.model.default_video_seconds} · {detail.model.default_video_seconds}s{/if}
+						<span
+							class="cockpit-pill px-2 py-0.5 font-mono text-[11px]"
+							style="color: var(--c-subtext)"
+						>
+							{detail.model.default_video_size}{#if detail.model.default_video_seconds}
+								· {detail.model.default_video_seconds}s{/if}
 						</span>
 					{:else if detail?.model?.default_resolution}
-						<span class="cockpit-pill px-2 py-0.5 font-mono text-[11px]" style="color: var(--c-subtext)">
+						<span
+							class="cockpit-pill px-2 py-0.5 font-mono text-[11px]"
+							style="color: var(--c-subtext)"
+						>
 							{detail.model.default_resolution}
 						</span>
 					{/if}
@@ -201,12 +240,46 @@
 					type="button"
 					class="inline-flex min-h-9 items-center gap-1.5 rounded-xl border px-3 text-xs font-medium transition hover:bg-white/5 disabled:opacity-50"
 					style="border-color: var(--c-border); color: var(--c-text)"
-					disabled={pinging || !group.serving}
+					disabled={pinging || !group.serving || sleeping}
 					onclick={runPing}
 				>
 					<Radio class="h-3.5 w-3.5" style="color: var(--c-ok)" />
 					{pinging ? 'Pinging…' : activePing?.ok ? `${activePing.latency_ms}ms` : 'Ping'}
 				</button>
+
+				{#if sleeping}
+					<button
+						type="button"
+						class="inline-flex min-h-9 items-center gap-1.5 rounded-xl border px-3 text-xs font-medium transition hover:bg-white/5 disabled:opacity-50"
+						style="border-color: var(--c-border); color: var(--c-cyan)"
+						disabled={cluster.operation?.state === 'running' || cluster.actionBusy}
+						onclick={() => cluster.wakeGroup(activeName)}
+					>
+						<Sun class="h-3.5 w-3.5" />
+						Wake
+					</button>
+				{:else if group.serving}
+					<button
+						type="button"
+						class="inline-flex min-h-9 items-center gap-1.5 rounded-xl border px-3 text-xs font-medium transition hover:bg-white/5 disabled:opacity-50"
+						style="border-color: var(--c-border); color: var(--c-cyan)"
+						disabled={cluster.operation?.state === 'running' || cluster.actionBusy}
+						onclick={() => {
+							if (
+								busyRequests > 0 &&
+								!window.confirm(
+									`${activeName} has ${busyRequests} active/queued request(s). Helios drains requests before sleeping (up to the sleep timeout); continue?`
+								)
+							) {
+								return;
+							}
+							void cluster.sleepGroup(activeName);
+						}}
+					>
+						<Moon class="h-3.5 w-3.5" />
+						Sleep
+					</button>
+				{/if}
 
 				<button
 					type="button"
@@ -238,29 +311,46 @@
 			{#if isPureVideo}
 				<div class="rounded-xl p-3" style="background: var(--c-bg)">
 					<div class="text-[11px] font-medium uppercase" style="color: var(--c-muted)">Videos</div>
-					<div class="tabular mt-1 flex items-baseline gap-1 font-mono text-xl font-bold" style="color: var(--c-violet)">
+					<div
+						class="tabular mt-1 flex items-baseline gap-1 font-mono text-xl font-bold"
+						style="color: var(--c-violet)"
+					>
 						{videoTotal}
 						<span class="text-[11px] font-normal" style="color: var(--c-muted)">clips</span>
 					</div>
 					<div class="tabular mt-0.5 font-mono text-[11px]" style="color: var(--c-subtext)">
-						{detail?.model?.default_video_size ?? 'NVENC MP4'}{#if detail?.model?.default_video_seconds} · {detail.model.default_video_seconds}s{/if}
+						{detail?.model?.default_video_size ??
+							'NVENC MP4'}{#if detail?.model?.default_video_seconds}
+							· {detail.model.default_video_seconds}s{/if}
 					</div>
 				</div>
 
 				<div class="rounded-xl p-3" style="background: var(--c-bg)">
-					<div class="text-[11px] font-medium uppercase" style="color: var(--c-muted)">Capabilities</div>
-					<div class="tabular mt-1 flex items-baseline gap-1 font-mono text-xl font-bold" style="color: var(--c-cyan)">
+					<div class="text-[11px] font-medium uppercase" style="color: var(--c-muted)">
+						Capabilities
+					</div>
+					<div
+						class="tabular mt-1 flex items-baseline gap-1 font-mono text-xl font-bold"
+						style="color: var(--c-cyan)"
+					>
 						{detail?.model?.video_variants?.length ?? 0}
 						<span class="text-[11px] font-normal" style="color: var(--c-muted)">variants</span>
 					</div>
 					<div class="tabular mt-0.5 font-mono text-[11px]" style="color: var(--c-subtext)">
-						{detail?.model?.video_i2v ? 'T2V + I2V' : 'T2V'}{producesAudio ? ' · FLAC audio' : ' · H.264'}
+						{detail?.model?.video_i2v ? 'T2V + I2V' : 'T2V'}{producesAudio
+							? ' · FLAC audio'
+							: ' · H.264'}
 					</div>
 				</div>
 			{:else if isPureDiffusion}
 				<div class="rounded-xl p-3" style="background: var(--c-bg)">
-					<div class="text-[11px] font-medium uppercase" style="color: var(--c-muted)">Generations</div>
-					<div class="tabular mt-1 flex items-baseline gap-1 font-mono text-xl font-bold" style="color: var(--c-violet)">
+					<div class="text-[11px] font-medium uppercase" style="color: var(--c-muted)">
+						Generations
+					</div>
+					<div
+						class="tabular mt-1 flex items-baseline gap-1 font-mono text-xl font-bold"
+						style="color: var(--c-violet)"
+					>
 						{diffusion?.images_generations_total ?? 0}
 						<span class="text-[11px] font-normal" style="color: var(--c-muted)">images</span>
 					</div>
@@ -270,8 +360,13 @@
 				</div>
 
 				<div class="rounded-xl p-3" style="background: var(--c-bg)">
-					<div class="text-[11px] font-medium uppercase" style="color: var(--c-muted)">Image Edits</div>
-					<div class="tabular mt-1 flex items-baseline gap-1 font-mono text-xl font-bold" style="color: var(--c-cyan)">
+					<div class="text-[11px] font-medium uppercase" style="color: var(--c-muted)">
+						Image Edits
+					</div>
+					<div
+						class="tabular mt-1 flex items-baseline gap-1 font-mono text-xl font-bold"
+						style="color: var(--c-cyan)"
+					>
 						{diffusion?.images_edits_total ?? 0}
 						<span class="text-[11px] font-normal" style="color: var(--c-muted)">edits</span>
 					</div>
@@ -281,8 +376,13 @@
 				</div>
 			{:else}
 				<div class="rounded-xl p-3" style="background: var(--c-bg)">
-					<div class="text-[11px] font-medium uppercase" style="color: var(--c-muted)">Generation</div>
-					<div class="tabular mt-1 flex items-baseline gap-1 font-mono text-xl font-bold" style="color: var(--c-accent)">
+					<div class="text-[11px] font-medium uppercase" style="color: var(--c-muted)">
+						Generation
+					</div>
+					<div
+						class="tabular mt-1 flex items-baseline gap-1 font-mono text-xl font-bold"
+						style="color: var(--c-accent)"
+					>
 						{fmtTps(latest?.generation_tps)}
 						<span class="text-[11px] font-normal" style="color: var(--c-muted)">tok/s</span>
 					</div>
@@ -293,7 +393,10 @@
 
 				<div class="rounded-xl p-3" style="background: var(--c-bg)">
 					<div class="text-[11px] font-medium uppercase" style="color: var(--c-muted)">Prefill</div>
-					<div class="tabular mt-1 flex items-baseline gap-1 font-mono text-xl font-bold" style="color: var(--c-cyan)">
+					<div
+						class="tabular mt-1 flex items-baseline gap-1 font-mono text-xl font-bold"
+						style="color: var(--c-cyan)"
+					>
 						{fmtTps(latest?.prefill_tps)}
 						<span class="text-[11px] font-normal" style="color: var(--c-muted)">tok/s</span>
 					</div>
@@ -316,7 +419,8 @@
 					</span>
 				</div>
 				<div class="tabular mt-0.5 font-mono text-[11px]" style="color: var(--c-subtext)">
-					{latest?.completed ?? 0} done{#if detail?.max_concurrency} / {detail.max_concurrency} max{/if}
+					{latest?.completed ?? 0} done{#if detail?.max_concurrency}
+						/ {detail.max_concurrency} max{/if}
 				</div>
 			</div>
 
@@ -324,7 +428,10 @@
 				<div class="text-[11px] font-medium uppercase" style="color: var(--c-muted)">
 					{isPureDiffusion ? 'Step Latency' : 'Latency / MTP'}
 				</div>
-				<div class="tabular mt-1 flex items-baseline gap-1.5 font-mono text-xl font-bold" style="color: var(--c-violet)">
+				<div
+					class="tabular mt-1 flex items-baseline gap-1.5 font-mono text-xl font-bold"
+					style="color: var(--c-violet)"
+				>
 					{detail?.step_ms != null ? `${detail.step_ms.toFixed(1)}` : '—'}
 					<span class="text-[11px] font-normal" style="color: var(--c-muted)">ms/step</span>
 				</div>
@@ -355,7 +462,10 @@
 							<span>Diffusion Engine</span>
 						{/if}
 						{#if detail?.model?.modality}
-							<span class="cockpit-pill px-2 py-0.5 font-mono text-[10px]" style="color: var(--c-violet)">
+							<span
+								class="cockpit-pill px-2 py-0.5 font-mono text-[10px]"
+								style="color: var(--c-violet)"
+							>
 								{detail.model.modality}
 							</span>
 						{/if}
@@ -378,7 +488,10 @@
 									color: {v.default ? 'var(--c-violet)' : 'var(--c-subtext)'};
 								"
 							>
-								{v.size}{#if v.seconds} · {v.seconds}s{/if}{#if v.fps} @ {v.fps}fps{/if}{#if v.has_audio} · audio{/if}
+								{v.size}{#if v.seconds}
+									· {v.seconds}s{/if}{#if v.fps}
+									@ {v.fps}fps{/if}{#if v.has_audio}
+									· audio{/if}
 							</span>
 						{/each}
 					{:else if detail?.model?.resolutions && detail.model.resolutions.length > 0}
@@ -399,10 +512,25 @@
 					{/if}
 				</div>
 
-				<div class="tabular mt-2.5 flex flex-wrap items-center gap-x-5 gap-y-1 font-mono text-[11px]" style="color: var(--c-subtext)">
-					<span>Encode launches <strong style="color: var(--c-text)">{diffusion?.encode_launches ?? 0}</strong></span>
-					<span>Denoise launches <strong style="color: var(--c-violet)">{diffusion?.denoise_launches ?? 0}</strong></span>
-					<span>Decode launches <strong style="color: var(--c-cyan)">{diffusion?.decode_launches ?? 0}</strong></span>
+				<div
+					class="tabular mt-2.5 flex flex-wrap items-center gap-x-5 gap-y-1 font-mono text-[11px]"
+					style="color: var(--c-subtext)"
+				>
+					<span>
+						Encode launches <strong style="color: var(--c-text)">
+							{diffusion?.encode_launches ?? 0}
+						</strong>
+					</span>
+					<span>
+						Denoise launches <strong style="color: var(--c-violet)">
+							{diffusion?.denoise_launches ?? 0}
+						</strong>
+					</span>
+					<span>
+						Decode launches <strong style="color: var(--c-cyan)">
+							{diffusion?.decode_launches ?? 0}
+						</strong>
+					</span>
 				</div>
 			</div>
 		{:else}
@@ -428,7 +556,10 @@
 						</span>
 					</div>
 
-					<div class="mt-2 flex h-3 overflow-hidden rounded-full" style="background: var(--c-surface)">
+					<div
+						class="mt-2 flex h-3 overflow-hidden rounded-full"
+						style="background: var(--c-surface)"
+					>
 						<div
 							class="h-full transition-[width] duration-300"
 							style="width: {kvActivePct}%; background: var(--c-accent)"
@@ -441,7 +572,10 @@
 						></div>
 					</div>
 
-					<div class="tabular mt-2 flex flex-wrap items-center gap-x-4 gap-y-1 font-mono text-[11px]" style="color: var(--c-muted)">
+					<div
+						class="tabular mt-2 flex flex-wrap items-center gap-x-4 gap-y-1 font-mono text-[11px]"
+						style="color: var(--c-muted)"
+					>
 						<span class="inline-flex items-center gap-1.5">
 							<span class="h-2 w-2 rounded-full" style="background: var(--c-accent)"></span>
 							Active {fmtTokens(kvActive)}
@@ -491,12 +625,19 @@
 								<div>
 									<div class="tabular flex justify-between font-mono text-[11px]">
 										<span style="color: var(--c-muted)">d{d.depth}</span>
-										<span style="color: {d.live ? 'var(--c-text)' : 'var(--c-subtext)'}">{pct}%</span>
+										<span style="color: {d.live ? 'var(--c-text)' : 'var(--c-subtext)'}">
+											{pct}%
+										</span>
 									</div>
-									<div class="mt-1 h-2 overflow-hidden rounded-full" style="background: var(--c-surface)">
+									<div
+										class="mt-1 h-2 overflow-hidden rounded-full"
+										style="background: var(--c-surface)"
+									>
 										<div
 											class="h-full rounded-full transition-[width] duration-300"
-											style="width: {pct}%; background: {d.live ? 'var(--c-accent)' : 'var(--c-blue)'}"
+											style="width: {pct}%; background: {d.live
+												? 'var(--c-accent)'
+												: 'var(--c-blue)'}"
 										></div>
 									</div>
 								</div>
@@ -509,6 +650,69 @@
 					{/if}
 				</div>
 			</div>
+
+			{#if detail && (detail.request_kv_pages != null || detail.reserved_kv_pages != null || detail.kv_cache_usage_ratio != null || detail.process_resident_memory_bytes != null || detail.process_cpu_seconds_total != null)}
+				<div
+					class="tabular mt-3 flex flex-wrap items-center gap-x-5 gap-y-1 font-mono text-[11px]"
+					style="color: var(--c-muted)"
+				>
+					{#if detail.kv_cache_usage_ratio != null}
+						<span>
+							KV pages <strong style="color: var(--c-text)">
+								{(detail.kv_cache_usage_ratio * 100).toFixed(0)}%
+							</strong>
+						</span>
+					{/if}
+					{#if detail.request_kv_pages != null}
+						<span>
+							in flight <strong style="color: var(--c-text)">{detail.request_kv_pages}</strong>
+							pages
+							{#if detail.request_kv_tokens != null}({fmtTokens(detail.request_kv_tokens)}){/if}
+						</span>
+					{/if}
+					{#if detail.reserved_kv_pages != null}
+						<span>
+							reserved <strong style="color: var(--c-text)">{detail.reserved_kv_pages}</strong> pages
+						</span>
+					{/if}
+					{#if detail.cached_kv_pages_pinned != null || detail.cached_kv_pages_idle != null}
+						<span>
+							cache pinned <strong style="color: var(--c-text)">
+								{detail.cached_kv_pages_pinned ?? 0}
+							</strong>
+							· idle
+							<strong style="color: var(--c-text)">{detail.cached_kv_pages_idle ?? 0}</strong>
+						</span>
+					{/if}
+					{#if detail.process_resident_memory_bytes != null}
+						<span>
+							RSS <strong style="color: var(--c-text)">
+								{fmtBytes(detail.process_resident_memory_bytes, 1)}
+							</strong>
+						</span>
+					{/if}
+					{#if detail.process_virtual_memory_bytes != null}
+						<span>
+							VSZ <strong style="color: var(--c-text)">
+								{fmtBytes(detail.process_virtual_memory_bytes, 1)}
+							</strong>
+						</span>
+					{/if}
+					{#if detail.process_cpu_seconds_total != null}
+						<span>
+							CPU <strong style="color: var(--c-text)">
+								{detail.process_cpu_seconds_total.toFixed(1)}s
+							</strong>
+						</span>
+					{/if}
+					{#if detail.process_open_fds != null || detail.process_max_fds != null}
+						<span>
+							fds <strong style="color: var(--c-text)">{detail.process_open_fds ?? '?'}</strong>
+							/ {detail.process_max_fds ?? '?'}
+						</span>
+					{/if}
+				</div>
+			{/if}
 
 			{@const finishEntries = Object.entries(detail?.finish_reasons ?? {}).filter(([, v]) => v > 0)}
 			{@const clampEntries = Object.entries(detail?.sampling_clamps ?? {}).filter(([, v]) => v > 0)}
@@ -570,17 +774,25 @@
 						{:else}
 							<Image class="h-3.5 w-3.5" />
 						{/if}
-						Omni Diffusion{#if detail?.model?.modality} · {detail.model.modality}{/if}
+						Omni Diffusion{#if detail?.model?.modality}
+							· {detail.model.modality}{/if}
 					</span>
 					{#if producesImage}
 						<span style="color: var(--c-subtext)">
-							gen <strong style="color: var(--c-text)">{diffusion?.images_generations_total ?? 0}</strong> ·
-							edit <strong style="color: var(--c-text)">{diffusion?.images_edits_total ?? 0}</strong>
+							gen <strong style="color: var(--c-text)">
+								{diffusion?.images_generations_total ?? 0}
+							</strong>
+							· edit
+							<strong style="color: var(--c-text)">{diffusion?.images_edits_total ?? 0}</strong>
 						</span>
 					{/if}
 					{#if producesVideo}
 						<span style="color: var(--c-subtext)">
-							vid <strong style="color: var(--c-text)">{diffusion?.videos_total ?? 0}</strong>{#if detail?.model?.default_video_size} ({detail.model.default_video_size}{#if detail.model.default_video_seconds} · {detail.model.default_video_seconds}s{/if}){/if}
+							vid <strong style="color: var(--c-text)">
+								{diffusion?.videos_total ?? 0}
+							</strong>{#if detail?.model?.default_video_size}
+								({detail.model.default_video_size}{#if detail.model.default_video_seconds}
+									· {detail.model.default_video_seconds}s{/if}){/if}
 						</span>
 					{/if}
 					{#if detail?.model?.resolutions && detail.model.resolutions.length > 0}
@@ -589,7 +801,8 @@
 						</span>
 					{/if}
 					<span class="tabular" style="color: var(--c-muted)">
-						enc:{diffusion?.encode_launches ?? 0} · den:{diffusion?.denoise_launches ?? 0} · dec:{diffusion?.decode_launches ?? 0}
+						enc:{diffusion?.encode_launches ?? 0} · den:{diffusion?.denoise_launches ?? 0} · dec:{diffusion?.decode_launches ??
+							0}
 					</span>
 				</div>
 			{/if}
@@ -615,7 +828,10 @@
 					ENGRAM ({eg.storage.toUpperCase()}{#if eg.resident_scales}+SCALES{/if})
 				</span>
 				<span class="tabular" style="color: var(--c-subtext)">
-					cache <strong style="color: var(--c-text)">{fillPct}%</strong> ({fmtBytes(eg.row_cache_bytes, 1)})
+					cache <strong style="color: var(--c-text)">{fillPct}%</strong> ({fmtBytes(
+						eg.row_cache_bytes,
+						1
+					)})
 				</span>
 				{#if hitRate != null}
 					<span class="tabular" style="color: var(--c-ok)">

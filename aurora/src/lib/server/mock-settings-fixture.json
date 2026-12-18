@@ -1,0 +1,837 @@
+{
+	"groups": [
+		{
+			"fields": [
+				{
+					"configured": false,
+					"help": "Optional cluster name passed to flare orbit. Empty leaves the choice to Orbit.",
+					"key": "cluster",
+					"kind": "optional_string",
+					"label": "Orbit cluster",
+					"value": null
+				},
+				{
+					"configured": false,
+					"help": "Optional host shown in served model URLs instead of the Spark node name.",
+					"key": "public_host",
+					"kind": "optional_string",
+					"label": "Public host",
+					"value": null
+				},
+				{
+					"configured": false,
+					"help": "Maximum time for a group start operation.",
+					"key": "start_timeout_seconds",
+					"kind": "int",
+					"label": "Start timeout (s)",
+					"max": 3600,
+					"min": 10,
+					"value": 1800
+				}
+			],
+			"name": "General"
+		},
+		{
+			"fields": [
+				{
+					"configured": false,
+					"format": "url",
+					"help": "Write-only ntfy target URL; leave unchanged to keep, or clear to disable alerts.",
+					"key": "notify.ntfy_url",
+					"kind": "secret",
+					"label": "ntfy topic URL",
+					"secret": true,
+					"value": null,
+					"write_only": true
+				},
+				{
+					"configured": false,
+					"help": "Write-only ntfy access token; never returned by the API.",
+					"key": "notify.token",
+					"kind": "secret",
+					"label": "ntfy bearer token",
+					"secret": true,
+					"value": null,
+					"write_only": true
+				},
+				{
+					"configured": false,
+					"help": "Alert when a start or switch operation fails.",
+					"key": "notify.on_start_failure",
+					"kind": "bool",
+					"label": "On start failure",
+					"value": true
+				},
+				{
+					"configured": false,
+					"help": "Alert when a serving group exits outside an operator stop or switch.",
+					"key": "notify.on_unexpected_exit",
+					"kind": "bool",
+					"label": "On unexpected exit",
+					"value": true
+				},
+				{
+					"configured": false,
+					"help": "Alert when a model or core download finishes.",
+					"key": "notify.on_download_complete",
+					"kind": "bool",
+					"label": "On download complete",
+					"value": true
+				},
+				{
+					"configured": false,
+					"help": "Alert when fleet maintenance pauses for reboot review or fails.",
+					"key": "notify.on_maintenance_ready",
+					"kind": "bool",
+					"label": "On maintenance ready",
+					"value": true
+				},
+				{
+					"configured": false,
+					"help": "Debounced alert when a GPU reports active thermal throttling.",
+					"key": "notify.on_thermal_throttle",
+					"kind": "bool",
+					"label": "On thermal throttling",
+					"value": true
+				},
+				{
+					"configured": false,
+					"help": "Alert when a node stays unreachable beyond the threshold.",
+					"key": "notify.on_node_unreachable",
+					"kind": "bool",
+					"label": "On node unreachable",
+					"value": true
+				},
+				{
+					"configured": false,
+					"help": "Seconds a node must remain unreachable before alerting.",
+					"key": "notify.node_unreachable_after_seconds",
+					"kind": "int",
+					"label": "Node unreachable after (s)",
+					"max": 3600,
+					"min": 1,
+					"value": 30
+				},
+				{
+					"configured": false,
+					"help": "Debounced alert when unified memory stays below the threshold.",
+					"key": "notify.on_low_memory",
+					"kind": "bool",
+					"label": "On low memory",
+					"value": true
+				},
+				{
+					"configured": false,
+					"help": "Free-memory threshold for on_low_memory alerts.",
+					"key": "notify.low_memory_gib",
+					"kind": "int",
+					"label": "Low memory threshold (GiB)",
+					"max": 1024,
+					"min": 1,
+					"value": 6
+				},
+				{
+					"configured": false,
+					"help": "Low-priority alert when Quiet Hours unloads or resumes workloads.",
+					"key": "notify.on_quiet_hours",
+					"kind": "bool",
+					"label": "On Quiet Hours",
+					"value": true
+				},
+				{
+					"configured": false,
+					"help": "Alert when the UPS enters battery mode, restores mains, or triggers shutdown.",
+					"key": "notify.on_ups",
+					"kind": "bool",
+					"label": "On UPS events",
+					"value": true
+				}
+			],
+			"name": "Notifications"
+		},
+		{
+			"fields": [
+				{
+					"configured": false,
+					"help": "Expose the dedicated /v1 inference listener.",
+					"key": "openai.enabled",
+					"kind": "bool",
+					"label": "Enable OpenAI router",
+					"value": false
+				},
+				{
+					"configured": false,
+					"help": "Optional operator-facing base URL shown in GET /api/gateway and Aurora.",
+					"key": "openai.public_url",
+					"kind": "optional_string",
+					"label": "Public router URL",
+					"value": null
+				},
+				{
+					"configured": false,
+					"help": "Require an inference API key on /v1/* routes.",
+					"key": "openai.require_auth",
+					"kind": "bool",
+					"label": "Require bearer auth",
+					"value": true
+				},
+				{
+					"configured": false,
+					"help": "Optional virtual model name that routes to the currently serving model.",
+					"key": "openai.active_model_alias",
+					"kind": "optional_string",
+					"label": "Active model alias",
+					"value": null
+				},
+				{
+					"configured": false,
+					"help": "Also advertise and route kind=http auxiliary services.",
+					"key": "openai.include_http_services",
+					"kind": "bool",
+					"label": "Include HTTP services",
+					"value": false
+				},
+				{
+					"configured": false,
+					"help": "Maximum incoming inference request body size.",
+					"key": "openai.max_body_bytes",
+					"kind": "int",
+					"label": "Max request body (bytes)",
+					"max": 1073741824,
+					"min": 1024,
+					"value": 33554432
+				},
+				{
+					"configured": false,
+					"help": "Seconds allowed to connect to a rank-0 Flare server.",
+					"key": "openai.connect_timeout_seconds",
+					"kind": "int",
+					"label": "Upstream connect timeout (s)",
+					"max": 600,
+					"min": 1,
+					"value": 10
+				}
+			],
+			"name": "OpenAI Router"
+		},
+		{
+			"fields": [
+				{
+					"configured": false,
+					"help": "Allow on-demand loading of dormant saved groups.",
+					"key": "openai.hotswap.enabled",
+					"kind": "bool",
+					"label": "Enable hotswap",
+					"value": false
+				},
+				{
+					"configured": false,
+					"help": "Expose every saved group except exclude_groups as hotswappable.",
+					"key": "openai.hotswap.include_saved_groups",
+					"kind": "bool",
+					"label": "Auto-include saved groups",
+					"value": false
+				},
+				{
+					"configured": false,
+					"help": "Saved group names eligible for hotswap when include_saved_groups is false.",
+					"key": "openai.hotswap.allowed_groups",
+					"kind": "string_list",
+					"label": "Allowed groups",
+					"value": []
+				},
+				{
+					"configured": false,
+					"help": "Saved groups excluded from hotswap discovery and idle auto-unload.",
+					"key": "openai.hotswap.exclude_groups",
+					"kind": "string_list",
+					"label": "Excluded groups",
+					"value": []
+				},
+				{
+					"configured": false,
+					"help": "Requested model ID to saved Orbit group name, one key = group pair per line.",
+					"key": "openai.hotswap.model_map",
+					"kind": "string_map",
+					"label": "Model alias map",
+					"value": {}
+				},
+				{
+					"configured": false,
+					"help": "Seconds to wait for conflicting groups to drain before 503.",
+					"key": "openai.hotswap.drain_timeout_seconds",
+					"kind": "int",
+					"label": "Drain timeout (s)",
+					"max": 1800,
+					"min": 0,
+					"value": 30
+				},
+				{
+					"configured": false,
+					"help": "Maximum time a caller waits for a cold-swap target to start.",
+					"key": "openai.hotswap.swap_timeout_seconds",
+					"kind": "int",
+					"label": "Swap timeout (s)",
+					"max": 1800,
+					"min": 10,
+					"value": 180
+				},
+				{
+					"configured": false,
+					"help": "Maximum concurrent callers queued behind one cold-swap leader.",
+					"key": "openai.hotswap.max_waiters",
+					"kind": "int",
+					"label": "Max coalesced waiters",
+					"max": 1024,
+					"min": 1,
+					"value": 16
+				},
+				{
+					"configured": false,
+					"help": "Anti-thrash cooldown before a freshly started group can be replaced or unloaded.",
+					"key": "openai.hotswap.min_dwell_seconds",
+					"kind": "int",
+					"label": "Minimum dwell (s)",
+					"max": 86400,
+					"min": 0,
+					"value": 60
+				},
+				{
+					"configured": false,
+					"help": "Optional saved group restored after idle_return_seconds of no traffic.",
+					"key": "openai.hotswap.idle_return_group",
+					"kind": "optional_string",
+					"label": "Idle-return group",
+					"value": null
+				},
+				{
+					"configured": false,
+					"help": "Zero disables automatic idle-return restoration.",
+					"key": "openai.hotswap.idle_return_seconds",
+					"kind": "int",
+					"label": "Idle-return delay (s)",
+					"max": 86400,
+					"min": 0,
+					"value": 600
+				},
+				{
+					"configured": false,
+					"help": "Zero disables standalone per-group idle auto-unload; 30 is the default. A live Models override (state/openai-idle-unload.json) takes precedence.",
+					"key": "openai.hotswap.idle_unload_minutes",
+					"kind": "int",
+					"label": "Idle unload (minutes)",
+					"max": 10080,
+					"min": 0,
+					"value": 0
+				},
+				{
+					"configured": false,
+					"help": "Stop the group, or put it into Helios GPU sleep (requires --wake-on-request).",
+					"key": "openai.hotswap.idle_unload_action",
+					"kind": "enum",
+					"label": "Idle unload action",
+					"options": ["stop", "sleep"],
+					"value": "stop"
+				},
+				{
+					"configured": false,
+					"help": "Auto resolves to level 2 on unified-memory nodes and level 1 on discrete GPUs.",
+					"key": "openai.hotswap.idle_unload_sleep_level",
+					"kind": "enum",
+					"label": "Idle sleep level",
+					"options": ["auto", "1", "2"],
+					"value": "auto"
+				},
+				{
+					"configured": false,
+					"help": "Zero means unlimited (topology-overlap eviction only).",
+					"key": "openai.hotswap.max_loaded_groups",
+					"kind": "int",
+					"label": "Max loaded groups",
+					"max": 256,
+					"min": 0,
+					"value": 0
+				}
+			],
+			"name": "Hotswap & Idle"
+		},
+		{
+			"fields": [
+				{
+					"configured": false,
+					"format": "absolute_path",
+					"help": "Absolute local models directory scanned for checkpoints.",
+					"key": "catalog.models_dir",
+					"kind": "string",
+					"label": "Models directory",
+					"value": "/mnt/models"
+				},
+				{
+					"configured": false,
+					"format": "absolute_path",
+					"help": "Optional absolute local core directory; empty uses the default.",
+					"key": "catalog.cores_dir",
+					"kind": "optional_string",
+					"label": "Cores directory",
+					"value": null
+				},
+				{
+					"configured": false,
+					"help": "Seconds before cached recipe/core catalog metadata is refreshed.",
+					"key": "catalog.cache_ttl_seconds",
+					"kind": "int",
+					"label": "Catalog cache TTL (s)",
+					"max": 86400,
+					"min": 0,
+					"value": 1800
+				},
+				{
+					"configured": false,
+					"help": "Maximum time for catalog helper commands.",
+					"key": "catalog.timeout_seconds",
+					"kind": "int",
+					"label": "Catalog command timeout (s)",
+					"max": 86400,
+					"min": 1,
+					"value": 14400
+				},
+				{
+					"columns": [
+						{
+							"default": null,
+							"help": "Short badge label; must be unique (for example main or fork).",
+							"key": "name",
+							"kind": "text",
+							"label": "Name",
+							"required": true
+						},
+						{
+							"default": null,
+							"help": "owner/repo (or repository URL); leave empty when local_path is set.",
+							"key": "repo",
+							"kind": "optional_text",
+							"label": "GitHub repo",
+							"required": false
+						},
+						{
+							"default": "main",
+							"help": "Git branch or tag to read.",
+							"key": "branch",
+							"kind": "text",
+							"label": "Branch",
+							"required": true
+						},
+						{
+							"default": null,
+							"help": "Optional local checkout path; skips GitHub fetch when set.",
+							"key": "local_path",
+							"kind": "optional_text",
+							"label": "Local path",
+							"required": false
+						},
+						{
+							"default": null,
+							"help": "auto uses the first source or name main; true/false forces the diff baseline role.",
+							"key": "baseline",
+							"kind": "tri_state_bool",
+							"label": "Baseline",
+							"required": false
+						}
+					],
+					"configured": false,
+					"help": "Recipe repositories or local checkouts. Baseline sources (default: first source or `main`) define the diff baseline for fork entries.",
+					"key": "catalog.recipes",
+					"kind": "table_list",
+					"label": "Recipe sources",
+					"max_items": 64,
+					"value": [
+						{
+							"baseline": true,
+							"branch": "main",
+							"local_path": null,
+							"name": "main",
+							"repo": "local-inference-lab/hyperflare-recipes"
+						},
+						{
+							"baseline": true,
+							"branch": "main",
+							"local_path": null,
+							"name": "diffusion",
+							"repo": "local-inference-lab/hyperflare-diffusion-recipes"
+						}
+					]
+				},
+				{
+					"columns": [
+						{
+							"default": null,
+							"help": "Short badge label; must be unique.",
+							"key": "name",
+							"kind": "text",
+							"label": "Name",
+							"required": true
+						},
+						{
+							"default": null,
+							"help": "Org/author scanned for *-FLARE repositories.",
+							"key": "org",
+							"kind": "optional_text",
+							"label": "Hugging Face org",
+							"required": false
+						},
+						{
+							"default": null,
+							"help": "owner/repo included directly; leave empty when org is set.",
+							"key": "repo",
+							"kind": "optional_text",
+							"label": "Explicit HF repo",
+							"required": false
+						}
+					],
+					"configured": false,
+					"help": "Hugging Face orgs or explicit `owner/repo` entries scanned for `*-FLARE` cores.",
+					"key": "catalog.cores",
+					"kind": "table_list",
+					"label": "Core sources",
+					"max_items": 64,
+					"value": [
+						{
+							"name": "local-inference-lab",
+							"org": "local-inference-lab",
+							"repo": null
+						},
+						{
+							"name": "jmni-labs",
+							"org": "JMNI-Labs",
+							"repo": null
+						}
+					]
+				}
+			],
+			"name": "Catalog"
+		},
+		{
+			"fields": [
+				{
+					"configured": false,
+					"help": "Collect supplemental peer telemetry over SSH.",
+					"key": "ssh.enabled",
+					"kind": "bool",
+					"label": "Enable SSH telemetry",
+					"value": false
+				},
+				{
+					"configured": false,
+					"help": "Optional default SSH username for nodes without a user@ prefix.",
+					"key": "ssh.user",
+					"kind": "optional_string",
+					"label": "SSH user",
+					"value": null
+				},
+				{
+					"configured": false,
+					"help": "Seconds between SSH telemetry polls.",
+					"key": "ssh.interval_seconds",
+					"kind": "int",
+					"label": "Poll interval (s)",
+					"max": 3600,
+					"min": 1,
+					"value": 2
+				},
+				{
+					"configured": false,
+					"format": "absolute_path",
+					"help": "Optional absolute path to orbit.toml for node address resolution.",
+					"key": "ssh.orbit_config",
+					"kind": "optional_string",
+					"label": "Orbit config path",
+					"value": null
+				},
+				{
+					"configured": false,
+					"help": "Orbit node name to SSH destination, one name = destination pair per line.",
+					"key": "ssh.nodes",
+					"kind": "string_map",
+					"label": "SSH nodes",
+					"value": {}
+				}
+			],
+			"name": "SSH Telemetry"
+		},
+		{
+			"fields": [
+				{
+					"configured": false,
+					"help": "Unload inference groups during the configured quiet window.",
+					"key": "quiet_hours.enabled",
+					"kind": "bool",
+					"label": "Enable Quiet Hours",
+					"value": false
+				},
+				{
+					"configured": false,
+					"format": "hhmm",
+					"help": "Local 24-hour HH:MM start time.",
+					"key": "quiet_hours.start_time",
+					"kind": "string",
+					"label": "Start time",
+					"value": "02:00"
+				},
+				{
+					"configured": false,
+					"format": "hhmm",
+					"help": "Local 24-hour HH:MM end time.",
+					"key": "quiet_hours.end_time",
+					"kind": "string",
+					"label": "End time",
+					"value": "08:00"
+				},
+				{
+					"configured": false,
+					"help": "Also stop configured ComfyUI and auxiliary GPU services.",
+					"key": "quiet_hours.stop_services",
+					"kind": "bool",
+					"label": "Stop services",
+					"value": true
+				},
+				{
+					"configured": false,
+					"help": "Run the configured pre_start page-cache helper after unloading.",
+					"key": "quiet_hours.purge_caches",
+					"kind": "bool",
+					"label": "Purge caches",
+					"value": false
+				},
+				{
+					"configured": false,
+					"help": "Graceful inference drain timeout before stopping a busy group.",
+					"key": "quiet_hours.drain_timeout_seconds",
+					"kind": "int",
+					"label": "Drain timeout (s)",
+					"max": 1800,
+					"min": 5,
+					"value": 120
+				},
+				{
+					"configured": false,
+					"help": "Force-stop a group still busy after the drain timeout.",
+					"key": "quiet_hours.force_after_drain",
+					"kind": "bool",
+					"label": "Force after drain",
+					"value": false
+				},
+				{
+					"configured": false,
+					"help": "What to restart when the quiet window ends.",
+					"key": "quiet_hours.resume_mode",
+					"kind": "enum",
+					"label": "Resume mode",
+					"options": ["none", "last_running", "saved_groups"],
+					"value": "none"
+				},
+				{
+					"configured": false,
+					"help": "Saved groups to start when resume_mode is saved_groups.",
+					"key": "quiet_hours.resume_groups",
+					"kind": "string_list",
+					"label": "Resume groups",
+					"value": []
+				},
+				{
+					"configured": false,
+					"help": "Also restart services stopped during Quiet Hours.",
+					"key": "quiet_hours.resume_services",
+					"kind": "bool",
+					"label": "Resume services",
+					"value": false
+				}
+			],
+			"name": "Quiet Hours"
+		},
+		{
+			"fields": [
+				{
+					"configured": false,
+					"help": "Poll NUT upsd and unload on battery power.",
+					"key": "ups.enabled",
+					"kind": "bool",
+					"label": "Enable UPS protection",
+					"value": false
+				},
+				{
+					"configured": false,
+					"help": "Hostname or IP of the NUT upsd server.",
+					"key": "ups.host",
+					"kind": "string",
+					"label": "NUT host",
+					"value": "127.0.0.1"
+				},
+				{
+					"configured": false,
+					"help": "TCP port of the NUT upsd server.",
+					"key": "ups.port",
+					"kind": "int",
+					"label": "NUT port",
+					"max": 65535,
+					"min": 1,
+					"value": 3493
+				},
+				{
+					"configured": false,
+					"format": "ups_name",
+					"help": "Device name defined in ups.conf.",
+					"key": "ups.ups_name",
+					"kind": "string",
+					"label": "UPS device name",
+					"value": "cyberpower"
+				},
+				{
+					"configured": false,
+					"help": "Seconds between NUT LIST VAR polls.",
+					"key": "ups.poll_interval_seconds",
+					"kind": "int",
+					"label": "Poll interval (s)",
+					"max": 60,
+					"min": 2,
+					"value": 5
+				},
+				{
+					"configured": false,
+					"help": "Continuous on-battery seconds required before unloading.",
+					"key": "ups.debounce_seconds",
+					"kind": "int",
+					"label": "Battery debounce (s)",
+					"max": 300,
+					"min": 0,
+					"value": 10
+				},
+				{
+					"configured": false,
+					"help": "Unload running groups and services once the battery debounce expires.",
+					"key": "ups.unload_on_battery",
+					"kind": "bool",
+					"label": "Unload on battery",
+					"value": true
+				},
+				{
+					"configured": false,
+					"help": "Zero disables automatic fleet shutdown.",
+					"key": "ups.shutdown_after_seconds",
+					"kind": "int",
+					"label": "Shutdown delay (s)",
+					"max": 86400,
+					"min": 0,
+					"value": 300
+				},
+				{
+					"configured": false,
+					"help": "Trigger immediate shutdown at or below this charge; zero disables.",
+					"key": "ups.low_battery_pct",
+					"kind": "int",
+					"label": "Low battery threshold (%)",
+					"max": 100,
+					"min": 0,
+					"value": 20
+				},
+				{
+					"configured": false,
+					"help": "Action when mains power returns before shutdown.",
+					"key": "ups.on_restore",
+					"kind": "enum",
+					"label": "On power restore",
+					"options": ["stay_idle", "resume_last"],
+					"value": "stay_idle"
+				},
+				{
+					"configured": false,
+					"help": "Stable mains seconds before resume_last restarts groups.",
+					"key": "ups.restore_settle_seconds",
+					"kind": "int",
+					"label": "Restore settle time (s)",
+					"max": 3600,
+					"min": 0,
+					"value": 60
+				}
+			],
+			"name": "UPS"
+		},
+		{
+			"fields": [
+				{
+					"configured": false,
+					"help": "Rotate audit.jsonl once it reaches this size.",
+					"key": "retention.audit_max_bytes",
+					"kind": "int",
+					"label": "Audit max bytes",
+					"max": 1073741824,
+					"min": 65536,
+					"value": 5242880
+				},
+				{
+					"configured": false,
+					"help": "Number of rotated audit archives to retain.",
+					"key": "retention.audit_keep_files",
+					"kind": "int",
+					"label": "Audit keep files",
+					"max": 1000,
+					"min": 1,
+					"value": 3
+				},
+				{
+					"configured": false,
+					"help": "Zero keeps archives by size/count only.",
+					"key": "retention.audit_retention_days",
+					"kind": "int",
+					"label": "Audit retention (days)",
+					"max": 3650,
+					"min": 0,
+					"value": 90
+				},
+				{
+					"configured": false,
+					"help": "Maximum saved benchmark reports retained on disk.",
+					"key": "retention.benchmark_keep_files",
+					"kind": "int",
+					"label": "Benchmark keep files",
+					"max": 10000,
+					"min": 1,
+					"value": 50
+				},
+				{
+					"configured": false,
+					"help": "Zero keeps benchmark reports by count only.",
+					"key": "retention.benchmark_retention_days",
+					"kind": "int",
+					"label": "Benchmark retention (days)",
+					"max": 3650,
+					"min": 0,
+					"value": 90
+				},
+				{
+					"configured": false,
+					"help": "Rotate the detached uplink.log once it reaches this size.",
+					"key": "retention.log_max_bytes",
+					"kind": "int",
+					"label": "Uplink log max bytes",
+					"max": 1073741824,
+					"min": 65536,
+					"value": 10485760
+				},
+				{
+					"configured": false,
+					"help": "Number of rotated uplink.log archives to keep.",
+					"key": "retention.log_keep_files",
+					"kind": "int",
+					"label": "Uplink log keep files",
+					"max": 1000,
+					"min": 1,
+					"value": 3
+				}
+			],
+			"name": "Retention"
+		}
+	],
+	"restart_required": true,
+	"settings_path": "/home/operator/.config/chaldea/uplink.toml",
+	"warnings": []
+}

@@ -160,6 +160,13 @@ impl ModelMetadata {
             || self.video_variants.iter().any(|v| v.has_audio)
     }
 
+    /// True when the core serves autoregressive audio speech (`/v1/audio/speech` and
+    /// `/v1/audio/voices`). Video cores can co-emit audio, so require audio output without
+    /// image/video diffusion output.
+    pub fn produces_audio_speech(&self) -> bool {
+        self.produces_audio() && !self.produces_media()
+    }
+
     /// True when the core produces any visual diffusion output (images or videos).
     pub fn produces_media(&self) -> bool {
         self.produces_image() || self.produces_video()
@@ -217,6 +224,8 @@ impl ModelMetadata {
             "image_generation"
         } else if self.produces_video() {
             "video_generation"
+        } else if self.produces_audio_speech() {
+            "audio_speech"
         } else {
             "chat"
         }
@@ -239,6 +248,10 @@ impl ModelMetadata {
         }
         if self.produces_video() {
             out.push("/v1/videos");
+        }
+        if self.produces_audio_speech() {
+            out.push("/v1/audio/speech");
+            out.push("/v1/audio/voices");
         }
         out
     }
@@ -321,6 +334,33 @@ pub struct FlareDetail {
     pub host_cache_disk_bytes: u64,
     pub host_cache_in_bps: f64,
     pub host_cache_out_bps: f64,
+    /// Rank zero reported `flare_sleeping == 1` (Helios GPU sleep active).
+    #[serde(default)]
+    pub sleeping: bool,
+    /// In-flight / reserved KV pages reported by Flare (v0.7.5+).
+    #[serde(default)]
+    pub request_kv_pages: Option<u64>,
+    #[serde(default)]
+    pub request_kv_tokens: Option<u64>,
+    #[serde(default)]
+    pub reserved_kv_pages: Option<u64>,
+    #[serde(default)]
+    pub kv_cache_usage_ratio: Option<f64>,
+    #[serde(default)]
+    pub cached_kv_pages_pinned: Option<u64>,
+    #[serde(default)]
+    pub cached_kv_pages_idle: Option<u64>,
+    /// Linux process metrics exposed by Flare's Prometheus endpoint.
+    #[serde(default)]
+    pub process_resident_memory_bytes: Option<u64>,
+    #[serde(default)]
+    pub process_virtual_memory_bytes: Option<u64>,
+    #[serde(default)]
+    pub process_cpu_seconds_total: Option<f64>,
+    #[serde(default)]
+    pub process_open_fds: Option<u64>,
+    #[serde(default)]
+    pub process_max_fds: Option<u64>,
     pub mtp_depths: Vec<MtpDepthStat>,
     pub mtp_accept_rate: Option<f64>,
     pub mean_toks_per_step: Option<f64>,
@@ -1195,6 +1235,13 @@ impl Scraper {
                 }
             }
         }
+        let gauge_u64 = |name: &str| {
+            sc.get(name)
+                .copied()
+                .filter(|value| value.is_finite() && *value >= 0.0)
+                .map(|value| value as u64)
+        };
+        let gauge_f64 = |name: &str| sc.get(name).copied().filter(|value| value.is_finite());
 
         let detail = FlareDetail {
             url: url.to_owned(),
@@ -1228,6 +1275,18 @@ impl Scraper {
                 .get("flare_host_cache_outbound_bytes_per_second")
                 .copied()
                 .unwrap_or(0.0),
+            sleeping: sc.get("flare_sleeping").copied().unwrap_or(0.0) > 0.0,
+            request_kv_pages: gauge_u64("flare_request_kv_pages"),
+            request_kv_tokens: gauge_u64("flare_request_kv_tokens"),
+            reserved_kv_pages: gauge_u64("flare_reserved_kv_pages"),
+            kv_cache_usage_ratio: gauge_f64("flare_kv_cache_usage_ratio"),
+            cached_kv_pages_pinned: gauge_u64("flare_cached_kv_pages_pinned"),
+            cached_kv_pages_idle: gauge_u64("flare_cached_kv_pages_idle"),
+            process_resident_memory_bytes: gauge_u64("process_resident_memory_bytes"),
+            process_virtual_memory_bytes: gauge_u64("process_virtual_memory_bytes"),
+            process_cpu_seconds_total: gauge_f64("process_cpu_seconds_total"),
+            process_open_fds: gauge_u64("process_open_fds"),
+            process_max_fds: gauge_u64("process_max_fds"),
             mtp_depths,
             mtp_accept_rate: (ver_drafts > 0.0).then_some(acc_drafts / ver_drafts),
             mean_toks_per_step: (draft_rounds > 0.0).then_some(1.0 + acc_drafts / draft_rounds),
@@ -1840,5 +1899,78 @@ flare_sampling_parameter_clamped_total{parameter="top_p"} 0
         assert_eq!(detail.sampling_clamps.get("temperature"), Some(&2));
         assert_eq!(detail.sampling_clamps.get("top_k"), Some(&1));
         assert!(!detail.sampling_clamps.contains_key("top_p"));
+    }
+
+    #[test]
+    fn parses_audio_speech_capabilities_without_treating_video_audio_as_tts() {
+        let tts = parse_models_json(
+            r#"{
+                "data": [{
+                    "id": "Qwen3-TTS",
+                    "max_model_len": 8192,
+                    "architecture": {
+                        "modality": "text->audio",
+                        "input_modalities": ["text"],
+                        "output_modalities": ["audio"]
+                    }
+                }]
+            }"#,
+        );
+        assert!(tts.produces_audio());
+        assert!(tts.produces_audio_speech());
+        assert!(!tts.produces_media());
+        assert!(!tts.produces_text());
+        assert_eq!(tts.litellm_mode(), "audio_speech");
+        assert_eq!(
+            tts.supported_endpoints(),
+            vec!["/v1/audio/speech", "/v1/audio/voices"]
+        );
+
+        let video_with_audio = parse_models_json(
+            r#"{
+                "id": "LTX-2-Video",
+                "architecture": {
+                    "modality": "text->video+audio",
+                    "input_modalities": ["text"],
+                    "output_modalities": ["video", "audio"]
+                }
+            }"#,
+        );
+        assert!(video_with_audio.produces_audio());
+        assert!(!video_with_audio.produces_audio_speech());
+        assert_eq!(video_with_audio.litellm_mode(), "video_generation");
+        assert_eq!(video_with_audio.supported_endpoints(), vec!["/v1/videos"]);
+    }
+    #[test]
+    fn parses_flare_sleeping_gauge() {
+        let mut scraper = Scraper::default();
+        let detail = scraper
+            .compute_detail_with_dt(
+                "http://127.0.0.1:7777",
+                ModelMetadata {
+                    id: "GLM-5.3".into(),
+                    ..ModelMetadata::default()
+                },
+                "flare_active_requests 0\nflare_sleeping 1\n\
+                 flare_request_kv_pages 12\nflare_request_kv_tokens 2048\n\
+                 flare_reserved_kv_pages 20\nflare_kv_cache_usage_ratio 0.75\n\
+                 flare_cached_kv_pages_pinned 4\nflare_cached_kv_pages_idle 3\n\
+                 process_resident_memory_bytes 123456\nprocess_virtual_memory_bytes 987654\n\
+                 process_cpu_seconds_total 90.5\nprocess_open_fds 12\nprocess_max_fds 1024\n",
+                Some(1.0),
+            )
+            .unwrap();
+        assert!(detail.sleeping);
+        assert_eq!(detail.request_kv_pages, Some(12));
+        assert_eq!(detail.request_kv_tokens, Some(2048));
+        assert_eq!(detail.reserved_kv_pages, Some(20));
+        assert_eq!(detail.kv_cache_usage_ratio, Some(0.75));
+        assert_eq!(detail.cached_kv_pages_pinned, Some(4));
+        assert_eq!(detail.cached_kv_pages_idle, Some(3));
+        assert_eq!(detail.process_resident_memory_bytes, Some(123456));
+        assert_eq!(detail.process_virtual_memory_bytes, Some(987654));
+        assert_eq!(detail.process_cpu_seconds_total, Some(90.5));
+        assert_eq!(detail.process_open_fds, Some(12));
+        assert_eq!(detail.process_max_fds, Some(1024));
     }
 }

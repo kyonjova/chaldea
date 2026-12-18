@@ -9,6 +9,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use serde::{Deserialize, Serialize};
 
 use crate::Failure;
+use crate::control::SleepLevel;
 
 pub const DEFAULT_LISTEN: &str = "127.0.0.1:7575";
 /// Current `uplink.toml` configuration schema version.
@@ -466,7 +467,8 @@ pub struct ToolEntry {
     pub description: Option<String>,
     #[serde(default)]
     pub check: Option<ToolCheckKind>,
-    /// GitHub `owner/repo` when `check` is `github_release` or `github_commit`.
+    /// GitHub `owner/repo` for update checks (`github_release`/`github_commit`) and the
+    /// project hyperlink shown by Aurora.
     #[serde(default)]
     pub repo: Option<String>,
     /// PyPI package name when `check` is `pypi`.
@@ -592,6 +594,9 @@ pub struct NotifyConfig {
     pub ntfy_url: Option<String>,
     /// Optional Bearer token sent to ntfy.
     pub token: Option<String>,
+    /// Optional environment variable containing the ntfy Bearer token (e.g.
+    /// `CHALDEA_NTFY_TOKEN`, loaded from `uplink.env`). `token` takes precedence when set.
+    pub token_env: Option<String>,
     /// Send an alert when a start or switch operation fails.
     pub on_start_failure: bool,
     /// Send an alert when a serving group exits unexpectedly outside an operator stop/switch.
@@ -622,6 +627,13 @@ impl std::fmt::Debug for NotifyConfig {
         f.debug_struct("NotifyConfig")
             .field("ntfy_url", &self.ntfy_url)
             .field("token", &self.token.as_ref().map(|_| "[REDACTED]"))
+            .field(
+                "token_env",
+                &self
+                    .token_env
+                    .as_deref()
+                    .map(crate::util::sanitize_env_var_display),
+            )
             .field("on_start_failure", &self.on_start_failure)
             .field("on_unexpected_exit", &self.on_unexpected_exit)
             .field("on_download_complete", &self.on_download_complete)
@@ -645,6 +657,7 @@ impl Default for NotifyConfig {
         Self {
             ntfy_url: None,
             token: None,
+            token_env: None,
             on_start_failure: true,
             on_unexpected_exit: true,
             on_download_complete: true,
@@ -657,6 +670,35 @@ impl Default for NotifyConfig {
             on_quiet_hours: true,
             on_ups: true,
         }
+    }
+}
+
+impl NotifyConfig {
+    /// Resolve the effective ntfy Bearer token from `token` or the configured environment variable.
+    pub fn effective_token(&self) -> Option<String> {
+        self.effective_token_with(|name| std::env::var(name).ok())
+    }
+
+    /// Like [`Self::effective_token`] but with an injected environment lookup (for deterministic tests).
+    pub fn effective_token_with<F>(&self, env_lookup: F) -> Option<String>
+    where
+        F: Fn(&str) -> Option<String>,
+    {
+        if let Some(token) = self
+            .token
+            .as_deref()
+            .map(str::trim)
+            .filter(|token| !token.is_empty())
+        {
+            return Some(token.to_owned());
+        }
+        let name = self.token_env.as_deref()?.trim();
+        if !crate::util::is_valid_env_var_name(name) {
+            return None;
+        }
+        env_lookup(name)
+            .map(|value| value.trim().to_owned())
+            .filter(|value| !value.is_empty())
     }
 }
 
@@ -836,6 +878,26 @@ pub const DEFAULT_OPENAI_LISTEN: &str = "0.0.0.0:7979";
 /// Default max request body size accepted by `[openai]` (32 MiB to accommodate vision payloads).
 pub const DEFAULT_OPENAI_MAX_BODY_BYTES: usize = 32 * 1024 * 1024;
 
+/// Action taken when `[openai.hotswap].idle_unload_minutes` expires for an idle group.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum IdleUnloadAction {
+    /// Stop the group completely (default).
+    #[default]
+    Stop,
+    /// Put the group to Helios GPU sleep instead of stopping it.
+    Sleep,
+}
+
+impl IdleUnloadAction {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Stop => "stop",
+            Self::Sleep => "sleep",
+        }
+    }
+}
+
 /// On-demand model hotswapping settings for the unified OpenAI router (`[openai.hotswap]`).
 ///
 /// Disabled by default (`enabled = false`). When enabled, incoming `/v1/*` requests naming a
@@ -885,6 +947,14 @@ pub struct OpenAiHotswapConfig {
     /// `idle_return_group` is also active, the idle-return baseline group stays warm (exempt from
     /// idle unload) while other auxiliary groups still auto-unload.
     pub idle_unload_minutes: u64,
+    /// Action when `idle_unload_minutes` expires: `stop` (default) or `sleep` [default: `stop`].
+    /// `sleep` requires the target group to have been launched with `--wake-on-request` so
+    /// arriving inference can wake it.
+    pub idle_unload_action: IdleUnloadAction,
+    /// Sleep level for `idle_unload_action = "sleep"`: `auto` (default; level 2 on unified-memory
+    /// nodes, level 1 on discrete GPUs), `1`, or `2`.
+    #[serde(default)]
+    pub idle_unload_sleep_level: SleepLevel,
     /// Optional cap on simultaneously loaded Flare groups when hotswap is enabled (`0` = unlimited /
     /// topology-overlap eviction only) [default: `0`]. When positive, least-recently-used idle
     /// groups are drained and stopped before loading a new target group.
@@ -950,30 +1020,6 @@ impl OpenAiHotswapConfig {
     /// Clamped HTTP client / swap coordinator wait budget (`10..=1800`s).
     pub fn effective_swap_timeout(&self) -> std::time::Duration {
         std::time::Duration::from_secs(self.swap_timeout_seconds.clamp(10, 1800))
-    }
-
-    /// Whether the idle watchdog background task should be spawned at startup (before the first
-    /// `flare orbit ls` runs): true when `idle_return_group` is configured on an enabled hotswap
-    /// policy (and not excluded), or when standalone `idle_unload_minutes > 0`.
-    pub fn should_spawn_idle_watchdog(&self, openai_enabled: bool) -> bool {
-        if self.idle_unload_minutes > 0 {
-            return true;
-        }
-        if !openai_enabled || !self.enabled || self.idle_return_seconds == 0 {
-            return false;
-        }
-        let Some(target) = self
-            .idle_return_group
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        else {
-            return false;
-        };
-        if self.normalized_excluded_groups().contains(target) {
-            return false;
-        }
-        self.include_saved_groups || self.allowed_groups.iter().any(|g| g.trim() == target)
     }
 
     /// Single fail-closed gate for `idle_return_group` evaluated against `saved_groups`.
@@ -1051,6 +1097,14 @@ impl OpenAiHotswapConfig {
             serde_json::json!(self.idle_unload_minutes),
         );
         map.insert(
+            "idle_unload_action".into(),
+            serde_json::json!(self.idle_unload_action.as_str()),
+        );
+        map.insert(
+            "idle_unload_sleep_level".into(),
+            serde_json::json!(self.idle_unload_sleep_level),
+        );
+        map.insert(
             "max_loaded_groups".into(),
             serde_json::json!(self.max_loaded_groups),
         );
@@ -1073,6 +1127,8 @@ impl Default for OpenAiHotswapConfig {
             idle_return_group: None,
             idle_return_seconds: 600,
             idle_unload_minutes: 0,
+            idle_unload_action: IdleUnloadAction::Stop,
+            idle_unload_sleep_level: SleepLevel::Auto,
             max_loaded_groups: 0,
         }
     }

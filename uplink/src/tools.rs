@@ -112,16 +112,22 @@ impl ToolCache {
     }
 }
 
-const HF_UPGRADE_HINT: &str = "uv tool upgrade huggingface_hub  # or: pipx upgrade huggingface_hub";
+const HF_UPGRADE_HINT: &str = "uv tool upgrade huggingface_hub; pipx upgrade huggingface_hub (install standalone hf from https://github.com/huggingface/huggingface_hub if needed)";
 const ASTROLABE_UPGRADE_HINT: &str =
     "cargo install --locked --git https://github.com/original-el8/astrolabe --force";
 const ORCA_UPGRADE_HINT: &str = "Install the orca-update-server helper from uplink/examples/orca-mgmt/ (see docs/orca-server.md)";
 const ASTROLABE_REPO_URL: &str = "https://github.com/original-el8/astrolabe";
+/// First Astrolabe release with the native `astrolabe update` self-updater.
+const ASTROLABE_NATIVE_UPDATE_MIN: (u64, u64, u64) = (0, 1, 2);
+/// First Hugging Face Hub release with the native `hf update` self-updater.
+const HF_NATIVE_UPDATE_MIN: (u64, u64, u64) = (2, 0, 0);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum HfUpdater {
     Uv,
     Pipx,
+    /// Official standalone installer venv (`~/.hf-cli/venv` or `$HF_HOME/cli/venv`).
+    Standalone,
 }
 
 fn resolve_hf_updater_paths(
@@ -152,6 +158,25 @@ fn hf_updater_paths() -> (PathBuf, PathBuf, Vec<PathBuf>) {
     (home, data_home, pipx_homes)
 }
 
+fn resolve_hf_standalone_roots(home: &Path, hf_home: Option<&Path>) -> Vec<PathBuf> {
+    let mut roots = vec![home.join(".hf-cli")];
+    if let Some(hf_home) = hf_home {
+        let root = hf_home.join("cli");
+        if root != roots[0] {
+            roots.push(root);
+        }
+    }
+    roots
+}
+
+fn hf_standalone_roots() -> Vec<PathBuf> {
+    let home = crate::util::home_dir();
+    let hf_home = std::env::var_os("HF_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
+    resolve_hf_standalone_roots(&home, hf_home.as_deref())
+}
+
 fn find_on_path_or_home(program: &Path, home: &Path) -> Option<PathBuf> {
     let local = home.join(".local/bin").join(program);
     if local.is_file() {
@@ -165,9 +190,23 @@ fn detect_hf_updater(
     home: &Path,
     data_home: &Path,
     pipx_homes: &[PathBuf],
+    standalone_roots: &[PathBuf],
 ) -> Option<(HfUpdater, PathBuf)> {
     let resolved = find_on_path(program)?;
-    let canon_program = resolved.canonicalize().unwrap_or(resolved);
+    let canon_program = resolved.canonicalize().unwrap_or_else(|_| resolved.clone());
+
+    // The official standalone installer places a venv under `~/.hf-cli/venv` (or
+    // `$HF_HOME/cli/venv`) and exposes `hf` as a symlink in `~/.local/bin`.
+    for root in standalone_roots {
+        let venv = root.join("venv");
+        if !venv.is_dir() {
+            continue;
+        }
+        let canon_install = venv.canonicalize().unwrap_or(venv);
+        if canon_program.starts_with(&canon_install) {
+            return Some((HfUpdater::Standalone, resolved));
+        }
+    }
 
     let uv_roots = [data_home.join("uv/tools")];
     let pipx_roots: Vec<PathBuf> = pipx_homes.iter().map(|h| h.join("venvs")).collect();
@@ -197,10 +236,16 @@ fn detect_hf_updater(
 }
 
 /// Detect an allowlisted non-interactive updater for the exact `hf` binary Uplink runs:
-/// the configured program must resolve inside the uv tool directory or the pipx venv.
+/// the configured program must resolve inside the standalone installer venv, the uv tool
+/// directory, or the pipx venv.
 fn find_hf_updater(program: &Path) -> Option<(HfUpdater, PathBuf)> {
     let (home, data_home, pipx_homes) = hf_updater_paths();
-    detect_hf_updater(program, &home, &data_home, &pipx_homes)
+    let standalone_roots = hf_standalone_roots();
+    detect_hf_updater(program, &home, &data_home, &pipx_homes, &standalone_roots)
+}
+
+fn hf_native_update_supported(version: Option<&str>) -> bool {
+    extract_semver(version.unwrap_or_default()).is_some_and(|parsed| parsed >= HF_NATIVE_UPDATE_MIN)
 }
 
 fn find_cargo_updater() -> Option<(PathBuf, PathBuf)> {
@@ -222,6 +267,12 @@ fn astrolabe_cargo_installed(program: &Path) -> bool {
     };
     let canon = resolved.canonicalize().unwrap_or(resolved);
     canon.starts_with(&cargo_root)
+}
+
+/// Native `astrolabe update` exists since v0.1.2; older binaries fall back to cargo.
+fn astrolabe_native_update_supported(version: Option<&str>) -> bool {
+    extract_semver(version.unwrap_or_default())
+        .is_some_and(|parsed| parsed >= ASTROLABE_NATIVE_UPDATE_MIN)
 }
 
 /// Merge built-in defaults with `config.tools` (expand, override, or disable with `enabled = false`).
@@ -263,9 +314,12 @@ pub fn resolve_registry(config: &Config) -> Vec<ResolvedTool> {
                 version_args: vec!["version".into()],
                 description: "Hugging Face Hub CLI for model checkpoint & core downloads".into(),
                 check: ToolCheckKind::Pypi,
-                repo: None,
+                repo: Some("huggingface/huggingface_hub".into()),
                 package: Some("huggingface-hub".into()),
-                install_hint: Some("curl -LsSf https://hf.co/cli/install.sh | bash -s".into()),
+                install_hint: Some(
+                    "uv tool install 'huggingface_hub[cli]'; pipx install 'huggingface_hub[cli]'"
+                        .into(),
+                ),
             },
             true,
         ),
@@ -711,13 +765,22 @@ pub async fn upgrade_tool(
                 return Err((
                     StatusCode::BAD_REQUEST,
                     format!(
-                        "no allowlisted non-interactive updater matches `{}` (expected a uv or pipx install); upgrade manually with: {HF_UPGRADE_HINT}",
+                        "no allowlisted non-interactive updater matches `{}` (expected a standalone `~/.hf-cli`, uv tool, or pipx install); upgrade manually with: {HF_UPGRADE_HINT}",
                         tool.program.display()
                     ),
                 ));
             };
             let _slot = acquire_hf_upgrade_slot(cache, hf_download_running)?;
             let prev_ver = probe_version(&tool.program, &tool.version_args).await;
+            if kind == HfUpdater::Standalone && !hf_native_update_supported(prev_ver.as_deref()) {
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    format!(
+                        "standalone hf at '{}' is too old for `hf update` (requires v2.0.0+); reinstall with: curl -LsSf https://hf.co/cli/install.sh | bash -s",
+                        tool.program.display()
+                    ),
+                ));
+            }
             let mut cmd = Command::new(&updater);
             match kind {
                 HfUpdater::Uv => {
@@ -726,13 +789,17 @@ pub async fn upgrade_tool(
                 HfUpdater::Pipx => {
                     cmd.args(["upgrade", "huggingface_hub"]);
                 }
+                HfUpdater::Standalone => {
+                    cmd.arg("update");
+                }
             }
             let label = match kind {
                 HfUpdater::Uv => "uv tool upgrade huggingface_hub",
                 HfUpdater::Pipx => "pipx upgrade huggingface_hub",
+                HfUpdater::Standalone => "hf update",
             };
             let output =
-                execute_tool_upgrade(cache, "hf", cmd, label, Duration::from_secs(180)).await?;
+                execute_tool_upgrade(cache, "hf", cmd, label, Duration::from_secs(300)).await?;
             let new_ver = probe_version(&tool.program, &tool.version_args).await;
             Ok(ToolUpgradeResult {
                 tool: "hf".to_owned(),
@@ -742,6 +809,27 @@ pub async fn upgrade_tool(
             })
         }
         "astrolabe" => {
+            let prev_ver = probe_version(&tool.program, &tool.version_args).await;
+            let _slot = ToolUpgradeSlot::acquire(cache, "astrolabe")?;
+            if astrolabe_native_update_supported(prev_ver.as_deref()) {
+                let mut cmd = Command::new(&tool.program);
+                cmd.arg("update");
+                let output = execute_tool_upgrade(
+                    cache,
+                    "astrolabe",
+                    cmd,
+                    "astrolabe update",
+                    Duration::from_secs(300),
+                )
+                .await?;
+                let new_ver = probe_version(&tool.program, &tool.version_args).await;
+                return Ok(ToolUpgradeResult {
+                    tool: "astrolabe".to_owned(),
+                    previous_version: prev_ver,
+                    new_version: new_ver,
+                    output,
+                });
+            }
             let Some((cargo, _)) = find_cargo_updater() else {
                 return Err((
                     StatusCode::BAD_REQUEST,
@@ -754,13 +842,11 @@ pub async fn upgrade_tool(
                 return Err((
                     StatusCode::BAD_REQUEST,
                     format!(
-                        "astrolabe at '{}' is not a cargo-installed binary; upgrade manually with: {ASTROLABE_UPGRADE_HINT}",
+                        "astrolabe at '{}' is not a cargo-installed binary and is too old for `astrolabe update` (requires v0.1.2+); upgrade manually with: {ASTROLABE_UPGRADE_HINT}",
                         tool.program.display()
                     ),
                 ));
             }
-            let _slot = ToolUpgradeSlot::acquire(cache, "astrolabe")?;
-            let prev_ver = probe_version(&tool.program, &tool.version_args).await;
             let mut cmd = Command::new(&cargo);
             cmd.args([
                 "install",
@@ -1018,9 +1104,14 @@ pub async fn probe_all(config: &Config, cache: &ToolCache, check_updates: bool) 
         let upgradeable = if is_orca {
             has_orca_updater
         } else if tool.name.eq_ignore_ascii_case("hf") {
-            find_hf_updater(&tool.program).is_some()
+            match find_hf_updater(&tool.program) {
+                Some((HfUpdater::Standalone, _)) => hf_native_update_supported(version.as_deref()),
+                Some(_) => true,
+                None => false,
+            }
         } else if tool.name.eq_ignore_ascii_case("astrolabe") {
-            astrolabe_cargo_installed(&tool.program)
+            astrolabe_native_update_supported(version.as_deref())
+                || astrolabe_cargo_installed(&tool.program)
         } else {
             false
         };
@@ -1213,7 +1304,7 @@ mod tests {
         );
     }
     #[test]
-    fn hf_updater_requires_configured_program_inside_uv_or_pipx_install() {
+    fn hf_updater_requires_configured_program_inside_standalone_uv_or_pipx_install() {
         let root = std::env::temp_dir().join(format!(
             "chaldea-hf-updater-{}-{}",
             std::process::id(),
@@ -1228,6 +1319,7 @@ mod tests {
         let pipx_home = home.join(".local/pipx");
         let uv_tool_bin = data_home.join("uv/tools/huggingface-hub/bin/hf");
         let pipx_bin = pipx_home.join("venvs/huggingface-hub/bin/hf");
+        let standalone_hf_bin = home.join(".hf-cli/venv/bin/hf");
         let other_bin = root.join("other/hf");
         let uv_bin = home.join(".local/bin/uv");
         let pipx_cli = home.join(".local/bin/pipx");
@@ -1236,12 +1328,19 @@ mod tests {
         for dir in [
             uv_tool_bin.parent().unwrap(),
             pipx_bin.parent().unwrap(),
+            standalone_hf_bin.parent().unwrap(),
             other_bin.parent().unwrap(),
             uv_bin.parent().unwrap(),
         ] {
             std::fs::create_dir_all(dir).unwrap();
         }
-        for bin in [&uv_tool_bin, &pipx_bin, &other_bin, &uv_bin] {
+        for bin in [
+            &uv_tool_bin,
+            &pipx_bin,
+            &standalone_hf_bin,
+            &other_bin,
+            &uv_bin,
+        ] {
             std::fs::write(bin, b"#!/bin/sh\n").unwrap();
             #[cfg(unix)]
             {
@@ -1254,6 +1353,7 @@ mod tests {
             &home,
             &data_home,
             std::slice::from_ref(&pipx_home),
+            &[],
         )
         .unwrap();
         assert_eq!(kind, HfUpdater::Uv);
@@ -1264,6 +1364,7 @@ mod tests {
             &home,
             &data_home,
             std::slice::from_ref(&pipx_home),
+            &[],
         )
         .unwrap();
         assert_eq!(kind, HfUpdater::Pipx);
@@ -1274,10 +1375,25 @@ mod tests {
                 &other_bin,
                 &home,
                 &data_home,
-                std::slice::from_ref(&pipx_home)
+                std::slice::from_ref(&pipx_home),
+                &[],
             )
             .is_none(),
             "hf binary outside uv/pipx installs must report not upgradeable"
+        );
+        let standalone_roots = resolve_hf_standalone_roots(&home, None);
+        let (kind, updater) = detect_hf_updater(
+            &standalone_hf_bin,
+            &home,
+            &data_home,
+            &[],
+            &standalone_roots,
+        )
+        .unwrap();
+        assert_eq!(kind, HfUpdater::Standalone);
+        assert_eq!(
+            updater, standalone_hf_bin,
+            "native `hf update` runs the hf CLI itself"
         );
         let cfg = Config {
             catalog: crate::config::CatalogConfig {
@@ -1379,5 +1495,86 @@ mod tests {
         let custom_pipx = home.join("pipx-env");
         let (_, pipx_homes) = resolve_hf_updater_paths(home, Some(&xdg), Some(&custom_pipx));
         assert_eq!(pipx_homes, vec![custom_pipx]);
+    }
+
+    #[test]
+    fn native_updaters_require_minimum_versions_and_resolve_standalone_hf_home() {
+        assert!(!astrolabe_native_update_supported(Some("astrolabe 0.1.1")));
+        assert!(astrolabe_native_update_supported(Some("astrolabe 0.1.2")));
+        assert!(astrolabe_native_update_supported(Some("astrolabe 0.1.7")));
+        assert!(!astrolabe_native_update_supported(None));
+        assert!(!hf_native_update_supported(Some("version: 1.9.2")));
+        assert!(hf_native_update_supported(Some("version: 2.0.0")));
+        assert!(hf_native_update_supported(Some("version: 2.4.0")));
+        assert!(!hf_native_update_supported(None));
+
+        let home = Path::new("/home/operator");
+        assert_eq!(
+            resolve_hf_standalone_roots(home, None),
+            vec![PathBuf::from("/home/operator/.hf-cli")]
+        );
+        let hf_home = Path::new("/srv/hf-home");
+        assert_eq!(
+            resolve_hf_standalone_roots(home, Some(hf_home)),
+            vec![
+                PathBuf::from("/home/operator/.hf-cli"),
+                PathBuf::from("/srv/hf-home/cli"),
+            ]
+        );
+        // With HF_HOME set, the installer uses `$HF_HOME/cli`; the default `~/.hf-cli` is kept too.
+        let hf_home = Path::new("/home/operator");
+        assert_eq!(
+            resolve_hf_standalone_roots(home, Some(hf_home)),
+            vec![
+                PathBuf::from("/home/operator/.hf-cli"),
+                PathBuf::from("/home/operator/cli"),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn astrolabe_native_update_runs_self_updater_instead_of_cargo() {
+        let root = std::env::temp_dir().join(format!(
+            "chaldea-astrolabe-update-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let bin = root.join("astrolabe");
+        std::fs::write(
+            &bin,
+            "#!/bin/sh\n\
+             if [ \"$1\" = \"--version\" ]; then echo \"astrolabe 0.1.6\"; exit 0; fi\n\
+             if [ \"$1\" = \"update\" ]; then echo \"Updated Astrolabe v0.1.6 -> v0.1.7\"; exit 0; fi\n\
+             exit 1\n",
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let cfg = Config {
+            astrolabe: crate::config::AstrolabeConfig {
+                program: bin.clone(),
+                ..crate::config::AstrolabeConfig::default()
+            },
+            ..Config::default()
+        };
+        let result = upgrade_tool(&cfg, &ToolCache::default(), "astrolabe", || false, None)
+            .await
+            .expect("native astrolabe update");
+        assert_eq!(result.tool, "astrolabe");
+        assert!(
+            result.output.contains("Updated Astrolabe v0.1.6 -> v0.1.7"),
+            "{}",
+            result.output
+        );
+        assert_eq!(result.previous_version.as_deref(), Some("astrolabe 0.1.6"));
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

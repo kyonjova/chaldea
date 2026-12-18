@@ -42,8 +42,8 @@ pub use self::exec::StopDrain;
 pub(crate) use self::exec::holders as running_holders;
 pub use self::ops::{
     FleetDownOutcome, LaunchResult, comfy_start, comfy_stop, fleet_down, full_restart, full_start,
-    full_stop, launch_custom, purge_cluster, remove_group, service_start, service_stop, start,
-    stop, switch,
+    full_stop, launch_custom, purge_cluster, remove_group, service_start, service_stop, sleep,
+    start, stop, switch, wake,
 };
 pub(crate) use self::ops::{
     SwitchWithExtraError, comfy_stop_for_ups, service_stop_for_ups, stop_for_ups,
@@ -55,7 +55,8 @@ pub use self::topology::{
 };
 pub(crate) use self::topology::{is_safe_token, resolve_roce_transport};
 pub use self::types::{
-    Operation, OperationEvent, OperationKind, OperationState, Refusal, operation_event_to_json,
+    Operation, OperationEvent, OperationKind, OperationState, Refusal, SleepLevel,
+    operation_event_to_json,
 };
 #[cfg(test)]
 pub use self::watchdog::spawn_exit_watcher;

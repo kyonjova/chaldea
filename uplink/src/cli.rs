@@ -72,6 +72,9 @@ pub(crate) enum Command {
         /// Sync updated helper scripts & sudoers (`chaldea-drop-caches`, `chaldea-spark-update`, `comfy`) locally and across peers.
         #[arg(long, alias = "sync-helpers")]
         fix: bool,
+        /// Run read-only Orbit fabric discovery/check (default `ring`; optionally `chain`, with `proxy` and/or `switch-only`).
+        #[arg(long, value_name = "MODE", num_args = 0..=1, default_missing_value = "ring")]
+        fabric: Option<String>,
     },
     /// Stop Uplink, remove its systemd user unit and runtime state (prompts to purge config).
     Uninstall {
@@ -1324,7 +1327,8 @@ mod tests {
             cli.command,
             Command::Doctor {
                 json: true,
-                fix: false
+                fix: false,
+                fabric: None
             }
         ));
 
@@ -1333,7 +1337,8 @@ mod tests {
             cli.command,
             Command::Doctor {
                 json: false,
-                fix: true
+                fix: true,
+                fabric: None
             }
         ));
 
@@ -1342,8 +1347,26 @@ mod tests {
             cli.command,
             Command::Doctor {
                 json: false,
-                fix: true
+                fix: true,
+                fabric: None
             }
+        ));
+
+        let cli = Cli::try_parse_from(["chaldea", "doctor", "--fabric"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::Doctor {
+                fabric: Some(ref mode),
+                ..
+            } if mode == "ring"
+        ));
+        let cli = Cli::try_parse_from(["chaldea", "doctor", "--fabric", "chain,proxy"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::Doctor {
+                fabric: Some(ref mode),
+                ..
+            } if mode == "chain,proxy"
         ));
 
         let cli = Cli::try_parse_from(["chaldea", "config"]).unwrap();

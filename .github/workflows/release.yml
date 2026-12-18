@@ -20,6 +20,9 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
+      - name: Verify release metadata
+        run: ./.github/scripts/check-release-metadata.sh
+
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
@@ -44,13 +47,33 @@ jobs:
           cache: pnpm
           cache-dependency-path: aurora/pnpm-lock.yaml
 
-      - name: Aurora check, test, and build
+      - name: Install dependencies
         working-directory: aurora
-        run: |
-          pnpm install --frozen-lockfile
-          pnpm check
-          pnpm test
-          pnpm build
+        run: pnpm install --frozen-lockfile
+
+      - name: Aurora unit tests
+        working-directory: aurora
+        run: pnpm test
+
+      - name: Svelte & TypeScript check
+        working-directory: aurora
+        run: pnpm check
+
+      - name: Formatting
+        working-directory: aurora
+        run: pnpm format:check
+
+      - name: Production build
+        working-directory: aurora
+        run: pnpm build
+
+      - name: Install Chromium for browser smoke test
+        working-directory: aurora
+        run: pnpm exec playwright install --with-deps chromium
+
+      - name: Browser smoke test
+        working-directory: aurora
+        run: pnpm test:e2e
 
   build-uplink:
     name: Build Uplink (${{ matrix.arch }})
@@ -117,6 +140,15 @@ jobs:
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@v7
+
+      - name: Select release-notes intro
+        id: release_notes
+        run: |
+          path="docs/release-notes/${GITHUB_REF_NAME}.md"
+          test -s "$path" || { echo "missing release notes: $path" >&2; exit 1; }
+          echo "body_path=$path" >> "$GITHUB_OUTPUT"
+
       - uses: actions/download-artifact@v8
         with:
           pattern: uplink-*
@@ -134,6 +166,7 @@ jobs:
         uses: softprops/action-gh-release@v3
         with:
           generate_release_notes: true
+          body_path: ${{ steps.release_notes.outputs.body_path }}
           prerelease: ${{ contains(github.ref_name, '-') }}
           files: |
             release-assets/*.tar.gz

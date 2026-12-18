@@ -149,6 +149,9 @@ pub struct HfProbeSummary {
     pub model_type: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub architectures: Vec<String>,
+    /// Top-level Diffusers `model_index.json` `_class_name` (for native Diffusers checkpoints).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pipeline_class: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub weight_bytes: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -162,7 +165,8 @@ pub struct IgnitionValidateResponse {
     pub repository: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub requested_revision: Option<String>,
-    /// `"ready"`, `"revision_mismatch"`, or `"unsupported"`.
+    /// `"ready"`, `"revision_mismatch"`, `"architecture_match"`,
+    /// `"ambiguous_architecture"`, or `"unsupported"`.
     pub status: &'static str,
     pub summary: String,
     pub ignitable: bool,
@@ -953,6 +957,38 @@ fn sort_recipe_matches(hits: &mut [(DiffedEntry, bool)]) {
     });
 }
 
+/// Match a native Diffusers repository against recipe checkpoints strictly by its
+/// `model_index.json` pipeline class. Text-model architecture families are not sufficient to
+/// identify a recipe (the same family covers many sizes and fine-tunes).
+fn match_recipes_by_architecture(
+    probe: &HfProbeSummary,
+    requested_revision: Option<&str>,
+    diffed: &[DiffedEntry],
+    models_dir: &Path,
+) -> Vec<IgnitionRecipeMatch> {
+    let Some(pipeline_class) = probe.pipeline_class.as_deref() else {
+        return Vec::new();
+    };
+    let mut hits: Vec<(DiffedEntry, bool)> = diffed
+        .iter()
+        .filter(|diff| {
+            diff.entry
+                .architecture
+                .as_deref()
+                .is_some_and(|architecture| architecture.eq_ignore_ascii_case(pipeline_class))
+        })
+        .map(|diff| {
+            let rev_ok = requested_revision
+                .is_none_or(|revision| revision.eq_ignore_ascii_case(&diff.entry.revision));
+            (diff.clone(), rev_ok)
+        })
+        .collect();
+    sort_recipe_matches(&mut hits);
+    hits.into_iter()
+        .map(|(diff, rev_ok)| IgnitionRecipeMatch::from_diffed(&diff, rev_ok, models_dir))
+        .collect()
+}
+
 fn source_priority(kind: &str) -> u8 {
     match kind {
         "fork_override" => 3,
@@ -1067,30 +1103,32 @@ async fn probe_hf_model_metadata(repo: &str, rev: Option<&str>) -> HfProbeSummar
     let api_url = format!("https://huggingface.co/api/models/{repo}{rev_seg}?blobs=true");
     let text = match fetch_text(&api_url).await {
         Ok(t) => t,
-        Err(err) => {
-            return HfProbeSummary {
-                repository: repo.to_owned(),
-                resolved_sha: None,
-                model_type: None,
-                architectures: Vec::new(),
-                weight_bytes: None,
-                error: Some(err),
-            };
-        }
+        Err(err) => return HfProbeSummary::failed(repo, err),
     };
     let val: Value = match serde_json::from_str(&text) {
         Ok(v) => v,
         Err(err) => {
-            return HfProbeSummary {
-                repository: repo.to_owned(),
-                resolved_sha: None,
-                model_type: None,
-                architectures: Vec::new(),
-                weight_bytes: None,
-                error: Some(format!("invalid HF API JSON: {err}")),
-            };
+            return HfProbeSummary::failed(repo, format!("invalid HF API JSON: {err}"));
         }
     };
+    parse_hf_probe_json(repo, &val)
+}
+
+impl HfProbeSummary {
+    fn failed(repo: &str, error: String) -> Self {
+        Self {
+            repository: repo.to_owned(),
+            resolved_sha: None,
+            model_type: None,
+            architectures: Vec::new(),
+            pipeline_class: None,
+            weight_bytes: None,
+            error: Some(error),
+        }
+    }
+}
+
+fn parse_hf_probe_json(repo: &str, val: &Value) -> HfProbeSummary {
     let resolved_sha = val["sha"].as_str().map(str::to_owned);
     let model_type = val["config"]["model_type"].as_str().map(str::to_owned);
     let architectures: Vec<String> = val["config"]["architectures"]
@@ -1101,6 +1139,10 @@ async fn probe_hf_model_metadata(repo: &str, rev: Option<&str>) -> HfProbeSummar
                 .collect()
         })
         .unwrap_or_default();
+    let pipeline_class = val["config"]["_class_name"]
+        .as_str()
+        .filter(|value| !value.trim().is_empty())
+        .map(str::to_owned);
 
     // Sum `.safetensors` (or `.bin` fallback) sizes from `siblings` when present.
     let mut safetensor_bytes: u64 = 0;
@@ -1132,6 +1174,7 @@ async fn probe_hf_model_metadata(repo: &str, rev: Option<&str>) -> HfProbeSummar
         resolved_sha,
         model_type,
         architectures,
+        pipeline_class,
         weight_bytes,
         error: None,
     }
@@ -1304,7 +1347,7 @@ pub async fn validate_ignition_model(
     let matched = match_recipes(&query, req.revision.as_deref(), &fetched.diffed);
 
     let cfg = app.config.catalog.clone();
-    let recipe_matches: Vec<IgnitionRecipeMatch> = matched
+    let mut recipe_matches: Vec<IgnitionRecipeMatch> = matched
         .matches
         .iter()
         .map(|(diff, rev_ok)| IgnitionRecipeMatch::from_diffed(diff, *rev_ok, &cfg.models_dir))
@@ -1327,6 +1370,23 @@ pub async fn validate_ignition_model(
     } else {
         None
     };
+    // Native Diffusers checkpoints are resolved by `model_index.json` `_class_name`; match that
+    // against recipe checkpoint architectures when the repository itself is not named in a
+    // recipe. A family/pipeline match is presented for confirmation, never treated as ready.
+    let mut architecture_candidates = Vec::new();
+    if primary.is_none()
+        && let Some(probe) = hf_probe.as_ref()
+    {
+        architecture_candidates = match_recipes_by_architecture(
+            probe,
+            matched.requested_revision.as_deref(),
+            &fetched.diffed,
+            &cfg.models_dir,
+        );
+        if !architecture_candidates.is_empty() {
+            recipe_matches = architecture_candidates.clone();
+        }
+    }
 
     let (status, ignitable, summary) = match &primary {
         Some(p) if p.revision_matches => (
@@ -1352,10 +1412,47 @@ pub async fn validate_ignition_model(
                     .unwrap_or("unspecified")
             ),
         ),
+        None if architecture_candidates.len() == 1 => {
+            let candidate = &architecture_candidates[0];
+            (
+                "architecture_match",
+                false,
+                format!(
+                    "Repository {} has native Diffusers pipeline class '{}', matching recipe '{}' ({}). Confirm an exact recipe or repository match before igniting.",
+                    effective_repo.as_deref().unwrap_or(&query),
+                    hf_probe
+                        .as_ref()
+                        .and_then(|probe| probe.pipeline_class.as_deref())
+                        .unwrap_or("unknown"),
+                    candidate.entry.alias,
+                    candidate.source_name
+                ),
+            )
+        }
+        None if !architecture_candidates.is_empty() => {
+            let aliases: Vec<String> = architecture_candidates
+                .iter()
+                .map(|candidate| format!("'{}' ({})", candidate.entry.alias, candidate.source_name))
+                .collect();
+            (
+                "ambiguous_architecture",
+                false,
+                format!(
+                    "Repository {} matches multiple recipes by native Diffusers pipeline class: {}. Add an explicit recipe or select one before igniting.",
+                    effective_repo.as_deref().unwrap_or(&query),
+                    aliases.join(", ")
+                ),
+            )
+        }
         None => {
             let arch_hint = hf_probe
                 .as_ref()
-                .and_then(|h| h.architectures.first().or(h.model_type.as_ref()))
+                .and_then(|h| {
+                    h.architectures
+                        .first()
+                        .or(h.pipeline_class.as_ref())
+                        .or(h.model_type.as_ref())
+                })
                 .map(|a| format!(" (HF architecture: {a})"))
                 .unwrap_or_default();
             (
@@ -2157,5 +2254,78 @@ mod tests {
                 .is_err()
         );
         assert!(resolve_rank0_rendezvous_host("127.0.0.1", false, &addrs, None, None).is_err());
+    }
+    #[test]
+    fn parses_diffusers_model_index_hf_probe_and_matches_recipe_by_pipeline_class() {
+        let probe = parse_hf_probe_json(
+            "Tongyi-MAI/Z-Image-Turbo",
+            &serde_json::json!({
+                "sha": "1112223334",
+                "config": { "_class_name": "ZImagePipeline", "_diffusers_version": "0.36.0" },
+                "siblings": [
+                    { "rfilename": "model_index.json", "size": 512 },
+                    { "rfilename": "transformer/diffusion_pytorch_model.safetensors", "lfs": { "size": 4096 } },
+                    { "rfilename": "vae/diffusion_pytorch_model.safetensors", "size": 2048 }
+                ]
+            }),
+        );
+        assert_eq!(probe.pipeline_class.as_deref(), Some("ZImagePipeline"));
+        assert_eq!(probe.resolved_sha.as_deref(), Some("1112223334"));
+        assert_eq!(probe.weight_bytes, Some(6144));
+        assert!(probe.error.is_none());
+
+        let diffed = sample_diffed();
+        let matches =
+            match_recipes_by_architecture(&probe, None, &diffed, Path::new("/tmp/chaldea-models"));
+        assert_eq!(matches.len(), 1);
+        assert_eq!(matches[0].entry.alias, "z-image-turbo");
+        assert_eq!(matches[0].kind, IgnitionKind::Diffusion);
+        assert!(matches[0].revision_matches);
+
+        let mismatched = match_recipes_by_architecture(
+            &probe,
+            Some("deadbeef"),
+            &diffed,
+            Path::new("/tmp/chaldea-models"),
+        );
+        assert!(!mismatched[0].revision_matches);
+
+        // Text `architectures` alone never substitutes for the Diffusers pipeline class.
+        let text_only = HfProbeSummary {
+            repository: "Tongyi-MAI/Z-Image-Turbo".into(),
+            resolved_sha: Some("1112223334".into()),
+            model_type: None,
+            architectures: vec!["ZImagePipeline".into()],
+            pipeline_class: None,
+            weight_bytes: None,
+            error: None,
+        };
+        assert!(
+            match_recipes_by_architecture(
+                &text_only,
+                None,
+                &diffed,
+                Path::new("/tmp/chaldea-models")
+            )
+            .is_empty()
+        );
+
+        // Two recipes declaring the same pipeline class are ambiguous candidates, not ready.
+        let mut ambiguous = sample_diffed();
+        let mut duplicate = ambiguous[2].clone();
+        duplicate.entry.recipe = "z-image-fork".into();
+        duplicate.entry.alias = "z-image-fork".into();
+        duplicate.entry.repository = "Example-Org/Z-Image-Fork".into();
+        ambiguous.push(duplicate);
+        assert_eq!(
+            match_recipes_by_architecture(
+                &probe,
+                None,
+                &ambiguous,
+                Path::new("/tmp/chaldea-models")
+            )
+            .len(),
+            2
+        );
     }
 }

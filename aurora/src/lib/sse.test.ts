@@ -39,9 +39,18 @@ class FakeEventSource implements EventSourceLike {
 }
 
 test('nextBackoffMs stays bounded and jittered', () => {
-	assert.equal(nextBackoffMs(0, () => 0), 800);
-	assert.equal(nextBackoffMs(0, () => 1), 1200);
-	assert.equal(nextBackoffMs(10, () => 0.5), 30_000);
+	assert.equal(
+		nextBackoffMs(0, () => 0),
+		800
+	);
+	assert.equal(
+		nextBackoffMs(0, () => 1),
+		1200
+	);
+	assert.equal(
+		nextBackoffMs(10, () => 0.5),
+		30_000
+	);
 });
 
 test('createManagedEventSource reconnects with isReconnect flag, stops on endEvent, and honors close()', async () => {
@@ -236,4 +245,25 @@ test('subscribeJobStream, subscribeNodeLogs, and subscribeMultiJobStream filter 
 	FakeEventSource.instances[1].emit('open', '');
 	assert.deepEqual(openFlags, [false, true]);
 	multiHandle.close();
+});
+
+test('subscribeJobStream propagates line seq into log_seq', () => {
+	FakeEventSource.instances = [];
+	const jobBox: {
+		current: { id: number; state: string; log?: string[]; log_seq?: number } | null;
+	} = { current: null };
+	const handle = subscribeJobStream({
+		url: '/api/operation/stream',
+		eventSourceCtor: FakeEventSource,
+		getJob: () => jobBox.current,
+		setJob: (next) => {
+			jobBox.current = next;
+		}
+	});
+	const src = FakeEventSource.instances[0];
+	src.emit('state', JSON.stringify({ id: 7, state: 'running', log: [], log_seq: 2 }));
+	src.emit('line', JSON.stringify({ id: 7, line: 'new', seq: 3 }));
+	assert.equal(jobBox.current?.log_seq, 3);
+	assert.deepEqual(jobBox.current?.log, ['new']);
+	handle.close();
 });

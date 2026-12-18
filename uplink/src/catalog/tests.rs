@@ -1,4 +1,140 @@
 use super::*;
+use crate::catalog::cores::core_variant_local_state;
+
+#[test]
+fn core_local_status_compares_remote_branch_commit_and_reads_hf_metadata() {
+    let sidecar = |revision: &str, commit: Option<&str>| DownloadSidecar {
+        repository: "org/demo-FLARE".into(),
+        revision: revision.into(),
+        commit: commit.map(str::to_owned),
+        source: Some("main".into()),
+        downloaded_at: 1,
+    };
+    let old_commit = "1111111111111111111111111111111111111111";
+    let new_commit = "2222222222222222222222222222222222222222";
+
+    assert_eq!(
+        classify_core_local_status(None, "gb10", new_commit, None).0,
+        "present_unverified"
+    );
+    assert_eq!(
+        classify_core_local_status(
+            Some(&sidecar("gb10", Some(old_commit))),
+            "gb10",
+            new_commit,
+            Some(old_commit)
+        )
+        .0,
+        "update_available"
+    );
+    assert_eq!(
+        classify_core_local_status(
+            Some(&sidecar("gb10", Some(new_commit))),
+            "gb10",
+            new_commit,
+            Some(new_commit)
+        )
+        .0,
+        "up_to_date"
+    );
+    // Legacy branch-only sidecars still use commit hashes from HF local-dir metadata.
+    assert_eq!(
+        classify_core_local_status(
+            Some(&sidecar("gb10", None)),
+            "gb10",
+            new_commit,
+            Some(old_commit)
+        )
+        .0,
+        "update_available"
+    );
+    assert_eq!(
+        classify_core_local_status(
+            Some(&sidecar("gb10", None)),
+            "gb10",
+            new_commit,
+            Some(new_commit)
+        )
+        .0,
+        "up_to_date"
+    );
+    // Without any commit hash, a branch-name match keeps the legacy up-to-date behavior.
+    assert_eq!(
+        classify_core_local_status(Some(&sidecar("gb10", None)), "gb10", new_commit, None).0,
+        "up_to_date"
+    );
+    assert_eq!(
+        classify_core_local_status(Some(&sidecar("gb202", None)), "gb10", new_commit, None).0,
+        "update_available"
+    );
+    assert_eq!(
+        classify_core_local_status(Some(&sidecar(new_commit, None)), "gb10", new_commit, None).0,
+        "up_to_date"
+    );
+
+    let root = std::env::temp_dir().join(format!(
+        "chaldea-core-status-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let _ = std::fs::remove_dir_all(&root);
+    let core_dir = root.join("Demo-FLARE--gb10");
+    let meta_dir = core_dir.join(".cache/huggingface/download");
+    std::fs::create_dir_all(&meta_dir).unwrap();
+    std::fs::write(
+        meta_dir.join("config.json.metadata"),
+        format!("{old_commit}\netag\n1712345678.0\n"),
+    )
+    .unwrap();
+    assert_eq!(read_local_hf_commit(&core_dir).as_deref(), Some(old_commit));
+    let other_meta = meta_dir.join("other.json.metadata");
+    std::fs::write(&other_meta, format!("{new_commit}\netag\n1712345678.0\n")).unwrap();
+    assert_eq!(
+        read_local_hf_commit(&core_dir),
+        None,
+        "disagreeing metadata must leave the local commit unverified"
+    );
+    std::fs::remove_file(&other_meta).unwrap();
+    assert_eq!(
+        core_variant_local_status(&core_dir, "gb10", new_commit),
+        "present_unverified",
+        "metadata alone without a sidecar stays unverified"
+    );
+    let (status, verified, _) = core_variant_local_state(&core_dir, "gb10", new_commit);
+    assert_eq!(status, "present_unverified");
+    assert!(
+        !verified,
+        "metadata without a sidecar is not commit-verified"
+    );
+    std::fs::write(
+        core_dir.join(SIDECAR_FILE),
+        serde_json::to_string(&sidecar("gb10", None)).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        core_variant_local_status(&core_dir, "gb10", new_commit),
+        "update_available"
+    );
+    let (status, verified, local_commit) = core_variant_local_state(&core_dir, "gb10", new_commit);
+    assert_eq!(status, "update_available");
+    assert!(verified, "both commit hashes were compared");
+    assert_eq!(local_commit.as_deref(), Some(old_commit));
+    // Once the sidecar stores the resolved commit, it takes precedence over (possibly stale)
+    // first-file local metadata.
+    std::fs::write(
+        core_dir.join(SIDECAR_FILE),
+        serde_json::to_string(&sidecar("gb10", Some(new_commit))).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        core_variant_local_status(&core_dir, "gb10", new_commit),
+        "up_to_date"
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}
 
 #[test]
 fn parses_real_upstream_recipe_patterns_and_diffs_forks() {
@@ -234,6 +370,8 @@ flare run JMNI-Labs/Qwen3.8-Flash-Next-CSF-QAD-FLARE@gb10-tp2 \
         flare_command: String::new(),
         hf_command: String::new(),
         local_status: "not_downloaded",
+        local_status_verified: false,
+        local_commit: None,
         cached_on_nodes: Vec::new(),
     };
     let spark_mem = extract_per_node_mem_bytes(&store.live()).unwrap();
@@ -814,6 +952,35 @@ fn analyzes_orbit_cross_node_consistency_across_manifest_size_and_verification()
             .any(|r| r.contains("shard file list missing"))
     );
     assert!(consensus.is_none());
+
+    // Sizes that both round to the same GiB label still report exact bytes.
+    let base = (84.6_f64 * 1024.0 * 1024.0 * 1024.0).round() as u64;
+    let mut same_display_row = OrbitMatrixRow {
+        display_name: "model.safetensors".to_owned(),
+        parent_model: None,
+        per_node: BTreeMap::new(),
+        saved_groups: Vec::new(),
+        node_stats: BTreeMap::new(),
+    };
+    same_display_row
+        .node_stats
+        .insert("spark-0".into(), (base, true, Some("same".into())));
+    same_display_row
+        .node_stats
+        .insert("spark-1".into(), (base + 4096, true, Some("same".into())));
+    let (_, reasons, _, _) = analyze_orbit_consistency(&same_display_row);
+    let size_reason = reasons
+        .iter()
+        .find(|r| r.contains("cached byte size differs"))
+        .expect("byte size mismatch reason");
+    assert!(
+        size_reason.contains(&format!("spark-0: 84.6 GiB ({base} B)")),
+        "{size_reason}"
+    );
+    assert!(
+        size_reason.contains(&format!("spark-1: 84.6 GiB ({} B)", base + 4096)),
+        "{size_reason}"
+    );
 }
 
 #[test]
@@ -1589,7 +1756,7 @@ fn large_index_json_and_hf_cache_noise_do_not_trigger_false_incomplete_or_trunca
     let _ = fs::remove_dir_all(&root);
     let dir = root.join("moe-model");
     fs::create_dir_all(&dir).unwrap();
-    // Index.json between 2 MiB and 32 MiB referencing valid shards must not be flagged.
+    // Index.json above the 2 MiB general metadata cap must not be flagged.
     let shard = "model-00001-of-00002.safetensors";
     fs::write(
         dir.join("model-00001-of-00002.safetensors"),
@@ -1610,27 +1777,36 @@ fn large_index_json_and_hf_cache_noise_do_not_trigger_false_incomplete_or_trunca
     let fp = compute_dir_fingerprint(&dir);
     assert!(
         !fp.incomplete,
-        "3 MiB index.json must be accepted under the 32 MiB cap: {:?}",
+        "3 MiB index.json must be accepted: {:?}",
         fp.incomplete_reasons
     );
     assert!(fp.fingerprint.is_some());
 
-    // Over-cap index (>32 MiB) is still flagged with the 32 MiB limit message.
+    // A >32 MiB NVFP4 MoE index with valid shard references is stream-hashed in full rather
+    // than rejected by a metadata size cap.
     let huge_dir = root.join("huge-index");
     fs::create_dir_all(&huge_dir).unwrap();
-    fs::write(huge_dir.join("model.safetensors"), vec![1u8; 128]).unwrap();
-    let mut huge = String::from(r#"{"weight_map":{}}"#);
-    huge.push_str(&"y".repeat(33 * 1024 * 1024));
+    fs::write(huge_dir.join("model.safetensors"), vec![1u8; 4096]).unwrap();
+    let mut huge = String::from(r#"{"metadata":{"pad":""#);
+    huge.push_str(&"y".repeat(34 * 1024 * 1024));
+    huge.push_str(r#""},"weight_map":{"a":"model.safetensors"}}"#);
     fs::write(huge_dir.join("model.safetensors.index.json"), &huge).unwrap();
     let fp_huge = compute_dir_fingerprint(&huge_dir);
-    assert!(fp_huge.incomplete);
     assert!(
-        fp_huge
-            .incomplete_reasons
-            .iter()
-            .any(|r| r.contains("32 MiB")),
-        "{:?}",
+        !fp_huge.incomplete,
+        "34 MiB index.json must be streamed, not flagged incomplete: {:?}",
         fp_huge.incomplete_reasons
+    );
+    assert!(fp_huge.fingerprint.is_some());
+
+    // The full index content is part of the fingerprint, including padded metadata.
+    let changed = huge.replacen("pad\":\"y", "pad\":\"z", 1);
+    fs::write(huge_dir.join("model.safetensors.index.json"), &changed).unwrap();
+    let fp_huge_changed = compute_dir_fingerprint(&huge_dir);
+    assert!(!fp_huge_changed.incomplete);
+    assert!(
+        fp_huge.fingerprint != fp_huge_changed.fingerprint,
+        "changing the index content must change the fingerprint"
     );
 
     // Large `.cache/huggingface/download/` metadata tree (thousands of files) must not cause
@@ -1648,15 +1824,8 @@ fn large_index_json_and_hf_cache_noise_do_not_trigger_false_incomplete_or_trunca
         "cache metadata noise must not trigger scan truncation"
     );
     assert!(
-        fp_cache.incomplete,
-        "cache budget exhaustion must be reported honestly instead of silently skipping markers"
-    );
-    assert!(
-        fp_cache
-            .incomplete_reasons
-            .iter()
-            .any(|r| r.contains("scan budget")),
-        "{:?}",
+        !fp_cache.incomplete,
+        "cache metadata noise must not mark a complete core incomplete: {:?}",
         fp_cache.incomplete_reasons
     );
     assert!(fp_cache.fingerprint.is_some());
@@ -1669,6 +1838,28 @@ fn large_index_json_and_hf_cache_noise_do_not_trigger_false_incomplete_or_trunca
             .incomplete_reasons
             .iter()
             .any(|r| r.contains("partial/incomplete"))
+    );
+
+    // Nested `hf download --local-dir` metadata lives below a/b under the cache and must not
+    // trip the repository-relative depth budget.
+    let nested_dir = root.join("cache-nested");
+    let nested_meta = nested_dir.join(".cache/huggingface/download/a/b");
+    fs::create_dir_all(&nested_meta).unwrap();
+    fs::create_dir_all(nested_dir.join("a/b")).unwrap();
+    fs::write(nested_dir.join("a/b/model.safetensors"), vec![4u8; 512]).unwrap();
+    fs::write(
+        nested_meta.join("model.safetensors.metadata"),
+        "1111111111111111111111111111111111111111\netag\n1712345678.0\n",
+    )
+    .unwrap();
+    let fp_nested = compute_dir_fingerprint(&nested_dir);
+    assert!(
+        !fp_nested.scan_truncated,
+        "nested cache metadata must not truncate the scan"
+    );
+    assert!(
+        fp_nested.fingerprint.is_some(),
+        "nested core must retain its fingerprint"
     );
 
     let _ = fs::remove_dir_all(&root);
@@ -1793,7 +1984,7 @@ exit 1
         .expect("byte size mismatch reason");
     let text = size_reason.as_str().unwrap();
     assert!(text.contains("for drift-model"), "{text}");
-    assert!(text.contains("spark-0: 412.0 MiB"), "{text}");
-    assert!(text.contains("spark-1: 397.7 MiB"), "{text}");
+    assert!(text.contains("spark-0: 412.0 MiB (432000000 B)"), "{text}");
+    assert!(text.contains("spark-1: 397.7 MiB (417000000 B)"), "{text}");
     let _ = fs::remove_dir_all(&dir);
 }

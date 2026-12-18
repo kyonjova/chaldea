@@ -607,6 +607,40 @@ pub fn prompt_select(
     }
 }
 
+/// Read one secret line with terminal echo disabled. Returns `None` for an empty line so
+/// callers can keep an existing secret or skip an optional one.
+pub fn prompt_secret(label: &str, is_set: bool) -> io::Result<Option<String>> {
+    let state = if is_set { "currently set" } else { "unset" };
+    print!("{label} [{state}] {DIM}(hidden input; Enter to keep){RESET}: ");
+    io::stdout().flush()?;
+    let mut orig = std::mem::MaybeUninit::<libc::termios>::zeroed();
+    let mut restored = false;
+    let orig_termios = if unsafe { libc::tcgetattr(libc::STDIN_FILENO, orig.as_mut_ptr()) } == 0 {
+        let orig = unsafe { orig.assume_init() };
+        let mut no_echo = orig;
+        no_echo.c_lflag &= !libc::ECHO;
+        if unsafe { libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, &no_echo) } == 0 {
+            restored = true;
+            Some(orig)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let mut line = String::new();
+    let read_result = io::stdin().read_line(&mut line);
+    if restored && let Some(orig) = orig_termios {
+        unsafe {
+            let _ = libc::tcsetattr(libc::STDIN_FILENO, libc::TCSADRAIN, &orig);
+        }
+    }
+    println!();
+    read_result?;
+    let trimmed = line.trim();
+    Ok((!trimmed.is_empty()).then(|| trimmed.to_owned()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

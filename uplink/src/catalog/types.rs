@@ -117,6 +117,9 @@ pub struct CatalogResponse {
 pub(super) struct DownloadSidecar {
     pub(super) repository: String,
     pub(super) revision: String,
+    /// Resolved commit hash of the downloaded snapshot, read from HF's local-dir metadata.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) commit: Option<String>,
     #[serde(default)]
     pub(super) source: Option<String>,
     pub(super) downloaded_at: u64,
@@ -162,6 +165,12 @@ pub struct CoreBranchVariant {
     pub flare_command: String,
     pub hf_command: String,
     pub local_status: &'static str,
+    /// Whether `local_status` was established from a commit comparison (local and remote commit
+    /// hashes both known) rather than a branch-name/revision fallback.
+    #[serde(default)]
+    pub local_status_verified: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub local_commit: Option<String>,
     /// Cluster Spark nodes that currently hold a matching core in their local Orbit NVMe cache.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub cached_on_nodes: Vec<String>,

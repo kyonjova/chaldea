@@ -33,7 +33,8 @@
 		'benchmarks',
 		'services',
 		'cores',
-		'notify'
+		'notify',
+		'settings'
 	];
 
 	let filteredAudit = $derived(
