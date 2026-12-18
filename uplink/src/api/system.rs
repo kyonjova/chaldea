@@ -478,7 +478,12 @@ pub(super) async fn get_config(State(app): State<Arc<App>>) -> Json {
         "notify": {
             "enabled": cfg.notify.ntfy_url.is_some(),
             "ntfy_url": cfg.notify.ntfy_url.as_deref().map(gateway::redact_secret_url),
-            "has_token": cfg.notify.token.is_some(),
+            "has_token": cfg.notify.token.is_some() || cfg.notify.token_env.is_some(),
+            "token_env": cfg
+                .notify
+                .token_env
+                .as_deref()
+                .map(crate::util::sanitize_env_var_display),
             "on_start_failure": cfg.notify.on_start_failure,
             "on_unexpected_exit": cfg.notify.on_unexpected_exit,
             "on_download_complete": cfg.notify.on_download_complete,

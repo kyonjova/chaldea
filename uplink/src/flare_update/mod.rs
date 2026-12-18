@@ -42,10 +42,10 @@ mod types;
 pub use self::runner::{start_update, verify_fleet_parity};
 pub use self::state::FlareUpdateManager;
 pub use self::types::{
-    DEFAULT_BUILD_TIMEOUT_SECS, DEFAULT_CORE_BRANCH, DEFAULT_CORE_DIR, DEFAULT_CORE_REPO_URL,
-    DEFAULT_RECIPES_BRANCH, DEFAULT_RECIPES_DIR, DEFAULT_RECIPES_REPO_URL, FlareUpdateConfig,
-    FlareUpdateSettings, RecipesNodeScope, StartFlareUpdateRequest, VerifyFlareRequest,
-    event_to_json, validate_branch_name, validate_repo_url, validate_safe_dir, validate_settings,
+    DEFAULT_CORE_BRANCH, DEFAULT_CORE_DIR, DEFAULT_CORE_REPO_URL, DEFAULT_RECIPES_BRANCH,
+    DEFAULT_RECIPES_DIR, DEFAULT_RECIPES_REPO_URL, FlareUpdateConfig, FlareUpdateSettings,
+    RecipesNodeScope, StartFlareUpdateRequest, VerifyFlareRequest, event_to_json,
+    validate_branch_name, validate_repo_url, validate_safe_dir, validate_settings,
 };
 pub(crate) use self::types::{FlareNodeStatus, FlareUpdateState};
 

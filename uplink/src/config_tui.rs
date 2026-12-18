@@ -234,6 +234,15 @@ pub fn set_config_key(table: &mut toml::Table, key: &str, raw_value: &str) -> Re
             set_optional_string(table, Some("notify"), "ntfy_url", trimmed)
         }
         "notify.token" => set_optional_string(table, Some("notify"), "token", trimmed),
+        "notify.token_env" => {
+            if is_clear_sentinel(trimmed) {
+                set_optional_string(table, Some("notify"), "token_env", "none")
+            } else if crate::util::is_valid_env_var_name(trimmed) {
+                set_optional_string(table, Some("notify"), "token_env", trimmed)
+            } else {
+                Err("notify.token_env must be a valid environment variable name (or 'none' to clear)".into())
+            }
+        }
         "notify.on_start_failure"
         | "notify.on_unexpected_exit"
         | "notify.on_download_complete"
@@ -673,6 +682,10 @@ pub fn run_show(config_dir: &Path) -> Result<(), Failure> {
         } else {
             "(unset)"
         }
+    );
+    println!(
+        "  notify.token_env           = {}",
+        opt_display(cfg.notify.token_env.as_deref(), "(unset)")
     );
     println!(
         "  notify.on_start_failure    = {}",

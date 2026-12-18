@@ -18,6 +18,11 @@ chaldea init
 # Non-interactive automation example:
 # chaldea init --yes --tls --install-systemd --install-purge --install-spark-update
 
+# Interactive init also offers optional groups (OpenAI Router & Hotswap,
+# Notifications, Quiet Hours, UPS, Flare Update, Retention). Each selected
+# group shows recommended defaults with an option to customize them.
+# Re-running init preserves existing comments/formatting in uplink.toml.
+
 # Verify config, keys, TLS, Orbit, SSH peers, RDMA links, and local vs NFS storage
 chaldea doctor
 
@@ -155,7 +160,7 @@ chmod 600 ~/.config/chaldea/keys.toml ~/.config/chaldea/tls/key.pem ~/.config/ch
 | `rdma` warning (`DOWN` port) | Inspect physical QSFP DACs, `ibdev2netdev`, and `ethtool <iface>` before running multi-node TP launches. |
 | `POST /api/groups/build-command` rejects nodes on a ring | Diagonal pairs (e.g. `spark-0,spark-2` on a 4-node ring) have no direct CX-7 cable; query `GET /api/cluster/placements?tp=2` for valid adjacent pairs. |
 | Remote HTTPS client rejects cert | Copy `~/.config/chaldea/tls/ca.pem` (not `cert.pem` or `key.pem`) to the client and pass `--ca-cert ca.pem` or `NODE_EXTRA_CA_CERTS=/path/to/ca.pem`. |
-| `chaldea doctor` reports `config_features` missing sections | Run `chaldea init` to upgrade `uplink.toml` in place (preserves settings, secrets, and unknown sections; saves original comments/formatting to `uplink.toml.bak`). |
+| `chaldea doctor` reports `config_features` missing sections | Run `chaldea init` to upgrade `uplink.toml` in place (preserves settings, secrets, unknown sections, comments, and formatting; also writes `uplink.toml.bak`). |
 | `GET /api/ups` shows `connection_state: "stale"` | NUT `usbhid-ups` is reconnecting after a USB HID reset (`ERR DATA-STALE`); Chaldea treats stale readings as inert (never triggers spurious unload/shutdown). On the NUT server, verify `usbhid-ups` permissions/udev rules and `MAXAGE 25` in `upsd.conf`. |
 
 ---

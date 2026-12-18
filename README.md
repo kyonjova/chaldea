@@ -89,9 +89,10 @@ the fleet on UPS battery events; and keep every node updated safely.
   controller-last); offline mode-`0600` **`chaldea backup`** & validated
   **`chaldea restore`** (SHA-256 manifest verification + automatic `.bak`
   snapshots); scoped & expiring API keys (`read < control < admin`); structured
-  `tracing` logs + `/api/self-metrics`; auto-upgrading `chaldea init` &
-  `chaldea doctor`; native `tokio-rustls` TLS (`chaldea tls init`); `astrolabe`
-  benchmarks; `ntfy` alerts; and live categorized audit trail
+  `tracing` logs + `/api/self-metrics`; comment-preserving `chaldea init` with
+  selectable optional feature groups; `chaldea doctor`; native `tokio-rustls`
+  TLS (`chaldea tls init`); `astrolabe`
+  benchmarks; env-backed `ntfy` alerts; and live categorized audit trail
   (`GET /api/audit/stream`).
 - **Scheduled Quiet Hours (`[quiet_hours]`) & Down Fleet (`POST /api/fleet/down`):**
   Runtime-only off-hours unload of running Flare groups and controllable

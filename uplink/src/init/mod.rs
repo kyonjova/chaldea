@@ -50,8 +50,10 @@ pub struct InitOptions {
     pub public_host: Option<String>,
 }
 
+mod config_doc;
 mod discover;
 mod doctor;
+mod features;
 mod helpers;
 #[cfg(test)]
 mod tests;

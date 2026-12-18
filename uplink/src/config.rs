@@ -594,6 +594,9 @@ pub struct NotifyConfig {
     pub ntfy_url: Option<String>,
     /// Optional Bearer token sent to ntfy.
     pub token: Option<String>,
+    /// Optional environment variable containing the ntfy Bearer token (e.g.
+    /// `CHALDEA_NTFY_TOKEN`, loaded from `uplink.env`). `token` takes precedence when set.
+    pub token_env: Option<String>,
     /// Send an alert when a start or switch operation fails.
     pub on_start_failure: bool,
     /// Send an alert when a serving group exits unexpectedly outside an operator stop/switch.
@@ -624,6 +627,13 @@ impl std::fmt::Debug for NotifyConfig {
         f.debug_struct("NotifyConfig")
             .field("ntfy_url", &self.ntfy_url)
             .field("token", &self.token.as_ref().map(|_| "[REDACTED]"))
+            .field(
+                "token_env",
+                &self
+                    .token_env
+                    .as_deref()
+                    .map(crate::util::sanitize_env_var_display),
+            )
             .field("on_start_failure", &self.on_start_failure)
             .field("on_unexpected_exit", &self.on_unexpected_exit)
             .field("on_download_complete", &self.on_download_complete)
@@ -647,6 +657,7 @@ impl Default for NotifyConfig {
         Self {
             ntfy_url: None,
             token: None,
+            token_env: None,
             on_start_failure: true,
             on_unexpected_exit: true,
             on_download_complete: true,
@@ -659,6 +670,28 @@ impl Default for NotifyConfig {
             on_quiet_hours: true,
             on_ups: true,
         }
+    }
+}
+
+impl NotifyConfig {
+    /// Resolve the effective ntfy Bearer token from `token` or the configured environment variable.
+    pub fn effective_token(&self) -> Option<String> {
+        if let Some(token) = self
+            .token
+            .as_deref()
+            .map(str::trim)
+            .filter(|token| !token.is_empty())
+        {
+            return Some(token.to_owned());
+        }
+        let name = self.token_env.as_deref()?.trim();
+        if !crate::util::is_valid_env_var_name(name) {
+            return None;
+        }
+        std::env::var(name)
+            .ok()
+            .map(|value| value.trim().to_owned())
+            .filter(|value| !value.is_empty())
     }
 }
 

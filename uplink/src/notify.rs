@@ -39,15 +39,8 @@ pub async fn send(
     let priority = sanitize_header(priority);
     let tags = sanitize_header(tags);
 
-    let result = send_request(
-        raw_url,
-        config.token.as_deref(),
-        &title,
-        &priority,
-        &tags,
-        body,
-    )
-    .await;
+    let token = config.effective_token();
+    let result = send_request(raw_url, token.as_deref(), &title, &priority, &tags, body).await;
     if let Err(err) = &result {
         tracing::warn!(error = %err, "notification delivery failed");
     }
@@ -177,5 +170,22 @@ mod tests {
         assert_eq!(got.2, "Bearer tk_secret");
         assert_eq!(got.3, "glm53f exited (137)");
         server.abort();
+    }
+    #[test]
+    fn effective_token_uses_configured_env_and_direct_token_precedence() {
+        let name = "CHALDEA_TEST_NTFY_TOKEN_ENV";
+        unsafe { std::env::set_var(name, "env-token") };
+        let cfg = NotifyConfig {
+            token_env: Some(name.into()),
+            ..NotifyConfig::default()
+        };
+        assert_eq!(cfg.effective_token().as_deref(), Some("env-token"));
+        let direct = NotifyConfig {
+            token: Some("direct-token".into()),
+            token_env: Some(name.into()),
+            ..NotifyConfig::default()
+        };
+        assert_eq!(direct.effective_token().as_deref(), Some("direct-token"));
+        unsafe { std::env::remove_var(name) };
     }
 }

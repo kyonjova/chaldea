@@ -266,7 +266,7 @@ fn init_auto_upgrades_existing_config_preserving_secrets_and_doctor_reports_unse
 
     // 1. Legacy uplink.toml missing `schema_version` and optional sections, but containing
     //    secrets (`[openai].api_keys`, `[[gateway_hook]].token`) and an unknown `[future_section]`.
-    let legacy = r#"
+    let legacy = r#"# keep-this-comment-mark
 listen = "127.0.0.1:7575"
 cluster = "sparks"
 
@@ -319,6 +319,10 @@ keep_unknown = true
     assert!(
         upgraded_text.contains("schema_version = 1"),
         "{upgraded_text}"
+    );
+    assert!(
+        upgraded_text.contains("# keep-this-comment-mark"),
+        "upgrade must preserve existing comments: {upgraded_text}"
     );
     assert!(
         upgraded_text.contains("sk-keep-me-secret"),

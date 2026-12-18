@@ -157,6 +157,14 @@ Fleet Maintenance + Doctor/Tools/Audit/Config, and `Dockerfile` +
 
 ### `v1.2.0` Upstream HyperFlare & Next-Wave Plans
 
+- [x] **Expanded `chaldea init` onboarding with group prompts:** Fresh init and
+      in-place upgrades offer selectable optional groups (OpenAI Router &
+      Hotswap, Notifications, Quiet Hours, UPS, Flare Update, Retention), each
+      with recommended defaults and an override path. Upgrades preserve existing
+      comments/formatting via `toml_edit`, keep the `0600` `.bak` backup, and
+      leave SSH/catalog-source/gateway-hook/service settings in advanced CLI/file
+      surfaces. Notification tokens use `notify.token_env = "CHALDEA_NTFY_TOKEN"`
+      backed by `uplink.env`.
 - [x] **HyperFlare AR Streaming TTS, Voice Cloning & `/v1/audio/*` (upstream
       `#1140` + `#1019` merged):**
       - OpenAI router: add explicit `POST /v1/audio/speech` and

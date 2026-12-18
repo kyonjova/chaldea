@@ -1,8 +1,9 @@
+use super::config_doc;
 use super::discover::{
     EnvironmentDiscovery, RenderedComfyParams, RenderedConfigParams, RenderedServiceParams,
     discover_environment, render_uplink_toml,
 };
-use super::doctor::sync_flare_update_peers;
+use super::features::{self, FeatureGroup};
 use super::helpers::{
     detect_comfy_defaults, install_comfy_on_peer, install_comfy_stack, install_root_helpers_batch,
     install_systemd_user_unit, offer_install_missing_tools, orbit_host_for_node,
@@ -126,31 +127,6 @@ pub(super) fn inspect_config_upgrade(table: &toml::Table) -> ConfigUpgradeReport
 
 /// Atomically persist an upgraded `toml::Table` to `uplink.toml` with owner-only `0600`
 /// permissions inside a `0700` config directory, creating a `0600` `.bak` backup of any prior file.
-pub(super) fn save_upgraded_table(
-    config_dir: &Path,
-    table: &toml::Table,
-) -> Result<Config, Failure> {
-    let rendered = toml::to_string_pretty(table)
-        .map_err(|e| format!("cannot serialize upgraded uplink.toml: {e}"))?;
-    let report = Config::parse_str(&rendered)
-        .map_err(|e| format!("upgraded uplink.toml failed validation: {e}"))?;
-    let cfg = report.config;
-
-    crate::config::ensure_private_dir_0700(config_dir)?;
-    let path = config_dir.join("uplink.toml");
-
-    if path.exists() {
-        let backup = config_dir.join("uplink.toml.bak");
-        if let Ok(old_bytes) = fs::read(&path) {
-            let _ = crate::config::write_atomic_bytes_0600(&backup, &old_bytes);
-        }
-        println!("Backed up previous config to {}", backup.display());
-    }
-
-    crate::config::write_atomic_bytes_0600(&path, rendered.as_bytes())?;
-    Ok(cfg)
-}
-
 pub(super) fn parse_topology_kind(raw: &str) -> Result<TopologyKind, Failure> {
     match raw.trim().to_ascii_lowercase().as_str() {
         "ring" => Ok(TopologyKind::Ring),
@@ -353,408 +329,6 @@ fn upgrade_tls_section(
     Ok(false)
 }
 
-fn upgrade_notify_section(
-    opts: &InitOptions,
-    interactive: bool,
-    table: &mut toml::Table,
-    added: &mut Vec<String>,
-) -> Result<bool, Failure> {
-    let url_opt = if interactive {
-        let ans = prompt_line(
-            "Optional ntfy topic URL for [notify] (leave blank to skip)",
-            opts.notify_url.as_deref().unwrap_or(""),
-        )?;
-        (!ans.trim().is_empty()).then(|| ans.trim().to_owned())
-    } else {
-        opts.notify_url
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned)
-    };
-    if let Some(url) = url_opt {
-        let mut notify_tbl = toml::Table::new();
-        notify_tbl.insert("ntfy_url".into(), toml::Value::String(url));
-        notify_tbl.insert("on_start_failure".into(), toml::Value::Boolean(true));
-        notify_tbl.insert("on_unexpected_exit".into(), toml::Value::Boolean(true));
-        notify_tbl.insert("on_download_complete".into(), toml::Value::Boolean(true));
-        notify_tbl.insert("on_maintenance_ready".into(), toml::Value::Boolean(true));
-        notify_tbl.insert("on_thermal_throttle".into(), toml::Value::Boolean(true));
-        notify_tbl.insert("on_node_unreachable".into(), toml::Value::Boolean(true));
-        notify_tbl.insert("on_low_memory".into(), toml::Value::Boolean(true));
-        notify_tbl.insert("on_quiet_hours".into(), toml::Value::Boolean(true));
-        table.insert("notify".into(), toml::Value::Table(notify_tbl));
-        added.push("[notify]".to_owned());
-        return Ok(true);
-    }
-    Ok(false)
-}
-
-#[allow(clippy::too_many_arguments)]
-fn upgrade_openai_section(
-    feat: UnsetFeature,
-    config_dir: &Path,
-    disc: &EnvironmentDiscovery,
-    existing_cfg: &Config,
-    interactive: bool,
-    table: &mut toml::Table,
-    added: &mut Vec<String>,
-) -> Result<bool, Failure> {
-    if interactive
-        && prompt_yes_no(
-            &format!("Configure {} ({})?", feat.section_name(), feat.summary()),
-            false,
-        )?
-    {
-        let listen_raw = prompt_line("  OpenAI router listen address", "0.0.0.0:7979")?;
-        let listen = if listen_raw.trim().is_empty() {
-            "0.0.0.0:7979".to_owned()
-        } else {
-            listen_raw.trim().to_owned()
-        };
-        let port = listen.rsplit_once(':').map(|(_, p)| p).unwrap_or("7979");
-        let default_host = existing_cfg
-            .public_host
-            .as_deref()
-            .or(disc.lan_ip.as_deref())
-            .unwrap_or("127.0.0.1");
-        let default_public_url = format!("http://{default_host}:{port}/v1");
-        let public_url = prompt_line("  Operator-facing public URL", &default_public_url)?;
-        let require_auth = prompt_yes_no("  Require API key auth on OpenAI router?", true)?;
-        let mut openai_tbl = toml::Table::new();
-        openai_tbl.insert("enabled".into(), toml::Value::Boolean(true));
-        openai_tbl.insert("listen".into(), toml::Value::String(listen));
-        if !public_url.trim().is_empty() {
-            openai_tbl.insert(
-                "public_url".into(),
-                toml::Value::String(public_url.trim().to_owned()),
-            );
-        }
-        openai_tbl.insert("require_auth".into(), toml::Value::Boolean(require_auth));
-        if require_auth {
-            openai_tbl.insert(
-                "api_key_env".into(),
-                toml::Value::String("CHALDEA_OPENAI_API_KEY".into()),
-            );
-            let env_path = config_dir.join("uplink.env");
-            if prompt_yes_no(
-                &format!(
-                    "  Generate CHALDEA_OPENAI_API_KEY and write to {} (mode 0600)?",
-                    env_path.display()
-                ),
-                true,
-            )? {
-                let key = crate::cli::generate_openai_key()?;
-                match crate::cli::upsert_env_file(&env_path, "CHALDEA_OPENAI_API_KEY", &key, false)
-                {
-                    Ok(_) => {
-                        println!(
-                            "  Wrote CHALDEA_OPENAI_API_KEY to {} (save for clients):",
-                            env_path.display()
-                        );
-                        println!("    CHALDEA_OPENAI_API_KEY={key}");
-                    }
-                    Err(err) => {
-                        println!("  Kept existing CHALDEA_OPENAI_API_KEY ({err}).");
-                    }
-                }
-            }
-        }
-        let alias = prompt_line(
-            "  Optional active-model alias that never triggers hotswap (e.g. 'active', blank to skip)",
-            "",
-        )?;
-        if !alias.trim().is_empty() {
-            openai_tbl.insert(
-                "active_model_alias".into(),
-                toml::Value::String(alias.trim().to_owned()),
-            );
-        }
-        if prompt_yes_no(
-            "  Enable on-demand model hotswap ([openai.hotswap]) across saved groups?",
-            true,
-        )? {
-            let include_saved = prompt_yes_no(
-                "  Auto-discover all saved Orbit groups (include_saved_groups = true)?",
-                true,
-            )?;
-            let idle_unload: u64 =
-                prompt_line("  Idle auto-unload timeout in minutes (0 disables)", "30")?
-                    .trim()
-                    .parse()
-                    .unwrap_or(30);
-            let mut hs_tbl = toml::Table::new();
-            hs_tbl.insert("enabled".into(), toml::Value::Boolean(true));
-            hs_tbl.insert(
-                "include_saved_groups".into(),
-                toml::Value::Boolean(include_saved),
-            );
-            hs_tbl.insert("min_dwell_seconds".into(), toml::Value::Integer(60));
-            hs_tbl.insert("drain_timeout_seconds".into(), toml::Value::Integer(30));
-            hs_tbl.insert("swap_timeout_seconds".into(), toml::Value::Integer(180));
-            hs_tbl.insert(
-                "idle_unload_minutes".into(),
-                toml::Value::Integer(idle_unload as i64),
-            );
-            openai_tbl.insert("hotswap".into(), toml::Value::Table(hs_tbl));
-            added.push("[openai] + [openai.hotswap]".to_owned());
-        } else {
-            added.push("[openai]".to_owned());
-        }
-        table.insert("openai".into(), toml::Value::Table(openai_tbl));
-        return Ok(true);
-    }
-    Ok(false)
-}
-
-fn upgrade_quiet_hours_section(
-    feat: UnsetFeature,
-    interactive: bool,
-    table: &mut toml::Table,
-    added: &mut Vec<String>,
-) -> Result<bool, Failure> {
-    if interactive
-        && prompt_yes_no(
-            &format!(
-                "Configure {} ({} — also editable live in Aurora)?",
-                feat.section_name(),
-                feat.summary()
-            ),
-            false,
-        )?
-    {
-        let start_time = prompt_line("  Quiet Hours start time (24h HH:MM)", "02:00")?;
-        let end_time = prompt_line("  Quiet Hours end time (24h HH:MM)", "08:00")?;
-        let resume_choices = vec![
-            (
-                "none".to_owned(),
-                "stay unloaded until manually started".to_owned(),
-            ),
-            (
-                "last_running".to_owned(),
-                "resume whichever saved group(s) were running before unload".to_owned(),
-            ),
-            (
-                "saved_groups".to_owned(),
-                "start specific saved group(s) at end_time".to_owned(),
-            ),
-        ];
-        let pick =
-            crate::prompt::prompt_select("  Auto-resume mode at window end", &resume_choices, 0)?;
-        let resume_mode_str = pick.map(|i| resume_choices[i].0.as_str()).unwrap_or("none");
-        let resume_groups: Vec<String> = if resume_mode_str == "saved_groups" {
-            let raw = prompt_line(
-                "  Comma-separated saved group name(s) to start at end_time",
-                "",
-            )?;
-            raw.split(',')
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_owned)
-                .collect()
-        } else {
-            Vec::new()
-        };
-        let resume_mode = match resume_mode_str {
-            "last_running" => crate::quiet_hours::ResumeMode::LastRunning,
-            "saved_groups" => crate::quiet_hours::ResumeMode::SavedGroups,
-            _ => crate::quiet_hours::ResumeMode::None,
-        };
-        let qh_cfg = crate::quiet_hours::QuietHoursConfig {
-            enabled: true,
-            start_time: start_time.trim().to_owned(),
-            end_time: end_time.trim().to_owned(),
-            resume_mode,
-            resume_groups,
-            ..crate::quiet_hours::QuietHoursConfig::default()
-        }
-        .normalize_and_validate()
-        .map_err(|e| format!("invalid Quiet Hours settings: {e}"))?;
-        let qh_val = toml::Value::try_from(&qh_cfg)
-            .map_err(|e| format!("cannot serialize [quiet_hours]: {e}"))?;
-        table.insert("quiet_hours".into(), qh_val);
-        added.push(format!(
-            "[quiet_hours] ({}–{}, resume={})",
-            qh_cfg.start_time,
-            qh_cfg.end_time,
-            qh_cfg.resume_mode.as_str()
-        ));
-        return Ok(true);
-    }
-    Ok(false)
-}
-
-fn upgrade_ups_section(
-    feat: UnsetFeature,
-    interactive: bool,
-    table: &mut toml::Table,
-    added: &mut Vec<String>,
-) -> Result<bool, Failure> {
-    if interactive
-        && prompt_yes_no(
-            &format!("Configure {} ({})?", feat.section_name(), feat.summary()),
-            false,
-        )?
-    {
-        let host = prompt_line("  NUT upsd host/IP (e.g. 192.0.2.50)", "127.0.0.1")?;
-        let port: u16 = prompt_line("  NUT upsd port", "3493")?
-            .trim()
-            .parse()
-            .unwrap_or(3493);
-        let ups_name = prompt_line("  NUT UPS name (from ups.conf)", "cyberpower")?;
-        let shutdown_after: u64 = prompt_line(
-            "  Seconds on battery before auto-shutdown (0 = unload only)",
-            "300",
-        )?
-        .trim()
-        .parse()
-        .unwrap_or(300);
-        let ups_cfg = crate::ups::UpsConfig {
-            enabled: true,
-            host: host.trim().to_owned(),
-            port,
-            ups_name: ups_name.trim().to_owned(),
-            shutdown_after_seconds: shutdown_after,
-            ..crate::ups::UpsConfig::default()
-        };
-        if !crate::ups::UpsConfig::is_valid_ups_name(&ups_cfg.ups_name) {
-            return Err(format!("invalid NUT ups_name '{}'", ups_cfg.ups_name).into());
-        }
-        let ups_val =
-            toml::Value::try_from(&ups_cfg).map_err(|e| format!("cannot serialize [ups]: {e}"))?;
-        table.insert("ups".into(), ups_val);
-        added.push(format!(
-            "[ups] ({}@{}:{})",
-            ups_cfg.ups_name, ups_cfg.host, ups_cfg.port
-        ));
-        return Ok(true);
-    }
-    Ok(false)
-}
-
-fn upgrade_flare_update_section(
-    feat: UnsetFeature,
-    disc: &EnvironmentDiscovery,
-    interactive: bool,
-    table: &mut toml::Table,
-    added: &mut Vec<String>,
-) -> Result<bool, Failure> {
-    if interactive
-        && prompt_yes_no(
-            &format!("Configure {} ({})?", feat.section_name(), feat.summary()),
-            false,
-        )?
-    {
-        let core_url = prompt_line(
-            "  HyperFlare core git URL (upstream or your fork)",
-            crate::flare_update::DEFAULT_CORE_REPO_URL,
-        )?;
-        let core_branch = prompt_line(
-            "  Default core branch (e.g. main or develop)",
-            crate::flare_update::DEFAULT_CORE_BRANCH,
-        )?;
-        let core_dir = prompt_line(
-            "  Core checkout directory on Sparks",
-            crate::flare_update::DEFAULT_CORE_DIR,
-        )?;
-        let build_selene = prompt_yes_no("  Also build & install selene-manager?", true)?;
-        let install_agent = prompt_yes_no(
-            "  Run `flare agent install` after all builds succeed?",
-            true,
-        )?;
-        let update_recipes = prompt_yes_no(
-            "  Also update hyperflare-recipes + uv sync (heliopause/ignition)?",
-            true,
-        )?;
-        let (recipes_nodes, recipes_url, recipes_branch, recipes_dir) = if update_recipes {
-            let scope_raw = prompt_line(
-                "  Recipes nodes (`all` for multi-node Ignition, or `controller`)",
-                "all",
-            )?;
-            let scope = crate::flare_update::RecipesNodeScope::parse(&scope_raw)?;
-            let r_url = prompt_line(
-                "  hyperflare-recipes git URL",
-                crate::flare_update::DEFAULT_RECIPES_REPO_URL,
-            )?;
-            let r_branch = prompt_line(
-                "  hyperflare-recipes branch",
-                crate::flare_update::DEFAULT_RECIPES_BRANCH,
-            )?;
-            let r_dir = prompt_line(
-                "  hyperflare-recipes checkout directory",
-                crate::flare_update::DEFAULT_RECIPES_DIR,
-            )?;
-            (scope, r_url, r_branch, r_dir)
-        } else {
-            (
-                crate::flare_update::RecipesNodeScope::All,
-                crate::flare_update::DEFAULT_RECIPES_REPO_URL.to_owned(),
-                crate::flare_update::DEFAULT_RECIPES_BRANCH.to_owned(),
-                crate::flare_update::DEFAULT_RECIPES_DIR.to_owned(),
-            )
-        };
-        let settings =
-            crate::flare_update::validate_settings(&crate::flare_update::FlareUpdateSettings {
-                enabled: true,
-                core_dir,
-                core_repo_url: core_url,
-                core_branch,
-                build_selene,
-                install_agent,
-                update_recipes,
-                recipes_nodes,
-                recipes_dir,
-                recipes_repo_url: recipes_url,
-                recipes_branch,
-                build_timeout_seconds: crate::flare_update::DEFAULT_BUILD_TIMEOUT_SECS,
-                ..crate::flare_update::FlareUpdateSettings::default()
-            })?;
-        let val = toml::Value::try_from(&settings)
-            .map_err(|e| format!("cannot serialize [flare_update]: {e}"))?;
-        table.insert("flare_update".into(), val);
-        added.push(format!(
-            "[flare_update] ({} @ {})",
-            settings.core_repo_url, settings.core_branch
-        ));
-        let peers: Vec<String> = disc
-            .nodes
-            .iter()
-            .map(|(n, _)| n.clone())
-            .filter(|n| !crate::sys::is_local_node(n))
-            .collect();
-        let ssh_cfg: Option<crate::config::SshConfig> =
-            table.get("ssh").and_then(|v| v.clone().try_into().ok());
-        sync_flare_update_peers(&peers, &disc.nodes, ssh_cfg.as_ref());
-        return Ok(true);
-    }
-    Ok(false)
-}
-
-fn upgrade_retention_section(
-    feat: UnsetFeature,
-    interactive: bool,
-    table: &mut toml::Table,
-    added: &mut Vec<String>,
-) -> Result<bool, Failure> {
-    if interactive
-        && prompt_yes_no(
-            &format!(
-                "Write explicit {} ({})?",
-                feat.section_name(),
-                feat.summary()
-            ),
-            false,
-        )?
-    {
-        let ret_val = toml::Value::try_from(crate::config::RetentionConfig::default())
-            .map_err(|e| format!("cannot serialize [retention]: {e}"))?;
-        table.insert("retention".into(), ret_val);
-        added.push("[retention]".to_owned());
-        return Ok(true);
-    }
-    Ok(false)
-}
-
 /// Non-destructively upgrade an existing `uplink.toml`: preserve every configured setting,
 /// custom section, and unknown future key, bump `schema_version` if needed, and walk only
 /// through unset optional features.
@@ -768,7 +342,7 @@ pub(super) fn run_init_upgrade(
     existing_cfg: &Config,
 ) -> Result<(), Failure> {
     validate_upgrade_flags(opts)?;
-
+    let original_table = table.clone();
     let mut changed = false;
     let mut added: Vec<String> = Vec::new();
 
@@ -795,6 +369,7 @@ pub(super) fn run_init_upgrade(
         })
         .unwrap_or_else(|| disc.nodes.iter().map(|(n, _)| n.clone()).collect());
 
+    // Topology and TLS are core bootstrap sections rather than optional feature groups.
     for &feat in &report.unset_features {
         changed |= match feat {
             UnsetFeature::Topology => upgrade_topology_section(
@@ -817,33 +392,45 @@ pub(super) fn run_init_upgrade(
                 &mut table,
                 &mut added,
             )?,
-            UnsetFeature::Notify => {
-                upgrade_notify_section(opts, interactive, &mut table, &mut added)?
-            }
-            UnsetFeature::OpenAi => upgrade_openai_section(
-                feat,
-                config_dir,
-                disc,
-                existing_cfg,
-                interactive,
-                &mut table,
-                &mut added,
-            )?,
-            UnsetFeature::QuietHours => {
-                upgrade_quiet_hours_section(feat, interactive, &mut table, &mut added)?
-            }
-            UnsetFeature::Ups => upgrade_ups_section(feat, interactive, &mut table, &mut added)?,
-            UnsetFeature::FlareUpdate => {
-                upgrade_flare_update_section(feat, disc, interactive, &mut table, &mut added)?
-            }
-            UnsetFeature::Retention => {
-                upgrade_retention_section(feat, interactive, &mut table, &mut added)?
-            }
+            _ => false,
         };
     }
 
+    if interactive {
+        let available: Vec<(FeatureGroup, bool)> = report
+            .unset_features
+            .iter()
+            .filter_map(|feat| {
+                FeatureGroup::from_unset(*feat).map(|group| {
+                    (
+                        group,
+                        group == FeatureGroup::Notify && opts.notify_url.is_some(),
+                    )
+                })
+            })
+            .collect();
+        let groups = features::prompt_feature_groups(&available)?;
+        if !groups.is_empty() {
+            changed |= features::configure_feature_groups(
+                config_dir,
+                disc,
+                opts,
+                existing_cfg,
+                &groups,
+                &mut table,
+                &mut added,
+            )?;
+        }
+    } else if report.unset_features.contains(&UnsetFeature::Notify)
+        && let Some(url) = opts.notify_url.as_deref()
+        && features::apply_notify_url(url, &mut table)?
+    {
+        changed = true;
+        added.push("[notify]".to_owned());
+    }
+
     if changed {
-        save_upgraded_table(config_dir, &table)?;
+        config_doc::save_with_comments(config_dir, &original_table, &table, true)?;
         println!(
             "Upgraded {} (added: {}).",
             config_dir.join("uplink.toml").display(),
@@ -1700,6 +1287,37 @@ pub fn run_init(config_dir: &Path, opts: InitOptions) -> Result<(), Failure> {
         comfy_cfg,
         rendered_services,
     )?;
+
+    if interactive {
+        let existing_cfg = Config::load(config_dir)?;
+        let original_table = config_doc::load_table(config_dir)?;
+        let mut table = original_table.clone();
+        let available: Vec<(FeatureGroup, bool)> = FeatureGroup::ALL
+            .iter()
+            .map(|group| {
+                (
+                    *group,
+                    *group == FeatureGroup::Notify && existing_cfg.notify.ntfy_url.is_some(),
+                )
+            })
+            .collect();
+        let groups = features::prompt_feature_groups(&available)?;
+        if !groups.is_empty() {
+            let mut added = Vec::new();
+            if features::configure_feature_groups(
+                config_dir,
+                &disc,
+                &opts,
+                &existing_cfg,
+                &groups,
+                &mut table,
+                &mut added,
+            )? {
+                config_doc::save_with_comments(config_dir, &original_table, &table, false)?;
+                println!("Configured optional groups: {}.", added.join(", "));
+            }
+        }
+    }
 
     let mut keys = Keys::open(config_dir)?;
     let created_secret = if keys.entries().is_empty() {

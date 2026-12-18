@@ -145,6 +145,13 @@ const FIELDS: &[SettingsField] = &[
         },
     },
     SettingsField {
+        key: "notify.token_env",
+        group: "Notifications",
+        label: "ntfy token env var",
+        help: "Optional uplink.env variable containing the ntfy bearer token (for example CHALDEA_NTFY_TOKEN).",
+        kind: SettingsKind::OptionalString,
+    },
+    SettingsField {
         key: "notify.on_start_failure",
         group: "Notifications",
         label: "On start failure",
@@ -983,6 +990,7 @@ fn current_values(config: &Config) -> BTreeMap<String, Value> {
         json!(hotswap.max_loaded_groups),
     );
     let notify = &config.notify;
+    values.insert("notify.token_env".into(), json!(notify.token_env));
     values.insert(
         "notify.on_start_failure".into(),
         json!(notify.on_start_failure),
