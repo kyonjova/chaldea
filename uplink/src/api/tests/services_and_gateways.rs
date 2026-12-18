@@ -220,6 +220,116 @@ async fn comfy_and_full_operations_enforce_order_busy_warnings_and_logs() {
 }
 
 #[tokio::test]
+async fn doctor_fabric_probe_requires_control_scope_and_is_single_flight() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = temp_test_dir("fabric-probe");
+    let script = dir.join("fake-flare-fabric.sh");
+    std::fs::write(
+        &script,
+        "#!/bin/sh\nif [ \"${1:-}\" = \"orbit\" ]; then sleep 1; echo 'fabric ok'; exit 0; fi\necho 'flare 0.0.0'\n",
+    )
+    .unwrap();
+    let mut perms = std::fs::metadata(&script).unwrap().permissions();
+    perms.set_mode(0o755);
+    std::fs::set_permissions(&script, perms).unwrap();
+    let state_dir = dir.join("state");
+    std::fs::create_dir_all(&state_dir).unwrap();
+    std::fs::write(
+        dir.join("uplink.toml"),
+        format!("schema_version = 1\nflare = \"{}\"\n", script.display()),
+    )
+    .unwrap();
+    let ta = TestApp::builder("fabric-probe")
+        .dir(dir.clone())
+        .state_dir(state_dir)
+        .scoped_key("reader", KeyScope::Read)
+        .scoped_key("operator", KeyScope::Control)
+        .flare(Flare::cli(script.clone(), None, Vec::new()))
+        .with_config(|cfg| cfg.flare = script)
+        .build();
+    let router = ta.router.clone();
+    let reader = ta.key("reader").to_owned();
+    let operator = ta.key("operator").to_owned();
+
+    let (status, _) = post_json(&router, "/api/doctor/fabric", &reader, r#"{"mode":"ring"}"#).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    let first_router = router.clone();
+    let first_key = operator.clone();
+    let first = tokio::spawn(async move {
+        post_json(
+            &first_router,
+            "/api/doctor/fabric",
+            &first_key,
+            r#"{"mode":"ring"}"#,
+        )
+        .await
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    let (status, body) = post_json(
+        &router,
+        "/api/doctor/fabric",
+        &operator,
+        r#"{"mode":"ring"}"#,
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    let (first_status, first_body) = first.await.unwrap();
+    assert_eq!(first_status, StatusCode::OK, "{first_body}");
+
+    // Dropping the HTTP request future must not release the single-flight guard while the
+    // detached blocking probe (and its child processes) is still running.
+    let cancel_router = router.clone();
+    let cancel_key = operator.clone();
+    let cancelled = tokio::spawn(async move {
+        post_json(
+            &cancel_router,
+            "/api/doctor/fabric",
+            &cancel_key,
+            r#"{"mode":"ring"}"#,
+        )
+        .await
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    cancelled.abort();
+    let (status, body) = post_json(
+        &router,
+        "/api/doctor/fabric",
+        &operator,
+        r#"{"mode":"ring"}"#,
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::CONFLICT,
+        "a cancelled request must keep the probe single-flight: {body}"
+    );
+    let mut released = false;
+    for _ in 0..40 {
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        let (status, body) = post_json(
+            &router,
+            "/api/doctor/fabric",
+            &operator,
+            r#"{"mode":"ring"}"#,
+        )
+        .await;
+        if status == StatusCode::OK {
+            released = true;
+            break;
+        }
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    }
+    assert!(
+        released,
+        "probe lock must release after the blocking probe finishes"
+    );
+
+    ta.cleanup();
+}
+
+#[tokio::test]
 async fn tools_endpoint_probes_builtin_and_custom_entries() {
     use std::os::unix::fs::PermissionsExt;
 

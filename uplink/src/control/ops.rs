@@ -74,18 +74,15 @@ pub async fn sleep(
     let mut nodes: Vec<String> = runs.into_iter().map(|(node, _)| node).collect();
     nodes.sort();
     nodes.dedup();
-    let kinds: Vec<&'static str> = nodes
+    let unconfirmed = nodes
         .iter()
-        .filter_map(|node| app.store.node_memory_kind(node))
-        .collect();
-    let any_unified = kinds.contains(&"unified");
-    if level == SleepLevel::Level1 && any_unified {
+        .any(|node| app.store.node_memory_kind(node) != crate::metrics::MemoryKind::Device);
+    if level == SleepLevel::Level1 && unconfirmed {
         return Err(Refusal::BadRequest(format!(
-            "level-1 sleep is unsupported on unified-memory nodes for group {name}; use auto or level 2"
+            "level-1 sleep is unsupported for group {name} (unified-memory node or memory model unknown); use auto or level 2"
         )));
     }
-    let auto_unified = any_unified || kinds.len() != nodes.len();
-    let resolved = level.resolve(auto_unified);
+    let resolved = level.resolve(unconfirmed);
     let (operation, cancel_rx, _) = app.control.begin_with_lease(
         app,
         BeginLease {
@@ -1171,6 +1168,7 @@ pub async fn remove_group(app: &Arc<App>, name: &str, key: &str) -> Result<Value
         started_at: now_millis(),
         finished_at: Some(now_millis()),
         log: Vec::new(),
+        log_seq: 0,
     };
     app.self_metrics
         .record_operation_outcome(OperationKind::Remove, OperationState::Succeeded);

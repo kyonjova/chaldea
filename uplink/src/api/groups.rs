@@ -261,12 +261,18 @@ pub(super) async fn groups(State(app): State<Arc<App>>) -> Result<Json, ApiError
             .collect();
         ranks.sort();
         ranks.first().map(|&(_, _, id, uptime, _, _)| {
-            let sleeping = ranks.iter().any(|rank| rank.4);
+            let sleeping = ranks.iter().filter(|rank| rank.2 == id).any(|rank| rank.4);
             let sleep_level = ranks
                 .iter()
+                .filter(|rank| rank.2 == id)
                 .find(|rank| rank.0 == 0)
                 .and_then(|rank| rank.5)
-                .or_else(|| ranks.iter().find_map(|rank| rank.5));
+                .or_else(|| {
+                    ranks
+                        .iter()
+                        .filter(|rank| rank.2 == id)
+                        .find_map(|rank| rank.5)
+                });
             json!({
                 "id": id,
                 "uptime_seconds": uptime,
@@ -424,7 +430,7 @@ pub(super) async fn stop_group(
 #[derive(Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub(super) struct SleepOptions {
-    level: SleepLevel,
+    level: Option<SleepLevel>,
     timeout_seconds: Option<u64>,
 }
 
@@ -437,7 +443,14 @@ pub(super) async fn sleep_group(
 ) -> Response {
     match body::<SleepOptions>(&bytes) {
         Ok(options) => accepted(
-            control::sleep(&app, &name, &key, options.level, options.timeout_seconds).await,
+            control::sleep(
+                &app,
+                &name,
+                &key,
+                options.level.unwrap_or_default(),
+                options.timeout_seconds,
+            )
+            .await,
         ),
         Err(error) => error.into_response(),
     }

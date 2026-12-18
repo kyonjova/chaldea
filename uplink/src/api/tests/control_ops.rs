@@ -1062,6 +1062,35 @@ esac
     .await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
 
+    // No telemetry at all is the same unknown memory fact as `gpus: []`; explicit level 1 fails
+    // closed even before the node's first sample.
+    let (status, body) = post_json(
+        &router,
+        "/api/groups/glm53f/sleep",
+        &ctrl_key,
+        r#"{"level":1}"#,
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+
+    // A node with an empty GPU sample has unknown memory kind; explicit level-1 sleep must fail
+    // closed instead of assuming discrete memory.
+    let sample = serde_json::from_str(
+        r#"{"cluster":"sparks","at":1,"nodes":[{"name":"spark-0","reachable":true,"error":null,"gpus":[],"groups":[]}]}"#,
+    )
+    .unwrap();
+    ta.app.store.ingest(&sample);
+    let (_, live) = get_json(&router, "/api/metrics", Some(&ctrl_key)).await;
+    assert_eq!(live["nodes"]["spark-0"]["memory_kind"], "unknown", "{live}");
+    let (status, body) = post_json(
+        &router,
+        "/api/groups/glm53f/sleep",
+        &ctrl_key,
+        r#"{"level":1}"#,
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+
     // Auto resolves to level 2 without node telemetry, invokes `flare orbit sleep`, and refreshes
     // the live snapshot with sleeping=true and sleep_level=2.
     let (status, accepted) = post_json(
@@ -1115,6 +1144,18 @@ esac
     assert!(launch["sleep_level"].is_null(), "{groups}");
     let (status, _) = post_json(&router, "/api/groups/glm53f/wake", &ctrl_key, "").await;
     assert_eq!(status, StatusCode::CONFLICT);
+
+    // Explicit null is accepted as auto (the default missing-field behavior).
+    let (status, accepted) = post_json(
+        &router,
+        "/api/groups/glm53f/sleep",
+        &ctrl_key,
+        r#"{"level":null}"#,
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{accepted}");
+    let op = finished(&router, &ctrl_key).await;
+    assert_eq!(op["state"], "succeeded", "{op}");
 
     let _ = std::fs::remove_dir_all(&dir);
 }

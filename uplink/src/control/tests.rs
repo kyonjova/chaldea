@@ -90,7 +90,9 @@ fn one_operation_runs_at_a_time() {
     for n in 0..LOG_LINES + 5 {
         control.log(2, format!("line {n}"));
     }
-    let log = control.snapshot().unwrap().log;
+    let snapshot = control.snapshot().unwrap();
+    assert_eq!(snapshot.log_seq, (LOG_LINES + 5) as u64);
+    let log = snapshot.log;
     assert_eq!(log.len(), LOG_LINES);
     assert_eq!(log[0], "line 5");
 }

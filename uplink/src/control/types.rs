@@ -74,7 +74,8 @@ impl std::fmt::Display for OperationKind {
 
 /// Sleep level choice for a group sleep request. `Auto` resolves to level 2 on unified-memory
 /// nodes and level 1 on discrete GPUs; `Level1`/`Level2` are explicit overrides.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "SleepLevelRepr")]
 pub enum SleepLevel {
     #[default]
     #[serde(rename = "auto")]
@@ -83,6 +84,35 @@ pub enum SleepLevel {
     Level1,
     #[serde(rename = "2")]
     Level2,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum SleepLevelRepr {
+    Text(String),
+    Int(i64),
+}
+
+impl TryFrom<SleepLevelRepr> for SleepLevel {
+    type Error = String;
+
+    fn try_from(repr: SleepLevelRepr) -> Result<Self, Self::Error> {
+        match repr {
+            SleepLevelRepr::Text(value) => match value.trim().to_ascii_lowercase().as_str() {
+                "auto" => Ok(Self::Auto),
+                "1" => Ok(Self::Level1),
+                "2" => Ok(Self::Level2),
+                other => Err(format!(
+                    "unknown sleep level '{other}' (expected auto, 1, or 2)"
+                )),
+            },
+            SleepLevelRepr::Int(1) => Ok(Self::Level1),
+            SleepLevelRepr::Int(2) => Ok(Self::Level2),
+            SleepLevelRepr::Int(other) => Err(format!(
+                "invalid sleep level {other} (expected auto, 1, or 2)"
+            )),
+        }
+    }
 }
 
 impl SleepLevel {
@@ -98,60 +128,6 @@ impl SleepLevel {
             Self::Level1 => 1,
             Self::Level2 => 2,
         }
-    }
-}
-
-impl<'de> Deserialize<'de> for SleepLevel {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: serde::Deserializer<'de>,
-    {
-        struct SleepLevelVisitor;
-
-        impl<'de> serde::de::Visitor<'de> for SleepLevelVisitor {
-            type Value = SleepLevel;
-
-            fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
-                formatter.write_str("\"auto\", \"1\", \"2\", 1, or 2")
-            }
-
-            fn visit_str<E: serde::de::Error>(self, value: &str) -> Result<Self::Value, E> {
-                match value.trim().to_ascii_lowercase().as_str() {
-                    "auto" => Ok(SleepLevel::Auto),
-                    "1" => Ok(SleepLevel::Level1),
-                    "2" => Ok(SleepLevel::Level2),
-                    other => Err(E::unknown_variant(other, &["auto", "1", "2"])),
-                }
-            }
-
-            fn visit_u64<E: serde::de::Error>(self, value: u64) -> Result<Self::Value, E> {
-                match value {
-                    1 => Ok(SleepLevel::Level1),
-                    2 => Ok(SleepLevel::Level2),
-                    other => Err(E::invalid_value(
-                        serde::de::Unexpected::Unsigned(other),
-                        &self,
-                    )),
-                }
-            }
-
-            fn visit_i64<E: serde::de::Error>(self, value: i64) -> Result<Self::Value, E> {
-                match value {
-                    1 => Ok(SleepLevel::Level1),
-                    2 => Ok(SleepLevel::Level2),
-                    other => Err(E::invalid_value(
-                        serde::de::Unexpected::Signed(other),
-                        &self,
-                    )),
-                }
-            }
-
-            fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
-                Ok(SleepLevel::Auto)
-            }
-        }
-
-        deserializer.deserialize_any(SleepLevelVisitor)
     }
 }
 
@@ -261,18 +237,23 @@ pub struct Operation {
     /// Output of the commands the operation ran, oldest first.
     #[serde(default)]
     pub log: Vec<String>,
+    /// Total log lines ever appended to this operation (monotonic across the 400-line ring).
+    #[serde(default)]
+    pub log_seq: u64,
 }
 
 #[derive(Clone, Debug)]
 pub enum OperationEvent {
     State(Box<Operation>),
-    Line { id: u64, line: String },
+    Line { id: u64, line: String, seq: u64 },
 }
 
 pub fn operation_event_to_json(ev: &OperationEvent) -> (&'static str, Value) {
     match ev {
         OperationEvent::State(op) => ("state", json!(op)),
-        OperationEvent::Line { id, line } => ("line", json!({ "id": id, "line": line })),
+        OperationEvent::Line { id, line, seq } => {
+            ("line", json!({ "id": id, "line": line, "seq": seq }))
+        }
     }
 }
 

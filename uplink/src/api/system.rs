@@ -411,9 +411,14 @@ pub(super) async fn stream_audit(
 #[serde(default)]
 pub(super) struct DoctorQuery {
     ssh: Option<String>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub(super) struct FabricProbeRequest {
     /// Read-only Orbit fabric probe mode: `ring` or `chain`, optionally combined with
     /// `proxy` and/or `switch-only` (comma-separated).
-    fabric: Option<String>,
+    mode: Option<String>,
 }
 
 /// Run Chaldea preflight diagnostics over HTTP (passes `ssh=1` to also test peer SSH reachability).
@@ -422,23 +427,45 @@ pub(super) async fn get_doctor(
     Query(query): Query<DoctorQuery>,
 ) -> Result<Json, ApiError> {
     let check_ssh = query_flag(query.ssh.as_deref());
-    let fabric = query.fabric;
-    let config_dir = {
-        let keys = app.keys.lock().unwrap_or_else(|e| e.into_inner());
-        keys.path()
-            .parent()
-            .map(PathBuf::from)
-            .unwrap_or_else(crate::config::default_directory)
-    };
+    let config_dir = config_directory(&app);
     let state_dir = app.state_directory.clone();
     let report = tokio::task::spawn_blocking(move || {
-        crate::init::collect_doctor_report(&config_dir, &state_dir, check_ssh, fabric.as_deref())
+        crate::init::collect_doctor_report(&config_dir, &state_dir, check_ssh, None)
     })
     .await
     .map_err(|e| {
         ApiError(
             StatusCode::INTERNAL_SERVER_ERROR,
             format!("doctor task failed: {e}"),
+        )
+    })?;
+    Ok(Json(json!(report)))
+}
+
+/// Run the opt-in read-only Orbit fabric probe (`Control` scope, single-flight).
+pub(super) async fn probe_fabric(
+    State(app): State<Arc<App>>,
+    bytes: axum::body::Bytes,
+) -> Result<Json, ApiError> {
+    let req: FabricProbeRequest = body(&bytes)?;
+    let mode = req.mode.unwrap_or_else(|| "ring".to_owned());
+    let probe_guard = app.fabric_probe.clone().try_lock_owned().map_err(|_| {
+        ApiError(
+            StatusCode::CONFLICT,
+            "an Orbit fabric probe is already running; retry when it finishes".into(),
+        )
+    })?;
+    let config_dir = config_directory(&app);
+    let state_dir = app.state_directory.clone();
+    let report = tokio::task::spawn_blocking(move || {
+        let _probe = probe_guard;
+        crate::init::collect_doctor_report(&config_dir, &state_dir, false, Some(mode.as_str()))
+    })
+    .await
+    .map_err(|e| {
+        ApiError(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("fabric probe task failed: {e}"),
         )
     })?;
     Ok(Json(json!(report)))
@@ -662,8 +689,9 @@ pub(super) async fn update_settings(
 ) -> Result<Json, ApiError> {
     let request: SettingsUpdateRequest = required_body(&bytes)?;
     let config_dir = config_directory(&app);
-    let _guard = app.settings_write.lock().await;
+    let write_guard = app.settings_write.clone().lock_owned().await;
     let result = tokio::task::spawn_blocking(move || {
+        let _guard = write_guard;
         crate::settings::update_settings(&config_dir, &request.changes)
     })
     .await
@@ -773,7 +801,11 @@ pub(super) async fn set_idle_unload(
 ) -> Result<Json, ApiError> {
     let req: IdleUnloadRequest = body(&bytes)?;
     let configured = app.config.openai.hotswap.idle_unload_minutes;
-    let updated = match (req.idle_unload_minutes, req.reset) {
+    enum IdleOverrideAction {
+        Set(u64),
+        Clear,
+    }
+    let action = match (req.idle_unload_minutes, req.reset) {
         (Some(_), true) => {
             return Err(ApiError(
                 StatusCode::BAD_REQUEST,
@@ -796,18 +828,26 @@ pub(super) async fn set_idle_unload(
                     ),
                 ));
             }
-            app.idle_unload
-                .set(minutes)
-                .map_err(|error| ApiError(StatusCode::INTERNAL_SERVER_ERROR, error))?;
-            Some(minutes)
+            IdleOverrideAction::Set(minutes)
         }
-        (None, true) => {
-            app.idle_unload
-                .clear()
-                .map_err(|error| ApiError(StatusCode::INTERNAL_SERVER_ERROR, error))?;
-            None
-        }
+        (None, true) => IdleOverrideAction::Clear,
     };
+    let app_for_write = app.clone();
+    let updated = tokio::task::spawn_blocking(move || match action {
+        IdleOverrideAction::Set(minutes) => app_for_write
+            .idle_unload
+            .set(minutes)
+            .map(|_| Some(minutes)),
+        IdleOverrideAction::Clear => app_for_write.idle_unload.clear().map(|_| None),
+    })
+    .await
+    .map_err(|error| {
+        ApiError(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("idle override task failed: {error}"),
+        )
+    })?
+    .map_err(|error| ApiError(StatusCode::INTERNAL_SERVER_ERROR, error))?;
     let effective = app.idle_unload.effective(configured);
     app.record_audit(
         "gateway",

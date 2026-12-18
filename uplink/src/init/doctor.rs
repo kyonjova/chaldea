@@ -466,33 +466,32 @@ fn summarize_fabric_output(output: &str) -> String {
     }
 }
 
-fn run_fabric_command(mut command: Command, timeout: Duration) -> Result<String, String> {
-    command
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    let mut child = command.spawn().map_err(|error| {
-        format!(
-            "cannot execute `{}`: {error}",
-            command.get_program().to_string_lossy()
-        )
-    })?;
-    let deadline = std::time::Instant::now() + timeout;
-    loop {
-        match child.try_wait() {
-            Ok(Some(_)) => break,
-            Ok(None) if std::time::Instant::now() >= deadline => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(format!("timed out after {} s", timeout.as_secs()));
-            }
-            Ok(None) => std::thread::sleep(Duration::from_millis(50)),
-            Err(error) => return Err(format!("wait failed: {error}")),
+/// Run a fabric probe command in an isolated process group. Must not be called from an async
+/// task; API callers use `spawn_blocking`.
+fn run_fabric_command(command: Command, timeout: Duration) -> Result<String, String> {
+    const MAX_FABRIC_OUTPUT_BYTES: usize = 64 * 1024;
+    let program = command.get_program().to_string_lossy().into_owned();
+    let tokio_command = tokio::process::Command::from(command);
+    let run = async move {
+        crate::proc_runner::run_bounded_output(tokio_command, timeout, MAX_FABRIC_OUTPUT_BYTES)
+            .await
+    };
+    let outcome = if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        handle.block_on(run)
+    } else {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(|error| format!("cannot start fabric probe runtime: {error}"))?;
+        runtime.block_on(run)
+    };
+    let output = match outcome {
+        Ok(crate::proc_runner::BoundedOutcome::Exited(output)) => output,
+        Ok(crate::proc_runner::BoundedOutcome::TimedOut) => {
+            return Err(format!("timed out after {} s", timeout.as_secs()));
         }
-    }
-    let output = child
-        .wait_with_output()
-        .map_err(|error| format!("cannot read command output: {error}"))?;
+        Err(error) => return Err(format!("{program}: {error}")),
+    };
     let mut combined = String::from_utf8_lossy(&output.stdout).into_owned();
     let stderr = String::from_utf8_lossy(&output.stderr);
     if !stderr.trim().is_empty() {
@@ -530,15 +529,18 @@ fn check_orbit_fabric(
             return;
         }
     };
-    let mut base = Command::new(&config.flare);
-    base.arg("orbit");
-    if disc.orbit_config_exists {
-        base.arg("--orbit-file").arg(&disc.orbit_config);
-    }
-    if disc.orbit_key_exists {
-        base.arg("--key-file").arg(&disc.orbit_key);
-    }
-    let mut discover = base;
+    let orbit_command = || {
+        let mut command = Command::new(&config.flare);
+        command.arg("orbit");
+        if disc.orbit_config_exists {
+            command.arg("--orbit-file").arg(&disc.orbit_config);
+        }
+        if disc.orbit_key_exists {
+            command.arg("--key-file").arg(&disc.orbit_key);
+        }
+        command
+    };
+    let mut discover = orbit_command();
     discover.args(["discover", "--timeout", "3"]);
     match run_fabric_command(discover, Duration::from_secs(10)) {
         Ok(output) => checks.push(DoctorCheck {
@@ -555,18 +557,28 @@ fn check_orbit_fabric(
         }),
     }
 
-    let mut check = Command::new(&config.flare);
-    check.arg("orbit");
-    if disc.orbit_config_exists {
-        check.arg("--orbit-file").arg(&disc.orbit_config);
-    }
-    if disc.orbit_key_exists {
-        check.arg("--key-file").arg(&disc.orbit_key);
-    }
+    let mut check = orbit_command();
     check.arg("check");
     check.args(selection.args());
-    if let Some(cluster) = &config.cluster {
-        check.arg("--cluster").arg(cluster);
+    if let Some(cluster) = config
+        .cluster
+        .as_deref()
+        .map(str::trim)
+        .filter(|c| !c.is_empty())
+    {
+        if cluster.starts_with('-') || cluster.chars().any(char::is_control) {
+            checks.push(DoctorCheck {
+                name: "fabric".into(),
+                status: "warn",
+                detail: "invalid [cluster] value; refusing to pass it to `flare orbit check`".into(),
+                hint: Some(
+                    "Set a cluster name without control characters or a leading '-' in uplink.toml."
+                        .into(),
+                ),
+            });
+            return;
+        }
+        check.arg(format!("--cluster={cluster}"));
     }
     match run_fabric_command(check, Duration::from_secs(45)) {
         Ok(output) => checks.push(DoctorCheck {
@@ -737,7 +749,7 @@ pub(super) fn check_path_migration_with_home(
         checks.push(DoctorCheck {
             name: "path_migration".into(),
             status: "warn",
-            detail: "legacy v1.2.0 default paths detected (HyperFlare repos, FLARE cores, ComfyUI, or chaldea-flare-update helper)".into(),
+            detail: "pre-v1.2.0 default paths detected (HyperFlare repos, FLARE cores, ComfyUI, or chaldea-flare-update helper)".into(),
             hint: Some(
                 "Move checkouts or set explicit `[flare_update]` / `[catalog]` / `[comfy]` paths to `~/hyperflare/...` and `~/ComfyUI`, then run `chaldea doctor --fix` to refresh helper scripts."
                     .into(),
@@ -1723,5 +1735,19 @@ mod fabric_tests {
         assert_eq!(checks.last().unwrap().status, "warn");
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn fabric_runner_times_out_when_a_descendant_holds_the_output_pipes() {
+        let mut command = Command::new("sh");
+        command.args(["-c", "sleep 6 & echo ok"]);
+        let started = std::time::Instant::now();
+        let error = run_fabric_command(command, Duration::from_secs(1)).unwrap_err();
+        assert!(error.contains("timed out"), "{error}");
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "fabric runner waited for a descendant: {:?}",
+            started.elapsed()
+        );
     }
 }

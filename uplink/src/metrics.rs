@@ -194,12 +194,24 @@ pub struct NodePoint {
     pub temperature: Option<u32>,
 }
 
+/// Memory model reported for a node. `Unknown` is used until a GPU sample is observed
+/// (including reachable nodes with `gpus: []`); sleep guards must treat it conservatively.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MemoryKind {
+    #[default]
+    Unknown,
+    Unified,
+    Device,
+}
+
 struct NodeHistory {
     reachable: bool,
     error: Option<String>,
     /// `unified` when the node's GPUs share host memory (GB10): `memory_total` and
     /// `memory_free` are then the host's RAM. Otherwise `device`: the GPUs' own memory, summed.
-    memory_kind: &'static str,
+    /// `unknown` until a GPU sample establishes the memory model.
+    memory_kind: MemoryKind,
     gpus: Vec<GpuReading>,
     points: VecDeque<NodePoint>,
 }
@@ -814,7 +826,7 @@ impl Inner {
             let history = self.nodes.entry(node.name.clone()).or_insert(NodeHistory {
                 reachable: false,
                 error: None,
-                memory_kind: "device",
+                memory_kind: MemoryKind::Unknown,
                 gpus: Vec::new(),
                 points: VecDeque::new(),
             });
@@ -862,7 +874,11 @@ impl Inner {
                 gpu.integrated
                     .unwrap_or(matches!(gpu.revision.as_str(), "gb10" | "gb10b" | "ga10b"))
             });
-            history.memory_kind = if unified { "unified" } else { "device" };
+            history.memory_kind = if unified {
+                MemoryKind::Unified
+            } else {
+                MemoryKind::Device
+            };
             let (memory_total, memory_free) = if unified {
                 // Every GPU of the node reports the same host memory.
                 (node.gpus[0].memory_total, node.gpus[0].memory_free)
@@ -1538,14 +1554,15 @@ impl Store {
     }
 
     /// Memory model reported for a node (`unified` for GB10-style shared DRAM, `device` for
-    /// discrete GPU memory), when telemetry has observed it.
-    pub fn node_memory_kind(&self, node: &str) -> Option<&'static str> {
+    /// discrete GPU memory, `unknown` before a GPU sample establishes it).
+    pub fn node_memory_kind(&self, node: &str) -> MemoryKind {
         let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         inner
             .nodes
             .iter()
             .find(|(name, _)| name.eq_ignore_ascii_case(node))
             .map(|(_, history)| history.memory_kind)
+            .unwrap_or(MemoryKind::Unknown)
     }
 
     /// Last-seen `(model_id, Option<ModelMetadata>)` for groups in `allowed` that this store or
@@ -1937,6 +1954,19 @@ pub(crate) mod tests {
             largest("generation_tps")
         );
         assert!(group["peaks"]["prefill_tps"]["at"].as_u64().unwrap() > 0);
+    }
+
+    #[test]
+    fn node_without_gpu_samples_reports_unknown_memory_kind() {
+        let store = Store::new();
+        let sample = serde_json::from_str(
+            r#"{"cluster":"sparks","at":1,"nodes":[{"name":"spark-0","reachable":true,"error":null,"gpus":[],"groups":[]}]}"#,
+        )
+        .unwrap();
+        store.ingest(&sample);
+        assert_eq!(store.live()["nodes"]["spark-0"]["memory_kind"], "unknown");
+        assert_eq!(store.node_memory_kind("spark-0"), MemoryKind::Unknown);
+        assert_eq!(store.node_memory_kind("never-sampled"), MemoryKind::Unknown);
     }
 
     #[test]
