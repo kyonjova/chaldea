@@ -161,7 +161,7 @@ Fleet Maintenance + Doctor/Tools/Audit/Config, and `Dockerfile` +
       - Verify Ignition Builder (`catalog/ignition*.rs`) compatibility with
         native Diffusers checkpoints (`#997`) and multi-host unified TP exports
         (`#1128`).
-- [ ] **Sidebar Chaldea Version Badge + Mismatch Indicator (Aurora `+layout.svelte`):**
+- [x] **Sidebar Chaldea Version Badge + Mismatch Indicator (Aurora `+layout.svelte`):**
       Display the running Chaldea version (e.g. `v1.1.1`) right-aligned on the
       cluster-name row next to `ring` in the sidebar header using the same
       subtle font and size as the footer user email; render it in crimson/red

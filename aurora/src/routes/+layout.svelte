@@ -23,6 +23,7 @@
 	import { cluster } from '$lib/stores/cluster.svelte';
 	import { fmtRateBps, fmtTps } from '$lib/format';
 	import { parseDownloadProgress } from '$lib/downloadProgress';
+	import { formatVersion, versionMismatch, versionTooltip } from '$lib/version';
 	import ThemePickerModal from '$lib/components/ThemePickerModal.svelte';
 	import LogsDrawer from '$lib/components/LogsDrawer.svelte';
 	import ConfirmActionModal from '$lib/components/ConfirmActionModal.svelte';
@@ -38,6 +39,9 @@
 	);
 
 	let mobileMoreOpen = $state(false);
+	let auroraVersionMismatch = $derived(
+		versionMismatch(data.version, cluster.health?.version)
+	);
 
 	const navItems = [
 		{ href: '/', label: 'Overview', icon: Activity },
@@ -106,12 +110,23 @@
 				style="border-color: color-mix(in srgb, var(--c-border) 40%, transparent)"
 			>
 				<span class="text-lg leading-none" style="color: var(--c-accent)">✦</span>
-				<div class="min-w-0">
+				<div class="min-w-0 flex-1">
 					<div class="text-sm font-bold tracking-wider uppercase" style="color: var(--c-text)">
 						Chaldea
 					</div>
-					<div class="truncate text-[11px]" style="color: var(--c-muted)">
-						{cluster.sample?.cluster ?? 'Aurora'}
+					<div class="flex items-center gap-2">
+						<div class="truncate text-[11px]" style="color: var(--c-muted)">
+							{cluster.sample?.cluster ?? 'Aurora'}
+						</div>
+						{#if formatVersion(data.version)}
+							<span
+								class="ml-auto shrink-0 text-[11px]"
+								style="color: {auroraVersionMismatch ? 'var(--c-crimson)' : 'var(--c-muted)'}"
+								title={versionTooltip(data.version, cluster.health?.version)}
+							>
+								{formatVersion(data.version)}
+							</span>
+						{/if}
 					</div>
 				</div>
 				{#if data.mockMode}
