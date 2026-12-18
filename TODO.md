@@ -167,7 +167,7 @@ Fleet Maintenance + Doctor/Tools/Audit/Config, and `Dockerfile` +
       subtle font and size as the footer user email; render it in crimson/red
       (with a hover tooltip showing both versions) whenever Aurora's version
       and Uplink's `/api/health` version diverge.
-- [ ] **Companion Tools Native Self-Updaters & Git Hyperlinks (`tools.rs`, `DoctorToolsPanel.svelte`):**
+- [x] **Companion Tools Native Self-Updaters & Git Hyperlinks (`tools.rs`, `DoctorToolsPanel.svelte`):**
       - Support native `hf update` (`POST /api/tools/hf/upgrade`, e.g. standalone
         `~/.hf-cli` installs in addition to `uv`/`pipx`) and `astrolabe update`
         (`POST /api/tools/astrolabe/upgrade`) directly from Aurora's Companion

@@ -100,8 +100,8 @@ test('mock companion tool upgrade endpoints match documented Uplink rejection an
 	const astrolabe = body.tools.find((t) => t.name === 'astrolabe');
 	assert.ok(astrolabe);
 	assert.equal(astrolabe.update_available, true);
-	assert.equal(astrolabe.upgradeable, false);
-	assert.ok(astrolabe.upgrade_hint?.includes('cargo install --locked'));
+	assert.equal(astrolabe.upgradeable, true);
+	assert.equal(astrolabe.upgrade_hint, undefined, 'native updater needs no manual hint');
 	// Without check_updates, unknown update fields are omitted like Uplink.
 	const plainRes = await handleMockApi(fakeEvent('GET', 'tools'), 'tools');
 	const plain = (await plainRes.json()) as { tools: { name: string }[] };
@@ -125,15 +125,22 @@ test('mock companion tool upgrade endpoints match documented Uplink rejection an
 	const after = (await afterRes.json()) as { tools: { name: string; update_available: boolean | null }[] };
 	assert.equal(after.tools.find((t) => t.name === 'hf')?.update_available, false);
 
-	// Non-upgradeable tool returns the documented 400 (matching Uplink's allowlist error).
+	// Astrolabe v0.1.2+ updates natively instead of invoking cargo.
 	const astroUpgrade = await handleMockApi(
 		fakeEvent('POST', 'tools/astrolabe/upgrade'),
 		'tools/astrolabe/upgrade'
 	);
-	assert.equal(astroUpgrade.status, 400);
-	const astroResult = (await astroUpgrade.json()) as { error: string };
-	assert.match(astroResult.error, /'\/home\/operator\/\.local\/bin\/astrolabe' is not a cargo-installed binary/);
-	assert.match(astroResult.error, /cargo install --locked --git/);
+	assert.equal(astroUpgrade.status, 200);
+	const astroResult = (await astroUpgrade.json()) as {
+		tool: string;
+		previous_version: string;
+		new_version: string;
+		output: string;
+	};
+	assert.equal(astroResult.tool, 'astrolabe');
+	assert.equal(astroResult.previous_version, 'astrolabe 0.1.6');
+	assert.equal(astroResult.new_version, 'astrolabe 0.1.7');
+	assert.match(astroResult.output, /Updated Astrolabe/);
 
 	// Starting an hf download blocks the hf upgrade with 409 until cancelled.
 	const started = await handleMockApi(

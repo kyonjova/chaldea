@@ -1467,6 +1467,7 @@ class MockCluster {
 						resolved_path: '/home/operator/.local/bin/flare',
 						version: 'flare 0.0.0',
 						check: 'none',
+						repo: 'NVIDIA/hyperflare-inference',
 						upgradeable: false
 					},
 					{
@@ -1477,19 +1478,14 @@ class MockCluster {
 						resolved_path: '/home/operator/.local/bin/astrolabe',
 						version: `astrolabe ${this.astrolabeVersion}`,
 						check: 'github_release',
+						repo: 'original-el8/astrolabe',
 						...(check
 							? {
 									latest: `v${this.astrolabeLatestVersion}`,
 									update_available: this.astrolabeVersion !== this.astrolabeLatestVersion
 								}
 							: {}),
-						upgradeable: false,
-						...(check && this.astrolabeVersion !== this.astrolabeLatestVersion
-							? {
-									upgrade_hint:
-										'cargo install --locked --git https://github.com/original-el8/astrolabe --force'
-								}
-							: {})
+						upgradeable: true
 					},
 					{
 						name: 'hf',
@@ -1499,6 +1495,7 @@ class MockCluster {
 						resolved_path: '/home/operator/.local/bin/hf',
 						version: `version: ${this.hfVersion}`,
 						check: 'pypi',
+						repo: 'huggingface/huggingface_hub',
 						...(check
 							? {
 									latest: this.hfLatestVersion,
@@ -1515,6 +1512,7 @@ class MockCluster {
 						resolved_path: '/home/operator/.local/bin/corona',
 						version: 'corona 0.1.1',
 						check: 'github_release',
+						repo: 'original-el8/corona',
 						...(check ? { latest: 'v0.1.1', update_available: false } : {}),
 						upgradeable: false
 					},
@@ -1526,6 +1524,7 @@ class MockCluster {
 						resolved_path: '/home/operator/.local/bin/orca-ide',
 						version: this.orcaVersion,
 						check: 'github_release',
+						repo: 'stablyai/orca',
 						...(check
 							? {
 									latest: `v${this.orcaLatestVersion}`,
@@ -1562,41 +1561,43 @@ class MockCluster {
 		}
 
 		const toolUpgradeMatch = subpath.match(/^tools\/(hf|astrolabe)\/upgrade$/);
-		if (toolUpgradeMatch && method === 'POST') {
-			const toolName = toolUpgradeMatch[1];
-			if (toolName === 'hf' && this.currentDl?.state === 'running' && this.currentDl.mode === 'hf') {
+			if (toolUpgradeMatch && method === 'POST') {
+				const toolName = toolUpgradeMatch[1];
+				if (toolName === 'hf' && this.currentDl?.state === 'running' && this.currentDl.mode === 'hf') {
 				return jsonRes(
 					{ error: 'cannot upgrade hf while an hf download is running; wait or cancel it first' },
-					409
-				);
+						409
+					);
+				}
+				const prev = toolName === 'astrolabe' ? this.astrolabeVersion : this.hfVersion;
+				const next = toolName === 'astrolabe' ? this.astrolabeLatestVersion : this.hfLatestVersion;
+				if (toolName === 'astrolabe') this.astrolabeVersion = next;
+				else this.hfVersion = next;
+				const versionPrefix = toolName === 'hf' ? 'version: ' : 'astrolabe ';
+				const prevVersion = `${versionPrefix}${prev}`;
+				const nextVersion = `${versionPrefix}${next}`;
+				this.pushAudit({
+					category: 'maintenance',
+					event: 'tool_upgraded',
+					tool: toolName,
+					key: 'operator',
+					previous_version: prevVersion,
+					new_version: nextVersion
+				});
+				return jsonRes({
+					tool: toolName,
+					previous_version: prevVersion,
+					new_version: nextVersion,
+					output:
+						toolName === 'astrolabe'
+							? prev === next
+								? `✓ Astrolabe v${prev} is already up to date (latest: v${next}).`
+								: `✓ Updated Astrolabe v${prev} -> v${next} (/home/operator/.local/bin/astrolabe)`
+							: prev === next
+								? `Resolved ${next} packages; nothing to upgrade.`
+								: `Resolved ${next} packages\nInstalled ${next}`
+				});
 			}
-			if (toolName === 'astrolabe') {
-				return jsonRes(
-					{
-						error:
-							"astrolabe at '/home/operator/.local/bin/astrolabe' is not a cargo-installed binary; upgrade manually with: cargo install --locked --git https://github.com/original-el8/astrolabe --force"
-					},
-					400
-				);
-			}
-			const prev = this.hfVersion;
-			const next = this.hfLatestVersion;
-			this.hfVersion = next;
-			this.pushAudit({
-				category: 'maintenance',
-				event: 'tool_upgraded',
-				tool: toolName,
-				key: 'operator',
-				previous_version: prev,
-				new_version: next
-			});
-			return jsonRes({
-				tool: toolName,
-				previous_version: `version: ${prev}`,
-				new_version: `version: ${next}`,
-				output: prev === next ? `Resolved ${next} packages; nothing to upgrade.` : `Resolved ${next} packages\nInstalled ${next}`
-			});
-		}
 
 		if (subpath === 'ups' && method === 'GET') {
 			return jsonRes({

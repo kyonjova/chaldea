@@ -13,6 +13,7 @@
 	import { apiPost, fetchJsonOrNull } from '$lib/api';
 	import StatusBadge from '$lib/components/StatusBadge.svelte';
 	import { cluster } from '$lib/stores/cluster.svelte';
+	import { toolRepoUrl } from '$lib/tools';
 	import type { DoctorReport, ToolStatus, ToolUpgradeResult } from '$lib/types';
 
 	// Doctor & Tools state
@@ -172,9 +173,23 @@
 
 				<div class="space-y-2">
 					{#each tools as tool (tool.name)}
+						{@const repoUrl = toolRepoUrl(tool.repo)}
 						<div class="rounded-xl p-3 text-xs" style="background: var(--c-bg)">
 							<div class="flex flex-wrap items-center justify-between gap-2">
-								<span class="font-mono text-sm font-bold" style="color: var(--c-text)">{tool.name}</span>
+								{#if repoUrl}
+									<a
+										href={repoUrl}
+										target="_blank"
+										rel="noopener noreferrer"
+										class="font-mono text-sm font-bold underline-offset-2 transition hover:underline"
+										style="color: var(--c-text)"
+										title="Open {tool.name} repository"
+									>
+										{tool.name}
+									</a>
+								{:else}
+									<span class="font-mono text-sm font-bold" style="color: var(--c-text)">{tool.name}</span>
+								{/if}
 								<div class="flex items-center gap-1.5">
 									{#if tool.update_available === true}
 										<StatusBadge tone="amber" size="xs" mono uppercase={false}>

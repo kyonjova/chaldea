@@ -466,7 +466,8 @@ pub struct ToolEntry {
     pub description: Option<String>,
     #[serde(default)]
     pub check: Option<ToolCheckKind>,
-    /// GitHub `owner/repo` when `check` is `github_release` or `github_commit`.
+    /// GitHub `owner/repo` for update checks (`github_release`/`github_commit`) and the
+    /// project hyperlink shown by Aurora.
     #[serde(default)]
     pub repo: Option<String>,
     /// PyPI package name when `check` is `pypi`.
