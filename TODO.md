@@ -174,6 +174,28 @@ browser cockpit; `chaldea top` is the terminal cockpit.
       `save_with_comments` distinguish validation errors from I/O failures (or
       return the parsed config) so the API validates only the rendered document
       while keeping `400` for bad config and `500` for write failures.
+- [ ] **Show already-configured settings during `chaldea init` and `chaldea doctor --fix`:**
+      before prompting to reconfigure or writing `uplink.toml`, detect and
+      clearly surface every existing non-default setting (`listen`/
+      `public_host`, `[tls]`, `[ups]`, `[[gateway_hook]]`, `[notify]`,
+      `[comfy]`, custom `[[service]]`/`[[tools]]`, path overrides, and other
+      configured options) so operators rerunning onboarding or helper sync see
+      what is already configured and can keep or explicitly overwrite it
+      instead of silently losing customized values; cover interactive,
+      `--yes`, `--force`, upgrade, and `doctor --fix` flows with tests.
+- [ ] **End-to-end `ntfy` configuration test:** extend the existing
+      `POST /api/notify/test` / Aurora "Send Test" path so it can test newly
+      entered or just-saved `[notify]` settings (not only the active
+      pre-restart runtime config) and expose a test-push action from
+      `chaldea init`, `chaldea config`, and `chaldea doctor`, with clear
+      success/failure diagnostics and audit logging.
+- [ ] **Apply saved settings from Aurora:** Aurora's Settings save currently
+      only writes `uplink.toml` and returns `restart_required: true` (the panel
+      tells the operator to run `chaldea restart`); add a safe restart/reload
+      path from that save flow—prompt or automatically restart/reload Uplink
+      after saving, reconnect the UI, confirm the new settings are live, and
+      verify newly saved `[notify]` settings with the test push.
+
 ### v1.2.0
 
 Shipped and approved after four review rounds. Release notes and upgrade
