@@ -357,15 +357,19 @@ export interface MetricsHistoryResponse extends LiveSample {
 export interface SavedGroupLaunch {
 	id: string;
 	running: boolean;
+	uptime_seconds?: number;
 	serving: boolean;
 	sleeping?: boolean;
 	sleep_level?: number | null;
+	active?: number | null;
+	pending?: number | null;
 	exit?: number | null;
 	ranks?: { rank: number; node: string }[];
 }
 
 export interface SavedGroup {
 	name: string;
+	saved?: boolean;
 	state: 'running' | 'stopped' | string;
 	model?: string | null;
 	core?: string | null;
@@ -402,9 +406,25 @@ export interface GroupCrash {
 	at: number;
 }
 
+export interface RetainedGroupRun {
+	id: string;
+	name: string;
+	node: string;
+	rank: number;
+	exit?: number | null;
+	model?: string | null;
+}
+
+export interface UnreachableNodeEntry {
+	node: string;
+	error?: string | null;
+}
+
 export interface GroupsResponse {
 	cluster?: string;
 	groups: SavedGroup[];
+	retained?: RetainedGroupRun[];
+	unreachable?: UnreachableNodeEntry[];
 	operation?: Operation | null;
 	last_crash?: GroupCrash | null;
 }
@@ -543,7 +563,7 @@ export interface OpenAiRouterStatus {
 	requests_total: number;
 	errors_total: number;
 	routes: OpenAiRouteEntry[];
-	hotswap?: OpenAiHotswapStatus | null;
+	hotswap: OpenAiHotswapStatus;
 }
 
 export interface GatewayStatusResponse {
@@ -1628,6 +1648,7 @@ export interface UplinkUpsStatus {
 	shutdown_in_seconds?: number | null;
 	shutdown_retry_in_seconds?: number | null;
 	restore_in_seconds?: number | null;
+	unload_in_flight?: boolean;
 	unloaded_for_outage: boolean;
 	shutdown_triggered: boolean;
 	unloaded_groups: string[];

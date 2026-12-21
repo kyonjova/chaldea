@@ -343,6 +343,8 @@ export function buildMockCatalogInventory() {
 		cold_storage: {
 			path: '/mnt/models',
 			is_network_fs: true,
+			disk_total_bytes: Math.round(18000 * GIB),
+			disk_free_bytes: Math.round(15750 * GIB),
 			items: [
 				{
 					dir_name: 'GLM-5.3-Flash-FLARE',
@@ -357,6 +359,9 @@ export function buildMockCatalogInventory() {
 		},
 		local_cores_dir: {
 			path: '/home/operator/hyperflare/flare-cores',
+			is_network_fs: false,
+			disk_total_bytes: Math.round(3700 * GIB),
+			disk_free_bytes: Math.round(2116 * GIB),
 			items: [
 				{
 					dir_name: 'DeepSeek-V4.1-Flash-1017-FLARE',
@@ -380,6 +385,14 @@ export function buildMockCatalogInventory() {
 				}
 			]
 		},
+		flare_core_cache: '/home/operator/.cache/flare/cores',
+		nodes: NODE_NAMES.map((name) => ({
+			name,
+			reachable: true,
+			disk_free: Math.round(2116 * GIB),
+			cache_bytes: Math.round(701 * GIB),
+			cores: []
+		})),
 		by_core: [
 			{
 				name: 'DeepSeek-V4.1-Flash-1017-FLARE',

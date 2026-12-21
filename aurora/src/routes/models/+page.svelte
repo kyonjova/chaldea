@@ -109,10 +109,8 @@
 
 	let hotswapAllowedSet = $derived(
 		new Set(
-			gateway?.openai?.enabled && gateway.openai.hotswap?.enabled
-				? (gateway.openai.hotswap.effective_allowed_groups ??
-					gateway.openai.hotswap.allowed_groups ??
-					[])
+			gateway?.openai?.enabled && gateway.openai.hotswap.enabled
+				? (gateway.openai.hotswap.effective_allowed_groups ?? gateway.openai.hotswap.allowed_groups)
 				: []
 		)
 	);
@@ -196,7 +194,7 @@
 	});
 
 	let gatewayPollNeeded = $derived(
-		Boolean(gateway?.openai?.enabled || (gateway?.openai?.hotswap?.idle_unload_minutes ?? 0) > 0)
+		Boolean(gateway?.openai?.enabled || (gateway?.openai?.hotswap.idle_unload_minutes ?? 0) > 0)
 	);
 
 	$effect(() => {
@@ -515,17 +513,17 @@
 	</div>
 
 	<!-- Unified OpenAI Router, Standalone Idle Unload & Gateway Sync Bar -->
-	{#if gateway && (gateway.openai?.enabled || (gateway.openai?.hotswap?.idle_unload_minutes_config ?? gateway.openai?.hotswap?.idle_unload_minutes ?? 0) > 0 || (gateway.openai?.hotswap?.idle_unload_minutes_override ?? null) !== null || gateway.hooks.length > 0)}
+	{#if gateway && (gateway.openai?.enabled || (gateway.openai?.hotswap.idle_unload_minutes_config ?? gateway.openai?.hotswap.idle_unload_minutes ?? 0) > 0 || (gateway.openai?.hotswap.idle_unload_minutes_override ?? null) !== null || gateway.hooks.length > 0)}
 		{@const oa = gateway.openai}
 		{@const endpointUrl = resolveOpenAiEndpoint(oa)}
 		{@const maxReplicas = Math.max(0, ...(oa?.routes.map((r) => r.replicas) ?? [0]))}
-		{@const idleUnloadMinutes = oa?.hotswap?.idle_unload_minutes ?? 0}
-		{@const idleUnloadConfig = oa?.hotswap?.idle_unload_minutes_config ?? idleUnloadMinutes}
-		{@const idleUnloadOverride = oa?.hotswap?.idle_unload_minutes_override ?? null}
+		{@const idleUnloadMinutes = oa?.hotswap.idle_unload_minutes ?? 0}
+		{@const idleUnloadConfig = oa?.hotswap.idle_unload_minutes_config ?? idleUnloadMinutes}
+		{@const idleUnloadOverride = oa?.hotswap.idle_unload_minutes_override ?? null}
 		{@const idleUnloadChoices = idleUnloadOptions(idleUnloadMinutes)}
-		{@const idleUnloadAction = oa?.hotswap?.idle_unload_action ?? 'stop'}
+		{@const idleUnloadAction = oa?.hotswap.idle_unload_action ?? 'stop'}
 		{@const idleReturnGroup =
-			oa?.enabled && oa.hotswap?.enabled ? oa.hotswap.idle_return_group : null}
+			oa?.enabled && oa.hotswap.enabled ? oa.hotswap.idle_return_group : null}
 		{@const failedHooks = gateway.hooks.filter(
 			(h) => h.enabled && h.last_ok === false && h.last_error
 		)}
@@ -583,7 +581,7 @@
 								{maxReplicas}× load-balanced
 							</span>
 						{/if}
-						{#if oa.hotswap?.enabled}
+						{#if oa.hotswap.enabled}
 							{@const effGroups = oa.hotswap.effective_allowed_groups ?? oa.hotswap.allowed_groups}
 							{@const allowedCount = effGroups.length}
 							{@const persistedCount = oa.hotswap.persisted_models_count ?? 0}
@@ -639,7 +637,7 @@
 							Idle Auto-Unload
 						</span>
 					{/if}
-					{#if oa?.hotswap}
+					{#if oa}
 						{@const idleEntries = Object.entries(oa.hotswap.group_idle_seconds ?? {})}
 						{@const idleTipParts = [
 							idleReturnGroup
@@ -1028,7 +1026,7 @@
 													? 'Loading'
 													: 'Stopped'}
 									</StatusBadge>
-									{#if !isRunning && gateway?.openai?.enabled && gateway.openai.hotswap?.enabled && (gateway.openai.hotswap.effective_allowed_groups ?? gateway.openai.hotswap.allowed_groups).includes(g.name)}
+									{#if !isRunning && gateway?.openai?.enabled && gateway.openai.hotswap.enabled && (gateway.openai.hotswap.effective_allowed_groups ?? gateway.openai.hotswap.allowed_groups).includes(g.name)}
 										<StatusBadge
 											tone="violet"
 											title="Listed as dormant on /v1/models and auto-loaded on demand"

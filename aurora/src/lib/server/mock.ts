@@ -54,7 +54,7 @@ import { normalizeSettingValue, type GatewayHookWriteRow } from '../settingsForm
 import auroraPackage from '../../../package.json' with { type: 'json' };
 import { buildCommandPreview } from './mock-command.ts';
 import { simulateMockJob, sleepCancelable } from './mock-simulation.ts';
-import { jsonRes, safeJson, sseRes } from './mock-http.ts';
+import { jsonRes, sseRes } from './mock-http.ts';
 import { buildMockIgnitionNodes, buildMockIgnitionPlacements } from './mock-ignition.ts';
 import { buildQuietHoursStatus } from './mock-quiet-hours.ts';
 
@@ -174,8 +174,10 @@ class MockCluster {
 	private opCancelRequested = false;
 	private opSubscribers = new Set<(ev: { event: 'state' | 'line'; data: unknown }) => void>();
 	private sampleSubscribers = new Set<(sample: LiveSample) => void>();
-	private logSubscribers = new Map<string, Set<(line: string) => void>>();
-	private logClosers = new Map<string, Set<() => void>>();
+	private logSubscribers = new Map<
+		string,
+		Set<{ push: (line: string) => void; close: () => void }>
+	>();
 	private quietHours: QuietHoursConfig = createInitialMockQuietHours();
 	private settingsValues: Record<string, unknown> = createInitialSettingsValues();
 	private configuredSettings = initialConfiguredSettingKeys();
@@ -726,6 +728,8 @@ class MockCluster {
 			window_seconds: windowSec,
 			groups,
 			nodes,
+			comfy: live.comfy,
+			services: live.services,
 			ups: {
 				live: live.ups?.live ?? null,
 				series: {
@@ -740,26 +744,33 @@ class MockCluster {
 	}
 
 	getGroupsPayload() {
+		const now = Date.now();
 		const groups: SavedGroup[] = this.customGroups.map((def) => {
 			const launch = this.running.get(def.name);
 			const latest = this.historyGroup.get(def.name)?.at(-1);
+			const active = launch ? (latest?.active ?? 0) : 0;
+			const pending = launch ? (latest?.pending ?? 0) : 0;
 			return {
 				name: def.name,
+				saved: true,
 				state: launch ? 'running' : 'stopped',
 				model: def.model,
 				core: def.core,
 				url: `http://192.0.2.10:${def.port}`,
 				nodes: def.nodes,
 				command: `flare orbit run ${def.core} --nodes ${def.nodes.join(',')} --name ${def.name} --persistent --port ${def.port}`,
-				active: launch ? (latest?.active ?? 0) : 0,
-				pending: launch ? (latest?.pending ?? 0) : 0,
+				active,
+				pending,
 				launch: launch
 					? {
 							id: launch.id,
 							running: true,
+							uptime_seconds: Math.max(1, Math.floor((now - launch.startedAt) / 1000)),
 							serving: launch.serving,
 							sleeping: launch.sleeping,
 							sleep_level: launch.sleepLevel,
+							active,
+							pending,
 							ranks: def.nodes.map((node, rank) => ({ rank, node }))
 						}
 					: null
@@ -769,6 +780,8 @@ class MockCluster {
 		return {
 			cluster: 'sparks-demo',
 			groups,
+			retained: [],
+			unreachable: [],
 			operation: this.currentOp,
 			last_crash: this.lastCrash
 		};
@@ -787,7 +800,6 @@ class MockCluster {
 			instance_id: this.instanceId,
 			tls: false,
 			flare: {
-				program: 'flare',
 				version: '0.0.0-mock',
 				orbit_backend: 'wire',
 				orbit_wire_available: true
@@ -796,8 +808,7 @@ class MockCluster {
 				alive: true,
 				last_sample_at: Date.now(),
 				samples: this.tick,
-				restarts: 0,
-				last_error: null
+				restarts: 0
 			}
 		};
 	}
@@ -816,7 +827,7 @@ class MockCluster {
 			if (launch) launch.logLines.push(line);
 			const subs = this.logSubscribers.get(this.currentOp.group);
 			if (subs) {
-				for (const s of subs) s(line);
+				for (const s of [...subs]) s.push(line);
 			}
 		}
 	}
@@ -915,7 +926,11 @@ class MockCluster {
 		return jsonRes({ operation: op, ...extraPayload }, 202);
 	}
 
-	async handle(event: RequestEvent, subpath: string): Promise<Response> {
+	async handle(
+		event: RequestEvent,
+		subpath: string,
+		reqBody: Record<string, unknown> = {}
+	): Promise<Response> {
 		const method = event.request.method;
 
 		if (subpath === 'health' && method === 'GET') {
@@ -1029,7 +1044,7 @@ class MockCluster {
 		// Demo helper endpoint (mock mode only): pin an active request on the running group so
 		// operators can test the 409 busy -> Drain / Force flow on demand
 		if (subpath === 'mock/busy' && method === 'POST') {
-			const body = (await safeJson(event.request)) as { group?: string; count?: number };
+			const body = reqBody as { group?: string; count?: number };
 			const target = body.group ? this.running.get(body.group) : [...this.running.values()][0];
 			if (target) {
 				target.forcedBusy = Math.max(0, Number(body.count ?? 0));
@@ -1040,15 +1055,14 @@ class MockCluster {
 		// Demo helper endpoint (mock mode only): close active group-log SSE streams so a reconnect
 		// exercises retained-output replay without restarting the mock server.
 		if (subpath === 'mock/logs/disconnect' && method === 'POST') {
-			const body = (await safeJson(event.request)) as { group?: string };
+			const body = reqBody as { group?: string };
 			let disconnected = 0;
-			for (const [group, closers] of this.logClosers) {
+			for (const [group, subscribers] of [...this.logSubscribers.entries()]) {
 				if (body.group && body.group !== group) continue;
-				for (const close of closers) {
-					close();
+				for (const subscriber of [...subscribers]) {
+					subscriber.close();
 					disconnected += 1;
 				}
-				closers.clear();
 			}
 			return jsonRes({ disconnected });
 		}
@@ -1056,21 +1070,21 @@ class MockCluster {
 		// Demo helper endpoint (mock mode only): append a fresh group-log line so the browser
 		// smoke test can prove live output becomes visible after a reconnect replay.
 		if (subpath === 'mock/logs/append' && method === 'POST') {
-			const body = (await safeJson(event.request)) as { group?: string; line?: string };
+			const body = reqBody as { group?: string; line?: string };
 			if (typeof body.group !== 'string' || typeof body.line !== 'string') {
 				return jsonRes({ error: 'group and line are required' }, 400);
 			}
 			const launch = this.running.get(body.group);
 			if (!launch) return jsonRes({ error: `group '${body.group}' is not running` }, 404);
 			launch.logLines.push(body.line);
-			for (const subscriber of this.logSubscribers.get(body.group) ?? []) {
-				subscriber(body.line);
+			for (const subscriber of [...(this.logSubscribers.get(body.group) ?? [])]) {
+				subscriber.push(body.line);
 			}
 			return jsonRes({ ok: true, lines: launch.logLines.length });
 		}
 
 		if (subpath === 'switch' && method === 'POST') {
-			const body = (await safeJson(event.request)) as {
+			const body = reqBody as {
 				to?: string;
 				force?: boolean;
 				drain?: boolean;
@@ -1150,7 +1164,7 @@ class MockCluster {
 				if (!this.running.has(groupName)) {
 					return jsonRes({ error: `group '${groupName}' is not running` }, 409);
 				}
-				const body = (await safeJson(event.request)) as { force?: boolean; drain?: boolean };
+				const body = reqBody as { force?: boolean; drain?: boolean };
 				const refused = this.checkBusy(groupName, Boolean(body.force), Boolean(body.drain));
 				if (refused) return refused;
 
@@ -1180,7 +1194,7 @@ class MockCluster {
 				if (launch.sleeping) {
 					return jsonRes({ error: `group '${groupName}' is already sleeping` }, 409);
 				}
-				const body = (await safeJson(event.request)) as {
+				const body = reqBody as {
 					level?: string | number | null;
 					timeout_seconds?: number;
 				};
@@ -1277,15 +1291,26 @@ class MockCluster {
 
 			if (action === 'logs' && method === 'GET') {
 				const encoder = new TextEncoder();
-				let cb: ((line: string) => void) | null = null;
-				let closeStream: (() => void) | null = null;
+				let closed = false;
+				let subscriber: { push: (line: string) => void; close: () => void } | null = null;
+				const unregister = () => {
+					closed = true;
+					if (!subscriber) return;
+					const set = this.logSubscribers.get(groupName);
+					if (set) {
+						set.delete(subscriber);
+						if (set.size === 0) this.logSubscribers.delete(groupName);
+					}
+					subscriber = null;
+				};
 				const stream = new ReadableStream({
 					start: (controller) => {
 						const push = (line: string) => {
+							if (closed) return;
 							try {
 								controller.enqueue(encoder.encode(`event: line\ndata: ${line}\n\n`));
 							} catch {
-								if (cb) this.logSubscribers.get(groupName)?.delete(cb);
+								unregister();
 							}
 						};
 						const launch = this.running.get(groupName);
@@ -1294,12 +1319,16 @@ class MockCluster {
 						)) {
 							push(line);
 						}
-						cb = push;
-						closeStream = () => {
-							try {
-								controller.close();
-							} catch {
-								// Already closed.
+						if (closed) return;
+						subscriber = {
+							push,
+							close: () => {
+								unregister();
+								try {
+									controller.close();
+								} catch {
+									// Already closed.
+								}
 							}
 						};
 						let set = this.logSubscribers.get(groupName);
@@ -1307,17 +1336,10 @@ class MockCluster {
 							set = new Set();
 							this.logSubscribers.set(groupName, set);
 						}
-						set.add(push);
-						let closers = this.logClosers.get(groupName);
-						if (!closers) {
-							closers = new Set();
-							this.logClosers.set(groupName, closers);
-						}
-						closers.add(closeStream);
+						set.add(subscriber);
 					},
 					cancel: () => {
-						if (cb) this.logSubscribers.get(groupName)?.delete(cb);
-						if (closeStream) this.logClosers.get(groupName)?.delete(closeStream);
+						unregister();
 					}
 				});
 				return sseRes(stream);
@@ -1329,7 +1351,7 @@ class MockCluster {
 		}
 
 		if (subpath === 'services' && method === 'POST') {
-			const body = (await safeJson(event.request)) as Record<string, unknown>;
+			const body = reqBody;
 			const id = String(body.id ?? '').trim();
 			const name = String(body.name ?? '').trim();
 			const driver = String(body.driver ?? '').trim();
@@ -1521,18 +1543,18 @@ class MockCluster {
 		}
 
 		if (subpath === 'comfy/start' && method === 'POST') {
-			return this.handle(event, 'services/comfy/start');
+			return this.handle(event, 'services/comfy/start', reqBody);
 		}
 		if (subpath === 'comfy/stop' && method === 'POST') {
-			return this.handle(event, 'services/comfy/stop');
+			return this.handle(event, 'services/comfy/stop', reqBody);
 		}
 		if (subpath === 'comfy/logs' && method === 'GET') {
-			return this.handle(event, 'services/comfy/logs');
+			return this.handle(event, 'services/comfy/logs', reqBody);
 		}
 
 		if (subpath.startsWith('full/') && method === 'POST') {
 			const act = subpath.slice('full/'.length);
-			const body = (await safeJson(event.request)) as {
+			const body = reqBody as {
 				group?: string;
 				force?: boolean;
 				drain?: boolean;
@@ -1616,7 +1638,7 @@ class MockCluster {
 			if (this.currentBench?.state === 'running') {
 				return jsonRes({ error: 'a benchmark is already running' }, 409);
 			}
-			const body = (await safeJson(event.request)) as {
+			const body = reqBody as {
 				group?: string;
 				profile?: string;
 				suites?: string[];
@@ -1759,7 +1781,7 @@ class MockCluster {
 		}
 
 		if (subpath === 'doctor/fabric' && method === 'POST') {
-			const body = (await safeJson(event.request)) as { mode?: unknown };
+			const body = reqBody as { mode?: unknown };
 			if (body.mode !== undefined && typeof body.mode !== 'string') {
 				return jsonRes({ error: 'mode must be a string' }, 400);
 			}
@@ -1929,6 +1951,8 @@ class MockCluster {
 				on_line: true,
 				on_battery: false,
 				low_battery: false,
+				charging: false,
+				discharging: false,
 				battery_charge: 100,
 				battery_runtime_secs: 11425,
 				load_pct: this.running.size > 0 ? 42 : 7,
@@ -1940,7 +1964,9 @@ class MockCluster {
 				on_battery_since: null,
 				on_battery_seconds: null,
 				shutdown_in_seconds: null,
+				shutdown_retry_in_seconds: null,
 				restore_in_seconds: null,
+				unload_in_flight: false,
 				unloaded_for_outage: false,
 				shutdown_triggered: false,
 				unloaded_groups: [],
@@ -1976,7 +2002,7 @@ class MockCluster {
 		}
 
 		if (subpath === 'quiet-hours' && method === 'POST') {
-			const body = (await safeJson(event.request)) as Partial<QuietHoursConfig>;
+			const body = reqBody as Partial<QuietHoursConfig>;
 			const startTime = String(body.start_time ?? this.quietHours.start_time);
 			const endTime = String(body.end_time ?? this.quietHours.end_time);
 			const hhmmRe = /^([01]\d|2[0-3]):[0-5]\d$/;
@@ -2055,7 +2081,7 @@ class MockCluster {
 		}
 
 		if (subpath === 'quiet-hours/snooze' && method === 'POST') {
-			const body = (await safeJson(event.request)) as { action?: string };
+			const body = reqBody as { action?: string };
 			const action = body.action ?? 'skip_next';
 			if (action === 'clear') {
 				this.quietHoursSnoozedWindow = null;
@@ -2248,7 +2274,7 @@ class MockCluster {
 		}
 
 		if (subpath === 'settings' && method === 'POST') {
-			const body = (await safeJson(event.request)) as { changes?: Record<string, unknown> };
+			const body = reqBody as { changes?: Record<string, unknown> };
 			if (!body.changes || typeof body.changes !== 'object' || Array.isArray(body.changes)) {
 				return jsonRes({ error: 'changes must be an object of setting key to value' }, 400);
 			}
@@ -2315,7 +2341,7 @@ class MockCluster {
 		}
 
 		if (subpath === 'settings/notify/test' && method === 'POST') {
-			const rawBody = (await safeJson(event.request)) as Record<string, unknown>;
+			const rawBody = reqBody;
 			const allowedKeys = new Set([
 				'source',
 				'ntfy_url',
@@ -2429,7 +2455,7 @@ class MockCluster {
 		}
 
 		if (subpath === 'system/restart' && method === 'POST') {
-			const rawBody = (await safeJson(event.request)) as Record<string, unknown>;
+			const rawBody = reqBody;
 			for (const key of Object.keys(rawBody)) {
 				if (key !== 'force') {
 					return jsonRes({ error: `unknown field '${key}'` }, 400);
@@ -2565,6 +2591,7 @@ class MockCluster {
 						method: 'POST',
 						payload: 'chaldea',
 						has_token: true,
+						header_envs: {},
 						timeout_seconds: 10,
 						last_event: 'models_changed',
 						last_run_at: Date.now() - 45_000,
@@ -2666,7 +2693,7 @@ class MockCluster {
 		}
 
 		if (subpath === 'gateway/idle-unload' && method === 'POST') {
-			const body = (await safeJson(event.request)) as Record<string, unknown>;
+			const body = reqBody;
 			const allowedKeys = new Set(['idle_unload_minutes', 'reset']);
 			if (Object.keys(body).some((key) => !allowedKeys.has(key))) {
 				return jsonRes({ error: 'unknown field' }, 400);
@@ -2785,14 +2812,14 @@ class MockCluster {
 		}
 
 		if (subpath === 'groups/build-command' && method === 'POST') {
-			const spec = (await safeJson(event.request)) as unknown as OrbitRunSpec;
+			const spec = reqBody as unknown as OrbitRunSpec;
 			const built = buildCommandPreview(spec);
 			if ('error' in built) return jsonRes(built, 400);
 			return jsonRes(built);
 		}
 
 		if (subpath === 'groups/launch' && method === 'POST') {
-			const spec = (await safeJson(event.request)) as unknown as OrbitRunSpec;
+			const spec = reqBody as unknown as OrbitRunSpec;
 			const built = buildCommandPreview(spec);
 			if ('error' in built) return jsonRes(built, 400);
 			if (spec.dry_run) {
@@ -2848,7 +2875,7 @@ class MockCluster {
 		}
 
 		if (subpath === 'cores/relocate' && method === 'POST') {
-			const body = (await safeJson(event.request)) as {
+			const body = reqBody as {
 				dir_name?: string;
 				destination?: string;
 				target_node?: string;
@@ -2973,7 +3000,7 @@ class MockCluster {
 		}
 
 		if (subpath === 'catalog/ignition/validate' && method === 'POST') {
-			const body = (await safeJson(event.request)) as { model?: string; revision?: string };
+			const body = reqBody as { model?: string; revision?: string };
 			const query = (body.model ?? '').trim();
 			if (!query) return jsonRes({ error: 'model is required' }, 400);
 			const catalog = buildMockCatalogRecipes();
@@ -3129,7 +3156,7 @@ class MockCluster {
 		}
 
 		if (subpath === 'catalog/ignition/build' && method === 'POST') {
-			const body = (await safeJson(event.request)) as {
+			const body = reqBody as {
 				node?: string;
 				nodes?: string[];
 				tp_size?: number;
@@ -3342,7 +3369,7 @@ class MockCluster {
 		}
 
 		if (subpath === 'catalog/ignition/cancel' && method === 'POST') {
-			const body = (await safeJson(event.request)) as { job_id?: number };
+			const body = reqBody as { job_id?: number };
 			if (body.job_id != null) {
 				const target = this.activeIgns.get(body.job_id);
 				if (!target || target.state !== 'running') {
@@ -3477,7 +3504,7 @@ class MockCluster {
 			if (this.currentDl?.state === 'running') {
 				return jsonRes({ error: 'a download is already in progress' }, 409);
 			}
-			const body = (await safeJson(event.request)) as {
+			const body = reqBody as {
 				repository?: string;
 				revision?: string;
 				mode?: string;
@@ -3543,7 +3570,7 @@ class MockCluster {
 		}
 
 		if (subpath === 'models/delete' && method === 'POST') {
-			const body = (await safeJson(event.request)) as {
+			const body = reqBody as {
 				dir_name?: string;
 				target?: string;
 				confirm?: boolean;
@@ -3617,7 +3644,7 @@ class MockCluster {
 					409
 				);
 			}
-			const body = (await safeJson(event.request)) as { force?: boolean };
+			const body = reqBody as { force?: boolean };
 			if (this.running.size > 0 && !body.force) {
 				return jsonRes(
 					{ error: 'stop serving Flare models before upgrading, or pass force=true' },
@@ -3715,7 +3742,7 @@ class MockCluster {
 					409
 				);
 			}
-			const body = (await safeJson(event.request)) as { nodes?: string[]; force?: boolean };
+			const body = reqBody as { nodes?: string[]; force?: boolean };
 			if (this.running.size > 0 && !body.force) {
 				return jsonRes(
 					{ error: `stop serving Flare models before ${action}, or pass force=true` },
@@ -3911,7 +3938,7 @@ class MockCluster {
 		}
 
 		if (subpath === 'flare-update/config' && method === 'POST') {
-			const body = (await safeJson(event.request)) as Partial<FlareUpdateSettings>;
+			const body = reqBody as Partial<FlareUpdateSettings>;
 			const next: FlareUpdateSettings = {
 				enabled: Boolean(body.enabled ?? this.flareUpdateConfig.enabled),
 				core_dir: String(body.core_dir ?? this.flareUpdateConfig.core_dir).trim(),
@@ -3964,7 +3991,7 @@ class MockCluster {
 		}
 
 		if (subpath === 'flare-update/verify' && method === 'POST') {
-			const body = (await safeJson(event.request)) as {
+			const body = reqBody as {
 				check_remote?: boolean;
 				core_repo_url?: string;
 				core_branch?: string;
@@ -4041,7 +4068,7 @@ class MockCluster {
 		}
 
 		if (subpath === 'flare-update/start' && method === 'POST') {
-			const body = (await safeJson(event.request)) as {
+			const body = reqBody as {
 				core_repo_url?: string;
 				core_branch?: string;
 				recipes_branch?: string;
@@ -4271,7 +4298,7 @@ class MockCluster {
 			});
 		}
 		if (subpath === 'cores/push' && method === 'POST') {
-			const body = (await safeJson(event.request)) as { core?: string; nodes?: string[] };
+			const body = reqBody as { core?: string; nodes?: string[] };
 			const targetCore = String(body.core ?? '').trim() || 'custom-core';
 			const targetNodes =
 				Array.isArray(body.nodes) && body.nodes.length > 0 ? body.nodes : ['spark-0'];
@@ -4293,7 +4320,7 @@ class MockCluster {
 			return jsonRes({ job }, 202);
 		}
 		if (subpath === 'cores/remove' && method === 'POST') {
-			const body = (await safeJson(event.request)) as {
+			const body = reqBody as {
 				spec?: string;
 				nodes?: string[];
 				dry_run?: boolean;
@@ -4315,7 +4342,7 @@ class MockCluster {
 			return jsonRes({ ok: true, removed: body.spec ?? '', targets });
 		}
 		if (subpath === 'cores/gc' && method === 'POST') {
-			const body = (await safeJson(event.request)) as {
+			const body = reqBody as {
 				nodes?: string[];
 				prune?: boolean;
 				downloads?: boolean;
@@ -4896,15 +4923,21 @@ export function setMockCrashForTests(crash: GroupCrash | null) {
 }
 
 export async function handleMockApi(event: RequestEvent, subpath: string): Promise<Response> {
+	let parsedBody: Record<string, unknown> = {};
 	if (event.request.method !== 'GET' && event.request.method !== 'HEAD') {
-		const text = await event.request.clone().text();
+		const text = await event.request.text();
 		if (text.trim()) {
 			try {
-				JSON.parse(text);
+				const parsed: unknown = JSON.parse(text);
+				if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+					parsedBody = parsed as Record<string, unknown>;
+				} else {
+					return jsonRes({ error: 'invalid JSON request body' }, 400);
+				}
 			} catch {
 				return jsonRes({ error: 'invalid JSON request body' }, 400);
 			}
 		}
 	}
-	return getMock().handle(event, subpath);
+	return getMock().handle(event, subpath, parsedBody);
 }
