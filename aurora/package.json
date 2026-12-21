@@ -17,7 +17,7 @@
     "format:check": "prettier --check src e2e"
   },
   "dependencies": {
-    "@lucide/svelte": "^0.511.0",
+    "@lucide/svelte": "^1.94.0",
     "uplot": "^1.6.32"
   },
   "devDependencies": {
