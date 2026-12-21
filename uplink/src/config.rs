@@ -978,6 +978,9 @@ pub struct OpenAiHotswapConfig {
     /// nodes, level 1 on discrete GPUs), `1`, or `2`.
     #[serde(default)]
     pub idle_unload_sleep_level: SleepLevel,
+    /// Opt-in Uplink-managed wake before routing inference requests to a sleeping group via
+    /// `flare orbit wake` [default: `false`].
+    pub wake_sleeping_groups: bool,
     /// Optional cap on simultaneously loaded Flare groups when hotswap is enabled (`0` = unlimited /
     /// topology-overlap eviction only) [default: `0`]. When positive, least-recently-used idle
     /// groups are drained and stopped before loading a new target group.
@@ -1128,6 +1131,10 @@ impl OpenAiHotswapConfig {
             serde_json::json!(self.idle_unload_sleep_level),
         );
         map.insert(
+            "wake_sleeping_groups".into(),
+            serde_json::json!(self.wake_sleeping_groups),
+        );
+        map.insert(
             "max_loaded_groups".into(),
             serde_json::json!(self.max_loaded_groups),
         );
@@ -1152,6 +1159,7 @@ impl Default for OpenAiHotswapConfig {
             idle_unload_minutes: 0,
             idle_unload_action: IdleUnloadAction::Stop,
             idle_unload_sleep_level: SleepLevel::Auto,
+            wake_sleeping_groups: false,
             max_loaded_groups: 0,
         }
     }

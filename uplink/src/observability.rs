@@ -573,6 +573,9 @@ impl SelfMetricsSnapshot {
             ("idle_return", hc.idle_returns),
             ("idle_unload", hc.idle_unloads),
             ("lru_evict", hc.lru_evictions),
+            ("wake_succeeded", hc.wakes_succeeded),
+            ("wake_failed", hc.wakes_failed),
+            ("wake_coalesced", hc.wakes_coalesced),
         ] {
             let _ = writeln!(
                 out,
@@ -688,6 +691,9 @@ impl SelfMetricsSnapshot {
                     "idle_returns": self.live.openai_hotswaps.idle_returns,
                     "idle_unloads": self.live.openai_hotswaps.idle_unloads,
                     "lru_evictions": self.live.openai_hotswaps.lru_evictions,
+                    "wakes_succeeded": self.live.openai_hotswaps.wakes_succeeded,
+                    "wakes_failed": self.live.openai_hotswaps.wakes_failed,
+                    "wakes_coalesced": self.live.openai_hotswaps.wakes_coalesced,
                 },
             },
             "api_keys": {
@@ -1667,6 +1673,9 @@ mod tests {
                 idle_returns: 1,
                 idle_unloads: 2,
                 lru_evictions: 1,
+                wakes_succeeded: 2,
+                wakes_failed: 1,
+                wakes_coalesced: 4,
             },
             api_keys_configured: 4,
             api_keys_active: 3,
@@ -1696,12 +1705,18 @@ mod tests {
         assert!(prom.contains("chaldea_openai_hotswaps_total{outcome=\"succeeded\"} 4"));
         assert!(prom.contains("chaldea_openai_hotswaps_total{outcome=\"coalesced\"} 3"));
         assert!(prom.contains("chaldea_openai_hotswaps_total{outcome=\"idle_return\"} 1"));
+        assert!(prom.contains("chaldea_openai_hotswaps_total{outcome=\"wake_succeeded\"} 2"));
+        assert!(prom.contains("chaldea_openai_hotswaps_total{outcome=\"wake_failed\"} 1"));
+        assert!(prom.contains("chaldea_openai_hotswaps_total{outcome=\"wake_coalesced\"} 4"));
 
         let js = snap.to_json();
         assert_eq!(js["http"]["auth_failures"]["unauthorized"], 1);
         assert_eq!(js["http"]["auth_failures"]["forbidden"], 1);
         assert_eq!(js["openai"]["requests_total"], 42);
         assert_eq!(js["openai"]["hotswaps"]["succeeded"], 4);
+        assert_eq!(js["openai"]["hotswaps"]["wakes_succeeded"], 2);
+        assert_eq!(js["openai"]["hotswaps"]["wakes_failed"], 1);
+        assert_eq!(js["openai"]["hotswaps"]["wakes_coalesced"], 4);
         assert_eq!(js["api_keys"]["active"], 3);
     }
 

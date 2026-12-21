@@ -955,6 +955,7 @@ mod tests {
             model_meta: None,
             active_requests: 0,
             pending_requests: 0,
+            sleeping: false,
         }
     }
 

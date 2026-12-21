@@ -216,6 +216,34 @@ pub(super) fn scan_multipart_model_fields(
     body: &[u8],
     boundary: &str,
 ) -> Result<MultipartScan, &'static str> {
+    scan_multipart_field(body, boundary, "model")
+}
+
+/// Peek a non-file UTF-8 text form field from a `multipart/form-data` request body without
+/// mutating the body. Returns `None` if the request is not multipart, lacks a valid boundary,
+/// or does not contain a valid non-empty value for `field_name`.
+pub(super) fn extract_multipart_field(
+    headers: &HeaderMap,
+    body: &[u8],
+    field_name: &str,
+) -> Option<String> {
+    if !is_multipart_form_data(headers) {
+        return None;
+    }
+    let boundary = headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .and_then(extract_multipart_boundary)?;
+    scan_multipart_field(body, &boundary, field_name)
+        .ok()
+        .and_then(|scan| scan.model)
+}
+
+fn scan_multipart_field(
+    body: &[u8],
+    boundary: &str,
+    field_name: &str,
+) -> Result<MultipartScan, &'static str> {
     let delim = format!("--{boundary}");
     let delim_bytes = delim.as_bytes();
 
@@ -289,7 +317,7 @@ pub(super) fn scan_multipart_model_fields(
         };
 
         let headers_bytes = &body[headers_start..headers_end];
-        if parse_disposition_field_name(headers_bytes).as_deref() == Some("model") {
+        if parse_disposition_field_name(headers_bytes).as_deref() == Some(field_name) {
             let raw_val = std::str::from_utf8(&body[body_start..body_end])
                 .map_err(|_| "Multipart 'model' field must be valid UTF-8")?;
             let trimmed = raw_val.trim();

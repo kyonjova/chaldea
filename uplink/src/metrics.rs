@@ -258,6 +258,8 @@ pub struct ActiveModelEndpoint {
     pub model_meta: Option<crate::prom::ModelMetadata>,
     pub active_requests: u64,
     pub pending_requests: u64,
+    #[serde(skip_serializing)]
+    pub sleeping: bool,
 }
 
 /// A serving group that stopped running (used to detect unexpected exits / OOM kills).
@@ -737,8 +739,15 @@ impl Inner {
             let (sleeping, sleep_level) = rank_zero
                 .map(|group| (group.sleeping, group.sleep_level))
                 .unwrap_or((any.sleeping, any.sleep_level));
+            let was_sleeping = history.sleeping;
             history.sleeping = sleeping;
             history.sleep_level = sleep_level;
+            if was_sleeping
+                && !sleeping
+                && let Some(detail) = history.detail.as_mut()
+            {
+                detail.sleeping = false;
+            }
             if let Some(rz) = rank_zero {
                 history.model = rz.model.clone().or_else(|| any.model.clone());
                 history.clear_stale_meta_if_model_changed();
@@ -1198,6 +1207,19 @@ impl Store {
         }
     }
 
+    /// Clear cached sleeping flags for `group` after an explicit `flare orbit wake` succeeds so
+    /// subsequent router requests immediately observe the awake state even before the next scrape.
+    pub fn clear_group_sleeping(&self, group: &str) {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(history) = inner.groups.get_mut(group) {
+            history.sleeping = false;
+            history.sleep_level = None;
+            if let Some(detail) = history.detail.as_mut() {
+                detail.sleeping = false;
+            }
+        }
+    }
+
     /// Per-group runtime activity snapshot for every currently running group.
     pub fn running_groups_activity(&self) -> Vec<RunningGroupActivity> {
         let now_inst = Instant::now();
@@ -1583,6 +1605,7 @@ impl Store {
                     model_meta,
                     active_requests,
                     pending_requests,
+                    sleeping: group.is_sleeping(),
                 }
             })
             .collect();

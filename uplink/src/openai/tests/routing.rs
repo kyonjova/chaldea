@@ -1118,6 +1118,7 @@ async fn serves_diffusion_and_omni_model_info_images_json_sse_and_multipart_edit
         max_model_len: None,
         model_meta: None,
         load: 0,
+        sleeping: false,
         source: "flare",
     };
     let rich = RouteTarget {
@@ -1133,6 +1134,7 @@ async fn serves_diffusion_and_omni_model_info_images_json_sse_and_multipart_edit
             ..ModelMetadata::default()
         }),
         load: 0,
+        sleeping: false,
         source: "flare",
     };
     let info_ab = build_model_info_object("FLUX.2-klein", &[&bare, &rich], false);
@@ -1710,6 +1712,7 @@ fn active_model_alias_prefers_text_llm_metadata_over_concurrent_media_model() {
                 ..Default::default()
             }),
             load: 0,
+            sleeping: false,
             source: "flare",
         },
         RouteTarget {
@@ -1724,6 +1727,7 @@ fn active_model_alias_prefers_text_llm_metadata_over_concurrent_media_model() {
                 ..Default::default()
             }),
             load: 1,
+            sleeping: false,
             source: "flare",
         },
     ];

@@ -41,6 +41,7 @@ mod idle_override;
 mod models;
 mod multipart;
 mod proxy;
+mod responses;
 #[cfg(test)]
 mod tests;
 mod videos;
@@ -52,8 +53,9 @@ pub use self::models::configured_key_count;
 use self::audio::{create_audio_voice, delete_audio_voice, list_audio_voices};
 
 use self::hotswap::{
-    DormantHotswapEntry, HotswapCaller, HotswapPolicy, collect_dormant_hotswap_entries,
-    ensure_hotswapped_group, resolve_policy_warm,
+    DormantHotswapEntry, HotswapCaller, HotswapPolicy, WakeCoordinator,
+    collect_dormant_hotswap_entries, ensure_group_awake, ensure_hotswapped_group,
+    resolve_policy_warm,
 };
 #[cfg(test)]
 use self::hotswap::{
@@ -73,6 +75,9 @@ use self::multipart::{
 use self::proxy::proxy_v1_post;
 #[cfg(test)]
 use self::proxy::{parse_upstream_http_url, rank_targets, upstream_request_target};
+use self::responses::{
+    ResponseAffinityRegistry, create_response, delete_response, retrieve_response,
+};
 use self::videos::{
     VideoJobRegistry, delete_video, finish_video_create_response, list_videos, retrieve_video,
     stream_video_content,
@@ -127,6 +132,9 @@ pub struct HotswapCounters {
     pub idle_returns: u64,
     pub idle_unloads: u64,
     pub lru_evictions: u64,
+    pub wakes_succeeded: u64,
+    pub wakes_failed: u64,
+    pub wakes_coalesced: u64,
 }
 
 struct OrbitAddrCache {
@@ -146,6 +154,10 @@ pub struct OpenAiRouterState {
     inflight_by_group: Mutex<HashMap<String, Arc<AtomicU64>>>,
     /// Sticky mapping from async `/v1/videos` job IDs to owning rank-0 endpoints.
     video_jobs: VideoJobRegistry,
+    /// Bounded affinity map from stateful `/v1/responses` IDs to owning rank-0 endpoints.
+    responses: Arc<ResponseAffinityRegistry>,
+    /// Single-flight per-group wake coordinator for `[openai.hotswap].wake_sleeping_groups`.
+    wake_coordinator: WakeCoordinator,
     /// Single-flight on-demand hotswap slot (never locked across `.await`).
     in_flight_swap: Arc<Mutex<Option<InFlightSwap>>>,
     /// Most recent completed hotswap (for `min_dwell_seconds` anti-thrash cooldown & `/api/gateway`).
@@ -161,6 +173,9 @@ pub struct OpenAiRouterState {
     idle_returns_total: AtomicU64,
     idle_unloads_total: AtomicU64,
     lru_evictions_total: AtomicU64,
+    wakes_succeeded: AtomicU64,
+    wakes_failed: AtomicU64,
+    wakes_coalesced: AtomicU64,
 }
 
 impl Default for OpenAiRouterState {
@@ -176,6 +191,8 @@ impl Default for OpenAiRouterState {
             }),
             inflight_by_group: Mutex::new(HashMap::new()),
             video_jobs: VideoJobRegistry::default(),
+            responses: Arc::new(ResponseAffinityRegistry::default()),
+            wake_coordinator: WakeCoordinator::default(),
             in_flight_swap: Arc::new(Mutex::new(None)),
             last_swap: Arc::new(Mutex::new(None)),
             last_activity_ms: Arc::new(AtomicU64::new(now_millis())),
@@ -188,6 +205,9 @@ impl Default for OpenAiRouterState {
             idle_returns_total: AtomicU64::new(0),
             idle_unloads_total: AtomicU64::new(0),
             lru_evictions_total: AtomicU64::new(0),
+            wakes_succeeded: AtomicU64::new(0),
+            wakes_failed: AtomicU64::new(0),
+            wakes_coalesced: AtomicU64::new(0),
         }
     }
 }
@@ -214,6 +234,9 @@ impl OpenAiRouterState {
             idle_returns: self.idle_returns_total.load(Ordering::Relaxed),
             idle_unloads: self.idle_unloads_total.load(Ordering::Relaxed),
             lru_evictions: self.lru_evictions_total.load(Ordering::Relaxed),
+            wakes_succeeded: self.wakes_succeeded.load(Ordering::Relaxed),
+            wakes_failed: self.wakes_failed.load(Ordering::Relaxed),
+            wakes_coalesced: self.wakes_coalesced.load(Ordering::Relaxed),
         }
     }
 
@@ -235,7 +258,8 @@ impl OpenAiRouterState {
             .in_flight_swap
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .is_some();
+            .is_some()
+            || self.wake_coordinator.has_in_flight();
         (
             per_group
                 .max(streams)
@@ -313,6 +337,7 @@ struct RouteTarget {
     max_model_len: Option<u64>,
     model_meta: Option<ModelMetadata>,
     load: u64,
+    sleeping: bool,
     source: &'static str,
 }
 
@@ -329,6 +354,7 @@ fn collect_targets(app: &App) -> Vec<RouteTarget> {
             max_model_len: ep.max_model_len,
             model_meta: ep.model_meta,
             load: metrics_load.max(local_inflight),
+            sleeping: ep.sleeping,
             source: "flare",
         });
     }
@@ -350,6 +376,7 @@ fn collect_targets(app: &App) -> Vec<RouteTarget> {
                     max_model_len: None,
                     model_meta: None,
                     load: metrics_load.max(local_inflight),
+                    sleeping: false,
                     source: "service",
                 });
             }
@@ -520,6 +547,9 @@ impl OpenAiRouterState {
                 "idle_returns": hc.idle_returns,
                 "idle_unloads": hc.idle_unloads,
                 "lru_evictions": hc.lru_evictions,
+                "wakes_succeeded": hc.wakes_succeeded,
+                "wakes_failed": hc.wakes_failed,
+                "wakes_coalesced": hc.wakes_coalesced,
             }),
         );
         json!({
@@ -555,7 +585,11 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/v1/chat/completions", post(proxy_v1_post))
         .route("/v1/completions", post(proxy_v1_post))
         .route("/v1/embeddings", post(proxy_v1_post))
-        .route("/v1/responses", post(proxy_v1_post))
+        .route("/v1/responses", post(create_response))
+        .route(
+            "/v1/responses/{id}",
+            get(retrieve_response).delete(delete_response),
+        )
         .route("/v1/messages", post(proxy_v1_post))
         .route("/v1/images/generations", post(proxy_v1_post))
         .route("/v1/images/edits", post(proxy_v1_post))

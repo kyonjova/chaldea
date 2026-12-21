@@ -99,6 +99,7 @@ fn seed_serving_group(
 mod audio;
 mod hotswap;
 mod idle;
+mod responses;
 mod routing;
 mod tokenize;
 mod videos;

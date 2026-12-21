@@ -344,6 +344,14 @@
 				},
 				{
 					"configured": false,
+					"help": "Automatically wake sleeping groups via flare orbit wake before routing inference requests.",
+					"key": "openai.hotswap.wake_sleeping_groups",
+					"kind": "bool",
+					"label": "Wake sleeping groups on request",
+					"value": false
+				},
+				{
+					"configured": false,
 					"help": "Zero means unlimited (topology-overlap eviction only).",
 					"key": "openai.hotswap.max_loaded_groups",
 					"kind": "int",

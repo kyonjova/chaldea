@@ -4,9 +4,11 @@ fn order_by_load<'a>(matches: Vec<&'a RouteTarget>, rr: &AtomicUsize) -> Vec<&'a
     if matches.len() <= 1 {
         return matches;
     }
-    let mut by_load: BTreeMap<u64, Vec<&RouteTarget>> = BTreeMap::new();
+    // Prefer awake (`sleeping == false`) replicas strictly ahead of sleeping replicas so an awake
+    // peer serves immediately without triggering an unnecessary wake.
+    let mut by_load: BTreeMap<(bool, u64), Vec<&RouteTarget>> = BTreeMap::new();
     for t in matches {
-        by_load.entry(t.load).or_default().push(t);
+        by_load.entry((t.sleeping, t.load)).or_default().push(t);
     }
     let tick = rr.fetch_add(1, Ordering::Relaxed);
     let mut ordered = Vec::new();
@@ -51,7 +53,7 @@ pub(super) fn rank_targets<'a>(
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum RouteKind {
+pub(super) enum RouteKind {
     Chat,
     Image,
     VideoCreate,
@@ -106,7 +108,7 @@ impl RouteKind {
 
 /// Rank currently serving targets for `active_model_alias`, preferring targets matching the
 /// requested endpoint modality (image/video/text) when mixed models are loaded simultaneously.
-fn rank_active_alias_targets<'a>(
+pub(super) fn rank_active_alias_targets<'a>(
     targets: &'a [RouteTarget],
     route_kind: RouteKind,
     rr: &AtomicUsize,
@@ -177,6 +179,7 @@ fn is_hop_by_hop_or_stripped(name: &str) -> bool {
             | "expect"
             | "authorization"
             | "x-api-key"
+            | "x-chaldea-model"
     )
 }
 
@@ -566,62 +569,42 @@ pub(super) async fn proxy_v1_post(
         );
     }
 
-    let connect_timeout =
-        Duration::from_secs(app.config.openai.connect_timeout_seconds.clamp(1, 60));
-    let mut connected: Option<(&RouteTarget, TcpStream, String, u16, String, InflightGuard)> = None;
-    let mut last_connect_err: Option<(StatusCode, &'static str, String)> = None;
-
-    for candidate in &ranked {
-        let (raw_host, port, base_path) = match parse_upstream_http_url(&candidate.url) {
-            Ok(parts) => parts,
-            Err(msg) => {
-                last_connect_err = Some((StatusCode::BAD_GATEWAY, "bad_upstream_url", msg));
-                continue;
-            }
-        };
-        let host = app.openai.resolve_orbit_host(&app, &raw_host).await;
-        let inflight_guard = app.openai.acquire_inflight(&candidate.group);
-        match tokio::time::timeout(connect_timeout, TcpStream::connect((host.as_str(), port))).await
-        {
-            Ok(Ok(s)) => {
-                connected = Some((*candidate, s, host, port, base_path, inflight_guard));
-                break;
-            }
-            Ok(Err(err)) => {
-                last_connect_err = Some((
-                    StatusCode::BAD_GATEWAY,
-                    "upstream_unreachable",
-                    format!(
-                        "Cannot connect to upstream {} ({host}:{port}): {err}",
-                        candidate.group
-                    ),
-                ));
-            }
-            Err(_) => {
-                last_connect_err = Some((
-                    StatusCode::GATEWAY_TIMEOUT,
-                    "upstream_timeout",
-                    format!(
-                        "Timed out connecting to upstream {} ({host}:{port})",
-                        candidate.group
-                    ),
-                ));
-            }
+    if !is_tokenize && app.config.openai.hotswap.wake_sleeping_groups && ranked[0].sleeping {
+        let wake_group = ranked[0].group.clone();
+        let caller = extract_hotswap_caller(&extensions, &headers, &uri);
+        if let Err(err_resp) = ensure_group_awake(&app, &wake_group, caller).await {
+            app.openai.errors_total.fetch_add(1, Ordering::Relaxed);
+            return *err_resp;
+        }
+        targets = collect_targets(&app);
+        ranked = rank_targets(
+            &targets,
+            &requested_model,
+            mapped_group.as_deref(),
+            &app.openai.rr_counter,
+        );
+        if ranked.is_empty() && is_active_alias {
+            ranked = rank_active_alias_targets(&targets, route_kind, &app.openai.rr_counter);
+        }
+        if ranked.is_empty() {
+            app.openai.errors_total.fetch_add(1, Ordering::Relaxed);
+            return openai_error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "server_error",
+                "model_not_loaded",
+                format!("Group '{wake_group}' is no longer serving after wake; retry shortly"),
+            );
         }
     }
 
-    let Some((target, stream, host, port, base_path, inflight_guard)) = connected else {
-        app.openai.errors_total.fetch_add(1, Ordering::Relaxed);
-        let (status, code, msg) = last_connect_err.unwrap_or_else(|| {
-            (
-                StatusCode::BAD_GATEWAY,
-                "upstream_unreachable",
-                "No reachable upstream replica".to_owned(),
-            )
-        });
-        return openai_error(status, "server_error", code, msg);
-    };
-    let _ = stream.set_nodelay(true);
+    let (target, stream, host, port, base_path, inflight_guard) =
+        match connect_first_target(&app, &ranked).await {
+            Ok(conn) => conn,
+            Err(err_resp) => {
+                app.openai.errors_total.fetch_add(1, Ordering::Relaxed);
+                return *err_resp;
+            }
+        };
     app.store.touch_group_activity(&target.group);
 
     // Rewrite `"model"` when routed via group-name alias OR when omitted on `/v1/images/*`,
@@ -809,8 +792,75 @@ pub(super) async fn send_upstream_http(
     Ok((upstream, inflight_guard))
 }
 
+pub(super) async fn connect_first_target<'a>(
+    app: &App,
+    ranked: &[&'a RouteTarget],
+) -> Result<
+    (
+        &'a RouteTarget,
+        TcpStream,
+        String,
+        u16,
+        String,
+        InflightGuard,
+    ),
+    Box<Response>,
+> {
+    let connect_timeout =
+        Duration::from_secs(app.config.openai.connect_timeout_seconds.clamp(1, 60));
+    let mut last_connect_err: Option<(StatusCode, &'static str, String)> = None;
+
+    for candidate in ranked {
+        let (raw_host, port, base_path) = match parse_upstream_http_url(&candidate.url) {
+            Ok(parts) => parts,
+            Err(msg) => {
+                last_connect_err = Some((StatusCode::BAD_GATEWAY, "bad_upstream_url", msg));
+                continue;
+            }
+        };
+        let host = app.openai.resolve_orbit_host(app, &raw_host).await;
+        let inflight_guard = app.openai.acquire_inflight(&candidate.group);
+        match tokio::time::timeout(connect_timeout, TcpStream::connect((host.as_str(), port))).await
+        {
+            Ok(Ok(stream)) => {
+                let _ = stream.set_nodelay(true);
+                return Ok((*candidate, stream, host, port, base_path, inflight_guard));
+            }
+            Ok(Err(err)) => {
+                last_connect_err = Some((
+                    StatusCode::BAD_GATEWAY,
+                    "upstream_unreachable",
+                    format!(
+                        "Cannot connect to upstream {} ({host}:{port}): {err}",
+                        candidate.group
+                    ),
+                ));
+            }
+            Err(_) => {
+                last_connect_err = Some((
+                    StatusCode::GATEWAY_TIMEOUT,
+                    "upstream_timeout",
+                    format!(
+                        "Timed out connecting to upstream {} ({host}:{port})",
+                        candidate.group
+                    ),
+                ));
+            }
+        }
+    }
+
+    let (status, code, msg) = last_connect_err.unwrap_or_else(|| {
+        (
+            StatusCode::BAD_GATEWAY,
+            "upstream_unreachable",
+            "No reachable upstream replica".to_owned(),
+        )
+    });
+    Err(Box::new(openai_error(status, "server_error", code, msg)))
+}
+
 #[allow(clippy::too_many_arguments)]
-async fn write_and_read_upstream_head(
+pub(super) async fn write_and_read_upstream_head(
     mut stream: TcpStream,
     host: &str,
     port: u16,
@@ -989,6 +1039,21 @@ pub(super) fn stream_upstream_response(
     upstream: UpstreamHttpResponse,
     inflight_guard: InflightGuard,
 ) -> Response {
+    stream_upstream_response_with_tap(app, group, upstream, inflight_guard, |_| {})
+}
+
+pub(super) fn stream_upstream_response_with_tap<F>(
+    app: &App,
+    group: String,
+    upstream: UpstreamHttpResponse,
+    inflight_guard: InflightGuard,
+    mut tap: F,
+) -> Response
+where
+    F: FnMut(&Bytes) + Send + 'static,
+{
+    use futures_util::StreamExt;
+
     let mut resp_builder = Response::builder().status(upstream.status);
     for (hn, hv) in upstream.headers {
         resp_builder = resp_builder.header(hn, hv);
@@ -1034,20 +1099,32 @@ pub(super) fn stream_upstream_response(
     let errors_total = app.openai.errors_total.clone();
 
     let body_stream: Body = if upstream.is_chunked {
-        Body::from_stream(chunked_body_stream(
-            upstream.stream,
-            upstream.leftover,
-            guard,
-            errors_total,
-        ))
+        Body::from_stream(
+            chunked_body_stream(upstream.stream, upstream.leftover, guard, errors_total).map(
+                move |item| {
+                    if let Ok(ref bytes) = item {
+                        tap(bytes);
+                    }
+                    item
+                },
+            ),
+        )
     } else {
-        Body::from_stream(raw_body_stream(
-            upstream.stream,
-            upstream.leftover,
-            upstream.content_length,
-            guard,
-            errors_total,
-        ))
+        Body::from_stream(
+            raw_body_stream(
+                upstream.stream,
+                upstream.leftover,
+                upstream.content_length,
+                guard,
+                errors_total,
+            )
+            .map(move |item| {
+                if let Ok(ref bytes) = item {
+                    tap(bytes);
+                }
+                item
+            }),
+        )
     };
 
     resp_builder.body(body_stream).unwrap_or_else(|_| {

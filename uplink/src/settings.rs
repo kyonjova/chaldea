@@ -485,6 +485,13 @@ const FIELDS: &[SettingsField] = &[
         kind: SettingsKind::Enum(SLEEP_LEVELS),
     },
     SettingsField {
+        key: "openai.hotswap.wake_sleeping_groups",
+        group: "Hotswap & Idle",
+        label: "Wake sleeping groups on request",
+        help: "Automatically wake sleeping groups via flare orbit wake before routing inference requests.",
+        kind: SettingsKind::Bool,
+    },
+    SettingsField {
         key: "openai.hotswap.max_loaded_groups",
         group: "Hotswap & Idle",
         label: "Max loaded groups",
@@ -1536,6 +1543,10 @@ fn current_values(config: &Config) -> BTreeMap<String, Value> {
     values.insert(
         "openai.hotswap.idle_unload_sleep_level".into(),
         serde_json::to_value(hotswap.idle_unload_sleep_level).unwrap_or(Value::Null),
+    );
+    values.insert(
+        "openai.hotswap.wake_sleeping_groups".into(),
+        json!(hotswap.wake_sleeping_groups),
     );
     values.insert(
         "openai.hotswap.max_loaded_groups".into(),

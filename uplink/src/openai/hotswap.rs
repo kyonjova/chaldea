@@ -170,6 +170,438 @@ pub(super) fn openai_error_retry_after(
     resp
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum WakeOutcome {
+    Awake,
+    Busy { message: String, retry_after: u64 },
+    TimedOut(String),
+    Failed(String),
+}
+
+struct InFlightWake {
+    done_rx: watch::Receiver<Option<WakeOutcome>>,
+    waiters: Arc<AtomicUsize>,
+}
+
+/// Bounded per-group single-flight wake coordinator for `[openai.hotswap].wake_sleeping_groups`.
+/// Never locked across `.await`.
+#[derive(Default)]
+pub(super) struct WakeCoordinator {
+    in_flight: Arc<Mutex<HashMap<String, InFlightWake>>>,
+}
+
+impl WakeCoordinator {
+    pub(super) fn has_in_flight(&self) -> bool {
+        !self
+            .in_flight
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_empty()
+    }
+}
+
+struct InFlightWakeGuard {
+    map: Arc<Mutex<HashMap<String, InFlightWake>>>,
+    group: String,
+    done_tx: watch::Sender<Option<WakeOutcome>>,
+    finished: bool,
+}
+
+impl InFlightWakeGuard {
+    fn complete(mut self, outcome: WakeOutcome) {
+        self.finished = true;
+        self.map
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.group);
+        let _ = self.done_tx.send(Some(outcome));
+    }
+}
+
+impl Drop for InFlightWakeGuard {
+    fn drop(&mut self) {
+        if !self.finished {
+            self.map
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&self.group);
+            let _ = self.done_tx.send(Some(WakeOutcome::Failed(
+                "on-demand wake task aborted unexpectedly".to_owned(),
+            )));
+        }
+    }
+}
+
+/// If `[openai.hotswap].wake_sleeping_groups` is enabled and `target_group` is currently
+/// sleeping, wake it once via `control::wake` while coalescing concurrent callers for the same
+/// group and enforcing UPS, Quiet Hours, `max_waiters`, and `FleetLease` guards.
+pub(super) async fn ensure_group_awake(
+    app: &Arc<App>,
+    target_group: &str,
+    caller: HotswapCaller,
+) -> Result<(), Box<Response>> {
+    let cfg = &app.config.openai.hotswap;
+    if !cfg.wake_sleeping_groups {
+        return Ok(());
+    }
+    if !collect_targets(app)
+        .iter()
+        .any(|t| t.group == target_group && t.sleeping)
+    {
+        return Ok(());
+    }
+
+    if app.ups.is_outage_blocking() {
+        app.openai.hotswaps_rejected.fetch_add(1, Ordering::Relaxed);
+        return Err(Box::new(openai_error_retry_after(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "server_error",
+            "hotswap_ups_outage",
+            format!(
+                "Cannot wake sleeping group '{target_group}' while UPS is on battery or an outage action is active"
+            ),
+            60,
+        )));
+    }
+    if app.quiet_hours.is_blocking_launches() {
+        app.openai.hotswaps_rejected.fetch_add(1, Ordering::Relaxed);
+        return Err(Box::new(openai_error_retry_after(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "server_error",
+            "hotswap_quiet_hours",
+            format!(
+                "Cannot wake sleeping group '{target_group}' during an active Quiet Hours window (snooze Quiet Hours to override)"
+            ),
+            60,
+        )));
+    }
+
+    let max_waiters = cfg.max_waiters.max(1);
+    let wake_timeout = cfg.effective_swap_timeout();
+
+    let (mut done_rx, _waiter_guard) = {
+        let mut map = app
+            .openai
+            .wake_coordinator
+            .in_flight
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(active) = map.get(target_group) {
+            let reserved = active
+                .waiters
+                .try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                    (cur < max_waiters).then_some(cur + 1)
+                })
+                .is_ok();
+            if !reserved {
+                app.openai.hotswaps_rejected.fetch_add(1, Ordering::Relaxed);
+                return Err(Box::new(openai_error_retry_after(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "server_error",
+                    "hotswap_queue_full",
+                    format!(
+                        "Wake for '{target_group}' already has {max_waiters} waiting callers; retry shortly"
+                    ),
+                    5,
+                )));
+            }
+            app.openai.wakes_coalesced.fetch_add(1, Ordering::Relaxed);
+            tracing::info!(
+                target_group = %target_group,
+                client_ip = caller.client_ip.as_deref().unwrap_or("-"),
+                forwarded_for = caller.forwarded_for.as_deref().unwrap_or("-"),
+                user_agent = caller.user_agent.as_deref().unwrap_or("-"),
+                path = caller.path.as_deref().unwrap_or("-"),
+                "openai wake coalesced onto in-flight wake"
+            );
+            (
+                active.done_rx.clone(),
+                Some(WaiterGuard(active.waiters.clone())),
+            )
+        } else {
+            // Re-check inside lock in case a wake just finished moments ago.
+            if !collect_targets(app)
+                .iter()
+                .any(|t| t.group == target_group && t.sleeping)
+            {
+                return Ok(());
+            }
+            let (done_tx, done_rx) = watch::channel(None);
+            let waiters = Arc::new(AtomicUsize::new(0));
+            map.insert(
+                target_group.to_owned(),
+                InFlightWake {
+                    done_rx: done_rx.clone(),
+                    waiters,
+                },
+            );
+            let guard = InFlightWakeGuard {
+                map: app.openai.wake_coordinator.in_flight.clone(),
+                group: target_group.to_owned(),
+                done_tx,
+                finished: false,
+            };
+            let app_bg = app.clone();
+            let group_bg = target_group.to_owned();
+            tracing::info!(
+                target_group = %target_group,
+                client_ip = caller.client_ip.as_deref().unwrap_or("-"),
+                forwarded_for = caller.forwarded_for.as_deref().unwrap_or("-"),
+                user_agent = caller.user_agent.as_deref().unwrap_or("-"),
+                path = caller.path.as_deref().unwrap_or("-"),
+                "openai wake requested for sleeping group"
+            );
+            tokio::spawn(async move {
+                run_wake_task(app_bg, group_bg, caller, guard).await;
+            });
+            (done_rx, None)
+        }
+    };
+
+    match tokio::time::timeout(wake_timeout, done_rx.wait_for(|v| v.is_some())).await {
+        Ok(Ok(val)) => match val.clone() {
+            Some(WakeOutcome::Awake) => Ok(()),
+            Some(WakeOutcome::Busy {
+                message,
+                retry_after,
+            }) => Err(Box::new(openai_error_retry_after(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "server_error",
+                "hotswap_busy",
+                message,
+                retry_after,
+            ))),
+            Some(WakeOutcome::TimedOut(message)) => Err(Box::new(openai_error_retry_after(
+                StatusCode::GATEWAY_TIMEOUT,
+                "server_error",
+                "hotswap_timeout",
+                message,
+                15,
+            ))),
+            Some(WakeOutcome::Failed(message)) => Err(Box::new(openai_error_retry_after(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "server_error",
+                "hotswap_failed",
+                message,
+                15,
+            ))),
+            None => Err(Box::new(openai_error_retry_after(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "server_error",
+                "hotswap_failed",
+                format!("Wake for '{target_group}' ended without an outcome"),
+                15,
+            ))),
+        },
+        Ok(Err(_)) => Err(Box::new(openai_error_retry_after(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "server_error",
+            "hotswap_failed",
+            format!("Wake coordinator channel closed for '{target_group}'"),
+            15,
+        ))),
+        Err(_) => Err(Box::new(openai_error_retry_after(
+            StatusCode::GATEWAY_TIMEOUT,
+            "server_error",
+            "hotswap_timeout",
+            format!(
+                "Timed out after {}s waiting for wake of '{target_group}'",
+                wake_timeout.as_secs()
+            ),
+            15,
+        ))),
+    }
+}
+
+async fn record_wake_audit(
+    app: &App,
+    target_group: &str,
+    operation_id: Option<u64>,
+    outcome: &'static str,
+    error: Option<&str>,
+    caller: &HotswapCaller,
+) {
+    let mut entry = json!({
+        "event": "openai_wake",
+        "source": "openai-router",
+        "target_group": target_group,
+        "outcome": outcome,
+    });
+    if let Some(op_id) = operation_id {
+        entry["operation_id"] = json!(op_id);
+    }
+    if let Some(err) = error {
+        entry["error"] = json!(err);
+    }
+    if let Some(ref ip) = caller.client_ip {
+        entry["client_ip"] = json!(ip);
+    }
+    if let Some(ref fwd) = caller.forwarded_for {
+        entry["forwarded_for"] = json!(fwd);
+    }
+    if let Some(ref ua) = caller.user_agent {
+        entry["user_agent"] = json!(ua);
+    }
+    if let Some(ref path) = caller.path {
+        entry["path"] = json!(path);
+    }
+    app.record_audit("gateway", entry).await;
+}
+
+async fn run_wake_task(
+    app: Arc<App>,
+    target_group: String,
+    caller: HotswapCaller,
+    guard: InFlightWakeGuard,
+) {
+    let wake_timeout = app.config.openai.hotswap.effective_swap_timeout();
+    let deadline = Instant::now() + wake_timeout;
+    let mut op_rx = app.control.subscribe();
+
+    let op = match control::wake(&app, &target_group, "openai-wake").await {
+        Ok(op) => op,
+        Err(Refusal::State(msg)) if msg.ends_with("is not sleeping") => {
+            app.store.clear_group_sleeping(&target_group);
+            app.store.touch_group_activity(&target_group);
+            app.openai.touch_activity();
+            record_wake_audit(&app, &target_group, None, "already_awake", None, &caller).await;
+            guard.complete(WakeOutcome::Awake);
+            return;
+        }
+        Err(refusal) => {
+            let (outcome, outcome_label, err_text) = match refusal {
+                Refusal::Busy(op) => {
+                    let msg = format!(
+                        "Another cluster operation ('{}' on '{}') is already running",
+                        op.kind, op.group
+                    );
+                    (
+                        WakeOutcome::Busy {
+                            message: msg.clone(),
+                            retry_after: 15,
+                        },
+                        "busy",
+                        msg,
+                    )
+                }
+                Refusal::FleetBusy { owner, reason } => {
+                    let msg = format!(
+                        "Cannot wake sleeping group '{target_group}': fleet is busy: {owner} ({reason})"
+                    );
+                    (
+                        WakeOutcome::Busy {
+                            message: msg.clone(),
+                            retry_after: 30,
+                        },
+                        "busy",
+                        msg,
+                    )
+                }
+                Refusal::FleetActive(active) => {
+                    let msg = format!(
+                        "Cannot wake sleeping group '{target_group}': active workloads: {}",
+                        active.join(", ")
+                    );
+                    (
+                        WakeOutcome::Busy {
+                            message: msg.clone(),
+                            retry_after: 15,
+                        },
+                        "busy",
+                        msg,
+                    )
+                }
+                other => {
+                    let msg = format!("Cannot wake sleeping group '{target_group}': {other:?}");
+                    (WakeOutcome::Failed(msg.clone()), "failed", msg)
+                }
+            };
+            if outcome_label == "busy" {
+                app.openai.hotswaps_rejected.fetch_add(1, Ordering::Relaxed);
+            } else {
+                app.openai.wakes_failed.fetch_add(1, Ordering::Relaxed);
+            }
+            record_wake_audit(
+                &app,
+                &target_group,
+                None,
+                outcome_label,
+                Some(&err_text),
+                &caller,
+            )
+            .await;
+            guard.complete(outcome);
+            return;
+        }
+    };
+
+    let op_id = op.id;
+    let final_state = loop {
+        if let Some(snap) = app.control.snapshot()
+            && snap.id == op_id
+            && snap.state != OperationState::Running
+        {
+            break Ok(snap);
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            break Err(format!(
+                "wake operation #{op_id} for '{target_group}' did not finish within {}s",
+                wake_timeout.as_secs()
+            ));
+        }
+        let step = Duration::from_millis(100).min(deadline - now);
+        match tokio::time::timeout(step, op_rx.recv()).await {
+            Ok(Ok(OperationEvent::State(ev)))
+                if ev.id == op_id && ev.state != OperationState::Running =>
+            {
+                break Ok(*ev);
+            }
+            _ => {}
+        }
+    };
+
+    match final_state {
+        Ok(done) if done.state == OperationState::Succeeded => {
+            app.store.clear_group_sleeping(&target_group);
+            app.store.touch_group_activity(&target_group);
+            app.openai.touch_activity();
+            app.openai.wakes_succeeded.fetch_add(1, Ordering::Relaxed);
+            record_wake_audit(&app, &target_group, Some(op_id), "succeeded", None, &caller).await;
+            guard.complete(WakeOutcome::Awake);
+        }
+        Ok(done) => {
+            let msg = done
+                .error
+                .unwrap_or_else(|| format!("wake operation #{op_id} ended with {:?}", done.state));
+            app.openai.wakes_failed.fetch_add(1, Ordering::Relaxed);
+            record_wake_audit(
+                &app,
+                &target_group,
+                Some(op_id),
+                "failed",
+                Some(&msg),
+                &caller,
+            )
+            .await;
+            guard.complete(WakeOutcome::Failed(msg));
+        }
+        Err(msg) => {
+            app.openai.wakes_failed.fetch_add(1, Ordering::Relaxed);
+            record_wake_audit(
+                &app,
+                &target_group,
+                Some(op_id),
+                "timeout",
+                Some(&msg),
+                &caller,
+            )
+            .await;
+            guard.complete(WakeOutcome::TimedOut(msg));
+        }
+    }
+}
+
 /// Request provenance attached to on-demand hotswaps so operators can trace which LAN client,
 /// proxy, or gateway triggered a model load in `journalctl` and `audit.jsonl`.
 #[derive(Clone, Debug, Default)]
@@ -1278,7 +1710,7 @@ pub(crate) async fn idle_unload_tick(app: &Arc<App>) -> IdleUnloadTickOutcome {
             .in_flight_swap
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        if slot.is_some() {
+        if slot.is_some() || app.openai.wake_coordinator.has_in_flight() {
             return IdleUnloadTickOutcome::SwapInFlight;
         }
     }

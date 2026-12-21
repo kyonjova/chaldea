@@ -1,11 +1,14 @@
 //! `/v1/audio/voices` management and audio-speech endpoint selection.
 //!
 //! Voice stores belong to a single Helios server (`--audio-voices-dir`), while `/v1/audio/speech`
-//! can load-balance across replicas like text inference. Voice routes therefore require exactly
-//! one active audio-speech endpoint and fail closed when none or several are serving.
+//! can load-balance across replicas like text inference. When multiple audio-speech endpoints are
+//! active, callers select the owning endpoint via `?model=<model-or-group>`, the
+//! `X-Chaldea-Model` header, or (on multipart `POST /v1/audio/voices`) a `model` form field;
+//! omitted selectors keep the single-endpoint fail-closed behavior.
 
 use axum::extract::rejection::BytesRejection;
 
+use super::multipart::extract_multipart_field;
 use super::proxy::{send_upstream_http, stream_upstream_response};
 use super::*;
 
@@ -21,24 +24,211 @@ fn active_audio_speech_targets(app: &App) -> Vec<RouteTarget> {
         .collect()
 }
 
-fn select_audio_voice_target(app: &App) -> Result<RouteTarget, Box<Response>> {
+fn percent_decode_query_component(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'+' => {
+                out.push(b' ');
+                i += 1;
+            }
+            b'%' if i + 2 < bytes.len() => {
+                let hi = (bytes[i + 1] as char).to_digit(16);
+                let lo = (bytes[i + 2] as char).to_digit(16);
+                if let (Some(h), Some(l)) = (hi, lo) {
+                    out.push(((h << 4) | l) as u8);
+                    i += 3;
+                } else {
+                    out.push(bytes[i]);
+                    i += 1;
+                }
+            }
+            b => {
+                out.push(b);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Extract `?model=<selector>` from the incoming URI and return `(selector, stripped_query)`,
+/// preserving all other query parameters in original order so Helios never sees Chaldea's
+/// routing parameter.
+fn extract_and_strip_model_query(uri: &axum::http::Uri) -> (Option<String>, Option<String>) {
+    let Some(query) = uri.query() else {
+        return (None, None);
+    };
+    let mut selector: Option<String> = None;
+    let mut kept: Vec<&str> = Vec::new();
+    for pair in query.split('&') {
+        if pair.is_empty() {
+            continue;
+        }
+        let (k, v) = match pair.split_once('=') {
+            Some((k, v)) => (k, Some(v)),
+            None => (pair, None),
+        };
+        if k == "model" {
+            if selector.is_none()
+                && let Some(raw_val) = v
+            {
+                let decoded = percent_decode_query_component(raw_val);
+                let trimmed = decoded.trim();
+                if !trimmed.is_empty() {
+                    selector = Some(trimmed.to_owned());
+                }
+            }
+            continue;
+        }
+        kept.push(pair);
+    }
+    let remaining = (!kept.is_empty()).then(|| kept.join("&"));
+    (selector, remaining)
+}
+
+fn extract_header_model_selector(headers: &HeaderMap) -> Option<String> {
+    headers
+        .get("x-chaldea-model")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+}
+
+fn format_path_with_query(base_path: &str, query: Option<&str>) -> String {
+    match query {
+        Some(q) if !q.is_empty() => format!("{base_path}?{q}"),
+        _ => base_path.to_owned(),
+    }
+}
+
+async fn select_audio_voice_target(
+    app: &App,
+    selector: Option<&str>,
+) -> Result<RouteTarget, Box<Response>> {
     let mut targets = active_audio_speech_targets(app);
-    match targets.len() {
-        1 => Ok(targets.pop().expect("single target")),
+    let Some(sel) = selector.map(str::trim).filter(|s| !s.is_empty()) else {
+        return match targets.len() {
+            1 => Ok(targets.pop().expect("single target")),
+            0 => {
+                app.openai.errors_total.fetch_add(1, Ordering::Relaxed);
+                Err(Box::new(openai_error(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_request_error",
+                    "missing_model",
+                    "No active audio-speech model is served; start a TTS-capable group before using /v1/audio/voices",
+                )))
+            }
+            count => {
+                app.openai.errors_total.fetch_add(1, Ordering::Relaxed);
+                let names = targets
+                    .iter()
+                    .map(|target| format!("{} ({})", target.model, target.group))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                Err(Box::new(openai_error(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_request_error",
+                    "ambiguous_model",
+                    format!(
+                        "/v1/audio/voices requires exactly one active audio-speech endpoint; found {count}: {names}. Pass ?model=<model-or-group> or X-Chaldea-Model header to select an endpoint."
+                    ),
+                )))
+            }
+        };
+    };
+
+    let is_active_alias = app
+        .config
+        .openai
+        .effective_active_model_alias()
+        .is_some_and(|alias| alias == sel);
+    if is_active_alias {
+        return match targets.len() {
+            1 => Ok(targets.pop().expect("single target")),
+            0 => {
+                app.openai.errors_total.fetch_add(1, Ordering::Relaxed);
+                Err(Box::new(openai_error(
+                    StatusCode::NOT_FOUND,
+                    "invalid_request_error",
+                    "model_not_found",
+                    format!(
+                        "Audio-speech model '{sel}' is not currently served (no active audio-speech endpoints)"
+                    ),
+                )))
+            }
+            count => {
+                app.openai.errors_total.fetch_add(1, Ordering::Relaxed);
+                let groups = targets
+                    .iter()
+                    .map(|t| t.group.as_str())
+                    .collect::<BTreeSet<_>>()
+                    .into_iter()
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                Err(Box::new(openai_error(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_request_error",
+                    "ambiguous_model",
+                    format!(
+                        "Active model alias '{sel}' matches {count} active audio-speech endpoints (groups: {groups}); specify a group name via ?model=<group> or X-Chaldea-Model"
+                    ),
+                )))
+            }
+        };
+    }
+
+    let mut matches: Vec<RouteTarget> =
+        targets.iter().filter(|t| t.model == sel).cloned().collect();
+    if matches.is_empty() {
+        matches = targets.iter().filter(|t| t.group == sel).cloned().collect();
+    }
+    if matches.is_empty() {
+        let policy = resolve_policy_warm(app).await;
+        if let Some(mapped_group) = policy.as_ref().and_then(|p| p.alias_target(sel)) {
+            matches = targets
+                .iter()
+                .filter(|t| t.group == mapped_group)
+                .cloned()
+                .collect();
+        }
+    }
+
+    match matches.len() {
+        1 => Ok(matches.pop().expect("single match")),
         0 => {
             app.openai.errors_total.fetch_add(1, Ordering::Relaxed);
+            let detail = if targets.is_empty() {
+                format!(
+                    "Audio-speech model '{sel}' is not currently served (no active audio-speech endpoints)"
+                )
+            } else {
+                let names = targets
+                    .iter()
+                    .map(|target| format!("{} ({})", target.model, target.group))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                format!(
+                    "Audio-speech model '{sel}' is not currently served; active audio-speech endpoints: {names}"
+                )
+            };
             Err(Box::new(openai_error(
-                StatusCode::BAD_REQUEST,
+                StatusCode::NOT_FOUND,
                 "invalid_request_error",
-                "missing_model",
-                "No active audio-speech model is served; start a TTS-capable group before using /v1/audio/voices",
+                "model_not_found",
+                detail,
             )))
         }
         count => {
             app.openai.errors_total.fetch_add(1, Ordering::Relaxed);
-            let names = targets
+            let groups = matches
                 .iter()
-                .map(|target| format!("{} ({})", target.model, target.group))
+                .map(|t| t.group.as_str())
+                .collect::<BTreeSet<_>>()
+                .into_iter()
                 .collect::<Vec<_>>()
                 .join(", ");
             Err(Box::new(openai_error(
@@ -46,7 +236,7 @@ fn select_audio_voice_target(app: &App) -> Result<RouteTarget, Box<Response>> {
                 "invalid_request_error",
                 "ambiguous_model",
                 format!(
-                    "/v1/audio/voices requires exactly one active audio-speech endpoint; found {count}: {names}. Stop extra replicas or manage voices directly on the owning server."
+                    "Multiple audio-speech endpoints ({count}) match '{sel}' (groups: {groups}); target a specific replica by group name via ?model=<group> or X-Chaldea-Model"
                 ),
             )))
         }
@@ -85,27 +275,27 @@ async fn forward_audio_request(
 }
 
 /// `GET /v1/audio/voices`: list registered reference voices and speech capabilities.
-pub(super) async fn list_audio_voices(State(app): State<Arc<App>>, headers: HeaderMap) -> Response {
+pub(super) async fn list_audio_voices(
+    State(app): State<Arc<App>>,
+    uri: axum::http::Uri,
+    headers: HeaderMap,
+) -> Response {
     app.openai.requests_total.fetch_add(1, Ordering::Relaxed);
     app.openai.touch_activity();
-    let target = match select_audio_voice_target(&app) {
+    let (query_sel, stripped_query) = extract_and_strip_model_query(&uri);
+    let selector = query_sel.or_else(|| extract_header_model_selector(&headers));
+    let target = match select_audio_voice_target(&app, selector.as_deref()).await {
         Ok(target) => target,
         Err(response) => return *response,
     };
-    forward_audio_request(
-        &app,
-        &target,
-        Method::GET,
-        "/v1/audio/voices",
-        &headers,
-        &[],
-    )
-    .await
+    let pq = format_path_with_query("/v1/audio/voices", stripped_query.as_deref());
+    forward_audio_request(&app, &target, Method::GET, &pq, &headers, &[]).await
 }
 
-/// `POST /v1/audio/voices`: forwards a multipart WAV upload/token to the active TTS server.
+/// `POST /v1/audio/voices`: forwards a multipart WAV upload/token to the selected TTS server.
 pub(super) async fn create_audio_voice(
     State(app): State<Arc<App>>,
+    uri: axum::http::Uri,
     headers: HeaderMap,
     body_res: Result<Bytes, BytesRejection>,
 ) -> Response {
@@ -128,19 +318,24 @@ pub(super) async fn create_audio_voice(
             );
         }
     };
-    let target = match select_audio_voice_target(&app) {
+    let (query_sel, stripped_query) = extract_and_strip_model_query(&uri);
+    let mut selector = query_sel.or_else(|| extract_header_model_selector(&headers));
+    if selector.is_none() && is_multipart_form_data(&headers) {
+        let headers_for_scan = headers.clone();
+        let body_for_scan = body.clone();
+        selector = tokio::task::spawn_blocking(move || {
+            extract_multipart_field(&headers_for_scan, &body_for_scan, "model")
+        })
+        .await
+        .ok()
+        .flatten();
+    }
+    let target = match select_audio_voice_target(&app, selector.as_deref()).await {
         Ok(target) => target,
         Err(response) => return *response,
     };
-    forward_audio_request(
-        &app,
-        &target,
-        Method::POST,
-        "/v1/audio/voices",
-        &headers,
-        body.as_ref(),
-    )
-    .await
+    let pq = format_path_with_query("/v1/audio/voices", stripped_query.as_deref());
+    forward_audio_request(&app, &target, Method::POST, &pq, &headers, body.as_ref()).await
 }
 
 /// Validate and percent-encode a voice ID/name as one URL path segment.
@@ -169,6 +364,7 @@ fn encode_voice_path_segment(raw: &str) -> Option<String> {
 /// `DELETE /v1/audio/voices/{id}`: delete a voice by ID or name.
 pub(super) async fn delete_audio_voice(
     State(app): State<Arc<App>>,
+    uri: axum::http::Uri,
     path_res: Result<AxumPath<String>, PathRejection>,
     headers: HeaderMap,
 ) -> Response {
@@ -189,17 +385,20 @@ pub(super) async fn delete_audio_voice(
             );
         }
     };
-    let target = match select_audio_voice_target(&app) {
+    let (query_sel, stripped_query) = extract_and_strip_model_query(&uri);
+    let selector = query_sel.or_else(|| extract_header_model_selector(&headers));
+    let target = match select_audio_voice_target(&app, selector.as_deref()).await {
         Ok(target) => target,
         Err(response) => return *response,
     };
-    let path = format!("/v1/audio/voices/{encoded}");
-    forward_audio_request(&app, &target, Method::DELETE, &path, &headers, &[]).await
+    let base_path = format!("/v1/audio/voices/{encoded}");
+    let pq = format_path_with_query(&base_path, stripped_query.as_deref());
+    forward_audio_request(&app, &target, Method::DELETE, &pq, &headers, &[]).await
 }
 
 #[cfg(test)]
 mod tests {
-    use super::encode_voice_path_segment;
+    use super::{encode_voice_path_segment, extract_and_strip_model_query};
 
     #[test]
     fn voice_path_segment_encodes_names_and_rejects_traversal() {
@@ -218,5 +417,23 @@ mod tests {
             Some("a%252Fb")
         );
         assert_eq!(encode_voice_path_segment("").as_deref(), None);
+    }
+
+    #[test]
+    fn query_model_selector_is_decoded_and_stripped_while_preserving_other_params() {
+        let uri: axum::http::Uri = "/v1/audio/voices?lang=en&model=Qwen%2FQwen3-TTS&limit=10"
+            .parse()
+            .unwrap();
+        let (sel, rem) = extract_and_strip_model_query(&uri);
+        assert_eq!(sel.as_deref(), Some("Qwen/Qwen3-TTS"));
+        assert_eq!(rem.as_deref(), Some("lang=en&limit=10"));
+
+        let only_model: axum::http::Uri = "/v1/audio/voices?model=tts-b".parse().unwrap();
+        let (sel, rem) = extract_and_strip_model_query(&only_model);
+        assert_eq!(sel.as_deref(), Some("tts-b"));
+        assert_eq!(rem, None);
+
+        let no_query: axum::http::Uri = "/v1/audio/voices".parse().unwrap();
+        assert_eq!(extract_and_strip_model_query(&no_query), (None, None));
     }
 }
