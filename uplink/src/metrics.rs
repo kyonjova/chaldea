@@ -106,6 +106,9 @@ struct GroupHistory {
     started_at: Instant,
     /// Monotonic timestamp when this group last served router or Flare traffic.
     last_activity: Instant,
+    /// Monotonic timestamp of the last explicit `clear_group_sleeping` call, used to suppress
+    /// stale pre-wake `FlareDetail { sleeping: true }` scrapes arriving shortly after wake.
+    woken_at: Option<Instant>,
 }
 
 /// Persisted `group -> (model_id, ModelMetadata)` entry written to `state/group-models.json`
@@ -395,6 +398,7 @@ impl GroupHistory {
             last_model_meta: None,
             started_at: now_inst,
             last_activity: now_inst,
+            woken_at: None,
         }
     }
 
@@ -703,6 +707,7 @@ impl Inner {
                 history.serving = false;
                 history.sleeping = false;
                 history.sleep_level = None;
+                history.woken_at = None;
                 history.ranks.clear();
                 history.detail = None;
             }
@@ -730,6 +735,7 @@ impl Inner {
                     history.window.clear();
                     history.peaks = Peaks::default();
                     history.detail = None;
+                    history.woken_at = None;
                 }
                 history.started_at = now_inst;
                 history.last_activity = now_inst;
@@ -739,13 +745,12 @@ impl Inner {
             let (sleeping, sleep_level) = rank_zero
                 .map(|group| (group.sleeping, group.sleep_level))
                 .unwrap_or((any.sleeping, any.sleep_level));
-            let was_sleeping = history.sleeping;
+            let was_sleeping = history.is_sleeping();
             history.sleeping = sleeping;
             history.sleep_level = sleep_level;
-            if was_sleeping
-                && !sleeping
-                && let Some(detail) = history.detail.as_mut()
-            {
+            if sleeping {
+                history.woken_at = None;
+            } else if was_sleeping && let Some(detail) = history.detail.as_mut() {
                 detail.sleeping = false;
             }
             if let Some(rz) = rank_zero {
@@ -1214,6 +1219,7 @@ impl Store {
         if let Some(history) = inner.groups.get_mut(group) {
             history.sleeping = false;
             history.sleep_level = None;
+            history.woken_at = Some(Instant::now());
             if let Some(detail) = history.detail.as_mut() {
                 detail.sleeping = false;
             }
@@ -1699,7 +1705,7 @@ impl Store {
     }
 
     /// Attach enriched Flare Prometheus telemetry to `name` when `launch` is still active.
-    pub fn set_group_detail(&self, name: &str, launch: &str, detail: FlareDetail) {
+    pub fn set_group_detail(&self, name: &str, launch: &str, mut detail: FlareDetail) {
         let now_ms = now_millis();
         let registry_changed = {
             let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
@@ -1709,6 +1715,13 @@ impl Store {
                 .get_mut(name)
                 .filter(|group| group.running && group.launch == launch)
             {
+                if !group.sleeping
+                    && group
+                        .woken_at
+                        .is_some_and(|t| t.elapsed() < Duration::from_secs(5))
+                {
+                    detail.sleeping = false;
+                }
                 group.last_model_meta = Some(detail.model.clone());
                 if !detail.model.id.trim().is_empty() {
                     updated_meta = Some(detail.model.clone());
@@ -2607,5 +2620,101 @@ pub(crate) mod tests {
             store.last_crash().is_none(),
             "glm53f returning to serving must auto-clear last_crash"
         );
+    }
+
+    #[test]
+    fn clear_group_sleeping_suppresses_late_detail_and_awake_ingest_clears_stale_detail() {
+        let store = Store::new();
+        let mk_sample = |at: u64, sleeping: bool| Sample {
+            cluster: "sparks".into(),
+            at,
+            nodes: vec![crate::flare::SampleNode {
+                name: "spark-0".into(),
+                reachable: true,
+                error: None,
+                gpus: Vec::new(),
+                groups: vec![SampleGroup {
+                    id: "launch-1".into(),
+                    name: "sleepy".into(),
+                    rank: 0,
+                    running: true,
+                    sleeping,
+                    sleep_level: sleeping.then_some(2),
+                    exit: None,
+                    uptime_seconds: 30,
+                    metrics_at: Some(at),
+                    metrics: Some(Counters::default()),
+                    model: Some("Test-Model".into()),
+                }],
+            }],
+        };
+
+        // 1. Group starts sleeping with sleeping detail.
+        store.ingest(&mk_sample(10_000, true));
+        store.set_group_detail(
+            "sleepy",
+            "launch-1",
+            FlareDetail {
+                url: "http://192.0.2.10:7777".into(),
+                sleeping: true,
+                model: crate::prom::ModelMetadata {
+                    id: "Test-Model".into(),
+                    ..Default::default()
+                },
+                ..FlareDetail::default()
+            },
+        );
+        assert_eq!(store.live()["groups"]["sleepy"]["sleeping"], true);
+        assert!(store.active_model_endpoints()[0].sleeping);
+
+        // 2. Wake clears sleeping; a late in-flight Prometheus scrape with `sleeping: true`
+        //    arriving within 5s must be suppressed so `is_sleeping()` stays false.
+        store.clear_group_sleeping("sleepy");
+        assert_eq!(store.live()["groups"]["sleepy"]["sleeping"], false);
+        store.set_group_detail(
+            "sleepy",
+            "launch-1",
+            FlareDetail {
+                url: "http://192.0.2.10:7777".into(),
+                sleeping: true,
+                model: crate::prom::ModelMetadata {
+                    id: "Test-Model".into(),
+                    ..Default::default()
+                },
+                ..FlareDetail::default()
+            },
+        );
+        assert_eq!(store.live()["groups"]["sleepy"]["sleeping"], false);
+        assert_eq!(
+            store.live()["groups"]["sleepy"]["detail"]["sleeping"],
+            false
+        );
+        assert!(!store.active_model_endpoints()[0].sleeping);
+
+        // 3. Even when `history.sleeping` is already false and `woken_at` is not active,
+        //    a stale `detail.sleeping = true` is cleared on the next awake `ingest` tick.
+        let store2 = Store::new();
+        store2.ingest(&mk_sample(20_000, false));
+        store2.set_group_detail(
+            "sleepy",
+            "launch-1",
+            FlareDetail {
+                url: "http://192.0.2.10:7777".into(),
+                sleeping: true,
+                model: crate::prom::ModelMetadata {
+                    id: "Test-Model".into(),
+                    ..Default::default()
+                },
+                ..FlareDetail::default()
+            },
+        );
+        assert_eq!(store2.live()["groups"]["sleepy"]["sleeping"], true);
+        store2.ingest(&mk_sample(21_000, false));
+        assert_eq!(store2.live()["groups"]["sleepy"]["sleeping"], false);
+        assert_eq!(
+            store2.live()["groups"]["sleepy"]["detail"]["sleeping"],
+            false
+        );
+        assert!(!store2.active_model_endpoints()[0].sleeping);
     }
 }

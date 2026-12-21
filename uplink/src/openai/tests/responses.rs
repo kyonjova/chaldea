@@ -1,7 +1,7 @@
 use super::*;
 use crate::openai::responses::{
     MAX_RESPONSE_AFFINITY_ENTRIES, RESPONSE_AFFINITY_TTL, ResponseAffinityEntry,
-    SseResponseIdInspector, is_valid_response_id,
+    SseResponseIdInspector, finish_create_response_json, is_valid_response_id,
 };
 use tokio::net::TcpListener;
 
@@ -302,6 +302,7 @@ fn response_id_validation_and_affinity_lru_ttl_eviction() {
                 format!("resp_{i}"),
                 ResponseAffinityEntry {
                     group: "grp-a".into(),
+                    launch: "la-1".into(),
                     url: "http://192.0.2.10:7777".into(),
                     model: "Model-X".into(),
                     recorded_at: ts,
@@ -315,6 +316,7 @@ fn response_id_validation_and_affinity_lru_ttl_eviction() {
     reg.record(
         "resp_overflow".into(),
         "grp-a".into(),
+        "la-1".into(),
         "http://192.0.2.10:7777".into(),
         "Model-X".into(),
     );
@@ -344,12 +346,13 @@ fn sse_inspector_handles_split_chunks_top_level_id_and_line_cap() {
     let mut insp = SseResponseIdInspector::new(
         reg.clone(),
         "grp-a".into(),
+        "la-1".into(),
         "http://192.0.2.10:7777".into(),
         "Model-X".into(),
     );
-    // Oversized >64 KiB line is safely discarded without panicking or breaking subsequent lines.
+    // Oversized >256 KiB line is safely discarded without panicking or breaking subsequent lines.
     let mut big = b"data: {\"delta\":\"".to_vec();
-    big.extend(std::iter::repeat_n(b'x', 70 * 1024));
+    big.extend(std::iter::repeat_n(b'x', 260 * 1024));
     big.extend_from_slice(b"\"}\n");
     insp.feed(&big);
     assert!(reg.lookup("resp_top_1").is_none());
@@ -359,7 +362,25 @@ fn sse_inspector_handles_split_chunks_top_level_id_and_line_cap() {
     insp.feed(b"top_1\",\"status\":\"ok\"}\n");
     let entry = reg.lookup("resp_top_1").expect("captured top-level id");
     assert_eq!(entry.group, "grp-a");
+    assert_eq!(entry.launch, "la-1");
     assert_eq!(entry.url, "http://192.0.2.10:7777");
+
+    // A large (~100 KiB) `response.created` event with echoed tool schemas fits inside 256 KiB.
+    let mut large_created = b"data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_big_schema\",\"instructions\":\"".to_vec();
+    large_created.extend(std::iter::repeat_n(b'a', 100 * 1024));
+    large_created.extend_from_slice(b"\"}}\n");
+    let mut insp2 = SseResponseIdInspector::new(
+        reg.clone(),
+        "grp-a".into(),
+        "la-1".into(),
+        "http://192.0.2.10:7777".into(),
+        "Model-X".into(),
+    );
+    insp2.feed(&large_created);
+    assert!(
+        reg.lookup("resp_big_schema").is_some(),
+        "100 KiB response.created line must be captured within 256 KiB line cap"
+    );
 }
 
 #[tokio::test]
@@ -817,5 +838,470 @@ async fn responses_stateful_affinity_chaining_sse_get_delete_and_cache_control()
 
     srv_a.abort();
     srv_b.abort();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn responses_affinity_keys_on_launch_id_and_survives_model_enrichment() {
+    let hits = Arc::new(Mutex::new(Vec::new()));
+    let (url_a, srv_a) = spawn_mock_responses_replica("rep-a", "resp_a", hits.clone()).await;
+    let (url_b, srv_b) = spawn_mock_responses_replica("rep-b", "resp_b", hits.clone()).await;
+
+    let (app, dir) = make_test_app(
+        "responses-launch-key",
+        OpenAiRouterConfig {
+            enabled: true,
+            require_auth: false,
+            include_http_services: true,
+            ..OpenAiRouterConfig::default()
+        },
+    );
+
+    // 1. Seed rep-a BEFORE `/v1/models` enrichment: model is None so `active_model_endpoints()`
+    //    falls back to group name `"rep-a"`. Use a URL hint so rep-a is routable immediately.
+    let mut sg_a = make_sample_group("rep-a", "la-1", "rep-a", 0, 0);
+    sg_a.model = None;
+    let sg_b = make_sample_group("rep-b", "lb-1", "Other-Model", 0, 0);
+    app.store
+        .set_launch_url_hint("rep-a".into(), "la-1".into(), url_a.clone());
+    app.store.ingest(&Sample {
+        cluster: "sparks".into(),
+        at: 1_796_785_100_000,
+        nodes: vec![
+            SampleNode {
+                name: "spark-0".into(),
+                reachable: true,
+                error: None,
+                gpus: vec![],
+                groups: vec![sg_a],
+            },
+            SampleNode {
+                name: "spark-1".into(),
+                reachable: true,
+                error: None,
+                gpus: vec![],
+                groups: vec![sg_b],
+            },
+        ],
+    });
+    app.store.set_group_detail(
+        "rep-b",
+        "lb-1",
+        FlareDetail {
+            url: url_b.clone(),
+            model: ModelMetadata {
+                id: "Other-Model".into(),
+                ..ModelMetadata::default()
+            },
+            ..FlareDetail::default()
+        },
+    );
+
+    let r = router(app.clone());
+    let created = r
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/responses")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(r#"{"model":"rep-a","input":"early"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(created.status(), StatusCode::OK);
+    let created_json: Value =
+        serde_json::from_slice(&created.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    let resp_id = created_json["id"].as_str().unwrap().to_owned();
+    let recorded = app
+        .openai
+        .responses
+        .lookup(&resp_id)
+        .expect("affinity recorded");
+    assert_eq!(recorded.launch, "la-1");
+    assert_eq!(recorded.model, "rep-a");
+
+    // 2. `/v1/models` scrape enriches rep-a's model ID from fallback `"rep-a"` to `"Qwen3-32B"`
+    //    under the SAME launch `"la-1"`. Both GET and previous_response_id chaining must succeed.
+    app.store.set_group_detail(
+        "rep-a",
+        "la-1",
+        FlareDetail {
+            url: url_a.clone(),
+            model: ModelMetadata {
+                id: "Qwen3-32B".into(),
+                max_model_len: Some(131_072),
+                ..ModelMetadata::default()
+            },
+            ..FlareDetail::default()
+        },
+    );
+
+    let get_after_enrich = r
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri(format!("/v1/responses/{resp_id}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        get_after_enrich.status(),
+        StatusCode::OK,
+        "GET must remain live when /v1/models enriches model ID under the same launch"
+    );
+
+    let chain_after_enrich = r
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/responses")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "model": "Qwen3-32B",
+                        "previous_response_id": resp_id,
+                        "input": "follow-up"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        chain_after_enrich.status(),
+        StatusCode::OK,
+        "previous_response_id chaining must succeed after model ID enrichment under same launch"
+    );
+    assert_eq!(
+        chain_after_enrich.headers().get("x-chaldea-group").unwrap(),
+        "rep-a"
+    );
+
+    // 3. Restart rep-a with the SAME (group, url, model) but a NEW launch ID `"la-2"`.
+    //    The stale affinity entry for `"la-1"` must be pruned and fail closed with 404.
+    let restart_sample = Sample {
+        cluster: "sparks".into(),
+        at: 1_796_785_200_000,
+        nodes: vec![
+            SampleNode {
+                name: "spark-0".into(),
+                reachable: true,
+                error: None,
+                gpus: vec![],
+                groups: vec![make_sample_group("rep-a", "la-2", "Qwen3-32B", 0, 0)],
+            },
+            SampleNode {
+                name: "spark-1".into(),
+                reachable: true,
+                error: None,
+                gpus: vec![],
+                groups: vec![make_sample_group("rep-b", "lb-1", "Other-Model", 0, 0)],
+            },
+        ],
+    };
+    app.store.ingest(&restart_sample);
+    app.store.set_group_detail(
+        "rep-a",
+        "la-2",
+        FlareDetail {
+            url: url_a.clone(),
+            model: ModelMetadata {
+                id: "Qwen3-32B".into(),
+                max_model_len: Some(131_072),
+                ..ModelMetadata::default()
+            },
+            ..FlareDetail::default()
+        },
+    );
+
+    let stale_chain = r
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/responses")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "model": "Qwen3-32B",
+                        "previous_response_id": resp_id,
+                        "input": "after restart"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(stale_chain.status(), StatusCode::NOT_FOUND);
+    let stale_json: Value =
+        serde_json::from_slice(&stale_chain.into_body().collect().await.unwrap().to_bytes())
+            .unwrap();
+    assert_eq!(stale_json["error"]["code"], "response_not_found");
+    assert!(
+        app.openai.responses.lookup(&resp_id).is_none(),
+        "restarted launch must prune stale affinity entry"
+    );
+
+    // 4. Multi-model HTTP service: chaining with a second model served by the same
+    //    (group, url, launch="") validates and forwards that model cleanly.
+    let (svc_url, srv_svc) =
+        spawn_mock_responses_replica("svc-multi", "resp_svc", hits.clone()).await;
+    let svc_cfg = crate::config::ServiceConfig {
+        id: "svc-multi".into(),
+        name: Some("Multi Model HTTP".into()),
+        kind: crate::config::ServiceKind::Http,
+        driver: crate::config::ServiceDriver::Monitor,
+        url: svc_url.clone(),
+        ..crate::config::ServiceConfig::default()
+    };
+    app.services.register_dynamic(svc_cfg, false).unwrap();
+    app.services.set_status(crate::services::ServiceStatus {
+        id: "svc-multi".into(),
+        name: "Multi Model HTTP".into(),
+        kind: "http".into(),
+        category: None,
+        driver: "monitor".into(),
+        node: "spark-0".into(),
+        url: svc_url.clone(),
+        source: "dynamic".into(),
+        warn_on_flare_overlap: false,
+        stop_on_quiet_hours: false,
+        state: "ready".into(),
+        latency_ms: Some(1),
+        http_status: Some(200),
+        version: None,
+        running: 0,
+        pending: 0,
+        busy: false,
+        models: vec!["Svc-Model-A".into(), "Svc-Model-B".into()],
+        ram_total: None,
+        ram_free: None,
+        vram_total: None,
+        vram_free: None,
+        torch_vram_total: None,
+        torch_vram_free: None,
+        last_error: None,
+        checked_at: 1_796_785_250_000,
+    });
+    let svc_create = r
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/responses")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(r#"{"model":"Svc-Model-A","input":"first"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(svc_create.status(), StatusCode::OK);
+    let svc_json: Value =
+        serde_json::from_slice(&svc_create.into_body().collect().await.unwrap().to_bytes())
+            .unwrap();
+    let svc_id = svc_json["id"].as_str().unwrap().to_owned();
+
+    let svc_chain = r
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/responses")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "model": "Svc-Model-B",
+                        "previous_response_id": svc_id,
+                        "input": "switch model on same service"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(svc_chain.status(), StatusCode::OK);
+    assert_eq!(
+        hits.lock().unwrap().last().unwrap().body["model"],
+        "Svc-Model-B",
+        "multi-model HTTP service chaining must preserve matching requested model"
+    );
+
+    srv_svc.abort();
+    srv_a.abort();
+    srv_b.abort();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn responses_oversized_chunked_json_spills_non_destructively_and_strips_accept_encoding() {
+    use super::proxy::send_upstream_http;
+
+    // 1. Raw chunked HTTP/1.1 upstream serving a 3-chunk 200 OK JSON body larger than our
+    //    test inspection threshold (256 bytes). Must spill cleanly and stream the EXACT body
+    //    with 200 OK instead of returning 502 Bad Gateway.
+    let chunk1 = format!(r#"{{"id":"resp_huge_1","pad1":"{}"#, "a".repeat(120));
+    let chunk2 = format!(r#"","pad2":"{}"#, "b".repeat(260));
+    let chunk3 = r#"","status":"completed"}"#.to_owned();
+    let expected_body = format!("{chunk1}{chunk2}{chunk3}");
+    assert!(expected_body.len() > 256);
+
+    let chunk_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let chunk_addr = chunk_listener.local_addr().unwrap();
+    let (c1, c2, c3) = (chunk1.clone(), chunk2.clone(), chunk3.clone());
+    let chunk_srv = tokio::spawn(async move {
+        let (mut sock, _) = chunk_listener.accept().await.unwrap();
+        let mut req_buf = [0u8; 2048];
+        let _ = sock.read(&mut req_buf).await;
+        let wire = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n\
+             {:x}\r\n{c1}\r\n{:x}\r\n{c2}\r\n{:x}\r\n{c3}\r\n0\r\n\r\n",
+            c1.len(),
+            c2.len(),
+            c3.len(),
+        );
+        let _ = sock.write_all(wire.as_bytes()).await;
+    });
+
+    let (app, dir) = make_test_app(
+        "responses-spill",
+        OpenAiRouterConfig {
+            enabled: true,
+            require_auth: false,
+            ..OpenAiRouterConfig::default()
+        },
+    );
+    let url = format!("http://{chunk_addr}");
+    let target = RouteTarget {
+        model: "Big-Model".into(),
+        group: "big-grp".into(),
+        launch: "big-l1".into(),
+        url: url.clone(),
+        max_model_len: None,
+        model_meta: None,
+        load: 0,
+        sleeping: false,
+        source: "flare",
+    };
+    let (upstream, inflight_guard) = send_upstream_http(
+        &app,
+        &url,
+        "big-grp",
+        &Method::POST,
+        "/v1/responses",
+        &HeaderMap::new(),
+        br#"{"model":"Big-Model","input":"big"}"#,
+        true,
+    )
+    .await
+    .unwrap();
+    let spilled_resp =
+        finish_create_response_json(&app, &target, upstream, inflight_guard, 256).await;
+    assert_eq!(spilled_resp.status(), StatusCode::OK);
+    assert_eq!(
+        spilled_resp.headers().get("x-chaldea-group").unwrap(),
+        "big-grp"
+    );
+    let got_bytes = spilled_resp.into_body().collect().await.unwrap().to_bytes();
+    assert_eq!(
+        got_bytes.as_ref(),
+        expected_body.as_bytes(),
+        "oversized chunked JSON must stream intact with zero lost or duplicated bytes"
+    );
+    assert_eq!(app.openai.errors_total.load(Ordering::Relaxed), 0);
+    assert_eq!(app.openai.active_streams.load(Ordering::Relaxed), 0);
+    chunk_srv.abort();
+
+    // 2. Streaming POST /v1/responses strips Accept-Encoding upstream while keeping Cache-Control,
+    //    and skips SSE inspection if upstream still sends non-identity Content-Encoding.
+    struct SeenSseHeaders {
+        accept_encoding: Option<String>,
+        cache_control: Option<String>,
+    }
+    let seen_headers: Arc<Mutex<Vec<SeenSseHeaders>>> = Arc::new(Mutex::new(Vec::new()));
+    let sh = seen_headers.clone();
+    let sse_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let sse_addr = sse_listener.local_addr().unwrap();
+    let sse_srv = tokio::spawn(async move {
+        let (mut sock, _) = sse_listener.accept().await.unwrap();
+        let mut req_buf = [0u8; 4096];
+        let n = sock.read(&mut req_buf).await.unwrap_or(0);
+        let req_str = String::from_utf8_lossy(&req_buf[..n]);
+        let mut ae = None;
+        let mut cc = None;
+        for line in req_str.lines() {
+            if let Some((k, v)) = line.split_once(':') {
+                if k.eq_ignore_ascii_case("accept-encoding") {
+                    ae = Some(v.trim().to_owned());
+                } else if k.eq_ignore_ascii_case("cache-control") {
+                    cc = Some(v.trim().to_owned());
+                }
+            }
+        }
+        sh.lock().unwrap().push(SeenSseHeaders {
+            accept_encoding: ae,
+            cache_control: cc,
+        });
+        // Simulate an upstream ignoring Accept-Encoding and returning Content-Encoding: gzip.
+        let body = "data: {\"id\":\"resp_compressed_skip\"}\n\n";
+        let wire = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Encoding: gzip\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        let _ = sock.write_all(wire.as_bytes()).await;
+    });
+    seed_serving_group(
+        &app.store,
+        "sse-grp",
+        "Stream-Model",
+        &format!("http://{sse_addr}"),
+        0,
+        0,
+    );
+    let sse_res = router(app.clone())
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/responses")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::ACCEPT_ENCODING, "gzip, br")
+                .header(header::CACHE_CONTROL, "no-store")
+                .body(Body::from(
+                    r#"{"model":"Stream-Model","input":"stream","stream":true}"#,
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(sse_res.status(), StatusCode::OK);
+    let _ = sse_res.into_body().collect().await.unwrap();
+    let captured = seen_headers.lock().unwrap();
+    assert_eq!(captured.len(), 1);
+    assert_eq!(
+        captured[0].accept_encoding, None,
+        "Accept-Encoding must be stripped on streaming POST /v1/responses"
+    );
+    assert_eq!(
+        captured[0].cache_control.as_deref(),
+        Some("no-store"),
+        "Cache-Control must be preserved on streaming POST /v1/responses"
+    );
+    assert!(
+        app.openai
+            .responses
+            .lookup("resp_compressed_skip")
+            .is_none(),
+        "SSE inspector must be skipped when upstream sends non-identity Content-Encoding"
+    );
+
+    sse_srv.abort();
     let _ = std::fs::remove_dir_all(&dir);
 }

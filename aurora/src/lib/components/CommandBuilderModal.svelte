@@ -78,7 +78,7 @@
 	interface CoreParamRow {
 		id: number;
 		name: string;
-		value: string;
+		value: string | number | null;
 	}
 
 	let coreParams = $state<CoreParamRow[]>([]);

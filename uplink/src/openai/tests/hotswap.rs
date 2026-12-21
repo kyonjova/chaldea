@@ -2064,3 +2064,346 @@ async fn wake_prefers_awake_replica_and_enforces_quiet_hours_ups_lease_and_max_w
     let _ = std::fs::remove_dir_all(&dir);
     let _ = std::fs::remove_dir_all(&dir_qh);
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn wake_pins_freshly_woken_replica_across_two_sleeping_siblings() {
+    use std::os::unix::fs::PermissionsExt;
+    use tokio::net::TcpListener;
+
+    let hits_a = Arc::new(AtomicU64::new(0));
+    let hits_b = Arc::new(AtomicU64::new(0));
+    let spawn_replica = |tag: &'static str, hits: Arc<AtomicU64>| async move {
+        let h_chat = hits.clone();
+        let h_resp = hits.clone();
+        let app = Router::new()
+            .route(
+                "/v1/chat/completions",
+                post(move || {
+                    let h = h_chat.clone();
+                    async move {
+                        h.fetch_add(1, Ordering::Relaxed);
+                        (
+                            StatusCode::OK,
+                            [(header::CONTENT_TYPE, "application/json")],
+                            format!(r#"{{"id":"cmpl-{tag}","replica":"{tag}","choices":[]}}"#),
+                        )
+                    }
+                }),
+            )
+            .route(
+                "/v1/responses",
+                post(move || {
+                    let h = h_resp.clone();
+                    async move {
+                        h.fetch_add(1, Ordering::Relaxed);
+                        (
+                            StatusCode::OK,
+                            [(header::CONTENT_TYPE, "application/json")],
+                            format!(
+                                r#"{{"id":"resp_{tag}_1","object":"response","replica":"{tag}"}}"#
+                            ),
+                        )
+                    }
+                }),
+            );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        (format!("http://{addr}"), handle)
+    };
+    let (url_a, srv_a) = spawn_replica("rep-a", hits_a.clone()).await;
+    let (url_b, srv_b) = spawn_replica("rep-b", hits_b.clone()).await;
+
+    let dir = std::env::temp_dir().join(format!(
+        "chaldea-wake-two-sleep-{}-{}",
+        std::process::id(),
+        NEXT_TEST_DIR.fetch_add(1, Ordering::Relaxed)
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("state")).unwrap();
+
+    let marker_a = dir.join("sleep-a");
+    let marker_b = dir.join("sleep-b");
+    let wake_log = dir.join("woken.log");
+    std::fs::write(&marker_a, "2\n").unwrap();
+    std::fs::write(&marker_b, "2\n").unwrap();
+    std::fs::write(&wake_log, "").unwrap();
+    let flare_bin = dir.join("fake-flare-two-sleep");
+    let script = format!(
+        r#"#!/bin/sh
+set -eu
+case "$1 $2" in
+  "orbit ls")
+    if [ -f "{marker_a}" ]; then sa=true; la=2; else sa=false; la=null; fi
+    if [ -f "{marker_b}" ]; then sb=true; lb=2; else sb=false; lb=null; fi
+    printf '{{"cluster":"sparks","saved":[{{"name":"rep-a","core":"/cores/m","state":"running","model":"Model-Twin","url":"{url_a}","nodes":["spark-0"]}},{{"name":"rep-b","core":"/cores/m","state":"running","model":"Model-Twin","url":"{url_b}","nodes":["spark-1"]}}],"nodes":[{{"name":"spark-0","reachable":true,"error":null,"groups":[{{"id":"la-1","name":"rep-a","rank":0,"running":true,"sleeping":%s,"sleep_level":%s,"exit":null,"uptime_seconds":60,"model":"Model-Twin"}}]}},{{"name":"spark-1","reachable":true,"error":null,"groups":[{{"id":"lb-1","name":"rep-b","rank":0,"running":true,"sleeping":%s,"sleep_level":%s,"exit":null,"uptime_seconds":60,"model":"Model-Twin"}}]}}]}}\n' "$sa" "$la" "$sb" "$lb"
+    ;;
+  "orbit wake")
+    grp="$3"
+    echo "$grp" >> "{wake_log}"
+    if [ "$grp" = "rep-a" ]; then rm -f "{marker_a}"; fi
+    if [ "$grp" = "rep-b" ]; then rm -f "{marker_b}"; fi
+    echo "group $grp awake" >&2
+    ;;
+  *)
+    echo "unexpected args: $*" >&2
+    exit 1
+    ;;
+esac
+"#,
+        marker_a = marker_a.display(),
+        marker_b = marker_b.display(),
+        wake_log = wake_log.display(),
+        url_a = url_a,
+        url_b = url_b,
+    );
+    std::fs::write(&flare_bin, script).unwrap();
+    let mut perms = std::fs::metadata(&flare_bin).unwrap().permissions();
+    perms.set_mode(0o755);
+    std::fs::set_permissions(&flare_bin, perms).unwrap();
+
+    let cfg = Config {
+        flare: flare_bin,
+        openai: OpenAiRouterConfig {
+            enabled: true,
+            require_auth: false,
+            hotswap: OpenAiHotswapConfig {
+                wake_sleeping_groups: true,
+                ..OpenAiHotswapConfig::default()
+            },
+            ..OpenAiRouterConfig::default()
+        },
+        ..Config::default()
+    };
+    let app = Arc::new(App::new(
+        cfg.clone(),
+        Flare::cli(cfg.flare.clone(), None, Vec::new()),
+        Arc::new(Store::new()),
+        Keys::open(&dir).unwrap(),
+        None,
+        dir.join("state"),
+    ));
+
+    let seed_both_sleeping = |store: &Store| {
+        let mut sg_a = make_sample_group("rep-a", "la-1", "Model-Twin", 0, 0);
+        sg_a.sleeping = true;
+        sg_a.sleep_level = Some(2);
+        let mut sg_b = make_sample_group("rep-b", "lb-1", "Model-Twin", 0, 0);
+        sg_b.sleeping = true;
+        sg_b.sleep_level = Some(2);
+        store.ingest(&Sample {
+            cluster: "sparks".into(),
+            at: 1_796_785_600_000,
+            nodes: vec![
+                SampleNode {
+                    name: "spark-0".into(),
+                    reachable: true,
+                    error: None,
+                    gpus: vec![],
+                    groups: vec![sg_a],
+                },
+                SampleNode {
+                    name: "spark-1".into(),
+                    reachable: true,
+                    error: None,
+                    gpus: vec![],
+                    groups: vec![sg_b],
+                },
+            ],
+        });
+        store.set_group_detail(
+            "rep-a",
+            "la-1",
+            FlareDetail {
+                url: url_a.clone(),
+                sleeping: true,
+                model: ModelMetadata {
+                    id: "Model-Twin".into(),
+                    ..ModelMetadata::default()
+                },
+                ..FlareDetail::default()
+            },
+        );
+        store.set_group_detail(
+            "rep-b",
+            "lb-1",
+            FlareDetail {
+                url: url_b.clone(),
+                sleeping: true,
+                model: ModelMetadata {
+                    id: "Model-Twin".into(),
+                    ..ModelMetadata::default()
+                },
+                ..FlareDetail::default()
+            },
+        );
+    };
+
+    // 1. POST /v1/chat/completions with rr_counter = 0 selects rep-a, wakes rep-a, and MUST
+    //    route strictly to freshly woken rep-a (never rotating to still-sleeping rep-b).
+    seed_both_sleeping(&app.store);
+    app.openai.rr_counter.store(0, Ordering::Relaxed);
+    let r = router(app.clone());
+    let chat_resp = r
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/chat/completions")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    r#"{"model":"Model-Twin","messages":[{"role":"user","content":"hi"}]}"#,
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(chat_resp.status(), StatusCode::OK);
+    assert_eq!(chat_resp.headers().get("x-chaldea-group").unwrap(), "rep-a");
+    let _ = chat_resp.into_body().collect().await.unwrap();
+    assert_eq!(hits_a.load(Ordering::Relaxed), 1);
+    assert_eq!(hits_b.load(Ordering::Relaxed), 0);
+    assert_eq!(std::fs::read_to_string(&wake_log).unwrap().trim(), "rep-a");
+    assert_eq!(
+        app.openai.rr_counter.load(Ordering::Relaxed),
+        1,
+        "post-wake re-rank must not burn a second rr_counter tick"
+    );
+
+    // 2. Same check for POST /v1/responses: reset both to sleeping and rr_counter = 0.
+    std::fs::write(&marker_a, "2\n").unwrap();
+    std::fs::write(&marker_b, "2\n").unwrap();
+    std::fs::write(&wake_log, "").unwrap();
+    seed_both_sleeping(&app.store);
+    app.openai.rr_counter.store(0, Ordering::Relaxed);
+    let resp_res = r
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/responses")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(r#"{"model":"Model-Twin","input":"hello"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp_res.status(), StatusCode::OK);
+    assert_eq!(resp_res.headers().get("x-chaldea-group").unwrap(), "rep-a");
+    let _ = resp_res.into_body().collect().await.unwrap();
+    assert_eq!(hits_a.load(Ordering::Relaxed), 2);
+    assert_eq!(hits_b.load(Ordering::Relaxed), 0);
+    assert_eq!(std::fs::read_to_string(&wake_log).unwrap().trim(), "rep-a");
+    assert_eq!(app.openai.rr_counter.load(Ordering::Relaxed), 1);
+
+    srv_a.abort();
+    srv_b.abort();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn wake_joins_existing_wake_operation_and_blocks_idle_return_tick() {
+    use tokio::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let url = format!("http://{addr}");
+    let srv = tokio::spawn(async move {
+        let _ = axum::serve(
+            listener,
+            Router::new().route(
+                "/v1/chat/completions",
+                post(|| async {
+                    (
+                        StatusCode::OK,
+                        [(header::CONTENT_TYPE, "application/json")],
+                        r#"{"id":"cmpl-joined","choices":[]}"#,
+                    )
+                }),
+            ),
+        )
+        .await;
+    });
+
+    let dir = std::env::temp_dir().join(format!(
+        "chaldea-wake-join-{}-{}",
+        std::process::id(),
+        NEXT_TEST_DIR.fetch_add(1, Ordering::Relaxed)
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("state")).unwrap();
+    let (flare_bin, _marker, count_file) =
+        write_wake_fake_flare(&dir, "sleepy", "Model-S", &url, "0.25");
+
+    let cfg = Config {
+        flare: flare_bin,
+        openai: OpenAiRouterConfig {
+            enabled: true,
+            require_auth: false,
+            hotswap: OpenAiHotswapConfig {
+                enabled: true,
+                allowed_groups: vec!["sleepy".into(), "baseline".into()],
+                idle_return_group: Some("baseline".into()),
+                idle_return_seconds: 1,
+                wake_sleeping_groups: true,
+                ..OpenAiHotswapConfig::default()
+            },
+            ..OpenAiRouterConfig::default()
+        },
+        ..Config::default()
+    };
+    let app = Arc::new(App::new(
+        cfg.clone(),
+        Flare::cli(cfg.flare.clone(), None, Vec::new()),
+        Arc::new(Store::new()),
+        Keys::open(&dir).unwrap(),
+        None,
+        dir.join("state"),
+    ));
+    seed_sleeping_group(&app.store, "sleepy", "launch-1", "Model-S", &url, true, 0);
+
+    // 1. Start an external `control::wake` for `sleepy`, then immediately send a chat request:
+    //    `run_wake_task` must join the running `Wake` op instead of returning `503 hotswap_busy`.
+    let external_op = crate::control::wake(&app, "sleepy", "operator")
+        .await
+        .expect("external wake starts");
+    assert_eq!(external_op.kind, crate::control::OperationKind::Wake);
+    assert_eq!(external_op.group, "sleepy");
+
+    let resp = router(app.clone())
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/chat/completions")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    r#"{"model":"Model-S","messages":[{"role":"user","content":"join"}]}"#,
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        resp.status(),
+        StatusCode::OK,
+        "chat request must join in-progress wake instead of failing with 503 hotswap_busy"
+    );
+    let _ = resp.into_body().collect().await.unwrap();
+    assert_eq!(std::fs::read_to_string(&count_file).unwrap().trim(), "1");
+
+    // 2. While `wake_coordinator` has an in-flight entry (even with no `control::Operation`
+    //    yet acquired), `idle_return_tick` must return `SwapInFlight`.
+    app.openai
+        .wake_coordinator
+        .insert_pending_for_test("sleepy");
+    let outcome = idle_return_tick(&app, now_millis() + 60_000).await;
+    assert_eq!(outcome, IdleReturnTickOutcome::SwapInFlight);
+    app.openai.wake_coordinator.remove_for_test("sleepy");
+
+    srv.abort();
+    let _ = std::fs::remove_dir_all(&dir);
+}

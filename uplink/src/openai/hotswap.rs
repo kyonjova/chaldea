@@ -198,6 +198,29 @@ impl WakeCoordinator {
             .unwrap_or_else(|e| e.into_inner())
             .is_empty()
     }
+
+    #[cfg(test)]
+    pub(super) fn insert_pending_for_test(&self, group: &str) {
+        let (_tx, done_rx) = watch::channel(None);
+        self.in_flight
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(
+                group.to_owned(),
+                InFlightWake {
+                    done_rx,
+                    waiters: Arc::new(AtomicUsize::new(0)),
+                },
+            );
+    }
+
+    #[cfg(test)]
+    pub(super) fn remove_for_test(&self, group: &str) {
+        self.in_flight
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(group);
+    }
 }
 
 struct InFlightWakeGuard {
@@ -460,6 +483,11 @@ async fn run_wake_task(
 
     let op = match control::wake(&app, &target_group, "openai-wake").await {
         Ok(op) => op,
+        Err(Refusal::Busy(op))
+            if op.kind == crate::control::OperationKind::Wake && op.group == target_group =>
+        {
+            *op
+        }
         Err(Refusal::State(msg)) if msg.ends_with("is not sleeping") => {
             app.store.clear_group_sleeping(&target_group);
             app.store.touch_group_activity(&target_group);
@@ -1459,7 +1487,7 @@ pub(crate) async fn idle_return_tick(app: &Arc<App>, now_ms: u64) -> IdleReturnT
         .in_flight_swap
         .lock()
         .unwrap_or_else(|e| e.into_inner());
-    if slot.is_some() {
+    if slot.is_some() || app.openai.wake_coordinator.has_in_flight() {
         return IdleReturnTickOutcome::SwapInFlight;
     }
 

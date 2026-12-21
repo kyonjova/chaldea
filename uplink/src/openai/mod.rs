@@ -333,6 +333,7 @@ impl Drop for InflightGuard {
 struct RouteTarget {
     model: String,
     group: String,
+    launch: String,
     url: String,
     max_model_len: Option<u64>,
     model_meta: Option<ModelMetadata>,
@@ -350,6 +351,7 @@ fn collect_targets(app: &App) -> Vec<RouteTarget> {
         targets.push(RouteTarget {
             model: ep.model,
             group: ep.group,
+            launch: ep.launch,
             url,
             max_model_len: ep.max_model_len,
             model_meta: ep.model_meta,
@@ -372,6 +374,7 @@ fn collect_targets(app: &App) -> Vec<RouteTarget> {
                 targets.push(RouteTarget {
                     model,
                     group: svc.id.clone(),
+                    launch: String::new(),
                     url: svc.url.clone(),
                     max_model_len: None,
                     model_meta: None,

@@ -2,9 +2,10 @@
 //! and `GET`/`DELETE /v1/responses/{id}` lifecycle forwarding.
 
 use super::proxy::{
-    RouteKind, connect_first_target, extract_hotswap_caller, rank_active_alias_targets,
-    rank_targets, read_upstream_body_bounded, send_upstream_http, stream_upstream_response,
-    stream_upstream_response_with_tap, strip_headers_for_json_inspect,
+    BufferedOrSpilled, RouteKind, UpstreamHttpResponse, connect_first_target,
+    extract_hotswap_caller, rank_active_alias_targets, rank_post_wake_targets, rank_targets,
+    send_upstream_http, stream_upstream_response, stream_upstream_response_with_prefix,
+    stream_upstream_response_with_tap, strip_headers_for_json_inspect, try_buffer_upstream_body,
     write_and_read_upstream_head,
 };
 use super::videos::build_buffered_response;
@@ -13,11 +14,13 @@ use super::*;
 pub(super) const MAX_RESPONSE_AFFINITY_ENTRIES: usize = 1024;
 pub(super) const RESPONSE_AFFINITY_TTL: Duration = Duration::from_secs(3600);
 const MAX_RESPONSE_INSPECT_BYTES: usize = 16 * 1024 * 1024;
-const MAX_SSE_LINE_BYTES: usize = 64 * 1024;
+const RESPONSE_JSON_BUFFER_TIMEOUT: Duration = Duration::from_secs(30);
+const MAX_SSE_LINE_BYTES: usize = 256 * 1024;
 
 #[derive(Clone, Debug)]
 pub(super) struct ResponseAffinityEntry {
     pub(super) group: String,
+    pub(super) launch: String,
     pub(super) url: String,
     pub(super) model: String,
     pub(super) recorded_at: Instant,
@@ -37,7 +40,14 @@ impl ResponseAffinityRegistry {
         map.retain(|_, v| now.saturating_duration_since(v.last_used_at) < RESPONSE_AFFINITY_TTL);
     }
 
-    pub(super) fn record(&self, id: String, group: String, url: String, model: String) {
+    pub(super) fn record(
+        &self,
+        id: String,
+        group: String,
+        launch: String,
+        url: String,
+        model: String,
+    ) {
         if !is_valid_response_id(&id) {
             return;
         }
@@ -58,6 +68,7 @@ impl ResponseAffinityRegistry {
             id,
             ResponseAffinityEntry {
                 group,
+                launch,
                 url,
                 model,
                 recorded_at,
@@ -147,13 +158,17 @@ fn response_not_found(msg: impl Into<String>) -> Response {
     )
 }
 
+fn matches_affinity_replica(target: &RouteTarget, entry: &ResponseAffinityEntry) -> bool {
+    target.group == entry.group && target.url == entry.url && target.launch == entry.launch
+}
+
 fn resolve_response_owner(app: &App, id: &str) -> Result<RouteTarget, Box<Response>> {
     let targets = collect_targets(app);
     if let Some(entry) = app.openai.responses.lookup(id) {
-        if let Some(live) = targets
+        let mut matching = targets
             .into_iter()
-            .find(|t| t.group == entry.group && t.url == entry.url && t.model == entry.model)
-        {
+            .filter(|t| matches_affinity_replica(t, &entry));
+        if let Some(live) = matching.next() {
             return Ok(live);
         }
         app.openai.responses.remove(id);
@@ -212,11 +227,12 @@ fn extract_response_id_from_json(body: &[u8]) -> Option<String> {
 
 /// Zero-delay pass-through SSE scanner that inspects each streamed chunk for the first valid
 /// `response.id` (from `val["response"]["id"]` or top-level `val["id"]`) and records it in
-/// `ResponseAffinityRegistry`. Line buffers are capped at `MAX_SSE_LINE_BYTES` (64 KiB) so
+/// `ResponseAffinityRegistry`. Line buffers are capped at `MAX_SSE_LINE_BYTES` (256 KiB) so
 /// oversized delta lines never grow memory.
 pub(super) struct SseResponseIdInspector {
     registry: Arc<ResponseAffinityRegistry>,
     group: String,
+    launch: String,
     url: String,
     model: String,
     line_buf: Vec<u8>,
@@ -228,12 +244,14 @@ impl SseResponseIdInspector {
     pub(super) fn new(
         registry: Arc<ResponseAffinityRegistry>,
         group: String,
+        launch: String,
         url: String,
         model: String,
     ) -> Self {
         Self {
             registry,
             group,
+            launch,
             url,
             model,
             line_buf: Vec::new(),
@@ -304,6 +322,7 @@ impl SseResponseIdInspector {
             self.registry.record(
                 id.to_owned(),
                 self.group.clone(),
+                self.launch.clone(),
                 self.url.clone(),
                 self.model.clone(),
             );
@@ -399,10 +418,6 @@ pub(super) async fn create_response(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_owned);
-    let is_stream_req = parsed
-        .get("stream")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
     let is_active_alias = explicit_model.as_deref().is_some_and(|m| {
         app.config
             .openai
@@ -415,9 +430,15 @@ pub(super) async fn create_response(
 
     let ranked_owned: Vec<RouteTarget> = if let Some(prev_id) = previous_response_id {
         if let Some(entry) = app.openai.responses.lookup(&prev_id) {
-            let Some(owner) = targets
+            let replica_targets: Vec<RouteTarget> = targets
                 .iter()
-                .find(|t| t.group == entry.group && t.url == entry.url && t.model == entry.model)
+                .filter(|t| matches_affinity_replica(t, &entry))
+                .cloned()
+                .collect();
+            let Some(default_owner) = replica_targets
+                .iter()
+                .find(|t| t.model == entry.model)
+                .or_else(|| replica_targets.first())
                 .cloned()
             else {
                 app.openai.responses.remove(&prev_id);
@@ -428,14 +449,18 @@ pub(super) async fn create_response(
                 ));
             };
 
-            if let Some(ref req_model) = explicit_model
+            let owner = if let Some(ref req_model) = explicit_model
                 && !is_active_alias
             {
                 let alias_matches_owner = policy
                     .as_ref()
                     .and_then(|p| p.alias_target(req_model))
-                    .is_some_and(|mapped| mapped == owner.group);
-                if req_model != &owner.model && req_model != &owner.group && !alias_matches_owner {
+                    .is_some_and(|mapped| mapped == default_owner.group);
+                if let Some(exact) = replica_targets.iter().find(|t| t.model == *req_model) {
+                    exact.clone()
+                } else if req_model == &default_owner.group || alias_matches_owner {
+                    default_owner
+                } else {
                     app.openai.errors_total.fetch_add(1, Ordering::Relaxed);
                     return openai_error(
                         StatusCode::BAD_REQUEST,
@@ -443,22 +468,31 @@ pub(super) async fn create_response(
                         "model_mismatch",
                         format!(
                             "Previous response '{prev_id}' belongs to model '{}' (group '{}'), not '{req_model}'",
-                            owner.model, owner.group
+                            default_owner.model, default_owner.group
                         ),
                     );
                 }
-            }
+            } else {
+                default_owner
+            };
 
             let owner = if owner.sleeping && app.config.openai.hotswap.wake_sleeping_groups {
+                let preferred_model = owner.model.clone();
                 let caller = extract_hotswap_caller(&extensions, &headers, &uri);
                 if let Err(err_resp) = ensure_group_awake(&app, &owner.group, caller).await {
                     app.openai.errors_total.fetch_add(1, Ordering::Relaxed);
                     return *err_resp;
                 }
-                let refreshed = collect_targets(&app);
-                match refreshed.into_iter().find(|t| {
-                    t.group == entry.group && t.url == entry.url && t.model == entry.model
-                }) {
+                let refreshed: Vec<RouteTarget> = collect_targets(&app)
+                    .into_iter()
+                    .filter(|t| matches_affinity_replica(t, &entry))
+                    .collect();
+                match refreshed
+                    .iter()
+                    .find(|t| t.model == preferred_model)
+                    .or_else(|| refreshed.first())
+                    .cloned()
+                {
                     Some(live) => live,
                     None => {
                         app.openai.responses.remove(&prev_id);
@@ -512,13 +546,18 @@ pub(super) async fn create_response(
 
             if target.sleeping && app.config.openai.hotswap.wake_sleeping_groups {
                 let wake_group = target.group.clone();
+                let wake_url = target.url.clone();
+                let wake_launch = target.launch.clone();
                 let caller = extract_hotswap_caller(&extensions, &headers, &uri);
                 if let Err(err_resp) = ensure_group_awake(&app, &wake_group, caller).await {
                     app.openai.errors_total.fetch_add(1, Ordering::Relaxed);
                     return *err_resp;
                 }
                 let refreshed = collect_targets(&app);
-                target = match refreshed.into_iter().find(|t| t.group == wake_group) {
+                target = match refreshed
+                    .into_iter()
+                    .find(|t| t.group == wake_group && t.url == wake_url && t.launch == wake_launch)
+                {
                     Some(live) => live,
                     None => {
                         app.openai.errors_total.fetch_add(1, Ordering::Relaxed);
@@ -610,31 +649,40 @@ pub(super) async fn create_response(
         }
 
         if app.config.openai.hotswap.wake_sleeping_groups && ranked[0].sleeping {
-            let wake_group = ranked[0].group.clone();
             let caller = extract_hotswap_caller(&extensions, &headers, &uri);
-            if let Err(err_resp) = ensure_group_awake(&app, &wake_group, caller).await {
-                app.openai.errors_total.fetch_add(1, Ordering::Relaxed);
-                return *err_resp;
-            }
-            targets = collect_targets(&app);
-            ranked = rank_targets(
-                &targets,
-                &requested_model,
-                mapped_group.as_deref(),
-                &app.openai.rr_counter,
-            );
-            if ranked.is_empty() && is_active_alias {
-                ranked =
-                    rank_active_alias_targets(&targets, RouteKind::Chat, &app.openai.rr_counter);
-            }
-            if ranked.is_empty() {
-                app.openai.errors_total.fetch_add(1, Ordering::Relaxed);
-                return openai_error(
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    "server_error",
-                    "model_not_loaded",
-                    format!("Group '{wake_group}' is no longer serving after wake; retry shortly"),
+            let max_wakes = ranked.len();
+            for _ in 0..max_wakes {
+                if !ranked[0].sleeping {
+                    break;
+                }
+                let wake_group = ranked[0].group.clone();
+                if let Err(err_resp) = ensure_group_awake(&app, &wake_group, caller.clone()).await {
+                    app.openai.errors_total.fetch_add(1, Ordering::Relaxed);
+                    return *err_resp;
+                }
+                targets = collect_targets(&app);
+                ranked = rank_post_wake_targets(
+                    &targets,
+                    &requested_model,
+                    mapped_group.as_deref(),
+                    is_active_alias,
+                    RouteKind::Chat,
+                    &wake_group,
                 );
+                if ranked.is_empty() {
+                    app.openai.errors_total.fetch_add(1, Ordering::Relaxed);
+                    return openai_error(
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "server_error",
+                        "model_not_loaded",
+                        format!(
+                            "Group '{wake_group}' is no longer serving after wake; retry shortly"
+                        ),
+                    );
+                }
+                if ranked[0].group == wake_group {
+                    break;
+                }
             }
         }
         ranked.into_iter().cloned().collect()
@@ -667,11 +715,7 @@ pub(super) async fn create_response(
         .path_and_query()
         .map(|pq| pq.as_str())
         .unwrap_or("/v1/responses");
-    let forward_headers = if !is_stream_req {
-        Some(strip_headers_for_json_inspect(&headers))
-    } else {
-        None
-    };
+    let forward_headers = strip_headers_for_json_inspect(&headers);
 
     let upstream = match write_and_read_upstream_head(
         stream,
@@ -680,7 +724,7 @@ pub(super) async fn create_response(
         &base_path,
         &Method::POST,
         incoming_pq,
-        forward_headers.as_ref().unwrap_or(&headers),
+        &forward_headers,
         &forward_body,
         true,
     )
@@ -698,10 +742,13 @@ pub(super) async fn create_response(
     }
 
     let mime = response_content_type_mime(&upstream.headers);
-    if mime.as_deref() == Some("text/event-stream") {
+    if mime.as_deref() == Some("text/event-stream")
+        && !has_non_identity_content_encoding(&upstream.headers)
+    {
         let mut inspector = SseResponseIdInspector::new(
             app.openai.responses.clone(),
             target.group.clone(),
+            target.launch.clone(),
             target.url.clone(),
             target.model.clone(),
         );
@@ -716,40 +763,65 @@ pub(super) async fn create_response(
 
     if mime.as_deref() == Some("application/json")
         && !has_non_identity_content_encoding(&upstream.headers)
-        && upstream
-            .content_length
-            .is_none_or(|len| len <= MAX_RESPONSE_INSPECT_BYTES as u64)
     {
-        let status = upstream.status;
-        let resp_headers = upstream.headers.clone();
-        match read_upstream_body_bounded(upstream, MAX_RESPONSE_INSPECT_BYTES).await {
-            Ok(bytes) => {
-                if let Some(id) = extract_response_id_from_json(&bytes) {
-                    app.openai.responses.record(
-                        id,
-                        target.group.clone(),
-                        target.url.clone(),
-                        target.model.clone(),
-                    );
-                }
-                app.openai.touch_activity();
-                app.store.touch_group_activity(&target.group);
-                drop(inflight_guard);
-                return build_buffered_response(status, resp_headers, &target.group, bytes);
-            }
-            Err(msg) => {
-                app.openai.errors_total.fetch_add(1, Ordering::Relaxed);
-                return openai_error(
-                    StatusCode::BAD_GATEWAY,
-                    "server_error",
-                    "upstream_read_failed",
-                    msg,
-                );
-            }
-        }
+        return finish_create_response_json(
+            &app,
+            target,
+            upstream,
+            inflight_guard,
+            MAX_RESPONSE_INSPECT_BYTES,
+        )
+        .await;
     }
 
     stream_upstream_response(&app, target.group.clone(), upstream, inflight_guard)
+}
+
+pub(super) async fn finish_create_response_json(
+    app: &App,
+    target: &RouteTarget,
+    upstream: UpstreamHttpResponse,
+    inflight_guard: InflightGuard,
+    max_inspect_bytes: usize,
+) -> Response {
+    let status = upstream.status;
+    let resp_headers = upstream.headers.clone();
+    match try_buffer_upstream_body(upstream, max_inspect_bytes, RESPONSE_JSON_BUFFER_TIMEOUT).await
+    {
+        Ok(BufferedOrSpilled::Buffered(bytes)) => {
+            if let Some(id) = extract_response_id_from_json(&bytes) {
+                app.openai.responses.record(
+                    id,
+                    target.group.clone(),
+                    target.launch.clone(),
+                    target.url.clone(),
+                    target.model.clone(),
+                );
+            }
+            app.openai.touch_activity();
+            app.store.touch_group_activity(&target.group);
+            drop(inflight_guard);
+            build_buffered_response(status, resp_headers, &target.group, bytes)
+        }
+        Ok(BufferedOrSpilled::Spilled { prefix, upstream }) => {
+            stream_upstream_response_with_prefix(
+                app,
+                target.group.clone(),
+                prefix,
+                upstream,
+                inflight_guard,
+            )
+        }
+        Err(msg) => {
+            app.openai.errors_total.fetch_add(1, Ordering::Relaxed);
+            openai_error(
+                StatusCode::BAD_GATEWAY,
+                "server_error",
+                "upstream_read_failed",
+                msg,
+            )
+        }
+    }
 }
 
 async fn forward_response_by_id(
@@ -776,6 +848,7 @@ async fn forward_response_by_id(
     if target.sleeping && app.config.openai.hotswap.wake_sleeping_groups {
         let wake_group = target.group.clone();
         let wake_url = target.url.clone();
+        let wake_launch = target.launch.clone();
         let caller = extract_hotswap_caller(&extensions, &headers, &uri);
         if let Err(err_resp) = ensure_group_awake(&app, &wake_group, caller).await {
             app.openai.errors_total.fetch_add(1, Ordering::Relaxed);
@@ -783,7 +856,7 @@ async fn forward_response_by_id(
         }
         target = match collect_targets(&app)
             .into_iter()
-            .find(|t| t.group == wake_group && t.url == wake_url)
+            .find(|t| t.group == wake_group && t.url == wake_url && t.launch == wake_launch)
         {
             Some(live) => live,
             None => {

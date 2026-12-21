@@ -862,7 +862,10 @@ fn parse_le_bound(raw: &str) -> Option<f64> {
         return Some(f64::INFINITY);
     }
     let val = trimmed.parse::<f64>().ok()?;
-    (!val.is_nan()).then_some(val)
+    if val.is_nan() || val == f64::NEG_INFINITY {
+        return None;
+    }
+    Some(if val == 0.0 { 0.0 } else { val })
 }
 
 /// Parse Prometheus 0.0.4 exposition text into scalar gauges, labeled series, and sorted
@@ -957,11 +960,13 @@ pub fn histogram_quantile(buckets: &[(f64, u64)], q: f64) -> Option<f64> {
         return None;
     }
 
-    // Copy and ensure ascending `le` order and non-decreasing cumulative counts.
+    // Copy, reject NaN / -Inf, normalize -0.0 -> 0.0, and ensure ascending `le` order and
+    // non-decreasing cumulative counts.
     let mut sorted: Vec<(f64, u64)> = buckets
         .iter()
         .copied()
-        .filter(|(le, _)| !le.is_nan())
+        .filter(|(le, _)| le.is_finite() || *le == f64::INFINITY)
+        .map(|(le, count)| (if le == 0.0 { 0.0 } else { le }, count))
         .collect();
     if sorted.is_empty() {
         return None;
@@ -1010,7 +1015,8 @@ pub fn histogram_quantile(buckets: &[(f64, u64)], q: f64) -> Option<f64> {
         return Some(lower);
     }
     let fraction = ((rank - prev_count) / delta).clamp(0.0, 1.0);
-    Some(lower + (upper - lower) * fraction)
+    let est = lower + (upper - lower) * fraction;
+    est.is_finite().then_some(est)
 }
 
 fn parse_prom_labels(raw: &str) -> HashMap<String, String> {
@@ -2451,5 +2457,51 @@ flare_cache_reused_tokens_total 50
         let rm3 = d3.request_metrics.as_ref().expect("tick3 request_metrics");
         assert!((rm3.prefix_cache_token_hit_rate.unwrap() - 0.5).abs() < 1e-9);
         assert!(rm3.prefix_cache_live_token_hit_rate.is_none());
+    }
+
+    #[test]
+    fn histogram_rejects_neg_inf_normalizes_neg_zero_and_never_returns_non_finite() {
+        assert_eq!(parse_le_bound("-Inf"), None);
+        assert_eq!(parse_le_bound("-inf"), None);
+        assert_eq!(parse_le_bound("-infinity"), None);
+        assert_eq!(parse_le_bound("NaN"), None);
+        let zero = parse_le_bound("-0.0").expect("normalized -0.0");
+        assert_eq!(zero.to_bits(), 0.0_f64.to_bits());
+
+        let text = "\
+flare_time_to_first_token_seconds_bucket{le=\"-Inf\"} 1
+flare_time_to_first_token_seconds_bucket{le=\"-0.0\"} 2
+flare_time_to_first_token_seconds_bucket{le=\"0.0\"} 3
+flare_time_to_first_token_seconds_bucket{le=\"1.0\"} 10
+flare_time_to_first_token_seconds_bucket{le=\"+Inf\"} 10
+";
+        let (_, _, hist) = parse_prometheus_with_histograms(text);
+        let buckets = hist
+            .get("flare_time_to_first_token_seconds")
+            .expect("histogram buckets");
+        // `-Inf` is dropped; `-0.0` and `0.0` merge into a single `0.0` bucket with count 5.
+        assert_eq!(buckets.len(), 3);
+        assert_eq!(buckets[0].0.to_bits(), 0.0_f64.to_bits());
+        assert_eq!(buckets[0].1, 5);
+        assert_eq!(buckets[1], (1.0, 10));
+        assert_eq!(buckets[2], (f64::INFINITY, 10));
+
+        // Direct `histogram_quantile` calls reject `-Inf`, normalize `-0.0`, and never emit NaN/Inf.
+        assert_eq!(histogram_quantile(&[(f64::NEG_INFINITY, 5)], 0.5), None);
+        let with_neg_inf = vec![
+            (f64::NEG_INFINITY, 2),
+            (-0.0, 2),
+            (1.0, 10),
+            (f64::INFINITY, 10),
+        ];
+        for q in [0.0, 0.1, 0.5, 0.95, 1.0] {
+            if let Some(v) = histogram_quantile(&with_neg_inf, q) {
+                assert!(v.is_finite(), "non-finite quantile {v} for q={q}");
+                assert!(!v.is_sign_negative() || v != 0.0);
+            }
+        }
+        // Extreme finite span whose subtraction overflows to Inf must return None, not Some(Inf/NaN).
+        let huge = vec![(-f64::MAX, 1), (f64::MAX, 2), (f64::INFINITY, 2)];
+        assert_eq!(histogram_quantile(&huge, 0.75), None);
     }
 }
