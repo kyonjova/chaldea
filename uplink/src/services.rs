@@ -389,7 +389,7 @@ pub fn validate_service_config(
                         .into(),
                 );
             }
-            if cfg.start.is_empty() {
+            if cfg.start.first().is_none_or(|p| p.trim().is_empty()) {
                 return Err("driver 'command' requires a non-empty start command".into());
             }
         }
@@ -959,7 +959,7 @@ pub fn lifecycle_words(cfg: &ServiceConfig, start: bool) -> Result<Vec<String>, 
         }
         ServiceDriver::Command => {
             let words = if start { &cfg.start } else { &cfg.stop };
-            if words.is_empty() {
+            if words.first().is_none_or(|p| p.trim().is_empty()) {
                 return Err(format!(
                     "service '{}' has no {verb} command configured",
                     cfg.id
@@ -991,6 +991,9 @@ pub fn wrap_for_node_candidates(
     let Some((prog, args)) = words.split_first() else {
         return Err("empty command".into());
     };
+    if prog.trim().is_empty() {
+        return Err("empty command".into());
+    }
     if crate::sys::is_local_node(node) {
         let mut cmd = Command::new(prog);
         cmd.args(args).stdin(Stdio::null()).kill_on_drop(true);
@@ -1020,6 +1023,9 @@ fn wrap_for_node_log_stream(
     let Some((prog, args)) = words.split_first() else {
         return Err("empty command".into());
     };
+    if prog.trim().is_empty() {
+        return Err("empty command".into());
+    }
     if crate::sys::is_local_node(node) {
         let mut cmd = Command::new(prog);
         cmd.args(args).stdin(Stdio::null()).kill_on_drop(true);
@@ -1697,5 +1703,422 @@ mod tests {
             assert!(resolve_validated_log_path(&link_shadow, true).is_err());
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn exhaustive_lifecycle_words_and_node_wrapping_matrix() {
+        let local_host = crate::sys::hostname_short();
+        let remote_node = "spark-2";
+
+        let mut ssh_cfg = SshConfig {
+            enabled: true,
+            user: Some("operator".into()),
+            ..SshConfig::default()
+        };
+        ssh_cfg
+            .nodes
+            .insert(remote_node.into(), "spark-2-fabric".into());
+        let orbit_addrs = HashMap::from([(remote_node.to_owned(), "198.51.100.12".to_owned())]);
+
+        let expected_ssh_targets = [
+            "operator@spark-2-fabric",
+            "operator@spark-2",
+            "operator@198.51.100.12",
+        ];
+
+        // Exhaustive driver list — compile-time checked via exhaustive `match` below so any new
+        // `ServiceDriver` variant must be added here.
+        let driver_matrix: &[(&str, ServiceDriver, ServiceConfig)] = &[
+            (
+                "docker_basic",
+                ServiceDriver::Docker,
+                ServiceConfig {
+                    id: "nemotron-embed".into(),
+                    driver: ServiceDriver::Docker,
+                    container: Some("  nemotron-embed_01.v2  ".into()),
+                    url: "http://198.51.100.12:8010".into(),
+                    ..ServiceConfig::default()
+                },
+            ),
+            (
+                "systemd_user",
+                ServiceDriver::Systemd,
+                ServiceConfig {
+                    id: "kokoro-tts".into(),
+                    driver: ServiceDriver::Systemd,
+                    unit: Some("  kokoro-tts@0.service  ".into()),
+                    systemd_user: true,
+                    url: "http://198.51.100.12:8880".into(),
+                    ..ServiceConfig::default()
+                },
+            ),
+            (
+                "systemd_system",
+                ServiceDriver::Systemd,
+                ServiceConfig {
+                    id: "orca-sys".into(),
+                    driver: ServiceDriver::Systemd,
+                    unit: Some("orca-server.service".into()),
+                    systemd_user: false,
+                    url: "tcp://198.51.100.12:6768".into(),
+                    ..ServiceConfig::default()
+                },
+            ),
+            (
+                "command_with_metacharacters",
+                ServiceDriver::Command,
+                ServiceConfig {
+                    id: "custom-svc".into(),
+                    driver: ServiceDriver::Command,
+                    start: vec![
+                        "/usr/local/bin/svc-ctl".into(),
+                        "--dir".into(),
+                        "/mnt/my models/it's; $(id)".into(),
+                        "--tag=`whoami`".into(),
+                    ],
+                    stop: vec![
+                        "/usr/local/bin/svc-ctl".into(),
+                        "stop".into(),
+                        "arg with spaces & 'quotes'".into(),
+                    ],
+                    url: "http://198.51.100.12:9000".into(),
+                    ..ServiceConfig::default()
+                },
+            ),
+            (
+                "monitor_readonly",
+                ServiceDriver::Monitor,
+                ServiceConfig {
+                    id: "health-only".into(),
+                    driver: ServiceDriver::Monitor,
+                    url: "http://198.51.100.12:7575".into(),
+                    ..ServiceConfig::default()
+                },
+            ),
+        ];
+
+        for (case_name, driver, cfg) in driver_matrix {
+            assert_eq!(cfg.driver, *driver, "case '{case_name}' driver mismatch");
+
+            for start in [true, false] {
+                let verb = if start { "start" } else { "stop" };
+                let res = lifecycle_words(cfg, start);
+
+                let expected: Option<Vec<String>> = match driver {
+                    ServiceDriver::Docker => Some(vec![
+                        "docker".into(),
+                        verb.into(),
+                        "nemotron-embed_01.v2".into(),
+                    ]),
+                    ServiceDriver::Systemd => {
+                        if cfg.systemd_user {
+                            Some(vec![
+                                "systemctl".into(),
+                                "--user".into(),
+                                verb.into(),
+                                "kokoro-tts@0.service".into(),
+                            ])
+                        } else {
+                            Some(vec![
+                                "systemctl".into(),
+                                verb.into(),
+                                "orca-server.service".into(),
+                            ])
+                        }
+                    }
+                    ServiceDriver::Command => Some(if start {
+                        cfg.start.clone()
+                    } else {
+                        cfg.stop.clone()
+                    }),
+                    ServiceDriver::Monitor => None,
+                };
+
+                if !start {
+                    assert_eq!(
+                        is_stoppable(cfg),
+                        expected.is_some(),
+                        "case '{case_name}' is_stoppable must match lifecycle_words(cfg, false)"
+                    );
+                }
+
+                let Some(expected_words) = expected else {
+                    let err = res.expect_err("Monitor driver must reject lifecycle actions");
+                    assert!(
+                        err.contains("monitor") && err.contains(verb),
+                        "unexpected Monitor error for {verb}: {err}"
+                    );
+                    continue;
+                };
+
+                let words = res.unwrap_or_else(|e| {
+                    panic!("case '{case_name}' ({verb}) failed unexpectedly: {e}")
+                });
+                assert_eq!(words, expected_words, "case '{case_name}' ({verb}) words");
+
+                // Local node wrapping: runs program directly without ssh and preserves argv verbatim.
+                for local_alias in [local_host.as_str(), "localhost", "127.0.0.1"] {
+                    let local_cands =
+                        wrap_for_node_candidates(local_alias, &words, &ssh_cfg, &orbit_addrs)
+                            .unwrap_or_else(|e| {
+                                panic!("local wrap failed for '{case_name}' ({local_alias}): {e}")
+                            });
+                    assert_eq!(local_cands.len(), 1);
+                    let (cmd, display) = &local_cands[0];
+                    let std_cmd = cmd.as_std();
+                    assert_eq!(
+                        std_cmd.get_program().to_string_lossy(),
+                        words[0],
+                        "local node '{local_alias}' must invoke binary directly without ssh"
+                    );
+                    let actual_args: Vec<String> = std_cmd
+                        .get_args()
+                        .map(|a| a.to_string_lossy().into_owned())
+                        .collect();
+                    assert_eq!(actual_args, &words[1..]);
+                    assert_eq!(display, &words.join(" "));
+                }
+
+                // Remote node wrapping: wraps in hardened non-interactive SSH across all candidates
+                // in priority order (`[ssh.nodes]` alias -> hostname -> `orbit.toml` IP) with `--`
+                // option terminator and POSIX-safe shell quoting.
+                let remote_cands =
+                    wrap_for_node_candidates(remote_node, &words, &ssh_cfg, &orbit_addrs)
+                        .unwrap_or_else(|e| {
+                            panic!("remote wrap failed for '{case_name}' ({verb}): {e}")
+                        });
+                assert_eq!(remote_cands.len(), expected_ssh_targets.len());
+                let expected_remote_cmd = crate::util::shell_join(&words);
+                for ((cmd, display), expected_target) in
+                    remote_cands.iter().zip(expected_ssh_targets.iter())
+                {
+                    let std_cmd = cmd.as_std();
+                    assert_eq!(std_cmd.get_program().to_string_lossy(), "ssh");
+                    let args: Vec<String> = std_cmd
+                        .get_args()
+                        .map(|a| a.to_string_lossy().into_owned())
+                        .collect();
+                    assert_eq!(
+                        args,
+                        vec![
+                            "-n",
+                            "-o",
+                            "BatchMode=yes",
+                            "-o",
+                            "ConnectTimeout=5",
+                            "-o",
+                            "StrictHostKeyChecking=accept-new",
+                            "-o",
+                            "ServerAliveInterval=15",
+                            "-o",
+                            "ServerAliveCountMax=3",
+                            "--",
+                            *expected_target,
+                            expected_remote_cmd.as_str(),
+                        ],
+                        "case '{case_name}' ({verb}) SSH argv mismatch"
+                    );
+                    assert_eq!(
+                        display,
+                        &format!("ssh -- {expected_target} {expected_remote_cmd}")
+                    );
+                }
+
+                // Verify shell-quoting safety end-to-end with `/bin/sh`: evaluating the quoted
+                // remote words as positional arguments recovers the exact original argv without
+                // executing `$(id)`, `` `whoami` ``, or `;` metacharacters.
+                if matches!(driver, ServiceDriver::Command) {
+                    let probe = format!("set -- {expected_remote_cmd}; printf '%s\\0' \"$@\"");
+                    let out = std::process::Command::new("/bin/sh")
+                        .args(["-c", &probe])
+                        .output()
+                        .expect("run /bin/sh quoting verification");
+                    assert!(out.status.success(), "sh quoting probe failed: {out:?}");
+                    let recovered: Vec<String> = out
+                        .stdout
+                        .split(|b| *b == 0)
+                        .filter(|s| !s.is_empty())
+                        .map(|s| String::from_utf8(s.to_vec()).unwrap())
+                        .collect();
+                    assert_eq!(
+                        recovered, words,
+                        "shell_join must preserve exact argv tokens without expansion"
+                    );
+                }
+            }
+        }
+
+        // Negative / rejection matrix for `lifecycle_words` across every invalid driver input.
+        let long_name = "a".repeat(129);
+        let invalid_docker_names: &[Option<&str>] = &[
+            None,
+            Some(""),
+            Some("   "),
+            Some("-leading-dash"),
+            Some("../escape"),
+            Some("foo;rm -rf /"),
+            Some("has space"),
+            Some(long_name.as_str()),
+        ];
+        for container in invalid_docker_names {
+            let cfg = ServiceConfig {
+                id: "bad-docker".into(),
+                driver: ServiceDriver::Docker,
+                container: container.map(str::to_owned),
+                ..ServiceConfig::default()
+            };
+            assert!(
+                lifecycle_words(&cfg, true).is_err(),
+                "docker start must reject container {container:?}"
+            );
+            assert!(
+                lifecycle_words(&cfg, false).is_err(),
+                "docker stop must reject container {container:?}"
+            );
+            assert!(!is_stoppable(&cfg));
+        }
+
+        let invalid_systemd_units: &[Option<&str>] = &[
+            None,
+            Some(""),
+            Some("   "),
+            Some("-leading-dash.service"),
+            Some("../evil.service"),
+            Some("foo;id"),
+            Some("bad unit.service"),
+            Some(long_name.as_str()),
+        ];
+        for systemd_user in [true, false] {
+            for unit in invalid_systemd_units {
+                let cfg = ServiceConfig {
+                    id: "bad-systemd".into(),
+                    driver: ServiceDriver::Systemd,
+                    unit: unit.map(str::to_owned),
+                    systemd_user,
+                    ..ServiceConfig::default()
+                };
+                assert!(
+                    lifecycle_words(&cfg, true).is_err(),
+                    "systemd(user={systemd_user}) start must reject unit {unit:?}"
+                );
+                assert!(
+                    lifecycle_words(&cfg, false).is_err(),
+                    "systemd(user={systemd_user}) stop must reject unit {unit:?}"
+                );
+                assert!(!is_stoppable(&cfg));
+            }
+        }
+
+        // Command driver partial/empty/blank word rejection.
+        let cmd_start_only = ServiceConfig {
+            id: "cmd-start-only".into(),
+            driver: ServiceDriver::Command,
+            start: vec!["/usr/local/bin/start".into()],
+            stop: vec![],
+            ..ServiceConfig::default()
+        };
+        assert_eq!(
+            lifecycle_words(&cmd_start_only, true).unwrap(),
+            vec!["/usr/local/bin/start"]
+        );
+        assert!(lifecycle_words(&cmd_start_only, false).is_err());
+        assert!(!is_stoppable(&cmd_start_only));
+
+        let cmd_stop_only = ServiceConfig {
+            id: "cmd-stop-only".into(),
+            driver: ServiceDriver::Command,
+            start: vec![],
+            stop: vec!["/usr/local/bin/stop".into()],
+            ..ServiceConfig::default()
+        };
+        assert!(lifecycle_words(&cmd_stop_only, true).is_err());
+        assert_eq!(
+            lifecycle_words(&cmd_stop_only, false).unwrap(),
+            vec!["/usr/local/bin/stop"]
+        );
+        assert!(is_stoppable(&cmd_stop_only));
+
+        for blank_words in [
+            vec!["".to_owned()],
+            vec!["   ".to_owned(), "--arg".to_owned()],
+        ] {
+            let cfg_blank = ServiceConfig {
+                id: "cmd-blank".into(),
+                driver: ServiceDriver::Command,
+                start: blank_words.clone(),
+                stop: blank_words,
+                ..ServiceConfig::default()
+            };
+            assert!(lifecycle_words(&cfg_blank, true).is_err());
+            assert!(lifecycle_words(&cfg_blank, false).is_err());
+            assert!(!is_stoppable(&cfg_blank));
+        }
+
+        // `wrap_for_node_candidates` rejects empty/blank argv and missing SSH targets.
+        assert!(wrap_for_node_candidates(remote_node, &[], &ssh_cfg, &orbit_addrs).is_err());
+        assert!(
+            wrap_for_node_candidates(remote_node, &["".into()], &ssh_cfg, &orbit_addrs).is_err()
+        );
+        assert!(
+            wrap_for_node_candidates(
+                "",
+                &["docker".into(), "start".into(), "app".into()],
+                &SshConfig::default(),
+                &HashMap::new()
+            )
+            .is_err()
+        );
+
+        // `build_log_source` parity check across drivers (Monitor rejected; remote Docker/Systemd
+        // prefer orbit.toml IP with `-tt` and `--`).
+        let mon_cfg = ServiceConfig {
+            id: "mon".into(),
+            driver: ServiceDriver::Monitor,
+            node: Some(remote_node.into()),
+            ..ServiceConfig::default()
+        };
+        assert!(build_log_source(&mon_cfg, &ssh_cfg, &orbit_addrs).is_err());
+
+        for (systemd_user, expected_remote_log) in [
+            (
+                true,
+                "journalctl --user -u kokoro-tts.service -n 200 -f --no-pager",
+            ),
+            (
+                false,
+                "journalctl -u kokoro-tts.service -n 200 -f --no-pager",
+            ),
+        ] {
+            let sys_cfg = ServiceConfig {
+                id: "kokoro".into(),
+                driver: ServiceDriver::Systemd,
+                node: Some(remote_node.into()),
+                unit: Some("kokoro-tts.service".into()),
+                systemd_user,
+                ..ServiceConfig::default()
+            };
+            let LogSource::Command(cmd) =
+                build_log_source(&sys_cfg, &ssh_cfg, &orbit_addrs).unwrap()
+            else {
+                panic!("expected Command log source for remote systemd");
+            };
+            let args: Vec<String> = cmd
+                .as_std()
+                .get_args()
+                .map(|a| a.to_string_lossy().into_owned())
+                .collect();
+            assert_eq!(args.first().map(String::as_str), Some("-tt"));
+            assert_eq!(
+                args.get(args.len() - 3..),
+                Some(
+                    [
+                        "--".to_owned(),
+                        "operator@198.51.100.12".to_owned(),
+                        expected_remote_log.to_owned()
+                    ]
+                    .as_slice()
+                )
+            );
+        }
     }
 }
