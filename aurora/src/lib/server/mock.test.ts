@@ -959,3 +959,176 @@ test('mock POST /api/groups/crash/dismiss clears last_crash and is idempotent', 
 	assert.equal(dismiss2.status, 200);
 	assert.deepEqual(await dismiss2.json(), { cleared: false });
 });
+
+test('mock command builder validates and emits --core-parameter entries and blocks them in extra_args', async () => {
+	const baseSpec = {
+		core: '/home/operator/hyperflare/flare-cores/DeepSeek-V4.1-Flash-1017-FLARE',
+		nodes: ['spark-0'],
+		name: 'param-test',
+		persistent: true,
+		dry_run: true
+	};
+
+	// Valid entries: sorted by name with last-wins deduplication and FP32 formatting.
+	const okRes = await handleMockApi(
+		fakeEvent('POST', 'groups/build-command', {
+			...baseSpec,
+			core_parameters: [
+				{ name: 'z_scale', value: 1.5 },
+				{ name: 'alpha.weight-1', value: 0.25 },
+				{ name: 'z_scale', value: 3.5 },
+				{ name: '_neg_zero', value: -0.0 }
+			]
+		}),
+		'groups/build-command'
+	);
+	assert.equal(okRes.status, 200);
+	const okBody = (await okRes.json()) as { args: string[]; command: string };
+	const emitted: string[] = [];
+	for (let i = 0; i < okBody.args.length; i += 1) {
+		if (okBody.args[i] === '--core-parameter') {
+			emitted.push(okBody.args[i + 1]);
+		}
+	}
+	assert.deepEqual(emitted, ['_neg_zero=0', 'alpha.weight-1=0.25', 'z_scale=3.5']);
+
+	// Invalid names rejected.
+	for (const badName of ['', '   ', '-leading-dash', 'bad=name', 'has space', 'a'.repeat(65)]) {
+		const res = await handleMockApi(
+			fakeEvent('POST', 'groups/build-command', {
+				...baseSpec,
+				core_parameters: [{ name: badName, value: 1.0 }]
+			}),
+			'groups/build-command'
+		);
+		assert.equal(res.status, 400, `expected invalid name '${badName}' to fail`);
+	}
+
+	// Non-finite / FP32 overflow / non-number values rejected.
+	for (const badVal of [1e40, -1e40, null, '3.5']) {
+		const res = await handleMockApi(
+			fakeEvent('POST', 'groups/build-command', {
+				...baseSpec,
+				core_parameters: [{ name: 'guidance_scale', value: badVal }]
+			}),
+			'groups/build-command'
+		);
+		assert.equal(res.status, 400, `expected invalid value '${String(badVal)}' to fail`);
+	}
+
+	// >64 entries rejected.
+	const tooMany = Array.from({ length: 65 }, (_, i) => ({ name: `p${i}`, value: i }));
+	const tooManyRes = await handleMockApi(
+		fakeEvent('POST', 'groups/build-command', {
+			...baseSpec,
+			core_parameters: tooMany
+		}),
+		'groups/build-command'
+	);
+	assert.equal(tooManyRes.status, 400);
+
+	// --core-parameter blocked in extra_args (both split and inline forms).
+	for (const extra of [
+		['--core-parameter', 'guidance_scale=3.5'],
+		['--core-parameter=guidance_scale=3.5']
+	]) {
+		const res = await handleMockApi(
+			fakeEvent('POST', 'groups/build-command', {
+				...baseSpec,
+				extra_args: extra
+			}),
+			'groups/build-command'
+		);
+		assert.equal(res.status, 400, `expected extra_args ${JSON.stringify(extra)} to fail`);
+	}
+});
+
+test('mock metrics include v0.7.7 request_metrics on serving groups', async () => {
+	const res = await handleMockApi(fakeEvent('GET', 'metrics'), 'metrics');
+	assert.equal(res.status, 200);
+	const body = (await res.json()) as {
+		groups: Record<
+			string,
+			{
+				detail?: {
+					request_metrics?: {
+						ttft_seconds?: { count: number; p50?: number; p95?: number } | null;
+						tpot_seconds?: { p50?: number } | null;
+						e2e_seconds?: { p50?: number } | null;
+						prefix_cache_token_hit_rate?: number | null;
+						cache_lookup_tokens_total: number;
+						cache_reused_tokens_total: number;
+						parked_requests: number;
+						admission_rejections_total: number;
+						output_limited_total: number;
+					} | null;
+				} | null;
+			}
+		>;
+	};
+	const rm = body.groups.ds41f?.detail?.request_metrics;
+	assert.ok(rm, 'serving mock group ds41f should expose detail.request_metrics');
+	assert.ok((rm.ttft_seconds?.count ?? 0) > 0);
+	assert.ok((rm.ttft_seconds?.p50 ?? 0) > 0);
+	assert.ok((rm.ttft_seconds?.p95 ?? 0) >= (rm.ttft_seconds?.p50 ?? 0));
+	assert.ok((rm.tpot_seconds?.p50 ?? 0) > 0);
+	assert.ok((rm.e2e_seconds?.p50 ?? 0) > 0);
+	assert.ok((rm.prefix_cache_token_hit_rate ?? 0) > 0);
+	assert.ok(rm.cache_lookup_tokens_total > 0);
+	assert.ok(rm.cache_reused_tokens_total > 0);
+	assert.equal(rm.parked_requests, 0);
+	assert.equal(rm.admission_rejections_total, 0);
+	assert.equal(rm.output_limited_total, 1);
+});
+
+test('mock gateway and settings expose wake_sleeping_groups and wake counters', async () => {
+	const gwBeforeRes = await handleMockApi(fakeEvent('GET', 'gateway'), 'gateway');
+	assert.equal(gwBeforeRes.status, 200);
+	const gwBefore = (await gwBeforeRes.json()) as {
+		openai: {
+			hotswap: {
+				wake_sleeping_groups: boolean;
+				counters: {
+					wakes_succeeded: number;
+					wakes_failed: number;
+					wakes_coalesced: number;
+				};
+			};
+		};
+	};
+	assert.equal(gwBefore.openai.hotswap.wake_sleeping_groups, false);
+	assert.equal(gwBefore.openai.hotswap.counters.wakes_succeeded, 0);
+	assert.equal(gwBefore.openai.hotswap.counters.wakes_failed, 0);
+	assert.equal(gwBefore.openai.hotswap.counters.wakes_coalesced, 0);
+
+	const settingsRes = await handleMockApi(fakeEvent('GET', 'settings'), 'settings');
+	assert.equal(settingsRes.status, 200);
+	const settings = (await settingsRes.json()) as {
+		groups: { name: string; fields: { key: string; kind: string; value: unknown }[] }[];
+	};
+	const hotswapGroup = settings.groups.find((g) => g.name === 'Hotswap & Idle');
+	const wakeField = hotswapGroup?.fields.find(
+		(f) => f.key === 'openai.hotswap.wake_sleeping_groups'
+	);
+	assert.equal(wakeField?.kind, 'bool');
+	assert.equal(wakeField?.value, false);
+
+	const saveRes = await handleMockApi(
+		fakeEvent('POST', 'settings', {
+			changes: { 'openai.hotswap.wake_sleeping_groups': true }
+		}),
+		'settings'
+	);
+	assert.equal(saveRes.status, 200);
+
+	const restartRes = await handleMockApi(
+		fakeEvent('POST', 'system/restart', { force: true }),
+		'system/restart'
+	);
+	assert.equal(restartRes.status, 202);
+
+	const gwAfterRes = await handleMockApi(fakeEvent('GET', 'gateway'), 'gateway');
+	assert.equal(gwAfterRes.status, 200);
+	const gwAfter = (await gwAfterRes.json()) as typeof gwBefore;
+	assert.equal(gwAfter.openai.hotswap.wake_sleeping_groups, true);
+});

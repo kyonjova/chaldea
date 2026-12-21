@@ -134,14 +134,14 @@ browser cockpit; `chaldea top` is the terminal cockpit.
 
 ### v1.3.0
 
-- [ ] **HyperFlare v0.7.7 vLLM-parity request histograms and pressure counters**
+- [x] **HyperFlare v0.7.7 vLLM-parity request histograms and pressure counters**
       (upstream `NVIDIA/hyperflare-inference#548`, merged): parse and expose
       queue/prefill/decode/inference/e2e latency, TTFT/TPOT/ITL, prompt and
       generated-token sizes, preemptions, `flare_cache_lookup_tokens_total` and
       reused-token counters for prefix-cache hit rate, `flare_parked_requests`,
       and `flare_admission_rejections_total{reason}` in Aurora, `chaldea top`,
       and `/api/metrics/prometheus`.
-- [ ] **Stateful HTTP Responses support (Flare v0.7.7 / `#1245`):** pass through
+- [x] **Stateful HTTP Responses support (Flare v0.7.7 / `#1245`):** pass through
       authenticated `GET`/`DELETE /v1/responses/{id}` and add response-ID
       affinity so responses created on one active replica are chained via
       `previous_response_id`, retrieved, and deleted on the same target (store
@@ -149,20 +149,20 @@ browser cockpit; `chaldea top` is the terminal cockpit.
       responses, handle eviction/expiration/restart, verify whether model-less
       chaining is expected, and update API/mock/docs/tests; keep WebSocket
       `GET /v1/responses` out of scope unless separately scheduled.
-- [ ] **`--core-parameter` Command Builder support (Flare v0.7.7 / `#1244`):**
+- [x] **`--core-parameter` Command Builder support (Flare v0.7.7 / `#1244`):**
       add a structured repeatable `NAME=VALUE` field to `OrbitRunSpec` /
       `POST /api/groups/build-command` and Aurora's Command Builder, validate
       safe names and finite FP32 values, emit `--core-parameter NAME=VALUE`, and
       cover docs/mock/tests. The current custom-flags path rejects `=` in values.
-- [ ] **HyperFlare v0.7.8 & `main` parity audit:** verify `:7979` OpenAI router
+- [x] **HyperFlare v0.7.8 & `main` parity audit:** verify `:7979` OpenAI router
       forwards request `Cache-Control: no-store` (`#1198`), check per-host GPU
       filter selection (`#1255`), `/v1/audio/speech` token-budget behavior
       (`#1282`), stalled-response write timeouts (`#1285`), and any new metrics,
       flags, or endpoints merged on `NVIDIA/hyperflare-inference` `main` since
       `v0.7.7` / `v0.7.8`.
-- [ ] **Multi-model TTS voice routing** (`openai/audio.rs`): add explicit model
+- [x] **Multi-model TTS voice routing** (`openai/audio.rs`): add explicit model
       selection or routing when several audio-speech endpoints are active.
-- [ ] **Uplink-managed wake-before-routing for sleep-on-idle:** optionally wake
+- [x] **Uplink-managed wake-before-routing for sleep-on-idle:** optionally wake
       a sleeping target before forwarding a `:7979` request so
       `--wake-on-request` is not mandatory.
 - [ ] **`POST /detokenize` passthrough:** add once upstream HyperFlare provides
@@ -171,10 +171,10 @@ browser cockpit; `chaldea top` is the terminal cockpit.
       workflow needs Chaldea to drive it; doctor remains read-only.
 - [x] **Benchmark parsing of per-request `timings`:** optionally parse
       prefill/decode timings into benchmark reports and telemetry.
-- [ ] **Ignition architecture-status endpoint assertions:** assert
+- [x] **Ignition architecture-status endpoint assertions:** assert
       `architecture_match` and `ambiguous_architecture` with `ignitable: false`
       using an injectable HF probe or pure status helper.
-- [ ] **Same-name launch sleep-selection fixture:** add a two-launch fixture so
+- [x] **Same-name launch sleep-selection fixture:** add a two-launch fixture so
       `GET /api/groups` proves sleep fields come from the selected launch id.
 - [x] **Remove `update_settings` pre-render validation duplication:** make
       `save_with_comments` distinguish validation errors from I/O failures (or

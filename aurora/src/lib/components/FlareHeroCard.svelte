@@ -1,6 +1,7 @@
 <script lang="ts">
 	import {
 		Activity,
+		Gauge,
 		Image,
 		Layers,
 		Moon,
@@ -95,6 +96,20 @@
 		kvTotal > 0 ? Math.min(100 - kvActivePct, (kvCached / kvTotal) * 100) : 0
 	);
 	let kvUsedPct = $derived(kvTotal > 0 ? Math.round(((kvActive + kvCached) / kvTotal) * 100) : 0);
+
+	function fmtLatencySec(sec?: number | null): string {
+		if (sec == null || !Number.isFinite(sec) || sec < 0) return '—';
+		if (sec >= 1) return `${sec.toFixed(2)}s`;
+		const ms = sec * 1000;
+		if (ms >= 100) return `${ms.toFixed(0)}ms`;
+		return `${ms.toFixed(1)}ms`;
+	}
+
+	function fmtRejectionTooltip(rejections?: Record<string, number>): string {
+		const entries = Object.entries(rejections ?? {}).filter(([, count]) => count > 0);
+		if (entries.length === 0) return 'No admission rejections recorded';
+		return entries.map(([reason, count]) => `${reason}: ${count}`).join('\n');
+	}
 
 	async function runPing() {
 		if (!activeName || pinging) return;
@@ -809,6 +824,154 @@
 		{/if}
 
 		<!-- Dynamic Engram / PLE Telemetry Strip -->
+		{#if detail?.request_metrics}
+			{@const rm = detail.request_metrics}
+			{@const prefixHitRate = rm.prefix_cache_live_token_hit_rate ?? rm.prefix_cache_token_hit_rate}
+			{@const prefixHitLive = rm.prefix_cache_live_token_hit_rate != null}
+			{@const rejectionTooltip = fmtRejectionTooltip(rm.admission_rejections)}
+			{@const preemptionTotal = rm.preemptions ? Math.round(rm.preemptions.sum) : 0}
+			<div class="mt-3 rounded-xl p-3" style="background: var(--c-bg)">
+				<div class="flex flex-wrap items-center justify-between gap-2 text-xs">
+					<div class="flex items-center gap-1.5 font-semibold" style="color: var(--c-text)">
+						<Gauge class="h-3.5 w-3.5" style="color: var(--c-cyan)" />
+						<span>Request Latency &amp; Pressure</span>
+					</div>
+					{#if rm.e2e_seconds?.count || rm.ttft_seconds?.count}
+						<span class="tabular font-mono text-[11px]" style="color: var(--c-muted)">
+							{rm.e2e_seconds?.count ?? rm.ttft_seconds?.count} req sampled
+						</span>
+					{/if}
+				</div>
+
+				<div class="mt-2.5 grid grid-cols-2 gap-2 sm:grid-cols-4">
+					<div
+						class="rounded-lg px-2.5 py-2"
+						style="background: var(--c-surface)"
+						title={rm.ttft_seconds
+							? `TTFT mean ${fmtLatencySec(rm.ttft_seconds.mean)} · p99 ${fmtLatencySec(rm.ttft_seconds.p99)}`
+							: 'Time to first token'}
+					>
+						<div class="text-[10px] font-medium uppercase" style="color: var(--c-muted)">TTFT</div>
+						<div class="tabular mt-0.5 font-mono text-sm font-bold" style="color: var(--c-accent)">
+							{fmtLatencySec(rm.ttft_seconds?.p50)}
+						</div>
+						<div class="tabular font-mono text-[10.5px]" style="color: var(--c-subtext)">
+							p50 · p95 {fmtLatencySec(rm.ttft_seconds?.p95)}
+						</div>
+					</div>
+
+					<div
+						class="rounded-lg px-2.5 py-2"
+						style="background: var(--c-surface)"
+						title={`TPOT p95 ${fmtLatencySec(rm.tpot_seconds?.p95)} · ITL p95 ${fmtLatencySec(rm.itl_seconds?.p95)}`}
+					>
+						<div class="text-[10px] font-medium uppercase" style="color: var(--c-muted)">
+							TPOT / ITL
+						</div>
+						<div class="tabular mt-0.5 font-mono text-sm font-bold" style="color: var(--c-violet)">
+							{fmtLatencySec(rm.tpot_seconds?.p50 ?? rm.itl_seconds?.p50)}
+						</div>
+						<div class="tabular font-mono text-[10.5px]" style="color: var(--c-subtext)">
+							{rm.tpot_seconds?.p50 != null && rm.itl_seconds?.p50 != null
+								? `ITL p50 ${fmtLatencySec(rm.itl_seconds.p50)}`
+								: `p95 ${fmtLatencySec(rm.tpot_seconds?.p95 ?? rm.itl_seconds?.p95)}`}
+						</div>
+					</div>
+
+					<div
+						class="rounded-lg px-2.5 py-2"
+						style="background: var(--c-surface)"
+						title={`Prefill p50 ${fmtLatencySec(rm.prefill_seconds?.p50)} · Decode p50 ${fmtLatencySec(rm.decode_seconds?.p50)} · E2E p95 ${fmtLatencySec(rm.e2e_seconds?.p95)}`}
+					>
+						<div class="text-[10px] font-medium uppercase" style="color: var(--c-muted)">
+							Queue / E2E
+						</div>
+						<div class="tabular mt-0.5 font-mono text-sm font-bold" style="color: var(--c-cyan)">
+							{fmtLatencySec(rm.e2e_seconds?.p50)}
+						</div>
+						<div class="tabular font-mono text-[10.5px]" style="color: var(--c-subtext)">
+							queue p50 {fmtLatencySec(rm.queue_seconds?.p50)}
+						</div>
+					</div>
+
+					<div
+						class="rounded-lg px-2.5 py-2"
+						style="background: var(--c-surface)"
+						title={`Prefix cache tokens reused: ${fmtTokens(rm.cache_reused_tokens_total)} / ${fmtTokens(rm.cache_lookup_tokens_total)} looked up${prefixHitLive && rm.prefix_cache_token_hit_rate != null ? ` (cumulative ${(rm.prefix_cache_token_hit_rate * 100).toFixed(1)}%)` : ''}`}
+					>
+						<div class="text-[10px] font-medium uppercase" style="color: var(--c-muted)">
+							Prefix Token Hit
+						</div>
+						<div
+							class="tabular mt-0.5 font-mono text-sm font-bold"
+							style="color: {prefixHitRate != null ? 'var(--c-ok)' : 'var(--c-text)'}"
+						>
+							{prefixHitRate != null ? `${(prefixHitRate * 100).toFixed(1)}%` : '—'}
+						</div>
+						<div class="tabular font-mono text-[10.5px]" style="color: var(--c-subtext)">
+							{fmtTokens(rm.cache_reused_tokens_total)} / {fmtTokens(rm.cache_lookup_tokens_total)} tok
+						</div>
+					</div>
+				</div>
+
+				<div
+					class="tabular mt-2.5 flex flex-wrap items-center gap-x-4 gap-y-1.5 font-mono text-[11px]"
+					style="color: var(--c-subtext)"
+				>
+					<span
+						class={rm.parked_requests > 0 ? 'rounded-full border px-2 py-0.5' : ''}
+						style={rm.parked_requests > 0
+							? 'border-color: color-mix(in srgb, var(--c-amber) 45%, transparent); background: color-mix(in srgb, var(--c-amber) 12%, transparent); color: var(--c-amber)'
+							: 'color: var(--c-muted)'}
+					>
+						Parked <strong
+							style="color: {rm.parked_requests > 0 ? 'var(--c-amber)' : 'var(--c-text)'}"
+						>
+							{rm.parked_requests}
+						</strong>
+					</span>
+
+					<span
+						class={rm.admission_rejections_total > 0 ? 'rounded-full border px-2 py-0.5' : ''}
+						style={rm.admission_rejections_total > 0
+							? 'border-color: color-mix(in srgb, var(--c-crimson) 45%, transparent); background: color-mix(in srgb, var(--c-crimson) 12%, transparent); color: var(--c-crimson)'
+							: 'color: var(--c-muted)'}
+						title={rejectionTooltip}
+					>
+						Rejections
+						<strong
+							style="color: {rm.admission_rejections_total > 0
+								? 'var(--c-crimson)'
+								: 'var(--c-text)'}"
+						>
+							{rm.admission_rejections_total}
+						</strong>
+					</span>
+
+					{#if rm.preemptions != null && (preemptionTotal > 0 || rm.preemptions.count > 0)}
+						<span
+							style="color: {preemptionTotal > 0 ? 'var(--c-amber)' : 'var(--c-muted)'}"
+							title={`Preemptions across ${rm.preemptions.count} requests (p95 ${rm.preemptions.p95 ?? 0})`}
+						>
+							Preemptions
+							<strong style="color: {preemptionTotal > 0 ? 'var(--c-amber)' : 'var(--c-text)'}">
+								{preemptionTotal}
+							</strong>
+						</span>
+					{/if}
+
+					<span style="color: {rm.output_limited_total > 0 ? 'var(--c-amber)' : 'var(--c-muted)'}">
+						Output-limited
+						<strong
+							style="color: {rm.output_limited_total > 0 ? 'var(--c-amber)' : 'var(--c-text)'}"
+						>
+							{rm.output_limited_total}
+						</strong>
+					</span>
+				</div>
+			</div>
+		{/if}
+
 		{#if detail?.engram}
 			{@const eg = detail.engram}
 			{@const fillPct =

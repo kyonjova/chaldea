@@ -142,6 +142,41 @@ export interface DiffusionDetail {
 	decode_launches: number;
 }
 
+export interface HistogramSummary {
+	count: number;
+	sum: number;
+	mean?: number | null;
+	p50?: number | null;
+	p95?: number | null;
+	p99?: number | null;
+}
+
+export interface RequestMetricsDetail {
+	queue_seconds?: HistogramSummary | null;
+	prefill_seconds?: HistogramSummary | null;
+	decode_seconds?: HistogramSummary | null;
+	inference_seconds?: HistogramSummary | null;
+	e2e_seconds?: HistogramSummary | null;
+	ttft_seconds?: HistogramSummary | null;
+	tpot_seconds?: HistogramSummary | null;
+	itl_seconds?: HistogramSummary | null;
+	prompt_tokens?: HistogramSummary | null;
+	prefill_computed_tokens?: HistogramSummary | null;
+	generated_tokens?: HistogramSummary | null;
+	max_tokens?: HistogramSummary | null;
+	preemptions?: HistogramSummary | null;
+	choices?: HistogramSummary | null;
+	max_choice_generated_tokens?: HistogramSummary | null;
+	output_limited_total: number;
+	cache_lookup_tokens_total: number;
+	cache_reused_tokens_total: number;
+	prefix_cache_token_hit_rate?: number | null;
+	prefix_cache_live_token_hit_rate?: number | null;
+	parked_requests: number;
+	admission_rejections?: Record<string, number>;
+	admission_rejections_total: number;
+}
+
 export interface FlareDetail {
 	url: string;
 	model: {
@@ -189,6 +224,7 @@ export interface FlareDetail {
 	engram?: EngramDetail | null;
 	kv_codec?: KvCodecDetail | null;
 	diffusion?: DiffusionDetail | null;
+	request_metrics?: RequestMetricsDetail | null;
 }
 
 export interface GroupPoint {
@@ -451,6 +487,21 @@ export interface OpenAiHotswapActiveSwap {
 	waiters: number;
 }
 
+export interface HotswapCounters {
+	succeeded: number;
+	failed: number;
+	rejected: number;
+	coalesced: number;
+	timed_out?: number;
+	late_succeeded?: number;
+	idle_returns: number;
+	idle_unloads?: number;
+	lru_evictions?: number;
+	wakes_succeeded?: number;
+	wakes_failed?: number;
+	wakes_coalesced?: number;
+}
+
 export interface OpenAiHotswapStatus {
 	enabled: boolean;
 	allowed_groups: string[];
@@ -469,23 +520,14 @@ export interface OpenAiHotswapStatus {
 	idle_unload_minutes_override?: number | null;
 	idle_unload_action?: 'stop' | 'sleep' | string;
 	idle_unload_sleep_level?: 'auto' | '1' | '2';
+	wake_sleeping_groups?: boolean;
 	max_loaded_groups?: number;
 	group_idle_seconds?: Record<string, number>;
 	persisted_models_count?: number;
 	active_swap?: OpenAiHotswapActiveSwap | null;
 	last_swap_group?: string | null;
 	last_swap_at?: number | null;
-	counters: {
-		succeeded: number;
-		failed: number;
-		rejected: number;
-		coalesced: number;
-		timed_out?: number;
-		late_succeeded?: number;
-		idle_returns: number;
-		idle_unloads?: number;
-		lru_evictions?: number;
-	};
+	counters: HotswapCounters;
 }
 
 export interface OpenAiRouterStatus {
@@ -883,6 +925,11 @@ export interface PlacementsResponse {
 	placements: PlacementOption[];
 }
 
+export interface CoreParameterSpec {
+	name: string;
+	value: number;
+}
+
 export interface OrbitRunSpec {
 	core: string;
 	nodes: string[];
@@ -911,6 +958,7 @@ export interface OrbitRunSpec {
 	publisher_keys?: string | null;
 	approve_publisher?: string | null;
 	approve_key_fingerprint?: string | null;
+	core_parameters?: CoreParameterSpec[];
 	extra_args?: string[];
 }
 

@@ -35,6 +35,7 @@ import {
 	buildMockCatalogCores,
 	buildMockCatalogInventory,
 	buildMockCatalogRecipes,
+	buildMockRequestMetrics,
 	createInitialMockFlareUpdateConfig,
 	createInitialMockQuietHours,
 	createInitialMockBenchHistory,
@@ -204,6 +205,7 @@ class MockCluster {
 	>();
 	private idleUnloadConfig = 30;
 	private idleUnloadOverride: number | null = null;
+	private wakeSleepingGroups = false;
 	private services: ServiceStatus[] = createInitialMockServices();
 	private serviceLogs = new Map<string, string[]>();
 	private benchSeq = 2;
@@ -537,7 +539,8 @@ class MockCluster {
 										stored_bytes: Math.round(6.3 * GIB),
 										compression_ratio: 2.35
 									}
-								: null
+								: null,
+							request_metrics: buildMockRequestMetrics(launch.completed, active)
 						}
 					: null
 			};
@@ -2496,6 +2499,9 @@ class MockCluster {
 			if (typeof this.settingsValues['openai.hotswap.idle_unload_minutes'] === 'number') {
 				this.idleUnloadConfig = this.settingsValues['openai.hotswap.idle_unload_minutes'];
 			}
+			if (typeof this.settingsValues['openai.hotswap.wake_sleeping_groups'] === 'boolean') {
+				this.wakeSleepingGroups = this.settingsValues['openai.hotswap.wake_sleeping_groups'];
+			}
 			this.pushAudit({
 				category: 'system',
 				event: 'system_restart_requested',
@@ -2626,6 +2632,7 @@ class MockCluster {
 						idle_unload_minutes_override: this.idleUnloadOverride,
 						idle_unload_action: 'stop',
 						idle_unload_sleep_level: 'auto',
+						wake_sleeping_groups: this.wakeSleepingGroups,
 						max_loaded_groups: 0,
 						group_idle_seconds: Object.fromEntries(
 							[...this.running.entries()]
@@ -2648,7 +2655,10 @@ class MockCluster {
 							late_succeeded: 0,
 							idle_returns: 0,
 							idle_unloads: 1,
-							lru_evictions: 0
+							lru_evictions: 0,
+							wakes_succeeded: 0,
+							wakes_failed: 0,
+							wakes_coalesced: 0
 						}
 					}
 				}

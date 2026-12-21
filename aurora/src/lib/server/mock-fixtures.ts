@@ -3,6 +3,7 @@ import type {
 	BenchmarkRun,
 	FlareUpdateSettings,
 	QuietHoursConfig,
+	RequestMetricsDetail,
 	ServiceStatus
 } from '$lib/types';
 
@@ -579,6 +580,142 @@ export function buildMockCatalogCores() {
 				]
 			}
 		]
+	};
+}
+
+export function buildMockRequestMetrics(completed: number, active: boolean): RequestMetricsDetail {
+	const count = Math.max(1, completed);
+	const lookupTokens = count * 3840;
+	const reusedTokens = Math.round(lookupTokens * 0.785);
+	return {
+		queue_seconds: {
+			count,
+			sum: Number((count * 0.0024).toFixed(4)),
+			mean: 0.0024,
+			p50: 0.0018,
+			p95: 0.0065,
+			p99: 0.0112
+		},
+		prefill_seconds: {
+			count,
+			sum: Number((count * 0.24).toFixed(3)),
+			mean: 0.24,
+			p50: 0.21,
+			p95: 0.42,
+			p99: 0.61
+		},
+		decode_seconds: {
+			count,
+			sum: Number((count * 3.15).toFixed(3)),
+			mean: 3.15,
+			p50: 2.84,
+			p95: 6.4,
+			p99: 8.9
+		},
+		inference_seconds: {
+			count,
+			sum: Number((count * 3.39).toFixed(3)),
+			mean: 3.39,
+			p50: 3.05,
+			p95: 6.82,
+			p99: 9.51
+		},
+		e2e_seconds: {
+			count,
+			sum: Number((count * 3.41).toFixed(3)),
+			mean: 3.41,
+			p50: 3.07,
+			p95: 6.85,
+			p99: 9.54
+		},
+		ttft_seconds: {
+			count,
+			sum: Number((count * 0.245).toFixed(3)),
+			mean: 0.245,
+			p50: 0.215,
+			p95: 0.43,
+			p99: 0.62
+		},
+		tpot_seconds: {
+			count,
+			sum: Number((count * 0.0131).toFixed(4)),
+			mean: 0.0131,
+			p50: 0.0128,
+			p95: 0.0162,
+			p99: 0.0195
+		},
+		itl_seconds: {
+			count: count * 240,
+			sum: Number((count * 240 * 0.0124).toFixed(3)),
+			mean: 0.0124,
+			p50: 0.0119,
+			p95: 0.0158,
+			p99: 0.021
+		},
+		prompt_tokens: {
+			count,
+			sum: lookupTokens,
+			mean: 3840,
+			p50: 3200,
+			p95: 8192,
+			p99: 12288
+		},
+		prefill_computed_tokens: {
+			count,
+			sum: lookupTokens - reusedTokens,
+			mean: Math.round((lookupTokens - reusedTokens) / count),
+			p50: 680,
+			p95: 2048,
+			p99: 3584
+		},
+		generated_tokens: {
+			count,
+			sum: count * 240,
+			mean: 240,
+			p50: 224,
+			p95: 512,
+			p99: 768
+		},
+		max_tokens: {
+			count,
+			sum: count * 2048,
+			mean: 2048,
+			p50: 2048,
+			p95: 4096,
+			p99: 8192
+		},
+		preemptions: {
+			count,
+			sum: 0,
+			mean: 0,
+			p50: 0,
+			p95: 0,
+			p99: 0
+		},
+		choices: {
+			count,
+			sum: count,
+			mean: 1,
+			p50: 1,
+			p95: 1,
+			p99: 1
+		},
+		max_choice_generated_tokens: {
+			count,
+			sum: count * 240,
+			mean: 240,
+			p50: 224,
+			p95: 512,
+			p99: 768
+		},
+		output_limited_total: 1,
+		cache_lookup_tokens_total: lookupTokens,
+		cache_reused_tokens_total: reusedTokens,
+		prefix_cache_token_hit_rate: Number((reusedTokens / lookupTokens).toFixed(4)),
+		prefix_cache_live_token_hit_rate: active ? 0.812 : null,
+		parked_requests: 0,
+		admission_rejections: {},
+		admission_rejections_total: 0
 	};
 }
 

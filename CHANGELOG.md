@@ -59,6 +59,45 @@ tag is published.
   dismiss across Aurora panels/toasts, signature-keyed dismissal for
   backend-state errors, 24-hour TTL and auto-clear on group restart for
   `last_crash`, and Control-scoped `POST /api/groups/crash/dismiss`.
+- **HyperFlare v0.7.7 vLLM-parity request histograms & pressure telemetry:**
+  parse and summarize queue/prefill/decode/inference/E2E latency, TTFT/TPOT/ITL,
+  prompt/computed/generated/`max_tokens`/choice sizes, preemptions, output-limited
+  completions, prefix-cache token lookup/reuse hit rates (cumulative and live
+  delta), parked requests, and per-reason admission rejections on
+  `GET /api/metrics` (`detail.request_metrics`), `GET /api/metrics/prometheus`
+  (`chaldea_flare_request_*`, `chaldea_flare_parked_requests`,
+  `chaldea_flare_admission_rejections_total`,
+  `chaldea_flare_prefix_cache_token_hit_rate`), Aurora's `FlareHeroCard`
+  (**Request Latency & Pressure**), and `chaldea top`.
+- **Stateful HTTP `/v1/responses` affinity & `Cache-Control: no-store` pass-through:**
+  bounded process-local response-ID affinity registry (`1024` entries, `3600`s
+  idle TTL) capturing IDs from both buffered JSON and zero-delay SSE streams on
+  `POST /v1/responses`, pinning `previous_response_id` chains (including
+  model-less chaining and `active_model_alias` rewriting) plus authenticated
+  `GET`/`DELETE /v1/responses/{id}` to the owning rank-0 replica, with
+  verbatim `Cache-Control: no-store` forwarding across `:7979` inference routes.
+- **Structured `--core-parameter` Command Builder support:** validated
+  `core_parameters` (`[{ name, value }]`, max 64 entries, safe ASCII names,
+  finite FP32 values, last-wins sorted deduplication) on `OrbitRunSpec`,
+  `POST /api/groups/build-command`, `POST /api/groups/launch`, Aurora's
+  Command Builder modal, and the mock backend (while blocking
+  `--core-parameter` in `extra_args`).
+- **Multi-model TTS `/v1/audio/voices` routing:** select the target TTS
+  endpoint via `?model=<model-or-group>` (stripped upstream),
+  `X-Chaldea-Model` header (stripped upstream), or multipart `model` form field
+  on `POST /v1/audio/voices`, preserving single-endpoint omitted-model fallback
+  and clear `404`/`400` diagnostics across multiple replicas.
+- **Opt-in Uplink-managed wake-before-routing (`[openai.hotswap].wake_sleeping_groups`):**
+  prefers awake replicas first and coordinates single-flight per-group
+  `flare orbit wake` with caller coalescing and Quiet Hours/UPS/`max_waiters`/
+  `FleetLease` guards before forwarding `:7979` inference requests (excluding
+  non-mutating `/tokenize`), exposed in Settings, `GET /api/gateway`, and
+  `/api/self-metrics` (`wakes_succeeded`, `wakes_failed`, `wakes_coalesced`).
+- **Expanded endpoint test coverage:** injectable Hugging Face probe tests
+  verifying `POST /api/catalog/ignition/validate` returns `architecture_match`
+  and `ambiguous_architecture` with `ignitable: false`, plus a dual same-name
+  launch `fake-flare` fixture verifying `GET /api/groups` reads `sleeping` and
+  `sleep_level` strictly from the selected launch ID.
 
 ### Changed
 

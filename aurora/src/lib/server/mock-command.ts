@@ -1,6 +1,36 @@
 import type { OrbitRunSpec } from '$lib/types';
 import { NODE_NAMES } from './mock-fixtures.ts';
 
+const CORE_PARAM_NAME_RE = /^[A-Za-z0-9_][A-Za-z0-9_.-]{0,63}$/;
+const BLOCKED_EXTRA_FLAGS = new Set([
+	'--nodes',
+	'--cluster',
+	'--name',
+	'--persistent',
+	'--detach',
+	'--dry-run',
+	'--publisher-keys',
+	'--dangerously-accept-publisher',
+	'--dangerously-approve-key',
+	'--core-parameter',
+	'--orbit-file',
+	'--key-file',
+	'--config',
+	'--help',
+	'--version'
+]);
+
+function formatF32(narrowed: number): string {
+	if (narrowed === 0) return '0';
+	for (let p = 1; p <= 9; p += 1) {
+		const candidate = Number(narrowed.toPrecision(p));
+		if (Math.fround(candidate) === narrowed) {
+			return String(candidate);
+		}
+	}
+	return String(narrowed);
+}
+
 export function buildCommandPreview(spec: OrbitRunSpec) {
 	const rawCore = (spec.core ?? '').trim();
 	if (!rawCore) {
@@ -89,12 +119,49 @@ export function buildCommandPreview(spec: OrbitRunSpec) {
 		if (spec.publisher_keys) args.push('--publisher-keys', spec.publisher_keys);
 	if (spec.approve_publisher) args.push('--dangerously-accept-publisher', spec.approve_publisher);
 	if (spec.approve_key_fingerprint) args.push('--dangerously-approve-key', spec.approve_key_fingerprint);
+	if (spec.core_parameters !== undefined) {
+		if (!Array.isArray(spec.core_parameters)) {
+			return { error: 'core_parameters must be an array' };
+		}
+		if (spec.core_parameters.length > 64) {
+			return { error: 'too many core_parameters (max 64 entries)' };
+		}
+		const deduped = new Map<string, number>();
+		for (const param of spec.core_parameters) {
+			if (!param || typeof param !== 'object' || typeof param.name !== 'string') {
+				return { error: 'invalid core_parameter entry (expected { name, value })' };
+			}
+			const name = param.name.trim();
+			if (!CORE_PARAM_NAME_RE.test(name)) {
+				return {
+					error: `invalid core_parameter name '${name}' (expected 1..=64 ASCII chars matching [A-Za-z0-9_][A-Za-z0-9_.-]*)`
+				};
+			}
+			if (typeof param.value !== 'number' || !Number.isFinite(param.value)) {
+				return { error: `invalid core_parameter '${name}' value (must be finite)` };
+			}
+			let narrowed = Math.fround(param.value);
+			if (!Number.isFinite(narrowed)) {
+				return { error: `core_parameter '${name}' value overflows finite f32 range` };
+			}
+			if (narrowed === 0) narrowed = 0;
+			deduped.set(name, narrowed);
+		}
+		const sortedNames = [...deduped.keys()].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+		for (const name of sortedNames) {
+			args.push('--core-parameter', `${name}=${formatF32(deduped.get(name)!)}`);
+		}
+	}
 	if (Array.isArray(spec.extra_args)) {
 		for (const tok of spec.extra_args) {
 			const clean = tok.trim();
 			if (!clean) continue;
-			if (clean.startsWith('--dangerously-') || ['--nodes', '--persistent', '--name'].includes(clean)) {
-				return { error: `flag '${clean}' cannot be passed via extra_args (use its dedicated field)` };
+			const eqIdx = clean.indexOf('=');
+			const fullFlag = eqIdx >= 0 ? clean.slice(0, eqIdx) : clean;
+			if (fullFlag.startsWith('--dangerously-') || BLOCKED_EXTRA_FLAGS.has(fullFlag)) {
+				return {
+					error: `flag '${fullFlag}' cannot be passed via extra_args (use its dedicated field)`
+				};
 			}
 			args.push(clean);
 		}
