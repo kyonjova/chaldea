@@ -21,14 +21,14 @@ the fleet on UPS battery events; and keep every node updated safely.
   **`chaldea top`** Corona-inspired terminal cockpit (4-Spark ultra-compact
   layout, `[v]` multi-node services modal, `[d]` graceful drain, `[VIDEO]` /
   `[DIFFUSION]` / `[OMNI]` telemetry, UPS wall-power header pill, `!RDMA DOWN`,
-  `!RDMA ERR/RETX`, and `OOM (137)` alerts). **315 Rust tests passing.**
+  `!RDMA ERR/RETX`, and `OOM (137)` alerts). **364 Rust tests passing.**
 - **`aurora/`** — Responsive desktop & mobile web dashboard (**2.3 MiB**
   production `adapter-node` bundle stripped of source maps / **4.6 MiB** with
   source maps; SvelteKit + Tailwind CSS v4 + uPlot, multi-arch `linux/arm64` +
   `linux/amd64` Docker Compose & GHCR ready) backed by Uplink's HTTP & SSE API
   with first-run single-admin auth, dry-run confirmation previews, stacked
   parallel Ignition build cards, Down Fleet bar, and optional server-side NUT
-  UPS power controls. **66 Aurora tests passing.**
+  UPS power controls. **92 Aurora tests passing.**
 
 ---
 
@@ -44,11 +44,15 @@ the fleet on UPS battery events; and keep every node updated safely.
 - **Deep Inference, RDMA & Prometheus Telemetry:** Direct rank-0 `/v1/models`
   and Prometheus `/metrics` scraping (step latency, per-depth MTP acceptance,
   CUDA graphs, prefix cache, dynamically detected **Engram/PLE** & **lossless
-  KV codec** metrics), local `/proc` + `hwmon` + runtime `dlopen` NVML,
-  ConnectX-7 RDMA throughput + link state/speed + **hardware error & RoCE
+  KV codec** metrics, plus **HyperFlare v0.7.7 request histograms & pressure
+  counters** for queue/prefill/decode/inference/E2E latency, TTFT/TPOT/ITL,
+  token sizes, preemptions, prefix-cache token hit rates, parked requests, and
+  per-reason admission rejections), local `/proc` + `hwmon` + runtime `dlopen`
+  NVML, ConnectX-7 RDMA throughput + link state/speed + **hardware error & RoCE
   congestion counters** with rolling 5-minute delta tracking, multiplexed SSH
   peer-node telemetry, and an authenticated **`GET /api/metrics/prometheus`**
-  (`chaldea_cluster_*`) exporter ready for Prometheus & Grafana.
+  (`chaldea_cluster_*` and `chaldea_flare_*`) exporter ready for Prometheus &
+  Grafana.
 - **Topology-Aware Multi-Model Placement (`[topology]`):** Computes physically
   valid free slices for `ring`, `chain`, and `switched` fabrics across any
   number of Sparks—automatically selecting direct TP2 pairs, `--roce-chain` for
@@ -90,9 +94,14 @@ the fleet on UPS battery events; and keep every node updated safely.
   **`chaldea restore`** (SHA-256 manifest verification + automatic `.bak`
   snapshots); scoped & expiring API keys (`read < control < admin`); structured
   `tracing` logs + `/api/self-metrics`; comment-preserving `chaldea init` with
-  selectable optional feature groups; `chaldea doctor`; native `tokio-rustls`
-  TLS (`chaldea tls init`); `astrolabe`
-  benchmarks; env-backed `ntfy` alerts; and live categorized audit trail
+  selectable optional feature groups and pre-existing config visibility in
+  `init` / `doctor --fix`; `chaldea doctor` (including `--test-notify`); native
+  `tokio-rustls` TLS (`chaldea tls init`); `astrolabe` benchmarks with
+  configurable `[astrolabe].output_dir`, sandboxed artifact downloads
+  (`/api/benchmark/artifacts/{name}`), and optional per-request `timings`
+  parsing; env-backed `ntfy` alerts; dismissible/auto-expiring Aurora banners
+  with 24-hour / auto-clearing `last_crash` lifecycle
+  (`POST /api/groups/crash/dismiss`); and live categorized audit trail
   (`GET /api/audit/stream`).
 - **Scheduled Quiet Hours (`[quiet_hours]`) & Down Fleet (`POST /api/fleet/down`):**
   Runtime-only off-hours unload of running Flare groups and controllable
@@ -117,26 +126,41 @@ the fleet on UPS battery events; and keep every node updated safely.
   Aurora Overview/Models and `chaldea top` show `SLEEPING`/level state; Helios
   releases VMM physical backing and reloads local core files on wake without
   CUDA graph recapture. Optional `[openai.hotswap].idle_unload_action = "sleep"`
-  puts idle groups to sleep instead of stopping them (requiring `--wake-on-request`).
-- **Orbit Fabric Diagnostics, v0.7.5 Metrics & Native Diffusers Ignition:**
+  puts idle groups to sleep instead of stopping them, waking via either Helios
+  `--wake-on-request` or opt-in Uplink-managed
+  `[openai.hotswap].wake_sleeping_groups = true` (single-flight
+  `flare orbit wake` with caller coalescing).
+- **Orbit Fabric Diagnostics, v0.7.5/v0.7.7 Metrics, Command Builder & Native Diffusers Ignition:**
   `chaldea doctor --fabric [MODE]` and the opt-in doctor API run read-only
   `flare orbit discover` / `flare orbit check` (ring or chain, proxy,
   switch-only; never `--write`). Aurora Overview and `chaldea top` show Flare's
-  KV-page and `process_*` gauges; Ignition validation matches native Diffusers
-  `model_index.json` checkpoint classes against recipe architectures and
-  verifies per-request `timings` pass-through on the OpenAI router.
-- **Validated Settings Surface:** Admin-scoped `GET/POST /api/settings` and
-  Aurora **System → Settings** edit a grouped whitelist of `uplink.toml` keys
-  (OpenAI router/hotswap, notifications with write-only secrets, catalog paths
-  and recipe/core sources, SSH telemetry, Quiet Hours, UPS, retention) with type/range validation,
-  atomic `0600` writes plus `.bak`, restart notices, redacted responses, and
-  audit entries naming only changed keys.
+  KV-page, `process_*`, and v0.7.7 request-histogram/pressure metrics; the
+  Command Builder supports structured repeatable `--core-parameter NAME=VALUE`
+  entries; and Ignition validation matches native Diffusers `model_index.json`
+  checkpoint classes against recipe architectures and verifies per-request
+  `timings` pass-through on the OpenAI router.
+- **Validated Settings Surface & Safe Apply/Restart:** Admin-scoped
+  `GET/POST /api/settings` and Aurora **System → Settings** edit a grouped
+  whitelist of `uplink.toml` keys (OpenAI router/hotswap including
+  `wake_sleeping_groups`, webhook `[[gateway_hook]]` entries while preserving
+  config-file-only command hooks and env selectors, notifications with
+  write-only secrets and draft/saved/runtime `POST /api/settings/notify/test`,
+  `[astrolabe]` `output_dir`/`timeout_seconds`, catalog paths and recipe/core
+  sources, SSH telemetry, Quiet Hours, UPS, retention) with type/range
+  validation, atomic `0600` writes plus `.bak`, redacted responses, audit
+  entries naming only changed keys, and **Save & Restart Uplink**
+  (`POST /api/system/restart` with busy-workload gating and automatic
+  `/api/health` `instance_id` reconnect polling).
 - **Unified OpenAI Router, On-Demand Hotswap, Video Generation & Gateway Sync (`[openai]`, `[[gateway_hook]]`):**
   Optional dedicated inference listener (`:7979`) serving `GET /v1/models`,
   `GET /v1/model/info`, root-level `POST /tokenize` prompt counting,
-  zero-buffering streaming LLM completions, diffusion/omni
+  zero-buffering streaming LLM completions, **stateful HTTP `/v1/responses`**
+  (`previous_response_id` replica pinning, model-less chaining, buffered/SSE
+  ID capture, and `GET`/`DELETE /v1/responses/{id}`) with verbatim
+  `Cache-Control: no-store` pass-through, diffusion/omni
   `/v1/images/{generations,edits}`, streaming **HyperFlare TTS & voice cloning**
-  (`/v1/audio/speech` and `/v1/audio/voices*` with `--audio-voices-dir` in the
+  (`/v1/audio/speech` and multi-model `/v1/audio/voices*` routing via `?model=`,
+  `X-Chaldea-Model`, or multipart `model`, with `--audio-voices-dir` in the
   Command Builder), and async **HyperFlare video generation**
   (`/v1/videos*` with sticky job routing, multipart I2V, HTTP `Range` video
   streaming, and active-job idle protection) across active rank-0 replicas
@@ -145,10 +169,11 @@ the fleet on UPS battery events; and keep every node updated safely.
   dormant models; opt-in on-demand dormant model **hotswap** (`include_saved_groups`
   / `exclude_groups`, caller provenance tracing, persisted `group-models.json`
   registry, `min_dwell_seconds`, `idle_return_group`, optional `max_loaded_groups`
-  LRU eviction) and **standalone per-group idle auto-unload**
-  (`idle_unload_minutes`); plus debounced outbound webhook/command hooks (with
-  `[gateway_hook.header_envs]` loaded from `uplink.env`) to keep external gateways
-  (Bifrost, DSH, LiteLLM, etc.) synchronized.
+  LRU eviction), opt-in **wake-before-routing** (`wake_sleeping_groups`), and
+  **standalone per-group idle auto-unload** (`idle_unload_minutes`); plus
+  debounced outbound webhook/command hooks (with `[gateway_hook.header_envs]`
+  loaded from `uplink.env`) to keep external gateways (Bifrost, DSH, LiteLLM,
+  etc.) synchronized.
 
 ---
 
@@ -187,7 +212,7 @@ To try `chaldea top` without a cluster, run `chaldea top --demo`.
 | Uplink daemon RSS — active (`VmRSS` / `RssAnon`) | 11.7 MiB / 1.5 MiB (5 threads) | Measured single run (`11,936 kB` / `1,540 kB`), 2 SSE subscribers + 2 Hz API polling |
 | Uplink daemon RSS — 4-Spark GB10 ring, 1 h history | ~20–28 MiB steady-state RSS | Estimated from 1 h ring capacity + `RssFile` (**unmeasured on Spark hardware**) |
 | Aurora production bundle (`aurora/build`) | 2.3 MiB stripped / 4.6 MiB with `.map` | Measured `pnpm --dir aurora build` (`2,444,957 B` Docker image / `4,872,016 B` total) |
-| Automated tests (`uplink` + `aurora`) | 315 Rust + 66 Aurora tests | Measured via `cargo test` & `pnpm --dir aurora test` |
+| Automated tests (`uplink` + `aurora`) | 364 Rust + 92 Aurora tests | Measured via `cargo test` & `pnpm --dir aurora test` |
 
 ### Hardware Verification Status
 
@@ -208,9 +233,11 @@ HyperFlare **`/v1/audio/*` TTS and voice-cloning proxy**. These paths have
 automated test coverage but have not yet been exercised end to end on physical
 hardware. The Helios GPU sleep/wake controls and server-side sleep flags are in
 the same automated-test-only state pending the Spark hardware pass.
-The Orbit fabric diagnostics, v0.7.5 metrics, native Diffusers Ignition probing,
-and the validated settings API have automated coverage; the physical-Spark
-fabric/native-Diffusers checklist item in `TODO.md` tracks live qualification.
+The Orbit fabric diagnostics, v0.7.5/v0.7.7 metrics, stateful `/v1/responses`
+chaining, `--core-parameter` Command Builder, multi-model TTS voice routing,
+Uplink-managed wake-before-routing, native Diffusers Ignition probing, and the
+validated settings/restart surface have automated coverage; the physical-Spark
+checklist in `TODO.md` tracks live hardware qualification.
 
 <p align="center">
   <img src="docs/images/chaldea-top.svg" alt="Chaldea top terminal cockpit (midnight theme)" width="100%" />

@@ -76,7 +76,7 @@ Set `idle_unload_action = "sleep"` to put an idle group into Helios GPU sleep in
 
 You can adjust `idle_unload_minutes` live from Aurora's **Models** gateway bar (quick presets plus a reset-to-config button) or with `POST /api/gateway/idle-unload` (`admin` scope): send `{"idle_unload_minutes": N}` (`0..=10080`, `0` disables) to set a runtime override, or `{"reset": true}` to remove it. The override is persisted atomically to `state_dir/openai-idle-unload.json` (mode `0600`) and takes effect on the next watchdog tick without editing `uplink.toml` or restarting Uplink; `[openai.hotswap].idle_unload_minutes` remains the fallback default.
 
-After restarting Uplink (`systemctl --user restart chaldea-uplink`), verify the listener:
+After restarting Uplink (`chaldea restart`, or **Save & Restart Uplink** in Aurora **System → Settings**), verify the listener:
 
 ```sh
 curl -s http://192.0.2.10:7979/health
@@ -122,6 +122,8 @@ timeout_seconds = 10
   - **Bifrost Enterprise (Scope-based API Keys):** Store the key as `BIFROST_SYNC_TOKEN=...` in `~/.config/chaldea/uplink.env` and set `token_env = "BIFROST_SYNC_TOKEN"` (sends `Authorization: Bearer <token>`).
   - Note that when `[openai.hotswap]` has `include_saved_groups = true`, `:7979/v1/models` already advertises every saved Orbit group whether loaded or dormant, so `[[gateway_hook]]` is completely optional and only needed when you add or delete a saved group.
 - Use `payload = "chaldea"` instead of `"empty"` for custom webhooks that consume Chaldea's JSON payload (`event`, `at`, `active_models`, `added`, `removed`, `active`, plus `openai_url`).
+
+You can also manage `kind = "webhook"` hooks (`name`, `enabled`, `url`, `method`, `payload`, `timeout_seconds`, and write-only `token`) directly in Aurora **System → Settings → Gateway Hooks** (`GET`/`POST /api/settings`). Command hooks (`kind = "command"`) and `token_env` / `headers` / `header_envs` remain config-file-only and are preserved untouched when saving through Settings.
 
 You can inspect delivery health and trigger a manual sync from Aurora (`/models` → **Sync Gateways**) or the API:
 

@@ -26,9 +26,9 @@ chaldea uplink --detach
 
 | Command | What it does |
 |---|---|
-| `chaldea init [--yes] [--tls] [--install-systemd] [--install-purge] [--install-spark-update] [--install-comfy] [--comfy-nodes all\|N1,N2] [--models-dir DIR] [--cores-dir DIR] [--notify-url URL]` | Interactive (or `--yes`) first-run setup wizard. Fresh init and in-place upgrades offer optional feature groups (OpenAI Router & Hotswap, Notifications, Quiet Hours, UPS, Flare Update, Retention) with recommended defaults and optional per-field customization. Upgrades preserve settings, secrets, unknown sections, comments, and formatting, keep mode `0600`, and write `uplink.toml.bak`; use `--force` to regenerate from scratch |
+| `chaldea init [--yes] [--tls] [--install-systemd] [--install-purge] [--install-spark-update] [--install-comfy] [--comfy-nodes all\|N1,N2] [--models-dir DIR] [--cores-dir DIR] [--notify-url URL]` | Interactive (or `--yes`) first-run setup wizard. Fresh init and in-place upgrades offer optional feature groups (OpenAI Router & Hotswap, Notifications with live test push, Quiet Hours, UPS, Flare Update, Retention) with recommended defaults and optional per-field customization. Before prompting or writing to an existing `uplink.toml`, prints a secret-redacted summary of existing non-default settings; upgrades preserve settings, secrets, unknown sections, comments, and formatting, keep mode `0600`, and write `uplink.toml.bak`; interactive `--force` requires explicit overwrite confirmation |
 | `chaldea config [show \| path \| set KEY VALUE]` | Interactive TUI menu (or scriptable `show`/`set`/`path`) for editing `uplink.toml` later — including `[openai]` / `[openai.hotswap]`, `[quiet_hours]`, `[ups]`, `[flare_update]`, `[notify]` (`ntfy` URL, Bearer token, alert trigger checkboxes, and live test-alert sender), storage paths, topology, SSH, and `astrolabe` |
-| `chaldea doctor [--json] [--fix] [--test-notify]` | Checks config, API key/TLS/`uplink.env` permissions, `[openai]` / `[[gateway_hook]]` env vars, `[ups]`, `[quiet_hours]`, `flare`, `orbit.toml`, peer SSH reachability, ConnectX-7 RDMA links, models storage, tools (`orca-server`), services, and helper script parity (`--fix` / `--sync-helpers` updates `chaldea-drop-caches`, `chaldea-spark-update`, `comfy`, and sudoers locally + across peers; `--test-notify` sends a live test ntfy push using `[notify]` + `uplink.env`) |
+| `chaldea doctor [--json] [--fix] [--test-notify] [--fabric [MODE]]` | Checks config, API key/TLS/`uplink.env` permissions, `[openai]` / `[[gateway_hook]]` env vars, `[ups]`, `[quiet_hours]`, `flare`, `orbit.toml`, peer SSH reachability, ConnectX-7 RDMA links, models storage, stray `$HOME` Astrolabe Tetris HTML artifacts, tools (`orca-server`), services, and helper script parity (`--fix` / `--sync-helpers` prints a redacted summary of existing non-default config, updates `chaldea-drop-caches`, `chaldea-spark-update`, `comfy`, and sudoers locally + across peers, and migrates stray `$HOME` Tetris HTML artifacts into `[astrolabe].output_dir`; `--test-notify` sends a live test ntfy push using `[notify]` + `uplink.env`; `--fabric [MODE]` runs read-only `flare orbit discover`/`check`) |
 | `chaldea update [--repo DIR] [--release] [--version TAG] [--github-repo OWNER/REPO] [--force] [--no-restart] [--allow-dirty]` | Auto-detects a local `chaldea` git checkout (`git pull --ff-only` + `cargo build --release --locked`), or falls back automatically (or via `--release`) to downloading & SHA-256-verifying the prebuilt GitHub Release binary (`linux-arm64` / `linux-x86_64`), atomically installs it, restarts `chaldea-uplink.service` if active, and prints post-update hints |
 | `chaldea uninstall [--purge-config] [--yes]` | Stops Uplink, disables/removes the systemd user unit and runtime state (and optionally purges `<config-dir>`) |
 | `chaldea uplink [--listen ADDR] [--flare PATH] [--cluster NAME] [--log-format text\|json] [--log-level FILTER] [--strict-config]` | Serves in the foreground until Ctrl-C with structured `tracing` logs on `stderr` (also respects `CHALDEA_LOG_FORMAT` and `RUST_LOG`; `--strict-config` rejects unknown `uplink.toml` keys instead of warning) |
@@ -59,7 +59,7 @@ self-signed cert with `chaldea tls init --san 192.0.2.11 --san spark-0`) or
 front loopback with Caddy / Tailscale — see [examples/deploy](examples/deploy/README.md).
 
 **Memory footprint:** `chaldea uplink` runs on a lean 2-worker Tokio pool
-(~13–17 MiB `VmRSS` on a 2-node fixture; ~20–28 MiB steady-state RSS on a
+(~10.9–11.7 MiB `VmRSS` on a 2-node fixture; ~20–28 MiB steady-state RSS on a
 4-node DGX Spark ring with a full hour of metrics history — see
 [Measured Footprint](../README.md#measured-footprint)),
 avoiding any meaningful impact on Spark unified memory / KV cache.
@@ -230,7 +230,7 @@ avoiding any meaningful impact on Spark unified memory / KV cache.
   # log_keep_files = 3
   ```
 
-  - Unified `:7979` OpenAI router (`[openai]`, `[openai.hotswap]`) and outbound gateway sync (`[[gateway_hook]]`): see [../docs/gateways.md](../docs/gateways.md).
+  - Unified `:7979` OpenAI router (`[openai]`, `[openai.hotswap]` including `wake_sleeping_groups` and `idle_unload_action`) and outbound gateway sync (`[[gateway_hook]]`): see [../docs/gateways.md](../docs/gateways.md).
   - Fleet HyperFlare updater (`[flare_update]`, including `update_diffusion_recipes` and fork/branch overrides) and post-reboot verification (`[maintenance].verify_reboot_*`): see [../docs/api.md](../docs/api.md).
 
 - `keys.toml`, written by `chaldea key`: key names and SHA-256 digests.
@@ -248,8 +248,8 @@ Every route except `GET /api/health` and `GET /api/ready` requires
 milliseconds and sizes are bytes.
 
 Capability groups exposed under `/api/*`:
-- **Health, Config & Fleet Lease:** `/api/health`, `/api/ready`, `/api/config`, `/api/fleet/lease`, `/api/fleet/lease/break`, `/api/fleet/down`, `/api/doctor`, `/api/tools`, `/api/notify/test`, `/api/gateway`, `/api/gateway/sync`
-- **Cluster, Placements & Groups:** `/api/cluster`, `/api/cluster/placements`, `/api/cluster/purge`, `/api/groups`, `/api/groups/{name}/{start,stop,ping,logs}`, `/api/groups/{build-command,launch}`, `/api/switch`, `/api/operation`, `/api/operation/{stream,cancel}`
+- **Health, Config, Settings & Fleet Lease:** `/api/health`, `/api/ready`, `/api/config`, `/api/settings`, `/api/settings/notify/test`, `/api/system/restart`, `/api/fleet/lease`, `/api/fleet/lease/break`, `/api/fleet/down`, `/api/doctor`, `/api/doctor/fabric`, `/api/tools`, `/api/tools/{orca-server,hf,astrolabe}/upgrade`, `/api/notify/test`, `/api/gateway`, `/api/gateway/sync`, `/api/gateway/idle-unload`
+- **Cluster, Placements & Groups:** `/api/cluster`, `/api/cluster/placements`, `/api/cluster/purge`, `/api/groups`, `/api/groups/crash/dismiss`, `/api/groups/{name}` (`DELETE`), `/api/groups/{name}/{start,stop,sleep,wake,ping,logs}`, `/api/groups/{build-command,launch}`, `/api/switch`, `/api/operation`, `/api/operation/{stream,cancel}`
 - **Metrics & Observability:** `/api/metrics`, `/api/metrics/stream`, `/api/metrics/prometheus`, `/api/self-metrics`
 - **Catalog, Cores & Storage:** `/api/cores*` (`local`, `inspect-trust`, `push`, `relocate`, `remove`, `gc`), `/api/catalog/{recipes,cores,cores/inspect,inventory,ignition*}`, `/api/downloads*`, `/api/models/delete`
 - **Services, Benchmarks & Fleet Ops:** `/api/services*`, `/api/comfy*`, `/api/full/*`, `/api/benchmark*`, `/api/maintenance*`, `/api/flare-update*`, `/api/quiet-hours*`, `/api/ups`, `/api/audit*`

@@ -11,16 +11,21 @@ to `admin`, while unknown fields fail parsing — refusing startup and keeping t
 prior in-memory keyring on live reload):
 
 - **`read`** — Observation and diagnostic routes (cluster, telemetry, logs,
-  catalog, audit, doctor, redacted config with secret URL paths redacted, and
-  dry-run `POST /api/groups/build-command`). Note that opt-in query flags such
-  as `?refresh=1`, `?check_updates=1`, and `?ssh=1` perform read-only network/SSH
+  catalog, benchmark reports & sandboxed artifacts, audit, doctor, redacted
+  config with secret URL paths redacted, and dry-run
+  `POST /api/groups/build-command`). Note that opt-in query flags such as
+  `?refresh=1`, `?check_updates=1`, and `?ssh=1` perform read-only network/SSH
   probes on demand.
 - **`control`** — Everything in `read` plus serving lifecycle control (start,
-  stop, switch, ping, cancel operation, services/ComfyUI start/stop, full-stack
-  start/stop/restart, benchmarks, gateway sync, cache purge, notify test, Quiet
-  Hours snooze/run-now).
-- **`admin`** — Full authority, adding fleet OS updates/reboots, fleet
-  HyperFlare updates, Ignition core builds, model/core deletion & GC, core
+  stop, sleep, wake, switch, ping, crash dismissal, cancel operation,
+  services/ComfyUI start/stop, full-stack start/stop/restart, Down Fleet,
+  benchmarks, gateway sync, cache purge, notify test, Orbit fabric probe,
+  Quiet Hours snooze/run-now).
+- **`admin`** — Full authority, adding validated settings & draft/saved notify
+  tests (`/api/settings*`), safe Uplink restart (`/api/system/restart`), live
+  idle-unload overrides (`/api/gateway/idle-unload`), fleet lease breaks,
+  companion-tool upgrades, fleet OS updates/reboots/clear, fleet HyperFlare
+  updates/clear, Ignition core builds, model/core deletion & GC, core
   push/relocate, downloads, group launch/rm, Quiet Hours schedule updates, and
   service registration/deregistration (fail-closed default for any unclassified
   route).
@@ -41,14 +46,14 @@ Unix milliseconds; memory and disk sizes are bytes. Errors return
 | `/api/health` | `GET` | **Unauthenticated.** Liveness + honest subsystem summary (`200 OK` with `"status": "ok" \| "degraded"`, `"healthy": bool`, `"degraded_reasons"`, Uplink `version`, process-unique `instance_id`, TLS state, `flare` version, `orbit_backend`, wire availability, and `metrics_stream` health). |
 | `/api/ready` | `GET` | **Unauthenticated.** Readiness probe returning the same payload as `/api/health` (including `instance_id`) with `200 OK` when healthy or `503 Service Unavailable` when degraded (metrics stream down or Flare/Orbit backend unavailable). |
 | `/api/config` | `GET` | Active configuration (`schema_version`, forward-compatibility `warnings`, and redacted secrets: `notify.token` → `has_token`, `notify.token_env` sanitized, `notify.ntfy_url` and `gateway_hooks[*].url` userinfo/paths redacted to `/<redacted>`, TLS private key omitted, API keys and Orbit controller key never returned). |
-| `/api/settings` | `GET` | **Admin scope.** Returns the editable settings whitelist grouped as `{settings_path, groups:[{name, fields:[{key, label, help, kind, value, configured, ...}]}], warnings, restart_required}` with effective values from `uplink.toml`. `catalog.recipes` and `catalog.cores` use `kind: "table_list"` with per-column `columns` metadata (`text`, `optional_text`, `tri_state_bool`) and `max_items`; `gateway_hooks` uses `kind: "gateway_hooks"` returning redacted webhook and read-only command hook entries (`name`, `enabled`, `kind`, `readonly`, `url`, `method`, `payload`, `timeout_seconds`, `has_token`, `token_env`, `header_envs`, `inline_headers`, `command_summary`); other kinds are `bool`, `int`, `string`, `optional_string`, `string_list`, `string_map`, `enum`, and `secret`. `optional_string` fields with `format: "absolute_path"` (`catalog.cores_dir`, `astrolabe.output_dir`, `ssh.orbit_config`) require absolute paths when set; `astrolabe.timeout_seconds` accepts `10..=86400`. Secrets and non-whitelisted keys are never returned. Executable paths (`astrolabe.program`, `catalog.hf_program`), `kind = "command"` gateway hooks, and environment-variable selectors (`notify.token_env`, `gateway_hook.token_env`, `gateway_hook.header_envs`) are config-file-only and are not writable through this API. |
+| `/api/settings` | `GET` | **Admin scope.** Returns the editable settings whitelist grouped as `{settings_path, groups:[{name, fields:[{key, label, help, kind, value, configured, ...}]}], warnings, restart_required}` with effective values from `uplink.toml` (covering cluster, SSH, OpenAI router & hotswap including `openai.hotswap.wake_sleeping_groups`, webhook `gateway_hooks`, notifications, Quiet Hours, UPS, retention, `[astrolabe]` `output_dir`/`timeout_seconds`, and catalog paths/sources). `catalog.recipes` and `catalog.cores` use `kind: "table_list"` with per-column `columns` metadata (`text`, `optional_text`, `tri_state_bool`) and `max_items`; `gateway_hooks` uses `kind: "gateway_hooks"` returning redacted webhook and read-only command hook entries (`name`, `enabled`, `kind`, `readonly`, `url`, `method`, `payload`, `timeout_seconds`, `has_token`, `token_env`, `header_envs`, `inline_headers`, `command_summary`); other kinds are `bool`, `int`, `string`, `optional_string`, `string_list`, `string_map`, `enum`, and `secret`. `optional_string` fields with `format: "absolute_path"` (`catalog.cores_dir`, `astrolabe.output_dir`, `ssh.orbit_config`) require absolute paths when set; `astrolabe.timeout_seconds` accepts `10..=86400`. Secrets and non-whitelisted keys are never returned. Executable paths (`astrolabe.program`, `catalog.hf_program`), `kind = "command"` gateway hooks, and environment-variable selectors (`notify.token_env`, `gateway_hook.token_env`, `gateway_hook.header_envs`) are config-file-only and are not writable through this API. |
 | `/api/settings` | `POST` | **Admin scope.** Body `{"changes": {"key.path": value}}`. Validates whitelisted keys by type/range/enum (including absolute paths), normalizes lists, catalog source tables, and `gateway_hooks` webhook rows (`original_name`, `name`, `enabled`, `url`, `method`, `payload`, `timeout_seconds`, write-only `token`/`clear_token`; `name` rejects `#` while `original_name` accepts disambiguated `#N` names up to 72 bytes; preserves existing `token_env`, `headers`, `header_envs`, and all `kind = "command"` hooks untouched while rejecting unknown/command/env keys with `400`), writes `uplink.toml` atomically in a single validation pass with mode `0600` plus a `0600` `.bak` backup while preserving comments/formatting and unknown keys, and audits `settings_updated` with `changed_keys` names only (never values). Returns `{changed_keys, settings, restart_required}`; changes take effect after an Uplink restart. |
 | `/api/settings/notify/test` | `POST` | **Admin scope.** Tests `[notify]` delivery against `"draft"` (unsaved form values layered over saved `uplink.toml`), `"saved"` (current `uplink.toml` + `uplink.env`), or `"runtime"` (in-memory startup config) without restarting Uplink. Body `{"source": "draft"\|"saved"\|"runtime", "ntfy_url"?: "...", "token"?: "...", "clear_token"?: bool, "title"?: "...", "message"?: "..."}` (defaults to `"draft"` when URL/token overrides are supplied, else `"saved"`). Validates HTTP(S) URLs (`400`), returns `404` when no `ntfy_url` is configured, `502` on delivery error, or `200 OK` `{ ok, source, ntfy_url, title, latency_ms }` (with `ntfy_url` redacted) and records a `notify_test_sent` audit entry. |
 | `/api/system/restart` | `POST` | **Admin scope.** Safely restarts Uplink to apply saved `uplink.toml` settings. Body `{"force"?: bool}` (default `false`). Unless `force: true`, refuses with `409 Conflict` and `{"error": "...", "busy": {"lease": {owner, reason}\|null, "active_streams": N, "active_video_jobs": N, "hotswap_active": bool}}` while a `FleetLease`, active `:7979` streams, video jobs, or hotswaps are in flight. Returns `409` in unsupervised foreground mode; in systemd user-service or detached-daemon mode, audits `system_restart_requested` and returns `202 Accepted` `{ ok: true, mode: "systemd"\|"detached", previous_instance_id }` before restarting. Clients can poll `GET /api/health` until `healthy == true` and `instance_id != previous_instance_id`. |
 | `/api/fleet/lease` | `GET` | Current holder of the unified fleet-wide exclusion lease (`{ "lease": { owner, reason, acquired_at } \| null }`, `read` scope). |
 | `/api/fleet/lease/break` | `POST` | Admin escape hatch (`admin` scope) that forcibly clears a wedged fleet-wide exclusion lease and records a `fleet_lease_broken` audit event (`{ "broken": bool, "previous": ... }`). |
 | `/api/fleet/down` | `POST` | Gracefully stops all idle Flare groups and controllable services across the fleet (`control` scope, holding `FleetLease` across probing and stopping). Returns `200` (`already_idle: true`) if all nodes are reachable and nothing runs, `202` (`operation`, `stopping_groups`, `stopping_services`) when unloading, or `409` (`fleet is busy` when `FleetLease` or another control operation is held, `active_workloads: [...]` when any workload / in-flight proxied OpenAI request / hotswap is active, or an unreachable-node error) without stopping anything. |
-| `/api/doctor?ssh=1` | `GET` | Runs Chaldea's preflight diagnostic checks (config, API key/TLS perms, `flare`, `orbit.toml`, ConnectX-7 RDMA links, models dir, tools, services; pass `ssh=1` to also probe peer SSH reachability). |
+| `/api/doctor?ssh=1` | `GET` | Runs Chaldea's preflight diagnostic checks (config, API key/TLS perms, `flare`, `orbit.toml`, ConnectX-7 RDMA links, models dir, legacy path migration, stray `$HOME` Astrolabe Tetris HTML artifacts, tools, services; pass `ssh=1` to also probe peer SSH reachability). |
 | `/api/doctor/fabric` | `POST` | **Control scope, single-flight (`409` while another fabric probe runs).** Opt-in read-only fabric diagnostics; body `{"mode": "ring"}` (default `ring`) or `chain`, optionally combined with `proxy` and/or `switch-only` (for example `{"mode":"chain,proxy"}`). Appends `flare orbit discover` and `flare orbit check` results; Chaldea never passes `--write`. |
 | `/api/tools?check_updates=1` | `GET` | Companion tool inventory (`flare`, `astrolabe`, `hf`, `corona`, `orca-server`, plus custom `[[tools]]` overrides; each entry includes `repo` for building a project hyperlink, `upgradeable: bool`, and, when a newer version exists without an allowlisted updater, a one-line `upgrade_hint`). For `hf`, the inspected executable is always `catalog.hf_program` (a `[[tools]]` override may adjust metadata but cannot redirect it). `astrolabe` is upgradeable when it reports v0.1.2+ (native self-update) or resolves under `~/.cargo/bin`; a standalone-installer `hf` is upgradeable when it reports v2.0.0+. Passing `check_updates=1` runs 15-minute cached GitHub/PyPI update checks (skipping tools with `check = "none"`). |
 | `/api/tools/orca-server/upgrade` | `POST` | Runs the allowlisted `orca-update-server --yes` helper from `~/.local/bin` or `PATH` (`Admin` scope, single-flight guarded, executed in a detached server task so HTTP/proxy disconnects cannot interrupt an in-flight install) to upgrade `orca-server` from `stablyai/orca` GitHub Releases while preserving stopped on-demand state or cleanly restarting if active. Returns `200 OK` with `{ tool, previous_version, new_version, output }`, or `400` (disabled in `[[tools]]`), `404` (helper missing), `409` (upgrade already in progress), `502` (helper failed), `504` (180s timeout). |
@@ -232,7 +237,7 @@ Each completed run populates `parsed` (`smoke`, `prefill`, `decode`, `mixed`, `t
 
 ## 9a. Scheduled Quiet Hours (Off-Hours Unload & Optional Auto-Resume)
 
-Runtime unload only: gracefully drains and stops running Flare groups and optional auxiliary AI services (plus optional OS page-cache drop) during user-selected local days and hours. **Never** deletes model weights, prepared FLARE cores, or saved group definitions on disk.
+Runtime unload only: gracefully drains and stops running Flare groups and optional auxiliary AI services (plus optional OS page-cache drop) during user-selected local days and hours. **Never** deletes model weights, prepared FLARE cores, or saved group definitions on disk. Unattended scheduled unloads of running Flare groups with `force_after_drain = false` defer when the live metrics stream is stale or offline so active inference is not interrupted blindly.
 
 | Route | Method | Scope | Description |
 |---|---|---|---|
@@ -245,7 +250,7 @@ Runtime unload only: gracefully drains and stops running Flare groups and option
 
 ## 9b. NUT UPS Battery Protection
 
-Read-only anonymous NUT `upsd` monitor (`[ups]` in `uplink.toml`) for automatic battery-event protection. `ERR DATA-STALE` is always treated as inert.
+Read-only anonymous NUT `upsd` monitor (`[ups]` in `uplink.toml`) for automatic battery-event protection. `ERR DATA-STALE` is always treated as inert, and non-finite or out-of-range numeric NUT variables are rejected rather than saturated to `0`/`100` so malformed telemetry cannot trigger false low-battery actions.
 
 | Route | Method | Scope | Description |
 |---|---|---|---|
@@ -325,7 +330,10 @@ Request:
   "audio_voices_dir": "/home/operator/flare-voices",
   "sleep_on_idle": "30m",
   "sleep_on_idle_level": "auto",
-  "wake_on_request": true
+  "wake_on_request": true,
+  "core_parameters": [
+    { "name": "temperature_scale", "value": 1.25 }
+  ]
 }
 ```
 
@@ -347,7 +355,8 @@ Response (`build-command`, `200 OK` — cold-storage paths default to staging on
     "--audio-voices-dir", "/home/operator/flare-voices",
     "--sleep-on-idle", "30m",
     "--sleep-on-idle-level", "auto",
-    "--wake-on-request"
+    "--wake-on-request",
+    "--core-parameter", "temperature_scale=1.25"
   ],
   "command": "flare orbit run /mnt/models/qwen38/model.safetensors --nodes spark-1,spark-2,spark-3 --roce-chain --name qwen38-tp3 --persistent --detach --port 7778 ...",
   "persistent": true,

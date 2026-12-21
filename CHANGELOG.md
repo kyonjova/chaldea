@@ -93,11 +93,18 @@ tag is published.
   `FleetLease` guards before forwarding `:7979` inference requests (excluding
   non-mutating `/tokenize`), exposed in Settings, `GET /api/gateway`, and
   `/api/self-metrics` (`wakes_succeeded`, `wakes_failed`, `wakes_coalesced`).
-- **Expanded endpoint test coverage:** injectable Hugging Face probe tests
-  verifying `POST /api/catalog/ignition/validate` returns `architecture_match`
-  and `ambiguous_architecture` with `ignitable: false`, plus a dual same-name
-  launch `fake-flare` fixture verifying `GET /api/groups` reads `sleeping` and
-  `sleep_level` strictly from the selected launch ID.
+- **Expanded endpoint & fault-injection test coverage:** injectable Hugging Face
+  probe tests verifying `POST /api/catalog/ignition/validate` returns
+  `architecture_match` and `ambiguous_architecture` with `ignitable: false`; a
+  dual same-name launch `fake-flare` fixture verifying `GET /api/groups` reads
+  `sleeping` and `sleep_level` strictly from the selected launch ID;
+  deterministic power-path fault-injection and negative-assertion matrices
+  across `ups.rs`, `quiet_hours.rs`, and `services.rs` (stale NUT data, power
+  flickers, malformed/non-finite NUT variables, active inference, lease
+  contention, and exhaustive `lifecycle_words` / local-and-remote node wrapping
+  across all drivers); and Aurora mock contract-shape tests verifying payload
+  parity across `aurora/src/lib/server/mock.ts`, `aurora/src/lib/types.ts`, and
+  Uplink wire schemas.
 
 ### Changed
 
@@ -105,10 +112,30 @@ tag is published.
   configuration validation errors (`400`) from I/O write failures (`500`) and
   returns the parsed config report directly, eliminating duplicate pre-render
   serialization and parsing in `POST /api/settings`.
+- **Aurora mock & type tightening:** made `OpenAiHotswapStatus.hotswap`
+  non-optional in `aurora/src/lib/types.ts`, unified the Aurora mock's parallel
+  log subscriber/closer maps, and parsed each mock HTTP request body once
+  instead of cloning and re-parsing.
 - **`orca-update-server` release links:** `uplink/examples/orca-mgmt/orca-update-server`
   now prints the GitHub release-notes URL when `orca-server` is already up to
   date and includes both the release-notes URL and a GitHub tag-compare URL
   (`v<current>...<latest>`) in the upgrade summary before prompting to install.
+
+### Fixed
+
+- **Power-path safety hardening:** `ups.rs` rejects non-finite or out-of-range
+  NUT numeric variables (`battery.charge`, `ups.load`, `battery.runtime`,
+  `ups.realpower.nominal`, voltages) instead of saturating to `0`/`100`,
+  preventing false low-battery triggers on corrupted telemetry;
+  `quiet_hours.rs` defers unattended scheduled unloads of running Flare groups
+  when `force_after_drain = false` and the live metrics stream is stale or
+  offline so active inference is not interrupted blindly; `services.rs` rejects
+  blank `argv[0]` values in `command` service validation, `lifecycle_words`,
+  and local/remote command and log wrappers.
+- **Aurora mock wire-contract parity:** aligned mock `/api/health`,
+  `/api/groups`, `/api/metrics`, and `/api/gateway` payloads with Uplink's live
+  wire schema (including `saved`, `retained`, `unreachable`, `uptime_seconds`,
+  `comfy`/`services` metrics fields, and strict health fields).
 
 ## [1.2.0] - 2026-12-18
 

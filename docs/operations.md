@@ -19,22 +19,29 @@ chaldea init
 # chaldea init --yes --tls --install-systemd --install-purge --install-spark-update
 
 # Interactive init also offers optional groups (OpenAI Router & Hotswap,
-# Notifications, Quiet Hours, UPS, Flare Update, Retention). Each selected
-# group shows recommended defaults with an option to customize them.
-# Re-running init preserves existing comments/formatting in uplink.toml.
+# Notifications with live test push, Quiet Hours, UPS, Flare Update, Retention).
+# Each selected group shows recommended defaults with an option to customize them.
+# Re-running init prints a secret-redacted summary of existing non-default
+# uplink.toml settings before prompting or writing, preserves comments and
+# formatting in place, and requires explicit confirmation for interactive --force.
 
-# Verify config, keys, TLS, Orbit, SSH peers, RDMA links, and local vs NFS storage
+# Verify config, keys, TLS, Orbit, SSH peers, RDMA links, local vs NFS storage,
+# and stray $HOME Astrolabe Tetris HTML artifacts
 chaldea doctor
+
+# Send a live test ntfy push using [notify] + uplink.env
+chaldea doctor --test-notify
 
 # Opt-in read-only Orbit fabric diagnostics (never passes --write):
 # modes: ring (default), chain, ring,proxy, chain,proxy, ring,switch-only, chain,switch-only
 chaldea doctor --fabric ring
 ```
 
-**Storage tiers (`[catalog]` in `uplink.toml`):**
+**Storage tiers (`[catalog]` and `[astrolabe]` in `uplink.toml`):**
 - `models_dir` (default `/mnt/models`, e.g. shared NFS/NAS): raw Hugging Face source checkpoints for Ignition (`target: "models"`).
 - `cores_dir` (default `~/hyperflare/flare-cores`, local NVMe): prepared Hugging Face FLARE cores (`target: "cores"`, auto-selected for `*-FLARE` repos / hardware branches) so Flare reads off local NVMe instead of streaming over NFS.
 - `flare download` (`mode: "flare"`): uses Flare's native local cache (`paths.core_cache` or `~/.cache/flare/cores`).
+- `[astrolabe].output_dir` (default `<state_dir>/benchmarks/artifacts`, editable in Aurora **System → Settings**): isolates Astrolabe execution via `Command::current_dir` so generated files (such as `tetris` HTML) stay out of `$HOME` and are downloadable as sandboxed attachments via `GET /api/benchmark/artifacts/{name}`. `chaldea doctor` detects legacy Tetris HTML files left in `$HOME`, and `chaldea doctor --fix` moves them into `[astrolabe].output_dir`.
 
 Start Uplink either via systemd (recommended) or `--detach`:
 
@@ -46,6 +53,8 @@ chaldea uplink status
 chaldea restart        # auto-detects systemd user unit vs detached daemon
 chaldea logs -f        # streams journalctl -u chaldea-uplink or uplink.log
 ```
+
+When editing whitelisted settings in Aurora **System → Settings** (`GET`/`POST /api/settings`), operators can also apply changes without SSH using **Save & Restart Uplink** or **Restart Uplink Now** (`POST /api/system/restart`). Uplink refuses the restart with `409` while a `FleetLease`, active `:7979` streams, video jobs, or hotswaps are in flight unless explicitly confirmed with `force: true`, restarts supervised systemd or detached daemons, and Aurora polls `/api/health` (`instance_id`) automatically until the new instance reconnects.
 
 ---
 
@@ -80,13 +89,16 @@ or `[ups]`), run:
 > `chaldea doctor --fix` to refresh helper scripts.
 
 ```sh
-# Auto-detects existing uplink.toml and upgrades in place (preserves all settings,
-# secrets, unknown sections, and mode 0600; writes uplink.toml.bak first with original
-# formatting and comments before re-rendering normalized TOML):
+# Auto-detects existing uplink.toml, prints a secret-redacted summary of existing
+# non-default settings before prompting or writing, and upgrades in place
+# (preserves settings, secrets, unknown sections, comments, formatting, and
+# mode 0600; writes uplink.toml.bak first):
 chaldea init
 
-# Verifies config, keys, TLS, and helper parity (`--fix` syncs updated scripts
-# such as `chaldea-spark-update shutdown` and sudoers across local + peer Sparks):
+# Verifies config, keys, TLS, helper parity, and stray $HOME benchmark artifacts
+# (`--fix` prints the existing non-default config summary, syncs updated scripts
+# such as `chaldea-spark-update shutdown` and sudoers across local + peer Sparks,
+# and migrates stray $HOME Tetris HTML files into [astrolabe].output_dir):
 chaldea doctor
 # chaldea doctor --fix
 ```
@@ -102,10 +114,12 @@ chaldea doctor
   - `~/.local/state/chaldea/quiet-hours.json` (live Quiet Hours overrides saved via API/Aurora)
   - `~/.local/state/chaldea/flare-update.json` (live Fleet HyperFlare fork/branch defaults saved via API/Aurora)
   - `~/.local/state/chaldea/group-models.json` (persisted dormant hotswap model-ID & modality metadata)
+  - `~/.local/state/chaldea/openai-idle-unload.json` (optional live runtime override for `idle_unload_minutes`)
   - `audit.jsonl` (rotates at 5 MiB into `.1`..`.3`, pruned after 90 days by
     default; `GET /api/audit` reads across rotated files seamlessly)
-  - `benchmarks/bench-<timestamp>-<id>.json` (pruned to last 50 files / 90 days
-    by default)
+  - `benchmarks/bench-<timestamp>-<id>.json` and `benchmarks/artifacts/` (default
+    `[astrolabe].output_dir`; reports and default-directory artifacts are pruned
+    to last 50 files / 90 days by default)
   - `uplink.log` (when using `--detach`; rotates at 10 MiB into `.1`..`.3` on
     startup—running under `systemd` uses `journald` automatically instead)
   - Tune all caps under `[retention]` in `uplink.toml`.
@@ -171,6 +185,8 @@ chmod 600 ~/.config/chaldea/keys.toml ~/.config/chaldea/tls/key.pem ~/.config/ch
 | Remote HTTPS client rejects cert | Copy `~/.config/chaldea/tls/ca.pem` (not `cert.pem` or `key.pem`) to the client and pass `--ca-cert ca.pem` or `NODE_EXTRA_CA_CERTS=/path/to/ca.pem`. |
 | `chaldea doctor` reports `config_features` missing sections | Run `chaldea init` to upgrade `uplink.toml` in place (preserves settings, secrets, unknown sections, comments, and formatting; also writes `uplink.toml.bak`). |
 | `GET /api/ups` shows `connection_state: "stale"` | NUT `usbhid-ups` is reconnecting after a USB HID reset (`ERR DATA-STALE`); Chaldea treats stale readings as inert (never triggers spurious unload/shutdown). On the NUT server, verify `usbhid-ups` permissions/udev rules and `MAXAGE 25` in `upsd.conf`. |
+| `chaldea doctor` reports stray Astrolabe Tetris HTML files in `$HOME` | Run `chaldea doctor --fix` to move legacy `$HOME` Tetris HTML artifacts into `[astrolabe].output_dir` (default `<state_dir>/benchmarks/artifacts`). |
+| Aurora **Save & Restart Uplink** (`POST /api/system/restart`) returns `409` | Either a `FleetLease`, active `:7979` stream, video job, or hotswap is in flight (wait for idle or confirm `force: true`), or Uplink is running in unsupervised foreground mode (restart it manually with `chaldea restart` or switch to `chaldea-uplink.service` / `chaldea uplink --detach`). |
 
 ---
 
