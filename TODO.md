@@ -154,6 +154,12 @@ browser cockpit; `chaldea top` is the terminal cockpit.
       `POST /api/groups/build-command` and Aurora's Command Builder, validate
       safe names and finite FP32 values, emit `--core-parameter NAME=VALUE`, and
       cover docs/mock/tests. The current custom-flags path rejects `=` in values.
+- [ ] **HyperFlare v0.7.8 & `main` parity audit:** verify `:7979` OpenAI router
+      forwards request `Cache-Control: no-store` (`#1198`), check per-host GPU
+      filter selection (`#1255`), `/v1/audio/speech` token-budget behavior
+      (`#1282`), stalled-response write timeouts (`#1285`), and any new metrics,
+      flags, or endpoints merged on `NVIDIA/hyperflare-inference` `main` since
+      `v0.7.7` / `v0.7.8`.
 - [ ] **Multi-model TTS voice routing** (`openai/audio.rs`): add explicit model
       selection or routing when several audio-speech endpoints are active.
 - [ ] **Uplink-managed wake-before-routing for sleep-on-idle:** optionally wake
