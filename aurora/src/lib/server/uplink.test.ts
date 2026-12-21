@@ -60,3 +60,75 @@ test('proxyToUplink returns 400 on path traversal and redacts UPLINK_URL on 502'
 		else process.env.UPLINK_URL = origUrl;
 	}
 });
+
+test('proxyToUplink allowlist-forwards attachment and security headers when present and omits them when absent', async () => {
+	const origFetch = globalThis.fetch;
+	const origMock = process.env.AURORA_MOCK;
+	const origUrl = process.env.UPLINK_URL;
+	try {
+		delete process.env.AURORA_MOCK;
+		process.env.UPLINK_URL = 'http://192.0.2.10:7575';
+
+		const mkEvent = (path: string) =>
+			({
+				url: new URL(`http://aurora.local/api/${path}`),
+				request: new Request(`http://aurora.local/api/${path}`, { method: 'GET' })
+			}) as unknown as Parameters<typeof proxyToUplink>[0];
+
+		globalThis.fetch = (async () =>
+			new Response('<html>sandboxed</html>', {
+				status: 200,
+				headers: {
+					'Content-Type': 'application/octet-stream',
+					'Content-Disposition': 'attachment; filename="tetris.html"',
+					'Content-Length': '22',
+					'X-Content-Type-Options': 'nosniff',
+					'Content-Security-Policy': 'sandbox',
+					'X-Internal-Secret': 'do-not-leak',
+					'Set-Cookie': 'upstream=1'
+				}
+			})) as unknown as typeof fetch;
+
+		const artifactRes = await proxyToUplink(
+			mkEvent('benchmark/artifacts/tetris.html'),
+			'benchmark/artifacts/tetris.html'
+		);
+		assert.equal(artifactRes.status, 200);
+		assert.equal(artifactRes.headers.get('content-type'), 'application/octet-stream');
+		assert.equal(artifactRes.headers.get('cache-control'), 'no-store');
+		assert.equal(
+			artifactRes.headers.get('content-disposition'),
+			'attachment; filename="tetris.html"'
+		);
+		assert.equal(artifactRes.headers.get('content-length'), '22');
+		assert.equal(artifactRes.headers.get('x-content-type-options'), 'nosniff');
+		assert.equal(artifactRes.headers.get('content-security-policy'), 'sandbox');
+		assert.equal(artifactRes.headers.get('x-internal-secret'), null);
+		assert.equal(artifactRes.headers.get('set-cookie'), null);
+
+		globalThis.fetch = (async () =>
+			new Response(JSON.stringify({ ok: true }), {
+				status: 200,
+				headers: {
+					'Content-Type': 'application/json',
+					'X-Custom-Upstream': 'ignored'
+				}
+			})) as unknown as typeof fetch;
+
+		const plainRes = await proxyToUplink(mkEvent('health'), 'health');
+		assert.equal(plainRes.status, 200);
+		assert.equal(plainRes.headers.get('content-type'), 'application/json');
+		assert.equal(plainRes.headers.get('cache-control'), 'no-store');
+		assert.equal(plainRes.headers.get('content-disposition'), null);
+		assert.equal(plainRes.headers.get('content-length'), null);
+		assert.equal(plainRes.headers.get('x-content-type-options'), null);
+		assert.equal(plainRes.headers.get('content-security-policy'), null);
+		assert.equal(plainRes.headers.get('x-custom-upstream'), null);
+	} finally {
+		globalThis.fetch = origFetch;
+		if (origMock === undefined) delete process.env.AURORA_MOCK;
+		else process.env.AURORA_MOCK = origMock;
+		if (origUrl === undefined) delete process.env.UPLINK_URL;
+		else process.env.UPLINK_URL = origUrl;
+	}
+});

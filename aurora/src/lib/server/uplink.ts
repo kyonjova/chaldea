@@ -1,6 +1,13 @@
 import type { RequestEvent } from '@sveltejs/kit';
 import { isMockMode } from './auth.ts';
 
+const FORWARDED_RESPONSE_HEADERS = [
+	'Content-Disposition',
+	'Content-Length',
+	'X-Content-Type-Options',
+	'Content-Security-Policy'
+] as const;
+
 export function uplinkBaseUrl(): string {
 	return (process.env.UPLINK_URL?.trim() || 'http://127.0.0.1:7575').replace(/\/+$/, '');
 }
@@ -103,6 +110,13 @@ export async function proxyToUplink(event: RequestEvent, subpath: string): Promi
 		outHeaders.set('X-Accel-Buffering', 'no');
 	} else {
 		outHeaders.set('Cache-Control', 'no-store');
+	}
+
+	for (const headerName of FORWARDED_RESPONSE_HEADERS) {
+		const headerValue = upstream.headers.get(headerName);
+		if (headerValue !== null) {
+			outHeaders.set(headerName, headerValue);
+		}
 	}
 
 	return new Response(upstream.body, {

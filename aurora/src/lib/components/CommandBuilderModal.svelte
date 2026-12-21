@@ -15,6 +15,7 @@
 		X
 	} from '@lucide/svelte';
 	import { apiGet, apiPost, fetchJsonOrNull } from '$lib/api';
+	import AlertBanner from '$lib/components/AlertBanner.svelte';
 	import ModalShell from '$lib/components/ModalShell.svelte';
 	import { fmtBytes } from '$lib/format';
 	import { cluster } from '$lib/stores/cluster.svelte';
@@ -886,9 +887,7 @@
 				{/if}
 
 				{#if error}
-					<div class="rounded-xl border p-3 text-xs font-medium" style="background: color-mix(in srgb, var(--c-crimson) 12%, var(--c-bg)); border-color: var(--c-crimson); color: var(--c-crimson)">
-						{error}
-					</div>
+					<AlertBanner tone="error" message={error} ondismiss={() => (error = null)} />
 				{/if}
 			</div>
 

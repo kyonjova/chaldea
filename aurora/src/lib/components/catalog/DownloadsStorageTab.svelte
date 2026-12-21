@@ -13,6 +13,8 @@
 		X
 	} from '@lucide/svelte';
 	import { autoScroll } from '$lib/actions/autoScroll';
+	import { errorSignature, isSignatureDismissed } from '$lib/banners';
+	import AlertBanner from '$lib/components/AlertBanner.svelte';
 	import {
 		displayProgress,
 		fmtEta,
@@ -70,6 +72,10 @@
 	let etaLabel = $derived(fmtEta(progress?.etaSeconds));
 
 	let nowMs = $state(Date.now());
+	let dismissedDlErrorSig = $state<string | null>(null);
+	let currentDlErrorSig = $derived(
+		!dlRunning && currentDl?.error ? errorSignature(currentDl.id, currentDl.error) : null
+	);
 	let cardVisible = $derived.by(() => {
 		const job = currentDl;
 		if (!job) return false;
@@ -474,10 +480,15 @@
 						ETA {etaLabel}
 					</span>
 				{/if}
-				{#if !dlRunning && currentDl.error}
-					<span class="break-all" style="color: var(--c-crimson)">{currentDl.error}</span>
-				{/if}
 			</div>
+			{#if !dlRunning && currentDl.error && !isSignatureDismissed(dismissedDlErrorSig, currentDlErrorSig)}
+				<AlertBanner
+					tone="error"
+					message={currentDl.error}
+					autoHideMs={0}
+					ondismiss={() => (dismissedDlErrorSig = currentDlErrorSig)}
+				/>
+			{/if}
 		</div>
 
 		<div>

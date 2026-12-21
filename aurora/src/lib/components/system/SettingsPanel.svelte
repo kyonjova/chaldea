@@ -2,6 +2,7 @@
 	import { untrack } from 'svelte';
 	import { RefreshCw, Save } from '@lucide/svelte';
 	import { apiGet, apiPost } from '$lib/api';
+	import AlertBanner from '$lib/components/AlertBanner.svelte';
 	import type { SettingsFieldView, SettingsUpdateResponse, SettingsView } from '$lib/types';
 	import {
 		buildSettingsChanges,
@@ -193,20 +194,15 @@
 			</div>
 		{/if}
 		{#if error}
-			<div
-				class="rounded-lg border p-2.5 text-xs"
-				style="border-color: var(--c-crimson); color: var(--c-crimson)"
-			>
-				{error}
-			</div>
+			<AlertBanner tone="error" message={error} ondismiss={() => (error = null)} />
 		{/if}
 		{#if notice}
-			<div
-				class="rounded-lg border p-2.5 text-xs"
-				style="border-color: var(--c-ok); color: var(--c-ok)"
-			>
-				{notice}
-			</div>
+			<AlertBanner
+				tone="ok"
+				message={notice}
+				autoHideMs={/restart/i.test(notice) ? 0 : undefined}
+				ondismiss={() => (notice = null)}
+			/>
 		{/if}
 		<div class="flex flex-wrap items-center justify-between gap-2">
 			<span class="text-xs" style="color: var(--c-muted)">

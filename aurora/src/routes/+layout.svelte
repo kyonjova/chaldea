@@ -477,11 +477,32 @@
 				{@const color =
 					t.kind === 'ok' ? 'var(--c-ok)' : t.kind === 'warn' ? 'var(--c-amber)' : 'var(--c-crimson)'}
 				<div
+					role={t.kind === 'err' || t.kind === 'warn' ? 'alert' : 'status'}
 					class="cockpit-card pointer-events-auto flex items-center gap-2 px-3.5 py-2.5 text-xs font-medium shadow-xl"
 					style="border-color: {color}"
+					onmouseenter={() => cluster.pauseToast(t.id)}
+					onmouseleave={() => cluster.resumeToast(t.id)}
+					onfocusin={() => cluster.pauseToast(t.id)}
+					onfocusout={(e) => {
+						const currentTarget = e.currentTarget as HTMLElement | null;
+						const nextTarget = e.relatedTarget as Node | null;
+						if (!currentTarget || !nextTarget || !currentTarget.contains(nextTarget)) {
+							cluster.resumeToast(t.id);
+						}
+					}}
 				>
 					<span class="h-2 w-2 shrink-0 rounded-full" style="background: {color}"></span>
-					<span style="color: var(--c-text)">{t.message}</span>
+					<span class="min-w-0 flex-1 break-words" style="color: var(--c-text)">{t.message}</span>
+					<button
+						type="button"
+						class="inline-flex h-5 w-5 shrink-0 items-center justify-center rounded-md transition hover:bg-white/10"
+						style="color: var(--c-muted)"
+						title="Dismiss"
+						aria-label="Dismiss"
+						onclick={() => cluster.dismissToast(t.id)}
+					>
+						<X class="h-3.5 w-3.5" />
+					</button>
 				</div>
 			{/each}
 		</div>

@@ -11,6 +11,7 @@
 		XCircle
 	} from '@lucide/svelte';
 	import { apiGet, apiPost } from '$lib/api';
+	import AlertBanner from '$lib/components/AlertBanner.svelte';
 	import StatusBadge from '$lib/components/StatusBadge.svelte';
 	import { cluster } from '$lib/stores/cluster.svelte';
 	import { toolRepoUrl } from '$lib/tools';
@@ -188,12 +189,7 @@
 		</div>
 
 		{#if doctorError}
-			<div
-				class="rounded-lg border p-2.5 text-xs"
-				style="border-color: var(--c-crimson); color: var(--c-crimson)"
-			>
-				{doctorError}
-			</div>
+			<AlertBanner tone="error" message={doctorError} ondismiss={() => (doctorError = null)} />
 		{/if}
 
 		<div class="space-y-2">
@@ -245,12 +241,7 @@
 
 		<div class="space-y-2">
 			{#if toolsError}
-				<div
-					class="rounded-lg border p-2.5 text-xs"
-					style="border-color: var(--c-crimson); color: var(--c-crimson)"
-				>
-					{toolsError}
-				</div>
+				<AlertBanner tone="error" message={toolsError} ondismiss={() => (toolsError = null)} />
 			{/if}
 			{#each tools as tool (tool.name)}
 				{@const repoUrl = toolRepoUrl(tool.repo)}

@@ -30,6 +30,14 @@ import type {
 } from '$lib/types';
 
 const MAX_POINTS = 3600;
+const TOAST_TTL_MS = 4500;
+
+interface ToastTimerEntry {
+	timer: ReturnType<typeof setTimeout> | null;
+	remainingMs: number;
+	startedAt: number | null;
+	paused: boolean;
+}
 
 export type ConfirmModalState =
 	| {
@@ -113,6 +121,7 @@ class ClusterStore {
 	private sessionCheckPromise: Promise<boolean> | null = null;
 	private hiddenAt: number | null = null;
 	private toastSeq = 1;
+	private toastTimers = new Map<number, ToastTimerEntry>();
 	private visibilityHandler: (() => void) | null = null;
 
 	get activeTheme(): ThemeDef {
@@ -205,11 +214,90 @@ class ClusterStore {
 
 	pushToast(kind: ToastItem['kind'], message: string) {
 		const id = this.toastSeq++;
+		if (this.toasts.length >= 4) {
+			for (const evicted of this.toasts.slice(0, this.toasts.length - 3)) {
+				this.clearToastTimer(evicted.id);
+			}
+		}
 		this.toasts = [...this.toasts.slice(-3), { id, kind, message }];
 		if (browser) {
-			setTimeout(() => {
-				this.toasts = this.toasts.filter((t) => t.id !== id);
-			}, 4500);
+			this.toastTimers.set(id, {
+				timer: null,
+				remainingMs: TOAST_TTL_MS,
+				startedAt: null,
+				paused: false
+			});
+			this.scheduleToastTimer(id);
+		}
+	}
+
+	dismissToast(id: number) {
+		this.clearToastTimer(id);
+		this.toasts = this.toasts.filter((t) => t.id !== id);
+	}
+
+	pauseToast(id: number) {
+		const entry = this.toastTimers.get(id);
+		if (!entry || entry.paused) return;
+		entry.paused = true;
+		if (entry.timer !== null) {
+			if (entry.startedAt !== null) {
+				entry.remainingMs = Math.max(0, entry.remainingMs - (Date.now() - entry.startedAt));
+			}
+			clearTimeout(entry.timer);
+			entry.timer = null;
+			entry.startedAt = null;
+		}
+	}
+
+	resumeToast(id: number) {
+		const entry = this.toastTimers.get(id);
+		if (!entry || !entry.paused) return;
+		entry.paused = false;
+		if (entry.remainingMs <= 0) {
+			this.dismissToast(id);
+			return;
+		}
+		this.scheduleToastTimer(id);
+	}
+
+	private scheduleToastTimer(id: number) {
+		const entry = this.toastTimers.get(id);
+		if (!entry || entry.paused) return;
+		if (entry.timer !== null) clearTimeout(entry.timer);
+		entry.startedAt = Date.now();
+		entry.timer = setTimeout(() => {
+			this.dismissToast(id);
+		}, entry.remainingMs);
+	}
+
+	private clearToastTimer(id: number) {
+		const entry = this.toastTimers.get(id);
+		if (entry?.timer !== null && entry?.timer !== undefined) {
+			clearTimeout(entry.timer);
+		}
+		this.toastTimers.delete(id);
+	}
+
+	private clearAllToastTimers() {
+		for (const entry of this.toastTimers.values()) {
+			if (entry.timer !== null) clearTimeout(entry.timer);
+		}
+		this.toastTimers.clear();
+		this.toasts = [];
+	}
+
+	async dismissCrash() {
+		const prev = this.lastCrash;
+		this.lastCrash = null;
+		const res = await apiPost<{ cleared?: boolean }>('/api/groups/crash/dismiss', {}, {
+			fallbackError: 'Failed to dismiss crash notice'
+		});
+		if (!res.ok) {
+			if (this.lastCrash === null && prev) {
+				this.lastCrash = prev;
+			}
+			this.pushToast('err', res.error);
 		}
 	}
 
@@ -259,6 +347,7 @@ class ClusterStore {
 		this.opStream = null;
 		this.closeDownloadStream();
 		this.closeLogsStream();
+		this.clearAllToastTimers();
 		if (this.visibilityHandler) {
 			document.removeEventListener('visibilitychange', this.visibilityHandler);
 			this.visibilityHandler = null;

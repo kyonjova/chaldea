@@ -1,5 +1,7 @@
 <script lang="ts">
 	import { CheckCircle2, Copy, Gauge, XCircle, Zap } from '@lucide/svelte';
+	import { errorSignature, isSignatureDismissed } from '$lib/banners';
+	import AlertBanner from '$lib/components/AlertBanner.svelte';
 	import StatusBadge from '$lib/components/StatusBadge.svelte';
 	import type { BenchmarkRun } from '$lib/types';
 
@@ -12,6 +14,8 @@
 	} = $props();
 
 	let p = $derived(run.parsed);
+	let dismissedRunErrorSig = $state<string | null>(null);
+	let runErrorSig = $derived(run.error ? errorSignature(run.id, run.error) : null);
 </script>
 
 <section class="cockpit-card space-y-4 p-4 sm:p-5">
@@ -53,13 +57,13 @@
 		{/if}
 	</div>
 
-	{#if run.error}
-		<div
-			class="rounded-xl border p-3 text-xs"
-			style="background: color-mix(in srgb, var(--c-crimson) 12%, var(--c-bg)); border-color: var(--c-crimson); color: var(--c-crimson)"
-		>
-			{run.error}
-		</div>
+	{#if run.error && !isSignatureDismissed(dismissedRunErrorSig, runErrorSig)}
+		<AlertBanner
+			tone="error"
+			message={run.error}
+			autoHideMs={0}
+			ondismiss={() => (dismissedRunErrorSig = runErrorSig)}
+		/>
 	{/if}
 
 	<!-- Headline Digest -->
