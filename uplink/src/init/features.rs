@@ -617,7 +617,68 @@ fn configure_notify(
         toml::Value::Integer(low_memory as i64),
     );
     table.insert("notify".into(), toml::Value::Table(notify));
+
+    let preview_cfg = NotifyConfig {
+        ntfy_url: Some(url.to_owned()),
+        token_env: Some(NTFY_TOKEN_ENV.to_owned()),
+        ..NotifyConfig::default()
+    };
+    offer_notify_test(config_dir, &preview_cfg)?;
     Ok(true)
+}
+
+/// Synchronously run `notify::send_test` while resolving `token_env` from both process env
+/// and `<config_dir>/uplink.env`.
+pub(super) fn send_notify_test_sync(
+    config_dir: &Path,
+    notify_cfg: &NotifyConfig,
+) -> Result<crate::notify::NotifyTestOutcome, String> {
+    let env_map: BTreeMap<String, String> =
+        crate::cli::parse_uplink_env_file(&config_dir.join("uplink.env"))
+            .entries
+            .into_iter()
+            .collect();
+    let run = async move {
+        crate::notify::send_test_with_env_lookup(notify_cfg, None, None, |var| {
+            std::env::var(var)
+                .ok()
+                .filter(|v| !v.trim().is_empty())
+                .or_else(|| env_map.get(var).cloned())
+        })
+        .await
+    };
+    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        tokio::task::block_in_place(|| handle.block_on(run))
+    } else {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(|err| format!("cannot start notify test runtime: {err}"))?;
+        runtime.block_on(run)
+    }
+}
+
+/// Interactively offer to send a test `ntfy` push immediately after configuring `[notify]`.
+pub(super) fn offer_notify_test(
+    config_dir: &Path,
+    notify_cfg: &NotifyConfig,
+) -> Result<(), Failure> {
+    if prompt_yes_no("  Send a test ntfy notification now?", true)? {
+        match send_notify_test_sync(config_dir, notify_cfg) {
+            Ok(outcome) => {
+                println!(
+                    "  Test notification sent to {} ({} ms).",
+                    outcome.ntfy_url_redacted, outcome.latency_ms
+                );
+            }
+            Err(err) => {
+                eprintln!(
+                    "  Warning: test notification failed ({err}); you can retry later with `chaldea doctor --test-notify`."
+                );
+            }
+        }
+    }
+    Ok(())
 }
 
 fn recommended_quiet_hours() -> crate::quiet_hours::QuietHoursConfig {

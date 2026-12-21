@@ -2,8 +2,9 @@ use super::discover::{
     RenderedComfyParams, RenderedConfigParams, RenderedServiceParams, render_uplink_toml,
 };
 use super::doctor::{
-    check_api_keys, check_config_and_features, check_mode_0600, check_openai_and_gateways,
-    check_storage_dirs, check_tls,
+    check_api_keys, check_config_and_features, check_home_tetris_artifacts_with_home,
+    check_mode_0600, check_notify_test, check_openai_and_gateways, check_storage_dirs, check_tls,
+    detect_home_tetris_artifacts, doctor_fix_config_overrides, move_tetris_artifact,
 };
 use super::helpers::{
     encode_base64, orbit_host_for_node, parse_node_selection, render_drop_caches_sudoers,
@@ -736,5 +737,218 @@ fn doctor_checks_openai_uplink_env_and_gateway_header_envs_and_init_preserves_tl
         "re-running init must preserve existing TLS CA/cert by default"
     );
 
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn doctor_fix_config_overrides_surfaces_non_default_paths_and_redacts_secrets() {
+    let dir = std::env::temp_dir().join(format!(
+        "chaldea-doctor-fix-overrides-{}-{}",
+        std::process::id(),
+        crate::util::now_millis()
+    ));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+
+    fs::write(
+        dir.join("uplink.toml"),
+        r#"schema_version = 1
+[catalog]
+cores_dir = "/mnt/nvme/flare-cores"
+
+[astrolabe]
+output_dir = "/var/lib/chaldea/bench"
+
+[ssh]
+enabled = true
+user = "operator"
+
+[[gateway_hook]]
+name = "bifrost"
+url = "http://192.0.2.20:8080/secret-path"
+token = "super-secret-hook-token"
+"#,
+    )
+    .unwrap();
+
+    let overrides = doctor_fix_config_overrides(&dir);
+    let formatted = config_doc::format_configured_settings(&overrides);
+    assert!(
+        formatted.contains("[catalog] cores_dir = /mnt/nvme/flare-cores"),
+        "{formatted}"
+    );
+    assert!(
+        formatted.contains("[astrolabe] output_dir = /var/lib/chaldea/bench"),
+        "{formatted}"
+    );
+    assert!(formatted.contains("[ssh] enabled = true"), "{formatted}");
+    assert!(
+        formatted.contains("[[gateway_hook]] bifrost ="),
+        "{formatted}"
+    );
+    assert!(
+        !formatted.contains("super-secret-hook-token"),
+        "{formatted}"
+    );
+    assert!(!formatted.contains("secret-path"), "{formatted}");
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn doctor_detects_and_safely_moves_home_tetris_html_artifacts() {
+    let root = std::env::temp_dir().join(format!(
+        "chaldea-doctor-tetris-{}-{}",
+        std::process::id(),
+        crate::util::now_millis()
+    ));
+    let _ = fs::remove_dir_all(&root);
+    let home = root.join("home");
+    let state_dir = root.join("state");
+    fs::create_dir_all(home.join("nested")).unwrap();
+    fs::create_dir_all(&state_dir).unwrap();
+
+    // Matching top-level Tetris HTML files.
+    let t1 = home.join("tetris-2026-01.html");
+    let t2 = home.join("Astrolabe_tetris_run.HTML");
+    fs::write(&t1, "<!DOCTYPE html><html><body>tetris</body></html>").unwrap();
+    fs::write(&t2, "<html><head><title>Astrolabe</title></head></html>").unwrap();
+
+    // Non-matching files that MUST be ignored:
+    // 1. Plain text disguised with .html extension (no HTML marker).
+    fs::write(
+        home.join("tetris-notes.html"),
+        "plain notes without html tags",
+    )
+    .unwrap();
+    // 2. Unrelated HTML file.
+    fs::write(home.join("index.html"), "<html><body>home</body></html>").unwrap();
+    // 3. Nested file inside a subdirectory.
+    fs::write(
+        home.join("nested/tetris-sub.html"),
+        "<!doctype html><html></html>",
+    )
+    .unwrap();
+    // 4. Symlink to an HTML file.
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&t1, home.join("tetris-link.html")).unwrap();
+
+    let detected = detect_home_tetris_artifacts(&home);
+    assert_eq!(detected, vec![t2.clone(), t1.clone()]);
+
+    let cfg = Config::default();
+    let mut checks = Vec::new();
+    check_home_tetris_artifacts_with_home(&cfg, &state_dir, &home, &mut checks);
+    let chk = checks
+        .iter()
+        .find(|c| c.name == "astrolabe_artifacts")
+        .expect("astrolabe_artifacts check missing");
+    assert_eq!(chk.status, "warn");
+    assert!(chk.detail.contains("tetris-2026-01.html"), "{}", chk.detail);
+    assert!(
+        chk.detail.contains("Astrolabe_tetris_run.HTML"),
+        "{}",
+        chk.detail
+    );
+
+    // Move first file into default effective_output_dir -> succeeds and removes source.
+    let dst_dir = cfg.astrolabe.effective_output_dir(&state_dir);
+    let moved = move_tetris_artifact(&t1, &dst_dir, true).unwrap();
+    assert_eq!(moved, dst_dir.join("tetris-2026-01.html"));
+    assert!(!t1.exists());
+    assert!(moved.is_file());
+
+    // Refuses to overwrite an existing destination file.
+    let conflict_src = home.join("tetris-conflict.html");
+    fs::write(&conflict_src, "<!doctype html><html>new</html>").unwrap();
+    let conflict_dst = dst_dir.join("tetris-conflict.html");
+    fs::write(&conflict_dst, "<!doctype html><html>existing</html>").unwrap();
+    let err = move_tetris_artifact(&conflict_src, &dst_dir, true).unwrap_err();
+    assert!(err.contains("refusing to overwrite"), "{err}");
+    assert!(conflict_src.exists());
+    assert_eq!(
+        fs::read_to_string(&conflict_dst).unwrap(),
+        "<!doctype html><html>existing</html>"
+    );
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn doctor_test_notify_check_reports_pass_warn_and_fail() {
+    let dir = std::env::temp_dir().join(format!(
+        "chaldea-doctor-notify-{}-{}",
+        std::process::id(),
+        crate::util::now_millis()
+    ));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+
+    // 1. Unconfigured -> warn.
+    let mut checks = Vec::new();
+    check_notify_test(&dir, &Config::default(), &mut checks);
+    assert_eq!(checks.len(), 1);
+    assert_eq!(checks[0].name, "notify_test");
+    assert_eq!(checks[0].status, "warn");
+
+    // 2. Local mock ntfy server -> pass with redacted URL and env token from uplink.env.
+    let captured_auth = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+    let cap = captured_auth.clone();
+    let app = axum::Router::new()
+        .route(
+            "/secret-doctor-topic",
+            axum::routing::post(move |headers: axum::http::HeaderMap| {
+                let cap = cap.clone();
+                async move {
+                    *cap.lock().unwrap() = headers
+                        .get("authorization")
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("")
+                        .to_owned();
+                    axum::http::StatusCode::OK
+                }
+            }),
+        )
+        .route(
+            "/fail-topic",
+            axum::routing::post(|| async { axum::http::StatusCode::INTERNAL_SERVER_ERROR }),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    fs::write(
+        dir.join("uplink.env"),
+        "CHALDEA_DOCTOR_NTFY_TEST_TOK=env-doctor-secret\n",
+    )
+    .unwrap();
+    let mut cfg = Config::default();
+    cfg.notify.ntfy_url = Some(format!("http://{addr}/secret-doctor-topic"));
+    cfg.notify.token_env = Some("CHALDEA_DOCTOR_NTFY_TEST_TOK".into());
+
+    checks.clear();
+    check_notify_test(&dir, &cfg, &mut checks);
+    assert_eq!(checks[0].status, "pass", "{:?}", checks[0]);
+    assert!(
+        checks[0].detail.contains("<redacted>"),
+        "{}",
+        checks[0].detail
+    );
+    assert!(
+        !checks[0].detail.contains("secret-doctor-topic"),
+        "{}",
+        checks[0].detail
+    );
+    assert_eq!(*captured_auth.lock().unwrap(), "Bearer env-doctor-secret");
+
+    // 3. Upstream 500 -> fail.
+    cfg.notify.ntfy_url = Some(format!("http://{addr}/fail-topic"));
+    checks.clear();
+    check_notify_test(&dir, &cfg, &mut checks);
+    assert_eq!(checks[0].status, "fail", "{:?}", checks[0]);
+
+    server.abort();
     let _ = fs::remove_dir_all(&dir);
 }

@@ -57,6 +57,7 @@ impl TestApp {
             recorded_metrics: false,
             flare_version: None,
             scoped_keys: Vec::new(),
+            restart_hook: None,
         }
     }
 
@@ -92,6 +93,7 @@ struct TestAppBuilder {
     recorded_metrics: bool,
     flare_version: Option<String>,
     scoped_keys: Vec<(String, KeyScope)>,
+    restart_hook: Option<(RestartMode, RestartDispatcher)>,
 }
 
 impl TestAppBuilder {
@@ -157,6 +159,11 @@ impl TestAppBuilder {
         self.scoped_key("read", KeyScope::Read)
             .scoped_key("control", KeyScope::Control)
             .scoped_key("admin", KeyScope::Admin)
+    }
+
+    fn restart_hook(mut self, mode: RestartMode, dispatcher: RestartDispatcher) -> Self {
+        self.restart_hook = Some((mode, dispatcher));
+        self
     }
 
     fn build(mut self) -> TestApp {
@@ -233,14 +240,18 @@ impl TestAppBuilder {
             )));
         }
 
-        let app = Arc::new(App::new(
+        let mut app_raw = App::new(
             self.config,
             flare,
             store,
             keys,
             self.flare_version,
             state_dir.clone(),
-        ));
+        );
+        if let Some((mode, dispatcher)) = self.restart_hook {
+            app_raw = app_raw.with_restart_hook(mode, dispatcher);
+        }
+        let app = Arc::new(app_raw);
         let router = router(app.clone());
         TestApp {
             dir,

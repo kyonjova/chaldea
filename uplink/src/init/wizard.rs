@@ -522,8 +522,8 @@ fn print_init_banner(disc: &EnvironmentDiscovery) {
     println!();
 }
 
-/// Inspect an existing `uplink.toml` when `--force` is not set. Returns `Ok(true)` if handled
-/// (upgraded or kept unchanged), or `Ok(false)` to continue with fresh setup.
+/// Inspect an existing `uplink.toml`. Returns `Ok(true)` if handled (upgraded, kept unchanged,
+/// or aborted on `--force` confirmation), or `Ok(false)` to continue with fresh setup.
 fn maybe_handle_existing_config(
     config_dir: &Path,
     config_path: &Path,
@@ -531,7 +531,29 @@ fn maybe_handle_existing_config(
     opts: &InitOptions,
     interactive: bool,
 ) -> Result<bool, Failure> {
-    if !config_path.exists() || opts.force {
+    if !config_path.exists() {
+        return Ok(false);
+    }
+    if opts.force {
+        println!("Existing configuration detected: {}", config_path.display());
+        if let Ok(existing_text) = fs::read_to_string(config_path)
+            && let Ok(existing_table) = toml::from_str::<toml::Table>(&existing_text)
+        {
+            let described = config_doc::describe_configured_settings(&existing_table);
+            println!(
+                "Existing uplink.toml settings that --force will overwrite (backup saved to uplink.toml.bak):"
+            );
+            if described.is_empty() {
+                println!("  (all settings at built-in defaults)");
+            } else {
+                println!("{}", config_doc::format_configured_settings(&described));
+            }
+            println!();
+        }
+        if interactive && !prompt_yes_no("Overwrite existing configuration?", false)? {
+            println!("Aborted; keeping existing {}.", config_path.display());
+            return Ok(true);
+        }
         return Ok(false);
     }
     let existing_text = fs::read_to_string(config_path)
@@ -551,6 +573,7 @@ fn maybe_handle_existing_config(
         })?
         .config;
     let report = inspect_config_upgrade(&existing_table);
+    let described = config_doc::describe_configured_settings(&existing_table);
 
     println!("Existing configuration detected: {}", config_path.display());
     println!(
@@ -572,6 +595,10 @@ fn maybe_handle_existing_config(
             "  Unset:      {} (using built-in defaults)",
             names.join(", ")
         );
+    }
+    if !described.is_empty() {
+        println!("\nExisting uplink.toml settings (preserved):");
+        println!("{}", config_doc::format_configured_settings(&described));
     }
     println!();
 
@@ -1302,6 +1329,7 @@ pub fn run_init(config_dir: &Path, opts: InitOptions) -> Result<(), Failure> {
             })
             .collect();
         let groups = features::prompt_feature_groups(&available)?;
+        let notify_group_selected = groups.contains(&FeatureGroup::Notify);
         if !groups.is_empty() {
             let mut added = Vec::new();
             if features::configure_feature_groups(
@@ -1316,6 +1344,9 @@ pub fn run_init(config_dir: &Path, opts: InitOptions) -> Result<(), Failure> {
                 config_doc::save_with_comments(config_dir, &original_table, &table, false)?;
                 println!("Configured optional groups: {}.", added.join(", "));
             }
+        }
+        if !notify_group_selected && existing_cfg.notify.ntfy_url.is_some() {
+            features::offer_notify_test(config_dir, &existing_cfg.notify)?;
         }
     }
 

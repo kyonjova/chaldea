@@ -1751,3 +1751,229 @@ async fn companion_tool_upgrade_routes_enforce_admin_and_allowlisted_errors() {
 
     ta.cleanup();
 }
+
+#[tokio::test]
+async fn settings_notify_test_supports_draft_saved_and_runtime_with_admin_scope() {
+    let received = Arc::new(std::sync::Mutex::new(Vec::<(String, String, String)>::new()));
+    let cap = received.clone();
+    let mock_ntfy = axum::Router::new().route(
+        "/{topic}",
+        post(
+            move |axum::extract::Path(topic): axum::extract::Path<String>,
+                  headers: axum::http::HeaderMap,
+                  body: String| {
+                let cap = cap.clone();
+                async move {
+                    let auth = headers
+                        .get("authorization")
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("")
+                        .to_owned();
+                    cap.lock().unwrap().push((topic, auth, body));
+                    StatusCode::OK
+                }
+            },
+        ),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, mock_ntfy).await;
+    });
+
+    let ta = TestApp::builder("settings-notify-test")
+        .with_rbac_keys()
+        .with_config(|c| {
+            c.notify.ntfy_url = Some(format!("http://{addr}/runtime-topic"));
+            c.notify.token = Some("runtime-token".into());
+        })
+        .build();
+    let (ctrl_secret, admin_secret) = (ta.key("control").to_owned(), ta.key("admin").to_owned());
+
+    // Write a different saved [notify] in uplink.toml + uplink.env.
+    std::fs::write(
+        ta.dir.join("uplink.toml"),
+        format!(
+            "schema_version = 1\n[notify]\nntfy_url = \"http://{addr}/saved-topic\"\ntoken = \"saved-token\"\n"
+        ),
+    )
+    .unwrap();
+
+    // 1. Control key gets 403 Forbidden (Admin-only route).
+    let (st, _) = post_json(&ta.router, "/api/settings/notify/test", &ctrl_secret, "{}").await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+
+    // 2. source = "runtime" uses startup app.config.notify.
+    let (st, body) = post_json(
+        &ta.router,
+        "/api/settings/notify/test",
+        &admin_secret,
+        r#"{"source":"runtime","title":"Runtime Check"}"#,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{body}");
+    assert_eq!(body["ok"], true);
+    assert_eq!(body["source"], "runtime");
+    assert_eq!(body["ntfy_url"], format!("http://{addr}/<redacted>"));
+    assert!(body["latency_ms"].is_u64());
+
+    // 3. Default (no draft overrides) uses saved uplink.toml.
+    let (st, body) = post_json(&ta.router, "/api/settings/notify/test", &admin_secret, "{}").await;
+    assert_eq!(st, StatusCode::OK, "{body}");
+    assert_eq!(body["source"], "saved");
+
+    // 4. Draft overrides ntfy_url & clear_token without touching uplink.toml.
+    let (st, body) = post_json(
+        &ta.router,
+        "/api/settings/notify/test",
+        &admin_secret,
+        &json!({
+            "ntfy_url": format!("http://{addr}/draft-topic"),
+            "clear_token": true,
+            "message": "Draft push"
+        })
+        .to_string(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{body}");
+    assert_eq!(body["source"], "draft");
+    assert_eq!(body["ntfy_url"], format!("http://{addr}/<redacted>"));
+
+    // 5. Invalid URL -> 400 Bad Request; cleared URL -> 404 Not Found.
+    let (st, _) = post_json(
+        &ta.router,
+        "/api/settings/notify/test",
+        &admin_secret,
+        r#"{"ntfy_url":"ftp://192.0.2.10/bad"}"#,
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+    let (st, _) = post_json(
+        &ta.router,
+        "/api/settings/notify/test",
+        &admin_secret,
+        r#"{"ntfy_url":""}"#,
+    )
+    .await;
+    assert_eq!(st, StatusCode::NOT_FOUND);
+
+    let hits = received.lock().unwrap().clone();
+    assert_eq!(hits.len(), 3);
+    assert_eq!(hits[0].0, "runtime-topic");
+    assert_eq!(hits[0].1, "Bearer runtime-token");
+    assert_eq!(hits[1].0, "saved-topic");
+    assert_eq!(hits[1].1, "Bearer saved-token");
+    assert_eq!(hits[2].0, "draft-topic");
+    assert_eq!(hits[2].1, "");
+    assert_eq!(hits[2].2, "Draft push");
+
+    // Audit records never leak topic path or tokens.
+    let (st, audit) = get_json(
+        &ta.router,
+        "/api/audit?category=notify&event=notify_test_sent",
+        Some(&admin_secret),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{audit}");
+    let audit_str = serde_json::to_string(&audit).unwrap();
+    for secret in [
+        "runtime-topic",
+        "saved-topic",
+        "draft-topic",
+        "runtime-token",
+        "saved-token",
+    ] {
+        assert!(
+            !audit_str.contains(secret),
+            "secret '{secret}' leaked: {audit_str}"
+        );
+    }
+
+    server.abort();
+    ta.cleanup();
+}
+
+#[tokio::test]
+async fn system_restart_enforces_admin_scope_busy_gates_foreground_and_dispatches() {
+    let dispatched = Arc::new(std::sync::Mutex::new(Vec::<RestartMode>::new()));
+    let cap = dispatched.clone();
+    let ta = TestApp::builder("system-restart")
+        .with_rbac_keys()
+        .recorded_metrics()
+        .flare_version("flare fake")
+        .restart_hook(
+            RestartMode::Systemd,
+            Arc::new(move |mode| {
+                cap.lock().unwrap().push(mode);
+            }),
+        )
+        .build();
+    let (ctrl_secret, admin_secret) = (ta.key("control").to_owned(), ta.key("admin").to_owned());
+
+    let (_, health) = get_json(&ta.router, "/api/health", None).await;
+    let instance_id = health["instance_id"].as_str().unwrap().to_owned();
+
+    // 1. Control key gets 403 Forbidden.
+    let (st, _) = post_json(&ta.router, "/api/system/restart", &ctrl_secret, "{}").await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+
+    // 2. Active FleetLease blocks non-forced restart with 409 Conflict + busy summary.
+    let lease_guard = ta
+        .app
+        .fleet_lease
+        .try_acquire("control", "starting glm53f")
+        .unwrap();
+    let (st, body) = post_json(&ta.router, "/api/system/restart", &admin_secret, "{}").await;
+    assert_eq!(st, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["busy"]["lease"]["owner"], "control");
+    assert_eq!(body["busy"]["lease"]["reason"], "starting glm53f");
+    assert!(dispatched.lock().unwrap().is_empty());
+
+    // 3. force: true bypasses the busy gate and returns 202 Accepted.
+    let (st, body) = post_json(
+        &ta.router,
+        "/api/system/restart",
+        &admin_secret,
+        r#"{"force":true}"#,
+    )
+    .await;
+    assert_eq!(st, StatusCode::ACCEPTED, "{body}");
+    assert_eq!(body["ok"], true);
+    assert_eq!(body["mode"], "systemd");
+    assert_eq!(body["previous_instance_id"], instance_id);
+    assert_eq!(*dispatched.lock().unwrap(), vec![RestartMode::Systemd]);
+    drop(lease_guard);
+
+    // 4. Audit entry recorded under category "system".
+    let (st, audit) = get_json(
+        &ta.router,
+        "/api/audit?category=system&event=system_restart_requested",
+        Some(&admin_secret),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{audit}");
+    let entries = audit["entries"].as_array().unwrap();
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0]["mode"], "systemd");
+    assert_eq!(entries[0]["force"], true);
+    ta.cleanup();
+
+    // 5. Foreground mode returns 409 Conflict instructing manual restart.
+    let fg = TestApp::builder("system-restart-fg")
+        .with_rbac_keys()
+        .restart_hook(
+            RestartMode::Foreground,
+            Arc::new(|_| panic!("must not dispatch")),
+        )
+        .build();
+    let fg_admin = fg.key("admin").to_owned();
+    let (st, body) = post_json(&fg.router, "/api/system/restart", &fg_admin, "{}").await;
+    assert_eq!(st, StatusCode::CONFLICT, "{body}");
+    assert!(
+        body["error"]
+            .as_str()
+            .is_some_and(|e| e.contains("foreground")),
+        "{body}"
+    );
+    fg.cleanup();
+}

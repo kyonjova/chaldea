@@ -22,7 +22,7 @@ use crate::observability::LiveSelfMetrics;
 use crate::tools;
 
 use super::groups::resolve_group_display_url;
-use super::{ApiError, App, Json, KeyName, body, query_flag, required_body};
+use super::{ApiError, App, Json, KeyName, RestartMode, body, query_flag, required_body};
 
 /// Seconds of history `GET /api/metrics` returns when the request names no window.
 const DEFAULT_WINDOW: u64 = 600;
@@ -49,6 +49,7 @@ async fn build_health_document(app: &App) -> (bool, Value) {
         "healthy": healthy,
         "degraded_reasons": degraded_reasons,
         "version": env!("CARGO_PKG_VERSION"),
+        "instance_id": app.instance_id,
         "tls": app.config.tls.is_some(),
         "flare": {
             "version": flare_version,
@@ -998,6 +999,416 @@ pub(super) async fn test_notify(
             format!("ntfy test failed: {err}"),
         )),
     }
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct SettingsNotifyTestRequest {
+    source: Option<String>,
+    ntfy_url: Option<String>,
+    token: Option<String>,
+    clear_token: bool,
+    title: Option<String>,
+    message: Option<String>,
+}
+
+fn validate_ntfy_url_input(raw: &str) -> Result<String, ApiError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 512
+        || trimmed
+            .chars()
+            .any(|ch| ch.is_control() || ch.is_whitespace())
+    {
+        return Err(ApiError(
+            StatusCode::BAD_REQUEST,
+            "ntfy_url must be an http:// or https:// URL without whitespace".into(),
+        ));
+    }
+    crate::http::ensure_http_url(trimmed, "ntfy_url")
+        .map_err(|msg| ApiError(StatusCode::BAD_REQUEST, msg))?;
+    let parsed = reqwest::Url::parse(trimmed).map_err(|_| {
+        ApiError(
+            StatusCode::BAD_REQUEST,
+            format!("invalid ntfy_url: {}", gateway::redact_secret_url(trimmed)),
+        )
+    })?;
+    if parsed.host_str().is_none() {
+        return Err(ApiError(
+            StatusCode::BAD_REQUEST,
+            format!("invalid ntfy_url: {}", gateway::redact_secret_url(trimmed)),
+        ));
+    }
+    Ok(trimmed.to_owned())
+}
+
+/// Test `[notify]` delivery against `draft`, `saved`, or `runtime` settings (`Admin` scope).
+pub(super) async fn test_settings_notify(
+    State(app): State<Arc<App>>,
+    Extension(KeyName(key)): Extension<KeyName>,
+    bytes: axum::body::Bytes,
+) -> Result<Json, ApiError> {
+    let req: SettingsNotifyTestRequest = body(&bytes)?;
+    let source: &'static str = match req.source.as_deref().map(str::trim) {
+        Some(raw) if raw.eq_ignore_ascii_case("draft") => "draft",
+        Some(raw) if raw.eq_ignore_ascii_case("saved") => "saved",
+        Some(raw) if raw.eq_ignore_ascii_case("runtime") => "runtime",
+        Some(other) => {
+            return Err(ApiError(
+                StatusCode::BAD_REQUEST,
+                format!("invalid source '{other}' (expected 'draft', 'saved', or 'runtime')"),
+            ));
+        }
+        None => {
+            if req.ntfy_url.is_some() || req.token.is_some() || req.clear_token {
+                "draft"
+            } else {
+                "saved"
+            }
+        }
+    };
+
+    let (mut notify_cfg, env_file_map) = if source == "runtime" {
+        (app.config.notify.clone(), std::collections::BTreeMap::new())
+    } else {
+        let config_dir = config_directory(&app);
+        tokio::task::spawn_blocking(move || {
+            let report = crate::config::Config::load_with_report(&config_dir).map_err(|error| {
+                ApiError(
+                    StatusCode::BAD_REQUEST,
+                    format!("cannot load uplink.toml: {error}"),
+                )
+            })?;
+            let env_entries: std::collections::BTreeMap<String, String> =
+                crate::cli::parse_uplink_env_file(&config_dir.join("uplink.env"))
+                    .entries
+                    .into_iter()
+                    .collect();
+            Ok::<_, ApiError>((report.config.notify, env_entries))
+        })
+        .await
+        .map_err(|error| {
+            ApiError(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("notify settings task failed: {error}"),
+            )
+        })??
+    };
+
+    if source == "draft" {
+        if let Some(raw_url) = req.ntfy_url.as_deref() {
+            let trimmed = raw_url.trim();
+            if trimmed.is_empty() {
+                notify_cfg.ntfy_url = None;
+            } else {
+                notify_cfg.ntfy_url = Some(validate_ntfy_url_input(trimmed)?);
+            }
+        }
+        if req.clear_token {
+            notify_cfg.token = None;
+        } else if let Some(raw_token) = req.token.as_deref() {
+            let trimmed = raw_token.trim();
+            if !trimmed.is_empty() {
+                if trimmed.len() > 512 || trimmed.chars().any(char::is_control) {
+                    return Err(ApiError(
+                        StatusCode::BAD_REQUEST,
+                        "notify token must be at most 512 characters without control characters"
+                            .into(),
+                    ));
+                }
+                notify_cfg.token = Some(trimmed.to_owned());
+            }
+        }
+    }
+
+    let Some(raw_url) = notify_cfg
+        .ntfy_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return Err(ApiError(
+            StatusCode::NOT_FOUND,
+            "notifications are not configured ([notify].ntfy_url is absent)".into(),
+        ));
+    };
+    let validated_url = validate_ntfy_url_input(raw_url)?;
+    notify_cfg.ntfy_url = Some(validated_url.clone());
+
+    let resolved_title = req
+        .title
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(crate::notify::DEFAULT_TEST_TITLE);
+
+    let send_res = if source == "runtime" {
+        crate::notify::send_test(&notify_cfg, req.title.as_deref(), req.message.as_deref()).await
+    } else {
+        let env_lookup = |var: &str| {
+            std::env::var(var)
+                .ok()
+                .filter(|v| !v.trim().is_empty())
+                .or_else(|| env_file_map.get(var).cloned())
+        };
+        crate::notify::send_test_with_env_lookup(
+            &notify_cfg,
+            req.title.as_deref(),
+            req.message.as_deref(),
+            env_lookup,
+        )
+        .await
+    };
+    match send_res {
+        Ok(outcome) => {
+            app.record_audit(
+                "notify",
+                json!({
+                    "event": "notify_test_sent",
+                    "key": key,
+                    "source": source,
+                    "ntfy_url": outcome.ntfy_url_redacted,
+                    "ok": true,
+                    "latency_ms": outcome.latency_ms,
+                }),
+            )
+            .await;
+            Ok(Json(json!({
+                "ok": true,
+                "source": source,
+                "ntfy_url": outcome.ntfy_url_redacted,
+                "title": resolved_title,
+                "latency_ms": outcome.latency_ms,
+            })))
+        }
+        Err(err) => {
+            app.record_audit(
+                "notify",
+                json!({
+                    "event": "notify_test_sent",
+                    "key": key,
+                    "source": source,
+                    "ntfy_url": gateway::redact_secret_url(&validated_url),
+                    "ok": false,
+                }),
+            )
+            .await;
+            Err(ApiError(
+                StatusCode::BAD_GATEWAY,
+                format!("ntfy test failed: {err}"),
+            ))
+        }
+    }
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct SystemRestartRequest {
+    force: bool,
+}
+
+fn detect_systemd_unit_for_current_process() -> bool {
+    let my_pid = std::process::id();
+    if let Ok(output) = std::process::Command::new("systemctl")
+        .args([
+            "--user",
+            "show",
+            "-p",
+            "MainPID",
+            "--value",
+            "chaldea-uplink.service",
+        ])
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .output()
+        && output.status.success()
+        && let Ok(parsed) = String::from_utf8_lossy(&output.stdout)
+            .trim()
+            .parse::<u32>()
+        && parsed == my_pid
+    {
+        return true;
+    }
+    std::env::var_os("INVOCATION_ID").is_some()
+        && std::process::Command::new("systemctl")
+            .args(["--user", "is-active", "--quiet", "chaldea-uplink.service"])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success())
+}
+
+async fn detect_restart_mode(app: &App) -> RestartMode {
+    #[cfg(test)]
+    if let Some(mode) = app.restart_mode_override {
+        return mode;
+    }
+    let is_systemd = tokio::task::spawn_blocking(detect_systemd_unit_for_current_process)
+        .await
+        .unwrap_or(false);
+    if is_systemd {
+        return RestartMode::Systemd;
+    }
+    if app.has_detached_restart() {
+        let state_dir = app.state_directory.clone();
+        let is_detached = tokio::task::spawn_blocking(move || {
+            crate::daemon::running_pid(&state_dir) == Some(std::process::id() as i32)
+        })
+        .await
+        .unwrap_or(false);
+        if is_detached {
+            return RestartMode::Detached;
+        }
+    }
+    RestartMode::Foreground
+}
+
+/// Safely restart the Uplink process to apply saved `uplink.toml` settings (`Admin` scope).
+pub(super) async fn restart_uplink(
+    State(app): State<Arc<App>>,
+    Extension(KeyName(key)): Extension<KeyName>,
+    bytes: axum::body::Bytes,
+) -> Response {
+    let req: SystemRestartRequest = match body(&bytes) {
+        Ok(req) => req,
+        Err(err) => return err.into_response(),
+    };
+
+    if !req.force {
+        let lease = app.fleet_lease.current();
+        let (active_streams, _, _) = app.openai.counters();
+        let active_video_jobs = app.openai.active_video_jobs_total();
+        let (_, swap_active) = app.openai.in_flight_activity();
+        if lease.is_some() || active_streams > 0 || active_video_jobs > 0 || swap_active {
+            let mut reasons = Vec::new();
+            if let Some(ref holder) = lease {
+                reasons.push(format!(
+                    "fleet lease held by {} ({})",
+                    holder.owner, holder.reason
+                ));
+            }
+            if active_streams > 0 {
+                reasons.push(format!("{active_streams} active OpenAI stream(s)"));
+            }
+            if active_video_jobs > 0 {
+                reasons.push(format!("{active_video_jobs} active video job(s)"));
+            }
+            if swap_active {
+                reasons.push("on-demand hotswap in flight".to_owned());
+            }
+            return (
+                StatusCode::CONFLICT,
+                Json(json!({
+                    "error": format!(
+                        "cannot restart Uplink while work is active: {}; repeat with force to restart anyway",
+                        reasons.join("; ")
+                    ),
+                    "busy": {
+                        "lease": lease.map(|l| json!({
+                            "owner": l.owner,
+                            "reason": l.reason,
+                        })),
+                        "active_streams": active_streams,
+                        "active_video_jobs": active_video_jobs,
+                    },
+                })),
+            )
+                .into_response();
+        }
+    }
+
+    let mode = detect_restart_mode(&app).await;
+    if mode == RestartMode::Foreground {
+        return ApiError(
+            StatusCode::CONFLICT,
+            "Uplink is running in foreground mode; restart it manually (e.g. chaldea restart or Ctrl-C)."
+                .into(),
+        )
+        .into_response();
+    }
+
+    #[cfg(test)]
+    let test_dispatcher = app.restart_dispatcher.clone();
+    #[cfg(not(test))]
+    let test_dispatcher: Option<()> = None;
+
+    let detached_tx = if mode == RestartMode::Detached && test_dispatcher.is_none() {
+        let tx = app
+            .detached_restart_tx
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        let Some(tx) = tx else {
+            return ApiError(
+                StatusCode::CONFLICT,
+                "Uplink restart is already in progress.".into(),
+            )
+            .into_response();
+        };
+        Some(tx)
+    } else {
+        None
+    };
+
+    app.record_audit(
+        "system",
+        json!({
+            "event": "system_restart_requested",
+            "key": key,
+            "mode": mode.as_str(),
+            "force": req.force,
+        }),
+    )
+    .await;
+
+    #[cfg(test)]
+    if let Some(dispatcher) = test_dispatcher {
+        dispatcher(mode);
+        return (
+            StatusCode::ACCEPTED,
+            Json(json!({
+                "ok": true,
+                "mode": mode.as_str(),
+                "previous_instance_id": app.instance_id,
+            })),
+        )
+            .into_response();
+    }
+
+    match mode {
+        RestartMode::Systemd => {
+            tokio::spawn(async move {
+                tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+                let _ = tokio::process::Command::new("systemctl")
+                    .args(["--user", "restart", "--no-block", "chaldea-uplink.service"])
+                    .stdin(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .status()
+                    .await;
+            });
+        }
+        RestartMode::Detached => {
+            if let Some(tx) = detached_tx {
+                tokio::spawn(async move {
+                    tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+                    let _ = tx.send(());
+                });
+            }
+        }
+        RestartMode::Foreground => unreachable!("handled above"),
+    }
+
+    (
+        StatusCode::ACCEPTED,
+        Json(json!({
+            "ok": true,
+            "mode": mode.as_str(),
+            "previous_instance_id": app.instance_id,
+        })),
+    )
+        .into_response()
 }
 
 /// Inspect the current fleet-wide exclusion lease holder, if any (`read` scope, H-1).

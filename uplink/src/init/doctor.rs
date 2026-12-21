@@ -1,10 +1,13 @@
+use super::config_doc;
 use super::discover::{EnvironmentDiscovery, discover_environment, probe_version};
+use super::features::send_notify_test_sync;
 use super::helpers::{
     encode_base64, install_root_helpers_batch, peer_ssh_candidates_with_config, prompt_yes_no,
     write_executable,
 };
 use super::wizard::inspect_config_upgrade;
 use super::*;
+use std::io::Read;
 use std::time::Duration;
 
 #[derive(Clone, Debug, Serialize)]
@@ -769,6 +772,214 @@ fn check_path_migration(config_dir: &Path, state_dir: &Path, checks: &mut Vec<Do
     check_path_migration_with_home(config_dir, state_dir, &home_dir(), checks);
 }
 
+const TETRIS_HTML_SNIFF_BYTES: usize = 4096;
+
+/// Scan only the top level of `home` for regular files matching Astrolabe's Tetris HTML pattern
+/// (`tetris*.html` or `astrolabe*tetris*.html`, case-insensitive) whose first 4 KiB contains
+/// an HTML document marker (`<html` or `<!doctype html`).
+pub(super) fn detect_home_tetris_artifacts(home: &Path) -> Vec<PathBuf> {
+    let Ok(entries) = fs::read_dir(home) else {
+        return Vec::new();
+    };
+    let mut found = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if !meta.is_file() {
+            continue;
+        }
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        let lower = name.to_ascii_lowercase();
+        let matches_name = lower.ends_with(".html")
+            && (lower.starts_with("tetris")
+                || (lower.starts_with("astrolabe") && lower.contains("tetris")));
+        if !matches_name {
+            continue;
+        }
+        let Ok(mut file) = fs::File::open(&path) else {
+            continue;
+        };
+        let mut buf = vec![0u8; TETRIS_HTML_SNIFF_BYTES];
+        let Ok(read) = file.read(&mut buf) else {
+            continue;
+        };
+        buf.truncate(read);
+        let head = String::from_utf8_lossy(&buf).to_ascii_lowercase();
+        if head.contains("<html") || head.contains("<!doctype html") {
+            found.push(path);
+        }
+    }
+    found.sort();
+    found
+}
+
+pub(super) fn check_home_tetris_artifacts_with_home(
+    config: &Config,
+    state_dir: &Path,
+    home: &Path,
+    checks: &mut Vec<DoctorCheck>,
+) {
+    let detected = detect_home_tetris_artifacts(home);
+    if detected.is_empty() {
+        return;
+    }
+    let names: Vec<String> = detected
+        .iter()
+        .filter_map(|p| p.file_name().and_then(|n| n.to_str()).map(str::to_owned))
+        .collect();
+    let target = config.astrolabe.effective_output_dir(state_dir);
+    checks.push(DoctorCheck {
+        name: "astrolabe_artifacts".into(),
+        status: "warn",
+        detail: format!(
+            "{} Astrolabe Tetris HTML file(s) found in {}: {} (target: {})",
+            names.len(),
+            home.display(),
+            names.join(", "),
+            target.display()
+        ),
+        hint: Some(
+            "Run `chaldea doctor --fix` interactively to move them into the Astrolabe artifact directory, or configure [astrolabe].output_dir."
+                .into(),
+        ),
+    });
+}
+
+/// Move one detected Astrolabe artifact into `dst_dir` without ever overwriting an existing file,
+/// falling back to a `create_new` copy + sync + unlink across filesystems (`EXDEV`).
+pub(super) fn move_tetris_artifact(
+    src: &Path,
+    dst_dir: &Path,
+    inside_state_dir: bool,
+) -> Result<PathBuf, String> {
+    let file_name = src
+        .file_name()
+        .ok_or_else(|| format!("invalid artifact path: {}", src.display()))?;
+    let dst = dst_dir.join(file_name);
+    if fs::symlink_metadata(&dst).is_ok() {
+        return Err(format!(
+            "refusing to overwrite existing destination {}",
+            dst.display()
+        ));
+    }
+    if inside_state_dir {
+        crate::config::ensure_private_dir_0700(dst_dir)
+            .map_err(|e| format!("cannot create {}: {e}", dst_dir.display()))?;
+    } else {
+        fs::create_dir_all(dst_dir)
+            .map_err(|e| format!("cannot create {}: {e}", dst_dir.display()))?;
+    }
+    match fs::rename(src, &dst) {
+        Ok(()) => Ok(dst),
+        Err(err)
+            if err.raw_os_error() == Some(libc::EXDEV)
+                || err.kind() == io::ErrorKind::CrossesDevices =>
+        {
+            let mut reader =
+                fs::File::open(src).map_err(|e| format!("cannot read {}: {e}", src.display()))?;
+            let mut writer = fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&dst)
+                .map_err(|e| format!("cannot create {}: {e}", dst.display()))?;
+            if let Err(copy_err) =
+                io::copy(&mut reader, &mut writer).and_then(|_| writer.sync_all())
+            {
+                drop(writer);
+                let _ = fs::remove_file(&dst);
+                return Err(format!(
+                    "cannot copy {} -> {}: {copy_err}",
+                    src.display(),
+                    dst.display()
+                ));
+            }
+            drop(writer);
+            fs::remove_file(src).map_err(|e| {
+                format!(
+                    "copied to {} but failed to remove {}: {e}",
+                    dst.display(),
+                    src.display()
+                )
+            })?;
+            Ok(dst)
+        }
+        Err(err) => Err(format!(
+            "cannot move {} -> {}: {err}",
+            src.display(),
+            dst.display()
+        )),
+    }
+}
+
+/// Run an explicit end-to-end `ntfy` test push for `chaldea doctor --test-notify`.
+pub(super) fn check_notify_test(config_dir: &Path, config: &Config, checks: &mut Vec<DoctorCheck>) {
+    if config
+        .notify
+        .ntfy_url
+        .as_deref()
+        .map(str::trim)
+        .is_none_or(str::is_empty)
+    {
+        checks.push(DoctorCheck {
+            name: "notify_test".into(),
+            status: "warn",
+            detail: "notifications are not configured ([notify].ntfy_url is absent)".into(),
+            hint: Some(
+                "Configure [notify].ntfy_url via `chaldea config` or `chaldea init`.".into(),
+            ),
+        });
+        return;
+    }
+    match send_notify_test_sync(config_dir, &config.notify) {
+        Ok(outcome) => checks.push(DoctorCheck {
+            name: "notify_test".into(),
+            status: "pass",
+            detail: format!(
+                "test notification delivered to {} ({} ms)",
+                outcome.ntfy_url_redacted, outcome.latency_ms
+            ),
+            hint: None,
+        }),
+        Err(err) => checks.push(DoctorCheck {
+            name: "notify_test".into(),
+            status: "fail",
+            detail: format!("ntfy test failed: {err}"),
+            hint: Some(
+                "Verify [notify].ntfy_url and token/token_env in uplink.toml and uplink.env."
+                    .into(),
+            ),
+        }),
+    }
+}
+
+/// Non-default path and service overrides surfaced before `chaldea doctor --fix` prompts.
+pub(super) fn doctor_fix_config_overrides(config_dir: &Path) -> Vec<config_doc::ConfiguredSetting> {
+    let config_path = config_dir.join("uplink.toml");
+    let Ok(text) = fs::read_to_string(&config_path) else {
+        return Vec::new();
+    };
+    let Ok(table) = toml::from_str::<toml::Table>(&text) else {
+        return Vec::new();
+    };
+    const RELEVANT_SECTIONS: &[&str] = &[
+        "[catalog]",
+        "[comfy]",
+        "[flare_update]",
+        "[astrolabe]",
+        "[ssh]",
+        "[[service]]",
+        "[[gateway_hook]]",
+    ];
+    config_doc::describe_configured_settings(&table)
+        .into_iter()
+        .filter(|item| RELEVANT_SECTIONS.contains(&item.section.as_str()))
+        .collect()
+}
+
 fn check_tools_services_and_helpers(
     config: &Config,
     disc: &EnvironmentDiscovery,
@@ -1163,6 +1374,8 @@ pub fn collect_doctor_report(
     check_storage_dirs(&config, &mut checks);
     // 8b. v1.2.0 default path migration (legacy config/state/checkouts/helper)
     check_path_migration(config_dir, state_dir, &mut checks);
+    // 8c. Legacy Astrolabe Tetris HTML artifacts in $HOME
+    check_home_tetris_artifacts_with_home(&config, state_dir, &home_dir(), &mut checks);
     // 9-11. Companion tools, services & helper drift
     check_tools_services_and_helpers(&config, &disc, state_dir, &mut checks);
 
@@ -1378,8 +1591,17 @@ pub(super) fn sync_comfy_cli_peers(
     }
 }
 
-pub(super) fn run_doctor_fix(config_dir: &Path) -> Result<(), Failure> {
+pub(super) fn run_doctor_fix(config_dir: &Path, state_dir: &Path) -> Result<(), Failure> {
     let cfg = Config::load(config_dir).unwrap_or_default();
+    let overrides = doctor_fix_config_overrides(config_dir);
+    if !overrides.is_empty() {
+        println!(
+            "Detected non-default configuration overrides in {}:",
+            config_dir.join("uplink.toml").display()
+        );
+        println!("{}", config_doc::format_configured_settings(&overrides));
+        println!();
+    }
     let disc = discover_environment(cfg.effective_orbit_config(), cfg.orbit_key.as_deref());
     let drift = detect_helper_drift();
     let peers: Vec<String> = disc
@@ -1389,6 +1611,9 @@ pub(super) fn run_doctor_fix(config_dir: &Path) -> Result<(), Failure> {
         .filter(|n| !crate::sys::is_local_node(n))
         .collect();
     let interactive = io::stdin().is_terminal() && io::stdout().is_terminal();
+    let home = home_dir();
+    let tetris_artifacts = detect_home_tetris_artifacts(&home);
+    let artifact_target_dir = cfg.astrolabe.effective_output_dir(state_dir);
 
     let mut choices: Vec<(&str, String, String, bool)> = Vec::new();
     choices.push((
@@ -1439,6 +1664,19 @@ pub(super) fn run_doctor_fix(config_dir: &Path) -> Result<(), Failure> {
             drift.comfy_outdated,
         ));
     }
+    if interactive && !tetris_artifacts.is_empty() {
+        choices.push((
+            "tetris-artifacts",
+            "Astrolabe Tetris HTML artifacts".into(),
+            format!(
+                "Move {} detected file(s) from {} to {}",
+                tetris_artifacts.len(),
+                home.display(),
+                artifact_target_dir.display()
+            ),
+            false,
+        ));
+    }
 
     let selected_ids: Vec<&str> = if interactive {
         let items: Vec<(String, String, bool)> = choices
@@ -1467,6 +1705,7 @@ pub(super) fn run_doctor_fix(config_dir: &Path) -> Result<(), Failure> {
     let want_spark_update = selected_ids.contains(&"spark-update");
     let want_flare_update = selected_ids.contains(&"flare-update");
     let want_comfy = selected_ids.contains(&"comfy");
+    let want_tetris = selected_ids.contains(&"tetris-artifacts");
 
     if want_purge || want_spark_update {
         let _ = install_root_helpers_batch(
@@ -1495,6 +1734,24 @@ pub(super) fn run_doctor_fix(config_dir: &Path) -> Result<(), Failure> {
                 "  Verified local check: {}",
                 String::from_utf8_lossy(&o.stdout).trim()
             );
+        }
+    }
+    if want_tetris && interactive && !tetris_artifacts.is_empty() {
+        println!("\nPlanned Astrolabe Tetris HTML moves:");
+        for src in &tetris_artifacts {
+            let dst = artifact_target_dir.join(src.file_name().unwrap_or_default());
+            println!("  {} -> {}", src.display(), dst.display());
+        }
+        if prompt_yes_no("Move these Astrolabe Tetris HTML files now?", false)? {
+            let inside_state_dir = cfg.astrolabe.configured_output_dir().is_none();
+            for src in &tetris_artifacts {
+                match move_tetris_artifact(src, &artifact_target_dir, inside_state_dir) {
+                    Ok(dst) => println!("  Moved {} -> {}", src.display(), dst.display()),
+                    Err(err) => eprintln!("  Skipped {}: {err}", src.display()),
+                }
+            }
+        } else {
+            println!("  Skipped moving Astrolabe Tetris HTML files.");
         }
     }
     println!();
@@ -1621,11 +1878,17 @@ pub fn run_doctor(
     as_json: bool,
     fix: bool,
     fabric_mode: Option<&str>,
+    test_notify: bool,
 ) -> Result<bool, Failure> {
     if fix {
-        run_doctor_fix(config_dir)?;
+        run_doctor_fix(config_dir, state_dir)?;
     }
-    let report = collect_doctor_report(config_dir, state_dir, true, fabric_mode);
+    let mut report = collect_doctor_report(config_dir, state_dir, true, fabric_mode);
+    if test_notify {
+        let cfg = Config::load(config_dir).unwrap_or_default();
+        check_notify_test(config_dir, &cfg, &mut report.checks);
+        report.ok = !report.checks.iter().any(|c| c.status == "fail");
+    }
     if as_json {
         println!("{}", serde_json::to_string_pretty(&report)?);
         return Ok(report.ok);

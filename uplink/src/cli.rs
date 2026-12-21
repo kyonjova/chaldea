@@ -65,17 +65,7 @@ pub(crate) enum Command {
         command: Option<ConfigCommand>,
     },
     /// Check cluster, Orbit, TLS, SSH, RDMA, storage, helper scripts, and companion tool readiness.
-    Doctor {
-        /// Output machine-readable JSON report.
-        #[arg(long)]
-        json: bool,
-        /// Sync updated helper scripts & sudoers (`chaldea-drop-caches`, `chaldea-spark-update`, `comfy`) locally and across peers.
-        #[arg(long, alias = "sync-helpers")]
-        fix: bool,
-        /// Run read-only Orbit fabric discovery/check (default `ring`; optionally `chain`, with `proxy` and/or `switch-only`).
-        #[arg(long, value_name = "MODE", num_args = 0..=1, default_missing_value = "ring")]
-        fabric: Option<String>,
-    },
+    Doctor(DoctorArgs),
     /// Stop Uplink, remove its systemd user unit and runtime state (prompts to purge config).
     Uninstall {
         /// Also remove `<config-dir>` (`uplink.toml`, `keys.toml`, `tls/`) without prompting (for `--yes` scripts).
@@ -91,6 +81,22 @@ pub(crate) enum Command {
     Backup(BackupArgs),
     /// Validate and restore a Chaldea backup archive (with automatic .bak snapshot on overwrite).
     Restore(RestoreArgs),
+}
+
+#[derive(Args)]
+pub(crate) struct DoctorArgs {
+    /// Output machine-readable JSON report.
+    #[arg(long)]
+    pub(crate) json: bool,
+    /// Sync updated helper scripts & sudoers (`chaldea-drop-caches`, `chaldea-spark-update`, `comfy`) locally and across peers.
+    #[arg(long, alias = "sync-helpers")]
+    pub(crate) fix: bool,
+    /// Run read-only Orbit fabric discovery/check (default `ring`; optionally `chain`, with `proxy` and/or `switch-only`).
+    #[arg(long, value_name = "MODE", num_args = 0..=1, default_missing_value = "ring")]
+    pub(crate) fabric: Option<String>,
+    /// Send a test ntfy notification using [notify] in uplink.toml and report PASS/FAIL.
+    #[arg(long)]
+    pub(crate) test_notify: bool,
 }
 
 #[derive(Args)]
@@ -331,7 +337,7 @@ pub(crate) struct Top {
     pub(crate) rows: Option<usize>,
 }
 
-#[derive(Args)]
+#[derive(Args, Clone)]
 #[command(args_conflicts_with_subcommands = true)]
 pub(crate) struct Uplink {
     #[command(subcommand)]
@@ -392,7 +398,7 @@ pub(crate) enum OpenaiCommand {
     },
 }
 
-#[derive(Subcommand)]
+#[derive(Subcommand, Clone)]
 pub(crate) enum UplinkCommand {
     /// Stop the running server.
     Stop,
@@ -1325,48 +1331,62 @@ mod tests {
         let cli = Cli::try_parse_from(["chaldea", "doctor", "--json"]).unwrap();
         assert!(matches!(
             cli.command,
-            Command::Doctor {
+            Command::Doctor(DoctorArgs {
                 json: true,
                 fix: false,
-                fabric: None
-            }
+                fabric: None,
+                test_notify: false,
+            })
         ));
 
         let cli = Cli::try_parse_from(["chaldea", "doctor", "--fix"]).unwrap();
         assert!(matches!(
             cli.command,
-            Command::Doctor {
+            Command::Doctor(DoctorArgs {
                 json: false,
                 fix: true,
-                fabric: None
-            }
+                fabric: None,
+                test_notify: false,
+            })
         ));
 
         let cli = Cli::try_parse_from(["chaldea", "doctor", "--sync-helpers"]).unwrap();
         assert!(matches!(
             cli.command,
-            Command::Doctor {
+            Command::Doctor(DoctorArgs {
                 json: false,
                 fix: true,
-                fabric: None
-            }
+                fabric: None,
+                test_notify: false,
+            })
+        ));
+
+        let cli = Cli::try_parse_from(["chaldea", "doctor", "--test-notify"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::Doctor(DoctorArgs {
+                json: false,
+                fix: false,
+                fabric: None,
+                test_notify: true,
+            })
         ));
 
         let cli = Cli::try_parse_from(["chaldea", "doctor", "--fabric"]).unwrap();
         assert!(matches!(
             cli.command,
-            Command::Doctor {
+            Command::Doctor(DoctorArgs {
                 fabric: Some(ref mode),
                 ..
-            } if mode == "ring"
+            }) if mode == "ring"
         ));
         let cli = Cli::try_parse_from(["chaldea", "doctor", "--fabric", "chain,proxy"]).unwrap();
         assert!(matches!(
             cli.command,
-            Command::Doctor {
+            Command::Doctor(DoctorArgs {
                 fabric: Some(ref mode),
                 ..
-            } if mode == "chain,proxy"
+            }) if mode == "chain,proxy"
         ));
 
         let cli = Cli::try_parse_from(["chaldea", "config"]).unwrap();
