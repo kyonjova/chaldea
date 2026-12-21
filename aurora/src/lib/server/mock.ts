@@ -2474,7 +2474,8 @@ class MockCluster {
 							busy: {
 								lease,
 								active_streams: activeStreams,
-								active_video_jobs: 0
+								active_video_jobs: 0,
+								hotswap_active: false
 							}
 						},
 						409

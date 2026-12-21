@@ -1145,12 +1145,7 @@ pub(super) async fn test_settings_notify(
     let send_res = if source == "runtime" {
         crate::notify::send_test(&notify_cfg, req.title.as_deref(), req.message.as_deref()).await
     } else {
-        let env_lookup = |var: &str| {
-            std::env::var(var)
-                .ok()
-                .filter(|v| !v.trim().is_empty())
-                .or_else(|| env_file_map.get(var).cloned())
-        };
+        let env_lookup = |var: &str| crate::cli::lookup_env_file_first(&env_file_map, var);
         crate::notify::send_test_with_env_lookup(
             &notify_cfg,
             req.title.as_deref(),
@@ -1207,36 +1202,66 @@ struct SystemRestartRequest {
     force: bool,
 }
 
-fn detect_systemd_unit_for_current_process() -> bool {
-    let my_pid = std::process::id();
-    if let Ok(output) = std::process::Command::new("systemctl")
+fn is_current_process_systemd_unit(
+    my_pid: u32,
+    main_pid: Option<u32>,
+    env_invocation: Option<&str>,
+    unit_invocation: Option<&str>,
+) -> bool {
+    if let Some(pid) = main_pid.filter(|&pid| pid > 0) {
+        return pid == my_pid;
+    }
+    let Some(env_id) = env_invocation.map(str::trim).filter(|s| !s.is_empty()) else {
+        return false;
+    };
+    let Some(unit_id) = unit_invocation.map(str::trim).filter(|s| !s.is_empty()) else {
+        return false;
+    };
+    env_id == unit_id
+}
+
+fn systemctl_user_show_property(property: &str) -> Option<String> {
+    let output = std::process::Command::new("systemctl")
         .args([
             "--user",
             "show",
             "-p",
-            "MainPID",
+            property,
             "--value",
             "chaldea-uplink.service",
         ])
         .stdin(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .output()
-        && output.status.success()
-        && let Ok(parsed) = String::from_utf8_lossy(&output.stdout)
-            .trim()
-            .parse::<u32>()
-        && parsed == my_pid
-    {
-        return true;
+        .ok()?;
+    if !output.status.success() {
+        return None;
     }
-    std::env::var_os("INVOCATION_ID").is_some()
-        && std::process::Command::new("systemctl")
-            .args(["--user", "is-active", "--quiet", "chaldea-uplink.service"])
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status()
-            .is_ok_and(|s| s.success())
+    let value = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+    (!value.is_empty()).then_some(value)
+}
+
+fn detect_systemd_unit_for_current_process() -> bool {
+    let my_pid = std::process::id();
+    let main_pid = systemctl_user_show_property("MainPID").and_then(|s| s.parse::<u32>().ok());
+    if main_pid.is_some_and(|pid| pid > 0) {
+        return is_current_process_systemd_unit(my_pid, main_pid, None, None);
+    }
+    let env_invocation = std::env::var("INVOCATION_ID").ok();
+    let unit_invocation = if env_invocation
+        .as_deref()
+        .is_some_and(|s| !s.trim().is_empty())
+    {
+        systemctl_user_show_property("InvocationID")
+    } else {
+        None
+    };
+    is_current_process_systemd_unit(
+        my_pid,
+        main_pid,
+        env_invocation.as_deref(),
+        unit_invocation.as_deref(),
+    )
 }
 
 async fn detect_restart_mode(app: &App) -> RestartMode {
@@ -1311,6 +1336,7 @@ pub(super) async fn restart_uplink(
                         })),
                         "active_streams": active_streams,
                         "active_video_jobs": active_video_jobs,
+                        "hotswap_active": swap_active,
                     },
                 })),
             )
@@ -1448,4 +1474,84 @@ pub(super) async fn break_fleet_lease(
         "broken": previous.is_some(),
         "previous": previous,
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_current_process_systemd_unit;
+
+    #[test]
+    fn systemd_unit_detection_treats_nonzero_main_pid_as_authoritative_and_requires_exact_invocation_id()
+     {
+        // Authoritative MainPID match -> true even without InvocationID.
+        assert!(is_current_process_systemd_unit(
+            1234,
+            Some(1234),
+            None,
+            None
+        ));
+
+        // Orca / unrelated systemd terminal case: another unit sets INVOCATION_ID while
+        // chaldea-uplink.service has a different MainPID -> MUST return false.
+        assert!(!is_current_process_systemd_unit(
+            1234,
+            Some(9999),
+            Some("orca-terminal-invocation-id"),
+            Some("chaldea-unit-invocation-id"),
+        ));
+
+        // Non-zero MainPID mismatch is authoritative even if InvocationID happened to match.
+        assert!(!is_current_process_systemd_unit(
+            1234,
+            Some(9999),
+            Some("same-id"),
+            Some("same-id"),
+        ));
+
+        // MainPID == 0 or unavailable -> falls back to exact non-empty InvocationID match.
+        assert!(is_current_process_systemd_unit(
+            1234,
+            Some(0),
+            Some("inv-abc-123"),
+            Some("inv-abc-123"),
+        ));
+        assert!(is_current_process_systemd_unit(
+            1234,
+            None,
+            Some(" inv-abc-123 "),
+            Some("inv-abc-123"),
+        ));
+
+        // Mismatched, missing, or empty InvocationID -> false.
+        assert!(!is_current_process_systemd_unit(
+            1234,
+            Some(0),
+            Some("orca-inv-1"),
+            Some("unit-inv-2"),
+        ));
+        assert!(!is_current_process_systemd_unit(
+            1234,
+            None,
+            Some("orca-inv-1"),
+            None,
+        ));
+        assert!(!is_current_process_systemd_unit(
+            1234,
+            None,
+            None,
+            Some("unit-inv-2"),
+        ));
+        assert!(!is_current_process_systemd_unit(
+            1234,
+            Some(0),
+            Some(""),
+            Some(""),
+        ));
+        assert!(!is_current_process_systemd_unit(
+            1234,
+            None,
+            Some("   "),
+            Some("   "),
+        ));
+    }
 }

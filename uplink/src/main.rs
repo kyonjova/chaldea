@@ -132,6 +132,7 @@ fn detach(config_dir: Option<&Path>, state_dir: &Path, uplink: &Uplink) -> Resul
     if uplink.strict_config {
         command.arg("--strict-config");
     }
+    cli::strip_loaded_uplink_env(&mut command, &cli::loaded_uplink_env_keys());
     command
         .env("CHALDEA_UPLINK_DETACHED", "1")
         .stdin(std::process::Stdio::null())

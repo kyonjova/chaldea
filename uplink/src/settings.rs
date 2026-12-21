@@ -1113,17 +1113,16 @@ fn gateway_hooks_toml(
     let mut existing_webhooks: Vec<(String, toml::Table)> = Vec::new();
     let mut existing_commands: Vec<(String, toml::Table)> = Vec::new();
     if let Some(toml::Value::Array(existing_rows)) = existing_table.get("gateway_hook") {
-        for (idx, row) in existing_rows.iter().enumerate() {
-            let Some(tbl) = row.as_table() else {
-                continue;
-            };
-            let eff_name = tbl
-                .get("name")
-                .and_then(toml::Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_owned)
-                .unwrap_or_else(|| format!("hook-{}", idx + 1));
+        let tables: Vec<&toml::Table> = existing_rows
+            .iter()
+            .filter_map(toml::Value::as_table)
+            .collect();
+        let eff_names = crate::gateway::disambiguate_hook_names(
+            tables
+                .iter()
+                .map(|tbl| tbl.get("name").and_then(toml::Value::as_str)),
+        );
+        for (tbl, eff_name) in tables.into_iter().zip(eff_names) {
             let is_command = tbl
                 .get("kind")
                 .and_then(toml::Value::as_str)
@@ -1150,6 +1149,11 @@ fn gateway_hooks_toml(
             return Err(SettingsError::bad(format!(
                 "{item_label} name must be 1–64 characters without control characters"
             )));
+        }
+        if name.contains('#') {
+            return Err(SettingsError::bad(
+                "gateway hook name must not contain '#' (reserved for duplicate disambiguation)",
+            ));
         }
         if !used_names.insert(name.clone()) {
             return Err(SettingsError::bad(format!(
@@ -2569,6 +2573,150 @@ timeout_seconds = 15
                 .unwrap_err();
             assert_eq!(err.kind, SettingsErrorKind::BadRequest, "{err}");
         }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn gateway_hooks_disambiguated_rename_preserves_secrets_and_rejects_hash_in_new_name() {
+        let dir = temp_dir("gateway-hooks-disambig");
+        let path = dir.join("uplink.toml");
+        std::fs::write(
+            &path,
+            r#"schema_version = 1
+
+[[gateway_hook]]
+name = "bifrost"
+enabled = true
+kind = "webhook"
+url = "http://192.0.2.20:8080/primary"
+method = "POST"
+payload = "chaldea"
+token = "primary-secret"
+token_env = "PRIMARY_TOKEN"
+[gateway_hook.header_envs]
+X-Primary = "PRIMARY_HDR_ENV"
+
+[[gateway_hook]]
+name = "bifrost"
+enabled = true
+kind = "webhook"
+url = "http://192.0.2.21:8080/secondary"
+method = "POST"
+payload = "empty"
+token = "secondary-secret"
+token_env = "SECONDARY_TOKEN"
+[gateway_hook.headers]
+X-Inline = "secondary-inline"
+[gateway_hook.header_envs]
+Authorization = "SECONDARY_AUTH_ENV"
+"#,
+        )
+        .unwrap();
+
+        // GET /api/settings reports disambiguated names "bifrost" and "bifrost#2".
+        let view = read_settings(&dir).unwrap();
+        let gw_group = view["groups"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|g| g["name"] == "Gateway Hooks")
+            .unwrap();
+        let rows = gw_group["fields"][0]["value"].as_array().unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0]["name"], "bifrost");
+        assert_eq!(rows[1]["name"], "bifrost#2");
+
+        // Submitting a new hook name containing '#' is rejected with BadRequest.
+        let err = update_settings(
+            &dir,
+            &BTreeMap::from([(
+                "gateway_hooks".to_owned(),
+                json!([
+                    {
+                        "original_name": "bifrost#2",
+                        "name": "bifrost#2",
+                        "enabled": true,
+                        "url": "http://192.0.2.21:8080/secondary",
+                        "method": "POST",
+                        "payload": "empty",
+                        "timeout_seconds": 10
+                    }
+                ]),
+            )]),
+        )
+        .unwrap_err();
+        assert_eq!(err.kind, SettingsErrorKind::BadRequest);
+        assert!(err.message.contains("'#'"), "{err}");
+
+        // Renaming "bifrost#2" -> "bifrost-secondary" via original_name preserves its exact
+        // token, token_env, headers, and header_envs (and keeps the first hook's secrets intact).
+        update_settings(
+            &dir,
+            &BTreeMap::from([(
+                "gateway_hooks".to_owned(),
+                json!([
+                    {
+                        "original_name": "bifrost",
+                        "name": "bifrost",
+                        "enabled": true,
+                        "url": "http://192.0.2.20:8080/primary",
+                        "method": "POST",
+                        "payload": "chaldea",
+                        "timeout_seconds": 10
+                    },
+                    {
+                        "original_name": "bifrost#2",
+                        "name": "bifrost-secondary",
+                        "enabled": true,
+                        "url": "http://192.0.2.21:8080/secondary",
+                        "method": "POST",
+                        "payload": "empty",
+                        "timeout_seconds": 10
+                    }
+                ]),
+            )]),
+        )
+        .unwrap();
+
+        let cfg = Config::load(&dir).unwrap();
+        assert_eq!(cfg.gateway_hooks.len(), 2);
+        assert_eq!(cfg.gateway_hooks[0].name, "bifrost");
+        assert_eq!(
+            cfg.gateway_hooks[0].token.as_deref(),
+            Some("primary-secret")
+        );
+        assert_eq!(
+            cfg.gateway_hooks[0]
+                .header_envs
+                .get("X-Primary")
+                .map(String::as_str),
+            Some("PRIMARY_HDR_ENV")
+        );
+
+        assert_eq!(cfg.gateway_hooks[1].name, "bifrost-secondary");
+        assert_eq!(
+            cfg.gateway_hooks[1].token.as_deref(),
+            Some("secondary-secret")
+        );
+        assert_eq!(
+            cfg.gateway_hooks[1].token_env.as_deref(),
+            Some("SECONDARY_TOKEN")
+        );
+        assert_eq!(
+            cfg.gateway_hooks[1]
+                .headers
+                .get("X-Inline")
+                .map(String::as_str),
+            Some("secondary-inline")
+        );
+        assert_eq!(
+            cfg.gateway_hooks[1]
+                .header_envs
+                .get("Authorization")
+                .map(String::as_str),
+            Some("SECONDARY_AUTH_ENV")
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

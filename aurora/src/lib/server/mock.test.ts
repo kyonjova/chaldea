@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import type { RequestEvent } from '@sveltejs/kit';
 import { handleMockApi, resetMockForTests, setMockCrashForTests } from './mock.ts';
+import { applyGatewayHooksUpdate } from './mock-settings.ts';
 import auroraPackage from '../../../package.json' with { type: 'json' };
 
 test.beforeEach(() => resetMockForTests());
@@ -579,10 +580,12 @@ test('mock health and ready expose instance_id and POST /api/system/restart gate
 			lease: { owner: string; reason: string } | null;
 			active_streams: number;
 			active_video_jobs: number;
+			hotswap_active: boolean;
 		};
 	};
 	assert.equal(busyBody.busy.lease?.owner, 'benchmark');
 	assert.equal(busyBody.busy.active_video_jobs, 0);
+	assert.equal(busyBody.busy.hotswap_active, false);
 
 	// Forced restart succeeds with 202 and rotates instance_id.
 	const forced = await handleMockApi(
@@ -733,6 +736,72 @@ test('mock settings gateway_hooks preserves readonly command hooks and env heade
 	);
 	assert.equal(collideCmd.status, 400);
 
+	// Rejects '#' in gateway hook names (reserved for duplicate disambiguation).
+	const hashNameRes = await handleMockApi(
+		fakeEvent('POST', 'settings', {
+			changes: {
+				gateway_hooks: [{ name: 'bifrost#2', url: 'http://192.0.2.10:8080/x' }]
+			}
+		}),
+		'settings'
+	);
+	assert.equal(hashNameRes.status, 400);
+	const hashNameBody = (await hashNameRes.json()) as { error: string };
+	assert.ok(hashNameBody.error.includes("Gateway hook name must not contain '#'"));
+
+	// Accepts '#' and up to 72 bytes in original_name, while rejecting >72 bytes.
+	const tooLongOrigRes = await handleMockApi(
+		fakeEvent('POST', 'settings', {
+			changes: {
+				gateway_hooks: [
+					{
+						original_name: `${'a'.repeat(71)}#2`,
+						name: 'bifrost-clean',
+						url: 'http://192.0.2.10:8080/x'
+					}
+				]
+			}
+		}),
+		'settings'
+	);
+	assert.equal(tooLongOrigRes.status, 400);
+
+	const disambiguatedOrig = `${'a'.repeat(64)}#2`;
+	const renameDisambiguated = applyGatewayHooksUpdate(
+		[
+			{
+				name: disambiguatedOrig,
+				enabled: true,
+				kind: 'webhook',
+				readonly: false,
+				url: 'http://192.0.2.23:8080/old',
+				method: 'POST',
+				payload: 'empty',
+				timeout_seconds: 10,
+				has_token: true,
+				token_env: null,
+				header_envs: ['Authorization'],
+				inline_headers: [],
+				command_summary: null
+			}
+		],
+		[
+			{
+				original_name: disambiguatedOrig,
+				name: 'bifrost-disambiguated-renamed',
+				enabled: true,
+				url: 'http://192.0.2.23:8080/new',
+				method: 'POST',
+				payload: 'empty',
+				timeout_seconds: 10
+			}
+		]
+	);
+	assert.equal(renameDisambiguated.rows.length, 1);
+	assert.equal(renameDisambiguated.rows[0].name, 'bifrost-disambiguated-renamed');
+	assert.equal(renameDisambiguated.rows[0].has_token, true);
+	assert.deepEqual(renameDisambiguated.rows[0].header_envs, ['Authorization']);
+
 	// Valid webhook update + rename preserves header_envs, sets has_token, and keeps readonly command hook.
 	const updateRes = await handleMockApi(
 		fakeEvent('POST', 'settings', {
@@ -790,6 +859,27 @@ test('mock settings gateway_hooks preserves readonly command hooks and env heade
 		'/var/lib/chaldea/artifacts'
 	);
 	assert.equal(astrolabeFields?.find((f) => f.key === 'astrolabe.timeout_seconds')?.value, 2400);
+
+	// HTTP POST /api/settings accepts '#' and up to 72 bytes in original_name.
+	const acceptedOrigRes = await handleMockApi(
+		fakeEvent('POST', 'settings', {
+			changes: {
+				gateway_hooks: [
+					{
+						original_name: disambiguatedOrig,
+						name: 'bifrost-v3',
+						enabled: true,
+						url: 'http://192.0.2.23:8080/v3/refresh',
+						method: 'POST',
+						payload: 'empty',
+						timeout_seconds: 15
+					}
+				]
+			}
+		}),
+		'settings'
+	);
+	assert.equal(acceptedOrigRes.status, 200);
 });
 
 test('mock benchmark artifacts download serves sandbox headers, rejects traversal, and history includes timings', async () => {

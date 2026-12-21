@@ -112,7 +112,9 @@ export async function proxyToUplink(event: RequestEvent, subpath: string): Promi
 		outHeaders.set('Cache-Control', 'no-store');
 	}
 
+	const hasContentEncoding = upstream.headers.has('content-encoding');
 	for (const headerName of FORWARDED_RESPONSE_HEADERS) {
+		if (headerName === 'Content-Length' && hasContentEncoding) continue;
 		const headerValue = upstream.headers.get(headerName);
 		if (headerValue !== null) {
 			outHeaders.set(headerName, headerValue);

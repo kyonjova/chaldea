@@ -123,6 +123,7 @@ class ClusterStore {
 	private toastSeq = 1;
 	private toastTimers = new Map<number, ToastTimerEntry>();
 	private visibilityHandler: (() => void) | null = null;
+	private dismissedCrashAt = 0;
 
 	get activeTheme(): ThemeDef {
 		return getTheme(this.previewThemeName ?? this.themeName);
@@ -289,11 +290,17 @@ class ClusterStore {
 
 	async dismissCrash() {
 		const prev = this.lastCrash;
+		const prevDismissedAt = this.dismissedCrashAt;
+		const nextDismissedAt = prev ? Math.max(prevDismissedAt, prev.at) : prevDismissedAt;
+		this.dismissedCrashAt = nextDismissedAt;
 		this.lastCrash = null;
 		const res = await apiPost<{ cleared?: boolean }>('/api/groups/crash/dismiss', {}, {
 			fallbackError: 'Failed to dismiss crash notice'
 		});
 		if (!res.ok) {
+			if (this.dismissedCrashAt === nextDismissedAt) {
+				this.dismissedCrashAt = prevDismissedAt;
+			}
 			if (this.lastCrash === null && prev) {
 				this.lastCrash = prev;
 			}
@@ -415,7 +422,10 @@ class ClusterStore {
 					}
 				}
 			}
-			if (data.last_crash !== undefined) this.lastCrash = data.last_crash;
+			if (data.last_crash !== undefined) {
+				this.lastCrash =
+					data.last_crash && data.last_crash.at <= this.dismissedCrashAt ? null : data.last_crash;
+			}
 		}
 	}
 

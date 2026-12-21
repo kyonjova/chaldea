@@ -577,6 +577,7 @@ export interface SystemRestartBusyInfo {
 	lease?: { owner: string; reason: string } | null;
 	active_streams: number;
 	active_video_jobs: number;
+	hotswap_active?: boolean;
 }
 
 export interface SystemRestartResponse {

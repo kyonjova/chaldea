@@ -652,12 +652,12 @@ pub(crate) fn describe_configured_settings(table: &toml::Table) -> Vec<Configure
                 if let Some(ref local) = r.local_path {
                     format!("{} (local:{})", r.name, local.display())
                 } else {
-                    format!(
-                        "{} ({}@{})",
-                        r.name,
-                        r.repo.as_deref().unwrap_or("-"),
-                        r.branch
-                    )
+                    let repo = r
+                        .repo
+                        .as_deref()
+                        .map(crate::gateway::redact_url_credentials)
+                        .unwrap_or_else(|| "-".to_owned());
+                    format!("{} ({repo}@{})", r.name, r.branch)
                 }
             })
             .collect();
@@ -1401,6 +1401,11 @@ idle_unload_minutes = 45
 [catalog]
 cores_dir = "/mnt/nvme/cores"
 
+[[catalog.recipes]]
+name = "private-fork"
+repo = "https://ghuser:ghp_recipe_secret_token@github.example.com/org/recipes.git?ref=dev"
+branch = "dev"
+
 [[service]]
 id = "comfy-0"
 kind = "comfy"
@@ -1438,6 +1443,8 @@ program = "/opt/bin/astrolabe"
             "inline_header_secret_value",
             "secret-refresh-path",
             "user:pass",
+            "ghuser:ghp_recipe_secret_token",
+            "ghp_recipe_secret_token",
             "private-key-secret.pem",
             "/home/operator/.config/flare/orbit/secret.key",
         ] {
@@ -1483,6 +1490,12 @@ program = "/opt/bin/astrolabe"
         );
         assert!(
             formatted.contains("[[tools]] astrolabe = program=/opt/bin/astrolabe, enabled=true"),
+            "{formatted}"
+        );
+        assert!(
+            formatted.contains(
+                "[catalog] recipes = [private-fork (https://<redacted>@github.example.com/org/recipes.git?<redacted>@dev)]"
+            ),
             "{formatted}"
         );
     }

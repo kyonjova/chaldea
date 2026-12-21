@@ -1857,8 +1857,53 @@ async fn settings_notify_test_supports_draft_saved_and_runtime_with_admin_scope(
     .await;
     assert_eq!(st, StatusCode::NOT_FOUND);
 
+    // 6. When token_env is configured in uplink.toml, both `saved` and `draft` prefer a fresh
+    //    value in `uplink.env` over a stale value already present in the process environment.
+    let env_var = "CHALDEA_TEST_SETTINGS_NOTIFY_ENV_PRECEDENCE";
+    struct EnvReset(&'static str);
+    impl Drop for EnvReset {
+        fn drop(&mut self) {
+            // SAFETY: unique test-only environment variable name.
+            unsafe { std::env::remove_var(self.0) };
+        }
+    }
+    // SAFETY: unique test-only environment variable name.
+    unsafe { std::env::set_var(env_var, "stale-proc-env-token") };
+    let _reset = EnvReset(env_var);
+
+    std::fs::write(
+        ta.dir.join("uplink.toml"),
+        format!(
+            "schema_version = 1\n[notify]\nntfy_url = \"http://{addr}/env-saved-topic\"\ntoken_env = \"{env_var}\"\n"
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        ta.dir.join("uplink.env"),
+        format!("{env_var}=fresh-uplink-env-token\n"),
+    )
+    .unwrap();
+
+    let (st, body) = post_json(&ta.router, "/api/settings/notify/test", &admin_secret, "{}").await;
+    assert_eq!(st, StatusCode::OK, "{body}");
+    assert_eq!(body["source"], "saved");
+
+    let (st, body) = post_json(
+        &ta.router,
+        "/api/settings/notify/test",
+        &admin_secret,
+        &json!({
+            "ntfy_url": format!("http://{addr}/env-draft-topic"),
+            "message": "Draft env push"
+        })
+        .to_string(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{body}");
+    assert_eq!(body["source"], "draft");
+
     let hits = received.lock().unwrap().clone();
-    assert_eq!(hits.len(), 3);
+    assert_eq!(hits.len(), 5);
     assert_eq!(hits[0].0, "runtime-topic");
     assert_eq!(hits[0].1, "Bearer runtime-token");
     assert_eq!(hits[1].0, "saved-topic");
@@ -1866,6 +1911,11 @@ async fn settings_notify_test_supports_draft_saved_and_runtime_with_admin_scope(
     assert_eq!(hits[2].0, "draft-topic");
     assert_eq!(hits[2].1, "");
     assert_eq!(hits[2].2, "Draft push");
+    assert_eq!(hits[3].0, "env-saved-topic");
+    assert_eq!(hits[3].1, "Bearer fresh-uplink-env-token");
+    assert_eq!(hits[4].0, "env-draft-topic");
+    assert_eq!(hits[4].1, "Bearer fresh-uplink-env-token");
+    assert_eq!(hits[4].2, "Draft env push");
 
     // Audit records never leak topic path or tokens.
     let (st, audit) = get_json(
@@ -1880,8 +1930,12 @@ async fn settings_notify_test_supports_draft_saved_and_runtime_with_admin_scope(
         "runtime-topic",
         "saved-topic",
         "draft-topic",
+        "env-saved-topic",
+        "env-draft-topic",
         "runtime-token",
         "saved-token",
+        "fresh-uplink-env-token",
+        "stale-proc-env-token",
     ] {
         assert!(
             !audit_str.contains(secret),
@@ -1927,6 +1981,7 @@ async fn system_restart_enforces_admin_scope_busy_gates_foreground_and_dispatche
     assert_eq!(st, StatusCode::CONFLICT, "{body}");
     assert_eq!(body["busy"]["lease"]["owner"], "control");
     assert_eq!(body["busy"]["lease"]["reason"], "starting glm53f");
+    assert_eq!(body["busy"]["hotswap_active"], false);
     assert!(dispatched.lock().unwrap().is_empty());
 
     // 3. force: true bypasses the busy gate and returns 202 Accepted.

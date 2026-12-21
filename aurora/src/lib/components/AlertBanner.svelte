@@ -1,5 +1,5 @@
 <script lang="ts">
-	import type { Snippet } from 'svelte';
+	import { untrack, type Snippet } from 'svelte';
 	import { AlertTriangle, CheckCircle2, Info, X } from '@lucide/svelte';
 	import { defaultAutoHideMs, type BannerTone } from '$lib/banners';
 
@@ -40,6 +40,7 @@
 	);
 
 	let localDismissed = $state(false);
+	let rootEl = $state<HTMLDivElement | null>(null);
 	let timer: ReturnType<typeof setTimeout> | null = null;
 	let remainingMs = 0;
 	let timerStartedAt: number | null = null;
@@ -108,9 +109,8 @@
 	}
 
 	function handleFocusOut(e: FocusEvent) {
-		const currentTarget = e.currentTarget as HTMLElement | null;
 		const nextTarget = e.relatedTarget as Node | null;
-		if (currentTarget && nextTarget && currentTarget.contains(nextTarget)) {
+		if (rootEl && nextTarget && rootEl.contains(nextTarget)) {
 			return;
 		}
 		isFocused = false;
@@ -126,6 +126,10 @@
 		localDismissed = false;
 		activeDuration = duration;
 		remainingMs = duration;
+		const el = untrack(() => rootEl);
+		isFocused = Boolean(
+			el && typeof document !== 'undefined' && document.activeElement && el.contains(document.activeElement)
+		);
 		if (duration > 0) {
 			scheduleTimer();
 		} else {
@@ -139,6 +143,7 @@
 
 {#if !localDismissed}
 	<div
+		bind:this={rootEl}
 		{role}
 		class="flex items-start gap-2.5 rounded-xl border px-3 py-2.5 text-xs {className}"
 		style="background: color-mix(in srgb, {accent} 10%, var(--c-bg)); border-color: color-mix(in srgb, {accent} 55%, transparent); color: var(--c-text)"

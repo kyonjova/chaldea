@@ -15,7 +15,7 @@ mod tests;
 mod types;
 
 pub use self::runner::{
-    ArtifactError, Bench, MAX_ARTIFACT_BYTES, resolve_artifact_path, start, version,
+    ArtifactError, Bench, MAX_ARTIFACT_BYTES, open_artifact_file, start, version,
 };
 pub use self::types::{
     BenchError, BenchmarkRequest, BenchmarkState, ParsedTimings, benchmark_event_to_json,

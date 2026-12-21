@@ -620,6 +620,55 @@ test('gateway_hooks validation rejects conflicts, bad URLs/methods/payloads/time
 	badDraftRow.url = 'http://192.0.2.10:8080/a';
 	badDraftRow.timeout_seconds = 'abc';
 	assert.ok(parseFieldValue(hookField, '', undefined, [badDraftRow]).error?.includes('Timeout'));
+
+	// '#' is rejected in new hook names (reserved for duplicate disambiguation).
+	const hashName = normalizeSettingValue(hookField, [
+		{ name: 'hook#2', url: 'http://192.0.2.10:8080/a' }
+	]);
+	assert.ok(
+		hashName.error?.includes(
+			"Gateway hook name must not contain '#' (reserved for duplicate disambiguation)"
+		)
+	);
+	const hashDraftRow = newGatewayHookRow();
+	hashDraftRow.name = 'hook#2';
+	hashDraftRow.url = 'http://192.0.2.10:8080/a';
+	assert.ok(
+		parseFieldValue(hookField, '', undefined, [hashDraftRow]).error?.includes(
+			"Gateway hook name must not contain '#'"
+		)
+	);
+
+	// original_name allows '#' and up to 72 bytes so pre-existing disambiguated hooks can be renamed.
+	const longDisambiguated = `${'a'.repeat(64)}#2`;
+	assert.equal(longDisambiguated.length, 66);
+	const renameDisambiguated = normalizeSettingValue(hookField, [
+		{
+			original_name: longDisambiguated,
+			name: 'renamed-hook',
+			url: 'http://192.0.2.10:8080/a'
+		}
+	]);
+	assert.equal(renameDisambiguated.error, null);
+	assert.equal(
+		(renameDisambiguated.value as Record<string, unknown>[])[0].original_name,
+		longDisambiguated
+	);
+
+	// original_name at exactly 72 bytes succeeds; 73 bytes is rejected.
+	const maxOrig = `${'a'.repeat(70)}#2`;
+	assert.equal(maxOrig.length, 72);
+	assert.equal(
+		normalizeSettingValue(hookField, [
+			{ original_name: maxOrig, name: 'renamed-hook', url: 'http://192.0.2.10:8080/a' }
+		]).error,
+		null
+	);
+	assert.ok(
+		normalizeSettingValue(hookField, [
+			{ original_name: `${'a'.repeat(71)}#2`, name: 'renamed-hook', url: 'http://192.0.2.10:8080/a' }
+		]).error?.includes('original_name is invalid')
+	);
 });
 
 test('astrolabe.output_dir and astrolabe.timeout_seconds validate cleanly', () => {

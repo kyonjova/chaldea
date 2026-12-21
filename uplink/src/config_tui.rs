@@ -1417,12 +1417,7 @@ fn edit_notify_menu(doc: &mut ConfigDoc) -> Result<(), Failure> {
                     n,
                     Some("Chaldea test notification"),
                     Some("Test alert sent from `chaldea config`."),
-                    |var| {
-                        std::env::var(var)
-                            .ok()
-                            .filter(|v| !v.trim().is_empty())
-                            .or_else(|| env_map.get(var).cloned())
-                    },
+                    |var| crate::cli::lookup_env_file_first(&env_map, var),
                 ));
                 match res {
                     Ok(outcome) => pause_message(&format!(

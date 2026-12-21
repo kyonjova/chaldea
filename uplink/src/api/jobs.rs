@@ -71,9 +71,9 @@ pub(super) async fn download_benchmark_artifact(
         .config
         .astrolabe
         .effective_output_dir(&app.state_directory);
-    let name_for_resolve = name.clone();
-    let (path, _size) = tokio::task::spawn_blocking(move || {
-        bench::resolve_artifact_path(&artifact_dir, &name_for_resolve)
+    let name_for_open = name.clone();
+    let (std_file, _size) = tokio::task::spawn_blocking(move || {
+        bench::open_artifact_file(&artifact_dir, &name_for_open)
     })
     .await
     .map_err(|err| {
@@ -89,21 +89,10 @@ pub(super) async fn download_benchmark_artifact(
             StatusCode::PAYLOAD_TOO_LARGE,
             format!("artifact exceeds size limit ({bytes} bytes > {max} bytes)"),
         ),
+        bench::ArtifactError::Io(msg) => ApiError(StatusCode::INTERNAL_SERVER_ERROR, msg),
     })?;
 
-    let file = tokio::fs::File::open(&path).await.map_err(|err| {
-        if err.kind() == std::io::ErrorKind::NotFound {
-            ApiError(
-                StatusCode::NOT_FOUND,
-                format!("artifact '{name}' not found"),
-            )
-        } else {
-            ApiError(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                format!("cannot open artifact: {err}"),
-            )
-        }
-    })?;
+    let file = tokio::fs::File::from_std(std_file);
     let mut bytes = Vec::new();
     file.take(bench::MAX_ARTIFACT_BYTES + 1)
         .read_to_end(&mut bytes)

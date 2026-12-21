@@ -30,6 +30,7 @@ pub enum ArtifactError {
     InvalidName(String),
     NotFound(String),
     TooLarge { bytes: u64, max: u64 },
+    Io(String),
 }
 
 pub(crate) fn is_valid_artifact_name(name: &str) -> bool {
@@ -54,15 +55,18 @@ fn artifact_kind_for_path(path: &Path) -> Option<&'static str> {
     }
 }
 
-/// Safely resolve a downloadable benchmark artifact by basename inside `artifact_dir`.
+/// Safely open a downloadable benchmark artifact by basename inside `artifact_dir` without TOCTOU.
 ///
 /// Enforces strict basename validation (`[A-Za-z0-9._-]`, 1..=128 chars, rejecting `..`, `/`, `\`,
-/// NUL), refuses symlinks and canonical escapes outside `artifact_dir`, requires a regular file,
-/// and enforces the 32 MiB download cap.
-pub fn resolve_artifact_path(
+/// NUL), opens `canonical_dir.join(name)` with `O_NOFOLLOW` so symlinks are atomically refused,
+/// validates the opened file descriptor via `fstat` (`is_file()` and `len() <= MAX_ARTIFACT_BYTES`),
+/// and returns the open `std::fs::File` and its byte size.
+pub fn open_artifact_file(
     artifact_dir: &Path,
     name: &str,
-) -> Result<(PathBuf, u64), ArtifactError> {
+) -> Result<(std::fs::File, u64), ArtifactError> {
+    use std::os::unix::fs::OpenOptionsExt;
+
     if !is_valid_artifact_name(name) {
         return Err(ArtifactError::InvalidName(
             "artifact name must be 1..=128 characters matching [A-Za-z0-9._-] without '..'".into(),
@@ -71,25 +75,22 @@ pub fn resolve_artifact_path(
     let canonical_dir = std::fs::canonicalize(artifact_dir)
         .map_err(|_| ArtifactError::NotFound(format!("artifact '{name}' not found")))?;
     let candidate = canonical_dir.join(name);
-    let sym_meta = std::fs::symlink_metadata(&candidate)
-        .map_err(|_| ArtifactError::NotFound(format!("artifact '{name}' not found")))?;
-    if sym_meta.file_type().is_symlink() || !sym_meta.is_file() {
-        return Err(ArtifactError::NotFound(format!(
-            "artifact '{name}' not found"
-        )));
-    }
-    let canonical_target = std::fs::canonicalize(&candidate)
-        .map_err(|_| ArtifactError::NotFound(format!("artifact '{name}' not found")))?;
-    if !canonical_target.starts_with(&canonical_dir)
-        || canonical_target == canonical_dir
-        || canonical_target.parent() != Some(canonical_dir.as_path())
-    {
-        return Err(ArtifactError::NotFound(format!(
-            "artifact '{name}' not found"
-        )));
-    }
-    let meta = std::fs::metadata(&canonical_target)
-        .map_err(|_| ArtifactError::NotFound(format!("artifact '{name}' not found")))?;
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(&candidate)
+        .map_err(|err| match err.raw_os_error() {
+            Some(libc::ELOOP | libc::ENOENT | libc::ENOTDIR | libc::EISDIR) => {
+                ArtifactError::NotFound(format!("artifact '{name}' not found"))
+            }
+            _ if err.kind() == std::io::ErrorKind::NotFound => {
+                ArtifactError::NotFound(format!("artifact '{name}' not found"))
+            }
+            _ => ArtifactError::Io(format!("cannot open artifact: {err}")),
+        })?;
+    let meta = file
+        .metadata()
+        .map_err(|err| ArtifactError::Io(format!("cannot stat artifact: {err}")))?;
     if !meta.is_file() {
         return Err(ArtifactError::NotFound(format!(
             "artifact '{name}' not found"
@@ -101,7 +102,7 @@ pub fn resolve_artifact_path(
             max: MAX_ARTIFACT_BYTES,
         });
     }
-    Ok((canonical_target, meta.len()))
+    Ok((file, meta.len()))
 }
 
 #[derive(Default)]

@@ -575,10 +575,12 @@ fn prunes_oldest_benchmark_artifacts_and_validates_artifact_paths() {
         vec!["keep.json", "tetris-3.html", "tetris-4.html"]
     );
 
-    // Valid resolution returns canonical path and byte count.
-    let (resolved, bytes) = resolve_artifact_path(&art_dir, "tetris-4.html").unwrap();
+    // Valid open returns an open regular file descriptor and exact byte count.
+    let (mut file, bytes) = open_artifact_file(&art_dir, "tetris-4.html").unwrap();
     assert_eq!(bytes, 13);
-    assert!(resolved.ends_with("tetris-4.html"));
+    let mut contents = String::new();
+    std::io::Read::read_to_string(&mut file, &mut contents).unwrap();
+    assert_eq!(contents, "<html></html>");
 
     // Invalid names are rejected with InvalidName.
     for bad in [
@@ -594,32 +596,39 @@ fn prunes_oldest_benchmark_artifacts_and_validates_artifact_paths() {
     ] {
         assert!(
             matches!(
-                resolve_artifact_path(&art_dir, bad),
+                open_artifact_file(&art_dir, bad),
                 Err(ArtifactError::InvalidName(_))
             ),
             "expected InvalidName for {bad:?}"
         );
     }
 
-    // Symlink escape is rejected with NotFound.
+    // Non-regular files (directories) are rejected with NotFound.
+    std::fs::create_dir(art_dir.join("subdir.html")).unwrap();
+    assert!(matches!(
+        open_artifact_file(&art_dir, "subdir.html"),
+        Err(ArtifactError::NotFound(_))
+    ));
+
+    // Symlink escape is atomically rejected via O_NOFOLLOW with NotFound.
     let outside = dir.join("outside.txt");
     std::fs::write(&outside, "secret").unwrap();
     #[cfg(unix)]
     {
         std::os::unix::fs::symlink(&outside, art_dir.join("escape.html")).unwrap();
         assert!(matches!(
-            resolve_artifact_path(&art_dir, "escape.html"),
+            open_artifact_file(&art_dir, "escape.html"),
             Err(ArtifactError::NotFound(_))
         ));
     }
 
-    // Oversized file (> 32 MiB) is rejected with TooLarge.
+    // Oversized file (> 32 MiB) is rejected via fstat with TooLarge.
     let big = art_dir.join("huge.html");
     let f = std::fs::File::create(&big).unwrap();
     f.set_len(MAX_ARTIFACT_BYTES + 1).unwrap();
     drop(f);
     assert!(matches!(
-        resolve_artifact_path(&art_dir, "huge.html"),
+        open_artifact_file(&art_dir, "huge.html"),
         Err(ArtifactError::TooLarge { .. })
     ));
 

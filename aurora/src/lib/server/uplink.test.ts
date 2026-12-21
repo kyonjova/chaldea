@@ -132,3 +132,70 @@ test('proxyToUplink allowlist-forwards attachment and security headers when pres
 		else process.env.UPLINK_URL = origUrl;
 	}
 });
+
+test('proxyToUplink forwards Content-Length only when Content-Encoding is absent', async () => {
+	const origFetch = globalThis.fetch;
+	const origMock = process.env.AURORA_MOCK;
+	const origUrl = process.env.UPLINK_URL;
+	try {
+		delete process.env.AURORA_MOCK;
+		process.env.UPLINK_URL = 'http://192.0.2.10:7575';
+
+		const mkEvent = (path: string) =>
+			({
+				url: new URL(`http://aurora.local/api/${path}`),
+				request: new Request(`http://aurora.local/api/${path}`, { method: 'GET' })
+			}) as unknown as Parameters<typeof proxyToUplink>[0];
+
+		globalThis.fetch = (async () =>
+			new Response('plain payload', {
+				status: 200,
+				headers: {
+					'Content-Type': 'application/octet-stream',
+					'Content-Length': '13',
+					'Content-Disposition': 'attachment; filename="plain.txt"'
+				}
+			})) as unknown as typeof fetch;
+
+		const uncompressedRes = await proxyToUplink(
+			mkEvent('benchmark/artifacts/plain.txt'),
+			'benchmark/artifacts/plain.txt'
+		);
+		assert.equal(uncompressedRes.status, 200);
+		assert.equal(uncompressedRes.headers.get('content-length'), '13');
+		assert.equal(
+			uncompressedRes.headers.get('content-disposition'),
+			'attachment; filename="plain.txt"'
+		);
+
+		globalThis.fetch = (async () =>
+			new Response('decompressed payload from undici', {
+				status: 200,
+				headers: {
+					'Content-Type': 'application/octet-stream',
+					'Content-Encoding': 'gzip',
+					'Content-Length': '18',
+					'Content-Disposition': 'attachment; filename="compressed.txt"',
+					'X-Content-Type-Options': 'nosniff'
+				}
+			})) as unknown as typeof fetch;
+
+		const compressedRes = await proxyToUplink(
+			mkEvent('benchmark/artifacts/compressed.txt'),
+			'benchmark/artifacts/compressed.txt'
+		);
+		assert.equal(compressedRes.status, 200);
+		assert.equal(compressedRes.headers.get('content-length'), null);
+		assert.equal(
+			compressedRes.headers.get('content-disposition'),
+			'attachment; filename="compressed.txt"'
+		);
+		assert.equal(compressedRes.headers.get('x-content-type-options'), 'nosniff');
+	} finally {
+		globalThis.fetch = origFetch;
+		if (origMock === undefined) delete process.env.AURORA_MOCK;
+		else process.env.AURORA_MOCK = origMock;
+		if (origUrl === undefined) delete process.env.UPLINK_URL;
+		else process.env.UPLINK_URL = origUrl;
+	}
+});

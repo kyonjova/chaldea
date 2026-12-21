@@ -615,6 +615,10 @@ function normalizeGatewayHooksValue(
 				[...name].some((ch) => /\p{Cc}/u.test(ch))
 			) {
 				errors.push(`${prefix}: Name must be 1–64 characters without control characters`);
+			} else if (name.includes('#')) {
+				errors.push(
+					`${prefix}: Gateway hook name must not contain '#' (reserved for duplicate disambiguation)`
+				);
 			} else if (usedNames.has(name)) {
 				errors.push(`${prefix}: name "${name}" is duplicated or conflicts with a command hook`);
 			} else {
@@ -691,7 +695,7 @@ function normalizeGatewayHooksValue(
 				const trimmedOrig = item.original_name.trim();
 				if (trimmedOrig) {
 					if (
-						new TextEncoder().encode(trimmedOrig).length > 64 ||
+						new TextEncoder().encode(trimmedOrig).length > 72 ||
 						[...trimmedOrig].some((ch) => /\p{Cc}/u.test(ch))
 					) {
 						errors.push(`${prefix}: original_name is invalid`);

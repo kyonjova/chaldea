@@ -3,6 +3,7 @@
 	import { Lock, RefreshCw, RotateCw, Save } from '@lucide/svelte';
 	import { apiGet, apiPost } from '$lib/api';
 	import AlertBanner from '$lib/components/AlertBanner.svelte';
+	import { cluster } from '$lib/stores/cluster.svelte';
 	import type {
 		HealthResponse,
 		NotifyTestResponse,
@@ -145,8 +146,7 @@
 	let changedCount = $derived(form.changedCount);
 	let hasErrors = $derived(Object.keys(form.errors).length > 0);
 	let notifyDraftDirty = $derived(
-		Object.keys(changes).some((key) => key.startsWith('notify.')) ||
-			Boolean(clearSecrets['notify.ntfy_url']) ||
+		Boolean(clearSecrets['notify.ntfy_url']) ||
 			Boolean(clearSecrets['notify.token']) ||
 			String(draft['notify.ntfy_url'] ?? '').trim().length > 0 ||
 			String(draft['notify.token'] ?? '').trim().length > 0
@@ -213,6 +213,9 @@
 				`${busy.active_video_jobs} active video job${busy.active_video_jobs === 1 ? '' : 's'}`
 			);
 		}
+		if (busy.hotswap_active) {
+			parts.push('an active model hotswap');
+		}
 		return parts.length > 0 ? parts.join('; ') : 'active cluster work is in progress';
 	}
 
@@ -236,6 +239,7 @@
 				const offerNotifyTest = savedKeysSinceRestart.some((key) => key.startsWith('notify.'));
 				pendingRestart = false;
 				savedKeysSinceRestart = [];
+				void cluster.refreshAll();
 				await loadSettings();
 				if (destroyed) return;
 				postRestartNotice = {
