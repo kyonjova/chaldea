@@ -1381,3 +1381,126 @@ async fn last_crash_dismiss_enforces_scope_and_auto_clears_on_group_start() {
 
     ta.cleanup();
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn groups_endpoint_selects_sleep_state_strictly_from_selected_launch_id() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = temp_test_dir("same-name-sleep-select");
+    let ls_file = dir.join("ls.json");
+    let fake_flare = dir.join("fake-flare");
+    std::fs::write(
+        &fake_flare,
+        format!(
+            "#!/bin/sh\n\
+             if [ \"$1\" = \"orbit\" ] && [ \"$2\" = \"ls\" ]; then\n\
+               cat '{}'\n\
+               exit 0\n\
+             fi\n\
+             exit 1\n",
+            ls_file.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&fake_flare, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let make_ls = |a_sleeping: bool, a_level: Value, b_sleeping: bool, b_level: Value| {
+        json!({
+            "cluster": "sparks",
+            "saved": [
+                {
+                    "name": "glm53f",
+                    "model": "GLM-5.3-Flash",
+                    "url": "http://192.0.2.10:7777",
+                    "nodes": ["spark-0", "spark-1"]
+                }
+            ],
+            "nodes": [
+                {
+                    "name": "spark-0",
+                    "reachable": true,
+                    "groups": [
+                        {
+                            "id": "launch-b",
+                            "name": "glm53f",
+                            "rank": 0,
+                            "running": true,
+                            "sleeping": b_sleeping,
+                            "sleep_level": b_level,
+                            "uptime_seconds": 120
+                        },
+                        {
+                            "id": "launch-a",
+                            "name": "glm53f",
+                            "rank": 0,
+                            "running": true,
+                            "sleeping": a_sleeping,
+                            "sleep_level": a_level,
+                            "uptime_seconds": 60
+                        }
+                    ]
+                },
+                {
+                    "name": "spark-1",
+                    "reachable": true,
+                    "groups": [
+                        {
+                            "id": "launch-b",
+                            "name": "glm53f",
+                            "rank": 1,
+                            "running": true,
+                            "sleeping": b_sleeping,
+                            "sleep_level": b_level,
+                            "uptime_seconds": 120
+                        },
+                        {
+                            "id": "launch-a",
+                            "name": "glm53f",
+                            "rank": 1,
+                            "running": true,
+                            "sleeping": a_sleeping,
+                            "sleep_level": a_level,
+                            "uptime_seconds": 60
+                        }
+                    ]
+                }
+            ]
+        })
+    };
+
+    let ta = TestApp::builder("same-name-sleep-select")
+        .dir(dir.clone())
+        .flare(Flare::cli(fake_flare, Some("sparks".into()), Vec::new()))
+        .build();
+
+    // Case 1: selected launch (`launch-a`) is awake while sibling (`launch-b`) is sleeping level 2.
+    std::fs::write(
+        &ls_file,
+        serde_json::to_string(&make_ls(false, Value::Null, true, json!(2))).unwrap(),
+    )
+    .unwrap();
+    let (status, body) = get_json(&ta.router, "/api/groups", Some(&ta.key)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let launch = &body["groups"][0]["launch"];
+    assert_eq!(launch["id"], "launch-a", "{body}");
+    assert_eq!(launch["sleeping"], false, "{body}");
+    assert!(launch["sleep_level"].is_null(), "{body}");
+    assert_eq!(launch["ranks"].as_array().unwrap().len(), 2, "{body}");
+
+    // Case 2 (inverse): selected launch (`launch-a`) is sleeping level 2 while sibling (`launch-b`) is awake.
+    std::fs::write(
+        &ls_file,
+        serde_json::to_string(&make_ls(true, json!(2), false, Value::Null)).unwrap(),
+    )
+    .unwrap();
+    *ta.app.ls.lock().await = None;
+    let (status, body) = get_json(&ta.router, "/api/groups", Some(&ta.key)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let launch = &body["groups"][0]["launch"];
+    assert_eq!(launch["id"], "launch-a", "{body}");
+    assert_eq!(launch["sleeping"], true, "{body}");
+    assert_eq!(launch["sleep_level"], 2, "{body}");
+    assert_eq!(launch["ranks"].as_array().unwrap().len(), 2, "{body}");
+
+    ta.cleanup();
+}

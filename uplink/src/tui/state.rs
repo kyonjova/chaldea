@@ -885,6 +885,7 @@ pub fn demo_state() -> ClusterState {
                 engram: None,
                 kv_codec: None,
                 diffusion: None,
+                request_metrics: None,
             }),
         },
     );

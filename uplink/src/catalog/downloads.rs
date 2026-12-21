@@ -56,7 +56,20 @@ impl CatalogState {
                 "[chaldea] interrupted: Uplink restarted before download completed",
             ),
             ignition: ignition_runner::IgnitionState::open(state_directory),
+            #[cfg(test)]
+            hf_probe_override: Mutex::new(None),
         }
+    }
+
+    #[cfg(test)]
+    pub fn set_hf_probe_for_test(
+        &self,
+        hook: impl Fn(&str, Option<&str>) -> ignition::HfProbeSummary + Send + Sync + 'static,
+    ) {
+        *self
+            .hf_probe_override
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(hook));
     }
 
     /// Reconcile any active download or Ignition job as interrupted right before Uplink shuts down.

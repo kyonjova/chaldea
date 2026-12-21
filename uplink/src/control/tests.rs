@@ -702,3 +702,120 @@ fn sleep_level_parses_auto_and_explicit_overrides() {
     assert_eq!(SleepLevel::Level1.resolve(true), 1);
     assert_eq!(SleepLevel::Level2.resolve(false), 2);
 }
+
+#[test]
+fn build_orbit_run_validates_deduplicates_and_emits_core_parameters() {
+    let spec = OrbitRunSpec {
+        core: "org/model@gb10".into(),
+        core_parameters: vec![
+            CoreParameterSpec {
+                name: " temperature_scale ".into(),
+                value: 0.75,
+            },
+            CoreParameterSpec {
+                name: "layer_0.alpha-1".into(),
+                value: -1.5,
+            },
+            CoreParameterSpec {
+                name: "temperature_scale".into(),
+                value: 1.25,
+            },
+            CoreParameterSpec {
+                name: "_zero".into(),
+                value: -0.0,
+            },
+        ],
+        ..OrbitRunSpec::default()
+    };
+    let built = build_orbit_run(&spec, None, &TopologyConfig::default()).unwrap();
+    // Sorted deterministically by name, last-wins deduplicated.
+    let pairs: Vec<(&str, &str)> = built
+        .args
+        .windows(2)
+        .filter(|w| w[0] == "--core-parameter")
+        .map(|w| (w[0].as_str(), w[1].as_str()))
+        .collect();
+    assert_eq!(
+        pairs,
+        vec![
+            ("--core-parameter", "_zero=0"),
+            ("--core-parameter", "layer_0.alpha-1=-1.5"),
+            ("--core-parameter", "temperature_scale=1.25"),
+        ]
+    );
+
+    // Invalid names rejected.
+    let too_long = "a".repeat(65);
+    for bad_name in [
+        "",
+        "   ",
+        "-leading",
+        ".leading_dot",
+        "bad=eq",
+        "bad space",
+        "bad;semi",
+        "bad/slash",
+        "bad\nctrl",
+        too_long.as_str(),
+    ] {
+        let bad = OrbitRunSpec {
+            core: "org/model@gb10".into(),
+            core_parameters: vec![CoreParameterSpec {
+                name: bad_name.into(),
+                value: 1.0,
+            }],
+            ..OrbitRunSpec::default()
+        };
+        assert!(
+            build_orbit_run(&bad, None, &TopologyConfig::default()).is_err(),
+            "expected invalid core_parameter name '{bad_name}' to be rejected"
+        );
+    }
+
+    // Non-finite and FP32-overflowing values rejected.
+    for bad_val in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, 1e39, -1e39] {
+        let bad = OrbitRunSpec {
+            core: "org/model@gb10".into(),
+            core_parameters: vec![CoreParameterSpec {
+                name: "valid_name".into(),
+                value: bad_val,
+            }],
+            ..OrbitRunSpec::default()
+        };
+        assert!(
+            build_orbit_run(&bad, None, &TopologyConfig::default()).is_err(),
+            "expected invalid core_parameter value '{bad_val}' to be rejected"
+        );
+    }
+
+    // >64 entries rejected; 64 entries accepted.
+    let ok_64 = OrbitRunSpec {
+        core: "org/model@gb10".into(),
+        core_parameters: (0..64)
+            .map(|i| CoreParameterSpec {
+                name: format!("p_{i}"),
+                value: i as f64,
+            })
+            .collect(),
+        ..OrbitRunSpec::default()
+    };
+    assert!(build_orbit_run(&ok_64, None, &TopologyConfig::default()).is_ok());
+
+    let too_many = OrbitRunSpec {
+        core: "org/model@gb10".into(),
+        core_parameters: (0..65)
+            .map(|i| CoreParameterSpec {
+                name: format!("p_{i}"),
+                value: i as f64,
+            })
+            .collect(),
+        ..OrbitRunSpec::default()
+    };
+    assert!(build_orbit_run(&too_many, None, &TopologyConfig::default()).is_err());
+
+    // `deny_unknown_fields` enforced on wire deserialization.
+    assert!(
+        serde_json::from_str::<CoreParameterSpec>(r#"{"name":"a","value":1.0,"extra":true}"#)
+            .is_err()
+    );
+}

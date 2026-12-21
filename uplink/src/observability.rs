@@ -792,6 +792,59 @@ fn json_f64(v: &Value) -> Option<f64> {
     v.as_f64().filter(|n| n.is_finite())
 }
 
+struct RequestHistogramPromSpec {
+    field: &'static str,
+    count_name: &'static str,
+    sum_name: &'static str,
+    p50_name: &'static str,
+    p95_name: &'static str,
+    p99_name: &'static str,
+    count_help: &'static str,
+    sum_help: &'static str,
+    p50_help: &'static str,
+    p95_help: &'static str,
+    p99_help: &'static str,
+}
+
+macro_rules! request_hist_spec {
+    ($field:literal, $desc:literal) => {
+        RequestHistogramPromSpec {
+            field: $field,
+            count_name: concat!("chaldea_flare_request_", $field, "_count"),
+            sum_name: concat!("chaldea_flare_request_", $field, "_sum"),
+            p50_name: concat!("chaldea_flare_request_", $field, "_p50"),
+            p95_name: concat!("chaldea_flare_request_", $field, "_p95"),
+            p99_name: concat!("chaldea_flare_request_", $field, "_p99"),
+            count_help: concat!("Total observations for Flare request ", $desc, "."),
+            sum_help: concat!("Cumulative sum for Flare request ", $desc, "."),
+            p50_help: concat!("Estimated p50 quantile for Flare request ", $desc, "."),
+            p95_help: concat!("Estimated p95 quantile for Flare request ", $desc, "."),
+            p99_help: concat!("Estimated p99 quantile for Flare request ", $desc, "."),
+        }
+    };
+}
+
+const REQUEST_HISTOGRAM_SPECS: &[RequestHistogramPromSpec] = &[
+    request_hist_spec!("queue_seconds", "queue duration in seconds"),
+    request_hist_spec!("prefill_seconds", "prefill duration in seconds"),
+    request_hist_spec!("decode_seconds", "decode duration in seconds"),
+    request_hist_spec!("inference_seconds", "inference duration in seconds"),
+    request_hist_spec!("e2e_seconds", "end-to-end duration in seconds"),
+    request_hist_spec!("ttft_seconds", "time to first token in seconds"),
+    request_hist_spec!("tpot_seconds", "time per output token in seconds"),
+    request_hist_spec!("itl_seconds", "inter-token latency in seconds"),
+    request_hist_spec!("prompt_tokens", "prompt token count"),
+    request_hist_spec!("prefill_computed_tokens", "computed prefill token count"),
+    request_hist_spec!("generated_tokens", "generated token count"),
+    request_hist_spec!("max_tokens", "requested max_tokens limit"),
+    request_hist_spec!("preemptions", "KV preemption count"),
+    request_hist_spec!("choices", "requested choice count"),
+    request_hist_spec!(
+        "max_choice_generated_tokens",
+        "max generated tokens across choices"
+    ),
+];
+
 /// Render live cluster GPU, memory, host, RDMA (including hardware error counters), inference,
 /// KV cache, MTP, Engram, and UPS telemetry in Prometheus 0.0.4 text exposition format.
 ///
@@ -1378,6 +1431,83 @@ pub fn render_cluster_prometheus(live: &Value, ups: Option<&Value>, stream_alive
                         v,
                     );
                 }
+                if let Some(rm) = detail.get("request_metrics").and_then(Value::as_object) {
+                    for spec in REQUEST_HISTOGRAM_SPECS {
+                        if let Some(hist) = rm.get(spec.field).and_then(Value::as_object)
+                            && let Some(count) = hist.get("count").and_then(json_f64)
+                            && count > 0.0
+                        {
+                            b.counter(spec.count_name, spec.count_help, &lifecycle_lbl, count);
+                            if let Some(sum) = hist.get("sum").and_then(json_f64) {
+                                b.counter(spec.sum_name, spec.sum_help, &lifecycle_lbl, sum);
+                            }
+                            if let Some(p50) = hist.get("p50").and_then(json_f64) {
+                                b.gauge(spec.p50_name, spec.p50_help, &lifecycle_lbl, p50);
+                            }
+                            if let Some(p95) = hist.get("p95").and_then(json_f64) {
+                                b.gauge(spec.p95_name, spec.p95_help, &lifecycle_lbl, p95);
+                            }
+                            if let Some(p99) = hist.get("p99").and_then(json_f64) {
+                                b.gauge(spec.p99_name, spec.p99_help, &lifecycle_lbl, p99);
+                            }
+                        }
+                    }
+                    if let Some(v) = rm.get("output_limited_total").and_then(json_f64) {
+                        b.counter(
+                            "chaldea_flare_requests_output_limited_total",
+                            "Total requests stopped due to hitting max_tokens output limit.",
+                            &lifecycle_lbl,
+                            v,
+                        );
+                    }
+                    if let Some(v) = rm.get("cache_lookup_tokens_total").and_then(json_f64) {
+                        b.counter(
+                            "chaldea_flare_cache_lookup_tokens_total",
+                            "Total prompt tokens checked against the prefix KV cache.",
+                            &lifecycle_lbl,
+                            v,
+                        );
+                    }
+                    if let Some(v) = rm.get("cache_reused_tokens_total").and_then(json_f64) {
+                        b.counter(
+                            "chaldea_flare_cache_reused_tokens_total",
+                            "Total prompt tokens reused from the prefix KV cache.",
+                            &lifecycle_lbl,
+                            v,
+                        );
+                    }
+                    if let Some(v) = rm.get("prefix_cache_token_hit_rate").and_then(json_f64) {
+                        b.gauge(
+                            "chaldea_flare_prefix_cache_token_hit_rate",
+                            "Cumulative prefix KV cache token hit ratio (reused / lookup, 0..1).",
+                            &lifecycle_lbl,
+                            v,
+                        );
+                    }
+                    if let Some(v) = rm.get("parked_requests").and_then(json_f64) {
+                        b.gauge(
+                            "chaldea_flare_parked_requests",
+                            "Requests currently parked waiting for KV cache readmission.",
+                            &lifecycle_lbl,
+                            v,
+                        );
+                    }
+                    if let Some(rejs) = rm.get("admission_rejections").and_then(Value::as_object) {
+                        for (reason, raw) in rejs {
+                            if let Some(v) = json_f64(raw)
+                                && v >= 0.0
+                            {
+                                let rlbl = [("group", gname), ("reason", reason.as_str())];
+                                b.counter(
+                                    "chaldea_flare_admission_rejections_total",
+                                    "Total request admission rejections by reason.",
+                                    &rlbl,
+                                    v,
+                                );
+                            }
+                        }
+                    }
+                }
             }
         }
     }
@@ -1885,5 +2015,76 @@ mod tests {
             text.contains("chaldea_cluster_gpu_clock_sm_mhz{node=\"spark-0\",gpu=\"0\"} 2415\n"),
             "expected real Store GpuReading.clock_mhz to render in Prometheus:\n{text}"
         );
+    }
+
+    #[test]
+    fn cluster_prometheus_exports_v077_request_metrics_and_omits_zero_count_histograms() {
+        let live = json!({
+            "cluster": "sparks",
+            "at": 1_700_000_000_000u64,
+            "nodes": {},
+            "groups": {
+                "qwen38": {
+                    "running": true,
+                    "serving": true,
+                    "model": "Qwen3.8-Flash",
+                    "detail": {
+                        "request_metrics": {
+                            "ttft_seconds": {
+                                "count": 10,
+                                "sum": 3.5,
+                                "mean": 0.35,
+                                "p50": 0.3,
+                                "p95": 0.875,
+                                "p99": 0.98
+                            },
+                            "queue_seconds": {
+                                "count": 0,
+                                "sum": 0.0
+                            },
+                            "prompt_tokens": {
+                                "count": 10,
+                                "sum": 20000.0,
+                                "p50": 1500.0
+                            },
+                            "output_limited_total": 3,
+                            "cache_lookup_tokens_total": 10000,
+                            "cache_reused_tokens_total": 7500,
+                            "prefix_cache_token_hit_rate": 0.75,
+                            "parked_requests": 2,
+                            "admission_rejections": {
+                                "http_slots": 4,
+                                "request_queue": 1
+                            },
+                            "admission_rejections_total": 5
+                        }
+                    }
+                }
+            }
+        });
+        let text = render_cluster_prometheus(&live, None, true);
+        assert!(text.contains("chaldea_flare_request_ttft_seconds_count{group=\"qwen38\"} 10\n"));
+        assert!(text.contains("chaldea_flare_request_ttft_seconds_sum{group=\"qwen38\"} 3.5\n"));
+        assert!(text.contains("chaldea_flare_request_ttft_seconds_p50{group=\"qwen38\"} 0.3\n"));
+        assert!(text.contains("chaldea_flare_request_ttft_seconds_p95{group=\"qwen38\"} 0.875\n"));
+        assert!(text.contains("chaldea_flare_request_ttft_seconds_p99{group=\"qwen38\"} 0.98\n"));
+        assert!(text.contains("chaldea_flare_request_prompt_tokens_count{group=\"qwen38\"} 10\n"));
+        assert!(text.contains("chaldea_flare_request_prompt_tokens_p50{group=\"qwen38\"} 1500\n"));
+        assert!(!text.contains("chaldea_flare_request_prompt_tokens_p95"));
+        // Zero-count histogram omitted.
+        assert!(!text.contains("chaldea_flare_request_queue_seconds_count"));
+        assert!(text.contains("chaldea_flare_requests_output_limited_total{group=\"qwen38\"} 3\n"));
+        assert!(text.contains("chaldea_flare_cache_lookup_tokens_total{group=\"qwen38\"} 10000\n"));
+        assert!(text.contains("chaldea_flare_cache_reused_tokens_total{group=\"qwen38\"} 7500\n"));
+        assert!(
+            text.contains("chaldea_flare_prefix_cache_token_hit_rate{group=\"qwen38\"} 0.75\n")
+        );
+        assert!(text.contains("chaldea_flare_parked_requests{group=\"qwen38\"} 2\n"));
+        assert!(text.contains(
+            "chaldea_flare_admission_rejections_total{group=\"qwen38\",reason=\"http_slots\"} 4\n"
+        ));
+        assert!(text.contains(
+            "chaldea_flare_admission_rejections_total{group=\"qwen38\",reason=\"request_queue\"} 1\n"
+        ));
     }
 }

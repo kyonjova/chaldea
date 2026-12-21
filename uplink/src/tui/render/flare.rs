@@ -786,6 +786,106 @@ fn push_flare_diffusion_row(
     body.push(row);
 }
 
+fn fmt_latency_sec(s: f64) -> String {
+    if s < 0.1 {
+        format!("{:.1}ms", s * 1000.0)
+    } else if s < 1.0 {
+        format!("{:.0}ms", s * 1000.0)
+    } else {
+        format!("{s:.2}s")
+    }
+}
+
+fn push_flare_request_metrics_row(
+    t: &Theme,
+    rm: &crate::prom::RequestMetricsDetail,
+    inner_w: usize,
+    body: &mut Vec<String>,
+) {
+    let mut parts: Vec<String> = Vec::new();
+    if let Some(ttft) = rm.ttft_seconds.as_ref()
+        && let Some(p50) = ttft.p50
+    {
+        let p95_tail = ttft
+            .p95
+            .map(|p95| format!("/{}", fmt_latency_sec(p95)))
+            .unwrap_or_default();
+        parts.push(format!(
+            "{}TTFT{} {}{}{}{p95_tail}{}",
+            fg(t.muted),
+            RESET,
+            fg(t.ok),
+            BOLD,
+            fmt_latency_sec(p50),
+            RESET
+        ));
+    }
+    if let Some(tpot) = rm.tpot_seconds.as_ref()
+        && let Some(p50) = tpot.p50
+    {
+        parts.push(format!(
+            "{}TPOT{} {}{}{}{}",
+            fg(t.muted),
+            RESET,
+            fg(t.text),
+            BOLD,
+            fmt_latency_sec(p50),
+            RESET
+        ));
+    }
+    if let Some(hit) = rm
+        .prefix_cache_live_token_hit_rate
+        .or(rm.prefix_cache_token_hit_rate)
+    {
+        let hit_col = if hit >= 0.5 { t.ok } else { t.subtext };
+        parts.push(format!(
+            "{}tok hit{} {}{}{:.1}%{}",
+            fg(t.muted),
+            RESET,
+            fg(hit_col),
+            BOLD,
+            hit * 100.0,
+            RESET
+        ));
+    }
+    if rm.parked_requests > 0 {
+        parts.push(format!(
+            "{}{}parked {}{}",
+            fg(t.amber),
+            BOLD,
+            rm.parked_requests,
+            RESET
+        ));
+    }
+    if rm.admission_rejections_total > 0 {
+        parts.push(format!(
+            "{}{}rej {}{}",
+            fg(t.crimson),
+            BOLD,
+            rm.admission_rejections_total,
+            RESET
+        ));
+    }
+    if parts.is_empty() {
+        return;
+    }
+    let sep = format!(" {}·{} ", fg(t.sep), RESET);
+    let mut row = format!("{}{}LAT  {} ", fg(t.subtext), BOLD, RESET);
+    let mut first = true;
+    for bit in parts {
+        let cand = if first {
+            format!("{row}{bit}")
+        } else {
+            format!("{row}{sep}{bit}")
+        };
+        if first || visible_len(&cand) <= inner_w {
+            row = cand;
+            first = false;
+        }
+    }
+    body.push(row);
+}
+
 fn push_flare_host_cache_row(t: &Theme, d: &crate::prom::FlareDetail, body: &mut Vec<String>) {
     if !(d.host_cache_mem_bytes > 0
         || d.host_cache_disk_bytes > 0
@@ -1246,8 +1346,11 @@ fn render_active_flare_card(
         push_flare_diffusion_row(t, d, inner_w, is_pure_diffusion, is_pure_video, &mut body);
     }
 
-    // 4. Optional DRAM/NVMe host cache row + 4b. Dynamic Engram / PLE telemetry
+    // 4. Optional request histograms/pressure, DRAM/NVMe host cache, KV pages, process & Engram
     if let Some(d) = detail {
+        if let Some(rm) = d.request_metrics.as_ref() {
+            push_flare_request_metrics_row(t, rm, inner_w, &mut body);
+        }
         push_flare_host_cache_row(t, d, &mut body);
         push_flare_kv_pages_row(t, d, &mut body);
         push_flare_process_row(t, d, &mut body);

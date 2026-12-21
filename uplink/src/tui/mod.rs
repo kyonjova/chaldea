@@ -1424,4 +1424,98 @@ mod tests {
             "pure video must suppress KV bar: {plain_vid}"
         );
     }
+
+    #[test]
+    fn flare_card_deserializes_and_renders_v077_request_metrics_summary() {
+        let mut st = demo_state();
+        let payload = json!({
+            "cluster": "sparks",
+            "groups": {
+                "glm53f": {
+                    "launch": "glm53f-20261203T220000Z-6014",
+                    "model": "GLM-5.3-Flash",
+                    "running": true,
+                    "serving": true,
+                    "latest": {
+                        "prefill_tps": 1200.0,
+                        "generation_tps": 78.4,
+                        "active": 2,
+                        "pending": 0,
+                        "completed": 64,
+                        "failed": 0,
+                        "kv_total_tokens": 1_000_000,
+                        "kv_free_tokens": 400_000,
+                        "kv_cached_tokens": 200_000
+                    },
+                    "detail": {
+                        "url": "http://spark-0:7777",
+                        "model": { "id": "GLM-5.3-Flash" },
+                        "max_concurrency": 8,
+                        "cancelled": 0,
+                        "tps_1m": 71.2,
+                        "checkpoints": 12,
+                        "host_cache_mem_bytes": 0,
+                        "host_cache_disk_bytes": 0,
+                        "host_cache_in_bps": 0.0,
+                        "host_cache_out_bps": 0.0,
+                        "mtp_depths": [],
+                        "draft_rounds": 0,
+                        "graphs": [],
+                        "request_metrics": {
+                            "ttft_seconds": { "count": 10, "sum": 3.0, "p50": 0.24, "p95": 0.61 },
+                            "tpot_seconds": { "count": 10, "sum": 0.15, "p50": 0.015 },
+                            "output_limited_total": 1,
+                            "cache_lookup_tokens_total": 10000,
+                            "cache_reused_tokens_total": 8250,
+                            "prefix_cache_token_hit_rate": 0.825,
+                            "parked_requests": 2,
+                            "admission_rejections": { "http_slots": 3 },
+                            "admission_rejections_total": 3
+                        }
+                    }
+                }
+            }
+        });
+        st.apply_live(&payload);
+        let rm = st
+            .groups
+            .get("glm53f")
+            .and_then(|g| g.detail.as_ref())
+            .and_then(|d| d.request_metrics.as_ref())
+            .expect("deserialized request_metrics");
+        assert_eq!(rm.parked_requests, 2);
+        assert_eq!(rm.admission_rejections_total, 3);
+
+        let theme = find_theme("obsidian").unwrap();
+        let ctx = RenderCtx {
+            theme,
+            caps: CapStyle::Round,
+            state: &st,
+            logs: None,
+            modal: None,
+            toast: None,
+            paused: false,
+            now_s: 10.0,
+        };
+        let frame = render_frame(&ctx, 140, 34)
+            .replace("\x1b[H", "")
+            .replace("\x1b[J", "");
+        assert_eq!(frame.lines().count(), 34);
+        for ln in frame.lines() {
+            assert_eq!(ui::visible_len(ln), 140);
+        }
+        let plain = strip_ansi(&frame);
+        assert!(plain.contains("LAT  "), "missing LAT row: {plain}");
+        assert!(
+            plain.contains("TTFT 240ms/610ms"),
+            "missing TTFT p50/p95: {plain}"
+        );
+        assert!(plain.contains("TPOT 15.0ms"), "missing TPOT p50: {plain}");
+        assert!(
+            plain.contains("tok hit 82.5%"),
+            "missing prefix cache token hit%: {plain}"
+        );
+        assert!(plain.contains("parked 2"), "missing parked count: {plain}");
+        assert!(plain.contains("rej 3"), "missing rejections count: {plain}");
+    }
 }

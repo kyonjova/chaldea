@@ -650,11 +650,17 @@ impl<J: TrackedJob> PersistedJobSlot<J> {
     }
 }
 
+#[cfg(test)]
+pub(super) type HfProbeHook =
+    Arc<dyn Fn(&str, Option<&str>) -> ignition::HfProbeSummary + Send + Sync>;
+
 pub struct CatalogState {
     pub(super) cache: tokio::sync::Mutex<Option<CachedFetch>>,
     pub(super) core_cache: tokio::sync::Mutex<Option<CachedCoreCatalog>>,
     pub(super) downloads: PersistedJobSlot<DownloadJob>,
     pub ignition: ignition_runner::IgnitionState,
+    #[cfg(test)]
+    pub(super) hf_probe_override: Mutex<Option<HfProbeHook>>,
 }
 
 impl Default for CatalogState {
@@ -668,6 +674,8 @@ impl Default for CatalogState {
                 MAX_HISTORY,
             ),
             ignition: ignition_runner::IgnitionState::default(),
+            #[cfg(test)]
+            hf_probe_override: Mutex::new(None),
         }
     }
 }
