@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import type { RequestEvent } from '@sveltejs/kit';
-import { handleMockApi, resetMockForTests } from './mock.ts';
+import { handleMockApi, resetMockForTests, setMockCrashForTests } from './mock.ts';
 import auroraPackage from '../../../package.json' with { type: 'json' };
 
 test.beforeEach(() => resetMockForTests());
@@ -541,4 +541,331 @@ test('mock doctor includes read-only fabric checks when fabric mode is requested
 	);
 	const empty = (await emptyRes.json()) as { checks: { name: string; status: string }[] };
 	assert.ok(empty.checks.some((check) => check.name === 'fabric' && check.status === 'warn'));
+});
+
+test('mock health and ready expose instance_id and POST /api/system/restart gates busy work and rotates instance_id', async () => {
+	const healthBefore = (await (
+		await handleMockApi(fakeEvent('GET', 'health'), 'health')
+	).json()) as { healthy: boolean; instance_id?: string };
+	const readyBefore = (await (await handleMockApi(fakeEvent('GET', 'ready'), 'ready')).json()) as {
+		healthy: boolean;
+		instance_id?: string;
+	};
+	assert.equal(healthBefore.healthy, true);
+	assert.ok(healthBefore.instance_id);
+	assert.equal(readyBefore.instance_id, healthBefore.instance_id);
+
+	// Unknown field rejected with 400.
+	const badReq = await handleMockApi(
+		fakeEvent('POST', 'system/restart', { bogus: true }),
+		'system/restart'
+	);
+	assert.equal(badReq.status, 400);
+
+	// Busy benchmark blocks non-forced restart with 409 + busy payload.
+	const benchStart = await handleMockApi(
+		fakeEvent('POST', 'benchmark', { suites: ['smoke'] }),
+		'benchmark'
+	);
+	assert.equal(benchStart.status, 202);
+	const busyRestart = await handleMockApi(
+		fakeEvent('POST', 'system/restart', { force: false }),
+		'system/restart'
+	);
+	assert.equal(busyRestart.status, 409);
+	const busyBody = (await busyRestart.json()) as {
+		error: string;
+		busy: {
+			lease: { owner: string; reason: string } | null;
+			active_streams: number;
+			active_video_jobs: number;
+		};
+	};
+	assert.equal(busyBody.busy.lease?.owner, 'benchmark');
+	assert.equal(busyBody.busy.active_video_jobs, 0);
+
+	// Forced restart succeeds with 202 and rotates instance_id.
+	const forced = await handleMockApi(
+		fakeEvent('POST', 'system/restart', { force: true }),
+		'system/restart'
+	);
+	assert.equal(forced.status, 202);
+	const forcedBody = (await forced.json()) as {
+		ok: boolean;
+		mode: string;
+		previous_instance_id: string;
+	};
+	assert.equal(forcedBody.ok, true);
+	assert.equal(forcedBody.previous_instance_id, healthBefore.instance_id);
+
+	const healthAfter = (await (
+		await handleMockApi(fakeEvent('GET', 'health'), 'health')
+	).json()) as { instance_id?: string };
+	assert.ok(healthAfter.instance_id);
+	assert.notEqual(healthAfter.instance_id, healthBefore.instance_id);
+
+	// Cancel background mock benchmark so no timer lingers.
+	await handleMockApi(fakeEvent('POST', 'benchmark/cancel', {}), 'benchmark/cancel');
+});
+
+test('mock POST /api/settings/notify/test supports draft, saved, and runtime sources and validates URLs', async () => {
+	// Saved source succeeds using seeded DEMO_SETTINGS URL (redacted).
+	const savedRes = await handleMockApi(
+		fakeEvent('POST', 'settings/notify/test', { source: 'saved' }),
+		'settings/notify/test'
+	);
+	assert.equal(savedRes.status, 200);
+	const savedBody = (await savedRes.json()) as {
+		ok: boolean;
+		source: string;
+		ntfy_url: string;
+		latency_ms: number;
+	};
+	assert.equal(savedBody.ok, true);
+	assert.equal(savedBody.source, 'saved');
+	assert.equal(savedBody.ntfy_url, 'http://192.0.2.10:8080/<redacted>');
+	assert.ok(savedBody.latency_ms > 0);
+
+	// Draft source overrides URL without mutating saved settings.
+	const draftRes = await handleMockApi(
+		fakeEvent('POST', 'settings/notify/test', {
+			source: 'draft',
+			ntfy_url: 'https://198.51.100.50/secret-topic',
+			token: 'tk_draft'
+		}),
+		'settings/notify/test'
+	);
+	assert.equal(draftRes.status, 200);
+	const draftBody = (await draftRes.json()) as { source: string; ntfy_url: string };
+	assert.equal(draftBody.source, 'draft');
+	assert.equal(draftBody.ntfy_url, 'https://198.51.100.50/<redacted>');
+
+	// Invalid draft URL rejected with 400.
+	const badUrl = await handleMockApi(
+		fakeEvent('POST', 'settings/notify/test', {
+			source: 'draft',
+			ntfy_url: 'ftp://198.51.100.50/topic'
+		}),
+		'settings/notify/test'
+	);
+	assert.equal(badUrl.status, 400);
+
+	// Clearing URL in draft returns 404.
+	const clearedDraft = await handleMockApi(
+		fakeEvent('POST', 'settings/notify/test', { source: 'draft', ntfy_url: '' }),
+		'settings/notify/test'
+	);
+	assert.equal(clearedDraft.status, 404);
+
+	// Saving a new URL updates 'saved' immediately, while 'runtime' reflects it only after restart.
+	const saveNew = await handleMockApi(
+		fakeEvent('POST', 'settings', {
+			changes: { 'notify.ntfy_url': 'https://203.0.113.5/new-topic' }
+		}),
+		'settings'
+	);
+	assert.equal(saveNew.status, 200);
+	const runtimeBeforeRestart = (await (
+		await handleMockApi(
+			fakeEvent('POST', 'settings/notify/test', { source: 'runtime' }),
+			'settings/notify/test'
+		)
+	).json()) as { ntfy_url: string };
+	assert.equal(runtimeBeforeRestart.ntfy_url, 'http://192.0.2.10:8080/<redacted>');
+
+	await handleMockApi(fakeEvent('POST', 'system/restart', { force: true }), 'system/restart');
+	const runtimeAfterRestart = (await (
+		await handleMockApi(
+			fakeEvent('POST', 'settings/notify/test', { source: 'runtime' }),
+			'settings/notify/test'
+		)
+	).json()) as { ntfy_url: string };
+	assert.equal(runtimeAfterRestart.ntfy_url, 'https://203.0.113.5/<redacted>');
+});
+
+test('mock settings gateway_hooks preserves readonly command hooks and env headers, and supports astrolabe fields', async () => {
+	const initialRes = await handleMockApi(fakeEvent('GET', 'settings'), 'settings');
+	assert.equal(initialRes.status, 200);
+	const initial = (await initialRes.json()) as {
+		groups: {
+			name: string;
+			fields: { key: string; kind: string; value: unknown }[];
+		}[];
+	};
+	const hooksGroup = initial.groups.find((g) => g.name === 'Gateway Hooks');
+	const hooksField = hooksGroup?.fields.find((f) => f.key === 'gateway_hooks');
+	assert.equal(hooksField?.kind, 'gateway_hooks');
+	const initialHooks = hooksField?.value as {
+		name: string;
+		kind: string;
+		readonly: boolean;
+		header_envs: string[];
+		token_env: string | null;
+	}[];
+	assert.ok(
+		initialHooks.some(
+			(h) => h.name === 'bifrost-refresh' && h.header_envs.includes('Authorization')
+		)
+	);
+	assert.ok(
+		initialHooks.some((h) => h.name === 'local-sync' && h.kind === 'command' && h.readonly)
+	);
+
+	// Rejects forbidden command/env fields on HTTP POST /api/settings.
+	const badHook = await handleMockApi(
+		fakeEvent('POST', 'settings', {
+			changes: {
+				gateway_hooks: [{ name: 'evil', url: 'http://192.0.2.10:8080/x', command: ['/bin/sh'] }]
+			}
+		}),
+		'settings'
+	);
+	assert.equal(badHook.status, 400);
+
+	// Rejects name collision with preserved readonly command hook.
+	const collideCmd = await handleMockApi(
+		fakeEvent('POST', 'settings', {
+			changes: {
+				gateway_hooks: [{ name: 'local-sync', url: 'http://192.0.2.10:8080/x' }]
+			}
+		}),
+		'settings'
+	);
+	assert.equal(collideCmd.status, 400);
+
+	// Valid webhook update + rename preserves header_envs, sets has_token, and keeps readonly command hook.
+	const updateRes = await handleMockApi(
+		fakeEvent('POST', 'settings', {
+			changes: {
+				gateway_hooks: [
+					{
+						original_name: 'bifrost-refresh',
+						name: 'bifrost-v2',
+						enabled: true,
+						url: 'http://192.0.2.23:8080/v2/refresh',
+						method: 'PUT',
+						payload: 'empty',
+						timeout_seconds: 20,
+						token: 'inline-secret'
+					}
+				],
+				'astrolabe.output_dir': '/var/lib/chaldea/artifacts',
+				'astrolabe.timeout_seconds': 2400
+			}
+		}),
+		'settings'
+	);
+	assert.equal(updateRes.status, 200);
+	const updated = (await updateRes.json()) as {
+		changed_keys: string[];
+		settings: {
+			groups: { name: string; fields: { key: string; value: unknown }[] }[];
+		};
+	};
+	assert.deepEqual(updated.changed_keys, [
+		'astrolabe.output_dir',
+		'astrolabe.timeout_seconds',
+		'gateway_hooks'
+	]);
+	const afterHooks = updated.settings.groups
+		.find((g) => g.name === 'Gateway Hooks')
+		?.fields.find((f) => f.key === 'gateway_hooks')?.value as {
+		name: string;
+		kind: string;
+		readonly: boolean;
+		has_token: boolean;
+		header_envs: string[];
+	}[];
+	const bifrost = afterHooks.find((h) => h.name === 'bifrost-v2');
+	assert.ok(bifrost);
+	assert.equal(bifrost.has_token, true);
+	assert.deepEqual(bifrost.header_envs, ['Authorization']);
+	assert.ok(afterHooks.some((h) => h.name === 'local-sync' && h.kind === 'command' && h.readonly));
+
+	const astrolabeFields = updated.settings.groups.find(
+		(g) => g.name === 'Astrolabe Benchmarks'
+	)?.fields;
+	assert.equal(
+		astrolabeFields?.find((f) => f.key === 'astrolabe.output_dir')?.value,
+		'/var/lib/chaldea/artifacts'
+	);
+	assert.equal(astrolabeFields?.find((f) => f.key === 'astrolabe.timeout_seconds')?.value, 2400);
+});
+
+test('mock benchmark artifacts download serves sandbox headers, rejects traversal, and history includes timings', async () => {
+	const benchRes = await handleMockApi(fakeEvent('GET', 'benchmark'), 'benchmark');
+	assert.equal(benchRes.status, 200);
+	const bench = (await benchRes.json()) as {
+		history: {
+			artifacts?: { name: string; kind: string; bytes: number }[];
+			parsed?: { timings?: { samples: number; prompt_ms_p50?: number } | null } | null;
+		}[];
+	};
+	assert.ok(bench.history[0].artifacts && bench.history[0].artifacts.length > 0);
+	assert.equal(bench.history[0].artifacts[0].name, 'tetris-ds41f.html');
+	assert.ok((bench.history[0].parsed?.timings?.samples ?? 0) > 0);
+
+	const artRes = await handleMockApi(
+		fakeEvent('GET', 'benchmark/artifacts/tetris-ds41f.html'),
+		'benchmark/artifacts/tetris-ds41f.html'
+	);
+	assert.equal(artRes.status, 200);
+	assert.equal(artRes.headers.get('content-type'), 'application/octet-stream');
+	assert.equal(
+		artRes.headers.get('content-disposition'),
+		'attachment; filename="tetris-ds41f.html"'
+	);
+	assert.equal(artRes.headers.get('x-content-type-options'), 'nosniff');
+	assert.equal(artRes.headers.get('content-security-policy'), 'sandbox');
+	const html = await artRes.text();
+	assert.match(html, /<!doctype html>/i);
+
+	for (const bad of ['../etc/passwd', '..%2Fetc%2Fpasswd', 'sub/file.html', '..']) {
+		const res = await handleMockApi(
+			fakeEvent('GET', `benchmark/artifacts/${bad}`),
+			`benchmark/artifacts/${bad}`
+		);
+		assert.equal(res.status, 400, `traversal ${bad} should return 400`);
+	}
+	const missing = await handleMockApi(
+		fakeEvent('GET', 'benchmark/artifacts/missing.html'),
+		'benchmark/artifacts/missing.html'
+	);
+	assert.equal(missing.status, 404);
+});
+
+test('mock POST /api/groups/crash/dismiss clears last_crash and is idempotent', async () => {
+	setMockCrashForTests({
+		group: 'ds41f',
+		launch: 'ds41f-crash-1',
+		model: 'DeepSeek-V4.1-Flash-1017',
+		exit: 137,
+		likely_oom: true,
+		reason: 'killed (SIGKILL / OOM)',
+		at: Date.now()
+	});
+
+	const before = (await (await handleMockApi(fakeEvent('GET', 'groups'), 'groups')).json()) as {
+		last_crash: { group: string } | null;
+	};
+	assert.equal(before.last_crash?.group, 'ds41f');
+
+	const dismiss1 = await handleMockApi(
+		fakeEvent('POST', 'groups/crash/dismiss', {}),
+		'groups/crash/dismiss'
+	);
+	assert.equal(dismiss1.status, 200);
+	assert.deepEqual(await dismiss1.json(), { cleared: true });
+
+	const after = (await (await handleMockApi(fakeEvent('GET', 'groups'), 'groups')).json()) as {
+		last_crash: unknown;
+	};
+	assert.equal(after.last_crash, null);
+
+	const dismiss2 = await handleMockApi(
+		fakeEvent('POST', 'groups/crash/dismiss', {}),
+		'groups/crash/dismiss'
+	);
+	assert.equal(dismiss2.status, 200);
+	assert.deepEqual(await dismiss2.json(), { cleared: false });
 });

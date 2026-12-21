@@ -223,6 +223,9 @@ export function createInitialMockServices(): ServiceStatus[] {
 	];
 }
 
+export const MOCK_TETRIS_HTML =
+	'<!doctype html>\n<html lang="en"><head><meta charset="utf-8"><title>Mock Astrolabe Tetris</title></head><body><canvas id="tetris" width="320" height="640"></canvas></body></html>\n';
+
 export function createInitialMockBenchHistory(): BenchmarkRun[] {
 	return [
 		{
@@ -301,11 +304,30 @@ export function createInitialMockBenchHistory(): BenchmarkRun[] {
 						}
 					]
 				},
+				timings: {
+					samples: 12,
+					prompt_ms_mean: 44.2,
+					prompt_ms_p50: 41.0,
+					prompt_ms_p95: 62.5,
+					predicted_ms_mean: 318.4,
+					predicted_ms_p50: 310.0,
+					predicted_ms_p95: 385.0,
+					prompt_per_second_mean: 2180.5,
+					predicted_per_second_mean: 76.5
+				},
 				headline: [
 					'smoke: PASS (15/15 checks)',
-					'speed-bench: 3 domains · macro τ=2.59 · MTP 46.4% · 76.5 tok/s'
+					'speed-bench: 3 domains · macro τ=2.59 · MTP 46.4% · 76.5 tok/s',
+					'timings: prefill p50 41ms · decode p50 310ms (12 req)'
 				]
 			},
+			artifacts: [
+				{
+					name: 'tetris-ds41f.html',
+					kind: 'html',
+					bytes: Buffer.byteLength(MOCK_TETRIS_HTML, 'utf8')
+				}
+			],
 			discord_card:
 				'**DeepSeek-V4.1-Flash-1017** (`ds41f`, TP4 GB10 Ring) — Astrolabe `0.1.6`\n' +
 				'• **Smoke:** PASS (15/15 checks)\n' +

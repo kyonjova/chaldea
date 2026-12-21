@@ -11,8 +11,61 @@ tag is published.
 
 ## [1.3.0] - Unreleased
 
+### Added
+
+- **End-to-end `ntfy` configuration testing:** Admin-scoped
+  `POST /api/settings/notify/test` tests `draft`, `saved` (`uplink.toml` +
+  `uplink.env`), or `runtime` notification settings without restarting Uplink,
+  reporting redacted target URLs, tested source, and latency with audit
+  logging. Aurora's Settings **Send Test** button automatically tests unsaved
+  form drafts or saved settings; `chaldea init`, `chaldea config`, and
+  `chaldea doctor --test-notify` expose the same test-push workflow.
+- **Safe Uplink restart and reconnect from Aurora Settings:** `GET /api/health`
+  and `GET /api/ready` expose a process-unique `instance_id`; Admin-scoped
+  `POST /api/system/restart` gates on active `FleetLease` holders, `:7979`
+  streams, video jobs, and hotswaps (`409` with `busy` details unless
+  `force: true`) and restarts supervised systemd or detached daemons (`202`).
+  Aurora Settings adds **Save & Restart Uplink**, **Restart Uplink Now**,
+  busy-workload force confirmation, automatic `/api/health` reconnection
+  polling, and a post-restart one-click **Send Test Notification** action when
+  notification keys changed.
+- **Webhook `[[gateway_hook]]` editing in Settings:** `GET`/`POST /api/settings`
+  and Aurora **System → Settings** expose a dedicated **Gateway Hooks** editor
+  for `kind = "webhook"` hooks (`name`, `enabled`, `url`, `method`, `payload`,
+  `timeout_seconds`, write-only `token`/clear) while keeping `kind = "command"`
+  hooks, `token_env`, `headers`, and `header_envs` config-file-only, displaying
+  read-only badges, and preserving them automatically on save.
+- **Pre-existing config visibility in `chaldea init` and `chaldea doctor --fix`:**
+  rerunning `chaldea init` (upgrade, `--yes`, `--force`) or `chaldea doctor --fix`
+  prints a secret-redacted summary of existing non-default `uplink.toml`
+  settings before prompting or writing, and interactive `chaldea init --force`
+  requires explicit overwrite confirmation.
+- **Configurable Astrolabe artifact directory and safe downloads:**
+  `[astrolabe].output_dir` (exposed alongside `astrolabe.timeout_seconds` in
+  Settings; `astrolabe.program` remains config-file-only) defaults to
+  `<state_dir>/benchmarks/artifacts` and isolates `astrolabe` execution via
+  `Command::current_dir`. Generated artifacts are recorded on benchmark runs,
+  pruned under `retention.benchmark_*` for the default directory, downloadable
+  as sandboxed attachments via `GET /api/benchmark/artifacts/{name}` (with
+  Aurora proxy attachment/security header forwarding and compact download
+  buttons in Aurora Benchmarks), and detectable/movable from `$HOME` via
+  `chaldea doctor` / `doctor --fix`.
+- **Optional per-request benchmark `timings`:** Astrolabe reports carrying
+  per-request `timings` objects populate `parsed.timings` (sample count plus
+  prefill/decode mean, p50, p95 ms and tok/s) across `/api/benchmark`, Aurora's
+  benchmark report view, and `chaldea top`.
+- **Dismissible and auto-expiring Aurora banners & `last_crash` lifecycle:**
+  shared `AlertBanner` component with hover/focus-paused auto-hide, manual
+  dismiss across Aurora panels/toasts, signature-keyed dismissal for
+  backend-state errors, 24-hour TTL and auto-clear on group restart for
+  `last_crash`, and Control-scoped `POST /api/groups/crash/dismiss`.
+
 ### Changed
 
+- **Single-pass settings validation:** `save_with_comments` distinguishes
+  configuration validation errors (`400`) from I/O write failures (`500`) and
+  returns the parsed config report directly, eliminating duplicate pre-render
+  serialization and parsing in `POST /api/settings`.
 - **`orca-update-server` release links:** `uplink/examples/orca-mgmt/orca-update-server`
   now prints the GitHub release-notes URL when `orca-server` is already up to
   date and includes both the release-notes URL and a GitHub tag-compare URL

@@ -8,6 +8,8 @@ import type {
 	FlareParityReport,
 	FlareUpdateJob,
 	FlareUpdateSettings,
+	GatewayHookSettingRow,
+	GroupCrash,
 	GroupMetricsLive,
 	GroupPoint,
 	IgnitionJob,
@@ -28,6 +30,7 @@ import {
 	BENCH_CATALOG,
 	GIB,
 	GROUP_DEFS,
+	MOCK_TETRIS_HTML,
 	NODE_NAMES,
 	buildMockCatalogCores,
 	buildMockCatalogInventory,
@@ -39,12 +42,14 @@ import {
 	type MockGroupDef
 } from './mock-fixtures.ts';
 import {
+	applyGatewayHooksUpdate,
 	buildSettingsView,
 	createInitialSettingsValues,
 	getSettingsField,
-	initialConfiguredSettingKeys
+	initialConfiguredSettingKeys,
+	redactSecretUrl
 } from './mock-settings.ts';
-import { normalizeSettingValue } from '../settingsForm.ts';
+import { normalizeSettingValue, type GatewayHookWriteRow } from '../settingsForm.ts';
 import auroraPackage from '../../../package.json' with { type: 'json' };
 import { buildCommandPreview } from './mock-command.ts';
 import { simulateMockJob, sleepCancelable } from './mock-simulation.ts';
@@ -147,7 +152,10 @@ interface RunningLaunch {
 class MockCluster {
 	private tick = 0;
 	private startedAt = Date.now();
+	private instanceSeq = 1;
+	private instanceId = 'mock-uplink-1';
 	private running = new Map<string, RunningLaunch>();
+	private lastCrash: GroupCrash | null = null;
 	private historyNode = new Map<
 		string,
 		{ at: number[]; memory_free: number[]; utilization: number[]; temperature: number[] }
@@ -170,6 +178,15 @@ class MockCluster {
 	private quietHours: QuietHoursConfig = createInitialMockQuietHours();
 	private settingsValues: Record<string, unknown> = createInitialSettingsValues();
 	private configuredSettings = initialConfiguredSettingKeys();
+	private runtimeNotifyUrl: string | null =
+		typeof this.settingsValues['notify.ntfy_url'] === 'string'
+			? this.settingsValues['notify.ntfy_url']
+			: null;
+	private runtimeNotifyToken: string | null =
+		typeof this.settingsValues['notify.token'] === 'string'
+			? this.settingsValues['notify.token']
+			: null;
+	private mockArtifacts = new Map<string, string>([['tetris-ds41f.html', MOCK_TETRIS_HTML]]);
 	private quietHoursSnoozedWindow: string | null = null;
 	private quietHoursLastUnloadedAt: number | null = null;
 	private quietHoursLastUnloadedGroups: string[] = [];
@@ -750,7 +767,35 @@ class MockCluster {
 			cluster: 'sparks-demo',
 			groups,
 			operation: this.currentOp,
-			last_crash: null
+			last_crash: this.lastCrash
+		};
+	}
+
+	setLastCrash(crash: GroupCrash | null) {
+		this.lastCrash = crash;
+	}
+
+	private buildHealthDocument() {
+		return {
+			status: 'ok',
+			healthy: true,
+			degraded_reasons: [],
+			version: auroraPackage.version,
+			instance_id: this.instanceId,
+			tls: false,
+			flare: {
+				program: 'flare',
+				version: '0.0.0-mock',
+				orbit_backend: 'wire',
+				orbit_wire_available: true
+			},
+			metrics_stream: {
+				alive: true,
+				last_sample_at: Date.now(),
+				samples: this.tick,
+				restarts: 0,
+				last_error: null
+			}
 		};
 	}
 
@@ -871,28 +916,17 @@ class MockCluster {
 		const method = event.request.method;
 
 		if (subpath === 'health' && method === 'GET') {
-			return jsonRes({
-				status: 'ok',
-				version: auroraPackage.version,
-				tls: false,
-				flare: {
-					program: 'flare',
-					version: '0.0.0-mock',
-					orbit_backend: 'wire',
-					orbit_wire_available: true
-				},
-				metrics_stream: {
-					alive: true,
-					last_sample_at: Date.now(),
-					samples: this.tick,
-					restarts: 0,
-					last_error: null
-				}
-			});
+			return jsonRes(this.buildHealthDocument());
 		}
 
 		if (subpath === 'groups' && method === 'GET') {
 			return jsonRes(this.getGroupsPayload());
+		}
+
+		if (subpath === 'groups/crash/dismiss' && method === 'POST') {
+			const cleared = this.lastCrash !== null;
+			this.lastCrash = null;
+			return jsonRes({ cleared });
 		}
 
 		if (subpath === 'cluster' && method === 'GET') {
@@ -1626,6 +1660,41 @@ class MockCluster {
 			return jsonRes({ benchmark: this.currentBench }, 202);
 		}
 
+		if (subpath.startsWith('benchmark/artifacts/') && method === 'GET') {
+			const rawTail = subpath.slice('benchmark/artifacts/'.length);
+			if (!rawTail || rawTail.includes('/') || rawTail.includes('\\')) {
+				return jsonRes({ error: 'invalid artifact filename' }, 400);
+			}
+			let name: string;
+			try {
+				name = decodeURIComponent(rawTail);
+			} catch {
+				return jsonRes({ error: 'invalid artifact filename encoding' }, 400);
+			}
+			if (
+				!name ||
+				name.length > 128 ||
+				name === '.' ||
+				name === '..' ||
+				!/^[A-Za-z0-9._-]+$/.test(name)
+			) {
+				return jsonRes({ error: `invalid artifact filename '${name}'` }, 400);
+			}
+			const content = this.mockArtifacts.get(name);
+			if (content === undefined) {
+				return jsonRes({ error: `artifact '${name}' not found` }, 404);
+			}
+			return new Response(content, {
+				status: 200,
+				headers: {
+					'Content-Type': 'application/octet-stream',
+					'Content-Disposition': `attachment; filename="${name}"`,
+					'X-Content-Type-Options': 'nosniff',
+					'Content-Security-Policy': 'sandbox'
+				}
+			});
+		}
+
 		if (subpath === 'benchmark/stream' && method === 'GET') {
 			const encoder = new TextEncoder();
 			let listener: ((ev: { event: 'state' | 'line'; data: unknown }) => void) | null = null;
@@ -2120,7 +2189,11 @@ class MockCluster {
 					cores_dir: '/home/operator/hyperflare/flare-cores',
 					cache_ttl_seconds: 900
 				},
-				notify: { enabled: false, has_token: false },
+				notify: {
+					enabled: Boolean(this.runtimeNotifyUrl),
+					ntfy_url: this.runtimeNotifyUrl ? redactSecretUrl(this.runtimeNotifyUrl) : null,
+					has_token: Boolean(this.runtimeNotifyToken)
+				},
 				openai: {
 					enabled: true,
 					listen: '0.0.0.0:7979',
@@ -2184,7 +2257,8 @@ class MockCluster {
 				if (!field) {
 					return jsonRes({ error: `setting '${key}' is not editable through this API` }, 400);
 				}
-				const normalized = normalizeSettingValue(field, changes[key]);
+				const liveField = { ...field, value: this.settingsValues[key] };
+				const normalized = normalizeSettingValue(liveField, changes[key]);
 				if (normalized.error) {
 					return jsonRes({ error: normalized.error }, 400);
 				}
@@ -2193,9 +2267,26 @@ class MockCluster {
 			const changedKeys: string[] = [];
 			for (const key of keys) {
 				const next = changes[key];
+				if (key === 'gateway_hooks') {
+					const existingRows = Array.isArray(this.settingsValues.gateway_hooks)
+						? (this.settingsValues.gateway_hooks as GatewayHookSettingRow[])
+						: [];
+					const { rows, secretChanged } = applyGatewayHooksUpdate(
+						existingRows,
+						next as GatewayHookWriteRow[]
+					);
+					if (secretChanged || JSON.stringify(rows) !== JSON.stringify(existingRows)) {
+						this.settingsValues.gateway_hooks = rows;
+						if (rows.length > 0) this.configuredSettings.add('gateway_hooks');
+						else this.configuredSettings.delete('gateway_hooks');
+						changedKeys.push(key);
+					}
+					continue;
+				}
 				if (JSON.stringify(next) !== JSON.stringify(this.settingsValues[key])) {
 					this.settingsValues[key] = next;
-					this.configuredSettings.add(key);
+					if (next === null) this.configuredSettings.delete(key);
+					else this.configuredSettings.add(key);
 					changedKeys.push(key);
 				}
 			}
@@ -2218,6 +2309,207 @@ class MockCluster {
 				settings: buildSettingsView(this.settingsValues, this.configuredSettings),
 				restart_required: true
 			});
+		}
+
+		if (subpath === 'settings/notify/test' && method === 'POST') {
+			const rawBody = (await safeJson(event.request)) as Record<string, unknown>;
+			const allowedKeys = new Set([
+				'source',
+				'ntfy_url',
+				'token',
+				'clear_token',
+				'title',
+				'message'
+			]);
+			for (const key of Object.keys(rawBody)) {
+				if (!allowedKeys.has(key)) {
+					return jsonRes({ error: `unknown field '${key}'` }, 400);
+				}
+			}
+			const rawSource = rawBody.source;
+			let source: 'draft' | 'saved' | 'runtime';
+			if (rawSource === undefined || rawSource === null) {
+				source =
+					rawBody.ntfy_url !== undefined ||
+					rawBody.token !== undefined ||
+					rawBody.clear_token === true
+						? 'draft'
+						: 'saved';
+			} else if (typeof rawSource === 'string') {
+				const norm = rawSource.trim().toLowerCase();
+				if (norm === 'draft' || norm === 'saved' || norm === 'runtime') {
+					source = norm;
+				} else {
+					return jsonRes(
+						{ error: `invalid source '${rawSource}' (expected 'draft', 'saved', or 'runtime')` },
+						400
+					);
+				}
+			} else {
+				return jsonRes({ error: 'source must be a string' }, 400);
+			}
+
+			if (rawBody.clear_token !== undefined && typeof rawBody.clear_token !== 'boolean') {
+				return jsonRes({ error: 'clear_token must be a boolean' }, 400);
+			}
+
+			let targetUrl: string | null =
+				source === 'runtime'
+					? this.runtimeNotifyUrl
+					: typeof this.settingsValues['notify.ntfy_url'] === 'string'
+						? this.settingsValues['notify.ntfy_url']
+						: null;
+
+			if (source === 'draft') {
+				if (rawBody.ntfy_url !== undefined && rawBody.ntfy_url !== null) {
+					if (typeof rawBody.ntfy_url !== 'string') {
+						return jsonRes({ error: 'ntfy_url must be a string' }, 400);
+					}
+					const trimmed = rawBody.ntfy_url.trim();
+					targetUrl = trimmed ? trimmed : null;
+				}
+				if (rawBody.token !== undefined && rawBody.token !== null) {
+					if (typeof rawBody.token !== 'string') {
+						return jsonRes({ error: 'token must be a string' }, 400);
+					}
+				}
+			}
+
+			if (!targetUrl || !targetUrl.trim()) {
+				return jsonRes(
+					{ error: 'notifications are not configured ([notify].ntfy_url is absent)' },
+					404
+				);
+			}
+			const trimmedUrl = targetUrl.trim();
+			let validUrl = false;
+			if (
+				(trimmedUrl.startsWith('http://') || trimmedUrl.startsWith('https://')) &&
+				!/\s/.test(trimmedUrl) &&
+				trimmedUrl.length <= 512
+			) {
+				try {
+					validUrl = Boolean(new URL(trimmedUrl).hostname);
+				} catch {
+					validUrl = false;
+				}
+			}
+			if (!validUrl) {
+				return jsonRes(
+					{ error: 'ntfy_url must be an http:// or https:// URL without whitespace' },
+					400
+				);
+			}
+
+			const title =
+				typeof rawBody.title === 'string' && rawBody.title.trim()
+					? rawBody.title.trim()
+					: 'Chaldea: test notification';
+			const redacted = redactSecretUrl(trimmedUrl);
+			const latencyMs = source === 'draft' ? 24 : source === 'saved' ? 19 : 16;
+			this.pushAudit({
+				category: 'notify',
+				event: 'notify_test_sent',
+				key: 'admin',
+				source,
+				ntfy_url: redacted,
+				ok: true,
+				latency_ms: latencyMs
+			});
+			return jsonRes({
+				ok: true,
+				source,
+				ntfy_url: redacted,
+				title,
+				latency_ms: latencyMs
+			});
+		}
+
+		if (subpath === 'system/restart' && method === 'POST') {
+			const rawBody = (await safeJson(event.request)) as Record<string, unknown>;
+			for (const key of Object.keys(rawBody)) {
+				if (key !== 'force') {
+					return jsonRes({ error: `unknown field '${key}'` }, 400);
+				}
+			}
+			if (rawBody.force !== undefined && typeof rawBody.force !== 'boolean') {
+				return jsonRes({ error: 'force must be a boolean' }, 400);
+			}
+			const force = rawBody.force === true;
+			if (!force) {
+				let lease: { owner: string; reason: string } | null = null;
+				if (this.currentOp?.state === 'running') {
+					lease = {
+						owner: 'control',
+						reason: `${this.currentOp.kind} ${this.currentOp.group ?? ''}`.trim()
+					};
+				} else if (this.currentBench?.state === 'running') {
+					lease = { owner: 'benchmark', reason: `benchmark #${this.currentBench.id}` };
+				} else if (
+					this.currentMaint &&
+					!['succeeded', 'completed_no_reboot', 'failed', 'cancelled', 'awaiting_reboot'].includes(
+						this.currentMaint.state
+					)
+				) {
+					lease = { owner: 'maintenance', reason: `maintenance #${this.currentMaint.id}` };
+				} else if (
+					this.currentFlareUpdate &&
+					['resolving', 'building', 'installing', 'verifying'].includes(
+						this.currentFlareUpdate.state
+					)
+				) {
+					lease = { owner: 'flare-update', reason: `flare update #${this.currentFlareUpdate.id}` };
+				}
+				let activeStreams = 0;
+				for (const run of this.running.values()) {
+					activeStreams += run.forcedBusy;
+				}
+				if (lease || activeStreams > 0) {
+					const reasons: string[] = [];
+					if (lease) reasons.push(`fleet lease held by ${lease.owner} (${lease.reason})`);
+					if (activeStreams > 0) reasons.push(`${activeStreams} active OpenAI stream(s)`);
+					return jsonRes(
+						{
+							error: `cannot restart Uplink while work is active: ${reasons.join('; ')}; repeat with force to restart anyway`,
+							busy: {
+								lease,
+								active_streams: activeStreams,
+								active_video_jobs: 0
+							}
+						},
+						409
+					);
+				}
+			}
+
+			const previousInstanceId = this.instanceId;
+			this.instanceId = `mock-uplink-${++this.instanceSeq}`;
+			this.runtimeNotifyUrl =
+				typeof this.settingsValues['notify.ntfy_url'] === 'string'
+					? this.settingsValues['notify.ntfy_url']
+					: null;
+			this.runtimeNotifyToken =
+				typeof this.settingsValues['notify.token'] === 'string'
+					? this.settingsValues['notify.token']
+					: null;
+			if (typeof this.settingsValues['openai.hotswap.idle_unload_minutes'] === 'number') {
+				this.idleUnloadConfig = this.settingsValues['openai.hotswap.idle_unload_minutes'];
+			}
+			this.pushAudit({
+				category: 'system',
+				event: 'system_restart_requested',
+				key: 'admin',
+				mode: 'systemd',
+				force
+			});
+			return jsonRes(
+				{
+					ok: true,
+					mode: 'systemd',
+					previous_instance_id: previousInstanceId
+				},
+				202
+			);
 		}
 
 		if (subpath === 'gateway' && method === 'GET') {
@@ -3901,24 +4193,7 @@ class MockCluster {
 		}
 
 		if (subpath === 'ready' && method === 'GET') {
-			return jsonRes({
-				status: 'ok',
-				version: auroraPackage.version,
-				tls: false,
-				flare: {
-					program: 'flare',
-					version: '0.0.0-mock',
-					orbit_backend: 'wire',
-					orbit_wire_available: true
-				},
-				metrics_stream: {
-					alive: true,
-					last_sample_at: Date.now(),
-					samples: this.tick,
-					restarts: 0,
-					last_error: null
-				}
-			});
+			return jsonRes(this.buildHealthDocument());
 		}
 
 		const svcGetMatch = subpath.match(/^services\/([^/]+)$/);
@@ -4260,6 +4535,30 @@ class MockCluster {
 			headline.push(`${run.suites.join(', ')}: completed`);
 		}
 
+		parsed.timings = {
+			samples: 8,
+			prompt_ms_mean: 42.5,
+			prompt_ms_p50: 40.0,
+			prompt_ms_p95: 58.0,
+			predicted_ms_mean: 312.0,
+			predicted_ms_p50: 305.0,
+			predicted_ms_p95: 368.0,
+			prompt_per_second_mean: Number(def.basePrefillTps.toFixed(1)),
+			predicted_per_second_mean: Number(def.baseGenTps.toFixed(1))
+		};
+		headline.push('timings: prefill p50 40ms · decode p50 305ms (8 req)');
+		if (run.suites.includes('tetris')) {
+			const artName = `tetris-${run.group}-${run.id}.html`;
+			this.mockArtifacts.set(artName, MOCK_TETRIS_HTML);
+			run.artifacts = [
+				{
+					name: artName,
+					kind: 'html',
+					bytes: Buffer.byteLength(MOCK_TETRIS_HTML, 'utf8')
+				}
+			];
+		}
+
 		run.parsed = parsed;
 		run.discord_card =
 			`**${def.model}** (\`${run.group}\`, TP${def.nodes.length}) — Astrolabe \`0.1.6\`\n` +
@@ -4578,6 +4877,11 @@ function getMock(): MockCluster {
 /** Test helper: isolate mock-state mutations between test cases. */
 export function resetMockForTests() {
 	singleton = null;
+}
+
+/** Test helper: seed or clear `last_crash` on the active mock cluster. */
+export function setMockCrashForTests(crash: GroupCrash | null) {
+	getMock().setLastCrash(crash);
 }
 
 export async function handleMockApi(event: RequestEvent, subpath: string): Promise<Response> {

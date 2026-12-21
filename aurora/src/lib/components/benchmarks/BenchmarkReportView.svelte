@@ -1,8 +1,9 @@
 <script lang="ts">
-	import { CheckCircle2, Copy, Gauge, XCircle, Zap } from '@lucide/svelte';
+	import { CheckCircle2, Clock, Copy, Download, Gauge, XCircle, Zap } from '@lucide/svelte';
 	import { errorSignature, isSignatureDismissed } from '$lib/banners';
 	import AlertBanner from '$lib/components/AlertBanner.svelte';
 	import StatusBadge from '$lib/components/StatusBadge.svelte';
+	import { fmtBytes } from '$lib/format';
 	import type { BenchmarkRun } from '$lib/types';
 
 	let {
@@ -80,6 +81,24 @@
 		</div>
 	{/if}
 
+	<!-- Generated Artifacts -->
+	{#if run.artifacts && run.artifacts.length > 0}
+		<div class="flex flex-wrap items-center gap-2">
+			{#each run.artifacts as art (art.name)}
+				<a
+					href={`/api/benchmark/artifacts/${encodeURIComponent(art.name)}`}
+					download={art.name}
+					class="inline-flex min-h-8 items-center gap-1.5 rounded-xl border px-3 py-1 font-mono text-xs transition hover:bg-white/5"
+					style="background: var(--c-bg); border-color: color-mix(in srgb, var(--c-accent) 45%, transparent); color: var(--c-accent)"
+				>
+					<Download class="h-3.5 w-3.5" />
+					<span>{art.name}</span>
+					<span style="color: var(--c-muted)">({fmtBytes(art.bytes)})</span>
+				</a>
+			{/each}
+		</div>
+	{/if}
+
 	<!-- Structured Cards -->
 	{#if p}
 		<div class="grid grid-cols-1 gap-3 sm:grid-cols-2">
@@ -134,6 +153,71 @@
 					</div>
 					<div class="tabular mt-0.5 font-mono text-[11px]" style="color: var(--c-subtext)">
 						{p.mixed.requests_ok} ok · {p.mixed.needle_checks_passed}/{p.mixed.needle_checks_total} needles
+					</div>
+				</div>
+			{/if}
+
+			{#if p.timings}
+				{@const t = p.timings}
+				<div class="rounded-xl p-3.5 sm:col-span-2" style="background: var(--c-bg)">
+					<div class="flex flex-wrap items-center justify-between gap-2">
+						<div class="flex items-center gap-1.5 text-xs font-bold uppercase" style="color: var(--c-muted)">
+							<Clock class="h-3.5 w-3.5" style="color: var(--c-cyan)" />
+							Per-Request Timings
+						</div>
+						<span class="tabular font-mono text-[11px]" style="color: var(--c-subtext)">
+							{t.samples} req
+						</span>
+					</div>
+					<div class="mt-2 grid grid-cols-1 gap-2 font-mono text-xs sm:grid-cols-2">
+						{#if t.prompt_ms_mean != null || t.prompt_ms_p50 != null || t.prompt_ms_p95 != null || t.prompt_per_second_mean != null}
+							<div
+								class="rounded-lg border px-2.5 py-2"
+								style="background: var(--c-surface); border-color: color-mix(in srgb, var(--c-border) 35%, transparent)"
+							>
+								<div class="text-[10px] font-bold uppercase" style="color: var(--c-cyan)">
+									Prefill / Prompt
+								</div>
+								<div class="tabular mt-1 flex flex-wrap gap-x-3 gap-y-0.5 text-[11px]" style="color: var(--c-text)">
+									{#if t.prompt_ms_mean != null}
+										<span>mean {t.prompt_ms_mean.toFixed(1)}ms</span>
+									{/if}
+									{#if t.prompt_ms_p50 != null}
+										<span>p50 {t.prompt_ms_p50.toFixed(1)}ms</span>
+									{/if}
+									{#if t.prompt_ms_p95 != null}
+										<span>p95 {t.prompt_ms_p95.toFixed(1)}ms</span>
+									{/if}
+									{#if t.prompt_per_second_mean != null}
+										<span style="color: var(--c-cyan)">{t.prompt_per_second_mean.toFixed(0)} tok/s</span>
+									{/if}
+								</div>
+							</div>
+						{/if}
+						{#if t.predicted_ms_mean != null || t.predicted_ms_p50 != null || t.predicted_ms_p95 != null || t.predicted_per_second_mean != null}
+							<div
+								class="rounded-lg border px-2.5 py-2"
+								style="background: var(--c-surface); border-color: color-mix(in srgb, var(--c-border) 35%, transparent)"
+							>
+								<div class="text-[10px] font-bold uppercase" style="color: var(--c-accent)">
+									Decode / Predicted
+								</div>
+								<div class="tabular mt-1 flex flex-wrap gap-x-3 gap-y-0.5 text-[11px]" style="color: var(--c-text)">
+									{#if t.predicted_ms_mean != null}
+										<span>mean {t.predicted_ms_mean.toFixed(1)}ms</span>
+									{/if}
+									{#if t.predicted_ms_p50 != null}
+										<span>p50 {t.predicted_ms_p50.toFixed(1)}ms</span>
+									{/if}
+									{#if t.predicted_ms_p95 != null}
+										<span>p95 {t.predicted_ms_p95.toFixed(1)}ms</span>
+									{/if}
+									{#if t.predicted_per_second_mean != null}
+										<span style="color: var(--c-ok)">{t.predicted_per_second_mean.toFixed(1)} tok/s</span>
+									{/if}
+								</div>
+							</div>
+						{/if}
 					</div>
 				</div>
 			{/if}

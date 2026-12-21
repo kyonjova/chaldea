@@ -378,6 +378,7 @@ export interface HealthResponse {
 	healthy?: boolean;
 	degraded_reasons?: string[];
 	version: string;
+	instance_id?: string;
 	tls: boolean;
 	flare: {
 		version: string | null;
@@ -543,7 +544,48 @@ export type SettingsKind =
 	| 'string_map'
 	| 'enum'
 	| 'secret'
-	| 'table_list';
+	| 'table_list'
+	| 'gateway_hooks';
+
+export type SettingsFieldKind = SettingsKind;
+
+export interface GatewayHookSettingRow {
+	name: string;
+	enabled: boolean;
+	kind: 'webhook' | 'command' | string;
+	readonly: boolean;
+	url?: string | null;
+	method?: 'POST' | 'PUT' | string | null;
+	payload?: 'chaldea' | 'empty' | string | null;
+	timeout_seconds: number;
+	has_token: boolean;
+	token_env?: string | null;
+	header_envs: string[];
+	inline_headers: string[];
+	command_summary?: string | null;
+}
+
+export interface NotifyTestResponse {
+	ok: boolean;
+	source: 'draft' | 'saved' | 'runtime' | string;
+	ntfy_url: string;
+	title: string;
+	latency_ms: number;
+}
+
+export interface SystemRestartBusyInfo {
+	lease?: { owner: string; reason: string } | null;
+	active_streams: number;
+	active_video_jobs: number;
+}
+
+export interface SystemRestartResponse {
+	ok: boolean;
+	mode: 'systemd' | 'detached' | string;
+	previous_instance_id: string;
+	busy?: SystemRestartBusyInfo;
+	error?: string;
+}
 
 export interface SettingsTableColumn {
 	key: string;
@@ -740,6 +782,24 @@ export interface ParsedSpeedBench {
 	throughput?: ParsedSpeedBenchThroughputCell[];
 }
 
+export interface BenchmarkArtifact {
+	name: string;
+	kind: string;
+	bytes: number;
+}
+
+export interface ParsedTimings {
+	samples: number;
+	prompt_ms_mean?: number | null;
+	prompt_ms_p50?: number | null;
+	prompt_ms_p95?: number | null;
+	predicted_ms_mean?: number | null;
+	predicted_ms_p50?: number | null;
+	predicted_ms_p95?: number | null;
+	prompt_per_second_mean?: number | null;
+	predicted_per_second_mean?: number | null;
+}
+
 export interface ParsedBenchmarkResults {
 	astrolabe_version?: string | null;
 	model_id?: string | null;
@@ -752,6 +812,7 @@ export interface ParsedBenchmarkResults {
 	evals?: ParsedEvalProfile[];
 	tool_eval?: ParsedToolEval | null;
 	speed_bench?: ParsedSpeedBench | null;
+	timings?: ParsedTimings | null;
 	headline: string[];
 }
 
@@ -772,6 +833,22 @@ export interface BenchmarkRun {
 	log?: string[];
 	parsed?: ParsedBenchmarkResults | null;
 	discord_card?: string | null;
+	artifacts?: BenchmarkArtifact[];
+}
+
+export interface BenchmarkSummary {
+	id: number;
+	state: 'running' | 'succeeded' | 'failed' | 'cancelled' | string;
+	group: string;
+	model?: string | null;
+	profile: string;
+	suites: string[];
+	started_at: number;
+	finished_at?: number | null;
+	error?: string | null;
+	parsed?: ParsedBenchmarkResults | null;
+	discord_card?: string | null;
+	artifacts?: BenchmarkArtifact[];
 }
 
 export interface BenchmarkResponse {

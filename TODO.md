@@ -163,18 +163,18 @@ browser cockpit; `chaldea top` is the terminal cockpit.
       the endpoint.
 - [ ] **Orbit `prepare`/`apply` integration:** keep in the CLI until an operator
       workflow needs Chaldea to drive it; doctor remains read-only.
-- [ ] **Benchmark parsing of per-request `timings`:** optionally parse
+- [x] **Benchmark parsing of per-request `timings`:** optionally parse
       prefill/decode timings into benchmark reports and telemetry.
 - [ ] **Ignition architecture-status endpoint assertions:** assert
       `architecture_match` and `ambiguous_architecture` with `ignitable: false`
       using an injectable HF probe or pure status helper.
 - [ ] **Same-name launch sleep-selection fixture:** add a two-launch fixture so
       `GET /api/groups` proves sleep fields come from the selected launch id.
-- [ ] **Remove `update_settings` pre-render validation duplication:** make
+- [x] **Remove `update_settings` pre-render validation duplication:** make
       `save_with_comments` distinguish validation errors from I/O failures (or
       return the parsed config) so the API validates only the rendered document
       while keeping `400` for bad config and `500` for write failures.
-- [ ] **Show already-configured settings during `chaldea init` and `chaldea doctor --fix`:**
+- [x] **Show already-configured settings during `chaldea init` and `chaldea doctor --fix`:**
       before prompting to reconfigure or writing `uplink.toml`, detect and
       clearly surface every existing non-default setting (`listen`/
       `public_host`, `[tls]`, `[ups]`, `[[gateway_hook]]`, `[notify]`,
@@ -183,19 +183,19 @@ browser cockpit; `chaldea top` is the terminal cockpit.
       what is already configured and can keep or explicitly overwrite it
       instead of silently losing customized values; cover interactive,
       `--yes`, `--force`, upgrade, and `doctor --fix` flows with tests.
-- [ ] **End-to-end `ntfy` configuration test:** extend the existing
+- [x] **End-to-end `ntfy` configuration test:** extend the existing
       `POST /api/notify/test` / Aurora "Send Test" path so it can test newly
       entered or just-saved `[notify]` settings (not only the active
       pre-restart runtime config) and expose a test-push action from
       `chaldea init`, `chaldea config`, and `chaldea doctor`, with clear
       success/failure diagnostics and audit logging.
-- [ ] **Apply saved settings from Aurora:** Aurora's Settings save currently
+- [x] **Apply saved settings from Aurora:** Aurora's Settings save currently
       only writes `uplink.toml` and returns `restart_required: true` (the panel
       tells the operator to run `chaldea restart`); add a safe restart/reload
       path from that save flow—prompt or automatically restart/reload Uplink
       after saving, reconnect the UI, confirm the new settings are live, and
       verify newly saved `[notify]` settings with the test push.
-- [ ] **Webhook `[[gateway_hook]]` configuration in Aurora Settings:** while
+- [x] **Webhook `[[gateway_hook]]` configuration in Aurora Settings:** while
       `[openai]` and `[openai.hotswap]` fields shown in the Models router bar
       are already editable in `System -> Settings`, `[[gateway_hook]]` entries
       are config-file-only. Add validated webhook hook editing (`kind =
@@ -204,7 +204,7 @@ browser cockpit; `chaldea top` is the terminal cockpit.
       `uplink/src/settings.rs` and Aurora's Settings UI while keeping
       `kind = "command"`, `command`, `token_env`, and `header_envs`
       config-file-only and preserving config-file-only hooks on save.
-- [ ] **Dismissible and auto-expiring Aurora error banners:** add a consistent
+- [x] **Dismissible and auto-expiring Aurora error banners:** add a consistent
       dismiss button and auto-hide timeout (where appropriate) for sticky
       inline error/notice banners across Aurora (`SettingsPanel`,
       `DoctorToolsPanel`, `FlareUpdatePanel`, Catalog/Ignition cards,
@@ -212,7 +212,7 @@ browser cockpit; `chaldea top` is the terminal cockpit.
       and make `last_crash` dismissible and auto-cleared when the crashed group
       restarts (or expires) so old unexpected-exit/OOM banners do not persist on
       Models and Benchmarks until an Uplink restart.
-- [ ] **Configurable Astrolabe benchmark artifact directory:** add
+- [x] **Configurable Astrolabe benchmark artifact directory:** add
       `[astrolabe].output_dir` (defaulting under `<state_dir>/benchmarks/`
       instead of inheriting Uplink's `$HOME` working directory from
       `chaldea-uplink.service`) and set `Command::current_dir` (and any native

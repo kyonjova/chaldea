@@ -1,15 +1,27 @@
 <script lang="ts">
-	import { untrack } from 'svelte';
-	import { RefreshCw, Save } from '@lucide/svelte';
+	import { onDestroy, untrack } from 'svelte';
+	import { Lock, RefreshCw, RotateCw, Save } from '@lucide/svelte';
 	import { apiGet, apiPost } from '$lib/api';
 	import AlertBanner from '$lib/components/AlertBanner.svelte';
-	import type { SettingsFieldView, SettingsUpdateResponse, SettingsView } from '$lib/types';
+	import type {
+		HealthResponse,
+		NotifyTestResponse,
+		SettingsFieldView,
+		SettingsUpdateResponse,
+		SettingsView,
+		SystemRestartBusyInfo,
+		SystemRestartResponse
+	} from '$lib/types';
 	import {
 		buildSettingsChanges,
 		fieldDraft,
+		gatewayHooksFromValue,
+		newGatewayHookRow,
 		newTableRow,
 		tableRowsFromValue,
 		type DraftValue,
+		type GatewayHookDraft,
+		type GatewayHooksDraft,
 		type TableDraft
 	} from '$lib/settingsForm';
 
@@ -18,12 +30,35 @@
 	let view = $state<SettingsView | null>(null);
 	let draft = $state<Record<string, DraftValue>>({});
 	let tableDraft = $state<TableDraft>({});
+	let gatewayHooksDraft = $state<GatewayHooksDraft>({});
 	let loading = $state(false);
 	let saving = $state(false);
 	let notice = $state<string | null>(null);
 	let error = $state<string | null>(null);
 	let clearSecrets = $state<Record<string, boolean>>({});
 	let testingNotify = $state(false);
+
+	let pendingRestart = $state(false);
+	let savedKeysSinceRestart = $state<string[]>([]);
+	let restarting = $state(false);
+	let restartStatus = $state<string | null>(null);
+	let restartBusy = $state<{ message: string; busy: SystemRestartBusyInfo } | null>(null);
+	let postRestartNotice = $state<{ message: string; offerNotifyTest: boolean } | null>(null);
+
+	let pollTimer: ReturnType<typeof setTimeout> | null = null;
+	let destroyed = false;
+
+	function clearPollTimer() {
+		if (pollTimer !== null) {
+			clearTimeout(pollTimer);
+			pollTimer = null;
+		}
+	}
+
+	onDestroy(() => {
+		destroyed = true;
+		clearPollTimer();
+	});
 
 	function addTableRow(field: SettingsFieldView) {
 		const rows = tableDraft[field.key] ?? [];
@@ -41,14 +76,40 @@
 		);
 	}
 
+	function editableWebhookCount(key: string): number {
+		return (gatewayHooksDraft[key] ?? []).filter((row) => !row.readonly && row.kind !== 'command')
+			.length;
+	}
+
+	function addGatewayHook(field: SettingsFieldView) {
+		if (editableWebhookCount(field.key) >= (field.max_items ?? 32)) return;
+		gatewayHooksDraft[field.key] = [...(gatewayHooksDraft[field.key] ?? []), newGatewayHookRow()];
+	}
+
+	function removeGatewayHook(key: string, index: number) {
+		gatewayHooksDraft[key] = (gatewayHooksDraft[key] ?? []).filter(
+			(row, rowIndex) => rowIndex !== index || row.readonly || row.kind === 'command'
+		);
+	}
+
+	function updateGatewayHook(key: string, index: number, patch: Partial<GatewayHookDraft>) {
+		gatewayHooksDraft[key] = (gatewayHooksDraft[key] ?? []).map((row, rowIndex) =>
+			rowIndex === index ? { ...row, ...patch } : row
+		);
+	}
+
 	function hydrate(next: SettingsView) {
 		view = next;
 		const nextDraft: Record<string, DraftValue> = {};
 		const nextTableDraft: TableDraft = {};
+		const nextHooksDraft: GatewayHooksDraft = {};
 		for (const group of next.groups) {
 			for (const field of group.fields) {
 				if (field.kind === 'table_list') {
 					nextTableDraft[field.key] = tableRowsFromValue(field);
+					nextDraft[field.key] = '';
+				} else if (field.kind === 'gateway_hooks') {
+					nextHooksDraft[field.key] = gatewayHooksFromValue(field);
 					nextDraft[field.key] = '';
 				} else {
 					nextDraft[field.key] = fieldDraft(field);
@@ -57,6 +118,7 @@
 		}
 		draft = nextDraft;
 		tableDraft = nextTableDraft;
+		gatewayHooksDraft = nextHooksDraft;
 		clearSecrets = {};
 	}
 
@@ -76,18 +138,27 @@
 
 	let form = $derived(
 		view
-			? buildSettingsChanges(view, draft, tableDraft, clearSecrets)
+			? buildSettingsChanges(view, draft, tableDraft, clearSecrets, gatewayHooksDraft)
 			: { changes: {}, errors: {}, changedCount: 0 }
 	);
 	let changes = $derived(form.changes);
 	let changedCount = $derived(form.changedCount);
 	let hasErrors = $derived(Object.keys(form.errors).length > 0);
+	let notifyDraftDirty = $derived(
+		Object.keys(changes).some((key) => key.startsWith('notify.')) ||
+			Boolean(clearSecrets['notify.ntfy_url']) ||
+			Boolean(clearSecrets['notify.token']) ||
+			String(draft['notify.ntfy_url'] ?? '').trim().length > 0 ||
+			String(draft['notify.token'] ?? '').trim().length > 0
+	);
 
-	async function saveSettings() {
-		if (!view || changedCount === 0 || hasErrors || saving) return;
+	async function saveOnly(): Promise<string[] | null> {
+		if (!view || changedCount === 0 || hasErrors || saving || restarting) return null;
 		saving = true;
 		error = null;
 		notice = null;
+		postRestartNotice = null;
+		restartBusy = null;
 		try {
 			const res = await apiPost<SettingsUpdateResponse>(
 				'/api/settings',
@@ -96,37 +167,169 @@
 			);
 			if (!res.ok) {
 				error = res.error;
-				return;
+				return null;
 			}
 			if (!res.data.settings) {
 				error = 'Settings response did not include the updated view';
-				return;
+				return null;
 			}
 			hydrate(res.data.settings);
-			const count = res.data.changed_keys?.length ?? 0;
-			notice = `Saved ${count} setting${count === 1 ? '' : 's'}. Restart Uplink to apply the new uplink.toml values.`;
+			const savedKeys = res.data.changed_keys ?? [];
+			if (savedKeys.length > 0) {
+				savedKeysSinceRestart = [...new Set([...savedKeysSinceRestart, ...savedKeys])];
+				pendingRestart = true;
+			}
+			return savedKeys;
 		} finally {
 			saving = false;
 		}
 	}
 
-	async function testNotification() {
+	async function saveSettings() {
+		const savedKeys = await saveOnly();
+		if (savedKeys === null) return;
+		const count = savedKeys.length;
+		notice = `Saved ${count} setting${count === 1 ? '' : 's'}. Restart Uplink to apply the new uplink.toml values.`;
+	}
+
+	async function saveAndRestart() {
+		const savedKeys = await saveOnly();
+		if (savedKeys === null) return;
+		await requestRestart(false);
+	}
+
+	function describeBusyWorkloads(busy: SystemRestartBusyInfo): string {
+		const parts: string[] = [];
+		if (busy.lease) {
+			parts.push(`fleet lease held by ${busy.lease.owner} (${busy.lease.reason})`);
+		}
+		if (busy.active_streams > 0) {
+			parts.push(
+				`${busy.active_streams} active OpenAI stream${busy.active_streams === 1 ? '' : 's'}`
+			);
+		}
+		if (busy.active_video_jobs > 0) {
+			parts.push(
+				`${busy.active_video_jobs} active video job${busy.active_video_jobs === 1 ? '' : 's'}`
+			);
+		}
+		return parts.length > 0 ? parts.join('; ') : 'active cluster work is in progress';
+	}
+
+	function startReconnectPoll(previousInstanceId: string) {
+		clearPollTimer();
+		const deadline = Date.now() + 45_000;
+
+		const poll = async () => {
+			if (destroyed) return;
+			const res = await apiGet<HealthResponse>('/api/health', { cache: 'no-store' });
+			if (destroyed) return;
+			if (
+				res.ok &&
+				res.data.healthy &&
+				res.data.instance_id &&
+				res.data.instance_id !== previousInstanceId
+			) {
+				clearPollTimer();
+				restarting = false;
+				restartStatus = null;
+				const offerNotifyTest = savedKeysSinceRestart.some((key) => key.startsWith('notify.'));
+				pendingRestart = false;
+				savedKeysSinceRestart = [];
+				await loadSettings();
+				if (destroyed) return;
+				postRestartNotice = {
+					message: 'Uplink restarted and new settings are live.',
+					offerNotifyTest
+				};
+				return;
+			}
+			if (Date.now() >= deadline) {
+				clearPollTimer();
+				restarting = false;
+				restartStatus = null;
+				error =
+					'Uplink did not reconnect within 45 seconds. Check `chaldea logs` or `systemctl --user status chaldea-uplink.service`.';
+				return;
+			}
+			pollTimer = setTimeout(() => void poll(), 1000);
+		};
+
+		pollTimer = setTimeout(() => void poll(), 1000);
+	}
+
+	async function requestRestart(force = false) {
+		if (restarting || saving) return;
+		error = null;
+		restartBusy = null;
+		postRestartNotice = null;
+		const res = await apiPost<SystemRestartResponse>(
+			'/api/system/restart',
+			{ force },
+			{ fallbackError: 'Restarting Uplink failed' }
+		);
+		if (!res.ok) {
+			if (res.status === 409 && res.data?.busy) {
+				restartBusy = {
+					message: res.error,
+					busy: res.data.busy
+				};
+				return;
+			}
+			error = res.error;
+			return;
+		}
+		notice = null;
+		restarting = true;
+		restartStatus = 'Restarting Uplink… waiting for reconnection';
+		startReconnectPoll(res.data.previous_instance_id);
+	}
+
+	function formatNotifySource(source: string): string {
+		if (source === 'draft') return 'unsaved form draft';
+		if (source === 'saved') return 'saved uplink.toml';
+		if (source === 'runtime') return 'active runtime config';
+		return source;
+	}
+
+	async function testNotification(explicitSource?: 'runtime') {
 		testingNotify = true;
 		error = null;
-		notice = null;
+		if (!pendingRestart) notice = null;
 		try {
-			const res = await apiPost<{ ok?: boolean; error?: string }>(
-				'/api/notify/test',
-				{},
-				{
-					fallbackError: 'Test notification failed'
+			const payload: Record<string, unknown> = {};
+			if (explicitSource === 'runtime') {
+				payload.source = 'runtime';
+			} else if (notifyDraftDirty) {
+				payload.source = 'draft';
+				if (clearSecrets['notify.ntfy_url']) {
+					payload.ntfy_url = '';
+				} else {
+					const rawUrl = String(draft['notify.ntfy_url'] ?? '').trim();
+					if (rawUrl) payload.ntfy_url = rawUrl;
 				}
-			);
+				if (clearSecrets['notify.token']) {
+					payload.clear_token = true;
+				} else {
+					const rawToken = String(draft['notify.token'] ?? '').trim();
+					if (rawToken) payload.token = rawToken;
+				}
+			} else {
+				payload.source = 'saved';
+			}
+			const res = await apiPost<NotifyTestResponse>('/api/settings/notify/test', payload, {
+				fallbackError: 'Test notification failed'
+			});
 			if (!res.ok) {
 				error = res.error;
 			} else {
-				notice =
-					'Test notification sent using the active runtime configuration (restart after saving new settings).';
+				const sourceLabel = formatNotifySource(res.data.source);
+				const msg = `Test notification sent via ${sourceLabel} (${res.data.latency_ms} ms) to ${res.data.ntfy_url}.`;
+				if (explicitSource === 'runtime' && postRestartNotice) {
+					postRestartNotice = { message: msg, offerNotifyTest: false };
+				} else {
+					notice = msg;
+				}
 			}
 		} finally {
 			testingNotify = false;
@@ -167,7 +370,7 @@
 				type="button"
 				class="inline-flex min-h-8 items-center gap-1 rounded-lg border px-2.5 text-xs transition hover:bg-white/5"
 				style="border-color: var(--c-border); color: var(--c-subtext)"
-				disabled={loading || saving}
+				disabled={loading || saving || restarting}
 				onclick={() => {
 					if (
 						(changedCount > 0 || hasErrors) &&
@@ -196,13 +399,102 @@
 		{#if error}
 			<AlertBanner tone="error" message={error} ondismiss={() => (error = null)} />
 		{/if}
+		{#if restartStatus}
+			<AlertBanner tone="info" message={restartStatus} dismissible={false} autoHideMs={0} />
+		{/if}
+		{#if restartBusy}
+			<AlertBanner
+				tone="warn"
+				title="Uplink is busy — confirm restart"
+				message={`Active workload(s): ${describeBusyWorkloads(restartBusy.busy)}.`}
+				autoHideMs={0}
+				ondismiss={() => (restartBusy = null)}
+			>
+				{#snippet actions()}
+					<button
+						type="button"
+						class="rounded-lg border px-2.5 py-1 text-[11px] font-medium transition hover:bg-white/5"
+						style="border-color: var(--c-border); color: var(--c-subtext)"
+						onclick={() => (restartBusy = null)}
+					>
+						Cancel
+					</button>
+					<button
+						type="button"
+						class="rounded-lg px-2.5 py-1 text-[11px] font-semibold transition"
+						style="background: var(--c-crimson); color: var(--c-bg)"
+						disabled={restarting}
+						onclick={() => requestRestart(true)}
+					>
+						Force Restart
+					</button>
+				{/snippet}
+			</AlertBanner>
+		{/if}
+		{#if postRestartNotice}
+			<AlertBanner
+				tone="ok"
+				message={postRestartNotice.message}
+				autoHideMs={postRestartNotice.offerNotifyTest ? 0 : undefined}
+				ondismiss={() => (postRestartNotice = null)}
+			>
+				{#snippet actions()}
+					{#if postRestartNotice?.offerNotifyTest}
+						<button
+							type="button"
+							class="rounded-lg border px-2.5 py-1 text-[11px] font-semibold transition hover:bg-white/5 disabled:opacity-50"
+							style="border-color: var(--c-ok); color: var(--c-ok)"
+							disabled={testingNotify}
+							onclick={() => testNotification('runtime')}
+						>
+							{testingNotify ? 'Sending…' : 'Send Test Notification'}
+						</button>
+					{/if}
+				{/snippet}
+			</AlertBanner>
+		{/if}
 		{#if notice}
 			<AlertBanner
 				tone="ok"
 				message={notice}
-				autoHideMs={/restart/i.test(notice) ? 0 : undefined}
+				autoHideMs={pendingRestart ? 0 : undefined}
 				ondismiss={() => (notice = null)}
-			/>
+			>
+				{#snippet actions()}
+					{#if pendingRestart && !restarting}
+						<button
+							type="button"
+							class="inline-flex items-center gap-1 rounded-lg px-2.5 py-1 text-[11px] font-semibold transition"
+							style="background: var(--c-accent); color: var(--c-bg)"
+							disabled={saving || restarting}
+							onclick={() => requestRestart(false)}
+						>
+							<RotateCw class="h-3 w-3" />
+							Restart Uplink Now
+						</button>
+					{/if}
+				{/snippet}
+			</AlertBanner>
+		{:else if pendingRestart && !restarting}
+			<AlertBanner
+				tone="warn"
+				message="Saved uplink.toml changes are waiting for an Uplink restart to take effect."
+				dismissible={false}
+				autoHideMs={0}
+			>
+				{#snippet actions()}
+					<button
+						type="button"
+						class="inline-flex items-center gap-1 rounded-lg px-2.5 py-1 text-[11px] font-semibold transition"
+						style="background: var(--c-accent); color: var(--c-bg)"
+						disabled={saving || restarting}
+						onclick={() => requestRestart(false)}
+					>
+						<RotateCw class="h-3 w-3" />
+						Restart Uplink Now
+					</button>
+				{/snippet}
+			</AlertBanner>
 		{/if}
 		<div class="flex flex-wrap items-center justify-between gap-2">
 			<span class="text-xs" style="color: var(--c-muted)">
@@ -212,16 +504,28 @@
 						? `${changedCount} unsaved change${changedCount === 1 ? '' : 's'}`
 						: 'No unsaved changes'}
 			</span>
-			<button
-				type="button"
-				class="inline-flex min-h-8 items-center gap-1.5 rounded-lg px-3 text-xs font-semibold transition disabled:opacity-45"
-				style="background: var(--c-accent); color: var(--c-bg)"
-				disabled={saving || loading || changedCount === 0 || hasErrors}
-				onclick={() => saveSettings()}
-			>
-				<Save class="h-3.5 w-3.5" />
-				{saving ? 'Saving…' : 'Save Settings'}
-			</button>
+			<div class="flex flex-wrap items-center gap-2">
+				<button
+					type="button"
+					class="inline-flex min-h-8 items-center gap-1.5 rounded-lg border px-3 text-xs font-semibold transition hover:bg-white/5 disabled:opacity-45"
+					style="border-color: var(--c-accent); color: var(--c-accent)"
+					disabled={saving || loading || restarting || changedCount === 0 || hasErrors}
+					onclick={() => saveSettings()}
+				>
+					<Save class="h-3.5 w-3.5" />
+					{saving ? 'Saving…' : 'Save Settings'}
+				</button>
+				<button
+					type="button"
+					class="inline-flex min-h-8 items-center gap-1.5 rounded-lg px-3 text-xs font-semibold transition disabled:opacity-45"
+					style="background: var(--c-accent); color: var(--c-bg)"
+					disabled={saving || loading || restarting || changedCount === 0 || hasErrors}
+					onclick={() => saveAndRestart()}
+				>
+					<RotateCw class="h-3.5 w-3.5 {restarting ? 'animate-spin' : ''}" />
+					{restarting ? 'Restarting…' : 'Save & Restart Uplink'}
+				</button>
+			</div>
 		</div>
 	</section>
 
@@ -236,11 +540,13 @@
 								type="button"
 								class="rounded-lg border px-2 py-0.5 text-[10px] font-medium transition hover:bg-white/5 disabled:opacity-50"
 								style="border-color: var(--c-border); color: var(--c-subtext)"
-								disabled={testingNotify}
-								title="Send a test alert with the active runtime notification configuration"
+								disabled={testingNotify || restarting}
+								title={notifyDraftDirty
+									? 'Send a test alert using your unsaved form draft'
+									: 'Send a test alert using the saved uplink.toml notification settings'}
 								onclick={() => testNotification()}
 							>
-								{testingNotify ? 'Sending…' : 'Send Test'}
+								{testingNotify ? 'Sending…' : notifyDraftDirty ? 'Send Test (Draft)' : 'Send Test'}
 							</button>
 						{/if}
 					</div>
@@ -251,7 +557,9 @@
 									<label
 										class="text-xs font-semibold"
 										style="color: var(--c-text)"
-										for={field.kind === 'table_list' ? undefined : `setting-${field.key}`}
+										for={field.kind === 'table_list' || field.kind === 'gateway_hooks'
+											? undefined
+											: `setting-${field.key}`}
 									>
 										{field.label}
 									</label>
@@ -426,6 +734,249 @@
 											onclick={() => addTableRow(field)}
 										>
 											+ Add {field.label.toLowerCase()}
+										</button>
+									</div>
+								{:else if field.kind === 'gateway_hooks'}
+									<div id={`setting-${field.key}-hooks`} class="mt-2 space-y-2.5">
+										{#each gatewayHooksDraft[field.key] ?? [] as hook, index (index)}
+											{#if hook.readonly || hook.kind === 'command'}
+												<div
+													class="rounded-lg border p-2.5 opacity-85"
+													style="background: var(--c-surface); border-color: var(--c-border)"
+												>
+													<div class="flex flex-wrap items-center justify-between gap-2">
+														<div
+															class="flex items-center gap-1.5 text-xs font-semibold"
+															style="color: var(--c-text)"
+														>
+															<Lock class="h-3.5 w-3.5" style="color: var(--c-amber)" />
+															<span>{hook.name || `hook-${index + 1}`}</span>
+															<span
+																class="rounded-full border px-2 py-0.5 font-mono text-[10px]"
+																style="border-color: var(--c-border); color: var(--c-muted)"
+															>
+																{hook.enabled ? 'enabled' : 'disabled'}
+															</span>
+														</div>
+														<span
+															class="rounded-full border px-2 py-0.5 text-[10px] font-medium"
+															style="border-color: var(--c-amber); color: var(--c-amber)"
+														>
+															Command hook — edit in uplink.toml
+														</span>
+													</div>
+													{#if hook.command_summary}
+														<p class="mt-1.5 font-mono text-[11px]" style="color: var(--c-subtext)">
+															{hook.command_summary}
+														</p>
+													{/if}
+												</div>
+											{:else}
+												<div
+													class="rounded-lg border p-2.5"
+													style="background: var(--c-surface); border-color: var(--c-border)"
+												>
+													<div class="flex flex-wrap items-center justify-between gap-2">
+														<div class="flex items-center gap-2">
+															<span class="font-mono text-[10px]" style="color: var(--c-muted)">
+																#{index + 1} · webhook
+															</span>
+															<label
+																class="inline-flex cursor-pointer items-center gap-1.5 text-[11px]"
+																style="color: var(--c-subtext)"
+															>
+																<input
+																	type="checkbox"
+																	checked={hook.enabled}
+																	class="accent-[var(--c-accent)]"
+																	onchange={(event) =>
+																		updateGatewayHook(field.key, index, {
+																			enabled: event.currentTarget.checked
+																		})}
+																/>
+																<span>{hook.enabled ? 'Enabled' : 'Disabled'}</span>
+															</label>
+														</div>
+														<button
+															type="button"
+															class="rounded border px-1.5 py-0.5 text-[10px] transition hover:bg-white/5"
+															style="border-color: var(--c-border); color: var(--c-muted)"
+															onclick={() => removeGatewayHook(field.key, index)}
+														>
+															Remove
+														</button>
+													</div>
+													<div class="mt-2 grid grid-cols-1 gap-2 sm:grid-cols-2">
+														<label class="block text-[11px]" style="color: var(--c-subtext)">
+															<span class="font-semibold" style="color: var(--c-text)">Name*</span>
+															<input
+																type="text"
+																value={hook.name}
+																placeholder="bifrost-refresh"
+																class="mt-1 min-h-8 w-full rounded-lg border px-2.5 font-mono text-xs outline-none"
+																style="background: var(--c-bg); border-color: var(--c-border); color: var(--c-text)"
+																oninput={(event) =>
+																	updateGatewayHook(field.key, index, {
+																		name: event.currentTarget.value
+																	})}
+															/>
+														</label>
+														<label class="block text-[11px]" style="color: var(--c-subtext)">
+															<span class="font-semibold" style="color: var(--c-text)">
+																Timeout (s)*
+															</span>
+															<input
+																type="number"
+																min="1"
+																max="60"
+																step="1"
+																value={hook.timeout_seconds}
+																class="mt-1 min-h-8 w-full rounded-lg border px-2.5 font-mono text-xs outline-none"
+																style="background: var(--c-bg); border-color: var(--c-border); color: var(--c-text)"
+																oninput={(event) =>
+																	updateGatewayHook(field.key, index, {
+																		timeout_seconds: event.currentTarget.value
+																	})}
+															/>
+														</label>
+														<label
+															class="block text-[11px] sm:col-span-2"
+															style="color: var(--c-subtext)"
+														>
+															<span class="font-semibold" style="color: var(--c-text)">URL*</span>
+															<input
+																type="text"
+																value={hook.url}
+																placeholder="http://192.0.2.20:8080/refresh"
+																class="mt-1 min-h-8 w-full rounded-lg border px-2.5 font-mono text-xs outline-none"
+																style="background: var(--c-bg); border-color: var(--c-border); color: var(--c-text)"
+																oninput={(event) =>
+																	updateGatewayHook(field.key, index, {
+																		url: event.currentTarget.value
+																	})}
+															/>
+														</label>
+														<label class="block text-[11px]" style="color: var(--c-subtext)">
+															<span class="font-semibold" style="color: var(--c-text)">Method</span>
+															<select
+																value={hook.method}
+																class="mt-1 min-h-8 w-full rounded-lg border px-2 text-xs outline-none"
+																style="background: var(--c-bg); border-color: var(--c-border); color: var(--c-text)"
+																onchange={(event) =>
+																	updateGatewayHook(field.key, index, {
+																		method: event.currentTarget.value === 'PUT' ? 'PUT' : 'POST'
+																	})}
+															>
+																<option value="POST">POST</option>
+																<option value="PUT">PUT</option>
+															</select>
+														</label>
+														<label class="block text-[11px]" style="color: var(--c-subtext)">
+															<span class="font-semibold" style="color: var(--c-text)">
+																Payload
+															</span>
+															<select
+																value={hook.payload}
+																class="mt-1 min-h-8 w-full rounded-lg border px-2 text-xs outline-none"
+																style="background: var(--c-bg); border-color: var(--c-border); color: var(--c-text)"
+																onchange={(event) =>
+																	updateGatewayHook(field.key, index, {
+																		payload:
+																			event.currentTarget.value === 'empty' ? 'empty' : 'chaldea'
+																	})}
+															>
+																<option value="chaldea">chaldea</option>
+																<option value="empty">empty</option>
+															</select>
+														</label>
+														<div class="sm:col-span-2">
+															<span
+																class="block text-[11px] font-semibold"
+																style="color: var(--c-text)"
+															>
+																Bearer Token (write-only)
+															</span>
+															<div class="mt-1 flex flex-wrap items-center gap-2">
+																<input
+																	type="password"
+																	autocomplete="off"
+																	value={hook.token}
+																	placeholder={hook.has_token
+																		? 'write-only; leave blank to keep'
+																		: 'optional bearer token'}
+																	class="min-h-8 min-w-0 flex-1 rounded-lg border px-2.5 font-mono text-xs outline-none"
+																	style="background: var(--c-bg); border-color: var(--c-border); color: var(--c-text)"
+																	oninput={(event) =>
+																		updateGatewayHook(field.key, index, {
+																			token: event.currentTarget.value,
+																			clear_token: event.currentTarget.value
+																				? false
+																				: hook.clear_token
+																		})}
+																/>
+																{#if hook.has_token}
+																	<label
+																		class="inline-flex cursor-pointer items-center gap-1.5 text-xs"
+																		style="color: var(--c-subtext)"
+																	>
+																		<input
+																			type="checkbox"
+																			checked={hook.clear_token}
+																			class="accent-[var(--c-crimson)]"
+																			onchange={(event) =>
+																				updateGatewayHook(field.key, index, {
+																					clear_token: event.currentTarget.checked,
+																					token: event.currentTarget.checked ? '' : hook.token
+																				})}
+																		/>
+																		Clear
+																	</label>
+																{/if}
+															</div>
+														</div>
+													</div>
+													{#if hook.token_env || hook.header_envs.length > 0 || hook.inline_headers.length > 0}
+														<div class="mt-2 flex flex-wrap items-center gap-1.5">
+															{#if hook.token_env}
+																<span
+																	class="cockpit-pill px-2 py-0.5 font-mono text-[10px]"
+																	style="color: var(--c-cyan)"
+																	title="Preserved from uplink.toml on save"
+																>
+																	token_env: {hook.token_env}
+																</span>
+															{/if}
+															{#if hook.header_envs.length > 0}
+																<span
+																	class="cockpit-pill px-2 py-0.5 font-mono text-[10px]"
+																	style="color: var(--c-cyan)"
+																	title="Env-backed headers preserved from uplink.toml on save"
+																>
+																	header_envs: {hook.header_envs.join(', ')}
+																</span>
+															{/if}
+															{#if hook.inline_headers.length > 0}
+																<span
+																	class="cockpit-pill px-2 py-0.5 font-mono text-[10px]"
+																	style="color: var(--c-subtext)"
+																	title="Inline headers preserved from uplink.toml on save"
+																>
+																	headers: {hook.inline_headers.join(', ')}
+																</span>
+															{/if}
+														</div>
+													{/if}
+												</div>
+											{/if}
+										{/each}
+										<button
+											type="button"
+											class="rounded-lg border px-2 py-1 text-[11px] font-medium transition hover:bg-white/5 disabled:opacity-45"
+											style="border-color: var(--c-border); color: var(--c-subtext)"
+											disabled={editableWebhookCount(field.key) >= (field.max_items ?? 32)}
+											onclick={() => addGatewayHook(field)}
+										>
+											+ Add Webhook Hook
 										</button>
 									</div>
 								{:else}
