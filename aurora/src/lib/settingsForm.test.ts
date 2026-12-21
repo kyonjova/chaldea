@@ -666,7 +666,11 @@ test('gateway_hooks validation rejects conflicts, bad URLs/methods/payloads/time
 	);
 	assert.ok(
 		normalizeSettingValue(hookField, [
-			{ original_name: `${'a'.repeat(71)}#2`, name: 'renamed-hook', url: 'http://192.0.2.10:8080/a' }
+			{
+				original_name: `${'a'.repeat(71)}#2`,
+				name: 'renamed-hook',
+				url: 'http://192.0.2.10:8080/a'
+			}
 		]).error?.includes('original_name is invalid')
 	);
 });

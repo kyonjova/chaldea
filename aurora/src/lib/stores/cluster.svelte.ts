@@ -294,9 +294,13 @@ class ClusterStore {
 		const nextDismissedAt = prev ? Math.max(prevDismissedAt, prev.at) : prevDismissedAt;
 		this.dismissedCrashAt = nextDismissedAt;
 		this.lastCrash = null;
-		const res = await apiPost<{ cleared?: boolean }>('/api/groups/crash/dismiss', {}, {
-			fallbackError: 'Failed to dismiss crash notice'
-		});
+		const res = await apiPost<{ cleared?: boolean }>(
+			'/api/groups/crash/dismiss',
+			{},
+			{
+				fallbackError: 'Failed to dismiss crash notice'
+			}
+		);
 		if (!res.ok) {
 			if (this.dismissedCrashAt === nextDismissedAt) {
 				this.dismissedCrashAt = prevDismissedAt;

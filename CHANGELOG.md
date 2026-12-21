@@ -9,7 +9,7 @@ Release-specific upgrade notices and short highlights live under
 matching `docs/release-notes/<tag>.md` file into the GitHub Release body when a
 tag is published.
 
-## [1.3.0] - Unreleased
+## [1.3.0] - 2026-12-21
 
 ### Added
 

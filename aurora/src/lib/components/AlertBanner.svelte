@@ -35,9 +35,7 @@
 					? 'var(--c-ok)'
 					: 'var(--c-cyan)'
 	);
-	let role = $derived<'alert' | 'status'>(
-		tone === 'error' || tone === 'warn' ? 'alert' : 'status'
-	);
+	let role = $derived<'alert' | 'status'>(tone === 'error' || tone === 'warn' ? 'alert' : 'status');
 
 	let localDismissed = $state(false);
 	let rootEl = $state<HTMLDivElement | null>(null);
@@ -128,7 +126,10 @@
 		remainingMs = duration;
 		const el = untrack(() => rootEl);
 		isFocused = Boolean(
-			el && typeof document !== 'undefined' && document.activeElement && el.contains(document.activeElement)
+			el &&
+				typeof document !== 'undefined' &&
+				document.activeElement &&
+				el.contains(document.activeElement)
 		);
 		if (duration > 0) {
 			scheduleTimer();

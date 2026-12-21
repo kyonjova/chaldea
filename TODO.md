@@ -37,10 +37,9 @@ browser cockpit; `chaldea top` is the terminal cockpit.
 - **Hardware status:** core Uplink control/telemetry/TLS/cache/benchmark paths
   are verified on a 4-Spark GB10 cluster. The v1.2/v1.3 hardware paths still
   awaiting a physical Spark pass are listed in [Testing](#testing).
-- **Release status:** v1.3.0 implementation is complete on `feat/v1.3.0`,
-  awaiting tag/release and physical-Spark hardware qualification (tracked under
-  [Testing](#testing)). Aurora has a single-admin trust model; see
-  [Security](#security).
+- **Release status:** v1.3.0 is prepared for release, with physical-Spark
+  hardware qualification items tracked under [Testing](#testing). Aurora has a
+  single-admin trust model; see [Security](#security).
 
 ## Complete Milestones
 
@@ -156,6 +155,8 @@ browser cockpit; `chaldea top` is the terminal cockpit.
 ## Release Items
 
 ### v1.3.0
+
+Release notes: [docs/release-notes/v1.3.0.md](docs/release-notes/v1.3.0.md).
 
 - [x] **HyperFlare v0.7.7 vLLM-parity request histograms and pressure counters**
       (upstream `NVIDIA/hyperflare-inference#548`, merged): parse and expose
