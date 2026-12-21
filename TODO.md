@@ -1,7 +1,7 @@
 # Chaldea TODO
 
 Design and the reasons behind it: [docs/design.md](docs/design.md). Uplink usage:
-[uplink/README.md](uplink/README.md). Updated 2026-12-18.
+[uplink/README.md](uplink/README.md). Updated 2026-12-21.
 
 ## State
 
@@ -195,6 +195,32 @@ browser cockpit; `chaldea top` is the terminal cockpit.
       path from that save flow—prompt or automatically restart/reload Uplink
       after saving, reconnect the UI, confirm the new settings are live, and
       verify newly saved `[notify]` settings with the test push.
+- [ ] **Webhook `[[gateway_hook]]` configuration in Aurora Settings:** while
+      `[openai]` and `[openai.hotswap]` fields shown in the Models router bar
+      are already editable in `System -> Settings`, `[[gateway_hook]]` entries
+      are config-file-only. Add validated webhook hook editing (`kind =
+      "webhook"`, `name`, `enabled`, `url`, `method`, `payload`,
+      `timeout_seconds`, and write-only `token`/headers) to
+      `uplink/src/settings.rs` and Aurora's Settings UI while keeping
+      `kind = "command"`, `command`, `token_env`, and `header_envs`
+      config-file-only and preserving config-file-only hooks on save.
+- [ ] **Dismissible and auto-expiring Aurora error banners:** add a consistent
+      dismiss button and auto-hide timeout (where appropriate) for sticky
+      inline error/notice banners across Aurora (`SettingsPanel`,
+      `DoctorToolsPanel`, `FlareUpdatePanel`, Catalog/Ignition cards,
+      `CommandBuilderModal`, `Services`, and failed gateway hook summaries),
+      and make `last_crash` dismissible and auto-cleared when the crashed group
+      restarts (or expires) so old unexpected-exit/OOM banners do not persist on
+      Models and Benchmarks until an Uplink restart.
+- [ ] **Configurable Astrolabe benchmark artifact directory:** add
+      `[astrolabe].output_dir` (defaulting under `<state_dir>/benchmarks/`
+      instead of inheriting Uplink's `$HOME` working directory from
+      `chaldea-uplink.service`) and set `Command::current_dir` (and any native
+      Astrolabe output-dir flag) in `uplink/src/bench/runner.rs` so suites such
+      as `tetris` write generated files into the configured folder rather than
+      `$HOME`; expose non-executable `[astrolabe]` settings (`output_dir`,
+      `timeout_seconds`, keeping `program` config-file-only) in Aurora Settings
+      and cover artifact migration/retention, docs, mock, and tests.
 
 ### v1.2.0
 
