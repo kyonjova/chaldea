@@ -9,6 +9,15 @@ Release-specific upgrade notices and short highlights live under
 matching `docs/release-notes/<tag>.md` file into the GitHub Release body when a
 tag is published.
 
+## [1.3.0] - Unreleased
+
+### Changed
+
+- **`orca-update-server` release links:** `uplink/examples/orca-mgmt/orca-update-server`
+  now prints the GitHub release-notes URL when `orca-server` is already up to
+  date and includes both the release-notes URL and a GitHub tag-compare URL
+  (`v<current>...<latest>`) in the upgrade summary before prompting to install.
+
 ## [1.2.0] - 2026-12-18
 
 ### Added
